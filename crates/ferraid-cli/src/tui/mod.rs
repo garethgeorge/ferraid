@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -25,8 +26,17 @@ use crate::cli_control::EventCursor;
 use ferraid_control::control::ipc::{self, IpcClient};
 use ferraid_control::control::pool_service::KnownPool;
 
-pub use state::{AppState, ConfirmModal, PoolSession, READ_ONLY_NOTICE, TimeWindow, TuiAction};
-pub use ui::{draw, render_dashboard};
+pub use state::{
+    AppState, ConfirmModal, FooterNotice, NoticeSeverity, PoolSession, READ_ONLY_NOTICE,
+    TimeWindow, TuiAction, op_is_pausable,
+};
+pub use ui::{centered_clamped_rect, draw, render_dashboard};
+
+struct ActionOutcome {
+    pool_idx: usize,
+    read_only: bool,
+    notice: Option<FooterNotice>,
+}
 
 enum PollMsg {
     Status(usize, Box<StatusInfo>),
@@ -36,6 +46,47 @@ enum PollMsg {
         missed: u64,
     },
     Disconnected(usize),
+    ActionResult(ActionOutcome),
+}
+
+struct PollerGroup {
+    stop: Arc<AtomicBool>,
+    action_tx: Option<mpsc::Sender<TuiAction>>,
+    handles: Vec<JoinHandle<()>>,
+}
+
+impl PollerGroup {
+    fn new(stop: Arc<AtomicBool>, action_tx: mpsc::Sender<TuiAction>) -> Self {
+        Self {
+            stop,
+            action_tx: Some(action_tx),
+            handles: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, handle: JoinHandle<()>) {
+        self.handles.push(handle);
+    }
+
+    fn send_action(&self, action: TuiAction) -> bool {
+        self.action_tx
+            .as_ref()
+            .is_some_and(|tx| tx.send(action).is_ok())
+    }
+
+    fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.action_tx.take();
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for PollerGroup {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 struct TerminalGuard;
@@ -57,7 +108,7 @@ impl Drop for TerminalGuard {
 }
 
 fn sleep_interruptible(stop: &AtomicBool, total: Duration) {
-    let slice = Duration::from_millis(50);
+    let slice = Duration::from_millis(25);
     let mut slept = Duration::ZERO;
     while slept < total && !stop.load(Ordering::Acquire) {
         let step = slice.min(total - slept);
@@ -73,8 +124,8 @@ fn spawn_poller_thread(
     interval_ms: u64,
     tx: mpsc::Sender<PollMsg>,
     stop: Arc<AtomicBool>,
-) {
-    let _ = std::thread::Builder::new()
+) -> Option<JoinHandle<()>> {
+    std::thread::Builder::new()
         .name(format!("ferraid-tui-poll-{pool_idx}"))
         .spawn(move || {
             let mut cursor = EventCursor::new(None);
@@ -111,23 +162,20 @@ fn spawn_poller_thread(
                 }
 
                 let deadline = Instant::now() + Duration::from_millis(interval_ms);
-                let mut first_wait = true;
                 loop {
                     if stop.load(Ordering::Acquire) {
                         return;
                     }
-                    let wait_ms = if first_wait {
-                        first_wait = false;
-                        interval_ms
-                    } else {
-                        let rem = deadline
-                            .saturating_duration_since(Instant::now())
-                            .as_millis() as u64;
-                        if rem == 0 {
-                            break;
-                        }
-                        rem.min(interval_ms)
-                    };
+                    let rem = deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis() as u64;
+                    if rem == 0 {
+                        break;
+                    }
+                    // Cap long-poll slices at 200ms so shutdown joins promptly
+                    // even when `interval_ms` is up to 60s.
+                    let wait_ms = rem.min(200);
+                    let call_start = Instant::now();
                     match client.events(cursor.seq(), None, Some(wait_ms)) {
                         Ok(reply) => {
                             let step = cursor.advance(&reply);
@@ -147,7 +195,13 @@ fn spawn_poller_thread(
                                 return;
                             }
                             if is_empty || !step.had_new_events {
-                                break;
+                                if Instant::now() >= deadline {
+                                    break;
+                                }
+                                if call_start.elapsed().as_millis() as u64 * 2 < wait_ms {
+                                    sleep_interruptible(&stop, Duration::from_millis(25));
+                                }
+                                continue;
                             }
                         }
                         Err(_) => {
@@ -163,68 +217,110 @@ fn spawn_poller_thread(
                     }
                 }
             }
-        });
+        })
+        .ok()
 }
 
-fn execute_tui_action(state: &mut AppState, action: TuiAction) {
-    let (pool_idx, sock, req, label) = match action {
+fn rpc_response_label(resp: &RpcResponse) -> &'static str {
+    match resp {
+        RpcResponse::Pong => "pong",
+        RpcResponse::Status(_) => "status",
+        RpcResponse::Events { .. } => "events",
+        RpcResponse::Plan(_) => "plan",
+        RpcResponse::Accepted { .. } => "accepted",
+        RpcResponse::Ok => "ok",
+        RpcResponse::Conflict(_) => "conflict",
+        RpcResponse::Error { .. } => "error",
+    }
+}
+
+fn perform_tui_action(action: TuiAction) -> ActionOutcome {
+    let label = action.label();
+    let (pool_idx, sock, req) = match action {
         TuiAction::JobControl {
             pool_idx,
             admin_sock,
             op,
             action,
-        } => (
-            pool_idx,
-            admin_sock,
-            RpcRequest::JobControl { op, action },
-            format!("{action:?} {}", op.name()),
-        ),
+        } => (pool_idx, admin_sock, RpcRequest::JobControl { op, action }),
         TuiAction::Scrub {
             pool_idx,
             admin_sock,
             verify_only,
-        } => (
-            pool_idx,
-            admin_sock,
-            RpcRequest::Scrub { verify_only },
-            if verify_only {
-                "verify".into()
-            } else {
-                "scrub".into()
-            },
-        ),
+        } => (pool_idx, admin_sock, RpcRequest::Scrub { verify_only }),
     };
 
     match ipc::request(&sock, &req) {
-        Ok(RpcResponse::Ok | RpcResponse::Accepted { .. }) => {
-            state.footer_notice = Some(format!("{label}: accepted"));
-        }
+        Ok(RpcResponse::Ok | RpcResponse::Accepted { .. }) => ActionOutcome {
+            pool_idx,
+            read_only: false,
+            notice: Some(FooterNotice::info(format!("{label}: accepted"))),
+        },
         Ok(RpcResponse::Error {
             code: RpcErrorCode::PermissionDenied,
             ..
-        }) => {
-            state.mark_pool_read_only(pool_idx);
-        }
-        Ok(RpcResponse::Error { message, .. }) => {
-            state.footer_notice = Some(format!("{label} rejected: {message}"));
-        }
-        Ok(RpcResponse::Conflict(reason)) => {
-            state.footer_notice = Some(format!("{label} conflict: {reason:?}"));
-        }
-        Ok(other) => {
-            state.footer_notice = Some(format!("{label}: unexpected reply {other:?}"));
-        }
-        Err(e) if e.is_permission_denied() => {
-            state.mark_pool_read_only(pool_idx);
-        }
-        Err(e) => {
-            state.footer_notice = Some(format!("{label} failed: {e}"));
-        }
+        }) => ActionOutcome {
+            pool_idx,
+            read_only: true,
+            notice: None,
+        },
+        Ok(RpcResponse::Error { message, .. }) => ActionOutcome {
+            pool_idx,
+            read_only: false,
+            notice: Some(FooterNotice::error(format!("{label} rejected: {message}"))),
+        },
+        Ok(RpcResponse::Conflict(reason)) => ActionOutcome {
+            pool_idx,
+            read_only: false,
+            notice: Some(FooterNotice::warn(format!("{label} conflict: {reason}"))),
+        },
+        Ok(other) => ActionOutcome {
+            pool_idx,
+            read_only: false,
+            notice: Some(FooterNotice::error(format!(
+                "{label}: unexpected reply ({})",
+                rpc_response_label(&other)
+            ))),
+        },
+        Err(e) if e.is_permission_denied() => ActionOutcome {
+            pool_idx,
+            read_only: true,
+            notice: None,
+        },
+        Err(e) => ActionOutcome {
+            pool_idx,
+            read_only: false,
+            notice: Some(FooterNotice::error(format!("{label} failed: {e}"))),
+        },
     }
 }
 
-/// Launch the full-screen interactive `ferraid top` / `ferraid status -w`
-/// dashboard against one or more live pools.
+fn spawn_action_worker(
+    action_rx: mpsc::Receiver<TuiAction>,
+    tx: mpsc::Sender<PollMsg>,
+    stop: Arc<AtomicBool>,
+) -> Option<JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("ferraid-tui-action".into())
+        .spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                match action_rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(action) => {
+                        let outcome = perform_tui_action(action);
+                        if tx.send(PollMsg::ActionResult(outcome)).is_err() {
+                            return;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            }
+        })
+        .ok()
+}
+
+/// Launch the full-screen interactive `ferraid top` dashboard against one or
+/// more live pools.
 pub fn run_tui(
     pools: &[KnownPool],
     initial_pool: usize,
@@ -247,19 +343,28 @@ pub fn run_tui(
     let mut state = AppState::new(sessions, initial_pool, interval_ms).with_color(use_color);
 
     let (tx, rx) = mpsc::channel::<PollMsg>();
+    let (action_tx, action_rx) = mpsc::channel::<TuiAction>();
     let stop = Arc::new(AtomicBool::new(false));
+    let mut pollers = PollerGroup::new(Arc::clone(&stop), action_tx);
     for (idx, p) in pools.iter().enumerate() {
-        spawn_poller_thread(
+        if let Some(handle) = spawn_poller_thread(
             idx,
             p.admin_sock.clone(),
             p.mon_sock.clone(),
             interval_ms,
             tx.clone(),
             Arc::clone(&stop),
-        );
+        ) {
+            pollers.push(handle);
+        }
+    }
+    if let Some(handle) = spawn_action_worker(action_rx, tx.clone(), Arc::clone(&stop)) {
+        pollers.push(handle);
     }
     drop(tx);
 
+    // Declare `_guard` after `pollers` so terminal state restores immediately
+    // on exit/panic before background threads are joined by `PollerGroup::drop`.
     let _guard = TerminalGuard::enter()?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend).context("initialize ratatui terminal")?;
@@ -275,6 +380,14 @@ pub fn run_tui(
                     missed,
                 } => state.apply_events(pool_idx, events, missed),
                 PollMsg::Disconnected(idx) => state.mark_disconnected(idx),
+                PollMsg::ActionResult(outcome) => {
+                    state.pending_action = None;
+                    if outcome.read_only {
+                        state.mark_pool_read_only(outcome.pool_idx);
+                    } else if outcome.notice.is_some() {
+                        state.footer_notice = outcome.notice;
+                    }
+                }
             }
         }
 
@@ -286,11 +399,18 @@ pub fn run_tui(
             && let Ok(Event::Key(key)) = event::read()
             && let Some(action) = state.handle_key(key)
         {
-            execute_tui_action(&mut state, action);
+            let label = action.label();
+            if pollers.send_action(action) {
+                state.pending_action = Some(label.clone());
+                state.footer_notice = Some(FooterNotice::info(format!("{label}: sending...")));
+            } else {
+                state.footer_notice = Some(FooterNotice::error(format!(
+                    "{label}: action worker unavailable"
+                )));
+            }
         }
     }
 
-    stop.store(true, Ordering::Release);
     Ok(())
 }
 
@@ -492,6 +612,10 @@ mod tests {
         assert!(text.contains("/mnt/d0"), "got:\n{text}");
         assert!(text.contains("LIVE EVENTS"), "got:\n{text}");
         assert!(text.contains("rebuild started"), "got:\n{text}");
+        assert!(
+            text.contains("[v] Verify"),
+            "footer must list [v] Verify:\n{text}"
+        );
 
         // 2. Toggle [1] -> 30s, [Enter] -> drill-down LatencyHist drawer, [e] -> errors/warns only.
         assert!(state.handle_key(key(KeyCode::Char('1'))).is_none());
@@ -584,19 +708,287 @@ mod tests {
             }
         ));
 
-        // Read-only peer (ferraid-mon): hotkeys [p]/[c]/[s] are blocked with clear notice.
+        // Read-only peer (ferraid-mon): hotkeys [p]/[c]/[s]/[v] are blocked with clear notice.
         state.mark_pool_read_only(0);
         assert!(state.handle_key(key(KeyCode::Char('c'))).is_none());
         assert!(state.modal.is_none());
         assert!(state.handle_key(key(KeyCode::Char('s'))).is_none());
         assert!(state.modal.is_none());
-        assert_eq!(state.footer_notice.as_deref(), Some(READ_ONLY_NOTICE));
+        assert!(state.handle_key(key(KeyCode::Char('v'))).is_none());
+        assert!(state.modal.is_none());
+        assert_eq!(
+            state
+                .footer_notice
+                .as_ref()
+                .map(|n| (n.severity, n.text.as_str())),
+            Some((NoticeSeverity::ReadOnly, READ_ONLY_NOTICE))
+        );
 
         term.draw(|f| draw(f, &state)).unwrap();
         let ro_text = buffer_text(term.backend());
         assert!(
             ro_text.contains(READ_ONLY_NOTICE),
             "read-only footer notice must render:\n{ro_text}"
+        );
+        assert!(
+            !ro_text.contains("[p] Pause") && !ro_text.contains("[c] Cancel"),
+            "read-only session must hide [p]/[c] controls:\n{ro_text}"
+        );
+        state.footer_notice = None;
+        term.draw(|f| draw(f, &state)).unwrap();
+        let ro_footer = buffer_text(term.backend());
+        assert!(ro_footer.contains(READ_ONLY_NOTICE));
+        assert!(!ro_footer.contains("[s] Scrub") && !ro_footer.contains("[v] Verify"));
+    }
+
+    #[test]
+    fn confirm_modal_enter_cancels_and_only_y_confirms() {
+        let s1 = PoolSession::new(
+            "tank".into(),
+            Guid([0x8f; 16]),
+            PathBuf::from("/tmp/a.admin.sock"),
+            PathBuf::from("/tmp/a.mon.sock"),
+        );
+        let mut state = AppState::new(vec![s1], 0, 1_000);
+        state.apply_status(0, sample_snapshot("tank", 1, true));
+
+        for modal in [
+            ConfirmModal::PauseOrResume {
+                op: OpKind::Rebuild,
+                paused: false,
+            },
+            ConfirmModal::Cancel {
+                op: OpKind::Rebuild,
+            },
+            ConfirmModal::ScrubOrVerify { verify_only: false },
+            ConfirmModal::ScrubOrVerify { verify_only: true },
+        ] {
+            state.modal = Some(modal.clone());
+            assert!(
+                state.handle_key(key(KeyCode::Enter)).is_none(),
+                "Enter must cancel {modal:?}"
+            );
+            assert!(state.modal.is_none());
+            assert_eq!(
+                state.footer_notice.as_ref().map(|n| n.text.as_str()),
+                Some("cancelled")
+            );
+
+            state.modal = Some(modal.clone());
+            assert!(state.handle_key(key(KeyCode::Char('n'))).is_none());
+            assert!(state.modal.is_none());
+
+            state.modal = Some(modal.clone());
+            assert!(state.handle_key(key(KeyCode::Esc)).is_none());
+            assert!(state.modal.is_none());
+
+            state.modal = Some(modal.clone());
+            assert!(
+                state.handle_key(key(KeyCode::Char('y'))).is_some(),
+                "y must confirm {modal:?}"
+            );
+            assert!(state.modal.is_none());
+
+            state.modal = Some(modal);
+            assert!(state.handle_key(key(KeyCode::Char('Y'))).is_some());
+            assert!(state.modal.is_none());
+        }
+    }
+
+    #[test]
+    fn sweep_all_terminal_sizes_with_modal_and_drilldown_never_panics() {
+        use ferraid_core::disk::{CoreDiskError, DevErrorClass, IoOpKind};
+
+        let s1 = PoolSession::new(
+            "tank".into(),
+            Guid([0x8f; 16]),
+            PathBuf::from("/tmp/a.admin.sock"),
+            PathBuf::from("/tmp/a.mon.sock"),
+        );
+        let mut state = AppState::new(vec![s1], 0, 1_000);
+        let mut snap = sample_snapshot("tank", 1, true);
+        snap.disk_os[0].lat.data.flush.record_us(4_000);
+        snap.status.members[0].metrics.last_error = Some(CoreDiskError {
+            op: IoOpKind::Read,
+            offset: 4096,
+            errno: Some(5),
+            class: DevErrorClass::Fatal,
+        });
+        state.apply_status(0, snap);
+        state.drill_down_open = true;
+        state.modal = Some(ConfirmModal::ScrubOrVerify { verify_only: true });
+
+        for width in 0..=120u16 {
+            for height in 0..=40u16 {
+                let area = ratatui::layout::Rect::new(0, 0, width, height);
+                let clamped = centered_clamped_rect(area, 50, 36, 5);
+                assert!(clamped.x >= area.x && clamped.y >= area.y);
+                assert!(clamped.right() <= area.right());
+                assert!(clamped.bottom() <= area.bottom());
+
+                let mut buf = ratatui::buffer::Buffer::empty(area);
+                render_dashboard(&state, area, &mut buf);
+            }
+        }
+    }
+
+    #[test]
+    fn pause_gating_uses_capability_not_cancellable_and_drilldown_includes_flushes() {
+        use ferraid_core::array::RecoveryReport;
+        use ferraid_core::disk::{CoreDiskError, DevErrorClass, IoOpKind};
+
+        let s1 = PoolSession::new(
+            "tank".into(),
+            Guid([0x8f; 16]),
+            PathBuf::from("/tmp/a.admin.sock"),
+            PathBuf::from("/tmp/a.mon.sock"),
+        );
+        let mut state = AppState::new(vec![s1], 0, 1_000);
+
+        // 1. Recovery with `cancellable: true` is NOT pausable, though cancellable.
+        let mut rec_snap = sample_snapshot("tank", 1, false);
+        rec_snap.status.ops = vec![OpProgress {
+            snapshot: LiveJobSnapshot::Recovery(RecoveryReport {
+                progress: Progress {
+                    kind: OpKind::Recovery,
+                    unit: OpUnit::Regions,
+                    cursor: 1,
+                    total: 4,
+                    done: false,
+                },
+                granules_rewritten: 0,
+                unrecoverable_granules: 0,
+                was_clean: false,
+            }),
+            elapsed_ms: 1_000,
+            rate: WindowedRate::default(),
+            paused: false,
+            cancellable: true,
+        }];
+        state.apply_status(0, rec_snap);
+        assert!(!op_is_pausable(
+            &state.pools[0].snapshot.as_ref().unwrap().status.ops[0]
+        ));
+        assert!(state.handle_key(key(KeyCode::Char('p'))).is_none());
+        assert!(state.modal.is_none());
+        assert!(state.handle_key(key(KeyCode::Char('c'))).is_none());
+        assert!(matches!(
+            state.modal,
+            Some(ConfirmModal::Cancel {
+                op: OpKind::Recovery
+            })
+        ));
+        state.modal = None;
+
+        // 2. Rebuild with `cancellable: false` IS pausable, though not cancellable.
+        let mut reb_snap = sample_snapshot("tank", 1, true);
+        reb_snap.status.ops[0].cancellable = false;
+        reb_snap.disk_os[0] = DiskOsSnapshot::default();
+        reb_snap.disk_os[0].lat.data.flush.record_us(5_000);
+        reb_snap.status.members[0].metrics.last_error = Some(CoreDiskError {
+            op: IoOpKind::Read,
+            offset: 8192,
+            errno: Some(5),
+            class: DevErrorClass::Fatal,
+        });
+        state.apply_status(0, reb_snap);
+        assert!(op_is_pausable(
+            &state.pools[0].snapshot.as_ref().unwrap().status.ops[0]
+        ));
+        assert!(state.handle_key(key(KeyCode::Char('c'))).is_none());
+        assert!(state.modal.is_none());
+        assert!(state.handle_key(key(KeyCode::Char('p'))).is_none());
+        assert!(matches!(
+            state.modal,
+            Some(ConfirmModal::PauseOrResume {
+                op: OpKind::Rebuild,
+                paused: false
+            })
+        ));
+        state.modal = None;
+
+        // 3. Drill-down includes flush histogram count and uses Display for `e.op`.
+        state.drill_down_open = true;
+        let backend = TestBackend::new(120, 36);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| draw(f, &state)).unwrap();
+        let text = buffer_text(term.backend());
+        assert!(
+            text.contains("LatencyHist (cumulative, 1 ops)"),
+            "flush-only latency must be counted in drill-down:\n{text}"
+        );
+        assert!(
+            text.contains("last_error: read @ 8.0 KiB"),
+            "last_error must use Display, not Debug:\n{text}"
+        );
+        assert!(
+            !text.contains("Read @"),
+            "Debug formatting leaked into last_error:\n{text}"
+        );
+    }
+
+    #[test]
+    fn poller_group_joins_threads_promptly_on_drop() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let (action_tx, _action_rx) = mpsc::channel::<TuiAction>();
+        let mut group = PollerGroup::new(Arc::clone(&stop), action_tx);
+
+        let stop_bg = Arc::clone(&stop);
+        let fin_bg = Arc::clone(&finished);
+        group.push(
+            std::thread::Builder::new()
+                .name("test-poller-stop".into())
+                .spawn(move || {
+                    sleep_interruptible(&stop_bg, Duration::from_secs(30));
+                    fin_bg.store(true, Ordering::Release);
+                })
+                .unwrap(),
+        );
+
+        let start = Instant::now();
+        drop(group);
+        assert!(finished.load(Ordering::Acquire));
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "PollerGroup::drop took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn typed_footer_notice_styles_without_string_matching() {
+        let s1 = PoolSession::new(
+            "tank".into(),
+            Guid([0x8f; 16]),
+            PathBuf::from("/tmp/a.admin.sock"),
+            PathBuf::from("/tmp/a.mon.sock"),
+        );
+        let mut state = AppState::new(vec![s1], 0, 1_000).with_color(true);
+        state.footer_notice = Some(FooterNotice::info("note about read-only flag"));
+
+        let backend = TestBackend::new(100, 30);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| draw(f, &state)).unwrap();
+        let footer_y = 29;
+        assert_eq!(
+            term.backend().buffer()[(1, footer_y)].fg,
+            ratatui::style::Color::DarkGray,
+            "Info notice containing 'read-only' must NOT be mis-styled as ReadOnly"
+        );
+
+        state.footer_notice = Some(FooterNotice::read_only("locked"));
+        term.draw(|f| draw(f, &state)).unwrap();
+        assert_eq!(
+            term.backend().buffer()[(1, footer_y)].fg,
+            ratatui::style::Color::Yellow
+        );
+
+        state.footer_notice = Some(FooterNotice::error("boom"));
+        term.draw(|f| draw(f, &state)).unwrap();
+        assert_eq!(
+            term.backend().buffer()[(1, footer_y)].fg,
+            ratatui::style::Color::Red
         );
     }
 

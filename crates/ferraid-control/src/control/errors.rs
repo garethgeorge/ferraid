@@ -1101,18 +1101,9 @@ mod tests {
         ),
     ];
 
-    /// Temporary allowlist for remaining UI/CLI string-matching sites
-    /// scheduled for deletion in Phase `3F` / `3H`. Every entry MUST be
-    /// removed as soon as its owning step lands.
-    const TEMPORARY_3F_3H_ALLOWLIST: &[(&str, &str)] = &[
-        // Deleted in Phase 3H when `FooterNotice` replaces string-sniffing on `footer_notice`.
-        ("ferraid-cli/src/tui/ui.rs", "n.contains(\"read-only\")"),
-    ];
-
     fn is_allowlisted_line(rel_path: &str, trimmed: &str) -> bool {
         NON_ERROR_VALIDATION_ALLOWLIST
             .iter()
-            .chain(TEMPORARY_3F_3H_ALLOWLIST.iter())
             .any(|&(p, snippet)| rel_path == p && trimmed.contains(snippet))
     }
 

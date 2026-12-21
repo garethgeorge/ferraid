@@ -17,17 +17,19 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Axis, Block, Borders, Cell, Chart, Clear, Dataset, GraphType, Paragraph, Row, Table, Widget,
+    Axis, BarChart, Block, Borders, Cell, Chart, Clear, Dataset, Gauge, GraphType, Paragraph, Row,
+    Sparkline, Table, Widget, Wrap,
 };
 
 use crate::render::{
     RenderStyle, bps_to_mib_str, format_event_kind, human_bytes, human_count, human_duration_ms,
-    opt_us_to_ms, parity_coding_label, progress_bar,
+    opt_us_to_ms, parity_coding_label,
 };
 
-use super::state::{AppState, PoolSession};
+use super::state::{AppState, NoticeSeverity, PoolSession, op_is_pausable};
 
-const SPARK_BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+const DISK_TABLE_MOUNT_COL_OFFSET: u16 = 1 + 9 + 8 + 13 + 9 + 12 + 11 + 7 + 4 + 5 + 10;
+const DISK_SPARK_WIDTH: u16 = 7;
 
 fn fg_style(use_color: bool, color: Color) -> Style {
     if use_color {
@@ -48,54 +50,91 @@ fn banner_style(use_color: bool, bg: Color) -> Style {
     }
 }
 
-fn render_spark_str(values: &[u64], width: usize) -> String {
-    if values.is_empty() {
-        return "─".repeat(width);
-    }
-    let max_v = values.iter().copied().max().unwrap_or(0);
-    if max_v == 0 {
-        return "▁".repeat(values.len().min(width));
-    }
-    let start = values.len().saturating_sub(width);
-    values[start..]
-        .iter()
-        .map(|&v| {
-            let idx = ((v as f64 / max_v as f64) * 7.0).round() as usize;
-            SPARK_BARS[idx.min(7)]
-        })
-        .collect()
+/// Compute a centered rectangle inside `area` clamped safely for arbitrarily
+/// small terminals (never panics even when `area.width < min_w` or `0`).
+pub fn centered_clamped_rect(area: Rect, max_w: u16, min_w: u16, height: u16) -> Rect {
+    let avail_w = area.width.saturating_sub(2);
+    let upper = max_w.min(avail_w);
+    let lower = min_w.min(upper);
+    let w = upper.clamp(lower, upper);
+    let h = height.min(area.height);
+    let x = area.x + area.width.saturating_sub(w) / 2;
+    let y = area.y + area.height.saturating_sub(h) / 2;
+    Rect::new(x, y, w, h)
 }
 
-fn render_hist_bars(hist: &LatencyHist) -> String {
-    const LABELS: [&str; 8] = [
-        "<64µs", "<256µs", "<1ms", "<2ms", "<4ms", "<8ms", "<16ms", ">=16ms",
-    ];
+fn hist_bins(hist: &LatencyHist) -> [(&'static str, u64); 8] {
     // Group 24 log2-us buckets into 8 compact display bins:
     // 0..=5 (<64us), 6..=7 (<256us), 8..=9 (<1ms), 10 (<2ms), 11 (<4ms),
     // 12 (<8ms), 13 (<16ms), 14.. (>=16ms).
-    let bins: [u64; 8] = [
-        hist.buckets[0..=5].iter().sum(),
-        hist.buckets[6..=7].iter().sum(),
-        hist.buckets[8..=9].iter().sum(),
-        hist.buckets[10],
-        hist.buckets[11],
-        hist.buckets[12],
-        hist.buckets[13],
-        hist.buckets[14..].iter().sum(),
-    ];
-    let peak = bins.iter().copied().max().unwrap_or(0);
+    [
+        ("<64µs", hist.buckets[0..=5].iter().sum()),
+        ("<256µs", hist.buckets[6..=7].iter().sum()),
+        ("<1ms", hist.buckets[8..=9].iter().sum()),
+        ("<2ms", hist.buckets[10]),
+        ("<4ms", hist.buckets[11]),
+        ("<8ms", hist.buckets[12]),
+        ("<16ms", hist.buckets[13]),
+        (">=16ms", hist.buckets[14..].iter().sum()),
+    ]
+}
+
+fn render_sparkline_widget(
+    values: &[u64],
+    width: usize,
+    style: Style,
+    area: Rect,
+    buf: &mut Buffer,
+) {
+    if area.is_empty() || width == 0 {
+        return;
+    }
+    if values.is_empty() {
+        let empty = vec![None::<u64>; width.min(area.width as usize)];
+        Sparkline::default()
+            .data(empty)
+            .absent_value_symbol("─")
+            .absent_value_style(style)
+            .style(style)
+            .render(area, buf);
+        return;
+    }
+    let start = values.len().saturating_sub(width);
+    Sparkline::default()
+        .data(&values[start..])
+        .style(style)
+        .render(area, buf);
+}
+
+fn render_hist_barchart(hist: &LatencyHist, use_color: bool, area: Rect, buf: &mut Buffer) {
+    if area.is_empty() {
+        return;
+    }
+    let bins = hist_bins(hist);
+    let peak = bins.iter().map(|&(_, v)| v).max().unwrap_or(0);
     if peak == 0 {
-        return "(no samples recorded yet)".into();
+        Paragraph::new("(no samples recorded yet)").render(area, buf);
+        return;
     }
-    let mut parts = Vec::with_capacity(8);
-    for (label, &cnt) in LABELS.iter().zip(bins.iter()) {
-        if cnt == 0 {
-            continue;
-        }
-        let blocks = (((cnt as f64 / peak as f64) * 8.0).ceil() as usize).clamp(1, 8);
-        parts.push(format!("{label} {}", "█".repeat(blocks)));
+    if area.width < 6 || area.height < 2 {
+        return;
     }
-    parts.join("  ")
+    let (bar_style, val_style) = if use_color {
+        (
+            Style::default().fg(Color::Cyan),
+            Style::default().fg(Color::Black).bg(Color::Cyan),
+        )
+    } else {
+        (Style::default(), Style::default())
+    };
+    BarChart::default()
+        .data(bins.as_slice())
+        .bar_width(6)
+        .bar_gap(1)
+        .bar_style(bar_style)
+        .value_style(val_style)
+        .label_style(Style::default())
+        .render(area, buf);
 }
 
 /// Entrypoint for live `Terminal::draw`.
@@ -124,7 +163,7 @@ pub fn render_dashboard(state: &AppState, area: Rect, buf: &mut Buffer) {
     let has_reconnect = pool.reconnecting;
     let has_drill = state.drill_down_open;
     let op_height = 4u16;
-    let drill_height = if has_drill { 4u16 } else { 0u16 };
+    let drill_height = if has_drill { 5u16 } else { 0u16 };
     let banner_height = if has_reconnect { 1u16 } else { 0u16 };
 
     let mut constraints = vec![
@@ -301,7 +340,17 @@ fn render_top_metrics(state: &AppState, pool: &PoolSession, area: Rect, buf: &mu
     chart.render(cols[0], buf);
 
     // Right: Aggregate Array Live Stats & Latency Sparklines.
-    let mut lines = Vec::new();
+    let stats_block = Block::default().borders(Borders::ALL).title(format!(
+        " ARRAY LIVE STATS & LATENCY (last {}) ",
+        state.window.label()
+    ));
+    let inner = stats_block.inner(cols[1]);
+    stats_block.render(cols[1], buf);
+
+    if inner.is_empty() {
+        return;
+    }
+
     if pool.snapshot.is_some() {
         let t = pool
             .latest_sample()
@@ -313,60 +362,85 @@ fn render_top_metrics(state: &AppState, pool: &PoolSession, area: Rect, buf: &mu
             None => String::new(),
         };
         let (guest_hist, disk_hist) = pool.latency_p99_series(14);
-        lines.push(Line::from(format!(
-            "Guest IO:  {:>4} R / {:>4} W IOPS",
-            t.guest_read_iops, t.guest_write_iops
-        )));
-        lines.push(Line::from(format!(
-            "           {:>5} R / {:>5} W MiB/s",
-            bps_to_mib_str(t.guest_read_bps),
-            bps_to_mib_str(t.guest_write_bps)
-        )));
-        lines.push(Line::from(format!(
-            "Phys IO:   {:>4} R / {:>4} W IOPS{amp}",
-            t.dev_read_iops, t.dev_write_iops
-        )));
-        lines.push(Line::from(format!(
-            "           {:>5} R / {:>5} W MiB/s",
-            bps_to_mib_str(t.dev_read_bps),
-            bps_to_mib_str(t.dev_write_bps)
-        )));
-        lines.push(Line::from(format!(
-            "Intent IO: {:>4} W/s ({}/s)",
-            t.intent_writes_per_sec,
-            human_bytes(t.intent_bps)
-        )));
-        lines.push(Line::from(vec![
-            Span::raw("Guest p99: "),
-            Span::styled(
-                render_spark_str(&guest_hist, 12),
-                fg_style(uc, Color::Green),
-            ),
-            Span::raw(format!(
-                " {} ms (p50 {})",
-                opt_us_to_ms(t.guest_p99_us, plain),
-                opt_us_to_ms(t.guest_p50_us, plain)
+        let top_lines = vec![
+            Line::from(format!(
+                "Guest IO:  {:>4} R / {:>4} W IOPS",
+                t.guest_read_iops, t.guest_write_iops
             )),
-        ]));
-        lines.push(Line::from(vec![
-            Span::raw("Disk  p99: "),
-            Span::styled(render_spark_str(&disk_hist, 12), fg_style(uc, Color::Cyan)),
-            Span::raw(format!(
-                " {} ms (p50 {})",
-                opt_us_to_ms(t.dev_p99_us, plain),
-                opt_us_to_ms(t.dev_p50_us, plain)
+            Line::from(format!(
+                "           {:>5} R / {:>5} W MiB/s",
+                bps_to_mib_str(t.guest_read_bps),
+                bps_to_mib_str(t.guest_write_bps)
             )),
-        ]));
-    } else {
-        lines.push(Line::from("Waiting for initial snapshot..."));
-    }
+            Line::from(format!(
+                "Phys IO:   {:>4} R / {:>4} W IOPS{amp}",
+                t.dev_read_iops, t.dev_write_iops
+            )),
+            Line::from(format!(
+                "           {:>5} R / {:>5} W MiB/s",
+                bps_to_mib_str(t.dev_read_bps),
+                bps_to_mib_str(t.dev_write_bps)
+            )),
+            Line::from(format!(
+                "Intent IO: {:>4} W/s ({}/s)",
+                t.intent_writes_per_sec,
+                human_bytes(t.intent_bps)
+            )),
+        ];
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(5),
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(0),
+            ])
+            .split(inner);
+        Paragraph::new(top_lines).render(rows[0], buf);
 
-    Paragraph::new(lines)
-        .block(Block::default().borders(Borders::ALL).title(format!(
-            " ARRAY LIVE STATS & LATENCY (last {}) ",
-            state.window.label()
-        )))
-        .render(cols[1], buf);
+        let lat_rows = [
+            (
+                rows[1],
+                "Guest p99: ",
+                guest_hist.as_slice(),
+                Color::Green,
+                format!(
+                    " {} ms (p50 {})",
+                    opt_us_to_ms(t.guest_p99_us, plain),
+                    opt_us_to_ms(t.guest_p50_us, plain)
+                ),
+            ),
+            (
+                rows[2],
+                "Disk  p99: ",
+                disk_hist.as_slice(),
+                Color::Cyan,
+                format!(
+                    " {} ms (p50 {})",
+                    opt_us_to_ms(t.dev_p99_us, plain),
+                    opt_us_to_ms(t.dev_p50_us, plain)
+                ),
+            ),
+        ];
+        for (row_area, label, data, color, suffix) in lat_rows {
+            if row_area.is_empty() {
+                continue;
+            }
+            let parts = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([
+                    Constraint::Length(11),
+                    Constraint::Length(12),
+                    Constraint::Min(0),
+                ])
+                .split(row_area);
+            Paragraph::new(label).render(parts[0], buf);
+            render_sparkline_widget(data, 12, fg_style(uc, color), parts[1], buf);
+            Paragraph::new(suffix).render(parts[2], buf);
+        }
+    } else {
+        Paragraph::new("Waiting for initial snapshot...").render(inner, buf);
+    }
 }
 
 fn render_active_op(state: &AppState, pool: &PoolSession, area: Rect, buf: &mut Buffer) {
@@ -390,14 +464,6 @@ fn render_active_op(state: &AppState, pool: &PoolSession, area: Rect, buf: &mut 
         };
         let done_b = p.cursor.saturating_mul(unit_b);
         let total_b = p.total.saturating_mul(unit_b);
-        let bar_str = progress_bar(
-            p.pct(),
-            26,
-            RenderStyle {
-                color: false,
-                unicode: true,
-            },
-        );
         let rate_str = if op.rate.bytes_per_sec > 0 {
             format!("{}/s", human_bytes(op.rate.bytes_per_sec))
         } else {
@@ -408,15 +474,23 @@ fn render_active_op(state: &AppState, pool: &PoolSession, area: Rect, buf: &mut 
             .eta_ms
             .map(human_duration_ms)
             .unwrap_or_else(|| "-".into());
-        let pause_label = if op.paused { "[p] Resume" } else { "[p] Pause" };
-        let title = if op.cancellable {
-            format!(
-                " ACTIVE OPERATION: {} ── {}  [c] Cancel ",
-                p.kind.name(),
-                pause_label
-            )
-        } else {
+        let mut hints = Vec::new();
+        if !pool.peer_read_only {
+            if op_is_pausable(op) {
+                hints.push(if op.paused { "[p] Resume" } else { "[p] Pause" });
+            }
+            if op.cancellable {
+                hints.push("[c] Cancel");
+            }
+        }
+        let title = if hints.is_empty() {
             format!(" ACTIVE OPERATION: {} ", p.kind.name())
+        } else {
+            format!(
+                " ACTIVE OPERATION: {} ── {} ",
+                p.kind.name(),
+                hints.join("  ")
+            )
         };
         let mut extras = format!(
             "elapsed: {}  status: {}",
@@ -432,30 +506,40 @@ fn render_active_op(state: &AppState, pool: &PoolSession, area: Rect, buf: &mut 
         if let Some(m) = op.mismatched_granules() {
             extras.push_str(&format!("  mismatches: {m}"));
         }
-        let lines = vec![
-            Line::from(vec![
-                Span::styled(bar_str, fg_style(uc, Color::Cyan)),
-                Span::raw(format!(
-                    "  {:>3}%  {} / {}   {}   ETA {}",
-                    p.pct(),
-                    human_bytes(done_b),
-                    human_bytes(total_b),
-                    rate_str,
-                    eta_str
-                )),
-            ]),
-            Line::from(Span::styled(extras, fg_style(uc, Color::Gray))),
-        ];
-        Paragraph::new(lines)
-            .block(Block::default().borders(Borders::ALL).title(title))
-            .render(area, buf);
+        let block = Block::default().borders(Borders::ALL).title(title);
+        let inner = block.inner(area);
+        block.render(area, buf);
+        if !inner.is_empty() {
+            let rows = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(1), Constraint::Min(0)])
+                .split(inner);
+            let label = format!(
+                "{:>3}%  {} / {}   {}   ETA {}",
+                p.pct(),
+                human_bytes(done_b),
+                human_bytes(total_b),
+                rate_str,
+                eta_str
+            );
+            Gauge::default()
+                .percent(u16::from(p.pct().min(100)))
+                .label(label)
+                .style(Style::default())
+                .gauge_style(fg_style(uc, Color::Cyan))
+                .use_unicode(true)
+                .render(rows[0], buf);
+            Paragraph::new(Span::styled(extras, fg_style(uc, Color::Gray))).render(rows[1], buf);
+        }
     } else {
+        let hint = if pool.peer_read_only {
+            "Read-only session (ferraid-mon): monitoring only"
+        } else {
+            "Press [s] to start scrub or [v] for read-only parity verification"
+        };
         let lines = vec![
             Line::from("No active background job (idle)"),
-            Line::from(Span::styled(
-                "Press [s] to start scrub or [v] for read-only parity verification",
-                fg_style(uc, Color::DarkGray),
-            )),
+            Line::from(Span::styled(hint, fg_style(uc, Color::DarkGray))),
         ];
         Paragraph::new(lines)
             .block(
@@ -544,7 +628,6 @@ fn render_disks_table(state: &AppState, pool: &PoolSession, area: Rect, buf: &mu
                     .map(|mnt| mnt.mountpoint.clone())
                     .unwrap_or_else(|| "(unmnt)".into())
             };
-            let spark = render_spark_str(&pool.disk_bw_sparkline(i, 7), 7);
             let row_style = if selected {
                 Style::default().add_modifier(Modifier::REVERSED)
             } else {
@@ -573,12 +656,16 @@ fn render_disks_table(state: &AppState, pool: &PoolSession, area: Rect, buf: &mu
                 } else {
                     Style::default()
                 }),
-                Cell::from(format!("{mount_label} {spark}")),
+                Cell::from(mount_label),
             ])
             .style(row_style)
         })
         .collect();
 
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" DISKS (↑/↓ select · Enter histogram drill-down) ");
+    let inner = block.inner(area);
     let table = Table::new(
         rows,
         [
@@ -595,13 +682,32 @@ fn render_disks_table(state: &AppState, pool: &PoolSession, area: Rect, buf: &mu
             Constraint::Min(14),
         ],
     )
+    .column_spacing(1)
     .header(header)
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(" DISKS (↑/↓ select · Enter histogram drill-down) "),
-    );
+    .block(block);
     table.render(area, buf);
+
+    // Overlay native `Sparkline` widgets on the right edge of each visible row's
+    // `MOUNT / IO` column when there is space alongside the mount label.
+    if inner.width >= DISK_TABLE_MOUNT_COL_OFFSET + DISK_SPARK_WIDTH + 9 && inner.height > 1 {
+        let spark_x = inner.right() - DISK_SPARK_WIDTH;
+        let visible_rows = (inner.height - 1) as usize;
+        for i in 0..st.members.len().min(visible_rows) {
+            let bw = pool.disk_bw_sparkline(i, DISK_SPARK_WIDTH as usize);
+            let spark_area = Rect::new(
+                inner.x.max(spark_x),
+                inner.y + 1 + i as u16,
+                DISK_SPARK_WIDTH,
+                1,
+            );
+            let spark_style = if i == state.selected_disk {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else {
+                fg_style(state.use_color, Color::Cyan)
+            };
+            render_sparkline_widget(&bw, DISK_SPARK_WIDTH as usize, spark_style, spark_area, buf);
+        }
+    }
 }
 
 fn render_drill_down(state: &AppState, pool: &PoolSession, area: Rect, buf: &mut Buffer) {
@@ -619,7 +725,7 @@ fn render_drill_down(state: &AppState, pool: &PoolSession, area: Rect, buf: &mut
             } else {
                 &o.lat.data
             };
-            hist_ref.read.merge(&hist_ref.write)
+            hist_ref.combined()
         })
         .unwrap_or_default();
 
@@ -649,27 +755,30 @@ fn render_drill_down(state: &AppState, pool: &PoolSession, area: Rect, buf: &mut
     let last_err = member
         .metrics
         .last_error
-        .map(|e| format!("{:?} @ {}", e.op, human_bytes(e.offset)))
+        .map(|e| format!("{} @ {}", e.op, human_bytes(e.offset)))
         .unwrap_or_else(|| "none".into());
-    let lines = vec![
-        Line::from(format!(
-            "LatencyHist (cumulative, {} ops): {}",
-            human_count(combined.count),
-            render_hist_bars(&combined)
-        )),
-        Line::from(format!(
-            "Totals: dev {} R ({}) / {} W ({}) · flushes {} · last_error: {}",
-            human_count(member.metrics.dev_reads),
-            human_bytes(member.metrics.dev_read_bytes),
-            human_count(member.metrics.dev_writes),
-            human_bytes(member.metrics.dev_write_bytes),
-            human_count(member.metrics.dev_flushes),
-            last_err
-        )),
-    ];
-    Paragraph::new(lines)
-        .block(Block::default().borders(Borders::ALL).title(title))
-        .render(area, buf);
+    let block = Block::default().borders(Borders::ALL).title(title);
+    let inner = block.inner(area);
+    block.render(area, buf);
+    if inner.is_empty() {
+        return;
+    }
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(0)])
+        .split(inner);
+    let summary = format!(
+        "LatencyHist (cumulative, {} ops) · dev {} R ({}) / {} W ({}) · flushes {} · last_error: {}",
+        human_count(combined.count),
+        human_count(member.metrics.dev_reads),
+        human_bytes(member.metrics.dev_read_bytes),
+        human_count(member.metrics.dev_writes),
+        human_bytes(member.metrics.dev_write_bytes),
+        human_count(member.metrics.dev_flushes),
+        last_err
+    );
+    Paragraph::new(summary).render(rows[0], buf);
+    render_hist_barchart(&combined, state.use_color, rows[1], buf);
 }
 
 fn render_events_panel(state: &AppState, pool: &PoolSession, area: Rect, buf: &mut Buffer) {
@@ -709,40 +818,60 @@ fn render_events_panel(state: &AppState, pool: &PoolSession, area: Rect, buf: &m
 }
 
 fn render_footer(state: &AppState, pool: &PoolSession, area: Rect, buf: &mut Buffer) {
-    let text = if let Some(ref notice) = state.footer_notice {
-        format!(" {notice}")
+    let busy_prefix = state
+        .pending_action
+        .as_deref()
+        .map(|label| format!(" [busy: {label}]"))
+        .unwrap_or_default();
+    let (text, style) = if let Some(ref notice) = state.footer_notice {
+        let color = match notice.severity {
+            NoticeSeverity::Info => Color::DarkGray,
+            NoticeSeverity::ReadOnly | NoticeSeverity::Warn => Color::Yellow,
+            NoticeSeverity::Error => Color::Red,
+        };
+        (
+            format!("{busy_prefix} {}", notice.text),
+            fg_style(state.use_color, color),
+        )
     } else if pool.peer_read_only {
-        format!(" {}", super::state::READ_ONLY_NOTICE)
+        (
+            format!("{busy_prefix} {}", super::state::READ_ONLY_NOTICE),
+            fg_style(state.use_color, Color::Yellow),
+        )
     } else {
-        " [↑/↓] Disk  [Enter] Drill-down  [1/2/3] 30s/60s/120s  [p] Pause  [c] Cancel  [s] Scrub  [e] Filter  [Tab] Pool  [q] Quit ".into()
-    };
-    let style = if pool.peer_read_only
-        || state
-            .footer_notice
-            .as_deref()
-            .is_some_and(|n| n.contains("read-only"))
-    {
-        fg_style(state.use_color, Color::Yellow)
-    } else {
-        fg_style(state.use_color, Color::DarkGray)
+        (
+            format!(
+                "{busy_prefix} [↑/↓] Disk [Enter] Detail [1/2/3] 30/60/120s [p] Pause [c] Cancel [s] Scrub [v] Verify [e] Filter [Tab] Pool [q] Quit "
+            ),
+            fg_style(state.use_color, Color::DarkGray),
+        )
     };
     Paragraph::new(Span::styled(text, style)).render(area, buf);
 }
 
 fn render_confirm_modal(use_color: bool, prompt: &str, area: Rect, buf: &mut Buffer) {
-    let w = (prompt.len() as u16 + 8).clamp(36, area.width.saturating_sub(4));
-    let h = 5u16;
-    let x = area.x + area.width.saturating_sub(w) / 2;
-    let y = area.y + area.height.saturating_sub(h) / 2;
-    let modal_rect = Rect::new(x, y, w, h);
+    let desired_w = (prompt.chars().count() as u16).saturating_add(6);
+    let modal_rect = centered_clamped_rect(area, desired_w, 36, 5);
+    if modal_rect.is_empty() {
+        return;
+    }
+    let inner_w = modal_rect.width.saturating_sub(2);
+    let wrapped_lines = if inner_w > 0 {
+        (prompt.chars().count() as u16).div_ceil(inner_w).max(1)
+    } else {
+        1
+    };
+    let modal_h = wrapped_lines.saturating_add(4).max(5);
+    let modal_rect = centered_clamped_rect(area, desired_w, 36, modal_h);
     Clear.render(modal_rect, buf);
     Paragraph::new(vec![
         Line::from(""),
         Line::from(Span::styled(
-            format!("  {prompt}"),
+            prompt,
             fg_style(use_color, Color::Yellow).add_modifier(Modifier::BOLD),
         )),
     ])
+    .wrap(Wrap { trim: true })
     .block(
         Block::default()
             .borders(Borders::ALL)
@@ -755,6 +884,8 @@ fn render_confirm_modal(use_color: bool, prompt: &str, area: Rect, buf: &mut Buf
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
 
     #[test]
     fn render_hist_bars_includes_high_latency_buckets_16_to_23() {
@@ -765,10 +896,26 @@ mod tests {
         hist.record_us(10_000_000);
         assert_eq!(hist.buckets[14], 0);
         assert_eq!(hist.buckets[15], 0);
-        let rendered = render_hist_bars(&hist);
+
+        let backend = TestBackend::new(64, 4);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| render_hist_barchart(&hist, false, f.area(), f.buffer_mut()))
+            .unwrap();
+        let buf = term.backend().buffer();
+        let mut rendered = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                rendered.push_str(buf[(x, y)].symbol());
+            }
+            rendered.push('\n');
+        }
         assert!(
             rendered.contains(">=16ms"),
-            "expected high-latency samples in buckets 16..23 to render under >=16ms, got: {rendered}"
+            "expected high-latency samples in buckets 16..23 to render under >=16ms, got:\n{rendered}"
+        );
+        assert!(
+            rendered.contains('█'),
+            "expected non-empty bar rendered via BarChart, got:\n{rendered}"
         );
     }
 }

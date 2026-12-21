@@ -12,6 +12,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ferraid_core::array::OpKind;
 use ferraid_core::meta::Guid;
 use ferraid_proto::rpc::{ArrayEvent, JobAction, Severity, StatusInfo};
+use ferraid_proto::status::OpProgress;
 
 use crate::sampler::{MetricsSample, TelemetrySampler};
 
@@ -97,6 +98,77 @@ pub enum TuiAction {
         admin_sock: PathBuf,
         verify_only: bool,
     },
+}
+
+impl TuiAction {
+    /// Human-readable label for notices and in-flight status (uses `Display`,
+    /// never `Debug`).
+    pub fn label(&self) -> String {
+        match self {
+            Self::JobControl { op, action, .. } => format!("{action} {}", op.name()),
+            Self::Scrub {
+                verify_only: true, ..
+            } => "verify".into(),
+            Self::Scrub {
+                verify_only: false, ..
+            } => "scrub".into(),
+        }
+    }
+}
+
+/// True when an in-flight background job supports cooperative pause/resume.
+///
+/// Kept distinct from [`OpProgress::cancellable`] so non-pausable operations
+/// (e.g. boot recovery or idle-clear) are never conflated with cancellation.
+pub fn op_is_pausable(op: &OpProgress) -> bool {
+    op.paused || matches!(op.kind(), OpKind::Rebuild | OpKind::Scrub | OpKind::Verify)
+}
+
+/// Typed severity classification for footer notices, eliminating substring
+/// sniffing in the renderer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeSeverity {
+    Info,
+    ReadOnly,
+    Warn,
+    Error,
+}
+
+/// Typed feedback message displayed in the TUI footer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FooterNotice {
+    pub severity: NoticeSeverity,
+    pub text: String,
+}
+
+impl FooterNotice {
+    pub fn info(text: impl Into<String>) -> Self {
+        Self {
+            severity: NoticeSeverity::Info,
+            text: text.into(),
+        }
+    }
+
+    pub fn read_only(text: impl Into<String>) -> Self {
+        Self {
+            severity: NoticeSeverity::ReadOnly,
+            text: text.into(),
+        }
+    }
+
+    pub fn warn(text: impl Into<String>) -> Self {
+        Self {
+            severity: NoticeSeverity::Warn,
+            text: text.into(),
+        }
+    }
+
+    pub fn error(text: impl Into<String>) -> Self {
+        Self {
+            severity: NoticeSeverity::Error,
+            text: text.into(),
+        }
+    }
 }
 
 /// Live telemetry and event state for one pool watched by the TUI.
@@ -281,7 +353,8 @@ pub struct AppState {
     pub drill_down_open: bool,
     pub errors_warns_only: bool,
     pub modal: Option<ConfirmModal>,
-    pub footer_notice: Option<String>,
+    pub footer_notice: Option<FooterNotice>,
+    pub pending_action: Option<String>,
     pub should_quit: bool,
 }
 
@@ -305,6 +378,7 @@ impl AppState {
             errors_warns_only: false,
             modal: None,
             footer_notice: None,
+            pending_action: None,
             should_quit: false,
         }
     }
@@ -343,7 +417,7 @@ impl AppState {
         if let Some(pool) = self.pools.get_mut(pool_idx) {
             pool.peer_read_only = true;
         }
-        self.footer_notice = Some(READ_ONLY_NOTICE.into());
+        self.footer_notice = Some(FooterNotice::read_only(READ_ONLY_NOTICE));
     }
 
     fn clamp_selected_disk(&mut self) {
@@ -369,9 +443,10 @@ impl AppState {
         }
 
         // Handle active confirmation modal first.
+        // Only explicit `y`/`Y` confirms; `Enter`, `n`, `N`, and `Esc` cancel.
         if let Some(modal) = self.modal.clone() {
             match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
                     self.modal = None;
                     let pool = self.current_pool()?;
                     let sock = pool.admin_sock.clone();
@@ -400,9 +475,9 @@ impl AppState {
                         }),
                     };
                 }
-                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Enter => {
                     self.modal = None;
-                    self.footer_notice = Some("cancelled".into());
+                    self.footer_notice = Some(FooterNotice::info("cancelled"));
                 }
                 _ => {}
             }
@@ -438,55 +513,59 @@ impl AppState {
             }
             KeyCode::Char('1') => {
                 self.window = TimeWindow::Sec30;
-                self.footer_notice = Some("graph window: 30s".into());
+                self.footer_notice = Some(FooterNotice::info("graph window: 30s"));
             }
             KeyCode::Char('2') => {
                 self.window = TimeWindow::Sec60;
-                self.footer_notice = Some("graph window: 60s".into());
+                self.footer_notice = Some(FooterNotice::info("graph window: 60s"));
             }
             KeyCode::Char('3') => {
                 self.window = TimeWindow::Sec120;
-                self.footer_notice = Some("graph window: 120s".into());
+                self.footer_notice = Some(FooterNotice::info("graph window: 120s"));
             }
             KeyCode::Char('e') => {
                 self.errors_warns_only = !self.errors_warns_only;
-                self.footer_notice = Some(if self.errors_warns_only {
-                    "events filter: errors & warnings only".into()
+                self.footer_notice = Some(FooterNotice::info(if self.errors_warns_only {
+                    "events filter: errors & warnings only"
                 } else {
-                    "events filter: all severities".into()
-                });
+                    "events filter: all severities"
+                }));
             }
             KeyCode::Tab if self.pools.len() > 1 => {
                 self.active_pool = (self.active_pool + 1) % self.pools.len();
                 self.selected_disk = 0;
                 self.clamp_selected_disk();
                 if let Some(p) = self.current_pool() {
-                    self.footer_notice = Some(format!("switched to pool '{}'", p.pool_name));
+                    self.footer_notice = Some(FooterNotice::info(format!(
+                        "switched to pool '{}'",
+                        p.pool_name
+                    )));
                 }
             }
             KeyCode::Char('p') => {
                 let pool = self.current_pool()?;
                 if pool.peer_read_only {
-                    self.footer_notice = Some(READ_ONLY_NOTICE.into());
+                    self.footer_notice = Some(FooterNotice::read_only(READ_ONLY_NOTICE));
                     return None;
                 }
                 if let Some(op) = pool
                     .snapshot
                     .as_ref()
-                    .and_then(|s| s.status.ops.iter().find(|o| o.cancellable))
+                    .and_then(|s| s.status.ops.iter().find(|o| op_is_pausable(o)))
                 {
                     self.modal = Some(ConfirmModal::PauseOrResume {
                         op: op.kind(),
                         paused: op.paused,
                     });
                 } else {
-                    self.footer_notice = Some("no pausable background job running".into());
+                    self.footer_notice =
+                        Some(FooterNotice::info("no pausable background job running"));
                 }
             }
             KeyCode::Char('c') => {
                 let pool = self.current_pool()?;
                 if pool.peer_read_only {
-                    self.footer_notice = Some(READ_ONLY_NOTICE.into());
+                    self.footer_notice = Some(FooterNotice::read_only(READ_ONLY_NOTICE));
                     return None;
                 }
                 if let Some(op) = pool
@@ -496,13 +575,14 @@ impl AppState {
                 {
                     self.modal = Some(ConfirmModal::Cancel { op: op.kind() });
                 } else {
-                    self.footer_notice = Some("no cancellable background job running".into());
+                    self.footer_notice =
+                        Some(FooterNotice::info("no cancellable background job running"));
                 }
             }
             KeyCode::Char('s') => {
                 let pool = self.current_pool()?;
                 if pool.peer_read_only {
-                    self.footer_notice = Some(READ_ONLY_NOTICE.into());
+                    self.footer_notice = Some(FooterNotice::read_only(READ_ONLY_NOTICE));
                     return None;
                 }
                 self.modal = Some(ConfirmModal::ScrubOrVerify { verify_only: false });
@@ -510,7 +590,7 @@ impl AppState {
             KeyCode::Char('v') => {
                 let pool = self.current_pool()?;
                 if pool.peer_read_only {
-                    self.footer_notice = Some(READ_ONLY_NOTICE.into());
+                    self.footer_notice = Some(FooterNotice::read_only(READ_ONLY_NOTICE));
                     return None;
                 }
                 self.modal = Some(ConfirmModal::ScrubOrVerify { verify_only: true });
