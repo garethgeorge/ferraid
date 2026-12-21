@@ -686,16 +686,14 @@ fn dispatch_job_control(
     run_dir: Option<&Path>,
     host_config_dirs: &[PathBuf],
 ) -> Result<CommandOutcome> {
-    let code = crate::cli_control::cmd_job_control(
+    crate::cli_control::cmd_job_control(
         pool,
         job,
         action,
-        output.json,
         output.style(),
         run_dir,
         host_config_dirs,
-    )?;
-    Ok(CommandOutcome::from_exit_code(code))
+    )
 }
 
 /// Route a parsed `ferraid` command line and return a structured
@@ -712,20 +710,16 @@ pub fn dispatch(cli: Cli) -> Result<CommandOutcome> {
             all,
             scan_disks,
             scan_dir,
-        } => {
-            let code = crate::cli_control::cmd_status(
-                pool.as_deref(),
-                all,
-                scan_disks,
-                output.plain,
-                output.color,
-                output.json,
-                scan_dir.as_deref(),
-                run_dir.as_deref(),
-                &host_config_dirs,
-            )?;
-            Ok(CommandOutcome::from_exit_code(code))
-        }
+        } => crate::cli_control::cmd_status(
+            pool.as_deref(),
+            all,
+            scan_disks,
+            output.plain,
+            output.color,
+            scan_dir.as_deref(),
+            run_dir.as_deref(),
+            &host_config_dirs,
+        ),
         Command::Top { pool, interval } => {
             let code = crate::cli_control::cmd_top(
                 pool.as_deref(),
@@ -743,65 +737,53 @@ pub fn dispatch(cli: Cli) -> Result<CommandOutcome> {
             follow,
             since,
             limit,
-        } => {
-            let code = crate::cli_control::cmd_events(
-                pool.as_deref(),
-                follow,
-                since,
-                limit,
-                output.json,
-                output.style(),
-                run_dir.as_deref(),
-                &host_config_dirs,
-            )?;
-            Ok(CommandOutcome::from_exit_code(code))
-        }
+        } => crate::cli_control::cmd_events(
+            pool.as_deref(),
+            follow,
+            since,
+            limit,
+            output.json,
+            output.style(),
+            run_dir.as_deref(),
+            &host_config_dirs,
+        ),
         Command::Up {
             pool,
             foreground,
             serve,
-        } => {
-            crate::cli_daemon::cmd_up(
-                serve.into_service_config(pool, run_dir, host_config_dirs),
-                foreground,
-                output.json,
-            )?;
-            Ok(CommandOutcome::from_exit_code(EXIT_OK))
-        }
+        } => crate::cli_daemon::cmd_up(
+            serve.into_service_config(pool, run_dir, host_config_dirs),
+            foreground,
+            output.json,
+        ),
         Command::Down {
             pool,
             force,
             timeout,
             by_ferraid_dir,
-        } => {
-            let code = crate::cli_control::cmd_down(
-                &pool,
-                force,
-                timeout,
-                run_dir.as_deref(),
-                &host_config_dirs,
-                by_ferraid_dir.as_deref(),
-                output.json,
-                output.style(),
-            )?;
-            Ok(CommandOutcome::from_exit_code(code))
-        }
+        } => crate::cli_control::cmd_down(
+            &pool,
+            force,
+            timeout,
+            run_dir.as_deref(),
+            &host_config_dirs,
+            by_ferraid_dir.as_deref(),
+            output.json,
+            output.style(),
+        ),
         Command::Scrub {
             pool,
             verify_only,
             no_wait,
-        } => {
-            let code = crate::cli_control::cmd_scrub(
-                pool.as_deref(),
-                verify_only,
-                no_wait,
-                output.json,
-                output.style(),
-                run_dir.as_deref(),
-                &host_config_dirs,
-            )?;
-            Ok(CommandOutcome::from_exit_code(code))
-        }
+        } => crate::cli_control::cmd_scrub(
+            pool.as_deref(),
+            verify_only,
+            no_wait,
+            output.json,
+            output.style(),
+            run_dir.as_deref(),
+            &host_config_dirs,
+        ),
         Command::Cancel { pool, job } => dispatch_job_control(
             &pool,
             job,
@@ -826,28 +808,21 @@ pub fn dispatch(cli: Cli) -> Result<CommandOutcome> {
             run_dir.as_deref(),
             &host_config_dirs,
         ),
-        Command::Serve { pool_guid, serve } => {
-            crate::cli_daemon::cmd_serve(
-                pool_guid,
-                serve.into_service_config(pool_guid.to_hex(), run_dir, host_config_dirs),
-            )?;
-            Ok(CommandOutcome::from_exit_code(EXIT_OK))
-        }
+        Command::Serve { pool_guid, serve } => crate::cli_daemon::cmd_serve(
+            pool_guid,
+            serve.into_service_config(pool_guid.to_hex(), run_dir, host_config_dirs),
+        ),
         Command::Pool { action } => match action {
             PoolCommand::List {
                 scan_dir,
                 scan_disks,
-            } => {
-                let code = crate::cli_control::cmd_pool_list(
-                    scan_dir.as_deref(),
-                    run_dir.as_deref(),
-                    &host_config_dirs,
-                    scan_disks,
-                    output.json,
-                    output.style(),
-                )?;
-                Ok(CommandOutcome::from_exit_code(code))
-            }
+            } => crate::cli_control::cmd_pool_list(
+                scan_dir.as_deref(),
+                run_dir.as_deref(),
+                &host_config_dirs,
+                scan_disks,
+                output.style(),
+            ),
             PoolCommand::Create {
                 pool,
                 data,
@@ -873,7 +848,7 @@ pub fn dispatch(cli: Cli) -> Result<CommandOutcome> {
                     intent_log_dir,
                     ..Default::default()
                 };
-                let code = crate::cli_offline::cmd_pool_create(
+                crate::cli_offline::cmd_pool_create(
                     &pool,
                     &data,
                     &parity,
@@ -881,8 +856,7 @@ pub fn dispatch(cli: Cli) -> Result<CommandOutcome> {
                     region_size,
                     &opts,
                     confirm.into_confirm(output),
-                )?;
-                Ok(CommandOutcome::from_exit_code(code))
+                )
             }
             PoolCommand::Import {
                 pool_or_guid,
@@ -890,68 +864,56 @@ pub fn dispatch(cli: Cli) -> Result<CommandOutcome> {
                 scan_dir,
                 trust_existing_parity,
                 confirm,
-            } => {
-                let code = crate::cli_offline::cmd_pool_import(
-                    &pool_or_guid,
-                    &device,
-                    scan_dir,
-                    trust_existing_parity,
-                    &host_config_dirs,
-                    run_dir.as_deref(),
-                    confirm.into_confirm(output),
-                )?;
-                Ok(CommandOutcome::from_exit_code(code))
-            }
+            } => crate::cli_offline::cmd_pool_import(
+                &pool_or_guid,
+                &device,
+                scan_dir,
+                trust_existing_parity,
+                &host_config_dirs,
+                run_dir.as_deref(),
+                confirm.into_confirm(output),
+            ),
             PoolCommand::Rename {
                 pool,
                 new_name,
                 device,
                 scan_dir,
                 confirm,
-            } => {
-                let code = crate::cli_offline::cmd_pool_rename(
-                    &pool,
-                    &new_name,
-                    &device,
-                    scan_dir,
-                    run_dir.as_deref(),
-                    &host_config_dirs,
-                    confirm.into_confirm(output),
-                )?;
-                Ok(CommandOutcome::from_exit_code(code))
-            }
+            } => crate::cli_offline::cmd_pool_rename(
+                &pool,
+                &new_name,
+                &device,
+                scan_dir,
+                run_dir.as_deref(),
+                &host_config_dirs,
+                confirm.into_confirm(output),
+            ),
             PoolCommand::Recover {
                 pool,
                 device,
                 scan_dir,
                 confirm,
-            } => {
-                let code = crate::cli_offline::cmd_pool_recover(
-                    &pool,
-                    &device,
-                    scan_dir,
-                    run_dir.as_deref(),
-                    &host_config_dirs,
-                    confirm.into_confirm(output),
-                )?;
-                Ok(CommandOutcome::from_exit_code(code))
-            }
+            } => crate::cli_offline::cmd_pool_recover(
+                &pool,
+                &device,
+                scan_dir,
+                run_dir.as_deref(),
+                &host_config_dirs,
+                confirm.into_confirm(output),
+            ),
         },
         Command::Disk { action } => match action {
             DiskCommand::Fail {
                 pool,
                 disk,
                 confirm,
-            } => {
-                let code = crate::cli_control::cmd_disk_fail(
-                    &pool,
-                    &disk,
-                    confirm.into_confirm(output),
-                    run_dir.as_deref(),
-                    &host_config_dirs,
-                )?;
-                Ok(CommandOutcome::from_exit_code(code))
-            }
+            } => crate::cli_control::cmd_disk_fail(
+                &pool,
+                &disk,
+                confirm.into_confirm(output),
+                run_dir.as_deref(),
+                &host_config_dirs,
+            ),
             DiskCommand::Replace {
                 pool,
                 old,
@@ -959,35 +921,29 @@ pub fn dispatch(cli: Cli) -> Result<CommandOutcome> {
                 no_wait,
                 force,
                 confirm,
-            } => {
-                let code = crate::cli_control::cmd_disk_replace(
-                    &pool,
-                    &old,
-                    &new_dev,
-                    no_wait,
-                    force,
-                    confirm.into_confirm(output),
-                    run_dir.as_deref(),
-                    &host_config_dirs,
-                )?;
-                Ok(CommandOutcome::from_exit_code(code))
-            }
+            } => crate::cli_control::cmd_disk_replace(
+                &pool,
+                &old,
+                &new_dev,
+                no_wait,
+                force,
+                confirm.into_confirm(output),
+                run_dir.as_deref(),
+                &host_config_dirs,
+            ),
             DiskCommand::Reattach {
                 pool,
                 disk,
                 no_wait,
                 confirm,
-            } => {
-                let code = crate::cli_control::cmd_disk_reattach(
-                    &pool,
-                    &disk,
-                    no_wait,
-                    confirm.into_confirm(output),
-                    run_dir.as_deref(),
-                    &host_config_dirs,
-                )?;
-                Ok(CommandOutcome::from_exit_code(code))
-            }
+            } => crate::cli_control::cmd_disk_reattach(
+                &pool,
+                &disk,
+                no_wait,
+                confirm.into_confirm(output),
+                run_dir.as_deref(),
+                &host_config_dirs,
+            ),
             DiskCommand::Add {
                 pool,
                 data,
@@ -1010,7 +966,7 @@ pub fn dispatch(cli: Cli) -> Result<CommandOutcome> {
                     intent_log_dir,
                     run_dir: run_dir.clone(),
                 };
-                let code = crate::cli_offline::cmd_disk_add(
+                crate::cli_offline::cmd_disk_add(
                     &pool,
                     &data,
                     &device,
@@ -1018,8 +974,7 @@ pub fn dispatch(cli: Cli) -> Result<CommandOutcome> {
                     run_dir.as_deref(),
                     &opts,
                     confirm.into_confirm(output),
-                )?;
-                Ok(CommandOutcome::from_exit_code(code))
+                )
             }
             DiskCommand::Remove {
                 pool,
@@ -1035,7 +990,7 @@ pub fn dispatch(cli: Cli) -> Result<CommandOutcome> {
                     intent_log_dir,
                     run_dir: run_dir.clone(),
                 };
-                let code = crate::cli_offline::cmd_disk_remove(
+                crate::cli_offline::cmd_disk_remove(
                     &pool,
                     &disk,
                     &device,
@@ -1044,25 +999,21 @@ pub fn dispatch(cli: Cli) -> Result<CommandOutcome> {
                     run_dir.as_deref(),
                     &opts,
                     confirm.into_confirm(output),
-                )?;
-                Ok(CommandOutcome::from_exit_code(code))
+                )
             }
             DiskCommand::Wipe {
                 devices,
                 confirm_pool,
                 force,
                 confirm,
-            } => {
-                let code = crate::cli_offline::cmd_disk_wipe(
-                    &devices,
-                    &confirm_pool,
-                    force,
-                    run_dir.as_deref(),
-                    &host_config_dirs,
-                    confirm.into_confirm(output),
-                )?;
-                Ok(CommandOutcome::from_exit_code(code))
-            }
+            } => crate::cli_offline::cmd_disk_wipe(
+                &devices,
+                &confirm_pool,
+                force,
+                run_dir.as_deref(),
+                &host_config_dirs,
+                confirm.into_confirm(output),
+            ),
             DiskCommand::Rebind {
                 pool,
                 disk,
@@ -1070,35 +1021,28 @@ pub fn dispatch(cli: Cli) -> Result<CommandOutcome> {
                 device,
                 force,
                 confirm,
-            } => {
-                let code = crate::cli_offline::cmd_disk_rebind(
-                    &pool,
-                    &disk,
-                    &dev,
-                    &device,
-                    force,
-                    run_dir.as_deref(),
-                    &host_config_dirs,
-                    confirm.into_confirm(output),
-                )?;
-                Ok(CommandOutcome::from_exit_code(code))
-            }
+            } => crate::cli_offline::cmd_disk_rebind(
+                &pool,
+                &disk,
+                &dev,
+                &device,
+                force,
+                run_dir.as_deref(),
+                &host_config_dirs,
+                confirm.into_confirm(output),
+            ),
         },
         Command::InspectConfig {
             target,
             device,
             scan_dir,
-        } => {
-            let code = crate::inspect_config::cmd_inspect_config(
-                &target,
-                &device,
-                scan_dir.as_deref(),
-                &host_config_dirs,
-                output.json,
-                output.style(),
-            )?;
-            Ok(CommandOutcome::from_exit_code(code))
-        }
+        } => crate::inspect_config::cmd_inspect_config(
+            &target,
+            &device,
+            scan_dir.as_deref(),
+            &host_config_dirs,
+            output.style(),
+        ),
         Command::Internal { action } => match action {
             InternalCommand::UdevLink { devname } => {
                 pool_service::cmd_udev_link(&devname, run_dir.as_deref())?;

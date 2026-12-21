@@ -89,6 +89,20 @@ fn cli_run(binary: &Path, args: &[&std::ffi::OsStr]) -> (Option<i32>, String, St
     (out.status.code(), stdout, combined)
 }
 
+/// Parse a `CliJsonEnvelope` from stdout, asserting outer `status` and
+/// `exit_code`, and return the nested `data` payload.
+fn parse_json_envelope(
+    stdout: &str,
+    expected_status: &str,
+    expected_code: u64,
+) -> serde_json::Value {
+    let env: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("stdout must parse as CliJsonEnvelope");
+    assert_eq!(env["status"], expected_status, "envelope:\n{stdout}");
+    assert_eq!(env["exit_code"], expected_code, "envelope:\n{stdout}");
+    env["data"].clone()
+}
+
 // ---- raw-marker data oracle ------------------------------------------------
 
 const MARK_OFF: u64 = 8 * 1024 * 1024;
@@ -231,8 +245,7 @@ fn pool_cli_end_to_end() {
         ],
     );
     assert_eq!(lcode, Some(0), "stopped pool list --json failed:\n{lcomb}");
-    let list_items: serde_json::Value =
-        serde_json::from_str(ljout.trim()).expect("pool list --json must parse");
+    let list_items = parse_json_envelope(&ljout, "ok", 0);
     let list_arr = list_items
         .as_array()
         .expect("pool list --json must be an array");
@@ -302,8 +315,14 @@ fn pool_cli_end_to_end() {
             "online pool list --json exit {:?}:\n{ol_comb}",
             ol_code
         );
-        let ol_items: serde_json::Value =
+        let ol_env: serde_json::Value =
             serde_json::from_str(ol_jout.trim()).expect("online pool list --json must parse");
+        assert!(
+            matches!(ol_env["status"].as_str(), Some("ok" | "attention")),
+            "online pool list envelope:\n{ol_jout}"
+        );
+        assert_eq!(ol_env["exit_code"].as_i64(), ol_code.map(i64::from));
+        let ol_items = ol_env["data"].clone();
         let ol_entry = ol_items
             .as_array()
             .expect("pool list --json array")
@@ -367,8 +386,11 @@ fn pool_cli_end_to_end() {
             ],
         );
         assert_eq!(jcode, code, "JSON and human exit codes must match");
-        let parsed: ferraid_proto::rpc::StatusInfo =
-            serde_json::from_str(jout.trim()).expect("status --json must parse as StatusInfo");
+        let jenv: serde_json::Value =
+            serde_json::from_str(jout.trim()).expect("status --json must parse as CliJsonEnvelope");
+        assert_eq!(jenv["exit_code"].as_i64(), jcode.map(i64::from));
+        let parsed: ferraid_proto::rpc::StatusInfo = serde_json::from_value(jenv["data"].clone())
+            .expect("status --json data must parse as StatusInfo");
         assert_eq!(parsed.status.state, ArrayState::Healthy);
         assert_eq!(parsed.status.members.len(), 3);
 
@@ -440,9 +462,7 @@ fn pool_cli_end_to_end() {
             ],
         );
         assert_eq!(nw_code, Some(0), "scrub --no-wait --json:\n{nw_comb}");
-        let nw_val: serde_json::Value =
-            serde_json::from_str(nw_jout.trim()).expect("parse scrub --no-wait --json");
-        assert_eq!(nw_val["status"], "accepted");
+        let nw_val = parse_json_envelope(&nw_jout, "ok", 0);
         assert_eq!(nw_val["pool"], POOL);
         assert_eq!(nw_val["job"], "scrub");
         assert_eq!(nw_val["waited"], false);
@@ -472,14 +492,12 @@ fn pool_cli_end_to_end() {
             ],
         );
         assert_eq!(vcode, Some(0), "scrub --verify-only --json:\n{vcomb}");
-        let vval: serde_json::Value =
-            serde_json::from_str(vjout.trim()).expect("parse scrub --verify-only --json");
-        assert_eq!(vval["status"], "ok");
+        let vval = parse_json_envelope(&vjout, "ok", 0);
         assert_eq!(vval["pool"], POOL);
         assert_eq!(vval["job"], "verify");
         assert_eq!(vval["waited"], true);
         assert_eq!(vval["mismatched_granules"], 0);
-        assert_eq!(vval["exit_code"], 0);
+        assert_eq!(vval["terminal"]["state"], "succeeded");
 
         // Write durable marker through vdev0.
         write_marker(Path::new(&daemon.vdev_paths[0]), MARK_OFF, &marker(0x4D))
@@ -527,11 +545,8 @@ fn pool_cli_end_to_end() {
             ],
         );
         assert_eq!(dcode, Some(0), "down --json:\n{dcomb}");
-        let dval: serde_json::Value =
-            serde_json::from_str(djout.trim()).expect("parse down --json");
-        assert_eq!(dval["status"], "ok");
+        let dval = parse_json_envelope(&djout, "ok", 0);
         assert_eq!(dval["pool"], POOL);
-        assert_eq!(dval["exit_code"], 0);
         daemon
             .wait_exit(Duration::from_secs(30))
             .expect("daemon #1 exits");
@@ -625,8 +640,9 @@ fn pool_cli_end_to_end() {
             ],
         );
         assert_eq!(code, Some(2), "degraded status must exit 2:\n{jout}");
+        let st_data = parse_json_envelope(&jout, "attention", 2);
         let st_info: ferraid_proto::rpc::StatusInfo =
-            serde_json::from_str(jout.trim()).expect("parse status json");
+            serde_json::from_value(st_data).expect("parse status json data");
         assert_eq!(st_info.status.state, ArrayState::Degraded);
         let d1_prefix = st_info
             .status
@@ -910,11 +926,8 @@ fn status_exit_codes() {
         ],
     );
     assert_eq!(down_code, Some(0), "down --json failed:\n{down_comb}");
-    let down_val: serde_json::Value =
-        serde_json::from_str(down_jout.trim()).expect("parse down --json");
-    assert_eq!(down_val["status"], "ok");
+    let down_val = parse_json_envelope(&down_jout, "ok", 0);
     assert_eq!(down_val["pool"], POOL3);
-    assert_eq!(down_val["exit_code"], 0);
     daemon
         .wait_exit(Duration::from_secs(30))
         .expect("daemon exits");
@@ -953,8 +966,7 @@ fn status_exit_codes() {
         Some(2),
         "stopped degraded `pool list --json` must exit 2:\n{splj_comb}"
     );
-    let spl_items: serde_json::Value =
-        serde_json::from_str(splj_out.trim()).expect("parse stopped pool list --json");
+    let spl_items = parse_json_envelope(&splj_out, "attention", 2);
     let spl_entry = spl_items
         .as_array()
         .expect("pool list --json must be an array")
@@ -996,8 +1008,7 @@ fn status_exit_codes() {
         Some(2),
         "stopped degraded `status --json` must exit 2:\n{sstj_comb}"
     );
-    let sst_val: serde_json::Value =
-        serde_json::from_str(sstj_out.trim()).expect("parse stopped status --json");
+    let sst_val = parse_json_envelope(&sstj_out, "attention", 2);
     assert_eq!(sst_val["name"], POOL3);
     assert_eq!(sst_val["status"], "stopped");
     assert_eq!(sst_val["exit_code"], 2);
@@ -1596,8 +1607,7 @@ fn unprivileged_pool_list_and_scan_disks_guard() {
         Some(0),
         "unprivileged `pool list --json` must exit 0:\n{json_comb}"
     );
-    let parsed: serde_json::Value =
-        serde_json::from_str(json_out.trim()).expect("unprivileged pool list --json must parse");
+    let parsed = parse_json_envelope(&json_out, "ok", 0);
     assert!(
         parsed.is_array(),
         "expected JSON array from pool list --json:\n{json_out}"
@@ -1750,9 +1760,7 @@ fn gpt_intent_log_dir_and_job_control_json() {
                     ],
                 );
                 assert_eq!(sc, Some(0), "scrub --no-wait --json failed:\n{scomb}");
-                let sv: serde_json::Value =
-                    serde_json::from_str(sj.trim()).expect("parse scrub --no-wait --json");
-                assert_eq!(sv["status"], "accepted");
+                let sv = parse_json_envelope(&sj, "ok", 0);
                 assert_eq!(sv["pool"], INT_POOL);
                 assert_eq!(sv["job"], "scrub");
                 assert_eq!(sv["waited"], false);
@@ -1771,7 +1779,7 @@ fn gpt_intent_log_dir_and_job_control_json() {
                     ],
                 );
                 if pc == Some(0) {
-                    return serde_json::from_str(pj.trim()).expect("parse pause --json");
+                    return parse_json_envelope(&pj, "ok", 0);
                 }
                 assert!(
                     pcomb.contains("no scrub job is currently running"),
@@ -1782,7 +1790,6 @@ fn gpt_intent_log_dir_and_job_control_json() {
         };
 
         let pause_val = start_and_pause_scrub();
-        assert_eq!(pause_val["status"], "ok");
         assert_eq!(pause_val["pool"], INT_POOL);
         assert_eq!(pause_val["job"], "scrub");
         assert_eq!(pause_val["action"], "pause");
@@ -1802,9 +1809,7 @@ fn gpt_intent_log_dir_and_job_control_json() {
             ],
         );
         assert_eq!(rc, Some(0), "resume --json failed:\n{rcomb}");
-        let resume_val: serde_json::Value =
-            serde_json::from_str(rj.trim()).expect("parse resume --json");
-        assert_eq!(resume_val["status"], "ok");
+        let resume_val = parse_json_envelope(&rj, "ok", 0);
         assert_eq!(resume_val["pool"], INT_POOL);
         assert_eq!(resume_val["job"], "scrub");
         assert_eq!(resume_val["action"], "resume");
@@ -1826,7 +1831,7 @@ fn gpt_intent_log_dir_and_job_control_json() {
                 ],
             );
             if cc == Some(0) {
-                serde_json::from_str(cj.trim()).expect("parse cancel --json")
+                parse_json_envelope(&cj, "ok", 0)
             } else {
                 assert!(
                     ccomb.contains("no scrub job is currently running"),
@@ -1847,10 +1852,9 @@ fn gpt_intent_log_dir_and_job_control_json() {
                     ],
                 );
                 assert_eq!(cc2, Some(0), "cancel paused scrub --json failed:\n{ccomb2}");
-                serde_json::from_str(cj2.trim()).expect("parse cancel --json")
+                parse_json_envelope(&cj2, "ok", 0)
             }
         };
-        assert_eq!(cancel_val["status"], "ok");
         assert_eq!(cancel_val["pool"], INT_POOL);
         assert_eq!(cancel_val["job"], "scrub");
         assert_eq!(cancel_val["action"], "cancel");
@@ -1874,12 +1878,11 @@ fn gpt_intent_log_dir_and_job_control_json() {
             ],
         );
         assert_eq!(fc, Some(0), "full scrub --json failed:\n{fcomb}");
-        let fval: serde_json::Value =
-            serde_json::from_str(fj.trim()).expect("parse full scrub --json");
-        assert_eq!(fval["status"], "ok");
+        let fval = parse_json_envelope(&fj, "ok", 0);
         assert_eq!(fval["job"], "scrub");
         assert_eq!(fval["repaired_parity"], 0);
         assert_eq!(fval["aborted"], false);
+        assert_eq!(fval["terminal"]["state"], "succeeded");
 
         let (vc, vj, vcomb) = cli_run(
             &binary,
@@ -1895,12 +1898,10 @@ fn gpt_intent_log_dir_and_job_control_json() {
             ],
         );
         assert_eq!(vc, Some(0), "scrub --verify-only --json failed:\n{vcomb}");
-        let vval: serde_json::Value =
-            serde_json::from_str(vj.trim()).expect("parse scrub --verify-only --json");
-        assert_eq!(vval["status"], "ok");
+        let vval = parse_json_envelope(&vj, "ok", 0);
         assert_eq!(vval["job"], "verify");
         assert_eq!(vval["mismatched_granules"], 0);
-        assert_eq!(vval["exit_code"], 0);
+        assert_eq!(vval["terminal"]["state"], "succeeded");
 
         let (dc, dj, dcomb) = cli_run(
             &binary,
@@ -1915,10 +1916,8 @@ fn gpt_intent_log_dir_and_job_control_json() {
             ],
         );
         assert_eq!(dc, Some(0), "down --json failed:\n{dcomb}");
-        let dval: serde_json::Value = serde_json::from_str(dj.trim()).expect("parse down --json");
-        assert_eq!(dval["status"], "ok");
+        let dval = parse_json_envelope(&dj, "ok", 0);
         assert_eq!(dval["pool"], INT_POOL);
-        assert_eq!(dval["exit_code"], 0);
         daemon
             .wait_exit(Duration::from_secs(30))
             .expect("intpool daemon exits");

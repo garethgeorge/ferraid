@@ -21,7 +21,8 @@ use ferraid_proto::rpc::{ArrayEvent, RpcErrorCode, RpcRequest, RpcResponse, Stat
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
-use ferraid_control::control::ipc::{self, EventsReply, IpcClient};
+use crate::cli_control::EventCursor;
+use ferraid_control::control::ipc::{self, IpcClient};
 use ferraid_control::control::pool_service::KnownPool;
 
 pub use state::{AppState, ConfirmModal, PoolSession, READ_ONLY_NOTICE, TimeWindow, TuiAction};
@@ -65,37 +66,6 @@ fn sleep_interruptible(stop: &AtomicBool, total: Duration) {
     }
 }
 
-fn advance_status_boot_id(boot_id: u64, last_boot_id: &mut Option<u64>, cursor: &mut Option<u64>) {
-    if last_boot_id.is_some_and(|prev| prev != boot_id) {
-        *cursor = None;
-    }
-    *last_boot_id = Some(boot_id);
-}
-
-fn advance_event_cursor(
-    reply: &EventsReply,
-    last_boot_id: &mut Option<u64>,
-    cursor: &mut Option<u64>,
-) -> (bool, bool) {
-    if last_boot_id.is_some_and(|prev| prev != reply.boot_id) {
-        *last_boot_id = Some(reply.boot_id);
-        let had_stale_cursor = cursor.is_some();
-        *cursor = None;
-        if had_stale_cursor {
-            return (true, false);
-        }
-    } else {
-        *last_boot_id = Some(reply.boot_id);
-    }
-    let prev_cursor = *cursor;
-    let max_event_seq = reply.events.last().map_or(0, |e| e.seq);
-    let next_seq = reply.latest_seq.max(max_event_seq);
-    let new_cursor = Some(cursor.unwrap_or(0).max(next_seq));
-    let had_new_events = !reply.events.is_empty() && new_cursor != prev_cursor;
-    *cursor = new_cursor;
-    (false, had_new_events)
-}
-
 fn spawn_poller_thread(
     pool_idx: usize,
     admin_sock: PathBuf,
@@ -107,8 +77,7 @@ fn spawn_poller_thread(
     let _ = std::thread::Builder::new()
         .name(format!("ferraid-tui-poll-{pool_idx}"))
         .spawn(move || {
-            let mut cursor: Option<u64> = None;
-            let mut last_boot_id: Option<u64> = None;
+            let mut cursor = EventCursor::new(None);
             while !stop.load(Ordering::Acquire) {
                 let Ok(client) = IpcClient::connect_read_only(&admin_sock, &mon_sock) else {
                     if stop.load(Ordering::Acquire) {
@@ -121,14 +90,14 @@ fn spawn_poller_thread(
                     sleep_interruptible(&stop, Duration::from_millis(500));
                     continue;
                 };
-                match client.call(&RpcRequest::Status) {
-                    Ok(RpcResponse::Status(info)) => {
-                        advance_status_boot_id(info.boot_id, &mut last_boot_id, &mut cursor);
+                match client.status() {
+                    Ok(info) => {
+                        cursor.observe_boot_id(info.boot_id);
                         if tx.send(PollMsg::Status(pool_idx, Box::new(info))).is_err() {
                             return;
                         }
                     }
-                    Ok(_) | Err(_) => {
+                    Err(_) => {
                         if stop.load(Ordering::Acquire) {
                             return;
                         }
@@ -159,26 +128,25 @@ fn spawn_poller_thread(
                         }
                         rem.min(interval_ms)
                     };
-                    match client.events(cursor, None, Some(wait_ms)) {
+                    match client.events(cursor.seq(), None, Some(wait_ms)) {
                         Ok(reply) => {
-                            let (boot_changed, had_new_events) =
-                                advance_event_cursor(&reply, &mut last_boot_id, &mut cursor);
-                            if boot_changed {
+                            let step = cursor.advance(&reply);
+                            if step.boot_changed {
                                 break;
                             }
                             let is_empty = reply.events.is_empty();
-                            if (!is_empty || reply.missed > 0)
+                            if (!is_empty || step.missed > 0)
                                 && tx
                                     .send(PollMsg::Events {
                                         pool_idx,
                                         events: reply.events,
-                                        missed: reply.missed,
+                                        missed: step.missed,
                                     })
                                     .is_err()
                             {
                                 return;
                             }
-                            if is_empty || !had_new_events {
+                            if is_empty || !step.had_new_events {
                                 break;
                             }
                         }
@@ -331,6 +299,7 @@ mod tests {
     use super::*;
     use crate::test_support::{sample_mounted_vdev, sample_status_info, with_boot_uptime};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ferraid_control::control::ipc::EventsReply;
     use ferraid_core::array::{OpKind, OpUnit, Progress, RebuildReport};
     use ferraid_core::disk_ref::DiskRef;
     use ferraid_core::meta::Guid;
@@ -633,13 +602,12 @@ mod tests {
 
     #[test]
     fn poller_cursor_advances_and_resets_on_boot_id_change() {
-        let mut last_boot_id = None;
-        let mut cursor = None;
+        let mut cursor = EventCursor::new(None);
 
         // Initial boot_id=10 Status leaves cursor at None.
-        advance_status_boot_id(10, &mut last_boot_id, &mut cursor);
-        assert_eq!(last_boot_id, Some(10));
-        assert_eq!(cursor, None);
+        cursor.observe_boot_id(10);
+        assert_eq!(cursor.boot_id(), Some(10));
+        assert_eq!(cursor.seq(), None);
 
         // Events reply on boot_id=10 advances cursor to seq=42.
         let reply1 = EventsReply {
@@ -655,15 +623,13 @@ mod tests {
             missed: 0,
             boot_id: 10,
         };
-        assert_eq!(
-            advance_event_cursor(&reply1, &mut last_boot_id, &mut cursor),
-            (false, true)
-        );
-        assert_eq!(cursor, Some(42));
+        let step1 = cursor.advance(&reply1);
+        assert!(!step1.boot_changed && step1.had_new_events);
+        assert_eq!(cursor.seq(), Some(42));
 
         // Same boot_id=10 Status preserves cursor=42.
-        advance_status_boot_id(10, &mut last_boot_id, &mut cursor);
-        assert_eq!(cursor, Some(42));
+        cursor.observe_boot_id(10);
+        assert_eq!(cursor.seq(), Some(42));
 
         // Reboot detected in EventsReply (boot_id=11 while cursor=Some(42)) resets cursor=None
         // and signals boot_changed=true so poller re-fetches boot 11 cleanly.
@@ -673,12 +639,10 @@ mod tests {
             missed: 0,
             boot_id: 11,
         };
-        assert_eq!(
-            advance_event_cursor(&reply_reboot, &mut last_boot_id, &mut cursor),
-            (true, false)
-        );
-        assert_eq!(last_boot_id, Some(11));
-        assert_eq!(cursor, None);
+        let step_reboot = cursor.advance(&reply_reboot);
+        assert!(step_reboot.boot_changed && !step_reboot.had_new_events);
+        assert_eq!(cursor.boot_id(), Some(11));
+        assert_eq!(cursor.seq(), None);
 
         // Fresh EventsReply for boot_id=11 with cursor=None starts at seq=1 cleanly.
         let reply_new_boot = EventsReply {
@@ -696,16 +660,14 @@ mod tests {
             missed: 0,
             boot_id: 11,
         };
-        assert_eq!(
-            advance_event_cursor(&reply_new_boot, &mut last_boot_id, &mut cursor),
-            (false, true)
-        );
-        assert_eq!(cursor, Some(1));
+        let step_new = cursor.advance(&reply_new_boot);
+        assert!(!step_new.boot_changed && step_new.had_new_events);
+        assert_eq!(cursor.seq(), Some(1));
 
         // Reboot detected on Status (boot_id=12) also resets cursor=None.
-        advance_status_boot_id(12, &mut last_boot_id, &mut cursor);
-        assert_eq!(last_boot_id, Some(12));
-        assert_eq!(cursor, None);
+        cursor.observe_boot_id(12);
+        assert_eq!(cursor.boot_id(), Some(12));
+        assert_eq!(cursor.seq(), None);
     }
 
     #[test]

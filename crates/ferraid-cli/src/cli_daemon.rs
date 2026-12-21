@@ -6,6 +6,8 @@ use std::time::Duration;
 use anyhow::Result;
 use ferraid_core::meta::PoolGuid;
 
+use crate::output::CommandOutcome;
+use ferraid_control::control::errors::ExitClass;
 use ferraid_control::control::pool_service::{
     self, PoolService, PoolServiceConfig, RecoveryProgressTick,
 };
@@ -46,30 +48,29 @@ fn run_pool_service_with_tty_progress(
 }
 
 /// `ferraid serve <pool_guid>`: systemd template unit (`ferraid@.service`) worker.
-pub fn cmd_serve(pool_guid: PoolGuid, cfg: PoolServiceConfig) -> Result<()> {
-    run_pool_service_with_tty_progress(cfg, Some(pool_guid))
+pub fn cmd_serve(pool_guid: PoolGuid, cfg: PoolServiceConfig) -> Result<CommandOutcome> {
+    run_pool_service_with_tty_progress(cfg, Some(pool_guid))?;
+    Ok(CommandOutcome::AlreadyEmitted(ExitClass::Ok))
 }
 
 /// `ferraid up <pool>`: starts `ferraid@<guid>.service` or runs in-process with
 /// `--foreground`.
-pub fn cmd_up(cfg: PoolServiceConfig, foreground: bool, json: bool) -> Result<()> {
+pub fn cmd_up(cfg: PoolServiceConfig, foreground: bool, json: bool) -> Result<CommandOutcome> {
     if foreground {
-        return run_pool_service_with_tty_progress(cfg, None);
+        run_pool_service_with_tty_progress(cfg, None)?;
+        return Ok(CommandOutcome::AlreadyEmitted(ExitClass::Ok));
     }
     let outcome = pool_service::cmd_up_with_outcome(cfg, |unit, pool| {
         if !json {
             println!("starting systemd unit {unit} for pool '{pool}'...");
         }
     })?;
-    if json {
-        crate::cli_control::print_json(&serde_json::json!({
-            "status": "ok",
+    CommandOutcome::ok(
+        format!("pool '{}' is online ({})", outcome.pool, outcome.unit),
+        &serde_json::json!({
             "pool": outcome.pool,
             "array_guid": outcome.array_guid.to_hex(),
             "unit": outcome.unit,
-        }))?;
-    } else {
-        println!("pool '{}' is online ({})", outcome.pool, outcome.unit);
-    }
-    Ok(())
+        }),
+    )
 }

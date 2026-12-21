@@ -76,9 +76,8 @@ pub enum CommandOutcome {
         data: serde_json::Value,
     },
     /// Command streamed or rendered its own output directly (e.g. `top`,
-    /// `events -f`, `serve`, `up --foreground`, `internal udev-link`, or
-    /// commands awaiting `3F` envelope migration). `main.rs` emits nothing
-    /// extra and returns `exit_class.code()`.
+    /// `events -f`, `serve`, `up --foreground`, `internal udev-link`).
+    /// `main.rs` emits nothing extra and returns `exit_class.code()`.
     AlreadyEmitted(ExitClass),
 }
 
@@ -169,10 +168,8 @@ pub fn emit_outcome(outcome: &CommandOutcome, json: bool, out: &mut impl Write) 
 }
 
 /// Emit a classified CLI error centrally:
-/// - When `json == true` (and not `already_printed`), writes
-///   [`CliJsonErrorEnvelope`] to `out` (stdout).
-/// - Otherwise (and not `already_printed`), writes `Error: {err:#}` to `err_out`
-///   (stderr).
+/// - When `json == true`, writes [`CliJsonErrorEnvelope`] to `out` (stdout).
+/// - Otherwise, writes `Error: {err:#}` to `err_out` (stderr).
 ///
 /// Returns the classified numeric exit code (`1` or `3`).
 pub fn emit_error(
@@ -183,22 +180,20 @@ pub fn emit_error(
 ) -> u8 {
     let classified = classify_error(err);
     let exit_code = classified.exit_code();
-    if !classified.already_printed {
-        if json {
-            let env = CliJsonErrorEnvelope {
-                status: classified.exit_class,
-                exit_code,
-                error: classified.error,
-            };
-            if serde_json::to_writer_pretty(&mut *out, &env).is_ok() {
-                let _ = writeln!(out);
-                let _ = out.flush();
-            } else {
-                let _ = writeln!(err_out, "Error: {err:#}");
-            }
+    if json {
+        let env = CliJsonErrorEnvelope {
+            status: classified.exit_class,
+            exit_code,
+            error: classified.error,
+        };
+        if serde_json::to_writer_pretty(&mut *out, &env).is_ok() {
+            let _ = writeln!(out);
+            let _ = out.flush();
         } else {
             let _ = writeln!(err_out, "Error: {err:#}");
         }
+    } else {
+        let _ = writeln!(err_out, "Error: {err:#}");
     }
     exit_code
 }

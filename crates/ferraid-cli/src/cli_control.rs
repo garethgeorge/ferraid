@@ -1,8 +1,9 @@
-//! Control-plane RPC clients: `status` (single-pool, `--all`, `--watch`),
+//! Control-plane RPC clients: `status` (single-pool, `--all`),
 //! `top`, `events` (snapshot + `--follow`), `scrub` / `--verify-only`,
 //! cooperative job control (`cancel`/`pause`/`resume`), and online
 //! `PreviewPlan -> Execute` mutations (`disk fail`/`replace`/`reattach`).
 
+use std::fmt::Write as _;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -11,30 +12,130 @@ use anyhow::{Result, bail};
 use ferraid_core::array::{DiskHealth, OpKind};
 use ferraid_core::meta::{ConfigPlacement, MemberRole, MemberState};
 use ferraid_proto::rpc::{
-    ArrayLiveTotals, ConfirmFlags, ConflictReason, JobAction, PlanAction, RpcRequest, RpcResponse,
-    StatusInfo,
+    ArrayLiveTotals, ConfirmFlags, ConflictReason, JobAction, PlanAction, StatusInfo,
 };
-use ferraid_proto::status::{ArrayState, CompletedJob, JobOutcome};
+use ferraid_proto::status::{ArrayState, CompletedJob, JobOutcome, JobTerminalState};
 use ferraid_proto::telemetry::{DiskLiveRates, DiskOsRates};
 use serde::Serialize;
 
 use crate::cli::{PlanConfirmArgs, confirm_action_plan};
+use crate::output::CommandOutcome;
 use crate::render::{
     self, ColorMode, PoolHealthBadge, PoolSummary, ProgressReporter, RenderStyle,
     config_placement_str, human_bytes, human_duration_ms, human_rate, parity_coding_label,
     stdout_is_tty,
 };
 use crate::sampler::TelemetrySampler;
+use ferraid_control::control::errors::ExitClass;
 use ferraid_control::control::ipc::{self, IpcClient};
 use ferraid_control::control::pool_service::{
-    CliExitError, DownOutcome, EXIT_ATTENTION, EXIT_CONFLICT, EXIT_ERR, EXIT_OK, KnownPool,
-    MountedVdevsRefusal, discover_all_pools, discover_local_pools, down_pool, match_pool_in_list,
+    CliExitError, DownOutcome, EXIT_ATTENTION, EXIT_OK, KnownPool, MountedVdevsRefusal,
+    discover_all_pools, discover_local_pools, down_pool, is_root, match_pool_in_list,
     resolve_live_pool, resolve_live_pool_from,
 };
 use ferraid_datapath::disk::pool_lock::resolve_run_dir;
 use ferraid_datapath::disk::select::PoolLocality;
 
 const VANISH_GRACE: Duration = Duration::from_secs(5);
+
+/// Shared boot-aware event cursor for `ferraid events --follow` and `ferraid top`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct EventCursor {
+    cursor: Option<u64>,
+    last_boot_id: Option<u64>,
+}
+
+/// Outcome of advancing [`EventCursor`] with one [`ipc::EventsReply`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EventCursorStep {
+    pub(crate) boot_changed: bool,
+    pub(crate) had_new_events: bool,
+    pub(crate) missed: u64,
+}
+
+impl EventCursor {
+    pub(crate) fn new(since: Option<u64>) -> Self {
+        Self {
+            cursor: since,
+            last_boot_id: None,
+        }
+    }
+
+    pub(crate) fn seq(&self) -> Option<u64> {
+        self.cursor
+    }
+
+    #[cfg(test)]
+    pub(crate) fn boot_id(&self) -> Option<u64> {
+        self.last_boot_id
+    }
+
+    #[cfg(any(feature = "tui", test))]
+    pub(crate) fn observe_boot_id(&mut self, boot_id: u64) {
+        if self.last_boot_id.is_some_and(|prev| prev != boot_id) {
+            self.cursor = None;
+        }
+        self.last_boot_id = Some(boot_id);
+    }
+
+    pub(crate) fn advance(&mut self, reply: &ipc::EventsReply) -> EventCursorStep {
+        if self.last_boot_id.is_some_and(|prev| prev != reply.boot_id) {
+            self.last_boot_id = Some(reply.boot_id);
+            let had_stale_cursor = self.cursor.is_some();
+            self.cursor = None;
+            if had_stale_cursor {
+                return EventCursorStep {
+                    boot_changed: true,
+                    had_new_events: false,
+                    missed: 0,
+                };
+            }
+        } else {
+            self.last_boot_id = Some(reply.boot_id);
+        }
+        let prev_cursor = self.cursor;
+        let max_event_seq = reply.events.last().map_or(0, |e| e.seq);
+        let next_seq = reply.latest_seq.max(max_event_seq);
+        let new_cursor = Some(self.cursor.unwrap_or(0).max(next_seq));
+        let had_new_events = !reply.events.is_empty() && new_cursor != prev_cursor;
+        self.cursor = new_cursor;
+        EventCursorStep {
+            boot_changed: false,
+            had_new_events,
+            missed: reply.missed,
+        }
+    }
+}
+
+/// Single canonical exit-class mapping for completed background jobs (`P1-11`).
+///
+/// - `Succeeded`: `Attention` (2) if verify mismatches, rebuild read errors, or
+///   unrecoverable recovery granules occurred; otherwise `Ok` (0).
+/// - `Cancelled` | `Interrupted`: `Attention` (2).
+/// - `Failed { .. }`: `Error` (1).
+pub(crate) fn classify_completed_job(job: &CompletedJob) -> ExitClass {
+    match &job.terminal {
+        JobTerminalState::Failed { .. } => ExitClass::Error,
+        JobTerminalState::Cancelled | JobTerminalState::Interrupted => ExitClass::Attention,
+        JobTerminalState::Succeeded => match &job.outcome {
+            JobOutcome::Verify { report } if report.mismatched_granules > 0 => ExitClass::Attention,
+            JobOutcome::Rebuild { report, .. } if report.read_errors > 0 => ExitClass::Attention,
+            JobOutcome::Recovery { report } if report.unrecoverable_granules > 0 => {
+                ExitClass::Attention
+            }
+            _ => ExitClass::Ok,
+        },
+    }
+}
+
+fn job_heading(op_word: &str, terminal: &JobTerminalState) -> String {
+    match terminal {
+        JobTerminalState::Succeeded => format!("{op_word} complete:"),
+        JobTerminalState::Cancelled => format!("{op_word} cancelled:"),
+        JobTerminalState::Interrupted => format!("{op_word} interrupted:"),
+        JobTerminalState::Failed { message } => format!("{op_word} failed: {message}"),
+    }
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct WatchSample {
@@ -48,24 +149,16 @@ pub(crate) struct WatchSample {
 fn fetch_status(admin_sock: &Path, mon_sock: &Path) -> Result<(StatusInfo, PathBuf)> {
     let client = IpcClient::connect_read_only(admin_sock, mon_sock)?;
     let chosen = client.path().to_path_buf();
-    match client.call(&RpcRequest::Status)? {
-        RpcResponse::Status(info) => Ok((info, chosen)),
-        RpcResponse::Conflict(reason) => {
-            Err(CliExitError::conflict(format!("conflict: {reason:?}"), Some(reason)).into())
-        }
-        RpcResponse::Error { message, .. } => bail!("{message}"),
-        other => bail!("unexpected response: {other:?}"),
-    }
+    let info = client.status()?;
+    Ok((info, chosen))
 }
 
 fn fetch_status_watch(admin_sock: &Path, mon_sock: &Path) -> Result<StatusInfo> {
     let deadline = Instant::now() + VANISH_GRACE;
     loop {
-        match ipc::request_read_only(admin_sock, mon_sock, &RpcRequest::Status) {
-            Ok(RpcResponse::Status(info)) => return Ok(info),
-            Ok(RpcResponse::Error { message, .. }) => bail!("{message}"),
-            Ok(other) => bail!("unexpected response: {other:?}"),
-            Err(e) => {
+        match IpcClient::read_only(admin_sock, mon_sock).status() {
+            Ok(info) => return Ok(info),
+            Err(e) if e.is_disconnected() || matches!(e, ipc::RpcClientError::Timeout) => {
                 if Instant::now() >= deadline {
                     bail!(
                         "operation outcome unknown: the daemon stopped answering ({e}); \
@@ -75,6 +168,7 @@ fn fetch_status_watch(admin_sock: &Path, mon_sock: &Path) -> Result<StatusInfo> 
                 eprintln!("daemon not responding, retrying...");
                 std::thread::sleep(Duration::from_millis(500));
             }
+            Err(e) => return Err(e.into()),
         }
     }
 }
@@ -89,11 +183,6 @@ fn poll_interval() -> Duration {
 
 pub(crate) fn write_json<W: Write, T: Serialize>(out: &mut W, value: &T) -> Result<()> {
     writeln!(out, "{}", serde_json::to_string_pretty(value)?)?;
-    Ok(())
-}
-
-pub(crate) fn print_json<T: Serialize>(value: &T) -> Result<()> {
-    println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
 }
 
@@ -205,10 +294,27 @@ fn classify_offline_pool(kp: &KnownPool) -> OfflineHealth {
     OfflineHealth::Clean
 }
 
+enum PoolRuntimeState {
+    Online(Box<StatusInfo>),
+    Unreachable { pid: Option<u32>, error: String },
+    Stopped(OfflineHealth),
+}
+
 fn build_pool_summary(kp: &KnownPool) -> PoolSummary {
-    if kp.is_live
-        && let Ok((info, _chosen)) = fetch_status(&kp.admin_sock, &kp.mon_sock)
-    {
+    let runtime = if kp.is_live {
+        match fetch_status(&kp.admin_sock, &kp.mon_sock) {
+            Ok((info, _chosen)) => PoolRuntimeState::Online(Box::new(info)),
+            Err(e) => PoolRuntimeState::Unreachable {
+                pid: kp.runtime_meta.as_ref().map(|m| m.pid),
+                error: format!("{e:#}"),
+            },
+        }
+    } else {
+        PoolRuntimeState::Stopped(classify_offline_pool(kp))
+    };
+
+    if let PoolRuntimeState::Online(info) = runtime {
+        let info = *info;
         let st = &info.status;
         let outcome = render::status_outcome(st);
         let code = outcome.code();
@@ -285,9 +391,27 @@ fn build_pool_summary(kp: &KnownPool) -> PoolSummary {
     } else {
         format!("{total_disks} configured")
     };
-    let offline = classify_offline_pool(kp);
-    let exit_code = offline.exit_code();
-    let (status, locality, health_kind, health, note) = offline.into_summary_fields(&kp.pool_name);
+    let (status, locality, health_kind, health, note, exit_code) = match runtime {
+        PoolRuntimeState::Unreachable { pid, error } => {
+            let note = match pid {
+                Some(p) => format!("pid {p}: {error}"),
+                None => error,
+            };
+            (
+                "unreachable".into(),
+                "local".into(),
+                PoolHealthBadge::Fail,
+                "unreachable".into(),
+                note,
+                EXIT_ATTENTION,
+            )
+        }
+        PoolRuntimeState::Stopped(offline) => {
+            let (s, l, b, h, n) = offline.into_summary_fields(&kp.pool_name);
+            (s, l, b, h, n, offline.exit_code())
+        }
+        PoolRuntimeState::Online(_) => unreachable!("handled above"),
+    };
     let name = if kp.pool_name.is_empty() {
         "<unreadable>".into()
     } else {
@@ -310,8 +434,8 @@ fn build_pool_summary(kp: &KnownPool) -> PoolSummary {
     }
 }
 
-fn ensure_scan_disks_root_with_euid(scan_disks: bool, euid: libc::uid_t) -> Result<()> {
-    if scan_disks && euid != 0 {
+fn ensure_scan_disks_root_with_flag(scan_disks: bool, has_root: bool) -> Result<()> {
+    if scan_disks && !has_root {
         bail!(
             "--scan-disks requires root privileges (uid == 0) to probe block devices; \
              omit --scan-disks to list known pools"
@@ -321,10 +445,10 @@ fn ensure_scan_disks_root_with_euid(scan_disks: bool, euid: libc::uid_t) -> Resu
 }
 
 fn ensure_scan_disks_root(scan_disks: bool) -> Result<()> {
-    ensure_scan_disks_root_with_euid(scan_disks, unsafe { libc::geteuid() })
+    ensure_scan_disks_root_with_flag(scan_disks, is_root())
 }
 
-fn render_pool_list(pools: &[KnownPool], json: bool, style: RenderStyle) -> Result<u8> {
+fn render_pool_list(pools: &[KnownPool], style: RenderStyle) -> Result<CommandOutcome> {
     let summaries: Vec<PoolSummary> = pools.iter().map(build_pool_summary).collect();
     let worst_code = summaries
         .iter()
@@ -332,12 +456,8 @@ fn render_pool_list(pools: &[KnownPool], json: bool, style: RenderStyle) -> Resu
         .max()
         .unwrap_or(EXIT_OK);
 
-    if json {
-        print_json(&summaries)?;
-    } else {
-        print!("{}", render::format_pools_table(&summaries, style));
-    }
-    Ok(worst_code)
+    let human = render::format_pools_table(&summaries, style);
+    CommandOutcome::with_class(ExitClass::from_code(worst_code), Some(human), &summaries)
 }
 
 /// Multi-pool table listing (`ferraid status --all` / `ferraid pool list`).
@@ -348,17 +468,15 @@ pub fn cmd_pool_list(
     run_dir: Option<&Path>,
     host_config_dirs: &[PathBuf],
     scan_disks: bool,
-    json: bool,
     style: RenderStyle,
-) -> Result<u8> {
+) -> Result<CommandOutcome> {
     ensure_scan_disks_root(scan_disks)?;
     let run_dir = resolve_run_dir(run_dir);
     let pools = discover_all_pools(&run_dir, host_config_dirs, scan_dir, scan_disks)?;
-    render_pool_list(&pools, json, style)
+    render_pool_list(&pools, style)
 }
 
-/// Plain-TTY / piped fallback for `ferraid status --watch --plain` and
-/// `ferraid top --plain`.
+/// Plain-TTY / piped fallback for `ferraid top --plain`.
 fn run_watch_plain_with_io<W: Write>(
     admin_sock: &Path,
     mon_sock: &Path,
@@ -381,6 +499,7 @@ fn run_watch_plain_with_polls<W: Write>(
     let interval = Duration::from_millis(interval_ms.clamp(1_000, 60_000));
     let mut sampler = TelemetrySampler::default();
     let mut polls: usize = 0;
+    let mut next_tick = Instant::now();
 
     loop {
         if let Some(max) = max_polls
@@ -388,15 +507,8 @@ fn run_watch_plain_with_polls<W: Write>(
         {
             break;
         }
-        let mut info = match client.call(&RpcRequest::Status) {
-            Ok(RpcResponse::Status(info)) => info,
-            Ok(RpcResponse::Conflict(reason)) => {
-                return Err(
-                    CliExitError::conflict(format!("conflict: {reason:?}"), Some(reason)).into(),
-                );
-            }
-            Ok(RpcResponse::Error { message, .. }) => bail!("{message}"),
-            Ok(other) => bail!("unexpected response: {other:?}"),
+        let mut info = match client.status() {
+            Ok(info) => info,
             Err(e) if e.is_closed(polls > 0) => break,
             Err(e) => return Err(e.into()),
         };
@@ -433,7 +545,12 @@ fn run_watch_plain_with_polls<W: Write>(
         if max_polls.is_some_and(|max| polls >= max) {
             break;
         }
-        std::thread::sleep(interval);
+        next_tick += interval;
+        if let Some(rem) = next_tick.checked_duration_since(Instant::now()) {
+            std::thread::sleep(rem);
+        } else {
+            next_tick = Instant::now();
+        }
     }
     Ok(EXIT_OK)
 }
@@ -503,11 +620,10 @@ pub fn cmd_status(
     scan_disks: bool,
     plain: bool,
     color: ColorMode,
-    json: bool,
     scan_dir: Option<&Path>,
     run_dir: Option<&Path>,
     host_config_dirs: &[PathBuf],
-) -> Result<u8> {
+) -> Result<CommandOutcome> {
     ensure_scan_disks_root(scan_disks)?;
     let style = RenderStyle::resolve(color, plain);
 
@@ -518,7 +634,6 @@ pub fn cmd_status(
             Some(&resolved_run_dir),
             host_config_dirs,
             scan_disks,
-            json,
             style,
         );
     }
@@ -529,45 +644,38 @@ pub fn cmd_status(
     } else {
         let locals = discover_local_pools(&resolved_run_dir, host_config_dirs);
         if pool.is_none() && locals.len() != 1 {
-            return render_pool_list(&locals, json, style);
+            return render_pool_list(&locals, style);
         }
         match_pool_in_list(&locals, pool, true)?.clone()
     };
     if target.is_live {
         let (info, chosen_sock) = fetch_status(&target.admin_sock, &target.mon_sock)?;
-        if json {
-            print_json(&info)?;
-            return Ok(render::status_outcome(&info.status).code());
-        }
-        return Ok(render::render_status(&info, &chosen_sock, style).code());
+        let (human, outcome) = render::format_status_styled(&info, &chosen_sock, style);
+        return CommandOutcome::with_class(
+            ExitClass::from_code(outcome.code()),
+            Some(human),
+            &info,
+        );
     }
 
     // Stopped local (or scanned foreign) pool view.
-    if !json && let Some(ref meta) = target.meta {
-        print!(
-            "{}",
-            render::format_offline_pool(&render::OfflinePoolView {
-                array_guid: target.pool_guid,
-                meta,
-                seqno: target.config_seqno,
-                locality: target.locality,
-                daemon: "stopped",
-                config_redundancy_warning: target.config_redundancy_warning.as_deref(),
-                member_paths: &target.member_paths,
-                style,
-            })
-        );
-        return Ok(classify_offline_pool(&target).exit_code());
-    }
-
     let summary = build_pool_summary(&target);
-    let code = summary.exit_code;
-    if json {
-        print_json(&summary)?;
+    let exit_class = ExitClass::from_code(summary.exit_code);
+    let human = if let Some(ref meta) = target.meta {
+        render::format_offline_pool(&render::OfflinePoolView {
+            array_guid: target.pool_guid,
+            meta,
+            seqno: target.config_seqno,
+            locality: target.locality,
+            daemon: "stopped",
+            config_redundancy_warning: target.config_redundancy_warning.as_deref(),
+            member_paths: &target.member_paths,
+            style,
+        })
     } else {
-        print!("{}", render::format_pools_table(&[summary], style));
-    }
-    Ok(code)
+        render::format_pools_table(std::slice::from_ref(&summary), style)
+    };
+    CommandOutcome::with_class(exit_class, Some(human), &summary)
 }
 
 // ---- `ferraid events` ------------------------------------------------------
@@ -582,84 +690,43 @@ pub fn cmd_events(
     style: RenderStyle,
     run_dir: Option<&Path>,
     host_config_dirs: &[PathBuf],
-) -> Result<u8> {
-    let mut out = std::io::stdout();
-    let mut err = std::io::stderr();
-    cmd_events_with_io(
-        pool,
-        follow,
-        since,
-        limit,
-        json,
-        style,
-        run_dir,
-        host_config_dirs,
-        &mut out,
-        &mut err,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn cmd_events_with_io<W1: Write, W2: Write>(
-    pool: Option<&str>,
-    follow: bool,
-    since: Option<u64>,
-    limit: Option<usize>,
-    json: bool,
-    style: RenderStyle,
-    run_dir: Option<&Path>,
-    host_config_dirs: &[PathBuf],
-    out: &mut W1,
-    err: &mut W2,
-) -> Result<u8> {
+) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
     let target = resolve_live_pool(pool, true, &run_dir, host_config_dirs)?;
 
     if follow {
-        return cmd_events_follow_with_polls(
+        let mut out = std::io::stdout();
+        let mut err = std::io::stderr();
+        let code = cmd_events_follow_with_polls(
             &target.admin_sock,
             &target.mon_sock,
             since,
             json,
             style,
             None,
-            out,
-            err,
-        );
+            &mut out,
+            &mut err,
+        )?;
+        return Ok(CommandOutcome::AlreadyEmitted(ExitClass::from_code(code)));
     }
 
-    match ipc::request_read_only(
-        &target.admin_sock,
-        &target.mon_sock,
-        &RpcRequest::Events {
-            since_seq: since,
-            limit,
-            wait_ms: None,
-        },
-    )? {
-        RpcResponse::Events {
-            events, latest_seq, ..
-        } => {
-            if json {
-                write_json(
-                    out,
-                    &serde_json::json!({
-                        "latest_seq": latest_seq,
-                        "events": events,
-                    }),
-                )?;
-            } else if events.is_empty() {
-                writeln!(out, "(no events; latest seq #{latest_seq})")?;
-            } else {
-                for ev in &events {
-                    writeln!(out, "{}", render::format_event_line(ev, None, style))?;
-                }
-            }
-            Ok(EXIT_OK)
+    let reply =
+        IpcClient::read_only(&target.admin_sock, &target.mon_sock).events(since, limit, None)?;
+    let mut human = String::new();
+    if reply.events.is_empty() {
+        let _ = writeln!(human, "(no events; latest seq #{})", reply.latest_seq);
+    } else {
+        for ev in &reply.events {
+            let _ = writeln!(human, "{}", render::format_event_line(ev, None, style));
         }
-        RpcResponse::Error { message, .. } => bail!("{message}"),
-        other => bail!("unexpected response: {other:?}"),
     }
+    CommandOutcome::ok(
+        human,
+        &serde_json::json!({
+            "latest_seq": reply.latest_seq,
+            "events": reply.events,
+        }),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -674,8 +741,7 @@ fn cmd_events_follow_with_polls<W1: Write, W2: Write>(
     err: &mut W2,
 ) -> Result<u8> {
     let client = IpcClient::connect_read_only(admin_sock, mon_sock)?;
-    let mut cursor: Option<u64> = since;
-    let mut last_boot_id: Option<u64> = None;
+    let mut cursor = EventCursor::new(since);
     let mut polls: usize = 0;
 
     loop {
@@ -684,25 +750,23 @@ fn cmd_events_follow_with_polls<W1: Write, W2: Write>(
         {
             break;
         }
-        let reply = match client.events(cursor, None, Some(15_000)) {
+        let reply = match client.events(cursor.seq(), None, Some(15_000)) {
             Ok(r) => r,
             Err(e) if e.is_closed(polls > 0) => break,
             Err(e) => return Err(e.into()),
         };
         polls += 1;
 
-        let boot_changed = last_boot_id.is_some_and(|prev| prev != reply.boot_id);
-        last_boot_id = Some(reply.boot_id);
-        if boot_changed && cursor.is_some() {
-            cursor = None;
+        let step = cursor.advance(&reply);
+        if step.boot_changed {
             continue;
         }
 
-        if reply.missed > 0 && !json {
+        if step.missed > 0 && !json {
             writeln!(
                 err,
                 "warning: missed {} event(s) (event ring wrapped)",
-                reply.missed
+                step.missed
             )?;
             err.flush()?;
         }
@@ -715,10 +779,6 @@ fn cmd_events_follow_with_polls<W1: Write, W2: Write>(
             }
         }
         out.flush()?;
-
-        let max_event_seq = reply.events.last().map_or(0, |e| e.seq);
-        let next_seq = reply.latest_seq.max(max_event_seq);
-        cursor = Some(cursor.unwrap_or(0).max(next_seq));
     }
     Ok(EXIT_OK)
 }
@@ -734,39 +794,28 @@ pub fn cmd_scrub(
     style: RenderStyle,
     run_dir: Option<&Path>,
     host_config_dirs: &[PathBuf],
-) -> Result<u8> {
+) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
     let target = resolve_live_pool(pool, true, &run_dir, host_config_dirs)?;
 
-    match ipc::request(&target.admin_sock, &RpcRequest::Scrub { verify_only })? {
-        RpcResponse::Ok | RpcResponse::Accepted { .. } => {}
-        RpcResponse::Conflict(reason) => {
-            return Err(
-                CliExitError::conflict(format!("conflict: {reason:?}"), Some(reason)).into(),
-            );
-        }
-        RpcResponse::Error { message, .. } => bail!("{message}"),
-        other => bail!("unexpected response: {other:?}"),
-    }
+    IpcClient::new(&target.admin_sock).scrub(verify_only)?;
 
     let op_word = if verify_only { "verify" } else { "scrub" };
     if no_wait {
-        if json {
-            print_json(&serde_json::json!({
-                "status": "accepted",
+        let human = format!(
+            "{op_word} started on pool '{}'\n\
+             poll `ferraid status {}` for progress and the outcome\n",
+            target.pool_name, target.pool_name
+        );
+        return CommandOutcome::ok(
+            human,
+            &serde_json::json!({
                 "pool": target.pool_name,
                 "array_guid": target.pool_guid.to_hex(),
                 "job": op_word,
                 "waited": false,
-            }))?;
-        } else {
-            println!("{op_word} started on pool '{}'", target.pool_name);
-            println!(
-                "poll `ferraid status {}` for progress and the outcome",
-                target.pool_name
-            );
-        }
-        return Ok(EXIT_OK);
+            }),
+        );
     }
     if !json {
         println!("{op_word} started on pool '{}'", target.pool_name);
@@ -784,62 +833,95 @@ pub fn cmd_scrub(
     };
     let (completed, _granule_size) =
         poll_socket_job(&target.admin_sock, &target.mon_sock, op_kind, style, !json)?;
+    let exit_class = classify_completed_job(&completed);
     match &completed.outcome {
         JobOutcome::Verify { report } => {
-            let code = if report.mismatched_granules > 0 {
-                EXIT_ATTENTION
-            } else {
-                EXIT_OK
-            };
-            if json {
-                print_json(&serde_json::json!({
-                    "status": if code == EXIT_OK { "ok" } else { "attention" },
+            let mut human = String::new();
+            let _ = writeln!(human, "{}", job_heading("verify", &completed.terminal));
+            let _ = writeln!(human, "  checked:    {} granules", report.progress.total);
+            let _ = writeln!(human, "  clean:      {}", report.clean_granules);
+            let _ = writeln!(human, "  mismatches: {}", report.mismatched_granules);
+            let _ = writeln!(
+                human,
+                "  took:       {}",
+                human_duration_ms(completed.duration_ms)
+            );
+            CommandOutcome::with_class(
+                exit_class,
+                Some(human),
+                &serde_json::json!({
                     "pool": target.pool_name,
                     "array_guid": target.pool_guid.to_hex(),
                     "job": "verify",
                     "waited": true,
+                    "terminal": completed.terminal,
                     "checked_granules": report.progress.total,
                     "clean_granules": report.clean_granules,
                     "mismatched_granules": report.mismatched_granules,
                     "aborted": report.aborted,
                     "duration_ms": completed.duration_ms,
-                    "exit_code": code,
-                }))?;
-            } else {
-                println!("verify complete:");
-                println!("  checked:    {} granules", report.progress.total);
-                println!("  clean:      {}", report.clean_granules);
-                println!("  mismatches: {}", report.mismatched_granules);
-                println!("  took:       {}", human_duration_ms(completed.duration_ms));
-            }
-            Ok(code)
+                }),
+            )
         }
         JobOutcome::Scrub { report } => {
-            if json {
-                print_json(&serde_json::json!({
-                    "status": "ok",
+            let mut human = String::new();
+            let _ = writeln!(human, "{}", job_heading("scrub", &completed.terminal));
+            let _ = writeln!(human, "  checked:   {} granules", report.progress.total);
+            let _ = writeln!(human, "  clean:     {}", report.clean);
+            let _ = writeln!(human, "  repaired:  {} parity", report.repaired_parity);
+            if !json {
+                render::print_scrub_repairs("  ", report);
+            }
+            if !report.repairs.items.is_empty() {
+                let idx: Vec<String> = report.repairs.items.iter().map(u64::to_string).collect();
+                let more = if report.repairs.dropped > 0 {
+                    format!(" ... and {} more", report.repairs.dropped)
+                } else {
+                    String::new()
+                };
+                let _ = writeln!(
+                    human,
+                    "  repaired parity at granule(s) {}{more}",
+                    idx.join(", ")
+                );
+            }
+            let _ = writeln!(
+                human,
+                "  took:      {}",
+                human_duration_ms(completed.duration_ms)
+            );
+            CommandOutcome::with_class(
+                exit_class,
+                Some(human),
+                &serde_json::json!({
                     "pool": target.pool_name,
                     "array_guid": target.pool_guid.to_hex(),
                     "job": "scrub",
                     "waited": true,
+                    "terminal": completed.terminal,
                     "checked_granules": report.progress.total,
                     "clean_granules": report.clean,
                     "repaired_parity": report.repaired_parity,
                     "aborted": report.aborted,
                     "duration_ms": completed.duration_ms,
-                    "exit_code": EXIT_OK,
-                }))?;
-            } else {
-                println!("scrub complete:");
-                println!("  checked:   {} granules", report.progress.total);
-                println!("  clean:     {}", report.clean);
-                println!("  repaired:  {} parity", report.repaired_parity);
-                render::print_scrub_repairs("  ", report);
-                println!("  took:      {}", human_duration_ms(completed.duration_ms));
-            }
-            Ok(EXIT_OK)
+                }),
+            )
         }
-        other => bail!("unexpected outcome for {}: {other:?}", op_kind.name()),
+        other => bail!(
+            "unexpected job outcome for {} (got {})",
+            op_kind.name(),
+            completed_outcome_name(other)
+        ),
+    }
+}
+
+const fn completed_outcome_name(outcome: &JobOutcome) -> &'static str {
+    match outcome {
+        JobOutcome::Rebuild { .. } => "rebuild",
+        JobOutcome::Scrub { .. } => "scrub",
+        JobOutcome::Verify { .. } => "verify",
+        JobOutcome::Recovery { .. } => "recovery",
+        JobOutcome::IdleClear { .. } => "idle_clear",
     }
 }
 
@@ -848,44 +930,29 @@ pub fn cmd_job_control(
     pool: &str,
     op: OpKind,
     action: JobAction,
-    json: bool,
     style: RenderStyle,
     run_dir: Option<&Path>,
     host_config_dirs: &[PathBuf],
-) -> Result<u8> {
+) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
     let target = resolve_live_pool(Some(pool), false, &run_dir, host_config_dirs)?;
-    match ipc::request(&target.admin_sock, &RpcRequest::JobControl { op, action })? {
-        RpcResponse::Ok | RpcResponse::Accepted { .. } => {
-            let action_word = match action {
-                JobAction::Cancel => "cancel",
-                JobAction::Pause => "pause",
-                JobAction::Resume => "resume",
-            };
-            if json {
-                print_json(&serde_json::json!({
-                    "status": "ok",
-                    "pool": target.pool_name,
-                    "array_guid": target.pool_guid.to_hex(),
-                    "job": op.name(),
-                    "action": action_word,
-                }))?;
-            } else {
-                println!(
-                    "{action_word} {} on pool '{}': {}",
-                    op.name(),
-                    target.pool_name,
-                    style.green("ok")
-                );
-            }
-            Ok(EXIT_OK)
-        }
-        RpcResponse::Conflict(reason) => {
-            Err(CliExitError::conflict(format!("conflict: {reason:?}"), Some(reason)).into())
-        }
-        RpcResponse::Error { message, .. } => bail!("{message}"),
-        other => bail!("unexpected response: {other:?}"),
-    }
+    IpcClient::new(&target.admin_sock).job_control(op, action)?;
+    let action_word = action.to_string();
+    let human = format!(
+        "{action_word} {} on pool '{}': {}",
+        op.name(),
+        target.pool_name,
+        style.green("ok")
+    );
+    CommandOutcome::ok(
+        human,
+        &serde_json::json!({
+            "pool": target.pool_name,
+            "array_guid": target.pool_guid.to_hex(),
+            "job": op.name(),
+            "action": action_word,
+        }),
+    )
 }
 
 // ---- Shared socket job polling & online mutations --------------------------
@@ -900,76 +967,38 @@ fn poll_socket_job(
     let granule_size = fetch_status_watch(admin_sock, mon_sock)?
         .status
         .granule_size;
+    let interval = poll_interval();
     let mut reporter =
         emit_progress.then(|| ProgressReporter::with_style(op_kind.name(), granule_size, style));
-    let res = ferraid_datapath::ublk::array_target::poll_job_to_completion(
-        op_kind,
-        poll_interval(),
-        || {
-            let info = fetch_status_watch(admin_sock, mon_sock)?;
-            Ok((
-                info.status.op(op_kind).cloned(),
-                info.status.last_job(op_kind).cloned(),
-            ))
-        },
-        |op| {
+    let completed = loop {
+        std::thread::sleep(interval);
+        let info = match fetch_status_watch(admin_sock, mon_sock) {
+            Ok(i) => i,
+            Err(e) => {
+                if let Some(rep) = reporter.as_mut() {
+                    rep.finish();
+                }
+                return Err(e);
+            }
+        };
+        if let Some(op) = info.status.op(op_kind) {
             if let Some(rep) = reporter.as_mut() {
                 rep.update(op.progress());
             }
-        },
-    );
-    if let Some(rep) = reporter.as_mut() {
-        rep.finish();
-    }
-    Ok((res?, granule_size))
-}
-
-fn watch_or_detach_rebuild(
-    admin_sock: &Path,
-    mon_sock: &Path,
-    pool_name: &str,
-    no_wait: bool,
-    style: RenderStyle,
-) -> Result<()> {
-    if no_wait {
-        println!("poll `ferraid status {pool_name}` for progress and the outcome");
-        return Ok(());
-    }
-    println!(
-        "watching progress (Ctrl-C detaches; the rebuild keeps running in the worker -- \
-         re-check with `ferraid status {pool_name}`)"
-    );
-    let (completed, granule_size) =
-        poll_socket_job(admin_sock, mon_sock, OpKind::Rebuild, style, true)?;
-    let JobOutcome::Rebuild {
-        disk,
-        dev_path,
-        report,
-    } = &completed.outcome
-    else {
-        bail!("unexpected outcome for rebuild: {:?}", completed.outcome);
+            continue;
+        }
+        if let Some(rep) = reporter.as_mut() {
+            rep.finish();
+        }
+        match info.status.last_job(op_kind).cloned() {
+            Some(last) => break last,
+            None => bail!(
+                "{} ended without a summary (see the daemon log)",
+                op_kind.name()
+            ),
+        }
     };
-    let bytes = completed.bytes_rebuilt(granule_size).unwrap_or(0);
-    println!("rebuild complete:");
-    println!("  member:    {disk} (now on {dev_path})");
-    println!(
-        "  rebuilt:   {} granules, {}",
-        report.progress.cursor,
-        human_bytes(bytes)
-    );
-    if report.read_errors > 0 {
-        println!(
-            "  errors:    {} read error(s) on survivors during the rebuild \
-             (reconstructed around; check `ferraid status` for per-disk counts)",
-            report.read_errors
-        );
-    }
-    println!(
-        "  took:      {} ({})",
-        human_duration_ms(completed.duration_ms),
-        human_rate(bytes, completed.duration_ms)
-    );
-    Ok(())
+    Ok((completed, granule_size))
 }
 
 fn rebuild_summary_json(completed: &CompletedJob, granule_size: u64) -> serde_json::Value {
@@ -1001,39 +1030,14 @@ pub fn execute_online_plan(
     args: PlanConfirmArgs,
 ) -> Result<bool> {
     let client = IpcClient::new(socket);
-    let plan = match client.call(&RpcRequest::PreviewPlan {
-        action: action.clone(),
-    })? {
-        RpcResponse::Plan(p) => p,
-        RpcResponse::Conflict(reason) => {
-            return Err(
-                CliExitError::conflict(format!("conflict: {reason:?}"), Some(reason)).into(),
-            );
-        }
-        RpcResponse::Error { message, .. } => bail!("{message}"),
-        other => bail!("unexpected plan response: {other:?}"),
-    };
+    let plan = client.preview_plan(action.clone())?;
 
     if !confirm_action_plan(&plan, &confirm, args)? {
         return Ok(false);
     }
 
-    match client.call_timeout(
-        &RpcRequest::Execute {
-            action,
-            expected_fingerprint: plan.target_fingerprint,
-            expected_seqno: plan.config_seqno,
-            confirm,
-        },
-        Some(Duration::from_secs(60)),
-    )? {
-        RpcResponse::Ok | RpcResponse::Accepted { .. } => Ok(true),
-        RpcResponse::Conflict(reason) => {
-            Err(CliExitError::conflict(format!("conflict: {reason:?}"), Some(reason)).into())
-        }
-        RpcResponse::Error { message, .. } => bail!("{message}"),
-        other => bail!("unexpected execute response: {other:?}"),
-    }
+    client.execute(action, plan.target_fingerprint, plan.config_seqno, confirm)?;
+    Ok(true)
 }
 
 fn finish_online_rebuild(
@@ -1042,51 +1046,95 @@ fn finish_online_rebuild(
     new_dev: Option<&Path>,
     no_wait: bool,
     plan_args: PlanConfirmArgs,
-) -> Result<()> {
-    if plan_args.json {
-        let mut payload = serde_json::json!({
-            "status": if no_wait { "accepted" } else { "ok" },
-            "pool": target.pool_name,
-            "array_guid": target.pool_guid.to_hex(),
-            "disk": disk,
-            "job": "rebuild",
-            "waited": !no_wait,
-        });
-        if let Some(dev) = new_dev {
-            payload["new_dev"] = serde_json::json!(dev.display().to_string());
-        }
-        if !no_wait {
-            let (summary, granule_size) = poll_socket_job(
-                &target.admin_sock,
-                &target.mon_sock,
-                OpKind::Rebuild,
-                plan_args.style,
-                false,
-            )?;
-            payload["rebuild"] = rebuild_summary_json(&summary, granule_size);
-        }
-        print_json(&payload)?;
-    } else {
-        match new_dev {
-            Some(dev) => println!(
+) -> Result<CommandOutcome> {
+    let mut payload = serde_json::json!({
+        "pool": target.pool_name,
+        "array_guid": target.pool_guid.to_hex(),
+        "disk": disk,
+        "job": "rebuild",
+        "waited": !no_wait,
+    });
+    if let Some(dev) = new_dev {
+        payload["new_dev"] = serde_json::json!(dev.display().to_string());
+    }
+    let mut human = String::new();
+    match new_dev {
+        Some(dev) => {
+            let _ = writeln!(
+                human,
                 "rebuild of {disk} onto {} started in pool '{}'",
                 dev.display(),
                 target.pool_name
-            ),
-            None => println!(
+            );
+        }
+        None => {
+            let _ = writeln!(
+                human,
                 "full rebuild of {disk} onto its recorded device started in pool '{}'",
                 target.pool_name
-            ),
+            );
         }
-        watch_or_detach_rebuild(
-            &target.admin_sock,
-            &target.mon_sock,
-            &target.pool_name,
-            no_wait,
-            plan_args.style,
-        )?;
     }
-    Ok(())
+    if no_wait {
+        let _ = writeln!(
+            human,
+            "poll `ferraid status {}` for progress and the outcome",
+            target.pool_name
+        );
+        return CommandOutcome::ok(human, &payload);
+    }
+    if !plan_args.json {
+        println!(
+            "watching progress (Ctrl-C detaches; the rebuild keeps running in the worker -- \
+             re-check with `ferraid status {}`)",
+            target.pool_name
+        );
+    }
+    let (completed, granule_size) = poll_socket_job(
+        &target.admin_sock,
+        &target.mon_sock,
+        OpKind::Rebuild,
+        plan_args.style,
+        !plan_args.json,
+    )?;
+    let JobOutcome::Rebuild {
+        disk: rebuilt_disk,
+        dev_path,
+        report,
+    } = &completed.outcome
+    else {
+        bail!(
+            "unexpected job outcome for rebuild (got {})",
+            completed_outcome_name(&completed.outcome)
+        );
+    };
+    let bytes = completed.bytes_rebuilt(granule_size).unwrap_or(0);
+    let exit_class = classify_completed_job(&completed);
+    let _ = writeln!(human, "{}", job_heading("rebuild", &completed.terminal));
+    let _ = writeln!(human, "  member:    {rebuilt_disk} (now on {dev_path})");
+    let _ = writeln!(
+        human,
+        "  rebuilt:   {} granules, {}",
+        report.progress.cursor,
+        human_bytes(bytes)
+    );
+    if report.read_errors > 0 {
+        let _ = writeln!(
+            human,
+            "  errors:    {} read error(s) on survivors during the rebuild \
+             (reconstructed around; check `ferraid status` for per-disk counts)",
+            report.read_errors
+        );
+    }
+    let _ = writeln!(
+        human,
+        "  took:      {} ({})",
+        human_duration_ms(completed.duration_ms),
+        human_rate(bytes, completed.duration_ms)
+    );
+    payload["terminal"] = serde_json::to_value(&completed.terminal)?;
+    payload["rebuild"] = rebuild_summary_json(&completed, granule_size);
+    CommandOutcome::with_class(exit_class, Some(human), &payload)
 }
 
 pub fn cmd_disk_fail(
@@ -1095,7 +1143,7 @@ pub fn cmd_disk_fail(
     plan_args: PlanConfirmArgs,
     run_dir: Option<&Path>,
     host_config_dirs: &[PathBuf],
-) -> Result<u8> {
+) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
     let target = resolve_live_pool(Some(pool), false, &run_dir, host_config_dirs)?;
     let ran = execute_online_plan(
@@ -1106,22 +1154,22 @@ pub fn cmd_disk_fail(
         ConfirmFlags::default(),
         plan_args,
     )?;
-    if ran {
-        if plan_args.json {
-            print_json(&serde_json::json!({
-                "status": "ok",
-                "pool": target.pool_name,
-                "array_guid": target.pool_guid.to_hex(),
-                "disk": disk,
-            }))?;
-        } else {
-            println!("disk {disk} marked failed in pool '{}'", target.pool_name);
-            println!(
-                "  the array is now degraded -- run `ferraid disk replace` or `ferraid disk reattach` to restore redundancy"
-            );
-        }
+    if !ran {
+        return Ok(CommandOutcome::AlreadyEmitted(ExitClass::Ok));
     }
-    Ok(EXIT_OK)
+    let human = format!(
+        "disk {disk} marked failed in pool '{}'\n  \
+         the array is now degraded -- run `ferraid disk replace` or `ferraid disk reattach` to restore redundancy\n",
+        target.pool_name
+    );
+    CommandOutcome::ok(
+        human,
+        &serde_json::json!({
+            "pool": target.pool_name,
+            "array_guid": target.pool_guid.to_hex(),
+            "disk": disk,
+        }),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1134,7 +1182,7 @@ pub fn cmd_disk_replace(
     plan_args: PlanConfirmArgs,
     run_dir: Option<&Path>,
     host_config_dirs: &[PathBuf],
-) -> Result<u8> {
+) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
     let target = resolve_live_pool(Some(pool), false, &run_dir, host_config_dirs)?;
     let confirm = ConfirmFlags {
@@ -1150,10 +1198,10 @@ pub fn cmd_disk_replace(
         confirm,
         plan_args,
     )?;
-    if ran {
-        finish_online_rebuild(&target, old, Some(new_dev), no_wait, plan_args)?;
+    if !ran {
+        return Ok(CommandOutcome::AlreadyEmitted(ExitClass::Ok));
     }
-    Ok(EXIT_OK)
+    finish_online_rebuild(&target, old, Some(new_dev), no_wait, plan_args)
 }
 
 pub fn cmd_disk_reattach(
@@ -1163,7 +1211,7 @@ pub fn cmd_disk_reattach(
     plan_args: PlanConfirmArgs,
     run_dir: Option<&Path>,
     host_config_dirs: &[PathBuf],
-) -> Result<u8> {
+) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
     let target = resolve_live_pool(Some(pool), false, &run_dir, host_config_dirs)?;
     let ran = execute_online_plan(
@@ -1174,10 +1222,10 @@ pub fn cmd_disk_reattach(
         ConfirmFlags::default(),
         plan_args,
     )?;
-    if ran {
-        finish_online_rebuild(&target, disk, None, no_wait, plan_args)?;
+    if !ran {
+        return Ok(CommandOutcome::AlreadyEmitted(ExitClass::Ok));
     }
-    Ok(EXIT_OK)
+    finish_online_rebuild(&target, disk, None, no_wait, plan_args)
 }
 
 /// `ferraid down <pool> [--force] [--timeout SECS]`: mount-aware phased stop,
@@ -1193,7 +1241,7 @@ pub fn cmd_down(
     by_ferraid_dir: Option<&Path>,
     json: bool,
     style: RenderStyle,
-) -> Result<u8> {
+) -> Result<CommandOutcome> {
     let outcome = down_pool(
         pool,
         force,
@@ -1203,7 +1251,7 @@ pub fn cmd_down(
         by_ferraid_dir,
         |phase, detail| {
             if !json {
-                println!("  [{phase:?}] {detail}");
+                println!("  [{phase}] {detail}");
             }
         },
     )?;
@@ -1212,85 +1260,38 @@ pub fn cmd_down(
         DownOutcome::ForceCleanedQuiesced {
             pool_name,
             deleted_quiesced_vdevs,
-        } => {
-            if json {
-                print_json(&serde_json::json!({
-                    "status": "ok",
-                    "pool": pool_name,
-                    "deleted_quiesced_vdevs": deleted_quiesced_vdevs,
-                }))?;
-            } else {
-                println!(
-                    "pool '{pool_name}': force-cleaned {deleted_quiesced_vdevs} orphaned quiesced ublk device(s)"
-                );
-            }
-            Ok(EXIT_OK)
-        }
-        DownOutcome::Stopped { pool_name } => {
-            if json {
-                print_json(&serde_json::json!({
-                    "status": "ok",
-                    "pool": pool_name,
-                    "exit_code": 0,
-                }))?;
-            } else {
-                println!("pool '{pool_name}' stopped");
-            }
-            Ok(EXIT_OK)
-        }
-        DownOutcome::Failed { exit_code, message } => {
-            if json {
-                print_json(&serde_json::json!({
-                    "status": "error",
-                    "message": message,
-                    "exit_code": exit_code,
-                }))?;
-                return Err(CliExitError::error_printed(message).into());
-            }
-            bail!("{message}");
-        }
+        } => CommandOutcome::ok(
+            format!(
+                "pool '{pool_name}': force-cleaned {deleted_quiesced_vdevs} orphaned quiesced ublk device(s)"
+            ),
+            &serde_json::json!({
+                "pool": pool_name,
+                "deleted_quiesced_vdevs": deleted_quiesced_vdevs,
+            }),
+        ),
+        DownOutcome::Stopped { pool_name } => CommandOutcome::ok(
+            format!("pool '{pool_name}' stopped"),
+            &serde_json::json!({ "pool": pool_name }),
+        ),
+        DownOutcome::Failed { message, .. } => Err(CliExitError::error(message).into()),
         DownOutcome::MountedVdevs(MountedVdevsRefusal { pool_name, vdevs }) => {
-            if json {
-                print_json(&serde_json::json!({
-                    "status": "conflict",
-                    "reason": "mounted_vdevs",
-                    "pool": pool_name,
-                    "vdevs": vdevs,
-                    "exit_code": EXIT_CONFLICT,
-                }))?;
+            let message = if json {
+                format!("pool '{pool_name}' has mounted volumes")
             } else {
-                let text = render::format_mounted_vdevs_refusal(&pool_name, &vdevs, style);
-                eprint!("{text}");
-            }
-            Err(CliExitError::conflict_printed(
-                format!("pool '{pool_name}' has mounted volumes"),
-                Some(ConflictReason::MountedVdevs { vdevs }),
+                render::format_mounted_vdevs_refusal(&pool_name, &vdevs, style)
+                    .trim_end()
+                    .to_string()
+            };
+            Err(
+                CliExitError::conflict(message, Some(ConflictReason::MountedVdevs { vdevs }))
+                    .into(),
             )
-            .into())
         }
         DownOutcome::Conflict(other) => {
-            let msg = format!("stop conflict: {other:?}");
-            if json {
-                print_json(&serde_json::json!({
-                    "status": "conflict",
-                    "conflict": other,
-                    "exit_code": EXIT_CONFLICT,
-                }))?;
-                return Err(CliExitError::conflict_printed(msg, Some(other)).into());
-            }
-            Err(CliExitError::conflict(msg, Some(other)).into())
+            Err(CliExitError::conflict(format!("stop conflict: {other}"), Some(other)).into())
         }
         DownOutcome::RpcError { code, message } => {
-            if json {
-                print_json(&serde_json::json!({
-                    "status": "error",
-                    "code": code,
-                    "message": message,
-                    "exit_code": EXIT_ERR,
-                }))?;
-                return Err(CliExitError::error_printed(message).into());
-            }
-            bail!("{message}");
+            Err(ipc::RpcClientError::Rpc { code, message }.into())
         }
     }
 }
@@ -1333,6 +1334,8 @@ mod tests {
         CreateOptions, DataInitMode, format_pool_with_options,
     };
     use ferraid_control::control::ipc::EventsReply;
+    use ferraid_proto::rpc::{RpcRequest, RpcResponse};
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn offline_status_shows_foreign_gpt_and_local_external_warning() {
@@ -1449,35 +1452,33 @@ mod tests {
         .unwrap();
 
         // 1. Healthy -> exit 0 (using single-pool auto-selection + --json).
-        let code0 = cmd_status(
+        let out0 = cmd_status(
             None,
             false,
             false,
             true,
             ColorMode::Never,
-            true,
             None,
             Some(&run_dir),
             std::slice::from_ref(&var_dir),
         )
         .unwrap();
-        assert_eq!(code0, 0);
+        assert_eq!(out0.exit_code(), 0);
 
         // 2. Degraded -> exit 2 (using >=4-char GUID prefix + --json).
         *state_slot.lock().unwrap() = ArrayState::Degraded;
-        let code2 = cmd_status(
+        let out2 = cmd_status(
             Some("7777"),
             false,
             false,
             true,
             ColorMode::Never,
-            true,
             None,
             Some(&run_dir),
             std::slice::from_ref(&var_dir),
         )
         .unwrap();
-        assert_eq!(code2, 2);
+        assert_eq!(out2.exit_code(), 2);
 
         // 3. Mounted vdev on `down` without `--force` -> exit 3 (`CliExitError::conflict`).
         let down_err = cmd_down(
@@ -1492,7 +1493,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(
-            ferraid_control::control::pool_service::classify_error_exit(&down_err).0,
+            ferraid_control::control::pool_service::classify_error_exit(&down_err),
             3
         );
 
@@ -1542,7 +1543,8 @@ mod tests {
                 Some(&run_dir),
                 std::slice::from_ref(&var_dir)
             )
-            .unwrap(),
+            .unwrap()
+            .exit_code(),
             EXIT_OK
         );
         assert_eq!(
@@ -1556,7 +1558,8 @@ mod tests {
                 Some(&run_dir),
                 std::slice::from_ref(&var_dir),
             )
-            .unwrap(),
+            .unwrap()
+            .exit_code(),
             EXIT_OK
         );
         assert_eq!(
@@ -1568,7 +1571,8 @@ mod tests {
                 Some(&run_dir),
                 std::slice::from_ref(&var_dir),
             )
-            .unwrap(),
+            .unwrap()
+            .exit_code(),
             EXIT_OK
         );
 
@@ -1582,7 +1586,8 @@ mod tests {
                 Some(&run_dir),
                 std::slice::from_ref(&var_dir),
             )
-            .unwrap(),
+            .unwrap()
+            .exit_code(),
             EXIT_OK
         );
         assert_eq!(
@@ -1595,7 +1600,8 @@ mod tests {
                 Some(&run_dir),
                 std::slice::from_ref(&var_dir),
             )
-            .unwrap(),
+            .unwrap()
+            .exit_code(),
             EXIT_OK
         );
         assert_eq!(
@@ -1603,12 +1609,12 @@ mod tests {
                 "jsonpool",
                 OpKind::Scrub,
                 JobAction::Cancel,
-                true,
                 RenderStyle::PLAIN,
                 Some(&run_dir),
                 std::slice::from_ref(&var_dir),
             )
-            .unwrap(),
+            .unwrap()
+            .exit_code(),
             EXIT_OK
         );
 
@@ -1662,7 +1668,7 @@ mod tests {
         })
         .unwrap();
 
-        let code = cmd_scrub(
+        let outcome = cmd_scrub(
             Some("vpool"),
             true,
             false,
@@ -1672,7 +1678,7 @@ mod tests {
             std::slice::from_ref(&var_dir),
         )
         .unwrap();
-        assert_eq!(code, EXIT_ATTENTION);
+        assert_eq!(outcome.exit_code(), EXIT_ATTENTION);
 
         server.shutdown().unwrap();
     }
@@ -1686,10 +1692,10 @@ mod tests {
         use std::collections::BTreeMap;
 
         // Root gating on `--scan-disks`.
-        let non_root_err = ensure_scan_disks_root_with_euid(true, 1000).unwrap_err();
+        let non_root_err = ensure_scan_disks_root_with_flag(true, false).unwrap_err();
         assert!(format!("{non_root_err:#}").contains("--scan-disks requires root privileges"));
-        assert!(ensure_scan_disks_root_with_euid(true, 0).is_ok());
-        assert!(ensure_scan_disks_root_with_euid(false, 1000).is_ok());
+        assert!(ensure_scan_disks_root_with_flag(true, true).is_ok());
+        assert!(ensure_scan_disks_root_with_flag(false, false).is_ok());
 
         let base_meta =
             |placement: ConfigPlacement, d0_st: MemberState, p0_st: MemberState| ArrayMeta {
@@ -1878,9 +1884,7 @@ mod tests {
         .unwrap();
 
         // 1. Plain mode with empty events.
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let code = cmd_events_with_io(
+        let outcome = cmd_events(
             Some("evpool"),
             false,
             None,
@@ -1889,14 +1893,15 @@ mod tests {
             RenderStyle::PLAIN,
             Some(run_dir.path()),
             &[host_dir.path().to_path_buf()],
-            &mut out,
-            &mut err,
         )
         .unwrap();
-        assert_eq!(code, EXIT_OK);
+        let mut out = Vec::new();
+        assert_eq!(
+            crate::output::emit_outcome(&outcome, false, &mut out).unwrap(),
+            EXIT_OK
+        );
         let out_s = String::from_utf8(out).unwrap();
         assert_eq!(out_s.trim(), "(no events; latest seq #5)");
-        assert!(err.is_empty());
 
         // 2. Plain mode with non-empty events + explicit since/limit.
         {
@@ -1907,9 +1912,7 @@ mod tests {
             ];
             guard.1 = 7;
         }
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let code = cmd_events_with_io(
+        let outcome = cmd_events(
             Some("evpool"),
             false,
             Some(5),
@@ -1918,11 +1921,13 @@ mod tests {
             RenderStyle::PLAIN,
             Some(run_dir.path()),
             &[host_dir.path().to_path_buf()],
-            &mut out,
-            &mut err,
         )
         .unwrap();
-        assert_eq!(code, EXIT_OK);
+        let mut out = Vec::new();
+        assert_eq!(
+            crate::output::emit_outcome(&outcome, false, &mut out).unwrap(),
+            EXIT_OK
+        );
         let out_s = String::from_utf8(out).unwrap();
         assert!(
             out_s.contains("#6") && out_s.contains("#7"),
@@ -1942,10 +1947,8 @@ mod tests {
             })
         ));
 
-        // 3. JSON mode one-shot + direct public `cmd_events` call.
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let code = cmd_events_with_io(
+        // 3. JSON mode one-shot emits nested CliJsonEnvelope.
+        let outcome = cmd_events(
             Some("evpool"),
             false,
             Some(5),
@@ -1954,29 +1957,18 @@ mod tests {
             RenderStyle::PLAIN,
             Some(run_dir.path()),
             &[host_dir.path().to_path_buf()],
-            &mut out,
-            &mut err,
         )
         .unwrap();
-        assert_eq!(code, EXIT_OK);
-        let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap();
-        assert_eq!(parsed["latest_seq"], 7);
-        assert_eq!(parsed["events"].as_array().unwrap().len(), 2);
-
+        let mut out = Vec::new();
         assert_eq!(
-            cmd_events(
-                Some("evpool"),
-                false,
-                Some(5),
-                Some(2),
-                true,
-                RenderStyle::PLAIN,
-                Some(run_dir.path()),
-                &[host_dir.path().to_path_buf()],
-            )
-            .unwrap(),
+            crate::output::emit_outcome(&outcome, true, &mut out).unwrap(),
             EXIT_OK
         );
+        let env: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(env["status"], "ok");
+        assert_eq!(env["exit_code"], 0);
+        assert_eq!(env["data"]["latest_seq"], 7);
+        assert_eq!(env["data"]["events"].as_array().unwrap().len(), 2);
 
         server.shutdown().unwrap();
     }
@@ -2088,15 +2080,13 @@ mod tests {
 
         let mut out = Vec::new();
         let mut err = Vec::new();
-        let code = cmd_events_with_io(
-            Some("evfollow"),
-            true,
+        let code = cmd_events_follow_with_polls(
+            &mock.admin_sock,
+            &mock.mon_sock,
             Some(9),
-            None,
             true,
             RenderStyle::PLAIN,
-            Some(run_dir.path()),
-            &[host_dir.path().to_path_buf()],
+            None,
             &mut out,
             &mut err,
         )
@@ -2132,7 +2122,8 @@ mod tests {
                 Some(run_dir.path()),
                 &[host_dir.path().to_path_buf()],
             )
-            .unwrap(),
+            .unwrap()
+            .exit_code(),
             EXIT_OK
         );
     }
@@ -2327,5 +2318,317 @@ mod tests {
             .unwrap(),
             EXIT_OK
         );
+    }
+
+    #[test]
+    fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
+        use ferraid_core::array::{OpUnit, Progress, RebuildReport, ScrubReport, VerifyReport};
+        use ferraid_core::disk_ref::DiskRef;
+        use ferraid_core::meta::Guid;
+        use ferraid_proto::rpc::ActionPlan;
+        use ferraid_proto::status::{CompletedJob, JobOutcome, JobTerminalState};
+
+        let mk_scrub = |terminal: JobTerminalState, aborted: bool| CompletedJob {
+            outcome: JobOutcome::Scrub {
+                report: ScrubReport {
+                    progress: Progress {
+                        kind: OpKind::Scrub,
+                        unit: OpUnit::Granules,
+                        cursor: 5,
+                        total: 10,
+                        done: !aborted && terminal.is_ok(),
+                    },
+                    clean: 5,
+                    repaired_parity: 0,
+                    repairs: Default::default(),
+                    aborted,
+                },
+            },
+            terminal,
+            duration_ms: 10,
+            finished_at_unix_ms: 0,
+        };
+        let mk_verify = |terminal: JobTerminalState, mismatches: u64, aborted: bool| CompletedJob {
+            outcome: JobOutcome::Verify {
+                report: VerifyReport {
+                    progress: Progress {
+                        kind: OpKind::Verify,
+                        unit: OpUnit::Granules,
+                        cursor: 5,
+                        total: 10,
+                        done: !aborted && terminal.is_ok(),
+                    },
+                    clean_granules: 5,
+                    mismatched_granules: mismatches,
+                    mismatches: Default::default(),
+                    aborted,
+                },
+            },
+            terminal,
+            duration_ms: 12,
+            finished_at_unix_ms: 0,
+        };
+        let mk_rebuild = |terminal: JobTerminalState, read_errors: u64| CompletedJob {
+            outcome: JobOutcome::Rebuild {
+                disk: "data-0".into(),
+                dev_path: "/dev/null".into(),
+                report: RebuildReport {
+                    target: DiskRef::Data(0),
+                    progress: Progress {
+                        kind: OpKind::Rebuild,
+                        unit: OpUnit::Granules,
+                        cursor: 4,
+                        total: 10,
+                        done: terminal.is_ok(),
+                    },
+                    read_errors,
+                },
+            },
+            terminal,
+            duration_ms: 20,
+            finished_at_unix_ms: 0,
+        };
+
+        // Direct classification matrix.
+        assert_eq!(
+            classify_completed_job(&mk_scrub(JobTerminalState::Succeeded, false)),
+            ExitClass::Ok
+        );
+        assert_eq!(
+            classify_completed_job(&mk_scrub(JobTerminalState::Cancelled, true)),
+            ExitClass::Attention
+        );
+        assert_eq!(
+            classify_completed_job(&mk_scrub(JobTerminalState::Interrupted, true)),
+            ExitClass::Attention
+        );
+        assert_eq!(
+            classify_completed_job(&mk_scrub(
+                JobTerminalState::Failed {
+                    message: "disk io error".into()
+                },
+                false
+            )),
+            ExitClass::Error
+        );
+        assert_eq!(
+            classify_completed_job(&mk_verify(JobTerminalState::Succeeded, 1, false)),
+            ExitClass::Attention
+        );
+        assert_eq!(
+            classify_completed_job(&mk_rebuild(JobTerminalState::Succeeded, 2)),
+            ExitClass::Attention
+        );
+
+        let run_dir = short_tempdir();
+        let host_dir = tempdir();
+        let guid = Guid([0x51; 16]);
+        let (sock, _) = write_test_runtime_meta(run_dir.path(), guid, "jobpool");
+        let recent_slot: Arc<Mutex<Option<CompletedJob>>> = Arc::new(Mutex::new(None));
+        let recent_bg = Arc::clone(&recent_slot);
+
+        let server = ipc::serve_fn(&sock, move |req| match req {
+            RpcRequest::Ping => RpcResponse::Pong,
+            RpcRequest::Scrub { verify_only } => RpcResponse::Accepted {
+                job: Some(if verify_only {
+                    OpKind::Verify
+                } else {
+                    OpKind::Scrub
+                }),
+            },
+            RpcRequest::PreviewPlan { action } => RpcResponse::Plan(ActionPlan {
+                summary: format!("plan for {action:?}"),
+                config_seqno: 1,
+                target_fingerprint: "fp".into(),
+                impacts: Vec::new(),
+                required_confirmations: ConfirmFlags::default(),
+            }),
+            RpcRequest::Execute { .. } => RpcResponse::Accepted {
+                job: Some(OpKind::Rebuild),
+            },
+            RpcRequest::Status => {
+                let jobs = recent_bg.lock().unwrap().clone().into_iter().collect();
+                RpcResponse::Status(with_recent_jobs(sample_status_info("jobpool", guid), jobs))
+            }
+            _ => RpcResponse::Ok,
+        })
+        .unwrap();
+
+        let check_case = |job: CompletedJob,
+                          expected_code: u8,
+                          expected_status: &str,
+                          expected_heading: &str,
+                          expected_terminal: &str,
+                          run: &dyn Fn() -> Result<CommandOutcome>| {
+            *recent_slot.lock().unwrap() = Some(job);
+            let outcome = run().unwrap();
+            assert_eq!(outcome.exit_code(), expected_code);
+
+            let mut human = Vec::new();
+            assert_eq!(
+                crate::output::emit_outcome(&outcome, false, &mut human).unwrap(),
+                expected_code
+            );
+            let human_s = String::from_utf8(human).unwrap();
+            assert!(
+                human_s.contains(expected_heading),
+                "expected {expected_heading:?} in:\n{human_s}"
+            );
+
+            let mut json = Vec::new();
+            assert_eq!(
+                crate::output::emit_outcome(&outcome, true, &mut json).unwrap(),
+                expected_code
+            );
+            let env: serde_json::Value = serde_json::from_slice(&json).unwrap();
+            assert_eq!(env["status"], expected_status);
+            assert_eq!(env["exit_code"], expected_code);
+            assert_eq!(env["data"]["terminal"]["state"], expected_terminal);
+        };
+
+        let json_yes = PlanConfirmArgs {
+            dry_run: false,
+            yes: true,
+            json: true,
+            style: RenderStyle::PLAIN,
+        };
+        let host_slice = [host_dir.path().to_path_buf()];
+
+        for (terminal, code, status, term_state, word) in [
+            (
+                JobTerminalState::Cancelled,
+                EXIT_ATTENTION,
+                "attention",
+                "cancelled",
+                "cancelled:",
+            ),
+            (
+                JobTerminalState::Failed {
+                    message: "boom".into(),
+                },
+                ExitClass::Error.code(),
+                "error",
+                "failed",
+                "failed: boom",
+            ),
+        ] {
+            check_case(
+                mk_scrub(terminal.clone(), term_state == "cancelled"),
+                code,
+                status,
+                &format!("scrub {word}"),
+                term_state,
+                &|| {
+                    cmd_scrub(
+                        Some("jobpool"),
+                        false,
+                        false,
+                        true,
+                        RenderStyle::PLAIN,
+                        Some(run_dir.path()),
+                        &host_slice,
+                    )
+                },
+            );
+            check_case(
+                mk_verify(terminal.clone(), 0, term_state == "cancelled"),
+                code,
+                status,
+                &format!("verify {word}"),
+                term_state,
+                &|| {
+                    cmd_scrub(
+                        Some("jobpool"),
+                        true,
+                        false,
+                        true,
+                        RenderStyle::PLAIN,
+                        Some(run_dir.path()),
+                        &host_slice,
+                    )
+                },
+            );
+            check_case(
+                mk_rebuild(terminal, 0),
+                code,
+                status,
+                &format!("rebuild {word}"),
+                term_state,
+                &|| {
+                    cmd_disk_reattach(
+                        "jobpool",
+                        "data-0",
+                        false,
+                        json_yes,
+                        Some(run_dir.path()),
+                        &host_slice,
+                    )
+                },
+            );
+        }
+
+        server.shutdown().unwrap();
+    }
+
+    #[test]
+    fn build_pool_summary_reports_unreachable_live_pool_on_rpc_error() {
+        use ferraid_core::meta::Guid;
+        use ferraid_proto::rpc::RpcErrorCode;
+        use std::collections::BTreeMap;
+
+        let run_dir = short_tempdir();
+        let guid = Guid([0x62; 16]);
+        let (admin_sock, mon_sock) = write_test_runtime_meta(run_dir.path(), guid, "unreach");
+
+        let server = ipc::serve_fn(&mon_sock, |req| match req {
+            RpcRequest::Ping => RpcResponse::Pong,
+            RpcRequest::Status => RpcResponse::Error {
+                code: RpcErrorCode::PermissionDenied,
+                message: "permission denied".into(),
+            },
+            _ => RpcResponse::Ok,
+        })
+        .unwrap();
+
+        let kp = KnownPool {
+            pool_guid: guid,
+            pool_name: "unreach".into(),
+            is_live: true,
+            runtime_meta: Some(ferraid_datapath::disk::pool_lock::RuntimeMeta {
+                pool_guid: guid.to_hex(),
+                pool_name: "unreach".into(),
+                pid: 4242,
+                boot_id: 1,
+                protocol_version: ferraid_proto::rpc::PROTOCOL_VERSION,
+                started_at_unix: 0,
+            }),
+            admin_sock: admin_sock.clone(),
+            mon_sock: mon_sock.clone(),
+            meta: None,
+            config_seqno: 1,
+            config_epoch: 0,
+            locality: PoolLocality::Local,
+            member_paths: BTreeMap::new(),
+            config_replica_count: 0,
+            config_redundancy_warning: None,
+            rebuild_pending: false,
+        };
+
+        let summary = build_pool_summary(&kp);
+        assert_eq!(summary.status, "unreachable");
+        assert_ne!(summary.status, "stopped");
+        assert_eq!(summary.health, "unreachable");
+        assert_eq!(summary.health_kind, PoolHealthBadge::Fail);
+        assert_eq!(summary.exit_code, EXIT_ATTENTION);
+        assert!(summary.note.contains("4242"), "note: {}", summary.note);
+        assert!(summary.live.is_none());
+        server.shutdown().unwrap();
+
+        // Closed/EOF socket on a pool marked `is_live` also reports unreachable.
+        let _ = std::fs::remove_file(&mon_sock);
+        let summary_eof = build_pool_summary(&kp);
+        assert_eq!(summary_eof.status, "unreachable");
+        assert_eq!(summary_eof.health_kind, PoolHealthBadge::Fail);
+        assert_eq!(summary_eof.exit_code, EXIT_ATTENTION);
     }
 }

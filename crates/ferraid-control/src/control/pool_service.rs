@@ -91,7 +91,6 @@ pub const EXIT_CONFLICT: u8 = 3;
 pub struct CliExitError {
     pub code: u8,
     pub message: String,
-    pub already_printed: bool,
     pub conflict: Option<ConflictReason>,
 }
 
@@ -100,16 +99,6 @@ impl CliExitError {
         Self {
             code: EXIT_CONFLICT,
             message: message.into(),
-            already_printed: false,
-            conflict: reason,
-        }
-    }
-
-    pub fn conflict_printed(message: impl Into<String>, reason: Option<ConflictReason>) -> Self {
-        Self {
-            code: EXIT_CONFLICT,
-            message: message.into(),
-            already_printed: true,
             conflict: reason,
         }
     }
@@ -118,16 +107,6 @@ impl CliExitError {
         Self {
             code: EXIT_ERR,
             message: message.into(),
-            already_printed: false,
-            conflict: None,
-        }
-    }
-
-    pub fn error_printed(message: impl Into<String>) -> Self {
-        Self {
-            code: EXIT_ERR,
-            message: message.into(),
-            already_printed: true,
             conflict: None,
         }
     }
@@ -1123,13 +1102,17 @@ fn watchdog_probe_interval() -> Option<Duration> {
     )
 }
 
+/// True when the current process runs with effective UID `0`.
+pub fn is_root() -> bool {
+    unsafe { libc::geteuid() == 0 }
+}
+
 fn default_by_ferraid_dir(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = explicit {
         return Some(p.to_path_buf());
     }
     // Only use `/dev/disk/by-ferraid` when we are root (euid == 0).
-    let is_root = unsafe { libc::geteuid() == 0 };
-    if is_root {
+    if is_root() {
         Some(PathBuf::from(DEFAULT_BY_FERRAID_DIR))
     } else {
         None
@@ -2061,7 +2044,7 @@ mod tests {
             holder_pid: Some(42),
         }
         .into();
-        assert_eq!(classify_error_exit(&locked_err), (EXIT_CONFLICT, false));
+        assert_eq!(classify_error_exit(&locked_err), EXIT_CONFLICT);
 
         let foreign_err: anyhow::Error = CliExitError::conflict(
             "foreign pool",
@@ -2070,26 +2053,23 @@ mod tests {
             }),
         )
         .into();
-        assert_eq!(classify_error_exit(&foreign_err), (EXIT_CONFLICT, false));
+        assert_eq!(classify_error_exit(&foreign_err), EXIT_CONFLICT);
 
         let plain_err = anyhow::anyhow!("pool 'missing' not found");
-        assert_eq!(classify_error_exit(&plain_err), (EXIT_ERR, false));
+        assert_eq!(classify_error_exit(&plain_err), EXIT_ERR);
 
         let flock_err: anyhow::Error = BackingOpenError::FlockContention {
             path: PathBuf::from("/dev/loop0"),
         }
         .into();
-        assert_eq!(classify_error_exit(&flock_err), (EXIT_CONFLICT, false));
+        assert_eq!(classify_error_exit(&flock_err), EXIT_CONFLICT);
 
         let kernel_held_err: anyhow::Error =
             AssembleError::LockContention(BackingOpenError::KernelExclusiveBusy {
                 path: PathBuf::from("/dev/sda"),
             })
             .into();
-        assert_eq!(
-            classify_error_exit(&kernel_held_err),
-            (EXIT_CONFLICT, false)
-        );
+        assert_eq!(classify_error_exit(&kernel_held_err), EXIT_CONFLICT);
 
         let assemble_foreign_err: anyhow::Error = AssembleError::ForeignPool {
             pool_name: "nomad".into(),
@@ -2097,10 +2077,7 @@ mod tests {
             detail: "pool 'nomad' is foreign".into(),
         }
         .into();
-        assert_eq!(
-            classify_error_exit(&assemble_foreign_err),
-            (EXIT_CONFLICT, false)
-        );
+        assert_eq!(classify_error_exit(&assemble_foreign_err), EXIT_CONFLICT);
     }
 
     #[test]
@@ -2139,7 +2116,7 @@ mod tests {
         foreign_cfg.host_config_dirs = vec![local_host];
         foreign_cfg.devices = vec![d0.clone(), p0.clone()];
         let err = PoolService::run(foreign_cfg).unwrap_err();
-        assert_eq!(classify_error_exit(&err).0, EXIT_CONFLICT, "err: {err:#}");
+        assert_eq!(classify_error_exit(&err), EXIT_CONFLICT, "err: {err:#}");
 
         // 2. Local pool whose `pool.lock` is held refused with exit 3 BEFORE opening disks.
         let lock_path = pool_lock_path(&run_dir, rep.array_guid);
@@ -2149,7 +2126,7 @@ mod tests {
         locked_cfg.host_config_dirs = vec![orig_host];
         locked_cfg.devices = vec![d0, p0];
         let err2 = PoolService::run(locked_cfg).unwrap_err();
-        assert_eq!(classify_error_exit(&err2).0, EXIT_CONFLICT, "err: {err2:#}");
+        assert_eq!(classify_error_exit(&err2), EXIT_CONFLICT, "err: {err2:#}");
     }
 
     #[test]

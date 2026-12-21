@@ -8,7 +8,7 @@
 //! fingerprint/seqno -> execute (while `pool_admin` holds `PoolLockGuard` on
 //! `pool.lock` when a local pool GUID is known).
 
-use std::io::Write;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -17,10 +17,10 @@ use ferraid_core::meta::{ArrayMeta, ConfigPlacement, Guid, MemberRole};
 use ferraid_proto::rpc::{ConfirmFlags, PlanAction, PoolCreateSpec};
 
 use crate::cli::{PlanConfirmArgs, confirm_action_plan, guid_short, role_str};
-use crate::cli_control::{print_json, write_json};
+use crate::output::CommandOutcome;
 use crate::render::config_placement_str;
 use ferraid_control::admin::{pool_admin, pool_create};
-use ferraid_control::control::pool_service::EXIT_OK;
+use ferraid_control::control::errors::ExitClass;
 use ferraid_datapath::disk::host_config::{lookup_host_pool, resolve_host_config_dirs};
 use ferraid_datapath::disk::planner::{PlanCas, derive_offline_plan};
 use ferraid_datapath::disk::pool_lock::resolve_run_dir;
@@ -126,7 +126,7 @@ pub fn cmd_pool_create(
     region_size: u64,
     opts: &pool_create::CreateOptions,
     plan_args: PlanConfirmArgs,
-) -> Result<u8> {
+) -> Result<CommandOutcome> {
     let spec = PoolCreateSpec {
         pool: pool.to_string(),
         data: data.iter().map(|p| p.display().to_string()).collect(),
@@ -160,7 +160,7 @@ pub fn cmd_pool_create(
         plan_args,
     )?
     else {
-        return Ok(EXIT_OK);
+        return Ok(CommandOutcome::AlreadyEmitted(ExitClass::Ok));
     };
 
     let report = pool_create::format_pool_with_cas(
@@ -172,21 +172,11 @@ pub fn cmd_pool_create(
         opts,
         Some(&cas),
     )?;
-    if plan_args.json {
-        print_json(&serde_json::json!({
-            "status": "ok",
-            "pool": pool,
-            "array_guid": report.array_guid.to_hex(),
-            "config_placement": config_placement_str(report.config_placement),
-            "parity_cover": report.parity_cover,
-            "regions_to_sync": report.regions_to_sync,
-            "warning": report.config_redundancy_warning,
-        }))?;
-        return Ok(EXIT_OK);
-    }
-    println!("pool '{pool}' created:");
-    println!("  array guid: {}", report.array_guid);
-    println!(
+    let mut human = String::new();
+    let _ = writeln!(human, "pool '{pool}' created:");
+    let _ = writeln!(human, "  array guid: {}", report.array_guid);
+    let _ = writeln!(
+        human,
         "  placement:  {}",
         config_placement_str(report.config_placement)
     );
@@ -197,7 +187,8 @@ pub fn cmd_pool_create(
         } else {
             format!("{} reserved for config partition", d.meta_bytes)
         };
-        println!(
+        let _ = writeln!(
+            human,
             "  {role} disk {} ({}): {} usable bytes, {meta_desc}\n    guid {}",
             d.label,
             d.path.display(),
@@ -205,15 +196,26 @@ pub fn cmd_pool_create(
             d.guid
         );
     }
-    println!("  parity cover: {} bytes", report.parity_cover);
-    println!(
+    let _ = writeln!(human, "  parity cover: {} bytes", report.parity_cover);
+    let _ = writeln!(
+        human,
         "  {} region(s) marked for initial parity sync (runs on first `ferraid up`)",
         report.regions_to_sync
     );
     if let Some(ref warn) = report.config_redundancy_warning {
-        println!("WARNING: {warn}");
+        let _ = writeln!(human, "WARNING: {warn}");
     }
-    Ok(EXIT_OK)
+    CommandOutcome::ok(
+        human,
+        &serde_json::json!({
+            "pool": pool,
+            "array_guid": report.array_guid.to_hex(),
+            "config_placement": config_placement_str(report.config_placement),
+            "parity_cover": report.parity_cover,
+            "regions_to_sync": report.regions_to_sync,
+            "warning": report.config_redundancy_warning,
+        }),
+    )
 }
 
 // ---- `ferraid pool import` -------------------------------------------------
@@ -227,31 +229,7 @@ pub fn cmd_pool_import(
     host_config_dirs: &[PathBuf],
     run_dir: Option<&Path>,
     plan_args: PlanConfirmArgs,
-) -> Result<u8> {
-    let mut out = std::io::stdout();
-    cmd_pool_import_to(
-        pool,
-        devices,
-        scan_dir,
-        trust_existing_parity,
-        host_config_dirs,
-        run_dir,
-        plan_args,
-        &mut out,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn cmd_pool_import_to<W: Write>(
-    pool: &str,
-    devices: &[PathBuf],
-    scan_dir: Option<PathBuf>,
-    trust_existing_parity: bool,
-    host_config_dirs: &[PathBuf],
-    run_dir: Option<&Path>,
-    plan_args: PlanConfirmArgs,
-    out: &mut W,
-) -> Result<u8> {
+) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
     let host_dirs = resolve_host_config_dirs(host_config_dirs);
 
@@ -294,7 +272,7 @@ fn cmd_pool_import_to<W: Write>(
         plan_args,
     )?
     else {
-        return Ok(EXIT_OK);
+        return Ok(CommandOutcome::AlreadyEmitted(ExitClass::Ok));
     };
 
     let rep = pool_admin::import_pool_with_cas(
@@ -306,63 +284,59 @@ fn cmd_pool_import_to<W: Write>(
         Some(&run_dir),
         Some(&cas),
     )?;
-    if plan_args.json {
-        let config_paths: Vec<String> = rep
-            .config_paths
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect();
-        write_json(
-            out,
-            &serde_json::json!({
-                "status": "ok",
-                "pool": rep.array_name,
-                "array_guid": rep.array_guid.to_hex(),
-                "config_seqno": rep.seqno,
-                "was_foreign": rep.was_foreign,
-                "assumed_clean": rep.assumed_clean,
-                "epochs_bumped": rep.epochs_bumped,
-                "config_paths": config_paths,
-            }),
-        )?;
-        return Ok(EXIT_OK);
-    }
-    writeln!(
-        out,
+    let config_paths: Vec<String> = rep
+        .config_paths
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    let mut human = String::new();
+    let _ = writeln!(
+        human,
         "pool '{}' imported (guid {}, placement {}, config seqno {}):",
         rep.array_name,
         guid_short(&rep.array_guid.to_hex()),
         config_placement_str(rep.config_placement),
         rep.seqno
-    )?;
+    );
     for path in &rep.config_paths {
-        writeln!(out, "  local config: {}", path.display())?;
+        let _ = writeln!(human, "  local config: {}", path.display());
     }
-    writeln!(
-        out,
+    let _ = writeln!(
+        human,
         "  locality:     {}",
         if rep.was_foreign {
             "foreign -> local"
         } else {
             "already local (re-imported)"
         }
-    )?;
+    );
     if rep.assumed_clean {
-        writeln!(
-            out,
+        let _ = writeln!(
+            human,
             "  parity epoch: preserved (--trust-existing-parity); run `ferraid scrub {}` after \
              starting to verify parity consistency",
             rep.array_name
-        )?;
+        );
     } else {
-        writeln!(
-            out,
+        let _ = writeln!(
+            human,
             "  parity epoch: bumped on {} parity member(s) (first `ferraid up` will run a full \
              parity resync to fence any stale parity)",
             rep.epochs_bumped
-        )?;
+        );
     }
-    Ok(EXIT_OK)
+    CommandOutcome::ok(
+        human,
+        &serde_json::json!({
+            "pool": rep.array_name,
+            "array_guid": rep.array_guid.to_hex(),
+            "config_seqno": rep.seqno,
+            "was_foreign": rep.was_foreign,
+            "assumed_clean": rep.assumed_clean,
+            "epochs_bumped": rep.epochs_bumped,
+            "config_paths": config_paths,
+        }),
+    )
 }
 
 // ---- `ferraid pool rename` (offline only) ----------------------------------
@@ -376,7 +350,7 @@ pub fn cmd_pool_rename(
     run_dir: Option<&Path>,
     host_config_dirs: &[PathBuf],
     plan_args: PlanConfirmArgs,
-) -> Result<u8> {
+) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
     let (guid, seqno, pcover) = lookup_host_pool_hint(pool, host_config_dirs)?;
     let members = locate_offline_members(pool, devices, scan_dir, host_config_dirs)?;
@@ -394,7 +368,7 @@ pub fn cmd_pool_rename(
         plan_args,
     )?
     else {
-        return Ok(EXIT_OK);
+        return Ok(CommandOutcome::AlreadyEmitted(ExitClass::Ok));
     };
     let rep = pool_admin::rename_pool_offline_with_cas(
         pool,
@@ -404,25 +378,23 @@ pub fn cmd_pool_rename(
         Some(&run_dir),
         Some(&cas),
     )?;
-    if plan_args.json {
-        print_json(&serde_json::json!({
-            "status": "ok",
-            "mode": "offline",
-            "old_name": rep.old_name,
-            "new_name": rep.new_name,
-            "array_guid": rep.array_guid.to_hex(),
-            "config_seqno": rep.seqno,
-        }))?;
-        return Ok(EXIT_OK);
-    }
-    println!(
+    let human = format!(
         "pool '{}' renamed to '{}' (guid {}, config seqno {})",
         rep.old_name,
         rep.new_name,
         guid_short(&rep.array_guid.to_hex()),
         rep.seqno
     );
-    Ok(EXIT_OK)
+    CommandOutcome::ok(
+        human,
+        &serde_json::json!({
+            "mode": "offline",
+            "old_name": rep.old_name,
+            "new_name": rep.new_name,
+            "array_guid": rep.array_guid.to_hex(),
+            "config_seqno": rep.seqno,
+        }),
+    )
 }
 
 // ---- `ferraid pool recover` ------------------------------------------------
@@ -434,7 +406,7 @@ pub fn cmd_pool_recover(
     run_dir: Option<&Path>,
     host_config_dirs: &[PathBuf],
     plan_args: PlanConfirmArgs,
-) -> Result<u8> {
+) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
     let (guid, seqno, pcover) = lookup_host_pool_hint(pool, host_config_dirs)?;
     let members = locate_offline_members(pool, devices, scan_dir, host_config_dirs)?;
@@ -451,7 +423,7 @@ pub fn cmd_pool_recover(
         plan_args,
     )?
     else {
-        return Ok(EXIT_OK);
+        return Ok(CommandOutcome::AlreadyEmitted(ExitClass::Ok));
     };
 
     let rep = pool_admin::recover_pool_offline_with_cas(
@@ -461,22 +433,20 @@ pub fn cmd_pool_recover(
         Some(&run_dir),
         Some(&cas),
     )?;
-    if plan_args.json {
-        print_json(&serde_json::json!({
-            "status": "ok",
+    let human = format!(
+        "pool '{}' config mirror recovered ({} -> seqno {}, {} replica(s) synced)",
+        rep.array_name, rep.prev_seqno, rep.new_seqno, rep.replicas_synced
+    );
+    CommandOutcome::ok(
+        human,
+        &serde_json::json!({
             "pool": rep.array_name,
             "array_guid": rep.array_guid.to_hex(),
             "prev_seqno": rep.prev_seqno,
             "config_seqno": rep.new_seqno,
             "replicas_synced": rep.replicas_synced,
-        }))?;
-        return Ok(EXIT_OK);
-    }
-    println!(
-        "pool '{}' config mirror recovered ({} -> seqno {}, {} replica(s) synced)",
-        rep.array_name, rep.prev_seqno, rep.new_seqno, rep.replicas_synced
-    );
-    Ok(EXIT_OK)
+        }),
+    )
 }
 
 // ---- `ferraid disk add` ----------------------------------------------------
@@ -490,7 +460,7 @@ pub fn cmd_disk_add(
     run_dir: Option<&Path>,
     opts: &pool_admin::AddOptions,
     plan_args: PlanConfirmArgs,
-) -> Result<u8> {
+) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
     let (guid, seqno, pcover) = lookup_host_pool_hint(pool, &opts.host_config_dirs)?;
     let members = locate_offline_members(pool, devices, scan_dir, &opts.host_config_dirs)?;
@@ -513,7 +483,7 @@ pub fn cmd_disk_add(
         plan_args,
     )?
     else {
-        return Ok(EXIT_OK);
+        return Ok(CommandOutcome::AlreadyEmitted(ExitClass::Ok));
     };
 
     let mut eff_opts = opts.clone();
@@ -521,46 +491,52 @@ pub fn cmd_disk_add(
         eff_opts.run_dir = Some(run_dir);
     }
     let report = pool_admin::add_data_disks_with_cas(pool, &members, data, &eff_opts, Some(&cas))?;
-    if plan_args.json {
-        let added: Vec<_> = report
-            .added
-            .iter()
-            .map(|(label, mguid, path)| {
-                serde_json::json!({
-                    "label": label,
-                    "guid": mguid.to_hex(),
-                    "path": path.display().to_string(),
-                })
+    let added: Vec<_> = report
+        .added
+        .iter()
+        .map(|(label, mguid, path)| {
+            serde_json::json!({
+                "label": label,
+                "guid": mguid.to_hex(),
+                "path": path.display().to_string(),
             })
-            .collect();
-        print_json(&serde_json::json!({
-            "status": "ok",
-            "pool": pool,
-            "config_seqno": report.seqno,
-            "added": added,
-            "parity_marked": report.parity_marked,
-            "regions_to_sync": report.regions_to_sync,
-        }))?;
-        return Ok(EXIT_OK);
-    }
-    println!("pool '{pool}' grown (config seqno {}):", report.seqno);
+        })
+        .collect();
+    let mut human = String::new();
+    let _ = writeln!(
+        human,
+        "pool '{pool}' grown (config seqno {}):",
+        report.seqno
+    );
     for (label, mguid, path) in &report.added {
-        println!(
+        let _ = writeln!(
+            human,
             "  added data disk {} ({}): guid {}",
             label,
             path.display(),
             mguid
         );
     }
-    println!(
+    let _ = writeln!(
+        human,
         "  {} parity disk(s) marked ALL-DIRTY ({} regions each)",
         report.parity_marked, report.regions_to_sync
     );
-    println!(
+    let _ = writeln!(
+        human,
         "NOTE: adding a data disk changes the array geometry, so ALL existing parity is \
          now invalid. The next `ferraid up` runs a FULL parity resync before serving IO."
     );
-    Ok(EXIT_OK)
+    CommandOutcome::ok(
+        human,
+        &serde_json::json!({
+            "pool": pool,
+            "config_seqno": report.seqno,
+            "added": added,
+            "parity_marked": report.parity_marked,
+            "regions_to_sync": report.regions_to_sync,
+        }),
+    )
 }
 
 // ---- `ferraid disk remove` -------------------------------------------------
@@ -575,7 +551,7 @@ pub fn cmd_disk_remove(
     run_dir: Option<&Path>,
     opts: &pool_admin::RemoveOptions,
     plan_args: PlanConfirmArgs,
-) -> Result<u8> {
+) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
     let (guid, seqno, pcover) = lookup_host_pool_hint(pool, &opts.host_config_dirs)?;
     let members = locate_offline_members(pool, devices, scan_dir, &opts.host_config_dirs)?;
@@ -594,7 +570,7 @@ pub fn cmd_disk_remove(
         plan_args,
     )?
     else {
-        return Ok(EXIT_OK);
+        return Ok(CommandOutcome::AlreadyEmitted(ExitClass::Ok));
     };
 
     let mut eff_opts = opts.clone();
@@ -603,34 +579,19 @@ pub fn cmd_disk_remove(
     }
     let report =
         pool_admin::remove_disk_with_cas(pool, &members, disk, wipe, &eff_opts, Some(&cas))?;
-    if plan_args.json {
-        let wipe_errors: Vec<serde_json::Value> = report
-            .wipe_errors
-            .iter()
-            .map(|(p, e)| {
-                serde_json::json!({
-                    "path": p.display().to_string(),
-                    "error": e,
-                })
+    let wipe_errors: Vec<serde_json::Value> = report
+        .wipe_errors
+        .iter()
+        .map(|(p, e)| {
+            serde_json::json!({
+                "path": p.display().to_string(),
+                "error": e,
             })
-            .collect();
-        print_json(&serde_json::json!({
-            "status": "ok",
-            "pool": pool,
-            "config_seqno": report.seqno,
-            "removed": {
-                "label": report.removed.label(),
-                "guid": report.removed.part_uuid.to_hex(),
-                "role": role_str(report.removed.role()),
-            },
-            "wiped": report.wiped,
-            "wiped_paths": report.wiped_paths,
-            "wipe_errors": wipe_errors,
-            "parity_resync": report.parity_resync,
-        }))?;
-        return Ok(EXIT_OK);
-    }
-    println!(
+        })
+        .collect();
+    let mut human = String::new();
+    let _ = writeln!(
+        human,
         "pool '{pool}': removed {} member {} (guid {}, config seqno {})",
         role_str(report.removed.role()),
         report.removed.label(),
@@ -638,14 +599,19 @@ pub fn cmd_disk_remove(
         report.seqno
     );
     if report.wiped {
-        println!(
+        let _ = writeln!(
+            human,
             "  ferraid metadata on removed member wiped ({} device(s))",
             report.wiped_paths.len()
         );
     } else if wipe && report.wipe_errors.is_empty() {
-        println!("  no ferraid metadata found on removed member to wipe");
+        let _ = writeln!(
+            human,
+            "  no ferraid metadata found on removed member to wipe"
+        );
     } else if !wipe && report.removed.has_config() {
-        println!(
+        let _ = writeln!(
+            human,
             "NOTE: the removed disk still carries a stale ferraid Partition 2 config replica. \
              Run `ferraid disk wipe` before reusing it elsewhere."
         );
@@ -660,12 +626,28 @@ pub fn cmd_disk_remove(
         }
     }
     if report.parity_resync {
-        println!(
+        let _ = writeln!(
+            human,
             "NOTE: removing a member changes the array geometry; the next `ferraid up` runs a \
              FULL parity resync before serving IO."
         );
     }
-    Ok(EXIT_OK)
+    CommandOutcome::ok(
+        human,
+        &serde_json::json!({
+            "pool": pool,
+            "config_seqno": report.seqno,
+            "removed": {
+                "label": report.removed.label(),
+                "guid": report.removed.part_uuid.to_hex(),
+                "role": role_str(report.removed.role()),
+            },
+            "wiped": report.wiped,
+            "wiped_paths": report.wiped_paths,
+            "wipe_errors": wipe_errors,
+            "parity_resync": report.parity_resync,
+        }),
+    )
 }
 
 // ---- `ferraid disk wipe` ---------------------------------------------------
@@ -677,7 +659,7 @@ pub fn cmd_disk_wipe(
     run_dir: Option<&Path>,
     host_config_dirs: &[PathBuf],
     plan_args: PlanConfirmArgs,
-) -> Result<u8> {
+) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
     let (guid, seqno, pcover) = lookup_host_pool_hint(confirm_pool, host_config_dirs)?;
     // Match `derive_offline_plan`'s required confirmation token: if the pool is
@@ -704,7 +686,7 @@ pub fn cmd_disk_wipe(
         plan_args,
     )?
     else {
-        return Ok(EXIT_OK);
+        return Ok(CommandOutcome::AlreadyEmitted(ExitClass::Ok));
     };
 
     let rep = pool_admin::wipe_devices_for_pool_with_cas(
@@ -714,29 +696,30 @@ pub fn cmd_disk_wipe(
         Some(&run_dir),
         Some(&cas),
     )?;
-    if plan_args.json {
-        print_json(&serde_json::json!({
-            "status": "ok",
-            "pool": rep.pool_name,
-            "array_guid": rep.pool_guid.to_hex(),
-            "wiped_devices": rep
-                .wiped_devices
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect::<Vec<_>>(),
-        }))?;
-        return Ok(EXIT_OK);
-    }
-    println!(
+    let wiped_devices: Vec<String> = rep
+        .wiped_devices
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    let mut human = String::new();
+    let _ = writeln!(
+        human,
         "wiped ferraid metadata for pool '{}' (guid {}) from {} device(s):",
         rep.pool_name,
         guid_short(&rep.pool_guid.to_hex()),
         rep.wiped_devices.len()
     );
     for p in &rep.wiped_devices {
-        println!("  {}", p.display());
+        let _ = writeln!(human, "  {}", p.display());
     }
-    Ok(EXIT_OK)
+    CommandOutcome::ok(
+        human,
+        &serde_json::json!({
+            "pool": rep.pool_name,
+            "array_guid": rep.pool_guid.to_hex(),
+            "wiped_devices": wiped_devices,
+        }),
+    )
 }
 
 // ---- `ferraid disk rebind` -------------------------------------------------
@@ -751,33 +734,7 @@ pub fn cmd_disk_rebind(
     run_dir: Option<&Path>,
     host_config_dirs: &[PathBuf],
     plan_args: PlanConfirmArgs,
-) -> Result<u8> {
-    let mut out = std::io::stdout();
-    cmd_disk_rebind_to(
-        pool,
-        disk,
-        dev,
-        member_devices,
-        force,
-        run_dir,
-        host_config_dirs,
-        plan_args,
-        &mut out,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn cmd_disk_rebind_to<W: Write>(
-    pool: &str,
-    disk: &str,
-    dev: &Path,
-    member_devices: &[PathBuf],
-    force: bool,
-    run_dir: Option<&Path>,
-    host_config_dirs: &[PathBuf],
-    plan_args: PlanConfirmArgs,
-    out: &mut W,
-) -> Result<u8> {
+) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
     let (guid, seqno, pcover) = lookup_host_pool_hint(pool, host_config_dirs)?;
     let confirm = ConfirmFlags {
@@ -799,7 +756,7 @@ fn cmd_disk_rebind_to<W: Write>(
         plan_args,
     )?
     else {
-        return Ok(EXIT_OK);
+        return Ok(CommandOutcome::AlreadyEmitted(ExitClass::Ok));
     };
 
     let maps = vec![(disk.to_string(), dev.to_path_buf())];
@@ -812,47 +769,43 @@ fn cmd_disk_rebind_to<W: Write>(
         Some(&run_dir),
         Some(&cas),
     )?;
-    if plan_args.json {
-        let rebound: Vec<_> = rep
-            .rebound
-            .iter()
-            .map(|(label, mguid, path)| {
-                serde_json::json!({
-                    "label": label,
-                    "guid": mguid.to_hex(),
-                    "path": path.display().to_string(),
-                })
+    let rebound: Vec<_> = rep
+        .rebound
+        .iter()
+        .map(|(label, mguid, path)| {
+            serde_json::json!({
+                "label": label,
+                "guid": mguid.to_hex(),
+                "path": path.display().to_string(),
             })
-            .collect();
-        write_json(
-            out,
-            &serde_json::json!({
-                "status": "ok",
-                "pool": rep.array_name,
-                "array_guid": rep.array_guid.to_hex(),
-                "config_seqno": rep.seqno,
-                "rebound": rebound,
-            }),
-        )?;
-        return Ok(EXIT_OK);
-    }
-    writeln!(
-        out,
+        })
+        .collect();
+    let mut human = String::new();
+    let _ = writeln!(
+        human,
         "pool '{}' rebound {} member(s) (guid {}, config seqno {}):",
         rep.array_name,
         rep.rebound.len(),
         guid_short(&rep.array_guid.to_hex()),
         rep.seqno
-    )?;
+    );
     for (name, mguid, path) in &rep.rebound {
-        writeln!(
-            out,
+        let _ = writeln!(
+            human,
             "  {name} (guid {}) -> {}",
             guid_short(&mguid.to_hex()),
             path.display()
-        )?;
+        );
     }
-    Ok(EXIT_OK)
+    CommandOutcome::ok(
+        human,
+        &serde_json::json!({
+            "pool": rep.array_name,
+            "array_guid": rep.array_guid.to_hex(),
+            "config_seqno": rep.seqno,
+            "rebound": rebound,
+        }),
+    )
 }
 
 #[cfg(test)]
@@ -981,7 +934,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(
-            ferraid_control::control::pool_service::classify_error_exit(&err).0,
+            ferraid_control::control::pool_service::classify_error_exit(&err),
             ferraid_control::control::pool_service::EXIT_CONFLICT
         );
         assert!(format!("{err:#}").contains("already locked"));
@@ -1028,8 +981,9 @@ mod tests {
                 &create_opts,
                 json_yes,
             )
-            .unwrap(),
-            EXIT_OK
+            .unwrap()
+            .exit_code(),
+            0
         );
 
         let devs_3 = vec![d0.clone(), p0.clone(), p1.clone()];
@@ -1043,8 +997,9 @@ mod tests {
                 std::slice::from_ref(&host_dir),
                 json_yes,
             )
-            .unwrap(),
-            EXIT_OK
+            .unwrap()
+            .exit_code(),
+            0
         );
         assert_eq!(
             cmd_pool_recover(
@@ -1055,8 +1010,9 @@ mod tests {
                 std::slice::from_ref(&host_dir),
                 json_yes,
             )
-            .unwrap(),
-            EXIT_OK
+            .unwrap()
+            .exit_code(),
+            0
         );
         assert_eq!(
             cmd_disk_add(
@@ -1071,8 +1027,9 @@ mod tests {
                 },
                 json_yes,
             )
-            .unwrap(),
-            EXIT_OK
+            .unwrap()
+            .exit_code(),
+            0
         );
 
         let devs_4 = vec![d0.clone(), d1.clone(), p0.clone(), p1.clone()];
@@ -1090,8 +1047,9 @@ mod tests {
                 },
                 json_yes,
             )
-            .unwrap(),
-            EXIT_OK
+            .unwrap()
+            .exit_code(),
+            0
         );
         assert_eq!(
             cmd_disk_wipe(
@@ -1102,8 +1060,9 @@ mod tests {
                 std::slice::from_ref(&host_dir),
                 json_yes,
             )
-            .unwrap(),
-            EXIT_OK
+            .unwrap()
+            .exit_code(),
+            0
         );
     }
 
@@ -1161,8 +1120,9 @@ mod tests {
                 std::slice::from_ref(&empty_host),
                 dry_args,
             )
-            .unwrap(),
-            EXIT_OK
+            .unwrap()
+            .exit_code(),
+            0
         );
 
         // 2. Without `--force`, unregistered/foreign pool wipe MUST be rejected.
@@ -1190,8 +1150,9 @@ mod tests {
                 std::slice::from_ref(&empty_host),
                 exec_args,
             )
-            .unwrap(),
-            EXIT_OK
+            .unwrap()
+            .exit_code(),
+            0
         );
     }
 
@@ -1257,28 +1218,29 @@ mod tests {
                     Some(&run_dir),
                     dry_args,
                 )
-                .unwrap(),
-                EXIT_OK
+                .unwrap()
+                .exit_code(),
+                0
             );
             assert!(
                 scan_host_configs(&local_host).is_empty(),
                 "dry-run must not persist host config"
             );
 
+            let outcome = cmd_pool_import(
+                "imp_human",
+                &devs,
+                None,
+                false,
+                std::slice::from_ref(&local_host),
+                Some(&run_dir),
+                human_yes,
+            )
+            .unwrap();
             let mut out = Vec::new();
             assert_eq!(
-                cmd_pool_import_to(
-                    "imp_human",
-                    &devs,
-                    None,
-                    false,
-                    std::slice::from_ref(&local_host),
-                    Some(&run_dir),
-                    human_yes,
-                    &mut out,
-                )
-                .unwrap(),
-                EXIT_OK
+                crate::output::emit_outcome(&outcome, false, &mut out).unwrap(),
+                0
             );
             let out_s = String::from_utf8(out).unwrap();
             assert!(out_s.contains("foreign -> local"), "got:\n{out_s}");
@@ -1331,23 +1293,25 @@ mod tests {
             )
             .unwrap();
 
+            let outcome = cmd_pool_import(
+                "imp_trust",
+                &[d0, p0],
+                None,
+                true,
+                std::slice::from_ref(&local_host),
+                Some(&run_dir),
+                json_yes,
+            )
+            .unwrap();
             let mut out = Vec::new();
             assert_eq!(
-                cmd_pool_import_to(
-                    "imp_trust",
-                    &[d0, p0],
-                    None,
-                    true,
-                    std::slice::from_ref(&local_host),
-                    Some(&run_dir),
-                    json_yes,
-                    &mut out,
-                )
-                .unwrap(),
-                EXIT_OK
+                crate::output::emit_outcome(&outcome, true, &mut out).unwrap(),
+                0
             );
-            let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
-            assert_eq!(v["status"], "ok");
+            let env: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(env["status"], "ok");
+            assert_eq!(env["exit_code"], 0);
+            let v = &env["data"];
             assert_eq!(v["pool"], "imp_trust");
             assert_eq!(v["array_guid"], created.array_guid.to_hex());
             assert_eq!(v["was_foreign"], true);
@@ -1410,8 +1374,9 @@ mod tests {
                     Some(&run_dir),
                     human_yes,
                 )
-                .unwrap(),
-                EXIT_OK
+                .unwrap()
+                .exit_code(),
+                0
             );
 
             let configs = scan_host_configs(&local_host);
@@ -1508,8 +1473,9 @@ mod tests {
                 std::slice::from_ref(&host_dir),
                 dry_args,
             )
-            .unwrap(),
-            EXIT_OK
+            .unwrap()
+            .exit_code(),
+            0
         );
         let after_dry = scan_host_configs(&host_dir);
         assert_eq!(after_dry[0].1.seqno, 1);
@@ -1525,21 +1491,21 @@ mod tests {
         );
 
         // 2. Human `--yes` increments seqno and binds the new backing disk.
+        let outcome = cmd_disk_rebind(
+            "extrebind",
+            "data-0",
+            &d0_new,
+            &[],
+            false,
+            Some(&run_dir),
+            std::slice::from_ref(&host_dir),
+            human_yes,
+        )
+        .unwrap();
         let mut out = Vec::new();
         assert_eq!(
-            cmd_disk_rebind_to(
-                "extrebind",
-                "data-0",
-                &d0_new,
-                &[],
-                false,
-                Some(&run_dir),
-                std::slice::from_ref(&host_dir),
-                human_yes,
-                &mut out,
-            )
-            .unwrap(),
-            EXIT_OK
+            crate::output::emit_outcome(&outcome, false, &mut out).unwrap(),
+            0
         );
         let out_s = String::from_utf8(out).unwrap();
         assert!(out_s.contains("rebound 1 member(s)"), "got:\n{out_s}");
@@ -1568,24 +1534,26 @@ mod tests {
 
         // 3. `--json --yes` after moving again increments seqno to 3 and
         //    emits valid JSON + opens cleanly via the second rebound disk.
+        let outcome_json = cmd_disk_rebind(
+            "extrebind",
+            "data-0",
+            &d0_new2,
+            &[],
+            false,
+            Some(&run_dir),
+            std::slice::from_ref(&host_dir),
+            json_yes,
+        )
+        .unwrap();
         let mut json_out = Vec::new();
         assert_eq!(
-            cmd_disk_rebind_to(
-                "extrebind",
-                "data-0",
-                &d0_new2,
-                &[],
-                false,
-                Some(&run_dir),
-                std::slice::from_ref(&host_dir),
-                json_yes,
-                &mut json_out,
-            )
-            .unwrap(),
-            EXIT_OK
+            crate::output::emit_outcome(&outcome_json, true, &mut json_out).unwrap(),
+            0
         );
-        let v: serde_json::Value = serde_json::from_slice(&json_out).unwrap();
-        assert_eq!(v["status"], "ok");
+        let env: serde_json::Value = serde_json::from_slice(&json_out).unwrap();
+        assert_eq!(env["status"], "ok");
+        assert_eq!(env["exit_code"], 0);
+        let v = &env["data"];
         assert_eq!(v["pool"], "extrebind");
         assert_eq!(v["array_guid"], created.array_guid.to_hex());
         assert_eq!(v["config_seqno"], 3);

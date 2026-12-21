@@ -2,13 +2,11 @@
 //! (`ferraid inspect-config <TARGET>`).
 
 use std::fmt::Write as _;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use serde::Serialize;
 
-use ferraid_control::control::pool_service::EXIT_OK;
 use ferraid_core::format::config_page::{CommitPhase, DecodedConfigPage, SlotInspectStatus};
 use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::meta::{ArrayMeta, MemberRole};
@@ -17,7 +15,7 @@ use ferraid_datapath::disk::config_inspect::{
 };
 
 use crate::cli::role_str;
-use crate::cli_control::write_json;
+use crate::output::CommandOutcome;
 use crate::render::{RenderStyle, human_bytes};
 
 /// Structured output for `ferraid inspect-config` (backing `--json` and human
@@ -274,38 +272,11 @@ pub fn cmd_inspect_config(
     devices: &[PathBuf],
     scan_dir: Option<&Path>,
     host_config_dirs: &[PathBuf],
-    json: bool,
     style: RenderStyle,
-) -> Result<u8> {
-    let mut stdout = std::io::stdout().lock();
-    cmd_inspect_config_to(
-        target,
-        devices,
-        scan_dir,
-        host_config_dirs,
-        json,
-        style,
-        &mut stdout,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn cmd_inspect_config_to<W: Write>(
-    target: &str,
-    devices: &[PathBuf],
-    scan_dir: Option<&Path>,
-    host_config_dirs: &[PathBuf],
-    json: bool,
-    style: RenderStyle,
-    out: &mut W,
-) -> Result<u8> {
+) -> Result<CommandOutcome> {
     let report = inspect_config_target(target, devices, scan_dir, host_config_dirs)?;
-    if json {
-        write_json(out, &report)?;
-    } else {
-        write!(out, "{}", format_inspect_config(&report, style))?;
-    }
-    Ok(EXIT_OK)
+    let human = format_inspect_config(&report, style);
+    CommandOutcome::ok(human, &report)
 }
 
 #[cfg(test)]
@@ -365,19 +336,18 @@ mod tests {
 
         // 1. Whole GPT disk auto-slices Partition 2 (works while FileDev::open_locked is held!).
         let _lock = FileDev::open_locked(&d0).unwrap();
+        let outcome = cmd_inspect_config(
+            &d0.display().to_string(),
+            &[],
+            None,
+            &[],
+            RenderStyle::PLAIN,
+        )
+        .unwrap();
         let mut human_disk = Vec::new();
         assert_eq!(
-            cmd_inspect_config_to(
-                &d0.display().to_string(),
-                &[],
-                None,
-                &[],
-                false,
-                RenderStyle::PLAIN,
-                &mut human_disk,
-            )
-            .unwrap(),
-            EXIT_OK
+            crate::output::emit_outcome(&outcome, false, &mut human_disk).unwrap(),
+            0
         );
         let text = String::from_utf8(human_disk).unwrap();
         assert!(text.contains("gpt_meta_partition"), "got:\n{text}");
@@ -401,21 +371,23 @@ mod tests {
                 .unwrap();
             std::fs::write(&p2_copy, p2_bytes).unwrap();
         }
+        let outcome_part = cmd_inspect_config(
+            &p2_copy.display().to_string(),
+            &[],
+            None,
+            &[],
+            RenderStyle::PLAIN,
+        )
+        .unwrap();
         let mut json_part = Vec::new();
         assert_eq!(
-            cmd_inspect_config_to(
-                &p2_copy.display().to_string(),
-                &[],
-                None,
-                &[],
-                true,
-                RenderStyle::PLAIN,
-                &mut json_part,
-            )
-            .unwrap(),
-            EXIT_OK
+            crate::output::emit_outcome(&outcome_part, true, &mut json_part).unwrap(),
+            0
         );
-        let v: serde_json::Value = serde_json::from_slice(&json_part).unwrap();
+        let env: serde_json::Value = serde_json::from_slice(&json_part).unwrap();
+        assert_eq!(env["status"], "ok");
+        assert_eq!(env["exit_code"], 0);
+        let v = &env["data"];
         assert_eq!(v["replicas"][0]["source_kind"], "partition_or_raw");
         assert_eq!(v["replicas"][0]["active_slot"], "A");
         assert_eq!(v["replicas"][0]["slots"][0]["seqno"], 2);
@@ -429,21 +401,23 @@ mod tests {
         // 3. Direct host `config.img` file (must work WITHOUT flock contention!).
         let cfg_img = host_config_path(&host_dir.join(created.array_guid.to_hex()));
         let _host_lock = FileDev::open_locked(&cfg_img).unwrap();
+        let outcome_img = cmd_inspect_config(
+            &cfg_img.display().to_string(),
+            &[],
+            None,
+            &[],
+            RenderStyle::PLAIN,
+        )
+        .unwrap();
         let mut json_img = Vec::new();
         assert_eq!(
-            cmd_inspect_config_to(
-                &cfg_img.display().to_string(),
-                &[],
-                None,
-                &[],
-                true,
-                RenderStyle::PLAIN,
-                &mut json_img,
-            )
-            .unwrap(),
-            EXIT_OK
+            crate::output::emit_outcome(&outcome_img, true, &mut json_img).unwrap(),
+            0
         );
-        let vi: serde_json::Value = serde_json::from_slice(&json_img).unwrap();
+        let env_img: serde_json::Value = serde_json::from_slice(&json_img).unwrap();
+        assert_eq!(env_img["status"], "ok");
+        assert_eq!(env_img["exit_code"], 0);
+        let vi = &env_img["data"];
         assert_eq!(vi["replicas"][0]["source_kind"], "config_img");
         assert_eq!(vi["replicas"][0]["device_len_bytes"], CONFIG_MIN_BYTES);
         assert_eq!(vi["replicas"][0]["active_slot"], "A");

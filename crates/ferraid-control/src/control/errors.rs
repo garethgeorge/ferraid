@@ -77,7 +77,6 @@ pub struct StructuredError {
 pub struct ClassifiedError {
     pub exit_class: ExitClass,
     pub rpc_code: RpcErrorCode,
-    pub already_printed: bool,
     pub error: StructuredError,
 }
 
@@ -107,13 +106,11 @@ fn classified(
     rpc_code: RpcErrorCode,
     code: impl Into<String>,
     message: String,
-    already_printed: bool,
     conflict: Option<ConflictReason>,
 ) -> ClassifiedError {
     ClassifiedError {
         exit_class,
         rpc_code,
-        already_printed,
         error: StructuredError {
             code: code.into(),
             message,
@@ -145,7 +142,6 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
                 rpc_code,
                 rpc_code.as_str(),
                 message,
-                exit.already_printed,
                 exit.conflict.clone(),
             );
         }
@@ -156,7 +152,6 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
                 RpcErrorCode::Conflict,
                 RpcErrorCode::Conflict.as_str(),
                 message,
-                false,
                 Some(ConflictReason::PoolLocked {
                     holder_pid: locked.holder_pid,
                 }),
@@ -170,7 +165,6 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
                     RpcErrorCode::AlreadyRunning,
                     RpcErrorCode::AlreadyRunning.as_str(),
                     message,
-                    false,
                     Some(ConflictReason::PoolLocked { holder_pid: None }),
                 ),
                 IpcBindError::NotASocket { .. } => classified(
@@ -178,7 +172,6 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
                     RpcErrorCode::InvalidState,
                     RpcErrorCode::InvalidState.as_str(),
                     message,
-                    false,
                     None,
                 ),
             };
@@ -191,7 +184,6 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
                     RpcErrorCode::Conflict,
                     RpcErrorCode::Conflict.as_str(),
                     message,
-                    false,
                     Some(reason.clone()),
                 ),
                 CoordRpcError::Error { code, .. } => classified(
@@ -199,7 +191,6 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
                     *code,
                     code.as_str(),
                     message,
-                    false,
                     None,
                 ),
             };
@@ -212,7 +203,6 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
                     *code,
                     code.as_str(),
                     message,
-                    false,
                     None,
                 ),
                 RpcClientError::Conflict(reason) => classified(
@@ -220,7 +210,6 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
                     RpcErrorCode::Conflict,
                     RpcErrorCode::Conflict.as_str(),
                     message,
-                    false,
                     Some(reason.clone()),
                 ),
                 RpcClientError::FrameTooLarge { .. } => classified(
@@ -228,7 +217,6 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
                     RpcErrorCode::InvalidRequest,
                     "frame_too_large",
                     message,
-                    false,
                     None,
                 ),
                 RpcClientError::Disconnected => classified(
@@ -236,7 +224,6 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
                     RpcErrorCode::IoError,
                     "disconnected",
                     message,
-                    false,
                     None,
                 ),
                 RpcClientError::PermissionDenied { .. } => classified(
@@ -244,7 +231,6 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
                     RpcErrorCode::PermissionDenied,
                     RpcErrorCode::PermissionDenied.as_str(),
                     message,
-                    false,
                     None,
                 ),
                 RpcClientError::NotRunning { .. } => classified(
@@ -252,7 +238,6 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
                     RpcErrorCode::NotFound,
                     "not_running",
                     message,
-                    false,
                     None,
                 ),
                 RpcClientError::Timeout => classified(
@@ -260,7 +245,6 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
                     RpcErrorCode::IoError,
                     "timeout",
                     message,
-                    false,
                     None,
                 ),
                 RpcClientError::Protocol(_) => classified(
@@ -268,7 +252,6 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
                     RpcErrorCode::InvalidRequest,
                     "protocol_error",
                     message,
-                    false,
                     None,
                 ),
                 RpcClientError::Io(_) => classified(
@@ -276,7 +259,6 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
                     RpcErrorCode::IoError,
                     RpcErrorCode::IoError.as_str(),
                     message,
-                    false,
                     None,
                 ),
             };
@@ -289,7 +271,6 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
                     RpcErrorCode::Conflict,
                     RpcErrorCode::Conflict.as_str(),
                     message,
-                    false,
                     Some(ConflictReason::PoolLocked { holder_pid: None }),
                 ),
                 AssembleError::ForeignPool { pool_guid, .. } => classified(
@@ -297,7 +278,6 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
                     RpcErrorCode::Conflict,
                     RpcErrorCode::Conflict.as_str(),
                     message,
-                    false,
                     Some(ConflictReason::ForeignPoolNotImported {
                         pool_guid: *pool_guid,
                     }),
@@ -308,7 +288,6 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
                         RpcErrorCode::Conflict,
                         RpcErrorCode::Conflict.as_str(),
                         message,
-                        false,
                         None,
                     )
                 }
@@ -317,7 +296,6 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
                     RpcErrorCode::NotFound,
                     RpcErrorCode::NotFound.as_str(),
                     message,
-                    false,
                     None,
                 ),
                 AssembleError::CorruptConfig { .. }
@@ -328,7 +306,6 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
                     RpcErrorCode::InvalidState,
                     RpcErrorCode::InvalidState.as_str(),
                     message,
-                    false,
                     None,
                 ),
             };
@@ -342,7 +319,6 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
                     RpcErrorCode::Conflict,
                     RpcErrorCode::Conflict.as_str(),
                     message,
-                    false,
                     Some(ConflictReason::PoolLocked { holder_pid: None }),
                 ),
                 BackingOpenError::DeviceChanged { .. } => classified(
@@ -350,7 +326,6 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
                     RpcErrorCode::Conflict,
                     RpcErrorCode::Conflict.as_str(),
                     message,
-                    false,
                     None,
                 ),
                 BackingOpenError::PermissionDenied { .. } => classified(
@@ -358,7 +333,6 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
                     RpcErrorCode::PermissionDenied,
                     RpcErrorCode::PermissionDenied.as_str(),
                     message,
-                    false,
                     None,
                 ),
                 BackingOpenError::NotFound { .. } => classified(
@@ -366,7 +340,6 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
                     RpcErrorCode::NotFound,
                     RpcErrorCode::NotFound.as_str(),
                     message,
-                    false,
                     None,
                 ),
                 BackingOpenError::NotBlockOrFile { .. } => classified(
@@ -374,7 +347,6 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
                     RpcErrorCode::InvalidRequest,
                     RpcErrorCode::InvalidRequest.as_str(),
                     message,
-                    false,
                     None,
                 ),
                 BackingOpenError::Io { .. } => classified(
@@ -382,7 +354,6 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
                     RpcErrorCode::IoError,
                     RpcErrorCode::IoError.as_str(),
                     message,
-                    false,
                     None,
                 ),
             };
@@ -395,7 +366,6 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
                     RpcErrorCode::NotFound,
                     RpcErrorCode::NotFound.as_str(),
                     message,
-                    false,
                     None,
                 ),
                 PoolSelectError::Ambiguous(_) | PoolSelectError::PoolMismatch(_) => classified(
@@ -403,7 +373,6 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
                     RpcErrorCode::InvalidRequest,
                     RpcErrorCode::InvalidRequest.as_str(),
                     message,
-                    false,
                     None,
                 ),
                 PoolSelectError::ForeignPool { pool_guid, .. } => classified(
@@ -411,7 +380,6 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
                     RpcErrorCode::Conflict,
                     RpcErrorCode::Conflict.as_str(),
                     message,
-                    false,
                     Some(ConflictReason::ForeignPoolNotImported {
                         pool_guid: *pool_guid,
                     }),
@@ -421,7 +389,6 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
                     RpcErrorCode::InvalidState,
                     RpcErrorCode::InvalidState.as_str(),
                     message,
-                    false,
                     None,
                 ),
             };
@@ -434,7 +401,6 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
                     RpcErrorCode::Conflict,
                     RpcErrorCode::Conflict.as_str(),
                     message,
-                    false,
                     Some(reason.clone()),
                 ),
                 PlanError::MissingConfirmation(_) | PlanError::InvalidAction(_) => classified(
@@ -442,7 +408,6 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
                     RpcErrorCode::InvalidRequest,
                     RpcErrorCode::InvalidRequest.as_str(),
                     message,
-                    false,
                     None,
                 ),
                 PlanError::PreFlightFailed(_) | PlanError::ForeignMember { .. } => classified(
@@ -450,7 +415,6 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
                     RpcErrorCode::InvalidState,
                     RpcErrorCode::InvalidState.as_str(),
                     message,
-                    false,
                     None,
                 ),
             };
@@ -462,7 +426,6 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
                 RpcErrorCode::InvalidState,
                 RpcErrorCode::InvalidState.as_str(),
                 message,
-                false,
                 None,
             );
         }
@@ -476,14 +439,7 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
                 | ConfigStoreError::LineageDiverged { .. }
                 | ConfigStoreError::CounterOverflow => RpcErrorCode::InvalidState,
             };
-            return classified(
-                ExitClass::Error,
-                rpc_code,
-                rpc_code.as_str(),
-                message,
-                false,
-                None,
-            );
+            return classified(ExitClass::Error, rpc_code, rpc_code.as_str(), message, None);
         }
 
         if let Some(arr_err) = cause.downcast_ref::<ArrayError>() {
@@ -496,14 +452,7 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
                 ArrayError::Cancelled => RpcErrorCode::InvalidState,
                 ArrayError::Parity(_) => RpcErrorCode::Internal,
             };
-            return classified(
-                ExitClass::Error,
-                rpc_code,
-                rpc_code.as_str(),
-                message,
-                false,
-                None,
-            );
+            return classified(ExitClass::Error, rpc_code, rpc_code.as_str(), message, None);
         }
 
         if cause.downcast_ref::<MetaError>().is_some() {
@@ -512,7 +461,6 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
                 RpcErrorCode::InvalidRequest,
                 RpcErrorCode::InvalidRequest.as_str(),
                 message,
-                false,
                 None,
             );
         }
@@ -526,14 +474,7 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
                 io::ErrorKind::NotFound => RpcErrorCode::NotFound,
                 _ => RpcErrorCode::IoError,
             };
-            return classified(
-                ExitClass::Error,
-                rpc_code,
-                rpc_code.as_str(),
-                message,
-                false,
-                None,
-            );
+            return classified(ExitClass::Error, rpc_code, rpc_code.as_str(), message, None);
         }
     }
 
@@ -542,7 +483,6 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
         RpcErrorCode::Internal,
         RpcErrorCode::Internal.as_str(),
         message,
-        false,
         None,
     )
 }
@@ -552,11 +492,10 @@ pub fn classify_error_code(err: &anyhow::Error) -> RpcErrorCode {
     classify_error(err).rpc_code
 }
 
-/// Classify any [`anyhow::Error`] into `(exit_code, already_printed)` strictly
-/// via `downcast_ref`.
-pub fn classify_error_exit(err: &anyhow::Error) -> (u8, bool) {
-    let c = classify_error(err);
-    (c.exit_code(), c.already_printed)
+/// Classify any [`anyhow::Error`] into its numeric CLI exit code strictly via
+/// `downcast_ref`.
+pub fn classify_error_exit(err: &anyhow::Error) -> u8 {
+    classify_error(err).exit_code()
 }
 
 #[cfg(test)]
