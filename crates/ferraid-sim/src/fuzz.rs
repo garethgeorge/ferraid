@@ -58,20 +58,27 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use ferraid_core::array::{ArrayCore, ArrayError, DiskHealth};
+use ferraid_core::array::{ArrayCore, ArrayError, DiskHealth, ExternalIntentErrorPolicy};
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::intent::{
     IntentError, IntentLog, IntentParams, REGIONS_PER_PAGE, device_len_required,
 };
 use ferraid_core::layout::ArrayLayout;
+use ferraid_core::meta::{
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, Guid, MemberMeta, MemberState,
+    PayloadPartUuid, PoolGuid, PoolName,
+};
+use ferraid_core::parity::{DataSlot, ParityKind};
 use rand::Rng;
 use rand::seq::{IndexedRandom, SliceRandom};
 use rand_chacha::ChaCha8Rng;
 
 use crate::dev::MarkovFaultModel;
 use crate::exec::yield_now;
-use crate::testkit::{self, RigParams, SimRig};
+use crate::testkit::{
+    self, DataSlotSpec, IntentInitMode, ParitySlotSpec, RigParams, SimIntentMode, SimRig,
+};
 use crate::{FaultAction, OpKind, RunOutcome, SimDev, SimExecutor, substream};
 
 /// Unified fuzzing profile tier (`F1`).
@@ -184,20 +191,6 @@ impl FuzzConfig {
         }
     }
 
-    pub fn small() -> Self {
-        Self {
-            profile: None,
-            phases: 4,
-            lanes_per_epoch: 10,
-            adversarial: false,
-            chaos: false,
-            shapes: false,
-            external_intent: false,
-            epoch_fencing: false,
-            reentrant_wakers: true,
-        }
-    }
-
     pub fn default_cfg() -> Self {
         Self::from_profile(FuzzProfile::Standard)
     }
@@ -210,20 +203,6 @@ impl FuzzConfig {
             adversarial: true,
             chaos: false,
             shapes: false,
-            external_intent: false,
-            epoch_fencing: false,
-            reentrant_wakers: true,
-        }
-    }
-
-    pub fn shapes() -> Self {
-        Self {
-            profile: None,
-            phases: 8,
-            lanes_per_epoch: 16,
-            adversarial: true,
-            chaos: false,
-            shapes: true,
             external_intent: false,
             epoch_fencing: false,
             reentrant_wakers: true,
@@ -425,6 +404,27 @@ pub struct FuzzSummary {
     pub multi_crash_checkpoint_resumes: u32,
     /// Inline re-entrant task polls executed by `SimExecutor` during the run (`F3`).
     pub reentrant_polls: u64,
+    // --- F10 coverage counters ---
+    /// `IntentLocation::External` + `DiskTarget::Intent` fault checks run
+    /// (both `DegradeIntent` and `FailClosed`; transient + fatal EIO).
+    pub external_intent_faults: u32,
+    /// Stale-parity replug / epoch-fencing checks run (`fence_absent_parity_for_rw_degraded`
+    /// + `IntentParams::matches_expected`).
+    pub stale_parity_epoch_checks: u32,
+    /// Multi-reboot beyond-tolerance dirty-bit audits run (`P0-1`).
+    pub multi_reboot_dirty_audits: u32,
+    /// Fault phases injecting `OpKind::Flush` `ErrIo` (transient or fatal).
+    pub flush_eio_faults: u32,
+    /// Faults injected during `recover()` (transient retry + dirty preservation).
+    pub recover_fault_runs: u32,
+    /// Sub-granule / 512B-aligned `verify_shadow` reads executed.
+    pub unaligned_verify_runs: u32,
+    /// Single-byte silent parity corruptions verified by `verify_step` + `scrub`.
+    pub one_byte_corruptions: u32,
+    /// Simultaneous multi-parity (`2..=P`) silent corruptions verified by `scrub`.
+    pub multi_parity_corruptions: u32,
+    /// `scrub` vs `verify`/`cancel_scrub` races exercised.
+    pub scrub_cancel_races: u32,
 }
 
 impl std::ops::AddAssign for FuzzSummary {
@@ -482,6 +482,15 @@ impl std::ops::AddAssign for FuzzSummary {
         self.cancel_rebuild_runs += rhs.cancel_rebuild_runs;
         self.multi_crash_checkpoint_resumes += rhs.multi_crash_checkpoint_resumes;
         self.reentrant_polls += rhs.reentrant_polls;
+        self.external_intent_faults += rhs.external_intent_faults;
+        self.stale_parity_epoch_checks += rhs.stale_parity_epoch_checks;
+        self.multi_reboot_dirty_audits += rhs.multi_reboot_dirty_audits;
+        self.flush_eio_faults += rhs.flush_eio_faults;
+        self.recover_fault_runs += rhs.recover_fault_runs;
+        self.unaligned_verify_runs += rhs.unaligned_verify_runs;
+        self.one_byte_corruptions += rhs.one_byte_corruptions;
+        self.multi_parity_corruptions += rhs.multi_parity_corruptions;
+        self.scrub_cancel_races += rhs.scrub_cancel_races;
     }
 }
 
@@ -902,6 +911,49 @@ async fn reopen_rig(
     })
 }
 
+async fn reopen_rig_with_absent(
+    geo: &Geometry,
+    data: Vec<SimDev>,
+    parity: Vec<SimDev>,
+    intent_devs: Vec<SimDev>,
+    absent_data: &[usize],
+    failed_parity: &[usize],
+) -> Result<SimRig, String> {
+    let params = rig_params(geo);
+    let data_specs: Vec<DataSlotSpec> = data
+        .iter()
+        .zip(&geo.data_lens)
+        .enumerate()
+        .map(|(i, (d, &len))| {
+            if absent_data.contains(&i) {
+                DataSlotSpec::absent(len, geo.data_au[i])
+            } else {
+                DataSlotSpec::healthy_clamped(d.clone(), len)
+            }
+        })
+        .collect();
+    let parity_specs: Vec<ParitySlotSpec> = parity
+        .iter()
+        .zip(&intent_devs)
+        .enumerate()
+        .map(|(j, (pdev, idev))| {
+            if failed_parity.contains(&j) {
+                ParitySlotSpec::failed(pdev.len_bytes(), pdev.io_align())
+            } else {
+                ParitySlotSpec::healthy(pdev.clone(), idev.clone(), IntentInitMode::OpenOrRecreate)
+                    .with_intent_regions(geo.intent_regions_override)
+            }
+        })
+        .collect();
+    let core = testkit::assemble_sim_core(params, data_specs, parity_specs, None).await?;
+    Ok(SimRig {
+        core,
+        data,
+        parity,
+        intents: intent_devs,
+    })
+}
+
 async fn reopen_rig_degraded(
     geo: &Geometry,
     data: Vec<SimDev>,
@@ -909,44 +961,7 @@ async fn reopen_rig_degraded(
     intent_devs: Vec<SimDev>,
     failed_parity: &[usize],
 ) -> Result<SimRig, String> {
-    let n_data = geo.data_lens.len() as u32;
-    let layout = ArrayLayout::new(geo.granule, geo.region, n_data, geo.n_parity)
-        .map_err(|e| format!("layout: {e}"))?;
-    let pc = testkit::pcover(&geo.data_lens, geo.granule);
-    let data_members: Vec<SimDev> = data
-        .iter()
-        .zip(&geo.data_lens)
-        .map(|(d, &len)| d.slice(0, len).map_err(|e| format!("data slice: {e}")))
-        .collect::<Result<_, _>>()?;
-    let d_inits = testkit::data_inits(data_members);
-    let mut p_inits = Vec::with_capacity(parity.len());
-    for (j, (pdev, idev)) in parity.iter().zip(intent_devs.iter()).enumerate() {
-        let kind = ferraid_core::parity::ParityKind::try_from(j as u8)
-            .map_err(|e| format!("parity kind: {e}"))?;
-        if failed_parity.contains(&j) {
-            p_inits.push(ferraid_core::array::ParityMemberInit::Failed {
-                kind,
-                len_bytes: pdev.len_bytes(),
-                io_align: pdev.io_align(),
-            });
-        } else {
-            let log = geo.open_or_recreate_intent(idev, pc).await?;
-            p_inits.push(ferraid_core::array::ParityMemberInit::Healthy {
-                kind,
-                dev: pdev.clone(),
-                intent: log,
-            });
-        }
-    }
-    let io_align = testkit::max_io_align(&d_inits, &p_inits);
-    let core = ArrayCore::new(layout, io_align, d_inits, p_inits)
-        .map_err(|e| format!("assemble degraded: {e}"))?;
-    Ok(SimRig {
-        core,
-        data,
-        parity,
-        intents: intent_devs,
-    })
+    reopen_rig_with_absent(geo, data, parity, intent_devs, &[], failed_parity).await
 }
 
 async fn reopen_rig_all_dirty(
@@ -1251,8 +1266,511 @@ fn fuzz_one_inner(seed: u64, cfg: &FuzzConfig) -> Result<FuzzSummary, Failure> {
         context,
     })?;
     h.audit_durable("final audit")?;
+
+    // F10: Unaligned / sub-granule verify_shadow check when any vdev is 512B-aligned.
+    unaligned_verify_shadow(&mut h)?;
+
+    // F10: External intent (`IntentLocation::External`) + `DiskTarget::Intent`
+    // fault resilience (transient & fatal EIO across both policies — catches
+    // `canary-offarray-fail-parity-on-intent-eio`).
+    if cfg.external_intent {
+        external_intent_fault_phase(&mut h)?;
+    }
+
+    // F10: Stale-parity replug / epoch fencing (`fence_absent_parity_for_rw_degraded`
+    // + `IntentParams::matches_expected` — catches `canary-stale-parity-epoch`).
+    if cfg.epoch_fencing {
+        stale_parity_epoch_phase(&mut h)?;
+    }
+
+    // F10: Faults injected during `recover()` (transient EIO retry + dirty retention).
+    let mut extra_rng = substream(seed, "f10-extras");
+    if extra_rng.random_bool(0.65) {
+        recover_fault_phase(&mut h, &mut extra_rng)?;
+    }
+
+    // F10 / P0-1: Guarantee frequent multi-reboot beyond-tolerance dirty audits
+    // even when random phase picks skipped `degraded_crash_phase`.
+    if h.summary.multi_reboot_dirty_audits == 0 && extra_rng.random_bool(0.75) {
+        beyond_tolerance_scratch_check(&mut h)?;
+    }
+
     h.summary.reentrant_polls = h.exe.reentrant_poll_count();
     Ok(h.summary)
+}
+
+/// F10: Verify sub-granule 512-byte offset/length reads against `h.shadow`
+/// whenever a vdev supports 512-byte alignment and is at least 1024 bytes.
+fn unaligned_verify_shadow(h: &mut Harness) -> Result<(), Failure> {
+    let mut checked = false;
+    let mut urng = substream(h.seed, "unaligned-verify");
+    let data_lens = h.geo.data_lens.clone();
+    for (v, vlen) in data_lens.into_iter().enumerate() {
+        let align = h.rig.core.vdev_io_align(v).unwrap_or(4096) as u64;
+        if align >= h.geo.granule || vlen < align * 2 {
+            continue;
+        }
+        let max_slots = vlen / align;
+        let slot = urng.random_range(1..max_slots);
+        let max_len_slots = (max_slots - slot).clamp(1, 3);
+        let len_slots = urng.random_range(1..=max_len_slots);
+        let off = slot * align;
+        let len = (len_slots * align) as usize;
+        let expected = h.shadow[v][off as usize..off as usize + len].to_vec();
+        let core = h.rig.core.clone();
+        let got = h
+            .drive(
+                async move {
+                    let mut buf = AlignedBuf::new(len);
+                    core.read(v, off, &mut buf)
+                        .await
+                        .map_err(|e| format!("unaligned read vdev {v} off {off} len {len}: {e}"))?;
+                    Ok::<_, String>(buf.as_slice().to_vec())
+                },
+                "unaligned verify_shadow",
+            )?
+            .map_err(|context| Failure {
+                suite: "array",
+                profile: None,
+                seed: h.seed,
+                context,
+            })?;
+        ensure!(
+            h,
+            got == expected,
+            "unaligned verify_shadow mismatch vdev {v} off {off} len {len}"
+        );
+        checked = true;
+    }
+    if checked {
+        h.summary.unaligned_verify_runs += 1;
+    }
+    Ok(())
+}
+
+/// F10: Exercise `IntentLocation::External` + `DiskTarget::Intent` fault
+/// injection across both `DegradeIntent` and `FailClosed` policies and both
+/// transient and fatal `ErrIo`. Asserts that a healthy parity disk is NEVER
+/// falsely failed by an external intent error (catches
+/// `canary-offarray-fail-parity-on-intent-eio`), that fatal errors latch
+/// `intent_degraded`, and that transient errors do NOT latch `intent_degraded`
+/// (`P2-C2`).
+fn external_intent_fault_phase(h: &mut Harness) -> Result<(), Failure> {
+    let mut erng = substream(h.seed, "ext-intent-fault");
+    let scratch_seed = h.seed ^ 0x0FFA_117E_0000_0001;
+    for policy in [
+        ExternalIntentErrorPolicy::DegradeIntent,
+        ExternalIntentErrorPolicy::FailClosed,
+    ] {
+        let mut exe = SimExecutor::from_seed(scratch_seed);
+        let data_lens = h.geo.data_lens.clone();
+        let g = h.geo.clone();
+        let params = rig_params(&g);
+        let pcover = testkit::pcover(&data_lens, g.granule);
+        let data_specs: Vec<DataSlotSpec> = data_lens
+            .iter()
+            .enumerate()
+            .map(|(i, &len)| {
+                DataSlotSpec::healthy(SimDev::with_atomic_unit(
+                    len,
+                    g.data_au[i],
+                    substream(scratch_seed, &format!("ext-d{i}")),
+                ))
+            })
+            .collect();
+        let mut intent_devs = Vec::with_capacity(g.n_parity as usize);
+        let mut parity_specs = Vec::with_capacity(g.n_parity as usize);
+        for j in 0..g.n_parity as usize {
+            let pdev = SimDev::with_atomic_unit(
+                g.parity_dev_len(pcover),
+                g.parity_au[j],
+                substream(scratch_seed, &format!("ext-p{j}")),
+            );
+            let idev = SimDev::new(
+                g.intent_dev_len(pcover),
+                substream(scratch_seed, &format!("ext-i{j}")),
+            );
+            intent_devs.push(idev.clone());
+            parity_specs.push(
+                ParitySlotSpec::healthy_with_mode(
+                    pdev,
+                    idev,
+                    IntentInitMode::CreateClean,
+                    SimIntentMode::External(policy),
+                )
+                .with_intent_regions(g.intent_regions_override),
+            );
+        }
+        let core = testkit::try_drive(&mut exe, async move {
+            testkit::assemble_sim_core(params, data_specs, parity_specs, None).await
+        })
+        .map_err(|out| Failure {
+            suite: "array",
+            profile: None,
+            seed: h.seed,
+            context: format!("external-intent assemble stalled ({out:?})"),
+        })?
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed: h.seed,
+            context,
+        })?;
+
+        let align = core.vdev_io_align(0).unwrap_or(512) as usize;
+        let len = align.min(data_lens[0] as usize);
+        let mut buf = AlignedBuf::new(len);
+        for b in buf.as_mut_slice() {
+            *b = erng.random();
+        }
+
+        // Step 1: Transient EIO on external intent[0] must NOT latch intent_degraded
+        // and must NOT fail Parity(0).
+        intent_devs[0].set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: true });
+        {
+            let c = core.clone();
+            let b = buf.as_slice().to_vec();
+            let _ = testkit::try_drive(&mut exe, async move {
+                let mut ab = AlignedBuf::new(b.len());
+                ab.as_mut_slice().copy_from_slice(&b);
+                c.write(0, 0, &ab).await
+            })
+            .map_err(|out| Failure {
+                suite: "array",
+                profile: None,
+                seed: h.seed,
+                context: format!("external-intent transient write stalled ({out:?})"),
+            })?;
+        }
+        intent_devs[0].clear_faults();
+        ensure!(
+            h,
+            !core.parity_intent_degraded(0),
+            "transient external intent EIO latched intent_degraded under {policy:?}"
+        );
+        let p0_health = core
+            .health()
+            .into_iter()
+            .find(|(d, _)| *d == DiskRef::Parity(0))
+            .map(|(_, hl)| hl);
+        ensure!(
+            h,
+            p0_health == Some(DiskHealth::Healthy),
+            "transient external intent EIO changed Parity(0) health to {p0_health:?} under {policy:?}"
+        );
+
+        // Step 2: Fatal EIO on external intent[0] must latch intent_degraded
+        // WITHOUT failing the healthy Parity(0) disk!
+        intent_devs[0].set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
+        {
+            let c = core.clone();
+            let b = buf.as_slice().to_vec();
+            let _ = testkit::try_drive(&mut exe, async move {
+                let mut ab = AlignedBuf::new(b.len());
+                ab.as_mut_slice().copy_from_slice(&b);
+                c.write(0, 0, &ab).await
+            })
+            .map_err(|out| Failure {
+                suite: "array",
+                profile: None,
+                seed: h.seed,
+                context: format!("external-intent fatal write stalled ({out:?})"),
+            })?;
+        }
+        intent_devs[0].clear_faults();
+        let p0_health = core
+            .health()
+            .into_iter()
+            .find(|(d, _)| *d == DiskRef::Parity(0))
+            .map(|(_, hl)| hl);
+        ensure!(
+            h,
+            p0_health == Some(DiskHealth::Healthy),
+            "fatal external intent EIO falsely failed Parity(0) ({p0_health:?}) under {policy:?}"
+        );
+        ensure!(
+            h,
+            core.parity_intent_degraded(0),
+            "fatal external intent EIO did not latch intent_degraded under {policy:?}"
+        );
+    }
+    h.summary.external_intent_faults += 1;
+    Ok(())
+}
+
+/// F10: Exercise stale-parity replug / epoch fencing: create an intent log at
+/// `parity_epoch = E`, fence the absent parity member via
+/// `ArrayMeta::fence_absent_parity_for_rw_degraded`, assert `parity_epoch`
+/// incremented, and assert the reopened stale intent log is rejected by
+/// `IntentParams::matches_expected` (catches `canary-stale-parity-epoch`).
+fn stale_parity_epoch_phase(h: &mut Harness) -> Result<(), Failure> {
+    let mut erng = substream(h.seed, "stale-parity-epoch");
+    let start_epoch: u64 = erng.random_range(0..=100);
+    let make_uuid = |tag: u8, idx: u8| {
+        let mut b = [0u8; 16];
+        b[0] = tag;
+        b[1] = idx;
+        b[2..10].copy_from_slice(&h.seed.to_le_bytes());
+        Guid(b)
+    };
+    let pool_guid = PoolGuid::try_new(make_uuid(0xAA, 0)).expect("non-zero pool guid");
+    let p0_uuid = PayloadPartUuid::try_new(make_uuid(0xE0, 0)).expect("non-zero parity uuid");
+    let mut members = Vec::with_capacity(h.geo.data_lens.len() + 1);
+    for (i, &len) in h.geo.data_lens.iter().enumerate() {
+        members.push(MemberMeta::new_data(
+            PayloadPartUuid::try_new(make_uuid(0xD0, i as u8)).expect("non-zero data uuid"),
+            DataSlot::new(i as u8).expect("valid slot"),
+            MemberState::Ok,
+            len.max(512),
+            None,
+        ));
+    }
+    let p0_idx = members.len();
+    members.push(MemberMeta::new_parity(
+        p0_uuid,
+        ParityKind::P,
+        MemberState::Ok,
+        h.geo.parity_dev_len(h.pcover()).max(512),
+        start_epoch,
+        None,
+        None,
+    ));
+    let mut meta = ArrayMeta {
+        format_version: ARRAY_META_FORMAT_VERSION,
+        config_placement: ConfigPlacement::Host,
+        array_guid: pool_guid,
+        array_name: PoolName::new(format!("ep-{}", h.seed)).expect("valid pool name"),
+        granule_size: h.geo.granule,
+        region_size: h.geo.region,
+        io_align: h.geo.data_au.iter().copied().max().unwrap_or(512),
+        expected_host_replicas: 1,
+        members,
+        lineage: vec![],
+    };
+
+    let rc = h.geo.intent_region_count(h.pcover());
+    let idev = SimDev::new(
+        device_len_required(rc),
+        substream(h.seed, "stale-epoch-intent"),
+    );
+    let old_params =
+        IntentParams::new(*pool_guid.as_bytes(), *p0_uuid.as_bytes(), h.geo.region, rc)
+            .with_epoch(start_epoch);
+    let mut exe = SimExecutor::from_seed(h.seed ^ 0xE90C_4F00);
+    {
+        let d = idev.clone();
+        let p = old_params.clone();
+        testkit::try_drive(&mut exe, async move { IntentLog::create(d, p).await })
+            .map_err(|out| Failure {
+                suite: "array",
+                profile: None,
+                seed: h.seed,
+                context: format!("stale-parity-epoch create stalled ({out:?})"),
+            })?
+            .map_err(|e| Failure {
+                suite: "array",
+                profile: None,
+                seed: h.seed,
+                context: format!("stale-parity-epoch create failed: {e}"),
+            })?;
+    }
+
+    // Fence absent P0 before degraded R/W.
+    let fenced = meta
+        .fence_absent_parity_for_rw_degraded(&[p0_uuid])
+        .map_err(|e| Failure {
+            suite: "array",
+            profile: None,
+            seed: h.seed,
+            context: format!("fence_absent_parity_for_rw_degraded failed: {e}"),
+        })?;
+    ensure!(
+        h,
+        fenced == vec![p0_uuid] && meta.members[p0_idx].state == MemberState::Failed,
+        "expected P0 fenced Ok->Failed, got fenced={fenced:?} state={:?}",
+        meta.members[p0_idx].state
+    );
+    let new_epoch = meta.members[p0_idx].parity_epoch();
+    ensure!(
+        h,
+        new_epoch > start_epoch,
+        "stale parity epoch was not incremented on fence: start={start_epoch}, after={new_epoch}"
+    );
+
+    // Reopen stale intent log and assert epoch mismatch rejects replug.
+    let expected_params =
+        IntentParams::new(*pool_guid.as_bytes(), *p0_uuid.as_bytes(), h.geo.region, rc)
+            .with_epoch(new_epoch);
+    let opened = {
+        let d = idev;
+        testkit::try_drive(&mut exe, async move { IntentLog::open(d).await })
+            .map_err(|out| Failure {
+                suite: "array",
+                profile: None,
+                seed: h.seed,
+                context: format!("stale-parity-epoch open stalled ({out:?})"),
+            })?
+            .map_err(|e| Failure {
+                suite: "array",
+                profile: None,
+                seed: h.seed,
+                context: format!("stale-parity-epoch open failed: {e}"),
+            })?
+    };
+    ensure!(
+        h,
+        !opened.params().matches_expected(&expected_params),
+        "stale parity intent log (epoch={}) erroneously matched expected epoch={new_epoch}",
+        opened.params().parity_epoch()
+    );
+    h.summary.stale_parity_epoch_checks += 1;
+    Ok(())
+}
+
+/// F10: Inject a transient `ErrIo` during `recover()`, verify `recover()`
+/// propagates the error without clearing dirty bits, then clear the fault and
+/// confirm a second `recover()` completes cleanly with consistent parity.
+fn recover_fault_phase(h: &mut Harness, rng: &mut ChaCha8Rng) -> Result<(), Failure> {
+    let idx = h.summary.recover_fault_runs + 1;
+    let scratch_seed = h.seed ^ (idx as u64).wrapping_mul(0xC0FF_EE42_0000_0001);
+    let mut exe = SimExecutor::from_seed(scratch_seed);
+    let g = h.geo.clone();
+    let rig = testkit::try_drive(&mut exe, async move { build_rig(scratch_seed, &g).await })
+        .map_err(|out| Failure {
+            suite: "array",
+            profile: None,
+            seed: h.seed,
+            context: format!("recover-fault build stalled ({out:?})"),
+        })?
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed: h.seed,
+            context,
+        })?;
+    let align = rig.core.vdev_io_align(0).unwrap_or(512) as usize;
+    let len = align.min(h.geo.data_lens[0] as usize);
+    let mut pay = vec![0u8; len];
+    for b in &mut pay {
+        *b = rng.random();
+    }
+    {
+        let core = rig.core.clone();
+        let p = pay.clone();
+        testkit::try_drive(&mut exe, async move {
+            let mut buf = AlignedBuf::new(p.len());
+            buf.as_mut_slice().copy_from_slice(&p);
+            core.write(0, 0, &buf).await.map_err(|e| e.to_string())?;
+            core.flush(0).await.map_err(|e| e.to_string())
+        })
+        .map_err(|out| Failure {
+            suite: "array",
+            profile: None,
+            seed: h.seed,
+            context: format!("recover-fault write stalled ({out:?})"),
+        })?
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed: h.seed,
+            context,
+        })?;
+    }
+    testkit::power_cut_all(&rig);
+    let (data, parity, intents) = (rig.data.clone(), rig.parity.clone(), rig.intents.clone());
+    let g = h.geo.clone();
+    let rig = testkit::try_drive(&mut exe, async move {
+        reopen_rig(&g, data, parity, intents).await
+    })
+    .map_err(|out| Failure {
+        suite: "array",
+        profile: None,
+        seed: h.seed,
+        context: format!("recover-fault reopen stalled ({out:?})"),
+    })?
+    .map_err(|context| Failure {
+        suite: "array",
+        profile: None,
+        seed: h.seed,
+        context,
+    })?;
+
+    // Inject transient EIO during recover() on a data or parity disk.
+    let fault_parity = rng.random_bool(0.5);
+    let target_dev = if fault_parity {
+        &rig.parity[0]
+    } else {
+        &rig.data[0]
+    };
+    let fault_op = if fault_parity {
+        OpKind::Write
+    } else {
+        OpKind::Read
+    };
+    target_dev.set_fault_all(fault_op, FaultAction::ErrIo { transient: true });
+    let rec_err = {
+        let core = rig.core.clone();
+        testkit::try_drive(&mut exe, async move { core.recover().await }).map_err(|out| {
+            Failure {
+                suite: "array",
+                profile: None,
+                seed: h.seed,
+                context: format!("recover-fault recover1 stalled ({out:?})"),
+            }
+        })?
+    };
+    target_dev.clear_faults();
+    ensure!(
+        h,
+        rec_err.is_err(),
+        "recover() succeeded despite sticky transient {fault_op:?} EIO on {}",
+        if fault_parity { "parity[0]" } else { "data[0]" }
+    );
+    ensure!(
+        h,
+        !rig.core.dirty_region_union().is_empty(),
+        "failed recover() cleared dirty regions"
+    );
+
+    // Retry recover() cleanly — must succeed and restore full consistency.
+    {
+        let core = rig.core.clone();
+        testkit::try_drive(&mut exe, async move {
+            let r = core.recover().await.map_err(|e| e.to_string())?;
+            if r.unrecoverable_granules != 0 {
+                return Err(format!("recover retry had unrecoverable: {r:?}"));
+            }
+            core.settle().await.map_err(|e| e.to_string())
+        })
+        .map_err(|out| Failure {
+            suite: "array",
+            profile: None,
+            seed: h.seed,
+            context: format!("recover-fault retry stalled ({out:?})"),
+        })?
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed: h.seed,
+            context,
+        })?;
+    }
+    testkit::check_parity(
+        &rig.data,
+        &rig.parity,
+        &h.geo.data_lens,
+        h.geo.n_parity,
+        h.geo.granule,
+        None,
+    )
+    .map_err(|e| Failure {
+        suite: "array",
+        profile: None,
+        seed: h.seed,
+        context: format!("recover-fault post-retry parity audit: {e}"),
+    })?;
+    h.summary.recover_fault_runs += 1;
+    Ok(())
 }
 
 /// Shared async task completion slot used by concurrent fuzz scenarios.
@@ -1741,6 +2259,19 @@ fn workload_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure> {
                             if core.scrub_report().is_some() || core.cancel_scrub().is_some() {
                                 return Err("scrub state lingered after cancel_scrub".into());
                             }
+                            // F10: scrub vs verify mutual-exclusion / independent restart race.
+                            let v_part = core
+                                .verify_step(1)
+                                .await
+                                .map_err(|e| format!("post-cancel_scrub verify_step: {e}"))?;
+                            if let Some(vc) = core.cancel_verify()
+                                && !vc.aborted
+                            {
+                                return Err(format!("bad post-cancel_scrub verify cancel: {vc:?}"));
+                            }
+                            if v_part.aborted {
+                                return Err(format!("unexpected aborted verify_step: {v_part:?}"));
+                            }
                             Ok::<u64, String>(cancelled.progress.cursor)
                         }
                         .await;
@@ -1800,6 +2331,7 @@ fn workload_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure> {
                 )?;
                 h.summary.cancelled_jobs += 1;
                 h.summary.cancel_scrub_runs += 1;
+                h.summary.scrub_cancel_races += 1;
             }
         }
 
@@ -1874,6 +2406,8 @@ struct ClearIdleCounters {
     runs: Rc<Cell<u64>>,
     cleared: Rc<Cell<u64>>,
     zero_dwell: Rc<Cell<u64>>,
+    /// First error observed by `clear_idle` (`(is_expected_io_err, message)`).
+    first_err: Rc<RefCell<Option<(bool, String)>>>,
 }
 
 impl ClearIdleCounters {
@@ -1882,11 +2416,43 @@ impl ClearIdleCounters {
         sum.clear_idle_cleared += self.cleared.get();
         sum.clear_idle_zero_dwell += self.zero_dwell.get();
     }
+
+    /// Fold counters and fail the phase on ANY `clear_idle` error (`F12`).
+    fn fold_into_checked(&self, h: &mut Harness, what: &str) -> Result<(), Failure> {
+        self.fold_into(&mut h.summary);
+        if let Some((_, msg)) = self.first_err.borrow_mut().take() {
+            return Err(Failure {
+                suite: "array",
+                profile: None,
+                seed: h.seed,
+                context: format!("{what}: clear_idle failed: {msg}"),
+            });
+        }
+        Ok(())
+    }
+
+    /// Fold counters, tolerating only expected transient/faulted IO errors
+    /// when a device fault is actively armed; any other error fails (`F12`).
+    fn fold_into_allowing_io_err(&self, h: &mut Harness, what: &str) -> Result<(), Failure> {
+        self.fold_into(&mut h.summary);
+        if let Some((is_io, msg)) = self.first_err.borrow_mut().take()
+            && !is_io
+        {
+            return Err(Failure {
+                suite: "array",
+                profile: None,
+                seed: h.seed,
+                context: format!("{what}: clear_idle unexpected error: {msg}"),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Spawn a cooperative `clear_idle` task that yields between rounds and
 /// advances logical ticks past `dwell` (exercising both `dwell == 0` and
 /// `dwell > 0`) so dirty regions actually clear before power cuts.
+/// Errors are recorded in `counters.first_err` rather than swallowed (`F12`).
 fn spawn_clear_idle_task(
     exe: &mut SimExecutor,
     core: Rc<ArrayCore<SimDev>>,
@@ -1903,11 +2469,24 @@ fn spawn_clear_idle_task(
                 yield_now().await;
             }
             tick += if dwell == 0 { 10 } else { dwell };
-            if let Ok(n) = core.clear_idle(tick, dwell).await {
-                counters.runs.set(counters.runs.get() + 1);
-                counters.cleared.set(counters.cleared.get() + n);
-                if dwell == 0 {
-                    counters.zero_dwell.set(counters.zero_dwell.get() + 1);
+            match core.clear_idle(tick, dwell).await {
+                Ok(n) => {
+                    counters.runs.set(counters.runs.get() + 1);
+                    counters.cleared.set(counters.cleared.get() + n);
+                    if dwell == 0 {
+                        counters.zero_dwell.set(counters.zero_dwell.get() + 1);
+                    }
+                }
+                Err(e) => {
+                    let is_io = matches!(
+                        e,
+                        ArrayError::Dev(_) | ArrayError::Intent(IntentError::Dev(_))
+                    );
+                    let mut slot = counters.first_err.borrow_mut();
+                    if slot.is_none() {
+                        *slot = Some((is_io, e.to_string()));
+                    }
+                    break;
                 }
             }
         }
@@ -2058,7 +2637,11 @@ fn crash_workload(
     if matches!(cut_outcome, RunOutcome::BudgetExceeded) {
         h.summary.cut_in_flight += 1;
     }
-    ci_counters.fold_into(&mut h.summary);
+    if fault.is_some() {
+        ci_counters.fold_into_allowing_io_err(h, "fault_phase")?;
+    } else {
+        ci_counters.fold_into_checked(h, "crash_phase")?;
+    }
     let events: Vec<Ev> = events.borrow().clone();
 
     // Fold in how many times this phase's fault actually fired.
@@ -2244,8 +2827,8 @@ fn fault_phase(h: &mut Harness, cfg: &FuzzConfig, rng: &mut ChaCha8Rng) -> Resul
     let n_data = h.geo.data_lens.len();
     let n_par = h.rig.parity.len();
 
-    // Weighted fault-kind pick (total weight 10).
-    let kind = rng.random_range(0..10u32);
+    // Weighted fault-kind pick (total weight 12).
+    let kind = rng.random_range(0..12u32);
     // Victim member index over [data.. , ..parity].
     let mut vi = rng.random_range(0..n_data + n_par);
     let rw = |rng: &mut ChaCha8Rng| {
@@ -2269,6 +2852,15 @@ fn fault_phase(h: &mut Harness, cfg: &FuzzConfig, rng: &mut ChaCha8Rng) -> Resul
             // Lying write cache: data disk only (see the doc comment).
             vi = rng.random_range(0..n_data);
             (OpKind::Write, FaultAction::DropWrite, true)
+        }
+        7..=8 => {
+            // F10: OpKind::Flush ErrIo (transient or fatal; guard single parity on fatal).
+            let transient = rng.random_bool(0.6);
+            if !transient && vi >= n_data && n_par < 2 {
+                vi = rng.random_range(0..n_data);
+            }
+            h.summary.flush_eio_faults += 1;
+            (OpKind::Flush, FaultAction::ErrIo { transient }, false)
         }
         _ => {
             let op = match rng.random_range(0..3u32) {
@@ -2332,10 +2924,25 @@ fn corrupt_phase(h: &mut Harness, rng: &mut ChaCha8Rng) -> Result<(), Failure> {
     let granule = rng.random_range(0..pc.div_ceil(h.geo.granule));
     let gstart = granule * h.geo.granule;
     let span = (pc - gstart).min(h.geo.granule);
-    let len = rng.random_range(64.min(span)..=span.min(2048));
-    let off = gstart + rng.random_range(0..=(span - len));
     let mut crng = substream(h.seed, &format!("corrupt-{}", h.summary.corruptions));
+    // F10: Exercise 1-byte silent parity corruptions alongside multi-byte flips.
+    let len = if crng.random_bool(0.35) {
+        h.summary.one_byte_corruptions += 1;
+        1u64
+    } else {
+        rng.random_range(64.min(span)..=span.min(2048))
+    };
+    let off = gstart + rng.random_range(0..=(span - len));
     dev.corrupt_durable(off, len, &mut crng);
+    // F10: When P >= 2, periodically corrupt 2..=P parity disks simultaneously.
+    if h.rig.parity.len() >= 2 && crng.random_bool(0.4) {
+        let extra = crng.random_range(1..h.rig.parity.len());
+        for step in 1..=extra {
+            let j2 = (j + step) % h.rig.parity.len();
+            h.rig.parity[j2].corrupt_durable(off, len, &mut crng);
+        }
+        h.summary.multi_parity_corruptions += 1;
+    }
 
     // Read-only `verify_step` check right after silent parity corruption (from
     // dedicated substream `corrupt-verify-{n}`): must detect the corrupted
@@ -2469,7 +3076,8 @@ fn corrupt_phase(h: &mut Harness, rng: &mut ChaCha8Rng) -> Result<(), Failure> {
         // granule stays byte-identical (zero repair writes by `verify_step`).
         if total_granules >= 2 && vrng.random_bool(0.5) {
             let mut candidates: Vec<(usize, u64, usize)> = Vec::new();
-            for (v, &vlen) in h.geo.data_lens.iter().enumerate() {
+            let data_lens = h.geo.data_lens.clone();
+            for (v, vlen) in data_lens.into_iter().enumerate() {
                 let align = h.rig.core.vdev_io_align(v).unwrap_or(512) as u64;
                 for g_idx in 0..vlen.div_ceil(h.geo.granule) {
                     if g_idx == granule {
@@ -2720,7 +3328,8 @@ fn cancel_rebuild_with_writers(
         DiskRef::Parity(_) => None,
     };
     let mut candidates: Vec<(usize, u64, usize)> = Vec::new();
-    for (v, &vlen) in h.geo.data_lens.iter().enumerate() {
+    let data_lens = h.geo.data_lens.clone();
+    for (v, vlen) in data_lens.into_iter().enumerate() {
         if exclude_vdev == Some(v) {
             continue;
         }
@@ -3984,7 +4593,8 @@ fn beyond_tolerance_scratch_check(h: &mut Harness) -> Result<(), Failure> {
     // Write & flush one granule (or full disk if smaller) per vdev into region
     // 0 without settling so region 0 is dirty on every parity disk.
     let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(n_data);
-    for (v, &vlen) in h.geo.data_lens.iter().enumerate() {
+    let data_lens = h.geo.data_lens.clone();
+    for (v, vlen) in data_lens.into_iter().enumerate() {
         let len = vlen.min(h.geo.granule) as usize;
         let mut rng = substream(h.seed, &format!("bt-pay-{idx}-{v}"));
         payloads.push((0..len).map(|_| rng.random()).collect());
@@ -4060,11 +4670,20 @@ fn beyond_tolerance_scratch_check(h: &mut Harness) -> Result<(), Failure> {
         "beyond-tolerance (> P) recovery must complete with unrecoverable_granules > 0: {report:?}"
     );
 
+    // P0-1 multi-reboot dirty-bit audit: unrecoverable regions MUST remain
+    // dirty and `was_clean_shutdown()` MUST be false across power cut + reopen,
+    // and returning the missing disk(s) MUST recompute them back to consistent.
+    ensure!(
+        h,
+        !rig.core.dirty_region_union().is_empty(),
+        "P0-1 violated: beyond-tolerance recovery cleared unrecoverable dirty region(s)"
+    );
+
     // Absent vdevs must error (never fabricate); healthy survivors must serve
     // their exact bytes.
     {
         let core = rig.core.clone();
-        let pays = payloads;
+        let pays = payloads.clone();
         let abs = absent_data;
         testkit::try_drive(&mut exe, async move {
             for (v, pay) in pays.iter().enumerate() {
@@ -4100,7 +4719,93 @@ fn beyond_tolerance_scratch_check(h: &mut Harness) -> Result<(), Failure> {
         })?;
     }
 
+    // Power-cut and reboot: verify every surviving intent log still reports
+    // `!was_clean_shutdown()`, then recover with all disks back healthy and
+    // verify full codeword consistency.
+    testkit::power_cut_all(&rig);
+    let (data, parity, intents) = (rig.data.clone(), rig.parity.clone(), rig.intents.clone());
+    let live_par_indices: Vec<usize> = if n_par >= 2 {
+        (1..n_par).collect()
+    } else {
+        (0..n_par).collect()
+    };
+    for &pj in &live_par_indices {
+        let idev = intents[pj].clone();
+        let log = testkit::try_drive(&mut exe, async move { IntentLog::open(idev).await })
+            .map_err(|out| Failure {
+                suite: "array",
+                profile: None,
+                seed: h.seed,
+                context: format!("beyond-tolerance intent[{pj}] reopen stalled ({out:?})"),
+            })?
+            .map_err(|e| Failure {
+                suite: "array",
+                profile: None,
+                seed: h.seed,
+                context: format!("beyond-tolerance intent[{pj}] reopen failed: {e}"),
+            })?;
+        ensure!(
+            h,
+            !log.was_clean_shutdown(),
+            "P0-1 violated: beyond-tolerance recovery set clean_shutdown on parity[{pj}]"
+        );
+    }
+
+    let g = h.geo.clone();
+    let reopened = testkit::try_drive(&mut exe, async move {
+        reopen_rig(&g, data, parity, intents).await
+    })
+    .map_err(|out| Failure {
+        suite: "array",
+        profile: None,
+        seed: h.seed,
+        context: format!("beyond-tolerance reboot reopen stalled ({out:?})"),
+    })?
+    .map_err(|context| Failure {
+        suite: "array",
+        profile: None,
+        seed: h.seed,
+        context,
+    })?;
+    {
+        let core = reopened.core.clone();
+        testkit::try_drive(&mut exe, async move {
+            let r = core.recover().await.map_err(|e| e.to_string())?;
+            if r.unrecoverable_granules != 0 {
+                return Err(format!("reboot recovery had unrecoverable granules: {r:?}"));
+            }
+            core.settle().await.map_err(|e| e.to_string())
+        })
+        .map_err(|out| Failure {
+            suite: "array",
+            profile: None,
+            seed: h.seed,
+            context: format!("beyond-tolerance reboot recover stalled ({out:?})"),
+        })?
+        .map_err(|context| Failure {
+            suite: "array",
+            profile: None,
+            seed: h.seed,
+            context,
+        })?;
+    }
+    testkit::check_parity(
+        &reopened.data,
+        &reopened.parity,
+        &h.geo.data_lens,
+        h.geo.n_parity,
+        h.geo.granule,
+        None,
+    )
+    .map_err(|e| Failure {
+        suite: "array",
+        profile: None,
+        seed: h.seed,
+        context: format!("P0-1 reboot recovery parity audit failed: {e}"),
+    })?;
+
     h.summary.beyond_tolerance_recoveries += 1;
+    h.summary.multi_reboot_dirty_audits += 1;
     Ok(())
 }
 
@@ -4417,7 +5122,7 @@ fn degraded_crash_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure
             h.summary.cut_in_flight += 1;
         }
     }
-    ci_counters.fold_into(&mut h.summary);
+    ci_counters.fold_into_checked(h, "degraded_crash_phase")?;
     let events: Vec<Ev> = events.borrow().clone();
     h.summary.degraded_reads_raced += *degraded_reads.borrow();
     if let Some(context) = read_err.borrow_mut().take() {
@@ -4462,17 +5167,36 @@ fn degraded_crash_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure
         }
     }
 
-    // Reassemble; re-apply every victim's degraded state BEFORE recover().
+    // F11: Reassemble via declarative `DataSlotSpec::absent` /
+    // `ParitySlotSpec::failed` (zero stand-in `SimDev` handles passed to
+    // `ArrayCore` for Absent data victims); re-apply present-Failed state
+    // BEFORE recover().
     let (data, parity, intents) = (
         h.rig.data.clone(),
         h.rig.parity.clone(),
         h.rig.intents.clone(),
     );
+    let absent_data_indices: Vec<usize> = victims
+        .iter()
+        .filter_map(|v| match v.disk {
+            DiskRef::Data(i) if v.absent => Some(i as usize),
+            _ => None,
+        })
+        .collect();
+    let failed_par_indices: Vec<usize> = victims
+        .iter()
+        .filter_map(|v| match v.disk {
+            DiskRef::Parity(j) if v.absent => Some(j as usize),
+            _ => None,
+        })
+        .collect();
     let g = h.geo.clone();
     let seed = h.seed;
+    let abs_d = absent_data_indices.clone();
+    let fail_p = failed_par_indices.clone();
     let rig = h
         .drive(
-            async move { reopen_rig(&g, data, parity, intents).await },
+            async move { reopen_rig_with_absent(&g, data, parity, intents, &abs_d, &fail_p).await },
             "degraded-crash reopen",
         )?
         .map_err(|context| Failure {
@@ -4484,16 +5208,15 @@ fn degraded_crash_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure
     h.rig = rig;
     for v in &victims {
         if v.absent {
-            h.rig.core.mark_absent(v.disk);
-        } else {
-            h.rig.core.fail_disk_for_recovery(v.disk);
-            if v.bad_sector_on_recover
-                && let DiskRef::Data(i) = v.disk
-            {
-                h.rig.data[i as usize]
-                    .set_fault_all(OpKind::Read, FaultAction::ErrIo { transient: false });
-                h.summary.failed_data_eio_recoveries += 1;
-            }
+            continue;
+        }
+        h.rig.core.fail_disk_for_recovery(v.disk);
+        if v.bad_sector_on_recover
+            && let DiskRef::Data(i) = v.disk
+        {
+            h.rig.data[i as usize]
+                .set_fault_all(OpKind::Read, FaultAction::ErrIo { transient: false });
+            h.summary.failed_data_eio_recoveries += 1;
         }
     }
 
@@ -4609,30 +5332,27 @@ fn degraded_crash_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure
         context,
     })?;
 
-    // Raw survivor parity audit (applicable whenever no data disk was
-    // intentionally stand-in-corrupted for Absent).
-    let any_absent_data = victims
-        .iter()
-        .any(|v| v.absent && matches!(v.disk, DiskRef::Data(_)));
-    if !any_absent_data {
-        let live: Vec<usize> = (0..n_par)
-            .filter(|&j| !victims.iter().any(|v| v.disk == DiskRef::Parity(j as u32)))
-            .collect();
-        testkit::check_parity(
-            &h.rig.data,
-            &h.rig.parity,
-            &h.geo.data_lens,
-            h.geo.n_parity,
-            h.geo.granule,
-            Some(&live),
-        )
-        .map_err(|e| Failure {
-            suite: "array",
-            profile: None,
-            seed: h.seed,
-            context: format!("degraded post-recovery audit (survivors): write hole — {e}"),
-        })?;
-    }
+    // F11: Unconditional raw survivor parity audit using `h.shadow` as ground
+    // truth — runs even when one or more data disks are `Absent` (and hold no
+    // backing handle in `ArrayCore`).
+    let live: Vec<usize> = (0..n_par)
+        .filter(|&j| !victims.iter().any(|v| v.disk == DiskRef::Parity(j as u32)))
+        .collect();
+    let shadow_refs: Vec<&[u8]> = h.shadow.iter().map(Vec::as_slice).collect();
+    testkit::check_parity_against_images(
+        &shadow_refs,
+        &h.rig.parity,
+        h.rig.core.io_align(),
+        h.geo.n_parity,
+        h.geo.granule,
+        Some(&live),
+    )
+    .map_err(|e| Failure {
+        suite: "array",
+        profile: None,
+        seed: h.seed,
+        context: format!("degraded post-recovery audit (survivors, shadow): write hole — {e}"),
+    })?;
 
     // Untouched-victim oracle, final check (for all non-Absent victims).
     for (v, dev, snap) in &at_failure {
@@ -4837,7 +5557,7 @@ fn chaos_fault_storm_scenario(
     if matches!(cut_outcome, RunOutcome::BudgetExceeded) {
         h.summary.cut_in_flight += 1;
     }
-    ci_counters.fold_into(&mut h.summary);
+    ci_counters.fold_into_allowing_io_err(h, "chaos_fault_storm")?;
 
     for (d, before) in h.rig.data.iter().chain(&h.rig.parity).zip(before_fires) {
         let after = d.fault_fires();
@@ -5064,7 +5784,7 @@ fn chaos_mid_rebuild_parity_scenario(
     if matches!(cut_outcome, RunOutcome::BudgetExceeded) {
         h.summary.cut_in_flight += 1;
     }
-    ci_counters.fold_into(&mut h.summary);
+    ci_counters.fold_into_checked(h, "chaos_mid_rebuild_parity")?;
 
     let events: Vec<Ev> = events.borrow().clone();
     testkit::power_cut_all(&h.rig);
@@ -5425,7 +6145,7 @@ fn chaos_cascaded_rebuild_scenario(
     if matches!(cut_outcome, RunOutcome::BudgetExceeded) {
         h.summary.cut_in_flight += 1;
     }
-    ci_counters.fold_into(&mut h.summary);
+    ci_counters.fold_into_checked(h, "chaos_cascaded_rebuild")?;
     let events: Vec<Ev> = events.borrow().clone();
 
     testkit::power_cut_all(&h.rig);
@@ -5600,7 +6320,7 @@ fn chaos_reordered_cache_scenario(
     if matches!(cut_outcome, RunOutcome::BudgetExceeded) {
         h.summary.cut_in_flight += 1;
     }
-    ci_counters.fold_into(&mut h.summary);
+    ci_counters.fold_into_checked(h, "chaos_reordered_cache")?;
     let events: Vec<Ev> = events.borrow().clone();
 
     let mut cut_rng = substream(h.seed, &format!("chaos-reord-cut-{phase_no}"));
@@ -5845,10 +6565,23 @@ fn chaos_phantom_misdirected_scenario(
             seed,
             context,
         })?;
+    // F12: A MisdirectedWrite landing in a distinct granule leaves `off` stale
+    // AND corrupts `target_off`, so scrub MUST repair at least 2 parity granules.
+    let pc = h.rig.core.parity_cover();
+    let g = h.geo.granule;
+    let expected_repaired = if let FaultAction::MisdirectedWrite { target_off } = action
+        && pc > g
+        && (target_off / g) != (off / g)
+    {
+        2
+    } else {
+        1
+    };
     ensure!(
         h,
-        report.repaired_parity >= 1,
-        "scrub failed to detect/heal parity {action:?}: {report:?}"
+        report.repaired_parity >= expected_repaired,
+        "scrub repaired {} granules (expected >= {expected_repaired}) for parity {action:?}: {report:?}",
+        report.repaired_parity
     );
     h.audit_durable("parity phantom/misdirected post-scrub audit")?;
     let data_after: Vec<Vec<u8>> = h.rig.data.iter().map(|d| d.durable_snapshot()).collect();
@@ -6186,22 +6919,49 @@ fn chaos_straggler_markov_scenario(
         arm_markov_transient_storm(&h.rig.data[di], storm_op, &mut sm_rng);
     }
 
+    let write_err1: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     for t in 0..3usize {
         let core = h.rig.core.clone();
         let lanes = lanes.clone();
+        let werr = write_err1.clone();
         h.exe.spawn(async move {
             let mut k = t;
             while k < lanes.len() {
                 let l = &lanes[k];
                 let mut buf = AlignedBuf::new(l.payload.len());
                 buf.as_mut_slice().copy_from_slice(&l.payload);
-                // Retry once on transient error so writers exercise recovery
-                // across the Markov burst.
-                let mut ok = core.write(l.vdev, l.off, &buf).await.is_ok();
-                if !ok {
-                    ok = core.write(l.vdev, l.off, &buf).await.is_ok();
+                // F12: Never ignore dropped/fatal writes. Retry transient errors
+                // across the Markov burst (<= 6 faults per disk); fail on fatal
+                // error or exhausted retries.
+                let mut ok = false;
+                let mut last_err = None;
+                for _ in 0..16 {
+                    match core.write(l.vdev, l.off, &buf).await {
+                        Ok(()) => {
+                            ok = true;
+                            break;
+                        }
+                        Err(e) if matches!(e, ArrayError::Dev(de) if !de.is_fatal()) => {
+                            last_err = Some(e.to_string());
+                            yield_now().await;
+                        }
+                        Err(e) => {
+                            *werr.borrow_mut() = Some(format!(
+                                "straggler-markov stage1 fatal write error vdev {} off {}: {e}",
+                                l.vdev, l.off
+                            ));
+                            return;
+                        }
+                    }
                 }
-                if ok && k % 2 == 1 {
+                if !ok {
+                    *werr.borrow_mut() = Some(format!(
+                        "straggler-markov stage1 write exhausted retries vdev {} off {}: {:?}",
+                        l.vdev, l.off, last_err
+                    ));
+                    return;
+                }
+                if k % 2 == 1 {
                     let _ = core.flush(l.vdev).await;
                 }
                 k += 3;
@@ -6232,7 +6992,15 @@ fn chaos_straggler_markov_scenario(
     if matches!(cut_outcome, RunOutcome::BudgetExceeded) {
         h.summary.cut_in_flight += 1;
     }
-    ci_counters.fold_into(&mut h.summary);
+    ci_counters.fold_into_allowing_io_err(h, "straggler-markov stage1")?;
+    if let Some(context) = write_err1.borrow_mut().take() {
+        return Err(Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        });
+    }
     for (d, before) in h.rig.data.iter().chain(&h.rig.parity).zip(before_fires) {
         let after = d.fault_fires();
         h.summary.transient_eio_fires += after.transient_eio - before.transient_eio;
@@ -6327,19 +7095,45 @@ fn chaos_straggler_markov_scenario(
     ));
     let legal2 = build_legal_sector_sets(h, &lanes2);
 
+    let write_err2: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     for t in 0..2usize {
         let core = h.rig.core.clone();
         let lanes2 = lanes2.clone();
+        let werr = write_err2.clone();
         h.exe.spawn(async move {
             let mut k = t;
             while k < lanes2.len() {
                 let l = &lanes2[k];
                 let mut buf = AlignedBuf::new(l.payload.len());
                 buf.as_mut_slice().copy_from_slice(&l.payload);
-                for _ in 0..8 {
-                    if core.write(l.vdev, l.off, &buf).await.is_ok() {
-                        break;
+                // F12: Never ignore dropped/fatal writes.
+                let mut ok = false;
+                let mut last_err = None;
+                for _ in 0..16 {
+                    match core.write(l.vdev, l.off, &buf).await {
+                        Ok(()) => {
+                            ok = true;
+                            break;
+                        }
+                        Err(e) if matches!(e, ArrayError::Dev(de) if !de.is_fatal()) => {
+                            last_err = Some(e.to_string());
+                            yield_now().await;
+                        }
+                        Err(e) => {
+                            *werr.borrow_mut() = Some(format!(
+                                "straggler-markov stage2 fatal write error vdev {} off {}: {e}",
+                                l.vdev, l.off
+                            ));
+                            return;
+                        }
                     }
+                }
+                if !ok {
+                    *werr.borrow_mut() = Some(format!(
+                        "straggler-markov stage2 write exhausted retries vdev {} off {}: {:?}",
+                        l.vdev, l.off, last_err
+                    ));
+                    return;
                 }
                 k += 2;
             }
@@ -6402,7 +7196,15 @@ fn chaos_straggler_markov_scenario(
         matches!(out, RunOutcome::Stalled),
         "straggler-markov stage2 stalled/budget ({out:?})"
     );
-    ci_counters2.fold_into(&mut h.summary);
+    ci_counters2.fold_into_allowing_io_err(h, "straggler-markov stage2")?;
+    if let Some(context) = write_err2.borrow_mut().take() {
+        return Err(Failure {
+            suite: "array",
+            profile: None,
+            seed,
+            context,
+        });
+    }
     h.summary.degraded_reads_raced += *degraded_reads.borrow();
     if let Some(context) = read_err.borrow_mut().take() {
         return Err(Failure {

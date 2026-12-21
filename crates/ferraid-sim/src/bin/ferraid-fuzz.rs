@@ -7,14 +7,14 @@
 //! Usage:
 //!   ferraid-fuzz [--suite array|config-2pc|parsers|parity|all] [--seed 0xHEX]
 //!                [--iters N] [--duration SECS]
-//!                [--config small|default|adversarial|shapes|chaos]
+//!                [--profile smoke|standard|deep]
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ferraid_sim::config_2pc_fuzz::{Config2pcSummary, fuzz_config_2pc_one};
-use ferraid_sim::fuzz::{Failure, FuzzConfig, FuzzSummary, fuzz_one};
+use ferraid_sim::fuzz::{Failure, FuzzConfig, FuzzProfile, FuzzSummary, fuzz_one};
 use ferraid_sim::parity_fuzz::{ParityFuzzSummary, fuzz_parity_one};
 use ferraid_sim::parser_fuzz::{ParserFuzzSummary, fuzz_parsers_one};
 
@@ -76,7 +76,7 @@ OPTIONS:
     --seed <0xHEX>       Pin starting master seed (hexadecimal)
     --iters <N>          Iterations to run (default: {DEFAULT_ITERS}; 0 = run until Ctrl-C or failure)
     --duration <SECS>    Run continuously until SECS seconds elapse
-    --config <CFG>       Array fuzz preset: small, default, adversarial, shapes, chaos
+    --profile <PROFILE>  Fuzz profile tier: smoke, standard (default), deep
     -h, --help           Print this help message and exit"
     );
 }
@@ -100,12 +100,8 @@ fn fresh_entropy_seed() -> u64 {
     splitmix64(nanos_lo ^ nanos_hi.rotate_left(17) ^ pid.rotate_left(31) ^ rs_hash)
 }
 
-fn fail_and_exit(sub_suite: &str, cfg_name: &str, f: &Failure) -> ! {
+fn fail_and_exit(f: &Failure) -> ! {
     eprintln!("{f}");
-    eprintln!(
-        "repro: ferraid-fuzz --suite {sub_suite} --config {cfg_name} --seed {:#x} --iters 1",
-        f.seed
-    );
     std::process::exit(1);
 }
 
@@ -113,8 +109,7 @@ fn main() {
     let mut seed: Option<u64> = None;
     let mut iters_arg: Option<u64> = None;
     let mut duration: Option<Duration> = None;
-    let mut cfg_name = "default";
-    let mut cfg = FuzzConfig::default_cfg();
+    let mut profile = FuzzProfile::Standard;
     let mut suite = Suite::Array;
 
     let mut args = std::env::args().skip(1);
@@ -148,20 +143,17 @@ fn main() {
                 let v = args.next().expect("--suite SUITE");
                 suite = Suite::parse(&v);
             }
-            "--config" => {
-                let v = args.next().expect("--config NAME");
-                (cfg_name, cfg) = match v.as_str() {
-                    "small" => ("small", FuzzConfig::small()),
-                    "default" => ("default", FuzzConfig::default_cfg()),
-                    "adversarial" => ("adversarial", FuzzConfig::adversarial()),
-                    "shapes" => ("shapes", FuzzConfig::shapes()),
-                    "chaos" => ("chaos", FuzzConfig::chaos()),
-                    other => panic!("unknown config {other}"),
-                };
+            "--profile" => {
+                let v = args.next().expect("--profile NAME");
+                profile = v.parse::<FuzzProfile>().unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    std::process::exit(2);
+                });
             }
             other => panic!("unknown arg {other}"),
         }
     }
+    let cfg = FuzzConfig::from_profile(profile);
 
     let max_iters: Option<u64> = match (iters_arg, duration) {
         (Some(0), _) => None,
@@ -201,25 +193,25 @@ fn main() {
         if suite.includes_array() {
             match fuzz_one(s, &cfg) {
                 Ok(sum) => array_agg += sum,
-                Err(f) => fail_and_exit("array", cfg_name, &f),
+                Err(f) => fail_and_exit(&f.with_profile(Some(profile))),
             }
         }
         if suite.includes_config_2pc() {
-            match fuzz_config_2pc_one(s) {
+            match fuzz_config_2pc_one(s, profile) {
                 Ok(sum) => c2pc_agg += sum,
-                Err(f) => fail_and_exit("config-2pc", cfg_name, &f),
+                Err(f) => fail_and_exit(&f.with_profile(Some(profile))),
             }
         }
         if suite.includes_parsers() {
             match fuzz_parsers_one(s, PARSER_ROUNDS_PER_ITER) {
                 Ok(sum) => parser_agg += sum,
-                Err(f) => fail_and_exit("parsers", cfg_name, &f),
+                Err(f) => fail_and_exit(&f.with_profile(Some(profile))),
             }
         }
         if suite.includes_parity() {
             match fuzz_parity_one(s, PARITY_ROUNDS_PER_ITER) {
                 Ok(sum) => parity_agg += sum,
-                Err(f) => fail_and_exit("parity", cfg_name, &f),
+                Err(f) => fail_and_exit(&f.with_profile(Some(profile))),
             }
         }
 
@@ -302,15 +294,35 @@ fn main() {
             array_agg.shape_extreme_ragged,
             array_agg.shape_tiny_subregion
         );
+        println!(
+            "  F10 coverage — ext_intent_faults {}, stale_parity_epoch {}, multi_reboot_dirty {}, flush_eio {}, recover_faults {}, unaligned_verify {}, one_byte_corrupt {}, multi_parity_corrupt {}, scrub_cancel_races {}, reentrant_polls {}",
+            array_agg.external_intent_faults,
+            array_agg.stale_parity_epoch_checks,
+            array_agg.multi_reboot_dirty_audits,
+            array_agg.flush_eio_faults,
+            array_agg.recover_fault_runs,
+            array_agg.unaligned_verify_runs,
+            array_agg.one_byte_corruptions,
+            array_agg.multi_parity_corruptions,
+            array_agg.scrub_cancel_races,
+            array_agg.reentrant_polls
+        );
     }
 
     if suite.includes_config_2pc() {
         println!(
-            "config-2pc PASS: {i} seeds in {elapsed:.1}s — disk_and_host_runs {}, host_only_runs {}, commits {}, fault_rounds {}, power_cuts {}, os_rollbacks {}",
+            "config-2pc PASS ({profile}): {i} seeds in {elapsed:.1}s — all {}, parity {}, host {}, commits {}, member_mut {}, fault_rounds {}, chained {}, multi_rep {}, vanish_rejoin {}, stale_failed {}, pass_through {}, power_cuts {}, os_rollbacks {}",
             c2pc_agg.disk_and_host_runs,
+            c2pc_agg.parity_placement_runs,
             c2pc_agg.host_only_runs,
             c2pc_agg.commits,
+            c2pc_agg.member_mutations,
             c2pc_agg.fault_rounds,
+            c2pc_agg.chained_faults,
+            c2pc_agg.multi_replica_faults,
+            c2pc_agg.vanish_rejoin_rounds,
+            c2pc_agg.stale_failed_subsets,
+            c2pc_agg.pass_through_checks,
             c2pc_agg.power_cuts,
             c2pc_agg.os_rollbacks
         );

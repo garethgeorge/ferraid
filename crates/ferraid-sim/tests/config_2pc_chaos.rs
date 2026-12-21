@@ -1543,19 +1543,47 @@ fn corrupt_host_replica_ignored_and_repaired_from_member_disks() {
 fn multi_seed_2pc_config_chaos_with_host_store() {
     let mut agg = ferraid_sim::config_2pc_fuzz::Config2pcSummary::default();
     for seed in 0..64u64 {
-        let summary = ferraid_sim::config_2pc_fuzz::fuzz_config_2pc_one(seed)
-            .unwrap_or_else(|f| panic!("{f}"));
+        let summary = ferraid_sim::config_2pc_fuzz::fuzz_config_2pc_one(
+            seed,
+            ferraid_sim::FuzzProfile::Standard,
+        )
+        .unwrap_or_else(|f| panic!("{f}"));
         agg += summary;
     }
     assert!(
         agg.disk_and_host_runs > 0,
         "expected non-zero disk_and_host_runs"
     );
+    assert!(
+        agg.parity_placement_runs > 0,
+        "expected non-zero parity_placement_runs"
+    );
     assert!(agg.host_only_runs > 0, "expected non-zero host_only_runs");
     assert!(agg.commits > 0, "expected non-zero commits");
     assert!(agg.fault_rounds > 0, "expected non-zero fault_rounds");
     assert!(agg.power_cuts > 0, "expected non-zero power_cuts");
     assert!(agg.os_rollbacks > 0, "expected non-zero os_rollbacks");
+    assert!(
+        agg.vanish_rejoin_rounds > 0,
+        "expected non-zero vanish_rejoin_rounds"
+    );
+    assert!(
+        agg.stale_failed_subsets > 0,
+        "expected non-zero stale_failed_subsets"
+    );
+    assert!(
+        agg.member_mutations > 0,
+        "expected non-zero member_mutations"
+    );
+    assert!(agg.chained_faults > 0, "expected non-zero chained_faults");
+    assert!(
+        agg.multi_replica_faults > 0,
+        "expected non-zero multi_replica_faults"
+    );
+    assert!(
+        agg.pass_through_checks > 0,
+        "expected non-zero pass_through_checks"
+    );
 }
 
 // ============================================================================

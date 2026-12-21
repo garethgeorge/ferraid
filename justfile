@@ -63,7 +63,7 @@ fuzz-repro seed:
     cargo run --release -p ferraid-sim --bin ferraid-fuzz -- --seed {{seed}} --iters 1
 
 soak iters="50000":
-    cargo run --release -p ferraid-sim --bin ferraid-fuzz -- --config adversarial --iters {{iters}}
+    cargo run --release -p ferraid-sim --bin ferraid-fuzz -- --profile deep --iters {{iters}}
 
 fuzz-canary:
     cargo test -p ferraid-sim --release --features canary-skip-intent --test fuzz_canary
@@ -102,11 +102,19 @@ libfuzz-smoke runs="200":
         cargo fuzz run "$t" -- -runs={{runs}} || exit 1; \
     done
 
-# Full regular fuzzing gate (deterministic sim fuzz + parity fuzz + all libFuzzer targets)
+# Fast CI sanity fuzzing tier (smoke profile across all suites)
+fuzz-smoke:
+    just fuzz --suite all --profile smoke --iters 20
+
+# Default thorough fuzzing gate (standard profile + parity + libFuzzer smoke)
 fuzz-all:
-    just fuzz --suite all --iters 200
+    just fuzz --suite all --profile standard --iters 100
     just fuzz-parity 2000
     just libfuzz-smoke 200
+
+# Heavy soak fuzzing tier (deep profile across all suites)
+fuzz-deep:
+    just fuzz --suite all --profile deep --iters 500
 
 # Code coverage (uses shell.nix for cargo-llvm-cov + version-matched LLVM tools)
 
