@@ -32,17 +32,17 @@ mod tests;
 mod watchdog;
 
 pub use crate::control::errors::{
-    ClassifiedError, CliExitError, ExitClass, StructuredError, classify_error, classify_error_code,
-    classify_error_exit, exit_class_for_rpc_code,
+    ClassifiedError, CliExitError, ExitClass, StructuredError, classify_error, classify_error_exit,
 };
 pub use discovery::{
     KnownPool, discover_all_pools, discover_local_pools, match_pool_in_list, resolve_live_pool,
     resolve_live_pool_from, socket_answers_ping_read_only,
 };
-pub use lifecycle::{
-    build_status_info, cmd_udev_link, cmd_up_with_outcome, down_pool, is_root, udev_link_lookup,
-};
-pub use signal::{reset_signal_counter, signalled};
+#[cfg(test)]
+pub(super) use lifecycle::udev_link_lookup;
+pub use lifecycle::{build_status_info, cmd_udev_link, cmd_up_with_outcome, down_pool, is_root};
+#[cfg(test)]
+pub(super) use signal::{reset_signal_counter, signalled};
 
 use std::path::PathBuf;
 

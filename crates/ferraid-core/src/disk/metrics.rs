@@ -69,7 +69,7 @@ impl DevErrorClass {
     }
 
     /// True iff this error class represents a retryable transient IO error.
-    pub fn is_transient(self) -> bool {
+    pub(crate) fn is_transient(self) -> bool {
         matches!(self, DevErrorClass::Transient)
     }
 }
@@ -89,7 +89,7 @@ pub struct CoreDiskError {
 
 impl CoreDiskError {
     /// Classify a [`DevError`] at `(op, offset)` into a [`CoreDiskError`].
-    pub fn from_dev_error(op: IoOpKind, offset: u64, err: &DevError) -> Self {
+    pub(crate) fn from_dev_error(op: IoOpKind, offset: u64, err: &DevError) -> Self {
         match *err {
             DevError::Io { errno, transient } => Self {
                 op,
@@ -122,7 +122,8 @@ impl CoreDiskError {
     }
 
     /// True iff this error represents a retryable transient IO error.
-    pub fn is_transient(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_transient(&self) -> bool {
         self.class.is_transient()
     }
 }

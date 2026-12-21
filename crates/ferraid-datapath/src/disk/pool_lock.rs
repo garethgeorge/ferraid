@@ -24,19 +24,19 @@ use crate::disk::fs_atomic::{
 /// Process-local lock serializing atomic read-modify-write updates to
 /// per-pool runtime files (`ublk.json`) across vdev startup and online IPC
 /// mutations (such as pool renames and membership changes).
-pub static RUNTIME_FILES_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) static RUNTIME_FILES_LOCK: Mutex<()> = Mutex::new(());
 
 /// Default runtime base directory for pool sockets, locks, and metadata.
-pub const DEFAULT_RUN_DIR: &str = "/run/ferraid";
+pub(crate) const DEFAULT_RUN_DIR: &str = "/run/ferraid";
 
 /// Default base directory for stable `/dev/disk/by-ferraid/<pool>/<member>` symlinks.
 pub const DEFAULT_BY_FERRAID_DIR: &str = "/dev/disk/by-ferraid";
 
 /// Environment variable overriding [`DEFAULT_RUN_DIR`].
-pub const FERRAID_RUN_DIR_ENV: &str = "FERRAID_RUN_DIR";
+pub(crate) const FERRAID_RUN_DIR_ENV: &str = "FERRAID_RUN_DIR";
 
 /// Subdirectory under `<run_dir>` containing per-pool runtime directories.
-pub const POOLS_SUBDIR: &str = "pools";
+pub(crate) const POOLS_SUBDIR: &str = "pools";
 /// Per-pool root-only control socket filename.
 pub const ADMIN_SOCK_FILENAME: &str = "admin.sock";
 /// Per-pool unprivileged read-only monitor socket filename.
@@ -44,7 +44,7 @@ pub const MON_SOCK_FILENAME: &str = "mon.sock";
 /// Per-pool exclusive `flock` filename.
 pub const POOL_LOCK_FILENAME: &str = "pool.lock";
 /// Per-pool atomic runtime metadata filename.
-pub const META_JSON_FILENAME: &str = "meta.json";
+pub(crate) const META_JSON_FILENAME: &str = "meta.json";
 /// Per-pool atomic `UBLK_F_USER_RECOVERY` device table filename.
 pub const UBLK_JSON_FILENAME: &str = "ublk.json";
 
@@ -115,7 +115,7 @@ pub fn resolve_run_dir(override_dir: Option<&Path>) -> PathBuf {
 }
 
 /// `<run_dir>/pools`
-pub fn pools_run_dir(run_dir: &Path) -> PathBuf {
+pub(crate) fn pools_run_dir(run_dir: &Path) -> PathBuf {
     run_dir.join(POOLS_SUBDIR)
 }
 
@@ -363,7 +363,12 @@ fn try_flock_ex_nb(file: &File) -> io::Result<()> {
 // ---- Stable /dev/disk/by-ferraid/<pool>/<member> symlink helpers ---------
 
 /// Compute `<base_dir>/<pool_name>/<member_name>` after validating both names.
-pub fn member_symlink_path(base_dir: &Path, pool_name: &str, member_name: &str) -> Result<PathBuf> {
+#[cfg(test)]
+pub(crate) fn member_symlink_path(
+    base_dir: &Path,
+    pool_name: &str,
+    member_name: &str,
+) -> Result<PathBuf> {
     validate_safe_name(pool_name).context("invalid pool name for symlink")?;
     validate_safe_name(member_name).context("invalid member name for symlink")?;
     Ok(base_dir.join(pool_name).join(member_name))
@@ -373,7 +378,7 @@ static TMP_SYMLINK_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Atomically create or replace `<base_dir>/<pool_name>/<member_name>` pointing
 /// to `target_bdev` via `symlink(.tmp.<pid>.<seq>) -> rename`.
-pub fn ensure_member_symlink(
+pub(crate) fn ensure_member_symlink(
     base_dir: &Path,
     pool_name: &str,
     member_name: &str,
@@ -426,7 +431,7 @@ pub fn ensure_member_symlink(
 ///
 /// If `<base_dir>/<old_pool_name>` does not exist, succeeds as a no-op.
 #[cfg(test)]
-pub fn rotate_pool_symlinks(
+pub(crate) fn rotate_pool_symlinks(
     base_dir: &Path,
     old_pool_name: &str,
     new_pool_name: &str,
@@ -459,7 +464,11 @@ pub fn rotate_pool_symlinks(
 
 /// Remove a single member symlink `<base_dir>/<pool_name>/<member_name>` if present.
 #[cfg(test)]
-pub fn remove_member_symlink(base_dir: &Path, pool_name: &str, member_name: &str) -> Result<()> {
+pub(crate) fn remove_member_symlink(
+    base_dir: &Path,
+    pool_name: &str,
+    member_name: &str,
+) -> Result<()> {
     let link_path = member_symlink_path(base_dir, pool_name, member_name)?;
     match fs::remove_file(&link_path) {
         Ok(()) => {

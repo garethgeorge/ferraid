@@ -37,7 +37,7 @@ use crate::disk::preflight::{
 /// Read-only probe snapshot of a single target device, contributing both to
 /// [`compute_target_fingerprint`] and to [`PlanImpact`] derivation.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProbedDevice {
+pub(crate) struct ProbedDevice {
     pub display_path: String,
     pub canonical_key: String,
     pub exists: bool,
@@ -88,7 +88,7 @@ fn probe_related_mounts_and_holders_in(
 /// signatures. Never fails on a missing path — records `exists: false`
 /// so appearance/disappearance between Plan and Execute reliably triggers
 /// [`ConflictReason::StalePlan`].
-pub fn probe_device(path: &Path) -> ProbedDevice {
+pub(crate) fn probe_device(path: &Path) -> ProbedDevice {
     let display_path = path.display().to_string();
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let Ok(md) = std::fs::metadata(&canon) else {
@@ -180,7 +180,7 @@ pub fn probe_device(path: &Path) -> ProbedDevice {
 /// over `pool_guid` (if any), `config_seqno`, and sorted [`ProbedDevice`]
 /// identities (`st_rdev`/`st_dev+st_ino`, length, anchors/signatures, mounts,
 /// holders).
-pub fn compute_target_fingerprint(
+pub(crate) fn compute_target_fingerprint(
     probed: &[ProbedDevice],
     config_seqno: u64,
     pool_guid: Option<Guid>,
@@ -228,11 +228,10 @@ pub fn compute_target_fingerprint(
 }
 
 /// Context about a live pool passed to [`derive_online_plan`].
-pub struct OnlinePoolContext<'a> {
+pub(crate) struct OnlinePoolContext<'a> {
     pub pool_name: &'a str,
     pub pool_guid: Guid,
     pub config_seqno: u64,
-    pub parity_cover: u64,
     pub healthy_parity_count: u32,
     pub degraded_member_count: u32,
     /// Optional resolved target member `(name, role, recorded_dev_path)`.
@@ -278,7 +277,7 @@ fn collect_device_impacts(
 
 /// Derive impacts, confirmations, and anti-TOCTOU fingerprint for an online
 /// [`PlanAction`] served on `admin.sock`.
-pub fn derive_online_plan(
+pub(crate) fn derive_online_plan(
     action: &PlanAction,
     ctx: &OnlinePoolContext<'_>,
 ) -> Result<DerivedPlan, PlanError> {
@@ -557,17 +556,6 @@ pub enum PlanError {
     ForeignMember { device: PathBuf, detail: String },
 }
 
-impl PlanError {
-    /// Structured conflict reason when this planning error maps to CLI exit
-    /// code `3` (`EXIT_CONFLICT`).
-    pub fn conflict_reason(&self) -> Option<&ConflictReason> {
-        match self {
-            Self::StalePlan(reason) => Some(reason),
-            _ => None,
-        }
-    }
-}
-
 /// Verify that caller-supplied `provided` [`ConfirmFlags`] satisfy every bit
 /// demanded by `required`.
 pub fn check_confirmations(
@@ -709,7 +697,6 @@ mod tests {
             pool_name: "tank",
             pool_guid,
             config_seqno: 5,
-            parity_cover: 65536,
             healthy_parity_count: 1,
             degraded_member_count: 1,
             target_member: Some(("data-1".into(), MemberRole::Data, None)),
@@ -787,7 +774,6 @@ mod tests {
             pool_name: "tank",
             pool_guid,
             config_seqno: 2,
-            parity_cover: 65536,
             healthy_parity_count: 1,
             degraded_member_count: 1,
             target_member: Some(("data-0".into(), MemberRole::Data, None)),

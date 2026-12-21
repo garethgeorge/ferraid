@@ -145,7 +145,7 @@ impl UringReactor {
 
     /// Arm (or re-arm) the doorbell: an 8-byte read of the eventfd. The
     /// caller owns `buf` (8 bytes) for the reactor's lifetime.
-    pub fn arm_doorbell(&self, eventfd: i32, buf: *mut u8) -> Result<()> {
+    pub(crate) fn arm_doorbell(&self, eventfd: i32, buf: *mut u8) -> Result<()> {
         let mut inner = self.inner.borrow_mut();
         anyhow::ensure!(!inner.doorbell_armed, "doorbell already armed");
         let sqe = opcode::Read::new(types::Fd(eventfd), buf, 8)
@@ -159,7 +159,7 @@ impl UringReactor {
     /// Submit pending SQEs and block until at least one CQE arrives, then
     /// drain all CQEs (waking op futures). Returns true if the doorbell
     /// fired (and consumes that flag).
-    pub fn submit_and_drain(&self) -> Result<bool> {
+    pub(crate) fn submit_and_drain(&self) -> Result<bool> {
         let mut inner = self.inner.borrow_mut();
         let ReactorInner {
             ring,
@@ -209,7 +209,7 @@ impl UringReactor {
     }
 
     /// True if any op is in flight or completed-but-unclaimed.
-    pub fn has_inflight(&self) -> bool {
+    pub(crate) fn has_inflight(&self) -> bool {
         self.inner.borrow().ops.iter().any(Option::is_some)
     }
 
@@ -219,7 +219,7 @@ impl UringReactor {
     /// futures so the kernel never writes into freed `AlignedBuf`s or doorbell
     /// buffers. Preserves `doorbell_fired` if the doorbell completed before
     /// cancellation took effect.
-    pub fn cancel_and_drain(&self) {
+    pub(crate) fn cancel_and_drain(&self) {
         let mut inner = self.inner.borrow_mut();
         // Drain any already-ready CQEs and flush queued-but-unsubmitted SQEs
         // before issuing AsyncCancel so every in-flight op is known to the
@@ -381,7 +381,7 @@ impl UringDev {
     /// Open `path` exclusively with `access` (`O_CLOEXEC | O_DIRECT | O_EXCL` and
     /// `flock` on block devices; `O_CLOEXEC` and `flock` on regular files) and
     /// bind it to `reactor`.
-    pub fn open_exclusive(
+    pub(crate) fn open_exclusive(
         path: &std::path::Path,
         access: AccessMode,
         reactor: UringReactor,
@@ -395,7 +395,10 @@ impl UringDev {
     /// Requiring an exclusive backing token makes it compile-time impossible to
     /// construct a live `UringDev` without `O_DIRECT | O_EXCL` + `flock` on
     /// block devices.
-    pub fn from_exclusive(backing: impl Into<AnyExclusiveBacking>, reactor: UringReactor) -> Self {
+    pub(crate) fn from_exclusive(
+        backing: impl Into<AnyExclusiveBacking>,
+        reactor: UringReactor,
+    ) -> Self {
         let backing = backing.into();
         let len = backing.len_bytes();
         let io_align = backing.logical_bs().max(512);
@@ -412,7 +415,7 @@ impl UringDev {
     /// Duplicate the underlying exclusively-locked file descriptor for
     /// offloaded cold-path inspection (e.g. post-attach GPT intent-partition
     /// discovery) without re-opening by path.
-    pub fn try_clone_file(&self) -> Result<File> {
+    pub(crate) fn try_clone_file(&self) -> Result<File> {
         self.file
             .try_clone()
             .context("clone UringDev backing file descriptor")
@@ -441,7 +444,7 @@ impl UringDev {
 
     /// `(st_dev, st_ino)` identity of the underlying open file/device, used to
     /// detect self-replace (`reattach`) reliably even across symlinks.
-    pub fn dev_inode(&self) -> Option<(u64, u64)> {
+    pub(crate) fn dev_inode(&self) -> Option<(u64, u64)> {
         use std::os::unix::fs::MetadataExt;
         let md = self.file.metadata().ok()?;
         Some((md.dev(), md.ino()))

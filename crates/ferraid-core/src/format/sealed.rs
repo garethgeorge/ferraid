@@ -47,14 +47,14 @@ pub enum PageRole {
 
 /// Returns `true` iff every byte in `bytes` is `0`.
 #[inline]
-pub fn is_all_zero(bytes: &[u8]) -> bool {
+pub(crate) fn is_all_zero(bytes: &[u8]) -> bool {
     bytes.iter().all(|&b| b == 0)
 }
 
 /// Validate the common `[magic, format_version, role]` prefix shared by every
 /// v2 [`SealedPage`] record.
 #[inline]
-pub fn check_common_header(
+pub(crate) fn check_common_header(
     magic: [u8; 8],
     format_version: u32,
     role: u8,
@@ -70,7 +70,7 @@ pub fn check_common_header(
 /// enforced inside [`Self::parse_wire`] so callers never inspect raw
 /// unvalidated wire bytes — especially before A/B slot epoch selection in
 /// `AbPair::open_parsed`.
-pub trait SealedRecord: Sized {
+pub(crate) trait SealedRecord: Sized {
     /// Exact 4080-byte `zerocopy` wire representation.
     type Wire: FromBytes + IntoBytes + Immutable + KnownLayout + Copy;
     /// Caller-supplied validation context (e.g. `dev_len: u64`, expected
@@ -96,7 +96,7 @@ pub trait SealedRecord: Sized {
 /// Extension of [`SealedRecord`] for records stored in an A/B slot pair
 /// (`AbPair`) that carry a strictly positive monotonic `epoch` (`>= 1`) used to
 /// select the newest valid slot.
-pub trait EpochSealedRecord: SealedRecord {
+pub(crate) trait EpochSealedRecord: SealedRecord {
     /// Strictly positive monotonic A/B slot epoch (`>= 1`) of this already
     /// validated record.
     fn epoch(&self) -> u64;

@@ -18,13 +18,13 @@ use crate::disk::ManagedDisk;
 use crate::disk_ref::DiskRef;
 use crate::parity::DataSlot;
 
-pub struct DataDiskManager<D: BlockDev> {
+pub(crate) struct DataDiskManager<D: BlockDev> {
     disk: ManagedDisk<D>,
     slot: DataSlot,
 }
 
 impl<D: BlockDev> DataDiskManager<D> {
-    pub fn with_slot(id: DiskRef, slot: DataSlot, dev: D) -> Self {
+    pub(crate) fn with_slot(id: DiskRef, slot: DataSlot, dev: D) -> Self {
         Self {
             disk: ManagedDisk::new(id, dev),
             slot,
@@ -34,7 +34,7 @@ impl<D: BlockDev> DataDiskManager<D> {
     /// Construct a permanently failed data slot with no backing device handle.
     /// Starts in [`DiskHealth::Failed`](crate::array::DiskHealth::Failed) with
     /// `failed == 1`.
-    pub fn new_failed(id: DiskRef, slot: DataSlot, len: u64, io_align: u32) -> Self {
+    pub(crate) fn new_failed(id: DiskRef, slot: DataSlot, len: u64, io_align: u32) -> Self {
         Self {
             disk: ManagedDisk::new_failed(id, len, io_align),
             slot,
@@ -43,7 +43,7 @@ impl<D: BlockDev> DataDiskManager<D> {
 
     /// Construct a present-but-`Failed` data slot whose device handle is
     /// retained solely for `recover()` to read frozen bytes before dropping it.
-    pub fn new_failed_for_recovery(id: DiskRef, slot: DataSlot, dev: D) -> Self {
+    pub(crate) fn new_failed_for_recovery(id: DiskRef, slot: DataSlot, dev: D) -> Self {
         Self {
             disk: ManagedDisk::new_failed_for_recovery(id, dev),
             slot,
@@ -53,7 +53,7 @@ impl<D: BlockDev> DataDiskManager<D> {
     /// Construct an absent data slot with no backing device handle. Starts in
     /// [`DiskHealth::Absent`](crate::array::DiskHealth::Absent) with
     /// `failed == 1` so recovery reconstructs it from survivors.
-    pub fn new_absent(id: DiskRef, slot: DataSlot, len: u64, io_align: u32) -> Self {
+    pub(crate) fn new_absent(id: DiskRef, slot: DataSlot, len: u64, io_align: u32) -> Self {
         Self {
             disk: ManagedDisk::new_absent(id, len, io_align),
             slot,
@@ -66,7 +66,7 @@ impl<D: BlockDev> DataDiskManager<D> {
 
     /// Guest writes are accepted only while healthy — a Failed or Rebuilding
     /// data vdev rejects them.
-    pub fn accepts_guest_writes(&self) -> bool {
+    pub(crate) fn accepts_guest_writes(&self) -> bool {
         self.disk.healthy()
     }
 }

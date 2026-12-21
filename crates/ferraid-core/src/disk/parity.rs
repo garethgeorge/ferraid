@@ -141,7 +141,7 @@ pub enum ExternalIntentErrorPolicy {
 /// handles; [`Self::Failed`] and [`Self::Absent`] carry zero handles by
 /// construction so no parity failure, absence, or rebuild-cancel transition can
 /// ever leak either handle.
-pub enum ParitySlotState<D: BlockDev> {
+pub(crate) enum ParitySlotState<D: BlockDev> {
     /// Active, consistent parity member paired with its write-intent log.
     Healthy {
         dev: Rc<D>,
@@ -205,7 +205,7 @@ pub struct ParityDiskManager<D: BlockDev> {
 impl<D: BlockDev> ParityDiskManager<D> {
     /// Construct a healthy parity slot with its backing device and write-intent
     /// log (wrapped in [`IntentMeteredDev`] bound to `self.metrics`).
-    pub fn new_healthy(id: DiskRef, kind: ParityKind, dev: D, intent: IntentLog<D>) -> Self {
+    pub(crate) fn new_healthy(id: DiskRef, kind: ParityKind, dev: D, intent: IntentLog<D>) -> Self {
         let len = dev.len_bytes();
         let io_align = dev.io_align();
         let metrics = Rc::new(Cell::new(DiskMetrics::default()));
@@ -229,7 +229,7 @@ impl<D: BlockDev> ParityDiskManager<D> {
     /// Construct an already-failed parity slot with NO backing device or intent
     /// log handle. Starts in [`DiskHealth::Failed`] with
     /// `metrics.failed == 1`.
-    pub fn new_failed(id: DiskRef, kind: ParityKind, len: u64, io_align: u32) -> Self {
+    pub(crate) fn new_failed(id: DiskRef, kind: ParityKind, len: u64, io_align: u32) -> Self {
         Self {
             id,
             kind,
@@ -248,7 +248,7 @@ impl<D: BlockDev> ParityDiskManager<D> {
 
     /// Construct an absent parity slot with NO backing device or intent log
     /// handle. Starts in [`DiskHealth::Absent`] with `metrics.failed == 1`.
-    pub fn new_absent(id: DiskRef, kind: ParityKind, len: u64, io_align: u32) -> Self {
+    pub(crate) fn new_absent(id: DiskRef, kind: ParityKind, len: u64, io_align: u32) -> Self {
         Self {
             id,
             kind,
@@ -296,19 +296,19 @@ impl<D: BlockDev> ParityDiskManager<D> {
     }
 
     /// Parity delta writes are accepted while `Healthy` or `Rebuilding`.
-    pub fn accepts_writes(&self) -> bool {
+    pub(crate) fn accepts_writes(&self) -> bool {
         matches!(self.health(), DiskHealth::Healthy | DiskHealth::Rebuilding)
     }
 
     /// True if a backing device handle is currently installed (`Healthy` or
     /// `Rebuilding`). Always equals [`Self::has_intent`].
-    pub fn has_dev(&self) -> bool {
+    pub(crate) fn has_dev(&self) -> bool {
         self.state.borrow().dev().is_some()
     }
 
     /// True if an intent log handle is currently installed (`Healthy` or
     /// `Rebuilding`). Always equals [`Self::has_dev`].
-    pub fn has_intent(&self) -> bool {
+    pub(crate) fn has_intent(&self) -> bool {
         self.state.borrow().intent().is_some()
     }
 
@@ -320,14 +320,14 @@ impl<D: BlockDev> ParityDiskManager<D> {
         update_metrics(&self.metrics, f);
     }
 
-    pub fn note_reconstructed(&self) {
+    pub(crate) fn note_reconstructed(&self) {
         self.bump(|m| m.reconstructed_granules += 1);
     }
 
     /// Mark this parity disk `Failed` and atomically drop BOTH `dev` and
     /// `intent` handles. Idempotent: only the first live -> `Failed` edge
     /// increments `metrics.failed` (never double-counting from `Absent`).
-    pub fn mark_failed(&self, err: &DevError) {
+    pub(crate) fn mark_failed(&self, err: &DevError) {
         let evicted = {
             let mut st = self.state.borrow_mut();
             let prev = st.health();
@@ -371,7 +371,7 @@ impl<D: BlockDev> ParityDiskManager<D> {
     /// Atomically install a replacement parity spare and its fresh intent log,
     /// entering [`ParitySlotState::Rebuilding`], updating cached `len`/`io_align`,
     /// and clearing any latched `intent_degraded` flag.
-    pub fn install_rebuilding(&self, new_dev: D, new_intent: IntentLog<D>) {
+    pub(crate) fn install_rebuilding(&self, new_dev: D, new_intent: IntentLog<D>) {
         self.io_align.set(new_dev.io_align());
         self.len.set(new_dev.len_bytes());
         let metrics = Rc::clone(&self.metrics);
@@ -389,7 +389,7 @@ impl<D: BlockDev> ParityDiskManager<D> {
 
     /// Promote a `Rebuilding` parity disk to [`ParitySlotState::Healthy`] once
     /// rebuild has flushed durably. Returns `true` iff it was `Rebuilding`.
-    pub fn promote_rebuilding_to_healthy(&self) -> bool {
+    pub(crate) fn promote_rebuilding_to_healthy(&self) -> bool {
         let mut st = self.state.borrow_mut();
         let cur = std::mem::replace(&mut *st, ParitySlotState::Failed);
         match cur {
@@ -407,7 +407,7 @@ impl<D: BlockDev> ParityDiskManager<D> {
     /// Cancel an active parity rebuild: transition `Rebuilding -> Failed`
     /// without inflating `metrics.failed` and atomically drop both `dev` and
     /// `intent` handles.
-    pub fn cancel_rebuilding(&self) {
+    pub(crate) fn cancel_rebuilding(&self) {
         let evicted = {
             let mut st = self.state.borrow_mut();
             if matches!(*st, ParitySlotState::Rebuilding { .. }) {
@@ -421,7 +421,11 @@ impl<D: BlockDev> ParityDiskManager<D> {
 
     /// Configure whether this parity disk's intent log resides on the parity
     /// disk itself or externally on host storage, and the external error policy.
-    pub fn set_intent_location(&self, loc: IntentLocation, policy: ExternalIntentErrorPolicy) {
+    pub(crate) fn set_intent_location(
+        &self,
+        loc: IntentLocation,
+        policy: ExternalIntentErrorPolicy,
+    ) {
         self.intent_location.set(loc);
         self.external_policy.set(policy);
     }
@@ -462,7 +466,7 @@ impl<D: BlockDev> ParityDiskManager<D> {
             .is_some_and(|l| l.is_dirty(region))
     }
 
-    pub fn has_dirty_regions(&self) -> bool {
+    pub(crate) fn has_dirty_regions(&self) -> bool {
         if self.intent_degraded.get() {
             return self.region_count() > 0;
         }
@@ -482,7 +486,7 @@ impl<D: BlockDev> ParityDiskManager<D> {
             .map_or_else(Vec::new, |l| l.dirty_regions())
     }
 
-    pub fn union_dirty_into(&self, acc: &mut Bitset) {
+    pub(crate) fn union_dirty_into(&self, acc: &mut Bitset) {
         if self.intent_degraded.get() {
             acc.set_range(0..self.region_count());
             return;

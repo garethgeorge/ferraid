@@ -162,7 +162,7 @@ impl Hash128 {
     }
 
     /// Construct from a `u128` digest (encoded little-endian).
-    pub const fn from_u128(v: u128) -> Self {
+    pub(crate) const fn from_u128(v: u128) -> Self {
         Self(v.to_le_bytes())
     }
 
@@ -184,7 +184,7 @@ impl Hash128 {
     }
 
     /// Encode as 32 lowercase ASCII hex bytes on the stack (zero allocation).
-    pub const fn to_hex_bytes(&self) -> [u8; 32] {
+    pub(crate) const fn to_hex_bytes(self) -> [u8; 32] {
         encode_hex_slice::<16, 32>(&self.0)
     }
 
@@ -196,7 +196,8 @@ impl Hash128 {
 
     /// True iff this hash's 32-char bare hex representation starts with `prefix`
     /// (ASCII case-insensitive, zero allocation).
-    pub fn starts_with_hex_prefix(&self, prefix: &str) -> bool {
+    #[cfg(test)]
+    pub(crate) fn starts_with_hex_prefix(&self, prefix: &str) -> bool {
         let p = prefix.as_bytes();
         p.len() <= 32 && self.to_hex_bytes()[..p.len()].eq_ignore_ascii_case(p)
     }
@@ -295,7 +296,7 @@ impl Guid {
     }
 
     /// Encode as 32 lowercase bare ASCII hex bytes on the stack (zero allocation).
-    pub const fn to_hex_bytes(&self) -> [u8; 32] {
+    pub(crate) const fn to_hex_bytes(self) -> [u8; 32] {
         encode_hex_slice::<16, 32>(&self.0)
     }
 
@@ -307,7 +308,7 @@ impl Guid {
 
     /// True iff this GUID's 32-char bare hex representation starts with `prefix`
     /// (ASCII case-insensitive, bare hex without hyphens, zero allocation).
-    pub fn starts_with_hex_prefix(&self, prefix: &str) -> bool {
+    pub(crate) fn starts_with_hex_prefix(&self, prefix: &str) -> bool {
         let p = prefix.as_bytes();
         p.len() <= 32 && self.to_hex_bytes()[..p.len()].eq_ignore_ascii_case(p)
     }
@@ -411,7 +412,8 @@ macro_rules! define_nonzero_guid {
             }
 
             /// Construct from 16 raw bytes, returning `None` if all bytes are zero.
-            pub const fn try_from_bytes(bytes: [u8; 16]) -> Option<Self> {
+            #[allow(dead_code)]
+            pub(crate) const fn try_from_bytes(bytes: [u8; 16]) -> Option<Self> {
                 Self::try_new(Guid::from_bytes(bytes))
             }
 
@@ -438,7 +440,9 @@ macro_rules! define_nonzero_guid {
             }
 
             /// Encode as 32 lowercase bare ASCII hex bytes on the stack (zero allocation).
-            pub const fn to_hex_bytes(&self) -> [u8; 32] {
+            #[cfg(test)]
+            #[allow(dead_code)]
+            pub(crate) const fn to_hex_bytes(self) -> [u8; 32] {
                 self.0.to_hex_bytes()
             }
 
@@ -449,7 +453,8 @@ macro_rules! define_nonzero_guid {
 
             /// True iff this GUID's 32-char bare hex representation starts with `prefix`
             /// (ASCII case-insensitive, bare hex without hyphens, zero allocation).
-            pub fn starts_with_hex_prefix(&self, prefix: &str) -> bool {
+            #[allow(dead_code)]
+            pub(crate) fn starts_with_hex_prefix(&self, prefix: &str) -> bool {
                 self.0.starts_with_hex_prefix(prefix)
             }
 
@@ -787,26 +792,10 @@ impl MemberRoleSpec {
     }
 
     /// Raw 0-based `GF(2^8)` slot index (`0..=254` for data, `0..=2` for parity).
-    pub const fn slot_u8(&self) -> u8 {
+    pub(crate) const fn slot_u8(&self) -> u8 {
         match self {
             Self::Data { slot } => slot.get(),
             Self::Parity { kind, .. } => *kind as u8,
-        }
-    }
-
-    /// Validated [`DataSlot`] if this is a data member.
-    pub const fn data_slot(&self) -> Option<DataSlot> {
-        match self {
-            Self::Data { slot } => Some(*slot),
-            Self::Parity { .. } => None,
-        }
-    }
-
-    /// [`ParityKind`] (`P`/`Q`/`R`) if this is a parity member.
-    pub const fn parity_kind(&self) -> Option<ParityKind> {
-        match self {
-            Self::Data { .. } => None,
-            Self::Parity { kind, .. } => Some(*kind),
         }
     }
 
@@ -1048,16 +1037,6 @@ impl MemberMeta {
     /// Raw 0-based `GF(2^8)` slot index (`0..=254` for data, `0..=2` for parity).
     pub const fn slot(&self) -> u8 {
         self.role_spec.slot_u8()
-    }
-
-    /// Validated [`DataSlot`] if this is a data member.
-    pub const fn data_slot(&self) -> Option<DataSlot> {
-        self.role_spec.data_slot()
-    }
-
-    /// [`ParityKind`] (`P`/`Q`/`R`) if this is a parity member.
-    pub const fn parity_kind(&self) -> Option<ParityKind> {
-        self.role_spec.parity_kind()
     }
 
     /// Monotonic parity fencing epoch (`0` for data members).

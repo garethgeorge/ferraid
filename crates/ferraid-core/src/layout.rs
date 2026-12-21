@@ -170,14 +170,14 @@ impl ArrayLayout {
     }
 
     /// Index of the region containing byte `offset`.
-    pub fn region_index(&self, offset: u64) -> u64 {
+    pub(crate) fn region_index(&self, offset: u64) -> u64 {
         offset / self.region_size
     }
 
     // ---- index -> byte position -----------------------------------------
 
     /// Start byte offset of granule `index`.
-    pub fn granule_start(&self, index: u64) -> u64 {
+    pub(crate) fn granule_start(&self, index: u64) -> u64 {
         index * self.granule_size
     }
 

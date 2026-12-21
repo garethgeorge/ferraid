@@ -45,9 +45,9 @@ use crate::io::metered_dev::{AtomicDiskTelemetry, MeteredUringDev};
 use crate::io::uring_dev::{UringDev, UringReactor};
 
 /// Default bytes written between durable rebuild `cursor_granule` checkpoints (1 GiB).
-pub const DEFAULT_REBUILD_CHECKPOINT_BYTES: u64 = 1 << 30;
+pub(crate) const DEFAULT_REBUILD_CHECKPOINT_BYTES: u64 = 1 << 30;
 /// Default wall-clock seconds between durable rebuild `cursor_granule` checkpoints (60 s).
-pub const DEFAULT_REBUILD_CHECKPOINT_INTERVAL_SECS: u64 = 60;
+pub(crate) const DEFAULT_REBUILD_CHECKPOINT_INTERVAL_SECS: u64 = 60;
 
 /// Options controlling pool assembly, degraded parity fencing, `--read-only`
 /// enforcement, external intent runtime behavior, and rebuild checkpointing in
@@ -193,13 +193,13 @@ impl BootError {
         }
     }
 
-    pub fn from_arc(phase: BootPhase, source: Arc<anyhow::Error>) -> Self {
+    pub(crate) fn from_arc(phase: BootPhase, source: Arc<anyhow::Error>) -> Self {
         Self { phase, source }
     }
 
     /// Walk the underlying `anyhow::Error` chain for the first error of type `E`.
     #[cfg(test)]
-    pub fn find_source<E: std::error::Error + Send + Sync + 'static>(&self) -> Option<&E> {
+    pub(crate) fn find_source<E: std::error::Error + Send + Sync + 'static>(&self) -> Option<&E> {
         self.source.chain().find_map(|e| e.downcast_ref::<E>())
     }
 }

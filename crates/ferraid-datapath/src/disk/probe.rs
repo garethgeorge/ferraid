@@ -69,7 +69,7 @@ impl ProbedConfigSlice {
     /// True when this replica spans the entire backing file/device `[0..len)`
     /// (raw `config.img` or kernel Partition 2 node) rather than an auto-sliced
     /// GPT Partition 2 inside a whole disk/image.
-    pub fn is_whole_container(&self) -> bool {
+    pub(crate) fn is_whole_container(&self) -> bool {
         self.slice_off == 0 && self.slice_len == self.dev_len_bytes
     }
 }
@@ -98,7 +98,7 @@ pub struct ProbedDisk {
 impl ProbedDisk {
     /// Convert this disk's non-metadata slices into [`CandidateDevice`] values
     /// for [`crate::disk::identity_bind::bind_array_members`].
-    pub fn to_bind_candidates(&self) -> Vec<CandidateDevice> {
+    pub(crate) fn to_bind_candidates(&self) -> Vec<CandidateDevice> {
         self.slices
             .iter()
             .map(|s| CandidateDevice {
@@ -217,7 +217,7 @@ fn log_skip(auto_scanned: bool, msg: std::fmt::Arguments<'_>) {
 
 /// Probe a single path strictly read-only via [`open_inspect_backing`].
 /// Returns `Ok(None)` when skipped under `skip_unreadable`.
-pub fn probe_one_path(
+pub(crate) fn probe_one_path(
     path: &Path,
     skip_unreadable: bool,
     auto_scanned: bool,
@@ -444,7 +444,7 @@ pub fn probe_one_path(
 
 /// Strictly read-only inspection of `devices` (or `scan_dir` / `/sys/block`
 /// when empty and `auto_scan_when_empty == true`).
-pub fn probe_disks(devices: &[PathBuf], opts: &ProbeOptions) -> Result<Vec<ProbedDisk>> {
+pub(crate) fn probe_disks(devices: &[PathBuf], opts: &ProbeOptions) -> Result<Vec<ProbedDisk>> {
     let (input_paths, auto_scanned) = collect_input_paths(devices, opts)?;
     let mut disks = Vec::with_capacity(input_paths.len());
     for path in &input_paths {
@@ -457,7 +457,7 @@ pub fn probe_disks(devices: &[PathBuf], opts: &ProbeOptions) -> Result<Vec<Probe
 
 /// Group decoded on-disk `ConfigPage` replicas by `array_guid`, keeping each
 /// pool's highest `(seqno, epoch)` [`ArrayMeta`].
-pub fn group_probed_pools(disks: &[ProbedDisk]) -> BTreeMap<Guid, ProbedPool> {
+pub(crate) fn group_probed_pools(disks: &[ProbedDisk]) -> BTreeMap<Guid, ProbedPool> {
     let mut pools: BTreeMap<Guid, ProbedPool> = BTreeMap::new();
     for disk in disks {
         for cfg in &disk.config_slices {
@@ -486,7 +486,10 @@ pub fn group_probed_pools(disks: &[ProbedDisk]) -> BTreeMap<Guid, ProbedPool> {
 }
 
 /// Probe `devices` read-only and group discovered `ConfigPage` replicas by pool GUID.
-pub fn probe_pools(devices: &[PathBuf], opts: &ProbeOptions) -> Result<BTreeMap<Guid, ProbedPool>> {
+pub(crate) fn probe_pools(
+    devices: &[PathBuf],
+    opts: &ProbeOptions,
+) -> Result<BTreeMap<Guid, ProbedPool>> {
     let disks = probe_disks(devices, opts)?;
     Ok(group_probed_pools(&disks))
 }

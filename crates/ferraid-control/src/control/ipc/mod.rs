@@ -34,8 +34,9 @@ mod reactor;
 mod tests;
 
 #[cfg(test)]
-pub use client::request_read_only;
-pub use client::{EventsReply, IpcClient, plan_and_execute, request, request_read_only_timeout};
+pub(crate) use client::request_read_only;
+pub(crate) use client::request_read_only_timeout;
+pub use client::{EventsReply, IpcClient, plan_and_execute, request};
 pub use reactor::{HandlerAction, IpcHandler, IpcServer, SocketRole, serve, serve_fn};
 
 use std::future::Future;
@@ -49,13 +50,13 @@ use ferraid_proto::rpc::{ConflictReason, RpcErrorCode, RpcRequest, RpcResponse, 
 use smol::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Maximum concurrent client connections accepted on `admin.sock`.
-pub const MAX_ADMIN_CONNS: usize = 16;
+pub(crate) const MAX_ADMIN_CONNS: usize = 16;
 /// Maximum concurrent client connections accepted on `mon.sock`.
-pub const MAX_MON_CONNS: usize = 48;
+pub(crate) const MAX_MON_CONNS: usize = 48;
 /// Maximum NDJSON request frame size in bytes (1 MiB).
-pub const MAX_FRAME_BYTES: usize = 1 << 20;
+pub(crate) const MAX_FRAME_BYTES: usize = 1 << 20;
 /// Maximum server-side wait duration for a long-polling `Events` request.
-pub const MAX_LONG_POLL_WAIT: Duration = Duration::from_secs(30);
+pub(crate) const MAX_LONG_POLL_WAIT: Duration = Duration::from_secs(30);
 /// Default client/server read & write timeout for single-reply RPCs.
 pub(super) const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// Short timeout for the stale-socket liveness probe so a wedged peer never
@@ -67,7 +68,7 @@ pub(super) const CACHED_STREAM_TTL: Duration = Duration::from_secs(2);
 
 /// Concise, stable variant name for user/protocol diagnostics (avoiding `{:?}`
 /// `Debug` dumps of full `RpcRequest` payloads).
-pub const fn request_kind(req: &RpcRequest) -> &'static str {
+pub(crate) const fn request_kind(req: &RpcRequest) -> &'static str {
     match req {
         RpcRequest::Ping => "ping",
         RpcRequest::Status => "status",
@@ -98,7 +99,7 @@ pub const fn response_kind(resp: &RpcResponse) -> &'static str {
 /// Typed error returned when preparing or binding an IPC Unix domain socket
 /// fails because the path is occupied by a non-socket or a live daemon.
 #[derive(Debug, thiserror::Error)]
-pub enum IpcBindError {
+pub(crate) enum IpcBindError {
     /// Target path exists and is not a Unix domain socket (regular file,
     /// directory, symlink, FIFO, device node). Refuses to unlink or overwrite.
     #[error(

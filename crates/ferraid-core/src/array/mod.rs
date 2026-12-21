@@ -939,6 +939,7 @@ impl<D: BlockDev> ArrayCore<D> {
     /// handle so `recover()` can read its frozen bytes before releasing it via
     /// `release_failed_devices()`. Failed parity members are never read by
     /// recovery and drop both device and intent handles immediately.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn fail_disk_for_recovery(&self, disk: DiskRef) {
         match disk {
             DiskRef::Data(i) => self.data[i as usize].mark_failed_for_recovery(),

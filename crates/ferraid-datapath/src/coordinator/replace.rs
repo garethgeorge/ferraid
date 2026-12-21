@@ -61,7 +61,6 @@ use crate::io::uring_dev::UringDev;
 struct PreparedSpare {
     dev: UringDev,
     fanout_meta: Option<UringDev>,
-    has_config: bool,
     meta_path: Option<PathBuf>,
     new_intent_part_uuid: Option<IntentPartUuid>,
     intent_location: IntentLocation,
@@ -507,7 +506,6 @@ impl ReplaceJob {
                 let member_dev = self.metered_payload(&dev, payload_start, self.required_len)?;
                 let prepared = PreparedSpare {
                     dev,
-                    has_config: fanout_meta.is_some(),
                     fanout_meta,
                     meta_path: None,
                     new_intent_part_uuid: None,
@@ -534,7 +532,6 @@ impl ReplaceJob {
                 let member_dev = self.metered_payload(&dev, 0, self.required_len)?;
                 let prepared = PreparedSpare {
                     dev,
-                    has_config: fanout_meta.is_some(),
                     fanout_meta,
                     meta_path,
                     new_intent_part_uuid: None,
@@ -808,25 +805,19 @@ impl ReplaceJob {
             StepJobOutcome::Done(report) => {
                 let new_part_typed = prepared.new_part_uuid;
                 let new_part_uuid = new_part_typed.as_guid();
-                let has_config = prepared.has_config;
                 let new_meta_part_uuid = prepared.new_meta_part_uuid;
                 let new_intent_part_uuid = prepared.new_intent_part_uuid;
-                let prep_meta: Result<_, String> = match (
-                    prepared.fanout_meta.as_ref(),
-                    has_config,
-                    new_meta_part_uuid,
-                ) {
-                    (Some(meta_dev), _, Some(meta_pu)) => Ok((
-                        Some((new_part_typed, meta_pu, meta_dev.clone())),
-                        has_config.then_some(meta_pu),
-                    )),
-                    (Some(_), _, None) => {
-                        Err("missing replacement meta_part_uuid for config replica".into())
-                    }
-                    (None, true, None) => Err("missing replacement meta_part_uuid".into()),
-                    (None, true, Some(meta_pu)) => Ok((None, Some(meta_pu))),
-                    (None, false, _) => Ok((None, None)),
-                };
+                let prep_meta: Result<_, String> =
+                    match (prepared.fanout_meta.as_ref(), new_meta_part_uuid) {
+                        (Some(meta_dev), Some(meta_pu)) => Ok((
+                            Some((new_part_typed, meta_pu, meta_dev.clone())),
+                            Some(meta_pu),
+                        )),
+                        (Some(_), None) => {
+                            Err("missing replacement meta_part_uuid for config replica".into())
+                        }
+                        (None, _) => Ok((None, None)),
+                    };
                 let err = match prep_meta {
                     Err(e) => {
                         log::error!(

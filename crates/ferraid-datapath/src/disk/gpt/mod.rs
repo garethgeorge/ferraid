@@ -34,25 +34,25 @@ pub use plan::{
 };
 
 /// Standard UEFI GPT signature (`"EFI PART"`).
-pub const GPT_SIGNATURE: [u8; 8] = *b"EFI PART";
+pub(crate) const GPT_SIGNATURE: [u8; 8] = *b"EFI PART";
 
 /// UEFI GPT revision 1.0 (`0x0001_0000`).
-pub const GPT_REVISION_1_0: u32 = 0x0001_0000;
+pub(crate) const GPT_REVISION_1_0: u32 = 0x0001_0000;
 
 /// Standard UEFI GPT header size in bytes.
-pub const GPT_HEADER_SIZE: u32 = 92;
+pub(crate) const GPT_HEADER_SIZE: u32 = 92;
 
 /// Standard UEFI GPT partition entry size in bytes.
-pub const GPT_ENTRY_SIZE: u32 = 128;
+pub(crate) const GPT_ENTRY_SIZE: u32 = 128;
 
 /// Standard UEFI GPT partition entry count (`128 * 128 = 16 KiB`).
-pub const GPT_ENTRY_COUNT: u32 = 128;
+pub(crate) const GPT_ENTRY_COUNT: u32 = 128;
 
 /// Standard 1 MiB partition alignment boundary.
-pub const GPT_ALIGN_1MIB: u64 = 1 << 20;
+pub(crate) const GPT_ALIGN_1MIB: u64 = 1 << 20;
 
 /// 4 KiB page / O_DIRECT alignment boundary.
-pub const GPT_ALIGN_4KIB: u64 = 4096;
+pub(crate) const GPT_ALIGN_4KIB: u64 = 4096;
 
 /// Maximum partition-entry array size accepted by [`read_gpt`] (4 MiB safety cap).
 pub(super) const MAX_ENTRY_ARRAY_BYTES: u64 = 4 << 20;
@@ -94,44 +94,44 @@ pub const FERRAID_INTENT_TYPE_GUID_BYTES: [u8; 16] = [
 ];
 
 /// EFI System Partition (ESP) GPT type GUID (`C12A7328-F81F-11D2-BA4B-00A0C93EC93B`).
-#[cfg(any(test, feature = "test-utils"))]
-pub const EFI_SYSTEM_TYPE_GUID: &str = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
+#[cfg(test)]
+pub(crate) const EFI_SYSTEM_TYPE_GUID: &str = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
 
 /// Mixed-endian on-disk UEFI GPT bytes for EFI System Partition (`C12A7328-F81F-11D2-BA4B-00A0C93EC93B`).
-pub const EFI_SYSTEM_TYPE_GUID_BYTES: [u8; 16] = [
+pub(crate) const EFI_SYSTEM_TYPE_GUID_BYTES: [u8; 16] = [
     0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B,
 ];
 
 /// BIOS Boot Partition GPT type GUID (`21686148-6449-6E6F-744E-656564454649`).
-#[cfg(any(test, feature = "test-utils"))]
-pub const BIOS_BOOT_TYPE_GUID: &str = "21686148-6449-6E6F-744E-656564454649";
+#[cfg(test)]
+pub(crate) const BIOS_BOOT_TYPE_GUID: &str = "21686148-6449-6E6F-744E-656564454649";
 
 /// Mixed-endian on-disk UEFI GPT bytes for BIOS Boot Partition (`21686148-6449-6E6F-744E-656564454649`).
-pub const BIOS_BOOT_TYPE_GUID_BYTES: [u8; 16] = [
+pub(crate) const BIOS_BOOT_TYPE_GUID_BYTES: [u8; 16] = [
     0x48, 0x61, 0x68, 0x21, 0x49, 0x64, 0x6F, 0x6E, 0x74, 0x4E, 0x65, 0x65, 0x64, 0x45, 0x46, 0x49,
 ];
 
 /// Microsoft Reserved Partition (MSR) GPT type GUID (`E3C9E316-0B5C-4DB8-817D-F92DF00215AE`).
-#[cfg(any(test, feature = "test-utils"))]
-pub const MICROSOFT_RESERVED_TYPE_GUID: &str = "E3C9E316-0B5C-4DB8-817D-F92DF00215AE";
+#[cfg(test)]
+pub(crate) const MICROSOFT_RESERVED_TYPE_GUID: &str = "E3C9E316-0B5C-4DB8-817D-F92DF00215AE";
 
 /// Mixed-endian on-disk UEFI GPT bytes for Microsoft Reserved Partition (`E3C9E316-0B5C-4DB8-817D-F92DF00215AE`).
-pub const MICROSOFT_RESERVED_TYPE_GUID_BYTES: [u8; 16] = [
+pub(crate) const MICROSOFT_RESERVED_TYPE_GUID_BYTES: [u8; 16] = [
     0x16, 0xE3, 0xC9, 0xE3, 0x5C, 0x0B, 0xB8, 0x4D, 0x81, 0x7D, 0xF9, 0x2D, 0xF0, 0x02, 0x15, 0xAE,
 ];
 
 /// Linux Swap Partition GPT type GUID (`0657FD6D-A4AB-43C4-84E5-0933C84B4F4F`).
-#[cfg(any(test, feature = "test-utils"))]
-pub const LINUX_SWAP_TYPE_GUID: &str = "0657FD6D-A4AB-43C4-84E5-0933C84B4F4F";
+#[cfg(test)]
+pub(crate) const LINUX_SWAP_TYPE_GUID: &str = "0657FD6D-A4AB-43C4-84E5-0933C84B4F4F";
 
 /// Mixed-endian on-disk UEFI GPT bytes for Linux Swap Partition (`0657FD6D-A4AB-43C4-84E5-0933C84B4F4F`).
-pub const LINUX_SWAP_TYPE_GUID_BYTES: [u8; 16] = [
+pub(crate) const LINUX_SWAP_TYPE_GUID_BYTES: [u8; 16] = [
     0x6D, 0xFD, 0x57, 0x06, 0xAB, 0xA4, 0xC4, 0x43, 0x84, 0xE5, 0x09, 0x33, 0xC8, 0x4B, 0x4F, 0x4F,
 ];
 
 /// True when `type_guid` is a Ferraid metadata/intent type or a
 /// firmware/non-data system partition type (ESP, BIOS Boot, MSR, Linux Swap).
-pub fn is_system_or_ferraid_meta_gpt_type(type_guid: &[u8; 16]) -> bool {
+pub(crate) fn is_system_or_ferraid_meta_gpt_type(type_guid: &[u8; 16]) -> bool {
     *type_guid == FERRAID_META_TYPE_GUID_BYTES
         || *type_guid == FERRAID_INTENT_TYPE_GUID_BYTES
         || *type_guid == EFI_SYSTEM_TYPE_GUID_BYTES
@@ -143,7 +143,7 @@ pub fn is_system_or_ferraid_meta_gpt_type(type_guid: &[u8; 16]) -> bool {
 /// True when `type_guid` is a Ferraid internal type (parity/meta/intent) or a
 /// firmware/non-data system partition type (ESP, BIOS Boot, MSR, Linux Swap)
 /// that must never be auto-selected as an adoptable data payload.
-pub fn is_non_adoptable_gpt_type(type_guid: &[u8; 16]) -> bool {
+pub(crate) fn is_non_adoptable_gpt_type(type_guid: &[u8; 16]) -> bool {
     *type_guid == FERRAID_PARITY_TYPE_GUID_BYTES || is_system_or_ferraid_meta_gpt_type(type_guid)
 }
 
@@ -157,12 +157,12 @@ pub(super) fn parse_gpt_guid(s: &str) -> Option<[u8; 16]> {
 
 /// Format a 16-byte UEFI GPT mixed-endian GUID into canonical lowercase
 /// hyphenated form (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`).
-pub fn format_gpt_guid(bytes: &[u8; 16]) -> String {
+pub(crate) fn format_gpt_guid(bytes: &[u8; 16]) -> String {
     gpt_bytes_to_guid(bytes).to_string()
 }
 
 /// Convert a 16-byte UEFI GPT mixed-endian GUID to a [`Guid`] (canonical big-endian).
-pub fn gpt_bytes_to_guid(bytes: &[u8; 16]) -> Guid {
+pub(crate) fn gpt_bytes_to_guid(bytes: &[u8; 16]) -> Guid {
     let mut g = *bytes;
     g[0..4].reverse();
     g[4..6].reverse();
@@ -172,7 +172,7 @@ pub fn gpt_bytes_to_guid(bytes: &[u8; 16]) -> Guid {
 
 /// Convert a canonical big-endian [`Guid`] to its 16-byte UEFI GPT mixed-endian
 /// representation (symmetric byte-swap with [`gpt_bytes_to_guid`]).
-pub fn guid_to_gpt_bytes(guid: Guid) -> [u8; 16] {
+pub(crate) fn guid_to_gpt_bytes(guid: Guid) -> [u8; 16] {
     gpt_bytes_to_guid(&guid.0).0
 }
 
@@ -212,7 +212,7 @@ pub struct GptPartition {
 
 impl GptPartition {
     /// Number of logical blocks spanned by this partition.
-    pub fn len_lbas(&self) -> u64 {
+    pub(crate) fn len_lbas(&self) -> u64 {
         self.last_lba - self.first_lba + 1
     }
 

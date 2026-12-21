@@ -190,10 +190,12 @@ pub fn stat_rdev(path: &Path) -> Result<(u32, u32)> {
 
 /// Inspect `/proc/self/mountinfo` and return every active mount whose kernel
 /// `(major, minor)` matches `stat_rdev(path)`.
+#[cfg(test)]
 pub fn mounts_for_bdev(path: &Path) -> Result<Vec<VdevMountEntry>> {
     mounts_for_bdev_from(path, Path::new(PROC_MOUNTINFO_PATH))
 }
 
+#[cfg(test)]
 fn mounts_for_bdev_from(path: &Path, mountinfo_path: &Path) -> Result<Vec<VdevMountEntry>> {
     let (major, minor) = stat_rdev(path)?;
     let contents = std::fs::read_to_string(mountinfo_path)

@@ -144,7 +144,7 @@ impl fmt::Display for ForeignSignature {
 
 /// Format 16 big-endian UUID bytes into canonical lowercase hyphenated form
 /// (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`), as used by XFS, ext2/3/4, and btrfs.
-pub fn format_uuid_be(bytes: &[u8; 16]) -> String {
+pub(crate) fn format_uuid_be(bytes: &[u8; 16]) -> String {
     Guid(*bytes).to_string()
 }
 
@@ -384,7 +384,7 @@ pub(crate) fn probe_sealed_config_or_intent(
 /// Strictly read-only signature probe across fixed small offsets.
 ///
 /// Issues **zero writes** and never mutates the file cursor (uses `pread`).
-pub fn probe_foreign_signatures(
+pub(crate) fn probe_foreign_signatures(
     file: &File,
     dev_len: u64,
     logical_bs: u64,
@@ -485,7 +485,7 @@ pub fn probe_foreign_signatures(
 
 /// Resolved identity and optional parent block device for one input path.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CanonicalDeviceInfo {
+pub(crate) struct CanonicalDeviceInfo {
     pub path: PathBuf,
     pub id: DeviceKey,
     /// For a partition block device, its parent whole-disk `(major, minor)`.
@@ -495,7 +495,7 @@ pub struct CanonicalDeviceInfo {
 /// Pure conflict checker behind [`dedup_canonical_devices`]: rejects any
 /// duplicate canonical device identity OR parent whole-disk paired with one of
 /// its child partitions.
-pub fn check_canonical_device_conflicts(devices: &[CanonicalDeviceInfo]) -> Result<()> {
+pub(crate) fn check_canonical_device_conflicts(devices: &[CanonicalDeviceInfo]) -> Result<()> {
     let mut seen: BTreeMap<DeviceKey, &Path> = BTreeMap::new();
     for dev in devices {
         if let Some(prev) = seen.insert(dev.id, dev.path.as_path()) {
@@ -630,7 +630,7 @@ pub fn check_mounts_and_holders_for_backing<M: AccessKind>(
 /// enforcement ([`evaluate_policy`]) and anti-TOCTOU plan derivation
 /// ([`crate::disk::planner`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SignatureSummary {
+pub(crate) struct SignatureSummary {
     pub is_blank: bool,
     pub has_ferraid: bool,
     pub has_lvm2: bool,
@@ -644,19 +644,19 @@ impl SignatureSummary {
     /// True when the disk contains signatures incompatible with
     /// `--keep-existing-data` adoption (Ferraid metadata, LVM2 PV, mdadm
     /// superblock, or legacy non-protective MBR).
-    pub fn blocks_adopt(&self) -> bool {
+    pub(crate) fn blocks_adopt(&self) -> bool {
         self.has_ferraid || self.has_lvm2 || self.has_mdadm || self.has_legacy_mbr
     }
 
     /// True when the disk carries non-blank adoptable existing data
     /// (a direct filesystem or clean GPT without Ferraid/LVM2/mdadm/legacy MBR).
-    pub fn is_adoptable_existing(&self) -> bool {
+    pub(crate) fn is_adoptable_existing(&self) -> bool {
         !self.is_blank && !self.blocks_adopt() && (self.fs_sig.is_some() || self.has_gpt)
     }
 }
 
 /// Classify a slice of probed [`ForeignSignature`]s into a [`SignatureSummary`].
-pub fn classify_signatures(signatures: &[ForeignSignature]) -> SignatureSummary {
+pub(crate) fn classify_signatures(signatures: &[ForeignSignature]) -> SignatureSummary {
     let mut summary = SignatureSummary {
         is_blank: signatures.is_empty(),
         has_ferraid: false,
@@ -751,7 +751,7 @@ impl<M: AccessKind> VerifiedTarget<M> {
     /// (`self_replace`) or resumed (`rebuild.state`), bypassing foreign-signature
     /// refusal while STILL enforcing unconditional mount and sysfs-holder checks
     /// on the opened `backing.dev_num()`.
-    pub fn for_existing_member(path: PathBuf, backing: ExclusiveBacking<M>) -> Result<Self> {
+    pub(crate) fn for_existing_member(path: PathBuf, backing: ExclusiveBacking<M>) -> Result<Self> {
         check_mounts_and_holders_for_backing(&path, &backing)?;
         let report = PreflightReport {
             path: path.clone(),
@@ -785,6 +785,7 @@ impl<M: AccessKind> VerifiedTarget<M> {
         self.backing
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn into_parts(self) -> (ExclusiveBacking<M>, PreflightReport) {
         (self.backing, self.report)
     }
@@ -919,7 +920,7 @@ fn evaluate_policy(
 /// 1. Unconditional mount & sysfs holder guard via `backing.dev_num()`
 /// 2. Strictly read-only signature & filesystem probe on `backing.as_file()`
 /// 3. Role × signature enforcement matrix via [`classify_signatures`]
-pub fn preflight_locked_backing<M: AccessKind>(
+pub(crate) fn preflight_locked_backing<M: AccessKind>(
     path: &Path,
     backing: ExclusiveBacking<M>,
     role: TargetRole,

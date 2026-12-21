@@ -17,7 +17,7 @@ use ferraid_proto::telemetry::DiskOsSnapshot;
 
 use crate::control::errors;
 use crate::control::ipc::{self, HandlerAction, IpcHandler, RpcClientError, SocketRole};
-use crate::control::systemd::{sd_notify, sd_notify_ready, sd_notify_status};
+use crate::control::systemd::{sd_notify_ready, sd_notify_status, sd_notify_stopping};
 use ferraid_datapath::coordinator::{
     self, BootWaitEvent, CoordHandle, CoordRpcError, ExecuteOutcome, PeekHandle, StartOptions,
 };
@@ -357,7 +357,7 @@ where
 {
     on_progress(RecoveryProgressTick::Finished);
     println!("stopping during recovery...");
-    let _ = sd_notify("STOPPING=1");
+    let _ = sd_notify_stopping("stopping");
     stopping.store(true, Ordering::Release);
     let peek = boot.peek.clone();
     peek.emit_event(
@@ -749,7 +749,7 @@ impl PoolService {
         wait_for_stop_signal(&stop_requested, wake_fd);
 
         println!("stopping... (draining in-flight IO; press Ctrl-C again to force-quit)");
-        let _ = sd_notify("STOPPING=1");
+        let _ = sd_notify_stopping("draining");
         stopping.store(true, Ordering::Release);
         if let Some(w) = lifecycle.watchdog.take() {
             w.stop();
@@ -1006,7 +1006,7 @@ where
 /// Pure read-only lookup (zero block-device IO): inspect
 /// `<run_dir>/pools/*/ublk.json` and `meta.json` to map `ublkbN` (or
 /// `/dev/ublkbN`) to `(pool_name, member_name)`.
-pub fn udev_link_lookup(devname: &str, run_dir: &Path) -> Result<Option<(String, String)>> {
+pub(crate) fn udev_link_lookup(devname: &str, run_dir: &Path) -> Result<Option<(String, String)>> {
     let base = devname.strip_prefix("/dev/").unwrap_or(devname).trim();
     let Some(num_str) = base.strip_prefix("ublkb") else {
         return Ok(None);

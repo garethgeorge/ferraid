@@ -21,21 +21,25 @@ static MON_GID_CACHE: OnceLock<Option<u32>> = OnceLock::new();
 
 /// Ensure `path` exists (creating missing ancestors) and has POSIX permission
 /// bits `mode` (best-effort `fsync` when newly created).
-pub fn ensure_dir_mode(path: &Path, mode: u32) -> Result<()> {
+pub(crate) fn ensure_dir_mode(path: &Path, mode: u32) -> Result<()> {
     ensure_dir_mode_with_group(path, mode, None)
 }
 
 /// Like [`ensure_dir_mode`], additionally attempting best-effort `chgrp` to
 /// `group_gid` when `Some`. Failures to `chgrp` (e.g. in unprivileged tests)
 /// are ignored with a debug log.
-pub fn ensure_dir_mode_with_group(path: &Path, mode: u32, group_gid: Option<u32>) -> Result<()> {
+pub(crate) fn ensure_dir_mode_with_group(
+    path: &Path,
+    mode: u32,
+    group_gid: Option<u32>,
+) -> Result<()> {
     ensure_dir_mode_with_group_fallback(path, mode, mode, group_gid)
 }
 
 /// Like [`ensure_dir_mode_with_group`], applying `group_mode` when `chgrp` to
 /// `group_gid` succeeds and `fallback_mode` otherwise (e.g. `0o750` when the
 /// monitoring group is applied vs `0o700` when absent or unprivileged).
-pub fn ensure_dir_mode_with_group_fallback(
+pub(crate) fn ensure_dir_mode_with_group_fallback(
     path: &Path,
     group_mode: u32,
     fallback_mode: u32,
@@ -79,7 +83,7 @@ pub fn ensure_dir_mode_with_group_fallback(
 
 /// Required regular-file length policy for [`ensure_sized_regular_file`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RegularFileSize {
+pub(crate) enum RegularFileSize {
     /// Set file length to the exact byte count (e.g. 8 KiB `config.img`).
     Exact(u64),
     /// Grow file to at least `min_len` bytes without truncating larger files
@@ -95,7 +99,7 @@ pub enum RegularFileSize {
 /// Opens newly created files with `O_CREAT | O_EXCL | O_CLOEXEC` (mode `0600`)
 /// and existing files with `O_CLOEXEC` (plus `O_NOFOLLOW` when `nofollow` is
 /// `true`).
-pub fn ensure_sized_regular_file(
+pub(crate) fn ensure_sized_regular_file(
     path: &Path,
     size: RegularFileSize,
     file_mode: u32,
@@ -171,7 +175,7 @@ pub fn ensure_sized_regular_file(
 
 /// Open directory `dir` and call `fsync(2)` (`sync_all`) on it so directory
 /// entry updates (creates, renames, unlinks) are durable.
-pub fn fsync_dir(dir: &Path) -> Result<()> {
+pub(crate) fn fsync_dir(dir: &Path) -> Result<()> {
     let f = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
@@ -186,13 +190,13 @@ pub fn fsync_dir(dir: &Path) -> Result<()> {
 ///
 /// The parent directory of `path` must already exist. On any write/permission/
 /// rename error, the temporary file is removed best-effort before returning.
-pub fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     atomic_write_with_group(path, bytes, mode, None)
 }
 
 /// Like [`atomic_write`], attempting best-effort `chgrp` to `group_gid` on the
 /// temporary file before setting final `mode` and renaming into place.
-pub fn atomic_write_with_group(
+pub(crate) fn atomic_write_with_group(
     path: &Path,
     bytes: &[u8],
     mode: u32,
@@ -254,7 +258,7 @@ pub fn atomic_write_with_group(
 
 /// Remove `path` if it exists and `fsync` its parent directory.
 /// Returns `Ok(true)` if the file was removed, or `Ok(false)` on `NotFound`.
-pub fn remove_file_synced(path: &Path) -> Result<bool> {
+pub(crate) fn remove_file_synced(path: &Path) -> Result<bool> {
     match fs::remove_file(path) {
         Ok(()) => {
             if let Some(parent) = path.parent()
@@ -270,7 +274,7 @@ pub fn remove_file_synced(path: &Path) -> Result<bool> {
 }
 
 /// Read and deserialize a JSON file, returning `Ok(None)` on `NotFound`.
-pub fn read_json_opt<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+pub(crate) fn read_json_opt<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     let data = match fs::read(path) {
         Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -283,7 +287,7 @@ pub fn read_json_opt<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
 
 /// Pretty-print `value` as JSON (trailing newline) and atomically write it to
 /// `path` with permission bits `mode`.
-pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T, mode: u32) -> Result<()> {
+pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T, mode: u32) -> Result<()> {
     let mut bytes = serde_json::to_vec_pretty(value)
         .with_context(|| format!("serialize JSON for {}", path.display()))?;
     bytes.push(b'\n');
@@ -292,7 +296,7 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T, mode: u32) -> Res
 
 /// Parse `/etc/group`-formatted `contents` and return the numeric GID for exact
 /// group `name`.
-pub fn lookup_group_gid_in(contents: &str, name: &str) -> Option<u32> {
+pub(crate) fn lookup_group_gid_in(contents: &str, name: &str) -> Option<u32> {
     if name.is_empty() || name.contains(':') || name.contains('\n') || name.contains('\r') {
         return None;
     }

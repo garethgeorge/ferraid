@@ -6,7 +6,7 @@ license.workspace = true
 
 [dependencies]
 arbitrary = { workspace = true }
-ferraid-core = { workspace = true }
+ferraid-core = { workspace = true, features = ["test-utils"] }
 ferraid-proto = { workspace = true }
 rand = { workspace = true }
 rand_chacha = { workspace = true }

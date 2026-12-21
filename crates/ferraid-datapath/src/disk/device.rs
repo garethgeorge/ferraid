@@ -22,7 +22,7 @@ use crate::disk::gpt::{GptTable, try_read_gpt_any_lbs};
 use crate::io::backing_geometry;
 
 /// Default udev `/dev/disk/by-partuuid` symlink directory.
-pub const DEFAULT_PARTUUID_DIR: &str = "/dev/disk/by-partuuid";
+pub(crate) const DEFAULT_PARTUUID_DIR: &str = "/dev/disk/by-partuuid";
 
 /// Runtime access mode selector for [`open_exclusive_backing_any`] and
 /// [`AnyExclusiveBacking`].
@@ -128,7 +128,7 @@ pub enum BackingOpenError {
 impl BackingOpenError {
     /// True if opening failed due to `flock(LOCK_EX | LOCK_NB)` or kernel
     /// `O_EXCL EBUSY` exclusive-holder contention.
-    pub fn is_lock_contention(&self) -> bool {
+    pub(crate) fn is_lock_contention(&self) -> bool {
         matches!(
             self,
             Self::FlockContention { .. } | Self::KernelExclusiveBusy { .. }
@@ -136,7 +136,7 @@ impl BackingOpenError {
     }
 
     /// True if opening a block device failed with kernel `O_EXCL EBUSY`.
-    pub fn is_kernel_ebusy(&self) -> bool {
+    pub(crate) fn is_kernel_ebusy(&self) -> bool {
         matches!(self, Self::KernelExclusiveBusy { .. })
     }
 }
@@ -236,7 +236,9 @@ macro_rules! delegate_backing_accessors {
             self.$ref_fn().identity.logical_bs
         }
 
-        pub fn physical_bs(&self) -> u32 {
+        #[cfg(test)]
+        #[allow(dead_code)]
+        pub(crate) fn physical_bs(&self) -> u32 {
             self.$ref_fn().identity.physical_bs
         }
 
@@ -246,10 +248,6 @@ macro_rules! delegate_backing_accessors {
 
         pub fn dev_num(&self) -> (u32, u32) {
             self.$ref_fn().identity.dev_num
-        }
-
-        pub fn into_file(self) -> File {
-            self.$into_fn().into_file()
         }
 
         pub fn into_file_dev(self) -> Result<FileDev> {
@@ -293,8 +291,13 @@ impl<M: AccessKind> ExclusiveBacking<M> {
         M::MODE
     }
 
-    pub fn into_any(self) -> AnyExclusiveBacking {
+    pub(crate) fn into_any(self) -> AnyExclusiveBacking {
         M::wrap_any(self)
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn into_file(self) -> File {
+        self.into_inner().into_file()
     }
 }
 
@@ -343,6 +346,10 @@ impl AnyExclusiveBacking {
             Self::Ro(_) => None,
         }
     }
+
+    pub(crate) fn into_file(self) -> File {
+        self.into_inner().into_file()
+    }
 }
 
 /// Opaque strictly lockless read-only inspection handle. Constructible ONLY
@@ -369,7 +376,12 @@ impl InspectBacking {
 
 /// Read `dst.len()` bytes starting at arbitrary byte `offset` using an
 /// `O_DIRECT`-safe `AlignedBuf` aligned to `align.max(512)`.
-pub fn read_aligned_at(file: &File, align: u64, offset: u64, dst: &mut [u8]) -> io::Result<()> {
+pub(crate) fn read_aligned_at(
+    file: &File,
+    align: u64,
+    offset: u64,
+    dst: &mut [u8],
+) -> io::Result<()> {
     if dst.is_empty() {
         return Ok(());
     }
@@ -496,7 +508,10 @@ pub fn open_exclusive_backing<M: AccessKind>(path: &Path) -> Result<ExclusiveBac
 
 /// Open `path` exclusively with runtime-selected `access`, returning
 /// [`AnyExclusiveBacking`].
-pub fn open_exclusive_backing_any(path: &Path, access: AccessMode) -> Result<AnyExclusiveBacking> {
+pub(crate) fn open_exclusive_backing_any(
+    path: &Path,
+    access: AccessMode,
+) -> Result<AnyExclusiveBacking> {
     match access {
         AccessMode::ReadOnly => {
             open_exclusive_backing::<ReadOnly>(path).map(AnyExclusiveBacking::Ro)
@@ -548,7 +563,7 @@ impl fmt::Display for DeviceKey {
 }
 
 /// Extract `(major, minor)` from a raw `st_rdev` value.
-pub fn rdev_major_minor(rdev: u64) -> (u32, u32) {
+pub(crate) fn rdev_major_minor(rdev: u64) -> (u32, u32) {
     let raw = rdev as libc::dev_t;
     (libc::major(raw), libc::minor(raw))
 }
@@ -573,7 +588,7 @@ pub fn device_key_for(md: &fs::Metadata) -> Option<(DeviceKey, (u32, u32), bool)
 }
 
 /// Parse a Linux sysfs/mountinfo `major:minor` device number string (e.g. `"8:0"`).
-pub fn parse_sysfs_dev_num(s: &str) -> Option<(u32, u32)> {
+pub(crate) fn parse_sysfs_dev_num(s: &str) -> Option<(u32, u32)> {
     let (maj_s, min_s) = s.trim().split_once(':')?;
     let maj_s = maj_s.trim();
     let min_s = min_s.trim();
@@ -588,7 +603,7 @@ pub fn parse_sysfs_dev_num(s: &str) -> Option<(u32, u32)> {
 }
 
 /// Read `DEVNAME=<name>` from `<sys_dir>/uevent`.
-pub fn read_sysfs_devname(dir: &Path) -> Option<String> {
+pub(crate) fn read_sysfs_devname(dir: &Path) -> Option<String> {
     let uevent = fs::read_to_string(dir.join("uevent")).ok()?;
     uevent
         .lines()
@@ -596,16 +611,6 @@ pub fn read_sysfs_devname(dir: &Path) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-}
-
-/// Resolve the kernel device name for a sysfs block directory (`uevent` `DEVNAME=`
-/// with canonicalized directory basename fallback).
-pub fn sysfs_parent_name(sys_dir: &Path) -> Option<String> {
-    read_sysfs_devname(sys_dir).or_else(|| {
-        fs::canonicalize(sys_dir)
-            .ok()
-            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-    })
 }
 
 /// True if `path` is a Linux kernel block partition node (has
@@ -623,7 +628,11 @@ pub fn is_block_partition(path: &Path) -> bool {
 
 /// If `<sysfs_root>/dev/block/<maj>:<min>` is a partition node, return its parent
 /// whole-disk `(major, minor)`.
-pub fn resolve_parent_dev_num_in(sysfs_root: &Path, maj: u32, min: u32) -> Option<(u32, u32)> {
+pub(crate) fn resolve_parent_dev_num_in(
+    sysfs_root: &Path,
+    maj: u32,
+    min: u32,
+) -> Option<(u32, u32)> {
     let sys_node = sysfs_root.join("dev/block").join(format!("{maj}:{min}"));
     if !sys_node.join("partition").exists() {
         return None;
@@ -637,13 +646,13 @@ pub fn resolve_parent_dev_num_in(sysfs_root: &Path, maj: u32, min: u32) -> Optio
 
 /// If `/sys/dev/block/<maj>:<min>` is a partition node, return its parent
 /// whole-disk `(major, minor)`.
-pub fn resolve_parent_dev_num(maj: u32, min: u32) -> Option<(u32, u32)> {
+pub(crate) fn resolve_parent_dev_num(maj: u32, min: u32) -> Option<(u32, u32)> {
     resolve_parent_dev_num_in(Path::new("/sys"), maj, min)
 }
 
 /// Collect the target `(major, minor)`, its parent whole disk (if target is a
 /// partition), and all of its child partitions (if target is a whole disk).
-pub fn collect_related_block_devs_in(
+pub(crate) fn collect_related_block_devs_in(
     sysfs_root: &Path,
     major: u32,
     minor: u32,
@@ -675,7 +684,7 @@ pub fn collect_related_block_devs_in(
 }
 
 /// Read sorted sysfs consumer names under `<sysfs_root>/dev/block/<maj>:<min>/holders/`.
-pub fn read_sysfs_holders_in(sysfs_root: &Path, major: u32, minor: u32) -> Vec<String> {
+pub(crate) fn read_sysfs_holders_in(sysfs_root: &Path, major: u32, minor: u32) -> Vec<String> {
     let holders_dir = sysfs_root
         .join("dev/block")
         .join(format!("{major}:{minor}"))
@@ -694,7 +703,7 @@ pub fn read_sysfs_holders_in(sysfs_root: &Path, major: u32, minor: u32) -> Vec<S
 /// Enumerate non-virtual, non-zero-sized whole block devices under `sys_block`,
 /// returning sorted `/dev/...` paths under `dev_root` deduplicated by
 /// [`DeviceKey`] (or canonical path when `stat` cannot classify a node).
-pub fn scan_whole_block_devices_in(sys_block: &Path, dev_root: &Path) -> Vec<PathBuf> {
+pub(crate) fn scan_whole_block_devices_in(sys_block: &Path, dev_root: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(sys_block) else {
         return Vec::new();
     };
@@ -753,7 +762,7 @@ pub fn scan_whole_block_devices_in(sys_block: &Path, dev_root: &Path) -> Vec<Pat
 
 /// Enumerate non-virtual, non-zero-sized whole block devices on the host
 /// (`/sys/block` -> `/dev/...`).
-pub fn scan_whole_block_devices() -> Vec<PathBuf> {
+pub(crate) fn scan_whole_block_devices() -> Vec<PathBuf> {
     scan_whole_block_devices_in(Path::new("/sys/block"), Path::new("/dev"))
 }
 
@@ -801,7 +810,7 @@ pub(crate) fn verify_kernel_partition_in_gpt(
 
 /// Look up and verify the GPT identity of a kernel block partition node under
 /// custom `sysfs_root` / `dev_root` trees.
-pub fn lookup_kernel_partition_table_in(
+pub(crate) fn lookup_kernel_partition_table_in(
     sysfs_root: &Path,
     dev_root: &Path,
     maj: u32,
@@ -841,7 +850,7 @@ pub fn lookup_kernel_partition_table_in(
 /// Best-effort lookup of verified GPT identity for a Linux kernel block
 /// partition node by reading its parent whole disk's GPT and cross-checking
 /// `/sys/dev/block/<maj>:<min>/{start,size}` (in 512-byte sectors).
-pub fn lookup_kernel_partition_table(
+pub(crate) fn lookup_kernel_partition_table(
     maj: u32,
     min: u32,
     parent: (u32, u32),
@@ -851,7 +860,7 @@ pub fn lookup_kernel_partition_table(
 
 /// Fill `buf` with cryptographic random bytes from Linux `getrandom(2)`,
 /// retrying on `EINTR` and looping on short reads (no `/dev/urandom` open).
-pub fn fill_random_bytes(buf: &mut [u8]) -> Result<()> {
+pub(crate) fn fill_random_bytes(buf: &mut [u8]) -> Result<()> {
     let mut offset = 0usize;
     while offset < buf.len() {
         let rem = &mut buf[offset..];
@@ -882,7 +891,9 @@ pub fn lookup_kernel_partition_for_dev(dev_num: (u32, u32)) -> Option<KernelPart
 
 /// Convenience wrapper around [`lookup_kernel_partition_table`] starting from a
 /// device path.
-pub fn lookup_kernel_partition_table_by_path(path: &Path) -> Option<KernelPartitionIdentity> {
+pub(crate) fn lookup_kernel_partition_table_by_path(
+    path: &Path,
+) -> Option<KernelPartitionIdentity> {
     let md = fs::metadata(path).ok()?;
     if !md.file_type().is_block_device() {
         return None;
@@ -892,7 +903,7 @@ pub fn lookup_kernel_partition_table_by_path(path: &Path) -> Option<KernelPartit
 
 /// Acquire a non-blocking exclusive `flock(LOCK_EX | LOCK_NB)` on an already
 /// opened `File` (udev-tolerant retry).
-pub fn flock_exclusive_fd(file: &File, path: &Path) -> Result<()> {
+pub(crate) fn flock_exclusive_fd(file: &File, path: &Path) -> Result<()> {
     if let Err(err) =
         ferraid_core::file_dev::flock_exclusive_nonblocking_udev_tolerant(file.as_raw_fd())
     {
@@ -912,196 +923,10 @@ pub fn flock_exclusive_fd(file: &File, path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(any(test, feature = "test-utils"))]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SkipState {
-    None,
-    /// Saw `#[cfg(test)]`, skipping stacked attrs/comments/header until
-    /// either `;` (statement item) or `{` (braced block).
-    AwaitItemBody,
-    /// Inside a `#[cfg(test)]` braced item (`depth > 0`).
-    InBraces(usize),
-}
-
-/// Extract non-`#[cfg(test)]` production `(1_based_lineno, line)` slices from a
-/// Rust source file. Strips ONLY the single item or braced block annotated by
-/// each `#[cfg(test)]` attribute (never truncating subsequent production code
-/// in the file).
-#[cfg(any(test, feature = "test-utils"))]
-pub fn extract_production_lines(src: &str) -> Vec<(usize, &str)> {
-    let mut out = Vec::new();
-    let mut state = SkipState::None;
-    let mut in_block_comment = 0usize;
-
-    for (idx, line) in src.lines().enumerate() {
-        let trimmed = line.trim();
-        if state == SkipState::None {
-            if in_block_comment == 0 && trimmed.starts_with("#[cfg(test)]") {
-                state = SkipState::AwaitItemBody;
-                // Handle inline single-line `#[cfg(test)] use foo;` or `#[cfg(test)] fn x() {}`.
-                let rest = trimmed["#[cfg(test)]".len()..].trim();
-                if !rest.is_empty() {
-                    advance_skip_state(rest, &mut state, &mut in_block_comment);
-                }
-                continue;
-            }
-            // Track block comments even in production code so `/* #[cfg(test)] */`
-            // cannot trigger a false skip.
-            update_block_comment_depth(line, &mut in_block_comment);
-            out.push((idx + 1, line));
-        } else {
-            advance_skip_state(line, &mut state, &mut in_block_comment);
-        }
-    }
-    out
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-fn update_block_comment_depth(line: &str, block_depth: &mut usize) {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    let mut in_str = false;
-    while i < bytes.len() {
-        if *block_depth > 0 {
-            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                *block_depth += 1;
-                i += 2;
-            } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                *block_depth -= 1;
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if in_str {
-            if bytes[i] == b'\\' {
-                i += 2;
-            } else if bytes[i] == b'"' {
-                in_str = false;
-                i += 1;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            break;
-        }
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            *block_depth += 1;
-            i += 2;
-            continue;
-        }
-        if bytes[i] == b'"' {
-            in_str = true;
-        }
-        i += 1;
-    }
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-fn advance_skip_state(line: &str, state: &mut SkipState, block_depth: &mut usize) {
-    let trimmed = line.trim();
-    if *state == SkipState::AwaitItemBody
-        && *block_depth == 0
-        && (trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("#["))
-    {
-        return;
-    }
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    let mut in_str = false;
-    let mut in_char = false;
-    while i < bytes.len() {
-        if *block_depth > 0 {
-            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                *block_depth += 1;
-                i += 2;
-            } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                *block_depth -= 1;
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if in_str {
-            if bytes[i] == b'\\' {
-                i += 2;
-            } else if bytes[i] == b'"' {
-                in_str = false;
-                i += 1;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if in_char {
-            if bytes[i] == b'\\' {
-                i += 2;
-            } else if bytes[i] == b'\'' {
-                in_char = false;
-                i += 1;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            break;
-        }
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            *block_depth += 1;
-            i += 2;
-            continue;
-        }
-        if bytes[i] == b'"' {
-            in_str = true;
-            i += 1;
-            continue;
-        }
-        // Distinguish char literals (`'a'`, `'\''`) from lifetimes (`'a`, `'static`).
-        if bytes[i] == b'\'' {
-            if i + 2 < bytes.len() && bytes[i + 1] != b'\\' && bytes[i + 2] == b'\'' {
-                i += 3;
-                continue;
-            }
-            if i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
-                in_char = true;
-                i += 1;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        match (*state, bytes[i]) {
-            (SkipState::AwaitItemBody, b';') => {
-                *state = SkipState::None;
-                return;
-            }
-            (SkipState::AwaitItemBody, b'{') => {
-                *state = SkipState::InBraces(1);
-            }
-            (SkipState::InBraces(d), b'{') => {
-                *state = SkipState::InBraces(d + 1);
-            }
-            (SkipState::InBraces(1), b'}') => {
-                *state = SkipState::None;
-                return;
-            }
-            (SkipState::InBraces(d), b'}') if d > 1 => {
-                *state = SkipState::InBraces(d - 1);
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::extract_production_lines;
     use ferraid_core::blockdev::BlockDev;
 
     #[test]

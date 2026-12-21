@@ -69,6 +69,7 @@ impl<D: BlockDev> ArrayCore<D> {
     /// is what makes a crash mid-/post-rebuild safe: every region of the new
     /// disk is recovery-suspect until the standard settle/dwell clearing
     /// certifies it. `new_intent` must be `None` for a data member.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn replace_disk(
         &self,
         disk: DiskRef,

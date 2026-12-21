@@ -65,7 +65,7 @@ impl RangeLockTable {
 
     /// Number of currently locked ranges (test/introspection).
     #[cfg(test)]
-    pub fn locked_ranges(&self) -> usize {
+    pub(crate) fn locked_ranges(&self) -> usize {
         self.inner.with_state(|s| s.locked.len())
     }
 }

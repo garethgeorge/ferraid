@@ -51,7 +51,7 @@ pub const CONFIG_MIN_BYTES: u64 = 2 * PAGE_SIZE as u64;
 ///
 /// Valid pool names are `1..=MAX_ARRAY_NAME_LEN` (`63`) ASCII bytes, so bytes
 /// `[array_name_len..64)` (including byte `63`) are always zero.
-pub const ARRAY_NAME_WIRE_BYTES: usize = 64;
+pub(crate) const ARRAY_NAME_WIRE_BYTES: usize = 64;
 
 const MEMBER_FLAG_IS_PARITY: u32 = 1 << 0;
 const MEMBER_FLAG_IS_FAILED: u32 = 1 << 1;
@@ -216,7 +216,7 @@ impl DecodedConfigPage {
     /// True iff `self` and `other` carry the same [`ArrayMeta`] content
     /// (`array_guid` from the page header plus the 128-bit `payload_hash` over
     /// the canonical [`ConfigPayload`]).
-    pub fn same_content(&self, other: &Self) -> bool {
+    pub(crate) fn same_content(&self, other: &Self) -> bool {
         (self.meta.array_guid, self.payload_hash) == (other.meta.array_guid, other.payload_hash)
     }
 }
@@ -397,7 +397,7 @@ impl ConfigPage {
     /// Construct a [`ConfigPage`] directly from a pre-built [`ConfigPayload`]
     /// and its pre-computed `payload_hash` (avoids recomputing payload encoding
     /// across multiple replicas in `ConfigMirror`).
-    pub fn from_payload(
+    pub(crate) fn from_payload(
         array_guid: PoolGuid,
         seqno: u64,
         epoch: u64,

@@ -13,7 +13,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail, ensure};
 
 /// Environment variable set by `systemd` for `Type=notify` services.
-pub const NOTIFY_SOCKET_ENV: &str = "NOTIFY_SOCKET";
+pub(crate) const NOTIFY_SOCKET_ENV: &str = "NOTIFY_SOCKET";
 
 /// Linux `sockaddr_un.sun_path` capacity in bytes.
 const MAX_SUN_PATH: usize = 108;
@@ -49,7 +49,7 @@ fn stopping_payload(status: &str) -> String {
 /// `/...` path or Linux abstract `@...` socket).
 ///
 /// Returns `Ok(false)` silently when `socket_addr` is `None` or empty.
-pub fn sd_notify_to(socket_addr: Option<&OsStr>, state: &str) -> Result<bool> {
+pub(crate) fn sd_notify_to(socket_addr: Option<&OsStr>, state: &str) -> Result<bool> {
     let Some(raw_addr) = socket_addr else {
         return Ok(false);
     };
@@ -111,28 +111,28 @@ pub fn sd_notify_to(socket_addr: Option<&OsStr>, state: &str) -> Result<bool> {
 
 /// Send an arbitrary `sd_notify(3)` state payload using `$NOTIFY_SOCKET`.
 /// Returns `Ok(false)` silently when `$NOTIFY_SOCKET` is unset.
-pub fn sd_notify(state: &str) -> Result<bool> {
+pub(crate) fn sd_notify(state: &str) -> Result<bool> {
     let sock = std::env::var_os(NOTIFY_SOCKET_ENV);
     sd_notify_to(sock.as_deref(), state)
 }
 
 /// Notify systemd with `STATUS=<status>`.
-pub fn sd_notify_status(status: &str) -> Result<bool> {
+pub(crate) fn sd_notify_status(status: &str) -> Result<bool> {
     sd_notify(&status_payload(status))
 }
 
 /// Notify systemd with `READY=1` (and `STATUS=<status>` if non-empty).
-pub fn sd_notify_ready(status: &str) -> Result<bool> {
+pub(crate) fn sd_notify_ready(status: &str) -> Result<bool> {
     sd_notify(&ready_payload(status))
 }
 
 /// Notify systemd with `WATCHDOG=1`.
-pub fn sd_notify_watchdog() -> Result<bool> {
+pub(crate) fn sd_notify_watchdog() -> Result<bool> {
     sd_notify("WATCHDOG=1")
 }
 
 /// Notify systemd with `STOPPING=1` (and `STATUS=<status>` if non-empty).
-pub fn sd_notify_stopping(status: &str) -> Result<bool> {
+pub(crate) fn sd_notify_stopping(status: &str) -> Result<bool> {
     sd_notify(&stopping_payload(status))
 }
 

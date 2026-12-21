@@ -347,7 +347,7 @@ pub struct UblkRecoveryContext {
 
 /// Expected per-vdev identity checked against a persisted [`UblkRecoveryTable`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExpectedVdev {
+pub(crate) struct ExpectedVdev {
     pub member_guid: String,
     pub label: String,
     pub size_bytes: u64,
@@ -355,7 +355,7 @@ pub struct ExpectedVdev {
 
 /// Result of pure structural validation of a [`UblkRecoveryTable`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RecoveryTableCheck {
+pub(crate) enum RecoveryTableCheck {
     Valid(Vec<i32>),
     Invalid(String),
 }
@@ -403,7 +403,7 @@ fn remove_ublk_table_locked(path: &Path) -> Result<()> {
 /// Pure validation of a persisted [`UblkRecoveryTable`] against the assembled
 /// pool's GUID and expected data vdevs (schema version, pool GUID, exact count,
 /// per-slot member GUID + byte length, non-negative distinct `dev_id`s).
-pub fn validate_recovery_table(
+pub(crate) fn validate_recovery_table(
     table: &UblkRecoveryTable,
     expected_pool_guid: &str,
     expected_vdevs: &[ExpectedVdev],
@@ -630,6 +630,7 @@ fn teardown_attached_vdevs(vdevs: &[VdevInfo], dev_threads: &mut Vec<JoinHandle<
 /// is concurrently starting or recovering this pool (`P0-6`).
 ///
 /// Returns the number of devices successfully deleted.
+#[cfg(any(test, feature = "test-utils"))]
 pub fn force_delete_quiesced_vdevs(
     table: &UblkRecoveryTable,
     _lock: &crate::disk::pool_lock::PoolLockGuard,
@@ -719,7 +720,7 @@ pub struct ArrayHandle {
 
 /// Poll a background job of `op_kind` until it leaves `ArrayStatus::ops` and
 /// return its [`CompletedJob`] outcome (bailing on a recorded job error).
-pub fn poll_job_to_completion(
+pub(crate) fn poll_job_to_completion(
     op_kind: OpKind,
     interval: std::time::Duration,
     mut poll_status: impl FnMut() -> Result<(Option<OpProgress>, Option<CompletedJob>)>,
@@ -796,6 +797,7 @@ impl ArrayHandle {
     }
 
     /// Wait for the in-flight rebuild to complete.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn wait_rebuild(&self) -> Result<CompletedJob> {
         poll_job_to_completion(
             OpKind::Rebuild,
@@ -812,7 +814,7 @@ impl ArrayHandle {
     }
 
     /// Start a background scrub.
-    pub fn scrub_start(&self) -> Result<()> {
+    pub(crate) fn scrub_start(&self) -> Result<()> {
         self.coord.scrub()
     }
 
@@ -919,6 +921,7 @@ impl Drop for ArrayHandle {
 }
 
 /// Assemble and start the array with full [`coordinator::StartOptions`].
+#[cfg(any(test, feature = "test-utils"))]
 pub fn start_array_with_options(
     devices: &[PathBuf],
     opts: coordinator::StartOptions,
@@ -938,7 +941,8 @@ pub fn start_array_with_options(
 /// Create the ublk vdevs for an already-booted coordinator whose recovery
 /// has completed (`boot.waiter` yielded `outcome`), without `ublk.json`
 /// recovery persistence.
-pub fn attach_vdevs(
+#[cfg(any(test, feature = "test-utils"))]
+pub(crate) fn attach_vdevs(
     boot: coordinator::CoordinatorBoot,
     outcome: coordinator::RecoveryOutcome,
 ) -> Result<ArrayHandle> {

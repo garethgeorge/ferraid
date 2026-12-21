@@ -239,7 +239,7 @@ fn pair_byte_range(pair: u64, region_count: u64) -> (usize, usize) {
 /// after verifying magic, version, role, zeroed reserved fields, non-zero
 /// `array_guid`/`parity_part_uuid`, valid geometry, and backing `dev_len`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParsedIntentHeader {
+pub(crate) struct ParsedIntentHeader {
     pub params: IntentParams,
     pub epoch: u64,
     pub clean_shutdown: bool,
@@ -295,7 +295,7 @@ impl EpochSealedRecord for ParsedIntentHeader {
 /// after verifying magic, version, role, zeroed `reserved`, non-zero matching
 /// `array_guid`, and positive `epoch`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParsedIntentBitmap {
+pub(crate) struct ParsedIntentBitmap {
     pub epoch: u64,
     pub bits: [u8; 4040],
 }
@@ -776,7 +776,7 @@ impl<D: BlockDev> IntentLog<D> {
     /// Wrap or transform the underlying block device while preserving all
     /// in-memory bitmap/epoch state. Used by [`crate::disk::ParityDiskManager`]
     /// to attach [`crate::disk::IntentMeteredDev`] without re-opening the log.
-    pub fn map_dev<M2: BlockDev>(self, f: impl FnOnce(D) -> M2) -> IntentLog<M2> {
+    pub(crate) fn map_dev<M2: BlockDev>(self, f: impl FnOnce(D) -> M2) -> IntentLog<M2> {
         IntentLog {
             dev: f(self.dev),
             params: self.params,
@@ -803,7 +803,7 @@ impl<D: BlockDev> IntentLog<D> {
     }
 
     /// True iff at least one region is currently dirty in RAM (O(1), zero allocation).
-    pub fn has_dirty_regions(&self) -> bool {
+    pub(crate) fn has_dirty_regions(&self) -> bool {
         !self.state.borrow().bits.is_empty()
     }
 

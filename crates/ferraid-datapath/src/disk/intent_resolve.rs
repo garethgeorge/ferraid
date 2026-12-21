@@ -31,7 +31,7 @@ use crate::disk::probe::{ProbedDisk, SliceOrigin};
 /// partition, used to classify [`IntentLocation::OnDisk`] vs
 /// [`IntentLocation::External`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ParityDiskAnchor {
+pub(crate) struct ParityDiskAnchor {
     pub key: Option<DeviceKey>,
     pub dev_num: Option<(u32, u32)>,
     pub parent_dev_num: Option<(u32, u32)>,
@@ -41,7 +41,7 @@ impl ParityDiskAnchor {
     /// Classify whether a dedicated intent partition at `(intent_key,
     /// intent_parent_dev_num)` sits on the same physical disk as this parity
     /// member (`OnDisk`) or on a separate device (`External`).
-    pub fn classify_location(
+    pub(crate) fn classify_location(
         &self,
         intent_key: DeviceKey,
         intent_parent_dev_num: Option<(u32, u32)>,
@@ -60,7 +60,7 @@ impl ParityDiskAnchor {
 /// Located dedicated GPT intent partition (`FERRAID_INTENT_TYPE_GUID`) prior to
 /// acquiring an exclusive handle.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedIntentTarget {
+pub(crate) struct ResolvedIntentTarget {
     pub key: DeviceKey,
     pub path: PathBuf,
     pub slice_off: u64,
@@ -76,7 +76,7 @@ pub struct ResolvedIntentTarget {
 /// Result of resolving a dedicated intent partition for an already-held
 /// replacement spare descriptor ([`resolve_on_held_spare_or_partuuid`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SpareIntentResolution {
+pub(crate) enum SpareIntentResolution {
     /// Dedicated intent partition sits directly inside the spare's own GPT.
     SameSpareSlice { off: u64, len: u64 },
     /// Dedicated intent partition resolved via `/dev/disk/by-partuuid/<uuid>`.
@@ -86,7 +86,7 @@ pub enum SpareIntentResolution {
 /// Resolve a dedicated intent partition via `/dev/disk/by-partuuid/<uuid>`,
 /// preserving `if is_block` kernel partition-table GPT type verification and
 /// classifying [`IntentLocation`].
-pub fn resolve_by_partuuid_link(
+pub(crate) fn resolve_by_partuuid_link(
     member_label: &str,
     intent_uuid: IntentPartUuid,
     owner: &ParityDiskAnchor,
@@ -143,7 +143,7 @@ pub fn resolve_by_partuuid_link(
 
 /// Resolve a parity member's dedicated intent partition from already-probed
 /// disks first, falling back to `/dev/disk/by-partuuid/<uuid>`.
-pub fn resolve_from_probed_disks(
+pub(crate) fn resolve_from_probed_disks(
     member_label: &str,
     intent_uuid: IntentPartUuid,
     owner: &ParityDiskAnchor,
@@ -190,7 +190,7 @@ pub fn resolve_from_probed_disks(
 /// Resolve a dedicated intent partition on an already-opened spare descriptor
 /// (`UringDev::try_clone_file()`) without re-opening the spare by path,
 /// falling back to `/dev/disk/by-partuuid/<uuid>`.
-pub fn resolve_on_held_spare_or_partuuid(
+pub(crate) fn resolve_on_held_spare_or_partuuid(
     member_label: &str,
     intent_uuid: IntentPartUuid,
     spare_file: &File,
@@ -285,7 +285,7 @@ pub(crate) fn read_best_intent_header(
 ///
 /// Blank or unformatted intent windows (zero valid sealed headers) return
 /// `Ok(())` so callers may format/initialize them all-dirty.
-pub fn verify_intent_header_owner(
+pub(crate) fn verify_intent_header_owner(
     file: &File,
     logical_bs: u64,
     base: u64,

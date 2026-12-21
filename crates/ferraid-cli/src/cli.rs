@@ -327,20 +327,6 @@ pub enum Command {
         #[command(subcommand)]
         action: InternalCommand,
     },
-
-    /// Test ramdisk operations.
-    #[command(hide = true)]
-    TestRamdisk {
-        #[command(subcommand)]
-        action: TestRamdiskAction,
-    },
-
-    /// Test single-disk pass-through operations.
-    #[command(hide = true)]
-    TestPassthrough {
-        #[command(subcommand)]
-        action: TestPassthroughAction,
-    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -560,28 +546,6 @@ pub enum InternalCommand {
     UdevLink {
         /// Kernel block device name (`ublkb0` or `/dev/ublkb0`).
         devname: String,
-    },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum TestRamdiskAction {
-    /// Create a ramdisk and block until stdin is closed.
-    Create {
-        #[arg(long, default_value_t = 32)]
-        size_mb: u64,
-    },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum TestPassthroughAction {
-    /// Create a pass-through device and block until stdin is closed.
-    Create {
-        #[arg(long)]
-        file: PathBuf,
-        #[arg(long, default_value_t = 64)]
-        size_mb: u64,
-        #[arg(long, default_value_t = false)]
-        buffered: bool,
     },
 }
 
@@ -1050,14 +1014,6 @@ pub fn dispatch(cli: Cli) -> Result<CommandOutcome> {
                 Ok(CommandOutcome::AlreadyEmitted(ExitClass::Ok))
             }
         },
-        Command::TestRamdisk { action } => {
-            crate::cli_test::cmd_test_ramdisk(action)?;
-            Ok(CommandOutcome::AlreadyEmitted(ExitClass::Ok))
-        }
-        Command::TestPassthrough { action } => {
-            crate::cli_test::cmd_test_passthrough(action)?;
-            Ok(CommandOutcome::AlreadyEmitted(ExitClass::Ok))
-        }
     }
 }
 

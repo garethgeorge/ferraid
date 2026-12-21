@@ -99,7 +99,7 @@ impl ReplicaId {
     }
 
     /// Returns the host replica index if this is [`Self::Host`].
-    pub const fn host_index(self) -> Option<usize> {
+    pub(crate) const fn host_index(self) -> Option<usize> {
         match self {
             Self::Disk(_) => None,
             Self::Host(idx) => Some(idx),
@@ -211,6 +211,7 @@ pub async fn read_best<D: BlockDev>(
 }
 
 /// Write a single `ConfigPage` into `slot` (`0` = Page 0, `1` = Page 1) and flush.
+#[cfg(any(test, feature = "test-utils"))]
 pub async fn write_slot<D: BlockDev>(
     dev: &D,
     slot: u8,
@@ -631,12 +632,14 @@ impl<D: BlockDev> ConfigMirror<D, ()> {
 
     /// Append a replica to the mirror set without disturbing existing replicas'
     /// cached `AbPair` states. Its live slot is probed lazily on the next write.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn push_replica(&mut self, dev: D, id: ReplicaId) {
         self.push_replica_tagged(dev, id, ());
     }
 
     /// Replace the mirror's active replica set (unknown slot caches are probed
     /// lazily before their next write).
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn set_replicas(&mut self, replicas: Vec<(D, ReplicaId)>) {
         self.set_replicas_tagged(replicas.into_iter().map(|(d, id)| (d, id, ())).collect());
     }
@@ -653,7 +656,7 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
     }
 
     /// Format-time with caller-attached per-replica metadata tags `T`.
-    pub async fn format_tagged(
+    pub(crate) async fn format_tagged(
         replicas: Vec<(D, ReplicaId, T)>,
         initial: ArrayMeta,
     ) -> Result<Self, ConfigStoreError> {
@@ -958,6 +961,7 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
 
     /// Filter the mirror's replica list in place by index, preserving each
     /// retained replica's tag, cached `AbPair`, and roll-forward flags.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn retain_replicas(&mut self, mut keep: impl FnMut(usize) -> bool) {
         let mut idx = 0usize;
         self.replicas.retain(|_| {
@@ -1077,6 +1081,7 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
     /// Transform every replica's backing device handle while preserving tags,
     /// replica order, [`ReplicaId`], cached `AbPair` state, roll-forward flags,
     /// and [`ArrayMeta`] state.
+    #[cfg(test)]
     pub fn try_map_devs<D2, E, F>(self, mut f: F) -> Result<ConfigMirror<D2, T>, E>
     where
         D2: BlockDev,
@@ -1087,7 +1092,8 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
 
     /// Replace the mirror's active tagged replica set (unknown slot caches are
     /// probed lazily before their next write).
-    pub fn set_replicas_tagged(&mut self, replicas: Vec<(D, ReplicaId, T)>) {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn set_replicas_tagged(&mut self, replicas: Vec<(D, ReplicaId, T)>) {
         self.replicas = replicas
             .into_iter()
             .map(|(dev, id, tag)| ConfigReplica::new(dev, id, tag))
@@ -1100,6 +1106,7 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
     }
 
     /// Read-only view over all active replicas with their tags (`(&D, ReplicaId, &T)`).
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn replicas_with_tags(&self) -> impl Iterator<Item = (&D, ReplicaId, &T)> {
         self.replicas.iter().map(|r| (&r.dev, r.id, &r.tag))
     }
@@ -1115,6 +1122,7 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
     }
 
     /// Number of active `Disk` replicas in this mirror set.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn disk_count(&self) -> usize {
         self.replicas.iter().filter(|r| r.id.is_disk()).count()
     }

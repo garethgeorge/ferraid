@@ -23,4 +23,6 @@ smol = { workspace = true }
 event-listener = { workspace = true }
 
 [dev-dependencies]
+ferraid-core = { workspace = true, features = ["test-utils"] }
+ferraid-proto = { workspace = true, features = ["test-utils"] }
 tempfile = { workspace = true }

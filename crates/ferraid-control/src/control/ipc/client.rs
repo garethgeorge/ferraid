@@ -230,7 +230,7 @@ impl IpcClient {
     }
 
     /// Execute one single-reply Protocol v2 RPC with a custom read timeout.
-    pub fn call_timeout(
+    pub(crate) fn call_timeout(
         &self,
         req: &RpcRequest,
         read_timeout: Option<Duration>,
@@ -257,6 +257,7 @@ impl IpcClient {
     }
 
     /// Send a liveness `Ping` RPC.
+    #[cfg(test)]
     pub fn ping(&self) -> Result<(), RpcClientError> {
         Self::expect(self.call(&RpcRequest::Ping)?, "ping", |r| {
             matches!(r, RpcResponse::Pong).then_some(())
@@ -411,7 +412,7 @@ pub fn request(socket_path: &Path, req: &RpcRequest) -> Result<RpcResponse, RpcC
 /// Send one read-only Protocol v2 `RpcRequest`, trying `admin_sock` first and
 /// falling back to `mon_sock` on `PermissionDenied` or `NotFound`.
 #[cfg(test)]
-pub fn request_read_only(
+pub(crate) fn request_read_only(
     admin_sock: &Path,
     mon_sock: &Path,
     req: &RpcRequest,
@@ -422,7 +423,7 @@ pub fn request_read_only(
 /// Send one read-only Protocol v2 `RpcRequest` with a custom read timeout,
 /// trying `admin_sock` first and falling back to `mon_sock` on
 /// `PermissionDenied` or `NotFound`.
-pub fn request_read_only_timeout(
+pub(crate) fn request_read_only_timeout(
     admin_sock: &Path,
     mon_sock: &Path,
     req: &RpcRequest,

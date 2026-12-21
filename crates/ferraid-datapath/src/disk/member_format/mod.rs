@@ -42,10 +42,11 @@ use crate::disk::device::fill_random_bytes;
 use crate::disk::gpt::DEFAULT_META_PARTITION_BYTES;
 
 pub use gpt_member::{
-    FormattedMember, MemberGptLayout, PlannedGptMember, ZeroTouchMember, commit_gpt_member,
-    find_member_gpt_layout, find_member_gpt_layout_by_uuid, plan_gpt_member,
+    FormattedMember, PlannedGptMember, ZeroTouchMember, commit_gpt_member, plan_gpt_member,
     probe_zero_touch_member, select_single_adoptable_payload,
 };
+#[cfg(any(test, feature = "test-utils"))]
+pub use gpt_member::{MemberGptLayout, find_member_gpt_layout};
 pub use intent::{
     ensure_external_intent_file, format_host_intent_file, format_parity_intent, intent_params,
     intent_params_with_epoch, open_parity_intent,

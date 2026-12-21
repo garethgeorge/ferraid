@@ -150,6 +150,7 @@ impl FileDev {
     /// Open `path` read-write and immediately acquire a non-blocking exclusive
     /// `flock`. Returns an error naming contention if another ferraid process
     /// holds the device.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn open_locked(path: &Path) -> io::Result<Self> {
         let dev = Self::open(path, true)?;
         dev.try_lock_exclusive()?;
@@ -159,6 +160,7 @@ impl FileDev {
     /// Create (or truncate) a regular file and size it to exactly `len` bytes.
     /// Used to format an intent-log image before [`crate::intent::IntentLog::create`]
     /// writes into it.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn create_sized(path: &Path, len: u64) -> io::Result<Self> {
         let file = OpenOptions::new()
             .read(true)

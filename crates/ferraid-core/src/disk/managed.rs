@@ -135,7 +135,7 @@ impl<D: BlockDev> ManagedDisk<D> {
 
     /// Construct a failed disk slot with no underlying device handle.
     /// Starts in [`DiskHealth::Failed`] with `metrics.failed == 1`.
-    pub fn new_failed(id: DiskRef, len: u64, io_align: u32) -> Self {
+    pub(crate) fn new_failed(id: DiskRef, len: u64, io_align: u32) -> Self {
         Self {
             id,
             dev: RefCell::new(None),
@@ -154,7 +154,7 @@ impl<D: BlockDev> ManagedDisk<D> {
     /// Construct a present-but-`Failed` data disk whose handle is retained
     /// solely so `recover()` can read its frozen bytes before dropping the
     /// handle on recovery completion.
-    pub fn new_failed_for_recovery(id: DiskRef, dev: D) -> Self {
+    pub(crate) fn new_failed_for_recovery(id: DiskRef, dev: D) -> Self {
         let len = dev.len_bytes();
         let io_align = dev.io_align();
         Self {
@@ -176,7 +176,7 @@ impl<D: BlockDev> ManagedDisk<D> {
     /// Starts in [`DiskHealth::Absent`] with `metrics.failed == 1` so recovery
     /// reconstructs it instead of reading placeholder bytes, and subsequent
     /// `Absent -> Failed` transitions do not double-count `failed`.
-    pub fn new_absent(id: DiskRef, len: u64, io_align: u32) -> Self {
+    pub(crate) fn new_absent(id: DiskRef, len: u64, io_align: u32) -> Self {
         Self {
             id,
             dev: RefCell::new(None),
@@ -227,7 +227,7 @@ impl<D: BlockDev> ManagedDisk<D> {
 
     /// True if at least one write accepted by this disk has not yet been
     /// confirmed durable by a subsequent `flush()`.
-    pub fn has_unflushed_writes(&self) -> bool {
+    pub(crate) fn has_unflushed_writes(&self) -> bool {
         self.write_epoch.get() > self.flushed_epoch.get()
     }
 
@@ -237,13 +237,14 @@ impl<D: BlockDev> ManagedDisk<D> {
 
     /// Release the underlying device handle (`Rc<D>`). Any in-flight async IO
     /// already holds its own cloned `Rc<D>` and completes cleanly.
-    pub fn drop_dev(&self) {
+    pub(crate) fn drop_dev(&self) {
         let evicted = self.dev.borrow_mut().take();
         drop(evicted);
     }
 
     /// True if a device handle is currently installed in this slot.
-    pub fn has_dev(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn has_dev(&self) -> bool {
         self.dev.borrow().is_some()
     }
 
@@ -255,25 +256,25 @@ impl<D: BlockDev> ManagedDisk<D> {
         update_metrics(&self.metrics, f);
     }
 
-    pub fn note_guest_read(&self, bytes: u64) {
+    pub(crate) fn note_guest_read(&self, bytes: u64) {
         self.bump(|m| {
             m.guest_reads += 1;
             m.guest_read_bytes = m.guest_read_bytes.saturating_add(bytes);
         });
     }
 
-    pub fn note_guest_write(&self, bytes: u64) {
+    pub(crate) fn note_guest_write(&self, bytes: u64) {
         self.bump(|m| {
             m.guest_writes += 1;
             m.guest_write_bytes = m.guest_write_bytes.saturating_add(bytes);
         });
     }
 
-    pub fn note_degraded_read(&self) {
+    pub(crate) fn note_degraded_read(&self) {
         self.bump(|m| m.degraded_reads += 1);
     }
 
-    pub fn note_reconstructed(&self) {
+    pub(crate) fn note_reconstructed(&self) {
         self.bump(|m| m.reconstructed_granules += 1);
     }
 
@@ -283,7 +284,7 @@ impl<D: BlockDev> ManagedDisk<D> {
     /// after an IO method already self-marked — or transitioning from
     /// [`DiskHealth::Absent`] (already counted) — never double-counts.
     /// Immediately releases the stored device handle.
-    pub fn mark_failed(&self, err: &DevError) {
+    pub(crate) fn mark_failed(&self, err: &DevError) {
         let prev = self.health.get();
         if prev != DiskHealth::Failed {
             log::error!("disk {:?} failed: {err}", self.id);
@@ -300,7 +301,8 @@ impl<D: BlockDev> ManagedDisk<D> {
     /// WITHOUT dropping `self.dev`. Strictly for boot-time present-but-`Failed`
     /// data disks whose frozen bytes `recover()` reads before calling
     /// `release_failed_devices()`.
-    pub fn mark_failed_for_recovery(&self) {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn mark_failed_for_recovery(&self) {
         let prev = self.health.get();
         if prev != DiskHealth::Failed {
             log::error!("disk {:?} failed (retained handle for recovery)", self.id);
@@ -337,7 +339,7 @@ impl<D: BlockDev> ManagedDisk<D> {
     /// Atomically install a replacement spare device and enter
     /// [`DiskHealth::Rebuilding`]. Keeps this data member's fixed logical vdev
     /// length while updating `io_align` to the replacement device's alignment.
-    pub fn install_rebuilding(&self, new: D) {
+    pub(crate) fn install_rebuilding(&self, new: D) {
         self.io_align.set(new.io_align());
         self.write_epoch.set(0);
         self.flushed_epoch.set(0);
@@ -348,7 +350,7 @@ impl<D: BlockDev> ManagedDisk<D> {
 
     /// Promote a `Rebuilding` disk to [`DiskHealth::Healthy`] once its rebuild
     /// has flushed durably. Returns `true` iff the disk was `Rebuilding`.
-    pub fn promote_rebuilding_to_healthy(&self) -> bool {
+    pub(crate) fn promote_rebuilding_to_healthy(&self) -> bool {
         if self.health.get() == DiskHealth::Rebuilding {
             self.health.set(DiskHealth::Healthy);
             true
@@ -359,7 +361,7 @@ impl<D: BlockDev> ManagedDisk<D> {
 
     /// Cancel an active rebuild: transition `Rebuilding -> Failed` without
     /// inflating `metrics.failed` and immediately release the spare handle.
-    pub fn cancel_rebuilding(&self) {
+    pub(crate) fn cancel_rebuilding(&self) {
         if self.health.get() == DiskHealth::Rebuilding {
             self.health.set(DiskHealth::Failed);
         }
@@ -419,7 +421,7 @@ impl<D: BlockDev> ManagedDisk<D> {
     }
 
     /// Zero-extended read: bytes past `len` read as zeros.
-    pub async fn read_zero_extended(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
+    pub(crate) async fn read_zero_extended(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
         let want = buf.len();
         let avail = self.len.get().saturating_sub(off).min(want as u64) as usize;
         if avail == want {

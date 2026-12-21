@@ -40,7 +40,7 @@ impl LatencyHist {
 
     /// Inclusive lower bound and exclusive upper bound (in microseconds) for
     /// bucket `idx`. Bucket 23 is open-ended (`None` upper bound).
-    pub const fn bucket_bounds_us(idx: usize) -> (u64, Option<u64>) {
+    pub(crate) const fn bucket_bounds_us(idx: usize) -> (u64, Option<u64>) {
         match idx {
             0 => (0, Some(2)),
             1..=22 => (1u64 << idx, Some(1u64 << (idx + 1))),
@@ -133,7 +133,7 @@ impl LatencyHist {
     /// Returns `None` if the histogram is empty or `q_den == 0`.
     /// Guaranteed monotonic in `q_num / q_den` and bounded above by `max_us`
     /// for histograms populated via [`Self::record_us`].
-    pub fn quantile_us(&self, q_num: u64, q_den: u64) -> Option<u64> {
+    pub(crate) fn quantile_us(&self, q_num: u64, q_den: u64) -> Option<u64> {
         if q_den == 0 {
             return None;
         }
@@ -186,7 +186,8 @@ impl LatencyHist {
     }
 
     /// Arithmetic mean latency in microseconds (`sum_us / count`).
-    pub fn mean_us(&self) -> Option<u64> {
+    #[cfg(test)]
+    pub(crate) fn mean_us(&self) -> Option<u64> {
         self.sum_us.checked_div(self.count)
     }
 }
@@ -278,7 +279,7 @@ impl DevIoClassHist {
         }
     }
 
-    pub fn class_mut(&mut self, class: IoClass) -> &mut ClassLatencyHists {
+    pub(crate) fn class_mut(&mut self, class: IoClass) -> &mut ClassLatencyHists {
         match class {
             IoClass::Data => &mut self.data,
             IoClass::Parity => &mut self.parity,
@@ -333,7 +334,7 @@ impl DevIoClassHist {
     }
 
     /// Combined write-intent log latency histogram (read + write + flush).
-    pub fn intent_combined_hist(&self) -> LatencyHist {
+    pub(crate) fn intent_combined_hist(&self) -> LatencyHist {
         self.intent.combined()
     }
 }
@@ -407,6 +408,7 @@ pub struct DiskOsRates {
     pub intent_p99_us: Option<u64>,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl DiskOsSnapshot {
     /// Cumulative read latency histogram for `class`.
     pub const fn class_read_lat(&self, class: IoClass) -> LatencyHist {
@@ -426,7 +428,7 @@ impl DiskOsSnapshot {
 
 /// Scale a delta count or byte count over `dt_ms` milliseconds to a per-second
 /// integer rate using overflow-free `u128` arithmetic. Returns `0` when `dt_ms == 0`.
-pub const fn rate_per_sec(delta: u64, dt_ms: u64) -> u64 {
+pub(crate) const fn rate_per_sec(delta: u64, dt_ms: u64) -> u64 {
     if dt_ms == 0 {
         return 0;
     }
@@ -654,7 +656,7 @@ impl Default for RateWindow {
 
 impl RateWindow {
     /// Fixed sliding-window depth (8 interval deltas).
-    pub const WINDOW: usize = 8;
+    pub(crate) const WINDOW: usize = 8;
 
     /// Create an empty rate window with no initial anchor.
     pub const fn new() -> Self {
@@ -706,7 +708,7 @@ impl RateWindow {
 
     /// Directly push an active `(delta_bytes, delta_ms)` sample. Ignores
     /// zero-dt gaps (`delta_ms == 0`) and samples while paused.
-    pub fn record_delta(&mut self, delta_bytes: u64, delta_ms: u64) {
+    pub(crate) fn record_delta(&mut self, delta_bytes: u64, delta_ms: u64) {
         if self.paused || delta_ms == 0 {
             return;
         }

@@ -6,15 +6,18 @@ use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
 use ferraid_core::layout::align_down;
 use ferraid_core::meta::{MemberRole, MetaPartUuid, PayloadPartUuid};
 
+#[cfg(any(test, feature = "test-utils"))]
+use crate::disk::device::open_inspect_backing;
 use crate::disk::device::{
     AccessKind, DeviceKey, ExclusiveBacking, ReadWrite, lookup_kernel_partition_for_dev,
-    open_inspect_backing,
 };
 use crate::disk::gpt::{
-    self, FERRAID_INTENT_TYPE_GUID, FERRAID_META_TYPE_GUID, FERRAID_META_TYPE_GUID_BYTES,
-    FERRAID_PARITY_TYPE_GUID_BYTES, GptTable, generate_gpt_uuid, plan_append_meta_partition,
-    plan_member_gpt, reread_partition_table, try_read_gpt_any_lbs, write_gpt_layout,
+    self, FERRAID_INTENT_TYPE_GUID, FERRAID_META_TYPE_GUID, GptTable, generate_gpt_uuid,
+    plan_append_meta_partition, plan_member_gpt, reread_partition_table, try_read_gpt_any_lbs,
+    write_gpt_layout,
 };
+#[cfg(any(test, feature = "test-utils"))]
+use crate::disk::gpt::{FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID_BYTES};
 use crate::disk::identity_bind::guid_eq;
 
 // ---- High-level member probing, planning, formatting, wipe & spare prep --
@@ -477,6 +480,7 @@ pub fn commit_gpt_member(
 }
 
 /// Summary of a valid UEFI GPT table on a Ferraid member disk or image.
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemberGptLayout {
     pub logical_bs: u64,
@@ -491,6 +495,7 @@ pub struct MemberGptLayout {
     pub meta_part_uuid: Option<MetaPartUuid>,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 pub(super) fn read_member_gpt_table(path: &Path) -> Result<Option<gpt::GptTable>> {
     let backing = open_inspect_backing(path).with_context(|| format!("open {}", path.display()))?;
     Ok(try_read_gpt_any_lbs(
@@ -501,6 +506,7 @@ pub(super) fn read_member_gpt_table(path: &Path) -> Result<Option<gpt::GptTable>
     ))
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 fn extract_member_gpt_layout(
     table: &gpt::GptTable,
     path: &Path,
@@ -529,21 +535,10 @@ fn extract_member_gpt_layout(
     })
 }
 
-/// Read-only inspection of a disk / image for a GPT member layout whose
-/// payload partition carries `payload_uuid`.
-pub fn find_member_gpt_layout_by_uuid(
-    path: &Path,
-    payload_uuid: PayloadPartUuid,
-) -> Result<Option<MemberGptLayout>> {
-    let Some(table) = read_member_gpt_table(path)? else {
-        return Ok(None);
-    };
-    Ok(extract_member_gpt_layout(&table, path, Some(payload_uuid)))
-}
-
 /// Read-only inspection of a disk / image for a unique GPT member layout
 /// (unique `FERRAID_PARITY_TYPE_GUID` or unique adoptable payload partition,
 /// matched strictly by type with zero slot-1 fallback).
+#[cfg(any(test, feature = "test-utils"))]
 pub fn find_member_gpt_layout(path: &Path) -> Result<Option<MemberGptLayout>> {
     let Some(table) = read_member_gpt_table(path)? else {
         return Ok(None);

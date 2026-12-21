@@ -51,6 +51,7 @@ impl WireRequest {
     }
 
     /// Wrap `req` in a current-version [`WireRequest`] with correlation `id`.
+    #[cfg(test)]
     pub fn with_id(id: u64, req: RpcRequest) -> Self {
         Self {
             protocol_version: PROTOCOL_VERSION,

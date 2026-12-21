@@ -16,9 +16,7 @@ pub mod managed;
 pub mod metrics;
 pub mod parity;
 
-pub use data::DataDiskManager;
+pub(crate) use data::DataDiskManager;
 pub use managed::ManagedDisk;
 pub use metrics::{CoreDiskError, DevErrorClass, DiskMetrics, IoOpKind};
-pub use parity::{
-    ExternalIntentErrorPolicy, IntentLocation, IntentMeteredDev, ParityDiskManager, ParitySlotState,
-};
+pub use parity::{ExternalIntentErrorPolicy, IntentLocation, IntentMeteredDev, ParityDiskManager};

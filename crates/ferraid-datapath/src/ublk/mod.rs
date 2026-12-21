@@ -1,5 +1,7 @@
 pub mod array_target;
+#[cfg(any(test, feature = "test-utils"))]
 pub mod passthrough;
+#[cfg(any(test, feature = "test-utils"))]
 pub mod ramdisk;
 
 use std::rc::Rc;
@@ -115,6 +117,7 @@ pub(crate) fn run_ublk_queue<H: UblkIoHandler>(
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum UblkCtrlMode {
     /// Fresh `UBLK_DEV_F_ADD_DEV` without `UBLK_F_USER_RECOVERY`.
+    #[cfg(any(test, feature = "test-utils"))]
     FreshBasic,
     /// Fresh `UBLK_DEV_F_ADD_DEV` attempting `USER_RECOVERY_FLAGS`, falling back
     /// to basic `ADD_DEV` when the kernel rejects user recovery.
@@ -157,6 +160,7 @@ fn build_ctrl(
 
 fn build_ublk_ctrl(name: &'static str, depth: u16, mode: UblkCtrlMode) -> Result<(UblkCtrl, bool)> {
     match mode {
+        #[cfg(any(test, feature = "test-utils"))]
         UblkCtrlMode::FreshBasic => {
             let ctrl = build_ctrl(name, -1, depth, 0, UblkFlags::UBLK_DEV_F_ADD_DEV)
                 .context("build ublk control device")?;

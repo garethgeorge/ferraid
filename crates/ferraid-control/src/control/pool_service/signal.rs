@@ -13,11 +13,11 @@ static SIGNAL_COUNT: AtomicUsize = AtomicUsize::new(0);
 pub(super) static SIGNAL_WAKE_FD: OnceLock<i32> = OnceLock::new();
 const FORCE_QUIT_AFTER: usize = 3;
 
-pub fn reset_signal_counter() {
+pub(crate) fn reset_signal_counter() {
     SIGNAL_COUNT.store(0, Ordering::SeqCst);
 }
 
-pub fn signalled() -> bool {
+pub(crate) fn signalled() -> bool {
     SIGNAL_COUNT.load(Ordering::Relaxed) > 0
 }
 

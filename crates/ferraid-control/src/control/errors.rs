@@ -113,7 +113,7 @@ impl ClassifiedError {
 }
 
 /// Map an [`RpcErrorCode`] to its canonical [`ExitClass`].
-pub const fn exit_class_for_rpc_code(code: RpcErrorCode) -> ExitClass {
+pub(crate) const fn exit_class_for_rpc_code(code: RpcErrorCode) -> ExitClass {
     match code {
         RpcErrorCode::Conflict | RpcErrorCode::AlreadyRunning => ExitClass::Conflict,
         RpcErrorCode::InvalidRequest
@@ -374,7 +374,7 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
 }
 
 /// Map any [`anyhow::Error`] to an [`RpcErrorCode`] strictly via `downcast_ref`.
-pub fn classify_error_code(err: &anyhow::Error) -> RpcErrorCode {
+pub(crate) fn classify_error_code(err: &anyhow::Error) -> RpcErrorCode {
     classify_error(err).rpc_code
 }
 

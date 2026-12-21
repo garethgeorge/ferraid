@@ -36,7 +36,7 @@ use crate::disk::gpt::{
 
 /// Canonical Linux block `(major, minor)` (or deterministic regular-file)
 /// device number pair.
-pub type DevNum = (u32, u32);
+pub(crate) type DevNum = (u32, u32);
 
 /// One deduplicated block device (whole disk, partition, or regular test file)
 /// collected read-only during discovery for identity binding.
@@ -62,7 +62,7 @@ pub struct CandidateDevice {
 
 /// A successfully bound member candidate.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MemberBinding {
+pub(crate) struct MemberBinding {
     pub member_guid: Guid,
     pub member_label: String,
     pub candidate: CandidateDevice,
@@ -95,7 +95,7 @@ pub enum BindError {
 
 /// Format a candidate's identifying tuple for operator diagnostics:
 /// `(path, major:minor, len, part_uuid, disk_guid)`.
-pub fn format_candidate(c: &CandidateDevice) -> String {
+pub(crate) fn format_candidate(c: &CandidateDevice) -> String {
     let part = c
         .part_uuid
         .map_or_else(|| "none".to_string(), |g| g.to_string());
@@ -171,7 +171,7 @@ impl std::error::Error for BindError {}
 /// Outcome of binding a list of [`MemberMeta`] entries against scanned
 /// [`CandidateDevice`]s.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BindResult {
+pub(crate) struct BindResult {
     /// Successfully bound members, in member-list order.
     pub bindings: Vec<MemberBinding>,
     /// Members with no matching candidate and no binding error (genuinely
@@ -189,7 +189,7 @@ impl BindResult {
     }
 
     /// Look up the binding for `member_guid`.
-    pub fn binding_for(&self, member_guid: Guid) -> Option<&MemberBinding> {
+    pub(crate) fn binding_for(&self, member_guid: Guid) -> Option<&MemberBinding> {
         self.bindings.iter().find(|b| b.member_guid == member_guid)
     }
 }
@@ -243,7 +243,7 @@ fn evaluate_pair(member: &MemberMeta, cand: &CandidateDevice) -> PairEval {
 /// Bind `members` against `candidates` using strict GPT `part_uuid` matching.
 ///
 /// Pure and deterministic: performs no IO and uses ordered collections only.
-pub fn bind_members(members: &[MemberMeta], candidates: &[CandidateDevice]) -> BindResult {
+pub(crate) fn bind_members(members: &[MemberMeta], candidates: &[CandidateDevice]) -> BindResult {
     let mut member_matches: Vec<Vec<usize>> = vec![Vec::new(); members.len()];
     let mut size_rejects: Vec<Vec<(usize, u64)>> = vec![Vec::new(); members.len()];
     let mut cand_to_members: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
@@ -332,7 +332,7 @@ pub fn bind_members(members: &[MemberMeta], candidates: &[CandidateDevice]) -> B
 }
 
 /// Convenience wrapper over [`bind_members`] for an [`ArrayMeta`].
-pub fn bind_array_members(meta: &ArrayMeta, candidates: &[CandidateDevice]) -> BindResult {
+pub(crate) fn bind_array_members(meta: &ArrayMeta, candidates: &[CandidateDevice]) -> BindResult {
     bind_members(&meta.members, candidates)
 }
 

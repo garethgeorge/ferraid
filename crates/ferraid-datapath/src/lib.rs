@@ -2,9 +2,9 @@
 
 pub mod coordinator;
 pub mod disk;
-#[cfg(any(test, feature = "test-utils"))]
-pub use disk::device::extract_production_lines;
 pub mod io;
-#[cfg(test)]
-pub(crate) mod test_support;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod test_support;
+#[cfg(any(test, feature = "test-utils"))]
+pub use test_support::extract_production_lines;
 pub mod ublk;

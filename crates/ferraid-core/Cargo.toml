@@ -12,6 +12,7 @@ xxhash-rust = { workspace = true }
 zerocopy = { workspace = true }
 
 [dev-dependencies]
+ferraid-core = { path = ".", features = ["test-utils"] }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 smol = { workspace = true }
@@ -26,6 +27,8 @@ name = "alloc_counts"
 harness = false
 
 [features]
+# Test/sim/bench-only helpers excluded from production builds.
+test-utils = []
 # Deliberate bugs for fuzz-harness validation ("canaries"): the harness MUST
 # catch these. Never enable outside the canary tests.
 canary-skip-intent = []

@@ -23,6 +23,7 @@ tempfile = { workspace = true, optional = true }
 
 [dev-dependencies]
 ferraid-control = { path = ".", features = ["test-utils"] }
+ferraid-core = { workspace = true, features = ["test-utils"] }
 ferraid-datapath = { workspace = true, features = ["test-utils"] }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
