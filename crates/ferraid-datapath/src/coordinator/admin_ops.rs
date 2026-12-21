@@ -13,11 +13,12 @@
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 use ferraid_core::array::{DiskHealth, OpKind, OpUnit, Progress, ScrubReport, VerifyReport};
 use ferraid_core::disk_ref::DiskRef;
-use ferraid_core::meta::{Guid, MemberRole, MemberState};
+use ferraid_core::meta::{Guid, MemberRole, MemberState, PayloadPartUuid};
 use ferraid_proto::rpc::{
     ActionPlan, ConfirmFlags, ConflictReason, JobAction, PlanAction, RpcErrorCode,
 };
@@ -30,7 +31,7 @@ use super::boot::MatchedResumeSpare;
 use super::jobs::{
     BackgroundJob, JobRegistry, StepJobOutcome, drive_step_job_with_hook, now_unix_ms,
 };
-use super::mailbox::{AuthorizedAction, CoordRpcError, ExecuteOutcome};
+use super::mailbox::{AuthorizedAction, CoordRpcError, ExecuteOutcome, wake_doorbell};
 use super::peek::CoreSnapshot;
 use super::replace::{ReplaceJob, ReplaceParams};
 use crate::disk::device::{ReadWrite, open_exclusive_backing};
@@ -280,7 +281,7 @@ impl CoordState {
                 return;
             }
         };
-        self.spawn_replace_with_offloaded_prep(disk, resolved, path, force, reply);
+        self.spawn_replace_with_offloaded_prep(disk, resolved, path, force, false, reply);
     }
 
     fn on_disk_reattach(
@@ -318,7 +319,7 @@ impl CoordState {
                 return;
             }
         };
-        self.spawn_replace_with_offloaded_prep(disk, resolved, path, false, reply);
+        self.spawn_replace_with_offloaded_prep(disk, resolved, path, false, true, reply);
     }
 
     /// Offload blocking spare preflight, `stat`, and backing-device open +
@@ -330,6 +331,7 @@ impl CoordState {
         resolved: (DiskRef, Guid, MemberRole),
         path: PathBuf,
         force: bool,
+        is_reattach: bool,
         reply: impl FnOnce(Result<(), String>) + 'static,
     ) {
         let state = Rc::clone(self);
@@ -349,6 +351,34 @@ impl CoordState {
                 return;
             }
             let old_inode = state.dev_inode(old_guid);
+            let is_self_target = if is_reattach {
+                true
+            } else if old_inode.is_some() {
+                let probe_path = path.clone();
+                state
+                    .run_offload(move || {
+                        std::fs::metadata(&probe_path)
+                            .ok()
+                            .map(|md| (md.dev(), md.ino()))
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                    == old_inode
+            } else {
+                false
+            };
+            if is_self_target {
+                if let Err(e) = state.ensure_member_failed_persisted(&disk, old_guid).await {
+                    state.jobs.rebuild.abort();
+                    reply(Err(e));
+                    return;
+                }
+                if let Some(old_pu) = PayloadPartUuid::try_new(old_guid) {
+                    state.config.lock().await.remove_replica(old_pu);
+                }
+                state.drain_failed_disk_inflight(dref).await;
+            }
             let path_bg = path.clone();
 
             let open_res = state
@@ -810,7 +840,7 @@ impl CoordState {
 
     /// Persist `MemberState::Failed` for `guids`, publish a fresh snapshot,
     /// and emit `EventKind::FailurePersisted` for every persisted member.
-    async fn persist_failed_members(
+    pub(super) async fn persist_failed_members(
         &self,
         guids: Vec<Guid>,
         only_if_ok: bool,
@@ -861,6 +891,49 @@ impl CoordState {
                 Ok(Some((named, seqno)))
             }
             Err(e) => Err((named, e)),
+        }
+    }
+
+    /// Ensure `guid` is durably marked `MemberState::Failed` before dropping
+    /// its config replica or writing `rebuild.state`.
+    pub(super) async fn ensure_member_failed_persisted(
+        &self,
+        disk: &str,
+        guid: Guid,
+    ) -> Result<(), String> {
+        match self.persist_failed_members(vec![guid], true).await {
+            Ok(_) => Ok(()),
+            Err((_, e)) if self.config.total_replica_count() > 0 => Err(format!(
+                "could not persist failed state for '{disk}' before rebuild: {e}"
+            )),
+            Err((_, e)) => {
+                log::warn!(
+                    "could not persist failed state for '{disk}' with zero remaining config replicas (proceeding): {e}"
+                );
+                Ok(())
+            }
+        }
+    }
+
+    /// Wait briefly for any in-flight IO on a newly failed member to release
+    /// its cloned `UringDev` handle before reopening the device exclusively.
+    async fn drain_failed_disk_inflight(&self, dref: DiskRef) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let inflight = self
+                .core
+                .disk_metrics()
+                .into_iter()
+                .find(|&(d, _)| d == dref)
+                .map_or(0, |(_, m)| m.inflight);
+            if inflight == 0 {
+                break;
+            }
+            wake_doorbell(
+                Arc::clone(&self.doorbell),
+                smol::Timer::after(Duration::from_millis(5)),
+            )
+            .await;
         }
     }
 

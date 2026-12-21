@@ -563,6 +563,9 @@ impl ReplaceJob {
         };
 
         if !self.resuming {
+            self.state
+                .ensure_member_failed_persisted(&self.disk, self.old_guid)
+                .await?;
             let init_state = self.build_rebuild_state(
                 prepared.new_part_uuid,
                 prepared.new_meta_part_uuid,

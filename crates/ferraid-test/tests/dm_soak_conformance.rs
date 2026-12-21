@@ -1390,7 +1390,9 @@ impl Driver<'_> {
                 // flight; retry" — the tick reconciler racing us to commit
                 // the runtime failure we are healing; the daemon's own
                 // message marks it retryable.
-                Err(e) if e.contains("io error") || e.contains("retry") => {
+                Err(e)
+                    if e.contains("io error") || e.contains("retry") || e.contains("StalePlan") =>
+                {
                     self.tr(format!(
                         "reattach {name} attempt {} transiently rejected; retrying: {e}",
                         attempt + 1
