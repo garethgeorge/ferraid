@@ -1905,6 +1905,41 @@ mod tests {
     }
 
     #[test]
+    fn prepare_spare_disk_resuming_without_expected_uuid_refuses_reformat() {
+        let disk = temp_disk(16 << 20);
+        let mut head_before = [0u8; 4096];
+        disk.as_file().read_exact_at(&mut head_before, 0).unwrap();
+
+        let target = VerifiedTarget::for_existing_member(
+            disk.path().to_path_buf(),
+            open_exclusive_backing::<ReadWrite>(disk.path()).unwrap(),
+        )
+        .unwrap();
+        let spec = SparePrepSpec {
+            role: MemberRole::Data,
+            array_name: "resumeguard".into(),
+            has_config: true,
+            required_len: 1 << 20,
+            reserve_tail_bytes: 0,
+            self_replace: false,
+            resuming: true,
+            expected_payload_uuid: None,
+            expected_meta_uuid: None,
+            separate_meta_path: None,
+        };
+        let err = prepare_spare_disk(&target, &spec)
+            .err()
+            .expect("resuming without expected UUID must refuse to reformat");
+        assert!(
+            err.contains("refusing to reformat mid-rebuild"),
+            "unexpected error: {err}"
+        );
+        let mut head_after = [0u8; 4096];
+        disk.as_file().read_exact_at(&mut head_after, 0).unwrap();
+        assert_eq!(head_after, head_before);
+    }
+
+    #[test]
     fn single_exclusive_rw_token_flows_from_preflight_through_plan_and_commit() {
         let disk = temp_disk(16 << 20);
         let target = preflight_and_lock::<ReadWrite>(

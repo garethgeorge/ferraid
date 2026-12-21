@@ -1030,6 +1030,9 @@ fn open_pool_locked(
         opts.allow_degraded,
     )?;
 
+    #[cfg(test)]
+    run_phase1_after_hook();
+
     // ---- Phase 2: claim ONLY active replicas, active members, and active intents ----
     let all_member_meta_uuids: BTreeSet<MetaPartUuid> = p1_meta
         .members
@@ -1943,6 +1946,21 @@ fn collect_resume_candidates(
 }
 
 #[cfg(test)]
+std::thread_local! {
+    static PHASE1_AFTER_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_phase1_after_hook() {
+    PHASE1_AFTER_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().take() {
+            hook();
+        }
+    });
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::disk::gpt::{generate_gpt_uuid, plan_member_gpt, write_gpt_layout};
@@ -2384,6 +2402,96 @@ mod tests {
         ));
         assert!(is_lock_contention(&busy_err));
         assert!(!is_kernel_ebusy(&busy_err));
+    }
+
+    #[test]
+    fn open_offline_pool_detects_real_concurrent_config_drift_between_phases() {
+        let tmp = tempdir();
+        let d0 = tmp.path().join("d0.img");
+        let p0 = tmp.path().join("p0.img");
+        let host_a = tmp.path().join("host-a");
+
+        let (pool_guid, _data_pus, _p_pu) = format_gpt_pool_fixture(
+            "drift2p",
+            std::slice::from_ref(&d0),
+            &p0,
+            std::slice::from_ref(&host_a),
+            ConfigPlacement::All,
+        );
+        let d0_layout = crate::disk::member_format::find_member_gpt_layout(&d0)
+            .unwrap()
+            .unwrap();
+        let p0_layout = crate::disk::member_format::find_member_gpt_layout(&p0)
+            .unwrap()
+            .unwrap();
+        let cfg_a = host_config_path(&host_a.join(pool_guid.to_hex()));
+
+        struct ClearHookGuard;
+        impl Drop for ClearHookGuard {
+            fn drop(&mut self) {
+                PHASE1_AFTER_HOOK.with(|slot| {
+                    slot.borrow_mut().take();
+                });
+            }
+        }
+        let _guard = ClearHookGuard;
+
+        let d0_hook = d0.clone();
+        let p0_hook = p0.clone();
+        let cfg_a_hook = cfg_a.clone();
+        PHASE1_AFTER_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                let mut mirror = smol::block_on(ConfigMirror::read_agree(
+                    vec![
+                        (
+                            FileDev::open(&d0_hook, true)
+                                .unwrap()
+                                .slice(d0_layout.meta_start.unwrap(), d0_layout.meta_len.unwrap())
+                                .unwrap(),
+                            ReplicaId::Disk(d0_layout.meta_part_uuid.unwrap()),
+                        ),
+                        (
+                            FileDev::open(&p0_hook, true)
+                                .unwrap()
+                                .slice(p0_layout.meta_start.unwrap(), p0_layout.meta_len.unwrap())
+                                .unwrap(),
+                            ReplicaId::Disk(p0_layout.meta_part_uuid.unwrap()),
+                        ),
+                        (
+                            FileDev::open(&cfg_a_hook, true).unwrap(),
+                            ReplicaId::Host(0),
+                        ),
+                    ],
+                    Some(&PoolGuid::try_from(pool_guid).unwrap()),
+                ))
+                .unwrap();
+                assert_eq!(mirror.seqno(), 1);
+                smol::block_on(mirror.update(|m| {
+                    m.region_size = 2 << 20;
+                }))
+                .unwrap();
+                assert_eq!(mirror.seqno(), 2);
+            }));
+        });
+
+        let mut opts = OpenPoolOptions::for_pool("drift2p");
+        opts.host_config_dirs = vec![host_a];
+        opts.auto_scan_when_empty = false;
+
+        let err = open_offline_pool(&[d0, p0], &opts)
+            .err()
+            .expect("concurrent seqno advance between Phase 1 and Phase 2 must fail");
+        assert!(
+            matches!(
+                err.downcast_ref::<AssembleError>(),
+                Some(AssembleError::ConfigDrift {
+                    phase1_seqno: 1,
+                    phase2_seqno: 2,
+                    ..
+                })
+            ),
+            "expected ConfigDrift(1 -> 2), got: {err:#}"
+        );
     }
 
     #[test]

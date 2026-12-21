@@ -174,3 +174,48 @@ impl<S> WaitCell<S> {
         self.inner.borrow().waiters.len()
     }
 }
+
+#[cfg(test)]
+pub(crate) mod test_helpers {
+    use std::cell::RefCell;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Wake, Waker};
+
+    /// One-shot callback executed synchronously when its [`Waker`] fires
+    /// (used to verify no `RefCell` borrow is held across `wake()`).
+    pub(crate) type WakeCb = Box<dyn FnOnce()>;
+
+    thread_local! {
+        static CALLBACKS: RefCell<Vec<Option<WakeCb>>> = const { RefCell::new(Vec::new()) };
+    }
+
+    struct SlotWaker(usize);
+    impl Wake for SlotWaker {
+        fn wake(self: Arc<Self>) {
+            let cb = CALLBACKS.with(|cbs| cbs.borrow_mut().get_mut(self.0).and_then(Option::take));
+            if let Some(f) = cb {
+                f();
+            }
+        }
+    }
+
+    struct CountingWaker(Arc<AtomicUsize>);
+    impl Wake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn counting_waker(counter: Arc<AtomicUsize>) -> Waker {
+        Waker::from(Arc::new(CountingWaker(counter)))
+    }
+
+    pub(crate) fn slot_waker(slot: usize) -> Waker {
+        Waker::from(Arc::new(SlotWaker(slot)))
+    }
+
+    pub(crate) fn set_slot_callbacks(cbs: Vec<Option<WakeCb>>) {
+        CALLBACKS.with(|cell| *cell.borrow_mut() = cbs);
+    }
+}

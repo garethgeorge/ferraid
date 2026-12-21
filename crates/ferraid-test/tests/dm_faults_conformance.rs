@@ -28,10 +28,9 @@
 //! loop device, then the scratch dir — a leaked dm/loop target would break
 //! later runs.
 
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::fs::OpenOptions;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -42,10 +41,14 @@ use ferraid_core::layout::DEFAULT_GRANULE_SIZE;
 use ferraid_core::meta::MemberState;
 use ferraid_datapath::ublk::array_target::{self, ArrayHandle};
 use ferraid_test::array_rig::{
-    ArrayRig, GPT_PAYLOAD_OFFSET, RIG_REGION_SIZE, data_backing_len, parity_backing_len,
+    ArrayRig, GPT_PAYLOAD_OFFSET, RIG_REGION_SIZE, create_sized_file, data_backing_len,
+    parity_backing_len,
 };
 use ferraid_test::fs::{self, FsType};
-use ferraid_test::harness::{LoopDev, wait_rebuild_done};
+use ferraid_test::harness::{
+    DmDevice, LoopDev, blockdev_getsz, dm_target_available, flush_bufs, read_dev, unique_name,
+    wait_rebuild_done, write_marker,
+};
 use ferraid_test::workload::{self, WorkloadConfig};
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
@@ -71,8 +74,8 @@ const RAW_DISK: u64 = 64 << 20;
 /// treats as fatal (io_uring surfaces it as a non-transient error) — so the
 /// flakey member getting marked `Failed` is EXPECTED and fine. The assertion is
 /// about **correctness, not availability**: after the storm the healthy fs must
-/// still verify, and once the disk is replaced + rebuilt (or if it survived) a
-/// full scrub must complete over the whole array.
+/// still verify, the flakey member must be marked `Failed`, and after replacing
+/// and rebuilding it a full scrub must complete cleanly with zero repairs.
 #[test]
 #[ignore]
 fn dm_flakey_transient_eio() {
@@ -93,10 +96,10 @@ fn dm_flakey_transient_eio() {
     let d0 = dir.join("data0.img"); // healthy, XFS-backed
     let d1_backing = dir.join("data1_flakey.img"); // behind the flakey target
     let p0 = dir.join("parity0.img");
-    make_sized_file(&d0, data_backing_len(FS_DISK)).expect("create data0");
-    make_sized_file(&d1_backing, data_backing_len(RAW_DISK)).expect("create data1 backing");
+    create_sized_file(&d0, data_backing_len(FS_DISK)).expect("create data0");
+    create_sized_file(&d1_backing, data_backing_len(RAW_DISK)).expect("create data1 backing");
     // Covers the max usable data len + the tail metadata reserve (intent log).
-    make_sized_file(&p0, parity_backing_len(FS_DISK, RIG_REGION_SIZE)).expect("create parity0");
+    create_sized_file(&p0, parity_backing_len(FS_DISK, RIG_REGION_SIZE)).expect("create parity0");
 
     // loop device (dropped 2nd-last) + dm target (dropped 3rd-last, before
     // the loop it sits on). Declared BEFORE `handle`, so `handle` (the array)
@@ -149,9 +152,9 @@ fn dm_flakey_transient_eio() {
         .reload(&flakey_table)
         .expect("swap linear table for flakey");
 
-    // Discovery reads d1's ConfigPage slots through the flakey target;
-    // an unlucky down-window EIO fails the whole start, so retry a little.
-    let handle = start_with_retry(&devices, &start_opts, 3).expect("start array");
+    // Start directly over the freshly-loaded flakey table (which begins in its
+    // 3 s up-window); do not mask startup bugs behind retries.
+    let handle = array_target::start_array_with_options(&devices, start_opts).expect("start array");
     let vdevs: Vec<PathBuf> = handle.vdevs().iter().map(|v| v.bdev_path.clone()).collect();
     assert_eq!(vdevs.len(), 2, "expected 2 vdevs");
     let dev1 = DiskRef::Data(1);
@@ -176,30 +179,46 @@ fn dm_flakey_transient_eio() {
         outcome.failed
     );
 
-    // Whatever happened, the flakey member is either Failed (expected) or still
-    // Healthy (all writes happened to fall in up-windows). Branch accordingly.
-    let failed = member_health(&handle, dev1) == Some(DiskHealth::Failed);
-    if failed {
-        log::info!("flakey member Failed as expected — replacing + rebuilding");
-        let spare = dir.join("spare_data1.img");
-        make_sized_file(&spare, data_backing_len(RAW_DISK)).expect("create spare");
-        handle
-            .replace("data-1", &spare)
-            .expect("replace failed flakey member");
-        wait_rebuild_done(&handle, dev1, Duration::from_secs(180)).expect("rebuild completes");
-    } else {
-        log::info!("flakey member survived the storm (all writes in up-windows)");
-    }
+    // The 10 s storm spans multiple 2 s down-windows; it must trigger EIO and
+    // fail the flakey member deterministically.
+    assert!(
+        outcome.eio > 0,
+        "dm-flakey storm observed zero EIOs (ok={}, failed={})",
+        outcome.ok,
+        outcome.failed
+    );
+    assert!(
+        outcome.failed,
+        "dm-flakey EIO storm must fail data-1 (ok={}, eio={})",
+        outcome.ok, outcome.eio
+    );
+    assert_eq!(
+        member_health(&handle, dev1),
+        Some(DiskHealth::Failed),
+        "data-1 must be Failed after dm-flakey storm (ok={}, eio={})",
+        outcome.ok,
+        outcome.eio
+    );
 
-    // The headline correctness assertion: a full scrub completes after the
-    // storm (repairing parity for any stripe an EIO'd write left inconsistent
-    // is allowed — that is the scrub's job).
+    log::info!("flakey member Failed as expected — replacing + rebuilding");
+    let spare = dir.join("spare_data1.img");
+    create_sized_file(&spare, data_backing_len(RAW_DISK)).expect("create spare");
+    handle
+        .replace("data-1", &spare)
+        .expect("replace failed flakey member");
+    wait_rebuild_done(&handle, dev1, Duration::from_secs(180)).expect("rebuild completes");
+
+    // The headline correctness assertion: after rebuilding data-1 from
+    // survivors, a full scrub must complete cleanly with zero repairs needed.
     let summary = handle
         .scrub()
         .expect("scrub must complete after the flakey storm");
-    assert!(
-        summary.scrub_report().unwrap().progress.total > 0,
-        "scrub covered no granules"
+    let report = summary.scrub_report().expect("scrub report");
+    assert!(report.progress.total > 0, "scrub covered no granules");
+    assert!(!report.aborted, "post-storm scrub was aborted: {summary:?}");
+    assert_eq!(
+        report.repaired_parity, 0,
+        "rebuilt array must be codeword-consistent, got {summary:?}"
     );
     log::info!("post-storm scrub: {summary:?}");
 
@@ -208,32 +227,24 @@ fn dm_flakey_transient_eio() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 2: dm-dust silent bad sectors (SKIPs when the module is absent)
+// Test 2: dm-dust silent bad sectors (fail-closed if module is absent)
 // ---------------------------------------------------------------------------
 
 /// Exercise the degraded read path over dm-dust bad blocks: dm-dust returns EIO
 /// on marked-bad blocks, so a read of a corrupted region on the dust-backed
 /// vdev must fail that member and reconstruct from parity — returning the
-/// original bytes (or a clean error), NEVER wrong bytes.
+/// original bytes, NEVER an error or wrong bytes.
 ///
-/// dm-dust is not present in every kernel (the Lima 6.8 arm64 generic kernel
-/// does not ship it, even with `linux-modules-extra` installed). When the
-/// module is unavailable this test prints a clear SKIP and returns Ok; the
-/// nightly silent-corruption (adoption) contract is carried by
-/// [`dm_fallback_random_corruption_scrub`].
+/// Fails closed if the `dm-dust` kernel target is unavailable.
 #[test]
 #[ignore]
 fn dm_dust_silent_bad_sectors() {
     env_logger::try_init().ok();
 
-    if !dm_target_available("dust") {
-        eprintln!(
-            "SKIP dm_dust_silent_bad_sectors: dm-dust target unavailable in this kernel \
-             (modprobe dm-dust failed / target not registered). The nightly \
-             backing-corruption contract is covered by dm_fallback_random_corruption_scrub."
-        );
-        return;
-    }
+    assert!(
+        dm_target_available("dust"),
+        "dm-dust target unavailable in this kernel (modprobe dm-dust failed / target not registered)"
+    );
 
     // --- dm-dust is available: run the real bad-sector degraded-read test. ---
     let scratch = tempfile::Builder::new()
@@ -245,10 +256,10 @@ fn dm_dust_silent_bad_sectors() {
     let d0 = dir.join("data0.img");
     let d1_backing = dir.join("data1_dust.img");
     let p0 = dir.join("parity0.img");
-    make_sized_file(&d0, data_backing_len(RAW_DISK)).expect("create data0");
-    make_sized_file(&d1_backing, data_backing_len(RAW_DISK)).expect("create data1 backing");
+    create_sized_file(&d0, data_backing_len(RAW_DISK)).expect("create data0");
+    create_sized_file(&d1_backing, data_backing_len(RAW_DISK)).expect("create data1 backing");
     // Covers the max usable data len + the tail metadata reserve (intent log).
-    make_sized_file(&p0, parity_backing_len(RAW_DISK, RIG_REGION_SIZE)).expect("create parity0");
+    create_sized_file(&p0, parity_backing_len(RAW_DISK, RIG_REGION_SIZE)).expect("create parity0");
 
     let loopdev = LoopDev::attach(&d1_backing, false).expect("losetup dust backing");
     let sectors = blockdev_getsz(loopdev.path()).expect("getsz loop device");
@@ -308,13 +319,12 @@ fn dm_dust_silent_bad_sectors() {
     let dev1 = DiskRef::Data(1);
     flush_bufs(&vdev1).expect("flushbufs dust vdev");
 
-    match read_dev(&vdev1, off, mark.len()) {
-        Ok(got) => assert_eq!(
-            got, mark,
-            "dust-backed vdev must reconstruct the original marker, never wrong bytes"
-        ),
-        Err(e) => log::info!("dust read returned a clean error (acceptable): {e:#}"),
-    }
+    let got = read_dev(&vdev1, off, mark.len())
+        .expect("dust-backed vdev degraded read must reconstruct the original marker");
+    assert_eq!(
+        got, mark,
+        "dust-backed vdev must reconstruct the original marker, never wrong bytes"
+    );
 
     // Reading the bad sectors fails d1 cleanly, and the coordinator refuses
     // scrub on a degraded array. Verify d1 failed, replace/rebuild it onto a
@@ -326,7 +336,7 @@ fn dm_dust_silent_bad_sectors() {
         "reading dm-dust bad sectors must fail d1"
     );
     let spare = dir.join("spare_data1.img");
-    make_sized_file(&spare, data_backing_len(RAW_DISK)).expect("create spare");
+    create_sized_file(&spare, data_backing_len(RAW_DISK)).expect("create spare");
     handle
         .replace("data-1", &spare)
         .expect("replace failed dust member");
@@ -343,9 +353,12 @@ fn dm_dust_silent_bad_sectors() {
     let summary = handle
         .scrub()
         .expect("scrub must complete after replacing dust member");
-    assert!(
-        summary.scrub_report().unwrap().progress.total > 0,
-        "scrub covered no granules"
+    let report = summary.scrub_report().expect("scrub report");
+    assert!(report.progress.total > 0, "scrub covered no granules");
+    assert!(!report.aborted, "post-dust scrub was aborted: {summary:?}");
+    assert_eq!(
+        report.repaired_parity, 0,
+        "rebuilt array must be codeword-consistent, got {summary:?}"
     );
     log::info!("post-dust scrub: {summary:?}");
 
@@ -461,7 +474,7 @@ fn dm_fallback_random_corruption_scrub() {
     // not repaired in place).
     for off in &offs {
         assert_eq!(
-            read_file_region(rig.data_backing(1), GPT_PAYLOAD_OFFSET + *off, MARK_LEN)
+            read_dev(rig.data_backing(1), GPT_PAYLOAD_OFFSET + *off, MARK_LEN)
                 .expect("read backing"),
             expected_garbage,
             "vdev1 backing at {off:#x} must still hold the corrupted (adopted) bytes"
@@ -502,9 +515,9 @@ fn dm_error_runtime_failure_persisted_then_reattached() {
     let d0 = dir.join("data0.img");
     let d1 = dir.join("data1.img");
     let p0_backing = dir.join("parity0_error.img");
-    make_sized_file(&d0, data_backing_len(RAW_DISK)).expect("create data0");
-    make_sized_file(&d1, data_backing_len(RAW_DISK)).expect("create data1");
-    make_sized_file(&p0_backing, parity_backing_len(RAW_DISK, RIG_REGION_SIZE))
+    create_sized_file(&d0, data_backing_len(RAW_DISK)).expect("create data0");
+    create_sized_file(&d1, data_backing_len(RAW_DISK)).expect("create data1");
+    create_sized_file(&p0_backing, parity_backing_len(RAW_DISK, RIG_REGION_SIZE))
         .expect("create parity0 backing");
 
     // loop + dm declared before `handle`s so the array drops first.
@@ -678,34 +691,6 @@ fn exercise_vdev(dev: &Path, wl: &WorkloadConfig) -> Result<()> {
     Ok(())
 }
 
-/// Write `data` at `off` to a raw block device and FLUSH it (sync_all issues a
-/// ublk FLUSH → array flush of data + parity, so the bytes are durable and the
-/// covering region is marked dirty).
-fn write_marker(dev: &Path, off: u64, data: &[u8]) -> Result<()> {
-    let mut f = OpenOptions::new()
-        .write(true)
-        .open(dev)
-        .with_context(|| format!("open {} for marker write", dev.display()))?;
-    f.seek(SeekFrom::Start(off)).context("seek")?;
-    f.write_all(data).context("write marker")?;
-    f.sync_all().context("sync_all (issues FLUSH)")?;
-    Ok(())
-}
-
-/// Read `len` bytes at `off` from a raw block device (or regular file).
-fn read_dev(dev: &Path, off: u64, len: usize) -> Result<Vec<u8>> {
-    let mut f = File::open(dev).with_context(|| format!("open {}", dev.display()))?;
-    f.seek(SeekFrom::Start(off)).context("seek")?;
-    let mut buf = vec![0u8; len];
-    f.read_exact(&mut buf).context("read")?;
-    Ok(buf)
-}
-
-/// Read `len` bytes at `off` from a regular file (backing-file inspection).
-fn read_file_region(path: &Path, off: u64, len: usize) -> Result<Vec<u8>> {
-    read_dev(path, off, len)
-}
-
 /// The deterministic garbage pattern [`corrupt_backing`] writes (exposed so
 /// tests can assert the corrupted bytes are served/kept verbatim).
 fn garbage(len: usize) -> Vec<u8> {
@@ -727,47 +712,9 @@ fn corrupt_backing(path: &Path, off: u64, len: usize) -> Result<()> {
     Ok(())
 }
 
-/// Invalidate a block device's buffer cache so the next read genuinely reaches
-/// the array (rather than returning bytes cached before we changed the disk).
-fn flush_bufs(dev: &Path) -> Result<()> {
-    let status = Command::new("blockdev")
-        .arg("--flushbufs")
-        .arg(dev)
-        .status()
-        .context("run blockdev --flushbufs")?;
-    anyhow::ensure!(
-        status.success(),
-        "blockdev --flushbufs failed on {}",
-        dev.display()
-    );
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
-// Array start / status helpers
+// Array status helpers
 // ---------------------------------------------------------------------------
-
-/// Start the array from explicit member device paths, retrying a few times:
-/// discovery reads anchors/config through the (possibly flakey) member
-/// devices, so a transient down-window EIO can fail an individual attempt.
-fn start_with_retry(
-    devices: &[PathBuf],
-    opts: &ferraid_datapath::coordinator::StartOptions,
-    attempts: u32,
-) -> Result<ArrayHandle> {
-    let mut last = None;
-    for i in 0..attempts {
-        match array_target::start_array_with_options(devices, opts.clone()) {
-            Ok(h) => return Ok(h),
-            Err(e) => {
-                log::warn!("start attempt {} failed: {e:#}", i + 1);
-                last = Some(e);
-                std::thread::sleep(Duration::from_secs(2));
-            }
-        }
-    }
-    Err(last.unwrap())
-}
 
 /// The current health of member `disk`, if the status query succeeds.
 fn member_health(handle: &ArrayHandle, disk: DiskRef) -> Option<DiskHealth> {
@@ -835,160 +782,4 @@ fn storm_raw_writes(
         failed = member_health(handle, disk) == Some(DiskHealth::Failed);
     }
     Ok(StormOutcome { ok, eio, failed })
-}
-
-// ---------------------------------------------------------------------------
-// device-mapper / loop plumbing (all run as root under the conformance recipe)
-// ---------------------------------------------------------------------------
-
-/// Create a zeroed regular file sized to exactly `len` bytes.
-fn make_sized_file(path: &Path, len: u64) -> Result<()> {
-    let f = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)
-        .with_context(|| format!("create {}", path.display()))?;
-    f.set_len(len)
-        .with_context(|| format!("size {} to {len} bytes", path.display()))?;
-    Ok(())
-}
-
-/// A process-unique device-mapper name.
-fn unique_name(prefix: &str) -> String {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("{prefix}-{}-{nanos}", std::process::id())
-}
-
-/// Run a command, requiring success; returns its trimmed stdout.
-fn run_stdout(cmd: &mut Command) -> Result<String> {
-    let out = cmd.output().with_context(|| format!("spawn {cmd:?}"))?;
-    anyhow::ensure!(
-        out.status.success(),
-        "{cmd:?} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
-/// Whether device-mapper target `name` is usable: try to load its module, then
-/// check the kernel's registered target list.
-fn dm_target_available(name: &str) -> bool {
-    let _ = Command::new("modprobe").arg(format!("dm-{name}")).status();
-    match Command::new("dmsetup").arg("targets").output() {
-        Ok(out) => String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .any(|l| l.split_whitespace().next() == Some(name)),
-        Err(_) => false,
-    }
-}
-
-/// The 512-byte sector count of a block device (`blockdev --getsz`).
-fn blockdev_getsz(dev: &Path) -> Result<u64> {
-    let s = run_stdout(Command::new("blockdev").arg("--getsz").arg(dev))?;
-    s.parse::<u64>()
-        .with_context(|| format!("parse sector count {s:?}"))
-}
-
-/// RAII device-mapper device: `dmsetup create` on construct, `dmsetup remove
-/// --retry` on drop (retried, since udev may hold it momentarily).
-struct DmDevice {
-    name: String,
-}
-
-impl DmDevice {
-    fn create(name: &str, table: &str) -> Result<Self> {
-        let out = Command::new("dmsetup")
-            .arg("create")
-            .arg(name)
-            .arg("--table")
-            .arg(table)
-            .output()
-            .context("spawn dmsetup create")?;
-        anyhow::ensure!(
-            out.status.success(),
-            "dmsetup create {name} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let dev = Self {
-            name: name.to_string(),
-        };
-        // Wait for the /dev/mapper node to appear.
-        let node = dev.path();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !node.exists() {
-            anyhow::ensure!(
-                Instant::now() < deadline,
-                "dm node {} did not appear",
-                node.display()
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        Ok(dev)
-    }
-
-    fn path(&self) -> PathBuf {
-        PathBuf::from(format!("/dev/mapper/{}", self.name))
-    }
-
-    /// Replace the device's table (suspend → reload → resume). Callers swap
-    /// tables only while no array holds the device open.
-    fn reload(&self, table: &str) -> Result<()> {
-        for args in [
-            vec!["suspend", self.name.as_str()],
-            vec!["reload", self.name.as_str(), "--table", table],
-            vec!["resume", self.name.as_str()],
-        ] {
-            let out = Command::new("dmsetup")
-                .args(&args)
-                .output()
-                .with_context(|| format!("spawn dmsetup {args:?}"))?;
-            anyhow::ensure!(
-                out.status.success(),
-                "dmsetup {args:?} failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-        Ok(())
-    }
-
-    /// Send a `dmsetup message` to the target (sector 0).
-    fn message(&self, msg: &str) -> Result<()> {
-        let out = Command::new("dmsetup")
-            .arg("message")
-            .arg(&self.name)
-            .arg("0")
-            .args(msg.split_whitespace())
-            .output()
-            .context("spawn dmsetup message")?;
-        anyhow::ensure!(
-            out.status.success(),
-            "dmsetup message {msg:?} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        Ok(())
-    }
-}
-
-impl Drop for DmDevice {
-    fn drop(&mut self) {
-        for _ in 0..20 {
-            let ok = Command::new("dmsetup")
-                .arg("remove")
-                .arg("--retry")
-                .arg(&self.name)
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if ok {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-        log::warn!("failed to remove dm device {}", self.name);
-    }
 }

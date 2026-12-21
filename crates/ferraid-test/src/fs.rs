@@ -153,3 +153,53 @@ pub fn mount_loop_ro_slice(
         unmounted: false,
     })
 }
+
+/// Mount a block device read-only with `norecovery` so cleanly-unmounted XFS
+/// devices can be mounted without writing to the XFS log.
+pub fn mount_ro_norecovery(device: &Path, mount_point: &Path) -> Result<MountGuard> {
+    log::info!(
+        "Mounting {} read-only (norecovery) at {}",
+        device.display(),
+        mount_point.display()
+    );
+
+    let output = Command::new("mount")
+        .arg("-o")
+        .arg("ro,norecovery")
+        .arg(device)
+        .arg(mount_point)
+        .output()
+        .context("failed to run mount -o ro,norecovery")?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("mount -o ro,norecovery failed: {}", stderr);
+    }
+
+    Ok(MountGuard {
+        mount_point: mount_point.to_path_buf(),
+        unmounted: false,
+    })
+}
+
+/// Bind-mount `source` at `target`. Returns a [`MountGuard`] that unmounts on drop.
+pub fn bind_mount(source: &Path, target: &Path) -> Result<MountGuard> {
+    log::info!("Bind-mounting {} at {}", source.display(), target.display());
+
+    let output = Command::new("mount")
+        .arg("--bind")
+        .arg(source)
+        .arg(target)
+        .output()
+        .context("failed to run mount --bind")?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("mount --bind failed: {}", stderr);
+    }
+
+    Ok(MountGuard {
+        mount_point: target.to_path_buf(),
+        unmounted: false,
+    })
+}

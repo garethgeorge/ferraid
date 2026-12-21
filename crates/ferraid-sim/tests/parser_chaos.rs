@@ -47,7 +47,6 @@ use ferraid_sim::testkit::drive;
 use ferraid_sim::{SimDev, SimExecutor, substream};
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
-use xxhash_rust::xxh3::xxh3_128;
 
 const PAGE: u64 = PAGE_SIZE as u64;
 const CONFIG_BYTES: u64 = CONFIG_MIN_BYTES;
@@ -117,9 +116,7 @@ fn sample_rebuild_state() -> RebuildState {
 
 /// Stamp a valid XXH3-128 SealedPage trailer onto an arbitrary 4096-byte page buffer.
 fn stamp_sealed_trailer(page: &mut [u8]) {
-    assert_eq!(page.len(), PAGE_SIZE);
-    let digest = xxh3_128(&page[..SEALED_BODY_LEN]).to_le_bytes();
-    page[SEALED_BODY_LEN..PAGE_SIZE].copy_from_slice(&digest);
+    ferraid_sim::parser_fuzz::structured::stamp_sealed_trailer(page);
 }
 
 /// Mutate a byte buffer with deterministic structure-unaware perturbations

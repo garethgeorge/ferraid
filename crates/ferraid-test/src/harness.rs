@@ -1,8 +1,12 @@
 //! Shared root-conformance test helpers: quiesced-ublk cleanup, IPC ping /
-//! rebuild / device-teardown waiters, and RAII loopback block devices.
+//! rebuild / device-teardown waiters, RAII loopback & device-mapper devices,
+//! child-daemon supervision, and raw block-device marker helpers.
 
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -12,6 +16,7 @@ use ferraid_core::disk_ref::DiskRef;
 use ferraid_datapath::disk::pool_lock;
 use ferraid_datapath::ublk::array_target::{self, ArrayHandle};
 use ferraid_proto::rpc::{RpcRequest, RpcResponse};
+use ferraid_proto::status::{EventKind, StopPhaseKind};
 
 /// Best-effort cleanup of any quiesced ublk devices recorded in `run_dir` after
 /// a simulated crash or killed daemon child.
@@ -128,8 +133,33 @@ impl LoopDev {
         })
     }
 
+    pub fn attach_partscan(backing: &Path) -> Result<Self> {
+        Self::attach(backing, true)
+    }
+
+    pub fn attach_raw(backing: &Path) -> Result<Self> {
+        Self::attach(backing, false)
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Wait for kernel partition node `<loop>p<n>` to appear after `--partscan`.
+    pub fn wait_part(&self, part_num: u32) -> Result<PathBuf> {
+        let p = PathBuf::from(format!("{}p{part_num}", self.path.display()));
+        let _ = Command::new("udevadm").arg("settle").status();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !p.exists() {
+            if Instant::now() >= deadline {
+                bail!(
+                    "partition node {} did not appear after losetup --partscan",
+                    p.display()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(p)
     }
 }
 
@@ -149,4 +179,549 @@ impl Drop for LoopDev {
         }
         log::warn!("failed to detach loop device {}", self.path.display());
     }
+}
+
+// ---------------------------------------------------------------------------
+// Device-mapper helpers
+// ---------------------------------------------------------------------------
+
+/// Run a command, requiring success; returns its trimmed stdout.
+fn run_stdout(cmd: &mut Command) -> Result<String> {
+    let out = cmd.output().with_context(|| format!("spawn {cmd:?}"))?;
+    ensure!(
+        out.status.success(),
+        "{cmd:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// A process-unique device-mapper name.
+pub fn unique_name(prefix: &str) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{prefix}-{}-{nanos}", std::process::id())
+}
+
+/// Whether device-mapper target `name` is usable: try to load its module, then
+/// check the kernel's registered target list.
+pub fn dm_target_available(name: &str) -> bool {
+    let _ = Command::new("modprobe").arg(format!("dm-{name}")).status();
+    match Command::new("dmsetup").arg("targets").output() {
+        Ok(out) => String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(|l| l.split_whitespace().next() == Some(name)),
+        Err(_) => false,
+    }
+}
+
+/// The 512-byte sector count of a block device (`blockdev --getsz`).
+pub fn blockdev_getsz(dev: &Path) -> Result<u64> {
+    let s = run_stdout(Command::new("blockdev").arg("--getsz").arg(dev))?;
+    s.parse::<u64>()
+        .with_context(|| format!("parse sector count {s:?}"))
+}
+
+/// RAII device-mapper device: `dmsetup create` on construct, `dmsetup remove
+/// --retry` on drop (retried, since udev may hold it momentarily).
+pub struct DmDevice {
+    name: String,
+}
+
+impl DmDevice {
+    pub fn create(name: &str, table: &str) -> Result<Self> {
+        let out = Command::new("dmsetup")
+            .arg("create")
+            .arg(name)
+            .arg("--table")
+            .arg(table)
+            .output()
+            .context("spawn dmsetup create")?;
+        ensure!(
+            out.status.success(),
+            "dmsetup create {name} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let dev = Self {
+            name: name.to_string(),
+        };
+        let node = dev.path();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !node.exists() {
+            ensure!(
+                Instant::now() < deadline,
+                "dm node {} did not appear",
+                node.display()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(dev)
+    }
+
+    pub fn path(&self) -> PathBuf {
+        PathBuf::from(format!("/dev/mapper/{}", self.name))
+    }
+
+    /// Replace the device's table (suspend -> reload -> resume). Works both
+    /// offline and while a daemon holds the device open under live IO.
+    ///
+    /// Retried: `dmsetup suspend`'s flush can consume a ONE-SHOT stale
+    /// writeback error latched on the bdev mapping during a previous
+    /// error-table window ("lost async page write" sets `AS_EIO`, and the
+    /// first flusher to sample it eats an EIO once). A failed attempt is
+    /// unfrozen with a best-effort `resume` before retrying.
+    pub fn reload(&self, table: &str) -> Result<()> {
+        let mut last = None;
+        for attempt in 0..5 {
+            if attempt > 0 {
+                let _ = Command::new("dmsetup")
+                    .args(["resume", self.name.as_str()])
+                    .status();
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            match self.reload_once(table) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    log::warn!("dm reload attempt {} failed: {e:#}", attempt + 1);
+                    last = Some(e);
+                }
+            }
+        }
+        Err(last.unwrap().context("dm reload failed after retries"))
+    }
+
+    fn reload_once(&self, table: &str) -> Result<()> {
+        for args in [
+            vec!["suspend", self.name.as_str()],
+            vec!["reload", self.name.as_str(), "--table", table],
+            vec!["resume", self.name.as_str()],
+        ] {
+            let out = Command::new("dmsetup")
+                .args(&args)
+                .output()
+                .with_context(|| format!("spawn dmsetup {args:?}"))?;
+            ensure!(
+                out.status.success(),
+                "dmsetup {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        Ok(())
+    }
+
+    /// Send a `dmsetup message` to the target (sector 0).
+    pub fn message(&self, msg: &str) -> Result<()> {
+        let out = Command::new("dmsetup")
+            .arg("message")
+            .arg(&self.name)
+            .arg("0")
+            .args(msg.split_whitespace())
+            .output()
+            .context("spawn dmsetup message")?;
+        ensure!(
+            out.status.success(),
+            "dmsetup message {msg:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(())
+    }
+}
+
+impl Drop for DmDevice {
+    fn drop(&mut self) {
+        for _ in 0..20 {
+            let ok = Command::new("dmsetup")
+                .arg("remove")
+                .arg("--retry")
+                .arg(&self.name)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if ok {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        log::warn!("failed to remove dm device {}", self.name);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Child-daemon supervision & stdout parsing
+// ---------------------------------------------------------------------------
+
+/// Extract the first `/dev/ublkbN` token from a daemon stdout line, if any.
+pub fn parse_vdev_path(line: &str) -> Option<String> {
+    let idx = line.find("/dev/ublkb")?;
+    let rest = &line[idx..];
+    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    Some(rest[..end].to_string())
+}
+
+/// Parse the numeric device id out of a `/dev/ublkbN` path.
+pub fn dev_id_from_path(path: impl AsRef<Path>) -> Option<i32> {
+    path.as_ref()
+        .to_str()?
+        .strip_prefix("/dev/ublkb")?
+        .parse()
+        .ok()
+}
+
+/// Forward a child's stdout/stderr to the test log, teeing stdout lines to a
+/// channel so a caller can watch for the online/vdev banner.
+pub fn pipe_child_output(child: &mut Child) -> mpsc::Receiver<String> {
+    if let Some(stderr) = child.stderr.take() {
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                log::info!("[daemon stderr] {line}");
+            }
+        });
+    }
+    let (tx, rx) = mpsc::channel::<String>();
+    if let Some(stdout) = child.stdout.take() {
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                log::info!("[daemon stdout] {line}");
+                let _ = tx.send(line);
+            }
+        });
+    }
+    rx
+}
+
+/// Clean stop via single-reply `Stop` + `Events` polling until
+/// `StopPhaseKind::Complete` or socket disconnect.
+pub fn stop_via_events(socket: &Path, timeout_ms: u64) -> Result<()> {
+    let mut cursor = match ipc::request(
+        socket,
+        &RpcRequest::Events {
+            since_seq: None,
+            limit: Some(0),
+            wait_ms: None,
+        },
+    ) {
+        Ok(RpcResponse::Events { latest_seq, .. }) => Some(latest_seq),
+        _ => None,
+    };
+
+    match ipc::request(
+        socket,
+        &RpcRequest::Stop {
+            force: false,
+            timeout_ms,
+        },
+    )
+    .context("stop rpc")?
+    {
+        RpcResponse::Accepted { .. } | RpcResponse::Ok => {}
+        other => bail!("stop must be accepted, got {other:?}"),
+    }
+
+    let client = ipc::IpcClient::new(socket);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.saturating_add(5_000));
+    loop {
+        ensure!(
+            Instant::now() < deadline,
+            "timed out waiting for StopPhaseKind::Complete on {}",
+            socket.display()
+        );
+        match client.events(cursor, None, Some(250)) {
+            Ok(reply) => {
+                for ev in &reply.events {
+                    match &ev.kind {
+                        EventKind::StopPhase {
+                            phase: StopPhaseKind::Complete,
+                            ..
+                        } => return Ok(()),
+                        EventKind::StopFailed { error } => {
+                            bail!("stop failed: {error}");
+                        }
+                        _ => {}
+                    }
+                }
+                let max_seq = reply.events.last().map_or(0, |e| e.seq);
+                cursor = Some(cursor.unwrap_or(0).max(reply.latest_seq).max(max_seq));
+            }
+            Err(e) if e.is_disconnected() => return Ok(()),
+            Err(e) => bail!("poll events during stop failed: {e}"),
+        }
+    }
+}
+
+/// A running `ferraid up --foreground` child, capturing its online banner,
+/// published `/dev/ublkbN` vdev paths, and control socket path. `Drop` kills
+/// and reaps the child, cleans up quiesced ublk devices in `run_dir`, and
+/// unlinks the socket file so panicking tests never leak resources.
+pub struct DaemonChild {
+    pub child: Child,
+    pub online_line: String,
+    pub vdev_paths: Vec<String>,
+    pub run_dir: PathBuf,
+    pub socket_path: Option<PathBuf>,
+}
+
+impl DaemonChild {
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn(
+        binary: &Path,
+        pool: &str,
+        devices: &[PathBuf],
+        run_dir: &Path,
+        host_config_dir: &Path,
+        var_dir: Option<&Path>,
+        fallback_socket: Option<PathBuf>,
+        num_vdevs: usize,
+        require_online: bool,
+        require_socket: bool,
+        timeout: Duration,
+    ) -> Result<Self> {
+        Self::spawn_with_args(
+            binary,
+            pool,
+            devices,
+            run_dir,
+            host_config_dir,
+            &[],
+            var_dir,
+            fallback_socket,
+            num_vdevs,
+            require_online,
+            require_socket,
+            timeout,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with_args(
+        binary: &Path,
+        pool: &str,
+        devices: &[PathBuf],
+        run_dir: &Path,
+        host_config_dir: &Path,
+        extra_args: &[&str],
+        var_dir: Option<&Path>,
+        fallback_socket: Option<PathBuf>,
+        num_vdevs: usize,
+        require_online: bool,
+        require_socket: bool,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let mut cmd = Command::new(binary);
+        cmd.arg("up")
+            .arg(pool)
+            .arg("--foreground")
+            .arg("--run-dir")
+            .arg(run_dir)
+            .arg("--host-config-dir")
+            .arg(host_config_dir);
+        for extra in extra_args {
+            cmd.arg(extra);
+        }
+        for d in devices {
+            cmd.arg("--device").arg(d);
+        }
+        if let Some(var_dir) = var_dir {
+            cmd.env("FERRAID_VAR_DIR", var_dir);
+        }
+        Self::spawn_cmd(
+            cmd,
+            run_dir.to_path_buf(),
+            fallback_socket,
+            num_vdevs,
+            require_online,
+            require_socket,
+            timeout,
+        )
+    }
+
+    pub fn spawn_scan(
+        binary: &Path,
+        pool: &str,
+        scan_dir: &Path,
+        run_dir: &Path,
+        host_config_dir: &Path,
+        num_vdevs: usize,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let mut cmd = Command::new(binary);
+        cmd.arg("up")
+            .arg(pool)
+            .arg("--foreground")
+            .arg("--scan-dir")
+            .arg(scan_dir)
+            .arg("--run-dir")
+            .arg(run_dir)
+            .arg("--host-config-dir")
+            .arg(host_config_dir);
+        Self::spawn_cmd(
+            cmd,
+            run_dir.to_path_buf(),
+            None,
+            num_vdevs,
+            true,
+            true,
+            timeout,
+        )
+    }
+
+    pub fn spawn_cmd(
+        mut cmd: Command,
+        run_dir: PathBuf,
+        fallback_socket: Option<PathBuf>,
+        num_vdevs: usize,
+        require_online: bool,
+        require_socket: bool,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let mut child = cmd
+            .env("RUST_LOG", "info")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("spawn ferraid up --foreground")?;
+
+        let rx = pipe_child_output(&mut child);
+        let mut me = Self {
+            child,
+            online_line: String::new(),
+            vdev_paths: Vec::with_capacity(num_vdevs),
+            run_dir,
+            socket_path: fallback_socket,
+        };
+        let mut saw_socket = !require_socket;
+        let deadline = Instant::now() + timeout;
+        while me.vdev_paths.len() < num_vdevs
+            || (require_online && me.online_line.is_empty())
+            || !saw_socket
+        {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .with_context(|| {
+                    format!(
+                        "daemon did not become ready in time (vdevs={}/{num_vdevs}, online={}, socket={saw_socket})",
+                        me.vdev_paths.len(),
+                        !me.online_line.is_empty()
+                    )
+                })?;
+            match rx.recv_timeout(remaining) {
+                Ok(line) => {
+                    if line.contains("' online") {
+                        me.online_line = line;
+                    } else if let Some(p) = line.strip_prefix("control socket: ") {
+                        me.socket_path = Some(PathBuf::from(p.trim()));
+                        saw_socket = true;
+                    } else if let Some(p) = parse_vdev_path(&line) {
+                        me.vdev_paths.push(p);
+                    }
+                }
+                Err(_) => bail!(
+                    "daemon stdout closed before becoming ready (vdevs={}/{num_vdevs}, online={}, socket={saw_socket})",
+                    me.vdev_paths.len(),
+                    !me.online_line.is_empty()
+                ),
+            }
+        }
+        Ok(me)
+    }
+
+    pub fn vdev(&self, i: usize) -> &str {
+        &self.vdev_paths[i]
+    }
+
+    pub fn dev_ids(&self) -> Vec<i32> {
+        self.vdev_paths
+            .iter()
+            .filter_map(dev_id_from_path)
+            .collect()
+    }
+
+    /// SIGKILL and reap the child, tearing down any quiesced ublk devices left
+    /// in `run_dir` so crash/restart tests start cleanly.
+    pub fn kill9(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        cleanup_quiesced_in_run_dir(&self.run_dir);
+    }
+
+    /// Clean stop via single-reply `Stop` + `Events` polling, then reap (bounded).
+    pub fn stop(self, socket: &Path) -> Result<()> {
+        stop_via_events(socket, 60_000).context("stop rpc")?;
+        self.wait_exit(Duration::from_secs(60))
+    }
+
+    pub fn wait_exit(mut self, timeout: Duration) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.child.try_wait().context("try_wait daemon")?.is_some() {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                bail!("daemon did not exit after stop");
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+impl Drop for DaemonChild {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        cleanup_quiesced_in_run_dir(&self.run_dir);
+        if let Some(p) = &self.socket_path {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Raw block-device & marker helpers
+// ---------------------------------------------------------------------------
+
+/// Invalidate a block device's buffer cache so the next read genuinely reaches
+/// the array rather than returning stale page-cache bytes.
+pub fn flush_bufs(dev: &Path) -> Result<()> {
+    let status = Command::new("blockdev")
+        .arg("--flushbufs")
+        .arg(dev)
+        .status()
+        .context("run blockdev --flushbufs")?;
+    ensure!(
+        status.success(),
+        "blockdev --flushbufs failed on {}",
+        dev.display()
+    );
+    Ok(())
+}
+
+/// Write `data` at `off` to a raw block device and FLUSH (`sync_all` -> ublk
+/// FLUSH -> array flush of data + parity), so the bytes are durable.
+pub fn write_marker(dev: &Path, off: u64, data: &[u8]) -> Result<()> {
+    let mut f = OpenOptions::new()
+        .write(true)
+        .open(dev)
+        .with_context(|| format!("open {} for marker write", dev.display()))?;
+    f.seek(SeekFrom::Start(off)).context("seek")?;
+    f.write_all(data).context("write marker")?;
+    f.sync_all().context("sync_all (issues FLUSH)")?;
+    Ok(())
+}
+
+/// Read `len` bytes at `off` from a raw block device or regular file.
+pub fn read_dev(dev: &Path, off: u64, len: usize) -> Result<Vec<u8>> {
+    let mut f = File::open(dev).with_context(|| format!("open {}", dev.display()))?;
+    f.seek(SeekFrom::Start(off)).context("seek")?;
+    let mut buf = vec![0u8; len];
+    f.read_exact(&mut buf).context("read")?;
+    Ok(buf)
+}
+
+/// Drop the buffer cache on `dev`, then read `len` bytes at `off`.
+pub fn read_marker_flushed(dev: &Path, off: u64, len: usize) -> Result<Vec<u8>> {
+    flush_bufs(dev)?;
+    read_dev(dev, off, len)
 }

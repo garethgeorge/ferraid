@@ -142,12 +142,11 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use ferraid_control::control::ipc;
@@ -158,6 +157,9 @@ use ferraid_proto::rpc::{RpcRequest, RpcResponse, StatusInfo};
 use ferraid_proto::status::ArrayState;
 use ferraid_test::array_rig::{
     RIG_REGION_SIZE, create_sized_file, data_backing_len, parity_backing_len,
+};
+use ferraid_test::harness::{
+    DaemonChild, DmDevice, LoopDev, dev_id_from_path, unique_name, wait_devices_gone,
 };
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
@@ -968,359 +970,6 @@ fn member_health(info: &StatusInfo, label: &str) -> Option<ferraid_core::array::
         .map(|m| m.health)
 }
 
-// ---------------------------------------------------------------------------
-// Child daemon (kill-safe; socket unlinked on drop) — the pool_cli variant
-// ---------------------------------------------------------------------------
-
-struct DaemonChild {
-    child: Child,
-    online_line: String,
-    vdev_paths: Vec<String>,
-    run_dir: PathBuf,
-    socket_path: PathBuf,
-}
-
-fn cleanup_quiesced_in_run_dir(run_dir: &Path) {
-    if let Ok(entries) = ferraid_datapath::disk::pool_lock::scan_runtime_pools(run_dir) {
-        for (dir, _) in entries {
-            let lock_path = dir.join(ferraid_datapath::disk::pool_lock::POOL_LOCK_FILENAME);
-            let upath = dir.join(ferraid_datapath::disk::pool_lock::UBLK_JSON_FILENAME);
-            if let Ok(lock) = ferraid_datapath::disk::pool_lock::PoolLockGuard::acquire(&lock_path)
-                && let Ok(Some(table)) = ferraid_datapath::disk::pool_lock::read_ublk_table(&upath)
-            {
-                let _ = ferraid_datapath::ublk::array_target::force_delete_quiesced_vdevs(
-                    &table, &lock,
-                );
-                let _ = ferraid_datapath::disk::pool_lock::remove_ublk_table(&upath);
-            }
-        }
-    }
-}
-
-impl DaemonChild {
-    fn spawn(
-        binary: &Path,
-        devices: &[PathBuf],
-        run_dir: &Path,
-        var_dir: &Path,
-        num_vdevs: usize,
-    ) -> Result<Self, String> {
-        let host_config_dir = var_dir.join("pools");
-        let mut cmd = Command::new(binary);
-        cmd.arg("up")
-            .arg(POOL)
-            .arg("--foreground")
-            .arg("--run-dir")
-            .arg(run_dir)
-            .arg("--host-config-dir")
-            .arg(&host_config_dir);
-        for d in devices {
-            cmd.arg("--device").arg(d);
-        }
-        let mut child = cmd
-            .env("FERRAID_VAR_DIR", var_dir)
-            .env("RUST_LOG", "info")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("spawn ferraid up --foreground: {e}"))?;
-
-        if let Some(stderr) = child.stderr.take() {
-            std::thread::spawn(move || {
-                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                    log::info!("[daemon stderr] {line}");
-                }
-            });
-        }
-        let stdout = match child.stdout.take() {
-            Some(s) => s,
-            None => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("child stdout missing".into());
-            }
-        };
-        let (tx, rx) = mpsc::channel::<String>();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                log::info!("[daemon stdout] {line}");
-                let _ = tx.send(line);
-            }
-        });
-
-        let mut me = Self {
-            child,
-            online_line: String::new(),
-            vdev_paths: Vec::with_capacity(num_vdevs),
-            run_dir: run_dir.to_path_buf(),
-            socket_path: PathBuf::new(),
-        };
-        let deadline = Instant::now() + Duration::from_secs(300);
-        while me.vdev_paths.len() < num_vdevs
-            || me.online_line.is_empty()
-            || me.socket_path.as_os_str().is_empty()
-        {
-            let remaining = match deadline.checked_duration_since(Instant::now()) {
-                Some(r) => r,
-                None => {
-                    return Err(format!(
-                        "daemon did not report {num_vdevs} vdevs + online line + socket in time (got {})",
-                        me.vdev_paths.len()
-                    ));
-                }
-            };
-            match rx.recv_timeout(remaining) {
-                Ok(line) => {
-                    if line.contains("' online (") {
-                        me.online_line = line;
-                    } else if let Some(p) = line.strip_prefix("control socket: ") {
-                        me.socket_path = PathBuf::from(p.trim());
-                    } else if let Some(idx) = line.find("/dev/ublkb") {
-                        let rest = &line[idx..];
-                        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-                        me.vdev_paths.push(rest[..end].to_string());
-                    }
-                }
-                Err(_) => {
-                    return Err(format!(
-                        "daemon stdout closed before reporting {num_vdevs} vdevs (got {})",
-                        me.vdev_paths.len()
-                    ));
-                }
-            }
-        }
-        Ok(me)
-    }
-
-    /// SIGKILL and reap — the mid-IO crash primitive.
-    fn kill9(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        cleanup_quiesced_in_run_dir(&self.run_dir);
-    }
-
-    fn wait_exit(mut self, timeout: Duration) -> Result<(), String> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return Ok(()),
-                Ok(None) => {}
-                Err(e) => return Err(format!("try_wait daemon: {e}")),
-            }
-            if Instant::now() >= deadline {
-                return Err("daemon did not exit after stop".into());
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    }
-}
-
-impl Drop for DaemonChild {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        cleanup_quiesced_in_run_dir(&self.run_dir);
-        let _ = std::fs::remove_file(&self.socket_path);
-    }
-}
-
-fn dev_id_from_path(path: &Path) -> Option<i32> {
-    path.to_str()?.strip_prefix("/dev/ublkb")?.parse().ok()
-}
-
-/// Best-effort wait for killed vdev nodes to vanish (kernel auto-delete; no
-/// USER_RECOVERY). Lingering nodes are logged, not fatal.
-fn wait_devices_gone(dev_ids: &[i32], timeout: Duration) {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let lingering: Vec<i32> = dev_ids
-            .iter()
-            .copied()
-            .filter(|id| Path::new(&format!("/dev/ublkb{id}")).exists())
-            .collect();
-        if lingering.is_empty() {
-            return;
-        }
-        if Instant::now() >= deadline {
-            log::warn!("ublk devices still present after daemon exit: {lingering:?}");
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
-// ---------------------------------------------------------------------------
-// dm / loop plumbing (RAII; same shape as dm_faults_conformance)
-// ---------------------------------------------------------------------------
-
-fn run_stdout(cmd: &mut Command) -> Result<String, String> {
-    let out = cmd.output().map_err(|e| format!("spawn {cmd:?}: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "{cmd:?} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
-struct LoopDev {
-    path: PathBuf,
-}
-
-impl LoopDev {
-    fn attach(backing: &Path) -> Result<Self, String> {
-        let path = run_stdout(
-            Command::new("losetup")
-                .arg("--find")
-                .arg("--show")
-                .arg(backing),
-        )?;
-        if path.is_empty() {
-            return Err("losetup returned no device".into());
-        }
-        Ok(Self {
-            path: PathBuf::from(path),
-        })
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for LoopDev {
-    fn drop(&mut self) {
-        for _ in 0..15 {
-            let ok = Command::new("losetup")
-                .arg("-d")
-                .arg(&self.path)
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if ok {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-        log::warn!("failed to detach loop device {}", self.path.display());
-    }
-}
-
-struct DmDevice {
-    name: String,
-}
-
-impl DmDevice {
-    fn create(name: &str, table: &str) -> Result<Self, String> {
-        let out = Command::new("dmsetup")
-            .arg("create")
-            .arg(name)
-            .arg("--table")
-            .arg(table)
-            .output()
-            .map_err(|e| format!("spawn dmsetup create: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "dmsetup create {name} failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            ));
-        }
-        let dev = Self {
-            name: name.to_string(),
-        };
-        let node = dev.path();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !node.exists() {
-            if Instant::now() >= deadline {
-                return Err(format!("dm node {} did not appear", node.display()));
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        Ok(dev)
-    }
-
-    fn path(&self) -> PathBuf {
-        PathBuf::from(format!("/dev/mapper/{}", self.name))
-    }
-
-    /// Replace the live table (suspend -> reload -> resume). Works while the
-    /// daemon holds the device open — that is the whole point: the member
-    /// dies (or heals) under live IO.
-    ///
-    /// Retried: `dmsetup suspend`'s flush can consume a ONE-SHOT stale
-    /// writeback error latched on the bdev mapping during a previous
-    /// error-table window ("lost async page write" sets AS_EIO, and the
-    /// first flusher to sample it eats an EIO once). A failed attempt is
-    /// unfrozen with a best-effort `resume` before retrying.
-    fn reload(&self, table: &str) -> Result<(), String> {
-        let mut last = String::new();
-        for attempt in 0..5 {
-            if attempt > 0 {
-                let _ = Command::new("dmsetup")
-                    .args(["resume", self.name.as_str()])
-                    .status();
-                std::thread::sleep(Duration::from_millis(300));
-            }
-            match self.reload_once(table) {
-                Ok(()) => return Ok(()),
-                Err(e) => {
-                    log::warn!("dm reload attempt {} failed: {e}", attempt + 1);
-                    last = e;
-                }
-            }
-        }
-        Err(format!("dm reload failed after retries: {last}"))
-    }
-
-    fn reload_once(&self, table: &str) -> Result<(), String> {
-        for args in [
-            vec!["suspend", self.name.as_str()],
-            vec!["reload", self.name.as_str(), "--table", table],
-            vec!["resume", self.name.as_str()],
-        ] {
-            let out = Command::new("dmsetup")
-                .args(&args)
-                .output()
-                .map_err(|e| format!("spawn dmsetup {args:?}: {e}"))?;
-            if !out.status.success() {
-                return Err(format!(
-                    "dmsetup {args:?} failed: {}",
-                    String::from_utf8_lossy(&out.stderr)
-                ));
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Drop for DmDevice {
-    fn drop(&mut self) {
-        for _ in 0..20 {
-            let ok = Command::new("dmsetup")
-                .arg("remove")
-                .arg("--retry")
-                .arg(&self.name)
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if ok {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-        log::warn!("failed to remove dm device {}", self.name);
-    }
-}
-
-fn unique_name(prefix: &str) -> String {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("{prefix}-{}-{nanos}", std::process::id())
-}
-
 /// Run the `ferraid` CLI binary (offline verbs), returning combined output;
 /// `Err` carries the output on a non-zero exit.
 fn cli(binary: &Path, var_dir: &Path, args: &[&std::ffi::OsStr]) -> Result<String, String> {
@@ -1452,9 +1101,22 @@ impl Driver<'_> {
     fn start_daemon(&mut self) -> Result<String, String> {
         let devices = self.device_list();
         let n = self.data_member_count();
-        let d = DaemonChild::spawn(&self.binary, &devices, &self.run_dir, &self.var_dir, n)?;
+        let d = DaemonChild::spawn(
+            &self.binary,
+            POOL,
+            &devices,
+            &self.run_dir,
+            &self.var_dir.join("pools"),
+            Some(&self.var_dir),
+            None,
+            n,
+            true,
+            true,
+            Duration::from_secs(300),
+        )
+        .map_err(|e| format!("{e:#}"))?;
         let online = d.online_line.clone();
-        self.socket = d.socket_path.clone();
+        self.socket = d.socket_path.clone().expect("daemon socket path");
         wait_for_ping(&self.socket, Duration::from_secs(60))?;
         {
             let mut m = self.sh.model.lock().unwrap();
@@ -1840,7 +1502,9 @@ impl Driver<'_> {
     /// and fully verify.
     fn op_dm_error(&mut self) -> Result<(), String> {
         self.wait_healthy(Duration::from_secs(180))?;
-        self.dm.reload(&self.error_table)?;
+        self.dm
+            .reload(&self.error_table)
+            .map_err(|e| format!("{e:#}"))?;
         self.tr("dm table -> error on p0's backing (live IO keeps hitting parity)".into());
         // Every guest write touches parity, so the member self-fails fast.
         let res = wait_status(
@@ -1851,7 +1515,10 @@ impl Driver<'_> {
         );
         // Heal the table on EVERY path — leaving it in error state would
         // poison the rest of the walk.
-        let heal = self.dm.reload(&self.linear_table);
+        let heal = self
+            .dm
+            .reload(&self.linear_table)
+            .map_err(|e| format!("{e:#}"));
         res?;
         heal?;
         self.tr("parity-0 self-failed on runtime EIO; table healed -> linear".into());
@@ -1950,7 +1617,8 @@ impl Driver<'_> {
                 .filter_map(|mm| dev_id_from_path(&mm.vdev))
                 .collect()
         };
-        d.wait_exit(Duration::from_secs(60))?;
+        d.wait_exit(Duration::from_secs(60))
+            .map_err(|e| format!("{e:#}"))?;
         wait_devices_gone(&dev_ids, Duration::from_secs(15));
         {
             let mut m = self.sh.model.lock().unwrap();
@@ -1989,7 +1657,8 @@ impl Driver<'_> {
                 .daemon
                 .take()
                 .ok_or_else(|| "add: no daemon".to_string())?;
-            d.wait_exit(Duration::from_secs(60))?;
+            d.wait_exit(Duration::from_secs(60))
+                .map_err(|e| format!("{e:#}"))?;
             {
                 let mut m = self.sh.model.lock().unwrap();
                 m.daemon_up = false;
@@ -2050,7 +1719,8 @@ impl Driver<'_> {
                 .daemon
                 .take()
                 .ok_or_else(|| "remove: no daemon".to_string())?;
-            d.wait_exit(Duration::from_secs(60))?;
+            d.wait_exit(Duration::from_secs(60))
+                .map_err(|e| format!("{e:#}"))?;
             {
                 let mut m = self.sh.model.lock().unwrap();
                 m.daemon_up = false;
@@ -2173,7 +1843,8 @@ impl Driver<'_> {
         self.verify_all_lanes(false, "final")?;
         rpc_stop_clean(&self.socket)?;
         if let Some(d) = self.daemon.take() {
-            d.wait_exit(Duration::from_secs(60))?;
+            d.wait_exit(Duration::from_secs(60))
+                .map_err(|e| format!("{e:#}"))?;
         }
 
         let counts: Vec<String> = self
@@ -2250,11 +1921,8 @@ fn dm_soak_random_walk() {
     // p0 sits behind loop + dm so its table can be swapped linear<->error
     // at runtime. Declared before the thread scope, after the scratch dir:
     // drop order is daemon (in scope) -> dm -> loop -> scratch.
-    let loopdev = LoopDev::attach(&p0_backing).expect("losetup p0 backing");
-    let sectors: u64 = run_stdout(Command::new("blockdev").arg("--getsz").arg(loopdev.path()))
-        .expect("blockdev --getsz")
-        .parse()
-        .expect("parse sector count");
+    let loopdev = LoopDev::attach(&p0_backing, false).expect("losetup p0 backing");
+    let sectors = ferraid_test::harness::blockdev_getsz(loopdev.path()).expect("blockdev --getsz");
     let dm_name = unique_name("ferraid-soak");
     let linear_table = format!("0 {sectors} linear {} 0", loopdev.path().display());
     let error_table = format!("0 {sectors} error");

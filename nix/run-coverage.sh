@@ -297,6 +297,7 @@ for obj in "${objects[@]:1}"; do
 done
 
 src_dirs=(
+  "$REPO_DIR/crates/ferraid-parity/src"
   "$REPO_DIR/crates/ferraid-core/src"
   "$REPO_DIR/crates/ferraid-proto/src"
   "$REPO_DIR/crates/ferraid-datapath/src"

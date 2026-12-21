@@ -245,4 +245,18 @@ mod tests {
         let huge_abs_err = sd_notify_to(Some(OsStr::new(&huge_abs)), "WATCHDOG=1").unwrap_err();
         assert!(huge_abs_err.to_string().contains("sun_path capacity"));
     }
+
+    #[test]
+    fn sd_notify_to_nonexistent_socket_fails_and_sanitizes_crlf() {
+        assert_eq!(
+            status_payload("line1\r\nline2\nline3"),
+            "STATUS=line1  line2 line3"
+        );
+        assert_eq!(ready_payload("up\r\nready"), "READY=1\nSTATUS=up  ready");
+        assert_eq!(stopping_payload("bye\rnow"), "STOPPING=1\nSTATUS=bye now");
+
+        let tmp = tempdir();
+        let missing = tmp.path().join("does-not-exist.sock");
+        assert!(sd_notify_to(Some(missing.as_os_str()), "READY=1").is_err());
+    }
 }

@@ -1277,4 +1277,53 @@ mod tests {
             })
         ));
     }
+
+    #[test]
+    fn online_plan_helpers_and_health_summary_cover_edge_cases() {
+        assert_eq!(
+            online_action_target_disk(&PlanAction::DiskFail {
+                disk: "data-0".into()
+            }),
+            Some("data-0")
+        );
+        assert_eq!(
+            online_action_target_disk(&PlanAction::DiskReplace {
+                disk: "data-0".into(),
+                new_dev: "/dev/sdc".into(),
+            }),
+            Some("data-0")
+        );
+        assert_eq!(
+            online_action_target_disk(&PlanAction::DiskReattach {
+                disk: "data-0".into()
+            }),
+            Some("data-0")
+        );
+        assert_eq!(
+            online_action_target_disk(&PlanAction::PoolRename {
+                pool: "tank".into(),
+                new_name: "vault".into(),
+            }),
+            None
+        );
+
+        let (healthy_parity, degraded) = count_health_summary([
+            (MemberRole::Data, DiskHealth::Healthy),
+            (MemberRole::Data, DiskHealth::Failed),
+            (MemberRole::Parity, DiskHealth::Healthy),
+            (MemberRole::Parity, DiskHealth::Absent),
+        ]);
+        assert_eq!(healthy_parity, 1);
+        assert_eq!(degraded, 2);
+
+        let snap = sample_snapshot(false, false);
+        let reattach = preview_online_plan(
+            &snap,
+            &PlanAction::DiskReattach {
+                disk: "data-0".into(),
+            },
+        )
+        .expect("reattach with recorded dev_path should plan cleanly");
+        assert_eq!(reattach.config_seqno, 7);
+    }
 }

@@ -1383,4 +1383,64 @@ mod tests {
         assert_eq!(opened.state.borrow().bitmap_pairs[1].live_slot(), 0);
         assert_eq!(opened.state.borrow().bitmap_pairs[1].epoch(), 1);
     }
+
+    #[test]
+    fn clean_shutdown_transitions_and_malformed_header_variants() {
+        let rc = 8u64;
+        let dev = MemDev::new(device_len_required(rc) as usize);
+        let params = IntentParams::new(UUID, PARITY_UUID, 4096, rc);
+        let log = block_on(IntentLog::create(dev.clone(), params.clone())).unwrap();
+        assert!(log.was_clean_shutdown());
+        assert!(!log.is_dirty(0));
+
+        // Marking a region dirty transitions was_clean_shutdown -> false.
+        block_on(log.mark_dirty(0..1)).unwrap();
+        assert!(!log.was_clean_shutdown());
+        assert!(log.is_dirty(0));
+
+        // Setting clean shutdown while dirty regions remain MUST be rejected.
+        assert_eq!(
+            block_on(log.set_clean_shutdown()),
+            Err(IntentError::DirtyRegionsPresent)
+        );
+
+        // Clearing all dirty regions allows set_clean_shutdown -> true;
+        // marking dirty again transitions was_clean_shutdown -> false.
+        block_on(log.clear_dirty(&[0])).unwrap();
+        block_on(log.set_clean_shutdown()).unwrap();
+        assert!(log.was_clean_shutdown());
+        block_on(log.mark_dirty(1..2)).unwrap();
+        assert!(!log.was_clean_shutdown());
+        drop(log);
+
+        // Malformed higher-epoch header variants (invalid clean_shutdown,
+        // non-zero reserved_tail, zero array_guid) are rejected cleanly and
+        // fall back to intact slot A.
+        let valid_a = SealedPage::seal_to_bytes(&IntentHeaderPage::new(&params, 1, false));
+        let mut cases = Vec::new();
+
+        let mut bad_clean = IntentHeaderPage::new(&params, 99, false);
+        bad_clean.clean_shutdown = 2;
+        cases.push(SealedPage::seal_to_bytes(&bad_clean));
+
+        let mut bad_tail = IntentHeaderPage::new(&params, 99, false);
+        bad_tail.reserved_tail[17] = 1;
+        cases.push(SealedPage::seal_to_bytes(&bad_tail));
+
+        let mut zero_guid = IntentHeaderPage::new(&params, 99, false);
+        zero_guid.array_guid = [0u8; 16];
+        cases.push(SealedPage::seal_to_bytes(&zero_guid));
+
+        for bad_b in cases {
+            let d = MemDev::new(device_len_required(rc) as usize);
+            {
+                let mut b = d.data.borrow_mut();
+                b[0..PAGE_SIZE].copy_from_slice(&valid_a);
+                b[PAGE_SIZE..2 * PAGE_SIZE].copy_from_slice(&bad_b);
+            }
+            let opened = block_on(IntentLog::open(d)).expect("intact slot A fallback");
+            assert_eq!(opened.params(), &params);
+            assert!(!opened.was_clean_shutdown());
+        }
+    }
 }

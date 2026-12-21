@@ -21,10 +21,9 @@
 //! failure path drops through a guard.
 
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -39,7 +38,8 @@ use ferraid_proto::status::ArrayState;
 use ferraid_test::array_rig::{ArrayRig, create_sized_file};
 use ferraid_test::fs::{self, FsType};
 use ferraid_test::harness::{
-    cleanup_quiesced_in_run_dir, wait_devices_gone, wait_for_ping, wait_rebuild_done,
+    DaemonChild, dev_id_from_path, read_marker_flushed, wait_devices_gone, wait_for_ping,
+    wait_rebuild_done, write_marker,
 };
 use ferraid_test::workload::{self, WorkloadConfig};
 
@@ -254,17 +254,22 @@ fn array_unclean_restart_recovers() {
     // Phase 1: run the real daemon and crash it.
     let mut daemon = DaemonChild::spawn(
         &binary,
+        "rig",
         &rig.device_paths(),
         rig.run_dir(),
-        &var_dir,
-        rig.control_socket(),
+        &var_dir.join("pools"),
+        Some(&var_dir),
+        Some(rig.control_socket().to_path_buf()),
         2,
+        false,
+        false,
+        Duration::from_secs(60),
     )
     .expect("spawn daemon");
     let dev_ids: Vec<i32> = daemon
         .vdev_paths
         .iter()
-        .filter_map(|p| dev_id_from_path(p))
+        .filter_map(dev_id_from_path)
         .collect();
     assert_eq!(
         dev_ids.len(),
@@ -311,7 +316,7 @@ fn array_unclean_restart_recovers() {
 
     // Crash: SIGKILL the daemon (no clean settle). Then reap it and wait for the
     // kernel to auto-delete the orphaned vdevs (no USER_RECOVERY set).
-    daemon.kill9().expect("kill daemon");
+    daemon.kill9();
     wait_devices_gone(&dev_ids, Duration::from_secs(10));
 
     // Phase 2: in-process re-assembly must run crash recovery.
@@ -752,39 +757,6 @@ fn spare_like(existing: &Path, name: &str) -> Result<PathBuf> {
     Ok(p)
 }
 
-/// Write `data` at `off` to a raw block device and FLUSH (sync_all → ublk
-/// FLUSH → array flush of data + parity), so the bytes are durable.
-fn write_durable_marker(dev: &Path, off: u64, data: &[u8]) -> Result<()> {
-    let mut f = OpenOptions::new()
-        .write(true)
-        .open(dev)
-        .with_context(|| format!("open {} for marker write", dev.display()))?;
-    f.seek(SeekFrom::Start(off)).context("seek")?;
-    f.write_all(data).context("write marker")?;
-    f.sync_all().context("sync_all (issues FLUSH)")?;
-    Ok(())
-}
-
-/// Read `len` bytes at `off` from a vdev block device, dropping the buffer
-/// cache first so the read genuinely reaches the array (not stale page cache).
-fn read_marker_flushed(dev: &Path, off: u64, len: usize) -> Result<Vec<u8>> {
-    let status = Command::new("blockdev")
-        .arg("--flushbufs")
-        .arg(dev)
-        .status()
-        .context("run blockdev --flushbufs")?;
-    anyhow::ensure!(
-        status.success(),
-        "blockdev --flushbufs failed on {}",
-        dev.display()
-    );
-    let mut f = File::open(dev).with_context(|| format!("open {}", dev.display()))?;
-    f.seek(SeekFrom::Start(off)).context("seek")?;
-    let mut buf = vec![0u8; len];
-    f.read_exact(&mut buf).context("read")?;
-    Ok(buf)
-}
-
 const G1_MARK_OFF: u64 = 8 * 1024 * 1024; // 8 MiB (granule-aligned, region 0)
 const G1_MARK_LEN: usize = 256 * 1024; // 256 KiB (4 granules)
 
@@ -817,11 +789,16 @@ fn array_kill9_mid_parity_rebuild_recovers() {
     let dev_ids: Vec<i32> = {
         let daemon = DaemonChild::spawn(
             &binary,
+            "rig",
             &rig.device_paths(),
             rig.run_dir(),
-            &var_dir,
-            rig.control_socket(),
+            &var_dir.join("pools"),
+            Some(&var_dir),
+            Some(rig.control_socket().to_path_buf()),
             2,
+            false,
+            false,
+            Duration::from_secs(60),
         )
         .expect("spawn daemon");
         let sock = rig.control_socket();
@@ -829,7 +806,7 @@ fn array_kill9_mid_parity_rebuild_recovers() {
 
         // Durable marker straight through vdev0 (data disk d0). It must survive
         // the crash + recovery + the whole re-replace below.
-        write_durable_marker(Path::new(&daemon.vdev_paths[0]), G1_MARK_OFF, &marker)
+        write_marker(Path::new(&daemon.vdev_paths[0]), G1_MARK_OFF, &marker)
             .expect("write marker through vdev0");
 
         // Fail p0 (parity — the recoverable flavor: the array keeps serving),
@@ -865,12 +842,12 @@ fn array_kill9_mid_parity_rebuild_recovers() {
         let dev_ids: Vec<i32> = daemon
             .vdev_paths
             .iter()
-            .filter_map(|p| dev_id_from_path(p))
+            .filter_map(dev_id_from_path)
             .collect();
         // Explicit kill -9 via the child; Drop would also do it, but we need
         // the devices gone before the in-process restart below.
         let mut daemon = daemon;
-        daemon.kill9().expect("kill daemon mid-rebuild");
+        daemon.kill9();
         dev_ids
     };
     wait_devices_gone(&dev_ids, Duration::from_secs(10));
@@ -1000,11 +977,16 @@ fn array_kill9_mid_data_rebuild_traps_restart() {
     let dev_ids: Vec<i32> = {
         let daemon = DaemonChild::spawn(
             &binary,
+            "rig",
             &rig.device_paths(),
             rig.run_dir(),
-            &var_dir,
-            rig.control_socket(),
+            &var_dir.join("pools"),
+            Some(&var_dir),
+            Some(rig.control_socket().to_path_buf()),
             2,
+            false,
+            false,
+            Duration::from_secs(60),
         )
         .expect("spawn daemon");
         let sock = rig.control_socket();
@@ -1040,10 +1022,10 @@ fn array_kill9_mid_data_rebuild_traps_restart() {
         let dev_ids: Vec<i32> = daemon
             .vdev_paths
             .iter()
-            .filter_map(|p| dev_id_from_path(p))
+            .filter_map(dev_id_from_path)
             .collect();
         let mut daemon = daemon;
-        daemon.kill9().expect("kill daemon mid-rebuild");
+        daemon.kill9();
         dev_ids
     };
     wait_devices_gone(&dev_ids, Duration::from_secs(10));
@@ -1197,7 +1179,7 @@ fn array_missing_failed_parity_standin() {
         // Guest writes still ack with one parity down (P-1 parity survives):
         // write a durable marker through vdev0 and read it back.
         let vdev0 = handle.vdevs()[0].bdev_path.clone();
-        write_durable_marker(&vdev0, G2_MARK_OFF, &marker).expect("guest write acks with stand-in");
+        write_marker(&vdev0, G2_MARK_OFF, &marker).expect("guest write acks with stand-in");
         assert_eq!(
             read_marker_flushed(&vdev0, G2_MARK_OFF, G2_MARK_LEN).expect("read back marker"),
             marker,
@@ -1301,124 +1283,6 @@ fn assert_file_all_zero(path: &Path) {
         }
         off += n as u64;
     }
-}
-
-// ---------------------------------------------------------------------------
-// Child-daemon helpers (used only by array_unclean_restart_recovers)
-// ---------------------------------------------------------------------------
-
-/// A running `ferraid up --foreground` child, plus the vdev block-device paths
-/// parsed from its stdout. `Drop` kills and reaps the child and tears down any
-/// quiesced ublk devices so a panicking test never leaks the daemon.
-struct DaemonChild {
-    child: Child,
-    vdev_paths: Vec<String>,
-    run_dir: PathBuf,
-    socket_path: PathBuf,
-}
-
-impl DaemonChild {
-    /// Spawn `binary up rig --foreground --run-dir <run_dir> --host-config-dir <var_dir>/pools --device <p>...`
-    /// and wait (bounded) until it prints `num_vdevs` vdev lines on stdout.
-    fn spawn(
-        binary: &Path,
-        devices: &[PathBuf],
-        run_dir: &Path,
-        var_dir: &Path,
-        socket: &Path,
-        num_vdevs: usize,
-    ) -> Result<Self> {
-        let host_config_dir = var_dir.join("pools");
-        let mut cmd = Command::new(binary);
-        cmd.arg("up")
-            .arg("rig")
-            .arg("--foreground")
-            .arg("--run-dir")
-            .arg(run_dir)
-            .arg("--host-config-dir")
-            .arg(&host_config_dir);
-        for d in devices {
-            cmd.arg("--device").arg(d);
-        }
-        let mut child = cmd
-            .env("FERRAID_VAR_DIR", var_dir)
-            .env("RUST_LOG", "info")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .with_context(|| format!("spawn daemon {}", binary.display()))?;
-
-        if let Some(stderr) = child.stderr.take() {
-            std::thread::spawn(move || {
-                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                    log::info!("[daemon stderr] {line}");
-                }
-            });
-        }
-
-        let stdout = child.stdout.take().context("child stdout missing")?;
-        let (tx, rx) = mpsc::channel::<String>();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                log::info!("[daemon stdout] {line}");
-                if let Some(p) = parse_vdev_path(&line) {
-                    let _ = tx.send(p);
-                }
-            }
-        });
-
-        let mut vdev_paths = Vec::with_capacity(num_vdevs);
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while vdev_paths.len() < num_vdevs {
-            let remaining = deadline
-                .checked_duration_since(Instant::now())
-                .context("timed out waiting for daemon to report vdevs")?;
-            match rx.recv_timeout(remaining) {
-                Ok(p) => vdev_paths.push(p),
-                Err(_) => anyhow::bail!(
-                    "daemon did not report {num_vdevs} vdevs in time (got {})",
-                    vdev_paths.len()
-                ),
-            }
-        }
-        Ok(Self {
-            child,
-            vdev_paths,
-            run_dir: run_dir.to_path_buf(),
-            socket_path: socket.to_path_buf(),
-        })
-    }
-
-    /// SIGKILL the child, reap it, and tear down any quiesced ublk devices left
-    /// by `UBLK_F_USER_RECOVERY` so in-process restart tests start cleanly.
-    fn kill9(&mut self) -> Result<()> {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        cleanup_quiesced_in_run_dir(&self.run_dir);
-        Ok(())
-    }
-}
-
-impl Drop for DaemonChild {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        cleanup_quiesced_in_run_dir(&self.run_dir);
-        let _ = std::fs::remove_file(&self.socket_path);
-    }
-}
-
-/// Extract the first `/dev/ublkbN` token from a daemon stdout line, if any.
-fn parse_vdev_path(line: &str) -> Option<String> {
-    let idx = line.find("/dev/ublkb")?;
-    let rest = &line[idx..];
-    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-    Some(rest[..end].to_string())
-}
-
-/// Parse the numeric device id out of a `/dev/ublkbN` path.
-fn dev_id_from_path(path: &str) -> Option<i32> {
-    path.strip_prefix("/dev/ublkb")?.parse().ok()
 }
 
 /// Locate the built `ferraid` binary. `cargo test -p ferraid-test` does not

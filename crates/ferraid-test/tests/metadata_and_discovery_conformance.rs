@@ -21,16 +21,14 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::os::unix::fs::{FileExt, symlink};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context as TaskContext, Poll, Waker};
-use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use ferraid_control::admin::pool_create::{CreateOptions, DataInitMode, format_pool_with_options};
 use ferraid_control::control::pool_service::discover_all_pools;
 use ferraid_core::array::DiskHealth;
@@ -68,6 +66,9 @@ use ferraid_datapath::disk::select::{PoolLocality, classify_pool_locality};
 use ferraid_datapath::ublk::array_target::start_array_with_options;
 use ferraid_test::array_rig::{RIG_REGION_SIZE, create_sized_file};
 use ferraid_test::fs::{self as test_fs, FsType};
+use ferraid_test::harness::{
+    DmDevice, LoopDev, blockdev_getsz, flush_bufs, read_dev, unique_name, write_marker,
+};
 use ferraid_test::workload::{self, WorkloadConfig};
 use sha2::{Digest, Sha256};
 
@@ -107,175 +108,6 @@ fn run_cmd_stdout(cmd: &mut Command) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// RAII loopback block device (`losetup --find --show [--partscan]`), detached
-/// with retries on drop so panics never leak loop nodes.
-struct LoopDev {
-    path: PathBuf,
-}
-
-impl LoopDev {
-    fn attach(backing: &Path, partscan: bool) -> Result<Self> {
-        let mut cmd = Command::new("losetup");
-        cmd.arg("--find").arg("--show");
-        if partscan {
-            cmd.arg("--partscan");
-        }
-        cmd.arg(backing);
-        let raw = run_cmd_stdout(&mut cmd)?;
-        ensure!(!raw.is_empty(), "losetup returned empty device path");
-        let _ = Command::new("udevadm")
-            .args(["settle", "--timeout=5"])
-            .status();
-        Ok(Self {
-            path: PathBuf::from(raw),
-        })
-    }
-
-    fn attach_partscan(backing: &Path) -> Result<Self> {
-        Self::attach(backing, true)
-    }
-
-    fn attach_raw(backing: &Path) -> Result<Self> {
-        Self::attach(backing, false)
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// Wait for kernel partition node `<loop>p<n>` to appear after `--partscan`.
-    fn wait_part(&self, part_num: u32) -> Result<PathBuf> {
-        let p = PathBuf::from(format!("{}p{part_num}", self.path.display()));
-        let _ = Command::new("udevadm").arg("settle").status();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !p.exists() {
-            if Instant::now() >= deadline {
-                bail!(
-                    "partition node {} did not appear after losetup --partscan",
-                    p.display()
-                );
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        Ok(p)
-    }
-}
-
-impl Drop for LoopDev {
-    fn drop(&mut self) {
-        for _ in 0..20 {
-            let ok = Command::new("losetup")
-                .arg("-d")
-                .arg(&self.path)
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if ok {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(150));
-        }
-        log::warn!("failed to detach loop device {}", self.path.display());
-    }
-}
-
-/// RAII device-mapper linear holder (`dmsetup create` / `dmsetup remove`).
-struct DmLinearGuard {
-    name: String,
-}
-
-impl DmLinearGuard {
-    fn create(prefix: &str, backing_dev: &Path) -> Result<Self> {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let name = format!("{prefix}-{}-{id}", std::process::id());
-        let sectors = run_cmd_stdout(Command::new("blockdev").arg("--getsz").arg(backing_dev))?;
-        let table = format!("0 {sectors} linear {} 0", backing_dev.display());
-        run_cmd_stdout(
-            Command::new("dmsetup")
-                .arg("create")
-                .arg(&name)
-                .arg("--table")
-                .arg(&table),
-        )?;
-        let node = PathBuf::from(format!("/dev/mapper/{name}"));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !node.exists() {
-            if Instant::now() >= deadline {
-                let _ = Command::new("dmsetup").args(["remove", &name]).status();
-                bail!("dm node {} did not appear", node.display());
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        Ok(Self { name })
-    }
-}
-
-impl Drop for DmLinearGuard {
-    fn drop(&mut self) {
-        for _ in 0..20 {
-            let ok = Command::new("dmsetup")
-                .args(["remove", &self.name])
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if ok {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(150));
-        }
-        log::warn!("failed to remove dm device {}", self.name);
-    }
-}
-
-/// RAII read-only mount (`mount -o ro,norecovery`) so cleanly-unmounted XFS
-/// devices can be mounted without writing to the XFS log.
-struct RoMountGuard {
-    mount_point: PathBuf,
-    unmounted: bool,
-}
-
-impl RoMountGuard {
-    fn mount_ro_norecovery(dev: &Path, mount_point: &Path) -> Result<Self> {
-        run_cmd_stdout(
-            Command::new("mount")
-                .arg("-o")
-                .arg("ro,norecovery")
-                .arg(dev)
-                .arg(mount_point),
-        )?;
-        Ok(Self {
-            mount_point: mount_point.to_path_buf(),
-            unmounted: false,
-        })
-    }
-
-    fn path(&self) -> &Path {
-        &self.mount_point
-    }
-
-    fn unmount(mut self) -> Result<()> {
-        self.do_unmount()
-    }
-
-    fn do_unmount(&mut self) -> Result<()> {
-        if self.unmounted {
-            return Ok(());
-        }
-        self.unmounted = true;
-        run_cmd_stdout(Command::new("umount").arg(&self.mount_point))?;
-        Ok(())
-    }
-}
-
-impl Drop for RoMountGuard {
-    fn drop(&mut self) {
-        if !self.unmounted {
-            let _ = self.do_unmount();
-        }
-    }
-}
-
 fn sfdisk_verify(target: &Path) -> Result<String> {
     run_cmd_stdout(Command::new("sfdisk").arg("--verify").arg(target))
 }
@@ -288,11 +120,6 @@ fn sfdisk_json(target: &Path) -> Result<serde_json::Value> {
 
 fn xfs_repair_check(dev: &Path) -> Result<()> {
     let _ = run_cmd_stdout(Command::new("xfs_repair").arg("-n").arg(dev))?;
-    Ok(())
-}
-
-fn flush_bufs(dev: &Path) -> Result<()> {
-    let _ = run_cmd_stdout(Command::new("blockdev").arg("--flushbufs").arg(dev))?;
     Ok(())
 }
 
@@ -322,25 +149,6 @@ fn read_range(path: &Path, off: u64, len: usize) -> Result<Vec<u8>> {
 
 fn marker(salt: u8) -> Vec<u8> {
     (0..MARK_LEN).map(|i| (i as u8) ^ salt ^ 0x5A).collect()
-}
-
-fn write_marker(dev: &Path, off: u64, data: &[u8]) -> Result<()> {
-    let mut f = OpenOptions::new()
-        .write(true)
-        .open(dev)
-        .with_context(|| format!("open {} for write", dev.display()))?;
-    f.seek(SeekFrom::Start(off)).context("seek")?;
-    f.write_all(data).context("write marker")?;
-    f.sync_all().context("sync_all (ublk FLUSH)")?;
-    Ok(())
-}
-
-fn read_dev(dev: &Path, off: u64, len: usize) -> Result<Vec<u8>> {
-    let mut f = File::open(dev).with_context(|| format!("open {}", dev.display()))?;
-    f.seek(SeekFrom::Start(off)).context("seek")?;
-    let mut buf = vec![0u8; len];
-    f.read_exact(&mut buf).context("read marker")?;
-    Ok(buf)
 }
 
 fn small_workload(seed: u64) -> WorkloadConfig {
@@ -1240,7 +1048,7 @@ fn doc1_zero_touch_xfs_adopt_conformance() {
     // Direct ejected read-only mount BEFORE even starting ublk works cleanly!
     {
         let mp = tempfile::tempdir().unwrap();
-        let mnt = RoMountGuard::mount_ro_norecovery(&d_p1_dev, mp.path())
+        let mnt = test_fs::mount_ro_norecovery(&d_p1_dev, mp.path())
             .expect("direct RO ejected mount after --keep-existing-data");
         assert_eq!(
             workload::verify_workload(mnt.path(), &wl_initial).unwrap(),
@@ -1266,7 +1074,7 @@ fn doc1_zero_touch_xfs_adopt_conformance() {
         assert!(handle.read_only);
         let vdev0 = handle.vdevs()[0].bdev_path.clone();
         let mp = tempfile::tempdir().unwrap();
-        let mnt = RoMountGuard::mount_ro_norecovery(&vdev0, mp.path()).expect("mount RO ublk");
+        let mnt = test_fs::mount_ro_norecovery(&vdev0, mp.path()).expect("mount RO ublk");
         let verified = workload::verify_workload(mnt.path(), &wl_initial).expect("verify initial");
         assert_eq!(verified, wl_initial.num_files);
         mnt.unmount().expect("unmount RO ublk");
@@ -1327,7 +1135,7 @@ fn doc1_zero_touch_xfs_adopt_conformance() {
         flush_bufs(&vdev0).expect("flushbufs vdev0");
         {
             let mp = tempfile::tempdir().unwrap();
-            let mnt = RoMountGuard::mount_ro_norecovery(&vdev0, mp.path())
+            let mnt = test_fs::mount_ro_norecovery(&vdev0, mp.path())
                 .expect("mount degraded XFS from rebuilt parity");
             assert_eq!(
                 workload::verify_workload(mnt.path(), &wl_initial).unwrap(),
@@ -1352,7 +1160,7 @@ fn doc1_zero_touch_xfs_adopt_conformance() {
     xfs_repair_check(&d_p1_dev).expect("xfs_repair -n after R/W adopt");
     {
         let mp = tempfile::tempdir().unwrap();
-        let mnt = RoMountGuard::mount_ro_norecovery(&d_p1_dev, mp.path())
+        let mnt = test_fs::mount_ro_norecovery(&d_p1_dev, mp.path())
             .expect("direct raw mount without ferraid");
         assert_eq!(
             workload::verify_workload(mnt.path(), &wl_initial).unwrap(),
@@ -1433,7 +1241,10 @@ fn doc1_preflight_blocks_mounted_and_held_disks() {
 
     // (c) Device-mapper linear holder unconditionally refused EVEN WITH force=true!
     {
-        let dm = DmLinearGuard::create("ferraid-pf", loop_h.path()).expect("dmsetup create");
+        let sectors = blockdev_getsz(loop_h.path()).expect("blockdev --getsz");
+        let dm_name = unique_name("ferraid-pf");
+        let linear_table = format!("0 {sectors} linear {} 0", loop_h.path().display());
+        let dm = DmDevice::create(&dm_name, &linear_table).expect("dmsetup create");
         let force_opts = PreflightOpts {
             force: true,
             ..Default::default()
@@ -1962,7 +1773,7 @@ fn doc1_degraded_rw_stale_parity_fence_vs_read_only() {
 
         // Mount read-only and verify wl_v1.
         let mp = tempfile::tempdir().unwrap();
-        let mnt = RoMountGuard::mount_ro_norecovery(&vdev0, mp.path()).expect("mount RO degraded");
+        let mnt = test_fs::mount_ro_norecovery(&vdev0, mp.path()).expect("mount RO degraded");
         assert_eq!(
             workload::verify_workload(mnt.path(), &wl_v1).unwrap(),
             wl_v1.num_files
@@ -2062,7 +1873,7 @@ fn doc1_degraded_rw_stale_parity_fence_vs_read_only() {
         let vdev0 = handle.vdevs()[0].bdev_path.clone();
         flush_bufs(&vdev0).expect("flushbufs vdev0");
         let mp = tempfile::tempdir().unwrap();
-        let mnt = RoMountGuard::mount_ro_norecovery(&vdev0, mp.path())
+        let mnt = test_fs::mount_ro_norecovery(&vdev0, mp.path())
             .expect("mount degraded XFS after p0 rebuild");
         assert_eq!(
             workload::verify_workload(mnt.path(), &wl_v1).unwrap(),

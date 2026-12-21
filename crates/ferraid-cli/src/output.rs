@@ -237,6 +237,18 @@ mod tests {
             2
         );
         assert!(out_noop.is_empty());
+
+        let attention = CommandOutcome::attention(
+            "pool 'tank' degraded",
+            &serde_json::json!({"pool": "tank", "degraded": true}),
+        )
+        .unwrap();
+        let mut att_json = Vec::new();
+        assert_eq!(emit_outcome(&attention, true, &mut att_json).unwrap(), 2);
+        let av: serde_json::Value = serde_json::from_slice(&att_json).unwrap();
+        assert_eq!(av["status"], "attention");
+        assert_eq!(av["exit_code"], 2);
+        assert_eq!(av["data"]["degraded"], true);
     }
 
     #[test]

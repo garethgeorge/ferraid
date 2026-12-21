@@ -4,8 +4,9 @@
 //! external C oracle subprocess over a binary stdin/stdout protocol.
 //!
 //! No `unsafe`, no `build.rs`, and no C toolchain is required for `cargo build`
-//! or downstream crates. Set `FERRAID_REQUIRE_C_ORACLE=1` to fail instead of
-//! skipping if no C compiler (`CC` / `cc`) is available.
+//! or downstream crates. These differential tests are **mandatory by default**
+//! and fail if no C compiler (`CC` / `cc`) is available; set
+//! `FERRAID_SKIP_C_ORACLE=1` to explicitly opt out and skip them.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -51,14 +52,48 @@ const DIRTY_BYTE: u8 = 0xA5;
 
 static ORACLE_BIN: LazyLock<Option<PathBuf>> = LazyLock::new(build_isal_oracle);
 
-fn require_c_oracle() -> bool {
-    matches!(
-        std::env::var("FERRAID_REQUIRE_C_ORACLE").as_deref(),
-        Ok("1")
-    )
+fn skip_c_oracle() -> bool {
+    matches!(std::env::var("FERRAID_SKIP_C_ORACLE").as_deref(), Ok("1"))
+}
+
+fn oracle_is_up_to_date(bin: &Path, driver_c: &Path, isal_dir: &Path) -> bool {
+    let Ok(bin_mtime) = std::fs::metadata(bin).and_then(|m| m.modified()) else {
+        return false;
+    };
+    let Ok(driver_mtime) = std::fs::metadata(driver_c).and_then(|m| m.modified()) else {
+        return false;
+    };
+    if bin_mtime < driver_mtime {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(isal_dir) else {
+        return false;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let Ok(meta) = entry.metadata() else {
+            return false;
+        };
+        if meta.is_file() {
+            let Ok(mtime) = meta.modified() else {
+                return false;
+            };
+            if bin_mtime < mtime {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn build_isal_oracle() -> Option<PathBuf> {
+    if skip_c_oracle() {
+        eprintln!("skipping ISA-L C oracle differential tests: FERRAID_SKIP_C_ORACLE=1");
+        return None;
+    }
+
     let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
     match Command::new(&cc)
         .arg("--version")
@@ -68,17 +103,10 @@ fn build_isal_oracle() -> Option<PathBuf> {
     {
         Ok(st) if st.success() => {}
         _ => {
-            if require_c_oracle() {
-                panic!(
-                    "FERRAID_REQUIRE_C_ORACLE=1 but C compiler {:?} is unavailable",
-                    cc
-                );
-            }
-            eprintln!(
-                "skipping ISA-L C oracle differential tests: C compiler {:?} not found",
+            panic!(
+                "C compiler {:?} is unavailable (required for ISA-L C oracle differential tests; set FERRAID_SKIP_C_ORACLE=1 to skip)",
                 cc
             );
-            return None;
         }
     }
 
@@ -89,12 +117,18 @@ fn build_isal_oracle() -> Option<PathBuf> {
     let driver_c = vendor_dir.join("oracle_driver.c");
     let ec_base_c = isal_dir.join("ec_base.c");
 
-    let out_dir = std::env::temp_dir().join(format!("ferraid-isal-oracle-{}", std::process::id()));
+    let out_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("ferraid-isal-oracle");
     std::fs::create_dir_all(&out_dir).expect("create oracle build directory");
 
-    let driver_o = out_dir.join("oracle_driver.o");
-    let ec_base_o = out_dir.join("ec_base.o");
     let bin = out_dir.join("isal_oracle");
+    if oracle_is_up_to_date(&bin, &driver_c, &isal_dir) {
+        return Some(bin);
+    }
+
+    let pid = std::process::id();
+    let driver_o = out_dir.join(format!("oracle_driver.{pid}.o"));
+    let ec_base_o = out_dir.join(format!("ec_base.{pid}.o"));
+    let tmp_bin = out_dir.join(format!("isal_oracle.{pid}.tmp"));
 
     let compile_one = |src: &Path, obj: &Path, extra_flags: &[&str]| {
         let mut cmd = Command::new(&cc);
@@ -125,15 +159,22 @@ fn build_isal_oracle() -> Option<PathBuf> {
         .arg(&driver_o)
         .arg(&ec_base_o)
         .arg("-o")
-        .arg(&bin)
+        .arg(&tmp_bin)
         .output()
         .expect("link ISA-L oracle");
+    let _ = std::fs::remove_file(&driver_o);
+    let _ = std::fs::remove_file(&ec_base_o);
     assert!(
         link.status.success(),
         "failed to link ISA-L oracle:\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&link.stdout),
         String::from_utf8_lossy(&link.stderr)
     );
+
+    if let Err(err) = std::fs::rename(&tmp_bin, &bin) {
+        let _ = std::fs::remove_file(&tmp_bin);
+        panic!("failed to atomically install ISA-L oracle {bin:?}: {err}");
+    }
 
     Some(bin)
 }
@@ -293,8 +334,7 @@ thread_local! {
 }
 
 /// Run `f` against a persistent per-thread compiled Intel ISA-L subprocess.
-/// Returns `None` if no C compiler is available and `FERRAID_REQUIRE_C_ORACLE`
-/// is not set to `1`.
+/// Returns `None` only when `FERRAID_SKIP_C_ORACLE=1` is explicitly set.
 fn with_oracle<R>(f: impl FnOnce(&mut IsalOracle) -> R) -> Option<R> {
     let bin = ORACLE_BIN.as_ref()?;
     Some(THREAD_ORACLE.with(|cell| {
@@ -691,7 +731,7 @@ fn collect_combos(
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(48))]
+    #![proptest_config(ProptestConfig::with_cases(256))]
 
     /// Dense and sparse encode across all 7 parity subsets, SIMD-boundary lengths,
     /// permuted shard orderings, unaligned sub-slices, and dirty 0xA5 output buffers.
@@ -874,6 +914,81 @@ proptest! {
                 for (pi, expected) in isal_par.iter().enumerate() {
                     assert_eq!(&par_backed[pi][offset..offset + len], expected.as_slice());
                 }
+            }
+        }) else {
+            return Ok(());
+        };
+    }
+
+    /// `encode_delta` (and applying the resulting parity delta via XOR)
+    /// verified bit-exact against upstream ISA-L `encode`, across all 7 parity
+    /// subsets, dense/sparse slots, unaligned sub-slices, permuted parity output
+    /// order, and dirty `0xA5` output buffers.
+    #[test]
+    fn encode_delta_matches_isal(
+        n in 1usize..=12,
+        subset_idx in 0usize..ALL_PARITY_SUBSETS.len(),
+        len_idx in 0usize..TEST_LENS.len(),
+        offset_idx in 0usize..UNALIGNED_OFFSETS.len(),
+        sparse in any::<bool>(),
+        seed in any::<u64>(),
+    ) {
+        let len = TEST_LENS[len_idx];
+        let offset = UNALIGNED_OFFSETS[offset_idx];
+        let kinds = ALL_PARITY_SUBSETS[subset_idx];
+        let mut rng = StdRng::seed_from_u64(seed);
+        let slots = pick_slots(n, sparse, &mut rng);
+        let mut data = gen_shards(n, len, rng.random());
+
+        let Some(()) = with_oracle(|oracle| {
+            let code = ParityCode::with_slots(&slots, kinds).unwrap();
+
+            let init_refs: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
+            let init_par = oracle.encode(&slots, kinds, len, &init_refs);
+
+            let idx = rng.random_range(0..n);
+            let mut new_shard = vec![0u8; len];
+            rng.fill_bytes(&mut new_shard);
+
+            let mut delta_backed = vec![0x3Cu8; offset + len + 1];
+            for i in 0..len {
+                delta_backed[offset + i] = data[idx][i] ^ new_shard[i];
+            }
+            let delta_slice = &delta_backed[offset..offset + len];
+
+            // Direct cross-check: single-shard encode_delta matches ISA-L encode.
+            let isal_delta = oracle.encode(&[slots[idx]], kinds, len, &[delta_slice]);
+
+            let mut parity_order: Vec<usize> = (0..kinds.len()).collect();
+            parity_order.shuffle(&mut rng);
+
+            let mut pd_backed: Vec<Vec<u8>> =
+                (0..kinds.len()).map(|_| dirty_buf(len, offset)).collect();
+            let mut pd_out: Vec<ParityShardMut<'_>> = parity_order
+                .iter()
+                .zip(pd_backed.iter_mut())
+                .map(|(&pi, backed)| {
+                    ParityShardMut::new(kinds[pi], &mut backed[offset..offset + len])
+                })
+                .collect();
+
+            code.encode_delta(slots[idx], delta_slice, &mut pd_out)
+                .unwrap();
+
+            data[idx] = new_shard;
+            let new_refs: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
+            let isal_par = oracle.encode(&slots, kinds, len, &new_refs);
+
+            for (pos, &pi) in parity_order.iter().enumerate() {
+                let got_delta = &pd_backed[pos][offset..offset + len];
+                assert_eq!(got_delta, isal_delta[pi].as_slice());
+
+                let applied: Vec<u8> = init_par[pi]
+                    .iter()
+                    .zip(got_delta.iter())
+                    .map(|(a, b)| a ^ b)
+                    .collect();
+                assert_eq!(applied, isal_par[pi]);
             }
         }) else {
             return Ok(());

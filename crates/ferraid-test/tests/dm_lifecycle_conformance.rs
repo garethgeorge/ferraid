@@ -34,11 +34,10 @@
 //! on drop; mounts force-unmount (lazy + retries) on drop; the rig's scratch dir
 //! drops last. A panicking test leaks no daemon, socket, or mount.
 
-use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -48,75 +47,17 @@ use ferraid_proto::rpc::{RpcRequest, RpcResponse, StatusInfo};
 use ferraid_proto::status::ArrayState;
 use ferraid_test::array_rig::{ArrayRig, create_sized_file, data_backing_len};
 use ferraid_test::fs::{self, FsType};
-use ferraid_test::harness::{cleanup_quiesced_in_run_dir, wait_devices_gone, wait_for_ping};
+use ferraid_test::harness::{
+    DaemonChild, cleanup_quiesced_in_run_dir, pipe_child_output, read_marker_flushed,
+    stop_via_events, wait_devices_gone, wait_for_ping, write_marker,
+};
 use ferraid_test::workload::{self, WorkloadConfig};
 
 /// Rig pools are always named "rig" (see `ArrayRig`).
 const POOL: &str = "rig";
 
-fn stop_via_events(socket: &Path, timeout_ms: u64) -> Result<()> {
-    let mut cursor = match ipc::request(
-        socket,
-        &RpcRequest::Events {
-            since_seq: None,
-            limit: Some(0),
-            wait_ms: None,
-        },
-    ) {
-        Ok(RpcResponse::Events { latest_seq, .. }) => Some(latest_seq),
-        _ => None,
-    };
-
-    match ipc::request(
-        socket,
-        &RpcRequest::Stop {
-            force: false,
-            timeout_ms,
-        },
-    )
-    .context("stop rpc")?
-    {
-        RpcResponse::Accepted { .. } | RpcResponse::Ok => {}
-        other => anyhow::bail!("stop must be accepted, got {other:?}"),
-    }
-
-    let client = ipc::IpcClient::new(socket);
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms.saturating_add(5_000));
-    loop {
-        anyhow::ensure!(
-            Instant::now() < deadline,
-            "timed out waiting for StopPhaseKind::Complete on {}",
-            socket.display()
-        );
-        match client.events(cursor, None, Some(250)) {
-            Ok(reply) => {
-                for ev in &reply.events {
-                    match &ev.kind {
-                        ferraid_proto::status::EventKind::StopPhase {
-                            phase: ferraid_proto::status::StopPhaseKind::Complete,
-                            ..
-                        } => return Ok(()),
-                        ferraid_proto::status::EventKind::StopFailed { error } => {
-                            anyhow::bail!("stop failed: {error}");
-                        }
-                        _ => {}
-                    }
-                }
-                let max_seq = reply.events.last().map_or(0, |e| e.seq);
-                cursor = Some(cursor.unwrap_or(0).max(reply.latest_seq).max(max_seq));
-            }
-            Err(e) if e.is_disconnected() => {
-                return Ok(());
-            }
-            Err(e) => anyhow::bail!("poll events during stop failed: {e}"),
-        }
-    }
-}
-
 // ===========================================================================
-// Shared plumbing (mirrors dm_soak_conformance / array_conformance; integration
-// test files are separate crates and cannot share helpers, so the kill-safe
-// bits are duplicated here deliberately).
+// Shared plumbing (binary lookup + RecoveringDaemon helper)
 // ===========================================================================
 
 /// Locate the built `ferraid` binary, or build it into an isolated target dir
@@ -179,28 +120,6 @@ fn ferraid_binary() -> Result<PathBuf> {
     Ok(bin)
 }
 
-/// Forward a child's stdout/stderr to the test log, teeing stdout lines to a
-/// channel so a caller can watch for the online/vdev banner.
-fn pipe_child_output(child: &mut Child) -> mpsc::Receiver<String> {
-    if let Some(stderr) = child.stderr.take() {
-        std::thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                log::info!("[daemon stderr] {line}");
-            }
-        });
-    }
-    let (tx, rx) = mpsc::channel::<String>();
-    if let Some(stdout) = child.stdout.take() {
-        std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                log::info!("[daemon stdout] {line}");
-                let _ = tx.send(line);
-            }
-        });
-    }
-    rx
-}
-
 fn spawn_start(
     binary: &Path,
     devices: &[PathBuf],
@@ -225,108 +144,6 @@ fn spawn_start(
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("spawn {} up --foreground", binary.display()))
-}
-
-/// A `ferraid up --foreground` child driven to the point where its ublk vdevs
-/// exist (recovery/initial-sync completed): captures the "online" banner and
-/// every `/dev/ublkbN` node it published.
-struct DaemonChild {
-    child: Child,
-    online_line: String,
-    vdev_paths: Vec<String>,
-    run_dir: PathBuf,
-    socket_path: PathBuf,
-}
-
-impl DaemonChild {
-    fn spawn(
-        binary: &Path,
-        devices: &[PathBuf],
-        run_dir: &Path,
-        var_dir: &Path,
-        socket: &Path,
-        num_vdevs: usize,
-    ) -> Result<Self> {
-        let mut child = spawn_start(binary, devices, run_dir, var_dir)?;
-        let rx = pipe_child_output(&mut child);
-        let mut me = Self {
-            child,
-            online_line: String::new(),
-            vdev_paths: Vec::with_capacity(num_vdevs),
-            run_dir: run_dir.to_path_buf(),
-            socket_path: socket.to_path_buf(),
-        };
-        let deadline = Instant::now() + Duration::from_secs(600);
-        while me.vdev_paths.len() < num_vdevs || me.online_line.is_empty() {
-            let remaining = deadline
-                .checked_duration_since(Instant::now())
-                .with_context(|| {
-                    format!(
-                        "daemon did not report {num_vdevs} vdevs + online banner in time (got {})",
-                        me.vdev_paths.len()
-                    )
-                })?;
-            match rx.recv_timeout(remaining) {
-                Ok(line) => {
-                    if line.contains("' online (") {
-                        me.online_line = line;
-                    } else if let Some(p) = parse_vdev_path(&line) {
-                        me.vdev_paths.push(p);
-                    }
-                }
-                Err(_) => anyhow::bail!(
-                    "daemon stdout closed before reporting {num_vdevs} vdevs (got {})",
-                    me.vdev_paths.len()
-                ),
-            }
-        }
-        Ok(me)
-    }
-
-    fn vdev(&self, i: usize) -> &str {
-        &self.vdev_paths[i]
-    }
-
-    fn dev_ids(&self) -> Vec<i32> {
-        self.vdev_paths
-            .iter()
-            .filter_map(|p| dev_id_from_path(p))
-            .collect()
-    }
-
-    fn kill9(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        cleanup_quiesced_in_run_dir(&self.run_dir);
-    }
-
-    /// Clean stop via single-reply `Stop` + `Events` polling, then reap the process (bounded).
-    fn stop(mut self, socket: &Path) -> Result<()> {
-        stop_via_events(socket, 60_000).context("stop rpc")?;
-        self.wait_exit(Duration::from_secs(60))
-    }
-
-    fn wait_exit(&mut self, timeout: Duration) -> Result<()> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            match self.child.try_wait().context("try_wait daemon")? {
-                Some(_) => return Ok(()),
-                None => {
-                    anyhow::ensure!(Instant::now() < deadline, "daemon did not exit after stop");
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-            }
-        }
-    }
-}
-
-impl Drop for DaemonChild {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        cleanup_quiesced_in_run_dir(&self.run_dir);
-        let _ = std::fs::remove_file(&self.socket_path);
-    }
 }
 
 /// A `ferraid up --foreground` child parked while recovery is still running.
@@ -387,17 +204,6 @@ impl Drop for RecoveringDaemon {
         cleanup_quiesced_in_run_dir(&self.run_dir);
         let _ = std::fs::remove_file(&self.socket_path);
     }
-}
-
-fn parse_vdev_path(line: &str) -> Option<String> {
-    let idx = line.find("/dev/ublkb")?;
-    let rest = &line[idx..];
-    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-    Some(rest[..end].to_string())
-}
-
-fn dev_id_from_path(path: &str) -> Option<i32> {
-    path.strip_prefix("/dev/ublkb")?.parse().ok()
 }
 
 fn rpc_status(sock: &Path) -> Result<StatusInfo> {
@@ -467,39 +273,6 @@ fn scrub_assert_zero(sock: &Path, why: &str) -> Result<()> {
         report.repaired_parity
     );
     Ok(())
-}
-
-/// Write `data` at `off` to a raw block device and FLUSH (`sync_all` → ublk
-/// FLUSH → array flush of data + parity), so the bytes are durable.
-fn write_durable_marker(dev: &Path, off: u64, data: &[u8]) -> Result<()> {
-    let mut f = OpenOptions::new()
-        .write(true)
-        .open(dev)
-        .with_context(|| format!("open {} for marker write", dev.display()))?;
-    f.seek(SeekFrom::Start(off)).context("seek")?;
-    f.write_all(data).context("write marker")?;
-    f.sync_all().context("sync_all (issues FLUSH)")?;
-    Ok(())
-}
-
-/// Read `len` bytes at `off` from a vdev block device, dropping the buffer
-/// cache first so the read genuinely reaches the array (not stale page cache).
-fn read_marker_flushed(dev: &Path, off: u64, len: usize) -> Result<Vec<u8>> {
-    let status = Command::new("blockdev")
-        .arg("--flushbufs")
-        .arg(dev)
-        .status()
-        .context("run blockdev --flushbufs")?;
-    anyhow::ensure!(
-        status.success(),
-        "blockdev --flushbufs failed on {}",
-        dev.display()
-    );
-    let mut f = File::open(dev).with_context(|| format!("open {}", dev.display()))?;
-    f.seek(SeekFrom::Start(off)).context("seek")?;
-    let mut buf = vec![0u8; len];
-    f.read_exact(&mut buf).context("read")?;
-    Ok(buf)
 }
 
 /// Run the `ferraid` CLI (offline verbs), returning combined output; `Err`
@@ -647,8 +420,20 @@ fn dm_mounted_xfs_daemon_crash_story() {
     };
 
     // ---- Phase 1: pool up, mkfs + mount + workload (which fsyncs) ----------
-    let mut daemon = DaemonChild::spawn(&binary, &devices, &run_dir, &var_dir, &socket, 1)
-        .expect("spawn daemon #1");
+    let mut daemon = DaemonChild::spawn(
+        &binary,
+        POOL,
+        &devices,
+        &run_dir,
+        &var_dir.join("pools"),
+        Some(&var_dir),
+        Some(socket.clone()),
+        1,
+        true,
+        false,
+        Duration::from_secs(600),
+    )
+    .expect("spawn daemon #1");
     wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #1");
     let vdev1 = PathBuf::from(daemon.vdev(0).to_string());
     let dev_ids1 = daemon.dev_ids();
@@ -699,8 +484,20 @@ fn dm_mounted_xfs_daemon_crash_story() {
     drop(mount_live);
 
     // ---- Phase 3: restart (new device ids) + remount SAME filesystem -------
-    let daemon2 = DaemonChild::spawn(&binary, &devices, &run_dir, &var_dir, &socket, 1)
-        .expect("spawn daemon #2");
+    let daemon2 = DaemonChild::spawn(
+        &binary,
+        POOL,
+        &devices,
+        &run_dir,
+        &var_dir.join("pools"),
+        Some(&var_dir),
+        Some(socket.clone()),
+        1,
+        true,
+        false,
+        Duration::from_secs(600),
+    )
+    .expect("spawn daemon #2");
     wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #2");
     let vdev2 = PathBuf::from(daemon2.vdev(0).to_string());
     log::info!("restarted daemon exposes {}", vdev2.display());
@@ -810,15 +607,27 @@ fn dm_kill9_during_initial_recovery() {
 
     // ---- Phase 1: start #1 completes the initial sync; write marker; stop --
     {
-        let daemon = DaemonChild::spawn(&binary, &devices, &run_dir, &var_dir, &socket, num_vdevs)
-            .expect("start #1");
+        let daemon = DaemonChild::spawn(
+            &binary,
+            POOL,
+            &devices,
+            &run_dir,
+            &var_dir.join("pools"),
+            Some(&var_dir),
+            Some(socket.clone()),
+            num_vdevs,
+            true,
+            false,
+            Duration::from_secs(600),
+        )
+        .expect("start #1");
         wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #1");
         assert!(
             daemon.online_line.contains("clean=false"),
             "first start runs the initial parity sync (clean=false): {}",
             daemon.online_line
         );
-        write_durable_marker(Path::new(daemon.vdev(0)), REC_MARK_OFF, &marker)
+        write_marker(Path::new(daemon.vdev(0)), REC_MARK_OFF, &marker)
             .expect("write durable marker through vdev0");
         daemon.stop(&socket).expect("clean stop #1");
     }
@@ -844,8 +653,20 @@ fn dm_kill9_during_initial_recovery() {
         drop(rec); // frees the control socket for the restart
     }
 
-    let daemon3 = DaemonChild::spawn(&binary, &devices, &run_dir, &var_dir, &socket, num_vdevs)
-        .expect("restart #3");
+    let daemon3 = DaemonChild::spawn(
+        &binary,
+        POOL,
+        &devices,
+        &run_dir,
+        &var_dir.join("pools"),
+        Some(&var_dir),
+        Some(socket.clone()),
+        num_vdevs,
+        true,
+        false,
+        Duration::from_secs(600),
+    )
+    .expect("restart #3");
     wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #3");
     assert!(
         daemon3.online_line.contains("clean=false"),
@@ -896,8 +717,20 @@ fn dm_kill9_during_initial_recovery() {
     }
 
     // The next start redoes the aborted resync to completion.
-    let daemon5 = DaemonChild::spawn(&binary, &devices, &run_dir, &var_dir, &socket, num_vdevs)
-        .expect("restart #5");
+    let daemon5 = DaemonChild::spawn(
+        &binary,
+        POOL,
+        &devices,
+        &run_dir,
+        &var_dir.join("pools"),
+        Some(&var_dir),
+        Some(socket.clone()),
+        num_vdevs,
+        true,
+        false,
+        Duration::from_secs(600),
+    )
+    .expect("restart #5");
     wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #5");
     assert!(
         daemon5.online_line.contains("clean=false"),
@@ -959,14 +792,25 @@ fn dm_clear_idle_ticker() {
     let marker: Vec<u8> = (0..DWELL_MARK_LEN).map(|i| (i as u8) ^ 0x2D).collect();
 
     // Start #1 completes the initial sync and installs the ticker.
-    let daemon =
-        DaemonChild::spawn(&binary, &devices, &run_dir, &var_dir, &socket, 1).expect("start #1");
+    let daemon = DaemonChild::spawn(
+        &binary,
+        POOL,
+        &devices,
+        &run_dir,
+        &var_dir.join("pools"),
+        Some(&var_dir),
+        Some(socket.clone()),
+        1,
+        true,
+        false,
+        Duration::from_secs(600),
+    )
+    .expect("start #1");
     wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #1");
     let dev_ids = daemon.dev_ids();
 
     // A write dirties the covering region.
-    write_durable_marker(Path::new(daemon.vdev(0)), DWELL_MARK_OFF, &marker)
-        .expect("write durable marker");
+    write_marker(Path::new(daemon.vdev(0)), DWELL_MARK_OFF, &marker).expect("write durable marker");
     let dirtied = wait_status(
         &socket,
         "dirty region after write",
@@ -1000,8 +844,20 @@ fn dm_clear_idle_ticker() {
     drop(daemon);
     wait_devices_gone(&dev_ids, Duration::from_secs(15));
 
-    let daemon2 =
-        DaemonChild::spawn(&binary, &devices, &run_dir, &var_dir, &socket, 1).expect("restart #2");
+    let daemon2 = DaemonChild::spawn(
+        &binary,
+        POOL,
+        &devices,
+        &run_dir,
+        &var_dir.join("pools"),
+        Some(&var_dir),
+        Some(socket.clone()),
+        1,
+        true,
+        false,
+        Duration::from_secs(600),
+    )
+    .expect("restart #2");
     wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #2");
     let info = rpc_status(&socket).expect("status #2");
     let rec = info

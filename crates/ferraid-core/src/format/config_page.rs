@@ -1158,6 +1158,40 @@ mod tests {
             resign(p).decode_and_verify(None),
             Err(ConfigDecodeError::InvalidMeta(MetaError::InvalidLineage))
         );
+
+        // Non-increasing lineage ring ordering (lineage[0].seqno >= lineage[1].seqno).
+        let mut p = base;
+        p.payload.lineage[0].seqno = p.payload.lineage[1].seqno;
+        assert_eq!(
+            resign(p).decode_and_verify(None),
+            Err(ConfigDecodeError::InvalidMeta(MetaError::InvalidLineage))
+        );
+
+        // Non-power-of-two io_align on wire (300) is rejected.
+        let mut p = base;
+        p.payload.meta_header.io_align = U32::new(300);
+        assert_eq!(
+            resign(p).decode_and_verify(None),
+            Err(ConfigDecodeError::InvalidMeta(MetaError::BadIoAlign(300)))
+        );
+
+        // expected_host_replicas exceeding MAX_HOST_CONFIG_REPLICAS (64) is rejected.
+        let mut p = base;
+        p.payload.meta_header.expected_host_replicas = U16::new(65);
+        assert_eq!(
+            resign(p).decode_and_verify(None),
+            Err(ConfigDecodeError::InvalidMeta(
+                MetaError::TooManyHostReplicas(65)
+            ))
+        );
+
+        // Non-zero byte in header reserved1[0] is rejected.
+        let mut p = base;
+        p.header.reserved1[0] = 0x42;
+        assert_eq!(
+            p.decode_and_verify(None),
+            Err(ConfigDecodeError::NonZeroReserved)
+        );
     }
 
     #[test]

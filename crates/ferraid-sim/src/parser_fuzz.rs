@@ -1135,9 +1135,16 @@ pub mod structured {
     use ferraid_core::parity::{DataSlot, ParityKind};
     use ferraid_core::rebuild_state::RebuildState;
 
-    use super::{PAGE, stamp_sealed_trailer, write_page_durable};
+    use super::{PAGE, write_page_durable};
     use crate::testkit::drive;
     use crate::{SimDev, SimExecutor, substream};
+
+    /// Stamp an XXH3-128 trailer onto a 4096-byte page buffer in place.
+    pub fn stamp_sealed_trailer(page: &mut [u8]) {
+        assert_eq!(page.len(), PAGE_SIZE);
+        let arr: &mut [u8; PAGE_SIZE] = page.try_into().expect("checked page len");
+        super::stamp_sealed_trailer(arr);
+    }
 
     /// Stamp an XXH3-128 trailer onto a 4080-byte body to form a 4096-byte
     /// [`SealedPage`].

@@ -244,42 +244,6 @@ impl Drop for ChildGuard {
     }
 }
 
-struct BindMountGuard {
-    target: PathBuf,
-    unmounted: bool,
-}
-
-impl BindMountGuard {
-    fn bind(source: &Path, target: &Path) -> Result<Self> {
-        run_cmd_ok(Command::new("mount").arg("--bind").arg(source).arg(target))?;
-        Ok(Self {
-            target: target.to_path_buf(),
-            unmounted: false,
-        })
-    }
-
-    fn unmount(mut self) -> Result<()> {
-        self.do_unmount()
-    }
-
-    fn do_unmount(&mut self) -> Result<()> {
-        if self.unmounted {
-            return Ok(());
-        }
-        self.unmounted = true;
-        run_cmd_ok(Command::new("umount").arg(&self.target))?;
-        Ok(())
-    }
-}
-
-impl Drop for BindMountGuard {
-    fn drop(&mut self) {
-        if !self.unmounted {
-            let _ = self.do_unmount();
-        }
-    }
-}
-
 // ---- Throwaway Conformance Pool Harness ------------------------------------
 
 /// Maximum Unix domain socket path length enforced for conformance fixtures,
@@ -907,7 +871,7 @@ fn conformance_mount_aware_down() -> Result<()> {
     fs::create_dir_all(&mnt_bind)?;
 
     let primary_guard = test_fs::mount(&symlink_d0, &mnt_spaces)?;
-    let bind_guard = BindMountGuard::bind(&mnt_spaces, &mnt_bind)?;
+    let bind_guard = test_fs::bind_mount(&mnt_spaces, &mnt_bind)?;
 
     // `ferraid down` without `--force` MUST exit 3 and list BOTH mountpoints.
     let busy_out = run_cmd(

@@ -1618,7 +1618,7 @@ fn pick_sparse_slots(
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(48))]
+    #![proptest_config(ProptestConfig::with_cases(256))]
 
     /// Full roundtrip with arbitrary sparse slots and 1..=3 parity: encode into
     /// dirty buffers, erase any <= P subset of shards (mixing data + parity),

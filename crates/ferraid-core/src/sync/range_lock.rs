@@ -132,7 +132,7 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::sync::Arc;
-    use std::task::{Wake, Waker};
+    use std::task::Waker;
 
     fn poll_once<'a>(fut: &mut Pin<Box<LockFuture<'a>>>) -> Poll<RangeGuard<'a>> {
         let waker = Waker::noop();
@@ -227,27 +227,11 @@ mod tests {
     fn reentrant_waker_polls_and_drops_without_refcell_panic() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        struct SlotWaker(usize);
-        impl Wake for SlotWaker {
-            fn wake(self: Arc<Self>) {
-                CALLBACKS.with(|cbs| {
-                    let cb = cbs.borrow_mut()[self.0].take();
-                    if let Some(f) = cb {
-                        f();
-                    }
-                });
-            }
-        }
-        struct CountingWaker(Arc<AtomicUsize>);
-        impl Wake for CountingWaker {
-            fn wake(self: Arc<Self>) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
+        use super::super::waiters::test_helpers::{
+            WakeCb, counting_waker, set_slot_callbacks, slot_waker,
+        };
 
-        type WakeCb = Box<dyn FnOnce()>;
         thread_local! {
-            static CALLBACKS: RefCell<Vec<Option<WakeCb>>> = const { RefCell::new(Vec::new()) };
             static HELD_D: RefCell<Option<RangeGuard<'static>>> = const { RefCell::new(None) };
         }
 
@@ -262,9 +246,9 @@ mod tests {
         let mut c = Box::pin(table.lock(0..4));
         let mut d = Box::pin(table.lock(0..4));
 
-        let wb = Waker::from(Arc::new(SlotWaker(0)));
-        let wc = Waker::from(Arc::new(SlotWaker(1)));
-        let wd = Waker::from(Arc::new(SlotWaker(2)));
+        let wb = slot_waker(0);
+        let wc = slot_waker(1);
+        let wd = slot_waker(2);
         assert!(b.as_mut().poll(&mut Context::from_waker(&wb)).is_pending());
         assert!(c.as_mut().poll(&mut Context::from_waker(&wc)).is_pending());
         assert!(d.as_mut().poll(&mut Context::from_waker(&wd)).is_pending());
@@ -272,23 +256,23 @@ mod tests {
 
         let nested_wakes = Arc::new(AtomicUsize::new(0));
         let nested_wakes_cb = Arc::clone(&nested_wakes);
-        let cb_b: Box<dyn FnOnce()> = Box::new(move || {
+        let cb_b: WakeCb = Box::new(move || {
             let gb = match b.as_mut().poll(&mut Context::from_waker(&wb)) {
                 Poll::Ready(g) => g,
                 Poll::Pending => panic!("b must acquire inside inline wake"),
             };
             // Park waiter e while gb is held, then drop gb to trigger a nested wake.
             let mut e = Box::pin(table.lock(0..4));
-            let we = Waker::from(Arc::new(CountingWaker(Arc::clone(&nested_wakes_cb))));
+            let we = counting_waker(Arc::clone(&nested_wakes_cb));
             assert!(e.as_mut().poll(&mut Context::from_waker(&we)).is_pending());
             drop(gb);
             assert_eq!(nested_wakes_cb.load(Ordering::SeqCst), 1);
         });
-        let cb_c: Box<dyn FnOnce()> = Box::new(move || {
+        let cb_c: WakeCb = Box::new(move || {
             // Re-entrant unpark/cancel of parked future inside wake().
             drop(c);
         });
-        let cb_d: Box<dyn FnOnce()> = Box::new(move || {
+        let cb_d: WakeCb = Box::new(move || {
             let gd = match d.as_mut().poll(&mut Context::from_waker(&wd)) {
                 Poll::Ready(g) => g,
                 Poll::Pending => panic!("d must acquire inside inline wake"),
@@ -296,9 +280,7 @@ mod tests {
             HELD_D.with(|slot| *slot.borrow_mut() = Some(gd));
         });
 
-        CALLBACKS.with(|cbs| {
-            *cbs.borrow_mut() = vec![Some(cb_b), Some(cb_c), Some(cb_d)];
-        });
+        set_slot_callbacks(vec![Some(cb_b), Some(cb_c), Some(cb_d)]);
 
         drop(ga);
         assert_eq!(nested_wakes.load(Ordering::SeqCst), 1);

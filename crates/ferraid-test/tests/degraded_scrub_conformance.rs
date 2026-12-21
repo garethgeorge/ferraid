@@ -14,18 +14,15 @@
 //! the `ArrayHandle` helpers (which round-trip through the coordinator mailbox,
 //! exactly as the daemon's control RPC does).
 
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
-use std::process::Command;
+use std::fs::OpenOptions;
+use std::io::{Seek, SeekFrom, Write};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
 use ferraid_core::array::DiskHealth;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_test::array_rig::{ArrayRig, GPT_PAYLOAD_OFFSET};
 use ferraid_test::fs::{self, FsType};
-use ferraid_test::harness::wait_rebuild_done;
+use ferraid_test::harness::{flush_bufs, read_dev, wait_rebuild_done, write_marker};
 use ferraid_test::workload::{self, WorkloadConfig};
 
 /// Size for a data disk that must hold a real XFS filesystem (this xfsprogs
@@ -52,49 +49,6 @@ fn small_workload(seed: u64) -> WorkloadConfig {
 /// A deterministic marker byte pattern (never all-zero).
 fn marker(salt: u8) -> Vec<u8> {
     (0..MARK_LEN).map(|i| (i as u8) ^ salt ^ 0xA5).collect()
-}
-
-/// Write `data` at `off` to a raw block device and FLUSH it (sync_all issues a
-/// ublk FLUSH → array flush of data + parity, so the bytes are durable).
-fn write_marker(dev: &Path, off: u64, data: &[u8]) -> Result<()> {
-    let mut f = OpenOptions::new()
-        .write(true)
-        .open(dev)
-        .with_context(|| format!("open {} for marker write", dev.display()))?;
-    f.seek(SeekFrom::Start(off)).context("seek")?;
-    f.write_all(data).context("write marker")?;
-    f.sync_all().context("sync_all (issues FLUSH)")?;
-    Ok(())
-}
-
-/// Read `len` bytes at `off` from a raw block device.
-fn read_dev(dev: &Path, off: u64, len: usize) -> Result<Vec<u8>> {
-    let mut f = File::open(dev).with_context(|| format!("open {}", dev.display()))?;
-    f.seek(SeekFrom::Start(off)).context("seek")?;
-    let mut buf = vec![0u8; len];
-    f.read_exact(&mut buf).context("read")?;
-    Ok(buf)
-}
-
-/// Read `len` bytes at `off` from a regular file (backing-file inspection).
-fn read_file_region(path: &Path, off: u64, len: usize) -> Result<Vec<u8>> {
-    read_dev(path, off, len)
-}
-
-/// Invalidate a block device's buffer cache so the next read genuinely reaches
-/// the array (rather than returning bytes cached before we failed the disk).
-fn flush_bufs(dev: &Path) -> Result<()> {
-    let status = Command::new("blockdev")
-        .arg("--flushbufs")
-        .arg(dev)
-        .status()
-        .context("run blockdev --flushbufs")?;
-    anyhow::ensure!(
-        status.success(),
-        "blockdev --flushbufs failed on {}",
-        dev.display()
-    );
-    Ok(())
 }
 
 /// M7: fail a data disk mid-life, prove the surviving fs still verifies and the
@@ -200,10 +154,9 @@ fn degraded_scrub_read_and_rebuild() {
     // Device-level rebuild proof: the replacement backing file now holds the
     // reconstructed marker — identical to the original d1 backing file's
     // pre-fail content over the marker region.
-    let orig = read_file_region(rig.data_backing(1), GPT_PAYLOAD_OFFSET + MARK_OFF, MARK_LEN)
+    let orig = read_dev(rig.data_backing(1), GPT_PAYLOAD_OFFSET + MARK_OFF, MARK_LEN)
         .expect("read orig d1");
-    let rebuilt =
-        read_file_region(&spare, GPT_PAYLOAD_OFFSET + MARK_OFF, MARK_LEN).expect("read spare");
+    let rebuilt = read_dev(&spare, GPT_PAYLOAD_OFFSET + MARK_OFF, MARK_LEN).expect("read spare");
     assert_eq!(orig, mark, "original d1 backing must still hold the marker");
     assert_eq!(
         rebuilt, mark,
@@ -296,7 +249,7 @@ fn degraded_scrub_adopts_backing_corruption() {
 
     // Device-level proof: the corruption REMAINS in the backing file (adopted,
     // not repaired in place).
-    let adopted = read_file_region(rig.data_backing(0), GPT_PAYLOAD_OFFSET + MARK_OFF, MARK_LEN)
+    let adopted = read_dev(rig.data_backing(0), GPT_PAYLOAD_OFFSET + MARK_OFF, MARK_LEN)
         .expect("read d0 backing");
     assert_eq!(
         adopted, garbage,

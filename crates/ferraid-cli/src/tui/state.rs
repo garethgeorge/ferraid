@@ -647,3 +647,153 @@ impl AppState {
         None
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::sample_status_info;
+    use ferraid_proto::rpc::EventKind;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn ctrl_key(ch: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL)
+    }
+
+    fn make_pool(name: &str, seed: u8) -> PoolSession {
+        PoolSession::new(
+            name.into(),
+            Guid([seed; 16]),
+            PathBuf::from(format!("/run/ferraid/{name}/admin.sock")),
+            PathBuf::from(format!("/run/ferraid/{name}/mon.sock")),
+        )
+    }
+
+    #[test]
+    fn navigation_windows_filter_drilldown_and_tab_switching() {
+        let mut app = AppState::new(vec![make_pool("alpha", 1), make_pool("beta", 2)], 0, 1000);
+        app.apply_status(0, sample_status_info("alpha", Guid([1; 16])));
+        app.apply_status(1, sample_status_info("beta", Guid([2; 16])));
+
+        // Up/k clamp at 0; Down/j clamp at members.len() - 1 (2 members -> max index 1).
+        app.handle_key(key(KeyCode::Up));
+        assert_eq!(app.selected_disk, 0);
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.selected_disk, 1);
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.selected_disk, 1);
+        app.handle_key(key(KeyCode::Char('k')));
+        assert_eq!(app.selected_disk, 0);
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.selected_disk, 1);
+
+        // Time window keys 1/2/3.
+        app.handle_key(key(KeyCode::Char('1')));
+        assert_eq!(app.window, TimeWindow::Sec30);
+        app.handle_key(key(KeyCode::Char('3')));
+        assert_eq!(app.window, TimeWindow::Sec120);
+        app.handle_key(key(KeyCode::Char('2')));
+        assert_eq!(app.window, TimeWindow::Sec60);
+
+        // Event filter cycling with `e` filters `filtered_events`.
+        app.apply_events(
+            0,
+            vec![
+                ArrayEvent {
+                    seq: 1,
+                    boot_id: 1,
+                    timestamp_unix_ms: 1,
+                    uptime_ms: 1,
+                    severity: Severity::Info,
+                    kind: EventKind::JobStarted { op: OpKind::Scrub },
+                },
+                ArrayEvent {
+                    seq: 2,
+                    boot_id: 1,
+                    timestamp_unix_ms: 2,
+                    uptime_ms: 2,
+                    severity: Severity::Warn,
+                    kind: EventKind::JobStarted { op: OpKind::Verify },
+                },
+            ],
+            0,
+        );
+        assert_eq!(app.current_pool().unwrap().filtered_events(false).len(), 2);
+        app.handle_key(key(KeyCode::Char('e')));
+        assert!(app.errors_warns_only);
+        assert_eq!(
+            app.current_pool()
+                .unwrap()
+                .filtered_events(app.errors_warns_only)
+                .len(),
+            1
+        );
+        app.handle_key(key(KeyCode::Char('e')));
+        assert!(!app.errors_warns_only);
+
+        // Tab switches active pool and resets selected_disk to 0.
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.active_pool, 1);
+        assert_eq!(app.selected_disk, 0);
+        assert_eq!(
+            app.footer_notice.as_ref().map(|n| n.text.as_str()),
+            Some("switched to pool 'beta'")
+        );
+
+        // Enter toggles drill-down; first Esc closes drill-down, second Esc quits.
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.drill_down_open);
+        app.handle_key(key(KeyCode::Esc));
+        assert!(!app.drill_down_open);
+        assert!(!app.should_quit);
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn modal_cancellation_resize_dismiss_and_quit_keys() {
+        let mut app = AppState::new(vec![make_pool("alpha", 1)], 0, 1000);
+        app.apply_status(0, sample_status_info("alpha", Guid([1; 16])));
+
+        for cancel_key in [
+            KeyCode::Char('n'),
+            KeyCode::Char('N'),
+            KeyCode::Esc,
+            KeyCode::Enter,
+        ] {
+            app.handle_key(key(KeyCode::Char('s')));
+            assert_eq!(
+                app.modal,
+                Some(ConfirmModal::ScrubOrVerify { verify_only: false })
+            );
+            assert!(app.handle_key(key(cancel_key)).is_none());
+            assert!(app.modal.is_none());
+            assert_eq!(
+                app.footer_notice.as_ref().map(|n| n.text.as_str()),
+                Some("cancelled")
+            );
+        }
+
+        // Shrinking below minimum terminal size clears any open modal and blocks `y`.
+        app.handle_key(key(KeyCode::Char('v')));
+        assert_eq!(
+            app.modal,
+            Some(ConfirmModal::ScrubOrVerify { verify_only: true })
+        );
+        app.set_terminal_size(MIN_TUI_WIDTH - 1, MIN_TUI_HEIGHT);
+        assert!(app.terminal_too_small);
+        assert!(app.modal.is_none());
+        assert!(app.handle_key(key(KeyCode::Char('y'))).is_none());
+        assert!(!app.should_quit);
+
+        // `q` exits cleanly even when terminal is too small; `Ctrl+C` always quits.
+        app.handle_key(key(KeyCode::Char('q')));
+        assert!(app.should_quit);
+
+        let mut app2 = AppState::new(vec![make_pool("alpha", 1)], 0, 1000);
+        app2.handle_key(ctrl_key('c'));
+        assert!(app2.should_quit);
+    }
+}
