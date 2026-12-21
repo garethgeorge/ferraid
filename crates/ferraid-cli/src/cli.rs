@@ -12,7 +12,7 @@ use clap::builder::{PossibleValuesParser, TypedValueParser as _};
 use clap::{Args, Parser, Subcommand};
 use ferraid_core::array::{ExternalIntentErrorPolicy, OpKind};
 use ferraid_core::layout::{DEFAULT_GRANULE_SIZE, DEFAULT_REGION_SIZE};
-use ferraid_core::meta::{ConfigPlacement, Guid, MemberRole, MemberState, PoolGuid};
+use ferraid_core::meta::{ConfigPlacement, Guid, MemberRole, MemberState, PoolGuid, ShortHex};
 use ferraid_proto::rpc::{ActionPlan, ConfirmFlags, JobAction};
 
 use crate::output::CommandOutcome;
@@ -722,7 +722,7 @@ pub fn dispatch(cli: Cli) -> Result<CommandOutcome> {
             &host_config_dirs,
         ),
         Command::Top { pool, interval } => {
-            let code = crate::cli_control::cmd_top(
+            let class = crate::cli_control::cmd_top(
                 pool.as_deref(),
                 interval.saturating_mul(1_000),
                 output.plain,
@@ -731,7 +731,7 @@ pub fn dispatch(cli: Cli) -> Result<CommandOutcome> {
                 run_dir.as_deref(),
                 &host_config_dirs,
             )?;
-            Ok(CommandOutcome::AlreadyEmitted(ExitClass::from_code(code)))
+            Ok(CommandOutcome::AlreadyEmitted(class))
         }
         Command::Events {
             pool,
@@ -1063,11 +1063,11 @@ pub fn dispatch(cli: Cli) -> Result<CommandOutcome> {
 
 // ---- Shared printing helpers -----------------------------------------------
 
-pub(crate) fn guid_short(hex: &str, style: RenderStyle) -> String {
-    match hex.get(..12) {
-        Some(p) if style.unicode => format!("{p}…"),
-        Some(p) => format!("{p}..."),
-        None => hex.to_string(),
+pub(crate) fn guid_short(short: ShortHex, style: RenderStyle) -> String {
+    if style.unicode {
+        format!("{short}…")
+    } else {
+        format!("{short}...")
     }
 }
 
@@ -1764,9 +1764,15 @@ mod tests {
         assert!(err5_s.contains("aborted"), "got stderr:\n{err5_s}");
 
         // 5. guid_short respects RenderStyle::PLAIN (ASCII `...`) vs FANCY (`…`).
-        let hex = "0123456789abcdef0123456789abcdef";
-        assert_eq!(guid_short(hex, RenderStyle::PLAIN), "0123456789ab...");
-        assert!(guid_short(hex, RenderStyle::PLAIN).is_ascii());
-        assert_eq!(guid_short(hex, RenderStyle::FANCY), "0123456789ab…");
+        let guid = Guid::parse("0123456789abcdef0123456789abcdef").unwrap();
+        assert_eq!(
+            guid_short(guid.short_hex(), RenderStyle::PLAIN),
+            "0123456789ab..."
+        );
+        assert!(guid_short(guid.short_hex(), RenderStyle::PLAIN).is_ascii());
+        assert_eq!(
+            guid_short(guid.short_hex(), RenderStyle::FANCY),
+            "0123456789ab…"
+        );
     }
 }

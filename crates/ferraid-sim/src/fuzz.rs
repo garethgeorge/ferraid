@@ -236,211 +236,146 @@ impl std::fmt::Display for Failure {
 
 impl std::error::Error for Failure {}
 
-#[derive(Debug, Default, Clone, Copy)]
-pub struct FuzzSummary {
-    pub phases: u32,
-    pub crashes: u32,
-    pub corruptions: u32,
-    pub fail_rebuilds: u32,
-    pub workloads: u32,
-    pub faults: u32,
-    // --- fault/oracle liveness counters (G7) ---
-    /// Times a transient-EIO fault actually fired on the victim disk.
-    pub transient_eio_fires: u64,
-    /// Times a fatal-EIO fault actually fired.
-    pub fatal_eio_fires: u64,
-    /// Times a `DropWrite` (lying cache) fault actually fired.
-    pub drop_write_fires: u64,
-    /// Times a `DelaySteps` fault actually fired.
-    pub delay_fires: u64,
-    /// Crash workloads that demoted the committed-set oracle (DropWrite phases).
-    pub demote_committed: u32,
-    /// Crash workloads whose committed set was non-empty (the exact-read-back
-    /// half of the oracle actually judged something).
-    pub committed_nonempty: u32,
-    /// Crash workloads where the power cut landed while writer ops were still
-    /// in flight (a genuine mid-flight crash, not a post-quiesce one).
-    pub cut_in_flight: u32,
-    /// Workload phases that ran a full scrub concurrently with the writer
-    /// lanes (the seeded ~25% sub-branch) to completion.
-    pub workload_scrubs: u32,
-    /// Degraded-window crash phases run (member failed, IO continuing on the
-    /// survivors, then a power cut; re-failed before recovery on reopen).
-    pub degraded_crashes: u32,
-    /// Degraded reads of a failed DATA member issued — and shadow-verified —
-    /// concurrently with the surviving writers inside degraded_crash phases
-    /// (reconstruct-under-the-stripe-lock racing live RMW).
-    pub degraded_reads_raced: u64,
-    /// `clear_idle` invocations that completed cleanly across crash,
-    /// degraded-crash, fail/rebuild, and chaos phases.
-    pub clear_idle_runs: u64,
-    /// Dirty regions actually cleared by `clear_idle` (proves dwell elapsed
-    /// and dirty bits cleared before cuts — underpins `canary-clear-idle-no-flush`).
-    pub clear_idle_cleared: u64,
-    /// `clear_idle` invocations run with `dwell == 0`.
-    pub clear_idle_zero_dwell: u64,
-    /// Degraded-crash phases marking at least one data victim `Absent`
-    /// (corrupting the stand-in before recovery to force reconstruction).
-    pub absent_degraded_crashes: u32,
-    /// Degraded-crash phases with `2..=P` simultaneous victims on `P >= 2`.
-    pub multi_victim_degraded_crashes: u32,
-    /// Present-`Failed` data victims armed with a fatal read EIO during
-    /// degraded recovery (proves fallback to reconstruction).
-    pub failed_data_eio_recoveries: u32,
-    /// Beyond-tolerance (`> P` missing) scratch recovery checks completed with
-    /// `unrecoverable_granules > 0` without wedging.
-    pub beyond_tolerance_recoveries: u32,
-    /// Combined chaos phases run.
-    pub chaos_phases: u32,
-    // --- SimDev v2 physics & extreme shape liveness counters ---
-    /// Times `FaultAction::PhantomWrite` actually fired.
-    pub phantom_write_fires: u64,
-    /// Times `FaultAction::MisdirectedWrite` actually fired.
-    pub misdirected_write_fires: u64,
-    /// Adversarial `power_cut_reordered` chaos scenarios completed.
-    pub reordered_cache_cuts: u32,
-    /// Phantom/misdirected blast-radius scrub verification scenarios completed.
-    pub phantom_misdirected_scrubs: u32,
-    /// `MarkovFaultModel` transient error storm runs completed.
-    pub markov_storms: u32,
-    /// Asymmetric extreme straggler (`DelaySteps(40..=100)`) runs completed.
-    pub extreme_straggler_runs: u32,
-    /// Concurrent overlapping wide-lane runs completed.
-    pub overlapping_lane_runs: u32,
-    /// Multi-step chained failure cascades completed.
-    pub chained_cascades: u32,
-    /// Offline dynamic topology mutation phases run.
-    pub topology_phases: u32,
-    /// Topology `add_data_disk` mutations completed.
-    pub topo_add_data: u32,
-    /// Topology `add_data_disk` mutations that raised `pcover`.
-    pub topo_pcover_grew: u32,
-    /// Topology `remove_data_disk` mutations completed.
-    pub topo_remove_data: u32,
-    /// Topology `remove_parity_disk` mutations (with resync + degraded read) completed.
-    pub topo_remove_parity: u32,
-    /// Topology `add_parity_disk` mutations completed.
-    pub topo_add_parity: u32,
-    /// Topology `replace_with_larger_spare` (clamped window) mutations completed.
-    pub topo_larger_spare: u32,
-    /// Runs configured with mixed `{512, 4096}` `atomic_unit` members.
-    pub shape_mixed_au: u32,
-    /// Runs configured with `N = 1` (`P = 1..=2`).
-    pub shape_single_data: u32,
-    /// Runs configured with wide `N = 10..=12` and multi-page intent bitmaps.
-    pub shape_wide_multipage: u32,
-    /// Runs configured with `P = 3` (`GF(2^8)` `P+Q+R` parity boundary).
-    pub shape_triple_parity: u32,
-    /// Runs configured with extreme ragged aspect skew (`max_len / min_len >= 8x`).
-    pub shape_extreme_ragged: u32,
-    /// Runs configured with sub-region (1–2 granule) tiny disks.
-    pub shape_tiny_subregion: u32,
-    // --- verify, cooperative cancel, and checkpointed rebuild resume counters ---
-    /// Read-only `verify_step` sweeps completed (clean concurrent and post-corruption).
-    pub verify_runs: u32,
-    /// Read-only `verify_step` sweeps after silent parity corruption confirming
-    /// `mismatched_granules > 0` and zero writes to any disk.
-    pub verify_corrupt_runs: u32,
-    /// Cooperative mid-sweep cancellations (`cancel_verify`, `cancel_scrub`,
-    /// `cancel_rebuild`) verified free of `RangeLockTable` stripe-lock leaks.
-    pub cancelled_jobs: u32,
-    /// Mid-sweep `cancel_verify` runs alongside active writers.
-    pub cancel_verify_runs: u32,
-    /// Mid-sweep `cancel_scrub` runs alongside active writers.
-    pub cancel_scrub_runs: u32,
-    /// Mid-sweep `cancel_rebuild` runs alongside active writers.
-    pub cancel_rebuild_runs: u32,
-    /// Multi-crash `cursor_granule` checkpointed rebuild resumes (`replace_disk_at_cursor`).
-    pub multi_crash_checkpoint_resumes: u32,
-    /// Inline re-entrant task polls executed by `SimExecutor` during the run (`F3`).
-    pub reentrant_polls: u64,
-    // --- F10 coverage counters ---
-    /// `IntentLocation::External` + `DiskTarget::Intent` fault checks run
-    /// (both `DegradeIntent` and `FailClosed`; transient + fatal EIO).
-    pub external_intent_faults: u32,
-    /// Stale-parity replug / epoch-fencing checks run (`fence_absent_parity_for_rw_degraded`
-    /// + `IntentParams::matches_expected`).
-    pub stale_parity_epoch_checks: u32,
-    /// Multi-reboot beyond-tolerance dirty-bit audits run (`P0-1`).
-    pub multi_reboot_dirty_audits: u32,
-    /// Fault phases injecting `OpKind::Flush` `ErrIo` (transient or fatal).
-    pub flush_eio_faults: u32,
-    /// Faults injected during `recover()` (transient retry + dirty preservation).
-    pub recover_fault_runs: u32,
-    /// Sub-granule / 512B-aligned `verify_shadow` reads executed.
-    pub unaligned_verify_runs: u32,
-    /// Single-byte silent parity corruptions verified by `verify_step` + `scrub`.
-    pub one_byte_corruptions: u32,
-    /// Simultaneous multi-parity (`2..=P`) silent corruptions verified by `scrub`.
-    pub multi_parity_corruptions: u32,
-    /// `scrub` vs `verify`/`cancel_scrub` races exercised.
-    pub scrub_cancel_races: u32,
-}
-
-impl std::ops::AddAssign for FuzzSummary {
-    fn add_assign(&mut self, rhs: Self) {
-        self.phases += rhs.phases;
-        self.crashes += rhs.crashes;
-        self.corruptions += rhs.corruptions;
-        self.fail_rebuilds += rhs.fail_rebuilds;
-        self.workloads += rhs.workloads;
-        self.faults += rhs.faults;
-        self.transient_eio_fires += rhs.transient_eio_fires;
-        self.fatal_eio_fires += rhs.fatal_eio_fires;
-        self.drop_write_fires += rhs.drop_write_fires;
-        self.delay_fires += rhs.delay_fires;
-        self.demote_committed += rhs.demote_committed;
-        self.committed_nonempty += rhs.committed_nonempty;
-        self.cut_in_flight += rhs.cut_in_flight;
-        self.workload_scrubs += rhs.workload_scrubs;
-        self.degraded_crashes += rhs.degraded_crashes;
-        self.degraded_reads_raced += rhs.degraded_reads_raced;
-        self.clear_idle_runs += rhs.clear_idle_runs;
-        self.clear_idle_cleared += rhs.clear_idle_cleared;
-        self.clear_idle_zero_dwell += rhs.clear_idle_zero_dwell;
-        self.absent_degraded_crashes += rhs.absent_degraded_crashes;
-        self.multi_victim_degraded_crashes += rhs.multi_victim_degraded_crashes;
-        self.failed_data_eio_recoveries += rhs.failed_data_eio_recoveries;
-        self.beyond_tolerance_recoveries += rhs.beyond_tolerance_recoveries;
-        self.chaos_phases += rhs.chaos_phases;
-        self.phantom_write_fires += rhs.phantom_write_fires;
-        self.misdirected_write_fires += rhs.misdirected_write_fires;
-        self.reordered_cache_cuts += rhs.reordered_cache_cuts;
-        self.phantom_misdirected_scrubs += rhs.phantom_misdirected_scrubs;
-        self.markov_storms += rhs.markov_storms;
-        self.extreme_straggler_runs += rhs.extreme_straggler_runs;
-        self.overlapping_lane_runs += rhs.overlapping_lane_runs;
-        self.chained_cascades += rhs.chained_cascades;
-        self.topology_phases += rhs.topology_phases;
-        self.topo_add_data += rhs.topo_add_data;
-        self.topo_pcover_grew += rhs.topo_pcover_grew;
-        self.topo_remove_data += rhs.topo_remove_data;
-        self.topo_remove_parity += rhs.topo_remove_parity;
-        self.topo_add_parity += rhs.topo_add_parity;
-        self.topo_larger_spare += rhs.topo_larger_spare;
-        self.shape_mixed_au += rhs.shape_mixed_au;
-        self.shape_single_data += rhs.shape_single_data;
-        self.shape_wide_multipage += rhs.shape_wide_multipage;
-        self.shape_triple_parity += rhs.shape_triple_parity;
-        self.shape_extreme_ragged += rhs.shape_extreme_ragged;
-        self.shape_tiny_subregion += rhs.shape_tiny_subregion;
-        self.verify_runs += rhs.verify_runs;
-        self.verify_corrupt_runs += rhs.verify_corrupt_runs;
-        self.cancelled_jobs += rhs.cancelled_jobs;
-        self.cancel_verify_runs += rhs.cancel_verify_runs;
-        self.cancel_scrub_runs += rhs.cancel_scrub_runs;
-        self.cancel_rebuild_runs += rhs.cancel_rebuild_runs;
-        self.multi_crash_checkpoint_resumes += rhs.multi_crash_checkpoint_resumes;
-        self.reentrant_polls += rhs.reentrant_polls;
-        self.external_intent_faults += rhs.external_intent_faults;
-        self.stale_parity_epoch_checks += rhs.stale_parity_epoch_checks;
-        self.multi_reboot_dirty_audits += rhs.multi_reboot_dirty_audits;
-        self.flush_eio_faults += rhs.flush_eio_faults;
-        self.recover_fault_runs += rhs.recover_fault_runs;
-        self.unaligned_verify_runs += rhs.unaligned_verify_runs;
-        self.one_byte_corruptions += rhs.one_byte_corruptions;
-        self.multi_parity_corruptions += rhs.multi_parity_corruptions;
-        self.scrub_cancel_races += rhs.scrub_cancel_races;
+crate::define_fuzz_summary! {
+    /// Aggregate coverage counters produced by [`fuzz_one`].
+    pub struct FuzzSummary {
+        pub phases: u32 => "phases",
+        pub crashes: u32 => "crash phases",
+        pub corruptions: u32 => "corruptions",
+        pub fail_rebuilds: u32 => "fail/rebuilds",
+        pub workloads: u32 => "workloads",
+        pub faults: u32 => "fault phases",
+        pub degraded_crashes: u32 => "degraded crashes",
+        pub chaos_phases: u32 => "chaos phases",
+        pub topology_phases: u32 => "topology phases",
+        @section "liveness" {
+            /// Times a transient-EIO fault actually fired on the victim disk.
+            pub transient_eio_fires: u64 => "transient-eio",
+            /// Times a fatal-EIO fault actually fired.
+            pub fatal_eio_fires: u64 => "fatal-eio",
+            /// Times a `DropWrite` (lying cache) fault actually fired.
+            pub drop_write_fires: u64 => "drop-write",
+            /// Times a `DelaySteps` fault actually fired.
+            pub delay_fires: u64 => "delay",
+            /// Times `FaultAction::PhantomWrite` actually fired.
+            pub phantom_write_fires: u64 => "phantom-write",
+            /// Times `FaultAction::MisdirectedWrite` actually fired.
+            pub misdirected_write_fires: u64 => "misdirected-write",
+            /// Crash workloads that demoted the committed-set oracle (DropWrite phases).
+            pub demote_committed: u32 => "demote-committed",
+            /// Crash workloads whose committed set was non-empty (the exact-read-back
+            /// half of the oracle actually judged something).
+            pub committed_nonempty: u32 => "committed-nonempty",
+            /// Crash workloads where the power cut landed while writer ops were still
+            /// in flight (a genuine mid-flight crash, not a post-quiesce one).
+            pub cut_in_flight: u32 => "cut-in-flight",
+            /// Workload phases that ran a full scrub concurrently with the writer
+            /// lanes (the seeded ~25% sub-branch) to completion.
+            pub workload_scrubs: u32 => "workload-scrubs",
+            /// Degraded reads of a failed DATA member issued — and shadow-verified —
+            /// concurrently with the surviving writers inside degraded_crash phases
+            /// (reconstruct-under-the-stripe-lock racing live RMW).
+            pub degraded_reads_raced: u64 => "degraded-reads-raced",
+            /// `clear_idle` invocations that completed cleanly across crash,
+            /// degraded-crash, fail/rebuild, and chaos phases.
+            pub clear_idle_runs: u64 => "clear-idle-runs",
+            /// Dirty regions actually cleared by `clear_idle` (proves dwell elapsed
+            /// and dirty bits cleared before cuts — underpins `canary-clear-idle-no-flush`).
+            pub clear_idle_cleared: u64 => "clear-idle-cleared",
+            /// `clear_idle` invocations run with `dwell == 0`.
+            pub clear_idle_zero_dwell: u64 => "clear-idle-dwell=0",
+            /// Degraded-crash phases marking at least one data victim `Absent`
+            /// (corrupting the stand-in before recovery to force reconstruction).
+            pub absent_degraded_crashes: u32 => "absent",
+            /// Degraded-crash phases with `2..=P` simultaneous victims on `P >= 2`.
+            pub multi_victim_degraded_crashes: u32 => "multi-victim",
+            /// Present-`Failed` data victims armed with a fatal read EIO during
+            /// degraded recovery (proves fallback to reconstruction).
+            pub failed_data_eio_recoveries: u32 => "failed-data-eio",
+            /// Beyond-tolerance (`> P` missing) scratch recovery checks completed with
+            /// `unrecoverable_granules > 0` without wedging.
+            pub beyond_tolerance_recoveries: u32 => "beyond-tolerance",
+        }
+        @section "verify & cancel & checkpoint" {
+            /// Read-only `verify_step` sweeps completed (clean concurrent and post-corruption).
+            pub verify_runs: u32 => "verify_runs",
+            /// Read-only `verify_step` sweeps after silent parity corruption confirming
+            /// `mismatched_granules > 0` and zero writes to any disk.
+            pub verify_corrupt_runs: u32 => "verify_corrupt",
+            /// Cooperative mid-sweep cancellations (`cancel_verify`, `cancel_scrub`,
+            /// `cancel_rebuild`) verified free of `RangeLockTable` stripe-lock leaks.
+            pub cancelled_jobs: u32 => "cancelled_jobs",
+            /// Mid-sweep `cancel_verify` runs alongside active writers.
+            pub cancel_verify_runs: u32 => "cancel_verify",
+            /// Mid-sweep `cancel_scrub` runs alongside active writers.
+            pub cancel_scrub_runs: u32 => "cancel_scrub",
+            /// Mid-sweep `cancel_rebuild` runs alongside active writers.
+            pub cancel_rebuild_runs: u32 => "cancel_rebuild",
+            /// Multi-crash `cursor_granule` checkpointed rebuild resumes (`replace_disk_at_cursor`).
+            pub multi_crash_checkpoint_resumes: u32 => "multi_crash_checkpoint_resumes",
+        }
+        @section "chaos & shapes" {
+            /// Adversarial `power_cut_reordered` chaos scenarios completed.
+            pub reordered_cache_cuts: u32 => "reordered-cuts",
+            /// Phantom/misdirected blast-radius scrub verification scenarios completed.
+            pub phantom_misdirected_scrubs: u32 => "phantom/misdirected-scrubs",
+            /// `MarkovFaultModel` transient error storm runs completed.
+            pub markov_storms: u32 => "markov-storms",
+            /// Asymmetric extreme straggler (`DelaySteps(40..=100)`) runs completed.
+            pub extreme_straggler_runs: u32 => "extreme-stragglers",
+            /// Concurrent overlapping wide-lane runs completed.
+            pub overlapping_lane_runs: u32 => "overlapping-lanes",
+            /// Multi-step chained failure cascades completed.
+            pub chained_cascades: u32 => "chained-cascades",
+            /// Topology `add_data_disk` mutations completed.
+            pub topo_add_data: u32 => "topo-add-d",
+            /// Topology `add_data_disk` mutations that raised `pcover`.
+            pub topo_pcover_grew: u32 => "topo-pcover-grew",
+            /// Topology `remove_data_disk` mutations completed.
+            pub topo_remove_data: u32 => "topo-rm-d",
+            /// Topology `remove_parity_disk` mutations (with resync + degraded read) completed.
+            pub topo_remove_parity: u32 => "topo-rm-p",
+            /// Topology `add_parity_disk` mutations completed.
+            pub topo_add_parity: u32 => "topo-add-p",
+            /// Topology `replace_with_larger_spare` (clamped window) mutations completed.
+            pub topo_larger_spare: u32 => "topo-larger-spare",
+            /// Runs configured with mixed `{512, 4096}` `atomic_unit` members.
+            pub shape_mixed_au: u32 => "mixed-au",
+            /// Runs configured with `N = 1` (`P = 1..=2`).
+            pub shape_single_data: u32 => "N=1",
+            /// Runs configured with wide `N = 10..=12` and multi-page intent bitmaps.
+            pub shape_wide_multipage: u32 => "wide-multipage",
+            /// Runs configured with `P = 3` (`GF(2^8)` `P+Q+R` parity boundary).
+            pub shape_triple_parity: u32 => "P=3",
+            /// Runs configured with extreme ragged aspect skew (`max_len / min_len >= 8x`).
+            pub shape_extreme_ragged: u32 => "ragged",
+            /// Runs configured with sub-region (1–2 granule) tiny disks.
+            pub shape_tiny_subregion: u32 => "tiny-subregion",
+        }
+        @section "F10 coverage" {
+            /// `IntentLocation::External` + `DiskTarget::Intent` fault checks run
+            /// (both `DegradeIntent` and `FailClosed`; transient + fatal EIO).
+            pub external_intent_faults: u32 => "ext_intent_faults",
+            /// Stale-parity replug / epoch-fencing checks run (`fence_absent_parity_for_rw_degraded`
+            /// + `IntentParams::matches_expected`).
+            pub stale_parity_epoch_checks: u32 => "stale_parity_epoch",
+            /// Multi-reboot beyond-tolerance dirty-bit audits run (`P0-1`).
+            pub multi_reboot_dirty_audits: u32 => "multi_reboot_dirty",
+            /// Fault phases injecting `OpKind::Flush` `ErrIo` (transient or fatal).
+            pub flush_eio_faults: u32 => "flush_eio",
+            /// Faults injected during `recover()` (transient retry + dirty preservation).
+            pub recover_fault_runs: u32 => "recover_faults",
+            /// Sub-granule / 512B-aligned `verify_shadow` reads executed.
+            pub unaligned_verify_runs: u32 => "unaligned_verify",
+            /// Single-byte silent parity corruptions verified by `verify_step` + `scrub`.
+            pub one_byte_corruptions: u32 => "one_byte_corrupt",
+            /// Simultaneous multi-parity (`2..=P`) silent corruptions verified by `scrub`.
+            pub multi_parity_corruptions: u32 => "multi_parity_corrupt",
+            /// `scrub` vs `verify`/`cancel_scrub` races exercised.
+            pub scrub_cancel_races: u32 => "scrub_cancel_races",
+            /// Inline re-entrant task polls executed by `SimExecutor` during the run (`F3`).
+            pub reentrant_polls: u64 => "reentrant_polls",
+        }
     }
 }
 

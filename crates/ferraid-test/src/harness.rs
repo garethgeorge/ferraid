@@ -15,7 +15,7 @@ use ferraid_core::array::{DiskHealth, OpKind};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_datapath::disk::pool_lock;
 use ferraid_datapath::ublk::array_target::{self, ArrayHandle};
-use ferraid_proto::rpc::{RpcRequest, RpcResponse};
+use ferraid_proto::rpc::{RpcRequest, RpcResponse, StatusInfo};
 use ferraid_proto::status::{EventKind, StopPhaseKind};
 
 /// Best-effort cleanup of any quiesced ublk devices recorded in `run_dir` after
@@ -32,6 +32,39 @@ pub fn cleanup_quiesced_in_run_dir(run_dir: &Path) {
                 let _ = pool_lock::remove_ublk_table(&upath);
             }
         }
+    }
+}
+
+/// Fetch the daemon's current `StatusInfo` over IPC.
+pub fn rpc_status(sock: &Path) -> Result<StatusInfo> {
+    match ipc::request(sock, &RpcRequest::Status).context("status rpc")? {
+        RpcResponse::Status(info) => Ok(info),
+        RpcResponse::Error { message, .. } => bail!("status error: {message}"),
+        other => bail!("unexpected status reply: {other:?}"),
+    }
+}
+
+/// Poll `Status` until `pred` holds (bounded). Status errors fail fast.
+pub fn wait_status(
+    sock: &Path,
+    what: &str,
+    timeout: Duration,
+    pred: impl Fn(&StatusInfo) -> bool,
+) -> Result<StatusInfo> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let info = rpc_status(sock)?;
+        if pred(&info) {
+            return Ok(info);
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "timed out waiting for {what} (state {:?}, dirty {}, ops {:?})",
+            info.status.state,
+            info.status.dirty_regions,
+            info.status.ops
+        );
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -463,107 +496,80 @@ pub struct DaemonChild {
     pub socket_path: Option<PathBuf>,
 }
 
-impl DaemonChild {
-    #[allow(clippy::too_many_arguments)]
-    pub fn spawn(
-        binary: &Path,
-        pool: &str,
-        devices: &[PathBuf],
-        run_dir: &Path,
-        host_config_dir: &Path,
-        var_dir: Option<&Path>,
-        fallback_socket: Option<PathBuf>,
+/// Configuration for [`DaemonChild::spawn`].
+pub struct DaemonOpts<'a> {
+    pub binary: &'a Path,
+    pub pool: &'a str,
+    pub devices: &'a [PathBuf],
+    pub scan_dir: Option<&'a Path>,
+    pub run_dir: &'a Path,
+    pub host_config_dir: &'a Path,
+    pub extra_args: &'a [&'a str],
+    pub var_dir: Option<&'a Path>,
+    pub fallback_socket: Option<PathBuf>,
+    pub num_vdevs: usize,
+    pub require_online: bool,
+    pub require_socket: bool,
+    pub timeout: Duration,
+}
+
+impl<'a> DaemonOpts<'a> {
+    /// Default options for `ferraid up <pool> --foreground` expecting an online
+    /// pool and control socket within 120 s.
+    pub fn new(
+        binary: &'a Path,
+        pool: &'a str,
+        devices: &'a [PathBuf],
+        run_dir: &'a Path,
+        host_config_dir: &'a Path,
         num_vdevs: usize,
-        require_online: bool,
-        require_socket: bool,
-        timeout: Duration,
-    ) -> Result<Self> {
-        Self::spawn_with_args(
+    ) -> Self {
+        Self {
             binary,
             pool,
             devices,
+            scan_dir: None,
             run_dir,
             host_config_dir,
-            &[],
-            var_dir,
-            fallback_socket,
+            extra_args: &[],
+            var_dir: None,
+            fallback_socket: None,
             num_vdevs,
-            require_online,
-            require_socket,
-            timeout,
-        )
+            require_online: true,
+            require_socket: true,
+            timeout: Duration::from_secs(120),
+        }
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn spawn_with_args(
-        binary: &Path,
-        pool: &str,
-        devices: &[PathBuf],
-        run_dir: &Path,
-        host_config_dir: &Path,
-        extra_args: &[&str],
-        var_dir: Option<&Path>,
-        fallback_socket: Option<PathBuf>,
-        num_vdevs: usize,
-        require_online: bool,
-        require_socket: bool,
-        timeout: Duration,
-    ) -> Result<Self> {
-        let mut cmd = Command::new(binary);
-        cmd.arg("up")
-            .arg(pool)
-            .arg("--foreground")
-            .arg("--run-dir")
-            .arg(run_dir)
+impl DaemonChild {
+    pub fn spawn(opts: DaemonOpts<'_>) -> Result<Self> {
+        let mut cmd = Command::new(opts.binary);
+        cmd.arg("up").arg(opts.pool).arg("--foreground");
+        if let Some(scan_dir) = opts.scan_dir {
+            cmd.arg("--scan-dir").arg(scan_dir);
+        }
+        cmd.arg("--run-dir")
+            .arg(opts.run_dir)
             .arg("--host-config-dir")
-            .arg(host_config_dir);
-        for extra in extra_args {
+            .arg(opts.host_config_dir);
+        for extra in opts.extra_args {
             cmd.arg(extra);
         }
-        for d in devices {
+        for d in opts.devices {
             cmd.arg("--device").arg(d);
         }
-        if let Some(var_dir) = var_dir {
+        if let Some(var_dir) = opts.var_dir {
             cmd.env("FERRAID_VAR_DIR", var_dir);
         }
         Self::spawn_cmd(
             cmd,
-            run_dir.to_path_buf(),
-            fallback_socket,
-            num_vdevs,
-            require_online,
-            require_socket,
-            timeout,
-        )
-    }
-
-    pub fn spawn_scan(
-        binary: &Path,
-        pool: &str,
-        scan_dir: &Path,
-        run_dir: &Path,
-        host_config_dir: &Path,
-        num_vdevs: usize,
-        timeout: Duration,
-    ) -> Result<Self> {
-        let mut cmd = Command::new(binary);
-        cmd.arg("up")
-            .arg(pool)
-            .arg("--foreground")
-            .arg("--scan-dir")
-            .arg(scan_dir)
-            .arg("--run-dir")
-            .arg(run_dir)
-            .arg("--host-config-dir")
-            .arg(host_config_dir);
-        Self::spawn_cmd(
-            cmd,
-            run_dir.to_path_buf(),
-            None,
-            num_vdevs,
-            true,
-            true,
-            timeout,
+            opts.run_dir.to_path_buf(),
+            opts.fallback_socket,
+            opts.num_vdevs,
+            opts.require_online,
+            opts.require_socket,
+            opts.timeout,
         )
     }
 
@@ -647,7 +653,11 @@ impl DaemonChild {
     }
 
     /// Clean stop via single-reply `Stop` + `Events` polling, then reap (bounded).
-    pub fn stop(self, socket: &Path) -> Result<()> {
+    pub fn stop(self) -> Result<()> {
+        let socket = self
+            .socket_path
+            .as_deref()
+            .context("daemon has no socket_path")?;
         stop_via_events(socket, 60_000).context("stop rpc")?;
         self.wait_exit(Duration::from_secs(60))
     }

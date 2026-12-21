@@ -149,6 +149,7 @@ fn open_pool_internal(
 
 /// Open `pool` offline from explicit member device paths (or host `config.img`
 /// when `devices` is empty) across equal `host_config_dirs`.
+#[cfg(any(test, feature = "test-utils"))]
 pub fn open_pool_in(
     pool: &str,
     devices: &[PathBuf],
@@ -358,6 +359,7 @@ pub struct AddReport {
 
 /// OFFLINE `add`: append new data disks to `pool` respecting its
 /// [`ConfigPlacement`] policy and optional `--keep-existing-data`.
+#[cfg(any(test, feature = "test-utils"))]
 pub fn add_data_disks_with_options(
     pool: &str,
     member_devices: &[PathBuf],
@@ -623,6 +625,7 @@ pub struct RemoveReport {
 }
 
 /// OFFLINE `remove` with optional in-lock metadata wipe (`--wipe-metadata`).
+#[cfg(any(test, feature = "test-utils"))]
 pub fn remove_disk_with_wipe(
     pool: &str,
     member_devices: &[PathBuf],
@@ -635,6 +638,7 @@ pub fn remove_disk_with_wipe(
 
 /// OFFLINE `remove`: drop a parity member or a failed member from `pool`'s
 /// config.
+#[cfg(any(test, feature = "test-utils"))]
 pub fn remove_disk_with_options(
     pool: &str,
     member_devices: &[PathBuf],
@@ -665,6 +669,7 @@ pub fn remove_disk_with_cas(
     )
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 fn remove_disk_inner(
     pool: &str,
     member_devices: &[PathBuf],
@@ -841,10 +846,22 @@ fn remove_disk_inner_with_wiper(
         .clone()
         .unwrap_or_else(|| lp.intent_log_dir.clone());
     let rstate_path = rebuild_state_path(&intent_dir, &pool_id);
-    if let Ok(Some(rstate)) = read_rebuild_state(&rstate_path)
-        && target.part_uuid == rstate.old_part_uuid
-    {
-        let _ = remove_rebuild_state(&rstate_path);
+    match read_rebuild_state(&rstate_path) {
+        Ok(Some(rstate)) if target.part_uuid == rstate.old_part_uuid => {
+            if let Err(e) = remove_rebuild_state(&rstate_path) {
+                log::warn!(
+                    "could not remove obsolete rebuild state {}: {e}",
+                    rstate_path.display()
+                );
+            }
+        }
+        Ok(_) => {}
+        Err(e) => {
+            log::warn!(
+                "could not read rebuild state {}: {e}",
+                rstate_path.display()
+            );
+        }
     }
 
     if target.role() == MemberRole::Parity && target.intent_part_uuid().is_none() {
@@ -948,6 +965,7 @@ pub struct ImportReport {
 ///   `parity_epoch += 1` so stale `IntentLog` headers are fenced on first start.
 /// - Commits `S+1` via 2PC across all active member Partition 2s + equal local
 ///   `config.img` directories.
+#[cfg(any(test, feature = "test-utils"))]
 pub fn import_pool(
     pool: &str,
     devices: &[PathBuf],
@@ -1175,6 +1193,7 @@ pub fn rebind_disks(
 }
 
 /// Like [`rebind_disks`], additionally accepting explicit `member_devices`.
+#[cfg(any(test, feature = "test-utils"))]
 pub fn rebind_disks_with_devices(
     pool: &str,
     member_devices: &[PathBuf],
@@ -1336,6 +1355,7 @@ pub struct RenamePoolReport {
 }
 
 /// OFFLINE `pool rename`: rename a stopped pool across all config replicas.
+#[cfg(any(test, feature = "test-utils"))]
 pub fn rename_pool_offline(
     pool: &str,
     new_name: &str,
@@ -1423,6 +1443,7 @@ pub struct RecoverPoolReport {
 /// repair helper. Re-commits the highest valid config across all reachable
 /// member Partition 2 replicas and equal host `config.img` directories at
 /// `seqno + 1` so torn prepares and lagging mirrors converge cleanly.
+#[cfg(any(test, feature = "test-utils"))]
 pub fn recover_pool_offline(
     pool: &str,
     member_devices: &[PathBuf],
@@ -1551,6 +1572,7 @@ fn inspect_device_pool_owners(
 /// OFFLINE `disk wipe`: safely erase ferraid metadata from `devices` after
 /// proving exclusive `flock`, no active mounts/holders, stopped pool state, and
 /// exact per-device ownership match against `confirm_pool`.
+#[cfg(any(test, feature = "test-utils"))]
 pub fn wipe_devices_for_pool(
     devices: &[PathBuf],
     confirm_pool: &str,

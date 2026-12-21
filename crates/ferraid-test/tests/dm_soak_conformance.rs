@@ -159,7 +159,8 @@ use ferraid_test::array_rig::{
     RIG_REGION_SIZE, create_sized_file, data_backing_len, parity_backing_len,
 };
 use ferraid_test::harness::{
-    DaemonChild, DmDevice, LoopDev, dev_id_from_path, unique_name, wait_devices_gone,
+    DaemonChild, DaemonOpts, DmDevice, LoopDev, dev_id_from_path, unique_name, wait_devices_gone,
+    wait_status,
 };
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
@@ -915,14 +916,6 @@ fn rpc_stop_clean(sock: &Path) -> Result<(), String> {
     }
 }
 
-fn rpc_status(sock: &Path) -> Result<StatusInfo, String> {
-    match rpc(sock, &RpcRequest::Status)? {
-        RpcResponse::Status(info) => Ok(info),
-        RpcResponse::Error { message, .. } => Err(format!("status error: {message}")),
-        other => Err(format!("unexpected status reply: {other:?}")),
-    }
-}
-
 fn wait_for_ping(sock: &Path, timeout: Duration) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
     loop {
@@ -936,29 +929,6 @@ fn wait_for_ping(sock: &Path, timeout: Duration) -> Result<(), String> {
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
-    }
-}
-
-/// Poll `Status` until `pred` holds (bounded). Status errors fail fast.
-fn wait_status(
-    sock: &Path,
-    what: &str,
-    timeout: Duration,
-    pred: impl Fn(&StatusInfo) -> bool,
-) -> Result<StatusInfo, String> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let info = rpc_status(sock)?;
-        if pred(&info) {
-            return Ok(info);
-        }
-        if Instant::now() >= deadline {
-            return Err(format!(
-                "timed out waiting for {what} (state {:?}, ops {:?})",
-                info.status.state, info.status.ops
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -1101,19 +1071,19 @@ impl Driver<'_> {
     fn start_daemon(&mut self) -> Result<String, String> {
         let devices = self.device_list();
         let n = self.data_member_count();
-        let d = DaemonChild::spawn(
-            &self.binary,
-            POOL,
-            &devices,
-            &self.run_dir,
-            &self.var_dir.join("pools"),
-            Some(&self.var_dir),
-            None,
-            n,
-            true,
-            true,
-            Duration::from_secs(300),
-        )
+        let host_config_dir = self.var_dir.join("pools");
+        let d = DaemonChild::spawn(DaemonOpts {
+            var_dir: Some(&self.var_dir),
+            timeout: Duration::from_secs(300),
+            ..DaemonOpts::new(
+                &self.binary,
+                POOL,
+                &devices,
+                &self.run_dir,
+                &host_config_dir,
+                n,
+            )
+        })
         .map_err(|e| format!("{e:#}"))?;
         let online = d.online_line.clone();
         self.socket = d.socket_path.clone().expect("daemon socket path");
@@ -1167,6 +1137,7 @@ impl Driver<'_> {
             i.status.state == ArrayState::Healthy && i.status.ops.is_empty()
         })
         .map(|_| ())
+        .map_err(|e| format!("{e:#}"))
     }
 
     /// INVARIANT 2: kick a scrub and require `repaired_parity == 0`.
@@ -1197,13 +1168,15 @@ impl Driver<'_> {
             "scrub completion",
             Duration::from_secs(300),
             |i| i.status.op(OpKind::Scrub).is_none(),
-        )?;
+        )
+        .map_err(|e| format!("{e:#}"))?;
         let info = wait_status(
             &self.socket,
             "scrub summary",
             Duration::from_secs(15),
             |i| i.status.last_job(OpKind::Scrub).is_some(),
-        )?;
+        )
+        .map_err(|e| format!("{e:#}"))?;
         let last = info.status.last_job(OpKind::Scrub).unwrap();
         let report = last.scrub_report().unwrap();
         self.tr(format!(
@@ -1305,7 +1278,8 @@ impl Driver<'_> {
         let info = wait_status(&self.socket, &format!("rebuild of {name}"), timeout, |i| {
             member_health(i, name) == Some(ferraid_core::array::DiskHealth::Healthy)
                 && i.status.op(OpKind::Rebuild).is_none()
-        })?;
+        })
+        .map_err(|e| format!("{e:#}"))?;
         if let Some(last) = info.status.last_job(OpKind::Rebuild)
             && !last.ok()
         {
@@ -1512,7 +1486,8 @@ impl Driver<'_> {
             "runtime self-fail of parity-0",
             Duration::from_secs(90),
             |i| member_health(i, "parity-0") == Some(ferraid_core::array::DiskHealth::Failed),
-        );
+        )
+        .map_err(|e| format!("{e:#}"));
         // Heal the table on EVERY path — leaving it in error state would
         // poison the rest of the walk.
         let heal = self

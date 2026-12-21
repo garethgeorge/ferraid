@@ -195,17 +195,8 @@ pub async fn read_best_with_slot<D: BlockDev>(
     expect_guid: Option<&PoolGuid>,
 ) -> Result<Option<(DecodedConfigPage, u8)>, ConfigStoreError> {
     let slots = read_both_slots(dev, expect_guid).await?;
-    let mut best: Option<(DecodedConfigPage, u8)> = None;
-    for (slot, doc_opt) in slots.into_iter().enumerate() {
-        let Some(doc) = doc_opt else { continue };
-        if best
-            .as_ref()
-            .is_none_or(|(b, _)| (doc.phase, doc.seqno, doc.epoch) > (b.phase, b.seqno, b.epoch))
-        {
-            best = Some((doc, slot as u8));
-        }
-    }
-    Ok(best)
+    let summary = best_by_phase(&slots);
+    Ok(summary.committed.or(summary.tentative))
 }
 
 /// Read the best valid slot on one 8 KiB config device (preferring `Committed`
@@ -234,12 +225,7 @@ pub async fn write_slot<D: BlockDev>(
     }
     let page = ConfigPage::try_from_meta(meta, seqno, epoch, phase, parent_hash)
         .map_err(ConfigStoreError::Invalid)?;
-    let mut buf = AlignedBuf::new(PAGE_SIZE);
-    SealedPage::seal_into(&page, &mut buf);
-    let off = (slot as u64) * PAGE_SIZE as u64;
-    dev.write_at(off, &buf).await?;
-    dev.flush().await?;
-    Ok(())
+    write_page_and_flush(dev, slot, &page).await.1
 }
 
 /// Write one pre-encoded `ConfigPage` into `slot` (`0` or `1`) and flush,
@@ -442,30 +428,62 @@ struct PendingRollForward {
     tentative_rolled_forward: bool,
 }
 
+/// Replica indices ordered canonically for writes: all `Disk` replicas first
+/// (preserving relative order), then all `Host` replicas.
+fn disk_then_host_indices<D: BlockDev, T>(replicas: &[ConfigReplica<D, T>]) -> Vec<usize> {
+    let mut order = Vec::with_capacity(replicas.len());
+    for want_disk in [true, false] {
+        for (idx, rep) in replicas.iter().enumerate() {
+            if rep.id.is_disk() == want_disk {
+                order.push(idx);
+            }
+        }
+    }
+    order
+}
+
+/// Per-replica decoded state collected during [`ConfigMirror::read_agree_tagged`].
+struct ProbedReplica {
+    id: ReplicaId,
+    raw_slots: [Option<DecodedConfigPage>; 2],
+    best_committed: Option<(DecodedConfigPage, u8)>,
+    higher_tentative: Option<(DecodedConfigPage, u8)>,
+    host_read_errored: bool,
+    force_repropagate_host: bool,
+}
+
+impl ProbedReplica {
+    fn committed_doc(&self) -> Option<&DecodedConfigPage> {
+        self.best_committed.as_ref().map(|(d, _)| d)
+    }
+
+    fn tentative_doc(&self) -> Option<&DecodedConfigPage> {
+        self.higher_tentative.as_ref().map(|(d, _)| d)
+    }
+}
+
 /// Pick the highest-epoch replica matching `want_disk` at `seqno`, returning
 /// `Err(Diverged { seqno })` if any two matching replicas at `seqno` hold
 /// different content.
 fn pick_agreed(
-    docs: &[Option<(DecodedConfigPage, u8)>],
-    ids: &[ReplicaId],
+    probed: &[ProbedReplica],
+    doc_of: impl Fn(&ProbedReplica) -> Option<&DecodedConfigPage>,
     want_disk: bool,
     seqno: u64,
 ) -> Result<Option<DecodedConfigPage>, ConfigStoreError> {
-    let winner = docs
+    let winner = probed
         .iter()
-        .zip(ids.iter())
-        .filter(|&(_, id)| id.is_disk() == want_disk)
-        .filter_map(|(opt, _)| opt.as_ref())
-        .filter(|(d, _)| d.seqno == seqno)
-        .map(|(d, _)| d)
+        .filter(|p| p.id.is_disk() == want_disk)
+        .filter_map(&doc_of)
+        .filter(|d| d.seqno == seqno)
         .max_by_key(|d| d.epoch)
         .cloned();
     if let Some(ref w) = winner {
-        for (opt, id) in docs.iter().zip(ids.iter()) {
-            if id.is_disk() == want_disk
-                && let Some((d, _)) = opt
+        for p in probed {
+            if p.id.is_disk() == want_disk
+                && let Some(d) = doc_of(p)
                 && d.seqno == seqno
-                && d.meta != w.meta
+                && !d.same_content(w)
             {
                 return Err(ConfigStoreError::Diverged { seqno });
             }
@@ -477,14 +495,14 @@ fn pick_agreed(
 /// Pick the agreed document at `seqno`, preferring `Disk` replicas over `Host`
 /// replicas. Returns `(doc, from_host)`.
 fn pick_disk_then_host(
-    docs: &[Option<(DecodedConfigPage, u8)>],
-    ids: &[ReplicaId],
+    probed: &[ProbedReplica],
+    doc_of: impl Fn(&ProbedReplica) -> Option<&DecodedConfigPage>,
     seqno: u64,
 ) -> Result<(DecodedConfigPage, bool), ConfigStoreError> {
-    if let Some(dw) = pick_agreed(docs, ids, true, seqno)? {
+    if let Some(dw) = pick_agreed(probed, &doc_of, true, seqno)? {
         Ok((dw, false))
     } else {
-        let hw = pick_agreed(docs, ids, false, seqno)?
+        let hw = pick_agreed(probed, &doc_of, false, seqno)?
             .expect("seqno present on at least one host replica");
         Ok((hw, true))
     }
@@ -650,25 +668,21 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
             .map(|(dev, id, tag)| ConfigReplica::new(dev, id, tag))
             .collect();
 
-        for want_disk in [true, false] {
-            for rep in mirror_replicas
-                .iter_mut()
-                .filter(|r| r.id.is_disk() == want_disk)
-            {
-                let pair = AbPair::init_both(&rep.dev, 0, 1, |ep| {
-                    ConfigPage::from_payload(
-                        initial.array_guid,
-                        1,
-                        ep,
-                        CommitPhase::Committed,
-                        Hash128::ZERO,
-                        payload_hash,
-                        payload,
-                    )
-                })
-                .await?;
-                rep.ab = Some(pair);
-            }
+        for idx in disk_then_host_indices(&mirror_replicas) {
+            let rep = &mut mirror_replicas[idx];
+            let pair = AbPair::init_both(&rep.dev, 0, 1, |ep| {
+                ConfigPage::from_payload(
+                    initial.array_guid,
+                    1,
+                    ep,
+                    CommitPhase::Committed,
+                    Hash128::ZERO,
+                    payload_hash,
+                    payload,
+                )
+            })
+            .await?;
+            rep.ab = Some(pair);
         }
 
         Ok(Self {
@@ -696,18 +710,13 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
 
         let has_any_disk = replicas.iter().any(|(_, id, _)| id.is_disk());
         let host_count = replicas.iter().filter(|(_, id, _)| id.is_host()).count();
-        let ids: Vec<ReplicaId> = replicas.iter().map(|(_, id, _)| *id).collect();
 
-        let mut raw_slots: Vec<[Option<DecodedConfigPage>; 2]> = Vec::with_capacity(replicas.len());
-        let mut best_committed: Vec<Option<(DecodedConfigPage, u8)>> =
-            Vec::with_capacity(replicas.len());
-        let mut higher_tentative: Vec<Option<(DecodedConfigPage, u8)>> =
-            Vec::with_capacity(replicas.len());
-        let mut host_read_errored = vec![false; replicas.len()];
+        let mut probed: Vec<ProbedReplica> = Vec::with_capacity(replicas.len());
         let mut max_epoch: u64 = 0;
         let mut max_observed_seqno: u64 = 0;
 
         for (idx, (dev, id, _)) in replicas.iter().enumerate() {
+            let mut host_read_errored = false;
             let slots = match read_both_slots(dev, expect_guid).await {
                 Ok(s) => s,
                 Err(ConfigStoreError::Dev(e))
@@ -717,7 +726,7 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
                         "host config replica #{idx} ({id:?}) read failed ({e}); treating as \
                          unreadable and marking for roll-forward"
                     );
-                    host_read_errored[idx] = true;
+                    host_read_errored = true;
                     [None, None]
                 }
                 Err(e) => return Err(e),
@@ -727,57 +736,66 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
             max_epoch = max_epoch.max(summary.max_epoch);
             max_observed_seqno = max_observed_seqno.max(summary.max_seqno);
 
-            let ht = match (&summary.committed, summary.tentative) {
+            let higher_tentative = match (&summary.committed, summary.tentative) {
                 (Some((c, _)), Some((t, ts))) if t.seqno > c.seqno => Some((t, ts)),
                 (None, Some((t, ts))) => Some((t, ts)),
                 _ => None,
             };
 
-            raw_slots.push(slots);
-            best_committed.push(summary.committed);
-            higher_tentative.push(ht);
+            probed.push(ProbedReplica {
+                id: *id,
+                raw_slots: slots,
+                best_committed: summary.committed,
+                higher_tentative,
+                host_read_errored,
+                force_repropagate_host: false,
+            });
         }
 
         // ---- Step 1: Highest Committed replica ----
-        let max_c_seq = best_committed
+        let max_c_seq = probed
             .iter()
-            .filter_map(|opt| opt.as_ref().map(|(d, _)| d.seqno))
+            .filter_map(|p| p.committed_doc().map(|d| d.seqno))
             .max();
 
-        let mut force_repropagate_host = vec![false; replicas.len()];
         let mut pending = PendingRollForward::default();
 
         let adopted: DecodedConfigPage = if let Some(c_seq) = max_c_seq {
-            let (best_comm, best_is_host) = pick_disk_then_host(&best_committed, &ids, c_seq)?;
+            let (best_comm, best_is_host) =
+                pick_disk_then_host(&probed, ProbedReplica::committed_doc, c_seq)?;
             if !best_is_host {
-                for (j, (opt, id)) in best_committed.iter().zip(&ids).enumerate() {
-                    if id.is_host()
-                        && let Some((hc, _)) = opt
+                for (j, p) in probed.iter_mut().enumerate() {
+                    if p.id.is_host()
+                        && let Some(hc) = p.committed_doc()
                         && hc.seqno == c_seq
-                        && hc.meta != best_comm.meta
+                        && !hc.same_content(&best_comm)
                     {
                         log::error!(
-                            "host config replica #{j} ({id:?}) diverges from member disk at seqno \
+                            "host config replica #{j} ({:?}) diverges from member disk at seqno \
                              {c_seq}; trusting member disk and overwriting host replica on \
-                             roll-forward"
+                             roll-forward",
+                            p.id
                         );
-                        force_repropagate_host[j] = true;
+                        p.force_repropagate_host = true;
                     }
                 }
             }
 
             // Cross-seqno lineage fork check for EVERY present Committed(seq < c_seq).
-            for (j, (opt, id)) in best_committed.iter().zip(&ids).enumerate() {
-                let Some((older, _)) = opt else { continue };
+            for (j, p) in probed.iter_mut().enumerate() {
+                let Some(older) = p.committed_doc() else {
+                    continue;
+                };
                 if older.seqno < c_seq && !is_valid_ancestor(&best_comm, older) {
-                    if id.is_host() && !best_is_host {
+                    if p.id.is_host() && !best_is_host {
                         log::warn!(
-                            "host config replica #{j} ({id:?}) at seqno {} diverged from \
+                            "host config replica #{j} ({:?}) at seqno {} diverged from \
                              member disk lineage at seqno {c_seq}; member disk wins and \
                              will overwrite host replica on roll-forward",
+                            p.id,
                             older.seqno
                         );
-                        force_repropagate_host[j] = true;
+                        p.force_repropagate_host = true;
                     } else {
                         return Err(ConfigStoreError::LineageDiverged {
                             older_seq: older.seqno,
@@ -788,26 +806,25 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
             }
 
             // ---- Step 2: Evaluate Tentative strictly newer than c_seq ----
-            let max_t_seq = higher_tentative
+            let max_t_seq = probed
                 .iter()
-                .filter_map(|opt| opt.as_ref().map(|(t, _)| t.seqno))
+                .filter_map(|p| p.tentative_doc().map(|t| t.seqno))
                 .filter(|&s| s > c_seq)
                 .max();
 
             if let Some(t_seq) = max_t_seq {
                 let (best_tentative, tentative_from_host_only) =
-                    pick_disk_then_host(&higher_tentative, &ids, t_seq)?;
+                    pick_disk_then_host(&probed, ProbedReplica::tentative_doc, t_seq)?;
 
                 let expected_disk_ids = expected_disk_meta_uuids(&best_comm.meta);
                 let all_members_of_s_present = if !expected_disk_ids.is_empty() {
-                    let present_disk_ids: BTreeSet<MetaPartUuid> = best_committed
+                    let present_disk_ids: BTreeSet<MetaPartUuid> = probed
                         .iter()
-                        .zip(&ids)
-                        .filter_map(|(opt, id)| match (opt, id) {
-                            (Some((d, _)), ReplicaId::Disk(meta_uuid))
-                                if d.seqno == c_seq && d.meta == best_comm.meta =>
+                        .filter_map(|p| match (p.committed_doc(), p.id) {
+                            (Some(d), ReplicaId::Disk(meta_uuid))
+                                if d.seqno == c_seq && d.same_content(&best_comm) =>
                             {
-                                Some(*meta_uuid)
+                                Some(meta_uuid)
                             }
                             _ => None,
                         })
@@ -815,15 +832,14 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
                     expected_disk_ids.is_subset(&present_disk_ids)
                 } else {
                     let distinct_host_ids: BTreeSet<usize> =
-                        ids.iter().filter_map(|id| id.host_index()).collect();
-                    let present_host_ids: BTreeSet<usize> = best_committed
+                        probed.iter().filter_map(|p| p.id.host_index()).collect();
+                    let present_host_ids: BTreeSet<usize> = probed
                         .iter()
-                        .zip(&ids)
-                        .filter_map(|(opt, id)| match (opt, id) {
-                            (Some((d, _)), ReplicaId::Host(host_idx))
-                                if d.seqno == c_seq && d.meta == best_comm.meta =>
+                        .filter_map(|p| match (p.committed_doc(), p.id) {
+                            (Some(d), ReplicaId::Host(host_idx))
+                                if d.seqno == c_seq && d.same_content(&best_comm) =>
                             {
-                                Some(*host_idx)
+                                Some(host_idx)
                             }
                             _ => None,
                         })
@@ -854,14 +870,15 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
             }
         } else {
             // Zero Committed slots anywhere; roll forward agreed Tentative if present.
-            let max_t_seq = higher_tentative
+            let max_t_seq = probed
                 .iter()
-                .filter_map(|opt| opt.as_ref().map(|(t, _)| t.seqno))
+                .filter_map(|p| p.tentative_doc().map(|t| t.seqno))
                 .max();
             let Some(t_seq) = max_t_seq else {
                 return Err(ConfigStoreError::NoValidConfig);
             };
-            let (best_tentative, _) = pick_disk_then_host(&higher_tentative, &ids, t_seq)?;
+            let (best_tentative, _) =
+                pick_disk_then_host(&probed, ProbedReplica::tentative_doc, t_seq)?;
             pending.tentative_rolled_forward = true;
             best_tentative
         };
@@ -877,22 +894,21 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
         let adopted_seqno = adopted.seqno;
         let mirror_replicas: Vec<ConfigReplica<D, T>> = replicas
             .into_iter()
-            .enumerate()
-            .map(|(idx, (dev, id, tag))| {
-                let needs_commit = host_read_errored[idx]
-                    || force_repropagate_host[idx]
-                    || best_committed[idx]
-                        .as_ref()
-                        .is_none_or(|(c, _)| c.seqno < adopted_seqno || c.meta != adopted.meta);
+            .zip(probed)
+            .map(|((dev, id, tag), p)| {
+                let needs_commit = p.host_read_errored
+                    || p.force_repropagate_host
+                    || p.committed_doc()
+                        .is_none_or(|c| c.seqno < adopted_seqno || !c.same_content(&adopted));
                 let repair = if needs_commit {
-                    let tentative_slot = if best_committed[idx].is_none() {
-                        higher_tentative[idx].as_ref().map(|(_, s)| *s)
+                    let tentative_slot = if p.best_committed.is_none() {
+                        p.higher_tentative.as_ref().map(|(_, s)| *s)
                     } else {
                         None
                     };
                     ReplicaRepair::Commit { tentative_slot }
-                } else if let Some((_, c_slot)) = best_committed[idx]
-                    && raw_slots[idx][1 - c_slot as usize]
+                } else if let Some((_, c_slot)) = p.best_committed
+                    && p.raw_slots[1 - c_slot as usize]
                         .as_ref()
                         .is_some_and(|other| other.phase == CommitPhase::Tentative)
                 {
@@ -902,7 +918,8 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
                 } else {
                     ReplicaRepair::Clean
                 };
-                let ab = best_committed[idx]
+                let ab = p
+                    .best_committed
                     .as_ref()
                     .map(|(c, c_slot)| AbPair::new(0, 1, *c_slot, c.epoch));
 
@@ -953,7 +970,7 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
     /// Filter the mirror's replica list in place by [`ReplicaId`], preserving
     /// each retained replica's tag, cached `AbPair`, and roll-forward flags.
     pub fn retain_replicas_by_id(&mut self, mut keep: impl FnMut(ReplicaId) -> bool) {
-        self.replicas.retain(|r| keep(r.id));
+        self.retain_replicas_with_tag(|id, _| keep(id));
     }
 
     /// Filter the mirror's replica list in place by `(ReplicaId, &T)`,
@@ -970,6 +987,32 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
         Some(self.replicas.remove(pos).tag)
     }
 
+    fn try_with_replicas<D2: BlockDev, T2, E>(
+        self,
+        f: impl FnOnce(Vec<ConfigReplica<D, T>>) -> Result<Vec<ConfigReplica<D2, T2>>, E>,
+    ) -> Result<ConfigMirror<D2, T2>, E> {
+        let Self {
+            replicas,
+            pending,
+            seqno,
+            committed_hash,
+            parent_hash,
+            next_seqno,
+            next_epoch,
+            current,
+        } = self;
+        Ok(ConfigMirror {
+            replicas: f(replicas)?,
+            pending,
+            seqno,
+            committed_hash,
+            parent_hash,
+            next_seqno,
+            next_epoch,
+            current,
+        })
+    }
+
     /// Filter and transform per-replica tags `T -> T2`, preserving each
     /// retained replica's device handle, [`ReplicaId`], cached `AbPair`, and
     /// roll-forward flags.
@@ -977,28 +1020,26 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
         self,
         mut f: impl FnMut(ReplicaId, T) -> Option<T2>,
     ) -> ConfigMirror<D, T2> {
-        let mut replicas = Vec::with_capacity(self.replicas.len());
-        for rep in self.replicas {
-            if let Some(tag) = f(rep.id, rep.tag) {
-                replicas.push(ConfigReplica {
-                    dev: rep.dev,
-                    id: rep.id,
-                    tag,
-                    ab: rep.ab,
-                    repair: rep.repair,
-                });
+        let Ok(mapped) = self.try_with_replicas::<D, T2, std::convert::Infallible>(|reps| {
+            let mut replicas = Vec::with_capacity(reps.len());
+            for rep in reps {
+                let id = rep.id;
+                let dev = rep.dev;
+                let ab = rep.ab;
+                let repair = rep.repair;
+                if let Some(tag) = f(id, rep.tag) {
+                    replicas.push(ConfigReplica {
+                        dev,
+                        id,
+                        tag,
+                        ab,
+                        repair,
+                    });
+                }
             }
-        }
-        ConfigMirror {
-            replicas,
-            pending: self.pending,
-            seqno: self.seqno,
-            committed_hash: self.committed_hash,
-            parent_hash: self.parent_hash,
-            next_seqno: self.next_seqno,
-            next_epoch: self.next_epoch,
-            current: self.current,
-        }
+            Ok(replicas)
+        });
+        mapped
     }
 
     /// Append a tagged replica to the mirror set without disturbing existing
@@ -1017,26 +1058,19 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
         D2: BlockDev,
         F: FnMut(D, ReplicaId, T) -> Result<(D2, T2), E>,
     {
-        let mut replicas = Vec::with_capacity(self.replicas.len());
-        for rep in self.replicas {
-            let (dev, tag) = f(rep.dev, rep.id, rep.tag)?;
-            replicas.push(ConfigReplica {
-                dev,
-                id: rep.id,
-                tag,
-                ab: rep.ab,
-                repair: rep.repair,
-            });
-        }
-        Ok(ConfigMirror {
-            replicas,
-            pending: self.pending,
-            seqno: self.seqno,
-            committed_hash: self.committed_hash,
-            parent_hash: self.parent_hash,
-            next_seqno: self.next_seqno,
-            next_epoch: self.next_epoch,
-            current: self.current,
+        self.try_with_replicas(|reps| {
+            let mut replicas = Vec::with_capacity(reps.len());
+            for rep in reps {
+                let (dev, tag) = f(rep.dev, rep.id, rep.tag)?;
+                replicas.push(ConfigReplica {
+                    dev,
+                    id: rep.id,
+                    tag,
+                    ab: rep.ab,
+                    repair: rep.repair,
+                });
+            }
+            Ok(replicas)
         })
     }
 
@@ -1142,45 +1176,37 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
                 payload_hash: phash,
                 payload,
             };
-            for want_disk in [true, false] {
-                for idx in 0..self.replicas.len() {
-                    if self.replicas[idx].id.is_disk() != want_disk {
-                        continue;
-                    }
-                    let (slots, n_slots, mark_repropagated) = match self.replicas[idx].repair {
-                        ReplicaRepair::Clean => continue,
-                        ReplicaRepair::ScrubTentative { target_slot } => {
-                            ([target_slot, 0], 1, false)
+            for idx in disk_then_host_indices(&self.replicas) {
+                let (slots, n_slots, mark_repropagated) = match self.replicas[idx].repair {
+                    ReplicaRepair::Clean => continue,
+                    ReplicaRepair::ScrubTentative { target_slot } => ([target_slot, 0], 1, false),
+                    ReplicaRepair::Commit { tentative_slot } => match self.replicas[idx].ab {
+                        Some(ab) => ([1 - ab.live_slot(), 0], 1, true),
+                        None => {
+                            // Zero readable `Committed` slots: populate both slots cleanly
+                            // without clobbering any sole `Tentative` slot first.
+                            let (first, second) = tentative_slot.map_or((0, 1), |ts| (1 - ts, ts));
+                            ([first, second], 2, true)
                         }
-                        ReplicaRepair::Commit { tentative_slot } => match self.replicas[idx].ab {
-                            Some(ab) => ([1 - ab.live_slot(), 0], 1, true),
-                            None => {
-                                // Zero readable `Committed` slots: populate both slots cleanly
-                                // without clobbering any sole `Tentative` slot first.
-                                let (first, second) =
-                                    tentative_slot.map_or((0, 1), |ts| (1 - ts, ts));
-                                ([first, second], 2, true)
-                            }
-                        },
-                    };
-                    for &slot in &slots[..n_slots] {
-                        let epoch = self.alloc_epoch().map_err(|e| (None, e))?;
-                        write_replica_page(
-                            idx,
-                            &self.replicas[idx],
-                            slot,
-                            epoch,
-                            CommitPhase::Committed,
-                            &spec,
-                        )
-                        .await
-                        .1?;
-                        self.replicas[idx].ab = Some(AbPair::new(0, 1, slot, epoch));
-                    }
-                    self.replicas[idx].repair = ReplicaRepair::Clean;
-                    if mark_repropagated {
-                        repropagated.push(idx);
-                    }
+                    },
+                };
+                for &slot in &slots[..n_slots] {
+                    let epoch = self.alloc_epoch().map_err(|e| (None, e))?;
+                    write_replica_page(
+                        idx,
+                        &self.replicas[idx],
+                        slot,
+                        epoch,
+                        CommitPhase::Committed,
+                        &spec,
+                    )
+                    .await
+                    .1?;
+                    self.replicas[idx].ab = Some(AbPair::new(0, 1, slot, epoch));
+                }
+                self.replicas[idx].repair = ReplicaRepair::Clean;
+                if mark_repropagated {
+                    repropagated.push(idx);
                 }
             }
             self.committed_hash = phash;
@@ -1369,62 +1395,54 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
             payload: &payload,
         };
 
+        let write_order = disk_then_host_indices(&self.replicas);
+
         // ---- Phase 1: Prepare (`Tentative`) — Disks first, then Hosts ----
         #[cfg(not(feature = "canary-2pc-skip-prepare"))]
-        for want_disk in [true, false] {
-            for i in 0..self.replicas.len() {
-                if self.replicas[i].id.is_disk() != want_disk {
-                    continue;
-                }
-                let epoch = self.alloc_epoch().map_err(|e| (None, e))?;
-                write_replica_page(
-                    i,
-                    &self.replicas[i],
-                    target_slots[i],
-                    epoch,
-                    CommitPhase::Tentative,
-                    &spec,
-                )
-                .await
-                .1?;
-            }
+        for &i in &write_order {
+            let epoch = self.alloc_epoch().map_err(|e| (None, e))?;
+            write_replica_page(
+                i,
+                &self.replicas[i],
+                target_slots[i],
+                epoch,
+                CommitPhase::Tentative,
+                &spec,
+            )
+            .await
+            .1?;
         }
 
         // ---- Phase 2: Commit (`Committed`) — Disks first, then Hosts ----
         let mut any_committed = false;
         let mut phase2_err: Option<(Option<FailedReplica>, ConfigStoreError)> = None;
 
-        for want_disk in [true, false] {
-            for i in 0..self.replicas.len() {
-                if self.replicas[i].id.is_disk() != want_disk {
-                    continue;
+        for &i in &write_order {
+            let target_slot = target_slots[i];
+            let epoch = match self.alloc_epoch() {
+                Ok(e) => e,
+                Err(e) => {
+                    record_phase2_error(&mut phase2_err, None, e);
+                    break;
                 }
-                let target_slot = target_slots[i];
-                let epoch = match self.alloc_epoch() {
-                    Ok(e) => e,
-                    Err(e) => {
-                        record_phase2_error(&mut phase2_err, None, e);
-                        break;
-                    }
-                };
-                let (written, res) = write_replica_page(
-                    i,
-                    &self.replicas[i],
-                    target_slot,
-                    epoch,
-                    CommitPhase::Committed,
-                    &spec,
-                )
-                .await;
+            };
+            let (written, res) = write_replica_page(
+                i,
+                &self.replicas[i],
+                target_slot,
+                epoch,
+                CommitPhase::Committed,
+                &spec,
+            )
+            .await;
 
-                any_committed |= written;
-                match res {
-                    Ok(()) => {
-                        self.replicas[i].ab = Some(AbPair::new(0, 1, target_slot, epoch));
-                    }
-                    Err((failed, e)) => {
-                        record_phase2_error(&mut phase2_err, failed, e);
-                    }
+            any_committed |= written;
+            match res {
+                Ok(()) => {
+                    self.replicas[i].ab = Some(AbPair::new(0, 1, target_slot, epoch));
+                }
+                Err((failed, e)) => {
+                    record_phase2_error(&mut phase2_err, failed, e);
                 }
             }
         }

@@ -38,8 +38,8 @@ use ferraid_proto::status::ArrayState;
 use ferraid_test::array_rig::{ArrayRig, create_sized_file};
 use ferraid_test::fs::{self, FsType};
 use ferraid_test::harness::{
-    DaemonChild, dev_id_from_path, read_marker_flushed, wait_devices_gone, wait_for_ping,
-    wait_rebuild_done, write_marker,
+    DaemonChild, DaemonOpts, dev_id_from_path, read_marker_flushed, wait_devices_gone,
+    wait_for_ping, wait_rebuild_done, write_marker,
 };
 use ferraid_test::workload::{self, WorkloadConfig};
 
@@ -252,19 +252,16 @@ fn array_unclean_restart_recovers() {
     let var_dir = rig.host_config_dir().parent().unwrap().to_path_buf();
 
     // Phase 1: run the real daemon and crash it.
-    let mut daemon = DaemonChild::spawn(
-        &binary,
-        "rig",
-        &rig.device_paths(),
-        rig.run_dir(),
-        &var_dir.join("pools"),
-        Some(&var_dir),
-        Some(rig.control_socket().to_path_buf()),
-        2,
-        false,
-        false,
-        Duration::from_secs(60),
-    )
+    let devices = rig.device_paths();
+    let host_config_dir = var_dir.join("pools");
+    let mut daemon = DaemonChild::spawn(DaemonOpts {
+        var_dir: Some(&var_dir),
+        fallback_socket: Some(rig.control_socket().to_path_buf()),
+        require_online: false,
+        require_socket: false,
+        timeout: Duration::from_secs(60),
+        ..DaemonOpts::new(&binary, "rig", &devices, rig.run_dir(), &host_config_dir, 2)
+    })
     .expect("spawn daemon");
     let dev_ids: Vec<i32> = daemon
         .vdev_paths
@@ -684,38 +681,24 @@ fn array_replace_foreign_anchor_rejected() {
 // in-process.
 // ===========================================================================
 
-/// What a kill-window poll observed before we could `kill -9` the daemon.
-enum RebuildWindow {
-    /// The rebuild was seen genuinely in flight (cursor advanced past 0) — the
-    /// window we want: `kill -9` now lands mid-rebuild.
-    InFlight,
-    /// The rebuild finished before we caught it progressing. The crash-window
-    /// premise is void; the caller logs and bails out gracefully (flake
-    /// budget: tolerate rebuild-already-done rather than fail).
-    AlreadyDone,
-}
-
 /// Poll the daemon's `Status` until the in-flight rebuild is seen with a
-/// cursor past 0 (`InFlight`) or has already completed (`AlreadyDone`).
-/// Gating the `kill -9` on OBSERVED progress dodges the flake of killing
-/// before any rebuild IO ran.
-fn wait_rebuild_in_flight(sock: &Path, timeout: Duration) -> Result<RebuildWindow> {
+/// cursor past 0. Fails closed if the rebuild completes before observation.
+fn wait_rebuild_in_flight(sock: &Path, timeout: Duration) -> Result<()> {
     let deadline = Instant::now() + timeout;
     loop {
         match ipc::request(sock, &RpcRequest::Status).context("status during rebuild")? {
             RpcResponse::Status(info) => match info.status.op(OpKind::Rebuild) {
-                Some(rb) if rb.progress().cursor > 0 => return Ok(RebuildWindow::InFlight),
+                Some(rb) if rb.progress().cursor > 0 => return Ok(()),
                 Some(_) => {} // accepted, no granule rebuilt yet — keep polling
                 None => {
-                    // No rebuild in flight: either it completed (success
-                    // recorded) or it never started. Only the success case is
-                    // "already done"; anything else is a real error.
                     if info
                         .status
                         .last_job(OpKind::Rebuild)
                         .is_some_and(|r| r.ok())
                     {
-                        return Ok(RebuildWindow::AlreadyDone);
+                        anyhow::bail!(
+                            "rebuild completed before mid-flight kill window was observed"
+                        );
                     }
                 }
             },
@@ -771,35 +754,32 @@ const G1_MARK_LEN: usize = 256 * 1024; // 256 KiB (4 granules)
 /// 3. Re-run `replace` with a FRESH spare → rebuild completes → scrub clean →
 ///    the marker survived → `rebuild.state` is removed and restart is Ok.
 ///
-/// d1 is 256 MiB so the parity cover (and thus the parity rebuild) is wide
-/// enough that the poll reliably catches it mid-flight.
+/// d1 is 1024 MiB (sparse-backed) so the parity cover (and thus the parity
+/// rebuild) is wide enough that the poll reliably catches it mid-flight.
 #[test]
 #[ignore]
 fn array_kill9_mid_parity_rebuild_recovers() {
     env_logger::try_init().ok();
 
-    let rig = ArrayRig::create_mb(&[64, 256], 1).expect("create rig");
+    let rig = ArrayRig::create_mb(&[64, 1024], 1).expect("create rig");
     let binary = ferraid_binary().expect("locate/build ferraid binary");
     let spare1 = spare_like(&rig.parity_paths[0], "spare_p0_a.img").expect("parity spare #1");
     let marker: Vec<u8> = (0..G1_MARK_LEN).map(|i| (i as u8) ^ 0x3C).collect();
 
     let var_dir = rig.host_config_dir().parent().unwrap().to_path_buf();
+    let devices = rig.device_paths();
+    let host_config_dir = var_dir.join("pools");
 
     // ---- Phase 1: real daemon, crash it mid-rebuild ------------------------
     let dev_ids: Vec<i32> = {
-        let daemon = DaemonChild::spawn(
-            &binary,
-            "rig",
-            &rig.device_paths(),
-            rig.run_dir(),
-            &var_dir.join("pools"),
-            Some(&var_dir),
-            Some(rig.control_socket().to_path_buf()),
-            2,
-            false,
-            false,
-            Duration::from_secs(60),
-        )
+        let daemon = DaemonChild::spawn(DaemonOpts {
+            var_dir: Some(&var_dir),
+            fallback_socket: Some(rig.control_socket().to_path_buf()),
+            require_online: false,
+            require_socket: false,
+            timeout: Duration::from_secs(60),
+            ..DaemonOpts::new(&binary, "rig", &devices, rig.run_dir(), &host_config_dir, 2)
+        })
         .expect("spawn daemon");
         let sock = rig.control_socket();
         wait_for_ping(sock, Duration::from_secs(30)).expect("daemon answered ping");
@@ -828,16 +808,8 @@ fn array_kill9_mid_parity_rebuild_recovers() {
         )
         .expect("replace p0 accepted");
 
-        match wait_rebuild_in_flight(sock, Duration::from_secs(60)).expect("observe rebuild") {
-            RebuildWindow::InFlight => {}
-            RebuildWindow::AlreadyDone => {
-                log::warn!(
-                    "parity rebuild completed before the kill window opened; \
-                     skipping the crash-visibility assertions (flake budget)"
-                );
-                return;
-            }
-        }
+        wait_rebuild_in_flight(sock, Duration::from_secs(60))
+            .expect("observe parity rebuild in flight");
 
         let dev_ids: Vec<i32> = daemon
             .vdev_paths
@@ -967,27 +939,24 @@ fn array_kill9_mid_parity_rebuild_recovers() {
 fn array_kill9_mid_data_rebuild_traps_restart() {
     env_logger::try_init().ok();
 
-    let rig = ArrayRig::create_mb(&[64, 256], 1).expect("create rig");
+    let rig = ArrayRig::create_mb(&[64, 1024], 1).expect("create rig");
     let binary = ferraid_binary().expect("locate/build ferraid binary");
     let spare = rig.make_spare(1).expect("data spare for d1");
 
     let var_dir = rig.host_config_dir().parent().unwrap().to_path_buf();
+    let devices = rig.device_paths();
+    let host_config_dir = var_dir.join("pools");
 
     // ---- Phase 1: real daemon, crash it mid data-rebuild -------------------
     let dev_ids: Vec<i32> = {
-        let daemon = DaemonChild::spawn(
-            &binary,
-            "rig",
-            &rig.device_paths(),
-            rig.run_dir(),
-            &var_dir.join("pools"),
-            Some(&var_dir),
-            Some(rig.control_socket().to_path_buf()),
-            2,
-            false,
-            false,
-            Duration::from_secs(60),
-        )
+        let daemon = DaemonChild::spawn(DaemonOpts {
+            var_dir: Some(&var_dir),
+            fallback_socket: Some(rig.control_socket().to_path_buf()),
+            require_online: false,
+            require_socket: false,
+            timeout: Duration::from_secs(60),
+            ..DaemonOpts::new(&binary, "rig", &devices, rig.run_dir(), &host_config_dir, 2)
+        })
         .expect("spawn daemon");
         let sock = rig.control_socket();
         wait_for_ping(sock, Duration::from_secs(30)).expect("daemon answered ping");
@@ -1008,16 +977,8 @@ fn array_kill9_mid_data_rebuild_traps_restart() {
         )
         .expect("replace d1 accepted");
 
-        match wait_rebuild_in_flight(sock, Duration::from_secs(60)).expect("observe rebuild") {
-            RebuildWindow::InFlight => {}
-            RebuildWindow::AlreadyDone => {
-                log::warn!(
-                    "data rebuild completed before the kill window opened; \
-                     skipping the crash-trap assertions (flake budget)"
-                );
-                return;
-            }
-        }
+        wait_rebuild_in_flight(sock, Duration::from_secs(60))
+            .expect("observe data rebuild in flight");
 
         let dev_ids: Vec<i32> = daemon
             .vdev_paths

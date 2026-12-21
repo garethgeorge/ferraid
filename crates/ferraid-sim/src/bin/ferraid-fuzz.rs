@@ -251,134 +251,19 @@ fn main() {
     let elapsed = started.elapsed().as_secs_f64();
 
     if suite.includes_array() {
-        println!(
-            "fuzz PASS: {i} seeds in {elapsed:.1}s — {} crash phases, {} corruptions, {} fail/rebuilds, {} workloads, {} fault phases, {} degraded crashes, {} chaos phases, {} topology phases",
-            array_agg.crashes,
-            array_agg.corruptions,
-            array_agg.fail_rebuilds,
-            array_agg.workloads,
-            array_agg.faults,
-            array_agg.degraded_crashes,
-            array_agg.chaos_phases,
-            array_agg.topology_phases
-        );
-        println!(
-            "  liveness — fault fires: transient-eio {}, fatal-eio {}, drop-write {}, delay {}, phantom-write {}, misdirected-write {}; demote-committed {}, committed-nonempty {}, cut-in-flight {}, workload-scrubs {}, degraded-reads-raced {}; clear-idle runs {} (cleared {}, dwell=0 {}), absent {}, multi-victim {}, failed-data-eio {}, beyond-tolerance {}",
-            array_agg.transient_eio_fires,
-            array_agg.fatal_eio_fires,
-            array_agg.drop_write_fires,
-            array_agg.delay_fires,
-            array_agg.phantom_write_fires,
-            array_agg.misdirected_write_fires,
-            array_agg.demote_committed,
-            array_agg.committed_nonempty,
-            array_agg.cut_in_flight,
-            array_agg.workload_scrubs,
-            array_agg.degraded_reads_raced,
-            array_agg.clear_idle_runs,
-            array_agg.clear_idle_cleared,
-            array_agg.clear_idle_zero_dwell,
-            array_agg.absent_degraded_crashes,
-            array_agg.multi_victim_degraded_crashes,
-            array_agg.failed_data_eio_recoveries,
-            array_agg.beyond_tolerance_recoveries
-        );
-        println!(
-            "  verify & cancel & checkpoint — verify_runs {} (corrupt {}), cancelled_jobs {} (verify {}, scrub {}, rebuild {}), multi_crash_checkpoint_resumes {}",
-            array_agg.verify_runs,
-            array_agg.verify_corrupt_runs,
-            array_agg.cancelled_jobs,
-            array_agg.cancel_verify_runs,
-            array_agg.cancel_scrub_runs,
-            array_agg.cancel_rebuild_runs,
-            array_agg.multi_crash_checkpoint_resumes
-        );
-        println!(
-            "  chaos & shapes — reordered-cuts {}, phantom/misdirected-scrubs {}, markov-storms {}, extreme-stragglers {}, overlapping-lanes {}, chained-cascades {}; topo: add-d {} (pcover-grew {}), rm-d {}, rm-p {}, add-p {}, larger-spare {}; shapes: mixed-au {}, N=1 {}, wide-multipage {}, P=3 {}, ragged {}, tiny-subregion {}",
-            array_agg.reordered_cache_cuts,
-            array_agg.phantom_misdirected_scrubs,
-            array_agg.markov_storms,
-            array_agg.extreme_straggler_runs,
-            array_agg.overlapping_lane_runs,
-            array_agg.chained_cascades,
-            array_agg.topo_add_data,
-            array_agg.topo_pcover_grew,
-            array_agg.topo_remove_data,
-            array_agg.topo_remove_parity,
-            array_agg.topo_add_parity,
-            array_agg.topo_larger_spare,
-            array_agg.shape_mixed_au,
-            array_agg.shape_single_data,
-            array_agg.shape_wide_multipage,
-            array_agg.shape_triple_parity,
-            array_agg.shape_extreme_ragged,
-            array_agg.shape_tiny_subregion
-        );
-        println!(
-            "  F10 coverage — ext_intent_faults {}, stale_parity_epoch {}, multi_reboot_dirty {}, flush_eio {}, recover_faults {}, unaligned_verify {}, one_byte_corrupt {}, multi_parity_corrupt {}, scrub_cancel_races {}, reentrant_polls {}",
-            array_agg.external_intent_faults,
-            array_agg.stale_parity_epoch_checks,
-            array_agg.multi_reboot_dirty_audits,
-            array_agg.flush_eio_faults,
-            array_agg.recover_fault_runs,
-            array_agg.unaligned_verify_runs,
-            array_agg.one_byte_corruptions,
-            array_agg.multi_parity_corruptions,
-            array_agg.scrub_cancel_races,
-            array_agg.reentrant_polls
-        );
+        println!("fuzz PASS: {i} seeds in {elapsed:.1}s — {array_agg}");
     }
 
     if suite.includes_config_2pc() {
-        println!(
-            "config-2pc PASS ({profile}): {i} seeds in {elapsed:.1}s — all {}, parity {}, host {}, commits {}, member_mut {}, fault_rounds {}, chained {}, multi_rep {}, vanish_rejoin {}, stale_failed {}, pass_through {}, power_cuts {}, os_rollbacks {}",
-            c2pc_agg.disk_and_host_runs,
-            c2pc_agg.parity_placement_runs,
-            c2pc_agg.host_only_runs,
-            c2pc_agg.commits,
-            c2pc_agg.member_mutations,
-            c2pc_agg.fault_rounds,
-            c2pc_agg.chained_faults,
-            c2pc_agg.multi_replica_faults,
-            c2pc_agg.vanish_rejoin_rounds,
-            c2pc_agg.stale_failed_subsets,
-            c2pc_agg.pass_through_checks,
-            c2pc_agg.power_cuts,
-            c2pc_agg.os_rollbacks
-        );
+        println!("config-2pc PASS ({profile}): {i} seeds in {elapsed:.1}s — {c2pc_agg}");
     }
 
     if suite.includes_parsers() {
-        println!(
-            "parsers PASS: {i} seeds in {elapsed:.1}s — total_inputs {} (sealed {}, config {}, rebuild {}, intent_log {}, array_meta {}, rpc_json {}, config_slots {})",
-            parser_agg.total_inputs,
-            parser_agg.sealed_page_inputs,
-            parser_agg.config_page_inputs,
-            parser_agg.rebuild_state_inputs,
-            parser_agg.intent_log_inputs,
-            parser_agg.array_meta_inputs,
-            parser_agg.rpc_json_inputs,
-            parser_agg.config_slot_inputs
-        );
+        println!("parsers PASS: {i} seeds in {elapsed:.1}s — {parser_agg}");
     }
 
     if suite.includes_parity() {
-        println!(
-            "parity PASS: {i} seeds in {elapsed:.1}s — inputs {} (topologies {}, high_slot {}, max_n {}, zero_len {}); ops: encode {}, verify {}, flip {}, encode_delta {}, apply_delta {}, reconstruct {}, over_tol {}, adversarial {}",
-            parity_agg.inputs,
-            parity_agg.topologies,
-            parity_agg.high_slot_topologies,
-            parity_agg.max_data_disks,
-            parity_agg.zero_len_inputs,
-            parity_agg.encode_ops,
-            parity_agg.verify_ops,
-            parity_agg.verify_flip_ops,
-            parity_agg.encode_delta_ops,
-            parity_agg.apply_delta_ops,
-            parity_agg.reconstruct_ops,
-            parity_agg.over_tolerance_ops,
-            parity_agg.adversarial_ops
-        );
+        println!("parity PASS: {i} seeds in {elapsed:.1}s — {parity_agg}");
     }
 
     if suite.includes_sim_bytes() {

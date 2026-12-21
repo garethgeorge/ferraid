@@ -230,6 +230,55 @@ pub fn resolve_on_held_spare_or_partuuid(
         .map(SpareIntentResolution::ExternalPath))
 }
 
+/// Validated fields from the highest-epoch sealed [`IntentHeaderPage`] in an
+/// A/B header slot window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IntentHeaderSummary {
+    pub epoch: u64,
+    pub array_guid: Guid,
+    pub parity_part_uuid: Guid,
+}
+
+/// Inspect A/B header slots in `[base, base + len)` on `file` and return the
+/// highest-epoch valid sealed [`IntentHeaderPage`], if any.
+pub(crate) fn read_best_intent_header(
+    file: &File,
+    logical_bs: u64,
+    base: u64,
+    len: u64,
+) -> Option<IntentHeaderSummary> {
+    let slots = if len >= (PAGE_SIZE * 2) as u64 {
+        2u64
+    } else if len >= PAGE_SIZE as u64 {
+        1u64
+    } else {
+        0u64
+    };
+    let mut page_buf = AlignedBuf::new(PAGE_SIZE);
+    let mut best: Option<IntentHeaderSummary> = None;
+
+    for slot in 0..slots {
+        let off = base + slot * PAGE_SIZE as u64;
+        if read_aligned_at(file, logical_bs, off, page_buf.as_mut_slice()).is_ok()
+            && let Some(hdr) = SealedPage::open::<IntentHeaderPage>(page_buf.as_slice())
+            && hdr.magic == FORMAT_MAGIC
+            && hdr.format_version.get() == FORMAT_VERSION
+            && hdr.role == PageRole::IntentHeader as u8
+        {
+            let epoch = hdr.epoch.get();
+            if best.is_none_or(|b| epoch >= b.epoch) {
+                best = Some(IntentHeaderSummary {
+                    epoch,
+                    array_guid: Guid::from_bytes(hdr.array_guid),
+                    parity_part_uuid: Guid::from_bytes(hdr.parity_part_uuid),
+                });
+            }
+        }
+    }
+
+    best
+}
+
 /// Inspect A/B header slots in `[base, base + len)` on `file` and verify that
 /// if a valid sealed [`IntentHeaderPage`] is present, its `array_guid` and
 /// `parity_part_uuid` match the expected owning parity member.
@@ -245,42 +294,17 @@ pub fn verify_intent_header_owner(
     expected_parity_part_uuid: PayloadPartUuid,
     member_label: &str,
 ) -> Result<()> {
-    let slots = if len >= (PAGE_SIZE * 2) as u64 {
-        2u64
-    } else if len >= PAGE_SIZE as u64 {
-        1u64
-    } else {
-        0u64
-    };
-    let mut page_buf = AlignedBuf::new(PAGE_SIZE);
-    let mut best: Option<(u64, [u8; 16], [u8; 16])> = None;
-
-    for slot in 0..slots {
-        let off = base + slot * PAGE_SIZE as u64;
-        if read_aligned_at(file, logical_bs, off, page_buf.as_mut_slice()).is_ok()
-            && let Some(hdr) = SealedPage::open::<IntentHeaderPage>(page_buf.as_slice())
-            && hdr.magic == FORMAT_MAGIC
-            && hdr.format_version.get() == FORMAT_VERSION
-            && hdr.role == PageRole::IntentHeader as u8
-        {
-            let epoch = hdr.epoch.get();
-            if best.is_none_or(|(best_epoch, _, _)| epoch >= best_epoch) {
-                best = Some((epoch, hdr.array_guid, hdr.parity_part_uuid));
-            }
-        }
-    }
-
-    if let Some((_, found_array, found_parity)) = best {
-        if found_array != expected_array_guid.0 {
+    if let Some(best) = read_best_intent_header(file, logical_bs, base, len) {
+        if best.array_guid != expected_array_guid {
             bail!(
                 "dedicated intent partition for parity member '{member_label}' belongs to array {}, expected {expected_array_guid}",
-                Guid::from_bytes(found_array)
+                best.array_guid
             );
         }
-        if found_parity != *expected_parity_part_uuid.as_bytes() {
+        if best.parity_part_uuid != expected_parity_part_uuid.as_guid() {
             bail!(
                 "dedicated intent partition for parity member '{member_label}' ({expected_parity_part_uuid}) is owned by parity member {}",
-                Guid::from_bytes(found_parity)
+                best.parity_part_uuid
             );
         }
     }

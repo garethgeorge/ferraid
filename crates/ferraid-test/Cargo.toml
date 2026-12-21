@@ -6,7 +6,7 @@ license.workspace = true
 
 [dependencies]
 ferraid-datapath = { workspace = true, features = ["test-utils"] }
-ferraid-control = { workspace = true }
+ferraid-control = { workspace = true, features = ["test-utils"] }
 ferraid-core = { workspace = true }
 ferraid-proto = { workspace = true }
 anyhow = { workspace = true }

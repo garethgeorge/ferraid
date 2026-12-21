@@ -41,23 +41,13 @@ struct SamplerBaseline {
     vdev_combined_hists: BTreeMap<DiskRef, LatencyHist>,
 }
 
-const fn op_kind_slot(kind: OpKind) -> usize {
-    match kind {
-        OpKind::Recovery => 0,
-        OpKind::Rebuild => 1,
-        OpKind::Scrub => 2,
-        OpKind::Verify => 3,
-        OpKind::IdleClear => 4,
-    }
-}
-
 /// Stateful client-side telemetry sampler that diffs consecutive [`StatusInfo`]
 /// snapshots to compute live rates, latency percentiles, and job ETAs.
 #[derive(Debug, Clone, Default)]
 pub struct TelemetrySampler {
     prev: Option<SamplerBaseline>,
     last_sample: Option<MetricsSample>,
-    job_rates: [Option<RateWindow>; 5],
+    job_rates: [Option<RateWindow>; OpKind::COUNT],
 }
 
 impl TelemetrySampler {
@@ -110,7 +100,7 @@ impl TelemetrySampler {
                 OpUnit::Granules => info.status.granule_size,
             };
             let cursor_bytes = p.cursor.saturating_mul(unit_bytes);
-            let slot = op_kind_slot(p.kind);
+            let slot = p.kind.index();
             let mut rw = RateWindow::with_start(cursor_bytes, op.elapsed_ms);
             if op.paused {
                 rw.pause();
@@ -120,9 +110,9 @@ impl TelemetrySampler {
     }
 
     fn update_job_rates(&mut self, info: &mut StatusInfo) {
-        let mut active_slots = [false; 5];
+        let mut active_slots = [false; OpKind::COUNT];
         for op in &info.status.ops {
-            active_slots[op_kind_slot(op.kind())] = true;
+            active_slots[op.kind().index()] = true;
         }
         for (slot, active) in active_slots.iter().enumerate() {
             if !active {
@@ -139,7 +129,7 @@ impl TelemetrySampler {
                 OpUnit::Granules => granule_size,
             };
             let cursor_bytes = p.cursor.saturating_mul(unit_bytes);
-            let slot = op_kind_slot(p.kind);
+            let slot = p.kind.index();
             let rw = self.job_rates[slot]
                 .get_or_insert_with(|| RateWindow::with_start(cursor_bytes, op.elapsed_ms));
             rw.observe_with_pause(cursor_bytes, op.elapsed_ms, op.paused);
@@ -664,9 +654,9 @@ mod tests {
         s0.boot_id = 7;
         s0.uptime_ms = 1_000;
         s0.status.members = vec![
-            sample_member_status("d0", 1, MemberRole::Data, 0, "/dev/sda", 1 << 30),
-            sample_member_status("d2", 3, MemberRole::Data, 2, "/dev/sdc", 1 << 30),
-            sample_member_status("p0", 9, MemberRole::Parity, 0, "/dev/sdp", 1 << 30),
+            sample_member_status(1, MemberRole::Data, 0, "/dev/sda", 1 << 30),
+            sample_member_status(3, MemberRole::Data, 2, "/dev/sdc", 1 << 30),
+            sample_member_status(9, MemberRole::Parity, 0, "/dev/sdp", 1 << 30),
         ];
         s0.disk_os = vec![DiskOsSnapshot::default(); 3];
         s0.vdevs = vec![

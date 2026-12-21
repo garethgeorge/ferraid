@@ -33,39 +33,22 @@ const USABLE_LEN: u64 = 128 * 1024;
 const GRANULE: u64 = 4096;
 const REGION: u64 = 16384;
 
-/// Aggregate coverage counters produced by [`fuzz_config_2pc_one`].
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Config2pcSummary {
-    pub commits: u64,
-    pub fault_rounds: u64,
-    pub power_cuts: u64,
-    pub os_rollbacks: u64,
-    pub disk_and_host_runs: u64,
-    pub parity_placement_runs: u64,
-    pub host_only_runs: u64,
-    pub vanish_rejoin_rounds: u64,
-    pub stale_failed_subsets: u64,
-    pub member_mutations: u64,
-    pub chained_faults: u64,
-    pub multi_replica_faults: u64,
-    pub pass_through_checks: u64,
-}
-
-impl std::ops::AddAssign for Config2pcSummary {
-    fn add_assign(&mut self, rhs: Self) {
-        self.commits += rhs.commits;
-        self.fault_rounds += rhs.fault_rounds;
-        self.power_cuts += rhs.power_cuts;
-        self.os_rollbacks += rhs.os_rollbacks;
-        self.disk_and_host_runs += rhs.disk_and_host_runs;
-        self.parity_placement_runs += rhs.parity_placement_runs;
-        self.host_only_runs += rhs.host_only_runs;
-        self.vanish_rejoin_rounds += rhs.vanish_rejoin_rounds;
-        self.stale_failed_subsets += rhs.stale_failed_subsets;
-        self.member_mutations += rhs.member_mutations;
-        self.chained_faults += rhs.chained_faults;
-        self.multi_replica_faults += rhs.multi_replica_faults;
-        self.pass_through_checks += rhs.pass_through_checks;
+crate::define_fuzz_summary! {
+    /// Aggregate coverage counters produced by [`fuzz_config_2pc_one`].
+    pub struct Config2pcSummary {
+        pub disk_and_host_runs: u64 => "all",
+        pub parity_placement_runs: u64 => "parity",
+        pub host_only_runs: u64 => "host",
+        pub commits: u64 => "commits",
+        pub member_mutations: u64 => "member_mut",
+        pub fault_rounds: u64 => "fault_rounds",
+        pub chained_faults: u64 => "chained",
+        pub multi_replica_faults: u64 => "multi_rep",
+        pub vanish_rejoin_rounds: u64 => "vanish_rejoin",
+        pub stale_failed_subsets: u64 => "stale_failed",
+        pub pass_through_checks: u64 => "pass_through",
+        pub power_cuts: u64 => "power_cuts",
+        pub os_rollbacks: u64 => "os_rollbacks",
     }
 }
 

@@ -26,5 +26,6 @@ ratatui = { workspace = true, optional = true }
 crossterm = { workspace = true, optional = true }
 
 [dev-dependencies]
+ferraid-control = { workspace = true, features = ["test-utils"] }
 ferraid-datapath = { workspace = true, features = ["test-utils"] }
 tempfile = { workspace = true }

@@ -7,6 +7,7 @@
 //! `ferraid-control`, and `ferraid-cli` by the
 //! `no_error_string_matching_in_production` unit test.
 
+use std::fmt;
 use std::io;
 
 use ferraid_core::array::ArrayError;
@@ -23,7 +24,41 @@ use ferraid_proto::rpc::{ConflictReason, RpcErrorCode};
 use serde::{Deserialize, Serialize};
 
 use crate::control::ipc::{IpcBindError, RpcClientError};
-use crate::control::pool_service::CliExitError;
+
+/// Typed CLI error carrying an exact [`ExitClass`] and optional structured
+/// [`ConflictReason`].
+#[derive(Debug, Clone)]
+pub struct CliExitError {
+    pub code: ExitClass,
+    pub message: String,
+    pub conflict: Option<ConflictReason>,
+}
+
+impl CliExitError {
+    pub fn conflict(message: impl Into<String>, reason: Option<ConflictReason>) -> Self {
+        Self {
+            code: ExitClass::Conflict,
+            message: message.into(),
+            conflict: reason,
+        }
+    }
+
+    pub fn error(message: impl Into<String>) -> Self {
+        Self {
+            code: ExitClass::Error,
+            message: message.into(),
+            conflict: None,
+        }
+    }
+}
+
+impl fmt::Display for CliExitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CliExitError {}
 
 /// Canonical CLI exit-code class shared across all `ferraid` subcommands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -295,7 +330,7 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
     // directly.
     for cause in err.chain() {
         if let Some(exit) = cause.downcast_ref::<CliExitError>() {
-            let exit_class = ExitClass::from_code(exit.code);
+            let exit_class = exit.code;
             let rpc_code = if exit_class == ExitClass::Conflict {
                 RpcErrorCode::Conflict
             } else {

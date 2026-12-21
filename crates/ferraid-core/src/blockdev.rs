@@ -99,10 +99,10 @@ unsafe impl Send for AlignedBuf {}
 unsafe impl Sync for AlignedBuf {}
 
 impl AlignedBuf {
-    /// Allocate a zeroed buffer with `len == capacity == size` (rounded up to
-    /// `BLOCK_ALIGN`).
+    /// Allocate a zeroed buffer with visible `len == size` and backing
+    /// `capacity == size.max(1).next_multiple_of(BLOCK_ALIGN)`.
     pub fn new(size: usize) -> Self {
-        let cap = size.div_ceil(BLOCK_ALIGN).max(1) * BLOCK_ALIGN;
+        let cap = size.max(1).next_multiple_of(BLOCK_ALIGN);
         let layout = Layout::from_size_align(cap, BLOCK_ALIGN).expect("valid layout");
         let ptr = unsafe { alloc::alloc_zeroed(layout) };
         let ptr = NonNull::new(ptr).unwrap_or_else(|| alloc::handle_alloc_error(layout));

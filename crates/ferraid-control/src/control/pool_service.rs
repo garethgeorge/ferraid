@@ -26,7 +26,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -46,7 +45,7 @@ use ferraid_proto::telemetry::DiskOsSnapshot;
 
 use crate::control::errors;
 pub use crate::control::errors::{
-    ClassifiedError, ExitClass, StructuredError, classify_error, classify_error_code,
+    ClassifiedError, CliExitError, ExitClass, StructuredError, classify_error, classify_error_code,
     classify_error_exit, exit_class_for_rpc_code,
 };
 use crate::control::ipc::{self, HandlerAction, IpcHandler, RpcClientError, SocketRole};
@@ -63,8 +62,8 @@ use ferraid_datapath::disk::host_config::{
 };
 use ferraid_datapath::disk::mountinfo;
 use ferraid_datapath::disk::pool_lock::{
-    ADMIN_SOCK_FILENAME, DEFAULT_BY_FERRAID_DIR, MON_SOCK_FILENAME, PoolLockGuard, PoolLockedError,
-    RuntimeMeta, admin_sock_path, meta_json_path, mon_sock_path, pool_lock_path, read_ublk_table,
+    ADMIN_SOCK_FILENAME, DEFAULT_BY_FERRAID_DIR, MON_SOCK_FILENAME, PoolLockGuard, RuntimeMeta,
+    admin_sock_path, meta_json_path, mon_sock_path, pool_lock_path, read_ublk_table,
     remove_pool_symlinks, remove_runtime_meta, remove_ublk_table, resolve_run_dir,
     scan_runtime_pools, ublk_json_path, validate_safe_name, write_runtime_meta,
 };
@@ -72,53 +71,6 @@ use ferraid_datapath::disk::probe::{probe_device_configs, probe_pools_in};
 use ferraid_datapath::disk::rebuild_state::{read_rebuild_state, rebuild_state_path};
 use ferraid_datapath::disk::select::{PoolLocality, PoolSelectError, classify_pool_locality};
 use ferraid_datapath::ublk::array_target::{self, UblkRecoveryContext};
-
-// ---- Structured CLI exit codes ---------------------------------------------
-
-/// Exit code `0`: healthy / success.
-pub const EXIT_OK: u8 = 0;
-/// Exit code `1`: error / usage / permission denied / not found.
-pub const EXIT_ERR: u8 = 1;
-/// Exit code `2`: needs operator attention (`status`).
-pub const EXIT_ATTENTION: u8 = 2;
-/// Exit code `3`: busy / conflict (mounted vdevs, flock held, stale plan,
-/// unimported foreign pool).
-pub const EXIT_CONFLICT: u8 = 3;
-
-/// Typed CLI error carrying an exact exit code and optional structured
-/// [`ConflictReason`].
-#[derive(Debug, Clone)]
-pub struct CliExitError {
-    pub code: u8,
-    pub message: String,
-    pub conflict: Option<ConflictReason>,
-}
-
-impl CliExitError {
-    pub fn conflict(message: impl Into<String>, reason: Option<ConflictReason>) -> Self {
-        Self {
-            code: EXIT_CONFLICT,
-            message: message.into(),
-            conflict: reason,
-        }
-    }
-
-    pub fn error(message: impl Into<String>) -> Self {
-        Self {
-            code: EXIT_ERR,
-            message: message.into(),
-            conflict: None,
-        }
-    }
-}
-
-impl fmt::Display for CliExitError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for CliExitError {}
 
 // ---- Signal handling -------------------------------------------------------
 
@@ -292,7 +244,7 @@ fn foreign_pool_error(pool_name: &str, pool_guid: Guid) -> anyhow::Error {
             "pool '{}' ({}) is a foreign pool (not imported on this host); \
              run `ferraid pool import {}` first",
             pool_name,
-            &pool_guid.to_hex()[..12],
+            pool_guid.short_hex(),
             pool_name
         ),
         Some(ConflictReason::ForeignPoolNotImported { pool_guid }),
@@ -562,13 +514,7 @@ pub fn match_pool_in_list<'a>(
                 _ => {
                     let names: Vec<String> = pools
                         .iter()
-                        .map(|p| {
-                            format!(
-                                "{} ({})",
-                                p.pool_name,
-                                &p.pool_guid.to_hex()[..8.min(p.pool_guid.to_hex().len())]
-                            )
-                        })
+                        .map(|p| format!("{} ({})", p.pool_name, p.pool_guid.short_hex()))
                         .collect();
                     bail!(
                         "multiple pools found ({}); specify <pool> explicitly",
@@ -593,7 +539,7 @@ pub fn match_pool_in_list<'a>(
             if exact_name.len() > 1 {
                 let cands: Vec<String> = exact_name
                     .iter()
-                    .map(|p| format!("{} ({})", p.pool_name, &p.pool_guid.to_hex()[..12]))
+                    .map(|p| format!("{} ({})", p.pool_name, p.pool_guid.short_hex()))
                     .collect();
                 bail!(
                     "multiple pools named '{trimmed}': {}; disambiguate by GUID prefix",
@@ -611,7 +557,7 @@ pub fn match_pool_in_list<'a>(
                 n if n > 1 => {
                     let cands: Vec<String> = selector_matches
                         .iter()
-                        .map(|p| format!("{} ({})", p.pool_name, &p.pool_guid.to_hex()[..12]))
+                        .map(|p| format!("{} ({})", p.pool_name, p.pool_guid.short_hex()))
                         .collect();
                     bail!(
                         "ambiguous pool GUID prefix '{trimmed}' matches {n} pools: {}",
@@ -1283,7 +1229,7 @@ impl PoolService {
                 bail!(
                     "the given devices belong to pool '{}' ({}), not '{query}'",
                     meta.array_name,
-                    &meta.array_guid.to_hex()[..12]
+                    meta.array_guid.short_hex()
                 );
             }
             validate_safe_name(&meta.array_name).context("invalid pool name in config")?;
@@ -1337,8 +1283,8 @@ impl PoolService {
             bail!(
                 "assembled pool GUID {} does not match pre-locked pool GUID {}; \
                  aborting after device change",
-                &got.to_hex()[..12],
-                &locked_guid.to_hex()[..12]
+                got.short_hex(),
+                locked_guid.short_hex()
             );
         }
         if classify_pool_locality(boot.meta.array_guid.as_guid(), &host_dirs)
@@ -1690,14 +1636,8 @@ pub enum DownOutcome {
         pool_name: String,
         deleted_quiesced_vdevs: usize,
     },
-    /// Stop finished with a non-zero daemon exit code.
-    Failed { exit_code: u8, message: String },
     /// Refused because data vdevs are currently mounted (`--force` not set).
     MountedVdevs(MountedVdevsRefusal),
-    /// Refused for another structured conflict reason.
-    Conflict(ConflictReason),
-    /// Daemon returned a structured RPC error.
-    RpcError { code: RpcErrorCode, message: String },
 }
 
 /// Clean up orphaned runtime state (`ublk.json`, `meta.json`, stale sockets,
@@ -1751,17 +1691,7 @@ where
         // never clobbered, then re-read `ublk.json` under the lock (`P0-6`).
         if force {
             let lock_path = pool_lock_path(&run_dir, target.pool_guid);
-            let lock = match PoolLockGuard::acquire(&lock_path) {
-                Ok(g) => g,
-                Err(e) => {
-                    if let Some(locked) = e.downcast_ref::<PoolLockedError>() {
-                        return Ok(DownOutcome::Conflict(ConflictReason::PoolLocked {
-                            holder_pid: locked.holder_pid,
-                        }));
-                    }
-                    return Err(e);
-                }
-            };
+            let lock = PoolLockGuard::acquire(&lock_path)?;
             if let Some(deleted) = cleanup_orphan_runtime(
                 &run_dir,
                 target.pool_guid,
@@ -1798,8 +1728,14 @@ where
                 vdevs,
             }));
         }
-        RpcResponse::Conflict(other) => return Ok(DownOutcome::Conflict(other)),
-        RpcResponse::Error { code, message } => return Ok(DownOutcome::RpcError { code, message }),
+        RpcResponse::Conflict(other) => {
+            return Err(
+                CliExitError::conflict(format!("stop conflict: {other}"), Some(other)).into(),
+            );
+        }
+        RpcResponse::Error { code, message } => {
+            return Err(RpcClientError::Rpc { code, message }.into());
+        }
         other => bail!(
             "unexpected RPC response to Stop: {}",
             ipc::response_kind(&other)
@@ -1811,13 +1747,11 @@ where
     loop {
         let now = Instant::now();
         if now >= deadline {
-            return Ok(DownOutcome::Failed {
-                exit_code: 1,
-                message: format!(
-                    "timed out after {timeout_secs}s waiting for pool '{}' to stop",
-                    target.pool_name
-                ),
-            });
+            return Err(CliExitError::error(format!(
+                "timed out after {timeout_secs}s waiting for pool '{}' to stop",
+                target.pool_name
+            ))
+            .into());
         }
         let step_ms = (deadline - now).as_millis().clamp(1, 250) as u64;
         let reply = match client.events(cursor, None, Some(step_ms)) {
@@ -1841,10 +1775,7 @@ where
                     }
                 }
                 EventKind::StopFailed { error } => {
-                    return Ok(DownOutcome::Failed {
-                        exit_code: 1,
-                        message: error,
-                    });
+                    return Err(CliExitError::error(error).into());
                 }
                 _ => {}
             }
@@ -1905,6 +1836,7 @@ mod tests {
         write_test_runtime_meta,
     };
     use ferraid_core::file_dev::FileDev;
+    use ferraid_datapath::disk::pool_lock::PoolLockedError;
     use ferraid_datapath::disk::pool_lock::{
         UBLK_TABLE_SCHEMA_VERSION, UblkDeviceEntry, UblkRecoveryTable, write_ublk_table,
     };
@@ -2033,7 +1965,7 @@ mod tests {
             holder_pid: Some(42),
         }
         .into();
-        assert_eq!(classify_error_exit(&locked_err), EXIT_CONFLICT);
+        assert_eq!(classify_error_exit(&locked_err), ExitClass::Conflict.code());
 
         let foreign_err: anyhow::Error = CliExitError::conflict(
             "foreign pool",
@@ -2042,23 +1974,29 @@ mod tests {
             }),
         )
         .into();
-        assert_eq!(classify_error_exit(&foreign_err), EXIT_CONFLICT);
+        assert_eq!(
+            classify_error_exit(&foreign_err),
+            ExitClass::Conflict.code()
+        );
 
         let plain_err = anyhow::anyhow!("pool 'missing' not found");
-        assert_eq!(classify_error_exit(&plain_err), EXIT_ERR);
+        assert_eq!(classify_error_exit(&plain_err), ExitClass::Error.code());
 
         let flock_err: anyhow::Error = BackingOpenError::FlockContention {
             path: PathBuf::from("/dev/loop0"),
         }
         .into();
-        assert_eq!(classify_error_exit(&flock_err), EXIT_CONFLICT);
+        assert_eq!(classify_error_exit(&flock_err), ExitClass::Conflict.code());
 
         let kernel_held_err: anyhow::Error =
             AssembleError::LockContention(BackingOpenError::KernelExclusiveBusy {
                 path: PathBuf::from("/dev/sda"),
             })
             .into();
-        assert_eq!(classify_error_exit(&kernel_held_err), EXIT_CONFLICT);
+        assert_eq!(
+            classify_error_exit(&kernel_held_err),
+            ExitClass::Conflict.code()
+        );
 
         let assemble_foreign_err: anyhow::Error = AssembleError::ForeignPool {
             pool_name: "nomad".into(),
@@ -2066,7 +2004,10 @@ mod tests {
             detail: "pool 'nomad' is foreign".into(),
         }
         .into();
-        assert_eq!(classify_error_exit(&assemble_foreign_err), EXIT_CONFLICT);
+        assert_eq!(
+            classify_error_exit(&assemble_foreign_err),
+            ExitClass::Conflict.code()
+        );
     }
 
     #[test]
@@ -2105,7 +2046,11 @@ mod tests {
         foreign_cfg.host_config_dirs = vec![local_host];
         foreign_cfg.devices = vec![d0.clone(), p0.clone()];
         let err = PoolService::run(foreign_cfg).unwrap_err();
-        assert_eq!(classify_error_exit(&err), EXIT_CONFLICT, "err: {err:#}");
+        assert_eq!(
+            classify_error_exit(&err),
+            ExitClass::Conflict.code(),
+            "err: {err:#}"
+        );
 
         // 2. Local pool whose `pool.lock` is held refused with exit 3 BEFORE opening disks.
         let lock_path = pool_lock_path(&run_dir, rep.array_guid);
@@ -2115,7 +2060,11 @@ mod tests {
         locked_cfg.host_config_dirs = vec![orig_host];
         locked_cfg.devices = vec![d0, p0];
         let err2 = PoolService::run(locked_cfg).unwrap_err();
-        assert_eq!(classify_error_exit(&err2), EXIT_CONFLICT, "err: {err2:#}");
+        assert_eq!(
+            classify_error_exit(&err2),
+            ExitClass::Conflict.code(),
+            "err: {err2:#}"
+        );
     }
 
     #[test]
@@ -2501,7 +2450,7 @@ mod tests {
         let cli_err = err
             .downcast_ref::<CliExitError>()
             .expect("expected CliExitError");
-        assert_eq!(cli_err.code, EXIT_CONFLICT);
+        assert_eq!(cli_err.code, ExitClass::Conflict);
         assert_eq!(
             cli_err.conflict,
             Some(ConflictReason::ForeignPoolNotImported {
@@ -2549,7 +2498,7 @@ mod tests {
         let cli_err = err
             .downcast_ref::<CliExitError>()
             .expect("expected CliExitError");
-        assert_eq!(cli_err.code, EXIT_CONFLICT);
+        assert_eq!(cli_err.code, ExitClass::Conflict);
         assert_eq!(
             cli_err.conflict,
             Some(ConflictReason::PoolLocked {
@@ -2681,7 +2630,7 @@ mod tests {
         let lock_path = pool_lock_path(&run_dir, guid);
         let _lock = PoolLockGuard::acquire(&lock_path).unwrap();
 
-        let outcome = down_pool(
+        let err = down_pool(
             "booting",
             true,
             5,
@@ -2690,14 +2639,11 @@ mod tests {
             None,
             |_, _| {},
         )
-        .unwrap();
-        assert!(
-            matches!(
-                outcome,
-                DownOutcome::Conflict(ConflictReason::PoolLocked { holder_pid: Some(p) }) if p == pid
-            ),
-            "expected Conflict(PoolLocked), got: {outcome:?}"
-        );
+        .unwrap_err();
+        let locked = err
+            .downcast_ref::<PoolLockedError>()
+            .unwrap_or_else(|| panic!("expected PoolLockedError, got: {err:#}"));
+        assert_eq!(locked.holder_pid, Some(pid));
         assert!(
             ublk_path.exists(),
             "ublk.json must remain untouched while pool.lock is held"

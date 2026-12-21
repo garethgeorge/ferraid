@@ -4,7 +4,7 @@
 use std::fmt;
 
 use crate::gf256::{gf_coeff, gf_inv, invert_gf_matrix};
-use crate::simd::{Dispatch, DispatchRunner, KernelOps};
+use crate::simd::{Dispatch, KernelOps, dispatch_run};
 use crate::{
     DataShard, DataSlot, MAX_DATA_DISKS, MAX_PARITY, ParityError, ParityKind, ParityShard,
     ParityShardMut, Shard, ShardId, ShardMut,
@@ -124,22 +124,16 @@ impl ParityCode {
 
         let mut data_mask = [0u64; 4];
         for &slot in data_slots {
-            let s = slot.get();
-            let word = (s / 64) as usize;
-            let bit = 1u64 << (s % 64);
-            if (data_mask[word] & bit) != 0 {
+            if !mark_data_slot(&mut data_mask, slot) {
                 return Err(ParityError::DuplicateDataSlot { slot });
             }
-            data_mask[word] |= bit;
         }
 
         let mut parity_mask = 0u8;
         for &kind in parity_kinds {
-            let bit = 1u8 << kind.as_u8();
-            if (parity_mask & bit) != 0 {
+            if !mark_parity_kind(&mut parity_mask, kind) {
                 return Err(ParityError::DuplicateParityKind { kind });
             }
-            parity_mask |= bit;
         }
 
         let mut canonical_parity = [ParityKind::P; MAX_PARITY];
@@ -203,20 +197,14 @@ impl ParityCode {
                 .chain(parity_out.iter().map(|p| p.bytes.len())),
         )?;
 
-        struct Runner<'a, 'd, 'p> {
+        dispatch_run!(self.dispatch, <'a, 'd, 'p>, {
             data: &'a [DataShard<'d>],
             parity_out: &'a mut [ParityShardMut<'p>],
-        }
-        impl DispatchRunner for Runner<'_, '_, '_> {
-            type Output = ();
-            #[inline(always)]
-            fn run<O: KernelOps>(self, ops: O) {
-                for out in self.parity_out.iter_mut() {
-                    encode_single_parity(ops, out.kind, self.data, out.bytes);
-                }
+        }, |ops| {
+            for out in parity_out.iter_mut() {
+                encode_single_parity(ops, out.kind, data, out.bytes);
             }
-        }
-        self.dispatch.run(Runner { data, parity_out });
+        });
         Ok(())
     }
 
@@ -242,25 +230,15 @@ impl ParityCode {
         self.validate_parity_kinds(parity_delta_out.iter().map(|p| p.kind))?;
         validate_shard_lengths(delta.len(), parity_delta_out.iter().map(|p| p.bytes.len()))?;
 
-        struct Runner<'a, 'b> {
+        dispatch_run!(self.dispatch, <'a, 'b>, {
             slot: DataSlot,
             delta: &'a [u8],
             parity_delta_out: &'a mut [ParityShardMut<'b>],
-        }
-        impl DispatchRunner for Runner<'_, '_> {
-            type Output = ();
-            #[inline(always)]
-            fn run<O: KernelOps>(self, ops: O) {
-                for out in self.parity_delta_out.iter_mut() {
-                    let coeff = gf_coeff(out.kind, self.slot);
-                    ops.gf_mul_into(coeff, out.bytes, self.delta);
-                }
+        }, |ops| {
+            for out in parity_delta_out.iter_mut() {
+                let coeff = gf_coeff(out.kind, slot);
+                ops.gf_mul_into(coeff, out.bytes, delta);
             }
-        }
-        self.dispatch.run(Runner {
-            slot,
-            delta,
-            parity_delta_out,
         });
         Ok(())
     }
@@ -289,22 +267,12 @@ impl ParityCode {
         }
         validate_shard_lengths(delta.len(), std::iter::once(parity_in_out.len()))?;
 
-        struct Runner<'a> {
-            coeff: u8,
+        dispatch_run!(self.dispatch, <'a>, {
+            coeff: u8 = gf_coeff(kind, slot),
             delta: &'a [u8],
             parity_in_out: &'a mut [u8],
-        }
-        impl DispatchRunner for Runner<'_> {
-            type Output = ();
-            #[inline(always)]
-            fn run<O: KernelOps>(self, ops: O) {
-                ops.gf_mul_xor_into(self.coeff, self.parity_in_out, self.delta);
-            }
-        }
-        self.dispatch.run(Runner {
-            coeff: gf_coeff(kind, slot),
-            delta,
-            parity_in_out,
+        }, |ops| {
+            ops.gf_mul_xor_into(coeff, parity_in_out, delta);
         });
         Ok(())
     }
@@ -329,32 +297,22 @@ impl ParityCode {
                 .chain(parity.iter().map(|p| p.bytes.len())),
         )?;
 
-        let scratch = &mut self.scratch[0];
-        let recomp = ensure_scratch(scratch, shard_bytes);
+        let scratch_guard = ScratchTrimGuard(&mut self.scratch);
+        let recomp = ensure_scratch(&mut scratch_guard.0[0], shard_bytes);
 
-        struct Runner<'a, 'd, 'p> {
+        let ok = dispatch_run!(self.dispatch, <'a, 'd, 'p>, {
             data: &'a [DataShard<'d>],
             parity: &'a [ParityShard<'p>],
             recomp: &'a mut [u8],
-        }
-        impl DispatchRunner for Runner<'_, '_, '_> {
-            type Output = bool;
-            #[inline(always)]
-            fn run<O: KernelOps>(self, ops: O) -> bool {
-                let mut acc = 0u8;
-                for given in self.parity {
-                    encode_single_parity(ops, given.kind, self.data, self.recomp);
-                    acc |= ops.xor_or_reduce(self.recomp, given.bytes);
-                }
-                acc == 0
+        } -> bool, |ops| {
+            let mut acc = 0u8;
+            for given in parity {
+                encode_single_parity(ops, given.kind, data, recomp);
+                acc |= ops.xor_or_reduce(recomp, given.bytes);
             }
-        }
-        let ok = self.dispatch.run(Runner {
-            data,
-            parity,
-            recomp,
+            acc == 0
         });
-        trim_scratch(scratch);
+        drop(scratch_guard);
         Ok(ok)
     }
 
@@ -440,37 +398,23 @@ impl ParityCode {
         let parity_kinds = &self.parity_kinds[..self.num_parity];
         let scratch_guard = ScratchTrimGuard(&mut self.scratch);
 
-        struct Runner<'a, 'b, 'c> {
+        let res = dispatch_run!(self.dispatch, <'a, 'b, 'c>, {
             shard_len: usize,
             parity_kinds: &'a [ParityKind],
             present: &'a [Shard<'b>],
-            present_parity: &'a [Option<&'b [u8]>; MAX_PARITY],
-            missing: &'a mut MissingBufs<'c>,
-            scratch: &'a mut [Vec<u8>; MAX_PARITY],
-        }
-        impl DispatchRunner for Runner<'_, '_, '_> {
-            type Output = Result<(), ParityError>;
-            #[inline(always)]
-            fn run<O: KernelOps>(self, ops: O) -> Result<(), ParityError> {
-                reconstruct_with_ops(
-                    ops,
-                    self.shard_len,
-                    self.parity_kinds,
-                    self.present,
-                    self.present_parity,
-                    self.missing,
-                    self.scratch,
-                )
-            }
-        }
-
-        let res = self.dispatch.run(Runner {
-            shard_len,
-            parity_kinds,
-            present,
-            present_parity: &present_parity,
-            missing: &mut guard.bufs,
-            scratch: &mut *scratch_guard.0,
+            present_parity: &'a [Option<&'b [u8]>; MAX_PARITY] = &present_parity,
+            missing: &'a mut MissingBufs<'c> = &mut guard.bufs,
+            scratch: &'a mut [Vec<u8>; MAX_PARITY] = &mut *scratch_guard.0,
+        } -> Result<(), ParityError>, |ops| {
+            reconstruct_with_ops(
+                ops,
+                shard_len,
+                parity_kinds,
+                present,
+                present_parity,
+                missing,
+                scratch,
+            )
         });
         drop(guard);
         drop(scratch_guard);
@@ -484,13 +428,9 @@ impl ParityCode {
             if !self.contains(id) {
                 return Err(ParityError::UnknownShard { id });
             }
-            let s = d.slot.get();
-            let word = (s / 64) as usize;
-            let bit = 1u64 << (s % 64);
-            if (seen[word] & bit) != 0 {
+            if !mark_data_slot(&mut seen, d.slot) {
                 return Err(ParityError::DuplicateShard { id });
             }
-            seen[word] |= bit;
         }
         if seen != self.data_mask {
             return Err(ParityError::IncompleteShardSet);
@@ -508,11 +448,9 @@ impl ParityCode {
             if !self.contains(id) {
                 return Err(ParityError::UnknownShard { id });
             }
-            let bit = 1u8 << kind.as_u8();
-            if (seen & bit) != 0 {
+            if !mark_parity_kind(&mut seen, kind) {
                 return Err(ParityError::DuplicateShard { id });
             }
-            seen |= bit;
         }
         if seen != self.parity_mask {
             return Err(ParityError::IncompleteShardSet);
@@ -532,23 +470,12 @@ impl ParityCode {
             if !self.contains(id) {
                 return Err(ParityError::UnknownShard { id });
             }
-            match id {
-                ShardId::Data(slot) => {
-                    let s = slot.get();
-                    let word = (s / 64) as usize;
-                    let bit = 1u64 << (s % 64);
-                    if (seen_data[word] & bit) != 0 {
-                        return Err(ParityError::DuplicateShard { id });
-                    }
-                    seen_data[word] |= bit;
-                }
-                ShardId::Parity(kind) => {
-                    let bit = 1u8 << kind.as_u8();
-                    if (seen_parity & bit) != 0 {
-                        return Err(ParityError::DuplicateShard { id });
-                    }
-                    seen_parity |= bit;
-                }
+            let newly_marked = match id {
+                ShardId::Data(slot) => mark_data_slot(&mut seen_data, slot),
+                ShardId::Parity(kind) => mark_parity_kind(&mut seen_parity, kind),
+            };
+            if !newly_marked {
+                return Err(ParityError::DuplicateShard { id });
             }
             Ok(())
         };
@@ -566,6 +493,30 @@ impl ParityCode {
             Err(ParityError::IncompleteShardSet)
         }
     }
+}
+
+/// Mark `slot`'s bit in `mask`; returns `false` if already set.
+#[inline]
+fn mark_data_slot(mask: &mut [u64; 4], slot: DataSlot) -> bool {
+    let s = slot.get();
+    let word = (s / 64) as usize;
+    let bit = 1u64 << (s % 64);
+    if (mask[word] & bit) != 0 {
+        return false;
+    }
+    mask[word] |= bit;
+    true
+}
+
+/// Mark `kind`'s bit in `mask`; returns `false` if already set.
+#[inline]
+fn mark_parity_kind(mask: &mut u8, kind: ParityKind) -> bool {
+    let bit = 1u8 << kind.as_u8();
+    if (*mask & bit) != 0 {
+        return false;
+    }
+    *mask |= bit;
+    true
 }
 
 struct MissingBufs<'b> {
@@ -682,13 +633,7 @@ fn reconstruct_with_ops<O: KernelOps>(
         let mut first = true;
         for s in present {
             if let ShardId::Data(d_slot) = s.id {
-                let coeff = gf_coeff(p_kind, d_slot);
-                if first {
-                    ops.gf_mul_into(coeff, out, s.bytes);
-                    first = false;
-                } else {
-                    ops.gf_mul_xor_into(coeff, out, s.bytes);
-                }
+                accumulate_shard(ops, p_kind, d_slot, s.bytes, out, &mut first);
             }
         }
         for d in 0..m_d {
@@ -696,13 +641,7 @@ fn reconstruct_with_ops<O: KernelOps>(
             let buf = missing.data_bufs[d]
                 .as_deref()
                 .ok_or(ParityError::Internal("missing reconstructed data buffer"))?;
-            let coeff = gf_coeff(p_kind, d_slot);
-            if first {
-                ops.gf_mul_into(coeff, out, buf);
-                first = false;
-            } else {
-                ops.gf_mul_xor_into(coeff, out, buf);
-            }
+            accumulate_shard(ops, p_kind, d_slot, buf, out, &mut first);
         }
         if first {
             return Err(ParityError::Internal("no data shards to re-encode parity"));
@@ -745,16 +684,33 @@ impl Drop for ScratchTrimGuard<'_> {
 }
 
 #[inline(always)]
+fn accumulate_shard<O: KernelOps>(
+    ops: O,
+    kind: ParityKind,
+    slot: DataSlot,
+    bytes: &[u8],
+    out: &mut [u8],
+    first: &mut bool,
+) {
+    let coeff = gf_coeff(kind, slot);
+    if *first {
+        ops.gf_mul_into(coeff, out, bytes);
+        *first = false;
+    } else {
+        ops.gf_mul_xor_into(coeff, out, bytes);
+    }
+}
+
+#[inline(always)]
 fn encode_single_parity<O: KernelOps>(
     ops: O,
     kind: ParityKind,
     data: &[DataShard<'_>],
     out: &mut [u8],
 ) {
-    let d0 = &data[0];
-    ops.gf_mul_into(gf_coeff(kind, d0.slot), out, d0.bytes);
-    for d in &data[1..] {
-        ops.gf_mul_xor_into(gf_coeff(kind, d.slot), out, d.bytes);
+    let mut first = true;
+    for d in data {
+        accumulate_shard(ops, kind, d.slot, d.bytes, out, &mut first);
     }
 }
 

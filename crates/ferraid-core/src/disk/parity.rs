@@ -30,8 +30,8 @@ use std::rc::Rc;
 use crate::array::DiskHealth;
 use crate::bitset::Bitset;
 use crate::blockdev::{AlignedBuf, BlockDev, DevError, DevResult};
-use crate::disk::managed::InflightGuard;
-use crate::disk::metrics::{CoreDiskError, DiskMetrics, IoOpKind};
+use crate::disk::managed::{InflightGuard, run_metered_dev_io, update_metrics};
+use crate::disk::metrics::{DiskMetrics, IoOpKind};
 use crate::disk_ref::DiskRef;
 use crate::intent::{IntentError, IntentLog};
 use crate::parity::ParityKind;
@@ -52,19 +52,12 @@ impl<D: BlockDev> IntentMeteredDev<D> {
     }
 
     fn bump(&self, f: impl FnOnce(&mut DiskMetrics)) {
-        let mut m = self.metrics.get();
-        f(&mut m);
-        self.metrics.set(m);
+        update_metrics(&self.metrics, f);
     }
 
     fn record_error(&self, op: IoOpKind, offset: u64, err: &DevError) {
-        let core_err = CoreDiskError::from_dev_error(op, offset, err);
         self.bump(|m| {
-            m.intent_errors += 1;
-            if core_err.class.is_transient() {
-                m.transient_errors += 1;
-            }
-            m.last_error = Some(core_err);
+            m.record_io_error(op, offset, err);
         });
     }
 }
@@ -81,10 +74,7 @@ impl<D: BlockDev> BlockDev for IntentMeteredDev<D> {
     async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
         let _inflight = InflightGuard::enter(&self.metrics);
         let len = buf.len() as u64;
-        self.bump(|m| {
-            m.intent_reads += 1;
-            m.intent_bytes = m.intent_bytes.saturating_add(len);
-        });
+        self.bump(|m| m.record_intent_read(len));
         let res = self.inner.read_at(off, buf).await;
         if let Err(ref e) = res {
             self.record_error(IoOpKind::IntentRead, off, e);
@@ -95,10 +85,7 @@ impl<D: BlockDev> BlockDev for IntentMeteredDev<D> {
     async fn write_at(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
         let _inflight = InflightGuard::enter(&self.metrics);
         let len = buf.len() as u64;
-        self.bump(|m| {
-            m.intent_writes += 1;
-            m.intent_bytes = m.intent_bytes.saturating_add(len);
-        });
+        self.bump(|m| m.record_intent_write(len));
         let res = self.inner.write_at(off, buf).await;
         if let Err(ref e) = res {
             self.record_error(IoOpKind::IntentWrite, off, e);
@@ -108,7 +95,7 @@ impl<D: BlockDev> BlockDev for IntentMeteredDev<D> {
 
     async fn flush(&self) -> DevResult<()> {
         let _inflight = InflightGuard::enter(&self.metrics);
-        self.bump(|m| m.intent_flushes += 1);
+        self.bump(DiskMetrics::record_intent_flush);
         let res = self.inner.flush().await;
         if let Err(ref e) = res {
             self.record_error(IoOpKind::IntentFlush, 0, e);
@@ -330,31 +317,11 @@ impl<D: BlockDev> ParityDiskManager<D> {
     }
 
     fn bump(&self, f: impl FnOnce(&mut DiskMetrics)) {
-        let mut m = self.metrics.get();
-        f(&mut m);
-        self.metrics.set(m);
+        update_metrics(&self.metrics, f);
     }
 
     pub fn note_reconstructed(&self) {
         self.bump(|m| m.reconstructed_granules += 1);
-    }
-
-    fn note_dev_read(&self, bytes: u64) {
-        self.bump(|m| {
-            m.dev_reads += 1;
-            m.dev_read_bytes = m.dev_read_bytes.saturating_add(bytes);
-        });
-    }
-
-    fn note_dev_write(&self, bytes: u64) {
-        self.bump(|m| {
-            m.dev_writes += 1;
-            m.dev_write_bytes = m.dev_write_bytes.saturating_add(bytes);
-        });
-    }
-
-    fn note_dev_flush(&self) {
-        self.bump(|m| m.dev_flushes += 1);
     }
 
     /// Mark this parity disk `Failed` and atomically drop BOTH `dev` and
@@ -495,6 +462,16 @@ impl<D: BlockDev> ParityDiskManager<D> {
             .is_some_and(|l| l.is_dirty(region))
     }
 
+    pub fn has_dirty_regions(&self) -> bool {
+        if self.intent_degraded.get() {
+            return self.region_count() > 0;
+        }
+        self.state
+            .borrow()
+            .intent()
+            .is_some_and(|l| l.has_dirty_regions())
+    }
+
     pub fn dirty_regions(&self) -> Vec<u64> {
         if self.intent_degraded.get() {
             return (0..self.region_count()).collect();
@@ -630,74 +607,44 @@ impl<D: BlockDev> ParityDiskManager<D> {
 
     // ---- payload IO -------------------------------------------------------
 
-    fn record_io_error(&self, err: &DevError, op: IoOpKind, offset: u64) {
-        let core_err = CoreDiskError::from_dev_error(op, offset, err);
-        self.bump(|m| {
-            match op {
-                IoOpKind::Read => m.read_errors += 1,
-                IoOpKind::Write | IoOpKind::Flush => m.write_errors += 1,
-                IoOpKind::IntentRead | IoOpKind::IntentWrite | IoOpKind::IntentFlush => {
-                    unreachable!("intent IO errors are recorded by IntentMeteredDev");
-                }
-            }
-            if core_err.class.is_transient() {
-                m.transient_errors += 1;
-            }
-            m.last_error = Some(core_err);
-        });
-        if core_err.class.is_fatal() {
-            self.mark_failed(err);
-        }
-    }
-
-    fn fail_on_fatal(
-        &self,
-        dev: &Rc<D>,
-        res: DevResult<()>,
-        op: IoOpKind,
-        offset: u64,
-    ) -> DevResult<()> {
-        if let Err(e) = &res {
-            let replaced = self
-                .state
-                .borrow()
-                .dev()
-                .is_some_and(|cur| !Rc::ptr_eq(cur, dev));
-            if !replaced {
-                self.record_io_error(e, op, offset);
-            }
-        }
-        res
-    }
-
     pub async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
-        let Some(dev) = self.state.borrow().dev().cloned() else {
-            return Err(DevError::Dead);
-        };
-        let _inflight = InflightGuard::enter(&self.metrics);
-        self.note_dev_read(buf.len() as u64);
-        let res = dev.read_at(off, buf).await;
-        self.fail_on_fatal(&dev, res, IoOpKind::Read, off)
+        let len = buf.len() as u64;
+        run_metered_dev_io(
+            &self.metrics,
+            IoOpKind::Read,
+            off,
+            len,
+            || self.state.borrow().dev().cloned(),
+            |e| self.mark_failed(e),
+            async |dev| dev.read_at(off, buf).await,
+        )
+        .await
     }
 
     pub async fn write_at(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
-        let Some(dev) = self.state.borrow().dev().cloned() else {
-            return Err(DevError::Dead);
-        };
-        let _inflight = InflightGuard::enter(&self.metrics);
-        self.note_dev_write(buf.len() as u64);
-        let res = dev.write_at(off, buf).await;
-        self.fail_on_fatal(&dev, res, IoOpKind::Write, off)
+        run_metered_dev_io(
+            &self.metrics,
+            IoOpKind::Write,
+            off,
+            buf.len() as u64,
+            || self.state.borrow().dev().cloned(),
+            |e| self.mark_failed(e),
+            async |dev| dev.write_at(off, buf).await,
+        )
+        .await
     }
 
     pub async fn flush(&self) -> DevResult<()> {
-        let Some(dev) = self.state.borrow().dev().cloned() else {
-            return Err(DevError::Dead);
-        };
-        let _inflight = InflightGuard::enter(&self.metrics);
-        self.note_dev_flush();
-        let res = dev.flush().await;
-        self.fail_on_fatal(&dev, res, IoOpKind::Flush, 0)
+        run_metered_dev_io(
+            &self.metrics,
+            IoOpKind::Flush,
+            0,
+            0,
+            || self.state.borrow().dev().cloned(),
+            |e| self.mark_failed(e),
+            async |dev| dev.flush().await,
+        )
+        .await
     }
 }
 
@@ -764,9 +711,11 @@ mod tests {
 
         // DegradeIntent: latches intent_degraded and returns Ok(()) on mark_dirty.
         let (mgr, intent_dev) = make_external_parity(ExternalIntentErrorPolicy::DegradeIntent);
+        assert!(!mgr.has_dirty_regions());
         intent_dev.set_fail_write(Some(eio));
         block_on(mgr.mark_dirty(0..1)).unwrap();
         assert!(mgr.intent_degraded());
+        assert!(mgr.has_dirty_regions());
         assert_eq!(mgr.health(), DiskHealth::Healthy);
 
         // FailClosed: latches intent_degraded and propagates the error on mark_dirty.

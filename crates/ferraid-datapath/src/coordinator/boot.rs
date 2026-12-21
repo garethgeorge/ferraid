@@ -28,7 +28,7 @@ use ferraid_proto::telemetry::IoClass;
 
 use super::BootContext;
 use super::MemberRuntime;
-use super::config::ConfigManager;
+use super::config::{ConfigManager, host_path_or_unknown};
 use super::mailbox::{CoordHandle, CoordMsg, DoorbellChannel, EventfdDoorbell, wake_doorbell};
 use super::peek::PeekHandle;
 use super::{Core, Dev};
@@ -433,8 +433,38 @@ where
         let (m, res) =
             drive_to_completion_with_doorbell(exe, reactor, channel, doorbell_buf, run_op(mirror))?;
         mirror = m;
+        let drop_degraded_host = |mirror: &mut ConfigMirror<UringDev, MirrorReplicaTag>,
+                                  boot_degraded_hosts: &mut Vec<(PathBuf, String)>,
+                                  id: ReplicaId,
+                                  e: &dyn std::fmt::Display| {
+            let path = host_path_or_unknown(mirror.remove_replica_by_id(id));
+            log::warn!(
+                "dropping unreachable/failed config host replica {} during {op_label} ({e}); \
+                 continuing with {} active replica(s)",
+                path.display(),
+                mirror.total_replicas()
+            );
+            boot_degraded_hosts.push((path, format!("{e}")));
+        };
         match res {
             Ok(val) => return Ok((mirror, Some(val))),
+            Err((failed, e)) if break_on_seqno_advance && mirror.seqno() > prev_seqno => {
+                if let Some(FailedReplica {
+                    id: id @ ReplicaId::Host(_),
+                    ..
+                }) = failed
+                    && mirror.total_replicas() > 1
+                {
+                    drop_degraded_host(&mut mirror, boot_degraded_hosts, id, &e);
+                } else {
+                    log::warn!(
+                        "{op_label} committed seqno {} despite replica error ({e}); \
+                         continuing without re-running",
+                        mirror.seqno()
+                    );
+                }
+                return Ok((mirror, None));
+            }
             Err((
                 Some(FailedReplica {
                     id: id @ ReplicaId::Host(_),
@@ -442,20 +472,7 @@ where
                 }),
                 ConfigStoreError::Dev(e),
             )) if mirror.total_replicas() > 1 => {
-                let path = match mirror.remove_replica_by_id(id) {
-                    Some(MirrorReplicaTag::Host(p)) => p,
-                    _ => PathBuf::from("<unknown-host-config>"),
-                };
-                log::warn!(
-                    "dropping unreachable/failed config host replica {} during {op_label} ({e}); \
-                     continuing with {} active replica(s)",
-                    path.display(),
-                    mirror.total_replicas()
-                );
-                boot_degraded_hosts.push((path, format!("{e}")));
-                if break_on_seqno_advance && mirror.seqno() > prev_seqno {
-                    return Ok((mirror, None));
-                }
+                drop_degraded_host(&mut mirror, boot_degraded_hosts, id, &e);
             }
             Err((_, e)) => anyhow::bail!("{op_label}: {e}"),
         }

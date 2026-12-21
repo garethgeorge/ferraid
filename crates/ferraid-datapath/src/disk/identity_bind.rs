@@ -206,14 +206,23 @@ enum PairEval {
     Matched,
 }
 
+/// True when `gpt_type_guid` is forbidden for a member of `role` (always
+/// rejecting Ferraid metadata/intent types, and additionally rejecting parity
+/// partitions for data members).
+pub(crate) fn is_disallowed_gpt_type_for_role(role: MemberRole, gpt_type_guid: &str) -> bool {
+    if guid_eq(gpt_type_guid, FERRAID_META_TYPE_GUID)
+        || guid_eq(gpt_type_guid, FERRAID_INTENT_TYPE_GUID)
+    {
+        return true;
+    }
+    role == MemberRole::Data && guid_eq(gpt_type_guid, FERRAID_PARITY_TYPE_GUID)
+}
+
 fn evaluate_pair(member: &MemberMeta, cand: &CandidateDevice) -> PairEval {
-    if let Some(tg) = cand.gpt_type_guid.as_deref() {
-        if guid_eq(tg, FERRAID_META_TYPE_GUID) || guid_eq(tg, FERRAID_INTENT_TYPE_GUID) {
-            return PairEval::NoMatch;
-        }
-        if member.role() == MemberRole::Data && guid_eq(tg, FERRAID_PARITY_TYPE_GUID) {
-            return PairEval::NoMatch;
-        }
+    if let Some(tg) = cand.gpt_type_guid.as_deref()
+        && is_disallowed_gpt_type_for_role(member.role(), tg)
+    {
+        return PairEval::NoMatch;
     }
 
     let Some(cand_guid) = cand.part_uuid else {

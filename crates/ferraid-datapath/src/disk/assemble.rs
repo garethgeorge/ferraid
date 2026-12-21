@@ -20,10 +20,11 @@ use anyhow::{Context, Result};
 use ferraid_core::array::IntentLocation;
 use ferraid_core::blockdev::BlockDev;
 use ferraid_core::config_store::{
-    AssembleReport, CommitPhase, ConfigMirror, ConfigStoreError, DecodedConfigPage, ReplicaId,
-    read_best,
+    CommitPhase, ConfigMirror, ConfigStoreError, DecodedConfigPage, ReplicaId, read_best,
 };
 use ferraid_core::file_dev::FileDev;
+#[cfg(test)]
+use ferraid_core::layout::align_down;
 use ferraid_core::meta::{
     ArrayMeta, Guid, MemberMeta, MemberRole, MemberState, MetaPartUuid, PartUuid, PayloadPartUuid,
     PoolGuid,
@@ -36,11 +37,13 @@ use crate::disk::device::{
     lookup_kernel_partition_for_dev, lookup_kernel_partition_table_by_path,
     open_exclusive_backing_any, open_inspect_backing, resolve_parent_dev_num,
 };
+#[cfg(test)]
 use crate::disk::gpt::{
-    BIOS_BOOT_TYPE_GUID_BYTES, EFI_SYSTEM_TYPE_GUID_BYTES, FERRAID_INTENT_TYPE_GUID,
-    FERRAID_INTENT_TYPE_GUID_BYTES, FERRAID_META_TYPE_GUID, FERRAID_META_TYPE_GUID_BYTES,
-    FERRAID_PARITY_TYPE_GUID, GptTable, LINUX_SWAP_TYPE_GUID_BYTES,
-    MICROSOFT_RESERVED_TYPE_GUID_BYTES, gpt_bytes_to_guid, try_read_gpt_any_lbs,
+    EFI_SYSTEM_TYPE_GUID_BYTES, FERRAID_META_TYPE_GUID_BYTES, gpt_bytes_to_guid,
+};
+use crate::disk::gpt::{
+    FERRAID_INTENT_TYPE_GUID, FERRAID_META_TYPE_GUID, GptTable, guid_to_gpt_bytes,
+    is_system_or_ferraid_meta_gpt_type, try_read_gpt_any_lbs,
 };
 use crate::disk::host_config::{
     CONFIG_IMG_FILENAME, create_or_ensure_config_img, effective_intent_dir,
@@ -222,9 +225,6 @@ pub struct MemberDisk<D> {
     /// Open, already-sliced backing device covering `[0..payload_len)`, or `None`
     /// when this member is absent (degraded boot / failed parity).
     pub dev: Option<D>,
-    /// Byte offset inside the underlying backing file/device (`0` for kernel
-    /// partitions, `p1_start` for virtual GPT slices on `.img` files).
-    pub payload_offset: u64,
     /// Logical payload length in bytes exposed to `ArrayCore`.
     pub payload_len: u64,
     /// Open, already-sliced Partition 2 config replica `[0..p2_len)` when present.
@@ -251,7 +251,6 @@ pub struct ResumeCandidate {
 pub struct PoolAssembly<D: BlockDev> {
     pub meta: ArrayMeta,
     pub seqno: u64,
-    pub assemble_report: AssembleReport,
     pub locality: PoolLocality,
     pub data: Vec<MemberDisk<D>>,
     pub parity: Vec<MemberDisk<D>>,
@@ -275,7 +274,6 @@ pub struct OfflineDisk {
     pub intent_part: Option<(FileDev, IntentLocation)>,
     /// Separate Partition 2 path when distinct from `path`.
     pub meta_path: Option<PathBuf>,
-    pub payload_offset: u64,
     pub payload_len: u64,
     /// Backing `DeviceKey` for payload slice (indexes into [`OfflinePool::locks`]).
     pub payload_key: Option<DeviceKey>,
@@ -291,7 +289,6 @@ pub struct OfflineDisk {
 pub struct OfflinePool {
     pub meta: ArrayMeta,
     pub seqno: u64,
-    pub assemble_report: AssembleReport,
     pub locality: PoolLocality,
     pub mirror: ConfigMirror<FileDev, MirrorReplicaTag>,
     pub host_paths: Vec<PathBuf>,
@@ -573,7 +570,6 @@ impl BackingStore {
 
 struct ResolvedCoords {
     payload: Option<SliceCoord>,
-    payload_offset: u64,
     payload_len: u64,
     meta: Option<SliceCoord>,
     path: PathBuf,
@@ -594,27 +590,12 @@ struct OpenedPool {
     disks: Vec<ProbedDisk>,
 }
 
-fn zero_write_report(seqno: u64) -> AssembleReport {
-    AssembleReport {
-        adopted_seqno: seqno,
-        repropagated: Vec::new(),
-        torn_adopted: false,
-        tentative_discarded: false,
-        tentative_rolled_forward: false,
-    }
-}
-
 fn format_bind_errors(errors: &[identity_bind::BindError]) -> String {
     errors
         .iter()
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join("; ")
-}
-
-fn is_special_gpt_type(gpt_type_guid: Option<&str>) -> bool {
-    gpt_type_guid
-        .is_some_and(|g| guid_eq(g, FERRAID_META_TYPE_GUID) || guid_eq(g, FERRAID_INTENT_TYPE_GUID))
 }
 
 /// True when `gpt_type_guid` is a Ferraid meta/intent type OR a firmware /
@@ -628,12 +609,39 @@ fn is_non_payload_resume_gpt_type(gpt_type_guid: Option<&str>) -> bool {
     let Ok(parsed) = raw.parse::<Guid>() else {
         return false;
     };
-    parsed == gpt_bytes_to_guid(&FERRAID_META_TYPE_GUID_BYTES)
-        || parsed == gpt_bytes_to_guid(&FERRAID_INTENT_TYPE_GUID_BYTES)
-        || parsed == gpt_bytes_to_guid(&EFI_SYSTEM_TYPE_GUID_BYTES)
-        || parsed == gpt_bytes_to_guid(&BIOS_BOOT_TYPE_GUID_BYTES)
-        || parsed == gpt_bytes_to_guid(&MICROSOFT_RESERVED_TYPE_GUID_BYTES)
-        || parsed == gpt_bytes_to_guid(&LINUX_SWAP_TYPE_GUID_BYTES)
+    is_system_or_ferraid_meta_gpt_type(&guid_to_gpt_bytes(parsed))
+}
+
+fn anchor_for_slice(disk: &ProbedDisk, slice: &ProbedSlice) -> ParityDiskAnchor {
+    ParityDiskAnchor {
+        key: Some(disk.key),
+        dev_num: Some(disk.dev_num),
+        parent_dev_num: match slice.origin {
+            SliceOrigin::GptVirtual => Some(disk.dev_num),
+            SliceOrigin::KernelPartitionLeaf => disk.parent_dev_num,
+        },
+    }
+}
+
+type OpenedParityIntent = (Option<(SliceCoord, IntentLocation)>, Option<PathBuf>);
+
+fn open_parity_intent_opt(
+    array_guid: Guid,
+    m: &MemberMeta,
+    anchor: &ParityDiskAnchor,
+    disks: &[ProbedDisk],
+    access: AccessMode,
+    store: &mut BackingStore,
+) -> Result<OpenedParityIntent> {
+    if m.role() != MemberRole::Parity || m.intent_part_uuid().is_none() {
+        return Ok((None, None));
+    }
+    Ok(
+        match open_parity_intent_part(array_guid, m, anchor, disks, access, store)? {
+            Some((coord, loc, p)) => (Some((coord, loc)), Some(p)),
+            None => (None, None),
+        },
+    )
 }
 
 fn try_open_partition_leaf_for_member(
@@ -657,15 +665,7 @@ fn try_open_partition_leaf_for_member(
     if id.part_uuid != m.part_uuid.into() {
         return Ok(None);
     }
-    let invalid_type = match m.role() {
-        MemberRole::Data => {
-            guid_eq(&id.gpt_type_guid, FERRAID_META_TYPE_GUID)
-                || guid_eq(&id.gpt_type_guid, FERRAID_PARITY_TYPE_GUID)
-                || guid_eq(&id.gpt_type_guid, FERRAID_INTENT_TYPE_GUID)
-        }
-        MemberRole::Parity => is_special_gpt_type(Some(id.gpt_type_guid.as_str())),
-    };
-    if invalid_type {
+    if identity_bind::is_disallowed_gpt_type_for_role(m.role(), &id.gpt_type_guid) {
         return Ok(None);
     }
     let Ok(md) = std::fs::metadata(&canon) else {
@@ -689,27 +689,19 @@ fn try_open_partition_leaf_for_member(
         }
         .into());
     }
+    let anchor = ParityDiskAnchor {
+        key: Some(key),
+        dev_num: Some(dev_num),
+        parent_dev_num,
+    };
     let (intent_part, intent_path) =
-        if m.role() == MemberRole::Parity && m.intent_part_uuid().is_some() {
-            let anchor = ParityDiskAnchor {
-                key: Some(key),
-                dev_num: Some(dev_num),
-                parent_dev_num,
-            };
-            match open_parity_intent_part(array_guid, m, &anchor, disks, intent_access, store)? {
-                Some((coord, loc, p)) => (Some((coord, loc)), Some(p)),
-                None => (None, None),
-            }
-        } else {
-            (None, None)
-        };
+        open_parity_intent_opt(array_guid, m, &anchor, disks, intent_access, store)?;
     Ok(Some(ResolvedCoords {
         payload: Some(SliceCoord {
             key,
             off: 0,
             len: usable,
         }),
-        payload_offset: 0,
         payload_len: usable,
         meta: None,
         path: canon,
@@ -1080,14 +1072,7 @@ fn open_pool_locked(
             && let Some((disk, slice)) =
                 find_slice_for_candidate(&selected.disks, &binding.candidate)
         {
-            ParityDiskAnchor {
-                key: Some(disk.key),
-                dev_num: Some(disk.dev_num),
-                parent_dev_num: match slice.origin {
-                    SliceOrigin::GptVirtual => Some(disk.dev_num),
-                    SliceOrigin::KernelPartitionLeaf => disk.parent_dev_num,
-                },
-            }
+            anchor_for_slice(disk, slice)
         } else {
             ParityDiskAnchor::default()
         };
@@ -1350,31 +1335,15 @@ fn open_pool_locked(
                 Err(e) => return Err(e),
             }
 
-            let (intent_part, intent_path) =
-                if m.role() == MemberRole::Parity && m.intent_part_uuid().is_some() {
-                    let slice_parent = match slice.origin {
-                        SliceOrigin::GptVirtual => Some(disk.dev_num),
-                        SliceOrigin::KernelPartitionLeaf => disk.parent_dev_num,
-                    };
-                    let anchor = ParityDiskAnchor {
-                        key: Some(disk.key),
-                        dev_num: Some(disk.dev_num),
-                        parent_dev_num: slice_parent,
-                    };
-                    match open_parity_intent_part(
-                        array_guid,
-                        m,
-                        &anchor,
-                        &selected.disks,
-                        rep_access,
-                        &mut store,
-                    )? {
-                        Some((coord, loc, p)) => (Some((coord, loc)), Some(p)),
-                        None => (None, None),
-                    }
-                } else {
-                    (None, None)
-                };
+            let anchor = anchor_for_slice(disk, slice);
+            let (intent_part, intent_path) = open_parity_intent_opt(
+                array_guid,
+                m,
+                &anchor,
+                &selected.disks,
+                rep_access,
+                &mut store,
+            )?;
 
             let usable = m.usable_bytes;
             if usable > slice.slice_len {
@@ -1408,7 +1377,6 @@ fn open_pool_locked(
                         off: slice.slice_off,
                         len: usable,
                     }),
-                    payload_offset: slice.slice_off,
                     payload_len: usable,
                     meta: meta_coord,
                     path: slice.path.clone(),
@@ -1423,10 +1391,19 @@ fn open_pool_locked(
                 array_guid,
                 m,
                 &selected.disks,
-                if read_only {
-                    AccessMode::ReadOnly
+                if mode == OpenMode::Offline {
+                    if !read_only
+                        && opts.rw_member_spec.as_deref().is_some_and(|spec| {
+                            meta.resolve_member_spec(spec)
+                                .is_ok_and(|t| t.part_uuid == m.part_uuid)
+                        })
+                    {
+                        AccessMode::ReadWrite
+                    } else {
+                        AccessMode::ReadOnly
+                    }
                 } else {
-                    AccessMode::ReadWrite
+                    rep_access
                 },
                 rep_access,
                 &mut store,
@@ -1436,41 +1413,32 @@ fn open_pool_locked(
         } else if opts.allow_missing_payloads
             && let Some(r) = opened_rep
         {
-            let (intent_part, intent_path) =
-                if m.role() == MemberRole::Parity && m.intent_part_uuid().is_some() {
-                    let rep_parent = if r.is_whole_container() {
-                        None
-                    } else {
-                        selected
-                            .disks
-                            .iter()
-                            .find(|d| d.key == r.key)
-                            .map(|d| d.dev_num)
-                    };
-                    let anchor = ParityDiskAnchor {
-                        key: Some(r.key),
-                        dev_num: None,
-                        parent_dev_num: rep_parent,
-                    };
-                    match open_parity_intent_part(
-                        array_guid,
-                        m,
-                        &anchor,
-                        &selected.disks,
-                        rep_access,
-                        &mut store,
-                    )? {
-                        Some((coord, loc, p)) => (Some((coord, loc)), Some(p)),
-                        None => (None, None),
-                    }
-                } else {
-                    (None, None)
-                };
+            let rep_parent = if r.is_whole_container() {
+                None
+            } else {
+                selected
+                    .disks
+                    .iter()
+                    .find(|d| d.key == r.key)
+                    .map(|d| d.dev_num)
+            };
+            let anchor = ParityDiskAnchor {
+                key: Some(r.key),
+                dev_num: None,
+                parent_dev_num: rep_parent,
+            };
+            let (intent_part, intent_path) = open_parity_intent_opt(
+                array_guid,
+                m,
+                &anchor,
+                &selected.disks,
+                rep_access,
+                &mut store,
+            )?;
             present.insert(
                 m.part_uuid.as_guid(),
                 ResolvedCoords {
                     payload: None,
-                    payload_offset: 0,
                     payload_len: m.usable_bytes,
                     meta: meta_coord,
                     path: r.path.clone(),
@@ -1582,7 +1550,6 @@ pub fn open_offline_pool(devices: &[PathBuf], opts: &OpenPoolOptions) -> Result<
                 meta_dev,
                 intent_part,
                 meta_path: rc.meta_path,
-                payload_offset: rc.payload_offset,
                 payload_len: rc.payload_len,
                 payload_key,
                 meta_key,
@@ -1592,26 +1559,21 @@ pub fn open_offline_pool(devices: &[PathBuf], opts: &OpenPoolOptions) -> Result<
         );
     }
 
-    let (mirror, assemble_report) = if opts.read_only {
-        (
-            opened.mirror.filter_map_tags(|_, (_, tag)| Some(tag)),
-            zero_write_report(opened.seqno),
-        )
+    let mirror = if opts.read_only {
+        opened.mirror.filter_map_tags(|_, (_, tag)| Some(tag))
     } else {
         let mut m = opened.mirror.filter_map_tags(|_, (_, tag)| Some(tag));
-        let rep =
-            smol::block_on(m.roll_forward()).map_err(|source| AssembleError::CorruptConfig {
-                pool_guid: opened.meta.array_guid.as_guid(),
-                op: "roll forward config",
-                source,
-            })?;
-        (m, rep)
+        smol::block_on(m.roll_forward()).map_err(|source| AssembleError::CorruptConfig {
+            pool_guid: opened.meta.array_guid.as_guid(),
+            op: "roll forward config",
+            source,
+        })?;
+        m
     };
 
     Ok(OfflinePool {
         meta: opened.meta,
         seqno: opened.seqno,
-        assemble_report,
         locality: opened.locality,
         mirror,
         host_paths: opened.host_paths,
@@ -1684,7 +1646,6 @@ pub fn assemble_for_daemon(
             Ok(MemberDisk {
                 member: m.clone(),
                 dev,
-                payload_offset: rc.payload_offset,
                 payload_len: rc.payload_len,
                 meta_dev,
                 path: rc.path,
@@ -1697,7 +1658,6 @@ pub fn assemble_for_daemon(
     let absent_member = |m: &MemberMeta, payload_len: u64, absent_ok: bool| MemberDisk {
         member: m.clone(),
         dev: None,
-        payload_offset: 0,
         payload_len,
         meta_dev: None,
         path: PathBuf::new(),
@@ -1803,7 +1763,6 @@ pub fn assemble_for_daemon(
     Ok(PoolAssembly {
         meta: opened.meta,
         seqno: opened.seqno,
-        assemble_report: zero_write_report(opened.seqno),
         locality: opened.locality,
         data,
         parity,
@@ -2041,7 +2000,7 @@ mod tests {
                 PayloadPartUuid::try_from(pu).unwrap(),
                 DataSlot::new(i as u8).unwrap(),
                 MemberState::Ok,
-                (p1_len / 4096) * 4096,
+                align_down(p1_len, 4096),
                 MetaPartUuid::try_new(mu),
             ));
         }
@@ -2055,7 +2014,7 @@ mod tests {
             PayloadPartUuid::try_from(p_pu).unwrap(),
             ParityKind::P,
             MemberState::Ok,
-            (p_len / 4096) * 4096,
+            align_down(p_len, 4096),
             0,
             MetaPartUuid::try_new(p_mu),
             None,
@@ -2323,7 +2282,7 @@ mod tests {
                 .unwrap();
             dm.part_uuid = PayloadPartUuid::try_from(d0_pu).unwrap();
             dm.meta_part_uuid = Some(d0_meta_pu);
-            dm.usable_bytes = (d0_len / 4096) * 4096;
+            dm.usable_bytes = align_down(d0_len, 4096);
         }))
         .unwrap();
         let active_meta = mirror.current();

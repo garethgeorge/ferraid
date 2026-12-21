@@ -191,7 +191,7 @@ pub async fn open_parity_intent<D: BlockDev>(
             Ok(Some(intent))
         }
         Err(IntentError::NoValidHeader) => Ok(None),
-        Err(e) => Err(anyhow::anyhow!("open intent log: {e}")),
+        Err(e) => Err(anyhow::Error::new(e).context("open intent log")),
     }
 }
 
@@ -679,45 +679,6 @@ fn read_member_gpt_table(path: &Path) -> Result<Option<gpt::GptTable>> {
     ))
 }
 
-/// One `FERRAID_META_TYPE_GUID` config-partition byte range discovered on a GPT disk.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GptConfigSlice {
-    pub start_bytes: u64,
-    pub len_bytes: u64,
-    pub part_uuid: Guid,
-}
-
-/// Summary of `FERRAID_META_TYPE_GUID` partitions found on a GPT disk/image.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GptConfigInfo {
-    pub disk_guid: String,
-    pub slices: Vec<GptConfigSlice>,
-}
-
-/// Probe a disk or image file read-only for a UEFI GPT table and return
-/// any `FERRAID_META_TYPE_GUID` metadata slices present. Returns `Ok(None)`
-/// when `path` has no valid GPT partition table (e.g., raw `config.img` or
-/// kernel partition block node).
-pub fn inspect_gpt_config_slices(path: &Path) -> Result<Option<GptConfigInfo>> {
-    let Some(table) = read_member_gpt_table(path)? else {
-        return Ok(None);
-    };
-    let tl = table.logical_bs;
-    let slices = table
-        .find_by_type(&FERRAID_META_TYPE_GUID_BYTES)
-        .into_iter()
-        .map(|p| GptConfigSlice {
-            start_bytes: p.start_bytes(tl),
-            len_bytes: p.len_bytes(tl),
-            part_uuid: p.part_uuid_guid(),
-        })
-        .collect();
-    Ok(Some(GptConfigInfo {
-        disk_guid: table.disk_guid_str(),
-        slices,
-    }))
-}
-
 fn extract_member_gpt_layout(
     table: &gpt::GptTable,
     path: &Path,
@@ -869,8 +830,8 @@ pub fn wipe_member_slices_locked(
             };
 
             if should_wipe && let Ok(slice) = fdev.slice(p_start, p_len) {
-                smol::block_on(zero_ab_header_pages(&slice, &zero_page)).map_err(|e| {
-                    anyhow::anyhow!("zero GPT part {} metadata on {key}: {e}", part.part_num)
+                smol::block_on(zero_ab_header_pages(&slice, &zero_page)).with_context(|| {
+                    format!("zero GPT part {} metadata on {key}", part.part_num)
                 })?;
                 wiped = true;
             }
@@ -905,8 +866,9 @@ pub fn wipe_member_slices_locked(
         return Ok(wiped);
     }
 
-    if probe_sealed_config_or_intent(file, lbs, &fdev, 0, len)
-        .is_some_and(|(_, g)| g == Some(scope.array_guid))
+    if scope.allow_unowned_pool_headers
+        && probe_sealed_config_or_intent(file, lbs, &fdev, 0, len)
+            .is_some_and(|(_, g)| g == Some(scope.array_guid))
     {
         smol::block_on(zero_ab_header_pages(&fdev, &zero_page))
             .with_context(|| format!("zero raw container metadata on {key}"))?;
@@ -1009,7 +971,7 @@ fn reusable_member_gpt(
 pub fn prepare_spare_disk(
     target: &VerifiedTarget<ReadWrite>,
     spec: &SparePrepSpec,
-) -> std::result::Result<PreparedSpareLayout, String> {
+) -> Result<PreparedSpareLayout> {
     let backing = target.backing();
     let spare_path = target.path();
     let is_part = backing.is_partition();
@@ -1020,64 +982,60 @@ pub fn prepare_spare_disk(
 
     // Case A: kernel partition node (self-reattach with sibling metadata node, or no-config partition).
     if is_part {
-        let probed = probe_zero_touch_member(spare_path, backing).map_err(|e| format!("{e:#}"))?;
+        let probed = probe_zero_touch_member(spare_path, backing)?;
         if spec.resuming
             && let Some(expected_pu) = spec.expected_payload_uuid
             && probed.part_uuid != expected_pu
         {
-            return Err(format!(
+            bail!(
                 "resumed partition {} carries part_uuid {} != expected {expected_pu}",
                 spare_path.display(),
                 probed.part_uuid
-            ));
+            );
         }
         if probed.usable_bytes < spec.required_len {
-            return Err(format!(
+            bail!(
                 "partition {} too small: {} < {}",
                 spare_path.display(),
                 probed.usable_bytes,
                 spec.required_len
-            ));
+            );
         }
 
         if spec.has_config {
             if !spec.self_replace {
-                return Err(format!(
+                bail!(
                     "replacement device {} is a partition node; this pool requires a whole disk \
                      to format payload + metadata partitions",
                     spare_path.display()
-                ));
+                );
             }
             let Some(ref meta_path) = spec.separate_meta_path else {
-                return Err(format!(
+                bail!(
                     "reattach payload partition {} missing separate metadata partition path",
                     spare_path.display()
-                ));
+                );
             };
             let meta_backing = open_exclusive_backing::<ReadWrite>(meta_path)
-                .map_err(|e| format!("open metadata partition {}: {e:#}", meta_path.display()))?;
-            check_mounts_and_holders_for_backing(meta_path, &meta_backing).map_err(|e| {
-                format!(
-                    "preflight metadata partition {}: {e:#}",
-                    meta_path.display()
-                )
-            })?;
+                .with_context(|| format!("open metadata partition {}", meta_path.display()))?;
+            check_mounts_and_holders_for_backing(meta_path, &meta_backing)
+                .with_context(|| format!("preflight metadata partition {}", meta_path.display()))?;
             if !meta_backing.is_partition() {
-                return Err(format!(
+                bail!(
                     "metadata path {} for reattach payload partition {} is not a kernel partition node",
                     meta_path.display(),
                     spare_path.display()
-                ));
+                );
             }
             let payload_parent = resolve_parent_dev_num(backing.dev_num().0, backing.dev_num().1);
             let meta_parent =
                 resolve_parent_dev_num(meta_backing.dev_num().0, meta_backing.dev_num().1);
             if payload_parent.is_none() || meta_parent != payload_parent {
-                return Err(format!(
+                bail!(
                     "metadata partition {} does not share a parent whole disk with payload partition {}",
                     meta_path.display(),
                     spare_path.display()
-                ));
+                );
             }
             let meta_parent_dev = meta_parent.expect("checked Some above");
             let meta_id = lookup_kernel_partition_table(
@@ -1085,21 +1043,21 @@ pub fn prepare_spare_disk(
                 meta_backing.dev_num().1,
                 meta_parent_dev,
             )
-            .ok_or_else(|| {
+            .with_context(|| {
                 format!(
                     "metadata partition {} has no verified parent GPT partition entry",
                     meta_path.display()
                 )
             })?;
             if !guid_eq(&meta_id.gpt_type_guid, FERRAID_META_TYPE_GUID) {
-                return Err(format!(
+                bail!(
                     "metadata partition {} has GPT type {}, expected {FERRAID_META_TYPE_GUID}",
                     meta_path.display(),
                     meta_id.gpt_type_guid
-                ));
+                );
             }
-            let meta_part_uuid =
-                MetaPartUuid::from_guid(meta_id.part_uuid.as_guid()).map_err(|_| {
+            let meta_part_uuid = MetaPartUuid::from_guid(meta_id.part_uuid.as_guid())
+                .with_context(|| {
                     format!(
                         "metadata partition {} has all-zero PARTUUID",
                         meta_path.display()
@@ -1108,18 +1066,18 @@ pub fn prepare_spare_disk(
             if let Some(expected_mu) = spec.expected_meta_uuid
                 && meta_part_uuid != expected_mu
             {
-                return Err(format!(
+                bail!(
                     "metadata partition {} carries PARTUUID {} != expected {expected_mu}",
                     meta_path.display(),
                     meta_part_uuid
-                ));
+                );
             }
             let meta_len = meta_backing.len_bytes();
             if meta_len < CONFIG_MIN_BYTES {
-                return Err(format!(
+                bail!(
                     "metadata partition {} too small ({meta_len} B < {CONFIG_MIN_BYTES} B)",
                     meta_path.display()
-                ));
+                );
             }
             return Ok(PreparedSpareLayout::PartitionNode {
                 part_uuid: probed.part_uuid,
@@ -1151,15 +1109,16 @@ pub fn prepare_spare_disk(
             )
         {
             let tl = table.logical_bs;
-            let part_uuid = payload.payload_part_uuid().ok_or_else(|| {
-                "reused payload partition has invalid or all-zero PARTUUID".to_string()
-            })?;
-            let meta_part_uuid = match meta_opt {
-                Some(m) => Some(m.meta_part_uuid().ok_or_else(|| {
-                    "reused metadata partition has invalid type or all-zero PARTUUID".to_string()
-                })?),
-                None => None,
-            };
+            let part_uuid = payload
+                .payload_part_uuid()
+                .context("reused payload partition has invalid or all-zero PARTUUID")?;
+            let meta_part_uuid =
+                match meta_opt {
+                    Some(m) => Some(m.meta_part_uuid().context(
+                        "reused metadata partition has invalid type or all-zero PARTUUID",
+                    )?),
+                    None => None,
+                };
             return Ok(PreparedSpareLayout::WholeDisk {
                 reused_existing: true,
                 part_uuid,
@@ -1172,12 +1131,12 @@ pub fn prepare_spare_disk(
         // Resuming an interrupted rebuild MUST NEVER silently reformat the
         // spare (doing so would destroy granules 0..start_granule).
         if spec.resuming {
-            return Err(format!(
+            bail!(
                 "resumed spare {} does not carry expected GPT payload partition {:?} \
                  (or required metadata partition); refusing to reformat mid-rebuild",
                 spare_path.display(),
                 spec.expected_payload_uuid
-            ));
+            );
         }
     }
 
@@ -1191,36 +1150,37 @@ pub fn prepare_spare_disk(
         spec.has_config,
         spec.reserve_tail_bytes,
     )
-    .map_err(|e| {
+    .with_context(|| {
         format!(
-            "replacement GPT disk {} too small ({dev_len} bytes) for payload ({} bytes): {e:#}",
+            "replacement GPT disk {} too small ({dev_len} bytes) for payload ({} bytes)",
             spare_path.display(),
             spec.required_len
         )
     })?;
     let planned_payload_len = planned.payload.len_bytes(logical_bs);
     if planned_payload_len < spec.required_len {
-        return Err(format!(
+        bail!(
             "spare {} too small: GPT payload partition is {planned_payload_len} bytes, {} required",
             spare_path.display(),
             spec.required_len
-        ));
+        );
     }
     let planned_payload_uuid = planned
         .payload
         .payload_part_uuid()
-        .ok_or_else(|| "planned payload partition has invalid or all-zero PARTUUID".to_string())?;
+        .context("planned payload partition has invalid or all-zero PARTUUID")?;
     let planned_meta_uuid = match planned.meta {
-        Some(ref meta) => Some(meta.meta_part_uuid().ok_or_else(|| {
-            "planned metadata partition has invalid type or all-zero PARTUUID".to_string()
-        })?),
+        Some(ref meta) => Some(
+            meta.meta_part_uuid()
+                .context("planned metadata partition has invalid type or all-zero PARTUUID")?,
+        ),
         None => None,
     };
 
-    let disk_guid = generate_gpt_uuid().map_err(|e| format!("{e:#}"))?;
+    let disk_guid = generate_gpt_uuid()?;
     let specs = planned.partitions();
-    let table = write_gpt_layout(file, dev_len, logical_bs, disk_guid, &specs)
-        .map_err(|e| format!("write GPT: {e:#}"))?;
+    let table =
+        write_gpt_layout(file, dev_len, logical_bs, disk_guid, &specs).context("write GPT")?;
     if let Err(e) = reread_partition_table(file) {
         log::debug!("BLKRRPART on spare {} skipped: {e:#}", spare_path.display());
     }
@@ -1228,14 +1188,14 @@ pub fn prepare_spare_disk(
     let tl = table.logical_bs;
     let payload = table
         .find_by_part_uuid(planned_payload_uuid)
-        .ok_or_else(|| {
+        .with_context(|| {
             format!("spare GPT missing written payload partition {planned_payload_uuid}")
         })?;
     let meta_opt = match planned_meta_uuid {
         Some(mu) => Some(
             table
                 .find_by_part_uuid(mu)
-                .ok_or_else(|| format!("spare GPT missing written metadata partition {mu}"))?,
+                .with_context(|| format!("spare GPT missing written metadata partition {mu}"))?,
         ),
         None => None,
     };
@@ -1891,9 +1851,10 @@ mod tests {
         let err = prepare_spare_disk(&target, &bad_spec)
             .err()
             .expect("mismatched resume UUID must fail");
+        let msg = format!("{err:#}");
         assert!(
-            err.contains("refusing to reformat mid-rebuild"),
-            "unexpected error: {err}"
+            msg.contains("refusing to reformat mid-rebuild"),
+            "unexpected error: {msg}"
         );
         disk.as_file()
             .read_exact_at(&mut gpt_head_after, 0)
@@ -1930,9 +1891,10 @@ mod tests {
         let err = prepare_spare_disk(&target, &spec)
             .err()
             .expect("resuming without expected UUID must refuse to reformat");
+        let msg = format!("{err:#}");
         assert!(
-            err.contains("refusing to reformat mid-rebuild"),
-            "unexpected error: {err}"
+            msg.contains("refusing to reformat mid-rebuild"),
+            "unexpected error: {msg}"
         );
         let mut head_after = [0u8; 4096];
         disk.as_file().read_exact_at(&mut head_after, 0).unwrap();
@@ -2304,6 +2266,76 @@ mod tests {
         assert!(
             read_member_gpt_table(disk_a.path()).unwrap().is_none(),
             "resized disk_a must stay untouched"
+        );
+    }
+
+    #[test]
+    fn wipe_member_slices_raw_container_respects_allow_unowned_pool_headers() {
+        let raw = temp_disk(2 << 20);
+        let pool_a = PoolGuid::try_from(generate_guid().unwrap()).unwrap();
+        let meta_pu = PartUuid::try_from(generate_guid().unwrap()).unwrap();
+        let doc = ArrayMeta {
+            format_version: ARRAY_META_FORMAT_VERSION,
+            config_placement: ConfigPlacement::All,
+            array_guid: pool_a,
+            array_name: PoolName::new("rawwipe").unwrap(),
+            granule_size: 4096,
+            region_size: REGION,
+            io_align: DEFAULT_IO_ALIGN,
+            expected_host_replicas: 0,
+            members: vec![
+                MemberMeta::new_data(
+                    PayloadPartUuid::try_from(generate_guid().unwrap()).unwrap(),
+                    DataSlot::new(0).unwrap(),
+                    MemberState::Ok,
+                    4 << 20,
+                    Some(MetaPartUuid::from_guid(meta_pu.as_guid()).unwrap()),
+                ),
+                MemberMeta::new_parity(
+                    PayloadPartUuid::try_from(generate_guid().unwrap()).unwrap(),
+                    ParityKind::P,
+                    MemberState::Ok,
+                    4 << 20,
+                    0,
+                    None,
+                    None,
+                ),
+            ],
+            lineage: Vec::new(),
+        };
+
+        let backing = open_exclusive_backing::<ReadWrite>(raw.path()).unwrap();
+        let fdev = backing.clone_file_dev().unwrap();
+        let lbs = u64::from(backing.logical_bs());
+        smol::block_on(ConfigMirror::format(
+            vec![(
+                fdev.slice(0, 1 << 20).unwrap(),
+                ReplicaId::Disk(MetaPartUuid::from_guid(meta_pu.as_guid()).unwrap()),
+            )],
+            doc,
+        ))
+        .unwrap();
+
+        let disallowed_scope = WipeScope {
+            array_guid: pool_a.as_guid(),
+            target_part_uuids: BTreeSet::new(),
+            keep_part_uuids: BTreeSet::new(),
+            allow_unowned_pool_headers: false,
+        };
+        assert!(!wipe_member_slices_locked(&backing, &disallowed_scope).unwrap());
+        assert!(
+            probe_sealed_config_or_intent(backing.as_file(), lbs, &fdev, 0, 1 << 20).is_some(),
+            "raw container must stay untouched when allow_unowned_pool_headers=false"
+        );
+
+        let allowed_scope = WipeScope {
+            allow_unowned_pool_headers: true,
+            ..disallowed_scope
+        };
+        assert!(wipe_member_slices_locked(&backing, &allowed_scope).unwrap());
+        assert!(
+            probe_sealed_config_or_intent(backing.as_file(), lbs, &fdev, 0, 1 << 20).is_none(),
+            "raw container matching array_guid must be wiped when allow_unowned_pool_headers=true"
         );
     }
 }

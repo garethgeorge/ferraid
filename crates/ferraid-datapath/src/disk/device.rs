@@ -21,10 +21,6 @@ use ferraid_core::meta::PartUuid;
 use crate::disk::gpt::{GptTable, try_read_gpt_any_lbs};
 use crate::io::backing_geometry;
 
-/// Default device-scan directory: stable-by-id symlinks to every disk and
-/// partition (`-partN` included).
-pub const DEFAULT_SCAN_DIR: &str = "/dev/disk/by-id";
-
 /// Default udev `/dev/disk/by-partuuid` symlink directory.
 pub const DEFAULT_PARTUUID_DIR: &str = "/dev/disk/by-partuuid";
 
@@ -436,7 +432,7 @@ fn inspect_opened_identity(
     })
 }
 
-fn open_exclusive_inner(path: &Path, access: AccessMode) -> Result<BackingInner> {
+fn stat_backing_is_block(path: &Path) -> Result<bool> {
     let pre_md =
         fs::metadata(path).map_err(|e| anyhow::Error::new(map_open_io_err(path, "stat", e)))?;
     let ft = pre_md.file_type();
@@ -447,6 +443,11 @@ fn open_exclusive_inner(path: &Path, access: AccessMode) -> Result<BackingInner>
         }
         .into());
     }
+    Ok(is_block)
+}
+
+fn open_exclusive_inner(path: &Path, access: AccessMode) -> Result<BackingInner> {
+    let is_block = stat_backing_is_block(path)?;
 
     let flags = libc::O_CLOEXEC
         | if is_block {
@@ -511,16 +512,7 @@ pub fn open_exclusive_backing_any(path: &Path, access: AccessMode) -> Result<Any
 /// Block devices are opened with `O_RDONLY | O_CLOEXEC | O_DIRECT` (never
 /// `flock`, never `O_EXCL`). Regular files are opened with `O_RDONLY | O_CLOEXEC`.
 pub fn open_inspect_backing(path: &Path) -> Result<InspectBacking> {
-    let pre_md =
-        fs::metadata(path).map_err(|e| anyhow::Error::new(map_open_io_err(path, "stat", e)))?;
-    let ft = pre_md.file_type();
-    let is_block = ft.is_block_device();
-    if !is_block && !ft.is_file() {
-        return Err(BackingOpenError::NotBlockOrFile {
-            path: path.to_path_buf(),
-        }
-        .into());
-    }
+    let is_block = stat_backing_is_block(path)?;
 
     let flags = libc::O_CLOEXEC | if is_block { libc::O_DIRECT } else { 0 };
     let file = OpenOptions::new()
@@ -697,11 +689,6 @@ pub fn read_sysfs_holders_in(sysfs_root: &Path, major: u32, minor: u32) -> Vec<S
         .collect();
     names.sort();
     names
-}
-
-/// Read sorted sysfs consumer names under `/sys/dev/block/<maj>:<min>/holders/`.
-pub fn read_sysfs_holders(major: u32, minor: u32) -> Vec<String> {
-    read_sysfs_holders_in(Path::new("/sys"), major, minor)
 }
 
 /// Enumerate non-virtual, non-zero-sized whole block devices under `sys_block`,

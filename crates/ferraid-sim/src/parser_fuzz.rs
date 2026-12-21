@@ -50,29 +50,17 @@ use crate::{SimDev, SimExecutor, substream};
 const PAGE: u64 = PAGE_SIZE as u64;
 const DEFAULT_UUID: [u8; 16] = [0xAA; 16];
 
-/// Aggregate counters produced by [`fuzz_parsers_one`].
-#[derive(Debug, Default, Clone, Copy)]
-pub struct ParserFuzzSummary {
-    pub sealed_page_inputs: u64,
-    pub config_page_inputs: u64,
-    pub rebuild_state_inputs: u64,
-    pub intent_log_inputs: u64,
-    pub array_meta_inputs: u64,
-    pub rpc_json_inputs: u64,
-    pub config_slot_inputs: u64,
-    pub total_inputs: u64,
-}
-
-impl std::ops::AddAssign for ParserFuzzSummary {
-    fn add_assign(&mut self, rhs: Self) {
-        self.sealed_page_inputs += rhs.sealed_page_inputs;
-        self.config_page_inputs += rhs.config_page_inputs;
-        self.rebuild_state_inputs += rhs.rebuild_state_inputs;
-        self.intent_log_inputs += rhs.intent_log_inputs;
-        self.array_meta_inputs += rhs.array_meta_inputs;
-        self.rpc_json_inputs += rhs.rpc_json_inputs;
-        self.config_slot_inputs += rhs.config_slot_inputs;
-        self.total_inputs += rhs.total_inputs;
+crate::define_fuzz_summary! {
+    /// Aggregate counters produced by [`fuzz_parsers_one`].
+    pub struct ParserFuzzSummary {
+        pub total_inputs: u64 => "total_inputs",
+        pub sealed_page_inputs: u64 => "sealed",
+        pub config_page_inputs: u64 => "config",
+        pub rebuild_state_inputs: u64 => "rebuild",
+        pub intent_log_inputs: u64 => "intent_log",
+        pub array_meta_inputs: u64 => "array_meta",
+        pub rpc_json_inputs: u64 => "rpc_json",
+        pub config_slot_inputs: u64 => "config_slots",
     }
 }
 

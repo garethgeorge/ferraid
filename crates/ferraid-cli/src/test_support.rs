@@ -9,10 +9,10 @@ use std::thread::JoinHandle;
 use tempfile::TempDir;
 
 use ferraid_control::control::ipc::EventsReply;
-use ferraid_core::array::{ArrayStats, DiskHealth};
-use ferraid_core::disk::DiskMetrics;
+pub(crate) use ferraid_control::test_support::{sample_member_status, short_tempdir};
+use ferraid_core::array::ArrayStats;
 use ferraid_core::disk_ref::DiskRef;
-use ferraid_core::meta::{ConfigPlacement, Guid, MemberRole, MemberState};
+use ferraid_core::meta::{ConfigPlacement, Guid, MemberRole};
 use ferraid_datapath::disk::gpt::{generate_gpt_uuid, plan_member_gpt, write_gpt_layout};
 use ferraid_datapath::disk::pool_lock::{
     RuntimeMeta, admin_sock_path, meta_json_path, mon_sock_path, write_runtime_meta,
@@ -21,20 +21,11 @@ use ferraid_proto::rpc::{
     PROTOCOL_VERSION, RpcErrorCode, RpcRequest, RpcResponse, StatusInfo, VdevMount, VdevStatus,
     WireRequest, WireResponse,
 };
-use ferraid_proto::status::{ArrayState, ArrayStatus, CompletedJob, MemberStatus, MetadataStatus};
+use ferraid_proto::status::{ArrayState, ArrayStatus, CompletedJob, MetadataStatus};
 use ferraid_proto::telemetry::{DevIoClassHist, DiskOsSnapshot, IoClass, LatencyHist};
 
 pub(crate) fn tempdir() -> TempDir {
     tempfile::tempdir().unwrap()
-}
-
-/// Short directory under `/tmp` so `<run_dir>/pools/<32-hex-guid>/admin.sock`
-/// stays strictly under Linux's 108-byte `SUN_LEN` limit.
-pub(crate) fn short_tempdir() -> TempDir {
-    tempfile::Builder::new()
-        .prefix("fr-")
-        .tempdir_in("/tmp")
-        .unwrap()
 }
 
 pub(crate) fn make_disk(path: &Path, len: u64) {
@@ -82,32 +73,6 @@ pub(crate) fn write_test_runtime_meta(
     (admin_sock, mon_sock)
 }
 
-pub(crate) fn sample_member_status(
-    _label: &str,
-    guid_byte: u8,
-    role: MemberRole,
-    idx: u32,
-    dev_path: &str,
-    size_bytes: u64,
-) -> MemberStatus {
-    let dref = match role {
-        MemberRole::Data => DiskRef::Data(idx),
-        MemberRole::Parity => DiskRef::Parity(idx),
-    };
-    MemberStatus {
-        guid: Guid([guid_byte; 16]),
-        role,
-        state: MemberState::Ok,
-        dref,
-        dev_path: dev_path.into(),
-        health: DiskHealth::Healthy,
-        size_bytes,
-        metrics: DiskMetrics::default(),
-        slot: idx as u8,
-        failure_reason: None,
-    }
-}
-
 pub(crate) fn sample_vdev_status(idx: usize, size_bytes: u64) -> VdevStatus {
     VdevStatus {
         dref: DiskRef::Data(idx as u32),
@@ -142,45 +107,28 @@ pub(crate) fn sample_mounted_vdev(
 }
 
 pub(crate) fn sample_array_status(name: &str, guid: Guid) -> ArrayStatus {
-    ArrayStatus {
-        array_name: name.into(),
-        array_guid: guid,
-        config_seqno: 1,
-        state: ArrayState::Healthy,
-        stats: ArrayStats::default(),
-        dirty_regions: 0,
-        members: vec![
-            sample_member_status("d0", 1, MemberRole::Data, 0, "/dev/sda", 1 << 30),
-            sample_member_status("p0", 2, MemberRole::Parity, 0, "/dev/sdb", 1 << 30),
-        ],
-        ops: Vec::new(),
-        recent_jobs: Vec::new(),
-        granule_size: 4096,
-        region_size: 65536,
-        parity_cover: 1 << 20,
-        metadata: MetadataStatus {
-            config_placement: ConfigPlacement::All,
-            disk_copies: 2,
-            host_config_paths: Vec::new(),
-            intent_dir: None,
-        },
-        read_only: false,
-        intent_degraded_members: Vec::new(),
-        warnings: Vec::new(),
-    }
+    let mut status = ferraid_control::test_support::sample_array_status(name, guid);
+    status.members = vec![
+        sample_member_status(1, MemberRole::Data, 0, "/dev/sda", 1 << 30),
+        sample_member_status(2, MemberRole::Parity, 0, "/dev/sdb", 1 << 30),
+    ];
+    status.parity_cover = 1 << 20;
+    status.metadata = MetadataStatus {
+        config_placement: ConfigPlacement::All,
+        disk_copies: 2,
+        host_config_paths: Vec::new(),
+        intent_dir: None,
+    };
+    status
 }
 
 pub(crate) fn status_info_from_array(status: ArrayStatus) -> StatusInfo {
-    StatusInfo {
-        version: "0.1.0".into(),
-        pid: 4120,
-        boot_id: 1,
-        uptime_ms: 10_000,
-        status,
-        disk_os: Vec::new(),
-        vdevs: Vec::new(),
-        recent_events: Vec::new(),
-    }
+    let mut info = ferraid_control::test_support::sample_status_info();
+    info.version = "0.1.0".into();
+    info.pid = 4120;
+    info.status = status;
+    info.vdevs = Vec::new();
+    info
 }
 
 pub(crate) fn sample_status_info(name: &str, guid: Guid) -> StatusInfo {
@@ -232,6 +180,7 @@ pub(crate) fn sample_status_with_metrics(
     info.status.config_seqno = 3;
     info.status.state = state;
     info.status.dirty_regions = dirty_regions;
+    use ferraid_core::disk::DiskMetrics;
     info.status.stats = ArrayStats {
         guest_reads: guest_read_bytes / 4096,
         guest_writes: guest_write_bytes / 4096,

@@ -81,8 +81,17 @@ impl PollerGroup {
     fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.action_tx.take();
+        const SHUTDOWN_DEADLINE: Duration = Duration::from_millis(500);
+        const POLL_SLICE: Duration = Duration::from_millis(5);
+        let deadline = Instant::now() + SHUTDOWN_DEADLINE;
         for handle in self.handles.drain(..) {
-            let _ = handle.join();
+            while !handle.is_finished() && Instant::now() < deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(POLL_SLICE.min(remaining));
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
         }
     }
 }
@@ -233,19 +242,6 @@ fn spawn_poller_thread(
         .ok()
 }
 
-fn rpc_response_label(resp: &RpcResponse) -> &'static str {
-    match resp {
-        RpcResponse::Pong => "pong",
-        RpcResponse::Status(_) => "status",
-        RpcResponse::Events { .. } => "events",
-        RpcResponse::Plan(_) => "plan",
-        RpcResponse::Accepted { .. } => "accepted",
-        RpcResponse::Ok => "ok",
-        RpcResponse::Conflict(_) => "conflict",
-        RpcResponse::Error { .. } => "error",
-    }
-}
-
 fn perform_tui_action(action: TuiAction) -> ActionOutcome {
     let label = action.label();
     let (pool_idx, sock, req) = match action {
@@ -291,7 +287,7 @@ fn perform_tui_action(action: TuiAction) -> ActionOutcome {
             read_only: false,
             notice: Some(FooterNotice::error(format!(
                 "{label}: unexpected reply ({})",
-                rpc_response_label(&other)
+                ipc::response_kind(&other)
             ))),
         },
         Err(e) if e.is_permission_denied() => ActionOutcome {

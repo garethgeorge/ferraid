@@ -6,6 +6,38 @@ use fearless_simd::{Level, Simd, dispatch, prelude::*, u8x16};
 
 use crate::gf256::{MUL_HI, MUL_LO};
 
+/// Generate a monomorphized [`DispatchRunner`] struct for a single
+/// [`Dispatch::run`] call, hoisting runtime CPU feature detection out of inner
+/// loops with zero `dyn Trait` and zero `unsafe`.
+macro_rules! dispatch_run {
+    (
+        $dispatch:expr,
+        $(<$($lt:lifetime),+>,)?
+        { $($field:ident : $ty:ty $(= $val:expr)?),+ $(,)? }
+        $(-> $ret:ty)?,
+        |$ops:ident| $body:block
+    ) => {{
+        struct Runner$(<$($lt),+>)? {
+            $($field: $ty,)+
+        }
+        impl$(<$($lt),+>)? $crate::simd::DispatchRunner for Runner$(<$($lt),+>)? {
+            type Output = dispatch_run!(@ret $($ret)?);
+            #[inline(always)]
+            fn run<O: $crate::simd::KernelOps>(self, $ops: O) -> Self::Output {
+                let Runner { $($field,)+ } = self;
+                $body
+            }
+        }
+        $dispatch.run(Runner { $($field: dispatch_run!(@val $field $($val)?),)+ })
+    }};
+    (@ret) => { () };
+    (@ret $ret:ty) => { $ret };
+    (@val $field:ident) => { $field };
+    (@val $field:ident $val:expr) => { $val };
+}
+
+pub(crate) use dispatch_run;
+
 /// Runtime SIMD backend selector wrapping `fearless_simd::Level`.
 #[derive(Clone, Copy)]
 pub(crate) struct Dispatch(Level);
@@ -26,71 +58,33 @@ impl Dispatch {
     #[cfg(test)]
     #[inline]
     pub(crate) fn xor_into(self, dst: &mut [u8], src: &[u8]) {
-        struct Runner<'a> {
-            dst: &'a mut [u8],
-            src: &'a [u8],
-        }
-        impl DispatchRunner for Runner<'_> {
-            type Output = ();
-            #[inline(always)]
-            fn run<O: KernelOps>(self, ops: O) {
-                ops.xor_into(self.dst, self.src);
-            }
-        }
-        self.run(Runner { dst, src });
+        dispatch_run!(self, <'a>, { dst: &'a mut [u8], src: &'a [u8] }, |ops| {
+            ops.xor_into(dst, src);
+        });
     }
 
     #[cfg(test)]
     #[inline]
     pub(crate) fn gf_mul_into(self, coeff: u8, dst: &mut [u8], src: &[u8]) {
-        struct Runner<'a> {
-            coeff: u8,
-            dst: &'a mut [u8],
-            src: &'a [u8],
-        }
-        impl DispatchRunner for Runner<'_> {
-            type Output = ();
-            #[inline(always)]
-            fn run<O: KernelOps>(self, ops: O) {
-                ops.gf_mul_into(self.coeff, self.dst, self.src);
-            }
-        }
-        self.run(Runner { coeff, dst, src });
+        dispatch_run!(self, <'a>, { coeff: u8, dst: &'a mut [u8], src: &'a [u8] }, |ops| {
+            ops.gf_mul_into(coeff, dst, src);
+        });
     }
 
     #[cfg(test)]
     #[inline]
     pub(crate) fn gf_mul_xor_into(self, coeff: u8, dst: &mut [u8], src: &[u8]) {
-        struct Runner<'a> {
-            coeff: u8,
-            dst: &'a mut [u8],
-            src: &'a [u8],
-        }
-        impl DispatchRunner for Runner<'_> {
-            type Output = ();
-            #[inline(always)]
-            fn run<O: KernelOps>(self, ops: O) {
-                ops.gf_mul_xor_into(self.coeff, self.dst, self.src);
-            }
-        }
-        self.run(Runner { coeff, dst, src });
+        dispatch_run!(self, <'a>, { coeff: u8, dst: &'a mut [u8], src: &'a [u8] }, |ops| {
+            ops.gf_mul_xor_into(coeff, dst, src);
+        });
     }
 
     #[cfg(test)]
     #[inline]
     pub(crate) fn xor_or_reduce(self, a: &[u8], b: &[u8]) -> u8 {
-        struct Runner<'a> {
-            a: &'a [u8],
-            b: &'a [u8],
-        }
-        impl DispatchRunner for Runner<'_> {
-            type Output = u8;
-            #[inline(always)]
-            fn run<O: KernelOps>(self, ops: O) -> u8 {
-                ops.xor_or_reduce(self.a, self.b)
-            }
-        }
-        self.run(Runner { a, b })
+        dispatch_run!(self, <'a>, { a: &'a [u8], b: &'a [u8] } -> u8, |ops| {
+            ops.xor_or_reduce(a, b)
+        })
     }
 }
 
@@ -228,18 +222,9 @@ fn xor_or_reduce_kernel<S: Simd>(simd: S, a: &[u8], b: &[u8]) -> u8 {
 ///
 /// Panics if `dst` and `src` differ in length.
 pub fn xor_into(dst: &mut [u8], src: &[u8]) {
-    struct Runner<'a> {
-        dst: &'a mut [u8],
-        src: &'a [u8],
-    }
-    impl DispatchRunner for Runner<'_> {
-        type Output = ();
-        #[inline(always)]
-        fn run<O: KernelOps>(self, ops: O) {
-            ops.xor_into(self.dst, self.src);
-        }
-    }
-    Dispatch::new().run(Runner { dst, src });
+    dispatch_run!(Dispatch::new(), <'a>, { dst: &'a mut [u8], src: &'a [u8] }, |ops| {
+        ops.xor_into(dst, src);
+    });
 }
 
 #[cfg(test)]

@@ -378,6 +378,7 @@ impl Drop for HostFileStaging {
 
 /// Format or adopt a new pool according to `opts`, enforcing pre-flight safety
 /// guards BEFORE any write.
+#[cfg(any(test, feature = "test-utils"))]
 pub fn format_pool_with_options(
     name: &str,
     data: &[PathBuf],

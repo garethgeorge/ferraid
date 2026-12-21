@@ -28,9 +28,9 @@ use crate::sampler::TelemetrySampler;
 use ferraid_control::control::errors::ExitClass;
 use ferraid_control::control::ipc::{self, IpcClient};
 use ferraid_control::control::pool_service::{
-    CliExitError, DownOutcome, EXIT_ATTENTION, EXIT_OK, KnownPool, MountedVdevsRefusal,
-    discover_all_pools, discover_local_pools, down_pool, is_root, match_pool_in_list,
-    resolve_live_pool, resolve_live_pool_from,
+    CliExitError, DownOutcome, KnownPool, MountedVdevsRefusal, discover_all_pools,
+    discover_local_pools, down_pool, is_root, match_pool_in_list, resolve_live_pool,
+    resolve_live_pool_from,
 };
 use ferraid_datapath::disk::pool_lock::resolve_run_dir;
 use ferraid_datapath::disk::select::PoolLocality;
@@ -192,14 +192,21 @@ enum OfflineHealth {
     Clean,
 }
 
+const fn exit_class_for_status(outcome: render::StatusOutcome) -> ExitClass {
+    match outcome {
+        render::StatusOutcome::Healthy => ExitClass::Ok,
+        render::StatusOutcome::NeedsAttention => ExitClass::Attention,
+    }
+}
+
 impl OfflineHealth {
-    const fn exit_code(self) -> u8 {
+    const fn exit_class(self) -> ExitClass {
         match self {
-            Self::Foreign | Self::Clean => EXIT_OK,
+            Self::Foreign | Self::Clean => ExitClass::Ok,
             Self::Unreadable
             | Self::Degraded { .. }
             | Self::RebuildPending
-            | Self::ExternalWarn => EXIT_ATTENTION,
+            | Self::ExternalWarn => ExitClass::Attention,
         }
     }
 
@@ -311,7 +318,7 @@ fn build_pool_summary(kp: &KnownPool) -> PoolSummary {
         let info = *info;
         let st = &info.status;
         let outcome = render::status_outcome(st);
-        let code = outcome.code();
+        let exit_class = exit_class_for_status(outcome);
         let data_cnt = st
             .members
             .iter()
@@ -359,7 +366,7 @@ fn build_pool_summary(kp: &KnownPool) -> PoolSummary {
             config_placement,
             disks,
             note,
-            exit_code: code,
+            exit_code: exit_class,
             live: Some(info),
         };
     }
@@ -397,12 +404,12 @@ fn build_pool_summary(kp: &KnownPool) -> PoolSummary {
                 PoolHealthBadge::Fail,
                 "unreachable".into(),
                 note,
-                EXIT_ATTENTION,
+                ExitClass::Attention,
             )
         }
         PoolRuntimeState::Stopped(offline) => {
             let (s, l, b, h, n) = offline.into_summary_fields(&kp.pool_name);
-            (s, l, b, h, n, offline.exit_code())
+            (s, l, b, h, n, offline.exit_class())
         }
         PoolRuntimeState::Online(_) => unreachable!("handled above"),
     };
@@ -444,14 +451,14 @@ fn ensure_scan_disks_root(scan_disks: bool) -> Result<()> {
 
 fn render_pool_list(pools: &[KnownPool], style: RenderStyle) -> Result<CommandOutcome> {
     let summaries: Vec<PoolSummary> = pools.iter().map(build_pool_summary).collect();
-    let worst_code = summaries
+    let worst_class = summaries
         .iter()
         .map(|s| s.exit_code)
-        .max()
-        .unwrap_or(EXIT_OK);
+        .max_by_key(|c| c.code())
+        .unwrap_or(ExitClass::Ok);
 
     let human = render::format_pools_table(&summaries, style);
-    CommandOutcome::with_class(ExitClass::from_code(worst_code), Some(human), &summaries)
+    CommandOutcome::with_class(worst_class, Some(human), &summaries)
 }
 
 /// Multi-pool table listing (`ferraid status --all` / `ferraid pool list`).
@@ -477,7 +484,7 @@ fn run_watch_plain_with_io<W: Write>(
     interval_ms: u64,
     json: bool,
     out: &mut W,
-) -> Result<u8> {
+) -> Result<ExitClass> {
     run_watch_plain_with_polls(admin_sock, mon_sock, interval_ms, json, None, out)
 }
 
@@ -488,7 +495,7 @@ fn run_watch_plain_with_polls<W: Write>(
     json: bool,
     max_polls: Option<usize>,
     out: &mut W,
-) -> Result<u8> {
+) -> Result<ExitClass> {
     let client = IpcClient::connect_read_only(admin_sock, mon_sock)?;
     let interval = Duration::from_millis(interval_ms.clamp(1_000, 60_000));
     let mut sampler = TelemetrySampler::default();
@@ -546,7 +553,7 @@ fn run_watch_plain_with_polls<W: Write>(
             next_tick = Instant::now();
         }
     }
-    Ok(EXIT_OK)
+    Ok(ExitClass::Ok)
 }
 
 /// Launch interactive TUI (when `tui` feature enabled and TTY + `!plain`) or
@@ -560,7 +567,7 @@ pub fn cmd_top(
     json: bool,
     run_dir: Option<&Path>,
     host_config_dirs: &[PathBuf],
-) -> Result<u8> {
+) -> Result<ExitClass> {
     let mut out = std::io::stdout();
     cmd_top_with_io(
         pool,
@@ -584,7 +591,7 @@ fn cmd_top_with_io<W: Write>(
     run_dir: Option<&Path>,
     host_config_dirs: &[PathBuf],
     out: &mut W,
-) -> Result<u8> {
+) -> Result<ExitClass> {
     let run_dir = resolve_run_dir(run_dir);
     let pools = discover_local_pools(&run_dir, host_config_dirs);
     let target = resolve_live_pool_from(&pools, pool, true)?;
@@ -598,7 +605,7 @@ fn cmd_top_with_io<W: Write>(
             .position(|p| p.pool_guid == target.pool_guid)
             .unwrap_or(0);
         crate::tui::run_tui(&all_live, initial_idx, interval_ms, style.color)?;
-        return Ok(EXIT_OK);
+        return Ok(ExitClass::Ok);
     }
     #[cfg(not(feature = "tui"))]
     let _ = (plain, color);
@@ -645,16 +652,12 @@ pub fn cmd_status(
     if target.is_live {
         let (info, chosen_sock) = fetch_status(&target.admin_sock, &target.mon_sock)?;
         let (human, outcome) = render::format_status_styled(&info, &chosen_sock, style);
-        return CommandOutcome::with_class(
-            ExitClass::from_code(outcome.code()),
-            Some(human),
-            &info,
-        );
+        return CommandOutcome::with_class(exit_class_for_status(outcome), Some(human), &info);
     }
 
     // Stopped local (or scanned foreign) pool view.
     let summary = build_pool_summary(&target);
-    let exit_class = ExitClass::from_code(summary.exit_code);
+    let exit_class = summary.exit_code;
     let human = if let Some(ref meta) = target.meta {
         render::format_offline_pool(&render::OfflinePoolView {
             array_guid: target.pool_guid,
@@ -691,7 +694,7 @@ pub fn cmd_events(
     if follow {
         let mut out = std::io::stdout();
         let mut err = std::io::stderr();
-        let code = cmd_events_follow_with_polls(
+        let class = cmd_events_follow_with_polls(
             &target.admin_sock,
             &target.mon_sock,
             since,
@@ -701,7 +704,7 @@ pub fn cmd_events(
             &mut out,
             &mut err,
         )?;
-        return Ok(CommandOutcome::AlreadyEmitted(ExitClass::from_code(code)));
+        return Ok(CommandOutcome::AlreadyEmitted(class));
     }
 
     let reply =
@@ -733,7 +736,7 @@ fn cmd_events_follow_with_polls<W1: Write, W2: Write>(
     max_polls: Option<usize>,
     out: &mut W1,
     err: &mut W2,
-) -> Result<u8> {
+) -> Result<ExitClass> {
     let client = IpcClient::connect_read_only(admin_sock, mon_sock)?;
     let mut cursor = EventCursor::new(since);
     let mut polls: usize = 0;
@@ -774,7 +777,7 @@ fn cmd_events_follow_with_polls<W1: Write, W2: Write>(
         }
         out.flush()?;
     }
-    Ok(EXIT_OK)
+    Ok(ExitClass::Ok)
 }
 
 // ---- `ferraid scrub` & `cancel|pause|resume` -------------------------------
@@ -1255,7 +1258,6 @@ pub fn cmd_down(
             format!("pool '{pool_name}' stopped"),
             &serde_json::json!({ "pool": pool_name }),
         ),
-        DownOutcome::Failed { message, .. } => Err(CliExitError::error(message).into()),
         DownOutcome::MountedVdevs(MountedVdevsRefusal { pool_name, vdevs }) => {
             let message = if json {
                 format!("pool '{pool_name}' has mounted volumes")
@@ -1268,12 +1270,6 @@ pub fn cmd_down(
                 CliExitError::conflict(message, Some(ConflictReason::MountedVdevs { vdevs }))
                     .into(),
             )
-        }
-        DownOutcome::Conflict(other) => {
-            Err(CliExitError::conflict(format!("stop conflict: {other}"), Some(other)).into())
-        }
-        DownOutcome::RpcError { code, message } => {
-            Err(ipc::RpcClientError::Rpc { code, message }.into())
         }
     }
 }
@@ -1527,7 +1523,7 @@ mod tests {
             )
             .unwrap()
             .exit_code(),
-            EXIT_OK
+            ExitClass::Ok.code()
         );
         assert_eq!(
             cmd_disk_replace(
@@ -1542,7 +1538,7 @@ mod tests {
             )
             .unwrap()
             .exit_code(),
-            EXIT_OK
+            ExitClass::Ok.code()
         );
         assert_eq!(
             cmd_disk_reattach(
@@ -1555,7 +1551,7 @@ mod tests {
             )
             .unwrap()
             .exit_code(),
-            EXIT_OK
+            ExitClass::Ok.code()
         );
 
         assert_eq!(
@@ -1570,7 +1566,7 @@ mod tests {
             )
             .unwrap()
             .exit_code(),
-            EXIT_OK
+            ExitClass::Ok.code()
         );
         assert_eq!(
             cmd_scrub(
@@ -1584,7 +1580,7 @@ mod tests {
             )
             .unwrap()
             .exit_code(),
-            EXIT_OK
+            ExitClass::Ok.code()
         );
         assert_eq!(
             cmd_job_control(
@@ -1597,7 +1593,7 @@ mod tests {
             )
             .unwrap()
             .exit_code(),
-            EXIT_OK
+            ExitClass::Ok.code()
         );
 
         server.shutdown().unwrap();
@@ -1660,7 +1656,7 @@ mod tests {
             std::slice::from_ref(&var_dir),
         )
         .unwrap();
-        assert_eq!(outcome.exit_code(), EXIT_ATTENTION);
+        assert_eq!(outcome.exit_code(), ExitClass::Attention.code());
 
         server.shutdown().unwrap();
     }
@@ -1732,13 +1728,13 @@ mod tests {
                 rebuild_pending,
             };
 
-        // 1. Unreadable metadata -> EXIT_ATTENTION, Fail, "unreadable".
+        // 1. Unreadable metadata -> ExitClass::Attention, Fail, "unreadable".
         let summary = build_pool_summary(&make_kp(None, None, false));
-        assert_eq!(summary.exit_code, EXIT_ATTENTION);
+        assert_eq!(summary.exit_code, ExitClass::Attention);
         assert_eq!(summary.health_kind, PoolHealthBadge::Fail);
         assert_eq!(summary.health, "unreadable");
 
-        // 2. Single failed member (failed <= parity) -> EXIT_ATTENTION, Warn, degraded.
+        // 2. Single failed member (failed <= parity) -> ExitClass::Attention, Warn, degraded.
         let summary = build_pool_summary(&make_kp(
             Some(base_meta(
                 ConfigPlacement::All,
@@ -1748,12 +1744,12 @@ mod tests {
             None,
             false,
         ));
-        assert_eq!(summary.exit_code, EXIT_ATTENTION);
+        assert_eq!(summary.exit_code, ExitClass::Attention);
         assert_eq!(summary.health_kind, PoolHealthBadge::Warn);
         assert_eq!(summary.health, "degraded (1 failed)");
         assert_eq!(summary.note, "ferraid up tank --allow-degraded");
 
-        // 3. Two failed members (failed > parity) -> EXIT_ATTENTION, Fail, degraded.
+        // 3. Two failed members (failed > parity) -> ExitClass::Attention, Fail, degraded.
         let summary = build_pool_summary(&make_kp(
             Some(base_meta(
                 ConfigPlacement::All,
@@ -1763,19 +1759,19 @@ mod tests {
             None,
             false,
         ));
-        assert_eq!(summary.exit_code, EXIT_ATTENTION);
+        assert_eq!(summary.exit_code, ExitClass::Attention);
         assert_eq!(summary.health_kind, PoolHealthBadge::Fail);
         assert_eq!(summary.health, "degraded (2 failed)");
         assert_eq!(summary.note, "ferraid up tank --allow-degraded");
 
-        // 4. Pending replacement (failed member + rebuild.state) -> EXIT_ATTENTION, Warn, "rebuild pending".
+        // 4. Pending replacement (failed member + rebuild.state) -> ExitClass::Attention, Warn, "rebuild pending".
         let m_repl = base_meta(ConfigPlacement::All, MemberState::Failed, MemberState::Ok);
         let summary = build_pool_summary(&make_kp(Some(m_repl), None, true));
-        assert_eq!(summary.exit_code, EXIT_ATTENTION);
+        assert_eq!(summary.exit_code, ExitClass::Attention);
         assert_eq!(summary.health_kind, PoolHealthBadge::Warn);
         assert_eq!(summary.health, "rebuild pending");
 
-        // 5. Host placement with config redundancy warning -> EXIT_ATTENTION, Warn, "stopped (warn)".
+        // 5. Host placement with config redundancy warning -> ExitClass::Attention, Warn, "stopped (warn)".
         let summary = build_pool_summary(&make_kp(
             Some(base_meta(
                 ConfigPlacement::Host,
@@ -1785,11 +1781,11 @@ mod tests {
             Some("SingleConfigCopy"),
             false,
         ));
-        assert_eq!(summary.exit_code, EXIT_ATTENTION);
+        assert_eq!(summary.exit_code, ExitClass::Attention);
         assert_eq!(summary.health_kind, PoolHealthBadge::Warn);
         assert_eq!(summary.health, "stopped (warn)");
 
-        // 6. Clean stopped local pool -> EXIT_OK, Ok, "clean".
+        // 6. Clean stopped local pool -> ExitClass::Ok, Ok, "clean".
         let summary = build_pool_summary(&make_kp(
             Some(base_meta(
                 ConfigPlacement::All,
@@ -1799,7 +1795,7 @@ mod tests {
             None,
             false,
         ));
-        assert_eq!(summary.exit_code, EXIT_OK);
+        assert_eq!(summary.exit_code, ExitClass::Ok);
         assert_eq!(summary.health_kind, PoolHealthBadge::Ok);
         assert_eq!(summary.health, "clean");
     }
@@ -1880,7 +1876,7 @@ mod tests {
         let mut out = Vec::new();
         assert_eq!(
             crate::output::emit_outcome(&outcome, false, &mut out).unwrap(),
-            EXIT_OK
+            ExitClass::Ok.code()
         );
         let out_s = String::from_utf8(out).unwrap();
         assert_eq!(out_s.trim(), "(no events; latest seq #5)");
@@ -1908,7 +1904,7 @@ mod tests {
         let mut out = Vec::new();
         assert_eq!(
             crate::output::emit_outcome(&outcome, false, &mut out).unwrap(),
-            EXIT_OK
+            ExitClass::Ok.code()
         );
         let out_s = String::from_utf8(out).unwrap();
         assert!(
@@ -1944,7 +1940,7 @@ mod tests {
         let mut out = Vec::new();
         assert_eq!(
             crate::output::emit_outcome(&outcome, true, &mut out).unwrap(),
-            EXIT_OK
+            ExitClass::Ok.code()
         );
         let env: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(env["status"], "ok");
@@ -2008,7 +2004,7 @@ mod tests {
             &mut err,
         )
         .unwrap();
-        assert_eq!(code, EXIT_OK);
+        assert_eq!(code, ExitClass::Ok);
         let out_s = String::from_utf8(out).unwrap();
         let err_s = String::from_utf8(err).unwrap();
         assert!(
@@ -2073,7 +2069,7 @@ mod tests {
             &mut err,
         )
         .unwrap();
-        assert_eq!(code, EXIT_OK);
+        assert_eq!(code, ExitClass::Ok);
         assert!(err.is_empty());
         let out_s = String::from_utf8(out).unwrap();
         let lines: Vec<ArrayEvent> = out_s
@@ -2106,7 +2102,7 @@ mod tests {
             )
             .unwrap()
             .exit_code(),
-            EXIT_OK
+            ExitClass::Ok.code()
         );
     }
 
@@ -2158,7 +2154,7 @@ mod tests {
             &mut out,
         )
         .unwrap();
-        assert_eq!(code, EXIT_OK);
+        assert_eq!(code, ExitClass::Ok);
         let out_s = String::from_utf8(out).unwrap();
         let lines: Vec<&str> = out_s.lines().collect();
         assert_eq!(lines.len(), 2, "got:\n{out_s}");
@@ -2194,7 +2190,7 @@ mod tests {
             &mut out,
         )
         .unwrap();
-        assert_eq!(code, EXIT_OK);
+        assert_eq!(code, ExitClass::Ok);
         let out_s = String::from_utf8(out).unwrap();
         let samples: Vec<WatchSample> = out_s
             .lines()
@@ -2242,7 +2238,7 @@ mod tests {
                 &mut out,
             )
             .unwrap(),
-            EXIT_OK
+            ExitClass::Ok
         );
         let top_human = String::from_utf8(out).unwrap();
         assert_eq!(top_human.lines().count(), 2);
@@ -2268,7 +2264,7 @@ mod tests {
                 &mut out,
             )
             .unwrap(),
-            EXIT_OK
+            ExitClass::Ok
         );
         let top_json = String::from_utf8(out).unwrap();
         assert_eq!(top_json.lines().count(), 2);
@@ -2283,7 +2279,7 @@ mod tests {
                 &mut std::io::stdout()
             )
             .unwrap(),
-            EXIT_OK
+            ExitClass::Ok
         );
 
         mock.script_statuses([s1], true);
@@ -2298,7 +2294,7 @@ mod tests {
                 &[host_dir.path().to_path_buf()],
             )
             .unwrap(),
-            EXIT_OK
+            ExitClass::Ok
         );
     }
 
@@ -2442,12 +2438,12 @@ mod tests {
              run: &dyn Fn() -> Result<CommandOutcome>| {
                 *recent_slot.lock().unwrap() = Some(job);
                 let outcome = run().unwrap();
-                assert_eq!(outcome.exit_code(), EXIT_ATTENTION);
+                assert_eq!(outcome.exit_code(), ExitClass::Attention.code());
 
                 let mut human = Vec::new();
                 assert_eq!(
                     crate::output::emit_outcome(&outcome, false, &mut human).unwrap(),
-                    EXIT_ATTENTION
+                    ExitClass::Attention.code()
                 );
                 let human_s = String::from_utf8(human).unwrap();
                 assert!(
@@ -2458,11 +2454,11 @@ mod tests {
                 let mut json = Vec::new();
                 assert_eq!(
                     crate::output::emit_outcome(&outcome, true, &mut json).unwrap(),
-                    EXIT_ATTENTION
+                    ExitClass::Attention.code()
                 );
                 let env: serde_json::Value = serde_json::from_slice(&json).unwrap();
                 assert_eq!(env["status"], "attention");
-                assert_eq!(env["exit_code"], EXIT_ATTENTION);
+                assert_eq!(env["exit_code"], ExitClass::Attention.code());
                 assert_eq!(env["data"]["terminal"]["state"], "cancelled");
             };
 
@@ -2637,7 +2633,7 @@ mod tests {
         assert_ne!(summary.status, "stopped");
         assert_eq!(summary.health, "unreachable");
         assert_eq!(summary.health_kind, PoolHealthBadge::Fail);
-        assert_eq!(summary.exit_code, EXIT_ATTENTION);
+        assert_eq!(summary.exit_code, ExitClass::Attention);
         assert!(summary.note.contains("4242"), "note: {}", summary.note);
         assert!(summary.live.is_none());
         server.shutdown().unwrap();
@@ -2647,6 +2643,6 @@ mod tests {
         let summary_eof = build_pool_summary(&kp);
         assert_eq!(summary_eof.status, "unreachable");
         assert_eq!(summary_eof.health_kind, PoolHealthBadge::Fail);
-        assert_eq!(summary_eof.exit_code, EXIT_ATTENTION);
+        assert_eq!(summary_eof.exit_code, ExitClass::Attention);
     }
 }

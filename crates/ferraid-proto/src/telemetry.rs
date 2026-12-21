@@ -540,6 +540,23 @@ pub fn compute_guest_rates(
     }
 }
 
+/// Compute total physical-write / guest-write amplification scaled by 100:
+/// `((dev_write + intent_write) * 100) / guest_write` (saturated to
+/// `u32::MAX`), or `None` when `guest_write == 0`.
+pub const fn write_amp_x100(guest_write: u64, dev_write: u64, intent_write: u64) -> Option<u32> {
+    if guest_write == 0 {
+        None
+    } else {
+        let phys_write = (dev_write as u128).saturating_add(intent_write as u128);
+        let amp = phys_write.saturating_mul(100) / (guest_write as u128);
+        if amp > u32::MAX as u128 {
+            Some(u32::MAX)
+        } else {
+            Some(amp as u32)
+        }
+    }
+}
+
 /// Compute aggregate [`ArrayLiveTotals`] over `dt_ms` from two monotonic
 /// [`ArrayStats`] snapshots and optional interval-delta guest/device latency
 /// histograms.
@@ -575,13 +592,7 @@ pub fn compute_array_totals(
         rate_per_sec(curr.intent_writes.saturating_sub(prev.intent_writes), dt_ms);
     let intent_bps = rate_per_sec(curr.intent_bytes.saturating_sub(prev.intent_bytes), dt_ms);
 
-    let write_amp_x100 = if guest_write_bps == 0 {
-        None
-    } else {
-        let phys_write = (dev_write_bps as u128).saturating_add(intent_bps as u128);
-        let amp = phys_write.saturating_mul(100) / (guest_write_bps as u128);
-        Some(u32::try_from(amp).unwrap_or(u32::MAX))
-    };
+    let write_amp_x100 = write_amp_x100(guest_write_bps, dev_write_bps, intent_bps);
 
     ArrayLiveTotals {
         guest_read_iops,
@@ -983,6 +994,11 @@ mod tests {
         };
         let ro_totals = compute_array_totals(&prev_stats, &read_only, 1000, None, None);
         assert_eq!(ro_totals.write_amp_x100, None);
+
+        // Direct write_amp_x100 helper checks (including u32::MAX saturation).
+        assert_eq!(write_amp_x100(0, 4096, 4096), None);
+        assert_eq!(write_amp_x100(100, 300, 16), Some(316));
+        assert_eq!(write_amp_x100(1, u64::MAX, u64::MAX), Some(u32::MAX));
     }
 
     #[test]

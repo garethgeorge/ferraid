@@ -190,14 +190,7 @@ impl FileDev {
     /// `base + len <= self.len_bytes()`. Nested slicing composes cleanly by
     /// adding `base` to `self.base`.
     pub fn slice(&self, base: u64, len: u64) -> DevResult<Self> {
-        let align = self.io_align as u64;
-        if !base.is_multiple_of(align) || !len.is_multiple_of(align) {
-            return Err(DevError::InvalidRange);
-        }
-        let end = base.checked_add(len).ok_or(DevError::InvalidRange)?;
-        if end > self.len {
-            return Err(DevError::InvalidRange);
-        }
+        self.check_range(base, len)?;
         let abs_base = self.base.checked_add(base).ok_or(DevError::InvalidRange)?;
         Ok(Self {
             inner: Rc::clone(&self.inner),
@@ -208,12 +201,12 @@ impl FileDev {
     }
 
     /// Validate `[off, off + len)` against the alignment and bounds contract.
-    fn check(&self, off: u64, len: usize) -> DevResult<()> {
+    fn check_range(&self, off: u64, len: u64) -> DevResult<()> {
         let align = self.io_align as u64;
-        if !off.is_multiple_of(align) || !(len as u64).is_multiple_of(align) {
+        if !off.is_multiple_of(align) || !len.is_multiple_of(align) {
             return Err(DevError::InvalidRange);
         }
-        let end = off.checked_add(len as u64).ok_or(DevError::InvalidRange)?;
+        let end = off.checked_add(len).ok_or(DevError::InvalidRange)?;
         if end > self.len {
             return Err(DevError::InvalidRange);
         }
@@ -231,14 +224,14 @@ impl BlockDev for FileDev {
     }
 
     async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
-        self.check(off, buf.len())?;
+        self.check_range(off, buf.len() as u64)?;
         self.inner
             .read_exact_at(buf.as_mut_slice(), self.base + off)
             .map_err(map_io)
     }
 
     async fn write_at(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
-        self.check(off, buf.len())?;
+        self.check_range(off, buf.len() as u64)?;
         self.inner
             .write_all_at(buf.as_slice(), self.base + off)
             .map_err(map_io)

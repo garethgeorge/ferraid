@@ -18,27 +18,25 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File};
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use ferraid_core::blockdev::{AlignedBuf, BlockDev};
+use ferraid_core::blockdev::BlockDev;
 use ferraid_core::config_store::read_best;
 use ferraid_core::file_dev::FileDev;
 use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
-use ferraid_core::format::sealed::{FORMAT_MAGIC, FORMAT_VERSION, PAGE_SIZE, PageRole, SealedPage};
-use ferraid_core::intent::IntentHeaderPage;
 use ferraid_core::meta::{FsKind, FsSignature, Guid};
 
 use crate::disk::device::{
     AccessKind, BackingOpenError, DeviceKey, ExclusiveBacking, collect_related_block_devs_in,
-    device_key_for, open_exclusive_backing, rdev_major_minor, read_aligned_at,
-    read_sysfs_holders_in, resolve_parent_dev_num_in,
+    device_key_for, open_exclusive_backing, read_aligned_at, read_sysfs_holders_in,
+    resolve_parent_dev_num_in,
 };
 use crate::disk::gpt::{
     FERRAID_INTENT_TYPE_GUID_BYTES, FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID_BYTES,
     probe_gpt,
 };
+use crate::disk::intent_resolve::read_best_intent_header;
 use crate::disk::mountinfo::find_mounts_for_devs;
 #[cfg(test)]
 use crate::disk::mountinfo::parse_mountinfo_for_devs;
@@ -147,15 +145,7 @@ impl fmt::Display for ForeignSignature {
 /// Format 16 big-endian UUID bytes into canonical lowercase hyphenated form
 /// (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`), as used by XFS, ext2/3/4, and btrfs.
 pub fn format_uuid_be(bytes: &[u8; 16]) -> String {
-    let mut out = String::with_capacity(36);
-    for (i, &byte) in bytes.iter().enumerate() {
-        if matches!(i, 4 | 6 | 8 | 10) {
-            out.push('-');
-        }
-        out.push(char::from_digit((byte >> 4) as u32, 16).expect("nibble"));
-        out.push(char::from_digit((byte & 0x0F) as u32, 16).expect("nibble"));
-    }
-    out
+    Guid(*bytes).to_string()
 }
 
 fn read_probe_slice(
@@ -387,29 +377,8 @@ pub(crate) fn probe_sealed_config_or_intent(
             Some(decoded.meta.array_guid.as_guid()),
         ));
     }
-    let slots = if len >= (PAGE_SIZE * 2) as u64 {
-        2
-    } else if len >= PAGE_SIZE as u64 {
-        1
-    } else {
-        0
-    };
-    let mut page_buf = AlignedBuf::new(PAGE_SIZE);
-    for slot in 0..slots {
-        let off = base + (slot * PAGE_SIZE) as u64;
-        if read_aligned_at(file, logical_bs, off, page_buf.as_mut_slice()).is_ok()
-            && let Some(hdr) = SealedPage::open::<IntentHeaderPage>(page_buf.as_slice())
-            && hdr.magic == FORMAT_MAGIC
-            && hdr.format_version.get() == FORMAT_VERSION
-            && hdr.role == PageRole::IntentHeader as u8
-        {
-            return Some((
-                FerraidMetaKind::Intent,
-                Some(Guid::from_bytes(hdr.array_guid)),
-            ));
-        }
-    }
-    None
+    read_best_intent_header(file, logical_bs, base, len)
+        .map(|hdr| (FerraidMetaKind::Intent, Some(hdr.array_guid)))
 }
 
 /// Strictly read-only signature probe across fixed small offsets.
@@ -646,26 +615,6 @@ pub fn check_mounts_and_holders_for_backing<M: AccessKind>(
         return Ok(());
     }
     let (major, minor) = backing.dev_num();
-    check_mounts_and_holders_with_roots(
-        path,
-        major,
-        minor,
-        Path::new("/sys"),
-        Path::new("/proc/self/mountinfo"),
-    )
-}
-
-/// Unconditionally refuse if `path` (or any parent whole disk / child
-/// partition of `path`) is mounted in `/proc/self/mountinfo` or has active
-/// kernel holders under `/sys/dev/block/<maj>:<min>/holders/`.
-///
-/// Never bypassable by `--force`. Safe no-op on regular files.
-pub fn check_mounts_and_holders(path: &Path) -> Result<()> {
-    let meta = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
-    if !meta.file_type().is_block_device() {
-        return Ok(());
-    }
-    let (major, minor) = rdev_major_minor(meta.rdev());
     check_mounts_and_holders_with_roots(
         path,
         major,

@@ -21,7 +21,6 @@
 use std::cell::RefCell;
 
 use crate::blockdev::{AlignedBuf, BlockDev};
-use crate::parity::{DataShard, ParityShard};
 use crate::sync::{AsyncMutex, AsyncMutexGuard};
 
 use super::status::Progress;
@@ -472,22 +471,7 @@ impl<D: BlockDev> ArrayCore<D> {
                     read_p_res?;
                 }
 
-                let codeword_ok = {
-                    let data_shards: Vec<DataShard<'_>> = self
-                        .data
-                        .iter()
-                        .zip(bufs.shards.iter())
-                        .map(|(d, b)| DataShard::new(d.slot(), b.as_slice()))
-                        .collect();
-                    let parity_shards: Vec<ParityShard<'_>> = self
-                        .parity
-                        .iter()
-                        .zip(bufs.stored_parity.iter())
-                        .map(|(p, b)| ParityShard::new(p.kind(), b.as_slice()))
-                        .collect();
-                    let mut code = self.code.borrow_mut();
-                    code.verify(&data_shards, &parity_shards)?
-                };
+                let codeword_ok = self.verify_codeword_sync(&bufs.shards, &bufs.stored_parity)?;
 
                 if codeword_ok {
                     report.note_clean();

@@ -32,7 +32,9 @@ use ferraid_proto::status::ArrayState;
 use ferraid_test::array_rig::{
     RIG_REGION_SIZE, create_sized_file, data_backing_len, parity_backing_len,
 };
-use ferraid_test::harness::{DaemonChild, read_marker_flushed, wait_for_ping, write_marker};
+use ferraid_test::harness::{
+    DaemonChild, DaemonOpts, read_marker_flushed, wait_for_ping, wait_status, write_marker,
+};
 
 const POOL: &str = "clipool";
 /// Usable bytes per data disk (small keeps the two full parity syncs quick).
@@ -228,19 +230,9 @@ fn pool_cli_end_to_end() {
     // 3. up <pool> --foreground --run-dir <run_dir> --device ...
     let devices = [d0.clone(), d1.clone(), p0.clone()];
     {
-        let daemon = DaemonChild::spawn(
-            &binary,
-            POOL,
-            &devices,
-            &run_dir,
-            &host_dir,
-            None,
-            None,
-            2,
-            true,
-            true,
-            Duration::from_secs(120),
-        )
+        let daemon = DaemonChild::spawn(DaemonOpts::new(
+            &binary, POOL, &devices, &run_dir, &host_dir, 2,
+        ))
         .expect("spawn daemon #1");
         assert!(
             daemon.online_line.contains("clean=false"),
@@ -559,15 +551,10 @@ fn pool_cli_end_to_end() {
 
     // 7. up again BY SCAN; verify resync, marker survival, and fail/replace/reattach.
     {
-        let daemon = DaemonChild::spawn_scan(
-            &binary,
-            POOL,
-            dir.path(),
-            &run_dir,
-            &host_dir,
-            3,
-            Duration::from_secs(120),
-        )
+        let daemon = DaemonChild::spawn(DaemonOpts {
+            scan_dir: Some(dir.path()),
+            ..DaemonOpts::new(&binary, POOL, &[], &run_dir, &host_dir, 3)
+        })
         .expect("spawn daemon #2");
         let socket = daemon.socket_path.clone().expect("daemon #2 socket");
         assert!(daemon.online_line.contains("clean=false"));
@@ -575,17 +562,22 @@ fn pool_cli_end_to_end() {
         assert_eq!(daemon.vdev_paths.len(), 3);
         wait_for_ping(&socket, Duration::from_secs(30)).expect("daemon #2 answers ping");
 
-        wait_for_status(&socket, Duration::from_secs(30), |info| {
-            let data_members = info
-                .status
-                .members
-                .iter()
-                .filter(|m| m.role == MemberRole::Data)
-                .count();
-            data_members == 3
-                && info.status.state == ArrayState::Healthy
-                && info.status.op(OpKind::Rebuild).is_none()
-        })
+        wait_status(
+            &socket,
+            "data members healthy",
+            Duration::from_secs(30),
+            |info| {
+                let data_members = info
+                    .status
+                    .members
+                    .iter()
+                    .filter(|m| m.role == MemberRole::Data)
+                    .count();
+                data_members == 3
+                    && info.status.state == ArrayState::Healthy
+                    && info.status.op(OpKind::Rebuild).is_none()
+            },
+        )
         .expect("status settles with 3 data members");
 
         assert_eq!(
@@ -679,9 +671,15 @@ fn pool_cli_end_to_end() {
             ],
         );
         assert!(out.contains("rebuild complete:"), "replace summary:\n{out}");
-        wait_for_status(&socket, Duration::from_secs(60), |info| {
-            info.status.state == ArrayState::Healthy && info.status.op(OpKind::Rebuild).is_none()
-        })
+        wait_status(
+            &socket,
+            "healthy after replace",
+            Duration::from_secs(60),
+            |info| {
+                info.status.state == ArrayState::Healthy
+                    && info.status.op(OpKind::Rebuild).is_none()
+            },
+        )
         .expect("array healthy after replace");
 
         // (d) fail data-1 then disk reattach onto its own recorded device.
@@ -717,9 +715,15 @@ fn pool_cli_end_to_end() {
             out.contains("rebuild complete:"),
             "reattach summary:\n{out}"
         );
-        wait_for_status(&socket, Duration::from_secs(60), |info| {
-            info.status.state == ArrayState::Healthy && info.status.op(OpKind::Rebuild).is_none()
-        })
+        wait_status(
+            &socket,
+            "healthy after reattach",
+            Duration::from_secs(60),
+            |info| {
+                info.status.state == ArrayState::Healthy
+                    && info.status.op(OpKind::Rebuild).is_none()
+            },
+        )
         .expect("array healthy after reattach");
 
         assert_eq!(
@@ -799,19 +803,9 @@ fn status_exit_codes() {
         ],
     );
     let devices = [d0.clone(), d1.clone(), p0.clone()];
-    let daemon = DaemonChild::spawn(
-        &binary,
-        POOL3,
-        &devices,
-        &run_dir,
-        &host_dir,
-        None,
-        None,
-        2,
-        true,
-        true,
-        Duration::from_secs(120),
-    )
+    let daemon = DaemonChild::spawn(DaemonOpts::new(
+        &binary, POOL3, &devices, &run_dir, &host_dir, 2,
+    ))
     .expect("spawn daemon");
     let socket = daemon.socket_path.clone().expect("socket path");
     wait_for_ping(&socket, Duration::from_secs(60)).expect("daemon answers ping");
@@ -1069,19 +1063,9 @@ fn double_start_refused() {
     );
 
     let devices = [d0.clone(), d1.clone(), p0.clone()];
-    let daemon = DaemonChild::spawn(
-        &binary,
-        POOL2,
-        &devices,
-        &run_dir,
-        &host_dir,
-        None,
-        None,
-        2,
-        true,
-        true,
-        Duration::from_secs(120),
-    )
+    let daemon = DaemonChild::spawn(DaemonOpts::new(
+        &binary, POOL2, &devices, &run_dir, &host_dir, 2,
+    ))
     .expect("spawn daemon #1");
     let socket = daemon.socket_path.clone().expect("socket path");
     wait_for_ping(&socket, Duration::from_secs(60)).expect("daemon #1 answers ping");
@@ -1194,19 +1178,9 @@ fn remove_end_to_end() {
     // Write marker on vdev0 then clean stop.
     {
         let devices = [d0.clone(), d1.clone(), p0.clone(), p1.clone()];
-        let daemon = DaemonChild::spawn(
-            &binary,
-            RPOOL,
-            &devices,
-            &run_dir,
-            &host_dir,
-            None,
-            None,
-            2,
-            true,
-            true,
-            Duration::from_secs(120),
-        )
+        let daemon = DaemonChild::spawn(DaemonOpts::new(
+            &binary, RPOOL, &devices, &run_dir, &host_dir, 2,
+        ))
         .expect("spawn daemon");
         let socket = daemon.socket_path.clone().expect("socket");
         wait_for_ping(&socket, Duration::from_secs(30)).expect("daemon answers ping");
@@ -1261,19 +1235,9 @@ fn remove_end_to_end() {
     // Restart on 3 surviving members.
     {
         let devices = [d0.clone(), d1.clone(), p0.clone()];
-        let daemon = DaemonChild::spawn(
-            &binary,
-            RPOOL,
-            &devices,
-            &run_dir,
-            &host_dir,
-            None,
-            None,
-            2,
-            true,
-            true,
-            Duration::from_secs(120),
-        )
+        let daemon = DaemonChild::spawn(DaemonOpts::new(
+            &binary, RPOOL, &devices, &run_dir, &host_dir, 2,
+        ))
         .expect("spawn daemon after parity removal");
         let socket = daemon.socket_path.clone().expect("socket");
         assert!(daemon.online_line.contains("clean=false"));
@@ -1329,19 +1293,9 @@ fn remove_end_to_end() {
     // Fail d1 online, stop, then remove failed d1 offline.
     {
         let devices = [d0.clone(), d1.clone(), p0.clone()];
-        let daemon = DaemonChild::spawn(
-            &binary,
-            RPOOL,
-            &devices,
-            &run_dir,
-            &host_dir,
-            None,
-            None,
-            2,
-            true,
-            true,
-            Duration::from_secs(120),
-        )
+        let daemon = DaemonChild::spawn(DaemonOpts::new(
+            &binary, RPOOL, &devices, &run_dir, &host_dir, 2,
+        ))
         .expect("spawn daemon to fail d1");
         let socket = daemon.socket_path.clone().expect("socket");
         wait_for_ping(&socket, Duration::from_secs(30)).expect("ping");
@@ -1402,19 +1356,9 @@ fn remove_end_to_end() {
     // Final restart on d0 + p0.
     {
         let devices = [d0.clone(), p0.clone()];
-        let daemon = DaemonChild::spawn(
-            &binary,
-            RPOOL,
-            &devices,
-            &run_dir,
-            &host_dir,
-            None,
-            None,
-            1,
-            true,
-            true,
-            Duration::from_secs(120),
-        )
+        let daemon = DaemonChild::spawn(DaemonOpts::new(
+            &binary, RPOOL, &devices, &run_dir, &host_dir, 1,
+        ))
         .expect("spawn daemon after data removal");
         let socket = daemon.socket_path.clone().expect("socket");
         assert!(daemon.online_line.contains("clean=false"));
@@ -1500,19 +1444,9 @@ fn add_alternate_run_dir_flock_guard() {
     );
 
     let devices = [d0.clone(), d1.clone(), p0.clone()];
-    let daemon = DaemonChild::spawn(
-        &binary,
-        SPOOL,
-        &devices,
-        &run_dir1,
-        &host_dir,
-        None,
-        None,
-        2,
-        true,
-        true,
-        Duration::from_secs(120),
-    )
+    let daemon = DaemonChild::spawn(DaemonOpts::new(
+        &binary, SPOOL, &devices, &run_dir1, &host_dir, 2,
+    ))
     .expect("spawn daemon");
     let socket = daemon.socket_path.clone().expect("socket");
     wait_for_ping(&socket, Duration::from_secs(60)).expect("daemon answers ping");
@@ -1778,20 +1712,10 @@ fn gpt_intent_log_dir_and_job_control_json() {
     {
         let devices = [d0.clone(), d1.clone(), p0.clone()];
         let intent_dir_s = intent_dir.to_string_lossy().into_owned();
-        let daemon = DaemonChild::spawn_with_args(
-            &binary,
-            INT_POOL,
-            &devices,
-            &run_dir,
-            &host_dir,
-            &["--intent-log-dir", &intent_dir_s],
-            None,
-            None,
-            2,
-            true,
-            true,
-            Duration::from_secs(120),
-        )
+        let daemon = DaemonChild::spawn(DaemonOpts {
+            extra_args: &["--intent-log-dir", &intent_dir_s],
+            ..DaemonOpts::new(&binary, INT_POOL, &devices, &run_dir, &host_dir, 2)
+        })
         .expect("spawn intpool daemon");
         let sock = daemon.socket_path.clone().expect("intpool socket");
         wait_for_ping(&sock, Duration::from_secs(30)).expect("intpool answers ping");
@@ -1817,9 +1741,15 @@ fn gpt_intent_log_dir_and_job_control_json() {
         }
 
         // Wait for initial parity sync to settle before starting scrub job control checks.
-        wait_for_status(&sock, Duration::from_secs(60), |info| {
-            info.status.state == ArrayState::Healthy && info.status.op(OpKind::Recovery).is_none()
-        })
+        wait_status(
+            &sock,
+            "initial parity sync settled",
+            Duration::from_secs(60),
+            |info| {
+                info.status.state == ArrayState::Healthy
+                    && info.status.op(OpKind::Recovery).is_none()
+            },
+        )
         .expect("intpool settles healthy");
 
         // Start scrub `--no-wait --json`, then exercise `pause`, `resume`, `cancel` `--json`.
@@ -1938,7 +1868,7 @@ fn gpt_intent_log_dir_and_job_control_json() {
         assert_eq!(cancel_val["job"], "scrub");
         assert_eq!(cancel_val["action"], "cancel");
 
-        wait_for_status(&sock, Duration::from_secs(60), |info| {
+        wait_status(&sock, "scrub cancelled", Duration::from_secs(60), |info| {
             info.status.op(OpKind::Scrub).is_none()
         })
         .expect("cancelled scrub exits");
@@ -2068,22 +1998,4 @@ fn ferraid_binary() -> Result<PathBuf> {
         bin.display()
     );
     Ok(bin)
-}
-
-fn wait_for_status(
-    sock: &Path,
-    timeout: Duration,
-    pred: impl Fn(&ferraid_proto::rpc::StatusInfo) -> bool,
-) -> Result<()> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        match ipc::request(sock, &RpcRequest::Status)? {
-            RpcResponse::Status(info) if pred(&info) => return Ok(()),
-            RpcResponse::Status(_) => {}
-            RpcResponse::Error { message, .. } => anyhow::bail!("status error: {message}"),
-            other => anyhow::bail!("unexpected status reply: {other:?}"),
-        }
-        anyhow::ensure!(Instant::now() < deadline, "status predicate never held");
-        std::thread::sleep(Duration::from_millis(100));
-    }
 }

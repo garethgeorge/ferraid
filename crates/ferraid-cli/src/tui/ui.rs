@@ -22,8 +22,8 @@ use ratatui::widgets::{
 };
 
 use crate::render::{
-    RenderStyle, bps_to_mib_str, format_event_kind, human_bytes, human_count, human_duration_ms,
-    opt_us_to_ms, parity_coding_label,
+    RenderStyle, bps_to_mib_str, format_event_kind, format_write_amp, human_bytes, human_count,
+    human_duration_ms, opt_us_to_ms, parity_coding_label,
 };
 
 use super::state::{
@@ -357,7 +357,7 @@ fn render_top_metrics(state: &AppState, pool: &PoolSession, area: Rect, buf: &mu
             .unwrap_or_default();
         let plain = RenderStyle::PLAIN;
         let amp = match t.write_amp_x100 {
-            Some(x) => format!("  amp {:.2}x", x as f64 / 100.0),
+            Some(x) => format!("  amp {}", format_write_amp(x)),
             None => String::new(),
         };
         let (guest_hist, disk_hist) = pool.latency_p99_series(14);

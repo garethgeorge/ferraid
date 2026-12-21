@@ -43,39 +43,24 @@ const PARITY_SUBSETS: &[&[ParityKind]] = &[
     &[ParityKind::P, ParityKind::Q, ParityKind::R],
 ];
 
-/// Aggregate counters produced by [`fuzz_parity_one`].
-#[derive(Debug, Default, Clone, Copy)]
-pub struct ParityFuzzSummary {
-    pub inputs: u64,
-    pub topologies: u64,
-    pub encode_ops: u64,
-    pub verify_ops: u64,
-    pub verify_flip_ops: u64,
-    pub encode_delta_ops: u64,
-    pub apply_delta_ops: u64,
-    pub reconstruct_ops: u64,
-    pub over_tolerance_ops: u64,
-    pub adversarial_ops: u64,
-    pub zero_len_inputs: u64,
-    pub high_slot_topologies: u64,
-    pub max_data_disks: usize,
-}
-
-impl std::ops::AddAssign for ParityFuzzSummary {
-    fn add_assign(&mut self, rhs: Self) {
-        self.inputs += rhs.inputs;
-        self.topologies += rhs.topologies;
-        self.encode_ops += rhs.encode_ops;
-        self.verify_ops += rhs.verify_ops;
-        self.verify_flip_ops += rhs.verify_flip_ops;
-        self.encode_delta_ops += rhs.encode_delta_ops;
-        self.apply_delta_ops += rhs.apply_delta_ops;
-        self.reconstruct_ops += rhs.reconstruct_ops;
-        self.over_tolerance_ops += rhs.over_tolerance_ops;
-        self.adversarial_ops += rhs.adversarial_ops;
-        self.zero_len_inputs += rhs.zero_len_inputs;
-        self.high_slot_topologies += rhs.high_slot_topologies;
-        self.max_data_disks = self.max_data_disks.max(rhs.max_data_disks);
+crate::define_fuzz_summary! {
+    /// Aggregate counters produced by [`fuzz_parity_one`].
+    pub struct ParityFuzzSummary {
+        pub inputs: u64 => "inputs",
+        pub topologies: u64 => "topologies",
+        pub high_slot_topologies: u64 => "high_slot",
+        pub max_data_disks: usize [max] => "max_n",
+        pub zero_len_inputs: u64 => "zero_len",
+        @section "ops" {
+            pub encode_ops: u64 => "encode",
+            pub verify_ops: u64 => "verify",
+            pub verify_flip_ops: u64 => "flip",
+            pub encode_delta_ops: u64 => "encode_delta",
+            pub apply_delta_ops: u64 => "apply_delta",
+            pub reconstruct_ops: u64 => "reconstruct",
+            pub over_tolerance_ops: u64 => "over_tol",
+            pub adversarial_ops: u64 => "adversarial",
+        }
     }
 }
 

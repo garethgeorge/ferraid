@@ -289,7 +289,7 @@ pub fn cmd_pool_import(
         human,
         "pool '{}' imported (guid {}, placement {}, config seqno {}):",
         rep.array_name,
-        guid_short(&rep.array_guid.to_hex(), plan_args.style),
+        guid_short(rep.array_guid.short_hex(), plan_args.style),
         config_placement_str(rep.config_placement),
         rep.seqno
     );
@@ -377,7 +377,7 @@ pub fn cmd_pool_rename(
         "pool '{}' renamed to '{}' (guid {}, config seqno {})",
         rep.old_name,
         rep.new_name,
-        guid_short(&rep.array_guid.to_hex(), plan_args.style),
+        guid_short(rep.array_guid.short_hex(), plan_args.style),
         rep.seqno
     );
     CommandOutcome::ok(
@@ -590,7 +590,7 @@ pub fn cmd_disk_remove(
         "pool '{pool}': removed {} member {} (guid {}, config seqno {})",
         role_str(report.removed.role()),
         report.removed.label(),
-        guid_short(&report.removed.part_uuid.to_hex(), plan_args.style),
+        guid_short(report.removed.part_uuid.short_hex(), plan_args.style),
         report.seqno
     );
     if report.wiped {
@@ -701,7 +701,7 @@ pub fn cmd_disk_wipe(
         human,
         "wiped ferraid metadata for pool '{}' (guid {}) from {} device(s):",
         rep.pool_name,
-        guid_short(&rep.pool_guid.to_hex(), plan_args.style),
+        guid_short(rep.pool_guid.short_hex(), plan_args.style),
         rep.wiped_devices.len()
     );
     for p in &rep.wiped_devices {
@@ -781,14 +781,14 @@ pub fn cmd_disk_rebind(
         "pool '{}' rebound {} member(s) (guid {}, config seqno {}):",
         rep.array_name,
         rep.rebound.len(),
-        guid_short(&rep.array_guid.to_hex(), plan_args.style),
+        guid_short(rep.array_guid.short_hex(), plan_args.style),
         rep.seqno
     );
     for (name, mguid, path) in &rep.rebound {
         let _ = writeln!(
             human,
             "  {name} (guid {}) -> {}",
-            guid_short(&mguid.to_hex(), plan_args.style),
+            guid_short(mguid.short_hex(), plan_args.style),
             path.display()
         );
     }
@@ -930,7 +930,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             ferraid_control::control::pool_service::classify_error_exit(&err),
-            ferraid_control::control::pool_service::EXIT_CONFLICT
+            ferraid_control::control::errors::ExitClass::Conflict.code()
         );
         assert!(format!("{err:#}").contains("already locked"));
 

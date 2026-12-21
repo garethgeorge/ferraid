@@ -68,6 +68,21 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const CACHED_STREAM_TTL: Duration = Duration::from_secs(2);
 
 /// Concise, stable variant name for user/protocol diagnostics (avoiding `{:?}`
+/// `Debug` dumps of full `RpcRequest` payloads).
+pub const fn request_kind(req: &RpcRequest) -> &'static str {
+    match req {
+        RpcRequest::Ping => "ping",
+        RpcRequest::Status => "status",
+        RpcRequest::Events { .. } => "events",
+        RpcRequest::Scrub { .. } => "scrub",
+        RpcRequest::JobControl { .. } => "job_control",
+        RpcRequest::Stop { .. } => "stop",
+        RpcRequest::PreviewPlan { .. } => "preview_plan",
+        RpcRequest::Execute { .. } => "execute",
+    }
+}
+
+/// Concise, stable variant name for user/protocol diagnostics (avoiding `{:?}`
 /// `Debug` dumps of full `RpcResponse` payloads).
 pub const fn response_kind(resp: &RpcResponse) -> &'static str {
     match resp {
@@ -802,8 +817,8 @@ async fn handle_connection(
     let req = wire_req.req;
     if !role.allows(&req) {
         log::warn!(
-            "ipc permission denied: role={role:?} attempted non-observer op {:?}",
-            req
+            "ipc permission denied: role={role:?} attempted non-observer op {}",
+            request_kind(&req)
         );
         reply_err(
             &mut stream,
@@ -820,7 +835,7 @@ async fn handle_connection(
     let action = if req.is_read_only() {
         handler.handle(role, req)
     } else {
-        log::info!("ipc admin request: op={req:?}");
+        log::info!("ipc admin request: op={}", request_kind(&req));
         let h_dispatch = Arc::clone(&handler);
         smol::unblock(move || h_dispatch.handle(role, req)).await
     };

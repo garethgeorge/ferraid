@@ -364,7 +364,7 @@ pub fn find_host_pool<'a>(
             }
             let cands: Vec<String> = many
                 .iter()
-                .map(|(g, name)| format!("{name} ({})", &g.to_hex()[..12]))
+                .map(|(g, name)| format!("{name} ({})", g.short_hex()))
                 .collect();
             Err(crate::disk::select::PoolSelectError::Ambiguous(format!(
                 "ambiguous pool GUID prefix '{query}' matches {} pools: {}",

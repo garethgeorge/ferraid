@@ -629,16 +629,6 @@ impl CompletedJob {
 /// run and the single coalesced latest `IdleClear`).
 pub(crate) const RECENT_NON_IDLE_CAP: usize = 8;
 
-const fn op_kind_slot(kind: OpKind) -> usize {
-    match kind {
-        OpKind::Recovery => 0,
-        OpKind::Rebuild => 1,
-        OpKind::Scrub => 2,
-        OpKind::Verify => 3,
-        OpKind::IdleClear => 4,
-    }
-}
-
 /// Pure, deterministic bounded newest-first history of completed background jobs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct JobHistory {
@@ -659,13 +649,13 @@ impl JobHistory {
         }
         self.jobs.insert(0, job);
         let mut non_idle_kept = 0usize;
-        let mut seen_kind = [false; 5];
+        let mut seen_kind = [false; OpKind::COUNT];
         self.jobs.retain(|j| {
             let kind = j.kind();
             if kind == OpKind::IdleClear {
                 return true;
             }
-            let slot = op_kind_slot(kind);
+            let slot = kind.index();
             let is_newest_of_kind = !seen_kind[slot];
             seen_kind[slot] = true;
             if non_idle_kept < RECENT_NON_IDLE_CAP {

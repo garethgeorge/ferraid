@@ -9,6 +9,7 @@ use std::io::IsTerminal;
 use std::path::Path;
 use std::time::Instant;
 
+use ferraid_control::control::errors::ExitClass;
 use ferraid_core::array::{DiskHealth, OpKind, OpUnit, Progress, ScrubReport};
 use ferraid_core::meta::{ArrayMeta, ConfigPlacement, Guid, MemberRole, MemberState};
 use ferraid_proto::rpc::{
@@ -18,7 +19,7 @@ pub use ferraid_proto::status::StatusOutcome;
 use ferraid_proto::status::{
     ArrayState, ArrayStatus, CompletedJob, JobOutcome, JobTerminalState, OpProgress,
 };
-use ferraid_proto::telemetry::{ArrayLiveTotals, LatencyHist, RateWindow};
+use ferraid_proto::telemetry::{ArrayLiveTotals, LatencyHist, RateWindow, write_amp_x100};
 
 use ferraid_datapath::disk::select::PoolLocality;
 use serde::Serialize;
@@ -192,20 +193,9 @@ pub fn pool_locality_str(locality: PoolLocality) -> &'static str {
     }
 }
 
-pub fn short_guid_ellipsis(guid: Guid) -> String {
-    let hex = guid.to_hex();
-    if hex.len() >= 8 {
-        format!("{}...{}", &hex[..4], &hex[hex.len() - 4..])
-    } else {
-        hex
-    }
-}
-
-fn guid_prefix_ascii(hex: &str) -> String {
-    match hex.get(..12) {
-        Some(p) => format!("{p}..."),
-        None => hex.to_string(),
-    }
+/// Format a `write_amp_x100` fixed-point ratio as `"{:.2}x"`.
+pub(crate) fn format_write_amp(x100: u32) -> String {
+    format!("{:.2}x", x100 as f64 / 100.0)
 }
 
 // ---- Humanized units -------------------------------------------------------
@@ -751,11 +741,7 @@ fn format_pool_box(out: &mut String, info: &StatusInfo, socket: &Path, style: Re
         let _ = writeln!(out, "╰{bottom}╯");
     } else {
         let _ = writeln!(out, "{title_left}  |  {title_right}");
-        let _ = writeln!(
-            out,
-            "  guid: {}  {line1}",
-            guid_prefix_ascii(&st.array_guid.to_hex())
-        );
+        let _ = writeln!(out, "  guid: {}...  {line1}", st.array_guid.short_hex());
         let _ = writeln!(out, "  {line2}");
     }
 }
@@ -1002,16 +988,13 @@ pub fn format_status_styled(
     for os in &info.disk_os {
         cum_dev_lat.merge_in_place(&os.lat.dev_combined_hist());
     }
-    let write_amp_x100 = if st.stats.guest_write_bytes == 0 {
-        None
-    } else {
-        let phys_write =
-            (st.stats.dev_write_bytes as u128).saturating_add(st.stats.intent_bytes as u128);
-        let amp = phys_write.saturating_mul(100) / (st.stats.guest_write_bytes as u128);
-        Some(u32::try_from(amp).unwrap_or(u32::MAX))
-    };
-    let amp_str = match write_amp_x100 {
-        Some(x100) => format!("   amp: {:.2}x", x100 as f64 / 100.0),
+    let amp_x100 = write_amp_x100(
+        st.stats.guest_write_bytes,
+        st.stats.dev_write_bytes,
+        st.stats.intent_bytes,
+    );
+    let amp_str = match amp_x100 {
+        Some(x100) => format!("   amp: {}", format_write_amp(x100)),
         None => String::new(),
     };
     let _ = writeln!(out);
@@ -1351,6 +1334,13 @@ where
     serializer.serialize_str(&guid.to_hex())
 }
 
+fn serialize_exit_class<S>(class: &ExitClass, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.serialize_u8(class.code())
+}
+
 /// Unified pool summary powering both the `POOLS` table (`format_pools_table`)
 /// and `--json` (`ferraid status --all --json` / `ferraid pool list --json`).
 #[derive(Debug, Clone, Serialize)]
@@ -1367,7 +1357,8 @@ pub struct PoolSummary {
     pub config_placement: String,
     pub disks: String,
     pub note: String,
-    pub exit_code: u8,
+    #[serde(serialize_with = "serialize_exit_class")]
+    pub exit_code: ExitClass,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live: Option<StatusInfo>,
 }
@@ -1420,7 +1411,7 @@ pub fn format_pools_table(rows: &[PoolSummary], style: RenderStyle) -> String {
         };
         t.row(vec![
             style.bold(&r.name),
-            short_guid_ellipsis(r.guid),
+            r.guid.short_ellipsis().to_string(),
             r.status.clone(),
             health_cell,
             r.scheme.clone(),
@@ -1594,7 +1585,7 @@ pub fn format_watch_plain_line(
 ) -> String {
     let t = array_totals;
     let amp = match t.write_amp_x100 {
-        Some(x) => format!("{:.2}x", x as f64 / 100.0),
+        Some(x) => format_write_amp(x),
         None => "-".into(),
     };
     let gp99 = opt_us_to_ms(t.guest_p99_us, RenderStyle::PLAIN);
@@ -1641,9 +1632,9 @@ pub(crate) fn format_offline_pool(view: &OfflinePoolView<'_>) -> String {
     let style = view.style;
     let _ = writeln!(
         out,
-        "pool {} (guid {}, config seqno {})",
+        "pool {} (guid {}..., config seqno {})",
         style.bold(&meta.array_name),
-        guid_prefix_ascii(&view.array_guid.to_hex()),
+        view.array_guid.short_hex(),
         view.seqno
     );
     let locality_str = match view.locality {
@@ -1684,11 +1675,11 @@ pub(crate) fn format_offline_pool(view: &OfflinePoolView<'_>) -> String {
         };
         let _ = writeln!(
             out,
-            "  {} [{}] {}{epoch_tag} guid {}  {}",
+            "  {} [{}] {}{epoch_tag} guid {}...  {}",
             m.label(),
             crate::cli::role_str(m.role()),
             state_str,
-            guid_prefix_ascii(&m.part_uuid.to_hex()),
+            m.part_uuid.short_hex(),
             style.dim(&found),
         );
     }

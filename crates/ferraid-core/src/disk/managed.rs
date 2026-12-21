@@ -20,8 +20,60 @@ use std::rc::Rc;
 
 use crate::array::DiskHealth;
 use crate::blockdev::{AlignedBuf, BlockDev, DevError, DevResult};
-use crate::disk::metrics::{CoreDiskError, DiskMetrics, IoOpKind};
+use crate::disk::metrics::{DiskMetrics, IoOpKind};
 use crate::disk_ref::DiskRef;
+
+/// Update a `Cell<DiskMetrics>` in place without `RefCell`.
+#[inline]
+pub(crate) fn update_metrics(metrics: &Cell<DiskMetrics>, f: impl FnOnce(&mut DiskMetrics)) {
+    let mut m = metrics.get();
+    f(&mut m);
+    metrics.set(m);
+}
+
+/// Execute one metered, self-failing physical device I/O operation shared by
+/// [`ManagedDisk`] and [`super::ParityDiskManager`].
+///
+/// Clones the currently installed `Rc<D>` before `.await` (never holding a
+/// `RefCell` borrow across `.await`), guards `metrics.inflight`, accounts the
+/// operation counters, classifies errors, and invokes `on_fatal` on fatal
+/// errors unless the slot was concurrently replaced by a newer spare handle.
+pub(crate) async fn run_metered_dev_io<D: BlockDev>(
+    metrics: &Cell<DiskMetrics>,
+    op: IoOpKind,
+    offset: u64,
+    bytes: u64,
+    get_dev: impl Fn() -> Option<Rc<D>>,
+    on_fatal: impl FnOnce(&DevError),
+    io: impl AsyncFnOnce(&D) -> DevResult<()>,
+) -> DevResult<()> {
+    let Some(dev) = get_dev() else {
+        return Err(DevError::Dead);
+    };
+    let _inflight = InflightGuard::enter(metrics);
+    update_metrics(metrics, |m| match op {
+        IoOpKind::Read => m.record_dev_read(bytes),
+        IoOpKind::Write => m.record_dev_write(bytes),
+        IoOpKind::Flush => m.record_dev_flush(),
+        IoOpKind::IntentRead | IoOpKind::IntentWrite | IoOpKind::IntentFlush => {
+            unreachable!("intent IO errors are recorded by IntentMeteredDev")
+        }
+    });
+    let res = io(&dev).await;
+    if let Err(ref e) = res {
+        let replaced = get_dev().is_some_and(|cur| !Rc::ptr_eq(&cur, &dev));
+        if !replaced {
+            let mut fatal = false;
+            update_metrics(metrics, |m| {
+                fatal = m.record_io_error(op, offset, e).is_fatal();
+            });
+            if fatal {
+                on_fatal(e);
+            }
+        }
+    }
+    res
+}
 
 /// RAII guard that increments `DiskMetrics::inflight` on entry and decrements
 /// it on drop so future cancellation or early error return can never leak depth.
@@ -181,9 +233,7 @@ impl<D: BlockDev> ManagedDisk<D> {
     }
 
     fn bump(&self, f: impl FnOnce(&mut DiskMetrics)) {
-        let mut m = self.metrics.get();
-        f(&mut m);
-        self.metrics.set(m);
+        update_metrics(&self.metrics, f);
     }
 
     pub fn note_guest_read(&self, bytes: u64) {
@@ -206,24 +256,6 @@ impl<D: BlockDev> ManagedDisk<D> {
 
     pub fn note_reconstructed(&self) {
         self.bump(|m| m.reconstructed_granules += 1);
-    }
-
-    fn note_dev_read(&self, bytes: u64) {
-        self.bump(|m| {
-            m.dev_reads += 1;
-            m.dev_read_bytes = m.dev_read_bytes.saturating_add(bytes);
-        });
-    }
-
-    fn note_dev_write(&self, bytes: u64) {
-        self.bump(|m| {
-            m.dev_writes += 1;
-            m.dev_write_bytes = m.dev_write_bytes.saturating_add(bytes);
-        });
-    }
-
-    fn note_dev_flush(&self) {
-        self.bump(|m| m.dev_flushes += 1);
     }
 
     /// Mark this disk Failed after a fatal device error. Idempotent: only
@@ -313,84 +345,44 @@ impl<D: BlockDev> ManagedDisk<D> {
         self.drop_dev();
     }
 
-    /// Record a device IO error (bumping this disk's read/write error counter,
-    /// transient counter, `last_error`, and — if fatal — marking the disk
-    /// `Failed`).
-    fn record_io_error(&self, err: &DevError, op: IoOpKind, offset: u64) {
-        let core_err = CoreDiskError::from_dev_error(op, offset, err);
-        self.bump(|m| {
-            match op {
-                IoOpKind::Read => m.read_errors += 1,
-                IoOpKind::Write | IoOpKind::Flush => m.write_errors += 1,
-                IoOpKind::IntentRead | IoOpKind::IntentWrite | IoOpKind::IntentFlush => {
-                    unreachable!("intent IO errors are recorded by IntentMeteredDev");
-                }
-            }
-            if core_err.class.is_transient() {
-                m.transient_errors += 1;
-            }
-            m.last_error = Some(core_err);
-        });
-        if core_err.class.is_fatal() {
-            self.mark_failed(err);
-        }
-    }
-
-    /// Apply the failure policy to a physical IO result: any error bumps this
-    /// disk's error counter + `last_error`; a fatal error ([`DevError::is_fatal`])
-    /// additionally marks this disk Failed before it propagates.
-    ///
-    /// If `self.dev` was swapped to a newer spare via [`Self::install_rebuilding`]
-    /// while `dev`'s IO was still in flight, a late error from the evicted
-    /// handle is returned to its caller without failing the replacement spare.
-    fn fail_on_fatal(
-        &self,
-        dev: &Rc<D>,
-        res: DevResult<()>,
-        op: IoOpKind,
-        offset: u64,
-    ) -> DevResult<()> {
-        if let Err(e) = &res {
-            let replaced = self
-                .dev
-                .borrow()
-                .as_ref()
-                .is_some_and(|cur| !Rc::ptr_eq(cur, dev));
-            if !replaced {
-                self.record_io_error(e, op, offset);
-            }
-        }
-        res
-    }
-
     pub async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
-        let Some(dev) = self.dev.borrow().clone() else {
-            return Err(DevError::Dead);
-        };
-        let _inflight = InflightGuard::enter(&self.metrics);
-        self.note_dev_read(buf.len() as u64);
-        let res = dev.read_at(off, buf).await;
-        self.fail_on_fatal(&dev, res, IoOpKind::Read, off)
+        let len = buf.len() as u64;
+        run_metered_dev_io(
+            &self.metrics,
+            IoOpKind::Read,
+            off,
+            len,
+            || self.dev.borrow().clone(),
+            |e| self.mark_failed(e),
+            async |dev| dev.read_at(off, buf).await,
+        )
+        .await
     }
 
     pub async fn write_at(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
-        let Some(dev) = self.dev.borrow().clone() else {
-            return Err(DevError::Dead);
-        };
-        let _inflight = InflightGuard::enter(&self.metrics);
-        self.note_dev_write(buf.len() as u64);
-        let res = dev.write_at(off, buf).await;
-        self.fail_on_fatal(&dev, res, IoOpKind::Write, off)
+        run_metered_dev_io(
+            &self.metrics,
+            IoOpKind::Write,
+            off,
+            buf.len() as u64,
+            || self.dev.borrow().clone(),
+            |e| self.mark_failed(e),
+            async |dev| dev.write_at(off, buf).await,
+        )
+        .await
     }
 
     pub async fn flush(&self) -> DevResult<()> {
-        let Some(dev) = self.dev.borrow().clone() else {
-            return Err(DevError::Dead);
-        };
-        let _inflight = InflightGuard::enter(&self.metrics);
-        self.note_dev_flush();
-        let res = dev.flush().await;
-        self.fail_on_fatal(&dev, res, IoOpKind::Flush, 0)
+        run_metered_dev_io(
+            &self.metrics,
+            IoOpKind::Flush,
+            0,
+            0,
+            || self.dev.borrow().clone(),
+            |e| self.mark_failed(e),
+            async |dev| dev.flush().await,
+        )
+        .await
     }
 
     /// Zero-extended read: bytes past `len` read as zeros.
@@ -414,7 +406,7 @@ impl<D: BlockDev> ManagedDisk<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::disk::metrics::DevErrorClass;
+    use crate::disk::metrics::{CoreDiskError, DevErrorClass};
     use crate::test_support::{MemDev, block_on};
 
     #[test]

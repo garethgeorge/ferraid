@@ -151,7 +151,7 @@ fn format_array_meta(out: &mut String, meta: &ArrayMeta, style: RenderStyle) {
         let lin: Vec<String> = meta
             .lineage
             .iter()
-            .map(|l| format!("{}@{}", l.seqno, &l.blob_hash.to_string()[..12]))
+            .map(|l| format!("{}@{}", l.seqno, l.blob_hash.short_hex()))
             .collect();
         let _ = writeln!(out, "    lineage: {}", lin.join(" -> "));
     }

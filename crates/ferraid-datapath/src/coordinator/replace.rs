@@ -476,7 +476,7 @@ impl ReplaceJob {
         let (target, layout) = self
             .state
             .run_offload(move || {
-                let layout = prepare_spare_disk(&target, &spec)?;
+                let layout = prepare_spare_disk(&target, &spec).map_err(|e| format!("{e:#}"))?;
                 Ok::<_, String>((target, layout))
             })
             .await

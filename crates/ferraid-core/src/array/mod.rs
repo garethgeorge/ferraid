@@ -56,8 +56,8 @@ use crate::intent::{IntentError, IntentLog};
 use crate::layout::ArrayLayout;
 use crate::meta::{MAX_IO_ALIGN, MIN_IO_ALIGN};
 use crate::parity::{
-    DataShard, DataSlot, ParityCode, ParityError, ParityKind, ParityShardMut, Shard, ShardId,
-    ShardMut,
+    DataShard, DataSlot, MAX_DATA_DISKS, MAX_PARITY, ParityCode, ParityError, ParityKind,
+    ParityShard, ParityShardMut, Shard, ShardId, ShardMut,
 };
 use crate::sync::range_lock::RangeLockTable;
 
@@ -148,6 +148,67 @@ pub struct ArrayStats {
     pub transient_errors: u64,
     /// Write-intent log IO errors across all parity disks.
     pub intent_errors: u64,
+}
+
+impl ArrayStats {
+    /// Accumulate one member's [`DiskMetrics`] into these array-wide totals.
+    pub fn add_disk(&mut self, m: &DiskMetrics) {
+        self.guest_reads = self.guest_reads.saturating_add(m.guest_reads);
+        self.guest_writes = self.guest_writes.saturating_add(m.guest_writes);
+        self.guest_read_bytes = self.guest_read_bytes.saturating_add(m.guest_read_bytes);
+        self.guest_write_bytes = self.guest_write_bytes.saturating_add(m.guest_write_bytes);
+        self.degraded_reads = self.degraded_reads.saturating_add(m.degraded_reads);
+        self.reconstructed_granules = self
+            .reconstructed_granules
+            .saturating_add(m.reconstructed_granules);
+        self.dev_reads = self.dev_reads.saturating_add(m.dev_reads);
+        self.dev_writes = self.dev_writes.saturating_add(m.dev_writes);
+        self.dev_read_bytes = self.dev_read_bytes.saturating_add(m.dev_read_bytes);
+        self.dev_write_bytes = self.dev_write_bytes.saturating_add(m.dev_write_bytes);
+        self.dev_flushes = self.dev_flushes.saturating_add(m.dev_flushes);
+        self.intent_reads = self.intent_reads.saturating_add(m.intent_reads);
+        self.intent_writes = self.intent_writes.saturating_add(m.intent_writes);
+        self.intent_bytes = self.intent_bytes.saturating_add(m.intent_bytes);
+        self.intent_flushes = self.intent_flushes.saturating_add(m.intent_flushes);
+        self.inflight = self.inflight.saturating_add(m.inflight);
+        self.disks_failed = self.disks_failed.saturating_add(m.failed);
+        self.read_errors = self.read_errors.saturating_add(m.read_errors);
+        self.write_errors = self.write_errors.saturating_add(m.write_errors);
+        self.transient_errors = self.transient_errors.saturating_add(m.transient_errors);
+        self.intent_errors = self.intent_errors.saturating_add(m.intent_errors);
+    }
+}
+
+/// Internal monomorphized buffer slot adapter allowing `reconstruct_missing_into`
+/// to write directly into either `&mut [AlignedBuf]` (rebuild) or
+/// `&mut [PooledBuf<'_>]` (degraded reads / degraded recovery).
+pub(super) trait BufSlot {
+    fn as_buf(&self) -> &AlignedBuf;
+    fn as_buf_mut(&mut self) -> &mut AlignedBuf;
+}
+
+impl BufSlot for AlignedBuf {
+    #[inline]
+    fn as_buf(&self) -> &AlignedBuf {
+        self
+    }
+
+    #[inline]
+    fn as_buf_mut(&mut self) -> &mut AlignedBuf {
+        self
+    }
+}
+
+impl BufSlot for PooledBuf<'_> {
+    #[inline]
+    fn as_buf(&self) -> &AlignedBuf {
+        self
+    }
+
+    #[inline]
+    fn as_buf_mut(&mut self) -> &mut AlignedBuf {
+        self
+    }
 }
 
 /// Per-member health.
@@ -693,28 +754,7 @@ impl<D: BlockDev> ArrayCore<D> {
     pub fn stats(&self) -> ArrayStats {
         let mut out = ArrayStats::default();
         for d in self.all_members() {
-            let m = d.metrics();
-            out.guest_reads += m.guest_reads;
-            out.guest_writes += m.guest_writes;
-            out.guest_read_bytes += m.guest_read_bytes;
-            out.guest_write_bytes += m.guest_write_bytes;
-            out.degraded_reads += m.degraded_reads;
-            out.reconstructed_granules += m.reconstructed_granules;
-            out.dev_reads += m.dev_reads;
-            out.dev_writes += m.dev_writes;
-            out.dev_read_bytes += m.dev_read_bytes;
-            out.dev_write_bytes += m.dev_write_bytes;
-            out.dev_flushes += m.dev_flushes;
-            out.intent_reads += m.intent_reads;
-            out.intent_writes += m.intent_writes;
-            out.intent_bytes += m.intent_bytes;
-            out.intent_flushes += m.intent_flushes;
-            out.inflight = out.inflight.saturating_add(m.inflight);
-            out.disks_failed += m.failed;
-            out.read_errors += m.read_errors;
-            out.write_errors += m.write_errors;
-            out.transient_errors += m.transient_errors;
-            out.intent_errors += m.intent_errors;
+            out.add_disk(&d.metrics());
         }
         out
     }
@@ -883,9 +923,7 @@ impl<D: BlockDev> ArrayCore<D> {
     /// Number of parity members whose intent log has entered
     /// `intent_degraded` mode, with zero heap allocations.
     pub fn intent_degraded_count(&self) -> usize {
-        (0..self.parity.len())
-            .filter(|&j| self.parity_intent_degraded(j))
-            .count()
+        self.parity.iter().filter(|p| p.intent_degraded()).count()
     }
 
     /// Administratively fail a disk and immediately release its device handle
@@ -1015,16 +1053,19 @@ impl<D: BlockDev> ArrayCore<D> {
         // failed parity member's buffer is never read or written below, but
         // a REUSED buffer holds stale garbage where a fresh one held zeros —
         // so zero the skipped ones to keep the contents-invariant identical.
-        let mut old_parity: Vec<PooledBuf<'_>> = (0..self.parity.len())
-            .map(|_| ScratchPool::take_pooled(&self.scratch, len))
-            .collect();
+        let mut old_parity: [Option<PooledBuf<'_>>; MAX_PARITY] = [const { None }; MAX_PARITY];
         for (j, p) in self.parity.iter().enumerate() {
+            let mut buf = ScratchPool::take_pooled(&self.scratch, len);
             if !p.accepts_writes() {
-                old_parity[j].zero();
+                buf.zero();
             }
+            old_parity[j] = Some(buf);
         }
-        self.for_each_writable_parity(async |j, p| p.read_at(off, &mut old_parity[j]).await)
-            .await?;
+        self.for_each_writable_parity(async |j, p| {
+            let buf = old_parity[j].as_mut().expect("parity buffer initialized");
+            p.read_at(off, buf).await
+        })
+        .await?;
 
         // delta = old ⊕ new over the written range, computed IN PLACE:
         // nothing reads old_data past this point, so it becomes the delta
@@ -1042,12 +1083,8 @@ impl<D: BlockDev> ArrayCore<D> {
             let d_slot = disk.slot();
             for (j, p) in self.parity.iter().enumerate() {
                 if p.accepts_writes() {
-                    code.apply_delta(
-                        d_slot,
-                        p.kind(),
-                        delta.as_slice(),
-                        old_parity[j].as_mut_slice(),
-                    )?;
+                    let buf = old_parity[j].as_mut().expect("parity buffer initialized");
+                    code.apply_delta(d_slot, p.kind(), delta.as_slice(), buf.as_mut_slice())?;
                 }
             }
         }
@@ -1092,7 +1129,8 @@ impl<D: BlockDev> ArrayCore<D> {
             if !p.accepts_writes() {
                 continue;
             }
-            match p.write_at(off, &old_parity[j]).await {
+            let buf = old_parity[j].as_ref().expect("parity buffer initialized");
+            match p.write_at(off, buf).await {
                 Ok(()) => {}
                 Err(e) if e.is_fatal() => {}
                 Err(e) => {
@@ -1113,11 +1151,12 @@ impl<D: BlockDev> ArrayCore<D> {
                 let d_slot = disk.slot();
                 for (k, p) in self.parity[..failed_j].iter().enumerate() {
                     if p.accepts_writes() {
+                        let buf = old_parity[k].as_mut().expect("parity buffer initialized");
                         let _ = code.apply_delta(
                             d_slot,
                             p.kind(),
                             delta.as_slice(),
-                            old_parity[k].as_mut_slice(),
+                            buf.as_mut_slice(),
                         );
                     }
                 }
@@ -1131,10 +1170,11 @@ impl<D: BlockDev> ArrayCore<D> {
                 disk.mark_failed(&de);
             }
             for (k, p) in self.parity[..failed_j].iter().enumerate() {
-                if p.accepts_writes()
-                    && let Err(pe) = p.write_at(off, &old_parity[k]).await
-                {
-                    p.mark_failed(&pe);
+                if p.accepts_writes() {
+                    let buf = old_parity[k].as_ref().expect("parity buffer initialized");
+                    if let Err(pe) = p.write_at(off, buf).await {
+                        p.mark_failed(&pe);
+                    }
                 }
             }
             self.dirty.borrow_mut().pin_unsettled_range(regions);
@@ -1185,23 +1225,25 @@ impl<D: BlockDev> ArrayCore<D> {
         mut should_clear: impl FnMut(u64) -> bool,
     ) -> Result<(), ArrayError> {
         for p in self.healthy_parity() {
-            let to_clear: Vec<u64> = {
-                let tracker = self.dirty.borrow();
-                p.dirty_regions()
-                    .into_iter()
-                    .filter(|&r| !tracker.is_unsettled(r) && should_clear(r))
-                    .collect()
-            };
-            if !to_clear.is_empty() {
-                match p.clear_dirty(&to_clear).await {
-                    Ok(()) => {}
-                    Err(IntentError::Dev(e)) if e.is_fatal() => continue,
-                    Err(e) => return Err(e.into()),
+            if p.has_dirty_regions() {
+                let to_clear: Vec<u64> = {
+                    let tracker = self.dirty.borrow();
+                    p.dirty_regions()
+                        .into_iter()
+                        .filter(|&r| !tracker.is_unsettled(r) && should_clear(r))
+                        .collect()
+                };
+                if !to_clear.is_empty() {
+                    match p.clear_dirty(&to_clear).await {
+                        Ok(()) => {}
+                        Err(IntentError::Dev(e)) if e.is_fatal() => continue,
+                        Err(e) => return Err(e.into()),
+                    }
                 }
             }
             if !p.intent_degraded()
                 && !self.dirty.borrow().has_any_unsettled()
-                && p.dirty_regions().is_empty()
+                && !p.has_dirty_regions()
             {
                 match p.set_clean_shutdown().await {
                     Ok(()) => {}
@@ -1409,25 +1451,100 @@ impl<D: BlockDev> ArrayCore<D> {
     }
 
     /// Encode the parity half of a codeword from the data `shards` into
-    /// `parity_out` (one equal-length buffer per parity member).
+    /// `parity_out` (one equal-length buffer per parity member), with zero heap
+    /// allocations.
     fn encode_parity(
         &self,
         shards: &[AlignedBuf],
         parity_out: &mut [AlignedBuf],
     ) -> Result<(), ArrayError> {
-        let data_shards: Vec<DataShard<'_>> = self
-            .data
-            .iter()
+        let slot0 = DataSlot::new(0).expect("slot 0 is valid");
+        let n = self.data.len();
+        let p_len = self.parity.len();
+        let mut data_shards = [DataShard::new(slot0, &[]); MAX_DATA_DISKS];
+        for ((dst, d), b) in data_shards[..n]
+            .iter_mut()
+            .zip(self.data.iter())
             .zip(shards.iter())
-            .map(|(d, b)| DataShard::new(d.slot(), b.as_slice()))
-            .collect();
-        let mut par_shards: Vec<ParityShardMut<'_>> = self
-            .parity
-            .iter()
+        {
+            *dst = DataShard::new(d.slot(), b.as_slice());
+        }
+        let mut par_shards: [ParityShardMut<'_>; MAX_PARITY] =
+            std::array::from_fn(|_| ParityShardMut::new(ParityKind::P, &mut []));
+        for ((dst, p), b) in par_shards[..p_len]
+            .iter_mut()
+            .zip(self.parity.iter())
             .zip(parity_out.iter_mut())
-            .map(|(p, b)| ParityShardMut::new(p.kind(), b.as_mut_slice()))
-            .collect();
-        self.code.borrow().encode(&data_shards, &mut par_shards)?;
+        {
+            *dst = ParityShardMut::new(p.kind(), b.as_mut_slice());
+        }
+        self.code
+            .borrow()
+            .encode(&data_shards[..n], &mut par_shards[..p_len])?;
+        Ok(())
+    }
+
+    /// Verify a full codeword (`shards` vs `stored_parity`) synchronously on
+    /// the call stack with zero heap allocations (kept out of async state
+    /// machines).
+    pub(super) fn verify_codeword_sync(
+        &self,
+        shards: &[AlignedBuf],
+        stored_parity: &[AlignedBuf],
+    ) -> Result<bool, ArrayError> {
+        let slot0 = DataSlot::new(0).expect("slot 0 is valid");
+        let n = self.data.len();
+        let p_len = self.parity.len();
+        let mut data_shards = [DataShard::new(slot0, &[]); MAX_DATA_DISKS];
+        for ((dst, d), b) in data_shards[..n]
+            .iter_mut()
+            .zip(self.data.iter())
+            .zip(shards.iter())
+        {
+            *dst = DataShard::new(d.slot(), b.as_slice());
+        }
+        let mut parity_shards = [ParityShard::new(ParityKind::P, &[]); MAX_PARITY];
+        for ((dst, p), b) in parity_shards[..p_len]
+            .iter_mut()
+            .zip(self.parity.iter())
+            .zip(stored_parity.iter())
+        {
+            *dst = ParityShard::new(p.kind(), b.as_slice());
+        }
+        let mut code = self.code.borrow_mut();
+        Ok(code.verify(&data_shards[..n], &parity_shards[..p_len])?)
+    }
+
+    /// Reconstruct missing shards in `member_bufs` synchronously on the call
+    /// stack with zero heap allocations (kept out of async state machines).
+    fn reconstruct_codeword_sync<B: BufSlot>(
+        &self,
+        member_bufs: &mut [B],
+        is_present: &[bool],
+    ) -> Result<(), ArrayError> {
+        let n = self.data.len();
+        let slot0 = DataSlot::new(0).expect("slot 0 is valid");
+        let mut present = [Shard::data(slot0, &[]); MAX_DATA_DISKS + MAX_PARITY];
+        let mut missing: [ShardMut<'_>; MAX_PARITY] =
+            std::array::from_fn(|_| ShardMut::data(slot0, &mut []));
+        let mut p_len = 0usize;
+        let mut m_len = 0usize;
+        for (idx, buf) in member_bufs.iter_mut().enumerate() {
+            let sid = if idx < n {
+                ShardId::Data(self.data[idx].slot())
+            } else {
+                ShardId::Parity(self.parity[idx - n].kind())
+            };
+            if is_present[idx] {
+                present[p_len] = Shard::new(sid, buf.as_buf().as_slice());
+                p_len += 1;
+            } else {
+                missing[m_len] = ShardMut::new(sid, buf.as_buf_mut().as_mut_slice());
+                m_len += 1;
+            }
+        }
+        let mut code = self.code.borrow_mut();
+        code.reconstruct(&present[..p_len], &mut missing[..m_len])?;
         Ok(())
     }
 
@@ -1440,10 +1557,10 @@ impl<D: BlockDev> ArrayCore<D> {
     /// zero-extended) members and `false` for reconstructed members; every
     /// reconstructed member's shard is stored in `member_bufs[idx]` with
     /// `len() == span`. Returns the number of missing members reconstructed.
-    pub(super) async fn reconstruct_missing_into(
+    pub(super) async fn reconstruct_missing_into<B: BufSlot>(
         &self,
         granule: u64,
-        member_bufs: &mut [AlignedBuf],
+        member_bufs: &mut [B],
         is_present: &mut [bool],
     ) -> Result<usize, ArrayError> {
         let gstart = self.layout.granule_start(granule);
@@ -1463,13 +1580,15 @@ impl<D: BlockDev> ArrayCore<D> {
 
             for (i, m) in self.data.iter().enumerate() {
                 if gstart >= m.len() {
-                    member_bufs[i].set_len(span);
-                    member_bufs[i].zero();
+                    let b = member_bufs[i].as_buf_mut();
+                    b.set_len(span);
+                    b.zero();
                     is_present[i] = true;
                     present_count += 1;
                 } else if m.healthy() {
-                    member_bufs[i].set_len(span);
-                    if let Err(e) = m.read_zero_extended(gstart, &mut member_bufs[i]).await {
+                    let b = member_bufs[i].as_buf_mut();
+                    b.set_len(span);
+                    if let Err(e) = m.read_zero_extended(gstart, b).await {
                         if e.is_fatal() {
                             continue 'retry;
                         }
@@ -1482,8 +1601,9 @@ impl<D: BlockDev> ArrayCore<D> {
             for (j, m) in self.parity.iter().enumerate() {
                 let idx = n + j;
                 if m.healthy() {
-                    member_bufs[idx].set_len(span);
-                    if let Err(e) = m.read_at(gstart, &mut member_bufs[idx]).await {
+                    let b = member_bufs[idx].as_buf_mut();
+                    b.set_len(span);
+                    if let Err(e) = m.read_at(gstart, b).await {
                         if e.is_fatal() {
                             continue 'retry;
                         }
@@ -1508,27 +1628,10 @@ impl<D: BlockDev> ArrayCore<D> {
 
         for (idx, buf) in member_bufs.iter_mut().enumerate() {
             if !is_present[idx] {
-                buf.set_len(span);
+                buf.as_buf_mut().set_len(span);
             }
         }
-        {
-            let mut present: Vec<Shard<'_>> = Vec::with_capacity(present_count);
-            let mut missing: Vec<ShardMut<'_>> = Vec::with_capacity(missing_count);
-            for (idx, buf) in member_bufs.iter_mut().enumerate() {
-                let sid = if idx < n {
-                    ShardId::Data(self.data[idx].slot())
-                } else {
-                    ShardId::Parity(self.parity[idx - n].kind())
-                };
-                if is_present[idx] {
-                    present.push(Shard::new(sid, buf.as_slice()));
-                } else {
-                    missing.push(ShardMut::new(sid, buf.as_mut_slice()));
-                }
-            }
-            let mut code = self.code.borrow_mut();
-            code.reconstruct(&present, &mut missing)?;
-        }
+        self.reconstruct_codeword_sync(member_bufs, is_present)?;
 
         for (idx, &present) in is_present.iter().enumerate() {
             if !present {
@@ -1545,118 +1648,39 @@ impl<D: BlockDev> ArrayCore<D> {
 
     /// Reconstruct the codeword contents (exact `span = (parity_cover -
     /// gstart).min(granule_size)` bytes) of every non-healthy member at
-    /// `granule` from the healthy survivors. Exact when the survivors are
-    /// intact (erasure repair of known-missing members); with no content
-    /// hashes there is no way to detect a silently-corrupt survivor. Fails
-    /// cleanly if more than P members are missing.
+    /// `granule` from the healthy survivors, returning only the reconstructed
+    /// `(DiskRef, PooledBuf)` pairs (survivor buffers are immediately returned
+    /// to `self.scratch`). Fails cleanly if more than P members are missing.
     async fn reconstruct_missing(
         &self,
         granule: u64,
     ) -> Result<Vec<(DiskRef, PooledBuf<'_>)>, ArrayError> {
-        let gstart = self.layout.granule_start(granule);
         let span = self.granule_span(granule);
         if span == 0 {
             return Err(ArrayError::InvalidRequest);
         }
         let n = self.data.len();
         let total = n + self.parity.len();
-
-        // Gather survivor shards, retrying if a nominally-healthy member
-        // turns out dead mid-gather (it gets marked failed and the next
-        // attempt reconstructs without it).
-        let mut present_bufs: Vec<(DiskRef, PooledBuf<'_>)> = Vec::new();
-        let mut missing_ids: Vec<DiskRef> = Vec::new();
-        'retry: for _ in 0..=total {
-            // Clearing recycles any survivors gathered by a failed attempt.
-            present_bufs.clear();
-            missing_ids.clear();
-
-            // Per-disk policy differs from the sweeps: a fatal error on a
-            // survivor (which marked itself Failed) RETRIES the gather with
-            // the remaining survivors; a transient error propagates.
-            for (i, m) in self.data.iter().enumerate() {
-                let id = DiskRef::Data(i as u32);
-                if gstart >= m.len() {
-                    // Ragged-array zero-extension: past this data disk's end
-                    // its shard is identically zero regardless of health, so
-                    // treat it as present zeros rather than wasting a parity
-                    // shard or reconstructing against stale parity.
-                    let mut buf = ScratchPool::take_pooled(&self.scratch, span);
-                    buf.zero();
-                    present_bufs.push((id, buf));
-                } else if m.healthy() {
-                    // Pool scratch: read_zero_extended fully overwrites
-                    // (zero-filling its own tail past the device end).
-                    let mut buf = ScratchPool::take_pooled(&self.scratch, span);
-                    if let Err(e) = m.read_zero_extended(gstart, &mut buf).await {
-                        if e.is_fatal() {
-                            continue 'retry;
-                        }
-                        return Err(e.into());
-                    }
-                    present_bufs.push((id, buf));
-                } else {
-                    missing_ids.push(id);
-                }
-            }
-            for (j, m) in self.parity.iter().enumerate() {
-                let id = DiskRef::Parity(j as u32);
-                if m.healthy() {
-                    let mut buf = ScratchPool::take_pooled(&self.scratch, span);
-                    if let Err(e) = m.read_at(gstart, &mut buf).await {
-                        if e.is_fatal() {
-                            continue 'retry;
-                        }
-                        return Err(e.into());
-                    }
-                    present_bufs.push((id, buf));
-                } else {
-                    missing_ids.push(id);
-                }
-            }
-            break;
-        }
-
-        if present_bufs.len() < n {
-            // More failures than parity can absorb.
-            return Err(ArrayError::Dev(DevError::Dead));
-        }
-
-        if missing_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Pool scratch is safe: both codec paths overwrite every missing
-        // shard in full (XOR and GF(2^8) reconstruct both write directly into
-        // `ShardMut::bytes`).
-        let mut missing_bufs: Vec<PooledBuf<'_>> = (0..missing_ids.len())
+        let mut member_bufs: Vec<PooledBuf<'_>> = (0..total)
             .map(|_| ScratchPool::take_pooled(&self.scratch, span))
             .collect();
-        {
-            let to_shard = |d: DiskRef| match d {
-                DiskRef::Data(i) => ShardId::Data(self.data[i as usize].slot()),
-                DiskRef::Parity(j) => ShardId::Parity(self.parity[j as usize].kind()),
-            };
-            let present: Vec<Shard<'_>> = present_bufs
-                .iter()
-                .map(|(d, b)| Shard::new(to_shard(*d), b.as_slice()))
-                .collect();
-            let mut missing: Vec<ShardMut<'_>> = missing_ids
-                .iter()
-                .zip(missing_bufs.iter_mut())
-                .map(|(d, b)| ShardMut::new(to_shard(*d), b.as_mut_slice()))
-                .collect();
-            let mut code = self.code.borrow_mut();
-            code.reconstruct(&present, &mut missing)?;
+        let mut is_present = [false; MAX_DATA_DISKS + MAX_PARITY];
+        let missing_count = self
+            .reconstruct_missing_into(granule, &mut member_bufs, &mut is_present[..total])
+            .await?;
+        if missing_count == 0 {
+            return Ok(Vec::new());
         }
-
-        // Survivor shards are done; recycle them immediately via RAII drop.
-        drop(present_bufs);
-
-        let out: Vec<(DiskRef, PooledBuf<'_>)> =
-            missing_ids.into_iter().zip(missing_bufs).collect();
-        for (d, _) in &out {
-            self.member_mut(*d).note_reconstructed();
+        let mut out = Vec::with_capacity(missing_count);
+        for (idx, buf) in member_bufs.into_iter().enumerate() {
+            if !is_present[idx] {
+                let dref = if idx < n {
+                    DiskRef::Data(idx as u32)
+                } else {
+                    DiskRef::Parity((idx - n) as u32)
+                };
+                out.push((dref, buf));
+            }
         }
         Ok(out)
     }

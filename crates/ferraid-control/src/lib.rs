@@ -2,5 +2,5 @@
 
 pub mod admin;
 pub mod control;
-#[cfg(test)]
-pub(crate) mod test_support;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod test_support;

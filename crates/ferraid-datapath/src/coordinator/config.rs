@@ -181,6 +181,14 @@ impl<D: BlockDev> ConfigManager<D> {
     }
 }
 
+/// Fallback display path when a dropped host config replica's tag is missing.
+pub(super) fn host_path_or_unknown(tag: Option<MirrorReplicaTag>) -> PathBuf {
+    match tag {
+        Some(MirrorReplicaTag::Host(p)) => p,
+        _ => PathBuf::from("<unknown-host-config>"),
+    }
+}
+
 /// Exclusive serialized guard over [`ConfigManager`]'s tagged [`ConfigMirror`].
 ///
 /// Every replica addition/removal and 2PC commit executes under this guard so
@@ -225,6 +233,19 @@ impl<D: BlockDev> ConfigCommitGuard<'_, D> {
         let removed = self.mirror_mut().remove_replica_by_id(drop_id);
         self.sync_snapshot();
         removed
+    }
+
+    fn record_failed_host(
+        &mut self,
+        id: ReplicaId,
+        err: &ConfigStoreError,
+        hooks: &mut impl CommitHooks,
+    ) {
+        let failed_path = host_path_or_unknown(self.drop_replica(id));
+        let detail = err.to_string();
+        self.mgr
+            .record_degraded_host(failed_path.clone(), detail.clone());
+        hooks.on_host_degraded(&failed_path, &detail);
     }
 
     /// Append a disk metadata partition replica while preserving every
@@ -327,14 +348,7 @@ impl<D: BlockDev> ConfigCommitGuard<'_, D> {
                     }) = failed
                         && self.mirror_mut().total_replicas() > 1
                     {
-                        let failed_path = match self.drop_replica(id) {
-                            Some(MirrorReplicaTag::Host(p)) => p,
-                            _ => PathBuf::from("<unknown-host-config>"),
-                        };
-                        let detail = err.to_string();
-                        self.mgr
-                            .record_degraded_host(failed_path.clone(), detail.clone());
-                        hooks.on_host_degraded(&failed_path, &detail);
+                        self.record_failed_host(id, &err, hooks);
                     }
                     let (committed, committed_seqno) = {
                         let m = self.mirror_mut();
@@ -369,14 +383,7 @@ impl<D: BlockDev> ConfigCommitGuard<'_, D> {
                     err,
                 )) => {
                     if self.mirror_mut().total_replicas() > 1 {
-                        let failed_path = match self.drop_replica(id) {
-                            Some(MirrorReplicaTag::Host(p)) => p,
-                            _ => PathBuf::from("<unknown-host-config>"),
-                        };
-                        let detail = err.to_string();
-                        self.mgr
-                            .record_degraded_host(failed_path.clone(), detail.clone());
-                        hooks.on_host_degraded(&failed_path, &detail);
+                        self.record_failed_host(id, &err, hooks);
                         continue;
                     }
                     return Err(format!("config commit failed on last host replica: {err}"));

@@ -192,6 +192,66 @@ pub struct DiskMetrics {
     pub last_error: Option<CoreDiskError>,
 }
 
+impl DiskMetrics {
+    /// Record one physical device read of `bytes` bytes.
+    pub(crate) fn record_dev_read(&mut self, bytes: u64) {
+        self.dev_reads += 1;
+        self.dev_read_bytes = self.dev_read_bytes.saturating_add(bytes);
+    }
+
+    /// Record one physical device write of `bytes` bytes.
+    pub(crate) fn record_dev_write(&mut self, bytes: u64) {
+        self.dev_writes += 1;
+        self.dev_write_bytes = self.dev_write_bytes.saturating_add(bytes);
+    }
+
+    /// Record one physical device flush.
+    pub(crate) fn record_dev_flush(&mut self) {
+        self.dev_flushes += 1;
+    }
+
+    /// Record one intent-log read of `bytes` bytes.
+    pub(crate) fn record_intent_read(&mut self, bytes: u64) {
+        self.intent_reads += 1;
+        self.intent_bytes = self.intent_bytes.saturating_add(bytes);
+    }
+
+    /// Record one intent-log write of `bytes` bytes.
+    pub(crate) fn record_intent_write(&mut self, bytes: u64) {
+        self.intent_writes += 1;
+        self.intent_bytes = self.intent_bytes.saturating_add(bytes);
+    }
+
+    /// Record one intent-log flush.
+    pub(crate) fn record_intent_flush(&mut self) {
+        self.intent_flushes += 1;
+    }
+
+    /// Classify and record a device or intent-log IO error (`read_errors` /
+    /// `write_errors` / `intent_errors`, `transient_errors`, and `last_error`),
+    /// returning the classified [`CoreDiskError`].
+    pub(crate) fn record_io_error(
+        &mut self,
+        op: IoOpKind,
+        offset: u64,
+        err: &DevError,
+    ) -> CoreDiskError {
+        let core_err = CoreDiskError::from_dev_error(op, offset, err);
+        match op {
+            IoOpKind::Read => self.read_errors += 1,
+            IoOpKind::Write | IoOpKind::Flush => self.write_errors += 1,
+            IoOpKind::IntentRead | IoOpKind::IntentWrite | IoOpKind::IntentFlush => {
+                self.intent_errors += 1;
+            }
+        }
+        if core_err.class.is_transient() {
+            self.transient_errors += 1;
+        }
+        self.last_error = Some(core_err);
+        core_err
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

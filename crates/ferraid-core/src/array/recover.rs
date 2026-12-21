@@ -17,6 +17,7 @@ use super::{ArrayCore, ArrayError, DiskHealth};
 pub(super) struct RecoverBufs {
     shards: Vec<AlignedBuf>,
     parity_out: Vec<AlignedBuf>,
+    need_reconstruct: Vec<bool>,
 }
 
 impl RecoverBufs {
@@ -24,6 +25,7 @@ impl RecoverBufs {
         Self {
             shards: (0..n_data).map(|_| AlignedBuf::new(gsize)).collect(),
             parity_out: (0..n_parity).map(|_| AlignedBuf::new(gsize)).collect(),
+            need_reconstruct: vec![false; n_data],
         }
     }
 
@@ -209,7 +211,12 @@ impl<D: BlockDev> ArrayCore<D> {
                         p.set_len(span);
                     }
                     if self
-                        .recover_gather_codeword(granule, gstart, &mut bufs.shards)
+                        .recover_gather_codeword(
+                            granule,
+                            gstart,
+                            &mut bufs.shards,
+                            &mut bufs.need_reconstruct,
+                        )
                         .await?
                     {
                         self.encode_parity(&bufs.shards, &mut bufs.parity_out)?;
@@ -294,13 +301,15 @@ impl<D: BlockDev> ArrayCore<D> {
         granule: u64,
         gstart: u64,
         shards: &mut [AlignedBuf],
+        need_reconstruct: &mut [bool],
     ) -> Result<bool, ArrayError> {
         if self.data.iter().all(|d| d.healthy()) {
             self.read_data_codeword(gstart, shards).await?;
             return Ok(true);
         }
 
-        let mut need_reconstruct = vec![false; self.data.len()];
+        debug_assert_eq!(need_reconstruct.len(), self.data.len());
+        need_reconstruct.fill(false);
         let mut any_reconstruct = false;
         for (i, d) in self.data.iter().enumerate() {
             if gstart >= d.len() {

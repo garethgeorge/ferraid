@@ -46,6 +46,107 @@ pub const MAX_IO_ALIGN: u32 = 65536;
 /// Default pool I/O alignment in bytes ([`BLOCK_ALIGN`] = 4096 B).
 pub const DEFAULT_IO_ALIGN: u32 = BLOCK_ALIGN as u32;
 
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+/// Encode `N` raw bytes into `M == 2 * N` lowercase ASCII hex bytes on the stack.
+#[inline]
+const fn encode_hex_slice<const N: usize, const M: usize>(src: &[u8; N]) -> [u8; M] {
+    assert!(M == N * 2);
+    let mut out = [0u8; M];
+    let mut i = 0;
+    while i < N {
+        let b = src[i];
+        out[i * 2] = HEX_LOWER[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX_LOWER[(b & 0x0f) as usize];
+        i += 1;
+    }
+    out
+}
+
+/// Encode 16 raw bytes into a 36-byte canonical lowercase hyphenated UUID (`8-4-4-4-12`).
+#[inline]
+const fn encode_uuid_36(bytes: &[u8; 16]) -> [u8; 36] {
+    let hex = encode_hex_slice::<16, 32>(bytes);
+    let mut out = [b'-'; 36];
+    let mut i = 0;
+    while i < 8 {
+        out[i] = hex[i];
+        i += 1;
+    }
+    let mut i = 0;
+    while i < 4 {
+        out[9 + i] = hex[8 + i];
+        out[14 + i] = hex[12 + i];
+        out[19 + i] = hex[16 + i];
+        i += 1;
+    }
+    let mut i = 0;
+    while i < 12 {
+        out[24 + i] = hex[20 + i];
+        i += 1;
+    }
+    out
+}
+
+/// Zero-allocation [`fmt::Display`] adapter formatting the first 12 lowercase
+/// hex characters (6 bytes) of a [`Guid`] or [`Hash128`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ShortHex([u8; 6]);
+
+impl ShortHex {
+    const fn from_16(bytes: &[u8; 16]) -> Self {
+        Self([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]])
+    }
+}
+
+impl fmt::Display for ShortHex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let buf = encode_hex_slice::<6, 12>(&self.0);
+        f.write_str(std::str::from_utf8(&buf).expect("ascii hex"))
+    }
+}
+
+impl fmt::Debug for ShortHex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ShortHex({self})")
+    }
+}
+
+/// Zero-allocation [`fmt::Display`] adapter formatting a [`Guid`] as
+/// `xxxx...yyyy` (first 4 and last 4 lowercase hex characters separated by ASCII
+/// `...`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ShortGuidEllipsis([u8; 2], [u8; 2]);
+
+impl ShortGuidEllipsis {
+    const fn from_16(bytes: &[u8; 16]) -> Self {
+        Self([bytes[0], bytes[1]], [bytes[14], bytes[15]])
+    }
+}
+
+impl fmt::Display for ShortGuidEllipsis {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let head = encode_hex_slice::<2, 4>(&self.0);
+        let tail = encode_hex_slice::<2, 4>(&self.1);
+        let mut buf = [b'.'; 11];
+        buf[0..4].copy_from_slice(&head);
+        buf[7..11].copy_from_slice(&tail);
+        f.write_str(std::str::from_utf8(&buf).expect("ascii hex"))
+    }
+}
+
+impl fmt::Debug for ShortGuidEllipsis {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ShortGuidEllipsis({self})")
+    }
+}
+
+fn write_guid_debug(type_name: &str, guid: &Guid, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let buf = encode_uuid_36(&guid.0);
+    let prefix = std::str::from_utf8(&buf[..13]).expect("ascii uuid");
+    write!(f, "{type_name}({prefix}…)")
+}
+
 /// A 128-bit hash (XXH3-128, little-endian raw bytes), serialized as 32
 /// lowercase hex characters in JSON and 16 raw LE bytes in binary headers.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -82,27 +183,47 @@ impl Hash128 {
         Ok(Self(out))
     }
 
+    /// Encode as 32 lowercase ASCII hex bytes on the stack (zero allocation).
+    pub const fn to_hex_bytes(&self) -> [u8; 32] {
+        encode_hex_slice::<16, 32>(&self.0)
+    }
+
     /// Format as 32 lowercase hex characters.
     pub fn to_hex(&self) -> String {
-        bytes_to_hex(&self.0)
+        let buf = self.to_hex_bytes();
+        std::str::from_utf8(&buf).expect("ascii hex").to_owned()
+    }
+
+    /// True iff this hash's 32-char bare hex representation starts with `prefix`
+    /// (ASCII case-insensitive, zero allocation).
+    pub fn starts_with_hex_prefix(&self, prefix: &str) -> bool {
+        let p = prefix.as_bytes();
+        p.len() <= 32 && self.to_hex_bytes()[..p.len()].eq_ignore_ascii_case(p)
+    }
+
+    /// Zero-allocation [`fmt::Display`] adapter for the first 12 lowercase hex characters.
+    pub const fn short_hex(&self) -> ShortHex {
+        ShortHex::from_16(&self.0)
     }
 }
 
 impl fmt::Debug for Hash128 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Hash128({}…)", &self.to_hex()[..12])
+        write!(f, "Hash128({}…)", self.short_hex())
     }
 }
 
 impl fmt::Display for Hash128 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_hex())
+        let buf = self.to_hex_bytes();
+        f.write_str(std::str::from_utf8(&buf).expect("ascii hex"))
     }
 }
 
 impl Serialize for Hash128 {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&self.to_hex())
+        let buf = self.to_hex_bytes();
+        s.serialize_str(std::str::from_utf8(&buf).expect("ascii hex"))
     }
 }
 
@@ -173,9 +294,34 @@ impl Guid {
         Ok(Self(out))
     }
 
+    /// Encode as 32 lowercase bare ASCII hex bytes on the stack (zero allocation).
+    pub const fn to_hex_bytes(&self) -> [u8; 32] {
+        encode_hex_slice::<16, 32>(&self.0)
+    }
+
     /// Format as 32 lowercase bare hex characters (no hyphens).
     pub fn to_hex(&self) -> String {
-        bytes_to_hex(&self.0)
+        let buf = self.to_hex_bytes();
+        std::str::from_utf8(&buf).expect("ascii hex").to_owned()
+    }
+
+    /// True iff this GUID's 32-char bare hex representation starts with `prefix`
+    /// (ASCII case-insensitive, bare hex without hyphens, zero allocation).
+    pub fn starts_with_hex_prefix(&self, prefix: &str) -> bool {
+        let p = prefix.as_bytes();
+        p.len() <= 32 && self.to_hex_bytes()[..p.len()].eq_ignore_ascii_case(p)
+    }
+
+    /// Zero-allocation [`fmt::Display`] adapter for the first 12 lowercase hex
+    /// characters (no hyphens, no ellipsis).
+    pub const fn short_hex(&self) -> ShortHex {
+        ShortHex::from_16(&self.0)
+    }
+
+    /// Zero-allocation [`fmt::Display`] adapter formatting as `xxxx...yyyy`
+    /// (first 4 and last 4 lowercase hex characters with ASCII `...`).
+    pub const fn short_ellipsis(&self) -> ShortGuidEllipsis {
+        ShortGuidEllipsis::from_16(&self.0)
     }
 }
 
@@ -206,38 +352,23 @@ fn decode_hex_pairs(hex: &[u8], out: &mut [u8], err: MetaError) -> Result<(), Me
     Ok(())
 }
 
-fn bytes_to_hex(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        s.push(char::from_digit((b >> 4) as u32, 16).expect("nibble"));
-        s.push(char::from_digit((b & 0x0f) as u32, 16).expect("nibble"));
-    }
-    s
-}
-
 impl fmt::Debug for Guid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Guid({}…)", &self.to_string()[..13])
+        write_guid_debug("Guid", self, f)
     }
 }
 
 impl fmt::Display for Guid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut s = String::with_capacity(36);
-        for (i, &b) in self.0.iter().enumerate() {
-            if i == 4 || i == 6 || i == 8 || i == 10 {
-                s.push('-');
-            }
-            s.push(char::from_digit((b >> 4) as u32, 16).expect("nibble"));
-            s.push(char::from_digit((b & 0x0f) as u32, 16).expect("nibble"));
-        }
-        f.write_str(&s)
+        let buf = encode_uuid_36(&self.0);
+        f.write_str(std::str::from_utf8(&buf).expect("ascii uuid"))
     }
 }
 
 impl Serialize for Guid {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&self.to_string())
+        let buf = encode_uuid_36(&self.0);
+        s.serialize_str(std::str::from_utf8(&buf).expect("ascii uuid"))
     }
 }
 
@@ -306,15 +437,38 @@ macro_rules! define_nonzero_guid {
                 self.0.as_bytes()
             }
 
+            /// Encode as 32 lowercase bare ASCII hex bytes on the stack (zero allocation).
+            pub const fn to_hex_bytes(&self) -> [u8; 32] {
+                self.0.to_hex_bytes()
+            }
+
             /// Format as 32 lowercase bare hex characters (no hyphens).
             pub fn to_hex(&self) -> String {
                 self.0.to_hex()
+            }
+
+            /// True iff this GUID's 32-char bare hex representation starts with `prefix`
+            /// (ASCII case-insensitive, bare hex without hyphens, zero allocation).
+            pub fn starts_with_hex_prefix(&self, prefix: &str) -> bool {
+                self.0.starts_with_hex_prefix(prefix)
+            }
+
+            /// Zero-allocation [`fmt::Display`] adapter for the first 12 lowercase hex
+            /// characters (no hyphens, no ellipsis).
+            pub const fn short_hex(&self) -> ShortHex {
+                self.0.short_hex()
+            }
+
+            /// Zero-allocation [`fmt::Display`] adapter formatting as `xxxx...yyyy`
+            /// (first 4 and last 4 lowercase hex characters with ASCII `...`).
+            pub const fn short_ellipsis(&self) -> ShortGuidEllipsis {
+                self.0.short_ellipsis()
             }
         }
 
         impl fmt::Debug for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(f, "{}({}…)", stringify!($name), &self.0.to_string()[..13])
+                write_guid_debug(stringify!($name), &self.0, f)
             }
         }
 
@@ -1126,8 +1280,8 @@ impl ArrayMeta {
         let mut seen_uuids = BTreeSet::new();
         seen_uuids.insert(self.array_guid.as_guid());
 
-        let mut seen_data_slots = BTreeSet::new();
-        let mut seen_parity_slots = BTreeSet::new();
+        let mut seen_data_slots = [0u64; 4];
+        let mut seen_parity_slots = 0u8;
 
         for m in &self.members {
             if !seen_uuids.insert(m.part_uuid.as_guid()) {
@@ -1144,18 +1298,24 @@ impl ArrayMeta {
 
             match m.role_spec {
                 MemberRoleSpec::Data { slot } => {
-                    if !seen_data_slots.insert(slot) {
+                    let s = slot.get();
+                    let word = (s / 64) as usize;
+                    let bit = 1u64 << (s % 64);
+                    if (seen_data_slots[word] & bit) != 0 {
                         return Err(MetaError::DuplicateMemberSlot(m.part_uuid));
                     }
+                    seen_data_slots[word] |= bit;
                 }
                 MemberRoleSpec::Parity {
                     kind,
                     intent_part_uuid,
                     ..
                 } => {
-                    if !seen_parity_slots.insert(kind) {
+                    let bit = 1u8 << (kind as u8);
+                    if (seen_parity_slots & bit) != 0 {
                         return Err(MetaError::DuplicateMemberSlot(m.part_uuid));
                     }
+                    seen_parity_slots |= bit;
                     if let Some(intent_uuid) = intent_part_uuid
                         && !seen_uuids.insert(intent_uuid.as_guid())
                     {
@@ -1236,27 +1396,35 @@ impl ArrayMeta {
         if let Some(m) = self.members.iter().find(|m| m.label() == spec) {
             return Ok(m.clone());
         }
+        let bad_spec = || {
+            format!(
+                "no member labelled '{spec}' (to address by PARTUUID, give at least 8 hex \
+                 characters of its prefix)"
+            )
+        };
         if !spec.is_ascii() {
-            return Err(format!(
-                "no member labelled '{spec}' (to address by PARTUUID, give at least 8 hex \
-                 characters of its prefix)"
-            ));
+            return Err(bad_spec());
         }
-        let hex: String = spec
-            .bytes()
-            .filter(|&b| b != b'-')
-            .map(|b| b.to_ascii_lowercase() as char)
-            .collect();
-        if hex.len() < 8 || hex.len() > 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(format!(
-                "no member labelled '{spec}' (to address by PARTUUID, give at least 8 hex \
-                 characters of its prefix)"
-            ));
+        let mut hex_buf = [0u8; 32];
+        let mut hex_len = 0usize;
+        for &b in spec.as_bytes() {
+            if b == b'-' {
+                continue;
+            }
+            if hex_len == 32 || !b.is_ascii_hexdigit() {
+                return Err(bad_spec());
+            }
+            hex_buf[hex_len] = b.to_ascii_lowercase();
+            hex_len += 1;
         }
+        if hex_len < 8 {
+            return Err(bad_spec());
+        }
+        let hex = std::str::from_utf8(&hex_buf[..hex_len]).expect("ascii hex");
         let hits: Vec<&MemberMeta> = self
             .members
             .iter()
-            .filter(|m| m.part_uuid.to_hex().starts_with(&hex))
+            .filter(|m| m.part_uuid.starts_with_hex_prefix(hex))
             .collect();
         match hits.len() {
             1 => Ok(hits[0].clone()),
@@ -1420,6 +1588,14 @@ mod tests {
         let s = u.to_string();
         assert_eq!(s, "66657272-6169-4469-8000-696e74656e74");
         assert_eq!(u.to_hex(), "66657272616944698000696e74656e74");
+        assert_eq!(&u.to_hex_bytes(), b"66657272616944698000696e74656e74");
+        assert_eq!(u.short_hex().to_string(), "666572726169");
+        assert_eq!(u.short_ellipsis().to_string(), "6665...6e74");
+        assert_eq!(format!("{u:?}"), "Guid(66657272-6169…)");
+        assert!(u.starts_with_hex_prefix("66657272"));
+        assert!(u.starts_with_hex_prefix("66657272616944698000696E74656E74"));
+        assert!(!u.starts_with_hex_prefix("66657273"));
+        assert!(!u.starts_with_hex_prefix("66657272616944698000696e74656e740"));
         assert_eq!(Guid::parse(&s), Ok(u));
         assert_eq!(s.parse::<Guid>(), Ok(u));
         assert_eq!(Guid::parse(&s.to_uppercase()), Ok(u));
@@ -1463,6 +1639,11 @@ mod tests {
         assert_eq!(Guid::from(pg), raw);
         assert_eq!(pg.as_bytes(), raw.as_bytes());
         assert_eq!(pg.to_hex(), raw.to_hex());
+        assert_eq!(pg.to_hex_bytes(), raw.to_hex_bytes());
+        assert_eq!(pg.short_hex().to_string(), "424242424242");
+        assert_eq!(pg.short_ellipsis().to_string(), "4242...4242");
+        assert_eq!(format!("{pg:?}"), "PoolGuid(42424242-4242…)");
+        assert!(pg.starts_with_hex_prefix("42424242"));
         assert_eq!(pg.to_string(), raw.to_string());
         assert_eq!(PoolGuid::parse(&raw.to_string()), Ok(pg));
         assert_eq!(raw.to_string().parse::<PoolGuid>(), Ok(pg));
@@ -1947,6 +2128,13 @@ mod tests {
         let h = Hash128(std::array::from_fn(|i| (i * 17) as u8));
         let hex = h.to_hex();
         assert_eq!(hex.len(), 32);
+        assert_eq!(h.to_string(), hex);
+        assert_eq!(&h.to_hex_bytes(), hex.as_bytes());
+        assert_eq!(h.short_hex().to_string(), &hex[..12]);
+        assert_eq!(format!("{h:?}"), format!("Hash128({}…)", &hex[..12]));
+        assert!(h.starts_with_hex_prefix(&hex[..12]));
+        assert!(h.starts_with_hex_prefix(&hex[..12].to_uppercase()));
+        assert!(!h.starts_with_hex_prefix("ffffffff"));
         assert_eq!(Hash128::parse(&hex).unwrap(), h);
         assert_eq!(Hash128::parse(&hex.to_uppercase()).unwrap(), h);
         assert_eq!(Hash128::parse(&hex[..31]), Err(MetaError::BadHash));

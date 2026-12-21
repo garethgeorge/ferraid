@@ -43,13 +43,13 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use ferraid_control::control::ipc;
 use ferraid_core::array::OpKind;
-use ferraid_proto::rpc::{RpcRequest, RpcResponse, StatusInfo};
+use ferraid_proto::rpc::{RpcRequest, RpcResponse};
 use ferraid_proto::status::ArrayState;
 use ferraid_test::array_rig::{ArrayRig, create_sized_file, data_backing_len};
 use ferraid_test::fs::{self, FsType};
 use ferraid_test::harness::{
-    DaemonChild, read_marker_flushed, stop_via_events, wait_devices_gone, wait_for_ping,
-    write_marker,
+    DaemonChild, DaemonOpts, read_marker_flushed, rpc_status, stop_via_events, wait_devices_gone,
+    wait_for_ping, wait_status, write_marker,
 };
 use ferraid_test::workload::{self, WorkloadConfig};
 
@@ -118,38 +118,6 @@ fn ferraid_binary() -> Result<PathBuf> {
         bin.display()
     );
     Ok(bin)
-}
-
-fn rpc_status(sock: &Path) -> Result<StatusInfo> {
-    match ipc::request(sock, &RpcRequest::Status).context("status rpc")? {
-        RpcResponse::Status(info) => Ok(info),
-        RpcResponse::Error { message, .. } => anyhow::bail!("status error: {message}"),
-        other => anyhow::bail!("unexpected status reply: {other:?}"),
-    }
-}
-
-/// Poll `Status` until `pred` holds (bounded).
-fn wait_status(
-    sock: &Path,
-    what: &str,
-    timeout: Duration,
-    pred: impl Fn(&StatusInfo) -> bool,
-) -> Result<StatusInfo> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let info = rpc_status(sock)?;
-        if pred(&info) {
-            return Ok(info);
-        }
-        anyhow::ensure!(
-            Instant::now() < deadline,
-            "timed out waiting for {what} (state {:?}, dirty {}, ops {:?})",
-            info.status.state,
-            info.status.dirty_regions,
-            info.status.ops
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
 }
 
 /// Kick a scrub and require it to repair no parity (invariant: post-recovery /
@@ -334,19 +302,14 @@ fn dm_mounted_xfs_daemon_crash_story() {
     };
 
     // ---- Phase 1: pool up, mkfs + mount + workload (which fsyncs) ----------
-    let mut daemon = DaemonChild::spawn(
-        &binary,
-        POOL,
-        &devices,
-        &run_dir,
-        &var_dir.join("pools"),
-        Some(&var_dir),
-        Some(socket.clone()),
-        1,
-        true,
-        false,
-        Duration::from_secs(600),
-    )
+    let host_config_dir = var_dir.join("pools");
+    let mut daemon = DaemonChild::spawn(DaemonOpts {
+        var_dir: Some(&var_dir),
+        fallback_socket: Some(socket.clone()),
+        require_socket: false,
+        timeout: Duration::from_secs(600),
+        ..DaemonOpts::new(&binary, POOL, &devices, &run_dir, &host_config_dir, 1)
+    })
     .expect("spawn daemon #1");
     wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #1");
     let vdev1 = PathBuf::from(daemon.vdev(0).to_string());
@@ -398,19 +361,13 @@ fn dm_mounted_xfs_daemon_crash_story() {
     drop(mount_live);
 
     // ---- Phase 3: restart (new device ids) + remount SAME filesystem -------
-    let daemon2 = DaemonChild::spawn(
-        &binary,
-        POOL,
-        &devices,
-        &run_dir,
-        &var_dir.join("pools"),
-        Some(&var_dir),
-        Some(socket.clone()),
-        1,
-        true,
-        false,
-        Duration::from_secs(600),
-    )
+    let daemon2 = DaemonChild::spawn(DaemonOpts {
+        var_dir: Some(&var_dir),
+        fallback_socket: Some(socket.clone()),
+        require_socket: false,
+        timeout: Duration::from_secs(600),
+        ..DaemonOpts::new(&binary, POOL, &devices, &run_dir, &host_config_dir, 1)
+    })
     .expect("spawn daemon #2");
     wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #2");
     let vdev2 = PathBuf::from(daemon2.vdev(0).to_string());
@@ -429,7 +386,7 @@ fn dm_mounted_xfs_daemon_crash_story() {
     );
 
     drop(mount2);
-    daemon2.stop(&socket).expect("clean stop");
+    daemon2.stop().expect("clean stop");
 }
 
 // ===========================================================================
@@ -520,20 +477,22 @@ fn dm_kill9_during_initial_recovery() {
     let mut num_vdevs = rig.data_paths.len();
 
     // ---- Phase 1: start #1 completes the initial sync; write marker; stop --
+    let host_config_dir = var_dir.join("pools");
     {
-        let daemon = DaemonChild::spawn(
-            &binary,
-            POOL,
-            &devices,
-            &run_dir,
-            &var_dir.join("pools"),
-            Some(&var_dir),
-            Some(socket.clone()),
-            num_vdevs,
-            true,
-            false,
-            Duration::from_secs(600),
-        )
+        let daemon = DaemonChild::spawn(DaemonOpts {
+            var_dir: Some(&var_dir),
+            fallback_socket: Some(socket.clone()),
+            require_socket: false,
+            timeout: Duration::from_secs(600),
+            ..DaemonOpts::new(
+                &binary,
+                POOL,
+                &devices,
+                &run_dir,
+                &host_config_dir,
+                num_vdevs,
+            )
+        })
         .expect("start #1");
         wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #1");
         assert!(
@@ -543,7 +502,7 @@ fn dm_kill9_during_initial_recovery() {
         );
         write_marker(Path::new(daemon.vdev(0)), REC_MARK_OFF, &marker)
             .expect("write durable marker through vdev0");
-        daemon.stop(&socket).expect("clean stop #1");
+        daemon.stop().expect("clean stop #1");
     }
 
     // ---- Re-dirty every region so start #2 runs a multi-second resync ------
@@ -558,19 +517,14 @@ fn dm_kill9_during_initial_recovery() {
 
     // ---- Phase 2: kill -9 MID-recovery, then restart to completion ---------
     {
-        let mut rec = DaemonChild::spawn(
-            &binary,
-            POOL,
-            &devices,
-            &run_dir,
-            &var_dir.join("pools"),
-            Some(&var_dir),
-            Some(socket.clone()),
-            0,
-            false,
-            false,
-            Duration::from_secs(60),
-        )
+        let mut rec = DaemonChild::spawn(DaemonOpts {
+            var_dir: Some(&var_dir),
+            fallback_socket: Some(socket.clone()),
+            require_online: false,
+            require_socket: false,
+            timeout: Duration::from_secs(60),
+            ..DaemonOpts::new(&binary, POOL, &devices, &run_dir, &host_config_dir, 0)
+        })
         .expect("start #2");
         wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #2");
         wait_recovering(&socket, Duration::from_secs(120)).expect("observe resync in flight");
@@ -579,19 +533,20 @@ fn dm_kill9_during_initial_recovery() {
         drop(rec); // frees the control socket for the restart
     }
 
-    let daemon3 = DaemonChild::spawn(
-        &binary,
-        POOL,
-        &devices,
-        &run_dir,
-        &var_dir.join("pools"),
-        Some(&var_dir),
-        Some(socket.clone()),
-        num_vdevs,
-        true,
-        false,
-        Duration::from_secs(600),
-    )
+    let daemon3 = DaemonChild::spawn(DaemonOpts {
+        var_dir: Some(&var_dir),
+        fallback_socket: Some(socket.clone()),
+        require_socket: false,
+        timeout: Duration::from_secs(600),
+        ..DaemonOpts::new(
+            &binary,
+            POOL,
+            &devices,
+            &run_dir,
+            &host_config_dir,
+            num_vdevs,
+        )
+    })
     .expect("restart #3");
     wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #3");
     assert!(
@@ -620,7 +575,7 @@ fn dm_kill9_during_initial_recovery() {
         marker,
         "the durable marker must survive the crash + re-run recovery"
     );
-    daemon3.stop(&socket).expect("clean stop #3");
+    daemon3.stop().expect("clean stop #3");
 
     // ---- Phase 3: the stop-mid-recovery leg (fresh full resync) ------------
     let added2 = scratch.join("added_stop.img");
@@ -631,19 +586,14 @@ fn dm_kill9_during_initial_recovery() {
     num_vdevs += 1;
 
     {
-        let rec = DaemonChild::spawn(
-            &binary,
-            POOL,
-            &devices,
-            &run_dir,
-            &var_dir.join("pools"),
-            Some(&var_dir),
-            Some(socket.clone()),
-            0,
-            false,
-            false,
-            Duration::from_secs(60),
-        )
+        let rec = DaemonChild::spawn(DaemonOpts {
+            var_dir: Some(&var_dir),
+            fallback_socket: Some(socket.clone()),
+            require_online: false,
+            require_socket: false,
+            timeout: Duration::from_secs(60),
+            ..DaemonOpts::new(&binary, POOL, &devices, &run_dir, &host_config_dir, 0)
+        })
         .expect("start #4");
         wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #4");
         wait_recovering(&socket, Duration::from_secs(120)).expect("observe resync #4");
@@ -654,19 +604,20 @@ fn dm_kill9_during_initial_recovery() {
     }
 
     // The next start redoes the aborted resync to completion.
-    let daemon5 = DaemonChild::spawn(
-        &binary,
-        POOL,
-        &devices,
-        &run_dir,
-        &var_dir.join("pools"),
-        Some(&var_dir),
-        Some(socket.clone()),
-        num_vdevs,
-        true,
-        false,
-        Duration::from_secs(600),
-    )
+    let daemon5 = DaemonChild::spawn(DaemonOpts {
+        var_dir: Some(&var_dir),
+        fallback_socket: Some(socket.clone()),
+        require_socket: false,
+        timeout: Duration::from_secs(600),
+        ..DaemonOpts::new(
+            &binary,
+            POOL,
+            &devices,
+            &run_dir,
+            &host_config_dir,
+            num_vdevs,
+        )
+    })
     .expect("restart #5");
     wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #5");
     assert!(
@@ -681,7 +632,7 @@ fn dm_kill9_during_initial_recovery() {
         marker,
         "the durable marker must survive the stop + redo recovery"
     );
-    daemon5.stop(&socket).expect("clean stop #5");
+    daemon5.stop().expect("clean stop #5");
 }
 
 /// Rebuild a device list as (all data-member backings, in their existing
@@ -729,19 +680,14 @@ fn dm_clear_idle_ticker() {
     let marker: Vec<u8> = (0..DWELL_MARK_LEN).map(|i| (i as u8) ^ 0x2D).collect();
 
     // Start #1 completes the initial sync and installs the ticker.
-    let daemon = DaemonChild::spawn(
-        &binary,
-        POOL,
-        &devices,
-        &run_dir,
-        &var_dir.join("pools"),
-        Some(&var_dir),
-        Some(socket.clone()),
-        1,
-        true,
-        false,
-        Duration::from_secs(600),
-    )
+    let host_config_dir = var_dir.join("pools");
+    let daemon = DaemonChild::spawn(DaemonOpts {
+        var_dir: Some(&var_dir),
+        fallback_socket: Some(socket.clone()),
+        require_socket: false,
+        timeout: Duration::from_secs(600),
+        ..DaemonOpts::new(&binary, POOL, &devices, &run_dir, &host_config_dir, 1)
+    })
     .expect("start #1");
     wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #1");
     let dev_ids = daemon.dev_ids();
@@ -781,19 +727,13 @@ fn dm_clear_idle_ticker() {
     drop(daemon);
     wait_devices_gone(&dev_ids, Duration::from_secs(15));
 
-    let daemon2 = DaemonChild::spawn(
-        &binary,
-        POOL,
-        &devices,
-        &run_dir,
-        &var_dir.join("pools"),
-        Some(&var_dir),
-        Some(socket.clone()),
-        1,
-        true,
-        false,
-        Duration::from_secs(600),
-    )
+    let daemon2 = DaemonChild::spawn(DaemonOpts {
+        var_dir: Some(&var_dir),
+        fallback_socket: Some(socket.clone()),
+        require_socket: false,
+        timeout: Duration::from_secs(600),
+        ..DaemonOpts::new(&binary, POOL, &devices, &run_dir, &host_config_dir, 1)
+    })
     .expect("restart #2");
     wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #2");
     let info = rpc_status(&socket).expect("status #2");
@@ -816,5 +756,5 @@ fn dm_clear_idle_ticker() {
         marker,
         "the flushed marker must survive an idle-then-crash cycle"
     );
-    daemon2.stop(&socket).expect("clean stop");
+    daemon2.stop().expect("clean stop");
 }

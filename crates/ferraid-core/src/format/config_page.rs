@@ -212,6 +212,15 @@ pub struct DecodedConfigPage {
     pub meta: ArrayMeta,
 }
 
+impl DecodedConfigPage {
+    /// True iff `self` and `other` carry the same [`ArrayMeta`] content
+    /// (`array_guid` from the page header plus the 128-bit `payload_hash` over
+    /// the canonical [`ConfigPayload`]).
+    pub fn same_content(&self, other: &Self) -> bool {
+        (self.meta.array_guid, self.payload_hash) == (other.meta.array_guid, other.payload_hash)
+    }
+}
+
 impl SealedRecord for DecodedConfigPage {
     type Wire = ConfigPage;
     type Context = Option<PoolGuid>;
@@ -637,33 +646,29 @@ pub struct ConfigInspectReport {
 pub async fn inspect_config_device<D: BlockDev>(dev: &D) -> DevResult<ConfigInspectReport> {
     let device_len_bytes = dev.len_bytes();
     let mut buf = AlignedBuf::new(PAGE_SIZE);
-    let mut statuses = Vec::with_capacity(2);
+    let mut slots = [SlotInspectStatus::OutOfRange, SlotInspectStatus::OutOfRange];
 
-    for slot_idx in 0..2usize {
+    for (slot_idx, slot_status) in slots.iter_mut().enumerate() {
         let off = (slot_idx * PAGE_SIZE) as u64;
         if device_len_bytes < off + PAGE_SIZE as u64 {
-            statuses.push(SlotInspectStatus::OutOfRange);
             continue;
         }
         dev.read_at(off, &mut buf).await?;
         let slice = buf.as_slice();
-        if is_all_zero(slice) {
-            statuses.push(SlotInspectStatus::Blank);
-            continue;
-        }
-        let Some(page) = SealedPage::open::<ConfigPage>(slice) else {
-            statuses.push(SlotInspectStatus::ChecksumMismatch);
-            continue;
+        *slot_status = if is_all_zero(slice) {
+            SlotInspectStatus::Blank
+        } else if let Some(page) = SealedPage::open::<ConfigPage>(slice) {
+            match page.decode_and_verify(None) {
+                Ok(decoded) => SlotInspectStatus::Valid(decoded),
+                Err(err) => SlotInspectStatus::Invalid {
+                    reason: err.to_string(),
+                },
+            }
+        } else {
+            SlotInspectStatus::ChecksumMismatch
         };
-        match page.decode_and_verify(None) {
-            Ok(decoded) => statuses.push(SlotInspectStatus::Valid(decoded)),
-            Err(err) => statuses.push(SlotInspectStatus::Invalid {
-                reason: err.to_string(),
-            }),
-        }
     }
 
-    let slots: [SlotInspectStatus; 2] = statuses.try_into().expect("exact two slots inspected");
     let mut active_slot: Option<usize> = None;
     let mut best_key: Option<(CommitPhase, u64, u64)> = None;
     for (idx, st) in slots.iter().enumerate() {
@@ -1238,5 +1243,41 @@ mod tests {
         let rep = block_on(inspect_config_device(&dev)).unwrap();
         assert!(matches!(rep.slots[0], SlotInspectStatus::Invalid { .. }));
         assert_eq!(rep.active_slot, Some(1));
+    }
+
+    #[test]
+    fn same_content_distinguishes_array_guid_even_with_identical_payload() {
+        let meta_a = sample_meta();
+        let mut meta_b = meta_a.clone();
+        meta_b.array_guid = pool_guid(0xBB);
+
+        let page_a =
+            ConfigPage::try_from_meta(&meta_a, 3, 1, CommitPhase::Committed, Hash128::ZERO)
+                .unwrap()
+                .decode_and_verify(None)
+                .unwrap();
+        let page_a2 =
+            ConfigPage::try_from_meta(&meta_a, 3, 2, CommitPhase::Committed, Hash128::ZERO)
+                .unwrap()
+                .decode_and_verify(None)
+                .unwrap();
+        let page_b =
+            ConfigPage::try_from_meta(&meta_b, 3, 1, CommitPhase::Committed, Hash128::ZERO)
+                .unwrap()
+                .decode_and_verify(None)
+                .unwrap();
+
+        assert_eq!(page_a.payload_hash, page_b.payload_hash);
+        assert!(page_a.same_content(&page_a2));
+        assert!(!page_a.same_content(&page_b));
+
+        let mut meta_c = meta_a.clone();
+        meta_c.array_name = pool_name("other-pool");
+        let page_c =
+            ConfigPage::try_from_meta(&meta_c, 3, 1, CommitPhase::Committed, Hash128::ZERO)
+                .unwrap()
+                .decode_and_verify(None)
+                .unwrap();
+        assert!(!page_a.same_content(&page_c));
     }
 }

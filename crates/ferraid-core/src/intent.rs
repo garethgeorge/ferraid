@@ -98,7 +98,7 @@ use std::ops::Range;
 use zerocopy::little_endian::{U16, U32, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
-use crate::bitset::Bitset;
+use crate::bitset::{Bitset, bit_index};
 use crate::blockdev::{AlignedBuf, BlockDev, BufPool, DevError};
 use crate::format::ab_pair::AbPair;
 use crate::format::sealed::{
@@ -225,11 +225,6 @@ pub const fn device_len_required(region_count: u64) -> u64 {
 /// Device page number of bitmap `pair`, slot `slot` (0 = A, 1 = B).
 const fn bitmap_page_no(pair: u64, slot: u8) -> u64 {
     2 + 2 * pair + slot as u64
-}
-
-/// The `(byte, bit-mask)` of region `r` in the flat bitmap.
-const fn bit_index(r: u64) -> (usize, u8) {
-    ((r / 8) as usize, 1u8 << (r % 8))
 }
 
 /// Byte range of the flat bitmap covered by bitmap `pair` (the last pair may
@@ -519,9 +514,10 @@ struct PersistJobGuard<'a> {
 
 impl Drop for PersistJobGuard<'_> {
     fn drop(&mut self) {
-        let mut pool = self.pool.borrow_mut();
-        for (_, buf) in self.jobs.drain(..) {
-            pool.put(buf);
+        if let Ok(mut pool) = self.pool.try_borrow_mut() {
+            for (_, buf) in self.jobs.drain(..) {
+                pool.put(buf);
+            }
         }
     }
 }
@@ -594,8 +590,8 @@ impl State {
                 if r / REGIONS_PER_PAGE != k {
                     continue;
                 }
-                let local_byte = (r / 8) as usize - start;
-                let mask = 1u8 << (r % 8);
+                let (byte, mask) = bit_index(r);
+                let local_byte = byte - start;
                 match op {
                     BitOp::Set => page.bits[local_byte] |= mask,
                     BitOp::Clear => page.bits[local_byte] &= !mask,
@@ -670,11 +666,11 @@ async fn read_image<D: BlockDev>(dev: &D) -> Result<Option<IntentImage>, IntentE
                 // epoch=0 so the next write targets slot 0 at epoch 1.
                 invalid_pairs += 1;
                 bitmap_pairs.push(AbPair::new(page_a, page_b, 1, 0));
-                let region_start = k * REGIONS_PER_PAGE;
+                bits[start..end].fill(0xFF);
                 let region_end = ((k + 1) * REGIONS_PER_PAGE).min(region_count);
-                for r in region_start..region_end {
-                    let (byte, mask) = bit_index(r);
-                    bits[byte] |= mask;
+                let rem = (region_end % 8) as u32;
+                if rem != 0 && end > start {
+                    bits[end - 1] &= (1u8 << rem) - 1;
                 }
             }
         }
@@ -807,6 +803,11 @@ impl<D: BlockDev> IntentLog<D> {
     /// Whether `region` is dirty in RAM (a set bit always means durable-dirty).
     pub fn is_dirty(&self, region: u64) -> bool {
         self.state.borrow().bits.get(region)
+    }
+
+    /// True iff at least one region is currently dirty in RAM (O(1), zero allocation).
+    pub fn has_dirty_regions(&self) -> bool {
+        !self.state.borrow().bits.is_empty()
     }
 
     /// All dirty regions, ascending — the recovery work list.
@@ -1392,11 +1393,13 @@ mod tests {
         let log = block_on(IntentLog::create(dev.clone(), params.clone())).unwrap();
         assert!(log.was_clean_shutdown());
         assert!(!log.is_dirty(0));
+        assert!(!log.has_dirty_regions());
 
         // Marking a region dirty transitions was_clean_shutdown -> false.
         block_on(log.mark_dirty(0..1)).unwrap();
         assert!(!log.was_clean_shutdown());
         assert!(log.is_dirty(0));
+        assert!(log.has_dirty_regions());
 
         // Setting clean shutdown while dirty regions remain MUST be rejected.
         assert_eq!(
@@ -1407,6 +1410,7 @@ mod tests {
         // Clearing all dirty regions allows set_clean_shutdown -> true;
         // marking dirty again transitions was_clean_shutdown -> false.
         block_on(log.clear_dirty(&[0])).unwrap();
+        assert!(!log.has_dirty_regions());
         block_on(log.set_clean_shutdown()).unwrap();
         assert!(log.was_clean_shutdown());
         block_on(log.mark_dirty(1..2)).unwrap();

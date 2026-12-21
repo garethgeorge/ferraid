@@ -1,5 +1,8 @@
+#[cfg(test)]
 use std::fs::{File, OpenOptions};
+#[cfg(test)]
 use std::os::unix::fs::FileExt;
+#[cfg(test)]
 use std::path::Path;
 use tempfile::TempDir;
 
@@ -7,31 +10,38 @@ use ferraid_core::array::{ArrayStats, DiskHealth};
 use ferraid_core::disk::DiskMetrics;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::meta::{Guid, MemberRole, MemberState};
+#[cfg(test)]
 use ferraid_datapath::disk::gpt::{
     GptPartition, LINUX_FILESYSTEM_TYPE_GUID_BYTES, generate_gpt_uuid, write_gpt_layout,
 };
+#[cfg(test)]
 use ferraid_datapath::disk::pool_lock::{RuntimeMeta, meta_json_path, write_runtime_meta};
-use ferraid_proto::rpc::{LatencyHist, PROTOCOL_VERSION, StatusInfo, VdevStatus};
+#[cfg(test)]
+use ferraid_proto::rpc::PROTOCOL_VERSION;
+use ferraid_proto::rpc::{LatencyHist, StatusInfo, VdevStatus};
 use ferraid_proto::status::{ArrayState, ArrayStatus, MemberStatus, MetadataStatus};
 
+#[cfg(test)]
 pub(crate) fn tempdir() -> TempDir {
     tempfile::tempdir().unwrap()
 }
 
 /// Short directory under `/tmp` so `<run_dir>/pools/<32-hex-guid>/admin.sock`
 /// stays strictly under Linux's 108-byte `SUN_LEN` limit.
-pub(crate) fn short_tempdir() -> TempDir {
+pub fn short_tempdir() -> TempDir {
     tempfile::Builder::new()
         .prefix("fr-")
         .tempdir_in("/tmp")
         .unwrap()
 }
 
+#[cfg(test)]
 pub(crate) fn make_disk(path: &Path, len: u64) {
     let f = File::create(path).unwrap();
     f.set_len(len).unwrap();
 }
 
+#[cfg(test)]
 pub(crate) fn make_gpt_disk(path: &Path, len: u64, label: &str) -> (String, String, [u8; 128]) {
     make_disk(path, len);
     let total_lbas = len / 512;
@@ -40,6 +50,7 @@ pub(crate) fn make_gpt_disk(path: &Path, len: u64, label: &str) -> (String, Stri
     write_test_gpt_p1(path, len, first_lba, last_lba, 0, label)
 }
 
+#[cfg(test)]
 pub(crate) fn stamp_xfs_magic(path: &Path, offset: u64, uuid: &[u8; 16]) {
     let f = OpenOptions::new()
         .read(true)
@@ -51,6 +62,7 @@ pub(crate) fn stamp_xfs_magic(path: &Path, offset: u64, uuid: &[u8; 16]) {
     f.sync_data().unwrap();
 }
 
+#[cfg(test)]
 pub(crate) fn write_test_runtime_meta(run_dir: &Path, guid: Guid, pool_name: &str, pid: u32) {
     write_runtime_meta(
         &meta_json_path(run_dir, guid),
@@ -69,6 +81,7 @@ pub(crate) fn write_test_runtime_meta(run_dir: &Path, guid: Guid, pool_name: &st
 /// Write a valid single-partition (Linux filesystem) UEFI GPT on a 512-byte
 /// LBS regular file for `--keep-existing-data` tests.
 /// Returns `(disk_guid_str, p1_part_uuid_str, p1_entry_bytes)`.
+#[cfg(test)]
 pub(crate) fn write_test_gpt_p1(
     path: &Path,
     dev_len: u64,
@@ -105,7 +118,7 @@ pub(crate) fn write_test_gpt_p1(
     )
 }
 
-pub(crate) fn sample_member_status(
+pub fn sample_member_status(
     guid_byte: u8,
     role: MemberRole,
     idx: u32,
@@ -130,7 +143,7 @@ pub(crate) fn sample_member_status(
     }
 }
 
-pub(crate) fn sample_array_status(name: &str, guid: Guid) -> ArrayStatus {
+pub fn sample_array_status(name: &str, guid: Guid) -> ArrayStatus {
     ArrayStatus {
         array_name: name.into(),
         array_guid: guid,
@@ -151,7 +164,7 @@ pub(crate) fn sample_array_status(name: &str, guid: Guid) -> ArrayStatus {
     }
 }
 
-pub(crate) fn sample_status_info() -> StatusInfo {
+pub fn sample_status_info() -> StatusInfo {
     let mut guest_read_lat = LatencyHist::default();
     guest_read_lat.record_us(120);
     let mut guest_write_lat = LatencyHist::default();

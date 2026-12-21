@@ -31,7 +31,7 @@ const fn bytes_for(len: u64) -> usize {
 }
 
 /// `(byte, bit-mask)` of bit `r` in the LSB-first layout.
-const fn bit_index(r: u64) -> (usize, u8) {
+pub(crate) const fn bit_index(r: u64) -> (usize, u8) {
     ((r / 8) as usize, 1u8 << (r % 8))
 }
 
@@ -248,23 +248,14 @@ impl Iterator for Ones<'_> {
     fn next(&mut self) -> Option<u64> {
         while self.next < self.len {
             let byte = (self.next / 8) as usize;
-            let b = self.bits[byte];
-            if b == 0 {
-                // Skip the whole empty byte.
-                self.next = (byte as u64 + 1) * 8;
-                continue;
+            let offset = (self.next % 8) as u32;
+            let masked = self.bits[byte] & (!0u8 << offset);
+            if masked != 0 {
+                let r = (byte as u64) * 8 + masked.trailing_zeros() as u64;
+                self.next = r + 1;
+                return Some(r);
             }
-            // Scan remaining bits of this byte.
-            let end = ((byte as u64 + 1) * 8).min(self.len);
-            while self.next < end {
-                let bit = (self.next % 8) as u8;
-                if b & (1u8 << bit) != 0 {
-                    let r = self.next;
-                    self.next += 1;
-                    return Some(r);
-                }
-                self.next += 1;
-            }
+            self.next = (byte as u64 + 1) * 8;
         }
         None
     }

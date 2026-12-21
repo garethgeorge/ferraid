@@ -255,7 +255,7 @@ pub fn select_pool(
             }
             let available: Vec<String> = by_guid
                 .iter()
-                .map(|(g, p)| format!("{} ({}…)", p.meta.array_name, &g.to_hex()[..12]))
+                .map(|(g, p)| format!("{} ({}…)", p.meta.array_name, g.short_hex()))
                 .collect();
             return Err(PoolSelectError::NotFound(format!(
                 "no pool matching '{selector}' found; available pools: {}",
@@ -266,7 +266,7 @@ pub fn select_pool(
         n => {
             let names: Vec<String> = matches
                 .iter()
-                .map(|(g, _)| format!("{}…", &g.to_hex()[..12]))
+                .map(|(g, _)| format!("{}…", g.short_hex()))
                 .collect();
             return Err(PoolSelectError::Ambiguous(format!(
                 "pool selector '{selector}' is ambiguous across {n} pools ({})",
@@ -345,7 +345,7 @@ pub fn locate_pool_devices(
         0 => {
             let names: Vec<String> = pools
                 .iter()
-                .map(|(guid, p)| format!("{} ({}…)", p.meta.array_name, &guid.to_hex()[..12]))
+                .map(|(guid, p)| format!("{} ({}…)", p.meta.array_name, guid.short_hex()))
                 .collect();
             return Err(PoolSelectError::NotFound(format!(
                 "no pool named '{selector}' found under {where_desc}; available pools: {}",
@@ -359,7 +359,7 @@ pub fn locate_pool_devices(
                  pass the member devices explicitly with --device",
                 matches
                     .iter()
-                    .map(|(g, _)| format!("{}…", &g.to_hex()[..12]))
+                    .map(|(g, _)| format!("{}…", g.short_hex()))
                     .collect::<Vec<_>>()
                     .join(", ")
             ))

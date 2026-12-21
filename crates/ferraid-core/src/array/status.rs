@@ -23,6 +23,20 @@ pub enum OpKind {
 }
 
 impl OpKind {
+    /// Total number of [`OpKind`] variants (for fixed-size `[T; OpKind::COUNT]` tables).
+    pub const COUNT: usize = 5;
+
+    /// Zero-based slot index in `0..Self::COUNT` for fixed-size tables.
+    pub const fn index(self) -> usize {
+        match self {
+            OpKind::Recovery => 0,
+            OpKind::Rebuild => 1,
+            OpKind::Scrub => 2,
+            OpKind::Verify => 3,
+            OpKind::IdleClear => 4,
+        }
+    }
+
     /// Human-readable lowercase name (`"recovery"`, `"rebuild"`, ...).
     pub fn name(&self) -> &'static str {
         match self {
@@ -150,5 +164,24 @@ mod tests {
         assert_eq!(s.items, vec![0, 1, 2]);
         assert_eq!(s.dropped, 2);
         assert_eq!(s.total(), 5);
+    }
+
+    #[test]
+    fn op_kind_index_covers_zero_to_count_uniquely() {
+        let all = [
+            OpKind::Recovery,
+            OpKind::Rebuild,
+            OpKind::Scrub,
+            OpKind::Verify,
+            OpKind::IdleClear,
+        ];
+        assert_eq!(all.len(), OpKind::COUNT);
+        let mut seen = [false; OpKind::COUNT];
+        for (expected, kind) in all.into_iter().enumerate() {
+            assert_eq!(kind.index(), expected);
+            assert!(!seen[kind.index()]);
+            seen[kind.index()] = true;
+        }
+        assert!(seen.into_iter().all(|v| v));
     }
 }

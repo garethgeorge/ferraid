@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+test-utils = ["dep:tempfile"]
+
 [dependencies]
 ferraid-core = { workspace = true }
 ferraid-proto = { workspace = true }
@@ -16,8 +19,10 @@ libc = { workspace = true }
 log = { workspace = true }
 smol = { workspace = true }
 event-listener = { workspace = true }
+tempfile = { workspace = true, optional = true }
 
 [dev-dependencies]
+ferraid-control = { path = ".", features = ["test-utils"] }
 ferraid-datapath = { workspace = true, features = ["test-utils"] }
 sha2 = { workspace = true }
 tempfile = { workspace = true }

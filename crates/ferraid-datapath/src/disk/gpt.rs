@@ -120,12 +120,10 @@ pub const LINUX_SWAP_TYPE_GUID_BYTES: [u8; 16] = [
     0x6D, 0xFD, 0x57, 0x06, 0xAB, 0xA4, 0xC4, 0x43, 0x84, 0xE5, 0x09, 0x33, 0xC8, 0x4B, 0x4F, 0x4F,
 ];
 
-/// True when `type_guid` is a Ferraid internal type (parity/meta/intent) or a
-/// firmware/non-data system partition type (ESP, BIOS Boot, MSR, Linux Swap)
-/// that must never be auto-selected as an adoptable data payload.
-pub fn is_non_adoptable_gpt_type(type_guid: &[u8; 16]) -> bool {
-    *type_guid == FERRAID_PARITY_TYPE_GUID_BYTES
-        || *type_guid == FERRAID_META_TYPE_GUID_BYTES
+/// True when `type_guid` is a Ferraid metadata/intent type or a
+/// firmware/non-data system partition type (ESP, BIOS Boot, MSR, Linux Swap).
+pub fn is_system_or_ferraid_meta_gpt_type(type_guid: &[u8; 16]) -> bool {
+    *type_guid == FERRAID_META_TYPE_GUID_BYTES
         || *type_guid == FERRAID_INTENT_TYPE_GUID_BYTES
         || *type_guid == EFI_SYSTEM_TYPE_GUID_BYTES
         || *type_guid == BIOS_BOOT_TYPE_GUID_BYTES
@@ -133,34 +131,19 @@ pub fn is_non_adoptable_gpt_type(type_guid: &[u8; 16]) -> bool {
         || *type_guid == LINUX_SWAP_TYPE_GUID_BYTES
 }
 
+/// True when `type_guid` is a Ferraid internal type (parity/meta/intent) or a
+/// firmware/non-data system partition type (ESP, BIOS Boot, MSR, Linux Swap)
+/// that must never be auto-selected as an adoptable data payload.
+pub fn is_non_adoptable_gpt_type(type_guid: &[u8; 16]) -> bool {
+    *type_guid == FERRAID_PARITY_TYPE_GUID_BYTES || is_system_or_ferraid_meta_gpt_type(type_guid)
+}
+
 /// Parse a canonical hyphenated GUID (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`)
 /// into its 16-byte UEFI GPT mixed-endian representation (first three groups
 /// little-endian, last two big-endian).
 #[cfg(test)]
 fn parse_gpt_guid(s: &str) -> Option<[u8; 16]> {
-    let b = s.as_bytes();
-    if b.len() != 36 || b[8] != b'-' || b[13] != b'-' || b[18] != b'-' || b[23] != b'-' {
-        return None;
-    }
-    let hex_byte = |hi: u8, lo: u8| -> Option<u8> {
-        let nibble = |c: u8| match c {
-            b'0'..=b'9' => Some(c - b'0'),
-            b'a'..=b'f' => Some(c - b'a' + 10),
-            b'A'..=b'F' => Some(c - b'A' + 10),
-            _ => None,
-        };
-        Some((nibble(hi)? << 4) | nibble(lo)?)
-    };
-    let mut raw = [0u8; 16];
-    let offsets = [0, 2, 4, 6, 9, 11, 14, 16, 19, 21, 24, 26, 28, 30, 32, 34];
-    for (dst, &off) in raw.iter_mut().zip(offsets.iter()) {
-        *dst = hex_byte(b[off], b[off + 1])?;
-    }
-    // GPT mixed-endian: reverse groups 0..4, 4..6, 6..8; keep 8..16 big-endian.
-    raw[0..4].reverse();
-    raw[4..6].reverse();
-    raw[6..8].reverse();
-    Some(raw)
+    Guid::parse(s).ok().map(guid_to_gpt_bytes)
 }
 
 /// Format a 16-byte UEFI GPT mixed-endian GUID into canonical lowercase
@@ -176,6 +159,12 @@ pub fn gpt_bytes_to_guid(bytes: &[u8; 16]) -> Guid {
     g[4..6].reverse();
     g[6..8].reverse();
     Guid(g)
+}
+
+/// Convert a canonical big-endian [`Guid`] to its 16-byte UEFI GPT mixed-endian
+/// representation (symmetric byte-swap with [`gpt_bytes_to_guid`]).
+pub fn guid_to_gpt_bytes(guid: Guid) -> [u8; 16] {
+    gpt_bytes_to_guid(&guid.0).0
 }
 
 /// Linux `BLKRRPART` ioctl (`_IO(0x12, 95)`): instruct kernel to re-read partition table.
@@ -889,7 +878,7 @@ pub fn probe_gpt_from<R: ReadAt + ?Sized>(
     dev_len: u64,
     logical_bs: u64,
 ) -> Result<GptProbe> {
-    if !(512..=4096).contains(&logical_bs) || !logical_bs.is_power_of_two() {
+    if validate_logical_bs(logical_bs).is_err() {
         return Ok(GptProbe {
             primary_sig: false,
             backup_sig: false,
@@ -1685,13 +1674,13 @@ mod tests {
             assert_eq!(dp1.first_lba, pp1.first_lba);
             assert_eq!(dp1.last_lba, pp1.last_lba);
             assert_eq!(dp1.len_bytes(lbs), pp1.len_bytes(lbs));
-            assert_eq!(pp1.len_bytes(lbs) % GPT_ALIGN_1MIB, 0);
+            assert!(pp1.len_bytes(lbs).is_multiple_of(GPT_ALIGN_1MIB));
 
             assert_eq!(dp2.first_lba, pp2.first_lba);
             assert_eq!(dp2.last_lba, pp2.last_lba);
             assert_eq!(pp2.first_lba, pp1.last_lba + 1);
             assert_eq!(pp2.len_bytes(lbs), DEFAULT_META_PARTITION_BYTES);
-            assert_eq!(pp2.start_bytes(lbs) % GPT_ALIGN_1MIB, 0);
+            assert!(pp2.start_bytes(lbs).is_multiple_of(GPT_ALIGN_1MIB));
 
             // Backup GPT stays completely intact above metadata partition.
             let (_, last_usable) = usable_lba_bounds(dev_len, lbs).unwrap();
