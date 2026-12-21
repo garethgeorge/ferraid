@@ -675,7 +675,6 @@ impl PlanCas {
         &self,
         live_guid: Option<Guid>,
         live_seqno: u64,
-        live_parity_cover: u64,
     ) -> Result<(), PlanError> {
         if let (Some(exp), Some(got)) = (self.pool_guid, live_guid)
             && exp != got
@@ -685,13 +684,7 @@ impl PlanCas {
                 current: format!("guid:{got}"),
             }));
         }
-        let live = derive_offline_plan(
-            &self.action,
-            &self.extra_paths,
-            live_seqno,
-            live_guid,
-            live_parity_cover,
-        )?;
+        let live = derive_offline_plan(&self.action, &self.extra_paths, live_seqno, live_guid, 0)?;
         verify_stateless_plan(&live.plan, &self.plan_hash, self.seqno, &self.confirm)
     }
 }
@@ -1101,17 +1094,17 @@ mod tests {
         );
 
         // Matching live state passes.
-        assert!(cas.verify_under_lock(Some(guid), 4, 65536).is_ok());
+        assert!(cas.verify_under_lock(Some(guid), 4).is_ok());
 
         // Seqno drift -> PlanError::StalePlan.
         assert!(matches!(
-            cas.verify_under_lock(Some(guid), 5, 65536),
+            cas.verify_under_lock(Some(guid), 5),
             Err(PlanError::StalePlan(_))
         ));
 
         // Pool GUID drift -> PlanError::StalePlan.
         assert!(matches!(
-            cas.verify_under_lock(Some(Guid([0x44; 16])), 4, 65536),
+            cas.verify_under_lock(Some(Guid([0x44; 16])), 4),
             Err(PlanError::StalePlan(_))
         ));
 
@@ -1121,7 +1114,7 @@ mod tests {
             f.write_all_at(b"XFSB", 0).unwrap();
         }
         assert!(matches!(
-            cas.verify_under_lock(Some(guid), 4, 65536),
+            cas.verify_under_lock(Some(guid), 4),
             Err(PlanError::StalePlan(_))
         ));
 

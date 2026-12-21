@@ -539,12 +539,13 @@ fn probe_quiesced_vdev(
 ///    deletes fresh `UBLK_DEV_F_ADD_DEV` devices asynchronously before drop).
 /// 3. Pass 2: `del_dev_async_with_fallback()` across `del_ids`.
 ///
-/// Returns `(killed, deleted)`.
+/// Returns `(killed, deleted, del_errors)` where `del_errors` collects any
+/// non-`ENODEV`/`ENOENT` deletion failures (e.g., `EPERM`, `EBUSY`).
 fn teardown_ublk_devices(
     kill_ids: &[i32],
     del_ids: &[i32],
     between_kill_and_del: impl FnOnce(),
-) -> (usize, usize) {
+) -> (usize, usize, Vec<(i32, libublk::UblkError)>) {
     let mut killed = 0usize;
     let mut cached_ctrls: Vec<(i32, UblkCtrl)> = Vec::new();
     for &dev_id in kill_ids {
@@ -568,6 +569,7 @@ fn teardown_ublk_devices(
     between_kill_and_del();
 
     let mut deleted = 0usize;
+    let mut del_errors: Vec<(i32, libublk::UblkError)> = Vec::new();
     for &dev_id in del_ids {
         if dev_id < 0 {
             continue;
@@ -579,16 +581,24 @@ fn teardown_ublk_devices(
                 Ok(ctrl) => super::del_dev_async_with_fallback(&ctrl, dev_id),
                 Err(e) => {
                     log::debug!("teardown ublk {dev_id}: open ctrl for del: {e}");
+                    if !super::is_ublk_not_found(&e) {
+                        del_errors.push((dev_id, e));
+                    }
                     continue;
                 }
             }
         };
         match res {
             Ok(_) => deleted += 1,
-            Err(e) => log::debug!("teardown ublk {dev_id}: del_dev_async: {e}"),
+            Err(e) => {
+                log::debug!("teardown ublk {dev_id}: del_dev_async: {e}");
+                if !super::is_ublk_not_found(&e) {
+                    del_errors.push((dev_id, e));
+                }
+            }
         }
     }
-    (killed, deleted)
+    (killed, deleted, del_errors)
 }
 
 fn teardown_attached_vdevs(vdevs: &[VdevInfo], dev_threads: &mut Vec<JoinHandle<()>>) {
@@ -627,14 +637,51 @@ pub fn force_delete_quiesced_vdevs(
     force_delete_quiesced_vdevs_inner(table)
 }
 
+/// Like [`force_delete_quiesced_vdevs`], returning an error if any device
+/// deletion failed for a reason other than `ENODEV`/`ENOENT` (e.g. `EPERM` or
+/// `EBUSY`), so callers keep `ublk.json` intact for retry (`F-6`).
+pub fn force_delete_quiesced_vdevs_checked(
+    table: &UblkRecoveryTable,
+    _lock: &crate::disk::pool_lock::PoolLockGuard,
+) -> Result<usize> {
+    let (deleted, mut del_errors) = force_delete_quiesced_vdevs_report(table);
+    if !del_errors.is_empty() {
+        let failed_count = del_errors.len();
+        let detail = del_errors
+            .iter()
+            .map(|(id, e)| format!("ublk {id}: {e}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let (_, first_err) = del_errors.remove(0);
+        let err: anyhow::Error = match first_err {
+            libublk::UblkError::IOError(io_err) => io_err.into(),
+            other => other.into(),
+        };
+        return Err(err).with_context(|| {
+            format!(
+                "failed to delete {failed_count} quiesced ublk device(s) for pool {} ({detail}); \
+                 keeping ublk.json intact for retry",
+                table.pool_guid
+            )
+        });
+    }
+    Ok(deleted)
+}
+
 fn force_delete_quiesced_vdevs_inner(table: &UblkRecoveryTable) -> usize {
+    force_delete_quiesced_vdevs_report(table).0
+}
+
+fn force_delete_quiesced_vdevs_report(
+    table: &UblkRecoveryTable,
+) -> (usize, Vec<(i32, libublk::UblkError)>) {
     let ids: Vec<i32> = table
         .devices
         .iter()
         .filter(|e| e.dev_id >= 0)
         .map(|e| e.dev_id)
         .collect();
-    let (killed, deleted) = teardown_ublk_devices(&ids, &ids, || {});
+    let (killed, deleted, del_errors) = teardown_ublk_devices(&ids, &ids, || {});
 
     if !table.devices.is_empty() {
         log::info!(
@@ -643,7 +690,7 @@ fn force_delete_quiesced_vdevs_inner(table: &UblkRecoveryTable) -> usize {
             table.devices.len()
         );
     }
-    deleted
+    (deleted, del_errors)
 }
 
 /// A running array: the coordinator plus one ublk device per data disk.

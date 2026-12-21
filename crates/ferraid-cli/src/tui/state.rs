@@ -342,6 +342,11 @@ impl PoolSession {
     }
 }
 
+/// Minimum terminal dimensions required to render the full dashboard and
+/// confirmation modals.
+pub const MIN_TUI_WIDTH: u16 = 20;
+pub const MIN_TUI_HEIGHT: u16 = 10;
+
 /// Root TUI application state.
 pub struct AppState {
     pub pools: Vec<PoolSession>,
@@ -355,6 +360,7 @@ pub struct AppState {
     pub modal: Option<ConfirmModal>,
     pub footer_notice: Option<FooterNotice>,
     pub pending_action: Option<String>,
+    pub terminal_too_small: bool,
     pub should_quit: bool,
 }
 
@@ -379,6 +385,7 @@ impl AppState {
             modal: None,
             footer_notice: None,
             pending_action: None,
+            terminal_too_small: false,
             should_quit: false,
         }
     }
@@ -413,11 +420,44 @@ impl AppState {
         }
     }
 
-    pub fn mark_pool_read_only(&mut self, pool_idx: usize) {
+    /// Latch `peer_read_only` for `pool_idx` without clobbering any active
+    /// footer notice (used when the poller connects over `mon.sock`).
+    pub fn latch_pool_read_only(&mut self, pool_idx: usize) {
         if let Some(pool) = self.pools.get_mut(pool_idx) {
             pool.peer_read_only = true;
         }
+    }
+
+    pub fn mark_pool_read_only(&mut self, pool_idx: usize) {
+        self.latch_pool_read_only(pool_idx);
         self.footer_notice = Some(FooterNotice::read_only(READ_ONLY_NOTICE));
+    }
+
+    /// Update the known terminal viewport size; dismisses any open modal when
+    /// the viewport shrinks below [`MIN_TUI_WIDTH`] × [`MIN_TUI_HEIGHT`] so an
+    /// invisible confirmation prompt can never be confirmed blindly.
+    pub fn set_terminal_size(&mut self, width: u16, height: u16) {
+        self.terminal_too_small = width < MIN_TUI_WIDTH || height < MIN_TUI_HEIGHT;
+        if self.terminal_too_small {
+            self.modal = None;
+        }
+    }
+
+    fn check_action_ready(&mut self) -> bool {
+        let Some(pool) = self.current_pool() else {
+            return false;
+        };
+        if pool.peer_read_only {
+            self.footer_notice = Some(FooterNotice::read_only(READ_ONLY_NOTICE));
+            return false;
+        }
+        if let Some(ref label) = self.pending_action {
+            self.footer_notice = Some(FooterNotice::info(format!(
+                "action already in progress ({label})"
+            )));
+            return false;
+        }
+        true
     }
 
     fn clamp_selected_disk(&mut self) {
@@ -442,12 +482,25 @@ impl AppState {
             return None;
         }
 
+        // When the viewport is too small to render the dashboard or modals,
+        // allow exiting cleanly while ignoring mutation/confirmation keys.
+        if self.terminal_too_small {
+            self.modal = None;
+            if matches!(key.code, KeyCode::Char('q') | KeyCode::Esc) {
+                self.should_quit = true;
+            }
+            return None;
+        }
+
         // Handle active confirmation modal first.
         // Only explicit `y`/`Y` confirms; `Enter`, `n`, `N`, and `Esc` cancel.
         if let Some(modal) = self.modal.clone() {
             match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
                     self.modal = None;
+                    if !self.check_action_ready() {
+                        return None;
+                    }
                     let pool = self.current_pool()?;
                     let sock = pool.admin_sock.clone();
                     let pool_idx = self.active_pool;
@@ -543,11 +596,10 @@ impl AppState {
                 }
             }
             KeyCode::Char('p') => {
-                let pool = self.current_pool()?;
-                if pool.peer_read_only {
-                    self.footer_notice = Some(FooterNotice::read_only(READ_ONLY_NOTICE));
+                if !self.check_action_ready() {
                     return None;
                 }
+                let pool = self.current_pool()?;
                 if let Some(op) = pool
                     .snapshot
                     .as_ref()
@@ -563,11 +615,10 @@ impl AppState {
                 }
             }
             KeyCode::Char('c') => {
-                let pool = self.current_pool()?;
-                if pool.peer_read_only {
-                    self.footer_notice = Some(FooterNotice::read_only(READ_ONLY_NOTICE));
+                if !self.check_action_ready() {
                     return None;
                 }
+                let pool = self.current_pool()?;
                 if let Some(op) = pool
                     .snapshot
                     .as_ref()
@@ -580,17 +631,13 @@ impl AppState {
                 }
             }
             KeyCode::Char('s') => {
-                let pool = self.current_pool()?;
-                if pool.peer_read_only {
-                    self.footer_notice = Some(FooterNotice::read_only(READ_ONLY_NOTICE));
+                if !self.check_action_ready() {
                     return None;
                 }
                 self.modal = Some(ConfirmModal::ScrubOrVerify { verify_only: false });
             }
             KeyCode::Char('v') => {
-                let pool = self.current_pool()?;
-                if pool.peer_read_only {
-                    self.footer_notice = Some(FooterNotice::read_only(READ_ONLY_NOTICE));
+                if !self.check_action_ready() {
                     return None;
                 }
                 self.modal = Some(ConfirmModal::ScrubOrVerify { verify_only: true });

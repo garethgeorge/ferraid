@@ -190,13 +190,6 @@ struct LockedPool {
     _pool_lock: ferraid_datapath::disk::pool_lock::PoolLockGuard,
 }
 
-fn data_parity_cover_hint(meta: &ArrayMeta) -> u64 {
-    meta.members_of(MemberRole::Data)
-        .map(|m| m.usable_bytes)
-        .max()
-        .unwrap_or(0)
-}
-
 fn open_pool_locked_with_cas(
     pool: &str,
     member_devices: &[PathBuf],
@@ -237,8 +230,7 @@ fn open_pool_locked_with_cas(
     );
     // Verify offline PlanCas strictly under `PoolLockGuard` + device `flock`s (`P2-K7`).
     if let Some(cas) = cas {
-        let live_pcover = data_parity_cover_hint(&lp.meta);
-        cas.verify_under_lock(Some(lp.meta.array_guid.as_guid()), lp.seqno, live_pcover)?;
+        cas.verify_under_lock(Some(lp.meta.array_guid.as_guid()), lp.seqno)?;
     }
     Ok(LockedPool {
         lp,
@@ -275,8 +267,7 @@ fn sync_and_commit_offline_update(
     }
 
     let replica_count = lp.mirror.total_replicas();
-    let seqno =
-        smol::block_on(lp.mirror.update(edit)).map_err(|e| anyhow::anyhow!("{context}: {e}"))?;
+    let seqno = smol::block_on(lp.mirror.update(edit)).with_context(|| context.to_string())?;
     lp.meta = lp.mirror.current();
     lp.seqno = seqno;
     Ok((seqno, replica_count))
@@ -493,7 +484,7 @@ pub fn add_data_disks_with_cas(
         n_data as u32,
         n_parity as u32,
     )
-    .map_err(|e| anyhow::anyhow!("invalid geometry after add: {e}"))?;
+    .context("invalid geometry after add")?;
 
     let mut planned: Vec<PlannedMemberDisk> = Vec::with_capacity(new_data.len());
     for (path, lt) in new_data.iter().zip(locked_targets) {
@@ -520,7 +511,7 @@ pub fn add_data_disks_with_cas(
     }
     staged_meta
         .validate()
-        .map_err(|e| anyhow::anyhow!("resulting pool config invalid: {e}"))?;
+        .context("resulting pool config invalid")?;
 
     // Mark ALL Ok parity intent logs ALL-DIRTY BEFORE any GPT write or config commit
     // so an unwritable intent directory leaves new member disks byte-for-byte untouched.
@@ -817,7 +808,7 @@ fn remove_disk_inner_with_wiper(
             data_after as u32,
             parity_after as u32,
         )
-        .map_err(|e| anyhow::anyhow!("invalid geometry after remove: {e}"))?;
+        .context("invalid geometry after remove")?;
         let parity_cover =
             layout.required_parity_len_aligned(data_usables, u64::from(lp.meta.io_align));
         mark_all_parity_dirty(
@@ -1066,7 +1057,7 @@ pub fn import_pool_with_cas(
         };
         let slice = fdev
             .slice(rep.slice_off, rep.slice_len)
-            .map_err(|e| anyhow::anyhow!("metadata slice on {}: {e}", rep.path.display()))?;
+            .with_context(|| format!("metadata slice on {}", rep.path.display()))?;
         replica_inputs.push((slice, ReplicaId::Disk(meta_pu)));
     }
 
@@ -1082,14 +1073,13 @@ pub fn import_pool_with_cas(
 
     let pool_guid = PoolGuid::try_from(array_guid).context("pool GUID must be non-zero")?;
     let mut mirror = smol::block_on(ConfigMirror::read_agree(replica_inputs, Some(&pool_guid)))
-        .map_err(|e| anyhow::anyhow!("assemble config for import of '{pool}': {e}"))?;
+        .with_context(|| format!("assemble config for import of '{pool}'"))?;
 
     let agreed = mirror.current();
     // Verify offline PlanCas strictly under `PoolLockGuard` + locked replicas BEFORE
     // committing `try_update` (`P2-K7`).
     if let Some(cas) = cas {
-        let live_pcover = data_parity_cover_hint(&agreed);
-        cas.verify_under_lock(Some(array_guid), mirror.seqno(), live_pcover)?;
+        cas.verify_under_lock(Some(array_guid), mirror.seqno())?;
     }
     let active_meta_uuids: BTreeSet<MetaPartUuid> = agreed
         .members
@@ -1105,9 +1095,7 @@ pub fn import_pool_with_cas(
     // Pre-stage and lock `assume_clean` host intent files BEFORE `try_update` so an
     // unwritable intent dir rolls back host `config.img` and leaves the pool `Foreign`.
     if assume_clean {
-        let layout = agreed
-            .to_layout()
-            .map_err(|e| anyhow::anyhow!("imported layout invalid: {e}"))?;
+        let layout = agreed.to_layout().context("imported layout invalid")?;
         let data_usables = agreed.members_of(MemberRole::Data).map(|m| m.usable_bytes);
         let parity_cover =
             layout.required_parity_len_aligned(data_usables, u64::from(agreed.io_align));
@@ -1137,7 +1125,7 @@ pub fn import_pool_with_cas(
             Ok(0)
         }
     }))
-    .map_err(|e| anyhow::anyhow!("commit imported pool config: {e}"))?;
+    .context("commit imported pool config")?;
     staging.disarm();
 
     let final_meta = mirror.current();
@@ -1305,7 +1293,7 @@ pub fn rebind_disks_with_cas(
     }
     preview
         .validate()
-        .map_err(|e| anyhow::anyhow!("rebind produces invalid pool config: {e}"))?;
+        .context("rebind produces invalid pool config")?;
 
     let (seqno, _) = sync_and_commit_offline_update(
         lp,
@@ -1698,7 +1686,7 @@ pub fn wipe_devices_for_pool_with_cas(
             Some((_, page)) => (Some(pool_guid), page.seqno),
             None => (None, 0),
         };
-        cas.verify_under_lock(live_guid, live_seqno, 0)?;
+        cas.verify_under_lock(live_guid, live_seqno)?;
     }
 
     let scope = WipeScope {

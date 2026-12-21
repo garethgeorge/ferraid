@@ -22,10 +22,11 @@ fn main() -> ExitCode {
 
     let cli = Cli::parse();
     let json = cli.output.json;
+    let res = dispatch(cli);
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
 
-    let code = match dispatch(cli) {
+    let code = match res {
         Ok(outcome) => match emit_outcome(&outcome, json, &mut stdout) {
             Ok(code) => code,
             Err(e) => emit_error(&e, json, &mut stdout, &mut stderr),

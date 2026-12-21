@@ -12,15 +12,13 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use ferraid_core::config_store::DecodedConfigPage;
 use ferraid_core::meta::{ArrayMeta, ConfigPlacement, Guid, MemberRole};
 use ferraid_proto::rpc::{ConfirmFlags, PlanAction, PoolCreateSpec};
 
-use crate::cli::{PlanConfirmArgs, confirm_action_plan, guid_short, role_str};
+use crate::cli::{PlanConfirmArgs, PlanConfirmOutcome, confirm_action_plan, guid_short, role_str};
 use crate::output::CommandOutcome;
 use crate::render::config_placement_str;
 use ferraid_control::admin::{pool_admin, pool_create};
-use ferraid_control::control::errors::ExitClass;
 use ferraid_datapath::disk::host_config::{lookup_host_pool, resolve_host_config_dirs};
 use ferraid_datapath::disk::planner::{PlanCas, derive_offline_plan};
 use ferraid_datapath::disk::pool_lock::resolve_run_dir;
@@ -29,9 +27,14 @@ use ferraid_datapath::disk::select::{
     PoolSelectError, SelectPoolOptions, locate_pool_devices, select_pool,
 };
 
-/// Stateless offline `PreviewPlan -> confirm` guard returning `Ok(Some(cas))`
-/// when execution should proceed, or `Ok(None)` on `--dry-run` or a declined
-/// interactive prompt.
+enum OfflineConfirm {
+    Proceed(Box<PlanCas>),
+    DryRun(CommandOutcome),
+}
+
+/// Stateless offline `PreviewPlan -> confirm` guard returning
+/// [`OfflineConfirm::Proceed`] with a [`PlanCas`] when execution should proceed,
+/// or [`OfflineConfirm::DryRun`] carrying the envelope-ready plan preview.
 ///
 /// The returned [`PlanCas`] is verified strictly under `PoolLockGuard` inside
 /// `pool_admin` (or under exclusive target locks inside `pool_create`) before
@@ -44,20 +47,19 @@ fn plan_confirm_offline(
     parity_cover_hint: u64,
     confirm: ConfirmFlags,
     args: PlanConfirmArgs,
-) -> Result<Option<PlanCas>> {
+) -> Result<OfflineConfirm> {
     let preview = derive_offline_plan(&action, &extra_paths, seqno, pool_guid, parity_cover_hint)?;
 
-    if !confirm_action_plan(&preview.plan, &confirm, args)? {
-        return Ok(None);
+    match confirm_action_plan(&preview.plan, &confirm, args)? {
+        PlanConfirmOutcome::Proceed => Ok(OfflineConfirm::Proceed(Box::new(PlanCas::from_plan(
+            action,
+            extra_paths,
+            pool_guid,
+            &preview.plan,
+            confirm,
+        )))),
+        PlanConfirmOutcome::DryRun(outcome) => Ok(OfflineConfirm::DryRun(outcome)),
     }
-
-    Ok(Some(PlanCas::from_plan(
-        action,
-        extra_paths,
-        pool_guid,
-        &preview.plan,
-        confirm,
-    )))
 }
 
 fn data_parity_cover_hint(meta: &ArrayMeta) -> u64 {
@@ -67,18 +69,11 @@ fn data_parity_cover_hint(meta: &ArrayMeta) -> u64 {
         .unwrap_or(0)
 }
 
-fn find_host_pool_env(
-    pool: &str,
-    host_config_dirs: &[PathBuf],
-) -> Result<Option<DecodedConfigPage>> {
-    lookup_host_pool(pool, host_config_dirs)
-}
-
 fn lookup_host_pool_hint(
     pool: &str,
     host_config_dirs: &[PathBuf],
 ) -> Result<(Option<Guid>, u64, u64)> {
-    let Some(env) = find_host_pool_env(pool, host_config_dirs)? else {
+    let Some(env) = lookup_host_pool(pool, host_config_dirs)? else {
         return Ok((None, 0, 0));
     };
     let pcover = data_parity_cover_hint(&env.meta);
@@ -94,7 +89,7 @@ fn locate_offline_members(
     if !devices.is_empty() {
         return Ok(devices.to_vec());
     }
-    let host_match = find_host_pool_env(pool, host_config_dirs)?;
+    let host_match = lookup_host_pool(pool, host_config_dirs)?;
     if let Some(ref env) = host_match
         && env.meta.config_placement == ConfigPlacement::Host
     {
@@ -150,7 +145,7 @@ pub fn cmd_pool_create(
         confirm_pool: None,
     };
 
-    let Some(cas) = plan_confirm_offline(
+    let cas = match plan_confirm_offline(
         PlanAction::PoolCreate(spec),
         Vec::new(),
         None,
@@ -158,9 +153,9 @@ pub fn cmd_pool_create(
         0,
         confirm,
         plan_args,
-    )?
-    else {
-        return Ok(CommandOutcome::AlreadyEmitted(ExitClass::Ok));
+    )? {
+        OfflineConfirm::Proceed(cas) => cas,
+        OfflineConfirm::DryRun(outcome) => return Ok(outcome),
     };
 
     let report = pool_create::format_pool_with_cas(
@@ -259,7 +254,7 @@ pub fn cmd_pool_import(
     replica_paths.dedup();
     let pcover = data_parity_cover_hint(&selected.best_meta);
 
-    let Some(cas) = plan_confirm_offline(
+    let cas = match plan_confirm_offline(
         PlanAction::PoolImport {
             pool_or_guid: pool.to_string(),
             assume_clean: trust_existing_parity,
@@ -270,9 +265,9 @@ pub fn cmd_pool_import(
         pcover,
         ConfirmFlags::default(),
         plan_args,
-    )?
-    else {
-        return Ok(CommandOutcome::AlreadyEmitted(ExitClass::Ok));
+    )? {
+        OfflineConfirm::Proceed(cas) => cas,
+        OfflineConfirm::DryRun(outcome) => return Ok(outcome),
     };
 
     let rep = pool_admin::import_pool_with_cas(
@@ -294,7 +289,7 @@ pub fn cmd_pool_import(
         human,
         "pool '{}' imported (guid {}, placement {}, config seqno {}):",
         rep.array_name,
-        guid_short(&rep.array_guid.to_hex()),
+        guid_short(&rep.array_guid.to_hex(), plan_args.style),
         config_placement_str(rep.config_placement),
         rep.seqno
     );
@@ -355,7 +350,7 @@ pub fn cmd_pool_rename(
     let (guid, seqno, pcover) = lookup_host_pool_hint(pool, host_config_dirs)?;
     let members = locate_offline_members(pool, devices, scan_dir, host_config_dirs)?;
 
-    let Some(cas) = plan_confirm_offline(
+    let cas = match plan_confirm_offline(
         PlanAction::PoolRename {
             pool: pool.to_string(),
             new_name: new_name.to_string(),
@@ -366,9 +361,9 @@ pub fn cmd_pool_rename(
         pcover,
         ConfirmFlags::default(),
         plan_args,
-    )?
-    else {
-        return Ok(CommandOutcome::AlreadyEmitted(ExitClass::Ok));
+    )? {
+        OfflineConfirm::Proceed(cas) => cas,
+        OfflineConfirm::DryRun(outcome) => return Ok(outcome),
     };
     let rep = pool_admin::rename_pool_offline_with_cas(
         pool,
@@ -382,7 +377,7 @@ pub fn cmd_pool_rename(
         "pool '{}' renamed to '{}' (guid {}, config seqno {})",
         rep.old_name,
         rep.new_name,
-        guid_short(&rep.array_guid.to_hex()),
+        guid_short(&rep.array_guid.to_hex(), plan_args.style),
         rep.seqno
     );
     CommandOutcome::ok(
@@ -411,7 +406,7 @@ pub fn cmd_pool_recover(
     let (guid, seqno, pcover) = lookup_host_pool_hint(pool, host_config_dirs)?;
     let members = locate_offline_members(pool, devices, scan_dir, host_config_dirs)?;
 
-    let Some(cas) = plan_confirm_offline(
+    let cas = match plan_confirm_offline(
         PlanAction::PoolRecover {
             pool: pool.to_string(),
         },
@@ -421,9 +416,9 @@ pub fn cmd_pool_recover(
         pcover,
         ConfirmFlags::default(),
         plan_args,
-    )?
-    else {
-        return Ok(CommandOutcome::AlreadyEmitted(ExitClass::Ok));
+    )? {
+        OfflineConfirm::Proceed(cas) => cas,
+        OfflineConfirm::DryRun(outcome) => return Ok(outcome),
     };
 
     let rep = pool_admin::recover_pool_offline_with_cas(
@@ -470,7 +465,7 @@ pub fn cmd_disk_add(
         confirm_pool: None,
     };
 
-    let Some(cas) = plan_confirm_offline(
+    let cas = match plan_confirm_offline(
         PlanAction::DiskAdd {
             pool: pool.to_string(),
             devices: data.iter().map(|p| p.display().to_string()).collect(),
@@ -481,9 +476,9 @@ pub fn cmd_disk_add(
         pcover,
         confirm,
         plan_args,
-    )?
-    else {
-        return Ok(CommandOutcome::AlreadyEmitted(ExitClass::Ok));
+    )? {
+        OfflineConfirm::Proceed(cas) => cas,
+        OfflineConfirm::DryRun(outcome) => return Ok(outcome),
     };
 
     let mut eff_opts = opts.clone();
@@ -556,7 +551,7 @@ pub fn cmd_disk_remove(
     let (guid, seqno, pcover) = lookup_host_pool_hint(pool, &opts.host_config_dirs)?;
     let members = locate_offline_members(pool, devices, scan_dir, &opts.host_config_dirs)?;
 
-    let Some(cas) = plan_confirm_offline(
+    let cas = match plan_confirm_offline(
         PlanAction::DiskRemove {
             pool: pool.to_string(),
             disk: disk.to_string(),
@@ -568,9 +563,9 @@ pub fn cmd_disk_remove(
         pcover,
         ConfirmFlags::default(),
         plan_args,
-    )?
-    else {
-        return Ok(CommandOutcome::AlreadyEmitted(ExitClass::Ok));
+    )? {
+        OfflineConfirm::Proceed(cas) => cas,
+        OfflineConfirm::DryRun(outcome) => return Ok(outcome),
     };
 
     let mut eff_opts = opts.clone();
@@ -595,7 +590,7 @@ pub fn cmd_disk_remove(
         "pool '{pool}': removed {} member {} (guid {}, config seqno {})",
         role_str(report.removed.role()),
         report.removed.label(),
-        guid_short(&report.removed.part_uuid.to_hex()),
+        guid_short(&report.removed.part_uuid.to_hex(), plan_args.style),
         report.seqno
     );
     if report.wiped {
@@ -674,7 +669,7 @@ pub fn cmd_disk_wipe(
             .or_else(|| Some(confirm_pool.to_string())),
     };
 
-    let Some(cas) = plan_confirm_offline(
+    let cas = match plan_confirm_offline(
         PlanAction::DiskWipe {
             devices: devices.iter().map(|p| p.display().to_string()).collect(),
         },
@@ -684,9 +679,9 @@ pub fn cmd_disk_wipe(
         pcover,
         confirm,
         plan_args,
-    )?
-    else {
-        return Ok(CommandOutcome::AlreadyEmitted(ExitClass::Ok));
+    )? {
+        OfflineConfirm::Proceed(cas) => cas,
+        OfflineConfirm::DryRun(outcome) => return Ok(outcome),
     };
 
     let rep = pool_admin::wipe_devices_for_pool_with_cas(
@@ -706,7 +701,7 @@ pub fn cmd_disk_wipe(
         human,
         "wiped ferraid metadata for pool '{}' (guid {}) from {} device(s):",
         rep.pool_name,
-        guid_short(&rep.pool_guid.to_hex()),
+        guid_short(&rep.pool_guid.to_hex(), plan_args.style),
         rep.wiped_devices.len()
     );
     for p in &rep.wiped_devices {
@@ -742,7 +737,7 @@ pub fn cmd_disk_rebind(
         ..Default::default()
     };
 
-    let Some(cas) = plan_confirm_offline(
+    let cas = match plan_confirm_offline(
         PlanAction::DiskRebind {
             pool: pool.to_string(),
             disk: disk.to_string(),
@@ -754,9 +749,9 @@ pub fn cmd_disk_rebind(
         pcover,
         confirm,
         plan_args,
-    )?
-    else {
-        return Ok(CommandOutcome::AlreadyEmitted(ExitClass::Ok));
+    )? {
+        OfflineConfirm::Proceed(cas) => cas,
+        OfflineConfirm::DryRun(outcome) => return Ok(outcome),
     };
 
     let maps = vec![(disk.to_string(), dev.to_path_buf())];
@@ -786,14 +781,14 @@ pub fn cmd_disk_rebind(
         "pool '{}' rebound {} member(s) (guid {}, config seqno {}):",
         rep.array_name,
         rep.rebound.len(),
-        guid_short(&rep.array_guid.to_hex()),
+        guid_short(&rep.array_guid.to_hex(), plan_args.style),
         rep.seqno
     );
     for (name, mguid, path) in &rep.rebound {
         let _ = writeln!(
             human,
             "  {name} (guid {}) -> {}",
-            guid_short(&mguid.to_hex()),
+            guid_short(&mguid.to_hex(), plan_args.style),
             path.display()
         );
     }

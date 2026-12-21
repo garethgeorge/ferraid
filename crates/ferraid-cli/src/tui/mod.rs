@@ -39,7 +39,11 @@ struct ActionOutcome {
 }
 
 enum PollMsg {
-    Status(usize, Box<StatusInfo>),
+    Status {
+        pool_idx: usize,
+        info: Box<StatusInfo>,
+        read_only: bool,
+    },
     Events {
         pool_idx: usize,
         events: Vec<ArrayEvent>,
@@ -141,10 +145,18 @@ fn spawn_poller_thread(
                     sleep_interruptible(&stop, Duration::from_millis(500));
                     continue;
                 };
+                let read_only = client.path() == mon_sock.as_path() && mon_sock != admin_sock;
                 match client.status() {
                     Ok(info) => {
                         cursor.observe_boot_id(info.boot_id);
-                        if tx.send(PollMsg::Status(pool_idx, Box::new(info))).is_err() {
+                        if tx
+                            .send(PollMsg::Status {
+                                pool_idx,
+                                info: Box::new(info),
+                                read_only,
+                            })
+                            .is_err()
+                        {
                             return;
                         }
                     }
@@ -373,7 +385,16 @@ pub fn run_tui(
     while !state.should_quit {
         while let Ok(msg) = rx.try_recv() {
             match msg {
-                PollMsg::Status(idx, info) => state.apply_status(idx, *info),
+                PollMsg::Status {
+                    pool_idx,
+                    info,
+                    read_only,
+                } => {
+                    state.apply_status(pool_idx, *info);
+                    if read_only {
+                        state.latch_pool_read_only(pool_idx);
+                    }
+                }
                 PollMsg::Events {
                     pool_idx,
                     events,
@@ -391,22 +412,35 @@ pub fn run_tui(
             }
         }
 
+        let mut drawn_area = ratatui::layout::Rect::default();
         terminal
-            .draw(|frame| ui::draw(frame, &state))
+            .draw(|frame| {
+                drawn_area = frame.area();
+                ui::draw(frame, &state);
+            })
             .context("draw TUI frame")?;
+        state.set_terminal_size(drawn_area.width, drawn_area.height);
 
         if event::poll(Duration::from_millis(100)).unwrap_or(false)
-            && let Ok(Event::Key(key)) = event::read()
-            && let Some(action) = state.handle_key(key)
+            && let Ok(ev) = event::read()
         {
-            let label = action.label();
-            if pollers.send_action(action) {
-                state.pending_action = Some(label.clone());
-                state.footer_notice = Some(FooterNotice::info(format!("{label}: sending...")));
-            } else {
-                state.footer_notice = Some(FooterNotice::error(format!(
-                    "{label}: action worker unavailable"
-                )));
+            match ev {
+                Event::Resize(w, h) => state.set_terminal_size(w, h),
+                Event::Key(key) => {
+                    if let Some(action) = state.handle_key(key) {
+                        let label = action.label();
+                        if pollers.send_action(action) {
+                            state.pending_action = Some(label.clone());
+                            state.footer_notice =
+                                Some(FooterNotice::info(format!("{label}: sending...")));
+                        } else {
+                            state.footer_notice = Some(FooterNotice::error(format!(
+                                "{label}: action worker unavailable"
+                            )));
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -821,7 +855,7 @@ mod tests {
         for width in 0..=120u16 {
             for height in 0..=40u16 {
                 let area = ratatui::layout::Rect::new(0, 0, width, height);
-                let clamped = centered_clamped_rect(area, 50, 36, 5);
+                let clamped = centered_clamped_rect(area, 50, 5);
                 assert!(clamped.x >= area.x && clamped.y >= area.y);
                 assert!(clamped.right() <= area.right());
                 assert!(clamped.bottom() <= area.bottom());
@@ -830,6 +864,63 @@ mod tests {
                 render_dashboard(&state, area, &mut buf);
             }
         }
+    }
+
+    #[test]
+    fn upfront_readonly_pending_action_and_tiny_terminal_block_mutations() {
+        let s1 = PoolSession::new(
+            "tank".into(),
+            Guid([0x8f; 16]),
+            PathBuf::from("/tmp/a.admin.sock"),
+            PathBuf::from("/tmp/a.mon.sock"),
+        );
+        let mut state = AppState::new(vec![s1], 0, 1_000);
+        state.apply_status(0, sample_snapshot("tank", 1, true));
+
+        // 1. Pending action blocks starting another action or confirming a modal.
+        state.pending_action = Some("scrub".into());
+        for c in ['p', 'c', 's', 'v'] {
+            assert!(state.handle_key(key(KeyCode::Char(c))).is_none());
+            assert!(state.modal.is_none());
+        }
+        state.modal = Some(ConfirmModal::ScrubOrVerify { verify_only: false });
+        assert!(state.handle_key(key(KeyCode::Char('y'))).is_none());
+        assert!(state.modal.is_none());
+        state.pending_action = None;
+
+        // 2. Tiny terminal dismisses open modals and ignores mutation/confirm keys,
+        //    while still allowing `q` / `Esc` to exit cleanly.
+        state.modal = Some(ConfirmModal::ScrubOrVerify { verify_only: false });
+        state.set_terminal_size(19, 9);
+        assert!(state.terminal_too_small);
+        assert!(state.modal.is_none());
+        assert!(state.handle_key(key(KeyCode::Char('s'))).is_none());
+        assert!(state.modal.is_none());
+        assert!(state.handle_key(key(KeyCode::Char('y'))).is_none());
+        assert!(!state.should_quit);
+        assert!(state.handle_key(key(KeyCode::Char('q'))).is_none());
+        assert!(state.should_quit);
+
+        state.should_quit = false;
+        state.set_terminal_size(80, 24);
+        assert!(!state.terminal_too_small);
+
+        // 3. Upfront `latch_pool_read_only` (from `mon.sock`) hides write hints
+        //    on frame 1 without clobbering an existing footer notice.
+        state.footer_notice = Some(FooterNotice::info("graph window: 30s"));
+        state.latch_pool_read_only(0);
+        assert_eq!(
+            state.footer_notice.as_ref().map(|n| n.text.as_str()),
+            Some("graph window: 30s")
+        );
+        state.footer_notice = None;
+        let backend = TestBackend::new(120, 36);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| draw(f, &state)).unwrap();
+        let text = buffer_text(term.backend());
+        assert!(text.contains(READ_ONLY_NOTICE));
+        assert!(!text.contains("[p] Pause") && !text.contains("[c] Cancel"));
+        assert!(!text.contains("[s] Scrub") && !text.contains("[v] Verify"));
     }
 
     #[test]

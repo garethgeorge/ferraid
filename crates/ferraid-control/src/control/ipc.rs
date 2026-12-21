@@ -39,7 +39,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use ferraid_core::array::OpKind;
@@ -63,6 +63,24 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// Short timeout for the stale-socket liveness probe so a wedged peer never
 /// stalls `serve`.
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Maximum idle age for a cached `IpcClient::connect` stream before dropping
+/// and reconnecting cleanly (strictly below the server's 5s read timeout).
+const CACHED_STREAM_TTL: Duration = Duration::from_secs(2);
+
+/// Concise, stable variant name for user/protocol diagnostics (avoiding `{:?}`
+/// `Debug` dumps of full `RpcResponse` payloads).
+pub const fn response_kind(resp: &RpcResponse) -> &'static str {
+    match resp {
+        RpcResponse::Pong => "pong",
+        RpcResponse::Status(_) => "status",
+        RpcResponse::Events { .. } => "events",
+        RpcResponse::Plan(_) => "plan",
+        RpcResponse::Accepted { .. } => "accepted",
+        RpcResponse::Ok => "ok",
+        RpcResponse::Conflict(_) => "conflict",
+        RpcResponse::Error { .. } => "error",
+    }
+}
 
 /// Socket role determined by which listening socket accepted the connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -670,6 +688,22 @@ fn run_reactor(
     Ok(())
 }
 
+async fn reply_err(
+    stream: &mut smol::Async<UnixStream>,
+    id: Option<u64>,
+    code: RpcErrorCode,
+    message: impl Into<String>,
+) -> Result<()> {
+    let resp = WireResponse::new(
+        id,
+        RpcResponse::Error {
+            code,
+            message: message.into(),
+        },
+    );
+    write_json_line_timeout(stream, &resp, IO_TIMEOUT).await
+}
+
 async fn handle_connection(
     mut stream: smol::Async<UnixStream>,
     role: SocketRole,
@@ -685,37 +719,34 @@ async fn handle_connection(
     .await
     {
         None => {
-            let resp = WireResponse::new(
+            let _ = reply_err(
+                &mut stream,
                 None,
-                RpcResponse::Error {
-                    code: RpcErrorCode::InvalidRequest,
-                    message: "timed out reading request".into(),
-                },
-            );
-            let _ = write_json_line_timeout(&mut stream, &resp, IO_TIMEOUT).await;
+                RpcErrorCode::InvalidRequest,
+                "timed out reading request",
+            )
+            .await;
             return Ok(());
         }
         Some(Ok(LineRead::Eof)) => return Ok(()),
         Some(Ok(LineRead::TooLong)) => {
-            let resp = WireResponse::new(
+            let _ = reply_err(
+                &mut stream,
                 None,
-                RpcResponse::Error {
-                    code: RpcErrorCode::InvalidRequest,
-                    message: format!("request frame exceeds {} byte limit", MAX_FRAME_BYTES),
-                },
-            );
-            let _ = write_json_line_timeout(&mut stream, &resp, IO_TIMEOUT).await;
+                RpcErrorCode::InvalidRequest,
+                format!("request frame exceeds {} byte limit", MAX_FRAME_BYTES),
+            )
+            .await;
             return Ok(());
         }
         Some(Ok(LineRead::InvalidUtf8)) => {
-            let resp = WireResponse::new(
+            let _ = reply_err(
+                &mut stream,
                 None,
-                RpcResponse::Error {
-                    code: RpcErrorCode::InvalidRequest,
-                    message: "request frame is not valid UTF-8".into(),
-                },
-            );
-            let _ = write_json_line_timeout(&mut stream, &resp, IO_TIMEOUT).await;
+                RpcErrorCode::InvalidRequest,
+                "request frame is not valid UTF-8",
+            )
+            .await;
             return Ok(());
         }
         Some(Ok(LineRead::Line(line))) => line,
@@ -727,44 +758,41 @@ async fn handle_connection(
     let header = match serde_json::from_str::<WireHeader>(&raw_line) {
         Ok(h) => h,
         Err(e) => {
-            let resp = WireResponse::new(
+            reply_err(
+                &mut stream,
                 None,
-                RpcResponse::Error {
-                    code: RpcErrorCode::InvalidRequest,
-                    message: format!("malformed request header: {e}"),
-                },
-            );
-            write_json_line_timeout(&mut stream, &resp, IO_TIMEOUT).await?;
+                RpcErrorCode::InvalidRequest,
+                format!("malformed request header: {e}"),
+            )
+            .await?;
             return Ok(());
         }
     };
 
     if header.protocol_version != PROTOCOL_VERSION {
-        let resp = WireResponse::new(
+        reply_err(
+            &mut stream,
             header.id,
-            RpcResponse::Error {
-                code: RpcErrorCode::UnsupportedVersion,
-                message: format!(
-                    "unsupported protocol_version {} (server requires {})",
-                    header.protocol_version, PROTOCOL_VERSION
-                ),
-            },
-        );
-        write_json_line_timeout(&mut stream, &resp, IO_TIMEOUT).await?;
+            RpcErrorCode::UnsupportedVersion,
+            format!(
+                "unsupported protocol_version {} (server requires {})",
+                header.protocol_version, PROTOCOL_VERSION
+            ),
+        )
+        .await?;
         return Ok(());
     }
 
     let wire_req = match serde_json::from_str::<WireRequest>(&raw_line) {
         Ok(w) => w,
         Err(e) => {
-            let resp = WireResponse::new(
+            reply_err(
+                &mut stream,
                 header.id,
-                RpcResponse::Error {
-                    code: RpcErrorCode::InvalidRequest,
-                    message: format!("malformed request payload: {e}"),
-                },
-            );
-            write_json_line_timeout(&mut stream, &resp, IO_TIMEOUT).await?;
+                RpcErrorCode::InvalidRequest,
+                format!("malformed request payload: {e}"),
+            )
+            .await?;
             return Ok(());
         }
     };
@@ -777,14 +805,13 @@ async fn handle_connection(
             "ipc permission denied: role={role:?} attempted non-observer op {:?}",
             req
         );
-        let resp = WireResponse::new(
+        reply_err(
+            &mut stream,
             req_id,
-            RpcResponse::Error {
-                code: RpcErrorCode::PermissionDenied,
-                message: "permission denied: monitor socket only permits read-only RPCs".into(),
-            },
-        );
-        write_json_line_timeout(&mut stream, &resp, IO_TIMEOUT).await?;
+            RpcErrorCode::PermissionDenied,
+            "permission denied: monitor socket only permits read-only RPCs",
+        )
+        .await?;
         return Ok(());
     }
 
@@ -1018,7 +1045,7 @@ fn open_read_only_stream(
 pub struct IpcClient {
     path: PathBuf,
     fallback: Option<PathBuf>,
-    cached_stream: Mutex<Option<UnixStream>>,
+    cached_stream: Mutex<Option<(UnixStream, Instant)>>,
 }
 
 impl fmt::Debug for IpcClient {
@@ -1073,7 +1100,7 @@ impl IpcClient {
         Ok(Self {
             path: path.to_path_buf(),
             fallback: None,
-            cached_stream: Mutex::new(Some(stream)),
+            cached_stream: Mutex::new(Some((stream, Instant::now()))),
         })
     }
 
@@ -1085,7 +1112,7 @@ impl IpcClient {
         Ok(Self {
             path: chosen,
             fallback: None,
-            cached_stream: Mutex::new(Some(stream)),
+            cached_stream: Mutex::new(Some((stream, Instant::now()))),
         })
     }
 
@@ -1094,11 +1121,13 @@ impl IpcClient {
     }
 
     fn take_or_connect(&self) -> Result<UnixStream, RpcClientError> {
-        if let Some(stream) = self
+        let cached = self
             .cached_stream
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take()
+            .take();
+        if let Some((stream, opened_at)) = cached
+            && opened_at.elapsed() < CACHED_STREAM_TTL
         {
             return Ok(stream);
         }
@@ -1124,28 +1153,36 @@ impl IpcClient {
         send_wire(stream, req, read_timeout, Some(IO_TIMEOUT))
     }
 
-    /// Send a liveness `Ping` RPC.
-    pub fn ping(&self) -> Result<(), RpcClientError> {
-        match self.call(&RpcRequest::Ping)? {
-            RpcResponse::Pong => Ok(()),
+    fn expect<T>(
+        resp: RpcResponse,
+        op: &str,
+        extract: impl FnOnce(RpcResponse) -> Option<T>,
+    ) -> Result<T, RpcClientError> {
+        match resp {
             RpcResponse::Conflict(reason) => Err(RpcClientError::Conflict(reason)),
             RpcResponse::Error { code, message } => Err(RpcClientError::Rpc { code, message }),
-            other => Err(RpcClientError::Protocol(format!(
-                "unexpected response to ping: {other:?}"
-            ))),
+            other => {
+                let kind = response_kind(&other);
+                extract(other).ok_or_else(|| {
+                    RpcClientError::Protocol(format!("unexpected response to {op}: {kind}"))
+                })
+            }
         }
+    }
+
+    /// Send a liveness `Ping` RPC.
+    pub fn ping(&self) -> Result<(), RpcClientError> {
+        Self::expect(self.call(&RpcRequest::Ping)?, "ping", |r| {
+            matches!(r, RpcResponse::Pong).then_some(())
+        })
     }
 
     /// Fetch a live pool [`StatusInfo`] snapshot.
     pub fn status(&self) -> Result<StatusInfo, RpcClientError> {
-        match self.call(&RpcRequest::Status)? {
-            RpcResponse::Status(info) => Ok(info),
-            RpcResponse::Conflict(reason) => Err(RpcClientError::Conflict(reason)),
-            RpcResponse::Error { code, message } => Err(RpcClientError::Rpc { code, message }),
-            other => Err(RpcClientError::Protocol(format!(
-                "unexpected response to status: {other:?}"
-            ))),
-        }
+        Self::expect(self.call(&RpcRequest::Status)?, "status", |r| match r {
+            RpcResponse::Status(info) => Some(info),
+            _ => None,
+        })
     }
 
     /// Query pool events (optionally long-polling up to `wait_ms` when
@@ -1158,81 +1195,75 @@ impl IpcClient {
     ) -> Result<EventsReply, RpcClientError> {
         let read_timeout =
             Some(Duration::from_millis(wait_ms.unwrap_or(0)).saturating_add(IO_TIMEOUT));
-        match self.call_timeout(
-            &RpcRequest::Events {
-                since_seq,
-                limit,
-                wait_ms,
+        Self::expect(
+            self.call_timeout(
+                &RpcRequest::Events {
+                    since_seq,
+                    limit,
+                    wait_ms,
+                },
+                read_timeout,
+            )?,
+            "events",
+            |r| match r {
+                RpcResponse::Events {
+                    events,
+                    latest_seq,
+                    missed,
+                    boot_id,
+                } => Some(EventsReply {
+                    events,
+                    latest_seq,
+                    missed,
+                    boot_id,
+                }),
+                _ => None,
             },
-            read_timeout,
-        )? {
-            RpcResponse::Events {
-                events,
-                latest_seq,
-                missed,
-                boot_id,
-            } => Ok(EventsReply {
-                events,
-                latest_seq,
-                missed,
-                boot_id,
-            }),
-            RpcResponse::Conflict(reason) => Err(RpcClientError::Conflict(reason)),
-            RpcResponse::Error { code, message } => Err(RpcClientError::Rpc { code, message }),
-            other => Err(RpcClientError::Protocol(format!(
-                "unexpected response to events: {other:?}"
-            ))),
-        }
+        )
     }
 
     /// Trigger a parity scrub (`verify_only == false`) or read-only parity
     /// verification (`verify_only == true`).
     pub fn scrub(&self, verify_only: bool) -> Result<Option<OpKind>, RpcClientError> {
-        match self.call(&RpcRequest::Scrub { verify_only })? {
-            RpcResponse::Accepted { job } => Ok(job),
-            RpcResponse::Ok => Ok(None),
-            RpcResponse::Conflict(reason) => Err(RpcClientError::Conflict(reason)),
-            RpcResponse::Error { code, message } => Err(RpcClientError::Rpc { code, message }),
-            other => Err(RpcClientError::Protocol(format!(
-                "unexpected response to scrub: {other:?}"
-            ))),
-        }
+        Self::expect(
+            self.call(&RpcRequest::Scrub { verify_only })?,
+            "scrub",
+            |r| match r {
+                RpcResponse::Accepted { job } => Some(job),
+                RpcResponse::Ok => Some(None),
+                _ => None,
+            },
+        )
     }
 
     /// Send a cooperative job control command (`cancel`, `pause`, `resume`).
     pub fn job_control(&self, op: OpKind, action: JobAction) -> Result<(), RpcClientError> {
-        match self.call(&RpcRequest::JobControl { op, action })? {
-            RpcResponse::Ok | RpcResponse::Accepted { .. } => Ok(()),
-            RpcResponse::Conflict(reason) => Err(RpcClientError::Conflict(reason)),
-            RpcResponse::Error { code, message } => Err(RpcClientError::Rpc { code, message }),
-            other => Err(RpcClientError::Protocol(format!(
-                "unexpected response to job_control: {other:?}"
-            ))),
-        }
+        Self::expect(
+            self.call(&RpcRequest::JobControl { op, action })?,
+            "job_control",
+            |r| matches!(r, RpcResponse::Ok | RpcResponse::Accepted { .. }).then_some(()),
+        )
     }
 
     /// Request phased daemon shutdown (`Stop`).
     pub fn stop(&self, force: bool, timeout_ms: u64) -> Result<(), RpcClientError> {
-        match self.call(&RpcRequest::Stop { force, timeout_ms })? {
-            RpcResponse::Accepted { .. } | RpcResponse::Ok => Ok(()),
-            RpcResponse::Conflict(reason) => Err(RpcClientError::Conflict(reason)),
-            RpcResponse::Error { code, message } => Err(RpcClientError::Rpc { code, message }),
-            other => Err(RpcClientError::Protocol(format!(
-                "unexpected response to stop: {other:?}"
-            ))),
-        }
+        Self::expect(
+            self.call(&RpcRequest::Stop { force, timeout_ms })?,
+            "stop",
+            |r| matches!(r, RpcResponse::Accepted { .. } | RpcResponse::Ok).then_some(()),
+        )
     }
 
     /// Compute a stateless dry-run [`ActionPlan`] for an online mutation.
     pub fn preview_plan(&self, action: PlanAction) -> Result<ActionPlan, RpcClientError> {
-        match self.call(&RpcRequest::PreviewPlan { action })? {
-            RpcResponse::Plan(plan) => Ok(plan),
-            RpcResponse::Conflict(reason) => Err(RpcClientError::Conflict(reason)),
-            RpcResponse::Error { code, message } => Err(RpcClientError::Rpc { code, message }),
-            other => Err(RpcClientError::Protocol(format!(
-                "unexpected response to preview_plan: {other:?}"
-            ))),
-        }
+        Self::expect(
+            self.call(&RpcRequest::PreviewPlan { action })?,
+            "preview_plan",
+            |r| match r {
+                RpcResponse::Plan(plan) => Some(plan),
+                _ => None,
+            },
+        )
     }
 
     /// Execute an online mutation using compare-and-swap guards from [`Self::preview_plan`].
@@ -1243,23 +1274,23 @@ impl IpcClient {
         expected_seqno: u64,
         confirm: ConfirmFlags,
     ) -> Result<Option<OpKind>, RpcClientError> {
-        match self.call_timeout(
-            &RpcRequest::Execute {
-                action,
-                expected_fingerprint,
-                expected_seqno,
-                confirm,
+        Self::expect(
+            self.call_timeout(
+                &RpcRequest::Execute {
+                    action,
+                    expected_fingerprint,
+                    expected_seqno,
+                    confirm,
+                },
+                Some(Duration::from_secs(60)),
+            )?,
+            "execute",
+            |r| match r {
+                RpcResponse::Ok => Some(None),
+                RpcResponse::Accepted { job } => Some(job),
+                _ => None,
             },
-            Some(Duration::from_secs(60)),
-        )? {
-            RpcResponse::Ok => Ok(None),
-            RpcResponse::Accepted { job } => Ok(job),
-            RpcResponse::Conflict(reason) => Err(RpcClientError::Conflict(reason)),
-            RpcResponse::Error { code, message } => Err(RpcClientError::Rpc { code, message }),
-            other => Err(RpcClientError::Protocol(format!(
-                "unexpected response to execute: {other:?}"
-            ))),
-        }
+        )
     }
 
     /// Execute an online stateless `PreviewPlan -> Execute` sequence over `admin.sock`.
@@ -1291,17 +1322,9 @@ pub fn request(socket_path: &Path, req: &RpcRequest) -> Result<RpcResponse, RpcC
     IpcClient::new(socket_path).call(req)
 }
 
-/// Send one Protocol v2 `RpcRequest` to `socket_path` with a custom read timeout.
-pub fn request_timeout(
-    socket_path: &Path,
-    req: &RpcRequest,
-    read_timeout: Option<Duration>,
-) -> Result<RpcResponse, RpcClientError> {
-    IpcClient::new(socket_path).call_timeout(req, read_timeout)
-}
-
 /// Send one read-only Protocol v2 `RpcRequest`, trying `admin_sock` first and
 /// falling back to `mon_sock` on `PermissionDenied` or `NotFound`.
+#[cfg(test)]
 pub fn request_read_only(
     admin_sock: &Path,
     mon_sock: &Path,
@@ -1340,7 +1363,6 @@ mod tests {
     use std::os::unix::fs::MetadataExt;
     use std::sync::atomic::{AtomicU64, AtomicUsize};
     use std::sync::{Barrier, Mutex, mpsc};
-    use std::time::Instant;
 
     use crate::test_support::{sample_array_status, sample_status_info};
     use ferraid_core::array::OpKind;

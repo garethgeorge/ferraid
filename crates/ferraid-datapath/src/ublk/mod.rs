@@ -272,6 +272,21 @@ where
     }
 }
 
+/// True when a `libublk` control operation failed because the target ublk
+/// device (or `/dev/ublk-control`) does not exist (`-ENODEV` or `-ENOENT`).
+pub(crate) fn is_ublk_not_found(err: &UblkError) -> bool {
+    match err {
+        UblkError::UringIOError(res) | UblkError::OtherError(res) => {
+            *res == -libc::ENODEV || *res == -libc::ENOENT
+        }
+        UblkError::IOError(io_err) => matches!(
+            io_err.raw_os_error(),
+            Some(e) if e == libc::ENODEV || e == libc::ENOENT
+        ),
+        _ => false,
+    }
+}
+
 /// True when `UblkCtrl::del_dev_async()` failed solely because the running
 /// kernel does not support `UBLK_U_CMD_DEL_DEV_ASYNC`.
 pub(crate) fn is_del_dev_async_unsupported(err: &UblkError) -> bool {
@@ -364,5 +379,24 @@ mod tests {
         )));
         assert!(!is_del_dev_async_unsupported(&UblkError::UringTimeout));
         assert!(!is_del_dev_async_unsupported(&UblkError::QueueIsDown));
+    }
+
+    #[test]
+    fn is_ublk_not_found_matches_only_enodev_and_enoent() {
+        assert!(is_ublk_not_found(&UblkError::UringIOError(-libc::ENODEV)));
+        assert!(is_ublk_not_found(&UblkError::UringIOError(-libc::ENOENT)));
+        assert!(is_ublk_not_found(&UblkError::OtherError(-libc::ENODEV)));
+        assert!(is_ublk_not_found(&UblkError::IOError(
+            std::io::Error::from_raw_os_error(libc::ENOENT)
+        )));
+
+        assert!(!is_ublk_not_found(&UblkError::UringIOError(-libc::EPERM)));
+        assert!(!is_ublk_not_found(&UblkError::UringIOError(-libc::EBUSY)));
+        assert!(!is_ublk_not_found(&UblkError::UringIOError(-libc::EINVAL)));
+        assert!(!is_ublk_not_found(&UblkError::IOError(
+            std::io::Error::from_raw_os_error(libc::EACCES)
+        )));
+        assert!(!is_ublk_not_found(&UblkError::UringTimeout));
+        assert!(!is_ublk_not_found(&UblkError::QueueIsDown));
     }
 }

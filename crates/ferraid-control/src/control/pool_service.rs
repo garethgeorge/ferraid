@@ -49,7 +49,7 @@ pub use crate::control::errors::{
     ClassifiedError, ExitClass, StructuredError, classify_error, classify_error_code,
     classify_error_exit, exit_class_for_rpc_code,
 };
-use crate::control::ipc::{self, HandlerAction, IpcHandler, SocketRole};
+use crate::control::ipc::{self, HandlerAction, IpcHandler, RpcClientError, SocketRole};
 use crate::control::systemd::{
     NOTIFY_SOCKET_ENV, sd_notify, sd_notify_ready, sd_notify_status, sd_notify_watchdog,
 };
@@ -260,6 +260,9 @@ fn wait_for_stop_signal(stop_requested: &AtomicBool, wake_fd: i32) {
 }
 
 extern "C" fn on_signal(_sig: libc::c_int) {
+    // Safety: `__errno_location()` is async-signal-safe on Linux; preserve
+    // thread-local `errno` across `libc::write` / `wake_signal_loop`.
+    let saved_errno = unsafe { *libc::__errno_location() };
     let n = SIGNAL_COUNT.fetch_add(1, Ordering::SeqCst) + 1;
     let msg: &[u8] = if n == 1 {
         b"\nreceived signal; stopping cleanly (press Ctrl-C again to force-quit)...\n"
@@ -276,6 +279,9 @@ extern "C" fn on_signal(_sig: libc::c_int) {
         unsafe {
             libc::_exit(130);
         }
+    }
+    unsafe {
+        *libc::__errno_location() = saved_errno;
     }
 }
 
@@ -1128,22 +1134,6 @@ fn abort_boot(boot: coordinator::CoordinatorBoot) {
     }
 }
 
-fn acquire_pool_lock_conflict(run_dir: &Path, guid: Guid) -> Result<PoolLockGuard> {
-    let lock_path = pool_lock_path(run_dir, guid);
-    PoolLockGuard::acquire(&lock_path).map_err(|e| {
-        if let Some(locked) = e.downcast_ref::<PoolLockedError>() {
-            anyhow::Error::new(CliExitError::conflict(
-                locked.to_string(),
-                Some(ConflictReason::PoolLocked {
-                    holder_pid: locked.holder_pid,
-                }),
-            ))
-        } else {
-            e
-        }
-    })
-}
-
 fn stop_during_boot<F>(
     boot: coordinator::CoordinatorBoot,
     stopping: &AtomicBool,
@@ -1235,7 +1225,7 @@ impl PoolService {
         //    BEFORE touching any host config directory or member disk (`P2-K6`).
         let required_guid = cfg.required_guid.map(|g| g.as_guid());
         if let Some(guid) = required_guid {
-            lifecycle.pool_lock = Some(acquire_pool_lock_conflict(&run_dir, guid)?);
+            lifecycle.pool_lock = Some(PoolLockGuard::acquire(&pool_lock_path(&run_dir, guid))?);
         }
 
         let query = required_guid
@@ -1320,7 +1310,10 @@ impl PoolService {
                 ))
             })?;
         if lifecycle.pool_lock.is_none() {
-            lifecycle.pool_lock = Some(acquire_pool_lock_conflict(&run_dir, locked_guid)?);
+            lifecycle.pool_lock = Some(PoolLockGuard::acquire(&pool_lock_path(
+                &run_dir,
+                locked_guid,
+            ))?);
         }
 
         let effective_by_ferraid = default_by_ferraid_dir(cfg.by_ferraid_dir.as_deref());
@@ -1335,17 +1328,7 @@ impl PoolService {
 
         // 4. Boot coordinator (opens member devices exclusively and begins
         //    crash/initial parity recovery asynchronously).
-        let boot = coordinator::spawn_with_options(devices, start_opts).map_err(|e| {
-            let classified = errors::classify_error(&e);
-            if classified.exit_class == ExitClass::Conflict {
-                anyhow::Error::new(CliExitError::conflict(
-                    format!("{e:#}"),
-                    classified.error.conflict,
-                ))
-            } else {
-                e
-            }
-        })?;
+        let boot = coordinator::spawn_with_options(devices, start_opts)?;
         // Post-open verification under `pool.lock` + `UringDev` exclusive `flock`s:
         // reject any GUID drift or foreign-pool substitution.
         if boot.meta.array_guid.as_guid() != locked_guid {
@@ -1731,7 +1714,7 @@ fn cleanup_orphan_runtime(
     let Some(table) = read_ublk_table(&ublk_path)? else {
         return Ok(None);
     };
-    let deleted = array_target::force_delete_quiesced_vdevs(&table, lock);
+    let deleted = array_target::force_delete_quiesced_vdevs_checked(&table, lock)?;
     let _ = remove_ublk_table(&ublk_path);
     let _ = remove_runtime_meta(&meta_json_path(run_dir, pool_guid));
     let _ = std::fs::remove_file(admin_sock_path(run_dir, pool_guid));
@@ -1792,11 +1775,11 @@ where
                 });
             }
         }
-        bail!(
-            "pool '{}' is not running (socket {} not live)",
-            target.pool_name,
-            target.admin_sock.display()
-        );
+        return Err(anyhow::Error::from(RpcClientError::NotRunning {
+            path: target.admin_sock,
+            source: std::io::Error::new(std::io::ErrorKind::NotFound, "socket not live"),
+        })
+        .context(format!("pool '{}' is not running", target.pool_name)));
     }
 
     let timeout_ms = timeout_secs.saturating_mul(1000);
@@ -1817,7 +1800,10 @@ where
         }
         RpcResponse::Conflict(other) => return Ok(DownOutcome::Conflict(other)),
         RpcResponse::Error { code, message } => return Ok(DownOutcome::RpcError { code, message }),
-        other => bail!("unexpected RPC response to Stop: {other:?}"),
+        other => bail!(
+            "unexpected RPC response to Stop: {}",
+            ipc::response_kind(&other)
+        ),
     }
 
     let wait_dur = Duration::from_millis(timeout_ms.max(1000));
@@ -1923,6 +1909,9 @@ mod tests {
         UBLK_TABLE_SCHEMA_VERSION, UblkDeviceEntry, UblkRecoveryTable, write_ublk_table,
     };
     use ferraid_proto::rpc::{ConfirmFlags, PlanAction};
+
+    /// Serializes any test that installs process-global `SIGINT`/`SIGTERM` handlers.
+    static SIGNAL_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn known(name: &str, guid_byte: u8, live: bool) -> KnownPool {
         let g = Guid([guid_byte; 16]);
@@ -2723,16 +2712,46 @@ mod tests {
     fn signal_handler_guard_sequential_install_and_wakes_boot_waiter() {
         use ferraid_datapath::coordinator::test_boot_waiter_pair;
 
-        static SIGNAL_TEST_LOCK: Mutex<()> = Mutex::new(());
+        fn current_sigaction(sig: libc::c_int) -> libc::sigaction {
+            let mut cur: libc::sigaction = unsafe { std::mem::zeroed() };
+            assert_eq!(
+                unsafe { libc::sigaction(sig, std::ptr::null(), &mut cur) },
+                0
+            );
+            cur
+        }
+
+        // glibc attaches internal `SA_RESTORER` (0x0400_0000) to `sa_flags` on
+        // every `sigaction(2)` call; mask it when comparing logical flags.
+        const SA_RESTORER: libc::c_int = 0x0400_0000;
+        let logical_flags = |sa: &libc::sigaction| sa.sa_flags & !SA_RESTORER;
+
         let _serial = SIGNAL_TEST_LOCK.lock().unwrap();
+        let prior_int = current_sigaction(libc::SIGINT);
+        let prior_term = current_sigaction(libc::SIGTERM);
+        let expected_handler = on_signal as *const () as libc::sighandler_t;
 
         // 1. Sequential install/drop cycles share the permanent eventfd (never closed)
-        //    and cleanly restore prior signal dispositions on each drop.
+        //    and cleanly install + restore exact prior signal dispositions on each drop.
         let first_fd = {
             let g1 = SignalHandlerGuard::install().unwrap();
             let fd = g1.wake_fd();
             assert!(fd >= 0);
+            assert_eq!(
+                current_sigaction(libc::SIGINT).sa_sigaction,
+                expected_handler
+            );
+            assert_eq!(
+                current_sigaction(libc::SIGTERM).sa_sigaction,
+                expected_handler
+            );
             drop(g1);
+            let after_int = current_sigaction(libc::SIGINT);
+            let after_term = current_sigaction(libc::SIGTERM);
+            assert_eq!(after_int.sa_sigaction, prior_int.sa_sigaction);
+            assert_eq!(logical_flags(&after_int), logical_flags(&prior_int));
+            assert_eq!(after_term.sa_sigaction, prior_term.sa_sigaction);
+            assert_eq!(logical_flags(&after_term), logical_flags(&prior_term));
             fd
         };
         {
@@ -2742,7 +2761,23 @@ mod tests {
                 first_fd,
                 "SIGNAL_WAKE_FD must be process-permanent and reused across guard lifetimes"
             );
+            assert_eq!(
+                current_sigaction(libc::SIGINT).sa_sigaction,
+                expected_handler
+            );
+            assert_eq!(
+                current_sigaction(libc::SIGTERM).sa_sigaction,
+                expected_handler
+            );
             drop(g2);
+            assert_eq!(
+                current_sigaction(libc::SIGINT).sa_sigaction,
+                prior_int.sa_sigaction
+            );
+            assert_eq!(
+                current_sigaction(libc::SIGTERM).sa_sigaction,
+                prior_term.sa_sigaction
+            );
         }
 
         // 2. Delivering SIGTERM while blocked in `BootWaiter::wait_timeout_or_wake`
@@ -2776,6 +2811,14 @@ mod tests {
         assert!(signalled());
 
         drop(guard);
+        assert_eq!(
+            current_sigaction(libc::SIGINT).sa_sigaction,
+            prior_int.sa_sigaction
+        );
+        assert_eq!(
+            current_sigaction(libc::SIGTERM).sa_sigaction,
+            prior_term.sa_sigaction
+        );
         drain_signal_wake_fd(first_fd);
         reset_signal_counter();
     }

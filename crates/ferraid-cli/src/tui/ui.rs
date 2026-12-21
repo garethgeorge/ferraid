@@ -26,7 +26,9 @@ use crate::render::{
     opt_us_to_ms, parity_coding_label,
 };
 
-use super::state::{AppState, NoticeSeverity, PoolSession, op_is_pausable};
+use super::state::{
+    AppState, MIN_TUI_HEIGHT, MIN_TUI_WIDTH, NoticeSeverity, PoolSession, op_is_pausable,
+};
 
 const DISK_TABLE_MOUNT_COL_OFFSET: u16 = 1 + 9 + 8 + 13 + 9 + 12 + 11 + 7 + 4 + 5 + 10;
 const DISK_SPARK_WIDTH: u16 = 7;
@@ -51,12 +53,9 @@ fn banner_style(use_color: bool, bg: Color) -> Style {
 }
 
 /// Compute a centered rectangle inside `area` clamped safely for arbitrarily
-/// small terminals (never panics even when `area.width < min_w` or `0`).
-pub fn centered_clamped_rect(area: Rect, max_w: u16, min_w: u16, height: u16) -> Rect {
-    let avail_w = area.width.saturating_sub(2);
-    let upper = max_w.min(avail_w);
-    let lower = min_w.min(upper);
-    let w = upper.clamp(lower, upper);
+/// small terminals (never panics even when `area.width < width` or `0`).
+pub fn centered_clamped_rect(area: Rect, width: u16, height: u16) -> Rect {
+    let w = width.min(area.width.saturating_sub(2));
     let h = height.min(area.height);
     let x = area.x + area.width.saturating_sub(w) / 2;
     let y = area.y + area.height.saturating_sub(h) / 2;
@@ -144,7 +143,7 @@ pub fn draw(frame: &mut Frame<'_>, state: &AppState) {
 
 /// Pure dashboard renderer writing every widget into `buf` within `area`.
 pub fn render_dashboard(state: &AppState, area: Rect, buf: &mut Buffer) {
-    if area.width < 20 || area.height < 10 {
+    if area.width < MIN_TUI_WIDTH || area.height < MIN_TUI_HEIGHT {
         Paragraph::new("terminal too small for ferraid top").render(area, buf);
         return;
     }
@@ -850,8 +849,8 @@ fn render_footer(state: &AppState, pool: &PoolSession, area: Rect, buf: &mut Buf
 }
 
 fn render_confirm_modal(use_color: bool, prompt: &str, area: Rect, buf: &mut Buffer) {
-    let desired_w = (prompt.chars().count() as u16).saturating_add(6);
-    let modal_rect = centered_clamped_rect(area, desired_w, 36, 5);
+    let desired_w = (prompt.chars().count() as u16).saturating_add(6).max(36);
+    let modal_rect = centered_clamped_rect(area, desired_w, 5);
     if modal_rect.is_empty() {
         return;
     }
@@ -862,7 +861,7 @@ fn render_confirm_modal(use_color: bool, prompt: &str, area: Rect, buf: &mut Buf
         1
     };
     let modal_h = wrapped_lines.saturating_add(4).max(5);
-    let modal_rect = centered_clamped_rect(area, desired_w, 36, modal_h);
+    let modal_rect = centered_clamped_rect(area, desired_w, modal_h);
     Clear.render(modal_rect, buf);
     Paragraph::new(vec![
         Line::from(""),

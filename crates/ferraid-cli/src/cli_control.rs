@@ -16,9 +16,8 @@ use ferraid_proto::rpc::{
 };
 use ferraid_proto::status::{ArrayState, CompletedJob, JobOutcome, JobTerminalState};
 use ferraid_proto::telemetry::{DiskLiveRates, DiskOsRates};
-use serde::Serialize;
 
-use crate::cli::{PlanConfirmArgs, confirm_action_plan};
+use crate::cli::{PlanConfirmArgs, PlanConfirmOutcome, confirm_action_plan};
 use crate::output::CommandOutcome;
 use crate::render::{
     self, ColorMode, PoolHealthBadge, PoolSummary, ProgressReporter, RenderStyle,
@@ -179,11 +178,6 @@ fn poll_interval() -> Duration {
     } else {
         Duration::from_secs(2)
     }
-}
-
-pub(crate) fn write_json<W: Write, T: Serialize>(out: &mut W, value: &T) -> Result<()> {
-    writeln!(out, "{}", serde_json::to_string_pretty(value)?)?;
-    Ok(())
 }
 
 // ---- `ferraid status` / `ferraid pool list` --------------------------------
@@ -833,6 +827,9 @@ pub fn cmd_scrub(
     };
     let (completed, _granule_size) =
         poll_socket_job(&target.admin_sock, &target.mon_sock, op_kind, style, !json)?;
+    if let JobTerminalState::Failed { ref message } = completed.terminal {
+        return Err(CliExitError::error(format!("{op_word} failed: {message}")).into());
+    }
     let exit_class = classify_completed_job(&completed);
     match &completed.outcome {
         JobOutcome::Verify { report } => {
@@ -1006,23 +1003,23 @@ fn rebuild_summary_json(completed: &CompletedJob, granule_size: u64) -> serde_js
 }
 
 /// Shared stateless `PreviewPlan -> Execute` helper for online verbs on
-/// `admin.sock`. Returns `Ok(true)` if executed, `Ok(false)` if `--dry-run` or
-/// user declined interactive confirmation.
+/// `admin.sock`. Returns `Ok(None)` when executed, or `Ok(Some(outcome))` on
+/// `--dry-run` (so `main.rs` emits the plan wrapped in `CliJsonEnvelope`).
 pub fn execute_online_plan(
     socket: &Path,
     action: PlanAction,
     confirm: ConfirmFlags,
     args: PlanConfirmArgs,
-) -> Result<bool> {
+) -> Result<Option<CommandOutcome>> {
     let client = IpcClient::new(socket);
     let plan = client.preview_plan(action.clone())?;
 
-    if !confirm_action_plan(&plan, &confirm, args)? {
-        return Ok(false);
+    if let PlanConfirmOutcome::DryRun(outcome) = confirm_action_plan(&plan, &confirm, args)? {
+        return Ok(Some(outcome));
     }
 
     client.execute(action, plan.target_fingerprint, plan.config_seqno, confirm)?;
-    Ok(true)
+    Ok(None)
 }
 
 fn finish_online_rebuild(
@@ -1094,6 +1091,9 @@ fn finish_online_rebuild(
         );
     };
     let bytes = completed.bytes_rebuilt(granule_size).unwrap_or(0);
+    if let JobTerminalState::Failed { ref message } = completed.terminal {
+        return Err(CliExitError::error(format!("rebuild failed: {message}")).into());
+    }
     let exit_class = classify_completed_job(&completed);
     let _ = writeln!(human, "{}", job_heading("rebuild", &completed.terminal));
     let _ = writeln!(human, "  member:    {rebuilt_disk} (now on {dev_path})");
@@ -1131,16 +1131,15 @@ pub fn cmd_disk_fail(
 ) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
     let target = resolve_live_pool(Some(pool), false, &run_dir, host_config_dirs)?;
-    let ran = execute_online_plan(
+    if let Some(dry_run) = execute_online_plan(
         &target.admin_sock,
         PlanAction::DiskFail {
             disk: disk.to_string(),
         },
         ConfirmFlags::default(),
         plan_args,
-    )?;
-    if !ran {
-        return Ok(CommandOutcome::AlreadyEmitted(ExitClass::Ok));
+    )? {
+        return Ok(dry_run);
     }
     let human = format!(
         "disk {disk} marked failed in pool '{}'\n  \
@@ -1174,7 +1173,7 @@ pub fn cmd_disk_replace(
         force,
         ..Default::default()
     };
-    let ran = execute_online_plan(
+    if let Some(dry_run) = execute_online_plan(
         &target.admin_sock,
         PlanAction::DiskReplace {
             disk: old.to_string(),
@@ -1182,9 +1181,8 @@ pub fn cmd_disk_replace(
         },
         confirm,
         plan_args,
-    )?;
-    if !ran {
-        return Ok(CommandOutcome::AlreadyEmitted(ExitClass::Ok));
+    )? {
+        return Ok(dry_run);
     }
     finish_online_rebuild(&target, old, Some(new_dev), no_wait, plan_args)
 }
@@ -1199,16 +1197,15 @@ pub fn cmd_disk_reattach(
 ) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
     let target = resolve_live_pool(Some(pool), false, &run_dir, host_config_dirs)?;
-    let ran = execute_online_plan(
+    if let Some(dry_run) = execute_online_plan(
         &target.admin_sock,
         PlanAction::DiskReattach {
             disk: disk.to_string(),
         },
         ConfirmFlags::default(),
         plan_args,
-    )?;
-    if !ran {
-        return Ok(CommandOutcome::AlreadyEmitted(ExitClass::Ok));
+    )? {
+        return Ok(dry_run);
     }
     finish_online_rebuild(&target, disk, None, no_wait, plan_args)
 }
@@ -2439,36 +2436,56 @@ mod tests {
         })
         .unwrap();
 
-        let check_case = |job: CompletedJob,
-                          expected_code: u8,
-                          expected_status: &str,
-                          expected_heading: &str,
-                          expected_terminal: &str,
-                          run: &dyn Fn() -> Result<CommandOutcome>| {
+        let check_cancelled =
+            |job: CompletedJob,
+             expected_heading: &str,
+             run: &dyn Fn() -> Result<CommandOutcome>| {
+                *recent_slot.lock().unwrap() = Some(job);
+                let outcome = run().unwrap();
+                assert_eq!(outcome.exit_code(), EXIT_ATTENTION);
+
+                let mut human = Vec::new();
+                assert_eq!(
+                    crate::output::emit_outcome(&outcome, false, &mut human).unwrap(),
+                    EXIT_ATTENTION
+                );
+                let human_s = String::from_utf8(human).unwrap();
+                assert!(
+                    human_s.contains(expected_heading),
+                    "expected {expected_heading:?} in:\n{human_s}"
+                );
+
+                let mut json = Vec::new();
+                assert_eq!(
+                    crate::output::emit_outcome(&outcome, true, &mut json).unwrap(),
+                    EXIT_ATTENTION
+                );
+                let env: serde_json::Value = serde_json::from_slice(&json).unwrap();
+                assert_eq!(env["status"], "attention");
+                assert_eq!(env["exit_code"], EXIT_ATTENTION);
+                assert_eq!(env["data"]["terminal"]["state"], "cancelled");
+            };
+
+        let check_failed = |job: CompletedJob,
+                            expected_heading: &str,
+                            run: &dyn Fn() -> Result<CommandOutcome>| {
             *recent_slot.lock().unwrap() = Some(job);
-            let outcome = run().unwrap();
-            assert_eq!(outcome.exit_code(), expected_code);
-
-            let mut human = Vec::new();
-            assert_eq!(
-                crate::output::emit_outcome(&outcome, false, &mut human).unwrap(),
-                expected_code
-            );
-            let human_s = String::from_utf8(human).unwrap();
+            let err = run().unwrap_err();
+            let mut out = Vec::new();
+            let mut err_buf = Vec::new();
+            let code = crate::output::emit_error(&err, true, &mut out, &mut err_buf);
+            assert_eq!(code, ExitClass::Error.code());
+            assert!(err_buf.is_empty());
+            let env: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(env["status"], "error");
+            assert_eq!(env["exit_code"], ExitClass::Error.code());
+            assert!(env.get("data").is_none());
             assert!(
-                human_s.contains(expected_heading),
-                "expected {expected_heading:?} in:\n{human_s}"
+                env["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains(expected_heading)),
+                "expected {expected_heading:?} in error envelope: {env}"
             );
-
-            let mut json = Vec::new();
-            assert_eq!(
-                crate::output::emit_outcome(&outcome, true, &mut json).unwrap(),
-                expected_code
-            );
-            let env: serde_json::Value = serde_json::from_slice(&json).unwrap();
-            assert_eq!(env["status"], expected_status);
-            assert_eq!(env["exit_code"], expected_code);
-            assert_eq!(env["data"]["terminal"]["state"], expected_terminal);
         };
 
         let json_yes = PlanConfirmArgs {
@@ -2479,78 +2496,94 @@ mod tests {
         };
         let host_slice = [host_dir.path().to_path_buf()];
 
-        for (terminal, code, status, term_state, word) in [
-            (
-                JobTerminalState::Cancelled,
-                EXIT_ATTENTION,
-                "attention",
-                "cancelled",
-                "cancelled:",
-            ),
-            (
-                JobTerminalState::Failed {
-                    message: "boom".into(),
-                },
-                ExitClass::Error.code(),
-                "error",
-                "failed",
-                "failed: boom",
-            ),
-        ] {
-            check_case(
-                mk_scrub(terminal.clone(), term_state == "cancelled"),
-                code,
-                status,
-                &format!("scrub {word}"),
-                term_state,
-                &|| {
-                    cmd_scrub(
-                        Some("jobpool"),
-                        false,
-                        false,
-                        true,
-                        RenderStyle::PLAIN,
-                        Some(run_dir.path()),
-                        &host_slice,
-                    )
-                },
-            );
-            check_case(
-                mk_verify(terminal.clone(), 0, term_state == "cancelled"),
-                code,
-                status,
-                &format!("verify {word}"),
-                term_state,
-                &|| {
-                    cmd_scrub(
-                        Some("jobpool"),
-                        true,
-                        false,
-                        true,
-                        RenderStyle::PLAIN,
-                        Some(run_dir.path()),
-                        &host_slice,
-                    )
-                },
-            );
-            check_case(
-                mk_rebuild(terminal, 0),
-                code,
-                status,
-                &format!("rebuild {word}"),
-                term_state,
-                &|| {
-                    cmd_disk_reattach(
-                        "jobpool",
-                        "data-0",
-                        false,
-                        json_yes,
-                        Some(run_dir.path()),
-                        &host_slice,
-                    )
-                },
-            );
-        }
+        check_cancelled(
+            mk_scrub(JobTerminalState::Cancelled, true),
+            "scrub cancelled:",
+            &|| {
+                cmd_scrub(
+                    Some("jobpool"),
+                    false,
+                    false,
+                    true,
+                    RenderStyle::PLAIN,
+                    Some(run_dir.path()),
+                    &host_slice,
+                )
+            },
+        );
+        check_cancelled(
+            mk_verify(JobTerminalState::Cancelled, 0, true),
+            "verify cancelled:",
+            &|| {
+                cmd_scrub(
+                    Some("jobpool"),
+                    true,
+                    false,
+                    true,
+                    RenderStyle::PLAIN,
+                    Some(run_dir.path()),
+                    &host_slice,
+                )
+            },
+        );
+        check_cancelled(
+            mk_rebuild(JobTerminalState::Cancelled, 0),
+            "rebuild cancelled:",
+            &|| {
+                cmd_disk_reattach(
+                    "jobpool",
+                    "data-0",
+                    false,
+                    json_yes,
+                    Some(run_dir.path()),
+                    &host_slice,
+                )
+            },
+        );
+
+        let failed = JobTerminalState::Failed {
+            message: "boom".into(),
+        };
+        check_failed(
+            mk_scrub(failed.clone(), false),
+            "scrub failed: boom",
+            &|| {
+                cmd_scrub(
+                    Some("jobpool"),
+                    false,
+                    false,
+                    true,
+                    RenderStyle::PLAIN,
+                    Some(run_dir.path()),
+                    &host_slice,
+                )
+            },
+        );
+        check_failed(
+            mk_verify(failed.clone(), 0, false),
+            "verify failed: boom",
+            &|| {
+                cmd_scrub(
+                    Some("jobpool"),
+                    true,
+                    false,
+                    true,
+                    RenderStyle::PLAIN,
+                    Some(run_dir.path()),
+                    &host_slice,
+                )
+            },
+        );
+        check_failed(mk_rebuild(failed, 0), "rebuild failed: boom", &|| {
+            cmd_disk_reattach(
+                "jobpool",
+                "data-0",
+                false,
+                json_yes,
+                Some(run_dir.path()),
+                &host_slice,
+            )
+        });
 
         server.shutdown().unwrap();
     }

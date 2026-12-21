@@ -33,19 +33,15 @@ pub struct CliJsonEnvelope<T> {
 
 impl<T> CliJsonEnvelope<T> {
     pub fn new(exit_class: ExitClass, data: T) -> Self {
+        debug_assert!(
+            matches!(exit_class, ExitClass::Ok | ExitClass::Attention),
+            "CliJsonEnvelope is only valid for Ok/Attention outcomes, got {exit_class:?}"
+        );
         Self {
             status: exit_class,
             exit_code: exit_class.code(),
             data,
         }
-    }
-
-    pub fn ok(data: T) -> Self {
-        Self::new(ExitClass::Ok, data)
-    }
-
-    pub fn attention(data: T) -> Self {
-        Self::new(ExitClass::Attention, data)
     }
 }
 
@@ -88,22 +84,6 @@ impl CommandOutcome {
         Self::with_class(ExitClass::Ok, Some(human.into()), data)
     }
 
-    /// Construct an `ExitClass::Ok` (`0`) outcome with structured JSON payload
-    /// and no human text.
-    pub fn ok_data<T: Serialize>(data: &T) -> Result<Self> {
-        Self::with_class(ExitClass::Ok, None, data)
-    }
-
-    /// Construct an `ExitClass::Ok` (`0`) outcome with human text and an empty
-    /// JSON object payload (`{}`).
-    pub fn ok_human(human: impl Into<String>) -> Self {
-        Self::Completed {
-            exit_class: ExitClass::Ok,
-            human: Some(human.into()),
-            data: serde_json::Value::Object(serde_json::Map::new()),
-        }
-    }
-
     /// Construct an `ExitClass::Attention` (`2`) outcome with human text and
     /// structured JSON payload nested under `"data"`.
     pub fn attention<T: Serialize>(human: impl Into<String>, data: &T) -> Result<Self> {
@@ -117,17 +97,15 @@ impl CommandOutcome {
         human: Option<String>,
         data: &T,
     ) -> Result<Self> {
+        debug_assert!(
+            matches!(exit_class, ExitClass::Ok | ExitClass::Attention),
+            "CommandOutcome::Completed is only valid for Ok/Attention outcomes, got {exit_class:?}"
+        );
         Ok(Self::Completed {
             exit_class,
             human,
             data: serde_json::to_value(data)?,
         })
-    }
-
-    /// Wrap an exit code from a streaming or pre-migrated command that already
-    /// wrote its own stdout/stderr output.
-    pub const fn from_exit_code(code: u8) -> Self {
-        Self::AlreadyEmitted(ExitClass::from_code(code))
     }
 
     /// Numeric CLI exit code (`0`, `1`, `2`, or `3`).
@@ -250,7 +228,12 @@ mod tests {
 
         let mut out_noop = Vec::new();
         assert_eq!(
-            emit_outcome(&CommandOutcome::from_exit_code(2), true, &mut out_noop).unwrap(),
+            emit_outcome(
+                &CommandOutcome::AlreadyEmitted(ExitClass::Attention),
+                true,
+                &mut out_noop
+            )
+            .unwrap(),
             2
         );
         assert!(out_noop.is_empty());

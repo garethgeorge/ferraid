@@ -14,7 +14,7 @@ use ferraid_datapath::disk::config_inspect::{
     inspect_config_location, resolve_config_replica_locations,
 };
 
-use crate::cli::role_str;
+use crate::cli::{role_str, state_str};
 use crate::output::CommandOutcome;
 use crate::render::{RenderStyle, human_bytes};
 
@@ -172,10 +172,10 @@ fn format_array_meta(out: &mut String, meta: &ArrayMeta, style: RenderStyle) {
         };
         let _ = writeln!(
             out,
-            "      {} [{}] {:?} slot={} usable={} ({}) part_uuid={}{}{}{}",
+            "      {} [{}] {} slot={} usable={} ({}) part_uuid={}{}{}{}",
             m.label(),
             role_str(m.role()),
-            m.state,
+            state_str(m.state),
             m.slot(),
             m.usable_bytes,
             human_bytes(m.usable_bytes),

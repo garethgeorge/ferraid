@@ -436,7 +436,7 @@ pub fn format_pool_with_cas(
         data.len() as u32,
         parity.len() as u32,
     )
-    .map_err(|e| anyhow::anyhow!("invalid geometry: {e}"))?;
+    .context("invalid geometry")?;
 
     // ---- 1. Pre-flight FIRST across all data + parity targets (zero writes) ----
     let all_paths: Vec<PathBuf> = data.iter().chain(parity.iter()).cloned().collect();
@@ -509,7 +509,7 @@ pub fn format_pool_with_cas(
     // Verify offline PlanCas strictly AFTER locking all target disks and BEFORE
     // planning/writing any byte (`P2-K7`).
     if let Some(cas) = cas {
-        cas.verify_under_lock(None, 0, 0)?;
+        cas.verify_under_lock(None, 0)?;
     }
 
     let max_logical_bs = locked_targets
@@ -598,9 +598,7 @@ pub fn format_pool_with_cas(
         members: staged_members,
         lineage: Vec::new(),
     };
-    staged_meta
-        .validate()
-        .map_err(|e| anyhow::anyhow!("generated config invalid: {e}"))?;
+    staged_meta.validate().context("generated config invalid")?;
 
     // RAII staging guard declared BEFORE open fds/mirrors so any failure through
     // `commit_gpt_member`, `format_parity_intent`, or `ConfigMirror::format`
@@ -670,8 +668,7 @@ pub fn format_pool_with_cas(
         members,
         lineage: Vec::new(),
     };
-    meta.validate()
-        .map_err(|e| anyhow::anyhow!("generated config invalid (bug): {e}"))?;
+    meta.validate().context("generated config invalid (bug)")?;
 
     // ---- 5. Format pre-opened equal host `config.img` replicas and intent logs ----
     for (host_idx, host_dev) in preopened_hosts {
@@ -682,7 +679,7 @@ pub fn format_pool_with_cas(
     }
 
     let mirror = smol::block_on(ConfigMirror::format(mirror_replicas, meta))
-        .map_err(|e| anyhow::anyhow!("write mirrored config: {e}"))?;
+        .context("write mirrored config")?;
     staging.disarm();
     let total_copies = mirror.total_replicas();
     drop(mirror);

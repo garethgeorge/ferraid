@@ -634,7 +634,7 @@ pub fn commit_gpt_member(
             .with_context(|| format!("clone member disk fd ({})", path.display()))?;
         let slice = fdev
             .slice(s, l)
-            .map_err(|e| anyhow::anyhow!("metadata slice on {}: {e}", path.display()))?;
+            .with_context(|| format!("metadata slice on {}", path.display()))?;
         (Some(s), Some(l), Some(expected_meta_uuid), Some(slice))
     } else {
         (None, None, None, None)
@@ -899,7 +899,7 @@ pub fn wipe_member_slices_locked(
         };
         if should_wipe {
             smol::block_on(zero_ab_header_pages(&fdev, &zero_page))
-                .map_err(|e| anyhow::anyhow!("zero partition metadata on {key}: {e}"))?;
+                .with_context(|| format!("zero partition metadata on {key}"))?;
             wiped = true;
         }
         return Ok(wiped);
@@ -909,7 +909,7 @@ pub fn wipe_member_slices_locked(
         .is_some_and(|(_, g)| g == Some(scope.array_guid))
     {
         smol::block_on(zero_ab_header_pages(&fdev, &zero_page))
-            .map_err(|e| anyhow::anyhow!("zero raw container metadata on {key}: {e}"))?;
+            .with_context(|| format!("zero raw container metadata on {key}"))?;
         wiped = true;
     }
 

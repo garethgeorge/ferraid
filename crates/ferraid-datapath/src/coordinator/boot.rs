@@ -198,6 +198,7 @@ impl BootError {
     }
 
     /// Walk the underlying `anyhow::Error` chain for the first error of type `E`.
+    #[cfg(test)]
     pub fn find_source<E: std::error::Error + Send + Sync + 'static>(&self) -> Option<&E> {
         self.source.chain().find_map(|e| e.downcast_ref::<E>())
     }
@@ -282,18 +283,6 @@ impl BootWaiter {
                 anyhow::anyhow!("coordinator died during recovery"),
             )
             .into()),
-        }
-    }
-
-    pub fn wait_timeout(&self, timeout: std::time::Duration) -> Option<Result<RecoveryOutcome>> {
-        match self.rx.recv_timeout(timeout) {
-            Ok(res) => Some(res.map_err(anyhow::Error::from)),
-            Err(mpsc::RecvTimeoutError::Timeout) => None,
-            Err(mpsc::RecvTimeoutError::Disconnected) => Some(Err(BootError::new(
-                BootPhase::Recovery,
-                anyhow::anyhow!("coordinator died during recovery"),
-            )
-            .into())),
         }
     }
 
@@ -543,7 +532,7 @@ pub(super) fn assemble_core(
         let mut preview = mirror.current();
         preview
             .fence_absent_parity_for_rw_degraded(&absent_ok_parity)
-            .map_err(|e| anyhow::anyhow!("fence absent parity members: {e}"))?;
+            .context("fence absent parity members")?;
         let (mirror, _) = drive_boot_mirror_op(
             exe,
             reactor,
@@ -596,9 +585,7 @@ pub(super) fn assemble_core(
         mirror
     };
 
-    let layout = meta
-        .to_layout()
-        .map_err(|e| anyhow::anyhow!("config geometry: {e}"))?;
+    let layout = meta.to_layout().context("config geometry")?;
     let array_guid = meta.array_guid.as_guid();
     let uuid = *array_guid.as_bytes();
 
@@ -644,12 +631,28 @@ pub(super) fn assemble_core(
     let array_guid_hex = array_guid.to_hex();
     let intent_log_dir = assembly.intent_log_dir.clone();
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ParitySkipReason {
+        AbsentSlot,
+        ConfigFailed,
+        DedicatedIntentPartitionMissing,
+    }
+    impl ParitySkipReason {
+        const fn as_str(self) -> &'static str {
+            match self {
+                Self::AbsentSlot => "absent slot",
+                Self::ConfigFailed => "config failed",
+                Self::DedicatedIntentPartitionMissing => "dedicated intent partition missing",
+            }
+        }
+    }
+
     struct ParityIntentPlan {
         name: String,
         expected: IntentParams,
         telem: Arc<AtomicDiskTelemetry>,
         target: Option<ParityIntentTarget>,
-        skip_reason: Option<&'static str>,
+        skip_reason: Option<ParitySkipReason>,
     }
     enum ParityIntentTarget {
         Partition {
@@ -679,9 +682,9 @@ pub(super) fn assemble_core(
                 telem,
                 target: None,
                 skip_reason: Some(if md.dev.is_none() {
-                    "absent slot"
+                    ParitySkipReason::AbsentSlot
                 } else {
-                    "config failed"
+                    ParitySkipReason::ConfigFailed
                 }),
             });
             continue;
@@ -703,7 +706,7 @@ pub(super) fn assemble_core(
             })
         };
         let skip_reason = if target.is_none() {
-            Some("dedicated intent partition missing")
+            Some(ParitySkipReason::DedicatedIntentPartitionMissing)
         } else {
             None
         };
@@ -774,12 +777,12 @@ pub(super) fn assemble_core(
         let mut ro_clean = true;
         for plan in plans {
             let Some(target) = plan.target else {
-                let reason = plan.skip_reason.unwrap_or("skipped");
+                let reason = plan.skip_reason.map_or("skipped", ParitySkipReason::as_str);
                 log::warn!(
                     "holding parity member {} inactive ({reason}) — skipping intent-log IO",
                     plan.name
                 );
-                if reason == "dedicated intent partition missing" {
+                if plan.skip_reason == Some(ParitySkipReason::DedicatedIntentPartitionMissing) {
                     ro_clean = false;
                 }
                 intents.push(None);
@@ -899,7 +902,7 @@ pub(super) fn assemble_core(
     }
 
     let core: Rc<Core> = ArrayCore::new(layout, io_align, data_inits, parity_inits)
-        .map_err(|e| anyhow::anyhow!("array assembly failed: {e}"))?;
+        .context("array assembly failed")?;
 
     for (j, loc) in locations.into_iter().enumerate() {
         if let Some(loc) = loc {

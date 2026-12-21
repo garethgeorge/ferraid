@@ -315,7 +315,9 @@ pub fn matches_pool_selector_hex(query: &str, pool_name: &str, pool_guid_hex: &s
         return true;
     }
     if let Some(q_hex) = normalized_hex_prefix(trimmed) {
-        return pool_guid_hex.to_ascii_lowercase().starts_with(&q_hex);
+        return pool_guid_hex
+            .get(..q_hex.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&q_hex));
     }
     false
 }

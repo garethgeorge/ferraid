@@ -119,6 +119,170 @@ fn classified(
     }
 }
 
+/// Map one concrete domain or transport error cause to
+/// `(rpc_code, optional_code_override, optional_conflict_reason)`.
+///
+/// [`ExitClass`] is derived uniformly via [`exit_class_for_rpc_code`].
+fn classify_cause(
+    cause: &(dyn std::error::Error + 'static),
+) -> Option<(RpcErrorCode, Option<&'static str>, Option<ConflictReason>)> {
+    if let Some(locked) = cause.downcast_ref::<PoolLockedError>() {
+        return Some((
+            RpcErrorCode::Conflict,
+            None,
+            Some(ConflictReason::PoolLocked {
+                holder_pid: locked.holder_pid,
+            }),
+        ));
+    }
+
+    if let Some(bind_err) = cause.downcast_ref::<IpcBindError>() {
+        return Some(match bind_err {
+            IpcBindError::AlreadyServed { .. } => (RpcErrorCode::AlreadyRunning, None, None),
+            IpcBindError::NotASocket { .. } => (RpcErrorCode::InvalidState, None, None),
+        });
+    }
+
+    if let Some(coord_err) = cause.downcast_ref::<CoordRpcError>() {
+        return Some(match coord_err {
+            CoordRpcError::Conflict(reason) => (RpcErrorCode::Conflict, None, Some(reason.clone())),
+            CoordRpcError::Error { code, .. } => (*code, None, None),
+        });
+    }
+
+    if let Some(rpc_err) = cause.downcast_ref::<RpcClientError>() {
+        return Some(match rpc_err {
+            RpcClientError::Rpc { code, .. } => (*code, None, None),
+            RpcClientError::Conflict(reason) => {
+                (RpcErrorCode::Conflict, None, Some(reason.clone()))
+            }
+            RpcClientError::FrameTooLarge { .. } => {
+                (RpcErrorCode::InvalidRequest, Some("frame_too_large"), None)
+            }
+            RpcClientError::Disconnected => (RpcErrorCode::IoError, Some("disconnected"), None),
+            RpcClientError::PermissionDenied { .. } => (RpcErrorCode::PermissionDenied, None, None),
+            RpcClientError::NotRunning { .. } => {
+                (RpcErrorCode::NotFound, Some("not_running"), None)
+            }
+            RpcClientError::Timeout => (RpcErrorCode::IoError, Some("timeout"), None),
+            RpcClientError::Protocol(_) => {
+                (RpcErrorCode::InvalidRequest, Some("protocol_error"), None)
+            }
+            RpcClientError::Io(_) => (RpcErrorCode::IoError, None, None),
+        });
+    }
+
+    if let Some(asm_err) = cause.downcast_ref::<AssembleError>() {
+        return Some(match asm_err {
+            AssembleError::LockContention(BackingOpenError::KernelExclusiveBusy { .. }) => {
+                (RpcErrorCode::Conflict, None, None)
+            }
+            AssembleError::LockContention(_) => (
+                RpcErrorCode::Conflict,
+                None,
+                Some(ConflictReason::PoolLocked { holder_pid: None }),
+            ),
+            AssembleError::ForeignPool { pool_guid, .. } => (
+                RpcErrorCode::Conflict,
+                None,
+                Some(ConflictReason::ForeignPoolNotImported {
+                    pool_guid: *pool_guid,
+                }),
+            ),
+            AssembleError::ConfigDrift { .. } | AssembleError::DeviceDrift { .. } => {
+                (RpcErrorCode::Conflict, None, None)
+            }
+            AssembleError::NoConfigReplicas { .. } => (RpcErrorCode::NotFound, None, None),
+            AssembleError::CorruptConfig { .. }
+            | AssembleError::IdentityBindFailed { .. }
+            | AssembleError::DegradedRequiresFlag { .. }
+            | AssembleError::InvalidMemberBacking { .. } => {
+                (RpcErrorCode::InvalidState, None, None)
+            }
+        });
+    }
+
+    if let Some(open_err) = cause.downcast_ref::<BackingOpenError>() {
+        return Some(match open_err {
+            BackingOpenError::FlockContention { .. } => (
+                RpcErrorCode::Conflict,
+                None,
+                Some(ConflictReason::PoolLocked { holder_pid: None }),
+            ),
+            BackingOpenError::KernelExclusiveBusy { .. }
+            | BackingOpenError::DeviceChanged { .. } => (RpcErrorCode::Conflict, None, None),
+            BackingOpenError::PermissionDenied { .. } => {
+                (RpcErrorCode::PermissionDenied, None, None)
+            }
+            BackingOpenError::NotFound { .. } => (RpcErrorCode::NotFound, None, None),
+            BackingOpenError::NotBlockOrFile { .. } => (RpcErrorCode::InvalidRequest, None, None),
+            BackingOpenError::Io { .. } => (RpcErrorCode::IoError, None, None),
+        });
+    }
+
+    if let Some(sel_err) = cause.downcast_ref::<PoolSelectError>() {
+        return Some(match sel_err {
+            PoolSelectError::NotFound(_) => (RpcErrorCode::NotFound, None, None),
+            PoolSelectError::Ambiguous(_) | PoolSelectError::PoolMismatch(_) => {
+                (RpcErrorCode::InvalidRequest, None, None)
+            }
+            PoolSelectError::ForeignPool { pool_guid, .. } => (
+                RpcErrorCode::Conflict,
+                None,
+                Some(ConflictReason::ForeignPoolNotImported {
+                    pool_guid: *pool_guid,
+                }),
+            ),
+            PoolSelectError::Corrupt(_) => (RpcErrorCode::InvalidState, None, None),
+        });
+    }
+
+    if let Some(plan_err) = cause.downcast_ref::<PlanError>() {
+        return Some(match plan_err {
+            PlanError::StalePlan(reason) => (RpcErrorCode::Conflict, None, Some(reason.clone())),
+            PlanError::MissingConfirmation(_) | PlanError::InvalidAction(_) => {
+                (RpcErrorCode::InvalidRequest, None, None)
+            }
+            PlanError::PreFlightFailed(_) | PlanError::ForeignMember { .. } => {
+                (RpcErrorCode::InvalidState, None, None)
+            }
+        });
+    }
+
+    if cause.downcast_ref::<BindError>().is_some() {
+        return Some((RpcErrorCode::InvalidState, None, None));
+    }
+
+    if let Some(cfg_err) = cause.downcast_ref::<ConfigStoreError>() {
+        let rpc_code = match cfg_err {
+            ConfigStoreError::Dev(_) => RpcErrorCode::IoError,
+            ConfigStoreError::Invalid(_) => RpcErrorCode::InvalidRequest,
+            ConfigStoreError::NoValidConfig => RpcErrorCode::NotFound,
+            ConfigStoreError::Diverged { .. }
+            | ConfigStoreError::LineageDiverged { .. }
+            | ConfigStoreError::CounterOverflow => RpcErrorCode::InvalidState,
+        };
+        return Some((rpc_code, None, None));
+    }
+
+    if let Some(arr_err) = cause.downcast_ref::<ArrayError>() {
+        let rpc_code = match arr_err {
+            ArrayError::InvalidRequest | ArrayError::Geometry(_) => RpcErrorCode::InvalidRequest,
+            ArrayError::NoSuchDevice => RpcErrorCode::NotFound,
+            ArrayError::Dev(_) | ArrayError::Intent(_) => RpcErrorCode::IoError,
+            ArrayError::Cancelled => RpcErrorCode::InvalidState,
+            ArrayError::Parity(_) => RpcErrorCode::Internal,
+        };
+        return Some((rpc_code, None, None));
+    }
+
+    if cause.downcast_ref::<MetaError>().is_some() {
+        return Some((RpcErrorCode::InvalidRequest, None, None));
+    }
+
+    None
+}
+
 /// Classify any [`anyhow::Error`] strictly by walking [`anyhow::Error::chain`]
 /// with `downcast_ref` (zero error-string matching).
 pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
@@ -146,322 +310,13 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
             );
         }
 
-        if let Some(locked) = cause.downcast_ref::<PoolLockedError>() {
+        if let Some((rpc_code, code_override, conflict)) = classify_cause(cause) {
             return classified(
-                ExitClass::Conflict,
-                RpcErrorCode::Conflict,
-                RpcErrorCode::Conflict.as_str(),
+                exit_class_for_rpc_code(rpc_code),
+                rpc_code,
+                code_override.unwrap_or(rpc_code.as_str()),
                 message,
-                Some(ConflictReason::PoolLocked {
-                    holder_pid: locked.holder_pid,
-                }),
-            );
-        }
-
-        if let Some(bind_err) = cause.downcast_ref::<IpcBindError>() {
-            return match bind_err {
-                IpcBindError::AlreadyServed { .. } => classified(
-                    ExitClass::Conflict,
-                    RpcErrorCode::AlreadyRunning,
-                    RpcErrorCode::AlreadyRunning.as_str(),
-                    message,
-                    Some(ConflictReason::PoolLocked { holder_pid: None }),
-                ),
-                IpcBindError::NotASocket { .. } => classified(
-                    ExitClass::Error,
-                    RpcErrorCode::InvalidState,
-                    RpcErrorCode::InvalidState.as_str(),
-                    message,
-                    None,
-                ),
-            };
-        }
-
-        if let Some(coord_err) = cause.downcast_ref::<CoordRpcError>() {
-            return match coord_err {
-                CoordRpcError::Conflict(reason) => classified(
-                    ExitClass::Conflict,
-                    RpcErrorCode::Conflict,
-                    RpcErrorCode::Conflict.as_str(),
-                    message,
-                    Some(reason.clone()),
-                ),
-                CoordRpcError::Error { code, .. } => classified(
-                    exit_class_for_rpc_code(*code),
-                    *code,
-                    code.as_str(),
-                    message,
-                    None,
-                ),
-            };
-        }
-
-        if let Some(rpc_err) = cause.downcast_ref::<RpcClientError>() {
-            return match rpc_err {
-                RpcClientError::Rpc { code, .. } => classified(
-                    exit_class_for_rpc_code(*code),
-                    *code,
-                    code.as_str(),
-                    message,
-                    None,
-                ),
-                RpcClientError::Conflict(reason) => classified(
-                    ExitClass::Conflict,
-                    RpcErrorCode::Conflict,
-                    RpcErrorCode::Conflict.as_str(),
-                    message,
-                    Some(reason.clone()),
-                ),
-                RpcClientError::FrameTooLarge { .. } => classified(
-                    ExitClass::Error,
-                    RpcErrorCode::InvalidRequest,
-                    "frame_too_large",
-                    message,
-                    None,
-                ),
-                RpcClientError::Disconnected => classified(
-                    ExitClass::Error,
-                    RpcErrorCode::IoError,
-                    "disconnected",
-                    message,
-                    None,
-                ),
-                RpcClientError::PermissionDenied { .. } => classified(
-                    ExitClass::Error,
-                    RpcErrorCode::PermissionDenied,
-                    RpcErrorCode::PermissionDenied.as_str(),
-                    message,
-                    None,
-                ),
-                RpcClientError::NotRunning { .. } => classified(
-                    ExitClass::Error,
-                    RpcErrorCode::NotFound,
-                    "not_running",
-                    message,
-                    None,
-                ),
-                RpcClientError::Timeout => classified(
-                    ExitClass::Error,
-                    RpcErrorCode::IoError,
-                    "timeout",
-                    message,
-                    None,
-                ),
-                RpcClientError::Protocol(_) => classified(
-                    ExitClass::Error,
-                    RpcErrorCode::InvalidRequest,
-                    "protocol_error",
-                    message,
-                    None,
-                ),
-                RpcClientError::Io(_) => classified(
-                    ExitClass::Error,
-                    RpcErrorCode::IoError,
-                    RpcErrorCode::IoError.as_str(),
-                    message,
-                    None,
-                ),
-            };
-        }
-
-        if let Some(asm_err) = cause.downcast_ref::<AssembleError>() {
-            return match asm_err {
-                AssembleError::LockContention(_) => classified(
-                    ExitClass::Conflict,
-                    RpcErrorCode::Conflict,
-                    RpcErrorCode::Conflict.as_str(),
-                    message,
-                    Some(ConflictReason::PoolLocked { holder_pid: None }),
-                ),
-                AssembleError::ForeignPool { pool_guid, .. } => classified(
-                    ExitClass::Conflict,
-                    RpcErrorCode::Conflict,
-                    RpcErrorCode::Conflict.as_str(),
-                    message,
-                    Some(ConflictReason::ForeignPoolNotImported {
-                        pool_guid: *pool_guid,
-                    }),
-                ),
-                AssembleError::ConfigDrift { .. } | AssembleError::DeviceDrift { .. } => {
-                    classified(
-                        ExitClass::Conflict,
-                        RpcErrorCode::Conflict,
-                        RpcErrorCode::Conflict.as_str(),
-                        message,
-                        None,
-                    )
-                }
-                AssembleError::NoConfigReplicas { .. } => classified(
-                    ExitClass::Error,
-                    RpcErrorCode::NotFound,
-                    RpcErrorCode::NotFound.as_str(),
-                    message,
-                    None,
-                ),
-                AssembleError::CorruptConfig { .. }
-                | AssembleError::IdentityBindFailed { .. }
-                | AssembleError::DegradedRequiresFlag { .. }
-                | AssembleError::InvalidMemberBacking { .. } => classified(
-                    ExitClass::Error,
-                    RpcErrorCode::InvalidState,
-                    RpcErrorCode::InvalidState.as_str(),
-                    message,
-                    None,
-                ),
-            };
-        }
-
-        if let Some(open_err) = cause.downcast_ref::<BackingOpenError>() {
-            return match open_err {
-                BackingOpenError::FlockContention { .. }
-                | BackingOpenError::KernelExclusiveBusy { .. } => classified(
-                    ExitClass::Conflict,
-                    RpcErrorCode::Conflict,
-                    RpcErrorCode::Conflict.as_str(),
-                    message,
-                    Some(ConflictReason::PoolLocked { holder_pid: None }),
-                ),
-                BackingOpenError::DeviceChanged { .. } => classified(
-                    ExitClass::Conflict,
-                    RpcErrorCode::Conflict,
-                    RpcErrorCode::Conflict.as_str(),
-                    message,
-                    None,
-                ),
-                BackingOpenError::PermissionDenied { .. } => classified(
-                    ExitClass::Error,
-                    RpcErrorCode::PermissionDenied,
-                    RpcErrorCode::PermissionDenied.as_str(),
-                    message,
-                    None,
-                ),
-                BackingOpenError::NotFound { .. } => classified(
-                    ExitClass::Error,
-                    RpcErrorCode::NotFound,
-                    RpcErrorCode::NotFound.as_str(),
-                    message,
-                    None,
-                ),
-                BackingOpenError::NotBlockOrFile { .. } => classified(
-                    ExitClass::Error,
-                    RpcErrorCode::InvalidRequest,
-                    RpcErrorCode::InvalidRequest.as_str(),
-                    message,
-                    None,
-                ),
-                BackingOpenError::Io { .. } => classified(
-                    ExitClass::Error,
-                    RpcErrorCode::IoError,
-                    RpcErrorCode::IoError.as_str(),
-                    message,
-                    None,
-                ),
-            };
-        }
-
-        if let Some(sel_err) = cause.downcast_ref::<PoolSelectError>() {
-            return match sel_err {
-                PoolSelectError::NotFound(_) => classified(
-                    ExitClass::Error,
-                    RpcErrorCode::NotFound,
-                    RpcErrorCode::NotFound.as_str(),
-                    message,
-                    None,
-                ),
-                PoolSelectError::Ambiguous(_) | PoolSelectError::PoolMismatch(_) => classified(
-                    ExitClass::Error,
-                    RpcErrorCode::InvalidRequest,
-                    RpcErrorCode::InvalidRequest.as_str(),
-                    message,
-                    None,
-                ),
-                PoolSelectError::ForeignPool { pool_guid, .. } => classified(
-                    ExitClass::Conflict,
-                    RpcErrorCode::Conflict,
-                    RpcErrorCode::Conflict.as_str(),
-                    message,
-                    Some(ConflictReason::ForeignPoolNotImported {
-                        pool_guid: *pool_guid,
-                    }),
-                ),
-                PoolSelectError::Corrupt(_) => classified(
-                    ExitClass::Error,
-                    RpcErrorCode::InvalidState,
-                    RpcErrorCode::InvalidState.as_str(),
-                    message,
-                    None,
-                ),
-            };
-        }
-
-        if let Some(plan_err) = cause.downcast_ref::<PlanError>() {
-            return match plan_err {
-                PlanError::StalePlan(reason) => classified(
-                    ExitClass::Conflict,
-                    RpcErrorCode::Conflict,
-                    RpcErrorCode::Conflict.as_str(),
-                    message,
-                    Some(reason.clone()),
-                ),
-                PlanError::MissingConfirmation(_) | PlanError::InvalidAction(_) => classified(
-                    ExitClass::Error,
-                    RpcErrorCode::InvalidRequest,
-                    RpcErrorCode::InvalidRequest.as_str(),
-                    message,
-                    None,
-                ),
-                PlanError::PreFlightFailed(_) | PlanError::ForeignMember { .. } => classified(
-                    ExitClass::Error,
-                    RpcErrorCode::InvalidState,
-                    RpcErrorCode::InvalidState.as_str(),
-                    message,
-                    None,
-                ),
-            };
-        }
-
-        if cause.downcast_ref::<BindError>().is_some() {
-            return classified(
-                ExitClass::Error,
-                RpcErrorCode::InvalidState,
-                RpcErrorCode::InvalidState.as_str(),
-                message,
-                None,
-            );
-        }
-
-        if let Some(cfg_err) = cause.downcast_ref::<ConfigStoreError>() {
-            let rpc_code = match cfg_err {
-                ConfigStoreError::Dev(_) => RpcErrorCode::IoError,
-                ConfigStoreError::Invalid(_) => RpcErrorCode::InvalidRequest,
-                ConfigStoreError::NoValidConfig => RpcErrorCode::NotFound,
-                ConfigStoreError::Diverged { .. }
-                | ConfigStoreError::LineageDiverged { .. }
-                | ConfigStoreError::CounterOverflow => RpcErrorCode::InvalidState,
-            };
-            return classified(ExitClass::Error, rpc_code, rpc_code.as_str(), message, None);
-        }
-
-        if let Some(arr_err) = cause.downcast_ref::<ArrayError>() {
-            let rpc_code = match arr_err {
-                ArrayError::InvalidRequest | ArrayError::Geometry(_) => {
-                    RpcErrorCode::InvalidRequest
-                }
-                ArrayError::NoSuchDevice => RpcErrorCode::NotFound,
-                ArrayError::Dev(_) | ArrayError::Intent(_) => RpcErrorCode::IoError,
-                ArrayError::Cancelled => RpcErrorCode::InvalidState,
-                ArrayError::Parity(_) => RpcErrorCode::Internal,
-            };
-            return classified(ExitClass::Error, rpc_code, rpc_code.as_str(), message, None);
-        }
-
-        if cause.downcast_ref::<MetaError>().is_some() {
-            return classified(
-                ExitClass::Error,
-                RpcErrorCode::InvalidRequest,
-                RpcErrorCode::InvalidRequest.as_str(),
-                message,
-                None,
+                conflict,
             );
         }
     }
@@ -474,7 +329,13 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
                 io::ErrorKind::NotFound => RpcErrorCode::NotFound,
                 _ => RpcErrorCode::IoError,
             };
-            return classified(ExitClass::Error, rpc_code, rpc_code.as_str(), message, None);
+            return classified(
+                exit_class_for_rpc_code(rpc_code),
+                rpc_code,
+                rpc_code.as_str(),
+                message,
+                None,
+            );
         }
     }
 
@@ -587,7 +448,9 @@ mod tests {
             path: PathBuf::from("/dev/sdb"),
         }
         .into();
-        assert_eq!(classify_error(&ebusy).exit_class, ExitClass::Conflict);
+        let ce = classify_error(&ebusy);
+        assert_eq!(ce.exit_class, ExitClass::Conflict);
+        assert_eq!(ce.error.conflict, None);
 
         let changed: anyhow::Error = BackingOpenError::DeviceChanged {
             path: PathBuf::from("/dev/sdc"),
@@ -836,6 +699,7 @@ mod tests {
         assert_eq!(already.exit_class, ExitClass::Conflict);
         assert_eq!(already.rpc_code, RpcErrorCode::AlreadyRunning);
         assert_eq!(already.error.code, "already_running");
+        assert_eq!(already.error.conflict, None);
 
         let not_sock = classify_error(
             &IpcBindError::NotASocket {
@@ -893,8 +757,17 @@ mod tests {
         assert_eq!(c.exit_code(), 3);
         assert_eq!(c.rpc_code, RpcErrorCode::Conflict);
         assert_eq!(c.error.code, "conflict");
+        assert_eq!(c.error.conflict, None);
+
+        let flock_inner: anyhow::Error =
+            AssembleError::LockContention(BackingOpenError::FlockContention {
+                path: PathBuf::from("/dev/nvme0n1"),
+            })
+            .into();
+        let flock_boot = BootError::new(BootPhase::Assemble, flock_inner);
+        let cf_flock = classify_error(&anyhow::Error::from(flock_boot));
         assert_eq!(
-            c.error.conflict,
+            cf_flock.error.conflict,
             Some(ConflictReason::PoolLocked { holder_pid: None })
         );
 
@@ -914,181 +787,7 @@ mod tests {
 
     // ---- CI guardrail: no_error_string_matching_in_production --------------
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum SkipState {
-        None,
-        AwaitItemBody,
-        InBraces(usize),
-    }
-
-    /// Extract non-`#[cfg(test)]` production `(1_based_lineno, line)` slices
-    /// from a Rust source file. Strips ONLY the single item or braced block
-    /// annotated by each `#[cfg(test)]` attribute (never truncating subsequent
-    /// production code in the file).
-    fn extract_production_lines(src: &str) -> Vec<(usize, &str)> {
-        let mut out = Vec::new();
-        let mut state = SkipState::None;
-        let mut in_block_comment = 0usize;
-
-        for (idx, line) in src.lines().enumerate() {
-            let trimmed = line.trim();
-            if state == SkipState::None {
-                if in_block_comment == 0 && trimmed.starts_with("#[cfg(test)]") {
-                    state = SkipState::AwaitItemBody;
-                    let rest = trimmed["#[cfg(test)]".len()..].trim();
-                    if !rest.is_empty() {
-                        advance_skip_state(rest, &mut state, &mut in_block_comment);
-                    }
-                    continue;
-                }
-                update_block_comment_depth(line, &mut in_block_comment);
-                out.push((idx + 1, line));
-            } else {
-                advance_skip_state(line, &mut state, &mut in_block_comment);
-            }
-        }
-        out
-    }
-
-    fn update_block_comment_depth(line: &str, block_depth: &mut usize) {
-        let bytes = line.as_bytes();
-        let mut i = 0;
-        let mut in_str = false;
-        while i < bytes.len() {
-            if *block_depth > 0 {
-                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                    *block_depth += 1;
-                    i += 2;
-                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    *block_depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            if in_str {
-                if bytes[i] == b'\\' {
-                    i += 2;
-                } else if bytes[i] == b'"' {
-                    in_str = false;
-                    i += 1;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-                break;
-            }
-            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                *block_depth += 1;
-                i += 2;
-                continue;
-            }
-            if bytes[i] == b'"' {
-                in_str = true;
-            }
-            i += 1;
-        }
-    }
-
-    fn advance_skip_state(line: &str, state: &mut SkipState, block_depth: &mut usize) {
-        let trimmed = line.trim();
-        if *state == SkipState::AwaitItemBody
-            && *block_depth == 0
-            && (trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("#["))
-        {
-            return;
-        }
-        let bytes = line.as_bytes();
-        let mut i = 0;
-        let mut in_str = false;
-        let mut in_char = false;
-        while i < bytes.len() {
-            if *block_depth > 0 {
-                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                    *block_depth += 1;
-                    i += 2;
-                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    *block_depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            if in_str {
-                if bytes[i] == b'\\' {
-                    i += 2;
-                } else if bytes[i] == b'"' {
-                    in_str = false;
-                    i += 1;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            if in_char {
-                if bytes[i] == b'\\' {
-                    i += 2;
-                } else if bytes[i] == b'\'' {
-                    in_char = false;
-                    i += 1;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-                break;
-            }
-            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                *block_depth += 1;
-                i += 2;
-                continue;
-            }
-            if bytes[i] == b'"' {
-                in_str = true;
-                i += 1;
-                continue;
-            }
-            if bytes[i] == b'\'' {
-                if i + 2 < bytes.len() && bytes[i + 1] != b'\\' && bytes[i + 2] == b'\'' {
-                    i += 3;
-                    continue;
-                }
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
-                    in_char = true;
-                    i += 1;
-                    continue;
-                }
-                i += 1;
-                continue;
-            }
-            match (*state, bytes[i]) {
-                (SkipState::AwaitItemBody, b';') => {
-                    *state = SkipState::None;
-                    return;
-                }
-                (SkipState::AwaitItemBody, b'{') => {
-                    *state = SkipState::InBraces(1);
-                }
-                (SkipState::InBraces(d), b'{') => {
-                    *state = SkipState::InBraces(d + 1);
-                }
-                (SkipState::InBraces(1), b'}') => {
-                    *state = SkipState::None;
-                    return;
-                }
-                (SkipState::InBraces(d), b'}') if d > 1 => {
-                    *state = SkipState::InBraces(d - 1);
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-    }
+    use ferraid_datapath::extract_production_lines;
 
     /// Permanent non-error input-validation `.contains("...")` allowlist.
     /// Each entry pins `(relative_path, exact_line_snippet)` so no other
@@ -1118,7 +817,11 @@ mod tests {
             || trimmed.contains(".to_ascii_lowercase()")
             || trimmed.contains(".to_lowercase()")
             || (trimmed.contains("format!(") && trimmed.contains(":#}"));
-        formats_error && trimmed.contains(".contains(")
+        formats_error
+            && (trimmed.contains(".contains(")
+                || trimmed.contains(".starts_with(")
+                || trimmed.contains(".ends_with(")
+                || trimmed.contains(".find("))
     }
 
     #[test]
@@ -1141,6 +844,10 @@ mod tests {
 fn prod_after(msg: &str) -> bool {
     msg.contains("stale plan")
 }
+
+fn prod_starts(e: &anyhow::Error, pat: &str) -> bool {
+    e.to_string().starts_with(pat) || e.to_string().find(pat).is_some()
+}
 "#;
         let prod: Vec<&str> = extract_production_lines(src)
             .into_iter()
@@ -1151,6 +858,10 @@ fn prod_after(msg: &str) -> bool {
         assert!(
             prod.iter()
                 .any(|l| line_has_forbidden_error_string_match(l) && l.contains("stale plan"))
+        );
+        assert!(
+            prod.iter()
+                .any(|l| line_has_forbidden_error_string_match(l) && l.contains("starts_with"))
         );
         assert!(!prod.iter().any(|l| l.contains("ignored")));
     }

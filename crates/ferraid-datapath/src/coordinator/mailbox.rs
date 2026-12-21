@@ -482,7 +482,7 @@ impl CoordHandle {
             action,
             done,
         })?
-        .map_err(|e| anyhow::anyhow!("{e}"))
+        .map_err(anyhow::Error::from)
     }
 
     /// Administratively fail the member named `disk`.
@@ -529,7 +529,7 @@ impl CoordHandle {
     /// Start a background scrub or verify sweep, collapsing errors into `anyhow`.
     pub fn scrub_or_verify(&self, verify_only: bool) -> Result<OpKind> {
         self.scrub_or_verify_rpc(verify_only)?
-            .map_err(|e| anyhow::anyhow!("{e}"))
+            .map_err(anyhow::Error::from)
     }
 
     /// Cooperatively pause, resume, or cancel a running background job.
@@ -548,7 +548,7 @@ impl CoordHandle {
     /// Cooperatively pause, resume, or cancel a running background job.
     pub fn job_control(&self, op: OpKind, action: JobAction) -> Result<()> {
         self.job_control_rpc(op, action)?
-            .map_err(|e| anyhow::anyhow!("{e}"))
+            .map_err(anyhow::Error::from)
     }
 
     /// Stateless preview (`PreviewPlan`) for an online action, computed

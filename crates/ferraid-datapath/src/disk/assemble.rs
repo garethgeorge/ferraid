@@ -16,7 +16,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use ferraid_core::array::IntentLocation;
 use ferraid_core::blockdev::BlockDev;
 use ferraid_core::config_store::{
@@ -418,7 +418,7 @@ impl BackingStore {
     ) -> Result<FileDev> {
         let (base, _) = self.open_file_dev(key, path, access, exclusive)?;
         base.slice(off, len)
-            .map_err(|e| anyhow::anyhow!("file slice [{}..{}): {e}", off, off.saturating_add(len)))
+            .with_context(|| format!("file slice [{}..{})", off, off.saturating_add(len)))
     }
 
     fn verified_gpt(&mut self, key: DeviceKey) -> Option<&GptTable> {
@@ -1745,10 +1745,7 @@ pub fn assemble_for_daemon(
         }
     }
 
-    let layout = opened
-        .meta
-        .to_layout()
-        .map_err(|e| anyhow::anyhow!("config geometry: {e}"))?;
+    let layout = opened.meta.to_layout().context("config geometry")?;
     let io_align = u64::from(opened.meta.io_align);
     let parity_cover =
         layout.required_parity_len_aligned(data.iter().map(|d| d.payload_len), io_align);

@@ -7,7 +7,7 @@
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use clap::builder::{PossibleValuesParser, TypedValueParser as _};
 use clap::{Args, Parser, Subcommand};
 use ferraid_core::array::{ExternalIntentErrorPolicy, OpKind};
@@ -18,8 +18,9 @@ use ferraid_proto::rpc::{ActionPlan, ConfirmFlags, JobAction};
 use crate::output::CommandOutcome;
 use crate::render::{self, ColorMode, RenderStyle};
 use ferraid_control::admin::pool_create::DataInitMode;
-use ferraid_control::control::pool_service::{self, EXIT_OK, PoolServiceConfig};
-use ferraid_datapath::disk::planner::check_confirmations;
+use ferraid_control::control::errors::ExitClass;
+use ferraid_control::control::pool_service::{self, PoolServiceConfig};
+use ferraid_datapath::disk::planner::{PlanError, check_confirmations};
 
 // ---- Clap value parsers (direct domain types, zero mirror enums; `S8`) ----
 
@@ -596,70 +597,70 @@ pub struct PlanConfirmArgs {
     pub style: RenderStyle,
 }
 
+/// Outcome of [`confirm_action_plan`]: proceed to mutation or emit the
+/// `--dry-run` plan through the central [`CommandOutcome`] / [`CliJsonEnvelope`]
+/// boundary (`F-2`).
+#[derive(Debug)]
+pub enum PlanConfirmOutcome {
+    Proceed,
+    DryRun(CommandOutcome),
+}
+
 /// Evaluate [`ActionPlan`] confirmation rules:
-/// - `--dry-run`: render the plan (human or JSON) to `stdout` and return `Ok(false)`.
-/// - Validate all required [`ConfirmFlags`] (`--keep-existing-data`/`--force`/`--confirm-pool`).
-/// - `--yes`: return `Ok(true)` immediately.
+/// - `--dry-run`: return [`PlanConfirmOutcome::DryRun`] carrying both human and
+///   JSON plan payloads so `main.rs` wraps `--json` in [`CliJsonEnvelope`].
+/// - Validate all required [`ConfirmFlags`] (`--keep-existing-data`/`--force`/`--confirm-pool`),
+///   preserving typed [`PlanError::MissingConfirmation`] (`F-3`).
+/// - `--yes`: return [`PlanConfirmOutcome::Proceed`] immediately.
 /// - Interactive TTY: render plan + prompt `Proceed? [y/N]: ` strictly to `stderr`
-///   so `stdout` remains clean for pipes and `--json` (`P2-K15`).
-/// - Non-TTY without `--yes`: refuse cleanly with exit `1`.
+///   so `stdout` remains clean for pipes and `--json` (`P2-K15`). Declining
+///   returns typed [`PlanError::MissingConfirmation`] (`"aborted"`).
+/// - Non-TTY without `--yes`: refuse cleanly with typed [`PlanError::MissingConfirmation`].
 pub fn confirm_action_plan(
     plan: &ActionPlan,
     provided: &ConfirmFlags,
     args: PlanConfirmArgs,
-) -> Result<bool> {
+) -> Result<PlanConfirmOutcome> {
     let stdin_is_tty = io::stdin().is_terminal();
     let mut stdin = io::stdin().lock();
-    let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
-    confirm_action_plan_with_io(
-        plan,
-        provided,
-        args,
-        stdin_is_tty,
-        &mut stdin,
-        &mut stdout,
-        &mut stderr,
-    )
+    confirm_action_plan_with_io(plan, provided, args, stdin_is_tty, &mut stdin, &mut stderr)
 }
 
-pub fn confirm_action_plan_with_io<R: BufRead, W1: Write, W2: Write>(
+pub fn confirm_action_plan_with_io<R: BufRead, W: Write>(
     plan: &ActionPlan,
     provided: &ConfirmFlags,
     args: PlanConfirmArgs,
     stdin_is_tty: bool,
     reader: &mut R,
-    out: &mut W1,
-    err: &mut W2,
-) -> Result<bool> {
+    err: &mut W,
+) -> Result<PlanConfirmOutcome> {
     if args.dry_run {
-        if args.json {
-            crate::cli_control::write_json(out, plan)?;
-        } else {
-            write!(out, "{}", render::format_action_plan(plan, args.style))?;
-        }
-        return Ok(false);
+        let human = render::format_action_plan(plan, args.style);
+        return Ok(PlanConfirmOutcome::DryRun(CommandOutcome::ok(human, plan)?));
     }
 
-    if let Err(msg) = check_confirmations(&plan.required_confirmations, provided) {
+    if let Err(e) = check_confirmations(&plan.required_confirmations, provided) {
         if !args.json {
             write!(err, "{}", render::format_action_plan(plan, args.style))?;
         }
-        bail!("{msg}");
+        return Err(e.into());
     }
 
     if args.yes {
-        return Ok(true);
+        return Ok(PlanConfirmOutcome::Proceed);
     }
 
     if !stdin_is_tty {
         if !args.json {
             write!(err, "{}", render::format_action_plan(plan, args.style))?;
         }
-        bail!(
+        return Err(PlanError::MissingConfirmation(
             "confirmation required: re-run with `--yes` for non-interactive execution \
              (or `--dry-run` to preview the plan)"
-        );
+                .into(),
+        )
+        .into());
     }
 
     write!(err, "{}", render::format_action_plan(plan, args.style))?;
@@ -669,10 +670,10 @@ pub fn confirm_action_plan_with_io<R: BufRead, W1: Write, W2: Write>(
     reader.read_line(&mut answer)?;
     let trimmed = answer.trim();
     if trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes") {
-        Ok(true)
+        Ok(PlanConfirmOutcome::Proceed)
     } else {
         writeln!(err, "aborted")?;
-        Ok(false)
+        Err(PlanError::MissingConfirmation("aborted".into()).into())
     }
 }
 
@@ -730,7 +731,7 @@ pub fn dispatch(cli: Cli) -> Result<CommandOutcome> {
                 run_dir.as_deref(),
                 &host_config_dirs,
             )?;
-            Ok(CommandOutcome::from_exit_code(code))
+            Ok(CommandOutcome::AlreadyEmitted(ExitClass::from_code(code)))
         }
         Command::Events {
             pool,
@@ -1046,25 +1047,26 @@ pub fn dispatch(cli: Cli) -> Result<CommandOutcome> {
         Command::Internal { action } => match action {
             InternalCommand::UdevLink { devname } => {
                 pool_service::cmd_udev_link(&devname, run_dir.as_deref())?;
-                Ok(CommandOutcome::from_exit_code(EXIT_OK))
+                Ok(CommandOutcome::AlreadyEmitted(ExitClass::Ok))
             }
         },
         Command::TestRamdisk { action } => {
             crate::cli_test::cmd_test_ramdisk(action)?;
-            Ok(CommandOutcome::from_exit_code(EXIT_OK))
+            Ok(CommandOutcome::AlreadyEmitted(ExitClass::Ok))
         }
         Command::TestPassthrough { action } => {
             crate::cli_test::cmd_test_passthrough(action)?;
-            Ok(CommandOutcome::from_exit_code(EXIT_OK))
+            Ok(CommandOutcome::AlreadyEmitted(ExitClass::Ok))
         }
     }
 }
 
 // ---- Shared printing helpers -----------------------------------------------
 
-pub(crate) fn guid_short(hex: &str) -> String {
+pub(crate) fn guid_short(hex: &str, style: RenderStyle) -> String {
     match hex.get(..12) {
-        Some(p) => format!("{p}…"),
+        Some(p) if style.unicode => format!("{p}…"),
+        Some(p) => format!("{p}..."),
         None => hex.to_string(),
     }
 }
@@ -1598,34 +1600,48 @@ mod tests {
             },
         };
 
-        // 1. --dry-run renders plan to stdout (leaving stderr empty) and returns Ok(false).
-        let mut out = Vec::new();
+        // 1. --dry-run returns DryRun(CommandOutcome) wrapped in CliJsonEnvelope
+        //    (and leaves stderr empty).
         let mut err_buf = Vec::new();
         let mut input = Cursor::new(b"" as &[u8]);
-        let go = confirm_action_plan_with_io(
+        let dry_res = confirm_action_plan_with_io(
             &plan,
             &ConfirmFlags::default(),
             PlanConfirmArgs {
                 dry_run: true,
                 yes: false,
-                json: false,
+                json: true,
                 style: RenderStyle::PLAIN,
             },
             false,
             &mut input,
-            &mut out,
             &mut err_buf,
         )
         .unwrap();
-        assert!(!go);
+        let PlanConfirmOutcome::DryRun(dry_outcome) = dry_res else {
+            panic!("expected DryRun outcome, got {dry_res:?}");
+        };
         assert!(err_buf.is_empty(), "dry-run must not write to stderr");
-        let txt = String::from_utf8(out).unwrap();
+        let mut dry_human = Vec::new();
+        assert_eq!(
+            crate::output::emit_outcome(&dry_outcome, false, &mut dry_human).unwrap(),
+            0
+        );
+        let txt = String::from_utf8(dry_human).unwrap();
         assert!(txt.contains("PLAN  create pool 'tank'"));
         assert!(txt.contains("--keep-existing-data"));
+        let mut dry_json = Vec::new();
+        assert_eq!(
+            crate::output::emit_outcome(&dry_outcome, true, &mut dry_json).unwrap(),
+            0
+        );
+        let env: serde_json::Value = serde_json::from_slice(&dry_json).unwrap();
+        assert_eq!(env["status"], "ok");
+        assert_eq!(env["exit_code"], 0);
+        assert_eq!(env["data"]["summary"], "create pool 'tank'");
 
-        // 2. Missing required --keep-existing-data (and --force) fails even with --yes,
-        //    writing the human plan preview to stderr and leaving stdout empty.
-        let mut out2 = Vec::new();
+        // 2. Missing required --keep-existing-data (and --force) fails with typed
+        //    PlanError::MissingConfirmation even with --yes.
         let mut err2 = Vec::new();
         let err = confirm_action_plan_with_io(
             &plan,
@@ -1638,17 +1654,21 @@ mod tests {
             },
             false,
             &mut input,
-            &mut out2,
             &mut err2,
         )
         .unwrap_err();
-        assert!(out2.is_empty());
+        assert!(
+            matches!(
+                err.downcast_ref::<PlanError>(),
+                Some(PlanError::MissingConfirmation(_))
+            ),
+            "expected typed PlanError::MissingConfirmation, got: {err:?}"
+        );
         assert!(format!("{err:#}").contains("--keep-existing-data"));
 
         // 2b. Explicit `--force` satisfies populated-disk confirmation for overwrite.
-        let mut out_force = Vec::new();
         let mut err_force = Vec::new();
-        assert!(
+        assert!(matches!(
             confirm_action_plan_with_io(
                 &plan,
                 &ConfirmFlags {
@@ -1663,20 +1683,18 @@ mod tests {
                 },
                 false,
                 &mut input,
-                &mut out_force,
                 &mut err_force,
             )
-            .unwrap()
-        );
-        assert!(out_force.is_empty());
+            .unwrap(),
+            PlanConfirmOutcome::Proceed
+        ));
         assert!(err_force.is_empty());
 
-        // 3. Non-TTY without --yes refuses cleanly (plan preview on stderr, stdout empty).
+        // 3. Non-TTY without --yes refuses cleanly with typed PlanError::MissingConfirmation.
         let adopt_ok = ConfirmFlags {
             adopt: true,
             ..Default::default()
         };
-        let mut out3 = Vec::new();
         let mut err3 = Vec::new();
         let err_ntty = confirm_action_plan_with_io(
             &plan,
@@ -1689,18 +1707,20 @@ mod tests {
             },
             false,
             &mut input,
-            &mut out3,
             &mut err3,
         )
         .unwrap_err();
-        assert!(out3.is_empty());
+        assert!(matches!(
+            err_ntty.downcast_ref::<PlanError>(),
+            Some(PlanError::MissingConfirmation(_))
+        ));
         assert!(format!("{err_ntty:#}").contains("--yes"));
 
-        // 4. Interactive TTY prompts strictly to stderr (stdout stays 100% empty; `P2-K15`).
-        let mut out4 = Vec::new();
+        // 4. Interactive TTY prompts strictly to stderr (`P2-K15`); declining
+        //    returns typed PlanError::MissingConfirmation("aborted").
         let mut err4 = Vec::new();
         let mut yes_in = Cursor::new(b"y\n" as &[u8]);
-        assert!(
+        assert!(matches!(
             confirm_action_plan_with_io(
                 &plan,
                 &adopt_ok,
@@ -1712,40 +1732,41 @@ mod tests {
                 },
                 true,
                 &mut yes_in,
-                &mut out4,
                 &mut err4,
             )
-            .unwrap()
-        );
-        assert!(
-            out4.is_empty(),
-            "interactive prompt must never write to stdout"
-        );
+            .unwrap(),
+            PlanConfirmOutcome::Proceed
+        ));
         let err4_s = String::from_utf8(err4).unwrap();
         assert!(err4_s.contains("Proceed? [y/N]: "), "got stderr:\n{err4_s}");
 
-        let mut out5 = Vec::new();
         let mut err5 = Vec::new();
         let mut no_in = Cursor::new(b"n\n" as &[u8]);
-        assert!(
-            !confirm_action_plan_with_io(
-                &plan,
-                &adopt_ok,
-                PlanConfirmArgs {
-                    dry_run: false,
-                    yes: false,
-                    json: false,
-                    style: RenderStyle::PLAIN,
-                },
-                true,
-                &mut no_in,
-                &mut out5,
-                &mut err5,
-            )
-            .unwrap()
-        );
-        assert!(out5.is_empty(), "aborted prompt must never write to stdout");
+        let abort_err = confirm_action_plan_with_io(
+            &plan,
+            &adopt_ok,
+            PlanConfirmArgs {
+                dry_run: false,
+                yes: false,
+                json: false,
+                style: RenderStyle::PLAIN,
+            },
+            true,
+            &mut no_in,
+            &mut err5,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            abort_err.downcast_ref::<PlanError>(),
+            Some(PlanError::MissingConfirmation(msg)) if msg == "aborted"
+        ));
         let err5_s = String::from_utf8(err5).unwrap();
         assert!(err5_s.contains("aborted"), "got stderr:\n{err5_s}");
+
+        // 5. guid_short respects RenderStyle::PLAIN (ASCII `...`) vs FANCY (`…`).
+        let hex = "0123456789abcdef0123456789abcdef";
+        assert_eq!(guid_short(hex, RenderStyle::PLAIN), "0123456789ab...");
+        assert!(guid_short(hex, RenderStyle::PLAIN).is_ascii());
+        assert_eq!(guid_short(hex, RenderStyle::FANCY), "0123456789ab…");
     }
 }
