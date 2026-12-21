@@ -140,10 +140,8 @@ pub fn stdout_is_tty() -> bool {
     std::io::stdout().is_terminal()
 }
 
-/// Count visible characters ignoring ANSI CSI SGR escape sequences (`\x1b[...m`).
-pub fn visible_len(s: &str) -> usize {
+fn fold_non_ansi(s: &str, mut f: impl FnMut(char)) {
     let mut chars = s.chars().peekable();
-    let mut n = 0usize;
     while let Some(c) = chars.next() {
         if c == '\x1b' && chars.peek() == Some(&'[') {
             chars.next();
@@ -153,9 +151,15 @@ pub fn visible_len(s: &str) -> usize {
                 }
             }
         } else {
-            n += 1;
+            f(c);
         }
     }
+}
+
+/// Count visible characters ignoring ANSI CSI SGR escape sequences (`\x1b[...m`).
+pub fn visible_len(s: &str) -> usize {
+    let mut n = 0usize;
+    fold_non_ansi(s, |_| n += 1);
     n
 }
 
@@ -163,19 +167,7 @@ pub fn visible_len(s: &str) -> usize {
 #[cfg(test)]
 pub fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' && chars.peek() == Some(&'[') {
-            chars.next();
-            for esc in chars.by_ref() {
-                if ('@'..='~').contains(&esc) {
-                    break;
-                }
-            }
-        } else {
-            out.push(c);
-        }
-    }
+    fold_non_ansi(s, |c| out.push(c));
     out
 }
 
@@ -209,22 +201,29 @@ pub fn short_guid_ellipsis(guid: Guid) -> String {
     }
 }
 
+fn guid_prefix_ascii(hex: &str) -> String {
+    match hex.get(..12) {
+        Some(p) => format!("{p}..."),
+        None => hex.to_string(),
+    }
+}
+
 // ---- Humanized units -------------------------------------------------------
 
-/// `1536 → "1.5 KiB"`; whole bytes below 1 KiB.
+/// `1536 → "1.5 KiB"`; whole bytes below 1 KiB. Promotes at `1023.95` so
+/// values like `1_048_575` render as `"1.0 MiB"` rather than `"1024.0 KiB"`.
 pub fn human_bytes(b: u64) -> String {
     const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
-    let mut v = b as f64;
-    let mut u = 0;
-    while v >= 1024.0 && u < UNITS.len() - 1 {
+    if b < 1024 {
+        return format!("{b} B");
+    }
+    let mut v = b as f64 / 1024.0;
+    let mut u = 1;
+    while v >= 1023.95 && u < UNITS.len() - 1 {
         v /= 1024.0;
         u += 1;
     }
-    if u == 0 {
-        format!("{b} B")
-    } else {
-        format!("{v:.1} {}", UNITS[u])
-    }
+    format!("{v:.1} {}", UNITS[u])
 }
 
 /// `4200 → "4.2s"`, scaling through ms/s/min/h/d.
@@ -266,18 +265,19 @@ pub fn opt_us_to_ms(us: Option<u64>, style: RenderStyle) -> String {
 }
 
 /// Compact counts: `1234 → "1.2K"`, `56_000_000 → "56.0M"`; sub-1000 plain.
+/// Promotes at `999.95` so `999_999` renders as `"1.0M"` rather than `"1000.0K"`.
 pub fn human_count(n: u64) -> String {
     const UNITS: [&str; 4] = ["K", "M", "G", "T"];
     if n < 1000 {
         return n.to_string();
     }
-    let mut v = n as f64;
+    let mut v = n as f64 / 1000.0;
     let mut u = 0;
-    while v >= 1000.0 && u < UNITS.len() {
+    while v >= 999.95 && u < UNITS.len() - 1 {
         v /= 1000.0;
         u += 1;
     }
-    format!("{v:.1}{}", UNITS[u - 1])
+    format!("{v:.1}{}", UNITS[u])
 }
 
 // ---- ANSI-aware aligned table ----------------------------------------------
@@ -640,8 +640,9 @@ fn format_pool_box(out: &mut String, info: &StatusInfo, socket: &Path, style: Re
         state_badge,
         state_text
     );
+    let sep = if style.unicode { "·" } else { "|" };
     let title_right = format!(
-        "{scheme_label} {data_cnt}D+{parity_cnt}P · up {} · seqno {}",
+        "{scheme_label} {data_cnt}D+{parity_cnt}P {sep} up {} {sep} seqno {}",
         human_duration_ms(info.uptime_ms),
         st.config_seqno
     );
@@ -683,6 +684,12 @@ fn format_pool_box(out: &mut String, info: &StatusInfo, socket: &Path, style: Re
             style.badge_fail(),
             c.error_message().unwrap_or("")
         ),
+        Some(c) if c.is_aborted() => format!(
+            "{} {} ({})",
+            style.badge_warn(),
+            c.terminal.as_str(),
+            human_duration_ms(c.duration_ms)
+        ),
         Some(CompletedJob {
             outcome: JobOutcome::IdleClear { cleared_regions },
             duration_ms,
@@ -696,6 +703,12 @@ fn format_pool_box(out: &mut String, info: &StatusInfo, socket: &Path, style: Re
     };
     let verify_part = match st.last_job(OpKind::Verify) {
         Some(v) if v.is_failed() => format!("  verified: {} err", style.badge_fail()),
+        Some(v) if v.is_aborted() => format!(
+            "  verified: {} {} ({})",
+            style.badge_warn(),
+            v.terminal.as_str(),
+            human_duration_ms(v.duration_ms)
+        ),
         Some(CompletedJob {
             outcome: JobOutcome::Verify { report },
             ..
@@ -737,23 +750,11 @@ fn format_pool_box(out: &mut String, info: &StatusInfo, socket: &Path, style: Re
         let bottom: String = std::iter::repeat_n('─', inner_w + 1).collect();
         let _ = writeln!(out, "╰{bottom}╯");
     } else {
-        let _ = writeln!(
-            out,
-            "POOL {}  {} {}{ro_tag}  |  {title_right}",
-            st.array_name,
-            if st.state == ArrayState::Healthy && st.warnings.is_empty() {
-                "[OK]"
-            } else if st.state == ArrayState::Degraded || !st.warnings.is_empty() {
-                "[WARN]"
-            } else {
-                "[RUN]"
-            },
-            st.state.name()
-        );
+        let _ = writeln!(out, "{title_left}  |  {title_right}");
         let _ = writeln!(
             out,
             "  guid: {}  {line1}",
-            crate::cli::guid_short(&st.array_guid.to_hex())
+            guid_prefix_ascii(&st.array_guid.to_hex())
         );
         let _ = writeln!(out, "  {line2}");
     }
@@ -814,7 +815,7 @@ fn write_op(
     );
 }
 
-fn write_scrub_repairs(out: &mut String, indent: &str, report: &ScrubReport) {
+pub(crate) fn write_scrub_repairs(out: &mut String, indent: &str, report: &ScrubReport) {
     if report.repairs.items.is_empty() {
         return;
     }
@@ -829,12 +830,6 @@ fn write_scrub_repairs(out: &mut String, indent: &str, report: &ScrubReport) {
         "{indent}repaired parity at granule(s) {}{more}",
         idx.join(", ")
     );
-}
-
-pub(crate) fn print_scrub_repairs(indent: &str, report: &ScrubReport) {
-    let mut out = String::new();
-    write_scrub_repairs(&mut out, indent, report);
-    print!("{out}");
 }
 
 fn write_completed_job(
@@ -1207,8 +1202,8 @@ pub fn format_status_styled(
                 .unwrap_or_else(|| "dev error".into());
             let branch = if style.unicode { "└─" } else { "`-" };
             error_notes.push(format!(
-                "    {branch} {label}: last error {:?} @ {} ({errno_s}{age})",
-                err.op,
+                "    {branch} {label}: last error {} @ {} ({errno_s}{age})",
+                err.op.as_str(),
                 human_bytes(err.offset)
             ));
         }
@@ -1648,7 +1643,7 @@ pub(crate) fn format_offline_pool(view: &OfflinePoolView<'_>) -> String {
         out,
         "pool {} (guid {}, config seqno {})",
         style.bold(&meta.array_name),
-        crate::cli::guid_short(&view.array_guid.to_hex()),
+        guid_prefix_ascii(&view.array_guid.to_hex()),
         view.seqno
     );
     let locality_str = match view.locality {
@@ -1693,7 +1688,7 @@ pub(crate) fn format_offline_pool(view: &OfflinePoolView<'_>) -> String {
             m.label(),
             crate::cli::role_str(m.role()),
             state_str,
-            crate::cli::guid_short(&m.part_uuid.to_hex()),
+            guid_prefix_ascii(&m.part_uuid.to_hex()),
             style.dim(&found),
         );
     }
@@ -2095,7 +2090,7 @@ mod tests {
             style: RenderStyle::PLAIN,
         });
         assert!(!text.contains('\x1b'), "plain must have zero ANSI escapes");
-        assert!(text.contains("pool nomad (guid aaaaaaaaaaaa…, config seqno 7)"));
+        assert!(text.contains("pool nomad (guid aaaaaaaaaaaa..., config seqno 7)"));
         assert!(text.contains("ferraid pool import nomad"));
         assert!(text.contains("parity-0 [parity] ok epoch=3"));
 
@@ -2283,6 +2278,199 @@ mod tests {
         assert_eq!(
             degraded_line,
             "ts=1700000010 state=degraded guest_rw_mib_s=26.0/12.0 phys_rw_mib_s=52.0/24.0 amp=2.00x guest_p99_ms=2.5 disk_p99_ms=1.2 dirty=12 job=rebuild:30% eta=-"
+        );
+    }
+
+    #[test]
+    fn human_count_and_human_bytes_boundary_promotion() {
+        assert_eq!(human_count(0), "0");
+        assert_eq!(human_count(999), "999");
+        assert_eq!(human_count(1_000), "1.0K");
+        assert_eq!(human_count(999_949), "999.9K");
+        assert_eq!(human_count(999_950), "1.0M");
+        assert_eq!(human_count(999_999), "1.0M");
+        assert_eq!(human_count(1_000_000), "1.0M");
+        assert_eq!(human_count(999_999_999), "1.0G");
+
+        assert_eq!(human_bytes(0), "0 B");
+        assert_eq!(human_bytes(1_023), "1023 B");
+        assert_eq!(human_bytes(1_024), "1.0 KiB");
+        assert_eq!(human_bytes(1_048_575), "1.0 MiB");
+        assert_eq!(human_bytes(1_048_576), "1.0 MiB");
+        assert_eq!(human_bytes(1_073_741_823), "1.0 GiB");
+        assert_eq!(human_bytes(1_073_741_824), "1.0 GiB");
+    }
+
+    #[test]
+    fn event_age_preserves_sub_second_precision() {
+        let ev = ArrayEvent {
+            seq: 1,
+            boot_id: 9,
+            timestamp_unix_ms: 1_700_000_001_000,
+            uptime_ms: 1_580,
+            severity: Severity::Info,
+            kind: EventKind::JobStarted { op: OpKind::Scrub },
+        };
+        let line = format_event_line(&ev, Some(2_000), RenderStyle::PLAIN);
+        assert!(line.contains("420ms ago"), "expected 420ms ago in:\n{line}");
+        assert!(line.is_ascii(), "plain event line must be ASCII:\n{line}");
+
+        let older = format_event_line(&ev, Some(3_580), RenderStyle::PLAIN);
+        assert!(older.contains("2.0s ago"), "expected 2.0s ago in:\n{older}");
+    }
+
+    #[test]
+    fn format_pool_box_aborted_verify_and_plain_fancy_header_parity() {
+        let mut st = base_status();
+        st.warnings
+            .push(ferraid_proto::status::PoolWarning::UserRecoveryUnavailable);
+        st.recent_jobs.push(CompletedJob {
+            outcome: JobOutcome::Verify {
+                report: ferraid_core::array::VerifyReport {
+                    progress: Progress {
+                        kind: OpKind::Verify,
+                        unit: OpUnit::Granules,
+                        cursor: 5,
+                        total: 10,
+                        done: false,
+                    },
+                    clean_granules: 5,
+                    mismatched_granules: 0,
+                    mismatches: Default::default(),
+                    aborted: true,
+                },
+            },
+            terminal: ferraid_proto::status::JobTerminalState::Cancelled,
+            duration_ms: 1_200,
+            finished_at_unix_ms: 0,
+        });
+        st.recent_jobs.push(CompletedJob {
+            outcome: JobOutcome::IdleClear { cleared_regions: 0 },
+            terminal: ferraid_proto::status::JobTerminalState::Interrupted,
+            duration_ms: 250,
+            finished_at_unix_ms: 0,
+        });
+
+        let info = wrap_info(st);
+        let sock = Path::new("/run/ferraid/pools/8f8f/mon.sock");
+        let (plain, _) = format_status_styled(&info, sock, RenderStyle::PLAIN);
+        let (fancy, _) = format_status_styled(&info, sock, RenderStyle::FANCY);
+        assert!(plain.is_ascii(), "plain status must be ASCII:\n{plain}");
+        assert!(
+            plain.contains("verified: [WARN] cancelled (1.2s)"),
+            "aborted verify must not print ok:\n{plain}"
+        );
+        assert!(
+            plain.contains("idle-clear: [WARN] interrupted (250ms)"),
+            "interrupted idle-clear must not print ok:\n{plain}"
+        );
+        assert!(
+            plain.contains("[WARN] healthy (warnings)"),
+            "plain box header must match fancy state_badge/state_text:\n{plain}"
+        );
+        assert!(
+            strip_ansi(&fancy).contains("healthy (warnings)"),
+            "fancy box header must match:\n{}",
+            strip_ansi(&fancy)
+        );
+    }
+
+    #[test]
+    fn plain_status_is_strictly_ascii_with_full_content() {
+        let mut st = base_status();
+        st.read_only = true;
+        st.members[0].metrics.last_error = Some(ferraid_core::disk::metrics::CoreDiskError {
+            op: ferraid_core::disk::metrics::IoOpKind::Read,
+            offset: 4096,
+            errno: Some(5),
+            class: ferraid_core::disk::metrics::DevErrorClass::Transient,
+        });
+        st.members[0].metrics.read_errors = 1;
+        st.warnings
+            .push(ferraid_proto::status::PoolWarning::SingleConfigCopy { parity_count: 1 });
+        st.intent_degraded_members = vec!["parity-0".into()];
+        st.ops = vec![OpProgress {
+            snapshot: ferraid_proto::status::LiveJobSnapshot::Scrub(
+                ferraid_core::array::ScrubReport {
+                    progress: Progress {
+                        kind: OpKind::Scrub,
+                        unit: OpUnit::Granules,
+                        cursor: 2,
+                        total: 10,
+                        done: false,
+                    },
+                    clean: 2,
+                    repaired_parity: 0,
+                    repairs: Default::default(),
+                    aborted: false,
+                },
+            ),
+            elapsed_ms: 1_500,
+            rate: ferraid_proto::telemetry::WindowedRate {
+                bytes_per_sec: 4 << 20,
+                eta_ms: Some(5_000),
+            },
+            paused: false,
+            cancellable: true,
+        }];
+        st.recent_jobs = vec![CompletedJob {
+            outcome: JobOutcome::Scrub {
+                report: ferraid_core::array::ScrubReport {
+                    progress: Progress {
+                        kind: OpKind::Scrub,
+                        unit: OpUnit::Granules,
+                        cursor: 10,
+                        total: 10,
+                        done: true,
+                    },
+                    clean: 9,
+                    repaired_parity: 1,
+                    repairs: ferraid_core::array::BoundedSample {
+                        items: vec![3],
+                        dropped: 2,
+                    },
+                    aborted: false,
+                },
+            },
+            terminal: ferraid_proto::status::JobTerminalState::Succeeded,
+            duration_ms: 3_400,
+            finished_at_unix_ms: 0,
+        }];
+        let mut info = wrap_info(st);
+        info.uptime_ms = 2_420;
+        info.recent_events = vec![ArrayEvent {
+            seq: 1,
+            boot_id: 1,
+            timestamp_unix_ms: 1_700_000_002_000,
+            uptime_ms: 2_000,
+            severity: Severity::Warn,
+            kind: EventKind::DiskFailed {
+                disk: "data-0".into(),
+                reason: FailureReason::IoError,
+                error: Some("EIO on /dev/disk/by-id/very-long-device-path".into()),
+            },
+        }];
+
+        let (plain, _) = format_status_styled(
+            &info,
+            Path::new("/run/ferraid/pools/8f8f8f8f8f8f8f8f/mon.sock"),
+            RenderStyle::PLAIN,
+        );
+        let non_ascii: Vec<(usize, char)> = plain
+            .char_indices()
+            .filter(|(_, c)| !c.is_ascii())
+            .collect();
+        assert!(
+            non_ascii.is_empty(),
+            "plain status must be strictly ASCII, found {non_ascii:?}:\n{plain}"
+        );
+        assert!(
+            plain.contains("last error read @ 4.0 KiB"),
+            "expected Display IoOpKind without Debug leak:\n{plain}"
+        );
+        assert!(
+            plain.contains("420ms ago"),
+            "expected sub-second age:\n{plain}"
         );
     }
 }

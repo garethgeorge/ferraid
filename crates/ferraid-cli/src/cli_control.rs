@@ -869,22 +869,7 @@ pub fn cmd_scrub(
             let _ = writeln!(human, "  checked:   {} granules", report.progress.total);
             let _ = writeln!(human, "  clean:     {}", report.clean);
             let _ = writeln!(human, "  repaired:  {} parity", report.repaired_parity);
-            if !json {
-                render::print_scrub_repairs("  ", report);
-            }
-            if !report.repairs.items.is_empty() {
-                let idx: Vec<String> = report.repairs.items.iter().map(u64::to_string).collect();
-                let more = if report.repairs.dropped > 0 {
-                    format!(" ... and {} more", report.repairs.dropped)
-                } else {
-                    String::new()
-                };
-                let _ = writeln!(
-                    human,
-                    "  repaired parity at granule(s) {}{more}",
-                    idx.join(", ")
-                );
-            }
+            render::write_scrub_repairs(&mut human, "  ", report);
             let _ = writeln!(
                 human,
                 "  took:      {}",
