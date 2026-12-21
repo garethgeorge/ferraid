@@ -39,10 +39,13 @@ mod tests;
 
 #[cfg(test)]
 pub(crate) use boot::drive_to_completion;
-use boot::{AssembledInfo, assemble_core};
+use boot::{AssembledInfo, BootReadySender, assemble_core, boot_ready_channel};
 pub use boot::{
-    BootError, BootPhase, BootWaiter, CoordinatorBoot, RecoveryOutcome, StartOptions, VdevSpec,
+    BootError, BootPhase, BootWaitEvent, BootWaiter, CoordinatorBoot, RecoveryOutcome,
+    StartOptions, VdevSpec,
 };
+#[cfg(any(test, feature = "test-utils"))]
+pub use boot::{TestBootReadySender, test_boot_waiter_pair};
 use config::ConfigManager;
 use jobs::{JobRegistry, run_idle_clear};
 pub use mailbox::{
@@ -71,7 +74,7 @@ pub fn spawn_with_options(devices: Vec<PathBuf>, opts: StartOptions) -> Result<C
 
     let (assembled_tx, assembled_rx) =
         mpsc::channel::<Result<(AssembledInfo, PeekHandle), BootError>>();
-    let (ready_tx, ready_rx) = mpsc::channel::<Result<RecoveryOutcome, BootError>>();
+    let (ready_tx, waiter) = boot_ready_channel()?;
 
     let join = std::thread::Builder::new()
         .name("ferraid-coord".into())
@@ -91,7 +94,7 @@ pub fn spawn_with_options(devices: Vec<PathBuf>, opts: StartOptions) -> Result<C
                         BootPhase::Assemble,
                         Arc::clone(&shared),
                     )));
-                    let _ = ready_tx.send(Err(BootError::from_arc(
+                    ready_tx.send(Err(BootError::from_arc(
                         BootPhase::Runtime,
                         Arc::clone(&shared),
                     )));
@@ -113,7 +116,7 @@ pub fn spawn_with_options(devices: Vec<PathBuf>, opts: StartOptions) -> Result<C
                 meta: info.meta,
                 seqno: info.seqno,
                 read_only: info.read_only,
-                waiter: BootWaiter { rx: ready_rx },
+                waiter,
             })
         }
         Ok(Err(e)) => Err(e.into()),
@@ -595,7 +598,7 @@ fn run(
     opts: StartOptions,
     channel: Arc<DoorbellChannel<CoordMsg>>,
     assembled_tx: mpsc::Sender<Result<(AssembledInfo, PeekHandle), BootError>>,
-    ready_tx: mpsc::Sender<Result<RecoveryOutcome, BootError>>,
+    ready_tx: BootReadySender,
 ) -> Result<()> {
     // Declare `doorbell_buf` before `reactor` so `reactor` drops first on early
     // error teardown, keeping the armed eventfd read buffer valid until the ring

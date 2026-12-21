@@ -29,7 +29,7 @@ use ferraid_control::control::ipc::{self, IpcClient};
 use ferraid_control::control::pool_service::{
     CliExitError, DownOutcome, EXIT_ATTENTION, EXIT_CONFLICT, EXIT_ERR, EXIT_OK, KnownPool,
     MountedVdevsRefusal, discover_all_pools, discover_local_pools, down_pool, match_pool_in_list,
-    resolve_live_pool,
+    resolve_live_pool, resolve_live_pool_from,
 };
 use ferraid_datapath::disk::pool_lock::resolve_run_dir;
 use ferraid_datapath::disk::select::PoolLocality;
@@ -476,14 +476,7 @@ fn cmd_top_with_io<W: Write>(
 ) -> Result<u8> {
     let run_dir = resolve_run_dir(run_dir);
     let pools = discover_local_pools(&run_dir, host_config_dirs);
-    let target = match_pool_in_list(&pools, pool, true)?.clone();
-    if !target.is_live {
-        bail!(
-            "pool '{}' is not running (run `ferraid up {}` first)",
-            target.pool_name,
-            target.pool_name
-        );
-    }
+    let target = resolve_live_pool_from(&pools, pool, true)?;
 
     #[cfg(feature = "tui")]
     if !plain && !json && stdout_is_tty() {
@@ -1760,6 +1753,7 @@ mod tests {
                 mon_sock: PathBuf::from("/run/ferraid/pools/33/mon.sock"),
                 meta,
                 config_seqno: 1,
+                config_epoch: 0,
                 locality: PoolLocality::Local,
                 member_paths: BTreeMap::new(),
                 config_replica_count: 0,

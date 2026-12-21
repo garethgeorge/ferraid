@@ -424,9 +424,10 @@ impl Doc2PoolFixture {
     }
 
     fn spawn_serve(&self) -> Result<ChildGuard> {
+        let guid = self.find_pool_guid()?;
         let child = self
             .cmd()
-            .args(["serve", &self.pool_name, "--run-dir"])
+            .args(["serve", &guid, "--run-dir"])
             .arg(&self.run_dir)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -816,7 +817,7 @@ fn conformance_flock_exclusivity() -> Result<()> {
     // 1. Duplicate worker on the same `--run-dir` -> exit 3.
     let dup_out = run_cmd(
         fx.cmd()
-            .args(["serve", &fx.pool_name, "--run-dir"])
+            .args(["serve", &guid, "--run-dir"])
             .arg(&fx.run_dir),
     )?;
     ensure!(
@@ -1108,6 +1109,7 @@ fn conformance_ublk_user_recovery() -> Result<()> {
 /// early failure even if a restarted worker fails before `attach_or_recover_vdevs`
 /// and removes `meta.json` (which `Doc2PoolFixture::Drop` relies on via `scan_runtime_pools`).
 struct QuiescedVdevsGuard {
+    lock_path: PathBuf,
     table: Option<UblkRecoveryTable>,
 }
 
@@ -1119,8 +1121,11 @@ impl QuiescedVdevsGuard {
 
 impl Drop for QuiescedVdevsGuard {
     fn drop(&mut self) {
-        if let Some(ref table) = self.table {
-            let _ = ferraid_datapath::ublk::array_target::force_delete_quiesced_vdevs(table);
+        if let Some(ref table) = self.table
+            && let Ok(lock) =
+                ferraid_datapath::disk::pool_lock::PoolLockGuard::acquire(&self.lock_path)
+        {
+            let _ = ferraid_datapath::ublk::array_target::force_delete_quiesced_vdevs(table, &lock);
         }
     }
 }
@@ -1241,7 +1246,11 @@ fn conformance_ublk_stale_recovery_fallback() -> Result<()> {
     );
 
     // 2. Kill worker1 with SIGKILL so both kernel ublk devices enter `UBLK_S_DEV_QUIESCED`.
+    let lock_path = fx
+        .pool_run_dir(&guid)
+        .join(ferraid_datapath::disk::pool_lock::POOL_LOCK_FILENAME);
     let mut orphaned_guard = QuiescedVdevsGuard {
+        lock_path: lock_path.clone(),
         table: Some(tbl.clone()),
     };
     worker1.kill_sigkill_and_wait()?;
@@ -1254,8 +1263,13 @@ fn conformance_ublk_stale_recovery_fallback() -> Result<()> {
         recovery_reissue: tbl.recovery_reissue,
         devices: vec![tbl.devices[1].clone()],
     };
-    let deleted =
-        ferraid_datapath::ublk::array_target::force_delete_quiesced_vdevs(&partial_delete_tbl);
+    let deleted = {
+        let lock = ferraid_datapath::disk::pool_lock::PoolLockGuard::acquire(&lock_path)?;
+        ferraid_datapath::ublk::array_target::force_delete_quiesced_vdevs(
+            &partial_delete_tbl,
+            &lock,
+        )
+    };
     ensure!(
         deleted == 1,
         "expected force_delete_quiesced_vdevs to delete 1 quiesced vdev (dev_id={}), got {deleted}",

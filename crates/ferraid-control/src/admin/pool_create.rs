@@ -28,7 +28,7 @@ use ferraid_core::file_dev::FileDev;
 use ferraid_core::layout::ArrayLayout;
 use ferraid_core::meta::{
     ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, Guid, MAX_IO_ALIGN, MIN_IO_ALIGN,
-    MemberMeta, MemberRole, MemberState, PoolGuid, PoolName,
+    MemberMeta, MemberRole, MemberState, MetaPartUuid, PayloadPartUuid, PoolGuid, PoolName,
 };
 use ferraid_core::parity::{DataSlot, MAX_DATA_DISKS, MAX_PARITY, ParityKind};
 
@@ -134,22 +134,178 @@ pub struct FormatReport {
     pub config_redundancy_warning: Option<String>,
 }
 
-enum PlannedMember {
+/// Pre-flighted, exclusively locked member target ready for planning.
+pub(crate) enum LockedMemberTarget {
+    ZeroTouch(VerifiedTarget<ReadOnly>),
+    GptFormat {
+        target: VerifiedTarget<ReadWrite>,
+        adopt: bool,
+        has_config: bool,
+        reserve_tail: u64,
+    },
+}
+
+impl LockedMemberTarget {
+    pub(crate) fn logical_bs(&self) -> u64 {
+        match self {
+            Self::ZeroTouch(t) => t.report().logical_bs,
+            Self::GptFormat { target, .. } => target.report().logical_bs,
+        }
+    }
+}
+
+/// Planned member disk holding its exclusive backing lock until commit.
+pub(crate) enum PlannedMemberDisk {
     GptFormat {
         lock: ExclusiveBacking<ReadWrite>,
         plan: PlannedGptMember,
     },
     ZeroTouch {
-        _lock: ExclusiveBacking<ReadOnly>,
+        lock: ExclusiveBacking<ReadOnly>,
         probed: ZeroTouchMember,
     },
 }
 
-impl PlannedMember {
-    fn usable_bytes(&self) -> u64 {
+impl PlannedMemberDisk {
+    pub(crate) fn usable_bytes(&self) -> u64 {
         match self {
-            PlannedMember::GptFormat { plan, .. } => plan.usable_bytes,
-            PlannedMember::ZeroTouch { probed, .. } => probed.usable_bytes,
+            Self::GptFormat { plan, .. } => plan.usable_bytes,
+            Self::ZeroTouch { probed, .. } => probed.usable_bytes,
+        }
+    }
+
+    pub(crate) fn staged_member_meta(&self, role: MemberRole, slot: u8) -> Result<MemberMeta> {
+        let (part_uuid, meta_part_uuid, usable_bytes) = match self {
+            Self::GptFormat { plan, .. } => (
+                plan.payload_part_uuid,
+                plan.meta_part_uuid,
+                plan.usable_bytes,
+            ),
+            Self::ZeroTouch { probed, .. } => (probed.part_uuid, None, probed.usable_bytes),
+        };
+        build_member_meta(role, slot, part_uuid, usable_bytes, meta_part_uuid)
+    }
+}
+
+/// Result of committing a [`PlannedMemberDisk`] via [`commit_planned_member`].
+pub(crate) struct CommittedMemberDisk {
+    pub(crate) member: MemberMeta,
+    pub(crate) meta_bytes: u64,
+    pub(crate) meta_slice: Option<(MetaPartUuid, FileDev)>,
+    pub(crate) lock: AnyExclusiveBacking,
+    pub(crate) wrote_block_gpt: bool,
+}
+
+fn build_member_meta(
+    role: MemberRole,
+    slot: u8,
+    part_uuid: PayloadPartUuid,
+    usable_bytes: u64,
+    meta_part_uuid: Option<MetaPartUuid>,
+) -> Result<MemberMeta> {
+    Ok(match role {
+        MemberRole::Data => MemberMeta::new_data(
+            part_uuid,
+            DataSlot::new(slot).map_err(|e| anyhow::anyhow!("invalid data slot {slot}: {e}"))?,
+            MemberState::Ok,
+            usable_bytes,
+            meta_part_uuid,
+        ),
+        MemberRole::Parity => MemberMeta::new_parity(
+            part_uuid,
+            ParityKind::try_from(slot)
+                .map_err(|e| anyhow::anyhow!("invalid parity slot {slot}: {e}"))?,
+            MemberState::Ok,
+            usable_bytes,
+            0,
+            meta_part_uuid,
+            None,
+        ),
+    })
+}
+
+/// Plan a locked member disk without writing any bytes (shared by `pool create`
+/// and offline `disk add`).
+pub(crate) fn plan_member_disk(
+    path: &Path,
+    role: MemberRole,
+    pool_name: &str,
+    locked: LockedMemberTarget,
+) -> Result<PlannedMemberDisk> {
+    match locked {
+        LockedMemberTarget::ZeroTouch(target) => {
+            let lock = target.into_backing();
+            let probed = probe_zero_touch_member(path, &lock)?;
+            Ok(PlannedMemberDisk::ZeroTouch { lock, probed })
+        }
+        LockedMemberTarget::GptFormat {
+            target,
+            adopt,
+            has_config,
+            reserve_tail,
+        } => {
+            let lock = target.into_backing();
+            let plan = plan_gpt_member(
+                path,
+                &lock,
+                role,
+                adopt,
+                has_config,
+                reserve_tail,
+                pool_name,
+            )?;
+            Ok(PlannedMemberDisk::GptFormat { lock, plan })
+        }
+    }
+}
+
+/// Commit a [`PlannedMemberDisk`] to disk (writing GPT when planned, or keeping
+/// zero-touch disks byte-untouched) and return its [`MemberMeta`], optional
+/// Partition 2 config slice, and held exclusive lock.
+pub(crate) fn commit_planned_member(
+    path: &Path,
+    role: MemberRole,
+    slot: u8,
+    planned: PlannedMemberDisk,
+) -> Result<CommittedMemberDisk> {
+    match planned {
+        PlannedMemberDisk::GptFormat { lock, plan } => {
+            let fmt = commit_gpt_member(path, &lock, &plan)?;
+            let meta_bytes = fmt.meta_len.unwrap_or(0);
+            let meta_slice = match fmt.meta_slice {
+                Some(slice) => {
+                    let meta_pu = fmt
+                        .meta_part_uuid
+                        .context("formatted meta partition slice missing meta_part_uuid")?;
+                    Some((meta_pu, slice))
+                }
+                None => None,
+            };
+            let member = build_member_meta(
+                role,
+                slot,
+                fmt.part_uuid,
+                fmt.usable_bytes,
+                fmt.meta_part_uuid,
+            )?;
+            Ok(CommittedMemberDisk {
+                member,
+                meta_bytes,
+                meta_slice,
+                lock: lock.into(),
+                wrote_block_gpt: fmt.wrote_block_gpt,
+            })
+        }
+        PlannedMemberDisk::ZeroTouch { lock, probed } => {
+            let member =
+                build_member_meta(role, slot, probed.part_uuid, probed.usable_bytes, None)?;
+            Ok(CommittedMemberDisk {
+                member,
+                meta_bytes: 0,
+                meta_slice: None,
+                lock: lock.into(),
+                wrote_block_gpt: false,
+            })
         }
     }
 }
@@ -279,26 +435,7 @@ pub fn format_pool_with_options(
         force: opts.force,
     };
 
-    enum LockedTarget {
-        ZeroTouch(VerifiedTarget<ReadOnly>),
-        GptFormat {
-            target: VerifiedTarget<ReadWrite>,
-            adopt_role: bool,
-            has_config: bool,
-            reserve_tail: u64,
-        },
-    }
-
-    impl LockedTarget {
-        fn logical_bs(&self) -> u64 {
-            match self {
-                LockedTarget::ZeroTouch(t) => t.report().logical_bs,
-                LockedTarget::GptFormat { target, .. } => target.report().logical_bs,
-            }
-        }
-    }
-
-    let mut locked_targets: Vec<(MemberRole, usize, PathBuf, LockedTarget)> =
+    let mut locked_targets: Vec<(MemberRole, usize, PathBuf, LockedMemberTarget)> =
         Vec::with_capacity(all_paths.len());
     for (role, role_name, prefix, paths, pf_opts) in [
         (MemberRole::Data, "data", "data", data, data_pf),
@@ -333,7 +470,7 @@ pub fn format_pool_with_options(
                             path.display()
                         )
                     })?;
-                LockedTarget::ZeroTouch(target)
+                LockedMemberTarget::ZeroTouch(target)
             } else {
                 let target = preflight_and_lock::<ReadWrite>(path, target_role, pf_opts)
                     .with_context(|| {
@@ -342,9 +479,9 @@ pub fn format_pool_with_options(
                             path.display()
                         )
                     })?;
-                LockedTarget::GptFormat {
+                LockedMemberTarget::GptFormat {
                     target,
-                    adopt_role,
+                    adopt: adopt_role,
                     has_config,
                     reserve_tail,
                 }
@@ -382,7 +519,7 @@ pub fn format_pool_with_options(
         })?;
 
     // ---- 2. Plan every member from its held lock before writing any byte ----
-    let mut planned: Vec<(MemberRole, usize, PathBuf, PlannedMember)> =
+    let mut planned: Vec<(MemberRole, usize, PathBuf, PlannedMemberDisk)> =
         Vec::with_capacity(locked_targets.len());
 
     for (role, idx, path, lt) in locked_targets {
@@ -390,36 +527,8 @@ pub fn format_pool_with_options(
             MemberRole::Data => format!("data-{idx}"),
             MemberRole::Parity => format!("parity-{idx}"),
         };
-        let pm = match lt {
-            LockedTarget::ZeroTouch(target) => {
-                let lock = target.into_backing();
-                let probed = probe_zero_touch_member(&path, &lock)
-                    .with_context(|| format!("inspect {label} ({})", path.display()))?;
-                PlannedMember::ZeroTouch {
-                    _lock: lock,
-                    probed,
-                }
-            }
-            LockedTarget::GptFormat {
-                target,
-                adopt_role,
-                has_config,
-                reserve_tail,
-            } => {
-                let lock = target.into_backing();
-                let plan = plan_gpt_member(
-                    &path,
-                    &lock,
-                    role,
-                    adopt_role,
-                    has_config,
-                    reserve_tail,
-                    name,
-                )
-                .with_context(|| format!("{label} ({})", path.display()))?;
-                PlannedMember::GptFormat { lock, plan }
-            }
-        };
+        let pm = plan_member_disk(&path, role, name, lt)
+            .with_context(|| format!("{label} ({})", path.display()))?;
         planned.push((role, idx, path, pm));
     }
 
@@ -453,36 +562,7 @@ pub fn format_pool_with_options(
 
     let mut staged_members: Vec<MemberMeta> = Vec::with_capacity(planned.len());
     for (role, idx, _path, pm) in &planned {
-        let (part_uuid, meta_part_uuid, usable_bytes) = match pm {
-            PlannedMember::GptFormat { plan, .. } => (
-                plan.payload_part_uuid,
-                plan.meta_part_uuid,
-                plan.usable_bytes,
-            ),
-            PlannedMember::ZeroTouch { probed, .. } => {
-                (probed.part_uuid, None, probed.usable_bytes)
-            }
-        };
-        staged_members.push(match role {
-            MemberRole::Data => MemberMeta::new_data(
-                part_uuid,
-                DataSlot::new(*idx as u8)
-                    .map_err(|e| anyhow::anyhow!("invalid data slot {idx}: {e}"))?,
-                MemberState::Ok,
-                usable_bytes,
-                meta_part_uuid,
-            ),
-            MemberRole::Parity => MemberMeta::new_parity(
-                part_uuid,
-                ParityKind::try_from(*idx as u8)
-                    .map_err(|e| anyhow::anyhow!("invalid parity slot {idx}: {e}"))?,
-                MemberState::Ok,
-                usable_bytes,
-                0,
-                meta_part_uuid,
-                None,
-            ),
-        });
+        staged_members.push(pm.staged_member_meta(*role, *idx as u8)?);
     }
     let staged_meta = ArrayMeta {
         format_version: ARRAY_META_FORMAT_VERSION,
@@ -538,82 +618,22 @@ pub fn format_pool_with_options(
             MemberRole::Data => format!("data-{idx}"),
             MemberRole::Parity => format!("parity-{idx}"),
         };
-        match pm {
-            PlannedMember::GptFormat { lock, plan } => {
-                let fmt = commit_gpt_member(&path, &lock, &plan)
-                    .with_context(|| format!("format member {label} ({})", path.display()))?;
-                wrote_block_gpt |= fmt.wrote_block_gpt;
-                let meta_bytes = fmt.meta_len.unwrap_or(0);
-                let part_uuid = fmt.part_uuid;
-                let meta_part_uuid = fmt.meta_part_uuid;
-                report_disks.push(FormatDiskReport {
-                    label,
-                    guid: part_uuid.as_guid(),
-                    path,
-                    role,
-                    usable_bytes: fmt.usable_bytes,
-                    meta_bytes,
-                });
-                members.push(match role {
-                    MemberRole::Data => MemberMeta::new_data(
-                        part_uuid,
-                        DataSlot::new(idx as u8)
-                            .map_err(|e| anyhow::anyhow!("invalid data slot {idx}: {e}"))?,
-                        MemberState::Ok,
-                        fmt.usable_bytes,
-                        meta_part_uuid,
-                    ),
-                    MemberRole::Parity => MemberMeta::new_parity(
-                        part_uuid,
-                        ParityKind::try_from(idx as u8)
-                            .map_err(|e| anyhow::anyhow!("invalid parity slot {idx}: {e}"))?,
-                        MemberState::Ok,
-                        fmt.usable_bytes,
-                        0,
-                        meta_part_uuid,
-                        None,
-                    ),
-                });
-                if let Some(meta_slice) = fmt.meta_slice {
-                    let meta_pu = meta_part_uuid
-                        .context("formatted meta partition slice missing meta_part_uuid")?;
-                    mirror_replicas.push((meta_slice, ReplicaId::Disk(meta_pu)));
-                }
-                held_locks.push(lock.into());
-            }
-            PlannedMember::ZeroTouch { _lock, probed } => {
-                let part_uuid = probed.part_uuid;
-                report_disks.push(FormatDiskReport {
-                    label,
-                    guid: part_uuid.as_guid(),
-                    path,
-                    role,
-                    usable_bytes: probed.usable_bytes,
-                    meta_bytes: 0,
-                });
-                members.push(match role {
-                    MemberRole::Data => MemberMeta::new_data(
-                        part_uuid,
-                        DataSlot::new(idx as u8)
-                            .map_err(|e| anyhow::anyhow!("invalid data slot {idx}: {e}"))?,
-                        MemberState::Ok,
-                        probed.usable_bytes,
-                        None,
-                    ),
-                    MemberRole::Parity => MemberMeta::new_parity(
-                        part_uuid,
-                        ParityKind::try_from(idx as u8)
-                            .map_err(|e| anyhow::anyhow!("invalid parity slot {idx}: {e}"))?,
-                        MemberState::Ok,
-                        probed.usable_bytes,
-                        0,
-                        None,
-                        None,
-                    ),
-                });
-                held_locks.push(_lock.into());
-            }
+        let committed = commit_planned_member(&path, role, idx as u8, pm)
+            .with_context(|| format!("format member {label} ({})", path.display()))?;
+        wrote_block_gpt |= committed.wrote_block_gpt;
+        report_disks.push(FormatDiskReport {
+            label,
+            guid: committed.member.part_uuid.as_guid(),
+            path,
+            role,
+            usable_bytes: committed.member.usable_bytes,
+            meta_bytes: committed.meta_bytes,
+        });
+        if let Some((meta_pu, meta_slice)) = committed.meta_slice {
+            mirror_replicas.push((meta_slice, ReplicaId::Disk(meta_pu)));
         }
+        members.push(committed.member);
+        held_locks.push(committed.lock);
     }
 
     let meta = ArrayMeta {

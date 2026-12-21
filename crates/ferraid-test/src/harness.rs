@@ -18,9 +18,12 @@ use ferraid_proto::rpc::{RpcRequest, RpcResponse};
 pub fn cleanup_quiesced_in_run_dir(run_dir: &Path) {
     if let Ok(entries) = pool_lock::scan_runtime_pools(run_dir) {
         for (dir, _) in entries {
+            let lock_path = dir.join(pool_lock::POOL_LOCK_FILENAME);
             let upath = dir.join(pool_lock::UBLK_JSON_FILENAME);
-            if let Ok(Some(table)) = pool_lock::read_ublk_table(&upath) {
-                let _ = array_target::force_delete_quiesced_vdevs(&table);
+            if let Ok(lock) = pool_lock::PoolLockGuard::acquire(&lock_path)
+                && let Ok(Some(table)) = pool_lock::read_ublk_table(&upath)
+            {
+                let _ = array_target::force_delete_quiesced_vdevs(&table, &lock);
                 let _ = pool_lock::remove_ublk_table(&upath);
             }
         }

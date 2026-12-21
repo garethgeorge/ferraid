@@ -616,8 +616,18 @@ fn teardown_attached_vdevs(vdevs: &[VdevInfo], dev_threads: &mut Vec<JoinHandle<
 /// 2. Pass 2: `del_dev_async()` across ALL devices (falling back to `del_dev()`
 ///    only on `EOPNOTSUPP`/`EINVAL`).
 ///
+/// Requires a held [`crate::disk::pool_lock::PoolLockGuard`] proving no worker
+/// is concurrently starting or recovering this pool (`P0-6`).
+///
 /// Returns the number of devices successfully deleted.
-pub fn force_delete_quiesced_vdevs(table: &UblkRecoveryTable) -> usize {
+pub fn force_delete_quiesced_vdevs(
+    table: &UblkRecoveryTable,
+    _lock: &crate::disk::pool_lock::PoolLockGuard,
+) -> usize {
+    force_delete_quiesced_vdevs_inner(table)
+}
+
+fn force_delete_quiesced_vdevs_inner(table: &UblkRecoveryTable) -> usize {
     let ids: Vec<i32> = table
         .devices
         .iter()
@@ -965,7 +975,7 @@ pub fn attach_or_recover_vdevs(
     if let Some((maybe_table, reason)) = stale_table_to_clean {
         let deleted = maybe_table
             .as_ref()
-            .map(force_delete_quiesced_vdevs)
+            .map(force_delete_quiesced_vdevs_inner)
             .unwrap_or(0);
         if let Some(ref path) = ublk_json_path {
             let _ = remove_ublk_table_locked(path);
@@ -996,7 +1006,7 @@ pub fn attach_or_recover_vdevs(
                 log::warn!(
                     "UBLK_F_USER_RECOVERY reattach failed ({e:#}); deleting quiesced devices and falling back to fresh vdevs"
                 );
-                let _ = force_delete_quiesced_vdevs(table);
+                let _ = force_delete_quiesced_vdevs_inner(table);
                 if let Some(ref path) = ublk_json_path {
                     let _ = remove_ublk_table_locked(path);
                 }

@@ -33,9 +33,12 @@ use ferraid_core::meta::{
     ArrayMeta, ConfigPlacement, Guid, MemberMeta, MemberRole, MemberState, MetaPartUuid, PartUuid,
     PayloadPartUuid, PoolGuid, PoolName,
 };
-use ferraid_core::parity::{DataSlot, MAX_DATA_DISKS, MAX_DATA_SLOT};
+use ferraid_core::parity::{MAX_DATA_DISKS, MAX_DATA_SLOT};
 
-use crate::admin::pool_create::{DataInitMode, HostFileStaging, best_effort_udevadm_settle};
+use crate::admin::pool_create::{
+    DataInitMode, HostFileStaging, LockedMemberTarget, PlannedMemberDisk,
+    best_effort_udevadm_settle, commit_planned_member, plan_member_disk,
+};
 use ferraid_datapath::disk::assemble::{
     MirrorReplicaTag, OfflineDisk, OpenPoolOptions, open_offline_pool,
 };
@@ -48,13 +51,12 @@ use ferraid_datapath::disk::host_config::{
     resolve_host_config_dirs, scan_host_configs_in_dirs,
 };
 use ferraid_datapath::disk::member_format::{
-    PlannedGptMember, WipeScope, ZeroTouchMember, commit_gpt_member, format_host_intent_file,
-    format_parity_intent, intent_params_with_epoch, placement_tail_policy, plan_gpt_member,
-    probe_zero_touch_member, wipe_member_slices_locked,
+    WipeScope, format_host_intent_file, format_parity_intent, intent_params_with_epoch,
+    placement_tail_policy, probe_zero_touch_member, wipe_member_slices_locked,
 };
 use ferraid_datapath::disk::preflight::{
-    PreflightOpts, TargetRole, VerifiedTarget, check_mounts_and_holders_for_backing,
-    dedup_canonical_devices, preflight_and_lock,
+    PreflightOpts, TargetRole, check_mounts_and_holders_for_backing, dedup_canonical_devices,
+    preflight_and_lock,
 };
 use ferraid_datapath::disk::probe::ProbeOptions;
 use ferraid_datapath::disk::rebuild_state::{
@@ -366,26 +368,6 @@ pub struct AddReport {
     pub seqno: u64,
 }
 
-enum PlannedAddDisk {
-    GptFormat {
-        lock: ExclusiveBacking<ReadWrite>,
-        plan: PlannedGptMember,
-    },
-    ZeroTouch {
-        _lock: ExclusiveBacking<ReadOnly>,
-        probed: ZeroTouchMember,
-    },
-}
-
-impl PlannedAddDisk {
-    fn usable_bytes(&self) -> u64 {
-        match self {
-            PlannedAddDisk::GptFormat { plan, .. } => plan.usable_bytes,
-            PlannedAddDisk::ZeroTouch { probed, .. } => probed.usable_bytes,
-        }
-    }
-}
-
 /// OFFLINE `add`: append new data disks to `pool` respecting its
 /// [`ConfigPlacement`] policy and optional `--keep-existing-data`.
 pub fn add_data_disks_with_options(
@@ -448,21 +430,7 @@ pub fn add_data_disks_with_options(
     let (has_config, reserve_tail) =
         placement_tail_policy(lp.meta.config_placement, MemberRole::Data);
 
-    enum LockedAddTarget {
-        ZeroTouch(VerifiedTarget<ReadOnly>),
-        GptFormat(VerifiedTarget<ReadWrite>),
-    }
-
-    impl LockedAddTarget {
-        fn logical_bs(&self) -> u64 {
-            match self {
-                LockedAddTarget::ZeroTouch(t) => t.report().logical_bs,
-                LockedAddTarget::GptFormat(t) => t.report().logical_bs,
-            }
-        }
-    }
-
-    let mut locked_targets: Vec<LockedAddTarget> = Vec::with_capacity(new_data.len());
+    let mut locked_targets: Vec<LockedMemberTarget> = Vec::with_capacity(new_data.len());
     for path in new_data {
         let is_part = is_block_partition(path);
         if has_config && is_part {
@@ -474,24 +442,25 @@ pub fn add_data_disks_with_options(
         }
         let zero_touch = (adopt && !has_config) || (!has_config && is_part);
         let lt = if zero_touch {
-            LockedAddTarget::ZeroTouch(preflight_and_lock::<ReadOnly>(
+            LockedMemberTarget::ZeroTouch(preflight_and_lock::<ReadOnly>(
                 path,
                 TargetRole::DataAdd,
                 pf_opts,
             )?)
         } else {
-            LockedAddTarget::GptFormat(preflight_and_lock::<ReadWrite>(
-                path,
-                TargetRole::DataAdd,
-                pf_opts,
-            )?)
+            LockedMemberTarget::GptFormat {
+                target: preflight_and_lock::<ReadWrite>(path, TargetRole::DataAdd, pf_opts)?,
+                adopt,
+                has_config,
+                reserve_tail,
+            }
         };
         locked_targets.push(lt);
     }
 
     let max_logical_bs = locked_targets
         .iter()
-        .map(LockedAddTarget::logical_bs)
+        .map(LockedMemberTarget::logical_bs)
         .max()
         .unwrap_or(512);
     let io_align = u64::from(lp.meta.io_align);
@@ -515,61 +484,28 @@ pub fn add_data_disks_with_options(
     )
     .map_err(|e| anyhow::anyhow!("invalid geometry after add: {e}"))?;
 
-    let mut planned: Vec<PlannedAddDisk> = Vec::with_capacity(new_data.len());
+    let mut planned: Vec<PlannedMemberDisk> = Vec::with_capacity(new_data.len());
     for (path, lt) in new_data.iter().zip(locked_targets) {
-        let item = match lt {
-            LockedAddTarget::ZeroTouch(target) => {
-                let lock = target.into_backing();
-                let probed = probe_zero_touch_member(path, &lock)?;
-                PlannedAddDisk::ZeroTouch {
-                    _lock: lock,
-                    probed,
-                }
-            }
-            LockedAddTarget::GptFormat(target) => {
-                let lock = target.into_backing();
-                let plan = plan_gpt_member(
-                    path,
-                    &lock,
-                    MemberRole::Data,
-                    adopt,
-                    has_config,
-                    reserve_tail,
-                    &lp.meta.array_name,
-                )?;
-                PlannedAddDisk::GptFormat { lock, plan }
-            }
-        };
-        planned.push(item);
+        planned.push(plan_member_disk(
+            path,
+            MemberRole::Data,
+            &lp.meta.array_name,
+            lt,
+        )?);
     }
 
     let parity_cover = compute_and_check_add_parity_cover(
         lp,
         &layout,
-        planned.iter().map(PlannedAddDisk::usable_bytes),
+        planned.iter().map(PlannedMemberDisk::usable_bytes),
         io_align,
     )?;
 
     let mut staged_meta = lp.meta.clone();
     for (idx, item) in planned.iter().enumerate() {
-        let slot = assigned_slots[idx];
-        let (part_uuid, meta_part_uuid, usable_bytes) = match item {
-            PlannedAddDisk::GptFormat { plan, .. } => (
-                plan.payload_part_uuid,
-                plan.meta_part_uuid,
-                plan.usable_bytes,
-            ),
-            PlannedAddDisk::ZeroTouch { probed, .. } => {
-                (probed.part_uuid, None, probed.usable_bytes)
-            }
-        };
-        staged_meta.members.push(MemberMeta::new_data(
-            part_uuid,
-            DataSlot::new(slot).map_err(|e| anyhow::anyhow!("invalid data slot {slot}: {e}"))?,
-            MemberState::Ok,
-            usable_bytes,
-            meta_part_uuid,
-        ));
+        staged_meta
+            .members
+            .push(item.staged_member_meta(MemberRole::Data, assigned_slots[idx])?);
     }
     staged_meta
         .validate()
@@ -590,43 +526,16 @@ pub fn add_data_disks_with_options(
     for (idx, (path, item)) in new_data.iter().zip(planned).enumerate() {
         let slot = assigned_slots[idx];
         let label = format!("data-{slot}");
-        match item {
-            PlannedAddDisk::GptFormat { lock, plan } => {
-                let fmt = commit_gpt_member(path, &lock, &plan)
-                    .with_context(|| format!("format added disk {}", path.display()))?;
-                wrote_block_gpt |= fmt.wrote_block_gpt;
-                let part_uuid = fmt.part_uuid;
-                let meta_part_uuid = fmt.meta_part_uuid;
-                if let Some(meta_slice) = fmt.meta_slice {
-                    let meta_pu = meta_part_uuid
-                        .context("formatted meta partition slice missing meta_part_uuid")?;
-                    extra_mirror_disks.push((part_uuid, meta_pu, meta_slice));
-                }
-                added.push((label, part_uuid.as_guid(), path.clone()));
-                new_members.push(MemberMeta::new_data(
-                    part_uuid,
-                    DataSlot::new(slot)
-                        .map_err(|e| anyhow::anyhow!("invalid data slot {slot}: {e}"))?,
-                    MemberState::Ok,
-                    fmt.usable_bytes,
-                    meta_part_uuid,
-                ));
-                held_locks.push(lock.into());
-            }
-            PlannedAddDisk::ZeroTouch { _lock, probed } => {
-                let part_uuid = probed.part_uuid;
-                added.push((label, part_uuid.as_guid(), path.clone()));
-                new_members.push(MemberMeta::new_data(
-                    part_uuid,
-                    DataSlot::new(slot)
-                        .map_err(|e| anyhow::anyhow!("invalid data slot {slot}: {e}"))?,
-                    MemberState::Ok,
-                    probed.usable_bytes,
-                    None,
-                ));
-                held_locks.push(_lock.into());
-            }
+        let committed = commit_planned_member(path, MemberRole::Data, slot, item)
+            .with_context(|| format!("format added disk {}", path.display()))?;
+        wrote_block_gpt |= committed.wrote_block_gpt;
+        let part_uuid = committed.member.part_uuid;
+        if let Some((meta_pu, meta_slice)) = committed.meta_slice {
+            extra_mirror_disks.push((part_uuid, meta_pu, meta_slice));
         }
+        added.push((label, part_uuid.as_guid(), path.clone()));
+        new_members.push(committed.member);
+        held_locks.push(committed.lock);
     }
 
     let (seqno, _) = sync_and_commit_offline_update(
@@ -1662,6 +1571,7 @@ mod tests {
     };
     use ferraid_core::config_store::read_best;
     use ferraid_core::format::config_page::{SlotInspectStatus, inspect_config_device};
+    use ferraid_core::parity::DataSlot;
     use ferraid_datapath::disk::host_config::{
         CONFIG_IMG_FILENAME, host_config_path, read_verified_config_img,
     };

@@ -13,7 +13,6 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, ensure};
-use ferraid_core::disk::ExternalIntentErrorPolicy;
 use ferraid_core::meta::Guid;
 use serde::{Deserialize, Serialize};
 
@@ -48,8 +47,6 @@ pub const POOL_LOCK_FILENAME: &str = "pool.lock";
 pub const META_JSON_FILENAME: &str = "meta.json";
 /// Per-pool atomic `UBLK_F_USER_RECOVERY` device table filename.
 pub const UBLK_JSON_FILENAME: &str = "ublk.json";
-/// Per-pool one-shot systemd boot hint filename (forwarded `up -> serve` options).
-pub const START_OPTS_JSON_FILENAME: &str = "start_opts.json";
 
 /// Current schema version for [`UblkRecoveryTable`].
 pub const UBLK_TABLE_SCHEMA_VERSION: u32 = 1;
@@ -59,7 +56,6 @@ const POOL_DIR_MON_MODE: u32 = 0o750;
 const POOL_LOCK_MODE: u32 = 0o600;
 const META_JSON_MODE: u32 = 0o644;
 const UBLK_JSON_MODE: u32 = 0o600;
-const START_OPTS_JSON_MODE: u32 = 0o600;
 
 // ---- Safe pool / member name validation ----------------------------------
 
@@ -153,11 +149,6 @@ pub fn ublk_json_path(run_dir: &Path, pool_guid: Guid) -> PathBuf {
     pool_run_dir(run_dir, pool_guid).join(UBLK_JSON_FILENAME)
 }
 
-/// `<run_dir>/pools/<pool_guid_hex>/start_opts.json`
-pub fn start_opts_json_path(run_dir: &Path, pool_guid: Guid) -> PathBuf {
-    pool_run_dir(run_dir, pool_guid).join(START_OPTS_JSON_FILENAME)
-}
-
 // ---- Atomic runtime metadata & ublk recovery schemas ---------------------
 
 /// Atomic runtime identity & liveness metadata stored in
@@ -224,66 +215,6 @@ pub fn read_ublk_table(path: &Path) -> Result<Option<UblkRecoveryTable>> {
 /// Remove `ublk.json` if present and fsync its parent directory.
 pub fn remove_ublk_table(path: &Path) -> Result<()> {
     remove_file_synced(path).map(|_| ())
-}
-
-/// One-shot boot start hints written to
-/// `<run_dir>/pools/<pool_guid>/start_opts.json` (`0600`) before starting
-/// `ferraid@<guid>.service`, and consumed (read + unlinked) by
-/// `ferraid_control::control::pool_service::PoolService::run`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BootStartHints {
-    #[serde(default)]
-    pub allow_degraded: bool,
-    #[serde(default)]
-    pub read_only: bool,
-    #[serde(default)]
-    pub devices: Vec<PathBuf>,
-    #[serde(default)]
-    pub scan_dir: Option<PathBuf>,
-    #[serde(default)]
-    pub intent_log_dir: Option<PathBuf>,
-    #[serde(default)]
-    pub intent_error_policy: Option<ExternalIntentErrorPolicy>,
-    #[serde(default)]
-    pub host_config_dirs: Vec<PathBuf>,
-    #[serde(default)]
-    pub by_ferraid_dir: Option<PathBuf>,
-}
-
-impl BootStartHints {
-    /// True when every forwarded start option is at its default value.
-    pub fn is_default(&self) -> bool {
-        !self.allow_degraded
-            && !self.read_only
-            && self.devices.is_empty()
-            && self.scan_dir.is_none()
-            && self.intent_log_dir.is_none()
-            && self.intent_error_policy.is_none()
-            && self.host_config_dirs.is_empty()
-            && self.by_ferraid_dir.is_none()
-    }
-}
-
-/// Atomically write `start_opts.json` (`0600`).
-pub fn write_boot_start_hints(path: &Path, hints: &BootStartHints) -> Result<()> {
-    ensure_runtime_parent_for_file(path)?;
-    write_json_atomic(path, hints, START_OPTS_JSON_MODE)
-        .with_context(|| format!("write boot start hints {}", path.display()))
-}
-
-/// Remove `start_opts.json` if present and fsync its parent directory.
-pub fn remove_boot_start_hints(path: &Path) -> Result<()> {
-    remove_file_synced(path).map(|_| ())
-}
-
-/// Atomically consume (read + unlink) `start_opts.json` if present.
-/// Returns `Ok(None)` when the file does not exist.
-pub fn consume_boot_start_hints(path: &Path) -> Result<Option<BootStartHints>> {
-    let hints: Option<BootStartHints> = read_json_opt(path)?;
-    if hints.is_some() {
-        remove_file_synced(path)?;
-    }
-    Ok(hints)
 }
 
 /// Scan `<run_dir>/pools/*/meta.json` and return every valid
@@ -922,60 +853,6 @@ mod tests {
         // Idempotent removal on absent pool.
         remove_pool_symlinks(&base, "vault").unwrap();
         rotate_pool_symlinks(&base, "nonexistent", "other").unwrap();
-    }
-
-    #[test]
-    fn boot_start_hints_write_consume_and_remove_roundtrip() {
-        let tmp = tempdir();
-        let g = test_guid(21);
-        let p = start_opts_json_path(tmp.path(), g);
-        assert_eq!(
-            p,
-            tmp.path()
-                .join(POOLS_SUBDIR)
-                .join(g.to_hex())
-                .join(START_OPTS_JSON_FILENAME)
-        );
-        assert_eq!(consume_boot_start_hints(&p).unwrap(), None);
-
-        let hints = BootStartHints {
-            allow_degraded: true,
-            read_only: true,
-            devices: vec![PathBuf::from("/dev/sda"), PathBuf::from("/dev/sdb")],
-            scan_dir: Some(PathBuf::from("/tmp/devs")),
-            intent_log_dir: Some(PathBuf::from("/mnt/nvme/intents")),
-            intent_error_policy: Some(ExternalIntentErrorPolicy::FailClosed),
-            host_config_dirs: vec![PathBuf::from("/mnt/usb/pools")],
-            by_ferraid_dir: Some(PathBuf::from("/tmp/by-ferraid")),
-        };
-        assert!(!hints.is_default());
-        assert!(BootStartHints::default().is_default());
-        write_boot_start_hints(&p, &hints).unwrap();
-        let mode = fs::metadata(&p).unwrap().mode() & 0o777;
-        assert_eq!(mode, 0o600);
-
-        // Consuming returns hints once and removes the file atomically.
-        assert_eq!(consume_boot_start_hints(&p).unwrap(), Some(hints.clone()));
-        assert!(!p.exists());
-        assert_eq!(consume_boot_start_hints(&p).unwrap(), None);
-
-        // Forward-compatible partial JSON deserializes missing fields as default.
-        let legacy_json = br#"{"allow_degraded":true}"#;
-        fs::write(&p, legacy_json).unwrap();
-        assert_eq!(
-            consume_boot_start_hints(&p).unwrap(),
-            Some(BootStartHints {
-                allow_degraded: true,
-                ..Default::default()
-            })
-        );
-
-        // Write + explicit remove_boot_start_hints is idempotent.
-        write_boot_start_hints(&p, &hints).unwrap();
-        assert!(p.exists());
-        remove_boot_start_hints(&p).unwrap();
-        assert!(!p.exists());
-        remove_boot_start_hints(&p).unwrap();
     }
 
     #[test]

@@ -18,7 +18,6 @@ use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::mpsc;
 use std::task::{Context, Poll, Waker};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -29,7 +28,7 @@ use ferraid_proto::status::{
     Severity, WindowedRate,
 };
 
-use super::boot::{BootError, BootPhase, MatchedResumeSpare, RecoveryOutcome};
+use super::boot::{BootError, BootPhase, BootReadySender, MatchedResumeSpare, RecoveryOutcome};
 use super::mailbox::CoordRpcError;
 use super::peek::PeekHandle;
 use super::{CoordState, Core};
@@ -562,7 +561,7 @@ impl CoordState {
         read_only: bool,
         read_only_was_clean: bool,
         resume_rebuild: Option<MatchedResumeSpare>,
-        ready_tx: mpsc::Sender<Result<RecoveryOutcome, BootError>>,
+        ready_tx: BootReadySender,
     ) {
         if read_only {
             let report = RecoveryReport {
@@ -588,7 +587,7 @@ impl CoordState {
             );
             self.sync_array_state();
             self.publish_snapshot();
-            let _ = ready_tx.send(Ok(RecoveryOutcome {
+            ready_tx.send(Ok(RecoveryOutcome {
                 recovered_regions: 0,
                 was_clean: read_only_was_clean,
             }));
@@ -632,7 +631,7 @@ impl CoordState {
                     if let Some(plan) = resume_rebuild {
                         st.start_resumed_rebuild(plan);
                     }
-                    let _ = ready_tx.send(Ok(outcome));
+                    ready_tx.send(Ok(outcome));
                 }
                 Ok(None) => {
                     log::info!("recovery interrupted by shutdown; resumes on the next start");
@@ -645,7 +644,7 @@ impl CoordState {
                             aborted: true,
                         },
                     );
-                    let _ = ready_tx.send(Err(BootError::new(
+                    ready_tx.send(Err(BootError::new(
                         BootPhase::Recovery,
                         anyhow::anyhow!("shut down during recovery"),
                     )));
@@ -662,7 +661,7 @@ impl CoordState {
                             aborted: false,
                         },
                     );
-                    let _ = ready_tx.send(Err(BootError::new(BootPhase::Recovery, e)));
+                    ready_tx.send(Err(BootError::new(BootPhase::Recovery, e)));
                 }
             }
         });

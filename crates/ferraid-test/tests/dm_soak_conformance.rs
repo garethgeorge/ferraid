@@ -983,9 +983,14 @@ struct DaemonChild {
 fn cleanup_quiesced_in_run_dir(run_dir: &Path) {
     if let Ok(entries) = ferraid_datapath::disk::pool_lock::scan_runtime_pools(run_dir) {
         for (dir, _) in entries {
+            let lock_path = dir.join(ferraid_datapath::disk::pool_lock::POOL_LOCK_FILENAME);
             let upath = dir.join(ferraid_datapath::disk::pool_lock::UBLK_JSON_FILENAME);
-            if let Ok(Some(table)) = ferraid_datapath::disk::pool_lock::read_ublk_table(&upath) {
-                let _ = ferraid_datapath::ublk::array_target::force_delete_quiesced_vdevs(&table);
+            if let Ok(lock) = ferraid_datapath::disk::pool_lock::PoolLockGuard::acquire(&lock_path)
+                && let Ok(Some(table)) = ferraid_datapath::disk::pool_lock::read_ublk_table(&upath)
+            {
+                let _ = ferraid_datapath::ublk::array_target::force_delete_quiesced_vdevs(
+                    &table, &lock,
+                );
                 let _ = ferraid_datapath::disk::pool_lock::remove_ublk_table(&upath);
             }
         }

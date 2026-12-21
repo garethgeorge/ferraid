@@ -24,19 +24,19 @@
 //!   `READY=1` is sent strictly after recovery, vdev attach, and symlinks
 //!   succeed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 use ferraid_core::array::status::Progress;
 use ferraid_core::array::{ExternalIntentErrorPolicy, OpKind};
-use ferraid_core::meta::{ArrayMeta, ConfigPlacement, Guid, MemberRole, MemberState};
+use ferraid_core::meta::{ArrayMeta, ConfigPlacement, Guid, MemberRole, MemberState, PoolGuid};
 use ferraid_proto::rpc::{
     ConflictReason, PROTOCOL_VERSION, RpcErrorCode, RpcRequest, RpcResponse, StatusInfo,
     StopPhaseKind, VdevMount, VdevStatus,
@@ -54,7 +54,7 @@ use crate::control::systemd::{
     NOTIFY_SOCKET_ENV, sd_notify, sd_notify_ready, sd_notify_status, sd_notify_watchdog,
 };
 use ferraid_datapath::coordinator::{
-    self, CoordHandle, CoordRpcError, ExecuteOutcome, PeekHandle, StartOptions,
+    self, BootWaitEvent, CoordHandle, CoordRpcError, ExecuteOutcome, PeekHandle, StartOptions,
 };
 use ferraid_datapath::disk::fs_atomic::mon_group_gid;
 use ferraid_datapath::disk::host_config::{
@@ -63,16 +63,14 @@ use ferraid_datapath::disk::host_config::{
 };
 use ferraid_datapath::disk::mountinfo;
 use ferraid_datapath::disk::pool_lock::{
-    ADMIN_SOCK_FILENAME, BootStartHints, DEFAULT_BY_FERRAID_DIR, MON_SOCK_FILENAME, PoolLockGuard,
-    PoolLockedError, RuntimeMeta, admin_sock_path, consume_boot_start_hints, meta_json_path,
-    mon_sock_path, pool_lock_path, read_ublk_table, remove_boot_start_hints, remove_pool_symlinks,
-    remove_runtime_meta, remove_ublk_table, resolve_run_dir, scan_runtime_pools,
-    start_opts_json_path, ublk_json_path, validate_safe_name, write_boot_start_hints,
-    write_runtime_meta,
+    ADMIN_SOCK_FILENAME, DEFAULT_BY_FERRAID_DIR, MON_SOCK_FILENAME, PoolLockGuard, PoolLockedError,
+    RuntimeMeta, admin_sock_path, meta_json_path, mon_sock_path, pool_lock_path, read_ublk_table,
+    remove_pool_symlinks, remove_runtime_meta, remove_ublk_table, resolve_run_dir,
+    scan_runtime_pools, ublk_json_path, validate_safe_name, write_runtime_meta,
 };
 use ferraid_datapath::disk::probe::{probe_device_configs, probe_pools_in};
 use ferraid_datapath::disk::rebuild_state::{read_rebuild_state, rebuild_state_path};
-use ferraid_datapath::disk::select::{PoolLocality, classify_pool_locality};
+use ferraid_datapath::disk::select::{PoolLocality, PoolSelectError, classify_pool_locality};
 use ferraid_datapath::ublk::array_target::{self, UblkRecoveryContext};
 
 // ---- Structured CLI exit codes ---------------------------------------------
@@ -146,7 +144,11 @@ impl std::error::Error for CliExitError {}
 // ---- Signal handling -------------------------------------------------------
 
 static SIGNAL_COUNT: AtomicUsize = AtomicUsize::new(0);
-static SIGNAL_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
+/// Process-permanent non-blocking `eventfd` used by signal handlers and IPC
+/// `Stop` to wake both boot recovery (`BootWaiter::wait_timeout_or_wake`) and
+/// the main serve loop (`wait_for_stop_signal`). Never closed once created so
+/// async-signal writes can never race with `close(2)` / fd reuse (`P1-9`).
+static SIGNAL_WAKE_FD: OnceLock<i32> = OnceLock::new();
 const FORCE_QUIT_AFTER: usize = 3;
 
 pub fn reset_signal_counter() {
@@ -157,11 +159,34 @@ pub fn signalled() -> bool {
     SIGNAL_COUNT.load(Ordering::Relaxed) > 0
 }
 
+fn ensure_signal_wake_fd() -> Result<i32> {
+    if let Some(&fd) = SIGNAL_WAKE_FD.get() {
+        return Ok(fd);
+    }
+    // Safety: standard Linux `eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)`.
+    let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+    ensure!(
+        fd >= 0,
+        "create signal wake eventfd: {}",
+        std::io::Error::last_os_error()
+    );
+    match SIGNAL_WAKE_FD.set(fd) {
+        Ok(()) => Ok(fd),
+        Err(_) => {
+            // Another thread won initialization; close our unused fd immediately.
+            // Safety: `fd` was never published to `SIGNAL_WAKE_FD`.
+            unsafe {
+                let _ = libc::close(fd);
+            }
+            Ok(*SIGNAL_WAKE_FD.get().expect("SIGNAL_WAKE_FD initialized"))
+        }
+    }
+}
+
 fn wake_signal_loop() {
-    let fd = SIGNAL_WAKE_FD.load(Ordering::Acquire);
-    if fd >= 0 {
+    if let Some(&fd) = SIGNAL_WAKE_FD.get() {
         let val: u64 = 1;
-        // Safety: `fd` is a live `EFD_NONBLOCK` eventfd owned by `WakeFdGuard`;
+        // Safety: `fd` is a process-permanent `EFD_NONBLOCK` eventfd (never closed);
         // 8-byte `write` on eventfd is async-signal-safe on Linux.
         unsafe {
             let _ = libc::write(fd, (&raw const val).cast::<libc::c_void>(), 8);
@@ -169,51 +194,88 @@ fn wake_signal_loop() {
     }
 }
 
-struct WakeFdGuard(i32);
-
-impl WakeFdGuard {
-    fn new() -> Result<Self> {
-        // Safety: standard Linux `eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)`.
-        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-        ensure!(
-            fd >= 0,
-            "create signal wake eventfd: {}",
-            std::io::Error::last_os_error()
-        );
-        SIGNAL_WAKE_FD.store(fd, Ordering::Release);
-        Ok(Self(fd))
-    }
-
-    fn fd(&self) -> i32 {
-        self.0
+fn drain_signal_wake_fd(fd: i32) {
+    let mut buf = 0u64;
+    // Safety: `fd` is a process-permanent `EFD_NONBLOCK` eventfd.
+    unsafe {
+        let _ = libc::read(fd, (&raw mut buf).cast::<libc::c_void>(), 8);
     }
 }
 
-impl Drop for WakeFdGuard {
-    fn drop(&mut self) {
-        SIGNAL_WAKE_FD.store(-1, Ordering::Release);
-        // Safety: `self.0` was created by `eventfd` and not yet closed.
+/// RAII guard installing async-signal-safe `sigaction(2)` handlers for
+/// `SIGINT`/`SIGTERM` backed by the process-permanent [`SIGNAL_WAKE_FD`], and
+/// restoring the previous signal dispositions on [`Drop`].
+struct SignalHandlerGuard {
+    wake_fd: i32,
+    prev_sigint: libc::sigaction,
+    prev_sigterm: libc::sigaction,
+}
+
+impl SignalHandlerGuard {
+    fn install() -> Result<Self> {
+        let wake_fd = ensure_signal_wake_fd()?;
+        drain_signal_wake_fd(wake_fd);
+        reset_signal_counter();
+
+        // Safety: zeroed `sigaction` populated with `on_signal` and empty mask
+        // (`SA_RESTART` intentionally omitted so `poll(2)` wakes promptly).
+        let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
+        sa.sa_sigaction = on_signal as *const () as libc::sighandler_t;
         unsafe {
-            let _ = libc::close(self.0);
+            libc::sigemptyset(&mut sa.sa_mask);
+        }
+        sa.sa_flags = 0;
+
+        let mut prev_sigint: libc::sigaction = unsafe { std::mem::zeroed() };
+        let mut prev_sigterm: libc::sigaction = unsafe { std::mem::zeroed() };
+
+        // Safety: valid `sigaction` pointers for `SIGINT` and `SIGTERM`.
+        if unsafe { libc::sigaction(libc::SIGINT, &sa, &mut prev_sigint) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("install SIGINT handler");
+        }
+        if unsafe { libc::sigaction(libc::SIGTERM, &sa, &mut prev_sigterm) } != 0 {
+            let err = std::io::Error::last_os_error();
+            // Roll back SIGINT disposition on partial install failure.
+            unsafe {
+                let _ = libc::sigaction(libc::SIGINT, &prev_sigint, std::ptr::null_mut());
+            }
+            return Err(err).context("install SIGTERM handler");
+        }
+
+        Ok(Self {
+            wake_fd,
+            prev_sigint,
+            prev_sigterm,
+        })
+    }
+
+    fn wake_fd(&self) -> i32 {
+        self.wake_fd
+    }
+}
+
+impl Drop for SignalHandlerGuard {
+    fn drop(&mut self) {
+        // Safety: restore previous signal dispositions saved by `install()`.
+        // `self.wake_fd` is process-permanent and intentionally NEVER closed.
+        unsafe {
+            let _ = libc::sigaction(libc::SIGINT, &self.prev_sigint, std::ptr::null_mut());
+            let _ = libc::sigaction(libc::SIGTERM, &self.prev_sigterm, std::ptr::null_mut());
         }
     }
 }
 
-fn wait_for_stop_signal(stop_requested: &AtomicBool, wake_fd: &WakeFdGuard) {
+fn wait_for_stop_signal(stop_requested: &AtomicBool, wake_fd: i32) {
     while !signalled() && !stop_requested.load(Ordering::Acquire) {
         let mut pfd = libc::pollfd {
-            fd: wake_fd.fd(),
+            fd: wake_fd,
             events: libc::POLLIN,
             revents: 0,
         };
         // Safety: single stack `pollfd`, infinite wait until eventfd readable or signal.
         let rc = unsafe { libc::poll(&mut pfd, 1, -1) };
         if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
-            let mut buf = 0u64;
-            // Safety: `wake_fd` is non-blocking; drain counter before checking predicates.
-            unsafe {
-                let _ = libc::read(wake_fd.fd(), (&raw mut buf).cast::<libc::c_void>(), 8);
-            }
+            drain_signal_wake_fd(wake_fd);
         }
     }
 }
@@ -238,11 +300,19 @@ extern "C" fn on_signal(_sig: libc::c_int) {
     }
 }
 
-fn install_signal_handlers() {
-    unsafe {
-        libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
-    }
+/// Shared structured conflict refusal for foreign (unimported) pools (exit 3).
+fn foreign_pool_error(pool_name: &str, pool_guid: Guid) -> anyhow::Error {
+    CliExitError::conflict(
+        format!(
+            "pool '{}' ({}) is a foreign pool (not imported on this host); \
+             run `ferraid pool import {}` first",
+            pool_name,
+            &pool_guid.to_hex()[..12],
+            pool_name
+        ),
+        Some(ConflictReason::ForeignPoolNotImported { pool_guid }),
+    )
+    .into()
 }
 
 // ---- Unified Pool Discovery & Target Resolution ----------------------------
@@ -259,6 +329,7 @@ pub struct KnownPool {
     pub mon_sock: PathBuf,
     pub meta: Option<ArrayMeta>,
     pub config_seqno: u64,
+    pub config_epoch: u64,
     pub locality: PoolLocality,
     pub member_paths: BTreeMap<Guid, String>,
     pub config_replica_count: usize,
@@ -320,24 +391,36 @@ pub fn discover_local_pools(run_dir: &Path, host_config_dirs: &[PathBuf]) -> Vec
                             && m.part_uuid == st.old_part_uuid
                     })
             });
-        by_guid.insert(
-            guid,
-            KnownPool {
-                pool_guid: guid,
-                pool_name: env.meta.array_name.to_string(),
-                is_live: false,
-                runtime_meta: None,
-                admin_sock,
-                mon_sock,
-                meta: Some(env.meta),
-                config_seqno: env.seqno,
-                locality: PoolLocality::Local,
-                member_paths: BTreeMap::new(),
-                config_replica_count: 0,
-                config_redundancy_warning: redundancy_warning,
-                rebuild_pending,
-            },
-        );
+        let candidate = KnownPool {
+            pool_guid: guid,
+            pool_name: env.meta.array_name.to_string(),
+            is_live: false,
+            runtime_meta: None,
+            admin_sock,
+            mon_sock,
+            meta: Some(env.meta),
+            config_seqno: env.seqno,
+            config_epoch: env.epoch,
+            locality: PoolLocality::Local,
+            member_paths: BTreeMap::new(),
+            config_replica_count: 0,
+            config_redundancy_warning: redundancy_warning,
+            rebuild_pending,
+        };
+        match by_guid.get_mut(&guid) {
+            Some(existing)
+                if existing.meta.is_some()
+                    && (existing.config_seqno, existing.config_epoch)
+                        >= (candidate.config_seqno, candidate.config_epoch) => {}
+            Some(existing) => {
+                let was_live = existing.is_live;
+                *existing = candidate;
+                existing.is_live |= was_live;
+            }
+            None => {
+                by_guid.insert(guid, candidate);
+            }
+        }
     }
 
     // 2. Runtime pool directories (`/run/ferraid/pools/*/meta.json`).
@@ -350,13 +433,17 @@ pub fn discover_local_pools(run_dir: &Path, host_config_dirs: &[PathBuf]) -> Vec
             let mon_sock = dir.join(MON_SOCK_FILENAME);
             let is_live = socket_answers_ping_read_only(&admin_sock, &mon_sock);
             if let Some(existing) = by_guid.get_mut(&guid) {
-                existing.is_live = is_live;
-                existing.admin_sock = admin_sock;
-                existing.mon_sock = mon_sock;
+                existing.is_live |= is_live;
                 if is_live {
+                    existing.admin_sock = admin_sock;
+                    existing.mon_sock = mon_sock;
                     existing.pool_name = rmeta.pool_name.clone();
+                    existing.runtime_meta = Some(rmeta);
+                } else if existing.runtime_meta.is_none() {
+                    existing.admin_sock = admin_sock;
+                    existing.mon_sock = mon_sock;
+                    existing.runtime_meta = Some(rmeta);
                 }
-                existing.runtime_meta = Some(rmeta);
             } else if is_live {
                 // Live unregistered pool running in this run_dir.
                 by_guid.insert(
@@ -370,6 +457,7 @@ pub fn discover_local_pools(run_dir: &Path, host_config_dirs: &[PathBuf]) -> Vec
                         mon_sock,
                         meta: None,
                         config_seqno: 0,
+                        config_epoch: 0,
                         locality: PoolLocality::Local,
                         member_paths: BTreeMap::new(),
                         config_replica_count: 0,
@@ -423,14 +511,18 @@ pub fn discover_all_pools(
                 mon_sock: mon_sock_path(run_dir, guid),
                 meta: None,
                 config_seqno: 0,
+                config_epoch: 0,
                 locality: classify_pool_locality(guid, &host_dirs),
                 member_paths: BTreeMap::new(),
                 config_replica_count: 0,
                 config_redundancy_warning: None,
                 rebuild_pending: false,
             });
-            if entry.meta.is_none() || group.seqno > entry.config_seqno {
+            if entry.meta.is_none()
+                || (group.seqno, group.epoch) > (entry.config_seqno, entry.config_epoch)
+            {
                 entry.config_seqno = group.seqno;
+                entry.config_epoch = group.epoch;
                 if entry.pool_name.is_empty() || !entry.is_live {
                     entry.pool_name = group.meta.array_name.to_string();
                 }
@@ -549,20 +641,24 @@ pub fn match_pool_in_list<'a>(
     }
 }
 
-/// Resolve a live running pool's control sockets (`<run_dir>/pools/<guid>/{admin,mon}.sock`).
-pub fn resolve_live_pool(
+/// Resolve a live running pool from a pre-discovered pool slice.
+///
+/// When `query.is_none() && allow_auto_single`, auto-picks the sole live pool
+/// even if one or more stopped pools are also registered on this host (`P2-K1`).
+pub fn resolve_live_pool_from(
+    pools: &[KnownPool],
     query: Option<&str>,
     allow_auto_single: bool,
-    run_dir: &Path,
-    host_config_dirs: &[PathBuf],
 ) -> Result<KnownPool> {
-    let pools = discover_local_pools(run_dir, host_config_dirs);
-    let live_only: Vec<KnownPool> = pools.iter().filter(|p| p.is_live).cloned().collect();
     if query.is_none() && allow_auto_single {
-        if live_only.len() == 1 && pools.len() == 1 {
+        let live_only: Vec<KnownPool> = pools.iter().filter(|p| p.is_live).cloned().collect();
+        if live_only.len() == 1 {
             return Ok(live_only.into_iter().next().unwrap());
         }
-        let target = match_pool_in_list(&pools, None, true)?.clone();
+        if live_only.len() > 1 {
+            return Ok(match_pool_in_list(&live_only, None, true)?.clone());
+        }
+        let target = match_pool_in_list(pools, None, true)?.clone();
         ensure!(
             target.is_live,
             "pool '{}' is not running (run `ferraid up {}` first)",
@@ -572,7 +668,7 @@ pub fn resolve_live_pool(
         return Ok(target);
     }
 
-    let target = match_pool_in_list(&pools, query, allow_auto_single)?.clone();
+    let target = match_pool_in_list(pools, query, allow_auto_single)?.clone();
     ensure!(
         target.is_live,
         "pool '{}' is not running (run `ferraid up {}` first)",
@@ -582,12 +678,26 @@ pub fn resolve_live_pool(
     Ok(target)
 }
 
+/// Resolve a live running pool's control sockets (`<run_dir>/pools/<guid>/{admin,mon}.sock`).
+pub fn resolve_live_pool(
+    query: Option<&str>,
+    allow_auto_single: bool,
+    run_dir: &Path,
+    host_config_dirs: &[PathBuf],
+) -> Result<KnownPool> {
+    let pools = discover_local_pools(run_dir, host_config_dirs);
+    resolve_live_pool_from(&pools, query, allow_auto_single)
+}
+
 // ---- PoolService (shared by `ferraid serve` and `ferraid up --foreground`) --
 
-/// Configuration for [`PoolService::run`].
+/// Configuration for [`PoolService::run`] / [`PoolService::serve_with_progress`].
 #[derive(Debug, Clone)]
 pub struct PoolServiceConfig {
     pub pool: String,
+    /// When set (`ferraid serve <pool_guid>`), [`PoolLockGuard`] is acquired
+    /// strictly as Step 1 BEFORE any host-config scan or disk I/O (`P2-K6`).
+    pub required_guid: Option<PoolGuid>,
     pub run_dir: Option<PathBuf>,
     pub host_config_dirs: Vec<PathBuf>,
     pub by_ferraid_dir: Option<PathBuf>,
@@ -604,6 +714,7 @@ impl PoolServiceConfig {
     pub fn for_pool(pool: impl Into<String>) -> Self {
         Self {
             pool: pool.into(),
+            required_guid: None,
             run_dir: None,
             host_config_dirs: Vec::new(),
             by_ferraid_dir: None,
@@ -615,49 +726,47 @@ impl PoolServiceConfig {
             external_intent_policy: ExternalIntentErrorPolicy::DegradeIntent,
         }
     }
-
-    /// Snapshot all forwarded `up -> serve` options into a [`BootStartHints`]
-    /// payload for `start_opts.json`.
-    pub fn boot_start_hints(&self) -> BootStartHints {
-        BootStartHints {
-            allow_degraded: self.allow_degraded,
-            read_only: self.read_only,
-            devices: self.devices.clone(),
-            scan_dir: self.scan_dir.clone(),
-            intent_log_dir: self.intent_log_dir.clone(),
-            intent_error_policy: match self.external_intent_policy {
-                ExternalIntentErrorPolicy::DegradeIntent => None,
-                ExternalIntentErrorPolicy::FailClosed => {
-                    Some(ExternalIntentErrorPolicy::FailClosed)
-                }
-            },
-            host_config_dirs: self.host_config_dirs.clone(),
-            by_ferraid_dir: self.by_ferraid_dir.clone(),
-        }
-    }
 }
 
 const RECENT_EVENTS_COUNT: usize = 10;
 
-fn live_mounts_for_bdev(bdev_path: &str) -> Vec<VdevMount> {
-    if bdev_path.is_empty() {
-        return Vec::new();
+/// Single-pass `/proc/self/mountinfo` lookup across all `bdev_paths` (`P2-K3`).
+/// Parses `mountinfo_path` at most once regardless of vdev count.
+fn collect_vdev_mounts(bdev_paths: &[&str], mountinfo_path: &Path) -> Vec<Vec<VdevMount>> {
+    let rdevs: Vec<Option<(u32, u32)>> = bdev_paths
+        .iter()
+        .map(|p| {
+            (!p.is_empty())
+                .then(|| mountinfo::stat_rdev(Path::new(p)).ok())
+                .flatten()
+        })
+        .collect();
+    let target_devs: BTreeSet<(u32, u32)> = rdevs.iter().copied().flatten().collect();
+    if target_devs.is_empty() {
+        return vec![Vec::new(); bdev_paths.len()];
     }
-    mountinfo::mounts_for_bdev(Path::new(bdev_path))
-        .unwrap_or_default()
+    let matches = mountinfo::find_mounts_for_devs(mountinfo_path, &target_devs).unwrap_or_default();
+    let mut by_dev: BTreeMap<(u32, u32), Vec<VdevMount>> = BTreeMap::new();
+    for m in matches {
+        by_dev.entry(m.dev).or_default().push(VdevMount {
+            mountpoint: m.entry.mountpoint,
+            fstype: m.entry.fstype,
+            read_only: m.entry.read_only,
+            source: m.entry.source,
+        });
+    }
+    rdevs
         .into_iter()
-        .map(|m| VdevMount {
-            mountpoint: m.mountpoint,
-            fstype: m.fstype,
-            read_only: m.read_only,
-            source: m.source,
+        .map(|rdev| {
+            rdev.and_then(|d| by_dev.get(&d).cloned())
+                .unwrap_or_default()
         })
         .collect()
 }
 
 /// Assemble a full [`StatusInfo`] directly from [`PeekHandle`],
-/// lock-free [`AtomicDiskTelemetry`] / [`AtomicIoClassHist`], and on-demand
-/// `/proc/self/mountinfo` lookups.
+/// lock-free [`AtomicDiskTelemetry`] / [`AtomicIoClassHist`], and a single-pass
+/// `/proc/self/mountinfo` lookup.
 pub fn build_status_info(peek: &PeekHandle) -> StatusInfo {
     let now = Instant::now();
     let snap = peek.snapshot();
@@ -670,10 +779,15 @@ pub fn build_status_info(peek: &PeekHandle) -> StatusInfo {
         .map(|telem| telem.snapshot(now))
         .collect();
 
+    let bdev_paths: Vec<&str> = snap.vdevs.iter().map(|v| v.bdev_path.as_str()).collect();
+    let mounts_per_vdev =
+        collect_vdev_mounts(&bdev_paths, Path::new(mountinfo::PROC_MOUNTINFO_PATH));
+
     let vdevs: Vec<VdevStatus> = snap
         .vdevs
         .iter()
-        .map(|v| {
+        .zip(mounts_per_vdev)
+        .map(|(v, mounts)| {
             let hists = v.guest_telemetry.snapshot();
             VdevStatus {
                 dref: v.dref,
@@ -682,7 +796,7 @@ pub fn build_status_info(peek: &PeekHandle) -> StatusInfo {
                 bdev_path: v.bdev_path.clone(),
                 symlink_path: v.symlink_path.clone(),
                 size_bytes: v.size_bytes,
-                mounts: live_mounts_for_bdev(&v.bdev_path),
+                mounts,
                 guest_lat: hists.combined(),
                 guest_read_lat: hists.read,
                 guest_write_lat: hists.write,
@@ -758,11 +872,15 @@ impl IpcHandler for PoolIpcHandler {
             RpcRequest::Stop { force, .. } => {
                 if !force && !self.stopping.load(Ordering::Acquire) {
                     let snap = self.peek.snapshot();
+                    let bdev_paths: Vec<&str> =
+                        snap.vdevs.iter().map(|v| v.bdev_path.as_str()).collect();
+                    let mounts_per_vdev =
+                        collect_vdev_mounts(&bdev_paths, Path::new(mountinfo::PROC_MOUNTINFO_PATH));
                     let mounted: Vec<(String, Vec<VdevMount>)> = snap
                         .vdevs
                         .iter()
-                        .filter_map(|v| {
-                            let mounts = live_mounts_for_bdev(&v.bdev_path);
+                        .zip(mounts_per_vdev)
+                        .filter_map(|(v, mounts)| {
                             (!mounts.is_empty()).then(|| (v.label.clone(), mounts))
                         })
                         .collect();
@@ -838,7 +956,7 @@ struct RuntimeLifecycleGuard {
     server: Option<ipc::IpcServer>,
     meta_path: Option<PathBuf>,
     pool_lock: Option<PoolLockGuard>,
-    wake_fd: Option<WakeFdGuard>,
+    signal_guard: Option<SignalHandlerGuard>,
 }
 
 impl RuntimeLifecycleGuard {
@@ -849,11 +967,11 @@ impl RuntimeLifecycleGuard {
             server: None,
             meta_path: None,
             pool_lock: None,
-            wake_fd: None,
+            signal_guard: None,
         }
     }
 
-    fn disarm_and_finish(mut self) -> Result<()> {
+    fn teardown(&mut self) -> Result<()> {
         self.stopping.store(true, Ordering::Release);
         if let Some(w) = self.watchdog.take() {
             w.stop();
@@ -866,25 +984,18 @@ impl RuntimeLifecycleGuard {
             let _ = remove_runtime_meta(&meta_path);
         }
         drop(self.pool_lock.take());
-        drop(self.wake_fd.take());
+        drop(self.signal_guard.take());
         srv_res
+    }
+
+    fn disarm_and_finish(mut self) -> Result<()> {
+        self.teardown()
     }
 }
 
 impl Drop for RuntimeLifecycleGuard {
     fn drop(&mut self) {
-        self.stopping.store(true, Ordering::Release);
-        if let Some(w) = self.watchdog.take() {
-            w.stop();
-        }
-        if let Some(srv) = self.server.take() {
-            let _ = srv.shutdown();
-        }
-        if let Some(meta_path) = self.meta_path.take() {
-            let _ = remove_runtime_meta(&meta_path);
-        }
-        drop(self.pool_lock.take());
-        drop(self.wake_fd.take());
+        let _ = self.teardown();
     }
 }
 
@@ -1034,57 +1145,56 @@ fn abort_boot(boot: coordinator::CoordinatorBoot) {
     }
 }
 
-/// Merge one-shot `start_opts.json` boot hints (written by non-foreground
-/// `ferraid up`) into `cfg`, removing the hint file atomically.
-fn apply_boot_start_hints(run_dir: &Path, guid: Guid, cfg: &mut PoolServiceConfig) -> Result<bool> {
-    let hint_path = start_opts_json_path(run_dir, guid);
-    let Some(hint) = consume_boot_start_hints(&hint_path)? else {
-        return Ok(false);
-    };
-    log::info!(
-        "applied one-shot boot hints from {} (allow_degraded={}, read_only={})",
-        hint_path.display(),
-        hint.allow_degraded,
-        hint.read_only,
-    );
-    cfg.allow_degraded |= hint.allow_degraded;
-    cfg.read_only |= hint.read_only;
-    if cfg.devices.is_empty() && !hint.devices.is_empty() {
-        cfg.devices = hint.devices;
-    }
-    if cfg.scan_dir.is_none() {
-        cfg.scan_dir = hint.scan_dir;
-    }
-    if cfg.intent_log_dir.is_none() {
-        cfg.intent_log_dir = hint.intent_log_dir;
-    }
-    if let Some(policy) = hint.intent_error_policy
-        && cfg.external_intent_policy == ExternalIntentErrorPolicy::DegradeIntent
-    {
-        cfg.external_intent_policy = policy;
-    }
-    for dir in hint.host_config_dirs {
-        if !cfg.host_config_dirs.contains(&dir) {
-            cfg.host_config_dirs.push(dir);
+fn acquire_pool_lock_conflict(run_dir: &Path, guid: Guid) -> Result<PoolLockGuard> {
+    let lock_path = pool_lock_path(run_dir, guid);
+    PoolLockGuard::acquire(&lock_path).map_err(|e| {
+        if let Some(locked) = e.downcast_ref::<PoolLockedError>() {
+            anyhow::Error::new(CliExitError::conflict(
+                locked.to_string(),
+                Some(ConflictReason::PoolLocked {
+                    holder_pid: locked.holder_pid,
+                }),
+            ))
+        } else {
+            e
         }
-    }
-    if cfg.by_ferraid_dir.is_none() {
-        cfg.by_ferraid_dir = hint.by_ferraid_dir;
-    }
-    Ok(true)
+    })
 }
 
-/// Write `start_opts.json` whenever any forwarded start option is non-default,
-/// or remove any stale `start_opts.json` otherwise, before invoking
-/// `systemctl start ferraid@<guid>.service`.
-fn sync_boot_start_hints(run_dir: &Path, guid: Guid, hints: &BootStartHints) -> Result<PathBuf> {
-    let path = start_opts_json_path(run_dir, guid);
-    if !hints.is_default() {
-        write_boot_start_hints(&path, hints)?;
-    } else {
-        remove_boot_start_hints(&path)?;
-    }
-    Ok(path)
+fn stop_during_boot<F>(
+    boot: coordinator::CoordinatorBoot,
+    stopping: &AtomicBool,
+    lifecycle: RuntimeLifecycleGuard,
+    on_progress: &mut F,
+) -> Result<()>
+where
+    F: FnMut(RecoveryProgressTick),
+{
+    on_progress(RecoveryProgressTick::Finished);
+    println!("stopping during recovery...");
+    let _ = sd_notify("STOPPING=1");
+    stopping.store(true, Ordering::Release);
+    let peek = boot.peek.clone();
+    peek.emit_event(
+        Severity::Info,
+        EventKind::StopPhase {
+            phase: StopPhaseKind::SyncingMetadata,
+            detail: "stopping coordinator during recovery".into(),
+        },
+    );
+    abort_boot(boot);
+    peek.emit_event(
+        Severity::Info,
+        EventKind::StopPhase {
+            phase: StopPhaseKind::Complete,
+            detail: "stopped cleanly during recovery".into(),
+        },
+    );
+    // Give WaitEvents pollers a brief window to receive Complete before unlinking sockets.
+    std::thread::sleep(Duration::from_millis(100));
+    lifecycle.disarm_and_finish()?;
+    println!("stopped cleanly (recovery resumes on the next start)");
+    Ok(())
 }
 
 /// Recovery progress event emitted by [`PoolService::run_with_progress`].
@@ -1099,7 +1209,7 @@ pub enum RecoveryProgressTick {
     Finished,
 }
 
-/// Shared runtime runner powering both `ferraid serve <pool>` and
+/// Shared runtime runner powering both `ferraid serve <pool_guid>` and
 /// `ferraid up <pool> --foreground`.
 pub struct PoolService;
 
@@ -1108,8 +1218,25 @@ impl PoolService {
         Self::run_with_progress(cfg, Duration::from_secs(2), |_| {})
     }
 
-    pub fn run_with_progress<F>(
+    /// Systemd template worker entrypoint (`ferraid serve <pool_guid>`):
+    /// acquires [`PoolLockGuard`] strictly as Step 1 before any host-config or
+    /// member-disk I/O (`P2-K6`).
+    pub fn serve_with_progress<F>(
+        pool_guid: PoolGuid,
         mut cfg: PoolServiceConfig,
+        poll_interval: Duration,
+        on_progress: F,
+    ) -> Result<()>
+    where
+        F: FnMut(RecoveryProgressTick),
+    {
+        cfg.pool = pool_guid.to_hex();
+        cfg.required_guid = Some(pool_guid);
+        Self::run_with_progress(cfg, poll_interval, on_progress)
+    }
+
+    pub fn run_with_progress<F>(
+        cfg: PoolServiceConfig,
         poll_interval: Duration,
         mut on_progress: F,
     ) -> Result<()>
@@ -1118,7 +1245,19 @@ impl PoolService {
     {
         let run_dir = resolve_run_dir(cfg.run_dir.as_deref());
         let host_dirs = resolve_host_config_dirs(&cfg.host_config_dirs);
-        let query = cfg.pool.trim().to_string();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let mut lifecycle = RuntimeLifecycleGuard::new(Arc::clone(&stopping));
+
+        // 0. For `ferraid serve <pool_guid>`, acquire `PoolLockGuard` as Step 1
+        //    BEFORE touching any host config directory or member disk (`P2-K6`).
+        let required_guid = cfg.required_guid.map(|g| g.as_guid());
+        if let Some(guid) = required_guid {
+            lifecycle.pool_lock = Some(acquire_pool_lock_conflict(&run_dir, guid)?);
+        }
+
+        let query = required_guid
+            .map(|g| g.to_hex())
+            .unwrap_or_else(|| cfg.pool.trim().to_string());
         ensure!(
             !query.is_empty(),
             "pool name or GUID prefix must not be empty"
@@ -1128,14 +1267,17 @@ impl PoolService {
         //    GUID prefix) from equal host configs or explicit/scanned devices.
         let matched_host = lookup_host_pool(&query, &host_dirs)?;
 
-        let (mut devices, mut scan_dir, probed_meta) = if !cfg.devices.is_empty() {
+        let (devices, scan_dir, probed_meta, discovered_guid) = if !cfg.devices.is_empty() {
             let probed = probe_device_configs(&cfg.devices);
-            (cfg.devices.clone(), None, probed)
+            let guid = probed.as_ref().map(|(g, _)| *g);
+            (cfg.devices.clone(), None, probed, guid)
         } else if let Some(ref env) = matched_host {
+            let guid = env.meta.array_guid.as_guid();
             (
                 Vec::new(),
                 cfg.scan_dir.clone(),
-                Some((env.meta.array_guid.as_guid(), env.meta.clone())),
+                Some((guid, env.meta.clone())),
+                Some(guid),
             )
         } else {
             // Single read-only scan across host configs and explicit `--scan-dir`
@@ -1144,21 +1286,15 @@ impl PoolService {
                 discover_all_pools(&run_dir, &host_dirs, cfg.scan_dir.as_deref(), true)?;
             let found = match_pool_in_list(&all_on_disk, Some(&query), false)?;
             if found.locality == PoolLocality::Foreign {
-                let g = found.pool_guid;
-                return Err(CliExitError::conflict(
-                    format!(
-                        "pool '{}' ({}) is a foreign pool (not imported on this host); \
-                         run `ferraid pool import {}` first",
-                        found.pool_name,
-                        &g.to_hex()[..12],
-                        found.pool_name
-                    ),
-                    Some(ConflictReason::ForeignPoolNotImported { pool_guid: g }),
-                )
-                .into());
+                return Err(foreign_pool_error(&found.pool_name, found.pool_guid));
             }
             let probed = found.meta.clone().map(|m| (found.pool_guid, m));
-            (Vec::new(), cfg.scan_dir.clone(), probed)
+            (
+                Vec::new(),
+                cfg.scan_dir.clone(),
+                probed,
+                Some(found.pool_guid),
+            )
         };
 
         // 2. Pre-flight safety gates BEFORE opening/modifying any disk:
@@ -1168,10 +1304,6 @@ impl PoolService {
             .as_ref()
             .map(|e| &e.meta)
             .or_else(|| probed_meta.as_ref().map(|(_, m)| m));
-
-        let known_guid: Option<Guid> = pre_meta
-            .map(|m| m.array_guid.as_guid())
-            .or_else(|| Guid::parse(&query).ok());
 
         if let Some(meta) = pre_meta {
             if !matches_pool_selector(&query, &meta.array_name, &meta.array_guid.as_guid()) {
@@ -1185,67 +1317,31 @@ impl PoolService {
             if classify_pool_locality(meta.array_guid.as_guid(), &host_dirs)
                 == PoolLocality::Foreign
             {
-                let g = meta.array_guid.as_guid();
-                return Err(CliExitError::conflict(
-                    format!(
-                        "pool '{}' ({}) is a foreign pool (not imported on this host); \
-                         run `ferraid pool import {}` first",
-                        meta.array_name,
-                        &g.to_hex()[..12],
-                        meta.array_name
-                    ),
-                    Some(ConflictReason::ForeignPoolNotImported { pool_guid: g }),
-                )
-                .into());
+                return Err(foreign_pool_error(
+                    &meta.array_name,
+                    meta.array_guid.as_guid(),
+                ));
             }
         }
 
-        let stopping = Arc::new(AtomicBool::new(false));
-        let mut lifecycle = RuntimeLifecycleGuard::new(Arc::clone(&stopping));
-
-        // 3. Acquire `pool.lock` BEFORE opening/modifying disks (`EWOULDBLOCK`
-        //    -> exit 3). Backing member devices hold their own long-lived
-        //    exclusive `flock`s directly on the fds opened inside
-        //    `coordinator::spawn_with_options`.
-        if let Some(guid) = known_guid {
-            let lock_path = pool_lock_path(&run_dir, guid);
-            let pool_lock = PoolLockGuard::acquire(&lock_path).map_err(|e| {
-                if let Some(locked) = e.downcast_ref::<PoolLockedError>() {
-                    anyhow::Error::new(CliExitError::conflict(
-                        locked.to_string(),
-                        Some(ConflictReason::PoolLocked {
-                            holder_pid: locked.holder_pid,
-                        }),
-                    ))
-                } else {
-                    e
-                }
+        // 3. Acquire `PoolLockGuard` ALWAYS BEFORE opening/modifying any disk
+        //    (strict global lock order: `PoolLockGuard` -> `ExclusiveBacking` ->
+        //    host files; `EWOULDBLOCK` -> exit 3).
+        let locked_guid = required_guid
+            .or_else(|| pre_meta.map(|m| m.array_guid.as_guid()))
+            .or(discovered_guid)
+            .or_else(|| Guid::parse(&query).ok())
+            .ok_or_else(|| {
+                PoolSelectError::NotFound(format!(
+                    "pool '{query}' not found in host config directories or provided devices"
+                ))
             })?;
-            lifecycle.pool_lock = Some(pool_lock);
+        if lifecycle.pool_lock.is_none() {
+            lifecycle.pool_lock = Some(acquire_pool_lock_conflict(&run_dir, locked_guid)?);
         }
 
-        // Consume one-shot `start_opts.json` hints ONLY after owning `pool.lock`
-        // (and BEFORE assembling!).
-        if let Some(guid) = known_guid {
-            apply_boot_start_hints(&run_dir, guid, &mut cfg)?;
-            if devices.is_empty() && !cfg.devices.is_empty() {
-                devices = cfg.devices.clone();
-                scan_dir = None;
-            } else if scan_dir.is_none()
-                && let Some(ref d) = cfg.scan_dir
-            {
-                scan_dir = Some(d.clone());
-            }
-        }
-
-        let host_dirs = resolve_host_config_dirs(&cfg.host_config_dirs);
         let effective_by_ferraid = default_by_ferraid_dir(cfg.by_ferraid_dir.as_deref());
-        let mut start_opts = StartOptions::for_pool(
-            matched_host
-                .as_ref()
-                .map(|e| e.meta.array_guid.to_hex())
-                .unwrap_or_else(|| query.clone()),
-        );
+        let mut start_opts = StartOptions::for_pool(locked_guid.to_hex());
         start_opts.allow_degraded = cfg.allow_degraded;
         start_opts.read_only = cfg.read_only;
         start_opts.allow_foreign = false;
@@ -1269,16 +1365,14 @@ impl PoolService {
         })?;
         // Post-open verification under `pool.lock` + `UringDev` exclusive `flock`s:
         // reject any GUID drift or foreign-pool substitution.
-        if let Some(expected_guid) = known_guid
-            && boot.meta.array_guid.as_guid() != expected_guid
-        {
+        if boot.meta.array_guid.as_guid() != locked_guid {
             let got = boot.meta.array_guid.as_guid();
             abort_boot(boot);
             bail!(
                 "assembled pool GUID {} does not match pre-locked pool GUID {}; \
                  aborting after device change",
                 &got.to_hex()[..12],
-                &expected_guid.to_hex()[..12]
+                &locked_guid.to_hex()[..12]
             );
         }
         if classify_pool_locality(boot.meta.array_guid.as_guid(), &host_dirs)
@@ -1287,17 +1381,7 @@ impl PoolService {
             let g = boot.meta.array_guid.as_guid();
             let name = boot.meta.array_name.to_string();
             abort_boot(boot);
-            return Err(CliExitError::conflict(
-                format!(
-                    "pool '{}' ({}) is a foreign pool (not imported on this host); \
-                     run `ferraid pool import {}` first",
-                    name,
-                    &g.to_hex()[..12],
-                    name
-                ),
-                Some(ConflictReason::ForeignPoolNotImported { pool_guid: g }),
-            )
-            .into());
+            return Err(foreign_pool_error(&name, g));
         }
         if !matches_pool_selector(
             &query,
@@ -1316,28 +1400,6 @@ impl PoolService {
         let array_name = boot.meta.array_name.to_string();
         let array_guid = boot.meta.array_guid.as_guid();
         let boot_id = boot.boot_id;
-
-        if known_guid.is_none() {
-            let lock_path = pool_lock_path(&run_dir, array_guid);
-            match PoolLockGuard::acquire(&lock_path) {
-                Ok(guard) => {
-                    lifecycle.pool_lock = Some(guard);
-                }
-                Err(e) => {
-                    abort_boot(boot);
-                    if let Some(locked) = e.downcast_ref::<PoolLockedError>() {
-                        return Err(CliExitError::conflict(
-                            locked.to_string(),
-                            Some(ConflictReason::PoolLocked {
-                                holder_pid: locked.holder_pid,
-                            }),
-                        )
-                        .into());
-                    }
-                    return Err(e);
-                }
-            }
-        }
 
         // 5. Write atomic `meta.json` and bind `admin.sock` + `mon.sock`
         //    immediately so `status`/`Ping`/`Events`/`Stop` work during
@@ -1364,16 +1426,15 @@ impl PoolService {
         }
         lifecycle.meta_path = Some(meta_path);
 
-        reset_signal_counter();
-        let wake_fd = match WakeFdGuard::new() {
-            Ok(w) => w,
+        let signal_guard = match SignalHandlerGuard::install() {
+            Ok(g) => g,
             Err(e) => {
                 abort_boot(boot);
                 return Err(e);
             }
         };
-        lifecycle.wake_fd = Some(wake_fd);
-        install_signal_handlers();
+        let wake_fd = signal_guard.wake_fd();
+        lifecycle.signal_guard = Some(signal_guard);
 
         let stop_requested = Arc::new(AtomicBool::new(false));
         let server = match ipc::serve(
@@ -1401,77 +1462,64 @@ impl PoolService {
 
         println!("control socket: {}", admin_sock.display());
         println!("monitor socket: {}", mon_sock.display());
-        if let Ok(snap) = boot.handle.status()
-            && let Some(op) = snap.op(OpKind::Recovery)
         {
-            let p = op.progress();
-            let extent = if p.total > 0 {
-                format!("{}/{} regions to sync", p.cursor, p.total)
-            } else {
-                "sizing the dirty-region work list".to_string()
-            };
-            let _ = sd_notify_status(&format!(
-                "recovering dirty regions ({}/{})",
-                p.cursor, p.total
-            ));
-            println!(
-                "recovery started: {extent} — reporting progress \
-                 (Ctrl-C stops cleanly; recovery resumes on the next start)"
-            );
+            let snap = boot.peek.snapshot();
+            if let Some(op) = snap.status.op(OpKind::Recovery) {
+                let p = op.progress();
+                let extent = if p.total > 0 {
+                    format!("{}/{} regions to sync", p.cursor, p.total)
+                } else {
+                    "sizing the dirty-region work list".to_string()
+                };
+                let _ = sd_notify_status(&format!(
+                    "recovering dirty regions ({}/{})",
+                    p.cursor, p.total
+                ));
+                println!(
+                    "recovery started: {extent} — reporting progress \
+                     (Ctrl-C stops cleanly; recovery resumes on the next start)"
+                );
+            }
         }
 
-        // 7. Drive crash/initial parity recovery to completion BEFORE touching ublk!
+        // 7. Drive crash/initial parity recovery to completion BEFORE touching ublk,
+        //    waking immediately on `SIGINT`/`SIGTERM` or IPC `Stop` (`P2-K4`).
         let outcome = loop {
-            match boot.waiter.wait_timeout(poll_interval) {
-                Some(Ok(outcome)) => break outcome,
-                Some(Err(e)) => {
+            if signalled() || stop_requested.load(Ordering::Acquire) {
+                return stop_during_boot(boot, &stopping, lifecycle, &mut on_progress);
+            }
+            match boot.waiter.wait_timeout_or_wake(poll_interval, wake_fd) {
+                BootWaitEvent::Ready(Ok(outcome)) => break outcome,
+                BootWaitEvent::Ready(Err(e)) => {
                     abort_boot(boot);
                     return Err(e);
                 }
-                None => {
-                    if signalled() || stop_requested.load(Ordering::Acquire) {
-                        on_progress(RecoveryProgressTick::Finished);
-                        println!("stopping during recovery...");
-                        let _ = sd_notify("STOPPING=1");
-                        stopping.store(true, Ordering::Release);
-                        let peek = boot.peek.clone();
-                        peek.emit_event(
-                            Severity::Info,
-                            EventKind::StopPhase {
-                                phase: StopPhaseKind::SyncingMetadata,
-                                detail: "stopping coordinator during recovery".into(),
-                            },
-                        );
-                        abort_boot(boot);
-                        peek.emit_event(
-                            Severity::Info,
-                            EventKind::StopPhase {
-                                phase: StopPhaseKind::Complete,
-                                detail: "stopped cleanly during recovery".into(),
-                            },
-                        );
-                        // Give WaitEvents pollers a brief window to receive Complete before unlinking sockets.
-                        std::thread::sleep(Duration::from_millis(100));
-                        lifecycle.disarm_and_finish()?;
-                        println!("stopped cleanly (recovery resumes on the next start)");
-                        return Ok(());
-                    }
-                    if let Ok(snap) = boot.handle.status()
-                        && let Some(op) = snap.op(OpKind::Recovery)
-                    {
+                BootWaitEvent::Woken => {
+                    drain_signal_wake_fd(wake_fd);
+                    continue;
+                }
+                BootWaitEvent::Timeout => {
+                    let snap = boot.peek.snapshot();
+                    if let Some(op) = snap.status.op(OpKind::Recovery) {
                         let p = op.progress();
                         let _ = sd_notify_status(&format!(
                             "recovering dirty regions ({}/{})",
                             p.cursor, p.total
                         ));
                         on_progress(RecoveryProgressTick::Progress {
-                            region_size: snap.region_size,
+                            region_size: snap.status.region_size,
                             progress: p,
                         });
                     }
                 }
             }
         };
+
+        // Re-check stop/signal BEFORE attaching ublk vdevs or signalling `READY=1`
+        // so a stop racing with recovery completion never leaks newly attached vdevs (`P2-K4`).
+        if signalled() || stop_requested.load(Ordering::Acquire) {
+            return stop_during_boot(boot, &stopping, lifecycle, &mut on_progress);
+        }
 
         on_progress(RecoveryProgressTick::Finished);
 
@@ -1518,8 +1566,9 @@ impl PoolService {
                 );
             }
         }
-        if let Ok(snap) = handle.status() {
-            for m in &snap.members {
+        {
+            let snap = handle.coord().peek().snapshot();
+            for m in &snap.status.members {
                 if m.role == ferraid_core::meta::MemberRole::Parity {
                     let at = if m.dev_path.is_empty() {
                         String::new()
@@ -1529,16 +1578,13 @@ impl PoolService {
                     println!("  {} -> (parity, daemon-internal){at}", m.label());
                 }
             }
-            for w in &snap.warnings {
+            for w in &snap.status.warnings {
                 println!("WARNING: {w}");
             }
         }
 
         // 10. Serve until graceful `Stop` or SIGINT/SIGTERM via async-signal-safe eventfd poll.
-        wait_for_stop_signal(
-            &stop_requested,
-            lifecycle.wake_fd.as_ref().expect("wake_fd initialized"),
-        );
+        wait_for_stop_signal(&stop_requested, wake_fd);
 
         println!("stopping... (draining in-flight IO; press Ctrl-C again to force-quit)");
         let _ = sd_notify("STOPPING=1");
@@ -1592,9 +1638,9 @@ pub struct UpOutcome {
     pub unit: String,
 }
 
-/// Validate a local pool, persist one-shot `start_opts.json` boot hints, and
-/// start `ferraid@<pool_guid>.service` via `systemctl start`, returning a
-/// structured [`UpOutcome`] without writing directly to stdout.
+/// Validate a local pool and start `ferraid@<pool_guid>.service` via
+/// `systemctl start`, returning a structured [`UpOutcome`] without writing
+/// directly to stdout.
 pub fn cmd_up_with_outcome<F>(cfg: PoolServiceConfig, on_starting: F) -> Result<UpOutcome>
 where
     F: FnOnce(&str, &str),
@@ -1610,18 +1656,7 @@ where
     )?;
     let target = match_pool_in_list(&all, Some(&cfg.pool), false)?;
     if target.locality == PoolLocality::Foreign {
-        let g = target.pool_guid;
-        return Err(CliExitError::conflict(
-            format!(
-                "pool '{}' ({}) is a foreign pool (not imported on this host); \
-                 run `ferraid pool import {}` first",
-                target.pool_name,
-                &g.to_hex()[..12],
-                target.pool_name
-            ),
-            Some(ConflictReason::ForeignPoolNotImported { pool_guid: g }),
-        )
-        .into());
+        return Err(foreign_pool_error(&target.pool_name, target.pool_guid));
     }
     if target.is_live {
         return Err(CliExitError::conflict(
@@ -1637,21 +1672,30 @@ where
         .into());
     }
 
-    let hints = cfg.boot_start_hints();
-    let hints_path = sync_boot_start_hints(&run_dir, target.pool_guid, &hints)?;
+    if cfg.allow_degraded
+        || cfg.read_only
+        || !cfg.devices.is_empty()
+        || cfg.intent_log_dir.is_some()
+        || cfg.by_ferraid_dir.is_some()
+        || cfg.external_intent_policy != ExternalIntentErrorPolicy::DegradeIntent
+    {
+        bail!(
+            "runtime override flags (--allow-degraded/--read-only/--device/--intent-log-dir/\
+             --by-ferraid-dir/--intent-error-policy) cannot be forwarded to systemd; pass \
+             --foreground or configure a ferraid@{}.service drop-in",
+            target.pool_guid.to_hex()
+        );
+    }
+
     let unit = format!("ferraid@{}.service", target.pool_guid.to_hex());
     on_starting(&unit, &target.pool_name);
-    let status = match Command::new("systemctl").args(["start", &unit]).status() {
-        Ok(s) => s,
-        Err(e) => {
-            let _ = remove_boot_start_hints(&hints_path);
-            return Err(e).with_context(|| {
-                format!("invoke `systemctl start {unit}` (use --foreground without systemd)")
-            });
-        }
-    };
+    let status = Command::new("systemctl")
+        .args(["start", &unit])
+        .status()
+        .with_context(|| {
+            format!("invoke `systemctl start {unit}` (use --foreground without systemd)")
+        })?;
     if !status.success() {
-        let _ = remove_boot_start_hints(&hints_path);
         bail!("`systemctl start {unit}` failed with {status}");
     }
     Ok(UpOutcome {
@@ -1659,20 +1703,6 @@ where
         array_guid: target.pool_guid,
         unit,
     })
-}
-
-/// `ferraid up <pool>`: in `--foreground` mode invokes `PoolService::run`
-/// directly; otherwise validates the local pool and starts
-/// `ferraid@<pool_guid>.service` via `systemctl start`.
-pub fn cmd_up(cfg: PoolServiceConfig, foreground: bool) -> Result<()> {
-    if foreground {
-        return PoolService::run(cfg);
-    }
-    let outcome = cmd_up_with_outcome(cfg, |unit, pool| {
-        println!("starting systemd unit {unit} for pool '{pool}'...");
-    })?;
-    println!("pool '{}' is online ({})", outcome.pool, outcome.unit);
-    Ok(())
 }
 
 /// Structured mounted-vdev refusal payload returned by [`down_pool`] when
@@ -1704,6 +1734,31 @@ pub enum DownOutcome {
     RpcError { code: RpcErrorCode, message: String },
 }
 
+/// Clean up orphaned runtime state (`ublk.json`, `meta.json`, stale sockets,
+/// and `/dev/disk/by-ferraid` symlinks) strictly under a held [`PoolLockGuard`]
+/// (`P0-6`). Returns `Ok(Some(deleted))` if `ublk.json` existed under the lock.
+fn cleanup_orphan_runtime(
+    run_dir: &Path,
+    pool_guid: Guid,
+    pool_name: &str,
+    by_ferraid_dir: Option<&Path>,
+    lock: &PoolLockGuard,
+) -> Result<Option<usize>> {
+    let ublk_path = ublk_json_path(run_dir, pool_guid);
+    let Some(table) = read_ublk_table(&ublk_path)? else {
+        return Ok(None);
+    };
+    let deleted = array_target::force_delete_quiesced_vdevs(&table, lock);
+    let _ = remove_ublk_table(&ublk_path);
+    let _ = remove_runtime_meta(&meta_json_path(run_dir, pool_guid));
+    let _ = std::fs::remove_file(admin_sock_path(run_dir, pool_guid));
+    let _ = std::fs::remove_file(mon_sock_path(run_dir, pool_guid));
+    if let Some(base) = default_by_ferraid_dir(by_ferraid_dir) {
+        let _ = remove_pool_symlinks(&base, pool_name);
+    }
+    Ok(Some(deleted))
+}
+
 /// Mount-aware phased stop of a running pool, plus `--force` cleanup of
 /// orphaned quiesced `ublk.json` devices after a crash loop when no worker is
 /// running.
@@ -1725,22 +1780,34 @@ where
     let target = match_pool_in_list(&pools, Some(pool), false)?.clone();
 
     if !target.is_live {
-        // Crash-loop cleanup path: tear down orphaned quiesced ublk devices
-        // recorded in `ublk.json` when `--force` is given.
-        let ublk_path = ublk_json_path(&run_dir, target.pool_guid);
-        if force && let Ok(Some(table)) = read_ublk_table(&ublk_path) {
-            let deleted = array_target::force_delete_quiesced_vdevs(&table);
-            let _ = remove_ublk_table(&ublk_path);
-            let _ = remove_runtime_meta(&meta_json_path(&run_dir, target.pool_guid));
-            let _ = std::fs::remove_file(admin_sock_path(&run_dir, target.pool_guid));
-            let _ = std::fs::remove_file(mon_sock_path(&run_dir, target.pool_guid));
-            if let Some(base) = default_by_ferraid_dir(by_ferraid_dir) {
-                let _ = remove_pool_symlinks(&base, &target.pool_name);
+        // Crash-loop cleanup path: acquire `PoolLockGuard` FIRST so a worker
+        // starting up (holding `pool.lock` before binding `admin.sock`) is
+        // never clobbered, then re-read `ublk.json` under the lock (`P0-6`).
+        if force {
+            let lock_path = pool_lock_path(&run_dir, target.pool_guid);
+            let lock = match PoolLockGuard::acquire(&lock_path) {
+                Ok(g) => g,
+                Err(e) => {
+                    if let Some(locked) = e.downcast_ref::<PoolLockedError>() {
+                        return Ok(DownOutcome::Conflict(ConflictReason::PoolLocked {
+                            holder_pid: locked.holder_pid,
+                        }));
+                    }
+                    return Err(e);
+                }
+            };
+            if let Some(deleted) = cleanup_orphan_runtime(
+                &run_dir,
+                target.pool_guid,
+                &target.pool_name,
+                by_ferraid_dir,
+                &lock,
+            )? {
+                return Ok(DownOutcome::ForceCleanedQuiesced {
+                    pool_name: target.pool_name,
+                    deleted_quiesced_vdevs: deleted,
+                });
             }
-            return Ok(DownOutcome::ForceCleanedQuiesced {
-                pool_name: target.pool_name,
-                deleted_quiesced_vdevs: deleted,
-            });
         }
         bail!(
             "pool '{}' is not running (socket {} not live)",
@@ -1885,6 +1952,7 @@ mod tests {
             mon_sock: PathBuf::from(format!("/run/ferraid/pools/{}/mon.sock", g.to_hex())),
             meta: None,
             config_seqno: 1,
+            config_epoch: 0,
             locality: PoolLocality::Local,
             member_paths: BTreeMap::new(),
             config_replica_count: 0,
@@ -2154,56 +2222,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(wiped.wiped_devices.len(), 1);
-    }
-
-    #[test]
-    fn boot_start_hints_sync_and_merge_into_pool_service_config() {
-        let dir = tempdir();
-        let run_dir = dir.path().join("run");
-        let guid = Guid([0x55; 16]);
-
-        let mut src = PoolServiceConfig::for_pool(guid.to_hex());
-        src.allow_degraded = true;
-        src.read_only = true;
-        src.devices = vec![PathBuf::from("/dev/sda"), PathBuf::from("/dev/sdb")];
-        src.scan_dir = Some(PathBuf::from("/tmp/devs"));
-        src.intent_log_dir = Some(PathBuf::from("/mnt/nvme/intents"));
-        src.external_intent_policy = ExternalIntentErrorPolicy::FailClosed;
-        src.host_config_dirs = vec![PathBuf::from("/mnt/usb"), PathBuf::from("/mnt/nas")];
-        src.by_ferraid_dir = Some(PathBuf::from("/tmp/by-ferraid"));
-
-        // Writing non-default hints creates start_opts.json; consuming merges
-        // EVERY forwarded start option and unlinks the file.
-        let path = sync_boot_start_hints(&run_dir, guid, &src.boot_start_hints()).unwrap();
-        assert!(path.exists());
-
-        let mut dst = PoolServiceConfig::for_pool(guid.to_hex());
-        assert!(apply_boot_start_hints(&run_dir, guid, &mut dst).unwrap());
-        assert!(dst.allow_degraded);
-        assert!(dst.read_only);
-        assert_eq!(dst.devices, src.devices);
-        assert_eq!(dst.scan_dir, src.scan_dir);
-        assert_eq!(dst.intent_log_dir, src.intent_log_dir);
-        assert_eq!(
-            dst.external_intent_policy,
-            ExternalIntentErrorPolicy::FailClosed
-        );
-        assert_eq!(dst.host_config_dirs, src.host_config_dirs);
-        assert_eq!(dst.by_ferraid_dir, src.by_ferraid_dir);
-        assert!(!path.exists());
-
-        // Second call is a clean no-op.
-        assert!(!apply_boot_start_hints(&run_dir, guid, &mut dst).unwrap());
-
-        // Writing default hints clears any stale start_opts.json cleanly.
-        let non_default = BootStartHints {
-            allow_degraded: true,
-            ..Default::default()
-        };
-        sync_boot_start_hints(&run_dir, guid, &non_default).unwrap();
-        assert!(path.exists());
-        sync_boot_start_hints(&run_dir, guid, &BootStartHints::default()).unwrap();
-        assert!(!path.exists());
     }
 
     #[test]
@@ -2655,5 +2673,356 @@ mod tests {
         assert_eq!(info.recent_events.len(), 10);
         assert_eq!(info.recent_events[0].seq, 6);
         assert_eq!(info.recent_events[9].seq, 15);
+    }
+
+    #[test]
+    fn down_force_refuses_orphan_cleanup_when_pool_lock_held() {
+        let dir = tempdir();
+        let run_dir = dir.path().join("run");
+        let host_dir = dir.path().join("host");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::create_dir_all(&host_dir).unwrap();
+
+        let guid = Guid([0x82; 16]);
+        seed_external_host_pool(&host_dir, "booting", guid);
+
+        // Seed runtime `meta.json` and `ublk.json`, with NO sockets bound (simulating
+        // a worker currently in early boot/recovery while holding `pool.lock`).
+        let pid = std::process::id();
+        write_test_runtime_meta(&run_dir, guid, "booting", pid);
+        let ublk_path = ublk_json_path(&run_dir, guid);
+        write_ublk_table(
+            &ublk_path,
+            &UblkRecoveryTable {
+                schema_version: UBLK_TABLE_SCHEMA_VERSION,
+                pool_guid: guid.to_hex(),
+                recovery_reissue: true,
+                devices: vec![UblkDeviceEntry {
+                    member_guid: Guid([0x83; 16]).to_hex(),
+                    label: "data-0".into(),
+                    dev_id: 99,
+                    size_bytes: 1 << 20,
+                }],
+            },
+        )
+        .unwrap();
+        let meta_path = meta_json_path(&run_dir, guid);
+        assert!(ublk_path.exists());
+        assert!(meta_path.exists());
+
+        // Hold `pool.lock` -> `down_pool(..., force: true)` MUST return Conflict(PoolLocked)
+        // and leave runtime files completely untouched.
+        let lock_path = pool_lock_path(&run_dir, guid);
+        let _lock = PoolLockGuard::acquire(&lock_path).unwrap();
+
+        let outcome = down_pool(
+            "booting",
+            true,
+            5,
+            Some(&run_dir),
+            std::slice::from_ref(&host_dir),
+            None,
+            |_, _| {},
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                DownOutcome::Conflict(ConflictReason::PoolLocked { holder_pid: Some(p) }) if p == pid
+            ),
+            "expected Conflict(PoolLocked), got: {outcome:?}"
+        );
+        assert!(
+            ublk_path.exists(),
+            "ublk.json must remain untouched while pool.lock is held"
+        );
+        assert!(
+            meta_path.exists(),
+            "meta.json must remain untouched while pool.lock is held"
+        );
+    }
+
+    #[test]
+    fn signal_handler_guard_sequential_install_and_wakes_boot_waiter() {
+        use ferraid_datapath::coordinator::test_boot_waiter_pair;
+
+        static SIGNAL_TEST_LOCK: Mutex<()> = Mutex::new(());
+        let _serial = SIGNAL_TEST_LOCK.lock().unwrap();
+
+        // 1. Sequential install/drop cycles share the permanent eventfd (never closed)
+        //    and cleanly restore prior signal dispositions on each drop.
+        let first_fd = {
+            let g1 = SignalHandlerGuard::install().unwrap();
+            let fd = g1.wake_fd();
+            assert!(fd >= 0);
+            drop(g1);
+            fd
+        };
+        {
+            let g2 = SignalHandlerGuard::install().unwrap();
+            assert_eq!(
+                g2.wake_fd(),
+                first_fd,
+                "SIGNAL_WAKE_FD must be process-permanent and reused across guard lifetimes"
+            );
+            drop(g2);
+        }
+
+        // 2. Delivering SIGTERM while blocked in `BootWaiter::wait_timeout_or_wake`
+        //    wakes immediately (< 2s vs 30s timeout) and sets `signalled()`.
+        let guard = SignalHandlerGuard::install().unwrap();
+        let wake_fd = guard.wake_fd();
+        let (_ready_tx, waiter) = test_boot_waiter_pair().unwrap();
+
+        let signal_thread = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(40));
+            // Safety: `SignalHandlerGuard` is installed for `SIGTERM`; count=1
+            // triggers `on_signal` -> `wake_signal_loop()` without `_exit`.
+            unsafe {
+                libc::raise(libc::SIGTERM);
+            }
+        });
+
+        let t0 = Instant::now();
+        let ev = waiter.wait_timeout_or_wake(Duration::from_secs(30), wake_fd);
+        let elapsed = t0.elapsed();
+        signal_thread.join().unwrap();
+
+        assert!(
+            matches!(ev, BootWaitEvent::Woken),
+            "expected BootWaitEvent::Woken on SIGTERM, got non-Woken"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "SIGTERM must wake recovery wait promptly, took {elapsed:?}"
+        );
+        assert!(signalled());
+
+        drop(guard);
+        drain_signal_wake_fd(first_fd);
+        reset_signal_counter();
+    }
+
+    #[test]
+    fn resolve_live_pool_auto_picks_sole_live_with_stopped_peers() {
+        let live = known("tank", 0xaa, true);
+        let stopped_a = known("backup", 0xbb, false);
+        let stopped_b = known("archive", 0xcc, false);
+
+        // 1 live + 2 stopped -> auto-pick succeeds and picks the sole live pool.
+        let mixed = vec![stopped_a.clone(), live.clone(), stopped_b.clone()];
+        let picked = resolve_live_pool_from(&mixed, None, true).unwrap();
+        assert_eq!(picked.pool_guid, live.pool_guid);
+        assert_eq!(picked.pool_name, "tank");
+
+        // 2 live + 1 stopped -> refuses auto-pick as ambiguous over live pools.
+        let live2 = known("fast", 0xdd, true);
+        let two_live = vec![live.clone(), stopped_a.clone(), live2];
+        let err = resolve_live_pool_from(&two_live, None, true).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("tank") && msg.contains("fast") && !msg.contains("backup"),
+            "ambiguity error should list only live pools, got: {msg}"
+        );
+
+        // 0 live + 1 stopped -> clear "not running" error.
+        let only_stopped = vec![stopped_a];
+        let err = resolve_live_pool_from(&only_stopped, None, true).unwrap_err();
+        assert!(format!("{err:#}").contains("not running"), "got: {err:#}");
+
+        // End-to-end with real run_dir + host_dir (1 live + 1 stopped).
+        let run_dir_guard = short_tempdir();
+        let dir = tempdir();
+        let host_dir = dir.path().join("host");
+        std::fs::create_dir_all(&host_dir).unwrap();
+        let g_live = Guid([0x91; 16]);
+        let g_stop = Guid([0x92; 16]);
+        seed_external_host_pool(&host_dir, "livepool", g_live);
+        seed_external_host_pool(&host_dir, "stoppool", g_stop);
+        write_test_runtime_meta(run_dir_guard.path(), g_live, "livepool", std::process::id());
+        let mon_sock = mon_sock_path(run_dir_guard.path(), g_live);
+        let srv = ipc::serve_fn(&mon_sock, |req| match req {
+            RpcRequest::Ping => RpcResponse::Pong,
+            _ => RpcResponse::Ok,
+        })
+        .unwrap();
+
+        let auto = resolve_live_pool(
+            None,
+            true,
+            run_dir_guard.path(),
+            std::slice::from_ref(&host_dir),
+        )
+        .unwrap();
+        assert_eq!(auto.pool_guid, g_live);
+        assert_eq!(auto.pool_name, "livepool");
+        srv.shutdown().unwrap();
+    }
+
+    #[test]
+    fn discover_pools_merges_by_seqno_and_epoch_and_preserves_is_live() {
+        use ferraid_core::config_store::{ConfigMirror, ReplicaId};
+        use ferraid_core::meta::{
+            ARRAY_META_FORMAT_VERSION, DEFAULT_IO_ALIGN, MemberMeta, PoolName,
+        };
+        use ferraid_datapath::disk::host_config::create_or_ensure_config_img;
+
+        let run_dir_guard = short_tempdir();
+        let dir = tempdir();
+        let host_dir_a = dir.path().join("host_a");
+        let host_dir_b = dir.path().join("host_b");
+        std::fs::create_dir_all(&host_dir_a).unwrap();
+        std::fs::create_dir_all(&host_dir_b).unwrap();
+
+        let guid = Guid([0x95; 16]);
+        let make_meta = |name: &str| ArrayMeta {
+            format_version: ARRAY_META_FORMAT_VERSION,
+            config_placement: ConfigPlacement::Host,
+            array_guid: PoolGuid::try_from(guid).unwrap(),
+            array_name: PoolName::new(name).unwrap(),
+            granule_size: 4096,
+            region_size: 65536,
+            io_align: DEFAULT_IO_ALIGN,
+            expected_host_replicas: 0,
+            members: vec![
+                MemberMeta::new_data(
+                    ferraid_core::meta::PayloadPartUuid::try_from(Guid([0x96; 16])).unwrap(),
+                    ferraid_core::parity::DataSlot::new(0).unwrap(),
+                    MemberState::Ok,
+                    1 << 20,
+                    None,
+                ),
+                MemberMeta::new_parity(
+                    ferraid_core::meta::PayloadPartUuid::try_from(Guid([0x97; 16])).unwrap(),
+                    ferraid_core::parity::ParityKind::P,
+                    MemberState::Ok,
+                    1 << 20,
+                    0,
+                    None,
+                    None,
+                ),
+            ],
+            lineage: Vec::new(),
+        };
+
+        // Write seqno 1 (epoch 1) to host_a, and commit seqno 2 (epoch 2) to host_b.
+        let path_a = host_config_paths_for_pool(std::slice::from_ref(&host_dir_a), guid)[0].clone();
+        create_or_ensure_config_img(&path_a).unwrap();
+        let dev_a = FileDev::open_locked(&path_a).unwrap();
+        smol::block_on(ConfigMirror::<FileDev>::format(
+            vec![(dev_a, ReplicaId::Host(0))],
+            make_meta("oldname"),
+        ))
+        .unwrap();
+
+        let path_b = host_config_paths_for_pool(std::slice::from_ref(&host_dir_b), guid)[0].clone();
+        create_or_ensure_config_img(&path_b).unwrap();
+        let dev_b = FileDev::open_locked(&path_b).unwrap();
+        let mut mirror_b = smol::block_on(ConfigMirror::<FileDev>::format(
+            vec![(dev_b, ReplicaId::Host(0))],
+            make_meta("oldname"),
+        ))
+        .unwrap();
+        smol::block_on(mirror_b.update(|m| {
+            m.array_name = PoolName::new("newname").unwrap();
+        }))
+        .unwrap();
+        drop(mirror_b);
+
+        // Also seed a live runtime dir plus a second stale runtime dir with the same GUID.
+        write_test_runtime_meta(run_dir_guard.path(), guid, "newname", std::process::id());
+        let mon_sock = mon_sock_path(run_dir_guard.path(), guid);
+        let srv = ipc::serve_fn(&mon_sock, |req| match req {
+            RpcRequest::Ping => RpcResponse::Pong,
+            _ => RpcResponse::Ok,
+        })
+        .unwrap();
+        let stale_dir = run_dir_guard.path().join("pools").join("zzzz_stale_dup");
+        std::fs::create_dir_all(&stale_dir).unwrap();
+        write_runtime_meta(
+            &stale_dir.join("meta.json"),
+            &RuntimeMeta {
+                pool_guid: guid.to_hex(),
+                pool_name: "stale_dup".into(),
+                pid: 999_999,
+                boot_id: 1,
+                protocol_version: PROTOCOL_VERSION,
+                started_at_unix: 1,
+            },
+        )
+        .unwrap();
+
+        let discovered = discover_local_pools(run_dir_guard.path(), &[host_dir_a, host_dir_b]);
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].pool_guid, guid);
+        assert_eq!(discovered[0].pool_name, "newname");
+        assert_eq!(discovered[0].config_seqno, 2);
+        assert!(discovered[0].config_epoch >= 2);
+        assert!(
+            discovered[0].is_live,
+            "stale duplicate runtime entry must NOT clobber is_live=true"
+        );
+        assert_eq!(discovered[0].mon_sock, mon_sock);
+        srv.shutdown().unwrap();
+    }
+
+    #[test]
+    fn serve_acquires_pool_lock_as_step_one_before_host_or_disk_io() {
+        let dir = tempdir();
+        let run_dir = dir.path().join("run");
+        let missing_host = dir.path().join("nonexistent_host_dir");
+        std::fs::create_dir_all(&run_dir).unwrap();
+
+        let guid = Guid([0x99; 16]);
+        let pool_guid = PoolGuid::try_from(guid).unwrap();
+        let lock_path = pool_lock_path(&run_dir, guid);
+        let _lock = PoolLockGuard::acquire(&lock_path).unwrap();
+
+        // Even with NO host configs and NO devices, `serve_with_progress` MUST fail
+        // immediately on `PoolLockGuard` (exit 3) as Step 1.
+        let mut cfg = PoolServiceConfig::for_pool(guid.to_hex());
+        cfg.run_dir = Some(run_dir);
+        cfg.host_config_dirs = vec![missing_host];
+        let err = PoolService::serve_with_progress(pool_guid, cfg, Duration::from_secs(1), |_| {})
+            .unwrap_err();
+        let c = classify_error(&err);
+        assert_eq!(c.exit_class, ExitClass::Conflict);
+        assert!(matches!(
+            c.error.conflict,
+            Some(ConflictReason::PoolLocked { .. })
+        ));
+    }
+
+    #[test]
+    fn collect_vdev_mounts_single_pass_maps_multiple_devices() {
+        // Empty paths short-circuit cleanly without reading mountinfo.
+        let empty = collect_vdev_mounts(&["", "/nonexistent/dev/node"], Path::new("/nonexistent"));
+        assert_eq!(empty.len(), 2);
+        assert!(empty[0].is_empty());
+        assert!(empty[1].is_empty());
+
+        // Single-pass parse against a synthetic mountinfo fixture using `/dev/null`
+        // (guaranteed real char device on Linux with known major:minor).
+        let (maj, min) = mountinfo::stat_rdev(Path::new("/dev/null")).unwrap();
+        let dir = tempdir();
+        let mi = dir.path().join("mountinfo");
+        std::fs::write(
+            &mi,
+            format!(
+                "101 22 {maj}:{min} / /mnt/vol0 rw,noatime - xfs /dev/ublkb0 rw\n\
+                 102 22 {maj}:{min} /sub /mnt/vol0_bind ro - xfs /dev/ublkb0 ro\n"
+            ),
+        )
+        .unwrap();
+
+        let got = collect_vdev_mounts(&["/dev/null", "", "/dev/null"], &mi);
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0].len(), 2);
+        assert_eq!(got[0][0].mountpoint, "/mnt/vol0");
+        assert!(!got[0][0].read_only);
+        assert_eq!(got[0][1].mountpoint, "/mnt/vol0_bind");
+        assert!(got[0][1].read_only);
+        assert!(got[1].is_empty());
+        assert_eq!(got[2].len(), 2);
     }
 }

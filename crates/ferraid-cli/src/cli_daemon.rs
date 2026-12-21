@@ -4,19 +4,23 @@
 use std::time::Duration;
 
 use anyhow::Result;
+use ferraid_core::meta::PoolGuid;
 
 use ferraid_control::control::pool_service::{
     self, PoolService, PoolServiceConfig, RecoveryProgressTick,
 };
 
-fn run_pool_service_with_tty_progress(cfg: PoolServiceConfig) -> Result<()> {
+fn run_pool_service_with_tty_progress(
+    mut cfg: PoolServiceConfig,
+    required_guid: Option<PoolGuid>,
+) -> Result<()> {
     let poll = if crate::render::stdout_is_tty() {
         Duration::from_secs(1)
     } else {
         Duration::from_secs(2)
     };
     let mut reporter: Option<crate::render::ProgressReporter> = None;
-    PoolService::run_with_progress(cfg, poll, |tick| match tick {
+    let on_progress = |tick: RecoveryProgressTick| match tick {
         RecoveryProgressTick::Progress {
             region_size,
             progress,
@@ -32,19 +36,25 @@ fn run_pool_service_with_tty_progress(cfg: PoolServiceConfig) -> Result<()> {
                 r.finish();
             }
         }
-    })
+    };
+    if let Some(guid) = required_guid {
+        PoolService::serve_with_progress(guid, cfg, poll, on_progress)
+    } else {
+        cfg.required_guid = None;
+        PoolService::run_with_progress(cfg, poll, on_progress)
+    }
 }
 
-/// `ferraid serve <pool>`: systemd template unit (`ferraid@.service`) worker.
-pub fn cmd_serve(cfg: PoolServiceConfig) -> Result<()> {
-    run_pool_service_with_tty_progress(cfg)
+/// `ferraid serve <pool_guid>`: systemd template unit (`ferraid@.service`) worker.
+pub fn cmd_serve(pool_guid: PoolGuid, cfg: PoolServiceConfig) -> Result<()> {
+    run_pool_service_with_tty_progress(cfg, Some(pool_guid))
 }
 
 /// `ferraid up <pool>`: starts `ferraid@<guid>.service` or runs in-process with
 /// `--foreground`.
 pub fn cmd_up(cfg: PoolServiceConfig, foreground: bool, json: bool) -> Result<()> {
     if foreground {
-        return run_pool_service_with_tty_progress(cfg);
+        return run_pool_service_with_tty_progress(cfg, None);
     }
     let outcome = pool_service::cmd_up_with_outcome(cfg, |unit, pool| {
         if !json {

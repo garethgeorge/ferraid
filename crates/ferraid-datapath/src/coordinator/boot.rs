@@ -219,8 +219,58 @@ impl std::error::Error for BootError {
     }
 }
 
+struct BootReadyDropRing {
+    doorbell: Arc<EventfdDoorbell>,
+}
+
+impl Drop for BootReadyDropRing {
+    fn drop(&mut self) {
+        self.doorbell.ring();
+    }
+}
+
+/// Sender half of [`BootWaiter`] pairing an `mpsc::Sender` with an
+/// [`EventfdDoorbell`] so `poll(2)` wakes immediately on send OR on last-sender
+/// drop (e.g. coordinator panic).
+#[derive(Clone)]
+pub(super) struct BootReadySender {
+    tx: mpsc::Sender<Result<RecoveryOutcome, BootError>>,
+    ring_on_drop: Arc<BootReadyDropRing>,
+}
+
+impl BootReadySender {
+    pub(super) fn send(&self, res: Result<RecoveryOutcome, BootError>) {
+        let _ = self.tx.send(res);
+        self.ring_on_drop.doorbell.ring();
+    }
+}
+
+pub(super) fn boot_ready_channel() -> Result<(BootReadySender, BootWaiter)> {
+    let (tx, rx) = mpsc::channel();
+    let doorbell = Arc::new(EventfdDoorbell::new()?);
+    let sender = BootReadySender {
+        tx,
+        ring_on_drop: Arc::new(BootReadyDropRing {
+            doorbell: Arc::clone(&doorbell),
+        }),
+    };
+    let waiter = BootWaiter { rx, doorbell };
+    Ok((sender, waiter))
+}
+
+/// Result returned by [`BootWaiter::wait_timeout_or_wake`].
+pub enum BootWaitEvent {
+    /// Boot recovery completed, failed, or the coordinator thread exited.
+    Ready(Result<RecoveryOutcome>),
+    /// External `wake_fd` became readable (or `poll(2)` was interrupted by a signal).
+    Woken,
+    /// `timeout` elapsed without recovery completion or wake.
+    Timeout,
+}
+
 pub struct BootWaiter {
     pub(super) rx: mpsc::Receiver<Result<RecoveryOutcome, BootError>>,
+    pub(super) doorbell: Arc<EventfdDoorbell>,
 }
 
 impl BootWaiter {
@@ -246,6 +296,83 @@ impl BootWaiter {
             .into())),
         }
     }
+
+    /// Block up to `timeout` waiting for EITHER boot recovery completion OR
+    /// readability on `wake_fd` (e.g. a signal / IPC `Stop` eventfd).
+    pub fn wait_timeout_or_wake(&self, timeout: Duration, wake_fd: i32) -> BootWaitEvent {
+        match self.rx.try_recv() {
+            Ok(res) => return BootWaitEvent::Ready(res.map_err(anyhow::Error::from)),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                return BootWaitEvent::Ready(Err(BootError::new(
+                    BootPhase::Recovery,
+                    anyhow::anyhow!("coordinator died during recovery"),
+                )
+                .into()));
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+
+        let timeout_ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+        let mut pfds = [
+            libc::pollfd {
+                fd: self.doorbell.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // Safety: stack-allocated 2-element `pollfd` array with open fds.
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                return BootWaitEvent::Woken;
+            }
+            return BootWaitEvent::Timeout;
+        }
+        if rc == 0 {
+            return BootWaitEvent::Timeout;
+        }
+        if (pfds[0].revents & libc::POLLIN) != 0 {
+            match self.rx.try_recv() {
+                Ok(res) => return BootWaitEvent::Ready(res.map_err(anyhow::Error::from)),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return BootWaitEvent::Ready(Err(BootError::new(
+                        BootPhase::Recovery,
+                        anyhow::anyhow!("coordinator died during recovery"),
+                    )
+                    .into()));
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if (pfds[1].revents & libc::POLLIN) != 0 {
+            return BootWaitEvent::Woken;
+        }
+        BootWaitEvent::Timeout
+    }
+}
+
+/// Test-only sender half for unit-testing [`BootWaiter::wait_timeout_or_wake`].
+#[cfg(any(test, feature = "test-utils"))]
+pub struct TestBootReadySender(BootReadySender);
+
+#[cfg(any(test, feature = "test-utils"))]
+impl TestBootReadySender {
+    pub fn send(&self, res: Result<RecoveryOutcome, BootError>) {
+        self.0.send(res);
+    }
+}
+
+/// Construct a standalone `(TestBootReadySender, BootWaiter)` pair for tests.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn test_boot_waiter_pair() -> Result<(TestBootReadySender, BootWaiter)> {
+    let (tx, rx) = boot_ready_channel()?;
+    Ok((TestBootReadySender(tx), rx))
 }
 
 /// Matched interrupted replacement resolved from `<intent_dir>/<pool_id>/rebuild.state`

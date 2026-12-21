@@ -11,7 +11,7 @@ use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use ferraid_core::array::{ExternalIntentErrorPolicy, OpKind};
 use ferraid_core::layout::{DEFAULT_GRANULE_SIZE, DEFAULT_REGION_SIZE};
-use ferraid_core::meta::{ConfigPlacement, MemberRole, MemberState};
+use ferraid_core::meta::{ConfigPlacement, Guid, MemberRole, MemberState, PoolGuid};
 use ferraid_proto::rpc::{ActionPlan, ConfirmFlags, JobAction};
 
 use crate::render::{self, ColorMode, RenderStyle};
@@ -186,6 +186,7 @@ impl ServeArgs {
     ) -> PoolServiceConfig {
         PoolServiceConfig {
             pool,
+            required_guid: None,
             run_dir,
             host_config_dirs,
             by_ferraid_dir: self.by_ferraid_dir,
@@ -197,6 +198,13 @@ impl ServeArgs {
             external_intent_policy: self.intent_error_policy.into(),
         }
     }
+}
+
+fn parse_pool_guid_arg(s: &str) -> std::result::Result<PoolGuid, String> {
+    let guid = Guid::parse(s.trim()).map_err(|e| {
+        format!("`ferraid serve` requires a canonical pool GUID (32 hex chars or UUID): {e}")
+    })?;
+    PoolGuid::try_from(guid).map_err(|e| format!("invalid pool GUID: {e}"))
 }
 
 // ---- Clap command tree -----------------------------------------------------
@@ -357,8 +365,9 @@ pub enum Command {
 
     /// Systemd template unit (`ferraid@.service`) worker entrypoint.
     Serve {
-        /// Pool name or canonical GUID (required).
-        pool: String,
+        /// Canonical non-zero pool GUID (32 hex chars or 36-char UUID, e.g. `%i`).
+        #[arg(value_name = "POOL_GUID", value_parser = parse_pool_guid_arg)]
+        pool_guid: PoolGuid,
         #[command(flatten)]
         serve: ServeArgs,
     },
@@ -888,12 +897,11 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             run_dir.as_deref(),
             &host_config_dirs,
         ),
-        Command::Serve { pool, serve } => {
-            crate::cli_daemon::cmd_serve(serve.into_service_config(
-                pool,
-                run_dir,
-                host_config_dirs,
-            ))?;
+        Command::Serve { pool_guid, serve } => {
+            crate::cli_daemon::cmd_serve(
+                pool_guid,
+                serve.into_service_config(pool_guid.to_hex(), run_dir, host_config_dirs),
+            )?;
             Ok(EXIT_OK)
         }
         Command::Pool { action } => match action {
@@ -1431,10 +1439,11 @@ mod tests {
                 ..
             }
         ));
+        let sample_guid = "11111111111111111111111111111111";
         let serve_cli = Cli::try_parse_from([
             "ferraid",
             "serve",
-            "tank",
+            sample_guid,
             "--intent-log-dir",
             "/mnt/nvme",
             "--intent-error-policy",
@@ -1447,13 +1456,18 @@ mod tests {
         assert!(matches!(
             serve_cli.command,
             Command::Serve {
+                pool_guid,
                 serve: ServeArgs {
                     intent_error_policy: CliIntentErrorPolicy::DegradeLog,
                     ..
                 },
-                ..
-            }
+            } if pool_guid.to_hex() == sample_guid
         ));
+        // `ferraid serve` MUST reject plain pool names and all-zero GUIDs (`P2-K6`).
+        assert!(Cli::try_parse_from(["ferraid", "serve", "tank"]).is_err());
+        assert!(
+            Cli::try_parse_from(["ferraid", "serve", "00000000000000000000000000000000"]).is_err()
+        );
         assert!(
             Cli::try_parse_from([
                 "ferraid",
@@ -1466,8 +1480,12 @@ mod tests {
         );
         assert!(Cli::try_parse_from(["ferraid", "up", "tank", "--accept-fs-change"]).is_err());
         assert!(Cli::try_parse_from(["ferraid", "up", "tank", "--allow-cloned-disk"]).is_err());
-        assert!(Cli::try_parse_from(["ferraid", "serve", "tank", "--accept-fs-change"]).is_err());
-        assert!(Cli::try_parse_from(["ferraid", "serve", "tank", "--allow-cloned-disk"]).is_err());
+        assert!(
+            Cli::try_parse_from(["ferraid", "serve", sample_guid, "--accept-fs-change"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["ferraid", "serve", sample_guid, "--allow-cloned-disk"]).is_err()
+        );
         assert!(
             Cli::try_parse_from(["ferraid", "down", "tank", "--force", "--timeout", "60"]).is_ok()
         );
