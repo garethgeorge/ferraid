@@ -909,10 +909,10 @@ pub(super) fn chaos_phantom_misdirected_scenario(
 
     // Prime the region's intent bit dirty so the next write hits parity data
     // directly without an intervening intent-log write.
-    let prime_pay: Vec<u8> = h.shadow[v][off as usize..off as usize + len as usize]
-        .iter()
-        .map(|&b| b ^ 0x33)
-        .collect();
+    let mut prime_pay: Vec<u8> = (0..len as usize).map(|_| prng.random::<u8>()).collect();
+    if prime_pay == h.shadow[v][off as usize..off as usize + len as usize] {
+        prime_pay[0] ^= 0xFF;
+    }
     {
         let core = h.rig.core.clone();
         let p = prime_pay.clone();
@@ -950,10 +950,27 @@ pub(super) fn chaos_phantom_misdirected_scenario(
         FaultAction::PhantomWrite
     };
 
+    let pc = h.rig.core.parity_cover();
+    let g = h.geo.granule;
     let before = h.rig.parity[j].fault_fires();
+    let before_target = if let FaultAction::MisdirectedWrite { target_off } = action
+        && pc > g
+        && (target_off / g) != (off / g)
+    {
+        let snap = h.rig.parity[j].durable_snapshot();
+        Some((
+            target_off,
+            snap[target_off as usize..target_off as usize + len as usize].to_vec(),
+        ))
+    } else {
+        None
+    };
     h.rig.parity[j].push_fault(OpKind::Write, action);
 
-    let pay2: Vec<u8> = prime_pay.iter().map(|&b| b ^ 0xA5).collect();
+    let mut pay2: Vec<u8> = (0..len as usize).map(|_| prng.random::<u8>()).collect();
+    if pay2 == prime_pay {
+        pay2[0] ^= 0xFF;
+    }
     {
         let core = h.rig.core.clone();
         let p = pay2.clone();
@@ -971,6 +988,15 @@ pub(super) fn chaos_phantom_misdirected_scenario(
     h.shadow[v][off as usize..off as usize + len as usize].copy_from_slice(&pay2);
 
     let after = h.rig.parity[j].fault_fires();
+    if let Some((target_off, ref tb)) = before_target {
+        let snap = h.rig.parity[j].durable_snapshot();
+        let after_target = &snap[target_off as usize..target_off as usize + len as usize];
+        ensure!(
+            h,
+            after_target != tb.as_slice(),
+            "misdirected parity write at {target_off} left identical bytes"
+        );
+    }
     let fired = if use_misdirected {
         let d = after.misdirected_write - before.misdirected_write;
         h.summary.misdirected_write_fires += d;
