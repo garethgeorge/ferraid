@@ -228,7 +228,7 @@ impl<D: BlockDev> ArrayCore<D> {
                         // unacceptable when the guest write path deliberately
                         // survives parity loss the same way.
                         self.for_each_writable_parity(async |j, p| {
-                            p.write_at(gstart, &bufs.parity_out[j]).await
+                            p.write(gstart, &bufs.parity_out[j]).await
                         })
                         .await?;
                         report.granules_rewritten += 1;
@@ -333,7 +333,10 @@ impl<D: BlockDev> ArrayCore<D> {
                     // drive): read its frozen bytes when readable, fall back to
                     // reconstruction on a fatal read error instead of wedging
                     // boot.
-                    match d.read_zero_extended(gstart, &mut shards[i]).await {
+                    match d
+                        .read_zero_extended_for_recovery(gstart, &mut shards[i])
+                        .await
+                    {
                         Ok(()) => {}
                         Err(e) if e.is_fatal() => {
                             need_reconstruct[i] = true;
@@ -344,7 +347,8 @@ impl<D: BlockDev> ArrayCore<D> {
                 }
                 DiskHealth::Healthy => {
                     // Unexpected fatal read error on a Healthy disk still aborts.
-                    d.read_zero_extended(gstart, &mut shards[i]).await?;
+                    let lease = d.as_healthy().ok_or(ArrayError::Dev(DevError::Dead))?;
+                    lease.read_zero_extended(gstart, &mut shards[i]).await?;
                 }
             }
         }

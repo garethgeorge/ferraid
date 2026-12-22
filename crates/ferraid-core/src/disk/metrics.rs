@@ -1,7 +1,8 @@
-//! Per-disk activity counters, owned by each [`super::ManagedDisk`] and summed
-//! on demand by `ArrayCore::stats()`. Every counter is attributed to the disk
-//! that produced it; an array-level total is a sum across disks, never a
-//! separately-maintained global.
+//! Per-disk activity counters, owned by each disk manager
+//! (`DataDiskManager` / [`super::ParityDiskManager`]) and summed on demand by
+//! `ArrayCore::stats()`. Every counter is attributed to the disk that produced
+//! it; an array-level total is a sum across disks, never a separately-maintained
+//! global.
 //!
 //! All types here are pure, deterministic, clock-free, and `Copy` (no heap
 //! allocations, no wall-clock reads) so `ferraid-sim` exercises the exact same
@@ -131,9 +132,9 @@ impl CoreDiskError {
 /// Cumulative per-disk activity counters across guest, physical device, and
 /// write-intent log layers.
 ///
-/// `Copy` so a [`super::ManagedDisk`] can share it via `Rc<Cell<DiskMetrics>>`
-/// with [`super::parity::IntentMeteredDev`] — no `RefCell`, hence no
-/// borrow-across-await concern on the IO path.
+/// `Copy` so disk managers can update metrics via `Cell<DiskMetrics>` and
+/// share it via `Rc<Cell<DiskMetrics>>` with [`super::parity::IntentMeteredDev`]
+/// — no `RefCell`, hence no borrow-across-await concern on the IO path.
 /// Serde value type: appears per-member in status carried over the wire.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskMetrics {
@@ -153,7 +154,7 @@ pub struct DiskMetrics {
     /// (degraded reads + rebuild), attributed to the missing disk.
     pub reconstructed_granules: u64,
 
-    // Device-level (attributed inside `ManagedDisk::{read_at, write_at, flush}`)
+    // Device-level (attributed inside `managed::run_metered_pinned_io`)
     /// Physical read operations issued against this disk (data and parity alike).
     pub dev_reads: u64,
     /// Physical write operations issued against this disk (data and parity alike).

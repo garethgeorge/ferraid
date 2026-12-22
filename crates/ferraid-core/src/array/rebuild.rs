@@ -261,7 +261,7 @@ impl<D: BlockDev> ArrayCore<D> {
         };
         let content = &mut bufs.members[target_idx];
         content.set_len(write_len);
-        let write_res = target.write_at(gstart, content).await;
+        let write_res = target.write_rebuilding(gstart, content).await;
         tok.ensure_current()?;
         write_res?;
         Ok(())
@@ -290,7 +290,7 @@ impl<D: BlockDev> ArrayCore<D> {
     /// stripe locks.
     ///
     /// Failure policy: a fatal IO error on the SPARE marks it Failed
-    /// (ManagedDisk self-marks) and the step returns the error; the dead
+    /// (self-marked by the disk manager) and the step returns the error; the dead
     /// rebuild state is dropped so a fresh `replace_disk` with a new spare
     /// can start cleanly. A fatal error on a survivor mid-reconstruction
     /// follows `reconstruct_missing_into`'s mark-and-retry policy; other errors
@@ -362,7 +362,7 @@ impl<D: BlockDev> ArrayCore<D> {
             if target.health() != DiskHealth::Rebuilding {
                 return Err(ArrayError::Dev(DevError::Dead));
             }
-            let flush_res = target.flush().await;
+            let flush_res = target.flush_rebuilding().await;
             step.ensure_current()?;
             flush_res?;
             // Re-check after the flush await: an admin `fail` during flush
@@ -446,7 +446,7 @@ impl<D: BlockDev> ArrayCore<D> {
                 }
             }
         }
-        let flush_res = target.flush().await;
+        let flush_res = target.flush_rebuilding().await;
         step.ensure_current()?;
         flush_res?;
         if target.health() != DiskHealth::Rebuilding {

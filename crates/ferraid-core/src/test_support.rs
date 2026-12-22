@@ -3,7 +3,9 @@
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;
+use std::pin::Pin;
 use std::rc::Rc;
+use std::task::{Context, Poll, Waker};
 
 use crate::blockdev::{AlignedBuf, BlockDev, DevError, DevResult};
 use crate::format::sealed::PAGE_SIZE;
@@ -11,6 +13,12 @@ use crate::format::sealed::PAGE_SIZE;
 /// Drive a `ferraid-core` future to completion in unit tests.
 pub(crate) fn block_on<F: Future>(fut: F) -> F::Output {
     smol::block_on(fut)
+}
+
+/// Poll a pinned future exactly once with a no-op waker.
+pub(crate) fn poll_once<F: Future>(fut: Pin<&mut F>) -> Poll<F::Output> {
+    let mut cx = Context::from_waker(Waker::noop());
+    fut.poll(&mut cx)
 }
 
 /// Shared, cheap-cloneable in-memory [`BlockDev`] for `ferraid-core` unit tests.
@@ -115,5 +123,43 @@ impl BlockDev for MemDev {
         }
         self.flushes.set(self.flushes.get() + 1);
         Ok(())
+    }
+}
+
+/// [`BlockDev`] wrapper holding a sentinel `Rc<()>` so unit tests can assert
+/// exact handle-drop ownership via `Rc::strong_count == 1`.
+pub(crate) struct TokenDev {
+    inner: MemDev,
+    _token: Rc<()>,
+}
+
+impl TokenDev {
+    pub(crate) fn new(inner: MemDev, token: Rc<()>) -> Self {
+        Self {
+            inner,
+            _token: token,
+        }
+    }
+}
+
+impl BlockDev for TokenDev {
+    fn len_bytes(&self) -> u64 {
+        self.inner.len_bytes()
+    }
+
+    fn io_align(&self) -> u32 {
+        self.inner.io_align()
+    }
+
+    async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
+        self.inner.read_at(off, buf).await
+    }
+
+    async fn write_at(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
+        self.inner.write_at(off, buf).await
+    }
+
+    async fn flush(&self) -> DevResult<()> {
+        self.inner.flush().await
     }
 }

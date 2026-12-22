@@ -96,8 +96,8 @@ crate.
   `src/sync/{waiters,async_mutex,range_lock}.rs`, sealed formats (`ConfigPage`,
   `IntentLog`, `RebuildState`), `ConfigMirror`, typed GUID newtypes (`PoolGuid`,
   `PartUuid`, `PayloadPartUuid`, `MetaPartUuid`, `IntentPartUuid`) and
-  `ShortHex`/`ShortGuidEllipsis`, `ParitySlotState`, `DataMemberInit`/
-  `ParityMemberInit`, `ManagedDisk::new_absent`, `io_align`/`parity_cover`,
+  `ShortHex`/`ShortGuidEllipsis`, `DataSlotState`/`ParitySlotState`,
+  `DataMemberInit`/`ParityMemberInit`, `io_align`/`parity_cover`,
   recovery, rebuild, scrub/verify, `ArrayCore` orchestrator, and cold-path
   `FileDev`.
 - `ferraid-proto` — wire protocol (`RpcRequest`/`RpcResponse`, `WireRequest`/

@@ -86,7 +86,7 @@ impl<D: BlockDev> ArrayCore<D> {
     /// corrupt data as truth. This is the accepted trade of the design.
     ///
     /// Failure policy: a fatal IO error on any member marks that disk
-    /// Failed (ManagedDisk self-marks inside its IO methods) and aborts the
+    /// Failed (self-marked by the disk manager) and aborts the
     /// scrub with the error; the healthy-array gate then refuses further
     /// steps until the disk is replaced and rebuilt. Scrub is a maintenance
     /// sweep — unlike recovery it has no reason to limp on degraded.

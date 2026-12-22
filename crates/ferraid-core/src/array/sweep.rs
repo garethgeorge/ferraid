@@ -21,8 +21,10 @@
 use std::cell::RefCell;
 
 use crate::blockdev::{AlignedBuf, BlockDev};
+use crate::disk::HealthyParity;
 use crate::sync::{AsyncMutex, AsyncMutexGuard};
 
+use super::MAX_PARITY;
 use super::status::Progress;
 use super::{ArrayCore, ArrayError};
 
@@ -460,15 +462,33 @@ impl<D: BlockDev> ArrayCore<D> {
                 // write's parity delta.
                 let _guard = self.locks.lock(granule..granule + 1).await;
                 tok.ensure_current()?;
+                if !self.all_healthy() {
+                    return Err(ArrayError::Geometry(R::HEALTHY_ERR));
+                }
 
-                let read_data_res = self.read_data_codeword(gstart, &mut bufs.shards).await;
-                tok.ensure_current()?;
-                read_data_res?;
+                for (disk, shard) in self.data.iter().zip(bufs.shards.iter_mut()) {
+                    let Some(d_lease) = disk.as_healthy() else {
+                        return Err(ArrayError::Geometry(R::HEALTHY_ERR));
+                    };
+                    let read_data_res = d_lease.read_zero_extended(gstart, shard).await;
+                    tok.ensure_current()?;
+                    read_data_res?;
+                }
 
+                let mut p_leases: [Option<HealthyParity<'_, D>>; MAX_PARITY] =
+                    [const { None }; MAX_PARITY];
                 for (j, m) in self.parity.iter().enumerate() {
-                    let read_p_res = m.read_at(gstart, &mut bufs.stored_parity[j]).await;
+                    let Some(p_lease) = m.as_healthy() else {
+                        return Err(ArrayError::Geometry(R::HEALTHY_ERR));
+                    };
+                    let read_p_res = p_lease.read(gstart, &mut bufs.stored_parity[j]).await;
                     tok.ensure_current()?;
                     read_p_res?;
+                    p_leases[j] = Some(p_lease);
+                }
+
+                if !self.all_healthy() {
+                    return Err(ArrayError::Geometry(R::HEALTHY_ERR));
                 }
 
                 let codeword_ok = self.verify_codeword_sync(&bufs.shards, &bufs.stored_parity)?;
@@ -481,8 +501,14 @@ impl<D: BlockDev> ArrayCore<D> {
                             "scrub: inconsistent stripe at granule {granule}; rewriting parity from data"
                         );
                         self.encode_parity(&bufs.shards, &mut bufs.parity_out)?;
-                        for (j, m) in self.parity.iter().enumerate() {
-                            let write_res = m.write_at(gstart, &bufs.parity_out[j]).await;
+                        for (j, slot) in p_leases[..p].iter().enumerate() {
+                            let Some(p_lease) = slot else {
+                                return Err(ArrayError::Geometry(R::HEALTHY_ERR));
+                            };
+                            if !p_lease.is_valid() {
+                                return Err(ArrayError::Geometry(R::HEALTHY_ERR));
+                            }
+                            let write_res = p_lease.write(gstart, &bufs.parity_out[j]).await;
                             tok.ensure_current()?;
                             write_res?;
                         }
@@ -503,7 +529,10 @@ impl<D: BlockDev> ArrayCore<D> {
             if R::REPAIRS_PARITY {
                 // Make repairs durable before completing the scrub.
                 for m in self.parity.iter() {
-                    let flush_res = m.flush().await;
+                    let Some(p_lease) = m.as_healthy() else {
+                        return Err(ArrayError::Geometry(R::HEALTHY_ERR));
+                    };
+                    let flush_res = p_lease.flush().await;
                     step.ensure_current()?;
                     flush_res?;
                 }
@@ -517,14 +546,8 @@ impl<D: BlockDev> ArrayCore<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::future::Future;
-    use std::pin::Pin;
-    use std::task::{Context, Poll, Waker};
-
-    fn poll_once<F: Future>(fut: Pin<&mut F>) -> Poll<F::Output> {
-        let mut cx = Context::from_waker(Waker::noop());
-        fut.poll(&mut cx)
-    }
+    use crate::test_support::poll_once;
+    use std::task::Poll;
 
     #[test]
     fn sweep_slot_rejects_stale_gen_aba_and_preserves_new_run_bufs() {
