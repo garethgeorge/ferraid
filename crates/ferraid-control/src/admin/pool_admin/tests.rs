@@ -1,8 +1,9 @@
 use super::grow::allocate_data_slots;
 use super::remove::remove_disk_inner_with_wiper;
 use super::*;
-use crate::admin::pool_create::DataInitMode;
-use crate::admin::pool_create::{CreateOptions, format_pool_with_options};
+use crate::admin::pool_create::{
+    CreateOptions, DataInitMode, FormatReport, format_pool_with_options,
+};
 use crate::test_support::{make_disk, make_gpt_disk, stamp_xfs_magic, tempdir, write_test_gpt_p1};
 use ferraid_core::config_store::ReplicaId;
 use ferraid_core::config_store::read_best;
@@ -35,29 +36,60 @@ const DISK_LEN: u64 = 20 << 20;
 const GRANULE: u64 = 4096;
 const REGION: u64 = 64 << 10;
 
+fn create_pool_in(
+    name: &str,
+    data: &[PathBuf],
+    parity: &[PathBuf],
+    placement: ConfigPlacement,
+    data_init: DataInitMode,
+    host_dir: &Path,
+) -> FormatReport {
+    format_pool_with_options(
+        name,
+        data,
+        parity,
+        GRANULE,
+        REGION,
+        &CreateOptions {
+            config_placement: placement,
+            data_init,
+            host_config_dirs: vec![host_dir.to_path_buf()],
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
+fn make_disks(dir: &Path, names: &[&str], len: u64) -> Vec<PathBuf> {
+    names
+        .iter()
+        .map(|n| {
+            let p = dir.join(n);
+            make_disk(&p, len);
+            p
+        })
+        .collect()
+}
+
 #[test]
 fn remove_parity_marks_remaining_parity_all_dirty() {
     let dir = tempdir();
     let pools_dir = dir.path().join("pools");
-    let d0 = dir.path().join("d0.img");
-    let d1 = dir.path().join("d1.img");
-    let p0 = dir.path().join("p0.img");
-    let p1 = dir.path().join("p1.img");
-    for p in [&d0, &d1, &p0, &p1] {
-        make_disk(p, DISK_LEN);
-    }
-    let created = format_pool_with_options(
+    let [d0, d1, p0, p1]: [PathBuf; 4] = make_disks(
+        dir.path(),
+        &["d0.img", "d1.img", "p0.img", "p1.img"],
+        DISK_LEN,
+    )
+    .try_into()
+    .unwrap();
+    let created = create_pool_in(
         "tank",
         &[d0.clone(), d1.clone()],
         &[p0.clone(), p1.clone()],
-        GRANULE,
-        REGION,
-        &CreateOptions {
-            host_config_dirs: vec![pools_dir.clone()],
-            ..Default::default()
-        },
-    )
-    .unwrap();
+        ConfigPlacement::All,
+        DataInitMode::Fresh,
+        &pools_dir,
+    );
 
     // Mark parity-0 clean first.
     let p0_guid = created
@@ -123,26 +155,21 @@ fn remove_parity_marks_remaining_parity_all_dirty() {
 fn remove_with_second_absent_failed_data_member_does_not_panic() {
     let dir = tempdir();
     let pools_dir = dir.path().join("pools");
-    let d0 = dir.path().join("d0.img");
-    let d1 = dir.path().join("d1.img");
-    let d2 = dir.path().join("d2.img");
-    let p0 = dir.path().join("p0.img");
-    let p1 = dir.path().join("p1.img");
-    for p in [&d0, &d1, &d2, &p0, &p1] {
-        make_disk(p, DISK_LEN);
-    }
-    format_pool_with_options(
+    let [d0, d1, d2, p0, p1]: [PathBuf; 5] = make_disks(
+        dir.path(),
+        &["d0.img", "d1.img", "d2.img", "p0.img", "p1.img"],
+        DISK_LEN,
+    )
+    .try_into()
+    .unwrap();
+    create_pool_in(
         "tank",
         &[d0.clone(), d1.clone(), d2.clone()],
         &[p0.clone(), p1.clone()],
-        GRANULE,
-        REGION,
-        &CreateOptions {
-            host_config_dirs: vec![pools_dir.clone()],
-            ..Default::default()
-        },
-    )
-    .unwrap();
+        ConfigPlacement::All,
+        DataInitMode::Fresh,
+        &pools_dir,
+    );
 
     {
         let mut lp = open_pool_in(
@@ -185,24 +212,18 @@ fn remove_with_second_absent_failed_data_member_does_not_panic() {
 fn open_pool_skips_roll_forward_on_failed_disk() {
     let dir = tempdir();
     let pools_dir = dir.path().join("pools");
-    let d0 = dir.path().join("d0.img");
-    let d1 = dir.path().join("d1.img");
-    let p0 = dir.path().join("p0.img");
-    for p in [&d0, &d1, &p0] {
-        make_disk(p, DISK_LEN);
-    }
-    let created = format_pool_with_options(
+    let [d0, d1, p0]: [PathBuf; 3] =
+        make_disks(dir.path(), &["d0.img", "d1.img", "p0.img"], DISK_LEN)
+            .try_into()
+            .unwrap();
+    let created = create_pool_in(
         "tank",
         &[d0.clone(), d1.clone()],
         std::slice::from_ref(&p0),
-        GRANULE,
-        REGION,
-        &CreateOptions {
-            host_config_dirs: vec![pools_dir.clone()],
-            ..Default::default()
-        },
-    )
-    .unwrap();
+        ConfigPlacement::All,
+        DataInitMode::Fresh,
+        &pools_dir,
+    );
 
     {
         let mut lp = open_pool_in(
@@ -261,24 +282,18 @@ fn open_pool_skips_roll_forward_on_failed_disk() {
 fn add_data_disks_rejects_duplicate_paths() {
     let dir = tempdir();
     let pools_dir = dir.path().join("pools");
-    let d0 = dir.path().join("d0.img");
-    let p0 = dir.path().join("p0.img");
-    let d1 = dir.path().join("d1.img");
-    for p in [&d0, &p0, &d1] {
-        make_disk(p, DISK_LEN);
-    }
-    format_pool_with_options(
+    let [d0, p0, d1]: [PathBuf; 3] =
+        make_disks(dir.path(), &["d0.img", "p0.img", "d1.img"], DISK_LEN)
+            .try_into()
+            .unwrap();
+    create_pool_in(
         "tank",
         std::slice::from_ref(&d0),
         std::slice::from_ref(&p0),
-        GRANULE,
-        REGION,
-        &CreateOptions {
-            host_config_dirs: vec![pools_dir.clone()],
-            ..Default::default()
-        },
-    )
-    .unwrap();
+        ConfigPlacement::All,
+        DataInitMode::Fresh,
+        &pools_dir,
+    );
 
     let opts = AddOptions {
         host_config_dirs: vec![pools_dir],
@@ -314,25 +329,18 @@ fn import_pool_recovers_from_data_only_and_handles_assume_clean() {
     let mirror_dir = dir.path().join("mirror_target");
     std::fs::create_dir_all(&mirror_dir).unwrap();
 
-    let d0 = dir.path().join("d0.img");
-    let p0 = dir.path().join("p0.img");
-    make_disk(&d0, DISK_LEN);
-    make_disk(&p0, DISK_LEN);
+    let [d0, p0]: [PathBuf; 2] = make_disks(dir.path(), &["d0.img", "p0.img"], DISK_LEN)
+        .try_into()
+        .unwrap();
 
-    let created = format_pool_with_options(
+    let created = create_pool_in(
         "nomad",
         std::slice::from_ref(&d0),
         std::slice::from_ref(&p0),
-        GRANULE,
-        REGION,
-        &CreateOptions {
-            config_placement: ConfigPlacement::All,
-            data_init: DataInitMode::Fresh,
-            host_config_dirs: vec![orig_host],
-            ..Default::default()
-        },
-    )
-    .unwrap();
+        ConfigPlacement::All,
+        DataInitMode::Fresh,
+        &orig_host,
+    );
 
     assert_eq!(
         classify_pool_locality(created.array_guid, std::slice::from_ref(&new_host_clean)),
@@ -598,25 +606,18 @@ fn gpt_import_boot_resync_semantics() {
     let orig_host = dir.path().join("orig_host");
     let clean_host = dir.path().join("clean_host");
     let fenced_host = dir.path().join("fenced_host");
-    let d0 = dir.path().join("d0.img");
-    let p0 = dir.path().join("p0.img");
-    make_disk(&d0, DISK_LEN);
-    make_disk(&p0, DISK_LEN);
+    let [d0, p0]: [PathBuf; 2] = make_disks(dir.path(), &["d0.img", "p0.img"], DISK_LEN)
+        .try_into()
+        .unwrap();
 
-    let created = format_pool_with_options(
+    let created = create_pool_in(
         "traveler",
         std::slice::from_ref(&d0),
         std::slice::from_ref(&p0),
-        GRANULE,
-        REGION,
-        &CreateOptions {
-            config_placement: ConfigPlacement::All,
-            data_init: DataInitMode::Fresh,
-            host_config_dirs: vec![orig_host],
-            ..Default::default()
-        },
-    )
-    .unwrap();
+        ConfigPlacement::All,
+        DataInitMode::Fresh,
+        &orig_host,
+    );
 
     // Boot once on orig_host and settle cleanly so parity-0's IntentLog is CLEAN at epoch 0.
     {
@@ -941,26 +942,19 @@ fn p0_7_remove_wipe_handles_absent_precommit_and_non_config_stale_header() {
     let dir = tempdir();
     let pools_dir = dir.path().join("pools");
     let run_dir = dir.path().join("run");
-    let d0 = dir.path().join("d0.img");
-    let p0 = dir.path().join("p0.img");
-    let p1 = dir.path().join("p1.img");
-    for p in [&d0, &p0, &p1] {
-        make_disk(p, DISK_LEN);
-    }
+    let [d0, p0, p1]: [PathBuf; 3] =
+        make_disks(dir.path(), &["d0.img", "p0.img", "p1.img"], DISK_LEN)
+            .try_into()
+            .unwrap();
 
-    let created = format_pool_with_options(
+    let created = create_pool_in(
         "hostwipe",
         std::slice::from_ref(&d0),
         &[p0.clone(), p1.clone()],
-        GRANULE,
-        REGION,
-        &CreateOptions {
-            config_placement: ConfigPlacement::Host,
-            host_config_dirs: vec![pools_dir.clone()],
-            ..Default::default()
-        },
-    )
-    .unwrap();
+        ConfigPlacement::Host,
+        DataInitMode::Fresh,
+        &pools_dir,
+    );
 
     // 1. Absent member with `--wipe-metadata` fails pre-commit without bumping seqno.
     let cfg_path = host_config_path(&pools_dir.join(created.array_guid.to_hex()));
@@ -1802,7 +1796,8 @@ fn f9_wipe_devices_for_pool_rejects_unowned_or_mixed_and_wipes_intent_only() {
         "got: {err_mix:#}"
     );
 
-    // 3. Valid intent-only disk owned by `alpha` wipes cleanly when confirmed by GUID.
+    // 3. Valid intent-only disk owned by `alpha` wipes cleanly when confirmed by GUID,
+    //    and a member disk wipes cleanly when confirmed by an 8-char GUID prefix.
     {
         let f = std::fs::OpenOptions::new()
             .read(true)
@@ -1855,6 +1850,12 @@ fn f9_wipe_devices_for_pool_rejects_unowned_or_mixed_and_wipes_intent_only() {
         .unwrap()
         .is_none()
     );
+
+    // 4. Matching 8-char GUID prefix wipes a parity member cleanly.
+    let prefix = &alpha.array_guid.to_hex()[..8];
+    let wrep_prefix =
+        wipe_devices_for_pool(std::slice::from_ref(&p0), prefix, &[], Some(&run_dir)).unwrap();
+    assert_eq!(wrep_prefix.wiped_devices, vec![p0]);
 }
 
 #[test]
@@ -1862,25 +1863,18 @@ fn p1_10_add_with_unwritable_intent_dir_leaves_new_disk_untouched() {
     let dir = tempdir();
     let pools_dir = dir.path().join("pools");
     let run_dir = dir.path().join("run");
-    let d0 = dir.path().join("d0.img");
-    let p0 = dir.path().join("p0.img");
-    let d1_new = dir.path().join("d1_new.img");
-    for p in [&d0, &p0, &d1_new] {
-        make_disk(p, DISK_LEN);
-    }
-    format_pool_with_options(
+    let [d0, p0, d1_new]: [PathBuf; 3] =
+        make_disks(dir.path(), &["d0.img", "p0.img", "d1_new.img"], DISK_LEN)
+            .try_into()
+            .unwrap();
+    create_pool_in(
         "addstage",
         std::slice::from_ref(&d0),
         std::slice::from_ref(&p0),
-        GRANULE,
-        REGION,
-        &CreateOptions {
-            config_placement: ConfigPlacement::Host,
-            host_config_dirs: vec![pools_dir.clone()],
-            ..Default::default()
-        },
-    )
-    .unwrap();
+        ConfigPlacement::Host,
+        DataInitMode::Fresh,
+        &pools_dir,
+    );
 
     let before = std::fs::read(&d1_new).unwrap();
     let blocked_intent = dir.path().join("blocked_intent");
@@ -2023,23 +2017,17 @@ fn offline_plan_cas_rejects_stale_seqno_under_pool_lock() {
     std::fs::create_dir_all(&run_dir).unwrap();
     std::fs::create_dir_all(&host_dir).unwrap();
 
-    let d0 = dir.path().join("d0.img");
-    let p0 = dir.path().join("p0.img");
-    make_disk(&d0, 20 << 20);
-    make_disk(&p0, 20 << 20);
-    let created = format_pool_with_options(
+    let [d0, p0]: [PathBuf; 2] = make_disks(dir.path(), &["d0.img", "p0.img"], DISK_LEN)
+        .try_into()
+        .unwrap();
+    let created = create_pool_in(
         "caspool",
         std::slice::from_ref(&d0),
         std::slice::from_ref(&p0),
-        4096,
-        64 << 10,
-        &CreateOptions {
-            config_placement: ConfigPlacement::All,
-            host_config_dirs: vec![host_dir.clone()],
-            ..Default::default()
-        },
-    )
-    .unwrap();
+        ConfigPlacement::All,
+        DataInitMode::Fresh,
+        &host_dir,
+    );
 
     let devs = vec![d0.clone(), p0.clone()];
     let action = PlanAction::PoolRename {
@@ -2351,19 +2339,11 @@ fn offline_mutations_refuse_orphaned_ublk_json_with_conflict() {
         assert_ne!(lp_b.meta.members[0].part_uuid.to_string(), b_moved_p1_uuid);
     }
 
-    // Once `ublk.json` is removed, every offline mutation succeeds cleanly.
+    // Once `ublk.json` is removed, offline mutations on both pools unblock cleanly
+    // (full post-removal happy paths for all 7 verbs are covered by their dedicated
+    // unit tests and `pool_lifecycle_fuzz`).
     std::fs::remove_file(&a_ublk).unwrap();
     std::fs::remove_file(&b_ublk).unwrap();
-
-    let rec = recover_pool_offline_with_cas(
-        "orphana",
-        &a_devs,
-        std::slice::from_ref(&all_host),
-        Some(&run_dir),
-        None,
-    )
-    .unwrap();
-    assert_eq!(rec.new_seqno, 2);
 
     let ren = rename_pool_offline_with_cas(
         "orphana",
@@ -2376,49 +2356,6 @@ fn offline_mutations_refuse_orphaned_ublk_json_with_conflict() {
     .unwrap();
     assert_eq!(ren.new_name, "orphana2");
 
-    let added = add_data_disks_with_cas(
-        "orphana2",
-        &a_devs,
-        std::slice::from_ref(&a_d1_spare),
-        &AddOptions {
-            host_config_dirs: vec![all_host.clone()],
-            run_dir: Some(run_dir.clone()),
-            ..Default::default()
-        },
-        None,
-    )
-    .unwrap();
-    assert_eq!(added.added[0].0, "data-1");
-
-    let a_devs_grown = vec![a_d0.clone(), a_d1_spare.clone(), a_p0.clone(), a_p1.clone()];
-    let rm = remove_disk_with_cas(
-        "orphana2",
-        &a_devs_grown,
-        "parity-1",
-        true,
-        &RemoveOptions {
-            host_config_dirs: vec![all_host.clone()],
-            intent_log_dir: None,
-            run_dir: Some(run_dir.clone()),
-        },
-        None,
-    )
-    .unwrap();
-    assert_eq!(rm.removed.label(), "parity-1");
-
-    let a_devs_after_rm = vec![a_d0, a_d1_spare, a_p0];
-    let imp = import_pool_with_cas(
-        "orphana2",
-        &a_devs_after_rm,
-        None,
-        false,
-        std::slice::from_ref(&foreign_host),
-        Some(&run_dir),
-        None,
-    )
-    .unwrap();
-    assert!(imp.was_foreign);
-
     let reb = rebind_disks_with_cas(
         "orphanb",
         &b_devs,
@@ -2430,32 +2367,4 @@ fn offline_mutations_refuse_orphaned_ublk_json_with_conflict() {
     )
     .unwrap();
     assert_eq!(reb.rebound[0].1.to_string(), b_moved_p1_uuid);
-
-    // Format a small scratch member and verify wipe succeeds without ublk.json.
-    let w_d0 = dir.path().join("w_d0.img");
-    let w_p0 = dir.path().join("w_p0.img");
-    make_disk(&w_d0, DISK_LEN);
-    make_disk(&w_p0, DISK_LEN);
-    format_pool_with_options(
-        "wipeok",
-        std::slice::from_ref(&w_d0),
-        std::slice::from_ref(&w_p0),
-        GRANULE,
-        REGION,
-        &CreateOptions {
-            config_placement: ConfigPlacement::All,
-            host_config_dirs: vec![all_host.clone()],
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let wiped = wipe_devices_for_pool_with_cas(
-        std::slice::from_ref(&w_p0),
-        "wipeok",
-        std::slice::from_ref(&all_host),
-        Some(&run_dir),
-        None,
-    )
-    .unwrap();
-    assert_eq!(wiped.wiped_devices.len(), 1);
 }

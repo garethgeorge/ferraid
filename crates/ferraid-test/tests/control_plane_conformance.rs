@@ -610,7 +610,7 @@ fn doc2_two_socket_permissions_and_observer_enforcement() {
 }
 
 // ============================================================================
-// Root VM Conformance Tests (7 `#[ignore]` tests)
+// Root VM Conformance Tests (11 `#[ignore]` tests + 1 subprocess probe helper)
 // ============================================================================
 
 /// Live pool rejects duplicate worker, offline disk action, and an alternate
@@ -679,13 +679,7 @@ fn conformance_flock_exclusivity() -> Result<()> {
     );
 
     // Clean teardown.
-    run_cmd_ok(
-        fx.cmd()
-            .args(["down", &fx.pool_name, "--run-dir"])
-            .arg(&fx.run_dir),
-    )?;
-    let exit = worker.wait_exit(Duration::from_secs(30))?;
-    ensure!(exit.success(), "worker exited with {exit}");
+    stop_pool_cleanly(&fx, &mut worker)?;
     Ok(())
 }
 
@@ -913,34 +907,10 @@ fn conformance_ublk_user_recovery() -> Result<()> {
     workload::verify_workload(&mnt, &base_cfg)?;
 
     // Run read-only parity verification (`ferraid scrub --verify-only`) and assert 0 mismatches.
-    run_cmd_ok(
-        fx.cmd()
-            .args(["scrub", &fx.pool_name, "--verify-only", "--run-dir"])
-            .arg(&fx.run_dir),
-    )?;
-    let final_st = match uds_rpc_sync(&fx.admin_sock(&guid), RpcRequest::Status)?.resp {
-        RpcResponse::Status(s) => s,
-        other => bail!("unexpected Status response: {other:?}"),
-    };
-    let verify = final_st
-        .status
-        .last_job(OpKind::Verify)
-        .ok_or_else(|| anyhow!("expected verify outcome after scrub --verify-only"))?;
-    ensure!(
-        verify.ok()
-            && verify
-                .verify_report()
-                .is_some_and(|r| r.mismatched_granules == 0),
-        "parity verify reported mismatches: {verify:?}"
-    );
+    run_verify_zero_mismatches(&fx, &guid)?;
 
     mnt_guard.unmount()?;
-    run_cmd_ok(
-        fx.cmd()
-            .args(["down", &fx.pool_name, "--run-dir"])
-            .arg(&fx.run_dir),
-    )?;
-    let _ = worker2.wait_exit(Duration::from_secs(30))?;
+    stop_pool_cleanly(&fx, &mut worker2)?;
     Ok(())
 }
 
@@ -1115,34 +1085,10 @@ fn conformance_ublk_user_recovery_after_data_replace() -> Result<()> {
     fs::write(mnt.join("post_recovery_probe"), b"still-rw")?;
     workload::verify_workload(&mnt, &base_cfg)?;
 
-    run_cmd_ok(
-        fx.cmd()
-            .args(["scrub", &fx.pool_name, "--verify-only", "--run-dir"])
-            .arg(&fx.run_dir),
-    )?;
-    let final_st = match uds_rpc_sync(&fx.admin_sock(&guid), RpcRequest::Status)?.resp {
-        RpcResponse::Status(s) => s,
-        other => bail!("unexpected Status response: {other:?}"),
-    };
-    let verify = final_st
-        .status
-        .last_job(OpKind::Verify)
-        .ok_or_else(|| anyhow!("expected verify outcome after scrub --verify-only"))?;
-    ensure!(
-        verify.ok()
-            && verify
-                .verify_report()
-                .is_some_and(|r| r.mismatched_granules == 0),
-        "parity verify reported mismatches: {verify:?}"
-    );
+    run_verify_zero_mismatches(&fx, &guid)?;
 
     mnt_guard2.unmount()?;
-    run_cmd_ok(
-        fx.cmd()
-            .args(["down", &fx.pool_name, "--run-dir"])
-            .arg(&fx.run_dir),
-    )?;
-    let _ = worker2.wait_exit(Duration::from_secs(30))?;
+    stop_pool_cleanly(&fx, &mut worker2)?;
     Ok(())
 }
 
@@ -1366,6 +1312,34 @@ fn verify_vdev_symlinks_rw(pool_name: &str, members: &[&str], salt: u8) -> Resul
         );
     }
     Ok(())
+}
+
+fn run_verify_zero_mismatches(fx: &Doc2PoolFixture, guid: &str) -> Result<()> {
+    run_cmd_ok(
+        fx.cmd()
+            .args(["scrub", &fx.pool_name, "--verify-only", "--run-dir"])
+            .arg(&fx.run_dir),
+    )?;
+    let final_st = match uds_rpc_sync(&fx.admin_sock(guid), RpcRequest::Status)?.resp {
+        RpcResponse::Status(s) => s,
+        other => bail!("unexpected Status response: {other:?}"),
+    };
+    let verify = final_st
+        .status
+        .last_job(OpKind::Verify)
+        .ok_or_else(|| anyhow!("expected verify outcome after scrub --verify-only"))?;
+    ensure!(
+        verify.ok()
+            && verify
+                .verify_report()
+                .is_some_and(|r| r.mismatched_granules == 0),
+        "parity verify reported mismatches: {verify:?}"
+    );
+    Ok(())
+}
+
+fn systemctl_show_prop(unit_instance: &str, prop: &str) -> Result<String> {
+    run_cmd_ok(Command::new("systemctl").args(["show", "-p", prop, "--value", unit_instance]))
 }
 
 fn stop_pool_cleanly(fx: &Doc2PoolFixture, worker: &mut ChildGuard) -> Result<()> {
@@ -1741,12 +1715,7 @@ fn conformance_two_socket_auth() -> Result<()> {
         Vec::new(),
     )?;
 
-    run_cmd_ok(
-        fx.cmd()
-            .args(["down", &fx.pool_name, "--run-dir"])
-            .arg(&fx.run_dir),
-    )?;
-    let _ = worker.wait_exit(Duration::from_secs(30))?;
+    stop_pool_cleanly(&fx, &mut worker)?;
     Ok(())
 }
 
@@ -1818,15 +1787,9 @@ fn conformance_systemd_unit() -> Result<()> {
     // `systemctl start` on a `Type=notify` unit blocks strictly until `READY=1`.
     run_cmd_ok(Command::new("systemctl").args(["start", &unit_instance]))?;
 
-    let main_pid_1: u32 = run_cmd_ok(Command::new("systemctl").args([
-        "show",
-        "-p",
-        "MainPID",
-        "--value",
-        &unit_instance,
-    ]))?
-    .parse()
-    .context("parse MainPID after start")?;
+    let main_pid_1: u32 = systemctl_show_prop(&unit_instance, "MainPID")?
+        .parse()
+        .context("parse MainPID after start")?;
     ensure!(main_pid_1 > 0, "expected active MainPID after READY=1");
 
     // Immediately after READY=1: recovery MUST already be done and symlinks MUST exist!
@@ -1853,22 +1816,10 @@ fn conformance_systemd_unit() -> Result<()> {
 
     let deadline = Instant::now() + Duration::from_secs(30);
     let main_pid_2 = loop {
-        let active = run_cmd_ok(Command::new("systemctl").args([
-            "show",
-            "-p",
-            "ActiveState",
-            "--value",
-            &unit_instance,
-        ]))?;
-        let pid: u32 = run_cmd_ok(Command::new("systemctl").args([
-            "show",
-            "-p",
-            "MainPID",
-            "--value",
-            &unit_instance,
-        ]))?
-        .parse()
-        .unwrap_or(0);
+        let active = systemctl_show_prop(&unit_instance, "ActiveState")?;
+        let pid: u32 = systemctl_show_prop(&unit_instance, "MainPID")?
+            .parse()
+            .unwrap_or(0);
         if active == "active" && pid > 0 && pid != main_pid_1 {
             break pid;
         }
@@ -1939,15 +1890,9 @@ fn conformance_systemd_watchdog_wedged_restart() -> Result<()> {
     run_cmd_ok(Command::new("systemctl").arg("daemon-reload"))?;
     run_cmd_ok(Command::new("systemctl").args(["start", &unit_instance]))?;
 
-    let main_pid_1: u32 = run_cmd_ok(Command::new("systemctl").args([
-        "show",
-        "-p",
-        "MainPID",
-        "--value",
-        &unit_instance,
-    ]))?
-    .parse()
-    .context("parse MainPID #1")?;
+    let main_pid_1: u32 = systemctl_show_prop(&unit_instance, "MainPID")?
+        .parse()
+        .context("parse MainPID #1")?;
     let st1 = fx.wait_ready(&guid, Duration::from_secs(30))?;
     let dev_ids: Vec<i32> = st1.vdevs.iter().map(|v| v.dev_id).collect();
 
@@ -1971,31 +1916,13 @@ fn conformance_systemd_watchdog_wedged_restart() -> Result<()> {
 
     let deadline = Instant::now() + Duration::from_secs(35);
     let main_pid_2 = loop {
-        let active = run_cmd_ok(Command::new("systemctl").args([
-            "show",
-            "-p",
-            "ActiveState",
-            "--value",
-            &unit_instance,
-        ]))?;
-        let pid: u32 = run_cmd_ok(Command::new("systemctl").args([
-            "show",
-            "-p",
-            "MainPID",
-            "--value",
-            &unit_instance,
-        ]))?
-        .parse()
-        .unwrap_or(0);
-        let restarts: u32 = run_cmd_ok(Command::new("systemctl").args([
-            "show",
-            "-p",
-            "NRestarts",
-            "--value",
-            &unit_instance,
-        ]))?
-        .parse()
-        .unwrap_or(0);
+        let active = systemctl_show_prop(&unit_instance, "ActiveState")?;
+        let pid: u32 = systemctl_show_prop(&unit_instance, "MainPID")?
+            .parse()
+            .unwrap_or(0);
+        let restarts: u32 = systemctl_show_prop(&unit_instance, "NRestarts")?
+            .parse()
+            .unwrap_or(0);
         if active == "active" && pid > 0 && pid != main_pid_1 && restarts >= 1 {
             break pid;
         }
@@ -2121,14 +2048,7 @@ fn conformance_stop_during_boot_recovery() -> Result<()> {
 
     // First boot: dirty multiple regions, SIGKILL worker so recovery is required.
     run_cmd_ok(Command::new("systemctl").args(["start", &unit_instance]))?;
-    let pid1: u32 = run_cmd_ok(Command::new("systemctl").args([
-        "show",
-        "-p",
-        "MainPID",
-        "--value",
-        &unit_instance,
-    ]))?
-    .parse()?;
+    let pid1: u32 = systemctl_show_prop(&unit_instance, "MainPID")?.parse()?;
     let vdev0 = PathBuf::from("/dev/disk/by-ferraid/stopboot/data-0");
     let mark = vec![0x33u8; 4096];
     for r in 0..8u64 {

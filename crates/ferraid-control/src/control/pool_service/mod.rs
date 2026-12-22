@@ -38,9 +38,9 @@ pub use discovery::{
     KnownPool, discover_all_pools, discover_local_pools, match_pool_in_list, resolve_live_pool,
     resolve_live_pool_from, socket_answers_ping_read_only,
 };
-#[cfg(test)]
-pub(super) use lifecycle::udev_link_lookup;
 pub use lifecycle::{build_status_info, cmd_udev_link, cmd_up_with_outcome, down_pool, is_root};
+#[cfg(any(test, feature = "test-utils"))]
+pub use lifecycle::{cleanup_orphan_runtime_with_backend, udev_link_lookup};
 #[cfg(test)]
 pub(super) use signal::{reset_signal_counter, signalled};
 

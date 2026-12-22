@@ -868,11 +868,33 @@ fn cleanup_orphan_runtime(
     by_ferraid_dir: Option<&Path>,
     lock: &PoolLockGuard,
 ) -> Result<Option<usize>> {
+    cleanup_orphan_runtime_with_backend(
+        run_dir,
+        pool_guid,
+        pool_name,
+        by_ferraid_dir,
+        lock,
+        &array_target::KernelUblkBackend,
+    )
+}
+
+/// Backend-parameterized implementation of [`cleanup_orphan_runtime`] so
+/// host-tier tests execute the exact same `down --force` orphan cleanup path
+/// with [`array_target::MockUblkKernel`].
+pub fn cleanup_orphan_runtime_with_backend(
+    run_dir: &Path,
+    pool_guid: Guid,
+    pool_name: &str,
+    by_ferraid_dir: Option<&Path>,
+    lock: &PoolLockGuard,
+    backend: &dyn array_target::UblkCtrlBackend,
+) -> Result<Option<usize>> {
     let ublk_path = ublk_json_path(run_dir, pool_guid);
     let Some(table) = read_ublk_table(&ublk_path)? else {
         return Ok(None);
     };
-    let deleted = array_target::force_delete_quiesced_vdevs_checked(&table, lock)?;
+    let deleted =
+        array_target::force_delete_quiesced_vdevs_checked_with_backend(&table, lock, backend)?;
     let _ = remove_ublk_table(&ublk_path);
     let _ = remove_runtime_meta(&meta_json_path(run_dir, pool_guid));
     let _ = std::fs::remove_file(admin_sock_path(run_dir, pool_guid));
@@ -1006,7 +1028,7 @@ where
 /// Pure read-only lookup (zero block-device IO): inspect
 /// `<run_dir>/pools/*/ublk.json` and `meta.json` to map `ublkbN` (or
 /// `/dev/ublkbN`) to `(pool_name, member_name)`.
-pub(crate) fn udev_link_lookup(devname: &str, run_dir: &Path) -> Result<Option<(String, String)>> {
+pub fn udev_link_lookup(devname: &str, run_dir: &Path) -> Result<Option<(String, String)>> {
     let base = devname.strip_prefix("/dev/").unwrap_or(devname).trim();
     let Some(num_str) = base.strip_prefix("ublkb") else {
         return Ok(None);

@@ -2241,28 +2241,17 @@ fn p1_3_online_disk_replace_force_overwrites_foreign_xfs_and_gpt_while_unforced_
     stop_clean(boot);
 }
 
-#[test]
-fn p1_4_on_replace_preflight_failure_preserves_old_replica_in_config_manager() {
-    let fx = create_gpt_fixture("p1_4_preflight", "prefpool");
-    let file_len = fs::metadata(&fx.d0).unwrap().len();
-    let mut opts = StartOptions::for_pool("prefpool");
-    opts.host_config_dirs = vec![fx.pools_dir.clone()];
-
-    let mut doorbell_buf = Box::new(0u64);
-    let reactor = UringReactor::new(64).unwrap();
-    let exe = Rc::new(smol::LocalExecutor::new());
-    let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
-
-    let boot = assemble_core(
-        &[fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
-        &opts,
-        &reactor,
-        &exe,
-        &channel,
-        &mut doorbell_buf,
-    )
-    .unwrap();
-
+/// Build an in-process [`CoordState`] on caller-owned reactor/executor/doorbell
+/// (with initial recovery aborted) for deterministic unreconciled-state tests.
+pub(super) fn build_inprocess_coord_state(
+    devices: &[PathBuf],
+    opts: &StartOptions,
+    reactor: &UringReactor,
+    exe: &Rc<smol::LocalExecutor<'static>>,
+    channel: &Arc<DoorbellChannel<CoordMsg>>,
+    doorbell_buf: &mut Box<u64>,
+) -> Rc<CoordState> {
+    let boot = assemble_core(devices, opts, reactor, exe, channel, doorbell_buf).unwrap();
     let n_parity = boot.info.meta.members_of(MemberRole::Parity).count();
     let granule_size = boot.core.layout().granule_size();
     let region_size = boot.core.layout().region_size();
@@ -2293,9 +2282,9 @@ fn p1_4_on_replace_preflight_failure_preserves_old_replica_in_config_manager() {
     );
     let jobs = JobRegistry::new(granule_size, region_size);
     jobs.recovery.abort();
-    let state = Rc::new(CoordState {
+    Rc::new(CoordState {
         core: boot.core,
-        exe: Rc::clone(&exe),
+        exe: Rc::clone(exe),
         reactor: reactor.clone(),
         doorbell: channel.doorbell(),
         inflight: Rc::new(Cell::new(0usize)),
@@ -2309,7 +2298,28 @@ fn p1_4_on_replace_preflight_failure_preserves_old_replica_in_config_manager() {
         shutdown_flag: Rc::new(Cell::new(false)),
         attached_vdevs: RefCell::new(Vec::new()),
         user_recovery_unavailable: Cell::new(false),
-    });
+    })
+}
+
+#[test]
+fn p1_4_on_replace_preflight_failure_preserves_old_replica_in_config_manager() {
+    let fx = create_gpt_fixture("p1_4_preflight", "prefpool");
+    let file_len = fs::metadata(&fx.d0).unwrap().len();
+    let mut opts = StartOptions::for_pool("prefpool");
+    opts.host_config_dirs = vec![fx.pools_dir.clone()];
+
+    let mut doorbell_buf = Box::new(0u64);
+    let reactor = UringReactor::new(64).unwrap();
+    let exe = Rc::new(smol::LocalExecutor::new());
+    let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+    let state = build_inprocess_coord_state(
+        &[fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
+        &opts,
+        &reactor,
+        &exe,
+        &channel,
+        &mut doorbell_buf,
+    );
 
     let (_, d0_guid, _) = state.resolve("data-0").unwrap();
     let d0_pu = ferraid_core::meta::PayloadPartUuid::try_new(d0_guid).unwrap();
@@ -2379,171 +2389,6 @@ fn p1_4_on_replace_preflight_failure_preserves_old_replica_in_config_manager() {
     );
 
     // Drain any armed doorbell before dropping `doorbell_buf` / `reactor`.
-    reactor.cancel_and_drain();
-}
-
-#[test]
-fn reattach_after_unreconciled_runtime_failure_releases_config_replica_and_persists_failed() {
-    let fx = create_gpt_fixture("reattach_unreconciled", "reattfail");
-    let mut opts = StartOptions::for_pool("reattfail");
-    opts.host_config_dirs = vec![fx.pools_dir.clone()];
-
-    let mut doorbell_buf = Box::new(0u64);
-    let reactor = UringReactor::new(64).unwrap();
-    let exe = Rc::new(smol::LocalExecutor::new());
-    let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
-
-    let boot = assemble_core(
-        &[fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
-        &opts,
-        &reactor,
-        &exe,
-        &channel,
-        &mut doorbell_buf,
-    )
-    .unwrap();
-
-    let n_parity = boot.info.meta.members_of(MemberRole::Parity).count();
-    let granule_size = boot.core.layout().granule_size();
-    let region_size = boot.core.layout().region_size();
-    let boot_host_paths = boot.config.host_paths();
-    let placeholder_metadata = config::compute_metadata_status(
-        boot.info.meta.config_placement,
-        boot.config.disk_replica_count(),
-        &boot_host_paths,
-        &boot.boot_ctx.intent_log_dir,
-    );
-    let peek = PeekHandle::new(CoreSnapshot::placeholder(
-        boot.boot_ctx.boot_id,
-        boot.boot_ctx.started_at,
-        &boot.info.meta,
-        boot.info.seqno,
-        boot.core.stats(),
-        granule_size,
-        region_size,
-        boot.boot_ctx.parity_cover,
-        placeholder_metadata,
-        boot.boot_ctx.read_only,
-    ));
-    let transitions = TransitionTracker::new(
-        ArrayState::Healthy,
-        boot.core.failed_disk_count(),
-        n_parity,
-        boot.core.intent_degraded_count(),
-    );
-    let jobs = JobRegistry::new(granule_size, region_size);
-    jobs.recovery.abort();
-    let state = Rc::new(CoordState {
-        core: boot.core,
-        exe: Rc::clone(&exe),
-        reactor: reactor.clone(),
-        doorbell: channel.doorbell(),
-        inflight: Rc::new(Cell::new(0usize)),
-        config: boot.config,
-        members: RefCell::new(boot.members),
-        jobs,
-        transitions,
-        boot: boot.boot_ctx,
-        peek,
-        dev_telemetry: boot.dev_telemetry,
-        shutdown_flag: Rc::new(Cell::new(false)),
-        attached_vdevs: RefCell::new(Vec::new()),
-        user_recovery_unavailable: Cell::new(false),
-    });
-
-    let (_, p0_guid, _) = state.resolve("parity-0").unwrap();
-    let p0_pu = ferraid_core::meta::PayloadPartUuid::try_new(p0_guid).unwrap();
-    let (init_doc, init_seqno) = state.config.current();
-    assert_eq!(state.config.disk_replica_count(), 3);
-    assert!(state.config.contains_disk_replica(p0_pu));
-    assert_eq!(
-        init_doc.member(p0_pu).unwrap().state,
-        ferraid_core::meta::MemberState::Ok
-    );
-
-    // Simulate runtime failure before the 2 s reconciler runs: `parity-0` is
-    // Failed in ArrayCore while its GPT metadata replica is still tracked and
-    // held exclusively by `ConfigManager`.
-    state.core.fail_disk(DiskRef::Parity(0));
-
-    let (done_tx, done_rx) = mpsc::channel();
-    state.dispatch_authorized_action(
-        AuthorizedAction::DiskReattach {
-            disk: "parity-0".into(),
-        },
-        done_tx,
-    );
-
-    let accept_deadline = Instant::now() + Duration::from_secs(30);
-    let res = loop {
-        assert!(
-            Instant::now() < accept_deadline,
-            "DiskReattach reply did not arrive within 30s"
-        );
-        while exe.try_tick() {}
-        if let Ok(r) = done_rx.try_recv() {
-            break r;
-        }
-        if reactor.submit_and_drain().unwrap() {
-            reactor
-                .arm_doorbell(
-                    channel.eventfd_raw(),
-                    &mut *doorbell_buf as *mut u64 as *mut u8,
-                )
-                .unwrap();
-        }
-    };
-    assert!(
-        matches!(
-            res,
-            Ok(super::mailbox::ExecuteOutcome::Accepted {
-                job: Some(ferraid_core::array::OpKind::Rebuild)
-            })
-        ),
-        "expected DiskReattach to be accepted and start rebuild, got {res:?}"
-    );
-
-    // Wait for rebuild completion on the local executor + reactor.
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        assert!(
-            Instant::now() < deadline,
-            "reattach rebuild did not complete within 60s"
-        );
-        while exe.try_tick() {}
-        if !state.jobs.rebuild.running() {
-            break;
-        }
-        if reactor.submit_and_drain().unwrap() {
-            reactor
-                .arm_doorbell(
-                    channel.eventfd_raw(),
-                    &mut *doorbell_buf as *mut u64 as *mut u8,
-                )
-                .unwrap();
-        }
-    }
-    while exe.try_tick() {}
-
-    let (final_doc, final_seqno) = state.config.current();
-    assert!(
-        final_seqno >= init_seqno + 2,
-        "expected Failed persist + Ok completion commits (init {init_seqno}, final {final_seqno})"
-    );
-    let p0_health = state
-        .core
-        .health()
-        .into_iter()
-        .find(|&(d, _)| d == DiskRef::Parity(0))
-        .map(|(_, h)| h);
-    assert_eq!(p0_health, Some(DiskHealth::Healthy));
-    assert_eq!(
-        final_doc.member(p0_pu).unwrap().state,
-        ferraid_core::meta::MemberState::Ok
-    );
-    assert!(state.config.contains_disk_replica(p0_pu));
-    assert_eq!(state.config.disk_replica_count(), 3);
-
     reactor.cancel_and_drain();
 }
 

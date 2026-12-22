@@ -17,22 +17,20 @@ use std::time::{Duration, Instant};
 
 use ferraid_core::array::{DiskHealth, OpKind};
 use ferraid_core::disk_ref::DiskRef;
-use ferraid_core::meta::{MemberRole, MemberState, PayloadPartUuid};
+use ferraid_core::meta::{MemberState, PayloadPartUuid};
 use ferraid_proto::rpc::{ConfirmFlags, JobAction, PlanAction};
 use ferraid_proto::status::{ArrayState, CompletedJob, JobTerminalState};
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
 use rand_chacha::rand_core::SeedableRng;
 
-use super::boot::{StartOptions, assemble_core};
-use super::jobs::JobRegistry;
+use super::boot::StartOptions;
 use super::mailbox::{AuthorizedAction, CoordMsg, DoorbellChannel, ExecuteOutcome};
-use super::peek::{CoreSnapshot, PeekHandle, TransitionTracker};
 use super::tests::{
-    create_gpt_fixture_sized, create_sealable_memfd, flush_vdev, read_vdev, stop_clean,
-    wait_rebuild_done, write_vdev,
+    build_inprocess_coord_state, create_gpt_fixture_sized, create_sealable_memfd, flush_vdev,
+    read_vdev, stop_clean, wait_rebuild_done, write_vdev,
 };
-use super::{CoordHandle, CoordState, config, spawn_with_options};
+use super::{CoordHandle, spawn_with_options};
 use crate::disk::host_config::CONFIG_IMG_FILENAME;
 use crate::io::uring_dev::UringReactor;
 use crate::test_support::make_sparse;
@@ -389,68 +387,21 @@ fn coordinator_unreconciled_fail_reattach_matrix() {
         let reactor = UringReactor::new(64).unwrap();
         let exe = Rc::new(smol::LocalExecutor::new());
         let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
-
-        let boot = assemble_core(
+        let state = build_inprocess_coord_state(
             &[fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
             &opts,
             &reactor,
             &exe,
             &channel,
             &mut doorbell_buf,
-        )
-        .unwrap();
-
-        let n_parity = boot.info.meta.members_of(MemberRole::Parity).count();
-        let granule_size = boot.core.layout().granule_size();
-        let region_size = boot.core.layout().region_size();
-        let boot_host_paths = boot.config.host_paths();
-        let placeholder_metadata = config::compute_metadata_status(
-            boot.info.meta.config_placement,
-            boot.config.disk_replica_count(),
-            &boot_host_paths,
-            &boot.boot_ctx.intent_log_dir,
         );
-        let peek = PeekHandle::new(CoreSnapshot::placeholder(
-            boot.boot_ctx.boot_id,
-            boot.boot_ctx.started_at,
-            &boot.info.meta,
-            boot.info.seqno,
-            boot.core.stats(),
-            granule_size,
-            region_size,
-            boot.boot_ctx.parity_cover,
-            placeholder_metadata,
-            boot.boot_ctx.read_only,
-        ));
-        let transitions = TransitionTracker::new(
-            ArrayState::Healthy,
-            boot.core.failed_disk_count(),
-            n_parity,
-            boot.core.intent_degraded_count(),
-        );
-        let jobs = JobRegistry::new(granule_size, region_size);
-        jobs.recovery.abort();
-        let state = Rc::new(CoordState {
-            core: boot.core,
-            exe: Rc::clone(&exe),
-            reactor: reactor.clone(),
-            doorbell: channel.doorbell(),
-            inflight: Rc::new(std::cell::Cell::new(0usize)),
-            config: boot.config,
-            members: std::cell::RefCell::new(boot.members),
-            jobs,
-            transitions,
-            boot: boot.boot_ctx,
-            peek,
-            dev_telemetry: boot.dev_telemetry,
-            shutdown_flag: Rc::new(std::cell::Cell::new(false)),
-            attached_vdevs: std::cell::RefCell::new(Vec::new()),
-            user_recovery_unavailable: std::cell::Cell::new(false),
-        });
 
         let (_, guid, _) = state.resolve(label).unwrap();
         let pu = PayloadPartUuid::try_new(guid).unwrap();
-        let (_, init_seqno) = state.config.current();
+        let (init_doc, init_seqno) = state.config.current();
+        assert_eq!(state.config.disk_replica_count(), 3);
+        assert!(state.config.contains_disk_replica(pu));
+        assert_eq!(init_doc.member(pu).unwrap().state, MemberState::Ok);
 
         state.core.fail_disk(dref);
         let (done_tx, done_rx) = mpsc::channel();
@@ -502,6 +453,13 @@ fn coordinator_unreconciled_fail_reattach_matrix() {
 
         let (final_doc, final_seqno) = state.config.current();
         assert!(final_seqno >= init_seqno + 2);
+        let health = state
+            .core
+            .health()
+            .into_iter()
+            .find(|&(d, _)| d == dref)
+            .map(|(_, h)| h);
+        assert_eq!(health, Some(DiskHealth::Healthy));
         assert_eq!(final_doc.member(pu).unwrap().state, MemberState::Ok);
         assert!(state.config.contains_disk_replica(pu));
         assert_eq!(state.config.disk_replica_count(), 3);

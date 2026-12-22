@@ -13,12 +13,16 @@
 //!   creation.
 
 use std::cell::{Cell, RefCell};
+#[cfg(any(test, feature = "test-utils"))]
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
+#[cfg(any(test, feature = "test-utils"))]
+use std::sync::Mutex;
 use std::task::{Context as TaskContext, Poll, Waker};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -505,23 +509,418 @@ fn verify_quiesced_vdev_params(
     Ok(())
 }
 
+/// Parameters for spawning or user-recovering one ublk data vdev through
+/// [`UblkCtrlBackend`].
+pub struct UblkVdevSpawnParams {
+    pub vdev: usize,
+    pub size_bytes: u64,
+    pub io_align: u32,
+    pub read_only: bool,
+    pub recover_dev_id: Option<i32>,
+    pub coord: CoordHandle,
+    pub bridge: Arc<QueueBridge>,
+    pub guest_telemetry: Arc<AtomicIoClassHist>,
+}
+
+/// Result of spawning or recovering one ublk data vdev through
+/// [`UblkCtrlBackend::spawn_vdev`].
+pub struct SpawnedUblkVdev {
+    pub dev_id: i32,
+    pub user_recovery_unavailable: bool,
+    pub thread: Option<JoinHandle<()>>,
+}
+
+/// Cold control-plane seam abstracting kernel `ublk_drv` control operations
+/// (`read_dev_info` / `get_params`, device attach / user-recovery, and
+/// two-phase `kill_dev` + `del_dev_async` teardown).
+///
+/// Never used on the I/O hot path (`VdQueueHandler` and `run_ublk_queue`
+/// remain strictly monomorphized).
+pub trait UblkCtrlBackend: Send + Sync {
+    /// Query a kernel ublk device's current state (`UBLK_S_DEV_*`) and basic
+    /// geometry/attribute params.
+    fn read_dev_state_and_params(
+        &self,
+        dev_id: i32,
+    ) -> std::result::Result<(u16, libublk::sys::ublk_params), String>;
+
+    /// Spawn a fresh ublk data vdev or reattach a quiesced device via
+    /// `UBLK_F_USER_RECOVERY`, invoking `on_pre_start(dev_id)` strictly BEFORE
+    /// exposing `/dev/ublkb<dev_id>` when user recovery is available.
+    fn spawn_vdev(
+        &self,
+        params: UblkVdevSpawnParams,
+        on_pre_start: Box<dyn FnOnce(i32) + Send>,
+    ) -> Result<SpawnedUblkVdev>;
+
+    /// Pass 1 of two-phase teardown: stop queue / unblock quiesced I/O.
+    fn kill_dev(&self, dev_id: i32) -> std::result::Result<(), libublk::UblkError>;
+
+    /// Pass 2 of two-phase teardown: asynchronously delete the ublk device.
+    fn del_dev(&self, dev_id: i32) -> std::result::Result<(), libublk::UblkError>;
+}
+
+/// Production [`UblkCtrlBackend`] talking directly to `/dev/ublk-control`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct KernelUblkBackend;
+
+impl UblkCtrlBackend for KernelUblkBackend {
+    fn read_dev_state_and_params(
+        &self,
+        dev_id: i32,
+    ) -> std::result::Result<(u16, libublk::sys::ublk_params), String> {
+        let ctrl = UblkCtrl::new_simple(dev_id)
+            .map_err(|e| format!("open ublk control for id {dev_id}: {e}"))?;
+        ctrl.read_dev_info()
+            .map_err(|e| format!("read_dev_info for ublk {dev_id}: {e}"))?;
+        let state = ctrl.dev_info().state;
+        let mut params = libublk::sys::ublk_params::default();
+        ctrl.get_params(&mut params)
+            .map_err(|e| format!("get_params for ublk {dev_id}: {e}"))?;
+        Ok((state, params))
+    }
+
+    fn spawn_vdev(
+        &self,
+        params: UblkVdevSpawnParams,
+        on_pre_start: Box<dyn FnOnce(i32) + Send>,
+    ) -> Result<SpawnedUblkVdev> {
+        let ((dev_id, user_recovery_unavailable), thread) = spawn_vdev_device(
+            params.vdev,
+            params.size_bytes,
+            params.io_align,
+            params.read_only,
+            params.recover_dev_id,
+            params.coord,
+            params.bridge,
+            params.guest_telemetry,
+            on_pre_start,
+        )?;
+        Ok(SpawnedUblkVdev {
+            dev_id,
+            user_recovery_unavailable,
+            thread: Some(thread),
+        })
+    }
+
+    fn kill_dev(&self, dev_id: i32) -> std::result::Result<(), libublk::UblkError> {
+        let ctrl = UblkCtrl::new_simple(dev_id)?;
+        ctrl.kill_dev().map(|_| ())
+    }
+
+    fn del_dev(&self, dev_id: i32) -> std::result::Result<(), libublk::UblkError> {
+        let ctrl = UblkCtrl::new_simple(dev_id)?;
+        super::del_dev_async_with_fallback(&ctrl, dev_id).map(|_| ())
+    }
+}
+
+/// Lifecycle state of a simulated kernel ublk device inside [`MockUblkKernel`].
+#[cfg(any(test, feature = "test-utils"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MockUblkDevState {
+    Live,
+    Quiesced,
+    /// `kill_dev` has unblocked the device; awaiting Pass 2 `del_dev`.
+    Killed,
+}
+
+/// Snapshot of one simulated kernel ublk device inside [`MockUblkKernel`].
+#[cfg(any(test, feature = "test-utils"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MockUblkDev {
+    pub dev_id: i32,
+    pub state: MockUblkDevState,
+    pub size_bytes: u64,
+    pub read_only: bool,
+    pub io_align: u32,
+    pub reattached: bool,
+    pub user_recovery: bool,
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+#[derive(Debug, Default)]
+struct MockUblkState {
+    next_dev_id: i32,
+    devices: BTreeMap<i32, MockUblkDev>,
+    deleted_count: usize,
+    user_recovery_unavailable: bool,
+    fail_recover_dev_id: Option<i32>,
+    fail_del_once: Option<(i32, i32)>,
+}
+
+/// Deterministic in-memory mock of Linux `ublk_drv` control state for
+/// host-tier pool lifecycle testing and fuzzing without root or `/dev/ublk*`.
+#[cfg(any(test, feature = "test-utils"))]
+#[derive(Debug, Default)]
+pub struct MockUblkKernel {
+    inner: Mutex<MockUblkState>,
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl MockUblkKernel {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Simulate `SIGKILL` of the worker serving this pool: every `Live`
+    /// user-recovery vdev transitions to `Quiesced` (leaving runtime files and
+    /// symlinks on disk untouched); non-recovery vdevs are dropped by the
+    /// kernel.
+    pub fn sigkill_pool(&self) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut to_remove = Vec::new();
+        for (&id, dev) in st.devices.iter_mut() {
+            if dev.state == MockUblkDevState::Live {
+                if dev.user_recovery {
+                    dev.state = MockUblkDevState::Quiesced;
+                } else {
+                    to_remove.push(id);
+                }
+            }
+        }
+        for id in to_remove {
+            st.devices.remove(&id);
+            st.deleted_count += 1;
+        }
+    }
+
+    /// Fault injection: remove a single `Quiesced` device out-of-band (leaving
+    /// `ublk.json` stale/partial on disk).
+    pub fn drop_quiesced_device(&self, dev_id: i32) -> bool {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st
+            .devices
+            .get(&dev_id)
+            .is_some_and(|d| d.state == MockUblkDevState::Quiesced)
+        {
+            st.devices.remove(&dev_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Fault injection: cause the next `UBLK_DEV_F_RECOVER_DEV` attempt on
+    /// `dev_id` to fail without transitioning the device out of `Quiesced`.
+    pub fn inject_fail_recover_for(&self, dev_id: i32) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.fail_recover_dev_id = Some(dev_id);
+    }
+
+    /// Fault injection: cause the next `del_dev(dev_id)` call to fail once
+    /// with negative `errno` (e.g. `-libc::EBUSY` or `-libc::EPERM`).
+    pub fn inject_fail_del_once(&self, dev_id: i32, neg_errno: i32) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.fail_del_once = Some((dev_id, neg_errno));
+    }
+
+    /// Fault injection: simulate an older kernel lacking `UBLK_F_USER_RECOVERY`.
+    pub fn set_user_recovery_unavailable(&self, unavailable: bool) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.user_recovery_unavailable = unavailable;
+    }
+
+    pub fn get(&self, dev_id: i32) -> Option<MockUblkDev> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .devices
+            .get(&dev_id)
+            .cloned()
+    }
+
+    pub fn devices(&self) -> Vec<MockUblkDev> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .devices
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    pub fn live_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .devices
+            .values()
+            .filter(|d| d.state == MockUblkDevState::Live)
+            .count()
+    }
+
+    pub fn quiesced_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .devices
+            .values()
+            .filter(|d| d.state == MockUblkDevState::Quiesced)
+            .count()
+    }
+
+    pub fn total_device_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .devices
+            .len()
+    }
+
+    pub fn deleted_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .deleted_count
+    }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl UblkCtrlBackend for MockUblkKernel {
+    fn read_dev_state_and_params(
+        &self,
+        dev_id: i32,
+    ) -> std::result::Result<(u16, libublk::sys::ublk_params), String> {
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let dev = st
+            .devices
+            .get(&dev_id)
+            .ok_or_else(|| format!("mock ublk {dev_id} not found (ENODEV)"))?;
+        let state = match dev.state {
+            MockUblkDevState::Live => libublk::sys::UBLK_S_DEV_LIVE as u16,
+            MockUblkDevState::Quiesced => libublk::sys::UBLK_S_DEV_QUIESCED as u16,
+            MockUblkDevState::Killed => libublk::sys::UBLK_S_DEV_DEAD as u16,
+        };
+        let lbs_shift = logical_bs_shift_for_io_align(dev.io_align);
+        let pbs_shift = lbs_shift.max(12);
+        let extra_attrs = if dev.read_only {
+            libublk::sys::UBLK_ATTR_READ_ONLY
+        } else {
+            0
+        };
+        let params = super::basic_ublk_params(
+            dev.size_bytes,
+            524_288,
+            lbs_shift,
+            pbs_shift,
+            pbs_shift,
+            extra_attrs,
+        );
+        Ok((state, params))
+    }
+
+    fn spawn_vdev(
+        &self,
+        params: UblkVdevSpawnParams,
+        on_pre_start: Box<dyn FnOnce(i32) + Send>,
+    ) -> Result<SpawnedUblkVdev> {
+        if let Some(dev_id) = params.recover_dev_id {
+            {
+                let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if st.fail_recover_dev_id == Some(dev_id) {
+                    st.fail_recover_dev_id = None;
+                    anyhow::bail!("injected UBLK_DEV_F_RECOVER_DEV failure for ublk {dev_id}");
+                }
+                let dev = st
+                    .devices
+                    .get(&dev_id)
+                    .ok_or_else(|| anyhow::anyhow!("mock ublk {dev_id} not found for recovery"))?;
+                anyhow::ensure!(
+                    dev.state == MockUblkDevState::Quiesced,
+                    "mock ublk {dev_id} is not quiesced ({:?})",
+                    dev.state
+                );
+            }
+            on_pre_start(dev_id);
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let dev = st
+                .devices
+                .get_mut(&dev_id)
+                .ok_or_else(|| anyhow::anyhow!("mock ublk {dev_id} vanished during recovery"))?;
+            dev.state = MockUblkDevState::Live;
+            dev.reattached = true;
+            return Ok(SpawnedUblkVdev {
+                dev_id,
+                user_recovery_unavailable: false,
+                thread: None,
+            });
+        }
+
+        let (dev_id, unavail) = {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let id = st.next_dev_id;
+            st.next_dev_id += 1;
+            (id, st.user_recovery_unavailable)
+        };
+        if !unavail {
+            on_pre_start(dev_id);
+        }
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.devices.insert(
+            dev_id,
+            MockUblkDev {
+                dev_id,
+                state: MockUblkDevState::Live,
+                size_bytes: params.size_bytes,
+                read_only: params.read_only,
+                io_align: params.io_align,
+                reattached: false,
+                user_recovery: !unavail,
+            },
+        );
+        Ok(SpawnedUblkVdev {
+            dev_id,
+            user_recovery_unavailable: unavail,
+            thread: None,
+        })
+    }
+
+    fn kill_dev(&self, dev_id: i32) -> std::result::Result<(), libublk::UblkError> {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(dev) = st.devices.get_mut(&dev_id) else {
+            return Err(libublk::UblkError::UringIOError(-libc::ENODEV));
+        };
+        // Mirrors `spawn_ublk_device`: clean kill of a live fresh (`ADD_DEV`)
+        // device unwinds `run_target` and deletes the device before the queue
+        // thread joins; quiesced or `RECOVER_DEV` devices stay until Pass 2
+        // `del_dev`.
+        if dev.state == MockUblkDevState::Live && !dev.reattached {
+            st.devices.remove(&dev_id);
+            st.deleted_count += 1;
+        } else {
+            dev.state = MockUblkDevState::Killed;
+        }
+        Ok(())
+    }
+
+    fn del_dev(&self, dev_id: i32) -> std::result::Result<(), libublk::UblkError> {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((target, neg_errno)) = st.fail_del_once
+            && target == dev_id
+        {
+            st.fail_del_once = None;
+            return Err(libublk::UblkError::UringIOError(neg_errno));
+        }
+        if st.devices.remove(&dev_id).is_some() {
+            st.deleted_count += 1;
+            Ok(())
+        } else {
+            Err(libublk::UblkError::UringIOError(-libc::ENODEV))
+        }
+    }
+}
+
 /// Probe a single kernel ublk device `dev_id` and confirm it is currently
 /// `UBLK_S_DEV_QUIESCED` with byte size, `UBLK_ATTR_READ_ONLY` flag, and
 /// `logical_bs_shift` matching the expected vdev geometry and mode.
 fn probe_quiesced_vdev(
+    backend: &dyn UblkCtrlBackend,
     dev_id: i32,
     expected_size_bytes: u64,
     expected_read_only: bool,
     expected_io_align: u32,
 ) -> Result<(), String> {
-    let ctrl = UblkCtrl::new_simple(dev_id)
-        .map_err(|e| format!("open ublk control for id {dev_id}: {e}"))?;
-    ctrl.read_dev_info()
-        .map_err(|e| format!("read_dev_info for ublk {dev_id}: {e}"))?;
-    let state = ctrl.dev_info().state;
-    let mut params = libublk::sys::ublk_params::default();
-    ctrl.get_params(&mut params)
-        .map_err(|e| format!("get_params for ublk {dev_id}: {e}"))?;
+    let (state, params) = backend.read_dev_state_and_params(dev_id)?;
     verify_quiesced_vdev_params(
         dev_id,
         state,
@@ -536,32 +935,24 @@ fn probe_quiesced_vdev(
 /// 1. Pass 1: `kill_dev()` across ALL `kill_ids` so every queue unblocks.
 /// 2. Run `between_kill_and_del()` (e.g. joining `dev_threads`, which already
 ///    deletes fresh `UBLK_DEV_F_ADD_DEV` devices asynchronously before drop).
-/// 3. Pass 2: `del_dev_async_with_fallback()` across `del_ids`.
+/// 3. Pass 2: `del_dev()` across `del_ids`.
 ///
 /// Returns `(killed, deleted, del_errors)` where `del_errors` collects any
 /// non-`ENODEV`/`ENOENT` deletion failures (e.g., `EPERM`, `EBUSY`).
 fn teardown_ublk_devices(
+    backend: &dyn UblkCtrlBackend,
     kill_ids: &[i32],
     del_ids: &[i32],
     between_kill_and_del: impl FnOnce(),
 ) -> (usize, usize, Vec<(i32, libublk::UblkError)>) {
     let mut killed = 0usize;
-    let mut cached_ctrls: Vec<(i32, UblkCtrl)> = Vec::new();
     for &dev_id in kill_ids {
         if dev_id < 0 {
             continue;
         }
-        match UblkCtrl::new_simple(dev_id) {
-            Ok(ctrl) => {
-                match ctrl.kill_dev() {
-                    Ok(_) => killed += 1,
-                    Err(e) => log::debug!("teardown ublk {dev_id}: kill_dev: {e}"),
-                }
-                if del_ids.contains(&dev_id) {
-                    cached_ctrls.push((dev_id, ctrl));
-                }
-            }
-            Err(e) => log::debug!("teardown ublk {dev_id}: open ctrl: {e}"),
+        match backend.kill_dev(dev_id) {
+            Ok(()) => killed += 1,
+            Err(e) => log::debug!("teardown ublk {dev_id}: kill_dev: {e}"),
         }
     }
 
@@ -573,24 +964,10 @@ fn teardown_ublk_devices(
         if dev_id < 0 {
             continue;
         }
-        let res = if let Some((_, ctrl)) = cached_ctrls.iter().find(|(id, _)| *id == dev_id) {
-            super::del_dev_async_with_fallback(ctrl, dev_id)
-        } else {
-            match UblkCtrl::new_simple(dev_id) {
-                Ok(ctrl) => super::del_dev_async_with_fallback(&ctrl, dev_id),
-                Err(e) => {
-                    log::debug!("teardown ublk {dev_id}: open ctrl for del: {e}");
-                    if !super::is_ublk_not_found(&e) {
-                        del_errors.push((dev_id, e));
-                    }
-                    continue;
-                }
-            }
-        };
-        match res {
-            Ok(_) => deleted += 1,
+        match backend.del_dev(dev_id) {
+            Ok(()) => deleted += 1,
             Err(e) => {
-                log::debug!("teardown ublk {dev_id}: del_dev_async: {e}");
+                log::debug!("teardown ublk {dev_id}: del_dev: {e}");
                 if !super::is_ublk_not_found(&e) {
                     del_errors.push((dev_id, e));
                 }
@@ -600,7 +977,11 @@ fn teardown_ublk_devices(
     (killed, deleted, del_errors)
 }
 
-fn teardown_attached_vdevs(vdevs: &[VdevInfo], dev_threads: &mut Vec<JoinHandle<()>>) {
+fn teardown_attached_vdevs(
+    backend: &dyn UblkCtrlBackend,
+    vdevs: &[VdevInfo],
+    dev_threads: &mut Vec<JoinHandle<()>>,
+) {
     let kill_ids: Vec<i32> = vdevs.iter().map(|v| v.dev_id).collect();
     // Fresh (`UBLK_DEV_F_ADD_DEV`) devices already ran `del_dev_async_with_fallback`
     // inside `spawn_ublk_device` before `UblkCtrl` dropped; only reattached
@@ -610,7 +991,7 @@ fn teardown_attached_vdevs(vdevs: &[VdevInfo], dev_threads: &mut Vec<JoinHandle<
         .filter(|v| v.reattached)
         .map(|v| v.dev_id)
         .collect();
-    teardown_ublk_devices(&kill_ids, &del_ids, || {
+    teardown_ublk_devices(backend, &kill_ids, &del_ids, || {
         for t in dev_threads.drain(..) {
             let _ = t.join();
         }
@@ -634,7 +1015,7 @@ pub fn force_delete_quiesced_vdevs(
     table: &UblkRecoveryTable,
     _lock: &crate::disk::pool_lock::PoolLockGuard,
 ) -> usize {
-    force_delete_quiesced_vdevs_inner(table)
+    force_delete_quiesced_vdevs_inner(&KernelUblkBackend, table)
 }
 
 /// Like [`force_delete_quiesced_vdevs`], returning an error if any device
@@ -642,9 +1023,18 @@ pub fn force_delete_quiesced_vdevs(
 /// `EBUSY`), so callers keep `ublk.json` intact for retry (`F-6`).
 pub fn force_delete_quiesced_vdevs_checked(
     table: &UblkRecoveryTable,
-    _lock: &crate::disk::pool_lock::PoolLockGuard,
+    lock: &crate::disk::pool_lock::PoolLockGuard,
 ) -> Result<usize> {
-    let (deleted, mut del_errors) = force_delete_quiesced_vdevs_report(table);
+    force_delete_quiesced_vdevs_checked_with_backend(table, lock, &KernelUblkBackend)
+}
+
+/// Backend-parameterized implementation of [`force_delete_quiesced_vdevs_checked`].
+pub fn force_delete_quiesced_vdevs_checked_with_backend(
+    table: &UblkRecoveryTable,
+    _lock: &crate::disk::pool_lock::PoolLockGuard,
+    backend: &dyn UblkCtrlBackend,
+) -> Result<usize> {
+    let (deleted, mut del_errors) = force_delete_quiesced_vdevs_report(backend, table);
     if !del_errors.is_empty() {
         let failed_count = del_errors.len();
         let detail = del_errors
@@ -668,11 +1058,15 @@ pub fn force_delete_quiesced_vdevs_checked(
     Ok(deleted)
 }
 
-fn force_delete_quiesced_vdevs_inner(table: &UblkRecoveryTable) -> usize {
-    force_delete_quiesced_vdevs_report(table).0
+fn force_delete_quiesced_vdevs_inner(
+    backend: &dyn UblkCtrlBackend,
+    table: &UblkRecoveryTable,
+) -> usize {
+    force_delete_quiesced_vdevs_report(backend, table).0
 }
 
 fn force_delete_quiesced_vdevs_report(
+    backend: &dyn UblkCtrlBackend,
     table: &UblkRecoveryTable,
 ) -> (usize, Vec<(i32, libublk::UblkError)>) {
     let ids: Vec<i32> = table
@@ -681,7 +1075,7 @@ fn force_delete_quiesced_vdevs_report(
         .filter(|e| e.dev_id >= 0)
         .map(|e| e.dev_id)
         .collect();
-    let (killed, deleted, del_errors) = teardown_ublk_devices(&ids, &ids, || {});
+    let (killed, deleted, del_errors) = teardown_ublk_devices(backend, &ids, &ids, || {});
 
     if !table.devices.is_empty() {
         log::info!(
@@ -715,6 +1109,7 @@ pub struct ArrayHandle {
     pub reattached_vdevs: usize,
     ublk_json_path: Option<PathBuf>,
     symlink_base_dir: Option<PathBuf>,
+    backend: Arc<dyn UblkCtrlBackend>,
 }
 
 /// Poll a background job of `op_kind` until it leaves `ArrayStatus::ops` and
@@ -847,6 +1242,21 @@ impl ArrayHandle {
         self.do_stop_with_phases(on_phase)
     }
 
+    /// Simulate an abrupt `SIGKILL` of the worker in host-tier tests: shut down
+    /// the coordinator thread WITHOUT settling parity/intent logs, WITHOUT
+    /// tearing down ublk devices, and WITHOUT removing `ublk.json` or symlinks.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn simulate_sigkill_for_test(mut self) {
+        self.vdevs.clear();
+        self.dev_threads.clear();
+        self.ublk_json_path = None;
+        self.symlink_base_dir = None;
+        if let Some(join) = self.coord_join.take() {
+            self.coord.shutdown();
+            let _ = join.join();
+        }
+    }
+
     fn do_stop_with_phases(&mut self, mut on_phase: impl FnMut(StopPhaseKind, &str)) -> Result<()> {
         if self.coord_join.is_none() && self.dev_threads.is_empty() {
             return Ok(());
@@ -865,7 +1275,7 @@ impl ArrayHandle {
                 &format!("draining {} ublk device(s)", self.vdevs.len()),
             );
             log::info!("stop: draining ublk queue threads");
-            teardown_attached_vdevs(&self.vdevs, &mut self.dev_threads);
+            teardown_attached_vdevs(&*self.backend, &self.vdevs, &mut self.dev_threads);
         }
 
         if let Some(join) = self.coord_join.take() {
@@ -966,6 +1376,18 @@ pub fn attach_or_recover_vdevs(
     outcome: coordinator::RecoveryOutcome,
     recovery_ctx: Option<UblkRecoveryContext>,
 ) -> Result<ArrayHandle> {
+    attach_or_recover_vdevs_with_backend(boot, outcome, recovery_ctx, Arc::new(KernelUblkBackend))
+}
+
+/// Backend-parameterized implementation of [`attach_or_recover_vdevs`]. Both
+/// production [`KernelUblkBackend`] and host-tier [`MockUblkKernel`] execute
+/// this exact function with zero duplicated recovery, table, or symlink logic.
+pub fn attach_or_recover_vdevs_with_backend(
+    boot: coordinator::CoordinatorBoot,
+    outcome: coordinator::RecoveryOutcome,
+    recovery_ctx: Option<UblkRecoveryContext>,
+    backend: Arc<dyn UblkCtrlBackend>,
+) -> Result<ArrayHandle> {
     let pool_guid_hex = boot.meta.array_guid.to_hex();
     let expected_vdevs: Vec<ExpectedVdev> = boot
         .vdevs
@@ -994,6 +1416,7 @@ pub fn attach_or_recover_vdevs(
                         {
                             let io_align = boot.vdevs.get(i).map(|v| v.io_align).unwrap_or(512);
                             if let Err(e) = probe_quiesced_vdev(
+                                &*backend,
                                 dev_id,
                                 exp.size_bytes,
                                 boot.read_only,
@@ -1024,7 +1447,7 @@ pub fn attach_or_recover_vdevs(
     if let Some((maybe_table, reason)) = stale_table_to_clean {
         let deleted = maybe_table
             .as_ref()
-            .map(force_delete_quiesced_vdevs_inner)
+            .map(|table| force_delete_quiesced_vdevs_inner(&*backend, table))
             .unwrap_or(0);
         if let Some(ref path) = ublk_json_path {
             let _ = remove_ublk_table_locked(path);
@@ -1044,6 +1467,7 @@ pub fn attach_or_recover_vdevs(
     //    fall back to fresh creation.
     let mut attach_result = if let Some((ref table, ref ids)) = recover_state {
         match spawn_all_vdevs(
+            &*backend,
             &boot,
             Some(ids),
             &expected_vdevs,
@@ -1055,7 +1479,7 @@ pub fn attach_or_recover_vdevs(
                 log::warn!(
                     "UBLK_F_USER_RECOVERY reattach failed ({e:#}); deleting quiesced devices and falling back to fresh vdevs"
                 );
-                let _ = force_delete_quiesced_vdevs_inner(table);
+                let _ = force_delete_quiesced_vdevs_inner(&*backend, table);
                 if let Some(ref path) = ublk_json_path {
                     let _ = remove_ublk_table_locked(path);
                 }
@@ -1078,6 +1502,7 @@ pub fn attach_or_recover_vdevs(
             (v, t, unavail, n)
         } else {
             match spawn_all_vdevs(
+                &*backend,
                 &boot,
                 None,
                 &expected_vdevs,
@@ -1153,6 +1578,7 @@ pub fn attach_or_recover_vdevs(
         reattached_vdevs,
         ublk_json_path,
         symlink_base_dir,
+        backend,
     })
 }
 
@@ -1165,6 +1591,7 @@ fn cleanup_failed_fresh_ublk_table(recover_ids: Option<&[i32]>, ublk_json_path: 
 }
 
 fn spawn_all_vdevs(
+    backend: &dyn UblkCtrlBackend,
     boot: &coordinator::CoordinatorBoot,
     recover_ids: Option<&[i32]>,
     expected_vdevs: &[ExpectedVdev],
@@ -1184,7 +1611,7 @@ fn spawn_all_vdevs(
         let bridge = match QueueBridge::new() {
             Ok(b) => b,
             Err(e) => {
-                teardown_attached_vdevs(&vdevs, &mut dev_threads);
+                teardown_attached_vdevs(backend, &vdevs, &mut dev_threads);
                 cleanup_failed_fresh_ublk_table(recover_ids, ublk_json_path);
                 return Err(e);
             }
@@ -1196,7 +1623,7 @@ fn spawn_all_vdevs(
         let pre_start_path = ublk_json_path.map(Path::to_path_buf);
         let pre_start_pool = pool_guid_hex.to_string();
         let pre_start_expected = expected_vdevs[i].clone();
-        let on_pre_start = move |dev_id: i32| {
+        let on_pre_start = Box::new(move |dev_id: i32| {
             if let Some(ref path) = pre_start_path {
                 let entry = UblkDeviceEntry {
                     label: pre_start_expected.label.clone(),
@@ -1211,22 +1638,28 @@ fn spawn_all_vdevs(
                     );
                 }
             }
-        };
+        });
 
-        let ((dev_id, unavail), thread) = match spawn_vdev_device(
-            i,
-            size,
-            io_align,
-            read_only,
-            recover_dev_id,
-            coord,
-            bridge,
-            thread_telem,
+        let SpawnedUblkVdev {
+            dev_id,
+            user_recovery_unavailable: unavail,
+            thread,
+        } = match backend.spawn_vdev(
+            UblkVdevSpawnParams {
+                vdev: i,
+                size_bytes: size,
+                io_align,
+                read_only,
+                recover_dev_id,
+                coord,
+                bridge,
+                guest_telemetry: thread_telem,
+            },
             on_pre_start,
         ) {
             Ok(res) => res,
             Err(e) => {
-                teardown_attached_vdevs(&vdevs, &mut dev_threads);
+                teardown_attached_vdevs(backend, &vdevs, &mut dev_threads);
                 cleanup_failed_fresh_ublk_table(recover_ids, ublk_json_path);
                 return Err(e);
             }
@@ -1243,7 +1676,9 @@ fn spawn_all_vdevs(
             guest_telemetry,
             reattached: recover_dev_id.is_some(),
         });
-        dev_threads.push(thread);
+        if let Some(t) = thread {
+            dev_threads.push(t);
+        }
     }
 
     Ok((vdevs, dev_threads, user_recovery_unavailable))
@@ -1368,17 +1803,40 @@ mod tests {
     }
 
     #[test]
-    fn validate_recovery_table_accepts_exact_match() {
+    fn validate_recovery_table_accepts_exact_match_and_logical_slot_roundtrip() {
+        let dir = crate::test_support::tempdir();
+        let ublk_path = dir.path().join("ublk.json");
         let pool_guid = "11".repeat(32);
-        let table = sample_table(&pool_guid);
+        let initial = sample_table(&pool_guid);
+        assert_eq!(initial.schema_version, UBLK_TABLE_SCHEMA_VERSION);
         assert_eq!(
-            validate_recovery_table(&table, &pool_guid, &sample_expected()),
+            validate_recovery_table(&initial, &pool_guid, &sample_expected()),
             RecoveryTableCheck::Valid(vec![2, 5])
+        );
+
+        // v2 ublk.json persists logical slot identity without denormalizing
+        // physical member_guid, so physical disk replacement needs zero rewrites.
+        write_ublk_table(&ublk_path, &initial).unwrap();
+        let raw_json = std::fs::read_to_string(&ublk_path).unwrap();
+        assert!(
+            !raw_json.contains("member_guid"),
+            "v2 ublk.json must not denormalize member_guid: {raw_json}"
+        );
+        let reloaded = read_ublk_table(&ublk_path).unwrap().unwrap();
+        assert_eq!(reloaded, initial);
+        assert_eq!(
+            validate_recovery_table(&reloaded, &pool_guid, &sample_expected()),
+            RecoveryTableCheck::Valid(vec![initial.devices[0].dev_id, initial.devices[1].dev_id])
+        );
+        assert_eq!(
+            std::fs::read_to_string(&ublk_path).unwrap(),
+            raw_json,
+            "ublk.json bytes must remain completely unchanged"
         );
     }
 
     #[test]
-    fn validate_recovery_table_rejects_mismatches() {
+    fn validate_recovery_table_rejects_all_invalid_cases() {
         let pool_guid = "11".repeat(32);
         let exp = sample_expected();
 
@@ -1388,6 +1846,34 @@ mod tests {
         assert!(matches!(
             validate_recovery_table(&t, &pool_guid, &exp),
             RecoveryTableCheck::Invalid(_)
+        ));
+
+        // Legacy v1 schema (carrying denormalized member_guid) deserializes cleanly
+        // so orphan cleanup can still delete quiesced devices, but fails validation.
+        let v1_json = serde_json::json!({
+            "schema_version": 1,
+            "pool_guid": pool_guid,
+            "recovery_reissue": true,
+            "devices": [
+                {
+                    "member_guid": "aa".repeat(16),
+                    "label": "data-0",
+                    "dev_id": 2,
+                    "size_bytes": 16u64 << 20,
+                },
+                {
+                    "member_guid": "bb".repeat(16),
+                    "label": "data-1",
+                    "dev_id": 5,
+                    "size_bytes": 32u64 << 20,
+                },
+            ],
+        });
+        let v1_table: UblkRecoveryTable = serde_json::from_value(v1_json).unwrap();
+        assert_eq!(v1_table.schema_version, 1);
+        assert!(matches!(
+            validate_recovery_table(&v1_table, &pool_guid, &exp),
+            RecoveryTableCheck::Invalid(msg) if msg.contains("schema_version 1")
         ));
 
         // Wrong pool GUID
@@ -1403,6 +1889,14 @@ mod tests {
         assert!(matches!(
             validate_recovery_table(&t, &pool_guid, &exp),
             RecoveryTableCheck::Invalid(_)
+        ));
+
+        // Label mismatch
+        let mut t = sample_table(&pool_guid);
+        t.devices[1].label = "data-2".into();
+        assert!(matches!(
+            validate_recovery_table(&t, &pool_guid, &exp),
+            RecoveryTableCheck::Invalid(msg) if msg.contains("slot 1 label")
         ));
 
         // Size mismatch
@@ -1659,87 +2153,5 @@ mod tests {
             }
             Poll::Pending => panic!("tag 3 must not park on dead pump"),
         }
-    }
-
-    #[test]
-    fn validate_recovery_table_rejects_label_mismatch_and_v1_schema() {
-        let pool_guid = "11".repeat(32);
-        let exp = sample_expected();
-
-        // Label mismatch rejected.
-        let mut wrong_label = sample_table(&pool_guid);
-        wrong_label.devices[1].label = "data-2".into();
-        assert!(matches!(
-            validate_recovery_table(&wrong_label, &pool_guid, &exp),
-            RecoveryTableCheck::Invalid(msg) if msg.contains("slot 1 label")
-        ));
-
-        // Legacy v1 schema (carrying denormalized member_guid) deserializes cleanly
-        // so orphan cleanup can still delete quiesced devices, but fails validation.
-        let v1_json = serde_json::json!({
-            "schema_version": 1,
-            "pool_guid": pool_guid,
-            "recovery_reissue": true,
-            "devices": [
-                {
-                    "member_guid": "aa".repeat(16),
-                    "label": "data-0",
-                    "dev_id": 2,
-                    "size_bytes": 16u64 << 20,
-                },
-                {
-                    "member_guid": "bb".repeat(16),
-                    "label": "data-1",
-                    "dev_id": 5,
-                    "size_bytes": 32u64 << 20,
-                },
-            ],
-        });
-        let v1_table: UblkRecoveryTable = serde_json::from_value(v1_json).unwrap();
-        assert_eq!(v1_table.schema_version, 1);
-        assert!(matches!(
-            validate_recovery_table(&v1_table, &pool_guid, &exp),
-            RecoveryTableCheck::Invalid(msg) if msg.contains("schema_version 1")
-        ));
-    }
-
-    #[test]
-    fn validate_recovery_table_accepts_logical_slot_recovery_without_ublk_changes() {
-        let dir = crate::test_support::tempdir();
-        let ublk_path = dir.path().join("ublk.json");
-        let pool_guid = "11".repeat(32);
-        let initial = sample_table(&pool_guid);
-        assert_eq!(initial.schema_version, 2);
-        write_ublk_table(&ublk_path, &initial).unwrap();
-
-        let raw_json = std::fs::read_to_string(&ublk_path).unwrap();
-        assert!(
-            !raw_json.contains("member_guid"),
-            "v2 ublk.json must not denormalize member_guid: {raw_json}"
-        );
-
-        // Simulated physical disk replacement: ArrayMeta changes physical part_uuid
-        // for data-1, while logical vdev label and usable size stay invariant.
-        let reloaded = read_ublk_table(&ublk_path).unwrap().unwrap();
-        assert_eq!(reloaded, initial);
-        let expected_after_replace = vec![
-            ExpectedVdev {
-                label: "data-0".into(),
-                size_bytes: 16 << 20,
-            },
-            ExpectedVdev {
-                label: "data-1".into(),
-                size_bytes: 32 << 20,
-            },
-        ];
-        assert_eq!(
-            validate_recovery_table(&reloaded, &pool_guid, &expected_after_replace),
-            RecoveryTableCheck::Valid(vec![initial.devices[0].dev_id, initial.devices[1].dev_id])
-        );
-        assert_eq!(
-            std::fs::read_to_string(&ublk_path).unwrap(),
-            raw_json,
-            "ublk.json bytes must remain completely unchanged"
-        );
     }
 }
