@@ -119,13 +119,11 @@ fn udev_link_reads_ublk_and_meta_without_disk_io() {
         recovery_reissue: true,
         devices: vec![
             UblkDeviceEntry {
-                member_guid: Guid([0x01; 16]).to_hex(),
                 label: "data-0".into(),
                 dev_id: 3,
                 size_bytes: 1 << 30,
             },
             UblkDeviceEntry {
-                member_guid: Guid([0x02; 16]).to_hex(),
                 label: "data-1".into(),
                 dev_id: 7,
                 size_bytes: 1 << 30,
@@ -802,7 +800,6 @@ fn down_force_refuses_orphan_cleanup_when_pool_lock_held() {
             pool_guid: guid.to_hex(),
             recovery_reissue: true,
             devices: vec![UblkDeviceEntry {
-                member_guid: Guid([0x83; 16]).to_hex(),
                 label: "data-0".into(),
                 dev_id: 99,
                 size_bytes: 1 << 20,
@@ -1745,7 +1742,6 @@ fn udev_link_lookup_skips_invalid_dev_ids_and_names() {
             pool_guid: guid.to_hex(),
             recovery_reissue: true,
             devices: vec![UblkDeviceEntry {
-                member_guid: Guid([0x74; 16]).to_hex(),
                 dev_id: 7,
                 label: "data-0".into(),
                 size_bytes: 4096,

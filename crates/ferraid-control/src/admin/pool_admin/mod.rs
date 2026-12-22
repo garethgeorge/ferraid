@@ -192,7 +192,24 @@ pub(super) fn acquire_pool_lock_for(
 ) -> Result<ferraid_datapath::disk::pool_lock::PoolLockGuard> {
     let effective = ferraid_datapath::disk::pool_lock::resolve_run_dir(run_dir);
     let lock_path = ferraid_datapath::disk::pool_lock::pool_lock_path(&effective, pool_guid);
-    ferraid_datapath::disk::pool_lock::PoolLockGuard::acquire(&lock_path)
+    let lock = ferraid_datapath::disk::pool_lock::PoolLockGuard::acquire(&lock_path)?;
+    let ublk_path = ferraid_datapath::disk::pool_lock::ublk_json_path(&effective, pool_guid);
+    // Refuse offline mutations whenever `ublk.json` exists (valid OR corrupt),
+    // because orphaned quiesced kernel ublk devices may still be attached.
+    match std::fs::symlink_metadata(&ublk_path) {
+        Ok(_) => Err(crate::control::errors::CliExitError::conflict(
+            format!(
+                "pool {pool_guid} has quiesced ublk devices recorded in {}; restart the pool to recover them or run `ferraid down --force` first",
+                ublk_path.display()
+            ),
+            None,
+        )
+        .into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(lock),
+        Err(e) => {
+            Err(e).with_context(|| format!("inspect ublk recovery table {}", ublk_path.display()))
+        }
+    }
 }
 
 pub(super) struct LockedPool {

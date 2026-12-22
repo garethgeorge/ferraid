@@ -3,16 +3,18 @@
 //! Authorization (`admin.sock` + `mon.sock`), and `ferraid@.service`
 //! `systemd` Lifecycle.
 //!
-//! The 7 root VM conformance tests are `#[ignore]` and require Linux root +
+//! The 9 root VM conformance tests are `#[ignore]` and require Linux root +
 //! `ublk_drv` + `losetup` + `mkfs.xfs` (run in the VM via `just conformance`):
 //!
 //! 1. [`conformance_flock_exclusivity`]
 //! 2. [`conformance_mount_aware_down`]
 //! 3. [`conformance_ublk_user_recovery`]
-//! 4. [`conformance_ublk_stale_recovery_fallback`]
-//! 5. [`conformance_two_socket_auth`]
-//! 6. [`conformance_systemd_unit`]
-//! 7. [`live_daemon_o_excl_blocks_child_partition_mount_and_post_stop_mount_sees_xfs_data`]
+//! 4. [`conformance_ublk_user_recovery_after_data_replace`]
+//! 5. [`conformance_offline_admin_refuses_orphaned_ublk_until_force_down`]
+//! 6. [`conformance_ublk_stale_recovery_fallback`]
+//! 7. [`conformance_two_socket_auth`]
+//! 8. [`conformance_systemd_unit`]
+//! 9. [`live_daemon_o_excl_blocks_child_partition_mount_and_post_stop_mount_sees_xfs_data`]
 //!
 //! Non-root unit tests exercise the binary locator, short `run_dir` `SUN_LEN`
 //! helpers, and two-socket permissions / `Observer` role enforcement directly
@@ -936,6 +938,334 @@ fn conformance_ublk_user_recovery() -> Result<()> {
     run_cmd_ok(
         fx.cmd()
             .args(["down", &fx.pool_name, "--run-dir"])
+            .arg(&fx.run_dir),
+    )?;
+    let _ = worker2.wait_exit(Duration::from_secs(30))?;
+    Ok(())
+}
+
+/// Online data AND parity disk `replace` leave v2 `ublk.json` completely
+/// unchanged so a subsequent `SIGKILL` while XFS is mounted seamlessly
+/// reattaches via `UBLK_F_USER_RECOVERY` with identical `dev_id`s, zero `-EIO`,
+/// zero fallback warnings, and 0 parity mismatches.
+#[test]
+#[ignore]
+fn conformance_ublk_user_recovery_after_data_replace() -> Result<()> {
+    let fx = Doc2PoolFixture::create("ublkrep", 2, 1, XFS_DISK_BYTES)?;
+    let guid = fx.find_pool_guid()?;
+    let mut worker1 = fx.spawn_serve()?;
+    let st1 = fx.wait_ready(&guid, Duration::from_secs(30))?;
+
+    let ublk_path = fx.pool_run_dir(&guid).join("ublk.json");
+    let ublk_bytes1 = fs::read(&ublk_path)?;
+    let ublk_tbl1: UblkRecoveryTable = read_ublk_table(&ublk_path)?
+        .ok_or_else(|| anyhow!("expected ublk.json at {}", ublk_path.display()))?;
+    ensure!(
+        ublk_tbl1.schema_version == ferraid_datapath::disk::pool_lock::UBLK_TABLE_SCHEMA_VERSION,
+        "expected v2 ublk.json schema, got {}",
+        ublk_tbl1.schema_version
+    );
+    ensure!(
+        ublk_tbl1.recovery_reissue,
+        "kernel/worker must enable UBLK_F_USER_RECOVERY_REISSUE"
+    );
+    let initial_meta: RuntimeMeta = read_runtime_meta(&fx.pool_run_dir(&guid).join("meta.json"))?
+        .ok_or_else(|| anyhow!("missing meta.json"))?;
+
+    let symlink_d0 = PathBuf::from(format!("/dev/disk/by-ferraid/{}/data-0", fx.pool_name));
+    test_fs::mkfs(&symlink_d0, FsType::Xfs)?;
+    let mnt = fx.dir().join("xfs_mnt");
+    fs::create_dir_all(&mnt)?;
+    let mnt_guard = test_fs::mount(&symlink_d0, &mnt)?;
+
+    let base_cfg = WorkloadConfig {
+        seed: 2027,
+        num_files: 16,
+        min_file_size: 4096,
+        max_file_size: 128 * 1024,
+    };
+    workload::run_workload(&mnt, &base_cfg)?;
+    mnt_guard.unmount()?;
+
+    // Fail and replace data-0 online with a fresh spare loop device.
+    run_cmd_ok(
+        fx.cmd()
+            .args(["disk", "fail", &fx.pool_name, "data-0", "--run-dir"])
+            .arg(&fx.run_dir)
+            .arg("--yes"),
+    )?;
+    let spare_img = fx.dir().join("spare0.img");
+    create_sized_file(&spare_img, XFS_DISK_BYTES)?;
+    let _spare_loop = LoopDev::attach(&spare_img, true)?;
+    run_cmd_ok(
+        fx.cmd()
+            .args(["disk", "replace", &fx.pool_name, "data-0"])
+            .arg(_spare_loop.path())
+            .args(["--run-dir"])
+            .arg(&fx.run_dir)
+            .arg("--yes"),
+    )?;
+
+    // Confirm `ublk.json` is completely unchanged across online data replace.
+    let ublk_bytes2 = fs::read(&ublk_path)?;
+    let ublk_tbl2: UblkRecoveryTable = read_ublk_table(&ublk_path)?
+        .ok_or_else(|| anyhow!("expected ublk.json at {}", ublk_path.display()))?;
+    ensure!(
+        ublk_tbl2 == ublk_tbl1 && ublk_bytes2 == ublk_bytes1,
+        "ublk.json must remain completely unchanged after data replace: before={ublk_tbl1:?} after={ublk_tbl2:?}"
+    );
+
+    // Remount data-0 R/W, verify pre-replace data, write post-replace marker.
+    let mnt_guard2 = test_fs::mount(&symlink_d0, &mnt)?;
+    workload::verify_workload(&mnt, &base_cfg)?;
+    {
+        let mut f = fs::File::create(mnt.join("post_replace_probe"))?;
+        f.write_all(b"after-replace")?;
+        f.sync_all()?;
+    }
+
+    // Fail and replace parity-0 online while data-0 stays mounted R/W.
+    run_cmd_ok(
+        fx.cmd()
+            .args(["disk", "fail", &fx.pool_name, "parity-0", "--run-dir"])
+            .arg(&fx.run_dir)
+            .arg("--yes"),
+    )?;
+    let spare_p_img = fx.dir().join("spare_p0.img");
+    create_sized_file(&spare_p_img, XFS_DISK_BYTES)?;
+    let _spare_p_loop = LoopDev::attach(&spare_p_img, true)?;
+    run_cmd_ok(
+        fx.cmd()
+            .args(["disk", "replace", &fx.pool_name, "parity-0"])
+            .arg(_spare_p_loop.path())
+            .args(["--run-dir"])
+            .arg(&fx.run_dir)
+            .arg("--yes"),
+    )?;
+    {
+        let mut f = fs::File::create(mnt.join("post_parity_replace_probe"))?;
+        f.write_all(b"after-parity-replace")?;
+        f.sync_all()?;
+    }
+
+    // Confirm `ublk.json` is still completely unchanged across parity replace.
+    let ublk_bytes3 = fs::read(&ublk_path)?;
+    let ublk_tbl3: UblkRecoveryTable = read_ublk_table(&ublk_path)?
+        .ok_or_else(|| anyhow!("expected ublk.json at {}", ublk_path.display()))?;
+    ensure!(
+        ublk_tbl3 == ublk_tbl1 && ublk_bytes3 == ublk_bytes1,
+        "ublk.json must remain completely unchanged after parity replace: before={ublk_tbl1:?} after={ublk_tbl3:?}"
+    );
+
+    // Crash worker #1 while XFS stays mounted R/W, then restart worker #2.
+    worker1.kill_sigkill_and_wait()?;
+    let mut worker2 = fx.spawn_serve()?;
+    let st2 = fx.wait_ready(&guid, Duration::from_secs(60))?;
+    ensure!(
+        st2.boot_id != initial_meta.boot_id && st2.pid != st1.pid,
+        "restarted worker must have a new pid and boot_id"
+    );
+    ensure!(
+        st2.vdevs.len() == ublk_tbl1.devices.len()
+            && st2.vdevs[0].dev_id == ublk_tbl1.devices[0].dev_id
+            && st2.vdevs[1].dev_id == ublk_tbl1.devices[1].dev_id,
+        "reattached vdevs must preserve dev_id after data+parity replace + SIGKILL"
+    );
+    let events: Vec<ArrayEvent> = match uds_rpc_sync(
+        &fx.admin_sock(&guid),
+        RpcRequest::Events {
+            since_seq: None,
+            limit: None,
+            wait_ms: None,
+        },
+    )?
+    .resp
+    {
+        RpcResponse::Events { events, .. } => events,
+        other => bail!("unexpected Events response: {other:?}"),
+    };
+    ensure!(
+        events.iter().any(|ev| matches!(
+            ev.kind,
+            EventKind::WorkerRecovered { reattached_vdevs } if reattached_vdevs == ublk_tbl1.devices.len()
+        )),
+        "expected WorkerRecovered event with reattached_vdevs={}, got: {events:?}",
+        ublk_tbl1.devices.len()
+    );
+    ensure!(
+        !events.iter().any(|ev| matches!(
+            &ev.kind,
+            EventKind::ConfigMirrorDegraded { detail }
+                if detail.contains("ublk.json")
+                    || detail.contains("stale/partial")
+                    || detail.contains("user-recovery")
+        )),
+        "unexpected ublk recovery fallback warning in events: {events:?}"
+    );
+
+    // Confirm mounted XFS survived seamlessly with zero -EIO and parity is clean.
+    ensure!(
+        fs::read(mnt.join("post_replace_probe"))? == b"after-replace",
+        "post_replace_probe mismatch after UBLK_F_USER_RECOVERY"
+    );
+    ensure!(
+        fs::read(mnt.join("post_parity_replace_probe"))? == b"after-parity-replace",
+        "post_parity_replace_probe mismatch after UBLK_F_USER_RECOVERY"
+    );
+    fs::write(mnt.join("post_recovery_probe"), b"still-rw")?;
+    workload::verify_workload(&mnt, &base_cfg)?;
+
+    run_cmd_ok(
+        fx.cmd()
+            .args(["scrub", &fx.pool_name, "--verify-only", "--run-dir"])
+            .arg(&fx.run_dir),
+    )?;
+    let final_st = match uds_rpc_sync(&fx.admin_sock(&guid), RpcRequest::Status)?.resp {
+        RpcResponse::Status(s) => s,
+        other => bail!("unexpected Status response: {other:?}"),
+    };
+    let verify = final_st
+        .status
+        .last_job(OpKind::Verify)
+        .ok_or_else(|| anyhow!("expected verify outcome after scrub --verify-only"))?;
+    ensure!(
+        verify.ok()
+            && verify
+                .verify_report()
+                .is_some_and(|r| r.mismatched_granules == 0),
+        "parity verify reported mismatches: {verify:?}"
+    );
+
+    mnt_guard2.unmount()?;
+    run_cmd_ok(
+        fx.cmd()
+            .args(["down", &fx.pool_name, "--run-dir"])
+            .arg(&fx.run_dir),
+    )?;
+    let _ = worker2.wait_exit(Duration::from_secs(30))?;
+    Ok(())
+}
+
+/// Offline mutating CLI verbs (`disk remove`, `pool rename`, `disk add`) refuse
+/// with exit code 3 while orphaned quiesced ublk devices remain in `ublk.json`
+/// after `SIGKILL`, until `ferraid down <pool> --force` clears them.
+#[test]
+#[ignore]
+fn conformance_offline_admin_refuses_orphaned_ublk_until_force_down() -> Result<()> {
+    let fx = Doc2PoolFixture::create("offguard", 2, 1, SMALL_DISK_BYTES)?;
+    let guid = fx.find_pool_guid()?;
+    let spare_img = fx.dir().join("spare_add.img");
+    create_sized_file(&spare_img, SMALL_DISK_BYTES)?;
+    let spare_loop = LoopDev::attach(&spare_img, true)?;
+
+    let mut worker1 = fx.spawn_serve()?;
+    fx.wait_ready(&guid, Duration::from_secs(30))?;
+
+    let ublk_path = fx.pool_run_dir(&guid).join("ublk.json");
+    let ublk_bytes = fs::read(&ublk_path)?;
+    let ublk_tbl: UblkRecoveryTable = read_ublk_table(&ublk_path)?
+        .ok_or_else(|| anyhow!("expected ublk.json at {}", ublk_path.display()))?;
+    let mut guard = QuiescedVdevsGuard {
+        lock_path: fx.pool_run_dir(&guid).join("pool.lock"),
+        table: Some(ublk_tbl.clone()),
+    };
+
+    // Crash worker leaving quiesced /dev/ublkb* + ublk.json behind.
+    worker1.kill_sigkill_and_wait()?;
+    ensure!(ublk_path.exists(), "ublk.json must remain after SIGKILL");
+    for d in &ublk_tbl.devices {
+        ensure!(
+            Path::new(&format!("/dev/ublkb{}", d.dev_id)).exists(),
+            "expected quiesced /dev/ublkb{} to remain after SIGKILL",
+            d.dev_id
+        );
+    }
+
+    // All offline mutations must refuse with exit code 3 and leave ublk.json intact.
+    let cases: Vec<(&str, Vec<std::ffi::OsString>)> = vec![
+        (
+            "disk remove",
+            vec![
+                "disk".into(),
+                "remove".into(),
+                fx.pool_name.clone().into(),
+                "parity-0".into(),
+                "--run-dir".into(),
+                fx.run_dir.clone().into_os_string(),
+                "--yes".into(),
+            ],
+        ),
+        (
+            "pool rename",
+            vec![
+                "pool".into(),
+                "rename".into(),
+                fx.pool_name.clone().into(),
+                "offguard2".into(),
+                "--run-dir".into(),
+                fx.run_dir.clone().into_os_string(),
+                "--yes".into(),
+            ],
+        ),
+        (
+            "disk add",
+            vec![
+                "disk".into(),
+                "add".into(),
+                fx.pool_name.clone().into(),
+                "--data".into(),
+                spare_loop.path().as_os_str().to_os_string(),
+                "--run-dir".into(),
+                fx.run_dir.clone().into_os_string(),
+                "--yes".into(),
+            ],
+        ),
+    ];
+    for (label, args) in cases {
+        let out = run_cmd(fx.cmd().args(&args))?;
+        ensure!(
+            out.status.code() == Some(3),
+            "offline '{label}' must exit 3 with orphaned ublk.json, got {:?}:\nstdout: {}\nstderr: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        ensure!(
+            fs::read(&ublk_path)? == ublk_bytes,
+            "offline '{label}' must leave ublk.json untouched"
+        );
+    }
+
+    // `ferraid down --force` tears down orphaned quiesced devices and removes ublk.json.
+    run_cmd_ok(
+        fx.cmd()
+            .args(["down", &fx.pool_name, "--force", "--run-dir"])
+            .arg(&fx.run_dir),
+    )?;
+    guard.disarm();
+    ensure!(
+        !ublk_path.exists(),
+        "ublk.json must be removed by `ferraid down --force`"
+    );
+
+    // Offline `pool rename` now succeeds and the renamed pool boots cleanly.
+    run_cmd_ok(
+        fx.cmd()
+            .args(["pool", "rename", &fx.pool_name, "offguard2", "--run-dir"])
+            .arg(&fx.run_dir)
+            .arg("--yes"),
+    )?;
+    let mut worker2 = fx.spawn_serve()?;
+    let st2 = fx.wait_ready(&guid, Duration::from_secs(30))?;
+    ensure!(
+        st2.status.array_name == "offguard2",
+        "expected renamed pool 'offguard2', got '{}'",
+        st2.status.array_name
+    );
+
+    run_cmd_ok(
+        fx.cmd()
+            .args(["down", "offguard2", "--run-dir"])
             .arg(&fx.run_dir),
     )?;
     let _ = worker2.wait_exit(Duration::from_secs(30))?;

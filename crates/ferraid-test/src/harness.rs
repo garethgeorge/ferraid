@@ -873,6 +873,7 @@ pub struct DaemonChild {
     pub vdev_paths: Vec<String>,
     pub run_dir: PathBuf,
     pub socket_path: Option<PathBuf>,
+    leave_quiesced_on_drop: bool,
 }
 
 /// Configuration for [`DaemonChild::spawn`].
@@ -975,6 +976,7 @@ impl DaemonChild {
             vdev_paths: Vec::with_capacity(num_vdevs),
             run_dir,
             socket_path: fallback_socket,
+            leave_quiesced_on_drop: false,
         };
         let mut saw_socket = !require_socket;
         let deadline = Instant::now() + timeout;
@@ -1031,6 +1033,15 @@ impl DaemonChild {
         cleanup_quiesced_in_run_dir(&self.run_dir);
     }
 
+    /// SIGKILL and reap the child WITHOUT deleting quiesced ublk devices or
+    /// `ublk.json`, so the caller can exercise `UBLK_F_USER_RECOVERY` on
+    /// restart. Callers must ensure cleanup on error (e.g., via a drop guard).
+    pub fn kill9_preserve_quiesced(&mut self) {
+        self.leave_quiesced_on_drop = true;
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
     /// Clean stop via single-reply `Stop` + `Events` polling, then reap (bounded).
     pub fn stop(self) -> Result<()> {
         let socket = self
@@ -1065,7 +1076,9 @@ impl Drop for DaemonChild {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        cleanup_quiesced_in_run_dir(&self.run_dir);
+        if !self.leave_quiesced_on_drop {
+            cleanup_quiesced_in_run_dir(&self.run_dir);
+        }
         if let Some(p) = &self.socket_path {
             let _ = std::fs::remove_file(p);
         }

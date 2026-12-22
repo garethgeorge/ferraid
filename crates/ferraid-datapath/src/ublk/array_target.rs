@@ -348,7 +348,6 @@ pub struct UblkRecoveryContext {
 /// Expected per-vdev identity checked against a persisted [`UblkRecoveryTable`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ExpectedVdev {
-    pub member_guid: String,
     pub label: String,
     pub size_bytes: u64,
 }
@@ -383,11 +382,7 @@ fn record_vdev_in_ublk_table(
             devices: Vec::new(),
         },
     };
-    if let Some(existing) = table
-        .devices
-        .iter_mut()
-        .find(|d| d.member_guid == entry.member_guid)
-    {
+    if let Some(existing) = table.devices.iter_mut().find(|d| d.label == entry.label) {
         *existing = entry;
     } else {
         table.devices.push(entry);
@@ -402,7 +397,11 @@ fn remove_ublk_table_locked(path: &Path) -> Result<()> {
 
 /// Pure validation of a persisted [`UblkRecoveryTable`] against the assembled
 /// pool's GUID and expected data vdevs (schema version, pool GUID, exact count,
-/// per-slot member GUID + byte length, non-negative distinct `dev_id`s).
+/// per-slot logical label + byte length, non-negative distinct `dev_id`s).
+///
+/// Physical member GUIDs live exclusively in `ArrayMeta` and are intentionally
+/// absent from `ublk.json`, so online disk replacements preserve recovery
+/// identity with zero `ublk.json` rewrites.
 pub(crate) fn validate_recovery_table(
     table: &UblkRecoveryTable,
     expected_pool_guid: &str,
@@ -442,10 +441,10 @@ pub(crate) fn validate_recovery_table(
                 entry.dev_id
             ));
         }
-        if entry.member_guid != exp.member_guid {
+        if entry.label != exp.label {
             return RecoveryTableCheck::Invalid(format!(
-                "ublk.json slot {idx} member_guid {} != expected {}",
-                entry.member_guid, exp.member_guid
+                "ublk.json slot {idx} label {} != expected {}",
+                entry.label, exp.label
             ));
         }
         if entry.size_bytes != exp.size_bytes {
@@ -972,7 +971,6 @@ pub fn attach_or_recover_vdevs(
         .vdevs
         .iter()
         .map(|v| ExpectedVdev {
-            member_guid: v.guid.to_hex(),
             label: v.label.clone(),
             size_bytes: v.size_bytes,
         })
@@ -1201,7 +1199,6 @@ fn spawn_all_vdevs(
         let on_pre_start = move |dev_id: i32| {
             if let Some(ref path) = pre_start_path {
                 let entry = UblkDeviceEntry {
-                    member_guid: pre_start_expected.member_guid.clone(),
                     label: pre_start_expected.label.clone(),
                     dev_id,
                     size_bytes: pre_start_expected.size_bytes,
@@ -1340,12 +1337,10 @@ mod tests {
     fn sample_expected() -> Vec<ExpectedVdev> {
         vec![
             ExpectedVdev {
-                member_guid: "aa".repeat(16),
                 label: "data-0".into(),
                 size_bytes: 16 << 20,
             },
             ExpectedVdev {
-                member_guid: "bb".repeat(16),
                 label: "data-1".into(),
                 size_bytes: 32 << 20,
             },
@@ -1359,13 +1354,11 @@ mod tests {
             recovery_reissue: true,
             devices: vec![
                 UblkDeviceEntry {
-                    member_guid: "aa".repeat(16),
                     label: "data-0".into(),
                     dev_id: 2,
                     size_bytes: 16 << 20,
                 },
                 UblkDeviceEntry {
-                    member_guid: "bb".repeat(16),
                     label: "data-1".into(),
                     dev_id: 5,
                     size_bytes: 32 << 20,
@@ -1514,7 +1507,6 @@ mod tests {
 
         // First vdev recorded before START_DEV creates the table immediately.
         let e0 = UblkDeviceEntry {
-            member_guid: "aa".repeat(16),
             label: "data-0".into(),
             dev_id: 2,
             size_bytes: 16 << 20,
@@ -1525,7 +1517,6 @@ mod tests {
 
         // Second vdev appends while preserving the first.
         let e1 = UblkDeviceEntry {
-            member_guid: "bb".repeat(16),
             label: "data-1".into(),
             dev_id: 5,
             size_bytes: 32 << 20,
@@ -1534,14 +1525,15 @@ mod tests {
         let t2 = read_ublk_table(&ublk_path).unwrap().unwrap();
         assert_eq!(t2.devices, vec![e0.clone(), e1.clone()]);
 
-        // Updating data-0 in place (e.g. during user-recovery) preserves sibling data-1.
-        let e0_renamed = UblkDeviceEntry {
+        // Upserting data-0 by label updates it in place and preserves sibling data-1.
+        let e0_updated = UblkDeviceEntry {
             label: "data-0".into(),
-            ..e0
+            dev_id: 9,
+            size_bytes: 24 << 20,
         };
-        record_vdev_in_ublk_table(&ublk_path, &pool_guid, e0_renamed.clone()).unwrap();
+        record_vdev_in_ublk_table(&ublk_path, &pool_guid, e0_updated.clone()).unwrap();
         let t3 = read_ublk_table(&ublk_path).unwrap().unwrap();
-        assert_eq!(t3.devices, vec![e0_renamed, e1]);
+        assert_eq!(t3.devices, vec![e0_updated, e1]);
 
         // Cleanup on fresh failure removes partial table; recovery leaves it intact.
         cleanup_failed_fresh_ublk_table(Some(&[2, 5]), Some(&ublk_path));
@@ -1667,5 +1659,87 @@ mod tests {
             }
             Poll::Pending => panic!("tag 3 must not park on dead pump"),
         }
+    }
+
+    #[test]
+    fn validate_recovery_table_rejects_label_mismatch_and_v1_schema() {
+        let pool_guid = "11".repeat(32);
+        let exp = sample_expected();
+
+        // Label mismatch rejected.
+        let mut wrong_label = sample_table(&pool_guid);
+        wrong_label.devices[1].label = "data-2".into();
+        assert!(matches!(
+            validate_recovery_table(&wrong_label, &pool_guid, &exp),
+            RecoveryTableCheck::Invalid(msg) if msg.contains("slot 1 label")
+        ));
+
+        // Legacy v1 schema (carrying denormalized member_guid) deserializes cleanly
+        // so orphan cleanup can still delete quiesced devices, but fails validation.
+        let v1_json = serde_json::json!({
+            "schema_version": 1,
+            "pool_guid": pool_guid,
+            "recovery_reissue": true,
+            "devices": [
+                {
+                    "member_guid": "aa".repeat(16),
+                    "label": "data-0",
+                    "dev_id": 2,
+                    "size_bytes": 16u64 << 20,
+                },
+                {
+                    "member_guid": "bb".repeat(16),
+                    "label": "data-1",
+                    "dev_id": 5,
+                    "size_bytes": 32u64 << 20,
+                },
+            ],
+        });
+        let v1_table: UblkRecoveryTable = serde_json::from_value(v1_json).unwrap();
+        assert_eq!(v1_table.schema_version, 1);
+        assert!(matches!(
+            validate_recovery_table(&v1_table, &pool_guid, &exp),
+            RecoveryTableCheck::Invalid(msg) if msg.contains("schema_version 1")
+        ));
+    }
+
+    #[test]
+    fn validate_recovery_table_accepts_logical_slot_recovery_without_ublk_changes() {
+        let dir = crate::test_support::tempdir();
+        let ublk_path = dir.path().join("ublk.json");
+        let pool_guid = "11".repeat(32);
+        let initial = sample_table(&pool_guid);
+        assert_eq!(initial.schema_version, 2);
+        write_ublk_table(&ublk_path, &initial).unwrap();
+
+        let raw_json = std::fs::read_to_string(&ublk_path).unwrap();
+        assert!(
+            !raw_json.contains("member_guid"),
+            "v2 ublk.json must not denormalize member_guid: {raw_json}"
+        );
+
+        // Simulated physical disk replacement: ArrayMeta changes physical part_uuid
+        // for data-1, while logical vdev label and usable size stay invariant.
+        let reloaded = read_ublk_table(&ublk_path).unwrap().unwrap();
+        assert_eq!(reloaded, initial);
+        let expected_after_replace = vec![
+            ExpectedVdev {
+                label: "data-0".into(),
+                size_bytes: 16 << 20,
+            },
+            ExpectedVdev {
+                label: "data-1".into(),
+                size_bytes: 32 << 20,
+            },
+        ];
+        assert_eq!(
+            validate_recovery_table(&reloaded, &pool_guid, &expected_after_replace),
+            RecoveryTableCheck::Valid(vec![initial.devices[0].dev_id, initial.devices[1].dev_id])
+        );
+        assert_eq!(
+            std::fs::read_to_string(&ublk_path).unwrap(),
+            raw_json,
+            "ublk.json bytes must remain completely unchanged"
+        );
     }
 }

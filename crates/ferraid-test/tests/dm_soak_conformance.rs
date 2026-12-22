@@ -1590,6 +1590,175 @@ impl Driver<'_> {
         self.scrub_assert_zero("first scrub after kill -9 recovery")
     }
 
+    /// `kill -9` the daemon MID-IO WITHOUT deleting quiesced `/dev/ublkb*` or
+    /// `ublk.json`, restart, assert `UBLK_F_USER_RECOVERY` reattached every
+    /// vdev with identical `dev_id`s and zero stale-table fallback warnings,
+    /// verify dirty-region recovery + durability floors + write-hole closure,
+    /// and resume the walk.
+    fn op_kill9_user_recovery(&mut self) -> Result<(), String> {
+        use ferraid_datapath::disk::pool_lock::{read_ublk_table, ublk_json_path};
+        use ferraid_proto::status::EventKind;
+        use ferraid_test::harness::cleanup_quiesced_in_run_dir;
+
+        struct QuiescedGuard {
+            run_dir: PathBuf,
+            armed: bool,
+        }
+        impl Drop for QuiescedGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    cleanup_quiesced_in_run_dir(&self.run_dir);
+                }
+            }
+        }
+
+        self.wait_healthy(Duration::from_secs(180))?;
+        let guid = self
+            .pool_guid
+            .ok_or_else(|| "kill9_user_recovery: missing pool_guid".to_string())?;
+        let ublk_path = ublk_json_path(&self.run_dir, guid);
+        let pre_bytes =
+            std::fs::read(&ublk_path).map_err(|e| format!("read {}: {e}", ublk_path.display()))?;
+        let pre_table = read_ublk_table(&ublk_path)
+            .map_err(|e| format!("parse {}: {e:#}", ublk_path.display()))?
+            .ok_or_else(|| format!("missing ublk.json at {}", ublk_path.display()))?;
+        if !pre_table.recovery_reissue {
+            return Err("kill9_user_recovery: expected recovery_reissue=true in ublk.json".into());
+        }
+        let n_data = self.data_member_count();
+        if pre_table.devices.len() != n_data {
+            return Err(format!(
+                "kill9_user_recovery: ublk.json has {} devices, expected {n_data}",
+                pre_table.devices.len()
+            ));
+        }
+
+        let mut d = self
+            .daemon
+            .take()
+            .ok_or_else(|| "kill9_user_recovery: no daemon".to_string())?;
+        self.tr(
+            "kill -9 the daemon preserving quiesced /dev/ublkb* for UBLK_F_USER_RECOVERY".into(),
+        );
+        {
+            let mut m = self.sh.model.lock().unwrap();
+            m.daemon_up = false;
+        }
+        d.kill9_preserve_quiesced();
+        drop(d);
+        {
+            // Conservative crash boundary: invalidate pre-kill `exact` claims
+            // immediately so no post-restart park-path fsync promotes a
+            // pre-kill un-flushed write into `floor`. (`start_daemon()` also
+            // bumps `generation`, so unblocked pre-kill writes cannot restore
+            // `exact` either.)
+            let mut m = self.sh.model.lock().unwrap();
+            for mem in m.members.iter_mut() {
+                for l in mem.lanes.iter_mut() {
+                    l.exact = None;
+                    l.version += 1;
+                }
+            }
+        }
+        let mut quiesced_guard = QuiescedGuard {
+            run_dir: self.run_dir.clone(),
+            armed: true,
+        };
+
+        // Ensure ublk.json stayed intact across SIGKILL before restart.
+        let mid_bytes = std::fs::read(&ublk_path)
+            .map_err(|e| format!("ublk.json missing after kill9_preserve_quiesced: {e}"))?;
+        if mid_bytes != pre_bytes {
+            return Err("kill9_user_recovery: ublk.json mutated during SIGKILL".into());
+        }
+
+        // Restart daemon without deleting quiesced devices; once `start_daemon`
+        // returns `Ok`, the new `DaemonChild` owns cleanup on any subsequent error.
+        let online = self.start_daemon()?;
+        quiesced_guard.armed = false;
+
+        if !online.contains("clean=false") {
+            return Err(format!(
+                "INVARIANT 2 violated: kill9_user_recovery landed on live writes but \
+                 restart recovered clean: {online}"
+            ));
+        }
+
+        // Wait for `CoordMsg::SetVdevs` + boot recovery summary before checking
+        // attached vdev ids and `WorkerRecovered` events.
+        let post_info = wait_status(
+            &self.socket,
+            "user-recovery vdevs + recovery summary",
+            Duration::from_secs(60),
+            |i| {
+                i.vdevs.len() == pre_table.devices.len()
+                    && i.status.last_job(OpKind::Recovery).is_some()
+            },
+        )
+        .map_err(|e| format!("{e:#}"))?;
+        for (got, exp) in post_info.vdevs.iter().zip(pre_table.devices.iter()) {
+            if got.label != exp.label || got.dev_id != exp.dev_id {
+                return Err(format!(
+                    "kill9_user_recovery vdev mismatch: got (label={}, dev_id={}), expected (label={}, dev_id={})",
+                    got.label, got.dev_id, exp.label, exp.dev_id
+                ));
+            }
+        }
+        let events = match rpc(
+            &self.socket,
+            &RpcRequest::Events {
+                since_seq: None,
+                limit: None,
+                wait_ms: None,
+            },
+        )? {
+            RpcResponse::Events { events, .. } => events,
+            other => return Err(format!("unexpected Events response: {other:?}")),
+        };
+        let recovered_ok = events.iter().any(|ev| {
+            matches!(
+                ev.kind,
+                EventKind::WorkerRecovered { reattached_vdevs }
+                    if reattached_vdevs == pre_table.devices.len()
+            )
+        });
+        if !recovered_ok {
+            return Err(format!(
+                "kill9_user_recovery: missing WorkerRecovered(reattached_vdevs={}) event; got {events:?}",
+                pre_table.devices.len()
+            ));
+        }
+        let fallback_warn = events.iter().find(|ev| {
+            matches!(
+                &ev.kind,
+                EventKind::ConfigMirrorDegraded { detail }
+                    if detail.contains("ublk.json")
+                        || detail.contains("stale/partial")
+                        || detail.contains("user-recovery")
+            )
+        });
+        if let Some(ev) = fallback_warn {
+            return Err(format!(
+                "kill9_user_recovery: unexpected stale ublk.json fallback event: {ev:?}"
+            ));
+        }
+        self.tr(format!(
+            "UBLK_F_USER_RECOVERY reattached {} vdev(s) with identical dev_ids: {:?}",
+            pre_table.devices.len(),
+            pre_table
+                .devices
+                .iter()
+                .map(|d| (&d.label, d.dev_id))
+                .collect::<Vec<_>>()
+        ));
+
+        self.wait_healthy(Duration::from_secs(300))?;
+        self.pause_workers()?;
+        self.verify_all_lanes(false, "post-kill9-user-recovery")?;
+        self.resume_workers();
+        self.scrub_assert_zero("first scrub after kill9_user_recovery")
+    }
+
     /// Clean stop + start; the strongest settle point: exactness survives,
     /// the boot must be clean, and the post-restart scrub finds nothing.
     fn op_clean_restart(&mut self) -> Result<(), String> {
@@ -1765,6 +1934,7 @@ impl Driver<'_> {
             ("fail_data", 5),
             ("dm_error", 4),
             ("kill9", 3),
+            ("kill9_user_recovery", 4),
             ("clean_restart", 3),
             ("toggle_add_remove", 2),
         ];
@@ -1813,6 +1983,7 @@ impl Driver<'_> {
                 "fail_data" => self.op_fail_data(),
                 "dm_error" => self.op_dm_error(),
                 "kill9" => self.op_kill9(),
+                "kill9_user_recovery" => self.op_kill9_user_recovery(),
                 "clean_restart" => self.op_clean_restart(),
                 "toggle_add_remove" => self.op_toggle_add_remove(),
                 _ => unreachable!(),

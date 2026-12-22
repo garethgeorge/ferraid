@@ -2087,3 +2087,375 @@ fn offline_plan_cas_rejects_stale_seqno_under_pool_lock() {
     assert_eq!(lp.meta.array_name, "caspool");
     assert_eq!(lp.seqno, 2);
 }
+
+#[test]
+fn offline_mutations_refuse_orphaned_ublk_json_with_conflict() {
+    use crate::control::errors::{CliExitError, ExitClass, classify_error_exit};
+    use ferraid_datapath::disk::pool_lock::{
+        UBLK_TABLE_SCHEMA_VERSION, UblkDeviceEntry, UblkRecoveryTable, ublk_json_path,
+        write_ublk_table,
+    };
+
+    let dir = tempdir();
+    let run_dir = dir.path().join("run");
+    let all_host = dir.path().join("all_host");
+    let foreign_host = dir.path().join("foreign_host");
+    let host_only = dir.path().join("host_only");
+    for d in [&run_dir, &all_host, &foreign_host, &host_only] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
+    // Pool A (`ConfigPlacement::All`, 1 data + 2 parity) covers add, remove,
+    // rename, recover, wipe, and foreign import.
+    let a_d0 = dir.path().join("a_d0.img");
+    let a_d1_spare = dir.path().join("a_d1_spare.img");
+    let a_p0 = dir.path().join("a_p0.img");
+    let a_p1 = dir.path().join("a_p1.img");
+    for p in [&a_d0, &a_d1_spare, &a_p0, &a_p1] {
+        make_disk(p, DISK_LEN);
+    }
+    let a_created = format_pool_with_options(
+        "orphana",
+        std::slice::from_ref(&a_d0),
+        &[a_p0.clone(), a_p1.clone()],
+        GRANULE,
+        REGION,
+        &CreateOptions {
+            config_placement: ConfigPlacement::All,
+            data_init: DataInitMode::Fresh,
+            host_config_dirs: vec![all_host.clone()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let a_devs = vec![a_d0.clone(), a_p0.clone(), a_p1.clone()];
+
+    // Pool B (`ConfigPlacement::Host`, 1 data + 1 parity) covers rebind_disks_with_cas.
+    let b_d0 = dir.path().join("b_d0.img");
+    let b_p0 = dir.path().join("b_p0.img");
+    let b_d0_moved = dir.path().join("b_d0_moved.img");
+    let b_len = 8u64 << 20;
+    make_gpt_disk(&b_d0, b_len, "b_d0");
+    make_disk(&b_p0, b_len);
+    let (_, b_moved_p1_uuid, _) = make_gpt_disk(&b_d0_moved, b_len, "b_d0_moved");
+    stamp_xfs_magic(&b_d0_moved, 1 << 20, &[0x33u8; 16]);
+    let b_created = format_pool_with_options(
+        "orphanb",
+        std::slice::from_ref(&b_d0),
+        std::slice::from_ref(&b_p0),
+        GRANULE,
+        REGION,
+        &CreateOptions {
+            config_placement: ConfigPlacement::Host,
+            data_init: DataInitMode::Adopt,
+            host_config_dirs: vec![host_only.clone()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let b_devs = vec![b_d0.clone(), b_p0.clone()];
+
+    let assert_conflict = |op: &str, err: anyhow::Error, expected_ublk: &Path, raw: &[u8]| {
+        let cli_err = err
+            .downcast_ref::<CliExitError>()
+            .unwrap_or_else(|| panic!("{op}: expected CliExitError, got: {err:#}"));
+        assert_eq!(cli_err.code, ExitClass::Conflict, "{op}: {err:#}");
+        assert_eq!(
+            classify_error_exit(&err),
+            ExitClass::Conflict.code(),
+            "{op}: exit code must be 3"
+        );
+        assert_eq!(
+            std::fs::read(expected_ublk).unwrap(),
+            raw,
+            "{op}: ublk.json must remain untouched"
+        );
+    };
+
+    let a_ublk = ublk_json_path(&run_dir, a_created.array_guid);
+    let b_ublk = ublk_json_path(&run_dir, b_created.array_guid);
+
+    // Check BOTH valid v2 JSON and corrupt JSON bytes in `ublk.json`.
+    for mode in ["valid_v2", "corrupt_json"] {
+        if mode == "valid_v2" {
+            for (path, guid) in [
+                (&a_ublk, a_created.array_guid),
+                (&b_ublk, b_created.array_guid),
+            ] {
+                write_ublk_table(
+                    path,
+                    &UblkRecoveryTable {
+                        schema_version: UBLK_TABLE_SCHEMA_VERSION,
+                        pool_guid: guid.to_hex(),
+                        recovery_reissue: true,
+                        devices: vec![UblkDeviceEntry {
+                            label: "data-0".into(),
+                            dev_id: 0,
+                            size_bytes: 1 << 20,
+                        }],
+                    },
+                )
+                .unwrap();
+            }
+        } else {
+            for path in [&a_ublk, &b_ublk] {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, b"{ not valid json").unwrap();
+            }
+        }
+        let a_raw = std::fs::read(&a_ublk).unwrap();
+        let b_raw = std::fs::read(&b_ublk).unwrap();
+        let a_p1_sha_before: [u8; 32] = Sha256::digest(std::fs::read(&a_p1).unwrap()).into();
+
+        // 1. add_data_disks_with_cas
+        let err = add_data_disks_with_cas(
+            "orphana",
+            &a_devs,
+            std::slice::from_ref(&a_d1_spare),
+            &AddOptions {
+                host_config_dirs: vec![all_host.clone()],
+                run_dir: Some(run_dir.clone()),
+                ..Default::default()
+            },
+            None,
+        )
+        .err()
+        .expect("add_data_disks_with_cas must refuse orphaned ublk.json");
+        assert_conflict(
+            &format!("{mode}/add_data_disks_with_cas"),
+            err,
+            &a_ublk,
+            &a_raw,
+        );
+
+        // 2. remove_disk_with_cas
+        let err = remove_disk_with_cas(
+            "orphana",
+            &a_devs,
+            "parity-1",
+            true,
+            &RemoveOptions {
+                host_config_dirs: vec![all_host.clone()],
+                intent_log_dir: None,
+                run_dir: Some(run_dir.clone()),
+            },
+            None,
+        )
+        .err()
+        .expect("remove_disk_with_cas must refuse orphaned ublk.json");
+        assert_conflict(
+            &format!("{mode}/remove_disk_with_cas"),
+            err,
+            &a_ublk,
+            &a_raw,
+        );
+
+        // 3. rename_pool_offline_with_cas
+        let err = rename_pool_offline_with_cas(
+            "orphana",
+            "orphana2",
+            &a_devs,
+            std::slice::from_ref(&all_host),
+            Some(&run_dir),
+            None,
+        )
+        .unwrap_err();
+        assert_conflict(
+            &format!("{mode}/rename_pool_offline_with_cas"),
+            err,
+            &a_ublk,
+            &a_raw,
+        );
+
+        // 4. recover_pool_offline_with_cas
+        let err = recover_pool_offline_with_cas(
+            "orphana",
+            &a_devs,
+            std::slice::from_ref(&all_host),
+            Some(&run_dir),
+            None,
+        )
+        .unwrap_err();
+        assert_conflict(
+            &format!("{mode}/recover_pool_offline_with_cas"),
+            err,
+            &a_ublk,
+            &a_raw,
+        );
+
+        // 5. wipe_devices_for_pool_with_cas
+        let err = wipe_devices_for_pool_with_cas(
+            std::slice::from_ref(&a_p1),
+            "orphana",
+            std::slice::from_ref(&all_host),
+            Some(&run_dir),
+            None,
+        )
+        .unwrap_err();
+        assert_conflict(
+            &format!("{mode}/wipe_devices_for_pool_with_cas"),
+            err,
+            &a_ublk,
+            &a_raw,
+        );
+
+        // 6. import_pool_with_cas (against foreign host dir)
+        let err = import_pool_with_cas(
+            "orphana",
+            &a_devs,
+            None,
+            false,
+            std::slice::from_ref(&foreign_host),
+            Some(&run_dir),
+            None,
+        )
+        .unwrap_err();
+        assert_conflict(
+            &format!("{mode}/import_pool_with_cas"),
+            err,
+            &a_ublk,
+            &a_raw,
+        );
+
+        // 7. rebind_disks_with_cas (on Host-placement pool B)
+        let err = rebind_disks_with_cas(
+            "orphanb",
+            &b_devs,
+            &[("data-0".into(), b_d0_moved.clone())],
+            std::slice::from_ref(&host_only),
+            false,
+            Some(&run_dir),
+            None,
+        )
+        .unwrap_err();
+        assert_conflict(
+            &format!("{mode}/rebind_disks_with_cas"),
+            err,
+            &b_ublk,
+            &b_raw,
+        );
+
+        // Verify zero mutations occurred on either pool or target devices.
+        let lp_a = open_pool_in("orphana", &a_devs, std::slice::from_ref(&all_host)).unwrap();
+        assert_eq!(lp_a.meta.array_name, "orphana");
+        assert_eq!(lp_a.seqno, 1);
+        assert_eq!(lp_a.meta.members.len(), 3);
+        let a_p1_sha_after: [u8; 32] = Sha256::digest(std::fs::read(&a_p1).unwrap()).into();
+        assert_eq!(a_p1_sha_after, a_p1_sha_before);
+        assert_eq!(
+            classify_pool_locality(a_created.array_guid, std::slice::from_ref(&foreign_host)),
+            PoolLocality::Foreign
+        );
+        let lp_b = open_pool_in("orphanb", &b_devs, std::slice::from_ref(&host_only)).unwrap();
+        assert_eq!(lp_b.seqno, 1);
+        assert_ne!(lp_b.meta.members[0].part_uuid.to_string(), b_moved_p1_uuid);
+    }
+
+    // Once `ublk.json` is removed, every offline mutation succeeds cleanly.
+    std::fs::remove_file(&a_ublk).unwrap();
+    std::fs::remove_file(&b_ublk).unwrap();
+
+    let rec = recover_pool_offline_with_cas(
+        "orphana",
+        &a_devs,
+        std::slice::from_ref(&all_host),
+        Some(&run_dir),
+        None,
+    )
+    .unwrap();
+    assert_eq!(rec.new_seqno, 2);
+
+    let ren = rename_pool_offline_with_cas(
+        "orphana",
+        "orphana2",
+        &a_devs,
+        std::slice::from_ref(&all_host),
+        Some(&run_dir),
+        None,
+    )
+    .unwrap();
+    assert_eq!(ren.new_name, "orphana2");
+
+    let added = add_data_disks_with_cas(
+        "orphana2",
+        &a_devs,
+        std::slice::from_ref(&a_d1_spare),
+        &AddOptions {
+            host_config_dirs: vec![all_host.clone()],
+            run_dir: Some(run_dir.clone()),
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(added.added[0].0, "data-1");
+
+    let a_devs_grown = vec![a_d0.clone(), a_d1_spare.clone(), a_p0.clone(), a_p1.clone()];
+    let rm = remove_disk_with_cas(
+        "orphana2",
+        &a_devs_grown,
+        "parity-1",
+        true,
+        &RemoveOptions {
+            host_config_dirs: vec![all_host.clone()],
+            intent_log_dir: None,
+            run_dir: Some(run_dir.clone()),
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(rm.removed.label(), "parity-1");
+
+    let a_devs_after_rm = vec![a_d0, a_d1_spare, a_p0];
+    let imp = import_pool_with_cas(
+        "orphana2",
+        &a_devs_after_rm,
+        None,
+        false,
+        std::slice::from_ref(&foreign_host),
+        Some(&run_dir),
+        None,
+    )
+    .unwrap();
+    assert!(imp.was_foreign);
+
+    let reb = rebind_disks_with_cas(
+        "orphanb",
+        &b_devs,
+        &[("data-0".into(), b_d0_moved)],
+        std::slice::from_ref(&host_only),
+        false,
+        Some(&run_dir),
+        None,
+    )
+    .unwrap();
+    assert_eq!(reb.rebound[0].1.to_string(), b_moved_p1_uuid);
+
+    // Format a small scratch member and verify wipe succeeds without ublk.json.
+    let w_d0 = dir.path().join("w_d0.img");
+    let w_p0 = dir.path().join("w_p0.img");
+    make_disk(&w_d0, DISK_LEN);
+    make_disk(&w_p0, DISK_LEN);
+    format_pool_with_options(
+        "wipeok",
+        std::slice::from_ref(&w_d0),
+        std::slice::from_ref(&w_p0),
+        GRANULE,
+        REGION,
+        &CreateOptions {
+            config_placement: ConfigPlacement::All,
+            host_config_dirs: vec![all_host.clone()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let wiped = wipe_devices_for_pool_with_cas(
+        std::slice::from_ref(&w_p0),
+        "wipeok",
+        std::slice::from_ref(&all_host),
+        Some(&run_dir),
+        None,
+    )
+    .unwrap();
+    assert_eq!(wiped.wiped_devices.len(), 1);
+}

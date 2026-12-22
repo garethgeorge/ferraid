@@ -48,7 +48,7 @@ pub(crate) const META_JSON_FILENAME: &str = "meta.json";
 pub const UBLK_JSON_FILENAME: &str = "ublk.json";
 
 /// Current schema version for [`UblkRecoveryTable`].
-pub const UBLK_TABLE_SCHEMA_VERSION: u32 = 1;
+pub const UBLK_TABLE_SCHEMA_VERSION: u32 = 2;
 
 const RUN_DIR_MODE: u32 = 0o755;
 const POOL_DIR_MON_MODE: u32 = 0o750;
@@ -165,7 +165,6 @@ pub struct RuntimeMeta {
 /// One vdev entry recorded in [`UblkRecoveryTable`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UblkDeviceEntry {
-    pub member_guid: String,
     pub label: String,
     pub dev_id: i32,
     pub size_bytes: u64,
@@ -737,13 +736,11 @@ mod tests {
             recovery_reissue: true,
             devices: vec![
                 UblkDeviceEntry {
-                    member_guid: test_guid(10).to_hex(),
                     label: "data-0".into(),
                     dev_id: 0,
                     size_bytes: 4_000_787_030_016,
                 },
                 UblkDeviceEntry {
-                    member_guid: test_guid(11).to_hex(),
                     label: "data-1".into(),
                     dev_id: 1,
                     size_bytes: 4_000_787_030_016,
