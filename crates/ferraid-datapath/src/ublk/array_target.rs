@@ -370,18 +370,21 @@ pub(crate) enum RecoveryTableCheck {
 fn record_vdev_in_ublk_table(
     path: &Path,
     pool_guid_hex: &str,
+    config_hash: &str,
     entry: UblkDeviceEntry,
 ) -> Result<()> {
     let _serial = RUNTIME_FILES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut table = match read_ublk_table(path)? {
-        Some(t)
+        Some(mut t)
             if t.pool_guid == pool_guid_hex && t.schema_version == UBLK_TABLE_SCHEMA_VERSION =>
         {
+            t.config_hash = config_hash.to_string();
             t
         }
         _ => UblkRecoveryTable {
             schema_version: UBLK_TABLE_SCHEMA_VERSION,
             pool_guid: pool_guid_hex.to_string(),
+            config_hash: config_hash.to_string(),
             recovery_reissue: true,
             devices: Vec::new(),
         },
@@ -400,15 +403,16 @@ fn remove_ublk_table_locked(path: &Path) -> Result<()> {
 }
 
 /// Pure validation of a persisted [`UblkRecoveryTable`] against the assembled
-/// pool's GUID and expected data vdevs (schema version, pool GUID, exact count,
-/// per-slot logical label + byte length, non-negative distinct `dev_id`s).
+/// pool's GUID, canonical `ArrayMeta` `config_hash`, and expected data vdevs
+/// (schema version, pool GUID, config hash, exact count, per-slot logical label
+/// + byte length, non-negative distinct `dev_id`s).
 ///
-/// Physical member GUIDs live exclusively in `ArrayMeta` and are intentionally
-/// absent from `ublk.json`, so online disk replacements preserve recovery
-/// identity with zero `ublk.json` rewrites.
+/// A mismatched `config_hash` fails recovery (forcing clean teardown + fresh
+/// vdevs) while remaining readable for `down --force` orphan cleanup.
 pub(crate) fn validate_recovery_table(
     table: &UblkRecoveryTable,
     expected_pool_guid: &str,
+    expected_config_hash: &str,
     expected_vdevs: &[ExpectedVdev],
 ) -> RecoveryTableCheck {
     if table.schema_version != UBLK_TABLE_SCHEMA_VERSION {
@@ -421,6 +425,12 @@ pub(crate) fn validate_recovery_table(
         return RecoveryTableCheck::Invalid(format!(
             "ublk.json pool_guid {} does not match assembled pool {}",
             table.pool_guid, expected_pool_guid
+        ));
+    }
+    if table.config_hash != expected_config_hash {
+        return RecoveryTableCheck::Invalid(format!(
+            "ublk.json config_hash {:?} != expected {}",
+            table.config_hash, expected_config_hash
         ));
     }
     if table.devices.len() != expected_vdevs.len() {
@@ -1389,6 +1399,10 @@ pub fn attach_or_recover_vdevs_with_backend(
     backend: Arc<dyn UblkCtrlBackend>,
 ) -> Result<ArrayHandle> {
     let pool_guid_hex = boot.meta.array_guid.to_hex();
+    let config_hash_hex = boot
+        .meta
+        .config_hash_hex()
+        .context("computing canonical ArrayMeta config_hash")?;
     let expected_vdevs: Vec<ExpectedVdev> = boot
         .vdevs
         .iter()
@@ -1409,7 +1423,12 @@ pub fn attach_or_recover_vdevs_with_backend(
     if let Some(ref path) = ublk_json_path {
         match read_ublk_table(path) {
             Ok(Some(table)) => {
-                match validate_recovery_table(&table, &pool_guid_hex, &expected_vdevs) {
+                match validate_recovery_table(
+                    &table,
+                    &pool_guid_hex,
+                    &config_hash_hex,
+                    &expected_vdevs,
+                ) {
                     RecoveryTableCheck::Valid(ids) => {
                         let mut probe_err = None;
                         for (i, (&dev_id, exp)) in ids.iter().zip(expected_vdevs.iter()).enumerate()
@@ -1472,6 +1491,7 @@ pub fn attach_or_recover_vdevs_with_backend(
             Some(ids),
             &expected_vdevs,
             &pool_guid_hex,
+            &config_hash_hex,
             ublk_json_path.as_deref(),
         ) {
             Ok(attached) => Some(attached),
@@ -1507,6 +1527,7 @@ pub fn attach_or_recover_vdevs_with_backend(
                 None,
                 &expected_vdevs,
                 &pool_guid_hex,
+                &config_hash_hex,
                 ublk_json_path.as_deref(),
             ) {
                 Ok((v, t, unavail)) => (v, t, unavail, 0),
@@ -1551,8 +1572,15 @@ pub fn attach_or_recover_vdevs_with_backend(
             guest_telemetry: v.guest_telemetry.clone(),
         })
         .collect();
-    boot.handle
-        .set_vdevs(bindings, user_recovery_unavailable, reattached_vdevs);
+    let active_ublk_path = (!user_recovery_unavailable)
+        .then(|| ublk_json_path.clone())
+        .flatten();
+    boot.handle.set_vdevs(
+        bindings,
+        user_recovery_unavailable,
+        reattached_vdevs,
+        active_ublk_path,
+    );
 
     log::info!(
         "array online: {} vdevs (reattached={}), read_only={}, user_recovery_available={}, recovery clean={} regions={}",
@@ -1596,6 +1624,7 @@ fn spawn_all_vdevs(
     recover_ids: Option<&[i32]>,
     expected_vdevs: &[ExpectedVdev],
     pool_guid_hex: &str,
+    config_hash_hex: &str,
     ublk_json_path: Option<&Path>,
 ) -> Result<(Vec<VdevInfo>, Vec<JoinHandle<()>>, bool)> {
     let mut vdevs = Vec::with_capacity(boot.vdevs.len());
@@ -1622,6 +1651,7 @@ fn spawn_all_vdevs(
 
         let pre_start_path = ublk_json_path.map(Path::to_path_buf);
         let pre_start_pool = pool_guid_hex.to_string();
+        let pre_start_hash = config_hash_hex.to_string();
         let pre_start_expected = expected_vdevs[i].clone();
         let on_pre_start = Box::new(move |dev_id: i32| {
             if let Some(ref path) = pre_start_path {
@@ -1630,7 +1660,9 @@ fn spawn_all_vdevs(
                     dev_id,
                     size_bytes: pre_start_expected.size_bytes,
                 };
-                if let Err(e) = record_vdev_in_ublk_table(path, &pre_start_pool, entry) {
+                if let Err(e) =
+                    record_vdev_in_ublk_table(path, &pre_start_pool, &pre_start_hash, entry)
+                {
                     log::warn!(
                         "failed to pre-record vdev {} (dev_id={dev_id}) in {}: {e:#}",
                         pre_start_expected.label,
@@ -1782,10 +1814,15 @@ mod tests {
         ]
     }
 
+    fn sample_hash() -> String {
+        "cc".repeat(16)
+    }
+
     fn sample_table(pool_guid: &str) -> UblkRecoveryTable {
         UblkRecoveryTable {
             schema_version: UBLK_TABLE_SCHEMA_VERSION,
             pool_guid: pool_guid.into(),
+            config_hash: sample_hash(),
             recovery_reissue: true,
             devices: vec![
                 UblkDeviceEntry {
@@ -1807,25 +1844,26 @@ mod tests {
         let dir = crate::test_support::tempdir();
         let ublk_path = dir.path().join("ublk.json");
         let pool_guid = "11".repeat(32);
+        let cfg_hash = sample_hash();
         let initial = sample_table(&pool_guid);
         assert_eq!(initial.schema_version, UBLK_TABLE_SCHEMA_VERSION);
         assert_eq!(
-            validate_recovery_table(&initial, &pool_guid, &sample_expected()),
+            validate_recovery_table(&initial, &pool_guid, &cfg_hash, &sample_expected()),
             RecoveryTableCheck::Valid(vec![2, 5])
         );
 
-        // v2 ublk.json persists logical slot identity without denormalizing
-        // physical member_guid, so physical disk replacement needs zero rewrites.
+        // v3 ublk.json persists logical slot identity + canonical config_hash
+        // without denormalizing physical member_guid.
         write_ublk_table(&ublk_path, &initial).unwrap();
         let raw_json = std::fs::read_to_string(&ublk_path).unwrap();
         assert!(
             !raw_json.contains("member_guid"),
-            "v2 ublk.json must not denormalize member_guid: {raw_json}"
+            "v3 ublk.json must not denormalize member_guid: {raw_json}"
         );
         let reloaded = read_ublk_table(&ublk_path).unwrap().unwrap();
         assert_eq!(reloaded, initial);
         assert_eq!(
-            validate_recovery_table(&reloaded, &pool_guid, &sample_expected()),
+            validate_recovery_table(&reloaded, &pool_guid, &cfg_hash, &sample_expected()),
             RecoveryTableCheck::Valid(vec![initial.devices[0].dev_id, initial.devices[1].dev_id])
         );
         assert_eq!(
@@ -1838,13 +1876,14 @@ mod tests {
     #[test]
     fn validate_recovery_table_rejects_all_invalid_cases() {
         let pool_guid = "11".repeat(32);
+        let cfg_hash = sample_hash();
         let exp = sample_expected();
 
         // Wrong schema version
         let mut t = sample_table(&pool_guid);
         t.schema_version = 99;
         assert!(matches!(
-            validate_recovery_table(&t, &pool_guid, &exp),
+            validate_recovery_table(&t, &pool_guid, &cfg_hash, &exp),
             RecoveryTableCheck::Invalid(_)
         ));
 
@@ -1872,14 +1911,79 @@ mod tests {
         let v1_table: UblkRecoveryTable = serde_json::from_value(v1_json).unwrap();
         assert_eq!(v1_table.schema_version, 1);
         assert!(matches!(
-            validate_recovery_table(&v1_table, &pool_guid, &exp),
+            validate_recovery_table(&v1_table, &pool_guid, &cfg_hash, &exp),
             RecoveryTableCheck::Invalid(msg) if msg.contains("schema_version 1")
+        ));
+
+        // Legacy v2 schema (omitting `config_hash` in JSON) deserializes cleanly
+        // so orphan cleanup can still delete quiesced devices, but fails validation.
+        let v2_json = serde_json::json!({
+            "schema_version": 2,
+            "pool_guid": pool_guid,
+            "recovery_reissue": true,
+            "devices": [
+                {
+                    "label": "data-0",
+                    "dev_id": 2,
+                    "size_bytes": 16u64 << 20,
+                },
+                {
+                    "label": "data-1",
+                    "dev_id": 5,
+                    "size_bytes": 32u64 << 20,
+                },
+            ],
+        });
+        let v2_table: UblkRecoveryTable = serde_json::from_value(v2_json).unwrap();
+        assert_eq!(v2_table.schema_version, 2);
+        assert!(v2_table.config_hash.is_empty());
+        assert_eq!(v2_table.devices.len(), 2);
+        assert!(matches!(
+            validate_recovery_table(&v2_table, &pool_guid, &cfg_hash, &exp),
+            RecoveryTableCheck::Invalid(msg) if msg.contains("schema_version 2")
+        ));
+
+        // v3 schema omitting `config_hash` in JSON deserializes cleanly for
+        // cleanup (`config_hash` defaults to empty), but fails recovery validation.
+        let v3_missing_hash_json = serde_json::json!({
+            "schema_version": UBLK_TABLE_SCHEMA_VERSION,
+            "pool_guid": pool_guid,
+            "recovery_reissue": true,
+            "devices": [
+                {
+                    "label": "data-0",
+                    "dev_id": 2,
+                    "size_bytes": 16u64 << 20,
+                },
+                {
+                    "label": "data-1",
+                    "dev_id": 5,
+                    "size_bytes": 32u64 << 20,
+                },
+            ],
+        });
+        let v3_missing_hash: UblkRecoveryTable =
+            serde_json::from_value(v3_missing_hash_json).unwrap();
+        assert_eq!(v3_missing_hash.schema_version, UBLK_TABLE_SCHEMA_VERSION);
+        assert!(v3_missing_hash.config_hash.is_empty());
+        assert_eq!(v3_missing_hash.devices.len(), 2);
+        assert!(matches!(
+            validate_recovery_table(&v3_missing_hash, &pool_guid, &cfg_hash, &exp),
+            RecoveryTableCheck::Invalid(msg) if msg.contains("config_hash \"\"")
+        ));
+
+        // Config hash mismatch rejected cleanly.
+        let mut t = sample_table(&pool_guid);
+        t.config_hash = "dd".repeat(16);
+        assert!(matches!(
+            validate_recovery_table(&t, &pool_guid, &cfg_hash, &exp),
+            RecoveryTableCheck::Invalid(msg) if msg.contains("config_hash")
         ));
 
         // Wrong pool GUID
         let t = sample_table(&"22".repeat(32));
         assert!(matches!(
-            validate_recovery_table(&t, &pool_guid, &exp),
+            validate_recovery_table(&t, &pool_guid, &cfg_hash, &exp),
             RecoveryTableCheck::Invalid(_)
         ));
 
@@ -1887,7 +1991,7 @@ mod tests {
         let mut t = sample_table(&pool_guid);
         t.devices.pop();
         assert!(matches!(
-            validate_recovery_table(&t, &pool_guid, &exp),
+            validate_recovery_table(&t, &pool_guid, &cfg_hash, &exp),
             RecoveryTableCheck::Invalid(_)
         ));
 
@@ -1895,7 +1999,7 @@ mod tests {
         let mut t = sample_table(&pool_guid);
         t.devices[1].label = "data-2".into();
         assert!(matches!(
-            validate_recovery_table(&t, &pool_guid, &exp),
+            validate_recovery_table(&t, &pool_guid, &cfg_hash, &exp),
             RecoveryTableCheck::Invalid(msg) if msg.contains("slot 1 label")
         ));
 
@@ -1903,7 +2007,7 @@ mod tests {
         let mut t = sample_table(&pool_guid);
         t.devices[1].size_bytes += 4096;
         assert!(matches!(
-            validate_recovery_table(&t, &pool_guid, &exp),
+            validate_recovery_table(&t, &pool_guid, &cfg_hash, &exp),
             RecoveryTableCheck::Invalid(_)
         ));
 
@@ -1911,7 +2015,7 @@ mod tests {
         let mut t = sample_table(&pool_guid);
         t.devices[1].dev_id = t.devices[0].dev_id;
         assert!(matches!(
-            validate_recovery_table(&t, &pool_guid, &exp),
+            validate_recovery_table(&t, &pool_guid, &cfg_hash, &exp),
             RecoveryTableCheck::Invalid(_)
         ));
 
@@ -1919,7 +2023,7 @@ mod tests {
         let mut t = sample_table(&pool_guid);
         t.devices[0].dev_id = -1;
         assert!(matches!(
-            validate_recovery_table(&t, &pool_guid, &exp),
+            validate_recovery_table(&t, &pool_guid, &cfg_hash, &exp),
             RecoveryTableCheck::Invalid(_)
         ));
     }
@@ -1998,6 +2102,7 @@ mod tests {
         let dir = crate::test_support::tempdir();
         let ublk_path = dir.path().join("ublk.json");
         let pool_guid = "11".repeat(32);
+        let cfg_hash = sample_hash();
 
         // First vdev recorded before START_DEV creates the table immediately.
         let e0 = UblkDeviceEntry {
@@ -2005,8 +2110,9 @@ mod tests {
             dev_id: 2,
             size_bytes: 16 << 20,
         };
-        record_vdev_in_ublk_table(&ublk_path, &pool_guid, e0.clone()).unwrap();
+        record_vdev_in_ublk_table(&ublk_path, &pool_guid, &cfg_hash, e0.clone()).unwrap();
         let t1 = read_ublk_table(&ublk_path).unwrap().unwrap();
+        assert_eq!(t1.config_hash, cfg_hash);
         assert_eq!(t1.devices, vec![e0.clone()]);
 
         // Second vdev appends while preserving the first.
@@ -2015,7 +2121,7 @@ mod tests {
             dev_id: 5,
             size_bytes: 32 << 20,
         };
-        record_vdev_in_ublk_table(&ublk_path, &pool_guid, e1.clone()).unwrap();
+        record_vdev_in_ublk_table(&ublk_path, &pool_guid, &cfg_hash, e1.clone()).unwrap();
         let t2 = read_ublk_table(&ublk_path).unwrap().unwrap();
         assert_eq!(t2.devices, vec![e0.clone(), e1.clone()]);
 
@@ -2025,7 +2131,7 @@ mod tests {
             dev_id: 9,
             size_bytes: 24 << 20,
         };
-        record_vdev_in_ublk_table(&ublk_path, &pool_guid, e0_updated.clone()).unwrap();
+        record_vdev_in_ublk_table(&ublk_path, &pool_guid, &cfg_hash, e0_updated.clone()).unwrap();
         let t3 = read_ublk_table(&ublk_path).unwrap().unwrap();
         assert_eq!(t3.devices, vec![e0_updated, e1]);
 

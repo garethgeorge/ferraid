@@ -2175,6 +2175,7 @@ fn offline_mutations_refuse_orphaned_ublk_json_with_conflict() {
                     &UblkRecoveryTable {
                         schema_version: UBLK_TABLE_SCHEMA_VERSION,
                         pool_guid: guid.to_hex(),
+                        config_hash: "aa".repeat(16),
                         recovery_reissue: true,
                         devices: vec![UblkDeviceEntry {
                             label: "data-0".into(),

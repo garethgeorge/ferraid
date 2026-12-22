@@ -356,6 +356,7 @@ pub enum CoordMsg {
         vdevs: Vec<AttachedVdevBinding>,
         user_recovery_unavailable: bool,
         reattached_count: usize,
+        ublk_json_path: Option<PathBuf>,
     },
     /// Execute an authorized online disk mutation (`DiskFail`, `DiskReplace`,
     /// or `DiskReattach`).
@@ -463,11 +464,13 @@ impl CoordHandle {
         vdevs: Vec<AttachedVdevBinding>,
         user_recovery_unavailable: bool,
         reattached_count: usize,
+        ublk_json_path: Option<PathBuf>,
     ) {
         self.send(CoordMsg::SetVdevs {
             vdevs,
             user_recovery_unavailable,
             reattached_count,
+            ublk_json_path,
         });
     }
 

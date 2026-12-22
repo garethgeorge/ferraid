@@ -890,7 +890,17 @@ pub fn cleanup_orphan_runtime_with_backend(
     backend: &dyn array_target::UblkCtrlBackend,
 ) -> Result<Option<usize>> {
     let ublk_path = ublk_json_path(run_dir, pool_guid);
-    let Some(table) = read_ublk_table(&ublk_path)? else {
+    let Some(table) = read_ublk_table(&ublk_path).with_context(|| {
+        format!(
+            "ublk.json at {} is unreadable/corrupt; inspect quiesced devices via \
+             /dev/disk/by-ferraid/{pool_name} or `ublk list` and delete them \
+             (`ublk del -n <id>`) before removing {} (if no quiesced devices remain, \
+             `ferraid up` also clears the corrupt file and creates fresh vdevs)",
+            ublk_path.display(),
+            ublk_path.display()
+        )
+    })?
+    else {
         return Ok(None);
     };
     let deleted =

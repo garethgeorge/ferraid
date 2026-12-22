@@ -48,7 +48,7 @@ pub(crate) const META_JSON_FILENAME: &str = "meta.json";
 pub const UBLK_JSON_FILENAME: &str = "ublk.json";
 
 /// Current schema version for [`UblkRecoveryTable`].
-pub const UBLK_TABLE_SCHEMA_VERSION: u32 = 2;
+pub const UBLK_TABLE_SCHEMA_VERSION: u32 = 3;
 
 const RUN_DIR_MODE: u32 = 0o755;
 const POOL_DIR_MON_MODE: u32 = 0o750;
@@ -177,6 +177,8 @@ pub struct UblkDeviceEntry {
 pub struct UblkRecoveryTable {
     pub schema_version: u32,
     pub pool_guid: String,
+    #[serde(default)]
+    pub config_hash: String,
     pub recovery_reissue: bool,
     pub devices: Vec<UblkDeviceEntry>,
 }
@@ -213,6 +215,30 @@ pub fn read_ublk_table(path: &Path) -> Result<Option<UblkRecoveryTable>> {
 /// Remove `ublk.json` if present and fsync its parent directory.
 pub fn remove_ublk_table(path: &Path) -> Result<()> {
     remove_file_synced(path).map(|_| ())
+}
+
+/// Atomically update `config_hash` in `ublk.json` under [`RUNTIME_FILES_LOCK`].
+///
+/// Returns `Ok(true)` iff `ublk.json` existed for `pool_guid_hex` with matching
+/// schema version and a different `config_hash`.
+pub fn update_ublk_table_config_hash(
+    path: &Path,
+    pool_guid_hex: &str,
+    config_hash: &str,
+) -> Result<bool> {
+    let _serial = RUNTIME_FILES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut table) = read_ublk_table(path)? else {
+        return Ok(false);
+    };
+    if table.pool_guid != pool_guid_hex
+        || table.schema_version != UBLK_TABLE_SCHEMA_VERSION
+        || table.config_hash == config_hash
+    {
+        return Ok(false);
+    }
+    table.config_hash = config_hash.to_string();
+    write_ublk_table(path, &table)?;
+    Ok(true)
 }
 
 /// Scan `<run_dir>/pools/*/meta.json` and return every valid
@@ -733,6 +759,7 @@ mod tests {
         let table = UblkRecoveryTable {
             schema_version: UBLK_TABLE_SCHEMA_VERSION,
             pool_guid: g1.to_hex(),
+            config_hash: "aa".repeat(16),
             recovery_reissue: true,
             devices: vec![
                 UblkDeviceEntry {
@@ -922,5 +949,51 @@ mod tests {
             .filter(|n| n.contains(".tmp."))
             .collect();
         assert!(leftover.is_empty(), "leftover temp symlinks: {leftover:?}");
+    }
+
+    #[test]
+    fn update_ublk_table_config_hash_updates_noop_missing_and_wrong_pool() {
+        let tmp = tempdir();
+        let path = tmp.path().join("ublk.json");
+        let pool_guid = test_guid(1).to_hex();
+        let other_pool = test_guid(2).to_hex();
+        let h1 = "aa".repeat(16);
+        let h2 = "bb".repeat(16);
+
+        // Missing file -> Ok(false).
+        assert!(!update_ublk_table_config_hash(&path, &pool_guid, &h2).unwrap());
+
+        let table = UblkRecoveryTable {
+            schema_version: UBLK_TABLE_SCHEMA_VERSION,
+            pool_guid: pool_guid.clone(),
+            config_hash: h1.clone(),
+            recovery_reissue: true,
+            devices: vec![UblkDeviceEntry {
+                label: "data-0".into(),
+                dev_id: 0,
+                size_bytes: 16 << 20,
+            }],
+        };
+        write_ublk_table(&path, &table).unwrap();
+
+        // Wrong pool GUID -> Ok(false), hash unchanged.
+        assert!(!update_ublk_table_config_hash(&path, &other_pool, &h2).unwrap());
+        assert_eq!(read_ublk_table(&path).unwrap().unwrap().config_hash, h1);
+
+        // Matching hash -> Ok(false) no-op.
+        assert!(!update_ublk_table_config_hash(&path, &pool_guid, &h1).unwrap());
+
+        // New hash -> Ok(true), preserves devices.
+        assert!(update_ublk_table_config_hash(&path, &pool_guid, &h2).unwrap());
+        let updated = read_ublk_table(&path).unwrap().unwrap();
+        assert_eq!(updated.config_hash, h2);
+        assert_eq!(updated.devices, table.devices);
+
+        // Mismatched schema_version -> Ok(false), hash unchanged.
+        let mut legacy = updated;
+        legacy.schema_version = UBLK_TABLE_SCHEMA_VERSION - 1;
+        write_ublk_table(&path, &legacy).unwrap();
+        assert!(!update_ublk_table_config_hash(&path, &pool_guid, &h1).unwrap());
+        assert_eq!(read_ublk_table(&path).unwrap().unwrap().config_hash, h2);
     }
 }

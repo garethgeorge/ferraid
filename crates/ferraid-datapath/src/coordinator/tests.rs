@@ -2298,6 +2298,7 @@ pub(super) fn build_inprocess_coord_state(
         shutdown_flag: Rc::new(Cell::new(false)),
         attached_vdevs: RefCell::new(Vec::new()),
         user_recovery_unavailable: Cell::new(false),
+        ublk_json_path: RefCell::new(None),
     })
 }
 

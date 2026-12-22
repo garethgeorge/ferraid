@@ -926,18 +926,29 @@ fn conformance_ublk_user_recovery_after_data_replace() -> Result<()> {
     let mut worker1 = fx.spawn_serve()?;
     let st1 = fx.wait_ready(&guid, Duration::from_secs(30))?;
 
+    let is_hex_hash_32 =
+        |h: &str| h.len() == 32 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
     let ublk_path = fx.pool_run_dir(&guid).join("ublk.json");
-    let ublk_bytes1 = fs::read(&ublk_path)?;
     let ublk_tbl1: UblkRecoveryTable = read_ublk_table(&ublk_path)?
         .ok_or_else(|| anyhow!("expected ublk.json at {}", ublk_path.display()))?;
     ensure!(
         ublk_tbl1.schema_version == ferraid_datapath::disk::pool_lock::UBLK_TABLE_SCHEMA_VERSION,
-        "expected v2 ublk.json schema, got {}",
+        "expected v3 ublk.json schema, got {}",
         ublk_tbl1.schema_version
+    );
+    ensure!(
+        ublk_tbl1.pool_guid == guid,
+        "expected ublk.json pool_guid {guid}, got {}",
+        ublk_tbl1.pool_guid
     );
     ensure!(
         ublk_tbl1.recovery_reissue,
         "kernel/worker must enable UBLK_F_USER_RECOVERY_REISSUE"
+    );
+    ensure!(
+        is_hex_hash_32(&ublk_tbl1.config_hash),
+        "expected 32 lowercase hex chars in ublk.json config_hash, got {:?}",
+        ublk_tbl1.config_hash
     );
     let initial_meta: RuntimeMeta = read_runtime_meta(&fx.pool_run_dir(&guid).join("meta.json"))?
         .ok_or_else(|| anyhow!("missing meta.json"))?;
@@ -976,13 +987,18 @@ fn conformance_ublk_user_recovery_after_data_replace() -> Result<()> {
             .arg("--yes"),
     )?;
 
-    // Confirm `ublk.json` is completely unchanged across online data replace.
-    let ublk_bytes2 = fs::read(&ublk_path)?;
+    // Confirm `ublk.json` keeps identical logical devices while centrally
+    // updating `config_hash` across online data replace.
     let ublk_tbl2: UblkRecoveryTable = read_ublk_table(&ublk_path)?
         .ok_or_else(|| anyhow!("expected ublk.json at {}", ublk_path.display()))?;
     ensure!(
-        ublk_tbl2 == ublk_tbl1 && ublk_bytes2 == ublk_bytes1,
-        "ublk.json must remain completely unchanged after data replace: before={ublk_tbl1:?} after={ublk_tbl2:?}"
+        ublk_tbl2.schema_version == ublk_tbl1.schema_version
+            && ublk_tbl2.pool_guid == ublk_tbl1.pool_guid
+            && ublk_tbl2.recovery_reissue == ublk_tbl1.recovery_reissue
+            && ublk_tbl2.devices == ublk_tbl1.devices
+            && ublk_tbl2.config_hash != ublk_tbl1.config_hash
+            && is_hex_hash_32(&ublk_tbl2.config_hash),
+        "ublk.json must keep schema/pool_guid/recovery_reissue/devices unchanged and update config_hash after data replace: before={ublk_tbl1:?} after={ublk_tbl2:?}"
     );
 
     // Remount data-0 R/W, verify pre-replace data, write post-replace marker.
@@ -1018,13 +1034,18 @@ fn conformance_ublk_user_recovery_after_data_replace() -> Result<()> {
         f.sync_all()?;
     }
 
-    // Confirm `ublk.json` is still completely unchanged across parity replace.
-    let ublk_bytes3 = fs::read(&ublk_path)?;
+    // Confirm `ublk.json` keeps identical logical devices while centrally
+    // updating `config_hash` across parity replace.
     let ublk_tbl3: UblkRecoveryTable = read_ublk_table(&ublk_path)?
         .ok_or_else(|| anyhow!("expected ublk.json at {}", ublk_path.display()))?;
     ensure!(
-        ublk_tbl3 == ublk_tbl1 && ublk_bytes3 == ublk_bytes1,
-        "ublk.json must remain completely unchanged after parity replace: before={ublk_tbl1:?} after={ublk_tbl3:?}"
+        ublk_tbl3.schema_version == ublk_tbl1.schema_version
+            && ublk_tbl3.pool_guid == ublk_tbl1.pool_guid
+            && ublk_tbl3.recovery_reissue == ublk_tbl1.recovery_reissue
+            && ublk_tbl3.devices == ublk_tbl1.devices
+            && ublk_tbl3.config_hash != ublk_tbl2.config_hash
+            && is_hex_hash_32(&ublk_tbl3.config_hash),
+        "ublk.json must keep schema/pool_guid/recovery_reissue/devices unchanged and update config_hash after parity replace: before={ublk_tbl2:?} after={ublk_tbl3:?}"
     );
 
     // Crash worker #1 while XFS stays mounted R/W, then restart worker #2.
@@ -1401,6 +1422,7 @@ fn conformance_ublk_stale_recovery_fallback() -> Result<()> {
     let partial_delete_tbl = UblkRecoveryTable {
         schema_version: tbl.schema_version,
         pool_guid: tbl.pool_guid.clone(),
+        config_hash: tbl.config_hash.clone(),
         recovery_reissue: tbl.recovery_reissue,
         devices: vec![tbl.devices[1].clone()],
     };

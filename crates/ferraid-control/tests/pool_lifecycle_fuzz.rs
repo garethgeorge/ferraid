@@ -60,8 +60,9 @@ use ferraid_datapath::coordinator::{
 use ferraid_datapath::disk::gpt::{generate_gpt_uuid, read_gpt_at, write_gpt_layout};
 use ferraid_datapath::disk::host_config::host_config_path;
 use ferraid_datapath::disk::pool_lock::{
-    PoolLockGuard, PoolLockedError, RuntimeMeta, meta_json_path, pool_lock_path, read_ublk_table,
-    remove_runtime_meta, ublk_json_path, write_runtime_meta, write_ublk_table,
+    PoolLockGuard, PoolLockedError, RuntimeMeta, UBLK_TABLE_SCHEMA_VERSION, UblkRecoveryTable,
+    meta_json_path, pool_lock_path, read_ublk_table, remove_runtime_meta, ublk_json_path,
+    write_runtime_meta, write_ublk_table,
 };
 use ferraid_datapath::ublk::array_target::{
     ArrayHandle, MockUblkDevState, MockUblkKernel, UblkRecoveryContext,
@@ -194,6 +195,7 @@ struct LifecycleStats {
     exclusivity_checks_quiesced: usize,
     fault_drop_quiesced: usize,
     fault_corrupt_ublk_semantic: usize,
+    fault_stale_config_hash: usize,
     fault_corrupt_ublk_syntax: usize,
     fault_fail_recover_first: usize,
     fault_fail_recover_mid: usize,
@@ -228,6 +230,7 @@ impl LifecycleStats {
         self.exclusivity_checks_quiesced += o.exclusivity_checks_quiesced;
         self.fault_drop_quiesced += o.fault_drop_quiesced;
         self.fault_corrupt_ublk_semantic += o.fault_corrupt_ublk_semantic;
+        self.fault_stale_config_hash += o.fault_stale_config_hash;
         self.fault_corrupt_ublk_syntax += o.fault_corrupt_ublk_syntax;
         self.fault_fail_recover_first += o.fault_fail_recover_first;
         self.fault_fail_recover_mid += o.fault_fail_recover_mid;
@@ -1207,7 +1210,13 @@ impl FuzzEnv {
                     && let Some(target) = failed_labels.first().cloned()
                 {
                     let ublk_path = ublk_json_path(&self.run_dir, self.pool_guid);
-                    let ublk_before = fs::read(&ublk_path).unwrap();
+                    let ublk_before: UblkRecoveryTable =
+                        read_ublk_table(&ublk_path).unwrap().unwrap_or_else(|| {
+                            panic!(
+                                "missing v3 ublk.json before online replace/reattach: {}",
+                                self.ctx()
+                            )
+                        });
                     if rng.random_bool(0.25) {
                         let PoolState::Live(live) = &self.state else {
                             unreachable!()
@@ -1247,11 +1256,60 @@ impl FuzzEnv {
                             self.stats.online_replaces_parity += 1;
                         }
                     }
-                    // Online replace/reattach must keep v2 ublk.json byte-identical.
+                    // Online replace/reattach keeps v3 ublk.json logical device
+                    // bindings identical while centrally advancing `config_hash`
+                    // as the member transitions Failed -> Active.
+                    let ublk_after: UblkRecoveryTable =
+                        read_ublk_table(&ublk_path).unwrap().unwrap_or_else(|| {
+                            panic!(
+                                "missing v3 ublk.json after online replace/reattach: {}",
+                                self.ctx()
+                            )
+                        });
                     assert_eq!(
-                        fs::read(&ublk_path).unwrap(),
-                        ublk_before,
-                        "online replace/reattach must not alter v2 ublk.json: {}",
+                        ublk_before.schema_version,
+                        UBLK_TABLE_SCHEMA_VERSION,
+                        "expected v3 ublk.json before online replace/reattach: {}",
+                        self.ctx()
+                    );
+                    assert_eq!(
+                        ublk_after.schema_version,
+                        UBLK_TABLE_SCHEMA_VERSION,
+                        "expected v3 ublk.json after online replace/reattach: {}",
+                        self.ctx()
+                    );
+                    assert_eq!(
+                        ublk_after.pool_guid,
+                        ublk_before.pool_guid,
+                        "online replace/reattach must not alter v3 ublk.json pool_guid: {}",
+                        self.ctx()
+                    );
+                    assert_eq!(
+                        ublk_after.recovery_reissue,
+                        ublk_before.recovery_reissue,
+                        "online replace/reattach must not alter v3 ublk.json recovery_reissue: {}",
+                        self.ctx()
+                    );
+                    assert_eq!(
+                        ublk_after.devices,
+                        ublk_before.devices,
+                        "online replace/reattach must not alter v3 ublk.json devices: {}",
+                        self.ctx()
+                    );
+                    assert!(
+                        ublk_after.config_hash.len() == 32
+                            && ublk_after
+                                .config_hash
+                                .bytes()
+                                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                        "v3 ublk.json config_hash must be 32 lowercase hex chars, got {:?}: {}",
+                        ublk_after.config_hash,
+                        self.ctx()
+                    );
+                    assert_ne!(
+                        ublk_after.config_hash,
+                        ublk_before.config_hash,
+                        "online replace/reattach must advance v3 ublk.json config_hash on Failed -> Active transition: {}",
                         self.ctx()
                     );
                 }
@@ -1294,8 +1352,8 @@ impl FuzzEnv {
                 self.record(format!("restart_ro_flip({prev_ro}->{new_ro})"));
                 self.boot(new_ro, true);
             }
-            // Inject fault: drop one quiesced vdev out-of-band (12%).
-            54..=65 => {
+            // Inject fault: drop one quiesced vdev out-of-band (10%).
+            54..=63 => {
                 if !has_fault && !prev_ids.is_empty() {
                     let pick = rng.random_range(0..prev_ids.len());
                     let dev_id = prev_ids[pick].1;
@@ -1310,23 +1368,43 @@ impl FuzzEnv {
                     self.boot(prev_ro, true);
                 }
             }
-            // Inject fault: semantically corrupt ublk.json (keeps all dev_ids parseable so cleanup finds them) (10%).
-            66..=75 => {
+            // Inject fault: stale config_hash or semantically corrupt ublk.json
+            // (keeps all dev_ids parseable so cleanup finds them) (12%).
+            64..=75 => {
                 if !has_fault {
                     let ublk_path = ublk_json_path(&self.run_dir, self.pool_guid);
                     let mut tbl = read_ublk_table(&ublk_path).unwrap().unwrap();
-                    match rng.random_range(0..4u8) {
-                        0 => tbl.schema_version = 99,
-                        1 => tbl.pool_guid = "ff".repeat(16),
-                        2 => tbl.devices[0].size_bytes += 4096,
-                        _ => tbl.devices[0].label = "data-99".into(),
+                    if rng.random_bool(0.5) {
+                        // Valid JSON & dev_ids with stale config_hash: valid
+                        // for `down --force` cleanup, invalid for recovery.
+                        tbl.config_hash = "de".repeat(16);
+                        self.record("fault_stale_config_hash");
+                        self.stats.fault_stale_config_hash += 1;
+                    } else {
+                        match rng.random_range(0..4u8) {
+                            0 => {
+                                tbl.schema_version = 99;
+                                self.record("fault_corrupt_ublk_semantic(schema)");
+                            }
+                            1 => {
+                                tbl.pool_guid = "ff".repeat(16);
+                                self.record("fault_corrupt_ublk_semantic(pool_guid)");
+                            }
+                            2 => {
+                                tbl.devices[0].size_bytes += 4096;
+                                self.record("fault_corrupt_ublk_semantic(size)");
+                            }
+                            _ => {
+                                tbl.devices[0].label = "data-99".into();
+                                self.record("fault_corrupt_ublk_semantic(label)");
+                            }
+                        }
+                        self.stats.fault_corrupt_ublk_semantic += 1;
                     }
                     write_ublk_table(&ublk_path, &tbl).unwrap();
                     if let PoolState::CrashedQuiesced(c) = &mut self.state {
                         c.fault = Some(CrashFault::CorruptUblkJsonSemantic);
                     }
-                    self.record("fault_corrupt_ublk_semantic");
-                    self.stats.fault_corrupt_ublk_semantic += 1;
                 } else {
                     self.record(format!("restart_after_fault(ro={prev_ro})"));
                     self.boot(prev_ro, true);
@@ -1727,6 +1805,7 @@ fn pool_lifecycle_state_machine_fuzz() {
         assert!(totals.offline_wipes > 0);
         assert!(totals.fault_drop_quiesced > 0);
         assert!(totals.fault_corrupt_ublk_semantic > 0);
+        assert!(totals.fault_stale_config_hash > 0);
         assert!(totals.fault_corrupt_ublk_syntax > 0);
         assert!(totals.fault_fail_recover_first > 0);
         assert!(totals.fault_fail_recover_mid > 0);

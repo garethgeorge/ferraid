@@ -21,7 +21,7 @@
 //! ```
 //!
 //! Each page is a [`SealedPage`] (`[body (4080 B) | XXH3-128 (16 B)]`) managed
-//! via [`AbPair`]. Header pages ([`IntentHeaderPage`], [`PageRole::IntentHeader`])
+//! via `AbPair`. Header pages ([`IntentHeaderPage`], [`PageRole::IntentHeader`])
 //! carry the array GUID, region count, region size, parity epoch, and
 //! clean-shutdown flag. Bitmap pages ([`IntentBitmapPage`],
 //! [`PageRole::IntentBitmap`]) carry 4040 bytes (`32,320` bits) of bitmap;
@@ -59,7 +59,7 @@
 //!
 //! # Torn-write asymmetry (why A/B fallback is always the safe direction)
 //!
-//! Every slot is written to the *non-live* half of its [`AbPair`], so a torn
+//! Every slot is written to the *non-live* half of its `AbPair`, so a torn
 //! write falls back to the previous durable state. Both loss directions are
 //! safe here:
 //!

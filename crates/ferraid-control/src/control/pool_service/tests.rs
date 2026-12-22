@@ -146,6 +146,7 @@ fn udev_link_reads_ublk_and_meta_without_disk_io() {
     let table = UblkRecoveryTable {
         schema_version: UBLK_TABLE_SCHEMA_VERSION,
         pool_guid: guid.to_hex(),
+        config_hash: "aa".repeat(16),
         recovery_reissue: true,
         devices: vec![
             UblkDeviceEntry {
@@ -183,6 +184,7 @@ fn udev_link_reads_ublk_and_meta_without_disk_io() {
         &UblkRecoveryTable {
             schema_version: UBLK_TABLE_SCHEMA_VERSION,
             pool_guid: bad_guid.to_hex(),
+            config_hash: "bb".repeat(16),
             recovery_reissue: true,
             devices: vec![UblkDeviceEntry {
                 dev_id: 11,
@@ -850,6 +852,7 @@ fn down_force_refuses_orphan_cleanup_when_pool_lock_held() {
         &UblkRecoveryTable {
             schema_version: UBLK_TABLE_SCHEMA_VERSION,
             pool_guid: guid.to_hex(),
+            config_hash: "cc".repeat(16),
             recovery_reissue: true,
             devices: vec![UblkDeviceEntry {
                 label: "data-0".into(),
@@ -1548,4 +1551,159 @@ fn down_pool_covers_fake_uds_outcomes_and_not_running_paths() {
         .is_err()
     );
     srv.shutdown().unwrap();
+}
+
+#[test]
+fn cleanup_orphan_runtime_handles_corrupt_v2_and_stale_hash_ublk_json() {
+    use ferraid_datapath::ublk::array_target::{
+        MockUblkKernel, UblkCtrlBackend, UblkRecoveryContext, attach_or_recover_vdevs_with_backend,
+    };
+
+    let dir = tempdir();
+    let run_dir = dir.path().join("run");
+    let host_dir = dir.path().join("host");
+    let by_ferraid = dir.path().join("by-ferraid");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::create_dir_all(&by_ferraid).unwrap();
+
+    let (d0, p0, created) = format_two_disk_pool(dir.path(), &host_dir, "orphantest", 4 << 20);
+    let guid = created.array_guid;
+    let ublk_path = ublk_json_path(&run_dir, guid);
+    let meta_path = meta_json_path(&run_dir, guid);
+    let lock_path = pool_lock_path(&run_dir, guid);
+    let mock = MockUblkKernel::new();
+
+    let seed_quiesced = || -> i32 {
+        let mut opts = StartOptions::for_pool("orphantest");
+        opts.host_config_dirs = vec![host_dir.clone()];
+        let boot = coordinator::spawn_with_options(vec![d0.clone(), p0.clone()], opts).unwrap();
+        let outcome = boot.waiter.wait().unwrap();
+        let handle = attach_or_recover_vdevs_with_backend(
+            boot,
+            outcome,
+            Some(UblkRecoveryContext {
+                ublk_json_path: Some(ublk_path.clone()),
+                symlink_base_dir: Some(by_ferraid.clone()),
+            }),
+            Arc::clone(&mock) as Arc<dyn UblkCtrlBackend>,
+        )
+        .unwrap();
+        let dev_id = handle.vdevs()[0].dev_id;
+        write_test_runtime_meta(&run_dir, guid, "orphantest", std::process::id());
+        handle.simulate_sigkill_for_test();
+        mock.sigkill_pool();
+        assert_eq!(mock.quiesced_count(), 1);
+        assert!(ublk_path.exists());
+        assert!(meta_path.exists());
+        assert!(
+            by_ferraid
+                .join("orphantest")
+                .join("data-0")
+                .symlink_metadata()
+                .is_ok()
+        );
+        dev_id
+    };
+
+    // (a) Syntax-corrupt ublk.json fails closed with operator hint while
+    //     leaving ublk.json, meta.json, symlinks, and quiesced devices intact.
+    let dev_a = seed_quiesced();
+    std::fs::write(&ublk_path, b"{not valid json").unwrap();
+    {
+        let lock = PoolLockGuard::acquire(&lock_path).unwrap();
+        let err = cleanup_orphan_runtime_with_backend(
+            &run_dir,
+            guid,
+            "orphantest",
+            Some(&by_ferraid),
+            &lock,
+            mock.as_ref(),
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("unreadable/corrupt")
+                && msg.contains("ublk del -n <id>")
+                && msg.contains("if no quiesced devices remain"),
+            "expected corrupt ublk.json operator hint, got: {msg}"
+        );
+    }
+    assert_eq!(mock.quiesced_count(), 1);
+    assert!(mock.get(dev_a).is_some());
+    assert!(ublk_path.exists());
+    assert!(meta_path.exists());
+    assert!(
+        by_ferraid
+            .join("orphantest")
+            .join("data-0")
+            .symlink_metadata()
+            .is_ok()
+    );
+
+    // (b) Legacy v2 ublk.json (omitting `config_hash`) succeeds, deletes the
+    //     quiesced device, and cleans up runtime files + symlinks.
+    let v2_json = serde_json::json!({
+        "schema_version": 2,
+        "pool_guid": guid.to_hex(),
+        "recovery_reissue": true,
+        "devices": [{
+            "label": "data-0",
+            "dev_id": dev_a,
+            "size_bytes": 1u64 << 20,
+        }],
+    });
+    std::fs::write(&ublk_path, serde_json::to_vec_pretty(&v2_json).unwrap()).unwrap();
+    {
+        let lock = PoolLockGuard::acquire(&lock_path).unwrap();
+        let deleted = cleanup_orphan_runtime_with_backend(
+            &run_dir,
+            guid,
+            "orphantest",
+            Some(&by_ferraid),
+            &lock,
+            mock.as_ref(),
+        )
+        .unwrap();
+        assert_eq!(deleted, Some(1));
+    }
+    assert_eq!(mock.total_device_count(), 0);
+    assert!(!ublk_path.exists());
+    assert!(!meta_path.exists());
+    assert!(!by_ferraid.join("orphantest").exists());
+
+    // (c) Stale-config_hash v3 ublk.json succeeds, deletes the quiesced
+    //     device, and cleans up runtime files + symlinks.
+    let dev_c = seed_quiesced();
+    write_ublk_table(
+        &ublk_path,
+        &UblkRecoveryTable {
+            schema_version: UBLK_TABLE_SCHEMA_VERSION,
+            pool_guid: guid.to_hex(),
+            config_hash: "de".repeat(16),
+            recovery_reissue: true,
+            devices: vec![UblkDeviceEntry {
+                label: "data-0".into(),
+                dev_id: dev_c,
+                size_bytes: 1 << 20,
+            }],
+        },
+    )
+    .unwrap();
+    {
+        let lock = PoolLockGuard::acquire(&lock_path).unwrap();
+        let deleted = cleanup_orphan_runtime_with_backend(
+            &run_dir,
+            guid,
+            "orphantest",
+            Some(&by_ferraid),
+            &lock,
+            mock.as_ref(),
+        )
+        .unwrap();
+        assert_eq!(deleted, Some(1));
+    }
+    assert_eq!(mock.total_device_count(), 0);
+    assert!(!ublk_path.exists());
+    assert!(!meta_path.exists());
+    assert!(!by_ferraid.join("orphantest").exists());
 }

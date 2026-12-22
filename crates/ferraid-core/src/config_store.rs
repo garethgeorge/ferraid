@@ -597,7 +597,7 @@ impl<D: BlockDev> ConfigMirror<D, ()> {
     /// Always disk-authoritative when disk replicas exist; host-consensus when
     /// no disk replicas are present. Issues ZERO writes so callers can inspect
     /// the agreed config and prune `Failed`/ejected replicas (via
-    /// [`Self::retain_replicas`]) before calling [`Self::roll_forward`].
+    /// `Self::retain_replicas`) before calling [`Self::roll_forward`].
     ///
     /// Each [`ReplicaId::Disk`] carries the replica's [`MetaPartUuid`] (NOT
     /// the payload `part_uuid`). Uncommitted `Tentative(S+1)` is discarded back

@@ -229,7 +229,7 @@ impl BufPool {
 
 /// Free-list of VARIABLE-length [`AlignedBuf`]s for a single thread's IO
 /// path (the coordinator in production, the SimExecutor in tests). Unlike
-/// [`BufPool`] (uniform pages), scratch requests vary with guest IO size:
+/// `BufPool` (uniform pages), scratch requests vary with guest IO size:
 /// internal `get(len)` reuses any pooled buffer whose capacity fits (its visible
 /// length reset to `len`), else allocates fresh, and `put` returns a buffer,
 /// dropping it when the pool is full so worst-case held memory stays

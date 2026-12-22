@@ -1213,6 +1213,14 @@ impl From<LayoutError> for MetaError {
 }
 
 impl ArrayMeta {
+    /// Deterministic 32-char lowercase hex XXH3-128 digest over this
+    /// `ArrayMeta`'s canonical wire [`ConfigPayload`](crate::format::config_page::ConfigPayload)
+    /// encoding (identical to `ConfigPageHeader::payload_hash`; used by
+    /// `ublk.json` to detect out-of-band or offline config drift).
+    pub fn config_hash_hex(&self) -> Result<String, MetaError> {
+        crate::format::config_page::canonical_meta_hash(self).map(|h| h.to_hex())
+    }
+
     /// Validate: format version, bounded lineage ring, member count (`<= 64`),
     /// at least one data and `1..=3` parity members, `io_align` bounds,
     /// global UUID uniqueness across `array_guid`, every member `part_uuid`,

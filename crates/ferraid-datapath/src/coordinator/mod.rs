@@ -270,6 +270,7 @@ pub(crate) struct CoordState {
     pub(crate) shutdown_flag: Rc<Cell<bool>>,
     pub(crate) attached_vdevs: RefCell<Vec<AttachedVdevBinding>>,
     pub(crate) user_recovery_unavailable: Cell<bool>,
+    pub(crate) ublk_json_path: RefCell<Option<PathBuf>>,
 }
 
 struct CoordCommitHooks<'a>(&'a CoordState);
@@ -325,13 +326,63 @@ impl config::CommitHooks for CoordCommitHooks<'_> {
 }
 
 impl CoordState {
+    /// Update `ublk.json`'s canonical `ArrayMeta` `config_hash` centrally under
+    /// `RUNTIME_FILES_LOCK` (no-op if `ublk_json_path` is unset or unchanged).
+    /// Errors warn and emit `ConfigMirrorDegraded` without failing an
+    /// already-committed config update.
+    ///
+    /// Taking `_guard` enforces at compile time that callers hold the
+    /// coordinator's config-commit lock while computing and persisting the hash.
+    async fn sync_ublk_config_hash(&self, _guard: &config::ConfigCommitGuard<'_, UringDev>) {
+        let Some(path) = self.ublk_json_path.borrow().clone() else {
+            return;
+        };
+        let pool_guid_hex = self.boot.array_guid.to_hex();
+        let outcome: Result<bool, String> = match self.config.current().0.config_hash_hex() {
+            Ok(config_hash) => match self
+                .run_offload(move || {
+                    crate::disk::pool_lock::update_ublk_table_config_hash(
+                        &path,
+                        &pool_guid_hex,
+                        &config_hash,
+                    )
+                })
+                .await
+            {
+                Ok(Ok(updated)) => Ok(updated),
+                Ok(Err(e)) => Err(format!("{e:#}")),
+                Err(e) => Err(e.to_string()),
+            },
+            Err(e) => Err(e.to_string()),
+        };
+        match outcome {
+            Ok(true) => {
+                log::debug!(
+                    "updated ublk.json config_hash for pool {}",
+                    self.boot.array_guid.short_hex()
+                );
+            }
+            Ok(false) => {}
+            Err(err) => {
+                let detail = format!("failed to update ublk.json config_hash: {err}");
+                log::warn!("{detail}");
+                self.peek
+                    .emit_event(Severity::Warn, EventKind::ConfigMirrorDegraded { detail });
+            }
+        }
+    }
+
     pub(super) async fn commit_config(
         &self,
         edit: impl FnMut(&mut ArrayMeta),
     ) -> Result<u64, String> {
         let mut guard = self.config.lock().await;
         let mut hooks = CoordCommitHooks(self);
-        guard.commit(&mut hooks, edit).await
+        let res = guard.commit(&mut hooks, edit).await;
+        // Keep `config_hash` update ordered under the config lock (including
+        // after partial-commit errors where `config.current()` may have moved).
+        self.sync_ublk_config_hash(&guard).await;
+        res
     }
 
     pub(super) async fn commit_config_adding_replica(
@@ -345,7 +396,9 @@ impl CoordState {
     ) -> Result<u64, String> {
         let mut guard = self.config.lock().await;
         let mut hooks = CoordCommitHooks(self);
-        guard.commit_adding_replica(extra, &mut hooks, edit).await
+        let res = guard.commit_adding_replica(extra, &mut hooks, edit).await;
+        self.sync_ublk_config_hash(&guard).await;
+        res
     }
 
     fn record_config_io_timing(
@@ -505,7 +558,13 @@ impl CoordState {
                 vdevs,
                 user_recovery_unavailable,
                 reattached_count,
-            } => self.on_set_vdevs(vdevs, user_recovery_unavailable, reattached_count),
+                ublk_json_path,
+            } => self.on_set_vdevs(
+                vdevs,
+                user_recovery_unavailable,
+                reattached_count,
+                ublk_json_path,
+            ),
             CoordMsg::Action { action, done } => self.dispatch_authorized_action(action, done),
             CoordMsg::Scrub { verify_only, done } => self.on_scrub(verify_only, done),
             CoordMsg::JobControl { op, action, done } => self.on_job_control(op, action, done),
@@ -527,15 +586,25 @@ impl CoordState {
     }
 
     fn on_set_vdevs(
-        &self,
+        self: &Rc<Self>,
         vdevs: Vec<AttachedVdevBinding>,
         user_recovery_unavailable: bool,
         reattached_count: usize,
+        ublk_json_path: Option<PathBuf>,
     ) {
         *self.attached_vdevs.borrow_mut() = vdevs;
         self.user_recovery_unavailable
             .set(user_recovery_unavailable);
+        let has_ublk_path = ublk_json_path.is_some();
+        *self.ublk_json_path.borrow_mut() = ublk_json_path;
         self.publish_snapshot();
+        if has_ublk_path {
+            let state = Rc::clone(self);
+            self.spawn(async move {
+                let guard = state.config.lock().await;
+                state.sync_ublk_config_hash(&guard).await;
+            });
+        }
         if reattached_count > 0 {
             self.peek.emit_event(
                 Severity::Info,
@@ -651,6 +720,7 @@ fn run(
         shutdown_flag: Rc::new(Cell::new(false)),
         attached_vdevs: RefCell::new(Vec::new()),
         user_recovery_unavailable: Cell::new(false),
+        ublk_json_path: RefCell::new(None),
     });
     state.sync_mirror_degraded();
     state.publish_snapshot();
