@@ -1711,4 +1711,983 @@ mod tests {
             "expected PoolSelectError::Ambiguous to propagate, got: {ambig_err:#}"
         );
     }
+
+    fn s_args(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    fn dev_flags(devs: &[PathBuf]) -> Vec<String> {
+        let mut out = Vec::with_capacity(devs.len() * 2);
+        for d in devs {
+            out.push("--device".into());
+            out.push(d.display().to_string());
+        }
+        out
+    }
+
+    fn format_all_pool(name: &str, data: &[PathBuf], parity: &[PathBuf], host_dir: &Path) -> Guid {
+        pool_create::format_pool_with_options(
+            name,
+            data,
+            parity,
+            4096,
+            64 << 10,
+            &pool_create::CreateOptions {
+                config_placement: ConfigPlacement::All,
+                data_init: pool_create::DataInitMode::Fresh,
+                host_config_dirs: vec![host_dir.to_path_buf()],
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .array_guid
+    }
+
+    #[test]
+    fn cli_offline_envelope_and_exit_class_matrix() {
+        use super::cli_matrix_harness::{CellExpect, ConflictCheck, EmitMode, assert_cli_cell};
+        use ferraid_datapath::disk::device::{ReadWrite, open_exclusive_backing};
+        use ferraid_datapath::disk::pool_lock::{PoolLockGuard, pool_lock_path};
+
+        let dir = tempdir();
+        let run_dir = dir.path().join("run");
+        let host_dir = dir.path().join("host");
+        let warn_host = dir.path().join("warn_host");
+        let orig_host = dir.path().join("orig_host");
+        let empty_host = dir.path().join("empty_host");
+        let dry_import_host = dir.path().join("dry_import_host");
+        for d in [
+            &run_dir,
+            &host_dir,
+            &warn_host,
+            &orig_host,
+            &empty_host,
+            &dry_import_host,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let ps = |p: &Path| p.display().to_string();
+        let mk20 = |name: &str| {
+            let p = dir.path().join(name);
+            make_disk(&p, 20 << 20);
+            p
+        };
+
+        // Base `ConfigPlacement::All` pool (`base0`), foreign pool (`forpool`),
+        // and three 1D+2P pools (`rempool_{human,plain,json}`) for remove -> wipe.
+        let (base_d0, base_p0) = (mk20("base_d0.img"), mk20("base_p0.img"));
+        let base_guid = format_all_pool(
+            "base0",
+            std::slice::from_ref(&base_d0),
+            std::slice::from_ref(&base_p0),
+            &host_dir,
+        );
+
+        let (for_d0, for_p0) = (mk20("for_d0.img"), mk20("for_p0.img"));
+        let for_guid = format_all_pool(
+            "forpool",
+            std::slice::from_ref(&for_d0),
+            std::slice::from_ref(&for_p0),
+            &orig_host,
+        );
+        let for_guid_prefix = for_guid.to_hex()[..8].to_string();
+
+        // Single-copy `ConfigPlacement::Host` pool (`rebpool`) triggers `SingleConfigCopy`
+        // (`pool list` Attention(2)) and backs `disk rebind`.
+        let reb_d0 = dir.path().join("reb_d0.img");
+        let reb_p0 = dir.path().join("reb_p0.img");
+        let reb_targets: [PathBuf; 3] = [
+            dir.path().join("reb_t0.img"),
+            dir.path().join("reb_t1.img"),
+            dir.path().join("reb_t2.img"),
+        ];
+        make_gpt_disk(&reb_d0, 8 << 20, "reb_d0");
+        make_disk(&reb_p0, 8 << 20);
+        for (i, p) in reb_targets.iter().enumerate() {
+            make_gpt_disk(p, 8 << 20, &format!("reb_t{i}"));
+        }
+        let reb_guid = pool_create::format_pool_with_options(
+            "rebpool",
+            std::slice::from_ref(&reb_d0),
+            std::slice::from_ref(&reb_p0),
+            4096,
+            64 << 10,
+            &pool_create::CreateOptions {
+                config_placement: ConfigPlacement::Host,
+                data_init: pool_create::DataInitMode::Adopt,
+                host_config_dirs: vec![warn_host.clone()],
+                intent_log_dir: Some(dir.path().join("reb_intent")),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .array_guid;
+
+        let rem_pools: Vec<(String, Guid, PathBuf, PathBuf, PathBuf)> = EmitMode::ALL
+            .into_iter()
+            .map(|mode| {
+                let tag = mode.tag();
+                let name = format!("rempool_{tag}");
+                let (d0, p0, p1) = (
+                    mk20(&format!("rem_{tag}_d0.img")),
+                    mk20(&format!("rem_{tag}_p0.img")),
+                    mk20(&format!("rem_{tag}_p1.img")),
+                );
+                let g = format_all_pool(
+                    &name,
+                    std::slice::from_ref(&d0),
+                    &[p0.clone(), p1.clone()],
+                    &host_dir,
+                );
+                (name, g, d0, p0, p1)
+            })
+            .collect();
+
+        let (dry_cd0, dry_cp0) = (mk20("dry_cd0.img"), mk20("dry_cp0.img"));
+        let add_disks = [mk20("add_d1.img"), mk20("add_d2.img"), mk20("add_d3.img")];
+        let extra_add = mk20("conflict_add.img");
+
+        let is_pool_locked: ConflictCheck =
+            |c| matches!(c, Some(ConflictReason::PoolLocked { .. }));
+        let mut total_cells = 0usize;
+
+        // ---- 1. `--dry-run` parity on all 8 offline mutating verbs × {human, --plain, --json} ----
+        let (dry_cd0_s, dry_cp0_s) = (ps(&dry_cd0), ps(&dry_cp0));
+        let (for_d0_s, for_p0_s) = (ps(&for_d0), ps(&for_p0));
+        let (base_d0_s, base_p0_s) = (ps(&base_d0), ps(&base_p0));
+        let (add0_s, reb0_s) = (ps(&add_disks[0]), ps(&reb_targets[0]));
+        let (rem0_d0_s, rem0_p0_s, rem0_p1_s) = (
+            ps(&rem_pools[0].2),
+            ps(&rem_pools[0].3),
+            ps(&rem_pools[0].4),
+        );
+
+        let dry_run_rows: Vec<(&str, &Path, Vec<String>)> = vec![
+            (
+                "pool create",
+                &host_dir,
+                s_args(&[
+                    "pool",
+                    "create",
+                    "drypool",
+                    "--data",
+                    &dry_cd0_s,
+                    "--parity",
+                    &dry_cp0_s,
+                    "--granule-size",
+                    "4096",
+                    "--region-size",
+                    "65536",
+                    "--dry-run",
+                ]),
+            ),
+            (
+                "pool import",
+                &dry_import_host,
+                s_args(&[
+                    "pool",
+                    "import",
+                    "forpool",
+                    "--device",
+                    &for_d0_s,
+                    "--device",
+                    &for_p0_s,
+                    "--dry-run",
+                ]),
+            ),
+            (
+                "pool rename",
+                &host_dir,
+                s_args(&[
+                    "pool",
+                    "rename",
+                    "base0",
+                    "base_dry",
+                    "--device",
+                    &base_d0_s,
+                    "--device",
+                    &base_p0_s,
+                    "--dry-run",
+                ]),
+            ),
+            (
+                "pool recover",
+                &host_dir,
+                s_args(&[
+                    "pool",
+                    "recover",
+                    "base0",
+                    "--device",
+                    &base_d0_s,
+                    "--device",
+                    &base_p0_s,
+                    "--dry-run",
+                ]),
+            ),
+            (
+                "disk add",
+                &host_dir,
+                s_args(&[
+                    "disk",
+                    "add",
+                    "base0",
+                    "--data",
+                    &add0_s,
+                    "--device",
+                    &base_d0_s,
+                    "--device",
+                    &base_p0_s,
+                    "--dry-run",
+                ]),
+            ),
+            (
+                "disk remove",
+                &host_dir,
+                s_args(&[
+                    "disk",
+                    "remove",
+                    &rem_pools[0].0,
+                    "parity-1",
+                    "--device",
+                    &rem0_d0_s,
+                    "--device",
+                    &rem0_p0_s,
+                    "--device",
+                    &rem0_p1_s,
+                    "--dry-run",
+                ]),
+            ),
+            (
+                "disk wipe",
+                &host_dir,
+                s_args(&[
+                    "disk",
+                    "wipe",
+                    &rem0_p1_s,
+                    "--confirm-pool",
+                    &rem_pools[0].0,
+                    "--dry-run",
+                ]),
+            ),
+            (
+                "disk rebind",
+                &warn_host,
+                s_args(&["disk", "rebind", "rebpool", "data-0", &reb0_s, "--dry-run"]),
+            ),
+        ];
+
+        for (verb, hdir, args) in &dry_run_rows {
+            let expect = CellExpect::dry_run(verb);
+            for emit in EmitMode::ALL {
+                assert_cli_cell(&run_dir, hdir, args, emit, &expect);
+                total_cells += 1;
+            }
+        }
+        assert!(
+            scan_host_configs(&dry_import_host).is_empty(),
+            "pool import --dry-run must not persist host config"
+        );
+        let host_pool_names: Vec<String> = scan_host_configs(&host_dir)
+            .into_iter()
+            .map(|(_, env)| env.meta.array_name.to_string())
+            .collect();
+        assert!(
+            !host_pool_names.iter().any(|n| n == "drypool"),
+            "pool create --dry-run must not persist host config: {host_pool_names:?}"
+        );
+        assert!(
+            host_pool_names.iter().any(|n| n == "base0")
+                && !host_pool_names.iter().any(|n| n == "base_dry"),
+            "pool rename --dry-run must not mutate pool name: {host_pool_names:?}"
+        );
+
+        // ---- 2. `Ok(0)` & `Attention(2)` on all 10 offline verbs × {human, --plain, --json} ----
+        for emit in EmitMode::ALL {
+            assert_cli_cell(
+                &run_dir,
+                &host_dir,
+                &s_args(&["pool", "list"]),
+                emit,
+                &CellExpect::ok("pool list", |d| {
+                    let arr = d.as_array().unwrap();
+                    assert!(!arr.is_empty());
+                    assert!(arr.iter().all(|p| p["exit_code"] == 0));
+                }),
+            );
+            assert_cli_cell(
+                &run_dir,
+                &warn_host,
+                &s_args(&["pool", "list"]),
+                emit,
+                &CellExpect::attention("pool list", |d| {
+                    let arr = d.as_array().unwrap();
+                    assert_eq!(arr.len(), 1);
+                    assert_eq!(arr[0]["exit_code"], 2);
+                }),
+            );
+            total_cells += 2;
+        }
+
+        for emit in EmitMode::ALL {
+            let tag = emit.tag();
+            let (cd, cp) = (
+                mk20(&format!("cr_{tag}_d0.img")),
+                mk20(&format!("cr_{tag}_p0.img")),
+            );
+            let (cd_s, cp_s) = (ps(&cd), ps(&cp));
+            let cr_host = dir.path().join(format!("cr_host_{tag}"));
+            let imp_host = dir.path().join(format!("imp_host_{tag}"));
+            std::fs::create_dir_all(&cr_host).unwrap();
+            std::fs::create_dir_all(&imp_host).unwrap();
+
+            let pool_name = format!("crpool_{tag}");
+            assert_cli_cell(
+                &run_dir,
+                &cr_host,
+                &s_args(&[
+                    "pool",
+                    "create",
+                    &pool_name,
+                    "--data",
+                    &cd_s,
+                    "--parity",
+                    &cp_s,
+                    "--granule-size",
+                    "4096",
+                    "--region-size",
+                    "65536",
+                    "--yes",
+                ]),
+                emit,
+                &CellExpect::ok("pool create", |d| {
+                    assert_eq!(d["pool"], "crpool_json");
+                    assert!(d["array_guid"].is_string());
+                }),
+            );
+            assert_cli_cell(
+                &run_dir,
+                &imp_host,
+                &s_args(&[
+                    "pool", "import", "forpool", "--device", &for_d0_s, "--device", &for_p0_s,
+                    "--yes",
+                ]),
+                emit,
+                &CellExpect::ok("pool import", |d| {
+                    assert_eq!(d["pool"], "forpool");
+                    assert_eq!(d["was_foreign"], true);
+                }),
+            );
+            total_cells += 2;
+        }
+
+        for (emit, old_name, new_name) in [
+            (EmitMode::Human, "base0", "base1"),
+            (EmitMode::Plain, "base1", "base2"),
+            (EmitMode::Json, "base2", "base3"),
+        ] {
+            assert_cli_cell(
+                &run_dir,
+                &host_dir,
+                &s_args(&[
+                    "pool", "rename", old_name, new_name, "--device", &base_d0_s, "--device",
+                    &base_p0_s, "--yes",
+                ]),
+                emit,
+                &CellExpect::ok("pool rename", |d| {
+                    assert_eq!(d["mode"], "offline");
+                    assert_eq!(d["old_name"], "base2");
+                    assert_eq!(d["new_name"], "base3");
+                }),
+            );
+            total_cells += 1;
+        }
+
+        for emit in EmitMode::ALL {
+            assert_cli_cell(
+                &run_dir,
+                &host_dir,
+                &s_args(&[
+                    "pool", "recover", "base3", "--device", &base_d0_s, "--device", &base_p0_s,
+                    "--yes",
+                ]),
+                emit,
+                &CellExpect::ok("pool recover", |d| {
+                    assert_eq!(d["pool"], "base3");
+                    assert!(d["config_seqno"].is_u64());
+                }),
+            );
+            total_cells += 1;
+        }
+
+        let mut base_members = vec![base_d0.clone(), base_p0.clone()];
+        for (idx, emit) in EmitMode::ALL.into_iter().enumerate() {
+            let add_s = ps(&add_disks[idx]);
+            let mut args = s_args(&["disk", "add", "base3", "--data", &add_s]);
+            args.extend(dev_flags(&base_members));
+            args.push("--yes".into());
+            assert_cli_cell(
+                &run_dir,
+                &host_dir,
+                &args,
+                emit,
+                &CellExpect::ok("disk add", |d| {
+                    assert_eq!(d["pool"], "base3");
+                    assert_eq!(d["added"].as_array().unwrap().len(), 1);
+                }),
+            );
+            base_members.push(add_disks[idx].clone());
+            total_cells += 1;
+        }
+
+        for (idx, emit) in EmitMode::ALL.into_iter().enumerate() {
+            let (ref name, _, ref d0, ref p0, ref p1) = rem_pools[idx];
+            let (d0_s, p0_s, p1_s) = (ps(d0), ps(p0), ps(p1));
+            assert_cli_cell(
+                &run_dir,
+                &host_dir,
+                &s_args(&[
+                    "disk", "remove", name, "parity-1", "--device", &d0_s, "--device", &p0_s,
+                    "--device", &p1_s, "--yes",
+                ]),
+                emit,
+                &CellExpect::ok("disk remove", |d| {
+                    assert_eq!(d["removed"]["label"], "parity-1")
+                }),
+            );
+            total_cells += 1;
+        }
+
+        // Test `disk wipe` Conflict(3) before wiping the removed `p1` metadata.
+        {
+            let _lock = PoolLockGuard::acquire(&pool_lock_path(&run_dir, rem_pools[0].1)).unwrap();
+            let args = s_args(&[
+                "disk",
+                "wipe",
+                &rem0_p1_s,
+                "--confirm-pool",
+                &rem_pools[0].0,
+                "--yes",
+            ]);
+            let expect = CellExpect::conflict("disk wipe", is_pool_locked);
+            for emit in EmitMode::ALL {
+                assert_cli_cell(&run_dir, &host_dir, &args, emit, &expect);
+                total_cells += 1;
+            }
+        }
+
+        for (idx, emit) in EmitMode::ALL.into_iter().enumerate() {
+            let (ref name, _, _, _, ref p1) = rem_pools[idx];
+            let p1_s = ps(p1);
+            let reb_s = ps(&reb_targets[idx]);
+            assert_cli_cell(
+                &run_dir,
+                &host_dir,
+                &s_args(&["disk", "wipe", &p1_s, "--confirm-pool", name, "--yes"]),
+                emit,
+                &CellExpect::ok("disk wipe", |d| {
+                    assert_eq!(d["pool"], "rempool_json");
+                    assert_eq!(d["wiped_devices"].as_array().unwrap().len(), 1);
+                }),
+            );
+            assert_cli_cell(
+                &run_dir,
+                &warn_host,
+                &s_args(&["disk", "rebind", "rebpool", "data-0", &reb_s, "--yes"]),
+                emit,
+                &CellExpect::ok("disk rebind", |d| {
+                    assert_eq!(d["pool"], "rebpool");
+                    assert_eq!(d["rebound"][0]["label"], "data-0");
+                }),
+            );
+            assert_cli_cell(
+                &run_dir,
+                &host_dir,
+                &s_args(&[
+                    "inspect-config",
+                    "base3",
+                    "--device",
+                    &base_d0_s,
+                    "--device",
+                    &base_p0_s,
+                ]),
+                emit,
+                &CellExpect::ok("inspect-config", |d| {
+                    let reps = d["replicas"].as_array().unwrap();
+                    assert!(!reps.is_empty());
+                    assert!(reps[0]["active_slot"].is_string());
+                }),
+            );
+            total_cells += 3;
+        }
+
+        // ---- 3. `Conflict(3)` on remaining 7 offline mutating verbs × {human, --plain, --json} ----
+        {
+            let (lock_d0, lock_p0) = (mk20("lock_cd0.img"), mk20("lock_cp0.img"));
+            let (lock_d0_s, lock_p0_s) = (ps(&lock_d0), ps(&lock_p0));
+            let _disk_lock = open_exclusive_backing::<ReadWrite>(&lock_d0).unwrap();
+            let args = s_args(&[
+                "pool",
+                "create",
+                "lockpool",
+                "--data",
+                &lock_d0_s,
+                "--parity",
+                &lock_p0_s,
+                "--granule-size",
+                "4096",
+                "--region-size",
+                "65536",
+                "--yes",
+            ]);
+            let expect = CellExpect::conflict("pool create", is_pool_locked);
+            for emit in EmitMode::ALL {
+                assert_cli_cell(&run_dir, &host_dir, &args, emit, &expect);
+                total_cells += 1;
+            }
+        }
+
+        let base_dev_args = dev_flags(&base_members);
+        let extra_add_s = ps(&extra_add);
+        let lock_conflicts: Vec<(&str, Guid, &Path, Vec<String>)> = vec![
+            (
+                "pool import",
+                for_guid,
+                &empty_host,
+                s_args(&[
+                    "pool", "import", "forpool", "--device", &for_d0_s, "--device", &for_p0_s,
+                    "--yes",
+                ]),
+            ),
+            (
+                "pool rename",
+                base_guid,
+                &host_dir,
+                [
+                    s_args(&["pool", "rename", "base3", "base4"]),
+                    base_dev_args.clone(),
+                    s_args(&["--yes"]),
+                ]
+                .concat(),
+            ),
+            (
+                "pool recover",
+                base_guid,
+                &host_dir,
+                [
+                    s_args(&["pool", "recover", "base3"]),
+                    base_dev_args.clone(),
+                    s_args(&["--yes"]),
+                ]
+                .concat(),
+            ),
+            (
+                "disk add",
+                base_guid,
+                &host_dir,
+                [
+                    s_args(&["disk", "add", "base3", "--data", &extra_add_s]),
+                    base_dev_args.clone(),
+                    s_args(&["--yes"]),
+                ]
+                .concat(),
+            ),
+            (
+                "disk remove",
+                base_guid,
+                &host_dir,
+                [
+                    s_args(&["disk", "remove", "base3", "parity-0"]),
+                    base_dev_args.clone(),
+                    s_args(&["--yes"]),
+                ]
+                .concat(),
+            ),
+            (
+                "disk rebind",
+                reb_guid,
+                &warn_host,
+                s_args(&["disk", "rebind", "rebpool", "data-0", &reb0_s, "--yes"]),
+            ),
+        ];
+
+        for (verb, guid, hdir, args) in &lock_conflicts {
+            let _lock = PoolLockGuard::acquire(&pool_lock_path(&run_dir, *guid)).unwrap();
+            let expect = CellExpect::conflict(verb, is_pool_locked);
+            for emit in EmitMode::ALL {
+                assert_cli_cell(&run_dir, hdir, args, emit, &expect);
+                total_cells += 1;
+            }
+        }
+
+        // ---- 4. `Error(1)` on all 10 offline verbs × {human, --plain, --json} ----
+        let missing_dir_s = ps(&dir.path().join("does_not_exist_scan"));
+        let missing_dev_s = ps(&dir.path().join("does_not_exist_dev.img"));
+        let error_rows: Vec<(&str, &Path, Vec<String>)> = vec![
+            (
+                "pool list",
+                &host_dir,
+                s_args(&["pool", "list", "--scan-dir", &missing_dir_s]),
+            ),
+            (
+                "pool create",
+                &host_dir,
+                s_args(&[
+                    "pool", "create", "../bad", "--data", &dry_cd0_s, "--parity", &dry_cp0_s,
+                    "--yes",
+                ]),
+            ),
+            (
+                "pool import",
+                &empty_host,
+                s_args(&[
+                    "pool",
+                    "import",
+                    "ghostpool",
+                    "--device",
+                    &for_d0_s,
+                    "--device",
+                    &for_p0_s,
+                    "--yes",
+                ]),
+            ),
+            (
+                "pool rename",
+                &host_dir,
+                [
+                    s_args(&["pool", "rename", "base3", "../bad"]),
+                    base_dev_args.clone(),
+                    s_args(&["--yes"]),
+                ]
+                .concat(),
+            ),
+            (
+                "pool recover",
+                &host_dir,
+                [
+                    s_args(&["pool", "recover", "ghostpool"]),
+                    base_dev_args.clone(),
+                    s_args(&["--yes"]),
+                ]
+                .concat(),
+            ),
+            (
+                "disk add",
+                &host_dir,
+                [
+                    s_args(&["disk", "add", "ghostpool", "--data", &extra_add_s]),
+                    base_dev_args.clone(),
+                    s_args(&["--yes"]),
+                ]
+                .concat(),
+            ),
+            (
+                "disk remove",
+                &host_dir,
+                [
+                    s_args(&["disk", "remove", "base3", "parity-9"]),
+                    base_dev_args,
+                    s_args(&["--yes"]),
+                ]
+                .concat(),
+            ),
+            (
+                "disk wipe",
+                &empty_host,
+                s_args(&[
+                    "disk",
+                    "wipe",
+                    &for_p0_s,
+                    "--confirm-pool",
+                    &for_guid_prefix,
+                    "--yes",
+                ]),
+            ),
+            (
+                "disk rebind",
+                &warn_host,
+                s_args(&[
+                    "disk",
+                    "rebind",
+                    "rebpool",
+                    "data-0",
+                    &missing_dev_s,
+                    "--yes",
+                ]),
+            ),
+            (
+                "inspect-config",
+                &empty_host,
+                s_args(&["inspect-config", "ghostpool"]),
+            ),
+        ];
+
+        for (verb, hdir, args) in &error_rows {
+            let expect = CellExpect::error(verb);
+            for emit in EmitMode::ALL {
+                assert_cli_cell(&run_dir, hdir, args, emit, &expect);
+                total_cells += 1;
+            }
+        }
+
+        assert_eq!(total_cells, 111, "expected 111 offline matrix cells");
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod cli_matrix_harness {
+    use std::path::Path;
+
+    use clap::Parser as _;
+    use ferraid_control::control::errors::{ExitClass, classify_error};
+    use ferraid_proto::rpc::{ActionPlan, ConflictReason};
+
+    use crate::cli::{Cli, dispatch};
+    use crate::output::{
+        CliJsonEnvelope, CliJsonErrorEnvelope, CommandOutcome, emit_error, emit_outcome,
+    };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum EmitMode {
+        Human,
+        Plain,
+        Json,
+    }
+
+    impl EmitMode {
+        pub(crate) const ALL: [Self; 3] = [Self::Human, Self::Plain, Self::Json];
+
+        pub(crate) const fn tag(self) -> &'static str {
+            match self {
+                Self::Human => "human",
+                Self::Plain => "plain",
+                Self::Json => "json",
+            }
+        }
+
+        pub(crate) const fn cli_flags(self) -> &'static [&'static str] {
+            match self {
+                Self::Human => &["--color", "always"],
+                Self::Plain => &["--plain"],
+                Self::Json => &["--json"],
+            }
+        }
+
+        pub(crate) const fn is_json(self) -> bool {
+            matches!(self, Self::Json)
+        }
+    }
+
+    pub(crate) type ConflictCheck = fn(&Option<ConflictReason>) -> bool;
+    pub(crate) type JsonCheck = fn(&serde_json::Value);
+
+    pub(crate) struct CellExpect<'a> {
+        verb: &'a str,
+        case: &'a str,
+        exit_class: ExitClass,
+        expect_action_plan: bool,
+        check_conflict: Option<ConflictCheck>,
+        check_json_data: Option<JsonCheck>,
+    }
+
+    impl<'a> CellExpect<'a> {
+        pub(crate) const fn ok(verb: &'a str, check_json_data: JsonCheck) -> Self {
+            Self {
+                verb,
+                case: "ok",
+                exit_class: ExitClass::Ok,
+                expect_action_plan: false,
+                check_conflict: None,
+                check_json_data: Some(check_json_data),
+            }
+        }
+
+        pub(crate) const fn attention(verb: &'a str, check_json_data: JsonCheck) -> Self {
+            Self {
+                verb,
+                case: "attention",
+                exit_class: ExitClass::Attention,
+                expect_action_plan: false,
+                check_conflict: None,
+                check_json_data: Some(check_json_data),
+            }
+        }
+
+        pub(crate) const fn dry_run(verb: &'a str) -> Self {
+            Self {
+                verb,
+                case: "dry-run",
+                exit_class: ExitClass::Ok,
+                expect_action_plan: true,
+                check_conflict: None,
+                check_json_data: None,
+            }
+        }
+
+        pub(crate) const fn conflict(verb: &'a str, check_conflict: ConflictCheck) -> Self {
+            Self {
+                verb,
+                case: "conflict",
+                exit_class: ExitClass::Conflict,
+                expect_action_plan: false,
+                check_conflict: Some(check_conflict),
+                check_json_data: None,
+            }
+        }
+
+        pub(crate) const fn error(verb: &'a str) -> Self {
+            Self {
+                verb,
+                case: "error",
+                exit_class: ExitClass::Error,
+                expect_action_plan: false,
+                check_conflict: None,
+                check_json_data: None,
+            }
+        }
+    }
+
+    pub(crate) fn assert_cli_cell(
+        run_dir: &Path,
+        host_dir: &Path,
+        sub_args: &[impl AsRef<str>],
+        mode: EmitMode,
+        expect: &CellExpect<'_>,
+    ) {
+        let mut argv = vec![
+            "ferraid".to_string(),
+            "--run-dir".to_string(),
+            run_dir.display().to_string(),
+            "--host-config-dir".to_string(),
+            host_dir.display().to_string(),
+        ];
+        argv.extend(sub_args.iter().map(|s| s.as_ref().to_string()));
+        argv.extend(mode.cli_flags().iter().map(|s| (*s).to_string()));
+
+        let ctx = format!("{} [{} {:?}]", expect.verb, expect.case, mode);
+        let cli = Cli::try_parse_from(&argv)
+            .unwrap_or_else(|e| panic!("{ctx}: parse argv {argv:?}: {e}"));
+        assert_eq!(cli.output.json, mode.is_json());
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let (emitted_code, classified_class) = match dispatch(cli) {
+            Ok(outcome) => {
+                assert!(
+                    matches!(outcome, CommandOutcome::Completed { .. }),
+                    "{ctx}: expected Completed outcome, got {outcome:?}"
+                );
+                let outcome_code = outcome.exit_code();
+                let code = emit_outcome(&outcome, mode.is_json(), &mut stdout).unwrap();
+                assert_eq!(code, outcome_code);
+                let cls = match code {
+                    0 => ExitClass::Ok,
+                    2 => ExitClass::Attention,
+                    other => panic!("{ctx}: unexpected ok exit code {other}"),
+                };
+                (code, cls)
+            }
+            Err(err) => {
+                let classified = classify_error(&err);
+                let code = emit_error(&err, mode.is_json(), &mut stdout, &mut stderr);
+                assert_eq!(code, classified.exit_code());
+                (code, classified.exit_class)
+            }
+        };
+
+        assert_eq!(
+            classified_class,
+            expect.exit_class,
+            "{ctx}: exit class mismatch (stdout={:?}, stderr={:?})",
+            String::from_utf8_lossy(&stdout),
+            String::from_utf8_lossy(&stderr),
+        );
+        assert_eq!(emitted_code, expect.exit_class.code(), "{ctx}: exit code");
+
+        let is_ok_family = matches!(expect.exit_class, ExitClass::Ok | ExitClass::Attention);
+        let expected_status = match expect.exit_class {
+            ExitClass::Ok => "ok",
+            ExitClass::Attention => "attention",
+            ExitClass::Conflict => "conflict",
+            ExitClass::Error => "error",
+        };
+
+        if mode == EmitMode::Json {
+            assert!(
+                stderr.is_empty(),
+                "{ctx}: --json must keep stderr empty, got {:?}",
+                String::from_utf8_lossy(&stderr)
+            );
+            let v: serde_json::Value = serde_json::from_slice(&stdout).unwrap_or_else(|e| {
+                panic!(
+                    "{ctx}: invalid JSON: {e}\nraw={:?}",
+                    String::from_utf8_lossy(&stdout)
+                )
+            });
+            let obj = v
+                .as_object()
+                .unwrap_or_else(|| panic!("{ctx}: envelope not object: {v}"));
+            assert_eq!(
+                obj.len(),
+                3,
+                "{ctx}: expected exact 3 top-level keys (zero collisions): {v}"
+            );
+            assert_eq!(v["status"], expected_status, "{ctx}: status field");
+            assert_eq!(v["exit_code"], expect.exit_class.code(), "{ctx}: exit_code");
+
+            if is_ok_family {
+                assert!(obj.contains_key("data") && !obj.contains_key("error"));
+                assert!(!v["data"].is_null());
+                let env: CliJsonEnvelope<serde_json::Value> =
+                    serde_json::from_slice(&stdout).unwrap();
+                assert_eq!(env.status, expect.exit_class);
+                assert_eq!(env.exit_code, expect.exit_class.code());
+                if expect.expect_action_plan {
+                    let plan_env: CliJsonEnvelope<ActionPlan> =
+                        serde_json::from_slice(&stdout).unwrap();
+                    assert_eq!(plan_env.status, ExitClass::Ok);
+                    assert_eq!(plan_env.exit_code, 0);
+                    assert!(!plan_env.data.summary.is_empty());
+                    assert!(!plan_env.data.target_fingerprint.is_empty());
+                }
+                if let Some(check) = expect.check_json_data {
+                    check(&v["data"]);
+                }
+            } else {
+                assert!(obj.contains_key("error") && !obj.contains_key("data"));
+                let env: CliJsonErrorEnvelope = serde_json::from_slice(&stdout).unwrap();
+                assert_eq!(env.status, expect.exit_class);
+                assert_eq!(env.exit_code, expect.exit_class.code());
+                assert!(!env.error.code.is_empty());
+                assert!(!env.error.message.is_empty());
+                if expect.exit_class == ExitClass::Error {
+                    assert!(env.error.conflict.is_none());
+                    assert!(v["error"].get("conflict").is_none());
+                }
+                if let Some(check) = expect.check_conflict {
+                    assert!(
+                        check(&env.error.conflict),
+                        "{ctx}: unexpected conflict: {:?}",
+                        env.error.conflict
+                    );
+                }
+            }
+            return;
+        }
+
+        let text = if is_ok_family {
+            assert!(stderr.is_empty(), "{ctx}: unexpected stderr");
+            String::from_utf8(stdout).unwrap()
+        } else {
+            assert!(stdout.is_empty(), "{ctx}: unexpected stdout on error");
+            String::from_utf8(stderr).unwrap()
+        };
+        assert!(!text.trim().is_empty(), "{ctx}: empty output");
+        if mode == EmitMode::Plain {
+            assert!(
+                !text.contains("\x1b["),
+                "{ctx}: ANSI sequence leaked into --plain output: {text:?}"
+            );
+        }
+    }
 }

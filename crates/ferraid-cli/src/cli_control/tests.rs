@@ -1348,3 +1348,579 @@ fn build_pool_summary_reports_unreachable_live_pool_on_rpc_error() {
     assert_eq!(summary_eof.health_kind, PoolHealthBadge::Fail);
     assert_eq!(summary_eof.exit_code, ExitClass::Attention);
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OnlineMockMode {
+    Ok,
+    Attention,
+    Conflict,
+    Error,
+}
+
+fn spawn_online_matrix_server(
+    sock: &Path,
+    pool_name: &'static str,
+    guid: ferraid_core::meta::Guid,
+    mode_slot: Arc<Mutex<OnlineMockMode>>,
+    execute_calls: Arc<std::sync::atomic::AtomicUsize>,
+    rebuild_terminal: ferraid_proto::status::JobTerminalState,
+    rebuild_read_errors: u64,
+) -> ipc::IpcServer {
+    use ferraid_core::array::{OpUnit, Progress, RebuildReport, ScrubReport, VerifyReport};
+    use ferraid_core::disk_ref::DiskRef;
+    use ferraid_proto::rpc::{
+        ActionPlan, ArrayEvent, ConflictReason, EventKind, RpcErrorCode, Severity, VdevMount,
+    };
+    use ferraid_proto::status::{CompletedJob, JobOutcome, JobTerminalState, StopPhaseKind};
+    use std::sync::atomic::Ordering;
+
+    ipc::serve_fn(sock, move |req| {
+        let mode = *mode_slot.lock().unwrap();
+        let locked = || {
+            RpcResponse::Conflict(ConflictReason::PoolLocked {
+                holder_pid: Some(4242),
+            })
+        };
+        match req {
+            RpcRequest::Ping => RpcResponse::Pong,
+            RpcRequest::Status => match mode {
+                OnlineMockMode::Ok => RpcResponse::Status(sample_status_info(pool_name, guid)),
+                OnlineMockMode::Attention => {
+                    let mut info = sample_status_info(pool_name, guid);
+                    info.status.state = ArrayState::Degraded;
+                    info.status.recent_jobs = vec![
+                        CompletedJob {
+                            outcome: JobOutcome::Scrub {
+                                report: ScrubReport {
+                                    progress: Progress {
+                                        kind: OpKind::Scrub,
+                                        unit: OpUnit::Granules,
+                                        cursor: 4,
+                                        total: 10,
+                                        done: false,
+                                    },
+                                    clean: 4,
+                                    repaired_parity: 0,
+                                    repairs: Default::default(),
+                                    aborted: true,
+                                },
+                            },
+                            terminal: JobTerminalState::Cancelled,
+                            duration_ms: 15,
+                            finished_at_unix_ms: 0,
+                        },
+                        CompletedJob {
+                            outcome: JobOutcome::Verify {
+                                report: VerifyReport {
+                                    progress: Progress {
+                                        kind: OpKind::Verify,
+                                        unit: OpUnit::Granules,
+                                        cursor: 10,
+                                        total: 10,
+                                        done: true,
+                                    },
+                                    clean_granules: 8,
+                                    mismatched_granules: 2,
+                                    mismatches: Default::default(),
+                                    aborted: false,
+                                },
+                            },
+                            terminal: JobTerminalState::Succeeded,
+                            duration_ms: 25,
+                            finished_at_unix_ms: 0,
+                        },
+                        CompletedJob {
+                            outcome: JobOutcome::Rebuild {
+                                disk: "data-0".into(),
+                                dev_path: "/dev/null".into(),
+                                report: RebuildReport {
+                                    target: DiskRef::Data(0),
+                                    progress: Progress {
+                                        kind: OpKind::Rebuild,
+                                        unit: OpUnit::Granules,
+                                        cursor: 10,
+                                        total: 10,
+                                        done: rebuild_terminal.is_ok(),
+                                    },
+                                    read_errors: rebuild_read_errors,
+                                },
+                            },
+                            terminal: rebuild_terminal.clone(),
+                            duration_ms: 35,
+                            finished_at_unix_ms: 0,
+                        },
+                    ];
+                    RpcResponse::Status(info)
+                }
+                OnlineMockMode::Conflict => locked(),
+                OnlineMockMode::Error => RpcResponse::Error {
+                    code: RpcErrorCode::PermissionDenied,
+                    message: "status denied".into(),
+                },
+            },
+            RpcRequest::Events {
+                since_seq,
+                limit,
+                wait_ms,
+            } => {
+                if limit == Some(0) {
+                    return RpcResponse::Events {
+                        events: Vec::new(),
+                        latest_seq: 1,
+                        missed: 0,
+                        boot_id: 1,
+                    };
+                }
+                match mode {
+                    OnlineMockMode::Ok | OnlineMockMode::Attention if wait_ms.is_some() => {
+                        let seq = since_seq.unwrap_or(1) + 1;
+                        RpcResponse::Events {
+                            events: vec![ArrayEvent {
+                                seq,
+                                boot_id: 1,
+                                timestamp_unix_ms: 1_700_000_000_002,
+                                uptime_ms: 2_000,
+                                severity: Severity::Info,
+                                kind: EventKind::StopPhase {
+                                    phase: StopPhaseKind::Complete,
+                                    detail: "stopped cleanly".into(),
+                                },
+                            }],
+                            latest_seq: seq,
+                            missed: 0,
+                            boot_id: 1,
+                        }
+                    }
+                    OnlineMockMode::Ok | OnlineMockMode::Attention => RpcResponse::Events {
+                        events: vec![sample_event(6, 1, OpKind::Scrub)],
+                        latest_seq: 6,
+                        missed: 0,
+                        boot_id: 1,
+                    },
+                    OnlineMockMode::Conflict => locked(),
+                    OnlineMockMode::Error => RpcResponse::Error {
+                        code: RpcErrorCode::PermissionDenied,
+                        message: "events denied".into(),
+                    },
+                }
+            }
+            RpcRequest::Stop { .. } => match mode {
+                OnlineMockMode::Ok | OnlineMockMode::Attention => RpcResponse::Ok,
+                OnlineMockMode::Conflict => RpcResponse::Conflict(ConflictReason::MountedVdevs {
+                    vdevs: vec![(
+                        "data-0".into(),
+                        vec![VdevMount {
+                            mountpoint: "/mnt/data0".into(),
+                            fstype: "xfs".into(),
+                            read_only: false,
+                            source: "/dev/ublkb0".into(),
+                        }],
+                    )],
+                }),
+                OnlineMockMode::Error => RpcResponse::Error {
+                    code: RpcErrorCode::PermissionDenied,
+                    message: "stop denied".into(),
+                },
+            },
+            RpcRequest::Scrub { verify_only } => match mode {
+                OnlineMockMode::Ok | OnlineMockMode::Attention => RpcResponse::Accepted {
+                    job: Some(if verify_only {
+                        OpKind::Verify
+                    } else {
+                        OpKind::Scrub
+                    }),
+                },
+                OnlineMockMode::Conflict => locked(),
+                OnlineMockMode::Error => RpcResponse::Error {
+                    code: RpcErrorCode::InvalidState,
+                    message: "scrub rejected".into(),
+                },
+            },
+            RpcRequest::JobControl { .. } => match mode {
+                OnlineMockMode::Ok | OnlineMockMode::Attention => RpcResponse::Ok,
+                OnlineMockMode::Conflict => locked(),
+                OnlineMockMode::Error => RpcResponse::Error {
+                    code: RpcErrorCode::NotFound,
+                    message: "no active job".into(),
+                },
+            },
+            RpcRequest::PreviewPlan { action } => match mode {
+                OnlineMockMode::Error => RpcResponse::Error {
+                    code: RpcErrorCode::InvalidState,
+                    message: "plan rejected".into(),
+                },
+                _ => RpcResponse::Plan(ActionPlan {
+                    summary: format!("plan {action:?}"),
+                    config_seqno: 1,
+                    target_fingerprint: "a".repeat(32),
+                    impacts: Vec::new(),
+                    required_confirmations: ConfirmFlags::default(),
+                }),
+            },
+            RpcRequest::Execute { .. } => {
+                execute_calls.fetch_add(1, Ordering::Relaxed);
+                match mode {
+                    OnlineMockMode::Ok | OnlineMockMode::Attention => RpcResponse::Accepted {
+                        job: Some(OpKind::Rebuild),
+                    },
+                    OnlineMockMode::Conflict => RpcResponse::Conflict(ConflictReason::StalePlan {
+                        expected: "a".repeat(32),
+                        current: "b".repeat(32),
+                    }),
+                    OnlineMockMode::Error => RpcResponse::Error {
+                        code: RpcErrorCode::InvalidState,
+                        message: "execute rejected".into(),
+                    },
+                }
+            }
+        }
+    })
+    .unwrap()
+}
+
+#[test]
+fn cli_online_envelope_and_exit_class_matrix() {
+    use crate::cli_offline::cli_matrix_harness::{
+        CellExpect, ConflictCheck, EmitMode, JsonCheck, assert_cli_cell,
+    };
+    use ferraid_core::meta::Guid;
+    use ferraid_proto::rpc::ConflictReason;
+    use ferraid_proto::status::JobTerminalState;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let run_dir = short_tempdir();
+    let host_dir = tempdir();
+    let guid = Guid([0xa1; 16]);
+    let (admin_sock, _) = write_test_runtime_meta(run_dir.path(), guid, "onlinepool");
+
+    let mode_slot = Arc::new(Mutex::new(OnlineMockMode::Ok));
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let server = spawn_online_matrix_server(
+        &admin_sock,
+        "onlinepool",
+        guid,
+        Arc::clone(&mode_slot),
+        Arc::clone(&exec_calls),
+        JobTerminalState::Succeeded,
+        1,
+    );
+
+    let is_pool_locked: ConflictCheck = |c| {
+        matches!(
+            c,
+            Some(ConflictReason::PoolLocked {
+                holder_pid: Some(4242)
+            })
+        )
+    };
+    let is_mounted_vdevs: ConflictCheck = |c| {
+        matches!(
+            c,
+            Some(ConflictReason::MountedVdevs { vdevs })
+                if vdevs.len() == 1 && vdevs[0].0 == "data-0"
+        )
+    };
+    let is_stale_plan: ConflictCheck = |c| matches!(c, Some(ConflictReason::StalePlan { .. }));
+
+    struct SyncRow<'a> {
+        verb: &'a str,
+        sub_args: &'a [&'a str],
+        attention_data_check: Option<JsonCheck>,
+        conflict_check: ConflictCheck,
+        ok_data_check: JsonCheck,
+    }
+
+    // 1. All 11 mock-UDS online verbs (explicitly excluding kernel/streaming verbs:
+    //    `up`, `serve`, `top`, `events -f`, `internal`).
+    let sync_rows: &[SyncRow<'_>] = &[
+        SyncRow {
+            verb: "status",
+            sub_args: &["status", "onlinepool"],
+            attention_data_check: Some(|d| {
+                assert_eq!(d["status"]["array_name"], "onlinepool");
+                assert_eq!(d["status"]["state"], "degraded");
+            }),
+            conflict_check: is_pool_locked,
+            ok_data_check: |d| {
+                // Inner `StatusInfo::status` nests under `data.status` without key collision.
+                assert_eq!(d["status"]["array_name"], "onlinepool");
+            },
+        },
+        SyncRow {
+            verb: "events",
+            sub_args: &["events", "onlinepool", "--since", "5", "--limit", "10"],
+            attention_data_check: None,
+            conflict_check: is_pool_locked,
+            ok_data_check: |d| {
+                assert_eq!(d["latest_seq"], 6);
+                assert_eq!(d["events"].as_array().unwrap().len(), 1);
+            },
+        },
+        SyncRow {
+            verb: "down",
+            sub_args: &["down", "onlinepool", "--timeout", "5"],
+            attention_data_check: None,
+            // Do NOT pin Bug #4's `"Error: error:"` prefix — assert exit 3,
+            // JSON ConflictReason::MountedVdevs, and ANSI-free non-empty plain stderr.
+            conflict_check: is_mounted_vdevs,
+            ok_data_check: |d| assert_eq!(d["pool"], "onlinepool"),
+        },
+        SyncRow {
+            verb: "scrub",
+            sub_args: &["scrub", "onlinepool", "--no-wait"],
+            attention_data_check: None,
+            conflict_check: is_pool_locked,
+            ok_data_check: |d| {
+                assert_eq!(d["job"], "scrub");
+                assert_eq!(d["waited"], false);
+            },
+        },
+        SyncRow {
+            verb: "scrub --verify-only",
+            sub_args: &["scrub", "onlinepool", "--verify-only", "--no-wait"],
+            attention_data_check: None,
+            conflict_check: is_pool_locked,
+            ok_data_check: |d| {
+                assert_eq!(d["job"], "verify");
+                assert_eq!(d["waited"], false);
+            },
+        },
+        SyncRow {
+            verb: "cancel",
+            sub_args: &["cancel", "onlinepool", "scrub"],
+            attention_data_check: None,
+            conflict_check: is_pool_locked,
+            ok_data_check: |d| {
+                assert_eq!(d["action"], "cancel");
+                assert_eq!(d["job"], "scrub");
+            },
+        },
+        SyncRow {
+            verb: "pause",
+            sub_args: &["pause", "onlinepool", "scrub"],
+            attention_data_check: None,
+            conflict_check: is_pool_locked,
+            ok_data_check: |d| {
+                assert_eq!(d["action"], "pause");
+                assert_eq!(d["job"], "scrub");
+            },
+        },
+        SyncRow {
+            verb: "resume",
+            sub_args: &["resume", "onlinepool", "scrub"],
+            attention_data_check: None,
+            conflict_check: is_pool_locked,
+            ok_data_check: |d| {
+                assert_eq!(d["action"], "resume");
+                assert_eq!(d["job"], "scrub");
+            },
+        },
+        SyncRow {
+            verb: "disk fail",
+            sub_args: &["disk", "fail", "onlinepool", "data-0", "--yes"],
+            attention_data_check: None,
+            conflict_check: is_stale_plan,
+            ok_data_check: |d| {
+                assert_eq!(d["pool"], "onlinepool");
+                assert_eq!(d["disk"], "data-0");
+            },
+        },
+        SyncRow {
+            verb: "disk replace",
+            sub_args: &[
+                "disk",
+                "replace",
+                "onlinepool",
+                "data-0",
+                "/dev/null",
+                "--no-wait",
+                "--yes",
+            ],
+            attention_data_check: None,
+            conflict_check: is_stale_plan,
+            ok_data_check: |d| {
+                assert_eq!(d["job"], "rebuild");
+                assert_eq!(d["waited"], false);
+                assert_eq!(d["new_dev"], "/dev/null");
+            },
+        },
+        SyncRow {
+            verb: "disk reattach",
+            sub_args: &[
+                "disk",
+                "reattach",
+                "onlinepool",
+                "data-0",
+                "--no-wait",
+                "--yes",
+            ],
+            attention_data_check: None,
+            conflict_check: is_stale_plan,
+            ok_data_check: |d| {
+                assert_eq!(d["job"], "rebuild");
+                assert_eq!(d["waited"], false);
+            },
+        },
+    ];
+
+    let mut total_cells = 0usize;
+    for row in sync_rows {
+        let mut outcomes = vec![
+            (
+                OnlineMockMode::Ok,
+                CellExpect::ok(row.verb, row.ok_data_check),
+            ),
+            (
+                OnlineMockMode::Conflict,
+                CellExpect::conflict(row.verb, row.conflict_check),
+            ),
+            (OnlineMockMode::Error, CellExpect::error(row.verb)),
+        ];
+        if let Some(att_check) = row.attention_data_check {
+            outcomes.insert(
+                1,
+                (
+                    OnlineMockMode::Attention,
+                    CellExpect::attention(row.verb, att_check),
+                ),
+            );
+        }
+
+        for (mock_mode, expect) in outcomes {
+            *mode_slot.lock().unwrap() = mock_mode;
+            for emit in EmitMode::ALL {
+                assert_cli_cell(run_dir.path(), host_dir.path(), row.sub_args, emit, &expect);
+                total_cells += 1;
+            }
+        }
+    }
+
+    // 2. Online mutating verbs `--dry-run` parity across {human, --plain, --json}.
+    *mode_slot.lock().unwrap() = OnlineMockMode::Ok;
+    exec_calls.store(0, Ordering::Relaxed);
+    let online_dry_runs: &[(&str, &[&str])] = &[
+        (
+            "disk fail",
+            &["disk", "fail", "onlinepool", "data-0", "--dry-run"],
+        ),
+        (
+            "disk replace",
+            &[
+                "disk",
+                "replace",
+                "onlinepool",
+                "data-0",
+                "/dev/null",
+                "--dry-run",
+            ],
+        ),
+        (
+            "disk reattach",
+            &["disk", "reattach", "onlinepool", "data-0", "--dry-run"],
+        ),
+    ];
+    for &(verb, sub_args) in online_dry_runs {
+        let expect = CellExpect::dry_run(verb);
+        for emit in EmitMode::ALL {
+            assert_cli_cell(run_dir.path(), host_dir.path(), sub_args, emit, &expect);
+            total_cells += 1;
+        }
+    }
+    assert_eq!(
+        exec_calls.load(Ordering::Relaxed),
+        0,
+        "online --dry-run must never send RpcRequest::Execute"
+    );
+
+    // 3. Concurrent wait-mode `Attention(2)` matrix for `scrub`, `scrub --verify-only`,
+    //    `disk replace`, and `disk reattach` across {human, --plain, --json}.
+    *mode_slot.lock().unwrap() = OnlineMockMode::Attention;
+    let run_dir_reattach = short_tempdir();
+    let guid_reattach = Guid([0xa2; 16]);
+    let (sock_reattach, _) =
+        write_test_runtime_meta(run_dir_reattach.path(), guid_reattach, "reattpool");
+    let server_reattach = spawn_online_matrix_server(
+        &sock_reattach,
+        "reattpool",
+        guid_reattach,
+        Arc::new(Mutex::new(OnlineMockMode::Attention)),
+        Arc::new(AtomicUsize::new(0)),
+        JobTerminalState::Cancelled,
+        0,
+    );
+
+    struct WaitAttentionRow<'a> {
+        run_dir: &'a Path,
+        verb: &'a str,
+        sub_args: &'a [&'a str],
+        data_check: JsonCheck,
+    }
+
+    let wait_attention_rows: &[WaitAttentionRow<'_>] = &[
+        WaitAttentionRow {
+            run_dir: run_dir.path(),
+            verb: "scrub",
+            sub_args: &["scrub", "onlinepool"],
+            data_check: |d| {
+                assert_eq!(d["job"], "scrub");
+                assert_eq!(d["waited"], true);
+                assert_eq!(d["terminal"]["state"], "cancelled");
+            },
+        },
+        WaitAttentionRow {
+            run_dir: run_dir.path(),
+            verb: "scrub --verify-only",
+            sub_args: &["scrub", "onlinepool", "--verify-only"],
+            data_check: |d| {
+                assert_eq!(d["job"], "verify");
+                assert_eq!(d["waited"], true);
+                assert_eq!(d["mismatched_granules"], 2);
+            },
+        },
+        WaitAttentionRow {
+            run_dir: run_dir.path(),
+            verb: "disk replace",
+            sub_args: &[
+                "disk",
+                "replace",
+                "onlinepool",
+                "data-0",
+                "/dev/null",
+                "--yes",
+            ],
+            data_check: |d| {
+                assert_eq!(d["job"], "rebuild");
+                assert_eq!(d["waited"], true);
+                assert_eq!(d["rebuild"]["read_errors"], 1);
+            },
+        },
+        WaitAttentionRow {
+            run_dir: run_dir_reattach.path(),
+            verb: "disk reattach",
+            sub_args: &["disk", "reattach", "reattpool", "data-0", "--yes"],
+            data_check: |d| {
+                assert_eq!(d["job"], "rebuild");
+                assert_eq!(d["waited"], true);
+                assert_eq!(d["terminal"]["state"], "cancelled");
+            },
+        },
+    ];
+
+    let host_path = host_dir.path();
+    std::thread::scope(|s| {
+        for row in wait_attention_rows {
+            for emit in EmitMode::ALL {
+                s.spawn(move || {
+                    let expect = CellExpect::attention(row.verb, row.data_check);
+                    assert_cli_cell(row.run_dir, host_path, row.sub_args, emit, &expect);
+                });
+                total_cells += 1;
+            }
+        }
+    });
+
+    assert_eq!(total_cells, 123, "expected 123 online matrix cells");
+
+    server_reattach.shutdown().unwrap();
+    server.shutdown().unwrap();
+}
