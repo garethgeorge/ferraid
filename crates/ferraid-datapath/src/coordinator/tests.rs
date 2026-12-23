@@ -2479,3 +2479,563 @@ fn spawn_with_options_preserves_typed_errors_across_boot_channels() {
         "err.chain() must contain PoolSelectError::NotFound: {missing_err:#}"
     );
 }
+
+fn assert_file_all_zero(path: &Path, expected_len: u64) {
+    use std::io::Read;
+
+    let mut f = File::open(path).expect("open spare for zero check");
+    let mut buf = vec![0u8; 1 << 20];
+    let mut off: u64 = 0;
+    loop {
+        let n = f.read(&mut buf).expect("read spare");
+        if n == 0 {
+            break;
+        }
+        if let Some(i) = buf[..n].iter().position(|&b| b != 0) {
+            panic!(
+                "spare {} has a non-zero byte at offset {} — a rejected replace must write \
+                 nothing to it",
+                path.display(),
+                off + i as u64
+            );
+        }
+        off += n as u64;
+    }
+    assert_eq!(
+        off,
+        expected_len,
+        "spare {} length changed from {expected_len} to {off} bytes",
+        path.display()
+    );
+}
+
+#[test]
+fn replace_healthy_member_rejected_without_side_effects() {
+    let fx = create_gpt_fixture("replace_healthy_rej", "rephealthy");
+    let file_len = fs::metadata(&fx.d1).unwrap().len();
+    let spare = fx._dir.path().join("spare_data1.img");
+    make_sparse(&spare, file_len);
+
+    let mut opts = StartOptions::for_pool("rephealthy");
+    opts.host_config_dirs = vec![fx.pools_dir.clone()];
+
+    {
+        let boot = spawn_with_options(
+            vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
+            opts.clone(),
+        )
+        .unwrap();
+        boot.waiter.wait().unwrap();
+
+        assert_eq!(write_vdev(&boot.handle, 1, 4096, 0x5C, 8192), 8192);
+        assert_eq!(flush_vdev(&boot.handle, 1), 0);
+        let seq_before = boot.handle.status().unwrap().config_seqno;
+
+        for member in ["data-1", "parity-0"] {
+            let err = boot
+                .handle
+                .replace(member.into(), spare.clone())
+                .expect_err("replace of a healthy member must be rejected");
+            assert!(
+                matches!(
+                    err.downcast_ref::<CoordRpcError>(),
+                    Some(CoordRpcError::Error {
+                        code: RpcErrorCode::InvalidState,
+                        ..
+                    })
+                ),
+                "expected InvalidState CoordRpcError for healthy {member}, got: {err:#}"
+            );
+            assert!(
+                format!("{err:#}").contains("not failed"),
+                "unexpected rejection message for healthy {member}: {err:#}"
+            );
+        }
+
+        // Coordinator stays live, healthy members stay locked and untouched, and
+        // no rebuild op or completed job history is recorded.
+        let snap = boot.handle.status().unwrap();
+        assert!(
+            snap.op(OpKind::Rebuild).is_none(),
+            "no rebuild may be in flight after a rejection, got {:?}",
+            snap.ops
+        );
+        assert!(
+            snap.last_job(OpKind::Rebuild).is_none(),
+            "a rejection is not a run: recent Rebuild must stay empty, got {:?}",
+            snap.last_job(OpKind::Rebuild)
+        );
+        assert_eq!(snap.state, ArrayState::Healthy);
+        assert_eq!(snap.config_seqno, seq_before);
+        assert!(
+            snap.members.iter().all(|m| m.health == DiskHealth::Healthy),
+            "all members must stay healthy, got {:?}",
+            snap.members
+        );
+        assert_flock_held(&fx.d1, "healthy d1 after rejected replace");
+        assert_flock_held(&fx.p0, "healthy p0 after rejected replace");
+
+        let (rc, got) = read_vdev(&boot.handle, 1, 4096, 8192);
+        assert_eq!(rc, 8192);
+        assert_eq!(got.as_deref(), Some(&[0x5C; 8192][..]));
+
+        stop_clean(boot);
+    }
+
+    // No durable side effect reached the spare or rebuild.state.
+    assert_file_all_zero(&spare, file_len);
+    let rstate_path = rebuild_state_path(&fx.pools_dir, &fx.array_guid.to_hex());
+    assert!(
+        !rstate_path.exists(),
+        "a rejected replace must leave no rebuild.state file"
+    );
+    assert!(
+        read_rebuild_state(&rstate_path).unwrap().is_none(),
+        "a rejected replace must leave no rebuild.state"
+    );
+
+    // Clean restart sees all members Ok and intact data on data-1.
+    let boot2 =
+        spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], opts).unwrap();
+    let outcome2 = boot2.waiter.wait().unwrap();
+    assert!(outcome2.was_clean, "clean-stopped array must recover clean");
+    assert_eq!(outcome2.recovered_regions, 0);
+    assert!(
+        boot2
+            .meta
+            .members
+            .iter()
+            .all(|m| m.state == MemberState::Ok),
+        "all members must assemble Ok after rejected replace, got {:?}",
+        boot2.meta.members
+    );
+    let (rc, got) = read_vdev(&boot2.handle, 1, 4096, 8192);
+    assert_eq!(rc, 8192);
+    assert_eq!(got.as_deref(), Some(&[0x5C; 8192][..]));
+    stop_clean(boot2);
+}
+
+fn pump_inprocess_until<T>(
+    exe: &smol::LocalExecutor<'_>,
+    reactor: &UringReactor,
+    channel: &DoorbellChannel<CoordMsg>,
+    doorbell_buf: &mut Box<u64>,
+    label: &str,
+    mut poll: impl FnMut() -> Option<T>,
+) -> T {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "in-process pump timed out waiting for {label}"
+        );
+        while exe.try_tick() {}
+        if let Some(val) = poll() {
+            return val;
+        }
+        if reactor.submit_and_drain().unwrap() {
+            reactor
+                .arm_doorbell(
+                    channel.eventfd_raw(),
+                    &mut **doorbell_buf as *mut u64 as *mut u8,
+                )
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+fn replace_while_rebuilding_rejected_and_first_rebuild_completes() {
+    let fx = create_gpt_fixture_sized("replace_concurrent", "repbusy", 8 << 20, 64 << 10);
+    let file_len = fs::metadata(&fx.d1).unwrap().len();
+    let spare1 = fx._dir.path().join("spare1_data1.img");
+    let spare2 = fx._dir.path().join("spare2_data1.img");
+    make_sparse(&spare1, file_len);
+    make_sparse(&spare2, file_len);
+
+    let mut opts = StartOptions::for_pool("repbusy");
+    opts.host_config_dirs = vec![fx.pools_dir.clone()];
+
+    // Initial boot + write marker + clean stop so the in-process coordinator
+    // below starts on a cleanly synced pool with known payload on `data-1`.
+    {
+        let boot = spawn_with_options(
+            vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
+            opts.clone(),
+        )
+        .unwrap();
+        boot.waiter.wait().unwrap();
+        assert_eq!(write_vdev(&boot.handle, 1, 4096, 0x6D, 8192), 8192);
+        assert_eq!(flush_vdev(&boot.handle, 1), 0);
+        stop_clean(boot);
+    }
+
+    // Drive the concurrent-replace overlap deterministically on an in-process
+    // coordinator so `drive_rebuild` is guaranteed suspended at the first batch
+    // of SQEs when the second `replace` arrives.
+    {
+        let mut doorbell_buf = Box::new(0u64);
+        let reactor = UringReactor::new(64).unwrap();
+        let exe = Rc::new(smol::LocalExecutor::new());
+        let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+        let state = build_inprocess_coord_state(
+            &[fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
+            &opts,
+            &reactor,
+            &exe,
+            &channel,
+            &mut doorbell_buf,
+        );
+
+        // 1. Fail `data-1` cleanly and persist the failure.
+        let (fail_tx, fail_rx) = mpsc::channel();
+        state.dispatch_authorized_action(
+            AuthorizedAction::DiskFail {
+                disk: "data-1".into(),
+            },
+            fail_tx,
+        );
+        let fail_res = pump_inprocess_until(
+            &exe,
+            &reactor,
+            &channel,
+            &mut doorbell_buf,
+            "fail data-1",
+            || fail_rx.try_recv().ok(),
+        );
+        assert!(
+            matches!(fail_res, Ok(ExecuteOutcome::Ok)),
+            "expected DiskFail Ok, got {fail_res:?}"
+        );
+
+        // 2. Start first replace onto `spare1` and stop pumping the instant the
+        //    acceptance reply arrives (before submitting the first rebuild SQEs).
+        let (acc_tx, acc_rx) = mpsc::channel();
+        state.dispatch_authorized_action(
+            AuthorizedAction::DiskReplace {
+                disk: "data-1".into(),
+                path: spare1.clone(),
+                force: false,
+            },
+            acc_tx,
+        );
+        let acc_res = pump_inprocess_until(
+            &exe,
+            &reactor,
+            &channel,
+            &mut doorbell_buf,
+            "first replace acceptance",
+            || acc_rx.try_recv().ok(),
+        );
+        assert!(
+            matches!(
+                acc_res,
+                Ok(ExecuteOutcome::Accepted {
+                    job: Some(OpKind::Rebuild)
+                })
+            ),
+            "first replace must be accepted with Rebuild job, got {acc_res:?}"
+        );
+
+        // Acceptance-before-reply: rebuild progress must be visible immediately
+        // while `drive_rebuild` is deterministically suspended mid-rebuild.
+        assert!(state.jobs.rebuild.running());
+        let snap = state.peek.array_status();
+        assert!(
+            snap.op(OpKind::Rebuild).is_some(),
+            "accepted replace must publish in-flight rebuild before reply"
+        );
+
+        // 3. Concurrent second replace onto `spare2` must be rejected cleanly by
+        //    the at-most-one guard.
+        let (rej_tx, rej_rx) = mpsc::channel();
+        state.dispatch_authorized_action(
+            AuthorizedAction::DiskReplace {
+                disk: "data-1".into(),
+                path: spare2.clone(),
+                force: false,
+            },
+            rej_tx,
+        );
+        let rej = rej_rx
+            .try_recv()
+            .expect("concurrent replace must reject synchronously in begin_online_mutation")
+            .expect_err("second concurrent replace must be rejected");
+        match &rej {
+            CoordRpcError::Error {
+                code: RpcErrorCode::InvalidState,
+                message,
+            } => {
+                assert!(
+                    message.contains("already running"),
+                    "unexpected concurrent-replace rejection message: {message}"
+                );
+            }
+            other => {
+                panic!("expected InvalidState CoordRpcError for concurrent replace, got {other:?}")
+            }
+        }
+
+        // 4. First rebuild finishes unharmed and records a success outcome.
+        pump_inprocess_until(
+            &exe,
+            &reactor,
+            &channel,
+            &mut doorbell_buf,
+            "first rebuild completion",
+            || (!state.jobs.rebuild.running()).then_some(()),
+        );
+        while exe.try_tick() {}
+
+        let snap = state.peek.array_status();
+        assert!(snap.op(OpKind::Rebuild).is_none());
+        let last = snap
+            .last_job(OpKind::Rebuild)
+            .expect("completed rebuild must record an outcome");
+        assert_eq!(
+            last.terminal,
+            JobTerminalState::Succeeded,
+            "first rebuild must succeed after concurrent rejection, got {last:?}"
+        );
+        assert!(last.ok());
+        assert_eq!(snap.state, ArrayState::Healthy);
+        assert!(
+            snap.members.iter().all(|m| m.health == DiskHealth::Healthy),
+            "all members must be healthy after rebuild, got {:?}",
+            snap.members
+        );
+
+        // 5. Clean settle + teardown of the in-process coordinator before restart.
+        let (settle_tx, settle_rx) = mpsc::channel();
+        state.on_settle(settle_tx);
+        let settle_res = pump_inprocess_until(
+            &exe,
+            &reactor,
+            &channel,
+            &mut doorbell_buf,
+            "settle after rebuild",
+            || settle_rx.try_recv().ok(),
+        );
+        assert_eq!(settle_res, Ok(()));
+        reactor.cancel_and_drain();
+    }
+
+    // Rejected second spare was never written, and no rebuild.state survives completion.
+    assert_file_all_zero(&spare2, file_len);
+    let rstate_path = rebuild_state_path(&fx.pools_dir, &fx.array_guid.to_hex());
+    assert!(
+        !rstate_path.exists(),
+        "no rebuild.state may survive a completed replace"
+    );
+    assert!(read_rebuild_state(&rstate_path).unwrap().is_none());
+
+    // Restart onto [d0, spare1, p0] recovers clean with all members Ok and data intact.
+    let boot2 = spawn_with_options(vec![fx.d0.clone(), spare1, fx.p0.clone()], opts).unwrap();
+    let outcome2 = boot2.waiter.wait().unwrap();
+    assert!(
+        outcome2.was_clean,
+        "clean-stopped rebuilt array must recover clean"
+    );
+    assert_eq!(outcome2.recovered_regions, 0);
+    assert!(
+        boot2
+            .meta
+            .members
+            .iter()
+            .all(|m| m.state == MemberState::Ok),
+        "all members must assemble Ok after replace, got {:?}",
+        boot2.meta.members
+    );
+    let (rc, got) = read_vdev(&boot2.handle, 1, 4096, 8192);
+    assert_eq!(rc, 8192);
+    assert_eq!(got.as_deref(), Some(&[0x6D; 8192][..]));
+    stop_clean(boot2);
+}
+
+#[test]
+fn replace_foreign_pool_member_rejected_without_touching_foreign_disk() {
+    // Pool A holds the failed member; Pool B owns the equal-sized foreign member disk.
+    let fx_a = create_gpt_fixture_sized("replace_foreign_a", "poola", 8 << 20, 64 << 10);
+    let fx_b = create_gpt_fixture_sized("replace_foreign_b", "poolb", 8 << 20, 64 << 10);
+    let foreign = fx_b.d0.clone();
+    let before = fs::read(&foreign).expect("read foreign member bytes before replace");
+
+    let mut opts_a = StartOptions::for_pool("poola");
+    opts_a.host_config_dirs = vec![fx_a.pools_dir.clone()];
+
+    {
+        let boot_a = spawn_with_options(
+            vec![fx_a.d0.clone(), fx_a.d1.clone(), fx_a.p0.clone()],
+            opts_a,
+        )
+        .unwrap();
+        boot_a.waiter.wait().unwrap();
+
+        boot_a.handle.fail("data-1".into()).unwrap();
+        let err = boot_a
+            .handle
+            .replace("data-1".into(), foreign.clone())
+            .expect_err("replace with a foreign pool's member must be rejected");
+        assert!(
+            matches!(
+                err.downcast_ref::<CoordRpcError>(),
+                Some(CoordRpcError::Error {
+                    code: RpcErrorCode::InvalidState,
+                    ..
+                })
+            ),
+            "expected InvalidState CoordRpcError for foreign member, got: {err:#}"
+        );
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("contains existing Ferraid member metadata"),
+            "refusal must name the foreign metadata: {msg}"
+        );
+        assert!(
+            msg.contains(&fx_b.array_guid.to_string()),
+            "refusal must name the foreign pool's array GUID: {msg}"
+        );
+        assert!(
+            msg.contains("refusing replacement target"),
+            "refusal must refuse the replacement target: {msg}"
+        );
+
+        let snap = boot_a.handle.status().unwrap();
+        assert!(
+            snap.op(OpKind::Rebuild).is_none(),
+            "no rebuild may be in flight after a rejection, got {:?}",
+            snap.ops
+        );
+        assert!(
+            snap.last_job(OpKind::Rebuild).is_none(),
+            "a rejection is not a run: recent Rebuild must stay empty, got {:?}",
+            snap.last_job(OpKind::Rebuild)
+        );
+        stop_clean(boot_a);
+    }
+
+    let rstate_a = rebuild_state_path(&fx_a.pools_dir, &fx_a.array_guid.to_hex());
+    assert!(
+        !rstate_a.exists(),
+        "rejected foreign-member replace must leave no rebuild.state"
+    );
+
+    // Pool B's foreign disk is byte-for-byte unchanged and Pool B still boots cleanly.
+    assert_eq!(
+        fs::read(&foreign).expect("read foreign member bytes after replace"),
+        before,
+        "the foreign pool's member must be byte-for-byte unchanged after the rejected replace"
+    );
+    let mut opts_b = StartOptions::for_pool("poolb");
+    opts_b.host_config_dirs = vec![fx_b.pools_dir.clone()];
+    let boot_b = spawn_with_options(
+        vec![fx_b.d0.clone(), fx_b.d1.clone(), fx_b.p0.clone()],
+        opts_b,
+    )
+    .expect("pool B must still boot after rejected replace");
+    boot_b.waiter.wait().unwrap();
+    assert_eq!(boot_b.handle.status().unwrap().state, ArrayState::Healthy);
+    stop_clean(boot_b);
+}
+
+#[test]
+fn spawn_with_options_rejects_missing_ok_member_with_degraded_requires_flag() {
+    use crate::disk::assemble::AssembleError;
+
+    let fx = create_gpt_fixture("missing_ok_member", "missok");
+    let mut opts = StartOptions::for_pool("missok");
+    opts.host_config_dirs = vec![fx.pools_dir.clone()];
+
+    // Initial boot + clean stop so subsequent assembly exercises pure missing-member refusal.
+    {
+        let boot = spawn_with_options(
+            vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
+            opts.clone(),
+        )
+        .unwrap();
+        boot.waiter.wait().unwrap();
+        assert_eq!(write_vdev(&boot.handle, 0, 0, 0x9A, 8192), 8192);
+        assert_eq!(flush_vdev(&boot.handle, 0), 0);
+        stop_clean(boot);
+    }
+
+    // 1. Omitting OK data member `data-1` without `--allow-degraded` fails with
+    //    BootError(Assemble) -> AssembleError::DegradedRequiresFlag.
+    let missing_d1 = match spawn_with_options(vec![fx.d0.clone(), fx.p0.clone()], opts.clone()) {
+        Ok(b) => {
+            stop_clean(b);
+            panic!("assembly without OK member data-1 must be refused");
+        }
+        Err(e) => e,
+    };
+    let boot_err = missing_d1
+        .downcast_ref::<BootError>()
+        .expect("spawn_with_options error must downcast to BootError");
+    assert_eq!(boot_err.phase, BootPhase::Assemble);
+    assert!(
+        matches!(
+            boot_err.find_source::<AssembleError>(),
+            Some(AssembleError::DegradedRequiresFlag {
+                role: "data",
+                label,
+                reason: "missing",
+                ..
+            }) if label == "data-1"
+        ),
+        "expected BootError -> DegradedRequiresFlag(data-1, missing), got: {missing_d1:#}"
+    );
+    assert!(
+        missing_d1.chain().any(|c| matches!(
+            c.downcast_ref::<AssembleError>(),
+            Some(AssembleError::DegradedRequiresFlag {
+                role: "data",
+                label,
+                reason: "missing",
+                ..
+            }) if label == "data-1"
+        )),
+        "err.chain() must traverse BootError -> AssembleError::DegradedRequiresFlag: {missing_d1:#}"
+    );
+    let msg = format!("{missing_d1:#}");
+    assert!(
+        msg.contains("missing") && msg.contains("data-1"),
+        "refusal must name missing data-1, got: {msg}"
+    );
+
+    // 2. Omitting OK parity member `parity-0` without `--allow-degraded` likewise fails
+    //    with BootError(Assemble) -> AssembleError::DegradedRequiresFlag.
+    let missing_p0 = match spawn_with_options(vec![fx.d0.clone(), fx.d1.clone()], opts.clone()) {
+        Ok(b) => {
+            stop_clean(b);
+            panic!("assembly without OK member parity-0 must be refused");
+        }
+        Err(e) => e,
+    };
+    let p0_boot_err = missing_p0
+        .downcast_ref::<BootError>()
+        .expect("spawn_with_options error must downcast to BootError");
+    assert_eq!(p0_boot_err.phase, BootPhase::Assemble);
+    assert!(
+        matches!(
+            p0_boot_err.find_source::<AssembleError>(),
+            Some(AssembleError::DegradedRequiresFlag {
+                role: "parity",
+                label,
+                reason: "missing",
+                ..
+            }) if label == "parity-0"
+        ),
+        "expected BootError -> DegradedRequiresFlag(parity-0, missing), got: {missing_p0:#}"
+    );
+
+    // 3. Full device set still recovers cleanly afterwards with data intact.
+    let boot2 =
+        spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], opts).unwrap();
+    let outcome2 = boot2.waiter.wait().unwrap();
+    assert!(outcome2.was_clean, "clean-stopped array must recover clean");
+    assert_eq!(outcome2.recovered_regions, 0);
+    let (rc, got) = read_vdev(&boot2.handle, 0, 0, 8192);
+    assert_eq!(rc, 8192);
+    assert_eq!(got.as_deref(), Some(&[0x9A; 8192][..]));
+    stop_clean(boot2);
+}
