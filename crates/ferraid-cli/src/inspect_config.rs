@@ -1,6 +1,7 @@
 //! Lockless read-only inspection of A/B [`ConfigPage`] replicas
 //! (`ferraid inspect-config <TARGET>`).
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -9,10 +10,11 @@ use serde::Serialize;
 
 use ferraid_core::format::config_page::{CommitPhase, DecodedConfigPage, SlotInspectStatus};
 use ferraid_core::format::sealed::PAGE_SIZE;
-use ferraid_core::meta::{ArrayMeta, MemberRole};
+use ferraid_core::meta::{ArrayMeta, Guid, MemberRole};
 use ferraid_datapath::disk::config_inspect::{
     inspect_config_location, resolve_config_replica_locations,
 };
+use ferraid_datapath::disk::host_config::CONFIG_IMG_FILENAME;
 
 use crate::cli::{role_str, state_str};
 use crate::output::CommandOutcome;
@@ -24,6 +26,17 @@ use crate::render::{RenderStyle, human_bytes};
 pub struct InspectConfigOutput {
     pub target: String,
     pub replicas: Vec<InspectedReplica>,
+}
+
+/// Staleness annotation attached to a retired on-disk replica whose
+/// `part_uuid` is absent from the pool's highest-`(seqno, epoch)` active
+/// `ArrayMeta`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReplicaStaleStatus {
+    pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replica_seqno: Option<u64>,
+    pub active_seqno: u64,
 }
 
 /// One inspected 8 KiB `ConfigPage` container (`config.img`, raw partition, or
@@ -42,6 +55,8 @@ pub struct InspectedReplica {
     pub slice_len_bytes: Option<u64>,
     pub device_len_bytes: u64,
     pub active_slot: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale: Option<ReplicaStaleStatus>,
     pub slots: [InspectedSlot; 2],
 }
 
@@ -98,6 +113,66 @@ fn build_slot(idx: usize, st: SlotInspectStatus) -> InspectedSlot {
     }
 }
 
+fn is_direct_path_target(target: &str) -> bool {
+    let path_shaped = target.contains('/')
+        || target == "."
+        || target == ".."
+        || target.ends_with(".img")
+        || target == CONFIG_IMG_FILENAME;
+    path_shaped && Path::new(target).exists()
+}
+
+fn active_decoded_page(rep: &InspectedReplica) -> Option<&DecodedConfigPage> {
+    if let Some(active) = rep.active_slot.as_deref()
+        && let Some(slot) = rep.slots.iter().find(|s| s.slot == active)
+        && let InspectedSlotDetail::Valid(d) = &slot.detail
+    {
+        return Some(d);
+    }
+    rep.slots
+        .iter()
+        .filter_map(|s| match &s.detail {
+            InspectedSlotDetail::Valid(d) => Some(d),
+            _ => None,
+        })
+        .max_by_key(|d| (d.phase, d.seqno, d.epoch))
+}
+
+fn annotate_retired_replicas(replicas: &mut [InspectedReplica]) {
+    let Some(best_page) = replicas
+        .iter()
+        .filter_map(active_decoded_page)
+        .max_by_key(|d| (d.phase, d.seqno, d.epoch))
+        .cloned()
+    else {
+        return;
+    };
+
+    let active_meta_uuids: BTreeSet<Guid> = best_page
+        .meta
+        .members
+        .iter()
+        .filter_map(|m| m.meta_part_uuid.map(|u| u.as_guid()))
+        .collect();
+
+    for rep in replicas.iter_mut() {
+        let Some(ref part_uuid_str) = rep.part_uuid else {
+            continue;
+        };
+        let is_active_member = Guid::parse(part_uuid_str)
+            .ok()
+            .is_some_and(|g| active_meta_uuids.contains(&g));
+        if !is_active_member {
+            let replica_seqno = active_decoded_page(rep).map(|d| d.seqno);
+            rep.stale = Some(ReplicaStaleStatus {
+                reason: "not_in_active_config".to_string(),
+                replica_seqno,
+                active_seqno: best_page.seqno,
+            });
+        }
+    }
+}
+
 /// Inspect A/B `ConfigPage` state on `target` (path or pool selector) and
 /// build the full [`InspectConfigOutput`]. Strictly read-only, zero `LOCK_EX`.
 pub fn inspect_config_target(
@@ -107,6 +182,7 @@ pub fn inspect_config_target(
     host_config_dirs: &[PathBuf],
 ) -> Result<InspectConfigOutput> {
     let trimmed = target.trim();
+    let direct_path = is_direct_path_target(trimmed);
     let locs = resolve_config_replica_locations(trimmed, devices, scan_dir, host_config_dirs)?;
 
     let mut replicas = Vec::with_capacity(locs.len());
@@ -122,8 +198,13 @@ pub fn inspect_config_target(
             slice_len_bytes: loc.slice_len,
             device_len_bytes: report.device_len_bytes,
             active_slot: report.active_slot.map(|i| slot_label(i).to_string()),
+            stale: None,
             slots: [build_slot(0, s0), build_slot(1, s1)],
         });
+    }
+
+    if !direct_path && replicas.len() > 1 {
+        annotate_retired_replicas(&mut replicas);
     }
 
     Ok(InspectConfigOutput {
@@ -190,22 +271,55 @@ fn format_array_meta(out: &mut String, meta: &ArrayMeta, style: RenderStyle) {
 /// Format [`InspectConfigOutput`] cleanly for terminal display.
 pub fn format_inspect_config(out_data: &InspectConfigOutput, style: RenderStyle) -> String {
     let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "{} {} ({} replica(s))",
-        style.bold("CONFIG INSPECT"),
-        out_data.target,
-        out_data.replicas.len()
-    );
+    let stale_count = out_data
+        .replicas
+        .iter()
+        .filter(|r| r.stale.is_some())
+        .count();
+    let active_count = out_data.replicas.len().saturating_sub(stale_count);
+    if stale_count > 0 {
+        let _ = writeln!(
+            out,
+            "{} {} ({} active replica(s), {} retired/stale)",
+            style.bold("CONFIG INSPECT"),
+            out_data.target,
+            active_count,
+            stale_count
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "{} {} ({} replica(s))",
+            style.bold("CONFIG INSPECT"),
+            out_data.target,
+            out_data.replicas.len()
+        );
+    }
 
     for (idx, rep) in out_data.replicas.iter().enumerate() {
         if idx > 0 {
             let _ = writeln!(out);
         }
         let active_disp = rep.active_slot.as_deref().unwrap_or("none");
+        let stale_tag = match &rep.stale {
+            Some(st) => {
+                let detail = match st.replica_seqno {
+                    Some(rs) => format!(
+                        "[STALE: seqno={rs}, not in active seqno={} config]",
+                        st.active_seqno
+                    ),
+                    None => format!(
+                        "[STALE: no valid slot, not in active seqno={} config]",
+                        st.active_seqno
+                    ),
+                };
+                format!("  {}", style.amber(&detail))
+            }
+            None => String::new(),
+        };
         let _ = writeln!(
             out,
-            "replica {} [{}] ({} bytes)  active_slot={}",
+            "replica {} [{}] ({} bytes)  active_slot={}{stale_tag}",
             style.bold(&rep.path),
             rep.source_kind,
             rep.device_len_bytes,
@@ -632,5 +746,157 @@ mod tests {
             rep.replicas[1].slots[0].detail,
             InspectedSlotDetail::Valid(ref d) if d.meta.array_name == "equalpool"
         ));
+    }
+
+    #[test]
+    fn inspect_config_tags_retired_stale_replicas_only_on_multi_replica_pool_target() {
+        let dir = tempdir();
+        let scan_dir = dir.path().join("disks");
+        let host_dir = dir.path().join("host");
+        let run_dir = dir.path().join("run");
+        std::fs::create_dir_all(&scan_dir).unwrap();
+        std::fs::create_dir_all(&run_dir).unwrap();
+
+        let d0 = scan_dir.join("d0.img");
+        let p0 = scan_dir.join("p0.img");
+        let p1 = scan_dir.join("p1.img");
+        make_disk(&d0, 20 << 20);
+        make_disk(&p0, 20 << 20);
+        make_disk(&p1, 20 << 20);
+
+        format_pool_with_options(
+            "demo",
+            std::slice::from_ref(&d0),
+            &[p0.clone(), p1.clone()],
+            4096,
+            64 << 10,
+            &CreateOptions {
+                config_placement: ConfigPlacement::All,
+                data_init: DataInitMode::Fresh,
+                host_config_dirs: vec![host_dir.clone()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Remove `parity-1` WITHOUT wiping its GPT Partition 2 so it remains in
+        // `scan_dir` carrying seqno=1 while active replicas advance to seqno=2.
+        let remove_rep = pool_admin::remove_disk_with_wipe(
+            "demo",
+            &[d0.clone(), p0.clone(), p1.clone()],
+            "parity-1",
+            false,
+            &pool_admin::RemoveOptions {
+                host_config_dirs: vec![host_dir.clone()],
+                intent_log_dir: None,
+                run_dir: Some(run_dir),
+            },
+        )
+        .unwrap();
+        assert_eq!(remove_rep.seqno, 2);
+
+        // 1. Multi-replica pool inspection flags the retired replica clearly in
+        //    both human (plain + fancy) and `--json` outputs.
+        let report = inspect_config_target(
+            "demo",
+            &[],
+            Some(&scan_dir),
+            std::slice::from_ref(&host_dir),
+        )
+        .unwrap();
+        assert_eq!(report.replicas.len(), 4);
+
+        let stale_reps: Vec<&InspectedReplica> = report
+            .replicas
+            .iter()
+            .filter(|r| r.stale.is_some())
+            .collect();
+        let active_reps: Vec<&InspectedReplica> = report
+            .replicas
+            .iter()
+            .filter(|r| r.stale.is_none())
+            .collect();
+        assert_eq!(active_reps.len(), 3, "expected config.img + d0 + p0 active");
+        assert_eq!(stale_reps.len(), 1, "expected retired p1 stale");
+        assert!(
+            stale_reps[0].path.ends_with("p1.img"),
+            "unexpected stale path: {}",
+            stale_reps[0].path
+        );
+        assert_eq!(
+            stale_reps[0].stale,
+            Some(ReplicaStaleStatus {
+                reason: "not_in_active_config".to_string(),
+                replica_seqno: Some(1),
+                active_seqno: 2,
+            })
+        );
+
+        let plain = format_inspect_config(&report, RenderStyle::PLAIN);
+        assert!(plain.is_ascii(), "plain output must be ASCII:\n{plain}");
+        assert!(
+            plain.contains("CONFIG INSPECT demo (3 active replica(s), 1 retired/stale)"),
+            "expected active/retired counts in header:\n{plain}"
+        );
+        assert!(
+            plain.contains("[STALE: seqno=1, not in active seqno=2 config]"),
+            "expected stale replica tag:\n{plain}"
+        );
+        // Active replica lines must NOT carry `[STALE:`.
+        for line in plain.lines().filter(|l| l.starts_with("replica ")) {
+            if line.contains("p1.img") {
+                assert!(
+                    line.contains("[STALE: seqno=1, not in active seqno=2 config]"),
+                    "retired replica line missing stale tag:\n{line}"
+                );
+            } else {
+                assert!(
+                    !line.contains("[STALE:"),
+                    "active replica line must not be tagged stale:\n{line}"
+                );
+            }
+        }
+
+        let json_val: serde_json::Value = serde_json::to_value(&report).unwrap();
+        for rep_json in json_val["replicas"].as_array().unwrap() {
+            if rep_json["path"].as_str().unwrap().ends_with("p1.img") {
+                assert_eq!(rep_json["stale"]["reason"], "not_in_active_config");
+                assert_eq!(rep_json["stale"]["replica_seqno"], 1);
+                assert_eq!(rep_json["stale"]["active_seqno"], 2);
+            } else {
+                assert!(
+                    rep_json.get("stale").is_none(),
+                    "active replica must omit stale key in JSON: {rep_json}"
+                );
+            }
+        }
+
+        // 2. Inspecting the retired disk directly as a standalone single file
+        //    must NOT cross-check or tag it stale.
+        let single = inspect_config_target(&p1.display().to_string(), &[], None, &[]).unwrap();
+        assert_eq!(single.replicas.len(), 1);
+        assert!(single.replicas[0].stale.is_none());
+        let single_plain = format_inspect_config(&single, RenderStyle::PLAIN);
+        assert!(
+            single_plain.contains("(1 replica(s))")
+                && !single_plain.contains("retired/stale")
+                && !single_plain.contains("[STALE:"),
+            "standalone single-file inspect must not tag stale:\n{single_plain}"
+        );
+        let single_json: serde_json::Value = serde_json::to_value(&single).unwrap();
+        assert!(single_json["replicas"][0].get("stale").is_none());
+
+        // 3. Multi-replica pool with zero retired replicas keeps the clean `(N replica(s))` header.
+        let active_only =
+            inspect_config_target("demo", &[d0, p0], None, std::slice::from_ref(&host_dir))
+                .unwrap();
+        assert_eq!(active_only.replicas.len(), 3);
+        assert!(active_only.replicas.iter().all(|r| r.stale.is_none()));
+        let active_plain = format_inspect_config(&active_only, RenderStyle::PLAIN);
+        assert!(
+            active_plain.contains("CONFIG INSPECT demo (3 replica(s))")
+                && !active_plain.contains("retired/stale"),
+            "clean pool must not show retired/stale:\n{active_plain}"
+        );
     }
 }

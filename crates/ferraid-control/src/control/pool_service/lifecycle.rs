@@ -6,13 +6,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
-use ferraid_core::array::{ExternalIntentErrorPolicy, OpKind};
+use ferraid_core::array::status::{OpUnit, Progress};
+use ferraid_core::array::{ExternalIntentErrorPolicy, OpKind, RecoveryReport};
 use ferraid_core::meta::{ArrayMeta, Guid, PoolGuid};
 use ferraid_proto::rpc::{
     ConflictReason, PROTOCOL_VERSION, RpcErrorCode, RpcRequest, RpcResponse, StatusInfo,
     StopPhaseKind, VdevMount, VdevStatus,
 };
-use ferraid_proto::status::{EventKind, Severity};
+use ferraid_proto::status::{EventKind, LiveJobSnapshot, OpProgress, Severity, WindowedRate};
 use ferraid_proto::telemetry::DiskOsSnapshot;
 
 use crate::control::errors;
@@ -47,6 +48,147 @@ use super::{
 };
 
 const RECENT_EVENTS_COUNT: usize = 10;
+
+fn format_bytes_per_sec(bytes_per_sec: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes_per_sec as f64;
+    if b >= GIB {
+        format!("{:.1} GiB/s", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB/s", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB/s", b / KIB)
+    } else {
+        format!("{bytes_per_sec} B/s")
+    }
+}
+
+fn format_eta_ms(eta_ms: u64) -> String {
+    let secs = eta_ms.div_ceil(1000);
+    if secs >= 3600 {
+        format!("{}h{}m", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        format!("{}m{}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// Format a systemd `STATUS=` line describing live boot recovery progress at
+/// granule granularity (including `%`, throughput, and ETA when available).
+pub(super) fn format_recovery_sd_status(report: &RecoveryReport, rate: &WindowedRate) -> String {
+    if report.total_granules > 0 {
+        let done = report
+            .granules_rewritten
+            .saturating_add(report.unrecoverable_granules)
+            .min(report.total_granules);
+        let pct = done.saturating_mul(100) / report.total_granules;
+        let mut s = format!(
+            "recovering parity ({done}/{} granules, {pct}%, {}/{} regions",
+            report.total_granules, report.progress.cursor, report.progress.total
+        );
+        if rate.bytes_per_sec > 0 {
+            s.push_str(&format!(", {}", format_bytes_per_sec(rate.bytes_per_sec)));
+            if let Some(eta_ms) = rate.eta_ms {
+                s.push_str(&format!(", ETA {}", format_eta_ms(eta_ms)));
+            }
+        }
+        s.push(')');
+        s
+    } else if report.progress.total > 0 {
+        format!(
+            "recovering dirty regions ({}/{})",
+            report.progress.cursor, report.progress.total
+        )
+    } else {
+        "recovering parity (sizing dirty regions)".to_string()
+    }
+}
+
+/// Format the one-shot startup banner and initial systemd `STATUS=` string for
+/// an active boot recovery job.
+pub(super) fn format_recovery_start(
+    report: &RecoveryReport,
+    rate: &WindowedRate,
+) -> (String, String) {
+    let total_regions = report.progress.total;
+    let total_granules = report.total_granules;
+    let extent = if total_regions > 0 {
+        let reg_word = if total_regions == 1 {
+            "region"
+        } else {
+            "regions"
+        };
+        if total_granules > 0 {
+            let gran_word = if total_granules == 1 {
+                "granule"
+            } else {
+                "granules"
+            };
+            format!("{total_regions} dirty {reg_word} ({total_granules} {gran_word}) to sync")
+        } else {
+            format!("{total_regions} dirty {reg_word} to sync")
+        }
+    } else {
+        "sizing the dirty-region work list".to_string()
+    };
+    let banner = format!(
+        "recovery started: {extent} — reporting progress \
+         (Ctrl-C stops cleanly; recovery resumes on the next start)"
+    );
+    (banner, format_recovery_sd_status(report, rate))
+}
+
+/// Converts live recovery snapshots into deduplicated granule-level
+/// [`RecoveryProgressTick::Progress`] events so callers (`ferraid serve`,
+/// `ferraid up --foreground`) report live granule counts, percentage,
+/// throughput, and ETA without repeating identical lines.
+#[derive(Default)]
+pub(super) struct RecoveryProgressTracker {
+    last_tick: Option<RecoveryProgressTick>,
+}
+
+impl RecoveryProgressTracker {
+    pub(super) fn next_tick(
+        &mut self,
+        op: &OpProgress,
+        granule_size: u64,
+        region_size: u64,
+    ) -> Option<RecoveryProgressTick> {
+        let tick = match &op.snapshot {
+            LiveJobSnapshot::Recovery(r) if r.total_granules > 0 && granule_size > 0 => {
+                let done = r
+                    .granules_rewritten
+                    .saturating_add(r.unrecoverable_granules)
+                    .min(r.total_granules);
+                RecoveryProgressTick::Progress {
+                    region_size: granule_size,
+                    progress: Progress {
+                        kind: OpKind::Recovery,
+                        unit: OpUnit::Granules,
+                        cursor: done,
+                        total: r.total_granules,
+                        done: r.progress.done,
+                    },
+                }
+            }
+            LiveJobSnapshot::Recovery(r) if r.progress.total > 0 => {
+                RecoveryProgressTick::Progress {
+                    region_size,
+                    progress: r.progress,
+                }
+            }
+            _ => return None,
+        };
+        if self.last_tick == Some(tick) {
+            return None;
+        }
+        self.last_tick = Some(tick);
+        Some(tick)
+    }
+}
 
 /// Single-pass `/proc/self/mountinfo` lookup across all `bdev_paths` (`P2-K3`).
 /// Parses `mountinfo_path` at most once regardless of vdev count.
@@ -624,28 +766,23 @@ impl PoolService {
 
         println!("control socket: {}", admin_sock.display());
         println!("monitor socket: {}", mon_sock.display());
+        let mut last_sd_status: Option<String> = None;
         {
             let snap = boot.peek.snapshot();
-            if let Some(op) = snap.status.op(OpKind::Recovery) {
-                let p = op.progress();
-                let extent = if p.total > 0 {
-                    format!("{}/{} regions to sync", p.cursor, p.total)
-                } else {
-                    "sizing the dirty-region work list".to_string()
-                };
-                let _ = sd_notify_status(&format!(
-                    "recovering dirty regions ({}/{})",
-                    p.cursor, p.total
-                ));
-                println!(
-                    "recovery started: {extent} — reporting progress \
-                     (Ctrl-C stops cleanly; recovery resumes on the next start)"
-                );
+            if let Some(op) = snap.status.op(OpKind::Recovery)
+                && let LiveJobSnapshot::Recovery(ref r) = op.snapshot
+                && !r.progress.done
+            {
+                let (banner, sd_status) = format_recovery_start(r, &op.rate);
+                let _ = sd_notify_status(&sd_status);
+                last_sd_status = Some(sd_status);
+                println!("{banner}");
             }
         }
 
         // 7. Drive crash/initial parity recovery to completion BEFORE touching ublk,
         //    waking immediately on `SIGINT`/`SIGTERM` or IPC `Stop` (`P2-K4`).
+        let mut progress_tracker = RecoveryProgressTracker::default();
         let outcome = loop {
             if signalled() || stop_requested.load(Ordering::Acquire) {
                 return stop_during_boot(boot, &stopping, lifecycle, &mut on_progress);
@@ -663,15 +800,20 @@ impl PoolService {
                 BootWaitEvent::Timeout => {
                     let snap = boot.peek.snapshot();
                     if let Some(op) = snap.status.op(OpKind::Recovery) {
-                        let p = op.progress();
-                        let _ = sd_notify_status(&format!(
-                            "recovering dirty regions ({}/{})",
-                            p.cursor, p.total
-                        ));
-                        on_progress(RecoveryProgressTick::Progress {
-                            region_size: snap.status.region_size,
-                            progress: p,
-                        });
+                        if let LiveJobSnapshot::Recovery(ref r) = op.snapshot {
+                            let sd_status = format_recovery_sd_status(r, &op.rate);
+                            if last_sd_status.as_deref() != Some(sd_status.as_str()) {
+                                let _ = sd_notify_status(&sd_status);
+                                last_sd_status = Some(sd_status);
+                            }
+                        }
+                        if let Some(tick) = progress_tracker.next_tick(
+                            op,
+                            snap.status.granule_size,
+                            snap.status.region_size,
+                        ) {
+                            on_progress(tick);
+                        }
                     }
                 }
             }

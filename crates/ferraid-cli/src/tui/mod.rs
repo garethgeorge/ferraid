@@ -703,11 +703,20 @@ mod tests {
         term.draw(|f| draw(f, &state)).unwrap();
         assert!(buffer_text(term.backend()).contains("mirror offline"));
 
-        // 4. [Tab] switches to pool 2 ('backup').
+        // 4. [Tab] switches to pool 2 ('backup') and clamps dirty bytes to parity_cover.
+        let mut clamped_backup = sample_snapshot("backup", 20, false);
+        clamped_backup.status.dirty_regions = 1;
+        clamped_backup.status.region_size = 1 << 30;
+        clamped_backup.status.parity_cover = 397 << 20;
+        state.apply_status(1, clamped_backup);
         assert!(state.handle_key(key(KeyCode::Tab)).is_none());
         term.draw(|f| draw(f, &state)).unwrap();
         let text4 = buffer_text(term.backend());
         assert!(text4.contains("POOL: backup"), "got:\n{text4}");
+        assert!(
+            text4.contains("dirty 1 (397.0 MiB)"),
+            "TUI header must clamp dirty bytes to parity_cover:\n{text4}"
+        );
     }
 
     #[test]

@@ -22,8 +22,8 @@ use ratatui::widgets::{
 };
 
 use crate::render::{
-    RenderStyle, bps_to_mib_str, format_event_kind, format_write_amp, human_bytes, human_count,
-    human_duration_ms, opt_us_to_ms, parity_coding_label,
+    RenderStyle, bps_to_mib_str, clamped_dirty_bytes, format_event_kind, format_write_amp,
+    human_bytes, human_count, human_duration_ms, opt_us_to_ms, parity_coding_label,
 };
 
 use super::state::{
@@ -253,7 +253,11 @@ fn render_header(state: &AppState, pool: &PoolSession, area: Rect, buf: &mut Buf
                 "]  {scheme} {data_cnt}D+{parity_cnt}P · seqno {} · dirty {} ({}) · {}ms",
                 st.config_seqno,
                 st.dirty_regions,
-                human_bytes(st.dirty_regions.saturating_mul(st.region_size)),
+                human_bytes(clamped_dirty_bytes(
+                    st.dirty_regions,
+                    st.region_size,
+                    st.parity_cover
+                )),
                 state.interval_ms
             )),
         ])

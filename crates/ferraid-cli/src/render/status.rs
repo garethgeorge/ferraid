@@ -10,9 +10,9 @@ use ferraid_proto::status::{
 use ferraid_proto::telemetry::{ArrayLiveTotals, LatencyHist, write_amp_x100};
 
 use super::{
-    Align, RenderStyle, Table, bps_to_mib_str, format_event_line, format_write_amp, human_bytes,
-    human_count, human_duration_ms, human_rate, opt_us_to_ms, parity_coding_label, progress_bar,
-    visible_len,
+    Align, RenderStyle, Table, bps_to_mib_str, clamped_dirty_bytes, format_event_line,
+    format_write_amp, human_bytes, human_count, human_duration_ms, human_rate, opt_us_to_ms,
+    parity_coding_label, progress_bar, visible_len,
 };
 
 // ---- Exit-code classification ----------------------------------------------
@@ -101,7 +101,12 @@ fn format_pool_box(out: &mut String, info: &StatusInfo, socket: &Path, style: Re
         meta_parts.join(", ")
     );
 
-    let dirty_bytes = st.dirty_regions.saturating_mul(st.region_size);
+    let dirty_bytes = clamped_dirty_bytes(st.dirty_regions, st.region_size, st.parity_cover);
+    let dirty_unit = if st.dirty_regions == 1 {
+        "region"
+    } else {
+        "regions"
+    };
     let intent_note = if !st.intent_degraded_members.is_empty() {
         format!(
             " (intent: {} degraded on {})",
@@ -113,7 +118,7 @@ fn format_pool_box(out: &mut String, info: &StatusInfo, socket: &Path, style: Re
     };
 
     let line1 = format!(
-        "meta: {meta_desc}  dirty: {} regions ({}){intent_note}  worker: pid {}",
+        "meta: {meta_desc}  dirty: {} {dirty_unit} ({}){intent_note}  worker: pid {}",
         st.dirty_regions,
         human_bytes(dirty_bytes),
         info.pid
@@ -166,7 +171,7 @@ fn format_pool_box(out: &mut String, info: &StatusInfo, socket: &Path, style: Re
         None => String::new(),
     };
     let line2 = format!(
-        "idle-clear: {idle_str}{verify_part}  sock: {}",
+        "intent-settle: {idle_str}{verify_part}  sock: {}",
         style.dim(&socket.display().to_string())
     );
 
@@ -398,7 +403,10 @@ fn write_completed_job(
         }
         JobOutcome::IdleClear { .. } => {
             if let Some(e) = job.error_message() {
-                let _ = writeln!(out, "{prefix}{badge} idle-clr  FAILED after {dur}: {e}");
+                let _ = writeln!(
+                    out,
+                    "{prefix}{badge} intent-settle  FAILED after {dur}: {e}"
+                );
             }
         }
     }
@@ -436,8 +444,11 @@ pub fn format_status_styled(
         cum_guest_lat.merge_in_place(&v.guest_lat);
     }
     let mut cum_dev_lat = LatencyHist::default();
+    let mut cum_flush_lat = LatencyHist::default();
     for os in &info.disk_os {
         cum_dev_lat.merge_in_place(&os.lat.dev_combined_hist());
+        cum_flush_lat.merge_in_place(&os.lat.data.flush);
+        cum_flush_lat.merge_in_place(&os.lat.parity.flush);
     }
     let amp_x100 = write_amp_x100(
         st.stats.guest_write_bytes,
@@ -445,7 +456,7 @@ pub fn format_status_styled(
         st.stats.intent_write_bytes,
     );
     let amp_str = match amp_x100 {
-        Some(x100) => format!("   amp: {}", format_write_amp(x100)),
+        Some(x100) => format!("   amp: {} (incl. bg)", format_write_amp(x100)),
         None => String::new(),
     };
     let _ = writeln!(out);
@@ -472,9 +483,17 @@ pub fn format_status_styled(
     );
     let _ = writeln!(
         out,
+        "  flush     {:>6} ops{:<44}lat p50/p99: {} / {} ms",
+        human_count(st.stats.dev_flushes),
+        "",
+        opt_us_to_ms(cum_flush_lat.p50_us(), style),
+        opt_us_to_ms(cum_flush_lat.p99_us(), style),
+    );
+    let _ = writeln!(
+        out,
         "  intent    {:>6} W ({})   errors: {} R / {} W / {} I",
         human_count(st.stats.intent_writes),
-        human_bytes(st.stats.intent_bytes),
+        human_bytes(st.stats.intent_write_bytes),
         st.stats.read_errors,
         st.stats.write_errors,
         st.stats.intent_errors,

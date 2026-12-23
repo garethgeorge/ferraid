@@ -52,6 +52,7 @@ pub(crate) struct BackgroundJob {
     running: Cell<bool>,
     cancellable: Cell<bool>,
     unit_bytes: Cell<u64>,
+    granule_bytes: Cell<u64>,
     snapshot: RefCell<Option<LiveJobSnapshot>>,
     cancelled: Cell<bool>,
     paused: Cell<bool>,
@@ -65,12 +66,14 @@ impl BackgroundJob {
         snapshot: Option<LiveJobSnapshot>,
         started: Option<Instant>,
         unit_bytes: u64,
+        granule_bytes: u64,
         cancellable: bool,
     ) -> Self {
         Self {
             running: Cell::new(running),
             cancellable: Cell::new(cancellable),
             unit_bytes: Cell::new(unit_bytes),
+            granule_bytes: Cell::new(granule_bytes),
             snapshot: RefCell::new(snapshot),
             cancelled: Cell::new(false),
             paused: Cell::new(false),
@@ -80,13 +83,14 @@ impl BackgroundJob {
     }
 
     pub(crate) fn new(unit_bytes: u64, cancellable: bool) -> Self {
-        Self::new_with(false, None, None, unit_bytes, cancellable)
+        Self::new_with(false, None, None, unit_bytes, unit_bytes, cancellable)
     }
 
     /// A job born already running (boot recovery driver).
     pub(crate) fn new_running(
         initial: LiveJobSnapshot,
         unit_bytes: u64,
+        granule_bytes: u64,
         cancellable: bool,
     ) -> Self {
         Self::new_with(
@@ -94,12 +98,13 @@ impl BackgroundJob {
             Some(initial),
             Some(Instant::now()),
             unit_bytes,
+            granule_bytes,
             cancellable,
         )
     }
 
     /// Initial boot-time recovery job, born running before the first step.
-    pub(crate) fn new_boot_recovery(region_size: u64) -> Self {
+    pub(crate) fn new_boot_recovery(granule_size: u64, region_size: u64) -> Self {
         Self::new_running(
             LiveJobSnapshot::Recovery(RecoveryReport {
                 progress: Progress {
@@ -115,6 +120,7 @@ impl BackgroundJob {
                 was_clean: false,
             }),
             region_size,
+            granule_size,
             false,
         )
     }
@@ -239,11 +245,29 @@ impl BackgroundJob {
         let elapsed_ms = self.elapsed_ms();
         let paused = self.paused.get();
         let unit_bytes = self.unit_bytes.get();
+        let granule_bytes = self.granule_bytes.get();
         let rate = if elapsed_ms > 0 && !paused {
-            let p = snapshot.progress();
-            let done_bytes = p.cursor.saturating_mul(unit_bytes);
+            let (done_bytes, remaining_bytes) = match &snapshot {
+                LiveJobSnapshot::Recovery(r) if r.total_granules > 0 && granule_bytes > 0 => {
+                    let done = r
+                        .granules_rewritten
+                        .saturating_add(r.unrecoverable_granules)
+                        .min(r.total_granules);
+                    let rem = r.total_granules.saturating_sub(done);
+                    (
+                        done.saturating_mul(granule_bytes),
+                        rem.saturating_mul(granule_bytes),
+                    )
+                }
+                _ => {
+                    let p = snapshot.progress();
+                    (
+                        p.cursor.saturating_mul(unit_bytes),
+                        p.total.saturating_sub(p.cursor).saturating_mul(unit_bytes),
+                    )
+                }
+            };
             let bytes_per_sec = done_bytes.saturating_mul(1000) / elapsed_ms;
-            let remaining_bytes = p.total.saturating_sub(p.cursor).saturating_mul(unit_bytes);
             let eta_ms = remaining_bytes
                 .saturating_mul(1000)
                 .checked_div(bytes_per_sec);
@@ -290,7 +314,7 @@ impl JobRegistry {
             rebuild: BackgroundJob::new(granule_size, true),
             scrub: BackgroundJob::new(granule_size, true),
             verify: BackgroundJob::new(granule_size, true),
-            recovery: BackgroundJob::new_boot_recovery(region_size),
+            recovery: BackgroundJob::new_boot_recovery(granule_size, region_size),
             idle_clear_running: Cell::new(false),
             history: RefCell::new(JobHistory::default()),
         }
@@ -303,6 +327,12 @@ impl JobRegistry {
         }
         self.idle_clear_running.set(true);
         true
+    }
+
+    /// Release the background `IdleClear` pass slot without recording a no-op
+    /// pass into `history`.
+    pub(crate) fn release_idle_clear(&self) {
+        self.idle_clear_running.set(false);
     }
 
     /// Record the completed `IdleClear` pass into `history` and release the slot.
@@ -414,15 +444,20 @@ fn apply_job_control_to(
     }
 }
 
-/// Drive boot-time dirty-region recovery to completion, updating progress
-/// snapshots after each region and aborting cleanly on shutdown.
+/// Granules processed per `recover_step_granules` batch during boot recovery
+/// (matching `scrub_step(32)` / `verify_step(32)`).
+pub(crate) const RECOVERY_STEP_GRANULES: u64 = 32;
+
+/// Drive boot-time dirty-region recovery to completion using granule-bounded
+/// batches (`recover_step_granules`), updating progress snapshots after each
+/// batch and aborting cleanly on shutdown.
 pub(crate) async fn run_recovery(
     core: &Core,
     job: &BackgroundJob,
     shutdown: &Cell<bool>,
     mut on_progress: impl FnMut(),
 ) -> Result<Option<RecoveryReport>, ArrayError> {
-    let plan = core.recover_step(0).await?;
+    let plan = core.recover_step_granules(0).await?;
     job.publish_snapshot(LiveJobSnapshot::Recovery(plan));
     on_progress();
     if plan.progress.done {
@@ -432,7 +467,7 @@ pub(crate) async fn run_recovery(
         if shutdown.get() {
             return Ok(None);
         }
-        let r = core.recover_step(1).await?;
+        let r = core.recover_step_granules(RECOVERY_STEP_GRANULES).await?;
         job.publish_snapshot(LiveJobSnapshot::Recovery(r));
         on_progress();
         if r.progress.done {
@@ -578,6 +613,7 @@ impl CoordState {
                 total_granules: 0,
                 was_clean: read_only_was_clean,
             };
+            self.core.set_now_ticks(self.now_ticks_ms());
             self.jobs.finish_job(
                 &self.jobs.recovery,
                 CompletedJob {
@@ -611,6 +647,7 @@ impl CoordState {
             .await
             {
                 Ok(Some(r)) => {
+                    st.core.set_now_ticks(st.now_ticks_ms());
                     log::info!(
                         "recovery: clean={} regions={} granules={}",
                         r.was_clean,
@@ -1169,5 +1206,100 @@ mod tests {
             }
             other => panic!("expected Cancelled(Some(last)), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn recovery_op_progress_uses_granules_for_rate_and_eta_mid_region() {
+        let granule_size = 4096u64;
+        let region_size = 1 << 20;
+        let job = BackgroundJob::new_boot_recovery(granule_size, region_size);
+        job.started
+            .set(Some(Instant::now() - std::time::Duration::from_secs(2)));
+
+        // Mid-region progress: 0/1 regions finished, but 500/1000 granules done.
+        job.publish_snapshot(LiveJobSnapshot::Recovery(RecoveryReport {
+            progress: Progress {
+                kind: OpKind::Recovery,
+                unit: OpUnit::Regions,
+                cursor: 0,
+                total: 1,
+                done: false,
+            },
+            granules_rewritten: 450,
+            unrecoverable_granules: 50,
+            total_granules: 1000,
+            was_clean: false,
+        }));
+        let op = job.op_progress().expect("recovery progress active");
+        // 500 * 4096 = 2_048_000 bytes over ~2 s => ~1_024_000 B/s, ETA ~2000 ms.
+        assert!(
+            op.rate.bytes_per_sec >= 500_000 && op.rate.bytes_per_sec <= 1_100_000,
+            "expected granule-based throughput ~1 MiB/s mid-region, got {:?}",
+            op.rate
+        );
+        let eta = op.rate.eta_ms.expect("ETA must be computed mid-region");
+        assert!(
+            (1_500..=3_000).contains(&eta),
+            "expected ETA ~2000 ms, got {eta} ms"
+        );
+
+        // Fallback when total_granules == 0 uses region_size.
+        job.publish_snapshot(LiveJobSnapshot::Recovery(RecoveryReport {
+            progress: Progress {
+                kind: OpKind::Recovery,
+                unit: OpUnit::Regions,
+                cursor: 1,
+                total: 4,
+                done: false,
+            },
+            granules_rewritten: 0,
+            unrecoverable_granules: 0,
+            total_granules: 0,
+            was_clean: false,
+        }));
+        let fallback = job.op_progress().expect("fallback progress active");
+        assert!(
+            fallback.rate.bytes_per_sec >= 200_000,
+            "expected region-based fallback rate, got {:?}",
+            fallback.rate
+        );
+        assert!(fallback.rate.eta_ms.is_some());
+    }
+
+    #[test]
+    fn job_registry_release_idle_clear_preserves_history_and_releases_slot() {
+        let registry = JobRegistry::new(4096, 65536);
+
+        // 1. Real clear records history and releases the slot.
+        assert!(registry.try_begin_idle_clear());
+        let cleared_job = CompletedJob {
+            outcome: JobOutcome::IdleClear { cleared_regions: 2 },
+            terminal: JobTerminalState::Succeeded,
+            duration_ms: 12,
+            finished_at_unix_ms: 100,
+        };
+        registry.finish_idle_clear(cleared_job.clone());
+        assert_eq!(registry.history_snapshot(), vec![cleared_job.clone()]);
+
+        // 2. No-op pass releases the slot WITHOUT clobbering the recorded real clear.
+        assert!(registry.try_begin_idle_clear());
+        assert!(!registry.try_begin_idle_clear());
+        registry.release_idle_clear();
+        assert_eq!(registry.history_snapshot(), vec![cleared_job]);
+
+        // 3. Slot is free again; a failed IdleClear IS recorded in history.
+        assert!(registry.try_begin_idle_clear());
+        let failed_job = CompletedJob {
+            outcome: JobOutcome::IdleClear { cleared_regions: 0 },
+            terminal: JobTerminalState::Failed {
+                message: "injected intent EIO".into(),
+            },
+            duration_ms: 3,
+            finished_at_unix_ms: 200,
+        };
+        registry.finish_idle_clear(failed_job.clone());
+        assert_eq!(registry.history_snapshot(), vec![failed_job]);
+        assert!(registry.try_begin_idle_clear());
+        registry.release_idle_clear();
     }
 }

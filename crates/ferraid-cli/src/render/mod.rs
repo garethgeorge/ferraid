@@ -15,12 +15,12 @@ pub(crate) use status::write_scrub_repairs;
 pub use status::{
     format_status_styled, format_watch_plain_line, needs_attention, render_status, status_outcome,
 };
-pub(crate) use units::format_write_amp;
 pub use units::{
     bps_to_mib_str, config_placement_str, format_event_kind, format_event_line, human_bytes,
     human_count, human_duration_ms, human_rate, opt_us_to_ms, parity_coding_label,
     pool_locality_str,
 };
+pub(crate) use units::{clamped_dirty_bytes, format_write_amp};
 pub(crate) use views::{OfflinePoolView, format_offline_pool};
 pub use views::{
     PoolHealthBadge, PoolSummary, format_action_plan, format_mounted_vdevs_refusal,

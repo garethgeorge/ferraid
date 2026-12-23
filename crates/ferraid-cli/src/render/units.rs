@@ -30,6 +30,22 @@ pub(crate) fn format_write_amp(x100: u32) -> String {
     format!("{:.2}x", x100 as f64 / 100.0)
 }
 
+/// Dirty bytes covered by `dirty_regions` of `region_size`, clamped to
+/// `parity_cover` when `parity_cover > 0` (so a final partial region never
+/// over-reports more dirty bytes than the array's actual parity span).
+pub(crate) const fn clamped_dirty_bytes(
+    dirty_regions: u64,
+    region_size: u64,
+    parity_cover: u64,
+) -> u64 {
+    let raw = dirty_regions.saturating_mul(region_size);
+    if parity_cover > 0 && raw > parity_cover {
+        parity_cover
+    } else {
+        raw
+    }
+}
+
 // ---- Humanized units -------------------------------------------------------
 
 /// `1536 → "1.5 KiB"`; whole bytes below 1 KiB. Promotes at `1023.95` so

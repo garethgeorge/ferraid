@@ -308,7 +308,7 @@ impl CoordState {
                     .get(i as usize)
                     .map(|v| v.size_bytes)
                     .unwrap_or(0),
-                DiskRef::Parity(_) => self.boot.parity_cover,
+                DiskRef::Parity(_) => self.core.parity_cover(),
             };
             let failure_reason = if matches!(h, DiskHealth::Failed | DiskHealth::Absent)
                 || m.state == MemberState::Failed
@@ -395,7 +395,7 @@ impl CoordState {
                 recent_jobs: self.jobs.history_snapshot(),
                 granule_size: self.core.layout().granule_size(),
                 region_size: self.core.layout().region_size(),
-                parity_cover: self.boot.parity_cover,
+                parity_cover: self.core.parity_cover(),
                 metadata,
                 read_only: self.boot.read_only,
                 intent_degraded_members,

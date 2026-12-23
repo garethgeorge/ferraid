@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use ferraid_datapath::coordinator::PeekHandle;
+use ferraid_datapath::disk::fs_atomic::MON_GROUP_NAME;
 use ferraid_proto::rpc::{
     PROTOCOL_VERSION, RpcErrorCode, RpcRequest, RpcResponse, WireHeader, WireRequest, WireResponse,
 };
@@ -140,6 +141,27 @@ impl Drop for UnlinkOnDrop {
     }
 }
 
+pub(super) fn format_missing_mon_group_warning(mon_path: &Path) -> String {
+    format!(
+        "monitor group '{MON_GROUP_NAME}' not found in /etc/group for {}; \
+         keeping root-only mode 0600 (create system group '{MON_GROUP_NAME}' \
+         for 0660 read-only monitoring access)",
+        mon_path.display()
+    )
+}
+
+pub(super) fn format_chgrp_mon_socket_warning(
+    mon_path: &Path,
+    gid: u32,
+    err: &io::Error,
+) -> String {
+    format!(
+        "could not chgrp monitor socket {} to group '{MON_GROUP_NAME}' (gid {gid}): {err}; \
+         keeping root-only mode 0600",
+        mon_path.display()
+    )
+}
+
 /// Serve `admin_sock` (`0600`) and optional `mon_sock` (`0660 root:<mon_gid>`,
 /// or `0600` when `mon_gid` is `None` or `chown` fails) on a single non-blocking
 /// `smol` UDS reactor thread.
@@ -182,17 +204,11 @@ pub fn serve<H: IpcHandler>(
                         })?;
                 }
                 Err(e) => {
-                    log::warn!(
-                        "could not chgrp monitor socket {} to gid {gid}: {e}; keeping mode 0600",
-                        mon_path.display()
-                    );
+                    log::warn!("{}", format_chgrp_mon_socket_warning(mon_path, gid, &e));
                 }
             }
         } else {
-            log::warn!(
-                "no monitor group gid configured for {}; keeping mode 0600",
-                mon_path.display()
-            );
+            log::warn!("{}", format_missing_mon_group_warning(mon_path));
         }
         Some(listener)
     } else {

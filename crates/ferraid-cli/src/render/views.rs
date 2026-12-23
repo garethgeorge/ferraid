@@ -222,9 +222,7 @@ pub fn format_mounted_vdevs_refusal(
     let _ = writeln!(
         out,
         "{}",
-        style.red(&format!(
-            "error: pool '{pool}' has mounted volumes (exit 3)"
-        ))
+        style.red(&format!("pool '{pool}' has mounted volumes (exit 3)"))
     );
     let mut t = Table::styled(
         &["VOLUME", "SOURCE", "MOUNT", "FS", "MODE"],
@@ -252,7 +250,8 @@ pub fn format_mounted_vdevs_refusal(
     t.write_to(&mut out);
     let _ = writeln!(
         out,
-        "hint: unmount volumes first, or re-run with --force to tear down anyway"
+        "hint: unmount volumes first; re-running with --force detaches live block devices \
+         under mounted filesystems (risking filesystem errors or data loss)"
     );
     out
 }

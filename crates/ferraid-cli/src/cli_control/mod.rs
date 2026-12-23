@@ -23,10 +23,11 @@ use ferraid_control::control::ipc::{self, IpcClient};
 #[cfg(test)]
 use ferraid_control::control::pool_service::discover_all_pools;
 use ferraid_control::control::pool_service::{
-    CliExitError, DownOutcome, MountedVdevsRefusal, down_pool, resolve_live_pool,
+    CliExitError, DownOutcome, KnownPool, MountedVdevsRefusal, down_pool, resolve_live_pool,
 };
+use ferraid_core::meta::MemberRole;
 use ferraid_datapath::disk::pool_lock::resolve_run_dir;
-use ferraid_proto::rpc::{ConfirmFlags, ConflictReason, PlanAction, StatusInfo};
+use ferraid_proto::rpc::{ActionPlan, ConfirmFlags, ConflictReason, PlanAction, StatusInfo};
 
 use crate::cli::{PlanConfirmArgs, PlanConfirmOutcome, confirm_action_plan};
 use crate::output::CommandOutcome;
@@ -71,6 +72,33 @@ pub(super) fn poll_interval() -> Duration {
     }
 }
 
+enum OnlinePlanOutcome {
+    Executed(ActionPlan),
+    DryRun(CommandOutcome),
+}
+
+fn execute_online_plan_inner(
+    socket: &Path,
+    action: PlanAction,
+    confirm: ConfirmFlags,
+    args: PlanConfirmArgs,
+) -> Result<OnlinePlanOutcome> {
+    let client = IpcClient::new(socket);
+    let plan = client.preview_plan(action.clone())?;
+
+    if let PlanConfirmOutcome::DryRun(outcome) = confirm_action_plan(&plan, &confirm, args)? {
+        return Ok(OnlinePlanOutcome::DryRun(outcome));
+    }
+
+    client.execute(
+        action,
+        plan.target_fingerprint.clone(),
+        plan.config_seqno,
+        confirm,
+    )?;
+    Ok(OnlinePlanOutcome::Executed(plan))
+}
+
 /// Shared stateless `PreviewPlan -> Execute` helper for online verbs on
 /// `admin.sock`. Returns `Ok(None)` when executed, or `Ok(Some(outcome))` on
 /// `--dry-run` (so `main.rs` emits the plan wrapped in `CliJsonEnvelope`).
@@ -80,15 +108,37 @@ pub fn execute_online_plan(
     confirm: ConfirmFlags,
     args: PlanConfirmArgs,
 ) -> Result<Option<CommandOutcome>> {
-    let client = IpcClient::new(socket);
-    let plan = client.preview_plan(action.clone())?;
-
-    if let PlanConfirmOutcome::DryRun(outcome) = confirm_action_plan(&plan, &confirm, args)? {
-        return Ok(Some(outcome));
+    match execute_online_plan_inner(socket, action, confirm, args)? {
+        OnlinePlanOutcome::Executed(_) => Ok(None),
+        OnlinePlanOutcome::DryRun(outcome) => Ok(Some(outcome)),
     }
+}
 
-    client.execute(action, plan.target_fingerprint, plan.config_seqno, confirm)?;
-    Ok(None)
+pub(super) fn infer_failed_disk_role(
+    target: &KnownPool,
+    disk: &str,
+    plan_summary: &str,
+) -> Option<MemberRole> {
+    if let Some(ref meta) = target.meta
+        && let Ok(member) = meta.resolve_member_spec(disk)
+    {
+        return Some(member.role());
+    }
+    if let Some(rest) = plan_summary.strip_prefix("mark disk '") {
+        if rest.starts_with("data-") {
+            return Some(MemberRole::Data);
+        }
+        if rest.starts_with("parity-") {
+            return Some(MemberRole::Parity);
+        }
+    }
+    if disk.starts_with("data-") {
+        Some(MemberRole::Data)
+    } else if disk.starts_with("parity-") {
+        Some(MemberRole::Parity)
+    } else {
+        None
+    }
 }
 
 pub fn cmd_disk_fail(
@@ -100,7 +150,7 @@ pub fn cmd_disk_fail(
 ) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
     let target = resolve_live_pool(Some(pool), false, &run_dir, host_config_dirs)?;
-    if let Some(dry_run) = execute_online_plan(
+    let plan = match execute_online_plan_inner(
         &target.admin_sock,
         PlanAction::DiskFail {
             disk: disk.to_string(),
@@ -108,13 +158,20 @@ pub fn cmd_disk_fail(
         ConfirmFlags::default(),
         plan_args,
     )? {
-        return Ok(dry_run);
-    }
-    let human = format!(
+        OnlinePlanOutcome::DryRun(dry_run) => return Ok(dry_run),
+        OnlinePlanOutcome::Executed(plan) => plan,
+    };
+    let mut human = format!(
         "disk {disk} marked failed in pool '{}'\n  \
          the array is now degraded -- run `ferraid disk replace` or `ferraid disk reattach` to restore redundancy\n",
         target.pool_name
     );
+    if infer_failed_disk_role(&target, disk, &plan.summary) == Some(MemberRole::Data) {
+        human.push_str(
+            "  note: reads on this data volume continue via parity reconstruction; \
+             writes return -EIO (use `-o ro,norecovery` if remounting XFS/ext4 before replacement)\n",
+        );
+    }
     CommandOutcome::ok(
         human,
         &serde_json::json!({

@@ -2503,3 +2503,41 @@ mod multiclient_stress {
 fn ipc_concurrent_multiclient_fuzz_stress() {
     multiclient_stress::run();
 }
+
+#[test]
+fn mon_sock_warning_wording_names_ferraid_mon_and_root_only_mode() {
+    use super::reactor::{format_chgrp_mon_socket_warning, format_missing_mon_group_warning};
+
+    let mon_path = Path::new("/run/ferraid/pools/deadbeef/mon.sock");
+    let missing = format_missing_mon_group_warning(mon_path);
+    assert!(
+        missing.contains("ferraid-mon"),
+        "warning must name ferraid-mon: {missing}"
+    );
+    assert!(
+        missing.contains("/etc/group"),
+        "warning must explain /etc/group lookup: {missing}"
+    );
+    assert!(
+        missing.contains("root-only mode 0600"),
+        "warning must state root-only mode 0600: {missing}"
+    );
+    assert!(
+        missing.contains("0660") && missing.contains(&mon_path.display().to_string()),
+        "warning must include 0660 hint and socket path: {missing}"
+    );
+    assert!(
+        !missing.contains("FERRAID_MON_GROUP"),
+        "warning must not cite a nonexistent env var: {missing}"
+    );
+
+    let err = std::io::Error::from_raw_os_error(libc::EPERM);
+    let chgrp = format_chgrp_mon_socket_warning(mon_path, 997, &err);
+    assert!(
+        chgrp.contains("ferraid-mon")
+            && chgrp.contains("gid 997")
+            && chgrp.contains("root-only mode 0600")
+            && chgrp.contains(&mon_path.display().to_string()),
+        "unexpected chgrp warning: {chgrp}"
+    );
+}

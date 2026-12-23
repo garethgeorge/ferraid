@@ -18,6 +18,8 @@
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
+use ferraid_core::blockdev::BLOCK_ALIGN;
+use ferraid_core::layout::align_down;
 use ferraid_core::meta::{ConfigPlacement, Guid, MemberRole};
 use ferraid_proto::rpc::{
     ActionPlan, ConfirmFlags, ConflictReason, PlanAction, PlanImpact, VdevMount,
@@ -27,7 +29,9 @@ use xxhash_rust::xxh3::Xxh3;
 use crate::disk::device::{
     collect_related_block_devs_in, open_inspect_backing, rdev_major_minor, read_sysfs_holders_in,
 };
+use crate::disk::gpt::{plan_member_gpt_bounds, try_read_gpt_any_lbs};
 use crate::disk::host_config::resolve_host_config_dirs;
+use crate::disk::member_format::{placement_tail_policy, select_single_adoptable_payload};
 use crate::disk::mountinfo;
 use crate::disk::pool_lock::validate_safe_name;
 use crate::disk::preflight::{
@@ -42,6 +46,9 @@ pub(crate) struct ProbedDevice {
     pub canonical_key: String,
     pub exists: bool,
     pub len_bytes: u64,
+    pub logical_bs: u64,
+    pub is_partition: bool,
+    pub adopted_payload_usable_bytes: Option<u64>,
     pub signatures: Vec<String>,
     /// Non-partition-table signatures (filesystems, LVM2 PVs, MDADM, Ferraid metadata).
     pub non_ptable_signatures: Vec<String>,
@@ -88,10 +95,39 @@ fn probe_related_mounts_and_holders_in(
 /// signatures. Never fails on a missing path — records `exists: false`
 /// so appearance/disappearance between Plan and Execute reliably triggers
 /// [`ConflictReason::StalePlan`].
+/// Read-only inspection of an existing UEFI GPT disk's unique adoptable payload
+/// partition usable bytes (matching `probe_zero_touch_member`).
+fn probe_adopted_gpt_usable_bytes(
+    file: &std::fs::File,
+    len_bytes: u64,
+    logical_bs: u64,
+    is_block: bool,
+    is_partition: bool,
+    sigs: &[ForeignSignature],
+    path: &Path,
+) -> Option<u64> {
+    if is_partition || !classify_signatures(sigs).is_adoptable_existing() {
+        return None;
+    }
+    let gpt = try_read_gpt_any_lbs(file, len_bytes, logical_bs, is_block)?;
+    let payload = select_single_adoptable_payload(&gpt, path).ok()?;
+    let start = payload.start_bytes(gpt.logical_bs);
+    let len = payload.len_bytes(gpt.logical_bs);
+    if start.checked_add(len).is_some_and(|end| end <= len_bytes) {
+        Some(align_down(len, BLOCK_ALIGN as u64))
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_probed_device_from_sigs(
     display_path: String,
     canonical_key: String,
     len_bytes: u64,
+    logical_bs: u64,
+    is_partition: bool,
+    adopted_payload_usable_bytes: Option<u64>,
     sigs: &[ForeignSignature],
     mounts: Vec<VdevMount>,
     holders: Vec<String>,
@@ -124,6 +160,9 @@ fn build_probed_device_from_sigs(
         canonical_key,
         exists: true,
         len_bytes,
+        logical_bs,
+        is_partition,
+        adopted_payload_usable_bytes,
         signatures,
         non_ptable_signatures,
         fs_kind,
@@ -143,6 +182,7 @@ pub(crate) fn probe_device_from_locked(
 ) -> anyhow::Result<(ProbedDevice, Vec<ForeignSignature>)> {
     let display_path = path.display().to_string();
     let is_block = backing.is_block();
+    let is_partition = backing.is_partition();
     let dev_num = backing.dev_num();
     let canonical_key = if is_block {
         format!("blk:{}:{}", dev_num.0, dev_num.1)
@@ -153,6 +193,15 @@ pub(crate) fn probe_device_from_locked(
     let len_bytes = backing.len_bytes();
     let logical_bs = u64::from(backing.logical_bs());
     let sigs = probe_foreign_signatures(backing.as_file(), len_bytes, logical_bs)?;
+    let adopted_payload_usable_bytes = probe_adopted_gpt_usable_bytes(
+        backing.as_file(),
+        len_bytes,
+        logical_bs,
+        is_block,
+        is_partition,
+        &sigs,
+        path,
+    );
     let (mounts, holders) = if is_block {
         probe_related_mounts_and_holders_in(
             dev_num.0,
@@ -167,6 +216,9 @@ pub(crate) fn probe_device_from_locked(
         display_path,
         canonical_key,
         len_bytes,
+        logical_bs,
+        is_partition,
+        adopted_payload_usable_bytes,
         &sigs,
         mounts,
         holders,
@@ -183,6 +235,9 @@ pub(crate) fn probe_device(path: &Path) -> ProbedDevice {
             canonical_key: format!("missing:{}", canon.display()),
             exists: false,
             len_bytes: 0,
+            logical_bs: 512,
+            is_partition: false,
+            adopted_payload_usable_bytes: None,
             signatures: Vec::new(),
             non_ptable_signatures: Vec::new(),
             fs_kind: None,
@@ -203,11 +258,24 @@ pub(crate) fn probe_device(path: &Path) -> ProbedDevice {
     };
 
     let mut len_bytes = md.len();
+    let mut logical_bs = 512u64;
+    let mut is_partition = false;
+    let mut adopted_payload_usable_bytes = None;
     let mut sigs = Vec::new();
     if let Ok(backing) = open_inspect_backing(&canon) {
         len_bytes = backing.len_bytes();
-        let logical_bs = u64::from(backing.logical_bs());
+        logical_bs = u64::from(backing.logical_bs());
+        is_partition = backing.is_partition();
         if let Ok(s) = probe_foreign_signatures(backing.as_file(), len_bytes, logical_bs) {
+            adopted_payload_usable_bytes = probe_adopted_gpt_usable_bytes(
+                backing.as_file(),
+                len_bytes,
+                logical_bs,
+                backing.is_block(),
+                is_partition,
+                &s,
+                &canon,
+            );
             sigs = s;
         }
     }
@@ -226,6 +294,9 @@ pub(crate) fn probe_device(path: &Path) -> ProbedDevice {
         display_path,
         canonical_key,
         len_bytes,
+        logical_bs,
+        is_partition,
+        adopted_payload_usable_bytes,
         &sigs,
         mounts,
         holders,
@@ -431,6 +502,51 @@ pub(crate) fn derive_online_plan_with_probed(
     })
 }
 
+/// Compute the exact usable payload bytes a data disk will contribute during
+/// `pool create` under `config_placement`, matching `plan_gpt_member` /
+/// `probe_zero_touch_member`.
+fn planned_data_usable_bytes(probed: &ProbedDevice, config_placement: ConfigPlacement) -> u64 {
+    if !probed.exists || probed.len_bytes == 0 {
+        return 0;
+    }
+    if probed.is_partition {
+        return align_down(probed.len_bytes, BLOCK_ALIGN as u64);
+    }
+    if probed.sig_summary.is_adoptable_existing() {
+        return probed
+            .adopted_payload_usable_bytes
+            .unwrap_or_else(|| align_down(probed.len_bytes, BLOCK_ALIGN as u64));
+    }
+    let (has_config, reserve_tail) = placement_tail_policy(config_placement, MemberRole::Data);
+    match plan_member_gpt_bounds(
+        probed.len_bytes,
+        probed.logical_bs,
+        has_config,
+        reserve_tail,
+    ) {
+        Ok(bounds) => bounds.usable_bytes,
+        Err(_) => align_down(probed.len_bytes, BLOCK_ALIGN as u64),
+    }
+}
+
+/// Operator-facing GPT/metadata layout note emitted for freshly formatted data
+/// disks in `pool create --dry-run`.
+fn fresh_data_gpt_impact_detail(has_config: bool, reserve_tail: u64) -> String {
+    if has_config {
+        "fresh data disk will be formatted with a new GPT table \
+         (payload partition + 1 MiB Ferraid metadata partition)"
+            .into()
+    } else if reserve_tail > 0 {
+        "fresh data disk will be formatted with a new GPT table \
+         (payload partition, 1 MiB tail reserved for parity alignment)"
+            .into()
+    } else {
+        "fresh data disk will be formatted with a new GPT table \
+         (payload partition; host-only config)"
+            .into()
+    }
+}
+
 /// Derive impacts, confirmations, and anti-TOCTOU fingerprint for an offline
 /// [`PlanAction`] executed directly by the root CLI.
 pub fn derive_offline_plan(
@@ -449,11 +565,20 @@ pub fn derive_offline_plan(
         PlanAction::PoolCreate(spec) => {
             validate_safe_name(&spec.pool)
                 .map_err(|e| PlanError::InvalidAction(format!("{e:#}")))?;
+            let (data_has_config, data_reserve_tail) =
+                placement_tail_policy(spec.config_placement, MemberRole::Data);
             let mut max_data_len = 0u64;
             for d in &spec.data {
                 let p = PathBuf::from(d);
                 let probed = probe_device(&p);
-                max_data_len = max_data_len.max(probed.len_bytes);
+                max_data_len =
+                    max_data_len.max(planned_data_usable_bytes(&probed, spec.config_placement));
+                if !probed.is_partition && !probed.sig_summary.is_adoptable_existing() {
+                    impacts.push(PlanImpact::DestroysData {
+                        device: d.clone(),
+                        detail: fresh_data_gpt_impact_detail(data_has_config, data_reserve_tail),
+                    });
+                }
                 collect_device_impacts(d, &probed, true, &mut impacts, &mut confirm);
                 probed_devs.push(probed);
                 target_paths.push(p);
@@ -1294,6 +1419,9 @@ mod tests {
                 backing_disk.path().display().to_string(),
                 "file:1:1".into(),
                 65536,
+                512,
+                false,
+                None,
                 sigs,
                 Vec::new(),
                 Vec::new(),
@@ -1681,5 +1809,171 @@ mod tests {
             }
             assert_eq!(real_cells_ok, 12);
         }
+    }
+
+    #[test]
+    fn pool_create_dry_run_exact_gpt_usable_bytes_and_fresh_data_impact() {
+        use crate::disk::gpt::{
+            DEFAULT_META_PARTITION_BYTES, GptPartition, LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+            generate_gpt_uuid, plan_member_gpt, plan_member_gpt_bounds, write_gpt_layout,
+        };
+
+        let d0 = temp_disk(400 << 20);
+        let p0 = temp_disk(400 << 20);
+        let d0_str = d0.path().display().to_string();
+        let p0_str = p0.path().display().to_string();
+
+        // 1. `plan_member_gpt_bounds` matches `plan_member_gpt` identically for 512 B & 4096 B.
+        for lbs in [512u64, 4096u64] {
+            for (placement, expected_usable) in [
+                (ConfigPlacement::All, 397 << 20),
+                (ConfigPlacement::Parity, 397 << 20),
+                (ConfigPlacement::Host, 398 << 20),
+            ] {
+                let (has_cfg, res_tail) = placement_tail_policy(placement, MemberRole::Data);
+                let bounds = plan_member_gpt_bounds(400 << 20, lbs, has_cfg, res_tail).unwrap();
+                let planned = plan_member_gpt(
+                    400 << 20,
+                    lbs,
+                    MemberRole::Data,
+                    "ferraid-data-demo",
+                    "demo",
+                    has_cfg,
+                    res_tail,
+                )
+                .unwrap();
+                assert_eq!(bounds.usable_bytes, expected_usable);
+                assert_eq!(bounds.payload_len, planned.payload.len_bytes(lbs));
+                assert_eq!(
+                    bounds.meta_len,
+                    planned.meta.as_ref().map_or(0, |m| m.len_bytes(lbs))
+                );
+            }
+        }
+        assert!(plan_member_gpt_bounds(65536, 512, true, DEFAULT_META_PARTITION_BYTES).is_err());
+
+        // 2. Fresh 400 MiB data + parity disks: exact usable bytes + GPT/metadata note.
+        for (placement, expected_bytes, expected_note_substr) in [
+            (ConfigPlacement::All, 397 << 20, "1 MiB Ferraid metadata"),
+            (ConfigPlacement::Parity, 397 << 20, "1 MiB tail reserved"),
+            (ConfigPlacement::Host, 398 << 20, "host-only config"),
+        ] {
+            let plan = derive_offline_plan(
+                &PlanAction::PoolCreate(ferraid_proto::rpc::PoolCreateSpec {
+                    pool: "demo".into(),
+                    data: vec![d0_str.clone()],
+                    parity: vec![p0_str.clone()],
+                    config_placement: placement,
+                    intent_log_dir: None,
+                    host_config_dirs: Vec::new(),
+                    granule_size: None,
+                    region_size: None,
+                }),
+                &[],
+                0,
+                None,
+                0,
+            )
+            .unwrap()
+            .plan;
+
+            assert_eq!(plan.required_confirmations, ConfirmFlags::default());
+            assert!(
+                plan.impacts
+                    .iter()
+                    .any(|i| matches!(i, PlanImpact::FullParityResync { bytes } if *bytes == expected_bytes)),
+                "placement={placement:?} expected FullParityResync({expected_bytes}), got {:?}",
+                plan.impacts
+            );
+            assert!(
+                plan.impacts.iter().any(|i| matches!(
+                    i,
+                    PlanImpact::DestroysData { device, detail }
+                        if device == &d0_str
+                            && detail.contains("GPT")
+                            && detail.contains(expected_note_substr)
+                )),
+                "placement={placement:?} missing fresh data GPT impact note, got {:?}",
+                plan.impacts
+            );
+        }
+
+        // 3. Adopted GPT data disk (200 MiB existing Linux filesystem partition inside 400 MiB):
+        //    exact 200 MiB resync size, AdoptsExistingData (NO DestroysData on data disk).
+        let adopted = temp_disk(400 << 20);
+        let adopted_payload_len = 200 << 20;
+        let part = GptPartition {
+            part_num: 1,
+            type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+            part_uuid: generate_gpt_uuid().unwrap(),
+            first_lba: (1 << 20) / 512,
+            last_lba: ((1 << 20) + adopted_payload_len) / 512 - 1,
+            attributes: 0,
+            name: "existing-xfs".into(),
+        };
+        write_gpt_layout(
+            adopted.as_file(),
+            400 << 20,
+            512,
+            generate_gpt_uuid().unwrap(),
+            &[part],
+        )
+        .unwrap();
+        adopted.as_file().write_all_at(b"XFSB", 1 << 20).unwrap();
+        let adopted_str = adopted.path().display().to_string();
+
+        let adopt_plan = derive_offline_plan(
+            &PlanAction::PoolCreate(ferraid_proto::rpc::PoolCreateSpec {
+                pool: "adopted".into(),
+                data: vec![adopted_str.clone()],
+                parity: vec![p0_str],
+                config_placement: ConfigPlacement::All,
+                intent_log_dir: None,
+                host_config_dirs: Vec::new(),
+                granule_size: None,
+                region_size: None,
+            }),
+            &[],
+            0,
+            None,
+            0,
+        )
+        .unwrap()
+        .plan;
+
+        assert!(adopt_plan.required_confirmations.adopt);
+        assert!(!adopt_plan.required_confirmations.force);
+        assert!(
+            adopt_plan
+                .impacts
+                .iter()
+                .any(|i| matches!(i, PlanImpact::FullParityResync { bytes } if *bytes == adopted_payload_len)),
+            "expected adopted payload bytes {adopted_payload_len}, got {:?}",
+            adopt_plan.impacts
+        );
+        assert!(
+            !adopt_plan.impacts.iter().any(
+                |i| matches!(i, PlanImpact::DestroysData { device, .. } if device == &adopted_str)
+            ),
+            "adopted data disk must NOT emit DestroysData, got {:?}",
+            adopt_plan.impacts
+        );
+
+        // 4. Kernel partition leaf returns align_down(len_bytes, 4096) without subtracting GPT overhead.
+        let part_probed = build_probed_device_from_sigs(
+            "/dev/sda1".into(),
+            "blk:8:1".into(),
+            (400 << 20) + 512,
+            512,
+            true,
+            None,
+            &[],
+            Vec::new(),
+            Vec::new(),
+        );
+        assert_eq!(
+            planned_data_usable_bytes(&part_probed, ConfigPlacement::Parity),
+            400 << 20
+        );
     }
 }

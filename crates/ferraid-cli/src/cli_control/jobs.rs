@@ -280,6 +280,18 @@ pub(super) fn finish_online_rebuild(
     no_wait: bool,
     plan_args: PlanConfirmArgs,
 ) -> Result<CommandOutcome> {
+    let mut stdout = std::io::stdout();
+    finish_online_rebuild_with_io(target, disk, new_dev, no_wait, plan_args, &mut stdout)
+}
+
+pub(super) fn finish_online_rebuild_with_io<W: std::io::Write>(
+    target: &KnownPool,
+    disk: &str,
+    new_dev: Option<&Path>,
+    no_wait: bool,
+    plan_args: PlanConfirmArgs,
+    pre_out: &mut W,
+) -> Result<CommandOutcome> {
     let mut payload = serde_json::json!({
         "pool": target.pool_name,
         "array_guid": target.pool_guid.to_hex(),
@@ -290,38 +302,34 @@ pub(super) fn finish_online_rebuild(
     if let Some(dev) = new_dev {
         payload["new_dev"] = serde_json::json!(dev.display().to_string());
     }
-    let mut human = String::new();
-    match new_dev {
-        Some(dev) => {
-            let _ = writeln!(
-                human,
-                "rebuild of {disk} onto {} started in pool '{}'",
-                dev.display(),
-                target.pool_name
-            );
-        }
-        None => {
-            let _ = writeln!(
-                human,
-                "full rebuild of {disk} onto its recorded device started in pool '{}'",
-                target.pool_name
-            );
-        }
-    }
+    let started_line = match new_dev {
+        Some(dev) => format!(
+            "rebuild of {disk} onto {} started in pool '{}'",
+            dev.display(),
+            target.pool_name
+        ),
+        None => format!(
+            "full rebuild of {disk} onto its recorded device started in pool '{}'",
+            target.pool_name
+        ),
+    };
     if no_wait {
-        let _ = writeln!(
-            human,
-            "poll `ferraid status {}` for progress and the outcome",
+        let human = format!(
+            "{started_line}\n\
+             poll `ferraid status {}` for progress and the outcome\n",
             target.pool_name
         );
         return CommandOutcome::ok(human, &payload);
     }
     if !plan_args.json {
-        println!(
+        let _ = writeln!(pre_out, "{started_line}");
+        let _ = writeln!(
+            pre_out,
             "watching progress (Ctrl-C detaches; the rebuild keeps running in the worker -- \
              re-check with `ferraid status {}`)",
             target.pool_name
         );
+        let _ = pre_out.flush();
     }
     let (completed, granule_size) = poll_socket_job(
         &target.admin_sock,
@@ -346,6 +354,7 @@ pub(super) fn finish_online_rebuild(
         return Err(CliExitError::error(format!("rebuild failed: {message}")).into());
     }
     let exit_class = classify_completed_job(&completed);
+    let mut human = String::new();
     let _ = writeln!(human, "{}", job_heading("rebuild", &completed.terminal));
     let _ = writeln!(human, "  member:    {rebuilt_disk} (now on {dev_path})");
     let _ = writeln!(

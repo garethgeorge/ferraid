@@ -1924,3 +1924,377 @@ fn cli_online_envelope_and_exit_class_matrix() {
     server_reattach.shutdown().unwrap();
     server.shutdown().unwrap();
 }
+
+#[test]
+fn finish_online_rebuild_prints_started_before_watching_and_leaves_human_summary_only() {
+    use super::jobs::finish_online_rebuild_with_io;
+    use ferraid_core::array::{OpUnit, Progress, RebuildReport};
+    use ferraid_core::disk_ref::DiskRef;
+    use ferraid_core::meta::Guid;
+    use ferraid_proto::status::{CompletedJob, JobOutcome, JobTerminalState};
+    use std::collections::BTreeMap;
+
+    let run_dir = short_tempdir();
+    let guid = Guid([0x63; 16]);
+    let (admin_sock, mon_sock) = write_test_runtime_meta(run_dir.path(), guid, "rbpool");
+
+    let server = ipc::serve_fn(&admin_sock, move |req| match req {
+        RpcRequest::Ping => RpcResponse::Pong,
+        RpcRequest::Status => RpcResponse::Status(with_recent_jobs(
+            sample_status_info("rbpool", guid),
+            vec![CompletedJob {
+                outcome: JobOutcome::Rebuild {
+                    disk: "data-0".into(),
+                    dev_path: "/dev/sdf".into(),
+                    report: RebuildReport {
+                        target: DiskRef::Data(0),
+                        progress: Progress {
+                            kind: OpKind::Rebuild,
+                            unit: OpUnit::Granules,
+                            cursor: 8,
+                            total: 8,
+                            done: true,
+                        },
+                        read_errors: 0,
+                    },
+                },
+                terminal: JobTerminalState::Succeeded,
+                duration_ms: 250,
+                finished_at_unix_ms: 0,
+            }],
+        )),
+        _ => RpcResponse::Ok,
+    })
+    .unwrap();
+
+    let target = KnownPool {
+        pool_guid: guid,
+        pool_name: "rbpool".into(),
+        is_live: true,
+        runtime_meta: None,
+        admin_sock,
+        mon_sock,
+        meta: None,
+        config_seqno: 1,
+        config_epoch: 0,
+        locality: PoolLocality::Local,
+        member_paths: BTreeMap::new(),
+        config_replica_count: 0,
+        config_redundancy_warning: None,
+        rebuild_pending: false,
+    };
+
+    let human_yes = PlanConfirmArgs {
+        dry_run: false,
+        yes: true,
+        json: false,
+        style: RenderStyle::PLAIN,
+    };
+
+    // 1. Wait mode replace: prints started line BEFORE watching progress; `human` has summary ONLY.
+    let mut pre_out = Vec::new();
+    let outcome = finish_online_rebuild_with_io(
+        &target,
+        "data-0",
+        Some(Path::new("/dev/sdf")),
+        false,
+        human_yes,
+        &mut pre_out,
+    )
+    .unwrap();
+    let pre_s = String::from_utf8(pre_out).unwrap();
+    let started_pos = pre_s
+        .find("rebuild of data-0 onto /dev/sdf started in pool 'rbpool'")
+        .expect("started line must be printed before watching progress");
+    let watch_pos = pre_s
+        .find("watching progress")
+        .expect("watching progress line must follow started line");
+    assert!(
+        started_pos < watch_pos,
+        "started line must appear before watching progress:\n{pre_s}"
+    );
+    let mut final_out = Vec::new();
+    assert_eq!(
+        crate::output::emit_outcome(&outcome, false, &mut final_out).unwrap(),
+        0
+    );
+    let final_s = String::from_utf8(final_out).unwrap();
+    assert!(
+        final_s.starts_with("rebuild complete:\n"),
+        "post-wait human output must start with completion summary:\n{final_s}"
+    );
+    assert!(
+        !final_s.contains("started in pool"),
+        "post-wait human output must not repeat started line:\n{final_s}"
+    );
+
+    // 2. Wait mode reattach (`new_dev == None`): same ordering guarantee.
+    let mut pre_reattach = Vec::new();
+    let outcome_reattach =
+        finish_online_rebuild_with_io(&target, "data-0", None, false, human_yes, &mut pre_reattach)
+            .unwrap();
+    let pre_re_s = String::from_utf8(pre_reattach).unwrap();
+    let re_started = pre_re_s
+        .find("full rebuild of data-0 onto its recorded device started in pool 'rbpool'")
+        .expect("reattach started line must be printed before watching progress");
+    let re_watch = pre_re_s
+        .find("watching progress")
+        .expect("watching progress must follow reattach started line");
+    assert!(re_started < re_watch, "got:\n{pre_re_s}");
+    let mut final_re = Vec::new();
+    assert_eq!(
+        crate::output::emit_outcome(&outcome_reattach, false, &mut final_re).unwrap(),
+        0
+    );
+    let final_re_s = String::from_utf8(final_re).unwrap();
+    assert!(final_re_s.starts_with("rebuild complete:\n"));
+    assert!(!final_re_s.contains("started in pool"));
+
+    // 3. `--no-wait` mode: pre_out is empty and `human` contains started + poll guidance.
+    let mut pre_nw = Vec::new();
+    let outcome_nw = finish_online_rebuild_with_io(
+        &target,
+        "data-0",
+        Some(Path::new("/dev/sdf")),
+        true,
+        human_yes,
+        &mut pre_nw,
+    )
+    .unwrap();
+    assert!(pre_nw.is_empty(), "no-wait must not pre-print to stdout");
+    let mut nw_out = Vec::new();
+    assert_eq!(
+        crate::output::emit_outcome(&outcome_nw, false, &mut nw_out).unwrap(),
+        0
+    );
+    let nw_s = String::from_utf8(nw_out).unwrap();
+    assert!(nw_s.contains("rebuild of data-0 onto /dev/sdf started in pool 'rbpool'"));
+    assert!(nw_s.contains("poll `ferraid status rbpool`"));
+
+    // 4. `--json` wait mode: pre_out is empty so JSON envelope on stdout stays clean.
+    let mut pre_json = Vec::new();
+    let json_yes = PlanConfirmArgs {
+        json: true,
+        ..human_yes
+    };
+    let outcome_json = finish_online_rebuild_with_io(
+        &target,
+        "data-0",
+        Some(Path::new("/dev/sdf")),
+        false,
+        json_yes,
+        &mut pre_json,
+    )
+    .unwrap();
+    assert!(pre_json.is_empty(), "json mode must not emit human lines");
+    let mut json_buf = Vec::new();
+    assert_eq!(
+        crate::output::emit_outcome(&outcome_json, true, &mut json_buf).unwrap(),
+        0
+    );
+    let env: serde_json::Value = serde_json::from_slice(&json_buf).unwrap();
+    assert_eq!(env["status"], "ok");
+    assert_eq!(env["data"]["waited"], true);
+    assert_eq!(env["data"]["rebuild"]["rebuilt_granules"], 8);
+
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn cmd_disk_fail_emits_data_reconstruction_and_remount_note_only_for_data_disks() {
+    use ferraid_core::meta::Guid;
+    use ferraid_proto::rpc::ActionPlan;
+
+    let run_dir = short_tempdir();
+    let host_dir = tempdir();
+    let guid = Guid([0x64; 16]);
+    let (sock, _) = write_test_runtime_meta(run_dir.path(), guid, "failpool");
+
+    let server = ipc::serve_fn(&sock, move |req| match req {
+        RpcRequest::Ping => RpcResponse::Pong,
+        RpcRequest::PreviewPlan {
+            action: PlanAction::DiskFail { ref disk },
+        } => {
+            // Simulate daemon resolving a GUID prefix to canonical `data-1` in plan.summary.
+            let resolved = if disk == "deadbeef1234" {
+                "data-1"
+            } else {
+                disk.as_str()
+            };
+            RpcResponse::Plan(ActionPlan {
+                summary: format!("mark disk '{resolved}' failed in pool 'failpool'"),
+                config_seqno: 2,
+                target_fingerprint: "c".repeat(64),
+                impacts: Vec::new(),
+                required_confirmations: ConfirmFlags::default(),
+            })
+        }
+        RpcRequest::Execute { .. } => RpcResponse::Ok,
+        _ => RpcResponse::Ok,
+    })
+    .unwrap();
+
+    let human_yes = PlanConfirmArgs {
+        dry_run: false,
+        yes: true,
+        json: false,
+        style: RenderStyle::PLAIN,
+    };
+
+    // 1. Failing a data disk by label includes reconstruction / -EIO / ro,norecovery note.
+    let out_data = cmd_disk_fail(
+        "failpool",
+        "data-0",
+        human_yes,
+        Some(run_dir.path()),
+        &[host_dir.path().to_path_buf()],
+    )
+    .unwrap();
+    let mut buf_data = Vec::new();
+    assert_eq!(
+        crate::output::emit_outcome(&out_data, false, &mut buf_data).unwrap(),
+        0
+    );
+    let txt_data = String::from_utf8(buf_data).unwrap();
+    assert!(txt_data.contains("disk data-0 marked failed in pool 'failpool'"));
+    assert!(
+        txt_data.contains("parity reconstruction"),
+        "expected parity reconstruction note:\n{txt_data}"
+    );
+    assert!(txt_data.contains("-EIO"), "expected -EIO note:\n{txt_data}");
+    assert!(
+        txt_data.contains("-o ro,norecovery"),
+        "expected -o ro,norecovery hint:\n{txt_data}"
+    );
+
+    // 2. Failing a data disk addressed by GUID prefix still detects Data role via plan.summary.
+    let out_guid = cmd_disk_fail(
+        "failpool",
+        "deadbeef1234",
+        human_yes,
+        Some(run_dir.path()),
+        &[host_dir.path().to_path_buf()],
+    )
+    .unwrap();
+    let mut buf_guid = Vec::new();
+    assert_eq!(
+        crate::output::emit_outcome(&out_guid, false, &mut buf_guid).unwrap(),
+        0
+    );
+    let txt_guid = String::from_utf8(buf_guid).unwrap();
+    assert!(txt_guid.contains("disk deadbeef1234 marked failed in pool 'failpool'"));
+    assert!(
+        txt_guid.contains("-o ro,norecovery"),
+        "expected data note when resolved via plan.summary:\n{txt_guid}"
+    );
+
+    // 3. Failing a parity disk omits the data-volume -EIO / remount note.
+    let out_par = cmd_disk_fail(
+        "failpool",
+        "parity-0",
+        human_yes,
+        Some(run_dir.path()),
+        &[host_dir.path().to_path_buf()],
+    )
+    .unwrap();
+    let mut buf_par = Vec::new();
+    assert_eq!(
+        crate::output::emit_outcome(&out_par, false, &mut buf_par).unwrap(),
+        0
+    );
+    let txt_par = String::from_utf8(buf_par).unwrap();
+    assert!(txt_par.contains("disk parity-0 marked failed in pool 'failpool'"));
+    assert!(
+        !txt_par.contains("-EIO") && !txt_par.contains("ro,norecovery"),
+        "parity fail must not emit data-volume -EIO/remount note:\n{txt_par}"
+    );
+
+    // 4. Direct unit coverage of `infer_failed_disk_role` across target.meta GUID prefix,
+    //    plan.summary (e.g. device-path selector), and opaque fallback.
+    {
+        use ferraid_core::meta::{
+            ARRAY_META_FORMAT_VERSION, ArrayMeta, DEFAULT_IO_ALIGN, MemberMeta, MemberRole,
+            PayloadPartUuid, PoolGuid, PoolName,
+        };
+        use ferraid_core::parity::{DataSlot, ParityKind};
+        use std::collections::BTreeMap;
+
+        let d0_guid = Guid([0x1a; 16]);
+        let p0_guid = Guid([0x2b; 16]);
+        let meta = ArrayMeta {
+            format_version: ARRAY_META_FORMAT_VERSION,
+            config_placement: ConfigPlacement::All,
+            array_guid: PoolGuid::try_from(guid).unwrap(),
+            array_name: PoolName::new("failpool").unwrap(),
+            granule_size: 4096,
+            region_size: 65536,
+            io_align: DEFAULT_IO_ALIGN,
+            expected_host_replicas: 0,
+            members: vec![
+                MemberMeta::new_data(
+                    PayloadPartUuid::try_from(d0_guid).unwrap(),
+                    DataSlot::new(0).unwrap(),
+                    MemberState::Ok,
+                    1 << 20,
+                    None,
+                ),
+                MemberMeta::new_parity(
+                    PayloadPartUuid::try_from(p0_guid).unwrap(),
+                    ParityKind::P,
+                    MemberState::Ok,
+                    1 << 20,
+                    0,
+                    None,
+                    None,
+                ),
+            ],
+            lineage: Vec::new(),
+        };
+        let kp_with_meta = KnownPool {
+            pool_guid: guid,
+            pool_name: "failpool".into(),
+            is_live: true,
+            runtime_meta: None,
+            admin_sock: PathBuf::new(),
+            mon_sock: PathBuf::new(),
+            meta: Some(meta),
+            config_seqno: 1,
+            config_epoch: 0,
+            locality: PoolLocality::Local,
+            member_paths: BTreeMap::new(),
+            config_replica_count: 0,
+            config_redundancy_warning: None,
+            rebuild_pending: false,
+        };
+        assert_eq!(
+            infer_failed_disk_role(&kp_with_meta, "1a1a1a1a", "generic summary"),
+            Some(MemberRole::Data)
+        );
+        assert_eq!(
+            infer_failed_disk_role(&kp_with_meta, "2b2b2b2b", "generic summary"),
+            Some(MemberRole::Parity)
+        );
+        assert_eq!(
+            infer_failed_disk_role(
+                &kp_with_meta,
+                "/dev/sdb",
+                "mark disk 'data-0' failed in pool 'failpool'"
+            ),
+            Some(MemberRole::Data)
+        );
+        assert_eq!(
+            infer_failed_disk_role(
+                &kp_with_meta,
+                "/dev/sdc",
+                "mark disk 'parity-0' failed in pool 'failpool'"
+            ),
+            Some(MemberRole::Parity)
+        );
+        assert_eq!(
+            infer_failed_disk_role(&kp_with_meta, "opaque-selector", "generic summary"),
+            None
+        );
+    }
+
+    server.shutdown().unwrap();
+}

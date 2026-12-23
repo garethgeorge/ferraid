@@ -149,7 +149,8 @@ fn plain_vs_fancy_status_snapshots_and_exit_codes() {
         "plain must use ASCII badge:\n{plain}"
     );
     assert!(plain.contains("ARRAY IO (cumulative)"), "got:\n{plain}");
-    assert!(plain.contains("amp: 5.81x"), "got:\n{plain}");
+    assert!(plain.contains("amp: 5.81x (incl. bg)"), "got:\n{plain}");
+    assert!(plain.contains("flush"), "got:\n{plain}");
     assert!(plain.contains("IO(R/W)"), "got:\n{plain}");
     assert!(plain.contains("BYTES(R/W)"), "got:\n{plain}");
     assert!(plain.contains("1.2K / 600"), "got:\n{plain}");
@@ -354,9 +355,41 @@ fn action_plan_and_mounted_refusal_render_cleanly() {
         )],
         RenderStyle::PLAIN,
     );
-    assert!(ref_txt.contains("has mounted volumes (exit 3)"));
+    assert!(
+        ref_txt.starts_with("pool 'tank' has mounted volumes (exit 3)\n"),
+        "must not include duplicate 'error: ' prefix:\n{ref_txt}"
+    );
+    assert!(
+        !ref_txt.contains("error: pool"),
+        "must not contain lower-case 'error: pool':\n{ref_txt}"
+    );
     assert!(ref_txt.contains("/mnt/d0"));
-    assert!(ref_txt.contains("--force"));
+    assert!(
+        ref_txt.contains("--force detaches live block devices under mounted filesystems"),
+        "expected strengthened --force warning:\n{ref_txt}"
+    );
+
+    // Emit through `output::emit_error` to confirm single `Error: ` prefix.
+    let err: anyhow::Error = ferraid_control::control::pool_service::CliExitError::conflict(
+        ref_txt.trim_end().to_string(),
+        None,
+    )
+    .into();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    assert_eq!(
+        crate::output::emit_error(&err, false, &mut stdout, &mut stderr),
+        3
+    );
+    let err_s = String::from_utf8(stderr).unwrap();
+    assert!(
+        err_s.starts_with("Error: pool 'tank' has mounted volumes (exit 3)\n"),
+        "expected single Error: prefix, got:\n{err_s}"
+    );
+    assert!(
+        !err_s.contains("Error: error:"),
+        "duplicate Error: error: prefix must not appear:\n{err_s}"
+    );
 }
 
 #[test]
@@ -428,10 +461,13 @@ fn format_status_renders_cumulative_metrics_and_histograms() {
     use ferraid_proto::telemetry::{DevIoClassHist, DiskOsSnapshot, IoClass};
 
     let mut info = wrap_info(base_status());
+    info.status.stats.dev_flushes = 42;
     let mut d0_hist = DevIoClassHist::default();
     d0_hist.record_read_us(IoClass::Data, 2_000);
+    d0_hist.record_flush_us(IoClass::Data, 1_500);
     let mut p0_hist = DevIoClassHist::default();
     p0_hist.record_write_us(IoClass::Parity, 4_000);
+    p0_hist.record_flush_us(IoClass::Parity, 8_000);
     info.disk_os = vec![
         DiskOsSnapshot {
             lat: d0_hist,
@@ -447,6 +483,7 @@ fn format_status_renders_cumulative_metrics_and_histograms() {
     let d0_comb = d0_hist.dev_combined_hist();
     let p0_comb = p0_hist.dev_combined_hist();
     let array_dev_comb = d0_comb.merge(&p0_comb);
+    let array_flush_comb = d0_hist.data.flush.merge(&p0_hist.parity.flush);
     let expected_d0 = format!(
         "{} / {}",
         opt_us_to_ms(d0_comb.p50_us(), RenderStyle::PLAIN),
@@ -458,9 +495,15 @@ fn format_status_renders_cumulative_metrics_and_histograms() {
         opt_us_to_ms(p0_comb.p99_us(), RenderStyle::PLAIN)
     );
     let expected_array_dev = format!(
-        "{} / {} ms   amp: 5.81x",
+        "{} / {} ms   amp: 5.81x (incl. bg)",
         opt_us_to_ms(array_dev_comb.p50_us(), RenderStyle::PLAIN),
         opt_us_to_ms(array_dev_comb.p99_us(), RenderStyle::PLAIN)
+    );
+    let expected_array_flush = format!(
+        "  flush         42 ops{:44}lat p50/p99: {} / {} ms",
+        "",
+        opt_us_to_ms(array_flush_comb.p50_us(), RenderStyle::PLAIN),
+        opt_us_to_ms(array_flush_comb.p99_us(), RenderStyle::PLAIN),
     );
     let expected_guest = format!(
         "{} / {} ms",
@@ -472,6 +515,7 @@ fn format_status_renders_cumulative_metrics_and_histograms() {
         format_status_styled(&info, Path::new("/run/ferraid/s"), RenderStyle::PLAIN);
     assert_eq!(outcome, StatusOutcome::Healthy);
     assert!(d0_comb.p50_us().is_some() && p0_comb.p50_us().is_some());
+    assert!(array_flush_comb.p50_us().is_some());
     assert!(info.vdevs[0].guest_lat.p50_us().is_some());
     assert!(
         text.contains("ARRAY IO (cumulative)"),
@@ -480,6 +524,10 @@ fn format_status_renders_cumulative_metrics_and_histograms() {
     assert!(
         text.contains(&expected_array_dev),
         "expected array cumulative dev latency + amp ({expected_array_dev}):\n{text}"
+    );
+    assert!(
+        text.contains(&expected_array_flush),
+        "expected array cumulative flush latency ({expected_array_flush}):\n{text}"
     );
     assert!(
         text.contains(&expected_d0),
@@ -676,8 +724,12 @@ fn format_pool_box_aborted_verify_and_plain_fancy_header_parity() {
         "aborted verify must not print ok:\n{plain}"
     );
     assert!(
-        plain.contains("idle-clear: [WARN] interrupted (250ms)"),
-        "interrupted idle-clear must not print ok:\n{plain}"
+        plain.contains("intent-settle: [WARN] interrupted (250ms)"),
+        "interrupted intent-settle must not print ok:\n{plain}"
+    );
+    assert!(
+        !plain.contains("idle-clear:"),
+        "old idle-clear: label must not appear:\n{plain}"
     );
     assert!(
         plain.contains("[WARN] healthy (warnings)"),
@@ -1214,6 +1266,7 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
         "re-run replace with a fresh device",
         "(not mounted)",
         "/mnt/a_ro",
+        "intent-settle  FAILED",
         "idle boom",
         "rb boom",
         "rec boom",
@@ -1233,4 +1286,78 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
         RenderStyle::PLAIN,
     );
     assert!(empty_out.contains("none published"));
+}
+
+#[test]
+fn status_dirty_bytes_clamping_pluralization_and_intent_write_bytes() {
+    let sock = Path::new("/run/ferraid/s");
+
+    // 1. 0 dirty regions -> plural "0 regions (0 B)".
+    let mut st0 = base_status();
+    st0.region_size = 1 << 30;
+    st0.parity_cover = 397 << 20;
+    st0.dirty_regions = 0;
+    let (out0, _) = format_status_styled(&wrap_info(st0), sock, RenderStyle::PLAIN);
+    assert!(
+        out0.contains("dirty: 0 regions (0 B)"),
+        "expected 'dirty: 0 regions (0 B)':\n{out0}"
+    );
+
+    // 2. 1 dirty region larger than parity_cover -> singular + clamped to parity_cover.
+    let mut st1 = base_status();
+    st1.region_size = 1 << 30;
+    st1.parity_cover = 397 << 20;
+    st1.dirty_regions = 1;
+    let (out1, _) = format_status_styled(&wrap_info(st1), sock, RenderStyle::PLAIN);
+    assert!(
+        out1.contains("dirty: 1 region (397.0 MiB)"),
+        "expected singular clamped dirty bytes:\n{out1}"
+    );
+
+    // 3. Multiple dirty regions clamped to parity_cover -> plural + clamped.
+    let mut st2 = base_status();
+    st2.region_size = 1 << 30;
+    st2.parity_cover = 397 << 20;
+    st2.dirty_regions = 2;
+    let (out2, _) = format_status_styled(&wrap_info(st2), sock, RenderStyle::PLAIN);
+    assert!(
+        out2.contains("dirty: 2 regions (397.0 MiB)"),
+        "expected plural clamped dirty bytes:\n{out2}"
+    );
+
+    // 4. parity_cover == 0 falls back to dirty_regions * region_size.
+    let mut st_fallback = base_status();
+    st_fallback.region_size = 64 << 20;
+    st_fallback.parity_cover = 0;
+    st_fallback.dirty_regions = 1;
+    let (out_fb, _) = format_status_styled(&wrap_info(st_fallback), sock, RenderStyle::PLAIN);
+    assert!(
+        out_fb.contains("dirty: 1 region (64.0 MiB)"),
+        "expected fallback dirty bytes when parity_cover == 0:\n{out_fb}"
+    );
+
+    // 5. `intent W` and `amp` must use `intent_write_bytes`, NOT `intent_bytes` (reads + writes).
+    let mut st_intent = base_status();
+    st_intent.stats = ArrayStats {
+        guest_writes: 20,
+        guest_write_bytes: 100 << 10,
+        dev_writes: 40,
+        dev_write_bytes: 200 << 10,
+        intent_reads: 64,
+        intent_writes: 10,
+        intent_read_bytes: 256 << 10,
+        intent_write_bytes: 40 << 10,
+        intent_bytes: 296 << 10,
+        ..Default::default()
+    };
+    let (out_int, _) = format_status_styled(&wrap_info(st_intent), sock, RenderStyle::PLAIN);
+    assert!(
+        out_int.contains("intent        10 W (40.0 KiB)"),
+        "intent W must display intent_write_bytes (40.0 KiB), not intent_bytes (296.0 KiB):\n{out_int}"
+    );
+    // amp = ((200 KiB + 40 KiB) * 100) / 100 KiB = 2.40x (would be 4.96x if using intent_bytes).
+    assert!(
+        out_int.contains("amp: 2.40x (incl. bg)"),
+        "expected amp 2.40x (incl. bg):\n{out_int}"
+    );
 }

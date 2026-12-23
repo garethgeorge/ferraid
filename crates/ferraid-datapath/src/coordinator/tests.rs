@@ -3039,3 +3039,419 @@ fn spawn_with_options_rejects_missing_ok_member_with_degraded_requires_flag() {
     assert_eq!(got.as_deref(), Some(&[0x9A; 8192][..]));
     stop_clean(boot2);
 }
+
+/// Drive one future to completion on an in-process coordinator's `exe` +
+/// `reactor` (whose doorbell is already armed by `assemble_core`).
+fn drive_inprocess<T: 'static>(
+    exe: &Rc<smol::LocalExecutor<'static>>,
+    reactor: &UringReactor,
+    channel: &Arc<DoorbellChannel<CoordMsg>>,
+    doorbell_buf: &mut Box<u64>,
+    fut: impl std::future::Future<Output = T> + 'static,
+) -> T {
+    let out: Rc<RefCell<Option<T>>> = Rc::new(RefCell::new(None));
+    let out_slot = Rc::clone(&out);
+    exe.spawn(async move {
+        *out_slot.borrow_mut() = Some(fut.await);
+    })
+    .detach();
+    loop {
+        while exe.try_tick() {}
+        if let Some(val) = out.borrow_mut().take() {
+            return val;
+        }
+        if reactor.submit_and_drain().unwrap() {
+            reactor
+                .arm_doorbell(
+                    channel.eventfd_raw(),
+                    &mut **doorbell_buf as *mut u64 as *mut u8,
+                )
+                .unwrap();
+        }
+    }
+}
+
+/// Drive all spawned coordinator futures and in-flight io_uring completions to
+/// quiescence for deterministic in-process `CoordState` tests.
+fn drive_coord_quiescent(
+    state: &Rc<CoordState>,
+    exe: &Rc<smol::LocalExecutor<'static>>,
+    reactor: &UringReactor,
+    channel: &Arc<DoorbellChannel<CoordMsg>>,
+    doorbell_buf: &mut Box<u64>,
+) {
+    loop {
+        while exe.try_tick() {}
+        if state.inflight.get() == 0 && !reactor.has_inflight() {
+            break;
+        }
+        if reactor.submit_and_drain().unwrap() {
+            reactor
+                .arm_doorbell(
+                    channel.eventfd_raw(),
+                    &mut **doorbell_buf as *mut u64 as *mut u8,
+                )
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+fn housekeeping_sets_now_ticks_unconditionally_and_skips_noop_idle_clear() {
+    let fx = create_gpt_fixture_sized("hk_ticks_noop", "hkpool", 20 << 20, 64 << 10);
+    let mut opts = StartOptions::for_pool("hkpool");
+    opts.host_config_dirs = vec![fx.pools_dir.clone()];
+
+    let mut doorbell_buf = Box::new(0u64);
+    let reactor = UringReactor::new(64).unwrap();
+    let exe = Rc::new(smol::LocalExecutor::new());
+    let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+    let state = build_inprocess_coord_state(
+        &[fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
+        &opts,
+        &reactor,
+        &exe,
+        &channel,
+        &mut doorbell_buf,
+    );
+
+    // Finish initial boot recovery so all regions start clean.
+    let core = Rc::clone(&state.core);
+    drive_inprocess(&exe, &reactor, &channel, &mut doorbell_buf, async move {
+        core.recover().await
+    })
+    .unwrap();
+    assert_eq!(state.core.dirty_region_union().count_ones(), 0);
+
+    // 1. Simulate a 25 s recovery: housekeeping ticks during recovery MUST still
+    //    advance `core.now_ticks` even though `idle_clear` is gated off.
+    assert!(state.jobs.recovery.try_begin());
+    state.on_housekeeping_tick(25_000);
+    drive_coord_quiescent(&state, &exe, &reactor, &channel, &mut doorbell_buf);
+    assert!(
+        state
+            .jobs
+            .history_snapshot()
+            .iter()
+            .all(|j| j.kind() != OpKind::IdleClear),
+        "idle_clear must not run while recovery is active"
+    );
+    state.jobs.recovery.abort();
+
+    // 2. Write immediately after recovery finishes, then tick 1 s later (26_000 ms).
+    //    Because `now_ticks` was updated to 25_000, the write is stamped 25_000
+    //    and 26_000 - 25_000 = 1_000 < DWELL_MS (10_000) — NO dwell bypass!
+    let core = Rc::clone(&state.core);
+    drive_inprocess(&exe, &reactor, &channel, &mut doorbell_buf, async move {
+        let mut buf = AlignedBuf::new(4096);
+        buf.as_mut_slice().fill(0x5A);
+        core.write(0, 0, &buf).await
+    })
+    .unwrap();
+    assert_eq!(state.core.dirty_region_union().count_ones(), 1);
+
+    state.on_housekeeping_tick(26_000);
+    drive_coord_quiescent(&state, &exe, &reactor, &channel, &mut doorbell_buf);
+    assert_eq!(
+        state.core.dirty_region_union().count_ones(),
+        1,
+        "region 0 must NOT bypass dwell after post-recovery write"
+    );
+    assert!(
+        state
+            .jobs
+            .history_snapshot()
+            .iter()
+            .all(|j| j.kind() != OpKind::IdleClear),
+        "0-cleared no-op idle_clear must NOT record a history entry"
+    );
+
+    // 3. Once dwell expires (36_000 - 25_000 >= 10_000), region 0 clears and
+    //    records `IdleClear { cleared_regions: 1 }` in history.
+    state.on_housekeeping_tick(36_000);
+    drive_coord_quiescent(&state, &exe, &reactor, &channel, &mut doorbell_buf);
+    assert_eq!(state.core.dirty_region_union().count_ones(), 0);
+    let hist = state.jobs.history_snapshot();
+    assert_eq!(hist.len(), 1);
+    assert_eq!(
+        hist[0].outcome,
+        JobOutcome::IdleClear { cleared_regions: 1 }
+    );
+    assert!(hist[0].ok());
+
+    // 4. Subsequent 1 s no-op ticks MUST NOT clobber the real IdleClear history
+    //    and MUST still release `idle_clear_running` so later writes clear normally.
+    state.on_housekeeping_tick(37_000);
+    drive_coord_quiescent(&state, &exe, &reactor, &channel, &mut doorbell_buf);
+    state.on_housekeeping_tick(38_000);
+    drive_coord_quiescent(&state, &exe, &reactor, &channel, &mut doorbell_buf);
+    let hist_after_noops = state.jobs.history_snapshot();
+    assert_eq!(
+        hist_after_noops, hist,
+        "no-op 1 s housekeeping ticks must preserve prior real IdleClear history"
+    );
+
+    // 5. Write region 1 at now_ticks=38_000 -> still dirty at 40_000 -> clears at 49_000.
+    let core = Rc::clone(&state.core);
+    let r1_off = fx.region_size;
+    drive_inprocess(&exe, &reactor, &channel, &mut doorbell_buf, async move {
+        let mut buf = AlignedBuf::new(4096);
+        buf.as_mut_slice().fill(0x5A);
+        core.write(0, r1_off, &buf).await
+    })
+    .unwrap();
+    assert_eq!(state.core.dirty_region_union().count_ones(), 1);
+    state.on_housekeeping_tick(40_000);
+    drive_coord_quiescent(&state, &exe, &reactor, &channel, &mut doorbell_buf);
+    assert_eq!(state.core.dirty_region_union().count_ones(), 1);
+    state.on_housekeeping_tick(49_000);
+    drive_coord_quiescent(&state, &exe, &reactor, &channel, &mut doorbell_buf);
+    assert_eq!(
+        state.core.dirty_region_union().count_ones(),
+        0,
+        "idle_clear slot must remain reusable after no-op ticks"
+    );
+}
+
+#[test]
+fn boot_recovery_sets_now_ticks_populates_parity_cover_and_reports_granule_progress() {
+    use ferraid_proto::status::LiveJobSnapshot;
+
+    // 4 MiB disks with ConfigPlacement::All => 1 MiB usable payload = 256 4 KiB
+    // granules inside a SINGLE 1 MiB dirty region.
+    let fx = create_gpt_fixture_sized("gran_recov", "granpool", 4 << 20, 1 << 20);
+    assert_eq!(fx.p1_len, 1 << 20);
+    let mut opts = StartOptions::for_pool("granpool");
+    opts.host_config_dirs = vec![fx.pools_dir.clone()];
+
+    // Part A: `run_recovery` steps via `recover_step_granules`, publishing live
+    // mid-region granule progress inside the single dirty region, and
+    // `ArrayStatus.parity_cover` matches `core.parity_cover()`.
+    {
+        let mut doorbell_buf = Box::new(0u64);
+        let reactor = UringReactor::new(64).unwrap();
+        let exe = Rc::new(smol::LocalExecutor::new());
+        let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+        let state = build_inprocess_coord_state(
+            &[fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
+            &opts,
+            &reactor,
+            &exe,
+            &channel,
+            &mut doorbell_buf,
+        );
+        assert_eq!(
+            state.peek.array_status().parity_cover,
+            state.core.parity_cover(),
+            "placeholder ArrayStatus must populate parity_cover from core"
+        );
+        state.publish_snapshot();
+        assert_eq!(state.peek.array_status().parity_cover, fx.p1_len);
+        assert_eq!(
+            state.peek.array_status().parity_cover,
+            state.core.parity_cover()
+        );
+
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let seen_cb = Rc::clone(&seen);
+        let st_run = Rc::clone(&state);
+        let report = drive_inprocess(&exe, &reactor, &channel, &mut doorbell_buf, async move {
+            jobs::run_recovery(
+                &st_run.core,
+                &st_run.jobs.recovery,
+                &st_run.shutdown_flag,
+                || {
+                    if let Some(op) = st_run.jobs.recovery.op_progress()
+                        && let LiveJobSnapshot::Recovery(r) = op.snapshot
+                    {
+                        seen_cb.borrow_mut().push(r);
+                    }
+                },
+            )
+            .await
+        })
+        .unwrap()
+        .expect("recovery must complete");
+
+        let snapshots = seen.borrow();
+        let expected_granules = (1u64 << 20) / 4096; // 256
+        assert!(
+            snapshots.len() >= 3,
+            "expected plan + multiple granule batches within 1 dirty region, got {}",
+            snapshots.len()
+        );
+        assert_eq!(snapshots[0].progress.total, 1);
+        assert_eq!(snapshots[0].total_granules, expected_granules);
+        assert_eq!(snapshots[0].granules_rewritten, 0);
+        assert!(!snapshots[0].progress.done);
+
+        // Mid-region batches advance granules while region cursor is still 0.
+        let mid: Vec<u64> = snapshots
+            .iter()
+            .filter(|r| !r.progress.done && r.progress.cursor == 0 && r.granules_rewritten > 0)
+            .map(|r| r.granules_rewritten)
+            .collect();
+        assert!(
+            mid.len() >= 2,
+            "expected live mid-region granule progress snapshots, got {mid:?}"
+        );
+        assert!(
+            mid.windows(2).all(|w| w[0] < w[1]),
+            "mid-region granules_rewritten must strictly increase: {mid:?}"
+        );
+
+        assert!(report.progress.done);
+        assert_eq!(report.progress.cursor, 1);
+        assert_eq!(report.progress.total, 1);
+        assert_eq!(report.granules_rewritten, expected_granules);
+        assert_eq!(report.total_granules, expected_granules);
+        assert!(!report.was_clean);
+    }
+
+    // Part B: Mid-region shutdown aborts cleanly without clearing the dirty region,
+    // and completing boot recovery via `start_boot_recovery` sets `now_ticks`
+    // so an immediate post-recovery write does not bypass dwell.
+    {
+        // Dirty region 0 with an unclean shutdown first.
+        let boot = spawn_with_options(
+            vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
+            opts.clone(),
+        )
+        .unwrap();
+        boot.waiter.wait().unwrap();
+        assert_eq!(write_vdev(&boot.handle, 0, 0, 0xCC, 4096), 4096);
+        stop_unclean(boot);
+
+        // Abort mid-region after 1 granule batch.
+        let mut doorbell_buf = Box::new(0u64);
+        let reactor = UringReactor::new(64).unwrap();
+        let exe = Rc::new(smol::LocalExecutor::new());
+        let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+        let state = build_inprocess_coord_state(
+            &[fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
+            &opts,
+            &reactor,
+            &exe,
+            &channel,
+            &mut doorbell_buf,
+        );
+        let st_abort = Rc::clone(&state);
+        let aborted = drive_inprocess(&exe, &reactor, &channel, &mut doorbell_buf, async move {
+            jobs::run_recovery(
+                &st_abort.core,
+                &st_abort.jobs.recovery,
+                &st_abort.shutdown_flag,
+                || {
+                    if let Some(op) = st_abort.jobs.recovery.op_progress()
+                        && let LiveJobSnapshot::Recovery(r) = op.snapshot
+                        && r.granules_rewritten > 0
+                    {
+                        st_abort.shutdown_flag.set(true);
+                    }
+                },
+            )
+            .await
+        })
+        .unwrap();
+        assert!(
+            aborted.is_none(),
+            "shutdown mid-region must return Ok(None) cleanly"
+        );
+        assert_eq!(
+            state.core.dirty_region_union().count_ones(),
+            1,
+            "mid-region abort must leave dirty region unsettled for next boot"
+        );
+        drop(state);
+        drop(exe);
+        drop(reactor);
+
+        // Now run real `start_boot_recovery` with `started_at` backdated by 25 s
+        // and ZERO housekeeping ticks: completion must call `set_now_ticks` so
+        // an immediate write is NOT cleared at 26_000 ms (dwell preserved!).
+        let mut doorbell_buf2 = Box::new(0u64);
+        let reactor2 = UringReactor::new(64).unwrap();
+        let exe2 = Rc::new(smol::LocalExecutor::new());
+        let channel2 = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+        let mut boot_asm = assemble_core(
+            &[fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
+            &opts,
+            &reactor2,
+            &exe2,
+            &channel2,
+            &mut doorbell_buf2,
+        )
+        .unwrap();
+        boot_asm.boot_ctx.started_at = Instant::now() - Duration::from_secs(25);
+        let granule_size = boot_asm.core.layout().granule_size();
+        let region_size = boot_asm.core.layout().region_size();
+        let n_parity = boot_asm.info.meta.members_of(MemberRole::Parity).count();
+        let peek = PeekHandle::new(CoreSnapshot::placeholder(
+            boot_asm.boot_ctx.boot_id,
+            boot_asm.boot_ctx.started_at,
+            &boot_asm.info.meta,
+            boot_asm.info.seqno,
+            boot_asm.core.stats(),
+            granule_size,
+            region_size,
+            boot_asm.core.parity_cover(),
+            MetadataStatus::default(),
+            false,
+        ));
+        let state2 = Rc::new(CoordState {
+            core: boot_asm.core,
+            exe: Rc::clone(&exe2),
+            reactor: reactor2.clone(),
+            doorbell: channel2.doorbell(),
+            inflight: Rc::new(Cell::new(0usize)),
+            config: boot_asm.config,
+            members: RefCell::new(boot_asm.members),
+            jobs: JobRegistry::new(granule_size, region_size),
+            transitions: TransitionTracker::new(ArrayState::Recovering, 0, n_parity, 0),
+            boot: boot_asm.boot_ctx,
+            peek,
+            dev_telemetry: boot_asm.dev_telemetry,
+            shutdown_flag: Rc::new(Cell::new(false)),
+            attached_vdevs: RefCell::new(Vec::new()),
+            user_recovery_unavailable: Cell::new(false),
+            ublk_json_path: RefCell::new(None),
+        });
+        let (ready_tx, ready_waiter) = boot_ready_channel().unwrap();
+        state2.start_boot_recovery(false, false, None, ready_tx);
+        drive_coord_quiescent(&state2, &exe2, &reactor2, &channel2, &mut doorbell_buf2);
+        let outcome = ready_waiter.wait().unwrap();
+        assert!(!outcome.was_clean);
+        assert_eq!(outcome.recovered_regions, 1);
+
+        // Immediately write region 0 with zero housekeeping ticks run: `now_ticks`
+        // was set to ~25_000 ms on recovery completion, so `clear_idle(26_000, 10_000)`
+        // MUST NOT clear region 0!
+        let core2 = Rc::clone(&state2.core);
+        drive_inprocess(
+            &exe2,
+            &reactor2,
+            &channel2,
+            &mut doorbell_buf2,
+            async move {
+                let mut buf = AlignedBuf::new(4096);
+                buf.as_mut_slice().fill(0xDD);
+                core2.write(0, 0, &buf).await
+            },
+        )
+        .unwrap();
+        let core2 = Rc::clone(&state2.core);
+        let cleared_early = drive_inprocess(
+            &exe2,
+            &reactor2,
+            &channel2,
+            &mut doorbell_buf2,
+            async move { core2.clear_idle(26_000, DWELL_MS).await },
+        )
+        .unwrap();
+        assert_eq!(
+            cleared_early, 0,
+            "boot recovery completion must update now_ticks so immediate writes respect dwell"
+        );
+        assert_eq!(state2.core.dirty_region_union().count_ones(), 1);
+    }
+}

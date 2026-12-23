@@ -615,9 +615,15 @@ impl CoordState {
         }
     }
 
-    /// Storage-only 1 s housekeeping pass: failure reconciliation, dwell-based
-    /// idle intent clearing, and atomic [`CoreSnapshot`] publication.
+    pub(super) fn now_ticks_ms(&self) -> u64 {
+        u64::try_from(self.boot.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Storage-only 1 s housekeeping pass: logical clock refresh, failure
+    /// reconciliation, dwell-based idle intent clearing, and atomic
+    /// [`CoreSnapshot`] publication.
     fn on_housekeeping_tick(self: &Rc<Self>, now_ms: u64) {
+        self.core.set_now_ticks(now_ms);
         self.sync_array_state();
         self.sync_intent_degraded();
         self.sync_mirror_degraded();
@@ -634,7 +640,12 @@ impl CoordState {
                         _ => 0,
                     };
                     let error = completed.error_message().map(str::to_string);
-                    state.jobs.finish_idle_clear(completed);
+                    let has_error = error.is_some();
+                    if cleared > 0 || has_error {
+                        state.jobs.finish_idle_clear(completed);
+                    } else {
+                        state.jobs.release_idle_clear();
+                    }
                     if let Some(msg) = error {
                         state
                             .peek
@@ -642,6 +653,8 @@ impl CoordState {
                     }
                     if cleared > 0 {
                         state.sync_mirror_degraded();
+                    }
+                    if cleared > 0 || has_error {
                         state.publish_snapshot();
                     }
                 });
@@ -692,7 +705,7 @@ fn run(
         boot.core.stats(),
         granule_size,
         region_size,
-        boot.boot_ctx.parity_cover,
+        boot.core.parity_cover(),
         placeholder_metadata,
         read_only,
     ));
@@ -743,7 +756,7 @@ fn run(
                 if state.shutdown_flag.get() {
                     break;
                 }
-                let now_ms = started_at.elapsed().as_millis() as u64;
+                let now_ms = state.now_ticks_ms();
                 state.on_housekeeping_tick(now_ms);
             }
         }

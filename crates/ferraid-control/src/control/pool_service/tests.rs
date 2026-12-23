@@ -1707,3 +1707,143 @@ fn cleanup_orphan_runtime_handles_corrupt_v2_and_stale_hash_ublk_json() {
     assert!(!meta_path.exists());
     assert!(!by_ferraid.join("orphantest").exists());
 }
+
+#[test]
+fn recovery_banner_sd_status_and_dedup_granule_progress_tracker() {
+    use super::lifecycle::{
+        RecoveryProgressTracker, format_recovery_sd_status, format_recovery_start,
+    };
+    use ferraid_core::array::RecoveryReport;
+    use ferraid_core::array::status::{OpKind, OpUnit, Progress};
+    use ferraid_proto::status::{LiveJobSnapshot, OpProgress, WindowedRate};
+
+    let make_report =
+        |cursor: u64, total: u64, rewritten: u64, total_granules: u64| RecoveryReport {
+            progress: Progress {
+                kind: OpKind::Recovery,
+                unit: OpUnit::Regions,
+                cursor,
+                total,
+                done: false,
+            },
+            granules_rewritten: rewritten,
+            unrecoverable_granules: 0,
+            total_granules,
+            was_clean: false,
+        };
+
+    // 1. Startup banner fixes misleading "0/1 regions to sync" wording.
+    let single = make_report(0, 1, 0, 6352);
+    let (banner_single, sd_single) = format_recovery_start(&single, &WindowedRate::default());
+    assert!(
+        banner_single.contains("1 dirty region (6352 granules) to sync"),
+        "unexpected single-region banner: {banner_single}"
+    );
+    assert!(
+        !banner_single.contains("0/1 regions"),
+        "banner must not print misleading 0/1 regions: {banner_single}"
+    );
+    assert_eq!(
+        sd_single,
+        "recovering parity (0/6352 granules, 0%, 0/1 regions)"
+    );
+
+    let multi = make_report(0, 3, 0, 19056);
+    let (banner_multi, _) = format_recovery_start(&multi, &WindowedRate::default());
+    assert!(
+        banner_multi.contains("3 dirty regions (19056 granules) to sync"),
+        "unexpected multi-region banner: {banner_multi}"
+    );
+
+    let sizing = make_report(0, 0, 0, 0);
+    let (banner_sizing, sd_sizing) = format_recovery_start(&sizing, &WindowedRate::default());
+    assert!(banner_sizing.contains("sizing the dirty-region work list"));
+    assert_eq!(sd_sizing, "recovering parity (sizing dirty regions)");
+
+    // 2. Systemd status includes live granule progress, %, throughput, and ETA.
+    let mid = make_report(0, 1, 3176, 6352);
+    let rate = WindowedRate {
+        bytes_per_sec: 120 << 20,
+        eta_ms: Some(1_600),
+    };
+    let sd_mid = format_recovery_sd_status(&mid, &rate);
+    assert_eq!(
+        sd_mid,
+        "recovering parity (3176/6352 granules, 50%, 0/1 regions, 120.0 MiB/s, ETA 2s)"
+    );
+
+    // 3. RecoveryProgressTracker emits granule-level ticks, skips 0/0 sizing,
+    //    and suppresses identical repeated ticks.
+    let mut tracker = RecoveryProgressTracker::default();
+    let wrap = |r: RecoveryReport| OpProgress {
+        snapshot: LiveJobSnapshot::Recovery(r),
+        elapsed_ms: 1_000,
+        rate: WindowedRate::default(),
+        paused: false,
+        cancellable: false,
+    };
+
+    assert_eq!(tracker.next_tick(&wrap(sizing), 65536, 1 << 30), None);
+
+    let tick1 = tracker
+        .next_tick(&wrap(make_report(0, 1, 128, 6352)), 65536, 1 << 30)
+        .expect("first non-empty granule tick must emit");
+    assert_eq!(
+        tick1,
+        RecoveryProgressTick::Progress {
+            region_size: 65536,
+            progress: Progress {
+                kind: OpKind::Recovery,
+                unit: OpUnit::Granules,
+                cursor: 128,
+                total: 6352,
+                done: false,
+            },
+        }
+    );
+
+    // Identical progress must NOT emit a duplicate tick.
+    assert_eq!(
+        tracker.next_tick(&wrap(make_report(0, 1, 128, 6352)), 65536, 1 << 30),
+        None
+    );
+
+    // Advancing granules emits the updated tick.
+    let tick2 = tracker
+        .next_tick(&wrap(make_report(0, 1, 256, 6352)), 65536, 1 << 30)
+        .expect("advanced granule tick must emit");
+    assert_eq!(
+        tick2,
+        RecoveryProgressTick::Progress {
+            region_size: 65536,
+            progress: Progress {
+                kind: OpKind::Recovery,
+                unit: OpUnit::Granules,
+                cursor: 256,
+                total: 6352,
+                done: false,
+            },
+        }
+    );
+
+    // Legacy fallback when total_granules == 0 still emits region progress, deduplicated.
+    let mut legacy_tracker = RecoveryProgressTracker::default();
+    let legacy_op = wrap(make_report(1, 4, 0, 0));
+    let legacy_tick = legacy_tracker
+        .next_tick(&legacy_op, 65536, 1 << 30)
+        .expect("legacy region tick must emit");
+    assert_eq!(
+        legacy_tick,
+        RecoveryProgressTick::Progress {
+            region_size: 1 << 30,
+            progress: Progress {
+                kind: OpKind::Recovery,
+                unit: OpUnit::Regions,
+                cursor: 1,
+                total: 4,
+                done: false,
+            },
+        }
+    );
+    assert_eq!(legacy_tracker.next_tick(&legacy_op, 65536, 1 << 30), None);
+}
