@@ -361,10 +361,11 @@ fn crash_sweep_xor_sampled() {
     let master = _seed.get();
     let lens = xor_geometry();
     let total = measure_run(master, &lens, 1, 12);
-    // Floor re-baselined after blocksum removal: writes no longer do hash
-    // puts, so the same workload takes fewer executor steps (~192 today).
+    // Floor re-baselined after blocksum removal (~192) and Phase 6 concurrent
+    // per-disk I/O (~147: old-data + old-parity reads and data + parity flushes
+    // overlap instead of serializing step-by-step).
     assert!(
-        total > 150,
+        total > 100,
         "workload too small to be a meaningful sweep: {total}"
     );
     let mut k = 0;

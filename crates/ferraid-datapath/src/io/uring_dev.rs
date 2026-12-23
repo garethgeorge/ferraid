@@ -64,6 +64,7 @@ struct ReactorInner {
     ring: IoUring,
     ops: Vec<Option<OpSlot>>,
     free: Vec<usize>,
+    ready_wakers: Vec<Waker>,
     doorbell_fired: bool,
     doorbell_armed: bool,
 }
@@ -102,6 +103,7 @@ impl ReactorInner {
             free,
             doorbell_fired,
             doorbell_armed,
+            ..
         } = self;
         for cqe in ring.completion() {
             let user_data = cqe.user_data();
@@ -137,6 +139,7 @@ impl UringReactor {
                 ring,
                 ops: Vec::new(),
                 free: Vec::new(),
+                ready_wakers: Vec::new(),
                 doorbell_fired: false,
                 doorbell_armed: false,
             })),
@@ -157,55 +160,75 @@ impl UringReactor {
     }
 
     /// Submit pending SQEs and block until at least one CQE arrives, then
-    /// drain all CQEs (waking op futures). Returns true if the doorbell
-    /// fired (and consumes that flag).
+    /// drain all CQEs (waking op futures strictly AFTER dropping the `RefCell`
+    /// borrow so inline/re-entrant wakers can never trigger `BorrowMutError`).
+    /// Returns true if the doorbell fired (and consumes that flag).
     pub(crate) fn submit_and_drain(&self) -> Result<bool> {
-        let mut inner = self.inner.borrow_mut();
-        let ReactorInner {
-            ring,
-            ops,
-            free,
-            doorbell_fired,
-            doorbell_armed,
-        } = &mut *inner;
-        if *doorbell_fired {
-            submit_retry_eintr(ring).context("submit")?;
-        } else {
-            submit_and_wait_retry_eintr(ring, 1).context("submit_and_wait")?;
-        }
-        for cqe in ring.completion() {
-            let user_data = cqe.user_data();
-            let res = cqe.result();
-            if user_data == CANCEL_USER_DATA {
-                continue;
+        let (result, mut wakers) = {
+            let mut inner = self.inner.borrow_mut();
+            let ReactorInner {
+                ring,
+                ops,
+                free,
+                ready_wakers,
+                doorbell_fired,
+                doorbell_armed,
+            } = &mut *inner;
+            ready_wakers.clear();
+            if *doorbell_fired {
+                submit_retry_eintr(ring).context("submit")?;
+            } else {
+                submit_and_wait_retry_eintr(ring, 1).context("submit_and_wait")?;
             }
-            if user_data == DOORBELL_USER_DATA {
-                *doorbell_armed = false;
-                if res == 8 || res == -libc::EINTR {
-                    *doorbell_fired = true;
+            let mut doorbell_err = None;
+            for cqe in ring.completion() {
+                let user_data = cqe.user_data();
+                let res = cqe.result();
+                if user_data == CANCEL_USER_DATA {
                     continue;
                 }
-                if res == -libc::ECANCELED {
-                    continue;
-                }
-                anyhow::bail!("doorbell read failed: {res}");
-            }
-            let slot = user_data as usize;
-            match ops[slot].take() {
-                Some(OpSlot::Submitted(waker)) => {
-                    ops[slot] = Some(OpSlot::Done(res));
-                    if let Some(w) = waker {
-                        w.wake();
+                if user_data == DOORBELL_USER_DATA {
+                    *doorbell_armed = false;
+                    if res == 8 || res == -libc::EINTR {
+                        *doorbell_fired = true;
+                        continue;
                     }
+                    if res == -libc::ECANCELED {
+                        continue;
+                    }
+                    doorbell_err = Some(anyhow::anyhow!("doorbell read failed: {res}"));
+                    break;
                 }
-                Some(OpSlot::Orphaned) => {
-                    ops[slot] = None;
-                    free.push(slot);
+                let slot = user_data as usize;
+                match ops[slot].take() {
+                    Some(OpSlot::Submitted(waker)) => {
+                        ops[slot] = Some(OpSlot::Done(res));
+                        if let Some(w) = waker {
+                            ready_wakers.push(w);
+                        }
+                    }
+                    Some(OpSlot::Orphaned) => {
+                        ops[slot] = None;
+                        free.push(slot);
+                    }
+                    other => panic!("cqe for unexpected slot state: {}", other.is_some()),
                 }
-                other => panic!("cqe for unexpected slot state: {}", other.is_some()),
             }
+            let res = match doorbell_err {
+                Some(e) => Err(e),
+                None => Ok(std::mem::take(doorbell_fired)),
+            };
+            (res, std::mem::take(ready_wakers))
+        };
+        for w in wakers.drain(..) {
+            w.wake();
         }
-        Ok(std::mem::take(doorbell_fired))
+        if let Ok(mut inner) = self.inner.try_borrow_mut()
+            && inner.ready_wakers.capacity() < wakers.capacity()
+        {
+            inner.ready_wakers = wakers;
+        }
+        result
     }
 
     /// True if any op is in flight or completed-but-unclaimed.
@@ -893,5 +916,74 @@ mod tests {
         assert!(!reactor.submit_and_drain().unwrap());
         assert!(reactor.inner.borrow().ops[slot].is_none());
         assert_eq!(reactor.inner.borrow().free, vec![slot]);
+    }
+
+    #[test]
+    fn submit_and_drain_wakes_outside_refcell_borrow_allowing_reentrant_poll_and_submit() {
+        use std::cell::Cell;
+        use std::sync::Arc;
+        use std::task::Wake;
+
+        let reactor = UringReactor::new(16).unwrap();
+        let fut = Rc::new(RefCell::new(Some(Box::pin(
+            reactor.submit_op(|ud| opcode::Nop::new().build().user_data(ud)),
+        ))));
+        let polled_res = Rc::new(Cell::new(None::<i32>));
+        let follow_up: Rc<RefCell<Option<OpFuture>>> = Rc::new(RefCell::new(None));
+
+        // Thread-local callback so a Send+Sync Waker can synchronously poll
+        // `fut` and submit a brand-new SQE on the same `UringReactor` inline
+        // inside `wake()` during `submit_and_drain()`.
+        thread_local! {
+            static REENTRANT_CB: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+        }
+        struct InlineWaker;
+        impl Wake for InlineWaker {
+            fn wake(self: Arc<Self>) {
+                let cb = REENTRANT_CB.with(|c| c.borrow_mut().take());
+                if let Some(f) = cb {
+                    f();
+                }
+            }
+        }
+
+        let r_cb = reactor.clone();
+        let fut_cb = Rc::clone(&fut);
+        let res_cb = Rc::clone(&polled_res);
+        let follow_cb = Rc::clone(&follow_up);
+        REENTRANT_CB.with(|c| {
+            *c.borrow_mut() = Some(Box::new(move || {
+                // Re-entrantly poll the completed OpFuture (borrows `inner` mutably)
+                // AND submit another op on the same reactor inside `wake()`.
+                let mut f = fut_cb.borrow_mut().take().unwrap();
+                let mut cx = Context::from_waker(Waker::noop());
+                match f.as_mut().poll(&mut cx) {
+                    Poll::Ready(res) => res_cb.set(Some(res)),
+                    Poll::Pending => panic!("expected OpFuture to be Ready inside wake()"),
+                }
+                *follow_cb.borrow_mut() =
+                    Some(r_cb.submit_op(|ud| opcode::Nop::new().build().user_data(ud)));
+            }));
+        });
+
+        let waker = Waker::from(Arc::new(InlineWaker));
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(
+            fut.borrow_mut().as_mut().unwrap().as_mut().poll(&mut cx),
+            Poll::Pending
+        ));
+
+        // Must NOT panic with BorrowMutError when InlineWaker runs synchronously.
+        assert!(!reactor.submit_and_drain().unwrap());
+        assert_eq!(polled_res.get(), Some(0));
+
+        // Complete the follow-up op submitted inline during wake().
+        let mut f2 = Box::pin(follow_up.borrow_mut().take().expect("follow-up op"));
+        assert!(!reactor.submit_and_drain().unwrap());
+        assert_eq!(
+            f2.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(0)
+        );
+        assert!(!reactor.has_inflight());
     }
 }

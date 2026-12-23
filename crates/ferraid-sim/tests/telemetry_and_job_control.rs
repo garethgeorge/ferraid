@@ -246,13 +246,14 @@ fn exact_counters_and_write_amp_rmw_degraded_rebuild_scrub_verify() {
         );
         // Failed disk itself received ZERO physical reads!
         assert_eq!(d0_after.dev_reads - d0_before.dev_reads, 0);
-        // Every surviving disk (n_data - 1 healthy data + n_parity healthy parity) was read
-        // once per granule (2 granules).
-        let survivors = (n_data - 1) as u64 + p;
-        assert_eq!(s5.dev_reads - s4.dev_reads, 2 * survivors);
+        // Minimal-parity decode reads (n_data - 1) healthy data disks + only 1
+        // healthy parity disk (`P`) = `n_data` disks per granule (2 granules);
+        // extra healthy parities (`Q`/`R`) are neither read nor reconstructed.
+        let minimal_survivors = n_data as u64;
+        assert_eq!(s5.dev_reads - s4.dev_reads, 2 * minimal_survivors);
         assert_eq!(
             s5.dev_read_bytes - s4.dev_read_bytes,
-            2 * survivors * GRANULE
+            2 * minimal_survivors * GRANULE
         );
 
         // --- F. Rebuild Data(0) ---
@@ -330,7 +331,7 @@ fn exact_counters_and_write_amp_rmw_degraded_rebuild_scrub_verify() {
         );
         assert_eq!(
             s_post_rb.dev_reads - s_pre_rb.dev_reads,
-            total_granules * survivors
+            total_granules * minimal_survivors
         );
 
         // Settle before verify/scrub so parity is completely clean.

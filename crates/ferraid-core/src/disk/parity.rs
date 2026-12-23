@@ -266,21 +266,21 @@ impl<D: BlockDev, const REQUIRE_HEALTHY: bool> ParityLease<'_, D, REQUIRE_HEALTH
         }
     }
 
-    pub(crate) async fn read(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
+    pub(crate) async fn read(self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
         let Some(dev) = self.dev_if_valid() else {
             return Err(DevError::Dead);
         };
         self.disk.read_pinned_dev(dev, off, buf).await
     }
 
-    pub(crate) async fn write(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
+    pub(crate) async fn write(self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
         let Some(dev) = self.dev_if_valid() else {
             return Err(DevError::Dead);
         };
         self.disk.write_pinned_dev(dev, off, buf).await
     }
 
-    pub(crate) async fn flush(&self) -> DevResult<()> {
+    pub(crate) async fn flush(self) -> DevResult<()> {
         let Some(dev) = self.dev_if_valid() else {
             return Err(DevError::Dead);
         };

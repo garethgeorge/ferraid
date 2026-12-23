@@ -6,11 +6,31 @@
 use serde::{Deserialize, Serialize};
 
 use crate::bitset::Bitset;
-use crate::blockdev::{AlignedBuf, BlockDev, DevError};
+use crate::blockdev::{AlignedBuf, BlockDev, DevError, DevResult};
+use crate::disk::data::{DataDiskManager, HealthyData};
 use crate::disk_ref::DiskRef;
+use crate::sync::join::join_opt_array;
 
 use super::status::{OpKind, OpUnit, Progress};
-use super::{ArrayCore, ArrayError, DiskHealth};
+use super::{ArrayCore, ArrayError, DATA_IO_BATCH, DiskHealth};
+
+enum RecoverRead<'a, D: BlockDev> {
+    Healthy(HealthyData<'a, D>),
+    FailedForRecovery(&'a DataDiskManager<D>),
+}
+
+async fn read_recover_slot<D: BlockDev>(
+    mode: RecoverRead<'_, D>,
+    gstart: u64,
+    buf: &mut AlignedBuf,
+) -> DevResult<()> {
+    match mode {
+        RecoverRead::Healthy(lease) => lease.read_zero_extended(gstart, buf).await,
+        RecoverRead::FailedForRecovery(disk) => {
+            disk.read_zero_extended_for_recovery(gstart, buf).await
+        }
+    }
+}
 
 /// Reusable `N + P` granule buffers retained inside [`RecoverState`] across
 /// `recover_step` calls and released once recovery finishes.
@@ -324,10 +344,9 @@ impl<D: BlockDev> ArrayCore<D> {
                         // Wedging array start on one flaky parity disk would be
                         // unacceptable when the guest write path deliberately
                         // survives parity loss the same way.
-                        self.for_each_writable_parity(async |j, p| {
-                            p.write(gstart, &bufs.parity_out[j]).await
-                        })
-                        .await?;
+                        let parity_out = &bufs.parity_out;
+                        self.join_writable_parity(|j, p| p.write(gstart, &parity_out[j]))
+                            .await?;
                         report.granules_rewritten += 1;
                     } else {
                         report.unrecoverable_granules += 1;
@@ -436,44 +455,68 @@ impl<D: BlockDev> ArrayCore<D> {
         debug_assert_eq!(need_reconstruct.len(), self.data.len());
         need_reconstruct.fill(false);
         let mut any_reconstruct = false;
-        for (i, d) in self.data.iter().enumerate() {
-            if gstart >= d.len() {
-                // Ragged-array zero-extension: past this data disk's end its
-                // shard is identically zero regardless of health. Never treat
-                // it as missing or reconstruct it against torn/stale parity.
-                shards[i].zero();
-                continue;
-            }
-            match d.health() {
-                DiskHealth::Absent | DiskHealth::Rebuilding => {
-                    // Absent disks have no device; Rebuilding data disks hold
-                    // an unfilled (or partially filled) spare that must NEVER
-                    // be read as ground truth. Reconstruct from healthy
-                    // survivors + parity.
-                    need_reconstruct[i] = true;
-                    any_reconstruct = true;
+        for ((data_chunk, shard_chunk), recon_chunk) in self
+            .data
+            .chunks(DATA_IO_BATCH)
+            .zip(shards.chunks_mut(DATA_IO_BATCH))
+            .zip(need_reconstruct.chunks_mut(DATA_IO_BATCH))
+        {
+            let mut is_failed_slot = [false; DATA_IO_BATCH];
+            let mut futs = [const { None }; DATA_IO_BATCH];
+            for (k, ((d, shard), needs)) in data_chunk
+                .iter()
+                .zip(shard_chunk.iter_mut())
+                .zip(recon_chunk.iter_mut())
+                .enumerate()
+            {
+                if gstart >= d.len() {
+                    // Ragged-array zero-extension: past this data disk's end its
+                    // shard is identically zero regardless of health. Never treat
+                    // it as missing or reconstruct it against torn/stale parity.
+                    shard.zero();
+                    continue;
                 }
-                DiskHealth::Failed => {
-                    // Present but Failed (e.g. degraded start with a flaky
-                    // drive): read its frozen bytes when readable, fall back to
-                    // reconstruction on a fatal read error instead of wedging
-                    // boot.
-                    match d
-                        .read_zero_extended_for_recovery(gstart, &mut shards[i])
-                        .await
-                    {
-                        Ok(()) => {}
-                        Err(e) if e.is_fatal() => {
-                            need_reconstruct[i] = true;
-                            any_reconstruct = true;
-                        }
-                        Err(e) => return Err(e.into()),
+                match d.health() {
+                    DiskHealth::Absent | DiskHealth::Rebuilding => {
+                        // Absent disks have no device; Rebuilding data disks hold
+                        // an unfilled (or partially filled) spare that must NEVER
+                        // be read as ground truth. Reconstruct from healthy
+                        // survivors + parity.
+                        *needs = true;
+                        any_reconstruct = true;
+                    }
+                    DiskHealth::Failed => {
+                        // Present but Failed (e.g. degraded start with a flaky
+                        // drive): read its frozen bytes when readable, fall back to
+                        // reconstruction on a fatal read error instead of wedging
+                        // boot.
+                        is_failed_slot[k] = true;
+                        futs[k] = Some(read_recover_slot(
+                            RecoverRead::FailedForRecovery(d),
+                            gstart,
+                            shard,
+                        ));
+                    }
+                    DiskHealth::Healthy => {
+                        // Unexpected fatal read error on a Healthy disk still aborts.
+                        let lease = d.as_healthy().ok_or(ArrayError::Dev(DevError::Dead))?;
+                        futs[k] = Some(read_recover_slot(
+                            RecoverRead::Healthy(lease),
+                            gstart,
+                            shard,
+                        ));
                     }
                 }
-                DiskHealth::Healthy => {
-                    // Unexpected fatal read error on a Healthy disk still aborts.
-                    let lease = d.as_healthy().ok_or(ArrayError::Dev(DevError::Dead))?;
-                    lease.read_zero_extended(gstart, &mut shards[i]).await?;
+            }
+            let results = join_opt_array(futs).await;
+            for (k, res) in results.into_iter().enumerate() {
+                match res {
+                    None | Some(Ok(())) => {}
+                    Some(Err(e)) if is_failed_slot[k] && e.is_fatal() => {
+                        recon_chunk[k] = true;
+                        any_reconstruct = true;
+                    }
+                    Some(Err(e)) => return Err(e.into()),
                 }
             }
         }

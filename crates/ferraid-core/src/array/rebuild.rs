@@ -11,7 +11,7 @@ use crate::intent::IntentLog;
 
 use super::status::{OpKind, OpUnit, Progress};
 use super::sweep::{SweepStepGuard, SweepToken};
-use super::{ArrayCore, ArrayError, DiskHealth};
+use super::{ArrayCore, ArrayError, DiskHealth, ReconstructNeed};
 
 /// Progress + counters of a rebuild, returned by every [`ArrayCore::rebuild_step`]
 /// and snapshottable in flight via [`ArrayCore::rebuild_report`].
@@ -33,14 +33,14 @@ pub struct RebuildReport {
 /// live guest RMW writes in `ArrayCore::scratch`.
 pub(super) struct RebuildBufs {
     members: Vec<AlignedBuf>,
-    is_present: Vec<bool>,
+    reconstructed: Vec<bool>,
 }
 
 impl RebuildBufs {
     fn new(total_members: usize, gsize: usize) -> Self {
         Self {
             members: (0..total_members).map(|_| AlignedBuf::new(gsize)).collect(),
-            is_present: vec![false; total_members],
+            reconstructed: vec![false; total_members],
         }
     }
 
@@ -247,14 +247,19 @@ impl<D: BlockDev> ArrayCore<D> {
             return Err(ArrayError::Dev(DevError::Dead));
         }
         let rec_res = self
-            .reconstruct_missing_into(granule, &mut bufs.members, &mut bufs.is_present)
+            .reconstruct_missing_into(
+                granule,
+                ReconstructNeed::Single(target_ref),
+                &mut bufs.members,
+                &mut bufs.reconstructed,
+            )
             .await;
         tok.ensure_current()?;
         rec_res?;
         if target.health() != DiskHealth::Rebuilding {
             return Err(ArrayError::Dev(DevError::Dead));
         }
-        if bufs.is_present[target_idx] {
+        if !bufs.reconstructed[target_idx] {
             return Err(ArrayError::Geometry("rebuild target not missing"));
         }
 

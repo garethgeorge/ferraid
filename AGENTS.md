@@ -93,7 +93,7 @@ crate.
 - `ferraid-parity` — `GF(2^8)` P/Q/R positional parity codec (`ParityCode`),
   SIMD kernels, and erasure reconstruction (`c_reference_compat` validated).
 - `ferraid-core` — pure core library: `BlockDev`/`AlignedBuf`, layout,
-  `src/sync/{waiters,async_mutex,range_lock}.rs`, sealed formats (`ConfigPage`,
+  `src/sync/{waiters,async_mutex,range_lock,join}.rs`, sealed formats (`ConfigPage`,
   `IntentLog`, `RebuildState`), `ConfigMirror`, typed GUID newtypes (`PoolGuid`,
   `PartUuid`, `PayloadPartUuid`, `MetaPartUuid`, `IntentPartUuid`) and
   `ShortHex`/`ShortGuidEllipsis`, `DataSlotState`/`ParitySlotState`,

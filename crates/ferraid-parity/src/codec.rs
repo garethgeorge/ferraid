@@ -330,7 +330,36 @@ impl ParityCode {
         present: &[Shard<'_>],
         missing_out: &mut [ShardMut<'_>],
     ) -> Result<(), ParityError> {
-        self.validate_partition(present, missing_out)?;
+        self.reconstruct_impl(present, missing_out, true)
+    }
+
+    /// Minimal-parity erasure recovery: recover only the shards named in
+    /// `missing_out` using `present`, allowing unneeded configured parity
+    /// shards to be omitted from both slices (neither read nor re-encoded).
+    ///
+    /// Every configured data shard must appear exactly once across `present`
+    /// and `missing_out` with no unknowns or duplicates. Configured parity
+    /// shards may appear in `present` (used for syndrome solving), in
+    /// `missing_out` (re-encoded from all data shards), or in neither. At least
+    /// as many parity shards must be supplied in `present` as data shards
+    /// requested in `missing_out`. Zero heap allocations in steady state
+    /// (reuses `self.scratch`).
+    pub fn reconstruct_subset(
+        &mut self,
+        present: &[Shard<'_>],
+        missing_out: &mut [ShardMut<'_>],
+    ) -> Result<(), ParityError> {
+        self.reconstruct_impl(present, missing_out, false)
+    }
+
+    fn reconstruct_impl(
+        &mut self,
+        present: &[Shard<'_>],
+        missing_out: &mut [ShardMut<'_>],
+        require_full_parity: bool,
+    ) -> Result<(), ParityError> {
+        let (present_parity_count, missing_data_count) =
+            self.validate_reconstruct_shards(present, missing_out, require_full_parity)?;
         let first_len = present
             .first()
             .map(|s| s.bytes.len())
@@ -343,10 +372,17 @@ impl ParityCode {
                 .map(|s| s.bytes.len())
                 .chain(missing_out.iter().map(|m| m.bytes.len())),
         )?;
-        if missing_out.len() > self.num_parity {
+        if require_full_parity {
+            if missing_out.len() > self.num_parity {
+                return Err(ParityError::TooManyErasures {
+                    num_parity: self.num_parity,
+                    missing: missing_out.len(),
+                });
+            }
+        } else if missing_data_count > present_parity_count {
             return Err(ParityError::TooManyErasures {
                 num_parity: self.num_parity,
-                missing: missing_out.len(),
+                missing: missing_data_count + (self.num_parity - present_parity_count),
             });
         }
         if missing_out.is_empty() {
@@ -458,13 +494,16 @@ impl ParityCode {
         Ok(())
     }
 
-    fn validate_partition(
+    fn validate_reconstruct_shards(
         &self,
         present: &[Shard<'_>],
         missing_out: &[ShardMut<'_>],
-    ) -> Result<(), ParityError> {
+        require_full_parity: bool,
+    ) -> Result<(usize, usize), ParityError> {
         let mut seen_data = [0u64; 4];
         let mut seen_parity = 0u8;
+        let mut present_parity_count = 0usize;
+        let mut missing_data_count = 0usize;
 
         let mut mark = |id: ShardId| -> Result<(), ParityError> {
             if !self.contains(id) {
@@ -482,13 +521,20 @@ impl ParityCode {
 
         for s in present {
             mark(s.id)?;
+            if matches!(s.id, ShardId::Parity(_)) {
+                present_parity_count += 1;
+            }
         }
         for m in missing_out {
             mark(m.id)?;
+            if matches!(m.id, ShardId::Data(_)) {
+                missing_data_count += 1;
+            }
         }
 
-        if seen_data == self.data_mask && seen_parity == self.parity_mask {
-            Ok(())
+        if seen_data == self.data_mask && (!require_full_parity || seen_parity == self.parity_mask)
+        {
+            Ok((present_parity_count, missing_data_count))
         } else {
             Err(ParityError::IncompleteShardSet)
         }
@@ -873,5 +919,149 @@ mod tests {
         );
         assert!(pc.scratch[0].capacity() >= 4096);
         assert!(pc.scratch[0].capacity() <= MAX_RETAINED_SCRATCH_BYTES);
+    }
+
+    #[test]
+    fn reconstruct_subset_minimal_parity_and_error_cases() {
+        let len = 512;
+        let d_slots = [ds(0), ds(2), ds(5), ds(9)];
+        let p_kinds = [ParityKind::P, ParityKind::Q, ParityKind::R];
+        let mut pc = ParityCode::with_slots(&d_slots, &p_kinds).unwrap();
+
+        let data: Vec<Vec<u8>> = (0..4)
+            .map(|i| {
+                (0..len)
+                    .map(|b| ((b * 37 + i * 71 + 13) & 0xFF) as u8)
+                    .collect()
+            })
+            .collect();
+        let mut par = vec![vec![0u8; len]; 3];
+        {
+            let ds_in: Vec<_> = d_slots
+                .iter()
+                .zip(&data)
+                .map(|(&s, b)| DataShard::new(s, b))
+                .collect();
+            let mut ps_out: Vec<_> = p_kinds
+                .iter()
+                .zip(&mut par)
+                .map(|(&k, b)| ParityShardMut::new(k, b))
+                .collect();
+            pc.encode(&ds_in, &mut ps_out).unwrap();
+        }
+
+        // 1. Rebuilding a single parity (Q) with all data healthy: 0 parity reads!
+        let mut out_q = vec![0xEEu8; len];
+        pc.reconstruct_subset(
+            &[
+                Shard::data(ds(0), &data[0]),
+                Shard::data(ds(2), &data[1]),
+                Shard::data(ds(5), &data[2]),
+                Shard::data(ds(9), &data[3]),
+            ],
+            &mut [ShardMut::parity(ParityKind::Q, &mut out_q)],
+        )
+        .unwrap();
+        assert_eq!(out_q, par[1]);
+
+        // 2. Single missing data recovered using ONLY P, ONLY Q, or ONLY R (others omitted).
+        for (p_idx, &kind) in p_kinds.iter().enumerate() {
+            let mut out_d = vec![0xAAu8; len];
+            pc.reconstruct_subset(
+                &[
+                    Shard::data(ds(0), &data[0]),
+                    Shard::data(ds(5), &data[2]),
+                    Shard::data(ds(9), &data[3]),
+                    Shard::parity(kind, &par[p_idx]),
+                ],
+                &mut [ShardMut::data(ds(2), &mut out_d)],
+            )
+            .unwrap();
+            assert_eq!(out_d, data[1], "failed single-data decode via {kind}");
+        }
+
+        // 3. Two missing data recovered using ONLY Q+R (P omitted).
+        let mut out_d0 = vec![0u8; len];
+        let mut out_d3 = vec![0u8; len];
+        pc.reconstruct_subset(
+            &[
+                Shard::data(ds(2), &data[1]),
+                Shard::data(ds(5), &data[2]),
+                Shard::parity(ParityKind::Q, &par[1]),
+                Shard::parity(ParityKind::R, &par[2]),
+            ],
+            &mut [
+                ShardMut::data(ds(0), &mut out_d0),
+                ShardMut::data(ds(9), &mut out_d3),
+            ],
+        )
+        .unwrap();
+        assert_eq!(out_d0, data[0]);
+        assert_eq!(out_d3, data[3]);
+
+        // 4. Rebuilding parity Q while Data(0) is also missing using ONLY P (R omitted).
+        let mut out_d0 = vec![0u8; len];
+        let mut out_q = vec![0u8; len];
+        pc.reconstruct_subset(
+            &[
+                Shard::data(ds(2), &data[1]),
+                Shard::data(ds(5), &data[2]),
+                Shard::data(ds(9), &data[3]),
+                Shard::parity(ParityKind::P, &par[0]),
+            ],
+            &mut [
+                ShardMut::data(ds(0), &mut out_d0),
+                ShardMut::parity(ParityKind::Q, &mut out_q),
+            ],
+        )
+        .unwrap();
+        assert_eq!(out_d0, data[0]);
+        assert_eq!(out_q, par[1]);
+
+        // 5. Missing a configured data shard from both slices -> IncompleteShardSet.
+        assert_eq!(
+            pc.reconstruct_subset(
+                &[
+                    Shard::data(ds(0), &data[0]),
+                    Shard::data(ds(2), &data[1]),
+                    Shard::parity(ParityKind::P, &par[0]),
+                ],
+                &mut [ShardMut::data(ds(5), &mut out_d0)],
+            ),
+            Err(ParityError::IncompleteShardSet)
+        );
+
+        // 6. Fewer present parities than missing data -> TooManyErasures.
+        assert_eq!(
+            pc.reconstruct_subset(
+                &[
+                    Shard::data(ds(2), &data[1]),
+                    Shard::data(ds(5), &data[2]),
+                    Shard::parity(ParityKind::P, &par[0]),
+                ],
+                &mut [
+                    ShardMut::data(ds(0), &mut out_d0),
+                    ShardMut::data(ds(9), &mut out_d3),
+                ],
+            ),
+            Err(ParityError::TooManyErasures {
+                num_parity: 3,
+                missing: 4,
+            })
+        );
+
+        // 7. Full `reconstruct` still rejects omitted parity shards as IncompleteShardSet.
+        assert_eq!(
+            pc.reconstruct(
+                &[
+                    Shard::data(ds(0), &data[0]),
+                    Shard::data(ds(5), &data[2]),
+                    Shard::data(ds(9), &data[3]),
+                    Shard::parity(ParityKind::P, &par[0]),
+                ],
+                &mut [ShardMut::data(ds(2), &mut out_d0)],
+            ),
+            Err(ParityError::IncompleteShardSet)
+        );
     }
 }

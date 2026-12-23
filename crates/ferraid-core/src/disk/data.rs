@@ -152,21 +152,21 @@ impl<D: BlockDev> HealthyData<'_, D> {
         }
     }
 
-    pub(crate) async fn read(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
+    pub(crate) async fn read(self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
         let Some(dev) = self.dev_if_valid() else {
             return Err(DevError::Dead);
         };
         self.disk.read_pinned(dev, off, buf).await
     }
 
-    pub(crate) async fn read_zero_extended(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
+    pub(crate) async fn read_zero_extended(self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
         let Some(dev) = self.dev_if_valid() else {
             return Err(DevError::Dead);
         };
         self.disk.read_zero_extended_pinned(dev, off, buf).await
     }
 
-    pub(crate) async fn write(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
+    pub(crate) async fn write(self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
         let Some(dev) = self.dev_if_valid() else {
             return Err(DevError::Dead);
         };
@@ -175,7 +175,7 @@ impl<D: BlockDev> HealthyData<'_, D> {
             .await
     }
 
-    pub(crate) async fn flush(&self) -> DevResult<()> {
+    pub(crate) async fn flush(self) -> DevResult<()> {
         let Some(dev) = self.dev_if_valid() else {
             return Err(DevError::Dead);
         };

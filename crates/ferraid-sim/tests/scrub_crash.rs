@@ -486,8 +486,11 @@ fn measure_segment(master: u64, data_lens: &[u64], n_parity: u32, ops_per_task: 
 
 fn sweep(master: u64, data_lens: &[u64], n_parity: u32, ops_per_task: usize, stride: u64) {
     let total = measure_segment(master, data_lens, n_parity, ops_per_task);
+    // Floor re-baselined after Phase 6 concurrent per-disk I/O: N+P scrub
+    // reads, P repair writes, P scrub flushes, and RMW reads overlap (~90-96
+    // steps today).
     assert!(
-        total > 100,
+        total > 60,
         "segment too small to be a meaningful sweep: {total}"
     );
     eprintln!("scrub_crash sweep: segment={total} steps, stride={stride}");
