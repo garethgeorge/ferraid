@@ -488,4 +488,620 @@ mod tests {
         assert!(res_pt.bindings.is_empty());
         assert_eq!(res_pt.missing.len(), 1);
     }
+
+    fn identity_fuzz_seed() -> u64 {
+        std::env::var("FERRAID_TEST_SEED")
+            .ok()
+            .and_then(|s| {
+                let t = s.trim();
+                if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                    u64::from_str_radix(hex, 16).ok()
+                } else {
+                    t.parse::<u64>().ok()
+                }
+            })
+            .unwrap_or(0x1D_B1D0_F022_2026)
+    }
+
+    fn rand_nonzero_guid(rng: &mut rand_chacha::ChaCha8Rng) -> Guid {
+        use rand::Rng;
+        let mut b = [0u8; 16];
+        rng.fill(&mut b);
+        b[0] |= 1;
+        b[6] = (b[6] & 0x0F) | 0x40;
+        b[8] = (b[8] & 0x3F) | 0x80;
+        Guid(b)
+    }
+
+    fn mix_ascii_case(rng: &mut rand_chacha::ChaCha8Rng, s: &str) -> String {
+        use rand::Rng;
+        s.chars()
+            .map(|c| {
+                if c.is_ascii_alphabetic() {
+                    if rng.random_bool(0.5) {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c.to_ascii_lowercase()
+                    }
+                } else {
+                    c
+                }
+            })
+            .collect()
+    }
+
+    fn parse_case_mixed_guid(rng: &mut rand_chacha::ChaCha8Rng, g: Guid) -> Guid {
+        use rand::Rng;
+        let raw = if rng.random_bool(0.5) {
+            g.to_string()
+        } else {
+            g.to_hex()
+        };
+        let mixed = mix_ascii_case(rng, &raw);
+        let parsed = Guid::parse(&mixed).expect("case-mixed GUID must parse");
+        assert_eq!(parsed, g);
+        parsed
+    }
+
+    fn shuffle_slice<T>(rng: &mut rand_chacha::ChaCha8Rng, slice: &mut [T]) {
+        use rand::Rng;
+        for i in (1..slice.len()).rev() {
+            let j = rng.random_range(0..=i);
+            slice.swap(i, j);
+        }
+    }
+
+    #[test]
+    fn identity_bind_randomized_topology_fuzz() {
+        use crate::disk::gpt::{EFI_SYSTEM_TYPE_GUID, LINUX_FILESYSTEM_TYPE_GUID};
+        use ferraid_core::meta::{
+            ARRAY_META_FORMAT_VERSION, ConfigPlacement, DEFAULT_IO_ALIGN, PayloadPartUuid,
+            PoolGuid, PoolName,
+        };
+        use ferraid_core::parity::ParityKind;
+        use rand::Rng;
+        use rand_chacha::ChaCha8Rng;
+        use rand_chacha::rand_core::SeedableRng;
+
+        let seed = identity_fuzz_seed();
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let iters = 256usize;
+
+        let mut d_hits = [0usize; 6];
+        let mut p_hits = [0usize; 3];
+        let mut exact_binds = 0usize;
+        let mut grown_binds = 0usize;
+        let mut missing_hits = 0usize;
+        let mut size_mismatch_hits = 0usize;
+        let mut ambiguous_hits = 0usize;
+        let mut duplicate_cand_hits = 0usize;
+        let mut disallowed_data_parity_type = 0usize;
+        let mut disallowed_meta_or_intent = 0usize;
+        let mut parity_bound_to_parity_type = 0usize;
+        let mut decoys_ignored = 0usize;
+
+        let make_allowed_type = |role: MemberRole, rng: &mut ChaCha8Rng| -> Option<String> {
+            match (role, rng.random_range(0..4u8)) {
+                (_, 0) => None,
+                (MemberRole::Data, 1) => Some(mix_ascii_case(rng, LINUX_FILESYSTEM_TYPE_GUID)),
+                (MemberRole::Data, 2) => Some(mix_ascii_case(rng, EFI_SYSTEM_TYPE_GUID)),
+                (MemberRole::Parity, 1 | 2) => Some(mix_ascii_case(rng, FERRAID_PARITY_TYPE_GUID)),
+                (_, _) => {
+                    let s = rand_nonzero_guid(rng).to_string();
+                    Some(mix_ascii_case(rng, &s))
+                }
+            }
+        };
+
+        let make_disallowed_type = |role: MemberRole, rng: &mut ChaCha8Rng| -> String {
+            let raw = match role {
+                MemberRole::Data => match rng.random_range(0..3u8) {
+                    0 => FERRAID_PARITY_TYPE_GUID,
+                    1 => FERRAID_META_TYPE_GUID,
+                    _ => FERRAID_INTENT_TYPE_GUID,
+                },
+                MemberRole::Parity => {
+                    if rng.random_bool(0.5) {
+                        FERRAID_META_TYPE_GUID
+                    } else {
+                        FERRAID_INTENT_TYPE_GUID
+                    }
+                }
+            };
+            mix_ascii_case(rng, raw)
+        };
+
+        for iter in 0..iters {
+            let d = rng.random_range(1..=6usize);
+            let p = rng.random_range(1..=3usize);
+            d_hits[d - 1] += 1;
+            p_hits[p - 1] += 1;
+
+            let mut members = Vec::with_capacity(d + p);
+            for i in 0..d {
+                let pu = PayloadPartUuid::try_from(rand_nonzero_guid(&mut rng)).unwrap();
+                let usable = rng.random_range(1..=64u64) * 4096;
+                let state = if rng.random_bool(0.85) {
+                    MemberState::Ok
+                } else {
+                    MemberState::Failed
+                };
+                members.push(MemberMeta::new_data(
+                    pu,
+                    DataSlot::new(i as u8).unwrap(),
+                    state,
+                    usable,
+                    None,
+                ));
+            }
+            for (j, kind) in ParityKind::ALL.into_iter().take(p).enumerate() {
+                let pu = PayloadPartUuid::try_from(rand_nonzero_guid(&mut rng)).unwrap();
+                let usable = rng.random_range(1..=64u64) * 4096;
+                let state = if rng.random_bool(0.85) {
+                    MemberState::Ok
+                } else {
+                    MemberState::Failed
+                };
+                members.push(MemberMeta::new_parity(
+                    pu, kind, state, usable, j as u64, None, None,
+                ));
+            }
+
+            // Deliberately inject duplicate PayloadPartUuid across two members ~18% of iterations
+            // to exercise BindError::DuplicateCandidate across Data/Parity pairs.
+            if members.len() >= 2 && rng.random_bool(0.18) {
+                let src = rng.random_range(0..members.len());
+                let mut dst = rng.random_range(0..members.len() - 1);
+                if dst >= src {
+                    dst += 1;
+                }
+                members[dst].part_uuid = members[src].part_uuid;
+            }
+
+            let meta = ArrayMeta {
+                format_version: ARRAY_META_FORMAT_VERSION,
+                config_placement: ConfigPlacement::All,
+                array_guid: PoolGuid::try_from(rand_nonzero_guid(&mut rng)).unwrap(),
+                array_name: PoolName::new("idbind-fuzz").unwrap(),
+                granule_size: 4096,
+                region_size: 65536,
+                io_align: DEFAULT_IO_ALIGN,
+                expected_host_replicas: 0,
+                members,
+                lineage: Vec::new(),
+            };
+
+            let mut candidates: Vec<CandidateDevice> = Vec::new();
+            let mut next_minor: u32 = 1;
+            let mut mk_cand = |len: u64,
+                               part_uuid: Option<Guid>,
+                               gpt_type: Option<String>,
+                               disk_guid: Option<String>| {
+                let minor = next_minor;
+                next_minor += 1;
+                CandidateDevice {
+                    path: PathBuf::from(format!("/dev/fuzz_part_{minor}")),
+                    dev_len_bytes: len,
+                    dev_num: (259, minor),
+                    parent_dev_num: Some((259, 0)),
+                    part_uuid,
+                    disk_guid,
+                    gpt_type_guid: gpt_type,
+                }
+            };
+
+            // Generate candidates grouped by unique member part_uuid so aliased members
+            // cleanly hit 1-candidate -> 2-members DuplicateCandidate.
+            let mut handled_guids: BTreeSet<Guid> = BTreeSet::new();
+            for m in &meta.members {
+                let g = m.part_uuid.as_guid();
+                if !handled_guids.insert(g) {
+                    continue;
+                }
+                let max_usable = meta
+                    .members
+                    .iter()
+                    .filter(|mm| mm.part_uuid.as_guid() == g)
+                    .map(|mm| mm.usable_bytes)
+                    .max()
+                    .unwrap();
+                let min_usable = meta
+                    .members
+                    .iter()
+                    .filter(|mm| mm.part_uuid.as_guid() == g)
+                    .map(|mm| mm.usable_bytes)
+                    .min()
+                    .unwrap();
+
+                match rng.random_range(0..100u8) {
+                    // Valid exact or grown bind (44%).
+                    0..=43 => {
+                        let extra = match rng.random_range(0..5u8) {
+                            0 => 0,
+                            1 => 1,
+                            2 => 512,
+                            3 => 4096,
+                            _ => rng.random_range(1..=16u64) << 20,
+                        };
+                        let parsed_g = parse_case_mixed_guid(&mut rng, g);
+                        let tg = make_allowed_type(m.role(), &mut rng);
+                        let dg_str = rand_nonzero_guid(&mut rng).to_string();
+                        let dg = Some(mix_ascii_case(&mut rng, &dg_str));
+                        candidates.push(mk_cand(max_usable + extra, Some(parsed_g), tg, dg));
+
+                        // Optionally add a disallowed-type shadow carrying the same part_uuid;
+                        // role type guard must reject it without causing ambiguity.
+                        if rng.random_bool(0.30) {
+                            let bad_tg = make_disallowed_type(m.role(), &mut rng);
+                            candidates.push(mk_cand(
+                                max_usable + 4096,
+                                Some(parse_case_mixed_guid(&mut rng, g)),
+                                Some(bad_tg),
+                                None,
+                            ));
+                        }
+                    }
+                    // Missing (14%).
+                    44..=57 => {}
+                    // Shrunk size-gate rejection (14%).
+                    58..=71 => {
+                        let count = if rng.random_bool(0.25) { 2 } else { 1 };
+                        for _ in 0..count {
+                            let shrink = match rng.random_range(0..4u8) {
+                                0 => 1,
+                                1 => 512,
+                                2 => 4096,
+                                _ => min_usable,
+                            };
+                            let shrunk_len = min_usable.saturating_sub(shrink);
+                            let tg = make_allowed_type(m.role(), &mut rng);
+                            candidates.push(mk_cand(
+                                shrunk_len,
+                                Some(parse_case_mixed_guid(&mut rng, g)),
+                                tg,
+                                None,
+                            ));
+                        }
+                    }
+                    // Ambiguous / cloned candidates (14%).
+                    72..=85 => {
+                        let clones = rng.random_range(2..=3usize);
+                        for _ in 0..clones {
+                            let extra = if rng.random_bool(0.5) { 0 } else { 4096 };
+                            let tg = make_allowed_type(m.role(), &mut rng);
+                            candidates.push(mk_cand(
+                                max_usable + extra,
+                                Some(parse_case_mixed_guid(&mut rng, g)),
+                                tg,
+                                None,
+                            ));
+                        }
+                    }
+                    // Disallowed GPT type only -> must not bind or error (14%).
+                    _ => {
+                        let bad_tg = make_disallowed_type(m.role(), &mut rng);
+                        candidates.push(mk_cand(
+                            max_usable + 4096,
+                            Some(parse_case_mixed_guid(&mut rng, g)),
+                            Some(bad_tg),
+                            None,
+                        ));
+                    }
+                }
+            }
+
+            // Stale / whole-disk / zero-GUID decoys (0..=4).
+            let n_decoys = rng.random_range(0..=4usize);
+            for _ in 0..n_decoys {
+                match rng.random_range(0..3u8) {
+                    0 => {
+                        // Unrelated stale part_uuid.
+                        candidates.push(mk_cand(
+                            64 << 20,
+                            Some(rand_nonzero_guid(&mut rng)),
+                            Some(mix_ascii_case(&mut rng, LINUX_FILESYSTEM_TYPE_GUID)),
+                            None,
+                        ));
+                    }
+                    1 => {
+                        // Whole-disk candidate (part_uuid = None) carrying an active member's
+                        // part_uuid as disk_guid -> must NEVER match by disk_guid.
+                        let victim = meta.members[rng.random_range(0..meta.members.len())]
+                            .part_uuid
+                            .as_guid();
+                        candidates.push(mk_cand(
+                            64 << 20,
+                            None,
+                            None,
+                            Some(mix_ascii_case(&mut rng, &victim.to_string())),
+                        ));
+                    }
+                    _ => {
+                        // Explicit zero part_uuid -> must NEVER match.
+                        candidates.push(mk_cand(64 << 20, Some(Guid::ZERO), None, None));
+                    }
+                }
+                decoys_ignored += 1;
+            }
+
+            shuffle_slice(&mut rng, &mut candidates);
+            let mut candidates_perm2 = candidates.clone();
+            shuffle_slice(&mut rng, &mut candidates_perm2);
+
+            let res = bind_array_members(&meta, &candidates);
+            let res2 = bind_array_members(&meta, &candidates_perm2);
+
+            // ---- Independent reference oracle over (meta.members, candidates) ----
+            let disallowed = |role: MemberRole, tg: Option<&str>| -> bool {
+                let Some(t) = tg else { return false };
+                t.eq_ignore_ascii_case(FERRAID_META_TYPE_GUID)
+                    || t.eq_ignore_ascii_case(FERRAID_INTENT_TYPE_GUID)
+                    || (role == MemberRole::Data
+                        && t.eq_ignore_ascii_case(FERRAID_PARITY_TYPE_GUID))
+            };
+
+            let mut exp_matches: Vec<Vec<usize>> = vec![Vec::new(); meta.members.len()];
+            let mut exp_size_rejects: Vec<Vec<usize>> = vec![Vec::new(); meta.members.len()];
+            let mut exp_cand_to_members: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+
+            for (mi, m) in meta.members.iter().enumerate() {
+                for (ci, c) in candidates.iter().enumerate() {
+                    if c.part_uuid != Some(m.part_uuid.as_guid()) || m.part_uuid.as_guid().is_zero()
+                    {
+                        continue;
+                    }
+                    if disallowed(m.role(), c.gpt_type_guid.as_deref()) {
+                        if let Some(ref tg) = c.gpt_type_guid {
+                            if m.role() == MemberRole::Data
+                                && tg.eq_ignore_ascii_case(FERRAID_PARITY_TYPE_GUID)
+                            {
+                                disallowed_data_parity_type += 1;
+                            } else {
+                                disallowed_meta_or_intent += 1;
+                            }
+                        }
+                        continue;
+                    }
+                    if c.dev_len_bytes < m.usable_bytes {
+                        exp_size_rejects[mi].push(ci);
+                    } else {
+                        exp_matches[mi].push(ci);
+                        exp_cand_to_members.entry(ci).or_default().push(mi);
+                    }
+                }
+            }
+
+            let mut exp_dup_members: BTreeSet<usize> = BTreeSet::new();
+            let mut exp_dup_cands: BTreeMap<DevNum, BTreeSet<String>> = BTreeMap::new();
+            for (&ci, mis) in &exp_cand_to_members {
+                if mis.len() >= 2 {
+                    exp_dup_cands.insert(
+                        candidates[ci].dev_num,
+                        mis.iter().map(|&mi| meta.members[mi].label()).collect(),
+                    );
+                    exp_dup_members.extend(mis.iter().copied());
+                }
+            }
+
+            let mut exp_bindings: Vec<(Guid, String, DevNum)> = Vec::new();
+            let mut exp_missing: Vec<(Guid, String)> = Vec::new();
+            let mut exp_ambiguous: BTreeMap<String, BTreeSet<DevNum>> = BTreeMap::new();
+            let mut exp_size_errs: BTreeMap<String, BTreeSet<(DevNum, u64)>> = BTreeMap::new();
+
+            for (mi, m) in meta.members.iter().enumerate() {
+                if exp_dup_members.contains(&mi) {
+                    continue;
+                }
+                let lbl = m.label();
+                if exp_matches[mi].len() >= 2 {
+                    let set = exp_matches[mi]
+                        .iter()
+                        .map(|&ci| candidates[ci].dev_num)
+                        .collect();
+                    exp_ambiguous.insert(lbl, set);
+                } else if let Some(&ci) = exp_matches[mi].first() {
+                    let c = &candidates[ci];
+                    if c.dev_len_bytes == m.usable_bytes {
+                        exact_binds += 1;
+                    } else {
+                        grown_binds += 1;
+                    }
+                    if m.role() == MemberRole::Parity
+                        && c.gpt_type_guid
+                            .as_deref()
+                            .is_some_and(|t| t.eq_ignore_ascii_case(FERRAID_PARITY_TYPE_GUID))
+                    {
+                        parity_bound_to_parity_type += 1;
+                    }
+                    exp_bindings.push((m.part_uuid.as_guid(), lbl, c.dev_num));
+                } else if !exp_size_rejects[mi].is_empty() {
+                    let set = exp_size_rejects[mi]
+                        .iter()
+                        .map(|&ci| (candidates[ci].dev_num, m.usable_bytes))
+                        .collect();
+                    exp_size_errs.insert(lbl, set);
+                } else {
+                    exp_missing.push((m.part_uuid.as_guid(), lbl));
+                }
+            }
+
+            // ---- Core safety invariants (zero misbinds, zero duplicates, exact size gate) ----
+            let mut seen_bound_labels = BTreeSet::new();
+            let mut seen_bound_devs = BTreeSet::new();
+            for b in &res.bindings {
+                assert!(
+                    seen_bound_labels.insert(b.member_label.clone()),
+                    "seed {seed:#x} iter {iter}: duplicate bound member {}",
+                    b.member_label
+                );
+                assert!(
+                    seen_bound_devs.insert(b.candidate.dev_num),
+                    "seed {seed:#x} iter {iter}: duplicate bound candidate {:?}",
+                    b.candidate.dev_num
+                );
+                let m = meta
+                    .members
+                    .iter()
+                    .find(|mm| mm.label() == b.member_label)
+                    .expect("bound member exists in ArrayMeta");
+                assert_eq!(b.member_guid, m.part_uuid.as_guid());
+                assert_eq!(b.candidate.part_uuid, Some(m.part_uuid.as_guid()));
+                assert!(
+                    b.candidate.dev_len_bytes >= m.usable_bytes,
+                    "seed {seed:#x} iter {iter}: shrink-only size gate violated for {}",
+                    b.member_label
+                );
+                assert!(
+                    !disallowed(m.role(), b.candidate.gpt_type_guid.as_deref()),
+                    "seed {seed:#x} iter {iter}: disallowed GPT type bound for {}",
+                    b.member_label
+                );
+            }
+
+            // ---- Exact oracle equality ----
+            let got_bindings: Vec<(Guid, String, DevNum)> = res
+                .bindings
+                .iter()
+                .map(|b| (b.member_guid, b.member_label.clone(), b.candidate.dev_num))
+                .collect();
+            assert_eq!(
+                got_bindings, exp_bindings,
+                "seed {seed:#x} iter {iter}: bindings mismatch"
+            );
+            assert_eq!(
+                res.missing, exp_missing,
+                "seed {seed:#x} iter {iter}: missing mismatch"
+            );
+            missing_hits += res.missing.len();
+
+            let normalize_errors = |errors: &[BindError]| {
+                let mut dup_cands: BTreeMap<DevNum, BTreeSet<String>> = BTreeMap::new();
+                let mut ambiguous: BTreeMap<String, BTreeSet<DevNum>> = BTreeMap::new();
+                let mut size_errs: BTreeMap<String, BTreeSet<(DevNum, u64)>> = BTreeMap::new();
+                for err in errors {
+                    match err {
+                        BindError::DuplicateCandidate { candidate, members } => {
+                            assert!(members.len() >= 2);
+                            let labels: BTreeSet<String> =
+                                members.iter().map(|(_, lbl)| lbl.clone()).collect();
+                            assert!(
+                                dup_cands.insert(candidate.dev_num, labels).is_none(),
+                                "seed {seed:#x} iter {iter}: duplicate DuplicateCandidate entry"
+                            );
+                        }
+                        BindError::AmbiguousMember {
+                            member_label,
+                            candidates: amb_cands,
+                            ..
+                        } => {
+                            assert!(amb_cands.len() >= 2);
+                            assert!(
+                                ambiguous
+                                    .insert(
+                                        member_label.clone(),
+                                        amb_cands.iter().map(|c| c.dev_num).collect(),
+                                    )
+                                    .is_none(),
+                                "seed {seed:#x} iter {iter}: duplicate AmbiguousMember entry"
+                            );
+                        }
+                        BindError::SizeMismatch {
+                            member_label,
+                            required_end,
+                            candidate,
+                            ..
+                        } => {
+                            assert!(candidate.dev_len_bytes < *required_end);
+                            size_errs
+                                .entry(member_label.clone())
+                                .or_default()
+                                .insert((candidate.dev_num, *required_end));
+                        }
+                    }
+                }
+                (dup_cands, ambiguous, size_errs)
+            };
+
+            let (got_dup_cands, got_ambiguous, got_size_errs) = normalize_errors(&res.errors);
+            duplicate_cand_hits += got_dup_cands.len();
+            ambiguous_hits += got_ambiguous.len();
+            size_mismatch_hits += got_size_errs.values().map(BTreeSet::len).sum::<usize>();
+            let got_dup_member_labels: BTreeSet<String> = got_dup_cands
+                .values()
+                .flat_map(|s| s.iter().cloned())
+                .collect();
+
+            assert_eq!(
+                got_dup_cands, exp_dup_cands,
+                "seed {seed:#x} iter {iter}: DuplicateCandidate map mismatch"
+            );
+            assert_eq!(
+                got_ambiguous, exp_ambiguous,
+                "seed {seed:#x} iter {iter}: AmbiguousMember map mismatch"
+            );
+            assert_eq!(
+                got_size_errs, exp_size_errs,
+                "seed {seed:#x} iter {iter}: SizeMismatch map mismatch"
+            );
+
+            // Exact partition: every member label appears in exactly one outcome bucket.
+            for m in &meta.members {
+                let lbl = m.label();
+                let buckets = usize::from(seen_bound_labels.contains(&lbl))
+                    + usize::from(res.missing.iter().any(|(_, l)| l == &lbl))
+                    + usize::from(got_dup_member_labels.contains(&lbl))
+                    + usize::from(got_ambiguous.contains_key(&lbl))
+                    + usize::from(got_size_errs.contains_key(&lbl));
+                assert_eq!(
+                    buckets, 1,
+                    "seed {seed:#x} iter {iter}: member {lbl} appeared in {buckets} buckets"
+                );
+            }
+
+            // ---- Candidate-permutation invariance ----
+            assert_eq!(res.is_ok(), res2.is_ok());
+            let got_bindings2: Vec<(Guid, String, DevNum)> = res2
+                .bindings
+                .iter()
+                .map(|b| (b.member_guid, b.member_label.clone(), b.candidate.dev_num))
+                .collect();
+            assert_eq!(
+                got_bindings, got_bindings2,
+                "seed {seed:#x} iter {iter}: bindings not permutation-invariant"
+            );
+            assert_eq!(
+                res.missing, res2.missing,
+                "seed {seed:#x} iter {iter}: missing not permutation-invariant"
+            );
+            let (got_dup_cands2, got_ambiguous2, got_size_errs2) = normalize_errors(&res2.errors);
+            assert_eq!(
+                (got_dup_cands, got_ambiguous, got_size_errs),
+                (got_dup_cands2, got_ambiguous2, got_size_errs2),
+                "seed {seed:#x} iter {iter}: normalized error maps not permutation-invariant"
+            );
+        }
+
+        // Non-vacuous coverage assertions across every required dimension.
+        assert!(
+            d_hits.iter().all(|&c| c > 0),
+            "missed D in 1..=6: {d_hits:?}"
+        );
+        assert!(
+            p_hits.iter().all(|&c| c > 0),
+            "missed P in 1..=3: {p_hits:?}"
+        );
+        assert!(exact_binds > 0 && grown_binds > 0);
+        assert!(missing_hits > 0 && size_mismatch_hits > 0);
+        assert!(ambiguous_hits > 0 && duplicate_cand_hits > 0);
+        assert!(disallowed_data_parity_type > 0 && disallowed_meta_or_intent > 0);
+        assert!(parity_bound_to_parity_type > 0 && decoys_ignored > 0);
+
+        eprintln!(
+            "[identity_bind_fuzz] seed={seed:#x} iters={iters} D={d_hits:?} P={p_hits:?} \
+             exact={exact_binds} grown={grown_binds} missing={missing_hits} \
+             size_err={size_mismatch_hits} ambig={ambiguous_hits} dup_cand={duplicate_cand_hits} \
+             disallowed_data_parity={disallowed_data_parity_type} disallowed_meta_intent={disallowed_meta_or_intent} \
+             parity_type_binds={parity_bound_to_parity_type} decoys={decoys_ignored}"
+        );
+    }
 }

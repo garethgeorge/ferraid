@@ -1179,4 +1179,507 @@ mod tests {
             Err(PlanError::InvalidAction(_))
         ));
     }
+
+    #[test]
+    fn planner_target_role_policy_matches_preflight_cartesian_sweep() {
+        use crate::disk::device::{ReadOnly, open_exclusive_backing};
+        use crate::disk::preflight::{
+            FerraidMetaKind, PreflightOpts, TargetRole, preflight_and_lock,
+            preflight_locked_with_signatures,
+        };
+        use ferraid_core::meta::{FsKind, FsSignature};
+
+        let all_sigs: Vec<ForeignSignature> = vec![
+            ForeignSignature::Mbr { protective: false },
+            ForeignSignature::Mbr { protective: true },
+            ForeignSignature::Gpt {
+                primary: true,
+                backup: true,
+                disk_guid: Some("11111111-2222-3333-4444-555555555555".into()),
+            },
+            ForeignSignature::Gpt {
+                primary: true,
+                backup: false,
+                disk_guid: None,
+            },
+            ForeignSignature::Gpt {
+                primary: false,
+                backup: true,
+                disk_guid: None,
+            },
+            ForeignSignature::Filesystem(FsSignature {
+                kind: FsKind::Xfs,
+                uuid: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".into(),
+            }),
+            ForeignSignature::Filesystem(FsSignature {
+                kind: FsKind::Ext4,
+                uuid: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb".into(),
+            }),
+            ForeignSignature::Filesystem(FsSignature {
+                kind: FsKind::Btrfs,
+                uuid: "cccccccc-cccc-cccc-cccc-cccccccccccc".into(),
+            }),
+            ForeignSignature::Filesystem(FsSignature {
+                kind: FsKind::Luks,
+                uuid: "dddddddd-dddd-dddd-dddd-dddddddddddd".into(),
+            }),
+            ForeignSignature::Filesystem(FsSignature {
+                kind: FsKind::Zfs,
+                uuid: "cafebabe12345678".into(),
+            }),
+            ForeignSignature::Lvm2Pv,
+            ForeignSignature::Mdadm { offset: 4096 },
+            ForeignSignature::FerraidMetadata {
+                kind: FerraidMetaKind::Config,
+                array_guid: Some(Guid([0x11; 16])),
+                in_gpt_part: None,
+            },
+            ForeignSignature::FerraidMetadata {
+                kind: FerraidMetaKind::Intent,
+                array_guid: Some(Guid([0x22; 16])),
+                in_gpt_part: None,
+            },
+            ForeignSignature::FerraidMetadata {
+                kind: FerraidMetaKind::Config,
+                array_guid: Some(Guid([0x11; 16])),
+                in_gpt_part: Some(2),
+            },
+            ForeignSignature::FerraidMetadata {
+                kind: FerraidMetaKind::MetaPartition,
+                array_guid: None,
+                in_gpt_part: Some(5),
+            },
+            ForeignSignature::FerraidMetadata {
+                kind: FerraidMetaKind::Intent,
+                array_guid: Some(Guid([0x22; 16])),
+                in_gpt_part: Some(3),
+            },
+            ForeignSignature::FerraidMetadata {
+                kind: FerraidMetaKind::IntentPartition,
+                array_guid: None,
+                in_gpt_part: Some(6),
+            },
+            ForeignSignature::FerraidMetadata {
+                kind: FerraidMetaKind::ParityPartition,
+                array_guid: None,
+                in_gpt_part: Some(4),
+            },
+        ];
+
+        // Build all 1 blank + 19 single + C(19, 2) = 171 pair signature sets = 191 sets.
+        let mut sig_sets: Vec<Vec<ForeignSignature>> = Vec::with_capacity(191);
+        sig_sets.push(Vec::new());
+        for s in &all_sigs {
+            sig_sets.push(vec![s.clone()]);
+        }
+        for i in 0..all_sigs.len() {
+            for j in (i + 1)..all_sigs.len() {
+                sig_sets.push(vec![all_sigs[i].clone(), all_sigs[j].clone()]);
+            }
+        }
+        assert_eq!(sig_sets.len(), 191);
+
+        let backing_disk = temp_disk(65536);
+        let roles = [
+            (TargetRole::DataAdd, true),
+            (TargetRole::Parity, false),
+            (TargetRole::DataReplace, false),
+        ];
+        // Non-mutually-exclusive (adopt, force) confirmations where planner & preflight agree 1:1.
+        let flag_pairs = [(false, false), (true, false), (false, true)];
+
+        let mut cells = 0usize;
+        for sigs in &sig_sets {
+            let probed = build_probed_device_from_sigs(
+                backing_disk.path().display().to_string(),
+                "file:1:1".into(),
+                65536,
+                sigs,
+                Vec::new(),
+                Vec::new(),
+            );
+            let is_clean_adoptable = !sigs.is_empty()
+                && !sigs.iter().any(|s| {
+                    matches!(
+                        s,
+                        ForeignSignature::FerraidMetadata { .. }
+                            | ForeignSignature::Lvm2Pv
+                            | ForeignSignature::Mdadm { .. }
+                            | ForeignSignature::Mbr { protective: false }
+                    )
+                })
+                && sigs.iter().any(|s| {
+                    matches!(
+                        s,
+                        ForeignSignature::Filesystem(_) | ForeignSignature::Gpt { .. }
+                    )
+                });
+
+            for (role, allow_adopt) in roles {
+                let mut impacts = Vec::new();
+                let mut required = ConfirmFlags::default();
+                collect_device_impacts(
+                    &probed.display_path,
+                    &probed,
+                    allow_adopt,
+                    &mut impacts,
+                    &mut required,
+                );
+
+                // Verify exact required ConfirmFlags and PlanImpact classification.
+                if sigs.is_empty() {
+                    assert!(!required.adopt && !required.force, "blank {role:?}");
+                    assert!(impacts.is_empty(), "blank {role:?} impacts={impacts:?}");
+                } else if allow_adopt && is_clean_adoptable {
+                    assert!(
+                        required.adopt && !required.force,
+                        "adoptable {role:?} {sigs:?}"
+                    );
+                    assert!(
+                        impacts
+                            .iter()
+                            .any(|i| matches!(i, PlanImpact::AdoptsExistingData { .. })),
+                        "missing AdoptsExistingData for {sigs:?}"
+                    );
+                    assert!(
+                        !impacts
+                            .iter()
+                            .any(|i| matches!(i, PlanImpact::ForeignSignature { .. })),
+                        "unexpected ForeignSignature for adoptable {sigs:?}"
+                    );
+                } else {
+                    assert!(
+                        !required.adopt && required.force,
+                        "force-only {role:?} {sigs:?}"
+                    );
+                    assert!(
+                        impacts
+                            .iter()
+                            .any(|i| matches!(i, PlanImpact::ForeignSignature { .. })),
+                        "missing ForeignSignature for {role:?} {sigs:?}"
+                    );
+                    assert!(
+                        !impacts
+                            .iter()
+                            .any(|i| matches!(i, PlanImpact::AdoptsExistingData { .. })),
+                        "unexpected AdoptsExistingData for {role:?} {sigs:?}"
+                    );
+                }
+
+                // Cross-check check_confirmations against preflight_locked_with_signatures.
+                let has_ferraid = sigs
+                    .iter()
+                    .any(|s| matches!(s, ForeignSignature::FerraidMetadata { .. }));
+                for (adopt, force) in flag_pairs {
+                    let provided = ConfirmFlags {
+                        adopt,
+                        force,
+                        confirm_pool: None,
+                    };
+                    let planner_res = check_confirmations(&required, &provided);
+                    let backing = open_exclusive_backing::<ReadOnly>(backing_disk.path()).unwrap();
+                    let preflight_res = preflight_locked_with_signatures(
+                        backing_disk.path(),
+                        backing,
+                        sigs.clone(),
+                        role,
+                        PreflightOpts { adopt, force },
+                    );
+                    match (planner_res, preflight_res) {
+                        (Ok(()), Ok(_)) => {}
+                        (Err(PlanError::MissingConfirmation(_)), Err(pf_err)) => {
+                            let expected_foreign = has_ferraid && !force;
+                            match (expected_foreign, pf_err.downcast_ref::<PlanError>()) {
+                                (true, Some(PlanError::ForeignMember { .. }))
+                                | (false, Some(PlanError::PreFlightFailed(_))) => {}
+                                (_, other) => panic!(
+                                    "unexpected preflight error role={role:?} adopt={adopt} force={force} sigs={sigs:?}: {other:?}"
+                                ),
+                            }
+                        }
+                        (p, pf) => panic!(
+                            "planner/preflight mismatch role={role:?} adopt={adopt} force={force} sigs={sigs:?}: planner={p:?}, preflight={}",
+                            pf.map(|t| format!("{:?}", t.report().action))
+                                .unwrap_or_else(|e| format!("{e:#}"))
+                        ),
+                    }
+                    cells += 1;
+                }
+            }
+        }
+        assert_eq!(cells, 191 * 3 * 3);
+
+        // End-to-end real-file cross-check across PoolCreate (data/parity), DiskAdd, DiskReplace.
+        struct RealFileFixture {
+            label: &'static str,
+            data_adopt: bool,
+            data_force: bool,
+            write: fn(&Path, &std::fs::File),
+        }
+        let disk = temp_disk(256 << 10);
+        let fixtures: [RealFileFixture; 8] = [
+            RealFileFixture {
+                label: "blank",
+                data_adopt: false,
+                data_force: false,
+                write: |_, _| {},
+            },
+            RealFileFixture {
+                label: "xfs",
+                data_adopt: true,
+                data_force: false,
+                write: |_, f| f.write_all_at(b"XFSB", 0).unwrap(),
+            },
+            RealFileFixture {
+                label: "pmbr-only",
+                data_adopt: false,
+                data_force: true,
+                write: |_, f| {
+                    f.write_all_at(&[0xEE], 450).unwrap();
+                    f.write_all_at(&[0x55, 0xAA], 510).unwrap();
+                },
+            },
+            RealFileFixture {
+                label: "pmbr-plus-ext4",
+                data_adopt: true,
+                data_force: false,
+                write: |_, f| {
+                    f.write_all_at(&[0xEE], 450).unwrap();
+                    f.write_all_at(&[0x55, 0xAA], 510).unwrap();
+                    f.write_all_at(&0xEF53u16.to_le_bytes(), 1080).unwrap();
+                },
+            },
+            RealFileFixture {
+                label: "xfs-plus-lvm2",
+                data_adopt: false,
+                data_force: true,
+                write: |_, f| {
+                    f.write_all_at(b"XFSB", 0).unwrap();
+                    f.write_all_at(b"LABELONE", 512).unwrap();
+                },
+            },
+            RealFileFixture {
+                label: "btrfs-plus-mdadm",
+                data_adopt: false,
+                data_force: true,
+                write: |_, f| {
+                    f.write_all_at(b"_BHRfS_M", 65600).unwrap();
+                    f.write_all_at(&0xA92B_4EFCu32.to_le_bytes(), 4096).unwrap();
+                },
+            },
+            RealFileFixture {
+                label: "luks-plus-legacy-mbr",
+                data_adopt: false,
+                data_force: true,
+                write: |_, f| {
+                    f.write_all_at(b"LUKS\xba\xbe", 0).unwrap();
+                    f.write_all_at(&[0x83], 450).unwrap();
+                    f.write_all_at(&[0x55, 0xAA], 510).unwrap();
+                },
+            },
+            RealFileFixture {
+                label: "ferraid-direct-config",
+                data_adopt: false,
+                data_force: true,
+                write: |path, _| {
+                    use ferraid_core::config_store::{ConfigMirror, ReplicaId};
+                    use ferraid_core::file_dev::FileDev;
+                    use ferraid_core::meta::{
+                        ARRAY_META_FORMAT_VERSION, ArrayMeta, DEFAULT_IO_ALIGN, MemberMeta,
+                        MemberState, MetaPartUuid, PayloadPartUuid, PoolGuid, PoolName,
+                    };
+                    use ferraid_core::parity::{DataSlot, ParityKind};
+
+                    let meta_pu = MetaPartUuid::from_bytes([0xE2; 16]).unwrap();
+                    let meta = ArrayMeta {
+                        format_version: ARRAY_META_FORMAT_VERSION,
+                        config_placement: ConfigPlacement::All,
+                        array_guid: PoolGuid::from_bytes([0xE0; 16]).unwrap(),
+                        array_name: PoolName::new("foreign").unwrap(),
+                        granule_size: 4096,
+                        region_size: 65536,
+                        io_align: DEFAULT_IO_ALIGN,
+                        expected_host_replicas: 0,
+                        members: vec![
+                            MemberMeta::new_data(
+                                PayloadPartUuid::from_bytes([0xE1; 16]).unwrap(),
+                                DataSlot::new(0).unwrap(),
+                                MemberState::Ok,
+                                1 << 20,
+                                None,
+                            ),
+                            MemberMeta::new_parity(
+                                PayloadPartUuid::from_bytes([0xE3; 16]).unwrap(),
+                                ParityKind::P,
+                                MemberState::Ok,
+                                1 << 20,
+                                0,
+                                Some(meta_pu),
+                                None,
+                            ),
+                        ],
+                        lineage: Vec::new(),
+                    };
+                    let fdev = FileDev::open(path, true).unwrap();
+                    smol::block_on(ConfigMirror::format(
+                        vec![(fdev, ReplicaId::Disk(meta_pu))],
+                        meta,
+                    ))
+                    .unwrap();
+                },
+            },
+        ];
+
+        let pool_guid = Guid([0x77; 16]);
+        let online_ctx = OnlinePoolContext {
+            pool_name: "tank",
+            pool_guid,
+            config_seqno: 3,
+            healthy_parity_count: 1,
+            degraded_member_count: 1,
+            target_member: Some(("data-0".into(), MemberRole::Data, None)),
+        };
+
+        for fx in &fixtures {
+            let label = fx.label;
+            disk.as_file().set_len(0).unwrap();
+            disk.as_file().set_len(256 << 10).unwrap();
+            (fx.write)(disk.path(), disk.as_file());
+            let dev_str = disk.path().display().to_string();
+
+            let create_data = derive_offline_plan(
+                &PlanAction::PoolCreate(ferraid_proto::rpc::PoolCreateSpec {
+                    pool: "tank".into(),
+                    data: vec![dev_str.clone()],
+                    parity: Vec::new(),
+                    config_placement: ConfigPlacement::Host,
+                    intent_log_dir: None,
+                    host_config_dirs: Vec::new(),
+                    granule_size: None,
+                    region_size: None,
+                }),
+                &[],
+                0,
+                None,
+                0,
+            )
+            .unwrap()
+            .plan;
+
+            let disk_add = derive_offline_plan(
+                &PlanAction::DiskAdd {
+                    pool: "tank".into(),
+                    devices: vec![dev_str.clone()],
+                },
+                &[],
+                3,
+                Some(pool_guid),
+                0,
+            )
+            .unwrap()
+            .plan;
+
+            let create_parity = derive_offline_plan(
+                &PlanAction::PoolCreate(ferraid_proto::rpc::PoolCreateSpec {
+                    pool: "tank".into(),
+                    data: Vec::new(),
+                    parity: vec![dev_str.clone()],
+                    config_placement: ConfigPlacement::Host,
+                    intent_log_dir: None,
+                    host_config_dirs: Vec::new(),
+                    granule_size: None,
+                    region_size: None,
+                }),
+                &[],
+                0,
+                None,
+                0,
+            )
+            .unwrap()
+            .plan;
+
+            let replace_plan = derive_online_plan(
+                &PlanAction::DiskReplace {
+                    disk: "data-0".into(),
+                    new_dev: dev_str,
+                },
+                &online_ctx,
+            )
+            .unwrap()
+            .plan;
+
+            let want_data_confirm = ConfirmFlags {
+                adopt: fx.data_adopt,
+                force: fx.data_force,
+                confirm_pool: None,
+            };
+            let want_destructive_confirm = ConfirmFlags {
+                adopt: false,
+                force: label != "blank",
+                confirm_pool: None,
+            };
+            assert_eq!(
+                create_data.required_confirmations, want_data_confirm,
+                "fixture={label} PoolCreate.data required_confirmations"
+            );
+            assert_eq!(
+                disk_add.required_confirmations, want_data_confirm,
+                "fixture={label} DiskAdd required_confirmations"
+            );
+            assert_eq!(
+                create_parity.required_confirmations, want_destructive_confirm,
+                "fixture={label} PoolCreate.parity required_confirmations"
+            );
+            assert_eq!(
+                replace_plan.required_confirmations, want_destructive_confirm,
+                "fixture={label} DiskReplace required_confirmations"
+            );
+
+            let mut real_cells_ok = 0usize;
+            for (plan, role, op_name) in [
+                (&create_data, TargetRole::DataAdd, "PoolCreate.data"),
+                (&disk_add, TargetRole::DataAdd, "DiskAdd"),
+                (&create_parity, TargetRole::Parity, "PoolCreate.parity"),
+                (&replace_plan, TargetRole::DataReplace, "DiskReplace"),
+            ] {
+                for (adopt, force) in flag_pairs {
+                    let plan_res = verify_stateless_plan(
+                        plan,
+                        &plan.target_fingerprint,
+                        plan.config_seqno,
+                        &ConfirmFlags {
+                            adopt,
+                            force,
+                            confirm_pool: None,
+                        },
+                    );
+                    let pf_res = preflight_and_lock::<ReadOnly>(
+                        disk.path(),
+                        role,
+                        PreflightOpts { adopt, force },
+                    );
+                    match (plan_res, pf_res) {
+                        (Ok(()), Ok(_)) => {}
+                        (Err(PlanError::MissingConfirmation(_)), Err(pf_err)) => {
+                            let is_ferraid = label == "ferraid-direct-config";
+                            match (is_ferraid, pf_err.downcast_ref::<PlanError>()) {
+                                (true, Some(PlanError::ForeignMember { .. }))
+                                | (false, Some(PlanError::PreFlightFailed(_))) => {}
+                                (_, other) => panic!(
+                                    "real-file unexpected preflight err fixture={label} op={op_name} role={role:?}: {other:?}"
+                                ),
+                            }
+                        }
+                        (p, pf) => panic!(
+                            "real-file mismatch fixture={label} op={op_name} role={role:?} adopt={adopt} force={force}: plan={p:?}, pf={}",
+                            pf.map(|t| format!("{:?}", t.report().action))
+                                .unwrap_or_else(|e| format!("{e:#}"))
+                        ),
+                    }
+                    real_cells_ok += 1;
+                }
+            }
+            assert_eq!(real_cells_ok, 12);
+        }
+    }
 }

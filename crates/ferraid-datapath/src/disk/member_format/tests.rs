@@ -1118,3 +1118,1034 @@ fn partition_spare_refuses_config_even_on_self_replace() {
     assert!(msg.contains("kernel partition node"), "unexpected: {msg}");
     assert!(msg.contains("--config-placement host"), "unexpected: {msg}");
 }
+
+// ---- Deterministic ChaCha8Rng adopt & prepare_spare_disk fuzzer ----------
+
+const MEMBER_FUZZ_DEFAULT_SEED: u64 = 0x6D65_6D66_F022_2026;
+/// Microsoft Basic Data GUID (`EBD0A0A2-B9E5-4433-87C0-68B6B72699C7`) in UEFI mixed-endian bytes.
+const MS_BASIC_DATA_TYPE_GUID_BYTES: [u8; 16] = [
+    0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7,
+];
+
+fn member_fuzz_seed() -> u64 {
+    std::env::var("FERRAID_TEST_SEED")
+        .ok()
+        .and_then(|s| {
+            let t = s.trim();
+            if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                u64::from_str_radix(hex, 16).ok()
+            } else {
+                t.parse::<u64>().ok()
+            }
+        })
+        .unwrap_or(MEMBER_FUZZ_DEFAULT_SEED)
+}
+
+fn rand_member_gpt_uuid(rng: &mut rand_chacha::ChaCha8Rng) -> [u8; 16] {
+    use rand::RngCore;
+
+    let mut raw = [0u8; 16];
+    rng.fill_bytes(&mut raw);
+    raw[7] = (raw[7] & 0x0F) | 0x40;
+    raw[8] = (raw[8] & 0x3F) | 0x80;
+    raw
+}
+
+fn rand_unique_member_uuid(
+    rng: &mut rand_chacha::ChaCha8Rng,
+    used: &mut BTreeSet<[u8; 16]>,
+) -> [u8; 16] {
+    loop {
+        let u = rand_member_gpt_uuid(rng);
+        if used.insert(u) {
+            return u;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MemberGapProfile {
+    Standard,
+    TightTail,
+    OddAlign,
+    Packed,
+}
+
+const ALL_MEMBER_PROFILES: [MemberGapProfile; 4] = [
+    MemberGapProfile::Standard,
+    MemberGapProfile::TightTail,
+    MemberGapProfile::OddAlign,
+    MemberGapProfile::Packed,
+];
+
+impl MemberGapProfile {
+    fn head_gap(
+        self,
+        rng: &mut rand_chacha::ChaCha8Rng,
+        first_usable: u64,
+        lbs: u64,
+        max_room: u64,
+    ) -> u64 {
+        use rand::Rng;
+
+        let mib = (1u64 << 20) / lbs;
+        match self {
+            Self::Standard if first_usable < mib && mib - first_usable <= max_room / 2 => {
+                mib - first_usable
+            }
+            Self::Standard => rng.random_range(0..=(max_room / 4).min(64)),
+            Self::TightTail => match rng.random_range(0..3u8) {
+                0 => 0,
+                1 if first_usable < mib && mib - first_usable <= max_room => mib - first_usable,
+                _ => rng.random_range(0..=max_room.min(64)),
+            },
+            Self::OddAlign => rng.random_range(0..=max_room.min(23)),
+            Self::Packed => {
+                if lbs == 512 {
+                    rng.random_range(0..=max_room.min(7))
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
+    fn tail_gap(self, rng: &mut rand_chacha::ChaCha8Rng, lbs: u64, max_room: u64) -> u64 {
+        use rand::Rng;
+
+        let mib = (1u64 << 20) / lbs;
+        match self {
+            Self::Standard if max_room >= mib + 8 => {
+                mib + rng.random_range(0..=(max_room - mib).min(128))
+            }
+            Self::Standard => rng.random_range(0..=max_room),
+            Self::TightTail => {
+                let cands: &[u64] = if lbs == 512 {
+                    &[0, 1, 7, 15, 16, 20, 32]
+                } else {
+                    &[0, 1, 2, 3, 4]
+                };
+                cands[rng.random_range(0..cands.len())].min(max_room)
+            }
+            Self::OddAlign => rng.random_range(0..=max_room.min(if lbs == 512 { 25 } else { 4 })),
+            Self::Packed => rng.random_range(0..=max_room.min(if lbs == 512 { 15 } else { 1 })),
+        }
+    }
+
+    fn inner_gap(self, rng: &mut rand_chacha::ChaCha8Rng, lbs: u64, room: u64) -> u64 {
+        use rand::Rng;
+
+        match self {
+            Self::Packed => {
+                if lbs == 512 {
+                    rng.random_range(0..=room.min(7))
+                } else {
+                    0
+                }
+            }
+            Self::OddAlign => rng.random_range(0..=room.min(if lbs == 512 { 25 } else { 3 })),
+            Self::TightTail => rng.random_range(0..=room.min(if lbs == 512 { 32 } else { 5 })),
+            Self::Standard if rng.random_bool(0.5) => 0,
+            Self::Standard => rng.random_range(0..=room.min(((1u64 << 20) / lbs) / 2 + 8)),
+        }
+    }
+}
+
+struct MemberSpecCfg {
+    lbs: u64,
+    n_parts: usize,
+    profile: MemberGapProfile,
+    adoptable: usize,
+    metas: usize,
+    tiny_adoptable: bool,
+    tiny_meta: bool,
+}
+
+fn gen_member_gpt_specs(
+    rng: &mut rand_chacha::ChaCha8Rng,
+    first_usable: u64,
+    last_usable: u64,
+    cfg: &MemberSpecCfg,
+) -> Vec<gpt::GptPartition> {
+    use rand::Rng;
+
+    const NON_ADOPT_OTHER: &[[u8; 16]] = &[
+        gpt::EFI_SYSTEM_TYPE_GUID_BYTES,
+        gpt::BIOS_BOOT_TYPE_GUID_BYTES,
+        gpt::MICROSOFT_RESERVED_TYPE_GUID_BYTES,
+        gpt::LINUX_SWAP_TYPE_GUID_BYTES,
+        gpt::FERRAID_PARITY_TYPE_GUID_BYTES,
+        gpt::FERRAID_INTENT_TYPE_GUID_BYTES,
+    ];
+
+    if cfg.n_parts == 0 {
+        return Vec::new();
+    }
+    let n_u64 = cfg.n_parts as u64;
+    let max_head = (last_usable - first_usable + 1) - n_u64;
+    let span_start = first_usable + cfg.profile.head_gap(rng, first_usable, cfg.lbs, max_head);
+    let max_tail = (last_usable - span_start + 1) - n_u64;
+    let span_end = last_usable - cfg.profile.tail_gap(rng, cfg.lbs, max_tail);
+
+    let mut types = Vec::with_capacity(cfg.n_parts);
+    let actual_adoptable = cfg.adoptable.min(cfg.n_parts);
+    let actual_meta = cfg.metas.min(cfg.n_parts - actual_adoptable);
+    for _ in 0..actual_adoptable {
+        types.push(if rng.random_bool(0.75) {
+            gpt::LINUX_FILESYSTEM_TYPE_GUID_BYTES
+        } else {
+            MS_BASIC_DATA_TYPE_GUID_BYTES
+        });
+    }
+    types.extend(std::iter::repeat_n(
+        FERRAID_META_TYPE_GUID_BYTES,
+        actual_meta,
+    ));
+    while types.len() < cfg.n_parts {
+        types.push(NON_ADOPT_OTHER[rng.random_range(0..NON_ADOPT_OTHER.len())]);
+    }
+    for i in (1..types.len()).rev() {
+        let j = rng.random_range(0..=i);
+        types.swap(i, j);
+    }
+
+    let mut slot_set = BTreeSet::new();
+    let mut slots = Vec::with_capacity(cfg.n_parts);
+    while slots.len() < cfg.n_parts {
+        let s = rng.random_range(1..=128u32);
+        if slot_set.insert(s) {
+            slots.push(s);
+        }
+    }
+
+    let mut used_uuids = BTreeSet::new();
+    let mut parts = Vec::with_capacity(cfg.n_parts);
+    let mut cur = span_start;
+
+    for i in 0..cfg.n_parts {
+        let rem_after = (cfg.n_parts - 1 - i) as u64;
+        let max_len = (span_end - cur + 1) - rem_after;
+        let ty = types[i];
+        let is_adopt = !gpt::is_non_adoptable_gpt_type(&ty);
+        let is_meta = ty == FERRAID_META_TYPE_GUID_BYTES;
+
+        let len_lbas = if is_adopt && cfg.tiny_adoptable && cfg.lbs == 512 {
+            rng.random_range(1..=max_len.min(7))
+        } else if is_meta && cfg.tiny_meta {
+            rng.random_range(1..=max_len.min(if cfg.lbs == 512 { 15 } else { 1 }))
+        } else if i == cfg.n_parts - 1 && !matches!(cfg.profile, MemberGapProfile::Standard) {
+            max_len
+        } else {
+            let min_lbas = if is_meta && !cfg.tiny_meta {
+                (8192 / cfg.lbs).min(max_len).max(1)
+            } else if is_adopt && !cfg.tiny_adoptable {
+                (4096 / cfg.lbs).min(max_len).max(1)
+            } else {
+                1
+            };
+            let fair = (max_len / (rem_after + 1)).max(min_lbas);
+            rng.random_range(min_lbas..=max_len.min(fair.saturating_mul(2).max(min_lbas)))
+        };
+
+        let p_last = cur + len_lbas - 1;
+        parts.push(gpt::GptPartition {
+            part_num: slots[i],
+            type_guid: ty,
+            part_uuid: rand_unique_member_uuid(rng, &mut used_uuids),
+            first_lba: cur,
+            last_lba: p_last,
+            attributes: if rng.random_bool(0.5) {
+                rng.random::<u64>()
+            } else {
+                0
+            },
+            name: format!("m-{i}-slot-{}", slots[i]),
+        });
+        if i + 1 < cfg.n_parts {
+            let after = p_last + 1;
+            let room = (span_end - after + 1) - rem_after;
+            cur = after + cfg.profile.inner_gap(rng, cfg.lbs, room);
+        }
+    }
+    parts
+}
+
+fn oracle_member_has_meta_gap(table: &gpt::GptTable) -> bool {
+    use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
+
+    let lbs = table.logical_bs;
+    let mut occ: Vec<(u64, u64)> = table
+        .partitions
+        .iter()
+        .map(|p| (p.first_lba * lbs, (p.last_lba + 1) * lbs))
+        .collect();
+    occ.sort_unstable();
+
+    let mut gaps = Vec::new();
+    let mut cur = table.first_usable_lba * lbs;
+    let usable_end = (table.last_usable_lba + 1) * lbs;
+    for (s, e) in occ {
+        if s > cur {
+            gaps.push((cur, s));
+        }
+        cur = cur.max(e);
+    }
+    if usable_end > cur {
+        gaps.push((cur, usable_end));
+    }
+
+    gaps.iter().any(|&(s, e)| {
+        let a_start = s.next_multiple_of(4096);
+        let a_end = e - (e % 4096);
+        a_end
+            .checked_sub(a_start)
+            .is_some_and(|avail| avail >= CONFIG_MIN_BYTES)
+    })
+}
+
+fn stamp_disk_payloads(
+    file: &std::fs::File,
+    table: Option<&gpt::GptTable>,
+    rng: &mut rand_chacha::ChaCha8Rng,
+) {
+    use rand::RngCore;
+
+    if let Some(tbl) = table {
+        let lbs = tbl.logical_bs;
+        for p in &tbl.partitions {
+            let start = p.start_bytes(lbs);
+            let len = p.len_bytes(lbs);
+            let head_len = (len as usize).min(4096);
+            let mut buf = vec![0u8; head_len];
+            rng.fill_bytes(&mut buf);
+            buf[0] |= 0x01;
+            file.write_all_at(&buf, start).unwrap();
+            if len > 4096 {
+                let tail_len = ((len - 4096) as usize).min(4096);
+                let mut tbuf = vec![0u8; tail_len];
+                rng.fill_bytes(&mut tbuf);
+                tbuf[tail_len - 1] |= 0x80;
+                file.write_all_at(&tbuf, start + len - tail_len as u64)
+                    .unwrap();
+            }
+        }
+    } else {
+        let mut buf = [0u8; 4096];
+        rng.fill_bytes(&mut buf);
+        buf[0] |= 0x5A;
+        let _ = file.write_all_at(&buf, 4096);
+    }
+}
+
+fn read_all_disk_bytes(file: &std::fs::File, len: u64) -> Vec<u8> {
+    let mut buf = vec![0u8; len as usize];
+    file.read_exact_at(&mut buf, 0).unwrap();
+    buf
+}
+
+struct FreshSpareExpect {
+    payload_start: u64,
+    payload_len: u64,
+    meta_range: Option<(u64, u64)>,
+}
+
+fn oracle_fresh_spare_plan(
+    dev_len: u64,
+    logical_bs: u64,
+    has_config: bool,
+    reserve_tail_bytes: u64,
+    required_len: u64,
+) -> Option<FreshSpareExpect> {
+    const ALIGN_1M: u64 = 1 << 20;
+
+    let (_, last_usable) = gpt::usable_lba_bounds(dev_len, logical_bs).ok()?;
+    let tail_bytes = if has_config {
+        reserve_tail_bytes.max(DEFAULT_META_PARTITION_BYTES)
+    } else {
+        reserve_tail_bytes
+    };
+    if !tail_bytes.is_multiple_of(ALIGN_1M) {
+        return None;
+    }
+    let usable_end = (last_usable + 1) * logical_bs;
+    let tail_end = usable_end - (usable_end % ALIGN_1M);
+    let payload_end = tail_end.checked_sub(tail_bytes)?;
+    if payload_end <= ALIGN_1M {
+        return None;
+    }
+    let payload_len = payload_end - ALIGN_1M;
+    if payload_len < required_len {
+        return None;
+    }
+    Some(FreshSpareExpect {
+        payload_start: ALIGN_1M,
+        payload_len,
+        meta_range: has_config.then_some((payload_end, tail_bytes)),
+    })
+}
+
+fn fuzz_adopt_member(seed: u64, rng: &mut rand_chacha::ChaCha8Rng) {
+    use ferraid_core::blockdev::{BLOCK_ALIGN, BlockDev};
+    use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
+    use ferraid_core::layout::align_down;
+    use rand::Rng;
+
+    let mut adopt_with_config_ok = [0usize; 2];
+    let mut adopt_zero_touch_ok = [0usize; 2];
+    let mut adopt_rejected_ambiguous = [0usize; 2];
+    let mut adopt_rejected_none = [0usize; 2];
+    let mut adopt_rejected_tiny_payload = 0usize;
+    let mut adopt_rejected_existing_meta = [0usize; 2];
+    let mut adopt_rejected_tight_slack = [0usize; 2];
+    let mut adopt_rejected_no_gpt = [0usize; 2];
+    let mut adopt_rejected_parity_role = [0usize; 2];
+
+    // Orthogonal 2 (lbs) x 4 (profile) x 8 (regime) = 64 cells, run twice (128 iterations).
+    for iter in 0..128usize {
+        let lbs_idx = iter & 1;
+        let lbs = if lbs_idx == 0 { 512u64 } else { 4096u64 };
+        let profile = ALL_MEMBER_PROFILES[(iter >> 1) & 3];
+        let regime = (iter >> 3) & 7;
+
+        let dev_len = match rng.random_range(0..4u8) {
+            0 => {
+                let min_lbas = 2 + (16384 / lbs) * 2 + 2;
+                (min_lbas + rng.random_range(32..=220u64)) * lbs
+            }
+            1 => (rng.random_range(2..=4u64) << 20) + rng.random_range(1..=63u64) * lbs,
+            _ => rng.random_range(2..=5u64) << 20,
+        };
+        let disk = temp_disk(dev_len);
+
+        let initial_table = if regime == 0 {
+            if rng.random_bool(0.5) {
+                let mut mbr = vec![0u8; 512];
+                mbr[510] = 0x55;
+                mbr[511] = 0xAA;
+                disk.as_file().write_all_at(&mbr, 0).unwrap();
+            }
+            stamp_disk_payloads(disk.as_file(), None, rng);
+            None
+        } else {
+            let (first_u, last_u) = gpt::usable_lba_bounds(dev_len, lbs).unwrap();
+            let (n_parts, adoptable, metas, tiny_adoptable) = match regime {
+                1 => (
+                    if iter < 64 {
+                        0
+                    } else {
+                        rng.random_range(1..16usize)
+                    },
+                    0,
+                    usize::from(rng.random_bool(0.3)),
+                    false,
+                ),
+                2 => {
+                    let n = rng.random_range(2..16usize);
+                    (n, rng.random_range(2..=n.min(4)), 0, false)
+                }
+                3 => (rng.random_range(2..16usize), 1, 1, false),
+                4 => (rng.random_range(1..16usize), 1, 0, lbs == 512),
+                _ => (rng.random_range(1..16usize), 1, 0, false),
+            };
+            let cfg = MemberSpecCfg {
+                lbs,
+                n_parts,
+                profile,
+                adoptable,
+                metas,
+                tiny_adoptable,
+                tiny_meta: false,
+            };
+            let specs = gen_member_gpt_specs(rng, first_u, last_u, &cfg);
+            let tbl = write_gpt_layout(
+                disk.as_file(),
+                dev_len,
+                lbs,
+                rand_member_gpt_uuid(rng),
+                &specs,
+            )
+            .unwrap();
+            stamp_disk_payloads(disk.as_file(), Some(&tbl), rng);
+            Some(tbl)
+        };
+
+        let disk_before = read_all_disk_bytes(disk.as_file(), dev_len);
+        let lock = open_exclusive_backing::<ReadWrite>(disk.path()).unwrap();
+
+        assert!(
+            plan_gpt_member(
+                disk.path(),
+                &lock,
+                MemberRole::Parity,
+                true,
+                false,
+                0,
+                "fuzzadopt",
+            )
+            .is_err()
+        );
+        adopt_rejected_parity_role[lbs_idx] += 1;
+
+        let adoptable: Vec<&gpt::GptPartition> = initial_table
+            .as_ref()
+            .map(|t| {
+                t.partitions
+                    .iter()
+                    .filter(|p| !gpt::is_non_adoptable_gpt_type(&p.type_guid))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let unique_adopt = (adoptable.len() == 1).then(|| adoptable[0]);
+        let usable_ok =
+            unique_adopt.is_some_and(|p| align_down(p.len_bytes(lbs), BLOCK_ALIGN as u64) > 0);
+        let probe_res = probe_zero_touch_member(disk.path(), &lock);
+
+        if !(initial_table.is_some() && usable_ok) {
+            let err = probe_res.expect_err("probe_zero_touch_member must fail closed");
+            if initial_table.is_none() {
+                adopt_rejected_no_gpt[lbs_idx] += 1;
+            } else if adoptable.is_empty() {
+                adopt_rejected_none[lbs_idx] += 1;
+            } else if adoptable.len() >= 2 {
+                let msg = format!("{err:#}");
+                for cand in &adoptable {
+                    assert!(
+                        msg.contains(&cand.part_uuid_str()),
+                        "seed={seed:#x} iter={iter}: ambiguity error missing {}: {msg}",
+                        cand.part_uuid_str()
+                    );
+                }
+                adopt_rejected_ambiguous[lbs_idx] += 1;
+            } else {
+                adopt_rejected_tiny_payload += 1;
+            }
+            for hc in [false, true] {
+                assert!(
+                    plan_gpt_member(
+                        disk.path(),
+                        &lock,
+                        MemberRole::Data,
+                        true,
+                        hc,
+                        0,
+                        "fuzzadopt",
+                    )
+                    .is_err()
+                );
+            }
+            assert_eq!(
+                read_all_disk_bytes(lock.as_file(), dev_len),
+                disk_before,
+                "seed={seed:#x} iter={iter}: failed adopt mutated disk"
+            );
+            continue;
+        }
+
+        let target_part = unique_adopt.unwrap();
+        let probed = probe_res.unwrap_or_else(|e| {
+            panic!("seed={seed:#x} iter={iter}: expected probe_zero_touch_member Ok: {e:#}")
+        });
+        assert_eq!(
+            probed.part_uuid.as_guid(),
+            gpt::gpt_bytes_to_guid(&target_part.part_uuid)
+        );
+        assert_eq!(probed.payload_len, target_part.len_bytes(lbs));
+        assert_eq!(
+            probed.usable_bytes,
+            align_down(target_part.len_bytes(lbs), BLOCK_ALIGN as u64)
+        );
+
+        // Zero-touch adoption (has_config=false) leaves the ENTIRE disk byte-for-byte untouched.
+        let zplan = plan_gpt_member(
+            disk.path(),
+            &lock,
+            MemberRole::Data,
+            true,
+            false,
+            0,
+            "fuzzadopt",
+        )
+        .unwrap_or_else(|e| panic!("seed={seed:#x} iter={iter}: zero-touch plan failed: {e:#}"));
+        assert_eq!(zplan.payload_part_uuid, probed.part_uuid);
+        assert!(zplan.meta_part_uuid.is_none() && zplan.logical_bs == lbs);
+        let zfmt = commit_gpt_member(disk.path(), &lock, &zplan).unwrap();
+        assert!(!zfmt.has_config && zfmt.meta_part_uuid.is_none() && zfmt.meta_slice.is_none());
+        assert_eq!(zfmt.part_uuid, probed.part_uuid);
+        assert_eq!(zfmt.payload_start, target_part.start_bytes(lbs));
+        assert_eq!(zfmt.payload_len, target_part.len_bytes(lbs));
+        assert_eq!(
+            read_all_disk_bytes(lock.as_file(), dev_len),
+            disk_before,
+            "seed={seed:#x} iter={iter}: zero-touch adopt mutated disk"
+        );
+        adopt_zero_touch_ok[lbs_idx] += 1;
+
+        // Adopt with meta append (has_config=true).
+        let tbl = initial_table.as_ref().unwrap();
+        let has_existing_meta = !tbl.find_by_type(&FERRAID_META_TYPE_GUID_BYTES).is_empty();
+        let has_free_gap = oracle_member_has_meta_gap(tbl);
+        let cplan_res = plan_gpt_member(
+            disk.path(),
+            &lock,
+            MemberRole::Data,
+            true,
+            true,
+            0,
+            "fuzzadopt",
+        );
+
+        if has_existing_meta || !has_free_gap {
+            assert!(
+                cplan_res.is_err(),
+                "seed={seed:#x} iter={iter}: adopt+meta must fail (existing_meta={has_existing_meta}, has_gap={has_free_gap})"
+            );
+            if has_existing_meta {
+                adopt_rejected_existing_meta[lbs_idx] += 1;
+            } else {
+                adopt_rejected_tight_slack[lbs_idx] += 1;
+            }
+            assert_eq!(
+                read_all_disk_bytes(lock.as_file(), dev_len),
+                disk_before,
+                "seed={seed:#x} iter={iter}: rejected adopt+meta mutated disk"
+            );
+            continue;
+        }
+
+        let cplan = cplan_res.unwrap_or_else(|e| {
+            panic!("seed={seed:#x} iter={iter}: expected adopt+meta Ok: {e:#}")
+        });
+        let planned_mu = cplan.meta_part_uuid.expect("planned meta UUID");
+        assert_eq!(cplan.payload_part_uuid, probed.part_uuid);
+        assert_eq!(cplan.logical_bs, lbs);
+        assert!(cplan.meta_len >= CONFIG_MIN_BYTES);
+
+        let cfmt = commit_gpt_member(disk.path(), &lock, &cplan).unwrap_or_else(|e| {
+            panic!("seed={seed:#x} iter={iter}: commit_gpt_member failed: {e:#}")
+        });
+        assert_eq!(cfmt.part_uuid, probed.part_uuid);
+        assert_eq!(cfmt.meta_part_uuid, Some(planned_mu));
+        assert_eq!(cfmt.payload_start, target_part.start_bytes(lbs));
+        assert_eq!(cfmt.payload_len, target_part.len_bytes(lbs));
+        assert_eq!(cfmt.meta_len, Some(cplan.meta_len));
+        assert_eq!(
+            cfmt.meta_slice.as_ref().expect("meta_slice").len_bytes(),
+            cplan.meta_len
+        );
+
+        // Verify Primary AND Backup GPT at original `lbs`, lowest free slot, and verbatim entries.
+        let backup_lba = dev_len / lbs - 1;
+        let on_disk = gpt::read_gpt_at(lock.as_file(), dev_len, lbs, 1)
+            .unwrap()
+            .expect("committed primary GPT readable at original lbs");
+        let on_disk_backup = gpt::read_gpt_at(lock.as_file(), dev_len, lbs, backup_lba)
+            .unwrap()
+            .expect("committed backup GPT readable at original lbs");
+        assert_eq!(on_disk_backup, on_disk);
+        assert_eq!(on_disk.disk_guid, tbl.disk_guid);
+        assert_eq!(on_disk.partitions.len(), tbl.partitions.len() + 1);
+        for orig in &tbl.partitions {
+            assert_eq!(
+                on_disk.find_by_part_uuid(orig.part_uuid_guid()),
+                Some(orig),
+                "seed={seed:#x} iter={iter}: existing partition not preserved verbatim"
+            );
+        }
+        let used_slots: BTreeSet<u32> = tbl.partitions.iter().map(|p| p.part_num).collect();
+        let expected_slot = (1..=128u32).find(|s| !used_slots.contains(s)).unwrap();
+        let on_disk_meta = on_disk
+            .find_by_part_uuid(planned_mu)
+            .expect("appended meta present on disk");
+        assert_eq!(on_disk_meta.part_num, expected_slot);
+        assert_eq!(on_disk_meta.type_guid, FERRAID_META_TYPE_GUID_BYTES);
+        assert_eq!(on_disk_meta.start_bytes(lbs) % 4096, 0);
+        assert_eq!(on_disk_meta.len_bytes(lbs), cplan.meta_len);
+        assert_eq!(Some(on_disk_meta.start_bytes(lbs)), cfmt.meta_start);
+
+        let disk_after = read_all_disk_bytes(lock.as_file(), dev_len);
+        let usable_start = (tbl.first_usable_lba * lbs) as usize;
+        let usable_end = ((tbl.last_usable_lba + 1) * lbs) as usize;
+        assert_eq!(
+            &disk_after[usable_start..usable_end],
+            &disk_before[usable_start..usable_end],
+            "seed={seed:#x} iter={iter}: commit_gpt_member mutated payload bytes"
+        );
+        adopt_with_config_ok[lbs_idx] += 1;
+    }
+
+    for i in 0..2 {
+        assert!(adopt_with_config_ok[i] > 0 && adopt_zero_touch_ok[i] > 0);
+        assert!(adopt_rejected_ambiguous[i] > 0 && adopt_rejected_none[i] > 0);
+        assert!(adopt_rejected_existing_meta[i] > 0 && adopt_rejected_tight_slack[i] > 0);
+        assert!(adopt_rejected_no_gpt[i] > 0 && adopt_rejected_parity_role[i] > 0);
+    }
+    assert!(adopt_rejected_tiny_payload > 0);
+}
+
+fn fuzz_prepare_spare_disk(seed: u64, rng: &mut rand_chacha::ChaCha8Rng) {
+    use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
+    use rand::Rng;
+
+    let mut spare_reuse_ok = [0usize; 2];
+    let mut spare_resume_reuse_ok = [0usize; 2];
+    let mut spare_resume_rejected = [0usize; 2];
+    let mut spare_resume_no_gpt_rejected = [0usize; 2];
+    let mut spare_fresh_ok = [0usize; 2];
+    let mut spare_fresh_rejected = [0usize; 2];
+
+    // Orthogonal 2 (lbs) x 4 (mode) x 8 (scenario) = 64 cells, run twice (128 iterations).
+    for iter in 0..128usize {
+        let lbs_idx = iter & 1;
+        let lbs = if lbs_idx == 0 { 512u64 } else { 4096u64 };
+        let mode = (iter >> 1) & 3;
+        let scenario = (iter >> 3) & 7;
+        let (self_replace, resuming) = match mode {
+            0 => (false, true),
+            1 => (true, false),
+            2 => (true, true),
+            _ => (false, false),
+        };
+
+        let dev_len = match scenario {
+            1 => rng.random_range(4..=6u64) << 20,
+            2 if mode == 3 => 1u64 << 20, // too small for fresh format
+            _ => match rng.random_range(0..5u8) {
+                0 => 1u64 << 20,
+                1 => (2 << 20) + rng.random_range(0..=40u64) * 512,
+                2 => (3 << 20) + rng.random_range(0..=40u64) * 512,
+                _ => rng.random_range(4..=6u64) << 20,
+            },
+        };
+        let disk = temp_disk(dev_len);
+
+        let initial_table = if scenario == 0 {
+            stamp_disk_payloads(disk.as_file(), None, rng);
+            None
+        } else {
+            let (first_u, last_u) = gpt::usable_lba_bounds(dev_len, lbs).unwrap();
+            let profile = ALL_MEMBER_PROFILES[rng.random_range(0..4usize)];
+            let (n_parts, adoptable, metas, tiny_meta) = match scenario {
+                1 => (rng.random_range(2..16usize), 1, 1, false),
+                2 => (rng.random_range(3..16usize), 1, 2, false), // ambiguous meta
+                3 => (rng.random_range(2..16usize), 1, 1, true),  // < 8 KiB meta
+                _ => {
+                    let n = rng.random_range(0..16usize);
+                    let a = if n == 0 {
+                        0
+                    } else {
+                        rng.random_range(0..=n.min(3))
+                    };
+                    let m = rng.random_range(0..=(n - a).min(2));
+                    (n, a, m, m > 0 && rng.random_bool(0.25))
+                }
+            };
+            let cfg = MemberSpecCfg {
+                lbs,
+                n_parts,
+                profile,
+                adoptable,
+                metas,
+                tiny_adoptable: false,
+                tiny_meta,
+            };
+            let specs = gen_member_gpt_specs(rng, first_u, last_u, &cfg);
+            let tbl = write_gpt_layout(
+                disk.as_file(),
+                dev_len,
+                lbs,
+                rand_member_gpt_uuid(rng),
+                &specs,
+            )
+            .unwrap();
+            stamp_disk_payloads(disk.as_file(), Some(&tbl), rng);
+            Some(tbl)
+        };
+
+        let disk_before = read_all_disk_bytes(disk.as_file(), dev_len);
+        let role = if rng.random_bool(0.5) {
+            MemberRole::Data
+        } else {
+            MemberRole::Parity
+        };
+        let has_config = match scenario {
+            2 | 3 => true,
+            _ => rng.random_bool(0.6),
+        };
+
+        let expected_payload_uuid =
+            match initial_table.as_ref().filter(|t| !t.partitions.is_empty()) {
+                Some(tbl) => {
+                    let pick = if matches!(scenario, 1..=3) {
+                        2
+                    } else {
+                        rng.random_range(0..6u8)
+                    };
+                    match pick {
+                        0 => None,
+                        1 => Some(PayloadPartUuid::from_bytes(rand_member_gpt_uuid(rng)).unwrap()),
+                        _ => {
+                            let valid_payloads: Vec<&gpt::GptPartition> = tbl
+                                .partitions
+                                .iter()
+                                .filter(|p| {
+                                    p.type_guid != FERRAID_META_TYPE_GUID_BYTES
+                                        && p.type_guid != FERRAID_INTENT_TYPE_GUID_BYTES
+                                        && !(role == MemberRole::Data
+                                            && p.type_guid == gpt::FERRAID_PARITY_TYPE_GUID_BYTES)
+                                })
+                                .collect();
+                            let chosen = if !valid_payloads.is_empty()
+                                && (matches!(scenario, 1..=3) || rng.random_bool(0.75))
+                            {
+                                valid_payloads[rng.random_range(0..valid_payloads.len())]
+                            } else {
+                                &tbl.partitions[rng.random_range(0..tbl.partitions.len())]
+                            };
+                            Some(PayloadPartUuid::from_guid(chosen.part_uuid_guid()).unwrap())
+                        }
+                    }
+                }
+                None => {
+                    if iter < 64 {
+                        None
+                    } else {
+                        Some(PayloadPartUuid::from_bytes(rand_member_gpt_uuid(rng)).unwrap())
+                    }
+                }
+            };
+
+        let expected_meta_uuid = match initial_table.as_ref().filter(|t| !t.partitions.is_empty()) {
+            Some(tbl) => {
+                let metas = tbl.find_by_type(&FERRAID_META_TYPE_GUID_BYTES);
+                match scenario {
+                    1 | 3 if !metas.is_empty() => {
+                        let m = metas[rng.random_range(0..metas.len())];
+                        Some(MetaPartUuid::from_guid(m.part_uuid_guid()).unwrap())
+                    }
+                    2 => None, // exercises ambiguous multi-meta rejection
+                    _ => match rng.random_range(0..5u8) {
+                        0 => None,
+                        1 => Some(MetaPartUuid::from_bytes(rand_member_gpt_uuid(rng)).unwrap()),
+                        2 if !metas.is_empty() => {
+                            let m = metas[rng.random_range(0..metas.len())];
+                            Some(MetaPartUuid::from_guid(m.part_uuid_guid()).unwrap())
+                        }
+                        3 => {
+                            let any = &tbl.partitions[rng.random_range(0..tbl.partitions.len())];
+                            Some(MetaPartUuid::from_guid(any.part_uuid_guid()).unwrap())
+                        }
+                        _ => metas
+                            .first()
+                            .map(|m| MetaPartUuid::from_guid(m.part_uuid_guid()).unwrap()),
+                    },
+                }
+            }
+            None => None,
+        };
+
+        let matched_payload_len = initial_table
+            .as_ref()
+            .and_then(|t| expected_payload_uuid.and_then(|pu| t.find_by_part_uuid(pu)))
+            .map(|p| p.len_bytes(lbs));
+        let required_len = match scenario {
+            1 if mode == 3 => 1 << 20,
+            1..=3 => matched_payload_len.unwrap_or(1 << 20),
+            _ => match (matched_payload_len, rng.random_range(0..5u8)) {
+                (Some(plen), 0 | 1) => plen,
+                (Some(plen), 2) => plen.saturating_sub(lbs).max(4096).min(plen),
+                (Some(plen), 3) => plen.saturating_add(4096),
+                (_, 4) => dev_len + (1 << 20),
+                _ => 1 << 20,
+            },
+        };
+        let reserve_tail_bytes = if scenario == 1 && mode == 3 {
+            if has_config {
+                DEFAULT_META_PARTITION_BYTES
+            } else {
+                0
+            }
+        } else {
+            match rng.random_range(0..6u8) {
+                0 => 0,
+                1 | 2 => DEFAULT_META_PARTITION_BYTES,
+                3 => 2 * DEFAULT_META_PARTITION_BYTES,
+                4 => 4096,
+                _ => u64::MAX - (u64::MAX % (1 << 20)),
+            }
+        };
+
+        let spec = SparePrepSpec {
+            role,
+            required_len,
+            has_config,
+            reserve_tail_bytes,
+            self_replace,
+            resuming,
+            expected_payload_uuid,
+            expected_meta_uuid,
+            array_name: "fuzzspare".into(),
+        };
+
+        let reuse_oracle = if self_replace || resuming {
+            expected_payload_uuid.and_then(|exp_pu| {
+                let tbl = initial_table.as_ref()?;
+                let p = tbl.find_by_part_uuid(exp_pu)?;
+                if p.type_guid == FERRAID_META_TYPE_GUID_BYTES
+                    || p.type_guid == FERRAID_INTENT_TYPE_GUID_BYTES
+                    || (role == MemberRole::Data
+                        && p.type_guid == gpt::FERRAID_PARITY_TYPE_GUID_BYTES)
+                    || p.len_bytes(lbs) < required_len
+                {
+                    return None;
+                }
+                if !has_config {
+                    return Some((p, None));
+                }
+                let m = match expected_meta_uuid {
+                    Some(mu) => tbl
+                        .find_by_part_uuid(mu)
+                        .filter(|mp| mp.type_guid == FERRAID_META_TYPE_GUID_BYTES)?,
+                    None => tbl.find_unique_by_type(&FERRAID_META_TYPE_GUID_BYTES)?,
+                };
+                (m.len_bytes(lbs) >= CONFIG_MIN_BYTES).then_some((p, Some(m)))
+            })
+        } else {
+            None
+        };
+
+        let target = VerifiedTarget::for_existing_member(
+            disk.path().to_path_buf(),
+            open_exclusive_backing::<ReadWrite>(disk.path()).unwrap(),
+        )
+        .unwrap();
+        let backing_lbs = u64::from(target.backing().logical_bs()).max(512);
+        let res = prepare_spare_disk(&target, &spec);
+
+        if let Some((exp_p, exp_m)) = reuse_oracle {
+            let layout = res.unwrap_or_else(|e| {
+                panic!("seed={seed:#x} phase2 iter={iter}: expected reuse Ok: {e:#}")
+            });
+            match layout {
+                PreparedSpareLayout::WholeDisk {
+                    reused_existing,
+                    part_uuid,
+                    meta_part_uuid,
+                    payload_start,
+                    payload_len,
+                    meta_range,
+                } => {
+                    assert!(reused_existing);
+                    assert_eq!(part_uuid.as_guid(), exp_p.part_uuid_guid());
+                    assert_eq!(payload_start, exp_p.start_bytes(lbs));
+                    assert_eq!(payload_len, exp_p.len_bytes(lbs));
+                    assert_eq!(
+                        meta_part_uuid.map(MetaPartUuid::as_guid),
+                        exp_m.map(gpt::GptPartition::part_uuid_guid)
+                    );
+                    assert_eq!(
+                        meta_range,
+                        exp_m.map(|m| (m.start_bytes(lbs), m.len_bytes(lbs)))
+                    );
+                }
+                PreparedSpareLayout::PartitionNode { .. } => panic!("expected WholeDisk"),
+            }
+            assert_eq!(
+                read_all_disk_bytes(target.backing().as_file(), dev_len),
+                disk_before,
+                "seed={seed:#x} phase2 iter={iter}: reused spare mutated disk"
+            );
+            spare_reuse_ok[lbs_idx] += 1;
+            if resuming {
+                spare_resume_reuse_ok[lbs_idx] += 1;
+            }
+        } else if resuming {
+            assert!(
+                res.is_err(),
+                "seed={seed:#x} phase2 iter={iter}: non-matching resume must fail closed"
+            );
+            assert_eq!(
+                read_all_disk_bytes(target.backing().as_file(), dev_len),
+                disk_before,
+                "seed={seed:#x} phase2 iter={iter}: failed resume mutated disk"
+            );
+            spare_resume_rejected[lbs_idx] += 1;
+            if initial_table.is_none() {
+                spare_resume_no_gpt_rejected[lbs_idx] += 1;
+            }
+        } else if let Some(exp) = oracle_fresh_spare_plan(
+            dev_len,
+            backing_lbs,
+            has_config,
+            reserve_tail_bytes,
+            required_len,
+        ) {
+            let layout = res.unwrap_or_else(|e| {
+                panic!("seed={seed:#x} phase2 iter={iter}: expected fresh format Ok: {e:#}")
+            });
+            match layout {
+                PreparedSpareLayout::WholeDisk {
+                    reused_existing,
+                    part_uuid,
+                    meta_part_uuid,
+                    payload_start,
+                    payload_len,
+                    meta_range,
+                } => {
+                    assert!(!reused_existing);
+                    assert_eq!(payload_start, exp.payload_start);
+                    assert_eq!(payload_len, exp.payload_len);
+                    assert!(payload_len >= required_len);
+                    assert_eq!(meta_range, exp.meta_range);
+                    assert_eq!(meta_part_uuid.is_some(), has_config);
+
+                    let fresh_tbl = gpt::read_gpt(target.backing().as_file(), dev_len, backing_lbs)
+                        .unwrap()
+                        .expect("freshly formatted GPT readable");
+                    let p_entry = fresh_tbl
+                        .find_by_part_uuid(part_uuid)
+                        .expect("payload entry present");
+                    let expected_type = match role {
+                        MemberRole::Data => gpt::LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+                        MemberRole::Parity => gpt::FERRAID_PARITY_TYPE_GUID_BYTES,
+                    };
+                    assert_eq!(p_entry.type_guid, expected_type);
+                    if let Some(mu) = meta_part_uuid {
+                        let m_entry = fresh_tbl.find_by_part_uuid(mu).expect("meta entry present");
+                        assert_eq!(m_entry.type_guid, FERRAID_META_TYPE_GUID_BYTES);
+                    }
+                }
+                PreparedSpareLayout::PartitionNode { .. } => panic!("expected WholeDisk"),
+            }
+            spare_fresh_ok[lbs_idx] += 1;
+        } else {
+            assert!(
+                res.is_err(),
+                "seed={seed:#x} phase2 iter={iter}: impossible fresh spare plan must fail closed"
+            );
+            assert_eq!(
+                read_all_disk_bytes(target.backing().as_file(), dev_len),
+                disk_before,
+                "seed={seed:#x} phase2 iter={iter}: failed fresh spare mutated disk"
+            );
+            spare_fresh_rejected[lbs_idx] += 1;
+        }
+    }
+
+    for i in 0..2 {
+        assert!(spare_reuse_ok[i] > 0 && spare_resume_reuse_ok[i] > 0);
+        assert!(spare_resume_rejected[i] > 0 && spare_resume_no_gpt_rejected[i] > 0);
+        assert!(spare_fresh_ok[i] > 0 && spare_fresh_rejected[i] > 0);
+    }
+}
+
+#[test]
+fn member_format_adopt_and_prepare_spare_fuzz() {
+    use rand_chacha::ChaCha8Rng;
+    use rand_chacha::rand_core::SeedableRng;
+
+    let seed = member_fuzz_seed();
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+
+    fuzz_adopt_member(seed, &mut rng);
+    fuzz_prepare_spare_disk(seed, &mut rng);
+}

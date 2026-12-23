@@ -1296,3 +1296,1366 @@ fn phase1_backing_store_and_resolve_edge_branches() {
     assert!(offline.disks.is_empty());
     reactor.cancel_and_drain();
 }
+
+// ---- Live daemon assembly & resume-candidate two-phase property fuzzer ------
+
+fn assemble_fuzz_seed() -> u64 {
+    std::env::var("FERRAID_TEST_SEED")
+        .ok()
+        .and_then(|s| {
+            let t = s.trim();
+            if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                u64::from_str_radix(hex, 16).ok()
+            } else {
+                t.parse::<u64>().ok()
+            }
+        })
+        .unwrap_or(0xA55E_F022_2026)
+}
+
+fn rand_nonzero_guid(rng: &mut rand_chacha::ChaCha8Rng) -> Guid {
+    use rand::Rng;
+    let mut b = [0u8; 16];
+    rng.fill(&mut b);
+    b[0] |= 1;
+    b[6] = (b[6] & 0x0F) | 0x40;
+    b[8] = (b[8] & 0x3F) | 0x80;
+    Guid(b)
+}
+
+fn shuffle_vec<T>(rng: &mut rand_chacha::ChaCha8Rng, slice: &mut [T]) {
+    use rand::Rng;
+    for i in (1..slice.len()).rev() {
+        let j = rng.random_range(0..=i);
+        slice.swap(i, j);
+    }
+}
+
+/// Write a deterministic GPT member disk image (`lbs = 512`) using ONLY
+/// `ChaCha8Rng` UUIDs (zero OS entropy). Returns `(payload_off, meta_off_opt)`.
+fn write_seeded_member_disk(
+    rng: &mut rand_chacha::ChaCha8Rng,
+    path: &Path,
+    role: MemberRole,
+    label: &str,
+    part_uuid: Guid,
+    payload_len: u64,
+    p2: Option<(Guid, Option<&[u8]>)>,
+) -> (u64, Option<(u64, u64)>) {
+    use crate::disk::gpt::{
+        FERRAID_PARITY_TYPE_GUID_BYTES, GptPartition, LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+        guid_to_gpt_bytes,
+    };
+    use std::io::{Seek, SeekFrom, Write};
+
+    const LBS: u64 = 512;
+    const PAYLOAD_OFF: u64 = 1 << 20;
+    const META_LEN: u64 = 1 << 20;
+
+    let payload_end = PAYLOAD_OFF + payload_len;
+    let meta_off = (payload_end + (1 << 20) - 1) & !((1 << 20) - 1);
+    let disk_len = meta_off + if p2.is_some() { META_LEN } else { 0 } + (1 << 20);
+    make_sparse(path, disk_len);
+
+    let payload_type = match role {
+        MemberRole::Data => LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+        MemberRole::Parity => FERRAID_PARITY_TYPE_GUID_BYTES,
+    };
+    let mut parts = vec![GptPartition {
+        part_num: 1,
+        type_guid: payload_type,
+        part_uuid: guid_to_gpt_bytes(part_uuid),
+        first_lba: PAYLOAD_OFF / LBS,
+        last_lba: payload_end / LBS - 1,
+        attributes: 0,
+        name: label.to_string(),
+    }];
+    let meta_coord = p2.map(|(mu, _)| {
+        parts.push(GptPartition {
+            part_num: 2,
+            type_guid: FERRAID_META_TYPE_GUID_BYTES,
+            part_uuid: guid_to_gpt_bytes(mu),
+            first_lba: meta_off / LBS,
+            last_lba: (meta_off + META_LEN) / LBS - 1,
+            attributes: 0,
+            name: "ferraid-meta".to_string(),
+        });
+        (meta_off, META_LEN)
+    });
+
+    let disk_guid = guid_to_gpt_bytes(rand_nonzero_guid(rng));
+    let mut f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    write_gpt_layout(&f, disk_len, LBS, disk_guid, &parts).unwrap();
+    if let (Some((off, _)), Some((_, Some(bytes)))) = (meta_coord, p2) {
+        f.seek(SeekFrom::Start(off)).unwrap();
+        f.write_all(bytes).unwrap();
+        f.sync_all().unwrap();
+    }
+    (PAYLOAD_OFF, meta_coord)
+}
+
+fn read_8k_at(path: &Path, off: u64) -> Vec<u8> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut buf = vec![0u8; 2 * ferraid_core::format::sealed::PAGE_SIZE];
+    let mut f = std::fs::File::open(path).unwrap();
+    f.seek(SeekFrom::Start(off)).unwrap();
+    f.read_exact(&mut buf).unwrap();
+    buf
+}
+
+fn write_8k_at(path: &Path, off: u64, bytes: &[u8]) {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut f = OpenOptions::new().write(true).open(path).unwrap();
+    f.seek(SeekFrom::Start(off)).unwrap();
+    f.write_all(bytes).unwrap();
+    f.sync_all().unwrap();
+}
+
+#[derive(Clone, Copy)]
+enum ReplicaFault {
+    Healthy,
+    LagTo(u64),
+    CorruptInactiveSlot,
+    CorruptActiveSlot,
+    CorruptBothSlots,
+}
+
+fn apply_replica_fault(
+    path: &Path,
+    off: u64,
+    snapshots: &BTreeMap<u64, Vec<u8>>,
+    fault: ReplicaFault,
+    pool_guid: PoolGuid,
+) {
+    use ferraid_core::config_store::read_best_with_slot;
+    use ferraid_core::format::sealed::PAGE_SIZE;
+
+    match fault {
+        ReplicaFault::Healthy => {}
+        ReplicaFault::LagTo(seq) => {
+            write_8k_at(path, off, &snapshots[&seq]);
+        }
+        ReplicaFault::CorruptInactiveSlot | ReplicaFault::CorruptActiveSlot => {
+            let fdev = FileDev::open(path, false)
+                .unwrap()
+                .slice(off, (2 * PAGE_SIZE) as u64)
+                .unwrap();
+            let (_, active_slot) = smol::block_on(read_best_with_slot(&fdev, Some(&pool_guid)))
+                .unwrap()
+                .unwrap();
+            let target_slot = match fault {
+                ReplicaFault::CorruptActiveSlot => active_slot,
+                ReplicaFault::CorruptInactiveSlot => 1 - active_slot,
+                _ => unreachable!(),
+            };
+            let mut raw = read_8k_at(path, off);
+            let start = usize::from(target_slot) * PAGE_SIZE;
+            for b in &mut raw[start..start + PAGE_SIZE] {
+                *b ^= 0xA5;
+            }
+            write_8k_at(path, off, &raw);
+        }
+        ReplicaFault::CorruptBothSlots => {
+            let raw = vec![0xDEu8; 2 * PAGE_SIZE];
+            write_8k_at(path, off, &raw);
+        }
+    }
+}
+
+fn pick_replica_fault(
+    rng: &mut rand_chacha::ChaCha8Rng,
+    roll: u8,
+    latest_seqno: u64,
+    any_corrupt: &mut bool,
+) -> ReplicaFault {
+    use rand::Rng;
+    match roll {
+        0..=4 => ReplicaFault::Healthy,
+        5..=6 => ReplicaFault::LagTo(rng.random_range(1..latest_seqno)),
+        7 => {
+            *any_corrupt = true;
+            ReplicaFault::CorruptInactiveSlot
+        }
+        8 => {
+            *any_corrupt = true;
+            ReplicaFault::CorruptActiveSlot
+        }
+        _ => {
+            *any_corrupt = true;
+            ReplicaFault::CorruptBothSlots
+        }
+    }
+}
+
+fn effective_replica_version(path: &Path, off: u64, pool_guid: PoolGuid) -> Option<(u64, u64)> {
+    use ferraid_core::config_store::read_best;
+    use ferraid_core::format::sealed::PAGE_SIZE;
+    let fdev = FileDev::open(path, false)
+        .ok()?
+        .slice(off, (2 * PAGE_SIZE) as u64)
+        .ok()?;
+    smol::block_on(read_best(&fdev, Some(&pool_guid)))
+        .ok()
+        .flatten()
+        .map(|d| (d.seqno, d.epoch))
+}
+
+/// Write a deterministic fresh/resume spare disk image (zero OS entropy):
+/// optional non-payload system partition (ESP/BIOS/MSR/Swap/Intent) in slot 1,
+/// `1..=2` payload partitions (data or parity), and optional blank metadata
+/// partition. Returns `(payload_uuids, meta_uuid_opt)`.
+fn write_seeded_fresh_spare(
+    rng: &mut rand_chacha::ChaCha8Rng,
+    spare_path: &Path,
+) -> (Vec<Guid>, Option<Guid>) {
+    use crate::disk::gpt::{
+        BIOS_BOOT_TYPE_GUID_BYTES, FERRAID_INTENT_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID_BYTES,
+        GptPartition, LINUX_FILESYSTEM_TYPE_GUID_BYTES, LINUX_SWAP_TYPE_GUID_BYTES,
+        MICROSOFT_RESERVED_TYPE_GUID_BYTES, guid_to_gpt_bytes,
+    };
+    use rand::Rng;
+
+    const LBS: u64 = 512;
+    let dev_len = 16u64 << 20;
+    make_sparse(spare_path, dev_len);
+    let mut parts: Vec<GptPartition> = Vec::new();
+    let mut next_part_num = 1u32;
+    let mut cursor_bytes = 1u64 << 20;
+
+    if rng.random_bool(0.5) {
+        let non_payload_ty = match rng.random_range(0..5u8) {
+            0 => EFI_SYSTEM_TYPE_GUID_BYTES,
+            1 => BIOS_BOOT_TYPE_GUID_BYTES,
+            2 => MICROSOFT_RESERVED_TYPE_GUID_BYTES,
+            3 => LINUX_SWAP_TYPE_GUID_BYTES,
+            _ => FERRAID_INTENT_TYPE_GUID_BYTES,
+        };
+        parts.push(GptPartition {
+            part_num: next_part_num,
+            type_guid: non_payload_ty,
+            part_uuid: guid_to_gpt_bytes(rand_nonzero_guid(rng)),
+            first_lba: cursor_bytes / LBS,
+            last_lba: (cursor_bytes + (1 << 20)) / LBS - 1,
+            attributes: 0,
+            name: "non-payload".into(),
+        });
+        next_part_num += 1;
+        cursor_bytes += 1 << 20;
+    }
+
+    let n_payloads = if rng.random_bool(0.35) { 2 } else { 1 };
+    let mut payload_uuids = Vec::with_capacity(n_payloads);
+    for pi in 0..n_payloads {
+        let spu = rand_nonzero_guid(rng);
+        let ty = if rng.random_bool(0.5) {
+            LINUX_FILESYSTEM_TYPE_GUID_BYTES
+        } else {
+            FERRAID_PARITY_TYPE_GUID_BYTES
+        };
+        parts.push(GptPartition {
+            part_num: next_part_num,
+            type_guid: ty,
+            part_uuid: guid_to_gpt_bytes(spu),
+            first_lba: cursor_bytes / LBS,
+            last_lba: (cursor_bytes + (3 << 20)) / LBS - 1,
+            attributes: 0,
+            name: format!("spare-payload-{pi}"),
+        });
+        next_part_num += 1;
+        cursor_bytes += 3 << 20;
+        payload_uuids.push(spu);
+    }
+
+    let meta_uuid = rng.random_bool(0.5).then(|| rand_nonzero_guid(rng));
+    if let Some(smu) = meta_uuid {
+        parts.push(GptPartition {
+            part_num: next_part_num,
+            type_guid: FERRAID_META_TYPE_GUID_BYTES,
+            part_uuid: guid_to_gpt_bytes(smu),
+            first_lba: cursor_bytes / LBS,
+            last_lba: (cursor_bytes + (1 << 20)) / LBS - 1,
+            attributes: 0,
+            name: "spare-meta".into(),
+        });
+    }
+
+    let disk_guid = guid_to_gpt_bytes(rand_nonzero_guid(rng));
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(spare_path)
+        .unwrap();
+    write_gpt_layout(&f, dev_len, LBS, disk_guid, &parts).unwrap();
+    (payload_uuids, meta_uuid)
+}
+
+#[test]
+fn assemble_for_daemon_and_resume_candidates_fuzz() {
+    use super::resume::collect_resume_candidates;
+    use crate::disk::device::{ReadWrite, open_exclusive_backing};
+    use crate::disk::probe::probe_disks;
+    use crate::disk::rebuild_state::{read_rebuild_state, rebuild_state_path, write_rebuild_state};
+    use crate::disk::select::PoolSelectError;
+    use ferraid_core::rebuild_state::{RebuildResumeDecision, RebuildState, compute_resume_plan};
+    use rand::Rng;
+    use rand_chacha::ChaCha8Rng;
+    use rand_chacha::rand_core::SeedableRng;
+    use std::collections::BTreeSet;
+
+    let seed = assemble_fuzz_seed();
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    let iters = 150usize;
+    let reactor = Rc::new(UringReactor::new(16).unwrap());
+
+    // Non-vacuous coverage counters across every required matrix axis.
+    let mut d_hits = [0usize; 6];
+    let mut p_hits = [0usize; 3];
+    let mut placement_hits = [0usize; 3]; // All, Parity, Host
+    let mut host_dir_count_hits = [0usize; 4]; // 0, 1, 2, 3
+    let mut spare_count_hits = [0usize; 3]; // 0, 1, 2
+    let mut ok_assemblies = 0usize;
+    let mut fail_foreign = 0usize;
+    let mut fail_not_found = 0usize;
+    let mut fail_shrunk = 0usize;
+    let mut fail_cloned = 0usize;
+    let mut fail_degraded_flag = 0usize;
+    let mut grown_binds_verified = 0usize;
+    let mut lagging_epoch_wins_verified = 0usize;
+    let mut host_beat_p2 = 0usize;
+    let mut p2_beat_host = 0usize;
+    let mut equal_host_beat_host = 0usize;
+    let mut host_idx0_skipped_preserved_ordinal = 0usize;
+    let mut corrupt_slot_recoveries = 0usize;
+    let mut stale_spares_excluded = 0usize;
+    let mut stale_locked_ignored = 0usize;
+    let mut rebuild_state_resumes_verified = 0usize;
+    let mut resume_candidates_verified = 0usize;
+    let mut ro_assemblies_verified = 0usize;
+
+    struct MemberFixture {
+        role: MemberRole,
+        label: String,
+        part_uuid: Guid,
+        meta_uuid: Option<Guid>,
+        path: PathBuf,
+        usable_bytes: u64,
+        p2_coord: Option<(u64, u64)>,
+        omitted: bool,
+        grown: bool,
+        shrunk: bool,
+    }
+
+    for iter in 0..iters {
+        let tmp = tempdir();
+        let d = rng.random_range(1..=6usize);
+        let p = rng.random_range(1..=3usize);
+        let placement_idx = rng.random_range(0..3usize);
+        let placement = match placement_idx {
+            0 => ConfigPlacement::All,
+            1 => ConfigPlacement::Parity,
+            _ => ConfigPlacement::Host,
+        };
+        let n_host_dirs = rng.random_range(0..=3usize);
+        let n_spares = rng.random_range(0..=2usize);
+
+        d_hits[d - 1] += 1;
+        p_hits[p - 1] += 1;
+        placement_hits[placement_idx] += 1;
+        host_dir_count_hits[n_host_dirs] += 1;
+        spare_count_hits[n_spares] += 1;
+
+        let pool_guid_raw = rand_nonzero_guid(&mut rng);
+        let pool_guid = PoolGuid::try_from(pool_guid_raw).unwrap();
+        let pool_name = format!("fuzzp{iter}");
+        let d_has_cfg = placement == ConfigPlacement::All;
+        let p_has_cfg = placement != ConfigPlacement::Host;
+
+        let mut members_fx: Vec<MemberFixture> = Vec::with_capacity(d + p);
+        let mut init_members: Vec<MemberMeta> = Vec::with_capacity(d + p);
+
+        for i in 0..d {
+            let label = format!("data-{i}");
+            let pu = rand_nonzero_guid(&mut rng);
+            let mu = d_has_cfg.then(|| rand_nonzero_guid(&mut rng));
+            let usable = if rng.random_bool(0.5) {
+                2 << 20
+            } else {
+                3 << 20
+            };
+            let path = tmp.path().join(format!("d{i}.img"));
+            let (_, p2_coord) = write_seeded_member_disk(
+                &mut rng,
+                &path,
+                MemberRole::Data,
+                &label,
+                pu,
+                usable,
+                mu.map(|u| (u, None)),
+            );
+            init_members.push(MemberMeta::new_data(
+                PayloadPartUuid::try_from(pu).unwrap(),
+                DataSlot::new(i as u8).unwrap(),
+                MemberState::Ok,
+                usable,
+                mu.map(|u| MetaPartUuid::try_from(u).unwrap()),
+            ));
+            members_fx.push(MemberFixture {
+                role: MemberRole::Data,
+                label,
+                part_uuid: pu,
+                meta_uuid: mu,
+                path,
+                usable_bytes: usable,
+                p2_coord,
+                omitted: false,
+                grown: false,
+                shrunk: false,
+            });
+        }
+
+        for (j, kind) in ParityKind::ALL.into_iter().take(p).enumerate() {
+            let label = format!("parity-{j}");
+            let pu = rand_nonzero_guid(&mut rng);
+            let mu = p_has_cfg.then(|| rand_nonzero_guid(&mut rng));
+            let usable = 3 << 20;
+            let path = tmp.path().join(format!("p{j}.img"));
+            let (_, p2_coord) = write_seeded_member_disk(
+                &mut rng,
+                &path,
+                MemberRole::Parity,
+                &label,
+                pu,
+                usable,
+                mu.map(|u| (u, None)),
+            );
+            init_members.push(MemberMeta::new_parity(
+                PayloadPartUuid::try_from(pu).unwrap(),
+                kind,
+                MemberState::Ok,
+                usable,
+                j as u64,
+                mu.map(|u| MetaPartUuid::try_from(u).unwrap()),
+                None,
+            ));
+            members_fx.push(MemberFixture {
+                role: MemberRole::Parity,
+                label,
+                part_uuid: pu,
+                meta_uuid: mu,
+                path,
+                usable_bytes: usable,
+                p2_coord,
+                omitted: false,
+                grown: false,
+                shrunk: false,
+            });
+        }
+
+        // Edge case: ConfigPlacement::Host with 0 host config dirs has ZERO config
+        // replicas anywhere -> assemble_for_daemon must fail closed with NotFound.
+        if placement == ConfigPlacement::Host && n_host_dirs == 0 {
+            let empty_host = tmp.path().join("host-empty");
+            std::fs::create_dir_all(&empty_host).unwrap();
+            let mut opts = OpenPoolOptions::for_pool(pool_guid.to_hex());
+            opts.host_config_dirs = vec![empty_host];
+            opts.allow_foreign = true;
+            opts.allow_degraded = true;
+            opts.auto_scan_when_empty = false;
+            let dev_paths: Vec<PathBuf> = members_fx.iter().map(|m| m.path.clone()).collect();
+            let err = assemble_for_daemon(&dev_paths, &opts, &reactor)
+                .err()
+                .expect("Host placement with zero host dirs must fail closed");
+            assert!(
+                matches!(
+                    err.downcast_ref::<PoolSelectError>(),
+                    Some(PoolSelectError::NotFound(_))
+                ),
+                "seed {seed:#x} iter {iter}: expected PoolSelectError::NotFound, got {err:#}"
+            );
+            fail_not_found += 1;
+            continue;
+        }
+
+        // Set up equal host config dirs (NEVER pass empty host_config_dirs to avoid
+        // touching host /var/lib/ferraid/pools).
+        let mut host_dirs: Vec<PathBuf> = Vec::new();
+        let mut host_cfg_paths: Vec<PathBuf> = Vec::new();
+        let mut host_dir_inaccessible: Vec<bool> = Vec::new();
+        if n_host_dirs == 0 {
+            if rng.random_bool(0.30) {
+                let blocker = tmp.path().join("host-blocker-0");
+                std::fs::write(&blocker, b"not-a-dir").unwrap();
+                host_dirs.push(blocker);
+                host_dir_inaccessible.push(true);
+            } else {
+                let empty_host = tmp.path().join("host-empty");
+                std::fs::create_dir_all(&empty_host).unwrap();
+                host_dirs.push(empty_host);
+                host_dir_inaccessible.push(false);
+            }
+        } else {
+            for h in 0..n_host_dirs {
+                let dir = tmp.path().join(format!("host-{h}"));
+                let cfg = host_config_path(&dir.join(pool_guid.to_hex()));
+                create_or_ensure_config_img(&cfg).unwrap();
+                host_dirs.push(dir);
+                host_cfg_paths.push(cfg);
+                host_dir_inaccessible.push(false);
+            }
+        }
+
+        let init_meta = ArrayMeta {
+            format_version: ARRAY_META_FORMAT_VERSION,
+            config_placement: placement,
+            array_guid: pool_guid,
+            array_name: PoolName::new(&pool_name).unwrap(),
+            granule_size: 4096,
+            region_size: 65536,
+            io_align: DEFAULT_IO_ALIGN,
+            expected_host_replicas: n_host_dirs as u16,
+            members: init_members,
+            lineage: Vec::new(),
+        };
+
+        let mut mirror_inputs: Vec<(FileDev, ReplicaId)> = Vec::new();
+        for m in &members_fx {
+            if let (Some(mu), Some((off, len))) = (m.meta_uuid, m.p2_coord) {
+                let dev = FileDev::open(&m.path, true)
+                    .unwrap()
+                    .slice(off, len)
+                    .unwrap();
+                mirror_inputs.push((dev, ReplicaId::Disk(MetaPartUuid::try_from(mu).unwrap())));
+            }
+        }
+        for (h_idx, cfg) in host_cfg_paths.iter().enumerate() {
+            mirror_inputs.push((FileDev::open(cfg, true).unwrap(), ReplicaId::Host(h_idx)));
+        }
+
+        let mut mirror = smol::block_on(ConfigMirror::format(mirror_inputs, init_meta)).unwrap();
+
+        // Record authentic 8 KiB snapshots & ArrayMeta at each seqno (1..=latest_seqno).
+        let mut meta_by_seq: BTreeMap<u64, ArrayMeta> = BTreeMap::new();
+        let mut snap_by_seq: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+        let capture_snapshot =
+            |members_fx: &[MemberFixture], host_cfg_paths: &[PathBuf], skip_idx: Option<usize>| {
+                if let Some(cfg) = host_cfg_paths.first() {
+                    read_8k_at(cfg, 0)
+                } else {
+                    let m = members_fx
+                        .iter()
+                        .enumerate()
+                        .find(|(i, m)| Some(*i) != skip_idx && m.p2_coord.is_some())
+                        .map(|(_, m)| m)
+                        .unwrap();
+                    read_8k_at(&m.path, m.p2_coord.unwrap().0)
+                }
+            };
+        meta_by_seq.insert(mirror.seqno(), mirror.current());
+        snap_by_seq.insert(
+            mirror.seqno(),
+            capture_snapshot(&members_fx, &host_cfg_paths, None),
+        );
+
+        // Advance 1..=2 seqnos so we have genuine linear history for lagging epochs.
+        // Optionally mark one member Failed in the final update when testing rebuild.state.
+        let n_updates = rng.random_range(1..=2usize);
+        let mark_failed_idx: Option<usize> = if rng.random_bool(0.45) {
+            let candidate_idx = rng.random_range(0..members_fx.len());
+            // Ensure at least one other config replica remains active if we drop this disk's P2.
+            let total_replicas =
+                members_fx.iter().filter(|m| m.meta_uuid.is_some()).count() + host_cfg_paths.len();
+            let this_has_p2 = usize::from(members_fx[candidate_idx].meta_uuid.is_some());
+            (total_replicas > this_has_p2).then_some(candidate_idx)
+        } else {
+            None
+        };
+
+        for step in 0..n_updates {
+            let is_last = step + 1 == n_updates;
+            if is_last
+                && let Some(fi) = mark_failed_idx
+                && let Some(mu) = members_fx[fi].meta_uuid
+            {
+                let failed_id = ReplicaId::Disk(MetaPartUuid::try_from(mu).unwrap());
+                mirror.retain_replicas_by_id(|id| id != failed_id);
+            }
+            let next_region = 65536u64 << (step + 1);
+            smol::block_on(mirror.update(|m| {
+                m.region_size = next_region;
+                if is_last && let Some(fi) = mark_failed_idx {
+                    m.members[fi].state = MemberState::Failed;
+                }
+            }))
+            .unwrap();
+            meta_by_seq.insert(mirror.seqno(), mirror.current());
+            snap_by_seq.insert(
+                mirror.seqno(),
+                capture_snapshot(
+                    &members_fx,
+                    &host_cfg_paths,
+                    is_last.then_some(mark_failed_idx).flatten(),
+                ),
+            );
+        }
+        let latest_seqno = mirror.seqno();
+        drop(mirror);
+
+        // ---- Decide scenario faults ----
+        let read_only = rng.random_bool(0.25);
+        let allow_degraded = rng.random_bool(0.65);
+        let allow_foreign = rng.random_bool(0.60);
+
+        // Pick member omissions (0..=2, keeping at least 1 present member).
+        if members_fx.len() > 1 && rng.random_bool(0.35) {
+            let omit_n = rng.random_range(1..=2usize.min(members_fx.len() - 1));
+            for _ in 0..omit_n {
+                let idx = rng.random_range(0..members_fx.len());
+                members_fx[idx].omitted = true;
+            }
+        }
+
+        let resize_member = |rng: &mut ChaCha8Rng, fx: &mut MemberFixture, new_len: u64| {
+            let saved_p2 = fx.p2_coord.map(|(off, _)| read_8k_at(&fx.path, off));
+            let (_, new_p2) = write_seeded_member_disk(
+                rng,
+                &fx.path,
+                fx.role,
+                &fx.label,
+                fx.part_uuid,
+                new_len,
+                fx.meta_uuid.map(|u| (u, saved_p2.as_deref())),
+            );
+            fx.p2_coord = new_p2;
+        };
+
+        // Grow 1..=2 present members (~40% of iterations).
+        if rng.random_bool(0.40) {
+            let present_idxs: Vec<usize> = members_fx
+                .iter()
+                .enumerate()
+                .filter_map(|(i, m)| (!m.omitted).then_some(i))
+                .collect();
+            if !present_idxs.is_empty() {
+                let grow_n = rng.random_range(1..=2usize.min(present_idxs.len()));
+                for k in 0..grow_n {
+                    let idx = present_idxs[(k + iter) % present_idxs.len()];
+                    let delta = match rng.random_range(0..3u8) {
+                        0 => 512,
+                        1 => 4096,
+                        _ => 1 << 20,
+                    };
+                    let new_len = members_fx[idx].usable_bytes + delta;
+                    resize_member(&mut rng, &mut members_fx[idx], new_len);
+                    members_fx[idx].grown = true;
+                }
+            }
+        }
+
+        // Shrink 1 present member (~14% of iterations) to hit shrink-only size gate.
+        let mut injected_shrink = false;
+        if rng.random_bool(0.14) {
+            let candidates_idx: Vec<usize> = members_fx
+                .iter()
+                .enumerate()
+                .filter_map(|(i, m)| (!m.omitted && !m.grown).then_some(i))
+                .collect();
+            if !candidates_idx.is_empty() {
+                let idx = candidates_idx[rng.random_range(0..candidates_idx.len())];
+                let delta = match rng.random_range(0..3u8) {
+                    0 => 512,
+                    1 => 4096,
+                    _ => 65536,
+                };
+                let new_len = members_fx[idx].usable_bytes - delta;
+                resize_member(&mut rng, &mut members_fx[idx], new_len);
+                members_fx[idx].shrunk = true;
+                injected_shrink = true;
+            }
+        }
+
+        // ---- Inject lagging epochs / corrupt slots across equal host dirs + P2 replicas ----
+        let mut any_corrupt_slot_injected = false;
+        let mut host_cfg_removed = vec![false; host_cfg_paths.len()];
+        // On ~20% of mixed P2+host iterations, lag/corrupt every P2 while keeping at least
+        // one host replica at `latest_seqno` so host-ahead-of-P2 epoch wins are reliably hit.
+        let force_p2_lag =
+            placement != ConfigPlacement::Host && n_host_dirs >= 1 && rng.random_bool(0.20);
+        let pinned_host_ahead = force_p2_lag.then(|| rng.random_range(0..host_cfg_paths.len()));
+        // On ~35% of multi-host-dir iterations, make host-0 inaccessible while keeping
+        // host-1 accessible so skipped-index-0 ordinal preservation is hit reliably across seeds.
+        let force_host0_blocker =
+            pinned_host_ahead != Some(0) && n_host_dirs >= 2 && rng.random_bool(0.35);
+
+        // Apply faults to present Ok members' P2 slices.
+        for (i, m) in members_fx.iter().enumerate() {
+            if m.omitted || mark_failed_idx == Some(i) {
+                continue;
+            }
+            let Some((off, _)) = m.p2_coord else {
+                continue;
+            };
+            let roll = if force_p2_lag {
+                if rng.random_bool(0.5) {
+                    5
+                } else {
+                    rng.random_range(8..10u8)
+                }
+            } else {
+                rng.random_range(0..10u8)
+            };
+            let fault =
+                pick_replica_fault(&mut rng, roll, latest_seqno, &mut any_corrupt_slot_injected);
+            apply_replica_fault(&m.path, off, &snap_by_seq, fault, pool_guid);
+        }
+
+        // Apply faults to equal host config dirs (0..=3).
+        for h in 0..host_cfg_paths.len() {
+            if pinned_host_ahead == Some(h) {
+                continue;
+            }
+            let roll = if force_host0_blocker && h == 0 {
+                11
+            } else if force_host0_blocker && h == 1 {
+                rng.random_range(0..10u8)
+            } else {
+                rng.random_range(0..13u8)
+            };
+            match roll {
+                0..=9 => {
+                    let fault = pick_replica_fault(
+                        &mut rng,
+                        roll,
+                        latest_seqno,
+                        &mut any_corrupt_slot_injected,
+                    );
+                    apply_replica_fault(&host_cfg_paths[h], 0, &snap_by_seq, fault, pool_guid);
+                }
+                10 => {
+                    // Remove host config.img from this equal dir (Phase 2 RW heals; RO skips).
+                    std::fs::remove_file(&host_cfg_paths[h]).unwrap();
+                    host_cfg_removed[h] = true;
+                }
+                _ => {
+                    // Replace equal host dir with a regular file blocker (2/13 chance).
+                    let blocker = tmp.path().join(format!("host-blocker-{h}"));
+                    std::fs::write(&blocker, b"not-a-dir").unwrap();
+                    host_dirs[h] = blocker;
+                    host_dir_inaccessible[h] = true;
+                    host_cfg_removed[h] = true;
+                }
+            }
+        }
+
+        // Compute surviving (seqno, epoch) across active P2s and host configs separately
+        // so we can assert directional epoch winners (host > P2, P2 > host, host > host).
+        let mut p2_versions: Vec<(u64, u64)> = Vec::new();
+        let mut host_versions: Vec<(u64, u64)> = Vec::new();
+        for (i, m) in members_fx.iter().enumerate() {
+            if m.omitted || mark_failed_idx == Some(i) {
+                continue;
+            }
+            if let Some((off, _)) = m.p2_coord
+                && let Some(ver) = effective_replica_version(&m.path, off, pool_guid)
+            {
+                p2_versions.push(ver);
+            }
+        }
+        for (h, cfg) in host_cfg_paths.iter().enumerate() {
+            if host_cfg_removed[h] {
+                continue;
+            }
+            if let Some(ver) = effective_replica_version(cfg, 0, pool_guid) {
+                host_versions.push(ver);
+            }
+        }
+        let mut active_versions: Vec<(u64, u64)> =
+            Vec::with_capacity(p2_versions.len() + host_versions.len());
+        active_versions.extend_from_slice(&p2_versions);
+        active_versions.extend_from_slice(&host_versions);
+
+        // ---- Build 0..=2 spares (fresh/multi-slice resume spares, stale P2 spares, or cloned active disk) ----
+        let mut spare_paths: Vec<PathBuf> = Vec::new();
+        let mut expected_resume: Vec<ResumeCandidate> = Vec::new();
+        let mut held_stale_locks = Vec::new();
+        let mut unlocked_stale_paths: Vec<PathBuf> = Vec::new();
+        let mut injected_clone = false;
+        let mut cloned_p2_ver: Option<(u64, u64)> = None;
+        let mut written_rebuild_state: Option<(RebuildState, PathBuf)> = None;
+
+        let active_max_seqno = active_versions.iter().map(|&(s, _)| s).max();
+
+        for s_idx in 0..n_spares {
+            let spare_path = tmp.path().join(format!("spare-{s_idx}.img"));
+            let kind_roll = rng.random_range(0..100u8);
+
+            // Cloned present active member (~15% on first spare when not already shrunk).
+            if !injected_clone && !injected_shrink && kind_roll < 15 {
+                let present_ok: Vec<&MemberFixture> = members_fx
+                    .iter()
+                    .filter(|m| !m.omitted && !m.shrunk)
+                    .collect();
+                if let Some(victim) = present_ok
+                    .get(rng.random_range(0..present_ok.len()))
+                    .copied()
+                {
+                    let clone_len =
+                        victim.usable_bytes + if rng.random_bool(0.5) { 0 } else { 4096 };
+                    let p2_snap = snap_by_seq[&1].as_slice();
+                    let (_, clone_p2_coord) = write_seeded_member_disk(
+                        &mut rng,
+                        &spare_path,
+                        victim.role,
+                        "cloned-active",
+                        victim.part_uuid,
+                        clone_len,
+                        victim.meta_uuid.map(|u| (u, Some(p2_snap))),
+                    );
+                    if let Some((off, _)) = clone_p2_coord {
+                        cloned_p2_ver = effective_replica_version(&spare_path, off, pool_guid);
+                    }
+                    spare_paths.push(spare_path);
+                    injected_clone = true;
+                    continue;
+                }
+            }
+
+            // Stale / ejected P2 spare from seqno 1 (~35% when active pool is at seqno >= 2).
+            if active_max_seqno.is_some_and(|s| s >= 2) && kind_roll < 50 {
+                let stale_pu = rand_nonzero_guid(&mut rng);
+                let stale_mu = rand_nonzero_guid(&mut rng);
+                write_seeded_member_disk(
+                    &mut rng,
+                    &spare_path,
+                    MemberRole::Data,
+                    "stale-ejected",
+                    stale_pu,
+                    3 << 20,
+                    Some((stale_mu, Some(&snap_by_seq[&1]))),
+                );
+                let canon_spare = std::fs::canonicalize(&spare_path).unwrap();
+                expected_resume.push(ResumeCandidate {
+                    spare_path: canon_spare,
+                    part_uuid: Some(stale_pu),
+                    meta_part_uuid: Some(stale_mu),
+                });
+                if rng.random_bool(0.5) {
+                    held_stale_locks
+                        .push(open_exclusive_backing::<ReadWrite>(&spare_path).unwrap());
+                } else {
+                    unlocked_stale_paths.push(spare_path.clone());
+                }
+                spare_paths.push(spare_path);
+                continue;
+            }
+
+            // Fresh / resume spare via dedicated helper.
+            let (spare_payload_uuids, spare_meta_uuid) =
+                write_seeded_fresh_spare(&mut rng, &spare_path);
+
+            let canon_spare = std::fs::canonicalize(&spare_path).unwrap();
+            for &spu in &spare_payload_uuids {
+                expected_resume.push(ResumeCandidate {
+                    spare_path: canon_spare.clone(),
+                    part_uuid: Some(spu),
+                    meta_part_uuid: spare_meta_uuid,
+                });
+            }
+
+            // If a member is marked Failed at latest_seqno, persist a real `rebuild.state`
+            // referencing this fresh spare!
+            if written_rebuild_state.is_none()
+                && let Some(fi) = mark_failed_idx
+                && active_max_seqno == Some(latest_seqno)
+            {
+                let old_m = &meta_by_seq[&latest_seqno].members[fi];
+                let rstate = RebuildState {
+                    array_guid: pool_guid,
+                    member_role: old_m.role(),
+                    clean_pause: rng.random_bool(0.5),
+                    old_part_uuid: old_m.part_uuid,
+                    new_part_uuid: PayloadPartUuid::try_from(spare_payload_uuids[0]).unwrap(),
+                    new_meta_part_uuid: spare_meta_uuid.map(|u| MetaPartUuid::try_from(u).unwrap()),
+                    new_intent_part_uuid: None,
+                    cursor_granule: rng.random_range(1..=128u64),
+                    parity_epoch: old_m.parity_epoch(),
+                };
+                written_rebuild_state = Some((rstate, canon_spare));
+            }
+
+            spare_paths.push(spare_path);
+        }
+
+        // Write `rebuild.state` into an explicit intent_log_dir when armed.
+        let intent_dir = tmp.path().join("intent");
+        if let Some((ref rstate, _)) = written_rebuild_state {
+            let rpath = rebuild_state_path(&intent_dir, &pool_guid.to_hex());
+            write_rebuild_state(&rpath, rstate).unwrap();
+        }
+
+        // Assemble the shuffled device list passed to `assemble_for_daemon`.
+        let mut devices: Vec<PathBuf> = members_fx
+            .iter()
+            .filter(|m| !m.omitted)
+            .map(|m| m.path.clone())
+            .collect();
+        devices.extend(spare_paths.iter().cloned());
+        shuffle_vec(&mut rng, &mut devices);
+
+        // ---- Compute exact expected oracle outcome ----
+        // 1. Check whether ANY valid config exists across all probed disks & existing host dirs.
+        let mut all_valid_versions: Vec<(u64, u64)> = active_versions.clone();
+        if let Some(fi) = mark_failed_idx
+            && !members_fx[fi].omitted
+            && let Some((off, _)) = members_fx[fi].p2_coord
+            && let Some(ver) = effective_replica_version(&members_fx[fi].path, off, pool_guid)
+        {
+            all_valid_versions.push(ver);
+        }
+        if let Some(ver) = cloned_p2_ver {
+            all_valid_versions.push(ver);
+        }
+        // Any stale spare in `devices` also has a valid seqno-1 P2 if active_max_seqno >= 2.
+        let has_any_valid_config = !all_valid_versions.is_empty();
+
+        // 2. Pre-assembly locality: Local iff any configured host_dir currently has `config.img`.
+        let host_preexisting: Vec<bool> = host_dirs
+            .iter()
+            .map(|d| host_config_path(&d.join(pool_guid.to_hex())).is_file())
+            .collect();
+        let expected_locality = if host_preexisting.iter().any(|&ex| ex) {
+            PoolLocality::Local
+        } else {
+            PoolLocality::Foreign
+        };
+
+        // 3. Determine winning `(seqno, epoch)` and `ArrayMeta` from surviving replicas.
+        let winning_ver = all_valid_versions.iter().copied().max();
+
+        let mut opts = OpenPoolOptions::for_pool(pool_guid.to_hex());
+        opts.host_config_dirs = host_dirs.clone();
+        opts.intent_log_dir = Some(intent_dir.clone());
+        opts.allow_degraded = allow_degraded;
+        opts.allow_foreign = allow_foreign;
+        opts.read_only = read_only;
+        opts.auto_scan_when_empty = false;
+
+        let res = assemble_for_daemon(&devices, &opts, &reactor);
+
+        // ---- Exact fail-closed vs success oracle verification ----
+        if !has_any_valid_config {
+            let err = res
+                .err()
+                .expect("zero valid config replicas must fail closed");
+            assert!(
+                matches!(
+                    err.downcast_ref::<PoolSelectError>(),
+                    Some(PoolSelectError::NotFound(_))
+                ),
+                "seed {seed:#x} iter {iter}: expected NotFound, got {err:#}"
+            );
+            fail_not_found += 1;
+            continue;
+        }
+
+        if expected_locality == PoolLocality::Foreign && !allow_foreign {
+            let err = res.err().expect("foreign pool must fail closed");
+            assert!(
+                matches!(
+                    err.downcast_ref::<AssembleError>(),
+                    Some(AssembleError::ForeignPool { pool_guid: g, .. }) if *g == pool_guid_raw
+                ),
+                "seed {seed:#x} iter {iter}: expected ForeignPool, got {err:#}"
+            );
+            fail_foreign += 1;
+            continue;
+        }
+
+        let win_ver = winning_ver.unwrap();
+        let win_seq = win_ver.0;
+        let win_meta = &meta_by_seq[&win_seq];
+
+        if injected_shrink || injected_clone {
+            let err = res
+                .err()
+                .expect("shrunk or cloned active disk must fail closed");
+            assert!(
+                matches!(
+                    err.downcast_ref::<AssembleError>(),
+                    Some(AssembleError::IdentityBindFailed { .. })
+                ),
+                "seed {seed:#x} iter {iter}: expected IdentityBindFailed (shrunk={injected_shrink}, clone={injected_clone}), got {err:#}"
+            );
+            if injected_shrink {
+                fail_shrunk += 1;
+            }
+            if injected_clone {
+                fail_cloned += 1;
+            }
+            continue;
+        }
+
+        // Check degraded gate (mirrors resolve.rs exact Data-then-Parity check).
+        let mut expected_degraded: Option<(&'static str, &'static str)> = None;
+        for (i, m) in win_meta.members.iter().enumerate() {
+            if m.role() == MemberRole::Data {
+                if m.state == MemberState::Failed && !allow_degraded {
+                    expected_degraded = Some(("data", "marked failed"));
+                    break;
+                }
+                if m.state == MemberState::Ok && members_fx[i].omitted && !allow_degraded {
+                    expected_degraded = Some(("data", "missing"));
+                    break;
+                }
+            }
+        }
+        if expected_degraded.is_none() {
+            for (i, m) in win_meta.members.iter().enumerate() {
+                if m.role() == MemberRole::Parity
+                    && m.state == MemberState::Ok
+                    && members_fx[i].omitted
+                    && !allow_degraded
+                {
+                    expected_degraded = Some(("parity", "missing"));
+                    break;
+                }
+            }
+        }
+
+        if let Some((exp_role, exp_reason)) = expected_degraded {
+            let err = res
+                .err()
+                .expect("degraded array without flag must fail closed");
+            assert!(
+                matches!(
+                    err.downcast_ref::<AssembleError>(),
+                    Some(AssembleError::DegradedRequiresFlag { role, reason, .. })
+                        if *role == exp_role && *reason == exp_reason
+                ),
+                "seed {seed:#x} iter {iter}: expected DegradedRequiresFlag({exp_role}, {exp_reason}), got {err:#}"
+            );
+            fail_degraded_flag += 1;
+            continue;
+        }
+
+        // Otherwise, assembly MUST succeed!
+        let asm = res.unwrap_or_else(|e| {
+            panic!(
+                "seed {seed:#x} iter {iter} (D={d} P={p} placement={placement:?} \
+                 n_host={n_host_dirs} ro={read_only} deg={allow_degraded} \
+                 for={allow_foreign}): unexpected assemble_for_daemon failure: {e:#}"
+            )
+        });
+        ok_assemblies += 1;
+        if read_only {
+            ro_assemblies_verified += 1;
+        }
+        if all_valid_versions.iter().any(|&v| v < win_ver) {
+            lagging_epoch_wins_verified += 1;
+        }
+        if any_corrupt_slot_injected {
+            corrupt_slot_recoveries += 1;
+        }
+        let p2_max_ver = p2_versions.iter().copied().max();
+        let host_max_ver = host_versions.iter().copied().max();
+        if placement != ConfigPlacement::Host
+            && host_max_ver == Some(win_ver)
+            && p2_max_ver.is_none_or(|v| v < win_ver)
+        {
+            host_beat_p2 += 1;
+        }
+        if n_host_dirs >= 1
+            && p2_max_ver == Some(win_ver)
+            && host_max_ver.is_none_or(|v| v < win_ver)
+        {
+            p2_beat_host += 1;
+        }
+        if n_host_dirs >= 2
+            && host_max_ver == Some(win_ver)
+            && p2_max_ver.is_none_or(|v| v < win_ver)
+            && (host_versions.iter().any(|&v| v < win_ver) || host_versions.len() < n_host_dirs)
+        {
+            equal_host_beat_host += 1;
+        }
+
+        // 1. Exact winning seqno, ArrayMeta, and locality.
+        assert_eq!(
+            asm.seqno, win_seq,
+            "seed {seed:#x} iter {iter}: wrong winning seqno"
+        );
+        assert_eq!(
+            asm.meta, *win_meta,
+            "seed {seed:#x} iter {iter}: wrong winning ArrayMeta"
+        );
+        assert_eq!(asm.locality, expected_locality);
+
+        // 2. Zero misbinds, zero duplicate PayloadPartUuid, zero duplicate backing paths,
+        //    exact present vs absent slots, and grown disks bind with logical usable_bytes.
+        assert_eq!(asm.data.len(), d);
+        assert_eq!(asm.parity.len(), p);
+
+        let mut seen_part_uuids: BTreeSet<Guid> = BTreeSet::new();
+        let mut seen_paths: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut active_canon_paths: BTreeSet<PathBuf> = BTreeSet::new();
+        let layout = win_meta.to_layout().unwrap();
+        let parity_cover = layout.required_parity_len_aligned(
+            asm.data.iter().map(|dm| dm.payload_len),
+            u64::from(win_meta.io_align),
+        );
+
+        for (idx, md) in asm.data.iter().chain(asm.parity.iter()).enumerate() {
+            let fx = &members_fx[idx];
+            let exp_m = &win_meta.members[idx];
+            assert_eq!(md.member, *exp_m);
+            assert!(seen_part_uuids.insert(md.member.part_uuid.as_guid()));
+
+            if fx.omitted {
+                let expected_absent_len = if idx < d {
+                    exp_m.usable_bytes
+                } else {
+                    parity_cover.max(exp_m.usable_bytes)
+                };
+                assert!(md.dev.is_none());
+                assert!(md.meta_dev.is_none());
+                assert!(md.path.as_os_str().is_empty());
+                assert_eq!(md.payload_len, expected_absent_len);
+                assert_eq!(md.absent_ok, exp_m.state == MemberState::Ok);
+            } else {
+                assert!(md.dev.is_some());
+                assert!(!md.absent_ok);
+                assert_eq!(md.payload_len, exp_m.usable_bytes);
+                let canon_fx = std::fs::canonicalize(&fx.path).unwrap();
+                assert_eq!(md.path, canon_fx);
+                assert!(seen_paths.insert(md.path.clone()));
+                active_canon_paths.insert(canon_fx);
+                assert_eq!(md.meta_dev.is_some(), fx.meta_uuid.is_some());
+                if fx.grown {
+                    grown_binds_verified += 1;
+                }
+            }
+        }
+
+        // 3. Active ConfigMirror replicas: only present Ok config-bearing members + accessible
+        //    host dirs with preserved ordinals; never stale spares or Failed members.
+        let expected_disk_mirror_pus: BTreeSet<PayloadPartUuid> = win_meta
+            .members
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| {
+                (m.state == MemberState::Ok && m.meta_part_uuid.is_some() && !members_fx[i].omitted)
+                    .then_some(m.part_uuid)
+            })
+            .collect();
+        let mut got_disk_mirror_pus: BTreeSet<PayloadPartUuid> = BTreeSet::new();
+        let mut got_host_ordinals: Vec<usize> = Vec::new();
+        for (_, id, tag) in asm.mirror.replicas_with_tags() {
+            match (id, tag) {
+                (ReplicaId::Disk(_), MirrorReplicaTag::Disk(pu)) => {
+                    assert!(
+                        got_disk_mirror_pus.insert(*pu),
+                        "duplicate disk replica in mirror"
+                    );
+                }
+                (ReplicaId::Host(ord), MirrorReplicaTag::Host(hp)) => {
+                    assert!(!host_dir_inaccessible[ord]);
+                    assert!(asm.host_paths.contains(hp));
+                    got_host_ordinals.push(ord);
+                }
+                other => panic!("unexpected replica tag pair: {other:?}"),
+            }
+        }
+        assert_eq!(
+            got_disk_mirror_pus, expected_disk_mirror_pus,
+            "seed {seed:#x} iter {iter}: active disk ConfigMirror replica set mismatch"
+        );
+        let expected_host_ordinals: Vec<usize> = (0..host_dirs.len())
+            .filter(|&ord| !host_dir_inaccessible[ord] && (!read_only || host_preexisting[ord]))
+            .collect();
+        assert_eq!(
+            got_host_ordinals, expected_host_ordinals,
+            "seed {seed:#x} iter {iter}: equal host dir ordinals mismatch"
+        );
+        if host_dir_inaccessible[0] && got_host_ordinals.iter().any(|&ord| ord > 0) {
+            host_idx0_skipped_preserved_ordinal += 1;
+        }
+        // Verify RO never created missing host config.img files (including n_host_dirs == 0 empty dir).
+        if read_only {
+            for (h, dir) in host_dirs.iter().enumerate() {
+                if !host_preexisting[h] && !host_dir_inaccessible[h] {
+                    let cfg = host_config_path(&dir.join(pool_guid.to_hex()));
+                    assert!(
+                        !cfg.exists(),
+                        "seed {seed:#x} iter {iter}: read-only assembly created missing host config.img"
+                    );
+                }
+            }
+        }
+
+        // 4. Stale spares: locked stale spares never blocked assembly, and unlocked stale
+        //    spares remain unlocked while `asm` is alive!
+        if !held_stale_locks.is_empty() {
+            stale_locked_ignored += held_stale_locks.len();
+            stale_spares_excluded += held_stale_locks.len();
+        }
+        for sp in &unlocked_stale_paths {
+            assert!(
+                open_exclusive_backing::<ReadWrite>(sp).is_ok(),
+                "seed {seed:#x} iter {iter}: stale spare {} was unexpectedly locked by assembly",
+                sp.display()
+            );
+            stale_spares_excluded += 1;
+        }
+
+        // 5. `collect_resume_candidates` invariants (via `asm.resume_candidates` in RW mode,
+        //    and direct `collect_resume_candidates` verification in RO mode).
+        let expected_resume_set: BTreeSet<(PathBuf, Option<Guid>, Option<Guid>)> = expected_resume
+            .iter()
+            .map(|c| (c.spare_path.clone(), c.part_uuid, c.meta_part_uuid))
+            .collect();
+
+        let check_resume_cands = |cands: &[ResumeCandidate]| {
+            let mut seen_cands: BTreeSet<(PathBuf, Option<Guid>, Option<Guid>)> = BTreeSet::new();
+            for c in cands {
+                assert!(
+                    !active_canon_paths.contains(&c.spare_path),
+                    "seed {seed:#x} iter {iter}: active member leaked into resume_candidates: {c:?}"
+                );
+                assert!(
+                    seen_cands.insert((c.spare_path.clone(), c.part_uuid, c.meta_part_uuid)),
+                    "seed {seed:#x} iter {iter}: duplicate resume candidate: {c:?}"
+                );
+            }
+            assert_eq!(
+                seen_cands, expected_resume_set,
+                "seed {seed:#x} iter {iter}: resume_candidates mismatch"
+            );
+        };
+
+        if read_only {
+            assert!(
+                asm.resume_candidates.is_empty(),
+                "seed {seed:#x} iter {iter}: read-only assembly must emit zero resume candidates"
+            );
+            let probed = probe_disks(&devices, &ProbeOptions::default()).unwrap();
+            let direct_cands = collect_resume_candidates(&[], &asm.data, &asm.parity, &probed);
+            check_resume_cands(&direct_cands);
+            if !direct_cands.is_empty() {
+                resume_candidates_verified += direct_cands.len();
+            }
+        } else {
+            check_resume_cands(&asm.resume_candidates);
+            if !asm.resume_candidates.is_empty() {
+                resume_candidates_verified += asm.resume_candidates.len();
+            }
+            // Verify `rebuild.state` persistence + candidate matching + resume decision!
+            if let Some((ref expected_rstate, ref expected_spare_path)) = written_rebuild_state {
+                let rpath = rebuild_state_path(&asm.intent_log_dir, &pool_guid.to_hex());
+                let loaded = read_rebuild_state(&rpath)
+                    .unwrap()
+                    .expect("rebuild.state present");
+                assert_eq!(&loaded, expected_rstate);
+                let matched = asm
+                    .resume_candidates
+                    .iter()
+                    .find(|c| c.part_uuid == Some(loaded.new_part_uuid.as_guid()))
+                    .expect("rebuild.state spare must be present in resume_candidates");
+                assert_eq!(&matched.spare_path, expected_spare_path);
+                assert_eq!(
+                    matched.meta_part_uuid,
+                    loaded.new_meta_part_uuid.map(MetaPartUuid::as_guid)
+                );
+                let old_m = asm
+                    .meta
+                    .members
+                    .iter()
+                    .find(|m| m.part_uuid == loaded.old_part_uuid)
+                    .unwrap();
+                let gpr = asm.meta.region_size / asm.meta.granule_size;
+                let dirty_probe = [0u64];
+                let decision = compute_resume_plan(
+                    &loaded,
+                    old_m.role(),
+                    old_m.state == MemberState::Failed,
+                    old_m.parity_epoch(),
+                    Some(&dirty_probe),
+                    gpr,
+                );
+                let expected_decision = if old_m.role() == MemberRole::Parity && !loaded.clean_pause
+                {
+                    RebuildResumeDecision::RecomputeRegionsThenResume {
+                        regions: vec![0],
+                        cursor_granule: loaded.cursor_granule,
+                    }
+                } else {
+                    RebuildResumeDecision::ResumeAt(loaded.cursor_granule)
+                };
+                assert_eq!(decision, expected_decision);
+                rebuild_state_resumes_verified += 1;
+            }
+        }
+
+        drop(asm);
+        drop(held_stale_locks);
+    }
+
+    reactor.cancel_and_drain();
+
+    // Non-vacuous coverage assertions across every required dimension.
+    assert!(
+        d_hits.iter().all(|&c| c > 0),
+        "missed D in 1..=6: {d_hits:?}"
+    );
+    assert!(
+        p_hits.iter().all(|&c| c > 0),
+        "missed P in 1..=3: {p_hits:?}"
+    );
+    assert!(
+        placement_hits.iter().all(|&c| c > 0),
+        "missed ConfigPlacement: {placement_hits:?}"
+    );
+    assert!(
+        host_dir_count_hits.iter().all(|&c| c > 0),
+        "missed host_dir counts 0..=3: {host_dir_count_hits:?}"
+    );
+    assert!(
+        spare_count_hits.iter().all(|&c| c > 0),
+        "missed spare counts 0..=2: {spare_count_hits:?}"
+    );
+    assert!(ok_assemblies > 0);
+    assert!(
+        fail_foreign > 0
+            && fail_not_found > 0
+            && fail_shrunk > 0
+            && fail_cloned > 0
+            && fail_degraded_flag > 0
+    );
+    assert!(grown_binds_verified > 0);
+    assert!(lagging_epoch_wins_verified > 0 && corrupt_slot_recoveries > 0);
+    assert!(
+        host_beat_p2 > 0 && p2_beat_host > 0 && equal_host_beat_host > 0,
+        "directional epoch winners missed: host_beat_p2={host_beat_p2} p2_beat_host={p2_beat_host} equal_host_beat_host={equal_host_beat_host}"
+    );
+    assert!(
+        host_idx0_skipped_preserved_ordinal > 0,
+        "missed inaccessible host-0 skip with preserved non-zero host ordinal"
+    );
+    assert!(stale_spares_excluded > 0 && stale_locked_ignored > 0);
+    assert!(resume_candidates_verified > 0 && rebuild_state_resumes_verified > 0);
+    assert!(ro_assemblies_verified > 0);
+
+    eprintln!(
+        "[assemble_fuzz] seed={seed:#x} iters={iters} D={d_hits:?} P={p_hits:?} \
+         placement={placement_hits:?} hosts={host_dir_count_hits:?} spares={spare_count_hits:?} \
+         ok={ok_assemblies} ro={ro_assemblies_verified} foreign={fail_foreign} \
+         not_found={fail_not_found} shrunk={fail_shrunk} cloned={fail_cloned} \
+         degraded_err={fail_degraded_flag} grown={grown_binds_verified} \
+         lag_wins={lagging_epoch_wins_verified} host>p2={host_beat_p2} p2>host={p2_beat_host} \
+         host>host={equal_host_beat_host} host0_skip={host_idx0_skipped_preserved_ordinal} \
+         corrupt_recover={corrupt_slot_recoveries} stale_excl={stale_spares_excluded} \
+         stale_locked={stale_locked_ignored} resume_cands={resume_candidates_verified} \
+         rebuild_resume={rebuild_state_resumes_verified}"
+    );
+}

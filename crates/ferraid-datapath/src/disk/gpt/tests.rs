@@ -1102,3 +1102,968 @@ fn read_gpt_from_in_memory_slice_roundtrip_and_backup_fallback() {
         assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 }
+
+// ---- Deterministic ChaCha8Rng GPT planner & structural mutation fuzzer ----
+
+const GPT_FUZZ_DEFAULT_SEED: u64 = 0x6770_745F_F022_2026;
+/// Microsoft Basic Data GUID (`EBD0A0A2-B9E5-4433-87C0-68B6B72699C7`) in UEFI mixed-endian bytes.
+const MS_BASIC_DATA_TYPE_GUID_BYTES: [u8; 16] = [
+    0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7,
+];
+
+fn gpt_fuzz_seed() -> u64 {
+    std::env::var("FERRAID_TEST_SEED")
+        .ok()
+        .and_then(|s| {
+            let t = s.trim();
+            if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                u64::from_str_radix(hex, 16).ok()
+            } else {
+                t.parse::<u64>().ok()
+            }
+        })
+        .unwrap_or(GPT_FUZZ_DEFAULT_SEED)
+}
+
+fn rand_gpt_uuid(rng: &mut rand_chacha::ChaCha8Rng) -> [u8; 16] {
+    use rand::RngCore;
+
+    let mut raw = [0u8; 16];
+    rng.fill_bytes(&mut raw);
+    raw[7] = (raw[7] & 0x0F) | 0x40;
+    raw[8] = (raw[8] & 0x3F) | 0x80;
+    raw
+}
+
+fn rand_unique_gpt_uuid(
+    rng: &mut rand_chacha::ChaCha8Rng,
+    used: &mut std::collections::BTreeSet<[u8; 16]>,
+) -> [u8; 16] {
+    loop {
+        let u = rand_gpt_uuid(rng);
+        if used.insert(u) {
+            return u;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum GptGapProfile {
+    Standard,
+    TightTail,
+    OddAlign,
+    Packed,
+}
+
+const ALL_GPT_PROFILES: [GptGapProfile; 4] = [
+    GptGapProfile::Standard,
+    GptGapProfile::TightTail,
+    GptGapProfile::OddAlign,
+    GptGapProfile::Packed,
+];
+
+impl GptGapProfile {
+    fn head_gap(
+        self,
+        rng: &mut rand_chacha::ChaCha8Rng,
+        first_usable: u64,
+        lbs: u64,
+        max_room: u64,
+    ) -> u64 {
+        use rand::Rng;
+
+        let mib = GPT_ALIGN_1MIB / lbs;
+        match self {
+            Self::Standard if first_usable < mib && mib - first_usable <= max_room / 2 => {
+                mib - first_usable
+            }
+            Self::Standard => rng.random_range(0..=(max_room / 4).min(64)),
+            Self::TightTail => match rng.random_range(0..3u8) {
+                0 => 0,
+                1 if first_usable < mib && mib - first_usable <= max_room => mib - first_usable,
+                _ => rng.random_range(0..=max_room.min(64)),
+            },
+            Self::OddAlign => rng.random_range(0..=max_room.min(23)),
+            Self::Packed => {
+                if lbs == 512 {
+                    rng.random_range(0..=max_room.min(7))
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
+    fn tail_gap(self, rng: &mut rand_chacha::ChaCha8Rng, lbs: u64, max_room: u64) -> u64 {
+        use rand::Rng;
+
+        let mib = GPT_ALIGN_1MIB / lbs;
+        match self {
+            Self::Standard if max_room >= mib + 8 => {
+                mib + rng.random_range(0..=(max_room - mib).min(256))
+            }
+            Self::Standard => rng.random_range(0..=max_room),
+            Self::TightTail => {
+                let cands: &[u64] = if lbs == 512 {
+                    &[0, 1, 7, 8, 15, 16, 17, 23, 24, 32]
+                } else {
+                    &[0, 1, 2, 3, 4]
+                };
+                cands[rng.random_range(0..cands.len())].min(max_room)
+            }
+            // Includes 16..=23 512 B sectors (8..11.5 KiB raw) which may have < 8 KiB 4K-aligned.
+            Self::OddAlign => rng.random_range(0..=max_room.min(if lbs == 512 { 25 } else { 4 })),
+            Self::Packed => rng.random_range(0..=max_room.min(if lbs == 512 { 15 } else { 1 })),
+        }
+    }
+
+    fn inner_gap(self, rng: &mut rand_chacha::ChaCha8Rng, lbs: u64, room: u64) -> u64 {
+        use rand::Rng;
+
+        match self {
+            Self::Packed => {
+                if lbs == 512 {
+                    rng.random_range(0..=room.min(7))
+                } else {
+                    0
+                }
+            }
+            Self::OddAlign => rng.random_range(0..=room.min(if lbs == 512 { 25 } else { 3 })),
+            Self::TightTail => rng.random_range(0..=room.min(if lbs == 512 { 40 } else { 6 })),
+            Self::Standard if rng.random_bool(0.5) => 0,
+            Self::Standard => rng.random_range(0..=room.min((GPT_ALIGN_1MIB / lbs) / 2 + 8)),
+        }
+    }
+}
+
+fn gen_fuzz_partitions(
+    rng: &mut rand_chacha::ChaCha8Rng,
+    first_usable: u64,
+    last_usable: u64,
+    lbs: u64,
+    n_parts: usize,
+    profile: GptGapProfile,
+    force_meta: bool,
+) -> Vec<GptPartition> {
+    use rand::Rng;
+    use std::collections::BTreeSet;
+
+    const TYPES: &[[u8; 16]] = &[
+        LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+        MS_BASIC_DATA_TYPE_GUID_BYTES,
+        EFI_SYSTEM_TYPE_GUID_BYTES,
+        BIOS_BOOT_TYPE_GUID_BYTES,
+        MICROSOFT_RESERVED_TYPE_GUID_BYTES,
+        LINUX_SWAP_TYPE_GUID_BYTES,
+        FERRAID_PARITY_TYPE_GUID_BYTES,
+        FERRAID_INTENT_TYPE_GUID_BYTES,
+    ];
+
+    if n_parts == 0 {
+        return Vec::new();
+    }
+    let n_u64 = n_parts as u64;
+    let max_head = (last_usable - first_usable + 1) - n_u64;
+    let span_start = first_usable + profile.head_gap(rng, first_usable, lbs, max_head);
+    let max_tail = (last_usable - span_start + 1) - n_u64;
+    let span_end = last_usable - profile.tail_gap(rng, lbs, max_tail);
+
+    let mut slot_set = BTreeSet::new();
+    let mut slots = Vec::with_capacity(n_parts);
+    while slots.len() < n_parts {
+        let s = rng.random_range(1..=GPT_ENTRY_COUNT);
+        if slot_set.insert(s) {
+            slots.push(s);
+        }
+    }
+
+    let meta_idx = force_meta.then(|| rng.random_range(0..n_parts));
+    let mut used_uuids = BTreeSet::new();
+    let mut parts = Vec::with_capacity(n_parts);
+    let mut cur = span_start;
+
+    for (i, part_num) in slots.into_iter().enumerate() {
+        let rem_after = (n_parts - 1 - i) as u64;
+        let max_len = (span_end - cur + 1) - rem_after;
+        let len_lbas = if i == n_parts - 1 && !matches!(profile, GptGapProfile::Standard) {
+            max_len
+        } else {
+            let fair = (max_len / (rem_after + 1)).max(1);
+            match rng.random_range(0..4u8) {
+                0 => rng.random_range(1..=max_len.min(8)),
+                1 => rng.random_range(1..=fair),
+                _ => rng.random_range(1..=max_len.min(fair.saturating_mul(2).max(1))),
+            }
+        };
+        let p_last = cur + len_lbas - 1;
+        let type_guid = if Some(i) == meta_idx {
+            FERRAID_META_TYPE_GUID_BYTES
+        } else {
+            TYPES[rng.random_range(0..TYPES.len())]
+        };
+        let name = match rng.random_range(0..5u8) {
+            0 => String::new(),
+            1 => format!("p-{part_num}"),
+            2 => format!("fuzz-part-{i}-slot-{part_num}"),
+            3 => "a".repeat(36),
+            _ => format!("long-gpt-partition-name-over-36-chars-{part_num}-tail"),
+        };
+        parts.push(GptPartition {
+            part_num,
+            type_guid,
+            part_uuid: rand_unique_gpt_uuid(rng, &mut used_uuids),
+            first_lba: cur,
+            last_lba: p_last,
+            attributes: if rng.random_bool(0.5) {
+                rng.random::<u64>()
+            } else {
+                0
+            },
+            name,
+        });
+        if i + 1 < n_parts {
+            let after = p_last + 1;
+            let room = (span_end - after + 1) - rem_after;
+            cur = after + profile.inner_gap(rng, lbs, room);
+        }
+    }
+    parts
+}
+
+/// Independent reference oracle for `plan_append_meta_partition` slack feasibility.
+/// Returns `(has_1m_aligned_window, has_4k_aligned_ge_8k_window)`.
+fn oracle_meta_gap_availability(table: &GptTable) -> (bool, bool) {
+    let lbs = table.logical_bs;
+    let mut occ: Vec<(u64, u64)> = table
+        .partitions
+        .iter()
+        .map(|p| (p.first_lba * lbs, (p.last_lba + 1) * lbs))
+        .collect();
+    occ.sort_unstable();
+
+    let mut gaps = Vec::new();
+    let mut cur = table.first_usable_lba * lbs;
+    let usable_end = (table.last_usable_lba + 1) * lbs;
+    for (s, e) in occ {
+        if s > cur {
+            gaps.push((cur, s));
+        }
+        cur = cur.max(e);
+    }
+    if usable_end > cur {
+        gaps.push((cur, usable_end));
+    }
+
+    let has_1m = gaps.iter().any(|&(s, e)| {
+        (e - (e % GPT_ALIGN_1MIB))
+            .checked_sub(DEFAULT_META_PARTITION_BYTES)
+            .is_some_and(|st| st >= s)
+    });
+    let has_4k = gaps.iter().any(|&(s, e)| {
+        let a_start = s.next_multiple_of(GPT_ALIGN_4KIB);
+        let a_end = e - (e % GPT_ALIGN_4KIB);
+        a_end
+            .checked_sub(a_start)
+            .is_some_and(|avail| avail >= CONFIG_MIN_BYTES)
+    });
+    (has_1m, has_4k)
+}
+
+fn stamp_partition_payloads(img: &mut [u8], table: &GptTable, rng: &mut rand_chacha::ChaCha8Rng) {
+    use rand::RngCore;
+
+    let lbs = table.logical_bs;
+    for p in &table.partitions {
+        let start = p.start_bytes(lbs) as usize;
+        let len = p.len_bytes(lbs) as usize;
+        let end = start + len;
+        let head = len.min(4096);
+        rng.fill_bytes(&mut img[start..start + head]);
+        img[start] |= 0x01;
+        if len > 4096 {
+            let tail = (len - 4096).min(4096);
+            rng.fill_bytes(&mut img[end - tail..end]);
+            img[end - 1] |= 0x80;
+        }
+        if len > 12288 {
+            let mid = start + len / 2;
+            let mid_len = (end - mid).min(512);
+            rng.fill_bytes(&mut img[mid..mid + mid_len]);
+            img[mid] |= 0x42;
+        }
+    }
+}
+
+fn mutate_slice_header_rechecksum(
+    img: &mut [u8],
+    lbs: u64,
+    header_lba: u64,
+    crc_len_override: Option<usize>,
+    mutate: impl FnOnce(&mut [u8]),
+) {
+    let off = (header_lba * lbs) as usize;
+    let hdr = &mut img[off..off + lbs as usize];
+    mutate(hdr);
+    hdr[16..20].fill(0);
+    let crc_len = crc_len_override
+        .unwrap_or(GPT_HEADER_SIZE as usize)
+        .min(lbs as usize);
+    let crc = crc32_ieee(&hdr[..crc_len]);
+    hdr[16..20].copy_from_slice(&crc.to_le_bytes());
+}
+
+fn write_slice_entries_rechecksum(
+    img: &mut [u8],
+    lbs: u64,
+    header_lba: u64,
+    entry_lba: u64,
+    parts: &[GptPartition],
+) {
+    let array_bytes = (GPT_ENTRY_COUNT * GPT_ENTRY_SIZE) as usize;
+    let mut buf = vec![0u8; array_bytes];
+    let esz = GPT_ENTRY_SIZE as usize;
+    for part in parts {
+        let slot = (part.part_num - 1) as usize;
+        encode_partition_entry(part, &mut buf[slot * esz..(slot + 1) * esz]);
+    }
+    let entries_crc = crc32_ieee(&buf);
+    let eoff = (entry_lba * lbs) as usize;
+    img[eoff..eoff + array_bytes].copy_from_slice(&buf);
+    mutate_slice_header_rechecksum(img, lbs, header_lba, None, |hdr| {
+        hdr[72..80].copy_from_slice(&entry_lba.to_le_bytes());
+        hdr[88..92].copy_from_slice(&entries_crc.to_le_bytes());
+    });
+}
+
+fn assert_writer_rejects_and_write_raw(
+    img: &mut [u8],
+    lbs: u64,
+    disk_guid: [u8; 16],
+    hdr_lba: u64,
+    ent_lba: u64,
+    bad_parts: &[GptPartition],
+) {
+    let snap = img.to_vec();
+    assert!(write_gpt_to_slice(img, lbs, disk_guid, bad_parts).is_err());
+    assert_eq!(img, snap.as_slice(), "failed write must not mutate buffer");
+    write_slice_entries_rechecksum(img, lbs, hdr_lba, ent_lba, bad_parts);
+}
+
+fn fuzz_plan_append_meta(seed: u64, rng: &mut rand_chacha::ChaCha8Rng) {
+    use rand::Rng;
+    use std::collections::BTreeSet;
+
+    let mut seen_zero_parts = [0usize; 2];
+    let mut appended_1m = [0usize; 2];
+    let mut appended_4k_slack = [0usize; 2];
+    let mut rejected_existing_meta = [0usize; 2];
+    let mut rejected_no_slack = [0usize; 2];
+    let mut file_roundtrips = [0usize; 2];
+    let mut backup_hdr_corrupt = [0usize; 2];
+    let mut backup_ent_corrupt = [0usize; 2];
+
+    for iter in 0..192usize {
+        let lbs_idx = iter & 1;
+        let lbs = if lbs_idx == 0 { 512u64 } else { 4096u64 };
+        let profile = ALL_GPT_PROFILES[(iter >> 1) & 3];
+        let n_parts = if iter < 8 {
+            0
+        } else {
+            rng.random_range(0..16usize)
+        };
+        if n_parts == 0 {
+            seen_zero_parts[lbs_idx] += 1;
+        }
+
+        let dev_len = match rng.random_range(0..5u8) {
+            0 => {
+                let min_lbas = 2 + (16384 / lbs) * 2 + 2;
+                (min_lbas + rng.random_range(24..=256u64)) * lbs
+            }
+            1 => (rng.random_range(2..=5u64) << 20) + rng.random_range(1..=127u64) * lbs,
+            2 => (rng.random_range(2..=4u64) << 20) + rng.random_range(1..lbs),
+            _ => rng.random_range(2..=6u64) << 20,
+        };
+
+        let (total_lbas, array_lbas, first_usable, last_usable) =
+            standard_gpt_bounds(dev_len, lbs).unwrap();
+        let backup_lba = total_lbas - 1;
+        let backup_entries_lba = backup_lba - array_lbas;
+        let force_meta = n_parts > 0 && rng.random_bool(0.22);
+
+        let specs = gen_fuzz_partitions(
+            rng,
+            first_usable,
+            last_usable,
+            lbs,
+            n_parts,
+            profile,
+            force_meta,
+        );
+        let disk_guid = rand_gpt_uuid(rng);
+        let mut img = vec![0u8; dev_len as usize];
+        let initial = write_gpt_to_slice(&mut img, lbs, disk_guid, &specs)
+            .unwrap_or_else(|e| panic!("seed={seed:#x} iter={iter}: write_gpt_to_slice: {e:#}"));
+
+        assert_eq!(
+            read_gpt_at_from(&img, dev_len, lbs, 1).unwrap(),
+            Some(initial.clone())
+        );
+        assert_eq!(
+            read_gpt_at_from(&img, dev_len, lbs, backup_lba).unwrap(),
+            Some(initial.clone())
+        );
+        let probed = probe_gpt_from(&img, dev_len, lbs).unwrap();
+        assert!(probed.primary_sig && probed.backup_sig && probed.table.as_ref() == Some(&initial));
+
+        stamp_partition_payloads(&mut img, &initial, rng);
+        let usable_start = (first_usable * lbs) as usize;
+        let usable_end = ((last_usable + 1) * lbs) as usize;
+        let usable_before = img[usable_start..usable_end].to_vec();
+
+        let (has_1m, has_4k) = oracle_meta_gap_availability(&initial);
+        let plan_res = plan_append_meta_partition(&initial, "fuzzpool");
+
+        if force_meta {
+            assert!(
+                plan_res.is_err(),
+                "seed={seed:#x} iter={iter}: existing meta must reject"
+            );
+            rejected_existing_meta[lbs_idx] += 1;
+            continue;
+        }
+        if !has_4k {
+            assert!(
+                plan_res.is_err(),
+                "seed={seed:#x} iter={iter}: no >= 8 KiB 4K-aligned gap must reject (lbs={lbs})"
+            );
+            rejected_no_slack[lbs_idx] += 1;
+            continue;
+        }
+
+        let appended = plan_res
+            .unwrap_or_else(|e| panic!("seed={seed:#x} iter={iter}: expected append Ok: {e:#}"));
+        assert_eq!(appended.all_partitions.len(), initial.partitions.len() + 1);
+        assert_eq!(appended.meta.type_guid, FERRAID_META_TYPE_GUID_BYTES);
+        assert_ne!(appended.meta.part_uuid, [0u8; 16]);
+
+        let used_slots: BTreeSet<u32> = initial.partitions.iter().map(|p| p.part_num).collect();
+        let expected_slot = (1..=GPT_ENTRY_COUNT)
+            .find(|s| !used_slots.contains(s))
+            .unwrap();
+        assert_eq!(appended.meta.part_num, expected_slot);
+        assert!(appended.meta.first_lba >= first_usable && appended.meta.last_lba <= last_usable);
+        assert_eq!(appended.meta.start_bytes(lbs) % GPT_ALIGN_4KIB, 0);
+        assert!(
+            appended.meta.len_bytes(lbs) >= CONFIG_MIN_BYTES
+                && appended.meta.len_bytes(lbs) <= DEFAULT_META_PARTITION_BYTES
+                && appended.meta.len_bytes(lbs).is_multiple_of(GPT_ALIGN_4KIB)
+        );
+
+        if has_1m {
+            assert_eq!(appended.meta.start_bytes(lbs) % GPT_ALIGN_1MIB, 0);
+            assert_eq!(appended.meta.len_bytes(lbs), DEFAULT_META_PARTITION_BYTES);
+            appended_1m[lbs_idx] += 1;
+        } else {
+            appended_4k_slack[lbs_idx] += 1;
+        }
+
+        for orig in &initial.partitions {
+            assert!(
+                appended.meta.last_lba < orig.first_lba || appended.meta.first_lba > orig.last_lba,
+                "seed={seed:#x} iter={iter}: appended meta overlaps part {}",
+                orig.part_num
+            );
+            assert_eq!(
+                appended
+                    .all_partitions
+                    .iter()
+                    .find(|p| p.part_num == orig.part_num),
+                Some(orig)
+            );
+        }
+        assert!(
+            appended
+                .all_partitions
+                .windows(2)
+                .all(|w| w[0].part_num < w[1].part_num)
+        );
+
+        let updated =
+            write_gpt_to_slice(&mut img, lbs, initial.disk_guid, &appended.all_partitions)
+                .unwrap_or_else(|e| {
+                    panic!("seed={seed:#x} iter={iter}: rewrite GPT failed: {e:#}")
+                });
+        assert_eq!(updated.disk_guid, initial.disk_guid);
+        assert_eq!(
+            read_gpt_at_from(&img, dev_len, lbs, 1).unwrap(),
+            Some(updated.clone())
+        );
+        assert_eq!(
+            read_gpt_at_from(&img, dev_len, lbs, backup_lba).unwrap(),
+            Some(updated.clone())
+        );
+        for orig in &initial.partitions {
+            assert_eq!(
+                updated.find_by_part_uuid(orig.part_uuid_guid()),
+                Some(orig),
+                "seed={seed:#x} iter={iter}: existing partition not preserved verbatim"
+            );
+        }
+        assert_eq!(
+            &img[usable_start..usable_end],
+            usable_before.as_slice(),
+            "seed={seed:#x} iter={iter}: GPT rewrite mutated usable payload bytes"
+        );
+        assert!(plan_append_meta_partition(&updated, "fuzzpool").is_err());
+
+        if (iter >> 1).is_multiple_of(12) {
+            let tmp = temp_disk(dev_len);
+            let f_written = write_gpt_layout(
+                tmp.as_file(),
+                dev_len,
+                lbs,
+                initial.disk_guid,
+                &appended.all_partitions,
+            )
+            .unwrap();
+            assert_eq!(
+                read_gpt(tmp.as_file(), dev_len, lbs).unwrap(),
+                Some(f_written)
+            );
+            file_roundtrips[lbs_idx] += 1;
+        }
+
+        // Primary CRC corruption falls back to backup; corrupting backup header or entries -> None.
+        let mut corrupt_img = img;
+        corrupt_img[lbs as usize + 24] ^= 0x01;
+        assert!(
+            read_gpt_at_from(&corrupt_img, dev_len, lbs, 1)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            read_gpt_from(&corrupt_img, dev_len, lbs).unwrap(),
+            Some(updated)
+        );
+        if (iter >> 1) & 1 == 0 {
+            corrupt_img[(backup_lba * lbs) as usize + 24] ^= 0x01;
+            backup_hdr_corrupt[lbs_idx] += 1;
+        } else {
+            corrupt_img[(backup_entries_lba * lbs) as usize + 10] ^= 0xFF;
+            backup_ent_corrupt[lbs_idx] += 1;
+        }
+        assert!(read_gpt_from(&corrupt_img, dev_len, lbs).unwrap().is_none());
+    }
+
+    // Seeded edge case: full 128-slot GPT must fail closed on plan_append_meta_partition.
+    for lbs in [512u64, 4096u64] {
+        let dev_len = 4u64 << 20;
+        let (_, _, first_usable, last_usable) = standard_gpt_bounds(dev_len, lbs).unwrap();
+        let mut used_uuids = BTreeSet::new();
+        let full_parts: Vec<GptPartition> = (0..GPT_ENTRY_COUNT)
+            .map(|i| GptPartition {
+                part_num: i + 1,
+                type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+                part_uuid: rand_unique_gpt_uuid(rng, &mut used_uuids),
+                first_lba: first_usable + u64::from(i) * 2,
+                last_lba: first_usable + u64::from(i) * 2 + 1,
+                attributes: 0,
+                name: format!("slot-{}", i + 1),
+            })
+            .collect();
+        let mut img = vec![0u8; dev_len as usize];
+        let tbl = write_gpt_to_slice(&mut img, lbs, rand_gpt_uuid(rng), &full_parts).unwrap();
+        assert!(tbl.partitions.last().unwrap().last_lba < last_usable);
+        assert!(plan_append_meta_partition(&tbl, "fullpool").is_err());
+    }
+
+    for i in 0..2 {
+        assert!(seen_zero_parts[i] > 0 && file_roundtrips[i] > 0);
+        assert!(appended_1m[i] > 0 && appended_4k_slack[i] > 0);
+        assert!(rejected_existing_meta[i] > 0 && rejected_no_slack[i] > 0);
+        assert!(backup_hdr_corrupt[i] > 0 && backup_ent_corrupt[i] > 0);
+    }
+}
+
+fn fuzz_plan_member_gpt(seed: u64, rng: &mut rand_chacha::ChaCha8Rng) {
+    use rand::Rng;
+
+    let mut fresh_ok = [0usize; 2];
+    let mut fresh_err = [0usize; 2];
+    for iter in 0..64usize {
+        let lbs_idx = iter & 1;
+        let lbs = if lbs_idx == 0 { 512u64 } else { 4096u64 };
+        let role = if rng.random_bool(0.5) {
+            MemberRole::Data
+        } else {
+            MemberRole::Parity
+        };
+        let has_config = rng.random_bool(0.5);
+        let reserve_tail_bytes = match rng.random_range(0..6u8) {
+            0 => 0,
+            1 => DEFAULT_META_PARTITION_BYTES,
+            2 => 2 * DEFAULT_META_PARTITION_BYTES,
+            3 => 4096,
+            4 => u64::MAX - (u64::MAX % GPT_ALIGN_1MIB),
+            _ => u64::MAX,
+        };
+        let dev_len = match rng.random_range(0..7u8) {
+            0 => 0,
+            1 => rng.random_range(1..(2 << 20)),
+            2 => (2 << 20) + rng.random_range(0..=(40 * lbs)),
+            3 => (3 << 20) + rng.random_range(0..=(40 * lbs)),
+            4 => rng.random_range(4..=64u64) << 20,
+            5 => 1u64 << 50,
+            _ => u64::MAX,
+        };
+
+        match plan_member_gpt(
+            dev_len,
+            lbs,
+            role,
+            "fuzz-payload",
+            "fuzz",
+            has_config,
+            reserve_tail_bytes,
+        ) {
+            Ok(planned) => {
+                fresh_ok[lbs_idx] += 1;
+                let (_, _, first_u, last_u) = standard_gpt_bounds(dev_len, lbs).unwrap();
+                assert!(planned.payload.first_lba >= first_u && planned.payload.last_lba <= last_u);
+                assert_eq!(planned.payload.start_bytes(lbs), GPT_ALIGN_1MIB);
+                assert!(
+                    planned.payload.len_bytes(lbs) > 0
+                        && planned
+                            .payload
+                            .len_bytes(lbs)
+                            .is_multiple_of(GPT_ALIGN_1MIB)
+                );
+                if has_config {
+                    let meta = planned.meta.as_ref().expect("has_config must plan meta");
+                    assert_eq!(meta.first_lba, planned.payload.last_lba + 1);
+                    assert!(meta.last_lba <= last_u);
+                    assert!(
+                        meta.len_bytes(lbs) >= DEFAULT_META_PARTITION_BYTES
+                            && meta.len_bytes(lbs).is_multiple_of(GPT_ALIGN_1MIB)
+                    );
+                } else {
+                    assert!(planned.meta.is_none());
+                }
+            }
+            Err(_) => {
+                fresh_err[lbs_idx] += 1;
+                let tail = if has_config {
+                    reserve_tail_bytes.max(DEFAULT_META_PARTITION_BYTES)
+                } else {
+                    reserve_tail_bytes
+                };
+                let should_fail = !tail.is_multiple_of(GPT_ALIGN_1MIB)
+                    || standard_gpt_bounds(dev_len, lbs).is_err()
+                    || {
+                        let (_, _, _, last_u) = standard_gpt_bounds(dev_len, lbs).unwrap();
+                        let usable_end = (last_u + 1) * lbs;
+                        let tail_end = usable_end - (usable_end % GPT_ALIGN_1MIB);
+                        tail_end
+                            .checked_sub(tail)
+                            .is_none_or(|pe| pe <= GPT_ALIGN_1MIB)
+                    };
+                assert!(
+                    should_fail,
+                    "seed={seed:#x} phase2 iter={iter}: unexpected Err (dev_len={dev_len}, lbs={lbs}, has_config={has_config}, tail={reserve_tail_bytes})"
+                );
+            }
+        }
+    }
+    for i in 0..2 {
+        assert!(fresh_ok[i] > 0 && fresh_err[i] > 0);
+    }
+}
+
+fn fuzz_structural_mutations(seed: u64, rng: &mut rand_chacha::ChaCha8Rng) {
+    use rand::Rng;
+
+    let mut mut_overlap_lba = [0usize; 2];
+    let mut mut_oob_lba = [0usize; 2];
+    let mut mut_zero_or_dup_guid = [0usize; 2];
+    let mut mut_bad_header = [0usize; 2];
+    let mut mut_writer_reject = [0usize; 2];
+    let mut extended_header_ok = [0usize; 2];
+
+    for iter in 0..198usize {
+        let lbs_idx = iter & 1;
+        let lbs = if lbs_idx == 0 { 512u64 } else { 4096u64 };
+        let dev_len = (rng.random_range(3..=5u64) << 20) + rng.random_range(0..=15u64) * lbs;
+        let (total_lbas, array_lbas, first_usable, last_usable) =
+            standard_gpt_bounds(dev_len, lbs).unwrap();
+        let backup_lba = total_lbas - 1;
+        let backup_entries_lba = backup_lba - array_lbas;
+        let n_parts = rng.random_range(2..16usize);
+        let specs = gen_fuzz_partitions(
+            rng,
+            first_usable,
+            last_usable,
+            lbs,
+            n_parts,
+            GptGapProfile::Standard,
+            false,
+        );
+        let disk_guid = rand_gpt_uuid(rng);
+        let mut base_img = vec![0u8; dev_len as usize];
+        let base_table = write_gpt_to_slice(&mut base_img, lbs, disk_guid, &specs).unwrap();
+        stamp_partition_payloads(&mut base_img, &base_table, rng);
+
+        // Positive control: extended valid header_size (92 < sz <= lbs) parses on both 512 B & 4Kn.
+        if iter.is_multiple_of(15) {
+            let mut ext_img = base_img.clone();
+            let ext_sz = if lbs == 512 { 128u32 } else { 512u32 };
+            mutate_slice_header_rechecksum(&mut ext_img, lbs, 1, Some(ext_sz as usize), |hdr| {
+                hdr[12..16].copy_from_slice(&ext_sz.to_le_bytes());
+            });
+            assert_eq!(
+                read_gpt_at_from(&ext_img, dev_len, lbs, 1).unwrap(),
+                Some(base_table.clone()),
+                "seed={seed:#x} phase3 iter={iter}: extended header_size={ext_sz} must parse"
+            );
+            extended_header_ok[lbs_idx] += 1;
+        }
+
+        let target_primary = rng.random_bool(0.5);
+        let hdr_lba = if target_primary { 1 } else { backup_lba };
+        let ent_lba = if target_primary {
+            2
+        } else {
+            backup_entries_lba
+        };
+        let mut img = base_img;
+        let kind = iter % 11;
+
+        match kind {
+            // 0: Overlapping partition LBAs (boundary-touching, deeper, or out-of-slot-order).
+            0 => {
+                mut_overlap_lba[lbs_idx] += 1;
+                let mut bad = base_table.partitions.clone();
+                let a = rng.random_range(0..bad.len());
+                let mut b = rng.random_range(0..bad.len());
+                if b == a {
+                    b = (a + 1) % bad.len();
+                }
+                let (lo, hi) = if bad[a].first_lba <= bad[b].first_lba {
+                    (a, b)
+                } else {
+                    (b, a)
+                };
+                bad[lo].last_lba = if rng.random_bool(0.5) {
+                    bad[hi].first_lba
+                } else {
+                    bad[hi].last_lba
+                };
+                assert_writer_rejects_and_write_raw(
+                    &mut img, lbs, disk_guid, hdr_lba, ent_lba, &bad,
+                );
+            }
+            // 1: Partition OOB or inverted LBAs (incl. u64::MAX overflow probes).
+            1 => {
+                mut_oob_lba[lbs_idx] += 1;
+                let mut bad = base_table.partitions.clone();
+                let idx = rng.random_range(0..bad.len());
+                match rng.random_range(0..5u8) {
+                    0 => bad[idx].first_lba = first_usable - 1,
+                    1 => bad[idx].last_lba = last_usable + 1,
+                    2 => bad[idx].last_lba = u64::MAX,
+                    3 => {
+                        bad[idx].first_lba = 0;
+                        bad[idx].last_lba = u64::MAX;
+                    }
+                    _ => {
+                        let f = bad[idx].first_lba.max(first_usable + 1);
+                        bad[idx].first_lba = f;
+                        bad[idx].last_lba = f - 1;
+                    }
+                }
+                assert_writer_rejects_and_write_raw(
+                    &mut img, lbs, disk_guid, hdr_lba, ent_lba, &bad,
+                );
+            }
+            // 2: All-zero partition GUID on a populated entry.
+            2 => {
+                mut_zero_or_dup_guid[lbs_idx] += 1;
+                let mut bad = base_table.partitions.clone();
+                let idx = rng.random_range(0..bad.len());
+                bad[idx].part_uuid = [0u8; 16];
+                assert_writer_rejects_and_write_raw(
+                    &mut img, lbs, disk_guid, hdr_lba, ent_lba, &bad,
+                );
+            }
+            // 3: Duplicate partition GUID across two disjoint partitions.
+            3 => {
+                mut_zero_or_dup_guid[lbs_idx] += 1;
+                let mut bad = base_table.partitions.clone();
+                let a = rng.random_range(0..bad.len());
+                let mut b = rng.random_range(0..bad.len());
+                if b == a {
+                    b = (a + 1) % bad.len();
+                }
+                bad[b].part_uuid = bad[a].part_uuid;
+                assert_writer_rejects_and_write_raw(
+                    &mut img, lbs, disk_guid, hdr_lba, ent_lba, &bad,
+                );
+            }
+            // 4: Invalid header_size (< 92 or > lbs or u32::MAX) with recomputed CRC.
+            4 => {
+                mut_bad_header[lbs_idx] += 1;
+                let bad_sizes = [0u32, 1, 16, 91, lbs as u32 + 1, lbs as u32 + 4, u32::MAX];
+                let bad_sz = bad_sizes[rng.random_range(0..bad_sizes.len())];
+                let crc_len = if bad_sz >= 20 && u64::from(bad_sz) <= lbs {
+                    bad_sz as usize
+                } else {
+                    GPT_HEADER_SIZE as usize
+                };
+                mutate_slice_header_rechecksum(&mut img, lbs, hdr_lba, Some(crc_len), |hdr| {
+                    hdr[12..16].copy_from_slice(&bad_sz.to_le_bytes());
+                });
+            }
+            // 5: Bad revision or non-zero header reserved bytes.
+            5 => {
+                mut_bad_header[lbs_idx] += 1;
+                if rng.random_bool(0.5) {
+                    let revs = [0u32, 0x0001_0001, 0x0002_0000, u32::MAX];
+                    let rev = revs[rng.random_range(0..revs.len())];
+                    mutate_slice_header_rechecksum(&mut img, lbs, hdr_lba, None, |hdr| {
+                        hdr[8..12].copy_from_slice(&rev.to_le_bytes());
+                    });
+                } else {
+                    let byte_off = 20 + rng.random_range(0..4usize);
+                    let mask = rng.random_range(1..=255u8);
+                    mutate_slice_header_rechecksum(&mut img, lbs, hdr_lba, None, |hdr| {
+                        hdr[byte_off] = mask;
+                    });
+                }
+            }
+            // 6: Bad my_lba or bad alternate_lba.
+            6 => {
+                mut_oob_lba[lbs_idx] += 1;
+                if rng.random_bool(0.4) {
+                    let bad_my = [0, if target_primary { backup_lba } else { 1 }, u64::MAX]
+                        [rng.random_range(0..3usize)];
+                    mutate_slice_header_rechecksum(&mut img, lbs, hdr_lba, None, |hdr| {
+                        hdr[24..32].copy_from_slice(&bad_my.to_le_bytes());
+                    });
+                } else {
+                    let bad_alt = if target_primary {
+                        let c = [0, 1, first_usable, last_usable, total_lbas, u64::MAX];
+                        c[rng.random_range(0..c.len())]
+                    } else {
+                        let c = [0, 2, backup_lba, total_lbas, u64::MAX];
+                        c[rng.random_range(0..c.len())]
+                    };
+                    mutate_slice_header_rechecksum(&mut img, lbs, hdr_lba, None, |hdr| {
+                        hdr[32..40].copy_from_slice(&bad_alt.to_le_bytes());
+                    });
+                }
+            }
+            // 7: Invalid header usable LBA bounds (inverted / OOB / overflow).
+            7 => {
+                mut_oob_lba[lbs_idx] += 1;
+                let (bf, bl) = [
+                    (0, last_usable),
+                    (1, last_usable),
+                    (last_usable, first_usable),
+                    (first_usable, total_lbas),
+                    (u64::MAX, u64::MAX),
+                ][rng.random_range(0..5usize)];
+                mutate_slice_header_rechecksum(&mut img, lbs, hdr_lba, None, |hdr| {
+                    hdr[40..48].copy_from_slice(&bf.to_le_bytes());
+                    hdr[48..56].copy_from_slice(&bl.to_le_bytes());
+                });
+            }
+            // 8: Invalid num_entries / entry_size / array-bytes overflow / cap.
+            8 => {
+                mut_bad_header[lbs_idx] += 1;
+                let (ne, es) = [
+                    (0u32, GPT_ENTRY_SIZE),
+                    (GPT_ENTRY_COUNT, 0u32),
+                    (GPT_ENTRY_COUNT, 64u32),
+                    (GPT_ENTRY_COUNT, 192u32),
+                    ((MAX_ENTRY_ARRAY_BYTES / 128) as u32 + 1, 128u32),
+                    (u32::MAX, 1u32 << 31),
+                ][rng.random_range(0..6usize)];
+                mutate_slice_header_rechecksum(&mut img, lbs, hdr_lba, None, |hdr| {
+                    hdr[80..84].copy_from_slice(&ne.to_le_bytes());
+                    hdr[84..88].copy_from_slice(&es.to_le_bytes());
+                });
+            }
+            // 9: Entry array LBA overlap or overflow (CRC-valid where in-bounds).
+            9 => {
+                mut_oob_lba[lbs_idx] += 1;
+                if rng.random_bool(0.5) {
+                    let bad_entry_lba = if target_primary {
+                        first_usable - 1
+                    } else {
+                        last_usable
+                    };
+                    write_slice_entries_rechecksum(&mut img, lbs, hdr_lba, bad_entry_lba, &[]);
+                } else {
+                    let bad_entry_lba =
+                        [0, hdr_lba, total_lbas, u64::MAX - 1][rng.random_range(0..4usize)];
+                    mutate_slice_header_rechecksum(&mut img, lbs, hdr_lba, None, |hdr| {
+                        hdr[72..80].copy_from_slice(&bad_entry_lba.to_le_bytes());
+                    });
+                }
+            }
+            // 10: Writer-only structural rejects (bad part_num, dup part_num, zero type_guid).
+            _ => {
+                mut_writer_reject[lbs_idx] += 1;
+                let mut bad = base_table.partitions.clone();
+                match rng.random_range(0..4u8) {
+                    0 => bad[0].part_num = 0,
+                    1 => bad[0].part_num = GPT_ENTRY_COUNT + 1,
+                    2 => bad[1].part_num = bad[0].part_num,
+                    _ => bad[0].type_guid = [0u8; 16],
+                }
+                let snap = img.clone();
+                assert!(write_gpt_to_slice(&mut img, lbs, disk_guid, &bad).is_err());
+                assert_eq!(img, snap, "failed write must leave image untouched");
+                continue;
+            }
+        }
+
+        assert!(
+            read_gpt_at_from(&img, dev_len, lbs, hdr_lba)
+                .unwrap()
+                .is_none(),
+            "seed={seed:#x} phase3 iter={iter} kind={kind} lbs={lbs}: invalid GPT must fail closed"
+        );
+        if target_primary {
+            assert_eq!(
+                read_gpt_from(&img, dev_len, lbs).unwrap(),
+                Some(base_table.clone()),
+                "seed={seed:#x} phase3 iter={iter} kind={kind}: must fall back cleanly to backup"
+            );
+        }
+        let other_lba = if target_primary { backup_lba } else { 1 };
+        mutate_slice_header_rechecksum(&mut img, lbs, other_lba, None, |hdr| {
+            hdr[20] = 0xFF;
+        });
+        assert!(read_gpt_from(&img, dev_len, lbs).unwrap().is_none());
+    }
+
+    for i in 0..2 {
+        assert!(mut_overlap_lba[i] > 0 && mut_oob_lba[i] > 0);
+        assert!(mut_zero_or_dup_guid[i] > 0 && mut_bad_header[i] > 0);
+        assert!(mut_writer_reject[i] > 0 && extended_header_ok[i] > 0);
+    }
+}
+
+#[test]
+fn gpt_planner_and_structural_mutation_fuzz() {
+    use rand_chacha::ChaCha8Rng;
+    use rand_chacha::rand_core::SeedableRng;
+
+    let seed = gpt_fuzz_seed();
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+
+    fuzz_plan_append_meta(seed, &mut rng);
+    fuzz_plan_member_gpt(seed, &mut rng);
+    fuzz_structural_mutations(seed, &mut rng);
+}

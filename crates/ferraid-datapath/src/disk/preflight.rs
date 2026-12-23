@@ -1527,4 +1527,1089 @@ mod tests {
             "hybrid XFS + legacy MBR must reject --keep-existing-data"
         );
     }
+
+    // ---- Exhaustive preflight signature Cartesian sweep ------------------
+
+    /// Every distinct on-disk signature probe variant supported by `preflight.rs`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[repr(u8)]
+    enum SigAtom {
+        LegacyMbr = 0,
+        ProtectiveMbr = 1,
+        GptClean = 2,
+        GptPrimarySig = 3,
+        GptBackupSig = 4,
+        Xfs = 5,
+        Ext4 = 6,
+        Btrfs = 7,
+        Luks = 8,
+        Zfs = 9,
+        Lvm2 = 10,
+        Mdadm = 11,
+        FerraidDirectConfig = 12,
+        FerraidDirectIntent = 13,
+        FerraidGptMetaConfig = 14,
+        FerraidGptMetaEmpty = 15,
+        FerraidGptIntentValid = 16,
+        FerraidGptIntentEmpty = 17,
+        FerraidGptParity = 18,
+    }
+
+    impl SigAtom {
+        const ALL: [Self; 19] = [
+            Self::LegacyMbr,
+            Self::ProtectiveMbr,
+            Self::GptClean,
+            Self::GptPrimarySig,
+            Self::GptBackupSig,
+            Self::Xfs,
+            Self::Ext4,
+            Self::Btrfs,
+            Self::Luks,
+            Self::Zfs,
+            Self::Lvm2,
+            Self::Mdadm,
+            Self::FerraidDirectConfig,
+            Self::FerraidDirectIntent,
+            Self::FerraidGptMetaConfig,
+            Self::FerraidGptMetaEmpty,
+            Self::FerraidGptIntentValid,
+            Self::FerraidGptIntentEmpty,
+            Self::FerraidGptParity,
+        ];
+
+        const fn bit(self) -> u32 {
+            1u32 << (self as u8)
+        }
+
+        const fn is_valid_gpt_part(self) -> bool {
+            matches!(
+                self,
+                Self::GptClean
+                    | Self::FerraidGptMetaConfig
+                    | Self::FerraidGptMetaEmpty
+                    | Self::FerraidGptIntentValid
+                    | Self::FerraidGptIntentEmpty
+                    | Self::FerraidGptParity
+            )
+        }
+
+        const fn is_direct_ferraid(self) -> bool {
+            matches!(self, Self::FerraidDirectConfig | Self::FerraidDirectIntent)
+        }
+
+        /// Domain classification of a single atom, independent of `classify_signatures`.
+        const fn category(self) -> AtomCategory {
+            match self {
+                Self::FerraidDirectConfig
+                | Self::FerraidDirectIntent
+                | Self::FerraidGptMetaConfig
+                | Self::FerraidGptMetaEmpty
+                | Self::FerraidGptIntentValid
+                | Self::FerraidGptIntentEmpty
+                | Self::FerraidGptParity => AtomCategory::Ferraid,
+                Self::LegacyMbr | Self::Lvm2 | Self::Mdadm => AtomCategory::AdoptBlocker,
+                Self::GptClean
+                | Self::GptPrimarySig
+                | Self::GptBackupSig
+                | Self::Xfs
+                | Self::Ext4
+                | Self::Btrfs
+                | Self::Luks
+                | Self::Zfs => AtomCategory::AdoptableData,
+                Self::ProtectiveMbr => AtomCategory::ResidualNonAdoptable,
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum AtomCategory {
+        Ferraid,
+        AdoptBlocker,
+        AdoptableData,
+        ResidualNonAdoptable,
+    }
+
+    /// 5-state dominance classification of a target disk (independent of `SignatureSummary`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum DiskClass {
+        Blank,
+        Ferraid,
+        ForeignBlocker,
+        ResidualOnly,
+        Adoptable,
+    }
+
+    impl DiskClass {
+        fn from_categories(cats: impl Iterator<Item = AtomCategory>) -> Self {
+            let (mut any, mut ferraid, mut blocker, mut adoptable) = (false, false, false, false);
+            for c in cats {
+                any = true;
+                match c {
+                    AtomCategory::Ferraid => ferraid = true,
+                    AtomCategory::AdoptBlocker => blocker = true,
+                    AtomCategory::AdoptableData => adoptable = true,
+                    AtomCategory::ResidualNonAdoptable => {}
+                }
+            }
+            match (any, ferraid, blocker, adoptable) {
+                (false, ..) => Self::Blank,
+                (_, true, ..) => Self::Ferraid,
+                (_, false, true, _) => Self::ForeignBlocker,
+                (_, false, false, true) => Self::Adoptable,
+                (_, false, false, false) => Self::ResidualOnly,
+            }
+        }
+
+        fn from_mask(mask: u32) -> Self {
+            Self::from_categories(
+                SigAtom::ALL
+                    .into_iter()
+                    .filter(|a| mask & a.bit() != 0)
+                    .map(SigAtom::category),
+            )
+        }
+
+        fn from_sigs(sigs: &[ForeignSignature]) -> Self {
+            Self::from_categories(sigs.iter().map(|s| match s {
+                ForeignSignature::FerraidMetadata { .. } => AtomCategory::Ferraid,
+                ForeignSignature::Mbr { protective: false }
+                | ForeignSignature::Lvm2Pv
+                | ForeignSignature::Mdadm { .. } => AtomCategory::AdoptBlocker,
+                ForeignSignature::Gpt { .. } | ForeignSignature::Filesystem(_) => {
+                    AtomCategory::AdoptableData
+                }
+                ForeignSignature::Mbr { protective: true } => AtomCategory::ResidualNonAdoptable,
+            }))
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ExpectedRefusal {
+        MutuallyExclusiveFlags,
+        ForeignMember,
+        IncompatibleWithAdopt,
+        NotBlank,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ExpectedPolicy {
+        Allow(PlannedAction),
+        Refuse(ExpectedRefusal),
+    }
+
+    /// Independent declarative policy oracle over `(DiskClass, TargetRole, PreflightOpts)`.
+    fn expected_policy(class: DiskClass, role: TargetRole, opts: PreflightOpts) -> ExpectedPolicy {
+        use DiskClass::*;
+        use ExpectedPolicy::*;
+        use ExpectedRefusal::*;
+        use PlannedAction::*;
+        use TargetRole::*;
+
+        match (opts.adopt, opts.force, role, class) {
+            (true, true, _, _) => Refuse(MutuallyExclusiveFlags),
+
+            (false, _, DataAdd, Blank) => Allow(CreateFreshGpt),
+            (true, false, DataAdd, Blank) => Allow(AdoptZeroTouch),
+            (_, _, Parity | DataReplace, Blank) => Allow(FormatTarget),
+
+            (false, true, DataAdd, _) => Allow(CreateFreshGpt),
+            (false, true, Parity | DataReplace, _) => Allow(FormatTarget),
+
+            (_, false, _, Ferraid) => Refuse(ForeignMember),
+
+            (true, false, DataAdd, Adoptable) => Allow(AdoptZeroTouch),
+            (true, false, DataAdd, ForeignBlocker | ResidualOnly) => Refuse(IncompatibleWithAdopt),
+
+            (false, false, DataAdd, ForeignBlocker | ResidualOnly | Adoptable)
+            | (_, false, Parity | DataReplace, ForeignBlocker | ResidualOnly | Adoptable) => {
+                Refuse(NotBlank)
+            }
+        }
+    }
+
+    fn assert_policy_result(
+        res: Result<PlannedAction>,
+        expected: ExpectedPolicy,
+        path: &Path,
+        role: TargetRole,
+        ctx: &str,
+    ) {
+        match (expected, res) {
+            (ExpectedPolicy::Allow(want), Ok(got)) => {
+                assert_eq!(got, want, "{ctx}: PlannedAction mismatch");
+            }
+            (ExpectedPolicy::Allow(want), Err(err)) => {
+                panic!("{ctx}: expected Allow({want:?}), got Err({err:#})");
+            }
+            (ExpectedPolicy::Refuse(want), Ok(got)) => {
+                panic!("{ctx}: expected Refuse({want:?}), got Ok({got:?})");
+            }
+            (ExpectedPolicy::Refuse(want), Err(err)) => {
+                let plan_err = err
+                    .downcast_ref::<PlanError>()
+                    .unwrap_or_else(|| panic!("{ctx}: expected typed PlanError, got {err:#}"));
+                match (want, plan_err) {
+                    (
+                        ExpectedRefusal::ForeignMember,
+                        PlanError::ForeignMember { device, detail },
+                    ) => {
+                        assert_eq!(device.as_path(), path, "{ctx}: ForeignMember path mismatch");
+                        assert!(!detail.is_empty(), "{ctx}: empty ForeignMember detail");
+                    }
+                    (ExpectedRefusal::MutuallyExclusiveFlags, PlanError::PreFlightFailed(msg)) => {
+                        assert!(
+                            msg.contains("mutually exclusive"),
+                            "{ctx}: expected mutual-exclusion refusal, got {msg:?}"
+                        );
+                    }
+                    (ExpectedRefusal::IncompatibleWithAdopt, PlanError::PreFlightFailed(msg)) => {
+                        assert!(
+                            msg.contains("incompatible with --keep-existing-data"),
+                            "{ctx}: expected adopt-incompatible refusal, got {msg:?}"
+                        );
+                    }
+                    (ExpectedRefusal::NotBlank, PlanError::PreFlightFailed(msg)) => {
+                        assert!(
+                            msg.contains("is not blank"),
+                            "{ctx}: expected not-blank refusal, got {msg:?}"
+                        );
+                        match role {
+                            TargetRole::Parity => assert!(
+                                msg.contains("parity"),
+                                "{ctx}: expected parity noun, got {msg:?}"
+                            ),
+                            TargetRole::DataReplace => assert!(
+                                msg.contains("replacement"),
+                                "{ctx}: expected replacement noun, got {msg:?}"
+                            ),
+                            TargetRole::DataAdd => {}
+                        }
+                    }
+                    (want_refusal, other) => {
+                        panic!("{ctx}: expected refusal {want_refusal:?}, got {other:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    fn sweep_seed() -> u64 {
+        std::env::var("FERRAID_TEST_SEED")
+            .ok()
+            .map(|s| {
+                let t = s.trim();
+                let parsed =
+                    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                        u64::from_str_radix(hex, 16)
+                    } else {
+                        t.parse::<u64>()
+                    };
+                parsed.unwrap_or_else(|e| panic!("invalid FERRAID_TEST_SEED={s:?}: {e}"))
+            })
+            .unwrap_or(0x50F1_CA7E_2026_0003)
+    }
+
+    struct SweepTemplates {
+        config_ab: [u8; 8192],
+        intent_ab: [u8; 8192],
+        config_guid: Guid,
+        intent_guid: Guid,
+        disk_guid: [u8; 16],
+        disk_guid_str: String,
+    }
+
+    impl SweepTemplates {
+        fn build() -> Self {
+            let config_guid = Guid([0xC1; 16]);
+            let intent_guid = Guid([0xC2; 16]);
+            let disk_guid = [0xD1; 16];
+            let disk_guid_str = crate::disk::gpt::format_gpt_guid(&disk_guid);
+
+            let cfg_tmp = temp_disk(64 << 10);
+            let meta = sample_meta(config_guid, Guid([0xC3; 16]), Guid([0xC4; 16]));
+            let meta_pu = meta.members[1].meta_part_uuid.unwrap();
+            let cfg_dev = FileDev::open(cfg_tmp.path(), true).unwrap();
+            smol::block_on(ConfigMirror::format(
+                vec![(cfg_dev, ReplicaId::Disk(meta_pu))],
+                meta,
+            ))
+            .unwrap();
+            let mut config_ab = [0u8; 8192];
+            cfg_tmp.as_file().read_exact_at(&mut config_ab, 0).unwrap();
+
+            let int_tmp = temp_disk(64 << 10);
+            let int_dev = FileDev::open(int_tmp.path(), true).unwrap();
+            let params = IntentParams::new(*intent_guid.as_bytes(), [0xC5; 16], 64, 65536);
+            smol::block_on(IntentLog::create(int_dev, params)).unwrap();
+            let mut intent_ab = [0u8; 8192];
+            int_tmp.as_file().read_exact_at(&mut intent_ab, 0).unwrap();
+
+            Self {
+                config_ab,
+                intent_ab,
+                config_guid,
+                intent_guid,
+                disk_guid,
+                disk_guid_str,
+            }
+        }
+
+        fn expected_sig(&self, atom: SigAtom, md_off: u64) -> ForeignSignature {
+            match atom {
+                SigAtom::LegacyMbr => ForeignSignature::Mbr { protective: false },
+                SigAtom::ProtectiveMbr => ForeignSignature::Mbr { protective: true },
+                SigAtom::GptClean => ForeignSignature::Gpt {
+                    primary: true,
+                    backup: true,
+                    disk_guid: Some(self.disk_guid_str.clone()),
+                },
+                SigAtom::GptPrimarySig => ForeignSignature::Gpt {
+                    primary: true,
+                    backup: false,
+                    disk_guid: None,
+                },
+                SigAtom::GptBackupSig => ForeignSignature::Gpt {
+                    primary: false,
+                    backup: true,
+                    disk_guid: None,
+                },
+                SigAtom::Xfs => ForeignSignature::Filesystem(FsSignature {
+                    kind: FsKind::Xfs,
+                    uuid: format_uuid_be(&[0x51; 16]),
+                }),
+                SigAtom::Ext4 => ForeignSignature::Filesystem(FsSignature {
+                    kind: FsKind::Ext4,
+                    uuid: format_uuid_be(&[0x52; 16]),
+                }),
+                SigAtom::Btrfs => ForeignSignature::Filesystem(FsSignature {
+                    kind: FsKind::Btrfs,
+                    uuid: format_uuid_be(&[0x53; 16]),
+                }),
+                SigAtom::Luks => ForeignSignature::Filesystem(FsSignature {
+                    kind: FsKind::Luks,
+                    uuid: "11223344-5566-7788-99aa-bbccddeeff00".into(),
+                }),
+                SigAtom::Zfs => ForeignSignature::Filesystem(FsSignature {
+                    kind: FsKind::Zfs,
+                    uuid: format!("{:016x}", 0xCAFE_BABE_1234_5678u64),
+                }),
+                SigAtom::Lvm2 => ForeignSignature::Lvm2Pv,
+                SigAtom::Mdadm => ForeignSignature::Mdadm { offset: md_off },
+                SigAtom::FerraidDirectConfig => ForeignSignature::FerraidMetadata {
+                    kind: FerraidMetaKind::Config,
+                    array_guid: Some(self.config_guid),
+                    in_gpt_part: None,
+                },
+                SigAtom::FerraidDirectIntent => ForeignSignature::FerraidMetadata {
+                    kind: FerraidMetaKind::Intent,
+                    array_guid: Some(self.intent_guid),
+                    in_gpt_part: None,
+                },
+                SigAtom::FerraidGptMetaConfig => ForeignSignature::FerraidMetadata {
+                    kind: FerraidMetaKind::Config,
+                    array_guid: Some(self.config_guid),
+                    in_gpt_part: Some(2),
+                },
+                SigAtom::FerraidGptMetaEmpty => ForeignSignature::FerraidMetadata {
+                    kind: FerraidMetaKind::MetaPartition,
+                    array_guid: None,
+                    in_gpt_part: Some(5),
+                },
+                SigAtom::FerraidGptIntentValid => ForeignSignature::FerraidMetadata {
+                    kind: FerraidMetaKind::Intent,
+                    array_guid: Some(self.intent_guid),
+                    in_gpt_part: Some(3),
+                },
+                SigAtom::FerraidGptIntentEmpty => ForeignSignature::FerraidMetadata {
+                    kind: FerraidMetaKind::IntentPartition,
+                    array_guid: None,
+                    in_gpt_part: Some(6),
+                },
+                SigAtom::FerraidGptParity => ForeignSignature::FerraidMetadata {
+                    kind: FerraidMetaKind::ParityPartition,
+                    array_guid: None,
+                    in_gpt_part: Some(4),
+                },
+            }
+        }
+    }
+
+    fn mask_has(mask: u32, atom: SigAtom) -> bool {
+        mask & atom.bit() != 0
+    }
+
+    fn mask_has_valid_gpt(mask: u32) -> bool {
+        SigAtom::ALL
+            .into_iter()
+            .any(|a| a.is_valid_gpt_part() && mask_has(mask, a))
+    }
+
+    fn mask_has_direct_ferraid(mask: u32) -> bool {
+        SigAtom::ALL
+            .into_iter()
+            .any(|a| a.is_direct_ferraid() && mask_has(mask, a))
+    }
+
+    fn mask_has_slot_a_atom(mask: u32, lbs: u64) -> bool {
+        mask_has(mask, SigAtom::Xfs)
+            || mask_has(mask, SigAtom::Luks)
+            || mask_has(mask, SigAtom::LegacyMbr)
+            || mask_has(mask, SigAtom::ProtectiveMbr)
+            || mask_has(mask, SigAtom::Lvm2)
+            || mask_has(mask, SigAtom::Ext4)
+            || (lbs == 512 && mask_has(mask, SigAtom::GptPrimarySig))
+    }
+
+    /// True when every atom in `mask` has a non-destructive on-disk placement at
+    /// sector size `lbs` so `probe_foreign_signatures` detects every atom.
+    fn is_physically_composable(mask: u32, lbs: u64) -> bool {
+        debug_assert!(mask.count_ones() <= 3);
+        if (mask_has(mask, SigAtom::LegacyMbr) && mask_has(mask, SigAtom::ProtectiveMbr))
+            || (mask_has(mask, SigAtom::Xfs) && mask_has(mask, SigAtom::Luks))
+            || (mask_has(mask, SigAtom::FerraidDirectConfig)
+                && mask_has(mask, SigAtom::FerraidDirectIntent))
+        {
+            return false;
+        }
+        let has_gpt = mask_has_valid_gpt(mask);
+        if has_gpt
+            && (mask_has(mask, SigAtom::GptPrimarySig) || mask_has(mask, SigAtom::GptBackupSig))
+        {
+            return false;
+        }
+        let has_direct = mask_has_direct_ferraid(mask);
+        // On 4Kn, raw primary GPT sig uses Slot B (4096); any Slot A atom leaves no
+        // intact A/B page for direct Ferraid headers.
+        !(!has_gpt
+            && lbs == 4096
+            && has_direct
+            && mask_has(mask, SigAtom::GptPrimarySig)
+            && mask_has_slot_a_atom(mask, lbs))
+    }
+
+    /// Disjoint GPT partition layouts for the 6 valid-GPT `SigAtom`s inside a 4 MiB image.
+    struct GptPartSpec {
+        atom: SigAtom,
+        part_num: u32,
+        type_guid: [u8; 16],
+        uuid_byte: u8,
+        start: u64,
+        len: u64,
+        name: &'static str,
+    }
+
+    const GPT_PART_SPECS: [GptPartSpec; 6] = [
+        GptPartSpec {
+            atom: SigAtom::GptClean,
+            part_num: 1,
+            type_guid: crate::disk::gpt::LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+            uuid_byte: 0xA1,
+            start: 1 << 20,
+            len: 1 << 20,
+            name: "data-p1",
+        },
+        GptPartSpec {
+            atom: SigAtom::FerraidGptMetaConfig,
+            part_num: 2,
+            type_guid: FERRAID_META_TYPE_GUID_BYTES,
+            uuid_byte: 0xA2,
+            start: 2 << 20,
+            len: 64 << 10,
+            name: "meta-cfg",
+        },
+        GptPartSpec {
+            atom: SigAtom::FerraidGptIntentValid,
+            part_num: 3,
+            type_guid: FERRAID_INTENT_TYPE_GUID_BYTES,
+            uuid_byte: 0xA3,
+            start: (2 << 20) + (128 << 10),
+            len: 64 << 10,
+            name: "intent-hdr",
+        },
+        GptPartSpec {
+            atom: SigAtom::FerraidGptParity,
+            part_num: 4,
+            type_guid: FERRAID_PARITY_TYPE_GUID_BYTES,
+            uuid_byte: 0xA4,
+            start: (2 << 20) + (512 << 10),
+            len: 512 << 10,
+            name: "parity-p4",
+        },
+        GptPartSpec {
+            atom: SigAtom::FerraidGptMetaEmpty,
+            part_num: 5,
+            type_guid: FERRAID_META_TYPE_GUID_BYTES,
+            uuid_byte: 0xA5,
+            start: 3 << 20,
+            len: 64 << 10,
+            name: "meta-empty",
+        },
+        GptPartSpec {
+            atom: SigAtom::FerraidGptIntentEmpty,
+            part_num: 6,
+            type_guid: FERRAID_INTENT_TYPE_GUID_BYTES,
+            uuid_byte: 0xA6,
+            start: (3 << 20) + (128 << 10),
+            len: 64 << 10,
+            name: "intent-empty",
+        },
+    ];
+
+    /// Materialize `mask` as real bytes on `file` (`dev_len`, sector size `lbs`).
+    /// Returns the written mdadm offset when `SigAtom::Mdadm` is set.
+    fn write_mask_to_disk(
+        file: &File,
+        dev_len: u64,
+        lbs: u64,
+        mask: u32,
+        tpl: &SweepTemplates,
+    ) -> Option<u64> {
+        file.set_len(0).unwrap();
+        file.set_len(dev_len).unwrap();
+
+        let has_gpt = mask_has_valid_gpt(mask);
+        let direct_buf = if mask_has(mask, SigAtom::FerraidDirectConfig) {
+            Some(&tpl.config_ab)
+        } else if mask_has(mask, SigAtom::FerraidDirectIntent) {
+            Some(&tpl.intent_ab)
+        } else {
+            None
+        };
+
+        if has_gpt {
+            let parts: Vec<crate::disk::gpt::GptPartition> = GPT_PART_SPECS
+                .iter()
+                .filter(|s| mask_has(mask, s.atom))
+                .map(|s| crate::disk::gpt::GptPartition {
+                    part_num: s.part_num,
+                    type_guid: s.type_guid,
+                    part_uuid: [s.uuid_byte; 16],
+                    first_lba: s.start / lbs,
+                    last_lba: (s.start + s.len) / lbs - 1,
+                    attributes: 0,
+                    name: s.name.to_string(),
+                })
+                .collect();
+            write_gpt_layout(file, dev_len, lbs, tpl.disk_guid, &parts).unwrap();
+
+            if mask_has(mask, SigAtom::FerraidGptMetaConfig) {
+                file.write_all_at(&tpl.config_ab, 2 << 20).unwrap();
+            }
+            if mask_has(mask, SigAtom::FerraidGptIntentValid) {
+                file.write_all_at(&tpl.intent_ab, (2 << 20) + (128 << 10))
+                    .unwrap();
+            }
+
+            if let Some(buf) = direct_buf {
+                // Choose Slot A (0..4096) vs Slot B (4096..8192) to keep either Primary
+                // or Backup GPT and every co-located atom intact.
+                let use_slot_a = (lbs == 512 && mask_has(mask, SigAtom::Mdadm))
+                    || (lbs == 4096 && !mask_has_slot_a_atom(mask, lbs));
+                if use_slot_a {
+                    file.write_all_at(&buf[..4096], 0).unwrap();
+                } else {
+                    file.write_all_at(&buf[4096..], 4096).unwrap();
+                }
+            }
+        } else {
+            if let Some(buf) = direct_buf {
+                file.write_all_at(buf, 0).unwrap();
+            }
+            if mask_has(mask, SigAtom::GptPrimarySig) {
+                file.write_all_at(b"EFI PART", lbs).unwrap();
+            }
+            if mask_has(mask, SigAtom::GptBackupSig) {
+                file.write_all_at(b"EFI PART", dev_len - lbs).unwrap();
+            }
+        }
+
+        if mask_has(mask, SigAtom::LegacyMbr) {
+            file.write_all_at(&[0u8; 64], 446).unwrap();
+            file.write_all_at(&[0x83], 450).unwrap();
+            file.write_all_at(&[0x55, 0xAA], 510).unwrap();
+        } else if mask_has(mask, SigAtom::ProtectiveMbr) && !has_gpt {
+            file.write_all_at(&[0u8; 64], 446).unwrap();
+            file.write_all_at(&[0xEE], 450).unwrap();
+            file.write_all_at(&[0x55, 0xAA], 510).unwrap();
+        }
+
+        if mask_has(mask, SigAtom::Lvm2) {
+            if lbs == 512 && (has_gpt || mask_has(mask, SigAtom::GptPrimarySig)) {
+                file.write_all_at(b"LABELONE", 1536).unwrap();
+                file.write_all_at(b"LVM2 001", 1536 + 24).unwrap();
+            } else {
+                file.write_all_at(b"LABELONE", 512).unwrap();
+            }
+        }
+
+        let md_off = if mask_has(mask, SigAtom::Mdadm) {
+            let use_v10_tail = (lbs == 4096 && (has_gpt || mask_has(mask, SigAtom::GptPrimarySig)))
+                || (!has_gpt && direct_buf.is_some() && mask_has_slot_a_atom(mask, lbs));
+            let off = if use_v10_tail { dev_len - 8192 } else { 4096 };
+            file.write_all_at(&0xA92B_4EFCu32.to_le_bytes(), off)
+                .unwrap();
+            file.write_all_at(&1u32.to_le_bytes(), off + 4).unwrap();
+            Some(off)
+        } else {
+            None
+        };
+
+        if mask_has(mask, SigAtom::Xfs) {
+            file.write_all_at(b"XFSB", 0).unwrap();
+            file.write_all_at(&[0x51; 16], 32).unwrap();
+        }
+        if mask_has(mask, SigAtom::Luks) {
+            file.write_all_at(b"LUKS\xba\xbe", 0).unwrap();
+            file.write_all_at(b"11223344-5566-7788-99AA-BBCCDDEEFF00\0", 168)
+                .unwrap();
+        }
+        if mask_has(mask, SigAtom::Ext4) {
+            file.write_all_at(&0xEF53u16.to_le_bytes(), 1080).unwrap();
+            file.write_all_at(&[0x52; 16], 1128).unwrap();
+        }
+        if mask_has(mask, SigAtom::Btrfs) {
+            file.write_all_at(&[0x53; 16], 65568).unwrap();
+            file.write_all_at(b"_BHRfS_M", 65600).unwrap();
+        }
+        if mask_has(mask, SigAtom::Zfs) {
+            let base = 128 << 10;
+            file.write_all_at(&0x00BA_B10Cu64.to_le_bytes(), base)
+                .unwrap();
+            file.write_all_at(&42u64.to_le_bytes(), base + 16).unwrap();
+            file.write_all_at(&0xCAFE_BABE_1234_5678u64.to_le_bytes(), base + 24)
+                .unwrap();
+        }
+
+        md_off
+    }
+
+    fn assert_probed_contains_all_atoms(
+        sigs: &[ForeignSignature],
+        mask: u32,
+        md_off: Option<u64>,
+        tpl: &SweepTemplates,
+        ctx: &str,
+    ) {
+        if mask == 0 {
+            assert!(sigs.is_empty(), "{ctx}: expected blank, got {sigs:?}");
+            return;
+        }
+        for atom in SigAtom::ALL {
+            if !mask_has(mask, atom) {
+                continue;
+            }
+            let found = match atom {
+                SigAtom::GptClean => sigs.iter().any(|s| {
+                    matches!(
+                        s,
+                        ForeignSignature::Gpt {
+                            disk_guid: Some(g),
+                            ..
+                        } if g == &tpl.disk_guid_str
+                    )
+                }),
+                SigAtom::GptPrimarySig => sigs.iter().any(|s| {
+                    matches!(
+                        s,
+                        ForeignSignature::Gpt {
+                            primary: true,
+                            disk_guid: None,
+                            ..
+                        }
+                    )
+                }),
+                SigAtom::GptBackupSig => sigs.iter().any(|s| {
+                    matches!(
+                        s,
+                        ForeignSignature::Gpt {
+                            backup: true,
+                            disk_guid: None,
+                            ..
+                        }
+                    )
+                }),
+                _ => sigs.contains(&tpl.expected_sig(atom, md_off.unwrap_or(4096))),
+            };
+            assert!(
+                found,
+                "{ctx}: atom {atom:?} missing from probed signatures: {sigs:?}"
+            );
+        }
+        if !mask_has_valid_gpt(mask) {
+            let expected_len = mask.count_ones() as usize
+                - usize::from(
+                    mask_has(mask, SigAtom::GptPrimarySig) && mask_has(mask, SigAtom::GptBackupSig),
+                );
+            assert_eq!(
+                sigs.len(),
+                expected_len,
+                "{ctx}: unexpected extra/missing signatures (sigs={sigs:?})"
+            );
+        }
+        assert_eq!(
+            DiskClass::from_sigs(sigs),
+            DiskClass::from_mask(mask),
+            "{ctx}: probed disk class diverged from atom mask class (sigs={sigs:?})"
+        );
+    }
+
+    fn sample_seeded_triples<F: Fn(u32) -> bool>(
+        rng: &mut rand_chacha::ChaCha8Rng,
+        count: usize,
+        filter: F,
+    ) -> Vec<u32> {
+        use rand::Rng;
+
+        let n = SigAtom::ALL.len();
+        let mut triples = Vec::new();
+        for i in 0..n {
+            for j in (i + 1)..n {
+                for k in (j + 1)..n {
+                    let mask =
+                        SigAtom::ALL[i].bit() | SigAtom::ALL[j].bit() | SigAtom::ALL[k].bit();
+                    if filter(mask) {
+                        triples.push(mask);
+                    }
+                }
+            }
+        }
+        let take = count.min(triples.len());
+        for i in 0..take {
+            let j = rng.random_range(i..triples.len());
+            triples.swap(i, j);
+        }
+        triples.truncate(take);
+        triples
+    }
+
+    fn expected_first_fs(sigs: &[ForeignSignature]) -> Option<FsSignature> {
+        sigs.iter().find_map(|s| match s {
+            ForeignSignature::Filesystem(fs) => Some(fs.clone()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn preflight_signature_cartesian_sweep() {
+        use crate::disk::device::ReadOnly;
+        use rand_chacha::ChaCha8Rng;
+        use rand_chacha::rand_core::SeedableRng;
+
+        const DEV_LEN: u64 = 4 << 20;
+        const SEEDED_TRIPLES: usize = 64;
+        const ROLES: [TargetRole; 3] = [
+            TargetRole::DataAdd,
+            TargetRole::Parity,
+            TargetRole::DataReplace,
+        ];
+        const OPTS_GRID: [PreflightOpts; 4] = [
+            PreflightOpts {
+                adopt: false,
+                force: false,
+            },
+            PreflightOpts {
+                adopt: true,
+                force: false,
+            },
+            PreflightOpts {
+                adopt: false,
+                force: true,
+            },
+            PreflightOpts {
+                adopt: true,
+                force: true,
+            },
+        ];
+
+        let seed = sweep_seed();
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let tpl = SweepTemplates::build();
+        let disk = temp_disk(DEV_LEN);
+
+        // Exhaustive 0-, 1-, and 2-signature bitmasks across all 19 SigAtoms (1 + 19 + 171 = 191).
+        let mut base_masks = Vec::with_capacity(191);
+        base_masks.push(0u32);
+        for a in SigAtom::ALL {
+            base_masks.push(a.bit());
+        }
+        for i in 0..SigAtom::ALL.len() {
+            for j in (i + 1)..SigAtom::ALL.len() {
+                base_masks.push(SigAtom::ALL[i].bit() | SigAtom::ALL[j].bit());
+            }
+        }
+        assert_eq!(base_masks.len(), 191);
+
+        let mut on_disk_cells = 0usize;
+        let mut locked_cells = 0usize;
+        let mut synthetic_cells = 0usize;
+
+        // ---- Part A: Real on-disk probe + policy sweep (512 B & 4Kn) ----
+        struct ExtraProbeCase {
+            name: &'static str,
+            class: DiskClass,
+            expected_sig: Option<ForeignSignature>,
+            write: fn(&File, u64),
+        }
+        let extra_cases: [ExtraProbeCase; 10] = [
+            ExtraProbeCase {
+                name: "legacy-mbr-zero-ptable",
+                class: DiskClass::ForeignBlocker,
+                expected_sig: Some(ForeignSignature::Mbr { protective: false }),
+                write: |f, _| {
+                    f.write_all_at(&[0x55, 0xAA], 510).unwrap();
+                },
+            },
+            ExtraProbeCase {
+                name: "lvm2-sec0",
+                class: DiskClass::ForeignBlocker,
+                expected_sig: Some(ForeignSignature::Lvm2Pv),
+                write: |f, _| {
+                    f.write_all_at(b"LABELONE", 0).unwrap();
+                    f.write_all_at(b"LVM2 001", 24).unwrap();
+                },
+            },
+            ExtraProbeCase {
+                name: "lvm2-sec2",
+                class: DiskClass::ForeignBlocker,
+                expected_sig: Some(ForeignSignature::Lvm2Pv),
+                write: |f, _| {
+                    f.write_all_at(b"LABELONE", 1024).unwrap();
+                    f.write_all_at(b"LVM2 001", 1024 + 24).unwrap();
+                },
+            },
+            ExtraProbeCase {
+                name: "lvm2-sec3-no-type-guard",
+                class: DiskClass::Blank,
+                expected_sig: None,
+                write: |f, _| {
+                    f.write_all_at(b"LABELONE", 1536).unwrap();
+                },
+            },
+            ExtraProbeCase {
+                name: "mdadm-v11-off0",
+                class: DiskClass::ForeignBlocker,
+                expected_sig: Some(ForeignSignature::Mdadm { offset: 0 }),
+                write: |f, _| {
+                    f.write_all_at(&0xA92B_4EFCu32.to_le_bytes(), 0).unwrap();
+                    f.write_all_at(&1u32.to_le_bytes(), 4).unwrap();
+                },
+            },
+            ExtraProbeCase {
+                name: "mdadm-v11-bad-major-guard",
+                class: DiskClass::Blank,
+                expected_sig: None,
+                write: |f, _| {
+                    f.write_all_at(&0xA92B_4EFCu32.to_le_bytes(), 0).unwrap();
+                    f.write_all_at(&0u32.to_le_bytes(), 4).unwrap();
+                },
+            },
+            ExtraProbeCase {
+                name: "mdadm-v10-tail",
+                class: DiskClass::ForeignBlocker,
+                expected_sig: Some(ForeignSignature::Mdadm {
+                    offset: DEV_LEN - 8192,
+                }),
+                write: |f, _| {
+                    let tail = DEV_LEN - 8192;
+                    f.write_all_at(&0xA92B_4EFCu32.to_le_bytes(), tail).unwrap();
+                    f.write_all_at(&1u32.to_le_bytes(), tail + 4).unwrap();
+                },
+            },
+            ExtraProbeCase {
+                name: "mdadm-v10-bad-major-guard",
+                class: DiskClass::Blank,
+                expected_sig: None,
+                write: |f, _| {
+                    let tail = DEV_LEN - 8192;
+                    f.write_all_at(&0xA92B_4EFCu32.to_le_bytes(), tail).unwrap();
+                    f.write_all_at(&2u32.to_le_bytes(), tail + 4).unwrap();
+                },
+            },
+            ExtraProbeCase {
+                name: "zfs-be-multi-txg",
+                class: DiskClass::Adoptable,
+                expected_sig: Some(ForeignSignature::Filesystem(FsSignature {
+                    kind: FsKind::Zfs,
+                    uuid: "9999aaaabbbbcccc".into(),
+                })),
+                write: |f, _| {
+                    let base = 128 << 10;
+                    f.write_all_at(&0x00BA_B10Cu64.to_le_bytes(), base).unwrap();
+                    f.write_all_at(&10u64.to_le_bytes(), base + 16).unwrap();
+                    f.write_all_at(&0x1111u64.to_le_bytes(), base + 24).unwrap();
+                    let slot5 = base + 5 * 1024;
+                    f.write_all_at(&0x00BA_B10Cu64.to_be_bytes(), slot5)
+                        .unwrap();
+                    f.write_all_at(&99u64.to_be_bytes(), slot5 + 16).unwrap();
+                    f.write_all_at(&0x9999_AAAA_BBBB_CCCCu64.to_be_bytes(), slot5 + 24)
+                        .unwrap();
+                },
+            },
+            ExtraProbeCase {
+                name: "gpt-wrong-lbs-boundary",
+                class: DiskClass::Blank,
+                expected_sig: None,
+                write: |f, lbs| {
+                    let other_lbs = if lbs == 512 { 4096 } else { 512 };
+                    f.write_all_at(b"EFI PART", other_lbs).unwrap();
+                },
+            },
+        ];
+
+        for lbs in [512u64, 4096u64] {
+            let triples = sample_seeded_triples(&mut rng, SEEDED_TRIPLES, |m| {
+                is_physically_composable(m, lbs)
+            });
+            assert_eq!(triples.len(), SEEDED_TRIPLES);
+
+            let composable_base: Vec<u32> = base_masks
+                .iter()
+                .copied()
+                .filter(|&m| is_physically_composable(m, lbs))
+                .collect();
+            assert_eq!(composable_base.len(), 176);
+
+            for mask in composable_base.into_iter().chain(triples) {
+                let md_off = write_mask_to_disk(disk.as_file(), DEV_LEN, lbs, mask, &tpl);
+                let sigs =
+                    probe_foreign_signatures(disk.as_file(), DEV_LEN, lbs).unwrap_or_else(|e| {
+                        panic!("probe failed (seed={seed:#x} lbs={lbs} mask={mask:#x}): {e:#}")
+                    });
+                let base_ctx = format!("on-disk(seed={seed:#x} lbs={lbs} mask={mask:#x})");
+                assert_probed_contains_all_atoms(&sigs, mask, md_off, &tpl, &base_ctx);
+
+                let summary = classify_signatures(&sigs);
+                let class = DiskClass::from_mask(mask);
+                let want_fs = expected_first_fs(&sigs);
+                assert_eq!(summary.fs_sig, want_fs, "{base_ctx}: fs_sig mismatch");
+
+                let bits = mask.count_ones();
+                for role in ROLES {
+                    for opts in OPTS_GRID {
+                        let expected = expected_policy(class, role, opts);
+                        let cell_ctx = format!("{base_ctx} role={role:?} opts={opts:?}");
+                        let res = evaluate_policy(disk.path(), role, opts, &sigs, &summary);
+                        assert_policy_result(res, expected, disk.path(), role, &cell_ctx);
+                        on_disk_cells += 1;
+
+                        // Exercise full locked pipeline on blank + all 1-sig cells (512 B & 4Kn)
+                        // and on every 512 B 2-sig DataAdd adopt/force cell.
+                        let run_locked = bits <= 1
+                            || (lbs == 512
+                                && bits == 2
+                                && role == TargetRole::DataAdd
+                                && (opts.adopt ^ opts.force));
+                        if run_locked {
+                            let locked_res = if lbs == 512 {
+                                preflight_and_lock::<ReadOnly>(disk.path(), role, opts)
+                            } else {
+                                let backing =
+                                    open_exclusive_backing::<ReadOnly>(disk.path()).unwrap();
+                                preflight_locked_with_signatures(
+                                    disk.path(),
+                                    backing,
+                                    sigs.clone(),
+                                    role,
+                                    opts,
+                                )
+                            };
+                            let action_res = locked_res.map(|verified| {
+                                let rep = verified.report();
+                                assert_eq!(rep.signatures, sigs, "{cell_ctx}: report sigs");
+                                assert_eq!(rep.fs_sig, want_fs, "{cell_ctx}: report fs_sig");
+                                rep.action
+                            });
+                            assert_policy_result(
+                                action_res,
+                                expected,
+                                disk.path(),
+                                role,
+                                &format!("locked-{cell_ctx}"),
+                            );
+                            locked_cells += 1;
+                        }
+                    }
+                }
+            }
+
+            for case in &extra_cases {
+                disk.as_file().set_len(0).unwrap();
+                disk.as_file().set_len(DEV_LEN).unwrap();
+                (case.write)(disk.as_file(), lbs);
+                let sigs = probe_foreign_signatures(disk.as_file(), DEV_LEN, lbs).unwrap();
+                let ctx = format!("extra(seed={seed:#x} lbs={lbs} case={})", case.name);
+                let expected_sigs: Vec<ForeignSignature> =
+                    case.expected_sig.iter().cloned().collect();
+                assert_eq!(
+                    sigs, expected_sigs,
+                    "{ctx}: exact probed signatures mismatch"
+                );
+                assert_eq!(
+                    DiskClass::from_sigs(&sigs),
+                    case.class,
+                    "{ctx}: unexpected DiskClass for sigs={sigs:?}"
+                );
+                let summary = classify_signatures(&sigs);
+                for role in ROLES {
+                    for opts in OPTS_GRID {
+                        let expected = expected_policy(case.class, role, opts);
+                        let res = evaluate_policy(disk.path(), role, opts, &sigs, &summary);
+                        assert_policy_result(
+                            res,
+                            expected,
+                            disk.path(),
+                            role,
+                            &format!("{ctx} role={role:?} opts={opts:?}"),
+                        );
+                        on_disk_cells += 1;
+                    }
+                }
+            }
+        }
+
+        // ---- Part B: Zero-exclusion synthetic signature-vector sweep ----
+        // Covers all 191 0-/1-/2-sig combinations (including physically overlapping
+        // pairs like Xfs+Luks, LegacyMbr+ProtectiveMbr, DirectConfig+DirectIntent)
+        // plus seeded 3-sig subsets.
+        let synth_triples = sample_seeded_triples(&mut rng, SEEDED_TRIPLES, |_| true);
+        assert_eq!(synth_triples.len(), SEEDED_TRIPLES);
+
+        for mask in base_masks.into_iter().chain(synth_triples) {
+            let sigs: Vec<ForeignSignature> = SigAtom::ALL
+                .into_iter()
+                .filter(|&a| mask_has(mask, a))
+                .map(|a| tpl.expected_sig(a, DEV_LEN - 8192))
+                .collect();
+            let class = DiskClass::from_mask(mask);
+            assert_eq!(DiskClass::from_sigs(&sigs), class);
+            let summary = classify_signatures(&sigs);
+            assert_eq!(summary.fs_sig, expected_first_fs(&sigs));
+
+            for role in ROLES {
+                for opts in OPTS_GRID {
+                    let expected = expected_policy(class, role, opts);
+                    let res = evaluate_policy(disk.path(), role, opts, &sigs, &summary);
+                    assert_policy_result(
+                        res,
+                        expected,
+                        disk.path(),
+                        role,
+                        &format!(
+                            "synth(seed={seed:#x} mask={mask:#x} role={role:?} opts={opts:?})"
+                        ),
+                    );
+                    synthetic_cells += 1;
+                }
+            }
+        }
+
+        // Exact cell-count guardrails:
+        // Part A: 2 sector sizes * (176 base + 64 triples + 10 extra) * 12 = 6,000 on-disk cells
+        // Locked: 2 * (20 * 12) + 156 * 2 = 792 full locked-pipeline cells
+        // Part B: (191 base + 64 triples) * 12 = 3,060 zero-exclusion synthetic cells
+        assert_eq!(on_disk_cells, 6_000);
+        assert_eq!(locked_cells, 792);
+        assert_eq!(synthetic_cells, 3_060);
+    }
 }
