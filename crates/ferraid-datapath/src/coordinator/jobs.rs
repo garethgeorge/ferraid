@@ -111,6 +111,7 @@ impl BackgroundJob {
                 },
                 granules_rewritten: 0,
                 unrecoverable_granules: 0,
+                total_granules: 0,
                 was_clean: false,
             }),
             region_size,
@@ -574,6 +575,7 @@ impl CoordState {
                 },
                 granules_rewritten: 0,
                 unrecoverable_granules: 0,
+                total_granules: 0,
                 was_clean: read_only_was_clean,
             };
             self.jobs.finish_job(

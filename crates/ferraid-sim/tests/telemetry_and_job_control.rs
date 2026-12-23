@@ -50,9 +50,9 @@ const GRANULE: u64 = 4096;
 const REGION: u64 = 16 * 1024;
 const UUID: [u8; 16] = [0xD2; 16];
 
-fn assert_stats_sum_matches_disks<D: BlockDev>(core: &ArrayCore<D>) {
+fn assert_stats_sum_with_retired<D: BlockDev>(core: &ArrayCore<D>, retired: ArrayStats) {
     let stats = core.stats();
-    let mut expected = ArrayStats::default();
+    let mut expected = retired;
     for (_, m) in core.disk_metrics() {
         expected.guest_reads += m.guest_reads;
         expected.guest_writes += m.guest_writes;
@@ -68,6 +68,8 @@ fn assert_stats_sum_matches_disks<D: BlockDev>(core: &ArrayCore<D>) {
         expected.intent_reads += m.intent_reads;
         expected.intent_writes += m.intent_writes;
         expected.intent_bytes += m.intent_bytes;
+        expected.intent_read_bytes += m.intent_read_bytes;
+        expected.intent_write_bytes += m.intent_write_bytes;
         expected.intent_flushes += m.intent_flushes;
         expected.inflight = expected.inflight.saturating_add(m.inflight);
         expected.disks_failed += m.failed;
@@ -76,7 +78,19 @@ fn assert_stats_sum_matches_disks<D: BlockDev>(core: &ArrayCore<D>) {
         expected.transient_errors += m.transient_errors;
         expected.intent_errors += m.intent_errors;
     }
-    assert_eq!(stats, expected, "ArrayStats must equal sum of DiskMetrics");
+    assert_eq!(
+        stats, expected,
+        "ArrayStats must equal retired_stats + sum of active DiskMetrics"
+    );
+    assert_eq!(
+        stats.intent_bytes,
+        stats.intent_read_bytes + stats.intent_write_bytes,
+        "intent_bytes must equal intent_read_bytes + intent_write_bytes"
+    );
+}
+
+fn assert_stats_sum_matches_disks<D: BlockDev>(core: &ArrayCore<D>) {
+    assert_stats_sum_with_retired(core, ArrayStats::default());
 }
 
 // ============================================================================
@@ -144,6 +158,8 @@ fn exact_counters_and_write_amp_rmw_degraded_rebuild_scrub_verify() {
             assert_eq!(pm.dev_write_bytes, wlen);
             assert_eq!(pm.intent_writes, 2);
             assert_eq!(pm.intent_bytes, 2 * PAGE_SIZE as u64);
+            assert_eq!(pm.intent_read_bytes, 0);
+            assert_eq!(pm.intent_write_bytes, 2 * PAGE_SIZE as u64);
             assert_eq!(pm.intent_flushes, 1);
             assert_eq!(pm.intent_errors, 0);
             assert_eq!(pm.inflight, 0);
@@ -240,6 +256,29 @@ fn exact_counters_and_write_amp_rmw_degraded_rebuild_scrub_verify() {
         );
 
         // --- F. Rebuild Data(0) ---
+        // Capture evicted physical counters of Data(0) right before replace:
+        // replacement archives physical counters into `retired_stats` and resets
+        // them on the fresh spare while preserving vdev-scoped `guest_*`.
+        let d0_evicted = metrics_for(&rig.core, DiskRef::Data(0));
+        let retired_d0 = ArrayStats {
+            dev_reads: d0_evicted.dev_reads,
+            dev_writes: d0_evicted.dev_writes,
+            dev_read_bytes: d0_evicted.dev_read_bytes,
+            dev_write_bytes: d0_evicted.dev_write_bytes,
+            dev_flushes: d0_evicted.dev_flushes,
+            intent_reads: d0_evicted.intent_reads,
+            intent_writes: d0_evicted.intent_writes,
+            intent_bytes: d0_evicted.intent_bytes,
+            intent_read_bytes: d0_evicted.intent_read_bytes,
+            intent_write_bytes: d0_evicted.intent_write_bytes,
+            intent_flushes: d0_evicted.intent_flushes,
+            disks_failed: d0_evicted.failed,
+            read_errors: d0_evicted.read_errors,
+            write_errors: d0_evicted.write_errors,
+            transient_errors: d0_evicted.transient_errors,
+            intent_errors: d0_evicted.intent_errors,
+            ..ArrayStats::default()
+        };
         let total_granules = data_lens[0] / GRANULE;
         let spare = SimDev::new(data_lens[0], substream(seed, "spare-d0"));
         rig.core
@@ -248,7 +287,29 @@ fn exact_counters_and_write_amp_rmw_degraded_rebuild_scrub_verify() {
         rig.data[0] = spare;
 
         let d0_pre_rb = metrics_for(&rig.core, DiskRef::Data(0));
+        // Fresh spare starts with zero physical counters, while vdev-scoped guest
+        // counters survive and array-wide `stats()` stays strictly monotonic!
+        assert_eq!(d0_pre_rb.dev_reads, 0);
+        assert_eq!(d0_pre_rb.dev_writes, 0);
+        assert_eq!(d0_pre_rb.dev_read_bytes, 0);
+        assert_eq!(d0_pre_rb.dev_write_bytes, 0);
+        assert_eq!(d0_pre_rb.dev_flushes, 0);
+        assert_eq!(d0_pre_rb.failed, 0);
+        assert_eq!(d0_pre_rb.last_error, None);
+        assert_eq!(d0_pre_rb.guest_reads, d0_evicted.guest_reads);
+        assert_eq!(d0_pre_rb.guest_writes, d0_evicted.guest_writes);
+        assert_eq!(d0_pre_rb.guest_read_bytes, d0_evicted.guest_read_bytes);
+        assert_eq!(d0_pre_rb.guest_write_bytes, d0_evicted.guest_write_bytes);
+        assert_eq!(d0_pre_rb.degraded_reads, d0_evicted.degraded_reads);
+        assert_eq!(
+            d0_pre_rb.reconstructed_granules,
+            d0_evicted.reconstructed_granules
+        );
         let s_pre_rb = rig.core.stats();
+        assert_eq!(
+            s_pre_rb, s5,
+            "ArrayCore::stats() must be monotonic across replace"
+        );
         {
             let c = rig.core.clone();
             let rep = drive(&mut ex, async move { c.rebuild_step(100).await }).unwrap();
@@ -335,7 +396,7 @@ fn exact_counters_and_write_amp_rmw_degraded_rebuild_scrub_verify() {
             2 * p * GRANULE
         );
         assert_eq!(s_post_scrub.dev_flushes - s_pre_scrub.dev_flushes, p);
-        assert_stats_sum_matches_disks(&rig.core);
+        assert_stats_sum_with_retired(&rig.core, retired_d0);
     }
 }
 
@@ -468,6 +529,8 @@ fn inflight_guard_never_leaks_on_cancellation_and_errors_record_exact_metadata()
         let snap1 = m_shared.get();
         assert_eq!(snap1.intent_reads, 1);
         assert_eq!(snap1.intent_bytes, 4096 + 4096); // prior cancelled write + this read
+        assert_eq!(snap1.intent_read_bytes, 4096);
+        assert_eq!(snap1.intent_write_bytes, 4096);
         assert_eq!(snap1.intent_errors, 1);
         assert_eq!(snap1.transient_errors, 1);
         let e1 = snap1.last_error.unwrap();

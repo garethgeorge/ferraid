@@ -340,6 +340,7 @@ mod tests {
             dev_write_bytes: 81_920,
             intent_writes: 5,
             intent_bytes: 20_480,
+            intent_write_bytes: 20_480,
             ..Default::default()
         };
         s0.status.members[0].metrics = DiskMetrics {
@@ -360,6 +361,7 @@ mod tests {
             dev_write_bytes: 40_960,
             intent_writes: 5,
             intent_bytes: 20_480,
+            intent_write_bytes: 20_480,
             ..Default::default()
         };
         // Seed old low-latency baseline samples (50 us) so we verify delta isolation.
@@ -402,6 +404,7 @@ mod tests {
         s1.status.stats.dev_write_bytes += 200 * 1024;
         s1.status.stats.intent_writes += 4;
         s1.status.stats.intent_bytes += 16 * 1024;
+        s1.status.stats.intent_write_bytes += 16 * 1024;
 
         s1.status.members[0].metrics.guest_reads += 50;
         s1.status.members[0].metrics.guest_writes += 25;
@@ -418,6 +421,7 @@ mod tests {
         s1.status.members[1].metrics.dev_write_bytes += 100 * 1024;
         s1.status.members[1].metrics.intent_writes += 4;
         s1.status.members[1].metrics.intent_bytes += 16 * 1024;
+        s1.status.members[1].metrics.intent_write_bytes += 16 * 1024;
 
         // Add delta latency samples in distinct buckets (e.g. 1_500 us for dev, 4_000 us for guest).
         for _ in 0..5 {
@@ -504,6 +508,7 @@ mod tests {
                 },
                 granules_rewritten: 0,
                 unrecoverable_granules: 0,
+                total_granules: 0,
                 was_clean: false,
             }),
             elapsed_ms: 1_000,
@@ -527,6 +532,7 @@ mod tests {
                 },
                 granules_rewritten: 4,
                 unrecoverable_granules: 0,
+                total_granules: 0,
                 was_clean: false,
             }),
             elapsed_ms: 2_000,

@@ -442,7 +442,7 @@ pub fn format_status_styled(
     let amp_x100 = write_amp_x100(
         st.stats.guest_write_bytes,
         st.stats.dev_write_bytes,
-        st.stats.intent_bytes,
+        st.stats.intent_write_bytes,
     );
     let amp_str = match amp_x100 {
         Some(x100) => format!("   amp: {}", format_write_amp(x100)),

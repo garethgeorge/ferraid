@@ -333,13 +333,14 @@ pub fn fuzz_sync_reentrant_bytes(data: &[u8]) {
     ex.set_reentrant(reentrant);
 
     for _ in 0..n_tasks {
-        let mode = u.int_in_range(0..=3u8).unwrap_or(0);
+        let mode = u.int_in_range(0..=4u8).unwrap_or(0);
         let start = u.int_in_range(0..=(max_granule - 1)).unwrap_or(0);
         let len = u
             .int_in_range(1..=(max_granule - start).min(4))
             .unwrap_or(1);
         let end = start + len;
         let hold_yields = u.int_in_range(0..=3usize).unwrap_or(1);
+        let cancel_yields = u.int_in_range(0..=3usize).unwrap_or(1);
         let drop_early = u.arbitrary().unwrap_or(false);
 
         let table = table.clone();
@@ -352,9 +353,20 @@ pub fn fuzz_sync_reentrant_bytes(data: &[u8]) {
             match mode {
                 0..=1 => {
                     if drop_early {
-                        // Poll once (registering a waiter if contended) then drop to test cancel-safety.
-                        let mut cx = Context::from_waker(Waker::noop());
-                        let _ = pin!(table.lock(start..end)).as_mut().poll(&mut cx);
+                        // Poll once (registering a waiter if contended), optionally yield so
+                        // later tasks queue behind us or wake us, then drop to test mid-queue
+                        // and post-wake cancel-safety.
+                        {
+                            let mut fut = pin!(table.lock(start..end));
+                            let mut cx = Context::from_waker(Waker::noop());
+                            let maybe_guard = fut.as_mut().poll(&mut cx);
+                            if maybe_guard.is_pending() {
+                                for _ in 0..cancel_yields {
+                                    yield_now().await;
+                                }
+                            }
+                            drop(maybe_guard);
+                        }
                     }
                     let _guard = table.lock(start..end).await;
                     {
@@ -393,6 +405,21 @@ pub fn fuzz_sync_reentrant_bytes(data: &[u8]) {
                         yield_now().await;
                     }
                     *mutex_held.borrow_mut() = false;
+                }
+                3 => {
+                    // Dedicated mid-queue / post-wake waiter cancellation task:
+                    // parks a wide or arbitrary range, yields while other tasks
+                    // queue behind it (or release ahead of it), then cancels
+                    // without acquiring so `LockFuture::drop` must hand off wakeups.
+                    {
+                        let mut fut = pin!(table.lock(start..end));
+                        let mut cx = Context::from_waker(Waker::noop());
+                        let maybe_guard = fut.as_mut().poll(&mut cx);
+                        for _ in 0..cancel_yields {
+                            yield_now().await;
+                        }
+                        drop(maybe_guard);
+                    }
                 }
                 _ => {
                     // Acquire RangeLock then AsyncMutex in consistent order.

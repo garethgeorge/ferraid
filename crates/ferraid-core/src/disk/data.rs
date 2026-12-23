@@ -441,9 +441,11 @@ impl<D: BlockDev> DataDiskManager<D> {
 
     /// Atomically install a replacement spare device and enter
     /// [`DataSlotState::Rebuilding`]. Increments `install_gen`, keeps this
-    /// data member's fixed logical vdev length, updates `io_align`, and resets
-    /// `write_epoch`/`flushed_epoch`.
-    pub(crate) fn install_rebuilding(&self, new: D) {
+    /// data member's fixed logical vdev length, updates `io_align`, resets
+    /// `write_epoch`/`flushed_epoch`, and resets physical-disk counters
+    /// (preserving vdev-scoped `guest_*`/`degraded_reads`/`reconstructed_granules`
+    /// and `inflight`), returning the evicted physical metrics for archival.
+    pub(crate) fn install_rebuilding(&self, new: D) -> DiskMetrics {
         self.io_align.set(new.io_align());
         self.install_gen.set(
             self.install_gen
@@ -453,11 +455,14 @@ impl<D: BlockDev> DataDiskManager<D> {
         );
         self.write_epoch.set(0);
         self.flushed_epoch.set(0);
+        let mut evicted_metrics = DiskMetrics::default();
+        self.bump(|m| evicted_metrics = m.take_physical_metrics());
         let evicted = std::mem::replace(
             &mut *self.state.borrow_mut(),
             DataSlotState::Rebuilding { dev: Rc::new(new) },
         );
         drop(evicted);
+        evicted_metrics
     }
 
     /// Promote a `Rebuilding` data disk to [`DataSlotState::Healthy`] once
@@ -705,15 +710,16 @@ mod tests {
         assert_eq!(Rc::strong_count(&tok0), 1);
 
         // 2. Rebuilding -> cancel_rebuilding() drops spare without bumping failed.
-        let failed_before = mgr.metrics().failed;
         let (sp1, tok1, _) = make_token_dev();
-        mgr.install_rebuilding(sp1);
+        let evicted = mgr.install_rebuilding(sp1);
+        assert_eq!(evicted.failed, 1);
+        assert_eq!(mgr.metrics().failed, 0);
         assert_eq!(mgr.health(), DiskHealth::Rebuilding);
         assert_eq!(Rc::strong_count(&tok1), 2);
         mgr.cancel_rebuilding();
         assert_eq!(mgr.health(), DiskHealth::Failed);
         assert!(!mgr.has_dev());
-        assert_eq!(mgr.metrics().failed, failed_before);
+        assert_eq!(mgr.metrics().failed, 0);
         assert_eq!(Rc::strong_count(&tok1), 1);
 
         // 3. Rebuilding -> mark_failed_for_recovery() drops unfilled spare (never retained).

@@ -370,7 +370,7 @@ pub struct ArrayLiveTotals {
     pub intent_writes_per_sec: u64,
     pub intent_bps: u64,
     /// Total physical-write / guest-write amplification scaled by 100:
-    /// `((dev_write_bps + intent_bps) * 100) / guest_write_bps` (`None` when `guest_write_bps == 0`).
+    /// `((dev_write_bps + intent_write_bps) * 100) / guest_write_bps` (`None` when `guest_write_bps == 0`).
     pub write_amp_x100: Option<u32>,
     pub guest_p50_us: Option<u64>,
     pub guest_p99_us: Option<u64>,
@@ -593,8 +593,13 @@ pub fn compute_array_totals(
     let intent_writes_per_sec =
         rate_per_sec(curr.intent_writes.saturating_sub(prev.intent_writes), dt_ms);
     let intent_bps = rate_per_sec(curr.intent_bytes.saturating_sub(prev.intent_bytes), dt_ms);
+    let intent_write_bps = rate_per_sec(
+        curr.intent_write_bytes
+            .saturating_sub(prev.intent_write_bytes),
+        dt_ms,
+    );
 
-    let write_amp_x100 = write_amp_x100(guest_write_bps, dev_write_bps, intent_bps);
+    let write_amp_x100 = write_amp_x100(guest_write_bps, dev_write_bps, intent_write_bps);
 
     ArrayLiveTotals {
         guest_read_iops,
@@ -959,7 +964,9 @@ mod tests {
         assert_eq!(zero_dt.write_bps, 0);
 
         // ArrayLiveTotals write_amp_x100:
-        // guest_write_bytes = 100 KiB, dev_write_bytes = 300 KiB (4D+2P RMW), intent_bytes = 16 KiB
+        // guest_write_bytes = 100 KiB, dev_write_bytes = 300 KiB (4D+2P RMW),
+        // intent_write_bytes = 16 KiB, intent_read_bytes = 32 KiB (intent reads
+        // must count in intent_bps but NOT inflate write_amp_x100!)
         // => ((300 + 16) * 100) / 100 = 316 (3.16x)
         let prev_stats = ArrayStats::default();
         let curr_stats = ArrayStats {
@@ -971,8 +978,11 @@ mod tests {
             dev_writes: 75,
             dev_read_bytes: 340 * 1024,
             dev_write_bytes: 300 * 1024,
+            intent_reads: 8,
             intent_writes: 4,
-            intent_bytes: 16 * 1024,
+            intent_bytes: 48 * 1024,
+            intent_read_bytes: 32 * 1024,
+            intent_write_bytes: 16 * 1024,
             ..Default::default()
         };
         let totals = compute_array_totals(
@@ -984,7 +994,7 @@ mod tests {
         );
         assert_eq!(totals.guest_write_bps, 100 * 1024);
         assert_eq!(totals.dev_write_bps, 300 * 1024);
-        assert_eq!(totals.intent_bps, 16 * 1024);
+        assert_eq!(totals.intent_bps, 48 * 1024);
         assert_eq!(totals.write_amp_x100, Some(316));
         assert_eq!(totals.guest_p50_us, curr_rlat.p50_us());
         assert_eq!(totals.dev_p99_us, curr_wlat.p99_us());

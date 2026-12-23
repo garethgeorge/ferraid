@@ -171,8 +171,14 @@ pub struct DiskMetrics {
     pub intent_reads: u64,
     /// Write-intent log page writes issued for this parity disk.
     pub intent_writes: u64,
-    /// Write-intent log bytes transferred for this parity disk.
+    /// Write-intent log bytes transferred (reads + writes) for this parity disk.
     pub intent_bytes: u64,
+    /// Write-intent log bytes read for this parity disk.
+    #[serde(default)]
+    pub intent_read_bytes: u64,
+    /// Write-intent log bytes written for this parity disk.
+    #[serde(default)]
+    pub intent_write_bytes: u64,
     /// Write-intent log flushes issued for this parity disk.
     pub intent_flushes: u64,
 
@@ -215,13 +221,43 @@ impl DiskMetrics {
     /// Record one intent-log read of `bytes` bytes.
     pub(crate) fn record_intent_read(&mut self, bytes: u64) {
         self.intent_reads += 1;
+        self.intent_read_bytes = self.intent_read_bytes.saturating_add(bytes);
         self.intent_bytes = self.intent_bytes.saturating_add(bytes);
     }
 
     /// Record one intent-log write of `bytes` bytes.
     pub(crate) fn record_intent_write(&mut self, bytes: u64) {
         self.intent_writes += 1;
+        self.intent_write_bytes = self.intent_write_bytes.saturating_add(bytes);
         self.intent_bytes = self.intent_bytes.saturating_add(bytes);
+    }
+
+    /// Extract and zero all physical-device counters (`dev_*`, `intent_*`,
+    /// `*_errors`, `failed`, and `last_error`) for archival into
+    /// `ArrayCore::retired_stats` on disk replacement, while preserving
+    /// vdev-scoped guest counters (`guest_*`, `degraded_reads`,
+    /// `reconstructed_granules`) and the live `inflight` gauge.
+    pub(crate) fn take_physical_metrics(&mut self) -> DiskMetrics {
+        DiskMetrics {
+            dev_reads: std::mem::take(&mut self.dev_reads),
+            dev_writes: std::mem::take(&mut self.dev_writes),
+            dev_read_bytes: std::mem::take(&mut self.dev_read_bytes),
+            dev_write_bytes: std::mem::take(&mut self.dev_write_bytes),
+            dev_flushes: std::mem::take(&mut self.dev_flushes),
+            intent_reads: std::mem::take(&mut self.intent_reads),
+            intent_writes: std::mem::take(&mut self.intent_writes),
+            intent_bytes: std::mem::take(&mut self.intent_bytes),
+            intent_read_bytes: std::mem::take(&mut self.intent_read_bytes),
+            intent_write_bytes: std::mem::take(&mut self.intent_write_bytes),
+            intent_flushes: std::mem::take(&mut self.intent_flushes),
+            failed: std::mem::take(&mut self.failed),
+            read_errors: std::mem::take(&mut self.read_errors),
+            write_errors: std::mem::take(&mut self.write_errors),
+            transient_errors: std::mem::take(&mut self.transient_errors),
+            intent_errors: std::mem::take(&mut self.intent_errors),
+            last_error: self.last_error.take(),
+            ..DiskMetrics::default()
+        }
     }
 
     /// Record one intent-log flush.

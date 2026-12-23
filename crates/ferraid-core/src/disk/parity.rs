@@ -488,9 +488,10 @@ impl<D: BlockDev> ParityDiskManager<D> {
 
     /// Atomically install a replacement parity spare and its fresh intent log,
     /// entering [`ParitySlotState::Rebuilding`], incrementing `install_gen`,
-    /// updating cached `len`/`io_align`, and clearing any latched
-    /// `intent_degraded` flag.
-    pub(crate) fn install_rebuilding(&self, new_dev: D, new_intent: IntentLog<D>) {
+    /// updating cached `len`/`io_align`, clearing any latched `intent_degraded`
+    /// flag, and resetting physical-disk counters (returning the evicted
+    /// physical metrics for archival into `ArrayCore::retired_stats`).
+    pub(crate) fn install_rebuilding(&self, new_dev: D, new_intent: IntentLog<D>) -> DiskMetrics {
         self.io_align.set(new_dev.io_align());
         self.len.set(new_dev.len_bytes());
         self.install_gen.set(
@@ -499,6 +500,8 @@ impl<D: BlockDev> ParityDiskManager<D> {
                 .checked_add(1)
                 .expect("parity slot install_gen overflow"),
         );
+        let mut evicted_metrics = DiskMetrics::default();
+        self.bump(|m| evicted_metrics = m.take_physical_metrics());
         let metrics = Rc::clone(&self.metrics);
         let metered = new_intent.map_dev(|m| IntentMeteredDev::new(m, metrics));
         self.intent_degraded.set(false);
@@ -510,6 +513,7 @@ impl<D: BlockDev> ParityDiskManager<D> {
             },
         );
         drop(evicted);
+        evicted_metrics
     }
 
     /// Promote a `Rebuilding` parity disk to [`ParitySlotState::Healthy`] once
@@ -935,15 +939,16 @@ mod tests {
         assert_eq!(Rc::strong_count(&intent_tok), 1);
 
         // 2. Rebuilding -> cancel_rebuilding() drops both spare handles without bumping failed.
-        let failed_before = mgr.metrics().failed;
         let (sp_dev, sp_dev_tok, sp_log, sp_intent_tok, _) = make_token_pair();
-        mgr.install_rebuilding(sp_dev, sp_log);
+        let evicted = mgr.install_rebuilding(sp_dev, sp_log);
+        assert_eq!(evicted.failed, 1);
+        assert_eq!(mgr.metrics().failed, 0);
         assert_eq!(mgr.health(), DiskHealth::Rebuilding);
         assert_eq!(Rc::strong_count(&sp_dev_tok), 2);
         assert_eq!(Rc::strong_count(&sp_intent_tok), 2);
         mgr.cancel_rebuilding();
         assert_eq!(mgr.health(), DiskHealth::Failed);
-        assert_eq!(mgr.metrics().failed, failed_before);
+        assert_eq!(mgr.metrics().failed, 0);
         assert_eq!(Rc::strong_count(&sp_dev_tok), 1);
         assert_eq!(Rc::strong_count(&sp_intent_tok), 1);
 

@@ -1238,6 +1238,7 @@ mod tests {
                     },
                     granules_rewritten: 0,
                     unrecoverable_granules: 0,
+                    total_granules: 0,
                     was_clean: false,
                 }),
                 elapsed_ms: 10,

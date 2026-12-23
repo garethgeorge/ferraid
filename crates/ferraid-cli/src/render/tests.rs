@@ -95,6 +95,7 @@ fn wrap_info(mut status: ArrayStatus) -> StatusInfo {
             dev_write_bytes: 580 << 20,
             intent_writes: 180,
             intent_bytes: 1 << 20,
+            intent_write_bytes: 1 << 20,
             ..Default::default()
         };
     }
@@ -117,6 +118,7 @@ fn wrap_info(mut status: ArrayStatus) -> StatusInfo {
             dev_write_bytes: 480 << 20,
             intent_writes: 180,
             intent_bytes: 1 << 20,
+            intent_write_bytes: 1 << 20,
             ..Default::default()
         };
     }
@@ -231,6 +233,7 @@ fn status_outcome_flags_warnings_idle_clear_and_unrecoverable_granules() {
                 },
                 granules_rewritten: 0,
                 unrecoverable_granules: 3,
+                total_granules: 3,
                 was_clean: false,
             },
         },
@@ -835,6 +838,7 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
                 },
                 granules_rewritten: 4,
                 unrecoverable_granules: 1,
+                total_granules: 16,
                 was_clean: false,
             }),
             elapsed_ms: 2_000,
@@ -984,6 +988,7 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
                     },
                     granules_rewritten: 0,
                     unrecoverable_granules: 0,
+                    total_granules: 0,
                     was_clean: false,
                 },
             },
@@ -1005,6 +1010,7 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
                     },
                     granules_rewritten: 0,
                     unrecoverable_granules: 0,
+                    total_granules: 0,
                     was_clean: true,
                 },
             },
@@ -1024,6 +1030,7 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
                     },
                     granules_rewritten: 3,
                     unrecoverable_granules: 2,
+                    total_granules: 5,
                     was_clean: false,
                 },
             },

@@ -312,7 +312,7 @@ pub struct ArrayEvent {
 /// One member of the array as status reports it: the committed config
 /// identity joined with the core's live health and the per-disk metrics the
 /// disk itself accumulated.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct MemberStatus {
     pub guid: Guid,
     pub role: MemberRole,
@@ -347,6 +347,54 @@ impl MemberStatus {
             MemberRole::Data => format!("data-{}", self.slot),
             MemberRole::Parity => format!("parity-{}", self.slot),
         }
+    }
+}
+
+impl Serialize for MemberStatus {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct MemberStatusWire<'a> {
+            guid: &'a Guid,
+            role: MemberRole,
+            state: MemberState,
+            dref: DiskRef,
+            label: String,
+            dev_path: &'a str,
+            health: DiskHealth,
+            size_bytes: u64,
+            metrics: &'a DiskMetrics,
+            slot: u8,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            failure_reason: Option<FailureReason>,
+        }
+        // Exhaustive destructuring ensures any new field added to `MemberStatus`
+        // fails to compile here rather than being silently omitted from JSON.
+        let Self {
+            guid,
+            role,
+            state,
+            dref,
+            dev_path,
+            health,
+            size_bytes,
+            metrics,
+            slot,
+            failure_reason,
+        } = self;
+        MemberStatusWire {
+            guid,
+            role: *role,
+            state: *state,
+            dref: *dref,
+            label: self.label(),
+            dev_path,
+            health: *health,
+            size_bytes: *size_bytes,
+            metrics,
+            slot: *slot,
+            failure_reason: *failure_reason,
+        }
+        .serialize(serializer)
     }
 }
 
@@ -706,6 +754,7 @@ pub struct ArrayStatus {
     /// and region-typed cursors).
     pub region_size: u64,
     /// Bytes of each parity disk covering data (the parity extent).
+    #[serde(default)]
     pub parity_cover: u64,
     /// Structured metadata persistence details (`config_placement`/`copies`/`intent_dir`).
     #[serde(default)]
@@ -893,6 +942,7 @@ mod tests {
                     },
                     granules_rewritten: 4,
                     unrecoverable_granules: unrecoverable,
+                    total_granules: 4 + unrecoverable,
                     was_clean: false,
                 },
             },
@@ -1239,5 +1289,57 @@ mod tests {
         ));
         assert!(st.needs_attention());
         assert_eq!(st.outcome(), StatusOutcome::NeedsAttention);
+    }
+
+    #[test]
+    fn member_status_serializes_label_and_ignores_it_on_deserialize() {
+        let m = MemberStatus {
+            guid: Guid([0x33; 16]),
+            role: MemberRole::Parity,
+            state: MemberState::Ok,
+            dref: DiskRef::Parity(1),
+            dev_path: "/dev/sdb1".into(),
+            health: DiskHealth::Healthy,
+            size_bytes: 1 << 30,
+            metrics: DiskMetrics::default(),
+            slot: 2,
+            failure_reason: None,
+        };
+        assert_eq!(m.label(), "parity-2");
+
+        let mut val = serde_json::to_value(&m).unwrap();
+        assert_eq!(val["label"], "parity-2");
+        assert!(val.get("failure_reason").is_none());
+
+        // Round-trip preserves MemberStatus identically.
+        let back: MemberStatus = serde_json::from_value(val.clone()).unwrap();
+        assert_eq!(back, m);
+
+        // Tampered "label" on wire is ignored: (role, slot) remain authoritative.
+        val["label"] = serde_json::json!("bogus-99");
+        let back_tampered: MemberStatus = serde_json::from_value(val.clone()).unwrap();
+        assert_eq!(back_tampered, m);
+        assert_eq!(back_tampered.label(), "parity-2");
+
+        // Legacy payload omitting "label" still deserializes cleanly.
+        val.as_object_mut().unwrap().remove("label");
+        let back_legacy: MemberStatus = serde_json::from_value(val).unwrap();
+        assert_eq!(back_legacy, m);
+
+        // ArrayStatus omitting `parity_cover` deserializes with default 0.
+        let no_pcover = serde_json::json!({
+            "array_name": "tank",
+            "array_guid": Guid([0x11; 16]).to_hex(),
+            "config_seqno": 1,
+            "state": "healthy",
+            "stats": ArrayStats::default(),
+            "dirty_regions": 0,
+            "members": [],
+            "ops": [],
+            "granule_size": 4096,
+            "region_size": 16384
+        });
+        let st: ArrayStatus = serde_json::from_value(no_pcover).unwrap();
+        assert_eq!(st.parity_cover, 0);
     }
 }

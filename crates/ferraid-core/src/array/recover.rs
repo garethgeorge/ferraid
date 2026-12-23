@@ -39,15 +39,31 @@ impl RecoverBufs {
     }
 }
 
-/// In-flight recovery bookkeeping (see [`ArrayCore::recover_step`]). The
-/// embedded report is the single progress record — steps mutate it in place;
-/// the getter and each step's return value are clones of it. Buffers and
-/// step serialization are managed by [`super::sweep::SweepSlot`].
+/// Mid-region resume cursor when a granule-bounded recovery step pauses
+/// partway through a dirty region.
+#[derive(Clone, Copy)]
+struct InProgressRegion {
+    region: u64,
+    next_gstart: u64,
+    region_unrecoverable: bool,
+}
+
+#[derive(Clone, Copy)]
+enum RecoverBudget {
+    Regions(u64),
+    Granules(u64),
+}
+
+/// In-flight recovery bookkeeping (see [`ArrayCore::recover_step`] and
+/// [`ArrayCore::recover_step_granules`]). The embedded report is the single
+/// progress record — steps mutate it in place; the getter and each step's
+/// return value are clones of it. Buffers and step serialization are managed
+/// by [`super::sweep::SweepSlot`].
 pub(super) struct RecoverState {
     /// The dirty union snapshot at start, kept DENSE (1 bit/region — never
     /// materialize the indices: a fresh all-dirty 20 TB array would cost
-    /// 8 bytes per region as a list). Each step re-scans `.ones()` from
-    /// `next_region`; the scan is a linear pass over a few KiB of bytes.
+    /// 8 bytes per region as a list). Each region transition scans `.ones()`
+    /// from `next_region`; the scan is a linear pass over a few KiB of bytes.
     work: Bitset,
     /// Positive allowlist of regions whose parity was genuinely recomputed
     /// cleanly during this recovery run. Only regions in this set (and not
@@ -56,13 +72,17 @@ pub(super) struct RecoverState {
     /// The next region index to process (scan cursor into `work` — a region
     /// INDEX, unlike the report's cursor which counts regions done).
     next_region: u64,
+    /// Mid-region cursor when a granule-batched step paused partway through a
+    /// region (preserves `next_gstart` and `region_unrecoverable` across
+    /// batches and transient step retries).
+    in_progress_region: Option<InProgressRegion>,
     report: RecoveryReport,
 }
 
 /// Progress + counters of a recovery, returned by every
-/// [`ArrayCore::recover_step`] (and by [`ArrayCore::recover`], with
-/// `progress.done == true`); snapshottable in flight via
-/// [`ArrayCore::recovery_report`].
+/// [`ArrayCore::recover_step`] / [`ArrayCore::recover_step_granules`] (and by
+/// [`ArrayCore::recover`], with `progress.done == true`); snapshottable in
+/// flight via [`ArrayCore::recovery_report`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryReport {
     /// Region cursor over the dirty-union work list.
@@ -75,6 +95,10 @@ pub struct RecoveryReport {
     /// dirty bit's data suspect (their data is unrecoverable regardless).
     #[serde(default)]
     pub unrecoverable_granules: u64,
+    /// Total granules covered by the dirty-region work list (exact sum across
+    /// dirty regions, clamped to `parity_cover` on any partial tail region).
+    #[serde(default)]
+    pub total_granules: u64,
     /// True only for the trivial "clean shutdown, nothing to do" outcome.
     pub was_clean: bool,
 }
@@ -99,6 +123,22 @@ impl<D: BlockDev> ArrayCore<D> {
                 return Ok(r);
             }
         }
+    }
+
+    /// Exact number of granules covered by every dirty region in `dirty`,
+    /// clamped to `self.parity_cover` on any partial final region.
+    fn count_dirty_granules(&self, dirty: &Bitset) -> u64 {
+        let g = self.layout.granule_size();
+        let region_size = self.layout.region_size();
+        let mut total = 0u64;
+        for r in dirty.ones() {
+            let rstart = r.saturating_mul(region_size);
+            let rend = rstart.saturating_add(region_size).min(self.parity_cover);
+            if rstart < rend {
+                total = total.saturating_add((rend - rstart).div_ceil(g));
+            }
+        }
+        total
     }
 
     /// Advance crash recovery by up to `max_regions` dirty regions.
@@ -131,15 +171,44 @@ impl<D: BlockDev> ArrayCore<D> {
     /// a fatal read error on a member believed HEALTHY still aborts with it
     /// marked Failed: recovery cannot trust a codeword it could not read.
     pub async fn recover_step(&self, max_regions: u64) -> Result<RecoveryReport, ArrayError> {
+        self.recover_step_inner(RecoverBudget::Regions(max_regions))
+            .await
+    }
+
+    /// Advance crash recovery by up to `max_granules` granules across dirty
+    /// regions, persisting mid-region progress (`granules_rewritten`,
+    /// `unrecoverable_granules`, and per-region `region_unrecoverable` state)
+    /// between steps so callers get live granule-level progress and responsive
+    /// shutdown checks even on large (e.g. 1 GiB) regions.
+    ///
+    /// Shares the exact same `SweepSlot` state and settlement invariants as
+    /// [`Self::recover_step`]: a region is added to `recovered_clean` (and
+    /// eligible to clear its dirty bit at settlement) ONLY once every granule
+    /// in that region completes with zero unrecoverable granules.
+    pub async fn recover_step_granules(
+        &self,
+        max_granules: u64,
+    ) -> Result<RecoveryReport, ArrayError> {
+        self.recover_step_inner(RecoverBudget::Granules(max_granules))
+            .await
+    }
+
+    async fn recover_step_inner(
+        &self,
+        budget: RecoverBudget,
+    ) -> Result<RecoveryReport, ArrayError> {
         let g = self.layout.granule_size();
         let gsize = g as usize;
         let n_data = self.data.len();
         let n_parity = self.parity.len();
+        let has_budget = match budget {
+            RecoverBudget::Regions(n) | RecoverBudget::Granules(n) => n > 0,
+        };
 
         // First call: snapshot the dirty union as the (dense) work list (or
         // take the clean-shutdown fast path). Subsequent calls reuse the
         // retained `N + P` sweep buffers under `SweepSlot`'s `step_lock`.
-        let Some((mut step, (batch, mut report))) = self
+        let Some((mut step, (mut in_progress, mut report))) = self
             .recover_state
             .begin_or_try_init(
                 || {
@@ -150,28 +219,23 @@ impl<D: BlockDev> ArrayCore<D> {
                     }
                     let region_cap = dirty.len();
                     let regions_total = dirty.count_ones();
+                    let total_granules = self.count_dirty_granules(&dirty);
                     Some(RecoverState {
                         work: dirty,
                         recovered_clean: Bitset::new(region_cap),
                         next_region: 0,
+                        in_progress_region: None,
                         report: RecoveryReport {
                             progress: recovery_progress(0, regions_total, false),
                             granules_rewritten: 0,
                             unrecoverable_granules: 0,
+                            total_granules,
                             was_clean: false,
                         },
                     })
                 },
-                |st| {
-                    let batch: Vec<u64> = st
-                        .work
-                        .ones()
-                        .filter(|&r| r >= st.next_region)
-                        .take(max_regions as usize)
-                        .collect();
-                    (batch, st.report)
-                },
-                |_, (batch, _)| !batch.is_empty(),
+                |st| (st.in_progress_region, st.report),
+                |st, _| has_budget && st.report.progress.cursor < st.report.progress.total,
                 || RecoverBufs::new(n_data, n_parity, gsize),
             )
             .await
@@ -181,17 +245,50 @@ impl<D: BlockDev> ArrayCore<D> {
                 progress: recovery_progress(0, 0, true),
                 granules_rewritten: 0,
                 unrecoverable_granules: 0,
+                total_granules: 0,
                 was_clean: true,
             });
         };
 
         if let (tok, Some(bufs)) = step.split_mut() {
-            for &region in &batch {
+            let mut regions_done_this_step = 0u64;
+            let mut granules_done_this_step = 0u64;
+
+            loop {
+                match budget {
+                    RecoverBudget::Regions(max_r) if regions_done_this_step >= max_r => break,
+                    RecoverBudget::Granules(max_g) if granules_done_this_step >= max_g => break,
+                    _ => {}
+                }
+
+                let cur = match in_progress {
+                    Some(ip) => ip,
+                    None => {
+                        let next =
+                            tok.read_state(|st| st.work.ones().find(|&r| r >= st.next_region))?;
+                        let Some(region) = next else {
+                            break;
+                        };
+                        InProgressRegion {
+                            region,
+                            next_gstart: region * self.layout.region_size(),
+                            region_unrecoverable: false,
+                        }
+                    }
+                };
+
+                let region = cur.region;
                 let rstart = region * self.layout.region_size();
                 let rend = (rstart + self.layout.region_size()).min(self.parity_cover);
-                let mut gstart = rstart;
-                let mut region_unrecoverable = false;
+                let mut gstart = cur.next_gstart;
+                let mut region_unrecoverable = cur.region_unrecoverable;
+
                 while gstart < rend {
+                    if let RecoverBudget::Granules(max_g) = budget
+                        && granules_done_this_step >= max_g
+                    {
+                        break;
+                    }
                     // Rebuild the codeword at this granule position from data.
                     // Healthy all-data path reads every data disk directly; a
                     // fatal DATA-disk read error aborts recovery (the disk marked
@@ -237,31 +334,59 @@ impl<D: BlockDev> ArrayCore<D> {
                         region_unrecoverable = true;
                     }
                     gstart += span as u64;
-                }
-                if region_unrecoverable {
-                    // Pin unrecoverable region as unsettled so neither recovery
-                    // settlement, clear_idle, nor a subsequent settle() clears
-                    // its dirty bit or records clean_shutdown = 1.
-                    self.dirty.borrow_mut().pin_unsettled(region);
-                } else {
-                    self.dirty.borrow_mut().clear_unsettled(region);
-                }
-                report.progress.cursor += 1;
-                // Persist progress after every region so an error retry (or a
-                // status snapshot) sees the true cursor.
-                tok.update_state(|st| {
-                    if !region_unrecoverable {
-                        st.recovered_clean.set(region);
+                    granules_done_this_step += 1;
+
+                    if gstart < rend && matches!(budget, RecoverBudget::Granules(_)) {
+                        let ip = InProgressRegion {
+                            region,
+                            next_gstart: gstart,
+                            region_unrecoverable,
+                        };
+                        in_progress = Some(ip);
+                        // Persist mid-region cursor & unrecoverable latch after
+                        // every granule during granule-batched recovery so
+                        // status snapshots see live granule progress and
+                        // transient error retries never lose
+                        // `region_unrecoverable` or double-count work.
+                        // Region-batched `recover_step` retains whole-region
+                        // retry semantics for existing callers.
+                        tok.update_state(|st| {
+                            st.in_progress_region = Some(ip);
+                            st.report = report;
+                        })?;
                     }
-                    st.next_region = region + 1;
-                    st.report = report;
-                })?;
+                }
+
+                if gstart >= rend {
+                    if region_unrecoverable {
+                        // Pin unrecoverable region as unsettled so neither recovery
+                        // settlement, clear_idle, nor a subsequent settle() clears
+                        // its dirty bit or records clean_shutdown = 1.
+                        self.dirty.borrow_mut().pin_unsettled(region);
+                    } else {
+                        self.dirty.borrow_mut().clear_unsettled(region);
+                    }
+                    report.progress.cursor += 1;
+                    in_progress = None;
+                    regions_done_this_step += 1;
+                    // Persist progress after every completed region so an error
+                    // retry (or a status snapshot) sees the true cursor.
+                    tok.update_state(|st| {
+                        if !region_unrecoverable {
+                            st.recovered_clean.set(region);
+                        }
+                        st.next_region = region + 1;
+                        st.in_progress_region = None;
+                        st.report = report;
+                    })?;
+                }
             }
         }
 
         if report.progress.cursor < report.progress.total {
             return Ok(report);
         }
+        debug_assert!(in_progress.is_none());
 
         // Every region processed. Settlement ordering: flush parity FIRST to
         // mint a `ParityFlushedProof`, then clear ONLY regions in the positive

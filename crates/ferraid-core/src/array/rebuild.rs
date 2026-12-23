@@ -161,15 +161,21 @@ impl<D: BlockDev> ArrayCore<D> {
                 Some((j as usize, intent))
             }
         };
-        // Atomically install the spare and transition directly into Rebuilding
-        // (no `RefCell` borrow is ever held across `.await`).
-        match (disk, parity_swap) {
+        // Atomically install the spare, reset its physical counters (preserving
+        // vdev-scoped guest counters), archive the evicted physical counters
+        // into `retired_stats` so `ArrayCore::stats()` stays strictly monotonic
+        // (including `read_errors_base` below), and transition directly into
+        // `Rebuilding` (no `RefCell` borrow is ever held across `.await`).
+        let evicted_metrics = match (disk, parity_swap) {
             (DiskRef::Data(i), None) => self.data[i as usize].install_rebuilding(new_dev),
             (DiskRef::Parity(_), Some((j, intent))) => {
-                self.parity[j].install_rebuilding(new_dev, intent);
+                self.parity[j].install_rebuilding(new_dev, intent)
             }
             _ => unreachable!("validated above"),
-        }
+        };
+        let mut retired = self.retired_stats.get();
+        retired.add_disk(&evicted_metrics);
+        self.retired_stats.set(retired);
         let bufs = (start_granule < total).then(|| {
             RebuildBufs::new(
                 self.data.len() + self.parity.len(),

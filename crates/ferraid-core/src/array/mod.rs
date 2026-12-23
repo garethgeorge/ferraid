@@ -112,7 +112,9 @@ impl From<IntentError> for ArrayError {
     }
 }
 
-/// Array-level activity totals (sums of every disk's [`DiskMetrics`]).
+/// Array-level activity totals (sums of every active disk's [`DiskMetrics`]
+/// plus physical counters archived from retired disks replaced via
+/// [`ArrayCore::replace_disk_at_cursor`]).
 /// Serde value type: this exact struct is what status carries over the wire.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ArrayStats {
@@ -135,6 +137,10 @@ pub struct ArrayStats {
     pub intent_reads: u64,
     pub intent_writes: u64,
     pub intent_bytes: u64,
+    #[serde(default)]
+    pub intent_read_bytes: u64,
+    #[serde(default)]
+    pub intent_write_bytes: u64,
     pub intent_flushes: u64,
 
     // Live depth, failures, and error totals across all members
@@ -169,6 +175,8 @@ impl ArrayStats {
         self.intent_reads = self.intent_reads.saturating_add(m.intent_reads);
         self.intent_writes = self.intent_writes.saturating_add(m.intent_writes);
         self.intent_bytes = self.intent_bytes.saturating_add(m.intent_bytes);
+        self.intent_read_bytes = self.intent_read_bytes.saturating_add(m.intent_read_bytes);
+        self.intent_write_bytes = self.intent_write_bytes.saturating_add(m.intent_write_bytes);
         self.intent_flushes = self.intent_flushes.saturating_add(m.intent_flushes);
         self.inflight = self.inflight.saturating_add(m.inflight);
         self.disks_failed = self.disks_failed.saturating_add(m.failed);
@@ -274,7 +282,7 @@ pub use scrub::{SCRUB_REPAIR_SAMPLE_CAP, ScrubReport};
 pub use status::{BoundedSample, OpKind, OpUnit, Progress};
 pub use verify::{VERIFY_MISMATCH_SAMPLE_CAP, VerifyReport};
 
-use dirty_tracker::RegionDirtyTracker;
+use dirty_tracker::{RegionClearGate, RegionDirtyTracker};
 use rebuild::{RebuildBufs, RebuildState};
 use recover::{RecoverBufs, RecoverState};
 use sweep::{ConsistencyBufs, SweepSlot};
@@ -543,6 +551,14 @@ pub struct ArrayCore<D: BlockDev> {
     /// tracker (see [`RegionDirtyTracker`]). Evicts per-region map entries on
     /// clear/settle while preserving unsettled pins until recovery clears them.
     dirty: RefCell<RegionDirtyTracker>,
+    /// Per-region gate decoupling `clear_idle` from `RangeLockTable` (see
+    /// [`RegionClearGate`]).
+    clear_gate: RegionClearGate,
+    /// Archived physical-device counters (`dev_*`, `intent_*`, `*_errors`,
+    /// `disks_failed`) from physical disks evicted via
+    /// [`Self::replace_disk_at_cursor`], keeping [`Self::stats`] strictly
+    /// monotonic while replacement spares start with clean physical counters.
+    retired_stats: Cell<ArrayStats>,
     /// Per-op scratch buffers (RMW old data/parity/deltas, reconstruction
     /// shards), recycled instead of freshly allocated on every request. The
     /// whole core is single-threaded cooperative async, so a plain RefCell
@@ -693,6 +709,8 @@ impl<D: BlockDev> ArrayCore<D> {
             recover_state: SweepSlot::new(),
             now_ticks: Cell::new(0),
             dirty: RefCell::new(RegionDirtyTracker::new(region_count)),
+            clear_gate: RegionClearGate::new(),
+            retired_stats: Cell::new(ArrayStats::default()),
             // 32 buffers comfortably covers the deepest realistic op overlap
             // (queue-depth writes at 3-ish buffers each is bounded by the
             // ublk queue depth upstream); beyond that, get() falls back to
@@ -748,11 +766,12 @@ impl<D: BlockDev> ArrayCore<D> {
         self.data.get(vdev).map(|_| self.io_align)
     }
 
-    /// Array-level activity totals, summed on demand from every disk's own
-    /// [`DiskMetrics`] — metrics are owned by the disk that produced them,
-    /// never accumulated in a global bag.
+    /// Array-level activity totals, summed on demand from [`Self::retired_stats`]
+    /// plus every active member's own [`DiskMetrics`] — strictly monotonic
+    /// across hot replacements while each replacement spare starts with fresh
+    /// physical counters.
     pub fn stats(&self) -> ArrayStats {
-        let mut out = ArrayStats::default();
+        let mut out = self.retired_stats.get();
         for d in self.all_members() {
             out.add_disk(&d.metrics());
         }
@@ -816,8 +835,14 @@ impl<D: BlockDev> ArrayCore<D> {
         acc
     }
 
+    /// Update the caller-injected logical clock (`now_ticks`) used to timestamp
+    /// writes for dwell-based idle clearing (see [`Self::clear_idle`]).
+    pub fn set_now_ticks(&self, now_ticks: u64) {
+        self.now_ticks.set(now_ticks);
+    }
+
     /// Stamp `write_gen`, `region_write_gen`, and `last_write` for `regions`
-    /// (caller holds the stripe lock).
+    /// (caller holds the stripe lock and region write gate).
     fn stamp_regions(&self, regions: Range<u64>) {
         self.dirty
             .borrow_mut()
@@ -1028,10 +1053,19 @@ impl<D: BlockDev> ArrayCore<D> {
         disk.note_guest_write(len as u64);
         let end = off + len as u64;
 
+        let regions = self.layout.region_index(off)..self.layout.region_index(end - 1) + 1;
+        // Wait until no `clear_idle` is actively clearing any covered region
+        // and atomically register `in_flight_writes[r]` via RAII guard BEFORE
+        // `mark_regions_dirty`. Acquired before `self.locks` so a writer
+        // waiting on an intent-log clear does not hold stripe locks, and
+        // dropped AFTER `WriteStampGuard` so `write_gen += 1` always precedes
+        // decrementing `in_flight_writes[r]`.
+        let _write_gate = self.clear_gate.enter_write(regions.clone()).await;
+
         let granules = self.layout.granule_index(off)..self.layout.granule_index(end - 1) + 1;
         let _guard = self.locks.lock(granules.clone()).await;
-        // Re-check after waiting on the stripe lock: the disk may have failed
-        // or entered `Rebuilding` with a zeroed spare while parked.
+        // Re-check after waiting on clear gate / stripe lock: the disk may have
+        // failed or entered `Rebuilding` with a zeroed spare while parked.
         if !disk.accepts_guest_writes() {
             return Err(ArrayError::Dev(DevError::Dead));
         }
@@ -1039,7 +1073,6 @@ impl<D: BlockDev> ArrayCore<D> {
         // Write-hole protection: the covered regions must be durably marked
         // dirty on every writable parity member's own log BEFORE any
         // data/parity write below lands (already-durable regions cost no IO).
-        let regions = self.layout.region_index(off)..self.layout.region_index(end - 1) + 1;
         // CANARY: the feature deliberately opens the write hole so the fuzz
         // harness can prove it detects one. Never ships enabled.
         #[cfg(not(feature = "canary-skip-intent"))]
@@ -1374,13 +1407,16 @@ impl<D: BlockDev> ArrayCore<D> {
     /// arrays without paying intent IO on the hot path. Returns the number of
     /// regions cleared.
     ///
-    /// Ordering per region (the settle rule, made concurrent-safe): snapshot
-    /// `write_gen` and flush data + parity FIRST (once, for the whole batch),
-    /// then under each region's stripe lock skip if the region is pinned
-    /// unsettled, if any write touched it since before the flush
-    /// (`region_write_gen[r] > gen_before` — closes `dwell_ticks == 0` too),
-    /// or if it is no longer idle; only then clear on `healthy_parity()`. A
-    /// torn clear merely re-runs recovery for that region — the safe direction.
+    /// Ordering per region (the settle rule, made concurrent-safe without
+    /// full-region stripe locks): snapshot `write_gen` and flush data + parity
+    /// FIRST (once, for the whole batch), skipping busy regions
+    /// (`in_flight_writes[r] > 0 || clearing[r]`) in the candidate pass; then
+    /// for each candidate synchronously re-check `recover_state.is_active()`,
+    /// `has_unflushed_failed_data()`, `can_clear_after_flush(...)`, and
+    /// `in_flight_writes[r] == 0 && !clearing[r]` before setting
+    /// `clearing[r] = true` via RAII [`RegionClearGuard`] across
+    /// `clear_idle_region_on_parity`. A torn clear merely re-runs recovery for
+    /// that region — the safe direction.
     pub async fn clear_idle(&self, now_ticks: u64, dwell_ticks: u64) -> Result<u64, ArrayError> {
         if self.recover_state.is_active() {
             return Err(ArrayError::Geometry("recovery in progress"));
@@ -1393,12 +1429,13 @@ impl<D: BlockDev> ArrayCore<D> {
 
         // Snapshot write generation BEFORE flushing so any write whose data
         // could land during/after `flush_all_writable` is unconditionally
-        // detected under the per-region stripe lock below (even if
-        // `dwell_ticks == 0`).
+        // detected synchronously before setting `clearing[r] = true` below
+        // (even if `dwell_ticks == 0`).
         let gen_before = self.dirty.borrow().current_write_gen();
 
         // Candidate pass (no locks): dirty on any strictly-HEALTHY parity log,
-        // not pinned unsettled, and idle past the dwell.
+        // no in-flight write or active clear on the region, not pinned
+        // unsettled, and idle past the dwell.
         let candidates: Vec<u64> = {
             let tracker = self.dirty.borrow();
             #[cfg(not(feature = "canary-rebuilding-parity-clear"))]
@@ -1410,7 +1447,10 @@ impl<D: BlockDev> ArrayCore<D> {
             let dirty = self.dirty_region_union();
             dirty
                 .ones()
-                .filter(|&r| tracker.is_candidate_for_clear(r, now, dwell_ticks))
+                .filter(|&r| {
+                    !self.clear_gate.is_busy(r)
+                        && tracker.is_candidate_for_clear(r, now, dwell_ticks)
+                })
                 .collect()
         };
         if candidates.is_empty() {
@@ -1433,18 +1473,15 @@ impl<D: BlockDev> ArrayCore<D> {
             return Ok(0);
         }
 
-        let gpr = self.layout.granules_per_region();
         let mut cleared = 0u64;
         for r in candidates {
-            // One region at a time: the stripe lock is all-or-nothing over
-            // one contiguous range (no hold-and-wait ⇒ no deadlock).
-            let _guard = self.locks.lock(r * gpr..(r + 1) * gpr).await;
+            // Re-check all preconditions synchronously (zero `.await` between
+            // checks and setting `clearing[r] = true`): skip if recovery
+            // started, unflushed failed data appeared, any write touched or
+            // pinned `r` since `gen_before`, or any write/clear is active on `r`.
             if self.recover_state.is_active() {
                 return Err(ArrayError::Geometry("recovery in progress"));
             }
-            // Re-check under the lock: skip if pinned unsettled, if any write
-            // touched this region since before our flush (handles `dwell == 0`
-            // and transient errors), or if re-stamped within the dwell.
             if self.has_unflushed_failed_data() {
                 return Ok(cleared);
             }
@@ -1455,6 +1492,9 @@ impl<D: BlockDev> ArrayCore<D> {
             {
                 continue;
             }
+            let Some(_clear_guard) = self.clear_gate.try_begin_clear(r) else {
+                continue;
+            };
             if self.clear_idle_region_on_parity(&proof, r).await? {
                 self.dirty.borrow_mut().on_region_cleared(r);
                 cleared += 1;
@@ -3677,5 +3717,258 @@ mod tests {
         smol::block_on(core.parity[1].as_healthy().unwrap().read(0, &mut q_after)).unwrap();
         assert_eq!(p_after.as_slice(), p_before.as_slice());
         assert_eq!(q_after.as_slice(), q_before.as_slice());
+    }
+
+    #[test]
+    fn set_now_ticks_stamps_writes_and_clear_idle_decoupled_from_range_lock() {
+        let (core, _d0) = make_array(2, 1);
+        smol::block_on(core.settle()).unwrap();
+
+        // Advance logical clock via `set_now_ticks` before writing (without any
+        // prior `clear_idle` call): the write is stamped at t=1000.
+        core.set_now_ticks(1000);
+        let mut w = AlignedBuf::new(4096);
+        w.as_mut_slice().fill(0x42);
+        smol::block_on(core.write(0, 0, &w)).unwrap();
+        assert!(core.dirty_region_union().get(0));
+
+        // At t=1050 with dwell=100, region 0 is NOT idle yet (1050 - 1000 < 100).
+        assert_eq!(smol::block_on(core.clear_idle(1050, 100)).unwrap(), 0);
+        assert!(core.dirty_region_union().get(0));
+
+        // Hold a RangeLock inside region 0 (e.g. concurrent scrub/degraded_read):
+        // decoupled `clear_idle` MUST STILL clear region 0 without blocking on `locks`!
+        let _stripe_lock = smol::block_on(core.locks.lock(0..1));
+        assert_eq!(smol::block_on(core.clear_idle(1100, 100)).unwrap(), 1);
+        assert!(!core.dirty_region_union().get(0));
+        drop(_stripe_lock);
+
+        // Conversely, while `RegionClearGate` marks region 0 as clearing, a
+        // guest write on region 0 parks before `mark_regions_dirty` and completes
+        // cleanly once the clear guard drops.
+        let clear_guard = core
+            .clear_gate
+            .try_begin_clear(0)
+            .expect("region 0 idle for clear");
+        let mut w_fut = Box::pin(core.write(0, 0, &w));
+        assert!(poll_once(w_fut.as_mut()).is_pending());
+        assert!(
+            !core.dirty_region_union().get(0),
+            "parked write must not mark_regions_dirty while clearing[0] is active"
+        );
+        // Stripe lock is NOT held by the parked writer!
+        assert_eq!(core.locks.locked_ranges(), 0);
+        drop(clear_guard);
+        smol::block_on(w_fut).unwrap();
+        assert!(core.dirty_region_union().get(0));
+    }
+
+    #[test]
+    fn retired_stats_keeps_array_stats_monotonic_across_data_and_parity_replace() {
+        let (core, d0) = make_array(2, 2);
+        let mut w = AlignedBuf::new(4096);
+        w.as_mut_slice().fill(0x77);
+        smol::block_on(core.write(0, 0, &w)).unwrap();
+
+        // Inject a transient read error on Data(0) so read_errors > 0 and last_error is populated.
+        d0.fail_read.set(Some(DevError::Io {
+            errno: 11,
+            transient: true,
+        }));
+        let mut rbuf = AlignedBuf::new(4096);
+        assert!(smol::block_on(core.read(0, 0, &mut rbuf)).is_err());
+        d0.fail_read.set(None);
+
+        // Fail and replace Data(0).
+        core.fail_disk(DiskRef::Data(0));
+        let d0_before = core.data[0].metrics();
+        assert!(d0_before.dev_writes > 0);
+        assert_eq!(d0_before.read_errors, 1);
+        assert_eq!(d0_before.failed, 1);
+        assert!(d0_before.last_error.is_some());
+        let stats_before_data_replace = core.stats();
+
+        core.replace_disk(DiskRef::Data(0), MemDev::with_align(32 * 1024, 4096), None)
+            .unwrap();
+        let d0_after = core.data[0].metrics();
+        assert_eq!(d0_after.dev_reads, 0);
+        assert_eq!(d0_after.dev_writes, 0);
+        assert_eq!(d0_after.read_errors, 0);
+        assert_eq!(d0_after.failed, 0);
+        assert_eq!(d0_after.last_error, None);
+        assert_eq!(d0_after.guest_reads, d0_before.guest_reads);
+        assert_eq!(d0_after.guest_writes, d0_before.guest_writes);
+        assert_eq!(core.stats(), stats_before_data_replace);
+        assert!(
+            smol::block_on(core.rebuild_step(100))
+                .unwrap()
+                .progress
+                .done
+        );
+
+        // Fail and replace Parity(0): intent_* and dev_* are archived into retired_stats.
+        core.fail_disk(DiskRef::Parity(0));
+        let p0_before = core.parity[0].metrics();
+        assert!(p0_before.intent_writes > 0);
+        assert!(p0_before.intent_write_bytes > 0);
+        assert_eq!(
+            p0_before.intent_bytes,
+            p0_before.intent_read_bytes + p0_before.intent_write_bytes
+        );
+        assert_eq!(p0_before.failed, 1);
+        let stats_before_parity_replace = core.stats();
+
+        let params = IntentParams::new([0x42; 16], [0x51; 16], 8192, 4);
+        let p_spare = MemDev::with_align(32 * 1024, 4096);
+        let i_spare = MemDev::with_align(params.device_len_required() as usize, 4096);
+        let log = smol::block_on(IntentLog::create(i_spare, params)).unwrap();
+        core.replace_disk(DiskRef::Parity(0), p_spare, Some(log))
+            .unwrap();
+
+        let p0_after = core.parity[0].metrics();
+        assert_eq!(p0_after.dev_reads, 0);
+        assert_eq!(p0_after.dev_writes, 0);
+        assert_eq!(p0_after.intent_reads, 0);
+        assert_eq!(p0_after.intent_writes, 0);
+        assert_eq!(p0_after.intent_bytes, 0);
+        assert_eq!(p0_after.intent_read_bytes, 0);
+        assert_eq!(p0_after.intent_write_bytes, 0);
+        assert_eq!(p0_after.failed, 0);
+        assert_eq!(core.stats(), stats_before_parity_replace);
+        assert_eq!(core.stats().disks_failed, 2);
+    }
+
+    #[test]
+    fn recover_step_granules_reports_live_progress_and_preserves_unrecoverable_unsettled() {
+        // 2D+1P array with 4 KiB granules, 16 KiB regions (4 granules/region), 32 KiB disks.
+        let disk_len = 32 * 1024usize;
+        let layout = ArrayLayout::new(4096, 16384, 2, 1).unwrap();
+        let params = IntentParams::new([0x42; 16], [0x51; 16], 16384, 2);
+        let ilen = params.device_len_required() as usize;
+
+        let d0 = MemDev::with_align(disk_len, 4096);
+        let d1 = MemDev::with_align(disk_len, 4096);
+        let p0 = MemDev::with_align(disk_len, 4096);
+        let i0 = MemDev::with_align(ilen, 4096);
+        let log0 = smol::block_on(IntentLog::create(i0, params)).unwrap();
+        let core = ArrayCore::new(
+            layout,
+            DEFAULT_IO_ALIGN,
+            dense_data(vec![d0.clone(), d1.clone()]),
+            dense_parity(vec![p0.clone()], vec![log0]),
+        )
+        .unwrap();
+
+        // Dirty BOTH regions (8 granules total).
+        let mut w = AlignedBuf::new(4096);
+        w.as_mut_slice().fill(0x55);
+        smol::block_on(core.write(0, 0, &w)).unwrap();
+        smol::block_on(core.write(0, 16384, &w)).unwrap();
+
+        // Plan call with 0 granules reports exact total_granules without completing.
+        let plan = smol::block_on(core.recover_step_granules(0)).unwrap();
+        assert!(!plan.progress.done);
+        assert_eq!(plan.progress.cursor, 0);
+        assert_eq!(plan.progress.total, 2);
+        assert_eq!(plan.total_granules, 8);
+        assert_eq!(plan.granules_rewritten, 0);
+
+        // Step 2 granules: halfway through region 0 -> live granules_rewritten == 2,
+        // region cursor still 0.
+        let s1 = smol::block_on(core.recover_step_granules(2)).unwrap();
+        assert!(!s1.progress.done);
+        assert_eq!(s1.progress.cursor, 0);
+        assert_eq!(s1.granules_rewritten, 2);
+        assert_eq!(s1.total_granules, 8);
+        assert_eq!(core.recovery_report(), Some(s1));
+
+        // Inject a transient read error on the next granule: retry must resume
+        // at granule 2 without double-counting granules 0..2.
+        d0.fail_read.set(Some(DevError::Io {
+            errno: 5,
+            transient: true,
+        }));
+        assert!(smol::block_on(core.recover_step_granules(2)).is_err());
+        d0.fail_read.set(None);
+        assert_eq!(core.recovery_report(), Some(s1));
+
+        // Step 3 granules: finishes region 0 (granules 2,3 -> cursor=1) and does
+        // granule 0 of region 1 (granules_rewritten=5).
+        let s2 = smol::block_on(core.recover_step_granules(3)).unwrap();
+        assert!(!s2.progress.done);
+        assert_eq!(s2.progress.cursor, 1);
+        assert_eq!(s2.granules_rewritten, 5);
+        assert_eq!(s2.total_granules, 8);
+
+        // Finish remaining 3 granules via recover_step_granules.
+        let s3 = smol::block_on(core.recover_step_granules(10)).unwrap();
+        assert!(s3.progress.done);
+        assert_eq!(s3.progress.cursor, 2);
+        assert_eq!(s3.granules_rewritten, 8);
+        assert_eq!(s3.total_granules, 8);
+        assert!(core.dirty_region_union().is_empty());
+        assert!(core.parity[0].was_clean_shutdown());
+
+        // Part B: Unrecoverable granule in batch 1 of a region MUST pin that
+        // region unsettled and prevent clearing its dirty bit even when batch 2
+        // completes the rest of the region cleanly!
+        // Build a ragged 2D+1P array where Data(0)=16 KiB (region 0 full) and
+        // Data(1)=8 KiB (first 2 granules of region 0); both Data(0) and Data(1)
+        // are Absent -> granules 0..2 have 2 missing shards (> P=1 -> unrecoverable!),
+        // while granules 2..4 only have Data(0) missing (Data(1) zero-extends -> recoverable!).
+        let params_b = IntentParams::new([0x43; 16], [0x52; 16], 16384, 1);
+        let p0_b = MemDev::with_align(16384, 4096);
+        let i0_b = MemDev::with_align(params_b.device_len_required() as usize, 4096);
+        let log_b = smol::block_on(IntentLog::create(i0_b, params_b)).unwrap();
+        smol::block_on(log_b.mark_dirty(0..1)).unwrap();
+        let deg = ArrayCore::new(
+            layout,
+            DEFAULT_IO_ALIGN,
+            vec![
+                DataMemberInit::Absent {
+                    slot: DataSlot::new(0).unwrap(),
+                    len_bytes: 16384,
+                    io_align: 4096,
+                },
+                DataMemberInit::Absent {
+                    slot: DataSlot::new(1).unwrap(),
+                    len_bytes: 8192,
+                    io_align: 4096,
+                },
+            ],
+            vec![ParityMemberInit::Healthy {
+                kind: ParityKind::P,
+                dev: p0_b,
+                intent: log_b,
+            }],
+        )
+        .unwrap();
+
+        // Batch 1 (2 granules): granules 0 and 1 are unrecoverable!
+        let b1 = smol::block_on(deg.recover_step_granules(2)).unwrap();
+        assert!(!b1.progress.done);
+        assert_eq!(b1.progress.cursor, 0);
+        assert_eq!(b1.granules_rewritten, 0);
+        assert_eq!(b1.unrecoverable_granules, 2);
+        assert_eq!(b1.total_granules, 4);
+
+        // Batch 2 (2 granules): granules 2 and 3 reconstruct cleanly, finishing region 0!
+        // Because batch 1 recorded `region_unrecoverable = true`, region 0 MUST
+        // stay pinned unsettled and dirty with `!was_clean_shutdown()`.
+        let b2 = smol::block_on(deg.recover_step_granules(2)).unwrap();
+        assert!(b2.progress.done);
+        assert_eq!(b2.progress.cursor, 1);
+        assert_eq!(b2.granules_rewritten, 2);
+        assert_eq!(b2.unrecoverable_granules, 2);
+        assert_eq!(b2.total_granules, 4);
+        assert!(
+            deg.dirty.borrow().is_unsettled(0),
+            "unrecoverable granule in earlier batch must keep region pinned unsettled"
+        );
+        assert!(
+            deg.dirty_region_union().get(0),
+            "dirty bit must NEVER be cleared on a region with an unrecoverable granule"
+        );
+        assert!(!deg.parity[0].was_clean_shutdown());
     }
 }
