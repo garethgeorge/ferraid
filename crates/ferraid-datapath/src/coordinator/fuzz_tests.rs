@@ -210,9 +210,8 @@ fn run_one_seed(seed: u64, ops: usize) {
                             .join(format!("fuzz_sp_{seed:x}_{spare_counter}.img"));
                         make_sparse(&spare, DISK_LEN);
                         if handle.replace(target_label.clone(), spare.clone()).is_ok() {
-                            disk_paths[idx] = spare;
                             // Optionally exercise pause/resume/cancel mid-flight.
-                            match rng.random_range(0..4u8) {
+                            let rep = match rng.random_range(0..4u8) {
                                 1 => {
                                     let _ =
                                         handle.job_control_rpc(OpKind::Rebuild, JobAction::Pause);
@@ -227,6 +226,7 @@ fn run_one_seed(seed: u64, ops: usize) {
                                         ),
                                         "unexpected rebuild outcome: {rep:?}"
                                     );
+                                    rep
                                 }
                                 2 => {
                                     let _ =
@@ -240,11 +240,16 @@ fn run_one_seed(seed: u64, ops: usize) {
                                         ),
                                         "unexpected cancel rebuild outcome: {rep:?}"
                                     );
+                                    rep
                                 }
                                 _ => {
                                     let rep = wait_rebuild_done(&handle);
                                     assert_eq!(rep.terminal, JobTerminalState::Succeeded);
+                                    rep
                                 }
+                            };
+                            if rep.terminal == JobTerminalState::Succeeded {
+                                disk_paths[idx] = spare;
                             }
                         }
                     }
@@ -325,9 +330,9 @@ fn run_one_seed(seed: u64, ops: usize) {
                 job: Some(OpKind::Rebuild)
             }
         ));
-        disk_paths[idx] = spare;
         let rep = wait_rebuild_done(&handle);
         assert_eq!(rep.terminal, JobTerminalState::Succeeded);
+        disk_paths[idx] = spare;
     }
 
     // Verify shadow + clean read-only verify + clean shutdown + reboot shadow check.
