@@ -33,6 +33,7 @@
 //!    replaces, crashes, offline grows, rebinds, and renames, and `verify`
 //!    reports 0 mismatches when healthy.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -80,6 +81,7 @@ const GRANULE: u64 = 4096;
 const REGION: u64 = 16 << 10;
 const BLOCK: usize = 4096;
 const SHADOW_LEN: usize = 64 * 1024;
+const DEFAULT_BASE_SEED: u64 = 0x11FE_C1C1_2026;
 const DEFAULT_SEEDS: usize = 12;
 const DEFAULT_OPS_PER_SEED: usize = 30;
 const MAX_DATA_DISKS: usize = 4;
@@ -96,7 +98,7 @@ fn parse_env_u64(var: &str) -> Option<u64> {
 }
 
 fn base_seed() -> u64 {
-    parse_env_u64("FERRAID_TEST_SEED").unwrap_or(0x11FE_C1C1_2026)
+    parse_env_u64("FERRAID_TEST_SEED").unwrap_or(DEFAULT_BASE_SEED)
 }
 
 fn seed_count() -> usize {
@@ -974,11 +976,14 @@ impl FuzzEnv {
         .expect("add_data_disks_with_cas must fail while Live/CrashedQuiesced");
         check_conflict("add_data_disks_with_cas", err, &ctx);
 
+        let some_parity = self.parity_labels()[0].clone();
+        let some_data = self.data_labels()[0].clone();
+
         // 4. remove_disk_with_cas
         let err = remove_disk_with_cas(
             &self.pool_name,
             &devs,
-            "parity-0",
+            &some_parity,
             false,
             &RemoveOptions {
                 host_config_dirs: self.host_dirs.clone(),
@@ -995,7 +1000,7 @@ impl FuzzEnv {
         let err = rebind_disks_with_cas(
             &self.pool_name,
             &devs,
-            &[("data-0".into(), spare.clone())],
+            &[(some_data, spare.clone())],
             &self.host_dirs,
             true,
             Some(&self.run_dir),
@@ -1006,9 +1011,9 @@ impl FuzzEnv {
 
         // 6. wipe_devices_for_pool_with_cas (when any member carries on-disk P2 metadata)
         if self.placement != ConfigPlacement::Host {
-            let p0 = self.members.get("parity-0").cloned().unwrap();
+            let p_dev = self.members.get(&some_parity).cloned().unwrap();
             let err = wipe_devices_for_pool_with_cas(
-                std::slice::from_ref(&p0),
+                std::slice::from_ref(&p_dev),
                 &self.pool_name,
                 &self.host_dirs,
                 Some(&self.run_dir),
@@ -1374,7 +1379,16 @@ impl FuzzEnv {
                 if !has_fault {
                     let ublk_path = ublk_json_path(&self.run_dir, self.pool_guid);
                     let mut tbl = read_ublk_table(&ublk_path).unwrap().unwrap();
-                    if rng.random_bool(0.5) {
+                    let inject_stale_hash = match self
+                        .stats
+                        .fault_stale_config_hash
+                        .cmp(&self.stats.fault_corrupt_ublk_semantic)
+                    {
+                        Ordering::Less => true,
+                        Ordering::Greater => false,
+                        Ordering::Equal => rng.random_bool(0.5),
+                    };
+                    if inject_stale_hash {
                         // Valid JSON & dev_ids with stale config_hash: valid
                         // for `down --force` cleanup, invalid for recovery.
                         tbl.config_hash = "de".repeat(16);
@@ -1413,7 +1427,17 @@ impl FuzzEnv {
             // Inject fault: fail UBLK_DEV_F_RECOVER_DEV on vdev 0 or mid-recovery vdev 1 (10%).
             76..=85 => {
                 if !has_fault && !prev_ids.is_empty() {
-                    let pick = if prev_ids.len() > 1 && rng.random_bool(0.5) {
+                    let choose_mid = prev_ids.len() > 1
+                        && match self
+                            .stats
+                            .fault_fail_recover_mid
+                            .cmp(&self.stats.fault_fail_recover_first)
+                        {
+                            Ordering::Less => true,
+                            Ordering::Greater => false,
+                            Ordering::Equal => rng.random_bool(0.5),
+                        };
+                    let pick = if choose_mid {
                         self.stats.fault_fail_recover_mid += 1;
                         1
                     } else {
@@ -1759,6 +1783,7 @@ impl FuzzEnv {
 
 #[test]
 fn pool_lifecycle_state_machine_fuzz() {
+    let is_default_seed = parse_env_u64("FERRAID_TEST_SEED").is_none();
     let master = base_seed();
     let n_seeds = seed_count();
     let mut totals = LifecycleStats::default();
@@ -1775,10 +1800,18 @@ fn pool_lifecycle_state_machine_fuzz() {
         "pool_lifecycle_fuzz: seeds={n_seeds} ops_per_seed={DEFAULT_OPS_PER_SEED} master={master:#x}\n{totals:#?}"
     );
 
-    // Ensure every major lifecycle transition and fault arm actually fired when
-    // running the default (or extended) seed sweep.
     if n_seeds >= DEFAULT_SEEDS {
+        // Core non-vacuity holds on every seed sweep.
         assert!(totals.boots_fresh > 0, "expected fresh boots");
+        assert!(totals.sigkills > 0, "expected sigkills");
+        assert!(totals.guest_writes > 0 && totals.guest_reads > 0);
+    }
+
+    // Default `cargo test` enforces zero dead arms across all transitions and
+    // fault branches; arbitrary `FERRAID_TEST_SEED` runs skip this canary to
+    // avoid Poisson-tail false positives on ~5%-probability Markov arms while
+    // still enforcing all 6 universal safety invariants on every step.
+    if is_default_seed && n_seeds >= DEFAULT_SEEDS {
         assert!(
             totals.boots_seamless_recovery > 0,
             "expected seamless SIGKILL recoveries"
@@ -1788,13 +1821,11 @@ fn pool_lifecycle_state_machine_fuzz() {
             "expected faulted recovery fallbacks"
         );
         assert!(totals.clean_downs > 0, "expected clean downs");
-        assert!(totals.sigkills > 0, "expected sigkills");
         assert!(totals.force_downs > 0, "expected force downs");
         assert!(
             totals.exclusivity_checks_live > 0 && totals.exclusivity_checks_quiesced > 0,
             "expected exclusivity checks in both Live and CrashedQuiesced"
         );
-        assert!(totals.guest_writes > 0 && totals.guest_reads > 0);
         assert!(totals.online_replaces_data > 0 && totals.online_replaces_parity > 0);
         assert!(totals.online_verifies > 0);
         assert!(totals.offline_renames > 0);
