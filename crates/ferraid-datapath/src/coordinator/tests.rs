@@ -2319,6 +2319,8 @@ pub(super) fn build_inprocess_coord_state(
         attached_vdevs: RefCell::new(Vec::new()),
         user_recovery_unavailable: Cell::new(false),
         ublk_json_path: RefCell::new(None),
+        telemetry_sampler: RefCell::new(ferraid_proto::telemetry::TelemetrySampler::new()),
+        rebuild_target: RefCell::new(None),
     })
 }
 
@@ -3435,6 +3437,8 @@ fn boot_recovery_sets_now_ticks_populates_parity_cover_and_reports_granule_progr
             attached_vdevs: RefCell::new(Vec::new()),
             user_recovery_unavailable: Cell::new(false),
             ublk_json_path: RefCell::new(None),
+            telemetry_sampler: RefCell::new(ferraid_proto::telemetry::TelemetrySampler::new()),
+            rebuild_target: RefCell::new(None),
         });
         let (ready_tx, ready_waiter) = boot_ready_channel().unwrap();
         state2.start_boot_recovery(false, false, None, ready_tx);

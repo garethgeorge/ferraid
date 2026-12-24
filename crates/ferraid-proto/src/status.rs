@@ -799,19 +799,48 @@ impl ArrayStatus {
         self.recent_jobs.iter().find(|j| j.kind() == kind)
     }
 
+    /// Cumulative IO error counts `(read_errors, write_errors, intent_errors)`
+    /// summed across currently active `members` (excluding errors archived in
+    /// `ArrayCore::retired_stats` from replaced disks).
+    pub fn active_member_errors(&self) -> (u64, u64, u64) {
+        self.members
+            .iter()
+            .fold((0u64, 0u64, 0u64), |(r, w, i), m| {
+                (
+                    r.saturating_add(m.metrics.read_errors),
+                    w.saturating_add(m.metrics.write_errors),
+                    i.saturating_add(m.metrics.intent_errors),
+                )
+            })
+    }
+
+    /// Total historical IO errors archived from replaced/retired disks
+    /// (`cumulative stats errors - active member errors`, saturating at zero).
+    pub fn retired_errors_total(&self) -> u64 {
+        let (active_r, active_w, active_i) = self.active_member_errors();
+        let active = active_r.saturating_add(active_w).saturating_add(active_i);
+        let cumulative = self
+            .stats
+            .read_errors
+            .saturating_add(self.stats.write_errors)
+            .saturating_add(self.stats.intent_errors);
+        cumulative.saturating_sub(active)
+    }
+
     /// Whether this [`ArrayStatus`] warrants operator attention (exit code `2`):
-    /// non-healthy state, any config-`failed` member, accumulated IO errors
-    /// (`read_errors + write_errors + intent_errors > 0`), non-empty
+    /// non-healthy state, any config-`failed` member, active member IO errors
+    /// (`active_member_errors()` sum `> 0`), non-empty
     /// `intent_degraded_members`, any active [`PoolWarning`], or any
     /// attention-worthy most-recent completed job per `OpKind` (recorded
     /// failure, shutdown interruption, verify mismatches, or unrecoverable
     /// recovery granules).
     pub fn needs_attention(&self) -> bool {
+        let (active_r, active_w, active_i) = self.active_member_errors();
         self.state != ArrayState::Healthy
             || !self.intent_degraded_members.is_empty()
             || !self.warnings.is_empty()
             || self.members.iter().any(|m| m.state == MemberState::Failed)
-            || self.stats.read_errors + self.stats.write_errors + self.stats.intent_errors > 0
+            || active_r.saturating_add(active_w).saturating_add(active_i) > 0
             || [
                 OpKind::Rebuild,
                 OpKind::Scrub,
@@ -1289,6 +1318,55 @@ mod tests {
         ));
         assert!(st.needs_attention());
         assert_eq!(st.outcome(), StatusOutcome::NeedsAttention);
+
+        // Replaced & cleanly rebuilt array: cumulative `stats` keeps retired
+        // errors monotonically while active members have 0 errors -> Healthy (0).
+        st.recent_jobs.clear();
+        st.members = vec![
+            MemberStatus {
+                guid: Guid([0x11; 16]),
+                role: MemberRole::Data,
+                state: MemberState::Ok,
+                dref: DiskRef::Data(0),
+                dev_path: "/dev/sda".into(),
+                health: DiskHealth::Healthy,
+                size_bytes: 1 << 20,
+                metrics: DiskMetrics::default(),
+                slot: 0,
+                failure_reason: None,
+            },
+            MemberStatus {
+                guid: Guid([0x22; 16]),
+                role: MemberRole::Parity,
+                state: MemberState::Ok,
+                dref: DiskRef::Parity(0),
+                dev_path: "/dev/sdb".into(),
+                health: DiskHealth::Healthy,
+                size_bytes: 1 << 20,
+                metrics: DiskMetrics::default(),
+                slot: 0,
+                failure_reason: None,
+            },
+        ];
+        st.stats.read_errors = 4;
+        st.stats.write_errors = 2;
+        st.stats.intent_errors = 1;
+        assert_eq!(st.active_member_errors(), (0, 0, 0));
+        assert_eq!(st.retired_errors_total(), 7);
+        assert!(!st.needs_attention());
+        assert_eq!(st.outcome(), StatusOutcome::Healthy);
+
+        // Active healthy member with transient IO error still warrants attention.
+        st.members[0].metrics.read_errors = 1;
+        st.members[1].metrics.intent_errors = 1;
+        assert_eq!(st.active_member_errors(), (1, 0, 1));
+        assert_eq!(st.retired_errors_total(), 5);
+        assert!(st.needs_attention());
+        assert_eq!(st.outcome(), StatusOutcome::NeedsAttention);
+
+        // Retired count saturates cleanly at 0 if active ever exceeds cumulative stats.
+        st.members[0].metrics.write_errors = 100;
+        assert_eq!(st.retired_errors_total(), 0);
     }
 
     #[test]

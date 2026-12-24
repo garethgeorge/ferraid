@@ -58,6 +58,27 @@ use crate::disk::rebuild_state::{rebuild_state_path, remove_rebuild_state, write
 use crate::io::metered_dev::{AtomicDiskTelemetry, MeteredUringDev};
 use crate::io::uring_dev::UringDev;
 
+struct ClearRebuildTargetOnDrop {
+    state: Rc<CoordState>,
+    dref: DiskRef,
+}
+
+impl ClearRebuildTargetOnDrop {
+    fn set(state: Rc<CoordState>, dref: DiskRef, dev_path: String) -> Self {
+        *state.rebuild_target.borrow_mut() = Some((dref, dev_path));
+        Self { state, dref }
+    }
+}
+
+impl Drop for ClearRebuildTargetOnDrop {
+    fn drop(&mut self) {
+        let mut guard = self.state.rebuild_target.borrow_mut();
+        if guard.as_ref().is_some_and(|(d, _)| *d == self.dref) {
+            *guard = None;
+        }
+    }
+}
+
 struct PreparedSpare {
     dev: UringDev,
     fanout_meta: Option<UringDev>,
@@ -229,8 +250,9 @@ impl ReplaceJob {
             .find(|&(d, _)| d == self.dref)
             .map(|(_, h)| h);
         if !matches!(health, Some(DiskHealth::Failed | DiskHealth::Absent)) {
+            let health_label = health.map_or("unknown", |h| h.name());
             return Err(format!(
-                "replace target '{}' is not failed (health: {health:?})",
+                "replace target '{}' is not failed (health: {health_label})",
                 self.disk
             ));
         }
@@ -435,7 +457,7 @@ impl ReplaceJob {
     async fn prep_and_swap(
         &self,
         target: VerifiedTarget<ReadWrite>,
-    ) -> Result<PreparedSpare, String> {
+    ) -> Result<(PreparedSpare, ClearRebuildTargetOnDrop), String> {
         self.check_target_failed().await?;
 
         let (has_config, reserve_tail_bytes) =
@@ -575,7 +597,13 @@ impl ReplaceJob {
             .borrow_mut()
             .insert(self.dref, Arc::clone(&self.spare_telem));
 
-        Ok(prepared)
+        let rebuild_target_guard = ClearRebuildTargetOnDrop::set(
+            Rc::clone(&self.state),
+            self.dref,
+            self.spare_path.clone(),
+        );
+
+        Ok((prepared, rebuild_target_guard))
     }
 
     async fn write_checkpoint(&self, prepared: &PreparedSpare, cursor: u64, clean_pause: bool) {
@@ -700,7 +728,7 @@ impl ReplaceJob {
         target: VerifiedTarget<ReadWrite>,
         on_accept: impl FnOnce(Result<(), String>),
     ) {
-        let prepared = match self.prep_and_swap(target).await {
+        let (prepared, rebuild_target_guard) = match self.prep_and_swap(target).await {
             Err(e) => {
                 let state = Rc::clone(&self.state);
                 drop(self);
@@ -708,7 +736,7 @@ impl ReplaceJob {
                 on_accept(Err(e));
                 return;
             }
-            Ok(prepared) => {
+            Ok((prepared, guard)) => {
                 self.state
                     .jobs
                     .rebuild
@@ -722,7 +750,7 @@ impl ReplaceJob {
                     },
                 );
                 on_accept(Ok(()));
-                prepared
+                (prepared, guard)
             }
         };
 
@@ -911,6 +939,7 @@ impl ReplaceJob {
             duration_ms: state.jobs.rebuild.elapsed_ms(),
             finished_at_unix_ms: now_unix_ms(),
         };
+        drop(rebuild_target_guard);
         state.finish_job(&state.jobs.rebuild, completed);
     }
 }
@@ -1026,6 +1055,8 @@ mod tests {
             attached_vdevs: RefCell::new(Vec::new()),
             user_recovery_unavailable: Cell::new(false),
             ublk_json_path: RefCell::new(None),
+            telemetry_sampler: RefCell::new(ferraid_proto::telemetry::TelemetrySampler::new()),
+            rebuild_target: RefCell::new(None),
         });
         (state, exe, reactor, channel, doorbell_buf)
     }
@@ -1221,6 +1252,91 @@ mod tests {
         });
         assert!(!rstate.exists());
         assert!(!intent.exists());
+        reactor.cancel_and_drain();
+    }
+
+    #[test]
+    fn clear_rebuild_target_guard_displays_spare_while_rebuilding_and_clears_on_drop() {
+        let fx = create_gpt_fixture_sized("rep_tgt", "reppool", 4 << 20, 16 << 10);
+        let (state, exe, reactor, channel, mut doorbell_buf) = make_state(&fx);
+        let orig_path = fx.d0.display().to_string();
+        let spare = fx._dir.path().join("spare_display.img");
+        let spare_str = spare.display().to_string();
+        make_sparse(&spare, 4 << 20);
+
+        // Healthy member rejects replace with human-readable lowercase health name.
+        let resolved = state.resolve("data-0").unwrap();
+        let check_err = drive_local(&exe, &reactor, &channel, &mut doorbell_buf, {
+            let job = ReplaceJob::new(
+                Rc::clone(&state),
+                ReplaceParams {
+                    disk: "data-0".into(),
+                    resolved,
+                    spare_path_buf: spare.clone(),
+                    self_replace: false,
+                    start_granule: 0,
+                    recompute_regions: Vec::new(),
+                    expected_payload_uuid: None,
+                    expected_meta_uuid: None,
+                    target_intent_part_uuid: None,
+                    resuming: false,
+                },
+            )
+            .unwrap();
+            async move { job.check_target_failed().await }
+        })
+        .unwrap_err();
+        assert!(
+            check_err.contains("(health: healthy)"),
+            "expected lowercase health name, got: {check_err}"
+        );
+
+        // Guard does not override dev_path when member is Healthy.
+        {
+            let _guard = ClearRebuildTargetOnDrop::set(
+                Rc::clone(&state),
+                DiskRef::Data(0),
+                spare_str.clone(),
+            );
+            state.publish_snapshot();
+            assert_eq!(state.peek.array_status().members[0].dev_path, orig_path);
+        }
+        assert!(state.rebuild_target.borrow().is_none());
+
+        // Fail data-0 and swap in a spare so DiskHealth becomes Rebuilding.
+        state.core.fail_disk(DiskRef::Data(0));
+        let spare_dev = UringDev::open(&spare, reactor.clone()).unwrap();
+        let metered = MeteredUringDev::with_telemetry(
+            spare_dev,
+            Arc::new(AtomicDiskTelemetry::new(state.boot.started_at)),
+            IoClass::Data,
+        );
+        state
+            .core
+            .replace_disk_at_cursor(DiskRef::Data(0), metered, None, 0)
+            .unwrap();
+
+        // While guard is alive and health == Rebuilding, snapshot exposes spare_str.
+        let unwind_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = ClearRebuildTargetOnDrop::set(
+                Rc::clone(&state),
+                DiskRef::Data(0),
+                spare_str.clone(),
+            );
+            state.publish_snapshot();
+            let st = state.peek.array_status();
+            assert_eq!(st.members[0].health, DiskHealth::Rebuilding);
+            assert_eq!(st.members[0].dev_path, spare_str);
+            panic!("simulated exit");
+        }));
+        assert!(unwind_res.is_err());
+        assert!(
+            state.rebuild_target.borrow().is_none(),
+            "RAII guard must clear rebuild_target even on unwind"
+        );
+        state.publish_snapshot();
+        assert_eq!(state.peek.array_status().members[0].dev_path, orig_path);
+
         reactor.cancel_and_drain();
     }
 }

@@ -28,6 +28,7 @@ use ferraid_proto::status::{
     ArrayEvent, ArrayState, ArrayStatus, EventKind, FailureReason, MemberStatus, MetadataStatus,
     PoolWarning, Severity,
 };
+use ferraid_proto::telemetry::MetricsSample;
 
 use super::CoordState;
 use super::mailbox::AttachedVdevBinding;
@@ -35,6 +36,11 @@ use crate::io::metered_dev::AtomicDiskTelemetry;
 
 /// Maximum retained events in the bounded coordinator event ring.
 pub const EVENT_RING_CAP: usize = 256;
+/// Maximum retained 1 s telemetry samples in the bounded coordinator history ring.
+pub const TELEMETRY_RING_CAP: usize = 120;
+/// Conservative serialized response budget (512 KiB) for `TelemetryHistory`
+/// frames so replies stay safely below IPC's 1 MiB `MAX_FRAME_BYTES`.
+const TELEMETRY_FRAME_BUDGET_BYTES: usize = 512 * 1024;
 
 /// Immutable point-in-time storage snapshot published atomically by
 /// `ferraid-coord` on transitions and 1 s housekeeping.
@@ -285,6 +291,7 @@ impl CoordState {
         let health = self.core.health();
         let disk_metrics = self.core.disk_metrics();
         let telem_map = self.dev_telemetry.borrow();
+        let rebuild_target = self.rebuild_target.borrow();
 
         let config_members = self.member_statuses();
         let mut members = Vec::with_capacity(config_members.len());
@@ -329,12 +336,20 @@ impl CoordState {
                 .cloned()
                 .unwrap_or_else(|| Arc::new(AtomicDiskTelemetry::new(self.boot.started_at)));
             disk_telemetry.push(telem);
+            let dev_path = if h == DiskHealth::Rebuilding
+                && let Some((target_dref, ref target_path)) = *rebuild_target
+                && target_dref == m.dref
+            {
+                target_path.clone()
+            } else {
+                m.dev_path
+            };
             members.push(MemberStatus {
                 guid: m.guid,
                 role: m.role,
                 state: m.state,
                 dref: m.dref,
-                dev_path: m.dev_path,
+                dev_path,
                 health: h,
                 size_bytes,
                 metrics,
@@ -500,6 +515,7 @@ struct PeekInner {
     started_at: Instant,
     boot_id: u64,
     events: Mutex<EventLog>,
+    telemetry: Mutex<VecDeque<MetricsSample>>,
     notify: event_listener::Event,
     alive: AtomicBool,
 }
@@ -521,6 +537,7 @@ impl PeekHandle {
                 started_at,
                 boot_id,
                 events: Mutex::new(EventLog::new(boot_id, started_at)),
+                telemetry: Mutex::new(VecDeque::with_capacity(TELEMETRY_RING_CAP.min(32))),
                 notify: event_listener::Event::new(),
                 alive: AtomicBool::new(true),
             }),
@@ -603,6 +620,62 @@ impl PeekHandle {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .recent(max)
+    }
+
+    /// Append one 1 s [`MetricsSample`] to the bounded telemetry history ring
+    /// (`CAP = 120`), evicting the oldest sample once full.
+    pub fn push_telemetry_sample(&self, sample: MetricsSample) {
+        let mut ring = self
+            .inner
+            .telemetry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if ring.len() >= TELEMETRY_RING_CAP {
+            ring.pop_front();
+        }
+        ring.push_back(sample);
+    }
+
+    /// Query bounded 1 s telemetry history samples in chronological order.
+    ///
+    /// Filters to `uptime_ms > since` when `since_uptime_ms` is `Some`, then
+    /// retains the newest matching samples capped by both `limit` and a 512 KiB
+    /// serialized frame-budget cap so responses never exceed `MAX_FRAME_BYTES`.
+    pub fn telemetry_history(
+        &self,
+        since_uptime_ms: Option<u64>,
+        limit: Option<usize>,
+    ) -> Vec<MetricsSample> {
+        let ring = self
+            .inner
+            .telemetry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut filtered: Vec<MetricsSample> = match since_uptime_ms {
+            Some(since) => ring
+                .iter()
+                .filter(|s| s.uptime_ms > since)
+                .cloned()
+                .collect(),
+            None => ring.iter().cloned().collect(),
+        };
+        if filtered.is_empty() {
+            return filtered;
+        }
+        let max_disk_count = filtered
+            .iter()
+            .map(|s| s.disk_rates.len())
+            .max()
+            .unwrap_or(0);
+        let max_bytes_per_sample = 400usize.saturating_add(max_disk_count.saturating_mul(260));
+        let safe_cap =
+            (TELEMETRY_FRAME_BUDGET_BYTES / max_bytes_per_sample).clamp(1, TELEMETRY_RING_CAP);
+        let effective_cap = limit.map_or(safe_cap, |l| l.min(safe_cap));
+        if filtered.len() > effective_cap {
+            let drop_n = filtered.len() - effective_cap;
+            filtered.drain(..drop_n);
+        }
+        filtered
     }
 
     /// Register a listener for new events or coordinator stop.
@@ -798,5 +871,106 @@ mod tests {
             evs[3].kind,
             EventKind::ConfigMirrorDegraded { .. }
         ));
+    }
+
+    #[test]
+    fn telemetry_ring_is_bounded_filters_since_uptime_and_enforces_frame_budget() {
+        use ferraid_proto::rpc::{RpcResponse, WireResponse};
+        use ferraid_proto::telemetry::{ArrayLiveTotals, DiskLiveRates, DiskOsRates};
+
+        let peek = PeekHandle::new(dummy_snapshot(1));
+        assert!(peek.telemetry_history(None, None).is_empty());
+
+        for i in 1..=(TELEMETRY_RING_CAP + 25) {
+            peek.push_telemetry_sample(MetricsSample {
+                uptime_ms: (i as u64) * 1_000,
+                dirty_regions: i as u64,
+                array_totals: ArrayLiveTotals {
+                    guest_read_iops: i as u64,
+                    ..Default::default()
+                },
+                disk_rates: vec![DiskOsRates::default(); 5],
+                vdev_rates: Vec::new(),
+            });
+        }
+
+        // Bounded at TELEMETRY_RING_CAP (oldest 25 evicted).
+        let all = peek.telemetry_history(None, None);
+        assert_eq!(all.len(), TELEMETRY_RING_CAP);
+        assert_eq!(all.first().unwrap().uptime_ms, 26_000);
+        assert_eq!(all.last().unwrap().uptime_ms, 145_000);
+
+        // `since_uptime_ms` strictly filters `uptime_ms > since`.
+        let since = peek.telemetry_history(Some(140_000), None);
+        assert_eq!(since.len(), 5);
+        assert_eq!(since.first().unwrap().uptime_ms, 141_000);
+        assert_eq!(since.last().unwrap().uptime_ms, 145_000);
+
+        // `limit` retains the newest matching samples; limit 0 returns empty.
+        let latest_two = peek.telemetry_history(None, Some(2));
+        assert_eq!(latest_two.len(), 2);
+        assert_eq!(latest_two[0].uptime_ms, 144_000);
+        assert_eq!(latest_two[1].uptime_ms, 145_000);
+        assert!(peek.telemetry_history(None, Some(0)).is_empty());
+
+        // 64-disk worst-case payload enforces 512 KiB budget (`safe_cap == 30`) and stays < 1 MiB.
+        let big_peek = PeekHandle::new(dummy_snapshot(1));
+        let busy_disk = DiskOsRates {
+            io: DiskLiveRates {
+                read_iops: u64::MAX,
+                write_iops: u64::MAX,
+                read_bps: u64::MAX,
+                write_bps: u64::MAX,
+                read_p50_us: Some(u64::MAX),
+                read_p99_us: Some(u64::MAX),
+                write_p50_us: Some(u64::MAX),
+                write_p99_us: Some(u64::MAX),
+            },
+            intent_writes_per_sec: u64::MAX,
+            intent_bps: u64::MAX,
+            intent_p99_us: Some(u64::MAX),
+        };
+        for i in 1..=TELEMETRY_RING_CAP {
+            big_peek.push_telemetry_sample(MetricsSample {
+                uptime_ms: (i as u64) * 1_000,
+                dirty_regions: 99,
+                array_totals: ArrayLiveTotals {
+                    guest_read_iops: u64::MAX,
+                    guest_write_iops: u64::MAX,
+                    guest_read_bps: u64::MAX,
+                    guest_write_bps: u64::MAX,
+                    dev_read_iops: u64::MAX,
+                    dev_write_iops: u64::MAX,
+                    dev_read_bps: u64::MAX,
+                    dev_write_bps: u64::MAX,
+                    intent_writes_per_sec: u64::MAX,
+                    intent_bps: u64::MAX,
+                    write_amp_x100: Some(u32::MAX),
+                    guest_p50_us: Some(u64::MAX),
+                    guest_p99_us: Some(u64::MAX),
+                    dev_p50_us: Some(u64::MAX),
+                    dev_p99_us: Some(u64::MAX),
+                },
+                disk_rates: vec![busy_disk; 64],
+                vdev_rates: Vec::new(),
+            });
+        }
+        let capped = big_peek.telemetry_history(None, Some(TELEMETRY_RING_CAP));
+        assert_eq!(capped.len(), 30);
+        assert_eq!(capped.first().unwrap().uptime_ms, 91_000);
+        assert_eq!(capped.last().unwrap().uptime_ms, 120_000);
+        let wire = WireResponse::new(
+            Some(1),
+            RpcResponse::TelemetryHistory {
+                boot_id: 7,
+                samples: capped,
+            },
+        );
+        let encoded = serde_json::to_vec(&wire).unwrap();
+        assert!(
+            encoded.len() < (1 << 20),
+            "64-disk TelemetryHistory reply must stay well under 1 MiB, got {} bytes",
+            encoded.len()
+        );
     }
 }

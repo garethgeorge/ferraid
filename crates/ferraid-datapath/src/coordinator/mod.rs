@@ -21,7 +21,9 @@ use ferraid_core::meta::{ArrayMeta, Guid, MemberRole, MemberState};
 use ferraid_proto::status::{
     ArrayState, EventKind, FailureReason, JobOutcome, MetadataStatus, Severity,
 };
-use ferraid_proto::telemetry::IoClass;
+use ferraid_proto::telemetry::{
+    DevIoClassHist, IoClass, LatencyHist, ObserveOutcome, TelemetrySampler,
+};
 
 use crate::io::metered_dev::{AtomicDiskTelemetry, MeteredUringDev};
 use crate::io::uring_dev::{UringDev, UringReactor};
@@ -58,7 +60,7 @@ pub use mailbox::{
 };
 use mailbox::{CloseOnDrop, DoorbellChannel, EventfdDoorbell, wake_doorbell};
 use peek::TransitionTracker;
-pub use peek::{CoreSnapshot, PeekHandle};
+pub use peek::{CoreSnapshot, PeekHandle, TELEMETRY_RING_CAP};
 
 type Dev = MeteredUringDev;
 type Core = ArrayCore<Dev>;
@@ -276,6 +278,8 @@ pub(crate) struct CoordState {
     pub(crate) attached_vdevs: RefCell<Vec<AttachedVdevBinding>>,
     pub(crate) user_recovery_unavailable: Cell<bool>,
     pub(crate) ublk_json_path: RefCell<Option<PathBuf>>,
+    pub(super) telemetry_sampler: RefCell<TelemetrySampler>,
+    pub(super) rebuild_target: RefCell<Option<(DiskRef, String)>>,
 }
 
 struct CoordCommitHooks<'a>(&'a CoordState);
@@ -667,6 +671,39 @@ impl CoordState {
         }
 
         self.publish_snapshot();
+        self.sample_telemetry_tick(now_ms);
+    }
+
+    /// Sample one 1 s delta telemetry tick from the latest published snapshot
+    /// and push genuine positive-dt samples into [`PeekHandle`]'s bounded ring.
+    pub(super) fn sample_telemetry_tick(&self, now_ms: u64) {
+        let snap = self.peek.snapshot();
+        let disk_hists: Vec<DevIoClassHist> = snap
+            .disk_telemetry
+            .iter()
+            .map(|t| t.hists_snapshot())
+            .collect();
+        let vdevs: Vec<(DiskRef, LatencyHist, LatencyHist, LatencyHist)> = snap
+            .vdevs
+            .iter()
+            .map(|v| {
+                let h = v.guest_telemetry.snapshot();
+                (v.dref, h.combined(), h.read, h.write)
+            })
+            .collect();
+        let outcome = self.telemetry_sampler.borrow_mut().observe_raw(
+            snap.boot_id,
+            now_ms,
+            snap.status.stats,
+            snap.status.dirty_regions,
+            &snap.status.members,
+            &disk_hists,
+            &vdevs,
+            false,
+        );
+        if let ObserveOutcome::Sampled(sample) = outcome {
+            self.peek.push_telemetry_sample(sample);
+        }
     }
 }
 
@@ -746,9 +783,12 @@ fn run(
         attached_vdevs: RefCell::new(Vec::new()),
         user_recovery_unavailable: Cell::new(false),
         ublk_json_path: RefCell::new(None),
+        telemetry_sampler: RefCell::new(TelemetrySampler::new()),
+        rebuild_target: RefCell::new(None),
     });
     state.sync_mirror_degraded();
     state.publish_snapshot();
+    state.sample_telemetry_tick(0);
 
     let _ = assembled_tx.send(Ok((boot.info, peek.clone())));
 

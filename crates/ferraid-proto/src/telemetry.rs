@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 use ferraid_core::array::ArrayStats;
 use ferraid_core::disk::DiskMetrics;
 
+pub use crate::sampler::{MetricsSample, ObserveOutcome, TelemetrySampler};
+
 // ---- LatencyHist & IoClass -------------------------------------------------
 
 /// 24-bucket log2-microsecond latency histogram.
@@ -349,9 +351,13 @@ pub struct DiskLiveRates {
     pub write_iops: u64,
     pub read_bps: u64,
     pub write_bps: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_p50_us: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_p99_us: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_p50_us: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_p99_us: Option<u64>,
 }
 
@@ -371,10 +377,15 @@ pub struct ArrayLiveTotals {
     pub intent_bps: u64,
     /// Total physical-write / guest-write amplification scaled by 100:
     /// `((dev_write_bps + intent_write_bps) * 100) / guest_write_bps` (`None` when `guest_write_bps == 0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_amp_x100: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest_p50_us: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest_p99_us: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dev_p50_us: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dev_p99_us: Option<u64>,
 }
 

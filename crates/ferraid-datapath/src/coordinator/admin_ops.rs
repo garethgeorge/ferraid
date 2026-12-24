@@ -17,6 +17,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use ferraid_core::array::{DiskHealth, OpKind, OpUnit, Progress, ScrubReport, VerifyReport};
+use ferraid_core::disk::CoreDiskError;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::meta::{Guid, MemberRole, MemberState, PayloadPartUuid};
 use ferraid_proto::rpc::{
@@ -359,8 +360,9 @@ impl CoordState {
                 .map(|(_, h)| h);
             if !matches!(health, Some(DiskHealth::Failed | DiskHealth::Absent)) {
                 state.jobs.rebuild.abort();
+                let health_label = health.map_or("unknown", |h| h.name());
                 reply(Err(format!(
-                    "replace target '{disk}' is not failed (health: {health:?})"
+                    "replace target '{disk}' is not failed (health: {health_label})"
                 )));
                 return;
             }
@@ -1065,7 +1067,7 @@ impl CoordState {
                     .iter()
                     .find(|&&(d, _)| d == m.dref)
                     .and_then(|&(_, mm)| mm.last_error)
-                    .map(|ce| format!("{ce:?}"));
+                    .map(format_core_disk_error);
                 let label = m.label();
                 (m.guid, label, err_str)
             })
@@ -1114,6 +1116,20 @@ impl CoordState {
             }
         });
     }
+}
+
+/// Format a [`CoreDiskError`] for operator-facing events, attaching the OS
+/// error string via safe [`std::io::Error::from_raw_os_error`] when an errno is
+/// present.
+fn format_core_disk_error(ce: CoreDiskError) -> String {
+    let Some(code) = ce.errno else {
+        return ce.to_string();
+    };
+    let os_err = std::io::Error::from_raw_os_error(code);
+    let base = ce.to_string();
+    let suffix = format!(" (errno {code})");
+    let prefix = base.strip_suffix(&suffix).unwrap_or(&base);
+    format!("{prefix}: {os_err}")
 }
 
 struct OwnedOnlinePlanInputs {
@@ -1495,5 +1511,56 @@ mod tests {
         )
         .expect("reattach with recorded dev_path should plan cleanly");
         assert_eq!(reattach.config_seqno, 7);
+    }
+
+    #[test]
+    fn format_core_disk_error_uses_os_error_for_errno_and_display_without_errno() {
+        use ferraid_core::disk::metrics::{DevErrorClass, IoOpKind};
+
+        let eio = format_core_disk_error(CoreDiskError {
+            op: IoOpKind::Read,
+            offset: 64 * 1024,
+            errno: Some(libc::EIO),
+            class: DevErrorClass::Fatal,
+        });
+        assert!(
+            eio.starts_with("read error @ 64 KiB: "),
+            "unexpected EIO text: {eio}"
+        );
+        assert!(
+            eio.contains("os error 5"),
+            "missing OS errno detail in: {eio}"
+        );
+        assert!(
+            !eio.contains("CoreDiskError {"),
+            "must not emit Debug syntax: {eio}"
+        );
+
+        let eagain = format_core_disk_error(CoreDiskError {
+            op: IoOpKind::Write,
+            offset: 4096,
+            errno: Some(libc::EAGAIN),
+            class: DevErrorClass::Transient,
+        });
+        assert!(
+            eagain.starts_with("transient write error @ 4 KiB: "),
+            "unexpected EAGAIN text: {eagain}"
+        );
+
+        let dead = format_core_disk_error(CoreDiskError {
+            op: IoOpKind::Read,
+            offset: 64 * 1024,
+            errno: None,
+            class: DevErrorClass::Fatal,
+        });
+        assert_eq!(dead, "read error @ 64 KiB (device dead)");
+
+        let invalid = format_core_disk_error(CoreDiskError {
+            op: IoOpKind::Flush,
+            offset: 512,
+            errno: None,
+            class: DevErrorClass::InvalidRange,
+        });
+        assert_eq!(invalid, "flush error @ 512 B (invalid range)");
     }
 }

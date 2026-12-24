@@ -802,6 +802,65 @@ fn sample_rpc_payloads() -> Vec<Vec<u8>> {
     ] {
         out.push(serde_json::to_vec(&WireResponse::new(Some(1), resp)).expect("serialize resp"));
     }
+
+    for req in [
+        RpcRequest::TelemetryHistory {
+            since_uptime_ms: None,
+            limit: None,
+        },
+        RpcRequest::TelemetryHistory {
+            since_uptime_ms: Some(10_000),
+            limit: Some(60),
+        },
+    ] {
+        out.push(serde_json::to_vec(&WireRequest::new(req)).expect("serialize wire request"));
+    }
+    out.push(
+        serde_json::to_vec(&WireResponse::new(
+            Some(1),
+            RpcResponse::TelemetryHistory {
+                boot_id: 99,
+                samples: vec![ferraid_proto::telemetry::MetricsSample {
+                    uptime_ms: 42_000,
+                    dirty_regions: 2,
+                    array_totals: ferraid_proto::telemetry::ArrayLiveTotals {
+                        guest_read_iops: 100,
+                        guest_write_iops: 50,
+                        guest_read_bps: 409_600,
+                        guest_write_bps: 204_800,
+                        dev_read_iops: 150,
+                        dev_write_iops: 100,
+                        dev_read_bps: 614_400,
+                        dev_write_bps: 409_600,
+                        intent_writes_per_sec: 8,
+                        intent_bps: 32_768,
+                        write_amp_x100: Some(216),
+                        guest_p50_us: Some(500),
+                        guest_p99_us: Some(4_000),
+                        dev_p50_us: Some(250),
+                        dev_p99_us: Some(2_000),
+                    },
+                    disk_rates: vec![ferraid_proto::telemetry::DiskOsRates {
+                        io: ferraid_proto::telemetry::DiskLiveRates {
+                            read_iops: 100,
+                            write_iops: 50,
+                            read_bps: 409_600,
+                            write_bps: 204_800,
+                            read_p50_us: Some(250),
+                            read_p99_us: Some(1_500),
+                            write_p50_us: Some(300),
+                            write_p99_us: Some(2_000),
+                        },
+                        intent_writes_per_sec: 8,
+                        intent_bps: 32_768,
+                        intent_p99_us: Some(600),
+                    }],
+                    vdev_rates: Vec::new(),
+                }],
+            },
+        ))
+        .expect("serialize resp"),
+    );
     out
 }
 

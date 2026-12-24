@@ -129,6 +129,50 @@ impl CoreDiskError {
     }
 }
 
+fn fmt_offset_bytes(f: &mut fmt::Formatter<'_>, bytes: u64) -> fmt::Result {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const TIB: u64 = 1024 * 1024 * 1024 * 1024;
+
+    let (unit, label) = if bytes >= TIB {
+        (TIB, "TiB")
+    } else if bytes >= GIB {
+        (GIB, "GiB")
+    } else if bytes >= MIB {
+        (MIB, "MiB")
+    } else if bytes >= KIB {
+        (KIB, "KiB")
+    } else {
+        return write!(f, "{bytes} B");
+    };
+
+    if bytes.is_multiple_of(unit) {
+        write!(f, "{} {label}", bytes / unit)
+    } else {
+        write!(f, "{:.1} {label}", bytes as f64 / unit as f64)
+    }
+}
+
+impl fmt::Display for CoreDiskError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if matches!(self.class, DevErrorClass::Transient) {
+            f.write_str("transient ")?;
+        }
+        write!(f, "{} error @ ", self.op)?;
+        fmt_offset_bytes(f, self.offset)?;
+        match (self.class, self.errno) {
+            (DevErrorClass::InvalidRange, Some(errno)) => {
+                write!(f, " (invalid range, errno {errno})")
+            }
+            (DevErrorClass::InvalidRange, None) => f.write_str(" (invalid range)"),
+            (_, Some(errno)) => write!(f, " (errno {errno})"),
+            (DevErrorClass::Fatal, None) => f.write_str(" (device dead)"),
+            (DevErrorClass::Transient, None) => Ok(()),
+        }
+    }
+}
+
 /// Cumulative per-disk activity counters across guest, physical device, and
 /// write-intent log layers.
 ///
@@ -368,5 +412,62 @@ mod tests {
         assert_eq!(IoOpKind::IntentRead.to_string(), "intent_read");
         assert_eq!(IoOpKind::IntentWrite.to_string(), "intent_write");
         assert_eq!(IoOpKind::IntentFlush.to_string(), "intent_flush");
+    }
+
+    #[test]
+    fn core_disk_error_display_formats_offset_class_and_errno() {
+        let fatal_errno = CoreDiskError {
+            op: IoOpKind::Read,
+            offset: 64 * 1024,
+            errno: Some(5),
+            class: DevErrorClass::Fatal,
+        };
+        assert_eq!(fatal_errno.to_string(), "read error @ 64 KiB (errno 5)");
+
+        let transient_errno = CoreDiskError {
+            op: IoOpKind::Read,
+            offset: 64 * 1024,
+            errno: Some(11),
+            class: DevErrorClass::Transient,
+        };
+        assert_eq!(
+            transient_errno.to_string(),
+            "transient read error @ 64 KiB (errno 11)"
+        );
+
+        let dead = CoreDiskError {
+            op: IoOpKind::Write,
+            offset: 3 * 512 * 1024,
+            errno: None,
+            class: DevErrorClass::Fatal,
+        };
+        assert_eq!(dead.to_string(), "write error @ 1.5 MiB (device dead)");
+
+        let invalid = CoreDiskError {
+            op: IoOpKind::IntentWrite,
+            offset: 512,
+            errno: None,
+            class: DevErrorClass::InvalidRange,
+        };
+        assert_eq!(
+            invalid.to_string(),
+            "intent_write error @ 512 B (invalid range)"
+        );
+
+        let exact_gib = CoreDiskError {
+            op: IoOpKind::Flush,
+            offset: 2 * 1024 * 1024 * 1024,
+            errno: Some(5),
+            class: DevErrorClass::Fatal,
+        };
+        assert_eq!(exact_gib.to_string(), "flush error @ 2 GiB (errno 5)");
+
+        let zero_off = CoreDiskError {
+            op: IoOpKind::Read,
+            offset: 0,
+            errno: None,
+            class: DevErrorClass::Fatal,
+        };
+        assert_eq!(zero_off.to_string(), "read error @ 0 B (device dead)");
     }
 }

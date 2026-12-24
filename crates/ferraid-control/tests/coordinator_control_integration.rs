@@ -89,6 +89,13 @@ impl IpcHandler for PeekCoordIpcHandler {
                     })
                 }
             }
+            RpcRequest::TelemetryHistory {
+                since_uptime_ms,
+                limit,
+            } => HandlerAction::Reply(RpcResponse::TelemetryHistory {
+                boot_id: self.peek.boot_id(),
+                samples: self.peek.telemetry_history(since_uptime_ms, limit),
+            }),
             other => HandlerAction::Reply(RpcResponse::Error {
                 code: RpcErrorCode::InvalidRequest,
                 message: format!("unsupported test op: {other:?}"),
@@ -401,6 +408,72 @@ fn events_long_poll_over_ipc_wakes_immediately_when_verify_and_scrub_finish() {
     let after_scrub = build_status_info(&boot.peek);
     assert!(after_scrub.status.ops.is_empty());
     assert!(after_scrub.status.last_job(OpKind::Scrub).is_some());
+
+    server.shutdown().unwrap();
+    stop_clean(boot);
+}
+
+#[test]
+fn daemon_housekeeping_populates_telemetry_history_over_ipc() {
+    let fx = create_gpt_fixture("thpool");
+    let mut opts = StartOptions::for_pool("thpool");
+    opts.host_config_dirs = vec![fx.pools_dir.clone()];
+    let boot = spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], opts).unwrap();
+    boot.waiter.wait().unwrap();
+
+    let sock_dir = ShortSockDir::new("thpool");
+    let server = ipc::serve(
+        sock_dir.sock(),
+        None,
+        PeekCoordIpcHandler {
+            peek: boot.peek.clone(),
+        },
+    )
+    .unwrap();
+    let client = IpcClient::new(sock_dir.sock());
+
+    // Drive real writes so the next 1 s housekeeping tick records non-zero rates.
+    for i in 0..8u64 {
+        assert_eq!(write_vdev(&boot.handle, 0, i * 4096, 0x5A, 4096), 4096);
+    }
+    assert_eq!(flush_vdev(&boot.handle, 0), 0);
+
+    // Wait up to 4 s for at least one housekeeping-driven sample to appear.
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let reply = loop {
+        let rep = client.telemetry_history(None, Some(120)).unwrap();
+        if !rep.samples.is_empty() {
+            break rep;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected coordinator housekeeping tick to populate telemetry_history"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    assert_eq!(reply.boot_id, boot.boot_id);
+    let sample = reply.samples.last().unwrap();
+    assert!(sample.uptime_ms > 0);
+    assert_eq!(sample.disk_rates.len(), 3);
+    assert!(
+        sample.vdev_rates.is_empty(),
+        "daemon history samples must omit per-vdev rates"
+    );
+    assert!(
+        reply
+            .samples
+            .iter()
+            .any(|s| s.array_totals.dev_write_bps > 0),
+        "expected non-zero dev_write_bps in daemon history: {:?}",
+        reply.samples
+    );
+
+    // `since_uptime_ms` strictly filters out already-seen ticks.
+    let empty = client
+        .telemetry_history(Some(sample.uptime_ms), None)
+        .unwrap();
+    assert!(empty.samples.is_empty());
 
     server.shutdown().unwrap();
     stop_clean(boot);

@@ -332,6 +332,13 @@ impl IpcHandler for PoolIpcHandler {
                     })
                 }
             }
+            RpcRequest::TelemetryHistory {
+                since_uptime_ms,
+                limit,
+            } => HandlerAction::Reply(RpcResponse::TelemetryHistory {
+                boot_id: self.peek.boot_id(),
+                samples: self.peek.telemetry_history(since_uptime_ms, limit),
+            }),
             RpcRequest::Stop { force, .. } => {
                 if !force && !self.stopping.load(Ordering::Acquire) {
                     let snap = self.peek.snapshot();

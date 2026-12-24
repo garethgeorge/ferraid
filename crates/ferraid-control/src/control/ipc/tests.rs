@@ -106,6 +106,13 @@ impl IpcHandler for PeekEventsTestHandler {
                     })
                 }
             }
+            RpcRequest::TelemetryHistory {
+                since_uptime_ms,
+                limit,
+            } => HandlerAction::Reply(RpcResponse::TelemetryHistory {
+                boot_id: self.peek.boot_id(),
+                samples: self.peek.telemetry_history(since_uptime_ms, limit),
+            }),
             RpcRequest::Scrub { verify_only } => HandlerAction::Reply(RpcResponse::Accepted {
                 job: Some(if verify_only {
                     OpKind::Verify
@@ -130,6 +137,10 @@ fn test_handler(req: RpcRequest) -> RpcResponse {
             latest_seq: 0,
             missed: 0,
             boot_id: 1,
+        },
+        RpcRequest::TelemetryHistory { .. } => RpcResponse::TelemetryHistory {
+            boot_id: 1,
+            samples: Vec::new(),
         },
         RpcRequest::Scrub { verify_only } => RpcResponse::Accepted {
             job: Some(if verify_only {
@@ -410,6 +421,7 @@ fn observer_socket_enforces_read_only_allowlist_and_role() {
                 RpcRequest::Ping => "ping",
                 RpcRequest::Status => "status",
                 RpcRequest::Events { .. } => "events",
+                RpcRequest::TelemetryHistory { .. } => "telemetry_history",
                 RpcRequest::Scrub { .. } => "scrub",
                 RpcRequest::JobControl { .. } => "job_control",
                 RpcRequest::Stop { .. } => "stop",
@@ -449,6 +461,17 @@ fn observer_socket_enforces_read_only_allowlist_and_role() {
         )
         .unwrap(),
         RpcResponse::Events { .. }
+    ));
+    assert!(matches!(
+        request(
+            &mon_sock,
+            &RpcRequest::TelemetryHistory {
+                since_uptime_ms: None,
+                limit: Some(120),
+            }
+        )
+        .unwrap(),
+        RpcResponse::TelemetryHistory { .. }
     ));
 
     // Observer rejects ALL mutating/admin RPCs with PermissionDenied before reaching handler.
@@ -508,6 +531,7 @@ fn observer_socket_enforces_read_only_allowlist_and_role() {
             (SocketRole::Observer, "ping"),
             (SocketRole::Observer, "status"),
             (SocketRole::Observer, "events"),
+            (SocketRole::Observer, "telemetry_history"),
             (SocketRole::Admin, "ping"),
             (SocketRole::Admin, "scrub"),
             (SocketRole::Admin, "job_control"),
@@ -1475,6 +1499,13 @@ mod multiclient_stress {
                             })
                         }
                     }
+                    RpcRequest::TelemetryHistory {
+                        since_uptime_ms,
+                        limit,
+                    } => HandlerAction::Reply(RpcResponse::TelemetryHistory {
+                        boot_id: self.peek.boot_id(),
+                        samples: self.peek.telemetry_history(since_uptime_ms, limit),
+                    }),
                     _ => unreachable!("non-read-only variant in read-only branch"),
                 };
             }
@@ -2518,4 +2549,53 @@ fn mon_sock_warning_wording_names_ferraid_mon_and_root_only_mode() {
             && chgrp.contains(&mon_path.display().to_string()),
         "unexpected chgrp warning: {chgrp}"
     );
+}
+
+#[test]
+fn telemetry_history_roundtrips_over_observer_and_admin_sockets() {
+    use ferraid_proto::telemetry::{ArrayLiveTotals, MetricsSample};
+
+    let admin_sock = sock_path("th_admin");
+    let mon_sock = sock_path("th_mon");
+    let peek = sample_peek(4242, "th-pool");
+    for i in 1..=5u64 {
+        peek.push_telemetry_sample(MetricsSample {
+            uptime_ms: i * 1_000,
+            dirty_regions: i,
+            array_totals: ArrayLiveTotals {
+                guest_read_iops: i * 10,
+                guest_p99_us: Some(i * 100),
+                ..Default::default()
+            },
+            disk_rates: Vec::new(),
+            vdev_rates: Vec::new(),
+        });
+    }
+
+    let server = serve(
+        &admin_sock,
+        Some((&mon_sock, None)),
+        PeekEventsTestHandler::new(peek),
+    )
+    .unwrap();
+
+    // Observer socket (`mon.sock`) permits TelemetryHistory and filters cleanly.
+    let ro = IpcClient::new(&mon_sock)
+        .telemetry_history(Some(2_000), Some(2))
+        .unwrap();
+    assert_eq!(ro.boot_id, 4242);
+    assert_eq!(ro.samples.len(), 2);
+    assert_eq!(ro.samples[0].uptime_ms, 4_000);
+    assert_eq!(ro.samples[1].uptime_ms, 5_000);
+    assert_eq!(ro.samples[1].array_totals.guest_p99_us, Some(500));
+
+    // Admin socket returns all 5 samples when unfiltered.
+    let admin = IpcClient::new(&admin_sock)
+        .telemetry_history(None, None)
+        .unwrap();
+    assert_eq!(admin.boot_id, 4242);
+    assert_eq!(admin.samples.len(), 5);
+    assert_eq!(admin.samples[0].uptime_ms, 1_000);
+
+    server.shutdown().unwrap();
 }

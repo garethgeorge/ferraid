@@ -8,7 +8,7 @@
 //!   fails) serves read-only observability as [`SocketRole::Observer`].
 //!   Authorization is enforced by kernel filesystem permissions at `connect(2)`
 //!   time, plus a defense-in-depth read-only allowlist (`Ping`, `Status`,
-//!   `Events`) on [`SocketRole::Observer`] dispatch.
+//!   `Events`, `TelemetryHistory`) on [`SocketRole::Observer`] dispatch.
 //! - **Independent connection caps:** `admin.sock` ([`MAX_ADMIN_CONNS`] = 16)
 //!   and `mon.sock` ([`MAX_MON_CONNS`] = 48) maintain separate active-connection
 //!   budgets on the single `smol` reactor thread so observer traffic can never
@@ -21,9 +21,10 @@
 //!   BEFORE decoding `RpcRequest` variants, returning
 //!   [`RpcErrorCode::UnsupportedVersion`] on mismatch.
 //! - **Inline reads, offloaded mutations, stateless long-polling:** Non-blocking
-//!   read-only ops (`Ping`, `Status`, `Events`) execute inline on the `smol`
-//!   reactor thread, while potentially blocking/mutating admin ops (`Scrub`,
-//!   `JobControl`, `Execute`, `Stop`, `PreviewPlan`) run on `smol::unblock`.
+//!   read-only ops (`Ping`, `Status`, `Events`, `TelemetryHistory`) execute
+//!   inline on the `smol` reactor thread, while potentially blocking/mutating
+//!   admin ops (`Scrub`, `JobControl`, `Execute`, `Stop`, `PreviewPlan`) run on
+//!   `smol::unblock`.
 //!   `Events` long-polls park cleanly on [`PeekHandle::listen_events`] +
 //!   `smol::Timer` without per-client queues, clamping waits to
 //!   [`MAX_LONG_POLL_WAIT`] (`30 s`).
@@ -36,7 +37,7 @@ mod tests;
 #[cfg(test)]
 pub(crate) use client::request_read_only;
 pub(crate) use client::request_read_only_timeout;
-pub use client::{EventsReply, IpcClient, plan_and_execute, request};
+pub use client::{EventsReply, IpcClient, TelemetryHistoryReply, plan_and_execute, request};
 pub use reactor::{HandlerAction, IpcHandler, IpcServer, SocketRole, serve, serve_fn};
 
 use std::future::Future;
@@ -73,6 +74,7 @@ pub(crate) const fn request_kind(req: &RpcRequest) -> &'static str {
         RpcRequest::Ping => "ping",
         RpcRequest::Status => "status",
         RpcRequest::Events { .. } => "events",
+        RpcRequest::TelemetryHistory { .. } => "telemetry_history",
         RpcRequest::Scrub { .. } => "scrub",
         RpcRequest::JobControl { .. } => "job_control",
         RpcRequest::Stop { .. } => "stop",
@@ -88,6 +90,7 @@ pub const fn response_kind(resp: &RpcResponse) -> &'static str {
         RpcResponse::Pong => "pong",
         RpcResponse::Status(_) => "status",
         RpcResponse::Events { .. } => "events",
+        RpcResponse::TelemetryHistory { .. } => "telemetry_history",
         RpcResponse::Plan(_) => "plan",
         RpcResponse::Accepted { .. } => "accepted",
         RpcResponse::Ok => "ok",

@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use ferraid_core::array::OpKind;
 use ferraid_proto::rpc::{
-    ActionPlan, ArrayEvent, ConfirmFlags, JobAction, PROTOCOL_VERSION, PlanAction, RpcRequest,
-    RpcResponse, StatusInfo, WireRequest, WireResponse,
+    ActionPlan, ArrayEvent, ConfirmFlags, JobAction, MetricsSample, PROTOCOL_VERSION, PlanAction,
+    RpcRequest, RpcResponse, StatusInfo, WireRequest, WireResponse,
 };
 
 use super::{
@@ -25,6 +25,13 @@ pub struct EventsReply {
     pub latest_seq: u64,
     pub missed: u64,
     pub boot_id: u64,
+}
+
+/// Decoded reply returned by [`IpcClient::telemetry_history`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TelemetryHistoryReply {
+    pub boot_id: u64,
+    pub samples: Vec<MetricsSample>,
 }
 
 fn classify_connect_io(path: &Path, err: io::Error) -> RpcClientError {
@@ -304,6 +311,27 @@ impl IpcClient {
                     missed,
                     boot_id,
                 }),
+                _ => None,
+            },
+        )
+    }
+
+    /// Query bounded daemon-side 1 s telemetry history samples.
+    pub fn telemetry_history(
+        &self,
+        since_uptime_ms: Option<u64>,
+        limit: Option<usize>,
+    ) -> Result<TelemetryHistoryReply, RpcClientError> {
+        Self::expect(
+            self.call(&RpcRequest::TelemetryHistory {
+                since_uptime_ms,
+                limit,
+            })?,
+            "telemetry_history",
+            |r| match r {
+                RpcResponse::TelemetryHistory { boot_id, samples } => {
+                    Some(TelemetryHistoryReply { boot_id, samples })
+                }
                 _ => None,
             },
         )

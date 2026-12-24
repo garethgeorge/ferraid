@@ -13,7 +13,7 @@ pub use crate::status::{
     ArrayEvent, EventKind, FailureReason, Severity, StatusInfo, StopPhaseKind, VdevMount,
     VdevStatus,
 };
-pub use crate::telemetry::{ArrayLiveTotals, LatencyHist};
+pub use crate::telemetry::{ArrayLiveTotals, LatencyHist, MetricsSample};
 use ferraid_core::array::OpKind;
 use ferraid_core::meta::{ConfigPlacement, Guid};
 
@@ -358,6 +358,12 @@ pub enum RpcRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         wait_ms: Option<u64>,
     },
+    TelemetryHistory {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since_uptime_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
 
     // --- Admin (mutating) ---
     Scrub {
@@ -394,7 +400,10 @@ impl RpcRequest {
     pub const fn is_read_only(&self) -> bool {
         matches!(
             self,
-            RpcRequest::Ping | RpcRequest::Status | RpcRequest::Events { .. }
+            RpcRequest::Ping
+                | RpcRequest::Status
+                | RpcRequest::Events { .. }
+                | RpcRequest::TelemetryHistory { .. }
         )
     }
 }
@@ -413,6 +422,10 @@ pub enum RpcResponse {
         missed: u64,
         #[serde(default)]
         boot_id: u64,
+    },
+    TelemetryHistory {
+        boot_id: u64,
+        samples: Vec<MetricsSample>,
     },
     Plan(ActionPlan),
     Accepted {
@@ -494,6 +507,14 @@ mod tests {
                 limit: Some(50),
                 wait_ms: Some(15_000),
             },
+            RpcRequest::TelemetryHistory {
+                since_uptime_ms: None,
+                limit: None,
+            },
+            RpcRequest::TelemetryHistory {
+                since_uptime_ms: Some(10_000),
+                limit: Some(120),
+            },
             RpcRequest::Scrub { verify_only: false },
             RpcRequest::Scrub { verify_only: true },
             RpcRequest::JobControl {
@@ -557,6 +578,14 @@ mod tests {
             assert_eq!(parsed.id, Some(i as u64));
         }
 
+        assert!(
+            RpcRequest::TelemetryHistory {
+                since_uptime_ms: None,
+                limit: Some(120),
+            }
+            .is_read_only()
+        );
+
         // Future unknown version decodes WireHeader cleanly without failing on payload.
         let future = r#"{"protocol_version":99,"id":7,"op":"future_rpc","foo":123}"#;
         let hdr: WireHeader = serde_json::from_str(future).unwrap();
@@ -597,6 +626,20 @@ mod tests {
                 latest_seq: 2,
                 missed: 3,
                 boot_id: 100,
+            },
+            RpcResponse::TelemetryHistory {
+                boot_id: 100,
+                samples: vec![MetricsSample {
+                    uptime_ms: 42_000,
+                    dirty_regions: 1,
+                    array_totals: ArrayLiveTotals {
+                        guest_read_iops: 50,
+                        guest_p99_us: Some(1_024),
+                        ..Default::default()
+                    },
+                    disk_rates: Vec::new(),
+                    vdev_rates: Vec::new(),
+                }],
             },
             RpcResponse::Plan(ActionPlan {
                 summary: "replace d1".into(),

@@ -1533,6 +1533,10 @@ fn spawn_online_matrix_server(
                     },
                 }
             }
+            RpcRequest::TelemetryHistory { .. } => RpcResponse::TelemetryHistory {
+                boot_id: 1,
+                samples: Vec::new(),
+            },
             RpcRequest::Stop { .. } => match mode {
                 OnlineMockMode::Ok | OnlineMockMode::Attention => RpcResponse::Ok,
                 OnlineMockMode::Conflict => RpcResponse::Conflict(ConflictReason::MountedVdevs {
