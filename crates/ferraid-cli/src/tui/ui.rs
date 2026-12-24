@@ -30,9 +30,6 @@ use super::state::{
     AppState, MIN_TUI_HEIGHT, MIN_TUI_WIDTH, NoticeSeverity, PoolSession, op_is_pausable,
 };
 
-const DISK_TABLE_MOUNT_COL_OFFSET: u16 = 1 + 9 + 8 + 13 + 9 + 12 + 11 + 7 + 4 + 5 + 10;
-const DISK_SPARK_WIDTH: u16 = 7;
-
 fn fg_style(use_color: bool, color: Color) -> Style {
     if use_color {
         Style::default().fg(color)
@@ -136,6 +133,147 @@ fn render_hist_barchart(hist: &LatencyHist, use_color: bool, area: Rect, buf: &m
         .render(area, buf);
 }
 
+/// Round a throughput Y-axis ceiling up to calm, even steps (`10, 20, 50, 100,
+/// 150, 200, 300, 500, 1000, ...`) so mid-tick labels stay whole integers.
+fn nice_y_ceiling(raw: f64) -> f64 {
+    if !raw.is_finite() || raw <= 10.0 {
+        return 10.0;
+    }
+    const SMALL_STEPS: [f64; 3] = [20.0, 50.0, 100.0];
+    for step in SMALL_STEPS {
+        if raw <= step {
+            return step;
+        }
+    }
+    let exp = raw.log10().floor();
+    let base = 10.0_f64.powf(exp);
+    for mult in [1.0, 1.5, 2.0, 3.0, 5.0, 10.0] {
+        let candidate = base * mult;
+        if raw <= candidate {
+            return candidate;
+        }
+    }
+    base * 10.0
+}
+
+/// Compact byte formatter strictly bounded to `<= 5` chars (`1023B`, `1.3G`,
+/// `107M`), promoting at `999.5` so `TOTAL(R/W)` never exceeds 11 chars.
+fn compact_bytes(b: u64) -> String {
+    const UNITS: [char; 6] = ['K', 'M', 'G', 'T', 'P', 'E'];
+    if b < 1024 {
+        return format!("{b}B");
+    }
+    let mut v = b as f64 / 1024.0;
+    let mut u = 0usize;
+    while v >= 999.5 && u + 1 < UNITS.len() {
+        v /= 1024.0;
+        u += 1;
+    }
+    if v < 9.95 {
+        format!("{v:.1}{}", UNITS[u])
+    } else {
+        format!("{v:.0}{}", UNITS[u])
+    }
+}
+
+/// Shared-scale split Read/Write horizontal meter (`ACT(R│W)`, always 11 chars:
+/// 5 left Cyan `█` cells growing left + `│` + 5 right Yellow `▓` cells growing
+/// right). Distinct glyphs preserve R/W separation under `--color never`.
+fn render_split_rw_meter(
+    read_bps: u64,
+    write_bps: u64,
+    scale_bps: u64,
+    use_color: bool,
+) -> Line<'static> {
+    const HALF: usize = 5;
+    let scale = scale_bps.max(1) as f64;
+
+    let r_units = ((read_bps as f64 / scale).clamp(0.0, 1.0)) * HALF as f64;
+    let r_full = (r_units.floor() as usize).min(HALF);
+    let r_frac = r_units - r_full as f64;
+    let r_partial = if read_bps == 0 || r_full >= HALF {
+        None
+    } else if r_full == 0 {
+        Some(if r_frac >= 0.70 {
+            '▓'
+        } else if r_frac >= 0.35 {
+            '▒'
+        } else {
+            '░'
+        })
+    } else if r_frac >= 0.75 {
+        Some('▓')
+    } else if r_frac >= 0.50 {
+        Some('▒')
+    } else if r_frac >= 0.25 {
+        Some('░')
+    } else {
+        None
+    };
+    let r_used = r_full + usize::from(r_partial.is_some());
+    let mut left = String::with_capacity(HALF * 3);
+    for _ in 0..HALF.saturating_sub(r_used) {
+        left.push(' ');
+    }
+    if let Some(ch) = r_partial {
+        left.push(ch);
+    }
+    for _ in 0..r_full {
+        left.push('█');
+    }
+
+    let w_units = ((write_bps as f64 / scale).clamp(0.0, 1.0)) * HALF as f64;
+    let w_full = (w_units.floor() as usize).min(HALF);
+    let w_frac = w_units - w_full as f64;
+    let w_partial = if write_bps == 0 || w_full >= HALF {
+        None
+    } else if w_full == 0 {
+        Some(if w_frac >= 0.50 { '▒' } else { '░' })
+    } else if w_frac >= 0.60 {
+        Some('▒')
+    } else if w_frac >= 0.25 {
+        Some('░')
+    } else {
+        None
+    };
+    let w_used = w_full + usize::from(w_partial.is_some());
+    let mut right = String::with_capacity(HALF * 3);
+    for _ in 0..w_full {
+        right.push('▓');
+    }
+    if let Some(ch) = w_partial {
+        right.push(ch);
+    }
+    for _ in 0..HALF.saturating_sub(w_used) {
+        right.push(' ');
+    }
+
+    Line::from(vec![
+        Span::styled(left, fg_style(use_color, Color::Cyan)),
+        Span::styled("│", fg_style(use_color, Color::DarkGray)),
+        Span::styled(right, fg_style(use_color, Color::Yellow)),
+    ])
+}
+
+/// Max-pool downsample `values` into at most `max_width` buckets so sparklines
+/// always represent the full selected time window without losing spikes.
+fn downsample_max(values: &[u64], max_width: usize) -> Vec<u64> {
+    if max_width == 0 || values.is_empty() {
+        return Vec::new();
+    }
+    if values.len() <= max_width {
+        return values.to_vec();
+    }
+    let n = values.len();
+    (0..max_width)
+        .map(|i| {
+            let lo = i * n / max_width;
+            let hi = ((i + 1) * n / max_width).max(lo + 1).min(n);
+            values[lo..hi].iter().copied().max().unwrap_or(0)
+        })
+        .collect()
+}
+
 /// Entrypoint for live `Terminal::draw`.
 pub fn draw(frame: &mut Frame<'_>, state: &AppState) {
     render_dashboard(state, frame.area(), frame.buffer_mut());
@@ -161,14 +299,23 @@ pub fn render_dashboard(state: &AppState, area: Rect, buf: &mut Buffer) {
 
     let has_reconnect = pool.reconnecting;
     let has_drill = state.drill_down_open;
+    let top_height = if area.height >= 32 && !has_drill {
+        11u16
+    } else {
+        9u16
+    };
     let op_height = 4u16;
-    let drill_height = if has_drill { 5u16 } else { 0u16 };
+    let drill_height = if has_drill {
+        if area.height >= 28 { 7u16 } else { 5u16 }
+    } else {
+        0u16
+    };
     let banner_height = if has_reconnect { 1u16 } else { 0u16 };
 
     let mut constraints = vec![
         Constraint::Length(1),             // Top header strip
         Constraint::Length(banner_height), // Reconnecting banner (if active)
-        Constraint::Length(9),             // Throughput chart + Live stats
+        Constraint::Length(top_height),    // Throughput chart + Live stats
         Constraint::Length(op_height),     // Active operation panel
         Constraint::Min(6),                // Interactive Disks table
     ];
@@ -227,44 +374,71 @@ fn render_header(state: &AppState, pool: &PoolSession, area: Rect, buf: &mut Buf
             .count();
         let parity_cnt = st.members.len().saturating_sub(data_cnt);
         let scheme = parity_coding_label(parity_cnt);
-        let (state_color, badge) = match st.state {
-            ArrayState::Healthy if st.warnings.is_empty() => (Color::Green, "●"),
-            ArrayState::Healthy | ArrayState::Degraded => (Color::Yellow, "▲"),
-            ArrayState::Rebuilding | ArrayState::Recovering => (Color::Cyan, "↻"),
+        let has_failed_member = st
+            .members
+            .iter()
+            .any(|m| matches!(m.health, DiskHealth::Failed | DiskHealth::Absent));
+        let (state_color, badge, state_label) = match st.state {
+            ArrayState::Healthy if st.needs_attention() => {
+                (Color::Yellow, "▲", "healthy (warnings)")
+            }
+            ArrayState::Healthy => (Color::Green, "●", "healthy"),
+            ArrayState::Degraded => (Color::Yellow, "▲", "degraded"),
+            ArrayState::Rebuilding if has_failed_member => {
+                (Color::Cyan, "↻", "rebuilding (degraded)")
+            }
+            ArrayState::Rebuilding => (Color::Cyan, "↻", "rebuilding"),
+            ArrayState::Recovering => (Color::Cyan, "↻", "recovering"),
         };
         let pool_switch = if state.pools.len() > 1 {
             format!(" ({}/{})", state.active_pool + 1, state.pools.len())
         } else {
             String::new()
         };
-        Line::from(vec![
+        let mut spans = vec![
             Span::styled(" ferraid top ", banner_style(uc, Color::Cyan)),
-            Span::raw("  POOL: "),
+            Span::raw(" POOL: "),
             Span::styled(
-                format!("{}{pool_switch}", st.array_name),
+                format!(
+                    "{} ({}){pool_switch}",
+                    st.array_name,
+                    st.array_guid.short_hex()
+                ),
                 Style::default().add_modifier(Modifier::BOLD),
             ),
             Span::raw(" ["),
             Span::styled(
-                format!("{badge} {}", st.state.name()),
+                format!("{badge} {state_label}"),
                 fg_style(uc, state_color).add_modifier(Modifier::BOLD),
             ),
-            Span::raw(format!(
-                "]  {scheme} {data_cnt}D+{parity_cnt}P · seqno {} · dirty {} ({}) · {}ms",
-                st.config_seqno,
+            Span::raw("]"),
+        ];
+        if st.read_only {
+            spans.push(Span::styled(
+                " [READ-ONLY]",
+                fg_style(uc, Color::Yellow).add_modifier(Modifier::BOLD),
+            ));
+        }
+        spans.push(Span::raw(format!(
+            " {scheme} {data_cnt}D+{parity_cnt}P · seqno {} · dirty {} ({}) · {}ms",
+            st.config_seqno,
+            st.dirty_regions,
+            human_bytes(clamped_dirty_bytes(
                 st.dirty_regions,
-                human_bytes(clamped_dirty_bytes(
-                    st.dirty_regions,
-                    st.region_size,
-                    st.parity_cover
-                )),
-                state.interval_ms
+                st.region_size,
+                st.parity_cover
             )),
-        ])
+            state.interval_ms
+        )));
+        Line::from(spans)
     } else {
         Line::from(vec![
             Span::styled(" ferraid top ", banner_style(uc, Color::Cyan)),
-            Span::raw(format!("  POOL: {} (connecting...)", pool.pool_name)),
+            Span::raw(format!(
+                " POOL: {} ({}) (connecting...)",
+                pool.pool_name,
+                pool.pool_guid.short_hex()
+            )),
         ])
     };
     Paragraph::new(line).render(area, buf);
@@ -295,10 +469,10 @@ fn render_top_metrics(state: &AppState, pool: &PoolSession, area: Rect, buf: &mu
     let phys_w: Vec<(f64, f64)> = series.iter().map(|&(x, _, pw, _)| (x, pw)).collect();
     let guest_rw: Vec<(f64, f64)> = series.iter().map(|&(x, _, _, g)| (x, g)).collect();
 
-    let max_y = series
+    let raw_max_y = series
         .iter()
-        .fold(10.0f64, |acc, &(_, pr, pw, g)| acc.max(pr).max(pw).max(g))
-        .ceil();
+        .fold(0.0f64, |acc, &(_, pr, pw, g)| acc.max(pr).max(pw).max(g));
+    let max_y = nice_y_ceiling(raw_max_y);
     let x_min = -(state.window.secs() as f64);
 
     let uc = state.use_color;
@@ -316,7 +490,7 @@ fn render_top_metrics(state: &AppState, pool: &PoolSession, area: Rect, buf: &mu
             .style(fg_style(uc, Color::Yellow))
             .data(&phys_w),
         Dataset::default()
-            .name("Guest R/W")
+            .name("Guest")
             .marker(symbols::Marker::Braille)
             .graph_type(GraphType::Line)
             .style(fg_style(uc, Color::Green))
@@ -325,11 +499,21 @@ fn render_top_metrics(state: &AppState, pool: &PoolSession, area: Rect, buf: &mu
 
     let x_mid = format!("-{}s", state.window.secs() / 2);
     let x_start = format!("-{}s", state.window.secs());
-    let chart = Chart::new(datasets)
-        .block(Block::default().borders(Borders::ALL).title(format!(
-            " THROUGHPUT (MiB/s · last {}) ─ Guest vs Physical ",
+    let chart_title = Line::from(vec![
+        Span::raw(format!(
+            " THROUGHPUT (MiB/s · last {}) ─ ",
             state.window.label()
-        )))
+        )),
+        Span::styled("Phys R", fg_style(uc, Color::Cyan)),
+        Span::raw(" · "),
+        Span::styled("Phys W", fg_style(uc, Color::Yellow)),
+        Span::raw(" · "),
+        Span::styled("Guest", fg_style(uc, Color::Green)),
+        Span::raw(" "),
+    ]);
+    let chart = Chart::new(datasets)
+        .legend_position(None)
+        .block(Block::default().borders(Borders::ALL).title(chart_title))
         .x_axis(Axis::default().bounds([x_min, 0.0]).labels(vec![
             Span::raw(x_start),
             Span::raw(x_mid),
@@ -354,7 +538,7 @@ fn render_top_metrics(state: &AppState, pool: &PoolSession, area: Rect, buf: &mu
         return;
     }
 
-    if pool.snapshot.is_some() {
+    if let Some(ref snap) = pool.snapshot {
         let t = pool
             .latest_sample()
             .map(|s| s.array_totals)
@@ -364,7 +548,12 @@ fn render_top_metrics(state: &AppState, pool: &PoolSession, area: Rect, buf: &mu
             Some(x) => format!("  amp {}", format_write_amp(x)),
             None => String::new(),
         };
-        let (guest_hist, disk_hist) = pool.latency_p99_series(14);
+        let spark_w = inner
+            .width
+            .saturating_sub(32)
+            .clamp(6, 20)
+            .min(inner.width.saturating_sub(11));
+        let (guest_hist, disk_hist) = pool.latency_p99_series(spark_w as usize);
         let top_lines = vec![
             Line::from(format!(
                 "Guest IO:  {:>4} R / {:>4} W IOPS",
@@ -433,13 +622,24 @@ fn render_top_metrics(state: &AppState, pool: &PoolSession, area: Rect, buf: &mu
                 .direction(Direction::Horizontal)
                 .constraints([
                     Constraint::Length(11),
-                    Constraint::Length(12),
+                    Constraint::Length(spark_w),
                     Constraint::Min(0),
                 ])
                 .split(row_area);
             Paragraph::new(label).render(parts[0], buf);
-            render_sparkline_widget(data, 12, fg_style(uc, color), parts[1], buf);
+            render_sparkline_widget(data, spark_w as usize, fg_style(uc, color), parts[1], buf);
             Paragraph::new(suffix).render(parts[2], buf);
+        }
+
+        if inner.height >= 9 && rows[3].height >= 2 {
+            let cumul_area = Rect::new(rows[3].x, rows[3].y + 1, rows[3].width, 1);
+            let st_io = &snap.status.stats;
+            Paragraph::new(format!(
+                "Cumul IO:  {} R / {} W",
+                human_bytes(st_io.dev_read_bytes),
+                human_bytes(st_io.dev_write_bytes),
+            ))
+            .render(cumul_area, buf);
         }
     } else {
         Paragraph::new("Waiting for initial snapshot...").render(inner, buf);
@@ -562,21 +762,58 @@ fn render_disks_table(state: &AppState, pool: &PoolSession, area: Rect, buf: &mu
         return;
     };
     let st = &snap.status;
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" DISKS (↑/↓ select · Enter histogram drill-down) ");
+    let inner = block.inner(area);
 
-    let header = Row::new(vec![
-        " ",
-        "DISK",
-        "ROLE",
-        "HEALTH",
-        "IOPS(R/W)",
-        "BW(MiB/s)",
-        "p50/p99(ms)",
-        "INTENT",
-        "QD",
-        "ERRS",
-        "MOUNT / IO",
-    ])
-    .style(Style::default().add_modifier(Modifier::BOLD));
+    let show_total = inner.width >= 114;
+    let show_mid = inner.width >= 96;
+
+    let scale_bps: u64 = st
+        .members
+        .iter()
+        .enumerate()
+        .fold(1u64 << 20, |acc, (i, _)| {
+            let io = pool
+                .latest_sample()
+                .and_then(|s| s.disk_rates.get(i))
+                .map(|dr| dr.io)
+                .unwrap_or_default();
+            acc.max(io.read_bps).max(io.write_bps)
+        });
+
+    let mut header_cells = vec![" ", "DISK", "ROLE", "HEALTH", "IOPS(R/W)", "BW(MiB/s)"];
+    let mut constraints = vec![
+        Constraint::Length(1),
+        Constraint::Length(8),
+        Constraint::Length(8),
+        Constraint::Length(12),
+        Constraint::Length(9),
+        Constraint::Length(10),
+    ];
+    if show_mid {
+        header_cells.push("ACT(R│W)");
+        constraints.push(Constraint::Length(11));
+    }
+    header_cells.push("p50/99ms");
+    constraints.push(Constraint::Length(if show_mid { 9 } else { 8 }));
+    if show_total {
+        header_cells.push("TOTAL(R/W)");
+        constraints.push(Constraint::Length(11));
+    }
+    if show_mid {
+        header_cells.push("INTENT");
+        constraints.push(Constraint::Length(6));
+    }
+    header_cells.extend(["QD", "ERRS", "MOUNT"]);
+    constraints.extend([
+        Constraint::Length(2),
+        Constraint::Length(4),
+        Constraint::Fill(1),
+    ]);
+
+    let header = Row::new(header_cells).style(Style::default().add_modifier(Modifier::BOLD));
 
     let rows: Vec<Row<'_>> = st
         .members
@@ -636,7 +873,8 @@ fn render_disks_table(state: &AppState, pool: &PoolSession, area: Rect, buf: &mu
             } else {
                 Style::default()
             };
-            Row::new(vec![
+
+            let mut cells = vec![
                 Cell::from(if selected { ">" } else { " " }),
                 Cell::from(label),
                 Cell::from(role),
@@ -647,70 +885,47 @@ fn render_disks_table(state: &AppState, pool: &PoolSession, area: Rect, buf: &mu
                     bps_to_mib_str(rates.read_bps),
                     bps_to_mib_str(rates.write_bps)
                 )),
-                Cell::from(format!(
+            ];
+            if show_mid {
+                cells.push(Cell::from(render_split_rw_meter(
+                    rates.read_bps,
+                    rates.write_bps,
+                    scale_bps,
+                    state.use_color,
+                )));
+            }
+            cells.push(Cell::from(format!(
+                "{}/{}",
+                opt_us_to_ms(p50, RenderStyle::PLAIN),
+                opt_us_to_ms(p99, RenderStyle::PLAIN)
+            )));
+            if show_total {
+                cells.push(Cell::from(format!(
                     "{}/{}",
-                    opt_us_to_ms(p50, RenderStyle::PLAIN),
-                    opt_us_to_ms(p99, RenderStyle::PLAIN)
-                )),
-                Cell::from(intent),
-                Cell::from(m.metrics.inflight.to_string()),
-                Cell::from(errs.to_string()).style(if errs > 0 {
-                    fg_style(state.use_color, Color::Red)
-                } else {
-                    Style::default()
-                }),
-                Cell::from(mount_label),
-            ])
-            .style(row_style)
+                    compact_bytes(m.metrics.dev_read_bytes),
+                    compact_bytes(m.metrics.dev_write_bytes)
+                )));
+            }
+            if show_mid {
+                cells.push(Cell::from(intent));
+            }
+            cells.push(Cell::from(m.metrics.inflight.to_string()));
+            cells.push(Cell::from(errs.to_string()).style(if errs > 0 {
+                fg_style(state.use_color, Color::Red)
+            } else {
+                Style::default()
+            }));
+            cells.push(Cell::from(mount_label));
+
+            Row::new(cells).style(row_style)
         })
         .collect();
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(" DISKS (↑/↓ select · Enter histogram drill-down) ");
-    let inner = block.inner(area);
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Length(1),
-            Constraint::Length(9),
-            Constraint::Length(8),
-            Constraint::Length(13),
-            Constraint::Length(9),
-            Constraint::Length(12),
-            Constraint::Length(11),
-            Constraint::Length(7),
-            Constraint::Length(4),
-            Constraint::Length(5),
-            Constraint::Min(14),
-        ],
-    )
-    .column_spacing(1)
-    .header(header)
-    .block(block);
+    let table = Table::new(rows, constraints)
+        .column_spacing(1)
+        .header(header)
+        .block(block);
     table.render(area, buf);
-
-    // Overlay native `Sparkline` widgets on the right edge of each visible row's
-    // `MOUNT / IO` column when there is space alongside the mount label.
-    if inner.width >= DISK_TABLE_MOUNT_COL_OFFSET + DISK_SPARK_WIDTH + 9 && inner.height > 1 {
-        let spark_x = inner.right() - DISK_SPARK_WIDTH;
-        let visible_rows = (inner.height - 1) as usize;
-        for i in 0..st.members.len().min(visible_rows) {
-            let bw = pool.disk_bw_sparkline(i, DISK_SPARK_WIDTH as usize);
-            let spark_area = Rect::new(
-                inner.x.max(spark_x),
-                inner.y + 1 + i as u16,
-                DISK_SPARK_WIDTH,
-                1,
-            );
-            let spark_style = if i == state.selected_disk {
-                Style::default().add_modifier(Modifier::REVERSED)
-            } else {
-                fg_style(state.use_color, Color::Cyan)
-            };
-            render_sparkline_widget(&bw, DISK_SPARK_WIDTH as usize, spark_style, spark_area, buf);
-        }
-    }
 }
 
 fn render_drill_down(state: &AppState, pool: &PoolSession, area: Rect, buf: &mut Buffer) {
@@ -746,19 +961,21 @@ fn render_drill_down(state: &AppState, pool: &PoolSession, area: Rect, buf: &mut
             format!(" · {}{sym}", v.bdev_path)
         })
         .unwrap_or_default();
+    let dev_str = if member.dev_path.is_empty() {
+        "no device"
+    } else {
+        member.dev_path.as_str()
+    };
     let title = format!(
-        " DRILL-DOWN: {} ({}{vdev_note}) ",
+        " DRILL-DOWN: {} · part {} · {}{vdev_note} ",
         member_label,
-        if member.dev_path.is_empty() {
-            "no device"
-        } else {
-            member.dev_path.as_str()
-        }
+        member.guid.short_hex(),
+        dev_str,
     );
     let last_err = member
         .metrics
         .last_error
-        .map(|e| format!("{} @ {}", e.op, human_bytes(e.offset)))
+        .map(|e| e.to_string())
         .unwrap_or_else(|| "none".into());
     let block = Block::default().borders(Borders::ALL).title(title);
     let inner = block.inner(area);
@@ -771,17 +988,113 @@ fn render_drill_down(state: &AppState, pool: &PoolSession, area: Rect, buf: &mut
         .constraints([Constraint::Length(1), Constraint::Min(0)])
         .split(inner);
     let summary = format!(
-        "LatencyHist (cumulative, {} ops) · dev {} R ({}) / {} W ({}) · flushes {} · last_error: {}",
+        "LatencyHist (cumulative, {} ops) · {} R/{} W ({}/{}) · flush {} · last_error: {}",
         human_count(combined.count),
         human_count(member.metrics.dev_reads),
-        human_bytes(member.metrics.dev_read_bytes),
         human_count(member.metrics.dev_writes),
-        human_bytes(member.metrics.dev_write_bytes),
+        compact_bytes(member.metrics.dev_read_bytes),
+        compact_bytes(member.metrics.dev_write_bytes),
         human_count(member.metrics.dev_flushes),
         last_err
     );
     Paragraph::new(summary).render(rows[0], buf);
-    render_hist_barchart(&combined, state.use_color, rows[1], buf);
+
+    let uc = state.use_color;
+    if inner.width >= 96 && inner.height >= 5 && rows[1].height >= 4 {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Length(58),
+                Constraint::Length(2),
+                Constraint::Min(0),
+            ])
+            .split(rows[1]);
+        render_hist_barchart(&combined, uc, cols[0], buf);
+
+        let sep_lines: Vec<Line<'_>> = (0..cols[1].height)
+            .map(|_| Line::from(Span::styled("│", fg_style(uc, Color::DarkGray))))
+            .collect();
+        Paragraph::new(sep_lines).render(cols[1], buf);
+
+        let (reads, writes) = pool.disk_rw_series(state.selected_disk, state.window);
+        let right_rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+            ])
+            .split(cols[2]);
+
+        let win_label = state.window.label();
+        let read_peak = reads.iter().copied().max().unwrap_or(0);
+        let read_now = reads.last().copied().unwrap_or(0);
+        let write_peak = writes.iter().copied().max().unwrap_or(0);
+        let write_now = writes.last().copied().unwrap_or(0);
+
+        let (read_hdr, write_hdr) = if cols[2].width >= 48 {
+            (
+                Line::from(vec![
+                    Span::styled("Read ", fg_style(uc, Color::Cyan)),
+                    Span::raw(format!(
+                        " (last {win_label})  peak {}  now {} MiB/s",
+                        bps_to_mib_str(read_peak),
+                        bps_to_mib_str(read_now),
+                    )),
+                ]),
+                Line::from(vec![
+                    Span::styled("Write", fg_style(uc, Color::Yellow)),
+                    Span::raw(format!(
+                        " (last {win_label})  peak {}  now {} MiB/s",
+                        bps_to_mib_str(write_peak),
+                        bps_to_mib_str(write_now),
+                    )),
+                ]),
+            )
+        } else {
+            (
+                Line::from(vec![
+                    Span::styled("Read", fg_style(uc, Color::Cyan)),
+                    Span::raw(format!(
+                        " ({win_label}) pk {} now {} MiB/s",
+                        bps_to_mib_str(read_peak),
+                        bps_to_mib_str(read_now),
+                    )),
+                ]),
+                Line::from(vec![
+                    Span::styled("Write", fg_style(uc, Color::Yellow)),
+                    Span::raw(format!(
+                        " ({win_label}) pk {} now {} MiB/s",
+                        bps_to_mib_str(write_peak),
+                        bps_to_mib_str(write_now),
+                    )),
+                ]),
+            )
+        };
+
+        Paragraph::new(read_hdr).render(right_rows[0], buf);
+        let r_spark = downsample_max(&reads, right_rows[1].width as usize);
+        render_sparkline_widget(
+            &r_spark,
+            right_rows[1].width as usize,
+            fg_style(uc, Color::Cyan),
+            right_rows[1],
+            buf,
+        );
+
+        Paragraph::new(write_hdr).render(right_rows[2], buf);
+        let w_spark = downsample_max(&writes, right_rows[3].width as usize);
+        render_sparkline_widget(
+            &w_spark,
+            right_rows[3].width as usize,
+            fg_style(uc, Color::Yellow),
+            right_rows[3],
+            buf,
+        );
+    } else {
+        render_hist_barchart(&combined, uc, rows[1], buf);
+    }
 }
 
 fn render_events_panel(state: &AppState, pool: &PoolSession, area: Rect, buf: &mut Buffer) {
@@ -920,5 +1233,75 @@ mod tests {
             rendered.contains('█'),
             "expected non-empty bar rendered via BarChart, got:\n{rendered}"
         );
+    }
+
+    #[test]
+    fn compact_bytes_nice_y_ceiling_and_split_rw_meter_invariants() {
+        // compact_bytes must stay strictly <= 5 chars across the entire u64 domain
+        // and promote cleanly at 999.5.
+        let cases = [
+            (0u64, "0B"),
+            (512, "512B"),
+            (1023, "1023B"),
+            (1024, "1.0K"),
+            (1_023_488, "1.0M"),
+            (112_092_774, "107M"),
+            (1_395_864_371, "1.3G"),
+            (1023 * 1024 * 1024, "1.0G"),
+            (u64::MAX, "16E"),
+        ];
+        for (bytes, expected) in cases {
+            let s = compact_bytes(bytes);
+            assert_eq!(s, expected, "compact_bytes({bytes})");
+            assert!(
+                s.len() <= 5,
+                "compact_bytes({bytes}) = {s:?} exceeds 5 chars"
+            );
+        }
+
+        // nice_y_ceiling rounds up cleanly to even steps.
+        for (raw, expected) in [
+            (f64::NAN, 10.0),
+            (0.0, 10.0),
+            (10.0, 10.0),
+            (10.1, 20.0),
+            (43.0, 50.0),
+            (100.0, 100.0),
+            (133.9, 150.0),
+            (150.1, 200.0),
+            (250.0, 300.0),
+            (400.0, 500.0),
+            (999.0, 1000.0),
+            (1000.0, 1000.0),
+            (1000.1, 1500.0),
+        ] {
+            assert_eq!(nice_y_ceiling(raw), expected, "nice_y_ceiling({raw})");
+        }
+
+        // Split R/W meter is always 11 chars, shows faint `░` for tiny non-zero IO,
+        // and distinguishes Read (`█`) vs Write (`▓`) even without color.
+        let scale = 40 << 20;
+        let idle = render_split_rw_meter(0, 0, scale, false);
+        assert_eq!(idle.to_string(), "     │     ");
+        assert_eq!(idle.to_string().chars().count(), 11);
+
+        let tiny = render_split_rw_meter(1, 1, scale, false);
+        assert_eq!(tiny.to_string(), "    ░│░    ");
+        assert_eq!(tiny.to_string().chars().count(), 11);
+
+        let full_read = render_split_rw_meter(scale, 0, scale, true);
+        assert_eq!(full_read.to_string(), "█████│     ");
+        assert_eq!(full_read.spans[0].style.fg, Some(Color::Cyan));
+
+        let full_write = render_split_rw_meter(0, scale, scale, true);
+        assert_eq!(full_write.to_string(), "     │▓▓▓▓▓");
+        assert_eq!(full_write.spans[2].style.fg, Some(Color::Yellow));
+
+        let mono = render_split_rw_meter(scale, scale, scale, false);
+        assert_eq!(mono.to_string(), "█████│▓▓▓▓▓");
+        for span in &mono.spans {
+            assert_eq!(span.style.fg, None);
+            assert_eq!(span.style.bg, None);
+        }
     }
 }

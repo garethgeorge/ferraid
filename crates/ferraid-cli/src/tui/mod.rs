@@ -23,6 +23,7 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
 use crate::cli_control::EventCursor;
+use crate::sampler::MetricsSample;
 use ferraid_control::control::ipc::{self, IpcClient};
 use ferraid_control::control::pool_service::KnownPool;
 
@@ -39,6 +40,11 @@ struct ActionOutcome {
 }
 
 enum PollMsg {
+    History {
+        pool_idx: usize,
+        boot_id: u64,
+        samples: Vec<MetricsSample>,
+    },
     Status {
         pool_idx: usize,
         info: Box<StatusInfo>,
@@ -149,11 +155,13 @@ fn spawn_poller_thread(
         .name(format!("ferraid-tui-poll-{pool_idx}"))
         .spawn(move || {
             let mut cursor = EventCursor::new(None);
+            let mut seeded_boot_id: Option<u64> = None;
             while !stop.load(Ordering::Acquire) {
                 let Ok(client) = IpcClient::connect_read_only(&admin_sock, &mon_sock) else {
                     if stop.load(Ordering::Acquire) {
                         return;
                     }
+                    seeded_boot_id = None;
                     if tx.send(PollMsg::Disconnected(pool_idx)).is_err() {
                         return;
                     }
@@ -165,6 +173,22 @@ fn spawn_poller_thread(
                 match client.status() {
                     Ok(info) => {
                         cursor.observe_boot_id(info.boot_id);
+                        if seeded_boot_id != Some(info.boot_id) {
+                            seeded_boot_id = Some(info.boot_id);
+                            if let Ok(reply) = client.telemetry_history(None, Some(120))
+                                && reply.boot_id == info.boot_id
+                                && !reply.samples.is_empty()
+                                && tx
+                                    .send(PollMsg::History {
+                                        pool_idx,
+                                        boot_id: reply.boot_id,
+                                        samples: reply.samples,
+                                    })
+                                    .is_err()
+                            {
+                                return;
+                            }
+                        }
                         if tx
                             .send(PollMsg::Status {
                                 pool_idx,
@@ -180,6 +204,7 @@ fn spawn_poller_thread(
                         if stop.load(Ordering::Acquire) {
                             return;
                         }
+                        seeded_boot_id = None;
                         if tx.send(PollMsg::Disconnected(pool_idx)).is_err() {
                             return;
                         }
@@ -236,6 +261,7 @@ fn spawn_poller_thread(
                             if stop.load(Ordering::Acquire) {
                                 return;
                             }
+                            seeded_boot_id = None;
                             if tx.send(PollMsg::Disconnected(pool_idx)).is_err() {
                                 return;
                             }
@@ -388,6 +414,11 @@ pub fn run_tui(
     while !state.should_quit {
         while let Ok(msg) = rx.try_recv() {
             match msg {
+                PollMsg::History {
+                    pool_idx,
+                    boot_id,
+                    samples,
+                } => state.seed_history(pool_idx, boot_id, samples),
                 PollMsg::Status {
                     pool_idx,
                     info,
@@ -892,6 +923,10 @@ mod tests {
             (45, 31),
             (46, 31),
             (49, 31),
+            (97, 28),
+            (98, 28),
+            (115, 36),
+            (116, 36),
             (106, 24),
             (107, 24),
             (106, 30),
@@ -1067,11 +1102,11 @@ mod tests {
             "flush-only latency must be counted in drill-down:\n{text}"
         );
         assert!(
-            text.contains("last_error: read @ 8.0 KiB"),
-            "last_error must use Display, not Debug:\n{text}"
+            text.contains("last_error: read error @ 8 KiB (errno 5)"),
+            "last_error must use CoreDiskError Display, not Debug:\n{text}"
         );
         assert!(
-            !text.contains("Read @"),
+            !text.contains("Read @") && !text.contains("CoreDiskError {"),
             "Debug formatting leaked into last_error:\n{text}"
         );
     }
@@ -1551,5 +1586,422 @@ mod tests {
         }
         group.shutdown();
         srv.shutdown().unwrap();
+    }
+
+    fn five_disk_demo_snapshot(boot_id: u64, uptime_ms: u64) -> StatusInfo {
+        use crate::test_support::{
+            sample_array_status, sample_member_status, status_info_from_array,
+        };
+        use ferraid_core::meta::MemberRole;
+
+        let mut st = sample_array_status(
+            "demo",
+            Guid([
+                0xeb, 0xbb, 0xdd, 0x76, 0x45, 0xbd, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+                0x99, 0xaa,
+            ]),
+        );
+        st.config_seqno = 2;
+        st.state = ArrayState::Healthy;
+        st.dirty_regions = 1;
+        st.granule_size = 64 * 1024;
+        st.region_size = 1 << 30;
+        st.parity_cover = 381 << 20;
+        st.stats.dev_read_bytes = 1_395_864_371;
+        st.stats.dev_write_bytes = 293_706_137;
+        st.members = vec![
+            sample_member_status(0x11, MemberRole::Data, 0, "/dev/mapper/demo-d0", 381 << 20),
+            sample_member_status(0x22, MemberRole::Data, 1, "/dev/mapper/demo-d1", 381 << 20),
+            sample_member_status(0x33, MemberRole::Data, 2, "/dev/mapper/demo-d2", 381 << 20),
+            sample_member_status(
+                0x44,
+                MemberRole::Parity,
+                0,
+                "/dev/mapper/demo-p0",
+                381 << 20,
+            ),
+            sample_member_status(
+                0x55,
+                MemberRole::Parity,
+                1,
+                "/dev/mapper/demo-p1",
+                381 << 20,
+            ),
+        ];
+        st.members[0].metrics.dev_reads = 18_800;
+        st.members[0].metrics.dev_writes = 282;
+        st.members[0].metrics.dev_read_bytes = 1_395_864_371; // 1.3G
+        st.members[0].metrics.dev_write_bytes = 112_092_774; // 107M
+        st.members[0].metrics.dev_flushes = 54;
+
+        let mut info = status_info_from_array(st);
+        info.boot_id = boot_id;
+        info.uptime_ms = uptime_ms;
+        let mut hist = LatencyHist::default();
+        hist.record_us(150);
+        hist.record_us(1_200);
+        let mut dev_hist = DevIoClassHist::default();
+        dev_hist.data.read = hist;
+        info.disk_os = vec![
+            DiskOsSnapshot {
+                lat: dev_hist,
+                last_error_age_ms: None,
+            },
+            DiskOsSnapshot::default(),
+            DiskOsSnapshot::default(),
+            DiskOsSnapshot::default(),
+            DiskOsSnapshot::default(),
+        ];
+        info.vdevs = vec![
+            sample_mounted_vdev("data-0", "demo", 381 << 20, "/mnt/d0"),
+            sample_mounted_vdev("data-1", "demo", 381 << 20, "/mnt/d1"),
+            sample_mounted_vdev("data-2", "demo", 381 << 20, "/mnt/d2"),
+        ];
+        info.vdevs[1].dref = DiskRef::Data(1);
+        info.vdevs[1].bdev_path = "/dev/ublkb1".into();
+        info.vdevs[2].dref = DiskRef::Data(2);
+        info.vdevs[2].bdev_path = "/dev/ublkb2".into();
+        info
+    }
+
+    #[test]
+    fn render_five_disk_drilldown_120x36_and_responsive_100x30_80x24() {
+        use ferraid_proto::telemetry::{ArrayLiveTotals, DiskLiveRates, DiskOsRates};
+
+        let s1 = PoolSession::new(
+            "demo".into(),
+            Guid([0xeb; 16]),
+            PathBuf::from("/tmp/demo.admin.sock"),
+            PathBuf::from("/tmp/demo.mon.sock"),
+        );
+        let mut state = AppState::new(vec![s1], 0, 1_000);
+
+        let history: Vec<MetricsSample> = (1..=15)
+            .map(|sec| MetricsSample {
+                uptime_ms: sec * 1_000,
+                dirty_regions: 1,
+                array_totals: ArrayLiveTotals {
+                    guest_read_iops: 17,
+                    guest_write_iops: 29,
+                    guest_read_bps: 9 << 20,
+                    guest_write_bps: 10 << 20,
+                    dev_read_iops: 107,
+                    dev_write_iops: 89,
+                    dev_read_bps: 39 << 20,
+                    dev_write_bps: 30 << 20,
+                    guest_p50_us: Some(5_200),
+                    guest_p99_us: Some(57_700),
+                    dev_p50_us: Some(1_300),
+                    dev_p99_us: Some(7_900),
+                    write_amp_x100: Some(300),
+                    ..Default::default()
+                },
+                disk_rates: vec![
+                    DiskOsRates {
+                        io: DiskLiveRates {
+                            read_iops: 21,
+                            write_iops: 11,
+                            read_bps: 40 << 20,
+                            write_bps: 4 << 20,
+                            read_p50_us: Some(1_300),
+                            read_p99_us: Some(8_000),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    DiskOsRates::default(),
+                    DiskOsRates {
+                        io: DiskLiveRates {
+                            read_iops: 25,
+                            write_iops: 17,
+                            read_bps: 10 << 20,
+                            write_bps: 6 << 20,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    DiskOsRates {
+                        io: DiskLiveRates {
+                            read_iops: 29,
+                            write_iops: 29,
+                            read_bps: 10 << 20,
+                            write_bps: 40 << 20,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    DiskOsRates {
+                        io: DiskLiveRates {
+                            read_iops: 29,
+                            write_iops: 29,
+                            read_bps: 10 << 20,
+                            write_bps: 10 << 20,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                ],
+                vdev_rates: Vec::new(),
+            })
+            .collect();
+        state.seed_history(0, 77, history);
+        state.apply_status(0, five_disk_demo_snapshot(77, 15_200));
+
+        // 1. 120x36 without drill-down: full columns, inline legend, Cumul IO, pool GUID, all 5 disks.
+        let mut term120 = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        term120.draw(|f| draw(f, &state)).unwrap();
+        let full_text = buffer_text(term120.backend());
+        assert!(
+            full_text.contains("POOL: demo (ebbbdd7645bd)"),
+            "got:\n{full_text}"
+        );
+        assert!(
+            full_text.contains("THROUGHPUT (MiB/s · last 60s) ─ Phys R · Phys W · Guest"),
+            "inline legend missing:\n{full_text}"
+        );
+        assert!(full_text.contains("Cumul IO:"), "got:\n{full_text}");
+        assert!(full_text.contains("ACT(R│W)"), "got:\n{full_text}");
+        assert!(full_text.contains("p50/99ms"), "got:\n{full_text}");
+        assert!(full_text.contains("TOTAL(R/W)"), "got:\n{full_text}");
+        assert!(full_text.contains("1.3G/107M"), "got:\n{full_text}");
+        assert!(
+            full_text.contains("█████│"),
+            "read meter missing:\n{full_text}"
+        );
+        assert!(
+            full_text.contains("│▓▓▓▓▓"),
+            "write meter missing:\n{full_text}"
+        );
+        for disk in ["data-0", "data-1", "data-2", "parity-0", "parity-1"] {
+            assert!(full_text.contains(disk), "missing {disk}:\n{full_text}");
+        }
+
+        // 2. 120x36 WITH drill-down: ALL 5 disks MUST remain visible without clipping,
+        //    plus PARTUUID, friendly path, LatencyHist, and side-by-side R/W sparklines.
+        state.drill_down_open = true;
+        term120.draw(|f| draw(f, &state)).unwrap();
+        let drill_text = buffer_text(term120.backend());
+        for disk in ["data-0", "data-1", "data-2", "parity-0", "parity-1"] {
+            assert!(
+                drill_text.contains(disk),
+                "5-disk drill-down at 120x36 clipped {disk}:\n{drill_text}"
+            );
+        }
+        assert!(
+            drill_text.contains(
+                "DRILL-DOWN: data-0 · part 111111111111 · /dev/mapper/demo-d0 · /dev/ublkb0"
+            ),
+            "drill-down title missing identity:\n{drill_text}"
+        );
+        assert!(
+            drill_text.contains("LatencyHist (cumulative,"),
+            "got:\n{drill_text}"
+        );
+        assert!(
+            drill_text.contains("Read  (last 60s)"),
+            "got:\n{drill_text}"
+        );
+        assert!(
+            drill_text.contains("Write (last 60s)"),
+            "got:\n{drill_text}"
+        );
+
+        // 3. 100x30 (medium width): hides TOTAL(R/W), keeps ACT(R│W) and INTENT.
+        state.drill_down_open = false;
+        let mut term100 = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term100.draw(|f| draw(f, &state)).unwrap();
+        let med_text = buffer_text(term100.backend());
+        assert!(med_text.contains("ACT(R│W)"), "got:\n{med_text}");
+        assert!(med_text.contains("INTENT"), "got:\n{med_text}");
+        assert!(!med_text.contains("TOTAL(R/W)"), "got:\n{med_text}");
+        assert!(med_text.contains("p50/99ms"), "got:\n{med_text}");
+
+        // 4. 80x24 (narrow width): hides TOTAL(R/W), ACT(R│W), INTENT; keeps core columns + /mnt/d0;
+        //    drill-down falls back cleanly to LatencyHist only.
+        let mut term80 = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term80.draw(|f| draw(f, &state)).unwrap();
+        let narrow_text = buffer_text(term80.backend());
+        assert!(!narrow_text.contains("TOTAL(R/W)"), "got:\n{narrow_text}");
+        assert!(!narrow_text.contains("ACT(R│W)"), "got:\n{narrow_text}");
+        assert!(!narrow_text.contains("INTENT"), "got:\n{narrow_text}");
+        assert!(narrow_text.contains("p50/99ms"), "got:\n{narrow_text}");
+        assert!(narrow_text.contains("/mnt/d0"), "got:\n{narrow_text}");
+
+        state.drill_down_open = true;
+        term80.draw(|f| draw(f, &state)).unwrap();
+        let narrow_drill = buffer_text(term80.backend());
+        assert!(
+            narrow_drill.contains("LatencyHist (cumulative,"),
+            "got:\n{narrow_drill}"
+        );
+        assert!(
+            !narrow_drill.contains("Read  (last 60s)"),
+            "got:\n{narrow_drill}"
+        );
+    }
+
+    #[test]
+    fn header_renders_warning_badge_degraded_rebuild_and_read_only_tag() {
+        use ferraid_core::array::DiskHealth;
+
+        let s1 = PoolSession::new(
+            "demo".into(),
+            Guid([0xeb; 16]),
+            PathBuf::from("/tmp/demo.admin.sock"),
+            PathBuf::from("/tmp/demo.mon.sock"),
+        );
+        let mut state = AppState::new(vec![s1], 0, 1_000);
+        let mut term = Terminal::new(TestBackend::new(120, 36)).unwrap();
+
+        // 1. Healthy + active member IO errors (empty warnings) -> yellow ▲ healthy (warnings).
+        let mut snap_warn = five_disk_demo_snapshot(1, 10_000);
+        snap_warn.status.members[0].metrics.read_errors = 2;
+        snap_warn.status.read_only = true;
+        state.apply_status(0, snap_warn);
+        term.draw(|f| draw(f, &state)).unwrap();
+        let warn_text = buffer_text(term.backend());
+        assert!(
+            warn_text.contains("[▲ healthy (warnings)] [READ-ONLY]"),
+            "got:\n{warn_text}"
+        );
+
+        // 2. Rebuilding with another failed member -> ↻ rebuilding (degraded).
+        let mut snap_reb = five_disk_demo_snapshot(1, 11_000);
+        snap_reb.status.state = ArrayState::Rebuilding;
+        snap_reb.status.members[1].health = DiskHealth::Rebuilding;
+        snap_reb.status.members[2].health = DiskHealth::Failed;
+        state.apply_status(0, snap_reb);
+        term.draw(|f| draw(f, &state)).unwrap();
+        let reb_text = buffer_text(term.backend());
+        assert!(
+            reb_text.contains("[↻ rebuilding (degraded)]"),
+            "got:\n{reb_text}"
+        );
+    }
+
+    #[test]
+    fn poller_fetches_history_once_per_boot_before_status_and_reseeds_on_reboot_and_disconnect() {
+        use crate::test_support::{sample_array_status, short_tempdir, status_info_from_array};
+        use ferraid_proto::telemetry::ArrayLiveTotals;
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicUsize;
+
+        let tmp = short_tempdir();
+        let admin_sock = tmp.path().join("hist.admin.sock");
+        let mon_sock = tmp.path().join("hist.mon.sock");
+
+        let status_calls = Arc::new(AtomicUsize::new(0));
+        let hist_calls = Arc::new(AtomicUsize::new(0));
+        let req_order = Arc::new(Mutex::new(Vec::<(&'static str, u64)>::new()));
+        let sc_bg = Arc::clone(&status_calls);
+        let hc_bg = Arc::clone(&hist_calls);
+        let ord_bg = Arc::clone(&req_order);
+
+        let srv = ipc::serve_fn(&admin_sock, move |req| match req {
+            RpcRequest::Status => {
+                let n = sc_bg.fetch_add(1, Ordering::AcqRel);
+                // Calls 0, 1: boot 10; call 2: status error (disconnect); call 3: boot 10 reconnect; call 4+: boot 11.
+                if n == 2 {
+                    ord_bg.lock().unwrap().push(("status_err", 0));
+                    return RpcResponse::Error {
+                        code: RpcErrorCode::Internal,
+                        message: "transient disconnect".into(),
+                    };
+                }
+                let boot_id = if n >= 4 { 11 } else { 10 };
+                ord_bg.lock().unwrap().push(("status", boot_id));
+                let mut info =
+                    status_info_from_array(sample_array_status("tank", Guid([0x55; 16])));
+                info.boot_id = boot_id;
+                info.uptime_ms = 5_000 + n as u64 * 1_000;
+                RpcResponse::Status(info)
+            }
+            RpcRequest::TelemetryHistory {
+                since_uptime_ms,
+                limit,
+            } => {
+                assert_eq!(since_uptime_ms, None);
+                assert_eq!(limit, Some(120));
+                let n = hc_bg.fetch_add(1, Ordering::AcqRel);
+                let boot_id = if sc_bg.load(Ordering::Acquire) >= 5 {
+                    11
+                } else {
+                    10
+                };
+                ord_bg.lock().unwrap().push(("history", boot_id));
+                RpcResponse::TelemetryHistory {
+                    boot_id,
+                    samples: vec![MetricsSample {
+                        uptime_ms: 1_000 + n as u64 * 1_000,
+                        dirty_regions: 0,
+                        array_totals: ArrayLiveTotals {
+                            dev_read_bps: 8 << 20,
+                            ..Default::default()
+                        },
+                        disk_rates: Vec::new(),
+                        vdev_rates: Vec::new(),
+                    }],
+                }
+            }
+            RpcRequest::Events { .. } => {
+                let boot_id = if sc_bg.load(Ordering::Acquire) >= 5 {
+                    11
+                } else {
+                    10
+                };
+                RpcResponse::Events {
+                    events: Vec::new(),
+                    latest_seq: 0,
+                    missed: 0,
+                    boot_id,
+                }
+            }
+            _ => RpcResponse::Pong,
+        })
+        .unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let jh = spawn_poller_thread(0, admin_sock, mon_sock, 40, tx, Arc::clone(&stop)).unwrap();
+
+        let mut log = Vec::<(&'static str, u64)>::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !log.contains(&("status", 11)) {
+            if let Ok(msg) = rx.recv_timeout(Duration::from_millis(100)) {
+                match msg {
+                    PollMsg::History { boot_id, .. } => log.push(("history", boot_id)),
+                    PollMsg::Status { info, .. } => log.push(("status", info.boot_id)),
+                    PollMsg::Disconnected(_) => log.push(("disconnect", 0)),
+                    _ => {}
+                }
+            }
+        }
+        stop.store(true, Ordering::Release);
+        jh.join().unwrap();
+        srv.shutdown().unwrap();
+
+        // Server received Status FIRST before TelemetryHistory.
+        let srv_order = req_order.lock().unwrap().clone();
+        assert_eq!(srv_order[0], ("status", 10));
+        assert_eq!(srv_order[1], ("history", 10));
+        // Second Status on same boot 10 did NOT trigger another TelemetryHistory!
+        assert_eq!(srv_order[2], ("status", 10));
+        assert_eq!(srv_order[3], ("status_err", 0));
+        // Reconnect after disconnect re-fetched history once for boot 10,
+        // and reboot to boot 11 fetched history once for boot 11.
+        assert_eq!(srv_order[4], ("status", 10));
+        assert_eq!(srv_order[5], ("history", 10));
+        assert_eq!(srv_order[6], ("status", 11));
+        assert_eq!(srv_order[7], ("history", 11));
+
+        // Channel delivered PollMsg::History BEFORE PollMsg::Status on every seed.
+        assert_eq!(log[0], ("history", 10));
+        assert_eq!(log[1], ("status", 10));
+        assert_eq!(log[2], ("status", 10));
+        assert_eq!(log[3], ("disconnect", 0));
+        assert_eq!(log[4], ("history", 10));
+        assert_eq!(log[5], ("status", 10));
+        assert_eq!(log[6], ("history", 11));
+        assert_eq!(log[7], ("status", 11));
     }
 }

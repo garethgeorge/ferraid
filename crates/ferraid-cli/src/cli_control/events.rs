@@ -184,3 +184,91 @@ pub(super) fn cmd_events_follow_with_polls<W1: Write, W2: Write>(
     }
     Ok(ExitClass::Ok)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferraid_core::array::OpKind;
+    use ferraid_proto::rpc::{ArrayEvent, EventKind, Severity};
+
+    fn make_event(boot_id: u64, seq: u64) -> ArrayEvent {
+        ArrayEvent {
+            seq,
+            boot_id,
+            timestamp_unix_ms: 1_700_000_000_000 + seq * 1_000,
+            uptime_ms: seq * 1_000,
+            severity: Severity::Info,
+            kind: EventKind::JobStarted { op: OpKind::Scrub },
+        }
+    }
+
+    #[test]
+    fn event_cursor_advances_to_some_zero_on_empty_initial_reply() {
+        let mut cursor = EventCursor::new(None);
+        assert_eq!(cursor.seq(), None);
+        assert_eq!(cursor.boot_id(), None);
+
+        // Observing boot_id before the first events reply keeps cursor at None
+        // so the initial poll fetches full backfill.
+        cursor.observe_boot_id(42);
+        assert_eq!(cursor.boot_id(), Some(42));
+        assert_eq!(cursor.seq(), None);
+
+        // An empty initial reply (latest_seq == 0) must advance cursor to Some(0)
+        // so subsequent polls long-poll with since_seq = Some(0).
+        let empty = ipc::EventsReply {
+            events: Vec::new(),
+            latest_seq: 0,
+            missed: 0,
+            boot_id: 42,
+        };
+        let step0 = cursor.advance(&empty);
+        assert_eq!(
+            step0,
+            EventCursorStep {
+                boot_changed: false,
+                had_new_events: false,
+                missed: 0,
+            }
+        );
+        assert_eq!(cursor.seq(), Some(0));
+        assert_eq!(cursor.boot_id(), Some(42));
+
+        // Subsequent events advance cursor past 0 and report had_new_events.
+        let batch = ipc::EventsReply {
+            events: vec![make_event(42, 1), make_event(42, 2)],
+            latest_seq: 2,
+            missed: 0,
+            boot_id: 42,
+        };
+        let step1 = cursor.advance(&batch);
+        assert_eq!(
+            step1,
+            EventCursorStep {
+                boot_changed: false,
+                had_new_events: true,
+                missed: 0,
+            }
+        );
+        assert_eq!(cursor.seq(), Some(2));
+
+        // Reboot to a random smaller boot_id resets cursor to None, then an
+        // empty initial reply on the new boot advances it cleanly to Some(0).
+        let reboot = ipc::EventsReply {
+            events: Vec::new(),
+            latest_seq: 0,
+            missed: 0,
+            boot_id: 7,
+        };
+        let step_reboot = cursor.advance(&reboot);
+        assert!(step_reboot.boot_changed);
+        assert!(!step_reboot.had_new_events);
+        assert_eq!(cursor.boot_id(), Some(7));
+        assert_eq!(cursor.seq(), None);
+
+        let step_new_empty = cursor.advance(&reboot);
+        assert!(!step_new_empty.boot_changed);
+        assert!(!step_new_empty.had_new_events);
+        assert_eq!(cursor.seq(), Some(0));
+    }
+}

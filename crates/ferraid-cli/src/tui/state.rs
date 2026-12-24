@@ -5,7 +5,7 @@
 //! drill-down toggle, reconnect continuity transition, and read-only hotkey
 //! gate is unit-testable with `ratatui::backend::TestBackend`.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -14,7 +14,7 @@ use ferraid_core::meta::Guid;
 use ferraid_proto::rpc::{ArrayEvent, JobAction, Severity, StatusInfo};
 use ferraid_proto::status::OpProgress;
 
-use crate::sampler::{MetricsSample, TelemetrySampler};
+use crate::sampler::{MetricsSample, ObserveOutcome, TelemetrySampler};
 
 /// Client-side rolling `MetricsSample` ring capacity (up to 240 s at 1 s).
 pub const MAX_RING_SAMPLES: usize = 240;
@@ -44,13 +44,6 @@ impl TimeWindow {
             Self::Sec60 => "60s",
             Self::Sec120 => "120s",
         }
-    }
-
-    /// Number of samples at `interval_ms` needed to cover this window (capped at
-    /// `MAX_RING_SAMPLES`).
-    pub fn sample_count(self, interval_ms: u64) -> usize {
-        let iv = interval_ms.max(1_000);
-        ((self.secs() * 1000) / iv).clamp(1, MAX_RING_SAMPLES as u64) as usize
     }
 }
 
@@ -171,6 +164,14 @@ impl FooterNotice {
     }
 }
 
+/// One telemetry sample positioned on a monotonic client-side timeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimedSample {
+    pub boot_id: u64,
+    pub timeline_ms: u64,
+    pub sample: MetricsSample,
+}
+
 /// Live telemetry and event state for one pool watched by the TUI.
 #[derive(Debug, Clone)]
 pub struct PoolSession {
@@ -180,13 +181,14 @@ pub struct PoolSession {
     pub mon_sock: PathBuf,
     pub snapshot: Option<StatusInfo>,
     pub last_boot_id: Option<u64>,
-    pub samples: VecDeque<MetricsSample>,
+    pub samples: VecDeque<TimedSample>,
     pub events: VecDeque<ArrayEvent>,
     pub reconnecting: bool,
     pub lagged_skipped: u64,
     pub peer_read_only: bool,
     sampler: TelemetrySampler,
-    disk_bw_samples: VecDeque<Vec<u64>>,
+    boot_ordinals: BTreeMap<u64, u64>,
+    next_boot_ordinal: u64,
 }
 
 impl PoolSession {
@@ -204,39 +206,94 @@ impl PoolSession {
             lagged_skipped: 0,
             peer_read_only: false,
             sampler: TelemetrySampler::new(),
-            disk_bw_samples: VecDeque::with_capacity(MAX_RING_SAMPLES),
+            boot_ordinals: BTreeMap::new(),
+            next_boot_ordinal: 0,
         }
     }
 
     pub fn latest_sample(&self) -> Option<&MetricsSample> {
-        self.samples.back()
+        self.samples.back().map(|entry| &entry.sample)
     }
 
-    pub fn apply_status(&mut self, mut info: StatusInfo) {
+    fn boot_ordinal(&mut self, boot_id: u64) -> u64 {
+        *self.boot_ordinals.entry(boot_id).or_insert_with(|| {
+            let ord = self.next_boot_ordinal;
+            self.next_boot_ordinal = self.next_boot_ordinal.saturating_add(1);
+            ord
+        })
+    }
+
+    fn prune_boot_ordinals(&mut self) {
+        let last_boot = self.last_boot_id;
+        self.boot_ordinals.retain(|&bid, _| {
+            Some(bid) == last_boot || self.events.iter().any(|e| e.boot_id == bid)
+        });
+    }
+
+    fn event_key(&self, ev: &ArrayEvent) -> (u64, u64) {
+        let ord = self
+            .boot_ordinals
+            .get(&ev.boot_id)
+            .copied()
+            .unwrap_or(u64::MAX);
+        (ord, ev.seq)
+    }
+
+    fn push_timed_sample(&mut self, boot_id: u64, sample: MetricsSample, interval_ms: u64) {
+        let timeline_ms = match self.samples.back() {
+            None => 0,
+            Some(last) if last.boot_id == boot_id => {
+                if sample.uptime_ms <= last.sample.uptime_ms {
+                    return;
+                }
+                last.timeline_ms
+                    .saturating_add(sample.uptime_ms - last.sample.uptime_ms)
+            }
+            Some(last) => last.timeline_ms.saturating_add(interval_ms.max(1)),
+        };
+        if self.samples.len() >= MAX_RING_SAMPLES {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(TimedSample {
+            boot_id,
+            timeline_ms,
+            sample,
+        });
+    }
+
+    pub fn seed_history(&mut self, boot_id: u64, samples: Vec<MetricsSample>, interval_ms: u64) {
+        self.reconnecting = false;
+        for sample in samples {
+            self.push_timed_sample(boot_id, sample, interval_ms);
+        }
+    }
+
+    pub fn apply_status(&mut self, mut info: StatusInfo, interval_ms: u64) {
         self.reconnecting = false;
         self.pool_name = info.status.array_name.clone();
         let boot_changed = self.last_boot_id.is_some_and(|prev| prev != info.boot_id);
         self.last_boot_id = Some(info.boot_id);
+        self.boot_ordinal(info.boot_id);
+        self.prune_boot_ordinals();
         if self.events.is_empty() || boot_changed {
             for ev in &info.recent_events {
                 self.push_event(ev.clone());
             }
         }
-        let sample = self.sampler.observe(&mut info);
-        let disk_bw: Vec<u64> = sample
-            .disk_rates
-            .iter()
-            .map(|r| r.io.read_bps.saturating_add(r.io.write_bps) / 1024)
-            .collect();
-        if self.samples.len() >= MAX_RING_SAMPLES {
-            self.samples.pop_front();
+        match self.sampler.observe_classified(&mut info) {
+            ObserveOutcome::Seeded(sample) | ObserveOutcome::SameTick(sample) => {
+                if !self
+                    .samples
+                    .back()
+                    .is_some_and(|s| s.boot_id == info.boot_id)
+                {
+                    self.push_timed_sample(info.boot_id, sample, interval_ms);
+                }
+            }
+            ObserveOutcome::Sampled(sample) => {
+                self.push_timed_sample(info.boot_id, sample, interval_ms);
+            }
         }
-        self.samples.push_back(sample);
-
-        if self.disk_bw_samples.len() >= MAX_RING_SAMPLES {
-            self.disk_bw_samples.pop_front();
-        }
-        self.disk_bw_samples.push_back(disk_bw);
 
         self.snapshot = Some(info);
     }
@@ -263,49 +320,83 @@ impl PoolSession {
         {
             return;
         }
-        if self.events.len() >= MAX_EVENT_LOG {
+        let key = (self.boot_ordinal(ev.boot_id), ev.seq);
+        let fast_back = self
+            .events
+            .back()
+            .is_none_or(|back| self.event_key(back) < key);
+        if fast_back {
+            self.events.push_back(ev);
+        } else {
+            let mut pos = self.events.len();
+            while pos > 0 && self.event_key(&self.events[pos - 1]) > key {
+                pos -= 1;
+            }
+            self.events.insert(pos, ev);
+        }
+        while self.events.len() > MAX_EVENT_LOG {
             self.events.pop_front();
         }
-        self.events.push_back(ev);
+        self.prune_boot_ordinals();
     }
 
     /// Extract recent throughput samples `(x_sec_ago, phys_r_mib, phys_w_mib, guest_rw_mib)`
-    /// for the selected [`TimeWindow`].
+    /// for the selected [`TimeWindow`] using monotonic `timeline_ms` offsets.
     pub fn throughput_series(
         &self,
         window: TimeWindow,
-        interval_ms: u64,
+        _interval_ms: u64,
     ) -> Vec<(f64, f64, f64, f64)> {
-        let max_n = window.sample_count(interval_ms);
-        let skip = self.samples.len().saturating_sub(max_n);
-        let slice_len = self.samples.len().saturating_sub(skip);
-        let dt_s = interval_ms.max(1_000) as f64 / 1000.0;
+        let Some(latest_ms) = self.samples.back().map(|entry| entry.timeline_ms) else {
+            return Vec::new();
+        };
+        let min_x = -(window.secs() as f64);
         let to_mib = |bps: u64| bps as f64 / (1024.0 * 1024.0);
         self.samples
             .iter()
-            .skip(skip)
-            .enumerate()
-            .map(|(i, sample)| {
-                let x = -((slice_len.saturating_sub(1 + i)) as f64) * dt_s;
-                let t = &sample.array_totals;
-                (
-                    x,
-                    to_mib(t.dev_read_bps),
-                    to_mib(t.dev_write_bps),
-                    to_mib(t.guest_read_bps.saturating_add(t.guest_write_bps)),
-                )
+            .filter_map(|entry| {
+                let x = -((latest_ms.saturating_sub(entry.timeline_ms)) as f64 / 1000.0);
+                (x >= min_x).then(|| {
+                    let t = &entry.sample.array_totals;
+                    (
+                        x,
+                        to_mib(t.dev_read_bps),
+                        to_mib(t.dev_write_bps),
+                        to_mib(t.guest_read_bps.saturating_add(t.guest_write_bps)),
+                    )
+                })
             })
             .collect()
     }
 
-    /// Recent per-disk total bandwidth samples (KiB/s) for inline mini sparkline.
-    pub fn disk_bw_sparkline(&self, member_idx: usize, max_points: usize) -> Vec<u64> {
-        let skip = self.disk_bw_samples.len().saturating_sub(max_points);
-        self.disk_bw_samples
-            .iter()
-            .skip(skip)
-            .map(|row| row.get(member_idx).copied().unwrap_or(0))
-            .collect()
+    /// Per-disk Read and Write throughput history `(read_bps, write_bps)` over
+    /// `window`, strictly filtered to the current `boot_id` so pre-reboot
+    /// member indices never bleed across offline membership changes.
+    pub fn disk_rw_series(&self, member_idx: usize, window: TimeWindow) -> (Vec<u64>, Vec<u64>) {
+        let Some(current_boot_id) = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.boot_id)
+            .or(self.last_boot_id)
+        else {
+            return (Vec::new(), Vec::new());
+        };
+        let Some(latest_ms) = self.samples.back().map(|entry| entry.timeline_ms) else {
+            return (Vec::new(), Vec::new());
+        };
+        let cutoff_ms = latest_ms.saturating_sub(window.secs().saturating_mul(1_000));
+        let mut reads = Vec::new();
+        let mut writes = Vec::new();
+        for entry in &self.samples {
+            if entry.boot_id != current_boot_id || entry.timeline_ms < cutoff_ms {
+                continue;
+            }
+            if let Some(dr) = entry.sample.disk_rates.get(member_idx) {
+                reads.push(dr.io.read_bps);
+                writes.push(dr.io.write_bps);
+            }
+        }
+        (reads, writes)
     }
 
     /// Recent write-amplification values (`write_amp_x100`) for trend sparklines.
@@ -315,7 +406,7 @@ impl PoolSession {
         self.samples
             .iter()
             .skip(skip)
-            .map(|sample| sample.array_totals.write_amp_x100)
+            .map(|entry| entry.sample.array_totals.write_amp_x100)
             .collect()
     }
 
@@ -324,9 +415,9 @@ impl PoolSession {
         let skip = self.samples.len().saturating_sub(max_points);
         let mut guest = Vec::new();
         let mut disk = Vec::new();
-        for sample in self.samples.iter().skip(skip) {
-            guest.push(sample.array_totals.guest_p99_us.unwrap_or(0));
-            disk.push(sample.array_totals.dev_p99_us.unwrap_or(0));
+        for entry in self.samples.iter().skip(skip) {
+            guest.push(entry.sample.array_totals.guest_p99_us.unwrap_or(0));
+            disk.push(entry.sample.array_totals.dev_p99_us.unwrap_or(0));
         }
         (guest, disk)
     }
@@ -399,9 +490,17 @@ impl AppState {
         self.pools.get(self.active_pool)
     }
 
-    pub fn apply_status(&mut self, pool_idx: usize, info: StatusInfo) {
+    pub fn seed_history(&mut self, pool_idx: usize, boot_id: u64, samples: Vec<MetricsSample>) {
+        let interval_ms = self.interval_ms;
         if let Some(pool) = self.pools.get_mut(pool_idx) {
-            pool.apply_status(info);
+            pool.seed_history(boot_id, samples, interval_ms);
+        }
+    }
+
+    pub fn apply_status(&mut self, pool_idx: usize, info: StatusInfo) {
+        let interval_ms = self.interval_ms;
+        if let Some(pool) = self.pools.get_mut(pool_idx) {
+            pool.apply_status(info, interval_ms);
             if pool_idx == self.active_pool {
                 self.clamp_selected_disk();
             }
@@ -795,5 +894,220 @@ mod tests {
         let mut app2 = AppState::new(vec![make_pool("alpha", 1)], 0, 1000);
         app2.handle_key(ctrl_key('c'));
         assert!(app2.should_quit);
+    }
+
+    fn make_event(boot_id: u64, seq: u64, severity: Severity) -> ArrayEvent {
+        ArrayEvent {
+            seq,
+            boot_id,
+            timestamp_unix_ms: 1_700_000_000_000 + seq * 1_000,
+            uptime_ms: seq * 1_000,
+            severity,
+            kind: EventKind::JobStarted { op: OpKind::Scrub },
+        }
+    }
+
+    fn make_history_sample(uptime_ms: u64, read_bps: u64, write_bps: u64) -> MetricsSample {
+        use ferraid_proto::telemetry::{ArrayLiveTotals, DiskLiveRates, DiskOsRates};
+        MetricsSample {
+            uptime_ms,
+            dirty_regions: 1,
+            array_totals: ArrayLiveTotals {
+                dev_read_bps: read_bps,
+                dev_write_bps: write_bps,
+                guest_read_bps: read_bps / 2,
+                guest_write_bps: write_bps / 2,
+                guest_p99_us: Some(2_400),
+                dev_p99_us: Some(1_100),
+                ..Default::default()
+            },
+            disk_rates: vec![
+                DiskOsRates {
+                    io: DiskLiveRates {
+                        read_bps,
+                        write_bps,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                DiskOsRates::default(),
+            ],
+            vdev_rates: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn event_backfill_and_random_smaller_boot_id_preserve_chronological_order() {
+        let mut app = AppState::new(vec![make_pool("demo", 1)], 0, 1_000);
+
+        // Initial status carries recent_events #2..=#11 for boot_id=1000.
+        let mut s1 = sample_status_info("demo", Guid([1; 16]));
+        s1.boot_id = 1000;
+        s1.uptime_ms = 20_000;
+        s1.recent_events = (2..=11)
+            .map(|seq| make_event(1000, seq, Severity::Info))
+            .collect();
+        app.apply_status(0, s1);
+
+        // Full ring backfill delivers #1..=#11: #1 must land oldest, never above #11.
+        let backfill: Vec<ArrayEvent> = (1..=11)
+            .map(|seq| make_event(1000, seq, Severity::Info))
+            .collect();
+        app.apply_events(0, backfill, 0);
+        let seqs_boot1: Vec<(u64, u64)> = app
+            .current_pool()
+            .unwrap()
+            .filtered_events(false)
+            .iter()
+            .map(|e| (e.boot_id, e.seq))
+            .collect();
+        let expected_boot1: Vec<(u64, u64)> = (1..=11).rev().map(|s| (1000, s)).collect();
+        assert_eq!(seqs_boot1, expected_boot1);
+
+        // Worker restarts with a numerically SMALLER random boot_id=7.
+        // Status carries recent_events #3..=#4, then backfill sends #1..=#4.
+        let mut s2 = sample_status_info("demo", Guid([1; 16]));
+        s2.boot_id = 7;
+        s2.uptime_ms = 5_000;
+        s2.recent_events = vec![
+            make_event(7, 3, Severity::Warn),
+            make_event(7, 4, Severity::Info),
+        ];
+        app.apply_status(0, s2);
+        app.apply_events(
+            0,
+            (1..=4)
+                .map(|seq| make_event(7, seq, Severity::Info))
+                .collect(),
+            0,
+        );
+
+        let seqs_after_reboot: Vec<(u64, u64)> = app
+            .current_pool()
+            .unwrap()
+            .filtered_events(false)
+            .iter()
+            .map(|e| (e.boot_id, e.seq))
+            .collect();
+        let mut expected_reboot: Vec<(u64, u64)> = (1..=4).rev().map(|s| (7, s)).collect();
+        expected_reboot.extend((1..=11).rev().map(|s| (1000, s)));
+        assert_eq!(seqs_after_reboot, expected_reboot);
+
+        // Flood beyond MAX_EVENT_LOG on boot_id=7 -> caps at 256 newest and prunes boot_id=1000.
+        let flood: Vec<ArrayEvent> = (5..=270)
+            .map(|seq| make_event(7, seq, Severity::Info))
+            .collect();
+        app.apply_events(0, flood, 0);
+        let pool = app.current_pool().unwrap();
+        assert_eq!(pool.events.len(), MAX_EVENT_LOG);
+        assert_eq!(pool.filtered_events(false).first().unwrap().seq, 270);
+        assert_eq!(pool.filtered_events(false).last().unwrap().seq, 15);
+        assert!(
+            !pool.boot_ordinals.contains_key(&1000),
+            "evicted boot_id must be pruned from boot_ordinals"
+        );
+        assert!(pool.boot_ordinals.contains_key(&7));
+    }
+
+    #[test]
+    fn cold_start_history_seeding_avoids_zero_drop_and_preserves_timeline_spacing() {
+        let mut app = AppState::new(vec![make_pool("demo", 1)], 0, 5_000);
+
+        // Seed 10 1s daemon ticks + one out-of-order duplicate uptime_ms=5_000.
+        let mut history: Vec<MetricsSample> = (1..=10)
+            .map(|sec| make_history_sample(sec * 1_000, 12 << 20, 4 << 20))
+            .collect();
+        history.insert(5, make_history_sample(5_000, 99 << 20, 99 << 20));
+        app.seed_history(0, 42, history);
+        assert_eq!(app.pools[0].samples.len(), 10);
+
+        // Initial status produces ObserveOutcome::Seeded on boot_id=42 -> must NOT
+        // overwrite latest_sample() with synthetic zeros.
+        let mut status1 = sample_status_info("demo", Guid([1; 16]));
+        status1.boot_id = 42;
+        status1.uptime_ms = 10_200;
+        status1.status.stats.dev_read_bytes = 100 << 20;
+        app.apply_status(0, status1.clone());
+        assert_eq!(app.pools[0].samples.len(), 10);
+        assert_eq!(
+            app.pools[0]
+                .latest_sample()
+                .unwrap()
+                .array_totals
+                .dev_read_bps,
+            12 << 20
+        );
+
+        // Repeating status1 at the same uptime_ms=10_200 produces ObserveOutcome::SameTick
+        // with all-zero rates (last_sample is still None) -> must also NOT clobber history.
+        app.apply_status(0, status1);
+        assert_eq!(app.pools[0].samples.len(), 10);
+        assert_eq!(
+            app.pools[0]
+                .latest_sample()
+                .unwrap()
+                .array_totals
+                .dev_read_bps,
+            12 << 20
+        );
+
+        // Next 5s poll produces ObserveOutcome::Sampled at uptime_ms=15_200.
+        let mut status2 = sample_status_info("demo", Guid([1; 16]));
+        status2.boot_id = 42;
+        status2.uptime_ms = 15_200;
+        status2.status.stats.dev_read_bytes = 150 << 20;
+        app.apply_status(0, status2.clone());
+        assert_eq!(app.pools[0].samples.len(), 11);
+
+        // Duplicate same-tick status (uptime_ms=15_200) must be ignored.
+        app.apply_status(0, status2);
+        assert_eq!(app.pools[0].samples.len(), 11);
+
+        // Verify exact timeline_ms x-offsets: 1s daemon ticks stay 1.0s apart even with --interval 5.
+        let series = app.pools[0].throughput_series(TimeWindow::Sec60, 5_000);
+        assert_eq!(series.len(), 11);
+        let xs: Vec<f64> = series.iter().map(|&(x, _, _, _)| x).collect();
+        assert!((xs[10] - 0.0).abs() < 1e-6);
+        assert!((xs[9] - (-5.2)).abs() < 1e-6);
+        assert!((xs[8] - (-6.2)).abs() < 1e-6);
+        assert!((xs[0] - (-14.2)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn disk_rw_series_isolates_current_boot_id_across_reboots() {
+        let mut app = AppState::new(vec![make_pool("demo", 1)], 0, 2_000);
+
+        // Boot 100: disk 0 busy at 50 MiB/s R / 20 MiB/s W.
+        app.seed_history(
+            0,
+            100,
+            vec![
+                make_history_sample(1_000, 50 << 20, 20 << 20),
+                make_history_sample(2_000, 50 << 20, 20 << 20),
+            ],
+        );
+        let mut st_old = sample_status_info("demo", Guid([1; 16]));
+        st_old.boot_id = 100;
+        st_old.uptime_ms = 2_200;
+        app.apply_status(0, st_old);
+
+        // Reboot to smaller boot_id=5: disk 0 now at 3 MiB/s R / 7 MiB/s W.
+        app.seed_history(0, 5, vec![make_history_sample(1_000, 3 << 20, 7 << 20)]);
+        let mut st_new = sample_status_info("demo", Guid([1; 16]));
+        st_new.boot_id = 5;
+        st_new.uptime_ms = 1_200;
+        app.apply_status(0, st_new);
+
+        // Pool-level throughput series preserves continuity across the reboot (stepped by interval_ms=2000ms).
+        let pool_series = app.pools[0].throughput_series(TimeWindow::Sec60, 2_000);
+        assert_eq!(pool_series.len(), 3);
+        assert!((pool_series[2].0 - 0.0).abs() < 1e-6);
+        assert!((pool_series[1].0 - (-2.0)).abs() < 1e-6);
+        assert!((pool_series[0].0 - (-3.0)).abs() < 1e-6);
+
+        // Per-disk drill-down series filters strictly to current_boot_id=5.
+        let (reads, writes) = app.pools[0].disk_rw_series(0, TimeWindow::Sec60);
+        assert_eq!(reads, vec![3 << 20]);
+        assert_eq!(writes, vec![7 << 20]);
     }
 }
