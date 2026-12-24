@@ -7,6 +7,9 @@ use ferraid_core::meta::{ArrayMeta, ConfigPlacement, Guid, MemberRole, MemberSta
 use ferraid_proto::rpc::{RpcRequest, RpcResponse};
 
 use crate::control::ipc;
+use ferraid_datapath::disk::device::{
+    build_by_id_display_map, friendly_display_path_in, has_sysfs_holders,
+};
 use ferraid_datapath::disk::host_config::{
     effective_intent_dir, host_config_paths_for_pool, matches_pool_selector,
     resolve_host_config_dirs, scan_host_configs_in_dirs,
@@ -15,7 +18,7 @@ use ferraid_datapath::disk::pool_lock::{
     ADMIN_SOCK_FILENAME, MON_SOCK_FILENAME, RuntimeMeta, admin_sock_path, mon_sock_path,
     scan_runtime_pools,
 };
-use ferraid_datapath::disk::probe::probe_pools_in;
+use ferraid_datapath::disk::probe::{ProbedPool, probe_pools_in};
 use ferraid_datapath::disk::rebuild_state::{read_rebuild_state, rebuild_state_path};
 use ferraid_datapath::disk::select::{PoolLocality, classify_pool_locality};
 
@@ -182,6 +185,78 @@ pub fn discover_local_pools(run_dir: &Path, host_config_dirs: &[PathBuf]) -> Vec
     list
 }
 
+/// Deduplicate probed replica paths by `meta_part_uuid`, preferring top-level
+/// devices (`!has_holders(&p)`) over held backing slaves (e.g. `loop0` under
+/// `dm-0`), and return `(deduped_by_meta_uuid, total_unique_replicas)`.
+fn dedup_probed_member_paths(
+    member_paths: Vec<(PathBuf, Option<Guid>)>,
+    mut has_holders: impl FnMut(&Path) -> bool,
+) -> (BTreeMap<Guid, PathBuf>, usize) {
+    let mut by_meta_uuid: BTreeMap<Guid, (PathBuf, bool)> = BTreeMap::new();
+    let mut unkeyed_count = 0usize;
+    for (path, meta_part_uuid_opt) in member_paths {
+        match meta_part_uuid_opt {
+            Some(mpu) => {
+                let held = has_holders(&path);
+                match by_meta_uuid.get_mut(&mpu) {
+                    Some((existing_path, existing_held)) => {
+                        if *existing_held && !held {
+                            *existing_path = path;
+                            *existing_held = false;
+                        }
+                    }
+                    None => {
+                        by_meta_uuid.insert(mpu, (path, held));
+                    }
+                }
+            }
+            None => {
+                unkeyed_count += 1;
+            }
+        }
+    }
+    let total = by_meta_uuid.len() + unkeyed_count;
+    let winners = by_meta_uuid
+        .into_iter()
+        .map(|(mpu, (path, _))| (mpu, path))
+        .collect();
+    (winners, total)
+}
+
+fn apply_probed_pool_group(
+    entry: &mut KnownPool,
+    group: ProbedPool,
+    has_holders: impl FnMut(&Path) -> bool,
+    mut format_path: impl FnMut(&Path) -> PathBuf,
+) {
+    if entry.meta.is_none() || (group.seqno, group.epoch) > (entry.config_seqno, entry.config_epoch)
+    {
+        entry.config_seqno = group.seqno;
+        entry.config_epoch = group.epoch;
+        if entry.pool_name.is_empty() || !entry.is_live {
+            entry.pool_name = group.meta.array_name.to_string();
+        }
+        entry.meta = Some(group.meta);
+    }
+    let (deduped_by_meta, replica_count) =
+        dedup_probed_member_paths(group.member_paths, has_holders);
+    entry.config_replica_count += replica_count;
+    if let Some(ref meta) = entry.meta {
+        for (mpu, path) in deduped_by_meta {
+            if let Some(m) = meta
+                .members
+                .iter()
+                .find(|m| m.meta_part_uuid.map(|u| u.as_guid()) == Some(mpu))
+            {
+                let display = format_path(&path);
+                entry
+                    .member_paths
+                    .insert(m.part_uuid.as_guid(), display.display().to_string());
+            }
+        }
+    }
+}
+
 /// Discover live, stopped local, and (when `scan_dir` is provided or readable as
 /// root) on-disk foreign pools. Strictly read-only.
 pub fn discover_all_pools(
@@ -205,6 +280,7 @@ pub fn discover_all_pools(
             Err(_) if !explicit_scan => BTreeMap::new(),
             Err(e) => return Err(e),
         };
+        let by_id_map = (!groups.is_empty()).then(build_by_id_display_map);
         for (guid, group) in groups {
             let entry = pools.entry(guid).or_insert_with(|| KnownPool {
                 pool_guid: guid,
@@ -222,31 +298,14 @@ pub fn discover_all_pools(
                 config_redundancy_warning: None,
                 rebuild_pending: false,
             });
-            if entry.meta.is_none()
-                || (group.seqno, group.epoch) > (entry.config_seqno, entry.config_epoch)
-            {
-                entry.config_seqno = group.seqno;
-                entry.config_epoch = group.epoch;
-                if entry.pool_name.is_empty() || !entry.is_live {
-                    entry.pool_name = group.meta.array_name.to_string();
-                }
-                entry.meta = Some(group.meta);
-            }
-            entry.config_replica_count += group.member_paths.len();
-            if let Some(ref meta) = entry.meta {
-                for (p, meta_part_uuid_opt) in group.member_paths {
-                    if let Some(mpu) = meta_part_uuid_opt
-                        && let Some(m) = meta
-                            .members
-                            .iter()
-                            .find(|m| m.meta_part_uuid.map(|u| u.as_guid()) == Some(mpu))
-                    {
-                        entry
-                            .member_paths
-                            .insert(m.part_uuid.as_guid(), p.display().to_string());
-                    }
-                }
-            }
+            apply_probed_pool_group(entry, group, has_sysfs_holders, |p| {
+                friendly_display_path_in(
+                    p,
+                    Path::new("/sys"),
+                    Path::new("/dev/mapper"),
+                    by_id_map.as_ref(),
+                )
+            });
         }
     }
 
@@ -385,4 +444,168 @@ pub fn resolve_live_pool(
 ) -> Result<KnownPool> {
     let pools = discover_local_pools(run_dir, host_config_dirs);
     resolve_live_pool_from(&pools, query, allow_auto_single)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferraid_core::meta::{
+        ARRAY_META_FORMAT_VERSION, DEFAULT_IO_ALIGN, MemberMeta, MetaPartUuid, PayloadPartUuid,
+        PoolGuid, PoolName,
+    };
+    use ferraid_core::parity::{DataSlot, ParityKind};
+
+    fn five_member_meta() -> (ArrayMeta, Vec<(Guid, Guid)>) {
+        let array_guid = PoolGuid::try_from(Guid([0xaa; 16])).unwrap();
+        let mut members = Vec::new();
+        let mut uuids = Vec::new();
+        for i in 0u8..5 {
+            let pu = PayloadPartUuid::try_from(Guid([0x10 + i; 16])).unwrap();
+            let mu = MetaPartUuid::try_from(Guid([0x50 + i; 16])).unwrap();
+            uuids.push((pu.as_guid(), mu.as_guid()));
+            if i < 3 {
+                members.push(MemberMeta::new_data(
+                    pu,
+                    DataSlot::new(i).unwrap(),
+                    MemberState::Ok,
+                    16 << 20,
+                    Some(mu),
+                ));
+            } else {
+                let kind = if i == 3 { ParityKind::P } else { ParityKind::Q };
+                members.push(MemberMeta::new_parity(
+                    pu,
+                    kind,
+                    MemberState::Ok,
+                    16 << 20,
+                    0,
+                    Some(mu),
+                    None,
+                ));
+            }
+        }
+        let meta = ArrayMeta {
+            format_version: ARRAY_META_FORMAT_VERSION,
+            config_placement: ConfigPlacement::All,
+            array_guid,
+            array_name: PoolName::new("demo").unwrap(),
+            granule_size: 4096,
+            region_size: 64 << 10,
+            io_align: DEFAULT_IO_ALIGN,
+            expected_host_replicas: 1,
+            members,
+            lineage: Vec::new(),
+        };
+        (meta, uuids)
+    }
+
+    fn empty_known_pool(guid: Guid) -> KnownPool {
+        KnownPool {
+            pool_guid: guid,
+            pool_name: String::new(),
+            is_live: false,
+            runtime_meta: None,
+            admin_sock: PathBuf::from("/run/ferraid/pools/demo/admin.sock"),
+            mon_sock: PathBuf::from("/run/ferraid/pools/demo/mon.sock"),
+            meta: None,
+            config_seqno: 0,
+            config_epoch: 0,
+            locality: PoolLocality::Local,
+            member_paths: BTreeMap::new(),
+            config_replica_count: 0,
+            config_redundancy_warning: None,
+            rebuild_pending: false,
+        }
+    }
+
+    #[test]
+    fn stacked_dm_and_loop_replicas_dedup_before_counting_and_prefer_non_holder() {
+        let (meta, uuids) = five_member_meta();
+        let guid = meta.array_guid.as_guid();
+        let names = ["demo-d0", "demo-d1", "demo-d2", "demo-p0", "demo-p1"];
+
+        // Test BOTH discovery orderings: `dm-*` before `loop*` AND `loop*` before `dm-*`.
+        for loops_first in [false, true] {
+            let mut member_paths = Vec::new();
+            let dms: Vec<(PathBuf, Option<Guid>)> = (0..5)
+                .map(|i| (PathBuf::from(format!("/dev/dm-{i}")), Some(uuids[i].1)))
+                .collect();
+            let loops: Vec<(PathBuf, Option<Guid>)> = (0..5)
+                .map(|i| (PathBuf::from(format!("/dev/loop{i}")), Some(uuids[i].1)))
+                .collect();
+            if loops_first {
+                member_paths.extend(loops);
+                member_paths.extend(dms);
+            } else {
+                member_paths.extend(dms);
+                member_paths.extend(loops);
+            }
+
+            let group = ProbedPool {
+                array_guid: guid,
+                meta: meta.clone(),
+                seqno: 1,
+                epoch: 0,
+                member_paths,
+            };
+
+            let mut entry = empty_known_pool(guid);
+            apply_probed_pool_group(
+                &mut entry,
+                group,
+                |p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("loop"))
+                },
+                |p| {
+                    if let Some(idx) = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .and_then(|n| n.strip_prefix("dm-"))
+                        .and_then(|s| s.parse::<usize>().ok())
+                    {
+                        PathBuf::from(format!("/dev/mapper/{}", names[idx]))
+                    } else {
+                        p.to_path_buf()
+                    }
+                },
+            );
+
+            assert_eq!(
+                entry.config_replica_count, 5,
+                "loops_first={loops_first}: stacked dm+loop must count 5 replicas, not 10"
+            );
+            assert_eq!(entry.member_paths.len(), 5);
+            for (i, (pu, _)) in uuids.iter().enumerate() {
+                assert_eq!(
+                    entry.member_paths.get(pu).map(String::as_str),
+                    Some(format!("/dev/mapper/{}", names[i]).as_str()),
+                    "loops_first={loops_first}: member {i} must prefer top-level dm alias over held loop"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dedup_probed_member_paths_keeps_held_only_fallback_and_unkeyed_entries() {
+        let mu0 = Guid([0x01; 16]);
+        let mu1 = Guid([0x02; 16]);
+        let input = vec![
+            (PathBuf::from("/dev/loop0"), Some(mu0)),
+            (PathBuf::from("/dev/loop1"), Some(mu1)),
+            (PathBuf::from("/dev/dm-1"), Some(mu1)),
+            (PathBuf::from("/dev/raw0"), None),
+        ];
+
+        let (winners, total) = dedup_probed_member_paths(input, |p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("loop"))
+        });
+
+        assert_eq!(total, 3);
+        assert_eq!(winners.get(&mu0), Some(&PathBuf::from("/dev/loop0")));
+        assert_eq!(winners.get(&mu1), Some(&PathBuf::from("/dev/dm-1")));
+    }
 }

@@ -1,7 +1,8 @@
 //! Lockless read-only inspection of A/B [`ConfigPage`] replicas
 //! (`ferraid inspect-config <TARGET>`).
 
-use std::collections::BTreeSet;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -10,7 +11,7 @@ use serde::Serialize;
 
 use ferraid_core::format::config_page::{CommitPhase, DecodedConfigPage, SlotInspectStatus};
 use ferraid_core::format::sealed::PAGE_SIZE;
-use ferraid_core::meta::{ArrayMeta, Guid, MemberRole};
+use ferraid_core::meta::{ArrayMeta, Guid, Hash128, MemberRole, PoolGuid};
 use ferraid_datapath::disk::config_inspect::{
     inspect_config_location, resolve_config_replica_locations,
 };
@@ -268,6 +269,22 @@ fn format_array_meta(out: &mut String, meta: &ArrayMeta, style: RenderStyle) {
     }
 }
 
+/// Deduplication key for multi-replica `decoded ArrayMeta` rendering.
+///
+/// Deliberately omits per-replica `epoch` because `ConfigMirror` increments
+/// `epoch` once per replica write during 2PC (so active replicas at the same
+/// committed `seqno` carry distinct `epoch`s for identical `ArrayMeta` bytes).
+/// Including `array_guid` + `payload_hash` matches `DecodedConfigPage::same_content`.
+type PayloadDedupKey = (u64, CommitPhase, PoolGuid, Hash128);
+
+struct DedupedPayload<'a> {
+    key: PayloadDedupKey,
+    max_epoch: u64,
+    first_idx: usize,
+    meta: &'a ArrayMeta,
+    replicas: Vec<(&'a str, &'static str, u64, bool)>,
+}
+
 /// Format [`InspectConfigOutput`] cleanly for terminal display.
 pub fn format_inspect_config(out_data: &InspectConfigOutput, style: RenderStyle) -> String {
     let mut out = String::new();
@@ -295,6 +312,10 @@ pub fn format_inspect_config(out_data: &InspectConfigOutput, style: RenderStyle)
             out_data.replicas.len()
         );
     }
+
+    let dedup_payloads = out_data.replicas.len() > 1;
+    let mut payload_groups: Vec<DedupedPayload<'_>> = Vec::new();
+    let mut payload_group_idx: BTreeMap<PayloadDedupKey, usize> = BTreeMap::new();
 
     for (idx, rep) in out_data.replicas.iter().enumerate() {
         if idx > 0 {
@@ -334,7 +355,7 @@ pub fn format_inspect_config(out_data: &InspectConfigOutput, style: RenderStyle)
             );
         }
 
-        let mut decoded_meta: Option<(&'static str, &ArrayMeta)> = None;
+        let mut decoded_page: Option<(&'static str, &DecodedConfigPage)> = None;
         for slot in &rep.slots {
             let is_active = rep.active_slot.as_deref() == Some(slot.slot);
             let status_tag = match &slot.detail {
@@ -366,15 +387,75 @@ pub fn format_inspect_config(out_data: &InspectConfigOutput, style: RenderStyle)
                         "    seqno={} epoch={} phase={ph} payload_hash={} parent_hash={}",
                         d.seqno, d.epoch, d.payload_hash, d.parent_hash
                     );
-                    if is_active || decoded_meta.is_none() {
-                        decoded_meta = Some((slot.slot, &d.meta));
+                    if is_active || decoded_page.is_none() {
+                        decoded_page = Some((slot.slot, d));
                     }
                 }
             }
         }
-        if let Some((slot_name, meta)) = decoded_meta {
-            let _ = writeln!(out, "  decoded ArrayMeta (from Slot {slot_name}):");
-            format_array_meta(&mut out, meta, style);
+        if let Some((slot_name, page)) = decoded_page {
+            if dedup_payloads {
+                let key = (
+                    page.seqno,
+                    page.phase,
+                    page.meta.array_guid,
+                    page.payload_hash,
+                );
+                let rep_entry = (
+                    rep.path.as_str(),
+                    slot_name,
+                    page.epoch,
+                    rep.stale.is_some(),
+                );
+                if let Some(&group_i) = payload_group_idx.get(&key) {
+                    let group = &mut payload_groups[group_i];
+                    group.max_epoch = group.max_epoch.max(page.epoch);
+                    group.replicas.push(rep_entry);
+                } else {
+                    let group_i = payload_groups.len();
+                    payload_group_idx.insert(key, group_i);
+                    payload_groups.push(DedupedPayload {
+                        key,
+                        max_epoch: page.epoch,
+                        first_idx: idx,
+                        meta: &page.meta,
+                        replicas: vec![rep_entry],
+                    });
+                }
+            } else {
+                let _ = writeln!(out, "  decoded ArrayMeta (from Slot {slot_name}):");
+                format_array_meta(&mut out, &page.meta, style);
+            }
+        }
+    }
+
+    if dedup_payloads && !payload_groups.is_empty() {
+        payload_groups.sort_by_key(|g| (Reverse((g.key.0, g.key.1, g.max_epoch)), g.first_idx));
+        for group in payload_groups {
+            let (seqno, phase, _, payload_hash) = group.key;
+            let count = group.replicas.len();
+            let rep_word = if count == 1 { "replica" } else { "replicas" };
+            let _ = writeln!(out);
+            let _ = writeln!(
+                out,
+                "{} (seqno={seqno} phase={} payload_hash={payload_hash}, {count} {rep_word}):",
+                style.bold("decoded ArrayMeta"),
+                phase_str(phase),
+            );
+            let _ = writeln!(out, "  replicas:");
+            for (path, slot_name, epoch, is_stale) in group.replicas {
+                if is_stale {
+                    let _ = writeln!(
+                        out,
+                        "    - {path} (Slot {slot_name}, epoch={epoch}) {}",
+                        style.amber("[STALE]")
+                    );
+                } else {
+                    let _ = writeln!(out, "    - {path} (Slot {slot_name}, epoch={epoch})");
+                }
+            }
+            let _ = writeln!(out, "  payload:");
+            format_array_meta(&mut out, group.meta, style);
         }
     }
     out
@@ -897,6 +978,209 @@ mod tests {
             active_plain.contains("CONFIG INSPECT demo (3 replica(s))")
                 && !active_plain.contains("retired/stale"),
             "clean pool must not show retired/stale:\n{active_plain}"
+        );
+        // 3 identical active replicas deduplicate to one decoded ArrayMeta block.
+        assert_eq!(
+            active_plain.matches("decoded ArrayMeta").count(),
+            1,
+            "identical multi-replica pool must print decoded ArrayMeta once:\n{active_plain}"
+        );
+        // Mixed active (seqno=2) + retired/stale (seqno=1) prints 2 distinct ArrayMeta blocks.
+        assert_eq!(
+            plain.matches("decoded ArrayMeta").count(),
+            2,
+            "active + stale replicas must print 2 distinct decoded ArrayMeta blocks:\n{plain}"
+        );
+        // Single-replica formatting preserves the inline layout unchanged.
+        assert!(
+            single_plain.contains("  decoded ArrayMeta (from Slot "),
+            "single-replica output must keep inline decoded ArrayMeta:\n{single_plain}"
+        );
+    }
+
+    #[test]
+    fn format_inspect_config_multi_replica_dedups_identical_and_isolates_divergent_payloads() {
+        use ferraid_core::meta::{
+            ARRAY_META_FORMAT_VERSION, DEFAULT_IO_ALIGN, MemberMeta, MemberState, MetaPartUuid,
+            PayloadPartUuid, PoolGuid, PoolName,
+        };
+        use ferraid_core::parity::{DataSlot, ParityKind};
+
+        let make_meta = |name: &str| ArrayMeta {
+            format_version: ARRAY_META_FORMAT_VERSION,
+            config_placement: ConfigPlacement::All,
+            array_guid: PoolGuid::try_from(Guid([0xab; 16])).unwrap(),
+            array_name: PoolName::new(name).unwrap(),
+            granule_size: 4096,
+            region_size: 64 << 10,
+            io_align: DEFAULT_IO_ALIGN,
+            expected_host_replicas: 1,
+            members: vec![
+                MemberMeta::new_data(
+                    PayloadPartUuid::try_from(Guid([0x01; 16])).unwrap(),
+                    DataSlot::new(0).unwrap(),
+                    MemberState::Ok,
+                    16 << 20,
+                    Some(MetaPartUuid::try_from(Guid([0x11; 16])).unwrap()),
+                ),
+                MemberMeta::new_parity(
+                    PayloadPartUuid::try_from(Guid([0x02; 16])).unwrap(),
+                    ParityKind::P,
+                    MemberState::Ok,
+                    16 << 20,
+                    0,
+                    Some(MetaPartUuid::try_from(Guid([0x12; 16])).unwrap()),
+                    None,
+                ),
+            ],
+            lineage: Vec::new(),
+        };
+
+        let page_v2_a = DecodedConfigPage {
+            seqno: 2,
+            epoch: 8,
+            phase: CommitPhase::Committed,
+            payload_hash: Hash128([0x22; 16]),
+            parent_hash: Hash128([0x11; 16]),
+            meta: make_meta("demo"),
+        };
+        // Same committed seqno + payload_hash with a different per-replica 2PC epoch.
+        let page_v2_a_other_epoch = DecodedConfigPage {
+            epoch: 6,
+            ..page_v2_a.clone()
+        };
+        let page_v2_divergent = DecodedConfigPage {
+            seqno: 2,
+            epoch: 7,
+            phase: CommitPhase::Committed,
+            payload_hash: Hash128([0x33; 16]),
+            parent_hash: Hash128([0x11; 16]),
+            meta: make_meta("demo-divergent"),
+        };
+        let page_v1_stale = DecodedConfigPage {
+            seqno: 1,
+            epoch: 2,
+            phase: CommitPhase::Committed,
+            payload_hash: Hash128([0x11; 16]),
+            parent_hash: Hash128::ZERO,
+            meta: make_meta("demo-old"),
+        };
+
+        let make_rep =
+            |path: &str,
+             kind: &str,
+             slot_a: InspectedSlotDetail,
+             slot_b: InspectedSlotDetail,
+             active: Option<&str>,
+             stale: Option<ReplicaStaleStatus>| InspectedReplica {
+                path: path.into(),
+                source_kind: kind.into(),
+                disk_guid: None,
+                part_uuid: None,
+                slice_offset_bytes: None,
+                slice_len_bytes: None,
+                device_len_bytes: 8192,
+                active_slot: active.map(str::to_string),
+                stale,
+                slots: [
+                    InspectedSlot {
+                        slot: "A",
+                        offset_bytes: 0,
+                        detail: slot_a,
+                    },
+                    InspectedSlot {
+                        slot: "B",
+                        offset_bytes: 4096,
+                        detail: slot_b,
+                    },
+                ],
+            };
+
+        // 1. Single-replica keeps inline `decoded ArrayMeta (from Slot A):` unchanged.
+        let single = InspectConfigOutput {
+            target: "/dev/mapper/demo-d0".into(),
+            replicas: vec![make_rep(
+                "/dev/mapper/demo-d0",
+                "gpt_meta_partition",
+                InspectedSlotDetail::Valid(page_v2_a.clone()),
+                InspectedSlotDetail::Blank,
+                Some("A"),
+                None,
+            )],
+        };
+        let single_text = format_inspect_config(&single, RenderStyle::PLAIN);
+        assert!(single_text.is_ascii());
+        assert!(single_text.contains("  decoded ArrayMeta (from Slot A):"));
+        assert!(!single_text.contains("  replicas:\n"));
+        assert!(!single_text.contains("  payload:\n"));
+
+        // 2. Multi-replica with 2 identical active replicas (Slot A & Slot B),
+        //    1 divergent same-seqno replica (different payload_hash), and 1 stale
+        //    older replica -> 3 distinct decoded ArrayMeta blocks.
+        let multi = InspectConfigOutput {
+            target: "demo".into(),
+            replicas: vec![
+                make_rep(
+                    "/var/lib/ferraid/pools/demo/config.img",
+                    "config_img",
+                    InspectedSlotDetail::Valid(page_v2_a.clone()),
+                    InspectedSlotDetail::Valid(page_v1_stale.clone()),
+                    Some("A"),
+                    None,
+                ),
+                make_rep(
+                    "/dev/mapper/demo-d0",
+                    "gpt_meta_partition",
+                    InspectedSlotDetail::Blank,
+                    InspectedSlotDetail::Valid(page_v2_a_other_epoch),
+                    Some("B"),
+                    None,
+                ),
+                make_rep(
+                    "/dev/mapper/demo-p0",
+                    "gpt_meta_partition",
+                    InspectedSlotDetail::Valid(page_v2_divergent),
+                    InspectedSlotDetail::Blank,
+                    Some("A"),
+                    None,
+                ),
+                make_rep(
+                    "/dev/mapper/demo-retired",
+                    "gpt_meta_partition",
+                    InspectedSlotDetail::Valid(page_v1_stale),
+                    InspectedSlotDetail::Blank,
+                    Some("A"),
+                    Some(ReplicaStaleStatus {
+                        reason: "not_in_active_config".into(),
+                        replica_seqno: Some(1),
+                        active_seqno: 2,
+                    }),
+                ),
+            ],
+        };
+        let multi_text = format_inspect_config(&multi, RenderStyle::PLAIN);
+        assert!(multi_text.is_ascii(), "must be plain ASCII:\n{multi_text}");
+        assert_eq!(multi_text.matches("decoded ArrayMeta").count(), 3);
+        assert_eq!(multi_text.matches("    pool: demo (guid ").count(), 1);
+        assert_eq!(
+            multi_text
+                .matches("    pool: demo-divergent (guid ")
+                .count(),
+            1
+        );
+        assert_eq!(multi_text.matches("    pool: demo-old (guid ").count(), 1);
+        assert!(multi_text.contains("2 replicas):"));
+        assert!(multi_text.contains("- /var/lib/ferraid/pools/demo/config.img (Slot A, epoch=8)"));
+        assert!(multi_text.contains("- /dev/mapper/demo-d0 (Slot B, epoch=6)"));
+        assert!(multi_text.contains("- /dev/mapper/demo-p0 (Slot A, epoch=7)"));
+        assert!(multi_text.contains("- /dev/mapper/demo-retired (Slot A, epoch=2) [STALE]"));
+        // All 4 per-replica headers & slot listings remain intact.
+        assert_eq!(
+            multi_text
+                .lines()
+                .filter(|l| l.starts_with("replica "))
+                .count(),
+            4
         );
     }
 }

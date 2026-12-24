@@ -4,7 +4,7 @@
 //! inspection, kernel GPT partition table lookup, and locked
 //! backing-device opens across `disk/` and `ferraid-control`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -699,6 +699,216 @@ pub(crate) fn read_sysfs_holders_in(sysfs_root: &Path, major: u32, minor: u32) -
     names
 }
 
+/// Stat `path` (following symlinks) and return `(DeviceKey::Block, major, minor)`
+/// only if it resolves to a Linux block device node.
+pub(crate) fn stat_block_device(path: &Path) -> Option<(DeviceKey, u32, u32)> {
+    let md = fs::metadata(path).ok()?;
+    match device_key_for(&md)? {
+        (key @ DeviceKey::Block(maj, min), _, true) => Some((key, maj, min)),
+        _ => None,
+    }
+}
+
+/// True if `path` is a Linux block device with at least one sysfs holder under
+/// `/sys/dev/block/<maj>:<min>/holders/` (e.g. a backing `loop*` or raw disk
+/// claimed by a stacked `dm-*` or `md*` device).
+pub fn has_sysfs_holders(path: &Path) -> bool {
+    let Some((_, maj, min)) = stat_block_device(path) else {
+        return false;
+    };
+    !read_sysfs_holders_in(Path::new("/sys"), maj, min).is_empty()
+}
+
+/// True if `path` is directly under `mapper_dir`, `/dev/mapper`, or
+/// `/dev/disk/by-id` (and not a `.` / `..` traversal).
+pub(crate) fn is_preferred_display_alias_in(path: &Path, mapper_dir: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    path.file_name().is_some()
+        && (parent == mapper_dir
+            || parent == Path::new("/dev/mapper")
+            || parent == Path::new("/dev/disk/by-id"))
+}
+
+fn is_safe_single_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.bytes().any(|b| b == b'/' || b == b'\0')
+}
+
+/// Rank a `/dev/disk/by-id` entry name: skip `dm-name-`/`dm-uuid-`, prefer
+/// `nvme-`/`ata-`/`scsi-`/`virtio-` over `wwn-` over other names, breaking ties
+/// by shortest filename then lexicographic order.
+fn by_id_name_rank(name: &str) -> Option<(u8, usize, &str)> {
+    if name.starts_with("dm-name-") || name.starts_with("dm-uuid-") {
+        return None;
+    }
+    let tier = if name.starts_with("nvme-")
+        || name.starts_with("ata-")
+        || name.starts_with("scsi-")
+        || name.starts_with("virtio-")
+    {
+        0
+    } else if name.starts_with("wwn-") {
+        1
+    } else {
+        2
+    };
+    Some((tier, name.len(), name))
+}
+
+fn build_by_id_display_map_with<F>(
+    by_id_dir: &Path,
+    mut stat_block: F,
+) -> BTreeMap<DeviceKey, PathBuf>
+where
+    F: FnMut(&Path) -> Option<(DeviceKey, u32, u32)>,
+{
+    let Ok(entries) = fs::read_dir(by_id_dir) else {
+        return BTreeMap::new();
+    };
+    let mut best: BTreeMap<DeviceKey, (u8, usize, String, PathBuf)> = BTreeMap::new();
+    for entry in entries.flatten() {
+        let os_name = entry.file_name();
+        let Some(name) = os_name.to_str() else {
+            continue;
+        };
+        let Some((tier, len, _)) = by_id_name_rank(name) else {
+            continue;
+        };
+        let path = entry.path();
+        let Some((key, _, _)) = stat_block(&path) else {
+            continue;
+        };
+        let replace = match best.get(&key) {
+            None => true,
+            Some((cur_tier, cur_len, cur_name, _)) => {
+                (tier, len, name) < (*cur_tier, *cur_len, cur_name.as_str())
+            }
+        };
+        if replace {
+            best.insert(key, (tier, len, name.to_string(), path));
+        }
+    }
+    best.into_iter().map(|(k, (_, _, _, p))| (k, p)).collect()
+}
+
+/// Scan `by_id_dir` (e.g. `/dev/disk/by-id`) in a single pass and choose the
+/// highest-priority friendly display symlink per block [`DeviceKey`].
+pub fn build_by_id_display_map_in(by_id_dir: &Path) -> BTreeMap<DeviceKey, PathBuf> {
+    build_by_id_display_map_with(by_id_dir, stat_block_device)
+}
+
+/// Scan `/dev/disk/by-id` in a single pass and choose the highest-priority
+/// friendly display symlink per block [`DeviceKey`].
+pub fn build_by_id_display_map() -> BTreeMap<DeviceKey, PathBuf> {
+    build_by_id_display_map_in(Path::new("/dev/disk/by-id"))
+}
+
+fn resolve_friendly_without_by_id<F>(
+    path: &Path,
+    sysfs_root: &Path,
+    mapper_dir: &Path,
+    stat_block: &mut F,
+) -> std::result::Result<PathBuf, DeviceKey>
+where
+    F: FnMut(&Path) -> Option<(DeviceKey, u32, u32)>,
+{
+    // 1. Non-block (or unstatable) path: return unchanged.
+    let Some((key, maj, min)) = stat_block(path) else {
+        return Ok(path.to_path_buf());
+    };
+
+    // 2. Already under `/dev/mapper/` or `/dev/disk/by-id/` (verified block
+    //    `DeviceKey` above): preserve verbatim.
+    if is_preferred_display_alias_in(path, mapper_dir) {
+        return Ok(path.to_path_buf());
+    }
+
+    // 3. Device-mapper name lookup via `<sysfs_root>/dev/block/<maj>:<min>/dm/name`.
+    let dm_name_path = sysfs_root
+        .join("dev/block")
+        .join(format!("{maj}:{min}"))
+        .join("dm/name");
+    if let Ok(raw_name) = fs::read_to_string(&dm_name_path) {
+        let dm_name = raw_name.trim();
+        if is_safe_single_filename(dm_name) {
+            let candidate = mapper_dir.join(dm_name);
+            if stat_block(&candidate).is_some_and(|(cand_key, _, _)| cand_key == key) {
+                return Ok(candidate);
+            }
+        }
+    }
+
+    Err(key)
+}
+
+pub(crate) fn friendly_display_path_with<F>(
+    path: &Path,
+    sysfs_root: &Path,
+    mapper_dir: &Path,
+    by_id_map: Option<&BTreeMap<DeviceKey, PathBuf>>,
+    mut stat_block: F,
+) -> PathBuf
+where
+    F: FnMut(&Path) -> Option<(DeviceKey, u32, u32)>,
+{
+    let key = match resolve_friendly_without_by_id(path, sysfs_root, mapper_dir, &mut stat_block) {
+        Ok(resolved) => return resolved,
+        Err(k) => k,
+    };
+
+    // 4. Prebuilt `/dev/disk/by-id` map lookup, strictly verified by `DeviceKey`.
+    if let Some(by_id) = by_id_map
+        && let Some(candidate) = by_id.get(&key)
+        && stat_block(candidate).is_some_and(|(cand_key, _, _)| cand_key == key)
+    {
+        return candidate.clone();
+    }
+
+    // 5. Fallback: return original path unchanged.
+    path.to_path_buf()
+}
+
+/// Resolve a cold-path display alias for `path` (e.g. `/dev/dm-0` ->
+/// `/dev/mapper/<name>`, `/dev/nvme0n1` -> `/dev/disk/by-id/...`), strictly
+/// verified by matching [`DeviceKey`], using injectable sysfs/mapper roots and
+/// an optional prebuilt `by_id_map`.
+pub fn friendly_display_path_in(
+    path: &Path,
+    sysfs_root: &Path,
+    mapper_dir: &Path,
+    by_id_map: Option<&BTreeMap<DeviceKey, PathBuf>>,
+) -> PathBuf {
+    friendly_display_path_with(path, sysfs_root, mapper_dir, by_id_map, stat_block_device)
+}
+
+/// Resolve a cold-path friendly display alias for `path` on the host
+/// (`/sys`, `/dev/mapper`, `/dev/disk/by-id`), strictly verified by matching
+/// [`DeviceKey`]. Non-block paths (e.g. regular `.img` files) are returned
+/// unchanged.
+pub fn friendly_display_path(path: &Path) -> PathBuf {
+    let mut stat_fn = stat_block_device;
+    let key = match resolve_friendly_without_by_id(
+        path,
+        Path::new("/sys"),
+        Path::new("/dev/mapper"),
+        &mut stat_fn,
+    ) {
+        Ok(resolved) => return resolved,
+        Err(k) => k,
+    };
+    let by_id = build_by_id_display_map();
+    if let Some(candidate) = by_id.get(&key)
+        && stat_block_device(candidate).is_some_and(|(cand_key, _, _)| cand_key == key)
+    {
+        return candidate.clone();
+    }
+    path.to_path_buf()
+}
+
 /// Enumerate non-virtual, non-zero-sized whole block devices under `sys_block`,
 /// returning sorted `/dev/...` paths under `dev_root` deduplicated by
 /// [`DeviceKey`] (or canonical path when `stat` cannot classify a node).
@@ -1360,5 +1570,196 @@ mod tests {
                 "mismatched sysfs size must reject stale kernel partition (lbs={lbs})"
             );
         }
+    }
+
+    #[test]
+    fn friendly_display_path_passthrough_for_non_block_and_missing_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("data0.img");
+        fs::write(&img, b"img").unwrap();
+        let missing = dir.path().join("missing.img");
+
+        assert_eq!(friendly_display_path(&img), img);
+        assert_eq!(friendly_display_path(&missing), missing);
+        assert_eq!(
+            friendly_display_path_in(&img, dir.path(), dir.path(), None),
+            img
+        );
+        assert!(!has_sysfs_holders(&img));
+        assert!(!has_sysfs_holders(&missing));
+    }
+
+    #[test]
+    fn friendly_display_path_in_preserves_mapper_resolves_dm_name_and_rejects_mismatches() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys_root = dir.path().join("sys");
+        let mapper_dir = dir.path().join("dev/mapper");
+        let dev_dir = dir.path().join("dev");
+        fs::create_dir_all(sys_root.join("dev/block/253:0/dm")).unwrap();
+        fs::create_dir_all(sys_root.join("dev/block/253:1/dm")).unwrap();
+        fs::create_dir_all(sys_root.join("dev/block/253:2/dm")).unwrap();
+        fs::create_dir_all(&mapper_dir).unwrap();
+
+        let dm0 = dev_dir.join("dm-0");
+        let dm1 = dev_dir.join("dm-1");
+        let dm2 = dev_dir.join("dm-2");
+        let mapper_d0 = mapper_dir.join("demo-d0");
+        let mapper_stale = mapper_dir.join("demo-stale");
+        let by_id_manual = PathBuf::from("/dev/disk/by-id/wwn-0x5000000000000001");
+        let nvme_raw = dev_dir.join("nvme0n1");
+        let nvme_by_id = PathBuf::from("/dev/disk/by-id/nvme-Samsung_980");
+        let stale_by_id = PathBuf::from("/dev/disk/by-id/ata-Stale");
+        let sda_raw = dev_dir.join("sda");
+
+        fs::write(sys_root.join("dev/block/253:0/dm/name"), "demo-d0\n").unwrap();
+        fs::write(sys_root.join("dev/block/253:1/dm/name"), "demo-stale\n").unwrap();
+        fs::write(sys_root.join("dev/block/253:2/dm/name"), "../escape\n").unwrap();
+
+        let mut table: BTreeMap<PathBuf, (DeviceKey, u32, u32)> = BTreeMap::new();
+        table.insert(dm0.clone(), (DeviceKey::Block(253, 0), 253, 0));
+        table.insert(mapper_d0.clone(), (DeviceKey::Block(253, 0), 253, 0));
+        table.insert(dm1.clone(), (DeviceKey::Block(253, 1), 253, 1));
+        // Mismatched DeviceKey on mapper symlink (points to 253:99 instead of 253:1).
+        table.insert(mapper_stale.clone(), (DeviceKey::Block(253, 99), 253, 99));
+        table.insert(dm2.clone(), (DeviceKey::Block(253, 2), 253, 2));
+        table.insert(by_id_manual.clone(), (DeviceKey::Block(8, 0), 8, 0));
+        table.insert(nvme_raw.clone(), (DeviceKey::Block(259, 0), 259, 0));
+        table.insert(nvme_by_id.clone(), (DeviceKey::Block(259, 0), 259, 0));
+        table.insert(sda_raw.clone(), (DeviceKey::Block(8, 16), 8, 16));
+        // Mismatched DeviceKey in by_id_map (points to 8:32 instead of 8:16).
+        table.insert(stale_by_id.clone(), (DeviceKey::Block(8, 32), 8, 32));
+
+        let stat_fn = |p: &Path| table.get(p).copied();
+
+        let mut by_id_map = BTreeMap::new();
+        by_id_map.insert(DeviceKey::Block(259, 0), nvme_by_id.clone());
+        by_id_map.insert(DeviceKey::Block(8, 16), stale_by_id.clone());
+
+        // 1. Existing mapper or by-id alias preserved verbatim.
+        assert_eq!(
+            friendly_display_path_with(
+                &mapper_d0,
+                &sys_root,
+                &mapper_dir,
+                Some(&by_id_map),
+                stat_fn
+            ),
+            mapper_d0
+        );
+        assert_eq!(
+            friendly_display_path_with(
+                &by_id_manual,
+                &sys_root,
+                &mapper_dir,
+                Some(&by_id_map),
+                stat_fn
+            ),
+            by_id_manual
+        );
+
+        // 2. dm/name resolves to <mapper_dir>/<dm_name> when DeviceKey matches.
+        assert_eq!(
+            friendly_display_path_with(&dm0, &sys_root, &mapper_dir, Some(&by_id_map), stat_fn),
+            mapper_d0
+        );
+
+        // 3. Mismatched DeviceKey on <mapper_dir>/<dm_name> is rejected (falls back to dm1).
+        assert_eq!(
+            friendly_display_path_with(&dm1, &sys_root, &mapper_dir, Some(&by_id_map), stat_fn),
+            dm1
+        );
+
+        // 4. Unsafe dm/name with path separator is rejected (falls back to dm2).
+        assert_eq!(
+            friendly_display_path_with(&dm2, &sys_root, &mapper_dir, Some(&by_id_map), stat_fn),
+            dm2
+        );
+
+        // 5. by_id_map resolves when DeviceKey matches and falls back when None or mismatched.
+        assert_eq!(
+            friendly_display_path_with(
+                &nvme_raw,
+                &sys_root,
+                &mapper_dir,
+                Some(&by_id_map),
+                stat_fn
+            ),
+            nvme_by_id
+        );
+        assert_eq!(
+            friendly_display_path_with(&nvme_raw, &sys_root, &mapper_dir, None, stat_fn),
+            nvme_raw
+        );
+        assert_eq!(
+            friendly_display_path_with(&sda_raw, &sys_root, &mapper_dir, Some(&by_id_map), stat_fn),
+            sda_raw
+        );
+    }
+
+    #[test]
+    fn build_by_id_display_map_skips_dm_links_and_orders_prefixes_deterministically() {
+        let dir = tempfile::tempdir().unwrap();
+        let by_id = dir.path().join("by-id");
+        fs::create_dir_all(&by_id).unwrap();
+
+        let entries = [
+            // Disk A (259:0): dm-name/dm-uuid skipped, nvme beats wwn, shorter nvme wins.
+            ("dm-name-ignored", Some((DeviceKey::Block(259, 0), 259, 0))),
+            (
+                "dm-uuid-LVM-ignored",
+                Some((DeviceKey::Block(259, 0), 259, 0)),
+            ),
+            ("wwn-0x1", Some((DeviceKey::Block(259, 0), 259, 0))),
+            (
+                "nvme-Samsung_980_PRO_LONG",
+                Some((DeviceKey::Block(259, 0), 259, 0)),
+            ),
+            ("nvme-Samsung_980", Some((DeviceKey::Block(259, 0), 259, 0))),
+            // Disk B (8:0): equal-length ata/scsi tiebreak lexicographically ("ata-B" < "scsi-A").
+            ("wwn-0x2", Some((DeviceKey::Block(8, 0), 8, 0))),
+            ("scsi-A", Some((DeviceKey::Block(8, 0), 8, 0))),
+            ("ata-BB", Some((DeviceKey::Block(8, 0), 8, 0))),
+            // Disk C (8:16): wwn beats unknown/usb fallback; virtio beats wwn on Disk D.
+            ("usb-0", Some((DeviceKey::Block(8, 16), 8, 16))),
+            ("wwn-0x50000000", Some((DeviceKey::Block(8, 16), 8, 16))),
+            ("wwn-0x3", Some((DeviceKey::Block(252, 0), 252, 0))),
+            ("virtio-disk0", Some((DeviceKey::Block(252, 0), 252, 0))),
+            // Disk E (253:0): only dm-name / dm-uuid present -> omitted entirely.
+            ("dm-name-demo-d0", Some((DeviceKey::Block(253, 0), 253, 0))),
+            (
+                "dm-uuid-mpath-123",
+                Some((DeviceKey::Block(253, 0), 253, 0)),
+            ),
+            // Non-block / dangling entry -> ignored.
+            ("nvme-broken", None),
+        ];
+
+        let mut table: BTreeMap<PathBuf, (DeviceKey, u32, u32)> = BTreeMap::new();
+        for (name, key_opt) in entries {
+            let p = by_id.join(name);
+            fs::write(&p, b"").unwrap();
+            if let Some(val) = key_opt {
+                table.insert(p, val);
+            }
+        }
+
+        let map = build_by_id_display_map_with(&by_id, |p| table.get(p).copied());
+        assert_eq!(
+            map.get(&DeviceKey::Block(259, 0)),
+            Some(&by_id.join("nvme-Samsung_980"))
+        );
+        assert_eq!(
+            map.get(&DeviceKey::Block(8, 0)),
+            Some(&by_id.join("ata-BB"))
+        );
+        assert_eq!(
+            map.get(&DeviceKey::Block(8, 16)),
+            Some(&by_id.join("wwn-0x50000000"))
+        );
+        assert_eq!(
+            map.get(&DeviceKey::Block(252, 0)),
+            Some(&by_id.join("virtio-disk0"))
+        );
+        assert!(!map.contains_key(&DeviceKey::Block(253, 0)));
     }
 }
