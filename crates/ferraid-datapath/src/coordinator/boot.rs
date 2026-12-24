@@ -5,7 +5,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -37,10 +37,7 @@ use super::{Core, Dev};
 use crate::disk::assemble::{
     MemberDisk, MirrorReplicaTag, OpenPoolOptions, ResumeCandidate, assemble_for_daemon,
 };
-use crate::disk::device::{
-    AccessMode, DeviceKey, build_by_id_display_map, friendly_display_path_with,
-    is_preferred_display_alias_in, stat_block_device,
-};
+use crate::disk::device::AccessMode;
 use crate::disk::host_config::pool_intent_path;
 use crate::disk::member_format::{
     ensure_external_intent_file, format_parity_intent, intent_params_with_epoch, open_parity_intent,
@@ -891,49 +888,6 @@ fn build_boot_member_inits(
     })
 }
 
-fn collect_explicit_display_aliases_with<F>(
-    devices: &[PathBuf],
-    mapper_dir: &Path,
-    mut stat_block: F,
-) -> BTreeMap<DeviceKey, PathBuf>
-where
-    F: FnMut(&Path) -> Option<(DeviceKey, u32, u32)>,
-{
-    let mut aliases = BTreeMap::new();
-    for dev in devices {
-        if !is_preferred_display_alias_in(dev, mapper_dir) {
-            continue;
-        }
-        if let Some((key, _, _)) = stat_block(dev) {
-            aliases.entry(key).or_insert_with(|| dev.clone());
-        }
-    }
-    aliases
-}
-
-fn resolve_boot_member_path_with<F>(
-    path: &Path,
-    explicit_aliases: &BTreeMap<DeviceKey, PathBuf>,
-    sysfs_root: &Path,
-    mapper_dir: &Path,
-    by_id_map: Option<&BTreeMap<DeviceKey, PathBuf>>,
-    mut stat_block: F,
-) -> PathBuf
-where
-    F: FnMut(&Path) -> Option<(DeviceKey, u32, u32)>,
-{
-    if path.as_os_str().is_empty() {
-        return PathBuf::new();
-    }
-    if let Some((key, _, _)) = stat_block(path)
-        && let Some(alias) = explicit_aliases.get(&key)
-        && stat_block(alias).is_some_and(|(alias_key, _, _)| alias_key == key)
-    {
-        return alias.clone();
-    }
-    friendly_display_path_with(path, sysfs_root, mapper_dir, by_id_map, stat_block)
-}
-
 /// Assemble the pool across GPT Partition 2 and host `config.img` replicas,
 /// wrap every member and intent log in [`MeteredUringDev`] sharing one
 /// `Arc<AtomicDiskTelemetry>` per physical disk, and build the live [`Core`],
@@ -1087,34 +1041,16 @@ pub(super) fn assemble_core(
         }
     }
 
-    // Build `/dev/disk/by-id` map once per boot (cold path) and preserve any
-    // explicit `--device` `/dev/mapper/...` or `/dev/disk/by-id/...` alias whose
-    // `DeviceKey` matches the assembled member.
-    let explicit_aliases =
-        collect_explicit_display_aliases_with(devices, Path::new("/dev/mapper"), stat_block_device);
-    let by_id_map = build_by_id_display_map();
-    let resolve_member_display = |path: &Path| {
-        resolve_boot_member_path_with(
-            path,
-            &explicit_aliases,
-            Path::new("/sys"),
-            Path::new("/dev/mapper"),
-            Some(&by_id_map),
-            stat_block_device,
-        )
-    };
-
     // Symmetric per-member runtime table owned by CoordState (EVERY member).
     let mut members: BTreeMap<Guid, MemberRuntime> = assembly
         .data
         .iter()
         .chain(assembly.parity.iter())
         .map(|md| {
-            let display_path = resolve_member_display(&md.path);
             (
                 md.member.part_uuid.as_guid(),
                 MemberRuntime {
-                    dev_path: display_path.display().to_string(),
+                    dev_path: md.path.display().to_string(),
                     dev_inode: md.dev.as_ref().and_then(UringDev::dev_inode),
                     failure_reason: None,
                 },
@@ -1168,7 +1104,7 @@ pub(super) fn assemble_core(
     let boot_dirty_regions: Option<Vec<u64>> =
         has_parity_witness.then(|| core.dirty_region_union().ones().collect());
 
-    let mut resume_rebuild = if !opts.read_only {
+    let resume_rebuild = if !opts.read_only {
         resolve_resume_plan(
             &assembly.intent_log_dir,
             &meta,
@@ -1181,9 +1117,6 @@ pub(super) fn assemble_core(
     } else {
         None
     };
-    if let Some(ref mut plan) = resume_rebuild {
-        plan.spare_path = resolve_member_display(&plan.spare_path);
-    }
 
     let parity_cover = core.parity_cover();
     let granule_size = core.layout().granule_size();
@@ -1894,109 +1827,5 @@ mod tests {
                 .is_none()
         );
         assert!(rpath.exists(), "missing spare must keep rebuild.state");
-    }
-
-    #[test]
-    fn resolve_boot_member_path_preserves_explicit_alias_and_resolves_friendly_paths() {
-        let dir = crate::test_support::tempdir();
-        let sys_root = dir.path().join("sys");
-        let mapper_dir = dir.path().join("dev/mapper");
-        let dev_dir = dir.path().join("dev");
-        std::fs::create_dir_all(sys_root.join("dev/block/253:0/dm")).unwrap();
-        std::fs::create_dir_all(sys_root.join("dev/block/253:1/dm")).unwrap();
-        std::fs::create_dir_all(&mapper_dir).unwrap();
-        std::fs::write(sys_root.join("dev/block/253:0/dm/name"), "demo-d0\n").unwrap();
-        std::fs::write(sys_root.join("dev/block/253:1/dm/name"), "demo-d1\n").unwrap();
-
-        let dm0 = dev_dir.join("dm-0");
-        let dm1 = dev_dir.join("dm-1");
-        let mapper_d0 = mapper_dir.join("demo-d0");
-        let mapper_d1 = mapper_dir.join("demo-d1");
-        let nvme0 = dev_dir.join("nvme0n1");
-        let explicit_by_id = PathBuf::from("/dev/disk/by-id/wwn-0x5000000000000009");
-        let map_by_id = PathBuf::from("/dev/disk/by-id/nvme-Samsung_980");
-        let stale_alias = mapper_dir.join("demo-stale");
-
-        let mut table: BTreeMap<PathBuf, (DeviceKey, u32, u32)> = BTreeMap::new();
-        table.insert(dm0.clone(), (DeviceKey::Block(253, 0), 253, 0));
-        table.insert(mapper_d0.clone(), (DeviceKey::Block(253, 0), 253, 0));
-        table.insert(dm1.clone(), (DeviceKey::Block(253, 1), 253, 1));
-        table.insert(mapper_d1.clone(), (DeviceKey::Block(253, 1), 253, 1));
-        table.insert(nvme0.clone(), (DeviceKey::Block(259, 0), 259, 0));
-        table.insert(explicit_by_id.clone(), (DeviceKey::Block(259, 0), 259, 0));
-        table.insert(map_by_id.clone(), (DeviceKey::Block(259, 0), 259, 0));
-        table.insert(stale_alias.clone(), (DeviceKey::Block(253, 99), 253, 99));
-
-        let stat_fn = |p: &Path| table.get(p).copied();
-        let explicit_devices = vec![dm0.clone(), explicit_by_id.clone()];
-        let mut explicit_aliases =
-            collect_explicit_display_aliases_with(&explicit_devices, &mapper_dir, stat_fn);
-        // Inject a stale/mismatched alias for dm1 to prove DeviceKey re-verification rejects it.
-        explicit_aliases.insert(DeviceKey::Block(253, 1), stale_alias);
-
-        let mut by_id_map = BTreeMap::new();
-        by_id_map.insert(DeviceKey::Block(259, 0), map_by_id);
-
-        // Absent member stays empty.
-        assert_eq!(
-            resolve_boot_member_path_with(
-                Path::new(""),
-                &explicit_aliases,
-                &sys_root,
-                &mapper_dir,
-                Some(&by_id_map),
-                stat_fn,
-            ),
-            PathBuf::new()
-        );
-        // Non-block image passes through unchanged.
-        let img = dir.path().join("d0.img");
-        assert_eq!(
-            resolve_boot_member_path_with(
-                &img,
-                &explicit_aliases,
-                &sys_root,
-                &mapper_dir,
-                Some(&by_id_map),
-                stat_fn,
-            ),
-            img
-        );
-        // Explicit `--device /dev/disk/by-id/...` is preserved over `by_id_map` when DeviceKey matches.
-        assert_eq!(
-            resolve_boot_member_path_with(
-                &nvme0,
-                &explicit_aliases,
-                &sys_root,
-                &mapper_dir,
-                Some(&by_id_map),
-                stat_fn,
-            ),
-            explicit_by_id
-        );
-        // Non-alias explicit `--device /dev/dm-0` resolves to `/dev/mapper/demo-d0` via dm/name.
-        assert_eq!(
-            resolve_boot_member_path_with(
-                &dm0,
-                &explicit_aliases,
-                &sys_root,
-                &mapper_dir,
-                Some(&by_id_map),
-                stat_fn,
-            ),
-            mapper_d0
-        );
-        // Mismatched explicit alias for dm1 is rejected and resolves cleanly to demo-d1.
-        assert_eq!(
-            resolve_boot_member_path_with(
-                &dm1,
-                &explicit_aliases,
-                &sys_root,
-                &mapper_dir,
-                Some(&by_id_map),
-                stat_fn,
-            ),
-            mapper_d1
-        );
     }
 }

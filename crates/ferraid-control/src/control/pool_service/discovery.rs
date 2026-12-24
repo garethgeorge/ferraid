@@ -7,9 +7,7 @@ use ferraid_core::meta::{ArrayMeta, ConfigPlacement, Guid, MemberRole, MemberSta
 use ferraid_proto::rpc::{RpcRequest, RpcResponse};
 
 use crate::control::ipc;
-use ferraid_datapath::disk::device::{
-    build_by_id_display_map, friendly_display_path_in, has_sysfs_holders,
-};
+use ferraid_datapath::disk::device::has_sysfs_holders;
 use ferraid_datapath::disk::host_config::{
     effective_intent_dir, host_config_paths_for_pool, matches_pool_selector,
     resolve_host_config_dirs, scan_host_configs_in_dirs,
@@ -227,7 +225,6 @@ fn apply_probed_pool_group(
     entry: &mut KnownPool,
     group: ProbedPool,
     has_holders: impl FnMut(&Path) -> bool,
-    mut format_path: impl FnMut(&Path) -> PathBuf,
 ) {
     if entry.meta.is_none() || (group.seqno, group.epoch) > (entry.config_seqno, entry.config_epoch)
     {
@@ -248,10 +245,9 @@ fn apply_probed_pool_group(
                 .iter()
                 .find(|m| m.meta_part_uuid.map(|u| u.as_guid()) == Some(mpu))
             {
-                let display = format_path(&path);
                 entry
                     .member_paths
-                    .insert(m.part_uuid.as_guid(), display.display().to_string());
+                    .insert(m.part_uuid.as_guid(), path.display().to_string());
             }
         }
     }
@@ -280,7 +276,6 @@ pub fn discover_all_pools(
             Err(_) if !explicit_scan => BTreeMap::new(),
             Err(e) => return Err(e),
         };
-        let by_id_map = (!groups.is_empty()).then(build_by_id_display_map);
         for (guid, group) in groups {
             let entry = pools.entry(guid).or_insert_with(|| KnownPool {
                 pool_guid: guid,
@@ -298,14 +293,7 @@ pub fn discover_all_pools(
                 config_redundancy_warning: None,
                 rebuild_pending: false,
             });
-            apply_probed_pool_group(entry, group, has_sysfs_holders, |p| {
-                friendly_display_path_in(
-                    p,
-                    Path::new("/sys"),
-                    Path::new("/dev/mapper"),
-                    by_id_map.as_ref(),
-                )
-            });
+            apply_probed_pool_group(entry, group, has_sysfs_holders);
         }
     }
 
@@ -528,7 +516,12 @@ mod tests {
         for loops_first in [false, true] {
             let mut member_paths = Vec::new();
             let dms: Vec<(PathBuf, Option<Guid>)> = (0..5)
-                .map(|i| (PathBuf::from(format!("/dev/dm-{i}")), Some(uuids[i].1)))
+                .map(|i| {
+                    (
+                        PathBuf::from(format!("/dev/mapper/{}", names[i])),
+                        Some(uuids[i].1),
+                    )
+                })
                 .collect();
             let loops: Vec<(PathBuf, Option<Guid>)> = (0..5)
                 .map(|i| (PathBuf::from(format!("/dev/loop{i}")), Some(uuids[i].1)))
@@ -550,27 +543,11 @@ mod tests {
             };
 
             let mut entry = empty_known_pool(guid);
-            apply_probed_pool_group(
-                &mut entry,
-                group,
-                |p| {
-                    p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.starts_with("loop"))
-                },
-                |p| {
-                    if let Some(idx) = p
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .and_then(|n| n.strip_prefix("dm-"))
-                        .and_then(|s| s.parse::<usize>().ok())
-                    {
-                        PathBuf::from(format!("/dev/mapper/{}", names[idx]))
-                    } else {
-                        p.to_path_buf()
-                    }
-                },
-            );
+            apply_probed_pool_group(&mut entry, group, |p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("loop"))
+            });
 
             assert_eq!(
                 entry.config_replica_count, 5,

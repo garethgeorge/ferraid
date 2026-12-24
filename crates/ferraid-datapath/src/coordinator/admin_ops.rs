@@ -451,18 +451,12 @@ impl CoordState {
                 }
             };
 
-            let path_for_display = path.clone();
-            let friendly_path = state
-                .run_offload(move || crate::disk::device::friendly_display_path(&path_for_display))
-                .await
-                .unwrap_or(path);
-
             let job = match ReplaceJob::new(
                 Rc::clone(&state),
                 ReplaceParams {
                     disk,
                     resolved,
-                    spare_path_buf: friendly_path,
+                    spare_path_buf: path,
                     self_replace,
                     start_granule: 0,
                     recompute_regions: Vec::new(),

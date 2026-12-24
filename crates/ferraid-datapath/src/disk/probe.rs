@@ -37,7 +37,8 @@ pub enum SliceOrigin {
 pub struct ProbedSlice {
     /// Whether this slice comes from a virtual GPT window or a kernel partition leaf.
     pub origin: SliceOrigin,
-    /// Canonical path to the backing device or image file.
+    /// Preserved absolute path (or canonical path for relative inputs) to the
+    /// backing device or image file.
     pub path: PathBuf,
     /// Byte offset inside `path` where this slice starts.
     pub slice_off: u64,
@@ -233,6 +234,11 @@ pub(crate) fn probe_one_path(
         }
         Err(e) => return Err(e).with_context(|| format!("resolve {}", path.display())),
     };
+    let display_path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        canon.clone()
+    };
     let backing = match open_inspect_backing(&canon) {
         Ok(b) => b,
         Err(e) if skip_unreadable => {
@@ -297,7 +303,7 @@ pub(crate) fn probe_one_path(
             };
             config_slices.push(ProbedConfigSlice {
                 key,
-                path: canon.clone(),
+                path: display_path.clone(),
                 slice_off: 0,
                 slice_len: dev_len,
                 dev_len_bytes: dev_len,
@@ -308,7 +314,7 @@ pub(crate) fn probe_one_path(
         } else {
             slices.push(ProbedSlice {
                 origin: SliceOrigin::KernelPartitionLeaf,
-                path: canon.clone(),
+                path: display_path.clone(),
                 slice_off: 0,
                 slice_len: dev_len,
                 part_uuid,
@@ -319,7 +325,7 @@ pub(crate) fn probe_one_path(
 
         return Ok(Some(ProbedDisk {
             key,
-            path: canon,
+            path: display_path,
             dev_num,
             parent_dev_num,
             dev_len_bytes: dev_len,
@@ -369,7 +375,7 @@ pub(crate) fn probe_one_path(
                     .and_then(|s| smol::block_on(read_best(&s, None)).ok().flatten());
                 config_slices.push(ProbedConfigSlice {
                     key,
-                    path: canon.clone(),
+                    path: display_path.clone(),
                     slice_off: p_start,
                     slice_len: p_len,
                     dev_len_bytes: dev_len,
@@ -380,7 +386,7 @@ pub(crate) fn probe_one_path(
             } else {
                 slices.push(ProbedSlice {
                     origin: SliceOrigin::GptVirtual,
-                    path: canon.clone(),
+                    path: display_path.clone(),
                     slice_off: p_start,
                     slice_len: p_len,
                     part_uuid: Some(part.part_uuid_guid()),
@@ -392,7 +398,7 @@ pub(crate) fn probe_one_path(
 
         return Ok(Some(ProbedDisk {
             key,
-            path: canon,
+            path: display_path,
             dev_num,
             parent_dev_num: None,
             dev_len_bytes: dev_len,
@@ -414,7 +420,7 @@ pub(crate) fn probe_one_path(
     let config_slices = if let Some(decoded) = direct_decoded {
         vec![ProbedConfigSlice {
             key,
-            path: canon.clone(),
+            path: display_path.clone(),
             slice_off: 0,
             slice_len: dev_len,
             dev_len_bytes: dev_len,
@@ -428,7 +434,7 @@ pub(crate) fn probe_one_path(
 
     Ok(Some(ProbedDisk {
         key,
-        path: canon,
+        path: display_path,
         dev_num,
         parent_dev_num: None,
         dev_len_bytes: dev_len,
@@ -669,5 +675,109 @@ mod tests {
         let scanned = probe_pools_in(Some(tmp.path())).unwrap();
         assert_eq!(scanned.len(), 1);
         assert!(probe_pools_in(Some(&tmp.path().join("missing"))).is_err());
+    }
+
+    #[test]
+    fn probe_one_path_preserves_absolute_symlink_and_resolves_relative_paths() {
+        let tmp = tempdir();
+        let real_gpt = tmp.path().join("real.img");
+        let alias_gpt = tmp.path().join("alias.img");
+        let real_cfg = tmp.path().join("real_config.img");
+        let alias_cfg = tmp.path().join("alias_config.img");
+        let d0_pu = guid(11);
+        let d0_mu = guid(12);
+        let p0_pu = guid(13);
+        let pool_guid = guid(19);
+
+        let meta = ArrayMeta {
+            format_version: ARRAY_META_FORMAT_VERSION,
+            config_placement: ConfigPlacement::All,
+            array_guid: PoolGuid::try_from(pool_guid).unwrap(),
+            array_name: PoolName::new("symlinkpool").unwrap(),
+            granule_size: 4096,
+            region_size: 1 << 20,
+            io_align: DEFAULT_IO_ALIGN,
+            expected_host_replicas: 0,
+            members: vec![
+                MemberMeta::new_data(
+                    ferraid_core::meta::PayloadPartUuid::try_from(d0_pu).unwrap(),
+                    DataSlot::new(0).unwrap(),
+                    MemberState::Ok,
+                    16 << 20,
+                    Some(MetaPartUuid::try_from(d0_mu).unwrap()),
+                ),
+                MemberMeta::new_parity(
+                    ferraid_core::meta::PayloadPartUuid::try_from(p0_pu).unwrap(),
+                    ParityKind::P,
+                    MemberState::Ok,
+                    16 << 20,
+                    0,
+                    None,
+                    None,
+                ),
+            ],
+            lineage: Vec::new(),
+        };
+
+        write_gpt_member_with_config(&real_gpt, MemberRole::Data, d0_pu, d0_mu, &meta);
+        std::os::unix::fs::symlink(&real_gpt, &alias_gpt).unwrap();
+
+        // Raw config.img (Branch 3) via absolute symlink.
+        make_sparse(&real_cfg, CONFIG_MIN_BYTES);
+        let cfg_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&real_cfg)
+            .unwrap();
+        smol::block_on(ConfigMirror::format(
+            vec![(FileDev::from_file(cfg_file).unwrap(), ReplicaId::Host(0))],
+            meta,
+        ))
+        .unwrap();
+        std::os::unix::fs::symlink(&real_cfg, &alias_cfg).unwrap();
+
+        // 1. Absolute symlink to GPT disk preserves symlink path in ProbedDisk, ProbedSlice, and ProbedConfigSlice.
+        let probed_gpt = probe_one_path(&alias_gpt, false, false).unwrap().unwrap();
+        assert_eq!(probed_gpt.path, alias_gpt);
+        assert_eq!(probed_gpt.slices.len(), 1);
+        assert_eq!(probed_gpt.slices[0].path, alias_gpt);
+        assert_eq!(probed_gpt.config_slices.len(), 1);
+        assert_eq!(probed_gpt.config_slices[0].path, alias_gpt);
+
+        // 2. Absolute symlink to raw config.img preserves symlink path in ProbedDisk and ProbedConfigSlice.
+        let probed_cfg = probe_one_path(&alias_cfg, false, false).unwrap().unwrap();
+        assert_eq!(probed_cfg.path, alias_cfg);
+        assert_eq!(probed_cfg.config_slices.len(), 1);
+        assert_eq!(probed_cfg.config_slices[0].path, alias_cfg);
+
+        // 3. Relative path resolves to canonical absolute path without mutating process CWD.
+        let canon_cwd = std::fs::canonicalize(".").unwrap();
+        let canon_gpt = std::fs::canonicalize(&real_gpt).unwrap();
+        let mut rel_gpt = PathBuf::new();
+        for comp in canon_cwd.components() {
+            if matches!(comp, std::path::Component::Normal(_)) {
+                rel_gpt.push("..");
+            }
+        }
+        for comp in alias_gpt.components() {
+            if matches!(comp, std::path::Component::Normal(_)) {
+                rel_gpt.push(comp);
+            }
+        }
+        assert!(!rel_gpt.is_absolute());
+        let probed_rel = probe_one_path(&rel_gpt, false, false).unwrap().unwrap();
+        assert_eq!(probed_rel.path, canon_gpt);
+        assert_eq!(probed_rel.slices[0].path, canon_gpt);
+        assert_eq!(probed_rel.config_slices[0].path, canon_gpt);
+
+        // 4. dedup_input_paths still deduplicates symlink + target by DeviceKey, keeping the first entry.
+        assert_eq!(
+            dedup_input_paths(vec![alias_gpt.clone(), real_gpt.clone()]),
+            vec![alias_gpt.clone()]
+        );
+        assert_eq!(
+            dedup_input_paths(vec![real_gpt.clone(), alias_gpt]),
+            vec![real_gpt]
+        );
     }
 }
