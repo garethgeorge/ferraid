@@ -17,7 +17,7 @@ use ferraid_proto::rpc::{ConfirmFlags, PlanAction, PoolCreateSpec};
 
 use crate::cli::{PlanConfirmArgs, PlanConfirmOutcome, confirm_action_plan, guid_short, role_str};
 use crate::output::CommandOutcome;
-use crate::render::config_placement_str;
+use crate::render::{config_placement_str, human_bytes};
 use ferraid_control::admin::{pool_admin, pool_create};
 use ferraid_datapath::disk::host_config::{lookup_host_pool, resolve_host_config_dirs};
 use ferraid_datapath::disk::planner::{PlanCas, derive_offline_plan};
@@ -184,14 +184,20 @@ pub fn cmd_pool_create(
         };
         let _ = writeln!(
             human,
-            "  {role} disk {} ({}): {} usable bytes, {meta_desc}\n    guid {}",
+            "  {role} disk {} ({}): {} ({} usable bytes), {meta_desc}\n    guid {}",
             d.label,
             d.path.display(),
+            human_bytes(d.usable_bytes),
             d.usable_bytes,
             d.guid
         );
     }
-    let _ = writeln!(human, "  parity cover: {} bytes", report.parity_cover);
+    let _ = writeln!(
+        human,
+        "  parity cover: {} ({} bytes)",
+        human_bytes(report.parity_cover),
+        report.parity_cover
+    );
     let _ = writeln!(
         human,
         "  {} region(s) marked for initial parity sync (runs on first `ferraid up`)",
@@ -966,19 +972,30 @@ mod tests {
             ..Default::default()
         };
 
+        let create_out = cmd_pool_create(
+            "alpha",
+            std::slice::from_ref(&d0),
+            &[p0.clone(), p1.clone()],
+            4096,
+            64 << 10,
+            &create_opts,
+            json_yes,
+        )
+        .unwrap();
+        assert_eq!(create_out.exit_code(), 0);
+        let mut create_human = Vec::new();
         assert_eq!(
-            cmd_pool_create(
-                "alpha",
-                std::slice::from_ref(&d0),
-                &[p0.clone(), p1.clone()],
-                4096,
-                64 << 10,
-                &create_opts,
-                json_yes,
-            )
-            .unwrap()
-            .exit_code(),
+            crate::output::emit_outcome(&create_out, false, &mut create_human).unwrap(),
             0
+        );
+        let create_txt = String::from_utf8(create_human).unwrap();
+        assert!(
+            create_txt.contains("MiB (") && create_txt.contains(" usable bytes)"),
+            "pool create must format human-readable usable bytes:\n{create_txt}"
+        );
+        assert!(
+            create_txt.contains("parity cover: ") && create_txt.contains(" MiB ("),
+            "pool create must format human-readable parity cover:\n{create_txt}"
         );
 
         let devs_3 = vec![d0.clone(), p0.clone(), p1.clone()];

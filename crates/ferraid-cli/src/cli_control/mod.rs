@@ -368,6 +368,7 @@ pub(crate) fn render_status_offline_for_test(
                 daemon: if kp.is_live { "running" } else { "not running" },
                 config_redundancy_warning: kp.config_redundancy_warning.as_deref(),
                 member_paths: &kp.member_paths,
+                scanned: true,
                 style: RenderStyle::PLAIN,
             }));
         }

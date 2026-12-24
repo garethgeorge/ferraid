@@ -55,6 +55,14 @@ pub enum PoolHealthBadge {
 }
 
 pub fn format_pools_table(rows: &[PoolSummary], style: RenderStyle) -> String {
+    format_pools_table_with_hint(rows, style, false)
+}
+
+pub(crate) fn format_pools_table_with_hint(
+    rows: &[PoolSummary],
+    style: RenderStyle,
+    show_scan_hint: bool,
+) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "{}", style.bold("POOLS"));
     if rows.is_empty() {
@@ -94,7 +102,7 @@ pub fn format_pools_table(rows: &[PoolSummary], style: RenderStyle) -> String {
         };
         t.row(vec![
             style.bold(&r.name),
-            r.guid.short_ellipsis().to_string(),
+            r.guid.short_hex().to_string(),
             r.status.clone(),
             health_cell,
             r.scheme.clone(),
@@ -104,6 +112,12 @@ pub fn format_pools_table(rows: &[PoolSummary], style: RenderStyle) -> String {
         ]);
     }
     t.write_to(&mut out);
+    if show_scan_hint {
+        let _ = writeln!(
+            out,
+            "hint: pass --scan-disks (as root) to probe block devices for stopped/foreign pools"
+        );
+    }
     out
 }
 
@@ -266,6 +280,7 @@ pub(crate) struct OfflinePoolView<'a> {
     pub(crate) daemon: &'a str,
     pub(crate) config_redundancy_warning: Option<&'a str>,
     pub(crate) member_paths: &'a std::collections::BTreeMap<Guid, String>,
+    pub(crate) scanned: bool,
     pub(crate) style: RenderStyle,
 }
 
@@ -275,7 +290,7 @@ pub(crate) fn format_offline_pool(view: &OfflinePoolView<'_>) -> String {
     let style = view.style;
     let _ = writeln!(
         out,
-        "pool {} (guid {}..., config seqno {})",
+        "pool {} (guid {}, config seqno {})",
         style.bold(&meta.array_name),
         view.array_guid.short_hex(),
         view.seqno
@@ -301,12 +316,18 @@ pub(crate) fn format_offline_pool(view: &OfflinePoolView<'_>) -> String {
     if let Some(warn) = view.config_redundancy_warning {
         let _ = writeln!(out, "  {} {warn}", style.amber("WARNING:"));
     }
+    let not_scanned = !view.scanned && view.member_paths.is_empty();
+    let missing_label = if not_scanned {
+        "(not scanned)"
+    } else {
+        "(device not found)"
+    };
     for m in &meta.members {
         let found = view
             .member_paths
             .get(&m.part_uuid.as_guid())
             .cloned()
-            .unwrap_or_else(|| "(device not found)".to_string());
+            .unwrap_or_else(|| missing_label.to_string());
         let state_str = match m.state {
             MemberState::Ok => style.green(crate::cli::state_str(m.state)),
             MemberState::Failed => style.red(crate::cli::state_str(m.state)),
@@ -318,12 +339,18 @@ pub(crate) fn format_offline_pool(view: &OfflinePoolView<'_>) -> String {
         };
         let _ = writeln!(
             out,
-            "  {} [{}] {}{epoch_tag} guid {}...  {}",
+            "  {} [{}] {}{epoch_tag} guid {}  {}",
             m.label(),
             crate::cli::role_str(m.role()),
             state_str,
             m.part_uuid.short_hex(),
             style.dim(&found),
+        );
+    }
+    if not_scanned {
+        let _ = writeln!(
+            out,
+            "  hint: devices not probed; pass --scan-disks (as root) to locate member block devices"
         );
     }
     out

@@ -5,7 +5,8 @@ use ferraid_core::array::{DiskHealth, OpKind, OpUnit, ScrubReport};
 use ferraid_core::meta::{MemberRole, MemberState};
 use ferraid_proto::rpc::{FailureReason, StatusInfo};
 use ferraid_proto::status::{
-    ArrayState, ArrayStatus, CompletedJob, JobOutcome, JobTerminalState, OpProgress, StatusOutcome,
+    ArrayState, ArrayStatus, CompletedJob, JobOutcome, JobTerminalState, OpProgress, PoolWarning,
+    StatusOutcome,
 };
 use ferraid_proto::telemetry::{ArrayLiveTotals, LatencyHist, write_amp_x100};
 
@@ -47,7 +48,13 @@ pub(super) fn format_errs_compact(r: u64, w: u64, i: u64, style: RenderStyle) ->
     style.red(&parts.join("/"))
 }
 
-fn format_pool_box(out: &mut String, info: &StatusInfo, socket: &Path, style: RenderStyle) {
+fn format_pool_box(
+    out: &mut String,
+    info: &StatusInfo,
+    socket: &Path,
+    outcome: StatusOutcome,
+    style: RenderStyle,
+) {
     let st = &info.status;
     let data_cnt = st
         .members
@@ -62,7 +69,7 @@ fn format_pool_box(out: &mut String, info: &StatusInfo, socket: &Path, style: Re
         .iter()
         .any(|m| matches!(m.health, DiskHealth::Failed | DiskHealth::Absent));
     let (state_badge, state_text) = match st.state {
-        ArrayState::Healthy if !st.warnings.is_empty() => {
+        ArrayState::Healthy if outcome == StatusOutcome::NeedsAttention => {
             (style.badge_warn(), style.amber("healthy (warnings)"))
         }
         ArrayState::Healthy => (style.badge_ok(), style.green("healthy")),
@@ -118,7 +125,8 @@ fn format_pool_box(out: &mut String, info: &StatusInfo, socket: &Path, style: Re
     };
 
     let line1 = format!(
-        "meta: {meta_desc}  dirty: {} {dirty_unit} ({}){intent_note}  worker: pid {}",
+        "guid: {}  meta: {meta_desc}  dirty: {} {dirty_unit} ({}){intent_note}  worker: pid {}",
+        st.array_guid.short_hex(),
         st.dirty_regions,
         human_bytes(dirty_bytes),
         info.pid
@@ -197,9 +205,87 @@ fn format_pool_box(out: &mut String, info: &StatusInfo, socket: &Path, style: Re
         let _ = writeln!(out, "╰{bottom}╯");
     } else {
         let _ = writeln!(out, "{title_left}  |  {title_right}");
-        let _ = writeln!(out, "  guid: {}...  {line1}", st.array_guid.short_hex());
+        let _ = writeln!(out, "  {line1}");
         let _ = writeln!(out, "  {line2}");
     }
+}
+
+fn format_attention_job(job: &CompletedJob) -> String {
+    let label = if job.kind() == OpKind::IdleClear {
+        "intent-settle"
+    } else {
+        job.kind().name()
+    };
+    if let Some(msg) = job.error_message() {
+        return format!("last {label} failed: {msg}");
+    }
+    if matches!(job.terminal, JobTerminalState::Interrupted) {
+        return format!("last {label} interrupted before completion");
+    }
+    match &job.outcome {
+        JobOutcome::Verify { report } if report.mismatched_granules > 0 => {
+            format!(
+                "last verify found {} mismatched granule(s)",
+                report.mismatched_granules
+            )
+        }
+        JobOutcome::Recovery { report } if report.unrecoverable_granules > 0 => {
+            format!(
+                "last recovery left {} unrecoverable granule(s)",
+                report.unrecoverable_granules
+            )
+        }
+        _ => format!("last {label} needs attention"),
+    }
+}
+
+fn collect_warning_lines(st: &ArrayStatus) -> Vec<String> {
+    let mut lines: Vec<String> = st.warnings.iter().map(ToString::to_string).collect();
+
+    for member in &st.intent_degraded_members {
+        let covered = st
+            .warnings
+            .iter()
+            .any(|w| matches!(w, PoolWarning::IntentDegraded { disk, .. } if disk == member));
+        if !covered {
+            lines.push(format!("intent degraded on {member}"));
+        }
+    }
+
+    let (active_r, active_w, active_i) = st.active_member_errors();
+    if active_r.saturating_add(active_w).saturating_add(active_i) > 0 {
+        lines.push(format!(
+            "active member IO errors: {active_r} R / {active_w} W / {active_i} I"
+        ));
+    }
+
+    for m in &st.members {
+        if m.state == MemberState::Failed
+            && (st.state == ArrayState::Healthy || m.health == DiskHealth::Healthy)
+        {
+            lines.push(format!(
+                "{} marked failed in config (live health: {})",
+                m.label(),
+                m.health.name()
+            ));
+        }
+    }
+
+    for kind in [
+        OpKind::Rebuild,
+        OpKind::Scrub,
+        OpKind::Verify,
+        OpKind::Recovery,
+        OpKind::IdleClear,
+    ] {
+        if let Some(job) = st.last_job(kind)
+            && job.is_attention_worthy()
+        {
+            lines.push(format_attention_job(job));
+        }
+    }
+
+    lines
 }
 
 fn write_op(
@@ -423,18 +509,19 @@ pub fn format_status_styled(
     let outcome = status_outcome(st);
 
     // 1. POOL box header
-    format_pool_box(&mut out, info, socket, style);
+    format_pool_box(&mut out, info, socket, outcome, style);
 
-    // 2. WARNINGS section
-    if !st.warnings.is_empty() {
+    // 2. WARNINGS section (unified: PoolWarnings + non-PoolWarning attention triggers)
+    let warning_lines = collect_warning_lines(st);
+    if !warning_lines.is_empty() {
         let _ = writeln!(out);
         let _ = writeln!(
             out,
             "{}",
             style.amber(&format!("WARNINGS (exit code {})", outcome.code()))
         );
-        for w in &st.warnings {
-            let _ = writeln!(out, "  {} {w}", style.badge_warn());
+        for line in &warning_lines {
+            let _ = writeln!(out, "  {} {line}", style.badge_warn());
         }
     }
 
@@ -489,9 +576,15 @@ pub fn format_status_styled(
         opt_us_to_ms(cum_flush_lat.p50_us(), style),
         opt_us_to_ms(cum_flush_lat.p99_us(), style),
     );
+    let retired = st.retired_errors_total();
+    let retired_note = if retired > 0 {
+        format!(" ({retired} retired)")
+    } else {
+        String::new()
+    };
     let _ = writeln!(
         out,
-        "  intent    {:>6} W ({})   errors: {} R / {} W / {} I",
+        "  intent    {:>6} W ({})   errors: {} R / {} W / {} I{retired_note}",
         human_count(st.stats.intent_writes),
         human_bytes(st.stats.intent_write_bytes),
         st.stats.read_errors,
@@ -514,6 +607,7 @@ pub fn format_status_styled(
             "p50/p99(ms)",
             "INTENT",
             "ERRS",
+            "PARTUUID",
             "DEVICE",
         ],
         &[
@@ -527,6 +621,7 @@ pub fn format_status_styled(
             Align::Right,
             Align::Right,
             Align::Right,
+            Align::Left,
             Align::Left,
         ],
         style,
@@ -630,6 +725,7 @@ pub fn format_status_styled(
         };
 
         let slot_str = m.slot.to_string();
+        let partuuid = m.guid.short_hex().to_string();
         disk_table.row(vec![
             slot_str,
             label.clone(),
@@ -641,6 +737,7 @@ pub fn format_status_styled(
             lat_col,
             intent_col,
             errs_col,
+            partuuid,
             device,
         ]);
 

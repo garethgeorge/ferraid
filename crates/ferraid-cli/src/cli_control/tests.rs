@@ -2,8 +2,8 @@ use super::events::cmd_events_follow_with_polls;
 use super::jobs::classify_completed_job;
 use super::status::{
     WATCH_INTERVAL_MAX_MS, WATCH_INTERVAL_MIN_MS, WatchSample, build_pool_summary,
-    clamp_watch_interval_ms, cmd_top_with_interval, ensure_scan_disks_root_with_flag,
-    run_watch_plain_with_interval,
+    clamp_watch_interval_ms, cmd_status_with_io, cmd_top_with_interval,
+    ensure_scan_disks_root_with_flag, run_watch_plain_with_interval,
 };
 use super::*;
 use crate::render::{ColorMode, PoolHealthBadge};
@@ -899,7 +899,14 @@ fn run_watch_plain_and_cmd_top_plain_poll_telemetry_and_json() {
     let reqs = mock.take_recorded();
     assert!(matches!(
         reqs.as_slice(),
-        [RpcRequest::Status, RpcRequest::Status]
+        [
+            RpcRequest::TelemetryHistory {
+                since_uptime_ms: None,
+                limit: Some(1),
+            },
+            RpcRequest::Status,
+            RpcRequest::Status,
+        ]
     ));
 
     // 2. JSON mode emits NDJSON `WatchSample` snapshots with sampled `array_totals`.
@@ -971,7 +978,15 @@ fn run_watch_plain_and_cmd_top_plain_poll_telemetry_and_json() {
     let boot_reqs = mock.take_recorded();
     assert!(matches!(
         boot_reqs.as_slice(),
-        [RpcRequest::Status, RpcRequest::Status, RpcRequest::Status]
+        [
+            RpcRequest::TelemetryHistory {
+                since_uptime_ms: None,
+                limit: Some(1),
+            },
+            RpcRequest::Status,
+            RpcRequest::Status,
+            RpcRequest::Status,
+        ]
     ));
 
     mock.script_statuses([s1.clone(), s2], true);
@@ -2348,4 +2363,369 @@ fn cmd_disk_fail_emits_data_reconstruction_and_remount_note_only_for_data_disks(
     }
 
     server.shutdown().unwrap();
+}
+
+#[test]
+fn top_plain_seeds_tick_one_from_fresh_history_and_falls_back_on_error_or_stale() {
+    use ferraid_core::meta::Guid;
+    use ferraid_proto::rpc::{ArrayLiveTotals, MetricsSample, RpcErrorCode};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let run_dir = short_tempdir();
+    let guid = Guid([0x35; 16]);
+    let (admin_sock, mon_sock) = write_test_runtime_meta(run_dir.path(), guid, "seedpool");
+
+    let seed_sample = |uptime_ms: u64| MetricsSample {
+        uptime_ms,
+        dirty_regions: 1,
+        array_totals: ArrayLiveTotals {
+            guest_read_iops: 100,
+            guest_write_iops: 50,
+            guest_read_bps: 12 << 20,
+            guest_write_bps: 4 << 20,
+            dev_read_iops: 200,
+            dev_write_iops: 150,
+            dev_read_bps: 24 << 20,
+            dev_write_bps: 12 << 20,
+            intent_writes_per_sec: 10,
+            intent_bps: 40 << 10,
+            write_amp_x100: Some(300),
+            guest_p50_us: Some(500),
+            guest_p99_us: Some(2_500),
+            dev_p50_us: Some(300),
+            dev_p99_us: Some(1_200),
+        },
+        disk_rates: Vec::new(),
+        vdev_rates: Vec::new(),
+    };
+
+    enum HistoryMode {
+        Fresh,
+        Stale,
+        WrongBootId,
+        InvalidRequest,
+        Empty,
+    }
+
+    let mode = Arc::new(Mutex::new(HistoryMode::Fresh));
+    let status_calls = Arc::new(AtomicUsize::new(0));
+    let mode_bg = Arc::clone(&mode);
+    let calls_bg = Arc::clone(&status_calls);
+
+    let server = ipc::serve_fn(&mon_sock, move |req| match req {
+        RpcRequest::Ping => RpcResponse::Pong,
+        RpcRequest::TelemetryHistory {
+            since_uptime_ms: None,
+            limit: Some(1),
+        } => match *mode_bg.lock().unwrap() {
+            HistoryMode::Fresh => RpcResponse::TelemetryHistory {
+                boot_id: 7,
+                samples: vec![seed_sample(9_000)],
+            },
+            HistoryMode::Stale => RpcResponse::TelemetryHistory {
+                boot_id: 7,
+                samples: vec![seed_sample(4_000)],
+            },
+            HistoryMode::WrongBootId => RpcResponse::TelemetryHistory {
+                boot_id: 6,
+                samples: vec![seed_sample(9_500)],
+            },
+            HistoryMode::InvalidRequest => RpcResponse::Error {
+                code: RpcErrorCode::InvalidRequest,
+                message: "unknown rpc".into(),
+            },
+            HistoryMode::Empty => RpcResponse::TelemetryHistory {
+                boot_id: 7,
+                samples: Vec::new(),
+            },
+        },
+        RpcRequest::Status => {
+            let n = calls_bg.fetch_add(1, Ordering::Relaxed);
+            if n == 0 {
+                RpcResponse::Status(sample_status_with_metrics(
+                    guid,
+                    "seedpool",
+                    ArrayState::Healthy,
+                    7,
+                    10_000,
+                    1,
+                    0,
+                    0,
+                    0,
+                    None,
+                ))
+            } else {
+                RpcResponse::Status(sample_status_with_metrics(
+                    guid,
+                    "seedpool",
+                    ArrayState::Healthy,
+                    7,
+                    11_000,
+                    2,
+                    8 << 20,
+                    4 << 20,
+                    8 << 20,
+                    Some(1_500),
+                ))
+            }
+        }
+        other => panic!("unexpected rpc: {other:?}"),
+    })
+    .unwrap();
+
+    // 1. Fresh same-boot tick (age 1_000 ms <= 5_000 ms) seeds tick 1; tick 2 uses live delta.
+    let mut out = Vec::new();
+    let rc = run_watch_plain_with_interval(
+        &admin_sock,
+        &mon_sock,
+        Duration::ZERO,
+        false,
+        Some(2),
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(rc, ExitClass::Ok);
+    let txt = String::from_utf8(out).unwrap();
+    assert!(txt.is_ascii() && !txt.contains('\x1b'));
+    let lines: Vec<&str> = txt.lines().collect();
+    assert_eq!(lines.len(), 2, "got:\n{txt}");
+    assert!(
+        lines[0].contains("guest_rw_mib_s=12.0/4.0")
+            && lines[0].contains("phys_rw_mib_s=24.0/12.0")
+            && lines[0].contains("amp=3.00x")
+            && lines[0].contains("guest_p99_ms=2.5")
+            && lines[0].contains("disk_p99_ms=1.2"),
+        "tick 1 must render seeded daemon rates:\n{}",
+        lines[0]
+    );
+    assert!(
+        lines[1].contains("guest_rw_mib_s=8.0/4.0") && lines[1].contains("dirty=2"),
+        "tick 2 must use normal live delta:\n{}",
+        lines[1]
+    );
+
+    // 2. Stale (> 5_000 ms), mismatched boot_id, InvalidRequest, and empty history all fall back cleanly.
+    for (label, m) in [
+        ("stale", HistoryMode::Stale),
+        ("wrong_boot", HistoryMode::WrongBootId),
+        ("invalid_request", HistoryMode::InvalidRequest),
+        ("empty", HistoryMode::Empty),
+    ] {
+        *mode.lock().unwrap() = m;
+        status_calls.store(0, Ordering::Relaxed);
+        let mut buf = Vec::new();
+        let rc = run_watch_plain_with_interval(
+            &admin_sock,
+            &mon_sock,
+            Duration::ZERO,
+            false,
+            Some(1),
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(rc, ExitClass::Ok, "{label}");
+        let line = String::from_utf8(buf).unwrap();
+        assert!(
+            line.contains("guest_rw_mib_s=0.0/0.0") && line.contains("phys_rw_mib_s=0.0/0.0"),
+            "{label} must fall back to zero tick-1:\n{line}"
+        );
+    }
+
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn online_status_scan_disks_notes_on_stderr_and_pool_summary_matches_outcome() {
+    use ferraid_core::meta::Guid;
+    use std::collections::BTreeMap;
+
+    let run_dir = short_tempdir();
+    let host_dir = tempdir();
+    let guid = Guid([0x66; 16]);
+    let (admin_sock, mon_sock) = write_test_runtime_meta(run_dir.path(), guid, "livepool");
+
+    let active_errs_slot = Arc::new(Mutex::new((0u64, 3u64))); // (active_read_errs, retired_read_errs)
+    let active_bg = Arc::clone(&active_errs_slot);
+    let server = ipc::serve_fn(&mon_sock, move |req| match req {
+        RpcRequest::Ping => RpcResponse::Pong,
+        RpcRequest::Status => {
+            let mut info = sample_status_info("livepool", guid);
+            let (active, retired) = *active_bg.lock().unwrap();
+            info.status.members[0].metrics.read_errors = active;
+            info.status.stats.read_errors = active + retired;
+            RpcResponse::Status(info)
+        }
+        _ => RpcResponse::Ok,
+    })
+    .unwrap();
+
+    // 1. Online `status livepool --scan-disks` writes note to stderr while keeping JSON stdout pure.
+    let mut err_buf = Vec::new();
+    let outcome = cmd_status_with_io(
+        Some("livepool"),
+        false,
+        true,
+        true,
+        ColorMode::Never,
+        None,
+        Some(run_dir.path()),
+        &[host_dir.path().to_path_buf()],
+        true,
+        &mut err_buf,
+    )
+    .unwrap();
+    assert_eq!(outcome.exit_code(), 0);
+    let err_s = String::from_utf8(err_buf).unwrap();
+    assert_eq!(
+        err_s.trim(),
+        "note: --scan-disks ignored because pool 'livepool' is already online"
+    );
+    let mut json_stdout = Vec::new();
+    assert_eq!(
+        crate::output::emit_outcome(&outcome, true, &mut json_stdout).unwrap(),
+        0
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&json_stdout).unwrap();
+    assert_eq!(parsed["status"], "ok");
+    assert_eq!(parsed["data"]["status"]["array_name"], "livepool");
+
+    // 2. `build_pool_summary` uses `outcome == NeedsAttention`:
+    //    retired-only errors stay `healthy` (exit 0); active member errors become `healthy (warnings)` (exit 2).
+    let kp = KnownPool {
+        pool_guid: guid,
+        pool_name: "livepool".into(),
+        is_live: true,
+        runtime_meta: None,
+        admin_sock,
+        mon_sock,
+        meta: None,
+        config_seqno: 1,
+        config_epoch: 0,
+        locality: PoolLocality::Local,
+        member_paths: BTreeMap::new(),
+        config_replica_count: 0,
+        config_redundancy_warning: None,
+        rebuild_pending: false,
+    };
+    let retired_summary = build_pool_summary(&kp);
+    assert_eq!(retired_summary.exit_code, ExitClass::Ok);
+    assert_eq!(retired_summary.health_kind, PoolHealthBadge::Ok);
+    assert_eq!(retired_summary.health, "healthy");
+
+    *active_errs_slot.lock().unwrap() = (1, 3);
+    let active_summary = build_pool_summary(&kp);
+    assert_eq!(active_summary.exit_code, ExitClass::Attention);
+    assert_eq!(active_summary.health_kind, PoolHealthBadge::Warn);
+    assert_eq!(active_summary.health, "healthy (warnings)");
+
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn pool_list_and_offline_status_emit_scan_disks_hints_when_unscanned() {
+    let dir = tempdir();
+    let scan_dir = dir.path().join("devs");
+    let host_dir = dir.path().join("host");
+    let run_dir = dir.path().join("run");
+    std::fs::create_dir_all(&scan_dir).unwrap();
+    std::fs::create_dir_all(&host_dir).unwrap();
+    std::fs::create_dir_all(&run_dir).unwrap();
+
+    let d0 = scan_dir.join("d0.img");
+    let p0 = scan_dir.join("p0.img");
+    make_disk(&d0, 20 << 20);
+    make_disk(&p0, 20 << 20);
+    let rep = format_pool_with_options(
+        "stopped_demo",
+        std::slice::from_ref(&d0),
+        std::slice::from_ref(&p0),
+        4096,
+        64 << 10,
+        &CreateOptions {
+            config_placement: ConfigPlacement::All,
+            data_init: DataInitMode::Fresh,
+            host_config_dirs: vec![host_dir.clone()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let short_guid = rep.array_guid.short_hex().to_string();
+
+    // 1. `pool list` without scanning prints 12-hex GUID + `2 configured` + `--scan-disks` hint.
+    let list_unscanned = cmd_pool_list(
+        None,
+        Some(&run_dir),
+        std::slice::from_ref(&host_dir),
+        false,
+        RenderStyle::PLAIN,
+    )
+    .unwrap();
+    let mut list_buf = Vec::new();
+    assert_eq!(
+        crate::output::emit_outcome(&list_unscanned, false, &mut list_buf).unwrap(),
+        0
+    );
+    let list_txt = String::from_utf8(list_buf).unwrap();
+    assert!(list_txt.is_ascii() && !list_txt.contains('\x1b'));
+    assert!(list_txt.contains(&short_guid), "got:\n{list_txt}");
+    assert!(list_txt.contains("2 configured"), "got:\n{list_txt}");
+    assert!(
+        list_txt.contains(
+            "hint: pass --scan-disks (as root) to probe block devices for stopped/foreign pools"
+        ),
+        "expected pool list scan hint:\n{list_txt}"
+    );
+
+    // 2. `pool list --scan-dir` probes devices -> `2/2 found` and omits the hint.
+    let list_scanned = cmd_pool_list(
+        Some(&scan_dir),
+        Some(&run_dir),
+        std::slice::from_ref(&host_dir),
+        false,
+        RenderStyle::PLAIN,
+    )
+    .unwrap();
+    let mut list_sc_buf = Vec::new();
+    assert_eq!(
+        crate::output::emit_outcome(&list_scanned, false, &mut list_sc_buf).unwrap(),
+        0
+    );
+    let list_sc_txt = String::from_utf8(list_sc_buf).unwrap();
+    assert!(list_sc_txt.contains("2/2 found"), "got:\n{list_sc_txt}");
+    assert!(
+        !list_sc_txt.contains("pass --scan-disks"),
+        "got:\n{list_sc_txt}"
+    );
+
+    // 3. Offline `status stopped_demo` without scanning prints `(not scanned)` + hint + clean 12-hex GUID.
+    let st_unscanned = cmd_status(
+        Some("stopped_demo"),
+        false,
+        false,
+        true,
+        ColorMode::Never,
+        None,
+        Some(&run_dir),
+        std::slice::from_ref(&host_dir),
+    )
+    .unwrap();
+    let mut st_buf = Vec::new();
+    assert_eq!(
+        crate::output::emit_outcome(&st_unscanned, false, &mut st_buf).unwrap(),
+        0
+    );
+    let st_txt = String::from_utf8(st_buf).unwrap();
+    assert!(st_txt.is_ascii() && !st_txt.contains('\x1b'));
+    assert!(
+        st_txt.contains(&format!("pool stopped_demo (guid {short_guid},")),
+        "got:\n{st_txt}"
+    );
+    assert!(st_txt.contains("(not scanned)"), "got:\n{st_txt}");
+    assert!(!st_txt.contains("(device not found)"), "got:\n{st_txt}");
+    assert!(
+        st_txt.contains(
+            "hint: devices not probed; pass --scan-disks (as root) to locate member block devices"
+        ),
+        "got:\n{st_txt}"
+    );
 }

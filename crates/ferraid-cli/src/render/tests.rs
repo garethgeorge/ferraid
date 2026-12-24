@@ -148,6 +148,20 @@ fn plain_vs_fancy_status_snapshots_and_exit_codes() {
         plain.contains("[OK]"),
         "plain must use ASCII badge:\n{plain}"
     );
+    assert!(
+        plain.is_ascii(),
+        "plain status must be strictly ASCII:\n{plain}"
+    );
+    assert!(
+        plain.contains("guid: 8f8f8f8f8f8f  meta:"),
+        "plain status must show clean 12-hex pool guid without ellipsis:\n{plain}"
+    );
+    assert!(
+        plain.contains("PARTUUID")
+            && plain.contains("010101010101")
+            && plain.contains("020202020202"),
+        "plain status DISKS table must show PARTUUID column with 12-hex member IDs:\n{plain}"
+    );
     assert!(plain.contains("ARRAY IO (cumulative)"), "got:\n{plain}");
     assert!(plain.contains("amp: 5.81x (incl. bg)"), "got:\n{plain}");
     assert!(plain.contains("flush"), "got:\n{plain}");
@@ -174,10 +188,18 @@ fn plain_vs_fancy_status_snapshots_and_exit_codes() {
         fancy.contains('●'),
         "fancy must use semantic dot badge:\n{fancy}"
     );
-    assert_eq!(
-        visible_len(&strip_ansi(&fancy)),
-        strip_ansi(&fancy).chars().count()
+    let fancy_stripped = strip_ansi(&fancy);
+    assert!(
+        fancy_stripped.contains("guid: 8f8f8f8f8f8f  meta:"),
+        "unicode box header must show 12-hex pool guid:\n{fancy_stripped}"
     );
+    assert!(
+        fancy_stripped.contains("PARTUUID")
+            && fancy_stripped.contains("010101010101")
+            && fancy_stripped.contains("020202020202"),
+        "unicode status DISKS table must show PARTUUID column:\n{fancy_stripped}"
+    );
+    assert_eq!(visible_len(&fancy_stripped), fancy_stripped.chars().count());
 }
 
 #[test]
@@ -435,10 +457,21 @@ fn render_offline_pool_displays_foreign_hint_epochs_and_warning() {
         daemon: "not running",
         config_redundancy_warning: Some("SingleConfigCopy: only 1 config copy"),
         member_paths: &paths,
+        scanned: true,
         style: RenderStyle::PLAIN,
     });
     assert!(!text.contains('\x1b'), "plain must have zero ANSI escapes");
-    assert!(text.contains("pool nomad (guid aaaaaaaaaaaa..., config seqno 7)"));
+    assert!(
+        text.is_ascii(),
+        "plain offline status must be ASCII:\n{text}"
+    );
+    assert!(text.contains("pool nomad (guid aaaaaaaaaaaa, config seqno 7)"));
+    assert!(text.contains("guid 010101010101  (device not found)"));
+    assert!(text.contains("guid 020202020202  /dev/sdb2"));
+    assert!(
+        !text.contains("..."),
+        "clean 12-hex GUIDs must omit ellipsis:\n{text}"
+    );
     assert!(text.contains("ferraid pool import nomad"));
     assert!(text.contains("parity-0 [parity] ok epoch=3"));
 
@@ -450,6 +483,7 @@ fn render_offline_pool_displays_foreign_hint_epochs_and_warning() {
         daemon: "not running",
         config_redundancy_warning: Some("SingleConfigCopy: only 1 config copy"),
         member_paths: &paths,
+        scanned: true,
         style: RenderStyle::FANCY,
     });
     assert!(fancy.contains('\x1b'), "fancy must emit ANSI escapes");
@@ -1360,4 +1394,277 @@ fn status_dirty_bytes_clamping_pluralization_and_intent_write_bytes() {
         out_int.contains("amp: 2.40x (incl. bg)"),
         "expected amp 2.40x (incl. bg):\n{out_int}"
     );
+}
+
+#[test]
+fn status_retired_vs_active_errors_badge_warnings_and_exit_codes() {
+    use ferraid_core::array::{RecoveryReport, VerifyReport};
+    use ferraid_proto::status::PoolWarning;
+
+    let sock = Path::new("/run/ferraid/pools/8f8f/mon.sock");
+
+    // 1. Retired errors only (replaced disk archived in stats, active members clean):
+    //    exit 0, green healthy badge, zero WARNINGS section, and `({N} retired)` annotation.
+    let mut retired_only = base_status();
+    retired_only.stats.read_errors = 3;
+    let (ret_plain, ret_out) =
+        format_status_styled(&wrap_info(retired_only.clone()), sock, RenderStyle::PLAIN);
+    assert_eq!(ret_out, StatusOutcome::Healthy);
+    assert_eq!(ret_out.code(), 0);
+    assert!(ret_plain.is_ascii() && !ret_plain.contains('\x1b'));
+    assert!(
+        ret_plain.contains("[OK] healthy"),
+        "retired-only status must stay green healthy:\n{ret_plain}"
+    );
+    assert!(
+        !ret_plain.contains("healthy (warnings)") && !ret_plain.contains("WARNINGS"),
+        "retired-only status must not show warnings:\n{ret_plain}"
+    );
+    assert!(
+        ret_plain.contains("errors: 3 R / 0 W / 0 I (3 retired)"),
+        "ARRAY IO intent line must annotate retired error count:\n{ret_plain}"
+    );
+
+    // 2. Active member IO errors on an otherwise Healthy array (empty st.warnings):
+    //    exit 2, amber `healthy (warnings)` badge, single `WARNINGS (exit code 2)` section,
+    //    and retired count if cumulative stats also carry older retired errors.
+    let mut active_err = base_status();
+    active_err.members[0].metrics.read_errors = 1;
+    active_err.members[0].metrics.write_errors = 2;
+    active_err.stats.read_errors = 4;
+    active_err.stats.write_errors = 2;
+    let (act_plain, act_out) =
+        format_status_styled(&wrap_info(active_err.clone()), sock, RenderStyle::PLAIN);
+    assert_eq!(act_out, StatusOutcome::NeedsAttention);
+    assert_eq!(act_out.code(), 2);
+    assert!(act_plain.is_ascii() && !act_plain.contains('\x1b'));
+    assert!(
+        act_plain.contains("[WARN] healthy (warnings)"),
+        "active errors must switch Healthy badge to healthy (warnings):\n{act_plain}"
+    );
+    assert!(
+        act_plain.contains("WARNINGS (exit code 2)")
+            && act_plain.contains("active member IO errors: 1 R / 2 W / 0 I"),
+        "WARNINGS block must explain active member IO errors:\n{act_plain}"
+    );
+    assert!(
+        !act_plain.contains("ATTENTION"),
+        "must keep single WARNINGS section without duplicate ATTENTION header:\n{act_plain}"
+    );
+    assert!(
+        act_plain.contains("errors: 4 R / 2 W / 0 I (3 retired)"),
+        "expected retired count alongside active errors:\n{act_plain}"
+    );
+    let (act_fancy, _) = format_status_styled(&wrap_info(active_err), sock, RenderStyle::FANCY);
+    assert!(strip_ansi(&act_fancy).contains("▲ healthy (warnings)"));
+
+    // 3. Non-PoolWarning triggers: config-failed healthy member, uncovered intent_degraded_members,
+    //    verify mismatches, recovery unrecoverable granules, and failed intent-settle.
+    let mut multi = base_status();
+    multi.members[0].state = MemberState::Failed;
+    multi.warnings.push(PoolWarning::IntentDegraded {
+        disk: "parity-0".into(),
+        detail: "EIO".into(),
+    });
+    multi.intent_degraded_members = vec!["parity-0".into(), "parity-1".into()];
+    multi.recent_jobs = vec![
+        CompletedJob {
+            outcome: JobOutcome::Verify {
+                report: VerifyReport {
+                    progress: Progress {
+                        kind: OpKind::Verify,
+                        unit: OpUnit::Granules,
+                        cursor: 10,
+                        total: 10,
+                        done: true,
+                    },
+                    clean_granules: 8,
+                    mismatched_granules: 2,
+                    mismatches: Default::default(),
+                    aborted: false,
+                },
+            },
+            terminal: JobTerminalState::Succeeded,
+            duration_ms: 50,
+            finished_at_unix_ms: 0,
+        },
+        CompletedJob {
+            outcome: JobOutcome::Recovery {
+                report: RecoveryReport {
+                    progress: Progress {
+                        kind: OpKind::Recovery,
+                        unit: OpUnit::Regions,
+                        cursor: 1,
+                        total: 1,
+                        done: true,
+                    },
+                    granules_rewritten: 0,
+                    unrecoverable_granules: 4,
+                    total_granules: 4,
+                    was_clean: false,
+                },
+            },
+            terminal: JobTerminalState::Succeeded,
+            duration_ms: 30,
+            finished_at_unix_ms: 0,
+        },
+        CompletedJob {
+            outcome: JobOutcome::IdleClear { cleared_regions: 0 },
+            terminal: JobTerminalState::Failed {
+                message: "intent flush EIO".into(),
+            },
+            duration_ms: 10,
+            finished_at_unix_ms: 0,
+        },
+    ];
+    let (multi_plain, multi_out) =
+        format_status_styled(&wrap_info(multi), sock, RenderStyle::PLAIN);
+    assert_eq!(multi_out, StatusOutcome::NeedsAttention);
+    assert!(multi_plain.is_ascii() && !multi_plain.contains('\x1b'));
+    assert!(multi_plain.contains("[WARN] healthy (warnings)"));
+    for needle in [
+        "WARNINGS (exit code 2)",
+        "intent degraded on parity-0: EIO",
+        "intent degraded on parity-1",
+        "data-0 marked failed in config (live health: healthy)",
+        "last verify found 2 mismatched granule(s)",
+        "last recovery left 4 unrecoverable granule(s)",
+        "last intent-settle failed: intent flush EIO",
+    ] {
+        assert!(
+            multi_plain.contains(needle),
+            "missing warning reason {needle:?}:\n{multi_plain}"
+        );
+    }
+    // `parity-0` is already covered by PoolWarning::IntentDegraded so it appears only once.
+    assert_eq!(
+        multi_plain.matches("intent degraded on parity-0").count(),
+        1,
+        "covered intent_degraded_members entry must not duplicate:\n{multi_plain}"
+    );
+
+    // 4. Normal online rebuild (`state: Rebuilding`, rebuilding disk still `MemberState::Failed`
+    //    in config until rebuild completes) must NOT emit a spurious WARNINGS block.
+    let mut rebuilding = base_status();
+    rebuilding.state = ArrayState::Rebuilding;
+    rebuilding.members[0].state = MemberState::Failed;
+    rebuilding.members[0].health = DiskHealth::Rebuilding;
+    let (rb_plain, rb_out) = format_status_styled(&wrap_info(rebuilding), sock, RenderStyle::PLAIN);
+    assert_eq!(rb_out, StatusOutcome::NeedsAttention);
+    assert!(rb_plain.is_ascii() && !rb_plain.contains('\x1b'));
+    assert!(
+        rb_plain.contains("[RUN] rebuilding"),
+        "expected rebuilding badge:\n{rb_plain}"
+    );
+    assert!(
+        !rb_plain.contains("WARNINGS") && !rb_plain.contains("marked failed in config"),
+        "normal online rebuild must not emit spurious WARNINGS section:\n{rb_plain}"
+    );
+}
+
+#[test]
+fn offline_status_not_scanned_hint_and_pools_table_12hex_guid_and_hint() {
+    use ferraid_control::control::errors::ExitClass;
+    use ferraid_core::meta::{DEFAULT_IO_ALIGN, PoolGuid, PoolName};
+
+    let meta = ArrayMeta {
+        format_version: ARRAY_META_FORMAT_VERSION,
+        config_placement: ConfigPlacement::All,
+        array_guid: PoolGuid::try_from(Guid([0xeb; 16])).unwrap(),
+        array_name: PoolName::new("demo").unwrap(),
+        granule_size: 4096,
+        region_size: 65536,
+        io_align: DEFAULT_IO_ALIGN,
+        expected_host_replicas: 0,
+        members: vec![MemberMeta::new_data(
+            ferraid_core::meta::PayloadPartUuid::try_from(Guid([0x5a; 16])).unwrap(),
+            ferraid_core::parity::DataSlot::new(0).unwrap(),
+            MemberState::Ok,
+            1 << 20,
+            None,
+        )],
+        lineage: Vec::new(),
+    };
+    let empty_paths = BTreeMap::new();
+
+    let not_scanned_txt = format_offline_pool(&OfflinePoolView {
+        array_guid: meta.array_guid.as_guid(),
+        meta: &meta,
+        seqno: 1,
+        locality: PoolLocality::Local,
+        daemon: "stopped",
+        config_redundancy_warning: None,
+        member_paths: &empty_paths,
+        scanned: false,
+        style: RenderStyle::PLAIN,
+    });
+    assert!(not_scanned_txt.is_ascii() && !not_scanned_txt.contains('\x1b'));
+    assert!(
+        not_scanned_txt.contains("(not scanned)"),
+        "unscanned offline status must say (not scanned):\n{not_scanned_txt}"
+    );
+    assert!(
+        !not_scanned_txt.contains("(device not found)"),
+        "unscanned offline status must not say (device not found):\n{not_scanned_txt}"
+    );
+    assert!(
+        not_scanned_txt.contains(
+            "hint: devices not probed; pass --scan-disks (as root) to locate member block devices"
+        ),
+        "unscanned offline status must emit --scan-disks hint:\n{not_scanned_txt}"
+    );
+
+    let scanned_missing = format_offline_pool(&OfflinePoolView {
+        array_guid: meta.array_guid.as_guid(),
+        meta: &meta,
+        seqno: 1,
+        locality: PoolLocality::Local,
+        daemon: "stopped",
+        config_redundancy_warning: None,
+        member_paths: &empty_paths,
+        scanned: true,
+        style: RenderStyle::PLAIN,
+    });
+    assert!(scanned_missing.contains("(device not found)"));
+    assert!(!scanned_missing.contains("(not scanned)"));
+    assert!(!scanned_missing.contains("devices not probed"));
+
+    let row = PoolSummary {
+        name: "demo".into(),
+        guid: Guid([
+            0xeb, 0xbb, 0xdd, 0x76, 0x45, 0xbd, 0x48, 0xc2, 0xba, 0x9d, 0x59, 0x81, 0xdf, 0x8c,
+            0x76, 0xc7,
+        ]),
+        status: "stopped".into(),
+        locality: "local".into(),
+        health_kind: PoolHealthBadge::Ok,
+        health: "clean".into(),
+        scheme: "gf28-pq (3D+2P)".into(),
+        config_placement: "all".into(),
+        disks: "5 configured".into(),
+        note: "ferraid up demo".into(),
+        exit_code: ExitClass::Ok,
+        live: None,
+    };
+    let with_hint =
+        format_pools_table_with_hint(std::slice::from_ref(&row), RenderStyle::PLAIN, true);
+    assert!(with_hint.is_ascii() && !with_hint.contains('\x1b'));
+    assert!(
+        with_hint.contains("ebbbdd7645bd"),
+        "POOLS table must show 12-hex short_hex GUID:\n{with_hint}"
+    );
+    assert!(
+        !with_hint.contains("ebbb...76c7"),
+        "POOLS table must not use short_ellipsis GUID:\n{with_hint}"
+    );
+    assert!(
+        with_hint.contains(
+            "hint: pass --scan-disks (as root) to probe block devices for stopped/foreign pools"
+        ),
+        "POOLS table must append --scan-disks hint when requested:\n{with_hint}"
+    );
+
+    let without_hint = format_pools_table(&[row], RenderStyle::PLAIN);
+    assert!(without_hint.contains("ebbbdd7645bd"));
+    assert!(!without_hint.contains("pass --scan-disks"));
 }

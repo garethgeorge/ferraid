@@ -19,6 +19,7 @@ ferraid-datapath = { workspace = true }
 ferraid-control = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
+clap_complete = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 env_logger = { workspace = true }

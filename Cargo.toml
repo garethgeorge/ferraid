@@ -29,6 +29,7 @@ anyhow = "1"
 thiserror = "1"
 arbitrary = "1"
 clap = { version = "4", features = ["derive"] }
+clap_complete = "4"
 libublk = "0.4"
 libc = "0.2"
 log = "0.4"

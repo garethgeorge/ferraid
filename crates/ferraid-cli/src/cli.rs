@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use clap::builder::{PossibleValuesParser, TypedValueParser as _};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use ferraid_core::array::{ExternalIntentErrorPolicy, OpKind};
 use ferraid_core::layout::{DEFAULT_GRANULE_SIZE, DEFAULT_REGION_SIZE};
 use ferraid_core::meta::{ConfigPlacement, Guid, MemberRole, MemberState, PoolGuid, ShortHex};
@@ -154,6 +154,10 @@ fn parse_pool_guid_arg(s: &str) -> std::result::Result<PoolGuid, String> {
     })?;
     PoolGuid::try_from(guid).map_err(|e| format!("invalid pool GUID: {e}"))
 }
+
+const DISK_DISCOVERY_HELP: &str = "\
+Tip: list host block devices with `lsblk -d -o NAME,SIZE,MODEL,SERIAL,FSTYPE`.\n\
+Prefer stable `/dev/disk/by-id/...` or `/dev/mapper/...` paths, and pass `--dry-run` to preview.";
 
 // ---- Clap command tree -----------------------------------------------------
 
@@ -321,6 +325,13 @@ pub enum Command {
         scan_dir: Option<PathBuf>,
     },
 
+    /// Generate static shell completion scripts (`bash`, `zsh`, `fish`, ...).
+    Completions {
+        /// Target shell.
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
+
     /// Internal udev helper (`udev-link`).
     #[command(hide = true)]
     Internal {
@@ -342,6 +353,7 @@ pub enum PoolCommand {
     },
 
     /// Initialize a new pool (defaults to `--config-placement all`).
+    #[command(after_help = DISK_DISCOVERY_HELP)]
     Create {
         /// Pool name (`[A-Za-z0-9][A-Za-z0-9._-]{0,62}`).
         pool: String,
@@ -433,6 +445,7 @@ pub enum DiskCommand {
     },
 
     /// Replace a failed member disk with a new device and start checkpointed rebuild.
+    #[command(after_help = DISK_DISCOVERY_HELP)]
     Replace {
         pool: String,
         /// Failed member name or GUID prefix.
@@ -462,6 +475,7 @@ pub enum DiskCommand {
     },
 
     /// Offline: grow a stopped pool by adding one or more data disks.
+    #[command(after_help = DISK_DISCOVERY_HELP)]
     Add {
         pool: String,
         /// New data disk device path (repeatable).
@@ -1059,6 +1073,12 @@ fn dispatch_inner(
             &host_config_dirs,
             output.style(),
         ),
+        Command::Completions { shell } => {
+            let mut stdout = io::stdout().lock();
+            write_completions(shell, &mut stdout);
+            stdout.flush()?;
+            Ok(CommandOutcome::AlreadyEmitted(ExitClass::Ok))
+        }
         Command::Internal { action } => match action {
             InternalCommand::UdevLink { devname } => {
                 pool_service::cmd_udev_link(&devname, run_dir.as_deref())?;
@@ -1069,6 +1089,12 @@ fn dispatch_inner(
 }
 
 // ---- Shared printing helpers -----------------------------------------------
+
+/// Generate static shell completions for `ferraid` into `out`.
+pub fn write_completions(shell: clap_complete::Shell, out: &mut impl Write) {
+    let mut cmd = Cli::command();
+    clap_complete::generate(shell, &mut cmd, "ferraid", out);
+}
 
 pub(crate) fn guid_short(short: ShortHex, style: RenderStyle) -> String {
     if style.unicode {
@@ -1781,5 +1807,84 @@ mod tests {
             guid_short(guid.short_hex(), RenderStyle::FANCY),
             "0123456789ab…"
         );
+    }
+
+    #[test]
+    fn static_completions_generate_for_bash_zsh_fish() {
+        for (arg, expected_shell, needle) in [
+            ("bash", clap_complete::Shell::Bash, "_ferraid()"),
+            ("zsh", clap_complete::Shell::Zsh, "#compdef ferraid"),
+            ("fish", clap_complete::Shell::Fish, "complete -c ferraid"),
+        ] {
+            let cli = Cli::try_parse_from(["ferraid", "completions", arg]).unwrap();
+            assert!(matches!(
+                cli.command,
+                Command::Completions { shell } if shell == expected_shell
+            ));
+            let mut buf = Vec::new();
+            write_completions(expected_shell, &mut buf);
+            let script = String::from_utf8(buf).unwrap();
+            assert!(
+                script.contains(needle),
+                "expected {needle:?} in {arg} completion script:\n{script}"
+            );
+            for sub in ["status", "inspect-config", "completions"] {
+                assert!(
+                    script.contains(sub),
+                    "expected public subcommand {sub:?} in {arg} completion script"
+                );
+            }
+        }
+        assert!(Cli::try_parse_from(["ferraid", "completions"]).is_err());
+        assert!(Cli::try_parse_from(["ferraid", "completions", "not-a-shell"]).is_err());
+    }
+
+    #[test]
+    fn disk_discovery_after_help_hints_present_and_disk_list_absent() {
+        assert!(Cli::try_parse_from(["ferraid", "disk", "list"]).is_err());
+
+        let cmd = Cli::command();
+        let pool_create = cmd
+            .find_subcommand("pool")
+            .unwrap()
+            .find_subcommand("create")
+            .unwrap()
+            .clone()
+            .render_help()
+            .to_string();
+        let disk_add = cmd
+            .find_subcommand("disk")
+            .unwrap()
+            .find_subcommand("add")
+            .unwrap()
+            .clone()
+            .render_help()
+            .to_string();
+        let disk_replace = cmd
+            .find_subcommand("disk")
+            .unwrap()
+            .find_subcommand("replace")
+            .unwrap()
+            .clone()
+            .render_help()
+            .to_string();
+
+        for (label, help) in [
+            ("pool create", pool_create),
+            ("disk add", disk_add),
+            ("disk replace", disk_replace),
+        ] {
+            for needle in [
+                "lsblk -d -o NAME,SIZE,MODEL,SERIAL,FSTYPE",
+                "/dev/disk/by-id/",
+                "/dev/mapper/",
+                "--dry-run",
+            ] {
+                assert!(
+                    help.contains(needle),
+                    "{label} help missing {needle:?}:\n{help}"
+                );
+            }
+        }
     }
 }

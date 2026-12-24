@@ -24,7 +24,7 @@ use crate::render::{
     self, ColorMode, PoolHealthBadge, PoolSummary, RenderStyle, config_placement_str,
     parity_coding_label,
 };
-use crate::sampler::TelemetrySampler;
+use crate::sampler::{ObserveOutcome, TelemetrySampler};
 
 use super::fetch_status;
 
@@ -188,10 +188,10 @@ pub(super) fn build_pool_summary(kp: &KnownPool) -> PoolSummary {
             .filter(|m| m.health == DiskHealth::Healthy)
             .count();
         let (badge, health) = match st.state {
-            ArrayState::Healthy if st.warnings.is_empty() => {
-                (PoolHealthBadge::Ok, "healthy".to_string())
+            ArrayState::Healthy if outcome == render::StatusOutcome::NeedsAttention => {
+                (PoolHealthBadge::Warn, "healthy (warnings)".to_string())
             }
-            ArrayState::Healthy => (PoolHealthBadge::Warn, "healthy (warn)".to_string()),
+            ArrayState::Healthy => (PoolHealthBadge::Ok, "healthy".to_string()),
             ArrayState::Degraded => (PoolHealthBadge::Warn, "degraded".to_string()),
             ArrayState::Rebuilding => (PoolHealthBadge::Run, "rebuilding".to_string()),
             ArrayState::Recovering => (PoolHealthBadge::Run, "recovering".to_string()),
@@ -302,11 +302,11 @@ pub(super) fn ensure_scan_disks_root_with_flag(scan_disks: bool, has_root: bool)
     Ok(())
 }
 
-fn ensure_scan_disks_root(scan_disks: bool) -> Result<()> {
-    ensure_scan_disks_root_with_flag(scan_disks, is_root())
-}
-
-fn render_pool_list(pools: &[KnownPool], style: RenderStyle) -> Result<CommandOutcome> {
+fn render_pool_list(
+    pools: &[KnownPool],
+    style: RenderStyle,
+    scanned: bool,
+) -> Result<CommandOutcome> {
     let summaries: Vec<PoolSummary> = pools.iter().map(build_pool_summary).collect();
     let worst_class = summaries
         .iter()
@@ -314,7 +314,11 @@ fn render_pool_list(pools: &[KnownPool], style: RenderStyle) -> Result<CommandOu
         .max_by_key(|c| c.code())
         .unwrap_or(ExitClass::Ok);
 
-    let human = render::format_pools_table(&summaries, style);
+    let has_unprobed_stopped = !scanned
+        && pools
+            .iter()
+            .any(|kp| !kp.is_live && kp.member_paths.is_empty() && kp.config_replica_count == 0);
+    let human = render::format_pools_table_with_hint(&summaries, style, has_unprobed_stopped);
     CommandOutcome::with_class(worst_class, Some(human), &summaries)
 }
 
@@ -328,10 +332,28 @@ pub fn cmd_pool_list(
     scan_disks: bool,
     style: RenderStyle,
 ) -> Result<CommandOutcome> {
-    ensure_scan_disks_root(scan_disks)?;
+    cmd_pool_list_with_root(
+        scan_dir,
+        run_dir,
+        host_config_dirs,
+        scan_disks,
+        is_root(),
+        style,
+    )
+}
+
+fn cmd_pool_list_with_root(
+    scan_dir: Option<&Path>,
+    run_dir: Option<&Path>,
+    host_config_dirs: &[PathBuf],
+    scan_disks: bool,
+    has_root: bool,
+    style: RenderStyle,
+) -> Result<CommandOutcome> {
+    ensure_scan_disks_root_with_flag(scan_disks, has_root)?;
     let run_dir = resolve_run_dir(run_dir);
     let pools = discover_all_pools(&run_dir, host_config_dirs, scan_dir, scan_disks)?;
-    render_pool_list(&pools, style)
+    render_pool_list(&pools, style, scan_disks || scan_dir.is_some())
 }
 
 pub(super) const WATCH_INTERVAL_MIN_MS: u64 = 1_000;
@@ -356,6 +378,17 @@ pub(super) fn run_watch_plain_with_interval<W: Write>(
     let mut sampler = TelemetrySampler::default();
     let mut polls: usize = 0;
     let mut next_tick = Instant::now();
+    let mut initial_seed = if !json && max_polls != Some(0) {
+        client
+            .telemetry_history(None, Some(1))
+            .ok()
+            .and_then(|reply| {
+                let tick = reply.samples.into_iter().last()?;
+                Some((reply.boot_id, tick))
+            })
+    } else {
+        None
+    };
 
     loop {
         if let Some(max) = max_polls
@@ -370,8 +403,8 @@ pub(super) fn run_watch_plain_with_interval<W: Write>(
         };
         polls += 1;
 
-        let sample = sampler.observe(&mut info);
         if json {
+            let sample = sampler.observe(&mut info);
             let ws = WatchSample {
                 info,
                 array_totals: sample.array_totals,
@@ -380,6 +413,24 @@ pub(super) fn run_watch_plain_with_interval<W: Write>(
             };
             writeln!(out, "{}", serde_json::to_string(&ws)?)?;
         } else {
+            let outcome = sampler.observe_classified(&mut info);
+            let seed = initial_seed.take();
+            let (is_seeded, sample) = match outcome {
+                ObserveOutcome::Seeded(sample) => (true, sample),
+                ObserveOutcome::SameTick(sample) | ObserveOutcome::Sampled(sample) => {
+                    (false, sample)
+                }
+            };
+            let totals = match seed {
+                Some((seed_boot_id, tick))
+                    if is_seeded
+                        && seed_boot_id == info.boot_id
+                        && info.uptime_ms.saturating_sub(tick.uptime_ms) <= 5_000 =>
+                {
+                    tick.array_totals
+                }
+                _ => sample.array_totals,
+            };
             let ts = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -391,7 +442,7 @@ pub(super) fn run_watch_plain_with_interval<W: Write>(
                     ts,
                     info.status.state,
                     sample.dirty_regions,
-                    &sample.array_totals,
+                    &totals,
                     &info.status.ops,
                 )
             )?;
@@ -514,31 +565,83 @@ pub fn cmd_status(
     run_dir: Option<&Path>,
     host_config_dirs: &[PathBuf],
 ) -> Result<CommandOutcome> {
-    ensure_scan_disks_root(scan_disks)?;
+    let mut stderr = std::io::stderr();
+    cmd_status_with_io(
+        pool,
+        all,
+        scan_disks,
+        plain,
+        color,
+        scan_dir,
+        run_dir,
+        host_config_dirs,
+        is_root(),
+        &mut stderr,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn cmd_status_with_io<W: Write>(
+    pool: Option<&str>,
+    all: bool,
+    scan_disks: bool,
+    plain: bool,
+    color: ColorMode,
+    scan_dir: Option<&Path>,
+    run_dir: Option<&Path>,
+    host_config_dirs: &[PathBuf],
+    has_root: bool,
+    err: &mut W,
+) -> Result<CommandOutcome> {
+    ensure_scan_disks_root_with_flag(scan_disks, has_root)?;
     let style = RenderStyle::resolve(color, plain);
 
     let resolved_run_dir = resolve_run_dir(run_dir);
     if all || (pool.is_none() && (scan_dir.is_some() || scan_disks)) {
-        return cmd_pool_list(
+        return cmd_pool_list_with_root(
             scan_dir,
             Some(&resolved_run_dir),
             host_config_dirs,
             scan_disks,
+            has_root,
             style,
         );
     }
 
-    let target = if scan_disks || scan_dir.is_some() {
-        let pools = discover_all_pools(&resolved_run_dir, host_config_dirs, scan_dir, scan_disks)?;
-        match_pool_in_list(&pools, pool, true)?.clone()
+    let scanned = scan_disks || scan_dir.is_some();
+    let target = if scanned {
+        let live_local = if scan_dir.is_none() && pool.is_some() {
+            let locals = discover_local_pools(&resolved_run_dir, host_config_dirs);
+            match_pool_in_list(&locals, pool, true)
+                .ok()
+                .filter(|kp| kp.is_live)
+                .cloned()
+        } else {
+            None
+        };
+        match live_local {
+            Some(kp) => kp,
+            None => {
+                let pools =
+                    discover_all_pools(&resolved_run_dir, host_config_dirs, scan_dir, scan_disks)?;
+                match_pool_in_list(&pools, pool, true)?.clone()
+            }
+        }
     } else {
         let locals = discover_local_pools(&resolved_run_dir, host_config_dirs);
         if pool.is_none() && locals.len() != 1 {
-            return render_pool_list(&locals, style);
+            return render_pool_list(&locals, style, false);
         }
         match_pool_in_list(&locals, pool, true)?.clone()
     };
     if target.is_live {
+        if scan_disks {
+            let _ = writeln!(
+                err,
+                "note: --scan-disks ignored because pool '{}' is already online",
+                target.pool_name
+            );
+        }
         let (info, chosen_sock) = fetch_status(&target.admin_sock, &target.mon_sock)?;
         let (human, outcome) = render::format_status_styled(&info, &chosen_sock, style);
         return CommandOutcome::with_class(exit_class_for_status(outcome), Some(human), &info);
@@ -556,6 +659,7 @@ pub fn cmd_status(
             daemon: "stopped",
             config_redundancy_warning: target.config_redundancy_warning.as_deref(),
             member_paths: &target.member_paths,
+            scanned,
             style,
         })
     } else {
