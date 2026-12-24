@@ -940,6 +940,27 @@ impl PoolService {
 
 // ---- `ferraid up` & `ferraid down` entrypoints ------------------------------
 
+/// Format an actionable error message when `systemctl start <unit>` fails.
+///
+/// Systemd exit code `5` indicates `UNIT_NOT_FOUND` (the `ferraid@.service`
+/// template unit is not installed on the host).
+pub(super) fn format_systemctl_start_error(
+    unit: &str,
+    pool: &str,
+    code: Option<i32>,
+    status: &str,
+) -> String {
+    if code == Some(5) {
+        format!(
+            "`systemctl start {unit}` failed with exit code 5 (unit not installed); \
+             run `sudo ferraid systemd install` to install the systemd unit and udev rules, \
+             or run `ferraid up {pool} --foreground` to start without systemd"
+        )
+    } else {
+        format!("`systemctl start {unit}` failed with {status}")
+    }
+}
+
 /// Validate a local pool and start `ferraid@<pool_guid>.service` via
 /// `systemctl start`, returning a structured [`UpOutcome`] without writing
 /// directly to stdout.
@@ -998,7 +1019,15 @@ where
             format!("invoke `systemctl start {unit}` (use --foreground without systemd)")
         })?;
     if !status.success() {
-        bail!("`systemctl start {unit}` failed with {status}");
+        bail!(
+            "{}",
+            format_systemctl_start_error(
+                &unit,
+                &target.pool_name,
+                status.code(),
+                &status.to_string(),
+            )
+        );
     }
     Ok(UpOutcome {
         pool: target.pool_name.clone(),
@@ -1223,4 +1252,37 @@ pub fn cmd_udev_link(devname: &str, run_dir: Option<&Path>) -> Result<()> {
         println!("ID_FERRAID_MEMBER={member}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_systemctl_start_error;
+
+    #[test]
+    fn format_systemctl_start_error_gives_actionable_hint_on_exit_code_5() {
+        let unit = "ferraid@11111111111111111111111111111111.service";
+        let missing = format_systemctl_start_error(unit, "tank", Some(5), "exit status: 5");
+        assert!(missing.contains(unit), "got: {missing}");
+        assert!(missing.contains("exit code 5"), "got: {missing}");
+        assert!(
+            missing.contains("sudo ferraid systemd install"),
+            "got: {missing}"
+        );
+        assert!(
+            missing.contains("ferraid up tank --foreground"),
+            "got: {missing}"
+        );
+
+        let generic = format_systemctl_start_error(unit, "tank", Some(1), "exit status: 1");
+        assert_eq!(
+            generic,
+            format!("`systemctl start {unit}` failed with exit status: 1")
+        );
+
+        let signal = format_systemctl_start_error(unit, "tank", None, "signal: 9");
+        assert_eq!(
+            signal,
+            format!("`systemctl start {unit}` failed with signal: 9")
+        );
+    }
 }

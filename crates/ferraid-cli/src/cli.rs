@@ -325,6 +325,12 @@ pub enum Command {
         scan_dir: Option<PathBuf>,
     },
 
+    /// Systemd template unit (`ferraid@.service`), udev rules, and tmpfiles integration.
+    Systemd {
+        #[command(subcommand)]
+        action: SystemdCommand,
+    },
+
     /// Generate static shell completion scripts (`bash`, `zsh`, `fish`, ...).
     Completions {
         /// Target shell.
@@ -551,6 +557,28 @@ pub enum DiskCommand {
         force: bool,
         #[command(flatten)]
         confirm: ConfirmArgs,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SystemdCommand {
+    /// Install embedded systemd unit (`ferraid@.service`), udev rules, and tmpfiles config.
+    Install {
+        /// Print rendered unit, udev, and tmpfiles contents without writing or requiring root.
+        #[arg(long, conflicts_with = "dry_run")]
+        print: bool,
+        /// Show planned destination paths, binary path, and reload commands without writing.
+        #[arg(long, conflicts_with = "print")]
+        dry_run: bool,
+        /// Skip interactive confirmation prompt (required in non-TTY or `--json` mode).
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Override binary path embedded into `ExecStart=` and udev `IMPORT{program}=`.
+        #[arg(long)]
+        bin_path: Option<PathBuf>,
+        /// Target root directory (default: `/`; skips live reloads when != `/`).
+        #[arg(long, default_value = "/")]
+        root: PathBuf,
     },
 }
 
@@ -1073,6 +1101,29 @@ fn dispatch_inner(
             &host_config_dirs,
             output.style(),
         ),
+        Command::Systemd { action } => match action {
+            SystemdCommand::Install {
+                print,
+                dry_run,
+                yes,
+                bin_path,
+                root,
+            } => {
+                let mode = if print {
+                    crate::cli_daemon::SystemdInstallMode::Print
+                } else if dry_run {
+                    crate::cli_daemon::SystemdInstallMode::DryRun
+                } else {
+                    crate::cli_daemon::SystemdInstallMode::Install { yes }
+                };
+                crate::cli_daemon::cmd_systemd_install(
+                    &root,
+                    bin_path.as_deref(),
+                    mode,
+                    output.json,
+                )
+            }
+        },
         Command::Completions { shell } => {
             let mut stdout = io::stdout().lock();
             write_completions(shell, &mut stdout);
@@ -1886,5 +1937,105 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn parse_systemd_install_flags_and_dispatch_modes() {
+        let def = Cli::try_parse_from(["ferraid", "systemd", "install"]).unwrap();
+        assert!(matches!(
+            def.command,
+            Command::Systemd {
+                action: SystemdCommand::Install {
+                    print: false,
+                    dry_run: false,
+                    yes: false,
+                    bin_path: None,
+                    ref root,
+                },
+            } if root == Path::new("/")
+        ));
+
+        let full = Cli::try_parse_from([
+            "ferraid",
+            "systemd",
+            "install",
+            "--print",
+            "--bin-path",
+            "/usr/local/bin/ferraid",
+            "--root",
+            "/tmp/stage",
+            "--json",
+        ])
+        .unwrap();
+        assert!(full.output.json);
+        assert!(matches!(
+            full.command,
+            Command::Systemd {
+                action: SystemdCommand::Install {
+                    print: true,
+                    dry_run: false,
+                    yes: false,
+                    ref bin_path,
+                    ref root,
+                },
+            } if bin_path.as_deref() == Some(Path::new("/usr/local/bin/ferraid"))
+                && root == Path::new("/tmp/stage")
+        ));
+
+        let dry = Cli::try_parse_from(["ferraid", "systemd", "install", "--dry-run"]).unwrap();
+        assert!(matches!(
+            dry.command,
+            Command::Systemd {
+                action: SystemdCommand::Install {
+                    print: false,
+                    dry_run: true,
+                    ..
+                },
+            }
+        ));
+
+        let yes_short = Cli::try_parse_from(["ferraid", "systemd", "install", "-y"]).unwrap();
+        assert!(matches!(
+            yes_short.command,
+            Command::Systemd {
+                action: SystemdCommand::Install { yes: true, .. },
+            }
+        ));
+
+        assert!(
+            Cli::try_parse_from(["ferraid", "systemd", "install", "--print", "--dry-run"]).is_err()
+        );
+        assert!(Cli::try_parse_from(["ferraid", "systemd"]).is_err());
+
+        // End-to-end dispatch for `--print` and `--root <tempdir> --yes`.
+        let print_out = dispatch(full).unwrap();
+        let mut json_buf = Vec::new();
+        assert_eq!(
+            crate::output::emit_outcome(&print_out, true, &mut json_buf).unwrap(),
+            0
+        );
+        let env: serde_json::Value = serde_json::from_slice(&json_buf).unwrap();
+        assert_eq!(env["status"], "ok");
+        assert_eq!(env["data"]["files"].as_array().unwrap().len(), 3);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let install_cli = Cli::try_parse_from([
+            "ferraid",
+            "systemd",
+            "install",
+            "--root",
+            tmp.path().to_str().unwrap(),
+            "--bin-path",
+            "/opt/bin/ferraid",
+            "--yes",
+        ])
+        .unwrap();
+        let install_out = dispatch(install_cli).unwrap();
+        assert_eq!(install_out.exit_code(), 0);
+        assert!(
+            tmp.path()
+                .join("etc/systemd/system/ferraid@.service")
+                .is_file()
+        );
     }
 }
