@@ -190,7 +190,7 @@ pub(crate) fn fsync_dir(dir: &Path) -> Result<()> {
 ///
 /// The parent directory of `path` must already exist. On any write/permission/
 /// rename error, the temporary file is removed best-effort before returning.
-pub(crate) fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+pub fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     atomic_write_with_group(path, bytes, mode, None)
 }
 

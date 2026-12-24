@@ -185,7 +185,7 @@ pub fn discover_local_pools(run_dir: &Path, host_config_dirs: &[PathBuf]) -> Vec
 
 /// Deduplicate probed replica paths by `meta_part_uuid`, preferring top-level
 /// devices (`!has_holders(&p)`) over held backing slaves (e.g. `loop0` under
-/// `dm-0`), and return `(deduped_by_meta_uuid, total_unique_replicas)`.
+/// `dm-0`), and return `(deduped_by_meta_uuid, unkeyed_count)`.
 fn dedup_probed_member_paths(
     member_paths: Vec<(PathBuf, Option<Guid>)>,
     mut has_holders: impl FnMut(&Path) -> bool,
@@ -213,12 +213,11 @@ fn dedup_probed_member_paths(
             }
         }
     }
-    let total = by_meta_uuid.len() + unkeyed_count;
     let winners = by_meta_uuid
         .into_iter()
         .map(|(mpu, (path, _))| (mpu, path))
         .collect();
-    (winners, total)
+    (winners, unkeyed_count)
 }
 
 fn apply_probed_pool_group(
@@ -235,10 +234,10 @@ fn apply_probed_pool_group(
         }
         entry.meta = Some(group.meta);
     }
-    let (deduped_by_meta, replica_count) =
+    let (deduped_by_meta, unkeyed_count) =
         dedup_probed_member_paths(group.member_paths, has_holders);
-    entry.config_replica_count += replica_count;
     if let Some(ref meta) = entry.meta {
+        let mut matched_active = 0usize;
         for (mpu, path) in deduped_by_meta {
             if let Some(m) = meta
                 .members
@@ -248,8 +247,12 @@ fn apply_probed_pool_group(
                 entry
                     .member_paths
                     .insert(m.part_uuid.as_guid(), path.display().to_string());
+                matched_active += 1;
             }
         }
+        entry.config_replica_count += matched_active + unkeyed_count;
+    } else {
+        entry.config_replica_count += deduped_by_meta.len() + unkeyed_count;
     }
 }
 
@@ -575,14 +578,55 @@ mod tests {
             (PathBuf::from("/dev/raw0"), None),
         ];
 
-        let (winners, total) = dedup_probed_member_paths(input, |p| {
+        let (winners, unkeyed_count) = dedup_probed_member_paths(input, |p| {
             p.file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.starts_with("loop"))
         });
 
-        assert_eq!(total, 3);
+        assert_eq!(winners.len(), 2);
+        assert_eq!(unkeyed_count, 1);
         assert_eq!(winners.get(&mu0), Some(&PathBuf::from("/dev/loop0")));
         assert_eq!(winners.get(&mu1), Some(&PathBuf::from("/dev/dm-1")));
+    }
+
+    #[test]
+    fn apply_probed_pool_group_ignores_retired_replaced_replicas_in_count() {
+        let (meta, uuids) = five_member_meta();
+        let guid = meta.array_guid.as_guid();
+        let names = [
+            "demo-d0",
+            "demo-spare0",
+            "demo-spare1",
+            "demo-p0",
+            "demo-p1",
+        ];
+
+        let mut member_paths: Vec<(PathBuf, Option<Guid>)> = (0..5)
+            .map(|i| {
+                (
+                    PathBuf::from(format!("/dev/mapper/{}", names[i])),
+                    Some(uuids[i].1),
+                )
+            })
+            .collect();
+        // Two retired replaced disks (e.g. unheld /dev/loop1 & /dev/loop2 after dm-error reload)
+        // carrying stale meta_part_uuids absent from the active ArrayMeta.
+        member_paths.push((PathBuf::from("/dev/loop1"), Some(Guid([0x91; 16]))));
+        member_paths.push((PathBuf::from("/dev/loop2"), Some(Guid([0x92; 16]))));
+
+        let group = ProbedPool {
+            array_guid: guid,
+            meta,
+            seqno: 5,
+            epoch: 2,
+            member_paths,
+        };
+
+        let mut entry = empty_known_pool(guid);
+        apply_probed_pool_group(&mut entry, group, |_| false);
+
+        assert_eq!(entry.member_paths.len(), 5);
+        assert_eq!(entry.config_replica_count, 5);
     }
 }

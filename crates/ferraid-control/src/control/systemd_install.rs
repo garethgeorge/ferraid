@@ -1,12 +1,10 @@
 //! Compile-time embedded systemd unit, udev rule, and tmpfiles config assets
 //! powering `ferraid systemd install`.
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -34,8 +32,6 @@ const RELOAD_SPECS: &[(&str, &[&str])] = &[
         &["--create", "/etc/tmpfiles.d/ferraid.conf"],
     ),
 ];
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// One rendered systemd/udev/tmpfiles asset ready to print or write.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -162,13 +158,17 @@ fn is_permission_or_rofs(err: &io::Error) -> bool {
     ) || err.raw_os_error() == Some(libc::EROFS)
 }
 
-fn map_fs_write_err(err: io::Error, op: &str, path: &Path) -> anyhow::Error {
-    let hint = if is_permission_or_rofs(&err) {
+fn attach_fs_write_hint(err: anyhow::Error, op: &str, path: &Path) -> anyhow::Error {
+    let hint = if err
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<io::Error>())
+        .any(is_permission_or_rofs)
+    {
         "; re-run with `sudo`, or use `--print` / `--root <DIR>` for unprivileged or read-only systems"
     } else {
         ""
     };
-    anyhow::Error::new(err).context(format!("{op} {}{hint}", path.display()))
+    err.context(format!("{op} {}{hint}", path.display()))
 }
 
 fn atomic_write_0644(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -176,53 +176,12 @@ fn atomic_write_0644(path: &Path, bytes: &[u8]) -> Result<()> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| anyhow::anyhow!("destination path has no parent: {}", path.display()))?;
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| anyhow::anyhow!("invalid destination filename: {}", path.display()))?;
 
-    fs::create_dir_all(parent).map_err(|e| map_fs_write_err(e, "create directory", parent))?;
+    fs::create_dir_all(parent)
+        .map_err(|e| attach_fs_write_hint(anyhow::Error::new(e), "create directory", parent))?;
 
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_CLOEXEC)
-        .open(&tmp_path)
-        .map_err(|e| map_fs_write_err(e, "create temp file", &tmp_path))?;
-
-    let write_res: Result<()> = (|| {
-        file.write_all(bytes)
-            .map_err(|e| map_fs_write_err(e, "write temp file", &tmp_path))?;
-        file.sync_all()
-            .map_err(|e| map_fs_write_err(e, "fsync temp file", &tmp_path))?;
-        file.set_permissions(fs::Permissions::from_mode(0o644))
-            .map_err(|e| map_fs_write_err(e, "chmod 0644 temp file", &tmp_path))?;
-        Ok(())
-    })();
-
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(map_fs_write_err(e, "install file", path));
-    }
-
-    if let Ok(dir) = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
-        .open(parent)
-    {
-        let _ = dir.sync_all();
-    }
-
-    Ok(())
+    ferraid_datapath::disk::fs_atomic::atomic_write(path, bytes, 0o644)
+        .map_err(|e| attach_fs_write_hint(e, "install file", path))
 }
 
 fn collapse_single_line(bytes: &[u8]) -> String {
@@ -314,6 +273,7 @@ pub fn install_systemd_assets(
 mod tests {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
 
     use ferraid_proto::rpc::RpcErrorCode;
 
@@ -449,8 +409,8 @@ mod tests {
 
     #[test]
     fn permission_and_rofs_errors_carry_actionable_hint_and_preserve_io_classification() {
-        let perm_err = map_fs_write_err(
-            io::Error::from(io::ErrorKind::PermissionDenied),
+        let perm_err = attach_fs_write_hint(
+            anyhow::Error::new(io::Error::from(io::ErrorKind::PermissionDenied)),
             "create directory",
             Path::new("/etc/systemd/system"),
         );
@@ -463,8 +423,8 @@ mod tests {
             RpcErrorCode::PermissionDenied
         );
 
-        let rofs_err = map_fs_write_err(
-            io::Error::from_raw_os_error(libc::EROFS),
+        let rofs_err = attach_fs_write_hint(
+            anyhow::Error::new(io::Error::from_raw_os_error(libc::EROFS)),
             "install file",
             Path::new("/etc/systemd/system/ferraid@.service"),
         );
