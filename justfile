@@ -1,32 +1,11 @@
-# ferraid build automation
-# Linux host builds/tests run locally; root conformance tests run inside an
-# ephemeral NixOS nested VM (nix/vm.nix) with ublk_drv + dm-flakey + dm-dust.
+# ferraid build & test automation (Linux workspace; KVM VM for root conformance)
 
 export LIBCLANG_PATH := env_var_or_default("LIBCLANG_PATH", `ls -d /nix/store/*clang*-lib/lib 2>/dev/null | head -n 1 || true`)
 
-# Ephemeral NixOS nested VM
-
-vm-shell:
-    ./nix/run-vm.sh
-
-vm-run *args:
-    ./nix/run-vm.sh {{quote(args)}}
-
-# Host build and test (default-members covers ferraid-parity, ferraid-core, ferraid-proto, ferraid-sim)
-
-host-test *args:
-    cargo test {{args}}
-
-# Whole-workspace build and test (runs locally on Linux)
+# ---- Everyday inner loop & formatting ----------------------------------------
 
 build *args:
     cargo build --workspace {{args}}
-
-test *args:
-    cargo test --workspace {{args}}
-
-clippy *args:
-    cargo clippy --workspace {{args}}
 
 fmt:
     cargo fmt --check
@@ -34,98 +13,149 @@ fmt:
 fmt-fix:
     cargo fmt
 
-# Root conformance tests (runs inside an ephemeral NixOS nested VM)
-
-conformance *args:
-    ./nix/run-conformance.sh {{args}}
-
-# Nightly-tier device-mapper fault conformance (dm-flakey / dm-dust); timing-dependent
-conformance-faults *args:
-    ./nix/run-conformance.sh dm_ {{args}}
-
-ci: fmt
-    cargo build --workspace && cargo check -p ferraid-control && cargo check -p ferraid-cli --bin ferraid && cargo test --workspace && cargo clippy --workspace -- -D warnings
-
-# Parity oracle tests (single fearless_simd implementation + Intel ISA-L C oracle)
+clippy *args:
+    cargo clippy --workspace --all-targets {{args}} -- -D warnings
 
 parity-test:
     cargo test -p ferraid-parity
 
-# Fuzzing (host-native; see crates/ferraid-sim/src/fuzz/mod.rs)
+# ---- Tier 1: Default Gate (~2.5-3 min warm / ~3.4 min cold test-opt) ---------
+# Runs fmt, clippy (all targets), full workspace debug tests (fast unit, matrix,
+# contract, C-oracle, 14 Bolero seed+PRNG replays, prop_* tests, 5 ferraid-test
+# host tests), plus optimized `test-opt` simulation smoke & soaks (zero
+# double-runs, at most 2 compiled profiles: dev + test-opt).
 
-fuzz *args:
-    cargo run --release -p ferraid-sim --bin ferraid-fuzz -- {{args}}
+test: fmt clippy
+    cargo test --workspace
+    just sim-smoke
+    cargo test --profile test-opt -p ferraid-sim --test sim_soak -- --ignored
+    cargo test --profile test-opt -p ferraid-control --test sim_pool_lifecycle -- --ignored
 
-fuzz-parity iters="2000":
-    cargo run --release -p ferraid-sim --bin ferraid-fuzz -- --suite parity --iters {{iters}}
+alias ci := test
 
-fuzz-repro seed:
-    cargo run --release -p ferraid-sim --bin ferraid-fuzz -- --seed {{seed}} --iters 1
+# ---- Tier 2a: Deep Fuzz (Bolero / libFuzzer, ~2-4 min) -----------------------
+# Flexible recipes forward standard CLI flags (e.g. --pkg, --time, --jobs, -r)
+# straight to ./scripts/bolero.sh (last flag wins).
 
-soak iters="50000":
-    cargo run --release -p ferraid-sim --bin ferraid-fuzz -- --profile deep --iters {{iters}}
+fuzz-list *args:
+    ./scripts/bolero.sh list {{args}}
 
-fuzz-canary:
-    cargo test -p ferraid-sim --release --features canary-skip-intent --test fuzz_canary
+fuzz-target target="fuzz_parity" *args:
+    ./scripts/bolero.sh run {{quote(target)}} {{args}}
 
-# Proves the fault-injection phase catches a swallowed write error.
-fuzz-canary-write:
-    cargo test -p ferraid-sim --release --features canary-ignore-write-error --test fuzz_canary_write
+fuzz-asan target="fuzz_parity" *args:
+    ./scripts/bolero.sh run --asan {{quote(target)}} {{args}}
 
-fuzz-canary-clear-idle:
-    cargo test -p ferraid-sim --release --features canary-clear-idle-no-flush --test fuzz_canary_clear_idle
+fuzz-explore target="fuzz_parity" *args:
+    ./scripts/bolero.sh explore {{quote(target)}} {{args}}
 
-fuzz-canary-rebuild-clear:
-    cargo test -p ferraid-sim --release --features canary-rebuilding-parity-clear --test fuzz_canary_rebuild_clear
+fuzz-explore-asan target="fuzz_parity" *args:
+    ./scripts/bolero.sh explore --asan {{quote(target)}} {{args}}
 
-fuzz-canary-config:
-    cargo test -p ferraid-sim --release --features canary-config-reuse-seqno --test fuzz_canary_config
+fuzz-minimize target crash_file name *args:
+    ./scripts/bolero.sh minimize {{quote(target)}} {{quote(crash_file)}} {{quote(name)}} {{args}}
 
-fuzz-canary-2pc:
-    cargo test -p ferraid-sim --release --features canary-2pc-skip-prepare --test fuzz_canary_2pc
+fuzz-minimize-asan target crash_file name *args:
+    ./scripts/bolero.sh minimize --asan {{quote(target)}} {{quote(crash_file)}} {{quote(name)}} {{args}}
 
-fuzz-canary-offarray-intent:
-    cargo test -p ferraid-sim --release --features canary-offarray-fail-parity-on-intent-eio --test fuzz_canary_offarray_intent
+fuzz-reduce target *args:
+    ./scripts/bolero.sh reduce {{quote(target)}} {{args}}
 
-fuzz-canary-stale-epoch:
-    cargo test -p ferraid-sim --release --features canary-stale-parity-epoch --test fuzz_canary_stale_epoch
+fuzz-novel target *args:
+    ./scripts/bolero.sh reduce --novel {{quote(target)}} {{args}}
 
-fuzz-canaries: fuzz-canary fuzz-canary-write fuzz-canary-clear-idle fuzz-canary-rebuild-clear fuzz-canary-config fuzz-canary-2pc fuzz-canary-offarray-intent fuzz-canary-stale-epoch
+fuzz-cov target *args:
+    ./scripts/bolero.sh cov {{quote(target)}} {{args}}
 
-# Coverage-guided libFuzzer (`cargo fuzz` runs on the pinned nightly in shell.nix)
-
-libfuzz target="fuzz_parity" *args:
-    cargo fuzz run {{target}} -- {{args}}
-
-libfuzz-smoke parser_runs="10000" sim_runs="2000":
+# Smoke-sweep all 14 byte targets (pure stable)
+fuzz-smoke parser_runs="10000" sim_runs="2000":
     for t in fuzz_sealed_page fuzz_config_page fuzz_rebuild_state fuzz_intent_log fuzz_array_meta fuzz_rpc_json fuzz_config_slots fuzz_gpt fuzz_mountinfo; do \
-        mkdir -p "fuzz/corpus/$t"; \
-        args="-runs={{parser_runs}}"; \
-        if [ -f "fuzz/seeds/$t.dict" ]; then args="$args -dict=fuzz/seeds/$t.dict"; fi; \
-        cargo fuzz run "$t" "fuzz/corpus/$t" "fuzz/seeds/$t" -- $args || exit 1; \
+        just fuzz-target "$t" -r "{{parser_runs}}" || exit 1; \
     done
     for t in fuzz_parity fuzz_config_2pc fuzz_sync_reentrant fuzz_array_core fuzz_assemble; do \
-        mkdir -p "fuzz/corpus/$t"; \
-        args="-runs={{sim_runs}}"; \
-        if [ -f "fuzz/seeds/$t.dict" ]; then args="$args -dict=fuzz/seeds/$t.dict"; fi; \
-        cargo fuzz run "$t" "fuzz/corpus/$t" "fuzz/seeds/$t" -- $args || exit 1; \
+        just fuzz-target "$t" -r "{{sim_runs}}" || exit 1; \
     done
 
-# Fast CI sanity fuzzing tier (smoke profile across all suites)
-fuzz-smoke:
-    just fuzz --suite all --profile smoke --iters 20
+# Smoke-sweep all 14 byte targets (ASan via RUSTC_BOOTSTRAP=1 + -Zsanitizer=address on stable 1.100.1)
+fuzz-smoke-asan parser_runs="2000" sim_runs="500":
+    for t in fuzz_sealed_page fuzz_config_page fuzz_rebuild_state fuzz_intent_log fuzz_array_meta fuzz_rpc_json fuzz_config_slots fuzz_gpt fuzz_mountinfo; do \
+        just fuzz-asan "$t" -r "{{parser_runs}}" || exit 1; \
+    done
+    for t in fuzz_parity fuzz_config_2pc fuzz_sync_reentrant fuzz_array_core fuzz_assemble; do \
+        just fuzz-asan "$t" -r "{{sim_runs}}" || exit 1; \
+    done
 
-# Default thorough fuzzing gate (standard profile + parity + libFuzzer smoke)
-fuzz-all:
-    just fuzz --suite all --profile standard --iters 100
-    just fuzz-parity 2000
-    just libfuzz-smoke
+# Full Tier 2a gate: all 14 Bolero byte targets (stable + ASan)
+fuzz: fuzz-smoke fuzz-smoke-asan
 
-# Heavy soak fuzzing tier (deep profile across all suites)
-fuzz-deep:
-    just fuzz --suite all --profile deep --iters 500
+# ---- Tier 2b: Deep Sim (Seeded ChaCha8Rng Simulation, ~2-3 min) --------------
 
-# Code coverage (uses shell.nix for cargo-llvm-cov + version-matched LLVM tools)
+# Fast Tier-1 smoke (shares target/test-opt/ with sim_soak + sim_pool_lifecycle)
+sim-smoke *args:
+    cargo run --profile test-opt -p ferraid-sim --bin ferraid-sim -- --suite all --profile smoke --iters 20 {{args}}
+
+# Regenerate deterministic checked-in host Bolero seeds
+sim-emit-seeds:
+    cargo run --profile test-opt -p ferraid-sim --bin ferraid-sim -- --emit-seeds crates/ferraid-fuzz/tests/__fuzz__
+
+# Bit-identical reproduction of a failing simulation seed (override --suite / --profile)
+sim-repro seed *args:
+    cargo run --release -p ferraid-sim --bin ferraid-sim -- --suite all --profile standard --seed {{quote(seed)}} --iters 1 {{args}}
+
+# Multi-core timed simulation exploration (--duration accepts ms/s/m/h or bare seconds)
+sim-explore *args:
+    cargo run --release -p ferraid-sim --bin ferraid-sim -- --suite all --profile standard --duration 10m --jobs 4 {{args}}
+
+# Heavy deep soak across all simulation suites
+sim-deep *args:
+    cargo run --release -p ferraid-sim --bin ferraid-sim -- --suite all --profile deep --iters 500 --jobs 4 {{args}}
+
+# 8 falsifiability canaries (each compiled independently into tests/sim_canaries.rs)
+sim-canaries:
+    for f in \
+        canary-skip-intent \
+        canary-ignore-write-error \
+        canary-clear-idle-no-flush \
+        canary-rebuilding-parity-clear \
+        canary-config-reuse-seqno \
+        canary-2pc-skip-prepare \
+        canary-offarray-fail-parity-on-intent-eio \
+        canary-stale-parity-epoch; do \
+        cargo test --release -p ferraid-sim --test sim_canaries --features "$f" || exit 1; \
+    done
+
+# Full Tier 2b gate: standard sweep + parity 2000 + assemble 150 + 8 canaries
+sim:
+    cargo run --release -p ferraid-sim --bin ferraid-sim -- --suite all --profile standard --iters 100 --jobs 4
+    cargo run --release -p ferraid-sim --bin ferraid-sim -- --suite parity --iters 2000 --jobs 4
+    FERRAID_ASSEMBLE_ITERS=150 cargo test --profile test-opt -p ferraid-datapath --lib disk::assemble::tests::sim_assemble_for_daemon_and_resume_candidates -- --exact
+    just sim-canaries
+
+# ---- Tier 3: Linux KVM VM Conformance (root, ephemeral NixOS VM) -------------
+
+vm-shell:
+    ./nix/run-vm.sh
+
+vm-run *args:
+    ./nix/run-vm.sh {{quote(args)}}
+
+# Core VM conformance (tests/conformance only: 50 VM tests, ~2-4 min)
+conformance *args:
+    ./nix/run-conformance.sh --profile core {{args}}
+
+# Device-mapper fault & lifecycle conformance (tests/dm_faults: 8 VM tests, ~3-5 min)
+conformance-faults *args:
+    ./nix/run-conformance.sh --profile faults {{args}}
+
+# Device-mapper live-traffic soak fuzzer (tests/dm_soak: 1 VM test, ~3-4 min)
+conformance-soak *args:
+    ./nix/run-conformance.sh --profile soak {{args}}
+
+# All VM conformance suites (core + faults + soak)
+conformance-all *args:
+    ./nix/run-conformance.sh --profile all {{args}}
+
+# ---- Coverage (opt-level = 0; skips sim_soak & dm_soak by default) -----------
 
 coverage *args:
     ./nix/run-coverage.sh --host-only {{args}}

@@ -5,8 +5,9 @@
 //!
 //! Both directions (ublk queue → coordinator mailbox via [`CoordHandle`], and
 //! coordinator → ublk queue completions via [`QueueBridge`]) share the single
-//! audited [`DoorbellChannel<T>`] primitive, which pairs a `Mutex<VecDeque<T>>`
-//! with an edge-triggered [`EventfdDoorbell`] (`was_empty -> ring()`).
+//! audited [`DoorbellChannel<T>`] primitive, which pairs a closed-aware
+//! `Mutex<ChannelState<T>>` with an edge-triggered [`EventfdDoorbell`]
+//! (`was_empty -> ring()`).
 //!
 //! Read-only observability (`Status`, `Events`) does NOT travel over this
 //! mailbox; those queries read [`PeekHandle`] directly.
@@ -85,43 +86,76 @@ impl EventfdDoorbell {
     }
 }
 
-/// Unified edge-triggered wakeup channel bundling a `Mutex<VecDeque<T>>` with
-/// an [`EventfdDoorbell`].
+struct ChannelState<T> {
+    queue: VecDeque<T>,
+    closed: bool,
+}
+
+/// Unified edge-triggered wakeup channel bundling a closed-aware
+/// `Mutex<ChannelState<T>>` with an [`EventfdDoorbell`].
 ///
 /// Only the transition from empty → non-empty rings the eventfd, coalescing
 /// bursts of messages into a single kernel wakeup while guaranteeing no lost
-/// wakeups when the consumer drains the full batch before re-arming.
+/// wakeups when the consumer drains the full batch before re-arming. Once
+/// closed via [`Self::close`], queued items are drained and dropped immediately
+/// and subsequent pushes drop without ringing the eventfd.
 pub(crate) struct DoorbellChannel<T> {
-    queue: Mutex<VecDeque<T>>,
+    state: Mutex<ChannelState<T>>,
     doorbell: Arc<EventfdDoorbell>,
 }
 
 impl<T> DoorbellChannel<T> {
     pub(crate) fn new() -> Result<Self> {
         Ok(Self {
-            queue: Mutex::new(VecDeque::new()),
+            state: Mutex::new(ChannelState {
+                queue: VecDeque::new(),
+                closed: false,
+            }),
             doorbell: Arc::new(EventfdDoorbell::new()?),
         })
     }
 
     /// Enqueue `item`, ringing the eventfd only on the empty → non-empty edge.
+    ///
+    /// If the channel has been closed, `item` is dropped immediately outside
+    /// the mutex without ringing the eventfd so any attached reply sender
+    /// disconnects right away.
     pub(crate) fn push(&self, item: T) {
+        let mut dropped = None;
         let was_empty = {
-            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-            let was_empty = q.is_empty();
-            q.push_back(item);
-            was_empty
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.closed {
+                dropped = Some(item);
+                false
+            } else {
+                let was_empty = st.queue.is_empty();
+                st.queue.push_back(item);
+                was_empty
+            }
         };
+        drop(dropped);
         if was_empty {
             self.doorbell.ring();
         }
     }
 
+    /// Close the channel and drop all currently queued items outside the mutex
+    /// so waiting callers observe disconnection immediately.
+    pub(crate) fn close(&self) {
+        let drained = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.closed = true;
+            std::mem::take(&mut st.queue)
+        };
+        drop(drained);
+    }
+
     /// Drain all currently queued items in FIFO order.
     pub(crate) fn drain(&self) -> Vec<T> {
-        self.queue
+        self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .queue
             .drain(..)
             .collect()
     }
@@ -136,6 +170,22 @@ impl<T> DoorbellChannel<T> {
     /// tasks can wake the coordinator's io_uring loop directly on completion.
     pub(crate) fn doorbell(&self) -> Arc<EventfdDoorbell> {
         Arc::clone(&self.doorbell)
+    }
+}
+
+/// RAII guard that closes and drains a [`DoorbellChannel`] when dropped,
+/// ensuring even a panicking consumer thread disconnects waiting RPC callers.
+pub(crate) struct CloseOnDrop<T>(Arc<DoorbellChannel<T>>);
+
+impl<T> CloseOnDrop<T> {
+    pub(crate) fn new(channel: Arc<DoorbellChannel<T>>) -> Self {
+        Self(channel)
+    }
+}
+
+impl<T> Drop for CloseOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.close();
     }
 }
 
@@ -662,5 +712,67 @@ mod tests {
 
         let out = smol::block_on(exe.run(task));
         assert_eq!(out, 99);
+    }
+
+    fn eventfd_is_readable(fd: i32) -> bool {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        assert!(rc >= 0, "poll on eventfd failed");
+        rc > 0 && (pfd.revents & libc::POLLIN) != 0
+    }
+
+    #[test]
+    fn doorbell_channel_close_drains_queued_and_drops_future_pushes() {
+        let ch = DoorbellChannel::<mpsc::Sender<()>>::new().unwrap();
+        let (tx1, rx1) = mpsc::channel();
+        ch.push(tx1);
+        assert_eq!(read_eventfd_counter(ch.eventfd_raw()), 1);
+        assert!(matches!(rx1.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+        ch.close();
+        assert!(matches!(
+            rx1.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+        assert!(ch.drain().is_empty());
+
+        // Subsequent pushes drop immediately and never ring the eventfd.
+        let (tx2, rx2) = mpsc::channel();
+        ch.push(tx2);
+        assert!(matches!(
+            rx2.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+        assert!(ch.drain().is_empty());
+        assert!(!eventfd_is_readable(ch.eventfd_raw()));
+    }
+
+    #[test]
+    fn close_on_drop_closes_and_drains_channel_on_panic_unwind() {
+        let ch = Arc::new(DoorbellChannel::<mpsc::Sender<()>>::new().unwrap());
+        let (tx1, rx1) = mpsc::channel();
+        ch.push(tx1);
+
+        let guard_ch = Arc::clone(&ch);
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = CloseOnDrop::new(guard_ch);
+            panic!("simulated coordinator panic");
+        }));
+        assert!(unwind.is_err());
+
+        assert!(matches!(
+            rx1.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+        let (tx2, rx2) = mpsc::channel();
+        ch.push(tx2);
+        assert!(matches!(
+            rx2.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
     }
 }

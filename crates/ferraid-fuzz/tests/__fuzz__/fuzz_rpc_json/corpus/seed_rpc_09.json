@@ -1,0 +1,1 @@
+{"protocol_version":1,"op":"preview_plan","action":{"kind":"disk_replace","disk":"d0","new_dev":"/dev/null"}}

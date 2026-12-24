@@ -25,9 +25,9 @@ rewrites parity from data on inconsistency.
 
 ## Dev environment (Nix)
 
-Use `nix-shell` (`shell.nix`) for all development (e.g. `nix-shell --run "just ci"`). It pins:
-- Stable Rust `1.100.1` (`clippy`, `rustfmt`, `rust-analyzer`, `rust-src`, `llvm-tools-preview`) as default `rustc`/`cargo`
-- Nightly `2026-12-18` wrapped behind `cargo-fuzz` (plus `cargo-nightly` / `rustc-nightly`) so `cargo fuzz run <target>` works with no `rustup`
+The entire workspace targets **Linux** (all 9 crates build and test together via plain `cargo build` / `cargo test` — no `default-members` split). Use `nix-shell` (`shell.nix`) for all development (e.g. `nix-shell --run "just test"`). It pins:
+- Single stable Rust `1.100.1` (`clippy`, `rustfmt`, `rust-analyzer`, `rust-src`, `llvm-tools-preview`) as default `rustc`/`cargo` (no `rustup` or nightly toolchain required)
+- `cargo-bolero` (`0.13.4`) paired with `./scripts/bolero.sh` for coverage-guided libFuzzer fuzzing on stable Rust (pure stable default; opt-in ASan via `--asan` / `RUSTC_BOOTSTRAP=1` + `-Zsanitizer=address`)
 - `cargo-llvm-cov` with version-matched `LLVM_COV` / `LLVM_PROFDATA`
 - `just`, `pkg-config`, `clang`, `python3`, `liburing`, and `LIBCLANG_PATH` / `BINDGEN_EXTRA_CLANG_ARGS`
 
@@ -35,14 +35,15 @@ Use `nix-shell` (`shell.nix`) for all development (e.g. `nix-shell --run "just c
 
 | Tier | Command | Where |
 |------|---------|-------|
-| Host (parity + core + proto + sim) | `cargo test` or `just host-test` | `nix-shell` (any host, no VM) |
+| Inner loop (fast workspace tests) | `cargo test` | `nix-shell` on Linux host (~44s warm; skips `#[ignore]` soaks & VM tests) |
+| Tier 1: Default gate | `just test` (alias: `just ci`) | `nix-shell` (~2.5–3 min warm / ~3.4 min cold `test-opt`; `fmt` + `clippy --all-targets` + `cargo test --workspace` + `test-opt` `sim-smoke` ~29–41s, `sim_soak` ~78s, `sim_pool_lifecycle`) |
 | Parity C oracle (SIMD + scalar) | `just parity-test` | `nix-shell` (Intel ISA-L `BSD-3-Clause`) |
-| Full workspace build/test | `just build` / `just test` / `just ci` | `nix-shell` on Linux host |
-| Fuzzing (deterministic + libFuzzer) | `just fuzz-smoke` / `just fuzz-all` / `just fuzz-deep` / `just libfuzz <target>` / `just libfuzz-smoke` / `just fuzz-canaries` | `nix-shell` |
-| Coverage (host / full workspace) | `just coverage` / `just coverage-full` | `nix-shell` |
-| Root conformance | `just conformance` / `just conformance-faults` | Ephemeral NixOS nested VM (`nix/vm.nix`), as root |
+| Tier 2a: Deep Fuzz (Bolero / libFuzzer) | `just fuzz` / `just fuzz-list` / `just fuzz-target` / `just fuzz-asan` / `just fuzz-explore` / `just fuzz-explore-asan` / `just fuzz-cov` / `just fuzz-reduce` / `just fuzz-novel` / `just fuzz-minimize` / `just fuzz-minimize-asan` | `nix-shell` (via `./scripts/bolero.sh`; all 14 byte targets + crate `prop_*` targets) |
+| Tier 2b: Deep Sim (Seeded `ChaCha8Rng`) | `just sim` / `just sim-smoke` / `just sim-explore` / `just sim-deep` / `just sim-repro <seed>` / `just sim-canaries` / `just sim-emit-seeds` | `nix-shell` (via `ferraid-sim` CLI + 8 falsifiability canaries) |
+| Tier 3: Root VM conformance | `just conformance` / `just conformance-faults` / `just conformance-soak` / `just conformance-all` | Ephemeral NixOS KVM VM (`nix/vm.nix`), as root |
+| Coverage (`opt-level = 0`) | `just coverage` / `just coverage-full` | Host / combined Host + VM (skips `sim_soak` & `dm_soak` by default; pass `--include-soak` for `dm_soak`) |
 
-Regular fuzz testing is expected for changes to parity, metadata codecs, recovery, or config 2PC. Do most development on the host tier — it is seconds-fast and exercises the core fully in simulation. `cargo test` covers `ferraid-parity`, `ferraid-core`, `ferraid-proto`, and `ferraid-sim` via the workspace `default-members`; full workspace recipes use `--workspace`.
+Regular fuzz and simulation testing is expected for changes to parity, metadata codecs, recovery, assembly, or config 2PC. Do most development with `cargo test` and `just test` on the Linux host — they exercise the full workspace and deterministic simulation without booting a VM.
 
 Keep this file current when you change a module interface, a format, or add a
 crate.
@@ -87,6 +88,37 @@ crate.
   child-partition expansion or 3-tree udev merging). Auto-scan enumerates whole
   block devices from `/sys/block`, and direct `/dev/disk/by-partuuid/<uuid>`
   lookups are used only for partition-leaf / external intent binding.
+- **Test taxonomy & naming rules:**
+  - `fuzz_<target>`: Bolero raw `&[u8]` byte targets (`crates/ferraid-fuzz`
+    only, for untrusted/on-disk parsing and protocol boundaries).
+  - `prop_<invariant>`: Bolero structured property tests (default choice for
+    new algorithms, codecs, planners, and invariants; always use explicit
+    `bolero::check!(name = "prop_...")`).
+  - `sim_<scope>`: seeded `ChaCha8Rng` simulation tests (faults, power cuts,
+    concurrent interleavings, lifecycle).
+  - `canary_<bug>`: simulation falsifiability mutations
+    (`crates/ferraid-sim/tests/sim_canaries.rs`).
+  - `dm_<scenario>`: root NixOS VM device-mapper fault/lifecycle/soak
+    conformance tests (`crates/ferraid-test/tests/dm_faults/`, `dm_soak.rs`).
+  - **No ephemeral ticket/audit/doc prefixes:** strictly ban `p0_*`, `p1_10_*`,
+    `f1_*`, `doc1_*`, etc. on `#[test]` functions; names must describe the
+    tested behavior or invariant only.
+- **Mandatory fuzz & simulation failure workflow:**
+  - When encountering any Bolero failure (`fuzz_*` or `prop_*`), generate the
+    minimal reproducer with
+    `just fuzz-minimize <target> <crash_file> <descriptive_name> [--pkg <pkg>]`
+    (or `just fuzz-minimize-asan` for ASan-only crashes; both delegate to
+    `./scripts/bolero.sh`), verify `cargo test` fails before the fix and passes
+    after it, and commit the minimized file under `__fuzz__/<target>/crashes/`
+    alongside the fix. Never ignore a failure, never call `cargo bolero reduce`
+    directly (it mutates git-tracked `__fuzz__/<target>/corpus/` in place; use
+    `just fuzz-reduce` / `just fuzz-novel` instead), and never leave
+    un-minimized artifacts in `target/fuzz-crashes/`.
+  - When encountering any `sim_*` failure, reproduce bit-identically with
+    `just sim-repro 0xHEX --suite <suite> --profile <profile>` (or
+    `FERRAID_TEST_SEED=0xHEX`) and append one `(seed, note)` entry to
+    `REGRESSION_SEEDS` in `crates/ferraid-sim/tests/sim/array/fuzz_smoke.rs` alongside
+    the fix.
 
 ## Crate ownership map
 
@@ -98,8 +130,8 @@ crate.
   `PartUuid`, `PayloadPartUuid`, `MetaPartUuid`, `IntentPartUuid`) and
   `ShortHex`/`ShortGuidEllipsis`, `DataSlotState`/`ParitySlotState`,
   `DataMemberInit`/`ParityMemberInit`, `io_align`/`parity_cover`,
-  recovery, rebuild, scrub/verify, `ArrayCore` orchestrator, and cold-path
-  `FileDev`.
+  recovery, rebuild, scrub/verify, `ArrayCore` orchestrator, cold-path
+  `FileDev`, and shared deterministic `test_seed` helpers (`test-utils`).
 - `ferraid-proto` — wire protocol (`RpcRequest`/`RpcResponse`, `WireRequest`/
   `WireResponse`, `RpcErrorCode`), status snapshots (`JobTerminalState`,
   required `VdevStatus.dref`), and `DiskRef`-keyed telemetry (`write_amp_x100`).
@@ -115,12 +147,18 @@ crate.
 - `ferraid-cli` — the `ferraid` binary: CLI (`clap`), `output.rs`, `sampler.rs`,
   `cli_control/`, `cli_offline.rs`, `cli_daemon.rs`, `render/`,
   `inspect-config`, and `tui/` (`ratatui` `ferraid top`).
-- `ferraid-sim` — host-only deterministic simulator + fuzz harness (`SimDev`,
-  `SimExecutor`, `FuzzProfile`, `sim_test_seed` / `FERRAID_TEST_SEED` for
-  randomized reproducible tests, `fuzz/`, `summary.rs` `define_fuzz_summary!`,
-  `sim_fuzz.rs`, `ferraid-fuzz` CLI, `emit_host_seeds`, oracle, canary tests),
-  paired with the workspace-excluded 14-target `fuzz/` libFuzzer crate.
-- `ferraid-test` — VM conformance harness (`ArrayRig`, `DaemonChild`/
-  `DaemonOpts`, `DmDevice`, `LoopDev`) and real-filesystem / `dm-*` / `ublk`
-  suites split across `conformance` and `conformance-faults` (`dm-dust`
-  fail-closed).
+- `ferraid-sim` — deterministic simulator library (`SimDev`, `SimExecutor`,
+  `FuzzProfile`, `sim_test_seed` / `FERRAID_TEST_SEED`, `fuzz/`, `summary.rs`
+  `define_fuzz_summary!`, `sim_fuzz.rs`, `parser_fuzz.rs`, `parity_fuzz.rs`,
+  `emit_host_seeds`, oracle), the `ferraid-sim` CLI binary
+  (`src/bin/ferraid-sim.rs`, supporting `--jobs` and suffix-aware
+  `--duration`), and 3 test binaries (`sim`, `sim_soak`, `sim_canaries`).
+- `ferraid-fuzz` — pure Bolero byte-fuzz crate (`publish = false`, 1-line
+  doc-only `src/lib.rs`, empty `[dependencies]`, zero `[[bin]]`): all 14
+  `fuzz_*` coverage-guided byte targets (`tests/bolero_targets.rs`, including
+  datapath harnesses in `tests/datapath/`) and curated seeds/dicts/crashes
+  under `tests/__fuzz__/<target>/{corpus/,crashes/,dict}` (replayed
+  automatically on every `cargo test`).
+- `ferraid-test` — root VM conformance harness (`ArrayRig`, `DaemonChild`/
+  `DaemonOpts`, `DmDevice`, `LoopDev`) and 3 VM conformance binaries
+  (`conformance`, `dm_faults`, `dm_soak`).

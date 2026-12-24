@@ -1,8 +1,8 @@
 { pkgs ? null }:
 
 let
-  # Pinned rust-overlay so stable matches the workspace toolchain and nightly
-  # powers `cargo-fuzz` / libFuzzer without requiring rustup.
+  # Pinned rust-overlay so stable matches the workspace toolchain without
+  # requiring rustup; `cargo-bolero` runs coverage-guided fuzzing on stable.
   rustOverlay = import (builtins.fetchTarball {
     url = "https://github.com/oxalica/rust-overlay/archive/7fa794cf6ea35b7d64455be9972fdd967d5748d5.tar.gz";
     sha256 = "085yh08zmfxh7dffhz2hji1mbp3l1vdkb6c6wgjq25kk8fsg6fy9";
@@ -24,38 +24,6 @@ let
     ];
   };
 
-  rustNightly = resolvedPkgs.rust-bin.nightly."2026-12-18".minimal.override {
-    extensions = [
-      "rust-src"
-      "llvm-tools-preview"
-    ];
-  };
-
-  # Wrap `cargo-fuzz` (and helper `cargo-nightly` / `rustc-nightly`) so
-  # `cargo fuzz ...` runs on the pinned Nix nightly toolchain while keeping
-  # stable Rust as the shell default.
-  cargoFuzzNightly = resolvedPkgs.writeShellScriptBin "cargo-fuzz" ''
-    export PATH="${rustNightly}/bin:$PATH"
-    export CARGO="${rustNightly}/bin/cargo"
-    export RUSTC="${rustNightly}/bin/rustc"
-    export RUSTUP_TOOLCHAIN="${rustNightly}"
-    exec "${resolvedPkgs.cargo-fuzz}/bin/cargo-fuzz" "$@"
-  '';
-
-  cargoNightly = resolvedPkgs.writeShellScriptBin "cargo-nightly" ''
-    export PATH="${rustNightly}/bin:$PATH"
-    export CARGO="${rustNightly}/bin/cargo"
-    export RUSTC="${rustNightly}/bin/rustc"
-    export RUSTUP_TOOLCHAIN="${rustNightly}"
-    exec "${rustNightly}/bin/cargo" "$@"
-  '';
-
-  rustcNightly = resolvedPkgs.writeShellScriptBin "rustc-nightly" ''
-    export PATH="${rustNightly}/bin:$PATH"
-    export RUSTUP_TOOLCHAIN="${rustNightly}"
-    exec "${rustNightly}/bin/rustc" "$@"
-  '';
-
   hostTriple = resolvedPkgs.stdenv.hostPlatform.config;
   clangMajor = resolvedPkgs.lib.versions.major resolvedPkgs.llvmPackages.clang.version;
 in
@@ -63,13 +31,11 @@ resolvedPkgs.mkShell {
   name = "ferraid-dev";
 
   nativeBuildInputs = with resolvedPkgs; [
-    # Nightly-wrapped libFuzzer runner (invoked as `cargo fuzz ...`)
-    cargoFuzzNightly
-    cargoNightly
-    rustcNightly
-
     # Default stable Rust toolchain (pinned via rust-overlay)
     rustStable
+
+    # Coverage-guided fuzzing runner (pure stable default; opt-in ASan via --rustc-bootstrap)
+    cargo-bolero
 
     # Coverage (version-matched to rustStable via llvm-tools-preview)
     cargo-llvm-cov
@@ -83,7 +49,7 @@ resolvedPkgs.mkShell {
 
   # Do NOT list glibc.dev or linuxHeaders in buildInputs: doing so prepends
   # -isystem glibc/include ahead of libstdc++'s include/c++ directory, which
-  # breaks `#include_next <stdlib.h>` when compiling C++ (e.g. libfuzzer-sys).
+  # breaks `#include_next <stdlib.h>` when compiling C++ (e.g. bolero-libfuzzer).
   # The Nix clang/gcc wrappers already supply them in the right order, and
   # BINDGEN_EXTRA_CLANG_ARGS passes them explicitly to bindgen.
   buildInputs = with resolvedPkgs; [

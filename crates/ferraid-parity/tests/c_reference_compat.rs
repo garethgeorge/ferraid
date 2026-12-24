@@ -21,7 +21,6 @@ use ferraid_parity::{
     DataShard, DataSlot, ParityCode, ParityKind, ParityShard, ParityShardMut, Shard, ShardId,
     ShardMut,
 };
-use proptest::prelude::*;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::{Rng, RngCore, SeedableRng};
@@ -744,162 +743,262 @@ fn collect_combos(
     }
 }
 
-proptest! {
-    /// Dense and sparse encode across all 7 parity subsets, SIMD-boundary lengths,
-    /// permuted shard orderings, unaligned sub-slices, and dirty 0xA5 output buffers.
-    #[test]
-    fn dense_and_sparse_encode_matches_isal(
-        n in 1usize..=16,
-        subset_idx in 0usize..ALL_PARITY_SUBSETS.len(),
-        len_idx in 0usize..TEST_LENS.len(),
-        offset_idx in 0usize..UNALIGNED_OFFSETS.len(),
-        sparse in any::<bool>(),
-        seed in any::<u64>(),
-    ) {
-        let len = TEST_LENS[len_idx];
-        let offset = UNALIGNED_OFFSETS[offset_idx];
-        let kinds = ALL_PARITY_SUBSETS[subset_idx];
-        let mut rng = StdRng::seed_from_u64(seed);
-        let slots = pick_slots(n, sparse, &mut rng);
-        let data = gen_shards(n, len, rng.random());
+/// Dense and sparse encode across all 7 parity subsets, SIMD-boundary lengths,
+/// permuted shard orderings, unaligned sub-slices, and dirty 0xA5 output buffers.
+#[test]
+fn prop_dense_and_sparse_encode_matches_isal() {
+    let generator = (
+        (
+            1usize..=16,
+            0usize..ALL_PARITY_SUBSETS.len(),
+            0usize..TEST_LENS.len(),
+        ),
+        (
+            0usize..UNALIGNED_OFFSETS.len(),
+            bolero::produce::<bool>(),
+            bolero::produce::<u64>(),
+        ),
+    );
+    bolero::check!(name = "prop_dense_and_sparse_encode_matches_isal")
+        .with_generator(generator)
+        .with_iterations(256)
+        .for_each(|&((n, subset_idx, len_idx), (offset_idx, sparse, seed))| {
+            let len = TEST_LENS[len_idx];
+            let offset = UNALIGNED_OFFSETS[offset_idx];
+            let kinds = ALL_PARITY_SUBSETS[subset_idx];
+            let mut rng = StdRng::seed_from_u64(seed);
+            let slots = pick_slots(n, sparse, &mut rng);
+            let data = gen_shards(n, len, rng.random());
 
-        let Some(()) = with_oracle(|oracle| {
-            let data_refs: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
-            let isal_par = oracle.encode(&slots, kinds, len, &data_refs);
+            let Some(()) = with_oracle(|oracle| {
+                let data_refs: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
+                let isal_par = oracle.encode(&slots, kinds, len, &data_refs);
 
-            // Permute both input data order and output parity order.
-            let mut data_order: Vec<usize> = (0..n).collect();
-            data_order.shuffle(&mut rng);
-            let mut parity_order: Vec<usize> = (0..kinds.len()).collect();
-            parity_order.shuffle(&mut rng);
+                // Permute both input data order and output parity order.
+                let mut data_order: Vec<usize> = (0..n).collect();
+                data_order.shuffle(&mut rng);
+                let mut parity_order: Vec<usize> = (0..kinds.len()).collect();
+                parity_order.shuffle(&mut rng);
 
-            let backed_data = pad_with_offset(&data, offset);
-            let d_shards: Vec<DataShard<'_>> = data_order
-                .iter()
-                .map(|&i| DataShard::new(slots[i], &backed_data[i][offset..offset + len]))
-                .collect();
+                let backed_data = pad_with_offset(&data, offset);
+                let d_shards: Vec<DataShard<'_>> = data_order
+                    .iter()
+                    .map(|&i| DataShard::new(slots[i], &backed_data[i][offset..offset + len]))
+                    .collect();
 
-            let mut out_backed: Vec<Vec<u8>> =
-                (0..kinds.len()).map(|_| dirty_buf(len, offset)).collect();
-            let mut p_out: Vec<ParityShardMut<'_>> = parity_order
-                .iter()
-                .zip(out_backed.iter_mut())
-                .map(|(&pi, backed)| {
-                    ParityShardMut::new(kinds[pi], &mut backed[offset..offset + len])
-                })
-                .collect();
+                let mut out_backed: Vec<Vec<u8>> =
+                    (0..kinds.len()).map(|_| dirty_buf(len, offset)).collect();
+                let mut p_out: Vec<ParityShardMut<'_>> = parity_order
+                    .iter()
+                    .zip(out_backed.iter_mut())
+                    .map(|(&pi, backed)| {
+                        ParityShardMut::new(kinds[pi], &mut backed[offset..offset + len])
+                    })
+                    .collect();
 
-            let code = ParityCode::with_slots(&slots, kinds).unwrap();
-            code.encode(&d_shards, &mut p_out).unwrap();
+                let code = ParityCode::with_slots(&slots, kinds).unwrap();
+                code.encode(&d_shards, &mut p_out).unwrap();
 
-            for (pos, &pi) in parity_order.iter().enumerate() {
-                assert_eq!(&out_backed[pos][offset..offset + len], isal_par[pi].as_slice());
-            }
-        }) else {
-            return Ok(());
-        };
-    }
+                for (pos, &pi) in parity_order.iter().enumerate() {
+                    assert_eq!(
+                        &out_backed[pos][offset..offset + len],
+                        isal_par[pi].as_slice()
+                    );
+                }
+            }) else {
+                return;
+            };
+        });
+}
 
-    /// Random erasure recovery across all 7 parity subsets, dense and sparse slots
-    /// in `0..=254`, mixed data+parity erasures, shuffled shard orders, unaligned
-    /// sub-slices, and dirty 0xA5 output buffers.
-    #[test]
-    fn all_subsets_recovery_matches_isal(
-        n in 1usize..=12,
-        subset_idx in 0usize..ALL_PARITY_SUBSETS.len(),
-        len_idx in 0usize..TEST_LENS.len(),
-        offset_idx in 0usize..UNALIGNED_OFFSETS.len(),
-        sparse in any::<bool>(),
-        erasure_pick in 1usize..=3,
-        seed in any::<u64>(),
-    ) {
-        let len = TEST_LENS[len_idx];
-        let offset = UNALIGNED_OFFSETS[offset_idx];
-        let kinds = ALL_PARITY_SUBSETS[subset_idx];
-        let erasures = erasure_pick.min(kinds.len());
-        let mut rng = StdRng::seed_from_u64(seed);
-        let slots = pick_slots(n, sparse, &mut rng);
-        let data = gen_shards(n, len, rng.random());
+/// Random erasure recovery across all 7 parity subsets, dense and sparse slots
+/// in `0..=254`, mixed data+parity erasures, shuffled shard orders, unaligned
+/// sub-slices, and dirty 0xA5 output buffers.
+#[test]
+fn prop_all_subsets_recovery_matches_isal() {
+    let generator = (
+        (
+            1usize..=12,
+            0usize..ALL_PARITY_SUBSETS.len(),
+            0usize..TEST_LENS.len(),
+            0usize..UNALIGNED_OFFSETS.len(),
+        ),
+        (
+            bolero::produce::<bool>(),
+            1usize..=3,
+            bolero::produce::<u64>(),
+        ),
+    );
+    bolero::check!(name = "prop_all_subsets_recovery_matches_isal")
+        .with_generator(generator)
+        .with_iterations(256)
+        .for_each(
+            |&((n, subset_idx, len_idx, offset_idx), (sparse, erasure_pick, seed))| {
+                let len = TEST_LENS[len_idx];
+                let offset = UNALIGNED_OFFSETS[offset_idx];
+                let kinds = ALL_PARITY_SUBSETS[subset_idx];
+                let erasures = erasure_pick.min(kinds.len());
+                let mut rng = StdRng::seed_from_u64(seed);
+                let slots = pick_slots(n, sparse, &mut rng);
+                let data = gen_shards(n, len, rng.random());
 
-        let Some(()) = with_oracle(|oracle| {
-            let data_refs: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
-            let isal_par = oracle.encode(&slots, kinds, len, &data_refs);
+                let Some(()) = with_oracle(|oracle| {
+                    let data_refs: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
+                    let isal_par = oracle.encode(&slots, kinds, len, &data_refs);
 
-            let mut all_ids: Vec<ShardId> = slots
-                .iter()
-                .map(|&s| ShardId::Data(s))
-                .chain(kinds.iter().map(|&k| ShardId::Parity(k)))
-                .collect();
-            all_ids.shuffle(&mut rng);
-            let missing_ids: Vec<ShardId> = all_ids[..erasures].to_vec();
-            let present_ids: Vec<ShardId> = all_ids[erasures..].to_vec();
+                    let mut all_ids: Vec<ShardId> = slots
+                        .iter()
+                        .map(|&s| ShardId::Data(s))
+                        .chain(kinds.iter().map(|&k| ShardId::Parity(k)))
+                        .collect();
+                    all_ids.shuffle(&mut rng);
+                    let missing_ids: Vec<ShardId> = all_ids[..erasures].to_vec();
+                    let present_ids: Vec<ShardId> = all_ids[erasures..].to_vec();
 
-            let present_raw: Vec<Vec<u8>> = present_ids
-                .iter()
-                .map(|&id| full_shard_data(id, &slots, &data, kinds, &isal_par))
-                .collect();
-            let present_backed = pad_with_offset(&present_raw, offset);
-            let present: Vec<Shard<'_>> = present_ids
-                .iter()
-                .zip(present_backed.iter())
-                .map(|(&id, backed)| Shard {
-                    id,
-                    bytes: &backed[offset..offset + len],
-                })
-                .collect();
+                    let present_raw: Vec<Vec<u8>> = present_ids
+                        .iter()
+                        .map(|&id| full_shard_data(id, &slots, &data, kinds, &isal_par))
+                        .collect();
+                    let present_backed = pad_with_offset(&present_raw, offset);
+                    let present: Vec<Shard<'_>> = present_ids
+                        .iter()
+                        .zip(present_backed.iter())
+                        .map(|(&id, backed)| Shard {
+                            id,
+                            bytes: &backed[offset..offset + len],
+                        })
+                        .collect();
 
-            let isal_rec = oracle.reconstruct(&slots, kinds, len, &present, &missing_ids);
+                    let isal_rec = oracle.reconstruct(&slots, kinds, len, &present, &missing_ids);
 
-            let mut out_backed: Vec<Vec<u8>> =
-                (0..missing_ids.len()).map(|_| dirty_buf(len, offset)).collect();
-            let mut missing_out: Vec<ShardMut<'_>> = missing_ids
-                .iter()
-                .zip(out_backed.iter_mut())
-                .map(|(&id, backed)| ShardMut {
-                    id,
-                    bytes: &mut backed[offset..offset + len],
-                })
-                .collect();
+                    let mut out_backed: Vec<Vec<u8>> = (0..missing_ids.len())
+                        .map(|_| dirty_buf(len, offset))
+                        .collect();
+                    let mut missing_out: Vec<ShardMut<'_>> = missing_ids
+                        .iter()
+                        .zip(out_backed.iter_mut())
+                        .map(|(&id, backed)| ShardMut {
+                            id,
+                            bytes: &mut backed[offset..offset + len],
+                        })
+                        .collect();
 
-            let mut code = ParityCode::with_slots(&slots, kinds).unwrap();
-            code.reconstruct(&present, &mut missing_out).unwrap();
+                    let mut code = ParityCode::with_slots(&slots, kinds).unwrap();
+                    code.reconstruct(&present, &mut missing_out).unwrap();
 
-            for (i, &id) in missing_ids.iter().enumerate() {
-                let expected = full_shard_data(id, &slots, &data, kinds, &isal_par);
-                assert_eq!(&out_backed[i][offset..offset + len], expected.as_slice());
-                assert_eq!(&out_backed[i][offset..offset + len], isal_rec[i].as_slice());
-            }
-        }) else {
-            return Ok(());
-        };
-    }
+                    for (i, &id) in missing_ids.iter().enumerate() {
+                        let expected = full_shard_data(id, &slots, &data, kinds, &isal_par);
+                        assert_eq!(&out_backed[i][offset..offset + len], expected.as_slice());
+                        assert_eq!(&out_backed[i][offset..offset + len], isal_rec[i].as_slice());
+                    }
+                }) else {
+                    return;
+                };
+            },
+        );
+}
 
-    /// Multi-step `apply_delta` updates verified bit-exact against full ISA-L re-encode.
-    #[test]
-    fn apply_delta_matches_isal_encode(
-        n in 1usize..=12,
-        subset_idx in 0usize..ALL_PARITY_SUBSETS.len(),
-        len_idx in 0usize..TEST_LENS.len(),
-        offset_idx in 0usize..UNALIGNED_OFFSETS.len(),
-        steps in 1usize..=6,
-        sparse in any::<bool>(),
-        seed in any::<u64>(),
-    ) {
-        let len = TEST_LENS[len_idx];
-        let offset = UNALIGNED_OFFSETS[offset_idx];
-        let kinds = ALL_PARITY_SUBSETS[subset_idx];
-        let mut rng = StdRng::seed_from_u64(seed);
-        let slots = pick_slots(n, sparse, &mut rng);
-        let mut data = gen_shards(n, len, rng.random());
+/// Multi-step `apply_delta` updates verified bit-exact against full ISA-L re-encode.
+#[test]
+fn prop_apply_delta_matches_isal_encode() {
+    let generator = (
+        (
+            1usize..=12,
+            0usize..ALL_PARITY_SUBSETS.len(),
+            0usize..TEST_LENS.len(),
+            0usize..UNALIGNED_OFFSETS.len(),
+        ),
+        (
+            1usize..=6,
+            bolero::produce::<bool>(),
+            bolero::produce::<u64>(),
+        ),
+    );
+    bolero::check!(name = "prop_apply_delta_matches_isal_encode")
+        .with_generator(generator)
+        .with_iterations(256)
+        .for_each(
+            |&((n, subset_idx, len_idx, offset_idx), (steps, sparse, seed))| {
+                let len = TEST_LENS[len_idx];
+                let offset = UNALIGNED_OFFSETS[offset_idx];
+                let kinds = ALL_PARITY_SUBSETS[subset_idx];
+                let mut rng = StdRng::seed_from_u64(seed);
+                let slots = pick_slots(n, sparse, &mut rng);
+                let mut data = gen_shards(n, len, rng.random());
 
-        let Some(()) = with_oracle(|oracle| {
-            let code = ParityCode::with_slots(&slots, kinds).unwrap();
+                let Some(()) = with_oracle(|oracle| {
+                    let code = ParityCode::with_slots(&slots, kinds).unwrap();
 
-            let init_refs: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
-            let init_par = oracle.encode(&slots, kinds, len, &init_refs);
-            let mut par_backed = pad_with_offset(&init_par, offset);
+                    let init_refs: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
+                    let init_par = oracle.encode(&slots, kinds, len, &init_refs);
+                    let mut par_backed = pad_with_offset(&init_par, offset);
 
-            for _ in 0..steps {
+                    for _ in 0..steps {
+                        let idx = rng.random_range(0..n);
+                        let mut new_shard = vec![0u8; len];
+                        rng.fill_bytes(&mut new_shard);
+
+                        let mut delta_backed = vec![0x3Cu8; offset + len + 1];
+                        for i in 0..len {
+                            delta_backed[offset + i] = data[idx][i] ^ new_shard[i];
+                        }
+                        let delta_slice = &delta_backed[offset..offset + len];
+
+                        for (pi, &kind) in kinds.iter().enumerate() {
+                            code.apply_delta(
+                                slots[idx],
+                                kind,
+                                delta_slice,
+                                &mut par_backed[pi][offset..offset + len],
+                            )
+                            .unwrap();
+                        }
+
+                        data[idx] = new_shard;
+                        let refs: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
+                        let isal_par = oracle.encode(&slots, kinds, len, &refs);
+                        for (pi, expected) in isal_par.iter().enumerate() {
+                            assert_eq!(&par_backed[pi][offset..offset + len], expected.as_slice());
+                        }
+                    }
+                }) else {
+                    return;
+                };
+            },
+        );
+}
+
+/// `encode_delta` verified bit-exact against upstream ISA-L single-shard
+/// `encode` across all 7 parity subsets, dense/sparse slots, unaligned
+/// sub-slices, permuted parity output order, and dirty `0xA5` output buffers.
+#[test]
+fn prop_encode_delta_matches_isal() {
+    let generator = (
+        (
+            1usize..=12,
+            0usize..ALL_PARITY_SUBSETS.len(),
+            0usize..TEST_LENS.len(),
+        ),
+        (
+            0usize..UNALIGNED_OFFSETS.len(),
+            bolero::produce::<bool>(),
+            bolero::produce::<u64>(),
+        ),
+    );
+    bolero::check!(name = "prop_encode_delta_matches_isal")
+        .with_generator(generator)
+        .with_iterations(256)
+        .for_each(|&((n, subset_idx, len_idx), (offset_idx, sparse, seed))| {
+            let len = TEST_LENS[len_idx];
+            let offset = UNALIGNED_OFFSETS[offset_idx];
+            let kinds = ALL_PARITY_SUBSETS[subset_idx];
+            let mut rng = StdRng::seed_from_u64(seed);
+            let slots = pick_slots(n, sparse, &mut rng);
+            let data = gen_shards(n, len, rng.random());
+
+            let Some(()) = with_oracle(|oracle| {
+                let code = ParityCode::with_slots(&slots, kinds).unwrap();
+
                 let idx = rng.random_range(0..n);
                 let mut new_shard = vec![0u8; len];
                 rng.fill_bytes(&mut new_shard);
@@ -910,86 +1009,32 @@ proptest! {
                 }
                 let delta_slice = &delta_backed[offset..offset + len];
 
-                for (pi, &kind) in kinds.iter().enumerate() {
-                    code.apply_delta(
-                        slots[idx],
-                        kind,
-                        delta_slice,
-                        &mut par_backed[pi][offset..offset + len],
-                    )
+                let isal_delta = oracle.encode(&[slots[idx]], kinds, len, &[delta_slice]);
+
+                let mut parity_order: Vec<usize> = (0..kinds.len()).collect();
+                parity_order.shuffle(&mut rng);
+
+                let mut pd_backed: Vec<Vec<u8>> =
+                    (0..kinds.len()).map(|_| dirty_buf(len, offset)).collect();
+                let mut pd_out: Vec<ParityShardMut<'_>> = parity_order
+                    .iter()
+                    .zip(pd_backed.iter_mut())
+                    .map(|(&pi, backed)| {
+                        ParityShardMut::new(kinds[pi], &mut backed[offset..offset + len])
+                    })
+                    .collect();
+
+                code.encode_delta(slots[idx], delta_slice, &mut pd_out)
                     .unwrap();
+
+                for (pos, &pi) in parity_order.iter().enumerate() {
+                    assert_eq!(
+                        &pd_backed[pos][offset..offset + len],
+                        isal_delta[pi].as_slice()
+                    );
                 }
-
-                data[idx] = new_shard;
-                let refs: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
-                let isal_par = oracle.encode(&slots, kinds, len, &refs);
-                for (pi, expected) in isal_par.iter().enumerate() {
-                    assert_eq!(&par_backed[pi][offset..offset + len], expected.as_slice());
-                }
-            }
-        }) else {
-            return Ok(());
-        };
-    }
-
-    /// `encode_delta` verified bit-exact against upstream ISA-L single-shard
-    /// `encode` across all 7 parity subsets, dense/sparse slots, unaligned
-    /// sub-slices, permuted parity output order, and dirty `0xA5` output buffers.
-    #[test]
-    fn encode_delta_matches_isal(
-        n in 1usize..=12,
-        subset_idx in 0usize..ALL_PARITY_SUBSETS.len(),
-        len_idx in 0usize..TEST_LENS.len(),
-        offset_idx in 0usize..UNALIGNED_OFFSETS.len(),
-        sparse in any::<bool>(),
-        seed in any::<u64>(),
-    ) {
-        let len = TEST_LENS[len_idx];
-        let offset = UNALIGNED_OFFSETS[offset_idx];
-        let kinds = ALL_PARITY_SUBSETS[subset_idx];
-        let mut rng = StdRng::seed_from_u64(seed);
-        let slots = pick_slots(n, sparse, &mut rng);
-        let data = gen_shards(n, len, rng.random());
-
-        let Some(()) = with_oracle(|oracle| {
-            let code = ParityCode::with_slots(&slots, kinds).unwrap();
-
-            let idx = rng.random_range(0..n);
-            let mut new_shard = vec![0u8; len];
-            rng.fill_bytes(&mut new_shard);
-
-            let mut delta_backed = vec![0x3Cu8; offset + len + 1];
-            for i in 0..len {
-                delta_backed[offset + i] = data[idx][i] ^ new_shard[i];
-            }
-            let delta_slice = &delta_backed[offset..offset + len];
-
-            let isal_delta = oracle.encode(&[slots[idx]], kinds, len, &[delta_slice]);
-
-            let mut parity_order: Vec<usize> = (0..kinds.len()).collect();
-            parity_order.shuffle(&mut rng);
-
-            let mut pd_backed: Vec<Vec<u8>> =
-                (0..kinds.len()).map(|_| dirty_buf(len, offset)).collect();
-            let mut pd_out: Vec<ParityShardMut<'_>> = parity_order
-                .iter()
-                .zip(pd_backed.iter_mut())
-                .map(|(&pi, backed)| {
-                    ParityShardMut::new(kinds[pi], &mut backed[offset..offset + len])
-                })
-                .collect();
-
-            code.encode_delta(slots[idx], delta_slice, &mut pd_out)
-                .unwrap();
-
-            for (pos, &pi) in parity_order.iter().enumerate() {
-                assert_eq!(
-                    &pd_backed[pos][offset..offset + len],
-                    isal_delta[pi].as_slice()
-                );
-            }
-        }) else {
-            return Ok(());
-        };
-    }
+            }) else {
+                return;
+            };
+        });
 }

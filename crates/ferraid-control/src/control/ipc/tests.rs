@@ -1363,39 +1363,13 @@ mod multiclient_stress {
     const OVERFLOW_EXTRA_EVENTS: usize = 48;
 
     fn stress_seed() -> u64 {
-        std::env::var("FERRAID_TEST_SEED")
-            .ok()
-            .map(|s| {
-                let t = s.trim();
-                let parsed =
-                    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-                        u64::from_str_radix(hex, 16)
-                    } else {
-                        t.parse::<u64>()
-                    };
-                parsed.unwrap_or_else(|e| panic!("invalid FERRAID_TEST_SEED={s:?}: {e}"))
-            })
-            .unwrap_or(DEFAULT_SEED)
+        ferraid_core::test_seed::env_seed("FERRAID_TEST_SEED").unwrap_or(DEFAULT_SEED)
     }
 
     fn derive_rng(master_seed: u64, stream_id: u64) -> ChaCha8Rng {
-        let mut z = master_seed ^ stream_id.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        ChaCha8Rng::seed_from_u64(z ^ (z >> 31))
-    }
-
-    struct SeedReproGuard(u64);
-
-    impl Drop for SeedReproGuard {
-        fn drop(&mut self) {
-            if std::thread::panicking() {
-                eprintln!(
-                    "[ferraid-control::ipc] repro: FERRAID_TEST_SEED={:#x} cargo test -p ferraid-control --lib control::ipc::tests::ipc_concurrent_multiclient_fuzz_stress",
-                    self.0
-                );
-            }
-        }
+        ChaCha8Rng::seed_from_u64(ferraid_core::test_seed::splitmix64(
+            master_seed ^ stream_id.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+        ))
     }
 
     struct InFlightGuard<'a>(&'a AtomicUsize);
@@ -2066,7 +2040,11 @@ mod multiclient_stress {
 
     pub(super) fn run() {
         let seed = stress_seed();
-        let _repro = SeedReproGuard(seed);
+        let _repro = ferraid_core::test_seed::SeedGuard::for_test(
+            seed,
+            "ferraid-control",
+            "--lib control::ipc::tests::sim_ipc_concurrent_multiclient_stress",
+        );
 
         let mut acc_rng = derive_rng(seed, 100);
         verify_capped_line_acc_split_crlf(&mut acc_rng);
@@ -2500,7 +2478,7 @@ mod multiclient_stress {
 }
 
 #[test]
-fn ipc_concurrent_multiclient_fuzz_stress() {
+fn sim_ipc_concurrent_multiclient_stress() {
     multiclient_stress::run();
 }
 

@@ -80,6 +80,9 @@ pub struct StartOptions {
     /// Override wall-clock seconds between persisted rebuild checkpoints
     /// (defaults to [`DEFAULT_REBUILD_CHECKPOINT_INTERVAL_SECS`], 60 s).
     pub rebuild_checkpoint_interval_secs: Option<u64>,
+    /// Test-only deterministic step gate for background rebuilds.
+    #[cfg(test)]
+    pub(crate) test_rebuild_gate: Option<super::jobs::TestRebuildGate>,
 }
 
 impl StartOptions {
@@ -96,6 +99,8 @@ impl StartOptions {
             external_intent_policy: ExternalIntentErrorPolicy::default(),
             rebuild_checkpoint_bytes: None,
             rebuild_checkpoint_interval_secs: None,
+            #[cfg(test)]
+            test_rebuild_gate: None,
         }
     }
 
@@ -1164,6 +1169,8 @@ pub(super) fn assemble_core(
         external_intent_policy: opts.external_intent_policy,
         rebuild_checkpoint_bytes: checkpoint_bytes,
         rebuild_checkpoint_interval: checkpoint_interval,
+        #[cfg(test)]
+        test_rebuild_gate: opts.test_rebuild_gate.clone(),
     };
 
     let info = AssembledInfo {

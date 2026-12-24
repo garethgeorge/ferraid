@@ -2442,7 +2442,7 @@ pub(crate) mod cli_matrix_harness {
     use ferraid_control::control::errors::{ExitClass, classify_error};
     use ferraid_proto::rpc::{ActionPlan, ConflictReason};
 
-    use crate::cli::{Cli, dispatch};
+    use crate::cli::{Cli, dispatch, dispatch_with_poll_interval};
     use crate::output::{
         CliJsonEnvelope, CliJsonErrorEnvelope, CommandOutcome, emit_error, emit_outcome,
     };
@@ -2554,6 +2554,17 @@ pub(crate) mod cli_matrix_harness {
         mode: EmitMode,
         expect: &CellExpect<'_>,
     ) {
+        assert_cli_cell_with_poll_interval(run_dir, host_dir, sub_args, mode, expect, None);
+    }
+
+    pub(crate) fn assert_cli_cell_with_poll_interval(
+        run_dir: &Path,
+        host_dir: &Path,
+        sub_args: &[impl AsRef<str>],
+        mode: EmitMode,
+        expect: &CellExpect<'_>,
+        job_poll_interval: Option<std::time::Duration>,
+    ) {
         let mut argv = vec![
             "ferraid".to_string(),
             "--run-dir".to_string(),
@@ -2571,7 +2582,11 @@ pub(crate) mod cli_matrix_harness {
 
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        let (emitted_code, classified_class) = match dispatch(cli) {
+        let dispatched = match job_poll_interval {
+            Some(iv) => dispatch_with_poll_interval(cli, iv),
+            None => dispatch(cli),
+        };
+        let (emitted_code, classified_class) = match dispatched {
             Ok(outcome) => {
                 assert!(
                     matches!(outcome, CommandOutcome::Completed { .. }),

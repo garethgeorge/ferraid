@@ -7,7 +7,7 @@
 //! reconstructions, and adversarial error paths.
 //!
 //! Designed for BOTH:
-//! - Coverage-guided libFuzzer (`cargo-fuzz` target `fuzz_parity` in `/fuzz/`), and
+//! - Coverage-guided libFuzzer (Bolero target `fuzz_parity` in `crates/ferraid-fuzz`), and
 //! - Host-native deterministic fuzzing via [`fuzz_parity_one`].
 //!
 //! Determinism: `fuzz_parity_one` uses strictly `ChaCha8Rng` via

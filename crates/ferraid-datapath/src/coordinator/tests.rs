@@ -1108,12 +1108,12 @@ fn offline_renames_rejected_online_and_stale_plan_detected() {
 
 #[test]
 fn checkpointed_rebuild_persists_cursor_and_resumes_on_reboot() {
-    let fx = create_gpt_fixture_sized("w2_ckpt", "ckptpool", 64 << 20, 64 << 10);
+    let fx = create_gpt_fixture_sized("w2_ckpt", "ckptpool", 4 << 20, 64 << 10);
     let file_len = fs::metadata(&fx.p0).unwrap().len();
     let rstate_path = rebuild_state_path(&fx.pools_dir, &fx.array_guid.to_hex());
     let mut opts = StartOptions::for_pool("ckptpool");
     opts.host_config_dirs = vec![fx.pools_dir.clone()];
-    opts.rebuild_checkpoint_bytes = Some(1 << 20);
+    opts.rebuild_checkpoint_bytes = Some(256 << 10);
 
     let boot = spawn_with_options(
         vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
@@ -1169,9 +1169,12 @@ fn checkpointed_rebuild_persists_cursor_and_resumes_on_reboot() {
     );
     stop_clean(boot);
 
+    let gate = TestRebuildGate::new_with_steps(1);
+    let mut boot2_opts = opts.clone();
+    boot2_opts.test_rebuild_gate = Some(gate.clone());
     let boot2 = spawn_with_options(
         vec![fx.d0.clone(), fx.d1.clone(), p0_spare.clone()],
-        opts.clone(),
+        boot2_opts,
     )
     .unwrap();
     boot2.waiter.wait().unwrap();
@@ -1183,12 +1186,16 @@ fn checkpointed_rebuild_persists_cursor_and_resumes_on_reboot() {
         .handle
         .replace("parity-0".into(), p0_spare2.clone())
         .unwrap();
+    gate.wait_parked(1);
     // rebuild.state exists immediately once ReplaceJob swaps the spare in.
     assert!(
         read_rebuild_state(&rstate_path).unwrap().is_some(),
         "rebuild.state must exist mid-rebuild"
     );
-    let _ = boot2.handle.job_control(OpKind::Rebuild, JobAction::Pause);
+    boot2
+        .handle
+        .job_control(OpKind::Rebuild, JobAction::Pause)
+        .unwrap();
     stop_unclean(boot2);
 
     // rebuild.state persists across shutdown while rebuild is unfinished.
@@ -1197,6 +1204,10 @@ fn checkpointed_rebuild_persists_cursor_and_resumes_on_reboot() {
         .expect("rebuild.state must remain present when interrupted mid-rebuild");
     assert_eq!(mid_st.member_role, MemberRole::Parity);
     assert!(mid_st.clean_pause);
+    assert!(
+        mid_st.cursor_granule > 0,
+        "expected rebuild to checkpoint non-zero progress before pause"
+    );
 
     let boot3 = spawn_with_options(
         vec![
@@ -1228,12 +1239,14 @@ fn checkpointed_rebuild_persists_cursor_and_resumes_on_reboot() {
 
 #[test]
 fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback() {
-    let fx = create_gpt_fixture_sized("w2_jobctl", "jctlpool", 64 << 20, 64 << 10);
+    let fx = create_gpt_fixture_sized("w2_jobctl", "jctlpool", 4 << 20, 64 << 10);
     let file_len = fs::metadata(&fx.p0).unwrap().len();
     let rstate_path = rebuild_state_path(&fx.pools_dir, &fx.array_guid.to_hex());
+    let gate = TestRebuildGate::new_with_steps(1);
     let mut opts = StartOptions::for_pool("jctlpool");
     opts.host_config_dirs = vec![fx.pools_dir.clone()];
     opts.rebuild_checkpoint_bytes = Some(4096);
+    opts.test_rebuild_gate = Some(gate.clone());
 
     let boot = spawn_with_options(
         vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
@@ -1271,44 +1284,47 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
     boot.handle
         .replace("parity-0".into(), spare.clone())
         .unwrap();
+    gate.wait_parked(1);
 
-    let paused = boot
-        .handle
+    boot.handle
         .job_control_rpc(OpKind::Rebuild, JobAction::Pause)
         .unwrap()
-        .is_ok();
-    if paused {
-        let st_p = boot.handle.status().unwrap();
-        if let Some(op) = st_p.op(OpKind::Rebuild) {
-            assert!(
-                op.paused,
-                "paused job must surface paused=true in OpProgress"
-            );
-        }
-        let _ = boot.handle.job_control(OpKind::Rebuild, JobAction::Resume);
-        let _ = boot.handle.job_control(OpKind::Rebuild, JobAction::Cancel);
-        let rep = wait_rebuild_done(&boot.handle);
-        assert_eq!(
-            rep.terminal,
-            JobTerminalState::Cancelled,
-            "expected cancelled rebuild summary, got {rep:?}"
-        );
-        assert!(!rstate_path.exists(), "Cancel must unlink rebuild.state");
-        assert_eq!(
-            boot.handle.status().unwrap().config_seqno,
-            seq_before_cancel,
-            "Cancel must incur zero config commits"
-        );
-        let p0_st = boot
-            .handle
-            .status()
-            .unwrap()
-            .members
-            .into_iter()
-            .find(|m| m.label() == "parity-0")
-            .unwrap();
-        assert_eq!(p0_st.health, DiskHealth::Failed);
-    }
+        .expect("Pause must succeed while rebuild is parked at test gate");
+    let st_p = boot.handle.status().unwrap();
+    let op = st_p
+        .op(OpKind::Rebuild)
+        .expect("paused rebuild must remain visible in OpProgress");
+    assert!(
+        op.paused,
+        "paused job must surface paused=true in OpProgress"
+    );
+    boot.handle
+        .job_control(OpKind::Rebuild, JobAction::Resume)
+        .unwrap();
+    boot.handle
+        .job_control(OpKind::Rebuild, JobAction::Cancel)
+        .unwrap();
+    let rep = wait_rebuild_done(&boot.handle);
+    assert_eq!(
+        rep.terminal,
+        JobTerminalState::Cancelled,
+        "expected cancelled rebuild summary, got {rep:?}"
+    );
+    assert!(!rstate_path.exists(), "Cancel must unlink rebuild.state");
+    assert_eq!(
+        boot.handle.status().unwrap().config_seqno,
+        seq_before_cancel,
+        "Cancel must incur zero config commits"
+    );
+    let p0_st = boot
+        .handle
+        .status()
+        .unwrap()
+        .members
+        .into_iter()
+        .find(|m| m.label() == "parity-0")
+        .unwrap();
+    assert_eq!(p0_st.health, DiskHealth::Failed);
     stop_clean(boot);
 
     // Part B: deterministic cursor resume AND parity_epoch fencing validation.
@@ -1417,7 +1433,7 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
 
     // Part C: parity_epoch mismatch in rebuild.state must fence to RestartFromZero
     // and overwrite poisoned granules below cursor_granule!
-    let fx_ep = create_gpt_fixture_sized("w2_jobctl_ep", "eppool", 20 << 20, 64 << 10);
+    let fx_ep = create_gpt_fixture_sized("w2_jobctl_ep", "eppool", 4 << 20, 64 << 10);
     let mut ep_opts = StartOptions::for_pool("eppool");
     ep_opts.host_config_dirs = vec![fx_ep.pools_dir.clone()];
     let boot_ep = spawn_with_options(
@@ -2025,13 +2041,16 @@ fn reattach_healthy_disk_fails_fast_with_not_failed() {
 
 #[test]
 fn cancel_rebuild_then_immediate_reattach_holds_flock_from_open() {
-    let fx = create_gpt_fixture_sized("w36_cancel_reattach", "cancelpool", 128 << 20, 1 << 20);
+    let fx = create_gpt_fixture_sized("w36_cancel_reattach", "cancelpool", 4 << 20, 64 << 10);
+    let gate = TestRebuildGate::new_held();
     let mut opts = StartOptions::for_pool("cancelpool");
     opts.host_config_dirs = vec![fx.pools_dir.clone()];
+    opts.test_rebuild_gate = Some(gate.clone());
     let boot = spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], opts).unwrap();
     boot.waiter.wait().unwrap();
 
     for (name, path) in [("data-0", &fx.d0), ("parity-0", &fx.p0)] {
+        gate.hold();
         boot.handle.fail(name.into()).unwrap();
         assert_flock_released(path, &format!("failed {name}"));
 
@@ -2059,6 +2078,7 @@ fn cancel_rebuild_then_immediate_reattach_holds_flock_from_open() {
         );
         drop(ext_lock);
 
+        gate.release();
         boot.handle.reattach(name.into()).unwrap();
         assert_flock_held(path, &format!("reattached {name} after cancel"));
         let done = wait_rebuild_done(&boot.handle);
@@ -2075,7 +2095,7 @@ fn cancel_rebuild_then_immediate_reattach_holds_flock_from_open() {
 }
 
 #[test]
-fn p1_3_online_disk_replace_force_overwrites_foreign_xfs_and_gpt_while_unforced_fails() {
+fn online_disk_replace_force_overwrites_foreign_xfs_and_gpt_while_unforced_fails() {
     let fx = create_gpt_fixture("p1_3_force", "forcepool");
     let file_len = fs::metadata(&fx.d0).unwrap().len();
     let mut opts = StartOptions::for_pool("forcepool");
@@ -2303,7 +2323,7 @@ pub(super) fn build_inprocess_coord_state(
 }
 
 #[test]
-fn p1_4_on_replace_preflight_failure_preserves_old_replica_in_config_manager() {
+fn on_replace_preflight_failure_preserves_old_replica_in_config_manager() {
     let fx = create_gpt_fixture("p1_4_preflight", "prefpool");
     let file_len = fs::metadata(&fx.d0).unwrap().len();
     let mut opts = StartOptions::for_pool("prefpool");

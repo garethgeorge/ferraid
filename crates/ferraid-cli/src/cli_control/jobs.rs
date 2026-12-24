@@ -1,5 +1,6 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 use ferraid_control::control::errors::ExitClass;
@@ -60,6 +61,29 @@ pub fn cmd_scrub(
     run_dir: Option<&Path>,
     host_config_dirs: &[PathBuf],
 ) -> Result<CommandOutcome> {
+    cmd_scrub_with_interval(
+        pool,
+        verify_only,
+        no_wait,
+        json,
+        style,
+        run_dir,
+        host_config_dirs,
+        poll_interval(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cmd_scrub_with_interval(
+    pool: Option<&str>,
+    verify_only: bool,
+    no_wait: bool,
+    json: bool,
+    style: RenderStyle,
+    run_dir: Option<&Path>,
+    host_config_dirs: &[PathBuf],
+    interval: Duration,
+) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
     let target = resolve_live_pool(pool, true, &run_dir, host_config_dirs)?;
 
@@ -96,8 +120,14 @@ pub fn cmd_scrub(
     } else {
         OpKind::Scrub
     };
-    let (completed, _granule_size) =
-        poll_socket_job(&target.admin_sock, &target.mon_sock, op_kind, style, !json)?;
+    let (completed, _granule_size) = poll_socket_job_with_interval(
+        &target.admin_sock,
+        &target.mon_sock,
+        op_kind,
+        style,
+        !json,
+        interval,
+    )?;
     if let JobTerminalState::Failed { ref message } = completed.terminal {
         return Err(CliExitError::error(format!("{op_word} failed: {message}")).into());
     }
@@ -210,21 +240,23 @@ pub fn cmd_job_control(
 
 // ---- Shared socket job polling & online mutations --------------------------
 
-fn poll_socket_job(
+fn poll_socket_job_with_interval(
     admin_sock: &Path,
     mon_sock: &Path,
     op_kind: OpKind,
     style: RenderStyle,
     emit_progress: bool,
+    interval: Duration,
 ) -> Result<(CompletedJob, u64)> {
     let granule_size = fetch_status_watch(admin_sock, mon_sock)?
         .status
         .granule_size;
-    let interval = poll_interval();
     let mut reporter =
         emit_progress.then(|| ProgressReporter::with_style(op_kind.name(), granule_size, style));
     let completed = loop {
-        std::thread::sleep(interval);
+        if !interval.is_zero() {
+            std::thread::sleep(interval);
+        }
         let info = match fetch_status_watch(admin_sock, mon_sock) {
             Ok(i) => i,
             Err(e) => {
@@ -273,24 +305,34 @@ fn rebuild_summary_json(completed: &CompletedJob, granule_size: u64) -> serde_js
     })
 }
 
-pub(super) fn finish_online_rebuild(
+pub(super) fn finish_online_rebuild_with_interval(
     target: &KnownPool,
     disk: &str,
     new_dev: Option<&Path>,
     no_wait: bool,
     plan_args: PlanConfirmArgs,
+    interval: Duration,
 ) -> Result<CommandOutcome> {
     let mut stdout = std::io::stdout();
-    finish_online_rebuild_with_io(target, disk, new_dev, no_wait, plan_args, &mut stdout)
+    finish_online_rebuild_with_io_and_interval(
+        target,
+        disk,
+        new_dev,
+        no_wait,
+        plan_args,
+        &mut stdout,
+        interval,
+    )
 }
 
-pub(super) fn finish_online_rebuild_with_io<W: std::io::Write>(
+pub(super) fn finish_online_rebuild_with_io_and_interval<W: std::io::Write>(
     target: &KnownPool,
     disk: &str,
     new_dev: Option<&Path>,
     no_wait: bool,
     plan_args: PlanConfirmArgs,
     pre_out: &mut W,
+    interval: Duration,
 ) -> Result<CommandOutcome> {
     let mut payload = serde_json::json!({
         "pool": target.pool_name,
@@ -331,12 +373,13 @@ pub(super) fn finish_online_rebuild_with_io<W: std::io::Write>(
         );
         let _ = pre_out.flush();
     }
-    let (completed, granule_size) = poll_socket_job(
+    let (completed, granule_size) = poll_socket_job_with_interval(
         &target.admin_sock,
         &target.mon_sock,
         OpKind::Rebuild,
         plan_args.style,
         !plan_args.json,
+        interval,
     )?;
     let JobOutcome::Rebuild {
         disk: rebuilt_disk,

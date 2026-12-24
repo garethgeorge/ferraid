@@ -1795,19 +1795,7 @@ mod tests {
     }
 
     fn sweep_seed() -> u64 {
-        std::env::var("FERRAID_TEST_SEED")
-            .ok()
-            .map(|s| {
-                let t = s.trim();
-                let parsed =
-                    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-                        u64::from_str_radix(hex, 16)
-                    } else {
-                        t.parse::<u64>()
-                    };
-                parsed.unwrap_or_else(|e| panic!("invalid FERRAID_TEST_SEED={s:?}: {e}"))
-            })
-            .unwrap_or(0x50F1_CA7E_2026_0003)
+        ferraid_core::test_seed::env_seed("FERRAID_TEST_SEED").unwrap_or(0x50F1_CA7E_2026_0003)
     }
 
     struct SweepTemplates {

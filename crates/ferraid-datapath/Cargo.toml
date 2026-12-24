@@ -23,6 +23,7 @@ smol = { workspace = true }
 event-listener = { workspace = true }
 
 [dev-dependencies]
+bolero = { workspace = true }
 ferraid-core = { workspace = true, features = ["test-utils"] }
 ferraid-proto = { workspace = true, features = ["test-utils"] }
 rand = { workspace = true }

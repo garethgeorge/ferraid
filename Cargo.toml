@@ -8,11 +8,8 @@ members = [
     "crates/ferraid-cli",
     "crates/ferraid-sim",
     "crates/ferraid-test",
+    "crates/ferraid-fuzz",
 ]
-exclude = ["fuzz"]
-# Host-buildable crates: bare `cargo build/test` on macOS covers these;
-# VM recipes use --workspace for the Linux-only crates.
-default-members = ["crates/ferraid-parity", "crates/ferraid-core", "crates/ferraid-proto", "crates/ferraid-sim"]
 resolver = "3"
 
 [workspace.package]
@@ -37,7 +34,7 @@ libc = "0.2"
 log = "0.4"
 env_logger = "0.11"
 io-uring = "0.7"
-proptest = "1"
+bolero = "0.13"
 rand = "0.9"
 rand_chacha = "0.9"
 fearless_simd = "1.3"
@@ -50,3 +47,18 @@ event-listener = "5"
 ratatui = "0.29"
 crossterm = "0.28"
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+
+[profile.fuzz]
+inherits = "dev"
+opt-level = 3
+incremental = false
+codegen-units = 1
+
+[profile.test-opt]
+inherits = "dev"
+opt-level = 2
+debug = "line-tables-only"
+
+[profile.fuzz-cov]
+inherits = "dev"
+codegen-units = 1

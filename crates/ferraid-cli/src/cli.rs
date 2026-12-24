@@ -665,6 +665,21 @@ fn dispatch_job_control(
 /// [`CommandOutcome`] for central rendering and exit-code reporting in
 /// `main.rs` (`P1-15`).
 pub fn dispatch(cli: Cli) -> Result<CommandOutcome> {
+    dispatch_inner(cli, None)
+}
+
+#[cfg(test)]
+pub(crate) fn dispatch_with_poll_interval(
+    cli: Cli,
+    job_poll_interval: std::time::Duration,
+) -> Result<CommandOutcome> {
+    dispatch_inner(cli, Some(job_poll_interval))
+}
+
+fn dispatch_inner(
+    cli: Cli,
+    job_poll_interval: Option<std::time::Duration>,
+) -> Result<CommandOutcome> {
     let run_dir = cli.run_dir;
     let host_config_dirs = cli.host_config_dirs;
     let output = cli.output;
@@ -740,15 +755,27 @@ pub fn dispatch(cli: Cli) -> Result<CommandOutcome> {
             pool,
             verify_only,
             no_wait,
-        } => crate::cli_control::cmd_scrub(
-            pool.as_deref(),
-            verify_only,
-            no_wait,
-            output.json,
-            output.style(),
-            run_dir.as_deref(),
-            &host_config_dirs,
-        ),
+        } => match job_poll_interval {
+            Some(iv) => crate::cli_control::cmd_scrub_with_interval(
+                pool.as_deref(),
+                verify_only,
+                no_wait,
+                output.json,
+                output.style(),
+                run_dir.as_deref(),
+                &host_config_dirs,
+                iv,
+            ),
+            None => crate::cli_control::cmd_scrub(
+                pool.as_deref(),
+                verify_only,
+                no_wait,
+                output.json,
+                output.style(),
+                run_dir.as_deref(),
+                &host_config_dirs,
+            ),
+        },
         Command::Cancel { pool, job } => dispatch_job_control(
             &pool,
             job,
@@ -886,29 +913,53 @@ pub fn dispatch(cli: Cli) -> Result<CommandOutcome> {
                 no_wait,
                 force,
                 confirm,
-            } => crate::cli_control::cmd_disk_replace(
-                &pool,
-                &old,
-                &new_dev,
-                no_wait,
-                force,
-                confirm.into_confirm(output),
-                run_dir.as_deref(),
-                &host_config_dirs,
-            ),
+            } => match job_poll_interval {
+                Some(iv) => crate::cli_control::cmd_disk_replace_with_interval(
+                    &pool,
+                    &old,
+                    &new_dev,
+                    no_wait,
+                    force,
+                    confirm.into_confirm(output),
+                    run_dir.as_deref(),
+                    &host_config_dirs,
+                    iv,
+                ),
+                None => crate::cli_control::cmd_disk_replace(
+                    &pool,
+                    &old,
+                    &new_dev,
+                    no_wait,
+                    force,
+                    confirm.into_confirm(output),
+                    run_dir.as_deref(),
+                    &host_config_dirs,
+                ),
+            },
             DiskCommand::Reattach {
                 pool,
                 disk,
                 no_wait,
                 confirm,
-            } => crate::cli_control::cmd_disk_reattach(
-                &pool,
-                &disk,
-                no_wait,
-                confirm.into_confirm(output),
-                run_dir.as_deref(),
-                &host_config_dirs,
-            ),
+            } => match job_poll_interval {
+                Some(iv) => crate::cli_control::cmd_disk_reattach_with_interval(
+                    &pool,
+                    &disk,
+                    no_wait,
+                    confirm.into_confirm(output),
+                    run_dir.as_deref(),
+                    &host_config_dirs,
+                    iv,
+                ),
+                None => crate::cli_control::cmd_disk_reattach(
+                    &pool,
+                    &disk,
+                    no_wait,
+                    confirm.into_confirm(output),
+                    run_dir.as_deref(),
+                    &host_config_dirs,
+                ),
+            },
             DiskCommand::Add {
                 pool,
                 data,

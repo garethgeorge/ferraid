@@ -4,7 +4,6 @@ use ferraid_parity::{
     DataShard, DataSlot, MAX_DATA_DISKS, MAX_DATA_SLOT, MAX_PARITY, ParityCode, ParityError,
     ParityKind, ParityShard, ParityShardMut, Shard, ShardId, ShardMut, xor_into,
 };
-use proptest::prelude::*;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::{RngCore, SeedableRng};
@@ -1617,235 +1616,273 @@ fn pick_sparse_slots(
     (dslots, pkinds)
 }
 
-proptest! {
-    /// Full roundtrip with arbitrary sparse slots and 1..=3 parity: encode into
-    /// dirty buffers, erase any <= P subset of shards (mixing data + parity),
-    /// reconstruct into dirty buffers, compare byte-identical.
-    #[test]
-    fn roundtrip(
-        num_data in 1usize..=8,
-        num_parity in 1usize..=3,
-        len_idx in 0usize..LENS.len(),
-        data_seed in any::<u64>(),
-        slot_seed in any::<u64>(),
-        erase_seed in any::<u64>(),
-        erase_req in 0usize..=3,
-        sparse in any::<bool>(),
-    ) {
-        let len = LENS[len_idx];
-        let erase_count = erase_req.min(num_parity);
-        let total = num_data + num_parity;
+/// Full roundtrip with arbitrary sparse slots and 1..=3 parity: encode into
+/// dirty buffers, erase any <= P subset of shards (mixing data + parity),
+/// reconstruct into dirty buffers, compare byte-identical.
+#[test]
+fn prop_roundtrip() {
+    let generator = (
+        (1usize..=8, 1usize..=3, 0usize..LENS.len(), 0usize..=3),
+        (
+            bolero::produce::<u64>(),
+            bolero::produce::<u64>(),
+            bolero::produce::<u64>(),
+            bolero::produce::<bool>(),
+        ),
+    );
+    bolero::check!(name = "prop_roundtrip")
+        .with_generator(generator)
+        .with_iterations(256)
+        .for_each(
+            |&(
+                (num_data, num_parity, len_idx, erase_req),
+                (data_seed, slot_seed, erase_seed, sparse),
+            )| {
+                let len = LENS[len_idx];
+                let erase_count = erase_req.min(num_parity);
+                let total = num_data + num_parity;
 
-        let (dslots, pkinds) = if sparse {
-            pick_sparse_slots(num_data, num_parity, slot_seed)
-        } else {
-            (
-                (0..num_data).map(|i| ds(i as u8)).collect(),
-                ParityKind::ALL[..num_parity].to_vec(),
-            )
-        };
-        let mut pc = if sparse {
-            ParityCode::with_slots(&dslots, &pkinds).unwrap()
-        } else {
-            ParityCode::new(num_data, num_parity).unwrap()
-        };
-        let data = gen_data(num_data, len, data_seed);
-        let parity = encode_all_dirty(&pc, &dslots, &pkinds, &data, len, 0x5A);
+                let (dslots, pkinds) = if sparse {
+                    pick_sparse_slots(num_data, num_parity, slot_seed)
+                } else {
+                    (
+                        (0..num_data).map(|i| ds(i as u8)).collect(),
+                        ParityKind::ALL[..num_parity].to_vec(),
+                    )
+                };
+                let mut pc = if sparse {
+                    ParityCode::with_slots(&dslots, &pkinds).unwrap()
+                } else {
+                    ParityCode::new(num_data, num_parity).unwrap()
+                };
+                let data = gen_data(num_data, len, data_seed);
+                let parity = encode_all_dirty(&pc, &dslots, &pkinds, &data, len, 0x5A);
 
-        let mut shards: Vec<Vec<u8>> = Vec::with_capacity(total);
-        shards.extend(data.iter().cloned());
-        shards.extend(parity.iter().cloned());
+                let mut shards: Vec<Vec<u8>> = Vec::with_capacity(total);
+                shards.extend(data.iter().cloned());
+                shards.extend(parity.iter().cloned());
 
-        let mut positions: Vec<usize> = (0..total).collect();
-        let mut rng = StdRng::seed_from_u64(erase_seed);
-        positions.shuffle(&mut rng);
-        let erased: std::collections::HashSet<usize> =
-            positions.into_iter().take(erase_count).collect();
+                let mut positions: Vec<usize> = (0..total).collect();
+                let mut rng = StdRng::seed_from_u64(erase_seed);
+                positions.shuffle(&mut rng);
+                let erased: std::collections::HashSet<usize> =
+                    positions.into_iter().take(erase_count).collect();
 
-        let mut present: Vec<Shard<'_>> = (0..total)
-            .filter(|k| !erased.contains(k))
-            .map(|k| Shard::new(id_of(k, &dslots, &pkinds), shards[k].as_slice()))
-            .collect();
-        present.shuffle(&mut rng);
+                let mut present: Vec<Shard<'_>> = (0..total)
+                    .filter(|k| !erased.contains(k))
+                    .map(|k| Shard::new(id_of(k, &dslots, &pkinds), shards[k].as_slice()))
+                    .collect();
+                present.shuffle(&mut rng);
 
-        let mut out_bufs: Vec<(usize, ShardId, Vec<u8>)> = erased
-            .iter()
-            .map(|&k| (k, id_of(k, &dslots, &pkinds), vec![0xAAu8; len]))
-            .collect();
-        out_bufs.shuffle(&mut rng);
+                let mut out_bufs: Vec<(usize, ShardId, Vec<u8>)> = erased
+                    .iter()
+                    .map(|&k| (k, id_of(k, &dslots, &pkinds), vec![0xAAu8; len]))
+                    .collect();
+                out_bufs.shuffle(&mut rng);
 
-        {
+                {
+                    let mut missing: Vec<ShardMut<'_>> = out_bufs
+                        .iter_mut()
+                        .map(|(_, id, b)| ShardMut::new(*id, b.as_mut_slice()))
+                        .collect();
+                    pc.reconstruct(&present, &mut missing).unwrap();
+                }
+
+                for (k, _, buf) in &out_bufs {
+                    assert_eq!(buf, &shards[*k]);
+                }
+            },
+        );
+}
+
+/// Encoding is linear over XOR: `E(a) ^ E(b) == E(a ^ b)`.
+#[test]
+fn prop_encode_is_linear() {
+    let generator = (
+        (1usize..=8, 1usize..=3, 0usize..LENS.len()),
+        (
+            bolero::produce::<u64>(),
+            bolero::produce::<u64>(),
+            bolero::produce::<u64>(),
+        ),
+    );
+    bolero::check!(name = "prop_encode_is_linear")
+        .with_generator(generator)
+        .with_iterations(256)
+        .for_each(
+            |&((num_data, num_parity, len_idx), (seed_a, seed_b, slot_seed))| {
+                let len = LENS[len_idx];
+                let (dslots, pkinds) = pick_sparse_slots(num_data, num_parity, slot_seed);
+                let pc = ParityCode::with_slots(&dslots, &pkinds).unwrap();
+                let a = gen_data(num_data, len, seed_a);
+                let b = gen_data(num_data, len, seed_b);
+                let pa = encode_all_dirty(&pc, &dslots, &pkinds, &a, len, 0xAA);
+                let pb = encode_all_dirty(&pc, &dslots, &pkinds, &b, len, 0x5A);
+                let axorb: Vec<Vec<u8>> = a.iter().zip(&b).map(|(x, y)| xor_vec(x, y)).collect();
+                let pab = encode_all_dirty(&pc, &dslots, &pkinds, &axorb, len, 0xCC);
+                for j in 0..num_parity {
+                    assert_eq!(xor_vec(&pa[j], &pb[j]), pab[j].clone());
+                }
+            },
+        );
+}
+
+/// `old_parity ^ encode_delta(delta)` and `apply_delta`
+/// equal a full re-encode of the new data.
+#[test]
+fn prop_delta_equals_reencode() {
+    let generator = (
+        (1usize..=8, 1usize..=3, 0usize..LENS.len()),
+        (
+            bolero::produce::<u64>(),
+            bolero::produce::<u64>(),
+            bolero::produce::<u64>(),
+            bolero::produce::<u64>(),
+        ),
+    );
+    bolero::check!(name = "prop_delta_equals_reencode")
+        .with_generator(generator)
+        .with_iterations(256)
+        .for_each(
+            |&((num_data, num_parity, len_idx), (data_seed, noise_seed, slot_seed, idx_pick))| {
+                let len = LENS[len_idx];
+                let (dslots, pkinds) = pick_sparse_slots(num_data, num_parity, slot_seed);
+                let pc = ParityCode::with_slots(&dslots, &pkinds).unwrap();
+                let data = gen_data(num_data, len, data_seed);
+                let old_parity = encode_all_dirty(&pc, &dslots, &pkinds, &data, len, 0xAA);
+
+                let i = (idx_pick as usize) % num_data;
+                let slot = dslots[i];
+                let noise = gen_data(1, len, noise_seed).remove(0);
+                let new_shard = xor_vec(&data[i], &noise);
+                let delta = xor_vec(&data[i], &new_shard);
+
+                let pdelta = delta_encode_dirty(&pc, &pkinds, slot, &delta, len, 0x5A);
+
+                let mut new_data = data.clone();
+                new_data[i] = new_shard;
+                let full = encode_all_dirty(&pc, &dslots, &pkinds, &new_data, len, 0xCC);
+
+                for (j, &kind) in pkinds.iter().enumerate() {
+                    assert_eq!(xor_vec(&old_parity[j], &pdelta[j]), full[j].clone());
+                    let mut in_place = old_parity[j].clone();
+                    pc.apply_delta(slot, kind, &delta, &mut in_place).unwrap();
+                    assert_eq!(in_place, full[j].clone());
+                }
+            },
+        );
+}
+
+/// Two sequential single-shard updates applied via deltas equal a full
+/// re-encode of the final state.
+#[test]
+fn prop_multi_delta_composition() {
+    let generator = (
+        (2usize..=8, 1usize..=3, 0usize..LENS.len()),
+        (
+            bolero::produce::<u64>(),
+            bolero::produce::<u64>(),
+            bolero::produce::<u64>(),
+            bolero::produce::<u64>(),
+            bolero::produce::<u64>(),
+        ),
+    );
+    bolero::check!(name = "prop_multi_delta_composition")
+        .with_generator(generator)
+        .with_iterations(256)
+        .for_each(
+            |&((num_data, num_parity, len_idx), (data_seed, n1, n2, slot_seed, pick))| {
+                let len = LENS[len_idx];
+                let (dslots, pkinds) = pick_sparse_slots(num_data, num_parity, slot_seed);
+                let pc = ParityCode::with_slots(&dslots, &pkinds).unwrap();
+                let data0 = gen_data(num_data, len, data_seed);
+                let parity0 = encode_all_dirty(&pc, &dslots, &pkinds, &data0, len, 0xAA);
+
+                let a = (pick as usize) % num_data;
+                let b = ((pick >> 8) as usize) % num_data;
+                let slot_a = dslots[a];
+                let slot_b = dslots[b];
+
+                // update a
+                let sa = xor_vec(&data0[a], &gen_data(1, len, n1).remove(0));
+                let da = xor_vec(&data0[a], &sa);
+                let pd_a = delta_encode_dirty(&pc, &pkinds, slot_a, &da, len, 0x5A);
+                let mut data1 = data0.clone();
+                data1[a] = sa;
+                let parity1: Vec<Vec<u8>> = (0..num_parity)
+                    .map(|j| xor_vec(&parity0[j], &pd_a[j]))
+                    .collect();
+
+                // update b
+                let sb = xor_vec(&data1[b], &gen_data(1, len, n2).remove(0));
+                let db = xor_vec(&data1[b], &sb);
+                let pd_b = delta_encode_dirty(&pc, &pkinds, slot_b, &db, len, 0xCC);
+                let mut data2 = data1.clone();
+                data2[b] = sb;
+                let parity2: Vec<Vec<u8>> = (0..num_parity)
+                    .map(|j| xor_vec(&parity1[j], &pd_b[j]))
+                    .collect();
+
+                let full = encode_all_dirty(&pc, &dslots, &pkinds, &data2, len, 0xAA);
+                for j in 0..num_parity {
+                    assert_eq!(parity2[j].clone(), full[j].clone());
+                }
+            },
+        );
+}
+
+/// More than P erasures is refused cleanly; never fabricates data.
+#[test]
+fn prop_beyond_tolerance_is_clean_error() {
+    let generator = (
+        2usize..=8,
+        1usize..=3,
+        0usize..LENS.len(),
+        bolero::produce::<u64>(),
+        bolero::produce::<u64>(),
+    );
+    bolero::check!(name = "prop_beyond_tolerance_is_clean_error")
+        .with_generator(generator)
+        .with_iterations(256)
+        .for_each(|&(num_data, num_parity, len_idx, data_seed, erase_seed)| {
+            let len = LENS[len_idx];
+            let total = num_data + num_parity;
+            let erase_count = num_parity + 1;
+            assert!(erase_count <= total);
+
+            let dslots: Vec<DataSlot> = (0..num_data).map(|i| ds(i as u8)).collect();
+            let pkinds: Vec<ParityKind> = ParityKind::ALL[..num_parity].to_vec();
+            let mut pc = ParityCode::new(num_data, num_parity).unwrap();
+            let data = gen_data(num_data, len, data_seed);
+            let parity = encode_all_dirty(&pc, &dslots, &pkinds, &data, len, 0xAA);
+
+            let mut shards: Vec<Vec<u8>> = Vec::with_capacity(total);
+            shards.extend(data.iter().cloned());
+            shards.extend(parity.iter().cloned());
+
+            let mut positions: Vec<usize> = (0..total).collect();
+            let mut rng = StdRng::seed_from_u64(erase_seed);
+            positions.shuffle(&mut rng);
+            let erased: std::collections::HashSet<usize> =
+                positions.into_iter().take(erase_count).collect();
+
+            let present: Vec<Shard<'_>> = (0..total)
+                .filter(|k| !erased.contains(k))
+                .map(|k| Shard::new(id_of(k, &dslots, &pkinds), shards[k].as_slice()))
+                .collect();
+            let mut out_bufs: Vec<(ShardId, Vec<u8>)> = erased
+                .iter()
+                .map(|&k| (id_of(k, &dslots, &pkinds), vec![0xAAu8; len]))
+                .collect();
+
             let mut missing: Vec<ShardMut<'_>> = out_bufs
                 .iter_mut()
-                .map(|(_, id, b)| ShardMut::new(*id, b.as_mut_slice()))
+                .map(|(id, b)| ShardMut::new(*id, b.as_mut_slice()))
                 .collect();
-            pc.reconstruct(&present, &mut missing).unwrap();
-        }
-
-        for (k, _, buf) in &out_bufs {
-            prop_assert_eq!(buf, &shards[*k]);
-        }
-    }
-
-    /// Encoding is linear over XOR: `E(a) ^ E(b) == E(a ^ b)`.
-    #[test]
-    fn encode_is_linear(
-        num_data in 1usize..=8,
-        num_parity in 1usize..=3,
-        len_idx in 0usize..LENS.len(),
-        seed_a in any::<u64>(),
-        seed_b in any::<u64>(),
-        slot_seed in any::<u64>(),
-    ) {
-        let len = LENS[len_idx];
-        let (dslots, pkinds) = pick_sparse_slots(num_data, num_parity, slot_seed);
-        let pc = ParityCode::with_slots(&dslots, &pkinds).unwrap();
-        let a = gen_data(num_data, len, seed_a);
-        let b = gen_data(num_data, len, seed_b);
-        let pa = encode_all_dirty(&pc, &dslots, &pkinds, &a, len, 0xAA);
-        let pb = encode_all_dirty(&pc, &dslots, &pkinds, &b, len, 0x5A);
-        let axorb: Vec<Vec<u8>> = a.iter().zip(&b).map(|(x, y)| xor_vec(x, y)).collect();
-        let pab = encode_all_dirty(&pc, &dslots, &pkinds, &axorb, len, 0xCC);
-        for j in 0..num_parity {
-            prop_assert_eq!(xor_vec(&pa[j], &pb[j]), pab[j].clone());
-        }
-    }
-
-    /// `old_parity ^ encode_delta(delta)` and `apply_delta`
-    /// equal a full re-encode of the new data.
-    #[test]
-    fn delta_equals_reencode(
-        num_data in 1usize..=8,
-        num_parity in 1usize..=3,
-        len_idx in 0usize..LENS.len(),
-        data_seed in any::<u64>(),
-        noise_seed in any::<u64>(),
-        slot_seed in any::<u64>(),
-        idx_pick in any::<u64>(),
-    ) {
-        let len = LENS[len_idx];
-        let (dslots, pkinds) = pick_sparse_slots(num_data, num_parity, slot_seed);
-        let pc = ParityCode::with_slots(&dslots, &pkinds).unwrap();
-        let data = gen_data(num_data, len, data_seed);
-        let old_parity = encode_all_dirty(&pc, &dslots, &pkinds, &data, len, 0xAA);
-
-        let i = (idx_pick as usize) % num_data;
-        let slot = dslots[i];
-        let noise = gen_data(1, len, noise_seed).remove(0);
-        let new_shard = xor_vec(&data[i], &noise);
-        let delta = xor_vec(&data[i], &new_shard);
-
-        let pdelta = delta_encode_dirty(&pc, &pkinds, slot, &delta, len, 0x5A);
-
-        let mut new_data = data.clone();
-        new_data[i] = new_shard;
-        let full = encode_all_dirty(&pc, &dslots, &pkinds, &new_data, len, 0xCC);
-
-        for (j, &kind) in pkinds.iter().enumerate() {
-            prop_assert_eq!(xor_vec(&old_parity[j], &pdelta[j]), full[j].clone());
-            let mut in_place = old_parity[j].clone();
-            pc.apply_delta(slot, kind, &delta, &mut in_place).unwrap();
-            prop_assert_eq!(in_place, full[j].clone());
-        }
-    }
-
-    /// Two sequential single-shard updates applied via deltas equal a full
-    /// re-encode of the final state.
-    #[test]
-    fn multi_delta_composition(
-        num_data in 2usize..=8,
-        num_parity in 1usize..=3,
-        len_idx in 0usize..LENS.len(),
-        data_seed in any::<u64>(),
-        n1 in any::<u64>(),
-        n2 in any::<u64>(),
-        slot_seed in any::<u64>(),
-        pick in any::<u64>(),
-    ) {
-        let len = LENS[len_idx];
-        let (dslots, pkinds) = pick_sparse_slots(num_data, num_parity, slot_seed);
-        let pc = ParityCode::with_slots(&dslots, &pkinds).unwrap();
-        let data0 = gen_data(num_data, len, data_seed);
-        let parity0 = encode_all_dirty(&pc, &dslots, &pkinds, &data0, len, 0xAA);
-
-        let a = (pick as usize) % num_data;
-        let b = ((pick >> 8) as usize) % num_data;
-        let slot_a = dslots[a];
-        let slot_b = dslots[b];
-
-        // update a
-        let sa = xor_vec(&data0[a], &gen_data(1, len, n1).remove(0));
-        let da = xor_vec(&data0[a], &sa);
-        let pd_a = delta_encode_dirty(&pc, &pkinds, slot_a, &da, len, 0x5A);
-        let mut data1 = data0.clone();
-        data1[a] = sa;
-        let parity1: Vec<Vec<u8>> = (0..num_parity)
-            .map(|j| xor_vec(&parity0[j], &pd_a[j]))
-            .collect();
-
-        // update b
-        let sb = xor_vec(&data1[b], &gen_data(1, len, n2).remove(0));
-        let db = xor_vec(&data1[b], &sb);
-        let pd_b = delta_encode_dirty(&pc, &pkinds, slot_b, &db, len, 0xCC);
-        let mut data2 = data1.clone();
-        data2[b] = sb;
-        let parity2: Vec<Vec<u8>> = (0..num_parity)
-            .map(|j| xor_vec(&parity1[j], &pd_b[j]))
-            .collect();
-
-        let full = encode_all_dirty(&pc, &dslots, &pkinds, &data2, len, 0xAA);
-        for j in 0..num_parity {
-            prop_assert_eq!(parity2[j].clone(), full[j].clone());
-        }
-    }
-
-    /// More than P erasures is refused cleanly; never fabricates data.
-    #[test]
-    fn beyond_tolerance_is_clean_error(
-        num_data in 2usize..=8,
-        num_parity in 1usize..=3,
-        len_idx in 0usize..LENS.len(),
-        data_seed in any::<u64>(),
-        erase_seed in any::<u64>(),
-    ) {
-        let len = LENS[len_idx];
-        let total = num_data + num_parity;
-        let erase_count = num_parity + 1;
-        prop_assume!(erase_count <= total);
-
-        let dslots: Vec<DataSlot> = (0..num_data).map(|i| ds(i as u8)).collect();
-        let pkinds: Vec<ParityKind> = ParityKind::ALL[..num_parity].to_vec();
-        let mut pc = ParityCode::new(num_data, num_parity).unwrap();
-        let data = gen_data(num_data, len, data_seed);
-        let parity = encode_all_dirty(&pc, &dslots, &pkinds, &data, len, 0xAA);
-
-        let mut shards: Vec<Vec<u8>> = Vec::with_capacity(total);
-        shards.extend(data.iter().cloned());
-        shards.extend(parity.iter().cloned());
-
-        let mut positions: Vec<usize> = (0..total).collect();
-        let mut rng = StdRng::seed_from_u64(erase_seed);
-        positions.shuffle(&mut rng);
-        let erased: std::collections::HashSet<usize> =
-            positions.into_iter().take(erase_count).collect();
-
-        let present: Vec<Shard<'_>> = (0..total)
-            .filter(|k| !erased.contains(k))
-            .map(|k| Shard::new(id_of(k, &dslots, &pkinds), shards[k].as_slice()))
-            .collect();
-        let mut out_bufs: Vec<(ShardId, Vec<u8>)> = erased
-            .iter()
-            .map(|&k| (id_of(k, &dslots, &pkinds), vec![0xAAu8; len]))
-            .collect();
-
-        let mut missing: Vec<ShardMut<'_>> = out_bufs
-            .iter_mut()
-            .map(|(id, b)| ShardMut::new(*id, b.as_mut_slice()))
-            .collect();
-        let err = pc.reconstruct(&present, &mut missing).unwrap_err();
-        let too_many = matches!(err, ParityError::TooManyErasures { .. });
-        prop_assert!(too_many, "expected TooManyErasures, got {:?}", err);
-    }
+            let err = pc.reconstruct(&present, &mut missing).unwrap_err();
+            let too_many = matches!(err, ParityError::TooManyErasures { .. });
+            assert!(too_many, "expected TooManyErasures, got {:?}", err);
+        });
 }
 
 // ---- throughput smoke (run with --ignored --nocapture) --------------------

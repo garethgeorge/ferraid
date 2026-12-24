@@ -805,7 +805,7 @@ fn prepare_spare_disk_formats_strictly_through_held_fd_immune_to_path_swap() {
 }
 
 #[test]
-fn f1_wipe_member_slices_locked_isolates_shared_disk_siblings_and_clears_unowned_pool_headers() {
+fn wipe_member_slices_locked_isolates_shared_disk_siblings_and_clears_unowned_pool_headers() {
     use crate::disk::gpt::{GptPartition, gpt_bytes_to_guid};
 
     let dev_len = 16u64 << 20;
@@ -991,7 +991,7 @@ fn f1_wipe_member_slices_locked_isolates_shared_disk_siblings_and_clears_unowned
 }
 
 #[test]
-fn f27_commit_gpt_member_rejects_mismatched_backing_device_key_or_length() {
+fn commit_gpt_member_rejects_mismatched_backing_device_key_or_length() {
     let disk_a = temp_disk(16 << 20);
     let disk_b = temp_disk(16 << 20);
     let lock_a = open_exclusive_backing::<ReadWrite>(disk_a.path()).unwrap();
@@ -1128,17 +1128,7 @@ const MS_BASIC_DATA_TYPE_GUID_BYTES: [u8; 16] = [
 ];
 
 fn member_fuzz_seed() -> u64 {
-    std::env::var("FERRAID_TEST_SEED")
-        .ok()
-        .and_then(|s| {
-            let t = s.trim();
-            if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-                u64::from_str_radix(hex, 16).ok()
-            } else {
-                t.parse::<u64>().ok()
-            }
-        })
-        .unwrap_or(MEMBER_FUZZ_DEFAULT_SEED)
+    ferraid_core::test_seed::env_seed("FERRAID_TEST_SEED").unwrap_or(MEMBER_FUZZ_DEFAULT_SEED)
 }
 
 fn rand_member_gpt_uuid(rng: &mut rand_chacha::ChaCha8Rng) -> [u8; 16] {
@@ -2139,7 +2129,7 @@ fn fuzz_prepare_spare_disk(seed: u64, rng: &mut rand_chacha::ChaCha8Rng) {
 }
 
 #[test]
-fn member_format_adopt_and_prepare_spare_fuzz() {
+fn sim_member_format_adopt_and_prepare_spare() {
     use rand_chacha::ChaCha8Rng;
     use rand_chacha::rand_core::SeedableRng;
 

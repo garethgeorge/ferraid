@@ -11,29 +11,12 @@ use std::hash::{BuildHasher, Hasher};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub use ferraid_core::test_seed::splitmix64;
+use ferraid_core::test_seed::{
+    SeedGuard, derive_stream_seed, env_seed, fnv1a_64, try_parse_seed_str,
+};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
-
-const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV_PRIME: u64 = 0x0000_0100_0000_01B3;
-
-/// FNV-1a 64-bit hash of `bytes` (tiny, dependency-free, deterministic).
-fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut h = FNV_OFFSET;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(FNV_PRIME);
-    }
-    h
-}
-
-/// SplitMix64 finalizer — spreads a 64-bit word into a well-mixed 64-bit word.
-pub fn splitmix64(x: u64) -> u64 {
-    let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
-}
 
 /// Derive an independent RNG stream identified by `label` from `master`.
 ///
@@ -41,7 +24,7 @@ pub fn splitmix64(x: u64) -> u64 {
 /// labels (and distinct masters) yield unrelated streams; introducing a new
 /// label anywhere does not change the stream any existing label produces.
 pub fn substream(master: u64, label: &str) -> ChaCha8Rng {
-    let h = fnv1a(label.as_bytes());
+    let h = fnv1a_64(label.as_bytes());
     let mut seed = [0u8; 32];
     // One SplitMix64 chain fills the 256-bit seed. Each 64-bit lane folds in
     // the master, the label hash and the lane index, so a one-word change in
@@ -55,7 +38,7 @@ pub fn substream(master: u64, label: &str) -> ChaCha8Rng {
 }
 
 /// Draw a fresh non-deterministic 64-bit seed from system time, PID, and hash
-/// randomization state. Used by the `ferraid-fuzz` CLI and [`sim_test_seed`]
+/// randomization state. Used by the `ferraid-sim` CLI and [`sim_test_seed`]
 /// when no explicit seed is pinned.
 pub fn fresh_entropy_seed() -> u64 {
     let nanos = SystemTime::now()
@@ -71,36 +54,19 @@ pub fn fresh_entropy_seed() -> u64 {
 
 /// Parse a `u64` seed from a trimmed `0x`/`0X`-prefixed hex or decimal string.
 pub fn parse_seed_str(s: &str) -> Result<u64, String> {
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        return Err("empty seed string".to_string());
-    }
-    if let Some(hex) = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-    {
-        if hex.is_empty() {
-            return Err("missing hex digits after prefix".to_string());
-        }
-        u64::from_str_radix(hex, 16).map_err(|e| format!("invalid hex seed {trimmed:?}: {e}"))
-    } else {
-        trimmed
-            .parse::<u64>()
-            .map_err(|e| format!("invalid decimal seed {trimmed:?}: {e}"))
-    }
+    try_parse_seed_str(s)
 }
 
 /// Scoped per-test seed derived from a process-wide master seed (pinned via
 /// `FERRAID_TEST_SEED` or drawn once via [`fresh_entropy_seed`]).
 ///
 /// Bind the returned value for the entire test body (e.g.
-/// `let seed = sim_test_seed("my_test");`) so its `Drop` guard prints the
-/// exact reproduction command if the test panics.
+/// `let seed = sim_test_seed("my_test");`) so its inner [`SeedGuard`] prints
+/// the exact reproduction command if the test panics.
 #[derive(Debug)]
 pub struct TestSeed {
-    label: &'static str,
-    master: u64,
     effective: u64,
+    guard: SeedGuard,
 }
 
 impl TestSeed {
@@ -111,27 +77,12 @@ impl TestSeed {
 
     /// Return the process-wide master seed used to derive this test's seed.
     pub const fn master(&self) -> u64 {
-        self.master
+        self.guard.seed()
     }
 
     /// Derive a deterministic sub-seed for loop iteration or sub-case `index`.
     pub fn derived(&self, index: u64) -> u64 {
         splitmix64(self.effective ^ splitmix64(index))
-    }
-}
-
-impl Drop for TestSeed {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            eprintln!(
-                "[ferraid-sim] test '{}' failed (master={:#x}, effective={:#x})",
-                self.label, self.master, self.effective
-            );
-            eprintln!(
-                "[ferraid-sim] repro: FERRAID_TEST_SEED={:#x} cargo test -p ferraid-sim {}",
-                self.master, self.label
-            );
-        }
     }
 }
 
@@ -143,17 +94,12 @@ static MASTER_TEST_SEED: OnceLock<u64> = OnceLock::new();
 /// Set `FERRAID_TEST_SEED` to a `0x`-prefixed hex or decimal `u64` to replay a
 /// run; otherwise a single fresh entropy master seed is drawn per test process.
 pub fn sim_test_seed(label: &'static str) -> TestSeed {
-    let master = *MASTER_TEST_SEED.get_or_init(|| match std::env::var("FERRAID_TEST_SEED") {
-        Ok(v) if !v.trim().is_empty() => {
-            parse_seed_str(&v).unwrap_or_else(|e| panic!("invalid FERRAID_TEST_SEED={v:?}: {e}"))
-        }
-        _ => fresh_entropy_seed(),
-    });
-    let effective = splitmix64(master ^ fnv1a(label.as_bytes()));
+    let master = *MASTER_TEST_SEED
+        .get_or_init(|| env_seed("FERRAID_TEST_SEED").unwrap_or_else(fresh_entropy_seed));
+    let effective = derive_stream_seed(master, label);
     TestSeed {
-        label,
-        master,
         effective,
+        guard: SeedGuard::for_test(master, "ferraid-sim", label),
     }
 }
 

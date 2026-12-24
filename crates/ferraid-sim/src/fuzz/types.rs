@@ -8,10 +8,10 @@
 pub enum FuzzProfile {
     /// Fast smoke profile for host tests and quick local checks.
     Smoke,
-    /// Default thorough profile (`just fuzz-all`, canaries, CI).
+    /// Default thorough profile (`just sim`, canaries, CI).
     #[default]
     Standard,
-    /// Deep soak profile (`just fuzz-deep`).
+    /// Deep soak profile (`just sim-deep`).
     Deep,
 }
 
@@ -125,15 +125,15 @@ impl Failure {
         self
     }
 
-    /// Copy-pasteable `ferraid-fuzz` CLI invocation reproducing this failure.
+    /// Copy-pasteable `ferraid-sim` CLI invocation reproducing this failure.
     pub fn repro_command(&self) -> String {
         match self.profile {
             Some(p) => format!(
-                "ferraid-fuzz --suite {} --profile {} --seed {:#x} --iters 1",
+                "ferraid-sim --suite {} --profile {} --seed {:#x} --iters 1",
                 self.suite, p, self.seed
             ),
             None => format!(
-                "ferraid-fuzz --suite {} --seed {:#x} --iters 1",
+                "ferraid-sim --suite {} --seed {:#x} --iters 1",
                 self.suite, self.seed
             ),
         }

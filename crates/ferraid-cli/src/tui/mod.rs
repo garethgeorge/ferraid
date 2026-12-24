@@ -864,6 +864,7 @@ mod tests {
         state.drill_down_open = true;
         state.modal = Some(ConfirmModal::ScrubOrVerify { verify_only: true });
 
+        // Exhaustively verify pure `centered_clamped_rect` geometry across all 0..=120 × 0..=40.
         for width in 0..=120u16 {
             for height in 0..=40u16 {
                 let area = ratatui::layout::Rect::new(0, 0, width, height);
@@ -871,10 +872,54 @@ mod tests {
                 assert!(clamped.x >= area.x && clamped.y >= area.y);
                 assert!(clamped.right() <= area.right());
                 assert!(clamped.bottom() <= area.bottom());
+            }
+        }
 
+        // Sweep full `render_dashboard` over the 165-cell breakpoint grid covering
+        // MIN_TUI_WIDTH (20), MIN_TUI_HEIGHT (10), and standard terminal sizes,
+        // plus targeted ±1 boundary pairs for confirm-modal wrap/clamp (w=45/46/49),
+        // disk-table inline sparkline overlay (inner.width>=105 -> w=106/107), and
+        // vertical drill-down constraint sum (1+9+4+6+5+5+1=31 -> h=31/32).
+        const WIDTHS: &[u16] = &[0, 1, 2, 19, 20, 21, 30, 40, 50, 59, 60, 79, 80, 100, 120];
+        const HEIGHTS: &[u16] = &[0, 1, 5, 9, 10, 11, 15, 20, 24, 30, 40];
+        const EXTRA_BREAKPOINTS: &[(u16, u16)] = &[
+            (45, 10),
+            (46, 10),
+            (49, 10),
+            (45, 20),
+            (46, 20),
+            (49, 20),
+            (45, 31),
+            (46, 31),
+            (49, 31),
+            (106, 24),
+            (107, 24),
+            (106, 30),
+            (107, 30),
+            (106, 31),
+            (107, 31),
+            (106, 32),
+            (107, 32),
+            (20, 31),
+            (50, 31),
+            (80, 31),
+            (120, 31),
+            (20, 32),
+            (50, 32),
+            (80, 32),
+            (120, 32),
+        ];
+        for &width in WIDTHS {
+            for &height in HEIGHTS {
+                let area = ratatui::layout::Rect::new(0, 0, width, height);
                 let mut buf = ratatui::buffer::Buffer::empty(area);
                 render_dashboard(&state, area, &mut buf);
             }
+        }
+        for &(width, height) in EXTRA_BREAKPOINTS {
+            let area = ratatui::layout::Rect::new(0, 0, width, height);
+            let mut buf = ratatui::buffer::Buffer::empty(area);
+            render_dashboard(&state, area, &mut buf);
         }
     }
 

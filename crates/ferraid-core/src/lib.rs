@@ -14,5 +14,7 @@ pub mod meta;
 pub use ferraid_parity as parity;
 pub mod rebuild_state;
 pub mod sync;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod test_seed;
 #[cfg(test)]
 pub(crate) mod test_support;

@@ -252,23 +252,23 @@ mod tests {
         let with_profile = Failure::array(0x1234, Some(FuzzProfile::Standard), "boom");
         assert_eq!(
             with_profile.repro_command(),
-            "ferraid-fuzz --suite array --profile standard --seed 0x1234 --iters 1"
+            "ferraid-sim --suite array --profile standard --seed 0x1234 --iters 1"
         );
         assert_eq!(
             with_profile.to_string(),
-            "fuzz failure (repro: ferraid-fuzz --suite array --profile standard --seed 0x1234 --iters 1): boom"
+            "fuzz failure (repro: ferraid-sim --suite array --profile standard --seed 0x1234 --iters 1): boom"
         );
 
         let deep = Failure::config_2pc(0xCAFE, Some(FuzzProfile::Deep), "split brain");
         assert_eq!(
             deep.to_string(),
-            "fuzz failure (repro: ferraid-fuzz --suite config-2pc --profile deep --seed 0xcafe --iters 1): split brain"
+            "fuzz failure (repro: ferraid-sim --suite config-2pc --profile deep --seed 0xcafe --iters 1): split brain"
         );
 
         let no_profile = Failure::parsers(0x99, None, "panic");
         assert_eq!(
             no_profile.to_string(),
-            "fuzz failure (repro: ferraid-fuzz --suite parsers --seed 0x99 --iters 1): panic"
+            "fuzz failure (repro: ferraid-sim --suite parsers --seed 0x99 --iters 1): panic"
         );
     }
 }

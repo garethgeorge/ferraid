@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 ferraid-datapath = { workspace = true, features = ["test-utils"] }
 ferraid-control = { workspace = true, features = ["test-utils"] }
-ferraid-core = { workspace = true }
+ferraid-core = { workspace = true, features = ["test-utils"] }
 ferraid-proto = { workspace = true }
 anyhow = { workspace = true }
 log = { workspace = true }
@@ -18,5 +18,5 @@ tempfile = { workspace = true }
 [dev-dependencies]
 env_logger = { workspace = true }
 serde_json = { workspace = true }
-# O_DIRECT open flags for the soak fuzzer's raw vdev IO (dm_soak_conformance).
+# O_DIRECT open flags for the soak fuzzer's raw vdev IO (dm_soak).
 libc = { workspace = true }

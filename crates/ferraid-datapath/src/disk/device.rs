@@ -1193,7 +1193,9 @@ mod tests {
                     continue;
                 }
                 let file_name = path.file_name().and_then(|n| n.to_str());
-                if matches!(file_name, Some("tests.rs" | "test_support.rs")) {
+                if matches!(file_name, Some("tests.rs" | "test_support.rs"))
+                    || file_name.is_some_and(|n| n.ends_with("_tests.rs"))
+                {
                     continue;
                 }
                 let is_device_rs = path.strip_prefix(crates_dir).ok().and_then(Path::to_str)

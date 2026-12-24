@@ -907,7 +907,9 @@ fn prod_starts(e: &anyhow::Error, pat: &str) -> bool {
                     continue;
                 }
                 let file_name = path.file_name().and_then(|n| n.to_str());
-                if matches!(file_name, Some("tests.rs" | "test_support.rs")) {
+                if matches!(file_name, Some("tests.rs" | "test_support.rs"))
+                    || file_name.is_some_and(|n| n.ends_with("_tests.rs"))
+                {
                     continue;
                 }
                 let rel = path
@@ -950,6 +952,258 @@ fn prod_starts(e: &anyhow::Error, pat: &str) -> bool {
             hits.is_empty(),
             "found forbidden error/string `.contains(...)` matching in production code \
              (use typed errors + `downcast_ref` instead):\n{}",
+            hits.join("\n")
+        );
+    }
+
+    fn has_ephemeral_ticket_prefix(name: &str) -> bool {
+        let bytes = name.as_bytes();
+        let consume_digits = |mut i: usize| -> Option<usize> {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            (i > start).then_some(i)
+        };
+
+        if let Some(after) = bytes.strip_prefix(b"doc") {
+            let mut i = 0;
+            let start = i;
+            while i < after.len() && after[i].is_ascii_digit() {
+                i += 1;
+            }
+            return i > start && after.get(i) == Some(&b'_');
+        }
+
+        if bytes.first() == Some(&b'p')
+            && let Some(mut i) = consume_digits(1)
+            && bytes.get(i) == Some(&b'_')
+        {
+            i += 1;
+            if bytes.get(i) == Some(&b'd') {
+                i += 1;
+            }
+            if let Some(after_sub) = consume_digits(i) {
+                return bytes.get(after_sub) == Some(&b'_');
+            }
+        }
+
+        if bytes.first() == Some(&b'f')
+            && let Some(mut i) = consume_digits(1)
+        {
+            if bytes.get(i).is_some_and(u8::is_ascii_lowercase) {
+                i += 1;
+            }
+            return bytes.get(i) == Some(&b'_');
+        }
+
+        false
+    }
+
+    fn is_test_attr_line(trimmed: &str) -> bool {
+        for prefix in ["#[test", "#[tokio::test"] {
+            if let Some(rest) = trimmed.strip_prefix(prefix)
+                && rest
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| matches!(b, b']' | b'(' | b' ' | b'\t'))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn extract_fn_name(trimmed: &str) -> Option<&str> {
+        let mut s = trimmed;
+        if let Some(rest) = s.strip_prefix("pub") {
+            let rest = rest.trim_start();
+            let after_vis = if let Some(inner) = rest.strip_prefix('(') {
+                inner.split_once(')')?.1
+            } else if rest.len() < s.len() - 3 {
+                rest
+            } else {
+                ""
+            };
+            if !after_vis.is_empty() {
+                s = after_vis.trim_start();
+            }
+        }
+        for kw in ["async ", "unsafe ", "const "] {
+            if let Some(rest) = s.strip_prefix(kw) {
+                s = rest.trim_start();
+            }
+        }
+        let rest = s.strip_prefix("fn ")?;
+        let end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        (end > 0).then_some(&rest[..end])
+    }
+
+    fn find_ephemeral_test_names(src: &str) -> Vec<(usize, String)> {
+        let mut hits = Vec::new();
+        let mut saw_test_attr = false;
+        let mut attr_depth: usize = 0;
+
+        for (idx, line) in src.lines().enumerate() {
+            let trimmed = line.trim();
+            if attr_depth > 0 {
+                for b in trimmed.bytes() {
+                    match b {
+                        b'[' => attr_depth += 1,
+                        b']' => attr_depth = attr_depth.saturating_sub(1),
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+            if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("/*") {
+                continue;
+            }
+            if trimmed.starts_with("#[") {
+                if is_test_attr_line(trimmed) {
+                    saw_test_attr = true;
+                }
+                let mut depth = 0usize;
+                for b in trimmed.bytes() {
+                    match b {
+                        b'[' => depth += 1,
+                        b']' => depth = depth.saturating_sub(1),
+                        _ => {}
+                    }
+                }
+                attr_depth = depth;
+                continue;
+            }
+            if saw_test_attr {
+                if let Some(name) = extract_fn_name(trimmed)
+                    && has_ephemeral_ticket_prefix(name)
+                {
+                    hits.push((idx + 1, name.to_string()));
+                }
+                saw_test_attr = false;
+            }
+        }
+
+        hits
+    }
+
+    #[test]
+    fn ephemeral_ticket_prefix_matcher_handles_valid_and_invalid_names() {
+        for bad in [
+            "doc1_gpt_verify",
+            "doc2_socket_auth",
+            "doc12_edge_case",
+            "p0_7_remove_wipe",
+            "p1_3_replace",
+            "p1_4_replica",
+            "p1_10_unwritable",
+            "p2_d9_wipe",
+            "p2_d10_d11_d12_import",
+            "f1_shared_disk",
+            "f2_and_f4_layout",
+            "f8c_post_commit",
+            "f18_overflow",
+            "f27_device_key",
+        ] {
+            assert!(
+                has_ephemeral_ticket_prefix(bad),
+                "expected {bad:?} to be rejected"
+            );
+        }
+        for good in [
+            "phase1_excludes_forked_stale_spare",
+            "phase2_commit_recovers",
+            "p1_parity_recovery",
+            "p2_degraded_write",
+            "p3_data_rebuild",
+            "matrix_row_01_clean_commit",
+            "fuzz_config_page",
+            "prop_roundtrip",
+            "sim_smoke_profile_seeds_pass",
+            "dm_flakey_transient_eio",
+            "doc_comment_parsing",
+            "fast_path_skips_flush",
+        ] {
+            assert!(
+                !has_ephemeral_ticket_prefix(good),
+                "expected {good:?} to be allowed"
+            );
+        }
+
+        let sample = [
+            concat!("#", "[test]"),
+            "fn p0_7_bad_name() {}",
+            concat!("#", "[tokio::test(flavor = \"current_thread\")]"),
+            concat!("#", "[ignore = \"multiline"),
+            "reason\"]",
+            "async fn f8c_also_bad() {}",
+            concat!("#", "[test]"),
+            "fn phase1_ok_name() {}",
+        ]
+        .join("\n");
+        let hits = find_ephemeral_test_names(&sample);
+        assert_eq!(
+            hits,
+            vec![
+                (2, "p0_7_bad_name".to_string()),
+                (6, "f8c_also_bad".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn no_ephemeral_ticket_prefixes_in_test_names() {
+        fn visit(crates_dir: &Path, dir: &Path, hits: &mut Vec<String>) {
+            let Ok(entries) = fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    visit(crates_dir, &path, hits);
+                    continue;
+                }
+                if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                    continue;
+                }
+                let rel = path
+                    .strip_prefix(crates_dir)
+                    .ok()
+                    .and_then(Path::to_str)
+                    .unwrap_or("");
+                let Ok(src) = fs::read_to_string(&path) else {
+                    continue;
+                };
+                for (lineno, name) in find_ephemeral_test_names(&src) {
+                    hits.push(format!("{rel}:{lineno}: {name}"));
+                }
+            }
+        }
+
+        let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut hits = Vec::new();
+        if let Ok(entries) = fs::read_dir(crates_dir) {
+            let mut crate_dirs: Vec<_> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            crate_dirs.sort();
+            for crate_dir in crate_dirs {
+                for sub in ["src", "tests"] {
+                    let dir = crate_dir.join(sub);
+                    if dir.is_dir() {
+                        visit(crates_dir, &dir, &mut hits);
+                    }
+                }
+            }
+        }
+        assert!(
+            hits.is_empty(),
+            "found forbidden ephemeral ticket/doc prefixes in test names \
+             (use behavior-only names instead):\n{}",
             hits.join("\n")
         );
     }

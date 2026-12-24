@@ -12,6 +12,7 @@ mod tests;
 #[cfg(any(feature = "tui", test))]
 pub(crate) use events::EventCursor;
 pub use events::cmd_events;
+pub(crate) use jobs::cmd_scrub_with_interval;
 pub use jobs::{cmd_job_control, cmd_scrub};
 pub use status::{cmd_pool_list, cmd_status, cmd_top};
 
@@ -33,7 +34,7 @@ use crate::cli::{PlanConfirmArgs, PlanConfirmOutcome, confirm_action_plan};
 use crate::output::CommandOutcome;
 use crate::render::{self, RenderStyle, stdout_is_tty};
 
-use self::jobs::finish_online_rebuild;
+use self::jobs::finish_online_rebuild_with_interval;
 
 const VANISH_GRACE: Duration = Duration::from_secs(5);
 
@@ -64,12 +65,16 @@ pub(super) fn fetch_status_watch(admin_sock: &Path, mon_sock: &Path) -> Result<S
     }
 }
 
-pub(super) fn poll_interval() -> Duration {
-    if stdout_is_tty() {
+pub(super) const fn poll_interval_for_tty(is_tty: bool) -> Duration {
+    if is_tty {
         Duration::from_secs(1)
     } else {
         Duration::from_secs(2)
     }
+}
+
+pub(super) fn poll_interval() -> Duration {
+    poll_interval_for_tty(stdout_is_tty())
 }
 
 enum OnlinePlanOutcome {
@@ -193,6 +198,31 @@ pub fn cmd_disk_replace(
     run_dir: Option<&Path>,
     host_config_dirs: &[PathBuf],
 ) -> Result<CommandOutcome> {
+    cmd_disk_replace_with_interval(
+        pool,
+        old,
+        new_dev,
+        no_wait,
+        force,
+        plan_args,
+        run_dir,
+        host_config_dirs,
+        poll_interval(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cmd_disk_replace_with_interval(
+    pool: &str,
+    old: &str,
+    new_dev: &Path,
+    no_wait: bool,
+    force: bool,
+    plan_args: PlanConfirmArgs,
+    run_dir: Option<&Path>,
+    host_config_dirs: &[PathBuf],
+    interval: Duration,
+) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
     let target = resolve_live_pool(Some(pool), false, &run_dir, host_config_dirs)?;
     let confirm = ConfirmFlags {
@@ -210,7 +240,7 @@ pub fn cmd_disk_replace(
     )? {
         return Ok(dry_run);
     }
-    finish_online_rebuild(&target, old, Some(new_dev), no_wait, plan_args)
+    finish_online_rebuild_with_interval(&target, old, Some(new_dev), no_wait, plan_args, interval)
 }
 
 pub fn cmd_disk_reattach(
@@ -220,6 +250,27 @@ pub fn cmd_disk_reattach(
     plan_args: PlanConfirmArgs,
     run_dir: Option<&Path>,
     host_config_dirs: &[PathBuf],
+) -> Result<CommandOutcome> {
+    cmd_disk_reattach_with_interval(
+        pool,
+        disk,
+        no_wait,
+        plan_args,
+        run_dir,
+        host_config_dirs,
+        poll_interval(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cmd_disk_reattach_with_interval(
+    pool: &str,
+    disk: &str,
+    no_wait: bool,
+    plan_args: PlanConfirmArgs,
+    run_dir: Option<&Path>,
+    host_config_dirs: &[PathBuf],
+    interval: Duration,
 ) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
     let target = resolve_live_pool(Some(pool), false, &run_dir, host_config_dirs)?;
@@ -233,7 +284,7 @@ pub fn cmd_disk_reattach(
     )? {
         return Ok(dry_run);
     }
-    finish_online_rebuild(&target, disk, None, no_wait, plan_args)
+    finish_online_rebuild_with_interval(&target, disk, None, no_wait, plan_args, interval)
 }
 
 /// `ferraid down <pool> [--force] [--timeout SECS]`: mount-aware phased stop,

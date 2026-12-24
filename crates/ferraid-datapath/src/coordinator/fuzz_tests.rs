@@ -40,17 +40,7 @@ const REGION_SIZE: u64 = 16 << 10;
 const BLOCK: usize = 4096;
 
 fn base_seed() -> u64 {
-    std::env::var("FERRAID_TEST_SEED")
-        .ok()
-        .and_then(|s| {
-            let t = s.trim();
-            if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-                u64::from_str_radix(hex, 16).ok()
-            } else {
-                t.parse::<u64>().ok()
-            }
-        })
-        .unwrap_or(0xC00D_F022_2026)
+    ferraid_core::test_seed::env_seed("FERRAID_TEST_SEED").unwrap_or(0xC00D_F022_2026)
 }
 
 fn wait_job_done(handle: &CoordHandle, op: OpKind) -> Option<CompletedJob> {
@@ -363,7 +353,7 @@ fn run_one_seed(seed: u64, ops: usize) {
 }
 
 #[test]
-fn coordinator_state_machine_fuzz() {
+fn sim_coordinator_state_machine() {
     let master = base_seed();
     for i in 0..6u64 {
         run_one_seed(

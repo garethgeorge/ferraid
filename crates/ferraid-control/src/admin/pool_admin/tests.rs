@@ -938,7 +938,7 @@ fn allocate_data_slots_picks_lowest_unused_in_range() {
 }
 
 #[test]
-fn p0_7_remove_wipe_handles_absent_precommit_and_non_config_stale_header() {
+fn remove_wipe_handles_absent_precommit_and_non_config_stale_header() {
     let dir = tempdir();
     let pools_dir = dir.path().join("pools");
     let run_dir = dir.path().join("run");
@@ -1065,7 +1065,7 @@ fn p0_7_remove_wipe_handles_absent_precommit_and_non_config_stale_header() {
 }
 
 #[test]
-fn f1_remove_wipe_isolates_shared_disk_sibling_intent_and_p2() {
+fn remove_wipe_isolates_shared_disk_sibling_intent_and_p2() {
     let dir = tempdir();
     let pools_dir = dir.path().join("pools");
     let run_dir = dir.path().join("run");
@@ -1382,7 +1382,7 @@ fn f1_remove_wipe_isolates_shared_disk_sibling_intent_and_p2() {
 }
 
 #[test]
-fn p2_d10_d11_d12_import_local_stale_intent_rename_collision_and_rebind_dup_uuid() {
+fn import_local_stale_intent_rename_collision_and_rebind_dup_uuid() {
     let dir = tempdir();
     let pools_a = dir.path().join("pools_a");
     let pools_b = dir.path().join("pools_b");
@@ -1518,7 +1518,7 @@ fn p2_d10_d11_d12_import_local_stale_intent_rename_collision_and_rebind_dup_uuid
 }
 
 #[test]
-fn f18_rebind_parity_role_and_import_epoch_overflow_propagate() {
+fn rebind_parity_role_and_import_epoch_overflow_propagate() {
     let dir = tempdir();
     let pools_a = dir.path().join("pools_a");
     let pools_b = dir.path().join("pools_b");
@@ -1635,7 +1635,7 @@ fn f18_rebind_parity_role_and_import_epoch_overflow_propagate() {
 }
 
 #[test]
-fn f8c_remove_post_commit_wipe_error_preserves_report_and_runs_cleanup() {
+fn remove_post_commit_wipe_error_preserves_report_and_runs_cleanup() {
     let dir = tempdir();
     let pools_dir = dir.path().join("pools");
     let intent_dir = dir.path().join("intent");
@@ -1737,7 +1737,7 @@ fn f8c_remove_post_commit_wipe_error_preserves_report_and_runs_cleanup() {
 }
 
 #[test]
-fn f9_wipe_devices_for_pool_rejects_unowned_or_mixed_and_wipes_intent_only() {
+fn wipe_devices_for_pool_rejects_unowned_or_mixed_and_wipes_intent_only() {
     let dir = tempdir();
     let pools_a = dir.path().join("pools_a");
     let pools_b = dir.path().join("pools_b");
@@ -1859,7 +1859,7 @@ fn f9_wipe_devices_for_pool_rejects_unowned_or_mixed_and_wipes_intent_only() {
 }
 
 #[test]
-fn p1_10_add_with_unwritable_intent_dir_leaves_new_disk_untouched() {
+fn add_with_unwritable_intent_dir_leaves_new_disk_untouched() {
     let dir = tempdir();
     let pools_dir = dir.path().join("pools");
     let run_dir = dir.path().join("run");
@@ -1903,7 +1903,7 @@ fn p1_10_add_with_unwritable_intent_dir_leaves_new_disk_untouched() {
 }
 
 #[test]
-fn p2_d9_wipe_verifies_confirm_before_locking_and_p2_d10_import_rolls_back_on_error() {
+fn wipe_verifies_confirm_before_locking_and_import_rolls_back_on_error() {
     let dir = tempdir();
     let pools_src = dir.path().join("pools_src");
     let pools_ok = dir.path().join("pools_ok");
@@ -2342,7 +2342,7 @@ fn offline_mutations_refuse_orphaned_ublk_json_with_conflict() {
 
     // Once `ublk.json` is removed, offline mutations on both pools unblock cleanly
     // (full post-removal happy paths for all 7 verbs are covered by their dedicated
-    // unit tests and `pool_lifecycle_fuzz`).
+    // unit tests and `sim_pool_lifecycle`).
     std::fs::remove_file(&a_ublk).unwrap();
     std::fs::remove_file(&b_ublk).unwrap();
 

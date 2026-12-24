@@ -787,7 +787,7 @@ fn collect_resume_candidates_emits_slot2_payload_and_skips_esp() {
 }
 
 #[test]
-fn f3_phase1_excludes_forked_stale_spare_and_preserves_torn_tentative_discard() {
+fn phase1_excludes_forked_stale_spare_and_preserves_torn_tentative_discard() {
     use crate::disk::gpt::DEFAULT_META_PARTITION_BYTES;
     use crate::disk::member_format::{
         commit_gpt_member, find_member_gpt_layout, placement_tail_policy, plan_gpt_member,
@@ -956,7 +956,7 @@ fn f3_phase1_excludes_forked_stale_spare_and_preserves_torn_tentative_discard() 
 }
 
 #[test]
-fn f2_and_f4_backing_store_catches_device_key_mismatch_and_gpt_layout_shift() {
+fn backing_store_catches_device_key_mismatch_and_gpt_layout_shift() {
     use crate::disk::gpt::DEFAULT_META_PARTITION_BYTES;
     use crate::disk::member_format::{commit_gpt_member, placement_tail_policy, plan_gpt_member};
 
@@ -1300,17 +1300,7 @@ fn phase1_backing_store_and_resolve_edge_branches() {
 // ---- Live daemon assembly & resume-candidate two-phase property fuzzer ------
 
 fn assemble_fuzz_seed() -> u64 {
-    std::env::var("FERRAID_TEST_SEED")
-        .ok()
-        .and_then(|s| {
-            let t = s.trim();
-            if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-                u64::from_str_radix(hex, 16).ok()
-            } else {
-                t.parse::<u64>().ok()
-            }
-        })
-        .unwrap_or(0xA55E_F022_2026)
+    ferraid_core::test_seed::env_seed("FERRAID_TEST_SEED").unwrap_or(0xA55E_F022_2026)
 }
 
 fn rand_nonzero_guid(rng: &mut rand_chacha::ChaCha8Rng) -> Guid {
@@ -1593,8 +1583,38 @@ fn write_seeded_fresh_spare(
     (payload_uuids, meta_uuid)
 }
 
+const DEFAULT_ASSEMBLE_ITERS: usize = 48;
+const STRATIFIED_ASSEMBLE_SCENARIOS: usize = 10;
+
+fn assemble_fuzz_iters() -> usize {
+    let (n, _is_default) =
+        ferraid_core::test_seed::env_u64("FERRAID_ASSEMBLE_ITERS", DEFAULT_ASSEMBLE_ITERS as u64);
+    assert!(n >= 1, "invalid FERRAID_ASSEMBLE_ITERS={n}: must be >= 1");
+    usize::try_from(n)
+        .unwrap_or_else(|_| panic!("invalid FERRAID_ASSEMBLE_ITERS={n}: exceeds usize::MAX"))
+}
+
+/// Deterministic scenario hints for the first [`STRATIFIED_ASSEMBLE_SCENARIOS`]
+/// iterations so every matrix axis and fault arm is guaranteed to be exercised
+/// for any `FERRAID_TEST_SEED` and `FERRAID_ASSEMBLE_ITERS >= 10`, while
+/// keeping inner GUIDs, sizes, shuffles, and all subsequent iterations fully
+/// `ChaCha8Rng`-driven.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AssembleScenarioHint {
+    HostNoDirNotFound,
+    ForeignRefused,
+    ShrunkMember,
+    ClonedActiveMember,
+    DegradedRequiresFlag,
+    HostBeatsP2AndEqualHost,
+    P2BeatsHost,
+    Host0BlockerPreservesOrdinal,
+    ReadOnlyWithStaleSpares,
+    RebuildResumeAndGrownBind,
+}
+
 #[test]
-fn assemble_for_daemon_and_resume_candidates_fuzz() {
+fn sim_assemble_for_daemon_and_resume_candidates() {
     use super::resume::collect_resume_candidates;
     use crate::disk::device::{ReadWrite, open_exclusive_backing};
     use crate::disk::probe::probe_disks;
@@ -1608,7 +1628,7 @@ fn assemble_for_daemon_and_resume_candidates_fuzz() {
 
     let seed = assemble_fuzz_seed();
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
-    let iters = 150usize;
+    let iters = assemble_fuzz_iters();
     let reactor = Rc::new(UringReactor::new(16).unwrap());
 
     // Non-vacuous coverage counters across every required matrix axis.
@@ -1651,16 +1671,50 @@ fn assemble_for_daemon_and_resume_candidates_fuzz() {
 
     for iter in 0..iters {
         let tmp = tempdir();
-        let d = rng.random_range(1..=6usize);
-        let p = rng.random_range(1..=3usize);
-        let placement_idx = rng.random_range(0..3usize);
+        let hint = match iter {
+            0 => Some(AssembleScenarioHint::HostNoDirNotFound),
+            1 => Some(AssembleScenarioHint::ForeignRefused),
+            2 => Some(AssembleScenarioHint::ShrunkMember),
+            3 => Some(AssembleScenarioHint::ClonedActiveMember),
+            4 => Some(AssembleScenarioHint::DegradedRequiresFlag),
+            5 => Some(AssembleScenarioHint::HostBeatsP2AndEqualHost),
+            6 => Some(AssembleScenarioHint::P2BeatsHost),
+            7 => Some(AssembleScenarioHint::Host0BlockerPreservesOrdinal),
+            8 => Some(AssembleScenarioHint::ReadOnlyWithStaleSpares),
+            9 => Some(AssembleScenarioHint::RebuildResumeAndGrownBind),
+            _ => None,
+        };
+        let (d, p, placement_idx, n_host_dirs, n_spares) = match hint {
+            Some(h) => {
+                let d = (iter % 6) + 1;
+                let p = (iter % 3) + 1;
+                let (pl, nh, ns) = match h {
+                    AssembleScenarioHint::HostNoDirNotFound => (2, 0, 0),
+                    AssembleScenarioHint::ForeignRefused => (0, 0, 0),
+                    AssembleScenarioHint::ShrunkMember => (1, 1, 0),
+                    AssembleScenarioHint::ClonedActiveMember => (0, 1, 1),
+                    AssembleScenarioHint::DegradedRequiresFlag => (1, 1, 0),
+                    AssembleScenarioHint::HostBeatsP2AndEqualHost => (0, 2, 0),
+                    AssembleScenarioHint::P2BeatsHost => (1, 2, 0),
+                    AssembleScenarioHint::Host0BlockerPreservesOrdinal => (0, 3, 0),
+                    AssembleScenarioHint::ReadOnlyWithStaleSpares => (0, 1, 2),
+                    AssembleScenarioHint::RebuildResumeAndGrownBind => (1, 1, 1),
+                };
+                (d, p, pl, nh, ns)
+            }
+            None => (
+                rng.random_range(1..=6usize),
+                rng.random_range(1..=3usize),
+                rng.random_range(0..3usize),
+                rng.random_range(0..=3usize),
+                rng.random_range(0..=2usize),
+            ),
+        };
         let placement = match placement_idx {
             0 => ConfigPlacement::All,
             1 => ConfigPlacement::Parity,
             _ => ConfigPlacement::Host,
         };
-        let n_host_dirs = rng.random_range(0..=3usize);
-        let n_spares = rng.random_range(0..=2usize);
 
         d_hits[d - 1] += 1;
         p_hits[p - 1] += 1;
@@ -1863,15 +1917,18 @@ fn assemble_for_daemon_and_resume_candidates_fuzz() {
         // Advance 1..=2 seqnos so we have genuine linear history for lagging epochs.
         // Optionally mark one member Failed in the final update when testing rebuild.state.
         let n_updates = rng.random_range(1..=2usize);
-        let mark_failed_idx: Option<usize> = if rng.random_bool(0.45) {
-            let candidate_idx = rng.random_range(0..members_fx.len());
-            // Ensure at least one other config replica remains active if we drop this disk's P2.
-            let total_replicas =
-                members_fx.iter().filter(|m| m.meta_uuid.is_some()).count() + host_cfg_paths.len();
-            let this_has_p2 = usize::from(members_fx[candidate_idx].meta_uuid.is_some());
-            (total_replicas > this_has_p2).then_some(candidate_idx)
-        } else {
-            None
+        let mark_failed_idx: Option<usize> = match hint {
+            Some(AssembleScenarioHint::RebuildResumeAndGrownBind) => Some(0),
+            Some(_) => None,
+            None if rng.random_bool(0.45) => {
+                let candidate_idx = rng.random_range(0..members_fx.len());
+                // Ensure at least one other config replica remains active if we drop this disk's P2.
+                let total_replicas = members_fx.iter().filter(|m| m.meta_uuid.is_some()).count()
+                    + host_cfg_paths.len();
+                let this_has_p2 = usize::from(members_fx[candidate_idx].meta_uuid.is_some());
+                (total_replicas > this_has_p2).then_some(candidate_idx)
+            }
+            None => None,
         };
 
         for step in 0..n_updates {
@@ -1905,17 +1962,32 @@ fn assemble_for_daemon_and_resume_candidates_fuzz() {
         drop(mirror);
 
         // ---- Decide scenario faults ----
-        let read_only = rng.random_bool(0.25);
-        let allow_degraded = rng.random_bool(0.65);
-        let allow_foreign = rng.random_bool(0.60);
+        let (read_only, allow_degraded, allow_foreign) = match hint {
+            Some(AssembleScenarioHint::ForeignRefused) => (false, true, false),
+            Some(AssembleScenarioHint::DegradedRequiresFlag) => (false, false, true),
+            Some(AssembleScenarioHint::ReadOnlyWithStaleSpares) => (true, true, true),
+            Some(_) => (false, true, true),
+            None => (
+                rng.random_bool(0.25),
+                rng.random_bool(0.65),
+                rng.random_bool(0.60),
+            ),
+        };
 
         // Pick member omissions (0..=2, keeping at least 1 present member).
-        if members_fx.len() > 1 && rng.random_bool(0.35) {
-            let omit_n = rng.random_range(1..=2usize.min(members_fx.len() - 1));
-            for _ in 0..omit_n {
-                let idx = rng.random_range(0..members_fx.len());
-                members_fx[idx].omitted = true;
+        match hint {
+            Some(AssembleScenarioHint::DegradedRequiresFlag) => {
+                members_fx[0].omitted = true;
             }
+            Some(_) => {}
+            None if members_fx.len() > 1 && rng.random_bool(0.35) => {
+                let omit_n = rng.random_range(1..=2usize.min(members_fx.len() - 1));
+                for _ in 0..omit_n {
+                    let idx = rng.random_range(0..members_fx.len());
+                    members_fx[idx].omitted = true;
+                }
+            }
+            None => {}
         }
 
         let resize_member = |rng: &mut ChaCha8Rng, fx: &mut MemberFixture, new_len: u64| {
@@ -1933,48 +2005,67 @@ fn assemble_for_daemon_and_resume_candidates_fuzz() {
         };
 
         // Grow 1..=2 present members (~40% of iterations).
-        if rng.random_bool(0.40) {
-            let present_idxs: Vec<usize> = members_fx
-                .iter()
-                .enumerate()
-                .filter_map(|(i, m)| (!m.omitted).then_some(i))
-                .collect();
-            if !present_idxs.is_empty() {
-                let grow_n = rng.random_range(1..=2usize.min(present_idxs.len()));
-                for k in 0..grow_n {
-                    let idx = present_idxs[(k + iter) % present_idxs.len()];
-                    let delta = match rng.random_range(0..3u8) {
-                        0 => 512,
-                        1 => 4096,
-                        _ => 1 << 20,
-                    };
-                    let new_len = members_fx[idx].usable_bytes + delta;
-                    resize_member(&mut rng, &mut members_fx[idx], new_len);
-                    members_fx[idx].grown = true;
+        match hint {
+            Some(AssembleScenarioHint::RebuildResumeAndGrownBind) => {
+                let new_len = members_fx[1].usable_bytes + 4096;
+                resize_member(&mut rng, &mut members_fx[1], new_len);
+                members_fx[1].grown = true;
+            }
+            Some(_) => {}
+            None if rng.random_bool(0.40) => {
+                let present_idxs: Vec<usize> = members_fx
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, m)| (!m.omitted).then_some(i))
+                    .collect();
+                if !present_idxs.is_empty() {
+                    let grow_n = rng.random_range(1..=2usize.min(present_idxs.len()));
+                    for k in 0..grow_n {
+                        let idx = present_idxs[(k + iter) % present_idxs.len()];
+                        let delta = match rng.random_range(0..3u8) {
+                            0 => 512,
+                            1 => 4096,
+                            _ => 1 << 20,
+                        };
+                        let new_len = members_fx[idx].usable_bytes + delta;
+                        resize_member(&mut rng, &mut members_fx[idx], new_len);
+                        members_fx[idx].grown = true;
+                    }
                 }
             }
+            None => {}
         }
 
         // Shrink 1 present member (~14% of iterations) to hit shrink-only size gate.
         let mut injected_shrink = false;
-        if rng.random_bool(0.14) {
-            let candidates_idx: Vec<usize> = members_fx
-                .iter()
-                .enumerate()
-                .filter_map(|(i, m)| (!m.omitted && !m.grown).then_some(i))
-                .collect();
-            if !candidates_idx.is_empty() {
-                let idx = candidates_idx[rng.random_range(0..candidates_idx.len())];
-                let delta = match rng.random_range(0..3u8) {
-                    0 => 512,
-                    1 => 4096,
-                    _ => 65536,
-                };
-                let new_len = members_fx[idx].usable_bytes - delta;
-                resize_member(&mut rng, &mut members_fx[idx], new_len);
-                members_fx[idx].shrunk = true;
+        match hint {
+            Some(AssembleScenarioHint::ShrunkMember) => {
+                let new_len = members_fx[0].usable_bytes - 4096;
+                resize_member(&mut rng, &mut members_fx[0], new_len);
+                members_fx[0].shrunk = true;
                 injected_shrink = true;
             }
+            Some(_) => {}
+            None if rng.random_bool(0.14) => {
+                let candidates_idx: Vec<usize> = members_fx
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, m)| (!m.omitted && !m.grown).then_some(i))
+                    .collect();
+                if !candidates_idx.is_empty() {
+                    let idx = candidates_idx[rng.random_range(0..candidates_idx.len())];
+                    let delta = match rng.random_range(0..3u8) {
+                        0 => 512,
+                        1 => 4096,
+                        _ => 65536,
+                    };
+                    let new_len = members_fx[idx].usable_bytes - delta;
+                    resize_member(&mut rng, &mut members_fx[idx], new_len);
+                    members_fx[idx].shrunk = true;
+                    injected_shrink = true;
+                }
+            }
+            None => {}
         }
 
         // ---- Inject lagging epochs / corrupt slots across equal host dirs + P2 replicas ----
@@ -1982,15 +2073,20 @@ fn assemble_for_daemon_and_resume_candidates_fuzz() {
         let mut host_cfg_removed = vec![false; host_cfg_paths.len()];
         // On ~20% of mixed P2+host iterations, lag/corrupt every P2 while keeping at least
         // one host replica at `latest_seqno` so host-ahead-of-P2 epoch wins are reliably hit.
-        let force_p2_lag =
-            placement != ConfigPlacement::Host && n_host_dirs >= 1 && rng.random_bool(0.20);
+        let force_p2_lag = hint.is_none()
+            && placement != ConfigPlacement::Host
+            && n_host_dirs >= 1
+            && rng.random_bool(0.20);
         let pinned_host_ahead = force_p2_lag.then(|| rng.random_range(0..host_cfg_paths.len()));
         // On ~35% of multi-host-dir iterations, make host-0 inaccessible while keeping
         // host-1 accessible so skipped-index-0 ordinal preservation is hit reliably across seeds.
-        let force_host0_blocker =
-            pinned_host_ahead != Some(0) && n_host_dirs >= 2 && rng.random_bool(0.35);
+        let force_host0_blocker = hint.is_none()
+            && pinned_host_ahead != Some(0)
+            && n_host_dirs >= 2
+            && rng.random_bool(0.35);
 
         // Apply faults to present Ok members' P2 slices.
+        let mut p2_seen = 0usize;
         for (i, m) in members_fx.iter().enumerate() {
             if m.omitted || mark_failed_idx == Some(i) {
                 continue;
@@ -1998,15 +2094,25 @@ fn assemble_for_daemon_and_resume_candidates_fuzz() {
             let Some((off, _)) = m.p2_coord else {
                 continue;
             };
-            let roll = if force_p2_lag {
-                if rng.random_bool(0.5) {
-                    5
-                } else {
-                    rng.random_range(8..10u8)
+            let roll = match hint {
+                Some(AssembleScenarioHint::HostBeatsP2AndEqualHost) => {
+                    if p2_seen == 0 {
+                        8 // CorruptActiveSlot -> falls back to inactive slot (< latest_seqno)
+                    } else {
+                        5 // LagTo(< latest_seqno)
+                    }
                 }
-            } else {
-                rng.random_range(0..10u8)
+                Some(_) => 0, // Healthy
+                None if force_p2_lag => {
+                    if rng.random_bool(0.5) {
+                        5
+                    } else {
+                        rng.random_range(8..10u8)
+                    }
+                }
+                None => rng.random_range(0..10u8),
             };
+            p2_seen += 1;
             let fault =
                 pick_replica_fault(&mut rng, roll, latest_seqno, &mut any_corrupt_slot_injected);
             apply_replica_fault(&m.path, off, &snap_by_seq, fault, pool_guid);
@@ -2017,12 +2123,26 @@ fn assemble_for_daemon_and_resume_candidates_fuzz() {
             if pinned_host_ahead == Some(h) {
                 continue;
             }
-            let roll = if force_host0_blocker && h == 0 {
-                11
-            } else if force_host0_blocker && h == 1 {
-                rng.random_range(0..10u8)
-            } else {
-                rng.random_range(0..13u8)
+            let roll = match hint {
+                Some(AssembleScenarioHint::HostBeatsP2AndEqualHost) => {
+                    if h == 0 {
+                        0
+                    } else {
+                        5
+                    }
+                }
+                Some(AssembleScenarioHint::P2BeatsHost) => 5,
+                Some(AssembleScenarioHint::Host0BlockerPreservesOrdinal) => {
+                    if h == 0 {
+                        11
+                    } else {
+                        0
+                    }
+                }
+                Some(_) => 0,
+                None if force_host0_blocker && h == 0 => 11,
+                None if force_host0_blocker && h == 1 => rng.random_range(0..10u8),
+                None => rng.random_range(0..13u8),
             };
             match roll {
                 0..=9 => {
@@ -2090,7 +2210,12 @@ fn assemble_for_daemon_and_resume_candidates_fuzz() {
 
         for s_idx in 0..n_spares {
             let spare_path = tmp.path().join(format!("spare-{s_idx}.img"));
-            let kind_roll = rng.random_range(0..100u8);
+            let kind_roll = match hint {
+                Some(AssembleScenarioHint::ClonedActiveMember) => 0,
+                Some(AssembleScenarioHint::ReadOnlyWithStaleSpares) => 25,
+                Some(AssembleScenarioHint::RebuildResumeAndGrownBind) => 75,
+                _ => rng.random_range(0..100u8),
+            };
 
             // Cloned present active member (~15% on first spare when not already shrunk).
             if !injected_clone && !injected_shrink && kind_roll < 15 {
@@ -2142,7 +2267,11 @@ fn assemble_for_daemon_and_resume_candidates_fuzz() {
                     part_uuid: Some(stale_pu),
                     meta_part_uuid: Some(stale_mu),
                 });
-                if rng.random_bool(0.5) {
+                let lock_stale = match hint {
+                    Some(AssembleScenarioHint::ReadOnlyWithStaleSpares) => s_idx == 0,
+                    _ => rng.random_bool(0.5),
+                };
+                if lock_stale {
                     held_stale_locks
                         .push(open_exclusive_backing::<ReadWrite>(&spare_path).unwrap());
                 } else {
@@ -2604,47 +2733,49 @@ fn assemble_for_daemon_and_resume_candidates_fuzz() {
     reactor.cancel_and_drain();
 
     // Non-vacuous coverage assertions across every required dimension.
-    assert!(
-        d_hits.iter().all(|&c| c > 0),
-        "missed D in 1..=6: {d_hits:?}"
-    );
-    assert!(
-        p_hits.iter().all(|&c| c > 0),
-        "missed P in 1..=3: {p_hits:?}"
-    );
-    assert!(
-        placement_hits.iter().all(|&c| c > 0),
-        "missed ConfigPlacement: {placement_hits:?}"
-    );
-    assert!(
-        host_dir_count_hits.iter().all(|&c| c > 0),
-        "missed host_dir counts 0..=3: {host_dir_count_hits:?}"
-    );
-    assert!(
-        spare_count_hits.iter().all(|&c| c > 0),
-        "missed spare counts 0..=2: {spare_count_hits:?}"
-    );
-    assert!(ok_assemblies > 0);
-    assert!(
-        fail_foreign > 0
-            && fail_not_found > 0
-            && fail_shrunk > 0
-            && fail_cloned > 0
-            && fail_degraded_flag > 0
-    );
-    assert!(grown_binds_verified > 0);
-    assert!(lagging_epoch_wins_verified > 0 && corrupt_slot_recoveries > 0);
-    assert!(
-        host_beat_p2 > 0 && p2_beat_host > 0 && equal_host_beat_host > 0,
-        "directional epoch winners missed: host_beat_p2={host_beat_p2} p2_beat_host={p2_beat_host} equal_host_beat_host={equal_host_beat_host}"
-    );
-    assert!(
-        host_idx0_skipped_preserved_ordinal > 0,
-        "missed inaccessible host-0 skip with preserved non-zero host ordinal"
-    );
-    assert!(stale_spares_excluded > 0 && stale_locked_ignored > 0);
-    assert!(resume_candidates_verified > 0 && rebuild_state_resumes_verified > 0);
-    assert!(ro_assemblies_verified > 0);
+    if iters >= STRATIFIED_ASSEMBLE_SCENARIOS {
+        assert!(
+            d_hits.iter().all(|&c| c > 0),
+            "missed D in 1..=6: {d_hits:?}"
+        );
+        assert!(
+            p_hits.iter().all(|&c| c > 0),
+            "missed P in 1..=3: {p_hits:?}"
+        );
+        assert!(
+            placement_hits.iter().all(|&c| c > 0),
+            "missed ConfigPlacement: {placement_hits:?}"
+        );
+        assert!(
+            host_dir_count_hits.iter().all(|&c| c > 0),
+            "missed host_dir counts 0..=3: {host_dir_count_hits:?}"
+        );
+        assert!(
+            spare_count_hits.iter().all(|&c| c > 0),
+            "missed spare counts 0..=2: {spare_count_hits:?}"
+        );
+        assert!(ok_assemblies > 0);
+        assert!(
+            fail_foreign > 0
+                && fail_not_found > 0
+                && fail_shrunk > 0
+                && fail_cloned > 0
+                && fail_degraded_flag > 0
+        );
+        assert!(grown_binds_verified > 0);
+        assert!(lagging_epoch_wins_verified > 0 && corrupt_slot_recoveries > 0);
+        assert!(
+            host_beat_p2 > 0 && p2_beat_host > 0 && equal_host_beat_host > 0,
+            "directional epoch winners missed: host_beat_p2={host_beat_p2} p2_beat_host={p2_beat_host} equal_host_beat_host={equal_host_beat_host}"
+        );
+        assert!(
+            host_idx0_skipped_preserved_ordinal > 0,
+            "missed inaccessible host-0 skip with preserved non-zero host ordinal"
+        );
+        assert!(stale_spares_excluded > 0 && stale_locked_ignored > 0);
+        assert!(resume_candidates_verified > 0 && rebuild_state_resumes_verified > 0);
+        assert!(ro_assemblies_verified > 0);
+    }
 
     eprintln!(
         "[assemble_fuzz] seed={seed:#x} iters={iters} D={d_hits:?} P={p_hits:?} \

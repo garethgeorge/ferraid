@@ -1129,7 +1129,7 @@ mod tests {
     }
 
     #[test]
-    fn p1_4_concurrent_replica_update_vs_in_flight_commit_has_zero_desync() {
+    fn concurrent_replica_update_vs_in_flight_commit_has_zero_desync() {
         // Gate the first write of replica 0 so a second task racing to remove
         // `g0` must park on `ConfigManager::lock()` until the in-flight commit
         // finishes, keeping `mirror` and `tags` strictly 1:1 with zero desync.

@@ -1367,7 +1367,7 @@ mod tests {
     }
 
     #[test]
-    fn p1_10_unwritable_host_or_intent_dir_leaves_disks_untouched_and_rejects_dup_name() {
+    fn unwritable_host_or_intent_dir_leaves_disks_untouched_and_rejects_dup_name() {
         let dir = tempdir();
         let (data, parity, mut opts) = setup(&dir);
         let before: Vec<Vec<u8>> = data

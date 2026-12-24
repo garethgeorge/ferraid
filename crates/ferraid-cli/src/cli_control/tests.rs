@@ -1,8 +1,9 @@
 use super::events::cmd_events_follow_with_polls;
 use super::jobs::classify_completed_job;
 use super::status::{
-    WatchSample, build_pool_summary, cmd_top_with_io, ensure_scan_disks_root_with_flag,
-    run_watch_plain_with_io, run_watch_plain_with_polls,
+    WATCH_INTERVAL_MAX_MS, WATCH_INTERVAL_MIN_MS, WatchSample, build_pool_summary,
+    clamp_watch_interval_ms, cmd_top_with_interval, ensure_scan_disks_root_with_flag,
+    run_watch_plain_with_interval,
 };
 use super::*;
 use crate::render::{ColorMode, PoolHealthBadge};
@@ -307,6 +308,22 @@ fn online_disk_fail_replace_reattach_json_execution() {
 }
 
 #[test]
+fn clamp_watch_interval_ms_and_poll_interval_for_tty_defaults() {
+    assert_eq!(clamp_watch_interval_ms(0), WATCH_INTERVAL_MIN_MS);
+    assert_eq!(clamp_watch_interval_ms(1), WATCH_INTERVAL_MIN_MS);
+    assert_eq!(clamp_watch_interval_ms(500), WATCH_INTERVAL_MIN_MS);
+    assert_eq!(clamp_watch_interval_ms(999), WATCH_INTERVAL_MIN_MS);
+    assert_eq!(clamp_watch_interval_ms(1_000), 1_000);
+    assert_eq!(clamp_watch_interval_ms(2_000), 2_000);
+    assert_eq!(clamp_watch_interval_ms(60_000), 60_000);
+    assert_eq!(clamp_watch_interval_ms(60_001), WATCH_INTERVAL_MAX_MS);
+    assert_eq!(clamp_watch_interval_ms(u64::MAX), WATCH_INTERVAL_MAX_MS);
+
+    assert_eq!(poll_interval_for_tty(true), Duration::from_secs(1));
+    assert_eq!(poll_interval_for_tty(false), Duration::from_secs(2));
+}
+
+#[test]
 fn verify_json_wait_mode_preserves_exit_attention_on_mismatches() {
     use ferraid_core::array::{OpUnit, Progress, VerifyReport};
     use ferraid_core::meta::Guid;
@@ -353,7 +370,7 @@ fn verify_json_wait_mode_preserves_exit_attention_on_mismatches() {
     })
     .unwrap();
 
-    let outcome = cmd_scrub(
+    let outcome = cmd_scrub_with_interval(
         Some("vpool"),
         true,
         false,
@@ -361,6 +378,7 @@ fn verify_json_wait_mode_preserves_exit_attention_on_mismatches() {
         RenderStyle::PLAIN,
         Some(&run_dir),
         std::slice::from_ref(&var_dir),
+        Duration::ZERO,
     )
     .unwrap();
     assert_eq!(outcome.exit_code(), ExitClass::Attention.code());
@@ -846,15 +864,15 @@ fn run_watch_plain_and_cmd_top_plain_poll_telemetry_and_json() {
         Some(2_000),
     );
 
-    // 1. `run_watch_plain_with_polls` human mode (sub-1000ms interval clamps to 1000ms),
-    //    computes delta rates via TelemetrySampler, and polls Status directly.
+    // 1. `run_watch_plain_with_interval` human mode computes delta rates via
+    //    TelemetrySampler and polls Status directly without real sleeps.
     mock.script_statuses([s1.clone(), s2.clone()], false);
 
     let mut out = Vec::new();
-    let code = run_watch_plain_with_polls(
+    let code = run_watch_plain_with_interval(
         &mock.admin_sock,
         &mock.mon_sock,
-        500,
+        Duration::ZERO,
         false,
         Some(2),
         &mut out,
@@ -887,10 +905,10 @@ fn run_watch_plain_and_cmd_top_plain_poll_telemetry_and_json() {
     // 2. JSON mode emits NDJSON `WatchSample` snapshots with sampled `array_totals`.
     mock.script_statuses([s1.clone(), s2.clone()], false);
     let mut out = Vec::new();
-    let code = run_watch_plain_with_polls(
+    let code = run_watch_plain_with_interval(
         &mock.admin_sock,
         &mock.mon_sock,
-        2_000,
+        Duration::ZERO,
         true,
         Some(2),
         &mut out,
@@ -917,7 +935,7 @@ fn run_watch_plain_and_cmd_top_plain_poll_telemetry_and_json() {
     ));
 
     // 3. `boot_id` change resets sampler baseline and exits cleanly on socket close/EOF via
-    //    `cmd_top_with_io` / `run_watch_plain` / `cmd_top`.
+    //    `cmd_top_with_interval` and unbounded `run_watch_plain_with_interval`.
     let s_boot2 = sample_status_with_metrics(
         guid,
         "watchpool",
@@ -933,9 +951,9 @@ fn run_watch_plain_and_cmd_top_plain_poll_telemetry_and_json() {
     mock.script_statuses([s1.clone(), s_boot2], true);
     let mut out = Vec::new();
     assert_eq!(
-        cmd_top_with_io(
+        cmd_top_with_interval(
             Some("watchpool"),
-            2_000,
+            Duration::ZERO,
             true,
             ColorMode::Never,
             false,
@@ -959,9 +977,9 @@ fn run_watch_plain_and_cmd_top_plain_poll_telemetry_and_json() {
     mock.script_statuses([s1.clone(), s2], true);
     let mut out = Vec::new();
     assert_eq!(
-        cmd_top_with_io(
+        cmd_top_with_interval(
             Some("watchpool"),
-            2_000,
+            Duration::ZERO,
             true,
             ColorMode::Never,
             true,
@@ -975,20 +993,25 @@ fn run_watch_plain_and_cmd_top_plain_poll_telemetry_and_json() {
     let top_json = String::from_utf8(out).unwrap();
     assert_eq!(top_json.lines().count(), 2);
 
-    mock.script_statuses([s1.clone()], true);
+    mock.script_statuses([s1], true);
+    let mut out = Vec::new();
     assert_eq!(
-        run_watch_plain_with_io(
+        run_watch_plain_with_interval(
             &mock.admin_sock,
             &mock.mon_sock,
-            1_000,
+            Duration::ZERO,
             false,
-            &mut std::io::stdout()
+            None,
+            &mut out,
         )
         .unwrap(),
         ExitClass::Ok
     );
+    assert_eq!(String::from_utf8(out).unwrap().lines().count(), 1);
 
-    mock.script_statuses([s1], true);
+    // 4. Public `cmd_top` wrapper delegates through `cmd_top_with_io` and exits cleanly
+    //    on socket EOF without sleeping.
+    mock.script_statuses([], true);
     assert_eq!(
         cmd_top(
             Some("watchpool"),
@@ -1199,7 +1222,7 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
         mk_scrub(JobTerminalState::Cancelled, true),
         "scrub cancelled:",
         &|| {
-            cmd_scrub(
+            cmd_scrub_with_interval(
                 Some("jobpool"),
                 false,
                 false,
@@ -1207,6 +1230,7 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
                 RenderStyle::PLAIN,
                 Some(run_dir.path()),
                 &host_slice,
+                Duration::ZERO,
             )
         },
     );
@@ -1214,7 +1238,7 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
         mk_verify(JobTerminalState::Cancelled, 0, true),
         "verify cancelled:",
         &|| {
-            cmd_scrub(
+            cmd_scrub_with_interval(
                 Some("jobpool"),
                 true,
                 false,
@@ -1222,6 +1246,7 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
                 RenderStyle::PLAIN,
                 Some(run_dir.path()),
                 &host_slice,
+                Duration::ZERO,
             )
         },
     );
@@ -1229,13 +1254,14 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
         mk_rebuild(JobTerminalState::Cancelled, 0),
         "rebuild cancelled:",
         &|| {
-            cmd_disk_reattach(
+            cmd_disk_reattach_with_interval(
                 "jobpool",
                 "data-0",
                 false,
                 json_yes,
                 Some(run_dir.path()),
                 &host_slice,
+                Duration::ZERO,
             )
         },
     );
@@ -1247,7 +1273,7 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
         mk_scrub(failed.clone(), false),
         "scrub failed: boom",
         &|| {
-            cmd_scrub(
+            cmd_scrub_with_interval(
                 Some("jobpool"),
                 false,
                 false,
@@ -1255,6 +1281,7 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
                 RenderStyle::PLAIN,
                 Some(run_dir.path()),
                 &host_slice,
+                Duration::ZERO,
             )
         },
     );
@@ -1262,7 +1289,7 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
         mk_verify(failed.clone(), 0, false),
         "verify failed: boom",
         &|| {
-            cmd_scrub(
+            cmd_scrub_with_interval(
                 Some("jobpool"),
                 true,
                 false,
@@ -1270,17 +1297,19 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
                 RenderStyle::PLAIN,
                 Some(run_dir.path()),
                 &host_slice,
+                Duration::ZERO,
             )
         },
     );
     check_failed(mk_rebuild(failed, 0), "rebuild failed: boom", &|| {
-        cmd_disk_reattach(
+        cmd_disk_reattach_with_interval(
             "jobpool",
             "data-0",
             false,
             json_yes,
             Some(run_dir.path()),
             &host_slice,
+            Duration::ZERO,
         )
     });
 
@@ -1582,6 +1611,7 @@ fn spawn_online_matrix_server(
 fn cli_online_envelope_and_exit_class_matrix() {
     use crate::cli_offline::cli_matrix_harness::{
         CellExpect, ConflictCheck, EmitMode, JsonCheck, assert_cli_cell,
+        assert_cli_cell_with_poll_interval,
     };
     use ferraid_core::meta::Guid;
     use ferraid_proto::rpc::ConflictReason;
@@ -1912,7 +1942,14 @@ fn cli_online_envelope_and_exit_class_matrix() {
             for emit in EmitMode::ALL {
                 s.spawn(move || {
                     let expect = CellExpect::attention(row.verb, row.data_check);
-                    assert_cli_cell(row.run_dir, host_path, row.sub_args, emit, &expect);
+                    assert_cli_cell_with_poll_interval(
+                        row.run_dir,
+                        host_path,
+                        row.sub_args,
+                        emit,
+                        &expect,
+                        Some(Duration::ZERO),
+                    );
                 });
                 total_cells += 1;
             }
@@ -1927,7 +1964,7 @@ fn cli_online_envelope_and_exit_class_matrix() {
 
 #[test]
 fn finish_online_rebuild_prints_started_before_watching_and_leaves_human_summary_only() {
-    use super::jobs::finish_online_rebuild_with_io;
+    use super::jobs::finish_online_rebuild_with_io_and_interval;
     use ferraid_core::array::{OpUnit, Progress, RebuildReport};
     use ferraid_core::disk_ref::DiskRef;
     use ferraid_core::meta::Guid;
@@ -1993,13 +2030,14 @@ fn finish_online_rebuild_prints_started_before_watching_and_leaves_human_summary
 
     // 1. Wait mode replace: prints started line BEFORE watching progress; `human` has summary ONLY.
     let mut pre_out = Vec::new();
-    let outcome = finish_online_rebuild_with_io(
+    let outcome = finish_online_rebuild_with_io_and_interval(
         &target,
         "data-0",
         Some(Path::new("/dev/sdf")),
         false,
         human_yes,
         &mut pre_out,
+        Duration::ZERO,
     )
     .unwrap();
     let pre_s = String::from_utf8(pre_out).unwrap();
@@ -2030,9 +2068,16 @@ fn finish_online_rebuild_prints_started_before_watching_and_leaves_human_summary
 
     // 2. Wait mode reattach (`new_dev == None`): same ordering guarantee.
     let mut pre_reattach = Vec::new();
-    let outcome_reattach =
-        finish_online_rebuild_with_io(&target, "data-0", None, false, human_yes, &mut pre_reattach)
-            .unwrap();
+    let outcome_reattach = finish_online_rebuild_with_io_and_interval(
+        &target,
+        "data-0",
+        None,
+        false,
+        human_yes,
+        &mut pre_reattach,
+        Duration::ZERO,
+    )
+    .unwrap();
     let pre_re_s = String::from_utf8(pre_reattach).unwrap();
     let re_started = pre_re_s
         .find("full rebuild of data-0 onto its recorded device started in pool 'rbpool'")
@@ -2052,13 +2097,14 @@ fn finish_online_rebuild_prints_started_before_watching_and_leaves_human_summary
 
     // 3. `--no-wait` mode: pre_out is empty and `human` contains started + poll guidance.
     let mut pre_nw = Vec::new();
-    let outcome_nw = finish_online_rebuild_with_io(
+    let outcome_nw = finish_online_rebuild_with_io_and_interval(
         &target,
         "data-0",
         Some(Path::new("/dev/sdf")),
         true,
         human_yes,
         &mut pre_nw,
+        Duration::ZERO,
     )
     .unwrap();
     assert!(pre_nw.is_empty(), "no-wait must not pre-print to stdout");
@@ -2077,13 +2123,14 @@ fn finish_online_rebuild_prints_started_before_watching_and_leaves_human_summary
         json: true,
         ..human_yes
     };
-    let outcome_json = finish_online_rebuild_with_io(
+    let outcome_json = finish_online_rebuild_with_io_and_interval(
         &target,
         "data-0",
         Some(Path::new("/dev/sdf")),
         false,
         json_yes,
         &mut pre_json,
+        Duration::ZERO,
     )
     .unwrap();
     assert!(pre_json.is_empty(), "json mode must not emit human lines");

@@ -820,7 +820,6 @@ impl RateWindow {
 
 #[cfg(test)]
 mod tests {
-    use proptest::prelude::*;
 
     use super::*;
 
@@ -1167,102 +1166,376 @@ mod tests {
         );
     }
 
-    proptest! {
-        #[test]
-        fn prop_latency_hist_invariants_and_monotonic_quantiles(
-            a in prop::collection::vec(0u64..20_000_000, 0..64),
-            b in prop::collection::vec(0u64..20_000_000, 0..64),
-            q1 in 0u64..=1000,
-            q2 in 0u64..=1000,
-        ) {
-            let mut h1 = LatencyHist::default();
-            for &us in &a {
-                h1.record_us(us);
-            }
-            let mut h2 = h1;
-            for &us in &b {
-                h2.record_us(us);
-            }
-
-            // Sum of buckets always equals count.
-            prop_assert_eq!(h1.buckets.iter().sum::<u64>(), h1.count);
-            prop_assert_eq!(h2.buckets.iter().sum::<u64>(), h2.count);
-
-            // Delta recovery: h2.saturating_sub(&h1) matches recording `b` alone on buckets/count/sum.
-            let mut hb = LatencyHist::default();
-            for &us in &b {
-                hb.record_us(us);
-            }
-            let delta = h2.saturating_sub(&h1);
-            prop_assert_eq!(delta.buckets, hb.buckets);
-            prop_assert_eq!(delta.count, hb.count);
-            prop_assert_eq!(delta.sum_us, hb.sum_us);
-            prop_assert!(delta.max_us <= h2.max_us);
-
-            // Merge commutativity & equivalence to combined recording.
-            let merged_ab = h1.merge(&hb);
-            let merged_ba = hb.merge(&h1);
-            prop_assert_eq!(merged_ab, h2);
-            prop_assert_eq!(merged_ba, h2);
-
-            // Quantile monotonicity & upper bound.
-            let (lo_q, hi_q) = if q1 <= q2 { (q1, q2) } else { (q2, q1) };
-            match (h2.quantile_us(lo_q, 1000), h2.quantile_us(hi_q, 1000)) {
-                (None, None) => prop_assert!(h2.is_empty()),
-                (Some(v_lo), Some(v_hi)) => {
-                    prop_assert!(v_lo <= v_hi, "quantile non-monotonic: {v_lo} > {v_hi}");
-                    prop_assert!(v_hi <= h2.max_us, "quantile {v_hi} > max_us {}", h2.max_us);
+    #[test]
+    fn prop_latency_hist_invariants_and_monotonic_quantiles() {
+        let generator = (
+            bolero::produce::<Vec<u64>>()
+                .with()
+                .len(0usize..64)
+                .values(0u64..20_000_000),
+            bolero::produce::<Vec<u64>>()
+                .with()
+                .len(0usize..64)
+                .values(0u64..20_000_000),
+            0u64..=1000,
+            0u64..=1000,
+        );
+        bolero::check!(name = "prop_latency_hist_invariants_and_monotonic_quantiles")
+            .with_generator(generator)
+            .with_iterations(256)
+            .for_each(|(a, b, q1, q2)| {
+                let (q1, q2) = (*q1, *q2);
+                let mut h1 = LatencyHist::default();
+                for &us in a {
+                    h1.record_us(us);
                 }
-                _ => prop_assert!(false, "inconsistent quantile presence"),
-            }
-            if !h2.is_empty() {
-                prop_assert!(h2.p50_us().unwrap() <= h2.p99_us().unwrap());
-            }
-        }
-
-        #[test]
-        fn prop_rate_window_monotonic_eta_and_pause_invariance(
-            deltas in prop::collection::vec((1u64..10_000_000, 1u64..5_000), 1..20),
-            pause_gap_ms in 1u64..10_000_000,
-            rem1 in 0u64..1_000_000_000,
-            rem2 in 0u64..1_000_000_000,
-        ) {
-            let mut clean = RateWindow::with_start(0, 0);
-            let mut with_pause = RateWindow::with_start(0, 0);
-            let split = deltas.len() / 2;
-
-            let mut bytes = 0u64;
-            let mut t_clean = 0u64;
-            let mut t_paused = 0u64;
-
-            for (i, &(db, dt)) in deltas.iter().enumerate() {
-                if i == split {
-                    with_pause.pause();
-                    t_paused = t_paused.saturating_add(pause_gap_ms);
-                    with_pause.observe(bytes, t_paused); // ignored while paused
-                    with_pause.resume(bytes, t_paused);
+                let mut h2 = h1;
+                for &us in b {
+                    h2.record_us(us);
                 }
-                bytes = bytes.saturating_add(db);
-                t_clean = t_clean.saturating_add(dt);
-                t_paused = t_paused.saturating_add(dt);
-                clean.observe(bytes, t_clean);
-                with_pause.observe(bytes, t_paused);
-                // Duplicate zero-dt poll must have zero effect.
-                with_pause.observe(bytes, t_paused);
-            }
 
-            let (r_lo, r_hi) = if rem1 <= rem2 { (rem1, rem2) } else { (rem2, rem1) };
-            let w_lo = clean.compute(r_lo);
-            let w_hi = clean.compute(r_hi);
-            let w_paused_lo = with_pause.compute(r_lo);
-            let w_paused_hi = with_pause.compute(r_hi);
+                // Sum of buckets always equals count.
+                assert_eq!(h1.buckets.iter().sum::<u64>(), h1.count);
+                assert_eq!(h2.buckets.iter().sum::<u64>(), h2.count);
 
-            // Pause gap must produce the EXACT same rate and ETA as unpaused run.
-            prop_assert_eq!(w_lo, w_paused_lo);
-            prop_assert_eq!(w_hi, w_paused_hi);
+                // Delta recovery: h2.saturating_sub(&h1) matches recording `b` alone on buckets/count/sum.
+                let mut hb = LatencyHist::default();
+                for &us in b {
+                    hb.record_us(us);
+                }
+                let delta = h2.saturating_sub(&h1);
+                assert_eq!(delta.buckets, hb.buckets);
+                assert_eq!(delta.count, hb.count);
+                assert_eq!(delta.sum_us, hb.sum_us);
+                assert!(delta.max_us <= h2.max_us);
 
-            // ETA must be monotonic in remaining_bytes.
-            prop_assert!(w_lo.eta_ms.unwrap() <= w_hi.eta_ms.unwrap());
+                // Merge commutativity & equivalence to combined recording.
+                let merged_ab = h1.merge(&hb);
+                let merged_ba = hb.merge(&h1);
+                assert_eq!(merged_ab, h2);
+                assert_eq!(merged_ba, h2);
+
+                // Quantile monotonicity & upper bound.
+                let (lo_q, hi_q) = if q1 <= q2 { (q1, q2) } else { (q2, q1) };
+                match (h2.quantile_us(lo_q, 1000), h2.quantile_us(hi_q, 1000)) {
+                    (None, None) => assert!(h2.is_empty()),
+                    (Some(v_lo), Some(v_hi)) => {
+                        assert!(v_lo <= v_hi, "quantile non-monotonic: {v_lo} > {v_hi}");
+                        assert!(v_hi <= h2.max_us, "quantile {v_hi} > max_us {}", h2.max_us);
+                    }
+                    _ => panic!("inconsistent quantile presence"),
+                }
+                if !h2.is_empty() {
+                    assert!(h2.p50_us().unwrap() <= h2.p99_us().unwrap());
+                }
+            });
+    }
+
+    #[test]
+    fn prop_rate_window_monotonic_eta_and_pause_invariance() {
+        let generator = (
+            bolero::produce::<Vec<(u64, u64)>>()
+                .with()
+                .len(1usize..20)
+                .values((1u64..10_000_000, 1u64..5_000)),
+            1u64..10_000_000,
+            0u64..1_000_000_000,
+            0u64..1_000_000_000,
+        );
+        bolero::check!(name = "prop_rate_window_monotonic_eta_and_pause_invariance")
+            .with_generator(generator)
+            .with_iterations(256)
+            .for_each(|(deltas, pause_gap_ms, rem1, rem2)| {
+                let (pause_gap_ms, rem1, rem2) = (*pause_gap_ms, *rem1, *rem2);
+                let mut clean = RateWindow::with_start(0, 0);
+                let mut with_pause = RateWindow::with_start(0, 0);
+                let split = deltas.len() / 2;
+
+                let mut bytes = 0u64;
+                let mut t_clean = 0u64;
+                let mut t_paused = 0u64;
+
+                for (i, &(db, dt)) in deltas.iter().enumerate() {
+                    if i == split {
+                        with_pause.pause();
+                        t_paused = t_paused.saturating_add(pause_gap_ms);
+                        with_pause.observe(bytes, t_paused); // ignored while paused
+                        with_pause.resume(bytes, t_paused);
+                    }
+                    bytes = bytes.saturating_add(db);
+                    t_clean = t_clean.saturating_add(dt);
+                    t_paused = t_paused.saturating_add(dt);
+                    clean.observe(bytes, t_clean);
+                    with_pause.observe(bytes, t_paused);
+                    // Duplicate zero-dt poll must have zero effect.
+                    with_pause.observe(bytes, t_paused);
+                }
+
+                let (r_lo, r_hi) = if rem1 <= rem2 {
+                    (rem1, rem2)
+                } else {
+                    (rem2, rem1)
+                };
+                let w_lo = clean.compute(r_lo);
+                let w_hi = clean.compute(r_hi);
+                let w_paused_lo = with_pause.compute(r_lo);
+                let w_paused_hi = with_pause.compute(r_hi);
+
+                // Pause gap must produce the EXACT same rate and ETA as unpaused run.
+                assert_eq!(w_lo, w_paused_lo);
+                assert_eq!(w_hi, w_paused_hi);
+
+                // ETA must be monotonic in remaining_bytes.
+                assert!(w_lo.eta_ms.unwrap() <= w_hi.eta_ms.unwrap());
+            });
+    }
+
+    #[test]
+    fn latency_hist_boundary_quantiles_reset_and_saturation() {
+        // Empty histogram and q_den == 0 boundaries.
+        let empty = LatencyHist::default();
+        assert!(empty.is_empty());
+        assert_eq!(empty.quantile_us(0, 1), None);
+        assert_eq!(empty.quantile_us(1, 1), None);
+        assert_eq!(empty.quantile_us(50, 0), None);
+        assert_eq!(empty.p50_us(), None);
+        assert_eq!(empty.p99_us(), None);
+        assert_eq!(empty.mean_us(), None);
+
+        // Zero-latency samples with q_num in {0, q_den, > q_den} and q_den == 0.
+        let mut zeros = LatencyHist::default();
+        zeros.record_us(0);
+        assert_eq!(zeros.quantile_us(0, 0), None);
+        assert_eq!(zeros.quantile_us(0, 100), Some(0));
+        assert_eq!(zeros.quantile_us(100, 100), Some(0));
+        assert_eq!(zeros.quantile_us(500, 100), Some(0));
+
+        // Single non-zero sample: q_num == 0 -> bucket lo, q_num >= q_den -> max_us.
+        let mut single = LatencyHist::default();
+        single.record_us(1000);
+        assert_eq!(single.quantile_us(50, 0), None);
+        assert_eq!(single.quantile_us(u64::MAX, 0), None);
+        assert_eq!(single.quantile_us(0, 100), Some(512));
+        assert_eq!(single.quantile_us(100, 100), Some(1000));
+        assert_eq!(single.quantile_us(u64::MAX, 100), Some(1000));
+
+        // u64::MAX recording & sum/count saturation without overflow panics.
+        let mut max_hist = LatencyHist::default();
+        max_hist.record_us(u64::MAX);
+        assert_eq!(max_hist.buckets[23], 1);
+        assert_eq!(max_hist.count, 1);
+        assert_eq!(max_hist.sum_us, u64::MAX);
+        assert_eq!(max_hist.max_us, u64::MAX);
+        max_hist.record_us(u64::MAX);
+        assert_eq!(max_hist.buckets[23], 2);
+        assert_eq!(max_hist.count, 2);
+        assert_eq!(max_hist.sum_us, u64::MAX);
+        assert_eq!(max_hist.max_us, u64::MAX);
+        assert_eq!(max_hist.quantile_us(0, 100), Some(1u64 << 23));
+        let max_p50 = max_hist.p50_us().unwrap();
+        let max_p99 = max_hist.p99_us().unwrap();
+        assert!((1u64 << 23) <= max_p50 && max_p50 <= max_p99 && max_p99 <= max_hist.max_us);
+        assert_eq!(max_hist.quantile_us(100, 100), Some(u64::MAX));
+
+        // Bucket/count/sum saturation via record_us and merge_in_place at u64::MAX.
+        let mut sat = LatencyHist {
+            buckets: [0; LatencyHist::NUM_BUCKETS],
+            count: u64::MAX,
+            sum_us: u64::MAX,
+            max_us: 100,
+        };
+        sat.buckets[0] = u64::MAX;
+        sat.record_us(0);
+        assert_eq!(sat.buckets[0], u64::MAX);
+        assert_eq!(sat.count, u64::MAX);
+        assert_eq!(sat.sum_us, u64::MAX);
+        sat.merge_in_place(&max_hist);
+        assert_eq!(sat.buckets[0], u64::MAX);
+        assert_eq!(sat.buckets[23], 2);
+        assert_eq!(sat.count, u64::MAX);
+        assert_eq!(sat.sum_us, u64::MAX);
+        assert_eq!(sat.max_us, u64::MAX);
+
+        // Counter reset: full reset (curr empty, earlier non-empty) saturates to empty.
+        let mut earlier = LatencyHist::default();
+        for _ in 0..5 {
+            earlier.record_us(64);
         }
+        earlier.record_us(5000);
+        let full_reset = LatencyHist::default().saturating_sub(&earlier);
+        assert_eq!(full_reset, LatencyHist::default());
+
+        // Partial counter reset (some buckets smaller, some larger) saturates cleanly.
+        let mut partial_curr = LatencyHist::default();
+        partial_curr.record_us(64);
+        partial_curr.record_us(1500);
+        partial_curr.record_us(1600);
+        let partial_delta = partial_curr.saturating_sub(&earlier);
+        assert_eq!(partial_delta.buckets[LatencyHist::bucket_index(64)], 0);
+        assert_eq!(partial_delta.buckets[LatencyHist::bucket_index(1500)], 2);
+        assert_eq!(partial_delta.count, 2);
+        assert!(partial_delta.max_us <= partial_curr.max_us);
+        assert!(partial_delta.max_us <= partial_delta.sum_us);
+
+        // Single-sample delta recovers exact sample as max_us; multi-sample delta
+        // with unchanged max_us uses bounded bucket-upper / sum_us fallback.
+        let mut plus_one = earlier;
+        plus_one.record_us(200);
+        let d1 = plus_one.saturating_sub(&earlier);
+        assert_eq!(d1.count, 1);
+        assert_eq!(d1.sum_us, 200);
+        assert_eq!(d1.max_us, 200);
+
+        let mut plus_two = plus_one;
+        plus_two.record_us(300);
+        let d2 = plus_two.saturating_sub(&earlier);
+        assert_eq!(d2.count, 2);
+        assert_eq!(d2.sum_us, 500);
+        assert!(d2.max_us <= 500 && d2.max_us <= plus_two.max_us);
+    }
+
+    #[test]
+    fn rate_window_and_rate_per_sec_boundaries() {
+        // rate_per_sec boundaries: dt_ms == 0, delta == 0, u64::MAX saturation & truncation.
+        assert_eq!(rate_per_sec(0, 0), 0);
+        assert_eq!(rate_per_sec(1_000, 0), 0);
+        assert_eq!(rate_per_sec(u64::MAX, 0), 0);
+        assert_eq!(rate_per_sec(0, 1), 0);
+        assert_eq!(rate_per_sec(0, u64::MAX), 0);
+        assert_eq!(rate_per_sec(u64::MAX, 1), u64::MAX);
+        assert_eq!(rate_per_sec(u64::MAX, 999), u64::MAX);
+        assert_eq!(rate_per_sec(u64::MAX, 1_000), u64::MAX);
+        assert_eq!(rate_per_sec(u64::MAX, u64::MAX), 1_000);
+        assert_eq!(rate_per_sec(1, 1_001), 0);
+
+        // Empty / unanchored RateWindow and zero-progress / backward-time observations.
+        let mut rw = RateWindow::new();
+        assert_eq!(rw.sample_count(), 0);
+        assert_eq!(
+            rw.compute(0),
+            WindowedRate {
+                bytes_per_sec: 0,
+                eta_ms: None
+            }
+        );
+        assert_eq!(
+            rw.compute(1_024),
+            WindowedRate {
+                bytes_per_sec: 0,
+                eta_ms: None
+            }
+        );
+
+        // First observe sets anchor only.
+        rw.observe(500, 1_000);
+        assert_eq!(rw.sample_count(), 0);
+        assert_eq!(rw.compute(100).eta_ms, None);
+
+        // Equal or backward elapsed_ms must be ignored.
+        rw.observe(600, 1_000);
+        rw.observe(700, 500);
+        assert_eq!(rw.sample_count(), 0);
+
+        // Positive dt with zero byte progress -> bps == 0, eta_ms == Some(0) for 0 remaining, None otherwise.
+        rw.observe(500, 2_000);
+        assert_eq!(rw.sample_count(), 1);
+        assert_eq!(
+            rw.compute(0),
+            WindowedRate {
+                bytes_per_sec: 0,
+                eta_ms: Some(0)
+            }
+        );
+        assert_eq!(
+            rw.compute(100),
+            WindowedRate {
+                bytes_per_sec: 0,
+                eta_ms: None
+            }
+        );
+
+        // Window len transitions across len in {1, 8, 9} (exact ring eviction at 9).
+        let mut ring = RateWindow::with_start(0, 0);
+        let mut cursor = 0u64;
+        let mut t = 0u64;
+
+        // len == 1: 1_000 B/s.
+        cursor += 1_000;
+        t += 1_000;
+        ring.observe(cursor, t);
+        assert_eq!(ring.sample_count(), 1);
+        assert_eq!(
+            ring.compute(500),
+            WindowedRate {
+                bytes_per_sec: 1_000,
+                eta_ms: Some(500)
+            }
+        );
+
+        // Fill up to len == 8 (RateWindow::WINDOW).
+        for _ in 1..RateWindow::WINDOW {
+            cursor += 1_000;
+            t += 1_000;
+            ring.observe(cursor, t);
+        }
+        assert_eq!(ring.sample_count(), 8);
+        assert_eq!(
+            ring.compute(8_000),
+            WindowedRate {
+                bytes_per_sec: 1_000,
+                eta_ms: Some(8_000)
+            }
+        );
+
+        // 9th sample evicts slot 0: 7 * 1_000 + 9_000 = 16_000 bytes over 8_000 ms => 2_000 B/s.
+        cursor += 9_000;
+        t += 1_000;
+        ring.observe(cursor, t);
+        assert_eq!(ring.sample_count(), 8);
+        assert_eq!(
+            ring.compute(4_000),
+            WindowedRate {
+                bytes_per_sec: 2_000,
+                eta_ms: Some(2_000)
+            }
+        );
+
+        // Cursor reset (`cursor_bytes < prev_bytes` with positive dt) clears stale samples and re-anchors.
+        t += 1_000;
+        ring.observe(100, t);
+        assert_eq!(ring.sample_count(), 0);
+        assert_eq!(
+            ring.compute(1_000),
+            WindowedRate {
+                bytes_per_sec: 0,
+                eta_ms: None
+            }
+        );
+        t += 1_000;
+        ring.observe(600, t);
+        assert_eq!(ring.sample_count(), 1);
+        assert_eq!(
+            ring.compute(1_000),
+            WindowedRate {
+                bytes_per_sec: 500,
+                eta_ms: Some(2_000)
+            }
+        );
+
+        // u64::MAX saturation in RateWindow bps and ETA (plus zero-dt record_delta ignored).
+        let mut extreme_bps = RateWindow::new();
+        extreme_bps.record_delta(u64::MAX, 0);
+        assert_eq!(extreme_bps.sample_count(), 0);
+        extreme_bps.record_delta(u64::MAX, 1);
+        assert_eq!(extreme_bps.sample_count(), 1);
+        let fast = extreme_bps.compute(0);
+        assert_eq!(fast.bytes_per_sec, u64::MAX);
+        assert_eq!(fast.eta_ms, Some(0));
+
+        let mut extreme_eta = RateWindow::new();
+        extreme_eta.record_delta(1, u64::MAX);
+        let slow = extreme_eta.compute(u64::MAX);
+        assert_eq!(slow.bytes_per_sec, 0);
+        assert_eq!(slow.eta_ms, Some(u64::MAX));
     }
 }

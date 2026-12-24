@@ -49,12 +49,14 @@ pub use boot::{
 #[cfg(any(test, feature = "test-utils"))]
 pub use boot::{TestBootReadySender, test_boot_waiter_pair};
 use config::ConfigManager;
+#[cfg(test)]
+use jobs::TestRebuildGate;
 use jobs::{JobRegistry, run_idle_clear};
 pub use mailbox::{
     AttachedVdevBinding, AuthorizedAction, CoordHandle, CoordMsg, CoordRpcError, ExecuteOutcome,
     IoReply, QueueBridge, VdevOp,
 };
-use mailbox::{DoorbellChannel, EventfdDoorbell, wake_doorbell};
+use mailbox::{CloseOnDrop, DoorbellChannel, EventfdDoorbell, wake_doorbell};
 use peek::TransitionTracker;
 pub use peek::{CoreSnapshot, PeekHandle};
 
@@ -81,6 +83,7 @@ pub fn spawn_with_options(devices: Vec<PathBuf>, opts: StartOptions) -> Result<C
     let join = std::thread::Builder::new()
         .name("ferraid-coord".into())
         .spawn(move || {
+            let _close_guard = CloseOnDrop::new(Arc::clone(&thread_channel));
             let res = run(
                 devices,
                 opts,
@@ -146,6 +149,8 @@ pub(crate) struct BootContext {
     pub(crate) external_intent_policy: ferraid_core::array::ExternalIntentErrorPolicy,
     pub(crate) rebuild_checkpoint_bytes: u64,
     pub(crate) rebuild_checkpoint_interval: Duration,
+    #[cfg(test)]
+    pub(crate) test_rebuild_gate: Option<TestRebuildGate>,
 }
 
 /// Error returned by [`CoordState::run_offload`] when the offloaded blocking
@@ -717,6 +722,13 @@ fn run(
         boot.core.intent_degraded_count(),
     );
 
+    let jobs = JobRegistry::new(granule_size, region_size);
+    #[cfg(test)]
+    if let Some(gate) = boot.boot_ctx.test_rebuild_gate.clone() {
+        jobs.rebuild
+            .set_test_step_gate(Some((gate, channel.doorbell())));
+    }
+
     let state = Rc::new(CoordState {
         core: boot.core,
         exe: Rc::clone(&exe),
@@ -725,7 +737,7 @@ fn run(
         inflight: Rc::new(Cell::new(0usize)),
         config: boot.config,
         members: RefCell::new(boot.members),
-        jobs: JobRegistry::new(granule_size, region_size),
+        jobs,
         transitions,
         boot: boot.boot_ctx,
         peek: peek.clone(),
@@ -797,5 +809,6 @@ fn run(
 
     drop(hk_task);
     peek.mark_stopped();
+    channel.close();
     loop_res
 }

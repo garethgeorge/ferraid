@@ -1,0 +1,20 @@
+[package]
+name = "ferraid-fuzz"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[test]]
+name = "bolero_targets"
+path = "tests/bolero_targets.rs"
+
+[dependencies]
+
+[dev-dependencies]
+arbitrary = { workspace = true }
+bolero = { workspace = true }
+ferraid-core = { workspace = true }
+ferraid-datapath = { workspace = true }
+ferraid-sim = { path = "../ferraid-sim" }
+tempfile = { workspace = true }

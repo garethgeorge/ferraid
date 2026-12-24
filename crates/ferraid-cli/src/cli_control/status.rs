@@ -334,27 +334,25 @@ pub fn cmd_pool_list(
     render_pool_list(&pools, style)
 }
 
-/// Plain-TTY / piped fallback for `ferraid top --plain`.
-pub(super) fn run_watch_plain_with_io<W: Write>(
-    admin_sock: &Path,
-    mon_sock: &Path,
-    interval_ms: u64,
-    json: bool,
-    out: &mut W,
-) -> Result<ExitClass> {
-    run_watch_plain_with_polls(admin_sock, mon_sock, interval_ms, json, None, out)
+pub(super) const WATCH_INTERVAL_MIN_MS: u64 = 1_000;
+pub(super) const WATCH_INTERVAL_MAX_MS: u64 = 60_000;
+
+/// Clamp a watch polling interval (in milliseconds) to `[1_000, 60_000]`.
+pub(super) fn clamp_watch_interval_ms(interval_ms: u64) -> u64 {
+    interval_ms.clamp(WATCH_INTERVAL_MIN_MS, WATCH_INTERVAL_MAX_MS)
 }
 
-pub(super) fn run_watch_plain_with_polls<W: Write>(
+/// Plain-TTY / piped fallback for `ferraid top --plain` with an explicit poll
+/// interval (pass `Duration::ZERO` in unit tests to skip real sleeps).
+pub(super) fn run_watch_plain_with_interval<W: Write>(
     admin_sock: &Path,
     mon_sock: &Path,
-    interval_ms: u64,
+    interval: Duration,
     json: bool,
     max_polls: Option<usize>,
     out: &mut W,
 ) -> Result<ExitClass> {
     let client = IpcClient::connect_read_only(admin_sock, mon_sock)?;
-    let interval = Duration::from_millis(interval_ms.clamp(1_000, 60_000));
     let mut sampler = TelemetrySampler::default();
     let mut polls: usize = 0;
     let mut next_tick = Instant::now();
@@ -403,11 +401,13 @@ pub(super) fn run_watch_plain_with_polls<W: Write>(
         if max_polls.is_some_and(|max| polls >= max) {
             break;
         }
-        next_tick += interval;
-        if let Some(rem) = next_tick.checked_duration_since(Instant::now()) {
-            std::thread::sleep(rem);
-        } else {
-            next_tick = Instant::now();
+        if !interval.is_zero() {
+            next_tick += interval;
+            if let Some(rem) = next_tick.checked_duration_since(Instant::now()) {
+                std::thread::sleep(rem);
+            } else {
+                next_tick = Instant::now();
+            }
         }
     }
     Ok(ExitClass::Ok)
@@ -449,6 +449,30 @@ pub(super) fn cmd_top_with_io<W: Write>(
     host_config_dirs: &[PathBuf],
     out: &mut W,
 ) -> Result<ExitClass> {
+    let clamped_ms = clamp_watch_interval_ms(interval_ms);
+    cmd_top_with_interval(
+        pool,
+        Duration::from_millis(clamped_ms),
+        plain,
+        color,
+        json,
+        run_dir,
+        host_config_dirs,
+        out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn cmd_top_with_interval<W: Write>(
+    pool: Option<&str>,
+    interval: Duration,
+    plain: bool,
+    color: ColorMode,
+    json: bool,
+    run_dir: Option<&Path>,
+    host_config_dirs: &[PathBuf],
+    out: &mut W,
+) -> Result<ExitClass> {
     let run_dir = resolve_run_dir(run_dir);
     let pools = discover_local_pools(&run_dir, host_config_dirs);
     let target = resolve_live_pool_from(&pools, pool, true)?;
@@ -461,13 +485,21 @@ pub(super) fn cmd_top_with_io<W: Write>(
             .iter()
             .position(|p| p.pool_guid == target.pool_guid)
             .unwrap_or(0);
+        let interval_ms = u64::try_from(interval.as_millis()).unwrap_or(u64::MAX);
         crate::tui::run_tui(&all_live, initial_idx, interval_ms, style.color)?;
         return Ok(ExitClass::Ok);
     }
     #[cfg(not(feature = "tui"))]
     let _ = (plain, color);
 
-    run_watch_plain_with_io(&target.admin_sock, &target.mon_sock, interval_ms, json, out)
+    run_watch_plain_with_interval(
+        &target.admin_sock,
+        &target.mon_sock,
+        interval,
+        json,
+        None,
+        out,
+    )
 }
 
 /// `ferraid status [pool] [--all] [--scan-disks] [--plain] [--color ...] [--json]`
