@@ -1,0 +1,26 @@
+36 25 8:0 / /mnt/data\040ol :1 - e~t4ext4 /dev/sda1 rw,errors=remount-ro
+42 25 2:0 / /mnt/nvmYe e - btrfs  /dev/sda1 o
+42 25 2:0 / /mnt/nvmYe e - btrfs  /dev/sda2 rw,e-ro
+84 25 259:0 / /mnt/nt-ro
+42 25 2:0 /  2:0 / /mnt/nvmYe e - btrfs  /dev/sda1 rw,e-ro
+84 25 259:0 / /mnt/nvme e - rfs  /dev/sda1 o
+42 ountn 2:0 / /mnt/nvmYe e - btrfs  /dev/sda1 rw,e-ro
+84 25 259:0 / /mnt/nvme e - btrfs /dev/sda×
+
+
+ˆfs  /dev/sda1 rw,e-ro
+84 25 259:0 / /mnt/nvme e - rfs  /dev/sda1 o
+42 ountn 2:0 / /mnt/nvmYe e…/mnt/nvmYe e - btfs  /dev/sda1 o
+42 ountn 2:0 / /mnt/nvmYe e - btrfs  /dev/sda1 rw,e-ro
+84 25 259:0 / /mnt/nvme e - rfs  /dev/sda1 o
+42 ountn 2:0 / /mnt/nvmYe e - btrfs  /dev/sda1 rw,e-ro
+84 25 259:0 / /mnt/nvme e - btrfs /dev/sda×
+
+
+ˆfs  /dev/sda1 rw,e-ro
+84 25 259:0 / /mnt/nvme e - rfs  /dev/sda1 o
+42 ountn 2:0 / /mnt/nvmYe e - btrfs  /dev/sda1 rw,e-ro
+84 25 259:0 / /mnt/nvme e - btrfs /dev/sda×
+
+
+Óssd

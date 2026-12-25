@@ -92,7 +92,7 @@ fuzz: fuzz-smoke fuzz-smoke-asan
 
 # Fast Tier-1 smoke (shares target/test-opt/ with sim_soak + sim_pool_lifecycle)
 sim-smoke *args:
-    cargo run --profile test-opt -p ferraid-sim --bin ferraid-sim -- --suite all --profile smoke --iters 20 {{args}}
+    cargo run --profile test-opt -p ferraid-sim --bin ferraid-sim -- --suite all --profile smoke --iters 20 --jobs $(nproc) {{args}}
 
 # Regenerate deterministic checked-in host Bolero seeds
 sim-emit-seeds:
@@ -104,11 +104,11 @@ sim-repro seed *args:
 
 # Multi-core timed simulation exploration (--duration accepts ms/s/m/h or bare seconds)
 sim-explore *args:
-    cargo run --release -p ferraid-sim --bin ferraid-sim -- --suite all --profile standard --duration 10m --jobs 4 {{args}}
+    cargo run --release -p ferraid-sim --bin ferraid-sim -- --suite all --profile standard --duration 10m --jobs $(nproc) {{args}}
 
 # Heavy deep soak across all simulation suites
 sim-deep *args:
-    cargo run --release -p ferraid-sim --bin ferraid-sim -- --suite all --profile deep --iters 500 --jobs 4 {{args}}
+    cargo run --release -p ferraid-sim --bin ferraid-sim -- --suite all --profile deep --iters 500 --jobs $(nproc) {{args}}
 
 # 8 falsifiability canaries (each compiled independently into tests/sim_canaries.rs)
 sim-canaries:
@@ -126,8 +126,8 @@ sim-canaries:
 
 # Full Tier 2b gate: standard sweep + parity 2000 + assemble 150 + 8 canaries
 sim:
-    cargo run --release -p ferraid-sim --bin ferraid-sim -- --suite all --profile standard --iters 100 --jobs 4
-    cargo run --release -p ferraid-sim --bin ferraid-sim -- --suite parity --iters 2000 --jobs 4
+    cargo run --release -p ferraid-sim --bin ferraid-sim -- --suite all --profile standard --iters 100 --jobs $(nproc)
+    cargo run --release -p ferraid-sim --bin ferraid-sim -- --suite parity --iters 2000 --jobs $(nproc)
     FERRAID_ASSEMBLE_ITERS=150 cargo test --profile test-opt -p ferraid-datapath --lib disk::assemble::tests::sim_assemble_for_daemon_and_resume_candidates -- --exact
     just sim-canaries
 

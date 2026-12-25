@@ -1087,8 +1087,10 @@ cmd_cov() {
   if [ "$checked_in_only" -eq 1 ]; then
     cd "$REPO_DIR"
     if [ "$pkg" = "ferraid-fuzz" ]; then
-      # ferraid-fuzz has no production src/ of its own; run --no-report then
-      # cargo llvm-cov report so workspace dependency crates are displayed.
+      # ferraid-fuzz has no production src/ of its own; clear stale profile files
+      # so consecutive calls stay isolated while keeping compiled artifacts warm,
+      # then run --no-report + report so workspace dependency crates are shown.
+      rm -f "$REPO_DIR/target/llvm-cov-target"/*.profraw "$REPO_DIR/target/llvm-cov-target"/*.profdata
       BOLERO_RANDOM_ITERATIONS=0 cargo llvm-cov \
         --package "$pkg" \
         "${target_selector[@]}" \
