@@ -456,11 +456,93 @@ impl LiveJobSnapshot {
     }
 }
 
-/// One in-flight background operation: its full [`LiveJobSnapshot`], daemon
-/// wall-clock `elapsed_ms`, worker-computed 8-sample [`WindowedRate`], and
-/// cooperative control state (`paused`, `cancellable`).
+/// Unique per-boot handle identifying one background job instance: its
+/// [`OpKind`], the worker's per-boot identifier (`boot_id`), and the monotonic
+/// per-boot sequence number (`job_id`, starting at `1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobHandle {
+    pub kind: OpKind,
+    pub boot_id: u64,
+    pub job_id: u64,
+}
+
+impl JobHandle {
+    pub const fn new(kind: OpKind, boot_id: u64, job_id: u64) -> Self {
+        Self {
+            kind,
+            boot_id,
+            job_id,
+        }
+    }
+}
+
+/// Single-poll classification of a tracked [`JobHandle`] against an observed
+/// `(boot_id, ArrayStatus)` snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobPollStatus<'a> {
+    Running(&'a OpProgress),
+    Completed(&'a CompletedJob),
+}
+
+/// Typed error returned by [`ArrayStatus::poll_job`] when a tracked
+/// [`JobHandle`] can no longer be matched cleanly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobPollError {
+    BootIdChanged {
+        handle: JobHandle,
+        observed_boot_id: u64,
+    },
+    Superseded {
+        handle: JobHandle,
+        by_job_id: u64,
+    },
+    Missing {
+        handle: JobHandle,
+    },
+}
+
+impl fmt::Display for JobPollError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::BootIdChanged {
+                handle,
+                observed_boot_id,
+            } => write!(
+                f,
+                "worker restarted while waiting for {} job #{} (boot_id changed from {} to {})",
+                handle.kind.name(),
+                handle.job_id,
+                handle.boot_id,
+                observed_boot_id
+            ),
+            Self::Superseded { handle, by_job_id } => write!(
+                f,
+                "{} job #{} was superseded by job #{} without a recorded summary \
+                 (re-check with `ferraid status`)",
+                handle.kind.name(),
+                handle.job_id,
+                by_job_id
+            ),
+            Self::Missing { handle } => write!(
+                f,
+                "{} job #{} ended without a matching summary (see the daemon log)",
+                handle.kind.name(),
+                handle.job_id
+            ),
+        }
+    }
+}
+
+impl std::error::Error for JobPollError {}
+
+/// One in-flight background operation: its `(boot_id, job_id)` identity, full
+/// [`LiveJobSnapshot`], daemon wall-clock `elapsed_ms`, worker-computed
+/// 8-sample [`WindowedRate`], and cooperative control state (`paused`,
+/// `cancellable`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpProgress {
+    pub boot_id: u64,
+    pub job_id: u64,
     pub snapshot: LiveJobSnapshot,
     pub elapsed_ms: u64,
     #[serde(default)]
@@ -475,6 +557,11 @@ impl OpProgress {
     /// Which background operation this progress entry belongs to.
     pub fn kind(&self) -> OpKind {
         self.snapshot.kind()
+    }
+
+    /// Unique `(kind, boot_id, job_id)` handle of this in-flight job.
+    pub fn handle(&self) -> JobHandle {
+        JobHandle::new(self.kind(), self.boot_id, self.job_id)
     }
 
     /// Typed progress cursor/total of this job.
@@ -580,6 +667,8 @@ impl fmt::Display for JobTerminalState {
 /// [`ArrayStatus::ops`] always sees its outcome.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompletedJob {
+    pub boot_id: u64,
+    pub job_id: u64,
     pub outcome: JobOutcome,
     pub terminal: JobTerminalState,
     pub duration_ms: u64,
@@ -597,6 +686,11 @@ impl CompletedJob {
             JobOutcome::Recovery { .. } => OpKind::Recovery,
             JobOutcome::IdleClear { .. } => OpKind::IdleClear,
         }
+    }
+
+    /// Unique `(kind, boot_id, job_id)` handle of this completed job.
+    pub fn handle(&self) -> JobHandle {
+        JobHandle::new(self.kind(), self.boot_id, self.job_id)
     }
 
     /// True iff the job ran to completion without cancellation, interruption,
@@ -794,9 +888,50 @@ impl ArrayStatus {
         self.ops.iter().find(|o| o.kind() == kind)
     }
 
+    /// The in-flight operation matching exact `handle` (`kind`, `boot_id`,
+    /// `job_id`), if it is still running.
+    pub fn op_by_handle(&self, handle: JobHandle) -> Option<&OpProgress> {
+        self.ops.iter().find(|o| o.handle() == handle)
+    }
+
     /// The most recently completed operation of `kind`, if any.
     pub fn last_job(&self, kind: OpKind) -> Option<&CompletedJob> {
         self.recent_jobs.iter().find(|j| j.kind() == kind)
+    }
+
+    /// The completed operation matching exact `handle` (`kind`, `boot_id`,
+    /// `job_id`) in `recent_jobs`, if present.
+    pub fn job_by_handle(&self, handle: JobHandle) -> Option<&CompletedJob> {
+        self.recent_jobs.iter().find(|j| j.handle() == handle)
+    }
+
+    /// Classify the state of a tracked `handle` against an observed
+    /// `(observed_boot_id, self)` snapshot, failing explicitly on `boot_id`
+    /// change or missing / superseded `job_id`.
+    pub fn poll_job(
+        &self,
+        observed_boot_id: u64,
+        handle: JobHandle,
+    ) -> Result<JobPollStatus<'_>, JobPollError> {
+        if observed_boot_id != handle.boot_id {
+            return Err(JobPollError::BootIdChanged {
+                handle,
+                observed_boot_id,
+            });
+        }
+        if let Some(op) = self.op_by_handle(handle) {
+            return Ok(JobPollStatus::Running(op));
+        }
+        if let Some(done) = self.job_by_handle(handle) {
+            return Ok(JobPollStatus::Completed(done));
+        }
+        if let Some(other) = self.op(handle.kind) {
+            return Err(JobPollError::Superseded {
+                handle,
+                by_job_id: other.job_id,
+            });
+        }
+        Err(JobPollError::Missing { handle })
     }
 
     /// Cumulative IO error counts `(read_errors, write_errors, intent_errors)`
@@ -937,6 +1072,8 @@ mod tests {
         let aborted = terminal.is_aborted();
         let done = terminal.is_ok();
         CompletedJob {
+            boot_id: 1,
+            job_id: 100 + seq,
             outcome: JobOutcome::Scrub {
                 report: ScrubReport {
                     progress: Progress {
@@ -960,6 +1097,8 @@ mod tests {
 
     fn mk_recovery(unrecoverable: u64) -> CompletedJob {
         CompletedJob {
+            boot_id: 1,
+            job_id: 1,
             outcome: JobOutcome::Recovery {
                 report: RecoveryReport {
                     progress: Progress {
@@ -984,6 +1123,8 @@ mod tests {
     fn mk_rebuild(cursor: u64, terminal: JobTerminalState) -> CompletedJob {
         let done = terminal.is_ok();
         CompletedJob {
+            boot_id: 1,
+            job_id: 2,
             outcome: JobOutcome::Rebuild {
                 disk: "d1".into(),
                 dev_path: "/dev/sde".into(),
@@ -1009,6 +1150,8 @@ mod tests {
         let aborted = terminal.is_aborted();
         let done = terminal.is_ok();
         CompletedJob {
+            boot_id: 1,
+            job_id: 3,
             outcome: JobOutcome::Verify {
                 report: VerifyReport {
                     progress: Progress {
@@ -1032,6 +1175,8 @@ mod tests {
 
     fn mk_idle_clear(cleared: u64, terminal: JobTerminalState) -> CompletedJob {
         CompletedJob {
+            boot_id: 1,
+            job_id: 200 + cleared,
             outcome: JobOutcome::IdleClear {
                 cleared_regions: cleared,
             },
@@ -1159,6 +1304,8 @@ mod tests {
     #[test]
     fn op_progress_helpers_and_roundtrip() {
         let op = OpProgress {
+            boot_id: 77,
+            job_id: 5,
             snapshot: LiveJobSnapshot::Verify(VerifyReport {
                 progress: Progress {
                     kind: OpKind::Verify,
@@ -1181,6 +1328,7 @@ mod tests {
             cancellable: true,
         };
         assert_eq!(op.kind(), OpKind::Verify);
+        assert_eq!(op.handle(), JobHandle::new(OpKind::Verify, 77, 5));
         assert_eq!(op.progress().cursor, 12);
         assert_eq!(op.mismatched_granules(), Some(2));
         assert_eq!(op.repaired_parity(), None);
@@ -1189,6 +1337,72 @@ mod tests {
         let json = serde_json::to_string(&op).unwrap();
         let back: OpProgress = serde_json::from_str(&json).unwrap();
         assert_eq!(back, op);
+
+        // Exact handle lookups reject mismatched boot_id, job_id, or kind.
+        let completed = mk_scrub(7, JobTerminalState::Succeeded);
+        let st = ArrayStatus {
+            array_name: "tank".into(),
+            array_guid: Guid::ZERO,
+            config_seqno: 1,
+            state: ArrayState::Healthy,
+            stats: ArrayStats::default(),
+            dirty_regions: 0,
+            members: Vec::new(),
+            ops: vec![op.clone()],
+            recent_jobs: vec![completed.clone()],
+            granule_size: 4096,
+            region_size: 65536,
+            parity_cover: 65536,
+            metadata: MetadataStatus::default(),
+            read_only: false,
+            intent_degraded_members: Vec::new(),
+            warnings: Vec::new(),
+        };
+        assert_eq!(st.op_by_handle(op.handle()), Some(&op));
+        assert_eq!(st.op_by_handle(JobHandle::new(OpKind::Verify, 78, 5)), None);
+        assert_eq!(st.op_by_handle(JobHandle::new(OpKind::Verify, 77, 6)), None);
+        assert_eq!(st.op_by_handle(JobHandle::new(OpKind::Scrub, 77, 5)), None);
+        assert_eq!(st.job_by_handle(completed.handle()), Some(&completed));
+        assert_eq!(
+            st.job_by_handle(JobHandle::new(OpKind::Scrub, 2, completed.job_id)),
+            None
+        );
+        assert_eq!(
+            st.job_by_handle(JobHandle::new(OpKind::Scrub, 1, completed.job_id + 1)),
+            None
+        );
+
+        // `poll_job` classifies Running, Completed, BootIdChanged, Superseded, and Missing.
+        assert_eq!(
+            st.poll_job(77, op.handle()),
+            Ok(JobPollStatus::Running(&op))
+        );
+        assert_eq!(
+            st.poll_job(1, completed.handle()),
+            Ok(JobPollStatus::Completed(&completed))
+        );
+        assert_eq!(
+            st.poll_job(78, op.handle()),
+            Err(JobPollError::BootIdChanged {
+                handle: op.handle(),
+                observed_boot_id: 78,
+            })
+        );
+        let superseded_handle = JobHandle::new(OpKind::Verify, 77, 4);
+        assert_eq!(
+            st.poll_job(77, superseded_handle),
+            Err(JobPollError::Superseded {
+                handle: superseded_handle,
+                by_job_id: 5,
+            })
+        );
+        let missing_handle = JobHandle::new(OpKind::Scrub, 1, 999);
+        assert_eq!(
+            st.poll_job(1, missing_handle),
+            Err(JobPollError::Missing {
+                handle: missing_handle,
+            })
+        );
     }
 
     #[test]

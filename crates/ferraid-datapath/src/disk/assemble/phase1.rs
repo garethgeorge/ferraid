@@ -22,7 +22,8 @@ use crate::disk::identity_bind::{
 };
 use crate::disk::probe::{ProbeOptions, ProbedConfigSlice, ProbedDisk};
 use crate::disk::select::{
-    PoolLocality, SelectPoolOptions, SelectedPool, classify_pool_locality, select_pool,
+    PoolLocality, PoolSelectError, SelectPoolOptions, SelectedPool, classify_pool_locality,
+    select_pool,
 };
 
 /// Lockless read-only pool snapshot produced by Phase 1 consensus and
@@ -78,23 +79,42 @@ pub(super) fn phase1_inspect_pool(
 
     let array_guid = selected.array_guid;
     let locality = classify_pool_locality(array_guid, &host_dirs);
-    if locality == PoolLocality::Foreign && !opts.allow_foreign {
-        let dirs_desc = host_dirs
-            .iter()
-            .map(|d| d.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let pool_name = selected.best_meta.array_name.to_string();
-        let detail = format!(
-            "pool '{pool_name}' ({array_guid}) is FOREIGN (no {CONFIG_IMG_FILENAME} in [{dirs_desc}]); \
-             run `ferraid pool import {pool_name}` to import it before starting"
-        );
-        return Err(AssembleError::ForeignPool {
-            pool_name,
-            pool_guid: array_guid,
-            detail,
+    if !opts.allow_foreign {
+        match locality {
+            PoolLocality::Local => {}
+            PoolLocality::Foreign => {
+                let dirs_desc = host_dirs
+                    .iter()
+                    .map(|d| d.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let pool_name = selected.best_meta.array_name.to_string();
+                let detail = format!(
+                    "pool '{pool_name}' ({array_guid}) is FOREIGN (no {CONFIG_IMG_FILENAME} in [{dirs_desc}]); \
+                     run `ferraid pool import {pool_name}` to import it before starting"
+                );
+                return Err(AssembleError::ForeignPool {
+                    pool_name,
+                    pool_guid: array_guid,
+                    detail,
+                }
+                .into());
+            }
+            PoolLocality::LocalCorrupt => {
+                let dirs_desc = host_dirs
+                    .iter()
+                    .map(|d| d.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let pool_name = selected.best_meta.array_name.to_string();
+                return Err(PoolSelectError::Corrupt(format!(
+                    "pool '{pool_name}' ({array_guid}) has corrupt or empty local {CONFIG_IMG_FILENAME} \
+                     in [{dirs_desc}] (zero valid host replicas matching pool GUID); \
+                     inspect with `ferraid inspect-config` or re-import with `ferraid pool import --force {pool_name}`"
+                ))
+                .into());
+            }
         }
-        .into());
     }
 
     let (meta, seqno) = phase1_lockless_consensus(

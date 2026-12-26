@@ -16,10 +16,16 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use ferraid_core::array::{DiskHealth, OpKind};
+use ferraid_core::config_store::{ConfigMirror, ReplicaId};
 use ferraid_core::disk_ref::DiskRef;
-use ferraid_core::meta::{MemberState, PayloadPartUuid};
+use ferraid_core::file_dev::FileDev;
+use ferraid_core::meta::{
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, MemberMeta,
+    MemberRole, MemberState, PayloadPartUuid, PoolGuid, PoolName,
+};
+use ferraid_core::parity::{DataSlot, ParityKind};
 use ferraid_proto::rpc::{ConfirmFlags, JobAction, PlanAction};
-use ferraid_proto::status::{ArrayState, CompletedJob, JobTerminalState};
+use ferraid_proto::status::{ArrayState, CompletedJob, JobOutcome, JobTerminalState};
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
 use rand_chacha::rand_core::SeedableRng;
@@ -31,9 +37,15 @@ use super::tests::{
     read_vdev, stop_clean, wait_rebuild_done, write_vdev,
 };
 use super::{CoordHandle, spawn_with_options};
-use crate::disk::host_config::CONFIG_IMG_FILENAME;
+use crate::disk::device::{ReadWrite, open_exclusive_backing};
+use crate::disk::host_config::{CONFIG_IMG_FILENAME, pool_intent_path};
+use crate::disk::member_format::{
+    commit_gpt_member, format_host_intent_file, generate_guid, intent_params_with_epoch,
+    placement_tail_policy, plan_gpt_member,
+};
+use crate::disk::rebuild_state::rebuild_state_path;
 use crate::io::uring_dev::UringReactor;
-use crate::test_support::make_sparse;
+use crate::test_support::{make_sparse, tempdir};
 
 const DISK_LEN: u64 = 4 << 20;
 const REGION_SIZE: u64 = 16 << 10;
@@ -144,9 +156,16 @@ fn run_one_seed(seed: u64, ops: usize) {
                     .members
                     .iter()
                     .any(|m| m.label() == labels[v] && m.health == DiskHealth::Failed);
-                if v_is_failed && failed_labels.len() > 1 {
-                    assert!(rc < 0, "write to failed vdev {v} with >1 failed must fail");
-                } else if rc >= 0 {
+                if v_is_failed {
+                    assert!(
+                        rc < 0,
+                        "seed {seed:#x} step {step}: write to failed vdev {v} must fail, got {rc}"
+                    );
+                } else {
+                    assert_eq!(
+                        rc, BLOCK as i32,
+                        "seed {seed:#x} step {step}: write to healthy vdev {v} must succeed, got {rc}"
+                    );
                     shadows[v][blk * BLOCK..(blk + 1) * BLOCK].fill(fill);
                 }
             }
@@ -165,7 +184,22 @@ fn run_one_seed(seed: u64, ops: usize) {
             // Guest flush (5%).
             55..=59 => {
                 let v = rng.random_range(0..2usize);
-                let _ = flush_vdev(&handle, v);
+                let rc = flush_vdev(&handle, v);
+                let v_is_failed = st
+                    .members
+                    .iter()
+                    .any(|m| m.label() == labels[v] && m.health == DiskHealth::Failed);
+                if v_is_failed {
+                    assert!(
+                        rc < 0,
+                        "seed {seed:#x} step {step}: flush on failed vdev {v} must fail, got {rc}"
+                    );
+                } else {
+                    assert!(
+                        rc >= 0,
+                        "seed {seed:#x} step {step}: flush on healthy vdev {v} must succeed, got {rc}"
+                    );
+                }
             }
             // Fail one healthy disk if array is currently healthy (8%).
             60..=67 => {
@@ -186,61 +220,64 @@ fn run_one_seed(seed: u64, ops: usize) {
                 {
                     let idx = labels.iter().position(|&l| l == target_label).unwrap();
                     if rng.random_bool(0.4) {
-                        // Self-reattach.
-                        if handle.reattach(target_label.clone()).is_ok() {
-                            let rep = wait_rebuild_done(&handle);
-                            assert_eq!(rep.terminal, JobTerminalState::Succeeded);
-                        }
+                        // Self-reattach must succeed when target is failed & idle.
+                        handle.reattach(target_label.clone()).unwrap_or_else(|e| {
+                            panic!(
+                                "seed {seed:#x} step {step}: reattach {target_label} failed: {e}"
+                            )
+                        });
+                        let rep = wait_rebuild_done(&handle);
+                        assert_eq!(rep.terminal, JobTerminalState::Succeeded);
                     } else {
-                        // Replace with fresh sparse spare.
+                        // Replace with fresh sparse spare must succeed when target is failed & idle.
                         spare_counter += 1;
                         let spare = fx
                             ._dir
                             .path()
                             .join(format!("fuzz_sp_{seed:x}_{spare_counter}.img"));
                         make_sparse(&spare, DISK_LEN);
-                        if handle.replace(target_label.clone(), spare.clone()).is_ok() {
-                            // Optionally exercise pause/resume/cancel mid-flight.
-                            let rep = match rng.random_range(0..4u8) {
-                                1 => {
-                                    let _ =
-                                        handle.job_control_rpc(OpKind::Rebuild, JobAction::Pause);
-                                    let _ =
-                                        handle.job_control_rpc(OpKind::Rebuild, JobAction::Resume);
-                                    let rep = wait_rebuild_done(&handle);
-                                    assert!(
-                                        matches!(
-                                            rep.terminal,
-                                            JobTerminalState::Succeeded
-                                                | JobTerminalState::Cancelled
-                                        ),
-                                        "unexpected rebuild outcome: {rep:?}"
-                                    );
-                                    rep
-                                }
-                                2 => {
-                                    let _ =
-                                        handle.job_control_rpc(OpKind::Rebuild, JobAction::Cancel);
-                                    let rep = wait_rebuild_done(&handle);
-                                    assert!(
-                                        matches!(
-                                            rep.terminal,
-                                            JobTerminalState::Succeeded
-                                                | JobTerminalState::Cancelled
-                                        ),
-                                        "unexpected cancel rebuild outcome: {rep:?}"
-                                    );
-                                    rep
-                                }
-                                _ => {
-                                    let rep = wait_rebuild_done(&handle);
-                                    assert_eq!(rep.terminal, JobTerminalState::Succeeded);
-                                    rep
-                                }
-                            };
-                            if rep.terminal == JobTerminalState::Succeeded {
-                                disk_paths[idx] = spare;
+                        handle
+                            .replace(target_label.clone(), spare.clone())
+                            .unwrap_or_else(|e| {
+                                panic!(
+                                    "seed {seed:#x} step {step}: replace {target_label} failed: {e}"
+                                )
+                            });
+                        // Optionally exercise pause/resume/cancel mid-flight.
+                        let rep = match rng.random_range(0..4u8) {
+                            1 => {
+                                let _ = handle.job_control_rpc(OpKind::Rebuild, JobAction::Pause);
+                                let _ = handle.job_control_rpc(OpKind::Rebuild, JobAction::Resume);
+                                let rep = wait_rebuild_done(&handle);
+                                assert!(
+                                    matches!(
+                                        rep.terminal,
+                                        JobTerminalState::Succeeded | JobTerminalState::Cancelled
+                                    ),
+                                    "unexpected rebuild outcome: {rep:?}"
+                                );
+                                rep
                             }
+                            2 => {
+                                let _ = handle.job_control_rpc(OpKind::Rebuild, JobAction::Cancel);
+                                let rep = wait_rebuild_done(&handle);
+                                assert!(
+                                    matches!(
+                                        rep.terminal,
+                                        JobTerminalState::Succeeded | JobTerminalState::Cancelled
+                                    ),
+                                    "unexpected cancel rebuild outcome: {rep:?}"
+                                );
+                                rep
+                            }
+                            _ => {
+                                let rep = wait_rebuild_done(&handle);
+                                assert_eq!(rep.terminal, JobTerminalState::Succeeded);
+                                rep
+                            }
+                        };
+                        if rep.terminal == JobTerminalState::Succeeded {
+                            disk_paths[idx] = spare;
                         }
                     }
                 }
@@ -254,15 +291,34 @@ fn run_one_seed(seed: u64, ops: usize) {
                     } else {
                         OpKind::Scrub
                     };
-                    if handle.scrub_or_verify(verify_only).is_ok() {
-                        if rng.random_bool(0.35) {
-                            let _ = handle.job_control_rpc(op, JobAction::Pause);
-                            let _ = handle.job_control_rpc(op, JobAction::Resume);
-                        }
-                        if rng.random_bool(0.25) {
-                            let _ = handle.job_control_rpc(op, JobAction::Cancel);
-                        }
-                        let _ = wait_job_done(&handle, op);
+                    handle.scrub_or_verify(verify_only).unwrap_or_else(|e| {
+                        panic!("seed {seed:#x} step {step}: start {op:?} failed: {e}")
+                    });
+                    if rng.random_bool(0.35) {
+                        let _ = handle.job_control_rpc(op, JobAction::Pause);
+                        let _ = handle.job_control_rpc(op, JobAction::Resume);
+                    }
+                    let cancelled = rng.random_bool(0.25);
+                    if cancelled {
+                        let _ = handle.job_control_rpc(op, JobAction::Cancel);
+                    }
+                    let rep = wait_job_done(&handle, op).unwrap_or_else(|| {
+                        panic!("seed {seed:#x} step {step}: missing {op:?} report")
+                    });
+                    if cancelled {
+                        assert!(
+                            matches!(
+                                rep.terminal,
+                                JobTerminalState::Succeeded | JobTerminalState::Cancelled
+                            ),
+                            "seed {seed:#x} step {step}: unexpected {op:?} outcome: {rep:?}"
+                        );
+                    } else {
+                        assert_eq!(
+                            rep.terminal,
+                            JobTerminalState::Succeeded,
+                            "seed {seed:#x} step {step}: uncancelled {op:?} must succeed: {rep:?}"
+                        );
                     }
                 }
             }
@@ -316,9 +372,7 @@ fn run_one_seed(seed: u64, ops: usize) {
             .unwrap();
         assert!(matches!(
             exec,
-            ExecuteOutcome::Accepted {
-                job: Some(OpKind::Rebuild)
-            }
+            ExecuteOutcome::Accepted { job } if job.kind == OpKind::Rebuild && job.job_id >= 1
         ));
         let rep = wait_rebuild_done(&handle);
         assert_eq!(rep.terminal, JobTerminalState::Succeeded);
@@ -328,15 +382,23 @@ fn run_one_seed(seed: u64, ops: usize) {
     // Verify shadow + clean read-only verify + clean shutdown + reboot shadow check.
     verify_shadow(&handle, &shadows, &[0, 1]);
     handle.settle().unwrap();
-    if handle.scrub_or_verify(true).is_ok() {
-        let rep = wait_job_done(&handle, OpKind::Verify).expect("verify report");
-        assert_eq!(rep.terminal, JobTerminalState::Succeeded);
-        if let ferraid_proto::status::JobOutcome::Verify { report } = &rep.outcome {
+    handle
+        .scrub_or_verify(true)
+        .unwrap_or_else(|e| panic!("seed {seed:#x}: final verify failed to start: {e}"));
+    let rep = wait_job_done(&handle, OpKind::Verify).expect("verify report");
+    assert_eq!(
+        rep.terminal,
+        JobTerminalState::Succeeded,
+        "seed {seed:#x}: final verify did not succeed: {rep:?}"
+    );
+    match &rep.outcome {
+        JobOutcome::Verify { report } => {
             assert_eq!(
                 report.mismatched_granules, 0,
                 "seed {seed:#x}: parity mismatch after fuzz"
             );
         }
+        other => panic!("seed {seed:#x}: expected JobOutcome::Verify, got {other:?}"),
     }
     let final_seq = handle.status().unwrap().config_seqno;
     assert!(final_seq >= last_seqno);
@@ -360,6 +422,33 @@ fn sim_coordinator_state_machine() {
             master.wrapping_add(i.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
             30,
         );
+    }
+}
+
+fn pump_until<T>(
+    exe: &smol::LocalExecutor<'_>,
+    reactor: &UringReactor,
+    channel: &DoorbellChannel<CoordMsg>,
+    doorbell_buf: &mut Box<u64>,
+    timeout: Duration,
+    label: &str,
+    mut poll: impl FnMut() -> Option<T>,
+) -> T {
+    let deadline = Instant::now() + timeout;
+    loop {
+        assert!(Instant::now() < deadline, "{label} timed out");
+        while exe.try_tick() {}
+        if let Some(val) = poll() {
+            return val;
+        }
+        if reactor.submit_and_drain().unwrap() {
+            reactor
+                .arm_doorbell(
+                    channel.eventfd_raw(),
+                    &mut **doorbell_buf as *mut u64 as *mut u8,
+                )
+                .unwrap();
+        }
     }
 }
 
@@ -406,45 +495,29 @@ fn coordinator_unreconciled_fail_reattach_matrix() {
             done_tx,
         );
 
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let res = loop {
-            assert!(Instant::now() < deadline, "reattach {label} timed out");
-            while exe.try_tick() {}
-            if let Ok(r) = done_rx.try_recv() {
-                break r;
-            }
-            if reactor.submit_and_drain().unwrap() {
-                reactor
-                    .arm_doorbell(
-                        channel.eventfd_raw(),
-                        &mut *doorbell_buf as *mut u64 as *mut u8,
-                    )
-                    .unwrap();
-            }
-        };
+        let res = pump_until(
+            &exe,
+            &reactor,
+            &channel,
+            &mut doorbell_buf,
+            Duration::from_secs(30),
+            &format!("reattach {label}"),
+            || done_rx.try_recv().ok(),
+        );
         assert!(matches!(
             res,
-            Ok(ExecuteOutcome::Accepted {
-                job: Some(OpKind::Rebuild)
-            })
+            Ok(ExecuteOutcome::Accepted { job }) if job.kind == OpKind::Rebuild && job.job_id >= 1
         ));
 
-        let rb_deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            assert!(Instant::now() < rb_deadline, "rebuild {label} timed out");
-            while exe.try_tick() {}
-            if !state.jobs.rebuild.running() {
-                break;
-            }
-            if reactor.submit_and_drain().unwrap() {
-                reactor
-                    .arm_doorbell(
-                        channel.eventfd_raw(),
-                        &mut *doorbell_buf as *mut u64 as *mut u8,
-                    )
-                    .unwrap();
-            }
-        }
+        pump_until(
+            &exe,
+            &reactor,
+            &channel,
+            &mut doorbell_buf,
+            Duration::from_secs(60),
+            &format!("rebuild {label}"),
+            || (!state.jobs.rebuild.running()).then_some(()),
+        );
         while exe.try_tick() {}
 
         let (final_doc, final_seqno) = state.config.current();
@@ -460,5 +533,504 @@ fn coordinator_unreconciled_fail_reattach_matrix() {
         assert!(state.config.contains_disk_replica(pu));
         assert_eq!(state.config.disk_replica_count(), 3);
         reactor.cancel_and_drain();
+    }
+}
+
+/// Systemic total-config-commit-failure fuzz suite (`--config-placement host`
+/// backed by a single sealable `memfd`): drives randomized `fail`, `replace`,
+/// and `reattach` (`self_replace`) transitions into total config-commit failure
+/// and verifies replica-count, `ArrayMeta`, `JobTerminalState`, shadow oracle,
+/// and `rebuild.state` invariants.
+#[test]
+fn sim_coordinator_total_config_commit_failure() {
+    let master = base_seed().wrapping_add(0x5EED_DEAD_C0DE);
+    let labels = ["data-0", "data-1", "parity-0"];
+
+    for i in 0..6u64 {
+        let seed = master.wrapping_add(i.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let dir = tempdir();
+        let pools_dir = dir.path().join("pools");
+        let d0 = dir.path().join("d0.img");
+        let d1 = dir.path().join("d1.img");
+        let p0 = dir.path().join("p0.img");
+        for p in [&d0, &d1, &p0] {
+            make_sparse(p, DISK_LEN);
+        }
+
+        let array_guid = generate_guid().unwrap();
+        let mut members = Vec::with_capacity(3);
+        let (has_d_cfg, res_d) = placement_tail_policy(ConfigPlacement::Host, MemberRole::Data);
+        for (slot, path) in [&d0, &d1].iter().enumerate() {
+            let lock = open_exclusive_backing::<ReadWrite>(path).unwrap();
+            let plan = plan_gpt_member(
+                path,
+                lock.as_backing_ref(),
+                MemberRole::Data,
+                false,
+                has_d_cfg,
+                res_d,
+                "cfuzzh",
+            )
+            .unwrap();
+            let fmt = commit_gpt_member(path, &lock, &plan).unwrap();
+            members.push(MemberMeta::new_data(
+                fmt.part_uuid,
+                DataSlot::new(slot as u8).unwrap(),
+                MemberState::Ok,
+                fmt.usable_bytes,
+                None,
+            ));
+        }
+        let parity_cover = members[0].usable_bytes;
+        let p_lock = open_exclusive_backing::<ReadWrite>(&p0).unwrap();
+        let (has_p_cfg, res_p) = placement_tail_policy(ConfigPlacement::Host, MemberRole::Parity);
+        let p_plan = plan_gpt_member(
+            &p0,
+            p_lock.as_backing_ref(),
+            MemberRole::Parity,
+            false,
+            has_p_cfg,
+            res_p,
+            "cfuzzh",
+        )
+        .unwrap();
+        let p_fmt = commit_gpt_member(&p0, &p_lock, &p_plan).unwrap();
+        drop(p_lock);
+        let iparams = intent_params_with_epoch(
+            *array_guid.as_bytes(),
+            *p_fmt.part_uuid.as_bytes(),
+            REGION_SIZE,
+            parity_cover,
+            0,
+        );
+        format_host_intent_file(
+            &pool_intent_path(&pools_dir, &array_guid.to_hex(), &p_fmt.part_uuid.to_hex()),
+            &iparams,
+        )
+        .unwrap();
+        members.push(MemberMeta::new_parity(
+            p_fmt.part_uuid,
+            ParityKind::P,
+            MemberState::Ok,
+            parity_cover,
+            0,
+            None,
+            None,
+        ));
+
+        let meta = ArrayMeta {
+            format_version: ARRAY_META_FORMAT_VERSION,
+            config_placement: ConfigPlacement::Host,
+            array_guid: PoolGuid::try_from(array_guid).unwrap(),
+            array_name: PoolName::new("cfuzzh").unwrap(),
+            granule_size: 4096,
+            region_size: REGION_SIZE,
+            io_align: DEFAULT_IO_ALIGN,
+            expected_host_replicas: 1,
+            members,
+            lineage: Vec::new(),
+        };
+
+        let host_pool_dir = pools_dir.join(array_guid.to_hex());
+        fs::create_dir_all(&host_pool_dir).unwrap();
+        let boot_cfg_img = host_pool_dir.join(CONFIG_IMG_FILENAME);
+        make_sparse(&boot_cfg_img, 8192);
+        smol::block_on(ConfigMirror::format(
+            vec![(
+                FileDev::open(&boot_cfg_img, true).unwrap(),
+                ReplicaId::Host(0),
+            )],
+            meta,
+        ))
+        .unwrap();
+
+        let mut opts = StartOptions::for_pool("cfuzzh");
+        opts.host_config_dirs = vec![pools_dir.clone()];
+
+        let mut doorbell_buf = Box::new(0u64);
+        let reactor = UringReactor::new(64).unwrap();
+        let exe = Rc::new(smol::LocalExecutor::new());
+        let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+        let boot_state = build_inprocess_coord_state(
+            &[d0.clone(), d1.clone(), p0.clone()],
+            &opts,
+            &reactor,
+            &exe,
+            &channel,
+            &mut doorbell_buf,
+        );
+
+        // Swap the single host config replica to a sealable memfd carrying the
+        // identical formatted config image so sealing induces true total commit failure.
+        let host_memfd = create_sealable_memfd("cfuzz-single-host");
+        {
+            let cfg_bytes = fs::read(&boot_cfg_img).unwrap();
+            let mut f = File::from(host_memfd.try_clone().unwrap());
+            std::io::Write::write_all(&mut f, &cfg_bytes).unwrap();
+            f.sync_all().unwrap();
+        }
+        let cfg_link = dir.path().join("single_host_memfd.img");
+        symlink(
+            format!("/proc/self/fd/{}", host_memfd.as_raw_fd()),
+            &cfg_link,
+        )
+        .unwrap();
+        let memfd_uring = crate::io::uring_dev::UringDev::open(&cfg_link, reactor.clone()).unwrap();
+        let pool_guid = PoolGuid::try_from(array_guid).unwrap();
+        let tag_path = cfg_link.clone();
+        let (init_doc, init_seqno) = boot_state.config.current();
+        let (memfd_mirror, _) = {
+            let (tx, rx) = mpsc::channel();
+            exe.spawn(async move {
+                let res = ConfigMirror::assemble_tagged(
+                    vec![(
+                        memfd_uring,
+                        ReplicaId::Host(0),
+                        crate::disk::assemble::MirrorReplicaTag::Host(tag_path),
+                    )],
+                    Some(&pool_guid),
+                )
+                .await
+                .unwrap();
+                let _ = tx.send(res);
+            })
+            .detach();
+            pump_until(
+                &exe,
+                &reactor,
+                &channel,
+                &mut doorbell_buf,
+                Duration::from_secs(15),
+                "assemble memfd mirror",
+                || rx.try_recv().ok(),
+            )
+        };
+        let state = {
+            let bs = Rc::try_unwrap(boot_state).ok().expect("sole Rc");
+            Rc::new(super::CoordState {
+                config: Rc::new(super::config::ConfigManager::new(
+                    memfd_mirror,
+                    Vec::new(),
+                    init_doc,
+                    init_seqno,
+                )),
+                ..bs
+            })
+        };
+        state.publish_snapshot();
+
+        // Run initial recovery so parity is consistent before guest writes.
+        {
+            let st_rec = Rc::clone(&state);
+            let (tx, rx) = mpsc::channel();
+            exe.spawn(async move {
+                let res = st_rec.core.recover().await;
+                let _ = tx.send(res);
+            })
+            .detach();
+            pump_until(
+                &exe,
+                &reactor,
+                &channel,
+                &mut doorbell_buf,
+                Duration::from_secs(30),
+                "initial recover",
+                || rx.try_recv().ok(),
+            )
+            .unwrap();
+        }
+
+        let drive_fut = |exe: &Rc<smol::LocalExecutor<'static>>,
+                         reactor: &UringReactor,
+                         channel: &Arc<DoorbellChannel<CoordMsg>>,
+                         doorbell_buf: &mut Box<u64>,
+                         rx: &mpsc::Receiver<
+            Result<ExecuteOutcome, super::mailbox::CoordRpcError>,
+        >| {
+            pump_until(
+                exe,
+                reactor,
+                channel,
+                doorbell_buf,
+                Duration::from_secs(30),
+                "action",
+                || rx.try_recv().ok(),
+            )
+        };
+
+        let do_io = |exe: &Rc<smol::LocalExecutor<'static>>,
+                     reactor: &UringReactor,
+                     channel: &Arc<DoorbellChannel<CoordMsg>>,
+                     doorbell_buf: &mut Box<u64>,
+                     state: &Rc<super::CoordState>,
+                     vdev: usize,
+                     op: super::mailbox::VdevOp| {
+            let core = Rc::clone(&state.core);
+            let (tx, rx) = mpsc::channel();
+            exe.spawn(async move {
+                let res = super::guest_io::handle_io(&core, vdev, op).await;
+                let _ = tx.send(res);
+            })
+            .detach();
+            pump_until(
+                exe,
+                reactor,
+                channel,
+                doorbell_buf,
+                Duration::from_secs(15),
+                "io",
+                || rx.try_recv().ok(),
+            )
+        };
+
+        let shadow_len = (parity_cover as usize).min(64 * 1024);
+        let mut shadows: [Vec<u8>; 2] = [vec![0u8; shadow_len], vec![0u8; shadow_len]];
+        let n_blocks = (shadow_len / BLOCK).max(1);
+        for _ in 0..8 {
+            let v = rng.random_range(0..2usize);
+            let blk = rng.random_range(0..n_blocks);
+            let fill: u8 = rng.random();
+            let mut buf = ferraid_core::blockdev::AlignedBuf::new(BLOCK);
+            buf.as_mut_slice().fill(fill);
+            let (rc, _) = do_io(
+                &exe,
+                &reactor,
+                &channel,
+                &mut doorbell_buf,
+                &state,
+                v,
+                super::mailbox::VdevOp::Write {
+                    off: (blk * BLOCK) as u64,
+                    data: buf,
+                },
+            );
+            assert_eq!(rc, BLOCK as i32);
+            shadows[v][blk * BLOCK..(blk + 1) * BLOCK].fill(fill);
+        }
+
+        let rstate_path = rebuild_state_path(&pools_dir, &array_guid.to_hex());
+        assert!(!rstate_path.exists());
+
+        let target_idx = (i as usize) % labels.len();
+        let target_label = labels[target_idx];
+        // Deterministically exercise Mode A (i = 0, 1: both reattach and replace)
+        // and Mode B (i = 2..6: all 3 roles + both reattach and replace).
+        let fail_before_seal = i >= 2;
+        let do_reattach = i % 2 == 0;
+        let seal_host = || unsafe {
+            assert_eq!(
+                libc::fcntl(
+                    host_memfd.as_raw_fd(),
+                    libc::F_ADD_SEALS,
+                    libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW,
+                ),
+                0
+            );
+        };
+
+        if !fail_before_seal {
+            // Mode A: Seal BEFORE `fail` -> `fail` hits total config-commit failure,
+            // and subsequent `replace`/`reattach` fails cleanly in `ensure_member_failed_persisted`
+            // without leaking `rebuild.state` or dropping the last host replica.
+            let seq_before = state.config.current().1;
+            seal_host();
+
+            let (tx, rx) = mpsc::channel();
+            state.dispatch_action(
+                PlanAction::DiskFail {
+                    disk: target_label.into(),
+                },
+                false,
+                tx,
+            );
+            assert!(
+                drive_fut(&exe, &reactor, &channel, &mut doorbell_buf, &rx).is_err(),
+                "seed {seed:#x}: fail on sealed single host replica must return Err"
+            );
+            assert_eq!(state.config.current().1, seq_before);
+            assert_eq!(state.config.disk_replica_count(), 0);
+            assert_eq!(state.config.host_replica_count(), 1);
+            assert!(!rstate_path.exists());
+
+            let (tx2, rx2) = mpsc::channel();
+            if do_reattach {
+                state.dispatch_action(
+                    PlanAction::DiskReattach {
+                        disk: target_label.into(),
+                    },
+                    false,
+                    tx2,
+                );
+            } else {
+                let spare = dir.path().join(format!("sp_fail_{seed:x}.img"));
+                make_sparse(&spare, DISK_LEN);
+                state.dispatch_action(
+                    PlanAction::DiskReplace {
+                        disk: target_label.into(),
+                        new_dev: spare.display().to_string(),
+                    },
+                    false,
+                    tx2,
+                );
+            }
+            assert!(drive_fut(&exe, &reactor, &channel, &mut doorbell_buf, &rx2).is_err());
+            assert_eq!(state.config.current().1, seq_before);
+            assert_eq!(state.config.disk_replica_count(), 0);
+            assert_eq!(state.config.host_replica_count(), 1);
+            assert!(
+                !rstate_path.exists(),
+                "seed {seed:#x}: failed ensure_member_failed_persisted must not leave rebuild.state"
+            );
+        } else {
+            // Mode B: Persist `fail` cleanly, THEN seal host config replica so rebuild
+            // completes all data/parity reconstruction and hits total config-commit failure
+            // in `commit_config_adding_replica` (covering BOTH `replace` and `reattach` / `self_replace`!).
+            let (tx, rx) = mpsc::channel();
+            state.dispatch_action(
+                PlanAction::DiskFail {
+                    disk: target_label.into(),
+                },
+                false,
+                tx,
+            );
+            drive_fut(&exe, &reactor, &channel, &mut doorbell_buf, &rx).unwrap();
+            let seq_after_fail = state.config.current().1;
+            seal_host();
+
+            // Interleave guest I/O while degraded & config-sealed.
+            for v in 0..2 {
+                let (rc, data) = do_io(
+                    &exe,
+                    &reactor,
+                    &channel,
+                    &mut doorbell_buf,
+                    &state,
+                    v,
+                    super::mailbox::VdevOp::Read {
+                        off: 0,
+                        buf: ferraid_core::blockdev::AlignedBuf::new(shadow_len),
+                    },
+                );
+                assert!(rc >= 0);
+                assert_eq!(data.unwrap().as_slice(), shadows[v].as_slice());
+
+                let mut wbuf = ferraid_core::blockdev::AlignedBuf::new(BLOCK);
+                wbuf.as_mut_slice().fill(0x5A);
+                let (wrc, _) = do_io(
+                    &exe,
+                    &reactor,
+                    &channel,
+                    &mut doorbell_buf,
+                    &state,
+                    v,
+                    super::mailbox::VdevOp::Write { off: 0, data: wbuf },
+                );
+                if labels[v] == target_label {
+                    assert!(
+                        wrc < 0,
+                        "seed {seed:#x}: write to failed vdev {v} must fail"
+                    );
+                } else {
+                    assert_eq!(wrc, BLOCK as i32);
+                    shadows[v][..BLOCK].fill(0x5A);
+                }
+            }
+
+            let (tx2, rx2) = mpsc::channel();
+            if do_reattach {
+                state.dispatch_action(
+                    PlanAction::DiskReattach {
+                        disk: target_label.into(),
+                    },
+                    false,
+                    tx2,
+                );
+            } else {
+                let spare = dir.path().join(format!("sp_commit_err_{seed:x}.img"));
+                make_sparse(&spare, DISK_LEN);
+                state.dispatch_action(
+                    PlanAction::DiskReplace {
+                        disk: target_label.into(),
+                        new_dev: spare.display().to_string(),
+                    },
+                    false,
+                    tx2,
+                );
+            }
+            assert!(matches!(
+                drive_fut(&exe, &reactor, &channel, &mut doorbell_buf, &rx2),
+                Ok(ExecuteOutcome::Accepted { job }) if job.kind == OpKind::Rebuild && job.job_id >= 1
+            ));
+
+            // Drive until rebuild finishes.
+            pump_until(
+                &exe,
+                &reactor,
+                &channel,
+                &mut doorbell_buf,
+                Duration::from_secs(60),
+                "rebuild",
+                || (!state.jobs.rebuild.running()).then_some(()),
+            );
+            while exe.try_tick() {}
+
+            let st = state.peek.array_status();
+            let rep = st.last_job(OpKind::Rebuild).expect("rebuild job report");
+            assert!(
+                matches!(
+                    &rep.terminal,
+                    JobTerminalState::Failed { message }
+                        if message.contains("config commit failed")
+                ),
+                "seed {seed:#x} ({target_label}, reattach={do_reattach}): expected commit failure, got {rep:?}"
+            );
+            assert_eq!(
+                state.config.current().1,
+                seq_after_fail,
+                "seed {seed:#x}: failed commit must not advance config_seqno"
+            );
+            assert_eq!(state.config.disk_replica_count(), 0);
+            assert_eq!(
+                state.config.host_replica_count(),
+                1,
+                "seed {seed:#x}: last host replica must never be dropped"
+            );
+            let m = st
+                .members
+                .iter()
+                .find(|m| m.label() == target_label)
+                .unwrap();
+            assert_eq!(
+                m.state,
+                MemberState::Failed,
+                "seed {seed:#x}: ArrayMeta state must stay Failed on commit error"
+            );
+            assert!(
+                rstate_path.exists(),
+                "seed {seed:#x} ({target_label}, reattach={do_reattach}): rebuild.state MUST remain after total config-commit failure"
+            );
+
+            // Verify shadow reads still match 100% after failed commit!
+            for (v, shadow) in shadows.iter().enumerate() {
+                let (rc, data) = do_io(
+                    &exe,
+                    &reactor,
+                    &channel,
+                    &mut doorbell_buf,
+                    &state,
+                    v,
+                    super::mailbox::VdevOp::Read {
+                        off: 0,
+                        buf: ferraid_core::blockdev::AlignedBuf::new(shadow_len),
+                    },
+                );
+                assert!(rc >= 0);
+                assert_eq!(data.unwrap().as_slice(), shadow.as_slice());
+            }
+        }
+
+        reactor.cancel_and_drain();
+        drop(host_memfd);
     }
 }

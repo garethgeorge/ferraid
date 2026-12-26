@@ -36,9 +36,10 @@ use ferraid_datapath::disk::device::{
     AnyExclusiveBacking, BackingRef, ExclusiveBacking, InspectBacking, ReadOnly, ReadWrite,
     is_block_partition, open_exclusive_backing, open_inspect_backing,
 };
+use ferraid_datapath::disk::fs_atomic::CreatedPathsGuard;
 use ferraid_datapath::disk::host_config::{
-    create_or_ensure_config_img, effective_intent_dir, host_config_paths_for_pool,
-    pool_intent_path, resolve_host_config_dirs, scan_host_configs_in_dirs,
+    create_or_ensure_config_img, effective_intent_dir, find_host_pool_name_collision,
+    host_config_paths_for_pool, pool_intent_path, resolve_host_config_dirs,
 };
 use ferraid_datapath::disk::member_format::{
     NotAdoptableError, PlannedGptMember, ZeroTouchMember, commit_gpt_member,
@@ -389,14 +390,11 @@ pub(crate) fn plan_member_targets(
                     .with_context(|| format!("{} ({})", t.label, t.path.display()))?;
                 (Some(l), false)
             }
-        } else if force || insp.summary.is_blank {
-            let l = plan_layout(t, false, has_config, reserve_tail)
-                .with_context(|| format!("{} ({})", t.label, t.path.display()))?;
-            (
-                Some(l),
-                t.role == MemberRole::Parity || !t.backing.is_partition(),
-            )
-        } else if t.role == MemberRole::Data && insp.summary.is_adoptable_existing() {
+        } else if !force
+            && !insp.summary.is_blank
+            && t.role == MemberRole::Data
+            && insp.summary.is_adoptable_existing()
+        {
             // Unflagged preview on adoptable existing data: try adopt first so
             // GPT disks show exact payload size without `DestroysData`. Only a
             // typed `NotAdoptableError` falls back to fresh planning, replacing
@@ -598,68 +596,38 @@ pub(crate) fn commit_planned_member(
     }
 }
 
-/// Tracks newly created host files and directories so any error before
-/// `disarm()` cleans them up in reverse order.
+/// Tracks newly created host files and directories via atomic `mkdir` /
+/// `O_CREAT | O_EXCL` results so any error before `disarm()` cleans them up in
+/// reverse order without pre-call `.exists()` races.
 pub(crate) struct HostFileStaging {
-    files: Vec<PathBuf>,
-    dirs: Vec<PathBuf>,
-    armed: bool,
+    guard: CreatedPathsGuard,
 }
 
 impl HostFileStaging {
     pub(crate) fn new() -> Self {
         Self {
-            files: Vec::new(),
-            dirs: Vec::new(),
-            armed: true,
+            guard: CreatedPathsGuard::new(),
         }
     }
 
     pub(crate) fn stage_config_img(&mut self, cfg_path: &Path) -> Result<FileDev> {
-        let dir_existed = cfg_path.parent().is_some_and(Path::exists);
-        let file_existed = cfg_path.exists();
-        create_or_ensure_config_img(cfg_path)?;
-        self.record(cfg_path, file_existed, dir_existed);
+        let res = create_or_ensure_config_img(cfg_path)?;
+        self.guard.record(cfg_path, res);
         open_exclusive_backing::<ReadWrite>(cfg_path)
             .with_context(|| format!("lock host config replica {}", cfg_path.display()))?
             .into_file_dev()
     }
 
     pub(crate) fn stage_intent_file(&mut self, ipath: &Path, min_len: u64) -> Result<FileDev> {
-        let dir_existed = ipath.parent().is_some_and(Path::exists);
-        let file_existed = ipath.exists();
-        ensure_external_intent_file(ipath, min_len)?;
-        self.record(ipath, file_existed, dir_existed);
+        let res = ensure_external_intent_file(ipath, min_len)?;
+        self.guard.record(ipath, res);
         open_exclusive_backing::<ReadWrite>(ipath)
             .with_context(|| format!("lock host intent file {}", ipath.display()))?
             .into_file_dev()
     }
 
-    fn record(&mut self, path: &Path, file_existed: bool, dir_existed: bool) {
-        if !file_existed {
-            self.files.push(path.to_path_buf());
-        }
-        if !dir_existed && let Some(parent) = path.parent() {
-            self.dirs.push(parent.to_path_buf());
-        }
-    }
-
     pub(crate) fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for HostFileStaging {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        for f in self.files.drain(..).rev() {
-            let _ = std::fs::remove_file(f);
-        }
-        for d in self.dirs.drain(..).rev() {
-            let _ = std::fs::remove_dir(d);
-        }
+        self.guard.disarm();
     }
 }
 
@@ -735,14 +703,10 @@ fn plan_create(op: &CreatePoolOp<'_>, targets: &[MemberTargetInput<'_>]) -> Resu
     validate_safe_name(op.name).context("invalid pool name")?;
     let pool_name = PoolName::new(op.name).context("invalid pool name")?;
     let host_dirs = resolve_host_config_dirs(&op.opts.host_config_dirs);
-    if let Some((_, existing)) = scan_host_configs_in_dirs(&host_dirs)
-        .into_iter()
-        .find(|(_, page)| page.meta.array_name == pool_name)
-    {
+    if let Some(existing_guid) = find_host_pool_name_collision(&host_dirs, &pool_name, None) {
         bail!(
-            "a local pool named '{}' already exists (guid {})",
-            op.name,
-            existing.meta.array_guid
+            "a local pool named '{}' already exists (guid {existing_guid})",
+            op.name
         );
     }
 
@@ -1556,6 +1520,13 @@ mod tests {
             let err = format_pool_with_options("lck", &data, &parity, GRANULE, REGION, &opts)
                 .unwrap_err();
             assert!(
+                matches!(
+                    err.downcast_ref::<ferraid_datapath::disk::device::BackingOpenError>(),
+                    Some(ferraid_datapath::disk::device::BackingOpenError::FlockContention { .. })
+                ),
+                "expected FlockContention, got: {err:#}"
+            );
+            assert!(
                 format!("{err:#}").contains("locked by another running ferraid process"),
                 "got: {err:#}"
             );
@@ -1724,9 +1695,14 @@ mod tests {
         let blocked_host = dir.path().join("blocked_host");
         std::fs::write(&blocked_host, b"not-a-dir").unwrap();
         opts.host_config_dirs = vec![blocked_host];
-        assert!(
+        let host_err =
             format_pool_with_options("unwritable-host", &data, &parity, GRANULE, REGION, &opts)
-                .is_err()
+                .unwrap_err();
+        assert!(
+            host_err
+                .chain()
+                .any(|c| c.downcast_ref::<std::io::Error>().is_some()),
+            "expected io::Error cause for blocked host_config_dir, got: {host_err:#}"
         );
         for (p, orig) in data.iter().chain(parity.iter()).zip(before.iter()) {
             assert_eq!(
@@ -1743,9 +1719,14 @@ mod tests {
         let good_host = dir.path().join("good_host");
         opts.host_config_dirs = vec![good_host.clone()];
         opts.intent_log_dir = Some(blocked_intent);
-        assert!(
+        let intent_err =
             format_pool_with_options("unwritable-intent", &data, &parity, GRANULE, REGION, &opts)
-                .is_err()
+                .unwrap_err();
+        assert!(
+            intent_err
+                .chain()
+                .any(|c| c.downcast_ref::<std::io::Error>().is_some()),
+            "expected io::Error cause for blocked intent_log_dir, got: {intent_err:#}"
         );
         for (p, orig) in data.iter().chain(parity.iter()).zip(before.iter()) {
             assert_eq!(
@@ -1758,8 +1739,11 @@ mod tests {
 
         // 3. Invalid pool name and duplicate local pool name rejected before writes.
         opts.intent_log_dir = None;
+        let bad_name_err =
+            format_pool_with_options("../bad", &data, &parity, GRANULE, REGION, &opts).unwrap_err();
         assert!(
-            format_pool_with_options("../bad", &data, &parity, GRANULE, REGION, &opts).is_err()
+            format!("{bad_name_err:#}").contains("invalid pool name"),
+            "expected invalid pool name error, got: {bad_name_err:#}"
         );
         format_pool_with_options("dupname", &data, &parity, GRANULE, REGION, &opts).unwrap();
 
@@ -1771,5 +1755,58 @@ mod tests {
             format!("{err:#}").contains("already exists"),
             "got: {err:#}"
         );
+    }
+
+    #[test]
+    fn host_file_staging_rolls_back_post_create_failure_and_keeps_preexisting_files() {
+        let dir = tempdir();
+
+        // 1. Post-`create_new` failure (`set_len(u64::MAX)` -> EINVAL) inside
+        //    `stage_intent_file` leaks neither the file nor newly created dirs.
+        let doomed_dir = dir.path().join("doomed_base/pool_sub");
+        let doomed_intent = doomed_dir.join("intent_p0.img");
+        {
+            let mut staging = HostFileStaging::new();
+            let err = staging
+                .stage_intent_file(&doomed_intent, u64::MAX)
+                .err()
+                .expect("oversized set_len must fail");
+            assert!(format!("{err:#}").contains("set_len"), "got: {err:#}");
+        }
+        assert!(
+            !doomed_intent.exists(),
+            "post-create_new failure must not leak intent file"
+        );
+        assert!(
+            !doomed_dir.exists() && !dir.path().join("doomed_base").exists(),
+            "post-create_new failure must not leak newly created ancestor dirs"
+        );
+
+        // 2. Armed rollback removes newly created files/dirs while preserving a
+        //    pre-existing file (e.g. concurrently created before `O_CREAT|O_EXCL`).
+        let pre_dir = dir.path().join("existing_pool");
+        let pre_cfg = host_config_path(&pre_dir);
+        create_or_ensure_config_img(&pre_cfg).unwrap();
+        let sentinel = vec![0xA5u8; CONFIG_MIN_BYTES as usize];
+        std::fs::write(&pre_cfg, &sentinel).unwrap();
+
+        let fresh_dir = dir.path().join("fresh_pool/sub");
+        let fresh_cfg = host_config_path(&fresh_dir);
+        {
+            let mut staging = HostFileStaging::new();
+            let _pre_dev = staging.stage_config_img(&pre_cfg).unwrap();
+            let _fresh_dev = staging.stage_config_img(&fresh_cfg).unwrap();
+            assert!(fresh_cfg.exists());
+            // Drop armed staging without disarming (simulates downstream failure).
+        }
+        assert!(
+            !fresh_cfg.exists() && !fresh_dir.exists() && !dir.path().join("fresh_pool").exists(),
+            "armed staging drop must remove newly created config.img and dirs"
+        );
+        assert!(
+            pre_cfg.exists(),
+            "pre-existing config.img must NEVER be unlinked on staging rollback"
+        );
+        assert_eq!(std::fs::read(&pre_cfg).unwrap(), sentinel);
     }
 }

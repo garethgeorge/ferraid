@@ -21,14 +21,17 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use ferraid_control::control::ipc::{self, IpcClient};
-#[cfg(test)]
-use ferraid_control::control::pool_service::discover_all_pools;
 use ferraid_control::control::pool_service::{
     CliExitError, DownOutcome, KnownPool, MountedVdevsRefusal, down_pool, resolve_live_pool,
 };
+#[cfg(test)]
+use ferraid_control::control::pool_service::{PoolLiveness, discover_all_pools};
+use ferraid_core::array::OpKind;
 use ferraid_core::meta::MemberRole;
 use ferraid_datapath::disk::pool_lock::resolve_run_dir;
-use ferraid_proto::rpc::{ActionPlan, ConfirmFlags, ConflictReason, PlanAction, StatusInfo};
+use ferraid_proto::rpc::{
+    ActionPlan, ConfirmFlags, ConflictReason, JobHandle, PlanAction, StatusInfo,
+};
 
 use crate::cli::{PlanConfirmArgs, PlanConfirmOutcome, confirm_action_plan};
 use crate::output::CommandOutcome;
@@ -45,11 +48,25 @@ pub(super) fn fetch_status(admin_sock: &Path, mon_sock: &Path) -> Result<(Status
     Ok((info, chosen))
 }
 
-pub(super) fn fetch_status_watch(admin_sock: &Path, mon_sock: &Path) -> Result<StatusInfo> {
+pub(super) fn fetch_status_watch(
+    admin_sock: &Path,
+    mon_sock: &Path,
+    expected_boot_id: u64,
+) -> Result<StatusInfo> {
     let deadline = Instant::now() + VANISH_GRACE;
     loop {
         match IpcClient::read_only(admin_sock, mon_sock).status() {
-            Ok(info) => return Ok(info),
+            Ok(info) => {
+                if info.boot_id != expected_boot_id {
+                    bail!(
+                        "operation outcome unknown: the daemon restarted (boot_id changed from {} to {}); \
+                         re-check with `ferraid status`",
+                        expected_boot_id,
+                        info.boot_id
+                    );
+                }
+                return Ok(info);
+            }
             Err(e) if e.is_disconnected() || matches!(e, ipc::RpcClientError::Timeout) => {
                 if Instant::now() >= deadline {
                     bail!(
@@ -78,11 +95,16 @@ pub(super) fn poll_interval() -> Duration {
 }
 
 enum OnlinePlanOutcome {
-    Executed(ActionPlan),
+    Executed {
+        plan: ActionPlan,
+        job: Option<JobHandle>,
+    },
     DryRun(CommandOutcome),
 }
 
-fn execute_online_plan_inner(
+/// Shared stateless `PreviewPlan -> Execute` helper for online verbs on
+/// `admin.sock`.
+fn execute_online_plan(
     socket: &Path,
     action: PlanAction,
     confirm: ConfirmFlags,
@@ -95,28 +117,13 @@ fn execute_online_plan_inner(
         return Ok(OnlinePlanOutcome::DryRun(outcome));
     }
 
-    client.execute(
+    let job = client.execute(
         action,
         plan.target_fingerprint.clone(),
         plan.config_seqno,
         confirm,
     )?;
-    Ok(OnlinePlanOutcome::Executed(plan))
-}
-
-/// Shared stateless `PreviewPlan -> Execute` helper for online verbs on
-/// `admin.sock`. Returns `Ok(None)` when executed, or `Ok(Some(outcome))` on
-/// `--dry-run` (so `main.rs` emits the plan wrapped in `CliJsonEnvelope`).
-pub fn execute_online_plan(
-    socket: &Path,
-    action: PlanAction,
-    confirm: ConfirmFlags,
-    args: PlanConfirmArgs,
-) -> Result<Option<CommandOutcome>> {
-    match execute_online_plan_inner(socket, action, confirm, args)? {
-        OnlinePlanOutcome::Executed(_) => Ok(None),
-        OnlinePlanOutcome::DryRun(outcome) => Ok(Some(outcome)),
-    }
+    Ok(OnlinePlanOutcome::Executed { plan, job })
 }
 
 pub(super) fn infer_failed_disk_role(
@@ -155,7 +162,7 @@ pub fn cmd_disk_fail(
 ) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
     let target = resolve_live_pool(Some(pool), false, &run_dir, host_config_dirs)?;
-    let plan = match execute_online_plan_inner(
+    let plan = match execute_online_plan(
         &target.admin_sock,
         PlanAction::DiskFail {
             disk: disk.to_string(),
@@ -164,7 +171,7 @@ pub fn cmd_disk_fail(
         plan_args,
     )? {
         OnlinePlanOutcome::DryRun(dry_run) => return Ok(dry_run),
-        OnlinePlanOutcome::Executed(plan) => plan,
+        OnlinePlanOutcome::Executed { plan, .. } => plan,
     };
     let mut human = format!(
         "disk {disk} marked failed in pool '{}'\n  \
@@ -229,7 +236,7 @@ pub(crate) fn cmd_disk_replace_with_interval(
         force,
         ..Default::default()
     };
-    if let Some(dry_run) = execute_online_plan(
+    let handle = match execute_online_plan(
         &target.admin_sock,
         PlanAction::DiskReplace {
             disk: old.to_string(),
@@ -238,9 +245,21 @@ pub(crate) fn cmd_disk_replace_with_interval(
         confirm,
         plan_args,
     )? {
-        return Ok(dry_run);
-    }
-    finish_online_rebuild_with_interval(&target, old, Some(new_dev), no_wait, plan_args, interval)
+        OnlinePlanOutcome::DryRun(dry_run) => return Ok(dry_run),
+        OnlinePlanOutcome::Executed { job: Some(h), .. } if h.kind == OpKind::Rebuild => h,
+        OnlinePlanOutcome::Executed { job, .. } => {
+            bail!("daemon accepted disk replace with unexpected job handle: {job:?}");
+        }
+    };
+    finish_online_rebuild_with_interval(
+        &target,
+        old,
+        Some(new_dev),
+        handle,
+        no_wait,
+        plan_args,
+        interval,
+    )
 }
 
 pub fn cmd_disk_reattach(
@@ -274,7 +293,7 @@ pub(crate) fn cmd_disk_reattach_with_interval(
 ) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
     let target = resolve_live_pool(Some(pool), false, &run_dir, host_config_dirs)?;
-    if let Some(dry_run) = execute_online_plan(
+    let handle = match execute_online_plan(
         &target.admin_sock,
         PlanAction::DiskReattach {
             disk: disk.to_string(),
@@ -282,9 +301,13 @@ pub(crate) fn cmd_disk_reattach_with_interval(
         ConfirmFlags::default(),
         plan_args,
     )? {
-        return Ok(dry_run);
-    }
-    finish_online_rebuild_with_interval(&target, disk, None, no_wait, plan_args, interval)
+        OnlinePlanOutcome::DryRun(dry_run) => return Ok(dry_run),
+        OnlinePlanOutcome::Executed { job: Some(h), .. } if h.kind == OpKind::Rebuild => h,
+        OnlinePlanOutcome::Executed { job, .. } => {
+            bail!("daemon accepted disk reattach with unexpected job handle: {job:?}");
+        }
+    };
+    finish_online_rebuild_with_interval(&target, disk, None, handle, no_wait, plan_args, interval)
 }
 
 /// `ferraid down <pool> [--force] [--timeout SECS]`: mount-aware phased stop,
@@ -365,7 +388,11 @@ pub(crate) fn render_status_offline_for_test(
                 meta,
                 seqno: kp.config_seqno,
                 locality: kp.locality,
-                daemon: if kp.is_live { "running" } else { "not running" },
+                daemon: match &kp.liveness {
+                    PoolLiveness::Live => "running",
+                    PoolLiveness::Unreachable(_) => "unreachable",
+                    PoolLiveness::Stopped => "not running",
+                },
                 config_redundancy_warning: kp.config_redundancy_warning.as_deref(),
                 member_paths: &kp.member_paths,
                 scanned: true,

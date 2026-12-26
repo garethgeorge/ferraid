@@ -225,7 +225,7 @@ pub fn fuzz_config_2pc_bytes(data: &[u8]) {
                     d.clear_faults();
                 }
                 committed_seq = committed_seq.max(surv.seqno());
-                if let Err((Some(rep), _)) = res
+                if let Some((Some(rep), _)) = res.failed().first()
                     && !transient
                     && u.arbitrary().unwrap_or(false)
                     && (surv.disk_count() + surv.host_count()) >= 2

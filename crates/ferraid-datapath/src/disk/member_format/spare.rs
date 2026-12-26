@@ -83,12 +83,12 @@ fn reusable_member_gpt(
     if !has_config {
         return Some((payload, None));
     }
-    let meta = match expected_meta_uuid {
-        Some(mu) => table
-            .find_by_part_uuid(mu)
-            .filter(|p| p.type_guid == FERRAID_META_TYPE_GUID_BYTES)?,
-        None => table.find_unique_by_type(&FERRAID_META_TYPE_GUID_BYTES)?,
-    };
+    // Require an explicit expected metadata partition GUID — never adopt an
+    // unrelated `FERRAID_META_TYPE_GUID` partition by type alone.
+    let expected_meta_uuid = expected_meta_uuid?;
+    let meta = table
+        .find_by_part_uuid(expected_meta_uuid)
+        .filter(|p| p.type_guid == FERRAID_META_TYPE_GUID_BYTES)?;
     if meta.len_bytes(tl) < CONFIG_MIN_BYTES {
         return None;
     }

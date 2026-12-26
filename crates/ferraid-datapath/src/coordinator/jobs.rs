@@ -49,6 +49,8 @@ pub(crate) fn now_unix_ms() -> u64 {
 /// holding a stripe lock). Pausing parks the driver future on a single
 /// `Cell<Option<Waker>>` until resumed, cancelled, or shut down.
 pub(crate) struct BackgroundJob {
+    boot_id: u64,
+    job_id: Cell<u64>,
     running: Cell<bool>,
     cancellable: Cell<bool>,
     unit_bytes: Cell<u64>,
@@ -219,7 +221,10 @@ impl TestRebuildGate {
 }
 
 impl BackgroundJob {
+    #[allow(clippy::too_many_arguments)]
     fn new_with(
+        boot_id: u64,
+        job_id: u64,
         running: bool,
         snapshot: Option<LiveJobSnapshot>,
         started: Option<Instant>,
@@ -228,6 +233,8 @@ impl BackgroundJob {
         cancellable: bool,
     ) -> Self {
         Self {
+            boot_id,
+            job_id: Cell::new(job_id),
             running: Cell::new(running),
             cancellable: Cell::new(cancellable),
             unit_bytes: Cell::new(unit_bytes),
@@ -261,18 +268,31 @@ impl BackgroundJob {
         gate.wait_for_step(self, shutdown, &doorbell).await;
     }
 
-    pub(crate) fn new(unit_bytes: u64, cancellable: bool) -> Self {
-        Self::new_with(false, None, None, unit_bytes, unit_bytes, cancellable)
+    pub(crate) fn new(boot_id: u64, unit_bytes: u64, cancellable: bool) -> Self {
+        Self::new_with(
+            boot_id,
+            0,
+            false,
+            None,
+            None,
+            unit_bytes,
+            unit_bytes,
+            cancellable,
+        )
     }
 
     /// A job born already running (boot recovery driver).
     pub(crate) fn new_running(
+        boot_id: u64,
+        job_id: u64,
         initial: LiveJobSnapshot,
         unit_bytes: u64,
         granule_bytes: u64,
         cancellable: bool,
     ) -> Self {
         Self::new_with(
+            boot_id,
+            job_id,
             true,
             Some(initial),
             Some(Instant::now()),
@@ -283,8 +303,15 @@ impl BackgroundJob {
     }
 
     /// Initial boot-time recovery job, born running before the first step.
-    pub(crate) fn new_boot_recovery(granule_size: u64, region_size: u64) -> Self {
+    pub(crate) fn new_boot_recovery(
+        boot_id: u64,
+        job_id: u64,
+        granule_size: u64,
+        region_size: u64,
+    ) -> Self {
         Self::new_running(
+            boot_id,
+            job_id,
             LiveJobSnapshot::Recovery(RecoveryReport {
                 progress: Progress {
                     kind: OpKind::Recovery,
@@ -310,15 +337,36 @@ impl BackgroundJob {
         let _ = self.waker.take();
     }
 
-    /// Claim the single running slot and reset control tokens.
-    pub(crate) fn try_begin(&self) -> bool {
+    /// Claim the single running slot with monotonic `job_id` and reset control
+    /// tokens.
+    pub(crate) fn try_begin(&self, job_id: u64) -> bool {
         if self.running.get() {
             return false;
         }
+        debug_assert!(job_id > 0, "job_id must be non-zero");
+        self.job_id.set(job_id);
         self.running.set(true);
         self.reset_tokens();
         self.started.set(Some(Instant::now()));
         true
+    }
+
+    /// Active monotonic per-boot job identifier (`0` while idle).
+    pub(crate) fn job_id(&self) -> u64 {
+        self.job_id.get()
+    }
+
+    /// Construct the [`CompletedJob`] stamped with this job's `(boot_id, job_id)`
+    /// and elapsed wall-clock duration.
+    pub(crate) fn complete(&self, outcome: JobOutcome, terminal: JobTerminalState) -> CompletedJob {
+        CompletedJob {
+            boot_id: self.boot_id,
+            job_id: self.job_id.get(),
+            outcome,
+            terminal,
+            duration_ms: self.elapsed_ms(),
+            finished_at_unix_ms: now_unix_ms(),
+        }
     }
 
     /// Roll back a [`Self::try_begin`] rejected by a pre-flight check without
@@ -326,6 +374,7 @@ impl BackgroundJob {
     pub(crate) fn abort(&self) {
         self.reset_tokens();
         self.running.set(false);
+        self.job_id.set(0);
     }
 
     pub(crate) fn running(&self) -> bool {
@@ -417,6 +466,7 @@ impl BackgroundJob {
         *self.snapshot.borrow_mut() = None;
         self.reset_tokens();
         self.running.set(false);
+        self.job_id.set(0);
     }
 
     /// Snapshot active [`OpProgress`] for [`super::peek::CoreSnapshot`], or
@@ -460,6 +510,8 @@ impl BackgroundJob {
             WindowedRate::default()
         };
         Some(OpProgress {
+            boot_id: self.boot_id,
+            job_id: self.job_id.get(),
             snapshot,
             elapsed_ms,
             rate,
@@ -485,23 +537,51 @@ pub(crate) struct JobRegistry {
     pub(crate) scrub: BackgroundJob,
     pub(crate) verify: BackgroundJob,
     pub(crate) recovery: BackgroundJob,
+    boot_id: u64,
+    next_job_id: Cell<u64>,
     idle_clear_running: Cell<bool>,
     history: RefCell<JobHistory>,
 }
 
 impl JobRegistry {
-    pub(crate) fn new(granule_size: u64, region_size: u64) -> Self {
+    pub(crate) fn new(boot_id: u64, granule_size: u64, region_size: u64) -> Self {
         Self {
-            rebuild: BackgroundJob::new(granule_size, true),
-            scrub: BackgroundJob::new(granule_size, true),
-            verify: BackgroundJob::new(granule_size, true),
-            recovery: BackgroundJob::new_boot_recovery(granule_size, region_size),
+            rebuild: BackgroundJob::new(boot_id, granule_size, true),
+            scrub: BackgroundJob::new(boot_id, granule_size, true),
+            verify: BackgroundJob::new(boot_id, granule_size, true),
+            recovery: BackgroundJob::new_boot_recovery(boot_id, 1, granule_size, region_size),
+            boot_id,
+            next_job_id: Cell::new(2),
             idle_clear_running: Cell::new(false),
             history: RefCell::new(JobHistory::default()),
         }
     }
 
+    fn alloc_job_id(&self) -> u64 {
+        let id = self.next_job_id.get();
+        self.next_job_id
+            .set(id.checked_add(1).expect("per-boot job_id overflow"));
+        id
+    }
+
+    /// Claim `job` with a fresh monotonic per-boot `job_id`, returning `None`
+    /// if it is already running.
+    pub(crate) fn try_begin(&self, job: &BackgroundJob) -> Option<u64> {
+        if job.running() {
+            return None;
+        }
+        let id = self.alloc_job_id();
+        let started = job.try_begin(id);
+        debug_assert!(started);
+        Some(id)
+    }
+
     /// Claim the single background `IdleClear` pass slot if idle.
+    ///
+    /// Does not allocate a `job_id` up front so no-op 1 s housekeeping ticks
+    /// that clear zero regions never burn IDs; a monotonic `job_id` is
+    /// allocated centrally in [`Self::finish_idle_clear`] only when a real
+    /// clear or error is recorded into `history`.
     pub(crate) fn try_begin_idle_clear(&self) -> bool {
         if self.idle_clear_running.get() {
             return false;
@@ -511,15 +591,30 @@ impl JobRegistry {
     }
 
     /// Release the background `IdleClear` pass slot without recording a no-op
-    /// pass into `history`.
+    /// pass into `history` or advancing `next_job_id`.
     pub(crate) fn release_idle_clear(&self) {
         self.idle_clear_running.set(false);
     }
 
-    /// Record the completed `IdleClear` pass into `history` and release the slot.
-    pub(crate) fn finish_idle_clear(&self, completed: CompletedJob) {
-        self.history.borrow_mut().push(completed);
+    /// Allocate a monotonic per-boot `job_id`, stamp and record the completed
+    /// `IdleClear` pass into `history`, and release the slot.
+    pub(crate) fn finish_idle_clear(
+        &self,
+        cleared_regions: u64,
+        terminal: JobTerminalState,
+        duration_ms: u64,
+    ) -> CompletedJob {
+        let completed = CompletedJob {
+            boot_id: self.boot_id,
+            job_id: self.alloc_job_id(),
+            outcome: JobOutcome::IdleClear { cleared_regions },
+            terminal,
+            duration_ms,
+            finished_at_unix_ms: now_unix_ms(),
+        };
+        self.history.borrow_mut().push(completed.clone());
         self.idle_clear_running.set(false);
+        completed
     }
 
     /// Complete a run preserving "outcome visible BEFORE progress clears":
@@ -658,8 +753,12 @@ pub(crate) async fn run_recovery(
 }
 
 /// Drive one dwell-based lazy intent-clear pass (`core.clear_idle`) and return
-/// its [`CompletedJob`].
-pub(crate) async fn run_idle_clear(core: &Core, now_ms: u64, dwell_ms: u64) -> CompletedJob {
+/// `(cleared_regions, terminal, duration_ms)`.
+pub(crate) async fn run_idle_clear(
+    core: &Core,
+    now_ms: u64,
+    dwell_ms: u64,
+) -> (u64, JobTerminalState, u64) {
     let started = Instant::now();
     let (cleared_regions, terminal) = match core.clear_idle(now_ms, dwell_ms).await {
         Ok(0) => (0, JobTerminalState::Succeeded),
@@ -677,12 +776,11 @@ pub(crate) async fn run_idle_clear(core: &Core, now_ms: u64, dwell_ms: u64) -> C
             )
         }
     };
-    CompletedJob {
-        outcome: JobOutcome::IdleClear { cleared_regions },
+    (
+        cleared_regions,
         terminal,
-        duration_ms: started.elapsed().as_millis() as u64,
-        finished_at_unix_ms: now_unix_ms(),
-    }
+        started.elapsed().as_millis() as u64,
+    )
 }
 
 /// Outcome of driving a cooperative step-based background job: completed,
@@ -804,12 +902,9 @@ impl CoordState {
             self.core.set_now_ticks(self.now_ticks_ms());
             self.jobs.finish_job(
                 &self.jobs.recovery,
-                CompletedJob {
-                    outcome: JobOutcome::Recovery { report },
-                    terminal: JobTerminalState::Succeeded,
-                    duration_ms: self.jobs.recovery.elapsed_ms(),
-                    finished_at_unix_ms: now_unix_ms(),
-                },
+                self.jobs
+                    .recovery
+                    .complete(JobOutcome::Recovery { report }, JobTerminalState::Succeeded),
             );
             self.sync_array_state();
             self.publish_snapshot();
@@ -848,12 +943,10 @@ impl CoordState {
                     };
                     st.finish_job(
                         &st.jobs.recovery,
-                        CompletedJob {
-                            outcome: JobOutcome::Recovery { report: r },
-                            terminal: JobTerminalState::Succeeded,
-                            duration_ms: st.jobs.recovery.elapsed_ms(),
-                            finished_at_unix_ms: now_unix_ms(),
-                        },
+                        st.jobs.recovery.complete(
+                            JobOutcome::Recovery { report: r },
+                            JobTerminalState::Succeeded,
+                        ),
                     );
                     if let Some(plan) = resume_rebuild {
                         st.start_resumed_rebuild(plan);
@@ -996,7 +1089,7 @@ mod tests {
     ) -> PausedTestHarness {
         let exe = smol::LocalExecutor::new();
         let peek = test_peek();
-        let registry = Rc::new(JobRegistry::new(4096, 65536));
+        let registry = Rc::new(JobRegistry::new(1, 4096, 65536));
         let shutdown = Rc::new(Cell::new(false));
         let steps_run = Rc::new(Cell::new(0u64));
         let cancel_called = Rc::new(Cell::new(false));
@@ -1006,7 +1099,7 @@ mod tests {
             OpKind::Verify => &registry.verify,
             _ => panic!("unexpected op"),
         };
-        assert!(job.try_begin());
+        assert!(registry.try_begin(job).is_some());
 
         let reg_task = Rc::clone(&registry);
         let sd_task = Rc::clone(&shutdown);
@@ -1058,8 +1151,8 @@ mod tests {
 
     #[test]
     fn drive_step_job_completes_normally_and_invokes_after_step() {
-        let job = BackgroundJob::new(4096, true);
-        assert!(job.try_begin());
+        let job = BackgroundJob::new(7, 4096, true);
+        assert!(job.try_begin(1));
         let shutdown = Cell::new(false);
         let steps = Cell::new(0u64);
         let hook_cursors = RefCell::new(Vec::new());
@@ -1131,8 +1224,8 @@ mod tests {
     #[test]
     fn drive_step_job_cancel_while_running_calls_cancel_fn_and_stops() {
         // Case 1: cancel_fn supplies a report.
-        let job = BackgroundJob::new(4096, true);
-        assert!(job.try_begin());
+        let job = BackgroundJob::new(7, 4096, true);
+        assert!(job.try_begin(1));
         let shutdown = Cell::new(false);
         let steps = Cell::new(0u64);
         let cancel_calls = Cell::new(0u64);
@@ -1160,8 +1253,8 @@ mod tests {
         ));
 
         // Case 2: cancel_fn returns None -> falls back to last step snapshot.
-        let job2 = BackgroundJob::new(4096, true);
-        assert!(job2.try_begin());
+        let job2 = BackgroundJob::new(7, 4096, true);
+        assert!(job2.try_begin(2));
         let steps2 = Cell::new(0u64);
         let outcome2 = smol::block_on(drive_test_scrub(
             &job2,
@@ -1221,8 +1314,8 @@ mod tests {
 
     #[test]
     fn drive_step_job_propagates_step_error_with_last_snapshot() {
-        let job = BackgroundJob::new(4096, true);
-        assert!(job.try_begin());
+        let job = BackgroundJob::new(7, 4096, true);
+        assert!(job.try_begin(1));
         let shutdown = Cell::new(false);
         let steps = Cell::new(0u64);
 
@@ -1254,25 +1347,25 @@ mod tests {
     #[test]
     fn job_registry_controls_and_outcome_visible_before_progress_clears() {
         let peek = test_peek();
-        let registry = JobRegistry::new(4096, 65536);
+        let registry = JobRegistry::new(77, 4096, 65536);
 
-        // Boot recovery starts running and appears in active progress.
+        // Boot recovery starts running with (boot_id=77, job_id=1) and appears in active progress.
         let active = registry.collect_active_progress();
         assert_eq!(active.len(), 1);
+        assert_eq!(active[0].boot_id, 77);
+        assert_eq!(active[0].job_id, 1);
         assert_eq!(active[0].snapshot.progress().kind, OpKind::Recovery);
 
-        // IdleClear slot rejects concurrent runs and records history on finish.
+        // IdleClear slot rejects concurrent runs, allocates monotonic job_ids on record, and updates history.
         assert!(registry.try_begin_idle_clear());
         assert!(!registry.try_begin_idle_clear());
-        let idle_done = CompletedJob {
-            outcome: JobOutcome::IdleClear { cleared_regions: 3 },
-            terminal: JobTerminalState::Succeeded,
-            duration_ms: 5,
-            finished_at_unix_ms: 0,
-        };
-        registry.finish_idle_clear(idle_done.clone());
+        let idle_done = registry.finish_idle_clear(3, JobTerminalState::Succeeded, 5);
+        assert_eq!(idle_done.boot_id, 77);
+        assert_eq!(idle_done.job_id, 2);
         assert!(registry.try_begin_idle_clear());
-        registry.finish_idle_clear(idle_done.clone());
+        let idle_done2 = registry.finish_idle_clear(3, JobTerminalState::Succeeded, 5);
+        assert_eq!(idle_done2.boot_id, 77);
+        assert_eq!(idle_done2.job_id, 3);
 
         // Non-controllable ops are rejected with InvalidRequest.
         for op in [OpKind::Recovery, OpKind::IdleClear] {
@@ -1303,11 +1396,18 @@ mod tests {
         }
 
         // Running job rejects duplicate Pause / unpaused Resume with InvalidState.
-        assert!(registry.rebuild.try_begin());
+        let reb_id = registry
+            .try_begin(&registry.rebuild)
+            .expect("rebuild job_id");
+        assert_eq!(reb_id, 4);
+        assert!(registry.try_begin(&registry.rebuild).is_none());
         registry
             .rebuild
             .publish_snapshot(LiveJobSnapshot::Scrub(scrub_report(0, 10, false, &[])));
-        assert_eq!(registry.collect_active_progress().len(), 2);
+        let active = registry.collect_active_progress();
+        assert_eq!(active.len(), 2);
+        assert_eq!(active[1].boot_id, 77);
+        assert_eq!(active[1].job_id, 4);
         assert!(
             registry
                 .apply_control(OpKind::Rebuild, JobAction::Resume, &peek)
@@ -1334,6 +1434,8 @@ mod tests {
         // Finishing a job via JobRegistry::finish_job records its CompletedJob
         // in history and clears active progress + running flag.
         let completed = CompletedJob {
+            boot_id: 77,
+            job_id: reb_id,
             outcome: JobOutcome::Scrub {
                 report: scrub_report(2, 2, true, &[]),
             },
@@ -1343,13 +1445,14 @@ mod tests {
         };
         registry.finish_job(&registry.rebuild, completed.clone());
         assert!(!registry.rebuild.running());
+        assert_eq!(registry.rebuild.job_id(), 0);
         assert!(registry.rebuild.op_progress().is_none());
-        assert_eq!(registry.history_snapshot(), vec![completed, idle_done]);
+        assert_eq!(registry.history_snapshot(), vec![completed, idle_done2]);
     }
 
     #[test]
     fn drive_step_job_cancelled_error_does_not_call_cancel_fn() {
-        let job = BackgroundJob::new(4096, true);
+        let job = BackgroundJob::new(7, 4096, true);
         let shutdown = Cell::new(false);
         let calls = Cell::new(0u32);
         let cancel_called = Cell::new(false);
@@ -1400,7 +1503,7 @@ mod tests {
     fn recovery_op_progress_uses_granules_for_rate_and_eta_mid_region() {
         let granule_size = 4096u64;
         let region_size = 1 << 20;
-        let job = BackgroundJob::new_boot_recovery(granule_size, region_size);
+        let job = BackgroundJob::new_boot_recovery(9, 1, granule_size, region_size);
         job.started
             .set(Some(Instant::now() - std::time::Duration::from_secs(2)));
 
@@ -1456,36 +1559,32 @@ mod tests {
 
     #[test]
     fn job_registry_release_idle_clear_preserves_history_and_releases_slot() {
-        let registry = JobRegistry::new(4096, 65536);
+        let registry = JobRegistry::new(55, 4096, 65536);
 
-        // 1. Real clear records history and releases the slot.
+        // 1. Real clear allocates job_id=2, records history, and releases the slot.
         assert!(registry.try_begin_idle_clear());
-        let cleared_job = CompletedJob {
-            outcome: JobOutcome::IdleClear { cleared_regions: 2 },
-            terminal: JobTerminalState::Succeeded,
-            duration_ms: 12,
-            finished_at_unix_ms: 100,
-        };
-        registry.finish_idle_clear(cleared_job.clone());
+        let cleared_job = registry.finish_idle_clear(2, JobTerminalState::Succeeded, 12);
+        assert_eq!(cleared_job.boot_id, 55);
+        assert_eq!(cleared_job.job_id, 2);
         assert_eq!(registry.history_snapshot(), vec![cleared_job.clone()]);
 
-        // 2. No-op pass releases the slot WITHOUT clobbering the recorded real clear.
+        // 2. No-op pass releases the slot WITHOUT clobbering history OR burning a job_id.
         assert!(registry.try_begin_idle_clear());
         assert!(!registry.try_begin_idle_clear());
         registry.release_idle_clear();
         assert_eq!(registry.history_snapshot(), vec![cleared_job]);
 
-        // 3. Slot is free again; a failed IdleClear IS recorded in history.
+        // 3. Slot is free again; a failed IdleClear gets job_id=3 (not 4) and IS recorded.
         assert!(registry.try_begin_idle_clear());
-        let failed_job = CompletedJob {
-            outcome: JobOutcome::IdleClear { cleared_regions: 0 },
-            terminal: JobTerminalState::Failed {
+        let failed_job = registry.finish_idle_clear(
+            0,
+            JobTerminalState::Failed {
                 message: "injected intent EIO".into(),
             },
-            duration_ms: 3,
-            finished_at_unix_ms: 200,
-        };
-        registry.finish_idle_clear(failed_job.clone());
+            3,
+        );
+        assert_eq!(failed_job.boot_id, 55);
+        assert_eq!(failed_job.job_id, 3);
         assert_eq!(registry.history_snapshot(), vec![failed_job]);
         assert!(registry.try_begin_idle_clear());
         registry.release_idle_clear();

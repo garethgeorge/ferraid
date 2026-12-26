@@ -10,7 +10,7 @@
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use ferraid_core::array::IntentLocation;
 use ferraid_core::blockdev::AlignedBuf;
 use ferraid_core::format::sealed::{FORMAT_MAGIC, FORMAT_VERSION, PAGE_SIZE, PageRole, SealedPage};
@@ -236,28 +236,54 @@ pub(crate) struct IntentHeaderSummary {
     pub parity_part_uuid: Guid,
 }
 
-/// Inspect A/B header slots in `[base, base + len)` on `file` and return the
-/// highest-epoch valid sealed [`IntentHeaderPage`], if any.
+/// Outcome of inspecting A/B intent header slots in `[base, base + len)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IntentHeaderProbe {
+    /// Every inspected header page read cleanly and contained all-zero bytes
+    /// (blank / unformatted intent window).
+    Blank,
+    /// At least one valid v2 [`IntentHeaderPage`] was decoded (highest epoch).
+    Valid(IntentHeaderSummary),
+    /// All inspected header pages read cleanly with no valid v2
+    /// [`IntentHeaderPage`], and at least one checked page contained non-zero
+    /// bytes (corrupt, torn, wrong role, or unsupported `format_version`).
+    CorruptOrUnsupported,
+}
+
+/// Inspect A/B header slots in `[base, base + len)` on `file`, distinguishing
+/// blank all-zero pages from valid v2 [`IntentHeaderPage`]s, non-zero
+/// corrupt/unsupported pages, and backing read errors.
+///
+/// Fails closed if `len < PAGE_SIZE` so zero-page windows never report
+/// [`IntentHeaderProbe::Blank`].
 pub(crate) fn read_best_intent_header(
     file: &File,
     logical_bs: u64,
     base: u64,
     len: u64,
-) -> Option<IntentHeaderSummary> {
+) -> Result<IntentHeaderProbe> {
+    if len < PAGE_SIZE as u64 {
+        bail!("intent header window too small ({len} bytes < {PAGE_SIZE} bytes)");
+    }
     let slots = if len >= (PAGE_SIZE * 2) as u64 {
         2u64
-    } else if len >= PAGE_SIZE as u64 {
-        1u64
     } else {
-        0u64
+        1u64
     };
     let mut page_buf = AlignedBuf::new(PAGE_SIZE);
     let mut best: Option<IntentHeaderSummary> = None;
+    let mut saw_nonzero = false;
 
     for slot in 0..slots {
-        let off = base + slot * PAGE_SIZE as u64;
-        if read_aligned_at(file, logical_bs, off, page_buf.as_mut_slice()).is_ok()
-            && let Some(hdr) = SealedPage::open::<IntentHeaderPage>(page_buf.as_slice())
+        let off = base
+            .checked_add(slot * PAGE_SIZE as u64)
+            .ok_or_else(|| anyhow::anyhow!("intent header offset overflow @ {base} slot {slot}"))?;
+        read_aligned_at(file, logical_bs, off, page_buf.as_mut_slice())
+            .with_context(|| format!("read intent header slot {slot} @ {off}"))?;
+        if page_buf.as_slice().iter().any(|&b| b != 0) {
+            saw_nonzero = true;
+        }
+        if let Some(hdr) = SealedPage::open::<IntentHeaderPage>(page_buf.as_slice())
             && hdr.magic == FORMAT_MAGIC
             && hdr.format_version.get() == FORMAT_VERSION
             && hdr.role == PageRole::IntentHeader as u8
@@ -273,15 +299,22 @@ pub(crate) fn read_best_intent_header(
         }
     }
 
-    best
+    Ok(match best {
+        Some(summary) => IntentHeaderProbe::Valid(summary),
+        None if saw_nonzero => IntentHeaderProbe::CorruptOrUnsupported,
+        None => IntentHeaderProbe::Blank,
+    })
 }
 
-/// Inspect A/B header slots in `[base, base + len)` on `file` and verify that
-/// if a valid sealed [`IntentHeaderPage`] is present, its `array_guid` and
-/// `parity_part_uuid` match the expected owning parity member.
-///
-/// Blank or unformatted intent windows (zero valid sealed headers) return
-/// `Ok(())` so callers may format/initialize them all-dirty.
+/// Inspect A/B header slots in `[base, base + len)` on `file` and verify that:
+/// - both A/B header slots fit (`len >= 2 * PAGE_SIZE`); shorter windows fail
+///   closed with `Err(...)`,
+/// - a cleanly read all-zero window returns `Ok(())` so callers may initialize
+///   it all-dirty,
+/// - a valid sealed v2 [`IntentHeaderPage`] matches `expected_array_guid` and
+///   `expected_parity_part_uuid`,
+/// - non-zero corrupt/unsupported header pages and backing read errors fail
+///   closed with `Err(...)`.
 pub(crate) fn verify_intent_header_owner(
     file: &File,
     logical_bs: u64,
@@ -291,22 +324,35 @@ pub(crate) fn verify_intent_header_owner(
     expected_parity_part_uuid: PayloadPartUuid,
     member_label: &str,
 ) -> Result<()> {
-    if let Some(best) = read_best_intent_header(file, logical_bs, base, len) {
-        if best.array_guid != expected_array_guid {
-            bail!(
-                "dedicated intent partition for parity member '{member_label}' belongs to array {}, expected {expected_array_guid}",
-                best.array_guid
-            );
+    let min_ab_len = (PAGE_SIZE * 2) as u64;
+    if len < min_ab_len {
+        bail!(
+            "dedicated intent partition for parity member '{member_label}' is too small ({len} bytes < {min_ab_len} bytes for A/B header slots)"
+        );
+    }
+    match read_best_intent_header(file, logical_bs, base, len)? {
+        IntentHeaderProbe::Blank => Ok(()),
+        IntentHeaderProbe::Valid(best) => {
+            if best.array_guid != expected_array_guid {
+                bail!(
+                    "dedicated intent partition for parity member '{member_label}' belongs to array {}, expected {expected_array_guid}",
+                    best.array_guid
+                );
+            }
+            if best.parity_part_uuid != expected_parity_part_uuid.as_guid() {
+                bail!(
+                    "dedicated intent partition for parity member '{member_label}' ({expected_parity_part_uuid}) is owned by parity member {}",
+                    best.parity_part_uuid
+                );
+            }
+            Ok(())
         }
-        if best.parity_part_uuid != expected_parity_part_uuid.as_guid() {
+        IntentHeaderProbe::CorruptOrUnsupported => {
             bail!(
-                "dedicated intent partition for parity member '{member_label}' ({expected_parity_part_uuid}) is owned by parity member {}",
-                best.parity_part_uuid
+                "dedicated intent partition for parity member '{member_label}' contains non-zero corrupt or unsupported header bytes; refusing to treat as blank"
             );
         }
     }
-
-    Ok(())
 }
 
 #[cfg(test)]
@@ -425,6 +471,398 @@ mod tests {
         assert!(
             format!("{err_arr:#}").contains("belongs to array"),
             "unexpected error: {err_arr:#}"
+        );
+    }
+
+    #[test]
+    fn verify_intent_header_owner_rejects_corrupt_future_version_and_io_errors() {
+        use std::fs::OpenOptions;
+        use std::os::unix::fs::FileExt;
+
+        let array_guid = Guid([0x33; 16]);
+        let parity_pu = PayloadPartUuid::from_bytes([0xC3; 16]).unwrap();
+        let iparams = intent_params_with_epoch(
+            *array_guid.as_bytes(),
+            *parity_pu.as_bytes(),
+            16384,
+            64 * 16384,
+            0,
+        );
+        let len = iparams.device_len_required();
+
+        // 1. Garbage non-zero bytes in slot 0 (and slot 1 only) -> CorruptOrUnsupported.
+        for &slot_off in &[0u64, PAGE_SIZE as u64] {
+            let disk = temp_disk(len);
+            disk.as_file()
+                .write_all_at(&[0xDE, 0xAD, 0xBE, 0xEF], slot_off)
+                .unwrap();
+            assert_eq!(
+                read_best_intent_header(disk.as_file(), 512, 0, len).unwrap(),
+                IntentHeaderProbe::CorruptOrUnsupported
+            );
+            let err = verify_intent_header_owner(
+                disk.as_file(),
+                512,
+                0,
+                len,
+                array_guid,
+                parity_pu,
+                "parity-0",
+            )
+            .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("corrupt or unsupported"),
+                "unexpected error: {err:#}"
+            );
+        }
+
+        // 2. Validly sealed IntentHeaderPage with future `FORMAT_VERSION + 1` -> CorruptOrUnsupported.
+        {
+            let disk = temp_disk(len);
+            let mut hdr = IntentHeaderPage::new(&iparams, 1, false);
+            hdr.format_version.set(FORMAT_VERSION + 1);
+            let sealed = SealedPage::seal_to_bytes(&hdr);
+            disk.as_file().write_all_at(&sealed, 0).unwrap();
+            assert_eq!(
+                read_best_intent_header(disk.as_file(), 512, 0, len).unwrap(),
+                IntentHeaderProbe::CorruptOrUnsupported
+            );
+            let err = verify_intent_header_owner(
+                disk.as_file(),
+                512,
+                0,
+                len,
+                array_guid,
+                parity_pu,
+                "parity-0",
+            )
+            .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("corrupt or unsupported"),
+                "unexpected error: {err:#}"
+            );
+        }
+
+        // 3. Torn slot 1 alongside a valid slot 0 still resolves as Valid(slot 0).
+        {
+            let disk = temp_disk(len);
+            let hdr = IntentHeaderPage::new(&iparams, 7, false);
+            let sealed = SealedPage::seal_to_bytes(&hdr);
+            disk.as_file().write_all_at(&sealed, 0).unwrap();
+            disk.as_file()
+                .write_all_at(&[0xFF; 64], PAGE_SIZE as u64)
+                .unwrap();
+            assert_eq!(
+                read_best_intent_header(disk.as_file(), 512, 0, len).unwrap(),
+                IntentHeaderProbe::Valid(IntentHeaderSummary {
+                    epoch: 7,
+                    array_guid,
+                    parity_part_uuid: parity_pu.as_guid(),
+                })
+            );
+            verify_intent_header_owner(
+                disk.as_file(),
+                512,
+                0,
+                len,
+                array_guid,
+                parity_pu,
+                "parity-0",
+            )
+            .unwrap();
+        }
+
+        // 4. Unreadable backing (`O_WRONLY` fd -> EBADF on pread) propagates I/O error.
+        {
+            let disk = temp_disk(len);
+            let wronly = OpenOptions::new().write(true).open(disk.path()).unwrap();
+            let probe_err = read_best_intent_header(&wronly, 512, 0, len).unwrap_err();
+            assert!(
+                probe_err.downcast_ref::<std::io::Error>().is_some(),
+                "expected io::Error in chain: {probe_err:#}"
+            );
+            assert!(
+                verify_intent_header_owner(
+                    &wronly,
+                    512,
+                    0,
+                    len,
+                    array_guid,
+                    parity_pu,
+                    "parity-0",
+                )
+                .is_err()
+            );
+        }
+
+        // 5. Truncated backing (slot 1 read hits UnexpectedEof even when slot 0 is blank/valid)
+        //    propagates error instead of masking slot 1.
+        {
+            let disk = temp_disk(PAGE_SIZE as u64);
+            let hdr = IntentHeaderPage::new(&iparams, 1, false);
+            let sealed = SealedPage::seal_to_bytes(&hdr);
+            disk.as_file().write_all_at(&sealed, 0).unwrap();
+            assert!(read_best_intent_header(disk.as_file(), 512, 0, len).is_err());
+            assert!(
+                verify_intent_header_owner(
+                    disk.as_file(),
+                    512,
+                    0,
+                    len,
+                    array_guid,
+                    parity_pu,
+                    "parity-0",
+                )
+                .is_err()
+            );
+        }
+
+        // 6. Short/single-slot windows (`len = 0`, `len = 512` with non-zero bytes, and
+        //    `len = PAGE_SIZE` both blank and with a valid slot 0) fail closed.
+        {
+            let short = temp_disk(len);
+            short.as_file().write_all_at(&[0xAA; 512], 0).unwrap();
+            for &short_len in &[0u64, 512u64] {
+                assert!(
+                    read_best_intent_header(short.as_file(), 512, 0, short_len).is_err(),
+                    "read_best_intent_header must fail closed for len={short_len}"
+                );
+                assert!(
+                    verify_intent_header_owner(
+                        short.as_file(),
+                        512,
+                        0,
+                        short_len,
+                        array_guid,
+                        parity_pu,
+                        "parity-0",
+                    )
+                    .is_err(),
+                    "verify_intent_header_owner must fail closed for len={short_len}"
+                );
+            }
+
+            let blank_one_page = temp_disk(PAGE_SIZE as u64);
+            assert!(
+                verify_intent_header_owner(
+                    blank_one_page.as_file(),
+                    512,
+                    0,
+                    PAGE_SIZE as u64,
+                    array_guid,
+                    parity_pu,
+                    "parity-0",
+                )
+                .is_err(),
+                "verify_intent_header_owner must fail closed on single-slot blank window"
+            );
+
+            let valid_one_page = temp_disk(PAGE_SIZE as u64);
+            let hdr = IntentHeaderPage::new(&iparams, 1, false);
+            let sealed = SealedPage::seal_to_bytes(&hdr);
+            valid_one_page.as_file().write_all_at(&sealed, 0).unwrap();
+            assert_eq!(
+                read_best_intent_header(valid_one_page.as_file(), 512, 0, PAGE_SIZE as u64)
+                    .unwrap(),
+                IntentHeaderProbe::Valid(IntentHeaderSummary {
+                    epoch: 1,
+                    array_guid,
+                    parity_part_uuid: parity_pu.as_guid(),
+                })
+            );
+            assert!(
+                verify_intent_header_owner(
+                    valid_one_page.as_file(),
+                    512,
+                    0,
+                    PAGE_SIZE as u64,
+                    array_guid,
+                    parity_pu,
+                    "parity-0",
+                )
+                .is_err(),
+                "verify_intent_header_owner must fail closed on single-slot valid window"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_from_probed_disks_and_held_spare_cover_locality_type_and_bounds() {
+        use crate::disk::gpt::{
+            FERRAID_INTENT_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID_BYTES, GptPartition,
+            generate_gpt_uuid, write_gpt_layout,
+        };
+        use crate::disk::probe::ProbedSlice;
+
+        let intent_uuid_bytes = [0x51u8; 16];
+        let intent_uuid = IntentPartUuid::from_bytes(intent_uuid_bytes).unwrap();
+        let owner_key = DeviceKey::Block(8, 0);
+        let other_key = DeviceKey::Block(8, 16);
+        let owner = ParityDiskAnchor {
+            key: Some(owner_key),
+            dev_num: Some((8, 0)),
+            parent_dev_num: None,
+        };
+
+        let make_probed = |key: DeviceKey,
+                           dev_num: (u32, u32),
+                           origin: SliceOrigin,
+                           parent: Option<(u32, u32)>,
+                           gpt_type: &str| {
+            ProbedDisk {
+                key,
+                path: PathBuf::from("/dev/fake"),
+                dev_num,
+                parent_dev_num: parent,
+                dev_len_bytes: 16 << 20,
+                logical_bs: 512,
+                is_block: true,
+                is_partition: origin == SliceOrigin::KernelPartitionLeaf,
+                disk_guid: None,
+                slices: vec![ProbedSlice {
+                    origin,
+                    path: PathBuf::from("/dev/fake"),
+                    slice_off: 4096,
+                    slice_len: 1 << 20,
+                    part_uuid: Some(intent_uuid.as_guid()),
+                    gpt_type_guid: Some(gpt_type.to_string()),
+                    disk_guid: None,
+                }],
+                config_slices: Vec::new(),
+            }
+        };
+
+        // Virtual GPT slice on the parity disk itself -> OnDisk.
+        let on_disk = resolve_from_probed_disks(
+            "parity-0",
+            intent_uuid,
+            &owner,
+            &[make_probed(
+                owner_key,
+                (8, 0),
+                SliceOrigin::GptVirtual,
+                None,
+                FERRAID_INTENT_TYPE_GUID,
+            )],
+        )
+        .unwrap()
+        .expect("should resolve OnDisk");
+        assert_eq!(on_disk.location, IntentLocation::OnDisk);
+        assert_eq!(on_disk.slice_off, 4096);
+        assert_eq!(on_disk.slice_len, Some(1 << 20));
+
+        // Different disk -> External.
+        let ext = resolve_from_probed_disks(
+            "parity-0",
+            intent_uuid,
+            &owner,
+            &[make_probed(
+                other_key,
+                (8, 16),
+                SliceOrigin::GptVirtual,
+                None,
+                FERRAID_INTENT_TYPE_GUID,
+            )],
+        )
+        .unwrap()
+        .expect("should resolve External");
+        assert_eq!(ext.location, IntentLocation::External);
+
+        // Wrong GPT type -> error naming expected intent type GUID.
+        let err = resolve_from_probed_disks(
+            "parity-0",
+            intent_uuid,
+            &owner,
+            &[make_probed(
+                owner_key,
+                (8, 0),
+                SliceOrigin::GptVirtual,
+                None,
+                crate::disk::gpt::FERRAID_META_TYPE_GUID,
+            )],
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains(FERRAID_INTENT_TYPE_GUID),
+            "unexpected error: {err:#}"
+        );
+
+        // resolve_on_held_spare_or_partuuid: SameSpareSlice, wrong type, oversized fallback.
+        let dev_len = 8u64 << 20;
+        let lbs = 512u64;
+        let spare = temp_disk(dev_len);
+        let good_part = GptPartition {
+            part_num: 1,
+            type_guid: FERRAID_INTENT_TYPE_GUID_BYTES,
+            part_uuid: *intent_uuid.as_bytes(),
+            first_lba: (1 << 20) / lbs,
+            last_lba: (2 << 20) / lbs - 1,
+            attributes: 0,
+            name: "ferraid-intent".into(),
+        };
+        write_gpt_layout(
+            spare.as_file(),
+            dev_len,
+            lbs,
+            generate_gpt_uuid().unwrap(),
+            std::slice::from_ref(&good_part),
+        )
+        .unwrap();
+        let found = resolve_on_held_spare_or_partuuid(
+            "parity-0",
+            intent_uuid,
+            spare.as_file(),
+            dev_len,
+            lbs,
+        )
+        .unwrap()
+        .expect("should find SameSpareSlice");
+        assert_eq!(
+            found,
+            SpareIntentResolution::SameSpareSlice {
+                off: 1 << 20,
+                len: 1 << 20,
+            }
+        );
+
+        // Oversized slice (spare_len smaller than partition end) falls back to Ok(None)
+        // when no /dev/disk/by-partuuid link exists.
+        assert_eq!(
+            resolve_on_held_spare_or_partuuid(
+                "parity-0",
+                intent_uuid,
+                spare.as_file(),
+                (1 << 20) + 4096,
+                lbs,
+            )
+            .unwrap(),
+            None
+        );
+
+        // Wrong GPT type on held spare fails loudly.
+        let wrong_part = GptPartition {
+            type_guid: FERRAID_PARITY_TYPE_GUID_BYTES,
+            ..good_part
+        };
+        write_gpt_layout(
+            spare.as_file(),
+            dev_len,
+            lbs,
+            generate_gpt_uuid().unwrap(),
+            &[wrong_part],
+        )
+        .unwrap();
+        let wrong_err = resolve_on_held_spare_or_partuuid(
+            "parity-0",
+            intent_uuid,
+            spare.as_file(),
+            dev_len,
+            lbs,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{wrong_err:#}").contains(FERRAID_INTENT_TYPE_GUID),
+            "unexpected error: {wrong_err:#}"
         );
     }
 }

@@ -15,7 +15,7 @@ use ferraid_control::control::pool_service::{
     self, PoolService, PoolServiceConfig, RecoveryProgressTick,
 };
 use ferraid_control::control::systemd_install::{
-    self, RenderedSystemdAsset, SystemdInstallOutcome,
+    self, ReloadStatus, RenderedSystemdAsset, SystemdInstallOutcome,
 };
 use ferraid_datapath::disk::planner::PlanError;
 
@@ -145,10 +145,16 @@ fn format_install_human(outcome: &SystemdInstallOutcome) -> String {
     if outcome.reloads_attempted {
         let _ = writeln!(out, "reloads:");
         for step in &outcome.reloads {
-            if step.ok {
-                let _ = writeln!(out, "  [ok] {}", step.command);
-            } else {
-                let _ = writeln!(out, "  [warn] {}: {}", step.command, step.detail);
+            match &step.status {
+                ReloadStatus::Ok => {
+                    let _ = writeln!(out, "  [ok] {}", step.command);
+                }
+                ReloadStatus::NotFound => {
+                    let _ = writeln!(out, "  [skip] {}: not found in PATH", step.command);
+                }
+                ReloadStatus::Failed { detail, .. } => {
+                    let _ = writeln!(out, "  [warn] {}: {detail}", step.command);
+                }
             }
         }
     } else {
@@ -160,6 +166,16 @@ fn format_install_human(outcome: &SystemdInstallOutcome) -> String {
          `systemctl enable ferraid@<pool_guid>.service` to start on boot"
     );
     out
+}
+
+fn finish_install_outcome(outcome: SystemdInstallOutcome) -> Result<CommandOutcome> {
+    let exit_class = if outcome.has_reload_failures() {
+        ExitClass::Attention
+    } else {
+        ExitClass::Ok
+    };
+    let human = format_install_human(&outcome);
+    CommandOutcome::with_class(exit_class, Some(human), &outcome)
 }
 
 /// `ferraid systemd install`: print, dry-run, or install embedded systemd unit,
@@ -288,8 +304,7 @@ pub(crate) fn cmd_systemd_install_with_io<R: BufRead, W: Write>(
             }
 
             let outcome = systemd_install::install_systemd_assets(root, &resolved_bin, true)?;
-            let human = format_install_human(&outcome);
-            CommandOutcome::ok(human, &outcome)
+            finish_install_outcome(outcome)
         }
     }
 }
@@ -527,5 +542,119 @@ mod tests {
             assert!(f.is_file());
             assert_eq!(fs::metadata(f).unwrap().permissions().mode() & 0o777, 0o644);
         }
+    }
+
+    #[test]
+    fn systemd_install_reload_not_found_exits_ok_and_failed_script_exits_attention() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = Path::new("/opt/ferraid/ferraid");
+
+        // 1. Absent reload tool (`ReloadStatus::NotFound`) stays ExitClass::Ok (exit 0).
+        let root_skip = tmp.path().join("root_skip");
+        let skip_outcome = systemd_install::install_systemd_assets_with_reloads(
+            &root_skip,
+            bin,
+            &[("ferraid-nonexistent-reload-tool-xyz", &["daemon-reload"])],
+        )
+        .unwrap();
+        let cmd_skip = finish_install_outcome(skip_outcome).unwrap();
+        assert_eq!(cmd_skip.exit_code(), ExitClass::Ok.code());
+        let mut human_skip = Vec::new();
+        assert_eq!(emit_outcome(&cmd_skip, false, &mut human_skip).unwrap(), 0);
+        let human_skip_txt = String::from_utf8(human_skip).unwrap();
+        assert!(human_skip_txt.contains("[skip]"), "got:\n{human_skip_txt}");
+
+        let mut json_skip = Vec::new();
+        assert_eq!(emit_outcome(&cmd_skip, true, &mut json_skip).unwrap(), 0);
+        let parsed_skip: CliJsonEnvelope<SystemdInstallOutcome> =
+            serde_json::from_slice(&json_skip).unwrap();
+        assert_eq!(parsed_skip.status, ExitClass::Ok);
+        assert_eq!(parsed_skip.exit_code, 0);
+        assert_eq!(parsed_skip.data.reloads[0].status, ReloadStatus::NotFound);
+
+        // 2. Installed reload script exiting non-zero returns ExitClass::Attention (exit 2).
+        let fail_script = tmp.path().join("failing_reload.sh");
+        fs::write(
+            &fail_script,
+            b"#!/bin/sh\necho 'udevadm reload error' >&2\nexit 9\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fail_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let root_fail = tmp.path().join("root_fail");
+        let fail_outcome = systemd_install::install_systemd_assets_with_reloads(
+            &root_fail,
+            bin,
+            &[(fail_script.to_str().unwrap(), &[])],
+        )
+        .unwrap();
+        let cmd_fail = finish_install_outcome(fail_outcome).unwrap();
+        assert_eq!(cmd_fail.exit_code(), ExitClass::Attention.code());
+
+        let mut human_fail = Vec::new();
+        assert_eq!(emit_outcome(&cmd_fail, false, &mut human_fail).unwrap(), 2);
+        let human_fail_txt = String::from_utf8(human_fail).unwrap();
+        assert!(human_fail_txt.contains("[warn]"), "got:\n{human_fail_txt}");
+        assert!(
+            human_fail_txt.contains("udevadm reload error"),
+            "got:\n{human_fail_txt}"
+        );
+
+        let mut json_fail = Vec::new();
+        assert_eq!(emit_outcome(&cmd_fail, true, &mut json_fail).unwrap(), 2);
+        let parsed_fail: CliJsonEnvelope<SystemdInstallOutcome> =
+            serde_json::from_slice(&json_fail).unwrap();
+        assert_eq!(parsed_fail.status, ExitClass::Attention);
+        assert_eq!(parsed_fail.exit_code, 2);
+        assert!(matches!(
+            parsed_fail.data.reloads[0].status,
+            ReloadStatus::Failed {
+                status: Some(9),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn format_install_human_renders_ok_skip_and_warn_reload_statuses() {
+        let outcome = SystemdInstallOutcome {
+            root: PathBuf::from("/"),
+            bin_path: PathBuf::from("/usr/local/bin/ferraid"),
+            installed_files: vec![PathBuf::from("/etc/systemd/system/ferraid@.service")],
+            reloads_attempted: true,
+            reloads: vec![
+                systemd_install::ReloadStep {
+                    command: "systemctl daemon-reload".into(),
+                    status: ReloadStatus::Ok,
+                },
+                systemd_install::ReloadStep {
+                    command: "udevadm control --reload-rules".into(),
+                    status: ReloadStatus::NotFound,
+                },
+                systemd_install::ReloadStep {
+                    command: "systemd-tmpfiles --create /etc/tmpfiles.d/ferraid.conf".into(),
+                    status: ReloadStatus::Failed {
+                        status: Some(1),
+                        detail: "exited with exit status: 1: bad rule".into(),
+                    },
+                },
+            ],
+        };
+        let text = format_install_human(&outcome);
+        assert!(text.contains("reloads:\n"), "got:\n{text}");
+        assert!(
+            text.contains("  [ok] systemctl daemon-reload\n"),
+            "got:\n{text}"
+        );
+        assert!(
+            text.contains("  [skip] udevadm control --reload-rules: not found in PATH\n"),
+            "got:\n{text}"
+        );
+        assert!(
+            text.contains(
+                "  [warn] systemd-tmpfiles --create /etc/tmpfiles.d/ferraid.conf: exited with exit status: 1: bad rule\n"
+            ),
+            "got:\n{text}"
+        );
     }
 }

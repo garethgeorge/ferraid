@@ -24,7 +24,8 @@ use super::{
     AssembleError, MemberDisk, MirrorReplicaTag, OfflineDisk, OfflinePool, OpenMode,
     OpenPoolOptions, PoolAssembly,
 };
-use crate::disk::device::{AccessMode, DeviceKey, device_key_for, resolve_parent_dev_num};
+use crate::disk::device::{AccessMode, DeviceKey, device_key_for};
+use crate::disk::fs_atomic::CreatedPathsGuard;
 use crate::disk::gpt::{FERRAID_INTENT_TYPE_GUID, FERRAID_META_TYPE_GUID};
 use crate::disk::host_config::{create_or_ensure_config_img, effective_intent_dir};
 use crate::disk::identity_bind::CandidateDevice;
@@ -54,6 +55,9 @@ struct OpenedPool {
     store: BackingStore,
     intent_log_dir: PathBuf,
     disks: Vec<ProbedDisk>,
+    /// Declared LAST so `mirror` and `store` drop (closing fds) BEFORE any
+    /// armed rollback removes newly created host `config.img` files and dirs.
+    host_staging: CreatedPathsGuard,
 }
 
 fn anchor_for_slice(disk: &ProbedDisk, slice: &ProbedSlice) -> ParityDiskAnchor {
@@ -89,17 +93,13 @@ fn open_parity_intent_opt(
 }
 
 fn try_open_partition_leaf_for_member(
-    array_guid: Guid,
     m: &MemberMeta,
-    disks: &[ProbedDisk],
     payload_access: AccessMode,
-    intent_access: AccessMode,
     store: &mut BackingStore,
 ) -> Result<Option<ResolvedCoords>> {
-    let Some((canon, key, dev_num)) = resolve_partition_leaf_for_member(m) else {
+    let Some((canon, key, _dev_num)) = resolve_partition_leaf_for_member(m) else {
         return Ok(None);
     };
-    let parent_dev_num = resolve_parent_dev_num(dev_num.0, dev_num.1);
     let (_, dev_len) = store.open_file_dev(key, &canon, payload_access, true)?;
     store.verify_claimed_slice(key, &canon, m.part_uuid.into(), 0, dev_len, None, true)?;
     let usable = m.usable_bytes;
@@ -125,13 +125,6 @@ fn try_open_partition_leaf_for_member(
         }
         .into());
     }
-    let anchor = ParityDiskAnchor {
-        key: Some(key),
-        dev_num: Some(dev_num),
-        parent_dev_num,
-    };
-    let (intent_part, intent_path) =
-        open_parity_intent_opt(array_guid, m, &anchor, disks, intent_access, store)?;
     Ok(Some(ResolvedCoords {
         payload: Some(SliceCoord {
             key,
@@ -141,8 +134,8 @@ fn try_open_partition_leaf_for_member(
         payload_len: usable,
         meta: None,
         path: canon,
-        intent_part,
-        intent_path,
+        intent_part: None,
+        intent_path: None,
     }))
 }
 
@@ -315,6 +308,10 @@ fn open_pool_locked(
     } else {
         AccessMode::ReadWrite
     };
+    // Declared BEFORE `store` / `mirror_inputs` so any Phase-2 failure closes
+    // open handles first and then rolls back newly created `config.img` files
+    // and ancestor directories without ever unlinking pre-existing files.
+    let mut host_staging = CreatedPathsGuard::new();
     let mut store = BackingStore::new();
     let mut mirror_inputs: Vec<(FileDev, ReplicaId, (SliceCoord, Option<PathBuf>))> = Vec::new();
     let mut opened_disk_reps: Vec<ProbedConfigSlice> = Vec::new();
@@ -373,13 +370,17 @@ fn open_pool_locked(
     let mut seen_host_keys: BTreeSet<DeviceKey> = BTreeSet::new();
     let host_exclusive = mode.always_exclusive() || !read_only;
     for (dir_ordinal, cfg_path) in selected.host_config_paths.iter().enumerate() {
+        let mut entry_staging = CreatedPathsGuard::new();
         if !read_only {
-            if let Err(e) = create_or_ensure_config_img(cfg_path) {
-                log::warn!(
-                    "ignoring inaccessible host config dir entry {}: {e:#}",
-                    cfg_path.display()
-                );
-                continue;
+            match create_or_ensure_config_img(cfg_path) {
+                Ok(res) => entry_staging.record(cfg_path, res),
+                Err(e) => {
+                    log::warn!(
+                        "ignoring inaccessible host config dir entry {}: {e:#}",
+                        cfg_path.display()
+                    );
+                    continue;
+                }
             }
         } else if !cfg_path.is_file() {
             continue;
@@ -413,6 +414,7 @@ fn open_pool_locked(
         }
         match store.open_file_dev(key, &canon, rep_access, host_exclusive) {
             Ok((hdev, len)) => {
+                host_staging.absorb(entry_staging);
                 mirror_inputs.push((
                     hdev,
                     ReplicaId::Host(dir_ordinal),
@@ -536,14 +538,7 @@ fn open_pool_locked(
                     )?;
                 }
                 Err(e) if !m.has_config() && is_kernel_ebusy(&e) => {
-                    if let Some(rc) = try_open_partition_leaf_for_member(
-                        array_guid,
-                        m,
-                        &selected.disks,
-                        p_access,
-                        rep_access,
-                        &mut store,
-                    )? {
+                    if let Some(rc) = try_open_partition_leaf_for_member(m, p_access, &mut store)? {
                         present.insert(m.part_uuid.as_guid(), rc);
                         continue;
                     }
@@ -602,9 +597,7 @@ fn open_pool_locked(
         } else if auto_scanned
             && !m.has_config()
             && let Some(rc) = try_open_partition_leaf_for_member(
-                array_guid,
                 m,
-                &selected.disks,
                 if mode == OpenMode::Offline {
                     if rw_target_part_uuid == Some(m.part_uuid) {
                         AccessMode::ReadWrite
@@ -614,7 +607,6 @@ fn open_pool_locked(
                 } else {
                     rep_access
                 },
-                rep_access,
                 &mut store,
             )?
         {
@@ -703,6 +695,7 @@ fn open_pool_locked(
         store,
         intent_log_dir,
         disks: selected.disks,
+        host_staging,
     })
 }
 
@@ -778,6 +771,7 @@ pub fn open_offline_pool(devices: &[PathBuf], opts: &OpenPoolOptions) -> Result<
         m
     };
 
+    opened.host_staging.disarm();
     Ok(OfflinePool {
         meta: opened.meta,
         seqno: opened.seqno,
@@ -952,6 +946,7 @@ pub fn assemble_for_daemon(
         Vec::new()
     };
 
+    opened.host_staging.disarm();
     Ok(PoolAssembly {
         meta: opened.meta,
         seqno: opened.seqno,

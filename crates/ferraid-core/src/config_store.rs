@@ -116,6 +116,70 @@ pub struct FailedReplica {
     pub id: ReplicaId,
 }
 
+/// Typed outcome of a two-phase [`ConfigMirror`] update.
+///
+/// Replaces the ambiguous `Result` + post-error `seqno` probing pattern by
+/// separating aborted updates (zero Phase-2 writes), durable commits
+/// (`durable_replicas >= 1`), and in-doubt writes (at least one Phase-2
+/// `write_at` landed in volatile cache, yet zero replicas completed `flush()`).
+#[must_use]
+#[derive(Debug)]
+pub enum ConfigUpdateOutcome<R = ()> {
+    /// No Phase-2 `Committed` page landed on any replica (pre-flight/edit
+    /// validation failed, Phase 1 failed, or every Phase-2 `write_at` failed).
+    /// `mirror.current()` and `mirror.seqno()` are unchanged.
+    Aborted {
+        failed: Vec<(Option<FailedReplica>, ConfigStoreError)>,
+    },
+    /// Phase 2 durably flushed `Committed(seqno)` to at least one replica
+    /// (`durable_replicas >= 1`). `mirror.current()` and `mirror.seqno()` have
+    /// advanced to `seqno`. `failed` collects every Phase-2 replica error
+    /// observed (empty on a clean full commit).
+    Committed {
+        seqno: u64,
+        value: R,
+        durable_replicas: usize,
+        failed: Vec<(Option<FailedReplica>, ConfigStoreError)>,
+    },
+    /// At least one replica's Phase-2 `write_at(Committed(seqno))` succeeded,
+    /// yet **zero** replicas completed `flush()` (`durable_replicas == 0`).
+    ///
+    /// `mirror.next_seqno()` stays advanced past `seqno`, every written
+    /// replica's cached `ab` slot is invalidated (`None`), and
+    /// `mirror.current()` / `mirror.seqno()` are **not** advanced.
+    InDoubt {
+        seqno: u64,
+        failed: Vec<(Option<FailedReplica>, ConfigStoreError)>,
+    },
+}
+
+impl<R> ConfigUpdateOutcome<R> {
+    /// All replica/mirror errors recorded during this update attempt.
+    pub fn failed(&self) -> &[(Option<FailedReplica>, ConfigStoreError)] {
+        match self {
+            Self::Aborted { failed }
+            | Self::Committed { failed, .. }
+            | Self::InDoubt { failed, .. } => failed,
+        }
+    }
+
+    /// Collapse into a strict `Result` succeeding ONLY on a clean commit with
+    /// zero replica failures (`Committed { failed: [], .. }`).
+    pub fn into_strict_result(self) -> Result<(u64, R), ConfigStoreError> {
+        match self {
+            Self::Committed {
+                seqno,
+                value,
+                failed,
+                ..
+            } if failed.is_empty() => Ok((seqno, value)),
+            Self::Aborted { failed }
+            | Self::Committed { failed, .. }
+            | Self::InDoubt { failed, .. } => Err(select_primary_error(failed)),
+        }
+    }
+}
+
 /// Errors from the config store. A torn/invalid SLOT is never an error —
 /// readers fall back; these are real faults.
 #[derive(Debug)]
@@ -249,14 +313,11 @@ async fn write_page_and_flush<D: BlockDev>(
     (true, Ok(()))
 }
 
-/// Record the most actionable Phase-2 error across replicas: prefer a fatal
-/// disk error (so callers like `ConfigManager` drop the dead disk immediately),
-/// then a fatal host error, otherwise preserve the first error encountered.
-fn record_phase2_error(
-    slot: &mut Option<(Option<FailedReplica>, ConfigStoreError)>,
-    replica: Option<FailedReplica>,
-    err: ConfigStoreError,
-) {
+/// Pick the most actionable error from a non-empty failure list: prefer a fatal
+/// disk error, then a fatal host error, otherwise preserve the first error.
+fn select_primary_error(
+    failed: Vec<(Option<FailedReplica>, ConfigStoreError)>,
+) -> ConfigStoreError {
     fn rank(rep: Option<FailedReplica>, err: &ConfigStoreError) -> u8 {
         match (rep, err) {
             (
@@ -276,14 +337,14 @@ fn record_phase2_error(
             _ => 1,
         }
     }
-    let next_rank = rank(replica, &err);
-    let replace = match slot {
-        None => true,
-        Some((prev_rep, prev_err)) => next_rank > rank(*prev_rep, prev_err),
-    };
-    if replace {
-        *slot = Some((replica, err));
+    let mut best: Option<(u8, ConfigStoreError)> = None;
+    for (rep, err) in failed {
+        let r = rank(rep, &err);
+        if best.as_ref().is_none_or(|(br, _)| r > *br) {
+            best = Some((r, err));
+        }
     }
+    best.map_or(ConfigStoreError::NoValidConfig, |(_, err)| err)
 }
 
 /// What assembly found and did (surfaced through `status`).
@@ -1217,7 +1278,7 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
             };
             for &slot in &slots[..n_slots] {
                 let epoch = self.alloc_epoch().map_err(|e| (None, e))?;
-                write_replica_page(
+                let (written, res) = write_replica_page(
                     idx,
                     &self.replicas[idx],
                     slot,
@@ -1225,8 +1286,15 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
                     CommitPhase::Committed,
                     &spec,
                 )
-                .await
-                .1?;
+                .await;
+                if let Err(err) = res {
+                    if written {
+                        // `write_at(Committed)` succeeded before `flush()` failed:
+                        // invalidate cached `ab` so no subsequent write clobbers `slot`.
+                        self.replicas[idx].ab = None;
+                    }
+                    return Err(err);
+                }
                 self.replicas[idx].ab = Some(AbPair::new(0, 1, slot, epoch));
             }
             self.replicas[idx].repair = ReplicaRepair::Clean;
@@ -1283,22 +1351,23 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
     ) -> Result<u64, ConfigStoreError> {
         self.update_reporting_failed(edit)
             .await
-            .map_err(|(_, err)| err)
+            .into_strict_result()
+            .map(|(seqno, ())| seqno)
     }
 
-    /// Like [`Self::update`], but on a replica error also reports which replica
-    /// failed so the caller can drop a dead peer from its fan-out and retry
-    /// with a fresh monotonic seqno.
+    /// Like [`Self::update`], returning a typed [`ConfigUpdateOutcome`] that
+    /// separates aborted attempts, durable commits (with any Phase-2 peer
+    /// errors), and zero-flush in-doubt writes so callers never probe `seqno`
+    /// after an error.
     pub async fn update_reporting_failed<F: FnOnce(&mut ArrayMeta)>(
         &mut self,
         edit: F,
-    ) -> Result<u64, (Option<FailedReplica>, ConfigStoreError)> {
+    ) -> ConfigUpdateOutcome<()> {
         self.try_update_reporting_failed(|meta| {
             edit(meta);
             Ok(())
         })
         .await
-        .map(|(seqno, ())| seqno)
     }
 
     /// Fallible two-phase committed update: applies `edit` to a copy of the
@@ -1315,61 +1384,80 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
     {
         self.try_update_reporting_failed(edit)
             .await
-            .map_err(|(_, err)| err)
+            .into_strict_result()
     }
 
-    /// Like [`Self::try_update`], reporting the failing [`FailedReplica`] on
-    /// replica I/O error. An `Err(e)` from `edit` returns
-    /// `Err((None, ConfigStoreError::Invalid(e)))` with zero I/O or counter
-    /// mutation.
-    pub async fn try_update_reporting_failed<R, F>(
-        &mut self,
-        edit: F,
-    ) -> Result<(u64, R), (Option<FailedReplica>, ConfigStoreError)>
+    /// Like [`Self::try_update`], returning a typed [`ConfigUpdateOutcome`].
+    /// An `Err(e)` from `edit` returns `ConfigUpdateOutcome::Aborted` with
+    /// `(None, ConfigStoreError::Invalid(e))` and zero I/O or counter mutation.
+    pub async fn try_update_reporting_failed<R, F>(&mut self, edit: F) -> ConfigUpdateOutcome<R>
     where
         F: FnOnce(&mut ArrayMeta) -> Result<R, MetaError>,
     {
         if self.replicas.is_empty() {
-            return Err((None, ConfigStoreError::NoValidConfig));
+            return ConfigUpdateOutcome::Aborted {
+                failed: vec![(None, ConfigStoreError::NoValidConfig)],
+            };
         }
 
         let current_seqno = self.seqno;
         let parent_hash = self.committed_hash;
         let prev_lineage = self.current.lineage.clone();
         let mut next = self.current.clone();
-        let out = edit(&mut next).map_err(|e| (None, ConfigStoreError::Invalid(e)))?;
+        let out = match edit(&mut next) {
+            Ok(v) => v,
+            Err(e) => {
+                return ConfigUpdateOutcome::Aborted {
+                    failed: vec![(None, ConfigStoreError::Invalid(e))],
+                };
+            }
+        };
 
         // `ConfigMirror` owns the bounded lineage ring: preserve prior lineage
         // even if `edit` replaced `*m`, then append `(current_seqno, parent_hash)`.
         next.lineage = prev_lineage;
         push_lineage(&mut next.lineage, current_seqno, parent_hash);
 
-        let payload = ConfigPayload::try_from_meta(&next)
-            .map_err(|e| (None, ConfigStoreError::Invalid(e)))?;
+        let payload = match ConfigPayload::try_from_meta(&next) {
+            Ok(p) => p,
+            Err(e) => {
+                return ConfigUpdateOutcome::Aborted {
+                    failed: vec![(None, ConfigStoreError::Invalid(e))],
+                };
+            }
+        };
         let payload_hash = payload.hash();
 
-        let epochs_needed = (self.replicas.len() as u64)
-            .checked_mul(2)
-            .ok_or((None, ConfigStoreError::CounterOverflow))?;
+        let Some(epochs_needed) = (self.replicas.len() as u64).checked_mul(2) else {
+            return ConfigUpdateOutcome::Aborted {
+                failed: vec![(None, ConfigStoreError::CounterOverflow)],
+            };
+        };
         if self.next_epoch.checked_add(epochs_needed).is_none() {
-            return Err((None, ConfigStoreError::CounterOverflow));
+            return ConfigUpdateOutcome::Aborted {
+                failed: vec![(None, ConfigStoreError::CounterOverflow)],
+            };
         }
 
         #[cfg(not(feature = "canary-config-reuse-seqno"))]
-        let seqno = {
+        let (seqno, next_after) = {
             let s = self.next_seqno;
-            let next_after = s
-                .checked_add(1)
-                .ok_or((None, ConfigStoreError::CounterOverflow))?;
-            self.next_seqno = next_after;
-            s
+            let Some(na) = s.checked_add(1) else {
+                return ConfigUpdateOutcome::Aborted {
+                    failed: vec![(None, ConfigStoreError::CounterOverflow)],
+                };
+            };
+            (s, na)
         };
         #[cfg(feature = "canary-config-reuse-seqno")]
-        let seqno = self
-            .seqno
-            .checked_add(1)
-            .filter(|&s| s < u64::MAX)
-            .ok_or((None, ConfigStoreError::CounterOverflow))?;
+        let seqno = match self.seqno.checked_add(1).filter(|&s| s < u64::MAX) {
+            Some(s) => s,
+            None => {
+                return ConfigUpdateOutcome::Aborted {
+                    failed: vec![(None, ConfigStoreError::CounterOverflow)],
+                };
+            }
+        };
 
         // Resolve target slots (`1 - live_slot`), lazily probing any replica
         // whose cached `AbPair` is `None`.
@@ -1382,17 +1470,20 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
                     1 - ab.live_slot()
                 }
                 None => {
-                    let slots = read_both_slots(&rep.dev, Some(&next.array_guid))
-                        .await
-                        .map_err(|e| {
-                            (
-                                Some(FailedReplica {
-                                    index: i,
-                                    id: rep.id,
-                                }),
-                                e,
-                            )
-                        })?;
+                    let slots = match read_both_slots(&rep.dev, Some(&next.array_guid)).await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            return ConfigUpdateOutcome::Aborted {
+                                failed: vec![(
+                                    Some(FailedReplica {
+                                        index: i,
+                                        id: rep.id,
+                                    }),
+                                    e,
+                                )],
+                            };
+                        }
+                    };
                     let summary = best_by_phase(&slots);
                     max_probed_epoch = max_probed_epoch.max(summary.max_epoch);
                     if let Some((c, c_slot)) = summary.committed {
@@ -1410,7 +1501,17 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
 
         self.next_epoch = self.next_epoch.max(max_probed_epoch);
         if self.next_epoch.checked_add(epochs_needed).is_none() {
-            return Err((None, ConfigStoreError::CounterOverflow));
+            return ConfigUpdateOutcome::Aborted {
+                failed: vec![(None, ConfigStoreError::CounterOverflow)],
+            };
+        }
+
+        // Advance `next_seqno` only once all read-only probes and overflow checks
+        // pass, right before Phase 1 writes begin, so transient probe/overflow
+        // failures never burn a seqno while any write attempt always consumes one.
+        #[cfg(not(feature = "canary-config-reuse-seqno"))]
+        {
+            self.next_seqno = next_after;
         }
 
         let spec = PageSpec {
@@ -1426,8 +1527,15 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
         // ---- Phase 1: Prepare (`Tentative`) — Disks first, then Hosts ----
         #[cfg(not(feature = "canary-2pc-skip-prepare"))]
         for &i in &write_order {
-            let epoch = self.alloc_epoch().map_err(|e| (None, e))?;
-            write_replica_page(
+            let epoch = match self.alloc_epoch() {
+                Ok(e) => e,
+                Err(e) => {
+                    return ConfigUpdateOutcome::Aborted {
+                        failed: vec![(None, e)],
+                    };
+                }
+            };
+            if let Err(err) = write_replica_page(
                 i,
                 &self.replicas[i],
                 target_slots[i],
@@ -1436,19 +1544,23 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
                 &spec,
             )
             .await
-            .1?;
+            .1
+            {
+                return ConfigUpdateOutcome::Aborted { failed: vec![err] };
+            }
         }
 
         // ---- Phase 2: Commit (`Committed`) — Disks first, then Hosts ----
-        let mut any_committed = false;
-        let mut phase2_err: Option<(Option<FailedReplica>, ConfigStoreError)> = None;
+        let mut any_written = false;
+        let mut durable_replicas = 0usize;
+        let mut phase2_failed: Vec<(Option<FailedReplica>, ConfigStoreError)> = Vec::new();
 
         for &i in &write_order {
             let target_slot = target_slots[i];
             let epoch = match self.alloc_epoch() {
                 Ok(e) => e,
                 Err(e) => {
-                    record_phase2_error(&mut phase2_err, None, e);
+                    phase2_failed.push((None, e));
                     break;
                 }
             };
@@ -1462,26 +1574,45 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
             )
             .await;
 
-            any_committed |= written;
+            any_written |= written;
             match res {
                 Ok(()) => {
+                    durable_replicas += 1;
                     self.replicas[i].ab = Some(AbPair::new(0, 1, target_slot, epoch));
                 }
-                Err((failed, e)) => {
-                    record_phase2_error(&mut phase2_err, failed, e);
+                Err(err) => {
+                    if written {
+                        // `write_at(Committed)` succeeded before `flush()` failed:
+                        // `target_slot` may hold `Committed(seqno)` in volatile
+                        // cache or on media, so invalidate cached `ab` to force
+                        // lazy re-probe before any future write touches either slot.
+                        self.replicas[i].ab = None;
+                    }
+                    phase2_failed.push(err);
                 }
             }
         }
 
-        if any_committed || phase2_err.is_none() {
+        if durable_replicas > 0 {
             self.seqno = seqno;
             self.committed_hash = payload_hash;
             self.parent_hash = parent_hash;
             self.current = next;
-        }
-        match phase2_err {
-            Some(err) => Err(err),
-            None => Ok((seqno, out)),
+            ConfigUpdateOutcome::Committed {
+                seqno,
+                value: out,
+                durable_replicas,
+                failed: phase2_failed,
+            }
+        } else if any_written {
+            ConfigUpdateOutcome::InDoubt {
+                seqno,
+                failed: phase2_failed,
+            }
+        } else {
+            ConfigUpdateOutcome::Aborted {
+                failed: phase2_failed,
+            }
         }
     }
 }
@@ -1835,15 +1966,17 @@ mod tests {
             }));
             let res = mirror
                 .update_reporting_failed(|doc| doc.array_name = pool_name("aborted"))
-                .await
-                .unwrap_err();
-            assert_eq!(
-                res.0,
-                Some(FailedReplica {
-                    index: 3,
-                    id: ReplicaId::Host(0),
-                })
-            );
+                .await;
+            assert!(matches!(
+                res,
+                ConfigUpdateOutcome::Aborted { ref failed }
+                    if failed.len() == 1
+                        && failed[0].0
+                            == Some(FailedReplica {
+                                index: 3,
+                                id: ReplicaId::Host(0),
+                            })
+            ));
             h0.set_fail_write(None);
 
             // Also stamp Tentative(2) onto h0's slot 0 to prove host scrubbing too.
@@ -2254,10 +2387,27 @@ mod tests {
             let report = mirror.roll_forward().await.unwrap();
             assert_eq!(report.repropagated, vec![0]);
 
-            h0.fail_read.set(Some(DevError::Io {
+            let eio = DevError::Io {
                 errno: 5,
                 transient: false,
-            }));
+            };
+            h0.fail_read.set(Some(eio));
+            // 2-host-only survivor: host_count == 2, one unreadable, one healthy -> boots & repropagates.
+            let mut mirror2 = ConfigMirror::read_agree(
+                vec![
+                    (h0.clone(), ReplicaId::Host(0)),
+                    (h1.clone(), ReplicaId::Host(1)),
+                ],
+                Some(&m.array_guid),
+            )
+            .await
+            .unwrap();
+            h0.fail_read.set(None);
+            let report2 = mirror2.roll_forward().await.unwrap();
+            assert_eq!(report2.repropagated, vec![0]);
+
+            // Sole host replica read error propagates ConfigStoreError::Dev.
+            h0.fail_read.set(Some(eio));
             let err = ConfigMirror::read_agree(
                 vec![(h0.clone(), ReplicaId::Host(0))],
                 Some(&m.array_guid),
@@ -2265,7 +2415,10 @@ mod tests {
             .await
             .err()
             .unwrap();
-            assert!(matches!(err, ConfigStoreError::Dev(_)));
+            assert!(
+                matches!(err, ConfigStoreError::Dev(e) if e == eio),
+                "expected {eio:?}, got {err:?}"
+            );
             h0.fail_read.set(None);
 
             // Phase-1 failure on Host(1) reports index 1 without advancing seqno.
@@ -2283,17 +2436,19 @@ mod tests {
                 errno: 5,
                 transient: false,
             }));
-            let err = mirror
+            let res = mirror
                 .update_reporting_failed(|doc| doc.array_name = pool_name("p1-fail"))
-                .await
-                .unwrap_err();
-            assert_eq!(
-                err.0,
-                Some(FailedReplica {
-                    index: 1,
-                    id: ReplicaId::Host(1),
-                })
-            );
+                .await;
+            assert!(matches!(
+                res,
+                ConfigUpdateOutcome::Aborted { ref failed }
+                    if failed.len() == 1
+                        && failed[0].0
+                            == Some(FailedReplica {
+                                index: 1,
+                                id: ReplicaId::Host(1),
+                            })
+            ));
             assert_eq!(mirror.seqno(), 2);
             h1.set_fail_write(None);
 
@@ -2306,16 +2461,26 @@ mod tests {
                     transient: false,
                 },
             );
-            let err = mirror
+            let res = mirror
                 .update_reporting_failed(|doc| doc.array_name = pool_name("p2-fail"))
-                .await
-                .unwrap_err();
-            assert_eq!(
-                err.0,
-                Some(FailedReplica {
-                    index: 2,
-                    id: ReplicaId::Host(2),
-                })
+                .await;
+            assert!(matches!(
+                res,
+                ConfigUpdateOutcome::Committed {
+                    seqno: 4,
+                    durable_replicas: 2,
+                    ref failed,
+                    ..
+                } if failed.len() == 1
+                    && failed[0].0
+                        == Some(FailedReplica {
+                            index: 2,
+                            id: ReplicaId::Host(2),
+                        })
+            ));
+            assert!(
+                mirror.replicas[2].ab.is_none(),
+                "Phase-2 flush error after write_at must invalidate cached ab slot"
             );
             assert_eq!(mirror.seqno(), 4);
             h2.set_fail_flush(None);
@@ -2736,5 +2901,421 @@ mod tests {
                 orig_d1
             );
         });
+    }
+
+    #[test]
+    fn phase2_flush_eio_invalidates_ab_returns_in_doubt_and_preserves_committed_across_next_update()
+    {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        #[derive(Clone)]
+        struct WriteCountdownDev {
+            inner: MemDev,
+            write_err: Rc<Cell<Option<(u32, DevError)>>>,
+        }
+        impl BlockDev for WriteCountdownDev {
+            fn len_bytes(&self) -> u64 {
+                self.inner.len_bytes()
+            }
+            fn io_align(&self) -> u32 {
+                self.inner.io_align()
+            }
+            async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> Result<(), DevError> {
+                self.inner.read_at(off, buf).await
+            }
+            async fn write_at(&self, off: u64, buf: &AlignedBuf) -> Result<(), DevError> {
+                if let Some((skip, err)) = self.write_err.get() {
+                    if skip == 0 {
+                        return Err(err);
+                    }
+                    self.write_err.set(Some((skip - 1, err)));
+                }
+                self.inner.write_at(off, buf).await
+            }
+            async fn flush(&self) -> Result<(), DevError> {
+                self.inner.flush().await
+            }
+        }
+
+        block_on(async {
+            // (a) 2-disk mirror: d0 fails Phase-2 flush() AFTER write_at(Committed(2))
+            // while d1 fails Phase-2 write_at -> InDoubt(2), ab invalidated on d0,
+            // current/seqno unchanged, next_seqno burned past 2.
+            let m = meta();
+            let d0_raw = cfg_dev();
+            let d1_raw = cfg_dev();
+            let d0 = WriteCountdownDev {
+                inner: d0_raw.clone(),
+                write_err: Rc::new(Cell::new(None)),
+            };
+            let d1 = WriteCountdownDev {
+                inner: d1_raw.clone(),
+                write_err: Rc::new(Cell::new(None)),
+            };
+            let mut mirror = ConfigMirror::format(
+                vec![(d0.clone(), meta_id(1)), (d1.clone(), meta_id(2))],
+                m.clone(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(mirror.seqno(), 1);
+            assert_eq!(mirror.next_seqno(), 2);
+
+            // Phase 1 issues 1 flush + 1 write per disk; arm Phase-2 faults (skip 1).
+            d0_raw.set_fail_flush_after(
+                1,
+                DevError::Io {
+                    errno: 5,
+                    transient: false,
+                },
+            );
+            d1.write_err.set(Some((
+                1,
+                DevError::Io {
+                    errno: 5,
+                    transient: true,
+                },
+            )));
+
+            let out = mirror
+                .update_reporting_failed(|doc| doc.array_name = pool_name("in-doubt-v2"))
+                .await;
+            assert!(
+                matches!(
+                    out,
+                    ConfigUpdateOutcome::InDoubt {
+                        seqno: 2,
+                        ref failed,
+                    } if failed.len() == 2
+                        && failed[0].0 == Some(FailedReplica { index: 0, id: meta_id(1) })
+                        && failed[1].0 == Some(FailedReplica { index: 1, id: meta_id(2) })
+                ),
+                "expected InDoubt(2) with both failures, got {out:?}"
+            );
+            assert!(
+                mirror.replicas[0].ab.is_none(),
+                "Phase-2 flush EIO after write_at must invalidate cached ab on d0"
+            );
+            assert_eq!(mirror.seqno(), 1, "InDoubt must not advance RAM seqno");
+            assert_eq!(
+                mirror.current().array_name,
+                "tank",
+                "InDoubt must not advance RAM current"
+            );
+            assert_eq!(
+                mirror.next_seqno(),
+                3,
+                "InDoubt must keep next_seqno burned past 2"
+            );
+
+            d0_raw.set_fail_flush(None);
+            d1.write_err.set(None);
+
+            // Next update (seqno 3) interrupted in Phase 1 on d1: because d0.ab == None,
+            // d0 lazily re-probes both slots, sees Committed(2) in slot 0, and writes
+            // Tentative(3) to slot 1 WITHOUT overwriting Committed(2)!
+            d1_raw.set_fail_write(Some(DevError::Io {
+                errno: 5,
+                transient: true,
+            }));
+            let out3 = mirror
+                .update_reporting_failed(|doc| doc.array_name = pool_name("aborted-v3"))
+                .await;
+            assert!(matches!(out3, ConfigUpdateOutcome::Aborted { .. }));
+            d1_raw.set_fail_write(None);
+
+            // Verify d0 preserved Committed(2) in slot 0 and put Tentative(3) in slot 1.
+            let d0_slots = read_both_slots(&d0_raw, Some(&m.array_guid)).await.unwrap();
+            assert_eq!(d0_slots[0].as_ref().unwrap().phase, CommitPhase::Committed);
+            assert_eq!(d0_slots[0].as_ref().unwrap().seqno, 2);
+            assert_eq!(d0_slots[0].as_ref().unwrap().meta.array_name, "in-doubt-v2");
+            assert_eq!(d0_slots[1].as_ref().unwrap().phase, CommitPhase::Tentative);
+            assert_eq!(d0_slots[1].as_ref().unwrap().seqno, 3);
+            // Re-agreeing d0+d1 MUST detect the lineage fork (Tentative(3) from seq 1 vs
+            // preserved Committed(2)) rather than silently reverting Committed(2) -> 1.
+            let agree_err = ConfigMirror::read_agree(
+                vec![(d0_raw.clone(), meta_id(1)), (d1_raw.clone(), meta_id(2))],
+                Some(&m.array_guid),
+            )
+            .await
+            .err()
+            .expect("must detect lineage fork against preserved Committed(2)");
+            assert!(matches!(
+                agree_err,
+                ConfigStoreError::LineageDiverged {
+                    older_seq: 2,
+                    newer_seq: 3
+                }
+            ));
+
+            // (b) Single-host mirror (ConfigPlacement::Host): Phase-2 flush EIO -> InDoubt,
+            // ab == None; subsequent interrupted Phase-1 write targets slot 1 and
+            // read_agree preserves Committed(2) instead of reverting to 1!
+            let mut host_meta = m.clone();
+            host_meta.config_placement = ConfigPlacement::Host;
+            host_meta.expected_host_replicas = 1;
+            for mm in &mut host_meta.members {
+                mm.meta_part_uuid = None;
+            }
+            let h0 = cfg_dev();
+            let mut single =
+                ConfigMirror::format(vec![(h0.clone(), ReplicaId::Host(0))], host_meta.clone())
+                    .await
+                    .unwrap();
+            h0.set_fail_flush_after(
+                1,
+                DevError::Io {
+                    errno: 5,
+                    transient: false,
+                },
+            );
+            let out_h = single
+                .update_reporting_failed(|doc| doc.array_name = pool_name("host-v2"))
+                .await;
+            assert!(matches!(
+                out_h,
+                ConfigUpdateOutcome::InDoubt { seqno: 2, .. }
+            ));
+            assert!(single.replicas[0].ab.is_none());
+            assert_eq!(single.seqno(), 1);
+            assert_eq!(single.next_seqno(), 3);
+
+            h0.set_fail_flush(Some(DevError::Io {
+                errno: 5,
+                transient: true,
+            }));
+            let out_h3 = single
+                .update_reporting_failed(|doc| doc.array_name = pool_name("host-v3"))
+                .await;
+            assert!(matches!(out_h3, ConfigUpdateOutcome::Aborted { .. }));
+            h0.set_fail_flush(None);
+
+            let agreed_h = ConfigMirror::read_agree(
+                vec![(h0.clone(), ReplicaId::Host(0))],
+                Some(&host_meta.array_guid),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                agreed_h.seqno(),
+                2,
+                "interrupted S+2 on single-host mirror must NOT revert Committed(S+1) to S"
+            );
+            assert_eq!(agreed_h.current().array_name, "host-v2");
+
+            // (c) Partial Committed (d0 durable, d1 transient Phase-2 flush EIO):
+            // d1.ab is invalidated, so interrupted S+2 does not clobber Committed(2)
+            // on d1 and read_agree cleanly adopts Committed(2).
+            let mut two_disk_meta = m.clone();
+            two_disk_meta.members[2].meta_part_uuid = None;
+            let p0 = cfg_dev();
+            let p1 = cfg_dev();
+            let mut partial = ConfigMirror::format(
+                vec![(p0.clone(), meta_id(1)), (p1.clone(), meta_id(2))],
+                two_disk_meta.clone(),
+            )
+            .await
+            .unwrap();
+            p1.set_fail_flush_after(
+                1,
+                DevError::Io {
+                    errno: 5,
+                    transient: true,
+                },
+            );
+            let out_c = partial
+                .update_reporting_failed(|doc| doc.array_name = pool_name("partial-v2"))
+                .await;
+            assert!(matches!(
+                out_c,
+                ConfigUpdateOutcome::Committed {
+                    seqno: 2,
+                    durable_replicas: 1,
+                    ref failed,
+                    ..
+                } if failed.len() == 1
+                    && failed[0].0 == Some(FailedReplica { index: 1, id: meta_id(2) })
+            ));
+            assert!(partial.replicas[1].ab.is_none());
+            p1.set_fail_flush(Some(DevError::Io {
+                errno: 5,
+                transient: true,
+            }));
+            let out_c3 = partial
+                .update_reporting_failed(|doc| doc.array_name = pool_name("partial-v3"))
+                .await;
+            assert!(matches!(out_c3, ConfigUpdateOutcome::Aborted { .. }));
+            p1.set_fail_flush(None);
+            let agreed_c = ConfigMirror::read_agree(
+                vec![(p0.clone(), meta_id(1)), (p1.clone(), meta_id(2))],
+                Some(&two_disk_meta.array_guid),
+            )
+            .await
+            .unwrap();
+            assert_eq!(agreed_c.seqno(), 2);
+            assert_eq!(agreed_c.current().array_name, "partial-v2");
+
+            // (d) D5 hygiene: transient lazy-probe read error does NOT burn next_seqno.
+            let fresh = cfg_dev();
+            let mut probe_mirror =
+                ConfigMirror::format(vec![(fresh.clone(), ReplicaId::Host(0))], m.clone())
+                    .await
+                    .unwrap();
+            probe_mirror.replicas[0].ab = None;
+            fresh.fail_read.set(Some(DevError::Io {
+                errno: 5,
+                transient: true,
+            }));
+            let before_next = probe_mirror.next_seqno();
+            let probe_out = probe_mirror
+                .update_reporting_failed(|doc| doc.array_name = pool_name("probe-fail"))
+                .await;
+            assert!(matches!(probe_out, ConfigUpdateOutcome::Aborted { .. }));
+            assert_eq!(
+                probe_mirror.next_seqno(),
+                before_next,
+                "lazy-probe failure before Phase 1 must not burn next_seqno"
+            );
+            fresh.fail_read.set(None);
+        });
+    }
+
+    #[test]
+    fn lazy_probe_tentative_slot_failed_replica_and_max_epoch_overflow() {
+        block_on(async {
+            let m = meta();
+            let eio = DevError::Io {
+                errno: 5,
+                transient: true,
+            };
+
+            // 1. Tentative-only slot in slot `t` must target `1 - t` without clobbering `t`.
+            for t_slot in [0u8, 1u8] {
+                let d0 = cfg_dev();
+                let mut mirror = ConfigMirror::format(vec![(d0.clone(), meta_id(1))], m.clone())
+                    .await
+                    .unwrap();
+                let d1 = cfg_dev();
+                write_slot(&d1, t_slot, 1, 5, CommitPhase::Tentative, Hash128::ZERO, &m)
+                    .await
+                    .unwrap();
+                mirror.push_replica(d1.clone(), meta_id(2));
+                assert!(mirror.replicas[1].ab.is_none());
+
+                let out = mirror
+                    .update_reporting_failed(|doc| doc.array_name = pool_name("tent-target"))
+                    .await;
+                assert!(matches!(
+                    out,
+                    ConfigUpdateOutcome::Committed {
+                        seqno: 2,
+                        durable_replicas: 2,
+                        ref failed,
+                        ..
+                    } if failed.is_empty()
+                ));
+                let slots = read_both_slots(&d1, Some(&m.array_guid)).await.unwrap();
+                let kept = slots[t_slot as usize]
+                    .as_ref()
+                    .expect("tentative slot kept");
+                assert_eq!(kept.phase, CommitPhase::Tentative);
+                assert_eq!(kept.epoch, 5);
+                let written = slots[(1 - t_slot) as usize]
+                    .as_ref()
+                    .expect("opposite slot written");
+                assert_eq!(written.phase, CommitPhase::Committed);
+                assert_eq!(written.seqno, 2);
+                assert_eq!(written.meta.array_name, "tent-target");
+            }
+
+            // 2. Lazy-probe read_both_slots error reports exact Some(FailedReplica) and preserves next_seqno.
+            let d0 = cfg_dev();
+            let mut mirror = ConfigMirror::format(vec![(d0, meta_id(1))], m.clone())
+                .await
+                .unwrap();
+            let bad = cfg_dev();
+            bad.fail_read.set(Some(eio));
+            mirror.push_replica(bad, meta_id(2));
+            let next_before = mirror.next_seqno();
+            let out = mirror
+                .update_reporting_failed(|doc| doc.array_name = pool_name("probe-err"))
+                .await;
+            assert!(
+                matches!(
+                    out,
+                    ConfigUpdateOutcome::Aborted { ref failed }
+                        if failed.len() == 1
+                            && failed[0].0 == Some(FailedReplica { index: 1, id: meta_id(2) })
+                            && matches!(failed[0].1, ConfigStoreError::Dev(e) if e == eio)
+                ),
+                "expected Aborted with FailedReplica(1) and {eio:?}, got {out:?}"
+            );
+            assert_eq!(mirror.next_seqno(), next_before);
+
+            // 3. Post-probe max_probed_epoch overflow aborts with CounterOverflow and preserves next_seqno.
+            let d0 = cfg_dev();
+            let mut mirror = ConfigMirror::format(vec![(d0, meta_id(1))], m.clone())
+                .await
+                .unwrap();
+            let high_ep = cfg_dev();
+            // Two replicas require 4 epochs; u64::MAX - 2 + 4 overflows.
+            write_slot(
+                &high_ep,
+                0,
+                1,
+                u64::MAX - 2,
+                CommitPhase::Committed,
+                Hash128::ZERO,
+                &m,
+            )
+            .await
+            .unwrap();
+            mirror.push_replica(high_ep, meta_id(2));
+            let next_before = mirror.next_seqno();
+            let out = mirror
+                .update_reporting_failed(|doc| doc.array_name = pool_name("epoch-ovf"))
+                .await;
+            assert!(
+                matches!(
+                    out,
+                    ConfigUpdateOutcome::Aborted { ref failed }
+                        if failed.len() == 1
+                            && failed[0].0.is_none()
+                            && matches!(failed[0].1, ConfigStoreError::CounterOverflow)
+                ),
+                "expected Aborted with CounterOverflow, got {out:?}"
+            );
+            assert_eq!(mirror.next_seqno(), next_before);
+        });
+    }
+
+    #[test]
+    fn is_valid_ancestor_empty_lineage_and_gap_contract() {
+        let m = meta();
+        let make_page =
+            |seqno: u64, payload_hash: Hash128, parent_hash: Hash128| DecodedConfigPage {
+                seqno,
+                epoch: seqno,
+                phase: CommitPhase::Committed,
+                payload_hash,
+                parent_hash,
+                meta: m.clone(),
+            };
+        let h_a = Hash128([0xAA; 16]);
+        let h_b = Hash128([0xBB; 16]);
+        let h_wrong = Hash128([0xCC; 16]);
+
+        // Adjacent seqno with empty lineage checks `older.payload_hash == newer.parent_hash`.
+        let older = make_page(4, h_a, Hash128::ZERO);
+        let newer_ok = make_page(5, h_b, h_a);
+        let newer_bad = make_page(5, h_b, h_wrong);
+        assert!(is_valid_ancestor(&newer_ok, &older));
+        assert!(!is_valid_ancestor(&newer_bad, &older));
+
+        // Gap > 1 with empty lineage intentionally accepts (`true`) because single parent_hash
+        // cannot prove or disprove non-adjacent ancestry.
+        let newer_gap = make_page(6, h_b, h_wrong);
+        assert!(is_valid_ancestor(&newer_gap, &older));
     }
 }

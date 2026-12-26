@@ -1880,8 +1880,19 @@ fn prop_beyond_tolerance_is_clean_error() {
                 .map(|(id, b)| ShardMut::new(*id, b.as_mut_slice()))
                 .collect();
             let err = pc.reconstruct(&present, &mut missing).unwrap_err();
-            let too_many = matches!(err, ParityError::TooManyErasures { .. });
-            assert!(too_many, "expected TooManyErasures, got {:?}", err);
+            assert_eq!(
+                err,
+                ParityError::TooManyErasures {
+                    num_parity,
+                    missing: erase_count,
+                }
+            );
+            assert!(
+                out_bufs
+                    .iter()
+                    .all(|(_, buf)| buf.iter().all(|&b| b == 0xAA)),
+                "TooManyErasures must leave output buffers untouched"
+            );
         });
 }
 

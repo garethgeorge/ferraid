@@ -10,8 +10,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 pub use crate::status::{
-    ArrayEvent, EventKind, FailureReason, Severity, StatusInfo, StopPhaseKind, VdevMount,
-    VdevStatus,
+    ArrayEvent, EventKind, FailureReason, JobHandle, Severity, StatusInfo, StopPhaseKind,
+    VdevMount, VdevStatus,
 };
 pub use crate::telemetry::{ArrayLiveTotals, LatencyHist, MetricsSample};
 use ferraid_core::array::OpKind;
@@ -359,7 +359,7 @@ pub enum RpcResponse {
     Plan(ActionPlan),
     Accepted {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        job: Option<OpKind>,
+        job: Option<JobHandle>,
     },
     Ok,
     Conflict(ConflictReason),
@@ -488,8 +488,12 @@ mod tests {
         }
 
         // Offline actions are no longer accepted on the online wire protocol.
-        let offline_json = r#"{"protocol_version":1,"id":99,"op":"preview_plan","action":{"kind":"pool_rename","pool":"tank","new_name":"vault"}}"#;
-        assert!(serde_json::from_str::<WireRequest>(offline_json).is_err());
+        for offline_json in [
+            r#"{"protocol_version":1,"id":99,"op":"preview_plan","action":{"kind":"pool_rename","pool":"tank","new_name":"vault"}}"#,
+            r#"{"protocol_version":1,"id":100,"op":"preview_plan","action":{"kind":"pool_import","pool_or_guid":"tank"}}"#,
+        ] {
+            assert!(serde_json::from_str::<WireRequest>(offline_json).is_err());
+        }
 
         assert!(
             RpcRequest::TelemetryHistory {
@@ -569,8 +573,9 @@ mod tests {
                 },
             }),
             RpcResponse::Accepted {
-                job: Some(OpKind::Rebuild),
+                job: Some(JobHandle::new(OpKind::Rebuild, 100, 3)),
             },
+            RpcResponse::Accepted { job: None },
             RpcResponse::Ok,
             RpcResponse::Conflict(ConflictReason::MountedVdevs {
                 vdevs: vec![(

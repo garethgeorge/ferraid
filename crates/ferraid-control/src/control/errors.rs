@@ -736,9 +736,93 @@ mod tests {
         assert_eq!(not_sock.exit_class, ExitClass::Error);
         assert_eq!(not_sock.rpc_code, RpcErrorCode::InvalidState);
 
+        // CoordRpcError::Conflict
+        let coord_conflict = classify_error(
+            &CoordRpcError::Conflict(ConflictReason::StalePlan {
+                expected: "a".into(),
+                current: "b".into(),
+            })
+            .into(),
+        );
+        assert_eq!(coord_conflict.exit_class, ExitClass::Conflict);
+        assert_eq!(coord_conflict.rpc_code, RpcErrorCode::Conflict);
+        assert_eq!(
+            coord_conflict.error.conflict,
+            Some(ConflictReason::StalePlan {
+                expected: "a".into(),
+                current: "b".into(),
+            })
+        );
+
+        // BindError
+        let bind_err = classify_error(
+            &BindError::SizeMismatch {
+                member_guid: guid,
+                member_label: "data-0".into(),
+                required_end: 8192,
+                candidate: ferraid_datapath::disk::identity_bind::CandidateDevice {
+                    path: PathBuf::from("/dev/sda"),
+                    dev_len_bytes: 4096,
+                    dev_num: (8, 0),
+                    parent_dev_num: None,
+                    part_uuid: None,
+                    disk_guid: None,
+                    gpt_type_guid: None,
+                },
+            }
+            .into(),
+        );
+        assert_eq!(bind_err.exit_class, ExitClass::Error);
+        assert_eq!(bind_err.rpc_code, RpcErrorCode::InvalidState);
+
         // Core errors + io::Error fallback + untyped default
         assert_eq!(
+            classify_error_code(
+                &ConfigStoreError::Dev(DevError::Io {
+                    errno: libc::EIO,
+                    transient: false,
+                })
+                .into()
+            ),
+            RpcErrorCode::IoError
+        );
+        assert_eq!(
+            classify_error_code(&ConfigStoreError::Invalid(MetaError::BadPoolName).into()),
+            RpcErrorCode::InvalidRequest
+        );
+        assert_eq!(
             classify_error_code(&ConfigStoreError::NoValidConfig.into()),
+            RpcErrorCode::NotFound
+        );
+        assert_eq!(
+            classify_error_code(&ConfigStoreError::Diverged { seqno: 2 }.into()),
+            RpcErrorCode::InvalidState
+        );
+        assert_eq!(
+            classify_error_code(
+                &ConfigStoreError::LineageDiverged {
+                    older_seq: 1,
+                    newer_seq: 3,
+                }
+                .into()
+            ),
+            RpcErrorCode::InvalidState
+        );
+        assert_eq!(
+            classify_error_code(&ConfigStoreError::CounterOverflow.into()),
+            RpcErrorCode::InvalidState
+        );
+
+        assert_eq!(
+            classify_error_code(&ArrayError::InvalidRequest.into()),
+            RpcErrorCode::InvalidRequest
+        );
+        assert_eq!(
+            classify_error_code(&ArrayError::Geometry("bad geo").into()),
+            RpcErrorCode::InvalidRequest
+        );
+        assert_eq!(
+            classify_error_code(&ArrayError::NoSuchDevice.into()),
             RpcErrorCode::NotFound
         );
         assert_eq!(
@@ -752,6 +836,23 @@ mod tests {
             RpcErrorCode::IoError
         );
         assert_eq!(
+            classify_error_code(
+                &ArrayError::Intent(ferraid_core::intent::IntentError::NoValidHeader).into()
+            ),
+            RpcErrorCode::IoError
+        );
+        assert_eq!(
+            classify_error_code(&ArrayError::Cancelled.into()),
+            RpcErrorCode::InvalidState
+        );
+        assert_eq!(
+            classify_error_code(
+                &ArrayError::Parity(ferraid_core::parity::ParityError::NoDataDisks).into()
+            ),
+            RpcErrorCode::Internal
+        );
+
+        assert_eq!(
             classify_error_code(&MetaError::BadPoolName.into()),
             RpcErrorCode::InvalidRequest
         );
@@ -760,6 +861,18 @@ mod tests {
                 io::ErrorKind::PermissionDenied
             ))),
             RpcErrorCode::PermissionDenied
+        );
+        assert_eq!(
+            classify_error_code(&anyhow::Error::new(io::Error::from(
+                io::ErrorKind::NotFound
+            ))),
+            RpcErrorCode::NotFound
+        );
+        assert_eq!(
+            classify_error_code(&anyhow::Error::new(io::Error::from(
+                io::ErrorKind::BrokenPipe
+            ))),
+            RpcErrorCode::IoError
         );
         assert_eq!(
             classify_error_code(&anyhow::anyhow!("opaque internal failure")),

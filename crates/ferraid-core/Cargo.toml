@@ -12,6 +12,7 @@ xxhash-rust = { workspace = true }
 zerocopy = { workspace = true }
 
 [dev-dependencies]
+bolero = { workspace = true }
 ferraid-core = { path = ".", features = ["test-utils"] }
 serde_json = { workspace = true }
 tempfile = { workspace = true }

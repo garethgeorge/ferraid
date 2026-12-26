@@ -13,26 +13,26 @@
 //!   creation.
 
 use std::cell::{Cell, RefCell};
-#[cfg(any(test, feature = "test-utils"))]
-use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
-#[cfg(any(test, feature = "test-utils"))]
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::task::{Context as TaskContext, Poll, Waker};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
+#[cfg(any(test, feature = "test-utils"))]
 use ferraid_core::array::OpKind;
 use ferraid_core::blockdev::{PooledBuf, ScratchPool};
 use ferraid_core::meta::ArrayMeta;
 use ferraid_proto::rpc::{EventKind, Severity, StopPhaseKind};
-use ferraid_proto::status::{CompletedJob, JobOutcome, OpProgress};
+use ferraid_proto::status::{
+    ArrayStatus, CompletedJob, JobHandle, JobOutcome, JobPollStatus, OpProgress,
+};
 use io_uring::{opcode, types};
 use libublk::ctrl::UblkCtrl;
 use libublk::io::{UblkDev, UblkQueue};
@@ -43,7 +43,7 @@ use crate::coordinator::{
 };
 use crate::disk::pool_lock::{
     RUNTIME_FILES_LOCK, UBLK_TABLE_SCHEMA_VERSION, UblkDeviceEntry, UblkRecoveryTable,
-    ensure_member_symlink, read_ublk_table, remove_pool_symlinks, remove_ublk_table,
+    ensure_member_symlink, read_ublk_table, remove_pool_symlinks_for_pool, remove_ublk_table,
     write_ublk_table,
 };
 use crate::io::metered_dev::AtomicIoClassHist;
@@ -151,7 +151,7 @@ impl super::UblkIoHandler for VdQueueHandler {
         let t0 = Instant::now();
         let op = iod.op_flags & 0xff;
         let off = iod.start_sector << 9;
-        let bytes = iod.nr_sectors << 9;
+        let bytes = u64::from(iod.nr_sectors) << 9;
 
         if self.read_only
             && matches!(
@@ -168,7 +168,7 @@ impl super::UblkIoHandler for VdQueueHandler {
             return -libc::EIO;
         }
 
-        let vop = if bytes as usize > io_buf.len() {
+        let vop = if bytes > io_buf.len() as u64 {
             log::warn!(
                 "ublk op {op} len {} exceeds max_io_buf_bytes {}",
                 bytes,
@@ -335,7 +335,6 @@ pub struct VdevInfo {
     pub symlink_path: Option<PathBuf>,
     pub size_bytes: u64,
     pub guest_telemetry: Arc<AtomicIoClassHist>,
-    reattached: bool,
 }
 
 /// Optional runtime context for `UBLK_F_USER_RECOVERY` (`ublk.json`) and
@@ -472,7 +471,7 @@ pub(crate) fn validate_recovery_table(
     RecoveryTableCheck::Valid(ids)
 }
 
-fn logical_bs_shift_for_io_align(io_align: u32) -> u8 {
+pub(super) fn logical_bs_shift_for_io_align(io_align: u32) -> u8 {
     io_align.max(512).trailing_zeros() as u8
 }
 
@@ -624,301 +623,8 @@ impl UblkCtrlBackend for KernelUblkBackend {
     }
 }
 
-/// Lifecycle state of a simulated kernel ublk device inside [`MockUblkKernel`].
 #[cfg(any(test, feature = "test-utils"))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MockUblkDevState {
-    Live,
-    Quiesced,
-    /// `kill_dev` has unblocked the device; awaiting Pass 2 `del_dev`.
-    Killed,
-}
-
-/// Snapshot of one simulated kernel ublk device inside [`MockUblkKernel`].
-#[cfg(any(test, feature = "test-utils"))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MockUblkDev {
-    pub dev_id: i32,
-    pub state: MockUblkDevState,
-    pub size_bytes: u64,
-    pub read_only: bool,
-    pub io_align: u32,
-    pub reattached: bool,
-    pub user_recovery: bool,
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-#[derive(Debug, Default)]
-struct MockUblkState {
-    next_dev_id: i32,
-    devices: BTreeMap<i32, MockUblkDev>,
-    deleted_count: usize,
-    user_recovery_unavailable: bool,
-    fail_recover_dev_id: Option<i32>,
-    fail_del_once: Option<(i32, i32)>,
-}
-
-/// Deterministic in-memory mock of Linux `ublk_drv` control state for
-/// host-tier pool lifecycle testing and fuzzing without root or `/dev/ublk*`.
-#[cfg(any(test, feature = "test-utils"))]
-#[derive(Debug, Default)]
-pub struct MockUblkKernel {
-    inner: Mutex<MockUblkState>,
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-impl MockUblkKernel {
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self::default())
-    }
-
-    /// Simulate `SIGKILL` of the worker serving this pool: every `Live`
-    /// user-recovery vdev transitions to `Quiesced` (leaving runtime files and
-    /// symlinks on disk untouched); non-recovery vdevs are dropped by the
-    /// kernel.
-    pub fn sigkill_pool(&self) {
-        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut to_remove = Vec::new();
-        for (&id, dev) in st.devices.iter_mut() {
-            if dev.state == MockUblkDevState::Live {
-                if dev.user_recovery {
-                    dev.state = MockUblkDevState::Quiesced;
-                } else {
-                    to_remove.push(id);
-                }
-            }
-        }
-        for id in to_remove {
-            st.devices.remove(&id);
-            st.deleted_count += 1;
-        }
-    }
-
-    /// Fault injection: remove a single `Quiesced` device out-of-band (leaving
-    /// `ublk.json` stale/partial on disk).
-    pub fn drop_quiesced_device(&self, dev_id: i32) -> bool {
-        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if st
-            .devices
-            .get(&dev_id)
-            .is_some_and(|d| d.state == MockUblkDevState::Quiesced)
-        {
-            st.devices.remove(&dev_id);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Fault injection: cause the next `UBLK_DEV_F_RECOVER_DEV` attempt on
-    /// `dev_id` to fail without transitioning the device out of `Quiesced`.
-    pub fn inject_fail_recover_for(&self, dev_id: i32) {
-        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        st.fail_recover_dev_id = Some(dev_id);
-    }
-
-    /// Fault injection: cause the next `del_dev(dev_id)` call to fail once
-    /// with negative `errno` (e.g. `-libc::EBUSY` or `-libc::EPERM`).
-    pub fn inject_fail_del_once(&self, dev_id: i32, neg_errno: i32) {
-        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        st.fail_del_once = Some((dev_id, neg_errno));
-    }
-
-    /// Fault injection: simulate an older kernel lacking `UBLK_F_USER_RECOVERY`.
-    pub fn set_user_recovery_unavailable(&self, unavailable: bool) {
-        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        st.user_recovery_unavailable = unavailable;
-    }
-
-    pub fn get(&self, dev_id: i32) -> Option<MockUblkDev> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .devices
-            .get(&dev_id)
-            .cloned()
-    }
-
-    pub fn devices(&self) -> Vec<MockUblkDev> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .devices
-            .values()
-            .cloned()
-            .collect()
-    }
-
-    pub fn live_count(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .devices
-            .values()
-            .filter(|d| d.state == MockUblkDevState::Live)
-            .count()
-    }
-
-    pub fn quiesced_count(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .devices
-            .values()
-            .filter(|d| d.state == MockUblkDevState::Quiesced)
-            .count()
-    }
-
-    pub fn total_device_count(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .devices
-            .len()
-    }
-
-    pub fn deleted_count(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .deleted_count
-    }
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-impl UblkCtrlBackend for MockUblkKernel {
-    fn read_dev_state_and_params(
-        &self,
-        dev_id: i32,
-    ) -> std::result::Result<(u16, libublk::sys::ublk_params), String> {
-        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let dev = st
-            .devices
-            .get(&dev_id)
-            .ok_or_else(|| format!("mock ublk {dev_id} not found (ENODEV)"))?;
-        let state = match dev.state {
-            MockUblkDevState::Live => libublk::sys::UBLK_S_DEV_LIVE as u16,
-            MockUblkDevState::Quiesced => libublk::sys::UBLK_S_DEV_QUIESCED as u16,
-            MockUblkDevState::Killed => libublk::sys::UBLK_S_DEV_DEAD as u16,
-        };
-        let lbs_shift = logical_bs_shift_for_io_align(dev.io_align);
-        let pbs_shift = lbs_shift.max(12);
-        let extra_attrs = if dev.read_only {
-            libublk::sys::UBLK_ATTR_READ_ONLY
-        } else {
-            0
-        };
-        let params = super::basic_ublk_params(
-            dev.size_bytes,
-            524_288,
-            lbs_shift,
-            pbs_shift,
-            pbs_shift,
-            extra_attrs,
-        );
-        Ok((state, params))
-    }
-
-    fn spawn_vdev(
-        &self,
-        params: UblkVdevSpawnParams,
-        on_pre_start: Box<dyn FnOnce(i32) + Send>,
-    ) -> Result<SpawnedUblkVdev> {
-        if let Some(dev_id) = params.recover_dev_id {
-            {
-                let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if st.fail_recover_dev_id == Some(dev_id) {
-                    st.fail_recover_dev_id = None;
-                    anyhow::bail!("injected UBLK_DEV_F_RECOVER_DEV failure for ublk {dev_id}");
-                }
-                let dev = st
-                    .devices
-                    .get(&dev_id)
-                    .ok_or_else(|| anyhow::anyhow!("mock ublk {dev_id} not found for recovery"))?;
-                anyhow::ensure!(
-                    dev.state == MockUblkDevState::Quiesced,
-                    "mock ublk {dev_id} is not quiesced ({:?})",
-                    dev.state
-                );
-            }
-            on_pre_start(dev_id);
-            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let dev = st
-                .devices
-                .get_mut(&dev_id)
-                .ok_or_else(|| anyhow::anyhow!("mock ublk {dev_id} vanished during recovery"))?;
-            dev.state = MockUblkDevState::Live;
-            dev.reattached = true;
-            return Ok(SpawnedUblkVdev {
-                dev_id,
-                user_recovery_unavailable: false,
-                thread: None,
-            });
-        }
-
-        let (dev_id, unavail) = {
-            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let id = st.next_dev_id;
-            st.next_dev_id += 1;
-            (id, st.user_recovery_unavailable)
-        };
-        if !unavail {
-            on_pre_start(dev_id);
-        }
-        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        st.devices.insert(
-            dev_id,
-            MockUblkDev {
-                dev_id,
-                state: MockUblkDevState::Live,
-                size_bytes: params.size_bytes,
-                read_only: params.read_only,
-                io_align: params.io_align,
-                reattached: false,
-                user_recovery: !unavail,
-            },
-        );
-        Ok(SpawnedUblkVdev {
-            dev_id,
-            user_recovery_unavailable: unavail,
-            thread: None,
-        })
-    }
-
-    fn kill_dev(&self, dev_id: i32) -> std::result::Result<(), libublk::UblkError> {
-        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(dev) = st.devices.get_mut(&dev_id) else {
-            return Err(libublk::UblkError::UringIOError(-libc::ENODEV));
-        };
-        // Mirrors `spawn_ublk_device`: clean kill of a live fresh (`ADD_DEV`)
-        // device unwinds `run_target` and deletes the device before the queue
-        // thread joins; quiesced or `RECOVER_DEV` devices stay until Pass 2
-        // `del_dev`.
-        if dev.state == MockUblkDevState::Live && !dev.reattached {
-            st.devices.remove(&dev_id);
-            st.deleted_count += 1;
-        } else {
-            dev.state = MockUblkDevState::Killed;
-        }
-        Ok(())
-    }
-
-    fn del_dev(&self, dev_id: i32) -> std::result::Result<(), libublk::UblkError> {
-        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((target, neg_errno)) = st.fail_del_once
-            && target == dev_id
-        {
-            st.fail_del_once = None;
-            return Err(libublk::UblkError::UringIOError(neg_errno));
-        }
-        if st.devices.remove(&dev_id).is_some() {
-            st.deleted_count += 1;
-            Ok(())
-        } else {
-            Err(libublk::UblkError::UringIOError(-libc::ENODEV))
-        }
-    }
-}
+pub use super::mock::{MockUblkDev, MockUblkDevState, MockUblkKernel};
 
 /// Probe a single kernel ublk device `dev_id` and confirm it is currently
 /// `UBLK_S_DEV_QUIESCED` with byte size, `UBLK_ATTR_READ_ONLY` flag, and
@@ -987,25 +693,48 @@ fn teardown_ublk_devices(
     (killed, deleted, del_errors)
 }
 
+fn format_del_errors(
+    pool_guid: &str,
+    noun: &str,
+    mut del_errors: Vec<(i32, libublk::UblkError)>,
+) -> anyhow::Error {
+    let failed_count = del_errors.len();
+    let detail = del_errors
+        .iter()
+        .map(|(id, e)| format!("ublk {id}: {e}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let (_, first_err) = del_errors.remove(0);
+    let err: anyhow::Error = match first_err {
+        libublk::UblkError::IOError(io_err) => io_err.into(),
+        other => other.into(),
+    };
+    err.context(format!(
+        "failed to delete {failed_count} {noun} for pool {pool_guid} ({detail}); \
+         keeping ublk.json intact for retry"
+    ))
+}
+
 fn teardown_attached_vdevs(
     backend: &dyn UblkCtrlBackend,
     vdevs: &[VdevInfo],
     dev_threads: &mut Vec<JoinHandle<()>>,
-) {
+) -> Vec<(i32, libublk::UblkError)> {
     let kill_ids: Vec<i32> = vdevs.iter().map(|v| v.dev_id).collect();
-    // Fresh (`UBLK_DEV_F_ADD_DEV`) devices already ran `del_dev_async_with_fallback`
-    // inside `spawn_ublk_device` before `UblkCtrl` dropped; only reattached
-    // (`UBLK_DEV_F_RECOVER_DEV`) devices require explicit deletion after joining.
-    let del_ids: Vec<i32> = vdevs
-        .iter()
-        .filter(|v| v.reattached)
-        .map(|v| v.dev_id)
-        .collect();
-    teardown_ublk_devices(backend, &kill_ids, &del_ids, || {
+    // Run Pass 2 `del_dev` across ALL vdevs after joining queue threads:
+    // - Reattached (`UBLK_DEV_F_RECOVER_DEV`) devices require explicit deletion
+    //   after joining.
+    // - Fresh (`UBLK_DEV_F_ADD_DEV`) devices already ran `del_dev_async_with_fallback`
+    //   inside `spawn_ublk_device_with_teardown`; if that succeeded, `del_dev`
+    //   returns `-ENODEV`/`-ENOENT` (ignored as already gone), and if it failed
+    //   (e.g. `EBUSY`/`EPERM`), Pass 2 retries and surfaces any remaining error so
+    //   callers keep `ublk.json` intact.
+    let (_, _, del_errors) = teardown_ublk_devices(backend, &kill_ids, &kill_ids, || {
         for t in dev_threads.drain(..) {
             let _ = t.join();
         }
     });
+    del_errors
 }
 
 /// Force-delete every orphaned or quiesced ublk device recorded in `table` in
@@ -1025,7 +754,7 @@ pub fn force_delete_quiesced_vdevs(
     table: &UblkRecoveryTable,
     _lock: &crate::disk::pool_lock::PoolLockGuard,
 ) -> usize {
-    force_delete_quiesced_vdevs_inner(&KernelUblkBackend, table)
+    force_delete_quiesced_vdevs_report(&KernelUblkBackend, table).0
 }
 
 /// Like [`force_delete_quiesced_vdevs`], returning an error if any device
@@ -1044,35 +773,15 @@ pub fn force_delete_quiesced_vdevs_checked_with_backend(
     _lock: &crate::disk::pool_lock::PoolLockGuard,
     backend: &dyn UblkCtrlBackend,
 ) -> Result<usize> {
-    let (deleted, mut del_errors) = force_delete_quiesced_vdevs_report(backend, table);
+    let (deleted, del_errors) = force_delete_quiesced_vdevs_report(backend, table);
     if !del_errors.is_empty() {
-        let failed_count = del_errors.len();
-        let detail = del_errors
-            .iter()
-            .map(|(id, e)| format!("ublk {id}: {e}"))
-            .collect::<Vec<_>>()
-            .join("; ");
-        let (_, first_err) = del_errors.remove(0);
-        let err: anyhow::Error = match first_err {
-            libublk::UblkError::IOError(io_err) => io_err.into(),
-            other => other.into(),
-        };
-        return Err(err).with_context(|| {
-            format!(
-                "failed to delete {failed_count} quiesced ublk device(s) for pool {} ({detail}); \
-                 keeping ublk.json intact for retry",
-                table.pool_guid
-            )
-        });
+        return Err(format_del_errors(
+            &table.pool_guid,
+            "quiesced ublk device(s)",
+            del_errors,
+        ));
     }
     Ok(deleted)
-}
-
-fn force_delete_quiesced_vdevs_inner(
-    backend: &dyn UblkCtrlBackend,
-    table: &UblkRecoveryTable,
-) -> usize {
-    force_delete_quiesced_vdevs_report(backend, table).0
 }
 
 fn force_delete_quiesced_vdevs_report(
@@ -1120,51 +829,35 @@ pub struct ArrayHandle {
     ublk_json_path: Option<PathBuf>,
     symlink_base_dir: Option<PathBuf>,
     backend: Arc<dyn UblkCtrlBackend>,
+    #[cfg(any(test, feature = "test-utils"))]
+    pending_rebuild: std::sync::Mutex<Option<JobHandle>>,
 }
 
-/// Poll a background job of `op_kind` until it leaves `ArrayStatus::ops` and
-/// return its [`CompletedJob`] outcome (bailing on a recorded job error).
-pub(crate) fn poll_job_to_completion(
-    op_kind: OpKind,
+/// Poll a specific background job `handle` (`(kind, boot_id, job_id)`) until
+/// it completes, returning `(CompletedJob, granule_size)`.
+///
+/// Fails explicitly via [`ferraid_proto::status::JobPollError`] on `boot_id`
+/// change or missing / superseded `job_id`. Terminal job failures are returned
+/// in [`CompletedJob::terminal`] so callers can either bail (e.g.
+/// [`ArrayHandle::wait_job`]) or map to CLI exit classes.
+pub fn poll_job_to_completion(
+    handle: JobHandle,
     interval: std::time::Duration,
-    mut poll_status: impl FnMut() -> Result<(Option<OpProgress>, Option<CompletedJob>)>,
-    mut on_progress: impl FnMut(OpProgress),
-) -> Result<CompletedJob> {
+    mut poll_status: impl FnMut() -> Result<(u64, ArrayStatus)>,
+    mut on_progress: impl FnMut(&OpProgress, u64),
+) -> Result<(CompletedJob, u64)> {
     loop {
-        std::thread::sleep(interval);
-        let (active, last) = poll_status()?;
-        match active {
-            Some(p) => on_progress(p),
-            None => {
-                let last = last.ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "{} ended without a summary (see the daemon log)",
-                        op_kind.name()
-                    )
-                })?;
-                if let Some(e) = last.error_message() {
-                    match &last.outcome {
-                        JobOutcome::Rebuild { disk, .. } => {
-                            anyhow::bail!("rebuild of {disk} failed: {e}");
-                        }
-                        JobOutcome::Scrub { report } => {
-                            anyhow::bail!(
-                                "scrub failed after {} of {} granules: {e}",
-                                report.progress.cursor,
-                                report.progress.total
-                            );
-                        }
-                        JobOutcome::Verify { report } => {
-                            anyhow::bail!(
-                                "verify failed after {} of {} granules: {e}",
-                                report.progress.cursor,
-                                report.progress.total
-                            );
-                        }
-                        _ => anyhow::bail!("{} failed: {e}", op_kind.name()),
-                    }
+        let (boot_id, status) = poll_status()?;
+        let granule_size = status.granule_size;
+        match status.poll_job(boot_id, handle)? {
+            JobPollStatus::Running(active) => {
+                on_progress(active, granule_size);
+                if !interval.is_zero() {
+                    std::thread::sleep(interval);
                 }
-                return Ok(last);
+            }
+            JobPollStatus::Completed(completed) => {
+                return Ok((completed.clone(), granule_size));
             }
         }
     }
@@ -1180,7 +873,7 @@ impl ArrayHandle {
     }
 
     /// Current array status document.
-    pub fn status(&self) -> Result<ferraid_proto::status::ArrayStatus> {
+    pub fn status(&self) -> Result<ArrayStatus> {
         self.coord.status()
     }
 
@@ -1191,52 +884,109 @@ impl ArrayHandle {
 
     /// Replace the failed member named `disk` with a fresh backing device at
     /// `path`; the rebuild runs in the background.
-    pub fn replace(&self, disk: &str, path: &Path) -> Result<()> {
-        self.coord.replace(disk.to_string(), path.to_path_buf())
+    pub fn replace(&self, disk: &str, path: &Path) -> Result<JobHandle> {
+        let handle = self.coord.replace(disk.to_string(), path.to_path_buf())?;
+        #[cfg(any(test, feature = "test-utils"))]
+        {
+            *self
+                .pending_rebuild
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        }
+        Ok(handle)
     }
 
     /// Rebuild the failed member named `disk` onto its OWN recorded device.
-    pub fn reattach(&self, disk: &str) -> Result<()> {
-        self.coord.reattach(disk.to_string())
+    pub fn reattach(&self, disk: &str) -> Result<JobHandle> {
+        let handle = self.coord.reattach(disk.to_string())?;
+        #[cfg(any(test, feature = "test-utils"))]
+        {
+            *self
+                .pending_rebuild
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        }
+        Ok(handle)
     }
 
-    /// Wait for the in-flight rebuild to complete.
+    /// Wait for the specific background job identified by `handle` (`(kind,
+    /// boot_id, job_id)`) to complete (bailing on a recorded job failure).
+    pub fn wait_job(&self, handle: JobHandle) -> Result<CompletedJob> {
+        #[cfg(any(test, feature = "test-utils"))]
+        if handle.kind == OpKind::Rebuild {
+            let mut pending = self
+                .pending_rebuild
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *pending == Some(handle) {
+                *pending = None;
+            }
+        }
+        let (completed, _granule_size) = poll_job_to_completion(
+            handle,
+            std::time::Duration::from_millis(50),
+            || Ok((self.coord.peek().boot_id(), self.coord.status()?)),
+            |_progress, _granule_size| {},
+        )?;
+        if let Some(e) = completed.error_message() {
+            match &completed.outcome {
+                JobOutcome::Rebuild { disk, .. } => {
+                    anyhow::bail!("rebuild of {disk} failed: {e}");
+                }
+                JobOutcome::Scrub { report } => {
+                    anyhow::bail!(
+                        "scrub failed after {} of {} granules: {e}",
+                        report.progress.cursor,
+                        report.progress.total
+                    );
+                }
+                JobOutcome::Verify { report } => {
+                    anyhow::bail!(
+                        "verify failed after {} of {} granules: {e}",
+                        report.progress.cursor,
+                        report.progress.total
+                    );
+                }
+                _ => anyhow::bail!("{} failed: {e}", handle.kind.name()),
+            }
+        }
+        Ok(completed)
+    }
+
+    /// Wait for the in-flight rebuild (or the unawaited rebuild started via
+    /// [`Self::replace`] / [`Self::reattach`]) to complete.
+    ///
+    /// Returns `Err` when idle rather than returning a stale earlier
+    /// [`CompletedJob`].
     #[cfg(any(test, feature = "test-utils"))]
     pub fn wait_rebuild(&self) -> Result<CompletedJob> {
-        poll_job_to_completion(
-            OpKind::Rebuild,
-            std::time::Duration::from_millis(50),
-            || {
+        let handle = match self
+            .pending_rebuild
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            Some(h) => h,
+            None => {
                 let snap = self.coord.status()?;
-                Ok((
-                    snap.op(OpKind::Rebuild).cloned(),
-                    snap.last_job(OpKind::Rebuild).cloned(),
-                ))
-            },
-            |_progress| {},
-        )
+                let op = snap
+                    .op(OpKind::Rebuild)
+                    .ok_or_else(|| anyhow::anyhow!("no rebuild job is currently running"))?;
+                op.handle()
+            }
+        };
+        self.wait_job(handle)
     }
 
     /// Start a background scrub.
-    pub(crate) fn scrub_start(&self) -> Result<()> {
+    pub(crate) fn scrub_start(&self) -> Result<JobHandle> {
         self.coord.scrub()
     }
 
     /// Run a scrub to completion.
     pub fn scrub(&self) -> Result<CompletedJob> {
-        self.scrub_start()?;
-        poll_job_to_completion(
-            OpKind::Scrub,
-            std::time::Duration::from_millis(50),
-            || {
-                let snap = self.coord.status()?;
-                Ok((
-                    snap.op(OpKind::Scrub).cloned(),
-                    snap.last_job(OpKind::Scrub).cloned(),
-                ))
-            },
-            |_progress| {},
-        )
+        let handle = self.scrub_start()?;
+        self.wait_job(handle)
     }
 
     /// Clean stop: tear down the ublk devices (deleting both fresh and
@@ -1279,13 +1029,15 @@ impl ArrayHandle {
             .map(|s| s.array_name)
             .unwrap_or_else(|_| self.meta.array_name.as_str().to_string());
 
+        let mut teardown_del_errors = Vec::new();
         if !self.vdevs.is_empty() {
             on_phase(
                 StopPhaseKind::DrainingUblk,
                 &format!("draining {} ublk device(s)", self.vdevs.len()),
             );
             log::info!("stop: draining ublk queue threads");
-            teardown_attached_vdevs(&*self.backend, &self.vdevs, &mut self.dev_threads);
+            teardown_del_errors =
+                teardown_attached_vdevs(&*self.backend, &self.vdevs, &mut self.dev_threads);
         }
 
         if let Some(join) = self.coord_join.take() {
@@ -1310,13 +1062,28 @@ impl ArrayHandle {
                 StopPhaseKind::RemovingLinks,
                 "removing runtime symlinks and ublk recovery table",
             );
-            if let Some(ref ublk_path) = self.ublk_json_path
-                && let Err(e) = remove_ublk_table_locked(ublk_path)
-            {
-                log::warn!("failed to remove {}: {e:#}", ublk_path.display());
-            }
+            let ublk_del_err = if teardown_del_errors.is_empty() {
+                if let Some(ref ublk_path) = self.ublk_json_path
+                    && let Err(e) = remove_ublk_table_locked(ublk_path)
+                {
+                    log::warn!("failed to remove {}: {e:#}", ublk_path.display());
+                }
+                None
+            } else {
+                let err = format_del_errors(
+                    &self.meta.array_guid.to_hex(),
+                    "ublk device(s)",
+                    teardown_del_errors,
+                );
+                log::warn!("{err:#}");
+                Some(err)
+            };
             if let Some(ref sym_base) = self.symlink_base_dir
-                && let Err(e) = remove_pool_symlinks(sym_base, &live_pool_name)
+                && let Err(e) = remove_pool_symlinks_for_pool(
+                    sym_base,
+                    &live_pool_name,
+                    &self.meta.array_guid.to_hex(),
+                )
             {
                 log::warn!(
                     "failed to remove pool symlinks for {}: {e:#}",
@@ -1325,6 +1092,9 @@ impl ArrayHandle {
             }
 
             settled?;
+            if let Some(err) = ublk_del_err {
+                return Err(err);
+            }
             on_phase(StopPhaseKind::Complete, "pool stopped cleanly");
         }
         Ok(())
@@ -1464,10 +1234,17 @@ pub fn attach_or_recover_vdevs_with_backend(
     }
 
     if let Some((maybe_table, reason)) = stale_table_to_clean {
-        let deleted = maybe_table
+        let (deleted, del_errors) = maybe_table
             .as_ref()
-            .map(|table| force_delete_quiesced_vdevs_inner(&*backend, table))
-            .unwrap_or(0);
+            .map(|table| force_delete_quiesced_vdevs_report(&*backend, table))
+            .unwrap_or_else(|| (0, Vec::new()));
+        if !del_errors.is_empty() {
+            let err = format_del_errors(&pool_guid_hex, "quiesced ublk device(s)", del_errors);
+            log::error!("stale/partial ublk.json ({reason}): {err:#}");
+            boot.handle.shutdown();
+            let _ = boot.join.join();
+            return Err(err);
+        }
         if let Some(ref path) = ublk_json_path {
             let _ = remove_ublk_table_locked(path);
         }
@@ -1483,7 +1260,8 @@ pub fn attach_or_recover_vdevs_with_backend(
 
     // 2. Attempt user-recovery attach if all quiesced devices matched; on any
     //    mid-recovery failure, clean up using the already-parsed table and
-    //    fall back to fresh creation.
+    //    fall back to fresh creation (retaining `ublk.json` and bailing if any
+    //    quiesced device fails deletion with a non-`ENODEV`/`ENOENT` error).
     let mut attach_result = if let Some((ref table, ref ids)) = recover_state {
         match spawn_all_vdevs(
             &*backend,
@@ -1499,7 +1277,15 @@ pub fn attach_or_recover_vdevs_with_backend(
                 log::warn!(
                     "UBLK_F_USER_RECOVERY reattach failed ({e:#}); deleting quiesced devices and falling back to fresh vdevs"
                 );
-                let _ = force_delete_quiesced_vdevs_inner(&*backend, table);
+                let (_, del_errors) = force_delete_quiesced_vdevs_report(&*backend, table);
+                if !del_errors.is_empty() {
+                    let err =
+                        format_del_errors(&pool_guid_hex, "quiesced ublk device(s)", del_errors);
+                    log::error!("ublk user-recovery fallback cleanup failed: {err:#}");
+                    boot.handle.shutdown();
+                    let _ = boot.join.join();
+                    return Err(err);
+                }
                 if let Some(ref path) = ublk_json_path {
                     let _ = remove_ublk_table_locked(path);
                 }
@@ -1542,7 +1328,13 @@ pub fn attach_or_recover_vdevs_with_backend(
     // 3. Create/refresh `/dev/disk/by-ferraid/<pool>/<member>` symlinks.
     if let Some(ref base) = symlink_base_dir {
         for v in &mut vdevs {
-            match ensure_member_symlink(base, &boot.meta.array_name, &v.label, &v.bdev_path) {
+            match ensure_member_symlink(
+                base,
+                &boot.meta.array_name,
+                &v.label,
+                &v.bdev_path,
+                &pool_guid_hex,
+            ) {
                 Ok(link) => v.symlink_path = Some(link),
                 Err(e) => log::warn!(
                     "failed to create member symlink for {}/{}: {e:#}",
@@ -1607,6 +1399,8 @@ pub fn attach_or_recover_vdevs_with_backend(
         ublk_json_path,
         symlink_base_dir,
         backend,
+        #[cfg(any(test, feature = "test-utils"))]
+        pending_rebuild: std::sync::Mutex::new(None),
     })
 }
 
@@ -1640,9 +1434,14 @@ fn spawn_all_vdevs(
         let bridge = match QueueBridge::new() {
             Ok(b) => b,
             Err(e) => {
-                teardown_attached_vdevs(backend, &vdevs, &mut dev_threads);
-                cleanup_failed_fresh_ublk_table(recover_ids, ublk_json_path);
-                return Err(e);
+                let del_errors = teardown_attached_vdevs(backend, &vdevs, &mut dev_threads);
+                if del_errors.is_empty() {
+                    cleanup_failed_fresh_ublk_table(recover_ids, ublk_json_path);
+                    return Err(e);
+                }
+                let del_err = format_del_errors(pool_guid_hex, "ublk device(s)", del_errors);
+                log::warn!("{del_err:#}");
+                return Err(e.context(format!("{del_err:#}")));
             }
         };
         let coord = boot.handle.clone();
@@ -1653,7 +1452,10 @@ fn spawn_all_vdevs(
         let pre_start_pool = pool_guid_hex.to_string();
         let pre_start_hash = config_hash_hex.to_string();
         let pre_start_expected = expected_vdevs[i].clone();
+        let pre_started_dev_id = Arc::new(AtomicI32::new(-1));
+        let pre_started_flag = Arc::clone(&pre_started_dev_id);
         let on_pre_start = Box::new(move |dev_id: i32| {
+            pre_started_flag.store(dev_id, Ordering::Release);
             if let Some(ref path) = pre_start_path {
                 let entry = UblkDeviceEntry {
                     label: pre_start_expected.label.clone(),
@@ -1691,9 +1493,20 @@ fn spawn_all_vdevs(
         ) {
             Ok(res) => res,
             Err(e) => {
-                teardown_attached_vdevs(backend, &vdevs, &mut dev_threads);
-                cleanup_failed_fresh_ublk_table(recover_ids, ublk_json_path);
-                return Err(e);
+                let mut del_errors = teardown_attached_vdevs(backend, &vdevs, &mut dev_threads);
+                let failed_id = pre_started_dev_id.load(Ordering::Acquire);
+                if recover_ids.is_none() && failed_id >= 0 {
+                    let (_, _, extra_errs) =
+                        teardown_ublk_devices(backend, &[failed_id], &[failed_id], || {});
+                    del_errors.extend(extra_errs);
+                }
+                if del_errors.is_empty() {
+                    cleanup_failed_fresh_ublk_table(recover_ids, ublk_json_path);
+                    return Err(e);
+                }
+                let del_err = format_del_errors(pool_guid_hex, "ublk device(s)", del_errors);
+                log::warn!("{del_err:#}");
+                return Err(e.context(format!("{del_err:#}")));
             }
         };
         user_recovery_unavailable |= unavail;
@@ -1706,7 +1519,6 @@ fn spawn_all_vdevs(
             symlink_path: None,
             size_bytes: size,
             guest_telemetry,
-            reattached: recover_dev_id.is_some(),
         });
         if let Some(t) = thread {
             dev_threads.push(t);
@@ -1745,7 +1557,7 @@ fn spawn_vdev_device<F: FnOnce(i32) + Send + 'static>(
         queue_depth: 64,
         mode,
     };
-    super::spawn_ublk_device(
+    super::spawn_ublk_device_with_teardown(
         spec,
         move || {
             let tgt_init = move |dev: &mut UblkDev| {
@@ -1793,6 +1605,9 @@ fn spawn_vdev_device<F: FnOnce(i32) + Send + 'static>(
                 recover_dev_id.is_some(),
                 user_recovery_unavailable
             );
+        },
+        move |dev_id, err| {
+            log::warn!("vdev {vdev} (ublk {dev_id}) async teardown delete failed: {err}");
         },
     )
 }
@@ -2259,5 +2074,669 @@ mod tests {
             }
             Poll::Pending => panic!("tag 3 must not park on dead pump"),
         }
+    }
+
+    #[test]
+    fn del_dev_ebusy_retains_ublk_json_across_recovery_fallback_stop_and_spawn_rollback() {
+        use crate::coordinator::{StartOptions, spawn_with_options};
+
+        struct FailSecondSpawnBackend {
+            inner: Arc<MockUblkKernel>,
+        }
+
+        impl UblkCtrlBackend for FailSecondSpawnBackend {
+            fn read_dev_state_and_params(
+                &self,
+                dev_id: i32,
+            ) -> std::result::Result<(u16, libublk::sys::ublk_params), String> {
+                self.inner.read_dev_state_and_params(dev_id)
+            }
+
+            fn spawn_vdev(
+                &self,
+                params: UblkVdevSpawnParams,
+                on_pre_start: Box<dyn FnOnce(i32) + Send>,
+            ) -> Result<SpawnedUblkVdev> {
+                if params.vdev == 1 {
+                    anyhow::bail!("injected spawn_vdev failure on vdev 1");
+                }
+                self.inner.spawn_vdev(params, on_pre_start)
+            }
+
+            fn kill_dev(&self, dev_id: i32) -> std::result::Result<(), libublk::UblkError> {
+                self.inner.kill_dev(dev_id)
+            }
+
+            fn del_dev(&self, dev_id: i32) -> std::result::Result<(), libublk::UblkError> {
+                self.inner.del_dev(dev_id)
+            }
+        }
+
+        let (dir, ublk_path, ctx, devs, pools_dir, _pool_guid) = setup_mock_ublk_pool("ublkpool");
+        let boot_coord = || {
+            let mut opts = StartOptions::for_pool("ublkpool");
+            opts.host_config_dirs = vec![pools_dir.clone()];
+            let boot = spawn_with_options(devs.clone(), opts).unwrap();
+            let outcome = boot.waiter.wait().unwrap();
+            (boot, outcome)
+        };
+        let make_ctx = || UblkRecoveryContext {
+            ublk_json_path: ctx.ublk_json_path.clone(),
+            symlink_base_dir: ctx.symlink_base_dir.clone(),
+        };
+        let _ = dir;
+
+        // 1. `spawn_all_vdevs` rollback with EBUSY on del_dev(0) MUST retain `ublk.json`.
+        {
+            let mock = MockUblkKernel::new();
+            mock.inject_fail_del_once(0, -libc::EBUSY);
+            let (boot, outcome) = boot_coord();
+            let backend: Arc<dyn UblkCtrlBackend> = Arc::new(FailSecondSpawnBackend {
+                inner: mock.clone(),
+            });
+            let err =
+                attach_or_recover_vdevs_with_backend(boot, outcome, Some(make_ctx()), backend)
+                    .err()
+                    .expect("spawn_all_vdevs must fail on vdev 1");
+            assert!(
+                ublk_path.exists(),
+                "spawn_all_vdevs rollback with EBUSY del_dev must retain ublk.json ({err:#})"
+            );
+            let tbl = read_ublk_table(&ublk_path).unwrap().unwrap();
+            assert_eq!(tbl.devices.len(), 1);
+            assert_eq!(tbl.devices[0].dev_id, 0);
+            remove_ublk_table_locked(&ublk_path).unwrap();
+
+            // Control: when rollback del_dev succeeds, fresh ublk.json IS cleaned up.
+            let mock_ok = MockUblkKernel::new();
+            let (boot, outcome) = boot_coord();
+            let backend_ok: Arc<dyn UblkCtrlBackend> =
+                Arc::new(FailSecondSpawnBackend { inner: mock_ok });
+            assert!(
+                attach_or_recover_vdevs_with_backend(boot, outcome, Some(make_ctx()), backend_ok)
+                    .is_err()
+            );
+            assert!(
+                !ublk_path.exists(),
+                "clean fresh spawn_all_vdevs rollback should remove ublk.json"
+            );
+        }
+
+        // 2. Stale/partial recovery table fallback with EBUSY on del_dev MUST retain `ublk.json`.
+        {
+            let mock = MockUblkKernel::new();
+            let (boot, outcome) = boot_coord();
+            let handle =
+                attach_or_recover_vdevs_with_backend(boot, outcome, Some(make_ctx()), mock.clone())
+                    .unwrap();
+            let dev0 = handle.vdevs()[0].dev_id;
+            let dev1 = handle.vdevs()[1].dev_id;
+            let orig_json = std::fs::read_to_string(&ublk_path).unwrap();
+
+            handle.simulate_sigkill_for_test();
+            mock.sigkill_pool();
+            assert!(mock.drop_quiesced_device(dev1));
+            mock.inject_fail_del_once(dev0, -libc::EBUSY);
+
+            let (boot2, outcome2) = boot_coord();
+            let err = attach_or_recover_vdevs_with_backend(
+                boot2,
+                outcome2,
+                Some(make_ctx()),
+                mock.clone(),
+            )
+            .err()
+            .expect("stale fallback with EBUSY del_dev must fail");
+            assert!(
+                ublk_path.exists(),
+                "stale fallback EBUSY must retain ublk.json ({err:#})"
+            );
+            assert_eq!(std::fs::read_to_string(&ublk_path).unwrap(), orig_json);
+
+            // Retry after EBUSY clears succeeds and cleans up the orphaned quiesced dev.
+            let (boot3, outcome3) = boot_coord();
+            let handle3 = attach_or_recover_vdevs_with_backend(
+                boot3,
+                outcome3,
+                Some(make_ctx()),
+                mock.clone(),
+            )
+            .unwrap();
+            assert_eq!(mock.quiesced_count(), 0);
+            handle3.stop().unwrap();
+            assert!(!ublk_path.exists());
+        }
+
+        // 3. Mid-recovery failure fallback with EBUSY on del_dev MUST retain `ublk.json`.
+        {
+            let mock = MockUblkKernel::new();
+            let (boot, outcome) = boot_coord();
+            let handle =
+                attach_or_recover_vdevs_with_backend(boot, outcome, Some(make_ctx()), mock.clone())
+                    .unwrap();
+            let dev1 = handle.vdevs()[1].dev_id;
+            let orig_json = std::fs::read_to_string(&ublk_path).unwrap();
+
+            handle.simulate_sigkill_for_test();
+            mock.sigkill_pool();
+            mock.inject_fail_recover_for(dev1);
+            mock.inject_fail_del_once(dev1, -libc::EBUSY);
+
+            let (boot2, outcome2) = boot_coord();
+            let err = attach_or_recover_vdevs_with_backend(
+                boot2,
+                outcome2,
+                Some(make_ctx()),
+                mock.clone(),
+            )
+            .err()
+            .expect("mid-recovery fallback with EBUSY del_dev must fail");
+            assert!(
+                ublk_path.exists(),
+                "mid-recovery fallback EBUSY must retain ublk.json ({err:#})"
+            );
+            assert_eq!(std::fs::read_to_string(&ublk_path).unwrap(), orig_json);
+
+            // Clean up before next scenario.
+            let (boot3, outcome3) = boot_coord();
+            let handle3 = attach_or_recover_vdevs_with_backend(
+                boot3,
+                outcome3,
+                Some(make_ctx()),
+                mock.clone(),
+            )
+            .unwrap();
+            handle3.stop().unwrap();
+            assert!(!ublk_path.exists());
+        }
+
+        // 4. `do_stop_with_phases` with EBUSY on del_dev MUST retain `ublk.json` and
+        //    surface an error without emitting `StopPhaseKind::Complete` (both fresh & reattached).
+        {
+            let mock = MockUblkKernel::new();
+            let (boot, outcome) = boot_coord();
+            let handle =
+                attach_or_recover_vdevs_with_backend(boot, outcome, Some(make_ctx()), mock.clone())
+                    .unwrap();
+            let dev0 = handle.vdevs()[0].dev_id;
+            let orig_json = std::fs::read_to_string(&ublk_path).unwrap();
+
+            // First test reattached stop path (`SIGKILL` -> seamless recover -> stop with EBUSY).
+            handle.simulate_sigkill_for_test();
+            mock.sigkill_pool();
+            let (boot2, outcome2) = boot_coord();
+            let recovered = attach_or_recover_vdevs_with_backend(
+                boot2,
+                outcome2,
+                Some(make_ctx()),
+                mock.clone(),
+            )
+            .unwrap();
+            assert_eq!(recovered.reattached_vdevs, 2);
+            mock.inject_fail_del_once(dev0, -libc::EBUSY);
+
+            let mut phases = Vec::new();
+            let err = recovered
+                .stop_with_phases(|p, _| phases.push(p))
+                .expect_err("stop_with_phases with EBUSY del_dev must fail");
+            assert!(
+                !phases.contains(&StopPhaseKind::Complete),
+                "stop_with_phases must not emit Complete on del_dev EBUSY: {phases:?}"
+            );
+            assert!(
+                ublk_path.exists(),
+                "do_stop_with_phases EBUSY must retain ublk.json ({err:#})"
+            );
+            assert_eq!(std::fs::read_to_string(&ublk_path).unwrap(), orig_json);
+
+            // Also test fresh-boot stop path with EBUSY del_dev.
+            let mock_fresh = MockUblkKernel::new();
+            remove_ublk_table_locked(&ublk_path).unwrap();
+            let (boot3, outcome3) = boot_coord();
+            let fresh = attach_or_recover_vdevs_with_backend(
+                boot3,
+                outcome3,
+                Some(make_ctx()),
+                mock_fresh.clone(),
+            )
+            .unwrap();
+            let fdev0 = fresh.vdevs()[0].dev_id;
+            let fresh_json = std::fs::read_to_string(&ublk_path).unwrap();
+            mock_fresh.inject_fail_del_once(fdev0, -libc::EBUSY);
+
+            let mut fresh_phases = Vec::new();
+            let ferr = fresh
+                .stop_with_phases(|p, _| fresh_phases.push(p))
+                .expect_err("fresh stop_with_phases with EBUSY del_dev must fail");
+            assert!(!fresh_phases.contains(&StopPhaseKind::Complete));
+            assert!(
+                ublk_path.exists(),
+                "fresh do_stop_with_phases EBUSY must retain ublk.json ({ferr:#})"
+            );
+            assert_eq!(std::fs::read_to_string(&ublk_path).unwrap(), fresh_json);
+        }
+    }
+
+    #[test]
+    fn poll_job_to_completion_enforces_exact_boot_id_and_job_id() {
+        use ferraid_core::array::{ArrayStats, OpUnit, Progress, ScrubReport};
+        use ferraid_core::meta::Guid;
+        use ferraid_proto::status::{
+            ArrayState, JobTerminalState, LiveJobSnapshot, MetadataStatus, WindowedRate,
+        };
+        use std::collections::VecDeque;
+
+        let mk_status = |ops: Vec<OpProgress>, recent_jobs: Vec<CompletedJob>| ArrayStatus {
+            array_name: "tank".into(),
+            array_guid: Guid([0x11; 16]),
+            config_seqno: 1,
+            state: ArrayState::Healthy,
+            stats: ArrayStats::default(),
+            dirty_regions: 0,
+            members: Vec::new(),
+            ops,
+            recent_jobs,
+            granule_size: 4096,
+            region_size: 65536,
+            parity_cover: 65536,
+            metadata: MetadataStatus::default(),
+            read_only: false,
+            intent_degraded_members: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let mk_scrub_op = |boot_id: u64, job_id: u64, cursor: u64| OpProgress {
+            boot_id,
+            job_id,
+            snapshot: LiveJobSnapshot::Scrub(ScrubReport {
+                progress: Progress {
+                    kind: OpKind::Scrub,
+                    unit: OpUnit::Granules,
+                    cursor,
+                    total: 10,
+                    done: false,
+                },
+                clean: cursor,
+                repaired_parity: 0,
+                repairs: Default::default(),
+                aborted: false,
+            }),
+            elapsed_ms: 100,
+            rate: WindowedRate::default(),
+            paused: false,
+            cancellable: true,
+        };
+        let mk_scrub_done = |boot_id: u64, job_id: u64, terminal: JobTerminalState| CompletedJob {
+            boot_id,
+            job_id,
+            outcome: JobOutcome::Scrub {
+                report: ScrubReport {
+                    progress: Progress {
+                        kind: OpKind::Scrub,
+                        unit: OpUnit::Granules,
+                        cursor: 10,
+                        total: 10,
+                        done: terminal.is_ok(),
+                    },
+                    clean: 10,
+                    repaired_parity: 0,
+                    repairs: Default::default(),
+                    aborted: terminal.is_aborted(),
+                },
+            },
+            terminal,
+            duration_ms: 50,
+            finished_at_unix_ms: 1_000,
+        };
+
+        let target = JobHandle::new(OpKind::Scrub, 10, 5);
+
+        // 1. boot_id flip rejects even if new boot has a CompletedJob with job_id == 5.
+        let mut polls = VecDeque::from([
+            (10, mk_status(vec![mk_scrub_op(10, 5, 2)], vec![])),
+            (
+                11,
+                mk_status(
+                    vec![],
+                    vec![mk_scrub_done(11, 5, JobTerminalState::Succeeded)],
+                ),
+            ),
+        ]);
+        let mut seen = Vec::new();
+        let err = poll_job_to_completion(
+            target,
+            std::time::Duration::ZERO,
+            || Ok(polls.pop_front().expect("scripted poll")),
+            |p, _| seen.push(p.progress().cursor),
+        )
+        .unwrap_err();
+        assert_eq!(seen, vec![2]);
+        assert_eq!(
+            err.downcast_ref::<ferraid_proto::status::JobPollError>(),
+            Some(&ferraid_proto::status::JobPollError::BootIdChanged {
+                handle: target,
+                observed_boot_id: 11,
+            })
+        );
+
+        // 2. Superseded job_id (job #6 running, job #5 absent, stale prior job #4 in recent_jobs)
+        //    MUST reject instead of waiting for job #6 or returning stale job #4.
+        let mut polls = VecDeque::from([(
+            10,
+            mk_status(
+                vec![mk_scrub_op(10, 6, 1)],
+                vec![mk_scrub_done(10, 4, JobTerminalState::Succeeded)],
+            ),
+        )]);
+        let err = poll_job_to_completion(
+            target,
+            std::time::Duration::ZERO,
+            || Ok(polls.pop_front().expect("scripted poll")),
+            |_, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<ferraid_proto::status::JobPollError>(),
+            Some(&ferraid_proto::status::JobPollError::Superseded {
+                handle: target,
+                by_job_id: 6,
+            })
+        );
+
+        // 3. Cancelled + restarted where job #5 IS recorded as Cancelled while job #6 runs
+        //    returns exact job #5 (Cancelled), never waiting for or returning job #6.
+        let mut polls = VecDeque::from([(
+            10,
+            mk_status(
+                vec![mk_scrub_op(10, 6, 1)],
+                vec![mk_scrub_done(10, 5, JobTerminalState::Cancelled)],
+            ),
+        )]);
+        let (done, granule_size) = poll_job_to_completion(
+            target,
+            std::time::Duration::ZERO,
+            || Ok(polls.pop_front().expect("scripted poll")),
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(granule_size, 4096);
+        assert_eq!(done.handle(), target);
+        assert_eq!(done.terminal, JobTerminalState::Cancelled);
+
+        // 4. Idle with only a prior job #4 in recent_jobs MUST reject.
+        let mut polls = VecDeque::from([(
+            10,
+            mk_status(
+                vec![],
+                vec![mk_scrub_done(10, 4, JobTerminalState::Succeeded)],
+            ),
+        )]);
+        let err = poll_job_to_completion(
+            target,
+            std::time::Duration::ZERO,
+            || Ok(polls.pop_front().expect("scripted poll")),
+            |_, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<ferraid_proto::status::JobPollError>(),
+            Some(&ferraid_proto::status::JobPollError::Missing { handle: target })
+        );
+    }
+
+    #[test]
+    fn array_handle_wait_rebuild_rejects_idle_after_earlier_completed_rebuild() {
+        use crate::coordinator::{StartOptions, spawn_with_options};
+
+        let (_dir, _ublk_path, _ctx, devs, pools_dir, _pool_guid) = setup_mock_ublk_pool("waitreb");
+        let mut opts = StartOptions::for_pool("waitreb");
+        opts.host_config_dirs = vec![pools_dir];
+        let boot = spawn_with_options(devs, opts).unwrap();
+        let boot_id = boot.boot_id;
+        let outcome = boot.waiter.wait().unwrap();
+        let handle =
+            attach_or_recover_vdevs_with_backend(boot, outcome, None, MockUblkKernel::new())
+                .unwrap();
+
+        // 1. Fresh idle array: `wait_rebuild()` MUST fail explicitly.
+        assert!(
+            handle.wait_rebuild().is_err(),
+            "wait_rebuild() must return Err when no rebuild has run"
+        );
+
+        // 2. Fail + reattach data-0 -> `wait_rebuild()` matches exact (boot_id, job_id).
+        handle.fail("data-0").unwrap();
+        let reb_handle = handle.reattach("data-0").unwrap();
+        assert_eq!(reb_handle.kind, OpKind::Rebuild);
+        assert_eq!(reb_handle.boot_id, boot_id);
+        assert!(reb_handle.job_id >= 2);
+        let completed = handle.wait_rebuild().unwrap();
+        assert_eq!(completed.handle(), reb_handle);
+        assert!(completed.ok());
+
+        // 3. Array is now idle with the earlier completed rebuild in `recent_jobs`:
+        //    calling `wait_rebuild()` again MUST return Err instead of the stale CompletedJob!
+        let st = handle.status().unwrap();
+        assert!(st.op(OpKind::Rebuild).is_none());
+        assert_eq!(
+            st.last_job(OpKind::Rebuild).map(CompletedJob::handle),
+            Some(reb_handle)
+        );
+        let idle_err = handle
+            .wait_rebuild()
+            .expect_err("wait_rebuild() while idle after completed rebuild must return Err");
+        assert!(
+            format!("{idle_err:#}").contains("no rebuild job is currently running"),
+            "unexpected idle wait_rebuild error: {idle_err:#}"
+        );
+
+        // 4. Scrub returns strictly higher monotonic job_id under same boot_id.
+        let scrub_done = handle.scrub().unwrap();
+        assert_eq!(scrub_done.boot_id, boot_id);
+        assert!(scrub_done.job_id > reb_handle.job_id);
+        assert!(scrub_done.ok());
+
+        handle.stop().unwrap();
+    }
+
+    fn setup_mock_ublk_pool(
+        name: &str,
+    ) -> (
+        tempfile::TempDir,
+        PathBuf,
+        UblkRecoveryContext,
+        Vec<PathBuf>,
+        PathBuf,
+        ferraid_core::meta::PoolGuid,
+    ) {
+        use crate::disk::device::{ReadWrite, open_exclusive_backing};
+        use crate::disk::host_config::{
+            CONFIG_IMG_FILENAME, create_or_ensure_config_img, pool_intent_path,
+        };
+        use crate::disk::member_format::{
+            commit_gpt_member, format_host_intent_file, generate_guid, intent_params_with_epoch,
+            placement_tail_policy, plan_gpt_member,
+        };
+        use crate::test_support::{make_sparse, tempdir};
+        use ferraid_core::config_store::{ConfigMirror, ReplicaId};
+        use ferraid_core::file_dev::FileDev;
+        use ferraid_core::meta::{
+            ARRAY_META_FORMAT_VERSION, ConfigPlacement, DEFAULT_IO_ALIGN, MemberMeta, MemberRole,
+            MemberState, PoolGuid, PoolName,
+        };
+        use ferraid_core::parity::{DataSlot, ParityKind};
+
+        let dir = tempdir();
+        let pools_dir = dir.path().join("pools");
+        let run_dir = dir.path().join("run");
+        let sym_dir = dir.path().join("by-ferraid");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let ublk_path = run_dir.join("ublk.json");
+        let disk_len = 4u64 << 20;
+        let region_size = 16u64 << 10;
+        let d0 = dir.path().join("d0.img");
+        let d1 = dir.path().join("d1.img");
+        let p0 = dir.path().join("p0.img");
+        for p in [&d0, &d1, &p0] {
+            make_sparse(p, disk_len);
+        }
+        let array_guid = generate_guid().unwrap();
+        let mut members = Vec::with_capacity(3);
+        let mut replicas = Vec::new();
+        let (has_d_cfg, res_d) = placement_tail_policy(ConfigPlacement::All, MemberRole::Data);
+        for (i, path) in [&d0, &d1].iter().enumerate() {
+            let lock = open_exclusive_backing::<ReadWrite>(path).unwrap();
+            let plan = plan_gpt_member(
+                path,
+                lock.as_backing_ref(),
+                MemberRole::Data,
+                false,
+                has_d_cfg,
+                res_d,
+                name,
+            )
+            .unwrap();
+            let fmt = commit_gpt_member(path, &lock, &plan).unwrap();
+            replicas.push((
+                fmt.meta_slice.unwrap(),
+                ReplicaId::Disk(fmt.meta_part_uuid.unwrap()),
+            ));
+            members.push(MemberMeta::new_data(
+                fmt.part_uuid,
+                DataSlot::new(i as u8).unwrap(),
+                MemberState::Ok,
+                fmt.usable_bytes,
+                fmt.meta_part_uuid,
+            ));
+        }
+        let parity_cover = members[0].usable_bytes;
+        let (has_p_cfg, res_p) = placement_tail_policy(ConfigPlacement::All, MemberRole::Parity);
+        let p_lock = open_exclusive_backing::<ReadWrite>(&p0).unwrap();
+        let p_plan = plan_gpt_member(
+            &p0,
+            p_lock.as_backing_ref(),
+            MemberRole::Parity,
+            false,
+            has_p_cfg,
+            res_p,
+            name,
+        )
+        .unwrap();
+        let p_fmt = commit_gpt_member(&p0, &p_lock, &p_plan).unwrap();
+        drop(p_lock);
+        format_host_intent_file(
+            &pool_intent_path(&pools_dir, &array_guid.to_hex(), &p_fmt.part_uuid.to_hex()),
+            &intent_params_with_epoch(
+                *array_guid.as_bytes(),
+                *p_fmt.part_uuid.as_bytes(),
+                region_size,
+                parity_cover,
+                0,
+            ),
+        )
+        .unwrap();
+        replicas.push((
+            p_fmt.meta_slice.unwrap(),
+            ReplicaId::Disk(p_fmt.meta_part_uuid.unwrap()),
+        ));
+        members.push(MemberMeta::new_parity(
+            p_fmt.part_uuid,
+            ParityKind::P,
+            MemberState::Ok,
+            p_fmt.usable_bytes,
+            0,
+            p_fmt.meta_part_uuid,
+            None,
+        ));
+        let pool_guid = PoolGuid::try_from(array_guid).unwrap();
+        let meta = ArrayMeta {
+            format_version: ARRAY_META_FORMAT_VERSION,
+            config_placement: ConfigPlacement::All,
+            array_guid: pool_guid,
+            array_name: PoolName::new(name).unwrap(),
+            granule_size: 4096,
+            region_size,
+            io_align: DEFAULT_IO_ALIGN,
+            expected_host_replicas: 1,
+            members,
+            lineage: Vec::new(),
+        };
+        let cfg_img = pools_dir
+            .join(array_guid.to_hex())
+            .join(CONFIG_IMG_FILENAME);
+        create_or_ensure_config_img(&cfg_img).unwrap();
+        replicas.push((FileDev::open_locked(&cfg_img).unwrap(), ReplicaId::Host(0)));
+        smol::block_on(ConfigMirror::format(replicas, meta)).unwrap();
+        let ctx = UblkRecoveryContext {
+            ublk_json_path: Some(ublk_path.clone()),
+            symlink_base_dir: Some(sym_dir),
+        };
+        (dir, ublk_path, ctx, vec![d0, d1, p0], pools_dir, pool_guid)
+    }
+
+    #[test]
+    fn user_recovery_unavailable_removes_ublk_json_clears_active_path_and_warns() {
+        use crate::coordinator::{StartOptions, spawn_with_options};
+
+        let (_dir, ublk_path, ctx, devs, pools_dir, _pool_guid) = setup_mock_ublk_pool("norecover");
+        let mock = MockUblkKernel::new();
+        mock.set_user_recovery_unavailable(true);
+
+        let mut opts = StartOptions::for_pool("norecover");
+        opts.host_config_dirs = vec![pools_dir];
+        let boot = spawn_with_options(devs, opts).unwrap();
+        let outcome = boot.waiter.wait().unwrap();
+        let handle = attach_or_recover_vdevs_with_backend(boot, outcome, Some(ctx), mock).unwrap();
+
+        assert!(handle.user_recovery_unavailable);
+        assert!(
+            !ublk_path.exists(),
+            "user_recovery_unavailable must remove ublk.json"
+        );
+        handle.coord.settle().unwrap();
+        let snap = handle.coord.peek().snapshot();
+        assert!(snap.user_recovery_unavailable);
+        assert!(
+            snap.status.warnings.iter().any(|w| matches!(
+                w,
+                ferraid_proto::status::PoolWarning::UserRecoveryUnavailable
+            )),
+            "expected PoolWarning::UserRecoveryUnavailable, got {:?}",
+            snap.status.warnings
+        );
+        handle.stop().unwrap();
+    }
+
+    #[test]
+    fn force_delete_quiesced_vdevs_checked_with_backend_propagates_ebusy_error() {
+        use crate::coordinator::{StartOptions, spawn_with_options};
+        use crate::disk::pool_lock::PoolLockGuard;
+
+        let (dir, ublk_path, ctx, devs, pools_dir, pool_guid) = setup_mock_ublk_pool("forcedel");
+        let mock = MockUblkKernel::new();
+        let mut opts = StartOptions::for_pool("forcedel");
+        opts.host_config_dirs = vec![pools_dir];
+        let boot = spawn_with_options(devs, opts).unwrap();
+        let outcome = boot.waiter.wait().unwrap();
+        let handle =
+            attach_or_recover_vdevs_with_backend(boot, outcome, Some(ctx), mock.clone()).unwrap();
+        let dev0 = handle.vdevs()[0].dev_id;
+        let tbl = read_ublk_table(&ublk_path).unwrap().unwrap();
+        handle.simulate_sigkill_for_test();
+        mock.sigkill_pool();
+
+        let lock_dir = dir.path().join("locks");
+        let lock = PoolLockGuard::acquire(&crate::disk::pool_lock::pool_lock_path(
+            &lock_dir,
+            pool_guid.as_guid(),
+        ))
+        .unwrap();
+        mock.inject_fail_del_once(dev0, -libc::EBUSY);
+        let err = force_delete_quiesced_vdevs_checked_with_backend(&tbl, &lock, &*mock)
+            .expect_err("EBUSY del_dev must surface error from force_delete_quiesced_vdevs_checked_with_backend");
+        assert!(
+            format!("{err:#}").contains(&dev0.to_string()),
+            "expected failing dev_id in error: {err:#}"
+        );
+        assert!(ublk_path.exists());
     }
 }

@@ -27,6 +27,7 @@ use ferraid_core::blockdev::BlockDev;
 use ferraid_core::config_store::read_best;
 use ferraid_core::file_dev::FileDev;
 use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
+use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::meta::{FsKind, FsSignature, Guid};
 use ferraid_proto::rpc::{ConfirmFlags, PlanImpact, VdevMount};
 
@@ -39,7 +40,7 @@ use crate::disk::gpt::{
     FERRAID_INTENT_TYPE_GUID_BYTES, FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID_BYTES,
     probe_gpt,
 };
-use crate::disk::intent_resolve::read_best_intent_header;
+use crate::disk::intent_resolve::{IntentHeaderProbe, read_best_intent_header};
 #[cfg(test)]
 use crate::disk::mountinfo::parse_mountinfo_for_devs;
 use crate::disk::mountinfo::{self, find_mounts_for_devs};
@@ -370,18 +371,27 @@ pub(crate) fn probe_sealed_config_or_intent(
     fdev: &FileDev,
     base: u64,
     len: u64,
-) -> Option<(FerraidMetaKind, Option<Guid>)> {
-    if len >= CONFIG_MIN_BYTES
-        && let Ok(slice) = fdev.slice(base, CONFIG_MIN_BYTES)
-        && let Ok(Some(decoded)) = smol::block_on(read_best(&slice, None))
-    {
-        return Some((
-            FerraidMetaKind::Config,
-            Some(decoded.meta.array_guid.as_guid()),
-        ));
+) -> Result<Option<(FerraidMetaKind, Option<Guid>)>> {
+    if len >= CONFIG_MIN_BYTES {
+        let slice = fdev
+            .slice(base, CONFIG_MIN_BYTES)
+            .with_context(|| format!("slice config header window [{base}..+{CONFIG_MIN_BYTES})"))?;
+        if let Some(decoded) = smol::block_on(read_best(&slice, None))
+            .with_context(|| format!("read config header pages @ {base}"))?
+        {
+            return Ok(Some((
+                FerraidMetaKind::Config,
+                Some(decoded.meta.array_guid.as_guid()),
+            )));
+        }
     }
-    read_best_intent_header(file, logical_bs, base, len)
-        .map(|hdr| (FerraidMetaKind::Intent, Some(hdr.array_guid)))
+    if len < PAGE_SIZE as u64 {
+        return Ok(None);
+    }
+    match read_best_intent_header(file, logical_bs, base, len)? {
+        IntentHeaderProbe::Valid(hdr) => Ok(Some((FerraidMetaKind::Intent, Some(hdr.array_guid)))),
+        IntentHeaderProbe::Blank | IntentHeaderProbe::CorruptOrUnsupported => Ok(None),
+    }
 }
 
 /// Strictly read-only signature probe across fixed small offsets.
@@ -401,7 +411,7 @@ pub(crate) fn probe_foreign_signatures(
 
     // 1. Direct Ferraid ConfigPage / IntentHeaderPage at the head of this device/partition.
     if let Some((kind, array_guid)) =
-        probe_sealed_config_or_intent(file, logical_bs, &fdev, 0, fdev.len_bytes())
+        probe_sealed_config_or_intent(file, logical_bs, &fdev, 0, fdev.len_bytes())?
     {
         sigs.push(ForeignSignature::FerraidMetadata {
             kind,
@@ -440,7 +450,7 @@ pub(crate) fn probe_foreign_signatures(
                 let p_len = part.len_bytes(logical_bs);
                 let (kind, array_guid) =
                     if p_base.checked_add(p_len).is_some_and(|end| end <= dev_len) {
-                        probe_sealed_config_or_intent(file, logical_bs, &fdev, p_base, p_len)
+                        probe_sealed_config_or_intent(file, logical_bs, &fdev, p_base, p_len)?
                             .unwrap_or((fallback_kind, None))
                     } else {
                         (fallback_kind, None)
@@ -2916,5 +2926,40 @@ mod tests {
         assert_eq!(on_disk_cells, 6_000);
         assert_eq!(locked_cells, 792);
         assert_eq!(synthetic_cells, 3_060);
+    }
+
+    #[test]
+    fn probe_sealed_config_or_intent_propagates_read_and_slice_errors() {
+        use std::fs::OpenOptions;
+
+        let disk = temp_disk(64 << 10);
+
+        // 1. Tiny windows (< PAGE_SIZE) cleanly return Ok(None).
+        let ro_fdev = FileDev::open(disk.path(), false).unwrap();
+        assert_eq!(
+            probe_sealed_config_or_intent(disk.as_file(), 512, &ro_fdev, 0, 512).unwrap(),
+            None
+        );
+
+        // 2. Out-of-bounds slice window propagates DevError::InvalidRange.
+        assert!(
+            probe_sealed_config_or_intent(disk.as_file(), 512, &ro_fdev, 1 << 20, CONFIG_MIN_BYTES)
+                .is_err(),
+            "out-of-bounds config slice must return Err instead of Ok(None)"
+        );
+
+        // 3. Unreadable fd (`O_WRONLY` -> EBADF) propagates read error from both config & intent paths.
+        let wronly_a = OpenOptions::new().write(true).open(disk.path()).unwrap();
+        let wronly_b = wronly_a.try_clone().unwrap();
+        let wronly_fdev = FileDev::from_file_with_align(wronly_b, 512).unwrap();
+        assert!(
+            probe_sealed_config_or_intent(&wronly_a, 512, &wronly_fdev, 0, CONFIG_MIN_BYTES)
+                .is_err(),
+            "read error on config window must return Err instead of Ok(None)"
+        );
+        assert!(
+            probe_sealed_config_or_intent(&wronly_a, 512, &wronly_fdev, 0, 4096).is_err(),
+            "read error on single-page intent window must return Err instead of Ok(None)"
+        );
     }
 }

@@ -24,7 +24,7 @@ use ferraid_proto::rpc::{
 };
 use xxhash_rust::xxh3::Xxh3;
 
-use crate::disk::device::DeviceKey;
+use crate::disk::device::{BackingOpenError, DeviceKey};
 use crate::disk::preflight::{
     InspectedDevice, PreflightOpts, TargetRole, assess_target_policy, inspect_device_readonly,
 };
@@ -172,9 +172,24 @@ fn inspect_and_fingerprint<'a>(
     path: &Path,
     inspected: Option<&'a InspectedDevice>,
     owned: &'a mut Option<InspectedDevice>,
-) -> (Option<&'a InspectedDevice>, String) {
+) -> Result<(Option<&'a InspectedDevice>, String), PlanError> {
     if inspected.is_none() {
-        *owned = inspect_device_readonly(path).ok();
+        match inspect_device_readonly(path) {
+            Ok(dev) => *owned = Some(dev),
+            Err(e)
+                if e.chain().any(|c| {
+                    matches!(
+                        c.downcast_ref::<BackingOpenError>(),
+                        Some(BackingOpenError::NotFound { .. })
+                    )
+                }) => {}
+            Err(e) => {
+                return Err(PlanError::PreFlightFailed(format!(
+                    "cannot inspect target '{}': {e:#}",
+                    path.display()
+                )));
+            }
+        }
     }
     let dev = inspected.or(owned.as_ref());
     let fp = match dev {
@@ -189,7 +204,7 @@ fn inspect_and_fingerprint<'a>(
             FingerprintTarget::MissingPath(path),
         ),
     };
-    (dev, fp)
+    Ok((dev, fp))
 }
 
 pub(crate) fn plan_online_action(
@@ -242,7 +257,7 @@ pub(crate) fn plan_online_action(
                 &path,
                 inspected,
                 &mut owned,
-            );
+            )?;
             if let Some(dev) = dev {
                 let target_role = match role {
                     MemberRole::Data => TargetRole::DataReplace,
@@ -277,7 +292,7 @@ pub(crate) fn plan_online_action(
                 &path,
                 inspected,
                 &mut owned,
-            );
+            )?;
             impacts.push(PlanImpact::DestroysData {
                 device: path.display().to_string(),
                 detail: format!("member '{name}' will be rebuilt onto its recorded device"),
@@ -813,6 +828,103 @@ mod tests {
                 }
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn unreadable_chmod_000_target_fails_closed_in_online_planning() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let img = temp_disk(65536);
+        let path = img.path().to_path_buf();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root bypasses mode 0000; skip gracefully under root VM runs.
+        let is_unreadable = std::fs::File::open(&path).is_err();
+        if !is_unreadable {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            return;
+        }
+
+        let ctx = OnlinePoolContext {
+            pool_name: "permtest",
+            pool_guid: Guid([0x55; 16]),
+            config_seqno: 3,
+            healthy_parity_count: 1,
+            degraded_member_count: 1,
+            target_member: Some((
+                "data-0".into(),
+                Guid([0xA0; 16]),
+                MemberRole::Data,
+                Some(path.clone()),
+            )),
+        };
+        let replace_action = PlanAction::DiskReplace {
+            disk: "data-0".into(),
+            new_dev: path.display().to_string(),
+        };
+        assert!(matches!(
+            plan_online_action(&replace_action, &ctx, None),
+            Err(PlanError::PreFlightFailed(_))
+        ));
+        assert!(matches!(
+            plan_online_action(
+                &PlanAction::DiskReattach {
+                    disk: "data-0".into()
+                },
+                &ctx,
+                None,
+            ),
+            Err(PlanError::PreFlightFailed(_))
+        ));
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn unreadable_non_block_target_fails_closed_and_missing_path_allowed() {
+        let dir = crate::test_support::tempdir();
+        let dir_str = dir.path().display().to_string();
+        let pool_guid = Guid([0x66; 16]);
+        let missing = dir.path().join("absent.img");
+        let ctx = OnlinePoolContext {
+            pool_name: "tank",
+            pool_guid,
+            config_seqno: 1,
+            healthy_parity_count: 1,
+            degraded_member_count: 1,
+            target_member: Some((
+                "data-0".into(),
+                Guid([0xB0; 16]),
+                MemberRole::Data,
+                Some(missing.clone()),
+            )),
+        };
+
+        // Directories fail `open_inspect_backing` with `NotBlockOrFile` even as root.
+        assert!(matches!(
+            plan_online_action(
+                &PlanAction::DiskReplace {
+                    disk: "data-0".into(),
+                    new_dev: dir_str,
+                },
+                &ctx,
+                None,
+            ),
+            Err(PlanError::PreFlightFailed(_))
+        ));
+
+        // Genuinely missing path (`BackingOpenError::NotFound`) uses `MissingPath`.
+        let reattach = plan_online_action(
+            &PlanAction::DiskReattach {
+                disk: "data-0".into(),
+            },
+            &ctx,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            reattach.target_fingerprint,
+            fingerprint_plan(Some(pool_guid), 1, FingerprintTarget::MissingPath(&missing))
         );
     }
 }

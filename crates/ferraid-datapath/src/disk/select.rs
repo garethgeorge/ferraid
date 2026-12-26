@@ -9,30 +9,44 @@ use ferraid_core::config_store::DecodedConfigPage;
 use ferraid_core::meta::{ArrayMeta, Guid, MetaPartUuid};
 
 use crate::disk::host_config::{
-    host_config_paths_for_pool, normalized_hex_prefix, scan_host_configs_in_dirs,
+    host_config_paths_for_pool, normalized_hex_prefix, read_verified_config_img_for_pool,
+    scan_host_configs_in_dirs,
 };
 use crate::disk::probe::{
     ProbeOptions, ProbedConfigSlice, ProbedDisk, probe_disks, probe_pools_in,
 };
 
-/// Whether any configured host config directory contains a `config.img` for `array_guid`.
+/// Host-side registration state for `array_guid` across configured equal host
+/// config directories.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PoolLocality {
-    /// At least one path in `host_config_paths_for_pool(host_config_dirs, array_guid)` exists.
+    /// At least one configured host config directory carries an authenticated
+    /// `config.img` matching `array_guid`.
     Local,
+    /// Zero valid `config.img` replicas match `array_guid`, but at least one
+    /// corrupt, zero-byte, or wrong-pool `config.img` file exists on disk.
+    LocalCorrupt,
     /// No `config.img` exists for `array_guid` in any configured host config directory.
     Foreign,
 }
 
 /// Classify whether `array_guid` is registered locally in any equal directory
 /// in `host_config_dirs` (falling back to `[default_host_pools_dir()]` when empty).
-/// Strictly read-only.
+/// Authenticates candidate `config.img` files strictly read-only via
+/// [`read_verified_config_img_for_pool`].
 pub fn classify_pool_locality(array_guid: Guid, host_config_dirs: &[PathBuf]) -> PoolLocality {
-    if host_config_paths_for_pool(host_config_dirs, array_guid)
-        .iter()
-        .any(|p| p.is_file())
-    {
-        PoolLocality::Local
+    let mut saw_file = false;
+    for path in host_config_paths_for_pool(host_config_dirs, array_guid) {
+        if !path.is_file() {
+            continue;
+        }
+        saw_file = true;
+        if read_verified_config_img_for_pool(&path, array_guid).is_some() {
+            return PoolLocality::Local;
+        }
+    }
+    if saw_file {
+        PoolLocality::LocalCorrupt
     } else {
         PoolLocality::Foreign
     }
@@ -485,6 +499,7 @@ mod tests {
         let dir_a = tmp.path().join("a");
         let dir_b = tmp.path().join("b");
         let g = guid(42);
+        let other_g = guid(99);
 
         // Multiple empty dirs must still be Foreign.
         assert_eq!(
@@ -492,9 +507,41 @@ mod tests {
             PoolLocality::Foreign
         );
 
-        // Presence in dir_b alone makes the pool Local.
+        // A 0-byte `config.img` in dir_a must classify as LocalCorrupt (never Local).
+        let cfg_a = host_config_path(&dir_a.join(g.to_hex()));
+        std::fs::create_dir_all(cfg_a.parent().unwrap()).unwrap();
+        std::fs::write(&cfg_a, b"").unwrap();
+        assert_eq!(
+            classify_pool_locality(g, &[dir_a.clone(), dir_b.clone()]),
+            PoolLocality::LocalCorrupt
+        );
+
+        // A blank 8 KiB zero `config.img` in dir_b also stays LocalCorrupt.
         let cfg_b = host_config_path(&dir_b.join(g.to_hex()));
         create_or_ensure_config_img(&cfg_b).unwrap();
+        assert_eq!(
+            classify_pool_locality(g, &[dir_a.clone(), dir_b.clone()]),
+            PoolLocality::LocalCorrupt
+        );
+
+        // A valid ConfigPage belonging to a DIFFERENT `array_guid` stays LocalCorrupt.
+        smol::block_on(ConfigMirror::format(
+            vec![(FileDev::open(&cfg_b, true).unwrap(), ReplicaId::Host(0))],
+            make_meta(other_g, "other"),
+        ))
+        .unwrap();
+        assert_eq!(
+            classify_pool_locality(g, &[dir_a.clone(), dir_b.clone()]),
+            PoolLocality::LocalCorrupt
+        );
+
+        // Valid authenticated ConfigPage matching `g` in dir_b makes the pool Local
+        // even while dir_a still has a 0-byte file.
+        smol::block_on(ConfigMirror::format(
+            vec![(FileDev::open(&cfg_b, true).unwrap(), ReplicaId::Host(0))],
+            make_meta(g, "target"),
+        ))
+        .unwrap();
         assert_eq!(
             classify_pool_locality(g, &[dir_a, dir_b]),
             PoolLocality::Local
@@ -524,8 +571,16 @@ mod tests {
             reject_other_disk_pools: false,
             probe: ProbeOptions::default(),
         };
-        assert!(select_pool("", std::slice::from_ref(&d_alpha), &opts).is_err());
-        assert!(select_pool("  ", std::slice::from_ref(&d_alpha), &opts).is_err());
+        let empty_err = select_pool("", std::slice::from_ref(&d_alpha), &opts).unwrap_err();
+        assert!(matches!(
+            empty_err.downcast_ref::<PoolSelectError>(),
+            Some(PoolSelectError::NotFound(msg)) if msg.contains("must not be empty")
+        ));
+        let ws_err = select_pool("  ", std::slice::from_ref(&d_alpha), &opts).unwrap_err();
+        assert!(matches!(
+            ws_err.downcast_ref::<PoolSelectError>(),
+            Some(PoolSelectError::NotFound(msg)) if msg.contains("must not be empty")
+        ));
 
         // Mismatched selector against single disk pool NEVER silently overrides.
         let err = select_pool("wrong-name", std::slice::from_ref(&d_alpha), &opts).unwrap_err();
@@ -569,9 +624,109 @@ mod tests {
         assert_eq!(from_host.array_guid, g_beta);
         assert!(from_host.disk_config_slices.is_empty());
 
-        // locate_pool_devices rejects empty selector and matches by prefix.
-        assert!(locate_pool_devices("", &[], Some(tmp.path())).is_err());
+        // Host config matches alpha while passed disk is beta with reject_other_disk_pools=true
+        // -> PoolMismatch (never silently opens beta or uses alpha host config against beta disk).
+        let cfg_a = host_config_path(&host_a.join(g_alpha.to_hex()));
+        create_or_ensure_config_img(&cfg_a).unwrap();
+        smol::block_on(ConfigMirror::format(
+            vec![(FileDev::open(&cfg_a, true).unwrap(), ReplicaId::Host(0))],
+            m_alpha,
+        ))
+        .unwrap();
+        let mismatch = select_pool("alpha", std::slice::from_ref(&d_beta), &strict).unwrap_err();
+        assert!(matches!(
+            mismatch.downcast_ref::<PoolSelectError>(),
+            Some(PoolSelectError::PoolMismatch(msg)) if msg.contains("beta") && msg.contains("alpha")
+        ));
+
+        // locate_pool_devices rejects empty selector with NotFound and matches by prefix.
+        let loc_empty = locate_pool_devices("", &[], Some(tmp.path())).unwrap_err();
+        assert!(matches!(
+            loc_empty.downcast_ref::<PoolSelectError>(),
+            Some(PoolSelectError::NotFound(msg)) if msg.contains("must not be empty")
+        ));
         let located = locate_pool_devices(&g_alpha.to_hex()[..8], &[], Some(tmp.path())).unwrap();
         assert_eq!(located, vec![d_alpha]);
+    }
+
+    #[test]
+    fn prop_select_by_pool_selector_precedence() {
+        bolero::check!(name = "prop_select_by_pool_selector_precedence")
+            .with_type::<(Vec<([u8; 16], u8)>, u8, bool, u8)>()
+            .for_each(|(raw_entries, sel_kind, upper, raw_prefix_len)| {
+                // Build unique non-zero GUIDs with bounded pool names (some deliberately
+                // equal to hex prefixes/GUIDs of other pools to stress tier precedence).
+                let mut seen = BTreeSet::new();
+                let mut entries: Vec<(Guid, String)> = Vec::new();
+                for (i, (bytes, name_tag)) in raw_entries.iter().take(6).enumerate() {
+                    let mut b = *bytes;
+                    if b.iter().all(|&x| x == 0) {
+                        b[0] = (i as u8).saturating_add(1);
+                    }
+                    let g = Guid(b);
+                    if !seen.insert(g) {
+                        continue;
+                    }
+                    let name = match name_tag % 4 {
+                        0 => format!("pool-{}", name_tag / 4),
+                        1 => g.to_hex()[..8].to_string(),
+                        2 if !entries.is_empty() => entries[0].0.to_hex()[..8].to_string(),
+                        _ => format!("n{}", i),
+                    };
+                    entries.push((g, name));
+                }
+                if entries.is_empty() {
+                    return;
+                }
+                let idx = (*sel_kind as usize / 4) % entries.len();
+                let target_guid = entries[idx].0;
+                let target_name = entries[idx].1.clone();
+                let mut selector = match sel_kind % 4 {
+                    0 => target_name,
+                    1 => target_guid.to_hex(),
+                    2 => target_guid.to_string(),
+                    _ => {
+                        let plen = 4 + (*raw_prefix_len as usize % 9);
+                        target_guid.to_hex()[..plen].to_string()
+                    }
+                };
+                if *upper && (sel_kind % 4) != 0 {
+                    selector = selector.to_ascii_uppercase();
+                }
+
+                let borrowed: Vec<(Guid, &str)> =
+                    entries.iter().map(|(g, n)| (*g, n.as_str())).collect();
+                let got = select_by_pool_selector(borrowed, &selector);
+
+                let exp_name: Vec<(Guid, String)> = entries
+                    .iter()
+                    .filter(|(_, n)| n == &selector)
+                    .cloned()
+                    .collect();
+                if !exp_name.is_empty() {
+                    assert_eq!(got, exp_name, "exact name tier must win");
+                    return;
+                }
+                let q_lower = selector.to_ascii_lowercase();
+                let exp_guid: Vec<(Guid, String)> = entries
+                    .iter()
+                    .filter(|(g, _)| g.to_hex() == q_lower || g.to_string() == q_lower)
+                    .cloned()
+                    .collect();
+                if !exp_guid.is_empty() {
+                    assert_eq!(got, exp_guid, "exact GUID tier must beat prefix tier");
+                    return;
+                }
+                let exp_prefix: Vec<(Guid, String)> = normalized_hex_prefix(&selector)
+                    .map(|pfx| {
+                        entries
+                            .iter()
+                            .filter(|(g, _)| g.to_hex().starts_with(&pfx))
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                assert_eq!(got, exp_prefix, "prefix tier mismatch");
+            });
     }
 }

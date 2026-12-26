@@ -16,8 +16,8 @@ use ferraid_core::meta::Guid;
 use serde::{Deserialize, Serialize};
 
 use crate::disk::fs_atomic::{
-    ensure_dir_mode, ensure_dir_mode_with_group_fallback, fsync_dir, mon_group_gid, read_json_opt,
-    remove_file_synced, write_json_atomic,
+    atomic_write, ensure_dir_mode, ensure_dir_mode_with_group_fallback, fsync_dir, mon_group_gid,
+    read_json_opt, remove_file_synced, write_json_atomic,
 };
 
 /// Process-local lock serializing atomic read-modify-write updates to
@@ -47,6 +47,10 @@ pub(crate) const META_JSON_FILENAME: &str = "meta.json";
 /// Per-pool atomic `UBLK_F_USER_RECOVERY` device table filename.
 pub const UBLK_JSON_FILENAME: &str = "ublk.json";
 
+/// Ownership marker filename inside `<by-ferraid>/<pool_name>/` holding the
+/// lowercase hex GUID of the pool that owns the symlink directory.
+pub(crate) const POOL_GUID_MARKER_FILENAME: &str = ".pool_guid";
+
 /// Current schema version for [`UblkRecoveryTable`].
 pub const UBLK_TABLE_SCHEMA_VERSION: u32 = 3;
 
@@ -55,6 +59,7 @@ const POOL_DIR_MON_MODE: u32 = 0o750;
 const POOL_LOCK_MODE: u32 = 0o600;
 const META_JSON_MODE: u32 = 0o644;
 const UBLK_JSON_MODE: u32 = 0o600;
+const POOL_GUID_MARKER_MODE: u32 = 0o644;
 
 // ---- Safe pool / member name validation ----------------------------------
 
@@ -400,20 +405,63 @@ pub(crate) fn member_symlink_path(
 
 static TMP_SYMLINK_SEQ: AtomicU64 = AtomicU64::new(0);
 
+fn read_pool_guid_marker(pool_dir: &Path) -> Result<Option<String>> {
+    let path = pool_dir.join(POOL_GUID_MARKER_FILENAME);
+    match fs::read_to_string(&path) {
+        Ok(contents) => {
+            let trimmed = contents.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_ascii_lowercase()))
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read pool guid marker {}", path.display())),
+    }
+}
+
 /// Atomically create or replace `<base_dir>/<pool_name>/<member_name>` pointing
-/// to `target_bdev` via `symlink(.tmp.<pid>.<seq>) -> rename`.
+/// to `target_bdev` via `symlink(.tmp.<pid>.<seq>) -> rename`, recording and
+/// verifying `<base_dir>/<pool_name>/.pool_guid` so another pool sharing the
+/// same name cannot overwrite this directory's symlinks.
 pub(crate) fn ensure_member_symlink(
     base_dir: &Path,
     pool_name: &str,
     member_name: &str,
     target_bdev: &Path,
+    pool_guid: &str,
 ) -> Result<PathBuf> {
     validate_safe_name(pool_name).context("invalid pool name for symlink")?;
     validate_safe_name(member_name).context("invalid member name for symlink")?;
+    let expected_guid = pool_guid.trim().to_ascii_lowercase();
+    ensure!(!expected_guid.is_empty(), "pool guid must not be empty");
 
     let pool_dir = base_dir.join(pool_name);
+    let existing_guid = read_pool_guid_marker(&pool_dir)?;
+    if let Some(ref owner) = existing_guid
+        && owner != &expected_guid
+    {
+        anyhow::bail!(
+            "refusing to overwrite symlink dir {} owned by pool {} (current pool {})",
+            pool_dir.display(),
+            owner,
+            expected_guid
+        );
+    }
+
     ensure_dir_mode(&pool_dir, RUN_DIR_MODE)
         .with_context(|| format!("create symlink dir {}", pool_dir.display()))?;
+
+    if existing_guid.is_none() {
+        let marker_path = pool_dir.join(POOL_GUID_MARKER_FILENAME);
+        atomic_write(
+            &marker_path,
+            format!("{expected_guid}\n").as_bytes(),
+            POOL_GUID_MARKER_MODE,
+        )
+        .with_context(|| format!("write pool guid marker {}", marker_path.display()))?;
+    }
 
     let final_path = pool_dir.join(member_name);
     let seq = TMP_SYMLINK_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -506,14 +554,35 @@ pub(crate) fn remove_member_symlink(
     }
 }
 
-/// Remove all member symlinks under `<base_dir>/<pool_name>` and remove the
-/// `<pool_name>` directory itself. No-op if already absent.
-pub fn remove_pool_symlinks(base_dir: &Path, pool_name: &str) -> Result<()> {
+/// Remove all member symlinks (and `.pool_guid`) under `<base_dir>/<pool_name>`
+/// and remove the `<pool_name>` directory itself, unless `.pool_guid` is present
+/// and identifies a different pool.
+///
+/// Returns `Ok(true)` if the directory was removed (or already absent), or
+/// `Ok(false)` if preserved because a different pool owns it.
+pub fn remove_pool_symlinks_for_pool(
+    base_dir: &Path,
+    pool_name: &str,
+    pool_guid: &str,
+) -> Result<bool> {
     validate_safe_name(pool_name).context("invalid pool name for symlink removal")?;
     let pool_dir = base_dir.join(pool_name);
+    let expected = pool_guid.trim().to_ascii_lowercase();
+    if let Some(owner) = read_pool_guid_marker(&pool_dir)?
+        && owner != expected
+    {
+        log::warn!(
+            "refusing to remove symlink dir {} owned by pool {} (stopping pool {})",
+            pool_dir.display(),
+            owner,
+            expected
+        );
+        return Ok(false);
+    }
+
     let entries = match fs::read_dir(&pool_dir) {
         Ok(rd) => rd,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
         Err(e) => return Err(e).with_context(|| format!("read_dir {}", pool_dir.display())),
     };
 
@@ -530,9 +599,9 @@ pub fn remove_pool_symlinks(base_dir: &Path, pool_name: &str) -> Result<()> {
     match fs::remove_dir(&pool_dir) {
         Ok(()) => {
             best_effort_fsync_dir(base_dir);
-            Ok(())
+            Ok(true)
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
         Err(e) => Err(e).with_context(|| format!("remove_dir {}", pool_dir.display())),
     }
 }
@@ -584,7 +653,6 @@ fn ensure_pool_dir_at(pool_dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::disk::fs_atomic::atomic_write;
     use crate::test_support::tempdir;
     use std::os::unix::fs::MetadataExt;
 
@@ -837,15 +905,21 @@ mod tests {
     fn by_ferraid_symlink_create_replace_rotate_and_remove() {
         let tmp = tempdir();
         let base = tmp.path().join("by-ferraid");
+        let guid = test_guid(1).to_hex();
 
         // Reject unsafe names.
-        assert!(ensure_member_symlink(&base, "../bad", "d0", Path::new("/dev/ublkb0")).is_err());
         assert!(
-            ensure_member_symlink(&base, "tank", "bad/name", Path::new("/dev/ublkb0")).is_err()
+            ensure_member_symlink(&base, "../bad", "d0", Path::new("/dev/ublkb0"), &guid).is_err()
+        );
+        assert!(
+            ensure_member_symlink(&base, "tank", "bad/name", Path::new("/dev/ublkb0"), &guid)
+                .is_err()
         );
 
-        let link_d0 = ensure_member_symlink(&base, "tank", "d0", Path::new("/dev/ublkb0")).unwrap();
-        let link_d1 = ensure_member_symlink(&base, "tank", "d1", Path::new("/dev/ublkb1")).unwrap();
+        let link_d0 =
+            ensure_member_symlink(&base, "tank", "d0", Path::new("/dev/ublkb0"), &guid).unwrap();
+        let link_d1 =
+            ensure_member_symlink(&base, "tank", "d1", Path::new("/dev/ublkb1"), &guid).unwrap();
         assert_eq!(
             fs::read_link(&link_d0).unwrap(),
             PathBuf::from("/dev/ublkb0")
@@ -854,9 +928,15 @@ mod tests {
             fs::read_link(&link_d1).unwrap(),
             PathBuf::from("/dev/ublkb1")
         );
+        assert_eq!(
+            read_pool_guid_marker(&base.join("tank"))
+                .unwrap()
+                .as_deref(),
+            Some(guid.as_str())
+        );
 
         // Atomic overwrite of an existing symlink.
-        ensure_member_symlink(&base, "tank", "d0", Path::new("/dev/ublkb9")).unwrap();
+        ensure_member_symlink(&base, "tank", "d0", Path::new("/dev/ublkb9"), &guid).unwrap();
         assert_eq!(
             fs::read_link(&link_d0).unwrap(),
             PathBuf::from("/dev/ublkb9")
@@ -874,17 +954,84 @@ mod tests {
             fs::read_link(rotated_dir.join("d1")).unwrap(),
             PathBuf::from("/dev/ublkb1")
         );
+        assert_eq!(
+            read_pool_guid_marker(&rotated_dir).unwrap().as_deref(),
+            Some(guid.as_str())
+        );
 
         // Remove single member symlink, then remove entire pool symlink dir.
         remove_member_symlink(&base, "vault", "d1").unwrap();
         assert!(fs::symlink_metadata(rotated_dir.join("d1")).is_err());
         assert!(fs::symlink_metadata(rotated_dir.join("d0")).is_ok());
 
-        remove_pool_symlinks(&base, "vault").unwrap();
+        assert!(remove_pool_symlinks_for_pool(&base, "vault", &guid).unwrap());
         assert!(!rotated_dir.exists());
         // Idempotent removal on absent pool.
-        remove_pool_symlinks(&base, "vault").unwrap();
+        assert!(remove_pool_symlinks_for_pool(&base, "vault", &guid).unwrap());
         rotate_pool_symlinks(&base, "nonexistent", "other").unwrap();
+    }
+
+    #[test]
+    fn pool_symlinks_guid_marker_prevents_cross_pool_overwrite_and_removal() {
+        let tmp = tempdir();
+        let base = tmp.path().join("by-ferraid");
+        let guid_a = test_guid(10).to_hex();
+        let guid_b = test_guid(20).to_hex();
+
+        let link_a =
+            ensure_member_symlink(&base, "shared", "d0", Path::new("/dev/ublkb0"), &guid_a)
+                .unwrap();
+        assert_eq!(
+            read_pool_guid_marker(&base.join("shared"))
+                .unwrap()
+                .as_deref(),
+            Some(guid_a.as_str())
+        );
+
+        // Pool B with the same name must not overwrite Pool A's symlink or marker.
+        assert!(
+            ensure_member_symlink(&base, "shared", "d0", Path::new("/dev/ublkb9"), &guid_b)
+                .is_err()
+        );
+        assert_eq!(
+            fs::read_link(&link_a).unwrap(),
+            PathBuf::from("/dev/ublkb0")
+        );
+        assert_eq!(
+            read_pool_guid_marker(&base.join("shared"))
+                .unwrap()
+                .as_deref(),
+            Some(guid_a.as_str())
+        );
+
+        // Pool B removing "shared" must preserve Pool A's symlink and marker.
+        assert!(!remove_pool_symlinks_for_pool(&base, "shared", &guid_b).unwrap());
+        assert_eq!(
+            fs::read_link(&link_a).unwrap(),
+            PathBuf::from("/dev/ublkb0")
+        );
+        assert_eq!(
+            read_pool_guid_marker(&base.join("shared"))
+                .unwrap()
+                .as_deref(),
+            Some(guid_a.as_str())
+        );
+
+        // Pool A (case-insensitive GUID match) removes its own directory cleanly.
+        assert!(
+            remove_pool_symlinks_for_pool(&base, "shared", &guid_a.to_ascii_uppercase()).unwrap()
+        );
+        assert!(!base.join("shared").exists());
+        assert!(remove_pool_symlinks_for_pool(&base, "shared", &guid_a).unwrap());
+
+        // Pre-existing legacy dir without .pool_guid is stamped cleanly on write.
+        let legacy_dir = base.join("legacy");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        ensure_member_symlink(&base, "legacy", "d0", Path::new("/dev/ublkb2"), &guid_b).unwrap();
+        assert_eq!(
+            read_pool_guid_marker(&legacy_dir).unwrap().as_deref(),
+            Some(guid_b.as_str())
+        );
     }
 
     #[test]
@@ -935,9 +1082,12 @@ mod tests {
     #[test]
     fn ensure_member_symlink_uses_unique_seq_and_leaves_no_temp() {
         let tmp = tempdir();
+        let guid = test_guid(1).to_hex();
         let before = TMP_SYMLINK_SEQ.load(Ordering::Relaxed);
-        let p1 = ensure_member_symlink(tmp.path(), "tank", "d0", Path::new("/dev/ublkb0")).unwrap();
-        let p2 = ensure_member_symlink(tmp.path(), "tank", "d0", Path::new("/dev/ublkb1")).unwrap();
+        let p1 = ensure_member_symlink(tmp.path(), "tank", "d0", Path::new("/dev/ublkb0"), &guid)
+            .unwrap();
+        let p2 = ensure_member_symlink(tmp.path(), "tank", "d0", Path::new("/dev/ublkb1"), &guid)
+            .unwrap();
         let after = TMP_SYMLINK_SEQ.load(Ordering::Relaxed);
         assert_eq!(p1, p2);
         assert!(after >= before + 2);

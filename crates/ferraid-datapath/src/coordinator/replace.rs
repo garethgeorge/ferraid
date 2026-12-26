@@ -37,14 +37,14 @@ use ferraid_core::meta::{
 };
 use ferraid_core::rebuild_state::RebuildState;
 use ferraid_proto::status::{
-    CompletedJob, EventKind, JobOutcome, JobTerminalState, LiveJobSnapshot, Severity,
+    EventKind, JobHandle, JobOutcome, JobTerminalState, LiveJobSnapshot, Severity,
 };
 use ferraid_proto::telemetry::IoClass;
 
-use super::jobs::{StepJobOutcome, drive_step_job_with_hook, now_unix_ms};
+use super::jobs::{StepJobOutcome, drive_step_job_with_hook};
 use super::{CoordState, Dev};
 use crate::disk::device::{ExclusiveBacking, ReadWrite, open_exclusive_backing};
-use crate::disk::fs_atomic::remove_file_synced;
+use crate::disk::fs_atomic::{CreatedPathsGuard, remove_file_synced};
 use crate::disk::host_config::pool_intent_path;
 use crate::disk::intent_resolve::{
     SpareIntentResolution, resolve_on_held_spare_or_partuuid, verify_intent_header_owner,
@@ -85,6 +85,9 @@ struct PreparedSpare {
     new_intent_part_uuid: Option<IntentPartUuid>,
     intent_location: IntentLocation,
     new_intent_path: Option<PathBuf>,
+    /// True iff `ensure_external_intent_file` atomically created `new_intent_path`
+    /// during this `ReplaceJob` (via `O_CREAT | O_EXCL`).
+    intent_created: bool,
     new_part_uuid: PayloadPartUuid,
     new_meta_part_uuid: Option<MetaPartUuid>,
 }
@@ -289,6 +292,8 @@ impl ReplaceJob {
             Option<IntentPartUuid>,
             IntentLocation,
             Option<PathBuf>,
+            bool,
+            CreatedPathsGuard,
         ),
         String,
     > {
@@ -396,7 +401,14 @@ impl ReplaceJob {
                         member_iparams,
                     )
                     .await?;
-                return Ok((log, Some(desired_uuid), loc, None));
+                return Ok((
+                    log,
+                    Some(desired_uuid),
+                    loc,
+                    None,
+                    false,
+                    CreatedPathsGuard::new(),
+                ));
             }
         }
 
@@ -408,23 +420,41 @@ impl ReplaceJob {
         let req_intent_len = member_iparams.device_len_required();
         let intent_path_bg = intent_path.clone();
 
-        let backing = self
+        let (backing, intent_created, intent_guard) = self
             .state
             .run_offload(move || {
-                ensure_external_intent_file(&intent_path_bg, req_intent_len)
+                let ensure_res = ensure_external_intent_file(&intent_path_bg, req_intent_len)
                     .map_err(|e| format!("{e:#}"))?;
-                open_exclusive_backing::<ReadWrite>(&intent_path_bg)
-                    .map_err(|e| format!("open {}: {e:#}", intent_path_bg.display()))
+                let created = ensure_res.created;
+                let mut guard = CreatedPathsGuard::new();
+                guard.record(&intent_path_bg, ensure_res);
+                let backing = open_exclusive_backing::<ReadWrite>(&intent_path_bg)
+                    .map_err(|e| format!("open {}: {e:#}", intent_path_bg.display()))?;
+                Ok::<_, String>((backing, created, guard))
             })
             .await
             .map_err(|e| format!("offload host intent open failed: {e}"))??;
 
         let ilen = backing.len_bytes();
         let idev = UringDev::from_exclusive(backing, self.state.reactor.clone());
-        let log = self
+        let log = match self
             .open_or_format_intent(idev, 0, ilen, "host parity intent log", member_iparams)
-            .await?;
-        Ok((log, None, IntentLocation::External, Some(intent_path)))
+            .await
+        {
+            Ok(log) => log,
+            Err(e) => {
+                let _ = self.state.run_offload(move || drop(intent_guard)).await;
+                return Err(e);
+            }
+        };
+        Ok((
+            log,
+            None,
+            IntentLocation::External,
+            Some(intent_path),
+            intent_created,
+            intent_guard,
+        ))
     }
 
     async fn open_or_format_intent(
@@ -522,35 +552,43 @@ impl ReplaceJob {
             } => (part_uuid, None, 0, None),
         };
         let member_dev = self.metered_payload(&dev, payload_start, self.required_len)?;
-        let prepared = PreparedSpare {
+        let mut prepared = PreparedSpare {
             dev,
             fanout_meta,
             new_intent_part_uuid: None,
             intent_location: IntentLocation::External,
             new_intent_path: None,
+            intent_created: false,
             new_part_uuid: part_uuid,
             new_meta_part_uuid: meta_part_uuid,
         };
-
-        let mut prepared = prepared;
+        let mut intent_guard = CreatedPathsGuard::new();
         let intent = match self.dref {
             DiskRef::Data(_) => None,
             DiskRef::Parity(_) => {
                 let member_iparams = self.member_iparams(prepared.new_part_uuid.as_guid());
-                let (log, intent_uuid, intent_loc, intent_path) = self
+                let (log, intent_uuid, intent_loc, intent_path, intent_created, guard) = self
                     .prepare_parity_intent(&prepared.dev, &member_iparams, prepared.new_part_uuid)
                     .await?;
                 prepared.new_intent_part_uuid = intent_uuid;
                 prepared.intent_location = intent_loc;
                 prepared.new_intent_path = intent_path;
+                prepared.intent_created = intent_created;
+                intent_guard = guard;
                 Some(log)
             }
         };
 
         if !self.resuming {
-            self.state
+            if let Err(e) = self
+                .state
                 .ensure_member_failed_persisted(&self.disk, self.old_guid)
-                .await?;
+                .await
+            {
+                drop(intent);
+                let _ = self.state.run_offload(move || drop(intent_guard)).await;
+                return Err(e);
+            }
             let init_state = self.build_rebuild_state(
                 prepared.new_part_uuid,
                 prepared.new_meta_part_uuid,
@@ -558,7 +596,11 @@ impl ReplaceJob {
                 self.start_granule,
                 false,
             );
-            self.persist_rebuild_state(init_state).await?;
+            if let Err(e) = self.persist_rebuild_state(init_state).await {
+                drop(intent);
+                let _ = self.state.run_offload(move || drop(intent_guard)).await;
+                return Err(e);
+            }
         }
 
         if let Err(e) = self.state.core.replace_disk_at_cursor(
@@ -568,15 +610,21 @@ impl ReplaceJob {
             self.start_granule,
         ) {
             if !self.resuming {
+                let created_intent = prepared
+                    .intent_created
+                    .then(|| prepared.new_intent_path.clone())
+                    .flatten();
                 cleanup_rebuild_artifacts(
                     &self.state,
                     self.rebuild_state_file.clone(),
-                    prepared.new_intent_path.clone(),
+                    created_intent,
                 )
                 .await;
             }
+            let _ = self.state.run_offload(move || drop(intent_guard)).await;
             return Err(e.to_string());
         }
+        intent_guard.disarm();
 
         self.state
             .config
@@ -726,7 +774,7 @@ impl ReplaceJob {
     pub(crate) async fn run(
         self,
         target: VerifiedTarget<ReadWrite>,
-        on_accept: impl FnOnce(Result<(), String>),
+        on_accept: impl FnOnce(Result<JobHandle, String>),
     ) {
         let (prepared, rebuild_target_guard) = match self.prep_and_swap(target).await {
             Err(e) => {
@@ -737,6 +785,11 @@ impl ReplaceJob {
                 return;
             }
             Ok((prepared, guard)) => {
+                let handle = JobHandle::new(
+                    OpKind::Rebuild,
+                    self.state.boot.boot_id,
+                    self.state.jobs.rebuild.job_id(),
+                );
                 self.state
                     .jobs
                     .rebuild
@@ -749,7 +802,7 @@ impl ReplaceJob {
                         op: OpKind::Rebuild,
                     },
                 );
-                on_accept(Ok(()));
+                on_accept(Ok(handle));
                 (prepared, guard)
             }
         };
@@ -783,6 +836,7 @@ impl ReplaceJob {
             role,
             old_guid,
             spare_path,
+            resuming,
             required_len,
             start_granule,
             rebuild_state_file,
@@ -866,20 +920,6 @@ impl ReplaceJob {
                                 None
                             }
                             Err(e) => {
-                                if state.config.current().0.member(new_part_typed).is_some() {
-                                    state.replace_member_runtime(
-                                        old_guid,
-                                        new_part_uuid,
-                                        spare_path,
-                                        spare_inode,
-                                    );
-                                    cleanup_rebuild_artifacts(
-                                        &state,
-                                        rebuild_state_file.clone(),
-                                        None,
-                                    )
-                                    .await;
-                                }
                                 log::error!(
                                     "rebuild of {disk} complete but the config commit failed: {e}"
                                 );
@@ -897,9 +937,15 @@ impl ReplaceJob {
                 (report, terminal)
             }
             StepJobOutcome::Cancelled(last) => {
-                let ipath = prepared.new_intent_path.clone();
+                let removable_intent = if prepared.intent_created
+                    || (resuming && prepared.new_part_uuid.as_guid() != old_guid)
+                {
+                    prepared.new_intent_path.clone()
+                } else {
+                    None
+                };
                 drop(prepared);
-                cleanup_rebuild_artifacts(&state, rebuild_state_file, ipath).await;
+                cleanup_rebuild_artifacts(&state, rebuild_state_file, removable_intent).await;
                 log::info!("rebuild of {disk} cancelled; member remains failed");
                 (last.unwrap_or(fallback_report), JobTerminalState::Cancelled)
             }
@@ -915,9 +961,15 @@ impl ReplaceJob {
                 )
             }
             StepJobOutcome::Failed(last, e) => {
-                let ipath = prepared.new_intent_path.clone();
+                let removable_intent = if prepared.intent_created
+                    || (resuming && prepared.new_part_uuid.as_guid() != old_guid)
+                {
+                    prepared.new_intent_path.clone()
+                } else {
+                    None
+                };
                 drop(prepared);
-                cleanup_rebuild_artifacts(&state, rebuild_state_file, ipath).await;
+                cleanup_rebuild_artifacts(&state, rebuild_state_file, removable_intent).await;
                 log::error!(
                     "rebuild of {disk} failed: {e} (run replace again with a fresh device)"
                 );
@@ -929,16 +981,14 @@ impl ReplaceJob {
                 )
             }
         };
-        let completed = CompletedJob {
-            outcome: JobOutcome::Rebuild {
+        let completed = state.jobs.rebuild.complete(
+            JobOutcome::Rebuild {
                 disk,
                 dev_path,
                 report,
             },
             terminal,
-            duration_ms: state.jobs.rebuild.elapsed_ms(),
-            finished_at_unix_ms: now_unix_ms(),
-        };
+        );
         drop(rebuild_target_guard);
         state.finish_job(&state.jobs.rebuild, completed);
     }
@@ -976,13 +1026,21 @@ mod tests {
 
     use crate::coordinator::boot::{StartOptions, assemble_core};
     use crate::coordinator::config;
-    use crate::coordinator::jobs::JobRegistry;
+    use crate::coordinator::jobs::{JobRegistry, TestRebuildGate};
     use crate::coordinator::mailbox::{CoordMsg, DoorbellChannel};
     use crate::coordinator::peek::{CoreSnapshot, PeekHandle, TransitionTracker};
-    use crate::coordinator::tests::create_gpt_fixture_sized;
-    use crate::disk::member_format::generate_guid;
+    use crate::coordinator::tests::{create_gpt_fixture_sized, create_sealable_memfd};
+    use crate::disk::host_config::{CONFIG_IMG_FILENAME, pool_intent_path};
+    use crate::disk::member_format::{
+        commit_gpt_member, find_member_gpt_layout, format_host_intent_file, generate_guid,
+        plan_gpt_member,
+    };
     use crate::io::uring_dev::UringReactor;
-    use crate::test_support::make_sparse;
+    use crate::test_support::{make_sparse, tempdir};
+    use ferraid_core::config_store::{ConfigMirror, ReplicaId};
+    use ferraid_core::file_dev::FileDev;
+    use std::os::unix::fs::symlink;
+    use std::os::unix::io::{AsRawFd, OwnedFd};
 
     type TestCoordHarness = (
         Rc<CoordState>,
@@ -1030,13 +1088,9 @@ mod tests {
             md,
             boot.boot_ctx.read_only,
         ));
-        let transitions = TransitionTracker::new(
-            ArrayState::Healthy,
-            boot.core.failed_disk_count(),
-            n_parity,
-            boot.core.intent_degraded_count(),
-        );
-        let jobs = JobRegistry::new(g, r);
+        let transitions =
+            TransitionTracker::new(ArrayState::Healthy, boot.core.failed_disk_count(), n_parity);
+        let jobs = JobRegistry::new(boot.boot_ctx.boot_id, g, r);
         jobs.recovery.abort();
         let state = Rc::new(CoordState {
             core: boot.core,
@@ -1113,7 +1167,11 @@ mod tests {
                 resuming: false,
             },
         );
-        assert!(missing.is_err());
+        let missing_err = missing.err().expect("missing old_guid must fail");
+        assert!(
+            missing_err.contains("not in config"),
+            "unexpected ReplaceJob::new error: {missing_err}"
+        );
 
         // Huge start_granule clamps to total_granules.
         let resolved = state.resolve("data-0").unwrap();
@@ -1336,6 +1394,1169 @@ mod tests {
         );
         state.publish_snapshot();
         assert_eq!(state.peek.array_status().members[0].dev_path, orig_path);
+
+        reactor.cancel_and_drain();
+    }
+
+    /// Deterministic `{FreshSpare, SelfReplace, Resuming} × {CommitOk, CommitErr, StepFailed, Cancelled}`
+    /// postcondition matrix (`24-N2`) asserting exact post-state of:
+    /// - `rebuild.state` presence,
+    /// - `intent_<new>.img` and `intent_<old>.img` presence,
+    /// - `ConfigManager` disk/host replica counts & `contains_disk_replica`,
+    /// - `ArrayMeta` member `part_uuid` / `state` / `meta_part_uuid`,
+    /// - `JobTerminalState` in `last_job(OpKind::Rebuild)`.
+    #[test]
+    fn replace_job_postcondition_matrix_fresh_self_resuming_x_outcomes() {
+        #[derive(Clone, Copy, Debug)]
+        enum Mode {
+            FreshSpare,
+            SelfReplace,
+            Resuming,
+        }
+        #[derive(Clone, Copy, Debug)]
+        enum Outcome {
+            CommitOk,
+            CommitErr,
+            StepFailed,
+            Cancelled,
+        }
+
+        fn make_memfd_file(
+            dir: &std::path::Path,
+            file_name: &str,
+            size: u64,
+        ) -> (PathBuf, OwnedFd) {
+            let memfd = create_sealable_memfd(file_name);
+            let f = std::fs::File::from(memfd.try_clone().unwrap());
+            f.set_len(size).unwrap();
+            let path = dir.join(file_name);
+            symlink(format!("/proc/self/fd/{}", memfd.as_raw_fd()), &path).unwrap();
+            (path, memfd)
+        }
+
+        let disk_len = 4u64 << 20;
+        let region_size = 16u64 << 10;
+
+        for mode in [Mode::FreshSpare, Mode::SelfReplace, Mode::Resuming] {
+            for outcome in [
+                Outcome::CommitOk,
+                Outcome::CommitErr,
+                Outcome::StepFailed,
+                Outcome::Cancelled,
+            ] {
+                let tag = format!("{mode:?}/{outcome:?}");
+                let dir = tempdir();
+                let pools_dir = dir.path().join("pools");
+                let d0 = dir.path().join("d0.img");
+                let d1 = dir.path().join("d1.img");
+                let p0 = dir.path().join("p0.img");
+                for p in [&d0, &d1, &p0] {
+                    make_sparse(p, disk_len);
+                }
+
+                let array_guid = generate_guid().unwrap();
+                let mut members = Vec::with_capacity(3);
+                let mut replicas = Vec::new();
+                // Use ConfigPlacement::Parity so ONLY parity-0 + host carry config replicas:
+                // this exercises real `extra_replica = Some(...)` in `commit_adding_replica`
+                // while allowing deterministic `CommitErr` via sealing host + P2-truncating spare.
+                let (has_d_cfg, res_d) =
+                    placement_tail_policy(ConfigPlacement::Parity, MemberRole::Data);
+                for (i, path) in [&d0, &d1].iter().enumerate() {
+                    let lock = open_exclusive_backing::<ReadWrite>(path).unwrap();
+                    let plan = plan_gpt_member(
+                        path,
+                        lock.as_backing_ref(),
+                        MemberRole::Data,
+                        false,
+                        has_d_cfg,
+                        res_d,
+                        "matpool",
+                    )
+                    .unwrap();
+                    let fmt = commit_gpt_member(path, &lock, &plan).unwrap();
+                    members.push(MemberMeta::new_data(
+                        fmt.part_uuid,
+                        DataSlot::new(i as u8).unwrap(),
+                        MemberState::Ok,
+                        fmt.usable_bytes,
+                        fmt.meta_part_uuid,
+                    ));
+                }
+                let p_lock = open_exclusive_backing::<ReadWrite>(&p0).unwrap();
+                let (has_p_cfg, res_p) =
+                    placement_tail_policy(ConfigPlacement::Parity, MemberRole::Parity);
+                let p_plan = plan_gpt_member(
+                    &p0,
+                    p_lock.as_backing_ref(),
+                    MemberRole::Parity,
+                    false,
+                    has_p_cfg,
+                    res_p,
+                    "matpool",
+                )
+                .unwrap();
+                let p_fmt = commit_gpt_member(&p0, &p_lock, &p_plan).unwrap();
+                drop(p_lock);
+                let old_pu = p_fmt.part_uuid;
+                let old_mu = p_fmt.meta_part_uuid.unwrap();
+                let parity_cover = p_fmt.usable_bytes;
+                let iparams = intent_params_with_epoch(
+                    *array_guid.as_bytes(),
+                    *old_pu.as_bytes(),
+                    region_size,
+                    parity_cover,
+                    0,
+                );
+                let old_intent_path =
+                    pool_intent_path(&pools_dir, &array_guid.to_hex(), &old_pu.to_hex());
+                format_host_intent_file(&old_intent_path, &iparams).unwrap();
+                replicas.push((p_fmt.meta_slice.unwrap(), ReplicaId::Disk(old_mu)));
+                members.push(MemberMeta::new_parity(
+                    old_pu,
+                    ParityKind::P,
+                    MemberState::Failed,
+                    parity_cover,
+                    0,
+                    Some(old_mu),
+                    None,
+                ));
+
+                let meta = ArrayMeta {
+                    format_version: ARRAY_META_FORMAT_VERSION,
+                    config_placement: ConfigPlacement::Parity,
+                    array_guid: PoolGuid::try_from(array_guid).unwrap(),
+                    array_name: PoolName::new("matpool").unwrap(),
+                    granule_size: 4096,
+                    region_size,
+                    io_align: DEFAULT_IO_ALIGN,
+                    expected_host_replicas: 1,
+                    members,
+                    lineage: Vec::new(),
+                };
+
+                let host_pool_dir = pools_dir.join(array_guid.to_hex());
+                std::fs::create_dir_all(&host_pool_dir).unwrap();
+                let boot_cfg_img = host_pool_dir.join(CONFIG_IMG_FILENAME);
+                make_sparse(&boot_cfg_img, 8192);
+                replicas.push((
+                    FileDev::open(&boot_cfg_img, true).unwrap(),
+                    ReplicaId::Host(0),
+                ));
+                smol::block_on(ConfigMirror::format(replicas, meta)).unwrap();
+
+                let gate = TestRebuildGate::new_held();
+                let mut opts = StartOptions::for_pool("matpool");
+                opts.allow_degraded = true;
+                opts.host_config_dirs = vec![pools_dir.clone()];
+                opts.test_rebuild_gate = Some(gate.clone());
+
+                let mut doorbell_buf = Box::new(0u64);
+                let reactor = UringReactor::new(64).unwrap();
+                let exe = Rc::new(smol::LocalExecutor::new());
+                let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+                let boot = assemble_core(
+                    &[d0, d1, p0.clone()],
+                    &opts,
+                    &reactor,
+                    &exe,
+                    &channel,
+                    &mut doorbell_buf,
+                )
+                .unwrap();
+
+                // Swap ConfigManager's single host replica to a sealable memfd seeded
+                // with the exact formatted config image so CommitErr seals it cleanly.
+                let (host_memfd_link, host_memfd) =
+                    make_memfd_file(dir.path(), "host_config_memfd.img", 8192);
+                {
+                    let bytes = std::fs::read(&boot_cfg_img).unwrap();
+                    let mut f = std::fs::File::from(host_memfd.try_clone().unwrap());
+                    std::io::Write::write_all(&mut f, &bytes).unwrap();
+                    f.sync_all().unwrap();
+                }
+                let host_uring = UringDev::open(&host_memfd_link, reactor.clone()).unwrap();
+                let pool_guid = PoolGuid::try_from(array_guid).unwrap();
+                let host_tag = host_memfd_link.clone();
+                let (memfd_mirror, _) =
+                    drive_local(&exe, &reactor, &channel, &mut doorbell_buf, async move {
+                        ConfigMirror::assemble_tagged(
+                            vec![(
+                                host_uring,
+                                ReplicaId::Host(0),
+                                crate::disk::assemble::MirrorReplicaTag::Host(host_tag),
+                            )],
+                            Some(&pool_guid),
+                        )
+                        .await
+                        .unwrap()
+                    });
+                let config_mgr = Rc::new(config::ConfigManager::new(
+                    memfd_mirror,
+                    Vec::new(),
+                    boot.info.meta.clone(),
+                    boot.info.seqno,
+                ));
+
+                let n_parity = boot.info.meta.members_of(MemberRole::Parity).count();
+                let g = boot.core.layout().granule_size();
+                let r = boot.core.layout().region_size();
+                let hp = config_mgr.host_paths();
+                let md = config::compute_metadata_status(
+                    boot.info.meta.config_placement,
+                    config_mgr.disk_replica_count(),
+                    &hp,
+                    &boot.boot_ctx.intent_log_dir,
+                );
+                let peek = PeekHandle::new(CoreSnapshot::placeholder(
+                    boot.boot_ctx.boot_id,
+                    boot.boot_ctx.started_at,
+                    &boot.info.meta,
+                    boot.info.seqno,
+                    boot.core.stats(),
+                    g,
+                    r,
+                    boot.boot_ctx.parity_cover,
+                    md,
+                    boot.boot_ctx.read_only,
+                ));
+                let transitions = TransitionTracker::new(
+                    ArrayState::Degraded,
+                    boot.core.failed_disk_count(),
+                    n_parity,
+                );
+                let jobs = JobRegistry::new(boot.boot_ctx.boot_id, g, r);
+                jobs.recovery.abort();
+                jobs.rebuild
+                    .set_test_step_gate(Some((gate.clone(), channel.doorbell())));
+                let state = Rc::new(CoordState {
+                    core: boot.core,
+                    exe: Rc::clone(&exe),
+                    reactor: reactor.clone(),
+                    doorbell: channel.doorbell(),
+                    inflight: Rc::new(Cell::new(0usize)),
+                    config: config_mgr,
+                    members: RefCell::new(boot.members),
+                    jobs,
+                    transitions,
+                    boot: boot.boot_ctx,
+                    peek,
+                    dev_telemetry: boot.dev_telemetry,
+                    shutdown_flag: Rc::new(Cell::new(false)),
+                    attached_vdevs: RefCell::new(Vec::new()),
+                    user_recovery_unavailable: Cell::new(false),
+                    ublk_json_path: RefCell::new(None),
+                    telemetry_sampler: RefCell::new(
+                        ferraid_proto::telemetry::TelemetrySampler::new(),
+                    ),
+                    rebuild_target: RefCell::new(None),
+                });
+
+                // Initial failed parity-0 has zero disk config replicas and 1 host replica.
+                assert_eq!(state.config.disk_replica_count(), 0, "{tag}");
+                assert_eq!(state.config.host_replica_count(), 1, "{tag}");
+                let init_seqno = state.config.current().1;
+                let rstate_file = rebuild_state_path(&pools_dir, &array_guid.to_hex());
+
+                // Prepare target device + ReplaceParams per mode.
+                let (spare_path, spare_memfd, params, target, expected_new_pu_opt) = match mode {
+                    Mode::FreshSpare => {
+                        let (sp, sp_fd) = make_memfd_file(dir.path(), "spare.img", disk_len);
+                        let backing = open_exclusive_backing::<ReadWrite>(&sp).unwrap();
+                        let vt = VerifiedTarget::for_existing_member(sp.clone(), backing).unwrap();
+                        let resolved = state.resolve("parity-0").unwrap();
+                        (
+                            sp.clone(),
+                            sp_fd,
+                            ReplaceParams {
+                                disk: "parity-0".into(),
+                                resolved,
+                                spare_path_buf: sp,
+                                self_replace: false,
+                                start_granule: 0,
+                                recompute_regions: Vec::new(),
+                                expected_payload_uuid: None,
+                                expected_meta_uuid: None,
+                                target_intent_part_uuid: None,
+                                resuming: false,
+                            },
+                            vt,
+                            None,
+                        )
+                    }
+                    Mode::SelfReplace => {
+                        // Copy p0's formatted GPT image into a sealable memfd so
+                        // CommitErr/StepFailed can seal/truncate it while reusing p0's
+                        // exact payload & meta PARTUUIDs (`self_replace = true`).
+                        let (sp, sp_fd) = make_memfd_file(dir.path(), "self_p0.img", disk_len);
+                        {
+                            let bytes = std::fs::read(&p0).unwrap();
+                            let mut f = std::fs::File::from(sp_fd.try_clone().unwrap());
+                            std::io::Write::write_all(&mut f, &bytes).unwrap();
+                            f.sync_all().unwrap();
+                        }
+                        let backing = open_exclusive_backing::<ReadWrite>(&sp).unwrap();
+                        let vt = VerifiedTarget::for_existing_member(sp.clone(), backing).unwrap();
+                        let resolved = state.resolve("parity-0").unwrap();
+                        (
+                            sp.clone(),
+                            sp_fd,
+                            ReplaceParams {
+                                disk: "parity-0".into(),
+                                resolved,
+                                spare_path_buf: sp,
+                                self_replace: true,
+                                start_granule: 0,
+                                recompute_regions: Vec::new(),
+                                expected_payload_uuid: None,
+                                expected_meta_uuid: None,
+                                target_intent_part_uuid: None,
+                                resuming: false,
+                            },
+                            vt,
+                            Some(old_pu),
+                        )
+                    }
+                    Mode::Resuming => {
+                        let (sp, sp_fd) = make_memfd_file(dir.path(), "resume_spare.img", disk_len);
+                        let (sp_pu, sp_mu) = {
+                            let lock = open_exclusive_backing::<ReadWrite>(&sp).unwrap();
+                            let plan = plan_gpt_member(
+                                &sp,
+                                lock.as_backing_ref(),
+                                MemberRole::Parity,
+                                false,
+                                has_p_cfg,
+                                res_p,
+                                "matpool",
+                            )
+                            .unwrap();
+                            let fmt = commit_gpt_member(&sp, &lock, &plan).unwrap();
+                            (fmt.part_uuid, fmt.meta_part_uuid.unwrap())
+                        };
+                        let sp_iparams = intent_params_with_epoch(
+                            *array_guid.as_bytes(),
+                            *sp_pu.as_bytes(),
+                            region_size,
+                            parity_cover,
+                            0,
+                        );
+                        let sp_intent_path =
+                            pool_intent_path(&pools_dir, &array_guid.to_hex(), &sp_pu.to_hex());
+                        format_host_intent_file(&sp_intent_path, &sp_iparams).unwrap();
+                        write_rebuild_state(
+                            &rstate_file,
+                            &RebuildState {
+                                array_guid: PoolGuid::try_from(array_guid).unwrap(),
+                                member_role: MemberRole::Parity,
+                                clean_pause: true,
+                                old_part_uuid: old_pu,
+                                new_part_uuid: sp_pu,
+                                new_meta_part_uuid: Some(sp_mu),
+                                new_intent_part_uuid: None,
+                                cursor_granule: 16,
+                                parity_epoch: 0,
+                            },
+                        )
+                        .unwrap();
+                        let backing = open_exclusive_backing::<ReadWrite>(&sp).unwrap();
+                        let vt = VerifiedTarget::for_existing_member(sp.clone(), backing).unwrap();
+                        let resolved = state.resolve("parity-0").unwrap();
+                        (
+                            sp.clone(),
+                            sp_fd,
+                            ReplaceParams {
+                                disk: "parity-0".into(),
+                                resolved,
+                                spare_path_buf: sp,
+                                self_replace: false,
+                                start_granule: 16,
+                                recompute_regions: Vec::new(),
+                                expected_payload_uuid: Some(sp_pu),
+                                expected_meta_uuid: Some(sp_mu),
+                                target_intent_part_uuid: None,
+                                resuming: true,
+                            },
+                            vt,
+                            Some(sp_pu),
+                        )
+                    }
+                };
+
+                assert!(state.jobs.try_begin(&state.jobs.rebuild).is_some(), "{tag}");
+                let job = ReplaceJob::new(Rc::clone(&state), params).unwrap();
+                let (acc_tx, acc_rx) = mpsc::channel();
+                exe.spawn(async move {
+                    job.run(target, move |r| {
+                        let _ = acc_tx.send(r);
+                    })
+                    .await;
+                })
+                .detach();
+
+                // Drive until `on_accept` fires (prep_and_swap complete; rebuild parked at gate).
+                let accept_deadline = Instant::now() + Duration::from_secs(15);
+                let accept_res = loop {
+                    assert!(Instant::now() < accept_deadline, "{tag}: accept timed out");
+                    while exe.try_tick() {}
+                    if let Ok(r) = acc_rx.try_recv() {
+                        break r;
+                    }
+                    if reactor.submit_and_drain().unwrap() {
+                        reactor
+                            .arm_doorbell(
+                                channel.eventfd_raw(),
+                                &mut *doorbell_buf as *mut u64 as *mut u8,
+                            )
+                            .unwrap();
+                    }
+                };
+                accept_res.unwrap_or_else(|e| panic!("{tag}: prep_and_swap failed: {e}"));
+                while exe.try_tick() {}
+
+                // Discover the spare's exact payload UUID & P2 meta offset from its GPT now.
+                let sp_layout = find_member_gpt_layout(&spare_path)
+                    .unwrap()
+                    .expect("prepared spare must carry GPT layout");
+                let new_pu = sp_layout.payload_part_uuid;
+                if let Some(exp) = expected_new_pu_opt {
+                    assert_eq!(new_pu, exp, "{tag}: spare payload UUID mismatch");
+                }
+                let new_intent_path =
+                    pool_intent_path(&pools_dir, &array_guid.to_hex(), &new_pu.to_hex());
+                assert!(
+                    rstate_file.exists(),
+                    "{tag}: rebuild.state must exist mid-rebuild"
+                );
+                assert!(
+                    new_intent_path.exists(),
+                    "{tag}: new intent file must exist mid-rebuild"
+                );
+
+                // Inject deterministic outcome fault while rebuild is parked at gate.
+                match outcome {
+                    Outcome::CommitOk => {
+                        gate.release();
+                    }
+                    Outcome::CommitErr => {
+                        // Seal host config memfd read-only AND truncate spare memfd to
+                        // `meta_start` + F_SEAL_GROW so P1 payload writes succeed during
+                        // rebuild while P2 config writes fail with EPERM in Phase 1!
+                        unsafe {
+                            assert_eq!(
+                                libc::fcntl(
+                                    host_memfd.as_raw_fd(),
+                                    libc::F_ADD_SEALS,
+                                    libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW,
+                                ),
+                                0
+                            );
+                        }
+                        let meta_start = sp_layout.meta_start.expect("parity spare has P2");
+                        let sp_file = std::fs::File::from(spare_memfd.try_clone().unwrap());
+                        sp_file.set_len(meta_start).unwrap();
+                        unsafe {
+                            assert_eq!(
+                                libc::fcntl(
+                                    spare_memfd.as_raw_fd(),
+                                    libc::F_ADD_SEALS,
+                                    libc::F_SEAL_GROW,
+                                ),
+                                0
+                            );
+                        }
+                        gate.release();
+                    }
+                    Outcome::StepFailed => {
+                        // Seal spare memfd read-only so rebuild_step write fails fatally.
+                        unsafe {
+                            assert_eq!(
+                                libc::fcntl(
+                                    spare_memfd.as_raw_fd(),
+                                    libc::F_ADD_SEALS,
+                                    libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW,
+                                ),
+                                0
+                            );
+                        }
+                        gate.release();
+                    }
+                    Outcome::Cancelled => {
+                        state.jobs.rebuild.request_cancel();
+                        gate.release();
+                    }
+                }
+
+                // Drive until rebuild job finishes.
+                let finish_deadline = Instant::now() + Duration::from_secs(30);
+                loop {
+                    assert!(Instant::now() < finish_deadline, "{tag}: rebuild timed out");
+                    while exe.try_tick() {}
+                    if !state.jobs.rebuild.running() {
+                        break;
+                    }
+                    if reactor.submit_and_drain().unwrap() {
+                        reactor
+                            .arm_doorbell(
+                                channel.eventfd_raw(),
+                                &mut *doorbell_buf as *mut u64 as *mut u8,
+                            )
+                            .unwrap();
+                    }
+                }
+                while exe.try_tick() {}
+
+                let (final_doc, final_seqno) = state.config.current();
+                let parity_member = final_doc
+                    .members_of(MemberRole::Parity)
+                    .next()
+                    .expect("parity-0 member");
+                let completed = state
+                    .peek
+                    .array_status()
+                    .last_job(OpKind::Rebuild)
+                    .cloned()
+                    .expect("completed rebuild job");
+
+                match outcome {
+                    Outcome::CommitOk => {
+                        assert_eq!(completed.terminal, JobTerminalState::Succeeded, "{tag}");
+                        assert!(
+                            !rstate_file.exists(),
+                            "{tag}: rebuild.state must be removed"
+                        );
+                        assert!(new_intent_path.exists(), "{tag}: active intent must remain");
+                        if matches!(mode, Mode::SelfReplace) {
+                            assert!(
+                                old_intent_path.exists(),
+                                "{tag}: self_replace shares intent"
+                            );
+                        } else {
+                            assert!(
+                                !old_intent_path.exists(),
+                                "{tag}: stale old intent must be removed"
+                            );
+                        }
+                        assert_eq!(state.config.disk_replica_count(), 1, "{tag}");
+                        assert_eq!(state.config.host_replica_count(), 1, "{tag}");
+                        assert!(state.config.contains_disk_replica(new_pu), "{tag}");
+                        assert!(final_seqno > init_seqno, "{tag}");
+                        assert_eq!(parity_member.part_uuid, new_pu, "{tag}");
+                        assert_eq!(parity_member.state, MemberState::Ok, "{tag}");
+                        assert_eq!(
+                            parity_member.meta_part_uuid, sp_layout.meta_part_uuid,
+                            "{tag}"
+                        );
+                    }
+                    Outcome::CommitErr => {
+                        assert!(
+                            matches!(
+                                &completed.terminal,
+                                JobTerminalState::Failed { message }
+                                    if message.contains("config commit failed")
+                            ),
+                            "{tag}: unexpected terminal {:?}",
+                            completed.terminal
+                        );
+                        assert!(
+                            rstate_file.exists(),
+                            "{tag}: rebuild.state MUST remain on CommitErr (including self_replace!)"
+                        );
+                        assert!(
+                            new_intent_path.exists(),
+                            "{tag}: intent must remain on CommitErr"
+                        );
+                        assert!(old_intent_path.exists(), "{tag}: old intent must remain");
+                        assert_eq!(
+                            state.config.disk_replica_count(),
+                            0,
+                            "{tag}: failed commit must roll back added disk replica"
+                        );
+                        assert!(!state.config.contains_disk_replica(new_pu), "{tag}");
+                        assert_eq!(state.config.host_replica_count(), 1, "{tag}");
+                        assert_eq!(final_seqno, init_seqno, "{tag}");
+                        assert_eq!(parity_member.part_uuid, old_pu, "{tag}");
+                        assert_eq!(parity_member.state, MemberState::Failed, "{tag}");
+                    }
+                    Outcome::StepFailed => {
+                        assert!(
+                            matches!(completed.terminal, JobTerminalState::Failed { .. }),
+                            "{tag}: expected Failed, got {:?}",
+                            completed.terminal
+                        );
+                        assert!(
+                            !rstate_file.exists(),
+                            "{tag}: rebuild.state must be cleaned"
+                        );
+                        if matches!(mode, Mode::SelfReplace) {
+                            assert!(
+                                old_intent_path.exists(),
+                                "{tag}: pre-existing self-replace intent must not be unlinked"
+                            );
+                        } else {
+                            assert!(
+                                !new_intent_path.exists(),
+                                "{tag}: new intent must be cleaned"
+                            );
+                            assert!(
+                                old_intent_path.exists(),
+                                "{tag}: old intent stays untouched"
+                            );
+                        }
+                        assert_eq!(state.config.disk_replica_count(), 0, "{tag}");
+                        assert!(!state.config.contains_disk_replica(new_pu), "{tag}");
+                        assert_eq!(state.config.host_replica_count(), 1, "{tag}");
+                        assert_eq!(final_seqno, init_seqno, "{tag}");
+                        assert_eq!(parity_member.part_uuid, old_pu, "{tag}");
+                        assert_eq!(parity_member.state, MemberState::Failed, "{tag}");
+                    }
+                    Outcome::Cancelled => {
+                        assert_eq!(completed.terminal, JobTerminalState::Cancelled, "{tag}");
+                        assert!(
+                            !rstate_file.exists(),
+                            "{tag}: rebuild.state must be cleaned"
+                        );
+                        if matches!(mode, Mode::SelfReplace) {
+                            assert!(
+                                old_intent_path.exists(),
+                                "{tag}: pre-existing self-replace intent must not be unlinked"
+                            );
+                        } else {
+                            assert!(
+                                !new_intent_path.exists(),
+                                "{tag}: new intent must be cleaned"
+                            );
+                            assert!(
+                                old_intent_path.exists(),
+                                "{tag}: old intent stays untouched"
+                            );
+                        }
+                        assert_eq!(state.config.disk_replica_count(), 0, "{tag}");
+                        assert!(!state.config.contains_disk_replica(new_pu), "{tag}");
+                        assert_eq!(state.config.host_replica_count(), 1, "{tag}");
+                        assert_eq!(final_seqno, init_seqno, "{tag}");
+                        assert_eq!(parity_member.part_uuid, old_pu, "{tag}");
+                        assert_eq!(parity_member.state, MemberState::Failed, "{tag}");
+                    }
+                }
+
+                // Keep `host_memfd` and `spare_memfd` alive until after reactor cleanup.
+                reactor.cancel_and_drain();
+                drop(host_memfd);
+                drop(spare_memfd);
+            }
+        }
+    }
+
+    #[test]
+    fn prepare_parity_intent_rolls_back_created_file_and_preserves_preexisting_on_failure() {
+        let fx = create_gpt_fixture_sized("rep_intent_p7", "reppool", 4 << 20, 16 << 10);
+        let (state, exe, reactor, channel, mut doorbell_buf) = make_state(&fx);
+        let resolved = state.resolve("parity-0").unwrap();
+        let dummy_spare = fx._dir.path().join("dummy_sp.img");
+        make_sparse(&dummy_spare, 4 << 20);
+        let spare_uring = UringDev::open(&dummy_spare, reactor.clone()).unwrap();
+
+        let make_job = |self_replace: bool| {
+            ReplaceJob::new(
+                Rc::clone(&state),
+                ReplaceParams {
+                    disk: "parity-0".into(),
+                    resolved,
+                    spare_path_buf: dummy_spare.clone(),
+                    self_replace,
+                    start_granule: 0,
+                    recompute_regions: Vec::new(),
+                    expected_payload_uuid: None,
+                    expected_meta_uuid: None,
+                    target_intent_part_uuid: None,
+                    resuming: false,
+                },
+            )
+            .unwrap()
+        };
+
+        // 1. Fresh path + post-create format error (`region_size = 0` fails `IntentLog::create`
+        //    strictly AFTER `ensure_external_intent_file` creates and sizes the file):
+        //    zero leaked `intent_*.img` must remain on disk.
+        let fresh_pu = PayloadPartUuid::try_from(generate_guid().unwrap()).unwrap();
+        let fresh_intent_path = pool_intent_path(
+            &state.boot.intent_log_dir,
+            &state.boot.array_guid.to_hex(),
+            &fresh_pu.to_hex(),
+        );
+        assert!(!fresh_intent_path.exists());
+        let bad_iparams = IntentParams::new(
+            *state.boot.array_guid.as_bytes(),
+            *fresh_pu.as_bytes(),
+            0, // invalid region_size -> passes device_len_required, fails IntentLog::create
+            4,
+        );
+        let err1 = drive_local(&exe, &reactor, &channel, &mut doorbell_buf, {
+            let job = make_job(false);
+            let dev = spare_uring.clone();
+            async move {
+                job.prepare_parity_intent(&dev, &bad_iparams, fresh_pu)
+                    .await
+                    .map(|_| ())
+            }
+        });
+        assert!(
+            err1.is_err(),
+            "format_parity_intent with invalid params must fail"
+        );
+        assert!(
+            !fresh_intent_path.exists(),
+            "post-create_new format failure must unlink newly created {}",
+            fresh_intent_path.display()
+        );
+
+        // 2. Pre-existing intent file + open failure (held flock): MUST NOT be unlinked
+        //    and its contents MUST remain intact.
+        let existing_pu = PayloadPartUuid::try_from(generate_guid().unwrap()).unwrap();
+        let existing_intent_path = pool_intent_path(
+            &state.boot.intent_log_dir,
+            &state.boot.array_guid.to_hex(),
+            &existing_pu.to_hex(),
+        );
+        let good_iparams = IntentParams::new(
+            *state.boot.array_guid.as_bytes(),
+            *existing_pu.as_bytes(),
+            16 << 10,
+            4,
+        );
+        format_host_intent_file(&existing_intent_path, &good_iparams).unwrap();
+        let orig_bytes = std::fs::read(&existing_intent_path).unwrap();
+        let held_lock = open_exclusive_backing::<ReadWrite>(&existing_intent_path).unwrap();
+        let err2 = drive_local(&exe, &reactor, &channel, &mut doorbell_buf, {
+            let job = make_job(false);
+            let dev = spare_uring.clone();
+            async move {
+                job.prepare_parity_intent(&dev, &good_iparams, existing_pu)
+                    .await
+                    .map(|_| ())
+            }
+        });
+        assert!(
+            err2.is_err(),
+            "open_exclusive_backing on flocked pre-existing intent must fail"
+        );
+        drop(held_lock);
+        assert!(
+            existing_intent_path.exists(),
+            "pre-existing intent file must not be unlinked on open failure"
+        );
+        assert_eq!(std::fs::read(&existing_intent_path).unwrap(), orig_bytes);
+
+        // 3. Pre-existing intent file + format failure: MUST NOT be unlinked.
+        let bad_existing_iparams = IntentParams::new(
+            *state.boot.array_guid.as_bytes(),
+            *existing_pu.as_bytes(),
+            0,
+            4,
+        );
+        let err3 = drive_local(&exe, &reactor, &channel, &mut doorbell_buf, {
+            let job = make_job(false);
+            let dev = spare_uring.clone();
+            async move {
+                job.prepare_parity_intent(&dev, &bad_existing_iparams, existing_pu)
+                    .await
+                    .map(|_| ())
+            }
+        });
+        assert!(err3.is_err(), "format failure must propagate");
+        assert!(
+            existing_intent_path.exists(),
+            "pre-existing intent file must not be unlinked on format failure"
+        );
+        assert_eq!(std::fs::read(&existing_intent_path).unwrap(), orig_bytes);
+
+        // 4. `prep_and_swap` failure after `prepare_parity_intent` (induced by placing a
+        //    non-empty directory at `rebuild.state` so `persist_rebuild_state` fails):
+        //    fresh spare cleans up its newly created `intent_*.img`, while pre-existing
+        //    `old_intent_path` (self_replace) stays intact.
+        state.core.fail_disk(DiskRef::Parity(0));
+        let rstate_dir =
+            rebuild_state_path(&state.boot.intent_log_dir, &state.boot.array_guid.to_hex());
+        std::fs::create_dir_all(&rstate_dir).unwrap();
+        std::fs::write(rstate_dir.join("blocker"), b"x").unwrap();
+
+        let pool_dir = state
+            .boot
+            .intent_log_dir
+            .join(state.boot.array_guid.to_hex());
+        let list_intents = || -> Vec<PathBuf> {
+            let mut v: Vec<PathBuf> = std::fs::read_dir(&pool_dir)
+                .unwrap()
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("intent_") && n.ends_with(".img"))
+                })
+                .collect();
+            v.sort();
+            v
+        };
+        let intents_before = list_intents();
+
+        let fresh_spare = fx._dir.path().join("fresh_sp_p7.img");
+        make_sparse(&fresh_spare, 4 << 20);
+        let fresh_backing = open_exclusive_backing::<ReadWrite>(&fresh_spare).unwrap();
+        let fresh_vt =
+            VerifiedTarget::for_existing_member(fresh_spare.clone(), fresh_backing).unwrap();
+        let fresh_job = ReplaceJob::new(
+            Rc::clone(&state),
+            ReplaceParams {
+                disk: "parity-0".into(),
+                resolved,
+                spare_path_buf: fresh_spare,
+                self_replace: false,
+                start_granule: 0,
+                recompute_regions: Vec::new(),
+                expected_payload_uuid: None,
+                expected_meta_uuid: None,
+                target_intent_part_uuid: None,
+                resuming: false,
+            },
+        )
+        .unwrap();
+        let swap_err = drive_local(&exe, &reactor, &channel, &mut doorbell_buf, async move {
+            fresh_job.prep_and_swap(fresh_vt).await.map(|_| ())
+        });
+        assert!(
+            swap_err.is_err(),
+            "prep_and_swap must fail when rebuild.state is a non-empty directory"
+        );
+        assert_eq!(
+            list_intents(),
+            intents_before,
+            "failed prep_and_swap must not leak newly created intent_*.img"
+        );
+
+        reactor.cancel_and_drain();
+    }
+
+    #[test]
+    fn replace_parity_reuses_same_spare_intent_partition_and_rejects_foreign_owner() {
+        use crate::disk::gpt::{
+            FERRAID_INTENT_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID_BYTES, GptPartition,
+            generate_gpt_uuid, guid_to_gpt_bytes, write_gpt_layout,
+        };
+        use crate::disk::member_format::intent_params_with_epoch;
+        use ferraid_core::intent::IntentParams;
+        use ferraid_core::meta::IntentPartUuid;
+
+        let fx = create_gpt_fixture_sized("rep_same_intent", "reppool", 4 << 20, 16 << 10);
+        let (state, exe, reactor, channel, mut doorbell_buf) = make_state(&fx);
+        let resolved = state.resolve("parity-0").unwrap();
+        let array_guid = state.boot.array_guid;
+        let spare_pu = PayloadPartUuid::try_from(generate_guid().unwrap()).unwrap();
+        let foreign_pu = PayloadPartUuid::try_from(generate_guid().unwrap()).unwrap();
+        let intent_uuid = IntentPartUuid::try_from(generate_guid().unwrap()).unwrap();
+
+        let dev_len = 8u64 << 20;
+        let lbs = 512u64;
+        let spare_path = fx._dir.path().join("parity_with_intent.img");
+        make_sparse(&spare_path, dev_len);
+        let p_off = 1u64 << 20;
+        let p_len = 4u64 << 20;
+        let i_off = 5u64 << 20;
+        let i_len = 1u64 << 20;
+        {
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&spare_path)
+                .unwrap();
+            write_gpt_layout(
+                &f,
+                dev_len,
+                lbs,
+                generate_gpt_uuid().unwrap(),
+                &[
+                    GptPartition {
+                        part_num: 1,
+                        type_guid: FERRAID_PARITY_TYPE_GUID_BYTES,
+                        part_uuid: guid_to_gpt_bytes(spare_pu.as_guid()),
+                        first_lba: p_off / lbs,
+                        last_lba: (p_off + p_len) / lbs - 1,
+                        attributes: 0,
+                        name: "ferraid-parity".into(),
+                    },
+                    GptPartition {
+                        part_num: 3,
+                        type_guid: FERRAID_INTENT_TYPE_GUID_BYTES,
+                        part_uuid: guid_to_gpt_bytes(intent_uuid.as_guid()),
+                        first_lba: i_off / lbs,
+                        last_lba: (i_off + i_len) / lbs - 1,
+                        attributes: 0,
+                        name: "ferraid-intent".into(),
+                    },
+                ],
+            )
+            .unwrap();
+            f.sync_all().unwrap();
+        }
+        let spare_uring = UringDev::open(&spare_path, reactor.clone()).unwrap();
+        let make_resuming_job = || {
+            ReplaceJob::new(
+                Rc::clone(&state),
+                ReplaceParams {
+                    disk: "parity-0".into(),
+                    resolved,
+                    spare_path_buf: spare_path.clone(),
+                    self_replace: false,
+                    start_granule: 0,
+                    recompute_regions: Vec::new(),
+                    expected_payload_uuid: Some(spare_pu),
+                    expected_meta_uuid: None,
+                    target_intent_part_uuid: Some(intent_uuid),
+                    resuming: true,
+                },
+            )
+            .unwrap()
+        };
+
+        // 1. Blank dedicated intent partition on the spare is reused as OnDisk with no host file created.
+        let good_iparams =
+            IntentParams::new(*array_guid.as_bytes(), *spare_pu.as_bytes(), 16 << 10, 4);
+        let pool_dir = state
+            .boot
+            .intent_log_dir
+            .join(state.boot.array_guid.to_hex());
+        let expected_host_intent = pool_intent_path(
+            &state.boot.intent_log_dir,
+            &state.boot.array_guid.to_hex(),
+            &spare_pu.to_hex(),
+        );
+        let (_log, got_uuid, loc, got_path, created, _guard) =
+            drive_local(&exe, &reactor, &channel, &mut doorbell_buf, {
+                let job = make_resuming_job();
+                let dev = spare_uring.clone();
+                let ip = good_iparams.clone();
+                async move { job.prepare_parity_intent(&dev, &ip, spare_pu).await }
+            })
+            .unwrap();
+        assert_eq!(got_uuid, Some(intent_uuid));
+        assert_eq!(loc, IntentLocation::OnDisk);
+        assert_eq!(got_path, None);
+        assert!(!created);
+        assert!(!expected_host_intent.exists());
+        assert!(pool_dir.exists());
+
+        // 2. Formatting that partition for a foreign parity owner fails loudly before claim.
+        let slice = FileDev::open(&spare_path, true)
+            .unwrap()
+            .slice(i_off, i_len)
+            .unwrap();
+        let foreign_ip = intent_params_with_epoch(
+            *array_guid.as_bytes(),
+            *foreign_pu.as_bytes(),
+            16 << 10,
+            4,
+            0,
+        );
+        smol::block_on(ferraid_core::intent::IntentLog::create(slice, foreign_ip)).unwrap();
+        let foreign_err = drive_local(&exe, &reactor, &channel, &mut doorbell_buf, {
+            let job = make_resuming_job();
+            let dev = spare_uring;
+            async move {
+                job.prepare_parity_intent(&dev, &good_iparams, spare_pu)
+                    .await
+                    .map(|_| ())
+            }
+        })
+        .unwrap_err();
+        assert!(
+            foreign_err.contains("is owned by parity member"),
+            "unexpected foreign intent owner error: {foreign_err}"
+        );
+
+        reactor.cancel_and_drain();
+    }
+
+    #[test]
+    fn prep_and_swap_cleans_artifacts_on_fresh_cursor_error_and_preserves_on_resume() {
+        let fx = create_gpt_fixture_sized("rep_cursor_err", "reppool", 4 << 20, 16 << 10);
+        let (state, exe, reactor, channel, mut doorbell_buf) = make_state(&fx);
+        let resolved = state.resolve("parity-0").unwrap();
+        let rstate_path =
+            rebuild_state_path(&state.boot.intent_log_dir, &state.boot.array_guid.to_hex());
+        let pool_dir = state
+            .boot
+            .intent_log_dir
+            .join(state.boot.array_guid.to_hex());
+        let list_intents = || -> Vec<PathBuf> {
+            let mut v: Vec<PathBuf> = std::fs::read_dir(&pool_dir)
+                .unwrap()
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("intent_") && n.ends_with(".img"))
+                })
+                .collect();
+            v.sort();
+            v
+        };
+        let intents_before = list_intents();
+
+        // Fail `parity-0` so `check_target_failed()` passes, and start an active
+        // core-level rebuild on `data-0` so `replace_disk_at_cursor(Parity(0), ...)`
+        // deterministically returns Err("another rebuild is in progress") AFTER
+        // `prepare_spare_disk`, `prepare_parity_intent`, and `persist_rebuild_state` ran.
+        state.core.fail_disk(DiskRef::Parity(0));
+        state.core.fail_disk(DiskRef::Data(0));
+        let d0_dummy_path = fx._dir.path().join("d0_blocking_rebuild.img");
+        make_sparse(&d0_dummy_path, state.boot.vdevs[0].size_bytes);
+        let d0_dummy_dev = MeteredUringDev::with_telemetry(
+            UringDev::open(&d0_dummy_path, reactor.clone())
+                .unwrap()
+                .slice(0, state.boot.vdevs[0].size_bytes)
+                .unwrap(),
+            Arc::new(AtomicDiskTelemetry::new(state.boot.started_at)),
+            IoClass::Data,
+        );
+        state
+            .core
+            .replace_disk(DiskRef::Data(0), d0_dummy_dev, None)
+            .expect("blocking core rebuild on data-0 must start");
+
+        let spare_fresh = fx._dir.path().join("fresh_cursor_err.img");
+        make_sparse(&spare_fresh, 4 << 20);
+        let vt_fresh = VerifiedTarget::for_existing_member(
+            spare_fresh.clone(),
+            open_exclusive_backing::<ReadWrite>(&spare_fresh).unwrap(),
+        )
+        .unwrap();
+        let fresh_job = ReplaceJob::new(
+            Rc::clone(&state),
+            ReplaceParams {
+                disk: "parity-0".into(),
+                resolved,
+                spare_path_buf: spare_fresh.clone(),
+                self_replace: false,
+                start_granule: 0,
+                recompute_regions: Vec::new(),
+                expected_payload_uuid: None,
+                expected_meta_uuid: None,
+                target_intent_part_uuid: None,
+                resuming: false,
+            },
+        )
+        .unwrap();
+        let err_fresh = drive_local(&exe, &reactor, &channel, &mut doorbell_buf, async move {
+            fresh_job.prep_and_swap(vt_fresh).await.map(|_| ())
+        })
+        .unwrap_err();
+        assert!(
+            err_fresh.contains("another rebuild is in progress"),
+            "unexpected non-resuming cursor error: {err_fresh}"
+        );
+        assert!(
+            find_member_gpt_layout(&spare_fresh).unwrap().is_some(),
+            "prepare_spare_disk must have run before replace_disk_at_cursor failed"
+        );
+        assert!(
+            !rstate_path.exists(),
+            "non-resuming replace_disk_at_cursor error must clean rebuild.state"
+        );
+        assert_eq!(
+            list_intents(),
+            intents_before,
+            "non-resuming replace_disk_at_cursor error must clean newly created intent_*.img"
+        );
+
+        // Resuming path: pre-create a valid `rebuild.state` and host intent for a spare GPT
+        // and verify `replace_disk_at_cursor` failure PRESERVES both artifacts.
+        let spare_res = fx._dir.path().join("resume_cursor_err.img");
+        make_sparse(&spare_res, 4 << 20);
+        let (res_part_uuid, res_meta_uuid) = {
+            let b = open_exclusive_backing::<ReadWrite>(&spare_res).unwrap();
+            let (has_c, res_tail) = crate::disk::member_format::placement_tail_policy(
+                state.config.current().0.config_placement,
+                MemberRole::Parity,
+            );
+            let plan = plan_gpt_member(
+                &spare_res,
+                b.as_backing_ref(),
+                MemberRole::Parity,
+                false,
+                has_c,
+                res_tail,
+                "reppool",
+            )
+            .unwrap();
+            let fmt = commit_gpt_member(&spare_res, &b, &plan).unwrap();
+            (fmt.part_uuid, fmt.meta_part_uuid)
+        };
+        let res_intent_path = pool_intent_path(
+            &state.boot.intent_log_dir,
+            &state.boot.array_guid.to_hex(),
+            &res_part_uuid.to_hex(),
+        );
+        let res_iparams = ferraid_core::intent::IntentParams::new(
+            *state.boot.array_guid.as_bytes(),
+            *res_part_uuid.as_bytes(),
+            state.core.layout().region_size(),
+            (state.core.parity_cover() + state.core.layout().region_size() - 1)
+                / state.core.layout().region_size(),
+        );
+        format_host_intent_file(&res_intent_path, &res_iparams).unwrap();
+        let st = ferraid_core::rebuild_state::RebuildState {
+            array_guid: PoolGuid::try_from(state.boot.array_guid).unwrap(),
+            member_role: MemberRole::Parity,
+            clean_pause: false,
+            old_part_uuid: PayloadPartUuid::try_from(resolved.1).unwrap(),
+            new_part_uuid: res_part_uuid,
+            new_meta_part_uuid: res_meta_uuid,
+            new_intent_part_uuid: None,
+            cursor_granule: 0,
+            parity_epoch: 0,
+        };
+        crate::disk::rebuild_state::write_rebuild_state(&rstate_path, &st).unwrap();
+        let vt_res = VerifiedTarget::for_existing_member(
+            spare_res.clone(),
+            open_exclusive_backing::<ReadWrite>(&spare_res).unwrap(),
+        )
+        .unwrap();
+        let res_job = ReplaceJob::new(
+            Rc::clone(&state),
+            ReplaceParams {
+                disk: "parity-0".into(),
+                resolved,
+                spare_path_buf: spare_res.clone(),
+                self_replace: false,
+                start_granule: 0,
+                recompute_regions: Vec::new(),
+                expected_payload_uuid: Some(res_part_uuid),
+                expected_meta_uuid: res_meta_uuid,
+                target_intent_part_uuid: None,
+                resuming: true,
+            },
+        )
+        .unwrap();
+        let err_res = drive_local(&exe, &reactor, &channel, &mut doorbell_buf, async move {
+            res_job.prep_and_swap(vt_res).await.map(|_| ())
+        })
+        .unwrap_err();
+        assert!(
+            err_res.contains("another rebuild is in progress"),
+            "unexpected resuming cursor error: {err_res}"
+        );
+        assert!(
+            find_member_gpt_layout(&spare_res).unwrap().is_some(),
+            "resuming spare GPT must remain intact"
+        );
+        assert!(
+            rstate_path.exists(),
+            "resuming replace_disk_at_cursor error must preserve rebuild.state"
+        );
+        assert!(
+            res_intent_path.exists(),
+            "resuming replace_disk_at_cursor error must preserve existing intent_*.img"
+        );
 
         reactor.cancel_and_drain();
     }

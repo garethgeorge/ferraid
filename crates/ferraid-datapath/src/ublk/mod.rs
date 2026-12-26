@@ -1,5 +1,7 @@
 pub mod array_target;
 #[cfg(any(test, feature = "test-utils"))]
+mod mock;
+#[cfg(any(test, feature = "test-utils"))]
 pub mod passthrough;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod ramdisk;
@@ -209,14 +211,19 @@ fn build_ublk_ctrl(name: &'static str, depth: u16, mode: UblkCtrlMode) -> Result
 /// `ctrl.run_target`, and delete fresh `UBLK_DEV_F_ADD_DEV` devices
 /// asynchronously before `UblkCtrl` drops.
 ///
+/// Any non-`ENODEV`/`ENOENT` deletion error from `del_dev_async_with_fallback`
+/// is surfaced to `on_del_err` (and attached to any startup `run_target` error)
+/// instead of being silently discarded.
+///
 /// Returns `((dev_id, user_recovery_unavailable), JoinHandle)` once online,
 /// joining the spawned thread before propagating any startup error.
-pub(crate) fn spawn_ublk_device<G, Prep, TgtInit, PreStart, QFn, OnOnline>(
+pub(crate) fn spawn_ublk_device_with_teardown<G, Prep, TgtInit, PreStart, QFn, OnOnline, OnDelErr>(
     spec: UblkSpawnSpec,
     prepare: Prep,
     on_pre_start: PreStart,
     q_handler: QFn,
     on_online: OnOnline,
+    on_del_err: OnDelErr,
 ) -> Result<((i32, bool), JoinHandle<()>)>
 where
     G: 'static,
@@ -225,6 +232,7 @@ where
     PreStart: FnOnce(i32, bool) + Send + 'static,
     QFn: FnOnce(u16, &UblkDev) + Send + Sync + Clone + 'static,
     OnOnline: FnOnce(&UblkCtrl, i32, bool) + Send + Sync + 'static,
+    OnDelErr: FnOnce(i32, UblkError) + Send + 'static,
 {
     let (ready_tx, ready_rx) = mpsc::channel::<std::result::Result<(i32, bool), String>>();
     let thread_ready = ready_tx.clone();
@@ -250,11 +258,29 @@ where
                 // asynchronously BEFORE `UblkCtrlInner::drop` runs synchronous
                 // `UBLK_U_CMD_DEL_DEV`, so forced teardown on a mounted/open
                 // vdev never deadlocks waiting for queue threads to join.
-                if !matches!(spec.mode, UblkCtrlMode::Recover(_)) {
-                    let _ = del_dev_async_with_fallback(&ctrl, dev_id);
+                let mut del_err: Option<UblkError> = None;
+                if !matches!(spec.mode, UblkCtrlMode::Recover(_))
+                    && let Err(e) = del_dev_async_with_fallback(&ctrl, dev_id)
+                    && !is_ublk_not_found(&e)
+                {
+                    del_err = Some(e);
                 }
                 drop(prepared.guard);
-                run_res.map(|_| ()).context("run_target")
+                match (run_res, del_err) {
+                    (Ok(_), None) => Ok(()),
+                    (Ok(_), Some(de)) => {
+                        on_del_err(dev_id, de);
+                        Ok(())
+                    }
+                    (Err(re), None) => Err(re).context("run_target"),
+                    (Err(re), Some(de)) => {
+                        let msg = format!(
+                            "run_target failed ({re}); ublk {dev_id} del_dev also failed ({de})"
+                        );
+                        on_del_err(dev_id, de);
+                        Err(anyhow::anyhow!(msg))
+                    }
+                }
             })();
             if let Err(e) = res {
                 log::error!("{} device failed: {e:#}", spec.dev_name);
@@ -274,6 +300,34 @@ where
             Err(e)
         }
     }
+}
+
+/// Convenience wrapper around [`spawn_ublk_device_with_teardown`] that logs
+/// any non-`ENODEV`/`ENOENT` async deletion error.
+#[cfg(any(test, feature = "test-utils"))]
+pub(crate) fn spawn_ublk_device<G, Prep, TgtInit, PreStart, QFn, OnOnline>(
+    spec: UblkSpawnSpec,
+    prepare: Prep,
+    on_pre_start: PreStart,
+    q_handler: QFn,
+    on_online: OnOnline,
+) -> Result<((i32, bool), JoinHandle<()>)>
+where
+    G: 'static,
+    Prep: FnOnce() -> Result<PreparedUblkTarget<G, TgtInit>> + Send + 'static,
+    TgtInit: FnOnce(&mut UblkDev) -> std::result::Result<(), UblkError> + Send + 'static,
+    PreStart: FnOnce(i32, bool) + Send + 'static,
+    QFn: FnOnce(u16, &UblkDev) + Send + Sync + Clone + 'static,
+    OnOnline: FnOnce(&UblkCtrl, i32, bool) + Send + Sync + 'static,
+{
+    spawn_ublk_device_with_teardown(
+        spec,
+        prepare,
+        on_pre_start,
+        q_handler,
+        on_online,
+        |dev_id, err| log::warn!("ublk {dev_id}: async teardown delete failed: {err}"),
+    )
 }
 
 /// True when a `libublk` control operation failed because the target ublk

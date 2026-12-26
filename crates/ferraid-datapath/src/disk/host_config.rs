@@ -21,10 +21,12 @@ use anyhow::{Context, Result, bail};
 use ferraid_core::blockdev::BlockDev;
 use ferraid_core::config_store::{DecodedConfigPage, read_best};
 use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
-use ferraid_core::meta::Guid;
+use ferraid_core::meta::{Guid, PoolGuid, PoolName};
 
 use crate::disk::device::{InspectBacking, open_inspect_backing};
-use crate::disk::fs_atomic::{RegularFileSize, ensure_sized_regular_file, mon_group_gid};
+use crate::disk::fs_atomic::{
+    EnsureFileResult, RegularFileSize, ensure_sized_regular_file, mon_group_gid,
+};
 use crate::disk::select::select_by_pool_selector;
 
 /// Production base directory for host-side pool config replicas.
@@ -117,7 +119,7 @@ pub fn pool_intent_path(intent_dir: &Path, pool_id: &str, member_id: &str) -> Pa
 /// 8 KiB `config.img` (`0640`, best-effort `ferraid-mon` group) exist and are
 /// durably sized (`set_len(8192)` + `sync_all()` + `fsync_dir(parent)`) BEFORE
 /// opening via `FileDev` / `UringDev`.
-pub fn create_or_ensure_config_img(path: &Path) -> Result<()> {
+pub fn create_or_ensure_config_img(path: &Path) -> Result<EnsureFileResult> {
     let _parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -135,12 +137,37 @@ pub fn create_or_ensure_config_img(path: &Path) -> Result<()> {
     .with_context(|| format!("ensure host config.img {}", path.display()))
 }
 
+/// Read and authenticate `path` as a `config.img` belonging to `expected_guid`
+/// (strictly lockless, returning `None` for the all-zero GUID).
+pub fn read_verified_config_img_for_pool(
+    path: &Path,
+    expected_guid: Guid,
+) -> Option<DecodedConfigPage> {
+    let expect = PoolGuid::try_from(expected_guid).ok()?;
+    read_verified_config_img_inner(path, Some(&expect))
+}
+
+/// Return the [`PoolGuid`] of any existing local pool in `host_dirs` whose
+/// `array_name` matches `name`, ignoring `exclude_guid` when provided.
+pub fn find_host_pool_name_collision(
+    host_dirs: &[PathBuf],
+    name: &PoolName,
+    exclude_guid: Option<PoolGuid>,
+) -> Option<PoolGuid> {
+    scan_host_configs_in_dirs(host_dirs)
+        .into_iter()
+        .find(|(_, page)| {
+            page.meta.array_name == *name && Some(page.meta.array_guid) != exclude_guid
+        })
+        .map(|(_, page)| page.meta.array_guid)
+}
+
 // ---- Offline read-only discovery & selector matching -----------------------
 
-/// Read and authenticate the best committed (or lone tentative) [`DecodedConfigPage`]
-/// from a `config.img` file WITHOUT acquiring `LOCK_EX` (safe concurrently
-/// against a running daemon).
-pub fn read_verified_config_img(path: &Path) -> Option<DecodedConfigPage> {
+fn read_verified_config_img_inner(
+    path: &Path,
+    expect_guid: Option<&PoolGuid>,
+) -> Option<DecodedConfigPage> {
     let dev = match open_inspect_backing(path).and_then(InspectBacking::into_file_dev) {
         Ok(d) => d,
         Err(e)
@@ -163,13 +190,20 @@ pub fn read_verified_config_img(path: &Path) -> Option<DecodedConfigPage> {
         );
         return None;
     }
-    match smol::block_on(read_best(&dev, None)) {
+    match smol::block_on(read_best(&dev, expect_guid)) {
         Ok(opt) => opt,
         Err(e) => {
             log::error!("failed to decode host config {}: {e}", path.display());
             None
         }
     }
+}
+
+/// Read and authenticate the best committed (or lone tentative) [`DecodedConfigPage`]
+/// from a `config.img` file WITHOUT acquiring `LOCK_EX` (safe concurrently
+/// against a running daemon).
+pub fn read_verified_config_img(path: &Path) -> Option<DecodedConfigPage> {
+    read_verified_config_img_inner(path, None)
 }
 
 /// Scan `<base_dir>/*/config.img` read-only and return every valid config sorted
@@ -659,8 +693,16 @@ mod tests {
         );
 
         // Empty / whitespace selector MUST error (no auto-pick-single-pool).
-        assert!(lookup_host_pool("", &dirs).is_err());
-        assert!(lookup_host_pool("   ", &dirs).is_err());
+        let empty_err = lookup_host_pool("", &dirs).unwrap_err();
+        assert!(
+            format!("{empty_err:#}").contains("must not be empty"),
+            "got: {empty_err:#}"
+        );
+        let ws_err = lookup_host_pool("   ", &dirs).unwrap_err();
+        assert!(
+            format!("{ws_err:#}").contains("must not be empty"),
+            "got: {ws_err:#}"
+        );
         assert!(!matches_pool_selector("", "", &g1));
         assert!(find_raw_host_config_imgs(&dirs, "").is_empty());
         assert!(scan_host_configs(&tmp.path().join("does_not_exist")).is_empty());
@@ -723,7 +765,11 @@ mod tests {
         assert!(format!("{err:#}").contains("ambiguous"), "got: {err:#}");
         // Single-pool directory still rejects empty selector.
         let single_dir = [p_a.parent().unwrap().parent().unwrap().to_path_buf()];
-        assert!(lookup_host_pool("", &single_dir).is_err());
+        let single_empty = lookup_host_pool("", &single_dir).unwrap_err();
+        assert!(
+            format!("{single_empty:#}").contains("must not be empty"),
+            "got: {single_empty:#}"
+        );
         assert!(
             lookup_host_pool("nonexistent", &single_dir)
                 .unwrap()
@@ -764,5 +810,58 @@ mod tests {
         .unwrap();
 
         assert!(scan_host_configs_in_dirs(&[dir]).is_empty());
+    }
+
+    #[test]
+    fn read_verified_config_img_for_pool_filters_by_guid_per_slot_and_rejects_zero() {
+        use ferraid_core::config_store::{CommitPhase, write_slot};
+        use ferraid_core::meta::Hash128;
+
+        let tmp = tempdir();
+        let g_a = guid(51);
+        let g_b = guid(52);
+        let cfg = host_config_path(&tmp.path().join(g_a.to_hex()));
+        create_or_ensure_config_img(&cfg).unwrap();
+
+        let dev = FileDev::open(&cfg, true).unwrap();
+        let meta_a = make_meta(g_a, "pool-a", ConfigPlacement::Host);
+        let meta_b = make_meta(g_b, "pool-b", ConfigPlacement::Host);
+        // Slot 0 = pool A at seqno 2; Slot 1 = pool B at higher seqno 10.
+        smol::block_on(async {
+            write_slot(
+                &dev,
+                0,
+                2,
+                2,
+                CommitPhase::Committed,
+                Hash128::ZERO,
+                &meta_a,
+            )
+            .await
+            .unwrap();
+            write_slot(
+                &dev,
+                1,
+                10,
+                10,
+                CommitPhase::Committed,
+                Hash128::ZERO,
+                &meta_b,
+            )
+            .await
+            .unwrap();
+        });
+        drop(dev);
+
+        // Zero GUID always returns None.
+        assert!(read_verified_config_img_for_pool(&cfg, Guid::ZERO).is_none());
+        // Direct per-slot expect_guid finds pool A in slot 0 despite pool B having seqno 10 in slot 1.
+        let found_a = read_verified_config_img_for_pool(&cfg, g_a)
+            .expect("must find pool A slot despite higher-seqno pool B in other slot");
+        assert_eq!(found_a.meta.array_guid.as_guid(), g_a);
+        assert_eq!(found_a.seqno, 2);
+        let found_b = read_verified_config_img_for_pool(&cfg, g_b).unwrap();
+        assert_eq!(found_b.meta.array_guid.as_guid(), g_b);
+        assert_eq!(found_b.seqno, 10);
     }
 }

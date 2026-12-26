@@ -28,16 +28,18 @@ use ferraid_datapath::disk::host_config::{
 };
 use ferraid_datapath::disk::mountinfo;
 use ferraid_datapath::disk::pool_lock::{
-    DEFAULT_BY_FERRAID_DIR, PoolLockGuard, RuntimeMeta, admin_sock_path, meta_json_path,
-    mon_sock_path, pool_lock_path, read_ublk_table, remove_pool_symlinks, remove_runtime_meta,
-    remove_ublk_table, resolve_run_dir, scan_runtime_pools, ublk_json_path, validate_safe_name,
-    write_runtime_meta,
+    DEFAULT_BY_FERRAID_DIR, PoolLockGuard, PoolLockedError, RuntimeMeta, admin_sock_path,
+    meta_json_path, mon_sock_path, pool_lock_path, read_ublk_table, remove_pool_symlinks_for_pool,
+    remove_runtime_meta, remove_ublk_table, resolve_run_dir, scan_runtime_pools, ublk_json_path,
+    validate_safe_name, write_runtime_meta,
 };
 use ferraid_datapath::disk::probe::probe_device_configs;
 use ferraid_datapath::disk::select::{PoolLocality, PoolSelectError, classify_pool_locality};
 use ferraid_datapath::ublk::array_target::{self, UblkRecoveryContext};
 
-use super::discovery::{discover_all_pools, discover_local_pools, match_pool_in_list};
+use super::discovery::{
+    PoolLiveness, discover_all_pools, discover_local_pools, match_pool_in_list,
+};
 use super::signal::{
     SignalHandlerGuard, drain_signal_wake_fd, signalled, wait_for_stop_signal, wake_signal_loop,
 };
@@ -373,7 +375,7 @@ impl IpcHandler for PoolIpcHandler {
             }
             RpcRequest::Scrub { verify_only } => {
                 match self.coord.scrub_or_verify_rpc(verify_only) {
-                    Ok(Ok(op)) => HandlerAction::Reply(RpcResponse::Accepted { job: Some(op) }),
+                    Ok(Ok(job)) => HandlerAction::Reply(RpcResponse::Accepted { job: Some(job) }),
                     Ok(Err(e)) => HandlerAction::Reply(map_coord_rpc_err(e)),
                     Err(e) => HandlerAction::Reply(RpcResponse::Error {
                         code: errors::classify_error_code(&e),
@@ -408,7 +410,7 @@ impl IpcHandler for PoolIpcHandler {
             {
                 Ok(Ok(ExecuteOutcome::Ok)) => HandlerAction::Reply(RpcResponse::Ok),
                 Ok(Ok(ExecuteOutcome::Accepted { job })) => {
-                    HandlerAction::Reply(RpcResponse::Accepted { job })
+                    HandlerAction::Reply(RpcResponse::Accepted { job: Some(job) })
                 }
                 Ok(Err(e)) => HandlerAction::Reply(map_coord_rpc_err(e)),
                 Err(e) => HandlerAction::Reply(RpcResponse::Error {
@@ -483,6 +485,25 @@ fn default_by_ferraid_dir(explicit: Option<&Path>) -> Option<PathBuf> {
         Some(PathBuf::from(DEFAULT_BY_FERRAID_DIR))
     } else {
         None
+    }
+}
+
+fn check_local_pool_locality(
+    locality: PoolLocality,
+    pool_name: &str,
+    pool_guid: Guid,
+) -> Result<()> {
+    match locality {
+        PoolLocality::Local => Ok(()),
+        PoolLocality::Foreign => Err(foreign_pool_error(pool_name, pool_guid)),
+        PoolLocality::LocalCorrupt => Err(PoolSelectError::Corrupt(format!(
+            "pool '{}' ({}) has a corrupt or empty local config.img (zero valid host replicas); \
+             inspect with `ferraid inspect-config` or re-import with `ferraid pool import --force {}`",
+            pool_name,
+            pool_guid.short_hex(),
+            pool_name
+        ))
+        .into()),
     }
 }
 
@@ -603,9 +624,7 @@ impl PoolService {
             let all_on_disk =
                 discover_all_pools(&run_dir, &host_dirs, cfg.scan_dir.as_deref(), true)?;
             let found = match_pool_in_list(&all_on_disk, Some(&query), false)?;
-            if found.locality == PoolLocality::Foreign {
-                return Err(foreign_pool_error(&found.pool_name, found.pool_guid));
-            }
+            check_local_pool_locality(found.locality, &found.pool_name, found.pool_guid)?;
             let probed = found.meta.clone().map(|m| (found.pool_guid, m));
             (
                 Vec::new(),
@@ -632,14 +651,11 @@ impl PoolService {
                 );
             }
             validate_safe_name(&meta.array_name).context("invalid pool name in config")?;
-            if classify_pool_locality(meta.array_guid.as_guid(), &host_dirs)
-                == PoolLocality::Foreign
-            {
-                return Err(foreign_pool_error(
-                    &meta.array_name,
-                    meta.array_guid.as_guid(),
-                ));
-            }
+            check_local_pool_locality(
+                classify_pool_locality(meta.array_guid.as_guid(), &host_dirs),
+                &meta.array_name,
+                meta.array_guid.as_guid(),
+            )?;
         }
 
         // 3. Acquire `PoolLockGuard` ALWAYS BEFORE opening/modifying any disk
@@ -686,13 +702,13 @@ impl PoolService {
                 locked_guid.short_hex()
             );
         }
-        if classify_pool_locality(boot.meta.array_guid.as_guid(), &host_dirs)
-            == PoolLocality::Foreign
-        {
-            let g = boot.meta.array_guid.as_guid();
-            let name = boot.meta.array_name.to_string();
+        if let Err(e) = check_local_pool_locality(
+            classify_pool_locality(boot.meta.array_guid.as_guid(), &host_dirs),
+            &boot.meta.array_name,
+            boot.meta.array_guid.as_guid(),
+        ) {
             abort_boot(boot);
-            return Err(foreign_pool_error(&name, g));
+            return Err(e);
         }
         if !matches_pool_selector(
             &query,
@@ -978,21 +994,35 @@ where
         true,
     )?;
     let target = match_pool_in_list(&all, Some(&cfg.pool), false)?;
-    if target.locality == PoolLocality::Foreign {
-        return Err(foreign_pool_error(&target.pool_name, target.pool_guid));
-    }
-    if target.is_live {
-        return Err(CliExitError::conflict(
-            format!(
-                "pool '{}' is already running (socket {})",
-                target.pool_name,
-                target.admin_sock.display()
-            ),
-            Some(ConflictReason::PoolLocked {
-                holder_pid: target.runtime_meta.as_ref().map(|m| m.pid),
-            }),
-        )
-        .into());
+    check_local_pool_locality(target.locality, &target.pool_name, target.pool_guid)?;
+    match &target.liveness {
+        PoolLiveness::Live => {
+            return Err(CliExitError::conflict(
+                format!(
+                    "pool '{}' is already running (socket {})",
+                    target.pool_name,
+                    target.admin_sock.display()
+                ),
+                Some(ConflictReason::PoolLocked {
+                    holder_pid: target.runtime_meta.as_ref().map(|m| m.pid),
+                }),
+            )
+            .into());
+        }
+        PoolLiveness::Unreachable(err) => {
+            return Err(CliExitError::conflict(
+                format!(
+                    "pool '{}' appears to be running but its control socket {} is unreachable ({err})",
+                    target.pool_name,
+                    target.admin_sock.display()
+                ),
+                Some(ConflictReason::PoolLocked {
+                    holder_pid: target.runtime_meta.as_ref().map(|m| m.pid),
+                }),
+            )
+            .into());
+        }
+        PoolLiveness::Stopped => {}
     }
 
     if cfg.allow_degraded
@@ -1088,9 +1118,84 @@ pub fn cleanup_orphan_runtime_with_backend(
     let _ = std::fs::remove_file(admin_sock_path(run_dir, pool_guid));
     let _ = std::fs::remove_file(mon_sock_path(run_dir, pool_guid));
     if let Some(base) = default_by_ferraid_dir(by_ferraid_dir) {
-        let _ = remove_pool_symlinks(&base, pool_name);
+        let _ = remove_pool_symlinks_for_pool(&base, pool_name, &pool_guid.to_hex());
     }
     Ok(Some(deleted))
+}
+
+/// Typed error returned by [`down_pool`] when the daemon's IPC socket
+/// disconnects before [`StopPhaseKind::Complete`] is witnessed.
+#[derive(Debug, thiserror::Error)]
+pub enum StopOutcomeUnknown {
+    /// The daemon still holds `pool.lock` after disconnecting its IPC socket.
+    #[error(
+        "stop outcome unknown for pool '{pool_name}': daemon disconnected before reporting \
+         stop completion and still holds pool.lock{}",
+        holder_pid.map(|p| format!(" (pid {p})")).unwrap_or_default()
+    )]
+    WorkerStillRunning {
+        pool_name: String,
+        holder_pid: Option<u32>,
+    },
+    /// `pool.lock` could not be probed non-blocking after the daemon disconnected.
+    #[error(
+        "stop outcome unknown for pool '{pool_name}': daemon disconnected before reporting \
+         stop completion and pool.lock could not be verified ({detail})"
+    )]
+    LockProbeFailed { pool_name: String, detail: String },
+    /// The daemon released `pool.lock`, but `ublk.json` is still present (or
+    /// could not be verified absent), indicating orphaned quiesced ublk state.
+    #[error(
+        "stop outcome unknown for pool '{pool_name}': daemon disconnected before reporting \
+         stop completion and orphaned runtime state remains at {} \
+         (run `ferraid down {pool_name} --force` to clean up)",
+        ublk_path.display()
+    )]
+    OrphanedRuntime {
+        pool_name: String,
+        ublk_path: PathBuf,
+    },
+    /// `pool.lock` is released and `ublk.json` is absent, but
+    /// `StopPhaseKind::Complete` was never witnessed (e.g. worker crashed or
+    /// emitted `StopFailed` and exited before the client polled).
+    #[error(
+        "stop outcome unknown for pool '{pool_name}': daemon disconnected before reporting \
+         stop completion (pool.lock is released and ublk.json is absent, but clean shutdown \
+         was not confirmed; check daemon logs or `ferraid status {pool_name}`)"
+    )]
+    DisconnectedWithoutComplete { pool_name: String },
+}
+
+fn verify_stop_disconnect(run_dir: &Path, pool_guid: Guid, pool_name: &str) -> StopOutcomeUnknown {
+    let lock_path = pool_lock_path(run_dir, pool_guid);
+    let _lock = match PoolLockGuard::acquire(&lock_path) {
+        Ok(guard) => guard,
+        Err(err) => {
+            if let Some(locked) = err.downcast_ref::<PoolLockedError>() {
+                return StopOutcomeUnknown::WorkerStillRunning {
+                    pool_name: pool_name.to_string(),
+                    holder_pid: locked.holder_pid,
+                };
+            }
+            return StopOutcomeUnknown::LockProbeFailed {
+                pool_name: pool_name.to_string(),
+                detail: format!("{err:#}"),
+            };
+        }
+    };
+
+    let ublk_path = ublk_json_path(run_dir, pool_guid);
+    match std::fs::symlink_metadata(&ublk_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            StopOutcomeUnknown::DisconnectedWithoutComplete {
+                pool_name: pool_name.to_string(),
+            }
+        }
+        Ok(_) | Err(_) => StopOutcomeUnknown::OrphanedRuntime {
+            pool_name: pool_name.to_string(),
+            ublk_path,
+        },
+    }
 }
 
 /// Mount-aware phased stop of a running pool, plus `--force` cleanup of
@@ -1113,10 +1218,24 @@ where
     let pools = discover_local_pools(&run_dir, host_config_dirs);
     let target = match_pool_in_list(&pools, Some(pool), false)?.clone();
 
-    if !target.is_live {
-        // Crash-loop cleanup path: acquire `PoolLockGuard` FIRST so a worker
-        // starting up (holding `pool.lock` before binding `admin.sock`) is
-        // never clobbered, then re-read `ublk.json` under the lock (`P0-6`).
+    let non_live_err = match target.liveness {
+        PoolLiveness::Live => None,
+        PoolLiveness::Unreachable(err) => Some(anyhow::Error::from(err).context(format!(
+            "pool '{}' control socket is unreachable",
+            target.pool_name
+        ))),
+        PoolLiveness::Stopped => Some(
+            anyhow::Error::from(RpcClientError::NotRunning {
+                path: target.admin_sock.clone(),
+                source: std::io::Error::new(std::io::ErrorKind::NotFound, "socket not live"),
+            })
+            .context(format!("pool '{}' is not running", target.pool_name)),
+        ),
+    };
+    if let Some(err) = non_live_err {
+        // Crash-loop cleanup path: acquire `PoolLockGuard` FIRST so a live or
+        // booting worker holding `pool.lock` is never clobbered, then re-read
+        // `ublk.json` under the lock (`P0-6`).
         if force {
             let lock_path = pool_lock_path(&run_dir, target.pool_guid);
             let lock = PoolLockGuard::acquire(&lock_path)?;
@@ -1133,11 +1252,7 @@ where
                 });
             }
         }
-        return Err(anyhow::Error::from(RpcClientError::NotRunning {
-            path: target.admin_sock,
-            source: std::io::Error::new(std::io::ErrorKind::NotFound, "socket not live"),
-        })
-        .context(format!("pool '{}' is not running", target.pool_name)));
+        return Err(err);
     }
 
     let timeout_ms = timeout_secs.saturating_mul(1000);
@@ -1185,9 +1300,9 @@ where
         let reply = match client.events(cursor, None, Some(step_ms)) {
             Ok(r) => r,
             Err(e) if e.is_disconnected() => {
-                return Ok(DownOutcome::Stopped {
-                    pool_name: target.pool_name,
-                });
+                return Err(
+                    verify_stop_disconnect(&run_dir, target.pool_guid, &target.pool_name).into(),
+                );
             }
             Err(e) => return Err(e.into()),
         };

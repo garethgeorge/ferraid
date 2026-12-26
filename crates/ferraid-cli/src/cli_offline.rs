@@ -151,6 +151,8 @@ pub fn cmd_pool_import(
     devices: &[PathBuf],
     scan_dir: Option<PathBuf>,
     trust_existing_parity: bool,
+    rename: Option<&str>,
+    force: bool,
     host_config_dirs: &[PathBuf],
     run_dir: Option<&Path>,
     plan_args: PlanConfirmArgs,
@@ -161,6 +163,8 @@ pub fn cmd_pool_import(
         devices,
         scan_dir: scan_dir.as_deref(),
         assume_clean: trust_existing_parity,
+        rename,
+        force,
         host_config_dirs,
         run_dir: Some(&run_dir),
     };
@@ -188,7 +192,7 @@ pub fn cmd_pool_import(
             if rep.was_foreign {
                 "foreign -> local"
             } else {
-                "already local (re-imported)"
+                "local-corrupt -> local (repaired with --force)"
             }
         );
         if rep.assumed_clean {
@@ -379,6 +383,85 @@ pub fn cmd_disk_add(
 
 // ---- `ferraid disk remove` -------------------------------------------------
 
+fn format_disk_remove_outcome<W: std::io::Write>(
+    pool: &str,
+    report: &pool_admin::RemoveReport,
+    wipe: bool,
+    style: crate::render::RenderStyle,
+    stderr: &mut W,
+) -> Result<CommandOutcome> {
+    let wipe_errors: Vec<serde_json::Value> = report
+        .wipe_errors
+        .iter()
+        .map(|(p, e)| {
+            serde_json::json!({
+                "path": p.display().to_string(),
+                "error": e,
+            })
+        })
+        .collect();
+    let mut human = String::new();
+    let _ = writeln!(
+        human,
+        "pool '{pool}': removed {} member {} (guid {}, config seqno {})",
+        role_str(report.removed.role()),
+        report.removed.label(),
+        guid_short(report.removed.part_uuid.short_hex(), style),
+        report.seqno
+    );
+    if report.wiped {
+        let _ = writeln!(
+            human,
+            "  ferraid metadata on removed member wiped ({} device(s))",
+            report.wiped_paths.len()
+        );
+    } else if wipe && report.wipe_errors.is_empty() {
+        let _ = writeln!(
+            human,
+            "  no ferraid metadata found on removed member to wipe"
+        );
+    } else if !wipe && report.removed.has_config() {
+        let _ = writeln!(
+            human,
+            "NOTE: the removed disk still carries a stale ferraid Partition 2 config replica. \
+             Run `ferraid disk wipe` before reusing it elsewhere."
+        );
+    }
+    if !report.wipe_errors.is_empty() {
+        let _ = writeln!(
+            stderr,
+            "WARNING: member removal committed, but wiping metadata failed on {} device(s):",
+            report.wipe_errors.len()
+        );
+        for (path, err) in &report.wipe_errors {
+            let _ = writeln!(stderr, "  {}: {err}", path.display());
+        }
+    }
+    if report.parity_resync {
+        let _ = writeln!(
+            human,
+            "NOTE: removing a member changes the array geometry; the next `ferraid up` runs a \
+             FULL parity resync before serving IO."
+        );
+    }
+    CommandOutcome::ok(
+        human,
+        &serde_json::json!({
+            "pool": pool,
+            "config_seqno": report.seqno,
+            "removed": {
+                "label": report.removed.label(),
+                "guid": report.removed.part_uuid.to_hex(),
+                "role": role_str(report.removed.role()),
+            },
+            "wiped": report.wiped,
+            "wiped_paths": report.wiped_paths,
+            "wipe_errors": wipe_errors,
+            "parity_resync": report.parity_resync,
+        }),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_disk_remove(
     pool: &str,
@@ -404,75 +487,8 @@ pub fn cmd_disk_remove(
         opts,
     };
     run_offline_op(&op, plan_args, |report| {
-        let wipe_errors: Vec<serde_json::Value> = report
-            .wipe_errors
-            .iter()
-            .map(|(p, e)| {
-                serde_json::json!({
-                    "path": p.display().to_string(),
-                    "error": e,
-                })
-            })
-            .collect();
-        let mut human = String::new();
-        let _ = writeln!(
-            human,
-            "pool '{pool}': removed {} member {} (guid {}, config seqno {})",
-            role_str(report.removed.role()),
-            report.removed.label(),
-            guid_short(report.removed.part_uuid.short_hex(), plan_args.style),
-            report.seqno
-        );
-        if report.wiped {
-            let _ = writeln!(
-                human,
-                "  ferraid metadata on removed member wiped ({} device(s))",
-                report.wiped_paths.len()
-            );
-        } else if wipe && report.wipe_errors.is_empty() {
-            let _ = writeln!(
-                human,
-                "  no ferraid metadata found on removed member to wipe"
-            );
-        } else if !wipe && report.removed.has_config() {
-            let _ = writeln!(
-                human,
-                "NOTE: the removed disk still carries a stale ferraid Partition 2 config replica. \
-                 Run `ferraid disk wipe` before reusing it elsewhere."
-            );
-        }
-        if !report.wipe_errors.is_empty() {
-            eprintln!(
-                "WARNING: member removal committed, but wiping metadata failed on {} device(s):",
-                report.wipe_errors.len()
-            );
-            for (path, err) in &report.wipe_errors {
-                eprintln!("  {}: {err}", path.display());
-            }
-        }
-        if report.parity_resync {
-            let _ = writeln!(
-                human,
-                "NOTE: removing a member changes the array geometry; the next `ferraid up` runs a \
-                 FULL parity resync before serving IO."
-            );
-        }
-        CommandOutcome::ok(
-            human,
-            &serde_json::json!({
-                "pool": pool,
-                "config_seqno": report.seqno,
-                "removed": {
-                    "label": report.removed.label(),
-                    "guid": report.removed.part_uuid.to_hex(),
-                    "role": role_str(report.removed.role()),
-                },
-                "wiped": report.wiped,
-                "wiped_paths": report.wiped_paths,
-                "wipe_errors": wipe_errors,
-                "parity_resync": report.parity_resync,
-            }),
-        )
+        let mut stderr = std::io::stderr();
+        format_disk_remove_outcome(pool, &report, wipe, plan_args.style, &mut stderr)
     })
 }
 
@@ -864,6 +880,8 @@ mod tests {
             devices: &imp_devs,
             scan_dir: None,
             assume_clean: false,
+            rename: None,
+            force: false,
             host_config_dirs: std::slice::from_ref(&host_b),
             run_dir: Some(&run_dir),
         };
@@ -1081,6 +1099,132 @@ mod tests {
     }
 
     #[test]
+    fn disk_remove_wipe_formats_no_metadata_and_wipe_errors_warning() {
+        let dir = tempdir();
+        let run_dir = dir.path().join("run");
+        let host_dir = dir.path().join("var");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::create_dir_all(&host_dir).unwrap();
+
+        let d0 = dir.path().join("d0.img");
+        let p0 = dir.path().join("p0.img");
+        let p1 = dir.path().join("p1.img");
+        for p in [&d0, &p0, &p1] {
+            make_disk(p, 20 << 20);
+        }
+        pool_create::format_pool_with_options(
+            "hostrm",
+            std::slice::from_ref(&d0),
+            &[p0.clone(), p1.clone()],
+            4096,
+            64 << 10,
+            &pool_create::CreateOptions {
+                config_placement: ConfigPlacement::Host,
+                data_init: pool_create::DataInitMode::Fresh,
+                host_config_dirs: vec![host_dir.clone()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let json_yes = PlanConfirmArgs {
+            dry_run: false,
+            yes: true,
+            json: true,
+            style: RenderStyle::PLAIN,
+        };
+        let devs = vec![d0.clone(), p0.clone(), p1.clone()];
+        let out = cmd_disk_remove(
+            "hostrm",
+            "parity-1",
+            &devs,
+            None,
+            true,
+            Some(&run_dir),
+            &pool_admin::RemoveOptions {
+                host_config_dirs: vec![host_dir],
+                ..Default::default()
+            },
+            json_yes,
+        )
+        .unwrap();
+        let mut human_buf = Vec::new();
+        assert_eq!(
+            crate::output::emit_outcome(&out, false, &mut human_buf).unwrap(),
+            0
+        );
+        let human_s = String::from_utf8(human_buf).unwrap();
+        assert!(
+            human_s.contains("no ferraid metadata found on removed member to wipe"),
+            "got:\n{human_s}"
+        );
+        let mut json_buf = Vec::new();
+        assert_eq!(
+            crate::output::emit_outcome(&out, true, &mut json_buf).unwrap(),
+            0
+        );
+        let env: serde_json::Value = serde_json::from_slice(&json_buf).unwrap();
+        assert_eq!(env["data"]["wiped"], false);
+        assert_eq!(env["data"]["wipe_errors"].as_array().unwrap().len(), 0);
+
+        // Non-empty `wipe_errors` prints warning to stderr and serializes `wipe_errors` in JSON.
+        let removed = ferraid_core::meta::MemberMeta::new_parity(
+            ferraid_core::meta::PayloadPartUuid::try_from(Guid([0x33; 16])).unwrap(),
+            ferraid_core::parity::ParityKind::Q,
+            ferraid_core::meta::MemberState::Ok,
+            16 << 20,
+            0,
+            None,
+            None,
+        );
+        let err_report = pool_admin::RemoveReport {
+            removed,
+            parity_resync: true,
+            seqno: 7,
+            config_placement: ConfigPlacement::All,
+            wiped: false,
+            wiped_paths: Vec::new(),
+            wipe_errors: vec![(PathBuf::from("/dev/fake-p1"), "simulated EIO".into())],
+        };
+        let mut stderr_buf = Vec::new();
+        let err_out = format_disk_remove_outcome(
+            "hostrm",
+            &err_report,
+            true,
+            RenderStyle::PLAIN,
+            &mut stderr_buf,
+        )
+        .unwrap();
+        let stderr_s = String::from_utf8(stderr_buf).unwrap();
+        assert!(
+            stderr_s.contains(
+                "WARNING: member removal committed, but wiping metadata failed on 1 device(s):"
+            ) && stderr_s.contains("/dev/fake-p1: simulated EIO"),
+            "got stderr:\n{stderr_s}"
+        );
+        let mut err_human = Vec::new();
+        assert_eq!(
+            crate::output::emit_outcome(&err_out, false, &mut err_human).unwrap(),
+            0
+        );
+        assert!(
+            !String::from_utf8(err_human)
+                .unwrap()
+                .contains("no ferraid metadata found"),
+            "wipe_errors must suppress the 'no ferraid metadata found' message"
+        );
+        let mut err_json = Vec::new();
+        assert_eq!(
+            crate::output::emit_outcome(&err_out, true, &mut err_json).unwrap(),
+            0
+        );
+        let err_env: serde_json::Value = serde_json::from_slice(&err_json).unwrap();
+        assert_eq!(err_env["data"]["wipe_errors"][0]["path"], "/dev/fake-p1");
+        assert_eq!(err_env["data"]["wipe_errors"][0]["error"], "simulated EIO");
+        assert_eq!(err_env["data"]["parity_resync"], true);
+    }
+
+    #[test]
     fn disk_wipe_unregistered_pool_requires_explicit_force_flag() {
         let dir = tempdir();
         let run_dir = dir.path().join("run");
@@ -1228,6 +1372,8 @@ mod tests {
                     &devs,
                     None,
                     false,
+                    None,
+                    false,
                     std::slice::from_ref(&local_host),
                     Some(&run_dir),
                     dry_args,
@@ -1244,6 +1390,8 @@ mod tests {
             let outcome = cmd_pool_import(
                 "imp_human",
                 &devs,
+                None,
+                false,
                 None,
                 false,
                 std::slice::from_ref(&local_host),
@@ -1312,6 +1460,8 @@ mod tests {
                 &[d0, p0],
                 None,
                 true,
+                None,
+                false,
                 std::slice::from_ref(&local_host),
                 Some(&run_dir),
                 json_yes,
@@ -1384,6 +1534,8 @@ mod tests {
                     &[],
                     Some(scan_dir),
                     false,
+                    None,
+                    false,
                     std::slice::from_ref(&local_host),
                     Some(&run_dir),
                     human_yes,
@@ -1397,6 +1549,83 @@ mod tests {
             assert_eq!(configs.len(), 1);
             assert_eq!(configs[0].1.meta.array_guid.as_guid(), created.array_guid);
             assert_eq!(configs[0].1.meta.array_name, "imp_scan");
+        }
+
+        // 4. `--rename` and `--force` on a `LocalCorrupt` host config.img via CLI.
+        {
+            let dir = tempdir();
+            let run_dir = dir.path().join("run");
+            let orig_host = dir.path().join("orig_host");
+            let local_host = dir.path().join("local_host");
+            std::fs::create_dir_all(&run_dir).unwrap();
+            std::fs::create_dir_all(&orig_host).unwrap();
+            std::fs::create_dir_all(&local_host).unwrap();
+
+            let d0 = dir.path().join("d0.img");
+            let p0 = dir.path().join("p0.img");
+            make_disk(&d0, 20 << 20);
+            make_disk(&p0, 20 << 20);
+            let created = pool_create::format_pool_with_options(
+                "imp_corrupt",
+                std::slice::from_ref(&d0),
+                std::slice::from_ref(&p0),
+                4096,
+                64 << 10,
+                &pool_create::CreateOptions {
+                    config_placement: ConfigPlacement::All,
+                    host_config_dirs: vec![orig_host],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+            // Place a 0-byte `config.img` at the pool's host config path -> LocalCorrupt.
+            let zero_cfg = local_host
+                .join(created.array_guid.to_hex())
+                .join("config.img");
+            std::fs::create_dir_all(zero_cfg.parent().unwrap()).unwrap();
+            std::fs::write(&zero_cfg, b"").unwrap();
+
+            let devs = vec![d0, p0];
+            assert!(
+                cmd_pool_import(
+                    "imp_corrupt",
+                    &devs,
+                    None,
+                    false,
+                    Some("imp_renamed"),
+                    false,
+                    std::slice::from_ref(&local_host),
+                    Some(&run_dir),
+                    human_yes,
+                )
+                .is_err(),
+                "LocalCorrupt import without --force must fail"
+            );
+
+            let outcome = cmd_pool_import(
+                "imp_corrupt",
+                &devs,
+                None,
+                false,
+                Some("imp_renamed"),
+                true,
+                std::slice::from_ref(&local_host),
+                Some(&run_dir),
+                human_yes,
+            )
+            .unwrap();
+            let mut out = Vec::new();
+            assert_eq!(
+                crate::output::emit_outcome(&outcome, false, &mut out).unwrap(),
+                0
+            );
+            let out_s = String::from_utf8(out).unwrap();
+            assert!(out_s.contains("imp_renamed"), "got:\n{out_s}");
+            assert!(out_s.contains("local-corrupt -> local"), "got:\n{out_s}");
+            let configs = scan_host_configs(&local_host);
+            assert_eq!(configs.len(), 1);
+            assert_eq!(configs[0].1.meta.array_name, "imp_renamed");
         }
     }
 
@@ -1622,6 +1851,8 @@ mod tests {
             devices: &devs,
             scan_dir: None,
             assume_clean: false,
+            rename: None,
+            force: false,
             host_config_dirs: std::slice::from_ref(&local_host),
             run_dir: Some(&run_dir),
         }

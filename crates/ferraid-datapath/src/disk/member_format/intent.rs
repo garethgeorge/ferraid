@@ -6,7 +6,9 @@ use ferraid_core::intent::{IntentError, IntentLog, IntentParams};
 use ferraid_core::meta::Guid;
 
 use crate::disk::device::{ReadWrite, open_exclusive_backing};
-use crate::disk::fs_atomic::{RegularFileSize, ensure_sized_regular_file, mon_group_gid};
+use crate::disk::fs_atomic::{
+    EnsureFileResult, RegularFileSize, ensure_sized_regular_file, mon_group_gid,
+};
 
 /// The array-wide intent geometry bound to a specific parity member's GPT
 /// `part_uuid`: one dirty-region bit per region of parity coverage.
@@ -50,7 +52,7 @@ pub async fn format_parity_intent<D: BlockDev>(
 /// Ensure a daemon-owned host intent-log file exists with mode `0600` and is
 /// at least `min_len` bytes long (without truncating an already-large-enough
 /// existing file), creating ancestor directories with mode `0750`.
-pub fn ensure_external_intent_file(path: &Path, min_len: u64) -> Result<()> {
+pub fn ensure_external_intent_file(path: &Path, min_len: u64) -> Result<EnsureFileResult> {
     ensure_sized_regular_file(
         path,
         RegularFileSize::AtLeast(min_len),

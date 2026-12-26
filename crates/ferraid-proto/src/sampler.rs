@@ -74,7 +74,7 @@ struct SamplerBaseline {
 pub struct TelemetrySampler {
     prev: Option<SamplerBaseline>,
     last_sample: Option<MetricsSample>,
-    job_rates: [Option<RateWindow>; OpKind::COUNT],
+    job_rates: [Option<(u64, u64, RateWindow)>; OpKind::COUNT],
 }
 
 impl TelemetrySampler {
@@ -133,7 +133,7 @@ impl TelemetrySampler {
             if op.paused {
                 rw.pause();
             }
-            self.job_rates[slot] = Some(rw);
+            self.job_rates[slot] = Some((op.boot_id, op.job_id, rw));
         }
     }
 
@@ -158,8 +158,17 @@ impl TelemetrySampler {
             };
             let cursor_bytes = p.cursor.saturating_mul(unit_bytes);
             let slot = p.kind.index();
-            let rw = self.job_rates[slot]
-                .get_or_insert_with(|| RateWindow::with_start(cursor_bytes, op.elapsed_ms));
+            let reset = self.job_rates[slot]
+                .as_ref()
+                .is_none_or(|(b, j, _)| *b != op.boot_id || *j != op.job_id);
+            if reset {
+                self.job_rates[slot] = Some((
+                    op.boot_id,
+                    op.job_id,
+                    RateWindow::with_start(cursor_bytes, op.elapsed_ms),
+                ));
+            }
+            let (_, _, rw) = self.job_rates[slot].as_mut().expect("just populated");
             rw.observe_with_pause(cursor_bytes, op.elapsed_ms, op.paused);
             let remaining_bytes = p.total.saturating_sub(p.cursor).saturating_mul(unit_bytes);
             op.rate = rw.compute(remaining_bytes);
@@ -680,6 +689,8 @@ mod tests {
         // Seed boot_id=1 with an active Recovery job (OpUnit::Regions, region_size=65536).
         let mut s0 = make_status(1, 1_000, 0);
         s0.status.ops = vec![OpProgress {
+            boot_id: 1,
+            job_id: 1,
             snapshot: LiveJobSnapshot::Recovery(RecoveryReport {
                 progress: Progress {
                     kind: OpKind::Recovery,
@@ -704,6 +715,8 @@ mod tests {
         let mut s1 = s0.clone();
         s1.uptime_ms = 2_000;
         s1.status.ops[0] = OpProgress {
+            boot_id: 1,
+            job_id: 1,
             snapshot: LiveJobSnapshot::Recovery(RecoveryReport {
                 progress: Progress {
                     kind: OpKind::Recovery,
@@ -736,6 +749,8 @@ mod tests {
         let mut s3 = make_status(1, 4_000, 1);
         s3.status.stats.guest_reads = 510;
         s3.status.ops = vec![OpProgress {
+            boot_id: 1,
+            job_id: 2,
             snapshot: LiveJobSnapshot::Rebuild(RebuildReport {
                 target: DiskRef::Data(0),
                 progress: Progress {
@@ -758,6 +773,8 @@ mod tests {
         let mut s4 = s3.clone();
         s4.uptime_ms = 5_000;
         s4.status.ops[0] = OpProgress {
+            boot_id: 1,
+            job_id: 2,
             snapshot: LiveJobSnapshot::Rebuild(RebuildReport {
                 target: DiskRef::Data(0),
                 progress: Progress {
@@ -783,6 +800,8 @@ mod tests {
         let mut s_reboot = make_status(2, 500, 1);
         s_reboot.status.stats.guest_reads = 5;
         s_reboot.status.ops = vec![OpProgress {
+            boot_id: 2,
+            job_id: 1,
             snapshot: LiveJobSnapshot::Rebuild(RebuildReport {
                 target: DiskRef::Data(0),
                 progress: Progress {
@@ -808,6 +827,8 @@ mod tests {
         s_reboot_next.uptime_ms = 1_500;
         s_reboot_next.status.stats.guest_reads = 25;
         s_reboot_next.status.ops[0] = OpProgress {
+            boot_id: 2,
+            job_id: 1,
             snapshot: LiveJobSnapshot::Rebuild(RebuildReport {
                 target: DiskRef::Data(0),
                 progress: Progress {

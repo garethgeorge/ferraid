@@ -33,7 +33,7 @@ use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError};
 use ferraid_core::disk::{DevErrorClass, DiskMetrics, IntentMeteredDev, IoOpKind};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::format::sealed::PAGE_SIZE;
-use ferraid_core::intent::{IntentLog, IntentParams, device_len_required};
+use ferraid_core::intent::{IntentError, IntentLog, IntentParams, device_len_required};
 use ferraid_core::layout::ArrayLayout;
 use ferraid_core::meta::MemberRole;
 use ferraid_core::parity::ParityKind;
@@ -613,7 +613,13 @@ fn external_intent_eio_bumps_intent_errors_and_latches_degraded_without_failing_
                 res.expect("DegradeIntent must keep serving guest writes");
             }
             ExternalIntentErrorPolicy::FailClosed => {
-                assert!(res.is_err(), "FailClosed must reject clean-region write");
+                assert!(
+                    matches!(
+                        res,
+                        Err(ArrayError::Intent(IntentError::Dev(e))) if e.is_fatal()
+                    ),
+                    "FailClosed must reject clean-region write with fatal IntentError::Dev: {res:?}"
+                );
             }
         }
 

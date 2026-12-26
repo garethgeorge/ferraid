@@ -252,5 +252,19 @@ mod tests {
                 assert_eq!(sum, u8::from(r == c));
             }
         }
+
+        // Exercises row pivoting (`piv != col`) and `factor == 0` elimination skip.
+        let perm = [[0, 1, 0], [0, 0, 2], [4, 0, 0]];
+        let mut mat = perm;
+        let inv = invert_gf_matrix(&mut mat, 3).unwrap();
+        for (r, orig_row) in perm.iter().enumerate() {
+            for c in 0..3 {
+                let sum = orig_row
+                    .iter()
+                    .zip(&inv)
+                    .fold(0u8, |acc, (&a, inv_row)| acc ^ gf_mul(a, inv_row[c]));
+                assert_eq!(sum, u8::from(r == c));
+            }
+        }
     }
 }

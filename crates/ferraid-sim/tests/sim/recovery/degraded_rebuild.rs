@@ -14,8 +14,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use ferraid_core::array::{ArrayCore, DiskHealth};
-use ferraid_core::blockdev::AlignedBuf;
+use ferraid_core::array::{ArrayCore, ArrayError, DiskHealth};
+use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::intent::IntentLog;
 use ferraid_sim::testkit::{self, RigParams, SimRig, drive};
@@ -137,8 +137,20 @@ fn degraded_reads_survive_p_failures() {
 
             // Writes to dead vdevs fail cleanly.
             let buf = AlignedBuf::new(4096);
-            assert!(core.write(0, 0, &buf).await.is_err());
-            assert!(core.write(2, 0, &buf).await.is_err());
+            assert!(
+                matches!(
+                    core.write(0, 0, &buf).await,
+                    Err(ArrayError::Dev(DevError::Dead))
+                ),
+                "dead vdev 0 write must fail with Dead"
+            );
+            assert!(
+                matches!(
+                    core.write(2, 0, &buf).await,
+                    Err(ArrayError::Dev(DevError::Dead))
+                ),
+                "dead vdev 2 write must fail with Dead"
+            );
         });
     }
     let health = rig.core.health();
@@ -205,8 +217,20 @@ fn beyond_tolerance_fails_cleanly() {
         drive(&mut exe, async move {
             let mut buf = AlignedBuf::new(4096);
             // Dead vdev reads must error, never fabricate.
-            assert!(core.read(0, 0, &mut buf).await.is_err());
-            assert!(core.read(1, 0, &mut buf).await.is_err());
+            assert!(
+                matches!(
+                    core.read(0, 0, &mut buf).await,
+                    Err(ArrayError::Dev(DevError::Dead))
+                ),
+                "dead vdev 0 read must fail with Dead"
+            );
+            assert!(
+                matches!(
+                    core.read(1, 0, &mut buf).await,
+                    Err(ArrayError::Dev(DevError::Dead))
+                ),
+                "dead vdev 1 read must fail with Dead"
+            );
             // vdev 2 is still healthy and direct-readable.
             core.read(2, 0, &mut buf).await.expect("healthy read");
         });
@@ -565,8 +589,8 @@ fn fail_disk_mid_rebuild_aborts_and_never_promotes_healthy() {
                 }
             }
             assert!(
-                res.is_err(),
-                "rebuild_step must abort with Err after target is failed mid-rebuild"
+                matches!(res, Err(ArrayError::Dev(DevError::Dead))),
+                "rebuild_step must abort with Dead after target is failed mid-rebuild: {res:?}"
             );
         });
     }
@@ -627,4 +651,273 @@ fn fail_disk_mid_rebuild_aborts_and_never_promotes_healthy() {
         });
     }
     audit(&rig, &lens, 2);
+}
+
+#[test]
+fn sim_rebuild_regions_dedups_flushes_and_guards_target() {
+    let _seed = sim_test_seed("sim_rebuild_regions_dedups_flushes_and_guards_target");
+    let master = _seed.get();
+    let lens = lens_3();
+    let mut exe = SimExecutor::from_seed(master);
+    let rig = {
+        let l = lens.clone();
+        drive(&mut exe, async move {
+            SimRig::build(master, &l, 2, params())
+                .await
+                .expect("rig built")
+        })
+    };
+    let mut shadow: Vec<Vec<u8>> = lens.iter().map(|&l| vec![0u8; l as usize]).collect();
+    {
+        let core = rig.core.clone();
+        let l = lens.clone();
+        let sh = Rc::new(RefCell::new(std::mem::take(&mut shadow)));
+        let sh2 = sh.clone();
+        drive(&mut exe, async move {
+            let mut s = sh2.take();
+            seed_writes(&core, master, &l, &mut s, 24).await;
+            core.settle().await.unwrap();
+            *sh2.borrow_mut() = s;
+        });
+        let _ = Rc::try_unwrap(sh).unwrap().into_inner();
+    }
+    let ref_p0 = rig.parity[0].durable_snapshot();
+    let p_len = rig.parity[0].len_bytes();
+    let rc = p_len.div_ceil(REGION);
+
+    let make_fresh_intent = |ex: &mut SimExecutor, label: &str| {
+        let idev = SimDev::new(
+            ferraid_core::intent::device_len_required(rc),
+            substream(master, label),
+        );
+        let d = idev.clone();
+        let log = drive(ex, async move {
+            let p = ferraid_core::intent::IntentParams::new(UUID, [0x90; 16], REGION, rc);
+            let l = IntentLog::create(d, p).await.unwrap();
+            l.mark_dirty(0..rc).await.unwrap();
+            l
+        });
+        (idev, log)
+    };
+
+    // 1. Data target rejected by rebuild_regions.
+    rig.core.fail_disk(DiskRef::Data(0));
+    let d_spare = SimDev::new(lens[0], substream(master, "rr-data-spare"));
+    rig.core
+        .replace_disk(DiskRef::Data(0), d_spare, None)
+        .unwrap();
+    {
+        let core = rig.core.clone();
+        let err = drive(&mut exe, async move { core.rebuild_regions(&[0]).await }).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ArrayError::Geometry("rebuild_regions applies only to parity rebuilds")
+            ),
+            "unexpected error: {err:?}"
+        );
+    }
+    assert!(rig.core.cancel_rebuild().is_some());
+    // Restore data[0] before parity rebuild checks.
+    let d_spare2 = SimDev::new(lens[0], substream(master, "rr-data-spare-2"));
+    rig.core
+        .replace_disk(DiskRef::Data(0), d_spare2.clone(), None)
+        .unwrap();
+    {
+        let core = rig.core.clone();
+        drive(&mut exe, async move {
+            assert!(core.rebuild_step(100).await.unwrap().progress.done);
+        });
+    }
+    let mut new_data = rig.data.clone();
+    new_data[0] = d_spare2;
+    let rig = SimRig {
+        core: rig.core,
+        data: new_data,
+        parity: rig.parity,
+        intents: rig.intents,
+    };
+
+    // 2. Empty regions is a no-op Ok(()).
+    rig.core.fail_disk(DiskRef::Parity(0));
+    let p_spare1 = SimDev::new(p_len, substream(master, "rr-p-spare-1"));
+    let (_i_spare1, log1) = make_fresh_intent(&mut exe, "rr-i-spare-1");
+    rig.core
+        .replace_disk(DiskRef::Parity(0), p_spare1.clone(), Some(log1))
+        .unwrap();
+    {
+        let core = rig.core.clone();
+        drive(&mut exe, async move { core.rebuild_regions(&[]).await }).unwrap();
+    }
+    assert!(
+        rig.core
+            .health()
+            .contains(&(DiskRef::Parity(0), DiskHealth::Rebuilding))
+    );
+
+    // 3. Unsorted/duplicate regions recomputed & flushed matching reference parity; untouched stays 0.
+    {
+        let core = rig.core.clone();
+        drive(&mut exe, async move {
+            core.rebuild_regions(&[2, 0, 2, 1, 0]).await
+        })
+        .unwrap();
+    }
+    let snap1 = p_spare1.durable_snapshot();
+    for r in 0..3usize {
+        let start = r * REGION as usize;
+        let end = (start + REGION as usize).min(p_len as usize);
+        assert_eq!(
+            &snap1[start..end],
+            &ref_p0[start..end],
+            "region {r} parity mismatch"
+        );
+    }
+    let r3_start = 3 * REGION as usize;
+    if r3_start < p_len as usize {
+        assert!(snap1[r3_start..].iter().all(|&b| b == 0));
+    }
+
+    // 4. Fatal spare write triggers cleanup_dead_rebuild and releases spare handles.
+    p_spare1.set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
+    {
+        let core = rig.core.clone();
+        let err = drive(&mut exe, async move { core.rebuild_regions(&[0]).await }).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ArrayError::Dev(DevError::Io {
+                    transient: false,
+                    ..
+                })
+            ),
+            "expected fatal DevError::Io, got {err:?}"
+        );
+    }
+    assert!(
+        rig.core
+            .health()
+            .contains(&(DiskRef::Parity(0), DiskHealth::Failed))
+    );
+    assert!(rig.core.rebuild_report().is_none());
+
+    // 5. Mid-flush fail_disk returns DevError::Dead without promoting spare.
+    let p_spare2 = SimDev::new(p_len, substream(master, "rr-p-spare-2"));
+    let (_i_spare2, log2) = make_fresh_intent(&mut exe, "rr-i-spare-2");
+    rig.core
+        .replace_disk(DiskRef::Parity(0), p_spare2.clone(), Some(log2))
+        .unwrap();
+    p_spare2.push_fault(OpKind::Flush, FaultAction::DelaySteps(12));
+    let rr_res: Rc<RefCell<Option<Result<(), ArrayError>>>> = Rc::new(RefCell::new(None));
+    {
+        let core = rig.core.clone();
+        let out = rr_res.clone();
+        exe.spawn(async move {
+            *out.borrow_mut() = Some(core.rebuild_regions(&[0]).await);
+        });
+    }
+    // Wait until the flush fault actually fires and parks `rebuild_regions` mid-flush.
+    let p_check = p_spare2.clone();
+    let outcome = exe.run_until(move || p_check.fault_fires().delay >= 1, 10_000);
+    assert!(matches!(outcome, ferraid_sim::RunOutcome::PredicateMet));
+    assert!(
+        rr_res.borrow().is_none(),
+        "rebuild_regions must be parked on flush delay"
+    );
+    rig.core.fail_disk(DiskRef::Parity(0));
+    for _ in 0..64 {
+        if rr_res.borrow().is_some() {
+            break;
+        }
+        exe.step();
+    }
+    let res = rr_res
+        .borrow_mut()
+        .take()
+        .expect("rebuild_regions must finish after fail_disk");
+    assert!(
+        matches!(res, Err(ArrayError::Dev(DevError::Dead))),
+        "expected Dead after mid-flush fail_disk, got {res:?}"
+    );
+    assert!(
+        rig.core
+            .health()
+            .contains(&(DiskRef::Parity(0), DiskHealth::Failed))
+    );
+    assert!(rig.core.rebuild_report().is_none());
+}
+
+#[test]
+fn sim_degraded_read_propagates_transient_fallback_parity_error() {
+    let _seed = sim_test_seed("sim_degraded_read_propagates_transient_fallback_parity_error");
+    let master = _seed.get();
+    let lens = lens_3();
+    let mut exe = SimExecutor::from_seed(master);
+    let rig = {
+        let l = lens.clone();
+        drive(&mut exe, async move {
+            SimRig::build(master, &l, 2, params())
+                .await
+                .expect("rig built")
+        })
+    };
+    let mut shadow: Vec<Vec<u8>> = lens.iter().map(|&l| vec![0u8; l as usize]).collect();
+    {
+        let core = rig.core.clone();
+        let l = lens.clone();
+        let sh = Rc::new(RefCell::new(std::mem::take(&mut shadow)));
+        let sh2 = sh.clone();
+        drive(&mut exe, async move {
+            let mut s = sh2.take();
+            seed_writes(&core, master, &l, &mut s, 12).await;
+            core.settle().await.unwrap();
+            *sh2.borrow_mut() = s;
+        });
+        shadow = Rc::try_unwrap(sh).unwrap().into_inner();
+    }
+
+    // Fail data[0], leave parity[0] Healthy (picked first in Step 1), fail parity[0]
+    // fatally in Step 2, and inject transient EAGAIN on fallback parity[1] in Step 3.
+    rig.core.fail_disk(DiskRef::Data(0));
+    assert!(
+        rig.core
+            .health()
+            .contains(&(DiskRef::Parity(0), DiskHealth::Healthy))
+    );
+    rig.parity[0].push_fault(OpKind::Read, FaultAction::ErrIo { transient: false });
+    rig.parity[1].push_fault(OpKind::Read, FaultAction::ErrIo { transient: true });
+
+    {
+        let core = rig.core.clone();
+        let err = drive(&mut exe, async move {
+            let mut buf = AlignedBuf::new(4096);
+            core.read(0, 0, &mut buf).await
+        })
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ArrayError::Dev(DevError::Io {
+                    transient: true,
+                    ..
+                })
+            ),
+            "expected transient DevError::Io from fallback parity[1], got {err:?}"
+        );
+    }
+
+    let health = rig.core.health();
+    assert!(health.contains(&(DiskRef::Parity(0), DiskHealth::Failed)));
+    assert!(health.contains(&(DiskRef::Parity(1), DiskHealth::Healthy)));
+
+    // Retry succeeds via surviving parity[1] with exact bytes.
+    let got = {
+        let core = rig.core.clone();
+        drive(&mut exe, async move {
+            let mut buf = AlignedBuf::new(4096);
+            core.read(0, 0, &mut buf).await.unwrap();
+            buf.as_slice().to_vec()
+        })
+    };
+    assert_eq!(got, shadow[0][..4096]);
 }

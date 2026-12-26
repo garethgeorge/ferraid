@@ -608,4 +608,52 @@ mod tests {
         assert_eq!(table.locked_ranges(), 0);
         assert_eq!(table.waiter_count(), 0);
     }
+
+    #[test]
+    fn repolling_queued_waiter_replaces_stale_waker() {
+        let table = RangeLockTable::new();
+        let mut a = Box::pin(table.lock(0..4));
+        let ga = match poll_once(&mut a) {
+            Poll::Ready(g) => g,
+            Poll::Pending => panic!("initial lock must acquire"),
+        };
+
+        let stale_wakes = Arc::new(AtomicUsize::new(0));
+        let fresh_wakes = Arc::new(AtomicUsize::new(0));
+        let w_stale = counting_waker(Arc::clone(&stale_wakes));
+        let w_fresh = counting_waker(Arc::clone(&fresh_wakes));
+
+        let mut b = Box::pin(table.lock(0..4));
+        assert!(
+            b.as_mut()
+                .poll(&mut Context::from_waker(&w_stale))
+                .is_pending()
+        );
+        assert_eq!(table.waiter_count(), 1);
+
+        // Re-poll with a different waker: must replace the stale waker.
+        assert!(
+            b.as_mut()
+                .poll(&mut Context::from_waker(&w_fresh))
+                .is_pending()
+        );
+        // Re-poll again with the same waker (will_wake == true path).
+        assert!(
+            b.as_mut()
+                .poll(&mut Context::from_waker(&w_fresh))
+                .is_pending()
+        );
+
+        drop(ga);
+        assert_eq!(stale_wakes.load(Ordering::SeqCst), 0);
+        assert_eq!(fresh_wakes.load(Ordering::SeqCst), 1);
+
+        let gb = match b.as_mut().poll(&mut Context::from_waker(&w_fresh)) {
+            Poll::Ready(g) => g,
+            Poll::Pending => panic!("b must acquire after ga releases"),
+        };
+        drop(gb);
+        assert_eq!(table.locked_ranges(), 0);
+        assert_eq!(table.waiter_count(), 0);
+    }
 }

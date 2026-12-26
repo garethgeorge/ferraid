@@ -6,11 +6,11 @@ use anyhow::{Result, bail, ensure};
 use ferraid_core::meta::{ArrayMeta, ConfigPlacement, Guid, MemberRole, MemberState};
 use ferraid_proto::rpc::{RpcRequest, RpcResponse};
 
-use crate::control::ipc;
+use crate::control::ipc::{self, RpcClientError};
 use ferraid_datapath::disk::device::has_sysfs_holders;
 use ferraid_datapath::disk::host_config::{
     effective_intent_dir, host_config_paths_for_pool, matches_pool_selector,
-    resolve_host_config_dirs, scan_host_configs_in_dirs,
+    read_verified_config_img_for_pool, resolve_host_config_dirs, scan_host_configs_in_dirs,
 };
 use ferraid_datapath::disk::pool_lock::{
     ADMIN_SOCK_FILENAME, MON_SOCK_FILENAME, RuntimeMeta, admin_sock_path, mon_sock_path,
@@ -22,13 +22,85 @@ use ferraid_datapath::disk::select::{PoolLocality, classify_pool_locality};
 
 // ---- Unified Pool Discovery & Target Resolution ----------------------------
 
-/// Combined live / stopped / foreign pool descriptor used by CLI target
-/// resolution, `status --all`, `pool list`, and `tui`.
+/// Result of probing a pool's runtime IPC sockets (`admin.sock` / `mon.sock`)
+/// via a read-only `Ping`.
+#[derive(Debug)]
+pub enum PoolLiveness {
+    /// Pool answered `Ping` with `Pong`.
+    Live,
+    /// Runtime state (`meta.json`) exists and probing the socket failed for a
+    /// reason other than `NotRunning` (e.g. `Timeout`, `PermissionDenied`,
+    /// `Protocol`, `Disconnected`, `Io`).
+    Unreachable(RpcClientError),
+    /// Pool is not running (no runtime socket or `ENOENT` / `ECONNREFUSED`).
+    Stopped,
+}
+
+fn clone_io_error(err: &std::io::Error) -> std::io::Error {
+    if let Some(code) = err.raw_os_error() {
+        std::io::Error::from_raw_os_error(code)
+    } else {
+        std::io::Error::new(err.kind(), err.to_string())
+    }
+}
+
+fn clone_rpc_client_error(err: &RpcClientError) -> RpcClientError {
+    match err {
+        RpcClientError::Rpc { code, message } => RpcClientError::Rpc {
+            code: *code,
+            message: message.clone(),
+        },
+        RpcClientError::Conflict(reason) => RpcClientError::Conflict(reason.clone()),
+        RpcClientError::FrameTooLarge { limit } => RpcClientError::FrameTooLarge { limit: *limit },
+        RpcClientError::Disconnected => RpcClientError::Disconnected,
+        RpcClientError::PermissionDenied { path, source } => RpcClientError::PermissionDenied {
+            path: path.clone(),
+            source: clone_io_error(source),
+        },
+        RpcClientError::NotRunning { path, source } => RpcClientError::NotRunning {
+            path: path.clone(),
+            source: clone_io_error(source),
+        },
+        RpcClientError::Timeout => RpcClientError::Timeout,
+        RpcClientError::Protocol(msg) => RpcClientError::Protocol(msg.clone()),
+        RpcClientError::Io(source) => RpcClientError::Io(clone_io_error(source)),
+    }
+}
+
+impl Clone for PoolLiveness {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Live => Self::Live,
+            Self::Unreachable(err) => Self::Unreachable(clone_rpc_client_error(err)),
+            Self::Stopped => Self::Stopped,
+        }
+    }
+}
+
+impl PoolLiveness {
+    /// True iff the pool answered a read-only `Ping` with `Pong`.
+    pub const fn is_live(&self) -> bool {
+        matches!(self, Self::Live)
+    }
+
+    /// True iff probing the runtime socket failed with a non-`NotRunning` error.
+    pub const fn is_unreachable(&self) -> bool {
+        matches!(self, Self::Unreachable(_))
+    }
+
+    /// True iff no live or unreachable runtime socket was observed.
+    pub const fn is_stopped(&self) -> bool {
+        matches!(self, Self::Stopped)
+    }
+}
+
+/// Combined live / unreachable / stopped / foreign pool descriptor used by CLI
+/// target resolution, `status --all`, `pool list`, and `tui`.
 #[derive(Debug, Clone)]
 pub struct KnownPool {
     pub pool_guid: Guid,
     pub pool_name: String,
-    pub is_live: bool,
+    pub liveness: PoolLiveness,
     pub runtime_meta: Option<RuntimeMeta>,
     pub admin_sock: PathBuf,
     pub mon_sock: PathBuf,
@@ -44,18 +116,38 @@ pub struct KnownPool {
     pub rebuild_pending: bool,
 }
 
-/// Check if a pool answers `RpcRequest::Ping` via either `admin.sock` or
-/// `mon.sock` (`IpcClient::connect_read_only`).
-pub fn socket_answers_ping_read_only(admin_sock: &Path, mon_sock: &Path) -> bool {
-    matches!(
-        ipc::request_read_only_timeout(
-            admin_sock,
-            mon_sock,
-            &RpcRequest::Ping,
-            Some(Duration::from_millis(500)),
-        ),
-        Ok(RpcResponse::Pong)
-    )
+impl KnownPool {
+    /// True iff the pool answered a read-only `Ping` with `Pong`.
+    pub const fn is_live(&self) -> bool {
+        self.liveness.is_live()
+    }
+}
+
+/// Probe a pool's runtime control sockets (`admin.sock` / `mon.sock`) via a
+/// 500 ms read-only `Ping`, preserving `Timeout`, `PermissionDenied`,
+/// `Protocol`, and other non-`NotRunning` transport errors as
+/// [`PoolLiveness::Unreachable`].
+pub fn probe_pool_liveness(admin_sock: &Path, mon_sock: &Path) -> PoolLiveness {
+    match ipc::request_read_only_timeout(
+        admin_sock,
+        mon_sock,
+        &RpcRequest::Ping,
+        Some(Duration::from_millis(500)),
+    ) {
+        Ok(RpcResponse::Pong) => PoolLiveness::Live,
+        Ok(RpcResponse::Error { code, message }) => {
+            PoolLiveness::Unreachable(RpcClientError::Rpc { code, message })
+        }
+        Ok(RpcResponse::Conflict(reason)) => {
+            PoolLiveness::Unreachable(RpcClientError::Conflict(reason))
+        }
+        Ok(other) => PoolLiveness::Unreachable(RpcClientError::Protocol(format!(
+            "unexpected response to ping: {}",
+            ipc::response_kind(&other)
+        ))),
+        Err(RpcClientError::NotRunning { .. }) => PoolLiveness::Stopped,
+        Err(err) => PoolLiveness::Unreachable(err),
+    }
 }
 
 /// Discover all local pools (live `<run_dir>/pools/*/meta.json` + local stopped
@@ -71,7 +163,10 @@ pub fn discover_local_pools(run_dir: &Path, host_config_dirs: &[PathBuf]) -> Vec
         let guid = env.meta.array_guid.as_guid();
         let redundancy_warning = if env.meta.config_placement == ConfigPlacement::Host {
             let paths = host_config_paths_for_pool(&host_dirs, guid);
-            let copies = paths.iter().filter(|p| p.is_file()).count();
+            let copies = paths
+                .iter()
+                .filter(|p| read_verified_config_img_for_pool(p, guid).is_some())
+                .count();
             if copies <= 1 {
                 let parity_count = env.meta.members_of(MemberRole::Parity).count();
                 Some(format!(
@@ -99,7 +194,7 @@ pub fn discover_local_pools(run_dir: &Path, host_config_dirs: &[PathBuf]) -> Vec
         let candidate = KnownPool {
             pool_guid: guid,
             pool_name: env.meta.array_name.to_string(),
-            is_live: false,
+            liveness: PoolLiveness::Stopped,
             runtime_meta: None,
             admin_sock,
             mon_sock,
@@ -118,9 +213,10 @@ pub fn discover_local_pools(run_dir: &Path, host_config_dirs: &[PathBuf]) -> Vec
                     && (existing.config_seqno, existing.config_epoch)
                         >= (candidate.config_seqno, candidate.config_epoch) => {}
             Some(existing) => {
-                let was_live = existing.is_live;
+                let prev_liveness =
+                    std::mem::replace(&mut existing.liveness, PoolLiveness::Stopped);
                 *existing = candidate;
-                existing.is_live |= was_live;
+                existing.liveness = prev_liveness;
             }
             None => {
                 by_guid.insert(guid, candidate);
@@ -136,27 +232,37 @@ pub fn discover_local_pools(run_dir: &Path, host_config_dirs: &[PathBuf]) -> Vec
             };
             let admin_sock = dir.join(ADMIN_SOCK_FILENAME);
             let mon_sock = dir.join(MON_SOCK_FILENAME);
-            let is_live = socket_answers_ping_read_only(&admin_sock, &mon_sock);
+            let liveness = probe_pool_liveness(&admin_sock, &mon_sock);
             if let Some(existing) = by_guid.get_mut(&guid) {
-                existing.is_live |= is_live;
-                if is_live {
-                    existing.admin_sock = admin_sock;
-                    existing.mon_sock = mon_sock;
-                    existing.pool_name = rmeta.pool_name.clone();
-                    existing.runtime_meta = Some(rmeta);
-                } else if existing.runtime_meta.is_none() {
-                    existing.admin_sock = admin_sock;
-                    existing.mon_sock = mon_sock;
-                    existing.runtime_meta = Some(rmeta);
+                match (&existing.liveness, liveness) {
+                    (PoolLiveness::Stopped, next @ PoolLiveness::Unreachable(_))
+                    | (
+                        PoolLiveness::Stopped | PoolLiveness::Unreachable(_),
+                        next @ PoolLiveness::Live,
+                    ) => {
+                        existing.liveness = next;
+                        existing.admin_sock = admin_sock;
+                        existing.mon_sock = mon_sock;
+                        existing.pool_name = rmeta.pool_name.clone();
+                        existing.runtime_meta = Some(rmeta);
+                    }
+                    (PoolLiveness::Stopped, PoolLiveness::Stopped)
+                        if existing.runtime_meta.is_none() =>
+                    {
+                        existing.admin_sock = admin_sock;
+                        existing.mon_sock = mon_sock;
+                        existing.runtime_meta = Some(rmeta);
+                    }
+                    _ => {}
                 }
-            } else if is_live {
-                // Live unregistered pool running in this run_dir.
+            } else if !liveness.is_stopped() {
+                // Live or unreachable unregistered pool running in this run_dir.
                 by_guid.insert(
                     guid,
                     KnownPool {
                         pool_guid: guid,
                         pool_name: rmeta.pool_name.clone(),
-                        is_live: true,
+                        liveness,
                         runtime_meta: Some(rmeta),
                         admin_sock,
                         mon_sock,
@@ -229,31 +335,28 @@ fn apply_probed_pool_group(
     {
         entry.config_seqno = group.seqno;
         entry.config_epoch = group.epoch;
-        if entry.pool_name.is_empty() || !entry.is_live {
+        if entry.pool_name.is_empty() || entry.liveness.is_stopped() {
             entry.pool_name = group.meta.array_name.to_string();
         }
         entry.meta = Some(group.meta);
     }
     let (deduped_by_meta, unkeyed_count) =
         dedup_probed_member_paths(group.member_paths, has_holders);
-    if let Some(ref meta) = entry.meta {
-        let mut matched_active = 0usize;
-        for (mpu, path) in deduped_by_meta {
-            if let Some(m) = meta
-                .members
-                .iter()
-                .find(|m| m.meta_part_uuid.map(|u| u.as_guid()) == Some(mpu))
-            {
-                entry
-                    .member_paths
-                    .insert(m.part_uuid.as_guid(), path.display().to_string());
-                matched_active += 1;
-            }
+    let meta = entry.meta.as_ref().expect("entry.meta initialized above");
+    let mut matched_active = 0usize;
+    for (mpu, path) in deduped_by_meta {
+        if let Some(m) = meta
+            .members
+            .iter()
+            .find(|m| m.meta_part_uuid.map(|u| u.as_guid()) == Some(mpu))
+        {
+            entry
+                .member_paths
+                .insert(m.part_uuid.as_guid(), path.display().to_string());
+            matched_active += 1;
         }
-        entry.config_replica_count += matched_active + unkeyed_count;
-    } else {
-        entry.config_replica_count += deduped_by_meta.len() + unkeyed_count;
     }
+    entry.config_replica_count += matched_active + unkeyed_count;
 }
 
 /// Discover live, stopped local, and (when `scan_dir` is provided or readable as
@@ -283,7 +386,7 @@ pub fn discover_all_pools(
             let entry = pools.entry(guid).or_insert_with(|| KnownPool {
                 pool_guid: guid,
                 pool_name: String::new(),
-                is_live: false,
+                liveness: PoolLiveness::Stopped,
                 runtime_meta: None,
                 admin_sock: admin_sock_path(run_dir, guid),
                 mon_sock: mon_sock_path(run_dir, guid),
@@ -389,6 +492,21 @@ pub fn match_pool_in_list<'a>(
     }
 }
 
+fn require_live_pool(target: KnownPool) -> Result<KnownPool> {
+    match target.liveness {
+        PoolLiveness::Live => Ok(target),
+        PoolLiveness::Unreachable(err) => Err(anyhow::Error::from(err).context(format!(
+            "pool '{}' control socket is unreachable",
+            target.pool_name
+        ))),
+        PoolLiveness::Stopped => bail!(
+            "pool '{}' is not running (run `ferraid up {}` first)",
+            target.pool_name,
+            target.pool_name
+        ),
+    }
+}
+
 /// Resolve a live running pool from a pre-discovered pool slice.
 ///
 /// When `query.is_none() && allow_auto_single`, auto-picks the sole live pool
@@ -399,7 +517,7 @@ pub fn resolve_live_pool_from(
     allow_auto_single: bool,
 ) -> Result<KnownPool> {
     if query.is_none() && allow_auto_single {
-        let live_only: Vec<KnownPool> = pools.iter().filter(|p| p.is_live).cloned().collect();
+        let live_only: Vec<KnownPool> = pools.iter().filter(|p| p.is_live()).cloned().collect();
         if live_only.len() == 1 {
             return Ok(live_only.into_iter().next().unwrap());
         }
@@ -407,23 +525,11 @@ pub fn resolve_live_pool_from(
             return Ok(match_pool_in_list(&live_only, None, true)?.clone());
         }
         let target = match_pool_in_list(pools, None, true)?.clone();
-        ensure!(
-            target.is_live,
-            "pool '{}' is not running (run `ferraid up {}` first)",
-            target.pool_name,
-            target.pool_name
-        );
-        return Ok(target);
+        return require_live_pool(target);
     }
 
     let target = match_pool_in_list(pools, query, allow_auto_single)?.clone();
-    ensure!(
-        target.is_live,
-        "pool '{}' is not running (run `ferraid up {}` first)",
-        target.pool_name,
-        target.pool_name
-    );
-    Ok(target)
+    require_live_pool(target)
 }
 
 /// Resolve a live running pool's control sockets (`<run_dir>/pools/<guid>/{admin,mon}.sock`).
@@ -494,7 +600,7 @@ mod tests {
         KnownPool {
             pool_guid: guid,
             pool_name: String::new(),
-            is_live: false,
+            liveness: PoolLiveness::Stopped,
             runtime_meta: None,
             admin_sock: PathBuf::from("/run/ferraid/pools/demo/admin.sock"),
             mon_sock: PathBuf::from("/run/ferraid/pools/demo/mon.sock"),
@@ -628,5 +734,132 @@ mod tests {
 
         assert_eq!(entry.member_paths.len(), 5);
         assert_eq!(entry.config_replica_count, 5);
+    }
+
+    #[test]
+    fn apply_probed_pool_group_excludes_retired_replica_when_host_entry_is_newer() {
+        let (newer_meta, uuids) = five_member_meta();
+        let guid = newer_meta.array_guid.as_guid();
+
+        // Pre-populate entry with newer host ArrayMeta (seqno 5, epoch 3).
+        let mut entry = empty_known_pool(guid);
+        entry.pool_name = "demo".into();
+        entry.config_seqno = 5;
+        entry.config_epoch = 3;
+        entry.meta = Some(newer_meta.clone());
+
+        // Probed disk group is older (seqno 2, epoch 1) and still carries a retired member
+        // whose meta_part_uuid is absent from the newer host ArrayMeta.
+        let mut older_meta = newer_meta.clone();
+        let retired_pu = PayloadPartUuid::try_from(Guid([0x88; 16])).unwrap();
+        let retired_mu = MetaPartUuid::try_from(Guid([0x99; 16])).unwrap();
+        older_meta.members.push(MemberMeta::new_data(
+            retired_pu,
+            DataSlot::new(3).unwrap(),
+            MemberState::Ok,
+            16 << 20,
+            Some(retired_mu),
+        ));
+        let mut member_paths: Vec<(PathBuf, Option<Guid>)> = (0..5)
+            .map(|i| (PathBuf::from(format!("/dev/disk{i}")), Some(uuids[i].1)))
+            .collect();
+        member_paths.push((PathBuf::from("/dev/retired"), Some(retired_mu.as_guid())));
+
+        let older_group = ProbedPool {
+            array_guid: guid,
+            meta: older_meta,
+            seqno: 2,
+            epoch: 1,
+            member_paths,
+        };
+        apply_probed_pool_group(&mut entry, older_group, |_| false);
+
+        assert_eq!(entry.config_seqno, 5);
+        assert_eq!(entry.config_epoch, 3);
+        assert_eq!(entry.member_paths.len(), 5);
+        assert_eq!(entry.config_replica_count, 5);
+        assert!(!entry.member_paths.contains_key(&retired_pu.as_guid()));
+    }
+
+    #[test]
+    fn discover_local_pools_emits_single_config_copy_when_second_host_copy_is_zero_byte_or_wrong_guid()
+     {
+        use crate::test_support::tempdir;
+        use ferraid_core::config_store::{ConfigMirror, ReplicaId};
+        use ferraid_core::file_dev::FileDev;
+        use ferraid_datapath::disk::host_config::{create_or_ensure_config_img, host_config_path};
+
+        let tmp = tempdir();
+        let run_dir = tmp.path().join("run");
+        let dir_a = tmp.path().join("host-a");
+        let dir_b = tmp.path().join("host-b");
+        std::fs::create_dir_all(&run_dir).unwrap();
+
+        let (mut meta, _) = five_member_meta();
+        meta.config_placement = ConfigPlacement::Host;
+        meta.expected_host_replicas = 2;
+        for m in &mut meta.members {
+            m.meta_part_uuid = None;
+        }
+        let guid = meta.array_guid.as_guid();
+
+        let cfg_a = host_config_path(&dir_a.join(guid.to_hex()));
+        create_or_ensure_config_img(&cfg_a).unwrap();
+        smol::block_on(ConfigMirror::format(
+            vec![(FileDev::open(&cfg_a, true).unwrap(), ReplicaId::Host(0))],
+            meta.clone(),
+        ))
+        .unwrap();
+
+        // Second host dir has a 0-byte `config.img` -> MUST still emit SingleConfigCopy.
+        let cfg_b = host_config_path(&dir_b.join(guid.to_hex()));
+        std::fs::create_dir_all(cfg_b.parent().unwrap()).unwrap();
+        std::fs::write(&cfg_b, b"").unwrap();
+
+        let pools = discover_local_pools(&run_dir, &[dir_a.clone(), dir_b.clone()]);
+        assert_eq!(pools.len(), 1);
+        assert!(
+            pools[0]
+                .config_redundancy_warning
+                .as_deref()
+                .is_some_and(|w| w.contains("SingleConfigCopy")),
+            "1 valid + 1 0-byte host config.img must emit SingleConfigCopy, got: {:?}",
+            pools[0].config_redundancy_warning
+        );
+
+        // Second host dir has a valid ConfigPage for a DIFFERENT array_guid -> STILL SingleConfigCopy.
+        let mut other_meta = meta.clone();
+        other_meta.array_guid = PoolGuid::try_from(Guid([0xbb; 16])).unwrap();
+        other_meta.array_name = PoolName::new("other").unwrap();
+        create_or_ensure_config_img(&cfg_b).unwrap();
+        smol::block_on(ConfigMirror::format(
+            vec![(FileDev::open(&cfg_b, true).unwrap(), ReplicaId::Host(0))],
+            other_meta,
+        ))
+        .unwrap();
+
+        let pools_wrong = discover_local_pools(&run_dir, &[dir_a.clone(), dir_b.clone()]);
+        let target = pools_wrong
+            .iter()
+            .find(|p| p.pool_guid == guid)
+            .expect("target pool discovered");
+        assert!(
+            target
+                .config_redundancy_warning
+                .as_deref()
+                .is_some_and(|w| w.contains("SingleConfigCopy")),
+            "1 valid + 1 wrong-guid host copy must emit SingleConfigCopy, got: {:?}",
+            target.config_redundancy_warning
+        );
+
+        // Once dir_b holds a valid ConfigPage matching `guid`, SingleConfigCopy clears.
+        smol::block_on(ConfigMirror::format(
+            vec![(FileDev::open(&cfg_b, true).unwrap(), ReplicaId::Host(1))],
+            meta,
+        ))
+        .unwrap();
+        let pools_ok = discover_local_pools(&run_dir, &[dir_a, dir_b]);
+        assert_eq!(pools_ok.len(), 1);
+        assert_eq!(pools_ok[0].config_redundancy_warning, None);
     }
 }

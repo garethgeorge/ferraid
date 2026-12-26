@@ -1,5 +1,7 @@
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+#[cfg(any(test, feature = "test-utils"))]
+use std::path::Path;
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
 use ferraid_core::meta::{ArrayMeta, Guid, MemberRole, PayloadPartUuid};
@@ -38,7 +40,8 @@ pub struct RebindDiskOp<'a> {
 }
 
 struct PlannedRebind {
-    old_uuid: PayloadPartUuid,
+    role: MemberRole,
+    slot: u8,
     new_uuid: PayloadPartUuid,
     label: String,
     path: PathBuf,
@@ -46,22 +49,19 @@ struct PlannedRebind {
     outcome: Result<PlannedAction, PlanError>,
 }
 
-/// Resolve all target indices before mutating so simultaneous swaps
-/// (`data-0 -> B, data-1 -> A`) never overwrite an earlier rewrite.
-fn apply_rebind_uuids(
+/// Key updates by immutable `(role, slot)` so simultaneous swaps and 2-step
+/// chains never overwrite or collide on `part_uuid`.
+fn apply_rebinds(
     meta: &mut ArrayMeta,
-    pairs: impl Iterator<Item = (PayloadPartUuid, PayloadPartUuid)>,
+    pairs: impl Iterator<Item = (MemberRole, u8, PayloadPartUuid)>,
 ) {
-    let edits: Vec<(usize, PayloadPartUuid)> = pairs
-        .filter_map(|(old_uuid, new_uuid)| {
-            meta.members
-                .iter()
-                .position(|mm| mm.part_uuid == old_uuid)
-                .map(|idx| (idx, new_uuid))
-        })
-        .collect();
-    for (idx, new_uuid) in edits {
-        meta.members[idx].part_uuid = new_uuid;
+    for (role, slot, new_uuid) in pairs {
+        let mm = meta
+            .members
+            .iter_mut()
+            .find(|x| x.role() == role && x.slot() == slot)
+            .expect("pre-validated member (role, slot) present");
+        mm.part_uuid = new_uuid;
     }
 }
 
@@ -133,7 +133,8 @@ fn plan_rebind(
         impacts.extend(assessment.impacts);
         required.force |= assessment.required.force;
         planned.push(PlannedRebind {
-            old_uuid: member.part_uuid,
+            role: member.role(),
+            slot: member.slot(),
             new_uuid: probed.part_uuid,
             label: member.label(),
             path: new_path.clone(),
@@ -143,9 +144,9 @@ fn plan_rebind(
     }
 
     let mut preview = view.meta.clone();
-    apply_rebind_uuids(
+    apply_rebinds(
         &mut preview,
-        planned.iter().map(|p| (p.old_uuid, p.new_uuid)),
+        planned.iter().map(|p| (p.role, p.slot, p.new_uuid)),
     );
     preview
         .validate()
@@ -243,7 +244,7 @@ impl<'a> OfflineOp for RebindDiskOp<'a> {
             None,
             Vec::new(),
             "commit rebound member partition UUIDs",
-            |m| apply_rebind_uuids(m, planned.iter().map(|p| (p.old_uuid, p.new_uuid))),
+            |m| apply_rebinds(m, planned.iter().map(|p| (p.role, p.slot, p.new_uuid))),
         )?;
 
         drop(locks);
@@ -305,9 +306,10 @@ mod tests {
     use ferraid_core::parity::{DataSlot, ParityKind};
 
     #[test]
-    fn rebind_uuid_swap_updates_both_members_without_overwriting() {
+    fn rebind_uuid_swap_and_chain_update_by_immutable_slot() {
         let u0 = PayloadPartUuid::from_guid(Guid([0xA0; 16])).unwrap();
         let u1 = PayloadPartUuid::from_guid(Guid([0xB1; 16])).unwrap();
+        let u2 = PayloadPartUuid::from_guid(Guid([0xD3; 16])).unwrap();
         let up = PayloadPartUuid::from_guid(Guid([0xC2; 16])).unwrap();
         let mut meta = ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
@@ -338,11 +340,21 @@ mod tests {
             lineage: Vec::new(),
         };
 
-        apply_rebind_uuids(&mut meta, [(u0, u1), (u1, u0)].into_iter());
-
+        apply_rebinds(
+            &mut meta,
+            [(MemberRole::Data, 0, u1), (MemberRole::Data, 1, u0)].into_iter(),
+        );
         assert_eq!(meta.members[0].part_uuid, u1);
         assert_eq!(meta.members[1].part_uuid, u0);
         assert_eq!(meta.members[2].part_uuid, up);
+        meta.validate().unwrap();
+
+        apply_rebinds(
+            &mut meta,
+            [(MemberRole::Data, 0, u2), (MemberRole::Data, 1, u1)].into_iter(),
+        );
+        assert_eq!(meta.members[0].part_uuid, u2);
+        assert_eq!(meta.members[1].part_uuid, u1);
         meta.validate().unwrap();
     }
 }

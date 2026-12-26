@@ -8,7 +8,8 @@ use ferraid_datapath::disk::device::{
     open_inspect_backing,
 };
 use ferraid_datapath::disk::host_config::{
-    matches_pool_selector, resolve_host_config_dirs, scan_host_configs_in_dirs,
+    find_host_pool_name_collision, matches_pool_selector, resolve_host_config_dirs,
+    scan_host_configs_in_dirs,
 };
 use ferraid_datapath::disk::member_format::{WipeScope, wipe_member_slices_locked};
 use ferraid_datapath::disk::planner::{FingerprintTarget, fingerprint_plan};
@@ -46,15 +47,14 @@ fn plan_rename(view: &PoolView<'_>, new_name: &str) -> Result<(ActionPlan, PoolN
     view.require_ok_members_present(None)?;
     let old_name = view.meta.array_name.to_string();
     if old_name != new_name
-        && let Some((_, existing)) = scan_host_configs_in_dirs(view.host_config_dirs)
-            .into_iter()
-            .find(|(_, page)| {
-                page.meta.array_name == target_name && page.meta.array_guid != view.meta.array_guid
-            })
+        && let Some(existing_guid) = find_host_pool_name_collision(
+            view.host_config_dirs,
+            &target_name,
+            Some(view.meta.array_guid),
+        )
     {
         bail!(
-            "cannot rename pool '{old_name}' to '{new_name}': another local pool already uses that name (guid {})",
-            existing.meta.array_guid
+            "cannot rename pool '{old_name}' to '{new_name}': another local pool already uses that name (guid {existing_guid})"
         );
     }
     let fp = fingerprint_plan(

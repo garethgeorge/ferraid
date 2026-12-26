@@ -71,7 +71,11 @@ fn known(name: &str, guid_byte: u8, live: bool) -> KnownPool {
     KnownPool {
         pool_guid: g,
         pool_name: name.into(),
-        is_live: live,
+        liveness: if live {
+            PoolLiveness::Live
+        } else {
+            PoolLiveness::Stopped
+        },
         runtime_meta: None,
         admin_sock: PathBuf::from(format!("/run/ferraid/pools/{}/admin.sock", g.to_hex())),
         mon_sock: PathBuf::from(format!("/run/ferraid/pools/{}/mon.sock", g.to_hex())),
@@ -110,7 +114,11 @@ fn target_resolution_exact_prefix_ambiguous_and_auto_single() {
         match_pool_in_list(&single, None, true).unwrap().pool_name,
         "tank"
     );
-    assert!(match_pool_in_list(&single, None, false).is_err());
+    let req_err = match_pool_in_list(&single, None, false).unwrap_err();
+    assert!(
+        format!("{req_err:#}").contains("required"),
+        "expected required-arg error, got: {req_err:#}"
+    );
 
     // Exact name & unique prefix match.
     let pair = vec![p1.clone(), p2.clone()];
@@ -135,7 +143,31 @@ fn target_resolution_exact_prefix_ambiguous_and_auto_single() {
     );
 
     // Auto-select refused when >1 pool exists.
-    assert!(match_pool_in_list(&pair, None, true).is_err());
+    let multi_err = match_pool_in_list(&pair, None, true).unwrap_err();
+    let multi_msg = format!("{multi_err:#}");
+    assert!(
+        multi_msg.contains("multiple pools")
+            && multi_msg.contains("tank")
+            && multi_msg.contains("backup"),
+        "expected multiple-pools error listing both names, got: {multi_msg}"
+    );
+
+    // Duplicate exact pool names refuse and list both short_hex() GUIDs.
+    let p2_dup = KnownPool {
+        pool_name: "tank".into(),
+        ..p2
+    };
+    let dup_pair = vec![p1, p2_dup];
+    let dup_err = match_pool_in_list(&dup_pair, Some("tank"), false).unwrap_err();
+    let dup_msg = format!("{dup_err:#}");
+    let g1_short = g1.short_hex().to_string();
+    let g2_short = g2.short_hex().to_string();
+    assert!(
+        dup_msg.contains("multiple pools named 'tank'")
+            && dup_msg.contains(&g1_short)
+            && dup_msg.contains(&g2_short),
+        "duplicate pool-name refusal must list both short_hex() GUIDs, got: {dup_msg}"
+    );
 }
 
 #[test]
@@ -280,13 +312,48 @@ fn pool_service_refuses_foreign_pool_and_held_lock_with_exit_3() {
     let _held = PoolLockGuard::acquire(&lock_path).unwrap();
     let mut locked_cfg = PoolServiceConfig::for_pool("guardpool");
     locked_cfg.run_dir = Some(run_dir.clone());
-    locked_cfg.host_config_dirs = vec![orig_host];
-    locked_cfg.devices = vec![d0, p0];
+    locked_cfg.host_config_dirs = vec![orig_host.clone()];
+    locked_cfg.devices = vec![d0.clone(), p0.clone()];
     let err2 = PoolService::run(locked_cfg).unwrap_err();
     assert_eq!(
         classify_error_exit(&err2),
         ExitClass::Conflict.code(),
         "err: {err2:#}"
+    );
+    drop(_held);
+
+    // 3. Scan-mode foreign pool refusal (no explicit --device, discovered via --scan-dir).
+    let scan_dir = dir.path().join("scan_foreign");
+    std::fs::create_dir_all(&scan_dir).unwrap();
+    let (_fd0, _fp0, frep) =
+        format_two_disk_pool(&scan_dir, &dir.path().join("f_orig"), "scanfor", 20 << 20);
+    let mut scan_foreign_cfg = PoolServiceConfig::for_pool("scanfor");
+    scan_foreign_cfg.run_dir = Some(run_dir.clone());
+    scan_foreign_cfg.host_config_dirs = vec![orig_host.clone()];
+    scan_foreign_cfg.scan_dir = Some(scan_dir);
+    let scan_err = PoolService::run(scan_foreign_cfg).unwrap_err();
+    let scan_cls = classify_error(&scan_err);
+    assert_eq!(
+        scan_cls.exit_class,
+        ExitClass::Conflict,
+        "err: {scan_err:#}"
+    );
+    assert_eq!(
+        scan_cls.error.conflict,
+        Some(ConflictReason::ForeignPoolNotImported {
+            pool_guid: frep.array_guid,
+        })
+    );
+
+    // 4. Wrong --device pool selector mismatch refused before opening/locking pool.
+    let mut mismatch_cfg = PoolServiceConfig::for_pool("wrongpool");
+    mismatch_cfg.run_dir = Some(run_dir);
+    mismatch_cfg.host_config_dirs = vec![orig_host];
+    mismatch_cfg.devices = vec![d0, p0];
+    let mismatch_err = PoolService::run(mismatch_cfg).unwrap_err();
+    assert!(
+        format!("{mismatch_err:#}").contains("belong to pool 'guardpool'"),
+        "expected wrong-device pool mismatch error, got: {mismatch_err:#}"
     );
 }
 
@@ -381,17 +448,27 @@ fn pool_ipc_handler_roles_actions_stopping_gate_and_dead_coord() {
     // 2. Scrub/Verify + JobControl + online PreviewPlan -> Execute DiskFail.
     assert!(matches!(
         handler.handle(SocketRole::Admin, RpcRequest::Scrub { verify_only: true }),
-        HandlerAction::Reply(RpcResponse::Accepted {
-            job: Some(OpKind::Verify)
-        })
+        HandlerAction::Reply(RpcResponse::Accepted { job: Some(job) })
+            if job.kind == OpKind::Verify && job.boot_id == boot.boot_id && job.job_id >= 1
     ));
-    let _ = handler.handle(
+    let jc_reply = handler.handle(
         SocketRole::Admin,
         RpcRequest::JobControl {
             op: OpKind::Verify,
             action: JobAction::Cancel,
         },
     );
+    match jc_reply {
+        HandlerAction::Reply(RpcResponse::Ok)
+        | HandlerAction::Reply(RpcResponse::Error {
+            code: RpcErrorCode::NotFound | RpcErrorCode::InvalidState,
+            ..
+        }) => {}
+        HandlerAction::Reply(other) => {
+            panic!("expected Ok or NotFound/InvalidState cancelling Verify, got {other:?}")
+        }
+        _ => panic!("expected Reply action cancelling Verify"),
+    }
     let fail_action = PlanAction::DiskFail {
         disk: "data-0".into(),
     };
@@ -493,10 +570,16 @@ fn pool_ipc_handler_roles_actions_stopping_gate_and_dead_coord() {
             confirm: ConfirmFlags::default(),
         },
     ] {
-        assert!(matches!(
-            handler.handle(SocketRole::Admin, req),
-            HandlerAction::Reply(RpcResponse::Error { .. })
-        ));
+        assert!(
+            matches!(
+                handler.handle(SocketRole::Admin, req),
+                HandlerAction::Reply(RpcResponse::Error {
+                    code: RpcErrorCode::Internal,
+                    ..
+                })
+            ),
+            "dead coordinator request must return RpcErrorCode::Internal"
+        );
     }
 }
 
@@ -690,7 +773,12 @@ fn cmd_up_with_outcome_refuses_foreign_live_unknown_and_overrides_before_systemc
     missing.run_dir = Some(run_dir.clone());
     missing.host_config_dirs = vec![local_host.clone()];
     missing.scan_dir = Some(scan_dir.clone());
-    assert!(cmd_up_with_outcome(missing, |_, _| panic!("systemctl must not be invoked")).is_err());
+    let missing_err =
+        cmd_up_with_outcome(missing, |_, _| panic!("systemctl must not be invoked")).unwrap_err();
+    assert!(
+        format!("{missing_err:#}").contains("not found"),
+        "expected NotFound error for missing pool, got: {missing_err:#}"
+    );
 
     // 4. Every non-systemd runtime override flag refused before systemctl.
     type ConfigMutator = Box<dyn FnOnce(&mut PoolServiceConfig)>;
@@ -709,8 +797,11 @@ fn cmd_up_with_outcome_refuses_foreign_live_unknown_and_overrides_before_systemc
         cfg.scan_dir = Some(scan_dir.clone());
         mutate(&mut cfg);
         let mut started = false;
-        let res = cmd_up_with_outcome(cfg, |_, _| started = true);
-        assert!(res.is_err(), "expected runtime override refusal");
+        let err = cmd_up_with_outcome(cfg, |_, _| started = true).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("--foreground"),
+            "override refusal must mention --foreground, got: {err:#}"
+        );
         assert!(!started, "on_starting must not run on refused override");
     }
 }
@@ -1129,7 +1220,7 @@ fn discover_pools_merges_by_seqno_and_epoch_and_preserves_is_live() {
     assert_eq!(discovered[0].config_seqno, 2);
     assert!(discovered[0].config_epoch >= 2);
     assert!(
-        discovered[0].is_live,
+        discovered[0].is_live(),
         "stale duplicate runtime entry must NOT clobber is_live=true"
     );
     assert_eq!(discovered[0].mon_sock, mon_sock);
@@ -1320,7 +1411,15 @@ fn down_pool_covers_fake_uds_outcomes_and_not_running_paths() {
         |_, _| {},
     )
     .unwrap();
-    assert!(matches!(out, DownOutcome::MountedVdevs { .. }));
+    match out {
+        DownOutcome::MountedVdevs(refusal) => {
+            assert_eq!(refusal.pool_name, "downpool");
+            assert_eq!(refusal.vdevs.len(), 1);
+            assert_eq!(refusal.vdevs[0].0, "data-0");
+            assert!(refusal.vdevs[0].1.is_empty());
+        }
+        other => panic!("expected MountedVdevs, got {other:?}"),
+    }
     srv.shutdown().unwrap();
 
     // 3. Other Conflict -> Conflict exit class.
@@ -1355,32 +1454,42 @@ fn down_pool_covers_fake_uds_outcomes_and_not_running_paths() {
         _ => RpcResponse::Pong,
     })
     .unwrap();
+    let stop_err = down_pool(
+        "downpool",
+        false,
+        2,
+        Some(&run_dir),
+        std::slice::from_ref(&host_dir),
+        None,
+        |_, _| {},
+    )
+    .unwrap_err();
     assert!(
-        down_pool(
-            "downpool",
-            false,
-            2,
-            Some(&run_dir),
-            std::slice::from_ref(&host_dir),
-            None,
-            |_, _| {},
-        )
-        .is_err()
+        matches!(
+            stop_err.downcast_ref::<crate::control::ipc::RpcClientError>(),
+            Some(crate::control::ipc::RpcClientError::Rpc {
+                code: RpcErrorCode::Internal,
+                message,
+            }) if message == "stop err"
+        ),
+        "expected RpcClientError::Rpc(Internal), got: {stop_err:#}"
     );
     srv.shutdown().unwrap();
 
     let srv = ipc::serve_fn(&admin_sock, |_| RpcResponse::Pong).unwrap();
+    let unexp_err = down_pool(
+        "downpool",
+        false,
+        2,
+        Some(&run_dir),
+        std::slice::from_ref(&host_dir),
+        None,
+        |_, _| {},
+    )
+    .unwrap_err();
     assert!(
-        down_pool(
-            "downpool",
-            false,
-            2,
-            Some(&run_dir),
-            std::slice::from_ref(&host_dir),
-            None,
-            |_, _| {},
-        )
-        .is_err()
+        format!("{unexp_err:#}").contains("unexpected RPC response to Stop"),
+        "expected unexpected-response error, got: {unexp_err:#}"
     );
     srv.shutdown().unwrap();
 
@@ -1476,17 +1585,19 @@ fn down_pool_covers_fake_uds_outcomes_and_not_running_paths() {
         _ => RpcResponse::Pong,
     })
     .unwrap();
+    let failed_err = down_pool(
+        "downpool",
+        false,
+        2,
+        Some(&run_dir),
+        std::slice::from_ref(&host_dir),
+        None,
+        |_, _| {},
+    )
+    .unwrap_err();
     assert!(
-        down_pool(
-            "downpool",
-            false,
-            2,
-            Some(&run_dir),
-            std::slice::from_ref(&host_dir),
-            None,
-            |_, _| {},
-        )
-        .is_err()
+        format!("{failed_err:#}").contains("boom"),
+        "expected StopFailed 'boom' error, got: {failed_err:#}"
     );
     srv.shutdown().unwrap();
 
@@ -1503,17 +1614,19 @@ fn down_pool_covers_fake_uds_outcomes_and_not_running_paths() {
         _ => RpcResponse::Pong,
     })
     .unwrap();
+    let timeout_err = down_pool(
+        "downpool",
+        false,
+        0,
+        Some(&run_dir),
+        std::slice::from_ref(&host_dir),
+        None,
+        |_, _| {},
+    )
+    .unwrap_err();
     assert!(
-        down_pool(
-            "downpool",
-            false,
-            0,
-            Some(&run_dir),
-            std::slice::from_ref(&host_dir),
-            None,
-            |_, _| {},
-        )
-        .is_err()
+        format!("{timeout_err:#}").contains("timed out after 0s"),
+        "expected 'timed out after 0s' error, got: {timeout_err:#}"
     );
     srv.shutdown().unwrap();
 }
@@ -1671,6 +1784,390 @@ fn cleanup_orphan_runtime_handles_corrupt_v2_and_stale_hash_ublk_json() {
     assert!(!ublk_path.exists());
     assert!(!meta_path.exists());
     assert!(!by_ferraid.join("orphantest").exists());
+
+    // (d) Wave 1 follow-up: cleanup_orphan_runtime_with_backend uses
+    //     `remove_pool_symlinks_for_pool` so cleaning up Pool A preserves
+    //     active symlinks owned by a different pool sharing the same name.
+    let dev_d = seed_quiesced();
+    let other_guid = Guid([0xee; 16]);
+    let other_dir = by_ferraid.join("orphantest");
+    ferraid_datapath::disk::pool_lock::remove_pool_symlinks_for_pool(
+        &by_ferraid,
+        "orphantest",
+        &guid.to_hex(),
+    )
+    .unwrap();
+    std::fs::create_dir_all(&other_dir).unwrap();
+    std::fs::write(
+        other_dir.join(".pool_guid"),
+        format!("{}\n", other_guid.to_hex()),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("/dev/ublkb77", other_dir.join("data-0")).unwrap();
+    {
+        let lock = PoolLockGuard::acquire(&lock_path).unwrap();
+        let deleted = cleanup_orphan_runtime_with_backend(
+            &run_dir,
+            guid,
+            "orphantest",
+            Some(&by_ferraid),
+            &lock,
+            mock.as_ref(),
+        )
+        .unwrap();
+        assert_eq!(deleted, Some(1));
+    }
+    assert!(mock.get(dev_d).is_none());
+    assert_eq!(
+        std::fs::read_link(other_dir.join("data-0")).unwrap(),
+        PathBuf::from("/dev/ublkb77"),
+        "cleanup for Pool A must preserve Pool B's symlinks when .pool_guid differs"
+    );
+}
+
+#[test]
+fn down_pool_rejects_disconnect_without_complete_for_orphaned_locked_and_missed_stop_failed() {
+    use ferraid_proto::rpc::{WireRequest, WireResponse};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    /// Spawn a deterministic raw UDS mock server handling:
+    /// 1. `Ping` -> `Pong` (for `discover_local_pools`)
+    /// 2. `Events(None, ..)` -> `Events { latest_seq: 1 }`
+    /// 3. `Stop` -> `Accepted`
+    ///
+    /// Then either drops the socket before replying (`unlink_before_reply = true`,
+    /// yielding `NotRunning`) or accepts the next `Events` connection and closes
+    /// it with immediate EOF (`unlink_before_reply = false`, yielding `Disconnected`).
+    fn spawn_disconnecting_stop_mock(
+        sock_path: PathBuf,
+        unlink_before_reply: bool,
+    ) -> std::thread::JoinHandle<()> {
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        std::thread::spawn(move || {
+            let handle_one = |stream: std::os::unix::net::UnixStream| {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let wire: WireRequest = serde_json::from_str(line.trim_end()).unwrap();
+                let resp = match wire.req {
+                    RpcRequest::Ping => RpcResponse::Pong,
+                    RpcRequest::Events { .. } => RpcResponse::Events {
+                        events: Vec::new(),
+                        latest_seq: 1,
+                        missed: 0,
+                        boot_id: 1,
+                    },
+                    RpcRequest::Stop { .. } => {
+                        if unlink_before_reply {
+                            let _ = std::fs::remove_file(&sock_path);
+                        }
+                        RpcResponse::Accepted { job: None }
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                };
+                let mut out = serde_json::to_vec(&WireResponse::new(wire.id, resp)).unwrap();
+                out.push(b'\n');
+                let mut writer = stream;
+                writer.write_all(&out).unwrap();
+                writer.flush().unwrap();
+            };
+
+            // 1. Ping, 2. initial Events cursor, 3. Stop.
+            for _ in 0..3 {
+                let (stream, _) = listener.accept().unwrap();
+                handle_one(stream);
+            }
+            if !unlink_before_reply {
+                // 4. Accept the client's Stop-wait Events poll and close immediately (EOF)
+                //    without emitting StopPhase::Complete (simulates StopFailed emitted into
+                //    in-memory ring then socket closed before client poll).
+                let (stream, _) = listener.accept().unwrap();
+                drop(stream);
+            }
+            drop(listener);
+            let _ = std::fs::remove_file(&sock_path);
+        })
+    }
+
+    let tmp = short_tempdir();
+    let run_dir = tmp.path().join("run");
+    let host_dir = tmp.path().join("pools");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let guid = Guid([0x74; 16]);
+    seed_external_host_pool(&host_dir, "dropstop", guid);
+    write_test_runtime_meta(&run_dir, guid, "dropstop", std::process::id());
+    let admin_sock = admin_sock_path(&run_dir, guid);
+    let ublk_path = ublk_json_path(&run_dir, guid);
+    let lock_path = pool_lock_path(&run_dir, guid);
+
+    // 1. Socket drops without Complete while `ublk.json` exists -> OrphanedRuntime (non-zero).
+    write_ublk_table(
+        &ublk_path,
+        &UblkRecoveryTable {
+            schema_version: UBLK_TABLE_SCHEMA_VERSION,
+            pool_guid: guid.to_hex(),
+            config_hash: "aa".repeat(16),
+            recovery_reissue: true,
+            devices: vec![UblkDeviceEntry {
+                label: "data-0".into(),
+                dev_id: 5,
+                size_bytes: 1 << 20,
+            }],
+        },
+    )
+    .unwrap();
+    let j1 = spawn_disconnecting_stop_mock(admin_sock.clone(), true);
+    let err1 = down_pool(
+        "dropstop",
+        false,
+        2,
+        Some(&run_dir),
+        std::slice::from_ref(&host_dir),
+        None,
+        |_, _| {},
+    )
+    .unwrap_err();
+    j1.join().unwrap();
+    assert!(
+        matches!(
+            err1.downcast_ref::<StopOutcomeUnknown>(),
+            Some(StopOutcomeUnknown::OrphanedRuntime { .. })
+        ),
+        "expected StopOutcomeUnknown::OrphanedRuntime, got: {err1:#}"
+    );
+    assert_eq!(classify_error(&err1).exit_class, ExitClass::Error);
+    let _ = std::fs::remove_file(&ublk_path);
+
+    // 2. Socket drops without Complete while `pool.lock` is still held -> WorkerStillRunning.
+    let held_lock = PoolLockGuard::acquire(&lock_path).unwrap();
+    let j2 = spawn_disconnecting_stop_mock(admin_sock.clone(), false);
+    let err2 = down_pool(
+        "dropstop",
+        false,
+        2,
+        Some(&run_dir),
+        std::slice::from_ref(&host_dir),
+        None,
+        |_, _| {},
+    )
+    .unwrap_err();
+    j2.join().unwrap();
+    assert!(
+        matches!(
+            err2.downcast_ref::<StopOutcomeUnknown>(),
+            Some(StopOutcomeUnknown::WorkerStillRunning { .. })
+        ),
+        "expected StopOutcomeUnknown::WorkerStillRunning, got: {err2:#}"
+    );
+    assert_eq!(classify_error(&err2).exit_class, ExitClass::Error);
+    drop(held_lock);
+
+    // 3. Server emits StopFailed and closes socket before client poll (even when
+    //    `pool.lock` is released and `ublk.json` is absent) -> DisconnectedWithoutComplete
+    //    (non-zero error, NEVER Ok(Stopped)).
+    let j3 = spawn_disconnecting_stop_mock(admin_sock, false);
+    let err3 = down_pool(
+        "dropstop",
+        false,
+        2,
+        Some(&run_dir),
+        std::slice::from_ref(&host_dir),
+        None,
+        |_, _| {},
+    )
+    .unwrap_err();
+    j3.join().unwrap();
+    assert!(
+        matches!(
+            err3.downcast_ref::<StopOutcomeUnknown>(),
+            Some(StopOutcomeUnknown::DisconnectedWithoutComplete { .. })
+        ),
+        "expected StopOutcomeUnknown::DisconnectedWithoutComplete, got: {err3:#}"
+    );
+    assert_eq!(classify_error(&err3).exit_class, ExitClass::Error);
+}
+
+#[test]
+fn probe_discovery_and_down_preserve_unreachable_liveness_for_stalled_protocol_and_perm_denied() {
+    use crate::control::ipc::RpcClientError;
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+
+    let tmp = short_tempdir();
+    let run_dir = tmp.path().join("run");
+    let host_dir = tmp.path().join("pools");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::create_dir_all(&host_dir).unwrap();
+
+    // 1. Stalled socket (>500ms) -> PoolLiveness::Unreachable(Timeout), NOT Stopped,
+    //    both for registered pools and unregistered pools, and `down_pool(force=false)`
+    //    propagates Timeout while `down_pool(force=true)` stays safe via PoolLockGuard.
+    let stalled_guid = Guid([0x85; 16]);
+    seed_external_host_pool(&host_dir, "stalledpool", stalled_guid);
+    write_test_runtime_meta(&run_dir, stalled_guid, "stalledpool", std::process::id());
+    let stalled_admin = admin_sock_path(&run_dir, stalled_guid);
+    let stalled_mon = mon_sock_path(&run_dir, stalled_guid);
+    let stalled_listener = UnixListener::bind(&stalled_admin).unwrap();
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    let stalled_thread = std::thread::spawn(move || {
+        stalled_listener.set_nonblocking(true).unwrap();
+        let mut held_streams = Vec::new();
+        while stop_rx.try_recv().is_err() {
+            if let Ok((stream, _)) = stalled_listener.accept() {
+                held_streams.push(stream);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(held_streams);
+    });
+
+    assert!(matches!(
+        probe_pool_liveness(&stalled_admin, &stalled_mon),
+        PoolLiveness::Unreachable(RpcClientError::Timeout)
+    ));
+
+    let discovered = discover_local_pools(&run_dir, std::slice::from_ref(&host_dir));
+    assert_eq!(discovered.len(), 1);
+    assert!(
+        matches!(
+            discovered[0].liveness,
+            PoolLiveness::Unreachable(RpcClientError::Timeout)
+        ),
+        "stalled pool must be Unreachable(Timeout), got: {:?}",
+        discovered[0].liveness
+    );
+
+    // Unregistered stalled pool (no host config) MUST still be discovered as Unreachable.
+    let empty_host = tmp.path().join("empty_host");
+    std::fs::create_dir_all(&empty_host).unwrap();
+    let unreg = discover_local_pools(&run_dir, std::slice::from_ref(&empty_host));
+    assert_eq!(unreg.len(), 1);
+    assert!(matches!(
+        unreg[0].liveness,
+        PoolLiveness::Unreachable(RpcClientError::Timeout)
+    ));
+
+    // `down_pool(..., force=false)` propagates Timeout instead of NotRunning.
+    let err_down = down_pool(
+        "stalledpool",
+        false,
+        1,
+        Some(&run_dir),
+        std::slice::from_ref(&host_dir),
+        None,
+        |_, _| {},
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err_down.downcast_ref::<RpcClientError>(),
+            Some(RpcClientError::Timeout)
+        ),
+        "expected Timeout, got: {err_down:#}"
+    );
+    assert_eq!(classify_error(&err_down).error.code, "timeout");
+
+    // `down_pool(..., force=true)` acquires PoolLockGuard first so a live wedged worker
+    // holding `pool.lock` is never clobbered.
+    let lock_path = pool_lock_path(&run_dir, stalled_guid);
+    let _held = PoolLockGuard::acquire(&lock_path).unwrap();
+    let err_force = down_pool(
+        "stalledpool",
+        true,
+        1,
+        Some(&run_dir),
+        std::slice::from_ref(&host_dir),
+        None,
+        |_, _| {},
+    )
+    .unwrap_err();
+    assert!(
+        err_force.downcast_ref::<PoolLockedError>().is_some(),
+        "down --force on locked unreachable pool must fail with PoolLockedError, got: {err_force:#}"
+    );
+    assert_eq!(classify_error(&err_force).exit_class, ExitClass::Conflict);
+    drop(_held);
+
+    let _ = stop_tx.send(());
+    stalled_thread.join().unwrap();
+    let _ = std::fs::remove_file(&stalled_admin);
+
+    // 2. Malformed protocol response -> PoolLiveness::Unreachable(Protocol).
+    let proto_guid = Guid([0x86; 16]);
+    write_test_runtime_meta(&run_dir, proto_guid, "protopool", std::process::id());
+    let proto_admin = admin_sock_path(&run_dir, proto_guid);
+    let proto_mon = mon_sock_path(&run_dir, proto_guid);
+    let proto_listener = UnixListener::bind(&proto_admin).unwrap();
+    let proto_thread = std::thread::spawn(move || {
+        let (mut stream, _) = proto_listener.accept().unwrap();
+        let _ = stream.write_all(b"not-valid-json\n");
+        let _ = stream.flush();
+    });
+    assert!(matches!(
+        probe_pool_liveness(&proto_admin, &proto_mon),
+        PoolLiveness::Unreachable(RpcClientError::Protocol(_))
+    ));
+    proto_thread.join().unwrap();
+    let _ = std::fs::remove_file(&proto_admin);
+
+    // 3. Inaccessible socket (non-root only, since euid == 0 bypasses socket perms) ->
+    //    PoolLiveness::Unreachable(PermissionDenied) and `down_pool(force=false)` propagates it.
+    if !is_root() {
+        let denied_guid = Guid([0x87; 16]);
+        seed_external_host_pool(&host_dir, "deniedpool", denied_guid);
+        write_test_runtime_meta(&run_dir, denied_guid, "deniedpool", std::process::id());
+        let denied_admin = admin_sock_path(&run_dir, denied_guid);
+        let denied_mon = mon_sock_path(&run_dir, denied_guid);
+        let _denied_listener = UnixListener::bind(&denied_admin).unwrap();
+
+        struct RestoreMode(PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+        let _restore = RestoreMode(denied_admin.clone());
+        std::fs::set_permissions(&denied_admin, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        assert!(matches!(
+            probe_pool_liveness(&denied_admin, &denied_mon),
+            PoolLiveness::Unreachable(RpcClientError::PermissionDenied { .. })
+        ));
+        let discovered = discover_local_pools(&run_dir, std::slice::from_ref(&host_dir));
+        let denied = discovered
+            .iter()
+            .find(|p| p.pool_guid == denied_guid)
+            .expect("denied pool discovered");
+        assert!(matches!(
+            denied.liveness,
+            PoolLiveness::Unreachable(RpcClientError::PermissionDenied { .. })
+        ));
+
+        let err_denied = down_pool(
+            "deniedpool",
+            false,
+            1,
+            Some(&run_dir),
+            std::slice::from_ref(&host_dir),
+            None,
+            |_, _| {},
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err_denied.downcast_ref::<RpcClientError>(),
+                Some(RpcClientError::PermissionDenied { .. })
+            ),
+            "expected PermissionDenied, got: {err_denied:#}"
+        );
+        assert_eq!(
+            classify_error(&err_denied).rpc_code,
+            RpcErrorCode::PermissionDenied
+        );
+    }
 }
 
 #[test]
@@ -1741,6 +2238,8 @@ fn recovery_banner_sd_status_and_dedup_granule_progress_tracker() {
     //    and suppresses identical repeated ticks.
     let mut tracker = RecoveryProgressTracker::default();
     let wrap = |r: RecoveryReport| OpProgress {
+        boot_id: 1,
+        job_id: 1,
         snapshot: LiveJobSnapshot::Recovery(r),
         elapsed_ms: 1_000,
         rate: WindowedRate::default(),
@@ -1811,4 +2310,73 @@ fn recovery_banner_sd_status_and_dedup_granule_progress_tracker() {
         }
     );
     assert_eq!(legacy_tracker.next_tick(&legacy_op, 65536, 1 << 30), None);
+}
+
+#[test]
+fn discover_local_pools_tracks_rebuild_pending_only_for_matching_failed_member() {
+    use ferraid_core::config_store::{ConfigMirror, ReplicaId};
+    use ferraid_core::meta::{MemberRole, PoolGuid};
+    use ferraid_core::rebuild_state::RebuildState;
+    use ferraid_datapath::disk::host_config::create_or_ensure_config_img;
+    use ferraid_datapath::disk::rebuild_state::{rebuild_state_path, write_rebuild_state};
+
+    let run_dir_guard = short_tempdir();
+    let dir = tempdir();
+    let host_dir = dir.path().join("host");
+    std::fs::create_dir_all(&host_dir).unwrap();
+
+    let (d0, p0, rep) = format_two_disk_pool(dir.path(), &host_dir, "rpending", 16 << 20);
+    let _ = (d0, p0);
+    let guid = rep.array_guid;
+    let pool_guid = PoolGuid::try_from(guid).unwrap();
+
+    // Open host config and mark data-0 as Failed (seqno 2).
+    let cfg_path = host_config_paths_for_pool(std::slice::from_ref(&host_dir), guid)[0].clone();
+    create_or_ensure_config_img(&cfg_path).unwrap();
+    let dev = FileDev::open_locked(&cfg_path).unwrap();
+    let (mut mirror, _) = smol::block_on(ConfigMirror::<FileDev>::assemble(
+        vec![(dev, ReplicaId::Host(0))],
+        Some(&pool_guid),
+    ))
+    .unwrap();
+    let d0_part = mirror.current().members[0].part_uuid;
+    let p0_part = mirror.current().members[1].part_uuid;
+
+    let rpath = rebuild_state_path(&host_dir, &guid.to_hex());
+    let mk_state = |array_guid: PoolGuid, member_role: MemberRole, old_part_uuid| RebuildState {
+        array_guid,
+        member_role,
+        clean_pause: false,
+        old_part_uuid,
+        new_part_uuid: old_part_uuid,
+        new_meta_part_uuid: None,
+        new_intent_part_uuid: None,
+        cursor_granule: 0,
+        parity_epoch: 0,
+    };
+
+    // 1. RebuildState matching an Ok member -> rebuild_pending == false.
+    write_rebuild_state(&rpath, &mk_state(pool_guid, MemberRole::Data, d0_part)).unwrap();
+    let pools = discover_local_pools(run_dir_guard.path(), std::slice::from_ref(&host_dir));
+    assert_eq!(pools.len(), 1);
+    assert!(!pools[0].rebuild_pending);
+
+    // 2. Mark data-0 Failed -> matching RebuildState sets rebuild_pending == true.
+    smol::block_on(mirror.update(|m| {
+        m.members[0].state = MemberState::Failed;
+    }))
+    .unwrap();
+    let pools = discover_local_pools(run_dir_guard.path(), std::slice::from_ref(&host_dir));
+    assert!(pools[0].rebuild_pending);
+
+    // 3. Mismatched array_guid -> rebuild_pending == false.
+    let other_guid = PoolGuid::try_from(Guid([0xef; 16])).unwrap();
+    write_rebuild_state(&rpath, &mk_state(other_guid, MemberRole::Data, d0_part)).unwrap();
+    let pools = discover_local_pools(run_dir_guard.path(), std::slice::from_ref(&host_dir));
+    assert!(!pools[0].rebuild_pending);
+
+    // 4. Mismatched role/member (healthy parity-0) -> rebuild_pending == false.
+    write_rebuild_state(&rpath, &mk_state(pool_guid, MemberRole::Parity, p0_part)).unwrap();
+    let pools = discover_local_pools(run_dir_guard.path(), std::slice::from_ref(&host_dir));
+    assert!(!pools[0].rebuild_pending);
 }

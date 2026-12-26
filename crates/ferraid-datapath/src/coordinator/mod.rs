@@ -18,9 +18,7 @@ use anyhow::{Context, Result};
 use ferraid_core::array::{ArrayCore, DiskHealth};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::meta::{ArrayMeta, Guid, MemberRole, MemberState};
-use ferraid_proto::status::{
-    ArrayState, EventKind, FailureReason, JobOutcome, MetadataStatus, Severity,
-};
+use ferraid_proto::status::{ArrayState, EventKind, FailureReason, MetadataStatus, Severity};
 use ferraid_proto::telemetry::{
     DevIoClassHist, IoClass, LatencyHist, ObserveOutcome, TelemetrySampler,
 };
@@ -647,15 +645,12 @@ impl CoordState {
             if !self.jobs.recovery.running() && self.jobs.try_begin_idle_clear() {
                 let state = Rc::clone(self);
                 self.spawn(async move {
-                    let completed = run_idle_clear(&state.core, now_ms, DWELL_MS).await;
-                    let cleared = match completed.outcome {
-                        JobOutcome::IdleClear { cleared_regions } => cleared_regions,
-                        _ => 0,
-                    };
-                    let error = completed.error_message().map(str::to_string);
+                    let (cleared, terminal, duration_ms) =
+                        run_idle_clear(&state.core, now_ms, DWELL_MS).await;
+                    let error = terminal.error_message().map(str::to_string);
                     let has_error = error.is_some();
                     if cleared > 0 || has_error {
-                        state.jobs.finish_idle_clear(completed);
+                        state.jobs.finish_idle_clear(cleared, terminal, duration_ms);
                     } else {
                         state.jobs.release_idle_clear();
                     }
@@ -760,10 +755,9 @@ fn run(
         ArrayState::Recovering,
         boot.core.failed_disk_count(),
         n_parity,
-        boot.core.intent_degraded_count(),
     );
 
-    let jobs = JobRegistry::new(granule_size, region_size);
+    let jobs = JobRegistry::new(boot.boot_ctx.boot_id, granule_size, region_size);
     #[cfg(test)]
     if let Some(gate) = boot.boot_ctx.test_rebuild_gate.clone() {
         jobs.rebuild

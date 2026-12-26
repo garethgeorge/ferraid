@@ -306,22 +306,24 @@ fn multi_seed_config_mirror_chaos() {
                         });
                         mirror = m_rc.into_inner();
 
-                        match res {
-                            Err((
-                                Some(FailedReplica {
-                                    index: failed_idx,
-                                    id: ReplicaId::Disk(_),
-                                }),
-                                ConfigStoreError::Dev(_),
-                            )) => {
+                        match res.failed() {
+                            [
+                                (
+                                    Some(FailedReplica {
+                                        index: failed_idx,
+                                        id: ReplicaId::Disk(_),
+                                    }),
+                                    ConfigStoreError::Dev(_),
+                                ),
+                            ] => {
                                 assert_eq!(
-                                    failed_idx, victim_pos,
+                                    *failed_idx, victim_pos,
                                     "seed {seed} round {round}: wrong failing disk reported"
                                 );
                             }
-                            other => {
+                            _ => {
                                 panic!(
-                                    "seed {seed} round {round}: expected Dev error on {victim_pos}, got {other:?}"
+                                    "seed {seed} round {round}: expected Dev error on {victim_pos}, got {res:?}"
                                 );
                             }
                         }

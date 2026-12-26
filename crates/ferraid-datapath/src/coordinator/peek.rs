@@ -116,11 +116,11 @@ fn format_mirror_failures(failed: &[(PathBuf, String)]) -> String {
 /// [`CoreSnapshot`] versioning.
 pub(crate) struct TransitionTracker {
     last_array_state: Cell<ArrayState>,
-    last_failed_count: Cell<usize>,
-    last_reconciled_failed: Cell<usize>,
+    last_health_gen: Cell<u64>,
+    last_reconciled_health_gen: Cell<Option<u64>>,
     pending_failure_persist: Cell<bool>,
     last_intent_degraded: RefCell<Vec<bool>>,
-    last_intent_degraded_count: Cell<usize>,
+    last_intent_degraded_gen: Cell<u64>,
     last_mirror_failures: RefCell<Vec<(PathBuf, String)>>,
     snapshot_version: Cell<u64>,
 }
@@ -130,15 +130,16 @@ impl TransitionTracker {
         initial_state: ArrayState,
         initial_failed_count: usize,
         n_parity: usize,
-        initial_intent_degraded_count: usize,
     ) -> Self {
         Self {
             last_array_state: Cell::new(initial_state),
-            last_failed_count: Cell::new(initial_failed_count),
-            last_reconciled_failed: Cell::new(0),
+            last_health_gen: Cell::new(0),
+            // If boot starts with any failed member (e.g. missing dedicated
+            // intent partition on an `Ok` parity member), run one reconcile pass.
+            last_reconciled_health_gen: Cell::new((initial_failed_count == 0).then_some(0)),
             pending_failure_persist: Cell::new(false),
             last_intent_degraded: RefCell::new(vec![false; n_parity]),
-            last_intent_degraded_count: Cell::new(initial_intent_degraded_count),
+            last_intent_degraded_gen: Cell::new(0),
             last_mirror_failures: RefCell::new(Vec::new()),
             snapshot_version: Cell::new(0),
         }
@@ -150,28 +151,29 @@ impl TransitionTracker {
         next
     }
 
-    pub(crate) fn record_failed_count(&self, failed_count: usize) {
-        self.last_failed_count.set(failed_count);
+    pub(crate) fn record_health_gen(&self, health_gen: u64) {
+        self.last_health_gen.set(health_gen);
     }
 
-    pub(crate) fn failed_count_changed(&self, current_failed: usize) -> bool {
-        current_failed != self.last_failed_count.get()
+    pub(crate) fn health_gen_changed(&self, current_health_gen: u64) -> bool {
+        current_health_gen != self.last_health_gen.get()
     }
 
-    pub(crate) fn needs_failure_reconcile(&self, current_failed: usize) -> bool {
-        self.pending_failure_persist.get() || current_failed != self.last_reconciled_failed.get()
+    pub(crate) fn needs_failure_reconcile(&self, current_health_gen: u64) -> bool {
+        self.pending_failure_persist.get()
+            || self.last_reconciled_health_gen.get() != Some(current_health_gen)
     }
 
-    pub(crate) fn record_reconciled_failed_count(&self, failed_count: usize) {
-        self.last_reconciled_failed.set(failed_count);
+    pub(crate) fn record_reconciled_health_gen(&self, health_gen: u64) {
+        self.last_reconciled_health_gen.set(Some(health_gen));
     }
 
     pub(crate) fn set_pending_failure_persist(&self, pending: bool) {
         self.pending_failure_persist.set(pending);
     }
 
-    pub(crate) fn intent_degraded_count_changed(&self, current_degraded: usize) -> bool {
-        current_degraded != self.last_intent_degraded_count.get()
+    pub(crate) fn intent_degraded_gen_changed(&self, current_intent_gen: u64) -> bool {
+        current_intent_gen != self.last_intent_degraded_gen.get()
     }
 
     /// Re-evaluate `ArrayState`, update tracked state, and emit
@@ -209,6 +211,7 @@ impl TransitionTracker {
     pub(crate) fn sync_intent_degraded(
         &self,
         parity_names: &[String],
+        current_intent_gen: u64,
         is_degraded: impl Fn(usize) -> bool,
         peek: &PeekHandle,
     ) -> bool {
@@ -233,8 +236,7 @@ impl TransitionTracker {
             }
             prev[j] = now_deg;
         }
-        self.last_intent_degraded_count
-            .set(prev.iter().filter(|&&b| b).count());
+        self.last_intent_degraded_gen.set(current_intent_gen);
         changed
     }
 
@@ -273,6 +275,7 @@ impl CoordState {
             .collect();
         self.transitions.sync_intent_degraded(
             &parity_names,
+            self.core.intent_degraded_gen(),
             |j| self.core.parity_intent_degraded(j),
             &self.peek,
         );
@@ -422,11 +425,11 @@ impl CoordState {
         }
     }
 
-    /// Record the latest failed-disk count and publish a fresh [`CoreSnapshot`]
-    /// to [`PeekHandle`].
+    /// Record the latest health-transition generation and publish a fresh
+    /// [`CoreSnapshot`] to [`PeekHandle`].
     pub(super) fn publish_snapshot(&self) {
         self.transitions
-            .record_failed_count(self.core.failed_disk_count());
+            .record_health_gen(self.core.health_transition_gen());
         let version = self.transitions.next_snapshot_version();
         let snap = self.build_snapshot(version);
         self.peek.publish_snapshot(snap);
@@ -804,24 +807,26 @@ mod tests {
     #[test]
     fn transition_tracker_detects_state_intent_and_mirror_edges() {
         let peek = PeekHandle::new(dummy_snapshot(1));
-        let tracker = TransitionTracker::new(ArrayState::Recovering, 0, 2, 0);
+        let tracker = TransitionTracker::new(ArrayState::Recovering, 0, 2);
 
         assert_eq!(tracker.next_snapshot_version(), 1);
         assert_eq!(tracker.next_snapshot_version(), 2);
-        assert!(!tracker.failed_count_changed(0));
-        assert!(tracker.failed_count_changed(1));
-        tracker.record_failed_count(1);
-        assert!(!tracker.failed_count_changed(1));
+        assert!(!tracker.health_gen_changed(0));
+        assert!(tracker.health_gen_changed(1));
+        tracker.record_health_gen(1);
+        assert!(!tracker.health_gen_changed(1));
 
-        // Failure reconcile gate: healthy (0) skips; failure or pending retry triggers.
+        // Failure reconcile gate: healthy (gen 0) skips; transition or pending retry triggers.
         assert!(!tracker.needs_failure_reconcile(0));
         assert!(tracker.needs_failure_reconcile(1));
-        tracker.record_reconciled_failed_count(1);
+        tracker.record_reconciled_health_gen(1);
         assert!(!tracker.needs_failure_reconcile(1));
         tracker.set_pending_failure_persist(true);
         assert!(tracker.needs_failure_reconcile(1));
         tracker.set_pending_failure_persist(false);
         assert!(!tracker.needs_failure_reconcile(1));
+        // Subsequent monotonic generation always triggers even if failed count aliases.
+        assert!(tracker.needs_failure_reconcile(3));
 
         // State edge: Recovering -> Healthy -> Degraded (repeated Healthy is a no-op).
         assert!(tracker.sync_array_state(false, [DiskHealth::Healthy, DiskHealth::Healthy], &peek));
@@ -834,10 +839,10 @@ mod tests {
 
         // Intent degraded edge: emits once on false -> true transition.
         let names = vec!["p0".to_string(), "p1".to_string()];
-        assert!(tracker.sync_intent_degraded(&names, |j| j == 1, &peek));
-        assert!(!tracker.sync_intent_degraded(&names, |j| j == 1, &peek));
-        assert!(!tracker.intent_degraded_count_changed(1));
-        assert!(tracker.intent_degraded_count_changed(2));
+        assert!(tracker.sync_intent_degraded(&names, 1, |j| j == 1, &peek));
+        assert!(!tracker.sync_intent_degraded(&names, 1, |j| j == 1, &peek));
+        assert!(!tracker.intent_degraded_gen_changed(1));
+        assert!(tracker.intent_degraded_gen_changed(2));
 
         // Mirror failures: emits on new non-empty set, ignores repeats, quiet on clear.
         let fail1 = vec![(PathBuf::from("/mnt/usb"), "eio".into())];

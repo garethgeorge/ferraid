@@ -540,4 +540,24 @@ mod tests {
             SlotInspectStatus::Valid(ref d) if d.meta.array_name == "slot4-pool"
         ));
     }
+
+    #[test]
+    fn resolve_direct_path_handles_directory_with_and_without_config_img() {
+        let tmp = tempdir();
+        let empty_dir = tmp.path().join("empty");
+        fs::create_dir(&empty_dir).unwrap();
+        let err = resolve_direct_path(&empty_dir).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("does not contain config.img"),
+            "unexpected error: {err:#}"
+        );
+
+        let with_cfg = tmp.path().join("with-cfg");
+        let cfg_path = host_config_path(&with_cfg);
+        create_or_ensure_config_img(&cfg_path).unwrap();
+        let locs = resolve_direct_path(&with_cfg).unwrap();
+        assert_eq!(locs.len(), 1);
+        assert_eq!(locs[0].path, cfg_path);
+        assert_eq!(locs[0].kind, ConfigReplicaKind::ConfigImg);
+    }
 }

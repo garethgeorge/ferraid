@@ -234,6 +234,8 @@ fn status_outcome_flags_warnings_idle_clear_and_unrecoverable_granules() {
 
     let mut with_idle_err = base_status();
     with_idle_err.recent_jobs.push(CompletedJob {
+        boot_id: 1,
+        job_id: 2,
         outcome: JobOutcome::IdleClear { cleared_regions: 0 },
         terminal: JobTerminalState::Failed {
             message: "transient write error".into(),
@@ -245,6 +247,8 @@ fn status_outcome_flags_warnings_idle_clear_and_unrecoverable_granules() {
 
     let mut with_unrec = base_status();
     with_unrec.recent_jobs.push(CompletedJob {
+        boot_id: 1,
+        job_id: 1,
         outcome: JobOutcome::Recovery {
             report: ferraid_core::array::RecoveryReport {
                 progress: Progress {
@@ -271,6 +275,8 @@ fn status_outcome_flags_warnings_idle_clear_and_unrecoverable_granules() {
     let mut recovered_rebuild = base_status();
     recovered_rebuild.recent_jobs = vec![
         CompletedJob {
+            boot_id: 1,
+            job_id: 3,
             outcome: JobOutcome::Rebuild {
                 disk: "d1".into(),
                 dev_path: "/dev/sdf".into(),
@@ -291,6 +297,8 @@ fn status_outcome_flags_warnings_idle_clear_and_unrecoverable_granules() {
             finished_at_unix_ms: 200,
         },
         CompletedJob {
+            boot_id: 1,
+            job_id: 2,
             outcome: JobOutcome::Rebuild {
                 disk: "d1".into(),
                 dev_path: "/dev/sde".into(),
@@ -611,6 +619,8 @@ fn format_watch_plain_line_covers_healthy_degraded_rates_and_empty_ticks() {
         dev_p99_us: Some(1_200),
     };
     let scrub_ops = vec![OpProgress {
+        boot_id: 1,
+        job_id: 2,
         snapshot: LiveJobSnapshot::Scrub(ScrubReport {
             progress: Progress {
                 kind: OpKind::Scrub,
@@ -646,6 +656,8 @@ fn format_watch_plain_line_covers_healthy_degraded_rates_and_empty_ticks() {
 
     // 3. Degraded array with rebuild op lacking ETA yet.
     let degraded_ops = vec![OpProgress {
+        boot_id: 1,
+        job_id: 3,
         snapshot: LiveJobSnapshot::Rebuild(ferraid_core::array::RebuildReport {
             target: DiskRef::Data(0),
             progress: Progress {
@@ -722,6 +734,8 @@ fn format_pool_box_aborted_verify_and_plain_fancy_header_parity() {
     st.warnings
         .push(ferraid_proto::status::PoolWarning::UserRecoveryUnavailable);
     st.recent_jobs.push(CompletedJob {
+        boot_id: 1,
+        job_id: 2,
         outcome: JobOutcome::Verify {
             report: ferraid_core::array::VerifyReport {
                 progress: Progress {
@@ -742,6 +756,8 @@ fn format_pool_box_aborted_verify_and_plain_fancy_header_parity() {
         finished_at_unix_ms: 0,
     });
     st.recent_jobs.push(CompletedJob {
+        boot_id: 1,
+        job_id: 3,
         outcome: JobOutcome::IdleClear { cleared_regions: 0 },
         terminal: ferraid_proto::status::JobTerminalState::Interrupted,
         duration_ms: 250,
@@ -791,6 +807,8 @@ fn plain_status_is_strictly_ascii_with_full_content() {
         .push(ferraid_proto::status::PoolWarning::SingleConfigCopy { parity_count: 1 });
     st.intent_degraded_members = vec!["parity-0".into()];
     st.ops = vec![OpProgress {
+        boot_id: 1,
+        job_id: 3,
         snapshot: ferraid_proto::status::LiveJobSnapshot::Scrub(ferraid_core::array::ScrubReport {
             progress: Progress {
                 kind: OpKind::Scrub,
@@ -813,6 +831,8 @@ fn plain_status_is_strictly_ascii_with_full_content() {
         cancellable: true,
     }];
     st.recent_jobs = vec![CompletedJob {
+        boot_id: 1,
+        job_id: 2,
         outcome: JobOutcome::Scrub {
             report: ferraid_core::array::ScrubReport {
                 progress: Progress {
@@ -914,6 +934,8 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
             st.members[0].health = DiskHealth::Rebuilding;
         }
         st.ops.push(OpProgress {
+            boot_id: 1,
+            job_id: 1,
             snapshot: LiveJobSnapshot::Recovery(RecoveryReport {
                 progress: Progress {
                     kind: OpKind::Recovery,
@@ -936,6 +958,8 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
             cancellable: true,
         });
         st.ops.push(OpProgress {
+            boot_id: 1,
+            job_id: 2,
             snapshot: LiveJobSnapshot::Verify(VerifyReport {
                 progress: Progress {
                     kind: OpKind::Verify,
@@ -955,6 +979,8 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
             cancellable: true,
         });
         st.ops.push(OpProgress {
+            boot_id: 1,
+            job_id: 3,
             snapshot: LiveJobSnapshot::Scrub(ScrubReport {
                 progress: Progress {
                     kind: OpKind::Scrub,
@@ -975,12 +1001,16 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
         });
         st.recent_jobs = vec![
             CompletedJob {
+                boot_id: 1,
+                job_id: 4,
                 outcome: JobOutcome::IdleClear { cleared_regions: 5 },
                 terminal: JobTerminalState::Succeeded,
                 duration_ms: 100,
                 finished_at_unix_ms: 0,
             },
             CompletedJob {
+                boot_id: 1,
+                job_id: 5,
                 outcome: JobOutcome::Verify {
                     report: VerifyReport {
                         progress: Progress {
@@ -1063,6 +1093,8 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
     st.members[0].failure_reason = None;
     st.recent_jobs = vec![
         CompletedJob {
+            boot_id: 1,
+            job_id: 1,
             outcome: JobOutcome::Recovery {
                 report: RecoveryReport {
                     progress: Progress {
@@ -1085,6 +1117,8 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
             finished_at_unix_ms: 0,
         },
         CompletedJob {
+            boot_id: 1,
+            job_id: 2,
             outcome: JobOutcome::Recovery {
                 report: RecoveryReport {
                     progress: Progress {
@@ -1105,6 +1139,8 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
             finished_at_unix_ms: 0,
         },
         CompletedJob {
+            boot_id: 1,
+            job_id: 3,
             outcome: JobOutcome::Recovery {
                 report: RecoveryReport {
                     progress: Progress {
@@ -1125,6 +1161,8 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
             finished_at_unix_ms: 0,
         },
         CompletedJob {
+            boot_id: 1,
+            job_id: 4,
             outcome: JobOutcome::Scrub {
                 report: ScrubReport {
                     progress: Progress {
@@ -1145,6 +1183,8 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
             finished_at_unix_ms: 0,
         },
         CompletedJob {
+            boot_id: 1,
+            job_id: 5,
             outcome: JobOutcome::Scrub {
                 report: ScrubReport {
                     progress: Progress {
@@ -1167,6 +1207,8 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
             finished_at_unix_ms: 0,
         },
         CompletedJob {
+            boot_id: 1,
+            job_id: 6,
             outcome: JobOutcome::Verify {
                 report: VerifyReport {
                     progress: Progress {
@@ -1189,6 +1231,8 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
             finished_at_unix_ms: 0,
         },
         CompletedJob {
+            boot_id: 1,
+            job_id: 7,
             outcome: JobOutcome::Rebuild {
                 disk: "data-0".into(),
                 dev_path: "/dev/sdy".into(),
@@ -1211,6 +1255,8 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
             finished_at_unix_ms: 0,
         },
         CompletedJob {
+            boot_id: 1,
+            job_id: 8,
             outcome: JobOutcome::Rebuild {
                 disk: "data-0".into(),
                 dev_path: "/dev/sdy".into(),
@@ -1231,6 +1277,8 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
             finished_at_unix_ms: 0,
         },
         CompletedJob {
+            boot_id: 1,
+            job_id: 9,
             outcome: JobOutcome::Rebuild {
                 disk: "data-0".into(),
                 dev_path: "/dev/sdy".into(),
@@ -1251,6 +1299,8 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
             finished_at_unix_ms: 0,
         },
         CompletedJob {
+            boot_id: 1,
+            job_id: 10,
             outcome: JobOutcome::Rebuild {
                 disk: "data-0".into(),
                 dev_path: "/dev/sdy".into(),
@@ -1271,6 +1321,8 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
             finished_at_unix_ms: 0,
         },
         CompletedJob {
+            boot_id: 1,
+            job_id: 11,
             outcome: JobOutcome::IdleClear { cleared_regions: 0 },
             terminal: JobTerminalState::Failed {
                 message: "idle boom".into(),
@@ -1469,6 +1521,8 @@ fn status_retired_vs_active_errors_badge_warnings_and_exit_codes() {
     multi.intent_degraded_members = vec!["parity-0".into(), "parity-1".into()];
     multi.recent_jobs = vec![
         CompletedJob {
+            boot_id: 1,
+            job_id: 2,
             outcome: JobOutcome::Verify {
                 report: VerifyReport {
                     progress: Progress {
@@ -1489,6 +1543,8 @@ fn status_retired_vs_active_errors_badge_warnings_and_exit_codes() {
             finished_at_unix_ms: 0,
         },
         CompletedJob {
+            boot_id: 1,
+            job_id: 1,
             outcome: JobOutcome::Recovery {
                 report: RecoveryReport {
                     progress: Progress {
@@ -1509,6 +1565,8 @@ fn status_retired_vs_active_errors_badge_warnings_and_exit_codes() {
             finished_at_unix_ms: 0,
         },
         CompletedJob {
+            boot_id: 1,
+            job_id: 3,
             outcome: JobOutcome::IdleClear { cleared_regions: 0 },
             terminal: JobTerminalState::Failed {
                 message: "intent flush EIO".into(),

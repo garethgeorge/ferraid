@@ -806,12 +806,6 @@ impl RateWindow {
             total_bytes = total_bytes.saturating_add(slot.bytes as u128);
             total_ms = total_ms.saturating_add(slot.dt_ms as u128);
         }
-        if total_ms == 0 {
-            return WindowedRate {
-                bytes_per_sec: 0,
-                eta_ms: None,
-            };
-        }
         let bps = total_bytes.saturating_mul(1000) / total_ms;
         let bytes_per_sec = u64::try_from(bps).unwrap_or(u64::MAX);
         let eta_ms = if remaining_bytes == 0 {
