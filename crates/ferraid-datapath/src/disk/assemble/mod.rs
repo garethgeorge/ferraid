@@ -4,8 +4,8 @@
 //! Uses a single non-generic `open_pool_locked` core over [`AnyExclusiveBacking`]
 //! (never `O_EXCL` double-opening). Daemon assembly upgrades the held
 //! `AnyExclusiveBacking` tokens directly to `UringDev` via
-//! [`UringDev::from_exclusive`] and transforms the assembled
-//! [`ConfigMirror<FileDev>`] via [`ConfigMirror::try_map_devs`].
+//! `UringDev::from_exclusive` and transforms the assembled
+//! [`ConfigMirror<FileDev>`] via [`ferraid_core::config_store::ConfigMirror::try_map_replicas`].
 //!
 //! Absent members are represented cleanly as `MemberDisk::dev = None` (zero
 //! sparse stand-in files). Every host config directory is treated symmetrically

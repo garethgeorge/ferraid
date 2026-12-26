@@ -462,7 +462,7 @@ pub fn wait_rebuild_done(handle: &ArrayHandle, disk: DiskRef, timeout: Duration)
 }
 
 /// Poll daemon RPC status until no `Rebuild` op is active and
-/// `last_job(OpKind::Rebuild)` is populated, returning that [`CompletedJob`].
+/// `last_job(OpKind::Rebuild)` is populated, returning that [`ferraid_proto::status::CompletedJob`].
 pub fn wait_rpc_rebuild_done(
     sock: &Path,
     timeout: Duration,

@@ -780,7 +780,7 @@ pub struct JobHistory {
 impl JobHistory {
     /// Record a completed job newest-first:
     /// - `IdleClear` coalesces onto a single entry (never evicting real jobs).
-    /// - Non-`IdleClear` jobs preserve the [`RECENT_NON_IDLE_CAP`] newest
+    /// - Non-`IdleClear` jobs preserve the `RECENT_NON_IDLE_CAP` newest
     ///   non-`IdleClear` runs, the newest run of every `OpKind` ever seen, and
     ///   the coalesced latest `IdleClear` if present.
     pub fn push(&mut self, job: CompletedJob) {

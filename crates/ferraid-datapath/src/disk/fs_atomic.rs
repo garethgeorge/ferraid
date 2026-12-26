@@ -49,7 +49,7 @@ pub struct EnsureFileResult {
 /// RAII rollback guard for newly created host files and directories.
 ///
 /// Unless [`disarm`](Self::disarm)ed (or converted via
-/// [`into_ensure_result`](Self::into_ensure_result)), dropping this guard
+/// `into_ensure_result`), dropping this guard
 /// removes every tracked file and then every tracked directory in reverse
 /// creation order (best-effort, never unlinking pre-existing files).
 #[derive(Debug, Default)]

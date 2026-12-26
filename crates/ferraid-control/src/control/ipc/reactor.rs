@@ -54,7 +54,7 @@ impl SocketRole {
 pub enum HandlerAction {
     /// Emit one `WireResponse` NDJSON line and close the connection.
     Reply(RpcResponse),
-    /// Long-poll `peek` up to `wait` (clamped to [`MAX_LONG_POLL_WAIT`]) for
+    /// Long-poll `peek` up to `wait` (clamped to `MAX_LONG_POLL_WAIT`) for
     /// events with `seq > since_seq`, then emit one `WireResponse` and close.
     WaitEvents {
         peek: PeekHandle,

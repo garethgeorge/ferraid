@@ -1,7 +1,7 @@
 //! Array conformance test rig: build a complete, throwaway ferraid pool under
 //! `/var/tmp` (backing files carrying their own on-disk identity), format it
-//! with [`pool_create::format_pool`], and start/stop it through
-//! [`array_target::start_array`] with an explicit device list — exactly what
+//! with [`pool_create::format_pool_with_options`], and start/stop it through
+//! [`array_target::start_array_with_options`] with an explicit device list — exactly what
 //! `ferraid pool create <pool>` / `ferraid up <pool> --foreground --device ...`
 //! do. Rig pools are always named "rig".
 //!

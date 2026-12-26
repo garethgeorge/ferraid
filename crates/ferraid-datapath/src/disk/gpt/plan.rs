@@ -29,7 +29,7 @@ pub struct PlannedFreshGpt {
 }
 
 impl PlannedFreshGpt {
-    /// Return all planned partitions in slot order for [`write_gpt_layout`].
+    /// Return all planned partitions in slot order for [`super::write_gpt_layout`].
     pub fn partitions(&self) -> Vec<GptPartition> {
         let mut out = Vec::with_capacity(if self.meta.is_some() { 2 } else { 1 });
         out.push(self.payload.clone());
@@ -45,7 +45,7 @@ impl PlannedFreshGpt {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlannedAppendMeta {
     /// Complete sorted partition list (existing entries preserved verbatim
-    /// plus `meta`) ready for [`write_gpt_layout`].
+    /// plus `meta`) ready for [`super::write_gpt_layout`].
     pub all_partitions: Vec<GptPartition>,
     /// Newly appended `FERRAID_META_TYPE_GUID` partition entry.
     pub meta: GptPartition,
@@ -206,7 +206,7 @@ pub struct NotAdoptableError(pub String);
 ///
 /// - Preserves EVERY existing partition entry verbatim (`part_num`, `type_guid`,
 ///   `part_uuid`, `first_lba`, `last_lba`, `attributes`, `name`).
-/// - Callers must pass `existing.disk_guid` to [`write_gpt_layout`] so the
+/// - Callers must pass `existing.disk_guid` to [`super::write_gpt_layout`] so the
 ///   existing `DiskGUID` is also preserved verbatim.
 /// - Refuses if a `FERRAID_META_TYPE_GUID` partition already exists.
 /// - Errors with actionable guidance when fewer than 8 KiB of free GPT slack

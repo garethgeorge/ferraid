@@ -3,8 +3,8 @@
 //! prepares, or wipes a member disk — offline `create`
 //! (`ferraid_control::admin::pool_create`), offline `add`/`remove`/`wipe`
 //! (`ferraid_control::admin::pool_admin`), daemon boot
-//! ([`crate::coordinator::boot`]), and live replace
-//! ([`crate::coordinator::replace`]).
+//! (`crate::coordinator::boot`), and live replace
+//! (`crate::coordinator::replace`).
 //!
 //! # The ordering invariant
 //!
@@ -24,7 +24,7 @@
 //! All UEFI GPT layout planning, reading, writing, and partition-table reread
 //! (`BLKRRPART`) for member disks live behind the high-level operations in
 //! this module ([`plan_gpt_member`], [`commit_gpt_member`],
-//! [`probe_zero_touch_member`], [`find_member_gpt_layout`],
+//! [`probe_zero_touch_member`], `find_member_gpt_layout`,
 //! [`prepare_spare_disk`], and [`wipe_member_slices_locked`]) so callers outside `disk/`
 //! never import GPT internals directly.
 

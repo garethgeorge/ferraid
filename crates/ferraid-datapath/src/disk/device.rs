@@ -23,7 +23,7 @@ use crate::io::backing_geometry;
 /// Default udev `/dev/disk/by-partuuid` symlink directory.
 pub(crate) const DEFAULT_PARTUUID_DIR: &str = "/dev/disk/by-partuuid";
 
-/// Runtime access mode selector for [`open_exclusive_backing_any`] and
+/// Runtime access mode selector for `open_exclusive_backing_any` and
 /// [`AnyExclusiveBacking`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccessMode {
@@ -76,8 +76,8 @@ impl AccessKind for ReadWrite {
 }
 
 /// Typed error returned by [`open_exclusive_backing`],
-/// [`open_exclusive_backing_any`], [`open_inspect_backing`], and
-/// [`flock_exclusive_fd`].
+/// `open_exclusive_backing_any`, [`open_inspect_backing`], and
+/// `flock_exclusive_fd`.
 #[derive(Debug, thiserror::Error)]
 pub enum BackingOpenError {
     #[error(

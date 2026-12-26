@@ -5,7 +5,7 @@
 //!
 //! - **workload**: concurrent unique-lane writes + flushes, then settle; a
 //!   seeded ~25% sub-branch also runs a full scrub concurrently with the
-//!   writers (must find nothing to repair — see [`workload_phase`])
+//!   writers (must find nothing to repair — see `workload_phase`)
 //! - **crash**: cut power to every device (torn per-sector loss) at a
 //!   random executor step mid-workload, reopen, recover, then check the
 //!   block-contract oracle: committed lanes read back exactly; uncommitted
@@ -19,12 +19,12 @@
 //! - **fault**: arm a device fault (transient/fatal `ErrIo`, the lying
 //!   `DropWrite` cache, or `DelaySteps` reordering) on one member, then run
 //!   the crash workload so the same block-contract oracle judges the
-//!   result (see [`fault_phase`]/[`crash_workload`])
+//!   result (see `fault_phase`/`crash_workload`)
 //! - **degraded crash**: fail one member, keep guest IO running degraded
 //!   (plus, for a data victim, degraded READS of the failed vdev racing the
 //!   surviving writers at shared stripe offsets), power-cut mid-window,
 //!   reopen, RE-FAIL the member BEFORE recovery, audit on the survivors,
-//!   then replace + rebuild (see [`degraded_crash_phase`])
+//!   then replace + rebuild (see `degraded_crash_phase`)
 //!
 //! Every phase boundary re-verifies the full array against the shadow
 //! model, and the run ends with a settle + total audit. Determinism: a

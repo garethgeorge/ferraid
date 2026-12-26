@@ -9,15 +9,15 @@
 //!   Authorization is enforced by kernel filesystem permissions at `connect(2)`
 //!   time, plus a defense-in-depth read-only allowlist (`Ping`, `Status`,
 //!   `Events`, `TelemetryHistory`) on [`SocketRole::Observer`] dispatch.
-//! - **Independent connection caps:** `admin.sock` ([`MAX_ADMIN_CONNS`] = 16)
-//!   and `mon.sock` ([`MAX_MON_CONNS`] = 48) maintain separate active-connection
+//! - **Independent connection caps:** `admin.sock` (`MAX_ADMIN_CONNS` = 16)
+//!   and `mon.sock` (`MAX_MON_CONNS` = 48) maintain separate active-connection
 //!   budgets on the single `smol` reactor thread so observer traffic can never
 //!   starve administrative operations.
 //! - **NDJSON framing & bounds:** Each RPC request and response is a single
-//!   newline-delimited JSON line capped strictly at [`MAX_FRAME_BYTES`] (1 MiB);
+//!   newline-delimited JSON line capped strictly at `MAX_FRAME_BYTES` (1 MiB);
 //!   [`serve`] erases `H: IpcHandler` once into `Arc<dyn IpcHandler>` on this
 //!   cold control-plane boundary so the UDS reactor compiles only once.
-//!   [`WireHeader::protocol_version`] is checked against [`PROTOCOL_VERSION`]
+//!   [`ferraid_proto::rpc::WireHeader::protocol_version`] is checked against [`ferraid_proto::rpc::PROTOCOL_VERSION`]
 //!   BEFORE decoding `RpcRequest` variants, returning
 //!   [`RpcErrorCode::UnsupportedVersion`] on mismatch.
 //! - **Inline reads, offloaded mutations, stateless long-polling:** Non-blocking
@@ -25,9 +25,9 @@
 //!   inline on the `smol` reactor thread, while potentially blocking/mutating
 //!   admin ops (`Scrub`, `JobControl`, `Execute`, `Stop`, `PreviewPlan`) run on
 //!   `smol::unblock`.
-//!   `Events` long-polls park cleanly on [`PeekHandle::listen_events`] +
+//!   `Events` long-polls park cleanly on [`ferraid_datapath::coordinator::peek::PeekHandle::listen_events`] +
 //!   `smol::Timer` without per-client queues, clamping waits to
-//!   [`MAX_LONG_POLL_WAIT`] (`30 s`).
+//!   `MAX_LONG_POLL_WAIT` (`30 s`).
 
 mod client;
 mod reactor;
@@ -135,7 +135,7 @@ pub enum RpcClientError {
     #[error("conflict: {0}")]
     Conflict(ConflictReason),
 
-    /// Response line exceeded [`MAX_FRAME_BYTES`] (capped without unbounded buffering).
+    /// Response line exceeded `MAX_FRAME_BYTES` (capped without unbounded buffering).
     #[error("IPC response frame exceeds {limit} byte limit")]
     FrameTooLarge { limit: usize },
 

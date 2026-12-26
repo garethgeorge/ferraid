@@ -113,7 +113,7 @@ fn resolve_run_dir_inner(override_dir: Option<&Path>, env_val: Option<OsString>)
 }
 
 /// Resolve the runtime base directory with precedence:
-/// `override_dir` -> `$FERRAID_RUN_DIR` -> [`DEFAULT_RUN_DIR`].
+/// `override_dir` -> `$FERRAID_RUN_DIR` -> `DEFAULT_RUN_DIR`.
 pub fn resolve_run_dir(override_dir: Option<&Path>) -> PathBuf {
     resolve_run_dir_inner(override_dir, std::env::var_os(FERRAID_RUN_DIR_ENV))
 }
@@ -222,7 +222,7 @@ pub fn remove_ublk_table(path: &Path) -> Result<()> {
     remove_file_synced(path).map(|_| ())
 }
 
-/// Atomically update `config_hash` in `ublk.json` under [`RUNTIME_FILES_LOCK`].
+/// Atomically update `config_hash` in `ublk.json` under `RUNTIME_FILES_LOCK`.
 ///
 /// Returns `Ok(true)` iff `ublk.json` existed for `pool_guid_hex` with matching
 /// schema version and a different `config_hash`.

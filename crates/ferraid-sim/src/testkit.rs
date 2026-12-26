@@ -959,7 +959,7 @@ pub fn check_parity(
     check_parity_against_images(&slices, parity, io_align, n_parity, granule, live)
 }
 
-/// `'static`-friendly interior-mutable test wrapper over [`ConfigMirror`] for
+/// `'static`-friendly interior-mutable test wrapper over [`ferraid_core::config_store::ConfigMirror`] for
 /// deterministic simulator tests whose executor requires `'static` futures.
 pub struct SimMirror(
     std::rc::Rc<std::cell::RefCell<Option<ferraid_core::config_store::ConfigMirror<SimDev>>>>,

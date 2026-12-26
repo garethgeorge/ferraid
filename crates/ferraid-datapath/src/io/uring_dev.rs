@@ -395,7 +395,7 @@ pub struct UringDev {
 }
 
 impl UringDev {
-    /// Open `path` exclusively read-write via [`open_exclusive_backing_any`] and
+    /// Open `path` exclusively read-write via `open_exclusive_backing_any` and
     /// bind it to `reactor`.
     pub fn open(path: &std::path::Path, reactor: UringReactor) -> Result<Self> {
         Self::open_exclusive(path, AccessMode::ReadWrite, reactor)

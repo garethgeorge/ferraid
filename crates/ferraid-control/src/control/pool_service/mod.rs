@@ -3,11 +3,11 @@
 //!
 //! Runtime isolation & crash-survival contracts:
 //! - **Storage vs. observability split:** `ferraid-coord` (single-threaded
-//!   `io_uring` storage engine) publishes immutable [`CoreSnapshot`]s,
+//!   `io_uring` storage engine) publishes immutable [`ferraid_datapath::coordinator::peek::CoreSnapshot`]s,
 //!   lock-free `AtomicDiskTelemetry` / `AtomicIoClassHist` handles, and a
-//!   bounded event ring (`CAP = 256`) into [`PeekHandle`]. `PoolIpcHandler`
+//!   bounded event ring (`CAP = 256`) into [`ferraid_datapath::coordinator::peek::PeekHandle`]. `PoolIpcHandler`
 //!   answers read-only observability RPCs (`Status`, stateless long-poll
-//!   `Events`) directly from [`PeekHandle`] + on-demand `/proc/self/mountinfo`
+//!   `Events`) directly from [`ferraid_datapath::coordinator::peek::PeekHandle`] + on-demand `/proc/self/mountinfo`
 //!   reads while routing mutations and watchdog liveness probes to
 //!   `ferraid-coord`.
 //! - **Meaningful systemd watchdog (`ferraid-watchdog`):** When systemd
@@ -72,7 +72,7 @@ pub(super) fn foreign_pool_error(pool_name: &str, pool_guid: Guid) -> anyhow::Er
 #[derive(Debug, Clone)]
 pub struct PoolServiceConfig {
     pub pool: String,
-    /// When set (`ferraid serve <pool_guid>`), [`PoolLockGuard`] is acquired
+    /// When set (`ferraid serve <pool_guid>`), [`ferraid_datapath::disk::pool_lock::PoolLockGuard`] is acquired
     /// strictly as Step 1 BEFORE any host-config scan or disk I/O (`P2-K6`).
     pub required_guid: Option<PoolGuid>,
     pub run_dir: Option<PathBuf>,

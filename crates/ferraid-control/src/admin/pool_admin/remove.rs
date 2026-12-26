@@ -19,7 +19,7 @@ use super::{disk_wipe_targets, mark_all_parity_dirty, sync_and_commit_offline_up
 
 // ---- Offline `remove` ------------------------------------------------------
 
-/// Options controlling [`RemoveDiskOp`] and [`remove_disk_with_options`].
+/// Options controlling [`RemoveDiskOp`] and `remove_disk_with_options`.
 #[derive(Debug, Clone, Default)]
 pub struct RemoveOptions {
     pub host_config_dirs: Vec<PathBuf>,
@@ -27,7 +27,7 @@ pub struct RemoveOptions {
     pub run_dir: Option<PathBuf>,
 }
 
-/// What [`RemoveDiskOp`] / [`remove_disk_with_options`] did, for the CLI to
+/// What [`RemoveDiskOp`] / `remove_disk_with_options` did, for the CLI to
 /// print.
 pub struct RemoveReport {
     /// The removed member (as it stood in the config).

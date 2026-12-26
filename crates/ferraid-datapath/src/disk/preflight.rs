@@ -63,7 +63,7 @@ pub enum FerraidMetaKind {
     ParityPartition,
 }
 
-/// One on-disk signature discovered read-only by [`probe_foreign_signatures`].
+/// One on-disk signature discovered read-only by `probe_foreign_signatures`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForeignSignature {
     /// Existing Ferraid v2 metadata (`FERRMD02` sealed pages or Ferraid GPT
@@ -1081,8 +1081,8 @@ pub(crate) fn preflight_locked_backing<M: AccessKind>(
 
 /// Single-open pre-flight safety pipeline on `path`:
 /// 1. Acquire exclusive handle (`O_EXCL` + `flock` on block devices; `flock` on
-///    regular files) with compile-time access capability `M` ([`ReadOnly`] or
-///    [`ReadWrite`]).
+///    regular files) with compile-time access capability `M` ([`crate::disk::device::ReadOnly`] or
+///    [`crate::disk::device::ReadWrite`]).
 /// 2. Check mounts & sysfs holders via `backing.dev_num()` (zero path TOCTOU).
 /// 3. Probe signatures strictly on `backing.as_file()`.
 /// 4. Enforce role × signature matrix and return [`VerifiedTarget<M>`] carrying

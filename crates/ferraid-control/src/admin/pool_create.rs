@@ -73,7 +73,7 @@ pub enum DataInitMode {
     Adopt,
 }
 
-/// Full options controlling [`format_pool_with_options`].
+/// Full options controlling `format_pool_with_options`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateOptions {
     /// Config replica placement policy (default [`ConfigPlacement::All`]).
@@ -123,7 +123,7 @@ pub struct FormatDiskReport {
     pub meta_bytes: u64,
 }
 
-/// What [`format_pool`] / [`format_pool_with_options`] built, for the CLI to
+/// What [`CreatePoolOp`] / `format_pool_with_options` built, for the CLI to
 /// print (these functions print nothing themselves).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FormatReport {

@@ -21,7 +21,7 @@
 //!   to bind to Ferraid meta/intent partition types.
 //!
 //! Unmatched members (e.g. a replaced or missing disk) land in
-//! [`BindResult::missing`] so degraded-boot policy or `ferraid disk rebind`
+//! `BindResult::missing` so degraded-boot policy or `ferraid disk rebind`
 //! handles them explicitly.
 
 use std::collections::{BTreeMap, BTreeSet};

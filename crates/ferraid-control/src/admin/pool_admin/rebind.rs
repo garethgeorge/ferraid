@@ -23,7 +23,7 @@ use super::sync_and_commit_offline_update;
 
 // ---- Offline `rebind` (manual GPT Partition UUID recovery) -----------------
 
-/// Summary of [`RebindDiskOp`] / [`rebind_disks_with_devices`].
+/// Summary of [`RebindDiskOp`] / `rebind_disks_with_devices`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RebindReport {
     pub array_name: String,
@@ -274,7 +274,7 @@ pub fn rebind_disks(
     rebind_disks_with_devices(pool, &[], maps, host_config_dirs, force, run_dir)
 }
 
-/// Like [`rebind_disks`], additionally accepting explicit `member_devices`.
+/// Like `rebind_disks`, additionally accepting explicit `member_devices`.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn rebind_disks_with_devices(
     pool: &str,

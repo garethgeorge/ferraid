@@ -3,7 +3,7 @@
 //! `disk wipe`, and `disk rebind`.
 //!
 //! Every mutating verb executes one uniform `Preview -> Confirm -> Lock & Apply`
-//! pipeline via [`OfflineOp`] and [`run_offline_op`]: dry-run runs only
+//! pipeline via [`OfflineOp`] and `run_offline_op`: dry-run runs only
 //! `preview()`, wet-run confirms the plan and invokes `apply(Some(&plan))`
 //! under `PoolLockGuard` and exclusive backing locks.
 

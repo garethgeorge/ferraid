@@ -26,7 +26,7 @@ use super::{acquire_pool_lock_for, sync_and_commit_offline_update};
 
 // ---- Offline `pool rename` -------------------------------------------------
 
-/// Summary of [`RenamePoolOp`] / [`rename_pool_offline`].
+/// Summary of [`RenamePoolOp`] / `rename_pool_offline`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenamePoolReport {
     pub old_name: String,
@@ -130,7 +130,7 @@ pub fn rename_pool_offline(
 
 // ---- Offline `pool recover` ------------------------------------------------
 
-/// Summary of [`RecoverPoolOp`] / [`recover_pool_offline`].
+/// Summary of [`RecoverPoolOp`] / `recover_pool_offline`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoverPoolReport {
     pub array_name: String,
@@ -213,7 +213,7 @@ pub fn recover_pool_offline(
 
 // ---- Offline `disk wipe` ---------------------------------------------------
 
-/// Summary of [`WipeDisksOp`] / [`wipe_devices_for_pool`].
+/// Summary of [`WipeDisksOp`] / `wipe_devices_for_pool`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WipeReport {
     pub pool_name: String,

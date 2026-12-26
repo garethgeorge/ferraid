@@ -75,10 +75,10 @@ pub struct StartOptions {
     /// External intent-log IO error policy (`DegradeIntent` default, or `FailClosed`).
     pub external_intent_policy: ExternalIntentErrorPolicy,
     /// Override bytes threshold between persisted rebuild checkpoints (defaults
-    /// to [`DEFAULT_REBUILD_CHECKPOINT_BYTES`], 1 GiB).
+    /// to `DEFAULT_REBUILD_CHECKPOINT_BYTES`, 1 GiB).
     pub rebuild_checkpoint_bytes: Option<u64>,
     /// Override wall-clock seconds between persisted rebuild checkpoints
-    /// (defaults to [`DEFAULT_REBUILD_CHECKPOINT_INTERVAL_SECS`], 60 s).
+    /// (defaults to `DEFAULT_REBUILD_CHECKPOINT_INTERVAL_SECS`, 60 s).
     pub rebuild_checkpoint_interval_secs: Option<u64>,
     /// Test-only deterministic step gate for background rebuilds.
     #[cfg(test)]

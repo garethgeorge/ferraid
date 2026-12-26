@@ -760,7 +760,7 @@ pub fn fuzz_parity_one(seed: u64, rounds: usize) -> Result<ParityFuzzSummary, Fa
 ///
 /// Shares ZERO lookup tables, SIMD kernels, or arithmetic code with
 /// `ferraid-parity`: multiplication uses Russian peasant shift-and-add, and
-/// per-`(kind, slot)` 256-entry tables are built directly from [`gf_mul`].
+/// per-`(kind, slot)` 256-entry tables are built directly from [`scalar_oracle::gf_mul`].
 pub mod scalar_oracle {
     use ferraid_core::parity::{DataSlot, ParityKind};
 

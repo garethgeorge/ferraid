@@ -2,7 +2,7 @@
 //! resolution and ownership verification.
 //!
 //! Used by both pool assembly ([`crate::disk::assemble`]) and live parity
-//! replacement ([`crate::coordinator::replace`]) so GPT type verification,
+//! replacement (`crate::coordinator::replace`) so GPT type verification,
 //! `if is_block` kernel-partition checks, `OnDisk` vs `External` locality
 //! classification, and `IntentHeaderPage::parity_part_uuid` ownership checks
 //! exist in exactly one place.

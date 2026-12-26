@@ -1,4 +1,4 @@
-//! Lockless read-only inspection of A/B [`ConfigPage`] replicas
+//! Lockless read-only inspection of A/B [`ferraid_core::format::config_page::ConfigPage`] replicas
 //! (`ferraid inspect-config <TARGET>`).
 
 use std::cmp::Reverse;

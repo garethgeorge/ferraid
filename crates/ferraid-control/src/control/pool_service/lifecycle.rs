@@ -230,7 +230,7 @@ pub(super) fn collect_vdev_mounts(
 }
 
 /// Assemble a full [`StatusInfo`] directly from [`PeekHandle`],
-/// lock-free [`AtomicDiskTelemetry`] / [`AtomicIoClassHist`], and a single-pass
+/// lock-free [`ferraid_datapath::io::metered_dev::AtomicDiskTelemetry`] / [`ferraid_datapath::io::metered_dev::AtomicIoClassHist`], and a single-pass
 /// `/proc/self/mountinfo` lookup.
 pub fn build_status_info(peek: &PeekHandle) -> StatusInfo {
     let now = Instant::now();
@@ -1086,7 +1086,7 @@ fn cleanup_orphan_runtime(
     )
 }
 
-/// Backend-parameterized implementation of [`cleanup_orphan_runtime`] so
+/// Backend-parameterized implementation of `cleanup_orphan_runtime` so
 /// host-tier tests execute the exact same `down --force` orphan cleanup path
 /// with [`array_target::MockUblkKernel`].
 pub fn cleanup_orphan_runtime_with_backend(

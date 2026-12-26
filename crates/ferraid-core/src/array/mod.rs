@@ -830,7 +830,7 @@ impl<D: BlockDev> ArrayCore<D> {
         self.data.get(vdev).map(|_| self.io_align)
     }
 
-    /// Array-level activity totals, summed on demand from [`Self::retired_stats`]
+    /// Array-level activity totals, summed on demand from `Self::retired_stats`
     /// plus every active member's own [`DiskMetrics`] — strictly monotonic
     /// across hot replacements while each replacement spare starts with fresh
     /// physical counters.
@@ -1541,7 +1541,7 @@ impl<D: BlockDev> ArrayCore<D> {
     /// for each candidate synchronously re-check `recover_state.is_active()`,
     /// `has_unflushed_failed_data()`, `can_clear_after_flush(...)`, and
     /// `in_flight_writes[r] == 0 && !clearing[r]` before setting
-    /// `clearing[r] = true` via RAII [`RegionClearGuard`] across
+    /// `clearing[r] = true` via RAII `RegionClearGuard` across
     /// `clear_idle_region_on_parity`. A torn clear merely re-runs recovery for
     /// that region — the safe direction.
     pub async fn clear_idle(&self, now_ticks: u64, dwell_ticks: u64) -> Result<u64, ArrayError> {

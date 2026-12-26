@@ -757,7 +757,7 @@ pub fn force_delete_quiesced_vdevs(
     force_delete_quiesced_vdevs_report(&KernelUblkBackend, table).0
 }
 
-/// Like [`force_delete_quiesced_vdevs`], returning an error if any device
+/// Like `force_delete_quiesced_vdevs`, returning an error if any device
 /// deletion failed for a reason other than `ENODEV`/`ENOENT` (e.g. `EPERM` or
 /// `EBUSY`), so callers keep `ublk.json` intact for retry (`F-6`).
 pub fn force_delete_quiesced_vdevs_checked(
@@ -1147,7 +1147,7 @@ pub(crate) fn attach_vdevs(
 ///   `start_user_recover()` -> queue setup -> `end_user_recover()` for each
 ///   vdev so mounted filesystems survive worker restarts.
 /// - When `ublk.json` is stale, corrupt, or partially matched, cleans up any
-///   orphaned quiesced devices via [`force_delete_quiesced_vdevs`], removes
+///   orphaned quiesced devices via `force_delete_quiesced_vdevs`, removes
 ///   `ublk.json`, emits a warning event, and falls back to fresh ublk creation.
 /// - Registers all attached vdevs + lock-free guest latency handles with the
 ///   coordinator via `CoordHandle::set_vdevs`.
@@ -1160,7 +1160,7 @@ pub fn attach_or_recover_vdevs(
 }
 
 /// Backend-parameterized implementation of [`attach_or_recover_vdevs`]. Both
-/// production [`KernelUblkBackend`] and host-tier [`MockUblkKernel`] execute
+/// production [`KernelUblkBackend`] and host-tier `MockUblkKernel` execute
 /// this exact function with zero duplicated recovery, table, or symlink logic.
 pub fn attach_or_recover_vdevs_with_backend(
     boot: coordinator::CoordinatorBoot,

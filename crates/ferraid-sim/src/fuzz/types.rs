@@ -154,7 +154,7 @@ impl std::fmt::Display for Failure {
 impl std::error::Error for Failure {}
 
 crate::define_fuzz_summary! {
-    /// Aggregate coverage counters produced by [`fuzz_one`].
+    /// Aggregate coverage counters produced by [`super::fuzz_one`].
     pub struct FuzzSummary {
         pub phases: u32 => "phases",
         pub crashes: u32 => "crash phases",

@@ -1,4 +1,4 @@
-//! Lockless read-only resolution and inspection of A/B [`ConfigPage`] replicas
+//! Lockless read-only resolution and inspection of A/B [`ferraid_core::format::config_page::ConfigPage`] replicas
 //! across equal host `config.img` directories, raw partitions, and auto-sliced
 //! GPT Partition 2 containers.
 

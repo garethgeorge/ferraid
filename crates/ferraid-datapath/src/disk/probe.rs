@@ -151,7 +151,7 @@ impl ProbedConfigSlice {
 
 /// Read-only snapshot of one deduplicated disk, partition leaf, or image file.
 ///
-/// Stores the real OS [`DevNum`] with NO synthetic `dev_num.1.wrapping_add(part_num)`
+/// Stores the real OS `DevNum` with NO synthetic `dev_num.1.wrapping_add(part_num)`
 /// offsets so partitions never collide with real neighbor devices.
 #[derive(Debug, Clone)]
 pub struct ProbedDisk {
@@ -192,14 +192,14 @@ impl ProbedDisk {
     }
 }
 
-/// Options controlling [`probe_disks`] and [`probe_pools`].
+/// Options controlling `probe_disks` and `probe_pools`.
 #[derive(Debug, Clone, Default)]
 pub struct ProbeOptions {
     /// Skip unreadable, unstatable, unsupported, or zero-size paths instead of failing.
     pub skip_unreadable: bool,
     /// Optional directory override used when `devices` is empty and
     /// `auto_scan_when_empty` is `true`. When `None`, enumerates whole block
-    /// devices via [`scan_whole_block_devices`].
+    /// devices via `scan_whole_block_devices`.
     pub scan_dir: Option<PathBuf>,
     /// When `true` and `devices` is empty, scan `scan_dir` (or `/sys/block`).
     pub auto_scan_when_empty: bool,

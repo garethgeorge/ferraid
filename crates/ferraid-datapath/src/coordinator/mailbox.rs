@@ -289,7 +289,7 @@ pub struct IoReply {
     pub data: Option<AlignedBuf>,
 }
 
-/// Coordinator→queue completion channel built on [`DoorbellChannel`]. Owned
+/// Coordinator→queue completion channel built on `DoorbellChannel`. Owned
 /// jointly (`Arc`) so replies arriving after a queue thread exits still have a
 /// live eventfd to hit.
 pub struct QueueBridge {
@@ -484,7 +484,7 @@ impl CoordHandle {
     }
 
     /// Read the latest [`ArrayStatus`] directly from the published
-    /// [`CoreSnapshot`] without sending a message to `ferraid-coord`.
+    /// [`super::peek::CoreSnapshot`] without sending a message to `ferraid-coord`.
     pub fn status(&self) -> Result<ArrayStatus> {
         anyhow::ensure!(self.peek.is_alive(), "coordinator not responding (stopped)");
         Ok(self.peek.array_status())
@@ -599,7 +599,7 @@ impl CoordHandle {
     }
 
     /// Stateless preview (`PreviewPlan`) for an online action, computed
-    /// directly from the latest published [`CoreSnapshot`] without entering
+    /// directly from the latest published [`super::peek::CoreSnapshot`] without entering
     /// `ferraid-coord`'s mailbox.
     pub fn preview_plan_rpc(
         &self,

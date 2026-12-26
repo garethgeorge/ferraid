@@ -33,7 +33,7 @@ use super::acquire_pool_lock_for;
 
 // ---- Offline `import` ------------------------------------------------------
 
-/// Summary of [`ImportPoolOp`] / [`import_pool`], for the CLI to print.
+/// Summary of [`ImportPoolOp`] / `import_pool`, for the CLI to print.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportReport {
     pub array_name: String,

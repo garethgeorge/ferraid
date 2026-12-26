@@ -610,7 +610,7 @@ pub struct PlanConfirmArgs {
 }
 
 /// Outcome of [`confirm_action_plan`]: proceed to mutation or emit the
-/// `--dry-run` plan through the central [`CommandOutcome`] / [`CliJsonEnvelope`]
+/// `--dry-run` plan through the central [`CommandOutcome`] / [`crate::output::CliJsonEnvelope`]
 /// boundary (`F-2`).
 #[derive(Debug)]
 pub enum PlanConfirmOutcome {
@@ -620,7 +620,7 @@ pub enum PlanConfirmOutcome {
 
 /// Evaluate [`ActionPlan`] confirmation rules:
 /// - `--dry-run`: return [`PlanConfirmOutcome::DryRun`] carrying both human and
-///   JSON plan payloads so `main.rs` wraps `--json` in [`CliJsonEnvelope`].
+///   JSON plan payloads so `main.rs` wraps `--json` in [`crate::output::CliJsonEnvelope`].
 /// - Validate all required [`ConfirmFlags`] (`--keep-existing-data`/`--force`/`--confirm-pool`),
 ///   preserving typed [`PlanError::MissingConfirmation`] (`F-3`).
 /// - `--yes`: return [`PlanConfirmOutcome::Proceed`] immediately.

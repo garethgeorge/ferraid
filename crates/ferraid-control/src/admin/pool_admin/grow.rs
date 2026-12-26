@@ -21,7 +21,7 @@ use super::{mark_all_parity_dirty, sync_and_commit_offline_update};
 
 // ---- Offline `add` ---------------------------------------------------------
 
-/// Options controlling [`AddDisksOp`] and [`add_data_disks_with_options`].
+/// Options controlling [`AddDisksOp`] and `add_data_disks_with_options`.
 #[derive(Debug, Clone, Default)]
 pub struct AddOptions {
     pub data_init: DataInitMode,
@@ -31,7 +31,7 @@ pub struct AddOptions {
     pub run_dir: Option<PathBuf>,
 }
 
-/// What [`AddDisksOp`] / [`add_data_disks_with_options`] did, for the CLI to
+/// What [`AddDisksOp`] / `add_data_disks_with_options` did, for the CLI to
 /// print.
 pub struct AddReport {
     /// `(member label, guid, path)` per added disk, in CLI order.
@@ -324,7 +324,7 @@ impl<'a> OfflineOp for AddDisksOp<'a> {
 }
 
 /// OFFLINE `add`: append new data disks to `pool` respecting its
-/// [`ConfigPlacement`] policy and optional `--keep-existing-data`.
+/// [`ferraid_core::meta::ConfigPlacement`] policy and optional `--keep-existing-data`.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn add_data_disks_with_options(
     pool: &str,

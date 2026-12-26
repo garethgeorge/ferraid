@@ -61,7 +61,7 @@ pub(super) const MAX_ENTRY_ARRAY_BYTES: u64 = 4 << 20;
 #[cfg(any(test, feature = "test-utils"))]
 pub const LINUX_FILESYSTEM_TYPE_GUID: &str = "0FC63DAF-8483-4772-8E79-3D69D8477DE4";
 
-/// Mixed-endian on-disk UEFI GPT bytes for [`LINUX_FILESYSTEM_TYPE_GUID`].
+/// Mixed-endian on-disk UEFI GPT bytes for `LINUX_FILESYSTEM_TYPE_GUID`.
 pub const LINUX_FILESYSTEM_TYPE_GUID_BYTES: [u8; 16] = [
     0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47, 0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D, 0xE4,
 ];
