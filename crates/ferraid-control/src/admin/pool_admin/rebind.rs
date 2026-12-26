@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use ferraid_core::meta::{Guid, MemberRole, PartUuid, PayloadPartUuid};
+use ferraid_core::meta::{ArrayMeta, Guid, MemberRole, PayloadPartUuid};
 use ferraid_datapath::disk::device::{
     BackingRef, ExclusiveBacking, ReadOnly, open_exclusive_backing, open_inspect_backing,
 };
@@ -10,11 +10,12 @@ use ferraid_datapath::disk::member_format::probe_zero_touch_member;
 use ferraid_datapath::disk::planner::{FingerprintTarget, PlanError, fingerprint_plan};
 use ferraid_datapath::disk::preflight::{
     InspectedDevice, PlannedAction, PreflightOpts, TargetRole, assess_target_policy,
-    dedup_canonical_devices, ensure_unmounted_and_unheld, inspect_backing,
+    dedup_canonical_devices, inspect_backing,
 };
 use ferraid_proto::rpc::{ActionPlan, ConfirmFlags};
 
-use crate::admin::op::{LocalPoolTarget, OfflineOp, PoolView, verify_expected_plan};
+use crate::admin::op::{LocalPoolTarget, OfflineOp, PoolView, verify_plan_and_outcomes};
+use crate::admin::pool_create::enforce_outcomes;
 
 use super::sync_and_commit_offline_update;
 
@@ -37,12 +38,41 @@ pub struct RebindDiskOp<'a> {
 }
 
 struct PlannedRebind {
-    old_uuid: PartUuid,
-    new_uuid: PartUuid,
+    old_uuid: PayloadPartUuid,
+    new_uuid: PayloadPartUuid,
     label: String,
     path: PathBuf,
     inspected: InspectedDevice,
     outcome: Result<PlannedAction, PlanError>,
+}
+
+/// Resolve all target indices before mutating so simultaneous swaps
+/// (`data-0 -> B, data-1 -> A`) never overwrite an earlier rewrite.
+fn apply_rebind_uuids(
+    meta: &mut ArrayMeta,
+    pairs: impl Iterator<Item = (PayloadPartUuid, PayloadPartUuid)>,
+) {
+    let edits: Vec<(usize, PayloadPartUuid)> = pairs
+        .filter_map(|(old_uuid, new_uuid)| {
+            meta.members
+                .iter()
+                .position(|mm| mm.part_uuid == old_uuid)
+                .map(|idx| (idx, new_uuid))
+        })
+        .collect();
+    for (idx, new_uuid) in edits {
+        meta.members[idx].part_uuid = new_uuid;
+    }
+}
+
+fn validate_rebind_maps(maps: &[(String, PathBuf)]) -> Result<Vec<PathBuf>> {
+    ensure!(
+        !maps.is_empty(),
+        "at least one --map LABEL=PATH is required"
+    );
+    let map_paths: Vec<PathBuf> = maps.iter().map(|(_, p)| p.clone()).collect();
+    dedup_canonical_devices(&map_paths)?;
+    Ok(map_paths)
 }
 
 fn plan_rebind(
@@ -50,13 +80,7 @@ fn plan_rebind(
     maps: &[(String, PathBuf)],
     backings: &[BackingRef<'_>],
     force: bool,
-    enforce: bool,
 ) -> Result<(ActionPlan, Vec<PlannedRebind>)> {
-    ensure!(
-        !maps.is_empty(),
-        "at least one --map LABEL=PATH is required"
-    );
-
     let mut seen_guids = BTreeSet::new();
     let mut planned = Vec::with_capacity(maps.len());
     let mut impacts = Vec::new();
@@ -82,14 +106,6 @@ fn plan_rebind(
         );
 
         let inspected = inspect_backing(new_path, backing)?;
-        if enforce {
-            ensure_unmounted_and_unheld(&inspected).with_context(|| {
-                format!(
-                    "pre-flight check failed for rebind target {}",
-                    new_path.display()
-                )
-            })?;
-        }
         let target_role = match member.role() {
             MemberRole::Data => TargetRole::DataAdd,
             MemberRole::Parity => TargetRole::Parity,
@@ -102,18 +118,6 @@ fn plan_rebind(
         // `ferraid disk rebind` has no `--keep-existing-data` CLI flag.
         if member.role() == MemberRole::Data {
             assessment.required.adopt = false;
-        }
-        if enforce {
-            assessment
-                .outcome
-                .clone()
-                .map_err(anyhow::Error::from)
-                .with_context(|| {
-                    format!(
-                        "pre-flight check failed for rebind target {}",
-                        new_path.display()
-                    )
-                })?;
         }
 
         let probed = probe_zero_touch_member(new_path, backing)?;
@@ -129,8 +133,8 @@ fn plan_rebind(
         impacts.extend(assessment.impacts);
         required.force |= assessment.required.force;
         planned.push(PlannedRebind {
-            old_uuid: member.part_uuid.into(),
-            new_uuid: probed.part_uuid.into(),
+            old_uuid: member.part_uuid,
+            new_uuid: probed.part_uuid,
             label: member.label(),
             path: new_path.clone(),
             inspected,
@@ -139,15 +143,10 @@ fn plan_rebind(
     }
 
     let mut preview = view.meta.clone();
-    for item in &planned {
-        let old_pu =
-            PayloadPartUuid::from_guid(item.old_uuid.as_guid()).expect("member uuid non-zero");
-        let new_pu =
-            PayloadPartUuid::from_guid(item.new_uuid.as_guid()).expect("probed uuid non-zero");
-        if let Some(mm) = preview.members.iter_mut().find(|x| x.part_uuid == old_pu) {
-            mm.part_uuid = new_pu;
-        }
-    }
+    apply_rebind_uuids(
+        &mut preview,
+        planned.iter().map(|p| (p.old_uuid, p.new_uuid)),
+    );
     preview
         .validate()
         .context("rebind produces invalid pool config")?;
@@ -193,13 +192,7 @@ impl<'a> OfflineOp for RebindDiskOp<'a> {
     }
 
     fn preview(&self) -> Result<ActionPlan> {
-        ensure!(
-            !self.maps.is_empty(),
-            "at least one --map LABEL=PATH is required"
-        );
-        let map_paths: Vec<PathBuf> = self.maps.iter().map(|(_, p)| p.clone()).collect();
-        dedup_canonical_devices(&map_paths)?;
-
+        let map_paths = validate_rebind_maps(self.maps)?;
         let ro = self.target.inspect(true)?;
         let opened = map_paths
             .iter()
@@ -214,19 +207,12 @@ impl<'a> OfflineOp for RebindDiskOp<'a> {
             self.maps,
             &backings,
             self.force,
-            false,
         )?;
         Ok(plan)
     }
 
     fn apply(&self, expected: Option<&ActionPlan>) -> Result<RebindReport> {
-        ensure!(
-            !self.maps.is_empty(),
-            "at least one --map LABEL=PATH is required"
-        );
-        let map_paths: Vec<PathBuf> = self.maps.iter().map(|(_, p)| p.clone()).collect();
-        dedup_canonical_devices(&map_paths)?;
-
+        let map_paths = validate_rebind_maps(self.maps)?;
         let mut locked = self.target.lock(true, None)?;
         let lp = &mut locked.lp;
         let locks: Vec<ExclusiveBacking<ReadOnly>> = map_paths
@@ -240,52 +226,24 @@ impl<'a> OfflineOp for RebindDiskOp<'a> {
 
         let (live_plan, planned) = {
             let backings: Vec<BackingRef<'_>> = locks.iter().map(|b| b.as_backing_ref()).collect();
-            plan_rebind(
-                &lp.as_view(),
-                self.maps,
-                &backings,
-                self.force,
-                expected.is_none(),
-            )?
+            plan_rebind(&lp.as_view(), self.maps, &backings, self.force)?
         };
-        verify_expected_plan(expected, &live_plan, &self.confirm_flags())?;
-        if expected.is_some() {
-            for item in &planned {
-                ensure_unmounted_and_unheld(&item.inspected).with_context(|| {
-                    format!(
-                        "pre-flight check failed for rebind target {}",
-                        item.path.display()
-                    )
-                })?;
-                if let Err(err) = &item.outcome {
-                    return Err(anyhow::Error::new(err.clone()).context(format!(
-                        "pre-flight check failed for rebind target {}",
-                        item.path.display()
-                    )));
-                }
-            }
-        }
+        verify_plan_and_outcomes(expected, &live_plan, &self.confirm_flags(), || {
+            enforce_outcomes(planned.iter().map(|item| {
+                (
+                    &item.inspected,
+                    format!("rebind target {}", item.path.display()),
+                    &item.outcome,
+                )
+            }))
+        })?;
 
-        let updates: Vec<(PartUuid, PartUuid, String, PathBuf)> = planned
-            .into_iter()
-            .map(|item| (item.old_uuid, item.new_uuid, item.label, item.path))
-            .collect();
         let (seqno, _) = sync_and_commit_offline_update(
             lp,
             None,
             Vec::new(),
             "commit rebound member partition UUIDs",
-            |m| {
-                for (old_uuid, new_uuid, _, _) in &updates {
-                    let old_pu = PayloadPartUuid::from_guid(old_uuid.as_guid())
-                        .expect("member uuid non-zero");
-                    let new_pu = PayloadPartUuid::from_guid(new_uuid.as_guid())
-                        .expect("probed uuid non-zero");
-                    if let Some(mm) = m.members.iter_mut().find(|x| x.part_uuid == old_pu) {
-                        mm.part_uuid = new_pu;
-                    }
-                }
-            },
+            |m| apply_rebind_uuids(m, planned.iter().map(|p| (p.old_uuid, p.new_uuid))),
         )?;
 
         drop(locks);
@@ -294,9 +252,9 @@ impl<'a> OfflineOp for RebindDiskOp<'a> {
             array_name: lp.meta.array_name.to_string(),
             array_guid: lp.meta.array_guid.as_guid(),
             seqno,
-            rebound: updates
+            rebound: planned
                 .into_iter()
-                .map(|(_, new_uuid, label, path)| (label, new_uuid.as_guid(), path))
+                .map(|item| (item.label, item.new_uuid.as_guid(), item.path))
                 .collect(),
         })
     }
@@ -336,4 +294,55 @@ pub fn rebind_disks_with_devices(
         force,
     }
     .apply(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferraid_core::meta::{
+        ARRAY_META_FORMAT_VERSION, ConfigPlacement, MemberMeta, MemberState, PoolGuid, PoolName,
+    };
+    use ferraid_core::parity::{DataSlot, ParityKind};
+
+    #[test]
+    fn rebind_uuid_swap_updates_both_members_without_overwriting() {
+        let u0 = PayloadPartUuid::from_guid(Guid([0xA0; 16])).unwrap();
+        let u1 = PayloadPartUuid::from_guid(Guid([0xB1; 16])).unwrap();
+        let up = PayloadPartUuid::from_guid(Guid([0xC2; 16])).unwrap();
+        let mut meta = ArrayMeta {
+            format_version: ARRAY_META_FORMAT_VERSION,
+            config_placement: ConfigPlacement::Host,
+            array_guid: PoolGuid::try_from(Guid([0x77; 16])).unwrap(),
+            array_name: PoolName::new("swaptest").unwrap(),
+            granule_size: 4096,
+            region_size: 65536,
+            io_align: 4096,
+            expected_host_replicas: 1,
+            members: vec![
+                MemberMeta::new_data(
+                    u0,
+                    DataSlot::new(0).unwrap(),
+                    MemberState::Ok,
+                    1 << 20,
+                    None,
+                ),
+                MemberMeta::new_data(
+                    u1,
+                    DataSlot::new(1).unwrap(),
+                    MemberState::Ok,
+                    1 << 20,
+                    None,
+                ),
+                MemberMeta::new_parity(up, ParityKind::P, MemberState::Ok, 1 << 20, 0, None, None),
+            ],
+            lineage: Vec::new(),
+        };
+
+        apply_rebind_uuids(&mut meta, [(u0, u1), (u1, u0)].into_iter());
+
+        assert_eq!(meta.members[0].part_uuid, u1);
+        assert_eq!(meta.members[1].part_uuid, u0);
+        assert_eq!(meta.members[2].part_uuid, up);
+        meta.validate().unwrap();
+    }
 }

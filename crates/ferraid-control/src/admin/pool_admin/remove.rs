@@ -122,7 +122,7 @@ fn plan_remove(
     let mut impacts = Vec::new();
     if wipe {
         impacts.push(PlanImpact::DestroysData {
-            device: spec.to_string(),
+            device: target.label(),
             detail: "ferraid metadata on removed disk will be wiped".into(),
         });
     }
@@ -239,13 +239,10 @@ fn remove_disk_with_wiper(
     }
 
     let wipe_plan = if op.wipe {
-        let Some(d) = lp.disks.get(&target.part_uuid.as_guid()) else {
-            bail!(
-                "cannot --wipe-metadata: member {} ({}) is not attached/present",
-                target.label(),
-                target.part_uuid
-            );
-        };
+        let d = lp
+            .disks
+            .get(&target.part_uuid.as_guid())
+            .expect("presence verified in plan_remove");
         let targets = disk_wipe_targets(d);
         if targets.is_empty() {
             bail!(

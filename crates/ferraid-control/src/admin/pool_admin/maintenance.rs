@@ -11,7 +11,7 @@ use ferraid_datapath::disk::host_config::{
     matches_pool_selector, resolve_host_config_dirs, scan_host_configs_in_dirs,
 };
 use ferraid_datapath::disk::member_format::{WipeScope, wipe_member_slices_locked};
-use ferraid_datapath::disk::planner::{FingerprintTarget, check_confirmations, fingerprint_plan};
+use ferraid_datapath::disk::planner::{FingerprintTarget, fingerprint_plan};
 use ferraid_datapath::disk::pool_lock::validate_safe_name;
 use ferraid_datapath::disk::preflight::{
     InspectedDevice, dedup_canonical_devices, ensure_unmounted_and_unheld, inspect_backing,
@@ -60,10 +60,7 @@ fn plan_rename(view: &PoolView<'_>, new_name: &str) -> Result<(ActionPlan, PoolN
     let fp = fingerprint_plan(
         Some(view.meta.array_guid.as_guid()),
         view.seqno,
-        FingerprintTarget::Member {
-            action: "pool_rename",
-            member_guid: view.meta.array_guid.as_guid(),
-        },
+        FingerprintTarget::PoolAction("pool_rename"),
     );
     let plan = ActionPlan {
         summary: format!("rename stopped pool '{old_name}' -> '{new_name}'"),
@@ -79,23 +76,16 @@ impl<'a> OfflineOp for RenamePoolOp<'a> {
     type Report = RenamePoolReport;
 
     fn preview(&self) -> Result<ActionPlan> {
-        validate_safe_name(self.new_name).context("invalid new pool name")?;
         let ro = self.target.inspect(false)?;
         let (plan, _, _) = plan_rename(&PoolView::from_inspected(&ro), self.new_name)?;
         Ok(plan)
     }
 
     fn apply(&self, expected: Option<&ActionPlan>) -> Result<RenamePoolReport> {
-        validate_safe_name(self.new_name).context("invalid new pool name")?;
         let mut locked = self.target.lock(false, None)?;
         let lp = &mut locked.lp;
         let (live_plan, target_name, old_name) = plan_rename(&lp.as_view(), self.new_name)?;
-        let confirm = self.confirm_flags();
-        if expected.is_some() {
-            verify_expected_plan(expected, &live_plan, &confirm)?;
-        } else {
-            check_confirmations(&live_plan.required_confirmations, &confirm)?;
-        }
+        verify_expected_plan(expected, &live_plan, &self.confirm_flags())?;
         if old_name == self.new_name {
             return Ok(RenamePoolReport {
                 old_name,
@@ -159,10 +149,7 @@ fn plan_recover(view: &PoolView<'_>) -> ActionPlan {
     let fp = fingerprint_plan(
         Some(view.meta.array_guid.as_guid()),
         view.seqno,
-        FingerprintTarget::Member {
-            action: "pool_recover",
-            member_guid: view.meta.array_guid.as_guid(),
-        },
+        FingerprintTarget::PoolAction("pool_recover"),
     );
     ActionPlan {
         summary: format!("recover config mirror for pool '{}'", view.meta.array_name),
@@ -185,12 +172,7 @@ impl<'a> OfflineOp for RecoverPoolOp<'a> {
         let mut locked = self.target.lock(false, None)?;
         let lp = &mut locked.lp;
         let live_plan = plan_recover(&lp.as_view());
-        let confirm = self.confirm_flags();
-        if expected.is_some() {
-            verify_expected_plan(expected, &live_plan, &confirm)?;
-        } else {
-            check_confirmations(&live_plan.required_confirmations, &confirm)?;
-        }
+        verify_expected_plan(expected, &live_plan, &self.confirm_flags())?;
         let prev_seqno = lp.seqno;
         let (new_seqno, replicas_synced) = sync_and_commit_offline_update(
             lp,
@@ -248,13 +230,12 @@ pub struct WipeDisksOp<'a> {
     pub run_dir: Option<&'a Path>,
 }
 
-fn plan_wipe(
+fn resolve_wipe_owner(
     devices: &[PathBuf],
     confirm_pool: &str,
     host_dirs: &[PathBuf],
-    inspected: &[InspectedDevice],
     owners: &[(BTreeSet<Guid>, Option<String>)],
-) -> Result<(ActionPlan, Guid, String)> {
+) -> Result<(Guid, String, bool, u64)> {
     let mut all_guids: BTreeSet<Guid> = BTreeSet::new();
     let mut disk_name: Option<String> = None;
     for (d, (dev_guids, dev_name)) in devices.iter().zip(owners) {
@@ -290,11 +271,22 @@ fn plan_wipe(
         matches_pool_selector(confirm_pool, &pool_name, &pool_guid),
         "the given devices belong to pool '{pool_name}' ({pool_guid}), not '{confirm_pool}'"
     );
-
     let (is_registered, seqno) = match live_host {
         Some((_, page)) => (true, page.seqno),
         None => (false, 0),
     };
+    Ok((pool_guid, pool_name, is_registered, seqno))
+}
+
+fn plan_wipe(
+    devices: &[PathBuf],
+    confirm_pool: &str,
+    host_dirs: &[PathBuf],
+    inspected: &[InspectedDevice],
+    owners: &[(BTreeSet<Guid>, Option<String>)],
+) -> Result<(ActionPlan, Guid, String)> {
+    let (pool_guid, pool_name, is_registered, seqno) =
+        resolve_wipe_owner(devices, confirm_pool, host_dirs, owners)?;
     let insp_refs: Vec<&InspectedDevice> = inspected.iter().collect();
     let fp = fingerprint_plan(
         Some(pool_guid),
@@ -328,6 +320,21 @@ fn plan_wipe(
     Ok((plan, pool_guid, pool_name))
 }
 
+impl<'a> WipeDisksOp<'a> {
+    fn validate_wipe_args(&self) -> Result<Vec<PathBuf>> {
+        ensure!(
+            !self.devices.is_empty(),
+            "at least one device path is required"
+        );
+        ensure!(
+            !self.confirm_pool.trim().is_empty(),
+            "--confirm-pool <pool-or-guid> is required"
+        );
+        dedup_canonical_devices(self.devices)?;
+        Ok(resolve_host_config_dirs(self.host_config_dirs))
+    }
+}
+
 impl<'a> OfflineOp for WipeDisksOp<'a> {
     type Report = WipeReport;
 
@@ -340,17 +347,7 @@ impl<'a> OfflineOp for WipeDisksOp<'a> {
     }
 
     fn preview(&self) -> Result<ActionPlan> {
-        ensure!(
-            !self.devices.is_empty(),
-            "at least one device path is required"
-        );
-        ensure!(
-            !self.confirm_pool.trim().is_empty(),
-            "--confirm-pool <pool-or-guid> is required"
-        );
-        dedup_canonical_devices(self.devices)?;
-
-        let host_dirs = resolve_host_config_dirs(self.host_config_dirs);
+        let host_dirs = self.validate_wipe_args()?;
         let mut inspected = Vec::with_capacity(self.devices.len());
         let mut owners = Vec::with_capacity(self.devices.len());
         for d in self.devices {
@@ -358,7 +355,7 @@ impl<'a> OfflineOp for WipeDisksOp<'a> {
                 .with_context(|| format!("open {} for wipe verification", d.display()))?;
             let bref = backing.as_backing_ref();
             inspected.push(inspect_backing(d, bref)?);
-            owners.push(inspect_device_pool_owners(bref));
+            owners.push(inspect_device_pool_owners(bref)?);
         }
         let (plan, _, _) = plan_wipe(
             self.devices,
@@ -371,34 +368,17 @@ impl<'a> OfflineOp for WipeDisksOp<'a> {
     }
 
     fn apply(&self, expected: Option<&ActionPlan>) -> Result<WipeReport> {
-        ensure!(
-            !self.devices.is_empty(),
-            "at least one device path is required"
-        );
-        ensure!(
-            !self.confirm_pool.trim().is_empty(),
-            "--confirm-pool <pool-or-guid> is required"
-        );
-        dedup_canonical_devices(self.devices)?;
+        let host_dirs = self.validate_wipe_args()?;
 
-        // 1. Lockless RO per-device ownership & confirm_pool verification BEFORE taking pool.lock or RW locks.
-        let host_dirs = resolve_host_config_dirs(self.host_config_dirs);
-        let mut ro_inspected = Vec::with_capacity(self.devices.len());
+        // 1. Lockless RO ownership & confirm_pool verification BEFORE taking pool.lock or RW locks.
         let mut ro_owners = Vec::with_capacity(self.devices.len());
         for d in self.devices {
             let backing = open_inspect_backing(d)
                 .with_context(|| format!("open {} for wipe verification", d.display()))?;
-            let bref = backing.as_backing_ref();
-            ro_inspected.push(inspect_backing(d, bref)?);
-            ro_owners.push(inspect_device_pool_owners(bref));
+            ro_owners.push(inspect_device_pool_owners(backing.as_backing_ref())?);
         }
-        let (_, pool_guid, pool_name) = plan_wipe(
-            self.devices,
-            self.confirm_pool,
-            &host_dirs,
-            &ro_inspected,
-            &ro_owners,
-        )?;
+        let (pool_guid, _, _, _) =
+            resolve_wipe_owner(self.devices, self.confirm_pool, &host_dirs, &ro_owners)?;
 
         // 2. Global lock order: PoolLockGuard -> ExclusiveBacking(RW) sorted by DeviceKey.
         let _pool_lock = acquire_pool_lock_for(self.run_dir, pool_guid)?;
@@ -432,7 +412,7 @@ impl<'a> OfflineOp for WipeDisksOp<'a> {
             let insp = inspect_backing(d, bref)?;
             ensure_unmounted_and_unheld(&insp)
                 .with_context(|| format!("mount/holder check on {}", d.display()))?;
-            let owner = inspect_device_pool_owners(bref);
+            let owner = inspect_device_pool_owners(bref)?;
             ensure!(
                 owner.0.len() == 1 && owner.0.contains(&pool_guid),
                 "on-disk pool identity on {} changed after locking; refusing wipe",
@@ -444,19 +424,14 @@ impl<'a> OfflineOp for WipeDisksOp<'a> {
             held_locks.insert(*key, backing);
         }
 
-        let (live_plan, _, _) = plan_wipe(
+        let (live_plan, _, pool_name) = plan_wipe(
             &live_paths,
             self.confirm_pool,
             &host_dirs,
             &live_inspected,
             &live_owners,
         )?;
-        let confirm = self.confirm_flags();
-        if expected.is_some() {
-            verify_expected_plan(expected, &live_plan, &confirm)?;
-        } else {
-            check_confirmations(&live_plan.required_confirmations, &confirm)?;
-        }
+        verify_expected_plan(expected, &live_plan, &self.confirm_flags())?;
 
         let scope = WipeScope {
             array_guid: pool_guid,

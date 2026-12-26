@@ -32,8 +32,14 @@ use crate::disk::preflight::{
 /// Target domain hashed into a stateless plan anti-TOCTOU fingerprint.
 pub enum FingerprintTarget<'a> {
     Devices(&'a [&'a InspectedDevice]),
-    Member { action: &'a str, member_guid: Guid },
+    Member {
+        action: &'a str,
+        member_guid: Guid,
+    },
     MissingPath(&'a Path),
+    /// Pool-level action (`pool_rename`, `pool_recover`); `pool_guid` is
+    /// already hashed in the envelope header.
+    PoolAction(&'a str),
 }
 
 /// Deterministic 32-char lowercase hex XXH3-128 fingerprint over pool identity,
@@ -131,6 +137,10 @@ pub fn fingerprint_plan(
             hasher.update(&[3u8]);
             hash_bytes(&mut hasher, path.as_os_str().as_bytes());
         }
+        FingerprintTarget::PoolAction(action) => {
+            hasher.update(&[4u8]);
+            hash_str(&mut hasher, action);
+        }
     }
 
     format!("{:032x}", hasher.digest128())
@@ -156,11 +166,36 @@ pub(crate) struct OnlinePoolContext<'a> {
 /// - `DiskReplace`: assesses the single inspected snapshot via
 ///   [`assess_target_policy`] (falling back to [`FingerprintTarget::MissingPath`]
 ///   when the target path cannot be inspected).
+fn inspect_and_fingerprint<'a>(
+    pool_guid: Guid,
+    config_seqno: u64,
+    path: &Path,
+    inspected: Option<&'a InspectedDevice>,
+    owned: &'a mut Option<InspectedDevice>,
+) -> (Option<&'a InspectedDevice>, String) {
+    if inspected.is_none() {
+        *owned = inspect_device_readonly(path).ok();
+    }
+    let dev = inspected.or(owned.as_ref());
+    let fp = match dev {
+        Some(d) => fingerprint_plan(
+            Some(pool_guid),
+            config_seqno,
+            FingerprintTarget::Devices(std::slice::from_ref(&d)),
+        ),
+        None => fingerprint_plan(
+            Some(pool_guid),
+            config_seqno,
+            FingerprintTarget::MissingPath(path),
+        ),
+    };
+    (dev, fp)
+}
+
 pub(crate) fn plan_online_action(
     action: &PlanAction,
     ctx: &OnlinePoolContext<'_>,
     inspected: Option<&InspectedDevice>,
-    force: bool,
 ) -> Result<ActionPlan, PlanError> {
     let mut impacts = Vec::new();
     let mut required = ConfirmFlags::default();
@@ -196,43 +231,27 @@ pub(crate) fn plan_online_action(
                 .as_ref()
                 .ok_or_else(|| PlanError::InvalidAction(format!("unknown member '{disk}'")))?;
             let path = PathBuf::from(new_dev);
-            let owned = if inspected.is_none() {
-                inspect_device_readonly(&path).ok()
-            } else {
-                None
-            };
             impacts.push(PlanImpact::DestroysData {
                 device: new_dev.clone(),
                 detail: format!("target device will be overwritten by rebuild of '{name}'"),
             });
-            let fp = match inspected.or(owned.as_ref()) {
-                Some(dev) => {
-                    let target_role = match role {
-                        MemberRole::Data => TargetRole::DataReplace,
-                        MemberRole::Parity => TargetRole::Parity,
-                    };
-                    let assessment = assess_target_policy(
-                        dev,
-                        target_role,
-                        PreflightOpts {
-                            adopt: false,
-                            force,
-                        },
-                    );
-                    impacts.extend(assessment.impacts);
-                    required = assessment.required;
-                    fingerprint_plan(
-                        Some(ctx.pool_guid),
-                        ctx.config_seqno,
-                        FingerprintTarget::Devices(&[dev]),
-                    )
-                }
-                None => fingerprint_plan(
-                    Some(ctx.pool_guid),
-                    ctx.config_seqno,
-                    FingerprintTarget::MissingPath(&path),
-                ),
-            };
+            let mut owned = None;
+            let (dev, fp) = inspect_and_fingerprint(
+                ctx.pool_guid,
+                ctx.config_seqno,
+                &path,
+                inspected,
+                &mut owned,
+            );
+            if let Some(dev) = dev {
+                let target_role = match role {
+                    MemberRole::Data => TargetRole::DataReplace,
+                    MemberRole::Parity => TargetRole::Parity,
+                };
+                let assessment = assess_target_policy(dev, target_role, PreflightOpts::default());
+                impacts.extend(assessment.impacts);
+                required = assessment.required;
+            }
             (
                 format!(
                     "replace disk '{name}' with '{new_dev}' in pool '{}'",
@@ -251,23 +270,14 @@ pub(crate) fn plan_online_action(
                     "member '{name}' has no recorded device path; use `disk replace` with an explicit device"
                 ))
             })?;
-            let owned = if inspected.is_none() {
-                inspect_device_readonly(&path).ok()
-            } else {
-                None
-            };
-            let fp = match inspected.or(owned.as_ref()) {
-                Some(dev) => fingerprint_plan(
-                    Some(ctx.pool_guid),
-                    ctx.config_seqno,
-                    FingerprintTarget::Devices(&[dev]),
-                ),
-                None => fingerprint_plan(
-                    Some(ctx.pool_guid),
-                    ctx.config_seqno,
-                    FingerprintTarget::MissingPath(&path),
-                ),
-            };
+            let mut owned = None;
+            let (_, fp) = inspect_and_fingerprint(
+                ctx.pool_guid,
+                ctx.config_seqno,
+                &path,
+                inspected,
+                &mut owned,
+            );
             impacts.push(PlanImpact::DestroysData {
                 device: path.display().to_string(),
                 detail: format!("member '{name}' will be rebuilt onto its recorded device"),
@@ -582,11 +592,19 @@ mod tests {
         let fp_miss_ff = fingerprint_plan(Some(g1), 7, FingerprintTarget::MissingPath(p_ff));
         assert_ne!(fp_miss_fe, fp_miss_ff);
 
-        // Cross-variant domain separation (Devices(&[]) vs Member vs MissingPath).
+        // Cross-variant domain separation (Devices(&[]) vs Member vs MissingPath vs PoolAction).
         let fp_empty = fingerprint_plan(Some(g1), 7, FingerprintTarget::Devices(&[]));
+        let fp_pool_ren =
+            fingerprint_plan(Some(g1), 7, FingerprintTarget::PoolAction("pool_rename"));
+        let fp_pool_rec =
+            fingerprint_plan(Some(g1), 7, FingerprintTarget::PoolAction("pool_recover"));
         assert_ne!(fp_empty, fp_mem);
         assert_ne!(fp_empty, fp_miss_fe);
         assert_ne!(fp_mem, fp_miss_fe);
+        assert_ne!(fp_pool_ren, fp_pool_rec);
+        assert_ne!(fp_pool_ren, fp_empty);
+        assert_ne!(fp_pool_ren, fp_mem);
+        assert_ne!(fp_pool_ren, fp_miss_fe);
     }
 
     #[test]
@@ -605,7 +623,7 @@ mod tests {
             disk: "data-1".into(),
             new_dev: img.path().display().to_string(),
         };
-        let preview = plan_online_action(&action, &ctx, None, false).unwrap();
+        let preview = plan_online_action(&action, &ctx, None).unwrap();
         assert!(!preview.required_confirmations.force);
         assert_eq!(preview.config_seqno, 5);
         assert_eq!(preview.target_fingerprint.len(), 32);
@@ -624,7 +642,7 @@ mod tests {
         f.write_all_at(b"XFSB", 0).unwrap();
         drop(f);
 
-        let drifted = plan_online_action(&action, &ctx, None, false).unwrap();
+        let drifted = plan_online_action(&action, &ctx, None).unwrap();
         assert_ne!(drifted.target_fingerprint, preview.target_fingerprint);
         assert!(drifted.required_confirmations.force);
         assert_eq!(
@@ -690,7 +708,6 @@ mod tests {
             },
             &ctx0,
             None,
-            false,
         )
         .unwrap();
         let fail1 = plan_online_action(
@@ -699,7 +716,6 @@ mod tests {
             },
             &ctx1,
             None,
-            false,
         )
         .unwrap();
         assert_ne!(fail0.target_fingerprint, fail1.target_fingerprint);
@@ -710,7 +726,7 @@ mod tests {
             disk: "data-0".into(),
             new_dev: dirty.path().display().to_string(),
         };
-        let plan = plan_online_action(&replace, &ctx0, None, false).unwrap();
+        let plan = plan_online_action(&replace, &ctx0, None).unwrap();
         assert!(plan.required_confirmations.force);
         assert!(
             plan.impacts

@@ -40,6 +40,7 @@ use ferraid_core::meta::{ConfigPlacement, Guid, MemberRole};
 
 use crate::disk::device::fill_random_bytes;
 use crate::disk::gpt::DEFAULT_META_PARTITION_BYTES;
+pub use crate::disk::gpt::NotAdoptableError;
 
 pub use gpt_member::{
     FormattedMember, PlannedGptMember, ZeroTouchMember, commit_gpt_member, plan_gpt_member,

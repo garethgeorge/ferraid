@@ -317,19 +317,15 @@ pub fn cmd_disk_add(
 ) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
     let members = locate_offline_members(pool, devices, scan_dir, &opts.host_config_dirs)?;
-    let mut eff_opts = opts.clone();
-    if eff_opts.run_dir.is_none() {
-        eff_opts.run_dir = Some(run_dir);
-    }
     let op = pool_admin::AddDisksOp {
         target: LocalPoolTarget {
             pool,
             member_devices: &members,
-            host_config_dirs: &eff_opts.host_config_dirs,
-            run_dir: eff_opts.run_dir.as_deref(),
+            host_config_dirs: &opts.host_config_dirs,
+            run_dir: opts.run_dir.as_deref().or(Some(run_dir.as_path())),
         },
         new_data: data,
-        opts: &eff_opts,
+        opts,
     };
     run_offline_op(&op, plan_args, |report| {
         let added: Vec<_> = report
@@ -396,20 +392,16 @@ pub fn cmd_disk_remove(
 ) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
     let members = locate_offline_members(pool, devices, scan_dir, &opts.host_config_dirs)?;
-    let mut eff_opts = opts.clone();
-    if eff_opts.run_dir.is_none() {
-        eff_opts.run_dir = Some(run_dir);
-    }
     let op = pool_admin::RemoveDiskOp {
         target: LocalPoolTarget {
             pool,
             member_devices: &members,
-            host_config_dirs: &eff_opts.host_config_dirs,
-            run_dir: eff_opts.run_dir.as_deref(),
+            host_config_dirs: &opts.host_config_dirs,
+            run_dir: opts.run_dir.as_deref().or(Some(run_dir.as_path())),
         },
         spec: disk,
         wipe,
-        opts: &eff_opts,
+        opts,
     };
     run_offline_op(&op, plan_args, |report| {
         let wipe_errors: Vec<serde_json::Value> = report
@@ -775,12 +767,25 @@ mod tests {
         }
         .preview()
         .unwrap();
-        assert!(fallback_plan.required_confirmations.adopt);
+        assert!(!fallback_plan.required_confirmations.adopt);
+        assert!(fallback_plan.required_confirmations.force);
+        assert!(
+            fallback_plan
+                .impacts
+                .iter()
+                .any(|i| matches!(i, PlanImpact::ForeignSignature { .. }))
+        );
         assert!(
             fallback_plan
                 .impacts
                 .iter()
                 .any(|i| matches!(i, PlanImpact::DestroysData { .. }))
+        );
+        assert!(
+            !fallback_plan
+                .impacts
+                .iter()
+                .any(|i| matches!(i, PlanImpact::AdoptsExistingData { .. }))
         );
 
         // 2. Undersized parity disk fails during pool create dry-run.

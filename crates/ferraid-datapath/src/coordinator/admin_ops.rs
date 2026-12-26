@@ -163,6 +163,15 @@ fn resolve_sweep_outcome<R: std::fmt::Debug>(
     (to_outcome(report), terminal)
 }
 
+enum ReplaceMode {
+    Replace {
+        path: PathBuf,
+        force: bool,
+        pre_verified: Option<Box<VerifiedTarget<ReadWrite>>>,
+    },
+    Reattach,
+}
+
 impl CoordState {
     /// Single unified entry point for authorized online disk mutations
     /// (`DiskFail`, `DiskReplace`, `DiskReattach`), reached both from stateless
@@ -185,10 +194,11 @@ impl CoordState {
             PlanAction::DiskReplace { disk, new_dev } => {
                 self.start_replace(
                     disk,
-                    PathBuf::from(new_dev),
-                    force,
-                    false,
-                    None,
+                    ReplaceMode::Replace {
+                        path: PathBuf::from(new_dev),
+                        force,
+                        pre_verified: None,
+                    },
                     move |res| {
                         let _ = done.send(
                             res.map(|()| ExecuteOutcome::Accepted {
@@ -200,14 +210,7 @@ impl CoordState {
                 );
             }
             PlanAction::DiskReattach { disk } => {
-                let path = match self.recorded_dev_path(&disk) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        let _ = done.send(Err(CoordRpcError::err(RpcErrorCode::InvalidState, e)));
-                        return;
-                    }
-                };
-                self.start_replace(disk, path, false, true, None, move |res| {
+                self.start_replace(disk, ReplaceMode::Reattach, move |res| {
                     let _ = done.send(
                         res.map(|()| ExecuteOutcome::Accepted {
                             job: Some(OpKind::Rebuild),
@@ -283,12 +286,10 @@ impl CoordState {
     fn start_replace(
         self: &Rc<Self>,
         disk: String,
-        path: PathBuf,
-        force: bool,
-        is_reattach: bool,
-        pre_verified: Option<VerifiedTarget<ReadWrite>>,
+        mode: ReplaceMode,
         reply: impl FnOnce(Result<(), String>) + 'static,
     ) {
+        let is_reattach = matches!(mode, ReplaceMode::Reattach);
         let op = if is_reattach { "reattach" } else { "replace" };
         if let Err(e) = self.begin_online_mutation(op, true) {
             reply(Err(e));
@@ -301,6 +302,24 @@ impl CoordState {
                 reply(Err(e));
                 return;
             }
+        };
+        let (path, force, pre_verified) = match mode {
+            ReplaceMode::Replace {
+                path,
+                force,
+                pre_verified,
+            } => (path, force, pre_verified.map(|v| *v)),
+            ReplaceMode::Reattach => match self.dev_path(resolved.1).map(PathBuf::from) {
+                Some(p) => (p, false, None),
+                None => {
+                    self.jobs.rebuild.abort();
+                    reply(Err(format!(
+                        "member '{disk}' has no recorded device path (it was assembled absent); \
+                         use `replace` with an explicit device"
+                    )));
+                    return;
+                }
+            },
         };
         self.spawn_replace_with_offloaded_prep(
             disk,
@@ -528,16 +547,6 @@ impl CoordState {
             })
             .await;
         });
-    }
-
-    fn recorded_dev_path(&self, disk: &str) -> Result<PathBuf, String> {
-        let (_dref, guid, _role) = self.resolve(disk)?;
-        self.dev_path(guid).map(PathBuf::from).ok_or_else(|| {
-            format!(
-                "member '{disk}' has no recorded device path (it was assembled absent); \
-                 use `replace` with an explicit device"
-            )
-        })
     }
 
     pub(super) fn on_scrub(
@@ -802,14 +811,10 @@ impl CoordState {
                             && let Ok(backing) = open_exclusive_backing::<ReadWrite>(&path)
                             && let Ok(inspected) = inspect_backing(&path, backing.as_backing_ref())
                         {
-                            let plan =
-                                plan_online_action(&action_bg, &ctx, Some(&inspected), force)
-                                    .map_err(|e| {
-                                        CoordRpcError::err(
-                                            RpcErrorCode::InvalidRequest,
-                                            e.to_string(),
-                                        )
-                                    })?;
+                            let plan = plan_online_action(&action_bg, &ctx, Some(&inspected))
+                                .map_err(|e| {
+                                    CoordRpcError::err(RpcErrorCode::InvalidRequest, e.to_string())
+                                })?;
                             verify_stateless_plan(&plan, &expected_fp_bg, expected_seqno, &confirm)
                                 .map_err(map_plan_err)?;
                             let target_role = match role {
@@ -834,7 +839,7 @@ impl CoordState {
                     // Fallback (including open failure on non-self DiskReplace):
                     // verify locklessly so StalePlan / MissingConfirmation take
                     // precedence over transient open errors.
-                    let plan = plan_online_action(&action_bg, &ctx, None, force).map_err(|e| {
+                    let plan = plan_online_action(&action_bg, &ctx, None).map_err(|e| {
                         CoordRpcError::err(RpcErrorCode::InvalidRequest, e.to_string())
                     })?;
                     verify_stateless_plan(&plan, &expected_fp_bg, expected_seqno, &confirm)
@@ -874,10 +879,11 @@ impl CoordState {
             {
                 state.start_replace(
                     disk.clone(),
-                    PathBuf::from(new_dev),
-                    force,
-                    false,
-                    Some(verified),
+                    ReplaceMode::Replace {
+                        path: PathBuf::from(new_dev),
+                        force,
+                        pre_verified: Some(Box::new(verified)),
+                    },
                     move |res| {
                         let _ = done.send(
                             res.map(|()| ExecuteOutcome::Accepted {
@@ -1168,7 +1174,7 @@ pub(crate) fn preview_online_plan(
         target_member,
     };
 
-    plan_online_action(action, &ctx, None, false)
+    plan_online_action(action, &ctx, None)
         .map_err(|e| CoordRpcError::err(RpcErrorCode::InvalidRequest, e.to_string()))
 }
 

@@ -183,6 +183,16 @@ pub fn plan_member_gpt(
     Ok(PlannedFreshGpt { payload, meta })
 }
 
+/// Typed refusal returned when a disk cannot be adopted in place (raw/MBR,
+/// missing or ambiguous payload partition, full GPT table, existing Ferraid
+/// metadata partition, or insufficient free GPT slack).
+///
+/// Distinct from I/O or entropy failures so unflagged `preview()` never
+/// swallows unexpected errors during adopt-then-fresh fallback.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct NotAdoptableError(pub String);
+
 /// Non-destructively append a dedicated `FERRAID_META_TYPE_GUID` config
 /// partition in available GPT slack (`>= CONFIG_MIN_BYTES` = 8 KiB) on an
 /// existing UEFI GPT disk (`--keep-existing-data`).
@@ -206,12 +216,15 @@ pub fn plan_append_meta_partition(
     pool_name: &str,
 ) -> Result<PlannedAppendMeta> {
     validate_logical_bs(existing.logical_bs)?;
-    ensure!(
-        existing
-            .find_by_type(&FERRAID_META_TYPE_GUID_BYTES)
-            .is_empty(),
-        "disk already contains a ferraid metadata partition ({FERRAID_META_TYPE_GUID}); refusing to append another"
-    );
+    if !existing
+        .find_by_type(&FERRAID_META_TYPE_GUID_BYTES)
+        .is_empty()
+    {
+        return Err(NotAdoptableError(format!(
+            "disk already contains a ferraid metadata partition ({FERRAID_META_TYPE_GUID}); refusing to append another"
+        ))
+        .into());
+    }
 
     let mut used_nums: BTreeSet<u32> = BTreeSet::new();
     let mut occupied: Vec<(u64, u64)> = Vec::with_capacity(existing.partitions.len());
@@ -224,10 +237,10 @@ pub fn plan_append_meta_partition(
     let next_part_num = (1..=GPT_ENTRY_COUNT)
         .find(|n| !used_nums.contains(n))
         .ok_or_else(|| {
-            anyhow::anyhow!(
+            anyhow::Error::new(NotAdoptableError(format!(
                 "GPT partition table is full (all {GPT_ENTRY_COUNT} slots occupied); \
                  free a partition slot or use --config-placement host"
-            )
+            )))
         })?;
 
     let lbs = existing.logical_bs;
@@ -283,11 +296,12 @@ pub fn plan_append_meta_partition(
             .map(|&(s, e, _)| e.saturating_sub(s))
             .max()
             .unwrap_or(0);
-        anyhow::bail!(
+        return Err(NotAdoptableError(format!(
             "insufficient free GPT slack for a {CONFIG_MIN_BYTES} B ferraid config partition \
              (largest free GPT gap is {max_gap} B); shrink a partition or use \
              --config-placement parity / --config-placement host"
-        );
+        ))
+        .into());
     };
 
     let meta_first_lba = meta_start / lbs;

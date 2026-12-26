@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use ferraid_core::blockdev::BLOCK_ALIGN;
 use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
 use ferraid_core::layout::align_down;
@@ -12,9 +12,9 @@ use crate::disk::device::{
     BackingRef, DeviceKey, ExclusiveBacking, ReadWrite, lookup_kernel_partition_for_dev,
 };
 use crate::disk::gpt::{
-    self, FERRAID_INTENT_TYPE_GUID, FERRAID_META_TYPE_GUID, GptTable, generate_gpt_uuid,
-    plan_append_meta_partition, plan_member_gpt, reread_partition_table, try_read_gpt_any_lbs,
-    write_gpt_layout,
+    self, FERRAID_INTENT_TYPE_GUID, FERRAID_META_TYPE_GUID, GptTable, NotAdoptableError,
+    generate_gpt_uuid, plan_append_meta_partition, plan_member_gpt, reread_partition_table,
+    try_read_gpt_any_lbs, write_gpt_layout,
 };
 #[cfg(any(test, feature = "test-utils"))]
 use crate::disk::gpt::{FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID_BYTES};
@@ -38,11 +38,12 @@ pub fn select_single_adoptable_payload<'a>(
         .filter(|p| !gpt::is_non_adoptable_gpt_type(&p.type_guid))
         .collect();
     match candidates.as_slice() {
-        [] => bail!(
+        [] => Err(NotAdoptableError(format!(
             "GPT disk {} has no adoptable data partition \
              (only Ferraid special, firmware, or swap partitions found)",
             path.display()
-        ),
+        ))
+        .into()),
         [only] => Ok(only),
         many => {
             let list = many
@@ -56,12 +57,13 @@ pub fn select_single_adoptable_payload<'a>(
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            bail!(
+            Err(NotAdoptableError(format!(
                 "GPT disk {} has {} adoptable data partitions; specify a partition device directly \
                  (candidates: {list})",
                 path.display(),
                 many.len()
-            );
+            ))
+            .into())
         }
     }
 }
@@ -128,10 +130,11 @@ fn probe_zero_touch_member_with_gpt(
     let Some(gpt) =
         try_read_gpt_any_lbs(backing.as_file(), dev_len, logical_bs, backing.is_block())
     else {
-        bail!(
+        return Err(NotAdoptableError(format!(
             "device {} has no valid UEFI GPT (GPT-only v2 does not support MBR or raw unpartitioned disks)",
             path.display()
-        );
+        ))
+        .into());
     };
     let payload = select_single_adoptable_payload(&gpt, path)?;
     let part_uuid = payload.payload_part_uuid().ok_or_else(|| {

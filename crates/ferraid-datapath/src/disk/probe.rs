@@ -29,13 +29,13 @@ use crate::disk::identity_bind::{CandidateDevice, DevNum, guid_eq};
 /// Inspect a single opened [`BackingRef`] (GPT meta/intent partitions or
 /// non-GPT raw/leaf container) and return all authenticated owning pool GUIDs
 /// plus an optional pool name from any decoded `ConfigPage`.
-pub fn inspect_device_pool_owners(backing: BackingRef<'_>) -> (BTreeSet<Guid>, Option<String>) {
+pub fn inspect_device_pool_owners(
+    backing: BackingRef<'_>,
+) -> Result<(BTreeSet<Guid>, Option<String>)> {
     let mut guids = BTreeSet::new();
     let mut name: Option<String> = None;
 
-    let Ok(fdev) = backing.clone_file_dev() else {
-        return (guids, name);
-    };
+    let fdev = backing.clone_file_dev()?;
     let mut probe_slice = |slice: &FileDev, is_meta: bool, is_intent: bool| {
         if is_meta
             && slice.len_bytes() >= CONFIG_MIN_BYTES
@@ -76,7 +76,7 @@ pub fn inspect_device_pool_owners(backing: BackingRef<'_>) -> (BTreeSet<Guid>, O
                 probe_slice(&slice, false, true);
             }
         }
-        return (guids, name);
+        return Ok((guids, name));
     }
 
     if backing.is_partition() {
@@ -89,11 +89,11 @@ pub fn inspect_device_pool_owners(backing: BackingRef<'_>) -> (BTreeSet<Guid>, O
                 .eq_ignore_ascii_case(FERRAID_INTENT_TYPE_GUID);
             probe_slice(&fdev, is_meta, is_intent);
         }
-        return (guids, name);
+        return Ok((guids, name));
     }
 
     probe_slice(&fdev, true, true);
-    (guids, name)
+    Ok((guids, name))
 }
 
 /// How a [`ProbedSlice`] was obtained from its backing device.

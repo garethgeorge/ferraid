@@ -9,7 +9,7 @@ use ferraid_core::meta::{ArrayMeta, Guid, MemberState};
 use ferraid_datapath::disk::assemble::{
     InspectedPool, OfflineDisk, OpenPoolOptions, inspect_pool_readonly,
 };
-use ferraid_datapath::disk::planner::verify_stateless_plan;
+use ferraid_datapath::disk::planner::{check_confirmations, verify_stateless_plan};
 use ferraid_proto::rpc::{ActionPlan, ConfirmFlags};
 
 use super::pool_admin::{LockedPool, open_pool_locked};
@@ -36,17 +36,40 @@ pub trait OfflineOp {
     }
 }
 
-/// Zero-I/O compare-and-swap check invoked under lock by every
+/// Zero-I/O compare-and-swap and confirmation check invoked under lock by every
 /// [`OfflineOp::apply`].
 pub(crate) fn verify_expected_plan(
     expected: Option<&ActionPlan>,
     live: &ActionPlan,
     confirm: &ConfirmFlags,
 ) -> Result<()> {
-    if let Some(prev) = expected {
-        verify_stateless_plan(live, &prev.target_fingerprint, prev.config_seqno, confirm)?;
+    match expected {
+        Some(prev) => {
+            verify_stateless_plan(live, &prev.target_fingerprint, prev.config_seqno, confirm)?
+        }
+        None => check_confirmations(&live.required_confirmations, confirm)?,
     }
     Ok(())
+}
+
+/// Ordered verification for ops with per-target preflight outcomes:
+/// - `expected.is_some()`: check `StalePlan`/confirmations FIRST, then enforce
+///   mounts/holders and policy outcomes unconditionally.
+/// - `expected.is_none()`: enforce mounts/holders and exact
+///   `ForeignMember`/`PreFlightFailed` outcomes FIRST, then check confirmations.
+pub(crate) fn verify_plan_and_outcomes(
+    expected: Option<&ActionPlan>,
+    live: &ActionPlan,
+    confirm: &ConfirmFlags,
+    enforce: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if expected.is_some() {
+        verify_expected_plan(expected, live, confirm)?;
+        enforce()
+    } else {
+        enforce()?;
+        verify_expected_plan(None, live, confirm)
+    }
 }
 
 /// Locator parameters shared by the 5 local existing-pool ops (`Add`, `Remove`,
@@ -100,22 +123,6 @@ pub(crate) enum PresentMembers<'a> {
     Located(&'a BTreeMap<Guid, OfflineDisk>),
 }
 
-pub(crate) enum PresentPathsIter<'a> {
-    Inspected(std::collections::btree_map::Values<'a, Guid, PathBuf>),
-    Located(std::collections::btree_map::Values<'a, Guid, OfflineDisk>),
-}
-
-impl<'a> Iterator for PresentPathsIter<'a> {
-    type Item = &'a Path;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Self::Inspected(it) => it.next().map(PathBuf::as_path),
-            Self::Located(it) => it.next().map(|d| d.path.as_path()),
-        }
-    }
-}
-
 impl<'a> PresentMembers<'a> {
     pub(crate) fn contains(&self, guid: Guid) -> bool {
         match self {
@@ -124,10 +131,10 @@ impl<'a> PresentMembers<'a> {
         }
     }
 
-    pub(crate) fn paths(&self) -> PresentPathsIter<'a> {
+    pub(crate) fn collect_paths(&self) -> Vec<PathBuf> {
         match self {
-            Self::Inspected(m) => PresentPathsIter::Inspected(m.values()),
-            Self::Located(m) => PresentPathsIter::Located(m.values()),
+            Self::Inspected(m) => m.values().cloned().collect(),
+            Self::Located(m) => m.values().map(|d| d.path.clone()).collect(),
         }
     }
 }

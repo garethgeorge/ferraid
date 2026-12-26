@@ -18,7 +18,7 @@ use ferraid_datapath::disk::host_config::{
 use ferraid_datapath::disk::member_format::intent_params_with_epoch;
 use ferraid_datapath::disk::planner::{FingerprintTarget, fingerprint_plan};
 use ferraid_datapath::disk::preflight::{InspectedDevice, inspect_backing};
-use ferraid_datapath::disk::probe::ProbeOptions;
+use ferraid_datapath::disk::probe::{ProbeOptions, ProbedConfigSlice};
 use ferraid_datapath::disk::select::{
     PoolLocality, SelectPoolOptions, classify_pool_locality, select_pool,
 };
@@ -54,16 +54,20 @@ pub struct ImportPoolOp<'a> {
     pub run_dir: Option<&'a Path>,
 }
 
-fn plan_import(
-    op: &ImportPoolOp<'_>,
+struct ImportSelection {
     array_guid: Guid,
-    meta: &ArrayMeta,
+    active_reps: Vec<ProbedConfigSlice>,
+    meta: ArrayMeta,
     seqno: u64,
+    host_dirs: Vec<PathBuf>,
+}
+
+fn validate_import_targets(
+    pool: &str,
+    array_guid: Guid,
     locality: PoolLocality,
     host_dirs: &[PathBuf],
-    replica_inspected: &[InspectedDevice],
-) -> Result<(ActionPlan, u64)> {
-    let pool = op.pool.trim();
+) -> Result<(Vec<PathBuf>, u16)> {
     ensure!(
         locality != PoolLocality::Local,
         "pool '{pool}' ({array_guid}) is already local in [{}]; nothing to import",
@@ -82,7 +86,79 @@ fn plan_import(
             ferraid_core::meta::MAX_HOST_CONFIG_REPLICAS
         );
     }
+    Ok((cfg_paths, expected_host_replicas))
+}
 
+fn select_import_pool(op: &ImportPoolOp<'_>) -> Result<ImportSelection> {
+    let pool = op.pool.trim();
+    ensure!(!pool.is_empty(), "pool name or GUID prefix is required");
+    let host_dirs = resolve_host_config_dirs(op.host_config_dirs);
+    let selected = select_pool(
+        pool,
+        op.devices,
+        &SelectPoolOptions {
+            host_config_dirs: host_dirs.clone(),
+            include_host_configs: false,
+            reject_other_disk_pools: false,
+            probe: ProbeOptions {
+                skip_unreadable: op.devices.is_empty(),
+                scan_dir: op.scan_dir.map(Path::to_path_buf),
+                auto_scan_when_empty: true,
+            },
+        },
+    )?;
+    ensure!(
+        !selected.disk_config_slices.is_empty(),
+        "no on-disk Partition 2 config replicas found for pool '{pool}'"
+    );
+    // Match `assemble/resolve.rs` Phase 2 ordering: reach lockless consensus
+    // first, then inspect/lock ONLY active `Ok` config replicas (skipping
+    // missing PARTUUIDs, `Failed` members, and stale/ejected slices).
+    let (meta, seqno) = phase1_lockless_consensus(
+        selected.array_guid,
+        &selected.best_page,
+        &selected.disk_config_slices,
+        &[],
+        true,
+    )?;
+    let active_meta_uuids: BTreeSet<MetaPartUuid> = meta
+        .members
+        .iter()
+        .filter(|m| m.state == MemberState::Ok)
+        .filter_map(|m| m.meta_part_uuid)
+        .collect();
+    let mut active_reps: Vec<ProbedConfigSlice> = selected
+        .disk_config_slices
+        .into_iter()
+        .filter(|rep| {
+            rep.part_uuid
+                .is_some_and(|mu| active_meta_uuids.contains(&mu))
+        })
+        .collect();
+    active_reps.sort_by_key(|r| r.key);
+    ensure!(
+        !active_reps.is_empty(),
+        "no active on-disk Partition 2 config replicas found for pool '{pool}'"
+    );
+    Ok(ImportSelection {
+        array_guid: selected.array_guid,
+        active_reps,
+        meta,
+        seqno,
+        host_dirs,
+    })
+}
+
+fn plan_import(
+    op: &ImportPoolOp<'_>,
+    array_guid: Guid,
+    meta: &ArrayMeta,
+    seqno: u64,
+    locality: PoolLocality,
+    host_dirs: &[PathBuf],
+    replica_inspected: &[InspectedDevice],
+) -> Result<(ActionPlan, u64)> {
+    validate_import_targets(op.pool.trim(), array_guid, locality, host_dirs)?;
     let layout = meta.to_layout().context("imported layout invalid")?;
     let data_usables = meta.members_of(MemberRole::Data).map(|m| m.usable_bytes);
     let parity_cover = layout.required_parity_len_aligned(data_usables, u64::from(meta.io_align));
@@ -113,41 +189,14 @@ impl<'a> OfflineOp for ImportPoolOp<'a> {
     type Report = ImportReport;
 
     fn preview(&self) -> Result<ActionPlan> {
-        let pool = self.pool.trim();
-        ensure!(!pool.is_empty(), "pool name or GUID prefix is required");
-        let host_dirs = resolve_host_config_dirs(self.host_config_dirs);
-        let selected = select_pool(
-            pool,
-            self.devices,
-            &SelectPoolOptions {
-                host_config_dirs: host_dirs.clone(),
-                include_host_configs: false,
-                reject_other_disk_pools: false,
-                probe: ProbeOptions {
-                    skip_unreadable: self.devices.is_empty(),
-                    scan_dir: self.scan_dir.map(Path::to_path_buf),
-                    auto_scan_when_empty: true,
-                },
-            },
-        )?;
-        ensure!(
-            !selected.disk_config_slices.is_empty(),
-            "no on-disk Partition 2 config replicas found for pool '{pool}'"
-        );
-        let (meta, seqno) = phase1_lockless_consensus(
-            selected.array_guid,
-            &selected.best_page,
-            &selected.disk_config_slices,
-            &[],
-            true,
-        )?;
-        let locality = classify_pool_locality(selected.array_guid, &host_dirs);
+        let sel = select_import_pool(self)?;
+        let locality = classify_pool_locality(sel.array_guid, &sel.host_dirs);
 
-        // Inspect each unique replica backing locklessly so preview hashes the
-        // exact same backing device set as apply().
+        // Inspect each unique active replica backing locklessly so preview
+        // hashes the exact same backing device set as apply().
         let mut seen = BTreeSet::new();
         let mut inspected = Vec::new();
-        for rep in &selected.disk_config_slices {
+        for rep in &sel.active_reps {
             if seen.insert(rep.key) {
                 let backing = open_inspect_backing(&rep.path)
                     .with_context(|| format!("inspect {}", rep.path.display()))?;
@@ -156,11 +205,11 @@ impl<'a> OfflineOp for ImportPoolOp<'a> {
         }
         let (plan, _) = plan_import(
             self,
-            selected.array_guid,
-            &meta,
-            seqno,
+            sel.array_guid,
+            &sel.meta,
+            sel.seqno,
             locality,
-            &host_dirs,
+            &sel.host_dirs,
             &inspected,
         )?;
         Ok(plan)
@@ -168,68 +217,24 @@ impl<'a> OfflineOp for ImportPoolOp<'a> {
 
     fn apply(&self, expected: Option<&ActionPlan>) -> Result<ImportReport> {
         let pool = self.pool.trim();
-        ensure!(!pool.is_empty(), "pool name or GUID prefix is required");
-
-        let host_dirs = resolve_host_config_dirs(self.host_config_dirs);
-        let selected = select_pool(
-            pool,
-            self.devices,
-            &SelectPoolOptions {
-                host_config_dirs: host_dirs.clone(),
-                include_host_configs: false,
-                reject_other_disk_pools: false,
-                probe: ProbeOptions {
-                    skip_unreadable: self.devices.is_empty(),
-                    scan_dir: self.scan_dir.map(Path::to_path_buf),
-                    auto_scan_when_empty: true,
-                },
-            },
-        )?;
-        let array_guid = selected.array_guid;
-        let mut reps = selected.disk_config_slices;
-        ensure!(
-            !reps.is_empty(),
-            "no on-disk Partition 2 config replicas found for pool '{pool}'"
-        );
-
+        let sel = select_import_pool(self)?;
+        let array_guid = sel.array_guid;
         let _pool_lock = acquire_pool_lock_for(self.run_dir, array_guid)?;
 
-        let locality = classify_pool_locality(array_guid, &host_dirs);
-        ensure!(
-            locality != PoolLocality::Local,
-            "pool '{pool}' ({array_guid}) is already local in [{}]; nothing to import",
-            host_dirs
-                .iter()
-                .map(|d| d.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
+        let locality = classify_pool_locality(array_guid, &sel.host_dirs);
+        let (cfg_paths, expected_host_replicas) =
+            validate_import_targets(pool, array_guid, locality, &sel.host_dirs)?;
         let was_foreign = locality == PoolLocality::Foreign;
-        let intent_dir = effective_intent_dir(None, &host_dirs);
+        let intent_dir = effective_intent_dir(None, &sel.host_dirs);
 
-        // Validate host config count before creating any host files.
-        let cfg_paths = host_config_paths_for_pool(&host_dirs, array_guid);
-        let expected_host_replicas =
-            u16::try_from(cfg_paths.len()).context("too many host config directories for u16")?;
-        if expected_host_replicas > ferraid_core::meta::MAX_HOST_CONFIG_REPLICAS {
-            bail!(
-                "too many host config directories ({expected_host_replicas} > {})",
-                ferraid_core::meta::MAX_HOST_CONFIG_REPLICAS
-            );
-        }
-
-        // Global lock order: PoolLockGuard -> ExclusiveBacking(RW) sorted by DeviceKey -> host files.
-        reps.sort_by_key(|r| r.key);
+        // Global lock order: PoolLockGuard -> ExclusiveBacking(RW) on active replicas sorted by DeviceKey -> host files.
         let mut locked_devs: BTreeMap<DeviceKey, FileDev> = BTreeMap::new();
         let mut replica_inspected: Vec<InspectedDevice> = Vec::new();
         let mut replica_inputs: Vec<(FileDev, ReplicaId)> = Vec::new();
-        for rep in &reps {
-            let meta_pu = rep.part_uuid.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "metadata partition {} is missing valid non-zero PARTUUID",
-                    rep.path.display()
-                )
-            })?;
+        for rep in &sel.active_reps {
+            let meta_pu = rep
+                .part_uuid
+                .expect("filtered to Some in select_import_pool");
             let fdev = if let Some(d) = locked_devs.get(&rep.key) {
                 d.clone()
             } else {
@@ -272,7 +277,7 @@ impl<'a> OfflineOp for ImportPoolOp<'a> {
             &agreed,
             mirror.seqno(),
             locality,
-            &host_dirs,
+            &sel.host_dirs,
             &replica_inspected,
         )?;
         verify_expected_plan(expected, &live_plan, &self.confirm_flags())?;
