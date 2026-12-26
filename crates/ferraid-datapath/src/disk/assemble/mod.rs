@@ -31,6 +31,7 @@ use ferraid_proto::rpc::ConflictReason;
 use crate::disk::device::{AnyExclusiveBacking, BackingOpenError, DeviceKey};
 use crate::disk::select::PoolLocality;
 
+pub use phase1::{InspectedPool, inspect_pool_readonly, phase1_lockless_consensus};
 pub use resolve::{assemble_for_daemon, open_offline_pool};
 
 /// Typed error returned by pool assembly ([`assemble_for_daemon`] and

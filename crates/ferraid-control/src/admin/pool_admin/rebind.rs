@@ -127,7 +127,7 @@ pub fn rebind_disks_with_cas(
                 )
             })?;
         let ro_lock = target.into_backing();
-        let probed = probe_zero_touch_member(new_path, &ro_lock)?;
+        let probed = probe_zero_touch_member(new_path, ro_lock.as_backing_ref())?;
         locks.push(ro_lock);
 
         ensure!(

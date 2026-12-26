@@ -9,7 +9,7 @@ use ferraid_core::meta::{MemberRole, MetaPartUuid, PayloadPartUuid};
 #[cfg(any(test, feature = "test-utils"))]
 use crate::disk::device::open_inspect_backing;
 use crate::disk::device::{
-    AccessKind, DeviceKey, ExclusiveBacking, ReadWrite, lookup_kernel_partition_for_dev,
+    BackingRef, DeviceKey, ExclusiveBacking, ReadWrite, lookup_kernel_partition_for_dev,
 };
 use crate::disk::gpt::{
     self, FERRAID_INTENT_TYPE_GUID, FERRAID_META_TYPE_GUID, GptTable, generate_gpt_uuid,
@@ -75,21 +75,18 @@ pub struct ZeroTouchMember {
     pub part_uuid: PayloadPartUuid,
 }
 
-/// Inspect `path` (held exclusively via `backing`) for zero-touch
+/// Inspect `path` (via read-only [`BackingRef`]) for zero-touch
 /// [`ZeroTouchMember`] geometry and GPT `part_uuid`, operating strictly on
 /// `backing` (zero `&Path` opens or re-stats).
 ///
 /// Raw unpartitioned disks/files and legacy MBR disks are rejected cleanly.
-pub fn probe_zero_touch_member<M: AccessKind>(
-    path: &Path,
-    backing: &ExclusiveBacking<M>,
-) -> Result<ZeroTouchMember> {
+pub fn probe_zero_touch_member(path: &Path, backing: BackingRef<'_>) -> Result<ZeroTouchMember> {
     probe_zero_touch_member_with_gpt(path, backing).map(|(member, _)| member)
 }
 
-fn probe_zero_touch_member_with_gpt<M: AccessKind>(
+fn probe_zero_touch_member_with_gpt(
     path: &Path,
-    backing: &ExclusiveBacking<M>,
+    backing: BackingRef<'_>,
 ) -> Result<(ZeroTouchMember, Option<(GptTable, u64)>)> {
     let dev_len = backing.len_bytes();
     let logical_bs = u64::from(backing.logical_bs());
@@ -221,9 +218,9 @@ pub(super) fn member_payload_label(role: MemberRole, pool_name: &str) -> String 
 ///   available GPT slack `>= 8 KiB`; when `has_config == false`, leaves the
 ///   partition table completely untouched (supports both whole GPT disks/images
 ///   and kernel partition nodes).
-pub fn plan_gpt_member<M: AccessKind>(
+pub fn plan_gpt_member(
     path: &Path,
-    backing: &ExclusiveBacking<M>,
+    backing: BackingRef<'_>,
     role: MemberRole,
     adopt: bool,
     has_config: bool,

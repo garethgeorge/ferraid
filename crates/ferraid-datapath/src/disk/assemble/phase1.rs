@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -6,12 +6,171 @@ use ferraid_core::config_store::{
     CommitPhase, ConfigMirror, DecodedConfigPage, ReplicaId, read_best,
 };
 use ferraid_core::file_dev::FileDev;
-use ferraid_core::meta::{ArrayMeta, Guid, MemberState, MetaPartUuid, PoolGuid};
+use ferraid_core::meta::{ArrayMeta, Guid, MemberRole, MemberState, MetaPartUuid, PoolGuid};
 
-use super::AssembleError;
 use super::backing_store::BackingStore;
+use super::{AssembleError, OpenPoolOptions};
 use crate::disk::device::{AccessMode, DeviceKey, device_key_for, open_inspect_backing};
-use crate::disk::probe::ProbedConfigSlice;
+use crate::disk::host_config::{CONFIG_IMG_FILENAME, resolve_host_config_dirs};
+use crate::disk::identity_bind::{self, BindResult, CandidateDevice, bind_array_members};
+use crate::disk::probe::{ProbeOptions, ProbedConfigSlice, ProbedDisk};
+use crate::disk::select::{
+    PoolLocality, SelectPoolOptions, SelectedPool, classify_pool_locality, select_pool,
+};
+
+/// Lockless read-only pool snapshot produced by Phase 1 consensus and
+/// `bind_array_members` (zero `flock`, zero `O_EXCL`, zero `pool.lock`).
+pub struct InspectedPool {
+    pub meta: ArrayMeta,
+    pub seqno: u64,
+    pub locality: PoolLocality,
+    pub host_config_dirs: Vec<PathBuf>,
+    pub present_members: BTreeMap<Guid, PathBuf>,
+}
+
+pub(super) struct Phase1Snapshot {
+    pub selected: SelectedPool,
+    pub locality: PoolLocality,
+    pub host_dirs: Vec<PathBuf>,
+    pub meta: ArrayMeta,
+    pub seqno: u64,
+    pub bind_res: BindResult,
+}
+
+pub(super) fn format_bind_errors(errors: &[identity_bind::BindError]) -> String {
+    errors
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Shared strictly lockless Phase 1 discovery + consensus + member binding used
+/// by both `open_pool_locked` and [`inspect_pool_readonly`].
+pub(super) fn phase1_inspect_pool(
+    devices: &[PathBuf],
+    opts: &OpenPoolOptions,
+) -> Result<Phase1Snapshot> {
+    let auto_scanned = opts.auto_scan_when_empty && devices.is_empty();
+    let host_dirs = resolve_host_config_dirs(&opts.host_config_dirs);
+
+    let selected = select_pool(
+        &opts.pool,
+        devices,
+        &SelectPoolOptions {
+            host_config_dirs: host_dirs.clone(),
+            include_host_configs: true,
+            reject_other_disk_pools: opts.reject_other_disk_pools,
+            probe: ProbeOptions {
+                skip_unreadable: opts.allow_degraded || auto_scanned,
+                scan_dir: opts.scan_dir.clone(),
+                auto_scan_when_empty: opts.auto_scan_when_empty,
+            },
+        },
+    )?;
+
+    let array_guid = selected.array_guid;
+    let locality = classify_pool_locality(array_guid, &host_dirs);
+    if locality == PoolLocality::Foreign && !opts.allow_foreign {
+        let dirs_desc = host_dirs
+            .iter()
+            .map(|d| d.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let pool_name = selected.best_meta.array_name.to_string();
+        let detail = format!(
+            "pool '{pool_name}' ({array_guid}) is FOREIGN (no {CONFIG_IMG_FILENAME} in [{dirs_desc}]); \
+             run `ferraid pool import {pool_name}` to import it before starting"
+        );
+        return Err(AssembleError::ForeignPool {
+            pool_name,
+            pool_guid: array_guid,
+            detail,
+        }
+        .into());
+    }
+
+    let (meta, seqno) = phase1_lockless_consensus(
+        array_guid,
+        &selected.best_page,
+        &selected.disk_config_slices,
+        &selected.host_config_paths,
+        opts.allow_degraded,
+    )?;
+    let all_cands: Vec<CandidateDevice> = selected
+        .disks
+        .iter()
+        .flat_map(ProbedDisk::to_bind_candidates)
+        .collect();
+    let bind_res = bind_array_members(&meta, &all_cands);
+
+    Ok(Phase1Snapshot {
+        selected,
+        locality,
+        host_dirs,
+        meta,
+        seqno,
+        bind_res,
+    })
+}
+
+/// Strictly lockless read-only pool inspection (zero `flock`, zero `O_EXCL`,
+/// zero host `config.img` creation).
+///
+/// Mirrors `allow_foreign`, `allow_bind_errors || devices.is_empty()`, and
+/// P2-only member presence under `allow_missing_payloads`.
+pub fn inspect_pool_readonly(devices: &[PathBuf], opts: &OpenPoolOptions) -> Result<InspectedPool> {
+    let snap = phase1_inspect_pool(devices, opts)?;
+    if !snap.bind_res.is_ok() && !(opts.allow_bind_errors || devices.is_empty()) {
+        return Err(AssembleError::IdentityBindFailed {
+            pool: snap.meta.array_name.to_string(),
+            detail: format_bind_errors(&snap.bind_res.errors),
+        }
+        .into());
+    }
+
+    let ok_member_meta_uuids: BTreeSet<MetaPartUuid> = snap
+        .meta
+        .members
+        .iter()
+        .filter(|m| m.state == MemberState::Ok)
+        .filter_map(|m| m.meta_part_uuid)
+        .collect();
+    let ok_reps_by_meta: BTreeMap<MetaPartUuid, &ProbedConfigSlice> = snap
+        .selected
+        .disk_config_slices
+        .iter()
+        .filter_map(|r| {
+            let mpu = r.part_uuid?;
+            ok_member_meta_uuids.contains(&mpu).then_some((mpu, r))
+        })
+        .collect();
+
+    let mut present_members = BTreeMap::new();
+    for m in snap
+        .meta
+        .members_of(MemberRole::Data)
+        .chain(snap.meta.members_of(MemberRole::Parity))
+    {
+        if let Some(binding) = snap.bind_res.binding_for(m.part_uuid.as_guid()) {
+            present_members.insert(m.part_uuid.as_guid(), binding.candidate.path.clone());
+        } else if opts.allow_missing_payloads
+            && let Some(r) = m
+                .meta_part_uuid
+                .and_then(|mpu| ok_reps_by_meta.get(&mpu).copied())
+        {
+            present_members.insert(m.part_uuid.as_guid(), r.path.clone());
+        }
+    }
+
+    Ok(InspectedPool {
+        meta: snap.meta,
+        seqno: snap.seqno,
+        locality: snap.locality,
+        host_config_dirs: snap.host_dirs,
+        present_members,
+    })
+}
 
 pub(super) fn check_phase_drift(
     p1_seqno: u64,
@@ -101,7 +260,7 @@ fn phase1_allowed_disk_meta_uuids(
 /// [`open_inspect_backing`] (zero `flock`, zero `O_EXCL`, NEVER calls
 /// `create_or_ensure_config_img`) and run [`ConfigMirror::read_agree`] to
 /// determine the active `ArrayMeta` and `seqno`.
-pub(super) fn phase1_lockless_consensus(
+pub fn phase1_lockless_consensus(
     array_guid: Guid,
     best_page: &DecodedConfigPage,
     disk_config_slices: &[ProbedConfigSlice],

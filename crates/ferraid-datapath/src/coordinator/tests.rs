@@ -152,8 +152,16 @@ pub(super) fn create_gpt_fixture_sized(
     let (has_d_cfg, res_d) = placement_tail_policy(ConfigPlacement::All, MemberRole::Data);
     for (i, path) in [&d0, &d1].iter().enumerate() {
         let lock = open_exclusive_backing::<ReadWrite>(path).unwrap();
-        let plan =
-            plan_gpt_member(path, &lock, MemberRole::Data, false, has_d_cfg, res_d, name).unwrap();
+        let plan = plan_gpt_member(
+            path,
+            lock.as_backing_ref(),
+            MemberRole::Data,
+            false,
+            has_d_cfg,
+            res_d,
+            name,
+        )
+        .unwrap();
         let fmt = commit_gpt_member(path, &lock, &plan).unwrap();
         let meta_slice = fmt.meta_slice.unwrap();
         let meta_pu = fmt.meta_part_uuid.unwrap();
@@ -172,7 +180,7 @@ pub(super) fn create_gpt_fixture_sized(
     let (has_p_cfg, res_p) = placement_tail_policy(ConfigPlacement::All, MemberRole::Parity);
     let p_plan = plan_gpt_member(
         &p0,
-        &p_lock,
+        p_lock.as_backing_ref(),
         MemberRole::Parity,
         false,
         has_p_cfg,
@@ -1334,7 +1342,7 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
     let (has_c, res_tail) = placement_tail_policy(ConfigPlacement::All, MemberRole::Parity);
     let plan = plan_gpt_member(
         &resume_spare,
-        &lock,
+        lock.as_backing_ref(),
         MemberRole::Parity,
         false,
         has_c,
@@ -1453,7 +1461,7 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
     let (has_ep_c, res_ep_tail) = placement_tail_policy(ConfigPlacement::All, MemberRole::Parity);
     let ep_plan = plan_gpt_member(
         &ep_spare,
-        &lock,
+        lock.as_backing_ref(),
         MemberRole::Parity,
         false,
         has_ep_c,
@@ -1565,7 +1573,7 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
         let lock = open_exclusive_backing::<ReadWrite>(path).unwrap();
         let plan = plan_gpt_member(
             path,
-            &lock,
+            lock.as_backing_ref(),
             MemberRole::Data,
             false,
             has_d_cfg,
@@ -1671,7 +1679,7 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
     let (has_q_cfg, res_q) = placement_tail_policy(ConfigPlacement::All, MemberRole::Parity);
     let q0_plan = plan_gpt_member(
         &q0,
-        &q0_lock,
+        q0_lock.as_backing_ref(),
         MemberRole::Parity,
         false,
         has_q_cfg,
@@ -1777,7 +1785,7 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
     let (has_sp_c, res_sp_tail) = placement_tail_policy(ConfigPlacement::All, MemberRole::Parity);
     let sp_plan = plan_gpt_member(
         &p0_spare,
-        &sp_lock,
+        sp_lock.as_backing_ref(),
         MemberRole::Parity,
         false,
         has_sp_c,

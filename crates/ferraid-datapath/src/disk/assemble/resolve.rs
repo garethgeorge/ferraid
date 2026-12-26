@@ -13,7 +13,7 @@ use ferraid_core::meta::{
 use super::backing_store::{
     BackingStore, SliceCoord, is_kernel_ebusy, is_lock_contention, slice_uring,
 };
-use super::phase1::{check_phase_drift, phase1_lockless_consensus};
+use super::phase1::{check_phase_drift, format_bind_errors, phase1_inspect_pool};
 use super::resume::collect_resume_candidates;
 #[cfg(test)]
 use super::run_phase1_after_hook;
@@ -26,16 +26,13 @@ use crate::disk::device::{
     resolve_parent_dev_num,
 };
 use crate::disk::gpt::{FERRAID_INTENT_TYPE_GUID, FERRAID_META_TYPE_GUID};
-use crate::disk::host_config::{
-    CONFIG_IMG_FILENAME, create_or_ensure_config_img, effective_intent_dir,
-    resolve_host_config_dirs,
-};
-use crate::disk::identity_bind::{self, CandidateDevice, bind_array_members};
+use crate::disk::host_config::{create_or_ensure_config_img, effective_intent_dir};
+use crate::disk::identity_bind::{self, CandidateDevice};
 use crate::disk::intent_resolve::{
     ParityDiskAnchor, resolve_from_probed_disks, verify_intent_header_owner,
 };
-use crate::disk::probe::{ProbeOptions, ProbedConfigSlice, ProbedDisk, ProbedSlice, SliceOrigin};
-use crate::disk::select::{PoolLocality, SelectPoolOptions, classify_pool_locality, select_pool};
+use crate::disk::probe::{ProbedConfigSlice, ProbedDisk, ProbedSlice, SliceOrigin};
+use crate::disk::select::PoolLocality;
 use crate::io::uring_dev::{UringDev, UringReactor};
 
 struct ResolvedCoords {
@@ -57,14 +54,6 @@ struct OpenedPool {
     store: BackingStore,
     intent_log_dir: PathBuf,
     disks: Vec<ProbedDisk>,
-}
-
-fn format_bind_errors(errors: &[identity_bind::BindError]) -> String {
-    errors
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join("; ")
 }
 
 fn anchor_for_slice(disk: &ProbedDisk, slice: &ProbedSlice) -> ParityDiskAnchor {
@@ -253,52 +242,16 @@ fn open_pool_locked(
 ) -> Result<OpenedPool> {
     let read_only = mode.read_only(opts.read_only);
     let auto_scanned = opts.auto_scan_when_empty && devices.is_empty();
-    let host_dirs = resolve_host_config_dirs(&opts.host_config_dirs);
-
-    let selected = select_pool(
-        &opts.pool,
-        devices,
-        &SelectPoolOptions {
-            host_config_dirs: host_dirs.clone(),
-            include_host_configs: true,
-            reject_other_disk_pools: opts.reject_other_disk_pools,
-            probe: ProbeOptions {
-                skip_unreadable: opts.allow_degraded || auto_scanned,
-                scan_dir: opts.scan_dir.clone(),
-                auto_scan_when_empty: opts.auto_scan_when_empty,
-            },
-        },
-    )?;
-
-    let array_guid = selected.array_guid;
-    let locality = classify_pool_locality(array_guid, &host_dirs);
-    if locality == PoolLocality::Foreign && !opts.allow_foreign {
-        let dirs_desc = host_dirs
-            .iter()
-            .map(|d| d.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let pool_name = selected.best_meta.array_name.to_string();
-        let detail = format!(
-            "pool '{pool_name}' ({array_guid}) is FOREIGN (no {CONFIG_IMG_FILENAME} in [{dirs_desc}]); \
-             run `ferraid pool import {pool_name}` to import it before starting"
-        );
-        return Err(AssembleError::ForeignPool {
-            pool_name,
-            pool_guid: array_guid,
-            detail,
-        }
-        .into());
-    }
 
     // ---- Phase 1: strictly lockless RO read_agree (zero locks, zero host file creation) ----
-    let (p1_meta, p1_seqno) = phase1_lockless_consensus(
-        array_guid,
-        &selected.best_page,
-        &selected.disk_config_slices,
-        &selected.host_config_paths,
-        opts.allow_degraded,
-    )?;
+    let snap = phase1_inspect_pool(devices, opts)?;
+    let selected = snap.selected;
+    let array_guid = selected.array_guid;
+    let locality = snap.locality;
+    let host_dirs = snap.host_dirs;
+    let p1_meta = snap.meta;
+    let p1_seqno = snap.seqno;
+    let bind_res = snap.bind_res;
 
     #[cfg(test)]
     run_phase1_after_hook();
@@ -331,13 +284,6 @@ fn open_pool_locked(
             }
         }
     }
-
-    let all_cands: Vec<CandidateDevice> = selected
-        .disks
-        .iter()
-        .flat_map(ProbedDisk::to_bind_candidates)
-        .collect();
-    let bind_res = bind_array_members(&p1_meta, &all_cands);
 
     // Compute `rw_keys` only on offline read-write opens (daemon & RO boots never consult it).
     let mut rw_keys: BTreeSet<DeviceKey> = BTreeSet::new();

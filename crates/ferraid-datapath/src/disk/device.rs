@@ -209,8 +209,59 @@ impl BackingInner {
     }
 }
 
+/// Opaque read-only view of an already-opened backing ([`InspectBacking`],
+/// [`ExclusiveBacking<M>`], or [`AnyExclusiveBacking`]). Never constructible
+/// from a raw `&File`, preserving centralized opens and compile-time RW write
+/// gates.
+#[derive(Clone, Copy)]
+pub struct BackingRef<'a>(&'a BackingInner);
+
+impl<'a> BackingRef<'a> {
+    pub fn as_file(self) -> &'a File {
+        self.0.as_file()
+    }
+
+    pub fn identity(self) -> BackingIdentity {
+        self.0.identity()
+    }
+
+    pub fn key(self) -> DeviceKey {
+        self.0.identity.key
+    }
+
+    pub fn dev_num(self) -> (u32, u32) {
+        self.0.identity.dev_num
+    }
+
+    pub fn len_bytes(self) -> u64 {
+        self.0.identity.len_bytes
+    }
+
+    pub fn logical_bs(self) -> u32 {
+        self.0.identity.logical_bs
+    }
+
+    pub fn is_block(self) -> bool {
+        self.0.identity.is_block
+    }
+
+    pub fn is_partition(self) -> bool {
+        self.0.identity.is_partition
+    }
+
+    /// Clone fd into a [`FileDev`] (the kernel enforces `O_RDONLY` on handles
+    /// borrowed from [`InspectBacking`]).
+    pub fn clone_file_dev(self) -> Result<FileDev> {
+        self.0.clone_file_dev("backing")
+    }
+}
+
 macro_rules! delegate_backing_accessors {
     ($clone_kind:literal, $ref_fn:ident, $into_fn:ident) => {
+        pub fn as_backing_ref(&self) -> BackingRef<'_> {
+            BackingRef(self.$ref_fn())
+        }
+
         pub fn as_file(&self) -> &File {
             self.$ref_fn().as_file()
         }

@@ -118,7 +118,7 @@ fn format_find_and_wipe_gpt_member_roundtrip() {
     let lock = open_exclusive_backing::<ReadWrite>(disk.path()).unwrap();
     let plan = plan_gpt_member(
         disk.path(),
-        &lock,
+        lock.as_backing_ref(),
         MemberRole::Parity,
         false,
         true,
@@ -239,7 +239,7 @@ fn adopt_selects_unique_non_firmware_payload_regardless_of_slot() {
         )
         .unwrap();
         let lock = open_exclusive_backing::<ReadWrite>(disk.path()).unwrap();
-        let probed = probe_zero_touch_member(disk.path(), &lock).unwrap();
+        let probed = probe_zero_touch_member(disk.path(), lock.as_backing_ref()).unwrap();
         assert_eq!(
             probed.part_uuid.as_guid(),
             gpt::gpt_bytes_to_guid(&data_uuid)
@@ -290,7 +290,7 @@ fn adopt_selects_unique_non_firmware_payload_regardless_of_slot() {
         )
         .unwrap();
         let lock = open_exclusive_backing::<ReadWrite>(disk.path()).unwrap();
-        let err = probe_zero_touch_member(disk.path(), &lock).unwrap_err();
+        let err = probe_zero_touch_member(disk.path(), lock.as_backing_ref()).unwrap_err();
         let msg = format!("{err:#}");
         assert!(
             msg.contains(&gpt::format_gpt_guid(&data_a))
@@ -332,7 +332,7 @@ fn adopt_selects_unique_non_firmware_payload_regardless_of_slot() {
         )
         .unwrap();
         let lock = open_exclusive_backing::<ReadWrite>(disk.path()).unwrap();
-        let probed = probe_zero_touch_member(disk.path(), &lock).unwrap();
+        let probed = probe_zero_touch_member(disk.path(), lock.as_backing_ref()).unwrap();
         assert_eq!(
             probed.part_uuid.as_guid(),
             gpt::gpt_bytes_to_guid(&data_uuid)
@@ -372,7 +372,7 @@ fn adopt_selects_unique_non_firmware_payload_regardless_of_slot() {
         )
         .unwrap();
         let lock = open_exclusive_backing::<ReadWrite>(disk.path()).unwrap();
-        let probed = probe_zero_touch_member(disk.path(), &lock).unwrap();
+        let probed = probe_zero_touch_member(disk.path(), lock.as_backing_ref()).unwrap();
         assert_eq!(
             probed.part_uuid.as_guid(),
             gpt::gpt_bytes_to_guid(&data_uuid)
@@ -432,7 +432,7 @@ fn plan_and_commit_adopt_data_in_slot_3_appends_meta_with_exact_guids() {
         let lock = open_exclusive_backing::<ReadWrite>(disk.path()).unwrap();
         let plan = plan_gpt_member(
             disk.path(),
-            &lock,
+            lock.as_backing_ref(),
             MemberRole::Data,
             true,
             true,
@@ -698,7 +698,7 @@ fn single_exclusive_rw_token_flows_from_preflight_through_plan_and_commit() {
 
     let plan = plan_gpt_member(
         target.path(),
-        target.backing(),
+        target.backing().as_backing_ref(),
         MemberRole::Data,
         false,
         true,
@@ -999,7 +999,7 @@ fn commit_gpt_member_rejects_mismatched_backing_device_key_or_length() {
 
     let plan = plan_gpt_member(
         disk_a.path(),
-        &lock_a,
+        lock_a.as_backing_ref(),
         MemberRole::Data,
         false,
         true,
@@ -1565,7 +1565,7 @@ fn fuzz_adopt_member(seed: u64, rng: &mut rand_chacha::ChaCha8Rng) {
         assert!(
             plan_gpt_member(
                 disk.path(),
-                &lock,
+                lock.as_backing_ref(),
                 MemberRole::Parity,
                 true,
                 false,
@@ -1588,7 +1588,7 @@ fn fuzz_adopt_member(seed: u64, rng: &mut rand_chacha::ChaCha8Rng) {
         let unique_adopt = (adoptable.len() == 1).then(|| adoptable[0]);
         let usable_ok =
             unique_adopt.is_some_and(|p| align_down(p.len_bytes(lbs), BLOCK_ALIGN as u64) > 0);
-        let probe_res = probe_zero_touch_member(disk.path(), &lock);
+        let probe_res = probe_zero_touch_member(disk.path(), lock.as_backing_ref());
 
         if !(initial_table.is_some() && usable_ok) {
             let err = probe_res.expect_err("probe_zero_touch_member must fail closed");
@@ -1613,7 +1613,7 @@ fn fuzz_adopt_member(seed: u64, rng: &mut rand_chacha::ChaCha8Rng) {
                 assert!(
                     plan_gpt_member(
                         disk.path(),
-                        &lock,
+                        lock.as_backing_ref(),
                         MemberRole::Data,
                         true,
                         hc,
@@ -1648,7 +1648,7 @@ fn fuzz_adopt_member(seed: u64, rng: &mut rand_chacha::ChaCha8Rng) {
         // Zero-touch adoption (has_config=false) leaves the ENTIRE disk byte-for-byte untouched.
         let zplan = plan_gpt_member(
             disk.path(),
-            &lock,
+            lock.as_backing_ref(),
             MemberRole::Data,
             true,
             false,
@@ -1676,7 +1676,7 @@ fn fuzz_adopt_member(seed: u64, rng: &mut rand_chacha::ChaCha8Rng) {
         let has_free_gap = oracle_member_has_meta_gap(tbl);
         let cplan_res = plan_gpt_member(
             disk.path(),
-            &lock,
+            lock.as_backing_ref(),
             MemberRole::Data,
             true,
             true,

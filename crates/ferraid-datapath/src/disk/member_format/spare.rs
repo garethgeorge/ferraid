@@ -130,7 +130,7 @@ pub fn prepare_spare_disk(
     // Case A: kernel partition node (strictly payload-only; external host config & intent).
     if is_part {
         validate_partition_spare_spec(spare_path, spec.has_config)?;
-        let probed = probe_zero_touch_member(spare_path, backing)?;
+        let probed = probe_zero_touch_member(spare_path, backing.as_backing_ref())?;
         if spec.resuming
             && let Some(expected_pu) = spec.expected_payload_uuid
             && probed.part_uuid != expected_pu

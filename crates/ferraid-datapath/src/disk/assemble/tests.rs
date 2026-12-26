@@ -818,7 +818,8 @@ fn phase1_excludes_forked_stale_spare_and_preserves_torn_tentative_discard() {
         let b = crate::disk::device::open_exclusive_backing::<crate::disk::device::ReadWrite>(path)
             .unwrap();
         let (has_c, res) = placement_tail_policy(ConfigPlacement::All, role);
-        let plan = plan_gpt_member(path, &b, role, false, has_c, res, "f3pool").unwrap();
+        let plan =
+            plan_gpt_member(path, b.as_backing_ref(), role, false, has_c, res, "f3pool").unwrap();
         commit_gpt_member(path, &b, &plan).unwrap()
     };
     let fmt_d0 = format_disk(&d0, MemberRole::Data);
@@ -942,10 +943,49 @@ fn phase1_excludes_forked_stale_spare_and_preserves_torn_tentative_discard() {
     });
     drop(d0_meta);
 
+    // `inspect_pool_readonly` must work locklessly while another handle holds
+    // exclusive locks on members + host config, discard torn `Tentative(3)`,
+    // and reject foreign pools unless `allow_foreign` is set.
+    let mut opts_torn = OpenPoolOptions::for_pool("f3pool-v2");
+    opts_torn.host_config_dirs = vec![host_dir.clone()];
+    let lock_d0 =
+        crate::disk::device::open_exclusive_backing::<crate::disk::device::ReadWrite>(&d0).unwrap();
+    let lock_p0 =
+        crate::disk::device::open_exclusive_backing::<crate::disk::device::ReadWrite>(&p0).unwrap();
+    let lock_cfg =
+        crate::disk::device::open_exclusive_backing::<crate::disk::device::ReadWrite>(&cfg_path)
+            .unwrap();
+    let inspected = super::inspect_pool_readonly(&[d0.clone(), p0.clone()], &opts_torn)
+        .expect("inspect_pool_readonly must succeed locklessly on torn Tentative(S+1)");
+    assert_eq!(inspected.seqno, 2);
+    assert_eq!(inspected.meta.members[1].state, MemberState::Ok);
+    assert_eq!(inspected.locality, crate::disk::select::PoolLocality::Local);
+    assert_eq!(inspected.host_config_dirs, vec![host_dir.clone()]);
+    assert_eq!(inspected.present_members.len(), 2);
+    drop((lock_d0, lock_p0, lock_cfg));
+
+    let foreign_dir = dir.path().join("empty_pools");
+    std::fs::create_dir_all(&foreign_dir).unwrap();
+    let mut foreign_opts = OpenPoolOptions::for_pool("f3pool-v2");
+    foreign_opts.host_config_dirs = vec![foreign_dir];
+    let foreign_err = super::inspect_pool_readonly(&[d0.clone(), p0.clone()], &foreign_opts)
+        .err()
+        .unwrap();
+    assert!(matches!(
+        foreign_err.downcast_ref::<AssembleError>(),
+        Some(AssembleError::ForeignPool { .. })
+    ));
+    foreign_opts.allow_foreign = true;
+    let foreign_ok = super::inspect_pool_readonly(&[d0.clone(), p0.clone()], &foreign_opts)
+        .expect("allow_foreign must inspect foreign pool locklessly");
+    assert_eq!(
+        foreign_ok.locality,
+        crate::disk::select::PoolLocality::Foreign
+    );
+    assert_eq!(foreign_ok.seqno, 2);
+
     // `open_offline_pool` must NOT falsely adopt `Tentative(3)` and must NOT hit
     // phase drift; it discards torn `Tentative(3)` and keeps `p0` Ok at seqno 2.
-    let mut opts_torn = OpenPoolOptions::for_pool("f3pool-v2");
-    opts_torn.host_config_dirs = vec![host_dir];
     let recovered = open_offline_pool(&[d0, p0], &opts_torn).expect(
         "torn Tentative(S+1) marking p0 Failed must discard cleanly via Committed(S) union",
     );
@@ -971,7 +1011,16 @@ fn backing_store_catches_device_key_mismatch_and_gpt_layout_shift() {
         let b = crate::disk::device::open_exclusive_backing::<crate::disk::device::ReadWrite>(&d0)
             .unwrap();
         let (has_c, res) = placement_tail_policy(ConfigPlacement::All, MemberRole::Data);
-        let plan = plan_gpt_member(&d0, &b, MemberRole::Data, false, has_c, res, "f4pool").unwrap();
+        let plan = plan_gpt_member(
+            &d0,
+            b.as_backing_ref(),
+            MemberRole::Data,
+            false,
+            has_c,
+            res,
+            "f4pool",
+        )
+        .unwrap();
         commit_gpt_member(&d0, &b, &plan).unwrap()
     };
     drop(fmt.meta_slice.take());
@@ -1113,7 +1162,16 @@ fn phase1_backing_store_and_resolve_edge_branches() {
     let fmt_one = |path: &Path, role: MemberRole| {
         let b = open_exclusive_backing::<crate::disk::device::ReadWrite>(path).unwrap();
         let (has_c, res) = placement_tail_policy(ConfigPlacement::All, role);
-        let plan = plan_gpt_member(path, &b, role, false, has_c, res, "edgepool").unwrap();
+        let plan = plan_gpt_member(
+            path,
+            b.as_backing_ref(),
+            role,
+            false,
+            has_c,
+            res,
+            "edgepool",
+        )
+        .unwrap();
         commit_gpt_member(path, &b, &plan).unwrap()
     };
     let fmt_d0 = fmt_one(&d0, MemberRole::Data);

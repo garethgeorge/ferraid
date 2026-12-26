@@ -561,7 +561,7 @@ mod tests {
         let (has_c1, res1) = placement_tail_policy(ConfigPlacement::All, MemberRole::Parity);
         let plan0 = plan_gpt_member(
             d0_path,
-            &f0,
+            f0.as_backing_ref(),
             MemberRole::Data,
             false,
             has_c0,
@@ -571,7 +571,7 @@ mod tests {
         .unwrap();
         let plan1 = plan_gpt_member(
             p0_path,
-            &f1,
+            f1.as_backing_ref(),
             MemberRole::Parity,
             false,
             has_c1,

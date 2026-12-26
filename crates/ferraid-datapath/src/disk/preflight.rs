@@ -15,7 +15,9 @@
 //!    and mdadm.
 //! 4. Role × signature enforcement policy matrix.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -26,20 +28,21 @@ use ferraid_core::config_store::read_best;
 use ferraid_core::file_dev::FileDev;
 use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
 use ferraid_core::meta::{FsKind, FsSignature, Guid};
+use ferraid_proto::rpc::{ConfirmFlags, PlanImpact, VdevMount};
 
 use crate::disk::device::{
-    AccessKind, BackingOpenError, DeviceKey, ExclusiveBacking, collect_related_block_devs_in,
-    device_key_for, open_exclusive_backing, read_aligned_at, read_sysfs_holders_in,
-    resolve_parent_dev_num_in,
+    AccessKind, BackingIdentity, BackingOpenError, BackingRef, DeviceKey, ExclusiveBacking,
+    collect_related_block_devs_in, device_key_for, open_exclusive_backing, open_inspect_backing,
+    read_aligned_at, read_sysfs_holders_in, resolve_parent_dev_num_in,
 };
 use crate::disk::gpt::{
     FERRAID_INTENT_TYPE_GUID_BYTES, FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID_BYTES,
     probe_gpt,
 };
 use crate::disk::intent_resolve::read_best_intent_header;
-use crate::disk::mountinfo::find_mounts_for_devs;
 #[cfg(test)]
 use crate::disk::mountinfo::parse_mountinfo_for_devs;
+use crate::disk::mountinfo::{self, find_mounts_for_devs};
 use crate::disk::planner::PlanError;
 
 // ---- Read-only signature probing -----------------------------------------
@@ -547,19 +550,32 @@ pub fn dedup_canonical_devices(paths: &[PathBuf]) -> Result<()> {
 
 // ---- Unconditional mount & sysfs holder guards ---------------------------
 
-fn check_holders_under(sysfs_root: &Path, related_devs: &BTreeSet<(u32, u32)>) -> Result<()> {
-    for &(maj, min) in related_devs {
-        let names = read_sysfs_holders_in(sysfs_root, maj, min);
-        if !names.is_empty() {
-            return Err(PlanError::PreFlightFailed(format!(
-                "block device {maj}:{min} has active kernel holder(s): {} \
-                 (dm-crypt/LVM/mdraid/zfs/ublk) — unconditional safety refusal",
-                names.join(", ")
-            ))
-            .into());
+fn collect_related_mounts_and_holders_in(
+    major: u32,
+    minor: u32,
+    sysfs_root: &Path,
+    mountinfo_path: &Path,
+) -> Result<(Vec<VdevMount>, Vec<String>)> {
+    let related = collect_related_block_devs_in(sysfs_root, major, minor);
+    let mounts: Vec<VdevMount> = find_mounts_for_devs(mountinfo_path, &related)?
+        .into_iter()
+        .map(|m| VdevMount {
+            mountpoint: m.entry.mountpoint,
+            fstype: m.entry.fstype,
+            read_only: m.entry.read_only,
+            source: m.entry.source,
+        })
+        .collect();
+
+    let mut holders = Vec::new();
+    for &(r_maj, r_min) in &related {
+        for h in read_sysfs_holders_in(sysfs_root, r_maj, r_min) {
+            holders.push(format!("{r_maj}:{r_min}:{h}"));
         }
     }
-    Ok(())
+    holders.sort();
+    holders.dedup();
+    Ok((mounts, holders))
 }
 
 fn check_mounts_and_holders_with_roots(
@@ -569,30 +585,56 @@ fn check_mounts_and_holders_with_roots(
     sysfs_root: &Path,
     mountinfo_path: &Path,
 ) -> Result<()> {
-    let related = collect_related_block_devs_in(sysfs_root, major, minor);
-
-    let conflicts = find_mounts_for_devs(mountinfo_path, &related)?;
-    if let Some(first) = conflicts.first() {
+    let (mounts, holders) =
+        collect_related_mounts_and_holders_in(major, minor, sysfs_root, mountinfo_path)?;
+    if let Some(first) = mounts.first() {
         return Err(PlanError::PreFlightFailed(format!(
-            "target {} (related block node {}:{}) is currently mounted at '{}' (source '{}') \
+            "target {} (related block node {major}:{minor}) is currently mounted at '{}' (source '{}') \
              — unconditional safety refusal (cannot be overridden with --force)",
             path.display(),
-            first.dev.0,
-            first.dev.1,
-            first.entry.mountpoint,
-            first.entry.source
+            first.mountpoint,
+            first.source
         ))
         .into());
     }
+    if !holders.is_empty() {
+        return Err(PlanError::PreFlightFailed(format!(
+            "target {} (block {major}:{minor}) has active kernel holder(s): {} \
+             (dm-crypt/LVM/mdraid/zfs/ublk) — unconditional safety refusal (cannot be overridden with --force)",
+            path.display(),
+            holders.join(", ")
+        ))
+        .into());
+    }
+    Ok(())
+}
 
-    check_holders_under(sysfs_root, &related).with_context(|| {
-        format!(
-            "target {} (block {major}:{minor}) is held by an active kernel consumer \
-             (cannot be overridden with --force)",
-            path.display()
-        )
-    })?;
-
+/// Unconditionally refuse if `inspected` (or any parent whole disk / child
+/// partition) is mounted in `/proc/self/mountinfo` or has active kernel
+/// holders under `/sys/dev/block/<maj>:<min>/holders/`.
+///
+/// Never bypassable by `--force`.
+pub fn ensure_unmounted_and_unheld(inspected: &InspectedDevice) -> Result<()> {
+    let (major, minor) = inspected.identity.dev_num;
+    if let Some(first) = inspected.mounts.first() {
+        return Err(PlanError::PreFlightFailed(format!(
+            "target {} (related block node {major}:{minor}) is currently mounted at '{}' (source '{}') \
+             — unconditional safety refusal (cannot be overridden with --force)",
+            inspected.path.display(),
+            first.mountpoint,
+            first.source
+        ))
+        .into());
+    }
+    if !inspected.holders.is_empty() {
+        return Err(PlanError::PreFlightFailed(format!(
+            "target {} (block {major}:{minor}) has active kernel holder(s): {} \
+             (dm-crypt/LVM/mdraid/zfs/ublk) — unconditional safety refusal (cannot be overridden with --force)",
+            inspected.path.display(),
+            inspected.holders.join(", ")
+        ))
+        .into());
+    }
     Ok(())
 }
 
@@ -622,10 +664,9 @@ pub fn check_mounts_and_holders_for_backing<M: AccessKind>(
 // ---- Shared pure signature classification --------------------------------
 
 /// Pure classification of probed [`ForeignSignature`]s shared by preflight
-/// enforcement ([`evaluate_policy`]) and anti-TOCTOU plan derivation
-/// ([`crate::disk::planner`]).
+/// enforcement ([`assess_target_policy`]) and `ferraid-control` planners.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SignatureSummary {
+pub struct SignatureSummary {
     pub is_blank: bool,
     pub has_ferraid: bool,
     pub has_lvm2: bool,
@@ -639,15 +680,64 @@ impl SignatureSummary {
     /// True when the disk contains signatures incompatible with
     /// `--keep-existing-data` adoption (Ferraid metadata, LVM2 PV, mdadm
     /// superblock, or legacy non-protective MBR).
-    pub(crate) fn blocks_adopt(&self) -> bool {
+    pub fn blocks_adopt(&self) -> bool {
         self.has_ferraid || self.has_lvm2 || self.has_mdadm || self.has_legacy_mbr
     }
 
     /// True when the disk carries non-blank adoptable existing data
     /// (a direct filesystem or clean GPT without Ferraid/LVM2/mdadm/legacy MBR).
-    pub(crate) fn is_adoptable_existing(&self) -> bool {
+    pub fn is_adoptable_existing(&self) -> bool {
         !self.is_blank && !self.blocks_adopt() && (self.fs_sig.is_some() || self.has_gpt)
     }
+}
+
+/// Single unified device probe snapshot over an opened [`BackingRef`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InspectedDevice {
+    pub path: PathBuf,
+    pub identity: BackingIdentity,
+    pub signatures: Vec<ForeignSignature>,
+    pub summary: SignatureSummary,
+    pub mounts: Vec<VdevMount>,
+    pub holders: Vec<String>,
+}
+
+/// Probe an already-opened backing without reopening `path`.
+///
+/// Fail-closed: propagates `find_mounts_for_devs` errors instead of ignoring
+/// unreadable mountinfo tables.
+pub fn inspect_backing(path: &Path, backing: BackingRef<'_>) -> Result<InspectedDevice> {
+    let identity = backing.identity();
+    let signatures = probe_foreign_signatures(
+        backing.as_file(),
+        identity.len_bytes,
+        u64::from(identity.logical_bs),
+    )?;
+    let summary = classify_signatures(&signatures);
+    let (mounts, holders) = if identity.is_block {
+        collect_related_mounts_and_holders_in(
+            identity.dev_num.0,
+            identity.dev_num.1,
+            Path::new("/sys"),
+            Path::new(mountinfo::PROC_MOUNTINFO_PATH),
+        )?
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    Ok(InspectedDevice {
+        path: path.to_path_buf(),
+        identity,
+        signatures,
+        summary,
+        mounts,
+        holders,
+    })
+}
+
+/// Strictly lockless read-only inspection for preview / `--dry-run`.
+pub fn inspect_device_readonly(path: &Path) -> Result<InspectedDevice> {
+    let backing = open_inspect_backing(path)?;
+    inspect_backing(path, backing.as_backing_ref())
 }
 
 /// Classify a slice of probed [`ForeignSignature`]s into a [`SignatureSummary`].
@@ -786,19 +876,95 @@ impl<M: AccessKind> VerifiedTarget<M> {
     }
 }
 
+/// Single source of truth for Role x Signature policy.
+pub struct TargetAssessment {
+    pub impacts: Vec<PlanImpact>,
+    pub required: ConfirmFlags,
+    /// Exact enforcement decision given `opts` (`ForeignMember` / `PreFlightFailed`).
+    pub outcome: Result<PlannedAction, PlanError>,
+}
+
+/// Assess target impacts, required confirmation flags, and enforcement decision
+/// from a single [`InspectedDevice`]:
+/// - Active mounts emit [`PlanImpact::MountedVdev`] (not an error here; apply
+///   enforces them unconditionally via [`ensure_unmounted_and_unheld`]).
+/// - When `role == TargetRole::DataAdd && !summary.is_blank && opts.force`,
+///   emits [`PlanImpact::ForeignSignature`] + `required.force = true` (never
+///   [`PlanImpact::AdoptsExistingData`]).
+/// - Keeps exact [`PlanError::ForeignMember`] vs [`PlanError::PreFlightFailed`]
+///   in `outcome`.
+pub fn assess_target_policy(
+    inspected: &InspectedDevice,
+    role: TargetRole,
+    opts: PreflightOpts,
+) -> TargetAssessment {
+    let mut impacts = Vec::new();
+    let mut required = ConfirmFlags::default();
+    let display_path = inspected.path.display().to_string();
+
+    if !inspected.mounts.is_empty() {
+        impacts.push(PlanImpact::MountedVdev {
+            vdev: display_path.clone(),
+            mounts: inspected.mounts.clone(),
+        });
+    }
+
+    if !inspected.summary.is_blank {
+        if role == TargetRole::DataAdd && inspected.summary.is_adoptable_existing() && !opts.force {
+            let fstype = inspected
+                .summary
+                .fs_sig
+                .as_ref()
+                .map(|fs| format!("{:?}", fs.kind).to_ascii_lowercase());
+            impacts.push(PlanImpact::AdoptsExistingData {
+                device: display_path,
+                fstype,
+            });
+            required.adopt = true;
+        } else {
+            let mut sigs: Vec<String> = inspected
+                .signatures
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            sigs.sort();
+            sigs.dedup();
+            for signature in sigs {
+                impacts.push(PlanImpact::ForeignSignature {
+                    device: display_path.clone(),
+                    signature,
+                });
+            }
+            required.force = true;
+        }
+    }
+
+    let outcome = evaluate_policy(
+        &inspected.path,
+        role,
+        opts,
+        &inspected.signatures,
+        &inspected.summary,
+    );
+    TargetAssessment {
+        impacts,
+        required,
+        outcome,
+    }
+}
+
 fn evaluate_policy(
     path: &Path,
     role: TargetRole,
     opts: PreflightOpts,
     signatures: &[ForeignSignature],
     summary: &SignatureSummary,
-) -> Result<PlannedAction> {
+) -> Result<PlannedAction, PlanError> {
     if opts.adopt && opts.force {
         return Err(PlanError::PreFlightFailed(format!(
             "{}: --keep-existing-data and --force are mutually exclusive",
             path.display()
-        ))
-        .into());
+        )));
     }
 
     let sig_summary = || {
@@ -829,8 +995,7 @@ fn evaluate_policy(
                             path.display(),
                             sig_summary()
                         ),
-                    }
-                    .into())
+                    })
                 }
             } else if opts.adopt {
                 if !summary.is_adoptable_existing() {
@@ -839,8 +1004,7 @@ fn evaluate_policy(
                          refusing adoption (pass --force to wipe instead)",
                         path.display(),
                         sig_summary()
-                    ))
-                    .into());
+                    )));
                 }
                 Ok(PlannedAction::AdoptZeroTouch)
             } else if opts.force {
@@ -851,8 +1015,7 @@ fn evaluate_policy(
                      or --force to wipe",
                     path.display(),
                     sig_summary()
-                ))
-                .into())
+                )))
             }
         }
         TargetRole::Parity | TargetRole::DataReplace => {
@@ -872,18 +1035,43 @@ fn evaluate_policy(
                         path.display(),
                         sig_summary()
                     ),
-                }
-                .into())
+                })
             } else {
                 Err(PlanError::PreFlightFailed(format!(
                     "{} is not blank (found: {}); refusing {target_noun} target without --force",
                     path.display(),
                     sig_summary()
-                ))
-                .into())
+                )))
             }
         }
     }
+}
+
+/// Single-probe verification helper consuming an already-inspected
+/// [`InspectedDevice`] paired with its held [`ExclusiveBacking`].
+pub(crate) fn verify_locked_inspected<M: AccessKind>(
+    backing: ExclusiveBacking<M>,
+    inspected: InspectedDevice,
+    role: TargetRole,
+    opts: PreflightOpts,
+) -> Result<VerifiedTarget<M>> {
+    ensure_unmounted_and_unheld(&inspected)?;
+    let assessment = assess_target_policy(&inspected, role, opts);
+    let action = assessment.outcome?;
+    let report = PreflightReport {
+        path: inspected.path,
+        dev_len: inspected.identity.len_bytes,
+        logical_bs: u64::from(inspected.identity.logical_bs),
+        is_block_device: inspected.identity.is_block,
+        signatures: inspected.signatures,
+        fs_sig: inspected.summary.fs_sig,
+        action,
+    };
+    Ok(VerifiedTarget {
+        path: report.path.clone(),
+        backing,
+        report,
+    })
 }
 
 /// Run mount/holder verification and policy enforcement on an already-opened
@@ -895,49 +1083,42 @@ pub(crate) fn preflight_locked_with_signatures<M: AccessKind>(
     role: TargetRole,
     opts: PreflightOpts,
 ) -> Result<VerifiedTarget<M>> {
-    // 1. Unconditional mount & holder checks via opened dev_num (NEVER bypassable).
-    check_mounts_and_holders_for_backing(path, &backing)?;
-
-    let is_block_device = backing.is_block();
-    let dev_len = backing.len_bytes();
-    let logical_bs = u64::from(backing.logical_bs());
-    let summary = classify_signatures(&signatures);
-
-    // 2. Enforce role x signature safety matrix.
-    let action = evaluate_policy(path, role, opts, &signatures, &summary)?;
-
-    let report = PreflightReport {
-        path: path.to_path_buf(),
-        dev_len,
-        logical_bs,
-        is_block_device,
-        signatures,
-        fs_sig: summary.fs_sig,
-        action,
+    let identity = backing.identity();
+    let (mounts, holders) = if identity.is_block {
+        collect_related_mounts_and_holders_in(
+            identity.dev_num.0,
+            identity.dev_num.1,
+            Path::new("/sys"),
+            Path::new(mountinfo::PROC_MOUNTINFO_PATH),
+        )?
+    } else {
+        (Vec::new(), Vec::new())
     };
-
-    Ok(VerifiedTarget {
+    let summary = classify_signatures(&signatures);
+    let inspected = InspectedDevice {
         path: path.to_path_buf(),
-        backing,
-        report,
-    })
+        identity,
+        signatures,
+        summary,
+        mounts,
+        holders,
+    };
+    verify_locked_inspected(backing, inspected, role, opts)
 }
 
 /// Run the full pre-flight safety pipeline on an already-opened
 /// [`ExclusiveBacking`] token without re-opening `path`:
-/// 1. Unconditional mount & sysfs holder guard via `backing.dev_num()`
-/// 2. Strictly read-only signature & filesystem probe on `backing.as_file()`
-/// 3. Role × signature enforcement matrix via [`classify_signatures`]
+/// 1. Inspect signatures, mounts, and sysfs holders via [`inspect_backing`]
+/// 2. Enforce unconditional mount/holder guard and role × signature policy via
+///    [`verify_locked_inspected`]
 pub(crate) fn preflight_locked_backing<M: AccessKind>(
     path: &Path,
     backing: ExclusiveBacking<M>,
     role: TargetRole,
     opts: PreflightOpts,
 ) -> Result<VerifiedTarget<M>> {
-    let dev_len = backing.len_bytes();
-    let logical_bs = u64::from(backing.logical_bs());
-    let signatures = probe_foreign_signatures(backing.as_file(), dev_len, logical_bs)?;
-    preflight_locked_with_signatures(path, backing, signatures, role, opts)
+    let inspected = inspect_backing(path, backing.as_backing_ref())?;
+    verify_locked_inspected(backing, inspected, role, opts)
 }
 
 /// Single-open pre-flight safety pipeline on `path`:
@@ -1282,6 +1463,42 @@ mod tests {
             )
             .is_err()
         );
+
+        let mounted = InspectedDevice {
+            path: PathBuf::from("/dev/sda1"),
+            identity: BackingIdentity {
+                is_block: true,
+                is_partition: true,
+                len_bytes: 1 << 20,
+                logical_bs: 512,
+                physical_bs: 512,
+                key: DeviceKey::Block(8, 1),
+                dev_num: (8, 1),
+            },
+            signatures: Vec::new(),
+            summary: classify_signatures(&[]),
+            mounts: vec![VdevMount {
+                mountpoint: "/mnt/data".into(),
+                fstype: "xfs".into(),
+                read_only: false,
+                source: "/dev/sda1".into(),
+            }],
+            holders: Vec::new(),
+        };
+        let assessed =
+            assess_target_policy(&mounted, TargetRole::DataAdd, PreflightOpts::default());
+        assert!(assessed.outcome.is_ok());
+        assert!(
+            assessed
+                .impacts
+                .iter()
+                .any(|i| matches!(i, PlanImpact::MountedVdev { .. }))
+        );
+        assert!(ensure_unmounted_and_unheld(&mounted).is_err());
+        let mut held = mounted;
+        held.mounts.clear();
+        held.holders.push("8:1:dm-0".into());
+        assert!(ensure_unmounted_and_unheld(&held).is_err());
 
         // btrfs anonymous st_dev (0:55) matched via mount_source resolution.
         let mut target_sdb1 = BTreeSet::new();
@@ -1728,7 +1945,7 @@ mod tests {
         }
     }
 
-    fn assert_policy_result(
+    fn assert_outcome_result(
         res: Result<PlannedAction>,
         expected: ExpectedPolicy,
         path: &Path,
@@ -1791,6 +2008,89 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    fn assert_policy_result(
+        assessment: TargetAssessment,
+        expected: ExpectedPolicy,
+        path: &Path,
+        class: DiskClass,
+        role: TargetRole,
+        opts: PreflightOpts,
+        ctx: &str,
+    ) {
+        let (want_adopt, want_force) = match (class, role, opts.force) {
+            (DiskClass::Blank, _, _) => (false, false),
+            (DiskClass::Adoptable, TargetRole::DataAdd, false) => (true, false),
+            _ => (false, true),
+        };
+        assert_eq!(
+            assessment.required.adopt, want_adopt,
+            "{ctx}: required.adopt mismatch"
+        );
+        assert_eq!(
+            assessment.required.force, want_force,
+            "{ctx}: required.force mismatch"
+        );
+        assert!(
+            assessment.required.confirm_pool.is_none(),
+            "{ctx}: unexpected confirm_pool"
+        );
+        let has_adopt = assessment
+            .impacts
+            .iter()
+            .any(|i| matches!(i, PlanImpact::AdoptsExistingData { .. }));
+        let has_foreign = assessment
+            .impacts
+            .iter()
+            .any(|i| matches!(i, PlanImpact::ForeignSignature { .. }));
+        assert_eq!(
+            has_adopt, want_adopt,
+            "{ctx}: AdoptsExistingData mismatch (impacts={:?})",
+            assessment.impacts
+        );
+        assert_eq!(
+            has_foreign, want_force,
+            "{ctx}: ForeignSignature mismatch (impacts={:?})",
+            assessment.impacts
+        );
+        assert!(
+            !assessment
+                .impacts
+                .iter()
+                .any(|i| matches!(i, PlanImpact::MountedVdev { .. })),
+            "{ctx}: unexpected MountedVdev impact"
+        );
+        assert_outcome_result(
+            assessment.outcome.map_err(anyhow::Error::from),
+            expected,
+            path,
+            role,
+            ctx,
+        );
+    }
+
+    fn synthetic_inspected(
+        path: &Path,
+        sigs: &[ForeignSignature],
+        summary: &SignatureSummary,
+    ) -> InspectedDevice {
+        InspectedDevice {
+            path: path.to_path_buf(),
+            identity: BackingIdentity {
+                is_block: false,
+                is_partition: false,
+                len_bytes: 4 << 20,
+                logical_bs: 512,
+                physical_bs: 512,
+                key: DeviceKey::File(0, 0),
+                dev_num: (0, 0),
+            },
+            signatures: sigs.to_vec(),
+            summary: summary.clone(),
+            mounts: Vec::new(),
+            holders: Vec::new(),
         }
     }
 
@@ -2472,13 +2772,22 @@ mod tests {
                 let want_fs = expected_first_fs(&sigs);
                 assert_eq!(summary.fs_sig, want_fs, "{base_ctx}: fs_sig mismatch");
 
+                let inspected = synthetic_inspected(disk.path(), &sigs, &summary);
                 let bits = mask.count_ones();
                 for role in ROLES {
                     for opts in OPTS_GRID {
                         let expected = expected_policy(class, role, opts);
                         let cell_ctx = format!("{base_ctx} role={role:?} opts={opts:?}");
-                        let res = evaluate_policy(disk.path(), role, opts, &sigs, &summary);
-                        assert_policy_result(res, expected, disk.path(), role, &cell_ctx);
+                        let assessment = assess_target_policy(&inspected, role, opts);
+                        assert_policy_result(
+                            assessment,
+                            expected,
+                            disk.path(),
+                            class,
+                            role,
+                            opts,
+                            &cell_ctx,
+                        );
                         on_disk_cells += 1;
 
                         // Exercise full locked pipeline on blank + all 1-sig cells (512 B & 4Kn)
@@ -2508,7 +2817,7 @@ mod tests {
                                 assert_eq!(rep.fs_sig, want_fs, "{cell_ctx}: report fs_sig");
                                 rep.action
                             });
-                            assert_policy_result(
+                            assert_outcome_result(
                                 action_res,
                                 expected,
                                 disk.path(),
@@ -2539,15 +2848,18 @@ mod tests {
                     "{ctx}: unexpected DiskClass for sigs={sigs:?}"
                 );
                 let summary = classify_signatures(&sigs);
+                let inspected = synthetic_inspected(disk.path(), &sigs, &summary);
                 for role in ROLES {
                     for opts in OPTS_GRID {
                         let expected = expected_policy(case.class, role, opts);
-                        let res = evaluate_policy(disk.path(), role, opts, &sigs, &summary);
+                        let assessment = assess_target_policy(&inspected, role, opts);
                         assert_policy_result(
-                            res,
+                            assessment,
                             expected,
                             disk.path(),
+                            case.class,
                             role,
+                            opts,
                             &format!("{ctx} role={role:?} opts={opts:?}"),
                         );
                         on_disk_cells += 1;
@@ -2573,16 +2885,19 @@ mod tests {
             assert_eq!(DiskClass::from_sigs(&sigs), class);
             let summary = classify_signatures(&sigs);
             assert_eq!(summary.fs_sig, expected_first_fs(&sigs));
+            let inspected = synthetic_inspected(disk.path(), &sigs, &summary);
 
             for role in ROLES {
                 for opts in OPTS_GRID {
                     let expected = expected_policy(class, role, opts);
-                    let res = evaluate_policy(disk.path(), role, opts, &sigs, &summary);
+                    let assessment = assess_target_policy(&inspected, role, opts);
                     assert_policy_result(
-                        res,
+                        assessment,
                         expected,
                         disk.path(),
+                        class,
                         role,
+                        opts,
                         &format!(
                             "synth(seed={seed:#x} mask={mask:#x} role={role:?} opts={opts:?})"
                         ),

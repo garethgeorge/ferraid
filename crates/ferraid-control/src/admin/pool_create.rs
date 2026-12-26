@@ -236,7 +236,7 @@ pub(crate) fn plan_member_disk(
     match locked {
         LockedMemberTarget::ZeroTouch(target) => {
             let lock = target.into_backing();
-            let probed = probe_zero_touch_member(path, &lock)?;
+            let probed = probe_zero_touch_member(path, lock.as_backing_ref())?;
             Ok(PlannedMemberDisk::ZeroTouch { lock, probed })
         }
         LockedMemberTarget::GptFormat {
@@ -248,7 +248,7 @@ pub(crate) fn plan_member_disk(
             let lock = target.into_backing();
             let plan = plan_gpt_member(
                 path,
-                &lock,
+                lock.as_backing_ref(),
                 role,
                 adopt,
                 has_config,
