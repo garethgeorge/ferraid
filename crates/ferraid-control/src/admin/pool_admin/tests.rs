@@ -2476,6 +2476,23 @@ fn import_local_corrupt_refuses_without_force_and_repairs_with_force() {
         .preview()
         .expect("preview of LocalCorrupt must succeed locklessly");
     assert!(preview.required_confirmations.force);
+    let mut stale_preview = preview.clone();
+    stale_preview.config_seqno = preview.config_seqno.saturating_add(1);
+    assert!(matches!(
+        op_no_force
+            .apply(Some(&stale_preview))
+            .unwrap_err()
+            .downcast_ref::<PlanError>(),
+        Some(PlanError::StalePlan(_))
+    ));
+    assert!(
+        std::fs::read(&zero_cfg_cas).unwrap().is_empty(),
+        "stale LocalCorrupt import without --force must leave corrupt config.img untouched"
+    );
+    assert_eq!(
+        classify_pool_locality(created.array_guid, std::slice::from_ref(&cas_corrupt_host)),
+        PoolLocality::LocalCorrupt
+    );
     assert!(matches!(
         op_no_force
             .apply(Some(&preview))

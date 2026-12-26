@@ -263,6 +263,19 @@ fn plan_import(
     Ok((plan, parity_cover))
 }
 
+fn inspect_active_replicas(active_reps: &[ProbedConfigSlice]) -> Result<Vec<InspectedDevice>> {
+    let mut seen = BTreeSet::new();
+    let mut inspected = Vec::new();
+    for rep in active_reps {
+        if seen.insert(rep.key) {
+            let backing = open_inspect_backing(&rep.path)
+                .with_context(|| format!("inspect {}", rep.path.display()))?;
+            inspected.push(inspect_backing(&rep.path, backing.as_backing_ref())?);
+        }
+    }
+    Ok(inspected)
+}
+
 impl<'a> OfflineOp for ImportPoolOp<'a> {
     type Report = ImportReport;
 
@@ -279,15 +292,7 @@ impl<'a> OfflineOp for ImportPoolOp<'a> {
 
         // Inspect each unique active replica backing locklessly so preview
         // hashes the exact same backing device set as apply().
-        let mut seen = BTreeSet::new();
-        let mut inspected = Vec::new();
-        for rep in &sel.active_reps {
-            if seen.insert(rep.key) {
-                let backing = open_inspect_backing(&rep.path)
-                    .with_context(|| format!("inspect {}", rep.path.display()))?;
-                inspected.push(inspect_backing(&rep.path, backing.as_backing_ref())?);
-            }
-        }
+        let inspected = inspect_active_replicas(&sel.active_reps)?;
         let (plan, _) = plan_import(self, &sel, &sel.meta, sel.seqno, locality, &inspected)?;
         Ok(plan)
     }
@@ -299,6 +304,18 @@ impl<'a> OfflineOp for ImportPoolOp<'a> {
         let _pool_lock = acquire_pool_lock_for(self.run_dir, array_guid)?;
 
         let locality = classify_pool_locality(array_guid, &sel.host_dirs);
+        // When `LocalCorrupt && !self.force` with a previewed plan, check the
+        // lockless snapshot first so `StalePlan` takes precedence over
+        // `MissingConfirmation` without locking RW or staging host files.
+        if locality == PoolLocality::LocalCorrupt
+            && !self.force
+            && let Some(prev) = expected
+        {
+            let ro_inspected = inspect_active_replicas(&sel.active_reps)?;
+            let (ro_plan, _) =
+                plan_import(self, &sel, &sel.meta, sel.seqno, locality, &ro_inspected)?;
+            verify_expected_plan(Some(prev), &ro_plan, &self.confirm_flags())?;
+        }
         // Never touch disk locks or stage/overwrite corrupt host config.img without `--force`.
         let (cfg_paths, expected_host_replicas) =
             validate_import_targets(pool, array_guid, locality, &sel.host_dirs, self.force)?;
