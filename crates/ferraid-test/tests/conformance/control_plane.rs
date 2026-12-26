@@ -1119,7 +1119,7 @@ fn conformance_ublk_user_recovery_after_data_replace() -> Result<()> {
 #[test]
 #[ignore]
 fn conformance_offline_admin_refuses_orphaned_ublk_until_force_down() -> Result<()> {
-    let fx = Doc2PoolFixture::create("offguard", 2, 1, SMALL_DISK_BYTES)?;
+    let fx = Doc2PoolFixture::create("offguard", 2, 2, SMALL_DISK_BYTES)?;
     let guid = fx.find_pool_guid()?;
     let spare_img = fx.dir().join("spare_add.img");
     create_sized_file(&spare_img, SMALL_DISK_BYTES)?;
