@@ -27,7 +27,8 @@ use ferraid_proto::rpc::{
 use xxhash_rust::xxh3::Xxh3;
 
 use crate::disk::device::{
-    collect_related_block_devs_in, open_inspect_backing, rdev_major_minor, read_sysfs_holders_in,
+    BackingOpenError, collect_related_block_devs_in, open_inspect_backing, rdev_major_minor,
+    read_sysfs_holders_in,
 };
 use crate::disk::gpt::{plan_member_gpt_bounds, try_read_gpt_any_lbs};
 use crate::disk::host_config::resolve_host_config_dirs;
@@ -38,13 +39,26 @@ use crate::disk::preflight::{
     ForeignSignature, SignatureSummary, classify_signatures, probe_foreign_signatures,
 };
 
+/// Result of read-only inspection for a single target device during planning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProbeStatus {
+    /// Target path does not exist (`NotFound`).
+    Missing,
+    /// Target was opened and probed read-only cleanly.
+    Readable,
+    /// Target could not be inspected read-only (e.g. `EACCES`, `EIO`,
+    /// unsupported node type); callers must fail closed rather than treating
+    /// the target as blank.
+    Unreadable(String),
+}
+
 /// Read-only probe snapshot of a single target device, contributing both to
 /// [`compute_target_fingerprint`] and to [`PlanImpact`] derivation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProbedDevice {
     pub display_path: String,
     pub canonical_key: String,
-    pub exists: bool,
+    pub probe_status: ProbeStatus,
     pub len_bytes: u64,
     pub logical_bs: u64,
     pub is_partition: bool,
@@ -158,7 +172,7 @@ fn build_probed_device_from_sigs(
     ProbedDevice {
         display_path,
         canonical_key,
-        exists: true,
+        probe_status: ProbeStatus::Readable,
         len_bytes,
         logical_bs,
         is_partition,
@@ -168,6 +182,54 @@ fn build_probed_device_from_sigs(
         fs_kind,
         has_ferraid_meta,
         sig_summary,
+        mounts,
+        holders,
+    }
+}
+
+fn build_missing_probed_device(display_path: String, canon: &Path) -> ProbedDevice {
+    ProbedDevice {
+        display_path,
+        canonical_key: format!("missing:{}", canon.display()),
+        probe_status: ProbeStatus::Missing,
+        len_bytes: 0,
+        logical_bs: 512,
+        is_partition: false,
+        adopted_payload_usable_bytes: None,
+        signatures: Vec::new(),
+        non_ptable_signatures: Vec::new(),
+        fs_kind: None,
+        has_ferraid_meta: false,
+        sig_summary: classify_signatures(&[]),
+        mounts: Vec::new(),
+        holders: Vec::new(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_unreadable_probed_device(
+    display_path: String,
+    canonical_key: String,
+    len_bytes: u64,
+    logical_bs: u64,
+    is_partition: bool,
+    mounts: Vec<VdevMount>,
+    holders: Vec<String>,
+    reason: String,
+) -> ProbedDevice {
+    ProbedDevice {
+        display_path,
+        canonical_key,
+        probe_status: ProbeStatus::Unreadable(reason),
+        len_bytes,
+        logical_bs,
+        is_partition,
+        adopted_payload_usable_bytes: None,
+        signatures: Vec::new(),
+        non_ptable_signatures: Vec::new(),
+        fs_kind: None,
+        has_ferraid_meta: false,
+        sig_summary: classify_signatures(&[]),
         mounts,
         holders,
     }
@@ -229,23 +291,23 @@ pub(crate) fn probe_device_from_locked(
 pub(crate) fn probe_device(path: &Path) -> ProbedDevice {
     let display_path = path.display().to_string();
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let Ok(md) = std::fs::metadata(&canon) else {
-        return ProbedDevice {
-            display_path,
-            canonical_key: format!("missing:{}", canon.display()),
-            exists: false,
-            len_bytes: 0,
-            logical_bs: 512,
-            is_partition: false,
-            adopted_payload_usable_bytes: None,
-            signatures: Vec::new(),
-            non_ptable_signatures: Vec::new(),
-            fs_kind: None,
-            has_ferraid_meta: false,
-            sig_summary: classify_signatures(&[]),
-            mounts: Vec::new(),
-            holders: Vec::new(),
-        };
+    let md = match std::fs::metadata(&canon) {
+        Ok(md) => md,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return build_missing_probed_device(display_path, &canon);
+        }
+        Err(e) => {
+            return build_unreadable_probed_device(
+                display_path,
+                format!("unreadable:{}", canon.display()),
+                0,
+                512,
+                false,
+                Vec::new(),
+                Vec::new(),
+                format!("stat {}: {e}", canon.display()),
+            );
+        }
     };
 
     let ft = md.file_type();
@@ -256,29 +318,6 @@ pub(crate) fn probe_device(path: &Path) -> ProbedDevice {
     } else {
         format!("file:{}:{}", md.dev(), md.ino())
     };
-
-    let mut len_bytes = md.len();
-    let mut logical_bs = 512u64;
-    let mut is_partition = false;
-    let mut adopted_payload_usable_bytes = None;
-    let mut sigs = Vec::new();
-    if let Ok(backing) = open_inspect_backing(&canon) {
-        len_bytes = backing.len_bytes();
-        logical_bs = u64::from(backing.logical_bs());
-        is_partition = backing.is_partition();
-        if let Ok(s) = probe_foreign_signatures(backing.as_file(), len_bytes, logical_bs) {
-            adopted_payload_usable_bytes = probe_adopted_gpt_usable_bytes(
-                backing.as_file(),
-                len_bytes,
-                logical_bs,
-                backing.is_block(),
-                is_partition,
-                &s,
-                &canon,
-            );
-            sigs = s;
-        }
-    }
     let (mounts, holders) = if is_block {
         let (maj, min) = rdev_major_minor(md.rdev());
         probe_related_mounts_and_holders_in(
@@ -290,6 +329,58 @@ pub(crate) fn probe_device(path: &Path) -> ProbedDevice {
     } else {
         (Vec::new(), Vec::new())
     };
+
+    let backing = match open_inspect_backing(&canon) {
+        Ok(b) => b,
+        Err(e) => {
+            if e.chain().any(|c| {
+                matches!(
+                    c.downcast_ref::<BackingOpenError>(),
+                    Some(BackingOpenError::NotFound { .. })
+                )
+            }) {
+                return build_missing_probed_device(display_path, &canon);
+            }
+            return build_unreadable_probed_device(
+                display_path,
+                canonical_key,
+                md.len(),
+                512,
+                false,
+                mounts,
+                holders,
+                format!("{e:#}"),
+            );
+        }
+    };
+
+    let len_bytes = backing.len_bytes();
+    let logical_bs = u64::from(backing.logical_bs());
+    let is_partition = backing.is_partition();
+    let sigs = match probe_foreign_signatures(backing.as_file(), len_bytes, logical_bs) {
+        Ok(s) => s,
+        Err(e) => {
+            return build_unreadable_probed_device(
+                display_path,
+                canonical_key,
+                len_bytes,
+                logical_bs,
+                is_partition,
+                mounts,
+                holders,
+                format!("probe signatures on {}: {e:#}", canon.display()),
+            );
+        }
+    };
+    let adopted_payload_usable_bytes = probe_adopted_gpt_usable_bytes(
+        backing.as_file(),
+        len_bytes,
+        logical_bs,
+        backing.is_block(),
+        is_partition,
+        &sigs,
+        &canon,
+    );
     build_probed_device_from_sigs(
         display_path,
         canonical_key,
@@ -318,7 +409,7 @@ pub(crate) fn compute_target_fingerprint(
             .cmp(&b.canonical_key)
             .then_with(|| a.display_path.cmp(&b.display_path))
     });
-    sorted.dedup_by(|a, b| a.canonical_key == b.canonical_key && a.exists == b.exists);
+    sorted.dedup_by(|a, b| a.canonical_key == b.canonical_key && a.probe_status == b.probe_status);
 
     let mut hasher = Xxh3::new();
     hasher.update(b"ferraid-plan-fp\0");
@@ -331,7 +422,18 @@ pub(crate) fn compute_target_fingerprint(
     hasher.update(&(sorted.len() as u64).to_le_bytes());
 
     for dev in sorted {
-        hasher.update(if dev.exists { &[1u8] } else { &[0u8] });
+        match &dev.probe_status {
+            ProbeStatus::Missing => {
+                hasher.update(&[0u8]);
+            }
+            ProbeStatus::Readable => {
+                hasher.update(&[1u8]);
+            }
+            ProbeStatus::Unreadable(reason) => {
+                hasher.update(&[2u8]);
+                hash_str(&mut hasher, reason);
+            }
+        }
         hash_str(&mut hasher, &dev.canonical_key);
         hasher.update(&dev.len_bytes.to_le_bytes());
         hasher.update(&(dev.signatures.len() as u64).to_le_bytes());
@@ -372,13 +474,24 @@ pub struct DerivedPlan {
     pub target_paths: Vec<PathBuf>,
 }
 
+fn ensure_probe_readable(probed: &ProbedDevice) -> Result<(), PlanError> {
+    if let ProbeStatus::Unreadable(ref reason) = probed.probe_status {
+        return Err(PlanError::PreFlightFailed(format!(
+            "cannot inspect target '{}': {reason}",
+            probed.display_path
+        )));
+    }
+    Ok(())
+}
+
 fn collect_device_impacts(
     device: &str,
     probed: &ProbedDevice,
     allow_adopt: bool,
     impacts: &mut Vec<PlanImpact>,
     confirm: &mut ConfirmFlags,
-) {
+) -> Result<(), PlanError> {
+    ensure_probe_readable(probed)?;
     if !probed.mounts.is_empty() {
         impacts.push(PlanImpact::MountedVdev {
             vdev: device.to_string(),
@@ -400,6 +513,7 @@ fn collect_device_impacts(
         }
         confirm.force = true;
     }
+    Ok(())
 }
 
 /// Derive impacts, confirmations, and anti-TOCTOU fingerprint for an online
@@ -446,11 +560,12 @@ pub(crate) fn derive_online_plan_with_probed(
                 .ok_or_else(|| PlanError::InvalidAction(format!("unknown member '{disk}'")))?;
             let path = PathBuf::from(new_dev);
             let probed = pre_probed.unwrap_or_else(|| probe_device(&path));
+            ensure_probe_readable(&probed)?;
             impacts.push(PlanImpact::DestroysData {
                 device: new_dev.clone(),
                 detail: format!("target device will be overwritten by rebuild of '{name}'"),
             });
-            collect_device_impacts(new_dev, &probed, false, &mut impacts, &mut confirm);
+            collect_device_impacts(new_dev, &probed, false, &mut impacts, &mut confirm)?;
             probed_devs.push(probed);
             target_paths.push(path);
             format!(
@@ -468,7 +583,9 @@ pub(crate) fn derive_online_plan_with_probed(
                     "member '{name}' has no recorded device path; use `disk replace` with an explicit device"
                 ))
             })?;
-            probed_devs.push(probe_device(&path));
+            let probed = probe_device(&path);
+            ensure_probe_readable(&probed)?;
+            probed_devs.push(probed);
             target_paths.push(path.clone());
             impacts.push(PlanImpact::DestroysData {
                 device: path.display().to_string(),
@@ -506,7 +623,7 @@ pub(crate) fn derive_online_plan_with_probed(
 /// `pool create` under `config_placement`, matching `plan_gpt_member` /
 /// `probe_zero_touch_member`.
 fn planned_data_usable_bytes(probed: &ProbedDevice, config_placement: ConfigPlacement) -> u64 {
-    if !probed.exists || probed.len_bytes == 0 {
+    if !matches!(probed.probe_status, ProbeStatus::Readable) || probed.len_bytes == 0 {
         return 0;
     }
     if probed.is_partition {
@@ -571,6 +688,7 @@ pub fn derive_offline_plan(
             for d in &spec.data {
                 let p = PathBuf::from(d);
                 let probed = probe_device(&p);
+                ensure_probe_readable(&probed)?;
                 max_data_len =
                     max_data_len.max(planned_data_usable_bytes(&probed, spec.config_placement));
                 if !probed.is_partition && !probed.sig_summary.is_adoptable_existing() {
@@ -579,18 +697,19 @@ pub fn derive_offline_plan(
                         detail: fresh_data_gpt_impact_detail(data_has_config, data_reserve_tail),
                     });
                 }
-                collect_device_impacts(d, &probed, true, &mut impacts, &mut confirm);
+                collect_device_impacts(d, &probed, true, &mut impacts, &mut confirm)?;
                 probed_devs.push(probed);
                 target_paths.push(p);
             }
             for par in &spec.parity {
                 let p = PathBuf::from(par);
                 let probed = probe_device(&p);
+                ensure_probe_readable(&probed)?;
                 impacts.push(PlanImpact::DestroysData {
                     device: par.clone(),
                     detail: "parity disk contents will be overwritten".into(),
                 });
-                collect_device_impacts(par, &probed, false, &mut impacts, &mut confirm);
+                collect_device_impacts(par, &probed, false, &mut impacts, &mut confirm)?;
                 probed_devs.push(probed);
                 target_paths.push(p);
             }
@@ -619,13 +738,21 @@ pub fn derive_offline_plan(
         PlanAction::PoolImport {
             pool_or_guid,
             assume_clean,
+            rename,
         } => {
+            if let Some(new_name) = rename {
+                validate_safe_name(new_name)
+                    .map_err(|e| PlanError::InvalidAction(format!("{e:#}")))?;
+            }
             if !assume_clean && parity_cover_hint > 0 {
                 impacts.push(PlanImpact::FullParityResync {
                     bytes: parity_cover_hint,
                 });
             }
-            format!("import foreign pool '{pool_or_guid}'")
+            match rename {
+                Some(new_name) => format!("import foreign pool '{pool_or_guid}' as '{new_name}'"),
+                None => format!("import foreign pool '{pool_or_guid}'"),
+            }
         }
         PlanAction::PoolRename { pool, new_name } => {
             validate_safe_name(new_name).map_err(|e| PlanError::InvalidAction(format!("{e:#}")))?;
@@ -637,8 +764,9 @@ pub fn derive_offline_plan(
             for d in devices {
                 let p = PathBuf::from(d);
                 let probed = probe_device(&p);
+                ensure_probe_readable(&probed)?;
                 max_added = max_added.max(probed.len_bytes);
-                collect_device_impacts(d, &probed, true, &mut impacts, &mut confirm);
+                collect_device_impacts(d, &probed, true, &mut impacts, &mut confirm)?;
                 probed_devs.push(probed);
                 target_paths.push(p);
             }
@@ -659,7 +787,9 @@ pub fn derive_offline_plan(
         PlanAction::DiskWipe { devices } => {
             for d in devices {
                 let p = PathBuf::from(d);
-                probed_devs.push(probe_device(&p));
+                let probed = probe_device(&p);
+                ensure_probe_readable(&probed)?;
+                probed_devs.push(probed);
                 target_paths.push(p);
                 impacts.push(PlanImpact::DestroysData {
                     device: d.clone(),
@@ -675,7 +805,8 @@ pub fn derive_offline_plan(
         PlanAction::DiskRebind { pool, disk, dev } => {
             let p = PathBuf::from(dev);
             let probed = probe_device(&p);
-            if !probed.exists {
+            ensure_probe_readable(&probed)?;
+            if matches!(probed.probe_status, ProbeStatus::Missing) {
                 return Err(PlanError::InvalidAction(format!(
                     "rebind target '{}' does not exist",
                     p.display()
@@ -1012,12 +1143,32 @@ mod tests {
         assert_eq!(off.plan.config_seqno, 2);
         assert!(off.plan.summary.contains("vault"));
 
+        // 2a. PoolImport validates optional `--rename` and embeds it in summary.
+        let imp_ren = PlanAction::PoolImport {
+            pool_or_guid: "tank".into(),
+            assume_clean: false,
+            rename: Some("tank-imported".into()),
+        };
+        let imp_plan = derive_offline_plan(&imp_ren, &[], 2, Some(pool_guid), 1 << 20).unwrap();
+        assert!(imp_plan.plan.summary.contains("as 'tank-imported'"));
+        let imp_bad = PlanAction::PoolImport {
+            pool_or_guid: "tank".into(),
+            assume_clean: false,
+            rename: Some("../bad".into()),
+        };
+        assert!(matches!(
+            derive_offline_plan(&imp_bad, &[], 2, Some(pool_guid), 0),
+            Err(PlanError::InvalidAction(_))
+        ));
+
         // 2b. ConfigPlacement::Host with <=1 host config dir emits SingleConfigCopyWarning;
         // multiple equal `--host-config-dir` entries suppress it.
+        let host_par = temp_disk(65536);
+        let host_par_str = host_par.path().display().to_string();
         let host_create = PlanAction::PoolCreate(ferraid_proto::rpc::PoolCreateSpec {
             pool: "hostonly".into(),
             data: Vec::new(),
-            parity: vec!["/dev/null".into()],
+            parity: vec![host_par_str.clone()],
             config_placement: ConfigPlacement::Host,
             intent_log_dir: None,
             host_config_dirs: Vec::new(),
@@ -1036,7 +1187,7 @@ mod tests {
         let multi_dir_create = PlanAction::PoolCreate(ferraid_proto::rpc::PoolCreateSpec {
             pool: "hostmulti".into(),
             data: Vec::new(),
-            parity: vec!["/dev/null".into()],
+            parity: vec![host_par_str],
             config_placement: ConfigPlacement::Host,
             intent_log_dir: None,
             host_config_dirs: vec!["/var/lib/ferraid/pools".into(), "/mnt/usb/pools".into()],
@@ -1452,7 +1603,8 @@ mod tests {
                     allow_adopt,
                     &mut impacts,
                     &mut required,
-                );
+                )
+                .unwrap();
 
                 // Verify exact required ConfirmFlags and PlanImpact classification.
                 if sigs.is_empty() {
@@ -1975,5 +2127,234 @@ mod tests {
             planned_data_usable_bytes(&part_probed, ConfigPlacement::Parity),
             400 << 20
         );
+    }
+
+    #[test]
+    fn unreadable_chmod_000_target_fails_closed_in_planner_and_cas() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Root (`euid == 0`) bypasses DAC `000` permissions on Linux, so skip this
+        // chmod-based check when running as root; `unreadable_non_block_or_synthetic_target_fails_closed`
+        // covers the same fail-closed paths unconditionally even under root.
+        // Safety: `geteuid()` is a standard, side-effect-free POSIX syscall.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        let target = temp_disk(65536);
+        let path = target.path().to_path_buf();
+        let path_str = path.display().to_string();
+        let pool_guid = Guid([0x55; 16]);
+
+        // Capture a valid preview + fingerprint + PlanCas while the disk is readable & blank.
+        let readable_probe = probe_device(&path);
+        assert_eq!(readable_probe.probe_status, ProbeStatus::Readable);
+        let fp_readable =
+            compute_target_fingerprint(std::slice::from_ref(&readable_probe), 3, Some(pool_guid));
+
+        let create_action = PlanAction::PoolCreate(ferraid_proto::rpc::PoolCreateSpec {
+            pool: "permtest".into(),
+            data: vec![path_str.clone()],
+            parity: Vec::new(),
+            config_placement: ConfigPlacement::Host,
+            intent_log_dir: None,
+            host_config_dirs: Vec::new(),
+            granule_size: None,
+            region_size: None,
+        });
+        let preview = derive_offline_plan(&create_action, &[], 0, None, 0).unwrap();
+        let cas = PlanCas::from_plan(
+            create_action.clone(),
+            Vec::new(),
+            None,
+            &preview.plan,
+            ConfirmFlags::default(),
+        );
+
+        // Stamp an XFS signature and strip all read/write permissions (`chmod 000`).
+        {
+            let f = OpenOptions::new().write(true).open(&path).unwrap();
+            f.write_all_at(b"XFSB", 0).unwrap();
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let unreadable_probe = probe_device(&path);
+        assert!(
+            matches!(unreadable_probe.probe_status, ProbeStatus::Unreadable(_)),
+            "chmod 000 target must probe as Unreadable, got {:?}",
+            unreadable_probe.probe_status
+        );
+        let fp_unreadable =
+            compute_target_fingerprint(std::slice::from_ref(&unreadable_probe), 3, Some(pool_guid));
+        assert_ne!(
+            fp_unreadable, fp_readable,
+            "Unreadable probe status must hash distinctly from Readable blank"
+        );
+
+        // All offline planning actions targeting the unreadable device fail closed.
+        assert!(matches!(
+            derive_offline_plan(&create_action, &[], 0, None, 0),
+            Err(PlanError::PreFlightFailed(_))
+        ));
+        assert!(matches!(
+            derive_offline_plan(
+                &PlanAction::PoolCreate(ferraid_proto::rpc::PoolCreateSpec {
+                    pool: "permtest".into(),
+                    data: Vec::new(),
+                    parity: vec![path_str.clone()],
+                    config_placement: ConfigPlacement::Host,
+                    intent_log_dir: None,
+                    host_config_dirs: Vec::new(),
+                    granule_size: None,
+                    region_size: None,
+                }),
+                &[],
+                0,
+                None,
+                0,
+            ),
+            Err(PlanError::PreFlightFailed(_))
+        ));
+        assert!(matches!(
+            derive_offline_plan(
+                &PlanAction::DiskAdd {
+                    pool: "permtest".into(),
+                    devices: vec![path_str.clone()],
+                },
+                &[],
+                3,
+                Some(pool_guid),
+                0,
+            ),
+            Err(PlanError::PreFlightFailed(_))
+        ));
+        assert!(matches!(
+            derive_offline_plan(
+                &PlanAction::DiskWipe {
+                    devices: vec![path_str.clone()],
+                },
+                &[],
+                3,
+                Some(pool_guid),
+                0,
+            ),
+            Err(PlanError::PreFlightFailed(_))
+        ));
+        assert!(matches!(
+            derive_offline_plan(
+                &PlanAction::DiskRebind {
+                    pool: "permtest".into(),
+                    disk: "data-0".into(),
+                    dev: path_str.clone(),
+                },
+                &[],
+                3,
+                Some(pool_guid),
+                0,
+            ),
+            Err(PlanError::PreFlightFailed(_))
+        ));
+
+        // PlanCas::verify_under_lock fails closed instead of accepting the unreadable target as blank.
+        assert!(matches!(
+            cas.verify_under_lock(None, 0),
+            Err(PlanError::PreFlightFailed(_))
+        ));
+
+        // Online planning fails closed on DiskReplace and DiskReattach (both direct and pre-probed).
+        let online_ctx = OnlinePoolContext {
+            pool_name: "permtest",
+            pool_guid,
+            config_seqno: 3,
+            healthy_parity_count: 1,
+            degraded_member_count: 1,
+            target_member: Some(("data-0".into(), MemberRole::Data, Some(path.clone()))),
+        };
+        let replace_action = PlanAction::DiskReplace {
+            disk: "data-0".into(),
+            new_dev: path_str,
+        };
+        assert!(matches!(
+            derive_online_plan(&replace_action, &online_ctx),
+            Err(PlanError::PreFlightFailed(_))
+        ));
+        assert!(matches!(
+            derive_online_plan_with_probed(&replace_action, &online_ctx, Some(unreadable_probe)),
+            Err(PlanError::PreFlightFailed(_))
+        ));
+        assert!(matches!(
+            derive_online_plan(
+                &PlanAction::DiskReattach {
+                    disk: "data-0".into()
+                },
+                &online_ctx
+            ),
+            Err(PlanError::PreFlightFailed(_))
+        ));
+
+        // Restore permissions for clean drop.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn unreadable_non_block_or_synthetic_target_fails_closed() {
+        let dir = crate::test_support::tempdir();
+        let dir_str = dir.path().display().to_string();
+        let pool_guid = Guid([0x66; 16]);
+
+        // Directories fail `open_inspect_backing` with `NotBlockOrFile` even as root.
+        let probed = probe_device(dir.path());
+        assert!(matches!(probed.probe_status, ProbeStatus::Unreadable(_)));
+
+        let blank_same_key = build_probed_device_from_sigs(
+            dir_str.clone(),
+            probed.canonical_key.clone(),
+            0,
+            512,
+            false,
+            None,
+            &[],
+            Vec::new(),
+            Vec::new(),
+        );
+        let fp_unreadable =
+            compute_target_fingerprint(std::slice::from_ref(&probed), 1, Some(pool_guid));
+        let fp_readable =
+            compute_target_fingerprint(std::slice::from_ref(&blank_same_key), 1, Some(pool_guid));
+        assert_ne!(fp_unreadable, fp_readable);
+
+        assert!(matches!(
+            derive_offline_plan(
+                &PlanAction::DiskAdd {
+                    pool: "tank".into(),
+                    devices: vec![dir_str.clone()],
+                },
+                &[],
+                1,
+                Some(pool_guid),
+                0,
+            ),
+            Err(PlanError::PreFlightFailed(_))
+        ));
+
+        let ctx = OnlinePoolContext {
+            pool_name: "tank",
+            pool_guid,
+            config_seqno: 1,
+            healthy_parity_count: 1,
+            degraded_member_count: 1,
+            target_member: Some(("data-0".into(), MemberRole::Data, None)),
+        };
+        assert!(matches!(
+            derive_online_plan_with_probed(
+                &PlanAction::DiskReplace {
+                    disk: "data-0".into(),
+                    new_dev: dir_str,
+                },
+                &ctx,
+                Some(probed),
+            ),
+            Err(PlanError::PreFlightFailed(_))
+        ));
     }
 }

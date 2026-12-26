@@ -15,7 +15,9 @@ use ferraid_core::array::{
     ArrayCore, DataMemberInit, DiskHealth, ExternalIntentErrorPolicy, IntentLocation,
     ParityMemberInit,
 };
-use ferraid_core::config_store::{ConfigMirror, ConfigStoreError, FailedReplica, ReplicaId};
+use ferraid_core::config_store::{
+    ConfigMirror, ConfigStoreError, ConfigUpdateOutcome, FailedReplica, ReplicaId,
+};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::intent::{IntentLog, IntentParams};
 use ferraid_core::meta::{
@@ -28,9 +30,7 @@ use ferraid_proto::telemetry::IoClass;
 
 use super::BootContext;
 use super::MemberRuntime;
-use super::config::{
-    ConfigManager, MirrorRetryAction, classify_mirror_op_outcome, host_path_or_unknown,
-};
+use super::config::{ConfigManager, format_config_errors, host_path_or_unknown};
 use super::mailbox::{CoordHandle, CoordMsg, DoorbellChannel, EventfdDoorbell, wake_doorbell};
 use super::peek::PeekHandle;
 use super::{Core, Dev};
@@ -408,13 +408,28 @@ pub(super) fn generate_boot_id() -> Result<u64> {
     Ok(if id == 0 { 1 } else { id })
 }
 
-/// Drive a boot-time [`ConfigMirror`] write operation on `exe` + `reactor`,
+fn drop_degraded_boot_host(
+    mirror: &mut ConfigMirror<UringDev, MirrorReplicaTag>,
+    boot_degraded_hosts: &mut Vec<(PathBuf, String)>,
+    id: ReplicaId,
+    op_label: &str,
+    err: &dyn std::fmt::Display,
+) {
+    let path = host_path_or_unknown(mirror.remove_replica_by_id(id));
+    log::warn!(
+        "dropping unreachable/failed config host replica {} during {op_label} ({err}); \
+         continuing with {} active replica(s)",
+        path.display(),
+        mirror.total_replicas()
+    );
+    boot_degraded_hosts.push((path, err.to_string()));
+}
+
+/// Drive boot-time `roll_forward_reporting_failed` on `exe` + `reactor`,
 /// dropping unreachable/failed host replicas while at least one config replica
-/// survives. When `break_on_seqno_advance` is true and a host failure occurs
-/// after `mirror.seqno()` has already advanced (Phase 2), finishes with `None`
-/// so the caller adopts `mirror.seqno()` without re-running the edit.
+/// survives.
 #[allow(clippy::too_many_arguments)]
-fn drive_boot_mirror_op<T, F, Fut>(
+fn drive_boot_roll_forward<T, F, Fut>(
     exe: &Rc<smol::LocalExecutor<'static>>,
     reactor: &UringReactor,
     channel: &Arc<DoorbellChannel<CoordMsg>>,
@@ -422,9 +437,8 @@ fn drive_boot_mirror_op<T, F, Fut>(
     mut mirror: ConfigMirror<UringDev, MirrorReplicaTag>,
     boot_degraded_hosts: &mut Vec<(PathBuf, String)>,
     op_label: &str,
-    break_on_seqno_advance: bool,
     mut run_op: F,
-) -> Result<(ConfigMirror<UringDev, MirrorReplicaTag>, Option<T>)>
+) -> Result<(ConfigMirror<UringDev, MirrorReplicaTag>, T)>
 where
     T: 'static,
     F: FnMut(ConfigMirror<UringDev, MirrorReplicaTag>) -> Fut,
@@ -436,55 +450,149 @@ where
         > + 'static,
 {
     loop {
-        let prev_seqno = mirror.seqno();
         let (m, res) =
             drive_to_completion_with_doorbell(exe, reactor, channel, doorbell_buf, run_op(mirror))?;
         mirror = m;
-        let drop_degraded_host = |mirror: &mut ConfigMirror<UringDev, MirrorReplicaTag>,
-                                  boot_degraded_hosts: &mut Vec<(PathBuf, String)>,
-                                  id: ReplicaId,
-                                  e: &dyn std::fmt::Display| {
-            let path = host_path_or_unknown(mirror.remove_replica_by_id(id));
-            log::warn!(
-                "dropping unreachable/failed config host replica {} during {op_label} ({e}); \
-                 continuing with {} active replica(s)",
-                path.display(),
-                mirror.total_replicas()
-            );
-            boot_degraded_hosts.push((path, format!("{e}")));
-        };
-        let new_seqno = mirror.seqno();
-        let total_replicas = mirror.total_replicas();
-        match classify_mirror_op_outcome(
-            res,
-            prev_seqno,
-            new_seqno,
-            total_replicas,
-            break_on_seqno_advance,
-            false,
-            false,
-        ) {
-            MirrorRetryAction::Succeeded(val) => return Ok((mirror, Some(val))),
-            MirrorRetryAction::CommittedWithOptionalHostDrop { failed_host, err } => {
-                if let Some(id) = failed_host {
-                    drop_degraded_host(&mut mirror, boot_degraded_hosts, id, &err);
-                } else {
-                    log::warn!(
-                        "{op_label} committed seqno {new_seqno} despite replica error ({err}); \
-                         continuing without re-running"
-                    );
+        match res {
+            Ok(val) => return Ok((mirror, val)),
+            Err((
+                Some(FailedReplica {
+                    id: id @ ReplicaId::Host(_),
+                    ..
+                }),
+                ConfigStoreError::Dev(e),
+            )) if mirror.total_replicas() > 1 => {
+                drop_degraded_boot_host(&mut mirror, boot_degraded_hosts, id, op_label, &e);
+            }
+            Err((_, err)) => anyhow::bail!("{op_label}: {err}"),
+        }
+    }
+}
+
+/// Drive a boot-time two-phase [`ConfigMirror`] update (`ConfigUpdateOutcome`)
+/// on `exe` + `reactor`:
+/// - `Committed`: requires `durable_replicas >= 1`, degrades any failed host
+///   replicas and drops fatally-failed disk replicas while `total_replicas > 1`,
+///   and returns `Ok` without re-running the edit.
+/// - `InDoubt`: zero replicas completed `flush()` — ALWAYS returns `Err` so
+///   degraded R/W boot never proceeds without a durable `parity_epoch` fence.
+/// - `Aborted`: drops failed host replicas on `Dev(_)` errors while
+///   `total_replicas > 1` and retries; bails on any other failure.
+#[allow(clippy::too_many_arguments)]
+fn drive_boot_update<T, F, Fut>(
+    exe: &Rc<smol::LocalExecutor<'static>>,
+    reactor: &UringReactor,
+    channel: &Arc<DoorbellChannel<CoordMsg>>,
+    doorbell_buf: &mut Box<u64>,
+    mut mirror: ConfigMirror<UringDev, MirrorReplicaTag>,
+    boot_degraded_hosts: &mut Vec<(PathBuf, String)>,
+    op_label: &str,
+    mut run_op: F,
+) -> Result<(ConfigMirror<UringDev, MirrorReplicaTag>, T)>
+where
+    T: 'static,
+    F: FnMut(ConfigMirror<UringDev, MirrorReplicaTag>) -> Fut,
+    Fut: std::future::Future<
+            Output = (
+                ConfigMirror<UringDev, MirrorReplicaTag>,
+                ConfigUpdateOutcome<T>,
+            ),
+        > + 'static,
+{
+    loop {
+        let (m, outcome) =
+            drive_to_completion_with_doorbell(exe, reactor, channel, doorbell_buf, run_op(mirror))?;
+        mirror = m;
+        match outcome {
+            ConfigUpdateOutcome::Committed {
+                seqno,
+                value,
+                durable_replicas,
+                failed,
+            } => {
+                debug_assert!(durable_replicas >= 1);
+                for (rep, err) in failed {
+                    match (rep, &err) {
+                        (
+                            Some(FailedReplica {
+                                id: id @ ReplicaId::Host(_),
+                                ..
+                            }),
+                            ConfigStoreError::Dev(e),
+                        ) if mirror.total_replicas() > 1 => {
+                            drop_degraded_boot_host(
+                                &mut mirror,
+                                boot_degraded_hosts,
+                                id,
+                                op_label,
+                                e,
+                            );
+                        }
+                        (
+                            Some(FailedReplica {
+                                id: id @ ReplicaId::Disk(_),
+                                ..
+                            }),
+                            ConfigStoreError::Dev(e),
+                        ) if e.is_fatal() && mirror.total_replicas() > 1 => {
+                            let _ = mirror.remove_replica_by_id(id);
+                            log::warn!(
+                                "{op_label} committed seqno {seqno}; dropped fatally failed disk \
+                                 config replica {id:?} ({e}), {} active replica(s) remaining",
+                                mirror.total_replicas()
+                            );
+                        }
+                        _ => {
+                            log::warn!(
+                                "{op_label} committed seqno {seqno} despite replica error ({err}); \
+                                 continuing without re-running"
+                            );
+                        }
+                    }
                 }
-                return Ok((mirror, None));
+                return Ok((mirror, value));
             }
-            MirrorRetryAction::EjectHostAndRetry { id, err } => {
-                drop_degraded_host(&mut mirror, boot_degraded_hosts, id, &err);
+            ConfigUpdateOutcome::InDoubt { seqno, failed } => {
+                anyhow::bail!(
+                    "{op_label}: commit in doubt at seqno {seqno} (zero durable replicas): {}",
+                    format_config_errors(&failed)
+                );
             }
-            MirrorRetryAction::LastHostReplica(e) | MirrorRetryAction::Fatal(e) => {
-                anyhow::bail!("{op_label}: {e}");
-            }
-            MirrorRetryAction::EjectDiskAndRetry { err, .. }
-            | MirrorRetryAction::LastDiskReplica(err) => {
-                anyhow::bail!("{op_label}: {err}");
+            ConfigUpdateOutcome::Aborted { failed } => {
+                let mut ejected_any = false;
+                let mut first_other: Option<ConfigStoreError> = None;
+                for (rep, err) in failed {
+                    match (rep, &err) {
+                        (
+                            Some(FailedReplica {
+                                id: id @ ReplicaId::Host(_),
+                                ..
+                            }),
+                            ConfigStoreError::Dev(e),
+                        ) if mirror.total_replicas() > 1 => {
+                            drop_degraded_boot_host(
+                                &mut mirror,
+                                boot_degraded_hosts,
+                                id,
+                                op_label,
+                                e,
+                            );
+                            ejected_any = true;
+                        }
+                        _ => {
+                            if first_other.is_none() {
+                                first_other = Some(err);
+                            }
+                        }
+                    }
+                }
+                if ejected_any {
+                    continue;
+                }
+                match first_other {
+                    Some(err) => anyhow::bail!("{op_label}: {err}"),
+                    None => anyhow::bail!("{op_label}"),
+                }
             }
         }
     }
@@ -554,7 +662,7 @@ fn fence_absent_parity_at_boot(
     preview
         .fence_absent_parity_for_rw_degraded(&absent_ok_parity)
         .context("fence absent parity members")?;
-    let (mirror, _) = drive_boot_mirror_op(
+    let (mirror, _) = drive_boot_update(
         exe,
         reactor,
         channel,
@@ -562,7 +670,6 @@ fn fence_absent_parity_at_boot(
         mirror,
         boot_degraded_hosts,
         "pre-write boot config commit failed",
-        true,
         |mut mirror| {
             let fence_guids = absent_ok_parity.clone();
             async move {
@@ -570,8 +677,7 @@ fn fence_absent_parity_at_boot(
                     .try_update_reporting_failed(|m| {
                         m.fence_absent_parity_for_rw_degraded(&fence_guids)
                     })
-                    .await
-                    .map(|(s, _)| s);
+                    .await;
                 (mirror, res)
             }
         },
@@ -921,7 +1027,7 @@ pub(super) fn assemble_core(
     let mut boot_degraded_hosts: Vec<(PathBuf, String)> = Vec::new();
 
     if !opts.read_only {
-        let (m, _) = drive_boot_mirror_op(
+        let (m, _) = drive_boot_roll_forward(
             exe,
             reactor,
             channel,
@@ -929,7 +1035,6 @@ pub(super) fn assemble_core(
             mirror,
             &mut boot_degraded_hosts,
             "roll forward config",
-            false,
             |mut mirror| async move {
                 let res = mirror.roll_forward_reporting_failed().await;
                 (mirror, res)
@@ -1464,11 +1569,27 @@ mod tests {
             BootPhase::Recovery,
             anyhow::anyhow!("rec fail"),
         )));
-        assert!(waiter.wait().is_err());
+        let rec_err = waiter.wait().unwrap_err();
+        let boot_err = rec_err
+            .downcast_ref::<BootError>()
+            .expect("expected BootError");
+        assert_eq!(boot_err.phase, BootPhase::Recovery);
+        assert!(
+            format!("{rec_err:#}").contains("rec fail"),
+            "unexpected BootError: {rec_err:#}"
+        );
 
         let (tx, waiter) = test_boot_waiter_pair().unwrap();
         drop(tx);
-        assert!(waiter.wait().is_err());
+        let disc_err = waiter.wait().unwrap_err();
+        let disc_boot_err = disc_err
+            .downcast_ref::<BootError>()
+            .expect("expected BootError on disconnect");
+        assert_eq!(disc_boot_err.phase, BootPhase::Recovery);
+        assert!(
+            format!("{disc_err:#}").contains("coordinator died during recovery"),
+            "unexpected disconnect BootError: {disc_err:#}"
+        );
 
         // 2. wait_timeout_or_wake(): fast-path Ready & Disconnected, Timeout,
         //    poll Ready, poll Woken via pipe, bad wake_fd POLLNVAL.
@@ -1629,10 +1750,10 @@ mod tests {
         .unwrap()
         .unwrap();
 
-        // 1. EjectHostAndRetry drops h0 and succeeds on retry.
+        // 1. Aborted with host Dev error drops h0 and succeeds on retry.
         let mut degraded = Vec::new();
         let mut attempts = 0usize;
-        let (mirror, val) = drive_boot_mirror_op(
+        let (mirror, val) = drive_boot_update(
             &exe,
             &reactor,
             &channel,
@@ -1640,7 +1761,6 @@ mod tests {
             mirror,
             &mut degraded,
             "eject-test",
-            false,
             move |m| {
                 attempts += 1;
                 let a = attempts;
@@ -1648,30 +1768,40 @@ mod tests {
                     if a == 1 {
                         (
                             m,
-                            Err((
-                                Some(FailedReplica {
-                                    index: 1,
-                                    id: ReplicaId::Host(0),
-                                }),
-                                ConfigStoreError::Dev(ferraid_core::blockdev::DevError::Io {
-                                    errno: libc::EIO,
-                                    transient: false,
-                                }),
-                            )),
+                            ConfigUpdateOutcome::Aborted {
+                                failed: vec![(
+                                    Some(FailedReplica {
+                                        index: 1,
+                                        id: ReplicaId::Host(0),
+                                    }),
+                                    ConfigStoreError::Dev(ferraid_core::blockdev::DevError::Io {
+                                        errno: libc::EIO,
+                                        transient: false,
+                                    }),
+                                )],
+                            },
                         )
                     } else {
-                        (m, Ok(42u32))
+                        (
+                            m,
+                            ConfigUpdateOutcome::Committed {
+                                seqno: 2,
+                                value: 42u32,
+                                durable_replicas: 2,
+                                failed: Vec::new(),
+                            },
+                        )
                     }
                 }
             },
         )
         .unwrap();
-        assert_eq!(val, Some(42));
+        assert_eq!(val, 42);
         assert_eq!(degraded.len(), 1);
         assert_eq!(degraded[0].0, h0_cfg);
 
-        // 2. CommittedWithOptionalHostDrop (with failed_host: Some and None).
-        let (mirror, val) = drive_boot_mirror_op::<u32, _, _>(
+        // 2. Committed with durable_replicas >= 1 and a failed host drops h1 without retrying.
+        let (mirror, val) = drive_boot_update::<u32, _, _>(
             &exe,
             &reactor,
             &channel,
@@ -1679,40 +1809,98 @@ mod tests {
             mirror,
             &mut degraded,
             "committed-drop",
-            true,
             move |mut m| async move {
-                let _ = m
+                let seqno = m
                     .update(|doc| doc.array_name = PoolName::new("bootmir2").unwrap())
-                    .await;
+                    .await
+                    .unwrap();
                 (
                     m,
-                    Err((
-                        Some(FailedReplica {
-                            index: 1,
-                            id: ReplicaId::Host(1),
-                        }),
-                        ConfigStoreError::Dev(ferraid_core::blockdev::DevError::Io {
-                            errno: libc::EIO,
-                            transient: false,
-                        }),
-                    )),
+                    ConfigUpdateOutcome::Committed {
+                        seqno,
+                        value: 7,
+                        durable_replicas: 1,
+                        failed: vec![(
+                            Some(FailedReplica {
+                                index: 1,
+                                id: ReplicaId::Host(1),
+                            }),
+                            ConfigStoreError::Dev(ferraid_core::blockdev::DevError::Io {
+                                errno: libc::EIO,
+                                transient: false,
+                            }),
+                        )],
+                    },
                 )
             },
         )
         .unwrap();
-        assert_eq!(val, None);
+        assert_eq!(val, 7);
         assert_eq!(degraded.len(), 2);
+        assert_eq!(degraded[1].0, h1_cfg);
 
-        // 3. Fatal error bails cleanly with op_label.
-        let Err(err) = drive_boot_mirror_op::<u32, _, _>(
+        // 3. InDoubt (durable_replicas == 0) MUST fail boot fencing rather than returning Ok.
+        let Err(err) = drive_boot_update::<u32, _, _>(
             &exe,
             &reactor,
             &channel,
             &mut doorbell_buf,
             mirror,
             &mut degraded,
+            "in-doubt-op",
+            |m| async move {
+                (
+                    m,
+                    ConfigUpdateOutcome::InDoubt {
+                        seqno: 3,
+                        failed: vec![(
+                            Some(FailedReplica {
+                                index: 0,
+                                id: ReplicaId::Disk(d0_mu),
+                            }),
+                            ConfigStoreError::Dev(ferraid_core::blockdev::DevError::Io {
+                                errno: libc::EIO,
+                                transient: false,
+                            }),
+                        )],
+                    },
+                )
+            },
+        ) else {
+            panic!("expected InDoubt to return Err");
+        };
+        assert!(err.to_string().contains("in-doubt-op"));
+        assert!(err.to_string().contains("zero durable replicas"));
+
+        // 4. roll_forward fatal error bails cleanly with op_label.
+        let d0_dev2 = open_u(&d0_cfg);
+        let (mirror2, _) = drive_to_completion_with_doorbell(
+            &exe,
+            &reactor,
+            &channel,
+            &mut doorbell_buf,
+            async move {
+                ConfigMirror::assemble_tagged(
+                    vec![(
+                        d0_dev2,
+                        ReplicaId::Disk(d0_mu),
+                        MirrorReplicaTag::Disk(d0_pu),
+                    )],
+                    Some(&array_guid),
+                )
+                .await
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let Err(err) = drive_boot_roll_forward::<u32, _, _>(
+            &exe,
+            &reactor,
+            &channel,
+            &mut doorbell_buf,
+            mirror2,
+            &mut degraded,
             "fatal-op",
-            false,
             |m| async move { (m, Err((None, ConfigStoreError::NoValidConfig))) },
         ) else {
             panic!("expected fatal-op error");
@@ -1827,5 +2015,54 @@ mod tests {
                 .is_none()
         );
         assert!(rpath.exists(), "missing spare must keep rebuild.state");
+
+        // 6. self_replace (new_part_uuid == old_part_uuid) matches the already-opened
+        //    Failed member in `data`/`parity` (not `resume_candidates`), setting self_replace=true.
+        let mut self_st = RebuildState {
+            array_guid,
+            member_role: MemberRole::Data,
+            clean_pause: false,
+            old_part_uuid: d0_pu,
+            new_part_uuid: d0_pu,
+            new_meta_part_uuid: None,
+            new_intent_part_uuid: None,
+            cursor_granule: 2,
+            parity_epoch: 0,
+        };
+        write_rebuild_state(&rpath, &self_st).unwrap();
+        let self_path = dir.path().join("d0.img");
+        crate::test_support::make_sparse(&self_path, 4096);
+        let reactor = UringReactor::new(4).unwrap();
+        let self_dev = UringDev::open(&self_path, reactor).unwrap();
+        let self_member = MemberDisk {
+            member: failed_meta.members[0].clone(),
+            path: self_path.clone(),
+            dev: Some(self_dev),
+            meta_dev: None,
+            intent_part: None,
+            payload_len: 4096,
+            absent_ok: false,
+        };
+        let self_plan =
+            resolve_resume_plan(&intent_dir, &failed_meta, None, 4, &[], &[self_member], &[])
+                .unwrap()
+                .expect("self_replace rebuild.state with matching member disk must resume");
+        assert!(self_plan.self_replace);
+        assert_eq!(self_plan.old_guid, d0_pu.as_guid());
+        assert_eq!(self_plan.cursor_granule, 2);
+        assert_eq!(self_plan.spare_path, self_path);
+
+        // self_replace without the device present retains rebuild.state.
+        self_st.cursor_granule = 3;
+        write_rebuild_state(&rpath, &self_st).unwrap();
+        assert!(
+            resolve_resume_plan(&intent_dir, &failed_meta, None, 4, &[], &[], &[])
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            rpath.exists(),
+            "missing self_replace disk must keep rebuild.state"
+        );
     }
 }

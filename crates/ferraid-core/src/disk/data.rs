@@ -74,6 +74,7 @@ impl<D: BlockDev> DataSlotState<D> {
     }
 
     /// Currently installed device handle, unfiltered by health.
+    #[cfg(test)]
     fn dev(&self) -> Option<&Rc<D>> {
         match self {
             Self::Healthy { dev } | Self::Rebuilding { dev } | Self::FailedForRecovery { dev } => {
@@ -102,6 +103,9 @@ pub(crate) struct DataDiskManager<D: BlockDev> {
     write_epoch: Cell<u64>,
     /// Highest `write_epoch` snapshot confirmed durable by a successful flush.
     flushed_epoch: Cell<u64>,
+    /// Shared monotonic health-transition generation owned by [`ArrayCore`],
+    /// bumped on every `DiskHealth` change.
+    health_gen: Rc<Cell<u64>>,
 }
 
 /// Zero-cost borrowed capability lease proving a [`DataDiskManager`] was
@@ -156,14 +160,16 @@ impl<D: BlockDev> HealthyData<'_, D> {
         let Some(dev) = self.dev_if_valid() else {
             return Err(DevError::Dead);
         };
-        self.disk.read_pinned(dev, off, buf).await
+        self.disk.read_pinned(self.install_gen, dev, off, buf).await
     }
 
     pub(crate) async fn read_zero_extended(self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
         let Some(dev) = self.dev_if_valid() else {
             return Err(DevError::Dead);
         };
-        self.disk.read_zero_extended_pinned(dev, off, buf).await
+        self.disk
+            .read_zero_extended_pinned(self.install_gen, dev, off, buf)
+            .await
     }
 
     pub(crate) async fn write(self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
@@ -205,7 +211,17 @@ impl<D: BlockDev> DataDiskManager<D> {
             install_gen: Cell::new(0),
             write_epoch: Cell::new(0),
             flushed_epoch: Cell::new(0),
+            health_gen: Rc::new(Cell::new(0)),
         }
+    }
+
+    pub(crate) fn with_health_gen(mut self, health_gen: Rc<Cell<u64>>) -> Self {
+        self.health_gen = health_gen;
+        self
+    }
+
+    fn bump_health_gen(&self) {
+        self.health_gen.set(self.health_gen.get().wrapping_add(1));
     }
 
     pub(crate) fn with_slot(id: DiskRef, slot: DataSlot, dev: D) -> Self {
@@ -356,17 +372,21 @@ impl<D: BlockDev> DataDiskManager<D> {
     /// bumps `metrics.failed` (never double-counting from `Absent` or
     /// `FailedForRecovery`).
     fn mark_failed(&self, err: &DevError) {
-        let evicted = {
+        let (evicted, changed) = {
             let mut st = self.state.borrow_mut();
             let prev = st.health();
-            if prev != DiskHealth::Failed {
+            let changed = prev != DiskHealth::Failed;
+            if changed {
                 log::error!("disk {:?} failed: {err}", self.id);
                 if prev != DiskHealth::Absent {
                     self.bump(|m| m.failed += 1);
                 }
             }
-            std::mem::replace(&mut *st, DataSlotState::Failed)
+            (std::mem::replace(&mut *st, DataSlotState::Failed), changed)
         };
+        if changed {
+            self.bump_health_gen();
+        }
         drop(evicted);
     }
 
@@ -377,25 +397,30 @@ impl<D: BlockDev> DataDiskManager<D> {
     /// recovery).
     #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn mark_failed_for_recovery(&self) {
-        let evicted = {
+        let (evicted, changed) = {
             let mut st = self.state.borrow_mut();
             let prev = st.health();
-            if prev != DiskHealth::Failed {
+            let changed = prev != DiskHealth::Failed;
+            if changed {
                 log::error!("disk {:?} failed (retained handle for recovery)", self.id);
                 if prev != DiskHealth::Absent {
                     self.bump(|m| m.failed += 1);
                 }
             }
             let cur = std::mem::replace(&mut *st, DataSlotState::Failed);
-            match cur {
+            let evicted = match cur {
                 DataSlotState::Healthy { dev } | DataSlotState::FailedForRecovery { dev } => {
                     *st = DataSlotState::FailedForRecovery { dev };
                     None
                 }
                 evicted @ DataSlotState::Rebuilding { .. } => Some(evicted),
                 DataSlotState::Failed | DataSlotState::Absent => None,
-            }
+            };
+            (evicted, changed)
         };
+        if changed {
+            self.bump_health_gen();
+        }
         drop(evicted);
     }
 
@@ -406,10 +431,11 @@ impl<D: BlockDev> DataDiskManager<D> {
 
     /// Mark this data disk `Absent` and immediately drop its handle.
     pub(crate) fn mark_absent(&self) {
-        let evicted = {
+        let (evicted, changed) = {
             let mut st = self.state.borrow_mut();
             let prev = st.health();
-            if prev != DiskHealth::Absent {
+            let changed = prev != DiskHealth::Absent;
+            if changed {
                 if prev != DiskHealth::Failed {
                     self.bump(|m| m.failed += 1);
                 }
@@ -418,8 +444,11 @@ impl<D: BlockDev> DataDiskManager<D> {
                     self.id
                 );
             }
-            std::mem::replace(&mut *st, DataSlotState::Absent)
+            (std::mem::replace(&mut *st, DataSlotState::Absent), changed)
         };
+        if changed {
+            self.bump_health_gen();
+        }
         drop(evicted);
     }
 
@@ -461,6 +490,7 @@ impl<D: BlockDev> DataDiskManager<D> {
             &mut *self.state.borrow_mut(),
             DataSlotState::Rebuilding { dev: Rc::new(new) },
         );
+        self.bump_health_gen();
         drop(evicted);
         evicted_metrics
     }
@@ -469,18 +499,24 @@ impl<D: BlockDev> DataDiskManager<D> {
     /// its rebuild has flushed durably. Preserves `install_gen`. Returns
     /// `true` iff the disk was `Rebuilding`.
     pub(crate) fn promote_rebuilding_to_healthy(&self) -> bool {
-        let mut st = self.state.borrow_mut();
-        let cur = std::mem::replace(&mut *st, DataSlotState::Failed);
-        match cur {
-            DataSlotState::Rebuilding { dev } => {
-                *st = DataSlotState::Healthy { dev };
-                true
+        let promoted = {
+            let mut st = self.state.borrow_mut();
+            let cur = std::mem::replace(&mut *st, DataSlotState::Failed);
+            match cur {
+                DataSlotState::Rebuilding { dev } => {
+                    *st = DataSlotState::Healthy { dev };
+                    true
+                }
+                other => {
+                    *st = other;
+                    false
+                }
             }
-            other => {
-                *st = other;
-                false
-            }
+        };
+        if promoted {
+            self.bump_health_gen();
         }
+        promoted
     }
 
     /// Cancel an active rebuild: transition `Rebuilding -> Failed` without
@@ -494,14 +530,10 @@ impl<D: BlockDev> DataDiskManager<D> {
                 None
             }
         };
+        if evicted.is_some() {
+            self.bump_health_gen();
+        }
         drop(evicted);
-    }
-
-    /// Clone the currently installed device handle without health filtering
-    /// (so `run_metered_pinned_io` never mistakes a newly installed rebuilding
-    /// spare for the evicted disk).
-    fn current_dev(&self) -> Option<Rc<D>> {
-        self.state.borrow().dev().cloned()
     }
 
     // ---- role-specific direct I/O methods ---------------------------------
@@ -541,6 +573,7 @@ impl<D: BlockDev> DataDiskManager<D> {
         off: u64,
         buf: &mut AlignedBuf,
     ) -> DevResult<()> {
+        let install_gen = self.install_gen.get();
         let dev = match &*self.state.borrow() {
             DataSlotState::FailedForRecovery { dev } => Rc::clone(dev),
             DataSlotState::Healthy { .. }
@@ -548,7 +581,8 @@ impl<D: BlockDev> DataDiskManager<D> {
             | DataSlotState::Failed
             | DataSlotState::Absent => return Err(DevError::Dead),
         };
-        self.read_zero_extended_pinned(dev, off, buf).await
+        self.read_zero_extended_pinned(install_gen, dev, off, buf)
+            .await
     }
 
     /// Flush a writable (`Healthy` or `Rebuilding`) data disk.
@@ -565,7 +599,13 @@ impl<D: BlockDev> DataDiskManager<D> {
 
     // ---- private pinned I/O primitives ------------------------------------
 
-    async fn read_pinned(&self, dev: Rc<D>, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
+    async fn read_pinned(
+        &self,
+        install_gen: u64,
+        dev: Rc<D>,
+        off: u64,
+        buf: &mut AlignedBuf,
+    ) -> DevResult<()> {
         let len = buf.len() as u64;
         run_metered_pinned_io(
             &self.metrics,
@@ -573,7 +613,8 @@ impl<D: BlockDev> DataDiskManager<D> {
             off,
             len,
             dev,
-            || self.current_dev(),
+            install_gen,
+            &self.install_gen,
             |e| self.mark_failed(e),
             async |d| d.read_at(off, buf).await,
         )
@@ -582,6 +623,7 @@ impl<D: BlockDev> DataDiskManager<D> {
 
     async fn read_zero_extended_pinned(
         &self,
+        install_gen: u64,
         dev: Rc<D>,
         off: u64,
         buf: &mut AlignedBuf,
@@ -589,11 +631,11 @@ impl<D: BlockDev> DataDiskManager<D> {
         let want = buf.len();
         let avail = self.len.get().saturating_sub(off).min(want as u64) as usize;
         if avail == want {
-            return self.read_pinned(dev, off, buf).await;
+            return self.read_pinned(install_gen, dev, off, buf).await;
         }
         if avail > 0 {
             buf.set_len(avail);
-            let res = self.read_pinned(dev, off, buf).await;
+            let res = self.read_pinned(install_gen, dev, off, buf).await;
             buf.set_len(want);
             res?;
         }
@@ -614,7 +656,8 @@ impl<D: BlockDev> DataDiskManager<D> {
             off,
             buf.len() as u64,
             dev,
-            || self.current_dev(),
+            install_gen,
+            &self.install_gen,
             |e| self.mark_failed(e),
             async |d| d.write_at(off, buf).await,
         )
@@ -642,7 +685,8 @@ impl<D: BlockDev> DataDiskManager<D> {
             0,
             0,
             dev,
-            || self.current_dev(),
+            install_gen,
+            &self.install_gen,
             |e| self.mark_failed(e),
             async |d| d.flush().await,
         )
@@ -755,13 +799,14 @@ mod tests {
         // 6. Fatal IO error transitions to Failed and drops handle.
         let (f_dev, f_tok, f_inner) = make_token_dev();
         let mgr2 = DataDiskManager::with_slot(DiskRef::Data(2), slot0(), f_dev);
-        f_inner.set_fail_write(Some(DevError::Io {
+        let eio = DevError::Io {
             errno: 5,
             transient: false,
-        }));
+        };
+        f_inner.set_fail_write(Some(eio));
         let buf = AlignedBuf::new(4096);
         let lease = mgr2.as_healthy().expect("healthy lease");
-        assert!(block_on(lease.write(0, &buf)).is_err());
+        assert_eq!(block_on(lease.write(0, &buf)), Err(eio));
         assert_eq!(mgr2.health(), DiskHealth::Failed);
         assert!(!mgr2.has_dev());
         assert_eq!(Rc::strong_count(&f_tok), 1);
@@ -835,5 +880,69 @@ mod tests {
         assert!(mgr.has_unflushed_writes());
         block_on(lease1.flush()).unwrap();
         assert!(!mgr.has_unflushed_writes());
+    }
+
+    #[test]
+    fn late_fatal_io_after_replace_and_cancel_does_not_pollute_metrics() {
+        use crate::disk::managed::test_helpers::{IoGate, ParkedTokenDev};
+        use crate::test_support::poll_once;
+
+        let (tok_dev_a, tok_a, _) = make_token_dev();
+        let read_gate = IoGate::new();
+        let write_gate = IoGate::new();
+        read_gate.arm();
+        write_gate.arm();
+        let dev_a = ParkedTokenDev {
+            inner: tok_dev_a,
+            read_gate: Rc::clone(&read_gate),
+            write_gate: Rc::clone(&write_gate),
+        };
+        let mgr = DataDiskManager::with_slot(DiskRef::Data(0), slot0(), dev_a);
+        let lease_a = mgr.as_healthy().expect("healthy lease for A");
+
+        let mut rbuf = AlignedBuf::new(4096);
+        let wbuf = AlignedBuf::new(4096);
+        let mut r_fut = Box::pin(lease_a.read(0, &mut rbuf));
+        let mut w_fut = Box::pin(lease_a.write(0, &wbuf));
+        assert!(poll_once(r_fut.as_mut()).is_pending());
+        assert!(poll_once(w_fut.as_mut()).is_pending());
+        assert!(read_gate.parked.get() && write_gate.parked.get());
+
+        // Transition: fail -> install_rebuilding(B) -> cancel_rebuilding (current_dev is now None!).
+        mgr.fail();
+        let (tok_dev_b, _tok_b, _) = make_token_dev();
+        let dev_b = ParkedTokenDev {
+            inner: tok_dev_b,
+            read_gate: IoGate::new(),
+            write_gate: IoGate::new(),
+        };
+        mgr.install_rebuilding(dev_b);
+        mgr.cancel_rebuilding();
+        assert_eq!(mgr.health(), DiskHealth::Failed);
+        assert!(!mgr.has_dev());
+        assert_eq!(mgr.install_gen(), 1);
+
+        // Release retired A's read and write with fatal EIO.
+        let eio = DevError::Io {
+            errno: 5,
+            transient: false,
+        };
+        read_gate.release(Err(eio));
+        write_gate.release(Err(eio));
+        assert_eq!(block_on(r_fut), Err(eio));
+        assert_eq!(block_on(w_fut), Err(eio));
+
+        let m = mgr.metrics();
+        assert_eq!(m.read_errors, 0, "retired A read error leaked into metrics");
+        assert_eq!(
+            m.write_errors, 0,
+            "retired A write error leaked into metrics"
+        );
+        assert_eq!(m.failed, 0, "retired A error must not bump failed counter");
+        assert!(
+            m.last_error.is_none(),
+            "retired A error polluted last_error"
+        );
+        assert_eq!(Rc::strong_count(&tok_a), 1);
     }
 }

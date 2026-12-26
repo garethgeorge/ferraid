@@ -24,18 +24,18 @@ use ferraid_proto::rpc::{
     ActionPlan, ConfirmFlags, ConflictReason, JobAction, PlanAction, RpcErrorCode,
 };
 use ferraid_proto::status::{
-    CompletedJob, EventKind, FailureReason, JobOutcome, JobTerminalState, LiveJobSnapshot, Severity,
+    EventKind, FailureReason, JobHandle, JobOutcome, JobTerminalState, LiveJobSnapshot, Severity,
 };
 
 use super::CoordState;
 use super::boot::MatchedResumeSpare;
-use super::jobs::{
-    BackgroundJob, JobRegistry, StepJobOutcome, drive_step_job_with_hook, now_unix_ms,
-};
+use super::jobs::{BackgroundJob, JobRegistry, StepJobOutcome, drive_step_job_with_hook};
 use super::mailbox::{AuthorizedAction, CoordRpcError, ExecuteOutcome, wake_doorbell};
 use super::peek::CoreSnapshot;
 use super::replace::{ReplaceJob, ReplaceParams};
-use crate::disk::device::{ReadWrite, open_exclusive_backing};
+use crate::disk::device::{
+    BackingOpenError, ExclusiveBacking, ReadWrite, open_exclusive_backing, open_inspect_backing,
+};
 use crate::disk::planner::{
     OnlinePoolContext, PlanError, derive_online_plan, derive_online_plan_with_probed,
     probe_device_from_locked, verify_stateless_plan,
@@ -44,6 +44,72 @@ use crate::disk::preflight::{
     PreflightOpts, TargetRole, VerifiedTarget, preflight_locked_backing,
     preflight_locked_with_signatures,
 };
+
+/// Exclusively opened and classified replacement target, witnessed strictly
+/// from the held fd's `(st_dev, st_ino)` (zero pre-open `stat` TOCTOU).
+enum PreparedReplaceTarget {
+    /// Held fd matches the failed member's recorded `(st_dev, st_ino)`.
+    SelfMember(VerifiedTarget<ReadWrite>),
+    /// Held fd is a distinct spare device that passed preflight.
+    Spare(VerifiedTarget<ReadWrite>),
+}
+
+/// Outcome of the initial offloaded open in `spawn_replace_with_offloaded_prep`.
+enum InitialReplaceOpen {
+    /// Exclusively opened and verified on the first attempt.
+    Ready(PreparedReplaceTarget),
+    /// Exclusive open hit lock contention while this coordinator still holds
+    /// the failed member's config replica or draining inflight handle, and
+    /// lockless `open_inspect_backing` confirmed from the held fd that `path`
+    /// matches `old_inode`. Caller persists `Failed`, drops `old_pu`'s
+    /// replica, drains inflight, and reopens exclusively (re-verifying the
+    /// reopened fd's `(st_dev, st_ino)`).
+    NeedsSelfRelease,
+}
+
+fn file_dev_inode(file: &std::fs::File) -> Option<(u64, u64)> {
+    file.metadata().ok().map(|md| (md.dev(), md.ino()))
+}
+
+fn classify_and_verify_exclusive(
+    path: PathBuf,
+    backing: ExclusiveBacking<ReadWrite>,
+    old_inode: Option<(u64, u64)>,
+    role: MemberRole,
+    force: bool,
+    is_reattach: bool,
+) -> Result<PreparedReplaceTarget, String> {
+    let target_inode = file_dev_inode(backing.as_file());
+    if is_reattach && old_inode.is_some() && target_inode != old_inode {
+        return Err(format!(
+            "reattach target {} changed identity (device/inode drift); \
+             refusing replacement",
+            path.display()
+        ));
+    }
+    let is_self = target_inode.is_some() && target_inode == old_inode;
+    if is_self {
+        let verified =
+            VerifiedTarget::for_existing_member(path, backing).map_err(|e| format!("{e:#}"))?;
+        Ok(PreparedReplaceTarget::SelfMember(verified))
+    } else {
+        let target_role = match role {
+            MemberRole::Data => TargetRole::DataReplace,
+            MemberRole::Parity => TargetRole::Parity,
+        };
+        let verified = preflight_locked_backing(
+            &path,
+            backing,
+            target_role,
+            PreflightOpts {
+                adopt: false,
+                force,
+            },
+        )
+        .map_err(|e| format!("{e:#}"))?;
+        Ok(PreparedReplaceTarget::Spare(verified))
+    }
+}
 
 #[derive(Clone, Copy)]
 enum SweepKind {
@@ -185,20 +251,16 @@ impl CoordState {
             AuthorizedAction::DiskReplace { disk, path, force } => {
                 self.on_replace(disk, path, force, move |res| {
                     let _ = done.send(
-                        res.map(|()| ExecuteOutcome::Accepted {
-                            job: Some(OpKind::Rebuild),
-                        })
-                        .map_err(|e| CoordRpcError::err(RpcErrorCode::InvalidState, e)),
+                        res.map(|job| ExecuteOutcome::Accepted { job })
+                            .map_err(|e| CoordRpcError::err(RpcErrorCode::InvalidState, e)),
                     );
                 });
             }
             AuthorizedAction::DiskReattach { disk } => {
                 self.on_disk_reattach(disk, move |res| {
                     let _ = done.send(
-                        res.map(|()| ExecuteOutcome::Accepted {
-                            job: Some(OpKind::Rebuild),
-                        })
-                        .map_err(|e| CoordRpcError::err(RpcErrorCode::InvalidState, e)),
+                        res.map(|job| ExecuteOutcome::Accepted { job })
+                            .map_err(|e| CoordRpcError::err(RpcErrorCode::InvalidState, e)),
                     );
                 });
             }
@@ -212,7 +274,7 @@ impl CoordState {
         if self.jobs.recovery.running() {
             return Err("array is recovering".into());
         }
-        if claim_rebuild && !self.jobs.rebuild.try_begin() {
+        if claim_rebuild && self.jobs.try_begin(&self.jobs.rebuild).is_none() {
             return Err("a replace/rebuild is already running".into());
         }
         Ok(())
@@ -271,7 +333,7 @@ impl CoordState {
         disk: String,
         path: PathBuf,
         force: bool,
-        reply: impl FnOnce(Result<(), String>) + 'static,
+        reply: impl FnOnce(Result<JobHandle, String>) + 'static,
     ) {
         self.on_replace_with_preverified(disk, path, force, None, reply);
     }
@@ -281,8 +343,8 @@ impl CoordState {
         disk: String,
         path: PathBuf,
         force: bool,
-        pre_verified: Option<VerifiedTarget<ReadWrite>>,
-        reply: impl FnOnce(Result<(), String>) + 'static,
+        pre_verified: Option<PreparedReplaceTarget>,
+        reply: impl FnOnce(Result<JobHandle, String>) + 'static,
     ) {
         if let Err(e) = self.begin_online_mutation("replace", true) {
             reply(Err(e));
@@ -310,7 +372,7 @@ impl CoordState {
     fn on_disk_reattach(
         self: &Rc<Self>,
         disk: String,
-        reply: impl FnOnce(Result<(), String>) + 'static,
+        reply: impl FnOnce(Result<JobHandle, String>) + 'static,
     ) {
         if let Err(e) = self.begin_online_mutation("reattach", true) {
             reply(Err(e));
@@ -335,8 +397,26 @@ impl CoordState {
         self.spawn_replace_with_offloaded_prep(disk, resolved, path, false, true, None, reply);
     }
 
-    /// Offload blocking spare preflight, `stat`, and backing-device open +
-    /// `flock` via `smol::unblock`, then drive [`ReplaceJob::run`] cleanly on
+    /// Persist `MemberState::Failed`, drop the failed member's config replica,
+    /// and drain any remaining failed-disk inflight I/O before reusing its own
+    /// backing device.
+    async fn prepare_self_member_release(
+        &self,
+        disk: &str,
+        dref: DiskRef,
+        old_guid: Guid,
+    ) -> Result<(), String> {
+        self.ensure_member_failed_persisted(disk, old_guid).await?;
+        if let Some(old_pu) = PayloadPartUuid::try_new(old_guid) {
+            self.config.lock().await.remove_replica(old_pu);
+        }
+        self.drain_failed_disk_inflight(dref).await;
+        Ok(())
+    }
+
+    /// Offload blocking backing-device open + `flock` and spare preflight via
+    /// `smol::unblock`, classify [`PreparedReplaceTarget`] strictly from the
+    /// held fd's `(st_dev, st_ino)`, and drive [`ReplaceJob::run`] cleanly on
     /// the coordinator executor.
     #[allow(clippy::too_many_arguments)]
     fn spawn_replace_with_offloaded_prep(
@@ -346,8 +426,8 @@ impl CoordState {
         path: PathBuf,
         force: bool,
         is_reattach: bool,
-        pre_verified: Option<VerifiedTarget<ReadWrite>>,
-        reply: impl FnOnce(Result<(), String>) + 'static,
+        pre_verified: Option<PreparedReplaceTarget>,
+        reply: impl FnOnce(Result<JobHandle, String>) + 'static,
     ) {
         let state = Rc::clone(self);
         self.spawn(async move {
@@ -366,89 +446,138 @@ impl CoordState {
                 )));
                 return;
             }
-            let (target, self_replace) = if let Some(verified) = pre_verified {
-                (verified, false)
+            let prepared = if let Some(verified) = pre_verified {
+                if matches!(verified, PreparedReplaceTarget::SelfMember(_))
+                    && let Err(e) = state
+                        .prepare_self_member_release(&disk, dref, old_guid)
+                        .await
+                {
+                    state.jobs.rebuild.abort();
+                    reply(Err(e));
+                    return;
+                }
+                verified
             } else {
                 let old_inode = state.dev_inode(old_guid);
-                let is_self_target = if is_reattach {
-                    true
-                } else if old_inode.is_some() {
-                    let probe_path = path.clone();
-                    state
-                        .run_offload(move || {
-                            std::fs::metadata(&probe_path)
-                                .ok()
-                                .map(|md| (md.dev(), md.ino()))
-                        })
-                        .await
-                        .ok()
-                        .flatten()
-                        == old_inode
-                } else {
-                    false
-                };
-                if is_self_target {
-                    if let Err(e) = state.ensure_member_failed_persisted(&disk, old_guid).await {
-                        state.jobs.rebuild.abort();
-                        reply(Err(e));
-                        return;
-                    }
-                    if let Some(old_pu) = PayloadPartUuid::try_new(old_guid) {
-                        state.config.lock().await.remove_replica(old_pu);
-                    }
-                    state.drain_failed_disk_inflight(dref).await;
-                }
+                let old_pu = PayloadPartUuid::try_new(old_guid);
+                let self_holds_old = (state.config.disk_replica_count() > 0
+                    && old_pu.is_some_and(|pu| {
+                        state
+                            .config
+                            .current()
+                            .0
+                            .member(pu)
+                            .is_some_and(|m| m.meta_part_uuid.is_some())
+                    }))
+                    || state
+                        .core
+                        .disk_metrics()
+                        .into_iter()
+                        .find(|&(d, _)| d == dref)
+                        .is_some_and(|(_, m)| m.inflight > 0);
                 let path_bg = path.clone();
 
-                let open_res = state
-                    .run_offload(move || {
-                        let backing = open_exclusive_backing::<ReadWrite>(&path_bg)
-                            .map_err(|e| format!("{e:#}"))?;
-                        let target_inode = backing
-                            .as_file()
-                            .metadata()
-                            .ok()
-                            .map(|md| (md.dev(), md.ino()));
-                        if is_reattach && old_inode.is_some() && target_inode != old_inode {
-                            return Err(format!(
-                                "reattach target {} changed identity (device/inode drift); \
-                                 refusing replacement",
-                                path_bg.display()
-                            ));
-                        }
-                        let self_replace = target_inode.is_some() && target_inode == old_inode;
-
-                        let verified = if self_replace {
-                            VerifiedTarget::for_existing_member(path_bg, backing)
-                        } else {
-                            let target_role = match role {
-                                MemberRole::Data => TargetRole::DataReplace,
-                                MemberRole::Parity => TargetRole::Parity,
-                            };
-                            preflight_locked_backing(
-                                &path_bg,
+                let initial_open = state
+                    .run_offload(move || -> Result<InitialReplaceOpen, String> {
+                        match open_exclusive_backing::<ReadWrite>(&path_bg) {
+                            Ok(backing) => classify_and_verify_exclusive(
+                                path_bg,
                                 backing,
-                                target_role,
-                                PreflightOpts {
-                                    adopt: false,
-                                    force,
-                                },
+                                old_inode,
+                                role,
+                                force,
+                                is_reattach,
                             )
+                            .map(InitialReplaceOpen::Ready),
+                            Err(open_err) => {
+                                let is_contention = open_err.chain().any(|c| {
+                                    c.downcast_ref::<BackingOpenError>()
+                                        .is_some_and(BackingOpenError::is_lock_contention)
+                                });
+                                if is_contention
+                                    && old_inode.is_some()
+                                    && let Ok(inspect) = open_inspect_backing(&path_bg)
+                                {
+                                    let target_inode = file_dev_inode(inspect.as_file());
+                                    if target_inode == old_inode && self_holds_old {
+                                        return Ok(InitialReplaceOpen::NeedsSelfRelease);
+                                    }
+                                    if is_reattach && target_inode != old_inode {
+                                        return Err(format!(
+                                            "reattach target {} changed identity (device/inode drift); \
+                                             refusing replacement",
+                                            path_bg.display()
+                                        ));
+                                    }
+                                }
+                                Err(format!("{open_err:#}"))
+                            }
                         }
-                        .map_err(|e| format!("{e:#}"))?;
-                        Ok::<_, String>((verified, self_replace))
                     })
                     .await
                     .map_err(|e| format!("offload spare preflight failed: {e}"));
 
-                match open_res {
+                let initial = match initial_open {
                     Ok(Ok(v)) => v,
                     Ok(Err(e)) | Err(e) => {
                         state.jobs.rebuild.abort();
                         reply(Err(e));
                         return;
                     }
+                };
+
+                match initial {
+                    InitialReplaceOpen::Ready(prepared) => {
+                        if matches!(prepared, PreparedReplaceTarget::SelfMember(_))
+                            && let Err(e) = state
+                                .prepare_self_member_release(&disk, dref, old_guid)
+                                .await
+                        {
+                            state.jobs.rebuild.abort();
+                            reply(Err(e));
+                            return;
+                        }
+                        prepared
+                    }
+                    InitialReplaceOpen::NeedsSelfRelease => {
+                        if let Err(e) = state
+                            .prepare_self_member_release(&disk, dref, old_guid)
+                            .await
+                        {
+                            state.jobs.rebuild.abort();
+                            reply(Err(e));
+                            return;
+                        }
+                        let path_reopen = path.clone();
+                        let reopen_res = state
+                            .run_offload(move || -> Result<PreparedReplaceTarget, String> {
+                                let backing = open_exclusive_backing::<ReadWrite>(&path_reopen)
+                                    .map_err(|e| format!("{e:#}"))?;
+                                classify_and_verify_exclusive(
+                                    path_reopen,
+                                    backing,
+                                    old_inode,
+                                    role,
+                                    force,
+                                    is_reattach,
+                                )
+                            })
+                            .await
+                            .map_err(|e| format!("offload spare preflight failed: {e}"));
+                        match reopen_res {
+                            Ok(Ok(prepared)) => prepared,
+                            Ok(Err(e)) | Err(e) => {
+                                state.jobs.rebuild.abort();
+                                reply(Err(e));
+                                return;
+                            }
+                        }
+                    }
                 }
+            };
+            let (target, self_replace) = match prepared {
+                PreparedReplaceTarget::SelfMember(t) => (t, true),
+                PreparedReplaceTarget::Spare(t) => (t, false),
             };
 
             let job = match ReplaceJob::new(
@@ -481,7 +610,7 @@ impl CoordState {
         if self.boot.read_only || self.shutdown_flag.get() {
             return;
         }
-        if !self.jobs.rebuild.try_begin() {
+        if self.jobs.try_begin(&self.jobs.rebuild).is_none() {
             log::warn!(
                 "skipping boot resume rebuild for {}: another rebuild is already running",
                 plan.member_label
@@ -565,7 +694,7 @@ impl CoordState {
     pub(super) fn on_scrub(
         self: &Rc<Self>,
         verify_only: bool,
-        done: mpsc::Sender<Result<OpKind, CoordRpcError>>,
+        done: mpsc::Sender<Result<JobHandle, CoordRpcError>>,
     ) {
         if !verify_only && self.boot.read_only {
             let _ = done.send(Err(CoordRpcError::err(
@@ -592,7 +721,7 @@ impl CoordState {
     fn start_sweep(
         self: &Rc<Self>,
         kind: SweepKind,
-        done: mpsc::Sender<Result<OpKind, CoordRpcError>>,
+        done: mpsc::Sender<Result<JobHandle, CoordRpcError>>,
     ) {
         if kind.other_running(&self.jobs) {
             let _ = done.send(Err(CoordRpcError::err(
@@ -602,13 +731,13 @@ impl CoordState {
             return;
         }
         let job = kind.job(&self.jobs);
-        if !job.try_begin() {
+        let Some(job_id) = self.jobs.try_begin(job) else {
             let _ = done.send(Err(CoordRpcError::err(
                 RpcErrorCode::AlreadyRunning,
                 kind.self_running_msg(),
             )));
             return;
-        }
+        };
         let op = kind.op();
         if self
             .core
@@ -628,7 +757,7 @@ impl CoordState {
         self.publish_snapshot();
         self.peek
             .emit_event(Severity::Info, EventKind::JobStarted { op });
-        let _ = done.send(Ok(op));
+        let _ = done.send(Ok(JobHandle::new(op, self.boot.boot_id, job_id)));
 
         let state = Rc::clone(self);
         self.spawn(async move {
@@ -674,12 +803,8 @@ impl CoordState {
                 }
             };
             let job = kind.job(&state.jobs);
-            let completed = CompletedJob {
-                outcome,
-                terminal,
-                duration_ms: job.elapsed_ms(),
-                finished_at_unix_ms: now_unix_ms(),
-            };
+            debug_assert_eq!(job.job_id(), job_id);
+            let completed = job.complete(outcome, terminal);
             state.finish_job(job, completed);
         });
     }
@@ -700,8 +825,10 @@ impl CoordState {
     fn check_online_mutation_preconditions(
         &self,
         action: &PlanAction,
-    ) -> Result<(), CoordRpcError> {
-        check_online_preconditions(self.boot.read_only, self.jobs.recovery.running(), action)
+        force: bool,
+    ) -> Result<AuthorizedAction, CoordRpcError> {
+        check_online_preconditions(self.boot.read_only, self.jobs.recovery.running(), action)?;
+        authorize_online_action(action, force)
     }
 
     fn check_expected_seqno(
@@ -723,7 +850,7 @@ impl CoordState {
         &self,
         action: &PlanAction,
     ) -> Result<OwnedOnlinePlanInputs, CoordRpcError> {
-        self.check_online_mutation_preconditions(action)?;
+        self.check_online_mutation_preconditions(action, false)?;
 
         let (doc, seqno) = self.config.current();
         let target_member = if let Some(spec) = online_action_target_disk(action) {
@@ -769,10 +896,13 @@ impl CoordState {
         confirm: ConfirmFlags,
         done: mpsc::Sender<Result<ExecuteOutcome, CoordRpcError>>,
     ) {
-        if let Err(err) = self.check_online_mutation_preconditions(&action) {
-            let _ = done.send(Err(err));
-            return;
-        }
+        let authorized = match self.check_online_mutation_preconditions(&action, confirm.force) {
+            Ok(a) => a,
+            Err(err) => {
+                let _ = done.send(Err(err));
+                return;
+            }
+        };
 
         // Check config_seqno before member resolution so a concurrent topology
         // change reliably reports StalePlan rather than NotFound.
@@ -818,36 +948,37 @@ impl CoordState {
                             CoordRpcError::err(RpcErrorCode::InvalidRequest, other.to_string())
                         }
                     };
-                    // Reuse a single locked `probe_foreign_signatures` pass on non-self
-                    // `DiskReplace` targets so `Execute` does not double-probe.
-                    if let Some((path, old_inode, role)) = replace_target_info {
-                        let maybe_self = old_inode.is_some()
-                            && std::fs::metadata(&path).ok().map(|md| (md.dev(), md.ino()))
-                                == old_inode;
-                        if !maybe_self
-                            && let Ok(backing) = open_exclusive_backing::<ReadWrite>(&path)
-                            && let Ok((probed, sigs)) = probe_device_from_locked(&path, &backing)
-                        {
-                            let derived =
-                                derive_online_plan_with_probed(&action_bg, &ctx, Some(probed))
-                                    .map_err(|e| {
-                                        CoordRpcError::err(
-                                            RpcErrorCode::InvalidRequest,
-                                            e.to_string(),
-                                        )
-                                    })?;
-                            verify_stateless_plan(
-                                &derived.plan,
-                                &expected_fp_bg,
-                                expected_seqno,
-                                &confirm,
-                            )
-                            .map_err(map_plan_err)?;
+                    // Reuse a single locked `probe_foreign_signatures` pass on
+                    // `DiskReplace` targets by opening exclusively FIRST and
+                    // classifying `SelfMember` vs `Spare` strictly from the held
+                    // fd's `(st_dev, st_ino)` (zero pre-open `stat` TOCTOU).
+                    if let Some((path, old_inode, role)) = replace_target_info
+                        && let Ok(backing) = open_exclusive_backing::<ReadWrite>(&path)
+                        && let Ok((probed, sigs)) = probe_device_from_locked(&path, &backing)
+                    {
+                        let target_inode = file_dev_inode(backing.as_file());
+                        let is_self = target_inode.is_some() && target_inode == old_inode;
+                        let derived =
+                            derive_online_plan_with_probed(&action_bg, &ctx, Some(probed))
+                                .map_err(|e| {
+                                    CoordRpcError::err(RpcErrorCode::InvalidRequest, e.to_string())
+                                })?;
+                        verify_stateless_plan(
+                            &derived.plan,
+                            &expected_fp_bg,
+                            expected_seqno,
+                            &confirm,
+                        )
+                        .map_err(map_plan_err)?;
+                        let verified = if is_self {
+                            VerifiedTarget::for_existing_member(path, backing)
+                                .map(PreparedReplaceTarget::SelfMember)
+                        } else {
                             let target_role = match role {
                                 MemberRole::Data => TargetRole::DataReplace,
                                 MemberRole::Parity => TargetRole::Parity,
                             };
-                            let verified = preflight_locked_with_signatures(
+                            preflight_locked_with_signatures(
                                 &path,
                                 backing,
                                 sigs,
@@ -857,11 +988,12 @@ impl CoordState {
                                     force,
                                 },
                             )
-                            .map_err(|e| {
-                                CoordRpcError::err(RpcErrorCode::InvalidState, format!("{e:#}"))
-                            })?;
-                            return Ok(Some(verified));
+                            .map(PreparedReplaceTarget::Spare)
                         }
+                        .map_err(|e| {
+                            CoordRpcError::err(RpcErrorCode::InvalidState, format!("{e:#}"))
+                        })?;
+                        return Ok(Some(verified));
                     }
                     let derived = derive_online_plan(&action_bg, &ctx).map_err(|e| {
                         CoordRpcError::err(RpcErrorCode::InvalidRequest, e.to_string())
@@ -889,7 +1021,7 @@ impl CoordState {
 
             // Re-check preconditions and config_seqno after offload in case
             // coordinator state or topology changed while probing target devices.
-            if let Err(err) = state.check_online_mutation_preconditions(&action) {
+            if let Err(err) = state.check_online_mutation_preconditions(&action, force) {
                 let _ = done.send(Err(err));
                 return;
             }
@@ -908,32 +1040,14 @@ impl CoordState {
                     Some(verified),
                     move |res| {
                         let _ = done.send(
-                            res.map(|()| ExecuteOutcome::Accepted {
-                                job: Some(OpKind::Rebuild),
-                            })
-                            .map_err(|e| CoordRpcError::err(RpcErrorCode::InvalidState, e)),
+                            res.map(|job| ExecuteOutcome::Accepted { job })
+                                .map_err(|e| CoordRpcError::err(RpcErrorCode::InvalidState, e)),
                         );
                     },
                 );
                 return;
             }
 
-            let authorized = match action {
-                PlanAction::DiskFail { disk } => AuthorizedAction::DiskFail { disk },
-                PlanAction::DiskReplace { disk, new_dev } => AuthorizedAction::DiskReplace {
-                    disk,
-                    path: PathBuf::from(new_dev),
-                    force,
-                },
-                PlanAction::DiskReattach { disk } => AuthorizedAction::DiskReattach { disk },
-                _ => {
-                    let _ = done.send(Err(CoordRpcError::err(
-                        RpcErrorCode::InvalidRequest,
-                        "offline actions cannot be planned or executed on admin.sock",
-                    )));
-                    return;
-                }
-            };
             state.dispatch_authorized_action(authorized, done);
         });
     }
@@ -1040,12 +1154,13 @@ impl CoordState {
     /// Reconcile runtime disk failures detected by `ArrayCore` into durable
     /// `ConfigMirror` `MemberState::Failed` entries.
     ///
-    /// Gated behind `needs_failure_reconcile` (`failed_count_changed` or a
-    /// pending retry from a failed `config.commit`) so healthy 1 s housekeeping
-    /// ticks perform zero heap allocations.
+    /// Gated behind `needs_failure_reconcile` (monotonic `ArrayCore`
+    /// `health_transition_gen` or a pending retry from a failed `config.commit`)
+    /// so healthy 1 s housekeeping ticks perform zero heap allocations while
+    /// equal-count `fail -> replace -> fail` sequences can never alias.
     pub(super) fn reconcile_failed_members(self: &Rc<Self>) {
-        let failed_count = self.core.failed_disk_count();
-        if !self.transitions.needs_failure_reconcile(failed_count) {
+        let health_gen = self.core.health_transition_gen();
+        if !self.transitions.needs_failure_reconcile(health_gen) {
             return;
         }
         if self.config.commit_in_flight() {
@@ -1072,8 +1187,7 @@ impl CoordState {
                 (m.guid, label, err_str)
             })
             .collect();
-        self.transitions
-            .record_reconciled_failed_count(failed_count);
+        self.transitions.record_reconciled_health_gen(health_gen);
         if stale.is_empty() {
             self.transitions.set_pending_failure_persist(false);
             return;
@@ -1139,6 +1253,27 @@ struct OwnedOnlinePlanInputs {
     healthy_parity_count: u32,
     degraded_member_count: u32,
     target_member: Option<(String, MemberRole, Option<PathBuf>)>,
+}
+
+fn authorize_online_action(
+    action: &PlanAction,
+    force: bool,
+) -> Result<AuthorizedAction, CoordRpcError> {
+    match action {
+        PlanAction::DiskFail { disk } => Ok(AuthorizedAction::DiskFail { disk: disk.clone() }),
+        PlanAction::DiskReplace { disk, new_dev } => Ok(AuthorizedAction::DiskReplace {
+            disk: disk.clone(),
+            path: PathBuf::from(new_dev),
+            force,
+        }),
+        PlanAction::DiskReattach { disk } => {
+            Ok(AuthorizedAction::DiskReattach { disk: disk.clone() })
+        }
+        _ => Err(CoordRpcError::err(
+            RpcErrorCode::InvalidRequest,
+            "offline actions cannot be planned or executed on admin.sock",
+        )),
+    }
 }
 
 fn check_online_preconditions(
@@ -1244,6 +1379,8 @@ mod tests {
     fn sample_snapshot(read_only: bool, recovering: bool) -> CoreSnapshot {
         let ops = if recovering {
             vec![OpProgress {
+                boot_id: 1,
+                job_id: 1,
                 snapshot: LiveJobSnapshot::Recovery(RecoveryReport {
                     progress: Progress {
                         kind: OpKind::Recovery,
@@ -1562,5 +1699,790 @@ mod tests {
             class: DevErrorClass::InvalidRange,
         });
         assert_eq!(invalid, "flush error @ 512 B (invalid range)");
+    }
+
+    #[test]
+    fn reconcile_failed_members_persists_second_failure_after_first_enters_rebuilding() {
+        use crate::coordinator::boot::{StartOptions, assemble_core};
+        use crate::coordinator::config;
+        use crate::coordinator::jobs::JobRegistry;
+        use crate::coordinator::mailbox::{CoordMsg, DoorbellChannel};
+        use crate::coordinator::peek::{CoreSnapshot, PeekHandle, TransitionTracker};
+        use crate::disk::host_config::{
+            CONFIG_IMG_FILENAME, create_or_ensure_config_img, pool_intent_path,
+        };
+        use crate::disk::member_format::{
+            commit_gpt_member, format_host_intent_file, generate_guid, intent_params_with_epoch,
+            placement_tail_policy, plan_gpt_member,
+        };
+        use crate::io::metered_dev::{AtomicDiskTelemetry, MeteredUringDev};
+        use crate::io::uring_dev::{UringDev, UringReactor};
+        use crate::test_support::{make_sparse, tempdir};
+        use ferraid_core::config_store::{ConfigMirror, ReplicaId};
+        use ferraid_core::file_dev::FileDev;
+        use ferraid_core::meta::{
+            ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, MemberMeta,
+            PoolGuid, PoolName,
+        };
+        use ferraid_core::parity::{DataSlot, ParityKind};
+        use ferraid_proto::telemetry::IoClass;
+        use std::cell::{Cell, RefCell};
+
+        // Build a 2-parity (N=2, P=2) pool so failing data-0 -> replacing data-0
+        // (Rebuilding) -> failing data-1 keeps the array operable while aliasing
+        // `failed_disk_count() == 1` across two distinct failed members.
+        let dir = tempdir();
+        let pools_dir = dir.path().join("pools");
+        let disk_len = 4u64 << 20;
+        let region_size = 16u64 << 10;
+        let d0 = dir.path().join("d0.img");
+        let d1 = dir.path().join("d1.img");
+        let p0 = dir.path().join("p0.img");
+        let p1 = dir.path().join("p1.img");
+        let spare0 = dir.path().join("spare0.img");
+        for p in [&d0, &d1, &p0, &p1, &spare0] {
+            make_sparse(p, disk_len);
+        }
+
+        let array_guid = generate_guid().unwrap();
+        let mut members = Vec::with_capacity(4);
+        let mut replicas = Vec::new();
+        let (has_d_cfg, res_d) = placement_tail_policy(ConfigPlacement::All, MemberRole::Data);
+        for (i, path) in [&d0, &d1].iter().enumerate() {
+            let lock = open_exclusive_backing::<ReadWrite>(path).unwrap();
+            let plan = plan_gpt_member(
+                path,
+                &lock,
+                MemberRole::Data,
+                false,
+                has_d_cfg,
+                res_d,
+                "p2p",
+            )
+            .unwrap();
+            let fmt = commit_gpt_member(path, &lock, &plan).unwrap();
+            replicas.push((
+                fmt.meta_slice.unwrap(),
+                ReplicaId::Disk(fmt.meta_part_uuid.unwrap()),
+            ));
+            members.push(MemberMeta::new_data(
+                fmt.part_uuid,
+                DataSlot::new(i as u8).unwrap(),
+                MemberState::Ok,
+                fmt.usable_bytes,
+                fmt.meta_part_uuid,
+            ));
+        }
+        let parity_cover = members[0].usable_bytes;
+        let (has_p_cfg, res_p) = placement_tail_policy(ConfigPlacement::All, MemberRole::Parity);
+        for (kind, path) in [(ParityKind::P, &p0), (ParityKind::Q, &p1)] {
+            let lock = open_exclusive_backing::<ReadWrite>(path).unwrap();
+            let plan = plan_gpt_member(
+                path,
+                &lock,
+                MemberRole::Parity,
+                false,
+                has_p_cfg,
+                res_p,
+                "p2p",
+            )
+            .unwrap();
+            let fmt = commit_gpt_member(path, &lock, &plan).unwrap();
+            let iparams = intent_params_with_epoch(
+                *array_guid.as_bytes(),
+                *fmt.part_uuid.as_bytes(),
+                region_size,
+                parity_cover,
+                0,
+            );
+            format_host_intent_file(
+                &pool_intent_path(&pools_dir, &array_guid.to_hex(), &fmt.part_uuid.to_hex()),
+                &iparams,
+            )
+            .unwrap();
+            replicas.push((
+                fmt.meta_slice.unwrap(),
+                ReplicaId::Disk(fmt.meta_part_uuid.unwrap()),
+            ));
+            members.push(MemberMeta::new_parity(
+                fmt.part_uuid,
+                kind,
+                MemberState::Ok,
+                fmt.usable_bytes,
+                0,
+                fmt.meta_part_uuid,
+                None,
+            ));
+        }
+        let d0_pu = members[0].part_uuid;
+        let d1_pu = members[1].part_uuid;
+
+        let meta = ArrayMeta {
+            format_version: ARRAY_META_FORMAT_VERSION,
+            config_placement: ConfigPlacement::All,
+            array_guid: PoolGuid::try_from(array_guid).unwrap(),
+            array_name: PoolName::new("p2p").unwrap(),
+            granule_size: 4096,
+            region_size,
+            io_align: DEFAULT_IO_ALIGN,
+            expected_host_replicas: 0,
+            members,
+            lineage: Vec::new(),
+        };
+        let cfg_img = pools_dir
+            .join(array_guid.to_hex())
+            .join(CONFIG_IMG_FILENAME);
+        create_or_ensure_config_img(&cfg_img).unwrap();
+        replicas.push((FileDev::open_locked(&cfg_img).unwrap(), ReplicaId::Host(0)));
+        smol::block_on(ConfigMirror::format(replicas, meta)).unwrap();
+
+        let mut opts = StartOptions::for_pool("p2p");
+        opts.host_config_dirs = vec![pools_dir];
+        let mut doorbell_buf = Box::new(0u64);
+        let reactor = UringReactor::new(64).unwrap();
+        let exe = Rc::new(smol::LocalExecutor::new());
+        let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+        let boot = assemble_core(
+            &[d0, d1, p0, p1],
+            &opts,
+            &reactor,
+            &exe,
+            &channel,
+            &mut doorbell_buf,
+        )
+        .unwrap();
+        let n_parity = boot.info.meta.members_of(MemberRole::Parity).count();
+        let g = boot.core.layout().granule_size();
+        let r = boot.core.layout().region_size();
+        let hp = boot.config.host_paths();
+        let md = config::compute_metadata_status(
+            boot.info.meta.config_placement,
+            boot.config.disk_replica_count(),
+            &hp,
+            &boot.boot_ctx.intent_log_dir,
+        );
+        let peek = PeekHandle::new(CoreSnapshot::placeholder(
+            boot.boot_ctx.boot_id,
+            boot.boot_ctx.started_at,
+            &boot.info.meta,
+            boot.info.seqno,
+            boot.core.stats(),
+            g,
+            r,
+            boot.boot_ctx.parity_cover,
+            md,
+            boot.boot_ctx.read_only,
+        ));
+        let transitions =
+            TransitionTracker::new(ArrayState::Healthy, boot.core.failed_disk_count(), n_parity);
+        let jobs = JobRegistry::new(boot.boot_ctx.boot_id, g, r);
+        jobs.recovery.abort();
+        let state = Rc::new(CoordState {
+            core: boot.core,
+            exe: Rc::clone(&exe),
+            reactor: reactor.clone(),
+            doorbell: channel.doorbell(),
+            inflight: Rc::new(Cell::new(0usize)),
+            config: boot.config,
+            members: RefCell::new(boot.members),
+            jobs,
+            transitions,
+            boot: boot.boot_ctx,
+            peek,
+            dev_telemetry: boot.dev_telemetry,
+            shutdown_flag: Rc::new(Cell::new(false)),
+            attached_vdevs: RefCell::new(Vec::new()),
+            user_recovery_unavailable: Cell::new(false),
+            ublk_json_path: RefCell::new(None),
+            telemetry_sampler: RefCell::new(ferraid_proto::telemetry::TelemetrySampler::new()),
+            rebuild_target: RefCell::new(None),
+        });
+
+        let drive_idle = |exe: &Rc<smol::LocalExecutor<'static>>,
+                          reactor: &UringReactor,
+                          channel: &Arc<DoorbellChannel<CoordMsg>>,
+                          doorbell_buf: &mut Box<u64>,
+                          state: &Rc<CoordState>| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                assert!(Instant::now() < deadline, "reconcile timed out");
+                while exe.try_tick() {}
+                if !state.config.commit_in_flight() {
+                    break;
+                }
+                if reactor.submit_and_drain().unwrap() {
+                    reactor
+                        .arm_doorbell(
+                            channel.eventfd_raw(),
+                            &mut **doorbell_buf as *mut u64 as *mut u8,
+                        )
+                        .unwrap();
+                }
+            }
+            while exe.try_tick() {}
+        };
+
+        // 1. Fail data-0 -> housekeeping reconcile persists MemberState::Failed + emits DiskFailed.
+        state.core.fail_disk(DiskRef::Data(0));
+        assert_eq!(state.core.failed_disk_count(), 1);
+        state.reconcile_failed_members();
+        drive_idle(&exe, &reactor, &channel, &mut doorbell_buf, &state);
+        assert_eq!(
+            state.config.current().0.member(d0_pu).unwrap().state,
+            MemberState::Failed
+        );
+
+        // 2. Replace data-0 (Failed -> Rebuilding: failed_disk_count drops 1 -> 0).
+        let spare_dev = UringDev::open(&spare0, reactor.clone())
+            .unwrap()
+            .slice(0, parity_cover)
+            .unwrap();
+        let metered_spare = MeteredUringDev::with_telemetry(
+            spare_dev,
+            Arc::new(AtomicDiskTelemetry::new(state.boot.started_at)),
+            IoClass::Data,
+        );
+        state
+            .core
+            .replace_disk_at_cursor(DiskRef::Data(0), metered_spare, None, 0)
+            .unwrap();
+        assert_eq!(state.core.failed_disk_count(), 0);
+
+        // 3. Before any housekeeping tick runs, fail data-1 (failed_disk_count returns to 1!).
+        state.core.fail_disk(DiskRef::Data(1));
+        assert_eq!(state.core.failed_disk_count(), 1);
+
+        // 4. Housekeeping tick MUST NOT alias failed_disk_count == 1: data-1 MUST be
+        //    persisted MemberState::Failed and emit EventKind::DiskFailed.
+        state.reconcile_failed_members();
+        drive_idle(&exe, &reactor, &channel, &mut doorbell_buf, &state);
+
+        assert_eq!(
+            state.config.current().0.member(d1_pu).unwrap().state,
+            MemberState::Failed,
+            "data-1 must be persisted Failed despite equal failed_disk_count == 1"
+        );
+        let (events, _, _) = state.peek.events(None, None);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(&e.kind, EventKind::DiskFailed { disk, .. } if disk == "data-1")),
+            "expected DiskFailed event for data-1, got {events:?}"
+        );
+        assert!(
+            events.iter().any(
+                |e| matches!(&e.kind, EventKind::FailurePersisted { disk, .. } if disk == "data-1")
+            ),
+            "expected FailurePersisted event for data-1, got {events:?}"
+        );
+
+        reactor.cancel_and_drain();
+    }
+
+    #[test]
+    fn failed_reattach_open_and_inode_drift_preserve_config_replica_and_classify_held_fd() {
+        use crate::coordinator::boot::{StartOptions, assemble_core};
+        use crate::coordinator::config;
+        use crate::coordinator::jobs::JobRegistry;
+        use crate::coordinator::mailbox::{CoordMsg, DoorbellChannel};
+        use crate::coordinator::peek::{CoreSnapshot, PeekHandle, TransitionTracker};
+        use crate::coordinator::tests::create_gpt_fixture_sized;
+        use crate::io::uring_dev::UringReactor;
+        use crate::test_support::make_sparse;
+        use std::cell::{Cell, RefCell};
+
+        let fx = create_gpt_fixture_sized("reattach_p6", "reapool", 4 << 20, 16 << 10);
+        let mut opts = StartOptions::for_pool("reapool");
+        opts.host_config_dirs = vec![fx.pools_dir.clone()];
+        let mut doorbell_buf = Box::new(0u64);
+        let reactor = UringReactor::new(64).unwrap();
+        let exe = Rc::new(smol::LocalExecutor::new());
+        let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+        let boot = assemble_core(
+            &[fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
+            &opts,
+            &reactor,
+            &exe,
+            &channel,
+            &mut doorbell_buf,
+        )
+        .unwrap();
+        let n_parity = boot.info.meta.members_of(MemberRole::Parity).count();
+        let g = boot.core.layout().granule_size();
+        let r = boot.core.layout().region_size();
+        let hp = boot.config.host_paths();
+        let md = config::compute_metadata_status(
+            boot.info.meta.config_placement,
+            boot.config.disk_replica_count(),
+            &hp,
+            &boot.boot_ctx.intent_log_dir,
+        );
+        let peek = PeekHandle::new(CoreSnapshot::placeholder(
+            boot.boot_ctx.boot_id,
+            boot.boot_ctx.started_at,
+            &boot.info.meta,
+            boot.info.seqno,
+            boot.core.stats(),
+            g,
+            r,
+            boot.boot_ctx.parity_cover,
+            md,
+            boot.boot_ctx.read_only,
+        ));
+        let transitions =
+            TransitionTracker::new(ArrayState::Healthy, boot.core.failed_disk_count(), n_parity);
+        let jobs = JobRegistry::new(boot.boot_ctx.boot_id, g, r);
+        jobs.recovery.abort();
+        let state = Rc::new(CoordState {
+            core: boot.core,
+            exe: Rc::clone(&exe),
+            reactor: reactor.clone(),
+            doorbell: channel.doorbell(),
+            inflight: Rc::new(Cell::new(0usize)),
+            config: boot.config,
+            members: RefCell::new(boot.members),
+            jobs,
+            transitions,
+            boot: boot.boot_ctx,
+            peek,
+            dev_telemetry: boot.dev_telemetry,
+            shutdown_flag: Rc::new(Cell::new(false)),
+            attached_vdevs: RefCell::new(Vec::new()),
+            user_recovery_unavailable: Cell::new(false),
+            ublk_json_path: RefCell::new(None),
+            telemetry_sampler: RefCell::new(ferraid_proto::telemetry::TelemetrySampler::new()),
+            rebuild_target: RefCell::new(None),
+        });
+
+        let (_, d0_guid, _) = state.resolve("data-0").unwrap();
+        let d0_pu = PayloadPartUuid::try_new(d0_guid).unwrap();
+        let d0_inode = state.dev_inode(d0_guid).expect("d0 dev_inode recorded");
+        assert!(state.config.contains_disk_replica(d0_pu));
+        let replicas_before = state.config.disk_replica_count();
+        assert_eq!(replicas_before, 3);
+
+        // Fail data-0; its config replica remains intact until an actual replacement opens it.
+        state.core.fail_disk(DiskRef::Data(0));
+
+        let drive_rx = |exe: &Rc<smol::LocalExecutor<'static>>,
+                        reactor: &UringReactor,
+                        channel: &Arc<DoorbellChannel<CoordMsg>>,
+                        doorbell_buf: &mut Box<u64>,
+                        rx: &mpsc::Receiver<Result<JobHandle, String>>| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                assert!(Instant::now() < deadline, "reattach reply timed out");
+                while exe.try_tick() {}
+                if let Ok(res) = rx.try_recv() {
+                    return res;
+                }
+                if reactor.submit_and_drain().unwrap() {
+                    reactor
+                        .arm_doorbell(
+                            channel.eventfd_raw(),
+                            &mut **doorbell_buf as *mut u64 as *mut u8,
+                        )
+                        .unwrap();
+                }
+            }
+        };
+
+        // 1. Missing backing file on reattach: open fails and MUST NOT drop d0's config replica.
+        let parked_d0 = fx._dir.path().join("d0_parked.img");
+        std::fs::rename(&fx.d0, &parked_d0).unwrap();
+        let (tx, rx) = mpsc::channel();
+        state.on_disk_reattach("data-0".into(), move |r| {
+            let _ = tx.send(r);
+        });
+        let missing_err = drive_rx(&exe, &reactor, &channel, &mut doorbell_buf, &rx)
+            .expect_err("reattach on missing file must fail");
+        assert!(
+            !missing_err.is_empty(),
+            "expected error detail on missing reattach target"
+        );
+        assert!(
+            state.config.contains_disk_replica(d0_pu),
+            "failed reattach open must not prematurely drop config replica"
+        );
+        assert_eq!(state.config.disk_replica_count(), replicas_before);
+
+        // 2. Path swap to a different file (inode drift) on reattach: rejected without dropping replica.
+        make_sparse(&fx.d0, 4 << 20);
+        let (tx, rx) = mpsc::channel();
+        state.on_disk_reattach("data-0".into(), move |r| {
+            let _ = tx.send(r);
+        });
+        let drift_err = drive_rx(&exe, &reactor, &channel, &mut doorbell_buf, &rx)
+            .expect_err("reattach on swapped inode must fail");
+        assert!(
+            drift_err.contains("changed identity"),
+            "unexpected drift error: {drift_err}"
+        );
+        assert!(
+            state.config.contains_disk_replica(d0_pu),
+            "inode-drift reattach must not prematurely drop config replica"
+        );
+        assert_eq!(state.config.disk_replica_count(), replicas_before);
+
+        // 3. Held-fd classification matches actual opened inode (never a pre-open stat):
+        //    opening the swapped spare classifies as Spare, while opening the original
+        //    d0 file (after removing the swap) classifies as SelfMember.
+        let spare_backing = open_exclusive_backing::<ReadWrite>(&fx.d0).unwrap();
+        let classified_spare = classify_and_verify_exclusive(
+            fx.d0.clone(),
+            spare_backing,
+            Some(d0_inode),
+            MemberRole::Data,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(matches!(classified_spare, PreparedReplaceTarget::Spare(_)));
+        drop(classified_spare);
+
+        // Restore original d0.img and verify reattach succeeds via NeedsSelfRelease
+        // preserving d0's original part_uuid (`self_replace == true`).
+        std::fs::remove_file(&fx.d0).unwrap();
+        std::fs::rename(&parked_d0, &fx.d0).unwrap();
+        let (tx, rx) = mpsc::channel();
+        state.on_disk_reattach("data-0".into(), move |r| {
+            let _ = tx.send(r);
+        });
+        drive_rx(&exe, &reactor, &channel, &mut doorbell_buf, &rx)
+            .expect("reattach on restored original d0 must succeed");
+
+        let finish_deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            assert!(
+                Instant::now() < finish_deadline,
+                "reattach rebuild timed out"
+            );
+            while exe.try_tick() {}
+            if !state.jobs.rebuild.running() {
+                break;
+            }
+            if reactor.submit_and_drain().unwrap() {
+                reactor
+                    .arm_doorbell(
+                        channel.eventfd_raw(),
+                        &mut *doorbell_buf as *mut u64 as *mut u8,
+                    )
+                    .unwrap();
+            }
+        }
+        while exe.try_tick() {}
+        assert_eq!(
+            state.config.current().0.member(d0_pu).unwrap().state,
+            MemberState::Ok,
+            "self-replace must preserve original payload part_uuid"
+        );
+        assert!(state.config.contains_disk_replica(d0_pu));
+        reactor.cancel_and_drain();
+    }
+
+    #[test]
+    fn on_execute_classifies_self_replace_from_held_fd_without_preopen_stat() {
+        use crate::coordinator::boot::{StartOptions, assemble_core};
+        use crate::coordinator::config;
+        use crate::coordinator::jobs::JobRegistry;
+        use crate::coordinator::mailbox::{CoordMsg, DoorbellChannel};
+        use crate::coordinator::peek::{CoreSnapshot, PeekHandle, TransitionTracker};
+        use crate::disk::host_config::{
+            CONFIG_IMG_FILENAME, create_or_ensure_config_img, pool_intent_path,
+        };
+        use crate::disk::member_format::{
+            commit_gpt_member, format_host_intent_file, generate_guid, intent_params_with_epoch,
+            placement_tail_policy, plan_gpt_member,
+        };
+        use crate::io::uring_dev::UringReactor;
+        use crate::test_support::{make_sparse, tempdir};
+        use ferraid_core::config_store::{ConfigMirror, ReplicaId};
+        use ferraid_core::file_dev::FileDev;
+        use ferraid_core::meta::{
+            ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, MemberMeta,
+            PoolGuid, PoolName,
+        };
+        use ferraid_core::parity::{DataSlot, ParityKind};
+        use std::cell::{Cell, RefCell};
+
+        // Use ConfigPlacement::Host so d0 is NOT flocked by ConfigManager after fail_disk;
+        // this directly exercises `on_execute`'s locked fast-path opening d0.img!
+        let dir = tempdir();
+        let pools_dir = dir.path().join("pools");
+        let disk_len = 4u64 << 20;
+        let region_size = 16u64 << 10;
+        let d0 = dir.path().join("d0.img");
+        let d1 = dir.path().join("d1.img");
+        let p0 = dir.path().join("p0.img");
+        let spare = dir.path().join("spare.img");
+        for p in [&d0, &d1, &p0, &spare] {
+            make_sparse(p, disk_len);
+        }
+        let array_guid = generate_guid().unwrap();
+        let mut members = Vec::with_capacity(3);
+        let (has_d_cfg, res_d) = placement_tail_policy(ConfigPlacement::Host, MemberRole::Data);
+        for (i, path) in [&d0, &d1].iter().enumerate() {
+            let lock = open_exclusive_backing::<ReadWrite>(path).unwrap();
+            let plan = plan_gpt_member(
+                path,
+                &lock,
+                MemberRole::Data,
+                false,
+                has_d_cfg,
+                res_d,
+                "hpool",
+            )
+            .unwrap();
+            let fmt = commit_gpt_member(path, &lock, &plan).unwrap();
+            members.push(MemberMeta::new_data(
+                fmt.part_uuid,
+                DataSlot::new(i as u8).unwrap(),
+                MemberState::Ok,
+                fmt.usable_bytes,
+                fmt.meta_part_uuid,
+            ));
+        }
+        let parity_cover = members[0].usable_bytes;
+        let (has_p_cfg, res_p) = placement_tail_policy(ConfigPlacement::Host, MemberRole::Parity);
+        let p_lock = open_exclusive_backing::<ReadWrite>(&p0).unwrap();
+        let p_plan = plan_gpt_member(
+            &p0,
+            &p_lock,
+            MemberRole::Parity,
+            false,
+            has_p_cfg,
+            res_p,
+            "hpool",
+        )
+        .unwrap();
+        let p_fmt = commit_gpt_member(&p0, &p_lock, &p_plan).unwrap();
+        drop(p_lock);
+        format_host_intent_file(
+            &pool_intent_path(&pools_dir, &array_guid.to_hex(), &p_fmt.part_uuid.to_hex()),
+            &intent_params_with_epoch(
+                *array_guid.as_bytes(),
+                *p_fmt.part_uuid.as_bytes(),
+                region_size,
+                parity_cover,
+                0,
+            ),
+        )
+        .unwrap();
+        members.push(MemberMeta::new_parity(
+            p_fmt.part_uuid,
+            ParityKind::P,
+            MemberState::Ok,
+            p_fmt.usable_bytes,
+            0,
+            p_fmt.meta_part_uuid,
+            None,
+        ));
+        let d0_pu = members[0].part_uuid;
+
+        let meta = ArrayMeta {
+            format_version: ARRAY_META_FORMAT_VERSION,
+            config_placement: ConfigPlacement::Host,
+            array_guid: PoolGuid::try_from(array_guid).unwrap(),
+            array_name: PoolName::new("hpool").unwrap(),
+            granule_size: 4096,
+            region_size,
+            io_align: DEFAULT_IO_ALIGN,
+            expected_host_replicas: 1,
+            members,
+            lineage: Vec::new(),
+        };
+        let cfg_img = pools_dir
+            .join(array_guid.to_hex())
+            .join(CONFIG_IMG_FILENAME);
+        create_or_ensure_config_img(&cfg_img).unwrap();
+        smol::block_on(ConfigMirror::format(
+            vec![(FileDev::open_locked(&cfg_img).unwrap(), ReplicaId::Host(0))],
+            meta,
+        ))
+        .unwrap();
+
+        let mut opts = StartOptions::for_pool("hpool");
+        opts.host_config_dirs = vec![pools_dir];
+        let mut doorbell_buf = Box::new(0u64);
+        let reactor = UringReactor::new(64).unwrap();
+        let exe = Rc::new(smol::LocalExecutor::new());
+        let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+        let boot = assemble_core(
+            &[d0.clone(), d1, p0],
+            &opts,
+            &reactor,
+            &exe,
+            &channel,
+            &mut doorbell_buf,
+        )
+        .unwrap();
+        let n_parity = boot.info.meta.members_of(MemberRole::Parity).count();
+        let g = boot.core.layout().granule_size();
+        let r = boot.core.layout().region_size();
+        let hp = boot.config.host_paths();
+        let md = config::compute_metadata_status(
+            boot.info.meta.config_placement,
+            boot.config.disk_replica_count(),
+            &hp,
+            &boot.boot_ctx.intent_log_dir,
+        );
+        let peek = PeekHandle::new(CoreSnapshot::placeholder(
+            boot.boot_ctx.boot_id,
+            boot.boot_ctx.started_at,
+            &boot.info.meta,
+            boot.info.seqno,
+            boot.core.stats(),
+            g,
+            r,
+            boot.boot_ctx.parity_cover,
+            md,
+            boot.boot_ctx.read_only,
+        ));
+        let transitions =
+            TransitionTracker::new(ArrayState::Healthy, boot.core.failed_disk_count(), n_parity);
+        let jobs = JobRegistry::new(boot.boot_ctx.boot_id, g, r);
+        jobs.finish_job(
+            &jobs.recovery,
+            jobs.recovery.complete(
+                JobOutcome::Recovery {
+                    report: RecoveryReport {
+                        progress: Progress {
+                            kind: OpKind::Recovery,
+                            unit: OpUnit::Regions,
+                            cursor: 0,
+                            total: 0,
+                            done: true,
+                        },
+                        granules_rewritten: 0,
+                        unrecoverable_granules: 0,
+                        total_granules: 0,
+                        was_clean: true,
+                    },
+                },
+                JobTerminalState::Succeeded,
+            ),
+        );
+        let state = Rc::new(CoordState {
+            core: boot.core,
+            exe: Rc::clone(&exe),
+            reactor: reactor.clone(),
+            doorbell: channel.doorbell(),
+            inflight: Rc::new(Cell::new(0usize)),
+            config: boot.config,
+            members: RefCell::new(boot.members),
+            jobs,
+            transitions,
+            boot: boot.boot_ctx,
+            peek,
+            dev_telemetry: boot.dev_telemetry,
+            shutdown_flag: Rc::new(Cell::new(false)),
+            attached_vdevs: RefCell::new(Vec::new()),
+            user_recovery_unavailable: Cell::new(false),
+            ublk_json_path: RefCell::new(None),
+            telemetry_sampler: RefCell::new(ferraid_proto::telemetry::TelemetrySampler::new()),
+            rebuild_target: RefCell::new(None),
+        });
+
+        state.core.fail_disk(DiskRef::Data(0));
+        state.publish_snapshot();
+
+        let drive_exec =
+            |exe: &Rc<smol::LocalExecutor<'static>>,
+             reactor: &UringReactor,
+             channel: &Arc<DoorbellChannel<CoordMsg>>,
+             doorbell_buf: &mut Box<u64>,
+             rx: &mpsc::Receiver<Result<ExecuteOutcome, CoordRpcError>>| {
+                let deadline = Instant::now() + Duration::from_secs(15);
+                loop {
+                    assert!(Instant::now() < deadline, "on_execute timed out");
+                    while exe.try_tick() {}
+                    if let Ok(res) = rx.try_recv() {
+                        return res;
+                    }
+                    if reactor.submit_and_drain().unwrap() {
+                        reactor
+                            .arm_doorbell(
+                                channel.eventfd_raw(),
+                                &mut **doorbell_buf as *mut u64 as *mut u8,
+                            )
+                            .unwrap();
+                    }
+                }
+            };
+
+        // 1. Preview `DiskReplace` against `spare.img`, then swap `spare.img` -> `d0.img`
+        //    (via hardlink/rename) before `on_execute`: held-fd probe MUST reject StalePlan.
+        let swap_path = dir.path().join("swap_target.img");
+        std::fs::hard_link(&spare, &swap_path).unwrap();
+        let snap = state.peek.snapshot();
+        let action_swap = PlanAction::DiskReplace {
+            disk: "data-0".into(),
+            new_dev: swap_path.display().to_string(),
+        };
+        let plan_spare = preview_online_plan(&snap, &action_swap).unwrap();
+        std::fs::remove_file(&swap_path).unwrap();
+        std::fs::hard_link(&d0, &swap_path).unwrap();
+        let (tx, rx) = mpsc::channel();
+        state.on_execute(
+            action_swap.clone(),
+            plan_spare.target_fingerprint,
+            plan_spare.config_seqno,
+            ConfirmFlags {
+                force: true,
+                ..ConfirmFlags::default()
+            },
+            tx,
+        );
+        let stale_res = drive_exec(&exe, &reactor, &channel, &mut doorbell_buf, &rx);
+        assert!(
+            matches!(stale_res, Err(CoordRpcError::Conflict(_))),
+            "path swap to self-member after preview must fail StalePlan, got {stale_res:?}"
+        );
+
+        // 2. Preview against `swap_path` (now pointing to d0's exact inode) and execute via
+        //    `on_execute`'s locked fast path: held fd MUST classify as SelfMember so
+        //    `self_replace == true` preserves `d0_pu` instead of formatting a brand-new GPT UUID.
+        let plan_self = preview_online_plan(&state.peek.snapshot(), &action_swap).unwrap();
+        let (tx, rx) = mpsc::channel();
+        state.on_execute(
+            action_swap,
+            plan_self.target_fingerprint,
+            plan_self.config_seqno,
+            ConfirmFlags {
+                force: true,
+                ..ConfirmFlags::default()
+            },
+            tx,
+        );
+        let exec_res = drive_exec(&exe, &reactor, &channel, &mut doorbell_buf, &rx);
+        assert!(
+            matches!(exec_res, Ok(ExecuteOutcome::Accepted { .. })),
+            "self-replace via on_execute must succeed, got {exec_res:?}"
+        );
+
+        let finish_deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            assert!(Instant::now() < finish_deadline, "rebuild timed out");
+            while exe.try_tick() {}
+            if !state.jobs.rebuild.running() {
+                break;
+            }
+            if reactor.submit_and_drain().unwrap() {
+                reactor
+                    .arm_doorbell(
+                        channel.eventfd_raw(),
+                        &mut *doorbell_buf as *mut u64 as *mut u8,
+                    )
+                    .unwrap();
+            }
+        }
+        while exe.try_tick() {}
+        let (final_doc, _) = state.config.current();
+        assert_eq!(
+            final_doc.member(d0_pu).map(|m| m.state),
+            Some(MemberState::Ok),
+            "on_execute fast path must classify held fd as SelfMember and preserve d0_pu"
+        );
+        reactor.cancel_and_drain();
     }
 }

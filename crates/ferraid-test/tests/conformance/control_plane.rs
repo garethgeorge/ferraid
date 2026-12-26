@@ -503,7 +503,7 @@ fn two_socket_permissions_and_observer_enforcement() {
                     boot_id: 1,
                 },
                 RpcRequest::Scrub { .. } => RpcResponse::Accepted {
-                    job: Some(OpKind::Scrub),
+                    job: Some(ferraid_proto::rpc::JobHandle::new(OpKind::Scrub, 1, 2)),
                 },
                 RpcRequest::Stop { .. } => RpcResponse::Accepted { job: None },
                 _ => RpcResponse::Ok,

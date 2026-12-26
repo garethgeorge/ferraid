@@ -21,6 +21,7 @@ pub fn parity_coding_label(parity_count: usize) -> &'static str {
 pub fn pool_locality_str(locality: PoolLocality) -> &'static str {
     match locality {
         PoolLocality::Local => "local",
+        PoolLocality::LocalCorrupt => "LOCAL (corrupt config.img)",
         PoolLocality::Foreign => "FOREIGN (not imported)",
     }
 }

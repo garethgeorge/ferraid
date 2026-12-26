@@ -18,10 +18,11 @@
 //!    (sliced from unified disks via `SimDev::slice`), `ConfigPlacement::Parity`,
 //!    and `ConfigPlacement::Host` whole data + parity disks.
 
-use ferraid_core::blockdev::{AlignedBuf, BlockDev};
+use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError};
 use ferraid_core::config_store::{
-    AssembleReport, CommitPhase, ConfigMirror, ConfigStoreError, FailedReplica, ReplicaId,
-    canonical_meta_hash, read_best, read_best_with_slot, read_both_slots, write_slot,
+    AssembleReport, CommitPhase, ConfigMirror, ConfigStoreError, ConfigUpdateOutcome,
+    FailedReplica, ReplicaId, canonical_meta_hash, read_best, read_best_with_slot, read_both_slots,
+    write_slot,
 };
 use ferraid_core::format::config_page::{
     CONFIG_MIN_BYTES, SlotInspectStatus, inspect_config_device,
@@ -299,7 +300,16 @@ fn matrix_row_02_phase1_crash_all_members_present_discards_tentative() {
             .update(|m| m.array_name = PoolName::new("aborted-p1").expect("valid pool name"))
             .await
     });
-    assert!(res.is_err(), "Phase 1 must fail when host write fails");
+    assert!(
+        matches!(
+            res,
+            Err(ConfigStoreError::Dev(DevError::Io {
+                transient: false,
+                ..
+            }))
+        ),
+        "Phase 1 must fail when host write fails: {res:?}"
+    );
     drop(m_rc);
     host.clear_faults();
 
@@ -1972,14 +1982,24 @@ fn phase2_partial_failure_completes_healthy_replicas_and_retry_avoids_lineage_di
     });
     let mut mirror = m_rc.into_inner();
     match res {
-        Err((
-            Some(FailedReplica {
-                index: 1,
-                id: ReplicaId::Disk(_),
-            }),
-            ConfigStoreError::Dev(e),
-        )) => assert!(e.is_fatal()),
-        other => panic!("expected fatal Dev error on disk 1, got {other:?}"),
+        ConfigUpdateOutcome::Committed {
+            seqno: 2,
+            durable_replicas: 3,
+            ref failed,
+            ..
+        } => match failed.as_slice() {
+            [
+                (
+                    Some(FailedReplica {
+                        index: 1,
+                        id: ReplicaId::Disk(_),
+                    }),
+                    ConfigStoreError::Dev(e),
+                ),
+            ] => assert!(e.is_fatal()),
+            other => panic!("expected fatal Dev error on disk 1, got {other:?}"),
+        },
+        other => panic!("expected Committed with disk 1 error, got {other:?}"),
     }
     p_devs[1].clear_faults();
 
@@ -2053,13 +2073,17 @@ fn phase2_partial_failure_completes_healthy_replicas_and_retry_avoids_lineage_di
     let mut mirror = m_rc.into_inner();
     assert!(matches!(
         res3,
-        Err((
-            Some(FailedReplica {
-                index: 0,
-                id: ReplicaId::Disk(_)
-            }),
-            ConfigStoreError::Dev(_)
-        ))
+        ConfigUpdateOutcome::Aborted { ref failed }
+            if matches!(
+                failed.as_slice(),
+                [(
+                    Some(FailedReplica {
+                        index: 0,
+                        id: ReplicaId::Disk(_)
+                    }),
+                    ConfigStoreError::Dev(_)
+                )]
+            )
     ));
     p_devs[0].clear_faults();
 
@@ -2067,7 +2091,7 @@ fn phase2_partial_failure_completes_healthy_replicas_and_retry_avoids_lineage_di
     mirror.retain_replicas(|i| i != 0);
     let m_rc = SimMirror::new(mirror);
     let r = m_rc.clone();
-    let seq4 = drive(&mut ex, async move {
+    let (seq4, ()) = drive(&mut ex, async move {
         r.update_reporting_failed(|m| {
             if let Some(mm) = m.members.iter_mut().find(|mm| mm.part_uuid == p1_guid) {
                 mm.state = MemberState::Failed;
@@ -2075,6 +2099,7 @@ fn phase2_partial_failure_completes_healthy_replicas_and_retry_avoids_lineage_di
         })
         .await
     })
+    .into_strict_result()
     .expect("retry after dropping p1 & p0 succeeds");
     assert_eq!(seq4, 4);
     assert_eq!(m_rc.current().array_name, "p2-partial-v2");
@@ -2157,13 +2182,21 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
         let mut mirror = m_rc.into_inner();
         assert!(matches!(
             res,
-            Err((
-                Some(FailedReplica {
-                    index: 0,
-                    id: ReplicaId::Disk(_)
-                }),
-                ConfigStoreError::Dev(_)
-            ))
+            ConfigUpdateOutcome::Committed {
+                seqno: 2,
+                durable_replicas: 2,
+                ref failed,
+                ..
+            } if matches!(
+                failed.as_slice(),
+                [(
+                    Some(FailedReplica {
+                        index: 0,
+                        id: ReplicaId::Disk(_)
+                    }),
+                    ConfigStoreError::Dev(_)
+                )]
+            )
         ));
         p_devs[0].clear_faults();
 
@@ -2215,6 +2248,7 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
         let disk_ids = disk_meta_ids(&meta);
         let array_guid = meta.array_guid;
 
+        let init_name = meta.array_name.clone();
         let mirror = drive(
             &mut ex,
             ConfigMirror::format(disk_only(&p_devs, &disk_ids), meta),
@@ -2239,22 +2273,41 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
         let mut mirror = m_rc.into_inner();
         assert!(matches!(
             res,
-            Err((
-                Some(FailedReplica {
-                    index: 0,
-                    id: ReplicaId::Disk(_)
-                }),
-                ConfigStoreError::Dev(e)
-            )) if e.is_fatal()
+            ConfigUpdateOutcome::InDoubt {
+                seqno: 2,
+                ref failed,
+            } if failed.len() == 2
+                && matches!(
+                    &failed[0],
+                    (
+                        Some(FailedReplica {
+                            index: 0,
+                            id: ReplicaId::Disk(_)
+                        }),
+                        ConfigStoreError::Dev(e)
+                    ) if e.is_fatal()
+                )
+                && matches!(
+                    &failed[1],
+                    (
+                        Some(FailedReplica {
+                            index: 1,
+                            id: ReplicaId::Disk(_)
+                        }),
+                        ConfigStoreError::Dev(e)
+                    ) if !e.is_fatal()
+                )
         ));
         p_devs[0].clear_faults();
         p_devs[1].clear_faults();
 
-        // Because `p0`'s Phase-2 `write_at` succeeded, RAM MUST advance to seqno 2!
-        assert_eq!(mirror.seqno(), 2);
-        assert_eq!(mirror.current().array_name, "flush-after-write");
+        // Zero replicas completed `flush()` (`InDoubt`) -> RAM MUST NOT advance,
+        // while `next_seqno` stays burned past 2.
+        assert_eq!(mirror.seqno(), 1);
+        assert_eq!(mirror.next_seqno(), 3);
+        assert_eq!(mirror.current().array_name, init_name);
 
-        // Drop dead `p0` and commit seqno 3 on `p1`.
+        // Drop dead `p0` and commit seqno 3 on `p1` (descended from seqno 1).
         mirror.retain_replicas(|i| i != 0);
         let m_rc = SimMirror::new(mirror);
         let r = m_rc.clone();
@@ -2269,18 +2322,35 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
         drop(m_rc);
 
         if power_cut_p0 {
-            p_devs[0].power_cut();
+            p_devs[0].power_cut_deterministic(|_| false);
+            // After power cut, `p0` lost its unflushed `Committed(2)` and falls
+            // back to `Committed(1)` (which IS in seqno 3's lineage).
+            let (reloaded, rep) = drive(&mut ex, {
+                let disks = disk_only(&p_devs, &disk_ids);
+                async move { ConfigMirror::assemble(disks, Some(&array_guid)).await }
+            })
+            .expect("full reload after power cut on InDoubt replica");
+            assert_eq!(rep.adopted_seqno, 3);
+            assert_eq!(rep.repropagated, vec![0]);
+            assert_eq!(reloaded.current().array_name, "after-flush-fail-v3");
+        } else {
+            // Without power cut, `p0` still holds volatile `Committed(2)` from the
+            // InDoubt commit while `p1` committed `Committed(3)` from seqno 1:
+            // lineage verification MUST detect the genuine split-brain fork.
+            let err = drive(&mut ex, {
+                let disks = disk_only(&p_devs, &disk_ids);
+                async move { ConfigMirror::assemble(disks, Some(&array_guid)).await }
+            })
+            .err()
+            .expect("warm rejoin of surviving InDoubt(2) against forked Committed(3) must diverge");
+            assert!(matches!(
+                err,
+                ConfigStoreError::LineageDiverged {
+                    older_seq: 2,
+                    newer_seq: 3
+                }
+            ));
         }
-        // Full reload across `[p0, p1]`: whether `p0` kept Committed(2) (no power cut)
-        // or dropped back to Committed(1) (power cut), BOTH are in seqno 3's lineage!
-        let (reloaded, rep) = drive(&mut ex, {
-            let disks = disk_only(&p_devs, &disk_ids);
-            async move { ConfigMirror::assemble(disks, Some(&array_guid)).await }
-        })
-        .expect("full reload after flush-after-write Phase-2 failure");
-        assert_eq!(rep.adopted_seqno, 3);
-        assert_eq!(rep.repropagated, vec![0]);
-        assert_eq!(reloaded.current().array_name, "after-flush-fail-v3");
     }
 
     // --- Subtest C: `host` fails in Phase 2 after member disks committed ---
@@ -2313,13 +2383,21 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
         let mut mirror = m_rc.into_inner();
         assert!(matches!(
             res,
-            Err((
-                Some(FailedReplica {
-                    index: 2,
-                    id: ReplicaId::Host(_)
-                }),
-                ConfigStoreError::Dev(_)
-            ))
+            ConfigUpdateOutcome::Committed {
+                seqno: 2,
+                durable_replicas: 2,
+                ref failed,
+                ..
+            } if matches!(
+                failed.as_slice(),
+                [(
+                    Some(FailedReplica {
+                        index: 2,
+                        id: ReplicaId::Host(_)
+                    }),
+                    ConfigStoreError::Dev(_)
+                )]
+            )
         ));
         host.clear_faults();
 
@@ -2398,13 +2476,18 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
         let mirror = m_rc.into_inner();
         assert!(matches!(
             res,
-            Err((
-                Some(FailedReplica {
-                    index: 0,
-                    id: ReplicaId::Disk(_)
-                }),
-                ConfigStoreError::Dev(_)
-            ))
+            ConfigUpdateOutcome::Aborted { ref failed }
+                if failed.len() == 3
+                    && matches!(
+                        &failed[0],
+                        (
+                            Some(FailedReplica {
+                                index: 0,
+                                id: ReplicaId::Disk(_)
+                            }),
+                            ConfigStoreError::Dev(_)
+                        )
+                    )
         ));
         for d in &p_devs {
             d.clear_faults();
@@ -2466,15 +2549,41 @@ fn phase2_partial_failure_edge_cases_first_disk_flush_host_all_fail_and_priority
         });
         let mut mirror = m_rc.into_inner();
         match res {
-            Err((
-                Some(FailedReplica {
-                    index: 1,
-                    id: ReplicaId::Disk(_),
-                }),
-                ConfigStoreError::Dev(e),
-            )) => assert!(e.is_fatal()),
+            ConfigUpdateOutcome::Committed {
+                seqno: 2,
+                durable_replicas: 2,
+                ref failed,
+                ..
+            } => {
+                assert_eq!(failed.len(), 2, "must report BOTH failed peers: {failed:?}");
+                assert!(matches!(
+                    &failed[0],
+                    (
+                        Some(FailedReplica {
+                            index: 0,
+                            id: ReplicaId::Disk(_)
+                        }),
+                        ConfigStoreError::Dev(e)
+                    ) if !e.is_fatal()
+                ));
+                assert!(matches!(
+                    &failed[1],
+                    (
+                        Some(FailedReplica {
+                            index: 1,
+                            id: ReplicaId::Disk(_)
+                        }),
+                        ConfigStoreError::Dev(e)
+                    ) if e.is_fatal()
+                ));
+                // Strict collapse still prioritizes the fatal disk error over transient.
+                assert!(matches!(
+                    res.into_strict_result(),
+                    Err(ConfigStoreError::Dev(e)) if e.is_fatal()
+                ));
+            }
             other => {
-                panic!("expected fatal disk 1 error preferred over transient disk 0, got {other:?}")
+                panic!("expected Committed with both failed disks, got {other:?}")
             }
         }
         p_devs[0].clear_faults();

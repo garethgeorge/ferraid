@@ -35,10 +35,12 @@ pub use crate::control::errors::{
     ClassifiedError, CliExitError, ExitClass, StructuredError, classify_error, classify_error_exit,
 };
 pub use discovery::{
-    KnownPool, discover_all_pools, discover_local_pools, match_pool_in_list, resolve_live_pool,
-    resolve_live_pool_from, socket_answers_ping_read_only,
+    KnownPool, PoolLiveness, discover_all_pools, discover_local_pools, match_pool_in_list,
+    probe_pool_liveness, resolve_live_pool, resolve_live_pool_from,
 };
-pub use lifecycle::{build_status_info, cmd_udev_link, cmd_up_with_outcome, down_pool, is_root};
+pub use lifecycle::{
+    StopOutcomeUnknown, build_status_info, cmd_udev_link, cmd_up_with_outcome, down_pool, is_root,
+};
 #[cfg(any(test, feature = "test-utils"))]
 pub use lifecycle::{cleanup_orphan_runtime_with_backend, udev_link_lookup};
 #[cfg(test)]

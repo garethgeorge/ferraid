@@ -19,6 +19,7 @@
 "message"
 "seq"
 "boot_id"
+"job_id"
 "severity"
 "kind"
 "job_started"

@@ -80,6 +80,25 @@ fn unformatted_window_opens_as_none() {
 }
 
 #[test]
+fn open_parity_intent_rejects_foreign_array_uuid() {
+    let uuid = [7u8; 16];
+    let other_uuid = [8u8; 16];
+    let p_uuid = [0xA9u8; 16];
+    let iparams = intent_params(uuid, p_uuid, REGION, 64 * REGION);
+    let disk = temp_disk(iparams.device_len_required());
+    let dev = FileDev::open(disk.path(), true).unwrap();
+    smol::block_on(format_parity_intent(dev.clone(), &iparams)).unwrap();
+
+    let err = smol::block_on(open_parity_intent(dev, other_uuid, Some(&iparams)))
+        .err()
+        .expect("foreign array UUID must fail");
+    assert!(
+        format!("{err:#}").contains("belongs to array"),
+        "unexpected error: {err:#}"
+    );
+}
+
+#[test]
 fn stale_parity_epoch_reads_as_no_valid_log() {
     let uuid = [9u8; 16];
     let p_uuid = [0xA4u8; 16];
@@ -951,19 +970,27 @@ fn wipe_member_slices_locked_isolates_shared_disk_siblings_and_clears_unowned_po
     };
     assert!(wipe_member_slices_locked(&backing, &shared_scope).unwrap());
     assert!(
-        probe_sealed_config_or_intent(backing.as_file(), lbs, &fdev, 1 << 20, 1 << 20).is_none(),
+        probe_sealed_config_or_intent(backing.as_file(), lbs, &fdev, 1 << 20, 1 << 20)
+            .unwrap()
+            .is_none(),
         "target_meta_pu must be wiped"
     );
     assert!(
-        probe_sealed_config_or_intent(backing.as_file(), lbs, &fdev, 2 << 20, 1 << 20).is_some(),
+        probe_sealed_config_or_intent(backing.as_file(), lbs, &fdev, 2 << 20, 1 << 20)
+            .unwrap()
+            .is_some(),
         "active sibling intent on shared disk must NOT be wiped"
     );
     assert!(
-        probe_sealed_config_or_intent(backing.as_file(), lbs, &fdev, 3 << 20, 1 << 20).is_some(),
+        probe_sealed_config_or_intent(backing.as_file(), lbs, &fdev, 3 << 20, 1 << 20)
+            .unwrap()
+            .is_some(),
         "foreign pool intent on shared disk must NOT be wiped"
     );
     assert!(
-        probe_sealed_config_or_intent(backing.as_file(), lbs, &fdev, 4 << 20, 1 << 20).is_some(),
+        probe_sealed_config_or_intent(backing.as_file(), lbs, &fdev, 4 << 20, 1 << 20)
+            .unwrap()
+            .is_some(),
         "unowned header on shared disk must NOT be wiped when allow_unowned_pool_headers=false"
     );
 
@@ -977,15 +1004,21 @@ fn wipe_member_slices_locked_isolates_shared_disk_siblings_and_clears_unowned_po
     };
     assert!(wipe_member_slices_locked(&backing, &unshared_scope).unwrap());
     assert!(
-        probe_sealed_config_or_intent(backing.as_file(), lbs, &fdev, 4 << 20, 1 << 20).is_none(),
+        probe_sealed_config_or_intent(backing.as_file(), lbs, &fdev, 4 << 20, 1 << 20)
+            .unwrap()
+            .is_none(),
         "stale unowned pool_a header must be wiped when allow_unowned_pool_headers=true"
     );
     assert!(
-        probe_sealed_config_or_intent(backing.as_file(), lbs, &fdev, 2 << 20, 1 << 20).is_some(),
+        probe_sealed_config_or_intent(backing.as_file(), lbs, &fdev, 2 << 20, 1 << 20)
+            .unwrap()
+            .is_some(),
         "kept active_intent_pu must NEVER be wiped"
     );
     assert!(
-        probe_sealed_config_or_intent(backing.as_file(), lbs, &fdev, 3 << 20, 1 << 20).is_some(),
+        probe_sealed_config_or_intent(backing.as_file(), lbs, &fdev, 3 << 20, 1 << 20)
+            .unwrap()
+            .is_some(),
         "foreign pool_b header must NEVER be wiped"
     );
 }
@@ -1094,7 +1127,9 @@ fn wipe_member_slices_raw_container_respects_allow_unowned_pool_headers() {
     };
     assert!(!wipe_member_slices_locked(&backing, &disallowed_scope).unwrap());
     assert!(
-        probe_sealed_config_or_intent(backing.as_file(), lbs, &fdev, 0, 1 << 20).is_some(),
+        probe_sealed_config_or_intent(backing.as_file(), lbs, &fdev, 0, 1 << 20)
+            .unwrap()
+            .is_some(),
         "raw container must stay untouched when allow_unowned_pool_headers=false"
     );
 
@@ -1104,9 +1139,243 @@ fn wipe_member_slices_raw_container_respects_allow_unowned_pool_headers() {
     };
     assert!(wipe_member_slices_locked(&backing, &allowed_scope).unwrap());
     assert!(
-        probe_sealed_config_or_intent(backing.as_file(), lbs, &fdev, 0, 1 << 20).is_none(),
+        probe_sealed_config_or_intent(backing.as_file(), lbs, &fdev, 0, 1 << 20)
+            .unwrap()
+            .is_none(),
         "raw container matching array_guid must be wiped when allow_unowned_pool_headers=true"
     );
+}
+
+#[test]
+fn wipe_member_slices_propagates_eio_and_slice_errors_on_target_and_unowned_paths() {
+    use super::wipe::{has_nonzero_ab_header_pages, wipe_member_slices_with};
+    use crate::disk::gpt::{GptPartition, gpt_bytes_to_guid};
+    use std::fs::OpenOptions;
+    use std::io;
+
+    let dev_len = 8u64 << 20;
+    let lbs = 512u64;
+    let disk = temp_disk(dev_len);
+    let pool_guid = PoolGuid::from_bytes([0xC1; 16]).unwrap();
+
+    let target_meta_raw = generate_gpt_uuid().unwrap();
+    let target_meta_pu = PartUuid::try_from(gpt_bytes_to_guid(&target_meta_raw)).unwrap();
+    let specs = vec![GptPartition {
+        part_num: 1,
+        type_guid: FERRAID_META_TYPE_GUID_BYTES,
+        part_uuid: target_meta_raw,
+        first_lba: (4 << 20) / lbs,
+        last_lba: (5 << 20) / lbs - 1,
+        attributes: 0,
+        name: "meta-part".into(),
+    }];
+    write_gpt_layout(
+        disk.as_file(),
+        dev_len,
+        lbs,
+        generate_gpt_uuid().unwrap(),
+        &specs,
+    )
+    .unwrap();
+
+    let backing = open_exclusive_backing::<ReadWrite>(disk.path()).unwrap();
+    let target_scope = WipeScope {
+        array_guid: pool_guid.as_guid(),
+        target_part_uuids: BTreeSet::from([target_meta_pu]),
+        keep_part_uuids: BTreeSet::new(),
+        allow_unowned_pool_headers: false,
+    };
+    let unowned_scope = WipeScope {
+        array_guid: pool_guid.as_guid(),
+        target_part_uuids: BTreeSet::new(),
+        keep_part_uuids: BTreeSet::new(),
+        allow_unowned_pool_headers: true,
+    };
+
+    // 1. Injected EIO on `is_target` GPT header read returns Err (NOT Ok(false)).
+    let err_target_eio = wipe_member_slices_with(
+        &backing,
+        &target_scope,
+        |_, _, _, _| Err(io::Error::from_raw_os_error(libc::EIO).into()),
+        probe_sealed_config_or_intent,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err_target_eio
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::raw_os_error),
+        Some(libc::EIO),
+        "expected EIO in error chain: {err_target_eio:#}"
+    );
+
+    // 2. Injected EIO on `allow_unowned_pool_headers` GPT header probe returns Err (NOT Ok(false)).
+    let err_unowned_eio = wipe_member_slices_with(
+        &backing,
+        &unowned_scope,
+        has_nonzero_ab_header_pages,
+        |_, _, _, _, _| Err(io::Error::from_raw_os_error(libc::EIO).into()),
+    )
+    .unwrap_err();
+    assert_eq!(
+        err_unowned_eio
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::raw_os_error),
+        Some(libc::EIO),
+        "expected EIO in error chain: {err_unowned_eio:#}"
+    );
+
+    // 3. Injected EIO on raw container probe returns Err (NOT Ok(false)).
+    let raw = temp_disk(64 << 10);
+    let raw_backing = open_exclusive_backing::<ReadWrite>(raw.path()).unwrap();
+    let err_raw_eio = wipe_member_slices_with(
+        &raw_backing,
+        &unowned_scope,
+        has_nonzero_ab_header_pages,
+        |_, _, _, _, _| Err(io::Error::from_raw_os_error(libc::EIO).into()),
+    )
+    .unwrap_err();
+    assert_eq!(
+        err_raw_eio
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::raw_os_error),
+        Some(libc::EIO),
+        "expected EIO in raw container error chain: {err_raw_eio:#}"
+    );
+    drop(raw_backing);
+
+    // 4. Direct helper read error (`O_WRONLY` -> EBADF on pread) propagates from `has_nonzero_ab_header_pages`.
+    let wronly = OpenOptions::new().write(true).open(raw.path()).unwrap();
+    assert!(has_nonzero_ab_header_pages(&wronly, 512, 0, 16384).is_err());
+
+    // 5. Real `wipe_member_slices_locked` against a post-open-truncated backing (primary GPT intact,
+    //    partition at 4 MiB past EOF) returns Err on BOTH `is_target` and `allow_unowned_pool_headers`.
+    backing.as_file().set_len(2 << 20).unwrap();
+    assert!(
+        wipe_member_slices_locked(&backing, &target_scope).is_err(),
+        "unreadable target partition header must return Err, not Ok(false)"
+    );
+    assert!(
+        wipe_member_slices_locked(&backing, &unowned_scope).is_err(),
+        "unreadable/out-of-bounds unowned partition header must return Err, not Ok(false)"
+    );
+}
+
+#[test]
+fn prepare_spare_disk_rejects_unrelated_meta_partition_when_expected_meta_uuid_is_none() {
+    use crate::disk::gpt::{GptPartition, LINUX_FILESYSTEM_TYPE_GUID_BYTES, gpt_bytes_to_guid};
+
+    let dev_len = 16u64 << 20;
+    let lbs = 512u64;
+    let disk = temp_disk(dev_len);
+
+    let payload_raw = generate_gpt_uuid().unwrap();
+    let unrelated_meta_raw = generate_gpt_uuid().unwrap();
+    let payload_uuid = PayloadPartUuid::from_guid(gpt_bytes_to_guid(&payload_raw)).unwrap();
+    let unrelated_meta_uuid =
+        MetaPartUuid::from_guid(gpt_bytes_to_guid(&unrelated_meta_raw)).unwrap();
+
+    let payload_start = 1u64 << 20;
+    let payload_len = 8u64 << 20;
+    let meta_start = 10u64 << 20;
+    let meta_len = 1u64 << 20;
+    let specs = vec![
+        GptPartition {
+            part_num: 1,
+            type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+            part_uuid: payload_raw,
+            first_lba: payload_start / lbs,
+            last_lba: (payload_start + payload_len) / lbs - 1,
+            attributes: 0,
+            name: "existing-payload".into(),
+        },
+        GptPartition {
+            part_num: 2,
+            type_guid: FERRAID_META_TYPE_GUID_BYTES,
+            part_uuid: unrelated_meta_raw,
+            first_lba: meta_start / lbs,
+            last_lba: (meta_start + meta_len) / lbs - 1,
+            attributes: 0,
+            name: "unrelated-blank-meta".into(),
+        },
+    ];
+    write_gpt_layout(
+        disk.as_file(),
+        dev_len,
+        lbs,
+        generate_gpt_uuid().unwrap(),
+        &specs,
+    )
+    .unwrap();
+
+    let mut gpt_head_before = vec![0u8; (34 * lbs) as usize];
+    disk.as_file()
+        .read_exact_at(&mut gpt_head_before, 0)
+        .unwrap();
+
+    let target = VerifiedTarget::for_existing_member(
+        disk.path().to_path_buf(),
+        open_exclusive_backing::<ReadWrite>(disk.path()).unwrap(),
+    )
+    .unwrap();
+
+    // 1. `resuming = true` with `has_config = true` and `expected_meta_uuid = None` MUST bail
+    //    without adopting the unrelated blank `FERRAID_META_TYPE_GUID` partition or touching GPT.
+    let resume_spec = SparePrepSpec {
+        role: MemberRole::Data,
+        required_len: payload_len,
+        has_config: true,
+        reserve_tail_bytes: DEFAULT_META_PARTITION_BYTES,
+        self_replace: false,
+        resuming: true,
+        expected_payload_uuid: Some(payload_uuid),
+        expected_meta_uuid: None,
+        array_name: "nometaalias".into(),
+    };
+    let err = prepare_spare_disk(&target, &resume_spec)
+        .err()
+        .expect("resuming with expected_meta_uuid=None must bail");
+    assert!(
+        format!("{err:#}").contains("refusing to reformat mid-rebuild"),
+        "unexpected resume error: {err:#}"
+    );
+    let mut gpt_head_after = vec![0u8; gpt_head_before.len()];
+    disk.as_file()
+        .read_exact_at(&mut gpt_head_after, 0)
+        .unwrap();
+    assert_eq!(
+        gpt_head_after, gpt_head_before,
+        "failed resume must not mutate GPT"
+    );
+
+    // 2. `self_replace = true` with `has_config = true` and `expected_meta_uuid = None` MUST
+    //    reformat fresh rather than adopting the unrelated blank `FERRAID_META_TYPE_GUID` partition.
+    let self_replace_spec = SparePrepSpec {
+        self_replace: true,
+        resuming: false,
+        ..resume_spec
+    };
+    let layout =
+        prepare_spare_disk(&target, &self_replace_spec).expect("self_replace must reformat fresh");
+    match layout {
+        PreparedSpareLayout::WholeDisk {
+            reused_existing,
+            part_uuid,
+            meta_part_uuid,
+            ..
+        } => {
+            assert!(
+                !reused_existing,
+                "self_replace with expected_meta_uuid=None must reformat fresh, not reuse"
+            );
+            assert_ne!(part_uuid, payload_uuid);
+            let new_meta_uuid = meta_part_uuid.expect("freshly formatted meta UUID");
+            assert_ne!(
+                new_meta_uuid, unrelated_meta_uuid,
+                "must not adopt unrelated FERRAID_META_TYPE_GUID partition"
+            );
+        }
+        PreparedSpareLayout::PartitionNode { .. } => panic!("expected WholeDisk"),
+    }
 }
 
 #[test]
@@ -1562,17 +1831,19 @@ fn fuzz_adopt_member(seed: u64, rng: &mut rand_chacha::ChaCha8Rng) {
         let disk_before = read_all_disk_bytes(disk.as_file(), dev_len);
         let lock = open_exclusive_backing::<ReadWrite>(disk.path()).unwrap();
 
+        let parity_err = plan_gpt_member(
+            disk.path(),
+            &lock,
+            MemberRole::Parity,
+            true,
+            false,
+            0,
+            "fuzzadopt",
+        )
+        .unwrap_err();
         assert!(
-            plan_gpt_member(
-                disk.path(),
-                &lock,
-                MemberRole::Parity,
-                true,
-                false,
-                0,
-                "fuzzadopt",
-            )
-            .is_err()
+            format!("{parity_err:#}").contains("cannot adopt existing filesystem on a parity disk"),
+            "unexpected parity-adopt error: {parity_err:#}"
         );
         adopt_rejected_parity_role[lbs_idx] += 1;
 
@@ -1610,17 +1881,29 @@ fn fuzz_adopt_member(seed: u64, rng: &mut rand_chacha::ChaCha8Rng) {
                 adopt_rejected_tiny_payload += 1;
             }
             for hc in [false, true] {
+                let err = plan_gpt_member(
+                    disk.path(),
+                    &lock,
+                    MemberRole::Data,
+                    true,
+                    hc,
+                    0,
+                    "fuzzadopt",
+                )
+                .unwrap_err();
+                let msg = format!("{err:#}");
+                let expected_frag = if initial_table.is_none() {
+                    "has no valid UEFI GPT"
+                } else if adoptable.is_empty() {
+                    "has no adoptable data partition"
+                } else if adoptable.len() >= 2 {
+                    "adoptable data partitions"
+                } else {
+                    "smaller than"
+                };
                 assert!(
-                    plan_gpt_member(
-                        disk.path(),
-                        &lock,
-                        MemberRole::Data,
-                        true,
-                        hc,
-                        0,
-                        "fuzzadopt",
-                    )
-                    .is_err()
+                    msg.contains(expected_frag),
+                    "seed={seed:#x} iter={iter} hc={hc}: expected {expected_frag:?} in: {msg}"
                 );
             }
             assert_eq!(
@@ -1685,13 +1968,21 @@ fn fuzz_adopt_member(seed: u64, rng: &mut rand_chacha::ChaCha8Rng) {
         );
 
         if has_existing_meta || !has_free_gap {
-            assert!(
-                cplan_res.is_err(),
+            let err = cplan_res.expect_err(&format!(
                 "seed={seed:#x} iter={iter}: adopt+meta must fail (existing_meta={has_existing_meta}, has_gap={has_free_gap})"
-            );
+            ));
+            let msg = format!("{err:#}");
             if has_existing_meta {
+                assert!(
+                    msg.contains("already contains a ferraid metadata partition"),
+                    "seed={seed:#x} iter={iter}: unexpected existing-meta error: {msg}"
+                );
                 adopt_rejected_existing_meta[lbs_idx] += 1;
             } else {
+                assert!(
+                    msg.contains("insufficient free GPT slack"),
+                    "seed={seed:#x} iter={iter}: unexpected slack error: {msg}"
+                );
                 adopt_rejected_tight_slack[lbs_idx] += 1;
             }
             assert_eq!(
@@ -1991,12 +2282,10 @@ fn fuzz_prepare_spare_disk(seed: u64, rng: &mut rand_chacha::ChaCha8Rng) {
                 if !has_config {
                     return Some((p, None));
                 }
-                let m = match expected_meta_uuid {
-                    Some(mu) => tbl
-                        .find_by_part_uuid(mu)
-                        .filter(|mp| mp.type_guid == FERRAID_META_TYPE_GUID_BYTES)?,
-                    None => tbl.find_unique_by_type(&FERRAID_META_TYPE_GUID_BYTES)?,
-                };
+                let mu = expected_meta_uuid?;
+                let m = tbl
+                    .find_by_part_uuid(mu)
+                    .filter(|mp| mp.type_guid == FERRAID_META_TYPE_GUID_BYTES)?;
                 (m.len_bytes(lbs) >= CONFIG_MIN_BYTES).then_some((p, Some(m)))
             })
         } else {
@@ -2049,9 +2338,12 @@ fn fuzz_prepare_spare_disk(seed: u64, rng: &mut rand_chacha::ChaCha8Rng) {
                 spare_resume_reuse_ok[lbs_idx] += 1;
             }
         } else if resuming {
+            let Err(err) = res else {
+                panic!("seed={seed:#x} phase2 iter={iter}: non-matching resume must fail closed");
+            };
             assert!(
-                res.is_err(),
-                "seed={seed:#x} phase2 iter={iter}: non-matching resume must fail closed"
+                format!("{err:#}").contains("refusing to reformat mid-rebuild"),
+                "seed={seed:#x} phase2 iter={iter}: unexpected resume error: {err:#}"
             );
             assert_eq!(
                 read_all_disk_bytes(target.backing().as_file(), dev_len),
@@ -2108,9 +2400,15 @@ fn fuzz_prepare_spare_disk(seed: u64, rng: &mut rand_chacha::ChaCha8Rng) {
             }
             spare_fresh_ok[lbs_idx] += 1;
         } else {
+            let Err(err) = res else {
+                panic!(
+                    "seed={seed:#x} phase2 iter={iter}: impossible fresh spare plan must fail closed"
+                );
+            };
+            let msg = format!("{err:#}");
             assert!(
-                res.is_err(),
-                "seed={seed:#x} phase2 iter={iter}: impossible fresh spare plan must fail closed"
+                msg.contains("too small"),
+                "seed={seed:#x} phase2 iter={iter}: unexpected fresh-spare error: {msg}"
             );
             assert_eq!(
                 read_all_disk_bytes(target.backing().as_file(), dev_len),

@@ -29,7 +29,9 @@ use ferraid_core::meta::{
     MetaPartUuid, PayloadPartUuid, PoolGuid, PoolName,
 };
 use ferraid_core::parity::{DataSlot, ParityKind};
-use ferraid_core::rebuild_state::{RebuildState, RebuildStatePage, compute_resume_plan};
+use ferraid_core::rebuild_state::{
+    RebuildResumeDecision, RebuildState, RebuildStatePage, compute_resume_plan,
+};
 use ferraid_proto::rpc::{ArrayEvent, RpcRequest, RpcResponse, WireRequest, WireResponse};
 use ferraid_sim::parser_fuzz::structured::stamp_sealed_trailer;
 use ferraid_sim::testkit::drive;
@@ -238,8 +240,16 @@ fn rebuild_state_and_inspect_config_slot_status_matrix() {
         let mut st = valid_rb.clone();
         st.cursor_granule = cursor;
         st.parity_epoch = u64::MAX;
-        let _ = compute_resume_plan(&st, MemberRole::Data, true, 0, Some(&[0, 1, u64::MAX]), 4);
-        let _ = compute_resume_plan(&st, MemberRole::Parity, true, u64::MAX, None, 0);
+        st.member_role = MemberRole::Data;
+        assert_eq!(
+            compute_resume_plan(&st, MemberRole::Data, true, 0, Some(&[0, 1, u64::MAX]), 4),
+            RebuildResumeDecision::ResumeAt(cursor)
+        );
+        st.member_role = MemberRole::Parity;
+        assert_eq!(
+            compute_resume_plan(&st, MemberRole::Parity, true, u64::MAX, Some(&[0]), 0),
+            RebuildResumeDecision::RestartFromZero
+        );
     }
 }
 

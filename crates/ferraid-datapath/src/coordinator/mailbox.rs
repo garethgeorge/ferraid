@@ -31,7 +31,7 @@ use ferraid_proto::rpc::{
     ActionPlan, ConfirmFlags, ConflictReason, EventKind, JobAction, PlanAction, RpcErrorCode,
     Severity,
 };
-use ferraid_proto::status::ArrayStatus;
+use ferraid_proto::status::{ArrayStatus, JobHandle};
 
 use super::peek::PeekHandle;
 use crate::io::metered_dev::AtomicIoClassHist;
@@ -361,7 +361,7 @@ impl std::error::Error for CoordRpcError {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecuteOutcome {
     Ok,
-    Accepted { job: Option<OpKind> },
+    Accepted { job: JobHandle },
 }
 
 /// Unified online disk mutation dispatched through `ferraid-coord` after
@@ -418,7 +418,7 @@ pub enum CoordMsg {
     /// verification (`verify_only = true`).
     Scrub {
         verify_only: bool,
-        done: mpsc::Sender<Result<OpKind, CoordRpcError>>,
+        done: mpsc::Sender<Result<JobHandle, CoordRpcError>>,
     },
     /// Cooperatively pause, resume, or cancel a running background job.
     JobControl {
@@ -538,6 +538,15 @@ impl CoordHandle {
         .map_err(anyhow::Error::from)
     }
 
+    fn run_job_action(&self, verb: &str, action: AuthorizedAction) -> Result<JobHandle> {
+        match self.run_action(verb, action)? {
+            ExecuteOutcome::Accepted { job } => Ok(job),
+            ExecuteOutcome::Ok => Err(anyhow::anyhow!(
+                "coordinator replied Ok without a job handle to {verb}"
+            )),
+        }
+    }
+
     /// Administratively fail the member named `disk`.
     pub fn fail(&self, disk: String) -> Result<()> {
         self.run_action("fail", AuthorizedAction::DiskFail { disk })
@@ -546,8 +555,8 @@ impl CoordHandle {
 
     /// Replace the failed member named `disk` with a fresh backing device at
     /// `path` and start a background rebuild.
-    pub fn replace(&self, disk: String, path: PathBuf) -> Result<()> {
-        self.run_action(
+    pub fn replace(&self, disk: String, path: PathBuf) -> Result<JobHandle> {
+        self.run_job_action(
             "replace",
             AuthorizedAction::DiskReplace {
                 disk,
@@ -555,24 +564,25 @@ impl CoordHandle {
                 force: false,
             },
         )
-        .map(|_| ())
     }
 
     /// Rebuild the failed member named `disk` onto its own recorded device.
-    pub fn reattach(&self, disk: String) -> Result<()> {
-        self.run_action("reattach", AuthorizedAction::DiskReattach { disk })
-            .map(|_| ())
+    pub fn reattach(&self, disk: String) -> Result<JobHandle> {
+        self.run_job_action("reattach", AuthorizedAction::DiskReattach { disk })
     }
 
     /// Start a background scrub (`verify_only = false`).
-    pub fn scrub(&self) -> Result<()> {
-        self.scrub_or_verify(false).map(|_| ())
+    pub fn scrub(&self) -> Result<JobHandle> {
+        self.scrub_or_verify(false)
     }
 
     /// Start a background scrub (`verify_only = false`) or read-only parity
     /// verification (`verify_only = true`), returning the structured
     /// coordinator RPC result.
-    pub fn scrub_or_verify_rpc(&self, verify_only: bool) -> Result<Result<OpKind, CoordRpcError>> {
+    pub fn scrub_or_verify_rpc(
+        &self,
+        verify_only: bool,
+    ) -> Result<Result<JobHandle, CoordRpcError>> {
         self.call_rpc(ADMIN_TIMEOUT, "scrub/verify", |done| CoordMsg::Scrub {
             verify_only,
             done,
@@ -580,7 +590,7 @@ impl CoordHandle {
     }
 
     /// Start a background scrub or verify sweep, collapsing errors into `anyhow`.
-    pub fn scrub_or_verify(&self, verify_only: bool) -> Result<OpKind> {
+    pub fn scrub_or_verify(&self, verify_only: bool) -> Result<JobHandle> {
         self.scrub_or_verify_rpc(verify_only)?
             .map_err(anyhow::Error::from)
     }

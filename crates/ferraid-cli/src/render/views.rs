@@ -297,6 +297,7 @@ pub(crate) fn format_offline_pool(view: &OfflinePoolView<'_>) -> String {
     );
     let locality_str = match view.locality {
         PoolLocality::Foreign => style.amber(pool_locality_str(view.locality)),
+        PoolLocality::LocalCorrupt => style.red(pool_locality_str(view.locality)),
         PoolLocality::Local => pool_locality_str(view.locality).to_string(),
     };
     let _ = writeln!(
@@ -305,12 +306,22 @@ pub(crate) fn format_offline_pool(view: &OfflinePoolView<'_>) -> String {
         config_placement_str(meta.config_placement),
         locality_str
     );
-    if view.locality == PoolLocality::Foreign {
-        let _ = writeln!(
-            out,
-            "  hint: foreign pool not registered locally -- run `ferraid pool import {}` to import it",
-            meta.array_name
-        );
+    match view.locality {
+        PoolLocality::Foreign => {
+            let _ = writeln!(
+                out,
+                "  hint: foreign pool not registered locally -- run `ferraid pool import {}` to import it",
+                meta.array_name
+            );
+        }
+        PoolLocality::LocalCorrupt => {
+            let _ = writeln!(
+                out,
+                "  hint: local config.img is corrupt or empty -- inspect with `ferraid inspect-config` or re-import with `ferraid pool import --force {}`",
+                meta.array_name
+            );
+        }
+        PoolLocality::Local => {}
     }
     let _ = writeln!(out, "  daemon: {}", view.daemon);
     if let Some(warn) = view.config_redundancy_warning {
@@ -354,4 +365,65 @@ pub(crate) fn format_offline_pool(view: &OfflinePoolView<'_>) -> String {
         );
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferraid_core::meta::{
+        ARRAY_META_FORMAT_VERSION, ConfigPlacement, DEFAULT_IO_ALIGN, MemberMeta, MetaPartUuid,
+        PayloadPartUuid, PoolGuid, PoolName,
+    };
+    use ferraid_core::parity::{DataSlot, ParityKind};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn format_offline_pool_renders_local_corrupt_locality_and_force_import_hint() {
+        let meta = ArrayMeta {
+            format_version: ARRAY_META_FORMAT_VERSION,
+            config_placement: ConfigPlacement::All,
+            array_guid: PoolGuid::try_from(Guid([0x55; 16])).unwrap(),
+            array_name: PoolName::new("damaged").unwrap(),
+            granule_size: 4096,
+            region_size: 65536,
+            io_align: DEFAULT_IO_ALIGN,
+            expected_host_replicas: 1,
+            members: vec![
+                MemberMeta::new_data(
+                    PayloadPartUuid::try_from(Guid([0x11; 16])).unwrap(),
+                    DataSlot::new(0).unwrap(),
+                    MemberState::Ok,
+                    1 << 20,
+                    Some(MetaPartUuid::try_from(Guid([0x21; 16])).unwrap()),
+                ),
+                MemberMeta::new_parity(
+                    PayloadPartUuid::try_from(Guid([0x12; 16])).unwrap(),
+                    ParityKind::P,
+                    MemberState::Ok,
+                    1 << 20,
+                    0,
+                    Some(MetaPartUuid::try_from(Guid([0x22; 16])).unwrap()),
+                    None,
+                ),
+            ],
+            lineage: Vec::new(),
+        };
+        let paths = BTreeMap::new();
+        let text = format_offline_pool(&OfflinePoolView {
+            array_guid: meta.array_guid.as_guid(),
+            meta: &meta,
+            seqno: 3,
+            locality: PoolLocality::LocalCorrupt,
+            daemon: "stopped",
+            config_redundancy_warning: None,
+            member_paths: &paths,
+            scanned: true,
+            style: RenderStyle::PLAIN,
+        });
+        assert!(text.contains("LOCAL (corrupt config.img)"), "got:\n{text}");
+        assert!(
+            text.contains("ferraid pool import --force damaged"),
+            "got:\n{text}"
+        );
+    }
 }

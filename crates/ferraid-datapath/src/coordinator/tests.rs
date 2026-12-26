@@ -21,7 +21,7 @@ use ferraid_core::parity::{DataSlot, ParityKind};
 use ferraid_core::rebuild_state::RebuildState;
 use ferraid_proto::rpc::{ConfirmFlags, ConflictReason, JobAction, PlanAction, RpcErrorCode};
 use ferraid_proto::status::{
-    CompletedJob, FailureReason, JobTerminalState, MetadataStatus, PoolWarning,
+    CompletedJob, FailureReason, JobOutcome, JobTerminalState, MetadataStatus, PoolWarning,
 };
 
 use crate::disk::device::{ReadWrite, open_exclusive_backing};
@@ -519,7 +519,7 @@ fn gpt_foreign_pool_refused_unless_allow_foreign() {
 }
 
 #[test]
-fn p1_degraded_rw_parity_epoch_fence_vs_read_only() {
+fn degraded_rw_parity_epoch_fence_vs_read_only() {
     let fx = create_gpt_fixture("gpt_fence", "fencepool");
     let mut base_opts = StartOptions::for_pool("fencepool");
     base_opts.host_config_dirs = vec![fx.pools_dir.clone()];
@@ -563,14 +563,30 @@ fn p1_degraded_rw_parity_epoch_fence_vs_read_only() {
     assert_eq!(r, 8192);
     assert_eq!(bytes.unwrap(), vec![0x11; 8192]);
     assert_eq!(write_vdev(&ro_boot.handle, 0, 0, 0x99, 8192), -libc::EROFS);
-    assert!(ro_boot.handle.fail("data-0".into()).is_err());
-    assert!(ro_boot.handle.scrub().is_err());
-    assert!(ro_boot.handle.reattach("parity-0".into()).is_err());
-    assert!(
-        ro_boot
-            .handle
-            .replace("parity-0".into(), fx.p0.clone())
-            .is_err()
+    fn assert_ro_invalid_state<T>(res: Result<T, anyhow::Error>, op: &str) {
+        let err = res
+            .err()
+            .unwrap_or_else(|| panic!("{op} must fail read-only"));
+        let rpc_err = err
+            .downcast_ref::<CoordRpcError>()
+            .unwrap_or_else(|| panic!("{op} must return CoordRpcError, got: {err:#}"));
+        assert!(
+            matches!(
+                rpc_err,
+                CoordRpcError::Error {
+                    code: RpcErrorCode::InvalidState,
+                    message,
+                } if message.to_ascii_lowercase().contains("read-only")
+            ),
+            "{op} returned unexpected CoordRpcError: {rpc_err:?}"
+        );
+    }
+    assert_ro_invalid_state(ro_boot.handle.fail("data-0".into()), "fail");
+    assert_ro_invalid_state(ro_boot.handle.scrub(), "scrub");
+    assert_ro_invalid_state(ro_boot.handle.reattach("parity-0".into()), "reattach");
+    assert_ro_invalid_state(
+        ro_boot.handle.replace("parity-0".into(), fx.p0.clone()),
+        "replace",
     );
     stop_clean(ro_boot);
 
@@ -1090,12 +1106,11 @@ fn offline_renames_rejected_online_and_stale_plan_detected() {
         )
         .unwrap()
         .unwrap();
-    assert_eq!(
+    assert!(matches!(
         ex3,
-        ExecuteOutcome::Accepted {
-            job: Some(OpKind::Rebuild)
-        }
-    );
+        ExecuteOutcome::Accepted { job }
+            if job.kind == OpKind::Rebuild && job.boot_id == boot.boot_id && job.job_id >= 1
+    ));
     let reb = wait_rebuild_done(&boot.handle);
     assert!(
         reb.ok(),
@@ -2134,26 +2149,41 @@ fn online_disk_replace_force_overwrites_foreign_xfs_and_gpt_while_unforced_fails
 
     // Unforced Execute fails plan confirmation; direct replace (force=false)
     // fails preflight.
+    let exec_unforced = boot
+        .handle
+        .execute_rpc(
+            action_xfs.clone(),
+            plan_xfs.target_fingerprint.clone(),
+            plan_xfs.config_seqno,
+            ConfirmFlags {
+                force: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
     assert!(
-        boot.handle
-            .execute_rpc(
-                action_xfs.clone(),
-                plan_xfs.target_fingerprint.clone(),
-                plan_xfs.config_seqno,
-                ConfirmFlags {
-                    force: false,
-                    ..Default::default()
-                },
-            )
-            .unwrap()
-            .is_err(),
-        "Execute without force must reject foreign XFS spare"
+        matches!(
+            exec_unforced,
+            Err(CoordRpcError::Error {
+                code: RpcErrorCode::InvalidRequest,
+                ref message,
+            }) if message.contains("force")
+        ),
+        "Execute without force must reject foreign XFS spare, got {exec_unforced:?}"
     );
+    let rep_unforced_err = boot
+        .handle
+        .replace("data-0".into(), xfs_spare.clone())
+        .unwrap_err();
     assert!(
-        boot.handle
-            .replace("data-0".into(), xfs_spare.clone())
-            .is_err(),
-        "direct replace (force=false) must reject foreign XFS spare"
+        matches!(
+            rep_unforced_err.downcast_ref::<CoordRpcError>(),
+            Some(CoordRpcError::Error {
+                code: RpcErrorCode::InvalidState,
+                ..
+            })
+        ),
+        "direct replace (force=false) must return CoordRpcError::InvalidState, got {rep_unforced_err:#}"
     );
 
     // Forced Execute threads `confirm.force = true` all the way into preflight
@@ -2171,12 +2201,11 @@ fn online_disk_replace_force_overwrites_foreign_xfs_and_gpt_while_unforced_fails
         )
         .unwrap()
         .expect("Execute with force=true must accept foreign XFS spare");
-    assert_eq!(
+    assert!(matches!(
         exec_xfs,
-        ExecuteOutcome::Accepted {
-            job: Some(OpKind::Rebuild)
-        }
-    );
+        ExecuteOutcome::Accepted { job }
+            if job.kind == OpKind::Rebuild && job.boot_id == boot.boot_id && job.job_id >= 1
+    ));
     let rep_xfs = wait_rebuild_done(&boot.handle);
     assert_eq!(
         rep_xfs.terminal,
@@ -2224,11 +2253,19 @@ fn online_disk_replace_force_overwrites_foreign_xfs_and_gpt_while_unforced_fails
         plan_gpt.required_confirmations.force,
         "foreign GPT spare must require --force confirmation"
     );
+    let gpt_unforced_err = boot
+        .handle
+        .replace("parity-0".into(), gpt_spare.clone())
+        .unwrap_err();
     assert!(
-        boot.handle
-            .replace("parity-0".into(), gpt_spare.clone())
-            .is_err(),
-        "unforced replace must reject foreign GPT spare"
+        matches!(
+            gpt_unforced_err.downcast_ref::<CoordRpcError>(),
+            Some(CoordRpcError::Error {
+                code: RpcErrorCode::InvalidState,
+                ..
+            })
+        ),
+        "unforced replace must return CoordRpcError::InvalidState, got {gpt_unforced_err:#}"
     );
 
     let exec_gpt = boot
@@ -2244,12 +2281,11 @@ fn online_disk_replace_force_overwrites_foreign_xfs_and_gpt_while_unforced_fails
         )
         .unwrap()
         .expect("Execute with force=true must accept foreign GPT spare");
-    assert_eq!(
+    assert!(matches!(
         exec_gpt,
-        ExecuteOutcome::Accepted {
-            job: Some(OpKind::Rebuild)
-        }
-    );
+        ExecuteOutcome::Accepted { job }
+            if job.kind == OpKind::Rebuild && job.boot_id == boot.boot_id && job.job_id >= 1
+    ));
     let rep_gpt = wait_rebuild_done(&boot.handle);
     assert_eq!(
         rep_gpt.terminal,
@@ -2294,13 +2330,9 @@ pub(super) fn build_inprocess_coord_state(
         placeholder_metadata,
         boot.boot_ctx.read_only,
     ));
-    let transitions = TransitionTracker::new(
-        ArrayState::Healthy,
-        boot.core.failed_disk_count(),
-        n_parity,
-        boot.core.intent_degraded_count(),
-    );
-    let jobs = JobRegistry::new(granule_size, region_size);
+    let transitions =
+        TransitionTracker::new(ArrayState::Healthy, boot.core.failed_disk_count(), n_parity);
+    let jobs = JobRegistry::new(boot.boot_ctx.boot_id, granule_size, region_size);
     jobs.recovery.abort();
     Rc::new(CoordState {
         core: boot.core,
@@ -2752,9 +2784,10 @@ fn replace_while_rebuilding_rejected_and_first_rebuild_completes() {
         assert!(
             matches!(
                 acc_res,
-                Ok(ExecuteOutcome::Accepted {
-                    job: Some(OpKind::Rebuild)
-                })
+                Ok(ExecuteOutcome::Accepted { job })
+                    if job.kind == OpKind::Rebuild
+                        && job.boot_id == state.boot.boot_id
+                        && job.job_id >= 1
             ),
             "first replace must be accepted with Rebuild job, got {acc_res:?}"
         );
@@ -3147,7 +3180,7 @@ fn housekeeping_sets_now_ticks_unconditionally_and_skips_noop_idle_clear() {
 
     // 1. Simulate a 25 s recovery: housekeeping ticks during recovery MUST still
     //    advance `core.now_ticks` even though `idle_clear` is gated off.
-    assert!(state.jobs.recovery.try_begin());
+    assert!(state.jobs.try_begin(&state.jobs.recovery).is_some());
     state.on_housekeeping_tick(25_000);
     drive_coord_quiescent(&state, &exe, &reactor, &channel, &mut doorbell_buf);
     assert!(
@@ -3428,8 +3461,8 @@ fn boot_recovery_sets_now_ticks_populates_parity_cover_and_reports_granule_progr
             inflight: Rc::new(Cell::new(0usize)),
             config: boot_asm.config,
             members: RefCell::new(boot_asm.members),
-            jobs: JobRegistry::new(granule_size, region_size),
-            transitions: TransitionTracker::new(ArrayState::Recovering, 0, n_parity, 0),
+            jobs: JobRegistry::new(boot_asm.boot_ctx.boot_id, granule_size, region_size),
+            transitions: TransitionTracker::new(ArrayState::Recovering, 0, n_parity),
             boot: boot_asm.boot_ctx,
             peek,
             dev_telemetry: boot_asm.dev_telemetry,
@@ -3478,4 +3511,398 @@ fn boot_recovery_sets_now_ticks_populates_parity_cover_and_reports_granule_progr
         );
         assert_eq!(state2.core.dirty_region_union().count_ones(), 1);
     }
+}
+
+#[test]
+fn scrub_and_verify_reject_concurrent_overlap_and_unhealthy_array() {
+    let fx = create_gpt_fixture_sized("sweep_guards", "sweeppool", 4 << 20, 16 << 10);
+    let mut opts = StartOptions::for_pool("sweeppool");
+    opts.host_config_dirs = vec![fx.pools_dir.clone()];
+    let reactor = UringReactor::new(64).unwrap();
+    let exe = Rc::new(smol::LocalExecutor::new());
+    let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+    let mut doorbell_buf = Box::new(0u64);
+    let state = build_inprocess_coord_state(
+        &[fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
+        &opts,
+        &reactor,
+        &exe,
+        &channel,
+        &mut doorbell_buf,
+    );
+
+    // 1. Overlapping Scrub while Verify is active -> AlreadyRunning; duplicate Verify -> AlreadyRunning.
+    assert!(state.jobs.try_begin(&state.jobs.verify).is_some());
+    let (tx, rx) = mpsc::channel();
+    state.on_scrub(false, tx);
+    assert!(matches!(
+        rx.recv().unwrap(),
+        Err(CoordRpcError::Error {
+            code: RpcErrorCode::AlreadyRunning,
+            ..
+        })
+    ));
+    let (tx, rx) = mpsc::channel();
+    state.on_scrub(true, tx);
+    assert!(matches!(
+        rx.recv().unwrap(),
+        Err(CoordRpcError::Error {
+            code: RpcErrorCode::AlreadyRunning,
+            ..
+        })
+    ));
+    state.jobs.verify.abort();
+
+    // 2. Reverse overlap: Verify while Scrub is active -> AlreadyRunning.
+    assert!(state.jobs.try_begin(&state.jobs.scrub).is_some());
+    let (tx, rx) = mpsc::channel();
+    state.on_scrub(true, tx);
+    assert!(matches!(
+        rx.recv().unwrap(),
+        Err(CoordRpcError::Error {
+            code: RpcErrorCode::AlreadyRunning,
+            ..
+        })
+    ));
+    state.jobs.scrub.abort();
+
+    // 3. Unhealthy array -> InvalidState AND releases job slot so subsequent attempts see InvalidState (not AlreadyRunning).
+    state.core.fail_disk(DiskRef::Data(0));
+    for verify_only in [false, true] {
+        let (tx, rx) = mpsc::channel();
+        state.on_scrub(verify_only, tx);
+        assert!(matches!(
+            rx.recv().unwrap(),
+            Err(CoordRpcError::Error {
+                code: RpcErrorCode::InvalidState,
+                ..
+            })
+        ));
+        assert!(
+            !state.jobs.scrub.running() && !state.jobs.verify.running(),
+            "unhealthy rejection must release sweep job slot"
+        );
+    }
+    reactor.cancel_and_drain();
+}
+
+#[test]
+fn ensure_member_failed_persisted_fails_with_replicas_and_proceeds_with_zero() {
+    use crate::disk::device::AccessMode;
+
+    let fx = create_gpt_fixture_sized("persist_fail_rep", "pfpool", 4 << 20, 16 << 10);
+    let mut opts = StartOptions::for_pool("pfpool");
+    opts.host_config_dirs = vec![fx.pools_dir.clone()];
+    let reactor = UringReactor::new(64).unwrap();
+    let exe = Rc::new(smol::LocalExecutor::new());
+    let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+    let mut doorbell_buf = Box::new(0u64);
+    let state = build_inprocess_coord_state(
+        &[fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
+        &opts,
+        &reactor,
+        &exe,
+        &channel,
+        &mut doorbell_buf,
+    );
+    let (_, d0_guid, _) = state.resolve("data-0").unwrap();
+    let pool_guid = PoolGuid::try_from(state.boot.array_guid).unwrap();
+    let (doc_cur, seq_cur) = state.config.current();
+
+    let ro_cfg_copy = fx._dir.path().join("ro_config_copy.img");
+    fs::copy(&fx.cfg_img, &ro_cfg_copy).unwrap();
+    let ro_uring =
+        UringDev::open_exclusive(&ro_cfg_copy, AccessMode::ReadOnly, reactor.clone()).unwrap();
+    let cfg_path_1 = ro_cfg_copy.clone();
+    let ro_mirror = drive_inprocess(&exe, &reactor, &channel, &mut doorbell_buf, async move {
+        ConfigMirror::assemble_tagged(
+            vec![(
+                ro_uring,
+                ReplicaId::Host(0),
+                crate::disk::assemble::MirrorReplicaTag::Host(cfg_path_1),
+            )],
+            Some(&pool_guid),
+        )
+        .await
+        .unwrap()
+        .0
+    });
+    let make_state_with_mirror =
+        |mirror: ConfigMirror<UringDev, crate::disk::assemble::MirrorReplicaTag>| {
+            let cfg_mgr = Rc::new(config::ConfigManager::new(
+                mirror,
+                Vec::new(),
+                doc_cur.clone(),
+                seq_cur,
+            ));
+            let n_parity = doc_cur.members_of(MemberRole::Parity).count();
+            let g = state.core.layout().granule_size();
+            let r = state.core.layout().region_size();
+            let boot_ctx = BootContext {
+                array_guid: state.boot.array_guid,
+                boot_id: state.boot.boot_id,
+                started_at: state.boot.started_at,
+                vdevs: state.boot.vdevs.clone(),
+                region_size: state.boot.region_size,
+                parity_cover: state.boot.parity_cover,
+                scrub_total_granules: state.boot.scrub_total_granules,
+                read_only: state.boot.read_only,
+                intent_log_dir: state.boot.intent_log_dir.clone(),
+                external_intent_policy: state.boot.external_intent_policy,
+                rebuild_checkpoint_bytes: state.boot.rebuild_checkpoint_bytes,
+                rebuild_checkpoint_interval: state.boot.rebuild_checkpoint_interval,
+                test_rebuild_gate: None,
+            };
+            Rc::new(CoordState {
+                core: Rc::clone(&state.core),
+                exe: Rc::clone(&exe),
+                reactor: reactor.clone(),
+                doorbell: channel.doorbell(),
+                inflight: Rc::new(Cell::new(0usize)),
+                config: cfg_mgr,
+                members: RefCell::new(state.members.borrow().clone()),
+                jobs: JobRegistry::new(state.boot.boot_id, g, r),
+                transitions: TransitionTracker::new(ArrayState::Healthy, 0, n_parity),
+                boot: boot_ctx,
+                peek: PeekHandle::new(CoreSnapshot::placeholder(
+                    state.boot.boot_id,
+                    state.boot.started_at,
+                    &doc_cur,
+                    seq_cur,
+                    state.core.stats(),
+                    g,
+                    r,
+                    state.boot.parity_cover,
+                    MetadataStatus::default(),
+                    false,
+                )),
+                dev_telemetry: state.dev_telemetry.clone(),
+                shutdown_flag: Rc::new(Cell::new(false)),
+                attached_vdevs: RefCell::new(Vec::new()),
+                user_recovery_unavailable: Cell::new(false),
+                ublk_json_path: RefCell::new(None),
+                telemetry_sampler: RefCell::new(ferraid_proto::telemetry::TelemetrySampler::new()),
+                rebuild_target: RefCell::new(None),
+            })
+        };
+
+    // 1. `total_replica_count() == 1` (> 0): commit failure MUST return Err.
+    let s_with_rep = make_state_with_mirror(ro_mirror);
+    assert_eq!(s_with_rep.config.total_replica_count(), 1);
+    let err = drive_inprocess(&exe, &reactor, &channel, &mut doorbell_buf, {
+        let s = Rc::clone(&s_with_rep);
+        async move { s.ensure_member_failed_persisted("data-0", d0_guid).await }
+    })
+    .unwrap_err();
+    assert!(
+        err.contains("could not persist failed state for 'data-0'"),
+        "unexpected error with >0 replicas: {err}"
+    );
+
+    // 2. `total_replica_count() == 0`: drop the sole host replica from `s_with_rep.config`
+    //    and confirm commit failure logs and returns Ok(()).
+    drive_inprocess(&exe, &reactor, &channel, &mut doorbell_buf, {
+        let s = Rc::clone(&s_with_rep);
+        async move {
+            s.config
+                .lock()
+                .await
+                .remove_replica_by_id(ReplicaId::Host(0));
+        }
+    });
+    assert_eq!(s_with_rep.config.total_replica_count(), 0);
+    drive_inprocess(&exe, &reactor, &channel, &mut doorbell_buf, {
+        let s = Rc::clone(&s_with_rep);
+        async move { s.ensure_member_failed_persisted("data-0", d0_guid).await }
+    })
+    .expect("zero remaining config replicas must allow proceeding");
+    reactor.cancel_and_drain();
+}
+
+#[test]
+fn read_only_boot_with_missing_or_stale_intent_marks_unclean_without_rewriting() {
+    let fx = create_gpt_fixture_sized("ro_missing_intent", "rointpool", 4 << 20, 16 << 10);
+    let mut base_opts = StartOptions::for_pool("rointpool");
+    base_opts.host_config_dirs = vec![fx.pools_dir.clone()];
+
+    // 1. Delete host intent file, then boot read-only with allow_degraded.
+    let p0_intent = pool_intent_path(&fx.pools_dir, &fx.array_guid.to_hex(), &fx.p0_guid.to_hex());
+    assert!(p0_intent.exists());
+    fs::remove_file(&p0_intent).unwrap();
+
+    let ro_boot = spawn_with_options(
+        vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
+        StartOptions {
+            allow_degraded: true,
+            read_only: true,
+            ..base_opts.clone()
+        },
+    )
+    .unwrap();
+    let ro_outcome = ro_boot.waiter.wait().unwrap();
+    assert!(!ro_outcome.was_clean);
+    assert_eq!(ro_outcome.recovered_regions, 0);
+    assert!(
+        !p0_intent.exists(),
+        "read-only boot must NOT recreate missing parity intent file"
+    );
+    let st = ro_boot.handle.status().unwrap();
+    let p0_st = st.members.iter().find(|m| m.label() == "parity-0").unwrap();
+    assert_eq!(p0_st.health, DiskHealth::Failed);
+    stop_clean(ro_boot);
+
+    // 2. Contrast: R/W boot recreates the missing intent file all-dirty at parity_epoch 0.
+    let rw_boot = spawn_with_options(
+        vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
+        base_opts.clone(),
+    )
+    .unwrap();
+    let rw_outcome = rw_boot.waiter.wait().unwrap();
+    assert!(!rw_outcome.was_clean);
+    assert!(
+        p0_intent.exists(),
+        "R/W boot must recreate missing intent file"
+    );
+    stop_clean(rw_boot);
+
+    // 3. Stale parity_epoch intent: write epoch 99 into intent, boot read-only ->
+    //    must NOT rewrite file bytes and must mark was_clean == false.
+    let stale_ip = intent_params_with_epoch(
+        *fx.array_guid.as_bytes(),
+        *fx.p0_guid.as_bytes(),
+        fx.region_size,
+        fx.p1_len,
+        99,
+    );
+    format_host_intent_file(&p0_intent, &stale_ip).unwrap();
+    let stale_bytes_before = fs::read(&p0_intent).unwrap();
+
+    let ro_stale = spawn_with_options(
+        vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
+        StartOptions {
+            allow_degraded: true,
+            read_only: true,
+            ..base_opts
+        },
+    )
+    .unwrap();
+    let ro_stale_outcome = ro_stale.waiter.wait().unwrap();
+    assert!(!ro_stale_outcome.was_clean);
+    assert_eq!(
+        fs::read(&p0_intent).unwrap(),
+        stale_bytes_before,
+        "read-only boot must NOT rewrite stale parity intent file"
+    );
+    let st2 = ro_stale.handle.status().unwrap();
+    let p0_st2 = st2
+        .members
+        .iter()
+        .find(|m| m.label() == "parity-0")
+        .unwrap();
+    assert_eq!(p0_st2.health, DiskHealth::Failed);
+    stop_clean(ro_stale);
+}
+
+#[test]
+fn execute_rejects_post_offload_config_seqno_toctou_with_stale_plan() {
+    let fx = create_gpt_fixture_sized("exec_toctou", "toctoupool", 4 << 20, 16 << 10);
+    let mut opts = StartOptions::for_pool("toctoupool");
+    opts.host_config_dirs = vec![fx.pools_dir.clone()];
+    let reactor = UringReactor::new(64).unwrap();
+    let exe = Rc::new(smol::LocalExecutor::new());
+    let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+    let mut doorbell_buf = Box::new(0u64);
+    let state = build_inprocess_coord_state(
+        &[fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
+        &opts,
+        &reactor,
+        &exe,
+        &channel,
+        &mut doorbell_buf,
+    );
+
+    state.jobs.finish_job(
+        &state.jobs.recovery,
+        state.jobs.recovery.complete(
+            JobOutcome::Recovery {
+                report: ferraid_core::array::RecoveryReport {
+                    progress: ferraid_core::array::Progress {
+                        kind: OpKind::Recovery,
+                        unit: ferraid_core::array::OpUnit::Regions,
+                        cursor: 0,
+                        total: 0,
+                        done: true,
+                    },
+                    granules_rewritten: 0,
+                    unrecoverable_granules: 0,
+                    total_granules: 0,
+                    was_clean: true,
+                },
+            },
+            JobTerminalState::Succeeded,
+        ),
+    );
+    state.publish_snapshot();
+    let action = PlanAction::DiskFail {
+        disk: "data-0".into(),
+    };
+    let plan = crate::coordinator::admin_ops::preview_online_plan(&state.peek.snapshot(), &action)
+        .unwrap();
+    let seq_before = plan.config_seqno;
+
+    // 1. `on_execute` passes the pre-offload `check_expected_seqno` check synchronously
+    //    and spawns its offloaded verification task onto `exe` (not ticked yet).
+    let (tx, rx) = mpsc::channel();
+    state.on_execute(
+        action,
+        plan.target_fingerprint,
+        seq_before,
+        ConfirmFlags::default(),
+        tx,
+    );
+
+    // 2. Advance `state.config` to `seq_before + 1` on an isolated executor so `exe`
+    //    (holding `on_execute`'s task) has NOT run yet.
+    let commit_exe = Rc::new(smol::LocalExecutor::new());
+    let new_seq = drive_inprocess(&commit_exe, &reactor, &channel, &mut doorbell_buf, {
+        let s = Rc::clone(&state);
+        async move {
+            s.commit_config(|m| {
+                m.array_name = PoolName::new("toctoupool-v2").unwrap();
+            })
+            .await
+            .unwrap()
+        }
+    });
+    assert_eq!(new_seq, seq_before + 1);
+
+    // 3. Now drive `exe` + `reactor`: post-offload `check_expected_seqno` MUST reject
+    //    with ConflictReason::StalePlan.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let exec_res = loop {
+        assert!(Instant::now() < deadline, "on_execute timed out");
+        while exe.try_tick() {}
+        if let Ok(v) = rx.try_recv() {
+            break v;
+        }
+        if reactor.submit_and_drain().unwrap() {
+            reactor
+                .arm_doorbell(
+                    channel.eventfd_raw(),
+                    &mut *doorbell_buf as *mut u64 as *mut u8,
+                )
+                .unwrap();
+        }
+    };
+    assert!(
+        matches!(
+            exec_res,
+            Err(CoordRpcError::Conflict(ConflictReason::StalePlan {
+                ref expected,
+                ref current,
+            })) if expected.contains(&format!("seqno {seq_before}")) && current.contains(&format!("seqno {new_seq}"))
+        ),
+        "expected post-offload StalePlan ({seq_before} -> {new_seq}), got {exec_res:?}"
+    );
+    reactor.cancel_and_drain();
 }

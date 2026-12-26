@@ -528,6 +528,8 @@ mod tests {
         if with_job {
             info.status.state = ArrayState::Rebuilding;
             info.status.ops = vec![OpProgress {
+                boot_id,
+                job_id: 2,
                 snapshot: LiveJobSnapshot::Rebuild(RebuildReport {
                     target: DiskRef::Data(0),
                     progress: Progress {
@@ -642,6 +644,8 @@ mod tests {
                 snap.vdevs[0].guest_lat.record_us(2_200);
             }
             snap.status.ops[0] = OpProgress {
+                boot_id: 10,
+                job_id: 2,
                 snapshot: LiveJobSnapshot::Rebuild(RebuildReport {
                     target: DiskRef::Data(0),
                     progress: Progress {
@@ -1031,6 +1035,8 @@ mod tests {
         // 1. Recovery with `cancellable: true` is NOT pausable, though cancellable.
         let mut rec_snap = sample_snapshot("tank", 1, false);
         rec_snap.status.ops = vec![OpProgress {
+            boot_id: 1,
+            job_id: 1,
             snapshot: LiveJobSnapshot::Recovery(RecoveryReport {
                 progress: Progress {
                     kind: OpKind::Recovery,
@@ -1306,7 +1312,7 @@ mod tests {
         let acc = run_with_reply(
             "acc.sock",
             RpcResponse::Accepted {
-                job: Some(OpKind::Scrub),
+                job: Some(ferraid_proto::rpc::JobHandle::new(OpKind::Scrub, 1, 2)),
             },
             scrub_action,
         );

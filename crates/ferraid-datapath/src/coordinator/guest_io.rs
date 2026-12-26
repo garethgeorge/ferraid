@@ -122,10 +122,10 @@ impl CoordState {
             // the fault and `result > 0`).
             let health_changed = state
                 .transitions
-                .failed_count_changed(state.core.failed_disk_count());
+                .health_gen_changed(state.core.health_transition_gen());
             let intent_changed = state
                 .transitions
-                .intent_degraded_count_changed(state.core.intent_degraded_count());
+                .intent_degraded_gen_changed(state.core.intent_degraded_gen());
             if health_changed || result < 0 {
                 state.sync_array_state();
             }

@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use ferraid_core::array::OpKind;
 use ferraid_proto::rpc::{
-    ActionPlan, ArrayEvent, ConfirmFlags, JobAction, MetricsSample, PROTOCOL_VERSION, PlanAction,
-    RpcRequest, RpcResponse, StatusInfo, WireRequest, WireResponse,
+    ActionPlan, ArrayEvent, ConfirmFlags, JobAction, JobHandle, MetricsSample, PROTOCOL_VERSION,
+    PlanAction, RpcRequest, RpcResponse, StatusInfo, WireRequest, WireResponse,
 };
 
 use super::{
@@ -338,14 +338,14 @@ impl IpcClient {
     }
 
     /// Trigger a parity scrub (`verify_only == false`) or read-only parity
-    /// verification (`verify_only == true`).
-    pub fn scrub(&self, verify_only: bool) -> Result<Option<OpKind>, RpcClientError> {
+    /// verification (`verify_only == true`), returning its unique `(kind,
+    /// boot_id, job_id)` [`JobHandle`].
+    pub fn scrub(&self, verify_only: bool) -> Result<JobHandle, RpcClientError> {
         Self::expect(
             self.call(&RpcRequest::Scrub { verify_only })?,
             "scrub",
             |r| match r {
-                RpcResponse::Accepted { job } => Some(job),
-                RpcResponse::Ok => Some(None),
+                RpcResponse::Accepted { job: Some(handle) } => Some(handle),
                 _ => None,
             },
         )
@@ -365,7 +365,7 @@ impl IpcClient {
         Self::expect(
             self.call(&RpcRequest::Stop { force, timeout_ms })?,
             "stop",
-            |r| matches!(r, RpcResponse::Accepted { .. } | RpcResponse::Ok).then_some(()),
+            |r| matches!(r, RpcResponse::Accepted { job: None } | RpcResponse::Ok).then_some(()),
         )
     }
 
@@ -388,7 +388,7 @@ impl IpcClient {
         expected_fingerprint: String,
         expected_seqno: u64,
         confirm: ConfirmFlags,
-    ) -> Result<Option<OpKind>, RpcClientError> {
+    ) -> Result<Option<JobHandle>, RpcClientError> {
         Self::expect(
             self.call_timeout(
                 &RpcRequest::Execute {
@@ -402,7 +402,7 @@ impl IpcClient {
             "execute",
             |r| match r {
                 RpcResponse::Ok => Some(None),
-                RpcResponse::Accepted { job } => Some(job),
+                RpcResponse::Accepted { job: Some(handle) } => Some(Some(handle)),
                 _ => None,
             },
         )

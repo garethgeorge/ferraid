@@ -249,8 +249,11 @@ fn verify_scrub_telemetry_events_and_heartbeat() {
 
     // Run read-only verify sweep and check CompletedJob + events via boot.peek.
     let op = boot.handle.scrub_or_verify(true).unwrap();
-    assert_eq!(op, OpKind::Verify);
+    assert_eq!(op.kind, OpKind::Verify);
+    assert_eq!(op.boot_id, boot.boot_id);
+    assert!(op.job_id >= 2);
     let vs = wait_job_done(&boot.handle, OpKind::Verify);
+    assert_eq!(vs.handle(), op);
     assert_eq!(vs.terminal, JobTerminalState::Succeeded);
     let vrep = vs.verify_report().unwrap();
     assert!(!vrep.aborted);
@@ -259,8 +262,11 @@ fn verify_scrub_telemetry_events_and_heartbeat() {
 
     // Run full scrub sweep too.
     let sop = boot.handle.scrub_or_verify(false).unwrap();
-    assert_eq!(sop, OpKind::Scrub);
+    assert_eq!(sop.kind, OpKind::Scrub);
+    assert_eq!(sop.boot_id, boot.boot_id);
+    assert!(sop.job_id > op.job_id);
     let ss = wait_job_done(&boot.handle, OpKind::Scrub);
+    assert_eq!(ss.handle(), sop);
     assert_eq!(ss.terminal, JobTerminalState::Succeeded);
     assert!(!ss.scrub_report().unwrap().aborted);
 
@@ -358,10 +364,10 @@ fn events_long_poll_over_ipc_wakes_immediately_when_verify_and_scrub_finish() {
         }
     });
     std::thread::sleep(Duration::from_millis(30));
-    assert_eq!(
-        boot.handle.scrub_or_verify_rpc(true).unwrap().unwrap(),
-        OpKind::Verify
-    );
+    let verify_handle = boot.handle.scrub_or_verify_rpc(true).unwrap().unwrap();
+    assert_eq!(verify_handle.kind, OpKind::Verify);
+    assert_eq!(verify_handle.boot_id, boot.boot_id);
+    assert!(verify_handle.job_id >= 2);
     cursor = verify_poller.join().unwrap();
 
     // Publish-before-emit invariant: build_status_info immediately reflects finished Verify.
@@ -399,10 +405,10 @@ fn events_long_poll_over_ipc_wakes_immediately_when_verify_and_scrub_finish() {
         }
     });
     std::thread::sleep(Duration::from_millis(30));
-    assert_eq!(
-        boot.handle.scrub_or_verify_rpc(false).unwrap().unwrap(),
-        OpKind::Scrub
-    );
+    let scrub_handle = boot.handle.scrub_or_verify_rpc(false).unwrap().unwrap();
+    assert_eq!(scrub_handle.kind, OpKind::Scrub);
+    assert_eq!(scrub_handle.boot_id, boot.boot_id);
+    assert!(scrub_handle.job_id > verify_handle.job_id);
     let _final_cursor = scrub_poller.join().unwrap();
 
     let after_scrub = build_status_info(&boot.peek);

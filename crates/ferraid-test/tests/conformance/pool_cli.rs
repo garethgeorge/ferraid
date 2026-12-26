@@ -27,7 +27,7 @@ use ferraid_datapath::disk::host_config::{
     CONFIG_IMG_FILENAME, pool_intent_path, read_verified_config_img,
 };
 use ferraid_proto::rpc::{RpcRequest, RpcResponse};
-use ferraid_proto::status::ArrayState;
+use ferraid_proto::status::{ArrayState, StatusOutcome};
 use ferraid_test::array_rig::{
     RIG_REGION_SIZE, create_sized_file, data_backing_len, parity_backing_len,
 };
@@ -241,6 +241,20 @@ fn pool_cli_end_to_end() {
             );
         }
 
+        // Wait for initial parity recovery (`clean=false`) to settle so
+        // `pool list` and `status` deterministically report healthy / exit 0.
+        wait_status(
+            &conv_sock,
+            "initial parity recovery to settle",
+            Duration::from_secs(60),
+            |info| {
+                info.status.state == ArrayState::Healthy
+                    && info.status.op(OpKind::Recovery).is_none()
+                    && info.status.outcome() == StatusOutcome::Healthy
+            },
+        )
+        .expect("initial parity recovery settles to healthy/ok");
+
         // 3b. `pool list --json` while online reports status=online and live StatusInfo.
         let (ol_code, ol_jout, ol_comb) = cli_run(
             &binary,
@@ -254,18 +268,20 @@ fn pool_cli_end_to_end() {
                 host_dir.as_os_str(),
             ],
         );
-        assert!(
-            matches!(ol_code, Some(0) | Some(2)),
+        assert_eq!(
+            ol_code,
+            Some(0),
             "online pool list --json exit {:?}:\n{ol_comb}",
             ol_code
         );
         let ol_env: serde_json::Value =
             serde_json::from_str(ol_jout.trim()).expect("online pool list --json must parse");
-        assert!(
-            matches!(ol_env["status"].as_str(), Some("ok" | "attention")),
+        assert_eq!(
+            ol_env["status"].as_str(),
+            Some("ok"),
             "online pool list envelope:\n{ol_jout}"
         );
-        assert_eq!(ol_env["exit_code"].as_i64(), ol_code.map(i64::from));
+        assert_eq!(ol_env["exit_code"].as_i64(), Some(0));
         let ol_items = ol_env["data"].clone();
         let ol_entry = ol_items
             .as_array()
@@ -292,11 +308,7 @@ fn pool_cli_end_to_end() {
                 host_dir.as_os_str(),
             ],
         );
-        assert!(
-            matches!(code, Some(0) | Some(2)),
-            "status exit code {:?}:\n{status_out}",
-            code
-        );
+        assert_eq!(code, Some(0), "status exit code {:?}:\n{status_out}", code);
         assert!(status_out.contains("healthy"), "status:\n{status_out}");
         assert!(status_out.contains("ARRAY IO"), "status:\n{status_out}");
         for member in ["data-0", "data-1", "parity-0"] {

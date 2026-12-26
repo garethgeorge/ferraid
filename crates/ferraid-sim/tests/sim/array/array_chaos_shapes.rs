@@ -23,7 +23,7 @@ use std::rc::Rc;
 
 use ferraid_core::array::{ArrayCore, ArrayError, DataMemberInit, DiskHealth, ParityMemberInit};
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
-use ferraid_core::config_store::{ConfigMirror, FailedReplica, ReplicaId};
+use ferraid_core::config_store::{ConfigMirror, ConfigUpdateOutcome, FailedReplica, ReplicaId};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::intent::{
@@ -995,32 +995,67 @@ impl CoordinatorConfig {
             let mut candidate = m.current();
             edit(&mut candidate);
             match m.update_reporting_failed(|meta| *meta = candidate).await {
-                Ok(seq) => {
+                ConfigUpdateOutcome::Committed {
+                    seqno: seq, failed, ..
+                } => {
+                    let mut drop_indices: Vec<usize> = failed
+                        .into_iter()
+                        .filter_map(|(rep, _)| match rep {
+                            Some(FailedReplica {
+                                index,
+                                id: ReplicaId::Disk(_),
+                            }) => Some(index),
+                            _ => None,
+                        })
+                        .collect();
+                    drop_indices.sort_unstable_by(|a, b| b.cmp(a));
+                    drop_indices.dedup();
+                    for idx in drop_indices {
+                        let mut guids = self.fanout_guids.borrow_mut();
+                        if guids.len() > 1 && idx < guids.len() {
+                            guids.remove(idx);
+                            drop(guids);
+                            m.retain_replicas(|i| i != idx);
+                        }
+                    }
                     *self.cached_meta.borrow_mut() = m.current();
                     self.cached_seqno.set(seq);
                     drop(guard);
                     self.commits.set(self.commits.get() + 1);
                     return Ok(seq);
                 }
-                Err((
-                    Some(FailedReplica {
-                        index: failed_idx,
-                        id: ReplicaId::Disk(_),
-                    }),
-                    _err,
-                )) => {
-                    // Drop the dead peer from the mirror fan-out and retry with a fresh
-                    // monotonic seqno.
-                    let mut guids = self.fanout_guids.borrow_mut();
-                    if guids.len() <= 1 {
-                        return Err("all config mirror peers died".into());
+                ConfigUpdateOutcome::Aborted { failed } => {
+                    let mut drop_indices: Vec<usize> = failed
+                        .iter()
+                        .filter_map(|(rep, _)| match rep {
+                            Some(FailedReplica {
+                                index,
+                                id: ReplicaId::Disk(_),
+                            }) => Some(*index),
+                            _ => None,
+                        })
+                        .collect();
+                    drop_indices.sort_unstable_by(|a, b| b.cmp(a));
+                    drop_indices.dedup();
+                    if drop_indices.is_empty() {
+                        return Err(format!("config commit failed: {failed:?}"));
                     }
-                    guids.remove(failed_idx);
-                    drop(guids);
-                    m.retain_replicas(|i| i != failed_idx);
+                    for idx in drop_indices {
+                        let mut guids = self.fanout_guids.borrow_mut();
+                        if guids.len() <= 1 {
+                            return Err("all config mirror peers died".into());
+                        }
+                        if idx < guids.len() {
+                            guids.remove(idx);
+                            drop(guids);
+                            m.retain_replicas(|i| i != idx);
+                        }
+                    }
                 }
-                Err((failed, err)) => {
-                    return Err(format!("config commit failed ({failed:?}): {err}"));
+                ConfigUpdateOutcome::InDoubt { seqno, failed } => {
+                    return Err(format!(
+                        "config commit in doubt at seqno {seqno}: {failed:?}"
+                    ));
                 }
             }
         }

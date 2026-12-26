@@ -293,21 +293,23 @@ fn backing_store_refuses_upgrading_cached_ro_handle_to_rw() {
         .unwrap();
     assert_eq!(len, 16 * 1024);
 
-    // Second ReadOnly request reuses the cached handle cleanly.
-    assert!(
-        store
-            .open_file_dev(key, &path, AccessMode::ReadOnly, true)
-            .is_ok()
-    );
+    // Second ReadOnly request reuses the cached handle cleanly with the same length.
+    let (_ro_dev2, len2) = store
+        .open_file_dev(key, &path, AccessMode::ReadOnly, true)
+        .unwrap();
+    assert_eq!(len2, 16 * 1024);
 
-    // Requesting ReadWrite for the same cached ReadOnly key MUST fail rather
-    // than returning a read-only fd.
+    // Requesting ReadWrite for the same cached ReadOnly key MUST fail with
+    // AssembleError::InvalidMemberBacking rather than returning a read-only fd.
     let err = store
         .open_file_dev(key, &path, AccessMode::ReadWrite, true)
         .err()
         .expect("cached Ro handle must not satisfy Rw request");
     assert!(
-        format!("{err:#}").contains("read-only"),
+        matches!(
+            err.downcast_ref::<AssembleError>(),
+            Some(AssembleError::InvalidMemberBacking { detail }) if detail.contains("read-only")
+        ),
         "unexpected error: {err:#}"
     );
 }
@@ -432,10 +434,6 @@ fn stale_locked_p2_spare_does_not_block_daemon_or_offline_assembly() {
         drift_err.downcast_ref::<AssembleError>(),
         Some(AssembleError::ConfigDrift { .. })
     ));
-    assert!(
-        format!("{drift_err:#}").contains("concurrent config drift"),
-        "unexpected drift error: {drift_err:#}"
-    );
 
     // Active member flock contention surfaces typed AssembleError::LockContention
     // with BackingOpenError::FlockContention preserved as source.
@@ -904,11 +902,17 @@ fn phase1_excludes_forked_stale_spare_and_preserves_torn_tentative_discard() {
     assert_eq!(opened.mirror.disk_count(), 2);
     drop(opened);
 
-    // Part B: Torn prepare `Tentative(S+1)` marking `p0` Failed written ONLY
-    // to `d0` while `p0` + `host` remain at `Committed(S)` (`p0` still Ok).
-    // Phase 1 must union `Committed(S)` Ok meta_part_uuids so `p0` participates
-    // and the torn prepare is cleanly discarded back to `Committed(S)`.
+    // Part B: Torn prepare `Tentative(S+1)` marking `p0` Failed.
+    // Exercise EVERY branch of `phase1_allowed_disk_meta_uuids` (`phase1.rs:56-93`):
+    //   B1) Host-only `Committed(S)` union (`L73-92`) + wrong-`array_guid` host skip (`L82`),
+    //       verified via `phase1_lockless_consensus` with a negative control;
+    //   B2) End-to-end torn `Tentative(3)` discard via disk `Committed(2)` union (`L59-72`)
+    //       when `host`'s sole valid slot is `Tentative(3)`;
+    //   B3) End-to-end `d0` with `Committed(2)` corrupted so its sole valid slot is `Tentative(3)`,
+    //       ensuring `select_pool` picks `Tentative(3)` and `phase1.rs:56-93` runs end-to-end.
     let d0_layout = find_member_gpt_layout(&d0).unwrap().unwrap();
+    let p0_layout = find_member_gpt_layout(&p0).unwrap().unwrap();
+    let stale_layout = find_member_gpt_layout(&stale).unwrap().unwrap();
     let d0_meta = FileDev::open(&d0, true)
         .unwrap()
         .slice(d0_layout.meta_start.unwrap(), d0_layout.meta_len.unwrap())
@@ -923,6 +927,10 @@ fn phase1_excludes_forked_stale_spare_and_preserves_torn_tentative_discard() {
     let inactive_slot = 1 - active_slot;
     let mut torn_meta = d0_best.meta.clone();
     torn_meta.members[1].state = MemberState::Failed;
+    torn_meta.lineage.push(ferraid_core::meta::LineageEntry {
+        seqno: d0_best.seqno,
+        blob_hash: d0_best.payload_hash,
+    });
     let page = ConfigPage::encode_page(
         &torn_meta,
         3,
@@ -940,18 +948,184 @@ fn phase1_excludes_forked_stale_spare_and_preserves_torn_tentative_discard() {
             .unwrap();
         d0_meta.flush().await.unwrap();
     });
-    drop(d0_meta);
+    let best_tentative = smol::block_on(ferraid_core::config_store::read_both_slots(
+        &d0_meta,
+        Some(&array_guid),
+    ))
+    .unwrap()[usize::from(inactive_slot)]
+    .clone()
+    .expect("tentative slot written on d0");
+    assert_eq!(best_tentative.phase, CommitPhase::Tentative);
+    assert_eq!(best_tentative.seqno, 3);
 
-    // `open_offline_pool` must NOT falsely adopt `Tentative(3)` and must NOT hit
-    // phase drift; it discards torn `Tentative(3)` and keeps `p0` Ok at seqno 2.
+    // B1: Host-only `Committed(2)` union (`phase1.rs:73-92`) + wrong-`array_guid` skip (`L82`).
+    // Put a valid `Committed(2)` page belonging to a DIFFERENT `array_guid` (naming `m_stale` as
+    // an `Ok` member) into `wrong_host_cfg`. `stale` still holds the forked `Committed(2)` page
+    // for `array_guid` from Part A, so if `L82` failed to skip `wrong_host_cfg`, `m_stale` would
+    // be unioned into `allowed` and `read_agree` would fail with `Diverged`.
+    let wrong_host_cfg = dir.path().join("wrong_host_config.img");
+    create_or_ensure_config_img(&wrong_host_cfg).unwrap();
+    {
+        let mut wrong_doc = doc1.clone();
+        wrong_doc.array_guid = PoolGuid::from_bytes([0x9E; 16]).unwrap();
+        wrong_doc.members[0].part_uuid = fmt_stale.part_uuid;
+        wrong_doc.members[0].meta_part_uuid = Some(m_stale);
+        let mut wm = smol::block_on(ConfigMirror::format(
+            vec![(
+                FileDev::open(&wrong_host_cfg, true).unwrap(),
+                ReplicaId::Host(0),
+            )],
+            wrong_doc,
+        ))
+        .unwrap();
+        smol::block_on(wm.update(|m| {
+            m.array_name = PoolName::new("wrong-guid-v2").unwrap();
+        }))
+        .unwrap();
+    }
+    let d0_slice = crate::disk::probe::ProbedConfigSlice {
+        key: device_key_for(&std::fs::metadata(&d0).unwrap()).unwrap().0,
+        path: d0.clone(),
+        slice_off: d0_layout.meta_start.unwrap(),
+        slice_len: d0_layout.meta_len.unwrap(),
+        dev_len_bytes: 16 << 20,
+        part_uuid: Some(m_d0),
+        disk_guid: None,
+        decoded: Some(best_tentative.clone()),
+    };
+    let p0_slice_undecoded = crate::disk::probe::ProbedConfigSlice {
+        key: device_key_for(&std::fs::metadata(&p0).unwrap()).unwrap().0,
+        path: p0.clone(),
+        slice_off: p0_layout.meta_start.unwrap(),
+        slice_len: p0_layout.meta_len.unwrap(),
+        dev_len_bytes: 16 << 20,
+        part_uuid: Some(m_p0),
+        disk_guid: None,
+        // `None` ensures disk loop `L59-72` cannot add `m_p0`; only host `L73-92` can!
+        decoded: None,
+    };
+    let stale_slice_undecoded = crate::disk::probe::ProbedConfigSlice {
+        key: device_key_for(&std::fs::metadata(&stale).unwrap())
+            .unwrap()
+            .0,
+        path: stale.clone(),
+        slice_off: stale_layout.meta_start.unwrap(),
+        slice_len: stale_layout.meta_len.unwrap(),
+        dev_len_bytes: 16 << 20,
+        part_uuid: Some(m_stale),
+        disk_guid: None,
+        decoded: None,
+    };
+    let missing_host_cfg = dir.path().join("does_not_exist_config.img");
+    let (p1_meta_host_union, p1_seq_host_union) = super::phase1::phase1_lockless_consensus(
+        array_guid.as_guid(),
+        &best_tentative,
+        &[
+            d0_slice.clone(),
+            p0_slice_undecoded.clone(),
+            stale_slice_undecoded.clone(),
+        ],
+        &[missing_host_cfg, wrong_host_cfg.clone(), cfg_path.clone()],
+        false,
+    )
+    .expect("host-only Committed(2) union must include p0 while skipping wrong-guid host");
+    assert_eq!(
+        p1_seq_host_union, 2,
+        "host-only Committed(2) union must include p0 and discard torn Tentative(3)"
+    );
+    assert_eq!(p1_meta_host_union.members[1].state, MemberState::Ok);
+
+    // Negative control: without `cfg_path`, neither `wrong_host_cfg` nor undecoded `p0_slice`
+    // unions `m_p0`, so `Tentative(3)` rolls forward instead of discarding!
+    let (p1_meta_no_host, p1_seq_no_host) = super::phase1::phase1_lockless_consensus(
+        array_guid.as_guid(),
+        &best_tentative,
+        &[d0_slice, p0_slice_undecoded, stale_slice_undecoded],
+        std::slice::from_ref(&wrong_host_cfg),
+        false,
+    )
+    .expect("negative control without matching host config must roll forward Tentative(3)");
+    assert_eq!(p1_seq_no_host, 3);
+    assert_eq!(p1_meta_no_host.members[1].state, MemberState::Failed);
+
+    // B2: Corrupt `host`'s `Committed(2)` slot and leave ONLY `Tentative(3)` on `host` while
+    // `d0` and `p0` retain `Committed(2)`. `select_pool` chooses `host`'s `Tentative(3)` as
+    // `best_page`; `phase1.rs:56-72` unions `m_p0` from `p0`'s `Committed(2)` disk slice so
+    // torn `Tentative(3)` is cleanly discarded back to `Committed(2)`.
+    {
+        let host_dev = FileDev::open(&cfg_path, true).unwrap();
+        let (_, host_active) = smol::block_on(ferraid_core::config_store::read_best_with_slot(
+            &host_dev,
+            Some(&array_guid),
+        ))
+        .unwrap()
+        .unwrap();
+        let host_inactive = 1 - host_active;
+        let zeros = AlignedBuf::new(PAGE_SIZE);
+        smol::block_on(async {
+            host_dev
+                .write_at(u64::from(host_inactive) * PAGE_SIZE as u64, &buf)
+                .await
+                .unwrap();
+            host_dev
+                .write_at(u64::from(host_active) * PAGE_SIZE as u64, &zeros)
+                .await
+                .unwrap();
+            host_dev.flush().await.unwrap();
+        });
+        let host_sole = smol::block_on(ferraid_core::config_store::read_best(
+            &host_dev,
+            Some(&array_guid),
+        ))
+        .unwrap()
+        .expect("host sole valid slot is Tentative(3)");
+        assert_eq!(host_sole.phase, CommitPhase::Tentative);
+        assert_eq!(host_sole.seqno, 3);
+    }
     let mut opts_torn = OpenPoolOptions::for_pool("f3pool-v2");
-    opts_torn.host_config_dirs = vec![host_dir];
-    let recovered = open_offline_pool(&[d0, p0], &opts_torn).expect(
-        "torn Tentative(S+1) marking p0 Failed must discard cleanly via Committed(S) union",
+    opts_torn.host_config_dirs = vec![host_dir.clone()];
+    let recovered = open_offline_pool(&[d0.clone(), p0.clone()], &opts_torn).expect(
+        "torn Tentative(3) sole slot on host must discard cleanly via disk Committed(2) union",
     );
     assert_eq!(recovered.seqno, 2);
     assert_eq!(recovered.meta.members[1].state, MemberState::Ok);
     assert_eq!(recovered.mirror.disk_count(), 2);
+    drop(recovered);
+
+    // B3: Now corrupt `d0`'s `Committed(2)` slot so `d0`'s SOLE valid slot is `Tentative(3)`
+    // (marking `p0` Failed), while `p0` and `host` remain at `Committed(2)`.
+    let zeros = AlignedBuf::new(PAGE_SIZE);
+    smol::block_on(async {
+        d0_meta
+            .write_at(u64::from(inactive_slot) * PAGE_SIZE as u64, &buf)
+            .await
+            .unwrap();
+        d0_meta
+            .write_at(u64::from(active_slot) * PAGE_SIZE as u64, &zeros)
+            .await
+            .unwrap();
+        d0_meta.flush().await.unwrap();
+    });
+    let d0_sole = smol::block_on(ferraid_core::config_store::read_best(
+        &d0_meta,
+        Some(&array_guid),
+    ))
+    .unwrap()
+    .expect("d0 sole valid slot must be Tentative(3)");
+    assert_eq!(d0_sole.phase, CommitPhase::Tentative);
+    assert_eq!(d0_sole.seqno, 3);
+    drop(d0_meta);
+
+    // `select_pool` now picks `d0`'s `Tentative(3)` as `best_page`; `phase1.rs:56-93` runs
+    // and unions `m_p0`, and because `d0` no longer carries `Committed(2)`, 2PC rolls forward
+    // `Tentative(3)` cleanly without phase drift.
+    let mut opts_rf = OpenPoolOptions::for_pool("f3pool-v2");
+    opts_rf.host_config_dirs = vec![host_dir];
+    let rolled = open_offline_pool(&[d0, p0], &opts_rf)
+        .expect("sole Tentative(3) on d0 must exercise phase1 union and roll forward cleanly");
+    assert_eq!(rolled.seqno, 3);
+    assert_eq!(rolled.meta.members[1].state, MemberState::Failed);
+    assert_eq!(rolled.mirror.disk_count(), 1);
     let _ = DEFAULT_META_PARTITION_BYTES;
 }
 
@@ -980,20 +1154,24 @@ fn backing_store_catches_device_key_mismatch_and_gpt_layout_shift() {
     let (key1, _, _) = device_key_for(&std::fs::metadata(&d1).unwrap()).unwrap();
     assert_ne!(key0, key1);
 
-    // F-2: claiming or inspecting `d0` under `key1` must fail immediately.
+    // F-2: claiming or inspecting `d0` under `key1` must fail with DeviceDrift.
     let mut store = BackingStore::new();
-    assert!(
-        store
-            .open_file_dev(key1, &d0, AccessMode::ReadOnly, true)
-            .is_err(),
-        "exclusive open with mismatched DeviceKey must be rejected"
-    );
-    assert!(
-        store
-            .open_file_dev(key1, &d0, AccessMode::ReadOnly, false)
-            .is_err(),
-        "inspect open with mismatched DeviceKey must be rejected"
-    );
+    let excl_err = store
+        .open_file_dev(key1, &d0, AccessMode::ReadOnly, true)
+        .err()
+        .expect("exclusive open with mismatched DeviceKey must be rejected");
+    assert!(matches!(
+        excl_err.downcast_ref::<AssembleError>(),
+        Some(AssembleError::DeviceDrift { detail, .. }) if detail.contains("device identity changed")
+    ));
+    let insp_err = store
+        .open_file_dev(key1, &d0, AccessMode::ReadOnly, false)
+        .err()
+        .expect("inspect open with mismatched DeviceKey must be rejected");
+    assert!(matches!(
+        insp_err.downcast_ref::<AssembleError>(),
+        Some(AssembleError::DeviceDrift { detail, .. }) if detail.contains("device identity changed")
+    ));
 
     // Claim `d0` legitimately under `key0`.
     store
@@ -1027,64 +1205,84 @@ fn backing_store_catches_device_key_mismatch_and_gpt_layout_shift() {
         )
         .unwrap();
 
-    // F-4: shifted offset, shifted length, wrong GPT type, or unknown PARTUUID all fail.
-    assert!(
-        store
-            .verify_claimed_slice(
-                key0,
-                &d0,
-                fmt.part_uuid.into(),
-                fmt.payload_start + 4096,
-                fmt.payload_len,
-                None,
-                false,
-            )
-            .is_err(),
-        "shifted payload offset must be caught"
-    );
-    assert!(
-        store
-            .verify_claimed_slice(
-                key0,
-                &d0,
-                fmt.part_uuid.into(),
-                fmt.payload_start,
-                fmt.payload_len - 4096,
-                None,
-                false,
-            )
-            .is_err(),
-        "shifted payload length must be caught"
-    );
-    assert!(
-        store
-            .verify_claimed_slice(
-                key0,
-                &d0,
-                meta_pu.into(),
-                meta_start,
-                meta_len,
-                Some(FERRAID_INTENT_TYPE_GUID),
-                false,
-            )
-            .is_err(),
-        "wrong GPT type GUID on claimed slice must be caught"
-    );
+    // F-4: shifted offset, shifted length, wrong GPT type, unknown PARTUUID, or
+    // non-partition whole_container shrink all fail with AssembleError::DeviceDrift.
+    let off_err = store
+        .verify_claimed_slice(
+            key0,
+            &d0,
+            fmt.part_uuid.into(),
+            fmt.payload_start + 4096,
+            fmt.payload_len,
+            None,
+            false,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        off_err.downcast_ref::<AssembleError>(),
+        Some(AssembleError::DeviceDrift { detail, .. }) if detail.contains("layout shifted")
+    ));
+    let len_err = store
+        .verify_claimed_slice(
+            key0,
+            &d0,
+            fmt.part_uuid.into(),
+            fmt.payload_start,
+            fmt.payload_len - 4096,
+            None,
+            false,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        len_err.downcast_ref::<AssembleError>(),
+        Some(AssembleError::DeviceDrift { detail, .. }) if detail.contains("layout shifted")
+    ));
+    let ty_err = store
+        .verify_claimed_slice(
+            key0,
+            &d0,
+            meta_pu.into(),
+            meta_start,
+            meta_len,
+            Some(FERRAID_INTENT_TYPE_GUID),
+            false,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        ty_err.downcast_ref::<AssembleError>(),
+        Some(AssembleError::DeviceDrift { detail, .. }) if detail.contains("GPT type changed")
+    ));
     let bogus_pu = PartUuid::try_from(Guid([0x99; 16])).unwrap();
-    assert!(
-        store
-            .verify_claimed_slice(
-                key0,
-                &d0,
-                bogus_pu,
-                fmt.payload_start,
-                fmt.payload_len,
-                None,
-                false,
-            )
-            .is_err(),
-        "missing PARTUUID on claimed GPT must be caught"
-    );
+    let miss_err = store
+        .verify_claimed_slice(
+            key0,
+            &d0,
+            bogus_pu,
+            fmt.payload_start,
+            fmt.payload_len,
+            None,
+            false,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        miss_err.downcast_ref::<AssembleError>(),
+        Some(AssembleError::DeviceDrift { detail, .. }) if detail.contains("no longer contains partition")
+    ));
+    let shrink_err = store
+        .verify_claimed_slice(
+            key0,
+            &d0,
+            fmt.part_uuid.into(),
+            0,
+            (16 << 20) + 4096,
+            None,
+            true,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        shrink_err.downcast_ref::<AssembleError>(),
+        Some(AssembleError::DeviceDrift { detail, .. }) if detail.contains("shrank after probe")
+    ));
     let _ = DEFAULT_META_PARTITION_BYTES;
 }
 
@@ -1232,37 +1430,45 @@ fn phase1_backing_store_and_resolve_edge_branches() {
     store
         .open_file_dev(key0, &d0, AccessMode::ReadOnly, false)
         .unwrap();
+    let upg_err = store
+        .open_file_dev(key0, &d0, AccessMode::ReadWrite, true)
+        .err()
+        .expect("cached inspect handle must not upgrade to exclusive");
+    assert!(matches!(
+        upg_err.downcast_ref::<AssembleError>(),
+        Some(AssembleError::InvalidMemberBacking { detail }) if detail.contains("non-exclusively")
+    ));
+    let not_held_err = store
+        .verify_claimed_slice(
+            key0,
+            &d0,
+            fmt_d0.part_uuid.into(),
+            fmt_d0.payload_start,
+            fmt_d0.payload_len,
+            None,
+            false,
+        )
+        .unwrap_err();
     assert!(
-        store
-            .open_file_dev(key0, &d0, AccessMode::ReadWrite, true)
-            .is_err()
-    );
-    assert!(
-        store
-            .verify_claimed_slice(
-                key0,
-                &d0,
-                fmt_d0.part_uuid.into(),
-                fmt_d0.payload_start,
-                fmt_d0.payload_len,
-                None,
-                false,
-            )
-            .is_err()
+        format!("{not_held_err:#}").contains("not held exclusively during verification"),
+        "unexpected error: {not_held_err:#}"
     );
 
     // 5. slice_uring reports missing key.
     let empty_uring = BTreeMap::new();
+    let missing_uring_err = slice_uring(
+        &empty_uring,
+        SliceCoord {
+            key: key0,
+            off: 0,
+            len: 4096,
+        },
+    )
+    .err()
+    .expect("missing UringDev key must error");
     assert!(
-        slice_uring(
-            &empty_uring,
-            SliceCoord {
-                key: key0,
-                off: 0,
-                len: 4096
-            }
-        )
-        .is_err()
+        format!("{missing_uring_err:#}").contains("missing UringDev for key"),
+        "unexpected error: {missing_uring_err:#}"
     );
 
     // 6. assemble_for_daemon degraded matrix: missing data/parity require allow_degraded.
@@ -1285,15 +1491,192 @@ fn phase1_backing_store_and_resolve_edge_branches() {
         Some(AssembleError::DegradedRequiresFlag { role: "data", .. })
     ));
 
-    // Offline allow_missing_payloads + read_only opens cleanly with just host config.
-    let mut off_opts = OpenPoolOptions::for_pool("edgepool");
-    off_opts.host_config_dirs = vec![host_dir];
-    off_opts.auto_scan_when_empty = false;
-    off_opts.read_only = true;
-    off_opts.allow_missing_payloads = true;
-    let offline = open_offline_pool(&[], &off_opts).unwrap();
-    assert_eq!(offline.meta.array_guid, array_guid);
-    assert!(offline.disks.is_empty());
+    // Offline `allow_missing_payloads = true` opens P2-only disks (missing P1 payload),
+    // populating `dev = None`, `meta_dev = Some`, `payload_len`, and dedicated GPT `intent_part`.
+    {
+        use crate::disk::gpt::{FERRAID_INTENT_TYPE_GUID_BYTES, GptPartition, guid_to_gpt_bytes};
+        use crate::disk::member_format::{format_parity_intent, intent_params_with_epoch};
+        use ferraid_core::array::IntentLocation;
+        use ferraid_core::meta::IntentPartUuid;
+
+        const LBS: u64 = 512;
+        const P2_OFF: u64 = 1 << 20;
+        const P2_LEN: u64 = 1 << 20;
+        const P3_OFF: u64 = 2 << 20;
+        const P3_LEN: u64 = 2 << 20;
+        const IMG_LEN: u64 = 8 << 20;
+
+        let p2_guid = PoolGuid::from_bytes([0xE6; 16]).unwrap();
+        let d0_pu = PayloadPartUuid::try_from(guid(61)).unwrap();
+        let d0_mu = MetaPartUuid::try_from(guid(62)).unwrap();
+        let p0_pu = PayloadPartUuid::try_from(guid(63)).unwrap();
+        let p0_mu = MetaPartUuid::try_from(guid(64)).unwrap();
+        let p0_iu = IntentPartUuid::try_from(guid(65)).unwrap();
+        let p2_usable: u64 = 4 << 20;
+
+        let p2_meta = ArrayMeta {
+            format_version: ARRAY_META_FORMAT_VERSION,
+            config_placement: ConfigPlacement::All,
+            array_guid: p2_guid,
+            array_name: PoolName::new("p2only").unwrap(),
+            granule_size: 4096,
+            region_size: 65536,
+            io_align: DEFAULT_IO_ALIGN,
+            expected_host_replicas: 1,
+            members: vec![
+                MemberMeta::new_data(
+                    d0_pu,
+                    DataSlot::new(0).unwrap(),
+                    MemberState::Ok,
+                    p2_usable,
+                    Some(d0_mu),
+                ),
+                MemberMeta::new_parity(
+                    p0_pu,
+                    ParityKind::P,
+                    MemberState::Ok,
+                    p2_usable,
+                    0,
+                    Some(p0_mu),
+                    Some(p0_iu),
+                ),
+            ],
+            lineage: Vec::new(),
+        };
+
+        let d0_p2_only = dir.path().join("d0_p2_only.img");
+        let p0_p2_only = dir.path().join("p0_p2_only.img");
+        make_sparse(&d0_p2_only, IMG_LEN);
+        make_sparse(&p0_p2_only, IMG_LEN);
+
+        // Data disk: GPT with ONLY Partition 2 (missing Partition 1 payload).
+        {
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&d0_p2_only)
+                .unwrap();
+            write_gpt_layout(
+                &f,
+                IMG_LEN,
+                LBS,
+                generate_gpt_uuid().unwrap(),
+                &[GptPartition {
+                    part_num: 2,
+                    type_guid: FERRAID_META_TYPE_GUID_BYTES,
+                    part_uuid: guid_to_gpt_bytes(d0_mu.as_guid()),
+                    first_lba: P2_OFF / LBS,
+                    last_lba: (P2_OFF + P2_LEN) / LBS - 1,
+                    attributes: 0,
+                    name: "ferraid-meta".into(),
+                }],
+            )
+            .unwrap();
+        }
+        // Parity disk: GPT with Partition 2 + dedicated Partition 3 intent (missing Partition 1 payload).
+        {
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&p0_p2_only)
+                .unwrap();
+            write_gpt_layout(
+                &f,
+                IMG_LEN,
+                LBS,
+                generate_gpt_uuid().unwrap(),
+                &[
+                    GptPartition {
+                        part_num: 2,
+                        type_guid: FERRAID_META_TYPE_GUID_BYTES,
+                        part_uuid: guid_to_gpt_bytes(p0_mu.as_guid()),
+                        first_lba: P2_OFF / LBS,
+                        last_lba: (P2_OFF + P2_LEN) / LBS - 1,
+                        attributes: 0,
+                        name: "ferraid-meta".into(),
+                    },
+                    GptPartition {
+                        part_num: 3,
+                        type_guid: FERRAID_INTENT_TYPE_GUID_BYTES,
+                        part_uuid: guid_to_gpt_bytes(p0_iu.as_guid()),
+                        first_lba: P3_OFF / LBS,
+                        last_lba: (P3_OFF + P3_LEN) / LBS - 1,
+                        attributes: 0,
+                        name: "ferraid-intent".into(),
+                    },
+                ],
+            )
+            .unwrap();
+        }
+
+        let p2_host_cfg = host_dir.join(p2_guid.to_hex()).join(CONFIG_IMG_FILENAME);
+        create_or_ensure_config_img(&p2_host_cfg).unwrap();
+        let d0_p2_slice = FileDev::open(&d0_p2_only, true)
+            .unwrap()
+            .slice(P2_OFF, P2_LEN)
+            .unwrap();
+        let p0_p2_slice = FileDev::open(&p0_p2_only, true)
+            .unwrap()
+            .slice(P2_OFF, P2_LEN)
+            .unwrap();
+        smol::block_on(ConfigMirror::format(
+            vec![
+                (d0_p2_slice, ReplicaId::Disk(d0_mu)),
+                (p0_p2_slice, ReplicaId::Disk(p0_mu)),
+                (
+                    FileDev::open(&p2_host_cfg, true).unwrap(),
+                    ReplicaId::Host(0),
+                ),
+            ],
+            p2_meta,
+        ))
+        .unwrap();
+
+        let iparams =
+            intent_params_with_epoch(*p2_guid.as_bytes(), *p0_pu.as_bytes(), 65536, p2_usable, 0);
+        let p0_p3_slice = FileDev::open(&p0_p2_only, true)
+            .unwrap()
+            .slice(P3_OFF, P3_LEN)
+            .unwrap();
+        smol::block_on(format_parity_intent(p0_p3_slice, &iparams)).unwrap();
+
+        let mut off_opts = OpenPoolOptions::for_pool("p2only");
+        off_opts.host_config_dirs = vec![host_dir.clone()];
+        off_opts.auto_scan_when_empty = false;
+        off_opts.read_only = true;
+        off_opts.allow_missing_payloads = true;
+        let offline = open_offline_pool(&[d0_p2_only.clone(), p0_p2_only.clone()], &off_opts)
+            .expect("P2-only disks must open cleanly with allow_missing_payloads = true");
+        assert_eq!(offline.meta.array_guid, p2_guid);
+        assert_eq!(offline.disks.len(), 2);
+
+        let d0_disk = offline
+            .disks
+            .get(&d0_pu.as_guid())
+            .expect("d0 P2-only disk resolved");
+        assert!(d0_disk.dev.is_none());
+        assert!(d0_disk.meta_dev.is_some());
+        assert_eq!(d0_disk.payload_len, p2_usable);
+        assert!(d0_disk.intent_part.is_none());
+
+        let p0_disk = offline
+            .disks
+            .get(&p0_pu.as_guid())
+            .expect("p0 P2-only disk resolved");
+        assert!(p0_disk.dev.is_none());
+        assert!(p0_disk.meta_dev.is_some());
+        assert_eq!(p0_disk.payload_len, p2_usable);
+        assert!(
+            matches!(p0_disk.intent_part, Some((_, IntentLocation::OnDisk))),
+            "expected OnDisk dedicated GPT intent partition on P2-only parity disk"
+        );
+        drop(offline);
+
+        // Negative control: with `allow_missing_payloads = false`, P2-only disks are NOT populated.
+        off_opts.allow_missing_payloads = false;
+        let without_flag = open_offline_pool(&[d0_p2_only, p0_p2_only], &off_opts).unwrap();
+        assert!(without_flag.disks.is_empty());
+    }
     reactor.cancel_and_drain();
 }
 
@@ -2350,13 +2733,16 @@ fn sim_assemble_for_daemon_and_resume_candidates() {
         // Any stale spare in `devices` also has a valid seqno-1 P2 if active_max_seqno >= 2.
         let has_any_valid_config = !all_valid_versions.is_empty();
 
-        // 2. Pre-assembly locality: Local iff any configured host_dir currently has `config.img`.
+        // 2. Pre-assembly locality: `Local` iff >=1 valid host config matches `pool_guid`,
+        //    `LocalCorrupt` if files exist with zero valid copies, else `Foreign`.
         let host_preexisting: Vec<bool> = host_dirs
             .iter()
             .map(|d| host_config_path(&d.join(pool_guid.to_hex())).is_file())
             .collect();
-        let expected_locality = if host_preexisting.iter().any(|&ex| ex) {
+        let expected_locality = if !host_versions.is_empty() {
             PoolLocality::Local
+        } else if host_preexisting.iter().any(|&ex| ex) {
+            PoolLocality::LocalCorrupt
         } else {
             PoolLocality::Foreign
         };
@@ -2398,6 +2784,20 @@ fn sim_assemble_for_daemon_and_resume_candidates() {
                     Some(AssembleError::ForeignPool { pool_guid: g, .. }) if *g == pool_guid_raw
                 ),
                 "seed {seed:#x} iter {iter}: expected ForeignPool, got {err:#}"
+            );
+            fail_foreign += 1;
+            continue;
+        }
+        if expected_locality == PoolLocality::LocalCorrupt && !allow_foreign {
+            let err = res
+                .err()
+                .expect("corrupt local host config must fail closed");
+            assert!(
+                matches!(
+                    err.downcast_ref::<PoolSelectError>(),
+                    Some(PoolSelectError::Corrupt(_))
+                ),
+                "seed {seed:#x} iter {iter}: expected PoolSelectError::Corrupt, got {err:#}"
             );
             fail_foreign += 1;
             continue;
@@ -2789,4 +3189,280 @@ fn sim_assemble_for_daemon_and_resume_candidates() {
          stale_locked={stale_locked_ignored} resume_cands={resume_candidates_verified} \
          rebuild_resume={rebuild_state_resumes_verified}"
     );
+}
+
+#[test]
+fn local_corrupt_zero_byte_config_img_refused_when_foreign_disallowed() {
+    use crate::disk::select::{PoolSelectError, classify_pool_locality};
+
+    let tmp = tempdir();
+    let d0 = tmp.path().join("d0.img");
+    let p0 = tmp.path().join("p0.img");
+    let orig_host = tmp.path().join("orig_host");
+    let corrupt_host = tmp.path().join("corrupt_host");
+    let pool_guid = guid(77);
+
+    let (d0_pu, d0_mu, d0_len, d0_p2) =
+        write_member_gpt(&d0, MemberRole::Data, "data-0", "corruptpool", true);
+    let (p0_pu, p0_mu, p0_len, p0_p2) =
+        write_member_gpt(&p0, MemberRole::Parity, "parity-0", "corruptpool", true);
+    let usable = d0_len.min(p0_len);
+    let meta = ArrayMeta {
+        format_version: ARRAY_META_FORMAT_VERSION,
+        config_placement: ConfigPlacement::All,
+        array_guid: PoolGuid::try_from(pool_guid).unwrap(),
+        array_name: PoolName::new("corruptpool").unwrap(),
+        granule_size: 4096,
+        region_size: 65536,
+        io_align: DEFAULT_IO_ALIGN,
+        expected_host_replicas: 1,
+        members: vec![
+            MemberMeta::new_data(
+                PayloadPartUuid::try_from(d0_pu).unwrap(),
+                DataSlot::new(0).unwrap(),
+                MemberState::Ok,
+                usable,
+                Some(MetaPartUuid::try_from(d0_mu).unwrap()),
+            ),
+            MemberMeta::new_parity(
+                PayloadPartUuid::try_from(p0_pu).unwrap(),
+                ParityKind::P,
+                MemberState::Ok,
+                usable,
+                0,
+                Some(MetaPartUuid::try_from(p0_mu).unwrap()),
+                None,
+            ),
+        ],
+        lineage: Vec::new(),
+    };
+    let orig_cfg = host_config_path(&orig_host.join(pool_guid.to_hex()));
+    create_or_ensure_config_img(&orig_cfg).unwrap();
+    let (_, d0_off, d0_p2_len) = d0_p2.unwrap();
+    let (_, p0_off, p0_p2_len) = p0_p2.unwrap();
+    smol::block_on(ConfigMirror::format(
+        vec![
+            (
+                FileDev::open(&d0, true)
+                    .unwrap()
+                    .slice(d0_off, d0_p2_len)
+                    .unwrap(),
+                ReplicaId::Disk(MetaPartUuid::try_from(d0_mu).unwrap()),
+            ),
+            (
+                FileDev::open(&p0, true)
+                    .unwrap()
+                    .slice(p0_off, p0_p2_len)
+                    .unwrap(),
+                ReplicaId::Disk(MetaPartUuid::try_from(p0_mu).unwrap()),
+            ),
+            (FileDev::open(&orig_cfg, true).unwrap(), ReplicaId::Host(0)),
+        ],
+        meta,
+    ))
+    .unwrap();
+
+    // Place a 0-byte `config.img` in `corrupt_host/<guid>/config.img`.
+    let zero_cfg = host_config_path(&corrupt_host.join(pool_guid.to_hex()));
+    std::fs::create_dir_all(zero_cfg.parent().unwrap()).unwrap();
+    std::fs::write(&zero_cfg, b"").unwrap();
+    assert_eq!(
+        classify_pool_locality(pool_guid, std::slice::from_ref(&corrupt_host)),
+        PoolLocality::LocalCorrupt
+    );
+
+    let mut opts = OpenPoolOptions::for_pool("corruptpool");
+    opts.host_config_dirs = vec![corrupt_host.clone()];
+    opts.allow_foreign = false;
+    opts.auto_scan_when_empty = false;
+
+    let off_err = open_offline_pool(&[d0.clone(), p0.clone()], &opts)
+        .err()
+        .expect("open_offline_pool(allow_foreign=false) must refuse LocalCorrupt");
+    assert!(
+        matches!(
+            off_err.downcast_ref::<PoolSelectError>(),
+            Some(PoolSelectError::Corrupt(_))
+        ),
+        "expected PoolSelectError::Corrupt, got: {off_err:#}"
+    );
+
+    let reactor = Rc::new(UringReactor::new(16).unwrap());
+    let daemon_err = assemble_for_daemon(&[d0, p0], &opts, &reactor)
+        .err()
+        .expect("assemble_for_daemon(allow_foreign=false) must refuse LocalCorrupt");
+    assert!(
+        matches!(
+            daemon_err.downcast_ref::<PoolSelectError>(),
+            Some(PoolSelectError::Corrupt(_))
+        ),
+        "expected PoolSelectError::Corrupt, got: {daemon_err:#}"
+    );
+    reactor.cancel_and_drain();
+}
+
+#[test]
+fn phase2_open_pool_locked_failure_rolls_back_newly_created_config_img() {
+    use crate::disk::host_config::read_verified_config_img;
+    use crate::disk::select::classify_pool_locality;
+
+    let tmp = tempdir();
+    let d0 = tmp.path().join("d0.img");
+    let p0 = tmp.path().join("p0.img");
+    let host_a = tmp.path().join("host-a");
+    let host_b = tmp.path().join("host-b");
+    let pool_guid = guid(88);
+
+    let (d0_pu, d0_mu, d0_len, d0_p2) =
+        write_member_gpt(&d0, MemberRole::Data, "data-0", "rollbackpool", true);
+    let (p0_pu, p0_mu, p0_len, p0_p2) =
+        write_member_gpt(&p0, MemberRole::Parity, "parity-0", "rollbackpool", true);
+    let usable = d0_len.min(p0_len);
+    let meta = ArrayMeta {
+        format_version: ARRAY_META_FORMAT_VERSION,
+        config_placement: ConfigPlacement::All,
+        array_guid: PoolGuid::try_from(pool_guid).unwrap(),
+        array_name: PoolName::new("rollbackpool").unwrap(),
+        granule_size: 4096,
+        region_size: 65536,
+        io_align: DEFAULT_IO_ALIGN,
+        expected_host_replicas: 2,
+        members: vec![
+            MemberMeta::new_data(
+                PayloadPartUuid::try_from(d0_pu).unwrap(),
+                DataSlot::new(0).unwrap(),
+                MemberState::Ok,
+                usable,
+                Some(MetaPartUuid::try_from(d0_mu).unwrap()),
+            ),
+            MemberMeta::new_parity(
+                PayloadPartUuid::try_from(p0_pu).unwrap(),
+                ParityKind::P,
+                MemberState::Ok,
+                usable,
+                0,
+                Some(MetaPartUuid::try_from(p0_mu).unwrap()),
+                None,
+            ),
+        ],
+        lineage: Vec::new(),
+    };
+    let cfg_a = host_config_path(&host_a.join(pool_guid.to_hex()));
+    create_or_ensure_config_img(&cfg_a).unwrap();
+    let (_, d0_off, d0_p2_len) = d0_p2.unwrap();
+    let (_, p0_off, p0_p2_len) = p0_p2.unwrap();
+    smol::block_on(ConfigMirror::format(
+        vec![
+            (
+                FileDev::open(&d0, true)
+                    .unwrap()
+                    .slice(d0_off, d0_p2_len)
+                    .unwrap(),
+                ReplicaId::Disk(MetaPartUuid::try_from(d0_mu).unwrap()),
+            ),
+            (
+                FileDev::open(&p0, true)
+                    .unwrap()
+                    .slice(p0_off, p0_p2_len)
+                    .unwrap(),
+                ReplicaId::Disk(MetaPartUuid::try_from(p0_mu).unwrap()),
+            ),
+            (FileDev::open(&cfg_a, true).unwrap(), ReplicaId::Host(0)),
+        ],
+        meta,
+    ))
+    .unwrap();
+
+    // Case 1: `host_a` has pre-existing valid `config.img`; `host_b` is empty.
+    // Inject a concurrent seqno bump via `PHASE1_AFTER_HOOK` so Phase 2 creates
+    // `host_b/<guid>/config.img` at `resolve.rs:461` and then fails on `ConfigDrift`.
+    let cfg_b = host_config_path(&host_b.join(pool_guid.to_hex()));
+    assert!(!cfg_b.exists());
+    let d0_hook = d0.clone();
+    let p0_hook = p0.clone();
+    let cfg_a_hook = cfg_a.clone();
+    let expected_pg = PoolGuid::try_from(pool_guid).unwrap();
+    PHASE1_AFTER_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            let (mut m, _) = smol::block_on(ConfigMirror::assemble(
+                vec![
+                    (
+                        FileDev::open(&d0_hook, true)
+                            .unwrap()
+                            .slice(d0_off, d0_p2_len)
+                            .unwrap(),
+                        ReplicaId::Disk(MetaPartUuid::try_from(d0_mu).unwrap()),
+                    ),
+                    (
+                        FileDev::open(&p0_hook, true)
+                            .unwrap()
+                            .slice(p0_off, p0_p2_len)
+                            .unwrap(),
+                        ReplicaId::Disk(MetaPartUuid::try_from(p0_mu).unwrap()),
+                    ),
+                    (
+                        FileDev::open(&cfg_a_hook, true).unwrap(),
+                        ReplicaId::Host(0),
+                    ),
+                ],
+                Some(&expected_pg),
+            ))
+            .unwrap();
+            smol::block_on(m.update(|meta| {
+                meta.expected_host_replicas = 3;
+            }))
+            .unwrap();
+        }));
+    });
+
+    let mut opts = OpenPoolOptions::for_pool("rollbackpool");
+    opts.host_config_dirs = vec![host_a.clone(), host_b.clone()];
+    opts.auto_scan_when_empty = false;
+    let err = open_offline_pool(&[d0.clone(), p0.clone()], &opts)
+        .err()
+        .expect("injected Phase-2 config drift must fail");
+    assert!(
+        matches!(
+            err.downcast_ref::<AssembleError>(),
+            Some(AssembleError::ConfigDrift { .. })
+        ),
+        "expected ConfigDrift, got: {err:#}"
+    );
+    assert!(
+        !cfg_b.exists() && !cfg_b.parent().unwrap().exists(),
+        "Phase-2 failure must roll back newly created host_b config.img and pool dir"
+    );
+    assert!(
+        read_verified_config_img(&cfg_a).is_some(),
+        "pre-existing host_a config.img must remain intact"
+    );
+
+    // Case 2: Foreign boot (`allow_foreign = true`) with empty `host_b` that fails in
+    // `assemble_for_daemon` (missing parity without `--allow-degraded`) must also roll back
+    // newly created `host_b/<guid>/config.img`, leaving locality `Foreign`.
+    let reactor = Rc::new(UringReactor::new(16).unwrap());
+    let mut foreign_opts = OpenPoolOptions::for_pool("rollbackpool");
+    foreign_opts.host_config_dirs = vec![host_b.clone()];
+    foreign_opts.allow_foreign = true;
+    foreign_opts.allow_degraded = false;
+    foreign_opts.auto_scan_when_empty = false;
+    let deg_err = assemble_for_daemon(std::slice::from_ref(&d0), &foreign_opts, &reactor)
+        .err()
+        .expect("missing parity without allow_degraded must fail");
+    assert!(
+        matches!(
+            deg_err.downcast_ref::<AssembleError>(),
+            Some(AssembleError::DegradedRequiresFlag { role: "parity", .. })
+        ),
+        "expected DegradedRequiresFlag, got: {deg_err:#}"
+    );
+    assert!(
+        !cfg_b.exists() && !cfg_b.parent().unwrap().exists(),
+        "assemble_for_daemon failure must roll back newly created config.img"
+    );
+    assert_eq!(
+        classify_pool_locality(pool_guid, &[host_b]),
+        PoolLocality::Foreign
+    );
+    reactor.cancel_and_drain();
 }

@@ -114,11 +114,15 @@ impl IpcHandler for PeekEventsTestHandler {
                 samples: self.peek.telemetry_history(since_uptime_ms, limit),
             }),
             RpcRequest::Scrub { verify_only } => HandlerAction::Reply(RpcResponse::Accepted {
-                job: Some(if verify_only {
-                    OpKind::Verify
-                } else {
-                    OpKind::Scrub
-                }),
+                job: Some(ferraid_proto::rpc::JobHandle::new(
+                    if verify_only {
+                        OpKind::Verify
+                    } else {
+                        OpKind::Scrub
+                    },
+                    self.peek.boot_id(),
+                    2,
+                )),
             }),
             other => HandlerAction::Reply(RpcResponse::Error {
                 code: RpcErrorCode::InvalidRequest,
@@ -143,11 +147,15 @@ fn test_handler(req: RpcRequest) -> RpcResponse {
             samples: Vec::new(),
         },
         RpcRequest::Scrub { verify_only } => RpcResponse::Accepted {
-            job: Some(if verify_only {
-                OpKind::Verify
-            } else {
-                OpKind::Scrub
-            }),
+            job: Some(ferraid_proto::rpc::JobHandle::new(
+                if verify_only {
+                    OpKind::Verify
+                } else {
+                    OpKind::Scrub
+                },
+                1,
+                if verify_only { 3 } else { 2 },
+            )),
         },
         RpcRequest::JobControl { .. } | RpcRequest::Stop { .. } => RpcResponse::Ok,
         RpcRequest::PreviewPlan { action } => RpcResponse::Plan(ActionPlan {
@@ -254,8 +262,16 @@ fn refuses_to_bind_over_a_live_socket() {
 fn connection_refused_when_no_server() {
     let path = sock_path("absent");
     assert!(!path.exists());
-    assert!(request(&path, &RpcRequest::Ping).is_err());
-    assert!(IpcClient::connect(&path).is_err());
+    let req_err = request(&path, &RpcRequest::Ping).unwrap_err();
+    assert!(
+        matches!(&req_err, RpcClientError::NotRunning { path: p, .. } if p == &path),
+        "expected NotRunning for {path:?}, got {req_err:?}"
+    );
+    let conn_err = IpcClient::connect(&path).unwrap_err();
+    assert!(
+        matches!(&conn_err, RpcClientError::NotRunning { path: p, .. } if p == &path),
+        "expected NotRunning for {path:?}, got {conn_err:?}"
+    );
 }
 
 #[test]
@@ -329,6 +345,34 @@ fn version_mismatch_returns_unsupported_version_before_payload_decode() {
     ));
 
     server.shutdown().unwrap();
+
+    // Client must also reject mismatched response `protocol_version: 99` as RpcClientError::Protocol.
+    let fake_path = sock_path("resp_version");
+    let _ = std::fs::remove_file(&fake_path);
+    let listener = UnixListener::bind(&fake_path).unwrap();
+    let srv_thread = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let mut wire = WireResponse::new(Some(1), RpcResponse::Pong);
+        wire.protocol_version = 99;
+        let mut payload = serde_json::to_vec(&wire).unwrap();
+        payload.push(b'\n');
+        let mut writer = stream;
+        writer.write_all(&payload).unwrap();
+        writer.flush().unwrap();
+    });
+    let client_err = request(&fake_path, &RpcRequest::Ping).unwrap_err();
+    srv_thread.join().unwrap();
+    let _ = std::fs::remove_file(&fake_path);
+    assert!(
+        matches!(
+            &client_err,
+            RpcClientError::Protocol(msg) if msg.contains("99") && msg.contains(&PROTOCOL_VERSION.to_string())
+        ),
+        "expected RpcClientError::Protocol mentioning version mismatch, got {client_err:?}"
+    );
 }
 
 #[test]
@@ -391,19 +435,31 @@ fn two_socket_permissions_and_shutdown_cleanup() {
 
     // 4. Rejects identical admin and mon socket paths.
     let dup_path = sock_path("dup");
-    assert!(serve(&dup_path, Some((&dup_path, None)), FnHandler(test_handler)).is_err());
+    let dup_err = serve(&dup_path, Some((&dup_path, None)), FnHandler(test_handler))
+        .err()
+        .expect("identical admin and mon socket paths must fail");
+    assert!(
+        format!("{dup_err:#}").contains("must be distinct"),
+        "unexpected duplicate-path error: {dup_err:#}"
+    );
 
     // 5. Partial bind failure (mon_sock already live) rolls back newly bound admin_sock.
     let existing_mon = sock_path("existing_mon");
     let live_srv = serve_fn(&existing_mon, test_handler).unwrap();
     let rollback_admin = sock_path("rollback_admin");
+    let rollback_err = serve(
+        &rollback_admin,
+        Some((&existing_mon, None)),
+        FnHandler(test_handler),
+    )
+    .err()
+    .expect("live mon_sock must fail partial bind");
     assert!(
-        serve(
-            &rollback_admin,
-            Some((&existing_mon, None)),
-            FnHandler(test_handler)
-        )
-        .is_err()
+        matches!(
+            rollback_err.downcast_ref::<IpcBindError>(),
+            Some(IpcBindError::AlreadyServed { path }) if path == &existing_mon
+        ),
+        "expected IpcBindError::AlreadyServed for {existing_mon:?}, got: {rollback_err:#}"
     );
     assert!(!rollback_admin.exists());
     live_srv.shutdown().unwrap();
@@ -590,9 +646,7 @@ fn independent_connection_limits_for_admin_and_observer() {
     ));
     assert!(matches!(
         request(&admin_sock, &RpcRequest::Scrub { verify_only: false }).unwrap(),
-        RpcResponse::Accepted {
-            job: Some(OpKind::Scrub)
-        }
+        RpcResponse::Accepted { job: Some(job) } if job.kind == OpKind::Scrub && job.job_id >= 1
     ));
 
     // Wake all 48 observer waiters and verify they drain cleanly.
@@ -698,8 +752,12 @@ fn connect_read_only_and_request_read_only_fallback() {
         RpcResponse::Status(_)
     ));
 
-    // 3. When non-root, PermissionDenied on admin_sock falls back to mon_sock.
-    if std::fs::metadata(&mon_sock).unwrap().uid() != 0 {
+    let missing_mon = sock_path("ro_missing_mon");
+
+    // 3. When non-root, PermissionDenied on admin_sock falls back to mon_sock,
+    //    and preserves PermissionDenied when mon_sock is missing.
+    // Safety: `geteuid()` has no preconditions or side effects.
+    if unsafe { libc::geteuid() } != 0 {
         let locked_dir =
             std::env::temp_dir().join(format!("ferraid_ro_locked_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&locked_dir);
@@ -723,12 +781,38 @@ fn connect_read_only_and_request_read_only_fallback() {
             request_read_only(&blocked_admin, &mon_sock, &RpcRequest::Ping).unwrap(),
             RpcResponse::Pong
         ));
+
+        let perm_err = IpcClient::connect_read_only(&blocked_admin, &missing_mon).unwrap_err();
+        assert!(
+            matches!(
+                &perm_err,
+                RpcClientError::PermissionDenied { path, .. } if path == &blocked_admin
+            ),
+            "expected PermissionDenied on {blocked_admin:?} when mon_sock is missing, got {perm_err:?}"
+        );
+        let req_perm_err =
+            request_read_only(&blocked_admin, &missing_mon, &RpcRequest::Ping).unwrap_err();
+        assert!(
+            matches!(
+                &req_perm_err,
+                RpcClientError::PermissionDenied { path, .. } if path == &blocked_admin
+            ),
+            "expected PermissionDenied on {blocked_admin:?}, got {req_perm_err:?}"
+        );
     }
 
-    // 4. Both sockets missing -> error.
-    let missing_mon = sock_path("ro_missing_mon");
-    assert!(IpcClient::connect_read_only(&missing_admin, &missing_mon).is_err());
-    assert!(request_read_only(&missing_admin, &missing_mon, &RpcRequest::Ping).is_err());
+    // 4. Both sockets missing -> NotRunning.
+    let conn_missing = IpcClient::connect_read_only(&missing_admin, &missing_mon).unwrap_err();
+    assert!(
+        matches!(&conn_missing, RpcClientError::NotRunning { path, .. } if path == &missing_mon),
+        "expected NotRunning for {missing_mon:?}, got {conn_missing:?}"
+    );
+    let req_missing =
+        request_read_only(&missing_admin, &missing_mon, &RpcRequest::Ping).unwrap_err();
+    assert!(
+        matches!(&req_missing, RpcClientError::NotRunning { path, .. } if path == &missing_mon),
+        "expected NotRunning for {missing_mon:?}, got {req_missing:?}"
+    );
 
     server.shutdown().unwrap();
 }
@@ -1241,8 +1325,14 @@ fn typed_ipc_client_methods_and_error_variants() {
     client.ping().unwrap();
     let info = client.status().unwrap();
     assert_eq!(info.status.array_name, "arr");
-    assert_eq!(client.scrub(false).unwrap(), Some(OpKind::Scrub));
-    assert_eq!(client.scrub(true).unwrap(), Some(OpKind::Verify));
+    assert_eq!(
+        client.scrub(false).unwrap(),
+        ferraid_proto::rpc::JobHandle::new(OpKind::Scrub, 1, 2)
+    );
+    assert_eq!(
+        client.scrub(true).unwrap(),
+        ferraid_proto::rpc::JobHandle::new(OpKind::Verify, 1, 3)
+    );
     client.job_control(OpKind::Scrub, JobAction::Pause).unwrap();
     client.stop(false, 1000).unwrap();
 
@@ -1536,11 +1626,15 @@ mod multiclient_stress {
 
             match req {
                 RpcRequest::Scrub { verify_only } => HandlerAction::Reply(RpcResponse::Accepted {
-                    job: Some(if verify_only {
-                        OpKind::Verify
-                    } else {
-                        OpKind::Scrub
-                    }),
+                    job: Some(ferraid_proto::rpc::JobHandle::new(
+                        if verify_only {
+                            OpKind::Verify
+                        } else {
+                            OpKind::Scrub
+                        },
+                        BOOT_ID,
+                        2,
+                    )),
                 }),
                 RpcRequest::JobControl { .. } | RpcRequest::Stop { .. } => {
                     HandlerAction::Reply(RpcResponse::Ok)
@@ -1596,18 +1690,15 @@ mod multiclient_stress {
             (RpcRequest::Events { .. }, RpcResponse::Events { boot_id, .. }) => {
                 assert_eq!(*boot_id, BOOT_ID);
             }
-            (
-                RpcRequest::Scrub { verify_only },
-                RpcResponse::Accepted {
-                    job: Some(job_kind),
-                },
-            ) => {
+            (RpcRequest::Scrub { verify_only }, RpcResponse::Accepted { job: Some(handle) }) => {
                 let want = if *verify_only {
                     OpKind::Verify
                 } else {
                     OpKind::Scrub
                 };
-                assert_eq!(*job_kind, want);
+                assert_eq!(handle.kind, want);
+                assert_eq!(handle.boot_id, BOOT_ID);
+                assert!(handle.job_id >= 1);
             }
             (RpcRequest::JobControl { .. }, RpcResponse::Ok) => {}
             (RpcRequest::PreviewPlan { .. }, RpcResponse::Plan(plan)) => {

@@ -17,10 +17,10 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use ferraid_core::array::{ArrayCore, DiskHealth};
+use ferraid_core::array::{ArrayCore, ArrayError, DiskHealth};
 use ferraid_core::blockdev::AlignedBuf;
 use ferraid_core::disk_ref::DiskRef;
-use ferraid_core::intent::IntentLog;
+use ferraid_core::intent::{IntentError, IntentLog};
 use ferraid_sim::testkit::{self, RigParams, SimRig, drive, intent_dev_len, power_cut_all};
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, sim_test_seed, substream};
 use rand::Rng;
@@ -1113,4 +1113,127 @@ fn recover_settle_degrades_on_fatal_parity_intent_error() {
             assert!(log.was_clean_shutdown());
         });
     }
+}
+
+#[test]
+fn settle_and_clear_idle_handle_fatal_and_transient_intent_errors() {
+    let _seed = sim_test_seed("settle_and_clear_idle_handle_fatal_and_transient_intent_errors");
+    let master = _seed.get();
+    let lens = lens_2();
+    let mut exe = SimExecutor::from_seed(master);
+    let rig = {
+        let l = lens.clone();
+        drive(&mut exe, async move {
+            SimRig::build(master, &l, 2, params())
+                .await
+                .expect("rig built")
+        })
+    };
+
+    // Dirty region 0 and verify transient clear_dirty error in clear_idle propagates.
+    {
+        let core = rig.core.clone();
+        drive(&mut exe, async move {
+            write_lane(&core, master, "ci-r0", 0, 0, None).await;
+        });
+    }
+    rig.intents[0].set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: true });
+    {
+        let core = rig.core.clone();
+        let err = drive(&mut exe, async move { core.clear_idle(DWELL, DWELL).await }).unwrap_err();
+        assert!(
+            matches!(err, ArrayError::Intent(IntentError::Dev(e)) if !e.is_fatal()),
+            "expected transient IntentError::Dev from clear_idle: {err:?}"
+        );
+    }
+    assert!(
+        rig.core
+            .health()
+            .contains(&(DiskRef::Parity(0), DiskHealth::Healthy))
+    );
+
+    // Transient clear_dirty error in settle also propagates without failing parity[0].
+    {
+        let core = rig.core.clone();
+        let err = drive(&mut exe, async move { core.settle().await }).unwrap_err();
+        assert!(
+            matches!(err, ArrayError::Intent(IntentError::Dev(e)) if !e.is_fatal()),
+            "expected transient IntentError::Dev from settle clear_dirty: {err:?}"
+        );
+    }
+    assert!(
+        rig.core
+            .health()
+            .contains(&(DiskRef::Parity(0), DiskHealth::Healthy))
+    );
+
+    // Clear dirty bits via clear_idle (leaving clean_shutdown == false), then test
+    // transient and fatal set_clean_shutdown errors in settle().
+    rig.intents[0].clear_faults();
+    {
+        let core = rig.core.clone();
+        let cleared = drive(&mut exe, async move {
+            core.clear_idle(DWELL * 2, DWELL).await.unwrap()
+        });
+        assert_eq!(cleared, 1);
+    }
+    rig.intents[0].set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: true });
+    {
+        let core = rig.core.clone();
+        let err = drive(&mut exe, async move { core.settle().await }).unwrap_err();
+        assert!(
+            matches!(err, ArrayError::Intent(IntentError::Dev(e)) if !e.is_fatal()),
+            "expected transient IntentError::Dev from settle set_clean_shutdown: {err:?}"
+        );
+    }
+    assert!(
+        rig.core
+            .health()
+            .contains(&(DiskRef::Parity(0), DiskHealth::Healthy))
+    );
+
+    // Fatal set_clean_shutdown degrades parity[0] and succeeds on parity[1].
+    rig.intents[0].set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
+    {
+        let core = rig.core.clone();
+        drive(&mut exe, async move { core.settle().await }).unwrap();
+    }
+    let health = rig.core.health();
+    assert!(health.contains(&(DiskRef::Parity(0), DiskHealth::Failed)));
+    assert!(health.contains(&(DiskRef::Parity(1), DiskHealth::Healthy)));
+    {
+        let i1 = rig.intents[1].clone();
+        drive(&mut exe, async move {
+            assert!(IntentLog::open(i1).await.unwrap().was_clean_shutdown());
+        });
+    }
+
+    // Fatal clear_dirty inside clear_idle degrades parity[0] and clears parity[1].
+    let mut exe2 = SimExecutor::from_seed(master ^ 0x55);
+    let rig2 = {
+        let l = lens.clone();
+        drive(&mut exe2, async move {
+            SimRig::build(master ^ 0x55, &l, 2, params())
+                .await
+                .expect("rig2 built")
+        })
+    };
+    {
+        let core = rig2.core.clone();
+        drive(&mut exe2, async move {
+            write_lane(&core, master ^ 0x55, "ci-fatal-r0", 0, 0, None).await;
+        });
+    }
+    rig2.intents[0].set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
+    let cleared = {
+        let core = rig2.core.clone();
+        drive(&mut exe2, async move {
+            core.clear_idle(DWELL, DWELL).await.unwrap()
+        })
+    };
+    assert_eq!(cleared, 1);
+    let health2 = rig2.core.health();
+    assert!(health2.contains(&(DiskRef::Parity(0), DiskHealth::Failed)));
+    assert!(health2.contains(&(DiskRef::Parity(1), DiskHealth::Healthy)));
+    assert!(rig2.core.dirty_region_union().is_empty());
 }

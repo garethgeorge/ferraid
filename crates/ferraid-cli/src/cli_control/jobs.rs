@@ -9,7 +9,7 @@ use ferraid_control::control::pool_service::{CliExitError, KnownPool, resolve_li
 use ferraid_core::array::OpKind;
 use ferraid_datapath::disk::pool_lock::resolve_run_dir;
 use ferraid_proto::rpc::JobAction;
-use ferraid_proto::status::{CompletedJob, JobOutcome, JobTerminalState};
+use ferraid_proto::status::{CompletedJob, JobHandle, JobOutcome, JobTerminalState};
 
 use crate::cli::PlanConfirmArgs;
 use crate::output::CommandOutcome;
@@ -87,9 +87,21 @@ pub(crate) fn cmd_scrub_with_interval(
     let run_dir = resolve_run_dir(run_dir);
     let target = resolve_live_pool(pool, true, &run_dir, host_config_dirs)?;
 
-    IpcClient::new(&target.admin_sock).scrub(verify_only)?;
+    let op_kind = if verify_only {
+        OpKind::Verify
+    } else {
+        OpKind::Scrub
+    };
+    let handle = IpcClient::new(&target.admin_sock).scrub(verify_only)?;
+    if handle.kind != op_kind {
+        bail!(
+            "daemon accepted unexpected job kind {} (expected {})",
+            handle.kind.name(),
+            op_kind.name()
+        );
+    }
 
-    let op_word = if verify_only { "verify" } else { "scrub" };
+    let op_word = op_kind.name();
     if no_wait {
         let human = format!(
             "{op_word} started on pool '{}'\n\
@@ -102,6 +114,8 @@ pub(crate) fn cmd_scrub_with_interval(
                 "pool": target.pool_name,
                 "array_guid": target.pool_guid.to_hex(),
                 "job": op_word,
+                "boot_id": handle.boot_id,
+                "job_id": handle.job_id,
                 "waited": false,
             }),
         );
@@ -115,15 +129,10 @@ pub(crate) fn cmd_scrub_with_interval(
         );
     }
 
-    let op_kind = if verify_only {
-        OpKind::Verify
-    } else {
-        OpKind::Scrub
-    };
     let (completed, _granule_size) = poll_socket_job_with_interval(
         &target.admin_sock,
         &target.mon_sock,
-        op_kind,
+        handle,
         style,
         !json,
         interval,
@@ -151,6 +160,8 @@ pub(crate) fn cmd_scrub_with_interval(
                     "pool": target.pool_name,
                     "array_guid": target.pool_guid.to_hex(),
                     "job": "verify",
+                    "boot_id": completed.boot_id,
+                    "job_id": completed.job_id,
                     "waited": true,
                     "terminal": completed.terminal,
                     "checked_granules": report.progress.total,
@@ -180,6 +191,8 @@ pub(crate) fn cmd_scrub_with_interval(
                     "pool": target.pool_name,
                     "array_guid": target.pool_guid.to_hex(),
                     "job": "scrub",
+                    "boot_id": completed.boot_id,
+                    "job_id": completed.job_id,
                     "waited": true,
                     "terminal": completed.terminal,
                     "checked_granules": report.progress.total,
@@ -240,50 +253,36 @@ pub fn cmd_job_control(
 
 // ---- Shared socket job polling & online mutations --------------------------
 
-fn poll_socket_job_with_interval(
+pub(super) fn poll_socket_job_with_interval(
     admin_sock: &Path,
     mon_sock: &Path,
-    op_kind: OpKind,
+    handle: JobHandle,
     style: RenderStyle,
     emit_progress: bool,
     interval: Duration,
 ) -> Result<(CompletedJob, u64)> {
-    let granule_size = fetch_status_watch(admin_sock, mon_sock)?
-        .status
-        .granule_size;
-    let mut reporter =
-        emit_progress.then(|| ProgressReporter::with_style(op_kind.name(), granule_size, style));
-    let completed = loop {
-        if !interval.is_zero() {
-            std::thread::sleep(interval);
-        }
-        let info = match fetch_status_watch(admin_sock, mon_sock) {
-            Ok(i) => i,
-            Err(e) => {
-                if let Some(rep) = reporter.as_mut() {
-                    rep.finish();
-                }
-                return Err(e);
+    let mut reporter: Option<ProgressReporter> = None;
+    let res = ferraid_datapath::ublk::array_target::poll_job_to_completion(
+        handle,
+        interval,
+        || {
+            let info = fetch_status_watch(admin_sock, mon_sock, handle.boot_id)?;
+            Ok((info.boot_id, info.status))
+        },
+        |op, granule_size| {
+            if emit_progress {
+                reporter
+                    .get_or_insert_with(|| {
+                        ProgressReporter::with_style(handle.kind.name(), granule_size, style)
+                    })
+                    .update(op.progress());
             }
-        };
-        if let Some(op) = info.status.op(op_kind) {
-            if let Some(rep) = reporter.as_mut() {
-                rep.update(op.progress());
-            }
-            continue;
-        }
-        if let Some(rep) = reporter.as_mut() {
-            rep.finish();
-        }
-        match info.status.last_job(op_kind).cloned() {
-            Some(last) => break last,
-            None => bail!(
-                "{} ended without a summary (see the daemon log)",
-                op_kind.name()
-            ),
-        }
-    };
-    Ok((completed, granule_size))
+        },
+    );
+    if let Some(rep) = reporter.as_mut() {
+        rep.finish();
+    }
+    res
 }
 
 fn rebuild_summary_json(completed: &CompletedJob, granule_size: u64) -> serde_json::Value {
@@ -309,6 +308,7 @@ pub(super) fn finish_online_rebuild_with_interval(
     target: &KnownPool,
     disk: &str,
     new_dev: Option<&Path>,
+    handle: JobHandle,
     no_wait: bool,
     plan_args: PlanConfirmArgs,
     interval: Duration,
@@ -318,6 +318,7 @@ pub(super) fn finish_online_rebuild_with_interval(
         target,
         disk,
         new_dev,
+        handle,
         no_wait,
         plan_args,
         &mut stdout,
@@ -325,10 +326,12 @@ pub(super) fn finish_online_rebuild_with_interval(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn finish_online_rebuild_with_io_and_interval<W: std::io::Write>(
     target: &KnownPool,
     disk: &str,
     new_dev: Option<&Path>,
+    handle: JobHandle,
     no_wait: bool,
     plan_args: PlanConfirmArgs,
     pre_out: &mut W,
@@ -339,6 +342,8 @@ pub(super) fn finish_online_rebuild_with_io_and_interval<W: std::io::Write>(
         "array_guid": target.pool_guid.to_hex(),
         "disk": disk,
         "job": "rebuild",
+        "boot_id": handle.boot_id,
+        "job_id": handle.job_id,
         "waited": !no_wait,
     });
     if let Some(dev) = new_dev {
@@ -376,7 +381,7 @@ pub(super) fn finish_online_rebuild_with_io_and_interval<W: std::io::Write>(
     let (completed, granule_size) = poll_socket_job_with_interval(
         &target.admin_sock,
         &target.mon_sock,
-        OpKind::Rebuild,
+        handle,
         plan_args.style,
         !plan_args.json,
         interval,

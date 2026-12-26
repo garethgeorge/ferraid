@@ -20,7 +20,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use ferraid_core::array::{ArrayCore, ArrayError, DiskHealth};
-use ferraid_core::blockdev::AlignedBuf;
+use ferraid_core::blockdev::{AlignedBuf, DevError};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_sim::testkit::{self, RigParams, SimRig, drive};
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, sim_test_seed, substream};
@@ -143,7 +143,16 @@ fn rebuild_spare_fatal_fails_spare_and_fresh_replace_succeeds() {
         let core = rig.core.clone();
         drive(&mut exe, async move {
             let err = core.rebuild_step(4).await;
-            assert!(err.is_err(), "rebuild step must surface the fatal error");
+            assert!(
+                matches!(
+                    err,
+                    Err(ArrayError::Dev(DevError::Io {
+                        transient: false,
+                        ..
+                    }))
+                ),
+                "rebuild step must surface the fatal error: {err:?}"
+            );
         });
     }
     // The spare marked itself Failed (re-enabling replace)...
@@ -156,7 +165,7 @@ fn rebuild_spare_fatal_fails_spare_and_fresh_replace_succeeds() {
         drive(&mut exe, async move {
             let err = core.rebuild_step(1).await;
             assert!(
-                matches!(err, Err(ArrayError::Geometry(_))),
+                matches!(err, Err(ArrayError::Geometry("no rebuild in progress"))),
                 "stale rebuild state must be dropped: {err:?}"
             );
         });
@@ -333,7 +342,16 @@ fn scrub_fatal_error_fails_disk_and_aborts() {
         let core = rig.core.clone();
         drive(&mut exe, async move {
             let err = core.scrub_step(8).await;
-            assert!(err.is_err(), "scrub must abort on a fatal error");
+            assert!(
+                matches!(
+                    err,
+                    Err(ArrayError::Dev(DevError::Io {
+                        transient: false,
+                        ..
+                    }))
+                ),
+                "scrub must abort on a fatal error: {err:?}"
+            );
         });
     }
     let health = rig.core.health();

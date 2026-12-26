@@ -404,6 +404,12 @@ pub enum PoolCommand {
         /// Preserve existing parity epochs instead of forcing full parity resync.
         #[arg(long)]
         trust_existing_parity: bool,
+        /// Rename the pool during import (required when a local pool already uses this name).
+        #[arg(long, value_name = "NEW_NAME")]
+        rename: Option<String>,
+        /// Overwrite existing corrupt or empty local `config.img` from verified disk replicas.
+        #[arg(long)]
+        force: bool,
         #[command(flatten)]
         confirm: ConfirmArgs,
     },
@@ -897,12 +903,16 @@ fn dispatch_inner(
                 device,
                 scan_dir,
                 trust_existing_parity,
+                rename,
+                force,
                 confirm,
             } => crate::cli_offline::cmd_pool_import(
                 &pool_or_guid,
                 &device,
                 scan_dir,
                 trust_existing_parity,
+                rename.as_deref(),
+                force,
                 &host_config_dirs,
                 run_dir.as_deref(),
                 confirm.into_confirm(output),
@@ -1523,17 +1533,31 @@ mod tests {
 
     #[test]
     fn parse_disk_and_internal_namespaces() {
-        assert!(
-            Cli::try_parse_from([
-                "ferraid",
-                "pool",
-                "import",
-                "tank",
-                "--trust-existing-parity",
-                "--dry-run"
-            ])
-            .is_ok()
-        );
+        let imp_cli = Cli::try_parse_from([
+            "ferraid",
+            "pool",
+            "import",
+            "tank",
+            "--trust-existing-parity",
+            "--rename",
+            "tank2",
+            "--force",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert!(matches!(
+            imp_cli.command,
+            Command::Pool {
+                action: PoolCommand::Import {
+                    ref pool_or_guid,
+                    trust_existing_parity: true,
+                    rename: Some(ref new_name),
+                    force: true,
+                    confirm: ConfirmArgs { dry_run: true, .. },
+                    ..
+                }
+            } if pool_or_guid == "tank" && new_name == "tank2"
+        ));
         assert!(
             Cli::try_parse_from(["ferraid", "pool", "import", "tank", "--assume-clean"]).is_err()
         );
@@ -1642,7 +1666,6 @@ mod tests {
         ));
         // Verbs that do NOT consume `--force` must reject it at parse time (`P2-K7`).
         for bad_force in [
-            vec!["ferraid", "pool", "import", "tank", "--force"],
             vec!["ferraid", "pool", "rename", "tank", "vault", "--force"],
             vec!["ferraid", "pool", "recover", "tank", "--force"],
             vec!["ferraid", "disk", "fail", "tank", "d0", "--force"],

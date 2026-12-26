@@ -792,7 +792,11 @@ fn sample_rpc_payloads() -> Vec<Vec<u8>> {
         RpcResponse::Pong,
         RpcResponse::Status(status_sample),
         RpcResponse::Accepted {
-            job: Some(ferraid_core::array::OpKind::Scrub),
+            job: Some(ferraid_proto::rpc::JobHandle::new(
+                ferraid_core::array::OpKind::Scrub,
+                99,
+                2,
+            )),
         },
         RpcResponse::Ok,
         RpcResponse::Error {

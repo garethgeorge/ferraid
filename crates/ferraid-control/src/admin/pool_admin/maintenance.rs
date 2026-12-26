@@ -12,7 +12,8 @@ use ferraid_datapath::disk::device::{
     open_exclusive_backing, open_inspect_backing,
 };
 use ferraid_datapath::disk::host_config::{
-    matches_pool_selector, resolve_host_config_dirs, scan_host_configs_in_dirs,
+    find_host_pool_name_collision, matches_pool_selector, resolve_host_config_dirs,
+    scan_host_configs_in_dirs,
 };
 use ferraid_datapath::disk::member_format::{WipeScope, wipe_member_slices_locked};
 use ferraid_datapath::disk::planner::PlanCas;
@@ -86,15 +87,11 @@ pub fn rename_pool_offline_with_cas(
         });
     }
     let target = PoolName::new(new_name).context("invalid new pool name")?;
-    if let Some((_, existing)) = scan_host_configs_in_dirs(host_config_dirs)
-        .into_iter()
-        .find(|(_, page)| {
-            page.meta.array_name == target && page.meta.array_guid != lp.meta.array_guid
-        })
+    if let Some(existing_guid) =
+        find_host_pool_name_collision(host_config_dirs, &target, Some(lp.meta.array_guid))
     {
         bail!(
-            "cannot rename pool '{old_name}' to '{new_name}': another local pool already uses that name (guid {})",
-            existing.meta.array_guid
+            "cannot rename pool '{old_name}' to '{new_name}': another local pool already uses that name (guid {existing_guid})"
         );
     }
     let (seqno, _) =

@@ -735,14 +735,15 @@ pub fn fuzz_config_2pc_one(seed: u64, profile: FuzzProfile) -> Result<Config2pcS
                     let r = m.update_reporting_failed(|doc| doc.array_name = n).await;
                     (m, r)
                 });
-                match res {
-                    Err((Some(rep), _)) if armed_multi || rep == expected_victim => {}
-                    other => {
-                        return Err(fail(format!(
-                            "round {round} expected failed replica {expected_victim:?}, got {other:?}"
-                        )));
-                    }
-                }
+                let reported_victim = res
+                    .failed()
+                    .iter()
+                    .find_map(|(rep, _)| (*rep).filter(|r| armed_multi || *r == expected_victim));
+                let Some(reported_victim) = reported_victim else {
+                    return Err(fail(format!(
+                        "round {round} expected failed replica {expected_victim:?}, got {res:?}"
+                    )));
+                };
                 committed_seqno = committed_seqno.max(surviving.seqno());
                 clear_all_faults(&disks, &hosts);
 
@@ -753,10 +754,7 @@ pub fn fuzz_config_2pc_one(seed: u64, profile: FuzzProfile) -> Result<Config2pcS
                 let mut dropped_any = false;
                 let total_remaining = surviving.disk_count() + surviving.host_count();
                 if (!transient || armed_multi) && total_remaining >= 2 && rng.random_bool(0.6) {
-                    let failed_idx = match res {
-                        Err((Some(rep), _)) => rep.index,
-                        _ => expected_victim.index,
-                    };
+                    let failed_idx = reported_victim.index;
                     if let ReplicaId::Host(_) = expected_victim.id
                         && surviving.host_count() >= 2
                         && failed_idx >= disks.len()
@@ -794,7 +792,7 @@ pub fn fuzz_config_2pc_one(seed: u64, profile: FuzzProfile) -> Result<Config2pcS
                                 (m, r)
                             });
                             clear_all_faults(&disks, &hosts);
-                            if !matches!(r2, Err((Some(rep), _)) if rep.index == 1) {
+                            if !matches!(r2.failed(), [(Some(rep), _), ..] if rep.index == 1) {
                                 return Err(fail(format!(
                                     "round {round} chained fault expected failed replica index 1, got {r2:?}"
                                 )));
@@ -921,8 +919,10 @@ pub fn fuzz_config_2pc_one(seed: u64, profile: FuzzProfile) -> Result<Config2pcS
                             (m, r)
                         });
                         clear_all_faults(&disks, &hosts);
-                        if !matches!(r_a, Err((Some(rep), _)) if rep.index == 2 && rep.id == all_reps[2].1)
-                        {
+                        if !matches!(
+                            r_a.failed(),
+                            [(Some(rep), _), ..] if rep.index == 2 && rep.id == all_reps[2].1
+                        ) {
                             return Err(fail(format!(
                                 "round {round} vanish-rejoin reuse-seqno step 1 expected failed replica {:?} at index 2, got {r_a:?}",
                                 all_reps[2].1
@@ -945,8 +945,10 @@ pub fn fuzz_config_2pc_one(seed: u64, profile: FuzzProfile) -> Result<Config2pcS
                             (m, r)
                         });
                         clear_all_faults(&disks, &hosts);
-                        if !matches!(r_b, Err((Some(rep), _)) if rep.index == 1 && rep.id == all_reps[1].1)
-                        {
+                        if !matches!(
+                            r_b.failed(),
+                            [(Some(rep), _), ..] if rep.index == 1 && rep.id == all_reps[1].1
+                        ) {
                             return Err(fail(format!(
                                 "round {round} vanish-rejoin reuse-seqno step 3 expected failed replica {:?} at index 1, got {r_b:?}",
                                 all_reps[1].1
@@ -1014,8 +1016,10 @@ pub fn fuzz_config_2pc_one(seed: u64, profile: FuzzProfile) -> Result<Config2pcS
                             (m, r)
                         });
                         clear_all_faults(&disks, &hosts);
-                        if !matches!(r_a, Err((Some(rep), _)) if rep.index == 1 && rep.id == all_reps[1].1)
-                        {
+                        if !matches!(
+                            r_a.failed(),
+                            [(Some(rep), _), ..] if rep.index == 1 && rep.id == all_reps[1].1
+                        ) {
                             return Err(fail(format!(
                                 "round {round} vanish-rejoin step 1 expected failed replica {:?} at index 1, got {r_a:?}",
                                 all_reps[1].1

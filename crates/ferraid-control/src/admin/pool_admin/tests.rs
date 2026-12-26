@@ -346,13 +346,25 @@ fn import_pool_recovers_from_data_only_and_handles_assume_clean() {
         classify_pool_locality(created.array_guid, std::slice::from_ref(&new_host_clean)),
         PoolLocality::Foreign
     );
+    let foreign_err = open_pool_in(
+        "nomad",
+        &[d0.clone(), p0.clone()],
+        std::slice::from_ref(&new_host_clean),
+    )
+    .err()
+    .expect("opening unimported foreign pool must fail");
+    assert_eq!(
+        crate::control::errors::classify_error(&foreign_err).exit_class,
+        crate::control::errors::ExitClass::Conflict,
+        "err: {foreign_err:#}"
+    );
     assert!(
-        open_pool_in(
-            "nomad",
-            &[d0.clone(), p0.clone()],
-            std::slice::from_ref(&new_host_clean)
-        )
-        .is_err()
+        matches!(
+            foreign_err.downcast_ref::<ferraid_datapath::disk::assemble::AssembleError>(),
+            Some(ferraid_datapath::disk::assemble::AssembleError::ForeignPool { pool_guid, .. })
+                if *pool_guid == created.array_guid
+        ),
+        "expected AssembleError::ForeignPool, got: {foreign_err:#}"
     );
 
     let run_dir = dir.path().join("run");
@@ -1880,20 +1892,25 @@ fn add_with_unwritable_intent_dir_leaves_new_disk_untouched() {
     let blocked_intent = dir.path().join("blocked_intent");
     std::fs::write(&blocked_intent, b"not-a-dir").unwrap();
 
+    let add_err = add_data_disks_with_options(
+        "addstage",
+        &[d0, p0],
+        std::slice::from_ref(&d1_new),
+        &AddOptions {
+            data_init: DataInitMode::Fresh,
+            force: false,
+            host_config_dirs: vec![pools_dir],
+            intent_log_dir: Some(blocked_intent),
+            run_dir: Some(run_dir),
+        },
+    )
+    .err()
+    .expect("blocked intent_log_dir must fail");
     assert!(
-        add_data_disks_with_options(
-            "addstage",
-            &[d0, p0],
-            std::slice::from_ref(&d1_new),
-            &AddOptions {
-                data_init: DataInitMode::Fresh,
-                force: false,
-                host_config_dirs: vec![pools_dir],
-                intent_log_dir: Some(blocked_intent),
-                run_dir: Some(run_dir),
-            },
-        )
-        .is_err()
+        add_err
+            .chain()
+            .any(|c| c.downcast_ref::<std::io::Error>().is_some()),
+        "expected io::Error cause for blocked intent_log_dir, got: {add_err:#}"
     );
     assert_eq!(
         std::fs::read(&d1_new).unwrap(),
@@ -2294,6 +2311,8 @@ fn offline_mutations_refuse_orphaned_ublk_json_with_conflict() {
             &a_devs,
             None,
             false,
+            None,
+            false,
             std::slice::from_ref(&foreign_host),
             Some(&run_dir),
             None,
@@ -2368,4 +2387,565 @@ fn offline_mutations_refuse_orphaned_ublk_json_with_conflict() {
     )
     .unwrap();
     assert_eq!(reb.rebound[0].1.to_string(), b_moved_p1_uuid);
+}
+
+#[test]
+fn import_local_corrupt_refuses_without_force_and_repairs_with_force() {
+    use ferraid_datapath::disk::planner::{PlanCas, PlanError, derive_offline_plan};
+    use ferraid_datapath::disk::select::PoolSelectError;
+    use ferraid_proto::rpc::{ConfirmFlags, PlanAction};
+
+    let dir = tempdir();
+    let run_dir = dir.path().join("run");
+    let orig_host = dir.path().join("orig_host");
+    let corrupt_host = dir.path().join("corrupt_host");
+    let cas_corrupt_host = dir.path().join("cas_corrupt_host");
+    std::fs::create_dir_all(&run_dir).unwrap();
+
+    let [d0, p0]: [PathBuf; 2] = make_disks(dir.path(), &["d0.img", "p0.img"], DISK_LEN)
+        .try_into()
+        .unwrap();
+    let created = create_pool_in(
+        "corruptimp",
+        std::slice::from_ref(&d0),
+        std::slice::from_ref(&p0),
+        ConfigPlacement::All,
+        DataInitMode::Fresh,
+        &orig_host,
+    );
+    let devs = vec![d0.clone(), p0.clone()];
+
+    // Plant a 0-byte `config.img` at `corrupt_host/<guid>/config.img`.
+    let zero_cfg = host_config_path(&corrupt_host.join(created.array_guid.to_hex()));
+    std::fs::create_dir_all(zero_cfg.parent().unwrap()).unwrap();
+    std::fs::write(&zero_cfg, b"").unwrap();
+
+    assert_eq!(
+        classify_pool_locality(created.array_guid, std::slice::from_ref(&corrupt_host)),
+        PoolLocality::LocalCorrupt
+    );
+
+    // 1. `open_pool_in` (`allow_foreign = false`) refuses `LocalCorrupt`.
+    let open_err = open_pool_in("corruptimp", &devs, std::slice::from_ref(&corrupt_host))
+        .err()
+        .expect("open_pool_in must refuse LocalCorrupt");
+    assert!(
+        matches!(
+            open_err.downcast_ref::<PoolSelectError>(),
+            Some(PoolSelectError::Corrupt(_))
+        ),
+        "expected PoolSelectError::Corrupt, got: {open_err:#}"
+    );
+
+    // 2. `import` without `--force` refuses with a clear error explaining corrupt/empty config.img.
+    let err_no_force = import_pool(
+        "corruptimp",
+        &devs,
+        None,
+        false,
+        std::slice::from_ref(&corrupt_host),
+        Some(&run_dir),
+    )
+    .expect_err("import of LocalCorrupt without --force must fail");
+    assert!(
+        matches!(
+            err_no_force.downcast_ref::<PlanError>(),
+            Some(PlanError::MissingConfirmation(_))
+        ),
+        "expected PlanError::MissingConfirmation, got: {err_no_force:#}"
+    );
+    assert!(
+        format!("{err_no_force:#}").contains("corrupt or empty")
+            && format!("{err_no_force:#}").contains("--force"),
+        "got: {err_no_force:#}"
+    );
+    assert_eq!(
+        classify_pool_locality(created.array_guid, std::slice::from_ref(&corrupt_host)),
+        PoolLocality::LocalCorrupt
+    );
+
+    // 3. `import_pool_with_cas(..., force = true)` overwrites the 0-byte file from verified P2 replicas.
+    let rep = import_pool_with_cas(
+        "corruptimp",
+        &devs,
+        None,
+        false,
+        None,
+        true,
+        std::slice::from_ref(&corrupt_host),
+        Some(&run_dir),
+        None,
+    )
+    .expect("import with --force must repair LocalCorrupt");
+    assert!(!rep.was_foreign);
+    assert_eq!(rep.array_guid, created.array_guid);
+    assert_eq!(rep.seqno, 2);
+    assert_eq!(
+        classify_pool_locality(created.array_guid, std::slice::from_ref(&corrupt_host)),
+        PoolLocality::Local
+    );
+    let lp = open_pool_in("corruptimp", &devs, std::slice::from_ref(&corrupt_host)).unwrap();
+    assert_eq!(lp.seqno, 2);
+    drop(lp);
+
+    // 4. `PlanCas` carrying `confirm.force = true` also authorizes overwriting `LocalCorrupt`.
+    let zero_cfg_cas = host_config_path(&cas_corrupt_host.join(created.array_guid.to_hex()));
+    std::fs::create_dir_all(zero_cfg_cas.parent().unwrap()).unwrap();
+    std::fs::write(&zero_cfg_cas, b"").unwrap();
+    let action = PlanAction::PoolImport {
+        pool_or_guid: "corruptimp".into(),
+        assume_clean: false,
+        rename: None,
+    };
+    let derived = derive_offline_plan(&action, &devs, 2, Some(created.array_guid), 0).unwrap();
+    let cas = PlanCas::from_plan(
+        action,
+        devs.clone(),
+        Some(created.array_guid),
+        &derived.plan,
+        ConfirmFlags {
+            force: true,
+            ..Default::default()
+        },
+    );
+    let rep_cas = import_pool_with_cas(
+        "corruptimp",
+        &devs,
+        None,
+        false,
+        None,
+        false,
+        std::slice::from_ref(&cas_corrupt_host),
+        Some(&run_dir),
+        Some(&cas),
+    )
+    .expect("import with cas.confirm.force = true must repair LocalCorrupt");
+    assert_eq!(rep_cas.seqno, 3);
+    assert_eq!(
+        classify_pool_locality(created.array_guid, std::slice::from_ref(&cas_corrupt_host)),
+        PoolLocality::Local
+    );
+
+    // 5. Wrong-GUID `LocalCorrupt` carrying a HIGHER-seqno foreign `ConfigPage` in both A/B slots:
+    //    `import` without `--force` refuses; `import --force` scrubs BOTH slots so
+    //    `classify_pool_locality == Local` AND `scan_host_configs` returns the imported pool.
+    let wrong_host = dir.path().join("wrong_guid_host");
+    let other_host = dir.path().join("other_pool_host");
+    let [od0, op0]: [PathBuf; 2] = make_disks(dir.path(), &["od0.img", "op0.img"], DISK_LEN)
+        .try_into()
+        .unwrap();
+    let other = create_pool_in(
+        "otherpool",
+        std::slice::from_ref(&od0),
+        std::slice::from_ref(&op0),
+        ConfigPlacement::All,
+        DataInitMode::Fresh,
+        &other_host,
+    );
+    let other_cfg_src = host_config_path(&other_host.join(other.array_guid.to_hex()));
+    // Advance `otherpool` to seqno 10 (> corruptimp's seqno 3) so stale slot-1 survival would win `read_best(..., None)`.
+    {
+        let other_pg = PoolGuid::try_from(other.array_guid).unwrap();
+        let (mut om, _) = smol::block_on(ferraid_core::config_store::ConfigMirror::assemble(
+            vec![(
+                FileDev::open(&other_cfg_src, true).unwrap(),
+                ReplicaId::Host(0),
+            )],
+            Some(&other_pg),
+        ))
+        .unwrap();
+        for _ in 0..9 {
+            smol::block_on(om.update(|_| {})).unwrap();
+        }
+        assert_eq!(om.seqno(), 10);
+    }
+    let wrong_cfg = host_config_path(&wrong_host.join(created.array_guid.to_hex()));
+    std::fs::create_dir_all(wrong_cfg.parent().unwrap()).unwrap();
+    std::fs::copy(&other_cfg_src, &wrong_cfg).unwrap();
+
+    assert_eq!(
+        classify_pool_locality(created.array_guid, std::slice::from_ref(&wrong_host)),
+        PoolLocality::LocalCorrupt
+    );
+    assert!(
+        import_pool(
+            "corruptimp",
+            &devs,
+            None,
+            false,
+            std::slice::from_ref(&wrong_host),
+            Some(&run_dir),
+        )
+        .is_err(),
+        "wrong-GUID LocalCorrupt must be rejected without --force"
+    );
+
+    let rep_wrong = import_pool_with_cas(
+        "corruptimp",
+        &devs,
+        None,
+        false,
+        None,
+        true,
+        std::slice::from_ref(&wrong_host),
+        Some(&run_dir),
+        None,
+    )
+    .expect("import --force must scrub both slots of wrong-GUID LocalCorrupt");
+    assert_eq!(rep_wrong.array_guid, created.array_guid);
+    assert_eq!(rep_wrong.seqno, 4);
+    assert_eq!(
+        classify_pool_locality(created.array_guid, std::slice::from_ref(&wrong_host)),
+        PoolLocality::Local
+    );
+    let scanned = ferraid_datapath::disk::host_config::scan_host_configs(&wrong_host);
+    assert_eq!(scanned.len(), 1);
+    assert_eq!(scanned[0].1.meta.array_guid.as_guid(), created.array_guid);
+    assert_eq!(scanned[0].1.meta.array_name, "corruptimp");
+    // Verify BOTH A/B slots now belong to `created.array_guid` (zero residual `otherpool` page).
+    let both_slots = smol::block_on(ferraid_core::config_store::read_both_slots(
+        &FileDev::open(&wrong_cfg, false).unwrap(),
+        None,
+    ))
+    .unwrap();
+    for (idx, slot) in both_slots.iter().enumerate() {
+        let doc = slot.as_ref().expect("both A/B slots must be populated");
+        assert_eq!(
+            doc.meta.array_guid.as_guid(),
+            created.array_guid,
+            "slot {idx} must belong to imported pool, not stale wrong-GUID pool"
+        );
+    }
+}
+
+#[test]
+fn rebind_disks_handles_swap_and_two_step_chain_by_immutable_slot() {
+    let dir = tempdir();
+    let pools_dir = dir.path().join("pools");
+    let run_dir = dir.path().join("run");
+    let d0 = dir.path().join("d0.img");
+    let d1 = dir.path().join("d1.img");
+    let d2 = dir.path().join("d2.img");
+    let p0 = dir.path().join("p0.img");
+    let disk_len = 8u64 << 20;
+
+    let (_, u0, _) = make_gpt_disk(&d0, disk_len, "d0");
+    let (_, u1, _) = make_gpt_disk(&d1, disk_len, "d1");
+    let (_, u2, _) = make_gpt_disk(&d2, disk_len, "d2");
+    make_disk(&p0, disk_len);
+
+    format_pool_with_options(
+        "rebindchain",
+        &[d0.clone(), d1.clone()],
+        std::slice::from_ref(&p0),
+        GRANULE,
+        REGION,
+        &CreateOptions {
+            config_placement: ConfigPlacement::Host,
+            data_init: DataInitMode::Adopt,
+            host_config_dirs: vec![pools_dir.clone()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let slot_uuid = |pools_dir: &PathBuf, slot: u8| -> String {
+        let lp = open_pool_in("rebindchain", &[], std::slice::from_ref(pools_dir)).unwrap();
+        lp.meta
+            .members_of(MemberRole::Data)
+            .find(|m| m.slot() == slot)
+            .unwrap()
+            .part_uuid
+            .to_string()
+    };
+    assert_eq!(slot_uuid(&pools_dir, 0), u0);
+    assert_eq!(slot_uuid(&pools_dir, 1), u1);
+
+    // 1. Direct swap: (data-0: U0 -> U1, data-1: U1 -> U0).
+    let swap_rep = rebind_disks(
+        "rebindchain",
+        &[("data-0".into(), d1.clone()), ("data-1".into(), d0.clone())],
+        std::slice::from_ref(&pools_dir),
+        false,
+        Some(&run_dir),
+    )
+    .unwrap();
+    assert_eq!(swap_rep.seqno, 2);
+    assert_eq!(slot_uuid(&pools_dir, 0), u1, "swap must set data-0 -> U1");
+    assert_eq!(slot_uuid(&pools_dir, 1), u0, "swap must set data-1 -> U0");
+
+    // Swap back to (data-0 = U0, data-1 = U1) before testing 2-step chain.
+    rebind_disks(
+        "rebindchain",
+        &[("data-0".into(), d0.clone()), ("data-1".into(), d1.clone())],
+        std::slice::from_ref(&pools_dir),
+        false,
+        Some(&run_dir),
+    )
+    .unwrap();
+    assert_eq!(slot_uuid(&pools_dir, 0), u0);
+    assert_eq!(slot_uuid(&pools_dir, 1), u1);
+
+    // 2. 2-step chain: (data-0: U0 -> U1, data-1: U1 -> U2).
+    //    Old mutable-UUID lookup corrupted this into (data-0: U2, data-1: U1).
+    let chain_rep = rebind_disks(
+        "rebindchain",
+        &[("data-0".into(), d1.clone()), ("data-1".into(), d2.clone())],
+        std::slice::from_ref(&pools_dir),
+        false,
+        Some(&run_dir),
+    )
+    .unwrap();
+    assert_eq!(chain_rep.seqno, 4);
+    assert_eq!(slot_uuid(&pools_dir, 0), u1, "chain must set data-0 -> U1");
+    assert_eq!(slot_uuid(&pools_dir, 1), u2, "chain must set data-1 -> U2");
+
+    // 3. Reversed-order 2-step chain: (data-1: U2 -> U0, data-0: U1 -> U2).
+    rebind_disks(
+        "rebindchain",
+        &[("data-1".into(), d0), ("data-0".into(), d2)],
+        std::slice::from_ref(&pools_dir),
+        false,
+        Some(&run_dir),
+    )
+    .unwrap();
+    assert_eq!(slot_uuid(&pools_dir, 0), u2);
+    assert_eq!(slot_uuid(&pools_dir, 1), u0);
+}
+
+#[test]
+fn import_rejects_local_name_collision_and_supports_rename() {
+    let dir = tempdir();
+    let run_dir = dir.path().join("run");
+    let local_host = dir.path().join("local_host");
+    let foreign_orig_host = dir.path().join("foreign_orig_host");
+    std::fs::create_dir_all(&run_dir).unwrap();
+
+    // Local pools: `alpha` and `beta`.
+    let [a_d0, a_p0, b_d0, b_p0, f_d0, f_p0]: [PathBuf; 6] = make_disks(
+        dir.path(),
+        &[
+            "a_d0.img", "a_p0.img", "b_d0.img", "b_p0.img", "f_d0.img", "f_p0.img",
+        ],
+        DISK_LEN,
+    )
+    .try_into()
+    .unwrap();
+
+    let local_alpha = create_pool_in(
+        "alpha",
+        std::slice::from_ref(&a_d0),
+        std::slice::from_ref(&a_p0),
+        ConfigPlacement::All,
+        DataInitMode::Fresh,
+        &local_host,
+    );
+    let _local_beta = create_pool_in(
+        "beta",
+        std::slice::from_ref(&b_d0),
+        std::slice::from_ref(&b_p0),
+        ConfigPlacement::All,
+        DataInitMode::Fresh,
+        &local_host,
+    );
+    // Foreign pool ALSO named `alpha` (different GUID).
+    let foreign_alpha = create_pool_in(
+        "alpha",
+        std::slice::from_ref(&f_d0),
+        std::slice::from_ref(&f_p0),
+        ConfigPlacement::All,
+        DataInitMode::Fresh,
+        &foreign_orig_host,
+    );
+    assert_ne!(local_alpha.array_guid, foreign_alpha.array_guid);
+    let f_devs = vec![f_d0.clone(), f_p0.clone()];
+
+    // 1. Importing colliding name without `--rename` is rejected cleanly with zero host writes.
+    let err_coll = import_pool(
+        "alpha",
+        &f_devs,
+        None,
+        false,
+        std::slice::from_ref(&local_host),
+        Some(&run_dir),
+    )
+    .expect_err("colliding local pool name must be rejected");
+    assert!(
+        format!("{err_coll:#}").contains("already exists")
+            && format!("{err_coll:#}").contains("--rename"),
+        "got: {err_coll:#}"
+    );
+    assert_eq!(
+        classify_pool_locality(foreign_alpha.array_guid, std::slice::from_ref(&local_host)),
+        PoolLocality::Foreign
+    );
+    assert!(
+        !local_host.join(foreign_alpha.array_guid.to_hex()).exists(),
+        "rejected collision must not leave pool directory"
+    );
+
+    // 2. `--rename` to another colliding local name (`beta`) is also rejected.
+    let err_ren_coll = import_pool_with_cas(
+        "alpha",
+        &f_devs,
+        None,
+        false,
+        Some("beta"),
+        false,
+        std::slice::from_ref(&local_host),
+        Some(&run_dir),
+        None,
+    )
+    .expect_err("--rename to colliding local pool name must be rejected");
+    assert!(
+        format!("{err_ren_coll:#}").contains("already exists"),
+        "got: {err_ren_coll:#}"
+    );
+    assert_eq!(
+        classify_pool_locality(foreign_alpha.array_guid, std::slice::from_ref(&local_host)),
+        PoolLocality::Foreign
+    );
+
+    // 3. Invalid `--rename` name is rejected upfront.
+    assert!(
+        import_pool_with_cas(
+            "alpha",
+            &f_devs,
+            None,
+            false,
+            Some("../bad"),
+            false,
+            std::slice::from_ref(&local_host),
+            Some(&run_dir),
+            None,
+        )
+        .is_err()
+    );
+
+    // 4. `--rename` to a non-colliding name (`alpha-2`) succeeds and persists across P2 + host.
+    let rep = import_pool_with_cas(
+        "alpha",
+        &f_devs,
+        None,
+        false,
+        Some("alpha-2"),
+        false,
+        std::slice::from_ref(&local_host),
+        Some(&run_dir),
+        None,
+    )
+    .expect("--rename to non-colliding name must succeed");
+    assert_eq!(rep.array_name, "alpha-2");
+    assert_eq!(rep.array_guid, foreign_alpha.array_guid);
+    assert!(rep.was_foreign);
+    assert_eq!(
+        classify_pool_locality(foreign_alpha.array_guid, std::slice::from_ref(&local_host)),
+        PoolLocality::Local
+    );
+
+    let host_cfg = read_verified_config_img(&rep.config_paths[0]).unwrap();
+    assert_eq!(host_cfg.meta.array_name, "alpha-2");
+    let p2_doc = smol::block_on(read_best(
+        &open_p2_slice(&f_d0, false),
+        Some(&PoolGuid::try_from(foreign_alpha.array_guid).unwrap()),
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(p2_doc.meta.array_name, "alpha-2");
+
+    // Existing local `alpha` remains intact.
+    let lp_a = open_pool_in("alpha", &[a_d0, a_p0], std::slice::from_ref(&local_host)).unwrap();
+    assert_eq!(lp_a.meta.array_guid.as_guid(), local_alpha.array_guid);
+    assert_eq!(lp_a.meta.array_name, "alpha");
+}
+
+#[test]
+fn allocate_data_slots_exhaustion_rename_same_name_noop_and_wipe_zero_error() {
+    use ferraid_core::meta::{ARRAY_META_FORMAT_VERSION, DEFAULT_IO_ALIGN, PayloadPartUuid};
+    use ferraid_core::parity::ParityKind;
+
+    // 1. Direct `allocate_data_slots` exhaustion when 0..=MAX_DATA_SLOT are all occupied.
+    let mut members: Vec<MemberMeta> = (0u8..=ferraid_core::parity::MAX_DATA_SLOT)
+        .map(|slot| {
+            let mut bytes = [0x10u8; 16];
+            bytes[15] = slot;
+            bytes[14] = 1;
+            MemberMeta::new_data(
+                PayloadPartUuid::try_from(Guid(bytes)).unwrap(),
+                DataSlot::new(slot).unwrap(),
+                MemberState::Ok,
+                16 << 20,
+                None,
+            )
+        })
+        .collect();
+    members.push(MemberMeta::new_parity(
+        PayloadPartUuid::try_from(Guid([0xFE; 16])).unwrap(),
+        ParityKind::P,
+        MemberState::Ok,
+        16 << 20,
+        0,
+        None,
+        None,
+    ));
+    let full_meta = ArrayMeta {
+        format_version: ARRAY_META_FORMAT_VERSION,
+        config_placement: ConfigPlacement::Host,
+        array_guid: PoolGuid::try_from(Guid([0x55; 16])).unwrap(),
+        array_name: PoolName::new("fullslots").unwrap(),
+        granule_size: GRANULE,
+        region_size: REGION,
+        io_align: DEFAULT_IO_ALIGN,
+        expected_host_replicas: 1,
+        members,
+        lineage: Vec::new(),
+    };
+    let slot_err = allocate_data_slots(&full_meta, 1).unwrap_err();
+    assert!(
+        format!("{slot_err:#}").contains("no unused data slot available"),
+        "expected slot exhaustion error, got: {slot_err:#}"
+    );
+
+    // 2. `rename_pool_offline` with the same name is a no-op with unchanged seqno.
+    let dir = tempdir();
+    let host_dir = dir.path().join("host");
+    let run_dir = dir.path().join("run");
+    let [d0, p0, blank]: [PathBuf; 3] =
+        make_disks(dir.path(), &["d0.img", "p0.img", "blank.img"], DISK_LEN)
+            .try_into()
+            .unwrap();
+    let created = create_pool_in(
+        "samepool",
+        std::slice::from_ref(&d0),
+        std::slice::from_ref(&p0),
+        ConfigPlacement::All,
+        DataInitMode::Fresh,
+        &host_dir,
+    );
+    let rep = rename_pool_offline(
+        "samepool",
+        "samepool",
+        &[d0.clone(), p0.clone()],
+        std::slice::from_ref(&host_dir),
+        Some(&run_dir),
+    )
+    .unwrap();
+    assert_eq!(rep.old_name, "samepool");
+    assert_eq!(rep.new_name, "samepool");
+    assert_eq!(rep.array_guid, created.array_guid);
+    assert_eq!(rep.seqno, 1);
+
+    // 3. `wipe_devices_for_pool` refuses a blank device carrying no authenticated metadata.
+    let wipe_err = wipe_devices_for_pool(
+        std::slice::from_ref(&blank),
+        "samepool",
+        std::slice::from_ref(&host_dir),
+        Some(run_dir.as_path()),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{wipe_err:#}")
+            .contains("carries no authenticated ferraid config or intent header; refusing wipe"),
+        "expected no-authenticated-metadata refusal, got: {wipe_err:#}"
+    );
 }

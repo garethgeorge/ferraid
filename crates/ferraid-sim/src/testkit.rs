@@ -1030,13 +1030,7 @@ impl SimMirror {
     pub async fn update_reporting_failed(
         &self,
         edit: impl FnOnce(&mut ferraid_core::meta::ArrayMeta),
-    ) -> Result<
-        u64,
-        (
-            Option<ferraid_core::config_store::FailedReplica>,
-            ferraid_core::config_store::ConfigStoreError,
-        ),
-    > {
+    ) -> ferraid_core::config_store::ConfigUpdateOutcome<()> {
         self.with_mut(async move |m| m.update_reporting_failed(edit).await)
             .await
     }

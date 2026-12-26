@@ -10,8 +10,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 pub use crate::status::{
-    ArrayEvent, EventKind, FailureReason, Severity, StatusInfo, StopPhaseKind, VdevMount,
-    VdevStatus,
+    ArrayEvent, EventKind, FailureReason, JobHandle, Severity, StatusInfo, StopPhaseKind,
+    VdevMount, VdevStatus,
 };
 pub use crate::telemetry::{ArrayLiveTotals, LatencyHist, MetricsSample};
 use ferraid_core::array::OpKind;
@@ -237,6 +237,8 @@ pub enum PlanAction {
         pool_or_guid: String,
         #[serde(default)]
         assume_clean: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rename: Option<String>,
     },
     PoolRename {
         pool: String,
@@ -430,7 +432,7 @@ pub enum RpcResponse {
     Plan(ActionPlan),
     Accepted {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        job: Option<OpKind>,
+        job: Option<JobHandle>,
     },
     Ok,
     Conflict(ConflictReason),
@@ -529,6 +531,20 @@ mod tests {
                 action: PlanAction::DiskReplace {
                     disk: "d1".into(),
                     new_dev: "/dev/sde".into(),
+                },
+            },
+            RpcRequest::PreviewPlan {
+                action: PlanAction::PoolImport {
+                    pool_or_guid: "tank".into(),
+                    assume_clean: false,
+                    rename: None,
+                },
+            },
+            RpcRequest::PreviewPlan {
+                action: PlanAction::PoolImport {
+                    pool_or_guid: "tank".into(),
+                    assume_clean: true,
+                    rename: Some("tank-imported".into()),
                 },
             },
             RpcRequest::PreviewPlan {
@@ -656,8 +672,9 @@ mod tests {
                 },
             }),
             RpcResponse::Accepted {
-                job: Some(OpKind::Rebuild),
+                job: Some(JobHandle::new(OpKind::Rebuild, 100, 3)),
             },
+            RpcResponse::Accepted { job: None },
             RpcResponse::Ok,
             RpcResponse::Conflict(ConflictReason::MountedVdevs {
                 vdevs: vec![(

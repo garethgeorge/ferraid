@@ -45,11 +45,38 @@ use crate::parity::ParityKind;
 pub struct IntentMeteredDev<D: BlockDev> {
     inner: D,
     metrics: Rc<Cell<DiskMetrics>>,
+    /// When bound to a [`ParityDiskManager`], `(expected_gen, current_gen)`
+    /// suppresses late error attribution after the slot advances to a newer
+    /// `install_gen` (e.g., `fail -> install_rebuilding(B) -> cancel_rebuilding`).
+    install_gen: Option<(u64, Rc<Cell<u64>>)>,
 }
 
 impl<D: BlockDev> IntentMeteredDev<D> {
     pub fn new(inner: D, metrics: Rc<Cell<DiskMetrics>>) -> Self {
-        Self { inner, metrics }
+        Self {
+            inner,
+            metrics,
+            install_gen: None,
+        }
+    }
+
+    fn with_install_gen(
+        inner: D,
+        metrics: Rc<Cell<DiskMetrics>>,
+        expected_gen: u64,
+        current_gen: Rc<Cell<u64>>,
+    ) -> Self {
+        Self {
+            inner,
+            metrics,
+            install_gen: Some((expected_gen, current_gen)),
+        }
+    }
+
+    fn is_current_gen(&self) -> bool {
+        self.install_gen
+            .as_ref()
+            .is_none_or(|(expected, current)| current.get() == *expected)
     }
 
     fn bump(&self, f: impl FnOnce(&mut DiskMetrics)) {
@@ -57,9 +84,11 @@ impl<D: BlockDev> IntentMeteredDev<D> {
     }
 
     fn record_error(&self, op: IoOpKind, offset: u64, err: &DevError) {
-        self.bump(|m| {
-            m.record_io_error(op, offset, err);
-        });
+        if self.is_current_gen() {
+            self.bump(|m| {
+                m.record_io_error(op, offset, err);
+            });
+        }
     }
 }
 
@@ -136,6 +165,27 @@ pub enum ExternalIntentErrorPolicy {
     FailClosed,
 }
 
+/// Outcome of [`ParityDiskManager::mark_dirty`].
+///
+/// Propagates `Err(IntentError)` strictly for errors that MUST fail the guest
+/// write (transient device errors, out-of-range regions, or fatal errors on an
+/// [`IntentLocation::External`] log configured with
+/// [`ExternalIntentErrorPolicy::FailClosed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkDirtyOutcome {
+    /// Regions were durably marked dirty on this parity member's intent log.
+    Marked,
+    /// This parity member failed fatally or was replaced by a newer spare
+    /// before/during the `mark_dirty` I/O; guest writes degrade around this
+    /// parity slot rather than failing closed.
+    ParityFailedOrReplaced,
+    /// An [`IntentLocation::External`] intent log with
+    /// [`ExternalIntentErrorPolicy::DegradeIntent`] latched `intent_degraded`
+    /// (or was already degraded); all regions are conservatively dirty and the
+    /// parity disk remains healthy.
+    ExternalDegraded,
+}
+
 /// Algebraic state of one parity slot.
 ///
 /// Only [`Self::Healthy`] and [`Self::Rebuilding`] hold `(dev, intent)`
@@ -201,11 +251,18 @@ pub struct ParityDiskManager<D: BlockDev> {
     /// Monotonic generation incremented ONLY on [`Self::install_rebuilding`]
     /// (never on [`Self::promote_rebuilding_to_healthy`], so a rebuilding
     /// parity disk that promotes mid-write seamlessly stays on the same
-    /// generation).
-    install_gen: Cell<u64>,
+    /// generation). Shared with [`IntentMeteredDev`] so retired intent handles
+    /// never pollute a newer spare's metrics.
+    install_gen: Rc<Cell<u64>>,
     intent_location: Cell<IntentLocation>,
     external_policy: Cell<ExternalIntentErrorPolicy>,
     intent_degraded: Cell<bool>,
+    /// Shared monotonic health-transition generation owned by [`ArrayCore`],
+    /// bumped on every `DiskHealth` change.
+    health_gen: Rc<Cell<u64>>,
+    /// Shared monotonic intent-degraded transition generation owned by
+    /// [`ArrayCore`], bumped whenever `intent_degraded` flips.
+    intent_degraded_gen: Rc<Cell<u64>>,
 }
 
 /// Zero-cost borrowed capability lease proving a [`ParityDiskManager`] was
@@ -270,21 +327,25 @@ impl<D: BlockDev, const REQUIRE_HEALTHY: bool> ParityLease<'_, D, REQUIRE_HEALTH
         let Some(dev) = self.dev_if_valid() else {
             return Err(DevError::Dead);
         };
-        self.disk.read_pinned_dev(dev, off, buf).await
+        self.disk
+            .read_pinned_dev(self.install_gen, dev, off, buf)
+            .await
     }
 
     pub(crate) async fn write(self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
         let Some(dev) = self.dev_if_valid() else {
             return Err(DevError::Dead);
         };
-        self.disk.write_pinned_dev(dev, off, buf).await
+        self.disk
+            .write_pinned_dev(self.install_gen, dev, off, buf)
+            .await
     }
 
     pub(crate) async fn flush(self) -> DevResult<()> {
         let Some(dev) = self.dev_if_valid() else {
             return Err(DevError::Dead);
         };
-        self.disk.flush_pinned_dev(dev).await
+        self.disk.flush_pinned_dev(self.install_gen, dev).await
     }
 }
 
@@ -309,6 +370,7 @@ impl<D: BlockDev> ParityDiskManager<D> {
         len: u64,
         io_align: u32,
         metrics: Rc<Cell<DiskMetrics>>,
+        install_gen: Rc<Cell<u64>>,
         state: ParitySlotState<D>,
     ) -> Self {
         Self {
@@ -318,11 +380,32 @@ impl<D: BlockDev> ParityDiskManager<D> {
             io_align: Cell::new(io_align),
             metrics,
             state: RefCell::new(state),
-            install_gen: Cell::new(0),
+            install_gen,
             intent_location: Cell::new(IntentLocation::OnDisk),
             external_policy: Cell::new(ExternalIntentErrorPolicy::DegradeIntent),
             intent_degraded: Cell::new(false),
+            health_gen: Rc::new(Cell::new(0)),
+            intent_degraded_gen: Rc::new(Cell::new(0)),
         }
+    }
+
+    pub(crate) fn with_transition_gens(
+        mut self,
+        health_gen: Rc<Cell<u64>>,
+        intent_degraded_gen: Rc<Cell<u64>>,
+    ) -> Self {
+        self.health_gen = health_gen;
+        self.intent_degraded_gen = intent_degraded_gen;
+        self
+    }
+
+    fn bump_health_gen(&self) {
+        self.health_gen.set(self.health_gen.get().wrapping_add(1));
+    }
+
+    fn bump_intent_degraded_gen(&self) {
+        self.intent_degraded_gen
+            .set(self.intent_degraded_gen.get().wrapping_add(1));
     }
 
     /// Construct a healthy parity slot with its backing device and write-intent
@@ -331,13 +414,17 @@ impl<D: BlockDev> ParityDiskManager<D> {
         let len = dev.len_bytes();
         let io_align = dev.io_align();
         let metrics = Rc::new(Cell::new(DiskMetrics::default()));
-        let metered = intent.map_dev(|m| IntentMeteredDev::new(m, Rc::clone(&metrics)));
+        let install_gen = Rc::new(Cell::new(0u64));
+        let metered = intent.map_dev(|m| {
+            IntentMeteredDev::with_install_gen(m, Rc::clone(&metrics), 0, Rc::clone(&install_gen))
+        });
         Self::from_state(
             id,
             kind,
             len,
             io_align,
             metrics,
+            install_gen,
             ParitySlotState::Healthy {
                 dev: Rc::new(dev),
                 intent: Rc::new(metered),
@@ -358,6 +445,7 @@ impl<D: BlockDev> ParityDiskManager<D> {
                 failed: 1,
                 ..DiskMetrics::default()
             })),
+            Rc::new(Cell::new(0)),
             ParitySlotState::Failed,
         )
     }
@@ -374,6 +462,7 @@ impl<D: BlockDev> ParityDiskManager<D> {
                 failed: 1,
                 ..DiskMetrics::default()
             })),
+            Rc::new(Cell::new(0)),
             ParitySlotState::Absent,
         )
     }
@@ -446,17 +535,24 @@ impl<D: BlockDev> ParityDiskManager<D> {
     /// `intent` handles. Idempotent: only the first live -> `Failed` edge
     /// increments `metrics.failed` (never double-counting from `Absent`).
     fn mark_failed(&self, err: &DevError) {
-        let evicted = {
+        let (evicted, changed) = {
             let mut st = self.state.borrow_mut();
             let prev = st.health();
-            if prev != DiskHealth::Failed {
+            let changed = prev != DiskHealth::Failed;
+            if changed {
                 log::error!("disk {:?} failed: {err}", self.id);
                 if prev != DiskHealth::Absent {
                     self.bump(|m| m.failed += 1);
                 }
             }
-            std::mem::replace(&mut *st, ParitySlotState::Failed)
+            (
+                std::mem::replace(&mut *st, ParitySlotState::Failed),
+                changed,
+            )
         };
+        if changed {
+            self.bump_health_gen();
+        }
         drop(evicted);
     }
 
@@ -469,10 +565,11 @@ impl<D: BlockDev> ParityDiskManager<D> {
     /// Mark this parity disk `Absent` and atomically release both `dev` and
     /// `intent` handles.
     pub fn mark_absent(&self) {
-        let evicted = {
+        let (evicted, changed) = {
             let mut st = self.state.borrow_mut();
             let prev = st.health();
-            if prev != DiskHealth::Absent {
+            let changed = prev != DiskHealth::Absent;
+            if changed {
                 if prev != DiskHealth::Failed {
                     self.bump(|m| m.failed += 1);
                 }
@@ -481,8 +578,14 @@ impl<D: BlockDev> ParityDiskManager<D> {
                     self.id
                 );
             }
-            std::mem::replace(&mut *st, ParitySlotState::Absent)
+            (
+                std::mem::replace(&mut *st, ParitySlotState::Absent),
+                changed,
+            )
         };
+        if changed {
+            self.bump_health_gen();
+        }
         drop(evicted);
     }
 
@@ -494,17 +597,21 @@ impl<D: BlockDev> ParityDiskManager<D> {
     pub(crate) fn install_rebuilding(&self, new_dev: D, new_intent: IntentLog<D>) -> DiskMetrics {
         self.io_align.set(new_dev.io_align());
         self.len.set(new_dev.len_bytes());
-        self.install_gen.set(
-            self.install_gen
-                .get()
-                .checked_add(1)
-                .expect("parity slot install_gen overflow"),
-        );
+        let next_gen = self
+            .install_gen
+            .get()
+            .checked_add(1)
+            .expect("parity slot install_gen overflow");
+        self.install_gen.set(next_gen);
         let mut evicted_metrics = DiskMetrics::default();
         self.bump(|m| evicted_metrics = m.take_physical_metrics());
         let metrics = Rc::clone(&self.metrics);
-        let metered = new_intent.map_dev(|m| IntentMeteredDev::new(m, metrics));
-        self.intent_degraded.set(false);
+        let current_gen = Rc::clone(&self.install_gen);
+        let metered = new_intent
+            .map_dev(|m| IntentMeteredDev::with_install_gen(m, metrics, next_gen, current_gen));
+        if self.intent_degraded.replace(false) {
+            self.bump_intent_degraded_gen();
+        }
         let evicted = std::mem::replace(
             &mut *self.state.borrow_mut(),
             ParitySlotState::Rebuilding {
@@ -512,6 +619,7 @@ impl<D: BlockDev> ParityDiskManager<D> {
                 intent: Rc::new(metered),
             },
         );
+        self.bump_health_gen();
         drop(evicted);
         evicted_metrics
     }
@@ -519,18 +627,24 @@ impl<D: BlockDev> ParityDiskManager<D> {
     /// Promote a `Rebuilding` parity disk to [`ParitySlotState::Healthy`] once
     /// rebuild has flushed durably. Returns `true` iff it was `Rebuilding`.
     pub(crate) fn promote_rebuilding_to_healthy(&self) -> bool {
-        let mut st = self.state.borrow_mut();
-        let cur = std::mem::replace(&mut *st, ParitySlotState::Failed);
-        match cur {
-            ParitySlotState::Rebuilding { dev, intent } => {
-                *st = ParitySlotState::Healthy { dev, intent };
-                true
+        let promoted = {
+            let mut st = self.state.borrow_mut();
+            let cur = std::mem::replace(&mut *st, ParitySlotState::Failed);
+            match cur {
+                ParitySlotState::Rebuilding { dev, intent } => {
+                    *st = ParitySlotState::Healthy { dev, intent };
+                    true
+                }
+                other => {
+                    *st = other;
+                    false
+                }
             }
-            other => {
-                *st = other;
-                false
-            }
+        };
+        if promoted {
+            self.bump_health_gen();
         }
+        promoted
     }
 
     /// Cancel an active parity rebuild: transition `Rebuilding -> Failed`
@@ -545,6 +659,9 @@ impl<D: BlockDev> ParityDiskManager<D> {
                 None
             }
         };
+        if evicted.is_some() {
+            self.bump_health_gen();
+        }
         drop(evicted);
     }
 
@@ -625,81 +742,97 @@ impl<D: BlockDev> ParityDiskManager<D> {
         }
     }
 
-    /// Apply intent-location failure policy after an `IntentLog` operation.
+    /// Apply intent-location failure policy after an `IntentLog` operation
+    /// captured at `install_gen`.
     ///
     /// `IntentMeteredDev` has already recorded `intent_errors`,
     /// `transient_errors` (if transient), and `last_error` (`IoOpKind::Intent*`
-    /// with the exact byte offset) on the shared `DiskMetrics`.
+    /// with the exact byte offset) on the shared `DiskMetrics` (guarded by
+    /// `install_gen` so retired handles never pollute a newer spare's metrics).
+    /// - Stale generation (`self.install_gen.get() != install_gen`): never fail
+    ///   or degrade the newer slot (even if that spare was subsequently
+    ///   cancelled back to `Failed`). On `mark_dirty`, returns
+    ///   `Ok(MarkDirtyOutcome::ParityFailedOrReplaced)`.
     /// - `OnDisk`: a fatal device error marks this parity disk `Failed`
-    ///   (dropping both `dev` and `intent`), unless the intent handle has
-    ///   already been replaced by a newer spare.
+    ///   (dropping both `dev` and `intent`); on `mark_dirty`, returns
+    ///   `Ok(MarkDirtyOutcome::ParityFailedOrReplaced)`.
     /// - `External`: a fatal device error latches `intent_degraded = true`
     ///   WITHOUT failing the healthy parity disk; transient errors leave
     ///   `intent_degraded` unchanged and propagate so callers can retry.
     fn classify_intent_result(
         &self,
-        log: &Rc<IntentLog<IntentMeteredDev<D>>>,
+        install_gen: u64,
         res: Result<(), IntentError>,
         is_mark: bool,
-    ) -> Result<(), IntentError> {
-        if let Err(IntentError::Dev(e)) = &res {
-            let replaced = self
-                .state
-                .borrow()
-                .intent()
-                .is_some_and(|cur| !Rc::ptr_eq(cur, log));
-            if replaced {
-                return res;
-            }
-            match self.intent_location.get() {
-                IntentLocation::OnDisk => {
-                    if e.is_fatal() {
-                        self.mark_failed(e);
+    ) -> Result<MarkDirtyOutcome, IntentError> {
+        match res {
+            Ok(()) => Ok(MarkDirtyOutcome::Marked),
+            Err(IntentError::Dev(e)) => {
+                if self.install_gen.get() != install_gen {
+                    return if is_mark {
+                        Ok(MarkDirtyOutcome::ParityFailedOrReplaced)
+                    } else {
+                        Err(IntentError::Dev(e))
+                    };
+                }
+                match self.intent_location.get() {
+                    IntentLocation::OnDisk => {
+                        if e.is_fatal() {
+                            self.mark_failed(&e);
+                            if is_mark {
+                                return Ok(MarkDirtyOutcome::ParityFailedOrReplaced);
+                            }
+                        }
+                        Err(IntentError::Dev(e))
+                    }
+                    IntentLocation::External => {
+                        // CANARY: erroneously propagate external intent EIO to the
+                        // parity disk itself, falsely failing a healthy parity HDD.
+                        // Never ships enabled.
+                        #[cfg(feature = "canary-offarray-fail-parity-on-intent-eio")]
+                        if e.is_fatal() {
+                            self.mark_failed(&e);
+                        }
+
+                        if !e.is_fatal() {
+                            log::warn!(
+                                "parity disk {:?} transient external intent log IO error ({e}); \
+                                 leaving intent_degraded={} (parity disk stays {:?})",
+                                self.id,
+                                self.intent_degraded.get(),
+                                self.health(),
+                            );
+                            return Err(IntentError::Dev(e));
+                        }
+
+                        if !self.intent_degraded.replace(true) {
+                            self.bump_intent_degraded_gen();
+                            log::warn!(
+                                "parity disk {:?} external intent log IO error ({e}); \
+                                 latching intent_degraded (policy={:?}); parity disk stays {:?}",
+                                self.id,
+                                self.external_policy.get(),
+                                self.health(),
+                            );
+                        }
+                        if !is_mark
+                            || self.external_policy.get()
+                                == ExternalIntentErrorPolicy::DegradeIntent
+                        {
+                            return Ok(MarkDirtyOutcome::ExternalDegraded);
+                        }
+                        Err(IntentError::Dev(e))
                     }
                 }
-                IntentLocation::External => {
-                    // CANARY: erroneously propagate external intent EIO to the
-                    // parity disk itself, falsely failing a healthy parity HDD.
-                    // Never ships enabled.
-                    #[cfg(feature = "canary-offarray-fail-parity-on-intent-eio")]
-                    if e.is_fatal() {
-                        self.mark_failed(e);
-                    }
-
-                    if !e.is_fatal() {
-                        log::warn!(
-                            "parity disk {:?} transient external intent log IO error ({e}); \
-                             leaving intent_degraded={} (parity disk stays {:?})",
-                            self.id,
-                            self.intent_degraded.get(),
-                            self.health(),
-                        );
-                        return res;
-                    }
-
-                    if !self.intent_degraded.replace(true) {
-                        log::warn!(
-                            "parity disk {:?} external intent log IO error ({e}); \
-                             latching intent_degraded (policy={:?}); parity disk stays {:?}",
-                            self.id,
-                            self.external_policy.get(),
-                            self.health(),
-                        );
-                    }
-                    if !is_mark
-                        || self.external_policy.get() == ExternalIntentErrorPolicy::DegradeIntent
-                    {
-                        return Ok(());
-                    }
-                }
             }
+            Err(other) => Err(other),
         }
-        res
     }
 
-    pub async fn mark_dirty(&self, regions: Range<u64>) -> Result<(), IntentError> {
+    pub async fn mark_dirty(&self, regions: Range<u64>) -> Result<MarkDirtyOutcome, IntentError> {
+        let install_gen = self.install_gen.get();
         let Some(log) = self.state.borrow().intent().cloned() else {
-            return Err(IntentError::Dev(DevError::Dead));
+            return Ok(MarkDirtyOutcome::ParityFailedOrReplaced);
         };
         if self.intent_degraded.get()
             && self.intent_location.get() == IntentLocation::External
@@ -710,32 +843,36 @@ impl<D: BlockDev> ParityDiskManager<D> {
                     region: regions.end - 1,
                 });
             }
-            return Ok(());
+            return Ok(MarkDirtyOutcome::ExternalDegraded);
         }
         let res = log.mark_dirty(regions).await;
-        self.classify_intent_result(&log, res, true)
+        self.classify_intent_result(install_gen, res, true)
     }
 
     pub async fn clear_dirty(&self, regions: &[u64]) -> Result<(), IntentError> {
         if self.intent_degraded.get() {
             return Ok(());
         }
+        let install_gen = self.install_gen.get();
         let Some(log) = self.state.borrow().intent().cloned() else {
             return Err(IntentError::Dev(DevError::Dead));
         };
         let res = log.clear_dirty(regions).await;
-        self.classify_intent_result(&log, res, false)
+        self.classify_intent_result(install_gen, res, false)
+            .map(|_| ())
     }
 
     pub async fn set_clean_shutdown(&self) -> Result<(), IntentError> {
         if self.intent_degraded.get() {
             return Ok(());
         }
+        let install_gen = self.install_gen.get();
         let Some(log) = self.state.borrow().intent().cloned() else {
             return Err(IntentError::Dev(DevError::Dead));
         };
         let res = log.set_clean_shutdown().await;
-        self.classify_intent_result(&log, res, false)
+        self.classify_intent_result(install_gen, res, false)
+            .map(|_| ())
     }
 
     // ---- payload IO -------------------------------------------------------
@@ -768,28 +905,36 @@ impl<D: BlockDev> ParityDiskManager<D> {
 
     /// Write a reconstructed granule onto a strictly `Rebuilding` parity spare.
     pub(crate) async fn write_rebuilding(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
+        let install_gen = self.install_gen.get();
         let dev = match &*self.state.borrow() {
             ParitySlotState::Rebuilding { dev, .. } => Rc::clone(dev),
             ParitySlotState::Healthy { .. } | ParitySlotState::Failed | ParitySlotState::Absent => {
                 return Err(DevError::Dead);
             }
         };
-        self.write_pinned_dev(dev, off, buf).await
+        self.write_pinned_dev(install_gen, dev, off, buf).await
     }
 
     /// Flush a strictly `Rebuilding` parity spare before promoting it to
     /// `Healthy`.
     pub(crate) async fn flush_rebuilding(&self) -> DevResult<()> {
+        let install_gen = self.install_gen.get();
         let dev = match &*self.state.borrow() {
             ParitySlotState::Rebuilding { dev, .. } => Rc::clone(dev),
             ParitySlotState::Healthy { .. } | ParitySlotState::Failed | ParitySlotState::Absent => {
                 return Err(DevError::Dead);
             }
         };
-        self.flush_pinned_dev(dev).await
+        self.flush_pinned_dev(install_gen, dev).await
     }
 
-    async fn read_pinned_dev(&self, dev: Rc<D>, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
+    async fn read_pinned_dev(
+        &self,
+        install_gen: u64,
+        dev: Rc<D>,
+        off: u64,
+        buf: &mut AlignedBuf,
+    ) -> DevResult<()> {
         let len = buf.len() as u64;
         run_metered_pinned_io(
             &self.metrics,
@@ -797,35 +942,44 @@ impl<D: BlockDev> ParityDiskManager<D> {
             off,
             len,
             dev,
-            || self.state.borrow().dev().cloned(),
+            install_gen,
+            &self.install_gen,
             |e| self.mark_failed(e),
             async |d| d.read_at(off, buf).await,
         )
         .await
     }
 
-    async fn write_pinned_dev(&self, dev: Rc<D>, off: u64, buf: &AlignedBuf) -> DevResult<()> {
+    async fn write_pinned_dev(
+        &self,
+        install_gen: u64,
+        dev: Rc<D>,
+        off: u64,
+        buf: &AlignedBuf,
+    ) -> DevResult<()> {
         run_metered_pinned_io(
             &self.metrics,
             IoOpKind::Write,
             off,
             buf.len() as u64,
             dev,
-            || self.state.borrow().dev().cloned(),
+            install_gen,
+            &self.install_gen,
             |e| self.mark_failed(e),
             async |d| d.write_at(off, buf).await,
         )
         .await
     }
 
-    async fn flush_pinned_dev(&self, dev: Rc<D>) -> DevResult<()> {
+    async fn flush_pinned_dev(&self, install_gen: u64, dev: Rc<D>) -> DevResult<()> {
         run_metered_pinned_io(
             &self.metrics,
             IoOpKind::Flush,
             0,
             0,
             dev,
-            || self.state.borrow().dev().cloned(),
+            install_gen,
+            &self.install_gen,
             |e| self.mark_failed(e),
             async |d| d.flush().await,
         )
@@ -875,7 +1029,10 @@ mod tests {
 
             // Clearing the transient error allows normal intent operations to succeed.
             intent_dev.set_fail_write(None);
-            block_on(mgr.mark_dirty(0..1)).unwrap();
+            assert_eq!(
+                block_on(mgr.mark_dirty(0..1)).unwrap(),
+                MarkDirtyOutcome::Marked
+            );
             assert!(!mgr.intent_degraded());
             assert!(mgr.is_dirty(0));
 
@@ -894,12 +1051,29 @@ mod tests {
             transient: false,
         };
 
-        // DegradeIntent: latches intent_degraded and returns Ok(()) on mark_dirty.
+        // DegradeIntent: latches intent_degraded and returns ExternalDegraded on mark_dirty.
         let (mgr, intent_dev) = make_external_parity(ExternalIntentErrorPolicy::DegradeIntent);
         assert!(!mgr.has_dirty_regions());
         intent_dev.set_fail_write(Some(eio));
-        block_on(mgr.mark_dirty(0..1)).unwrap();
+        assert_eq!(
+            block_on(mgr.mark_dirty(0..1)).unwrap(),
+            MarkDirtyOutcome::ExternalDegraded
+        );
         assert!(mgr.intent_degraded());
+        assert!(mgr.has_dirty_regions());
+        assert!(!mgr.was_clean_shutdown());
+        let rc = mgr.region_count();
+        assert!(rc > 0);
+        assert!(mgr.is_dirty(0));
+        assert!(!mgr.is_dirty(rc));
+        assert_eq!(mgr.dirty_regions(), (0..rc).collect::<Vec<_>>());
+        assert_eq!(
+            block_on(mgr.mark_dirty(rc..rc + 1)),
+            Err(IntentError::RegionOutOfRange { region: rc })
+        );
+        assert_eq!(block_on(mgr.clear_dirty(&[0])), Ok(()));
+        assert_eq!(block_on(mgr.set_clean_shutdown()), Ok(()));
+        assert!(!mgr.was_clean_shutdown());
         assert!(mgr.has_dirty_regions());
         assert_eq!(mgr.health(), DiskHealth::Healthy);
 
@@ -965,13 +1139,14 @@ mod tests {
         // 4. Fatal payload write error transitions to Failed and drops both handles.
         let (f_dev, f_dev_tok, f_log, f_intent_tok, f_inner) = make_token_pair();
         let mgr2 = ParityDiskManager::new_healthy(DiskRef::Parity(0), ParityKind::Q, f_dev, f_log);
-        f_inner.set_fail_write(Some(DevError::Io {
+        let eio = DevError::Io {
             errno: 5,
             transient: false,
-        }));
+        };
+        f_inner.set_fail_write(Some(eio));
         let buf = AlignedBuf::new(4096);
         let lease = mgr2.as_writable().expect("writable lease");
-        assert!(block_on(lease.write(0, &buf)).is_err());
+        assert_eq!(block_on(lease.write(0, &buf)), Err(eio));
         assert_eq!(mgr2.health(), DiskHealth::Failed);
         assert_eq!(Rc::strong_count(&f_dev_tok), 1);
         assert_eq!(Rc::strong_count(&f_intent_tok), 1);
@@ -1031,5 +1206,110 @@ mod tests {
             Err(DevError::Dead)
         );
         block_on(w1.write(0, &AlignedBuf::new(4096))).unwrap();
+    }
+
+    #[test]
+    fn late_parity_payload_and_intent_eio_after_replace_and_cancel_leaves_metrics_clean() {
+        use crate::disk::managed::test_helpers::{IoGate, ParkedTokenDev};
+        use crate::test_support::poll_once;
+
+        let make_parked_pair = || {
+            let params = IntentParams::new([0x42; 16], [0x51; 16], 16 * 1024, 4);
+            let dev_tok = Rc::new(());
+            let intent_tok = Rc::new(());
+            let p_inner = MemDev::with_align(64 * 1024, 4096);
+            let i_inner = MemDev::with_align(params.device_len_required() as usize, 4096);
+            let p_read_gate = IoGate::new();
+            let p_write_gate = IoGate::new();
+            let i_write_gate = IoGate::new();
+            let p_dev = ParkedTokenDev {
+                inner: TokenDev::new(p_inner, Rc::clone(&dev_tok)),
+                read_gate: Rc::clone(&p_read_gate),
+                write_gate: Rc::clone(&p_write_gate),
+            };
+            let i_dev = ParkedTokenDev {
+                inner: TokenDev::new(i_inner, Rc::clone(&intent_tok)),
+                read_gate: IoGate::new(),
+                write_gate: Rc::clone(&i_write_gate),
+            };
+            let log = block_on(IntentLog::create(i_dev, params)).unwrap();
+            (
+                p_dev,
+                dev_tok,
+                log,
+                intent_tok,
+                p_read_gate,
+                p_write_gate,
+                i_write_gate,
+            )
+        };
+
+        let (p_a, dev_tok_a, log_a, intent_tok_a, p_rg, p_wg, i_wg) = make_parked_pair();
+        let mgr = ParityDiskManager::new_healthy(DiskRef::Parity(0), ParityKind::P, p_a, log_a);
+        mgr.set_intent_location(
+            IntentLocation::External,
+            ExternalIntentErrorPolicy::DegradeIntent,
+        );
+
+        // Arm gates and park a payload read, payload write, and intent mark_dirty on A.
+        p_rg.arm();
+        p_wg.arm();
+        i_wg.arm();
+        let lease_a = mgr.as_writable().expect("writable lease for A");
+        let mut rbuf = AlignedBuf::new(4096);
+        let wbuf = AlignedBuf::new(4096);
+        let mut r_fut = Box::pin(lease_a.read(0, &mut rbuf));
+        let mut w_fut = Box::pin(lease_a.write(0, &wbuf));
+        let mut m_fut = Box::pin(mgr.mark_dirty(0..1));
+        assert!(poll_once(r_fut.as_mut()).is_pending());
+        assert!(poll_once(w_fut.as_mut()).is_pending());
+        assert!(poll_once(m_fut.as_mut()).is_pending());
+        assert!(p_rg.parked.get() && p_wg.parked.get() && i_wg.parked.get());
+
+        // Transition: fail -> install_rebuilding(B) -> cancel_rebuilding (current dev/intent are None!).
+        mgr.fail();
+        let (p_b, _, log_b, _, _, _, _) = make_parked_pair();
+        mgr.install_rebuilding(p_b, log_b);
+        mgr.cancel_rebuilding();
+        assert_eq!(mgr.health(), DiskHealth::Failed);
+        assert!(!mgr.has_dev() && !mgr.has_intent());
+        assert_eq!(mgr.install_gen(), 1);
+
+        // Release all retired A ops with fatal EIO.
+        let eio = DevError::Io {
+            errno: 5,
+            transient: false,
+        };
+        p_rg.release(Err(eio));
+        p_wg.release(Err(eio));
+        i_wg.release(Err(eio));
+        assert_eq!(block_on(r_fut), Err(eio));
+        assert_eq!(block_on(w_fut), Err(eio));
+        assert_eq!(
+            block_on(m_fut).unwrap(),
+            MarkDirtyOutcome::ParityFailedOrReplaced
+        );
+
+        let m = mgr.metrics();
+        assert_eq!(m.read_errors, 0, "retired A read error leaked into metrics");
+        assert_eq!(
+            m.write_errors, 0,
+            "retired A write error leaked into metrics"
+        );
+        assert_eq!(
+            m.intent_errors, 0,
+            "retired A intent error leaked into metrics"
+        );
+        assert_eq!(m.failed, 0, "retired A error must not bump failed counter");
+        assert!(
+            m.last_error.is_none(),
+            "retired A error polluted last_error"
+        );
+        assert!(
+            !mgr.intent_degraded(),
+            "retired A external intent EIO must not latch intent_degraded"
+        );
+        assert_eq!(Rc::strong_count(&dev_tok_a), 1);
+        assert_eq!(Rc::strong_count(&intent_tok_a), 1);
     }
 }

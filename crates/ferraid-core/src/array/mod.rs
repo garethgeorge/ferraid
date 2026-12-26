@@ -296,7 +296,7 @@ impl DiskHealth {
 }
 
 use crate::blockdev::DevResult;
-pub use crate::disk::parity::{ExternalIntentErrorPolicy, IntentLocation};
+pub use crate::disk::parity::{ExternalIntentErrorPolicy, IntentLocation, MarkDirtyOutcome};
 use crate::disk::{DataDiskManager, DiskMetrics, HealthyParity, ParityDiskManager, WritableParity};
 use std::cell::Cell;
 
@@ -609,6 +609,13 @@ pub struct ArrayCore<D: BlockDev> {
     /// [`Self::replace_disk_at_cursor`], keeping [`Self::stats`] strictly
     /// monotonic while replacement spares start with clean physical counters.
     retired_stats: Cell<ArrayStats>,
+    /// Monotonic generation incremented on every member `DiskHealth` change
+    /// (`Healthy`/`Failed`/`Absent`/`Rebuilding`), shared with every member
+    /// disk manager so O(1) transition checks never alias equal counts.
+    health_gen: Rc<Cell<u64>>,
+    /// Monotonic generation incremented whenever any parity member's
+    /// `intent_degraded` flag flips (`false -> true` or cleared on replace).
+    intent_degraded_gen: Rc<Cell<u64>>,
     /// Per-op scratch buffers (RMW old data/parity/deltas, reconstruction
     /// shards), recycled instead of freshly allocated on every request. The
     /// whole core is single-threaded cooperative async, so a plain RefCell
@@ -689,12 +696,15 @@ impl<D: BlockDev> ArrayCore<D> {
             }
         }
 
+        let health_gen = Rc::new(Cell::new(0u64));
+        let intent_degraded_gen = Rc::new(Cell::new(0u64));
+
         let data: Vec<DataDiskManager<D>> = data_members
             .into_iter()
             .enumerate()
             .map(|(i, init)| {
                 let id = DiskRef::Data(i as u32);
-                match init {
+                let mgr = match init {
                     DataMemberInit::Healthy { slot, dev } => {
                         DataDiskManager::with_slot(id, slot, dev)
                     }
@@ -711,7 +721,8 @@ impl<D: BlockDev> ArrayCore<D> {
                         len_bytes,
                         io_align,
                     } => DataDiskManager::new_absent(id, slot, len_bytes, io_align),
-                }
+                };
+                mgr.with_health_gen(Rc::clone(&health_gen))
             })
             .collect();
 
@@ -720,7 +731,7 @@ impl<D: BlockDev> ArrayCore<D> {
             .enumerate()
             .map(|(j, init)| {
                 let id = DiskRef::Parity(j as u32);
-                match init {
+                let mgr = match init {
                     ParityMemberInit::Healthy { kind, dev, intent } => {
                         ParityDiskManager::new_healthy(id, kind, dev, intent)
                     }
@@ -734,7 +745,8 @@ impl<D: BlockDev> ArrayCore<D> {
                         len_bytes,
                         io_align,
                     } => ParityDiskManager::new_absent(id, kind, len_bytes, io_align),
-                }
+                };
+                mgr.with_transition_gens(Rc::clone(&health_gen), Rc::clone(&intent_degraded_gen))
             })
             .collect();
 
@@ -761,6 +773,8 @@ impl<D: BlockDev> ArrayCore<D> {
             dirty: RefCell::new(RegionDirtyTracker::new(region_count)),
             clear_gate: RegionClearGate::new(),
             retired_stats: Cell::new(ArrayStats::default()),
+            health_gen,
+            intent_degraded_gen,
             // 32 buffers comfortably covers the deepest realistic op overlap
             // (queue-depth writes at 3-ish buffers each is bounded by the
             // ublk queue depth upstream); beyond that, get() falls back to
@@ -919,20 +933,18 @@ impl<D: BlockDev> ArrayCore<D> {
     }
 
     /// Durably mark `regions` dirty on every WRITABLE parity member's own
-    /// log, returning only when each mark is durable on its own disk. A
-    /// fatal log-IO error fails that parity member (classified and recorded
-    /// inside `ParityDiskManager::mark_dirty`); a transient error fails the
-    /// request. Zero writable parity members ⇒ nothing to protect, no IO.
+    /// log, returning only when each mark is durable on its own disk. Fatal
+    /// `OnDisk` errors or concurrent parity replacement return
+    /// [`MarkDirtyOutcome::ParityFailedOrReplaced`], while `External`
+    /// `DegradeIntent` errors return [`MarkDirtyOutcome::ExternalDegraded`];
+    /// only transient errors and `External` `FailClosed` errors propagate.
+    /// Zero writable parity members ⇒ nothing to protect, no IO.
     async fn mark_regions_dirty(&self, regions: Range<u64>) -> Result<(), ArrayError> {
         for p in self.writable_parity() {
-            match p.mark_dirty(regions.clone()).await {
-                Ok(()) => {}
-                // OnDisk: fatal intent IO error already recorded and
-                // marked this parity disk Failed (`!p.accepts_writes()`).
-                // External + FailClosed keeps the parity disk Healthy and MUST
-                // propagate the error to fail the guest write closed.
-                Err(IntentError::Dev(e)) if e.is_fatal() && !p.accepts_writes() => {}
-                Err(e) => return Err(e.into()),
+            match p.mark_dirty(regions.clone()).await? {
+                MarkDirtyOutcome::Marked
+                | MarkDirtyOutcome::ParityFailedOrReplaced
+                | MarkDirtyOutcome::ExternalDegraded => {}
             }
         }
         Ok(())
@@ -1004,6 +1016,18 @@ impl<D: BlockDev> ArrayCore<D> {
     /// `intent_degraded` mode, with zero heap allocations.
     pub fn intent_degraded_count(&self) -> usize {
         self.parity.iter().filter(|p| p.intent_degraded()).count()
+    }
+
+    /// Monotonic generation incremented on every member `DiskHealth` change
+    /// (`Healthy`, `Failed`, `Absent`, `Rebuilding`), O(1) and allocation-free.
+    pub fn health_transition_gen(&self) -> u64 {
+        self.health_gen.get()
+    }
+
+    /// Monotonic generation incremented whenever any parity member's
+    /// `intent_degraded` flag changes, O(1) and allocation-free.
+    pub fn intent_degraded_gen(&self) -> u64 {
+        self.intent_degraded_gen.get()
     }
 
     /// Administratively fail a disk and immediately release its device handle
@@ -2281,11 +2305,16 @@ mod tests {
 
         // 5. Write error path still returns RAII PooledBufs to ScratchPool.
         let free_before = core.scratch.borrow().free_len();
-        d0.set_fail_write(Some(DevError::Io {
+        let eagain = DevError::Io {
             errno: 11,
             transient: true,
-        }));
-        assert!(smol::block_on(core.write(0, 0, &wbuf)).is_err());
+        };
+        d0.set_fail_write(Some(eagain));
+        let err = smol::block_on(core.write(0, 0, &wbuf)).unwrap_err();
+        assert!(
+            matches!(err, ArrayError::Dev(e) if e == eagain),
+            "expected {eagain:?}, got {err:?}"
+        );
         d0.set_fail_write(None);
         assert!(
             core.scratch.borrow().free_len() >= free_before.max(3),
@@ -2573,8 +2602,16 @@ mod tests {
         assert_eq!(arr.core.data[0].health(), DiskHealth::Failed);
 
         // 2. Fatal write error on Data(1): drops D1 immediately.
+        let eio = DevError::Io {
+            errno: 5,
+            transient: false,
+        };
         arr.data_probes[1].fatal_writes.set(true);
-        assert!(smol::block_on(arr.core.write(1, 0, &wbuf)).is_err());
+        let err = smol::block_on(arr.core.write(1, 0, &wbuf)).unwrap_err();
+        assert!(
+            matches!(err, ArrayError::Dev(e) if e == eio),
+            "expected {eio:?}, got {err:?}"
+        );
         assert_eq!(arr.data_probes[1].live.get(), 0);
         assert!(!arr.core.data[1].has_dev());
         assert_eq!(arr.core.data[1].health(), DiskHealth::Failed);
@@ -2607,7 +2644,11 @@ mod tests {
             .replace_disk(DiskRef::Parity(0), p_spare, Some(log))
             .unwrap();
         p_probe.fatal_writes.set(true);
-        assert!(smol::block_on(arr3.core.rebuild_step(1)).is_err());
+        let err = smol::block_on(arr3.core.rebuild_step(1)).unwrap_err();
+        assert!(
+            matches!(err, ArrayError::Dev(e) if e == eio),
+            "expected {eio:?}, got {err:?}"
+        );
         assert_eq!(p_probe.live.get(), 0);
         assert_eq!(m_probe.live.get(), 0);
         assert!(!arr3.core.parity[0].has_dev());
@@ -2622,7 +2663,11 @@ mod tests {
             .replace_disk(DiskRef::Data(0), d_spare, None)
             .unwrap();
         d_probe.fatal_writes.set(true);
-        assert!(smol::block_on(arr4.core.rebuild_step(1)).is_err());
+        let err = smol::block_on(arr4.core.rebuild_step(1)).unwrap_err();
+        assert!(
+            matches!(err, ArrayError::Dev(e) if e == eio),
+            "expected {eio:?}, got {err:?}"
+        );
         assert_eq!(d_probe.live.get(), 0);
         assert!(!arr4.core.data[0].has_dev());
         assert_eq!(arr4.core.data[0].health(), DiskHealth::Failed);
@@ -3637,7 +3682,13 @@ mod tests {
                 None,
             )
             .unwrap_err();
-        assert!(matches!(err, ArrayError::Geometry(_)));
+        assert!(
+            matches!(
+                err,
+                ArrayError::Geometry("replacement device io_align exceeds array io_align")
+            ),
+            "unexpected error: {err:?}"
+        );
     }
 
     #[test]
@@ -4093,12 +4144,17 @@ mod tests {
         smol::block_on(core.write(0, 0, &w)).unwrap();
 
         // Inject a transient read error on Data(0) so read_errors > 0 and last_error is populated.
-        d0.fail_read.set(Some(DevError::Io {
+        let eagain = DevError::Io {
             errno: 11,
             transient: true,
-        }));
+        };
+        d0.fail_read.set(Some(eagain));
         let mut rbuf = AlignedBuf::new(4096);
-        assert!(smol::block_on(core.read(0, 0, &mut rbuf)).is_err());
+        let err = smol::block_on(core.read(0, 0, &mut rbuf)).unwrap_err();
+        assert!(
+            matches!(err, ArrayError::Dev(e) if e == eagain),
+            "expected {eagain:?}, got {err:?}"
+        );
         d0.fail_read.set(None);
 
         // Fail and replace Data(0).
@@ -4206,11 +4262,16 @@ mod tests {
 
         // Inject a transient read error on the next granule: retry must resume
         // at granule 2 without double-counting granules 0..2.
-        d0.fail_read.set(Some(DevError::Io {
+        let eio_transient = DevError::Io {
             errno: 5,
             transient: true,
-        }));
-        assert!(smol::block_on(core.recover_step_granules(2)).is_err());
+        };
+        d0.fail_read.set(Some(eio_transient));
+        let err = smol::block_on(core.recover_step_granules(2)).unwrap_err();
+        assert!(
+            matches!(err, ArrayError::Dev(e) if e == eio_transient),
+            "expected {eio_transient:?}, got {err:?}"
+        );
         d0.fail_read.set(None);
         assert_eq!(core.recovery_report(), Some(s1));
 
@@ -4356,5 +4417,434 @@ mod tests {
         let ver2 = smol::block_on(core.verify_step(100)).unwrap();
         assert!(ver2.progress.done);
         assert_eq!(ver2.mismatched_granules, 0);
+    }
+
+    #[test]
+    fn transition_generations_advance_monotonically_across_health_and_intent_edges() {
+        let granule = 4096u64;
+        let region = 8192u64;
+        let disk_len = 32 * 1024u64;
+        let region_count = disk_len / region;
+        let layout = ArrayLayout::new(granule, region, 2, 2).unwrap();
+        let params = IntentParams::new([0x42; 16], [0x51; 16], region, region_count);
+        let ilen = params.device_len_required() as usize;
+        let intent0_dev = MemDev::new(ilen);
+        let intent1_dev = MemDev::new(ilen);
+        let core = ArrayCore::new(
+            layout,
+            DEFAULT_IO_ALIGN,
+            dense_data(vec![
+                MemDev::with_align(disk_len as usize, 4096),
+                MemDev::with_align(disk_len as usize, 4096),
+            ]),
+            dense_parity(
+                vec![
+                    MemDev::with_align(disk_len as usize, 4096),
+                    MemDev::with_align(disk_len as usize, 4096),
+                ],
+                vec![
+                    smol::block_on(IntentLog::create(intent0_dev.clone(), params.clone())).unwrap(),
+                    smol::block_on(IntentLog::create(intent1_dev, params.clone())).unwrap(),
+                ],
+            ),
+        )
+        .unwrap();
+        assert_eq!(core.health_transition_gen(), 0);
+        assert_eq!(core.intent_degraded_gen(), 0);
+
+        // 1. Fail data-0 (gen 0 -> 1); idempotent re-fail does NOT bump.
+        core.fail_disk(DiskRef::Data(0));
+        assert_eq!(core.health_transition_gen(), 1);
+        core.fail_disk(DiskRef::Data(0));
+        assert_eq!(core.health_transition_gen(), 1);
+
+        // 2. Replace data-0 (Failed -> Rebuilding: gen 1 -> 2), then fail data-1 (gen 2 -> 3).
+        let sp0 = MemDev::with_align(disk_len as usize, 4096);
+        core.replace_disk_at_cursor(DiskRef::Data(0), sp0, None, 0)
+            .unwrap();
+        assert_eq!(core.health_transition_gen(), 2);
+        assert_eq!(core.failed_disk_count(), 0);
+        core.fail_disk(DiskRef::Data(1));
+        assert_eq!(core.health_transition_gen(), 3);
+        assert_eq!(core.failed_disk_count(), 1);
+
+        // 3. Cancel data-0 rebuild (Rebuilding -> Failed: gen 3 -> 4).
+        core.cancel_rebuild();
+        assert_eq!(core.health_transition_gen(), 4);
+
+        // 4. Rebuild data-0 to Healthy (install: 4 -> 5, promote: 5 -> 6).
+        let sp0b = MemDev::with_align(disk_len as usize, 4096);
+        core.replace_disk_at_cursor(DiskRef::Data(0), sp0b, None, 0)
+            .unwrap();
+        assert_eq!(core.health_transition_gen(), 5);
+        assert!(
+            smol::block_on(core.rebuild_step(100))
+                .unwrap()
+                .progress
+                .done
+        );
+        assert_eq!(core.health_transition_gen(), 6);
+
+        // 5. External intent EIO on parity-0 bumps intent_degraded_gen (0 -> 1) without failing parity-0;
+        //    replacing parity-0 clears intent_degraded and bumps intent_degraded_gen (1 -> 2).
+        //    First settle/clear so the write issues a real intent-log write!
+        smol::block_on(core.recover()).unwrap();
+        smol::block_on(core.settle()).unwrap();
+        core.set_parity_intent_location(
+            0,
+            IntentLocation::External,
+            ExternalIntentErrorPolicy::DegradeIntent,
+        );
+        intent0_dev.set_fail_write(Some(DevError::Io {
+            errno: 5,
+            transient: false,
+        }));
+        let mut buf = AlignedBuf::new(4096);
+        buf.as_mut_slice().fill(0x33);
+        smol::block_on(core.write(0, 0, &buf)).unwrap();
+        assert!(core.parity_intent_degraded(0));
+        assert_eq!(core.intent_degraded_gen(), 1);
+
+        core.fail_disk(DiskRef::Parity(0));
+        let g_before_par_rep = core.health_transition_gen();
+        let sp_p0 = MemDev::with_align(disk_len as usize, 4096);
+        let sp_p0_int = smol::block_on(IntentLog::create(MemDev::new(ilen), params)).unwrap();
+        core.replace_disk_at_cursor(DiskRef::Parity(0), sp_p0, Some(sp_p0_int), 0)
+            .unwrap();
+        assert_eq!(core.health_transition_gen(), g_before_par_rep + 1);
+        assert!(!core.parity_intent_degraded(0));
+        assert_eq!(core.intent_degraded_gen(), 2);
+    }
+
+    #[test]
+    fn guest_write_survives_ondisk_intent_eio_after_concurrent_parity_replace() {
+        use std::task::{Poll, Waker};
+
+        struct WriteGate {
+            armed: Cell<bool>,
+            parked: Cell<bool>,
+            outcome: Cell<Option<DevResult<()>>>,
+            waker: RefCell<Option<Waker>>,
+        }
+
+        impl WriteGate {
+            fn new() -> Rc<Self> {
+                Rc::new(Self {
+                    armed: Cell::new(false),
+                    parked: Cell::new(false),
+                    outcome: Cell::new(None),
+                    waker: RefCell::new(None),
+                })
+            }
+
+            fn arm(&self) {
+                self.armed.set(true);
+            }
+
+            fn release(&self, res: DevResult<()>) {
+                self.armed.set(false);
+                self.outcome.set(Some(res));
+                if let Some(w) = self.waker.borrow_mut().take() {
+                    w.wake();
+                }
+            }
+
+            async fn wait(&self) -> DevResult<()> {
+                if !self.armed.get() {
+                    return Ok(());
+                }
+                std::future::poll_fn(|cx| {
+                    if let Some(res) = self.outcome.take() {
+                        Poll::Ready(res)
+                    } else {
+                        self.parked.set(true);
+                        *self.waker.borrow_mut() = Some(cx.waker().clone());
+                        Poll::Pending
+                    }
+                })
+                .await
+            }
+        }
+
+        #[derive(Clone)]
+        struct GateDev {
+            inner: MemDev,
+            write_gate: Option<Rc<WriteGate>>,
+        }
+
+        impl GateDev {
+            fn plain(len: usize) -> Self {
+                Self {
+                    inner: MemDev::with_align(len, 4096),
+                    write_gate: None,
+                }
+            }
+
+            fn gated(len: usize, gate: Rc<WriteGate>) -> Self {
+                Self {
+                    inner: MemDev::with_align(len, 4096),
+                    write_gate: Some(gate),
+                }
+            }
+        }
+
+        impl BlockDev for GateDev {
+            fn len_bytes(&self) -> u64 {
+                self.inner.len_bytes()
+            }
+
+            fn io_align(&self) -> u32 {
+                self.inner.io_align()
+            }
+
+            async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
+                self.inner.read_at(off, buf).await
+            }
+
+            async fn write_at(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
+                if let Some(g) = &self.write_gate {
+                    g.wait().await?;
+                }
+                self.inner.write_at(off, buf).await
+            }
+
+            async fn flush(&self) -> DevResult<()> {
+                self.inner.flush().await
+            }
+        }
+
+        let granule = 4096u64;
+        let region = 8192u64;
+        let disk_len = 32 * 1024usize;
+        let region_count = (disk_len as u64) / region;
+        let layout = ArrayLayout::new(granule, region, 2, 1).unwrap();
+        let params = IntentParams::new([0x42; 16], [0x51; 16], region, region_count);
+        let ilen = params.device_len_required() as usize;
+
+        let d0 = GateDev::plain(disk_len);
+        let d1 = GateDev::plain(disk_len);
+        let p0 = GateDev::plain(disk_len);
+        let intent_gate = WriteGate::new();
+        let i0 = GateDev::gated(ilen, Rc::clone(&intent_gate));
+        let log0 = smol::block_on(IntentLog::create(i0, params.clone())).unwrap();
+
+        let core = ArrayCore::new(
+            layout,
+            DEFAULT_IO_ALIGN,
+            dense_data(vec![d0.clone(), d1]),
+            dense_parity(vec![p0], vec![log0]),
+        )
+        .unwrap();
+        core.set_parity_intent_location(
+            0,
+            IntentLocation::OnDisk,
+            ExternalIntentErrorPolicy::DegradeIntent,
+        );
+
+        // Arm the intent write gate and park a guest write inside OnDisk parity mark_dirty.
+        intent_gate.arm();
+        let mut wbuf = AlignedBuf::new(4096);
+        wbuf.as_mut_slice().fill(0xA5);
+        let mut w_fut = Box::pin(core.write(0, 0, &wbuf));
+        assert!(poll_once(w_fut.as_mut()).is_pending());
+        assert!(
+            intent_gate.parked.get(),
+            "guest write should be parked inside OnDisk parity mark_dirty"
+        );
+
+        // Concurrently fail parity-0 and install a rebuilding spare (accepts_writes() == true!).
+        core.fail_disk(DiskRef::Parity(0));
+        let spare_p = GateDev::plain(disk_len);
+        let spare_i = GateDev::plain(ilen);
+        let spare_log = smol::block_on(IntentLog::create(spare_i, params.clone())).unwrap();
+        smol::block_on(spare_log.mark_dirty(0..region_count)).unwrap();
+        core.replace_disk(DiskRef::Parity(0), spare_p, Some(spare_log))
+            .unwrap();
+        assert_eq!(core.parity[0].health(), DiskHealth::Rebuilding);
+        assert!(core.parity[0].accepts_writes());
+
+        // Release old parity-0's parked intent write with fatal EIO.
+        // Guest write MUST succeed cleanly instead of returning -EIO, and the
+        // rebuilding spare MUST remain Rebuilding with clean metrics.
+        intent_gate.release(Err(DevError::Io {
+            errno: 5,
+            transient: false,
+        }));
+        smol::block_on(w_fut).expect("guest write must succeed despite retired OnDisk intent EIO");
+
+        assert_eq!(core.parity[0].health(), DiskHealth::Rebuilding);
+        let pm = core.parity[0].metrics();
+        assert_eq!(pm.intent_errors, 0);
+        assert!(pm.last_error.is_none());
+
+        let mut rbuf = AlignedBuf::new(4096);
+        smol::block_on(core.read(0, 0, &mut rbuf)).unwrap();
+        assert_eq!(rbuf.as_slice(), &[0xA5; 4096]);
+
+        // Converse check: External + FailClosed parity concurrently admin-failed
+        // (without replacement) during fatal mark_dirty EIO MUST still fail closed!
+        let gate2 = WriteGate::new();
+        let i_ext = GateDev::gated(ilen, Rc::clone(&gate2));
+        let log_ext = smol::block_on(IntentLog::create(i_ext, params)).unwrap();
+        let core2 = ArrayCore::new(
+            layout,
+            DEFAULT_IO_ALIGN,
+            dense_data(vec![GateDev::plain(disk_len), GateDev::plain(disk_len)]),
+            dense_parity(vec![GateDev::plain(disk_len)], vec![log_ext]),
+        )
+        .unwrap();
+        core2.set_parity_intent_location(
+            0,
+            IntentLocation::External,
+            ExternalIntentErrorPolicy::FailClosed,
+        );
+        gate2.arm();
+        let mut w_fut2 = Box::pin(core2.write(0, 0, &wbuf));
+        assert!(poll_once(w_fut2.as_mut()).is_pending());
+        assert!(gate2.parked.get());
+
+        // Admin fails parity-0 without replacing it (`!accepts_writes()`), then EIO lands.
+        core2.fail_disk(DiskRef::Parity(0));
+        let eio = DevError::Io {
+            errno: 5,
+            transient: false,
+        };
+        gate2.release(Err(eio));
+        let res2 = smol::block_on(w_fut2);
+        assert!(
+            matches!(res2, Err(ArrayError::Intent(IntentError::Dev(e))) if e == eio),
+            "External+FailClosed fatal EIO must not be swallowed when parity fails concurrently: {res2:?}"
+        );
+    }
+
+    #[test]
+    fn replace_disk_rejection_matrix_leaves_state_unchanged() {
+        let (core, _d0) = make_array(2, 2);
+        let disk_len = 32 * 1024usize;
+        let params = IntentParams::new([0x42; 16], [0x51; 16], 8192, 4);
+        let make_intent = |p: IntentParams| {
+            let idev = MemDev::with_align(p.device_len_required() as usize, 4096);
+            smol::block_on(IntentLog::create(idev, p)).unwrap()
+        };
+        let snapshot = |c: &ArrayCore<MemDev>| {
+            (
+                c.data.iter().map(|d| d.health()).collect::<Vec<_>>(),
+                c.parity.iter().map(|p| p.health()).collect::<Vec<_>>(),
+                c.rebuild_report(),
+                c.retired_stats.get(),
+            )
+        };
+
+        // 1. Healthy target.
+        let before = snapshot(&core);
+        let err = core
+            .replace_disk(DiskRef::Data(0), MemDev::with_align(disk_len, 4096), None)
+            .unwrap_err();
+        assert!(
+            matches!(err, ArrayError::Geometry("replace target is not failed")),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(snapshot(&core), before);
+
+        // Fail Data(0) and Data(1) to test remaining cases.
+        core.fail_disk(DiskRef::Data(0));
+        core.fail_disk(DiskRef::Data(1));
+        core.fail_disk(DiskRef::Parity(0));
+        let before = snapshot(&core);
+
+        // 2. Undersized spare.
+        let err = core
+            .replace_disk(
+                DiskRef::Data(0),
+                MemDev::with_align(disk_len - 4096, 4096),
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, ArrayError::Geometry("replacement device too small")),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(snapshot(&core), before);
+
+        // 3. Data replace with intent log.
+        let err = core
+            .replace_disk(
+                DiskRef::Data(0),
+                MemDev::with_align(disk_len, 4096),
+                Some(make_intent(params.clone())),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ArrayError::Geometry("data replace takes no intent log")
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(snapshot(&core), before);
+
+        // 4. Parity replace without intent log.
+        let err = core
+            .replace_disk(DiskRef::Parity(0), MemDev::with_align(disk_len, 4096), None)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ArrayError::Geometry("parity replace requires an intent log")
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(snapshot(&core), before);
+
+        // 5. Parity replace with mismatched intent geometry (wrong region_size and region_count).
+        let wrong_rsize = IntentParams::new([0x42; 16], [0x51; 16], 4096, 8);
+        let err = core
+            .replace_disk(
+                DiskRef::Parity(0),
+                MemDev::with_align(disk_len, 4096),
+                Some(make_intent(wrong_rsize)),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, ArrayError::Geometry("replacement intent log geometry")),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(snapshot(&core), before);
+
+        let wrong_rcount = IntentParams::new([0x42; 16], [0x51; 16], 8192, 2);
+        let err = core
+            .replace_disk(
+                DiskRef::Parity(0),
+                MemDev::with_align(disk_len, 4096),
+                Some(make_intent(wrong_rcount)),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, ArrayError::Geometry("replacement intent log geometry")),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(snapshot(&core), before);
+
+        // 6. Start a rebuild on Data(0), then reject both rebuilding target and concurrent rebuild.
+        core.replace_disk(DiskRef::Data(0), MemDev::with_align(disk_len, 4096), None)
+            .unwrap();
+        let before = snapshot(&core);
+        let err = core
+            .replace_disk(DiskRef::Data(0), MemDev::with_align(disk_len, 4096), None)
+            .unwrap_err();
+        assert!(
+            matches!(err, ArrayError::Geometry("replace target is not failed")),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(snapshot(&core), before);
+
+        let err = core
+            .replace_disk(DiskRef::Data(1), MemDev::with_align(disk_len, 4096), None)
+            .unwrap_err();
+        assert!(
+            matches!(err, ArrayError::Geometry("another rebuild is in progress")),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(snapshot(&core), before);
     }
 }

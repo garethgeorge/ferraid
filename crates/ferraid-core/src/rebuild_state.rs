@@ -383,4 +383,158 @@ mod tests {
             RebuildResumeDecision::ResumeAt(150)
         );
     }
+
+    #[test]
+    fn prop_compute_resume_plan_invariants() {
+        type DirtyInput = Option<Vec<(u8, u64)>>;
+        type Case = (
+            bool,       // state_is_parity
+            bool,       // member_is_parity
+            bool,       // member_is_failed
+            bool,       // clean_pause
+            bool,       // same_epoch
+            (u8, u64),  // cursor selector + raw
+            u64,        // state_epoch
+            u64,        // mismatch_epoch
+            (u8, u64),  // granules_per_region selector + raw
+            DirtyInput, // dirty regions (selector + raw)
+        );
+        bolero::check!(name = "prop_compute_resume_plan_invariants")
+            .with_type::<Case>()
+            .for_each(
+                |(
+                    state_is_parity,
+                    member_is_parity,
+                    member_is_failed,
+                    clean_pause,
+                    same_epoch,
+                    (cursor_sel, cursor_raw),
+                    state_epoch,
+                    mismatch_epoch,
+                    (gpr_sel, gpr_raw),
+                    dirty_opt,
+                )| {
+                    let cursor_granule = match cursor_sel {
+                        0..=191 => cursor_raw % 513,
+                        192..=223 => u64::MAX,
+                        _ => *cursor_raw,
+                    };
+                    let current_epoch = if *same_epoch {
+                        *state_epoch
+                    } else if *mismatch_epoch == *state_epoch {
+                        state_epoch.wrapping_add(1)
+                    } else {
+                        *mismatch_epoch
+                    };
+                    let granules_per_region = match gpr_sel {
+                        0..=31 => 0,
+                        32..=207 => (gpr_raw % 64) + 1,
+                        208..=231 => u64::MAX,
+                        _ => *gpr_raw,
+                    };
+                    let dirty_vec: Option<Vec<u64>> = dirty_opt.as_ref().map(|items| {
+                        items
+                            .iter()
+                            .map(|(sel, raw)| match sel {
+                                0..=191 => raw % 32,
+                                192..=223 => u64::MAX,
+                                _ => *raw,
+                            })
+                            .collect()
+                    });
+
+                    let state_role = if *state_is_parity {
+                        MemberRole::Parity
+                    } else {
+                        MemberRole::Data
+                    };
+                    let member_role = if *member_is_parity {
+                        MemberRole::Parity
+                    } else {
+                        MemberRole::Data
+                    };
+                    let state = RebuildState {
+                        array_guid: PoolGuid::from_bytes([0x11; 16]).unwrap(),
+                        member_role: state_role,
+                        clean_pause: *clean_pause,
+                        old_part_uuid: PayloadPartUuid::from_bytes([0x22; 16]).unwrap(),
+                        new_part_uuid: PayloadPartUuid::from_bytes([0x33; 16]).unwrap(),
+                        new_meta_part_uuid: None,
+                        new_intent_part_uuid: None,
+                        cursor_granule,
+                        parity_epoch: *state_epoch,
+                    };
+                    let dirty_slice = dirty_vec.as_deref();
+                    let decision = compute_resume_plan(
+                        &state,
+                        member_role,
+                        *member_is_failed,
+                        current_epoch,
+                        dirty_slice,
+                        granules_per_region,
+                    );
+
+                    // Invalid iff member is not failed or role mismatches.
+                    if !*member_is_failed || state_role != member_role {
+                        assert_eq!(decision, RebuildResumeDecision::Invalid);
+                        return;
+                    }
+                    assert_ne!(decision, RebuildResumeDecision::Invalid);
+
+                    // Data rebuild always resumes at cursor_granule.
+                    if member_role == MemberRole::Data {
+                        assert_eq!(decision, RebuildResumeDecision::ResumeAt(cursor_granule));
+                        return;
+                    }
+
+                    // Parity rebuild fences on epoch mismatch, clean_pause, and missing witness.
+                    if *state_epoch != current_epoch {
+                        assert_eq!(decision, RebuildResumeDecision::RestartFromZero);
+                        return;
+                    }
+                    if *clean_pause {
+                        assert_eq!(decision, RebuildResumeDecision::ResumeAt(cursor_granule));
+                        return;
+                    }
+                    let Some(dirty) = dirty_slice else {
+                        assert_eq!(decision, RebuildResumeDecision::RestartFromZero);
+                        return;
+                    };
+                    if granules_per_region == 0 {
+                        assert_eq!(decision, RebuildResumeDecision::RestartFromZero);
+                        return;
+                    }
+
+                    let expected: Vec<u64> = {
+                        let mut v: Vec<u64> = dirty
+                            .iter()
+                            .copied()
+                            .filter(|&r| r.saturating_mul(granules_per_region) < cursor_granule)
+                            .collect();
+                        v.sort_unstable();
+                        v.dedup();
+                        v
+                    };
+                    match decision {
+                        RebuildResumeDecision::ResumeAt(c) => {
+                            assert_eq!(c, cursor_granule);
+                            assert!(expected.is_empty());
+                        }
+                        RebuildResumeDecision::RecomputeRegionsThenResume {
+                            regions,
+                            cursor_granule: c,
+                        } => {
+                            assert_eq!(c, cursor_granule);
+                            assert!(!regions.is_empty());
+                            assert!(regions.windows(2).all(|w| w[0] < w[1]));
+                            assert!(regions.iter().all(|&r| {
+                                r.saturating_mul(granules_per_region) < cursor_granule
+                            }));
+                            assert_eq!(regions, expected);
+                        }
+                        other => panic!("unexpected parity resume decision: {other:?}"),
+                    }
+                },
+            );
+    }
 }

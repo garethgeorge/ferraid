@@ -674,7 +674,12 @@ mod tests {
         // probe_pools_in validates scan_dir and discovers both images.
         let scanned = probe_pools_in(Some(tmp.path())).unwrap();
         assert_eq!(scanned.len(), 1);
-        assert!(probe_pools_in(Some(&tmp.path().join("missing"))).is_err());
+        let missing_err = probe_pools_in(Some(&tmp.path().join("missing"))).unwrap_err();
+        let io_err = missing_err
+            .chain()
+            .find_map(|c| c.downcast_ref::<std::io::Error>())
+            .expect("expected io::Error for missing scan_dir");
+        assert_eq!(io_err.kind(), std::io::ErrorKind::NotFound);
     }
 
     #[test]

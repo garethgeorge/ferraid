@@ -19,51 +19,71 @@
 //! available) and `--config-placement host` zero-touch + equal multi-directory
 //! host config recovery during ordinary `cargo test --workspace`.
 
+use std::collections::BTreeSet;
+use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
 use std::io::Write;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, symlink};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process::Command;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context as TaskContext, Poll, Waker};
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use ferraid_control::admin::pool_create::{CreateOptions, DataInitMode, format_pool_with_options};
 use ferraid_control::control::pool_service::discover_all_pools;
-use ferraid_core::array::DiskHealth;
+use ferraid_core::array::{DiskHealth, IntentLocation};
 use ferraid_core::blockdev::BlockDev;
 use ferraid_core::config_store::{ConfigMirror, ReplicaId, read_best};
 use ferraid_core::file_dev::FileDev;
 use ferraid_core::format::sealed::PAGE_SIZE;
+use ferraid_core::intent::IntentLog;
 use ferraid_core::layout::{DEFAULT_GRANULE_SIZE, align_up};
 use ferraid_core::meta::{
     ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, FsKind, Guid,
-    MemberMeta, MemberRole, MemberState, PoolGuid, PoolName,
+    IntentPartUuid, MemberMeta, MemberRole, MemberState, MetaPartUuid, PartUuid, PayloadPartUuid,
+    PoolGuid, PoolName,
 };
 use ferraid_core::parity::{DataSlot, ParityKind};
 use ferraid_datapath::coordinator::StartOptions;
-use ferraid_datapath::disk::device::ReadOnly;
+use ferraid_datapath::disk::assemble::{
+    AssembleError, OpenPoolOptions, assemble_for_daemon, open_offline_pool,
+};
+use ferraid_datapath::disk::device::{
+    BackingOpenError, ReadOnly, ReadWrite, open_exclusive_backing,
+};
 use ferraid_datapath::disk::gpt::{
-    DEFAULT_META_PARTITION_BYTES, FERRAID_META_TYPE_GUID, FERRAID_META_TYPE_GUID_BYTES,
-    FERRAID_PARITY_TYPE_GUID, FERRAID_PARITY_TYPE_GUID_BYTES, GptPartition,
-    LINUX_FILESYSTEM_TYPE_GUID, LINUX_FILESYSTEM_TYPE_GUID_BYTES, generate_gpt_uuid,
-    plan_append_meta_partition, plan_member_gpt, read_gpt_at, write_gpt_layout,
+    DEFAULT_META_PARTITION_BYTES, FERRAID_INTENT_TYPE_GUID, FERRAID_INTENT_TYPE_GUID_BYTES,
+    FERRAID_META_TYPE_GUID, FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID,
+    FERRAID_PARITY_TYPE_GUID_BYTES, GptPartition, GptTable, LINUX_FILESYSTEM_TYPE_GUID,
+    LINUX_FILESYSTEM_TYPE_GUID_BYTES, generate_gpt_uuid, plan_append_meta_partition,
+    plan_member_gpt, read_gpt_at, write_gpt_layout,
 };
 use ferraid_datapath::disk::host_config::{
     CONFIG_IMG_FILENAME, create_or_ensure_config_img, host_config_paths_for_pool, pool_intent_path,
     read_verified_config_img,
 };
 use ferraid_datapath::disk::member_format::{
-    format_host_intent_file, generate_guid, intent_params_with_epoch, open_parity_intent,
+    WipeScope, format_host_intent_file, format_parity_intent, generate_guid,
+    intent_params_with_epoch, open_parity_intent, wipe_member_slices_locked,
 };
+use ferraid_datapath::disk::planner::PlanError;
 use ferraid_datapath::disk::preflight::{
     ForeignSignature, PlannedAction, PreflightOpts, TargetRole, dedup_canonical_devices,
     preflight_and_lock,
 };
 use ferraid_datapath::disk::probe::probe_pools_in;
 use ferraid_datapath::disk::select::{PoolLocality, classify_pool_locality};
+use ferraid_datapath::io::uring_dev::UringReactor;
 use ferraid_datapath::ublk::array_target::start_array_with_options;
+use ferraid_proto::status::JobTerminalState;
 use ferraid_test::array_rig::{RIG_REGION_SIZE, create_sized_file};
 use ferraid_test::fs::{self as test_fs, FsType};
 use ferraid_test::harness::{
@@ -1163,15 +1183,43 @@ fn preflight_blocks_mounted_and_held_disks() {
     create_sized_file(&held_img, RAW_DISK_BYTES).unwrap();
     let loop_h = LoopDev::attach_raw(&held_img).expect("attach held disk loop");
 
+    let assert_preflight_failed = |err: anyhow::Error, needle: &str, ctx: &str| {
+        let matched = err.chain().any(|cause| {
+            matches!(
+                cause.downcast_ref::<PlanError>(),
+                Some(PlanError::PreFlightFailed(msg)) if msg.contains(needle)
+            )
+        });
+        assert!(
+            matched,
+            "{ctx}: expected PlanError::PreFlightFailed containing {needle:?}, got {err:#}"
+        );
+    };
+    let assert_kernel_busy = |err: anyhow::Error, expected_path: &Path, ctx: &str| {
+        let matched = err.chain().any(|cause| {
+            matches!(
+                cause.downcast_ref::<BackingOpenError>(),
+                Some(BackingOpenError::KernelExclusiveBusy { path }) if path == expected_path
+            )
+        });
+        assert!(
+            matched,
+            "{ctx}: expected BackingOpenError::KernelExclusiveBusy for {}, got {err:#}",
+            expected_path.display()
+        );
+    };
+
     // (a) Duplicate canonical device & parent+child rejection.
-    assert!(
+    let dup_err =
         dedup_canonical_devices(&[loop_h.path().to_path_buf(), loop_h.path().to_path_buf()])
-            .is_err(),
-        "duplicate block device must be rejected"
-    );
-    assert!(
-        dedup_canonical_devices(&[loop_m.path().to_path_buf(), loop_m_p1.clone()]).is_err(),
-        "parent whole-disk paired with child partition must be rejected"
+            .expect_err("duplicate block device must be rejected");
+    assert_preflight_failed(dup_err, "duplicate device", "duplicate block device");
+    let conflict_err = dedup_canonical_devices(&[loop_m.path().to_path_buf(), loop_m_p1.clone()])
+        .expect_err("parent whole-disk paired with child partition must be rejected");
+    assert_preflight_failed(
+        conflict_err,
+        "conflicting whole-disk and partition",
+        "parent whole-disk + child partition",
     );
 
     // (b) Mounted partition & parent whole disk unconditionally refused EVEN WITH force=true!
@@ -1183,17 +1231,26 @@ fn preflight_blocks_mounted_and_held_disks() {
             force: true,
             ..Default::default()
         };
-        assert!(
-            preflight_and_lock::<ReadOnly>(&loop_m_p1, TargetRole::DataAdd, force_opts).is_err(),
-            "mounted partition MUST be refused even with --force"
-        );
-        assert!(
-            preflight_and_lock::<ReadOnly>(&loop_m_p1, TargetRole::Parity, force_opts).is_err(),
-            "mounted partition as parity MUST be refused even with --force"
-        );
-        assert!(
-            preflight_and_lock::<ReadOnly>(loop_m.path(), TargetRole::Parity, force_opts).is_err(),
-            "parent whole disk of mounted partition MUST be refused even with --force"
+        let err_mnt_data =
+            preflight_and_lock::<ReadOnly>(&loop_m_p1, TargetRole::DataAdd, force_opts)
+                .err()
+                .expect("mounted partition MUST be refused even with --force");
+        assert_kernel_busy(err_mnt_data, &loop_m_p1, "mounted partition as data");
+
+        let err_mnt_parity =
+            preflight_and_lock::<ReadOnly>(&loop_m_p1, TargetRole::Parity, force_opts)
+                .err()
+                .expect("mounted partition as parity MUST be refused even with --force");
+        assert_kernel_busy(err_mnt_parity, &loop_m_p1, "mounted partition as parity");
+
+        let err_mnt_parent =
+            preflight_and_lock::<ReadOnly>(loop_m.path(), TargetRole::Parity, force_opts)
+                .err()
+                .expect("parent whole disk of mounted partition MUST be refused even with --force");
+        assert_kernel_busy(
+            err_mnt_parent,
+            loop_m.path(),
+            "parent whole disk of mounted partition",
         );
 
         mnt.unmount().expect("unmount XFS");
@@ -1209,14 +1266,20 @@ fn preflight_blocks_mounted_and_held_disks() {
             force: true,
             ..Default::default()
         };
-        assert!(
-            preflight_and_lock::<ReadOnly>(loop_h.path(), TargetRole::Parity, force_opts).is_err(),
-            "dm-held disk MUST be refused as parity even with --force"
-        );
-        assert!(
+        let err_dm_parity =
+            preflight_and_lock::<ReadOnly>(loop_h.path(), TargetRole::Parity, force_opts)
+                .err()
+                .expect("dm-held disk MUST be refused as parity even with --force");
+        assert_kernel_busy(err_dm_parity, loop_h.path(), "dm-held disk as parity");
+
+        let err_dm_replace =
             preflight_and_lock::<ReadOnly>(loop_h.path(), TargetRole::DataReplace, force_opts)
-                .is_err(),
-            "dm-held disk MUST be refused as replace target even with --force"
+                .err()
+                .expect("dm-held disk MUST be refused as replace target even with --force");
+        assert_kernel_busy(
+            err_dm_replace,
+            loop_h.path(),
+            "dm-held disk as replace target",
         );
         drop(dm);
     }
@@ -1231,15 +1294,20 @@ fn preflight_blocks_mounted_and_held_disks() {
     assert!(blank_rep.signatures.is_empty());
 
     // (d) Unmounted XFS partition: refused without adopt/force, permitted with adopt=true!
-    assert!(
+    let err_xfs_data =
         preflight_and_lock::<ReadOnly>(&loop_m_p1, TargetRole::DataAdd, PreflightOpts::default())
-            .is_err(),
-        "unmounted XFS must be refused with adopt=false, force=false"
-    );
-    assert!(
+            .err()
+            .expect("unmounted XFS must be refused with adopt=false, force=false");
+    assert_preflight_failed(err_xfs_data, "Xfs filesystem", "unmounted XFS as data");
+
+    let err_xfs_parity =
         preflight_and_lock::<ReadOnly>(&loop_m_p1, TargetRole::Parity, PreflightOpts::default())
-            .is_err(),
-        "unmounted XFS must be refused as parity without force"
+            .err()
+            .expect("unmounted XFS must be refused as parity without force");
+    assert_preflight_failed(
+        err_xfs_parity,
+        "refusing parity target without --force",
+        "unmounted XFS as parity",
     );
     let adopt_rep = preflight_and_lock::<ReadOnly>(
         &loop_m_p1,
@@ -1441,8 +1509,15 @@ fn foreign_import_roundtrip() {
         Err(e) => e,
     };
     assert!(
-        format!("{err:#}").contains("FOREIGN"),
-        "expected FOREIGN refusal, got {err:#}"
+        err.chain().any(|cause| matches!(
+            cause.downcast_ref::<AssembleError>(),
+            Some(AssembleError::ForeignPool {
+                pool_name,
+                pool_guid,
+                ..
+            }) if pool_name == "foreignpool" && *pool_guid == array_guid
+        )),
+        "expected AssembleError::ForeignPool for 'foreignpool' ({array_guid}), got {err:#}"
     );
     assert!(
         !pool_host_dir.join(CONFIG_IMG_FILENAME).exists(),
@@ -2111,51 +2186,43 @@ fn partition_leaf_host_config_full_lifecycle() {
     let run_dir = ferraid_test::harness::create_short_run_dir().unwrap();
     fs::create_dir_all(&host_dir).unwrap();
 
-    // Helper: create a shared disk with dummy P1 (4 MiB) + payload P2 leaf (64 MiB).
-    let make_shared_disk =
-        |name: &str, pay_type: [u8; 16]| -> Result<(LoopDev, PathBuf, PathBuf)> {
-            let img = scratch.path().join(name);
-            create_sized_file(&img, 76 << 20)?;
-            let lbs = 512u64;
-            let parts = [
-                GptPartition {
-                    part_num: 1,
-                    type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
-                    part_uuid: generate_gpt_uuid()?,
-                    first_lba: (1 << 20) / lbs,
-                    last_lba: (5 << 20) / lbs - 1,
-                    attributes: 0,
-                    name: "dummy-p1".into(),
-                },
-                GptPartition {
-                    part_num: 2,
-                    type_guid: pay_type,
-                    part_uuid: generate_gpt_uuid()?,
-                    first_lba: (8 << 20) / lbs,
-                    last_lba: (72 << 20) / lbs - 1,
-                    attributes: 0,
-                    name: "payload-p2".into(),
-                },
-            ];
-            {
-                let f = OpenOptions::new().read(true).write(true).open(&img)?;
-                write_gpt_layout(&f, 76 << 20, lbs, generate_gpt_uuid()?, &parts)?;
-                f.sync_all()?;
-            }
-            let ld = LoopDev::attach_partscan(&img)?;
-            let p1 = ld.wait_part(1)?;
-            let p2 = ld.wait_part(2)?;
-            Ok((ld, p1, p2))
-        };
-
-    let (_ld0, _d0_p1, d0_p2) =
-        make_shared_disk("shared_d0.img", LINUX_FILESYSTEM_TYPE_GUID_BYTES).unwrap();
-    let (_ld1, _d1_p1, d1_p2) =
-        make_shared_disk("shared_d1.img", LINUX_FILESYSTEM_TYPE_GUID_BYTES).unwrap();
-    let (_lp0, _p0_p1, p0_p2) =
-        make_shared_disk("shared_p0.img", FERRAID_PARITY_TYPE_GUID_BYTES).unwrap();
-    let (_lsp, _sp_p1, sp_p2) =
-        make_shared_disk("shared_sp.img", LINUX_FILESYSTEM_TYPE_GUID_BYTES).unwrap();
+    let d0 = make_shared_loop_disk(
+        scratch.path(),
+        "shared_d0.img",
+        LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+        4,
+        64,
+        0,
+    )
+    .unwrap();
+    let d1 = make_shared_loop_disk(
+        scratch.path(),
+        "shared_d1.img",
+        LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+        4,
+        64,
+        0,
+    )
+    .unwrap();
+    let p0 = make_shared_loop_disk(
+        scratch.path(),
+        "shared_p0.img",
+        FERRAID_PARITY_TYPE_GUID_BYTES,
+        4,
+        64,
+        0,
+    )
+    .unwrap();
+    let sp = make_shared_loop_disk(
+        scratch.path(),
+        "shared_sp.img",
+        LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+        4,
+        64,
+        0,
+    )
+    .unwrap();
+    let (d0_p2, d1_p2, p0_p2, sp_p2) = (&d0.p2, &d1.p2, &p0.p2, &sp.p2);
 
     let binary = ferraid_binary().unwrap();
 
@@ -2180,9 +2247,18 @@ fn partition_leaf_host_config_full_lifecycle() {
         ])
         .output()
         .unwrap();
+    let bad_stderr = String::from_utf8_lossy(&bad.stderr);
+    assert_eq!(
+        bad.status.code(),
+        Some(1),
+        "expected ExitClass::Error (1) for --config-placement all on partition leaf, got {:?}:\nstderr: {bad_stderr}",
+        bad.status.code()
+    );
     assert!(
-        !bad.status.success(),
-        "expected --config-placement all on partition leaf to be rejected"
+        bad_stderr.contains("is a partition node")
+            && bad_stderr.contains("--config-placement all")
+            && bad_stderr.contains("--config-placement host"),
+        "expected partition leaf / config-placement refusal in stderr, got:\n{bad_stderr}"
     );
 
     // 2. Format cleanly with `--config-placement host` on payload P2 leaves only.
@@ -2288,4 +2364,1434 @@ fn partition_leaf_host_config_full_lifecycle() {
         wipe_out.contains("carries no authenticated ferraid config or intent header"),
         "unexpected wipe output:\n{wipe_out}"
     );
+}
+
+// ============================================================================
+// Shared helpers for kernel partition-leaf & external-intent VM tests
+// ============================================================================
+
+struct SharedLoopDisk {
+    ld: LoopDev,
+    img: PathBuf,
+    p1: PathBuf,
+    p2: PathBuf,
+    total_bytes: u64,
+    p2_off: u64,
+    p2_len: u64,
+    disk_guid: [u8; 16],
+    table: GptTable,
+}
+
+fn make_shared_loop_disk(
+    dir: &Path,
+    name: &str,
+    pay_type: [u8; 16],
+    dummy_mb: u64,
+    payload_mb: u64,
+    tail_spare_mb: u64,
+) -> Result<SharedLoopDisk> {
+    let lbs = 512u64;
+    let p1_off = 1u64 << 20;
+    let p1_len = dummy_mb << 20;
+    let p2_off = align_up(p1_off + p1_len + (1 << 20), 1 << 20);
+    let p2_len = payload_mb << 20;
+    let total_bytes = p2_off + p2_len + ((tail_spare_mb + 2) << 20);
+
+    let img = dir.join(name);
+    create_sized_file(&img, total_bytes)?;
+    let disk_guid = generate_gpt_uuid()?;
+    let parts = [
+        GptPartition {
+            part_num: 1,
+            type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+            part_uuid: generate_gpt_uuid()?,
+            first_lba: p1_off / lbs,
+            last_lba: (p1_off + p1_len) / lbs - 1,
+            attributes: 0,
+            name: "dummy-p1".into(),
+        },
+        GptPartition {
+            part_num: 2,
+            type_guid: pay_type,
+            part_uuid: generate_gpt_uuid()?,
+            first_lba: p2_off / lbs,
+            last_lba: (p2_off + p2_len) / lbs - 1,
+            attributes: 0,
+            name: "payload-p2".into(),
+        },
+    ];
+    let table = {
+        let f = OpenOptions::new().read(true).write(true).open(&img)?;
+        let tbl = write_gpt_layout(&f, total_bytes, lbs, disk_guid, &parts)?;
+        f.sync_all()?;
+        tbl
+    };
+    let ld = LoopDev::attach_partscan(&img)?;
+    let p1 = ld.wait_part(1)?;
+    let p2 = ld.wait_part(2)?;
+    Ok(SharedLoopDisk {
+        ld,
+        img,
+        p1,
+        p2,
+        total_bytes,
+        p2_off,
+        p2_len,
+        disk_guid,
+        table,
+    })
+}
+
+fn wait_by_partuuid(guid: Guid) -> Result<PathBuf> {
+    let _ = Command::new("udevadm")
+        .args(["settle", "--timeout=5"])
+        .status();
+    let link = PathBuf::from(format!("/dev/disk/by-partuuid/{guid}"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !link.exists() {
+        ensure!(
+            Instant::now() < deadline,
+            "udev by-partuuid symlink {} did not appear",
+            link.display()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(link)
+}
+
+fn zero_gpt_headers(img: &Path, dev_len: u64, lbs: u64) -> Result<()> {
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(img)
+        .with_context(|| format!("open {} to zero GPT headers", img.display()))?;
+    let zeros = vec![0u8; (34 * lbs) as usize];
+    f.write_all_at(&zeros, lbs)?;
+    let backup_off = dev_len.saturating_sub(34 * lbs);
+    f.write_all_at(&zeros, backup_off)?;
+    f.sync_all()?;
+    Ok(())
+}
+
+/// Resize a live kernel partition slot in-place via Linux `BLKPG_RESIZE_PARTITION`
+/// without tearing down the partition node or changing its `(major, minor)`.
+fn blkpg_resize_partition(
+    parent_loop: &Path,
+    part_num: i32,
+    start_bytes: i64,
+    length_bytes: i64,
+) -> Result<()> {
+    #[repr(C)]
+    struct BlkpgIoctlArg {
+        op: libc::c_int,
+        flags: libc::c_int,
+        datalen: libc::c_int,
+        data: *mut libc::c_void,
+    }
+    #[repr(C)]
+    struct BlkpgPartition {
+        start: i64,
+        length: i64,
+        pno: libc::c_int,
+        devname: [libc::c_char; 64],
+        volname: [libc::c_char; 64],
+    }
+    const BLKPG: libc::c_ulong = 0x1269;
+    const BLKPG_RESIZE_PARTITION: libc::c_int = 3;
+
+    let f = File::open(parent_loop)
+        .with_context(|| format!("open {} for BLKPG resize", parent_loop.display()))?;
+    let mut part = BlkpgPartition {
+        start: start_bytes,
+        length: length_bytes,
+        pno: part_num,
+        devname: [0; 64],
+        volname: [0; 64],
+    };
+    let mut arg = BlkpgIoctlArg {
+        op: BLKPG_RESIZE_PARTITION,
+        flags: 0,
+        datalen: std::mem::size_of::<BlkpgPartition>() as libc::c_int,
+        data: (&raw mut part).cast(),
+    };
+    let rc = unsafe { libc::ioctl(f.as_raw_fd(), BLKPG as _, &mut arg) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        bail!(
+            "BLKPG_RESIZE_PARTITION on {} part {part_num} failed: {err}",
+            parent_loop.display()
+        );
+    }
+    Ok(())
+}
+
+/// Deterministically pause `open_offline_pool` inside Phase 2's udev-tolerant
+/// `flock` retry window on `leaf_path` (holding a shared `LOCK_SH` without
+/// `O_EXCL`), apply `mutate` once `inotify` confirms Phase 2 opened `leaf_path`,
+/// and then release `LOCK_SH` so `verify_claimed_slice` observes the mutation.
+fn run_with_phase2_leaf_mutation<R, FOp, FMut>(
+    leaf_path: &Path,
+    wait_for_probe_close: bool,
+    op: FOp,
+    mutate: FMut,
+) -> R
+where
+    R: Send,
+    FOp: FnOnce() -> R + Send,
+    FMut: FnOnce(),
+{
+    let _ = Command::new("udevadm")
+        .args(["settle", "--timeout=5"])
+        .status();
+
+    let lock_file = File::open(leaf_path)
+        .unwrap_or_else(|e| panic!("open {} for LOCK_SH gate: {e}", leaf_path.display()));
+    let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_SH) };
+    assert_eq!(
+        rc,
+        0,
+        "flock(LOCK_SH) on {} failed: {}",
+        leaf_path.display(),
+        std::io::Error::last_os_error()
+    );
+
+    let raw_ifd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+    assert!(
+        raw_ifd >= 0,
+        "inotify_init1 failed: {}",
+        std::io::Error::last_os_error()
+    );
+    let ifd = unsafe { OwnedFd::from_raw_fd(raw_ifd) };
+    let c_leaf = CString::new(leaf_path.as_os_str().as_bytes()).expect("CString leaf path");
+    let wd = unsafe {
+        libc::inotify_add_watch(
+            ifd.as_raw_fd(),
+            c_leaf.as_ptr(),
+            libc::IN_OPEN | libc::IN_CLOSE_NOWRITE,
+        )
+    };
+    assert!(
+        wd >= 0,
+        "inotify_add_watch({}) failed: {}",
+        leaf_path.display(),
+        std::io::Error::last_os_error()
+    );
+
+    let op_done = Arc::new(AtomicBool::new(false));
+    let op_done_worker = Arc::clone(&op_done);
+
+    std::thread::scope(|s| {
+        let worker = s.spawn(move || {
+            let res = op();
+            op_done_worker.store(true, Ordering::Release);
+            res
+        });
+
+        let mut saw_close = !wait_for_probe_close;
+        let mut hit_phase2_open = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut buf = [0u8; 4096];
+
+        while !hit_phase2_open && Instant::now() < deadline {
+            let mut pfd = libc::pollfd {
+                fd: ifd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let prc = unsafe { libc::poll(&mut pfd, 1, 50) };
+            if prc > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                let n = unsafe { libc::read(ifd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+                if n > 0 {
+                    let mut pos = 0usize;
+                    let ev_hdr = std::mem::size_of::<libc::inotify_event>();
+                    while pos + ev_hdr <= n as usize {
+                        let ev = unsafe {
+                            std::ptr::read_unaligned(
+                                buf.as_ptr().add(pos).cast::<libc::inotify_event>(),
+                            )
+                        };
+                        if (ev.mask & libc::IN_CLOSE_NOWRITE) != 0 {
+                            saw_close = true;
+                        }
+                        if saw_close && (ev.mask & libc::IN_OPEN) != 0 {
+                            hit_phase2_open = true;
+                            break;
+                        }
+                        pos += ev_hdr + ev.len as usize;
+                    }
+                }
+            } else if op_done.load(Ordering::Acquire) {
+                break;
+            }
+        }
+
+        if hit_phase2_open {
+            mutate();
+        }
+        drop(lock_file);
+        let res = worker.join().expect("phase2 mutation worker panicked");
+        assert!(
+            hit_phase2_open,
+            "never observed Phase 2 IN_OPEN on {} (saw_close={saw_close})",
+            leaf_path.display()
+        );
+        res
+    })
+}
+
+struct ExternalIntentPoolFixture {
+    _dir: tempfile::TempDir,
+    pools_dir: PathBuf,
+    intent_dir: PathBuf,
+    pool_name: String,
+    array_guid: Guid,
+    loop_d0: LoopDev,
+    loop_p0: LoopDev,
+    loop_ext: LoopDev,
+    ext_img: PathBuf,
+    ext_p1: PathBuf,
+    ext_len: u64,
+    ext_disk_guid: [u8; 16],
+    ext_p1_off: u64,
+    ext_p1_len: u64,
+    ext_raw_uuid: [u8; 16],
+    intent_uuid: IntentPartUuid,
+    by_partuuid: PathBuf,
+    p0_part_uuid: PayloadPartUuid,
+    usable_bytes: u64,
+}
+
+fn create_external_intent_pool(pool_name: &str) -> Result<ExternalIntentPoolFixture> {
+    let dir = tempfile::Builder::new()
+        .prefix("ferraid-ext-intent-")
+        .tempdir_in(ferraid_test::scratch_base())
+        .context("scratch dir")?;
+    let pools_dir = dir.path().join("pools");
+    let intent_dir = dir.path().join("intents");
+    fs::create_dir_all(&pools_dir)?;
+    fs::create_dir_all(&intent_dir)?;
+
+    let lbs = 512u64;
+    let member_bytes = 32u64 << 20;
+    let d0_img = dir.path().join("d0.img");
+    let p0_img = dir.path().join("p0.img");
+    create_sized_file(&d0_img, member_bytes)?;
+    create_sized_file(&p0_img, member_bytes)?;
+
+    let d0_tbl = write_and_verify_gpt_file(
+        &d0_img,
+        member_bytes,
+        lbs,
+        &plan_member_gpt(
+            member_bytes,
+            lbs,
+            MemberRole::Data,
+            "ferraid-data-ext",
+            pool_name,
+            true,
+            DEFAULT_META_PARTITION_BYTES,
+        )?
+        .partitions(),
+    )?;
+    let p0_tbl = write_and_verify_gpt_file(
+        &p0_img,
+        member_bytes,
+        lbs,
+        &plan_member_gpt(
+            member_bytes,
+            lbs,
+            MemberRole::Parity,
+            "ferraid-parity-ext",
+            pool_name,
+            true,
+            DEFAULT_META_PARTITION_BYTES,
+        )?
+        .partitions(),
+    )?;
+
+    let ext_len = 8u64 << 20;
+    let ext_p1_off = 1u64 << 20;
+    let ext_p1_len = 4u64 << 20;
+    let ext_img = dir.path().join("ext_intent.img");
+    create_sized_file(&ext_img, ext_len)?;
+    let ext_disk_guid = generate_gpt_uuid()?;
+    let ext_raw_uuid = generate_gpt_uuid()?;
+    let ext_tbl = {
+        let f = OpenOptions::new().read(true).write(true).open(&ext_img)?;
+        let tbl = write_gpt_layout(
+            &f,
+            ext_len,
+            lbs,
+            ext_disk_guid,
+            &[GptPartition {
+                part_num: 1,
+                type_guid: FERRAID_INTENT_TYPE_GUID_BYTES,
+                part_uuid: ext_raw_uuid,
+                first_lba: ext_p1_off / lbs,
+                last_lba: (ext_p1_off + ext_p1_len) / lbs - 1,
+                attributes: 0,
+                name: "ferraid-ext-intent".into(),
+            }],
+        )?;
+        f.sync_all()?;
+        tbl
+    };
+    let intent_guid = ext_tbl.find_by_type(&FERRAID_INTENT_TYPE_GUID_BYTES)[0].part_uuid_guid();
+    let intent_uuid = IntentPartUuid::try_new(intent_guid).context("non-zero intent uuid")?;
+
+    let loop_d0 = LoopDev::attach_partscan(&d0_img)?;
+    let loop_p0 = LoopDev::attach_partscan(&p0_img)?;
+    let loop_ext = LoopDev::attach_partscan(&ext_img)?;
+    let d0_p2 = loop_d0.wait_part(2)?;
+    let p0_p2 = loop_p0.wait_part(2)?;
+    let ext_p1 = loop_ext.wait_part(1)?;
+    let by_partuuid = wait_by_partuuid(intent_guid)?;
+
+    let d0_p1_part = d0_tbl
+        .find_unique_by_type(&LINUX_FILESYSTEM_TYPE_GUID_BYTES)
+        .context("d0 payload partition")?;
+    let p0_p1_part = p0_tbl.find_by_type(&FERRAID_PARITY_TYPE_GUID_BYTES)[0];
+    let usable_bytes = d0_p1_part.len_bytes(lbs).min(p0_p1_part.len_bytes(lbs));
+    let d0_pu = PayloadPartUuid::try_new(d0_p1_part.part_uuid_guid()).unwrap();
+    let p0_pu = PayloadPartUuid::try_new(p0_p1_part.part_uuid_guid()).unwrap();
+    let d0_meta = d0_tbl.find_by_type(&FERRAID_META_TYPE_GUID_BYTES)[0]
+        .meta_part_uuid()
+        .unwrap();
+    let p0_meta = p0_tbl.find_by_type(&FERRAID_META_TYPE_GUID_BYTES)[0]
+        .meta_part_uuid()
+        .unwrap();
+
+    let array_guid = generate_guid()?;
+    let meta = ArrayMeta {
+        format_version: ARRAY_META_FORMAT_VERSION,
+        config_placement: ConfigPlacement::All,
+        array_guid: PoolGuid::try_new(array_guid).unwrap(),
+        array_name: PoolName::new(pool_name).map_err(|e| anyhow::anyhow!("{e}"))?,
+        granule_size: DEFAULT_GRANULE_SIZE,
+        region_size: RIG_REGION_SIZE,
+        io_align: DEFAULT_IO_ALIGN,
+        expected_host_replicas: 1,
+        members: vec![
+            MemberMeta::new_data(
+                d0_pu,
+                DataSlot::new(0).unwrap(),
+                MemberState::Ok,
+                usable_bytes,
+                Some(d0_meta),
+            ),
+            MemberMeta::new_parity(
+                p0_pu,
+                ParityKind::P,
+                MemberState::Ok,
+                usable_bytes,
+                0,
+                Some(p0_meta),
+                Some(intent_uuid),
+            ),
+        ],
+        lineage: Vec::new(),
+    };
+    meta.validate().map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    let host_cfg = host_config_paths_for_pool(std::slice::from_ref(&pools_dir), array_guid)
+        .into_iter()
+        .next()
+        .unwrap();
+    create_or_ensure_config_img(&host_cfg)?;
+    let replicas = vec![
+        (FileDev::open(&d0_p2, true)?, ReplicaId::Disk(d0_meta)),
+        (FileDev::open(&p0_p2, true)?, ReplicaId::Disk(p0_meta)),
+        (FileDev::open(&host_cfg, true)?, ReplicaId::Host(0)),
+    ];
+    block_on(ConfigMirror::format(replicas, meta)).map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    Ok(ExternalIntentPoolFixture {
+        _dir: dir,
+        pools_dir,
+        intent_dir,
+        pool_name: pool_name.to_string(),
+        array_guid,
+        loop_d0,
+        loop_p0,
+        loop_ext,
+        ext_img,
+        ext_p1,
+        ext_len,
+        ext_disk_guid,
+        ext_p1_off,
+        ext_p1_len,
+        ext_raw_uuid,
+        intent_uuid,
+        by_partuuid,
+        p0_part_uuid: p0_pu,
+        usable_bytes,
+    })
+}
+
+fn list_host_intent_files(intent_dir: &Path, array_guid: Guid) -> Vec<PathBuf> {
+    let dir = intent_dir.join(array_guid.to_hex());
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("intent_") && n.ends_with(".img"))
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+// ============================================================================
+// 7. Kernel Partition-Leaf EBUSY Fallback, Guards, Drift & Scoped Wipe Tests
+// ============================================================================
+
+/// Shared loop disk hosting a mounted sibling `dummy-p1` alongside a
+/// `--config-placement host` payload `p2`: verifies explicit whole-disk
+/// `O_EXCL EBUSY` fallback and auto-scan boot succeed without locking the whole
+/// disk, and verifies `try_open_partition_leaf_for_member` rejects both
+/// `intent_part_uuid.is_some()` and undersized partition leaves with
+/// `AssembleError::InvalidMemberBacking`.
+#[test]
+#[ignore]
+fn dm_partition_leaf_ebusy_fallback_with_mounted_sibling() {
+    env_logger::try_init().ok();
+    let scratch = tempfile::Builder::new()
+        .prefix("ferraid-leaf-ebusy-")
+        .tempdir_in(ferraid_test::scratch_base())
+        .expect("scratch dir");
+    let host_dir = scratch.path().join("pools");
+    let empty_scan_dir = scratch.path().join("empty_scan");
+    fs::create_dir_all(&host_dir).unwrap();
+    fs::create_dir_all(&empty_scan_dir).unwrap();
+
+    let d0 = make_shared_loop_disk(
+        scratch.path(),
+        "ebusy_d0.img",
+        LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+        8,
+        64,
+        0,
+    )
+    .expect("shared d0");
+    let d1 = make_shared_loop_disk(
+        scratch.path(),
+        "ebusy_d1.img",
+        LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+        8,
+        64,
+        0,
+    )
+    .expect("shared d1");
+    let p0 = make_shared_loop_disk(
+        scratch.path(),
+        "ebusy_p0.img",
+        FERRAID_PARITY_TYPE_GUID_BYTES,
+        8,
+        64,
+        0,
+    )
+    .expect("shared p0");
+
+    // Mount dummy-p1 on both d0 and p0 so whole-disk O_EXCL returns EBUSY.
+    test_fs::mkfs(&d0.p1, FsType::Ext4).expect("mkfs.ext4 d0 dummy-p1");
+    test_fs::mkfs(&p0.p1, FsType::Ext4).expect("mkfs.ext4 p0 dummy-p1");
+    let mp_d0 = tempfile::tempdir().unwrap();
+    let mp_p0 = tempfile::tempdir().unwrap();
+    let mnt_d0 = test_fs::mount(&d0.p1, mp_d0.path()).expect("mount d0 dummy-p1");
+    let mnt_p0 = test_fs::mount(&p0.p1, mp_p0.path()).expect("mount p0 dummy-p1");
+    let sibling_file = mnt_d0.path().join("sibling.txt");
+    fs::write(&sibling_file, b"mounted-sibling-intact").unwrap();
+
+    // Confirm whole disk really rejects O_EXCL with EBUSY while p1 is mounted.
+    let busy_err = open_exclusive_backing::<ReadOnly>(d0.ld.path())
+        .err()
+        .expect("whole disk with mounted sibling must fail O_EXCL");
+    assert!(
+        busy_err.chain().any(|c| matches!(
+            c.downcast_ref::<BackingOpenError>(),
+            Some(BackingOpenError::KernelExclusiveBusy { .. })
+        )),
+        "expected KernelExclusiveBusy on whole disk, got {busy_err:#}"
+    );
+
+    // Format `--config-placement host` pool on payload p2 leaves.
+    let report = format_pool_with_options(
+        "ebusypool",
+        &[d0.p2.clone(), d1.p2.clone()],
+        std::slice::from_ref(&p0.p2),
+        DEFAULT_GRANULE_SIZE,
+        RIG_REGION_SIZE,
+        &CreateOptions {
+            config_placement: ConfigPlacement::Host,
+            data_init: DataInitMode::Adopt,
+            host_config_dirs: vec![host_dir.clone()],
+            ..Default::default()
+        },
+    )
+    .expect("format host-config pool on p2 leaves while p1 is mounted");
+
+    let d0_p2_guid = d0.table.partitions[1].part_uuid_guid();
+    let p0_p2_guid = p0.table.partitions[1].part_uuid_guid();
+    wait_by_partuuid(d0_p2_guid).unwrap();
+    wait_by_partuuid(d1.table.partitions[1].part_uuid_guid()).unwrap();
+    wait_by_partuuid(p0_p2_guid).unwrap();
+
+    let whole_disks = vec![
+        d0.ld.path().to_path_buf(),
+        d1.ld.path().to_path_buf(),
+        p0.ld.path().to_path_buf(),
+    ];
+    let leaf_disks = vec![d0.p2.clone(), d1.p2.clone(), p0.p2.clone()];
+
+    // 1. Explicit whole-disk assembly hits EBUSY fallback -> opens p2 kernel leaves.
+    {
+        let mut opts = OpenPoolOptions::for_pool("ebusypool");
+        opts.host_config_dirs = vec![host_dir.clone()];
+        let off = open_offline_pool(&whole_disks, &opts)
+            .expect("explicit whole-disk open must fall back to p2 leaves on EBUSY");
+        assert_eq!(off.disks[&d0_p2_guid].path, d0.p2);
+        assert_eq!(off.disks[&p0_p2_guid].path, p0.p2);
+    }
+
+    // 2. Auto-scan with /sys/block (EBUSY fallback) AND with empty scan_dir
+    //    (direct `auto_scanned` leaf fallback) both succeed.
+    {
+        let mut opts = OpenPoolOptions::for_pool("ebusypool");
+        opts.host_config_dirs = vec![host_dir.clone()];
+        let off = open_offline_pool(&[], &opts).expect("auto-scan EBUSY fallback");
+        assert_eq!(off.disks[&d0_p2_guid].path, d0.p2);
+        assert_eq!(off.disks[&p0_p2_guid].path, p0.p2);
+    }
+    {
+        let mut opts = OpenPoolOptions::for_pool("ebusypool");
+        opts.host_config_dirs = vec![host_dir.clone()];
+        opts.scan_dir = Some(empty_scan_dir.clone());
+        let off = open_offline_pool(&[], &opts).expect("auto-scan direct leaf fallback");
+        assert_eq!(off.disks[&d0_p2_guid].path, d0.p2);
+        assert_eq!(off.disks[&p0_p2_guid].path, p0.p2);
+    }
+
+    // 3. Live boot works both via explicit leaf paths and via auto-scan with mounted sibling.
+    let m0 = marker(0x81);
+    let m1 = marker(0x82);
+    {
+        let mut opts = StartOptions::for_pool("ebusypool");
+        opts.host_config_dirs = vec![host_dir.clone()];
+        let handle = start_array_with_options(&leaf_disks, opts).expect("explicit leaf boot");
+        write_marker(&handle.vdevs()[0].bdev_path, MARK_OFF, &m0).unwrap();
+        write_marker(&handle.vdevs()[1].bdev_path, MARK_OFF, &m1).unwrap();
+        handle.stop().expect("stop after explicit leaf boot");
+    }
+    {
+        let mut opts = StartOptions::for_pool("ebusypool");
+        opts.host_config_dirs = vec![host_dir.clone()];
+        let handle = start_array_with_options(&[], opts).expect("auto-scan EBUSY fallback boot");
+        assert_eq!(
+            read_dev(&handle.vdevs()[0].bdev_path, MARK_OFF, MARK_LEN).unwrap(),
+            m0
+        );
+        assert_eq!(
+            read_dev(&handle.vdevs()[1].bdev_path, MARK_OFF, MARK_LEN).unwrap(),
+            m1
+        );
+        handle.stop().expect("stop after auto-scan boot");
+    }
+    assert_eq!(
+        fs::read(&sibling_file).unwrap(),
+        b"mounted-sibling-intact",
+        "mounted sibling dummy-p1 must remain intact"
+    );
+
+    // Helper: mutate the host config.img in place via ConfigMirror::update.
+    let host_cfg = host_dir
+        .join(report.array_guid.to_hex())
+        .join(CONFIG_IMG_FILENAME);
+    let update_host_meta = |f: Box<dyn FnOnce(&mut ArrayMeta)>| {
+        let expect_guid = PoolGuid::try_new(report.array_guid).unwrap();
+        let hdev = FileDev::open(&host_cfg, true).unwrap();
+        let (mut mirror, _) = block_on(ConfigMirror::assemble(
+            vec![(hdev, ReplicaId::Host(0))],
+            Some(&expect_guid),
+        ))
+        .unwrap();
+        block_on(mirror.update(f)).unwrap();
+    };
+
+    // 4. Partition leaf with `intent_part_uuid.is_some()` is rejected with InvalidMemberBacking.
+    let bogus_intent = IntentPartUuid::from_bytes([0x77; 16]).unwrap();
+    update_host_meta(Box::new(move |m| {
+        let p = m
+            .members
+            .iter_mut()
+            .find(|mm| mm.role() == MemberRole::Parity)
+            .unwrap();
+        *p = MemberMeta::new_parity(
+            p.part_uuid,
+            ParityKind::P,
+            p.state,
+            p.usable_bytes,
+            p.parity_epoch(),
+            p.meta_part_uuid,
+            Some(bogus_intent),
+        );
+    }));
+    {
+        let mut opts = OpenPoolOptions::for_pool("ebusypool");
+        opts.host_config_dirs = vec![host_dir.clone()];
+        let err = open_offline_pool(&whole_disks, &opts)
+            .err()
+            .expect("partition leaf with intent_part_uuid must be rejected");
+        assert!(
+            err.chain().any(|c| matches!(
+                c.downcast_ref::<AssembleError>(),
+                Some(AssembleError::InvalidMemberBacking { detail })
+                    if detail.contains("is a kernel partition leaf")
+                        && detail.contains("cannot use a dedicated GPT intent partition")
+            )),
+            "expected InvalidMemberBacking for intent_part_uuid on leaf, got {err:#}"
+        );
+    }
+
+    // 5. Undersized partition leaf (`usable > dev_len`) via `try_open_partition_leaf_for_member`
+    //    (auto-scan leaf path with empty `scan_dir` bypasses whole-disk `bind_array_members`
+    //    size gating and hits `resolve.rs` `usable > dev_len` directly).
+    update_host_meta(Box::new(move |m| {
+        let p = m
+            .members
+            .iter_mut()
+            .find(|mm| mm.role() == MemberRole::Parity)
+            .unwrap();
+        *p = MemberMeta::new_parity(
+            p.part_uuid,
+            ParityKind::P,
+            p.state,
+            d0.p2_len + (1 << 20),
+            p.parity_epoch(),
+            p.meta_part_uuid,
+            None,
+        );
+        let d = m
+            .members
+            .iter_mut()
+            .find(|mm| mm.label() == "data-0")
+            .unwrap();
+        d.usable_bytes = d0.p2_len + (1 << 20);
+    }));
+    {
+        let mut opts = OpenPoolOptions::for_pool("ebusypool");
+        opts.host_config_dirs = vec![host_dir.clone()];
+        opts.scan_dir = Some(empty_scan_dir.clone());
+        let err = open_offline_pool(&[], &opts)
+            .err()
+            .expect("undersized partition leaf must be rejected");
+        assert!(
+            err.chain().any(|c| matches!(
+                c.downcast_ref::<AssembleError>(),
+                Some(AssembleError::InvalidMemberBacking { detail })
+                    if detail.contains("partition leaf") && detail.contains("too small")
+            )),
+            "expected InvalidMemberBacking for undersized leaf, got {err:#}"
+        );
+    }
+
+    mnt_p0.unmount().expect("unmount p0 dummy-p1");
+    mnt_d0.unmount().expect("unmount d0 dummy-p1");
+}
+
+/// Passing a standalone `FERRAID_META_TYPE_GUID` kernel partition leaf to
+/// `open_offline_pool` or `assemble_for_daemon` must fail with
+/// `AssembleError::InvalidMemberBacking` naming `"standalone metadata partition leaf"`.
+#[test]
+#[ignore]
+fn dm_assemble_rejects_standalone_meta_partition_leaf() {
+    env_logger::try_init().ok();
+    let scratch = tempfile::Builder::new()
+        .prefix("ferraid-meta-leaf-")
+        .tempdir_in(ferraid_test::scratch_base())
+        .expect("scratch dir");
+    let host_dir = scratch.path().join("pools");
+    fs::create_dir_all(&host_dir).unwrap();
+
+    let d0_img = scratch.path().join("d0.img");
+    let p0_img = scratch.path().join("p0.img");
+    create_sized_file(&d0_img, 16 << 20).unwrap();
+    create_sized_file(&p0_img, 16 << 20).unwrap();
+
+    format_pool_with_options(
+        "metaleaf",
+        std::slice::from_ref(&d0_img),
+        std::slice::from_ref(&p0_img),
+        DEFAULT_GRANULE_SIZE,
+        RIG_REGION_SIZE,
+        &CreateOptions {
+            config_placement: ConfigPlacement::All,
+            data_init: DataInitMode::Fresh,
+            host_config_dirs: vec![host_dir.clone()],
+            ..Default::default()
+        },
+    )
+    .expect("format All pool");
+
+    let loop_d0 = LoopDev::attach_partscan(&d0_img).unwrap();
+    let loop_p0 = LoopDev::attach_partscan(&p0_img).unwrap();
+    let d0_p1 = loop_d0.wait_part(1).unwrap();
+    let d0_p2 = loop_d0.wait_part(2).unwrap();
+    let p0_p1 = loop_p0.wait_part(1).unwrap();
+    let p0_p2 = loop_p0.wait_part(2).unwrap();
+
+    let mut opts = OpenPoolOptions::for_pool("metaleaf");
+    opts.host_config_dirs = vec![host_dir];
+
+    // Sanity check: whole disks open cleanly.
+    let whole_ok = open_offline_pool(
+        &[loop_d0.path().to_path_buf(), loop_p0.path().to_path_buf()],
+        &opts,
+    )
+    .expect("whole disks must assemble cleanly");
+    drop(whole_ok);
+
+    let leaf_devs = vec![d0_p1, d0_p2, p0_p1, p0_p2];
+    let assert_meta_leaf_rejected = |err: anyhow::Error, api: &str| {
+        assert!(
+            err.chain().any(|c| matches!(
+                c.downcast_ref::<AssembleError>(),
+                Some(AssembleError::InvalidMemberBacking { detail })
+                    if detail.contains("standalone metadata partition leaf")
+            )),
+            "{api}: expected InvalidMemberBacking naming 'standalone metadata partition leaf', got {err:#}"
+        );
+    };
+
+    let off_err = open_offline_pool(&leaf_devs, &opts)
+        .err()
+        .expect("open_offline_pool must reject standalone meta partition leaf");
+    assert_meta_leaf_rejected(off_err, "open_offline_pool");
+
+    let reactor = Rc::new(UringReactor::new(16).expect("UringReactor"));
+    let daemon_err = assemble_for_daemon(&leaf_devs, &opts, &reactor)
+        .err()
+        .expect("assemble_for_daemon must reject standalone meta partition leaf");
+    assert_meta_leaf_rejected(daemon_err, "assemble_for_daemon");
+}
+
+/// Phase-2 `verify_claimed_slice` on kernel partition leaves detects post-probe
+/// drift across all four failure modes (`MissingParentGpt`, `PartUuidMismatch`,
+/// changed bounds, and `TypeMismatch`) and returns `AssembleError::DeviceDrift`.
+#[test]
+#[ignore]
+fn dm_verify_claimed_kernel_partition_drift() {
+    env_logger::try_init().ok();
+    let lbs = 512u64;
+
+    let assert_device_drift = |err: anyhow::Error, needle: &str, case: &str| {
+        assert!(
+            err.chain().any(|c| matches!(
+                c.downcast_ref::<AssembleError>(),
+                Some(AssembleError::DeviceDrift { detail, .. }) if detail.contains(needle)
+            )),
+            "{case}: expected AssembleError::DeviceDrift containing {needle:?}, got {err:#}"
+        );
+    };
+
+    // Part A: Payload kernel partition leaf drift (MissingParentGpt, PartUuidMismatch, bounds).
+    {
+        let scratch = tempfile::Builder::new()
+            .prefix("ferraid-leaf-drift-")
+            .tempdir_in(ferraid_test::scratch_base())
+            .expect("scratch dir");
+        let host_dir = scratch.path().join("pools");
+        fs::create_dir_all(&host_dir).unwrap();
+
+        // 8 MiB dummy-p1 + 60 MiB payload-p2 + 8 MiB tail headroom so Case 3 can grow p2 to 64 MiB.
+        let d0 = make_shared_loop_disk(
+            scratch.path(),
+            "drift_d0.img",
+            LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+            8,
+            60,
+            8,
+        )
+        .expect("shared d0");
+        let p0_img = scratch.path().join("drift_p0.img");
+        create_sized_file(&p0_img, 68 << 20).unwrap();
+        let loop_p0 = LoopDev::attach_raw(&p0_img).unwrap();
+
+        format_pool_with_options(
+            "driftpool",
+            std::slice::from_ref(&d0.p2),
+            &[loop_p0.path().to_path_buf()],
+            DEFAULT_GRANULE_SIZE,
+            RIG_REGION_SIZE,
+            &CreateOptions {
+                config_placement: ConfigPlacement::Host,
+                data_init: DataInitMode::Adopt,
+                host_config_dirs: vec![host_dir.clone()],
+                ..Default::default()
+            },
+        )
+        .expect("format host pool for leaf drift");
+
+        let p1_orig = d0.table.partitions[0].clone();
+        let p2_orig = d0.table.partitions[1].clone();
+        let rewrite_d0_gpt = |p2: &GptPartition| {
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&d0.img)
+                .unwrap();
+            write_gpt_layout(
+                &f,
+                d0.total_bytes,
+                lbs,
+                d0.disk_guid,
+                &[p1_orig.clone(), p2.clone()],
+            )
+            .unwrap();
+            f.sync_all().unwrap();
+            flush_bufs(d0.ld.path()).unwrap();
+        };
+
+        let devs = vec![d0.p2.clone(), loop_p0.path().to_path_buf()];
+        let mut opts = OpenPoolOptions::for_pool("driftpool");
+        opts.host_config_dirs = vec![host_dir];
+
+        // Case 1: MissingParentGpt between Phase 1 probe and Phase 2 claim.
+        let err_missing = run_with_phase2_leaf_mutation(
+            &d0.p2,
+            true,
+            || open_offline_pool(&devs, &opts).map(|_| ()),
+            || {
+                zero_gpt_headers(&d0.img, d0.total_bytes, lbs).unwrap();
+                flush_bufs(d0.ld.path()).unwrap();
+            },
+        )
+        .expect_err("wiped parent GPT must fail with DeviceDrift");
+        assert_device_drift(
+            err_missing,
+            "lost verified parent GPT entry",
+            "MissingParentGpt",
+        );
+
+        // Restore original GPT for Case 2.
+        rewrite_d0_gpt(&p2_orig);
+
+        // Case 2: PartUuidMismatch between Phase 1 probe and Phase 2 claim.
+        let mut p2_wrong_uuid = p2_orig.clone();
+        p2_wrong_uuid.part_uuid = generate_gpt_uuid().unwrap();
+        let err_pu = run_with_phase2_leaf_mutation(
+            &d0.p2,
+            true,
+            || open_offline_pool(&devs, &opts).map(|_| ()),
+            || rewrite_d0_gpt(&p2_wrong_uuid),
+        )
+        .expect_err("mutated PARTUUID must fail with DeviceDrift");
+        assert_device_drift(err_pu, "PARTUUID changed after probe", "PartUuidMismatch");
+
+        // Restore original GPT for Case 3.
+        rewrite_d0_gpt(&p2_orig);
+
+        // Case 3: Bounds changed (grow p2 from 60 MiB to 64 MiB in BOTH parent GPT and kernel
+        // partition slot so `verified_kernel_partition` passes and `dev_len != expected_len` fires).
+        let grown_len = 64u64 << 20;
+        let mut p2_grown = p2_orig.clone();
+        p2_grown.last_lba = (d0.p2_off + grown_len) / lbs - 1;
+        let err_bounds = run_with_phase2_leaf_mutation(
+            &d0.p2,
+            true,
+            || open_offline_pool(&devs, &opts).map(|_| ()),
+            || {
+                rewrite_d0_gpt(&p2_grown);
+                blkpg_resize_partition(d0.ld.path(), 2, d0.p2_off as i64, grown_len as i64)
+                    .unwrap();
+                flush_bufs(d0.ld.path()).unwrap();
+            },
+        )
+        .expect_err("resized kernel partition bounds must fail with DeviceDrift");
+        assert_device_drift(err_bounds, "bounds changed after probe", "changed bounds");
+    }
+
+    // Part B: External intent kernel partition leaf `TypeMismatch` in Phase 2 `verify_claimed_slice`
+    // (`open_parity_intent_part` resolves via `/dev/disk/by-partuuid`, then claims `ext_p1`).
+    {
+        let fx = create_external_intent_pool("driftext").expect("external intent pool");
+        let devs = vec![
+            fx.loop_d0.path().to_path_buf(),
+            fx.loop_p0.path().to_path_buf(),
+        ];
+        let mut opts = OpenPoolOptions::for_pool(&fx.pool_name);
+        opts.host_config_dirs = vec![fx.pools_dir.clone()];
+        opts.intent_log_dir = Some(fx.intent_dir.clone());
+
+        let err_type = run_with_phase2_leaf_mutation(
+            &fx.ext_p1,
+            false,
+            || open_offline_pool(&devs, &opts).map(|_| ()),
+            || {
+                let f = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&fx.ext_img)
+                    .unwrap();
+                write_gpt_layout(
+                    &f,
+                    fx.ext_len,
+                    lbs,
+                    fx.ext_disk_guid,
+                    &[GptPartition {
+                        part_num: 1,
+                        type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+                        part_uuid: fx.ext_raw_uuid,
+                        first_lba: fx.ext_p1_off / lbs,
+                        last_lba: (fx.ext_p1_off + fx.ext_p1_len) / lbs - 1,
+                        attributes: 0,
+                        name: "mutated-type".into(),
+                    }],
+                )
+                .unwrap();
+                f.sync_all().unwrap();
+                flush_bufs(fx.loop_ext.path()).unwrap();
+            },
+        )
+        .expect_err("mutated GPT type on intent leaf must fail with DeviceDrift");
+        assert_device_drift(err_type, "GPT type changed after probe", "TypeMismatch");
+    }
+}
+
+/// `resolve_by_partuuid_link` `if is_block` verification against parent GPT:
+/// verifies healthy resolution to `IntentLocation::External`, then verifies
+/// `TypeMismatch`, `PartUuidMismatch`, and `MissingParentGpt` refusals.
+#[test]
+#[ignore]
+fn dm_resolve_by_partuuid_link_verifies_parent_gpt() {
+    env_logger::try_init().ok();
+    let fx = create_external_intent_pool("partuuidchk").expect("external intent fixture");
+    let lbs = 512u64;
+
+    // Pass ONLY d0 + p0 (omit loop_ext) so `resolve_from_probed_disks` falls through to
+    // `resolve_by_partuuid_link` (`/dev/disk/by-partuuid/<intent_uuid>`).
+    let devs = vec![
+        fx.loop_d0.path().to_path_buf(),
+        fx.loop_p0.path().to_path_buf(),
+    ];
+    let mut opts = OpenPoolOptions::for_pool(&fx.pool_name);
+    opts.host_config_dirs = vec![fx.pools_dir.clone()];
+    opts.intent_log_dir = Some(fx.intent_dir.clone());
+
+    // 1. Positive control: valid parent GPT resolves to IntentLocation::External.
+    {
+        let off = open_offline_pool(&devs, &opts)
+            .expect("valid external intent partition must resolve via by-partuuid");
+        let p0_disk = &off.disks[&fx.p0_part_uuid.as_guid()];
+        assert!(
+            matches!(p0_disk.intent_part, Some((_, IntentLocation::External))),
+            "expected External intent location"
+        );
+    }
+
+    let rewrite_ext_gpt = |type_guid: [u8; 16], part_uuid: [u8; 16]| {
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fx.ext_img)
+            .unwrap();
+        write_gpt_layout(
+            &f,
+            fx.ext_len,
+            lbs,
+            fx.ext_disk_guid,
+            &[GptPartition {
+                part_num: 1,
+                type_guid,
+                part_uuid,
+                first_lba: fx.ext_p1_off / lbs,
+                last_lba: (fx.ext_p1_off + fx.ext_p1_len) / lbs - 1,
+                attributes: 0,
+                name: "ferraid-ext-intent".into(),
+            }],
+        )
+        .unwrap();
+        f.sync_all().unwrap();
+        flush_bufs(fx.loop_ext.path()).unwrap();
+    };
+
+    // 2. TypeMismatch: parent GPT type changed from FERRAID_INTENT_TYPE_GUID to Linux FS.
+    rewrite_ext_gpt(LINUX_FILESYSTEM_TYPE_GUID_BYTES, fx.ext_raw_uuid);
+    assert!(
+        fx.by_partuuid.exists(),
+        "by-partuuid symlink must still exist for TypeMismatch check"
+    );
+    let err_type = open_offline_pool(&devs, &opts)
+        .err()
+        .expect("TypeMismatch must fail");
+    let msg_type = format!("{err_type:#}");
+    assert!(
+        msg_type.contains("has GPT type") && msg_type.contains(FERRAID_INTENT_TYPE_GUID),
+        "unexpected TypeMismatch error: {msg_type}"
+    );
+
+    // 3. PartUuidMismatch: parent GPT PARTUUID changed while by-partuuid link still points here.
+    let wrong_raw_uuid = generate_gpt_uuid().unwrap();
+    rewrite_ext_gpt(FERRAID_INTENT_TYPE_GUID_BYTES, wrong_raw_uuid);
+    assert!(
+        fx.by_partuuid.exists(),
+        "by-partuuid symlink must still exist for PartUuidMismatch check"
+    );
+    let err_pu = open_offline_pool(&devs, &opts)
+        .err()
+        .expect("PartUuidMismatch must fail");
+    let msg_pu = format!("{err_pu:#}");
+    assert!(
+        msg_pu.contains("has verified PARTUUID") && msg_pu.contains(&fx.intent_uuid.to_string()),
+        "unexpected PartUuidMismatch error: {msg_pu}"
+    );
+
+    // 4. MissingParentGpt: primary + backup GPT headers wiped on parent loop disk.
+    zero_gpt_headers(&fx.ext_img, fx.ext_len, lbs).unwrap();
+    flush_bufs(fx.loop_ext.path()).unwrap();
+    assert!(
+        fx.by_partuuid.exists(),
+        "by-partuuid symlink must still exist for MissingParentGpt check"
+    );
+    let err_missing = open_offline_pool(&devs, &opts)
+        .err()
+        .expect("MissingParentGpt must fail");
+    let msg_missing = format!("{err_missing:#}");
+    assert!(
+        msg_missing.contains("could not be verified against its parent GPT partition table"),
+        "unexpected MissingParentGpt error: {msg_missing}"
+    );
+}
+
+/// Parity self-replace (`reattach`) reusing an external dedicated
+/// `FERRAID_INTENT_TYPE_GUID` partition resolved via `/dev/disk/by-partuuid/<uuid>`
+/// (`FoundPart::ExternalDev`): rejects foreign intent owner before claim, then
+/// reuses the blank/owned external partition without creating host `intent_*.img`.
+#[test]
+#[ignore]
+fn dm_replace_parity_reuses_external_intent_partition() {
+    env_logger::try_init().ok();
+    let fx = create_external_intent_pool("repextintent").expect("external intent fixture");
+    let devs = vec![
+        fx.loop_d0.path().to_path_buf(),
+        fx.loop_p0.path().to_path_buf(),
+    ];
+    let mut start_opts = StartOptions::for_pool(&fx.pool_name);
+    start_opts.host_config_dirs = vec![fx.pools_dir.clone()];
+    start_opts.intent_log_dir = Some(fx.intent_dir.clone());
+
+    let handle = start_array_with_options(&devs, start_opts).expect("boot with external intent");
+    let m0 = marker(0x93);
+    write_marker(&handle.vdevs()[0].bdev_path, MARK_OFF, &m0).unwrap();
+    assert!(
+        list_host_intent_files(&fx.intent_dir, fx.array_guid).is_empty(),
+        "dedicated external intent partition must not materialize host intent_*.img"
+    );
+
+    // Fail parity-0 (atomically releases both parity-0 dev and external intent handles).
+    handle.fail("parity-0").expect("fail parity-0");
+    assert_eq!(
+        handle
+            .status()
+            .unwrap()
+            .members
+            .iter()
+            .find(|m| m.label() == "parity-0")
+            .unwrap()
+            .health,
+        DiskHealth::Failed
+    );
+
+    // 1. Format external intent partition with a foreign parity owner -> reattach MUST refuse.
+    let foreign_pu = PayloadPartUuid::try_new(generate_guid().unwrap()).unwrap();
+    {
+        let backing = open_exclusive_backing::<ReadWrite>(&fx.ext_p1)
+            .expect("ext_p1 must be unlocked after parity-0 fail");
+        let fdev = backing.into_file_dev().unwrap();
+        let foreign_ip = intent_params_with_epoch(
+            *fx.array_guid.as_bytes(),
+            *foreign_pu.as_bytes(),
+            RIG_REGION_SIZE,
+            fx.usable_bytes,
+            0,
+        );
+        block_on(format_parity_intent(fdev, &foreign_ip)).expect("format foreign intent");
+    }
+    let foreign_err = handle
+        .reattach("parity-0")
+        .expect_err("reattach with foreign-owned external intent partition must fail");
+    assert!(
+        format!("{foreign_err:#}").contains("is owned by parity member"),
+        "unexpected foreign owner error: {foreign_err:#}"
+    );
+    assert!(
+        list_host_intent_files(&fx.intent_dir, fx.array_guid).is_empty(),
+        "failed external intent owner check must not fall back to creating host intent_*.img"
+    );
+    assert_eq!(
+        handle
+            .status()
+            .unwrap()
+            .members
+            .iter()
+            .find(|m| m.label() == "parity-0")
+            .unwrap()
+            .health,
+        DiskHealth::Failed
+    );
+
+    // 2. Zero A/B intent headers so ext_p1 is cleanly reusable, then reattach parity-0.
+    {
+        let backing = open_exclusive_backing::<ReadWrite>(&fx.ext_p1)
+            .expect("open ext_p1 to clear foreign header");
+        let fdev = backing.into_file_dev().unwrap();
+        let zero = ferraid_core::blockdev::AlignedBuf::new(PAGE_SIZE);
+        block_on(async {
+            fdev.write_at(0, &zero).await.unwrap();
+            fdev.write_at(PAGE_SIZE as u64, &zero).await.unwrap();
+            fdev.flush().await.unwrap();
+        });
+    }
+    let job = handle
+        .reattach("parity-0")
+        .expect("reattach parity-0 reusing external intent partition");
+    let done = handle.wait_job(job).expect("wait for parity-0 rebuild");
+    assert_eq!(done.terminal, JobTerminalState::Succeeded);
+    assert_eq!(
+        handle
+            .status()
+            .unwrap()
+            .members
+            .iter()
+            .find(|m| m.label() == "parity-0")
+            .unwrap()
+            .health,
+        DiskHealth::Healthy
+    );
+    assert!(
+        list_host_intent_files(&fx.intent_dir, fx.array_guid).is_empty(),
+        "successful ExternalDev reuse must not create host intent_*.img"
+    );
+
+    // Committed config preserves parity-0's dedicated `intent_part_uuid`.
+    let cfg_path = host_config_paths_for_pool(std::slice::from_ref(&fx.pools_dir), fx.array_guid)
+        .into_iter()
+        .next()
+        .unwrap();
+    let committed = read_verified_config_img(&cfg_path).expect("verified host config.img");
+    let p0_meta = committed
+        .meta
+        .members
+        .iter()
+        .find(|m| m.label() == "parity-0")
+        .unwrap();
+    assert_eq!(p0_meta.intent_part_uuid(), Some(fx.intent_uuid));
+    assert_eq!(
+        read_dev(&handle.vdevs()[0].bdev_path, MARK_OFF, MARK_LEN).unwrap(),
+        m0
+    );
+
+    let scrub = handle.scrub().expect("scrub after external intent rebuild");
+    assert_eq!(scrub.scrub_report().unwrap().repaired_parity, 0);
+    handle
+        .stop()
+        .expect("clean stop after external intent reuse");
+
+    // Verify ext_p1 carries a clean-shutdown IntentLog owned by (array_guid, p0_part_uuid).
+    let ext_fdev = FileDev::open(&fx.ext_p1, false).expect("open ext_p1 RO");
+    let opened = block_on(IntentLog::open(ext_fdev)).expect("ext_p1 must hold a valid IntentLog");
+    assert!(opened.was_clean_shutdown());
+    assert_eq!(opened.params().array_uuid(), fx.array_guid.as_bytes());
+    assert_eq!(
+        opened.params().parity_part_uuid(),
+        fx.p0_part_uuid.as_bytes()
+    );
+}
+
+/// Scoped wipe (`wipe_member_slices_locked`) directly on kernel partition leaves:
+/// matching `target_part_uuids` wiped (`Ok(true)`), `keep_part_uuids` untouched
+/// (`Ok(false)`), non-meta/intent leaf untouched (`Ok(false)`), and
+/// `allow_unowned_pool_headers` controls unowned pool-matching leaves.
+#[test]
+#[ignore]
+fn dm_wipe_member_slices_kernel_partition_leaf() {
+    env_logger::try_init().ok();
+    let scratch = tempfile::Builder::new()
+        .prefix("ferraid-wipe-leaf-")
+        .tempdir_in(ferraid_test::scratch_base())
+        .expect("scratch dir");
+    let lbs = 512u64;
+    let total_bytes = 24u64 << 20;
+    let img = scratch.path().join("wipe_leaves.img");
+    create_sized_file(&img, total_bytes).unwrap();
+
+    let p_spec = |num: u32, ty: [u8; 16], start_mb: u64, len_mb: u64, name: &str| GptPartition {
+        part_num: num,
+        type_guid: ty,
+        part_uuid: generate_gpt_uuid().unwrap(),
+        first_lba: (start_mb << 20) / lbs,
+        last_lba: ((start_mb + len_mb) << 20) / lbs - 1,
+        attributes: 0,
+        name: name.into(),
+    };
+    let tbl = write_and_verify_gpt_file(
+        &img,
+        total_bytes,
+        lbs,
+        &[
+            p_spec(1, LINUX_FILESYSTEM_TYPE_GUID_BYTES, 1, 4, "leaf-payload"),
+            p_spec(2, FERRAID_META_TYPE_GUID_BYTES, 6, 4, "leaf-meta"),
+            p_spec(3, FERRAID_INTENT_TYPE_GUID_BYTES, 11, 4, "leaf-intent"),
+            p_spec(4, FERRAID_META_TYPE_GUID_BYTES, 16, 4, "leaf-corrupt"),
+        ],
+    )
+    .expect("write 4-partition GPT");
+
+    let ld = LoopDev::attach_partscan(&img).unwrap();
+    let p1 = ld.wait_part(1).unwrap();
+    let p2 = ld.wait_part(2).unwrap();
+    let p3 = ld.wait_part(3).unwrap();
+    let p4 = ld.wait_part(4).unwrap();
+
+    let pu1 = tbl.partitions[0].part_uuid_typed().unwrap();
+    let pu2 = tbl.partitions[1].part_uuid_typed().unwrap();
+    let pu3 = tbl.partitions[2].part_uuid_typed().unwrap();
+    let pu4 = tbl.partitions[3].part_uuid_typed().unwrap();
+
+    let array_guid = generate_guid().unwrap();
+    let other_guid = generate_guid().unwrap();
+    let sample_meta = ArrayMeta {
+        format_version: ARRAY_META_FORMAT_VERSION,
+        config_placement: ConfigPlacement::All,
+        array_guid: PoolGuid::try_new(array_guid).unwrap(),
+        array_name: PoolName::new("wipeleaf").unwrap(),
+        granule_size: DEFAULT_GRANULE_SIZE,
+        region_size: RIG_REGION_SIZE,
+        io_align: DEFAULT_IO_ALIGN,
+        expected_host_replicas: 0,
+        members: vec![
+            MemberMeta::new_data(
+                PayloadPartUuid::try_new(generate_guid().unwrap()).unwrap(),
+                DataSlot::new(0).unwrap(),
+                MemberState::Ok,
+                4 << 20,
+                Some(MetaPartUuid::try_new(pu2.as_guid()).unwrap()),
+            ),
+            MemberMeta::new_parity(
+                PayloadPartUuid::try_new(generate_guid().unwrap()).unwrap(),
+                ParityKind::P,
+                MemberState::Ok,
+                4 << 20,
+                0,
+                None,
+                None,
+            ),
+        ],
+        lineage: Vec::new(),
+    };
+    sample_meta.validate().unwrap();
+
+    // Stamp valid ConfigPage on p1 (non-meta leaf) and p2 (meta leaf).
+    for leaf in [&p1, &p2] {
+        let fdev = FileDev::open(leaf, true).unwrap();
+        block_on(ConfigMirror::format(
+            vec![(fdev, ReplicaId::Host(0))],
+            sample_meta.clone(),
+        ))
+        .unwrap();
+    }
+    // Stamp valid IntentLog on p3 (intent leaf).
+    {
+        let fdev = FileDev::open(&p3, true).unwrap();
+        let ip = intent_params_with_epoch(
+            *array_guid.as_bytes(),
+            *generate_guid().unwrap().as_bytes(),
+            RIG_REGION_SIZE,
+            4 << 20,
+            0,
+        );
+        block_on(format_parity_intent(fdev, &ip)).unwrap();
+    }
+    // Stamp non-zero corrupt bytes on p4 (meta leaf).
+    {
+        let backing = open_exclusive_backing::<ReadWrite>(&p4).unwrap();
+        let fdev = backing.into_file_dev().unwrap();
+        let mut garbage = ferraid_core::blockdev::AlignedBuf::new(PAGE_SIZE);
+        garbage.as_mut_slice().fill(0xDE);
+        block_on(async {
+            fdev.write_at(0, &garbage).await.unwrap();
+            fdev.flush().await.unwrap();
+        });
+    }
+
+    let make_scope =
+        |guid: Guid, targets: &[PartUuid], keeps: &[PartUuid], allow_unowned: bool| -> WipeScope {
+            WipeScope {
+                array_guid: guid,
+                target_part_uuids: targets.iter().copied().collect::<BTreeSet<_>>(),
+                keep_part_uuids: keeps.iter().copied().collect::<BTreeSet<_>>(),
+                allow_unowned_pool_headers: allow_unowned,
+            }
+        };
+
+    // 1. Non-meta/intent leaf (p1) is NEVER wiped, even when explicitly targeted + allow_unowned.
+    {
+        let b1 = open_exclusive_backing::<ReadWrite>(&p1).unwrap();
+        assert!(
+            !wipe_member_slices_locked(&b1, &make_scope(array_guid, &[pu1], &[], true)).unwrap()
+        );
+        let fdev = b1.clone_file_dev().unwrap();
+        assert!(block_on(read_best(&fdev, None)).unwrap().is_some());
+    }
+
+    // 2. Meta leaf (p2) in keep_part_uuids is untouched even when allow_unowned=true.
+    {
+        let b2 = open_exclusive_backing::<ReadWrite>(&p2).unwrap();
+        assert!(
+            !wipe_member_slices_locked(&b2, &make_scope(array_guid, &[], &[pu2], true)).unwrap()
+        );
+        // 3. Unowned meta leaf with allow_unowned=false is untouched.
+        assert!(!wipe_member_slices_locked(&b2, &make_scope(array_guid, &[], &[], false)).unwrap());
+        // 4a. Unowned meta leaf with allow_unowned=true but wrong array_guid is untouched.
+        assert!(!wipe_member_slices_locked(&b2, &make_scope(other_guid, &[], &[], true)).unwrap());
+        let fdev = b2.clone_file_dev().unwrap();
+        assert!(block_on(read_best(&fdev, None)).unwrap().is_some());
+        drop(fdev);
+        // 4b. Unowned meta leaf with allow_unowned=true and matching array_guid IS wiped.
+        assert!(wipe_member_slices_locked(&b2, &make_scope(array_guid, &[], &[], true)).unwrap());
+        let fdev = b2.clone_file_dev().unwrap();
+        assert!(block_on(read_best(&fdev, None)).unwrap().is_none());
+        assert_eq!(
+            read_dev(&p2, 0, PAGE_SIZE * 2).unwrap(),
+            vec![0u8; PAGE_SIZE * 2]
+        );
+    }
+
+    // 5. Intent leaf (p3) matching target_part_uuids IS wiped even with allow_unowned=false,
+    //    and a second wipe returns Ok(false) once A/B pages are zeroed.
+    {
+        let b3 = open_exclusive_backing::<ReadWrite>(&p3).unwrap();
+        let scope = make_scope(array_guid, &[pu3], &[], false);
+        assert!(wipe_member_slices_locked(&b3, &scope).unwrap());
+        assert_eq!(
+            read_dev(&p3, 0, PAGE_SIZE * 2).unwrap(),
+            vec![0u8; PAGE_SIZE * 2]
+        );
+        assert!(!wipe_member_slices_locked(&b3, &scope).unwrap());
+    }
+
+    // 6. Corrupt non-zero meta leaf (p4) matching target_part_uuids IS wiped cleanly.
+    {
+        let b4 = open_exclusive_backing::<ReadWrite>(&p4).unwrap();
+        let scope = make_scope(array_guid, &[pu4], &[], false);
+        assert!(wipe_member_slices_locked(&b4, &scope).unwrap());
+        assert_eq!(
+            read_dev(&p4, 0, PAGE_SIZE * 2).unwrap(),
+            vec![0u8; PAGE_SIZE * 2]
+        );
+    }
 }

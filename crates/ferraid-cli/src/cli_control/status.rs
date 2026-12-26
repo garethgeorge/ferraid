@@ -6,7 +6,7 @@ use anyhow::{Result, bail};
 use ferraid_control::control::errors::ExitClass;
 use ferraid_control::control::ipc::IpcClient;
 use ferraid_control::control::pool_service::{
-    KnownPool, discover_all_pools, discover_local_pools, is_root, match_pool_in_list,
+    KnownPool, PoolLiveness, discover_all_pools, discover_local_pools, is_root, match_pool_in_list,
     resolve_live_pool_from,
 };
 use ferraid_core::array::DiskHealth;
@@ -42,6 +42,7 @@ pub(super) struct WatchSample {
 #[derive(Clone, Copy)]
 enum OfflineHealth {
     Foreign,
+    LocalCorrupt,
     Unreadable,
     Degraded { failed: usize, parity: usize },
     RebuildPending,
@@ -60,7 +61,8 @@ impl OfflineHealth {
     const fn exit_class(self) -> ExitClass {
         match self {
             Self::Foreign | Self::Clean => ExitClass::Ok,
-            Self::Unreadable
+            Self::LocalCorrupt
+            | Self::Unreadable
             | Self::Degraded { .. }
             | Self::RebuildPending
             | Self::ExternalWarn => ExitClass::Attention,
@@ -79,6 +81,13 @@ impl OfflineHealth {
                 PoolHealthBadge::Warn,
                 "unimported".into(),
                 format!("ferraid pool import {pool_name}"),
+            ),
+            Self::LocalCorrupt => (
+                "stopped".into(),
+                "local-corrupt".into(),
+                PoolHealthBadge::Fail,
+                "corrupt host config".into(),
+                format!("ferraid pool import --force {pool_name}"),
             ),
             Self::Unreadable => (
                 "stopped".into(),
@@ -124,8 +133,10 @@ impl OfflineHealth {
 }
 
 fn classify_offline_pool(kp: &KnownPool) -> OfflineHealth {
-    if kp.locality == PoolLocality::Foreign {
-        return OfflineHealth::Foreign;
+    match kp.locality {
+        PoolLocality::Foreign => return OfflineHealth::Foreign,
+        PoolLocality::LocalCorrupt => return OfflineHealth::LocalCorrupt,
+        PoolLocality::Local => {}
     }
     let Some(ref meta) = kp.meta else {
         return OfflineHealth::Unreadable;
@@ -159,16 +170,19 @@ enum PoolRuntimeState {
 }
 
 pub(super) fn build_pool_summary(kp: &KnownPool) -> PoolSummary {
-    let runtime = if kp.is_live {
-        match fetch_status(&kp.admin_sock, &kp.mon_sock) {
+    let runtime = match &kp.liveness {
+        PoolLiveness::Live => match fetch_status(&kp.admin_sock, &kp.mon_sock) {
             Ok((info, _chosen)) => PoolRuntimeState::Online(Box::new(info)),
             Err(e) => PoolRuntimeState::Unreachable {
                 pid: kp.runtime_meta.as_ref().map(|m| m.pid),
                 error: format!("{e:#}"),
             },
-        }
-    } else {
-        PoolRuntimeState::Stopped(classify_offline_pool(kp))
+        },
+        PoolLiveness::Unreachable(err) => PoolRuntimeState::Unreachable {
+            pid: kp.runtime_meta.as_ref().map(|m| m.pid),
+            error: format!("{err:#}"),
+        },
+        PoolLiveness::Stopped => PoolRuntimeState::Stopped(classify_offline_pool(kp)),
     };
 
     if let PoolRuntimeState::Online(info) = runtime {
@@ -315,9 +329,9 @@ fn render_pool_list(
         .unwrap_or(ExitClass::Ok);
 
     let has_unprobed_stopped = !scanned
-        && pools
-            .iter()
-            .any(|kp| !kp.is_live && kp.member_paths.is_empty() && kp.config_replica_count == 0);
+        && pools.iter().any(|kp| {
+            kp.liveness.is_stopped() && kp.member_paths.is_empty() && kp.config_replica_count == 0
+        });
     let human = render::format_pools_table_with_hint(&summaries, style, has_unprobed_stopped);
     CommandOutcome::with_class(worst_class, Some(human), &summaries)
 }
@@ -531,7 +545,7 @@ pub(super) fn cmd_top_with_interval<W: Write>(
     #[cfg(feature = "tui")]
     if !plain && !json && stdout_is_tty() {
         let style = RenderStyle::resolve(color, plain);
-        let all_live: Vec<KnownPool> = pools.into_iter().filter(|p| p.is_live).collect();
+        let all_live: Vec<KnownPool> = pools.into_iter().filter(|p| p.is_live()).collect();
         let initial_idx = all_live
             .iter()
             .position(|p| p.pool_guid == target.pool_guid)
@@ -614,7 +628,7 @@ pub(super) fn cmd_status_with_io<W: Write>(
             let locals = discover_local_pools(&resolved_run_dir, host_config_dirs);
             match_pool_in_list(&locals, pool, true)
                 .ok()
-                .filter(|kp| kp.is_live)
+                .filter(|kp| !kp.liveness.is_stopped())
                 .cloned()
         } else {
             None
@@ -634,17 +648,26 @@ pub(super) fn cmd_status_with_io<W: Write>(
         }
         match_pool_in_list(&locals, pool, true)?.clone()
     };
-    if target.is_live {
-        if scan_disks {
-            let _ = writeln!(
-                err,
-                "note: --scan-disks ignored because pool '{}' is already online",
-                target.pool_name
-            );
+    match &target.liveness {
+        PoolLiveness::Live => {
+            if scan_disks {
+                let _ = writeln!(
+                    err,
+                    "note: --scan-disks ignored because pool '{}' is already online",
+                    target.pool_name
+                );
+            }
+            let (info, chosen_sock) = fetch_status(&target.admin_sock, &target.mon_sock)?;
+            let (human, outcome) = render::format_status_styled(&info, &chosen_sock, style);
+            return CommandOutcome::with_class(exit_class_for_status(outcome), Some(human), &info);
         }
-        let (info, chosen_sock) = fetch_status(&target.admin_sock, &target.mon_sock)?;
-        let (human, outcome) = render::format_status_styled(&info, &chosen_sock, style);
-        return CommandOutcome::with_class(exit_class_for_status(outcome), Some(human), &info);
+        PoolLiveness::Unreachable(_) => {
+            let summary = build_pool_summary(&target);
+            let exit_class = summary.exit_code;
+            let human = render::format_pools_table(std::slice::from_ref(&summary), style);
+            return CommandOutcome::with_class(exit_class, Some(human), &summary);
+        }
+        PoolLiveness::Stopped => {}
     }
 
     // Stopped local (or scanned foreign) pool view.
@@ -666,4 +689,258 @@ pub(super) fn cmd_status_with_io<W: Write>(
         render::format_pools_table(std::slice::from_ref(&summary), style)
     };
     CommandOutcome::with_class(exit_class, Some(human), &summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferraid_core::meta::Guid;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn build_pool_summary_marks_local_corrupt_attention_with_force_import_note() {
+        let kp = KnownPool {
+            pool_guid: Guid([0x77; 16]),
+            pool_name: "corruptpool".into(),
+            liveness: PoolLiveness::Stopped,
+            runtime_meta: None,
+            admin_sock: PathBuf::from("/run/ferraid/pools/x/admin.sock"),
+            mon_sock: PathBuf::from("/run/ferraid/pools/x/mon.sock"),
+            meta: None,
+            config_seqno: 1,
+            config_epoch: 1,
+            locality: PoolLocality::LocalCorrupt,
+            member_paths: BTreeMap::new(),
+            config_replica_count: 1,
+            config_redundancy_warning: None,
+            rebuild_pending: false,
+        };
+        let summary = build_pool_summary(&kp);
+        assert_eq!(summary.locality, "local-corrupt");
+        assert_eq!(summary.health_kind, PoolHealthBadge::Fail);
+        assert_eq!(summary.health, "corrupt host config");
+        assert_eq!(summary.note, "ferraid pool import --force corruptpool");
+        assert_eq!(summary.exit_code, ExitClass::Attention);
+    }
+
+    #[test]
+    fn unreachable_stalled_and_denied_pools_report_unreachable_attention_in_status() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        use ferraid_control::control::ipc::RpcClientError;
+        use ferraid_core::format::config_page::{CommitPhase, ConfigPage};
+        use ferraid_core::meta::{
+            ARRAY_META_FORMAT_VERSION, DEFAULT_IO_ALIGN, Hash128, MemberMeta, PoolGuid, PoolName,
+        };
+        use ferraid_datapath::disk::host_config::host_config_paths_for_pool;
+        use ferraid_datapath::disk::pool_lock::{
+            RuntimeMeta, admin_sock_path, meta_json_path, write_runtime_meta,
+        };
+        use ferraid_proto::rpc::PROTOCOL_VERSION;
+
+        use crate::output::emit_outcome;
+
+        let seed_pool = |host_dir: &Path, name: &str, guid: Guid| {
+            let meta = ferraid_core::meta::ArrayMeta {
+                format_version: ARRAY_META_FORMAT_VERSION,
+                config_placement: ConfigPlacement::Host,
+                array_guid: PoolGuid::try_from(guid).unwrap(),
+                array_name: PoolName::new(name).unwrap(),
+                granule_size: 4096,
+                region_size: 65536,
+                io_align: DEFAULT_IO_ALIGN,
+                expected_host_replicas: 1,
+                members: vec![
+                    MemberMeta::new_data(
+                        ferraid_core::meta::PayloadPartUuid::try_from(Guid([0x11; 16])).unwrap(),
+                        ferraid_core::parity::DataSlot::new(0).unwrap(),
+                        MemberState::Ok,
+                        1 << 20,
+                        None,
+                    ),
+                    MemberMeta::new_parity(
+                        ferraid_core::meta::PayloadPartUuid::try_from(Guid([0x22; 16])).unwrap(),
+                        ferraid_core::parity::ParityKind::P,
+                        MemberState::Ok,
+                        1 << 20,
+                        0,
+                        None,
+                        None,
+                    ),
+                ],
+                lineage: Vec::new(),
+            };
+            let page = ConfigPage::encode_page(&meta, 1, 1, CommitPhase::Committed, Hash128::ZERO)
+                .unwrap();
+            let mut img = vec![0u8; 8192];
+            img[..4096].copy_from_slice(&page);
+            let path = host_config_paths_for_pool(&[host_dir.to_path_buf()], guid)[0].clone();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, &img).unwrap();
+        };
+
+        let tmp = tempfile::Builder::new()
+            .prefix("frst")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let run_dir = tmp.path().join("r");
+        let host_dir = tmp.path().join("h");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::create_dir_all(&host_dir).unwrap();
+
+        // 1. Stalled (>500ms) socket on a registered local pool -> `unreachable` + ExitClass::Attention
+        //    (must NOT render offline view as `stopped`).
+        let stalled_guid = Guid([0x41; 16]);
+        seed_pool(&host_dir, "stalled", stalled_guid);
+        write_runtime_meta(
+            &meta_json_path(&run_dir, stalled_guid),
+            &RuntimeMeta {
+                pool_guid: stalled_guid.to_hex(),
+                pool_name: "stalled".into(),
+                pid: 4242,
+                boot_id: 1,
+                protocol_version: PROTOCOL_VERSION,
+                started_at_unix: 0,
+            },
+        )
+        .unwrap();
+        let stalled_sock = admin_sock_path(&run_dir, stalled_guid);
+        let listener = UnixListener::bind(&stalled_sock).unwrap();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let srv_thread = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let mut held = Vec::new();
+            while stop_rx.try_recv().is_err() {
+                if let Ok((s, _)) = listener.accept() {
+                    held.push(s);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            drop(held);
+        });
+
+        let mut stderr = Vec::new();
+        let outcome = cmd_status_with_io(
+            Some("stalled"),
+            false,
+            false,
+            true,
+            ColorMode::Never,
+            None,
+            Some(&run_dir),
+            std::slice::from_ref(&host_dir),
+            false,
+            &mut stderr,
+        )
+        .unwrap();
+        assert_eq!(outcome.exit_code(), ExitClass::Attention.code());
+
+        let mut human_out = Vec::new();
+        assert_eq!(
+            emit_outcome(&outcome, false, &mut human_out).unwrap(),
+            ExitClass::Attention.code()
+        );
+        let human = String::from_utf8(human_out).unwrap();
+        assert!(human.contains("unreachable"), "human:\n{human}");
+        assert!(human.contains("4242"), "human:\n{human}");
+        assert!(!human.contains("stopped"), "human:\n{human}");
+
+        let mut json_out = Vec::new();
+        assert_eq!(
+            emit_outcome(&outcome, true, &mut json_out).unwrap(),
+            ExitClass::Attention.code()
+        );
+        let env: serde_json::Value = serde_json::from_slice(&json_out).unwrap();
+        assert_eq!(env["status"], "attention");
+        assert_eq!(env["exit_code"], 2);
+        assert_eq!(env["data"]["status"], "unreachable");
+        assert_eq!(env["data"]["health"], "unreachable");
+
+        let _ = stop_tx.send(());
+        srv_thread.join().unwrap();
+        let _ = std::fs::remove_file(&stalled_sock);
+
+        // 2. Permission-denied socket (non-root only) -> `unreachable` + ExitClass::Attention.
+        if !is_root() {
+            let denied_guid = Guid([0x42; 16]);
+            seed_pool(&host_dir, "denied", denied_guid);
+            write_runtime_meta(
+                &meta_json_path(&run_dir, denied_guid),
+                &RuntimeMeta {
+                    pool_guid: denied_guid.to_hex(),
+                    pool_name: "denied".into(),
+                    pid: 5151,
+                    boot_id: 2,
+                    protocol_version: PROTOCOL_VERSION,
+                    started_at_unix: 0,
+                },
+            )
+            .unwrap();
+            let denied_sock = admin_sock_path(&run_dir, denied_guid);
+            let _denied_listener = UnixListener::bind(&denied_sock).unwrap();
+
+            struct RestoreMode(PathBuf);
+            impl Drop for RestoreMode {
+                fn drop(&mut self) {
+                    let _ =
+                        std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o600));
+                }
+            }
+            let _restore = RestoreMode(denied_sock.clone());
+            std::fs::set_permissions(&denied_sock, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+            let mut stderr2 = Vec::new();
+            let out_denied = cmd_status_with_io(
+                Some("denied"),
+                false,
+                false,
+                true,
+                ColorMode::Never,
+                None,
+                Some(&run_dir),
+                std::slice::from_ref(&host_dir),
+                false,
+                &mut stderr2,
+            )
+            .unwrap();
+            assert_eq!(out_denied.exit_code(), ExitClass::Attention.code());
+
+            let mut json2 = Vec::new();
+            emit_outcome(&out_denied, true, &mut json2).unwrap();
+            let env2: serde_json::Value = serde_json::from_slice(&json2).unwrap();
+            assert_eq!(env2["data"]["status"], "unreachable");
+            assert!(
+                env2["data"]["note"]
+                    .as_str()
+                    .unwrap()
+                    .contains("permission denied"),
+                "note: {}",
+                env2["data"]["note"]
+            );
+        }
+
+        // 3. Direct build_pool_summary with PoolLiveness::Unreachable(Protocol).
+        let kp_proto = KnownPool {
+            pool_guid: Guid([0x43; 16]),
+            pool_name: "badproto".into(),
+            liveness: PoolLiveness::Unreachable(RpcClientError::Protocol("corrupt frame".into())),
+            runtime_meta: None,
+            admin_sock: PathBuf::from("/run/ferraid/pools/x/admin.sock"),
+            mon_sock: PathBuf::from("/run/ferraid/pools/x/mon.sock"),
+            meta: None,
+            config_seqno: 1,
+            config_epoch: 0,
+            locality: PoolLocality::Local,
+            member_paths: BTreeMap::new(),
+            config_replica_count: 0,
+            config_redundancy_warning: None,
+            rebuild_pending: false,
+        };
+        let proto_summary = build_pool_summary(&kp_proto);
+        assert_eq!(proto_summary.status, "unreachable");
+        assert_eq!(proto_summary.health_kind, PoolHealthBadge::Fail);
+        assert_eq!(proto_summary.exit_code, ExitClass::Attention);
+        assert!(proto_summary.note.contains("corrupt frame"));
+    }
 }

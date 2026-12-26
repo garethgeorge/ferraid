@@ -4,7 +4,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, fchown};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -36,6 +36,122 @@ pub(crate) fn ensure_dir_mode_with_group(
     ensure_dir_mode_with_group_fallback(path, mode, mode, group_gid)
 }
 
+/// Result of atomically ensuring a regular file and its parent directories via
+/// `mkdir` and `O_CREAT | O_EXCL` (zero TOCTOU `.exists()` probes).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EnsureFileResult {
+    /// `true` iff this call atomically created the file via `O_CREAT | O_EXCL`.
+    pub created: bool,
+    /// Ancestor directories newly created by this call, ordered outermost-first.
+    pub created_dirs: Vec<PathBuf>,
+}
+
+/// RAII rollback guard for newly created host files and directories.
+///
+/// Unless [`disarm`](Self::disarm)ed (or converted via
+/// [`into_ensure_result`](Self::into_ensure_result)), dropping this guard
+/// removes every tracked file and then every tracked directory in reverse
+/// creation order (best-effort, never unlinking pre-existing files).
+#[derive(Debug, Default)]
+pub struct CreatedPathsGuard {
+    files: Vec<PathBuf>,
+    dirs: Vec<PathBuf>,
+    armed: bool,
+}
+
+impl CreatedPathsGuard {
+    pub fn new() -> Self {
+        Self {
+            files: Vec::new(),
+            dirs: Vec::new(),
+            armed: true,
+        }
+    }
+
+    pub fn push_file(&mut self, path: PathBuf) {
+        self.files.push(path);
+    }
+
+    pub fn push_dirs(&mut self, dirs: impl IntoIterator<Item = PathBuf>) {
+        self.dirs.extend(dirs);
+    }
+
+    pub fn record(&mut self, path: &Path, res: EnsureFileResult) {
+        if res.created {
+            self.files.push(path.to_path_buf());
+        }
+        self.dirs.extend(res.created_dirs);
+    }
+
+    pub fn absorb(&mut self, mut other: Self) {
+        other.armed = false;
+        self.files.append(&mut other.files);
+        self.dirs.append(&mut other.dirs);
+    }
+
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn into_ensure_result(mut self, created: bool) -> EnsureFileResult {
+        self.armed = false;
+        EnsureFileResult {
+            created,
+            created_dirs: std::mem::take(&mut self.dirs),
+        }
+    }
+}
+
+impl Drop for CreatedPathsGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        for f in self.files.drain(..).rev() {
+            let _ = fs::remove_file(f);
+        }
+        for d in self.dirs.drain(..).rev() {
+            let _ = fs::remove_dir(d);
+        }
+    }
+}
+
+/// Race-free recursive directory creation recording ONLY the exact directories
+/// whose `mkdir(2)` succeeded for this caller (outermost-first).
+fn create_dir_all_tracking(path: &Path, created_dirs: &mut Vec<PathBuf>) -> io::Result<()> {
+    if path.as_os_str().is_empty() {
+        return Ok(());
+    }
+    match fs::create_dir(path) {
+        Ok(()) => {
+            created_dirs.push(path.to_path_buf());
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            if path.is_dir() {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+                return Err(e);
+            };
+            create_dir_all_tracking(parent, created_dirs)?;
+            match fs::create_dir(path) {
+                Ok(()) => {
+                    created_dirs.push(path.to_path_buf());
+                    Ok(())
+                }
+                Err(e2) if e2.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
+                Err(e2) => Err(e2),
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Like [`ensure_dir_mode_with_group`], applying `group_mode` when `chgrp` to
 /// `group_gid` succeeds and `fallback_mode` otherwise (e.g. `0o750` when the
 /// monitoring group is applied vs `0o700` when absent or unprivileged).
@@ -45,8 +161,19 @@ pub(crate) fn ensure_dir_mode_with_group_fallback(
     fallback_mode: u32,
     group_gid: Option<u32>,
 ) -> Result<()> {
-    let existed = path.exists();
-    fs::create_dir_all(path).with_context(|| format!("create dir {}", path.display()))?;
+    ensure_dir_mode_with_group_fallback_tracking(path, group_mode, fallback_mode, group_gid)
+        .map(|_| ())
+}
+
+fn ensure_dir_mode_with_group_fallback_tracking(
+    path: &Path,
+    group_mode: u32,
+    fallback_mode: u32,
+    group_gid: Option<u32>,
+) -> Result<Vec<PathBuf>> {
+    let mut guard = CreatedPathsGuard::new();
+    create_dir_all_tracking(path, &mut guard.dirs)
+        .with_context(|| format!("create dir {}", path.display()))?;
     let dir_file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
@@ -70,15 +197,18 @@ pub(crate) fn ensure_dir_mode_with_group_fallback(
     dir_file
         .set_permissions(fs::Permissions::from_mode(mode))
         .with_context(|| format!("chmod {:04o} dir {}", mode, path.display()))?;
-    if !existed {
+    if !guard.dirs.is_empty() {
         let _ = dir_file.sync_all();
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            let _ = fsync_dir(parent);
+        for d in guard.dirs.iter().rev() {
+            if let Some(parent) = d.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                let _ = fsync_dir(parent);
+            }
         }
     }
-    Ok(())
+    guard.disarm();
+    Ok(std::mem::take(&mut guard.dirs))
 }
 
 /// Required regular-file length policy for [`ensure_sized_regular_file`].
@@ -107,11 +237,16 @@ pub(crate) fn ensure_sized_regular_file(
     dir_group_gid: Option<u32>,
     file_group_gid: Option<u32>,
     nofollow: bool,
-) -> Result<()> {
+) -> Result<EnsureFileResult> {
+    // Declared BEFORE `file` so any post-`create_dir` / post-`create_new` error
+    // closes the file descriptor first and rolls back ONLY what this call created.
+    let mut guard = CreatedPathsGuard::new();
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(parent) = parent {
-        ensure_dir_mode_with_group(parent, dir_mode, dir_group_gid)
-            .with_context(|| format!("create parent dir {}", parent.display()))?;
+        let created_dirs =
+            ensure_dir_mode_with_group_fallback_tracking(parent, dir_mode, dir_mode, dir_group_gid)
+                .with_context(|| format!("create parent dir {}", parent.display()))?;
+        guard.push_dirs(created_dirs);
     }
 
     let (file, created) = match OpenOptions::new()
@@ -122,7 +257,10 @@ pub(crate) fn ensure_sized_regular_file(
         .custom_flags(libc::O_CLOEXEC)
         .open(path)
     {
-        Ok(f) => (f, true),
+        Ok(f) => {
+            guard.push_file(path.to_path_buf());
+            (f, true)
+        }
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             let existing_flags = libc::O_CLOEXEC | if nofollow { libc::O_NOFOLLOW } else { 0 };
             let f = OpenOptions::new()
@@ -170,7 +308,7 @@ pub(crate) fn ensure_sized_regular_file(
             fsync_dir(parent)?;
         }
     }
-    Ok(())
+    Ok(guard.into_ensure_result(created))
 }
 
 /// Open directory `dir` and call `fsync(2)` (`sync_all`) on it so directory
@@ -410,7 +548,12 @@ nobody:x:65534:
         fs::create_dir_all(&blocking_dir).unwrap();
         fs::write(blocking_dir.join("child"), b"keep").unwrap();
 
-        assert!(atomic_write(&blocking_dir, b"payload", 0o600).is_err());
+        let err = atomic_write(&blocking_dir, b"payload", 0o600).unwrap_err();
+        let io_err = err
+            .chain()
+            .find_map(|c| c.downcast_ref::<io::Error>())
+            .expect("expected io::Error in chain");
+        assert_eq!(io_err.kind(), io::ErrorKind::IsADirectory);
 
         let leftover: Vec<String> = fs::read_dir(tmp.path())
             .unwrap()
@@ -419,5 +562,214 @@ nobody:x:65534:
             .filter(|n| n.contains(".tmp."))
             .collect();
         assert!(leftover.is_empty(), "leftover temp files: {leftover:?}");
+    }
+
+    #[test]
+    fn atomic_write_overwrites_sets_mode_and_leaves_no_tmp() {
+        let tmp = tempdir();
+        let path = tmp.path().join("state.bin");
+        atomic_write(&path, b"first-payload", 0o640).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"first-payload");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+
+        atomic_write(&path, b"second", 0o600).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"second");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let leftover: Vec<String> = fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp."))
+            .collect();
+        assert!(leftover.is_empty(), "leftover temp files: {leftover:?}");
+    }
+
+    #[test]
+    fn ensure_sized_regular_file_handles_at_least_exact_nofollow_and_non_regular() {
+        let tmp = tempdir();
+        let at_least_path = tmp.path().join("intent.img");
+        let r1 = ensure_sized_regular_file(
+            &at_least_path,
+            RegularFileSize::AtLeast(4096),
+            0o600,
+            0o750,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(r1.created);
+        assert_eq!(fs::metadata(&at_least_path).unwrap().len(), 4096);
+
+        // Grow to 16 KiB, then AtLeast(8 KiB) must NOT truncate.
+        let r2 = ensure_sized_regular_file(
+            &at_least_path,
+            RegularFileSize::AtLeast(16384),
+            0o600,
+            0o750,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(!r2.created);
+        assert_eq!(fs::metadata(&at_least_path).unwrap().len(), 16384);
+
+        let r3 = ensure_sized_regular_file(
+            &at_least_path,
+            RegularFileSize::AtLeast(8192),
+            0o600,
+            0o750,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(!r3.created);
+        assert_eq!(fs::metadata(&at_least_path).unwrap().len(), 16384);
+
+        // Exact(8192) shrinks back down.
+        let r4 = ensure_sized_regular_file(
+            &at_least_path,
+            RegularFileSize::Exact(8192),
+            0o640,
+            0o750,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(!r4.created);
+        assert_eq!(fs::metadata(&at_least_path).unwrap().len(), 8192);
+        assert_eq!(
+            fs::metadata(&at_least_path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+
+        // nofollow = true rejects symlink with ELOOP.
+        let link = tmp.path().join("intent_link.img");
+        std::os::unix::fs::symlink(&at_least_path, &link).unwrap();
+        let sym_err = ensure_sized_regular_file(
+            &link,
+            RegularFileSize::AtLeast(4096),
+            0o600,
+            0o750,
+            None,
+            None,
+            true,
+        )
+        .unwrap_err();
+        let sym_io = sym_err
+            .chain()
+            .find_map(|c| c.downcast_ref::<io::Error>())
+            .expect("expected io::Error for O_NOFOLLOW symlink");
+        assert_eq!(sym_io.raw_os_error(), Some(libc::ELOOP));
+
+        // Non-regular target (directory) is rejected cleanly.
+        let dir_target = tmp.path().join("not_a_file");
+        fs::create_dir(&dir_target).unwrap();
+        let dir_err = ensure_sized_regular_file(
+            &dir_target,
+            RegularFileSize::Exact(4096),
+            0o600,
+            0o750,
+            None,
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{dir_err:#}").contains("not a regular file")
+                || dir_err
+                    .chain()
+                    .find_map(|c| c.downcast_ref::<io::Error>())
+                    .is_some_and(|e| e.kind() == io::ErrorKind::IsADirectory),
+            "unexpected non-regular error: {dir_err:#}"
+        );
+    }
+
+    #[test]
+    fn ensure_sized_regular_file_rolls_back_on_post_create_failure_and_preserves_existing() {
+        let tmp = tempdir();
+        let nested_dir = tmp.path().join("new-parent/new-child");
+        let doomed = nested_dir.join("doomed.img");
+
+        // `u64::MAX` triggers EINVAL on `ftruncate64` AFTER `create_dir` and `O_CREAT|O_EXCL`.
+        let err = ensure_sized_regular_file(
+            &doomed,
+            RegularFileSize::Exact(u64::MAX),
+            0o640,
+            0o750,
+            None,
+            None,
+            true,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("set_len"), "got: {err:#}");
+        assert!(
+            !doomed.exists(),
+            "post-create_new failure must unlink newly created file"
+        );
+        assert!(
+            !nested_dir.exists() && !tmp.path().join("new-parent").exists(),
+            "post-create_new failure must remove newly created ancestor dirs"
+        );
+
+        // Fresh creation reports `created == true` and exact `created_dirs` outermost-first.
+        let fresh_dir = tmp.path().join("p1/p2");
+        let fresh = fresh_dir.join("ok.img");
+        let res = ensure_sized_regular_file(
+            &fresh,
+            RegularFileSize::Exact(4096),
+            0o640,
+            0o750,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(res.created);
+        assert_eq!(
+            res.created_dirs,
+            vec![tmp.path().join("p1"), fresh_dir.clone()]
+        );
+
+        // Re-running on an existing file reports `created == false`, empty `created_dirs`,
+        // and a post-open `set_len` error NEVER unlinks the pre-existing file.
+        let res2 = ensure_sized_regular_file(
+            &fresh,
+            RegularFileSize::Exact(4096),
+            0o640,
+            0o750,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(!res2.created);
+        assert!(res2.created_dirs.is_empty());
+
+        assert!(
+            ensure_sized_regular_file(
+                &fresh,
+                RegularFileSize::Exact(u64::MAX),
+                0o640,
+                0o750,
+                None,
+                None,
+                true,
+            )
+            .is_err()
+        );
+        assert!(
+            fresh.exists(),
+            "pre-existing file must NEVER be unlinked on error"
+        );
     }
 }

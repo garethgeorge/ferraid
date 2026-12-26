@@ -23,8 +23,8 @@ use super::{
 };
 use crate::disk::device::{
     AccessMode, DEFAULT_PARTUUID_DIR, DeviceKey, device_key_for, is_block_partition,
-    resolve_parent_dev_num,
 };
+use crate::disk::fs_atomic::CreatedPathsGuard;
 use crate::disk::gpt::{FERRAID_INTENT_TYPE_GUID, FERRAID_META_TYPE_GUID};
 use crate::disk::host_config::{
     CONFIG_IMG_FILENAME, create_or_ensure_config_img, effective_intent_dir,
@@ -35,7 +35,9 @@ use crate::disk::intent_resolve::{
     ParityDiskAnchor, resolve_from_probed_disks, verify_intent_header_owner,
 };
 use crate::disk::probe::{ProbeOptions, ProbedConfigSlice, ProbedDisk, ProbedSlice, SliceOrigin};
-use crate::disk::select::{PoolLocality, SelectPoolOptions, classify_pool_locality, select_pool};
+use crate::disk::select::{
+    PoolLocality, PoolSelectError, SelectPoolOptions, classify_pool_locality, select_pool,
+};
 use crate::io::uring_dev::{UringDev, UringReactor};
 
 struct ResolvedCoords {
@@ -57,6 +59,9 @@ struct OpenedPool {
     store: BackingStore,
     intent_log_dir: PathBuf,
     disks: Vec<ProbedDisk>,
+    /// Declared LAST so `mirror` and `store` drop (closing fds) BEFORE any
+    /// armed rollback removes newly created host `config.img` files and dirs.
+    host_staging: CreatedPathsGuard,
 }
 
 fn format_bind_errors(errors: &[identity_bind::BindError]) -> String {
@@ -100,11 +105,8 @@ fn open_parity_intent_opt(
 }
 
 fn try_open_partition_leaf_for_member(
-    array_guid: Guid,
     m: &MemberMeta,
-    disks: &[ProbedDisk],
     payload_access: AccessMode,
-    intent_access: AccessMode,
     store: &mut BackingStore,
 ) -> Result<Option<ResolvedCoords>> {
     let by_pu_path = Path::new(DEFAULT_PARTUUID_DIR).join(m.part_uuid.to_string());
@@ -128,7 +130,6 @@ fn try_open_partition_leaf_for_member(
     if identity_bind::is_disallowed_gpt_type_for_role(m.role(), &id.gpt_type_guid) {
         return Ok(None);
     }
-    let parent_dev_num = resolve_parent_dev_num(dev_num.0, dev_num.1);
     let (_, dev_len) = store.open_file_dev(key, &canon, payload_access, true)?;
     store.verify_claimed_slice(key, &canon, m.part_uuid.into(), 0, dev_len, None, true)?;
     let usable = m.usable_bytes;
@@ -154,13 +155,6 @@ fn try_open_partition_leaf_for_member(
         }
         .into());
     }
-    let anchor = ParityDiskAnchor {
-        key: Some(key),
-        dev_num: Some(dev_num),
-        parent_dev_num,
-    };
-    let (intent_part, intent_path) =
-        open_parity_intent_opt(array_guid, m, &anchor, disks, intent_access, store)?;
     Ok(Some(ResolvedCoords {
         payload: Some(SliceCoord {
             key,
@@ -170,8 +164,8 @@ fn try_open_partition_leaf_for_member(
         payload_len: usable,
         meta: None,
         path: canon,
-        intent_part,
-        intent_path,
+        intent_part: None,
+        intent_path: None,
     }))
 }
 
@@ -272,23 +266,42 @@ fn open_pool_locked(
 
     let array_guid = selected.array_guid;
     let locality = classify_pool_locality(array_guid, &host_dirs);
-    if locality == PoolLocality::Foreign && !opts.allow_foreign {
-        let dirs_desc = host_dirs
-            .iter()
-            .map(|d| d.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let pool_name = selected.best_meta.array_name.to_string();
-        let detail = format!(
-            "pool '{pool_name}' ({array_guid}) is FOREIGN (no {CONFIG_IMG_FILENAME} in [{dirs_desc}]); \
-             run `ferraid pool import {pool_name}` to import it before starting"
-        );
-        return Err(AssembleError::ForeignPool {
-            pool_name,
-            pool_guid: array_guid,
-            detail,
+    if !opts.allow_foreign {
+        match locality {
+            PoolLocality::Local => {}
+            PoolLocality::Foreign => {
+                let dirs_desc = host_dirs
+                    .iter()
+                    .map(|d| d.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let pool_name = selected.best_meta.array_name.to_string();
+                let detail = format!(
+                    "pool '{pool_name}' ({array_guid}) is FOREIGN (no {CONFIG_IMG_FILENAME} in [{dirs_desc}]); \
+                     run `ferraid pool import {pool_name}` to import it before starting"
+                );
+                return Err(AssembleError::ForeignPool {
+                    pool_name,
+                    pool_guid: array_guid,
+                    detail,
+                }
+                .into());
+            }
+            PoolLocality::LocalCorrupt => {
+                let dirs_desc = host_dirs
+                    .iter()
+                    .map(|d| d.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let pool_name = selected.best_meta.array_name.to_string();
+                return Err(PoolSelectError::Corrupt(format!(
+                    "pool '{pool_name}' ({array_guid}) has corrupt or empty local {CONFIG_IMG_FILENAME} \
+                     in [{dirs_desc}] (zero valid host replicas matching pool GUID); \
+                     inspect with `ferraid inspect-config` or re-import with `ferraid pool import --force {pool_name}`"
+                ))
+                .into());
+            }
         }
-        .into());
     }
 
     // ---- Phase 1: strictly lockless RO read_agree (zero locks, zero host file creation) ----
@@ -387,6 +400,10 @@ fn open_pool_locked(
     } else {
         AccessMode::ReadWrite
     };
+    // Declared BEFORE `store` / `mirror_inputs` so any Phase-2 failure closes
+    // open handles first and then rolls back newly created `config.img` files
+    // and ancestor directories without ever unlinking pre-existing files.
+    let mut host_staging = CreatedPathsGuard::new();
     let mut store = BackingStore::new();
     let mut mirror_inputs: Vec<(FileDev, ReplicaId, (SliceCoord, Option<PathBuf>))> = Vec::new();
     let mut opened_disk_reps: Vec<ProbedConfigSlice> = Vec::new();
@@ -457,13 +474,17 @@ fn open_pool_locked(
     let mut seen_host_keys: BTreeSet<DeviceKey> = BTreeSet::new();
     let host_exclusive = mode.always_exclusive() || !read_only;
     for (dir_ordinal, cfg_path) in selected.host_config_paths.iter().enumerate() {
+        let mut entry_staging = CreatedPathsGuard::new();
         if !read_only {
-            if let Err(e) = create_or_ensure_config_img(cfg_path) {
-                log::warn!(
-                    "ignoring inaccessible host config dir entry {}: {e:#}",
-                    cfg_path.display()
-                );
-                continue;
+            match create_or_ensure_config_img(cfg_path) {
+                Ok(res) => entry_staging.record(cfg_path, res),
+                Err(e) => {
+                    log::warn!(
+                        "ignoring inaccessible host config dir entry {}: {e:#}",
+                        cfg_path.display()
+                    );
+                    continue;
+                }
             }
         } else if !cfg_path.is_file() {
             continue;
@@ -497,6 +518,7 @@ fn open_pool_locked(
         }
         match store.open_file_dev(key, &canon, rep_access, host_exclusive) {
             Ok((hdev, len)) => {
+                host_staging.absorb(entry_staging);
                 mirror_inputs.push((
                     hdev,
                     ReplicaId::Host(dir_ordinal),
@@ -620,14 +642,7 @@ fn open_pool_locked(
                     )?;
                 }
                 Err(e) if !m.has_config() && is_kernel_ebusy(&e) => {
-                    if let Some(rc) = try_open_partition_leaf_for_member(
-                        array_guid,
-                        m,
-                        &selected.disks,
-                        p_access,
-                        rep_access,
-                        &mut store,
-                    )? {
+                    if let Some(rc) = try_open_partition_leaf_for_member(m, p_access, &mut store)? {
                         present.insert(m.part_uuid.as_guid(), rc);
                         continue;
                     }
@@ -686,9 +701,7 @@ fn open_pool_locked(
         } else if auto_scanned
             && !m.has_config()
             && let Some(rc) = try_open_partition_leaf_for_member(
-                array_guid,
                 m,
-                &selected.disks,
                 if mode == OpenMode::Offline {
                     if rw_target_part_uuid == Some(m.part_uuid) {
                         AccessMode::ReadWrite
@@ -698,7 +711,6 @@ fn open_pool_locked(
                 } else {
                     rep_access
                 },
-                rep_access,
                 &mut store,
             )?
         {
@@ -787,6 +799,7 @@ fn open_pool_locked(
         store,
         intent_log_dir,
         disks: selected.disks,
+        host_staging,
     })
 }
 
@@ -862,6 +875,7 @@ pub fn open_offline_pool(devices: &[PathBuf], opts: &OpenPoolOptions) -> Result<
         m
     };
 
+    opened.host_staging.disarm();
     Ok(OfflinePool {
         meta: opened.meta,
         seqno: opened.seqno,
@@ -1036,6 +1050,7 @@ pub fn assemble_for_daemon(
         Vec::new()
     };
 
+    opened.host_staging.disarm();
     Ok(PoolAssembly {
         meta: opened.meta,
         seqno: opened.seqno,

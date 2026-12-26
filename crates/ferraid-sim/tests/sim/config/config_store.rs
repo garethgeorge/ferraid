@@ -11,10 +11,10 @@
 //!
 //! All randomness comes from `substream(master, label)`; no wall clock.
 
-use ferraid_core::blockdev::{AlignedBuf, BlockDev};
+use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError};
 use ferraid_core::config_store::{
-    CommitPhase, ConfigMirror, ConfigStoreError, DecodedConfigPage, ReplicaId, canonical_meta_hash,
-    read_best, read_both_slots, write_slot,
+    CommitPhase, ConfigMirror, ConfigStoreError, ConfigUpdateOutcome, DecodedConfigPage, ReplicaId,
+    canonical_meta_hash, read_best, read_both_slots, write_slot,
 };
 use ferraid_core::format::config_page::{SlotInspectStatus, inspect_config_device};
 use ferraid_core::format::sealed::{PAGE_SIZE, SealedPage};
@@ -673,7 +673,16 @@ fn partial_update_failure_then_different_edit_no_diverged() {
             .await;
         (mirror, r)
     });
-    assert!(res.is_err(), "edit_A must fail on disk 2");
+    assert!(
+        matches!(
+            res,
+            Err(ConfigStoreError::Dev(DevError::Io {
+                transient: false,
+                ..
+            }))
+        ),
+        "edit_A must fail on disk 2: {res:?}"
+    );
     devs[2].clear_fault_all(OpKind::Write);
 
     // Drop the failed disk 2 and attempt edit_B on [disk 0, disk 1] with a
@@ -686,7 +695,16 @@ fn partial_update_failure_then_different_edit_no_diverged() {
             .await;
         (mirror, r)
     });
-    assert!(res.is_err(), "edit_B must fail on disk 1");
+    assert!(
+        matches!(
+            res,
+            Err(ConfigStoreError::Dev(DevError::Io {
+                transient: false,
+                ..
+            }))
+        ),
+        "edit_B must fail on disk 1: {res:?}"
+    );
     devs[1].clear_fault_all(OpKind::Write);
 
     // Verify edit_B allocated a strictly higher seqno (>= 3) in disk 0's
@@ -740,7 +758,16 @@ fn partial_update_failure_then_different_edit_no_diverged() {
             .await;
         (mirror, r)
     });
-    assert!(res.is_err(), "edit_C must fail on disk 1");
+    assert!(
+        matches!(
+            res,
+            Err(ConfigStoreError::Dev(DevError::Io {
+                transient: false,
+                ..
+            }))
+        ),
+        "edit_C must fail on disk 1: {res:?}"
+    );
     devs[1].clear_fault_all(OpKind::Write);
 
     mirror.set_replicas(mirror_set_from(&devs[1..3], 1));
@@ -794,7 +821,16 @@ fn skipped_seqno_preserves_ab_fallback() {
                 m.update(|d| d.array_name = PoolName::new("burned-seq2").expect("valid pool name"))
                     .await
             });
-            assert!(res.is_err());
+            assert!(
+                matches!(
+                    res,
+                    Err(ConfigStoreError::Dev(DevError::Io {
+                        transient: false,
+                        ..
+                    }))
+                ),
+                "expected fatal ConfigStoreError::Dev, got {res:?}"
+            );
         }
         devs[1].clear_fault_all(OpKind::Write);
 
@@ -1008,7 +1044,10 @@ fn warm_roll_forward_flushes_clean_replicas_before_power_cut() {
             .await;
         (mirror, r)
     });
-    assert!(res.is_err(), "expected Phase-2 flush EIO");
+    assert!(
+        matches!(res, ConfigUpdateOutcome::InDoubt { seqno: 2, .. }),
+        "expected Phase-2 InDoubt on all-flush EIO, got {res:?}"
+    );
     for d in disks.iter().chain(std::iter::once(&host)) {
         d.clear_faults();
     }

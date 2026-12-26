@@ -14,7 +14,7 @@ use crate::test_support::{
 use ferraid_control::admin::pool_create::{CreateOptions, DataInitMode, format_pool_with_options};
 use ferraid_control::control::errors::ExitClass;
 use ferraid_control::control::ipc::EventsReply;
-use ferraid_control::control::pool_service::KnownPool;
+use ferraid_control::control::pool_service::{KnownPool, PoolLiveness};
 use ferraid_core::array::OpKind;
 use ferraid_core::meta::{ConfigPlacement, MemberState};
 use ferraid_datapath::disk::select::PoolLocality;
@@ -150,6 +150,16 @@ fn status_json_and_down_mounted_vdevs_exit_codes_0_2_3() {
     )
     .unwrap();
     assert_eq!(out0.exit_code(), 0);
+    let mut buf0 = Vec::new();
+    assert_eq!(
+        crate::output::emit_outcome(&out0, true, &mut buf0).unwrap(),
+        0
+    );
+    let env0: serde_json::Value = serde_json::from_slice(&buf0).unwrap();
+    assert_eq!(env0["status"], "ok");
+    assert_eq!(env0["exit_code"], 0);
+    assert_eq!(env0["data"]["status"]["array_name"], "mockpool");
+    assert_eq!(env0["data"]["status"]["state"], "healthy");
 
     // 2. Degraded -> exit 2 (using >=4-char GUID prefix + --json).
     *state_slot.lock().unwrap() = ArrayState::Degraded;
@@ -165,6 +175,15 @@ fn status_json_and_down_mounted_vdevs_exit_codes_0_2_3() {
     )
     .unwrap();
     assert_eq!(out2.exit_code(), 2);
+    let mut buf2 = Vec::new();
+    assert_eq!(
+        crate::output::emit_outcome(&out2, true, &mut buf2).unwrap(),
+        2
+    );
+    let env2: serde_json::Value = serde_json::from_slice(&buf2).unwrap();
+    assert_eq!(env2["status"], "attention");
+    assert_eq!(env2["exit_code"], 2);
+    assert_eq!(env2["data"]["status"]["state"], "degraded");
 
     // 3. Mounted vdev on `down` without `--force` -> exit 3 (`CliExitError::conflict`).
     let down_err = cmd_down(
@@ -178,10 +197,16 @@ fn status_json_and_down_mounted_vdevs_exit_codes_0_2_3() {
         RenderStyle::PLAIN,
     )
     .unwrap_err();
-    assert_eq!(
-        ferraid_control::control::pool_service::classify_error_exit(&down_err),
-        3
-    );
+    let mut down_out = Vec::new();
+    let mut down_stderr = Vec::new();
+    let code = crate::output::emit_error(&down_err, true, &mut down_out, &mut down_stderr);
+    assert_eq!(code, 3);
+    assert!(down_stderr.is_empty());
+    let env3: serde_json::Value = serde_json::from_slice(&down_out).unwrap();
+    assert_eq!(env3["status"], "conflict");
+    assert_eq!(env3["exit_code"], 3);
+    assert_eq!(env3["error"]["conflict"]["reason"], "mounted_vdevs");
+    assert_eq!(env3["error"]["conflict"]["vdevs"][0][0], "data-0");
 
     server.shutdown().unwrap();
 }
@@ -209,7 +234,24 @@ fn online_disk_fail_replace_reattach_json_execution() {
             impacts: Vec::new(),
             required_confirmations: ConfirmFlags::default(),
         }),
+        RpcRequest::Execute {
+            action: PlanAction::DiskReplace { .. } | PlanAction::DiskReattach { .. },
+            ..
+        } => RpcResponse::Accepted {
+            job: Some(JobHandle::new(OpKind::Rebuild, 1, 2)),
+        },
         RpcRequest::Execute { .. } => RpcResponse::Ok,
+        RpcRequest::Scrub { verify_only } => RpcResponse::Accepted {
+            job: Some(JobHandle::new(
+                if verify_only {
+                    OpKind::Verify
+                } else {
+                    OpKind::Scrub
+                },
+                1,
+                3,
+            )),
+        },
         _ => RpcResponse::Ok,
     })
     .unwrap();
@@ -221,19 +263,33 @@ fn online_disk_fail_replace_reattach_json_execution() {
         style: RenderStyle::PLAIN,
     };
 
-    assert_eq!(
+    let parse_json_ok = |outcome: CommandOutcome| -> serde_json::Value {
+        assert_eq!(outcome.exit_code(), ExitClass::Ok.code());
+        let mut buf = Vec::new();
+        assert_eq!(
+            crate::output::emit_outcome(&outcome, true, &mut buf).unwrap(),
+            0
+        );
+        let env: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(env["status"], "ok");
+        assert_eq!(env["exit_code"], 0);
+        env
+    };
+
+    let fail_env = parse_json_ok(
         cmd_disk_fail(
             "jsonpool",
             "data-0",
             json_yes,
             Some(&run_dir),
-            std::slice::from_ref(&var_dir)
+            std::slice::from_ref(&var_dir),
         )
-        .unwrap()
-        .exit_code(),
-        ExitClass::Ok.code()
+        .unwrap(),
     );
-    assert_eq!(
+    assert_eq!(fail_env["data"]["pool"], "jsonpool");
+    assert_eq!(fail_env["data"]["disk"], "data-0");
+
+    let replace_env = parse_json_ok(
         cmd_disk_replace(
             "jsonpool",
             "data-0",
@@ -244,11 +300,14 @@ fn online_disk_fail_replace_reattach_json_execution() {
             Some(&run_dir),
             std::slice::from_ref(&var_dir),
         )
-        .unwrap()
-        .exit_code(),
-        ExitClass::Ok.code()
+        .unwrap(),
     );
-    assert_eq!(
+    assert_eq!(replace_env["data"]["pool"], "jsonpool");
+    assert_eq!(replace_env["data"]["disk"], "data-0");
+    assert_eq!(replace_env["data"]["job"], "rebuild");
+    assert_eq!(replace_env["data"]["waited"], false);
+
+    let reattach_env = parse_json_ok(
         cmd_disk_reattach(
             "jsonpool",
             "data-0",
@@ -257,12 +316,14 @@ fn online_disk_fail_replace_reattach_json_execution() {
             Some(&run_dir),
             std::slice::from_ref(&var_dir),
         )
-        .unwrap()
-        .exit_code(),
-        ExitClass::Ok.code()
+        .unwrap(),
     );
+    assert_eq!(reattach_env["data"]["pool"], "jsonpool");
+    assert_eq!(reattach_env["data"]["disk"], "data-0");
+    assert_eq!(reattach_env["data"]["job"], "rebuild");
+    assert_eq!(reattach_env["data"]["waited"], false);
 
-    assert_eq!(
+    let scrub_env = parse_json_ok(
         cmd_scrub(
             Some("jsonpool"),
             false,
@@ -272,11 +333,13 @@ fn online_disk_fail_replace_reattach_json_execution() {
             Some(&run_dir),
             std::slice::from_ref(&var_dir),
         )
-        .unwrap()
-        .exit_code(),
-        ExitClass::Ok.code()
+        .unwrap(),
     );
-    assert_eq!(
+    assert_eq!(scrub_env["data"]["pool"], "jsonpool");
+    assert_eq!(scrub_env["data"]["job"], "scrub");
+    assert_eq!(scrub_env["data"]["waited"], false);
+
+    let verify_env = parse_json_ok(
         cmd_scrub(
             Some("jsonpool"),
             true,
@@ -286,11 +349,13 @@ fn online_disk_fail_replace_reattach_json_execution() {
             Some(&run_dir),
             std::slice::from_ref(&var_dir),
         )
-        .unwrap()
-        .exit_code(),
-        ExitClass::Ok.code()
+        .unwrap(),
     );
-    assert_eq!(
+    assert_eq!(verify_env["data"]["pool"], "jsonpool");
+    assert_eq!(verify_env["data"]["job"], "verify");
+    assert_eq!(verify_env["data"]["waited"], false);
+
+    let jc_env = parse_json_ok(
         cmd_job_control(
             "jsonpool",
             OpKind::Scrub,
@@ -299,10 +364,11 @@ fn online_disk_fail_replace_reattach_json_execution() {
             Some(&run_dir),
             std::slice::from_ref(&var_dir),
         )
-        .unwrap()
-        .exit_code(),
-        ExitClass::Ok.code()
+        .unwrap(),
     );
+    assert_eq!(jc_env["data"]["pool"], "jsonpool");
+    assert_eq!(jc_env["data"]["job"], "scrub");
+    assert_eq!(jc_env["data"]["action"], "cancel");
 
     server.shutdown().unwrap();
 }
@@ -341,11 +407,13 @@ fn verify_json_wait_mode_preserves_exit_attention_on_mismatches() {
     let server = ipc::serve_fn(&sock, move |req| match req {
         RpcRequest::Ping => RpcResponse::Pong,
         RpcRequest::Scrub { verify_only: true } => RpcResponse::Accepted {
-            job: Some(OpKind::Verify),
+            job: Some(JobHandle::new(OpKind::Verify, 1, 2)),
         },
         RpcRequest::Status => RpcResponse::Status(with_recent_jobs(
             sample_status_info("vpool", guid),
             vec![CompletedJob {
+                boot_id: 1,
+                job_id: 2,
                 outcome: JobOutcome::Verify {
                     report: VerifyReport {
                         progress: Progress {
@@ -438,7 +506,7 @@ fn stopped_local_pool_exit_codes_and_scan_disks_root_gate() {
     let make_kp = |meta: Option<ArrayMeta>, warn: Option<&str>, rebuild_pending: bool| KnownPool {
         pool_guid: Guid([0x33; 16]),
         pool_name: "tank".into(),
-        is_live: false,
+        liveness: PoolLiveness::Stopped,
         runtime_meta: None,
         admin_sock: PathBuf::from("/run/ferraid/pools/33/admin.sock"),
         mon_sock: PathBuf::from("/run/ferraid/pools/33/mon.sock"),
@@ -1051,6 +1119,8 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
     use ferraid_proto::status::{CompletedJob, JobOutcome, JobTerminalState};
 
     let mk_scrub = |terminal: JobTerminalState, aborted: bool| CompletedJob {
+        boot_id: 1,
+        job_id: 2,
         outcome: JobOutcome::Scrub {
             report: ScrubReport {
                 progress: Progress {
@@ -1071,6 +1141,8 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
         finished_at_unix_ms: 0,
     };
     let mk_verify = |terminal: JobTerminalState, mismatches: u64, aborted: bool| CompletedJob {
+        boot_id: 1,
+        job_id: 3,
         outcome: JobOutcome::Verify {
             report: VerifyReport {
                 progress: Progress {
@@ -1091,6 +1163,8 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
         finished_at_unix_ms: 0,
     };
     let mk_rebuild = |terminal: JobTerminalState, read_errors: u64| CompletedJob {
+        boot_id: 1,
+        job_id: 4,
         outcome: JobOutcome::Rebuild {
             disk: "data-0".into(),
             dev_path: "/dev/null".into(),
@@ -1108,6 +1182,29 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
         },
         terminal,
         duration_ms: 20,
+        finished_at_unix_ms: 0,
+    };
+
+    let mk_recovery = |terminal: JobTerminalState, unrecoverable_granules: u64| CompletedJob {
+        boot_id: 1,
+        job_id: 5,
+        outcome: JobOutcome::Recovery {
+            report: ferraid_core::array::RecoveryReport {
+                progress: Progress {
+                    kind: OpKind::Recovery,
+                    unit: OpUnit::Regions,
+                    cursor: 2,
+                    total: 2,
+                    done: terminal.is_ok(),
+                },
+                granules_rewritten: 8,
+                unrecoverable_granules,
+                total_granules: 8 + unrecoverable_granules,
+                was_clean: false,
+            },
+        },
+        terminal,
+        duration_ms: 15,
         finished_at_unix_ms: 0,
     };
 
@@ -1141,6 +1238,14 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
         classify_completed_job(&mk_rebuild(JobTerminalState::Succeeded, 2)),
         ExitClass::Attention
     );
+    assert_eq!(
+        classify_completed_job(&mk_recovery(JobTerminalState::Succeeded, 0)),
+        ExitClass::Ok
+    );
+    assert_eq!(
+        classify_completed_job(&mk_recovery(JobTerminalState::Succeeded, 3)),
+        ExitClass::Attention
+    );
 
     let run_dir = short_tempdir();
     let host_dir = tempdir();
@@ -1152,11 +1257,15 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
     let server = ipc::serve_fn(&sock, move |req| match req {
         RpcRequest::Ping => RpcResponse::Pong,
         RpcRequest::Scrub { verify_only } => RpcResponse::Accepted {
-            job: Some(if verify_only {
-                OpKind::Verify
-            } else {
-                OpKind::Scrub
-            }),
+            job: Some(JobHandle::new(
+                if verify_only {
+                    OpKind::Verify
+                } else {
+                    OpKind::Scrub
+                },
+                1,
+                if verify_only { 3 } else { 2 },
+            )),
         },
         RpcRequest::PreviewPlan { action } => RpcResponse::Plan(ActionPlan {
             summary: format!("plan for {action:?}"),
@@ -1166,7 +1275,7 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
             required_confirmations: ConfirmFlags::default(),
         }),
         RpcRequest::Execute { .. } => RpcResponse::Accepted {
-            job: Some(OpKind::Rebuild),
+            job: Some(JobHandle::new(OpKind::Rebuild, 1, 4)),
         },
         RpcRequest::Status => {
             let jobs = recent_bg.lock().unwrap().clone().into_iter().collect();
@@ -1176,33 +1285,35 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
     })
     .unwrap();
 
-    let check_cancelled =
-        |job: CompletedJob, expected_heading: &str, run: &dyn Fn() -> Result<CommandOutcome>| {
-            *recent_slot.lock().unwrap() = Some(job);
-            let outcome = run().unwrap();
-            assert_eq!(outcome.exit_code(), ExitClass::Attention.code());
+    let check_terminal = |job: CompletedJob,
+                          expected_state: &str,
+                          expected_heading: &str,
+                          run: &dyn Fn() -> Result<CommandOutcome>| {
+        *recent_slot.lock().unwrap() = Some(job);
+        let outcome = run().unwrap();
+        assert_eq!(outcome.exit_code(), ExitClass::Attention.code());
 
-            let mut human = Vec::new();
-            assert_eq!(
-                crate::output::emit_outcome(&outcome, false, &mut human).unwrap(),
-                ExitClass::Attention.code()
-            );
-            let human_s = String::from_utf8(human).unwrap();
-            assert!(
-                human_s.contains(expected_heading),
-                "expected {expected_heading:?} in:\n{human_s}"
-            );
+        let mut human = Vec::new();
+        assert_eq!(
+            crate::output::emit_outcome(&outcome, false, &mut human).unwrap(),
+            ExitClass::Attention.code()
+        );
+        let human_s = String::from_utf8(human).unwrap();
+        assert!(
+            human_s.contains(expected_heading),
+            "expected {expected_heading:?} in:\n{human_s}"
+        );
 
-            let mut json = Vec::new();
-            assert_eq!(
-                crate::output::emit_outcome(&outcome, true, &mut json).unwrap(),
-                ExitClass::Attention.code()
-            );
-            let env: serde_json::Value = serde_json::from_slice(&json).unwrap();
-            assert_eq!(env["status"], "attention");
-            assert_eq!(env["exit_code"], ExitClass::Attention.code());
-            assert_eq!(env["data"]["terminal"]["state"], "cancelled");
-        };
+        let mut json = Vec::new();
+        assert_eq!(
+            crate::output::emit_outcome(&outcome, true, &mut json).unwrap(),
+            ExitClass::Attention.code()
+        );
+        let env: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(env["status"], "attention");
+        assert_eq!(env["exit_code"], ExitClass::Attention.code());
+        assert_eq!(env["data"]["terminal"]["state"], expected_state);
+    };
 
     let check_failed =
         |job: CompletedJob, expected_heading: &str, run: &dyn Fn() -> Result<CommandOutcome>| {
@@ -1233,8 +1344,9 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
     };
     let host_slice = [host_dir.path().to_path_buf()];
 
-    check_cancelled(
+    check_terminal(
         mk_scrub(JobTerminalState::Cancelled, true),
+        "cancelled",
         "scrub cancelled:",
         &|| {
             cmd_scrub_with_interval(
@@ -1249,8 +1361,9 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
             )
         },
     );
-    check_cancelled(
+    check_terminal(
         mk_verify(JobTerminalState::Cancelled, 0, true),
+        "cancelled",
         "verify cancelled:",
         &|| {
             cmd_scrub_with_interval(
@@ -1265,8 +1378,9 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
             )
         },
     );
-    check_cancelled(
+    check_terminal(
         mk_rebuild(JobTerminalState::Cancelled, 0),
+        "cancelled",
         "rebuild cancelled:",
         &|| {
             cmd_disk_reattach_with_interval(
@@ -1279,6 +1393,95 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
                 Duration::ZERO,
             )
         },
+    );
+    check_terminal(
+        mk_scrub(JobTerminalState::Interrupted, true),
+        "interrupted",
+        "scrub interrupted:",
+        &|| {
+            cmd_scrub_with_interval(
+                Some("jobpool"),
+                false,
+                false,
+                true,
+                RenderStyle::PLAIN,
+                Some(run_dir.path()),
+                &host_slice,
+                Duration::ZERO,
+            )
+        },
+    );
+    check_terminal(
+        mk_verify(JobTerminalState::Interrupted, 0, true),
+        "interrupted",
+        "verify interrupted:",
+        &|| {
+            cmd_scrub_with_interval(
+                Some("jobpool"),
+                true,
+                false,
+                true,
+                RenderStyle::PLAIN,
+                Some(run_dir.path()),
+                &host_slice,
+                Duration::ZERO,
+            )
+        },
+    );
+    check_terminal(
+        mk_rebuild(JobTerminalState::Interrupted, 0),
+        "interrupted",
+        "rebuild interrupted:",
+        &|| {
+            cmd_disk_reattach_with_interval(
+                "jobpool",
+                "data-0",
+                false,
+                json_yes,
+                Some(run_dir.path()),
+                &host_slice,
+                Duration::ZERO,
+            )
+        },
+    );
+
+    // Unexpected outcome kind (recovery returned for scrub) errors cleanly.
+    *recent_slot.lock().unwrap() = Some(CompletedJob {
+        boot_id: 1,
+        job_id: 2,
+        outcome: JobOutcome::Recovery {
+            report: ferraid_core::array::RecoveryReport {
+                progress: Progress {
+                    kind: OpKind::Recovery,
+                    unit: OpUnit::Regions,
+                    cursor: 1,
+                    total: 1,
+                    done: true,
+                },
+                granules_rewritten: 1,
+                unrecoverable_granules: 0,
+                total_granules: 1,
+                was_clean: false,
+            },
+        },
+        terminal: JobTerminalState::Succeeded,
+        duration_ms: 5,
+        finished_at_unix_ms: 0,
+    });
+    let mismatch_err = cmd_scrub_with_interval(
+        Some("jobpool"),
+        false,
+        false,
+        true,
+        RenderStyle::PLAIN,
+        Some(run_dir.path()),
+        &host_slice,
+        Duration::ZERO,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{mismatch_err:#}").contains("scrub job #2 ended without a matching summary"),
+        "unexpected mismatch error: {mismatch_err:#}"
     );
 
     let failed = JobTerminalState::Failed {
@@ -1354,7 +1557,7 @@ fn build_pool_summary_reports_unreachable_live_pool_on_rpc_error() {
     let kp = KnownPool {
         pool_guid: guid,
         pool_name: "unreach".into(),
-        is_live: true,
+        liveness: PoolLiveness::Live,
         runtime_meta: Some(ferraid_datapath::disk::pool_lock::RuntimeMeta {
             pool_guid: guid.to_hex(),
             pool_name: "unreach".into(),
@@ -1434,6 +1637,8 @@ fn spawn_online_matrix_server(
                     info.status.state = ArrayState::Degraded;
                     info.status.recent_jobs = vec![
                         CompletedJob {
+                            boot_id: 1,
+                            job_id: 2,
                             outcome: JobOutcome::Scrub {
                                 report: ScrubReport {
                                     progress: Progress {
@@ -1454,6 +1659,8 @@ fn spawn_online_matrix_server(
                             finished_at_unix_ms: 0,
                         },
                         CompletedJob {
+                            boot_id: 1,
+                            job_id: 3,
                             outcome: JobOutcome::Verify {
                                 report: VerifyReport {
                                     progress: Progress {
@@ -1474,6 +1681,8 @@ fn spawn_online_matrix_server(
                             finished_at_unix_ms: 0,
                         },
                         CompletedJob {
+                            boot_id: 1,
+                            job_id: 4,
                             outcome: JobOutcome::Rebuild {
                                 disk: "data-0".into(),
                                 dev_path: "/dev/null".into(),
@@ -1572,11 +1781,15 @@ fn spawn_online_matrix_server(
             },
             RpcRequest::Scrub { verify_only } => match mode {
                 OnlineMockMode::Ok | OnlineMockMode::Attention => RpcResponse::Accepted {
-                    job: Some(if verify_only {
-                        OpKind::Verify
-                    } else {
-                        OpKind::Scrub
-                    }),
+                    job: Some(JobHandle::new(
+                        if verify_only {
+                            OpKind::Verify
+                        } else {
+                            OpKind::Scrub
+                        },
+                        1,
+                        if verify_only { 3 } else { 2 },
+                    )),
                 },
                 OnlineMockMode::Conflict => locked(),
                 OnlineMockMode::Error => RpcResponse::Error {
@@ -1609,7 +1822,7 @@ fn spawn_online_matrix_server(
                 execute_calls.fetch_add(1, Ordering::Relaxed);
                 match mode {
                     OnlineMockMode::Ok | OnlineMockMode::Attention => RpcResponse::Accepted {
-                        job: Some(OpKind::Rebuild),
+                        job: Some(JobHandle::new(OpKind::Rebuild, 1, 4)),
                     },
                     OnlineMockMode::Conflict => RpcResponse::Conflict(ConflictReason::StalePlan {
                         expected: "a".repeat(32),
@@ -1999,6 +2212,8 @@ fn finish_online_rebuild_prints_started_before_watching_and_leaves_human_summary
         RpcRequest::Status => RpcResponse::Status(with_recent_jobs(
             sample_status_info("rbpool", guid),
             vec![CompletedJob {
+                boot_id: 1,
+                job_id: 4,
                 outcome: JobOutcome::Rebuild {
                     disk: "data-0".into(),
                     dev_path: "/dev/sdf".into(),
@@ -2026,7 +2241,7 @@ fn finish_online_rebuild_prints_started_before_watching_and_leaves_human_summary
     let target = KnownPool {
         pool_guid: guid,
         pool_name: "rbpool".into(),
-        is_live: true,
+        liveness: PoolLiveness::Live,
         runtime_meta: None,
         admin_sock,
         mon_sock,
@@ -2047,12 +2262,15 @@ fn finish_online_rebuild_prints_started_before_watching_and_leaves_human_summary
         style: RenderStyle::PLAIN,
     };
 
+    let reb_handle = JobHandle::new(OpKind::Rebuild, 1, 4);
+
     // 1. Wait mode replace: prints started line BEFORE watching progress; `human` has summary ONLY.
     let mut pre_out = Vec::new();
     let outcome = finish_online_rebuild_with_io_and_interval(
         &target,
         "data-0",
         Some(Path::new("/dev/sdf")),
+        reb_handle,
         false,
         human_yes,
         &mut pre_out,
@@ -2091,6 +2309,7 @@ fn finish_online_rebuild_prints_started_before_watching_and_leaves_human_summary
         &target,
         "data-0",
         None,
+        reb_handle,
         false,
         human_yes,
         &mut pre_reattach,
@@ -2120,6 +2339,7 @@ fn finish_online_rebuild_prints_started_before_watching_and_leaves_human_summary
         &target,
         "data-0",
         Some(Path::new("/dev/sdf")),
+        reb_handle,
         true,
         human_yes,
         &mut pre_nw,
@@ -2146,6 +2366,7 @@ fn finish_online_rebuild_prints_started_before_watching_and_leaves_human_summary
         &target,
         "data-0",
         Some(Path::new("/dev/sdf")),
+        reb_handle,
         false,
         json_yes,
         &mut pre_json,
@@ -2195,7 +2416,24 @@ fn cmd_disk_fail_emits_data_reconstruction_and_remount_note_only_for_data_disks(
                 required_confirmations: ConfirmFlags::default(),
             })
         }
+        RpcRequest::Execute {
+            action: PlanAction::DiskReplace { .. } | PlanAction::DiskReattach { .. },
+            ..
+        } => RpcResponse::Accepted {
+            job: Some(JobHandle::new(OpKind::Rebuild, 1, 2)),
+        },
         RpcRequest::Execute { .. } => RpcResponse::Ok,
+        RpcRequest::Scrub { verify_only } => RpcResponse::Accepted {
+            job: Some(JobHandle::new(
+                if verify_only {
+                    OpKind::Verify
+                } else {
+                    OpKind::Scrub
+                },
+                1,
+                3,
+            )),
+        },
         _ => RpcResponse::Ok,
     })
     .unwrap();
@@ -2319,7 +2557,7 @@ fn cmd_disk_fail_emits_data_reconstruction_and_remount_note_only_for_data_disks(
         let kp_with_meta = KnownPool {
             pool_guid: guid,
             pool_name: "failpool".into(),
-            is_live: true,
+            liveness: PoolLiveness::Live,
             runtime_meta: None,
             admin_sock: PathBuf::new(),
             mon_sock: PathBuf::new(),
@@ -2594,7 +2832,7 @@ fn online_status_scan_disks_notes_on_stderr_and_pool_summary_matches_outcome() {
     let kp = KnownPool {
         pool_guid: guid,
         pool_name: "livepool".into(),
-        is_live: true,
+        liveness: PoolLiveness::Live,
         runtime_meta: None,
         admin_sock,
         mon_sock,
@@ -2727,5 +2965,346 @@ fn pool_list_and_offline_status_emit_scan_disks_hints_when_unscanned() {
             "hint: devices not probed; pass --scan-disks (as root) to locate member block devices"
         ),
         "got:\n{st_txt}"
+    );
+}
+
+#[test]
+fn poll_socket_job_with_interval_rejects_boot_id_flip() {
+    use super::jobs::poll_socket_job_with_interval;
+    use ferraid_core::array::{OpUnit, Progress, ScrubReport};
+    use ferraid_core::meta::Guid;
+    use ferraid_proto::status::{
+        CompletedJob, JobOutcome, JobTerminalState, LiveJobSnapshot, OpProgress, WindowedRate,
+    };
+
+    let run_dir = short_tempdir();
+    let host_dir = tempdir();
+    let guid = Guid([0x71; 16]);
+    let mock = MockUdsPool::start(run_dir.path(), guid, "flippool");
+
+    let mk_active = |boot_id: u64, job_id: u64, cursor: u64| {
+        let mut info = sample_status_info("flippool", guid);
+        info.boot_id = boot_id;
+        info.status.ops = vec![OpProgress {
+            boot_id,
+            job_id,
+            snapshot: LiveJobSnapshot::Scrub(ScrubReport {
+                progress: Progress {
+                    kind: OpKind::Scrub,
+                    unit: OpUnit::Granules,
+                    cursor,
+                    total: 10,
+                    done: false,
+                },
+                clean: cursor,
+                repaired_parity: 0,
+                repairs: Default::default(),
+                aborted: false,
+            }),
+            elapsed_ms: 100,
+            rate: WindowedRate::default(),
+            paused: false,
+            cancellable: true,
+        }];
+        info
+    };
+    let mk_done = |boot_id: u64, job_id: u64| {
+        let mut info = with_recent_jobs(
+            sample_status_info("flippool", guid),
+            vec![CompletedJob {
+                boot_id,
+                job_id,
+                outcome: JobOutcome::Scrub {
+                    report: ScrubReport {
+                        progress: Progress {
+                            kind: OpKind::Scrub,
+                            unit: OpUnit::Granules,
+                            cursor: 10,
+                            total: 10,
+                            done: true,
+                        },
+                        clean: 10,
+                        repaired_parity: 0,
+                        repairs: Default::default(),
+                        aborted: false,
+                    },
+                },
+                terminal: JobTerminalState::Succeeded,
+                duration_ms: 50,
+                finished_at_unix_ms: 0,
+            }],
+        );
+        info.boot_id = boot_id;
+        info
+    };
+
+    let target = JobHandle::new(OpKind::Scrub, 10, 5);
+
+    // 1. Mid-poll boot_id flip (10 -> 11), even with a matching job_id=5 on the new boot,
+    //    MUST fail explicitly rather than returning the wrong boot's CompletedJob.
+    mock.script_statuses([mk_active(10, 5, 3), mk_done(11, 5)], false);
+    let err = poll_socket_job_with_interval(
+        &mock.admin_sock,
+        &mock.mon_sock,
+        target,
+        RenderStyle::PLAIN,
+        false,
+        Duration::ZERO,
+    )
+    .expect_err("boot_id flip mid-poll must return Err");
+    assert!(
+        format!("{err:#}").contains("boot_id changed from 10 to 11"),
+        "unexpected boot_id flip error: {err:#}"
+    );
+
+    // 2. Immediate boot_id flip before first poll rejects immediately.
+    mock.script_statuses([mk_done(11, 5)], false);
+    let err2 = poll_socket_job_with_interval(
+        &mock.admin_sock,
+        &mock.mon_sock,
+        target,
+        RenderStyle::PLAIN,
+        false,
+        Duration::ZERO,
+    )
+    .expect_err("boot_id flip on initial poll must return Err");
+    assert!(
+        format!("{err2:#}").contains("boot_id changed from 10 to 11"),
+        "unexpected initial boot_id flip error: {err2:#}"
+    );
+
+    // 3. End-to-end `cmd_scrub_with_interval`: server accepts under boot_id=10, then
+    //    Status replies with boot_id=11 -> must reject instead of returning Succeeded.
+    let run_dir2 = short_tempdir();
+    let guid2 = Guid([0x72; 16]);
+    let (admin2, _) = write_test_runtime_meta(run_dir2.path(), guid2, "flipcmd");
+    let done_new_boot = mk_done(11, 5);
+    let srv = ipc::serve_fn(&admin2, move |req| match req {
+        RpcRequest::Ping => RpcResponse::Pong,
+        RpcRequest::Scrub { verify_only: false } => RpcResponse::Accepted {
+            job: Some(JobHandle::new(OpKind::Scrub, 10, 5)),
+        },
+        RpcRequest::Status => RpcResponse::Status(done_new_boot.clone()),
+        _ => RpcResponse::Ok,
+    })
+    .unwrap();
+    let cmd_err = cmd_scrub_with_interval(
+        Some("flipcmd"),
+        false,
+        false,
+        true,
+        RenderStyle::PLAIN,
+        Some(run_dir2.path()),
+        &[host_dir.path().to_path_buf()],
+        Duration::ZERO,
+    )
+    .expect_err("cmd_scrub across boot_id flip must fail");
+    assert!(
+        format!("{cmd_err:#}").contains("boot_id changed from 10 to 11"),
+        "unexpected cmd_scrub boot_id flip error: {cmd_err:#}"
+    );
+    srv.shutdown().unwrap();
+}
+
+#[test]
+fn poll_socket_job_with_interval_rejects_superseded_job_id_on_cancel_and_restart() {
+    use super::jobs::poll_socket_job_with_interval;
+    use ferraid_core::array::{OpUnit, Progress, ScrubReport};
+    use ferraid_core::meta::Guid;
+    use ferraid_proto::status::{
+        CompletedJob, JobOutcome, JobTerminalState, LiveJobSnapshot, OpProgress, WindowedRate,
+    };
+
+    let run_dir = short_tempdir();
+    let guid = Guid([0x73; 16]);
+    let mock = MockUdsPool::start(run_dir.path(), guid, "superpool");
+
+    let mk_op = |boot_id: u64, job_id: u64, cursor: u64| OpProgress {
+        boot_id,
+        job_id,
+        snapshot: LiveJobSnapshot::Scrub(ScrubReport {
+            progress: Progress {
+                kind: OpKind::Scrub,
+                unit: OpUnit::Granules,
+                cursor,
+                total: 10,
+                done: false,
+            },
+            clean: cursor,
+            repaired_parity: 0,
+            repairs: Default::default(),
+            aborted: false,
+        }),
+        elapsed_ms: 100,
+        rate: WindowedRate::default(),
+        paused: false,
+        cancellable: true,
+    };
+    let mk_completed = |boot_id: u64, job_id: u64, terminal: JobTerminalState| CompletedJob {
+        boot_id,
+        job_id,
+        outcome: JobOutcome::Scrub {
+            report: ScrubReport {
+                progress: Progress {
+                    kind: OpKind::Scrub,
+                    unit: OpUnit::Granules,
+                    cursor: if terminal.is_ok() { 10 } else { 4 },
+                    total: 10,
+                    done: terminal.is_ok(),
+                },
+                clean: if terminal.is_ok() { 10 } else { 4 },
+                repaired_parity: 0,
+                repairs: Default::default(),
+                aborted: terminal.is_aborted(),
+            },
+        },
+        terminal,
+        duration_ms: 40,
+        finished_at_unix_ms: 0,
+    };
+    let mk_status = |boot_id: u64, ops: Vec<OpProgress>, recent: Vec<CompletedJob>| {
+        let mut info = with_recent_jobs(sample_status_info("superpool", guid), recent);
+        info.boot_id = boot_id;
+        info.status.ops = ops;
+        info
+    };
+
+    let target = JobHandle::new(OpKind::Scrub, 10, 5);
+
+    // 1. Job #5 running, then concurrently cancelled & restarted as job #6 while only
+    //    prior job #4 exists in `recent_jobs`: MUST reject instead of tracking job #6
+    //    or returning stale prior job #4.
+    mock.script_statuses(
+        [
+            mk_status(
+                10,
+                vec![mk_op(10, 5, 3)],
+                vec![mk_completed(10, 4, JobTerminalState::Succeeded)],
+            ),
+            mk_status(
+                10,
+                vec![mk_op(10, 6, 1)],
+                vec![mk_completed(10, 4, JobTerminalState::Succeeded)],
+            ),
+        ],
+        false,
+    );
+    let err = poll_socket_job_with_interval(
+        &mock.admin_sock,
+        &mock.mon_sock,
+        target,
+        RenderStyle::PLAIN,
+        false,
+        Duration::ZERO,
+    )
+    .expect_err("superseded job_id without recorded summary must return Err");
+    assert!(
+        format!("{err:#}").contains("superseded by job #6"),
+        "unexpected superseded error: {err:#}"
+    );
+
+    // 2. Job #5 absent and only restarted job #6 completed in `recent_jobs`:
+    //    MUST reject instead of returning job #6's outcome.
+    mock.script_statuses(
+        [mk_status(
+            10,
+            vec![],
+            vec![mk_completed(10, 6, JobTerminalState::Succeeded)],
+        )],
+        false,
+    );
+    let err2 = poll_socket_job_with_interval(
+        &mock.admin_sock,
+        &mock.mon_sock,
+        target,
+        RenderStyle::PLAIN,
+        false,
+        Duration::ZERO,
+    )
+    .expect_err("missing job_id with only restarted job in recent_jobs must return Err");
+    assert!(
+        format!("{err2:#}").contains("scrub job #5 ended without a matching summary"),
+        "unexpected missing job_id error: {err2:#}"
+    );
+
+    // 3. Concurrent cancel + restart where job #5 (`Cancelled`) IS in `recent_jobs`
+    //    while restarted job #6 is running in `ops`: MUST return exact job #5 (`Cancelled`)
+    //    immediately without waiting for job #6.
+    mock.script_statuses(
+        [
+            mk_status(10, vec![mk_op(10, 5, 4)], vec![]),
+            mk_status(
+                10,
+                vec![mk_op(10, 6, 1)],
+                vec![mk_completed(10, 5, JobTerminalState::Cancelled)],
+            ),
+        ],
+        false,
+    );
+    let (done, _) = poll_socket_job_with_interval(
+        &mock.admin_sock,
+        &mock.mon_sock,
+        target,
+        RenderStyle::PLAIN,
+        false,
+        Duration::ZERO,
+    )
+    .unwrap();
+    assert_eq!(done.handle(), target);
+    assert_eq!(done.terminal, JobTerminalState::Cancelled);
+
+    // 4. Both job #5 (`Cancelled`) and newer job #6 (`Succeeded`) completed in `recent_jobs`
+    //    (newest-first): MUST match exact job #5 (`Cancelled`), NOT `last_job(Scrub)` (#6).
+    mock.script_statuses(
+        [mk_status(
+            10,
+            vec![],
+            vec![
+                mk_completed(10, 6, JobTerminalState::Succeeded),
+                mk_completed(10, 5, JobTerminalState::Cancelled),
+            ],
+        )],
+        false,
+    );
+    let (done2, _) = poll_socket_job_with_interval(
+        &mock.admin_sock,
+        &mock.mon_sock,
+        target,
+        RenderStyle::PLAIN,
+        false,
+        Duration::ZERO,
+    )
+    .unwrap();
+    assert_eq!(done2.handle(), target);
+    assert_eq!(done2.terminal, JobTerminalState::Cancelled);
+
+    // 5. Non-transient protocol error propagates immediately from poll_socket_job_with_interval.
+    let bad_admin = run_dir.path().join("bad_proto_admin.sock");
+    let bad_mon = run_dir.path().join("bad_proto_mon.sock");
+    let _ = std::fs::remove_file(&bad_admin);
+    let listener = std::os::unix::net::UnixListener::bind(&bad_admin).unwrap();
+    let srv_thread = std::thread::spawn(move || {
+        use std::io::Write;
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = stream.write_all(b"not-json\n");
+        let _ = stream.flush();
+    });
+    let err_proto = poll_socket_job_with_interval(
+        &bad_admin,
+        &bad_mon,
+        target,
+        RenderStyle::PLAIN,
+        false,
+        Duration::ZERO,
+    )
+    .expect_err("protocol error must fail poll_socket_job_with_interval immediately");
+    srv_thread.join().unwrap();
+    let _ = std::fs::remove_file(&bad_admin);
+    assert!(
+        matches!(
+            err_proto.downcast_ref::<ipc::RpcClientError>(),
+            Some(ipc::RpcClientError::Protocol(_))
+        ),
+        "expected RpcClientError::Protocol, got: {err_proto:#}"
     );
 }

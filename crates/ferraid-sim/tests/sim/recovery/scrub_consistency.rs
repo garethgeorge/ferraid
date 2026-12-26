@@ -15,7 +15,7 @@
 //! The old adoption/attribution/unrecoverable tests are gone with the
 //! blocksum store: without content hashes those verdicts no longer exist.
 
-use ferraid_core::array::ArrayCore;
+use ferraid_core::array::{ArrayCore, ArrayError};
 use ferraid_core::blockdev::AlignedBuf;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_sim::testkit::{self, RigParams, SimRig, drive};
@@ -315,5 +315,11 @@ fn scrub_refuses_degraded_array() {
         let core = rig.core.clone();
         drive(&mut exe, async move { core.scrub_step(8).await })
     };
-    assert!(res.is_err(), "scrub must refuse a degraded array: {res:?}");
+    assert!(
+        matches!(
+            res,
+            Err(ArrayError::Geometry("scrub requires a healthy array"))
+        ),
+        "scrub must refuse a degraded array: {res:?}"
+    );
 }

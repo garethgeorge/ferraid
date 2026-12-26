@@ -1225,3 +1225,71 @@ fn external_intent_eio_fail_closed_and_on_parity_contrast() {
         "OnParityDisk fatal intent EIO must continue failing the parity disk"
     );
 }
+
+#[test]
+fn external_intent_transient_errors_propagate_in_clear_idle_and_settle() {
+    let _seed =
+        sim_test_seed("external_intent_transient_errors_propagate_in_clear_idle_and_settle");
+    let seed = _seed.get();
+    let data_lens = [4 * REGION_64K, 4 * REGION_64K];
+    let parity_len = 4 * REGION_64K;
+    let mut ex = SimExecutor::from_seed(seed);
+    let mut rng = substream(seed, "ext-transient");
+
+    let rig = build_exact_rig(&mut ex, seed, &data_lens, parity_len, 1, 4096);
+    rig.core.set_parity_intent_location(
+        0,
+        IntentLocation::External,
+        ExternalIntentErrorPolicy::DegradeIntent,
+    );
+
+    let buf = make_buf(4096, &mut rng);
+    {
+        let c = rig.core.clone();
+        drive(&mut ex, async move { c.write(0, 0, &buf).await.unwrap() });
+    }
+
+    // Transient clear_dirty error in clear_idle propagates without latching intent_degraded.
+    rig.intents[0].set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: true });
+    let err = {
+        let c = rig.core.clone();
+        drive(&mut ex, async move { c.clear_idle(10_000, 100).await }).unwrap_err()
+    };
+    assert!(
+        matches!(err, ArrayError::Intent(IntentError::Dev(e)) if !e.is_fatal()),
+        "expected transient IntentError::Dev in clear_idle: {err:?}"
+    );
+    assert!(!rig.core.parity_intent_degraded(0));
+    assert!(
+        rig.core
+            .health()
+            .contains(&(DiskRef::Parity(0), DiskHealth::Healthy))
+    );
+
+    // Clear dirty bit via clear_idle, then verify transient set_clean_shutdown error propagates.
+    rig.intents[0].clear_faults();
+    let cleared = {
+        let c = rig.core.clone();
+        drive(
+            &mut ex,
+            async move { c.clear_idle(20_000, 100).await.unwrap() },
+        )
+    };
+    assert_eq!(cleared, 1);
+
+    rig.intents[0].set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: true });
+    let err = {
+        let c = rig.core.clone();
+        drive(&mut ex, async move { c.settle().await }).unwrap_err()
+    };
+    assert!(
+        matches!(err, ArrayError::Intent(IntentError::Dev(e)) if !e.is_fatal()),
+        "expected transient IntentError::Dev in settle set_clean_shutdown: {err:?}"
+    );
+    assert!(!rig.core.parity_intent_degraded(0));
+    assert!(
+        rig.core
+            .health()
+            .contains(&(DiskRef::Parity(0), DiskHealth::Healthy))
+    );
+}

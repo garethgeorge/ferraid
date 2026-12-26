@@ -1,8 +1,7 @@
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use ferraid_core::meta::{Guid, MemberRole, PartUuid, PayloadPartUuid};
+use ferraid_core::meta::{ArrayMeta, Guid, MemberRole, PayloadPartUuid};
 
 use ferraid_datapath::disk::device::{ExclusiveBacking, ReadOnly};
 use ferraid_datapath::disk::member_format::probe_zero_touch_member;
@@ -58,6 +57,25 @@ pub fn rebind_disks_with_devices(
     )
 }
 
+struct PlannedRebind {
+    role: MemberRole,
+    slot: u8,
+    new_uuid: PayloadPartUuid,
+    label: String,
+    path: PathBuf,
+}
+
+fn apply_rebinds(meta: &mut ArrayMeta, updates: &[PlannedRebind]) {
+    for upd in updates {
+        let mm = meta
+            .members
+            .iter_mut()
+            .find(|x| x.role() == upd.role && x.slot() == upd.slot)
+            .expect("pre-validated member (role, slot) present");
+        mm.part_uuid = upd.new_uuid;
+    }
+}
+
 /// Like [`rebind_disks_with_devices`], verifying `cas` strictly under
 /// `PoolLockGuard` before mutating (`P2-K7`).
 pub fn rebind_disks_with_cas(
@@ -88,8 +106,7 @@ pub fn rebind_disks_with_cas(
     )?;
     let lp = &mut locked.lp;
 
-    let mut seen_guids = BTreeSet::new();
-    let mut updates: Vec<(PartUuid, PartUuid, String, PathBuf)> = Vec::with_capacity(maps.len());
+    let mut updates: Vec<PlannedRebind> = Vec::with_capacity(maps.len());
     let mut locks: Vec<ExclusiveBacking<ReadOnly>> = Vec::with_capacity(maps.len());
 
     for (spec, new_path) in maps {
@@ -104,19 +121,21 @@ pub fn rebind_disks_with_cas(
              `--config-placement parity`)",
             member.label()
         );
+        let role = member.role();
+        let slot = member.slot();
         ensure!(
-            seen_guids.insert(member.part_uuid.as_guid()),
+            !updates.iter().any(|u| u.role == role && u.slot == slot),
             "duplicate member '{}' ({}) in --map list",
             member.label(),
             member.part_uuid
         );
 
-        let target_role = match member.role() {
+        let target_role = match role {
             MemberRole::Data => TargetRole::DataAdd,
             MemberRole::Parity => TargetRole::Parity,
         };
         let pf_opts = PreflightOpts {
-            adopt: member.role() == MemberRole::Data && !force,
+            adopt: role == MemberRole::Data && !force,
             force,
         };
         let target =
@@ -139,22 +158,17 @@ pub fn rebind_disks_with_cas(
             member.usable_bytes
         );
 
-        updates.push((
-            member.part_uuid.into(),
-            probed.part_uuid.into(),
-            member.label(),
-            new_path.clone(),
-        ));
+        updates.push(PlannedRebind {
+            role,
+            slot,
+            new_uuid: probed.part_uuid,
+            label: member.label(),
+            path: new_path.clone(),
+        });
     }
 
     let mut preview = lp.meta.clone();
-    for (old_uuid, new_uuid, _, _) in &updates {
-        let old_pu = PayloadPartUuid::from_guid(old_uuid.as_guid()).expect("member uuid non-zero");
-        let new_pu = PayloadPartUuid::from_guid(new_uuid.as_guid()).expect("probed uuid non-zero");
-        if let Some(mm) = preview.members.iter_mut().find(|x| x.part_uuid == old_pu) {
-            mm.part_uuid = new_pu;
-        }
-    }
+    apply_rebinds(&mut preview, &updates);
     preview
         .validate()
         .context("rebind produces invalid pool config")?;
@@ -164,17 +178,7 @@ pub fn rebind_disks_with_cas(
         None,
         Vec::new(),
         "commit rebound member partition UUIDs",
-        |m| {
-            for (old_uuid, new_uuid, _, _) in &updates {
-                let old_pu =
-                    PayloadPartUuid::from_guid(old_uuid.as_guid()).expect("member uuid non-zero");
-                let new_pu =
-                    PayloadPartUuid::from_guid(new_uuid.as_guid()).expect("probed uuid non-zero");
-                if let Some(mm) = m.members.iter_mut().find(|x| x.part_uuid == old_pu) {
-                    mm.part_uuid = new_pu;
-                }
-            }
-        },
+        |m| apply_rebinds(m, &updates),
     )?;
 
     drop(locks);
@@ -185,7 +189,7 @@ pub fn rebind_disks_with_cas(
         seqno,
         rebound: updates
             .into_iter()
-            .map(|(_, new_uuid, label, path)| (label, new_uuid.as_guid(), path))
+            .map(|u| (u.label, u.new_uuid.as_guid(), u.path))
             .collect(),
     })
 }
