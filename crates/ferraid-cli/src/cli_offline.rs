@@ -2,82 +2,41 @@
 //! `pool rename` (offline only), `pool recover`, `disk add`, `disk remove`,
 //! `disk wipe`, and `disk rebind`.
 //!
-//! Every mutating verb runs a stateless anti-TOCTOU sequence via
-//! [`ferraid_datapath::disk::planner`]: probe -> render `ActionPlan` ->
-//! `--dry-run` or confirmation prompt -> re-probe & compare
-//! fingerprint/seqno -> execute (while `pool_admin` holds `PoolLockGuard` on
-//! `pool.lock` when a local pool GUID is known).
+//! Every mutating verb executes one uniform `Preview -> Confirm -> Lock & Apply`
+//! pipeline via [`OfflineOp`] and [`run_offline_op`]: dry-run runs only
+//! `preview()`, wet-run confirms the plan and invokes `apply(Some(&plan))`
+//! under `PoolLockGuard` and exclusive backing locks.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use ferraid_core::meta::{ArrayMeta, ConfigPlacement, Guid, MemberRole};
-use ferraid_proto::rpc::{ConfirmFlags, PlanAction, PoolCreateSpec};
+use ferraid_core::meta::ConfigPlacement;
 
 use crate::cli::{PlanConfirmArgs, PlanConfirmOutcome, confirm_action_plan, guid_short, role_str};
 use crate::output::CommandOutcome;
 use crate::render::{config_placement_str, human_bytes};
+use ferraid_control::admin::op::{LocalPoolTarget, OfflineOp};
 use ferraid_control::admin::{pool_admin, pool_create};
-use ferraid_datapath::disk::host_config::{lookup_host_pool, resolve_host_config_dirs};
-use ferraid_datapath::disk::planner::{PlanCas, derive_offline_plan};
+use ferraid_datapath::disk::host_config::lookup_host_pool;
 use ferraid_datapath::disk::pool_lock::resolve_run_dir;
-use ferraid_datapath::disk::probe::ProbeOptions;
-use ferraid_datapath::disk::select::{
-    PoolSelectError, SelectPoolOptions, locate_pool_devices, select_pool,
-};
+use ferraid_datapath::disk::select::{PoolSelectError, locate_pool_devices};
 
-enum OfflineConfirm {
-    Proceed(Box<PlanCas>),
-    DryRun(CommandOutcome),
-}
-
-/// Stateless offline `PreviewPlan -> confirm` guard returning
-/// [`OfflineConfirm::Proceed`] with a [`PlanCas`] when execution should proceed,
-/// or [`OfflineConfirm::DryRun`] carrying the envelope-ready plan preview.
-///
-/// The returned [`PlanCas`] is verified strictly under `PoolLockGuard` inside
-/// `pool_admin` (or under exclusive target locks inside `pool_create`) before
-/// mutating any disk or config replica (`P2-K7`).
-fn plan_confirm_offline(
-    action: PlanAction,
-    extra_paths: Vec<PathBuf>,
-    pool_guid: Option<Guid>,
-    seqno: u64,
-    parity_cover_hint: u64,
-    confirm: ConfirmFlags,
-    args: PlanConfirmArgs,
-) -> Result<OfflineConfirm> {
-    let preview = derive_offline_plan(&action, &extra_paths, seqno, pool_guid, parity_cover_hint)?;
-
-    match confirm_action_plan(&preview.plan, &confirm, args)? {
-        PlanConfirmOutcome::Proceed => Ok(OfflineConfirm::Proceed(Box::new(PlanCas::from_plan(
-            action,
-            extra_paths,
-            pool_guid,
-            &preview.plan,
-            confirm,
-        )))),
-        PlanConfirmOutcome::DryRun(outcome) => Ok(OfflineConfirm::DryRun(outcome)),
+/// Universal offline runner: dry-run executes only `op.preview()`; wet-run
+/// confirms the previewed plan and calls `op.apply(Some(&plan))`.
+fn run_offline_op<O: OfflineOp>(
+    op: &O,
+    plan_args: PlanConfirmArgs,
+    render_report: impl FnOnce(O::Report) -> Result<CommandOutcome>,
+) -> Result<CommandOutcome> {
+    let plan = op.preview()?;
+    if let PlanConfirmOutcome::DryRun(outcome) =
+        confirm_action_plan(&plan, &op.confirm_flags(), plan_args)?
+    {
+        return Ok(outcome);
     }
-}
-
-fn data_parity_cover_hint(meta: &ArrayMeta) -> u64 {
-    meta.members_of(MemberRole::Data)
-        .map(|m| m.usable_bytes)
-        .max()
-        .unwrap_or(0)
-}
-
-fn lookup_host_pool_hint(
-    pool: &str,
-    host_config_dirs: &[PathBuf],
-) -> Result<(Option<Guid>, u64, u64)> {
-    let Some(env) = lookup_host_pool(pool, host_config_dirs)? else {
-        return Ok((None, 0, 0));
-    };
-    let pcover = data_parity_cover_hint(&env.meta);
-    Ok((Some(env.meta.array_guid.as_guid()), env.seqno, pcover))
+    let report = op.apply(Some(&plan))?;
+    render_report(report)
 }
 
 fn locate_offline_members(
@@ -122,101 +81,66 @@ pub fn cmd_pool_create(
     opts: &pool_create::CreateOptions,
     plan_args: PlanConfirmArgs,
 ) -> Result<CommandOutcome> {
-    let spec = PoolCreateSpec {
-        pool: pool.to_string(),
-        data: data.iter().map(|p| p.display().to_string()).collect(),
-        parity: parity.iter().map(|p| p.display().to_string()).collect(),
-        config_placement: opts.config_placement,
-        intent_log_dir: opts
-            .intent_log_dir
-            .as_ref()
-            .map(|p| p.display().to_string()),
-        host_config_dirs: opts
-            .host_config_dirs
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect(),
-        granule_size: Some(granule_size),
-        region_size: Some(region_size),
-    };
-    let confirm = ConfirmFlags {
-        adopt: opts.data_init == pool_create::DataInitMode::Adopt,
-        force: opts.force,
-        confirm_pool: None,
-    };
-
-    let cas = match plan_confirm_offline(
-        PlanAction::PoolCreate(spec),
-        Vec::new(),
-        None,
-        0,
-        0,
-        confirm,
-        plan_args,
-    )? {
-        OfflineConfirm::Proceed(cas) => cas,
-        OfflineConfirm::DryRun(outcome) => return Ok(outcome),
-    };
-
-    let report = pool_create::format_pool_with_cas(
-        pool,
+    let op = pool_create::CreatePoolOp {
+        name: pool,
         data,
         parity,
         granule_size,
         region_size,
         opts,
-        Some(&cas),
-    )?;
-    let mut human = String::new();
-    let _ = writeln!(human, "pool '{pool}' created:");
-    let _ = writeln!(human, "  array guid: {}", report.array_guid);
-    let _ = writeln!(
-        human,
-        "  placement:  {}",
-        config_placement_str(report.config_placement)
-    );
-    for d in &report.disks {
-        let role = role_str(d.role);
-        let meta_desc = if d.meta_bytes == 0 {
-            "0 bytes ferraid config metadata (zero-touch)".to_string()
-        } else {
-            format!("{} reserved for config partition", d.meta_bytes)
-        };
+    };
+    run_offline_op(&op, plan_args, |report| {
+        let mut human = String::new();
+        let _ = writeln!(human, "pool '{pool}' created:");
+        let _ = writeln!(human, "  array guid: {}", report.array_guid);
         let _ = writeln!(
             human,
-            "  {role} disk {} ({}): {} ({} usable bytes), {meta_desc}\n    guid {}",
-            d.label,
-            d.path.display(),
-            human_bytes(d.usable_bytes),
-            d.usable_bytes,
-            d.guid
+            "  placement:  {}",
+            config_placement_str(report.config_placement)
         );
-    }
-    let _ = writeln!(
-        human,
-        "  parity cover: {} ({} bytes)",
-        human_bytes(report.parity_cover),
-        report.parity_cover
-    );
-    let _ = writeln!(
-        human,
-        "  {} region(s) marked for initial parity sync (runs on first `ferraid up`)",
-        report.regions_to_sync
-    );
-    if let Some(ref warn) = report.config_redundancy_warning {
-        let _ = writeln!(human, "WARNING: {warn}");
-    }
-    CommandOutcome::ok(
-        human,
-        &serde_json::json!({
-            "pool": pool,
-            "array_guid": report.array_guid.to_hex(),
-            "config_placement": config_placement_str(report.config_placement),
-            "parity_cover": report.parity_cover,
-            "regions_to_sync": report.regions_to_sync,
-            "warning": report.config_redundancy_warning,
-        }),
-    )
+        for d in &report.disks {
+            let role = role_str(d.role);
+            let meta_desc = if d.meta_bytes == 0 {
+                "0 bytes ferraid config metadata (zero-touch)".to_string()
+            } else {
+                format!("{} reserved for config partition", d.meta_bytes)
+            };
+            let _ = writeln!(
+                human,
+                "  {role} disk {} ({}): {} ({} usable bytes), {meta_desc}\n    guid {}",
+                d.label,
+                d.path.display(),
+                human_bytes(d.usable_bytes),
+                d.usable_bytes,
+                d.guid
+            );
+        }
+        let _ = writeln!(
+            human,
+            "  parity cover: {} ({} bytes)",
+            human_bytes(report.parity_cover),
+            report.parity_cover
+        );
+        let _ = writeln!(
+            human,
+            "  {} region(s) marked for initial parity sync (runs on first `ferraid up`)",
+            report.regions_to_sync
+        );
+        if let Some(ref warn) = report.config_redundancy_warning {
+            let _ = writeln!(human, "WARNING: {warn}");
+        }
+        CommandOutcome::ok(
+            human,
+            &serde_json::json!({
+                "pool": pool,
+                "array_guid": report.array_guid.to_hex(),
+                "config_placement": config_placement_str(report.config_placement),
+                "parity_cover": report.parity_cover,
+                "regions_to_sync": report.regions_to_sync,
+                "warning": report.config_redundancy_warning,
+            }),
+        )
+    })
 }
 
 // ---- `ferraid pool import` -------------------------------------------------
@@ -232,112 +156,69 @@ pub fn cmd_pool_import(
     plan_args: PlanConfirmArgs,
 ) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
-    let host_dirs = resolve_host_config_dirs(host_config_dirs);
-
-    // Probe target on-disk replicas BEFORE planning so `pool import` builds a
-    // non-vacuous ActionPlan with real GUID, seqno, replica fingerprints, and
-    // parity resync impact (`P2-K7`).
-    let selected = select_pool(
+    let op = pool_admin::ImportPoolOp {
         pool,
         devices,
-        &SelectPoolOptions {
-            host_config_dirs: host_dirs,
-            include_host_configs: false,
-            reject_other_disk_pools: false,
-            probe: ProbeOptions {
-                skip_unreadable: devices.is_empty(),
-                scan_dir: scan_dir.clone(),
-                auto_scan_when_empty: true,
-            },
-        },
-    )?;
-    let mut replica_paths: Vec<PathBuf> = selected
-        .disk_config_slices
-        .iter()
-        .map(|s| s.path.clone())
-        .collect();
-    replica_paths.sort();
-    replica_paths.dedup();
-    let pcover = data_parity_cover_hint(&selected.best_meta);
-
-    let cas = match plan_confirm_offline(
-        PlanAction::PoolImport {
-            pool_or_guid: pool.to_string(),
-            assume_clean: trust_existing_parity,
-        },
-        replica_paths,
-        Some(selected.array_guid),
-        selected.best_page.seqno,
-        pcover,
-        ConfirmFlags::default(),
-        plan_args,
-    )? {
-        OfflineConfirm::Proceed(cas) => cas,
-        OfflineConfirm::DryRun(outcome) => return Ok(outcome),
-    };
-
-    let rep = pool_admin::import_pool_with_cas(
-        pool,
-        devices,
-        scan_dir.as_deref(),
-        trust_existing_parity,
+        scan_dir: scan_dir.as_deref(),
+        assume_clean: trust_existing_parity,
         host_config_dirs,
-        Some(&run_dir),
-        Some(&cas),
-    )?;
-    let config_paths: Vec<String> = rep
-        .config_paths
-        .iter()
-        .map(|p| p.display().to_string())
-        .collect();
-    let mut human = String::new();
-    let _ = writeln!(
-        human,
-        "pool '{}' imported (guid {}, placement {}, config seqno {}):",
-        rep.array_name,
-        guid_short(rep.array_guid.short_hex(), plan_args.style),
-        config_placement_str(rep.config_placement),
-        rep.seqno
-    );
-    for path in &rep.config_paths {
-        let _ = writeln!(human, "  local config: {}", path.display());
-    }
-    let _ = writeln!(
-        human,
-        "  locality:     {}",
-        if rep.was_foreign {
-            "foreign -> local"
-        } else {
-            "already local (re-imported)"
+        run_dir: Some(&run_dir),
+    };
+    run_offline_op(&op, plan_args, |rep| {
+        let config_paths: Vec<String> = rep
+            .config_paths
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        let mut human = String::new();
+        let _ = writeln!(
+            human,
+            "pool '{}' imported (guid {}, placement {}, config seqno {}):",
+            rep.array_name,
+            guid_short(rep.array_guid.short_hex(), plan_args.style),
+            config_placement_str(rep.config_placement),
+            rep.seqno
+        );
+        for path in &rep.config_paths {
+            let _ = writeln!(human, "  local config: {}", path.display());
         }
-    );
-    if rep.assumed_clean {
         let _ = writeln!(
             human,
-            "  parity epoch: preserved (--trust-existing-parity); run `ferraid scrub {}` after \
-             starting to verify parity consistency",
-            rep.array_name
+            "  locality:     {}",
+            if rep.was_foreign {
+                "foreign -> local"
+            } else {
+                "already local (re-imported)"
+            }
         );
-    } else {
-        let _ = writeln!(
+        if rep.assumed_clean {
+            let _ = writeln!(
+                human,
+                "  parity epoch: preserved (--trust-existing-parity); run `ferraid scrub {}` after \
+                 starting to verify parity consistency",
+                rep.array_name
+            );
+        } else {
+            let _ = writeln!(
+                human,
+                "  parity epoch: bumped on {} parity member(s) (first `ferraid up` will run a full \
+                 parity resync to fence any stale parity)",
+                rep.epochs_bumped
+            );
+        }
+        CommandOutcome::ok(
             human,
-            "  parity epoch: bumped on {} parity member(s) (first `ferraid up` will run a full \
-             parity resync to fence any stale parity)",
-            rep.epochs_bumped
-        );
-    }
-    CommandOutcome::ok(
-        human,
-        &serde_json::json!({
-            "pool": rep.array_name,
-            "array_guid": rep.array_guid.to_hex(),
-            "config_seqno": rep.seqno,
-            "was_foreign": rep.was_foreign,
-            "assumed_clean": rep.assumed_clean,
-            "epochs_bumped": rep.epochs_bumped,
-            "config_paths": config_paths,
-        }),
-    )
+            &serde_json::json!({
+                "pool": rep.array_name,
+                "array_guid": rep.array_guid.to_hex(),
+                "config_seqno": rep.seqno,
+                "was_foreign": rep.was_foreign,
+                "assumed_clean": rep.assumed_clean,
+                "epochs_bumped": rep.epochs_bumped,
+                "config_paths": config_paths,
+            }),
+        )
+    })
 }
 
 // ---- `ferraid pool rename` (offline only) ----------------------------------
@@ -353,49 +234,35 @@ pub fn cmd_pool_rename(
     plan_args: PlanConfirmArgs,
 ) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
-    let (guid, seqno, pcover) = lookup_host_pool_hint(pool, host_config_dirs)?;
     let members = locate_offline_members(pool, devices, scan_dir, host_config_dirs)?;
-
-    let cas = match plan_confirm_offline(
-        PlanAction::PoolRename {
-            pool: pool.to_string(),
-            new_name: new_name.to_string(),
+    let op = pool_admin::RenamePoolOp {
+        target: LocalPoolTarget {
+            pool,
+            member_devices: &members,
+            host_config_dirs,
+            run_dir: Some(&run_dir),
         },
-        members.clone(),
-        guid,
-        seqno,
-        pcover,
-        ConfirmFlags::default(),
-        plan_args,
-    )? {
-        OfflineConfirm::Proceed(cas) => cas,
-        OfflineConfirm::DryRun(outcome) => return Ok(outcome),
-    };
-    let rep = pool_admin::rename_pool_offline_with_cas(
-        pool,
         new_name,
-        &members,
-        host_config_dirs,
-        Some(&run_dir),
-        Some(&cas),
-    )?;
-    let human = format!(
-        "pool '{}' renamed to '{}' (guid {}, config seqno {})",
-        rep.old_name,
-        rep.new_name,
-        guid_short(rep.array_guid.short_hex(), plan_args.style),
-        rep.seqno
-    );
-    CommandOutcome::ok(
-        human,
-        &serde_json::json!({
-            "mode": "offline",
-            "old_name": rep.old_name,
-            "new_name": rep.new_name,
-            "array_guid": rep.array_guid.to_hex(),
-            "config_seqno": rep.seqno,
-        }),
-    )
+    };
+    run_offline_op(&op, plan_args, |rep| {
+        let human = format!(
+            "pool '{}' renamed to '{}' (guid {}, config seqno {})",
+            rep.old_name,
+            rep.new_name,
+            guid_short(rep.array_guid.short_hex(), plan_args.style),
+            rep.seqno
+        );
+        CommandOutcome::ok(
+            human,
+            &serde_json::json!({
+                "mode": "offline",
+                "old_name": rep.old_name,
+                "new_name": rep.new_name,
+                "array_guid": rep.array_guid.to_hex(),
+                "config_seqno": rep.seqno,
+            }),
+        )
+    })
 }
 
 // ---- `ferraid pool recover` ------------------------------------------------
@@ -409,45 +276,31 @@ pub fn cmd_pool_recover(
     plan_args: PlanConfirmArgs,
 ) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
-    let (guid, seqno, pcover) = lookup_host_pool_hint(pool, host_config_dirs)?;
     let members = locate_offline_members(pool, devices, scan_dir, host_config_dirs)?;
-
-    let cas = match plan_confirm_offline(
-        PlanAction::PoolRecover {
-            pool: pool.to_string(),
+    let op = pool_admin::RecoverPoolOp {
+        target: LocalPoolTarget {
+            pool,
+            member_devices: &members,
+            host_config_dirs,
+            run_dir: Some(&run_dir),
         },
-        members.clone(),
-        guid,
-        seqno,
-        pcover,
-        ConfirmFlags::default(),
-        plan_args,
-    )? {
-        OfflineConfirm::Proceed(cas) => cas,
-        OfflineConfirm::DryRun(outcome) => return Ok(outcome),
     };
-
-    let rep = pool_admin::recover_pool_offline_with_cas(
-        pool,
-        &members,
-        host_config_dirs,
-        Some(&run_dir),
-        Some(&cas),
-    )?;
-    let human = format!(
-        "pool '{}' config mirror recovered ({} -> seqno {}, {} replica(s) synced)",
-        rep.array_name, rep.prev_seqno, rep.new_seqno, rep.replicas_synced
-    );
-    CommandOutcome::ok(
-        human,
-        &serde_json::json!({
-            "pool": rep.array_name,
-            "array_guid": rep.array_guid.to_hex(),
-            "prev_seqno": rep.prev_seqno,
-            "config_seqno": rep.new_seqno,
-            "replicas_synced": rep.replicas_synced,
-        }),
-    )
+    run_offline_op(&op, plan_args, |rep| {
+        let human = format!(
+            "pool '{}' config mirror recovered ({} -> seqno {}, {} replica(s) synced)",
+            rep.array_name, rep.prev_seqno, rep.new_seqno, rep.replicas_synced
+        );
+        CommandOutcome::ok(
+            human,
+            &serde_json::json!({
+                "pool": rep.array_name,
+                "array_guid": rep.array_guid.to_hex(),
+                "prev_seqno": rep.prev_seqno,
+                "config_seqno": rep.new_seqno,
+                "replicas_synced": rep.replicas_synced,
+            }),
+        )
+    })
 }
 
 // ---- `ferraid disk add` ----------------------------------------------------
@@ -463,81 +316,69 @@ pub fn cmd_disk_add(
     plan_args: PlanConfirmArgs,
 ) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
-    let (guid, seqno, pcover) = lookup_host_pool_hint(pool, &opts.host_config_dirs)?;
     let members = locate_offline_members(pool, devices, scan_dir, &opts.host_config_dirs)?;
-    let confirm = ConfirmFlags {
-        adopt: opts.data_init == pool_create::DataInitMode::Adopt,
-        force: opts.force,
-        confirm_pool: None,
-    };
-
-    let cas = match plan_confirm_offline(
-        PlanAction::DiskAdd {
-            pool: pool.to_string(),
-            devices: data.iter().map(|p| p.display().to_string()).collect(),
-        },
-        members.clone(),
-        guid,
-        seqno,
-        pcover,
-        confirm,
-        plan_args,
-    )? {
-        OfflineConfirm::Proceed(cas) => cas,
-        OfflineConfirm::DryRun(outcome) => return Ok(outcome),
-    };
-
     let mut eff_opts = opts.clone();
     if eff_opts.run_dir.is_none() {
         eff_opts.run_dir = Some(run_dir);
     }
-    let report = pool_admin::add_data_disks_with_cas(pool, &members, data, &eff_opts, Some(&cas))?;
-    let added: Vec<_> = report
-        .added
-        .iter()
-        .map(|(label, mguid, path)| {
-            serde_json::json!({
-                "label": label,
-                "guid": mguid.to_hex(),
-                "path": path.display().to_string(),
+    let op = pool_admin::AddDisksOp {
+        target: LocalPoolTarget {
+            pool,
+            member_devices: &members,
+            host_config_dirs: &eff_opts.host_config_dirs,
+            run_dir: eff_opts.run_dir.as_deref(),
+        },
+        new_data: data,
+        opts: &eff_opts,
+    };
+    run_offline_op(&op, plan_args, |report| {
+        let added: Vec<_> = report
+            .added
+            .iter()
+            .map(|(label, mguid, path)| {
+                serde_json::json!({
+                    "label": label,
+                    "guid": mguid.to_hex(),
+                    "path": path.display().to_string(),
+                })
             })
-        })
-        .collect();
-    let mut human = String::new();
-    let _ = writeln!(
-        human,
-        "pool '{pool}' grown (config seqno {}):",
-        report.seqno
-    );
-    for (label, mguid, path) in &report.added {
+            .collect();
+        let mut human = String::new();
         let _ = writeln!(
             human,
-            "  added data disk {} ({}): guid {}",
-            label,
-            path.display(),
-            mguid
+            "pool '{pool}' grown (config seqno {}):",
+            report.seqno
         );
-    }
-    let _ = writeln!(
-        human,
-        "  {} parity disk(s) marked ALL-DIRTY ({} regions each)",
-        report.parity_marked, report.regions_to_sync
-    );
-    let _ = writeln!(
-        human,
-        "NOTE: adding a data disk changes the array geometry, so ALL existing parity is \
-         now invalid. The next `ferraid up` runs a FULL parity resync before serving IO."
-    );
-    CommandOutcome::ok(
-        human,
-        &serde_json::json!({
-            "pool": pool,
-            "config_seqno": report.seqno,
-            "added": added,
-            "parity_marked": report.parity_marked,
-            "regions_to_sync": report.regions_to_sync,
-        }),
-    )
+        for (label, mguid, path) in &report.added {
+            let _ = writeln!(
+                human,
+                "  added data disk {} ({}): guid {}",
+                label,
+                path.display(),
+                mguid
+            );
+        }
+        let _ = writeln!(
+            human,
+            "  {} parity disk(s) marked ALL-DIRTY ({} regions each)",
+            report.parity_marked, report.regions_to_sync
+        );
+        let _ = writeln!(
+            human,
+            "NOTE: adding a data disk changes the array geometry, so ALL existing parity is \
+             now invalid. The next `ferraid up` runs a FULL parity resync before serving IO."
+        );
+        CommandOutcome::ok(
+            human,
+            &serde_json::json!({
+                "pool": pool,
+                "config_seqno": report.seqno,
+                "added": added,
+                "parity_marked": report.parity_marked,
+                "regions_to_sync": report.regions_to_sync,
+            }),
+        )
+    })
 }
 
 // ---- `ferraid disk remove` -------------------------------------------------
@@ -554,101 +395,93 @@ pub fn cmd_disk_remove(
     plan_args: PlanConfirmArgs,
 ) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
-    let (guid, seqno, pcover) = lookup_host_pool_hint(pool, &opts.host_config_dirs)?;
     let members = locate_offline_members(pool, devices, scan_dir, &opts.host_config_dirs)?;
-
-    let cas = match plan_confirm_offline(
-        PlanAction::DiskRemove {
-            pool: pool.to_string(),
-            disk: disk.to_string(),
-            wipe,
-        },
-        members.clone(),
-        guid,
-        seqno,
-        pcover,
-        ConfirmFlags::default(),
-        plan_args,
-    )? {
-        OfflineConfirm::Proceed(cas) => cas,
-        OfflineConfirm::DryRun(outcome) => return Ok(outcome),
-    };
-
     let mut eff_opts = opts.clone();
     if eff_opts.run_dir.is_none() {
         eff_opts.run_dir = Some(run_dir);
     }
-    let report =
-        pool_admin::remove_disk_with_cas(pool, &members, disk, wipe, &eff_opts, Some(&cas))?;
-    let wipe_errors: Vec<serde_json::Value> = report
-        .wipe_errors
-        .iter()
-        .map(|(p, e)| {
-            serde_json::json!({
-                "path": p.display().to_string(),
-                "error": e,
+    let op = pool_admin::RemoveDiskOp {
+        target: LocalPoolTarget {
+            pool,
+            member_devices: &members,
+            host_config_dirs: &eff_opts.host_config_dirs,
+            run_dir: eff_opts.run_dir.as_deref(),
+        },
+        spec: disk,
+        wipe,
+        opts: &eff_opts,
+    };
+    run_offline_op(&op, plan_args, |report| {
+        let wipe_errors: Vec<serde_json::Value> = report
+            .wipe_errors
+            .iter()
+            .map(|(p, e)| {
+                serde_json::json!({
+                    "path": p.display().to_string(),
+                    "error": e,
+                })
             })
-        })
-        .collect();
-    let mut human = String::new();
-    let _ = writeln!(
-        human,
-        "pool '{pool}': removed {} member {} (guid {}, config seqno {})",
-        role_str(report.removed.role()),
-        report.removed.label(),
-        guid_short(report.removed.part_uuid.short_hex(), plan_args.style),
-        report.seqno
-    );
-    if report.wiped {
+            .collect();
+        let mut human = String::new();
         let _ = writeln!(
             human,
-            "  ferraid metadata on removed member wiped ({} device(s))",
-            report.wiped_paths.len()
+            "pool '{pool}': removed {} member {} (guid {}, config seqno {})",
+            role_str(report.removed.role()),
+            report.removed.label(),
+            guid_short(report.removed.part_uuid.short_hex(), plan_args.style),
+            report.seqno
         );
-    } else if wipe && report.wipe_errors.is_empty() {
-        let _ = writeln!(
-            human,
-            "  no ferraid metadata found on removed member to wipe"
-        );
-    } else if !wipe && report.removed.has_config() {
-        let _ = writeln!(
-            human,
-            "NOTE: the removed disk still carries a stale ferraid Partition 2 config replica. \
-             Run `ferraid disk wipe` before reusing it elsewhere."
-        );
-    }
-    if !report.wipe_errors.is_empty() {
-        eprintln!(
-            "WARNING: member removal committed, but wiping metadata failed on {} device(s):",
-            report.wipe_errors.len()
-        );
-        for (path, err) in &report.wipe_errors {
-            eprintln!("  {}: {err}", path.display());
+        if report.wiped {
+            let _ = writeln!(
+                human,
+                "  ferraid metadata on removed member wiped ({} device(s))",
+                report.wiped_paths.len()
+            );
+        } else if wipe && report.wipe_errors.is_empty() {
+            let _ = writeln!(
+                human,
+                "  no ferraid metadata found on removed member to wipe"
+            );
+        } else if !wipe && report.removed.has_config() {
+            let _ = writeln!(
+                human,
+                "NOTE: the removed disk still carries a stale ferraid Partition 2 config replica. \
+                 Run `ferraid disk wipe` before reusing it elsewhere."
+            );
         }
-    }
-    if report.parity_resync {
-        let _ = writeln!(
+        if !report.wipe_errors.is_empty() {
+            eprintln!(
+                "WARNING: member removal committed, but wiping metadata failed on {} device(s):",
+                report.wipe_errors.len()
+            );
+            for (path, err) in &report.wipe_errors {
+                eprintln!("  {}: {err}", path.display());
+            }
+        }
+        if report.parity_resync {
+            let _ = writeln!(
+                human,
+                "NOTE: removing a member changes the array geometry; the next `ferraid up` runs a \
+                 FULL parity resync before serving IO."
+            );
+        }
+        CommandOutcome::ok(
             human,
-            "NOTE: removing a member changes the array geometry; the next `ferraid up` runs a \
-             FULL parity resync before serving IO."
-        );
-    }
-    CommandOutcome::ok(
-        human,
-        &serde_json::json!({
-            "pool": pool,
-            "config_seqno": report.seqno,
-            "removed": {
-                "label": report.removed.label(),
-                "guid": report.removed.part_uuid.to_hex(),
-                "role": role_str(report.removed.role()),
-            },
-            "wiped": report.wiped,
-            "wiped_paths": report.wiped_paths,
-            "wipe_errors": wipe_errors,
-            "parity_resync": report.parity_resync,
-        }),
-    )
+            &serde_json::json!({
+                "pool": pool,
+                "config_seqno": report.seqno,
+                "removed": {
+                    "label": report.removed.label(),
+                    "guid": report.removed.part_uuid.to_hex(),
+                    "role": role_str(report.removed.role()),
+                },
+                "wiped": report.wiped,
+                "wiped_paths": report.wiped_paths,
+                "wipe_errors": wipe_errors,
+                "parity_resync": report.parity_resync,
+            }),
+        )
+    })
 }
 
 // ---- `ferraid disk wipe` ---------------------------------------------------
@@ -662,65 +495,39 @@ pub fn cmd_disk_wipe(
     plan_args: PlanConfirmArgs,
 ) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
-    let (guid, seqno, pcover) = lookup_host_pool_hint(confirm_pool, host_config_dirs)?;
-    // Match `derive_offline_plan`'s required confirmation token: if the pool is
-    // registered locally, `confirm_pool` satisfies it via either name or GUID
-    // without `--force`; for unregistered/foreign pools (`guid == None`),
-    // `derive_offline_plan` requires explicit `--force`.
-    let confirm = ConfirmFlags {
-        adopt: false,
-        force,
-        confirm_pool: guid
-            .map(|g| g.to_hex())
-            .or_else(|| Some(confirm_pool.to_string())),
-    };
-
-    let cas = match plan_confirm_offline(
-        PlanAction::DiskWipe {
-            devices: devices.iter().map(|p| p.display().to_string()).collect(),
-        },
-        Vec::new(),
-        guid,
-        seqno,
-        pcover,
-        confirm,
-        plan_args,
-    )? {
-        OfflineConfirm::Proceed(cas) => cas,
-        OfflineConfirm::DryRun(outcome) => return Ok(outcome),
-    };
-
-    let rep = pool_admin::wipe_devices_for_pool_with_cas(
+    let op = pool_admin::WipeDisksOp {
         devices,
         confirm_pool,
+        force,
         host_config_dirs,
-        Some(&run_dir),
-        Some(&cas),
-    )?;
-    let wiped_devices: Vec<String> = rep
-        .wiped_devices
-        .iter()
-        .map(|p| p.display().to_string())
-        .collect();
-    let mut human = String::new();
-    let _ = writeln!(
-        human,
-        "wiped ferraid metadata for pool '{}' (guid {}) from {} device(s):",
-        rep.pool_name,
-        guid_short(rep.pool_guid.short_hex(), plan_args.style),
-        rep.wiped_devices.len()
-    );
-    for p in &rep.wiped_devices {
-        let _ = writeln!(human, "  {}", p.display());
-    }
-    CommandOutcome::ok(
-        human,
-        &serde_json::json!({
-            "pool": rep.pool_name,
-            "array_guid": rep.pool_guid.to_hex(),
-            "wiped_devices": wiped_devices,
-        }),
-    )
+        run_dir: Some(&run_dir),
+    };
+    run_offline_op(&op, plan_args, |rep| {
+        let wiped_devices: Vec<String> = rep
+            .wiped_devices
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        let mut human = String::new();
+        let _ = writeln!(
+            human,
+            "wiped ferraid metadata for pool '{}' (guid {}) from {} device(s):",
+            rep.pool_name,
+            guid_short(rep.pool_guid.short_hex(), plan_args.style),
+            rep.wiped_devices.len()
+        );
+        for p in &rep.wiped_devices {
+            let _ = writeln!(human, "  {}", p.display());
+        }
+        CommandOutcome::ok(
+            human,
+            &serde_json::json!({
+                "pool": rep.pool_name,
+                "array_guid": rep.pool_guid.to_hex(),
+                "wiped_devices": wiped_devices,
+            }),
+        )
+    })
 }
 
 // ---- `ferraid disk rebind` -------------------------------------------------
@@ -737,76 +544,56 @@ pub fn cmd_disk_rebind(
     plan_args: PlanConfirmArgs,
 ) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
-    let (guid, seqno, pcover) = lookup_host_pool_hint(pool, host_config_dirs)?;
-    let confirm = ConfirmFlags {
-        force,
-        ..Default::default()
-    };
-
-    let cas = match plan_confirm_offline(
-        PlanAction::DiskRebind {
-            pool: pool.to_string(),
-            disk: disk.to_string(),
-            dev: dev.display().to_string(),
-        },
-        member_devices.to_vec(),
-        guid,
-        seqno,
-        pcover,
-        confirm,
-        plan_args,
-    )? {
-        OfflineConfirm::Proceed(cas) => cas,
-        OfflineConfirm::DryRun(outcome) => return Ok(outcome),
-    };
-
     let maps = vec![(disk.to_string(), dev.to_path_buf())];
-    let rep = pool_admin::rebind_disks_with_cas(
-        pool,
-        member_devices,
-        &maps,
-        host_config_dirs,
+    let op = pool_admin::RebindDiskOp {
+        target: LocalPoolTarget {
+            pool,
+            member_devices,
+            host_config_dirs,
+            run_dir: Some(&run_dir),
+        },
+        maps: &maps,
         force,
-        Some(&run_dir),
-        Some(&cas),
-    )?;
-    let rebound: Vec<_> = rep
-        .rebound
-        .iter()
-        .map(|(label, mguid, path)| {
-            serde_json::json!({
-                "label": label,
-                "guid": mguid.to_hex(),
-                "path": path.display().to_string(),
+    };
+    run_offline_op(&op, plan_args, |rep| {
+        let rebound: Vec<_> = rep
+            .rebound
+            .iter()
+            .map(|(label, mguid, path)| {
+                serde_json::json!({
+                    "label": label,
+                    "guid": mguid.to_hex(),
+                    "path": path.display().to_string(),
+                })
             })
-        })
-        .collect();
-    let mut human = String::new();
-    let _ = writeln!(
-        human,
-        "pool '{}' rebound {} member(s) (guid {}, config seqno {}):",
-        rep.array_name,
-        rep.rebound.len(),
-        guid_short(rep.array_guid.short_hex(), plan_args.style),
-        rep.seqno
-    );
-    for (name, mguid, path) in &rep.rebound {
+            .collect();
+        let mut human = String::new();
         let _ = writeln!(
             human,
-            "  {name} (guid {}) -> {}",
-            guid_short(mguid.short_hex(), plan_args.style),
-            path.display()
+            "pool '{}' rebound {} member(s) (guid {}, config seqno {}):",
+            rep.array_name,
+            rep.rebound.len(),
+            guid_short(rep.array_guid.short_hex(), plan_args.style),
+            rep.seqno
         );
-    }
-    CommandOutcome::ok(
-        human,
-        &serde_json::json!({
-            "pool": rep.array_name,
-            "array_guid": rep.array_guid.to_hex(),
-            "config_seqno": rep.seqno,
-            "rebound": rebound,
-        }),
-    )
+        for (name, mguid, path) in &rep.rebound {
+            let _ = writeln!(
+                human,
+                "  {name} (guid {}) -> {}",
+                guid_short(mguid.short_hex(), plan_args.style),
+                path.display()
+            );
+        }
+        CommandOutcome::ok(
+            human,
+            &serde_json::json!({
+                "pool": rep.array_name,
+                "array_guid": rep.array_guid.to_hex(),
+                "config_seqno": rep.seqno,
+                "rebound": rebound,
+            }),
+        )
+    })
 }
 
 #[cfg(test)]
@@ -814,6 +601,7 @@ mod tests {
     use super::*;
     use crate::render::RenderStyle;
     use crate::test_support::{make_disk, make_gpt_disk, tempdir};
+    use ferraid_core::meta::{Guid, MemberRole};
     use ferraid_datapath::disk::host_config::scan_host_configs;
     use ferraid_datapath::disk::member_format::find_member_gpt_layout;
     use ferraid_datapath::disk::planner::{PlanError, verify_stateless_plan};
@@ -821,14 +609,37 @@ mod tests {
 
     #[test]
     fn offline_rename_plans_use_stateless_xxh3_fingerprint_and_seqno() {
-        let guid = Some(Guid([0x9a; 16]));
-
-        let p_act = PlanAction::PoolRename {
-            pool: "tank".into(),
-            new_name: "vault".into(),
+        let dir = tempdir();
+        let host_dir = dir.path().join("host");
+        std::fs::create_dir_all(&host_dir).unwrap();
+        let d0 = dir.path().join("d0.img");
+        let p0 = dir.path().join("p0.img");
+        make_disk(&d0, 8 << 20);
+        make_disk(&p0, 8 << 20);
+        pool_create::format_pool_with_options(
+            "tank",
+            std::slice::from_ref(&d0),
+            std::slice::from_ref(&p0),
+            4096,
+            65536,
+            &pool_create::CreateOptions {
+                host_config_dirs: vec![host_dir.clone()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let devs = vec![d0, p0];
+        let op = pool_admin::RenamePoolOp {
+            target: LocalPoolTarget {
+                pool: "tank",
+                member_devices: &devs,
+                host_config_dirs: std::slice::from_ref(&host_dir),
+                run_dir: None,
+            },
+            new_name: "vault",
         };
-        let p_plan = derive_offline_plan(&p_act, &[], 7, guid, 0).unwrap().plan;
-        assert_eq!(p_plan.config_seqno, 7);
+        let p_plan = op.preview().unwrap();
+        assert_eq!(p_plan.config_seqno, 1);
         assert_eq!(p_plan.target_fingerprint.len(), 32);
         assert!(
             p_plan
@@ -840,8 +651,8 @@ mod tests {
             verify_stateless_plan(
                 &p_plan,
                 &p_plan.target_fingerprint,
-                7,
-                &ConfirmFlags::default(),
+                1,
+                &ferraid_proto::rpc::ConfirmFlags::default(),
             )
             .is_ok()
         );
@@ -849,26 +660,212 @@ mod tests {
             verify_stateless_plan(
                 &p_plan,
                 &p_plan.target_fingerprint,
-                8,
-                &ConfirmFlags::default(),
+                2,
+                &ferraid_proto::rpc::ConfirmFlags::default(),
             ),
             Err(PlanError::StalePlan(ConflictReason::StalePlan { .. }))
         ));
 
-        // Invalid names still fail fast before planning.
+        // Invalid names still fail fast during preview.
+        let bad_op = pool_admin::RenamePoolOp {
+            target: op.target,
+            new_name: "../bad",
+        };
+        assert!(bad_op.preview().is_err());
+    }
+
+    #[test]
+    fn dry_run_surfaces_real_validation_force_semantics_and_torn_import() {
+        use ferraid_core::config_store::CommitPhase;
+        use ferraid_core::format::config_page::ConfigPage;
+        use ferraid_core::format::sealed::{PAGE_SIZE, SealedPage};
+        use ferraid_core::meta::{MemberState, PoolGuid};
+        use ferraid_proto::rpc::PlanImpact;
+        use std::os::unix::fs::FileExt;
+
+        let dir = tempdir();
+        let run_dir = dir.path().join("run");
+        let host_a = dir.path().join("host_a");
+        let host_b = dir.path().join("host_b");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::create_dir_all(&host_a).unwrap();
+        std::fs::create_dir_all(&host_b).unwrap();
+
+        // 1. Raw unpartitioned XFS: strict --keep-existing-data --dry-run fails,
+        //    --force --dry-run emits ForeignSignature + DestroysData (never AdoptsExistingData),
+        //    and unflagged --dry-run falls back cleanly to fresh plan + required.adopt.
+        let raw_xfs = dir.path().join("raw_xfs.img");
+        let p0 = dir.path().join("p0.img");
+        let tiny_p = dir.path().join("tiny_p.img");
+        make_disk(&raw_xfs, 16 << 20);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&raw_xfs)
+            .unwrap()
+            .write_all_at(b"XFSB", 0)
+            .unwrap();
+        make_disk(&p0, 16 << 20);
+        make_disk(&tiny_p, 8 << 20);
+
+        let adopt_opts = pool_create::CreateOptions {
+            data_init: pool_create::DataInitMode::Adopt,
+            host_config_dirs: vec![host_a.clone()],
+            ..Default::default()
+        };
         assert!(
-            derive_offline_plan(
-                &PlanAction::PoolRename {
-                    pool: "tank".into(),
-                    new_name: "../bad".into(),
-                },
-                &[],
-                7,
-                guid,
-                0,
-            )
-            .is_err()
+            pool_create::CreatePoolOp {
+                name: "xfsraw",
+                data: std::slice::from_ref(&raw_xfs),
+                parity: std::slice::from_ref(&p0),
+                granule_size: 4096,
+                region_size: 65536,
+                opts: &adopt_opts,
+            }
+            .preview()
+            .is_err(),
+            "explicit --keep-existing-data --dry-run must reject raw unpartitioned XFS"
         );
+
+        let force_opts = pool_create::CreateOptions {
+            force: true,
+            host_config_dirs: vec![host_a.clone()],
+            ..Default::default()
+        };
+        let force_plan = pool_create::CreatePoolOp {
+            name: "xfsraw",
+            data: std::slice::from_ref(&raw_xfs),
+            parity: std::slice::from_ref(&p0),
+            granule_size: 4096,
+            region_size: 65536,
+            opts: &force_opts,
+        }
+        .preview()
+        .unwrap();
+        assert!(
+            force_plan
+                .impacts
+                .iter()
+                .any(|i| matches!(i, PlanImpact::ForeignSignature { .. }))
+        );
+        assert!(
+            force_plan
+                .impacts
+                .iter()
+                .any(|i| matches!(i, PlanImpact::DestroysData { .. }))
+        );
+        assert!(
+            !force_plan
+                .impacts
+                .iter()
+                .any(|i| matches!(i, PlanImpact::AdoptsExistingData { .. }))
+        );
+        assert!(force_plan.required_confirmations.force);
+
+        let unflagged_opts = pool_create::CreateOptions {
+            host_config_dirs: vec![host_a.clone()],
+            ..Default::default()
+        };
+        let fallback_plan = pool_create::CreatePoolOp {
+            name: "xfsraw",
+            data: std::slice::from_ref(&raw_xfs),
+            parity: std::slice::from_ref(&p0),
+            granule_size: 4096,
+            region_size: 65536,
+            opts: &unflagged_opts,
+        }
+        .preview()
+        .unwrap();
+        assert!(fallback_plan.required_confirmations.adopt);
+        assert!(
+            fallback_plan
+                .impacts
+                .iter()
+                .any(|i| matches!(i, PlanImpact::DestroysData { .. }))
+        );
+
+        // 2. Undersized parity disk fails during pool create dry-run.
+        assert!(
+            pool_create::CreatePoolOp {
+                name: "tiny",
+                data: std::slice::from_ref(&raw_xfs),
+                parity: std::slice::from_ref(&tiny_p),
+                granule_size: 4096,
+                region_size: 65536,
+                opts: &force_opts,
+            }
+            .preview()
+            .is_err(),
+            "pool create dry-run must reject undersized parity disk"
+        );
+
+        // 3. Torn Tentative(S+1) on a foreign pool: ImportPoolOp::preview()
+        //    and apply(Some(&plan)) agree at Committed(S) with zero false StalePlan.
+        let id0 = dir.path().join("id0.img");
+        let ip0 = dir.path().join("ip0.img");
+        make_disk(&id0, 12 << 20);
+        make_disk(&ip0, 12 << 20);
+        let created = pool_create::format_pool_with_options(
+            "tornimp",
+            std::slice::from_ref(&id0),
+            std::slice::from_ref(&ip0),
+            4096,
+            65536,
+            &pool_create::CreateOptions {
+                host_config_dirs: vec![host_a],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let d0_layout = find_member_gpt_layout(&id0).unwrap().unwrap();
+        let meta_off = d0_layout.meta_start.unwrap();
+        let ag = PoolGuid::try_from(created.array_guid).unwrap();
+        let d0_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&id0)
+            .unwrap();
+        let (slot, best) = (0u64..2)
+            .filter_map(|s| {
+                let mut raw = [0u8; PAGE_SIZE];
+                d0_file
+                    .read_exact_at(&mut raw, meta_off + s * PAGE_SIZE as u64)
+                    .unwrap();
+                let decoded = SealedPage::open::<ConfigPage>(&raw)?
+                    .decode_and_verify(Some(&ag))
+                    .ok()?;
+                Some((s, decoded))
+            })
+            .max_by_key(|(_, d)| d.seqno)
+            .unwrap();
+        let mut torn = best.meta.clone();
+        torn.members[1].state = MemberState::Failed;
+        let page = ConfigPage::encode_page(
+            &torn,
+            best.seqno + 1,
+            best.epoch + 1,
+            CommitPhase::Tentative,
+            best.payload_hash,
+        )
+        .unwrap();
+        d0_file
+            .write_all_at(&page, meta_off + (1 - slot) * PAGE_SIZE as u64)
+            .unwrap();
+        d0_file.sync_all().unwrap();
+        drop(d0_file);
+
+        let imp_devs = vec![id0, ip0];
+        let imp_op = pool_admin::ImportPoolOp {
+            pool: "tornimp",
+            devices: &imp_devs,
+            scan_dir: None,
+            assume_clean: false,
+            host_config_dirs: std::slice::from_ref(&host_b),
+            run_dir: Some(&run_dir),
+        };
+        let imp_plan = imp_op.preview().unwrap();
+        assert_eq!(imp_plan.config_seqno, best.seqno);
+        let imp_rep = imp_op.apply(Some(&imp_plan)).unwrap();
+        assert_eq!(imp_rep.array_guid, created.array_guid);
     }
 
     #[test]
@@ -1583,7 +1580,7 @@ mod tests {
 
     #[test]
     fn offline_import_plan_is_non_vacuous_and_rebind_and_discovery_propagate_errors() {
-        use ferraid_datapath::disk::planner::{PlanError, verify_stateless_plan};
+        use ferraid_datapath::disk::planner::verify_stateless_plan;
         use ferraid_proto::rpc::PlanImpact;
 
         let dir = tempdir();
@@ -1598,7 +1595,7 @@ mod tests {
         let p0 = dir.path().join("p0.img");
         make_disk(&d0, 20 << 20);
         make_disk(&p0, 20 << 20);
-        let created = pool_create::format_pool_with_options(
+        let _created = pool_create::format_pool_with_options(
             "imp_plan",
             std::slice::from_ref(&d0),
             std::slice::from_ref(&p0),
@@ -1614,61 +1611,36 @@ mod tests {
 
         // 1. Probing foreign pool before `pool import` yields a REAL non-vacuous plan
         //    (non-zero seqno, real GUID, real FullParityResync impact, non-empty fingerprint).
-        let selected = select_pool(
-            "imp_plan",
-            &[d0.clone(), p0.clone()],
-            &SelectPoolOptions {
-                host_config_dirs: vec![local_host.clone()],
-                include_host_configs: false,
-                reject_other_disk_pools: false,
-                probe: ProbeOptions {
-                    skip_unreadable: false,
-                    scan_dir: None,
-                    auto_scan_when_empty: false,
-                },
-            },
-        )
+        let devs = vec![d0.clone(), p0.clone()];
+        let plan = pool_admin::ImportPoolOp {
+            pool: "imp_plan",
+            devices: &devs,
+            scan_dir: None,
+            assume_clean: false,
+            host_config_dirs: std::slice::from_ref(&local_host),
+            run_dir: Some(&run_dir),
+        }
+        .preview()
         .unwrap();
-        let mut replica_paths: Vec<PathBuf> = selected
-            .disk_config_slices
-            .iter()
-            .map(|s| s.path.clone())
-            .collect();
-        replica_paths.sort();
-        replica_paths.dedup();
-        let derived = derive_offline_plan(
-            &PlanAction::PoolImport {
-                pool_or_guid: "imp_plan".into(),
-                assume_clean: false,
-            },
-            &replica_paths,
-            selected.best_page.seqno,
-            Some(selected.array_guid),
-            data_parity_cover_hint(&selected.best_meta),
-        )
-        .unwrap();
-        assert_eq!(selected.array_guid, created.array_guid);
-        assert!(derived.plan.config_seqno >= 1);
+        assert!(plan.config_seqno >= 1);
         assert!(
-            derived
-                .plan
-                .impacts
+            plan.impacts
                 .iter()
                 .any(|i| matches!(i, PlanImpact::FullParityResync { bytes } if *bytes > 0)),
             "expected non-zero FullParityResync impact, got: {:?}",
-            derived.plan.impacts
+            plan.impacts
         );
         assert!(
             verify_stateless_plan(
-                &derived.plan,
-                &derived.plan.target_fingerprint,
-                derived.plan.config_seqno,
-                &ConfirmFlags::default(),
+                &plan,
+                &plan.target_fingerprint,
+                plan.config_seqno,
+                &ferraid_proto::rpc::ConfirmFlags::default(),
             )
             .is_ok()
         );
 
-        // 2. `disk rebind` probes target before planning and rejects missing target cleanly.
+        // 2. `disk rebind` rejects missing pool/target cleanly via typed errors.
         let rebind_err = cmd_disk_rebind(
             "imp_plan",
             "data-0",
@@ -1687,10 +1659,13 @@ mod tests {
         .unwrap_err();
         assert!(
             matches!(
-                rebind_err.downcast_ref::<PlanError>(),
-                Some(PlanError::InvalidAction(_))
+                rebind_err.downcast_ref::<PoolSelectError>(),
+                Some(PoolSelectError::NotFound(_))
+            ) || matches!(
+                rebind_err.downcast_ref::<ferraid_datapath::disk::device::BackingOpenError>(),
+                Some(ferraid_datapath::disk::device::BackingOpenError::NotFound { .. })
             ),
-            "expected PlanError::InvalidAction for missing rebind target, got: {rebind_err:#}"
+            "expected NotFound for missing rebind pool/target, got: {rebind_err:#}"
         );
 
         // 3. Ambiguous host-pool match MUST propagate PoolSelectError::Ambiguous (never swallowed).
@@ -1719,7 +1694,21 @@ mod tests {
             .unwrap();
         }
 
-        let ambig_err = lookup_host_pool_hint("dup_pool", &[ambig_a, ambig_b]).unwrap_err();
+        let ambig_err = cmd_pool_rename(
+            "dup_pool",
+            "renamed",
+            &[],
+            None,
+            Some(&run_dir),
+            &[ambig_a, ambig_b],
+            PlanConfirmArgs {
+                dry_run: true,
+                yes: false,
+                json: false,
+                style: RenderStyle::PLAIN,
+            },
+        )
+        .unwrap_err();
         assert!(
             matches!(
                 ambig_err.downcast_ref::<PoolSelectError>(),
@@ -2266,6 +2255,32 @@ mod tests {
 
         let base_dev_args = dev_flags(&base_members);
         let extra_add_s = ps(&extra_add);
+        let (rml_d0, rml_p0, rml_p1) = (
+            mk20("rmlock_d0.img"),
+            mk20("rmlock_p0.img"),
+            mk20("rmlock_p1.img"),
+        );
+        let rml_guid = pool_create::format_pool_with_options(
+            "rmlock",
+            std::slice::from_ref(&rml_d0),
+            &[rml_p0.clone(), rml_p1.clone()],
+            4096,
+            65536,
+            &pool_create::CreateOptions {
+                host_config_dirs: vec![host_dir.clone()],
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .array_guid;
+        let rml_dev_args = s_args(&[
+            "--device",
+            &ps(&rml_d0),
+            "--device",
+            &ps(&rml_p0),
+            "--device",
+            &ps(&rml_p1),
+        ]);
         let lock_conflicts: Vec<(&str, Guid, &Path, Vec<String>)> = vec![
             (
                 "pool import",
@@ -2311,11 +2326,11 @@ mod tests {
             ),
             (
                 "disk remove",
-                base_guid,
+                rml_guid,
                 &host_dir,
                 [
-                    s_args(&["disk", "remove", "base3", "parity-0"]),
-                    base_dev_args.clone(),
+                    s_args(&["disk", "remove", "rmlock", "parity-1"]),
+                    rml_dev_args,
                     s_args(&["--yes"]),
                 ]
                 .concat(),

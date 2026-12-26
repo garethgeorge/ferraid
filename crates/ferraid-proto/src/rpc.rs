@@ -15,7 +15,7 @@ pub use crate::status::{
 };
 pub use crate::telemetry::{ArrayLiveTotals, LatencyHist, MetricsSample};
 use ferraid_core::array::OpKind;
-use ferraid_core::meta::{ConfigPlacement, Guid};
+use ferraid_core::meta::Guid;
 
 /// Current control-plane wire protocol version.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -196,85 +196,14 @@ impl fmt::Display for ConflictReason {
     }
 }
 
-/// Specification for offline `PlanAction::PoolCreate`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PoolCreateSpec {
-    pub pool: String,
-    pub data: Vec<String>,
-    pub parity: Vec<String>,
-    #[serde(default)]
-    pub config_placement: ConfigPlacement,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub intent_log_dir: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub host_config_dirs: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub granule_size: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub region_size: Option<u64>,
-}
-
-/// Every destructive, geometry-changing, or potentially surprising action
-/// routed through the stateless `PreviewPlan -> Execute` guard.
+/// Every online destructive or topology-changing action routed through the
+/// stateless `PreviewPlan -> Execute` guard on `admin.sock`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PlanAction {
-    // Online (served on admin.sock)
-    DiskFail {
-        disk: String,
-    },
-    DiskReplace {
-        disk: String,
-        new_dev: String,
-    },
-    DiskReattach {
-        disk: String,
-    },
-
-    // Offline (direct root CLI on stopped pools)
-    PoolCreate(PoolCreateSpec),
-    PoolImport {
-        pool_or_guid: String,
-        #[serde(default)]
-        assume_clean: bool,
-    },
-    PoolRename {
-        pool: String,
-        new_name: String,
-    },
-    PoolRecover {
-        pool: String,
-    },
-    DiskAdd {
-        pool: String,
-        devices: Vec<String>,
-    },
-    DiskRemove {
-        pool: String,
-        disk: String,
-        #[serde(default)]
-        wipe: bool,
-    },
-    DiskWipe {
-        devices: Vec<String>,
-    },
-    DiskRebind {
-        pool: String,
-        disk: String,
-        dev: String,
-    },
-}
-
-impl PlanAction {
-    /// True for online actions served on `admin.sock`.
-    pub const fn is_online(&self) -> bool {
-        matches!(
-            self,
-            PlanAction::DiskFail { .. }
-                | PlanAction::DiskReplace { .. }
-                | PlanAction::DiskReattach { .. }
-        )
-    }
+    DiskFail { disk: String },
+    DiskReplace { disk: String, new_dev: String },
+    DiskReattach { disk: String },
 }
 
 /// Explicit operator safety confirmations required by an [`ActionPlan`] and
@@ -329,7 +258,7 @@ pub struct ActionPlan {
     pub summary: String,
     /// Pool `config_seqno` observed when this plan was derived (`0` for new/unregistered pools).
     pub config_seqno: u64,
-    /// Deterministic SHA-256 fingerprint over sorted device identities + `config_seqno`.
+    /// Deterministic 32-char lowercase hex XXH3-128 fingerprint over pool/target state + `config_seqno`.
     pub target_fingerprint: String,
     /// Structured impacts to present to the operator before execution.
     pub impacts: Vec<PlanImpact>,
@@ -445,6 +374,7 @@ mod tests {
     use super::*;
     use crate::status::{ArrayState, ArrayStatus, MetadataStatus};
     use ferraid_core::array::ArrayStats;
+    use ferraid_core::meta::ConfigPlacement;
 
     fn sample_status_info() -> StatusInfo {
         StatusInfo {
@@ -532,28 +462,7 @@ mod tests {
                 },
             },
             RpcRequest::PreviewPlan {
-                action: PlanAction::PoolRename {
-                    pool: "tank".into(),
-                    new_name: "vault".into(),
-                },
-            },
-            RpcRequest::PreviewPlan {
-                action: PlanAction::PoolCreate(PoolCreateSpec {
-                    pool: "tank".into(),
-                    data: vec!["/dev/sda".into()],
-                    parity: vec!["/dev/sdb".into()],
-                    config_placement: ConfigPlacement::All,
-                    intent_log_dir: None,
-                    host_config_dirs: Vec::new(),
-                    granule_size: Some(4096),
-                    region_size: Some(65536),
-                }),
-            },
-            RpcRequest::PreviewPlan {
-                action: PlanAction::DiskAdd {
-                    pool: "tank".into(),
-                    devices: vec!["/dev/sdc".into()],
-                },
+                action: PlanAction::DiskReattach { disk: "d1".into() },
             },
             RpcRequest::Execute {
                 action: PlanAction::DiskFail { disk: "d1".into() },
@@ -577,6 +486,10 @@ mod tests {
             assert_eq!(parsed.protocol_version, PROTOCOL_VERSION);
             assert_eq!(parsed.id, Some(i as u64));
         }
+
+        // Offline actions are no longer accepted on the online wire protocol.
+        let offline_json = r#"{"protocol_version":1,"id":99,"op":"preview_plan","action":{"kind":"pool_rename","pool":"tank","new_name":"vault"}}"#;
+        assert!(serde_json::from_str::<WireRequest>(offline_json).is_err());
 
         assert!(
             RpcRequest::TelemetryHistory {

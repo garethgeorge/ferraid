@@ -989,40 +989,9 @@ fn offline_renames_rejected_online_and_stale_plan_detected() {
     .unwrap();
     boot.waiter.wait().unwrap();
 
-    // PoolRename is strictly offline-only on admin.sock.
-    {
-        let offline_action = PlanAction::PoolRename {
-            pool: "origpool".into(),
-            new_name: "newpool".into(),
-        };
-        let prev_err = boot
-            .handle
-            .preview_plan_rpc(offline_action.clone())
-            .unwrap();
-        assert!(matches!(
-            prev_err,
-            Err(CoordRpcError::Error {
-                code: RpcErrorCode::InvalidRequest,
-                ..
-            })
-        ));
-        let exec_err = boot
-            .handle
-            .execute_rpc(
-                offline_action,
-                "0".repeat(64),
-                boot.seqno,
-                ConfirmFlags::default(),
-            )
-            .unwrap();
-        assert!(matches!(
-            exec_err,
-            Err(CoordRpcError::Error {
-                code: RpcErrorCode::InvalidRequest,
-                ..
-            })
-        ));
-    }
+    // Offline actions are rejected by the online wire schema (raw JSON check).
+    let offline_json = r#"{"protocol_version":1,"id":1,"op":"preview_plan","action":{"kind":"pool_rename","pool":"origpool","new_name":"newpool"}}"#;
+    assert!(serde_json::from_str::<ferraid_proto::rpc::WireRequest>(offline_json).is_err());
 
     // Preview two online actions at the same config_seqno; executing the
     // first must invalidate the second with ConflictReason::StalePlan.
@@ -2372,12 +2341,12 @@ fn on_replace_preflight_failure_preserves_old_replica_in_config_manager() {
     }
 
     let (done_tx, done_rx) = mpsc::channel();
-    state.dispatch_authorized_action(
-        AuthorizedAction::DiskReplace {
+    state.dispatch_action(
+        PlanAction::DiskReplace {
             disk: "data-0".into(),
-            path: foreign_spare,
-            force: false,
+            new_dev: foreign_spare.display().to_string(),
         },
+        false,
         done_tx,
     );
 
@@ -2719,10 +2688,11 @@ fn replace_while_rebuilding_rejected_and_first_rebuild_completes() {
 
         // 1. Fail `data-1` cleanly and persist the failure.
         let (fail_tx, fail_rx) = mpsc::channel();
-        state.dispatch_authorized_action(
-            AuthorizedAction::DiskFail {
+        state.dispatch_action(
+            PlanAction::DiskFail {
                 disk: "data-1".into(),
             },
+            false,
             fail_tx,
         );
         let fail_res = pump_inprocess_until(
@@ -2741,12 +2711,12 @@ fn replace_while_rebuilding_rejected_and_first_rebuild_completes() {
         // 2. Start first replace onto `spare1` and stop pumping the instant the
         //    acceptance reply arrives (before submitting the first rebuild SQEs).
         let (acc_tx, acc_rx) = mpsc::channel();
-        state.dispatch_authorized_action(
-            AuthorizedAction::DiskReplace {
+        state.dispatch_action(
+            PlanAction::DiskReplace {
                 disk: "data-1".into(),
-                path: spare1.clone(),
-                force: false,
+                new_dev: spare1.display().to_string(),
             },
+            false,
             acc_tx,
         );
         let acc_res = pump_inprocess_until(
@@ -2779,12 +2749,12 @@ fn replace_while_rebuilding_rejected_and_first_rebuild_completes() {
         // 3. Concurrent second replace onto `spare2` must be rejected cleanly by
         //    the at-most-one guard.
         let (rej_tx, rej_rx) = mpsc::channel();
-        state.dispatch_authorized_action(
-            AuthorizedAction::DiskReplace {
+        state.dispatch_action(
+            PlanAction::DiskReplace {
                 disk: "data-1".into(),
-                path: spare2.clone(),
-                force: false,
+                new_dev: spare2.display().to_string(),
             },
+            false,
             rej_tx,
         );
         let rej = rej_rx

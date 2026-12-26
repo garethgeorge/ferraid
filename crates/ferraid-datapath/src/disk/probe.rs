@@ -9,18 +9,92 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use ferraid_core::blockdev::BlockDev;
 use ferraid_core::config_store::{DecodedConfigPage, read_best};
+use ferraid_core::file_dev::FileDev;
 use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
+use ferraid_core::intent::IntentLog;
 use ferraid_core::meta::{ArrayMeta, Guid, MetaPartUuid};
 
 use crate::disk::device::{
-    DeviceKey, device_key_for, is_block_partition, lookup_kernel_partition_for_dev,
+    BackingRef, DeviceKey, device_key_for, is_block_partition, lookup_kernel_partition_for_dev,
     open_inspect_backing, resolve_parent_dev_num, scan_whole_block_devices,
 };
 use crate::disk::gpt::{
-    FERRAID_META_TYPE_GUID, FERRAID_META_TYPE_GUID_BYTES, try_read_gpt_any_lbs,
+    FERRAID_INTENT_TYPE_GUID, FERRAID_INTENT_TYPE_GUID_BYTES, FERRAID_META_TYPE_GUID,
+    FERRAID_META_TYPE_GUID_BYTES, try_read_gpt_any_lbs,
 };
 use crate::disk::identity_bind::{CandidateDevice, DevNum, guid_eq};
+
+/// Inspect a single opened [`BackingRef`] (GPT meta/intent partitions or
+/// non-GPT raw/leaf container) and return all authenticated owning pool GUIDs
+/// plus an optional pool name from any decoded `ConfigPage`.
+pub fn inspect_device_pool_owners(backing: BackingRef<'_>) -> (BTreeSet<Guid>, Option<String>) {
+    let mut guids = BTreeSet::new();
+    let mut name: Option<String> = None;
+
+    let Ok(fdev) = backing.clone_file_dev() else {
+        return (guids, name);
+    };
+    let mut probe_slice = |slice: &FileDev, is_meta: bool, is_intent: bool| {
+        if is_meta
+            && slice.len_bytes() >= CONFIG_MIN_BYTES
+            && let Ok(Some(decoded)) = smol::block_on(read_best(slice, None))
+        {
+            guids.insert(decoded.meta.array_guid.as_guid());
+            if name.is_none() {
+                name = Some(decoded.meta.array_name.into_string());
+            }
+        }
+        if is_intent && let Ok(intent) = smol::block_on(IntentLog::open(slice.clone())) {
+            guids.insert(Guid::from_bytes(*intent.params().array_uuid()));
+        }
+    };
+
+    let dev_len = backing.len_bytes();
+    if let Some(gpt) = try_read_gpt_any_lbs(
+        backing.as_file(),
+        dev_len,
+        u64::from(backing.logical_bs()),
+        backing.is_block(),
+    ) {
+        for part in gpt.find_by_type(&FERRAID_META_TYPE_GUID_BYTES) {
+            let p_start = part.start_bytes(gpt.logical_bs);
+            let p_len = part.len_bytes(gpt.logical_bs);
+            if p_start.checked_add(p_len).is_some_and(|e| e <= dev_len)
+                && let Ok(slice) = fdev.slice(p_start, p_len)
+            {
+                probe_slice(&slice, true, false);
+            }
+        }
+        for part in gpt.find_by_type(&FERRAID_INTENT_TYPE_GUID_BYTES) {
+            let p_start = part.start_bytes(gpt.logical_bs);
+            let p_len = part.len_bytes(gpt.logical_bs);
+            if p_start.checked_add(p_len).is_some_and(|e| e <= dev_len)
+                && let Ok(slice) = fdev.slice(p_start, p_len)
+            {
+                probe_slice(&slice, false, true);
+            }
+        }
+        return (guids, name);
+    }
+
+    if backing.is_partition() {
+        if let Some(id) = lookup_kernel_partition_for_dev(backing.dev_num()) {
+            let is_meta = id
+                .gpt_type_guid
+                .eq_ignore_ascii_case(FERRAID_META_TYPE_GUID);
+            let is_intent = id
+                .gpt_type_guid
+                .eq_ignore_ascii_case(FERRAID_INTENT_TYPE_GUID);
+            probe_slice(&fdev, is_meta, is_intent);
+        }
+        return (guids, name);
+    }
+
+    probe_slice(&fdev, true, true);
+    (guids, name)
+}
 
 /// How a [`ProbedSlice`] was obtained from its backing device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

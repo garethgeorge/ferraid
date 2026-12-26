@@ -374,44 +374,9 @@ fn pool_ipc_handler_roles_actions_stopping_gate_and_dead_coord() {
         _ => panic!("expected WaitEvents for wait_ms > 0 with since_seq"),
     }
 
-    // 1. PreviewPlan and Execute strictly reject offline-only actions.
-    let rename_action = PlanAction::PoolRename {
-        pool: "renpool".into(),
-        new_name: "beta".into(),
-    };
-    match handler.handle(
-        SocketRole::Admin,
-        RpcRequest::PreviewPlan {
-            action: rename_action.clone(),
-        },
-    ) {
-        HandlerAction::Reply(RpcResponse::Error { code, message }) => {
-            assert_eq!(code, RpcErrorCode::InvalidRequest);
-            assert!(
-                message.contains("offline actions cannot"),
-                "unexpected message: {message}"
-            );
-        }
-        _ => panic!("expected InvalidRequest for PreviewPlan PoolRename"),
-    }
-    match handler.handle(
-        SocketRole::Admin,
-        RpcRequest::Execute {
-            action: rename_action,
-            expected_fingerprint: "0".repeat(64),
-            expected_seqno: boot.seqno,
-            confirm: ConfirmFlags::default(),
-        },
-    ) {
-        HandlerAction::Reply(RpcResponse::Error { code, message }) => {
-            assert_eq!(code, RpcErrorCode::InvalidRequest);
-            assert!(
-                message.contains("offline actions cannot"),
-                "unexpected message: {message}"
-            );
-        }
-        _ => panic!("expected InvalidRequest for Execute PoolRename"),
-    }
+    // 1. Online wire schema strictly rejects offline-only actions.
+    let offline_json = r#"{"protocol_version":1,"id":1,"op":"preview_plan","action":{"kind":"pool_rename","pool":"renpool","new_name":"beta"}}"#;
+    assert!(serde_json::from_str::<ferraid_proto::rpc::WireRequest>(offline_json).is_err());
 
     // 2. Scrub/Verify + JobControl + online PreviewPlan -> Execute DiskFail.
     assert!(matches!(

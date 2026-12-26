@@ -25,7 +25,7 @@ use rand_chacha::ChaCha8Rng;
 use rand_chacha::rand_core::SeedableRng;
 
 use super::boot::StartOptions;
-use super::mailbox::{AuthorizedAction, CoordMsg, DoorbellChannel, ExecuteOutcome};
+use super::mailbox::{CoordMsg, DoorbellChannel, ExecuteOutcome};
 use super::tests::{
     build_inprocess_coord_state, create_gpt_fixture_sized, create_sealable_memfd, flush_vdev,
     read_vdev, stop_clean, wait_rebuild_done, write_vdev,
@@ -400,8 +400,9 @@ fn coordinator_unreconciled_fail_reattach_matrix() {
 
         state.core.fail_disk(dref);
         let (done_tx, done_rx) = mpsc::channel();
-        state.dispatch_authorized_action(
-            AuthorizedAction::DiskReattach { disk: label.into() },
+        state.dispatch_action(
+            PlanAction::DiskReattach { disk: label.into() },
+            false,
             done_tx,
         );
 

@@ -32,8 +32,8 @@ use ferraid_proto::rpc::{ConfirmFlags, PlanImpact, VdevMount};
 
 use crate::disk::device::{
     AccessKind, BackingIdentity, BackingOpenError, BackingRef, DeviceKey, ExclusiveBacking,
-    collect_related_block_devs_in, device_key_for, open_exclusive_backing, open_inspect_backing,
-    read_aligned_at, read_sysfs_holders_in, resolve_parent_dev_num_in,
+    collect_related_block_devs_in, device_key_for, map_open_io_err, open_exclusive_backing,
+    open_inspect_backing, read_aligned_at, read_sysfs_holders_in, resolve_parent_dev_num_in,
 };
 use crate::disk::gpt::{
     FERRAID_INTENT_TYPE_GUID_BYTES, FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID_BYTES,
@@ -532,7 +532,7 @@ pub fn dedup_canonical_devices(paths: &[PathBuf]) -> Result<()> {
     let sysfs_root = Path::new("/sys");
     let mut infos = Vec::with_capacity(paths.len());
     for path in paths {
-        let meta = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
+        let meta = fs::metadata(path).map_err(|e| map_open_io_err(path, "stat", e))?;
         let Some((id, (major, minor), is_block)) = device_key_for(&meta) else {
             return Err(BackingOpenError::NotBlockOrFile { path: path.clone() }.into());
         };
@@ -1052,29 +1052,6 @@ pub(crate) fn verify_locked_inspected<M: AccessKind>(
         backing,
         report,
     })
-}
-
-/// Run mount/holder verification and policy enforcement on an already-opened
-/// [`ExclusiveBacking`] using previously probed `signatures` from the same fd.
-pub(crate) fn preflight_locked_with_signatures<M: AccessKind>(
-    path: &Path,
-    backing: ExclusiveBacking<M>,
-    signatures: Vec<ForeignSignature>,
-    role: TargetRole,
-    opts: PreflightOpts,
-) -> Result<VerifiedTarget<M>> {
-    let identity = backing.identity();
-    let (mounts, holders) = collect_mounts_and_holders_for_identity(&identity)?;
-    let summary = classify_signatures(&signatures);
-    let inspected = InspectedDevice {
-        path: path.to_path_buf(),
-        identity,
-        signatures,
-        summary,
-        mounts,
-        holders,
-    };
-    verify_locked_inspected(backing, inspected, role, opts)
 }
 
 /// Run the full pre-flight safety pipeline on an already-opened
@@ -2832,13 +2809,9 @@ mod tests {
                             } else {
                                 let backing =
                                     open_exclusive_backing::<ReadOnly>(disk.path()).unwrap();
-                                preflight_locked_with_signatures(
-                                    disk.path(),
-                                    backing,
-                                    sigs.clone(),
-                                    role,
-                                    opts,
-                                )
+                                let mut synth = synthetic_inspected(disk.path(), &sigs, &summary);
+                                synth.identity = backing.identity();
+                                verify_locked_inspected(backing, synth, role, opts)
                             };
                             let action_res = locked_res.map(|verified| {
                                 let rep = verified.report();

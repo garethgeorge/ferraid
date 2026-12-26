@@ -140,7 +140,11 @@ impl BackingOpenError {
     }
 }
 
-fn map_open_io_err(path: &Path, op: &'static str, source: io::Error) -> BackingOpenError {
+pub(crate) fn map_open_io_err(
+    path: &Path,
+    op: &'static str,
+    source: io::Error,
+) -> BackingOpenError {
     match source.kind() {
         io::ErrorKind::NotFound => BackingOpenError::NotFound {
             path: path.to_path_buf(),
@@ -251,7 +255,6 @@ impl<'a> BackingRef<'a> {
 
     /// Clone fd into a [`FileDev`] (the kernel enforces `O_RDONLY` on handles
     /// borrowed from [`InspectBacking`]).
-    #[allow(dead_code)] // Consumed by Wave 2 inspect_device_pool_owners.
     pub(crate) fn clone_file_dev(self) -> Result<FileDev> {
         self.0.clone_file_dev("backing")
     }

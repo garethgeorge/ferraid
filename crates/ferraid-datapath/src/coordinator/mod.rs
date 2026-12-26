@@ -55,8 +55,8 @@ use config::ConfigManager;
 use jobs::TestRebuildGate;
 use jobs::{JobRegistry, run_idle_clear};
 pub use mailbox::{
-    AttachedVdevBinding, AuthorizedAction, CoordHandle, CoordMsg, CoordRpcError, ExecuteOutcome,
-    IoReply, QueueBridge, VdevOp,
+    AttachedVdevBinding, CoordHandle, CoordMsg, CoordRpcError, ExecuteOutcome, IoReply,
+    QueueBridge, VdevOp,
 };
 use mailbox::{CloseOnDrop, DoorbellChannel, EventfdDoorbell, wake_doorbell};
 use peek::TransitionTracker;
@@ -574,7 +574,11 @@ impl CoordState {
                 reattached_count,
                 ublk_json_path,
             ),
-            CoordMsg::Action { action, done } => self.dispatch_authorized_action(action, done),
+            CoordMsg::Action {
+                action,
+                force,
+                done,
+            } => self.dispatch_action(action, force, done),
             CoordMsg::Scrub { verify_only, done } => self.on_scrub(verify_only, done),
             CoordMsg::JobControl { op, action, done } => self.on_job_control(op, action, done),
             CoordMsg::Execute {

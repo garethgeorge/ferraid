@@ -1,26 +1,11 @@
 //! OFFLINE pool administration across [`ConfigPlacement::{All, Parity, Host}`]:
 //!
-//! - `open_pool_in` (`#[cfg(any(test, feature = "test-utils"))]`) — open a
-//!   stopped pool offline across GPT Partition 2 replicas and host `config.img`
-//!   replicas.
-//! - `add_data_disks_with_cas` (plus `test-utils` `add_data_disks_with_options`)
-//!   — grow a stopped pool with new data disks (formatting Partition 1 +
-//!   optional Partition 2 per `ConfigPlacement`, or `--keep-existing-data` GPT
-//!   adoption).
-//! - `remove_disk_with_cas` (plus `test-utils` `remove_disk_with_options` /
-//!   `remove_disk_with_wipe`) — drop a parity member or a failed member,
-//!   optionally wiping Ferraid metadata on removed disks and cleaning up stale
-//!   host intent logs.
-//! - `import_pool_with_cas` (plus `test-utils` `import_pool`) — foreign pool
-//!   import: materializes local `config.img` replicas across equal host config
-//!   directories from surviving Partition 2 replicas and bumps all parity
-//!   epochs by default unless `--trust-existing-parity` is given.
-//! - `rebind_disks_with_cas` (plus `test-utils` `rebind_disks_with_devices` /
-//!   test-only `rebind_disks`) — explicitly rebind GPT `part_uuid` for stopped
-//!   members without Partition 2 config metadata (`has_config == false`).
-//! - `rename_pool_offline_with_cas` / `recover_pool_offline_with_cas` /
-//!   `wipe_devices_for_pool_with_cas` (plus `test-utils` wrappers) — offline
-//!   pool rename, recovery, and device wipe.
+//! All 7 existing-pool / wipe offline verbs implement [`super::op::OfflineOp`]:
+//! - [`AddDisksOp`] (`grow.rs`)
+//! - [`RemoveDiskOp`] (`remove.rs`)
+//! - [`ImportPoolOp`] (`import.rs`)
+//! - [`RebindDiskOp`] (`rebind.rs`)
+//! - [`RenamePoolOp`], [`RecoverPoolOp`], [`WipeDisksOp`] (`maintenance.rs`)
 //!
 //! All offline verbs run only while no daemon serves the pool (synchronous
 //! [`FileDev`] IO driven with `smol::block_on`) and strictly preserve the
@@ -37,13 +22,12 @@ mod tests;
 
 #[cfg(any(test, feature = "test-utils"))]
 pub use grow::add_data_disks_with_options;
-pub use grow::{AddOptions, AddReport, add_data_disks_with_cas};
+pub use grow::{AddDisksOp, AddOptions, AddReport};
 #[cfg(any(test, feature = "test-utils"))]
 pub use import::import_pool;
-pub use import::{ImportReport, import_pool_with_cas};
+pub use import::{ImportPoolOp, ImportReport};
 pub use maintenance::{
-    RecoverPoolReport, RenamePoolReport, WipeReport, recover_pool_offline_with_cas,
-    rename_pool_offline_with_cas, wipe_devices_for_pool_with_cas,
+    RecoverPoolOp, RecoverPoolReport, RenamePoolOp, RenamePoolReport, WipeDisksOp, WipeReport,
 };
 #[cfg(any(test, feature = "test-utils"))]
 pub use maintenance::{recover_pool_offline, rename_pool_offline, wipe_devices_for_pool};
@@ -51,8 +35,8 @@ pub use maintenance::{recover_pool_offline, rename_pool_offline, wipe_devices_fo
 pub use rebind::rebind_disks;
 #[cfg(any(test, feature = "test-utils"))]
 pub use rebind::rebind_disks_with_devices;
-pub use rebind::{RebindReport, rebind_disks_with_cas};
-pub use remove::{RemoveOptions, RemoveReport, remove_disk_with_cas};
+pub use rebind::{RebindDiskOp, RebindReport};
+pub use remove::{RemoveDiskOp, RemoveOptions, RemoveReport};
 #[cfg(any(test, feature = "test-utils"))]
 pub use remove::{remove_disk_with_options, remove_disk_with_wipe};
 
@@ -72,9 +56,10 @@ use ferraid_datapath::disk::host_config::{pool_intent_path, resolve_host_config_
 use ferraid_datapath::disk::member_format::{
     format_host_intent_file, format_parity_intent, intent_params_with_epoch,
 };
-use ferraid_datapath::disk::planner::PlanCas;
 use ferraid_datapath::disk::probe::ProbeOptions;
 use ferraid_datapath::disk::select::{PoolLocality, SelectPoolOptions, select_pool};
+
+use super::op::{PoolView, PresentMembers};
 
 /// A pool opened OFFLINE: the agreed config, its unified monomorphized
 /// [`ConfigMirror<FileDev>`], located member handles, and held exclusive locks.
@@ -99,6 +84,17 @@ pub struct LocatedPool {
     /// Exclusive `flock` handles kept alive for the lifetime of `LocatedPool`,
     /// ordered deterministically by [`DeviceKey`].
     pub(super) _locks: BTreeMap<DeviceKey, AnyExclusiveBacking>,
+}
+
+impl LocatedPool {
+    pub(super) fn as_view(&self) -> PoolView<'_> {
+        PoolView {
+            meta: &self.meta,
+            seqno: self.seqno,
+            host_config_dirs: &self.host_config_dirs,
+            present: PresentMembers::Located(&self.disks),
+        }
+    }
 }
 
 pub(super) fn disk_wipe_targets(d: &OfflineDisk) -> Vec<(DeviceKey, PathBuf)> {
@@ -167,25 +163,6 @@ pub fn open_pool_in(
     open_pool_internal(pool, devices, host_config_dirs, false, None)
 }
 
-/// Require every config-bearing `state: ok` member (except `skip`, if given) to
-/// be among the located disks.
-pub(super) fn require_ok_members_present(lp: &LocatedPool, skip: Option<Guid>) -> Result<()> {
-    for m in &lp.meta.members {
-        if m.state != MemberState::Ok || Some(m.part_uuid.as_guid()) == skip {
-            continue;
-        }
-        if m.has_config() && !lp.disks.contains_key(&m.part_uuid.as_guid()) {
-            bail!(
-                "member {} ({}) is not among the given/scanned devices; every ok config-bearing \
-                 member must be attached for offline pool changes",
-                m.label(),
-                m.part_uuid
-            );
-        }
-    }
-    Ok(())
-}
-
 pub(super) fn acquire_pool_lock_for(
     run_dir: Option<&Path>,
     pool_guid: Guid,
@@ -217,14 +194,13 @@ pub(super) struct LockedPool {
     _pool_lock: ferraid_datapath::disk::pool_lock::PoolLockGuard,
 }
 
-pub(super) fn open_pool_locked_with_cas(
+pub(super) fn open_pool_locked(
     pool: &str,
     member_devices: &[PathBuf],
     host_config_dirs: &[PathBuf],
     run_dir: Option<&Path>,
     allow_bind_errors: bool,
     rw_member_spec: Option<&str>,
-    cas: Option<&PlanCas>,
 ) -> Result<LockedPool> {
     // Global lock order: lockless select -> PoolLockGuard by GUID -> open (device flocks + 2PC).
     let selected = select_pool(
@@ -255,10 +231,6 @@ pub(super) fn open_pool_locked_with_cas(
         "pool GUID changed between select ({expected_guid}) and open ({})",
         lp.meta.array_guid
     );
-    // Verify offline PlanCas strictly under `PoolLockGuard` + device `flock`s (`P2-K7`).
-    if let Some(cas) = cas {
-        cas.verify_under_lock(Some(lp.meta.array_guid.as_guid()), lp.seqno)?;
-    }
     Ok(LockedPool {
         lp,
         _pool_lock: pool_lock,

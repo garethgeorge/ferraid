@@ -4,23 +4,22 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail, ensure};
 use ferraid_core::layout::ArrayLayout;
 use ferraid_core::meta::{ConfigPlacement, MemberMeta, MemberRole, MemberState, PartUuid};
-
 use ferraid_datapath::disk::device::{AnyExclusiveBacking, DeviceKey, ExclusiveBacking, ReadWrite};
 use ferraid_datapath::disk::host_config::pool_intent_path;
 use ferraid_datapath::disk::member_format::{WipeScope, wipe_member_slices_locked};
-use ferraid_datapath::disk::planner::PlanCas;
+use ferraid_datapath::disk::planner::{FingerprintTarget, fingerprint_plan};
 use ferraid_datapath::disk::rebuild_state::{
     read_rebuild_state, rebuild_state_path, remove_rebuild_state,
 };
+use ferraid_proto::rpc::{ActionPlan, ConfirmFlags, PlanImpact};
 
-use super::{
-    disk_wipe_targets, mark_all_parity_dirty, open_pool_locked_with_cas,
-    require_ok_members_present, sync_and_commit_offline_update,
-};
+use crate::admin::op::{LocalPoolTarget, OfflineOp, PoolView, verify_expected_plan};
+
+use super::{disk_wipe_targets, mark_all_parity_dirty, sync_and_commit_offline_update};
 
 // ---- Offline `remove` ------------------------------------------------------
 
-/// Options controlling [`remove_disk_with_options`].
+/// Options controlling [`RemoveDiskOp`] and [`remove_disk_with_options`].
 #[derive(Debug, Clone, Default)]
 pub struct RemoveOptions {
     pub host_config_dirs: Vec<PathBuf>,
@@ -28,7 +27,7 @@ pub struct RemoveOptions {
     pub run_dir: Option<PathBuf>,
 }
 
-/// What [`remove_disk`] / [`remove_disk_with_options`] did, for the CLI to
+/// What [`RemoveDiskOp`] / [`remove_disk_with_options`] did, for the CLI to
 /// print.
 pub struct RemoveReport {
     /// The removed member (as it stood in the config).
@@ -49,6 +48,117 @@ pub struct RemoveReport {
     pub wipe_errors: Vec<(PathBuf, String)>,
 }
 
+/// Offline `disk remove` operation implementing [`OfflineOp`].
+pub struct RemoveDiskOp<'a> {
+    pub target: LocalPoolTarget<'a>,
+    pub spec: &'a str,
+    pub wipe: bool,
+    pub opts: &'a RemoveOptions,
+}
+
+fn plan_remove(
+    view: &PoolView<'_>,
+    spec: &str,
+    wipe: bool,
+) -> Result<(ActionPlan, MemberMeta, u64)> {
+    let target = view
+        .meta
+        .resolve_member_spec(spec)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    if wipe && !view.present.contains(target.part_uuid.as_guid()) {
+        bail!(
+            "cannot --wipe-metadata: member {} ({}) is not attached/present",
+            target.label(),
+            target.part_uuid
+        );
+    }
+    if target.role() == MemberRole::Data && target.state == MemberState::Ok {
+        bail!(
+            "member {} is an ok data member: removing it would orphan its data and \
+             change the array geometry; only parity members or failed members may be \
+             removed (fail it first if you accept losing its contents)",
+            target.label()
+        );
+    }
+    let data_after = view
+        .meta
+        .members_of(MemberRole::Data)
+        .filter(|m| m.part_uuid != target.part_uuid)
+        .count();
+    let parity_after = view
+        .meta
+        .members_of(MemberRole::Parity)
+        .filter(|m| m.part_uuid != target.part_uuid)
+        .count();
+    ensure!(data_after >= 1, "cannot remove the last data member");
+    ensure!(parity_after >= 1, "cannot remove the last parity member");
+
+    view.require_ok_members_present(Some(target.part_uuid.as_guid()))?;
+
+    let data_usables: Vec<u64> = view
+        .meta
+        .members_of(MemberRole::Data)
+        .filter(|m| m.part_uuid != target.part_uuid)
+        .map(|m| m.usable_bytes)
+        .collect();
+    let layout = ArrayLayout::new(
+        view.meta.granule_size,
+        view.meta.region_size,
+        data_after as u32,
+        parity_after as u32,
+    )
+    .context("invalid geometry after remove")?;
+    let parity_cover =
+        layout.required_parity_len_aligned(data_usables, u64::from(view.meta.io_align));
+
+    let fp = fingerprint_plan(
+        Some(view.meta.array_guid.as_guid()),
+        view.seqno,
+        FingerprintTarget::Member {
+            action: "disk_remove",
+            member_guid: target.part_uuid.as_guid(),
+        },
+    );
+    let mut impacts = Vec::new();
+    if wipe {
+        impacts.push(PlanImpact::DestroysData {
+            device: spec.to_string(),
+            detail: "ferraid metadata on removed disk will be wiped".into(),
+        });
+    }
+    if parity_cover > 0 {
+        impacts.push(PlanImpact::FullParityResync {
+            bytes: parity_cover,
+        });
+    }
+    let plan = ActionPlan {
+        summary: format!(
+            "remove disk '{}' from pool '{}'",
+            target.label(),
+            view.meta.array_name
+        ),
+        config_seqno: view.seqno,
+        target_fingerprint: fp,
+        impacts,
+        required_confirmations: ConfirmFlags::default(),
+    };
+    Ok((plan, target, parity_cover))
+}
+
+impl<'a> OfflineOp for RemoveDiskOp<'a> {
+    type Report = RemoveReport;
+
+    fn preview(&self) -> Result<ActionPlan> {
+        let ro = self.target.inspect(false)?;
+        let (plan, _, _) = plan_remove(&PoolView::from_inspected(&ro), self.spec, self.wipe)?;
+        Ok(plan)
+    }
+
+    fn apply(&self, expected: Option<&ActionPlan>) -> Result<RemoveReport> {
+        remove_disk_with_wiper(self, expected, wipe_member_slices_locked)
+    }
+}
+
 /// OFFLINE `remove` with optional in-lock metadata wipe (`--wipe-metadata`).
 #[cfg(any(test, feature = "test-utils"))]
 pub fn remove_disk_with_wipe(
@@ -58,7 +168,18 @@ pub fn remove_disk_with_wipe(
     wipe: bool,
     opts: &RemoveOptions,
 ) -> Result<RemoveReport> {
-    remove_disk_inner(pool, member_devices, spec, wipe, opts)
+    RemoveDiskOp {
+        target: LocalPoolTarget {
+            pool,
+            member_devices,
+            host_config_dirs: &opts.host_config_dirs,
+            run_dir: opts.run_dir.as_deref(),
+        },
+        spec,
+        wipe,
+        opts,
+    }
+    .apply(None)
 }
 
 /// OFFLINE `remove`: drop a parity member or a failed member from `pool`'s
@@ -70,72 +191,44 @@ pub fn remove_disk_with_options(
     spec: &str,
     opts: &RemoveOptions,
 ) -> Result<RemoveReport> {
-    remove_disk_inner(pool, member_devices, spec, false, opts)
+    remove_disk_with_wipe(pool, member_devices, spec, false, opts)
 }
 
-/// Like [`remove_disk_with_wipe`], verifying `cas` strictly under
-/// `PoolLockGuard` before mutating (`P2-K7`).
-pub fn remove_disk_with_cas(
-    pool: &str,
-    member_devices: &[PathBuf],
-    spec: &str,
-    wipe: bool,
-    opts: &RemoveOptions,
-    cas: Option<&PlanCas>,
-) -> Result<RemoveReport> {
-    remove_disk_inner_with_wiper(
-        pool,
-        member_devices,
-        spec,
-        wipe,
-        opts,
-        cas,
-        wipe_member_slices_locked,
-    )
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-pub(super) fn remove_disk_inner(
-    pool: &str,
-    member_devices: &[PathBuf],
-    spec: &str,
-    wipe: bool,
-    opts: &RemoveOptions,
-) -> Result<RemoveReport> {
-    remove_disk_inner_with_wiper(
-        pool,
-        member_devices,
-        spec,
-        wipe,
-        opts,
-        None,
-        wipe_member_slices_locked,
-    )
-}
-
+#[cfg(test)]
 pub(super) fn remove_disk_inner_with_wiper(
     pool: &str,
     member_devices: &[PathBuf],
     spec: &str,
     wipe: bool,
     opts: &RemoveOptions,
-    cas: Option<&PlanCas>,
     wiper: impl Fn(&ExclusiveBacking<ReadWrite>, &WipeScope) -> Result<bool>,
 ) -> Result<RemoveReport> {
-    let mut locked = open_pool_locked_with_cas(
-        pool,
-        member_devices,
-        &opts.host_config_dirs,
-        opts.run_dir.as_deref(),
-        false,
-        wipe.then_some(spec),
-        cas,
-    )?;
+    remove_disk_with_wiper(
+        &RemoveDiskOp {
+            target: LocalPoolTarget {
+                pool,
+                member_devices,
+                host_config_dirs: &opts.host_config_dirs,
+                run_dir: opts.run_dir.as_deref(),
+            },
+            spec,
+            wipe,
+            opts,
+        },
+        None,
+        wiper,
+    )
+}
+
+fn remove_disk_with_wiper(
+    op: &RemoveDiskOp<'_>,
+    expected: Option<&ActionPlan>,
+    wiper: impl Fn(&ExclusiveBacking<ReadWrite>, &WipeScope) -> Result<bool>,
+) -> Result<RemoveReport> {
+    let mut locked = op.target.lock(false, op.wipe.then_some(op.spec))?;
     let lp = &mut locked.lp;
-    let target = lp
-        .meta
-        .resolve_member_spec(spec)
-        .map_err(|e| anyhow::anyhow!(e))?;
+    let (live_plan, target, parity_cover) = plan_remove(&lp.as_view(), op.spec, op.wipe)?;
+    verify_expected_plan(expected, &live_plan, &op.confirm_flags())?;
 
     #[derive(Default)]
     struct RemoveWipePlan {
@@ -145,7 +238,7 @@ pub(super) fn remove_disk_inner_with_wiper(
         remaining_keys: BTreeSet<DeviceKey>,
     }
 
-    let wipe_plan = if wipe {
+    let wipe_plan = if op.wipe {
         let Some(d) = lp.disks.get(&target.part_uuid.as_guid()) else {
             bail!(
                 "cannot --wipe-metadata: member {} ({}) is not attached/present",
@@ -202,52 +295,12 @@ pub(super) fn remove_disk_inner_with_wiper(
         RemoveWipePlan::default()
     };
 
-    if target.role() == MemberRole::Data && target.state == MemberState::Ok {
-        bail!(
-            "member {} is an ok data member: removing it would orphan its data and \
-             change the array geometry; only parity members or failed members may be \
-             removed (fail it first if you accept losing its contents)",
-            target.label()
-        );
-    }
-    let data_after = lp
-        .meta
-        .members_of(MemberRole::Data)
-        .filter(|m| m.part_uuid != target.part_uuid)
-        .count();
-    let parity_after = lp
-        .meta
-        .members_of(MemberRole::Parity)
-        .filter(|m| m.part_uuid != target.part_uuid)
-        .count();
-    ensure!(data_after >= 1, "cannot remove the last data member");
-    ensure!(parity_after >= 1, "cannot remove the last parity member");
-
-    require_ok_members_present(lp, Some(target.part_uuid.as_guid()))?;
-
-    let parity_marked = {
-        let data_usables: Vec<u64> = lp
-            .meta
-            .members_of(MemberRole::Data)
-            .filter(|m| m.part_uuid != target.part_uuid)
-            .map(|m| m.usable_bytes)
-            .collect();
-        let layout = ArrayLayout::new(
-            lp.meta.granule_size,
-            lp.meta.region_size,
-            data_after as u32,
-            parity_after as u32,
-        )
-        .context("invalid geometry after remove")?;
-        let parity_cover =
-            layout.required_parity_len_aligned(data_usables, u64::from(lp.meta.io_align));
-        mark_all_parity_dirty(
-            lp,
-            parity_cover,
-            Some(target.part_uuid.as_guid()),
-            opts.intent_log_dir.as_deref(),
-        )?
-    };
+    let parity_marked = mark_all_parity_dirty(
+        lp,
+        parity_cover,
+        Some(target.part_uuid.as_guid()),
+        op.opts.intent_log_dir.as_deref(),
+    )?;
     let parity_resync = parity_marked > 0;
 
     let target_uuid = target.part_uuid;
@@ -266,7 +319,8 @@ pub(super) fn remove_disk_inner_with_wiper(
 
     // Run local rebuild.state / host intent cleanup unconditionally after commit
     // so a post-commit wipe error never skips cleanup or loses `RemoveReport`.
-    let intent_dir = opts
+    let intent_dir = op
+        .opts
         .intent_log_dir
         .clone()
         .unwrap_or_else(|| lp.intent_log_dir.clone());

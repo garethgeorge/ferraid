@@ -364,24 +364,6 @@ pub enum ExecuteOutcome {
     Accepted { job: Option<OpKind> },
 }
 
-/// Unified online disk mutation dispatched through `ferraid-coord` after
-/// authorization (either via stateless `Execute` plan verification or direct
-/// internal handle call).
-#[derive(Debug, Clone)]
-pub enum AuthorizedAction {
-    /// Administratively fail a member disk.
-    DiskFail { disk: String },
-    /// Replace a failed member disk with `path` and start a checkpointed
-    /// background rebuild (`force` permits overwriting foreign signatures).
-    DiskReplace {
-        disk: String,
-        path: PathBuf,
-        force: bool,
-    },
-    /// Rebuild a failed member disk onto its own recorded device.
-    DiskReattach { disk: String },
-}
-
 /// Storage, liveness, and mutation messages accepted by `ferraid-coord`.
 ///
 /// Read-only observability (`StatusInfo`, `Events`, `Subscribe`) lives in
@@ -411,7 +393,8 @@ pub enum CoordMsg {
     /// Execute an authorized online disk mutation (`DiskFail`, `DiskReplace`,
     /// or `DiskReattach`).
     Action {
-        action: AuthorizedAction,
+        action: PlanAction,
+        force: bool,
         done: mpsc::Sender<Result<ExecuteOutcome, CoordRpcError>>,
     },
     /// Start a background scrub (`verify_only = false`) or read-only parity
@@ -530,9 +513,10 @@ impl CoordHandle {
         self.peek.emit_event(severity, kind);
     }
 
-    fn run_action(&self, verb: &str, action: AuthorizedAction) -> Result<ExecuteOutcome> {
+    fn run_action(&self, verb: &str, action: PlanAction, force: bool) -> Result<ExecuteOutcome> {
         self.call_rpc(ADMIN_TIMEOUT, verb, |done| CoordMsg::Action {
             action,
+            force,
             done,
         })?
         .map_err(anyhow::Error::from)
@@ -540,7 +524,7 @@ impl CoordHandle {
 
     /// Administratively fail the member named `disk`.
     pub fn fail(&self, disk: String) -> Result<()> {
-        self.run_action("fail", AuthorizedAction::DiskFail { disk })
+        self.run_action("fail", PlanAction::DiskFail { disk }, false)
             .map(|_| ())
     }
 
@@ -549,18 +533,18 @@ impl CoordHandle {
     pub fn replace(&self, disk: String, path: PathBuf) -> Result<()> {
         self.run_action(
             "replace",
-            AuthorizedAction::DiskReplace {
+            PlanAction::DiskReplace {
                 disk,
-                path,
-                force: false,
+                new_dev: path.display().to_string(),
             },
+            false,
         )
         .map(|_| ())
     }
 
     /// Rebuild the failed member named `disk` onto its own recorded device.
     pub fn reattach(&self, disk: String) -> Result<()> {
-        self.run_action("reattach", AuthorizedAction::DiskReattach { disk })
+        self.run_action("reattach", PlanAction::DiskReattach { disk }, false)
             .map(|_| ())
     }
 

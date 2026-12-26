@@ -41,9 +41,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ferraid_control::admin::pool_admin::{
-    AddOptions, RemoveOptions, add_data_disks_with_cas, open_pool_in, rebind_disks_with_cas,
-    recover_pool_offline_with_cas, remove_disk_with_cas, rename_pool_offline_with_cas,
-    wipe_devices_for_pool_with_cas,
+    AddOptions, RemoveOptions, add_data_disks_with_options, open_pool_in,
+    rebind_disks_with_devices, recover_pool_offline, remove_disk_with_wipe, rename_pool_offline,
+    wipe_devices_for_pool,
 };
 use ferraid_control::admin::pool_create::{CreateOptions, DataInitMode, format_pool_with_options};
 use ferraid_control::control::errors::{
@@ -271,7 +271,7 @@ struct FuzzEnv {
     failed_members: BTreeSet<String>,
     /// Retired disks from this pool that still carry authenticated P2 metadata
     /// (from online replace or offline remove with `wipe=false`), usable to
-    /// exercise `wipe_devices_for_pool_with_cas` cleanly.
+    /// exercise `wipe_devices_for_pool` cleanly.
     retired_meta_disks: Vec<PathBuf>,
     /// Byte shadow oracle for the first `SHADOW_LEN` bytes of every data member.
     shadows: BTreeMap<String, Vec<u8>>,
@@ -924,31 +924,25 @@ impl FuzzEnv {
 
         let ctx = self.ctx();
 
-        // 1. rename_pool_offline_with_cas
-        let err = rename_pool_offline_with_cas(
+        // 1. rename_pool_offline
+        let err = rename_pool_offline(
             &self.pool_name,
             "blockedname",
             &devs,
             &self.host_dirs,
             Some(&self.run_dir),
-            None,
         )
         .unwrap_err();
-        check_conflict("rename_pool_offline_with_cas", err, &ctx);
+        check_conflict("rename_pool_offline", err, &ctx);
 
-        // 2. recover_pool_offline_with_cas
-        let err = recover_pool_offline_with_cas(
-            &self.pool_name,
-            &devs,
-            &self.host_dirs,
-            Some(&self.run_dir),
-            None,
-        )
-        .unwrap_err();
-        check_conflict("recover_pool_offline_with_cas", err, &ctx);
+        // 2. recover_pool_offline
+        let err =
+            recover_pool_offline(&self.pool_name, &devs, &self.host_dirs, Some(&self.run_dir))
+                .unwrap_err();
+        check_conflict("recover_pool_offline", err, &ctx);
 
-        // 3. add_data_disks_with_cas
-        let err = add_data_disks_with_cas(
+        // 3. add_data_disks_with_options
+        let err = add_data_disks_with_options(
             &self.pool_name,
             &devs,
             std::slice::from_ref(&spare),
@@ -957,17 +951,16 @@ impl FuzzEnv {
                 run_dir: Some(self.run_dir.clone()),
                 ..Default::default()
             },
-            None,
         )
         .err()
-        .expect("add_data_disks_with_cas must fail while Live/CrashedQuiesced");
-        check_conflict("add_data_disks_with_cas", err, &ctx);
+        .expect("add_data_disks_with_options must fail while Live/CrashedQuiesced");
+        check_conflict("add_data_disks_with_options", err, &ctx);
 
         let some_parity = self.parity_labels()[0].clone();
         let some_data = self.data_labels()[0].clone();
 
-        // 4. remove_disk_with_cas
-        let err = remove_disk_with_cas(
+        // 4. remove_disk_with_wipe
+        let err = remove_disk_with_wipe(
             &self.pool_name,
             &devs,
             &some_parity,
@@ -977,37 +970,34 @@ impl FuzzEnv {
                 intent_log_dir: None,
                 run_dir: Some(self.run_dir.clone()),
             },
-            None,
         )
         .err()
-        .expect("remove_disk_with_cas must fail while Live/CrashedQuiesced");
-        check_conflict("remove_disk_with_cas", err, &ctx);
+        .expect("remove_disk_with_wipe must fail while Live/CrashedQuiesced");
+        check_conflict("remove_disk_with_wipe", err, &ctx);
 
-        // 5. rebind_disks_with_cas
-        let err = rebind_disks_with_cas(
+        // 5. rebind_disks_with_devices
+        let err = rebind_disks_with_devices(
             &self.pool_name,
             &devs,
             &[(some_data, spare.clone())],
             &self.host_dirs,
             true,
             Some(&self.run_dir),
-            None,
         )
         .unwrap_err();
-        check_conflict("rebind_disks_with_cas", err, &ctx);
+        check_conflict("rebind_disks_with_devices", err, &ctx);
 
-        // 6. wipe_devices_for_pool_with_cas (when any member carries on-disk P2 metadata)
+        // 6. wipe_devices_for_pool (when any member carries on-disk P2 metadata)
         if self.placement != ConfigPlacement::Host {
             let p_dev = self.members.get(&some_parity).cloned().unwrap();
-            let err = wipe_devices_for_pool_with_cas(
+            let err = wipe_devices_for_pool(
                 std::slice::from_ref(&p_dev),
                 &self.pool_name,
                 &self.host_dirs,
                 Some(&self.run_dir),
-                None,
             )
             .unwrap_err();
-            check_conflict("wipe_devices_for_pool_with_cas", err, &ctx);
+            check_conflict("wipe_devices_for_pool", err, &ctx);
         }
 
         // Verify zero alterations to config or runtime files.
@@ -1468,18 +1458,17 @@ impl FuzzEnv {
                 self.record(format!("boot(ro={ro})"));
                 self.boot(ro, true);
             }
-            // Offline rename (`rename_pool_offline_with_cas`) (14%).
+            // Offline rename (`rename_pool_offline`) (14%).
             34..=47 => {
                 self.rename_seq += 1;
                 let new_name = format!("lcfuzz{}_r{}", self.seed & 0xffff, self.rename_seq);
                 let devs = self.active_devices();
-                let rep = rename_pool_offline_with_cas(
+                let rep = rename_pool_offline(
                     &self.pool_name,
                     &new_name,
                     &devs,
                     &self.host_dirs,
                     Some(&self.run_dir),
-                    None,
                 )
                 .unwrap_or_else(|e| panic!("offline rename failed ({e:#}): {}", self.ctx()));
                 assert_eq!(rep.new_name, new_name);
@@ -1487,22 +1476,21 @@ impl FuzzEnv {
                 self.record(format!("offline_rename({})", self.pool_name));
                 self.stats.offline_renames += 1;
             }
-            // Offline recover (`recover_pool_offline_with_cas`) (10%).
+            // Offline recover (`recover_pool_offline`) (10%).
             48..=57 => {
                 let devs = self.active_devices();
-                let rep = recover_pool_offline_with_cas(
+                let rep = recover_pool_offline(
                     &self.pool_name,
                     &devs,
                     &self.host_dirs,
                     Some(&self.run_dir),
-                    None,
                 )
                 .unwrap_or_else(|e| panic!("offline recover failed ({e:#}): {}", self.ctx()));
                 assert!(rep.new_seqno > rep.prev_seqno);
                 self.record(format!("offline_recover(seq={})", rep.new_seqno));
                 self.stats.offline_recovers += 1;
             }
-            // Offline add data disk (`add_data_disks_with_cas`) (12%).
+            // Offline add data disk (`add_data_disks_with_options`) (12%).
             58..=69 => {
                 let any_failed_data = self
                     .failed_members
@@ -1511,7 +1499,7 @@ impl FuzzEnv {
                 if self.data_labels().len() < MAX_DATA_DISKS && !any_failed_data {
                     let new_disk = self.next_disk_path("add");
                     let devs = self.active_devices();
-                    let rep = add_data_disks_with_cas(
+                    let rep = add_data_disks_with_options(
                         &self.pool_name,
                         &devs,
                         std::slice::from_ref(&new_disk),
@@ -1522,7 +1510,6 @@ impl FuzzEnv {
                             intent_log_dir: None,
                             run_dir: Some(self.run_dir.clone()),
                         },
-                        None,
                     )
                     .unwrap_or_else(|e| panic!("offline add failed ({e:#}): {}", self.ctx()));
                     let added_lbl = rep.added[0].0.clone();
@@ -1535,7 +1522,7 @@ impl FuzzEnv {
                     // Growing with a failed data member must fail closed cleanly.
                     let candidate = self.next_disk_path("add_refused");
                     let devs = self.active_devices();
-                    let res = add_data_disks_with_cas(
+                    let res = add_data_disks_with_options(
                         &self.pool_name,
                         &devs,
                         std::slice::from_ref(&candidate),
@@ -1546,7 +1533,6 @@ impl FuzzEnv {
                             intent_log_dir: None,
                             run_dir: Some(self.run_dir.clone()),
                         },
-                        None,
                     );
                     assert!(
                         res.is_err(),
@@ -1558,7 +1544,7 @@ impl FuzzEnv {
                     self.boot(false, true);
                 }
             }
-            // Offline remove (`remove_disk_with_cas`): remove a failed data disk
+            // Offline remove (`remove_disk_with_wipe`): remove a failed data disk
             // (when >= 2 data disks) or remove an extra parity disk (when P >= 2) (8%).
             70..=77 => {
                 let failed_data = self
@@ -1585,7 +1571,7 @@ impl FuzzEnv {
                 if let Some(target) = target_opt {
                     let devs = self.active_devices();
                     let wipe_now = rng.random_bool(0.5);
-                    let rep = remove_disk_with_cas(
+                    let rep = remove_disk_with_wipe(
                         &self.pool_name,
                         &devs,
                         &target,
@@ -1595,7 +1581,6 @@ impl FuzzEnv {
                             intent_log_dir: None,
                             run_dir: Some(self.run_dir.clone()),
                         },
-                        None,
                     )
                     .unwrap_or_else(|e| panic!("offline remove failed ({e:#}): {}", self.ctx()));
                     assert_eq!(rep.removed.label(), target);
@@ -1617,7 +1602,7 @@ impl FuzzEnv {
                     self.boot(false, true);
                 }
             }
-            // Offline rebind (`rebind_disks_with_cas`) on !has_config data member (6%).
+            // Offline rebind (`rebind_disks_with_devices`) on !has_config data member (6%).
             78..=83 => {
                 if self.placement != ConfigPlacement::All {
                     let data_lbls = self.data_labels();
@@ -1641,14 +1626,13 @@ impl FuzzEnv {
                         write_gpt_layout(&f, DISK_LEN, 512, new_disk_guid, &parts).unwrap();
                     }
                     let devs = self.active_devices();
-                    let rep = rebind_disks_with_cas(
+                    let rep = rebind_disks_with_devices(
                         &self.pool_name,
                         &devs,
                         &[(target.clone(), new_path.clone())],
                         &self.host_dirs,
                         true,
                         Some(&self.run_dir),
-                        None,
                     )
                     .unwrap_or_else(|e| panic!("offline rebind failed ({e:#}): {}", self.ctx()));
                     assert_eq!(rep.rebound[0].0, target);
@@ -1660,15 +1644,14 @@ impl FuzzEnv {
                     self.boot(false, true);
                 }
             }
-            // Offline wipe (`wipe_devices_for_pool_with_cas`) on a retired P2-bearing disk (10%).
+            // Offline wipe (`wipe_devices_for_pool`) on a retired P2-bearing disk (10%).
             84..=93 => {
                 if let Some(retired) = self.retired_meta_disks.pop() {
-                    let rep = wipe_devices_for_pool_with_cas(
+                    let rep = wipe_devices_for_pool(
                         std::slice::from_ref(&retired),
                         &self.pool_name,
                         &self.host_dirs,
                         Some(&self.run_dir),
-                        None,
                     )
                     .unwrap_or_else(|e| panic!("offline wipe failed ({e:#}): {}", self.ctx()));
                     assert_eq!(rep.pool_guid, self.pool_guid);
