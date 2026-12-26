@@ -57,9 +57,9 @@ use ferraid_test::fs::{
 };
 use ferraid_test::harness::{
     DaemonChild, DaemonOpts, DmDevice, LoopDev, blockdev_getsz, cli_with_var_dir,
-    create_short_run_dir, dm_target_available, ferraid_binary, file_sha256_hex, flush_bufs, os,
-    read_marker_flushed, rpc_status, status_member_health, unique_name, verify_assert_zero,
-    wait_devices_gone, wait_for_ping, wait_status, write_marker,
+    create_short_run_dir, dm_target_available, ferraid_binary, file_sha256_hex, os, rpc_status,
+    status_member_health, unique_name, verify_assert_zero, wait_devices_gone, wait_for_ping,
+    wait_status,
 };
 use ferraid_test::log_writes::{
     CrashMode, DmLogWrites, LogEntryKind, ParsedLog, copy_sparse, count_volatile_epochs,
@@ -69,7 +69,7 @@ use rand::{Rng, RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
 const MARKER_LEN: usize = DEFAULT_GRANULE_SIZE as usize; // 64 KiB (granule- & 4 KiB-aligned)
-const OFF_0M: u64 = 0;
+const OFF_4M: u64 = 4 << 20;
 const OFF_16M: u64 = 16 << 20;
 const OFF_20M: u64 = 20 << 20;
 
@@ -168,22 +168,35 @@ fn odirect_read_exact(f: &File, buf: &mut [u8], off: u64) -> Result<()> {
     Ok(())
 }
 
-/// Read `len` bytes at `off` from a raw block device using `O_DIRECT` (4096 B
-/// aligned), bypassing the Linux page cache without calling `BLKFLSBUF`.
-///
-/// Using `O_DIRECT` instead of `blockdev --flushbufs` is critical when another
-/// thread holds an in-flight buffered writeback at a disjoint offset on the
-/// SAME block device (`BLKFLSBUF` calls `sync_blockdev` ->
-/// `filemap_write_and_wait`, which would block on that unrelated writeback).
-fn read_dev_odirect(dev: &Path, off: u64, len: usize) -> Result<Vec<u8>> {
-    let f = OpenOptions::new()
+/// Open a raw block device read-write with `O_DIRECT` so tests can keep fds
+/// open across suspended-device windows without triggering udev `watch`
+/// (`IN_CLOSE_WRITE`) or blocking in `bdev_open()` on `disk->open_mutex`.
+fn open_odirect_rw(dev: &Path) -> Result<File> {
+    OpenOptions::new()
         .read(true)
+        .write(true)
         .custom_flags(libc::O_DIRECT)
         .open(dev)
-        .with_context(|| format!("open {} O_DIRECT for read", dev.display()))?;
+        .with_context(|| format!("open {} O_DIRECT read-write", dev.display()))
+}
+
+/// Write a 4 KiB-aligned marker directly to an already-open `O_DIRECT` block
+/// device fd and flush via `sync_data()`.
+fn write_odirect_marker(f: &File, off: u64, data: &[u8]) -> Result<()> {
+    let mut aligned = AlignedBuf::new(data.len());
+    aligned.as_mut_slice().copy_from_slice(data);
+    odirect_write_all(f, aligned.as_slice(), off)
+        .with_context(|| format!("O_DIRECT write_at {off:#x}"))?;
+    f.sync_data()
+        .with_context(|| format!("O_DIRECT sync_data after write at {off:#x}"))
+}
+
+/// Read `len` bytes at `off` from an already-open `O_DIRECT` block device fd,
+/// bypassing the Linux page cache without calling `BLKFLSBUF`.
+fn read_odirect_marker(f: &File, off: u64, len: usize) -> Result<Vec<u8>> {
     let mut aligned = AlignedBuf::new(len);
-    odirect_read_exact(&f, aligned.as_mut_slice(), off)
-        .with_context(|| format!("O_DIRECT read_at {}+{:#x}", dev.display(), off))?;
+    odirect_read_exact(f, aligned.as_mut_slice(), off)
+        .with_context(|| format!("O_DIRECT read_at {off:#x}"))?;
     Ok(aligned.as_slice().to_vec())
 }
 
@@ -1088,16 +1101,25 @@ fn dm_hung_drive_liveness_and_timeout_degrade() -> Result<()> {
         let vdev0 = PathBuf::from(&daemon.vdev_paths[0]);
         let vdev1 = PathBuf::from(&daemon.vdev_paths[1]);
 
-        let orig_d0_0 = deterministic_payload(0x10, 0, MARKER_LEN);
-        let orig_d1_0 = deterministic_payload(0x11, 0, MARKER_LEN);
+        // Pre-open O_DIRECT fds before any writes or dm-suspend windows, and
+        // write suspended markers at OFF_4M (never LBA 0): closing an O_RDWR fd
+        // triggers udev's `OPTIONS+="watch"` (`IN_CLOSE_WRITE`), spawning
+        // `(udev-synth)` which holds `disk->open_mutex` while probing sector 0.
+        // If a suspended write held `RangeLock[0..64 KiB)`, `(udev-synth)` would
+        // deadlock against any subsequent `open("/dev/ublkb*")` from the test.
+        let f_v0 = open_odirect_rw(&vdev0)?;
+        let f_v1 = open_odirect_rw(&vdev1)?;
+
+        let orig_d0_4 = deterministic_payload(0x10, 0, MARKER_LEN);
+        let orig_d1_4 = deterministic_payload(0x11, 0, MARKER_LEN);
         let orig_d0_16 = deterministic_payload(0x12, 16, MARKER_LEN);
         let orig_d1_16 = deterministic_payload(0x13, 16, MARKER_LEN);
-        write_marker(&vdev0, OFF_0M, &orig_d0_0)?;
-        write_marker(&vdev1, OFF_0M, &orig_d1_0)?;
-        write_marker(&vdev0, OFF_16M, &orig_d0_16)?;
-        write_marker(&vdev1, OFF_16M, &orig_d1_16)?;
+        write_odirect_marker(&f_v0, OFF_4M, &orig_d0_4)?;
+        write_odirect_marker(&f_v1, OFF_4M, &orig_d1_4)?;
+        write_odirect_marker(&f_v0, OFF_16M, &orig_d0_16)?;
+        write_odirect_marker(&f_v1, OFF_16M, &orig_d1_16)?;
 
-        let stall_rec_d1_0 = deterministic_payload(0x21, 1, MARKER_LEN);
+        let stall_rec_d1_4 = deterministic_payload(0x21, 1, MARKER_LEN);
 
         // ---- Subcase 1a: transient stall recovery --------------------------
         {
@@ -1107,10 +1129,10 @@ fn dm_hung_drive_liveness_and_timeout_degrade() -> Result<()> {
             let guard = arr.dm_d1.suspend_noflush_nolockfs(arr.s_d1)?;
 
             let (tx, rx) = mpsc::channel::<Result<()>>();
-            let v1_clone = vdev1.clone();
-            let payload = stall_rec_d1_0.clone();
+            let f_v1_clone = f_v1.try_clone()?;
+            let payload = stall_rec_d1_4.clone();
             let writer = std::thread::spawn(move || {
-                let _ = tx.send(write_marker(&v1_clone, OFF_0M, &payload));
+                let _ = tx.send(write_odirect_marker(&f_v1_clone, OFF_4M, &payload));
             });
 
             wait_member_inflight(&sock, "data-1", Duration::from_secs(10))?;
@@ -1123,8 +1145,8 @@ fn dm_hung_drive_liveness_and_timeout_degrade() -> Result<()> {
             for i in 0u64..5 {
                 let off = OFF_16M + i * (MARKER_LEN as u64);
                 let pat = deterministic_payload(0x30, i as u8, MARKER_LEN);
-                write_marker(&vdev0, off, &pat)?;
-                let got = read_marker_flushed(&vdev0, off, MARKER_LEN)?;
+                write_odirect_marker(&f_v0, off, &pat)?;
+                let got = read_odirect_marker(&f_v0, off, MARKER_LEN)?;
                 ensure!(
                     got == pat,
                     "Subcase 1a: sibling vdev0 mismatch at offset {off:#x}"
@@ -1145,25 +1167,25 @@ fn dm_hung_drive_liveness_and_timeout_degrade() -> Result<()> {
                 .context("Subcase 1a: vdev1 write did not finish after dm_d1 resume")??;
             let _ = writer.join();
 
-            let got = read_marker_flushed(&vdev1, OFF_0M, MARKER_LEN)?;
+            let got = read_odirect_marker(&f_v1, OFF_4M, MARKER_LEN)?;
             ensure!(
-                got == stall_rec_d1_0,
-                "Subcase 1a: vdev1 at 0 MiB did not match stall_rec_d1_0 after transient stall recovery"
+                got == stall_rec_d1_4,
+                "Subcase 1a: vdev1 at 4 MiB did not match stall_rec_d1_4 after transient stall recovery"
             );
             verify_assert_zero(&sock, "post-transient-stall")?;
         }
 
         // ---- Subcase 1b: SCSI-timeout-to-EIO degrade -----------------------
         {
-            let doomed_d1_0 = deterministic_payload(0x41, 2, MARKER_LEN);
+            let doomed_d1_4 = deterministic_payload(0x41, 2, MARKER_LEN);
             let sib_v0_20 = deterministic_payload(0x42, 20, MARKER_LEN);
 
             let guard = arr.dm_d1.suspend_noflush_nolockfs(arr.s_d1)?;
 
             let (tx, rx) = mpsc::channel::<Result<()>>();
-            let v1_clone = vdev1.clone();
+            let f_v1_clone = f_v1.try_clone()?;
             let writer = std::thread::spawn(move || {
-                let _ = tx.send(write_marker(&v1_clone, OFF_0M, &doomed_d1_0));
+                let _ = tx.send(write_odirect_marker(&f_v1_clone, OFF_4M, &doomed_d1_4));
             });
 
             wait_member_inflight(&sock, "data-1", Duration::from_secs(10))?;
@@ -1173,8 +1195,8 @@ fn dm_hung_drive_liveness_and_timeout_degrade() -> Result<()> {
                 "Subcase 1b: doomed vdev1 write finished before vdev0 liveness check"
             );
             let t0 = Instant::now();
-            write_marker(&vdev0, OFF_20M, &sib_v0_20)?;
-            let got_v0 = read_marker_flushed(&vdev0, OFF_20M, MARKER_LEN)?;
+            write_odirect_marker(&f_v0, OFF_20M, &sib_v0_20)?;
+            let got_v0 = read_odirect_marker(&f_v0, OFF_20M, MARKER_LEN)?;
             ensure!(
                 got_v0 == sib_v0_20,
                 "Subcase 1b: sibling vdev0 mismatch at 20 MiB"
@@ -1202,10 +1224,10 @@ fn dm_hung_drive_liveness_and_timeout_degrade() -> Result<()> {
 
             wait_member_health(&sock, "data-1", DiskHealth::Failed, Duration::from_secs(15))?;
 
-            let got_v1 = read_marker_flushed(&vdev1, OFF_0M, MARKER_LEN)?;
+            let got_v1 = read_odirect_marker(&f_v1, OFF_4M, MARKER_LEN)?;
             ensure!(
-                got_v1 == stall_rec_d1_0,
-                "Subcase 1b: reconstructed vdev1 at 0 MiB must equal pre-fail stall_rec_d1_0, not doomed_d1_0"
+                got_v1 == stall_rec_d1_4,
+                "Subcase 1b: reconstructed vdev1 at 4 MiB must equal pre-fail stall_rec_d1_4, not doomed_d1_4"
             );
 
             let st = rpc_status(&sock)?;
@@ -1214,13 +1236,15 @@ fn dm_hung_drive_liveness_and_timeout_degrade() -> Result<()> {
                 "Subcase 1b: data-0 must remain Healthy, got {:?}",
                 status_member_health(&st, "data-0")
             );
-            let got_v0_after = read_marker_flushed(&vdev0, OFF_20M, MARKER_LEN)?;
+            let got_v0_after = read_odirect_marker(&f_v0, OFF_20M, MARKER_LEN)?;
             ensure!(
                 got_v0_after == sib_v0_20,
                 "Subcase 1b: vdev0 at 20 MiB must remain readable after data-1 degrade"
             );
         }
 
+        drop(f_v0);
+        drop(f_v1);
         let dev_ids = daemon.dev_ids();
         daemon.stop()?;
         wait_devices_gone(&dev_ids, Duration::from_secs(15));
@@ -1240,19 +1264,19 @@ fn dm_hung_drive_liveness_and_timeout_degrade() -> Result<()> {
 
         let vdev0 = PathBuf::from(&daemon.vdev_paths[0]);
         let vdev1 = PathBuf::from(&daemon.vdev_paths[1]);
+        let f_v0 = open_odirect_rw(&vdev0)?;
+        let f_v1 = open_odirect_rw(&vdev1)?;
 
-        let orig_v0_0 = deterministic_payload(0x50, 0, MARKER_LEN);
+        let orig_v0_4 = deterministic_payload(0x50, 0, MARKER_LEN);
         let orig_v0_16 = deterministic_payload(0x51, 16, MARKER_LEN);
-        let orig_v1_0 = deterministic_payload(0x52, 0, MARKER_LEN);
+        let orig_v1_4 = deterministic_payload(0x52, 0, MARKER_LEN);
         let orig_v1_16 = deterministic_payload(0x53, 16, MARKER_LEN);
-        write_marker(&vdev0, OFF_0M, &orig_v0_0)?;
-        write_marker(&vdev0, OFF_16M, &orig_v0_16)?;
-        write_marker(&vdev1, OFF_0M, &orig_v1_0)?;
-        write_marker(&vdev1, OFF_16M, &orig_v1_16)?;
-        flush_bufs(&vdev0)?;
-        flush_bufs(&vdev1)?;
+        write_odirect_marker(&f_v0, OFF_4M, &orig_v0_4)?;
+        write_odirect_marker(&f_v0, OFF_16M, &orig_v0_16)?;
+        write_odirect_marker(&f_v1, OFF_4M, &orig_v1_4)?;
+        write_odirect_marker(&f_v1, OFF_16M, &orig_v1_16)?;
 
-        let degraded_v0_0 = deterministic_payload(0x61, 1, MARKER_LEN);
+        let degraded_v0_4 = deterministic_payload(0x61, 1, MARKER_LEN);
         let followup_v0_20 = deterministic_payload(0x62, 20, MARKER_LEN);
         let followup_v1_20 = deterministic_payload(0x63, 20, MARKER_LEN);
 
@@ -1261,10 +1285,10 @@ fn dm_hung_drive_liveness_and_timeout_degrade() -> Result<()> {
             let guard = arr.dm_p0.suspend_noflush_nolockfs(arr.s_p0)?;
 
             let (tx, rx) = mpsc::channel::<Result<()>>();
-            let v0_clone = vdev0.clone();
-            let payload = degraded_v0_0.clone();
+            let f_v0_clone = f_v0.try_clone()?;
+            let payload = degraded_v0_4.clone();
             let writer = std::thread::spawn(move || {
-                let _ = tx.send(write_marker(&v0_clone, OFF_0M, &payload));
+                let _ = tx.send(write_odirect_marker(&f_v0_clone, OFF_4M, &payload));
             });
 
             wait_member_inflight(&sock, "parity-0", Duration::from_secs(10))?;
@@ -1276,22 +1300,19 @@ fn dm_hung_drive_liveness_and_timeout_degrade() -> Result<()> {
             let d0_reads_before = member_dev_reads(&sock, "data-0")?;
             let t0 = Instant::now();
 
-            // Read vdev0 at 16 MiB via O_DIRECT (bypasses page cache without
-            // calling BLKFLSBUF on vdev0, which has an active writeback at 0 MiB).
-            let got_v0_16 = read_dev_odirect(&vdev0, OFF_16M, MARKER_LEN)?;
+            // Read both vdevs over the pre-opened O_DIRECT fds (no open/close
+            // during dm-suspend, no BLKFLSBUF contention with active write).
+            let got_v0_16 = read_odirect_marker(&f_v0, OFF_16M, MARKER_LEN)?;
             ensure!(
                 got_v0_16 == orig_v0_16,
                 "Part 2: vdev0 read at 16 MiB mismatch while dm_p0 suspended"
             );
-
-            // vdev1 has no in-flight write, so read_marker_flushed cannot
-            // contend with any writeback page.
             ensure!(
-                read_marker_flushed(&vdev1, OFF_0M, MARKER_LEN)? == orig_v1_0,
-                "Part 2: vdev1 read at 0 MiB mismatch while dm_p0 suspended"
+                read_odirect_marker(&f_v1, OFF_4M, MARKER_LEN)? == orig_v1_4,
+                "Part 2: vdev1 read at 4 MiB mismatch while dm_p0 suspended"
             );
             ensure!(
-                read_marker_flushed(&vdev1, OFF_16M, MARKER_LEN)? == orig_v1_16,
+                read_odirect_marker(&f_v1, OFF_16M, MARKER_LEN)? == orig_v1_16,
                 "Part 2: vdev1 read at 16 MiB mismatch while dm_p0 suspended"
             );
 
@@ -1330,25 +1351,27 @@ fn dm_hung_drive_liveness_and_timeout_degrade() -> Result<()> {
                 Duration::from_secs(15),
             )?;
 
-            let got_v0_0 = read_marker_flushed(&vdev0, OFF_0M, MARKER_LEN)?;
+            let got_v0_4 = read_odirect_marker(&f_v0, OFF_4M, MARKER_LEN)?;
             ensure!(
-                got_v0_0 == degraded_v0_0,
-                "Part 2: vdev0 at 0 MiB must equal degraded_v0_0 after parity-0 degrade"
+                got_v0_4 == degraded_v0_4,
+                "Part 2: vdev0 at 4 MiB must equal degraded_v0_4 after parity-0 degrade"
             );
 
             // Follow-up degraded writes + reads on both vdev0 and vdev1.
-            write_marker(&vdev0, OFF_20M, &followup_v0_20)?;
+            write_odirect_marker(&f_v0, OFF_20M, &followup_v0_20)?;
             ensure!(
-                read_marker_flushed(&vdev0, OFF_20M, MARKER_LEN)? == followup_v0_20,
+                read_odirect_marker(&f_v0, OFF_20M, MARKER_LEN)? == followup_v0_20,
                 "Part 2: degraded follow-up write/read on vdev0 at 20 MiB mismatch"
             );
-            write_marker(&vdev1, OFF_20M, &followup_v1_20)?;
+            write_odirect_marker(&f_v1, OFF_20M, &followup_v1_20)?;
             ensure!(
-                read_marker_flushed(&vdev1, OFF_20M, MARKER_LEN)? == followup_v1_20,
+                read_odirect_marker(&f_v1, OFF_20M, MARKER_LEN)? == followup_v1_20,
                 "Part 2: degraded follow-up write/read on vdev1 at 20 MiB mismatch"
             );
         }
 
+        drop(f_v0);
+        drop(f_v1);
         let dev_ids = daemon.dev_ids();
         daemon.stop()?;
         wait_devices_gone(&dev_ids, Duration::from_secs(15));
