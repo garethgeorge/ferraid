@@ -305,101 +305,111 @@ pub(crate) fn probe_device(path: &Path) -> ProbedDevice {
     )
 }
 
+/// Target domain hashed into a stateless plan anti-TOCTOU fingerprint.
+pub enum FingerprintTarget<'a> {
+    Devices(&'a [&'a InspectedDevice]),
+    Member { action: &'a str, member_guid: Guid },
+    MissingPath(&'a Path),
+}
+
 /// Deterministic 32-char lowercase hex XXH3-128 fingerprint over pool identity,
-/// `config_seqno`, optional resolved target member `(action_tag, member_guid)`,
-/// optional missing path sentinel, and sorted deduplicated [`InspectedDevice`]
-/// identities/signatures/mounts/holders. Never hashes freshly generated GPT UUIDs.
-pub fn fingerprint_inspected(
+/// `config_seqno`, and [`FingerprintTarget`]. Never hashes freshly generated
+/// GPT UUIDs.
+pub fn fingerprint_plan(
     pool_guid: Option<Guid>,
     config_seqno: u64,
-    action_member: Option<(&str, Guid)>,
-    missing_path: Option<&Path>,
-    devices: &[&InspectedDevice],
+    target: FingerprintTarget<'_>,
 ) -> String {
-    let mut sorted: Vec<&InspectedDevice> = devices.to_vec();
-    sorted.sort_by(|a, b| {
-        a.identity
-            .key
-            .cmp(&b.identity.key)
-            .then_with(|| a.path.cmp(&b.path))
-    });
-    sorted.dedup_by(|a, b| a.identity.key == b.identity.key);
+    use std::os::unix::ffi::OsStrExt;
 
     let mut hasher = Xxh3::new();
-    hasher.update(b"ferraid-plan-fp\0");
-    if let Some(g) = pool_guid {
-        hasher.update(&g.0);
-    } else {
-        hasher.update(&[0u8; 16]);
+    hasher.update(b"ferraid-plan-fp-v2\0");
+    match pool_guid {
+        Some(g) => {
+            hasher.update(&[1u8]);
+            hasher.update(&g.0);
+        }
+        None => hasher.update(&[0u8]),
     }
     hasher.update(&config_seqno.to_le_bytes());
 
-    match action_member {
-        Some((tag, member_guid)) => {
+    match target {
+        FingerprintTarget::Devices(devices) => {
             hasher.update(&[1u8]);
-            hash_str(&mut hasher, tag);
+            let mut sorted: Vec<&InspectedDevice> = devices.to_vec();
+            sorted.sort_by(|a, b| {
+                a.identity
+                    .key
+                    .cmp(&b.identity.key)
+                    .then_with(|| a.path.cmp(&b.path))
+            });
+            sorted.dedup_by(|a, b| a.identity.key == b.identity.key);
+            hasher.update(&(sorted.len() as u64).to_le_bytes());
+            for dev in sorted {
+                match dev.identity.key {
+                    DeviceKey::Block(maj, min) => {
+                        hasher.update(&[1u8]);
+                        hasher.update(&maj.to_le_bytes());
+                        hasher.update(&min.to_le_bytes());
+                    }
+                    DeviceKey::File(d, i) => {
+                        hasher.update(&[2u8]);
+                        hasher.update(&d.to_le_bytes());
+                        hasher.update(&i.to_le_bytes());
+                    }
+                }
+                hasher.update(&dev.identity.len_bytes.to_le_bytes());
+                hasher.update(&dev.identity.logical_bs.to_le_bytes());
+                hasher.update(&[u8::from(dev.identity.is_partition)]);
+
+                let mut sigs: Vec<String> =
+                    dev.signatures.iter().map(ToString::to_string).collect();
+                sigs.sort();
+                sigs.dedup();
+                hasher.update(&(sigs.len() as u64).to_le_bytes());
+                for s in &sigs {
+                    hash_str(&mut hasher, s);
+                }
+
+                let mut mounts: Vec<&VdevMount> = dev.mounts.iter().collect();
+                mounts.sort_by(|a, b| {
+                    a.mountpoint
+                        .cmp(&b.mountpoint)
+                        .then_with(|| a.fstype.cmp(&b.fstype))
+                        .then_with(|| a.read_only.cmp(&b.read_only))
+                        .then_with(|| a.source.cmp(&b.source))
+                });
+                mounts.dedup();
+                hasher.update(&(mounts.len() as u64).to_le_bytes());
+                for m in mounts {
+                    hash_str(&mut hasher, &m.mountpoint);
+                    hash_str(&mut hasher, &m.fstype);
+                    hasher.update(&[u8::from(m.read_only)]);
+                    hash_str(&mut hasher, &m.source);
+                }
+
+                let mut holders: Vec<&str> = dev.holders.iter().map(String::as_str).collect();
+                holders.sort();
+                holders.dedup();
+                hasher.update(&(holders.len() as u64).to_le_bytes());
+                for h in holders {
+                    hash_str(&mut hasher, h);
+                }
+            }
+        }
+        FingerprintTarget::Member {
+            action,
+            member_guid,
+        } => {
+            hasher.update(&[2u8]);
+            hash_str(&mut hasher, action);
             hasher.update(&member_guid.0);
         }
-        None => hasher.update(&[0u8]),
-    }
-    match missing_path {
-        Some(path) => {
-            hasher.update(&[1u8]);
-            let s = path.to_string_lossy();
-            hash_str(&mut hasher, &s);
-        }
-        None => hasher.update(&[0u8]),
-    }
-
-    hasher.update(&(sorted.len() as u64).to_le_bytes());
-    for dev in sorted {
-        match dev.identity.key {
-            DeviceKey::Block(maj, min) => {
-                hasher.update(&[1u8]);
-                hasher.update(&maj.to_le_bytes());
-                hasher.update(&min.to_le_bytes());
-            }
-            DeviceKey::File(d, i) => {
-                hasher.update(&[2u8]);
-                hasher.update(&d.to_le_bytes());
-                hasher.update(&i.to_le_bytes());
-            }
-        }
-        hasher.update(&dev.identity.len_bytes.to_le_bytes());
-        hasher.update(&dev.identity.logical_bs.to_le_bytes());
-        hasher.update(&[u8::from(dev.identity.is_partition)]);
-
-        let mut sigs: Vec<String> = dev.signatures.iter().map(ToString::to_string).collect();
-        sigs.sort();
-        sigs.dedup();
-        hasher.update(&(sigs.len() as u64).to_le_bytes());
-        for s in &sigs {
-            hash_str(&mut hasher, s);
-        }
-
-        let mut mounts: Vec<&VdevMount> = dev.mounts.iter().collect();
-        mounts.sort_by(|a, b| {
-            a.mountpoint
-                .cmp(&b.mountpoint)
-                .then_with(|| a.fstype.cmp(&b.fstype))
-                .then_with(|| a.read_only.cmp(&b.read_only))
-                .then_with(|| a.source.cmp(&b.source))
-        });
-        mounts.dedup();
-        hasher.update(&(mounts.len() as u64).to_le_bytes());
-        for m in mounts {
-            hash_str(&mut hasher, &m.mountpoint);
-            hash_str(&mut hasher, &m.fstype);
-            hasher.update(&[u8::from(m.read_only)]);
-            hash_str(&mut hasher, &m.source);
-        }
-
-        let mut holders: Vec<&str> = dev.holders.iter().map(String::as_str).collect();
-        holders.sort();
-        holders.dedup();
-        hasher.update(&(holders.len() as u64).to_le_bytes());
-        for h in holders {
-            hash_str(&mut hasher, h);
+        FingerprintTarget::MissingPath(path) => {
+            hasher.update(&[3u8]);
+            let bytes = path.as_os_str().as_bytes();
+            hasher.update(&(bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
         }
     }
 
@@ -980,6 +990,150 @@ mod tests {
     use crate::test_support::temp_disk;
     use std::fs::OpenOptions;
     use std::os::unix::fs::FileExt;
+
+    #[test]
+    fn fingerprint_plan_determinism_dedup_and_domain_separation() {
+        use crate::disk::device::BackingIdentity;
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let make_dev =
+            |path: &str, key: DeviceKey, len: u64, lbs: u32, is_part: bool| InspectedDevice {
+                path: PathBuf::from(path),
+                identity: BackingIdentity {
+                    is_block: matches!(key, DeviceKey::Block(..)),
+                    is_partition: is_part,
+                    len_bytes: len,
+                    logical_bs: lbs,
+                    physical_bs: lbs,
+                    key,
+                    dev_num: (8, 0),
+                },
+                signatures: vec![
+                    ForeignSignature::Lvm2Pv,
+                    ForeignSignature::Mbr { protective: true },
+                ],
+                summary: classify_signatures(&[]),
+                mounts: vec![
+                    VdevMount {
+                        mountpoint: "/mnt/b".into(),
+                        fstype: "ext4".into(),
+                        read_only: false,
+                        source: "/dev/sdb".into(),
+                    },
+                    VdevMount {
+                        mountpoint: "/mnt/a".into(),
+                        fstype: "xfs".into(),
+                        read_only: true,
+                        source: "/dev/sda".into(),
+                    },
+                ],
+                holders: vec!["8:1:dm-1".into(), "8:0:dm-0".into()],
+            };
+
+        let g1 = Guid([0x11; 16]);
+        let g2 = Guid([0x22; 16]);
+        let d0 = make_dev("/dev/sda", DeviceKey::Block(8, 0), 1024, 512, false);
+        let d1 = make_dev("/dev/sdb", DeviceKey::Block(8, 16), 2048, 4096, false);
+
+        // Permuted device order, signature order, mount order, and holder order hash identically.
+        let mut d0_perm = d0.clone();
+        d0_perm.signatures.reverse();
+        d0_perm.mounts.reverse();
+        d0_perm.holders.reverse();
+        let fp_a = fingerprint_plan(Some(g1), 7, FingerprintTarget::Devices(&[&d0, &d1]));
+        let fp_b = fingerprint_plan(Some(g1), 7, FingerprintTarget::Devices(&[&d1, &d0_perm]));
+        assert_eq!(fp_a.len(), 32);
+        assert_eq!(fp_a, fp_b);
+
+        // Canonical DeviceKey dedup: duplicate alias path collapses to the same hash.
+        let mut d0_alias = d0.clone();
+        d0_alias.path = PathBuf::from("/dev/disk/by-id/ata-DISK0");
+        assert_eq!(
+            fingerprint_plan(Some(g1), 7, FingerprintTarget::Devices(&[&d0])),
+            fingerprint_plan(Some(g1), 7, FingerprintTarget::Devices(&[&d0, &d0_alias]))
+        );
+
+        // Sensitivity to device identity fields (len_bytes, logical_bs, is_partition).
+        let base_single = fingerprint_plan(Some(g1), 7, FingerprintTarget::Devices(&[&d0]));
+        let mut d0_len = d0.clone();
+        d0_len.identity.len_bytes += 512;
+        assert_ne!(
+            base_single,
+            fingerprint_plan(Some(g1), 7, FingerprintTarget::Devices(&[&d0_len]))
+        );
+        let mut d0_lbs = d0.clone();
+        d0_lbs.identity.logical_bs = 4096;
+        assert_ne!(
+            base_single,
+            fingerprint_plan(Some(g1), 7, FingerprintTarget::Devices(&[&d0_lbs]))
+        );
+        let mut d0_part = d0.clone();
+        d0_part.identity.is_partition = true;
+        assert_ne!(
+            base_single,
+            fingerprint_plan(Some(g1), 7, FingerprintTarget::Devices(&[&d0_part]))
+        );
+
+        // Sensitivity to pool_guid (including None vs Some(all-zero)) and config_seqno.
+        assert_ne!(
+            fingerprint_plan(None, 7, FingerprintTarget::Devices(&[])),
+            fingerprint_plan(Some(Guid([0; 16])), 7, FingerprintTarget::Devices(&[]))
+        );
+        assert_ne!(
+            fingerprint_plan(Some(g1), 7, FingerprintTarget::Devices(&[])),
+            fingerprint_plan(Some(g2), 7, FingerprintTarget::Devices(&[]))
+        );
+        assert_ne!(
+            fingerprint_plan(Some(g1), 7, FingerprintTarget::Devices(&[])),
+            fingerprint_plan(Some(g1), 8, FingerprintTarget::Devices(&[]))
+        );
+
+        // Sensitivity to Member action and member_guid.
+        let fp_mem = fingerprint_plan(
+            Some(g1),
+            7,
+            FingerprintTarget::Member {
+                action: "disk_fail",
+                member_guid: g1,
+            },
+        );
+        assert_ne!(
+            fp_mem,
+            fingerprint_plan(
+                Some(g1),
+                7,
+                FingerprintTarget::Member {
+                    action: "disk_remove",
+                    member_guid: g1,
+                },
+            )
+        );
+        assert_ne!(
+            fp_mem,
+            fingerprint_plan(
+                Some(g1),
+                7,
+                FingerprintTarget::Member {
+                    action: "disk_fail",
+                    member_guid: g2,
+                },
+            )
+        );
+
+        // Distinct non-UTF-8 OsStr byte sequences produce distinct hashes.
+        let p_fe = Path::new(OsStr::from_bytes(b"/dev/disk-\xfe"));
+        let p_ff = Path::new(OsStr::from_bytes(b"/dev/disk-\xff"));
+        let fp_miss_fe = fingerprint_plan(Some(g1), 7, FingerprintTarget::MissingPath(p_fe));
+        let fp_miss_ff = fingerprint_plan(Some(g1), 7, FingerprintTarget::MissingPath(p_ff));
+        assert_ne!(fp_miss_fe, fp_miss_ff);
+
+        // Cross-variant domain separation (Devices(&[]) vs Member vs MissingPath).
+        let fp_empty = fingerprint_plan(Some(g1), 7, FingerprintTarget::Devices(&[]));
+        assert_ne!(fp_empty, fp_mem);
+        assert_ne!(fp_empty, fp_miss_fe);
+        assert_ne!(fp_mem, fp_miss_fe);
+    }
 
     #[test]
     fn fingerprint_and_seqno_drift_return_stale_plan() {

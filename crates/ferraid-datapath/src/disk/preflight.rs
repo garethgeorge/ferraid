@@ -578,18 +578,30 @@ fn collect_related_mounts_and_holders_in(
     Ok((mounts, holders))
 }
 
-fn check_mounts_and_holders_with_roots(
+fn collect_mounts_and_holders_for_identity(
+    identity: &BackingIdentity,
+) -> Result<(Vec<VdevMount>, Vec<String>)> {
+    if !identity.is_block {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    collect_related_mounts_and_holders_in(
+        identity.dev_num.0,
+        identity.dev_num.1,
+        Path::new("/sys"),
+        Path::new(mountinfo::PROC_MOUNTINFO_PATH),
+    )
+}
+
+fn refuse_if_mounted_or_held(
     path: &Path,
-    major: u32,
-    minor: u32,
-    sysfs_root: &Path,
-    mountinfo_path: &Path,
+    dev_num: (u32, u32),
+    mounts: &[VdevMount],
+    holders: &[String],
 ) -> Result<()> {
-    let (mounts, holders) =
-        collect_related_mounts_and_holders_in(major, minor, sysfs_root, mountinfo_path)?;
+    let (major, minor) = dev_num;
     if let Some(first) = mounts.first() {
         return Err(PlanError::PreFlightFailed(format!(
-            "target {} (related block node {major}:{minor}) is currently mounted at '{}' (source '{}') \
+            "target {} (block {major}:{minor}) or related block node is currently mounted at '{}' (source '{}') \
              — unconditional safety refusal (cannot be overridden with --force)",
             path.display(),
             first.mountpoint,
@@ -609,33 +621,30 @@ fn check_mounts_and_holders_with_roots(
     Ok(())
 }
 
+fn check_mounts_and_holders_with_roots(
+    path: &Path,
+    major: u32,
+    minor: u32,
+    sysfs_root: &Path,
+    mountinfo_path: &Path,
+) -> Result<()> {
+    let (mounts, holders) =
+        collect_related_mounts_and_holders_in(major, minor, sysfs_root, mountinfo_path)?;
+    refuse_if_mounted_or_held(path, (major, minor), &mounts, &holders)
+}
+
 /// Unconditionally refuse if `inspected` (or any parent whole disk / child
 /// partition) is mounted in `/proc/self/mountinfo` or has active kernel
 /// holders under `/sys/dev/block/<maj>:<min>/holders/`.
 ///
 /// Never bypassable by `--force`.
 pub fn ensure_unmounted_and_unheld(inspected: &InspectedDevice) -> Result<()> {
-    let (major, minor) = inspected.identity.dev_num;
-    if let Some(first) = inspected.mounts.first() {
-        return Err(PlanError::PreFlightFailed(format!(
-            "target {} (related block node {major}:{minor}) is currently mounted at '{}' (source '{}') \
-             — unconditional safety refusal (cannot be overridden with --force)",
-            inspected.path.display(),
-            first.mountpoint,
-            first.source
-        ))
-        .into());
-    }
-    if !inspected.holders.is_empty() {
-        return Err(PlanError::PreFlightFailed(format!(
-            "target {} (block {major}:{minor}) has active kernel holder(s): {} \
-             (dm-crypt/LVM/mdraid/zfs/ublk) — unconditional safety refusal (cannot be overridden with --force)",
-            inspected.path.display(),
-            inspected.holders.join(", ")
-        ))
-        .into());
-    }
-    Ok(())
+    refuse_if_mounted_or_held(
+        &inspected.path,
+        inspected.identity.dev_num,
+        &inspected.mounts,
+        &inspected.holders,
+    )
 }
 
 /// Unconditionally refuse if `backing` (or any parent whole disk / child
@@ -714,16 +723,7 @@ pub fn inspect_backing(path: &Path, backing: BackingRef<'_>) -> Result<Inspected
         u64::from(identity.logical_bs),
     )?;
     let summary = classify_signatures(&signatures);
-    let (mounts, holders) = if identity.is_block {
-        collect_related_mounts_and_holders_in(
-            identity.dev_num.0,
-            identity.dev_num.1,
-            Path::new("/sys"),
-            Path::new(mountinfo::PROC_MOUNTINFO_PATH),
-        )?
-    } else {
-        (Vec::new(), Vec::new())
-    };
+    let (mounts, holders) = collect_mounts_and_holders_for_identity(&identity)?;
     Ok(InspectedDevice {
         path: path.to_path_buf(),
         identity,
@@ -909,15 +909,37 @@ pub fn assess_target_policy(
         });
     }
 
-    if !inspected.summary.is_blank {
-        if role == TargetRole::DataAdd && inspected.summary.is_adoptable_existing() && !opts.force {
-            let fstype = inspected
-                .summary
+    let summary = &inspected.summary;
+    let sig_summary = || {
+        inspected
+            .signatures
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    let outcome = if summary.is_blank {
+        if opts.adopt && opts.force {
+            Err(PlanError::PreFlightFailed(format!(
+                "{display_path}: --keep-existing-data and --force are mutually exclusive"
+            )))
+        } else {
+            Ok(match (role, opts.adopt) {
+                (TargetRole::DataAdd, true) => PlannedAction::AdoptZeroTouch,
+                (TargetRole::DataAdd, false) => PlannedAction::CreateFreshGpt,
+                (TargetRole::Parity | TargetRole::DataReplace, _) => PlannedAction::FormatTarget,
+            })
+        }
+    } else {
+        let adoptable_data = role == TargetRole::DataAdd && summary.is_adoptable_existing();
+        if adoptable_data && !opts.force {
+            let fstype = summary
                 .fs_sig
                 .as_ref()
                 .map(|fs| format!("{:?}", fs.kind).to_ascii_lowercase());
             impacts.push(PlanImpact::AdoptsExistingData {
-                device: display_path,
+                device: display_path.clone(),
                 fstype,
             });
             required.adopt = true;
@@ -937,113 +959,72 @@ pub fn assess_target_policy(
             }
             required.force = true;
         }
-    }
 
-    let outcome = evaluate_policy(
-        &inspected.path,
-        role,
-        opts,
-        &inspected.signatures,
-        &inspected.summary,
-    );
+        if opts.adopt && opts.force {
+            Err(PlanError::PreFlightFailed(format!(
+                "{display_path}: --keep-existing-data and --force are mutually exclusive"
+            )))
+        } else if opts.force {
+            Ok(match role {
+                TargetRole::DataAdd => PlannedAction::CreateFreshGpt,
+                TargetRole::Parity | TargetRole::DataReplace => PlannedAction::FormatTarget,
+            })
+        } else if summary.has_ferraid {
+            let detail = match role {
+                TargetRole::DataAdd => format!(
+                    "{display_path} contains existing Ferraid member metadata ({}); \
+                     refusing without --force",
+                    sig_summary()
+                ),
+                TargetRole::Parity => format!(
+                    "{display_path} contains existing Ferraid member metadata ({}); \
+                     refusing parity target without --force",
+                    sig_summary()
+                ),
+                TargetRole::DataReplace => format!(
+                    "{display_path} contains existing Ferraid member metadata ({}); \
+                     refusing replacement target without --force",
+                    sig_summary()
+                ),
+            };
+            Err(PlanError::ForeignMember {
+                device: inspected.path.clone(),
+                detail,
+            })
+        } else if role == TargetRole::DataAdd && opts.adopt {
+            if adoptable_data {
+                Ok(PlannedAction::AdoptZeroTouch)
+            } else {
+                Err(PlanError::PreFlightFailed(format!(
+                    "{display_path} contains signature(s) incompatible with --keep-existing-data ({}); \
+                     refusing adoption (pass --force to wipe instead)",
+                    sig_summary()
+                )))
+            }
+        } else {
+            let msg = match role {
+                TargetRole::DataAdd => format!(
+                    "{display_path} is not blank (found: {}); pass --keep-existing-data for adoption \
+                     or --force to wipe",
+                    sig_summary()
+                ),
+                TargetRole::Parity => format!(
+                    "{display_path} is not blank (found: {}); refusing parity target without --force",
+                    sig_summary()
+                ),
+                TargetRole::DataReplace => format!(
+                    "{display_path} is not blank (found: {}); refusing replacement target without --force",
+                    sig_summary()
+                ),
+            };
+            Err(PlanError::PreFlightFailed(msg))
+        }
+    };
+
     TargetAssessment {
         impacts,
         required,
         outcome,
-    }
-}
-
-fn evaluate_policy(
-    path: &Path,
-    role: TargetRole,
-    opts: PreflightOpts,
-    signatures: &[ForeignSignature],
-    summary: &SignatureSummary,
-) -> Result<PlannedAction, PlanError> {
-    if opts.adopt && opts.force {
-        return Err(PlanError::PreFlightFailed(format!(
-            "{}: --keep-existing-data and --force are mutually exclusive",
-            path.display()
-        )));
-    }
-
-    let sig_summary = || {
-        signatures
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-
-    match role {
-        TargetRole::DataAdd => {
-            if summary.is_blank {
-                if opts.adopt {
-                    Ok(PlannedAction::AdoptZeroTouch)
-                } else {
-                    Ok(PlannedAction::CreateFreshGpt)
-                }
-            } else if summary.has_ferraid {
-                if opts.force {
-                    Ok(PlannedAction::CreateFreshGpt)
-                } else {
-                    Err(PlanError::ForeignMember {
-                        device: path.to_path_buf(),
-                        detail: format!(
-                            "{} contains existing Ferraid member metadata ({}); \
-                             refusing without --force",
-                            path.display(),
-                            sig_summary()
-                        ),
-                    })
-                }
-            } else if opts.adopt {
-                if !summary.is_adoptable_existing() {
-                    return Err(PlanError::PreFlightFailed(format!(
-                        "{} contains signature(s) incompatible with --keep-existing-data ({}); \
-                         refusing adoption (pass --force to wipe instead)",
-                        path.display(),
-                        sig_summary()
-                    )));
-                }
-                Ok(PlannedAction::AdoptZeroTouch)
-            } else if opts.force {
-                Ok(PlannedAction::CreateFreshGpt)
-            } else {
-                Err(PlanError::PreFlightFailed(format!(
-                    "{} is not blank (found: {}); pass --keep-existing-data for adoption \
-                     or --force to wipe",
-                    path.display(),
-                    sig_summary()
-                )))
-            }
-        }
-        TargetRole::Parity | TargetRole::DataReplace => {
-            let target_noun = if matches!(role, TargetRole::Parity) {
-                "parity"
-            } else {
-                "replacement"
-            };
-            if summary.is_blank || opts.force {
-                Ok(PlannedAction::FormatTarget)
-            } else if summary.has_ferraid {
-                Err(PlanError::ForeignMember {
-                    device: path.to_path_buf(),
-                    detail: format!(
-                        "{} contains existing Ferraid member metadata ({}); \
-                         refusing {target_noun} target without --force",
-                        path.display(),
-                        sig_summary()
-                    ),
-                })
-            } else {
-                Err(PlanError::PreFlightFailed(format!(
-                    "{} is not blank (found: {}); refusing {target_noun} target without --force",
-                    path.display(),
-                    sig_summary()
-                )))
-            }
-        }
     }
 }
 
@@ -1084,16 +1065,7 @@ pub(crate) fn preflight_locked_with_signatures<M: AccessKind>(
     opts: PreflightOpts,
 ) -> Result<VerifiedTarget<M>> {
     let identity = backing.identity();
-    let (mounts, holders) = if identity.is_block {
-        collect_related_mounts_and_holders_in(
-            identity.dev_num.0,
-            identity.dev_num.1,
-            Path::new("/sys"),
-            Path::new(mountinfo::PROC_MOUNTINFO_PATH),
-        )?
-    } else {
-        (Vec::new(), Vec::new())
-    };
+    let (mounts, holders) = collect_mounts_and_holders_for_identity(&identity)?;
     let summary = classify_signatures(&signatures);
     let inspected = InspectedDevice {
         path: path.to_path_buf(),
@@ -1495,6 +1467,59 @@ mod tests {
                 .any(|i| matches!(i, PlanImpact::MountedVdev { .. }))
         );
         assert!(ensure_unmounted_and_unheld(&mounted).is_err());
+
+        // Mounted non-blank adoptable disk emits BOTH MountedVdev AND
+        // AdoptsExistingData (unforced) or ForeignSignature (forced).
+        let xfs_sig = vec![ForeignSignature::Filesystem(FsSignature {
+            kind: FsKind::Xfs,
+            uuid: "11111111-2222-3333-4444-555555555555".into(),
+        })];
+        let mut mounted_xfs = mounted.clone();
+        mounted_xfs.summary = classify_signatures(&xfs_sig);
+        mounted_xfs.signatures = xfs_sig;
+        let xfs_adopt =
+            assess_target_policy(&mounted_xfs, TargetRole::DataAdd, PreflightOpts::default());
+        assert!(
+            xfs_adopt
+                .impacts
+                .iter()
+                .any(|i| matches!(i, PlanImpact::MountedVdev { .. }))
+        );
+        assert!(
+            xfs_adopt
+                .impacts
+                .iter()
+                .any(|i| matches!(i, PlanImpact::AdoptsExistingData { .. }))
+        );
+        assert!(xfs_adopt.required.adopt && !xfs_adopt.required.force);
+        let xfs_force = assess_target_policy(
+            &mounted_xfs,
+            TargetRole::DataAdd,
+            PreflightOpts {
+                adopt: false,
+                force: true,
+            },
+        );
+        assert!(
+            xfs_force
+                .impacts
+                .iter()
+                .any(|i| matches!(i, PlanImpact::MountedVdev { .. }))
+        );
+        assert!(
+            xfs_force
+                .impacts
+                .iter()
+                .any(|i| matches!(i, PlanImpact::ForeignSignature { .. }))
+        );
+        assert!(
+            !xfs_force
+                .impacts
+                .iter()
+                .any(|i| matches!(i, PlanImpact::AdoptsExistingData { .. }))
+        );
+        assert!(xfs_force.required.force && !xfs_force.required.adopt);
+
         let mut held = mounted;
         held.mounts.clear();
         held.holders.push("8:1:dm-0".into());

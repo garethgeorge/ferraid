@@ -217,7 +217,7 @@ impl BackingInner {
 pub struct BackingRef<'a>(&'a BackingInner);
 
 impl<'a> BackingRef<'a> {
-    pub fn as_file(self) -> &'a File {
+    pub(crate) fn as_file(self) -> &'a File {
         self.0.as_file()
     }
 
@@ -251,7 +251,8 @@ impl<'a> BackingRef<'a> {
 
     /// Clone fd into a [`FileDev`] (the kernel enforces `O_RDONLY` on handles
     /// borrowed from [`InspectBacking`]).
-    pub fn clone_file_dev(self) -> Result<FileDev> {
+    #[allow(dead_code)] // Consumed by Wave 2 inspect_device_pool_owners.
+    pub(crate) fn clone_file_dev(self) -> Result<FileDev> {
         self.0.clone_file_dev("backing")
     }
 }

@@ -6,13 +6,20 @@ use ferraid_core::config_store::{
     CommitPhase, ConfigMirror, DecodedConfigPage, ReplicaId, read_best,
 };
 use ferraid_core::file_dev::FileDev;
-use ferraid_core::meta::{ArrayMeta, Guid, MemberRole, MemberState, MetaPartUuid, PoolGuid};
+use ferraid_core::meta::{
+    ArrayMeta, Guid, MemberMeta, MemberRole, MemberState, MetaPartUuid, PoolGuid,
+};
 
 use super::backing_store::BackingStore;
 use super::{AssembleError, OpenPoolOptions};
-use crate::disk::device::{AccessMode, DeviceKey, device_key_for, open_inspect_backing};
+use crate::disk::device::{
+    AccessMode, DEFAULT_PARTUUID_DIR, DeviceKey, device_key_for, is_block_partition,
+    open_inspect_backing, verified_kernel_partition,
+};
 use crate::disk::host_config::{CONFIG_IMG_FILENAME, resolve_host_config_dirs};
-use crate::disk::identity_bind::{self, BindResult, CandidateDevice, bind_array_members};
+use crate::disk::identity_bind::{
+    self, BindResult, CandidateDevice, bind_array_members, is_disallowed_gpt_type_for_role,
+};
 use crate::disk::probe::{ProbeOptions, ProbedConfigSlice, ProbedDisk};
 use crate::disk::select::{
     PoolLocality, SelectPoolOptions, SelectedPool, classify_pool_locality, select_pool,
@@ -114,12 +121,54 @@ pub(super) fn phase1_inspect_pool(
     })
 }
 
+/// Pure lockless lookup of a kernel partition leaf matching `m.part_uuid` under
+/// `/dev/disk/by-partuuid`, verifying GPT type compatibility for `m.role()`.
+pub(super) fn resolve_partition_leaf_for_member(
+    m: &MemberMeta,
+) -> Option<(PathBuf, DeviceKey, (u32, u32))> {
+    let by_pu_path = std::path::Path::new(DEFAULT_PARTUUID_DIR).join(m.part_uuid.to_string());
+    let canon = std::fs::canonicalize(&by_pu_path).ok()?;
+    if !is_block_partition(&canon) {
+        return None;
+    }
+    let md = std::fs::metadata(&canon).ok()?;
+    let (key, dev_num, true) = device_key_for(&md)? else {
+        return None;
+    };
+    let id = verified_kernel_partition(dev_num, None, Some(m.part_uuid.into())).ok()?;
+    if is_disallowed_gpt_type_for_role(m.role(), &id.gpt_type_guid) {
+        return None;
+    }
+    Some((canon, key, dev_num))
+}
+
+/// Reject standalone kernel metadata partition leaves for active config slices
+/// (shared between `inspect_pool_readonly` and `open_pool_locked`).
+pub(super) fn reject_standalone_meta_partition_leaf(
+    disks: &[ProbedDisk],
+    rep: &ProbedConfigSlice,
+) -> Result<()> {
+    if disks.iter().any(|d| d.key == rep.key && d.is_partition) {
+        return Err(AssembleError::InvalidMemberBacking {
+            detail: format!(
+                "standalone metadata partition leaf {} is unsupported; use whole disks or --config-placement host",
+                rep.path.display()
+            ),
+        }
+        .into());
+    }
+    Ok(())
+}
+
 /// Strictly lockless read-only pool inspection (zero `flock`, zero `O_EXCL`,
 /// zero host `config.img` creation).
 ///
-/// Mirrors `allow_foreign`, `allow_bind_errors || devices.is_empty()`, and
-/// P2-only member presence under `allow_missing_payloads`.
+/// Mirrors `allow_foreign`, `allow_bind_errors || devices.is_empty()`,
+/// standalone metadata partition rejection, auto-scanned partition-leaf
+/// lookup for `!has_config` members, and P2-only member presence under
+/// `allow_missing_payloads`.
 pub fn inspect_pool_readonly(devices: &[PathBuf], opts: &OpenPoolOptions) -> Result<InspectedPool> {
+    let auto_scanned = opts.auto_scan_when_empty && devices.is_empty();
     let snap = phase1_inspect_pool(devices, opts)?;
     if !snap.bind_res.is_ok() && !(opts.allow_bind_errors || devices.is_empty()) {
         return Err(AssembleError::IdentityBindFailed {
@@ -136,15 +185,15 @@ pub fn inspect_pool_readonly(devices: &[PathBuf], opts: &OpenPoolOptions) -> Res
         .filter(|m| m.state == MemberState::Ok)
         .filter_map(|m| m.meta_part_uuid)
         .collect();
-    let ok_reps_by_meta: BTreeMap<MetaPartUuid, &ProbedConfigSlice> = snap
-        .selected
-        .disk_config_slices
-        .iter()
-        .filter_map(|r| {
-            let mpu = r.part_uuid?;
-            ok_member_meta_uuids.contains(&mpu).then_some((mpu, r))
-        })
-        .collect();
+    let mut ok_reps_by_meta: BTreeMap<MetaPartUuid, &ProbedConfigSlice> = BTreeMap::new();
+    for rep in &snap.selected.disk_config_slices {
+        if let Some(mpu) = rep.part_uuid
+            && ok_member_meta_uuids.contains(&mpu)
+        {
+            reject_standalone_meta_partition_leaf(&snap.selected.disks, rep)?;
+            ok_reps_by_meta.insert(mpu, rep);
+        }
+    }
 
     let mut present_members = BTreeMap::new();
     for m in snap
@@ -154,6 +203,11 @@ pub fn inspect_pool_readonly(devices: &[PathBuf], opts: &OpenPoolOptions) -> Res
     {
         if let Some(binding) = snap.bind_res.binding_for(m.part_uuid.as_guid()) {
             present_members.insert(m.part_uuid.as_guid(), binding.candidate.path.clone());
+        } else if auto_scanned
+            && !m.has_config()
+            && let Some((canon, _, _)) = resolve_partition_leaf_for_member(m)
+        {
+            present_members.insert(m.part_uuid.as_guid(), canon);
         } else if opts.allow_missing_payloads
             && let Some(r) = m
                 .meta_part_uuid
@@ -260,6 +314,10 @@ fn phase1_allowed_disk_meta_uuids(
 /// [`open_inspect_backing`] (zero `flock`, zero `O_EXCL`, NEVER calls
 /// `create_or_ensure_config_img`) and run [`ConfigMirror::read_agree`] to
 /// determine the active `ArrayMeta` and `seqno`.
+///
+/// Exported for `ferraid-control`'s `ImportPoolOp::preview()` so foreign-pool
+/// dry-runs perform lockless torn-prepare consensus directly over on-disk
+/// Partition 2 replicas.
 pub fn phase1_lockless_consensus(
     array_guid: Guid,
     best_page: &DecodedConfigPage,

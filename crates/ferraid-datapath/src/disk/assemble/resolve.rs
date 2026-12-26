@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use anyhow::{Context, Result};
@@ -13,7 +13,10 @@ use ferraid_core::meta::{
 use super::backing_store::{
     BackingStore, SliceCoord, is_kernel_ebusy, is_lock_contention, slice_uring,
 };
-use super::phase1::{check_phase_drift, format_bind_errors, phase1_inspect_pool};
+use super::phase1::{
+    check_phase_drift, format_bind_errors, phase1_inspect_pool,
+    reject_standalone_meta_partition_leaf, resolve_partition_leaf_for_member,
+};
 use super::resume::collect_resume_candidates;
 #[cfg(test)]
 use super::run_phase1_after_hook;
@@ -21,13 +24,10 @@ use super::{
     AssembleError, MemberDisk, MirrorReplicaTag, OfflineDisk, OfflinePool, OpenMode,
     OpenPoolOptions, PoolAssembly,
 };
-use crate::disk::device::{
-    AccessMode, DEFAULT_PARTUUID_DIR, DeviceKey, device_key_for, is_block_partition,
-    resolve_parent_dev_num,
-};
+use crate::disk::device::{AccessMode, DeviceKey, device_key_for, resolve_parent_dev_num};
 use crate::disk::gpt::{FERRAID_INTENT_TYPE_GUID, FERRAID_META_TYPE_GUID};
 use crate::disk::host_config::{create_or_ensure_config_img, effective_intent_dir};
-use crate::disk::identity_bind::{self, CandidateDevice};
+use crate::disk::identity_bind::CandidateDevice;
 use crate::disk::intent_resolve::{
     ParityDiskAnchor, resolve_from_probed_disks, verify_intent_header_owner,
 };
@@ -96,27 +96,9 @@ fn try_open_partition_leaf_for_member(
     intent_access: AccessMode,
     store: &mut BackingStore,
 ) -> Result<Option<ResolvedCoords>> {
-    let by_pu_path = Path::new(DEFAULT_PARTUUID_DIR).join(m.part_uuid.to_string());
-    let Ok(canon) = std::fs::canonicalize(&by_pu_path) else {
+    let Some((canon, key, dev_num)) = resolve_partition_leaf_for_member(m) else {
         return Ok(None);
     };
-    if !is_block_partition(&canon) {
-        return Ok(None);
-    }
-    let Ok(md) = std::fs::metadata(&canon) else {
-        return Ok(None);
-    };
-    let Some((key, dev_num, true)) = device_key_for(&md) else {
-        return Ok(None);
-    };
-    let Ok(id) =
-        crate::disk::device::verified_kernel_partition(dev_num, None, Some(m.part_uuid.into()))
-    else {
-        return Ok(None);
-    };
-    if identity_bind::is_disallowed_gpt_type_for_role(m.role(), &id.gpt_type_guid) {
-        return Ok(None);
-    }
     let parent_dev_num = resolve_parent_dev_num(dev_num.0, dev_num.1);
     let (_, dev_len) = store.open_file_dev(key, &canon, payload_access, true)?;
     store.verify_claimed_slice(key, &canon, m.part_uuid.into(), 0, dev_len, None, true)?;
@@ -341,19 +323,7 @@ fn open_pool_locked(
         let Some(meta_uuid) = rep.part_uuid else {
             continue;
         };
-        if selected
-            .disks
-            .iter()
-            .any(|d| d.key == rep.key && d.is_partition)
-        {
-            return Err(AssembleError::InvalidMemberBacking {
-                detail: format!(
-                    "standalone metadata partition leaf {} is unsupported; use whole disks or --config-placement host",
-                    rep.path.display()
-                ),
-            }
-            .into());
-        }
+        reject_standalone_meta_partition_leaf(&selected.disks, rep)?;
         match store.slice_file_dev(
             rep.key,
             &rep.path,
