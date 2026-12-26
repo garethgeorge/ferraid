@@ -60,3 +60,6 @@ canary-offarray-fail-parity-on-intent-eio = []
 # Skips `parity_epoch` bump or validation on degraded R/W boot / intent open.
 # Deliberate bug for proving stale-parity epoch fencing tests are falsifiable.
 canary-stale-parity-epoch = []
+
+[lints]
+workspace = true

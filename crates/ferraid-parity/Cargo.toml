@@ -11,3 +11,6 @@ fearless_simd = { workspace = true }
 fearless_simd = { workspace = true, features = ["force_support_fallback"] }
 bolero = { workspace = true }
 rand = { workspace = true }
+
+[lints]
+workspace = true

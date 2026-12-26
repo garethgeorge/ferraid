@@ -30,3 +30,6 @@ rand_chacha = { workspace = true }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
 xxhash-rust = { workspace = true }
+
+[lints]
+workspace = true

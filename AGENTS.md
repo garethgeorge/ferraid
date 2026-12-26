@@ -51,7 +51,7 @@ The entire workspace targets **Linux** (all 9 crates build and test together via
 | Tier | Command | Where |
 |------|---------|-------|
 | Inner loop (fast workspace tests) | `cargo test` | `nix-shell` on Linux host (~44s warm; skips `#[ignore]` soaks & VM tests) |
-| Tier 1: Default gate | `just test` (alias: `just ci`) | `nix-shell` (~2.5–3 min warm / ~3.4 min cold `test-opt`; `fmt` + `clippy --all-targets` + `cargo test --workspace` + `test-opt` `sim-smoke` ~29–41s, `sim_soak` ~78s, `sim_pool_lifecycle`) |
+| Tier 1: Default gate | `just test` (alias: `just ci`) | `nix-shell` (~2.5–3 min warm / ~3.4 min cold `test-opt`; `fmt` + `clippy --all-targets` + `doc` + `cargo test --workspace` + `test-opt` `sim-smoke` ~29–41s, `sim_soak` ~78s, `sim_pool_lifecycle`) |
 | Parity C oracle (SIMD + scalar) | `just parity-test` | `nix-shell` (Intel ISA-L `BSD-3-Clause`) |
 | Tier 2a: Deep Fuzz (Bolero / libFuzzer) | `just fuzz` / `just fuzz-list` / `just fuzz-target` / `just fuzz-asan` / `just fuzz-explore` / `just fuzz-explore-asan` / `just fuzz-cov` / `just fuzz-reduce` / `just fuzz-novel` / `just fuzz-minimize` / `just fuzz-minimize-asan` | `nix-shell` (via `./scripts/bolero.sh`; all 14 byte targets + crate `prop_*` targets) |
 | Tier 2b: Deep Sim (Seeded `ChaCha8Rng`) | `just sim` / `just sim-smoke` / `just sim-explore` / `just sim-deep` / `just sim-repro <seed>` / `just sim-canaries` / `just sim-emit-seeds` | `nix-shell` (via `ferraid-sim` CLI + 8 falsifiability canaries) |

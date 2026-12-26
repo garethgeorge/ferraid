@@ -427,7 +427,7 @@ All development commands run inside `nix-shell` (`shell.nix`), except
 | Command | Tier | What it runs |
 |---|---|---|
 | `cargo test` | Inner loop (~44s warm) | Full Linux workspace fast tests (unit, matrix, contract, C-oracle, Bolero seed+PRNG replays, `prop_*`; skips `#[ignore]` soaks & VM tests) |
-| `just test` (alias: `just ci`) | Tier 1 (~2.5–3m warm / ~3.4m cold `test-opt`) | `cargo fmt --check`, `clippy --all-targets -D warnings`, `cargo test --workspace`, plus `test-opt` `sim-smoke` (~29–41s), `sim_soak` (~78s), and `sim_pool_lifecycle` |
+| `just test` (alias: `just ci`) | Tier 1 (~2.5–3m warm / ~3.4m cold `test-opt`) | `cargo fmt --check`, `clippy --all-targets -D warnings`, `just doc` (`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`), `cargo test --workspace`, plus `test-opt` `sim-smoke` (~29–41s), `sim_soak` (~78s), and `sim_pool_lifecycle` |
 | `just parity-test` | Tier 1 | `ferraid-parity` SIMD kernels validated against Intel ISA-L C oracle |
 | `just fuzz` | Tier 2a (Bolero) | All 14 Bolero byte targets via `./scripts/bolero.sh` (pure stable + ASan) |
 | `just fuzz-list [--pkg <pkg>]` | Tier 2a (Bolero) | List discovered Bolero `fuzz_*` / `prop_*` targets and their `__fuzz__` dirs |

@@ -22,3 +22,6 @@ canary-config-reuse-seqno = ["ferraid-core/canary-config-reuse-seqno"]
 canary-2pc-skip-prepare = ["ferraid-core/canary-2pc-skip-prepare"]
 canary-offarray-fail-parity-on-intent-eio = ["ferraid-core/canary-offarray-fail-parity-on-intent-eio"]
 canary-stale-parity-epoch = ["ferraid-core/canary-stale-parity-epoch"]
+
+[lints]
+workspace = true

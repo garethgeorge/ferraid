@@ -16,16 +16,20 @@ fmt-fix:
 clippy *args:
     cargo clippy --workspace --all-targets {{args}} -- -D warnings
 
+doc *args:
+    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps {{args}}
+
 parity-test:
     cargo test -p ferraid-parity
 
 # ---- Tier 1: Default Gate (~2.5-3 min warm / ~3.4 min cold test-opt) ---------
-# Runs fmt, clippy (all targets), full workspace debug tests (fast unit, matrix,
-# contract, C-oracle, 14 Bolero seed+PRNG replays, prop_* tests, 5 ferraid-test
-# host tests), plus optimized `test-opt` simulation smoke & soaks (zero
-# double-runs, at most 2 compiled profiles: dev + test-opt).
+# Runs fmt, clippy (all targets), doc (RUSTDOCFLAGS=-D warnings), full workspace
+# debug tests (fast unit, matrix, contract, C-oracle, 14 Bolero seed+PRNG
+# replays, prop_* tests, 5 ferraid-test host tests), plus optimized `test-opt`
+# simulation smoke & soaks (zero double-runs, at most 2 compiled profiles:
+# dev + test-opt).
 
-test: fmt clippy
+test: fmt clippy doc
     cargo test --workspace
     just sim-smoke
     cargo test --profile test-opt -p ferraid-sim --test sim_soak -- --ignored
