@@ -21,11 +21,24 @@ let
           cores = 4;
           diskSize = 16384;
           graphics = false;
+          msize = 512000;
+          qemu.networkingOptions = lib.mkForce [ "-nic" "none" ];
+          qemu.virtioKeyboard = false;
           sharedDirectories.repo = {
             source = repoDir;
             target = repoDir;
           };
         };
+
+        # Trim boot & I/O overhead for ephemeral test runs
+        nix.enable = false;
+        networking.useDHCP = false;
+        networking.firewall.enable = false;
+        systemd.oomd.enable = false;
+        services.logrotate.enable = false;
+        documentation.enable = false;
+        documentation.nixos.enable = false;
+        documentation.man.enable = false;
 
         # Kernel modules required by ferraid and ferraid-test
         boot.kernelModules = [
@@ -34,6 +47,8 @@ let
           "dm_flakey"
           "dm_dust"
           "dm_delay"
+          "dm_log_writes"
+          "virtio_scsi"
         ];
 
         # Keep boot quiet so test output on ttyS0 is clean
@@ -41,6 +56,7 @@ let
           "console=ttyS0"
           "quiet"
           "loglevel=3"
+          "audit=0"
         ];
 
         # Tools needed by ferraid-test conformance suites
@@ -81,7 +97,7 @@ let
           path = config.environment.systemPackages;
           script = ''
             mkdir -p /run/vmrun
-            if mount -t 9p -o trans=virtio,version=9p2000.L,msize=104857600 vmrun /run/vmrun 2>/dev/null; then
+            if mount -t 9p -o trans=virtio,version=9p2000.L,msize=512000 vmrun /run/vmrun 2>/dev/null; then
               if [ -f /run/vmrun/cmd.sh ]; then
                 set +e
                 bash /run/vmrun/cmd.sh
@@ -89,7 +105,7 @@ let
                 echo "$rc" > /run/vmrun/exit_code
                 sync
                 umount /run/vmrun || true
-                systemctl poweroff --no-block
+                ${pkgs.systemd}/bin/systemctl --force --force poweroff
                 exit 0
               fi
             fi

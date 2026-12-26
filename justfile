@@ -147,7 +147,7 @@ vm-run *args:
 conformance *args:
     ./nix/run-conformance.sh --profile core {{args}}
 
-# Device-mapper fault & lifecycle conformance (tests/dm_faults: 8 VM tests, ~3-5 min)
+# Device-mapper fault & lifecycle conformance (tests/dm_faults: 13 VM tests, ~3-5 min)
 conformance-faults *args:
     ./nix/run-conformance.sh --profile faults {{args}}
 
@@ -158,6 +158,18 @@ conformance-soak *args:
 # All VM conformance suites (core + faults + soak)
 conformance-all *args:
     ./nix/run-conformance.sh --profile all {{args}}
+
+# Host-orchestrated QEMU hardware-failure tests (powercut + QMP hotplug)
+conformance-qemu *args:
+    python3 ./nix/run-hardware-tests.py {{args}}
+
+# Multi-boot QEMU power-cord yank conformance (3 cold boots)
+conformance-powercut:
+    python3 ./nix/run-hardware-tests.py --scenario powercut
+
+# QMP virtio-scsi cable-yank & hot-replug conformance
+conformance-hotplug:
+    python3 ./nix/run-hardware-tests.py --scenario hotplug
 
 # ---- Coverage (opt-level = 0; skips sim_soak & dm_soak by default) -----------
 

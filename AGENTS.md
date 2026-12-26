@@ -55,7 +55,7 @@ The entire workspace targets **Linux** (all 9 crates build and test together via
 | Parity C oracle (SIMD + scalar) | `just parity-test` | `nix-shell` (Intel ISA-L `BSD-3-Clause`) |
 | Tier 2a: Deep Fuzz (Bolero / libFuzzer) | `just fuzz` / `just fuzz-list` / `just fuzz-target` / `just fuzz-asan` / `just fuzz-explore` / `just fuzz-explore-asan` / `just fuzz-cov` / `just fuzz-reduce` / `just fuzz-novel` / `just fuzz-minimize` / `just fuzz-minimize-asan` | `nix-shell` (via `./scripts/bolero.sh`; all 14 byte targets + crate `prop_*` targets) |
 | Tier 2b: Deep Sim (Seeded `ChaCha8Rng`) | `just sim` / `just sim-smoke` / `just sim-explore` / `just sim-deep` / `just sim-repro <seed>` / `just sim-canaries` / `just sim-emit-seeds` | `nix-shell` (via `ferraid-sim` CLI + 8 falsifiability canaries) |
-| Tier 3: Root VM conformance | `just conformance` / `just conformance-faults` / `just conformance-soak` / `just conformance-all` | Ephemeral NixOS KVM VM (`nix/vm.nix`), as root |
+| Tier 3: Root VM conformance | `just conformance` / `just conformance-faults` / `just conformance-soak` / `just conformance-all` / `just conformance-qemu` / `just conformance-powercut` / `just conformance-hotplug` | Ephemeral NixOS KVM VM (`nix/vm.nix`), as root (including QEMU `SIGKILL` multi-boot power-cord yank + QMP `virtio-scsi` hotplug) |
 | Coverage (`opt-level = 0`) | `just coverage` / `just coverage-full` | Host / combined Host + VM (skips `sim_soak` & `dm_soak` by default; pass `--include-soak` for `dm_soak`) |
 
 Regular fuzz and simulation testing is expected for changes to parity, metadata codecs, recovery, assembly, or config 2PC. Do most development with `cargo test` and `just test` on the Linux host — they exercise the full workspace and deterministic simulation without booting a VM.
@@ -116,6 +116,9 @@ crate.
     (`crates/ferraid-sim/tests/sim_canaries.rs`).
   - `dm_<scenario>`: root NixOS VM device-mapper fault/lifecycle/soak
     conformance tests (`crates/ferraid-test/tests/dm_faults/`, `dm_soak.rs`).
+  - `qemu_<scenario>`: host-orchestrated QEMU hardware conformance tests
+    (`crates/ferraid-test/tests/qemu_hardware.rs`, driven by
+    `nix/run-hardware-tests.py`).
   - **No ephemeral ticket/audit/doc prefixes:** strictly ban `p0_*`, `p1_10_*`,
     `f1_*`, `doc1_*`, etc. on `#[test]` functions; names must describe the
     tested behavior or invariant only.
@@ -152,9 +155,9 @@ crate.
   `WireResponse`, `RpcErrorCode`), status snapshots (`JobTerminalState`,
   required `VdevStatus.dref`), and `DiskRef`-keyed telemetry (`write_amp_x100`).
 - `ferraid-datapath` — Linux datapath & storage discovery: ublk passthrough and
-  array targets (keeps `ublk/ramdisk.rs` async lifecycle untouched; `handle_io` bounds-hardened), `io_uring` `UringDev` /
-  `MeteredUringDev`, `disk/{probe,select,assemble/,member_format/,gpt/,fs_atomic,intent_resolve,mountinfo,planner,pool_lock,rebuild_state,identity_bind,preflight,device,host_config,config_inspect}`
-  (with `PoolLockGuard` in `disk::pool_lock`), and
+  array targets (keeps `ublk/ramdisk.rs` async lifecycle untouched; `handle_io` bounds-hardened), `io_uring` `UringReactor` / `UringDev` /
+  `MeteredUringDev` (fixed 512-slot coordinator ring, CQE-draining `push_sqe` with `EBUSY` retry, transient `EAGAIN`/`EINTR`/`ENOMEM`/`EBUSY` classification, OS block/SCSI timeouts — no userspace `LinkTimeout`), `disk/{probe,select,assemble/,member_format/,gpt/,fs_atomic,intent_resolve,mountinfo,planner,pool_lock,rebuild_state,identity_bind,preflight,device,host_config,config_inspect}`
+  (with `PoolLockGuard` in `disk::pool_lock`, `fallocate` preallocation in `disk::fs_atomic`, and crash-safe GPT writes in `disk::gpt::codec` syncing Backup GPT before Primary GPT), and
   `coordinator/{boot,guest_io,jobs,mailbox,peek,replace,admin_ops,config}`.
 - `ferraid-control` — daemon service orchestration: `admin/{pool_create,pool_admin/}`,
   `control/{pool_service/,ipc/,errors,systemd}`, `serve <PoolGuid>` worker
@@ -176,5 +179,10 @@ crate.
   under `tests/__fuzz__/<target>/{corpus/,crashes/,dict}` (replayed
   automatically on every `cargo test`).
 - `ferraid-test` — root VM conformance harness (`ArrayRig`, `DaemonChild`/
-  `DaemonOpts`, `DmDevice`, `LoopDev`) and 3 VM conformance binaries
-  (`conformance`, `dm_faults`, `dm_soak`).
+  `DaemonOpts`, `DmDevice`, `LoopDev`, `log_writes.rs`) and 4 VM conformance
+  binaries (`conformance`, `dm_faults` including the 5 `dm_hardware.rs` tests:
+  `dm_log_writes_reordered_and_torn_xfs_ext4_crash_consistency`,
+  `dm_log_writes_4kn_crash_consistency`,
+  `dm_gpt_adopt_crash_consistency_via_log_writes`,
+  `dm_hung_drive_liveness_and_timeout_degrade`, and
+  `dm_multidisk_high_qd_uring_backpressure`; `dm_soak`; `qemu_hardware`).

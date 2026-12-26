@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$REPO_DIR"
 
 usage() {
@@ -88,22 +88,83 @@ if [ -z "${LIBCLANG_PATH:-}" ]; then
   fi
 fi
 
-cargo build -p ferraid-cli --bin ferraid
+CARGO_PROFILE="${FERRAID_CONFORMANCE_PROFILE:-test-opt}"
+if [ "$CARGO_PROFILE" = "dev" ]; then
+  profile_args=()
+else
+  profile_args=("--profile=$CARGO_PROFILE")
+fi
 
-build_json="$(mktemp "${TMPDIR:-/tmp}/ferraid-conformance-build.XXXXXX")"
-trap "rm -f $(printf '%q' "$build_json")" EXIT
-
-cargo test -p ferraid-test "${cargo_test_args[@]}" --no-run --message-format=json > "$build_json"
-
-exes_out="$(
-  python3 - "$build_json" <<'PYEOF'
-import json
-import os
+TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_DIR/target}"
+python3 - "$REPO_DIR" "$TARGET_DIR" <<'PYEOF'
+from pathlib import Path
 import sys
 
+repo_dir = Path(sys.argv[1]).resolve()
+target_dir = Path(sys.argv[2])
+if not target_dir.is_absolute():
+    target_dir = repo_dir / target_dir
+resolved = target_dir.resolve()
+if not resolved.is_relative_to(repo_dir):
+    sys.exit(
+        f"error: Cargo target directory ({resolved}) is outside REPO_DIR ({repo_dir}); "
+        f"the VM 9p 'repo' mount only exposes {repo_dir}"
+    )
+PYEOF
+
+bin_build_json="$(mktemp "${TMPDIR:-/tmp}/ferraid-bin-build.XXXXXX")"
+build_json="$(mktemp "${TMPDIR:-/tmp}/ferraid-conformance-build.XXXXXX")"
+trap "rm -f $(printf '%q %q' "$bin_build_json" "$build_json")" EXIT
+
+cargo build "${profile_args[@]}" -p ferraid-cli --bin ferraid --message-format=json > "$bin_build_json"
+
+ferraid_bin="$(
+  python3 - "$REPO_DIR" "$bin_build_json" <<'PYEOF'
+import json
+import os
+from pathlib import Path
+import sys
+
+repo_dir = Path(sys.argv[1]).resolve()
+found = None
+with open(sys.argv[2], "r", encoding="utf-8") as f:
+    for line in f:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if (
+            msg.get("reason") == "compiler-artifact"
+            and msg.get("target", {}).get("name") == "ferraid"
+            and "bin" in msg.get("target", {}).get("kind", [])
+        ):
+            exe = msg.get("executable")
+            if exe and os.path.isfile(exe) and os.access(exe, os.X_OK):
+                found = Path(exe).resolve()
+if found is None:
+    sys.exit("error: built ferraid binary not found in cargo build output")
+if not found.is_relative_to(repo_dir):
+    sys.exit(f"error: ferraid binary ({found}) is outside REPO_DIR ({repo_dir})")
+print(found)
+PYEOF
+)"
+
+cargo test "${profile_args[@]}" -p ferraid-test "${cargo_test_args[@]}" --no-run --message-format=json > "$build_json"
+
+exes_out="$(
+  python3 - "$REPO_DIR" "$build_json" <<'PYEOF'
+import json
+import os
+from pathlib import Path
+import sys
+
+repo_dir = Path(sys.argv[1]).resolve()
 seen = set()
 exes = []
-with open(sys.argv[1], "r", encoding="utf-8") as f:
+with open(sys.argv[2], "r", encoding="utf-8") as f:
     for line in f:
         line = line.strip()
         if not line:
@@ -119,9 +180,13 @@ with open(sys.argv[1], "r", encoding="utf-8") as f:
         if msg.get("target", {}).get("kind") != ["test"]:
             continue
         exe = msg.get("executable")
-        if exe and exe not in seen and os.path.isfile(exe) and os.access(exe, os.X_OK):
-            seen.add(exe)
-            exes.append(exe)
+        if exe and os.path.isfile(exe) and os.access(exe, os.X_OK):
+            resolved = str(Path(exe).resolve())
+            if not Path(resolved).is_relative_to(repo_dir):
+                sys.exit(f"error: test executable ({resolved}) is outside REPO_DIR ({repo_dir})")
+            if resolved not in seen:
+                seen.add(resolved)
+                exes.append(resolved)
 
 if not exes:
     sys.exit("error: no ferraid-test integration test executables found")
@@ -156,7 +221,6 @@ if [ "${#filter_args[@]}" -gt 0 ]; then
   fi
 fi
 
-ferraid_bin="$REPO_DIR/target/debug/ferraid"
 for exe in "${exes[@]}"; do
   bin_dir="$(dirname "$(dirname "$exe")")"
   if [ ! "$ferraid_bin" -ef "$bin_dir/ferraid" ]; then

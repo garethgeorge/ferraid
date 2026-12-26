@@ -760,8 +760,9 @@ pub fn write_gpt_to_slice(
     Ok(encoded.table)
 }
 
-/// Write a complete UEFI-compliant Protective MBR (LBA 0), Primary GPT
-/// (LBA 1..), and Backup GPT (last LBAs), then flush durably (`sync_data`).
+/// Write a complete UEFI-compliant Backup GPT (last LBAs), flush durably
+/// (`sync_data`), then write Primary GPT (LBA 1..), Protective MBR (LBA 0,
+/// skipped when already identical), and flush durably again (`sync_data`).
 pub fn write_gpt_layout(
     file: &File,
     dev_len: u64,
@@ -771,18 +772,31 @@ pub fn write_gpt_layout(
 ) -> Result<GptTable> {
     let encoded = encode_gpt_layout_parts(dev_len, logical_bs, disk_guid, partitions)?;
 
-    // Write Backup GPT, then Primary GPT, then Protective MBR, then sync_data.
+    // Make Backup GPT durable BEFORE touching Primary GPT so a power cut
+    // mid-update always leaves at least one intact GPT copy on disk.
     file.write_all_at(encoded.entries_buf.as_slice(), encoded.backup_entries_off)
         .context("write backup GPT partition entry array")?;
     file.write_all_at(encoded.backup_hdr.as_slice(), encoded.backup_hdr_off)
         .context("write backup GPT header")?;
+    file.sync_data().context("sync backup GPT to disk")?;
+
     file.write_all_at(encoded.entries_buf.as_slice(), encoded.primary_entries_off)
         .context("write primary GPT partition entry array")?;
     file.write_all_at(encoded.primary_hdr.as_slice(), encoded.primary_hdr_off)
         .context("write primary GPT header")?;
-    file.write_all_at(encoded.pmbr.as_slice(), 0)
-        .context("write protective MBR")?;
-    file.sync_data().context("sync GPT layout to disk")?;
+
+    // Read existing LBA 0 using an O_DIRECT-safe 4096-aligned buffer and only
+    // rewrite Protective MBR if reading fails/short or bytes differ (avoids
+    // touching LBA 0 unnecessarily during `--keep-existing-data` adoption).
+    let mut existing_pmbr = AlignedBuf::new(encoded.pmbr.len());
+    let pmbr_matches = FileExt::read_exact_at(file, existing_pmbr.as_mut_slice(), 0).is_ok()
+        && existing_pmbr.as_slice() == encoded.pmbr.as_slice();
+    if !pmbr_matches {
+        file.write_all_at(encoded.pmbr.as_slice(), 0)
+            .context("write protective MBR")?;
+    }
+    file.sync_data()
+        .context("sync primary GPT layout to disk")?;
 
     Ok(encoded.table)
 }

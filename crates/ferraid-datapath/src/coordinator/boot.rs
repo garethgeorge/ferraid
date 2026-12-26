@@ -50,6 +50,34 @@ use crate::io::uring_dev::{UringDev, UringReactor};
 pub(crate) const DEFAULT_REBUILD_CHECKPOINT_BYTES: u64 = 1 << 30;
 /// Default wall-clock seconds between durable rebuild `cursor_granule` checkpoints (60 s).
 pub(crate) const DEFAULT_REBUILD_CHECKPOINT_INTERVAL_SECS: u64 = 60;
+const FERRAID_REBUILD_CHECKPOINT_BYTES_ENV: &str = "FERRAID_REBUILD_CHECKPOINT_BYTES";
+const FERRAID_REBUILD_CHECKPOINT_INTERVAL_SECS_ENV: &str =
+    "FERRAID_REBUILD_CHECKPOINT_INTERVAL_SECS";
+
+fn resolve_u64_opt_with_env(
+    explicit: Option<u64>,
+    env_name: &str,
+    env_val: Option<std::ffi::OsString>,
+    default: u64,
+    min: u64,
+) -> u64 {
+    let raw = match explicit {
+        Some(v) => v,
+        None => match env_val {
+            Some(s) => match s.to_str().and_then(|t| t.trim().parse::<u64>().ok()) {
+                Some(v) => v,
+                None => {
+                    log::warn!(
+                        "ignoring invalid {env_name}={s:?}; falling back to default {default}"
+                    );
+                    default
+                }
+            },
+            None => default,
+        },
+    };
+    raw.max(min)
+}
 
 /// Options controlling pool assembly, degraded parity fencing, `--read-only`
 /// enforcement, external intent runtime behavior, and rebuild checkpointing in
@@ -1252,15 +1280,20 @@ pub(super) fn assemble_core(
         seqno,
     ));
 
-    let checkpoint_bytes = opts
-        .rebuild_checkpoint_bytes
-        .unwrap_or(DEFAULT_REBUILD_CHECKPOINT_BYTES)
-        .max(granule_size);
-    let checkpoint_interval = Duration::from_secs(
-        opts.rebuild_checkpoint_interval_secs
-            .unwrap_or(DEFAULT_REBUILD_CHECKPOINT_INTERVAL_SECS)
-            .max(1),
+    let checkpoint_bytes = resolve_u64_opt_with_env(
+        opts.rebuild_checkpoint_bytes,
+        FERRAID_REBUILD_CHECKPOINT_BYTES_ENV,
+        std::env::var_os(FERRAID_REBUILD_CHECKPOINT_BYTES_ENV),
+        DEFAULT_REBUILD_CHECKPOINT_BYTES,
+        granule_size,
     );
+    let checkpoint_interval = Duration::from_secs(resolve_u64_opt_with_env(
+        opts.rebuild_checkpoint_interval_secs,
+        FERRAID_REBUILD_CHECKPOINT_INTERVAL_SECS_ENV,
+        std::env::var_os(FERRAID_REBUILD_CHECKPOINT_INTERVAL_SECS_ENV),
+        DEFAULT_REBUILD_CHECKPOINT_INTERVAL_SECS,
+        1,
+    ));
     let boot_ctx = BootContext {
         array_guid,
         boot_id,
@@ -2063,6 +2096,74 @@ mod tests {
         assert!(
             rpath.exists(),
             "missing self_replace disk must keep rebuild.state"
+        );
+    }
+
+    #[test]
+    fn resolve_rebuild_checkpoint_opts_precedence_and_validation() {
+        let g = 1 << 20;
+        // Explicit overrides env and clamps to min.
+        assert_eq!(
+            resolve_u64_opt_with_env(
+                Some(2 << 20),
+                FERRAID_REBUILD_CHECKPOINT_BYTES_ENV,
+                Some("8388608".into()),
+                DEFAULT_REBUILD_CHECKPOINT_BYTES,
+                g,
+            ),
+            2 << 20
+        );
+        assert_eq!(
+            resolve_u64_opt_with_env(
+                Some(0),
+                FERRAID_REBUILD_CHECKPOINT_BYTES_ENV,
+                Some("8388608".into()),
+                DEFAULT_REBUILD_CHECKPOINT_BYTES,
+                g,
+            ),
+            g
+        );
+        // Env applies when explicit is None (with whitespace trimming and min clamp).
+        assert_eq!(
+            resolve_u64_opt_with_env(
+                None,
+                FERRAID_REBUILD_CHECKPOINT_BYTES_ENV,
+                Some(" 4194304 \n".into()),
+                DEFAULT_REBUILD_CHECKPOINT_BYTES,
+                g,
+            ),
+            4 << 20
+        );
+        assert_eq!(
+            resolve_u64_opt_with_env(
+                None,
+                FERRAID_REBUILD_CHECKPOINT_INTERVAL_SECS_ENV,
+                Some("0".into()),
+                DEFAULT_REBUILD_CHECKPOINT_INTERVAL_SECS,
+                1,
+            ),
+            1
+        );
+        // Invalid or missing env falls back to default.
+        assert_eq!(
+            resolve_u64_opt_with_env(
+                None,
+                FERRAID_REBUILD_CHECKPOINT_BYTES_ENV,
+                Some("not-a-number".into()),
+                DEFAULT_REBUILD_CHECKPOINT_BYTES,
+                g,
+            ),
+            DEFAULT_REBUILD_CHECKPOINT_BYTES
+        );
+        assert_eq!(
+            resolve_u64_opt_with_env(
+                None,
+                FERRAID_REBUILD_CHECKPOINT_INTERVAL_SECS_ENV,
+                None,
+                DEFAULT_REBUILD_CHECKPOINT_INTERVAL_SECS,
+                1,
+            ),
+            DEFAULT_REBUILD_CHECKPOINT_INTERVAL_SECS
         );
     }
 }

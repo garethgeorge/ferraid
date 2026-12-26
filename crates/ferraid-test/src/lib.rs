@@ -3,6 +3,7 @@ pub mod conformance;
 pub mod device;
 pub mod fs;
 pub mod harness;
+pub mod log_writes;
 pub mod workload;
 
 use std::path::PathBuf;

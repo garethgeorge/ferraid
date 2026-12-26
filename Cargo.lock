@@ -960,6 +960,7 @@ dependencies = [
  "libc",
  "log",
  "rand",
+ "rand_chacha",
  "serde_json",
  "sha2",
  "tempfile",

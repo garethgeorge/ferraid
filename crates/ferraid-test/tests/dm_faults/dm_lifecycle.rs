@@ -36,14 +36,13 @@
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use ferraid_core::array::OpKind;
 use ferraid_proto::status::ArrayState;
 use ferraid_test::array_rig::{ArrayRig, create_sized_file, data_backing_len};
-use ferraid_test::fs::{self, FsType};
+use ferraid_test::fs::{self, FsType, XfsMount};
 use ferraid_test::harness::{
     DaemonChild, DaemonOpts, read_marker_flushed, rpc_status, stop_via_events, wait_devices_gone,
     wait_for_ping, wait_status, write_marker,
@@ -58,91 +57,6 @@ const POOL: &str = "rig";
 // ===========================================================================
 
 use ferraid_test::harness::{cli_with_var_dir as cli, ferraid_binary, os, scrub_assert_zero};
-
-/// An XFS mount that force-unmounts (plain → lazy, retried) on drop, so a
-/// panicking test — or a mount left dead by a `kill -9`'d daemon — never leaks.
-struct XfsMount {
-    dir: PathBuf,
-    active: bool,
-}
-
-impl XfsMount {
-    /// Mount `dev` at a private mount dir, retrying on the transient
-    /// duplicate-UUID window a `kill -9`'d XFS instance leaves behind.
-    /// Falls back to `-o nouuid` once the deadline nears.
-    fn mount_retry(dev: &Path, dir: PathBuf, timeout: Duration) -> Result<Self> {
-        std::fs::create_dir_all(&dir).with_context(|| format!("mkdir {}", dir.display()))?;
-        let deadline = Instant::now() + timeout;
-        loop {
-            let near_deadline = deadline
-                .checked_duration_since(Instant::now())
-                .is_none_or(|r| r < Duration::from_secs(5));
-            let out = if near_deadline {
-                Command::new("mount")
-                    .arg("-o")
-                    .arg("nouuid")
-                    .arg(dev)
-                    .arg(&dir)
-                    .output()
-            } else {
-                Command::new("mount").arg(dev).arg(&dir).output()
-            }
-            .context("run mount")?;
-            if out.status.success() {
-                return Ok(Self { dir, active: true });
-            }
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            if Instant::now() >= deadline {
-                anyhow::bail!("mount {} at {} failed: {err}", dev.display(), dir.display());
-            }
-            std::thread::sleep(Duration::from_millis(500));
-        }
-    }
-
-    fn path(&self) -> &Path {
-        &self.dir
-    }
-
-    /// Force-unmount (plain, then lazy), bounded. Idempotent.
-    fn force_unmount(&mut self) {
-        if !self.active {
-            return;
-        }
-        self.active = false;
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            if Command::new("umount")
-                .arg(&self.dir)
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false)
-            {
-                return;
-            }
-            // Lazy detach handles a dead mount whose backing vdev is gone.
-            if Command::new("umount")
-                .arg("-l")
-                .arg(&self.dir)
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false)
-            {
-                return;
-            }
-            if Instant::now() >= deadline {
-                log::warn!("failed to unmount {}", self.dir.display());
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(300));
-        }
-    }
-}
-
-impl Drop for XfsMount {
-    fn drop(&mut self) {
-        self.force_unmount();
-    }
-}
 
 // ===========================================================================
 // Test 1: daemon crash behind a mounted XFS.

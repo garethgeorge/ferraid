@@ -17,7 +17,7 @@ use ferraid_core::disk_ref::DiskRef;
 use ferraid_datapath::disk::pool_lock;
 use ferraid_datapath::ublk::array_target::{self, ArrayHandle};
 use ferraid_proto::rpc::{ConfirmFlags, PlanAction, RpcRequest, RpcResponse, StatusInfo};
-use ferraid_proto::status::{EventKind, StopPhaseKind};
+use ferraid_proto::status::{CompletedJob, EventKind, JobOutcome, StopPhaseKind};
 use sha2::{Digest, Sha256};
 
 // ---------------------------------------------------------------------------
@@ -241,27 +241,50 @@ pub fn admin_plan_exec(sock: &Path, action: PlanAction) -> Result<()> {
     }
 }
 
-/// Kick a scrub and assert it repairs zero parity granules (retries while recovering).
-pub fn scrub_assert_zero(sock: &Path, why: &str) -> Result<()> {
+fn run_consistency_sweep(sock: &Path, verify_only: bool) -> Result<CompletedJob> {
+    let (label, kind) = if verify_only {
+        ("verify", OpKind::Verify)
+    } else {
+        ("scrub", OpKind::Scrub)
+    };
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
-        match ipc::request(sock, &RpcRequest::Scrub { verify_only: false }).context("scrub rpc")? {
+        match ipc::request(sock, &RpcRequest::Scrub { verify_only })
+            .with_context(|| format!("{label} rpc"))?
+        {
             RpcResponse::Ok | RpcResponse::Accepted { .. } => break,
             RpcResponse::Error { message, .. } if message.contains("recover") => {
-                ensure!(Instant::now() < deadline, "scrub never accepted: {message}");
+                ensure!(
+                    Instant::now() < deadline,
+                    "{label} never accepted: {message}"
+                );
                 std::thread::sleep(Duration::from_millis(200));
             }
-            other => bail!("scrub kick-off must reply Accepted/Ok, got {other:?}"),
+            other => bail!("{label} kick-off must reply Accepted/Ok, got {other:?}"),
         }
     }
-    wait_status(sock, "scrub completion", Duration::from_secs(300), |i| {
-        i.status.op(OpKind::Scrub).is_none()
-    })?;
-    let info = wait_status(sock, "scrub summary", Duration::from_secs(15), |i| {
-        i.status.last_job(OpKind::Scrub).is_some()
-    })?;
-    let last = info.status.last_job(OpKind::Scrub).unwrap();
-    let report = last.scrub_report().unwrap();
+    wait_status(
+        sock,
+        &format!("{label} completion"),
+        Duration::from_secs(300),
+        |i| i.status.op(kind).is_none(),
+    )?;
+    let info = wait_status(
+        sock,
+        &format!("{label} summary"),
+        Duration::from_secs(15),
+        |i| i.status.last_job(kind).is_some(),
+    )?;
+    Ok(info.status.last_job(kind).unwrap().clone())
+}
+
+/// Kick a scrub and assert it repairs zero parity granules (retries while recovering).
+pub fn scrub_assert_zero(sock: &Path, why: &str) -> Result<()> {
+    let last = run_consistency_sweep(sock, false)?;
+    ensure!(last.ok(), "scrub ({why}) did not succeed: {last:?}");
+    let report = last
+        .scrub_report()
+        .with_context(|| format!("scrub ({why}) produced unexpected job outcome: {last:?}"))?;
     log::info!(
         "scrub ({why}): {} granules, {} clean, {} repaired, {} ms",
         report.progress.total,
@@ -273,6 +296,29 @@ pub fn scrub_assert_zero(sock: &Path, why: &str) -> Result<()> {
         report.repaired_parity == 0,
         "write hole: scrub ({why}) repaired {} parity granules — {last:?}",
         report.repaired_parity
+    );
+    Ok(())
+}
+
+/// Kick a read-only verify (`scrub --verify-only`) and assert it observes zero
+/// mismatched granules (retries while recovering).
+pub fn verify_assert_zero(sock: &Path, why: &str) -> Result<()> {
+    let last = run_consistency_sweep(sock, true)?;
+    ensure!(last.ok(), "verify ({why}) did not succeed: {last:?}");
+    let JobOutcome::Verify { report } = &last.outcome else {
+        bail!("verify ({why}) produced unexpected job outcome: {last:?}");
+    };
+    log::info!(
+        "verify ({why}): {} granules, {} clean, {} mismatched, {} ms",
+        report.progress.total,
+        report.clean_granules,
+        report.mismatched_granules,
+        last.duration_ms
+    );
+    ensure!(
+        report.mismatched_granules == 0,
+        "parity mismatch: verify ({why}) found {} mismatched granules — {last:?}",
+        report.mismatched_granules
     );
     Ok(())
 }
@@ -312,6 +358,17 @@ pub fn file_sha256(path: &Path) -> Result<[u8; 32]> {
         hasher.update(&buf[..n]);
     }
     Ok(hasher.finalize().into())
+}
+
+/// Lowercase hex-encoded SHA-256 digest of a regular file or backing device.
+pub fn file_sha256_hex(path: &Path) -> Result<String> {
+    let digest = file_sha256(path)?;
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
 }
 
 /// Create a fresh zeroed spare file sized identically to `existing`, placed
@@ -724,6 +781,42 @@ impl DmDevice {
         Ok(())
     }
 
+    /// Load an inactive table (`dmsetup reload <name> --table <table>`) without
+    /// suspending or resuming the device.
+    pub fn reload_table_only(&self, table: &str) -> Result<()> {
+        let out = Command::new("dmsetup")
+            .args(["reload", self.name.as_str(), "--table", table])
+            .output()
+            .with_context(|| format!("spawn dmsetup reload {}", self.name))?;
+        ensure!(
+            out.status.success(),
+            "dmsetup reload {} failed: {}",
+            self.name,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(())
+    }
+
+    /// Suspend the device with `--noflush --nolockfs` and return an RAII guard
+    /// that guarantees the device is never left suspended on drop.
+    pub fn suspend_noflush_nolockfs(&self, sectors: u64) -> Result<DmSuspendGuard<'_>> {
+        let out = Command::new("dmsetup")
+            .args(["suspend", "--noflush", "--nolockfs", self.name.as_str()])
+            .output()
+            .with_context(|| format!("spawn dmsetup suspend --noflush --nolockfs {}", self.name))?;
+        ensure!(
+            out.status.success(),
+            "dmsetup suspend --noflush --nolockfs {} failed: {}",
+            self.name,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(DmSuspendGuard {
+            dm: self,
+            sectors,
+            armed: true,
+        })
+    }
+
     /// Send a `dmsetup message` to the target (sector 0).
     pub fn message(&self, msg: &str) -> Result<()> {
         let out = Command::new("dmsetup")
@@ -739,6 +832,69 @@ impl DmDevice {
             String::from_utf8_lossy(&out.stderr)
         );
         Ok(())
+    }
+}
+
+/// RAII guard for a [`DmDevice`] suspended via [`DmDevice::suspend_noflush_nolockfs`].
+///
+/// If dropped while still armed (e.g. during panic unwind), best-effort reloads
+/// an `error` table and resumes the device so outer `DaemonChild` / `ArrayHandle`
+/// drops never deadlock in kernel D-state waiting on suspended I/O.
+pub struct DmSuspendGuard<'a> {
+    dm: &'a DmDevice,
+    sectors: u64,
+    armed: bool,
+}
+
+impl DmSuspendGuard<'_> {
+    /// Resume the suspended device and disarm the guard on success.
+    pub fn resume(mut self) -> Result<()> {
+        let out = Command::new("dmsetup")
+            .args(["resume", self.dm.name.as_str()])
+            .output()
+            .with_context(|| format!("spawn dmsetup resume {}", self.dm.name))?;
+        ensure!(
+            out.status.success(),
+            "dmsetup resume {} failed: {}",
+            self.dm.name,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        self.armed = false;
+        Ok(())
+    }
+
+    /// Reload an all-`error` table, resume the device, and disarm the guard on success.
+    pub fn reload_error_and_resume(mut self) -> Result<()> {
+        let table = format!("0 {} error", self.sectors);
+        self.dm.reload_table_only(&table)?;
+        let out = Command::new("dmsetup")
+            .args(["resume", self.dm.name.as_str()])
+            .output()
+            .with_context(|| format!("spawn dmsetup resume {}", self.dm.name))?;
+        ensure!(
+            out.status.success(),
+            "dmsetup resume {} failed: {}",
+            self.dm.name,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        self.armed = false;
+        Ok(())
+    }
+}
+
+impl Drop for DmSuspendGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let table = format!("0 {} error", self.sectors);
+        let _ = Command::new("dmsetup")
+            .args(["reload", self.dm.name.as_str(), "--table", &table])
+            .status();
+        let _ = Command::new("dmsetup")
+            .args(["resume", self.dm.name.as_str()])
+            .status();
     }
 }
 

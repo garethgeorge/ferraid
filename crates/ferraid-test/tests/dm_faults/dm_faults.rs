@@ -766,9 +766,7 @@ fn storm_raw_writes(
 #[test]
 #[ignore]
 fn dm_flakey_drop_writes_xfs_and_ext4_crash_consistency() -> Result<()> {
-    use anyhow::{bail, ensure};
-    use ferraid_proto::rpc::{RpcRequest, RpcResponse};
-    use ferraid_proto::status::JobOutcome;
+    use anyhow::ensure;
     use ferraid_test::fs::{
         FsType, e2fsck_check, force_unmount, mkfs, mount, mount_ro_norecovery, xfs_repair_check,
     };
@@ -784,7 +782,7 @@ fn dm_flakey_drop_writes_xfs_and_ext4_crash_consistency() -> Result<()> {
         "dm-flakey target unavailable in this kernel"
     );
 
-    let scratch = tempfile::tempdir()?;
+    let scratch = tempfile::Builder::new().tempdir_in(ferraid_test::scratch_base())?;
     let var_dir = scratch.path().join("var");
     let host_dir = var_dir.join("pools");
     let run_dir = create_short_run_dir()?;
@@ -939,24 +937,7 @@ fn dm_flakey_drop_writes_xfs_and_ext4_crash_consistency() -> Result<()> {
     }
 
     // Read-only verify must report 0 mismatched granules.
-    match ferraid_control::control::ipc::request(&sock, &RpcRequest::Scrub { verify_only: true })? {
-        RpcResponse::Accepted { .. } => {}
-        other => bail!("unexpected verify reply: {other:?}"),
-    }
-    let deadline = Instant::now() + Duration::from_secs(120);
-    loop {
-        let st = ferraid_test::harness::rpc_status(&sock)?;
-        if st.status.op(ferraid_core::array::OpKind::Verify).is_none()
-            && let Some(job) = st.status.last_job(ferraid_core::array::OpKind::Verify)
-        {
-            if let JobOutcome::Verify { report } = &job.outcome {
-                assert_eq!(report.mismatched_granules, 0, "verify found mismatches");
-            }
-            break;
-        }
-        ensure!(Instant::now() < deadline, "verify timed out");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    ferraid_test::harness::verify_assert_zero(&sock, "post-drop_writes verify")?;
 
     daemon.stop()?;
     Ok(())

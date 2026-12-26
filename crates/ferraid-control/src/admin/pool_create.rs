@@ -1761,8 +1761,8 @@ mod tests {
     fn host_file_staging_rolls_back_post_create_failure_and_keeps_preexisting_files() {
         let dir = tempdir();
 
-        // 1. Post-`create_new` failure (`set_len(u64::MAX)` -> EINVAL) inside
-        //    `stage_intent_file` leaks neither the file nor newly created dirs.
+        // 1. Post-`create_new` failure (`preallocate(u64::MAX)` -> exceeds off_t::MAX)
+        //    inside `stage_intent_file` leaks neither the file nor newly created dirs.
         let doomed_dir = dir.path().join("doomed_base/pool_sub");
         let doomed_intent = doomed_dir.join("intent_p0.img");
         {
@@ -1770,8 +1770,8 @@ mod tests {
             let err = staging
                 .stage_intent_file(&doomed_intent, u64::MAX)
                 .err()
-                .expect("oversized set_len must fail");
-            assert!(format!("{err:#}").contains("set_len"), "got: {err:#}");
+                .expect("oversized preallocate must fail");
+            assert!(format!("{err:#}").contains("preallocate"), "got: {err:#}");
         }
         assert!(
             !doomed_intent.exists(),
