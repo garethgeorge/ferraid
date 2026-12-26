@@ -446,7 +446,10 @@ All development commands run inside `nix-shell` (`shell.nix`), except
 
 See [`AGENTS.md`](AGENTS.md) for hard coding rules (no `dyn Trait` on the hot
 path, pure `ferraid-core`, centralized `ExclusiveBacking` / `InspectBacking`
-opens, typed error chains, test naming rules, and crash-minimization workflow).
+opens, typed error chains, test naming rules, and crash-minimization workflow),
+and [`docs/README.md`](docs/README.md) for the engineering knowledge base
+(architecture, invariants, formats, contracts, reusable components, and testing
+plan).
 
 ## Project layout
 
@@ -456,6 +459,7 @@ ferraid/
 ├── justfile              # build, CI, fuzz, sim, conformance & coverage recipes
 ├── shell.nix             # pinned Rust 1.100.1 + cargo-bolero + llvm-cov + liburing
 ├── AGENTS.md             # architecture rules, invariants, test taxonomy & crate map
+├── docs/                 # as-built engineering knowledge base (see docs/README.md)
 ├── scripts/              # developer scripts (bolero.sh wrapper for Bolero / libFuzzer)
 ├── nix/                  # ephemeral NixOS VM (vm.nix, run-vm.sh, run-conformance.sh, run-coverage.sh)
 ├── packaging/            # systemd unit (ferraid@.service) & udev rule (90-ferraid.rules)

@@ -1,0 +1,178 @@
+# On-Disk Formats, Metadata & 2PC Protocol
+
+> **Scope:** Exact code-verified layouts for sealed metadata pages, pool configuration, 2PC replication, write-intent logs, rebuild checkpoints, GPT partitions, host directories, and runtime files.  
+> **Owned Crates / Entry Points:** `crates/ferraid-core/src/{format/,meta.rs,config_store.rs,intent.rs,bitset.rs,rebuild_state.rs}`, `crates/ferraid-datapath/src/disk/{gpt/,member_format/,host_config.rs,intent_resolve.rs,rebuild_state.rs,pool_lock.rs,config_inspect.rs}`.  
+> **Related Docs:** [architecture.md](architecture.md) · [invariants.md](invariants.md) · [contracts.md](contracts.md)
+
+## 1. `SealedPage` & `AbPair`
+
+Defined in `crates/ferraid-core/src/format/sealed.rs` and `crates/ferraid-core/src/format/ab_pair.rs`.
+
+- **Page size:** `PAGE_SIZE = 4096` bytes = `[body: SEALED_BODY_LEN (4080 B, zerocopy repr(C), align 1) | trailer: TRAILER_LEN (16 B, XXH3-128 LE)]`.
+- **Common header prefix** (`check_common_header`):
+  - `magic: [u8; 8]` — `FORMAT_MAGIC = *b"FERRMD02"`
+  - `format_version: U32` — `FORMAT_VERSION = 2`
+  - `role: u8` — `PageRole`: `Config = 1`, `IntentHeader = 2`, `IntentBitmap = 3`, `RebuildState = 4`
+- **Validation contract (`SealedRecord` / `EpochSealedRecord`):** `decode_page` verifies the XXH3-128 trailer via `SealedPage::open::<Self::Wire>` and immediately invokes `parse_wire(wire, ctx)` to check magic, version, role, all-zero reserved fields (`is_all_zero`), non-zero GUIDs, geometry, and backing `dev_len`.
+- **A/B pair semantics (`AbPair`):**
+  - `open_parsed` reads and fully validates **both** slots before comparing `epoch()` (must be `> 0`). The higher valid epoch wins; **equal-epoch ties break to slot `0` (A)**. A higher-epoch page with a valid checksum but invalid reserved/geometry fields is rejected so the intact older slot survives.
+  - `init_both` / `init_both_unflushed` write slot A at `epoch = 1` and slot B at `epoch = 2`, returning `AbPair { live_slot: 1, epoch: 2 }`.
+  - `next_write_slot()` returns `Some((1 - live_slot, page_no, epoch + 1))` without mutating `self` (`None` on `u64::MAX` overflow).
+  - `commit_flip(slot, new_epoch)` is called strictly *after* `dev.flush()` succeeds.
+
+---
+
+## 2. `ConfigPage` & `ArrayMeta`
+
+Defined in `crates/ferraid-core/src/format/config_page.rs` and `crates/ferraid-core/src/meta.rs`.
+
+The exact same 8192-byte dual-slot layout (`CONFIG_MIN_BYTES = 8192`: Page 0 = Slot A, Page 1 = Slot B) lives on both GPT Partition 2 (`FERRAID_META_TYPE_GUID`) and equal host `config.img` files.
+
+### `ConfigPage` Body (4080 bytes)
+
+| Offset | Field / Section | Size | Notes |
+|---:|---|---:|---|
+| `0..96` | `ConfigPageHeader` | 96 B | `magic[8]`, `format_version: U32`, `role: u8 (1)`, `phase: u8` (`CommitPhase::{Tentative = 0, Committed = 1}`), `reserved0: U16`, `array_guid[16]`, `seqno: U64` (`> 0`), `epoch: U64` (`> 0`), `parent_hash[16]`, `payload_hash[16]` (XXH3-128 = `canonical_meta_hash`), `payload_len: U16` (`== 3984`), `reserved1[14]` |
+| `96..4080` | `ConfigPayload` | 3984 B | Covered by `payload_hash`: `ArrayMetaHeader` (128 B) + `parity_extra[3]` (72 B) + `lineage[4]` (96 B) + `members[64]` (3072 B) + `reserved_tail` (616 B, zero) |
+
+`ConfigPayload` inner structs:
+- **`ArrayMetaHeader` (128 B):** `array_name[64]`, `granule_size: U64`, `region_size: U64`, `member_count: U16`, `array_name_len: u8`, `config_placement: u8` (`0=All`, `1=Parity`, `2=Host`), `lineage_len: u8`, `io_align: U32`, `expected_host_replicas: U16`, `reserved[37]`.
+- **`WireParityExtra` (24 B × 3):** `parity_epoch: U64`, `intent_part_uuid[16]` (unused entries zero).
+- **`WireLineageEntry` (24 B × 4):** `seqno: U64` (strictly `< header.seqno`), `blob_hash[16]` (unused entries zero).
+- **`WireMemberEntry` (48 B × 64):** `flags: U32` (`MEMBER_FLAG_IS_PARITY = 1 << 0`, `MEMBER_FLAG_IS_FAILED = 1 << 1`), `slot: u8`, `reserved[3]`, `part_uuid[16]`, `meta_part_uuid[16]`, `usable_bytes: U64` (unused entries zero). On-disk config-replica presence is encoded directly by non-zero `meta_part_uuid` (no separate `HAS_CONFIG` bit).
+
+### `ArrayMeta` Schema & Typed Identity
+- **Limits:** `ARRAY_META_FORMAT_VERSION = 2`, `MAX_MEMBERS = 64`, `MAX_HOST_CONFIG_REPLICAS = 64`, `MAX_LINEAGE_ENTRIES = 4`, `MAX_ARRAY_NAME_LEN = 63`, `MIN_IO_ALIGN = 512`, `MAX_IO_ALIGN = 65536`, `DEFAULT_IO_ALIGN = 4096`.
+- **`ConfigPlacement`:** `All` (GPT Partition 2 on disks + host `config.img`), `Parity` (GPT Partition 2 on parity disks + host `config.img`; data disks reserve matching tail space), `Host` (host `config.img` only).
+- **Typed UUIDs (`define_nonzero_guid!`):** `Guid([u8; 16])` allows zero; `PoolGuid`, `PartUuid`, `PayloadPartUuid`, `MetaPartUuid`, and `IntentPartUuid` reject all-zero values on parse, construct, and deserialize. `Hash128` holds XXH3-128 digests. Zero-alloc display helpers: `ShortHex` (first 12 hex chars) and `ShortGuidEllipsis` (`xxxx...yyyy`).
+- **`PoolName`:** Matches `^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$` and rejects `".."`.
+- **`MemberMeta`:** `part_uuid: PayloadPartUuid`, `role_spec: MemberRoleSpec::{Data { slot: DataSlot }, Parity { kind: ParityKind, parity_epoch: u64, intent_part_uuid: Option<IntentPartUuid> }}`, `state: MemberState::{Ok, Failed}` (no retired/tombstone state), `usable_bytes` (non-zero, 512-aligned), `meta_part_uuid: Option<MetaPartUuid>`. Deterministic label via `MemberMeta::label()`: `"data-{slot}"` or `"parity-{slot}"` (`0 = P`, `1 = Q`, `2 = R`).
+- **`ArrayMeta::validate()`:** Enforces global UUID uniqueness across `array_guid`, `part_uuid`, `meta_part_uuid`, and `intent_part_uuid`, unique per-role `GF(2^8)` slots, `1..=3` parity, `>= 1` data, `io_align <= granule_size`, and strictly increasing non-zero lineage seqnos.
+- **Offline inspector:** `inspect_config_device` (`crates/ferraid-core/src/format/config_page.rs`) returns `SlotInspectStatus::{OutOfRange, Blank, ChecksumMismatch, Invalid { reason }, Valid(DecodedConfigPage)}` and selects `active_slot` maximizing `(phase, seqno, epoch)`.
+
+---
+
+## 3. `ConfigMirror` Two-Phase Commit (2PC) Protocol
+
+Defined in `crates/ferraid-core/src/config_store.rs`.
+
+- **Replica identifiers:** `ReplicaId::Disk(MetaPartUuid)` (always `meta_part_uuid`, never payload `part_uuid`) or `ReplicaId::Host(usize)`.
+- **Serialization & write order:** Single-writer enforced at compile time via `&mut self` (behind `AsyncMutex` in `coordinator/config.rs`). Canonical write order (`disk_then_host_indices`): all `Disk` replicas first, then all `Host` replicas.
+
+### Update Flow (`try_update_reporting_failed`)
+1. **Pre-flight (zero I/O):** Clones `current`, applies `edit`, appends `(current_seqno, committed_hash)` to the 4-entry `lineage` ring, validates and encodes `ConfigPayload`, checks `next_epoch` / `next_seqno` overflow, probes any `ab == None` replica, and advances `next_seqno` strictly before Phase 1 begins.
+2. **Phase 1 — Prepare (`CommitPhase::Tentative`):** Writes `Tentative(seqno)` + `flush()` to `1 - live_slot` on **every** active replica (unanimous). Any single error returns `ConfigUpdateOutcome::Aborted` without entering Phase 2; `AbPair::live_slot` stays unchanged.
+3. **Phase 2 — Commit (`CommitPhase::Committed`):** Writes `Committed(seqno)` with bumped `epoch` + `flush()` to the same `1 - live_slot` across all replicas, continuing past individual peer errors. Advances `rep.ab` strictly after `flush()` succeeds; if `write_at` succeeded but `flush()` failed, sets `rep.ab = None` so subsequent writes re-probe and never overwrite the volatile `Committed` slot.
+4. **Outcomes (`ConfigUpdateOutcome<R>`):**
+   - `Committed { seqno, value, durable_replicas, failed }` when `durable_replicas >= 1` (advances in-RAM `current`/`seqno`).
+   - `InDoubt { seqno, failed }` when `durable_replicas == 0 && any_written` (in-RAM `current`/`seqno` unchanged; `next_seqno` stays past `seqno`).
+   - `Aborted { failed }` when zero Phase-2 `write_at`s succeeded.
+
+### Assembly Consensus & Crash/Fork Recovery
+1. **`read_agree_tagged` (strictly read-only):** Reads both slots `[0, 1]` on every replica. Disk replicas always outrank host replicas. Host read errors are tolerated if any disk or `> 1` host replica exists (flagging that host for roll-forward).
+2. **Conflict & lineage checks:** Authoritative equal-seqno divergence → `ConfigStoreError::Diverged { seqno }`. Non-ancestor older `Committed` page (not matched by `lineage` or `parent_hash`) → `ConfigStoreError::LineageDiverged { older_seq, newer_seq }`. Divergent host replicas are flagged `force_repropagate_host` and overwritten during roll-forward.
+3. **Uncommitted `Tentative(t_seq > c_seq)` rule:**
+   - **Discard** to `Committed(c_seq)` *only* if unanimous authoritative coverage exists at `Committed(c_seq)`:
+     - Disk-bearing pool: `expected_disk_meta_uuids(&best_comm.meta).is_subset(&present_disk_ids)`.
+     - Host-only pool: `present_host_ids.len() >= expected_host_replicas.max(distinct_host_ids.len())` (and `> 0`).
+   - Otherwise, verify `is_valid_ancestor(&best_tentative, &best_comm)` and **roll forward** to `Committed(t_seq)` (monotonic against a vanished peer that may have finished Phase 2). If zero `Committed` pages exist anywhere, roll forward agreed `Tentative`.
+4. **`roll_forward_reporting_failed` (`ReplicaRepair`):**
+   - `Clean`: issues `dev.flush()` (flushing any volatile `Committed` page left by a prior Phase-2 flush EIO).
+   - `ScrubTentative { target_slot }`: overwrites discarded `Tentative` slot with `Committed(adopted_seqno)` + flush.
+   - `Commit { tentative_slot }`: writes `1 - live_slot` if `ab.is_some()`, else populates both slots without clobbering `tentative_slot` first.
+
+---
+
+## 4. `IntentLog` (Per-Parity Write-Intent Bitmap)
+
+Defined in `crates/ferraid-core/src/intent.rs`, `crates/ferraid-core/src/bitset.rs`, and `crates/ferraid-core/src/disk/parity.rs`. Never shared across parity disks.
+
+- **Layout:**
+  - Pages `0, 1`: `IntentHeaderPage` A/B pair (`magic[8]`, `format_version: U32`, `role: u8 (2)`, `clean_shutdown: u8 (0|1)`, `reserved: U16`, `array_guid[16]`, `epoch: U64`, `region_count: U64`, `region_size: U64`, `parity_epoch: U64`, `parity_part_uuid[16]`, `reserved_tail[4000]`).
+  - Pages `2 + 2k, 3 + 2k`: `IntentBitmapPage` A/B pairs (`magic[8]`, `format_version: U32`, `role: u8 (3)`, `reserved[3]`, `array_guid[16]`, `epoch: U64`, `bits[4040]`).
+  - Constants: `PAIR_BYTES = 4040`, `REGIONS_PER_PAGE = 32_320`, `device_len_required(rc) = (2 + 2 * ceil(rc / 32_320)) * 4096`.
+  - Bits (`bitset.rs`): LSB-first (`byte = r / 8`, `mask = 1 << (r % 8)`); tail bits `>= len` masked to `0`; O(1) running popcount.
+- **Mark/clear durability state machine:** `Clean` → `MarkingInFlight` (holds `persist_lock: AsyncMutex`, RAM bit remains `0`) → `DirtyDurable` (RAM bit set strictly after `dev.flush()` succeeds). Already-dirty RAM bits elide outside `persist_lock` with zero I/O. The first mark after a clean period updates `clean_shutdown = false` in the same flush. `set_clean_shutdown()` fails with `IntentError::DirtyRegionsPresent` if any bit is set.
+- **All-dirty representation:** There is no on-disk "all-dirty" header bit. Initial creation, parity replacement, and double-corrupt bitmap pairs (`invalid_page_pairs_seen += 1`, `AbPair` reset to `live = 1, epoch = 0`) represent all-dirty by setting all bitmap bits (`0xFF`). Missing/unreadable header pairs return `IntentError::NoValidHeader`, prompting callers to recreate all-dirty.
+- **Failure policy:** `IntentLocation::OnDisk` (dedicated GPT `FERRAID_INTENT_TYPE_GUID` partition) fails the parity disk on fatal intent I/O error; `IntentLocation::External` (`intent_*.img`) latches RAM-only `intent_degraded = true` and honors `ExternalIntentErrorPolicy::{DegradeIntent, FailClosed}`. Transient errors propagate for retry without degrading or failing.
+
+---
+
+## 5. `RebuildState` (Off-Array Resumable Checkpoint)
+
+Defined in `crates/ferraid-core/src/rebuild_state.rs` and persisted by `crates/ferraid-datapath/src/disk/rebuild_state.rs`.
+
+- **Layout:** Single 4096-byte `SealedPage` (`RebuildStatePage`, `PageRole::RebuildState = 4`, no A/B pair — atomically replaced on host via `atomic_write_with_group`):
+  - `magic[8]`, `format_version: U32`, `role: u8 (4)`, `member_role: u8 (0=Data, 1=Parity)`, `clean_pause: u8 (0|1)`, `reserved0: u8`, `array_guid[16]`, `old_part_uuid[16]`, `new_part_uuid[16]`, `new_meta_part_uuid[16]` (0 = `None`), `new_intent_part_uuid[16]` (0 = `None`), `cursor_granule: U64`, `parity_epoch: U64`, `reserved_tail[3968]`.
+  - Requires non-zero `array_guid`, `old_part_uuid`, `new_part_uuid`, and all-zero `reserved0` / `reserved_tail`. Corrupt or missing files load as `Ok(None)`.
+
+| Member Role | Condition | `compute_resume_plan` Decision |
+|---|---|---|
+| Either | `!member_is_failed` or role mismatch | `Invalid` |
+| `Data` | Valid failed data member | `ResumeAt(cursor_granule)` |
+| `Parity` | `state.parity_epoch != current_parity_epoch` | `RestartFromZero` |
+| `Parity` | `clean_pause == true` | `ResumeAt(cursor_granule)` |
+| `Parity` | Crashed (`!clean_pause`), missing `boot_dirty_regions` or `granules_per_region == 0` | `RestartFromZero` |
+| `Parity` | Crashed, dirty regions `< cursor_granule` empty | `ResumeAt(cursor_granule)` |
+| `Parity` | Crashed, sorted/deduped dirty regions `< cursor_granule` non-empty | `RecomputeRegionsThenResume { regions, cursor_granule }` |
+
+---
+
+## 6. UEFI GPT Layout & Member Partition Conventions
+
+Defined in `crates/ferraid-datapath/src/disk/gpt/` (`mod.rs`, `codec.rs`, `plan.rs`) and `crates/ferraid-datapath/src/disk/member_format/`.
+
+- **Codec (`gpt/codec.rs`):** Pure-Rust IEEE 802.3 CRC32 (`0xEDB8_8320`), Protective MBR (LBA 0, type `0xEE`), Primary GPT (LBA 1 + 128 × 128 B entries), Backup GPT (last LBAs). Validates `"EFI PART"`, revision `0x0001_0000`, CRCs, non-zero unique `part_uuid`s, non-overlapping bounds, and `MAX_ENTRY_ARRAY_BYTES = 4 MiB`. Falls back to Backup GPT when Primary is corrupt. Writes Backup → Primary → PMBR → `sync_data()`.
+- **GPT Type GUIDs (`gpt/mod.rs`):**
+
+| Constant | GUID | Purpose |
+|---|---|---|
+| `LINUX_FILESYSTEM_TYPE_GUID` | `0FC63DAF-8483-4772-8E79-3D69D8477DE4` | Fresh Data payload (Partition 1) |
+| `FERRAID_PARITY_TYPE_GUID` | `66657272-6169-4470-8000-706172697479` | Parity payload (Partition 1) |
+| `FERRAID_META_TYPE_GUID` | `66657272-6169-446D-8000-6D6574610001` | Replicated `ConfigPage` A/B slots (Partition 2) |
+| `FERRAID_INTENT_TYPE_GUID` | `66657272-6169-4469-8000-696e74656e74` | Dedicated parity write-intent partition (operator-provisioned) |
+
+Non-adoptable types (`is_non_adoptable_gpt_type`): `FERRAID_PARITY`, `FERRAID_META`, `FERRAID_INTENT`, EFI System (`C12A7328-...`), BIOS Boot (`21686148-...`), Microsoft Reserved (`E3C9E316-...`), and Linux Swap (`0657FD6D-...`).
+
+- **Fresh layout (`gpt/plan.rs::plan_member_gpt`, `GPT_ALIGN_1MIB = 1 MiB`, `DEFAULT_META_PARTITION_BYTES = 1 MiB`):**
+  - Partition 1 (Payload): `[1 MiB .. payload_end)`, label `"ferraid-data-{pool}"` or `"ferraid-parity-{pool}"`.
+  - Partition 2 (Config Meta, when `has_config`): `[payload_end .. tail_end)` (1 MiB), label `"ferraid-meta-{pool}"`.
+  - `placement_tail_policy`: `All` reserves 1 MiB + creates Partition 2 on all disks; `Parity` creates Partition 2 on parity and reserves 1 MiB tail on data so equal-sized disks match payload length bit-for-bit; `Host` sets `(has_config = false, reserve_tail = 0)`.
+- **Adoption (`--keep-existing-data`):** Data members only; rejects raw/MBR disks. Preserves the unique non-system, non-Ferraid GPT partition and `DiskGUID` verbatim. When `has_config`, `plan_append_meta_partition` appends Partition 2 into a free gap (1 MiB-aligned 1 MiB preferred at tail, else any 4 KiB-aligned gap `>= 8 KiB` up to 1 MiB); rejects kernel partition leaves and disks already holding `FERRAID_META_TYPE_GUID`. When `!has_config`, leaves GPT untouched.
+- **Whole-disk slicing vs kernel partition leaves:** Whole disks use `SliceOrigin::GptVirtual` (`UringDev::slice` / `FileDev::slice`). Kernel partition leaves (`SliceOrigin::KernelPartitionLeaf`) are payload-only (`!has_config && intent_part_uuid.is_none()`) and verified against the parent disk's GPT using `SYSFS_SECTOR_BYTES = 512` (even on 4Kn disks).
+- **Dedicated intent partitions (`disk/intent_resolve.rs`):** Resolved via `FERRAID_INTENT_TYPE_GUID` or `/dev/disk/by-partuuid/`, classified `OnDisk` vs `External` by `ParityDiskAnchor`, and verified by `verify_intent_header_owner` (accepts all-zero blank or matching v2 `IntentHeaderPage`; fails closed otherwise).
+- **Scoped wipe (`member_format/wipe.rs`):** `wipe_member_slices_locked` zeroes pages `0..2` strictly inside authorized `WipeScope::target_part_uuids` so sibling pools/members on shared disks are never clobbered.
+
+---
+
+## 7. Host Directories & Runtime Files
+
+### Host Metadata (`crates/ferraid-datapath/src/disk/host_config.rs`, `rebuild_state.rs`)
+Equal host config directories (`--host-config-dir`, repeatable; default `$FERRAID_VAR_DIR/pools` or `/var/lib/ferraid/pools`) have **no primary/secondary hierarchy**. `effective_intent_dir` picks `--intent-log-dir` if set, else the first resolved host config directory.
+
+| Path | Size / Mode | Purpose |
+|---|---|---|
+| `<host_dir>/<pool_guid_hex>/config.img` | 8192 B, `0640 root:ferraid-mon` (dir `0750`) | Equal `ConfigPage` A/B replica (`O_NOFOLLOW`, `CONFIG_IMG_FILENAME`) |
+| `<intent_dir>/<pool_guid_hex>/intent_<member_uuid_hex>.img` | `>= device_len_required`, `0600` (dir `0750`) | External per-parity `IntentLog` (never truncated on reopen) |
+| `<intent_dir>/<pool_guid_hex>/rebuild.state` | 4096 B, `0640` (dir `0750`) | Sealed `RebuildState` checkpoint (atomic replace) |
+
+### Runtime Directory (`crates/ferraid-datapath/src/disk/pool_lock.rs`)
+Base: `--run-dir` → `$FERRAID_RUN_DIR` → `/run/ferraid`. Per-pool directory: `<run_dir>/pools/<pool_guid_hex>/` (`0750 root:ferraid-mon`, fallback `0755`).
+
+| Path | Mode / Schema | Purpose |
+|---|---|---|
+| `pool.lock` | `0600` | Exclusive non-blocking `flock` held by daemon or offline mutating op |
+| `meta.json` | `0644` | Atomic `RuntimeMeta { pool_guid, pool_name, pid, boot_id, protocol_version, started_at_unix }` |
+| `ublk.json` | `0600`, `UBLK_TABLE_SCHEMA_VERSION = 3` | Atomic `UblkRecoveryTable` (`pool_guid`, `config_hash`, per-vdev `{ label, dev_id, size_bytes }`) |
+| `admin.sock` | `0600` | Root-only NDJSON IPC socket (`SocketRole::Admin`) |
+| `mon.sock` | `0660 root:ferraid-mon` (fallback `0600`) | Read-only NDJSON IPC socket (`SocketRole::Observer`) |
+| `/dev/disk/by-ferraid/<pool>/<member>` | symlink + `.pool_guid` (`0644`) | Stable vdev symlink directory; `.pool_guid` prevents same-name collisions |
+
+---
+
+## 8. Format Evolution Rules
+
+- **Strict reserved-byte zeroing:** Every wire struct zeroes reserved bytes on encode and rejects non-zero reserved bytes on decode (`is_all_zero`), keeping future flags/fields cleanly detectable.
+- **On-disk version bumps:** `ConfigPayload`, `IntentHeaderPage`, `IntentBitmapPage`, and `RebuildStatePage` field offsets are frozen for `FORMAT_MAGIC = "FERRMD02"` / `FORMAT_VERSION = 2`. Any breaking layout change must bump `FORMAT_VERSION` (and/or magic) and add decoder tests in `crates/ferraid-sim/tests/sim/parser_contracts.rs` and `crates/ferraid-fuzz`.
+- **Runtime & wire schema versions:** `ublk.json` is versioned independently by `UBLK_TABLE_SCHEMA_VERSION = 3` (mismatched tables trigger clean teardown and fresh vdev attach); IPC framing is versioned by `PROTOCOL_VERSION = 1` (checked pre-decode via `WireHeader`).
+- **Offline inspection:** `ferraid inspect-config <target>` (`crates/ferraid-datapath/src/disk/config_inspect.rs`) opens targets strictly locklessly via `open_inspect_backing` and deduplicates replicas by payload while annotating stale/corrupt slots.

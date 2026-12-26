@@ -1,0 +1,135 @@
+# Runtime, Planning, IPC & System Contracts
+
+> **Scope:** Cross-crate and external contracts governing `BlockDev` / `UringDev`, `ublk`, device ownership & assembly, unified planning/preflight, dual-socket NDJSON IPC & telemetry, CLI/TUI output & errors, and `systemd` / `udev` / `tmpfiles.d` integration.  
+> **Owned Crates / Entry Points:** `crates/ferraid-core/src/blockdev.rs`, `crates/ferraid-proto`, `crates/ferraid-datapath/src/{io/,ublk/,disk/}`, `crates/ferraid-control`, `crates/ferraid-cli`, `packaging/`.  
+> **Related Docs:** [architecture.md](architecture.md) · [invariants.md](invariants.md) · [formats-and-metadata.md](formats-and-metadata.md) · [reusable-components.md](reusable-components.md)
+
+## 1. `BlockDev`, `AlignedBuf` & `UringDev` Contract
+
+- **`BlockDev` (`crates/ferraid-core/src/blockdev.rs`):**
+  - Methods: `len_bytes() -> u64`, `io_align() -> u32`, `async fn read_at(&self, off, &mut AlignedBuf)`, `async fn write_at(&self, off, &AlignedBuf)`, `async fn flush(&self)`.
+  - `off` and `buf.len()` must be multiples of `io_align()` (`DevError::InvalidRange` otherwise).
+  - `write_at` returning `Ok` means **accepted** (possibly in volatile write cache); durability requires a subsequent `flush()` completing.
+  - `DevError::is_fatal()` is `true` strictly for `Dead | Io { transient: false, .. }`. Transient `Io { transient: true, .. }` (e.g., `EAGAIN`, `EINTR`) is retryable and never fails a disk.
+- **`AlignedBuf` / `BufPool` / `ScratchPool`:**
+  - `BLOCK_ALIGN = 4096`; backing allocation never reallocates or moves (stable pointer for `io_uring`).
+  - Reused buffers from `BufPool` / `ScratchPool` have **undefined** (previously initialized) contents — callers must fully overwrite before reading or submitting partial writes.
+  - `PooledBuf<'a>` returns buffers to `ScratchPool` on `Drop` via `try_borrow_mut()`.
+- **`UringDev` (`crates/ferraid-datapath/src/io/uring_dev.rs`):**
+  - Constructible only from `AnyExclusiveBacking` (`UringDev::from_exclusive`, `open`, `open_exclusive`), making live `O_DIRECT | O_EXCL` + `flock` impossible to bypass.
+  - `slice(base, len)` shares `Rc<File>` and `UringReactor` without reopening; validates `io_align` multiples and bounds.
+  - `io_align = backing.logical_bs().max(512)` (block geometry validated by `io::backing_geometry` for power-of-two `512..=65536`; regular files default to `512`/`4096`).
+  - Short I/O (`want != 0 && res != want`) maps to fatal `DevError::Io { errno: EIO, transient: false }`.
+  - Futures must be polled to completion; dropped mid-flight slots become `OpSlot::Orphaned`, and early teardown calls `UringReactor::cancel_and_drain()` before dropping buffers.
+
+---
+
+## 2. `ublk` Target & Recovery Contract
+
+- **Same-ring wrapper (`crates/ferraid-datapath/src/ublk/{mod,ramdisk,passthrough,array_target}.rs`):**
+  - `ublk/ramdisk.rs` (gated `test-utils`) preserves the proven `libublk` lifecycle ordering; production `array_target.rs` and `passthrough.rs` wrap `run_ublk_queue` rather than rewriting it.
+  - `basic_ublk_params` always sets `UBLK_PARAM_TYPE_BASIC` and `UBLK_ATTR_VOLATILE_CACHE` (plus `UBLK_ATTR_READ_ONLY` when read-only).
+  - **No discard/TRIM:** `UBLK_PARAM_TYPE_DISCARD` is omitted; `array_target` and `passthrough` reject `UBLK_IO_OP_DISCARD` and `UBLK_IO_OP_WRITE_ZEROES` (`-EROFS` if read-only in `array_target`, else `-EINVAL`).
+  - **Bounds hardening:** `checked_io_range` (ramdisk) and `handle_io` (array/passthrough) validate checked byte math and `bytes <= io_buf.len()`, clamping read copy lengths. `FLUSH` succeeds even with `start_sector = u64::MAX`.
+- **`UBLK_F_USER_RECOVERY` crash reattach:**
+  - Uses `USER_RECOVERY_FLAGS = UBLK_F_USER_RECOVERY | UBLK_F_USER_RECOVERY_REISSUE`; if rejected by kernel, falls back to basic `ADD_DEV`, surfaces `PoolWarning::UserRecoveryUnavailable`, and removes `ublk.json`.
+  - Writes `ublk.json` via `on_pre_start` **strictly before** `UBLK_U_CMD_START_DEV` so udev never races vdev startup.
+  - On restart (strictly after recovery finishes), `validate_recovery_table` checks `schema_version == 3`, `pool_guid`, `config_hash_hex()`, vdev count, labels, sizes, and distinct non-negative `dev_id`s; `verify_quiesced_vdev_params` verifies `UBLK_S_DEV_QUIESCED`, exact size, `UBLK_ATTR_READ_ONLY`, and `logical_bs_shift`.
+  - On stale/corrupt/partial table or reattach failure, runs two-phase `kill_dev` → `del_dev_async_with_fallback` (sync `del_dev` fallback only on `EOPNOTSUPP` / `EINVAL` / `-524`). Non-`ENODEV`/`ENOENT` errors keep `ublk.json` intact and fail; otherwise `ublk.json` is removed and fresh vdevs attach.
+  - Cold seam `UblkCtrlBackend` (`KernelUblkBackend` vs `MockUblkKernel` in `crates/ferraid-datapath/src/ublk/mock.rs`) enables full host-tier lifecycle testing.
+
+---
+
+## 3. Device Ownership, Discovery & Assembly Contract
+
+- **Centralized opens (`crates/ferraid-datapath/src/disk/device.rs`):**
+  - `ExclusiveBacking<M: AccessKind>` (`ReadOnly` / `ReadWrite`) and `AnyExclusiveBacking` (`Ro` / `Rw`): on block devices, `O_CLOEXEC | O_DIRECT | O_EXCL` plus udev-tolerant `flock(LOCK_EX | LOCK_NB)`; on regular files, `O_CLOEXEC` + `flock`. Post-open `fstat` guards against path swaps (`BackingOpenError::DeviceChanged`). Destructive APIs require `ExclusiveBacking<ReadWrite>` at compile time.
+  - `InspectBacking`: strictly lockless `O_RDONLY | O_CLOEXEC | O_DIRECT` on block devices (`O_RDONLY | O_CLOEXEC` on files) — zero `flock`, zero `O_EXCL`.
+  - `BackingRef<'a>`: read-only handle view borrowed from `InspectBacking` or `ExclusiveBacking`, exposing `as_file`, `identity`, `key` (`DeviceKey::{Block(maj, min), File(dev, ino)}`), and `dev_num`.
+- **Discovery (`disk/probe.rs`, `disk/device.rs`):**
+  - Auto-scan enumerates whole block devices from `/sys/block` (filtering `ram*`, `zram*`, `ublkb*`, `fd*`, `sr*`, and zero-sector devices), resolves safe `dm/name` → `/dev/mapper/<name>` verified by `DeviceKey`, and deduplicates by `DeviceKey`.
+  - Three probe branches: kernel partition leaf (never parses inner GPT or locks parent), whole disk/image GPT (`try_read_gpt_any_lbs`, `SliceOrigin::GptVirtual`), or raw `config.img`. Direct `/dev/disk/by-partuuid/<uuid>` lookups are restricted to partition-leaf fallback and dedicated intent-partition resolution.
+- **Pool selection & locality (`disk/select.rs`):**
+  - `select_by_pool_selector` enforces 3 strict tiers: (1) exact `array_name`, (2) exact full GUID (dashed or hex, case-insensitive), (3) unique `>= 4`-char hex GUID prefix. Empty selectors always return `PoolSelectError::NotFound`.
+  - `classify_pool_locality`: `Local` (`>= 1` valid authenticated `config.img` matching `array_guid`), `LocalCorrupt` (file(s) present, zero valid), or `Foreign` (no file).
+- **Pure identity binding (`disk/identity_bind.rs`):** Zero-I/O 1-to-1 bijection matching `MemberMeta::part_uuid` against `CandidateDevice::part_uuid`. Rejects `FERRAID_META` / `FERRAID_INTENT` for all roles and `FERRAID_PARITY` for data; rejects shrunk devices (`dev_len_bytes < usable_bytes`); rejects duplicate candidates and ambiguous members.
+- **Two-phase assembly (`disk/assemble/`):**
+  - `phase1_lockless_consensus` → `open_pool_locked` → `open_offline_pool` (`FileDev` + `locks`, runs `roll_forward` if R/W), `assemble_for_daemon` (upgrades to `UringDev`, checks `--allow-degraded`, collects `ResumeCandidate`s), or `inspect_pool_readonly` (lockless inspection / import preview).
+  - If whole-disk `O_EXCL` hits `EBUSY` on a `!has_config` member, `assemble/resolve.rs` falls back to `/dev/disk/by-partuuid/<uuid>` (`try_open_partition_leaf_for_member`).
+
+---
+
+## 4. Unified Planning, Preflight & Confirmation Contract
+
+- **Preflight (`crates/ferraid-datapath/src/disk/preflight.rs`):**
+  - `probe_foreign_signatures` is strictly read-only (`pread`), detecting Ferraid metadata, MBR, GPT, filesystems (XFS, ext2/3/4, btrfs, LUKS1/2, ZFS), LVM2 PV, and mdadm.
+  - `assess_target_policy(inspected, role: TargetRole, opts: PreflightOpts) -> TargetAssessment` returns `{ impacts: Vec<PlanImpact>, required: ConfirmFlags, outcome: Result<PlannedAction, PlanError> }` (`TargetRole::{DataAdd, Parity, DataReplace}`; `PlannedAction::{CreateFreshGpt, AdoptZeroTouch, FormatTarget}`).
+  - `SignatureSummary::blocks_adopt()` blocks `--keep-existing-data` on `has_ferraid || has_lvm2 || has_mdadm || has_legacy_mbr`.
+  - `ensure_unmounted_and_unheld` / `check_mounts_and_holders_for_backing` enforce active mounts/holders unconditionally — **never overridable by `--force`**.
+  - `VerifiedTarget<M: AccessKind>` is the single-open capability token returned by `preflight_and_lock<M>`, `preflight_locked_backing`, and `verify_locked_inspected`.
+- **Stateless plan fingerprinting (`crates/ferraid-datapath/src/disk/planner.rs`):**
+  - `fingerprint_plan` hashes domain tag `b"ferraid-plan-fp-v2\0"`, `Option<Guid>`, `config_seqno`, and `FingerprintTarget` (`Devices` sorted/deduped by `DeviceKey`, `Member`, `MissingPath`, or `PoolAction`) with XXH3-128 into 32 lowercase hex chars. Never hashes freshly generated GPT UUIDs.
+  - `PlanError`: `StalePlan(ConflictReason)`, `MissingConfirmation(String)`, `InvalidAction(String)`, `PreFlightFailed(String)`, `ForeignMember { device, detail }`.
+- **Error precedence:**
+  - `verify_stateless_plan`: checks `target_fingerprint` and `config_seqno` **first** (`StalePlan`), then `check_confirmations` (`--keep-existing-data`/`--force`, then `--force`, then case-insensitive `--confirm-pool`).
+  - `verify_plan_and_outcomes` (`crates/ferraid-control/src/admin/op.rs`): with `expected: Some(&plan)`, runs `verify_expected_plan` (`StalePlan` then `MissingConfirmation`) *before* `enforce()`; with `expected: None`, runs `enforce()` *before* `check_confirmations`.
+  - `ImportPoolOp::apply` (`LocalCorrupt`, `!force`, `expected.is_some()`): checks `StalePlan` locklessly *before* taking RW locks or staging host files.
+- **Online vs offline mutations:**
+  - **Online (`admin.sock` `PreviewPlan -> Execute`):** `PlanAction` (`crates/ferraid-proto/src/rpc.rs`) accepts strictly `DiskFail { disk }`, `DiskReplace { disk, new_dev }`, and `DiskReattach { disk }`; offline actions fail deserialization.
+  - **Offline (`OfflineOp`, `crates/ferraid-control/src/admin/op.rs`):** `preview() -> confirm -> apply(Some(&plan))` implemented by all 8 offline mutating commands: `CreatePoolOp`, `AddDisksOp`, `RemoveDiskOp`, `ImportPoolOp`, `RebindDiskOp`, `RenamePoolOp`, `RecoverPoolOp`, `WipeDisksOp`.
+- **Confirmation flags (`crates/ferraid-cli/src/cli.rs`):** `--dry-run`, `-y`/`--yes`, `--force` (only on verbs consuming it; conflicts with `--keep-existing-data` on `pool create` and `disk add`), `--keep-existing-data`, `--confirm-pool` (`disk wipe`), `--trust-existing-parity` (`pool import`), `--wipe-metadata` (`disk remove`).
+
+---
+
+## 5. Dual-Socket Unix IPC, Wire Protocol & Telemetry Contract
+
+Defined in `crates/ferraid-proto/src/{rpc,status,telemetry,sampler}.rs` and `crates/ferraid-control/src/control/ipc/`.
+
+- **Framing & limits:**
+  - `PROTOCOL_VERSION = 1`.
+  - **NDJSON** (one newline-delimited JSON object per request and reply — **not** length-prefixed binary framing), strictly **single-request / single-reply**.
+  - Pre-decode `WireHeader { protocol_version, id? }` check returns `RpcErrorCode::UnsupportedVersion` before deserializing `WireRequest`.
+  - `MAX_FRAME_BYTES = 1 MiB` (enforced incrementally by `CappedLineAcc` on both server and client).
+  - Independent budgets: `MAX_ADMIN_CONNS = 16`, `MAX_MON_CONNS = 48`.
+  - Timeouts: `IO_TIMEOUT = 5 s` (client `execute` uses `60 s`; `events` uses `wait_ms + 5 s`), `MAX_LONG_POLL_WAIT = 30 s`, `PROBE_TIMEOUT = 500 ms`, `CACHED_STREAM_TTL = 2 s`.
+- **Dual-socket authorization (filesystem permissions, NO `SO_PEERCRED`):**
+  - Authorization is enforced by kernel Unix-socket permissions at `connect(2)` time plus a dispatch-time role allowlist — Ferraid does **not** use `SO_PEERCRED`.
+  - `admin.sock` (`0600`) → `SocketRole::Admin` (all RPCs).
+  - `mon.sock` (`0660 root:ferraid-mon`; falls back to `0600` with a warning if the group is missing or `chown` fails) → `SocketRole::Observer` (only `req.is_read_only()`; everything else returns `RpcErrorCode::PermissionDenied`).
+  - `IpcClient::read_only` / `connect_read_only` try `admin.sock` first and fall back to `mon.sock` on `PermissionDenied` or `NotFound`.
+  - `prepare_socket_path` refuses non-sockets and probes existing sockets with `Ping` (only `ConnectionRefused` counts as stale).
+- **RPC operations:**
+  - Read-only (inline on `ferraid-ipc` against `PeekHandle`): `Ping`, `Status`, `Events { since_seq, limit, wait_ms }` (stateless `WaitEvents` parking on `PeekHandle::listen_events()`), `TelemetryHistory { since_uptime_ms, limit }`.
+  - Admin (offloaded via `smol::unblock`): `Scrub { verify_only }`, `JobControl { target_op, action: Cancel|Pause|Resume }`, `Stop { force, timeout_ms }`, `PreviewPlan { action }`, `Execute { action, expected_fingerprint, expected_seqno, confirm }`.
+- **Responses, errors & conflicts:**
+  - `RpcResponse`: `Pong`, `Status(StatusInfo)`, `Events`, `TelemetryHistory`, `Plan(ActionPlan)`, `Accepted { job }`, `Ok`, `Conflict(ConflictReason)`, `Error { code: RpcErrorCode, message }`.
+  - `RpcErrorCode`: `InvalidRequest`, `PermissionDenied`, `UnsupportedVersion`, `NotFound`, `AlreadyRunning`, `Conflict`, `InvalidState`, `IoError`, `Internal`.
+  - `ConflictReason`: `MountedVdevs`, `PoolLocked`, `StalePlan`, `ForeignPoolNotImported`.
+- **Status & telemetry:**
+  - `StatusInfo`: `{ version, pid, boot_id, uptime_ms, status: ArrayStatus, disk_os, vdevs: Vec<VdevStatus>, recent_events }` (capped to `RECENT_EVENTS_COUNT = 10`). `VdevStatus` always requires `dref: DiskRef`.
+  - `JobHandle { kind, boot_id, job_id }` polled via `ArrayStatus::poll_job`; `JobTerminalState`: `Succeeded | Cancelled | Interrupted | Failed { message }`.
+  - Bounded rings (`coordinator/peek.rs`): `EVENT_RING_CAP = 256` (tracks `missed`), `TELEMETRY_RING_CAP = 120` (1 s samples, response capped at `TELEMETRY_FRAME_BUDGET_BYTES = 512 KiB`).
+  - Pure math (`ferraid-proto/src/{telemetry,sampler}.rs`, zero wall clock / `std::fs`): `LatencyHist` (24 log2-µs buckets, `u128` interpolated `p50_us` / `p99_us`), `DevIoClassHist`, `write_amp_x100` (`None` if `guest_write == 0`), `RateWindow` (`WINDOW = 8`, drops anchor on `pause()`), and `TelemetrySampler` (resets cleanly on `boot_id` / vdev-set / replacement changes). OS-side `build_status_info` (`pool_service/lifecycle.rs`) supplies `Instant::now()` and single-pass `/proc/self/mountinfo` reads.
+
+---
+
+## 6. CLI Output, Error Classification, TUI & System Integration
+
+- **Exit codes & error classification (`crates/ferraid-control/src/control/errors.rs`):**
+  - `ExitClass`: `Ok = 0`, `Error = 1`, `Attention = 2` (degraded, rebuilding, warnings, mismatch, cancelled/interrupted job), `Conflict = 3` (mounted vdevs, locked pool, stale plan, foreign pool).
+  - `classify_error` walks `anyhow::Error::chain` via `downcast_ref` **only** (Pass 1: typed domain errors; Pass 2: `std::io::Error`; default `(Error, Internal)`), producing `(ExitClass, RpcErrorCode)` and `StructuredError`.
+- **JSON envelope (`crates/ferraid-cli/src/output.rs`):**
+  - Never uses `#[serde(flatten)]` on the outer envelope (avoids colliding with `StatusInfo::status`).
+  - `0`/`2`: `CliJsonEnvelope<T>` = `{ "status": "ok"|"attention", "exit_code": 0|2, "data": <T> }`.
+  - `1`/`3`: `CliJsonErrorEnvelope` = `{ "status": "error"|"conflict", "exit_code": 1|3, "error": StructuredError }` (emitted to stdout under `--json`; human errors go to stderr).
+- **Terminal rendering (`crates/ferraid-cli/src/render/`):** `RenderStyle` honors `NO_COLOR`, `--color=never`, `--plain`, and `!isatty(1)` with clean ASCII fallback (`[OK]`, `[WARN]`, `[RUN]`, `[FAIL]`). `Table` aligns columns with ANSI-aware `visible_len`. `ProgressReporter` uses `RateWindow`.
+- **Interactive TUI (`ferraid top`, feature `tui`, `crates/ferraid-cli/src/tui/`):**
+  - Per-pool pollers seed up to 120 samples from `telemetry_history` and reconnect with 500 ms backoff (`200 ms` long-poll slices). Pure `AppState` / `render_dashboard` (tested with `ratatui::backend::TestBackend`).
+  - Keybindings: `q` / `Ctrl+C` quit, `Esc` close drawer or quit, `Up`/`k` & `Down`/`j` select disk, `Enter` toggle latency drill-down, `1`/`2`/`3` window (`30s`/`60s`/`120s`), `e` toggle events filter, `Tab` switch pool.
+  - Admin keys (`s` scrub, `v` verify, `p` pause/resume, `c` cancel) are blocked with `READ_ONLY_NOTICE` on `mon.sock` or `PermissionDenied` and open `ConfirmModal` where **only `y`/`Y` confirms** (`n`, `N`, `Esc`, and `Enter` cancel; auto-dismisses below `20x10`).
+- **System integration (`packaging/`):**
+  - `packaging/systemd/ferraid@.service`: `Type=notify`, `ExecStart=/usr/bin/ferraid serve %i`, `RuntimeDirectory=ferraid`, `RuntimeDirectoryPreserve=yes`, `Restart=on-failure`, `WatchdogSec=30s`, `TimeoutStartSec=infinity`, `TimeoutStopSec=330s`, `KillMode=process`, `OOMScoreAdjust=-500`. Pure-Rust `sd_notify` (`crates/ferraid-control/src/control/systemd.rs`, supports filesystem and `@abstract` sockets); `WatchdogGuard` pings `CoordHandle::heartbeat` every `(WATCHDOG_USEC / 3000).clamp(100, 10_000)` ms.
+  - `packaging/tmpfiles.d/ferraid.conf`: creates `/run/ferraid` (`0755`), `/run/ferraid/pools` (`0755`), `/var/lib/ferraid` (`0750 root:ferraid-mon`), `/var/lib/ferraid/pools` (`0750 root:ferraid-mon`).
+  - `packaging/udev/90-ferraid.rules`: triggers `/usr/bin/ferraid internal udev-link %k` on `ublkb*` `add|change`; `udev-link` performs zero block-device I/O (reads only `<run_dir>/pools/*/ublk.json` and `meta.json`).
+  - `ferraid systemd install` (`crates/ferraid-control/src/control/systemd_install.rs`) embeds all three templates via `include_str!`, installs atomically with RAII `InstallRollbackGuard`, supports `--print`/`--dry-run`/`--yes`/`--root`, and runs best-effort `systemctl daemon-reload`, `udevadm control --reload-rules`, and `systemd-tmpfiles --create` when `root == "/"`.
+- **`ferraid up` & `ferraid down`:** Default `up` delegates to `systemctl start ferraid@<pool_guid_hex>.service` (rejecting runtime override flags; exit `5` hints `sudo ferraid systemd install` or `--foreground`). `down` checks mounted vdevs (exit `3` unless `--force`), waits for `StopPhaseKind::Complete`, probes `pool.lock` + `ublk.json` on premature disconnect (`StopOutcomeUnknown`), and supports `--force` orphan cleanup strictly under `PoolLockGuard`.

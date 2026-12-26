@@ -1,0 +1,172 @@
+# Ferraid Architecture
+
+> **Scope:** Workspace crate layering, feature flags, pure-core boundary, production runtime threading, and end-to-end I/O and lifecycle dataflows.  
+> **Owned Crates / Entry Points:** `Cargo.toml`, `crates/ferraid-parity`, `crates/ferraid-core`, `crates/ferraid-proto`, `crates/ferraid-datapath`, `crates/ferraid-control`, `crates/ferraid-cli`.  
+> **Related Docs:** [invariants.md](invariants.md) · [formats-and-metadata.md](formats-and-metadata.md) · [contracts.md](contracts.md) · [reusable-components.md](reusable-components.md) · [testing.md](testing.md)
+
+## 1. Workspace Layering & Crate Dependency DAG
+
+Ferraid is a 9-crate Linux-only Cargo workspace (`edition = "2024"`, `resolver = "3"`, `license = "GPL-3.0-or-later"`). All 9 crates build and test together via plain `cargo build` / `cargo test`.
+
+```mermaid
+flowchart TD
+    parity["ferraid-parity\nGF(2^8) P/Q/R codec"]
+    core["ferraid-core\nPure ArrayCore, sync, formats, 2PC"]
+    proto["ferraid-proto\nNDJSON RPC, StatusInfo, telemetry"]
+    datapath["ferraid-datapath\nublk, io_uring, GPT, assemble, coord"]
+    control["ferraid-control\nPoolService, OfflineOp, IPC, systemd"]
+    cli["ferraid-cli\nferraid binary & ratatui TUI"]
+
+    sim["ferraid-sim\nSimDev, SimExecutor, fuzzers, canaries"]
+    test["ferraid-test\nKVM VM conformance harness"]
+    fuzz["ferraid-fuzz\n14 Bolero byte targets (publish=false)"]
+
+    core --> parity
+    proto --> core
+    datapath --> core
+    datapath --> proto
+    control --> core
+    control --> proto
+    control --> datapath
+    cli --> core
+    cli --> proto
+    cli --> datapath
+    cli --> control
+
+    sim --> core
+    sim --> proto
+    test --> core
+    test --> proto
+    test --> datapath
+    test --> control
+    fuzz -. dev-dep .-> core
+    fuzz -. dev-dep .-> datapath
+    fuzz -. dev-dep .-> sim
+```
+
+Production layering flows strictly bottom-up: `ferraid-parity` → `ferraid-core` → `ferraid-proto` → `ferraid-datapath` → `ferraid-control` → `ferraid-cli`.
+
+| Crate | Normal Workspace Deps | Feature Flags | Key External Deps | Ownership Summary |
+|---|---|---|---|---|
+| `ferraid-parity` | *(none)* | *(none)* | `fearless_simd` | `#![forbid(unsafe_code)]` positional `GF(2^8)` P/Q/R codec, runtime-dispatched SIMD kernels, erasure reconstruction, Intel ISA-L C oracle tests |
+| `ferraid-core` | `ferraid-parity` | `test-utils`, 8 `canary-*` flags | `xxhash-rust`, `zerocopy`, `serde` | Pure deterministic RAID engine (`ArrayCore<D>`), `BlockDev` / `AlignedBuf` / pools, clock-free `sync/` primitives, `SealedPage` / `AbPair`, `ConfigPage`, `ArrayMeta`, `ConfigMirror`, `IntentLog`, `RebuildState`, cold-path `FileDev`, `test_seed` |
+| `ferraid-proto` | `ferraid-core` | `test-utils` | `serde` | Clock-free wire protocol (`WireRequest` / `WireResponse`, `RpcRequest` / `RpcResponse`), `ActionPlan` / `PlanAction`, shared `StatusInfo` / `ArrayStatus` / `VdevStatus`, `LatencyHist`, `RateWindow`, `write_amp_x100`, `TelemetrySampler` |
+| `ferraid-datapath` | `ferraid-core`, `ferraid-proto` | `test-utils` | `libublk`, `io-uring`, `smol`, `event-listener`, `libc`, `xxhash-rust`, `serde`, `serde_json`, `anyhow`, `thiserror` | Linux `ublk` device shell & `UBLK_F_USER_RECOVERY`, `UringReactor` / `UringDev` / `MeteredUringDev`, coordinator thread & mailbox/peek/jobs/replace/admin/config, centralized backing opens, UEFI GPT codec/planners, host config/intent/rebuild persistence, `mountinfo`, discovery, two-phase assembly, preflight & planning |
+| `ferraid-control` | `ferraid-core`, `ferraid-proto`, `ferraid-datapath` | `test-utils` (`dep:tempfile`) | `smol`, `event-listener`, `libc`, `serde`, `serde_json`, `anyhow`, `thiserror` | `OfflineOp` admin verbs (`pool create`, `add`, `remove`, `import`, `rebind`, `rename`, `recover`, `wipe`), `PoolService` (`serve`, `up`, `down`, orphan cleanup, `udev-link`), dual-socket NDJSON IPC reactor/client, `sd_notify` & `WatchdogGuard`, embedded systemd/udev/tmpfiles installer, `downcast_ref`-only error classification |
+| `ferraid-cli` | `ferraid-core`, `ferraid-proto`, `ferraid-datapath`, `ferraid-control` | `default = ["tui"]`, `tui` (`dep:ratatui`, `dep:crossterm`) | `clap`, `clap_complete`, `env_logger`, `serde`, `serde_json`, `anyhow`, optional `ratatui` / `crossterm` | `ferraid` binary dispatch (`cli`, `cli_control`, `cli_offline`, `cli_daemon`, `inspect_config`), nested `--json` envelopes (`output`), `NO_COLOR`/`--plain`-safe `render`, `ferraid top` dashboard (`tui`) |
+| `ferraid-sim` | `ferraid-core` (`test-utils`), `ferraid-proto` | forwards all 8 `canary-*` flags to `ferraid-core` | `rand`, `rand_chacha`, `arbitrary`, `xxhash-rust`, `serde_json` | Deterministic `SimDev` / `SimExecutor`, `ChaCha8Rng` substreams, workload harness & oracle (`fuzz/`), `ferraid-sim` CLI binary, `sim`, `sim_soak`, and `sim_canaries` test binaries |
+| `ferraid-test` | `ferraid-core`, `ferraid-proto`, `ferraid-datapath`, `ferraid-control` (all `test-utils`) | *(none)* | `anyhow`, `libc`, `rand`, `sha2` | Root KVM VM conformance harness (`ArrayRig`, `DaemonChild`, `DmDevice`, `LoopDev`, `fs`, `workload`) and `conformance`, `dm_faults`, `dm_soak` binaries |
+| `ferraid-fuzz` | *(empty `[dependencies]`)* | *(none)* | dev-deps: `bolero`, `arbitrary`, plus `core`, `datapath`, `sim` | Pure Bolero crate (`publish = false`, zero `[[bin]]`) housing all 14 `fuzz_*` byte targets and checked-in `tests/__fuzz__/` corpora & dictionaries |
+
+The 8 `canary-*` feature flags on `ferraid-core` (re-exported by `ferraid-sim`) inject deliberate bugs strictly for simulation falsifiability proofs; see [invariants.md](invariants.md#6-8-canary-falsifiability-matrix).
+
+## 2. Pure Core & Monomorphization Boundary
+
+### `ferraid-parity`
+- Compiles with `#![forbid(unsafe_code)]` and is re-exported from `ferraid-core` as `ferraid_core::parity`.
+- Positional `GF(2^8)` arithmetic over polynomial `0x11d` with generator `g = 0x02`: `ParityKind::P` (`1`), `ParityKind::Q` (`2^{s_i}`), `ParityKind::R` (`4^{s_i}`).
+- Bounds: `MAX_PARITY = 3`, `MAX_DATA_SLOT = 254` (`DataSlot(255)` is rejected because `2^255 == 2^0 == 1`), `MAX_DATA_DISKS = 255`.
+- Portable SIMD dispatch via `fearless_simd` with zero steady-state heap allocations; every `ParityCode` method tags buffers explicitly (`DataShard`, `ParityShard`, `ParityShardMut`, `Shard`, `ShardMut`). See [crates/ferraid-parity/README.md](../crates/ferraid-parity/README.md) for the full math specification.
+
+### `ferraid-core`
+- **Monomorphized hot path:** All core types (`ArrayCore<D>`, `IntentLog<D>`, `ConfigMirror<D, T>`, `DataDiskManager<D>`, `ParityDiskManager<D>`, `IntentMeteredDev<D>`) are generic over `D: BlockDev` (`crates/ferraid-core/src/blockdev.rs`). There is zero `dyn BlockDev` on the I/O hot path.
+- **Single-threaded cooperative async:** Interior mutability uses `Cell` / `RefCell`, and all `ArrayCore` / `IntentLog` methods take `&self`. A `RefCell` borrow is never held across `.await` or `Waker::wake()`.
+- **Strict purity rules:**
+  - No thread/task `spawn`.
+  - No wall clock / ambient time (`ArrayCore::now_ticks` is caller-injected via `set_now_ticks` / `clear_idle`).
+  - No OS entropy (GUIDs and `boot_id` are generated outside `ferraid-core`).
+  - No dependence on `HashMap` iteration order (uses `BTreeMap`, `BTreeSet`, and fixed arrays).
+  - No durability side effects in `Drop` (`Drop` only releases locks, wakes waiters, returns pooled buffers, decrements `inflight`, stamps write generations, or drops handles).
+- **Sole cold-path OS adapter:** `crates/ferraid-core/src/file_dev.rs` (`FileDev`, blocking `pread`/`pwrite`/`sync_data` plus `flock_exclusive_nonblocking_udev_tolerant`). None of the RAID, intent, config, or `sync/` logic depends on OS time or threads.
+- **Geometry (`crates/ferraid-core/src/layout.rs`):** Positional 1:1 mapping where virtual byte `X` of data vdev `i` equals byte `X` of data disk `i`. `ArrayLayout` enforces power-of-two `granule_size >= BLOCK_ALIGN` (`DEFAULT_GRANULE_SIZE = 64 KiB`), power-of-two `region_size >= granule_size` (`DEFAULT_REGION_SIZE = 1 GiB`), `num_data >= 1`, and `num_parity >= 1`. Shorter data disks implicitly zero-pad up to `parity_cover = align_up(max_data_len, meta.io_align)`.
+
+## 3. Production Runtime Threading & Async Model
+
+A running pool daemon (`ferraid serve <PoolGuid>` or `ferraid up --foreground`) separates kernel `ublk` queues, the single-threaded RAID/`io_uring` coordinator, blocking cold offloads, read-only IPC observation, and systemd watchdog checks:
+
+```mermaid
+flowchart LR
+    kernel["Linux kernel\n/dev/ublkbN (per data vdev)"]
+    vd["ferraid-vd{vdev} (1 per data vdev)\nnr_queues=1, queue_depth=64\nUblkQueue + LocalExecutor\nReplyRouter + ScratchPool + vd_pump_task"]
+    coord["ferraid-coord (1 thread)\nLocalExecutor<'static>\nUringReactor (256 slots)\nRc<ArrayCore<MeteredUringDev>>\nRc<ConfigManager<UringDev>>\nJobRegistry + 1s housekeeping"]
+    unblock["smol::unblock pool\nConfigManager host commits,\nspare prep, rebuild.state,\nublk.json hash sync, Execute preflight"]
+    disks["Backing devices\nO_DIRECT | O_EXCL + flock"]
+    peek["PeekHandle\nRwLock<Arc<CoreSnapshot>>\nAtomicDiskTelemetry / AtomicIoClassHist\nEventLog (256) + Telemetry ring (120)"]
+    ipc["ferraid-ipc (smol reactor)\nadmin.sock (0600)\nmon.sock (0660 root:ferraid-mon)"]
+    wd["ferraid-watchdog\nWatchdogGuard"]
+
+    kernel <-->|"ublk io_cmd / commit"| vd
+    vd -->|"DoorbellChannel<CoordMsg>\n(EventfdDoorbell)"| coord
+    coord -->|"QueueBridge / DoorbellChannel<IoReply>"| vd
+    coord <-->|"CoordState::run_offload\n+ wake_doorbell"| unblock
+    coord <-->|"io_uring Read/Write/Fsync"| disks
+    coord -->|"publish on transitions\n& 1s tick"| peek
+    ipc -->|"read-only RPCs inline\n(zero mailbox hop)"| peek
+    ipc -->|"mutating RPCs\nvia smol::unblock"| coord
+    wd -->|"CoordHandle::heartbeat"| coord
+```
+
+### Transport & Wakeup Mechanics
+- **`DoorbellChannel<T>` (`crates/ferraid-datapath/src/coordinator/mailbox.rs`):** A closed-aware `Mutex<ChannelState<T>>` (`VecDeque<T>` + `closed`) paired with an edge-triggered `EventfdDoorbell` (`eventfd(0, EFD_CLOEXEC)`). Only the empty → non-empty push rings the eventfd, coalescing bursts into a single wakeup. `CloseOnDrop<T>` closes and drains the channel on exit or panic unwind so waiting RPC callers disconnect immediately.
+- **Queue → Coordinator:** `ferraid-coord` keeps an 8-byte `opcode::Read` armed on its mailbox eventfd (`DOORBELL_USER_DATA = u64::MAX`) inside `UringReactor`.
+- **Coordinator → Queue:** Each `ferraid-vd{vdev}` spawns an auxiliary `vd_pump_task` via `UblkIoHandler::spawn_aux` that keeps an 8-byte `opcode::Read` of `bridge.eventfd_raw()` armed on the queue's own `ublk` `io_uring` (`UblkUringData::Target`). Replies wake parked per-tag `Waker`s in the thread-local `ReplyRouter`.
+- **Offload Wakeup:** Blocking cold operations (`CoordState::run_offload`) run on `smol::unblock` wrapped in `wake_doorbell` (`DoorbellWakeFuture`), ensuring the task is marked runnable on `smol::LocalExecutor` *before* ringing the coordinator's eventfd.
+- **Lock-Free Peeking (`crates/ferraid-datapath/src/coordinator/peek.rs`):** Read-only RPCs (`Ping`, `Status`, `Events`, `TelemetryHistory`) run inline on `ferraid-ipc` against `PeekHandle` without entering the coordinator mailbox. Healthy I/O never allocates or publishes a `CoreSnapshot`; snapshots publish only on degraded reads, errors, health/intent transitions, job state changes, or the 1 s housekeeping tick.
+- **Per-I/O Metering (`crates/ferraid-datapath/src/io/metered_dev.rs`):** `MeteredUringDev` wraps `UringDev`, timing each op with `Instant::now()` and recording microseconds via `Relaxed` atomics into shared `Arc<AtomicDiskTelemetry>` (`IoClass::{Data, Parity, Intent, Config}`, 24 log2-µs buckets).
+
+## 4. End-to-End I/O & Lifecycle Dataflows
+
+### Guest Read (`ArrayCore::read`)
+1. `VdQueueHandler::handle_io` (`crates/ferraid-datapath/src/ublk/array_target.rs`) checks `bytes <= io_buf.len()`, checks out an `AlignedBuf` from the queue-local `ScratchPool`, sends `CoordMsg::Io { vdev, tag, op: VdevOp::Read { off, buf }, reply }`, and awaits `TagReply`.
+2. `ArrayCore::read` (`crates/ferraid-core/src/array/mod.rs`):
+   - **Healthy fast path:** Lock-free passthrough via `HealthyData::read` (no `RangeLockTable`). On a fatal error, the disk self-marks `Failed` and seamlessly falls back to `degraded_read`.
+   - **Degraded path (`degraded_read`):** Locks covered granules in `RangeLockTable`, re-checks `as_healthy()`, increments `degraded_reads`, and calls `reconstruct_missing_into(..., ReconstructNeed::Single(DiskRef::Data(vdev)), ...)`.
+3. **Minimal-parity concurrent reconstruction (`reconstruct_missing_into`):** Zero-fills shorter disks past `m.len()` (counted as present). Selects only `initial_missing_data` healthy parities in `P → Q → R` order (`0` parities when all data disks are healthy, e.g. parity rebuild). Reads healthy data disks in drain-all waves of `DATA_IO_BATCH = 16` alongside selected parities; on a fatal survivor read error, preserves already-read shards and fetches only the minimum additional unread healthy parities. Decodes via `ParityCode::reconstruct_subset`.
+4. Coordinator always returns `Some(buf)` in `IoReply` (on both success and error); `VdQueueHandler::handle_io` re-wraps it in `PooledBuf::from_buf` for recycling, copies `returned[..copy_len]` into `io_buf`, records end-to-end latency in `AtomicIoClassHist`, and commits via `q.submit_io_commit_cmd`.
+
+### Guest Write (`ArrayCore::write`) — Always RMW
+There is no separate full-stripe write path; every write performs read-modify-write over the exact aligned `[off, off + len)` span:
+1. `VdQueueHandler::handle_io` rejects writes with `-EROFS` when `read_only`, copies `io_buf[..bytes]` into a pooled `AlignedBuf`, and sends `VdevOp::Write` to `ferraid-coord`.
+2. `check_request` validates `len > 0`, `io_align` alignment, bounds, and `disk.accepts_guest_writes()` (only `DataSlotState::Healthy`; `Rebuilding` data spares reject guest writes so RMW never folds unfilled garbage into parity).
+3. Acquires `RegionClearGate::enter_write(regions)` **before** stripe locks (waits if any region is `clearing`, then increments `in_flight_writes[r]` via `RegionWriteGuard`).
+4. Acquires exclusive granule range lock in `RangeLockTable` (conflict-ordered range-FIFO) and re-checks `accepts_guest_writes()`.
+5. Calls `mark_regions_dirty(regions)` on every `writable_parity()` member — blocks until durable on each parity disk's intent log (elided in RAM fast path when already dirty).
+6. Acquires generation-stamped `HealthyData` lease.
+7. Concurrently (drain-all `join2` + `join_opt_array`) reads `old_data` and each `WritableParity`'s old parity into `PooledBuf`s from `ArrayCore::scratch`. Fatal parity read errors drop that parity slot and continue; data read errors or transient parity read errors abort.
+8. Computes `delta = old_data ^ new_data` in place via `parity::xor_into`; folds per-parity deltas in place via `ParityCode::apply_delta`.
+9. Calls `stamp_regions(regions)` and binds RAII `WriteStampGuard` (dropped *before* `_guard` and `_write_gate`, guaranteeing `write_gen += 1` precedes `in_flight_writes` decrement).
+10. Writes new data **strictly first** (`data_lease.write`). Fatal data write errors fail the disk and abort *before* parity is touched.
+11. Concurrently (drain-all) writes new parity to all still-valid `active_parity` leases. Fatal parity write errors degrade-and-continue (guest write still succeeds).
+12. **Transient parity write rollback:** If any parity write returns a transient error, reverses `apply_delta` on *every* parity slot where `wrote_parity[k] == true`, restores `orig_data = delta ^ data`, issues concurrent drain-all rollback writes to data and written parities (failing any disk whose rollback write fails), pins `regions` in `RegionDirtyTracker::unsettled`, and returns `Err`.
+13. Ack means **accepted** (may reside in volatile disk write cache), not durable.
+
+### Flush, `settle`, and `clear_idle`
+- **`flush(vdev)`:** Concurrent drain-all `lease.flush()` + `join_writable_parity(|_, p| p.flush())`; data-first error check. Deliberately never touches intent logs.
+- **`settle()`:** Refuses while `recover_state.is_active()`. Calls `flush_all_writable()` (producing a private zero-sized unforgeable `AllWritableFlushedProof`), skips `settle_parity_logs` if `has_unflushed_failed_data()` (`DataDiskManager::{write_epoch, flushed_epoch}`), otherwise clears non-`unsettled` dirty bits on `healthy_parity()` only and sets `clean_shutdown = 1` only when non-degraded, zero `unsettled`, and bitmap empty.
+- **`clear_idle(now_ticks, dwell_ticks)`:** Driven on the 1 s housekeeping tick with `DWELL_MS = 10_000 ms` (guarded by `idle_clear_running` so no-op ticks never burn a `job_id`). Collects idle, non-`unsettled`, non-busy candidates strictly from `healthy_dirty_region_union()` (never `Rebuilding` parity). Issues one whole-device `flush_all_writable()`, then per candidate re-checks `can_clear_after_flush` and `clear_gate.try_begin_clear(r)` before clearing the region on each healthy parity log — decoupled from full-region `RangeLockTable` locks.
+
+### Boot, Recovery & `UBLK_F_USER_RECOVERY` Attach
+Orchestrated by `PoolService::run_with_progress` (`crates/ferraid-control/src/control/pool_service/lifecycle.rs`), `coordinator/boot.rs`, and `ublk/array_target.rs`:
+1. Acquire `PoolLockGuard` **strictly before** any host-config scan or disk open.
+2. `coordinator::spawn_with_options` runs `boot::assemble_core`: generates `boot_id` via `getrandom(2)`, executes two-phase assembly (`disk::assemble::assemble_for_daemon`), and arms the coordinator eventfd doorbell on `UringReactor`.
+3. If R/W: runs `ConfigMirror::roll_forward_reporting_failed` (dropping unreachable host replicas while `total_replicas > 1`) and `fence_absent_parity_at_boot` (if `--allow-degraded` and any `Ok` parity is absent, bumps its `parity_epoch` and marks it `Failed`; `ConfigUpdateOutcome::InDoubt` aborts boot).
+4. Wraps present data/parity `UringDev`s in `MeteredUringDev`, derives `parity_cover` from persisted `meta.io_align`, opens/recreates per-parity `IntentLog`s (`open_boot_parity_intents`), constructs `ArrayCore::new(...)`, and resolves any off-array `rebuild.state` checkpoint against `boot_dirty_regions`.
+5. Writes atomic `meta.json`, installs signal handlers (`SIGINT`/`SIGTERM` → `eventfd`, 3rd signal `_exit(130)`), binds `admin.sock` and `mon.sock` immediately (so `Ping`/`Status`/`Events`/`Stop` work during recovery via `PeekHandle`), and starts `WatchdogGuard` when `$NOTIFY_SOCKET` and `$WATCHDOG_USEC` are configured.
+6. Drives `recover_step_granules(32)` to completion (`boot.waiter`), publishing `InProgressRegion` progress and sending systemd `STATUS=` updates. (Read-only boot skips all writes and marks `was_clean = read_only_was_clean`.)
+7. **Strictly after recovery:** Calls `attach_or_recover_vdevs` — reattaches quiesced `ublk` devices from validated `ublk.json` (`UBLK_F_USER_RECOVERY | UBLK_F_USER_RECOVERY_REISSUE`) or creates fresh devices (writing `ublk.json` strictly *before* `UBLK_U_CMD_START_DEV`), creates `/dev/disk/by-ferraid/<pool>/<member>` symlinks, and sends `CoordMsg::SetVdevs`.
+8. Sends systemd `READY=1`.
+
+### Background Jobs & Live Replace
+- **`JobRegistry` (`crates/ferraid-datapath/src/coordinator/jobs.rs`):** Tracks `recovery` (non-cancellable, `job_id = 1`), `rebuild`, `scrub`, and `verify` (all cancellable), plus `idle_clear_running` and `JobHistory`.
+  - *Acceptance before reply:* `job.publish_snapshot()` and `state.publish_snapshot()` complete *before* returning `Ok(JobHandle)`.
+  - *Outcome before clear:* `finish_job` pushes `CompletedJob` into `history` *before* calling `job.clear_active()`.
+- **Batching & ABA protection:** `SweepSlot<S, B>` (`crates/ferraid-core/src/array/sweep.rs`) pairs `AsyncMutex` with a monotonic `SweepGen(u64)` so cancel+restart cannot corrupt buffers or let a stale task cancel a successor sweep. Batches run `recover_step_granules(32)`, `scrub_step(32)`, `verify_step(32)`, and `rebuild_step(16)`. Cooperative pause/resume/cancel checks run strictly between batches (never holding a stripe lock).
+- **`ReplaceJob` (`crates/ferraid-datapath/src/coordinator/replace.rs`):** Single-pass `prepare_spare_disk` on the held `VerifiedTarget<ReadWrite>`, zero intermediate 2PC commits (persists `Failed` on fresh start, writes `rebuild.state` with `clean_pause = false`, swaps into `ArrayCore`, drops old replica, runs `rebuild_regions` if resuming a crashed parity rebuild, checkpoints every `1 GiB` or `60 s`, flushes & sets `clean_pause = true` on clean pause/shutdown, commits one 2PC update on completion, then unlinks `rebuild.state` and stale old host intent file).
+
+### Phased Shutdown
+`ArrayHandle::do_stop_with_phases` (`crates/ferraid-datapath/src/ublk/array_target.rs`) emits `EventKind::StopPhase` across:
+1. **`DrainingUblk`:** Two-phase `teardown_attached_vdevs` — Pass 1 `kill_dev` on all vdevs → join all `ferraid-vd{vdev}` threads → Pass 2 `del_dev` on all vdevs.
+2. **`SettlingParity`:** `coord.settle()` flushes member disks and settles intent logs.
+3. **`SyncingMetadata`:** `coord.shutdown()` cancels housekeeping, wakes parked jobs, drains `inflight == 0 && !reactor.has_inflight()`, marks `peek.mark_stopped()`, closes mailbox, and joins `ferraid-coord`.
+4. **`RemovingLinks`:** Unlinks `ublk.json` *only if* `teardown_del_errors` is empty (preserving it for retry otherwise) and removes `/dev/disk/by-ferraid/<pool>` symlinks guarded by `.pool_guid`.
+5. **`Complete`:** `PoolService` sleeps briefly so `WaitEvents` pollers observe `Complete`, then `RuntimeLifecycleGuard::teardown()` unlinks sockets, removes `meta.json`, releases `PoolLockGuard`, and restores signals.

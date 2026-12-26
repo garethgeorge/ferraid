@@ -1,0 +1,178 @@
+# Ferraid Invariants & Falsifiability Matrix
+
+> **Scope:** Load-bearing correctness, durability, 2PC, concurrency, memory, ownership, and hygiene invariants across the workspace.  
+> **Owned Crates / Entry Points:** `crates/ferraid-parity`, `crates/ferraid-core`, `crates/ferraid-datapath`, `crates/ferraid-control`, `crates/ferraid-sim`.  
+> **Related Docs:** [architecture.md](architecture.md) · [formats-and-metadata.md](formats-and-metadata.md) · [contracts.md](contracts.md) · [testing.md](testing.md)
+
+Every invariant below is structured as **Invariant → Why / Failure Mode → Code Anchor → Enforcer** so changes to a module immediately surface what must hold and which test, canary, or static guard verifies it.
+
+---
+
+## 1. Data, Parity & Trust Model
+
+### Data disks are always ground truth
+- **Invariant:** Ferraid stores no per-block content hashes. Recovery and `scrub` never modify data disks to match parity; on inconsistency, `scrub` rewrites parity from data. `verify` never writes or flushes.
+- **Why / Failure Mode:** Plain independently mountable data disks cannot carry inline checksums; overwriting healthy data from stale/corrupt parity would destroy user filesystems.
+- **Code Anchor:** `crates/ferraid-core/src/array/scrub.rs`, `crates/ferraid-core/src/array/verify.rs`, `crates/ferraid-core/src/array/recover.rs` (`flush_writable_parity` never flushes data).
+- **Enforcer:** `crates/ferraid-sim/tests/sim/recovery/scrub_consistency.rs`, `crates/ferraid-test/tests/conformance/core/degraded_scrub_conformance.rs` (`degraded_scrub_adopts_backing_corruption`).
+
+### Positional `GF(2^8)` slot stability & persisted `io_align`
+- **Invariant:** `DataSlot` is strictly `0..=254` (`MAX_DATA_SLOT = 254`; slot `255` rejected because `2^255 == 2^0 == 1`). `ArrayMeta::members` order is canonical and positional. Shorter data disks contribute implicit zeros past `len_bytes()` up to `parity_cover = align_up(max_data_len, meta.io_align)`. Final partial granules clamp to `ArrayCore::granule_span(granule)`.
+- **Why / Failure Mode:** Reordering slots or deriving `io_align` from currently attached disks (e.g., booting degraded without a 4Kn disk) changes parity coefficients or `parity_cover` and silently corrupts reconstruction.
+- **Code Anchor:** `crates/ferraid-parity/src/lib.rs`, `crates/ferraid-core/src/meta.rs` (`ArrayMeta::io_align`, `validate`), `crates/ferraid-core/src/layout.rs` (`required_parity_len_aligned`), `crates/ferraid-core/src/array/mod.rs` (`granule_span`).
+- **Enforcer:** `crates/ferraid-parity/tests/c_reference_compat.rs` (`prop_*` against Intel ISA-L), `crates/ferraid-parity/tests/parity_suite.rs` (`prop_*`), `fuzz_parity`, `crates/ferraid-test/tests/conformance/core/geometry_and_multiparity_conformance.rs`.
+
+### Data-first write & transient parity rollback
+- **Invariant:** `ArrayCore::write` writes the data disk strictly before writing any parity disk. If a parity write fails with a transient error, it reverses `apply_delta` across *all* parity slots where `wrote_parity[k] == true`, restores `orig_data = delta ^ data`, rolls back data and written parities concurrently (failing any disk whose rollback write fails), pins `regions` in `RegionDirtyTracker::unsettled`, and returns `Err`.
+- **Why / Failure Mode:** Writing parity before data or failing to roll back concurrent partial writes leaves data and parity out of sync after a failed/retried write.
+- **Code Anchor:** `crates/ferraid-core/src/array/mod.rs` (`ArrayCore::write`), `crates/ferraid-core/src/array/dirty_tracker.rs` (`unsettled`).
+- **Enforcer:** `crates/ferraid-sim/tests/sim/array/array_consistency.rs`, `crates/ferraid-sim/tests/sim/sweep/sweep_fault_policy.rs`, `fuzz_array_core`, `REGRESSION_SEEDS` (`crates/ferraid-sim/tests/sim/array/fuzz_smoke.rs`).
+
+---
+
+## 2. Write-Hole & Durability Ordering
+
+### Mark-dirty durable before write
+- **Invariant:** Every `writable_parity()` member's `IntentLog` must have all covered regions durably marked dirty (`flush()` completed) *before* `ArrayCore::write` issues any data or parity write.
+- **Why / Failure Mode:** A power cut mid-RMW without a durable dirty bit skips that region during crash recovery, creating a silent parity write hole.
+- **Code Anchor:** `crates/ferraid-core/src/array/mod.rs` (`mark_regions_dirty`), `crates/ferraid-core/src/intent.rs` (`mark_dirty`, `persist`).
+- **Enforcer:** Canary `canary-skip-intent` (`canary_write_hole_is_caught`), `crates/ferraid-sim/tests/sim/sweep/crash_recovery_sweep.rs`, `crates/ferraid-test/tests/dm_soak.rs`.
+
+### Data write errors are never swallowed
+- **Invariant:** A failed `data_lease.write` in `ArrayCore::write` aborts immediately (failing the disk on fatal errors) before any parity disk is written and propagates `Err` to the caller.
+- **Why / Failure Mode:** Returning `Ok` after a failed data write causes silent data loss once the caller assumes acceptance.
+- **Code Anchor:** `crates/ferraid-core/src/array/mod.rs` (`data_lease.write`).
+- **Enforcer:** Canary `canary-ignore-write-error` (`canary_swallowed_write_error_is_caught`).
+
+### Flush-before-clear via unforgeable proof & unflushed-failed-data fence
+- **Invariant:** Dirty intent bits may only be cleared by `settle()` or `clear_idle()` after `flush_all_writable()` succeeds (minting the private zero-sized `AllWritableFlushedProof`), and never when `has_unflushed_failed_data()` is true (`DataDiskManager::{write_epoch, flushed_epoch}`). `clear_idle()` also re-checks `write_gen` and `RegionClearGate::try_begin_clear(r)` before clearing each region.
+- **Why / Failure Mode:** Clearing a dirty bit while data or parity writes sit in volatile disk cache (or belonged to a disk that failed before flush) creates a write hole on power loss.
+- **Code Anchor:** `crates/ferraid-core/src/array/mod.rs` (`AllWritableFlushedProof`, `settle`, `clear_idle`), `crates/ferraid-core/src/disk/data.rs` (`write_epoch`, `flushed_epoch`), `crates/ferraid-core/src/array/dirty_tracker.rs` (`RegionClearGate`).
+- **Enforcer:** Canary `canary-clear-idle-no-flush` (`canary_clear_idle_write_hole_is_caught`), `crates/ferraid-test/tests/dm_faults/dm_lifecycle.rs` (`dm_clear_idle_ticker`).
+
+### Never clear dirty bits on a `Rebuilding` parity disk
+- **Invariant:** `clear_idle()` and `settle()` collect candidates and clear dirty bits strictly on `healthy_parity()` (`Healthy && !intent_degraded`), never on `Rebuilding` parity disks.
+- **Why / Failure Mode:** A rebuilding parity disk still lacks consistent parity in un-rebuilt regions; clearing its dirty bits prematurely hides inconsistent regions across a crash.
+- **Code Anchor:** `crates/ferraid-core/src/array/mod.rs` (`healthy_dirty_region_union`, `clear_idle_region_on_parity`).
+- **Enforcer:** Canary `canary-rebuilding-parity-clear` (`canary_rebuilding_parity_clear_is_caught`).
+
+### External intent-log `EIO` never fails a healthy parity disk
+- **Invariant:** Fatal I/O errors on an `IntentLocation::External` (`intent_*.img`) latch RAM-only `intent_degraded = true` (reporting all regions dirty, forcing `was_clean_shutdown() == false`, turning clears/clean-shutdown into no-ops) without failing the parity disk. Under `ExternalIntentErrorPolicy::DegradeIntent` writes continue; under `FailClosed` clean-region writes fail while parity stays `Healthy`. By contrast, `IntentLocation::OnDisk` fatal intent errors *do* fail the parity disk (dropping both `dev` and `intent`).
+- **Why / Failure Mode:** Failing a healthy parity disk due to host-filesystem `EIO`/`ENOSPC` needlessly degrades array redundancy.
+- **Code Anchor:** `crates/ferraid-core/src/disk/parity.rs` (`IntentLocation`, `ExternalIntentErrorPolicy`).
+- **Enforcer:** Canary `canary-offarray-fail-parity-on-intent-eio` (`canary_offarray_fail_parity_on_intent_eio_is_caught`), `crates/ferraid-sim/src/fuzz/phases/intent_and_recover.rs`.
+
+### Absent-parity `parity_epoch` fencing on degraded R/W boot
+- **Invariant:** Booting R/W with `--allow-degraded` when an `MemberState::Ok` parity member is absent must durably commit `ArrayMeta::fence_absent_parity_for_rw_degraded` (marking it `Failed` and bumping its `parity_epoch`) *before* any guest write runs. `ConfigUpdateOutcome::InDoubt` (0 durable replicas) fails boot. `IntentParams::matches_expected` rejects mismatched `parity_epoch` on reopen, and `compute_resume_plan` restarts parity rebuild from zero on epoch mismatch.
+- **Why / Failure Mode:** Replugging a stale parity disk that missed degraded writes would pass identity checks and silently serve corrupted reconstruction.
+- **Code Anchor:** `crates/ferraid-core/src/meta.rs` (`fence_absent_parity_for_rw_degraded`, `bump_all_parity_epochs`), `crates/ferraid-core/src/intent.rs` (`IntentParams::matches_expected`), `crates/ferraid-core/src/rebuild_state.rs` (`compute_resume_plan`), `crates/ferraid-datapath/src/coordinator/boot.rs` (`fence_absent_parity_at_boot`).
+- **Enforcer:** Canary `canary-stale-parity-epoch` (`canary_stale_parity_epoch_is_caught`), `crates/ferraid-sim/tests/sim/intent/stale_parity_epoch.rs`, `prop_compute_resume_plan_invariants`, `crates/ferraid-test/tests/conformance/metadata_and_discovery.rs` (`degraded_rw_stale_parity_fence_vs_read_only`).
+
+### Recovery strictly precedes guest I/O & clears only the allowlist
+- **Invariant:** `attach_or_recover_vdevs` runs strictly after `boot.waiter` reports recovery completion; guest I/O during recovery triggers `debug_assert!` and returns `-EIO`. Recovery flushes writable parity (`ParityFlushedProof`) and clears only the positive `recovered_clean` allowlist (excluding regions pinned in `unsettled` due to unrecoverable granules).
+- **Why / Failure Mode:** Serving guest I/O against unrecovered dirty regions or clearing an unrecoverable region's dirty bit hides parity inconsistency.
+- **Code Anchor:** `crates/ferraid-control/src/control/pool_service/lifecycle.rs`, `crates/ferraid-datapath/src/coordinator/boot.rs`, `crates/ferraid-core/src/array/recover.rs`.
+- **Enforcer:** `crates/ferraid-sim/tests/sim/recovery/recovery_unsettled_dirty.rs`, `crates/ferraid-sim/tests/sim/intent/intent_and_partial_boot.rs`, `crates/ferraid-test/tests/dm_faults/dm_lifecycle.rs` (`dm_kill9_during_initial_recovery`).
+
+---
+
+## 3. Config 2PC & Assembly Safety
+
+### Monotonic `next_seqno` advanced before Phase 1
+- **Invariant:** `ConfigMirror::try_update_reporting_failed` advances `next_seqno` strictly before writing Phase-1 `Tentative` slots and never reuses a sequence number after an aborted or partial commit.
+- **Why / Failure Mode:** Reusing a seqno lets an orphaned `Tentative` page from an aborted transaction masquerade as part of a later transaction with divergent content across replicas.
+- **Code Anchor:** `crates/ferraid-core/src/config_store.rs` (`ConfigMirror::try_update_reporting_failed`).
+- **Enforcer:** Canary `canary-config-reuse-seqno` (`canary_config_reuse_seqno_is_caught`), `fuzz_config_2pc`, `crates/ferraid-sim/tests/sim/config/config_2pc_chaos.rs`.
+
+### Unanimous Phase-1 prepare before Phase-2 commit
+- **Invariant:** Phase 1 writes `CommitPhase::Tentative(seqno)` + `flush()` to `1 - live_slot` on *every* active replica; any single failure aborts without entering Phase 2. Phase 2 writes `CommitPhase::Committed(seqno)` + `flush()` to the same slot across all replicas, advancing `rep.ab` strictly after `flush()` succeeds (setting `rep.ab = None` on write-ok / flush-err so future writes re-probe). `InDoubt` (0 durable replicas, `>= 1` written) never advances in-RAM `current` / `seqno`.
+- **Why / Failure Mode:** Skipping prepare allows split-brain divergent `Committed` pages across replicas after partial writes or crashes.
+- **Code Anchor:** `crates/ferraid-core/src/config_store.rs` (`ConfigMirror::try_update_reporting_failed`, `roll_forward_reporting_failed`).
+- **Enforcer:** Canary `canary-2pc-skip-prepare` (`canary_2pc_skip_prepare_is_caught`), `fuzz_config_2pc`, `crates/ferraid-sim/tests/sim/config/config_2pc_chaos.rs`.
+
+### Disk authority, lineage check & unanimous `Tentative` discard
+- **Invariant:** On-disk Partition 2 replicas (`ReplicaId::Disk(MetaPartUuid)`) always outrank host replicas (`ReplicaId::Host`). Authoritative replicas with equal `seqno` and divergent payload return `ConfigStoreError::Diverged`; non-ancestor older `Committed` pages return `ConfigStoreError::LineageDiverged`. A `Tentative(t_seq > c_seq)` page is discarded back to `Committed(c_seq)` *only* under unanimous authoritative coverage at `Committed(c_seq)`; otherwise it rolls forward.
+- **Why / Failure Mode:** Discarding an uncommitted prepare when a peer is offline risks reverting a transaction that the vanished peer already committed.
+- **Code Anchor:** `crates/ferraid-core/src/config_store.rs` (`read_agree_tagged`, `is_valid_ancestor`, `expected_disk_meta_uuids`).
+- **Enforcer:** `fuzz_config_2pc`, `fuzz_config_slots`, `crates/ferraid-sim/tests/sim/config/config_chaos.rs`, `crates/ferraid-sim/tests/sim/parser_contracts.rs`.
+
+### Two-phase assembly TOCTOU verification
+- **Invariant:** Phase 1 is strictly lockless and never creates `config.img`. Phase 2 claims only active `Ok` replicas (`phase1_allowed_disk_meta_uuids`, unioned with `Committed(S)` replicas when `best_page` is `Tentative(S+1)`), re-reads GPT or kernel partition metadata directly from each held exclusive fd (`BackingStore::verify_claimed_slice` → `AssembleError::DeviceDrift`), and verifies Phase 2 `(seqno, meta)` matches Phase 1 (`check_phase_drift` → `AssembleError::ConfigDrift`).
+- **Why / Failure Mode:** Hot-swapped devices, stale kernel partition tables, or racing offline mutations between scan and open would silently bind the wrong member or poison consensus with ejected spares.
+- **Code Anchor:** `crates/ferraid-datapath/src/disk/assemble/phase1.rs`, `crates/ferraid-datapath/src/disk/assemble/backing_store.rs`, `crates/ferraid-datapath/src/disk/assemble/resolve.rs`.
+- **Enforcer:** `fuzz_assemble`, `sim_assemble_for_daemon_and_resume_candidates`, `crates/ferraid-test/tests/conformance/metadata_and_discovery.rs` (`dm_verify_claimed_kernel_partition_drift`, `dm_assemble_rejects_standalone_meta_partition_leaf`).
+
+### Validate `SealedPage` semantics before comparing A/B epochs
+- **Invariant:** `AbPair::open_parsed` validates the XXH3-128 trailer *and* full `SealedRecord::parse_wire` invariants (magic, version, role, zeroed reserved bytes, non-zero GUIDs, geometry, bounds) on *both* slots before comparing epochs. Ties break to slot `0` (A).
+- **Why / Failure Mode:** A corrupted or maliciously crafted higher-epoch page with a valid checksum would otherwise mask the intact older slot.
+- **Code Anchor:** `crates/ferraid-core/src/format/sealed.rs`, `crates/ferraid-core/src/format/ab_pair.rs`.
+- **Enforcer:** `fuzz_sealed_page`, `fuzz_config_page`, `fuzz_intent_log`, `fuzz_rebuild_state`, `crates/ferraid-sim/tests/sim/parser_contracts.rs`.
+
+---
+
+## 4. Concurrency, Memory, `ublk` & `io_uring` Safety
+
+### `ferraid-core` purity & no `RefCell` borrow across `.await` or `wake()`
+- **Invariant:** Zero `spawn`, wall clock, OS entropy, `HashMap` order dependence, or `Drop` durability side effects inside `ferraid-core`. Never hold a `RefCell` borrow across `.await` or `Waker::wake()`.
+- **Why / Failure Mode:** Ambient time/entropy breaks bit-identical deterministic simulation; borrows held across `wake()` panic with `BorrowMutError` on inline re-entrant wakes.
+- **Code Anchor:** `crates/ferraid-core/src/sync/waiters.rs` (`WaitCell`, `WakeBatch`), `crates/ferraid-core/src/sync/async_mutex.rs`, `crates/ferraid-sim/src/exec.rs` (`MAX_INLINE_REENTRANT_DEPTH = 4`).
+- **Enforcer:** `fuzz_sync_reentrant`, `fuzz_array_core`, all `ferraid-sim` suites (re-entrant waking enabled by default).
+
+### Drain-all I/O futures & fixed-address `AlignedBuf`
+- **Invariant:** `AlignedBuf` never reallocates or moves its 4096-aligned backing memory. Once polled, every device I/O future must be polled to completion using drain-all combinators (`sync::join::{join2, join_array, join_opt_array}`) — never short-circuiting `try_join` or `select!`. On early teardown, `UringReactor::cancel_and_drain()` submits `AsyncCancel` and waits for all `Submitted`/`Orphaned` slots and doorbell reads before dropping buffers.
+- **Why / Failure Mode:** Kernel `io_uring` holds raw pointers to borrowed buffers; dropping an active future causes use-after-free.
+- **Code Anchor:** `crates/ferraid-core/src/blockdev.rs`, `crates/ferraid-core/src/sync/join.rs`, `crates/ferraid-datapath/src/io/uring_dev.rs` (`OpSlot::Orphaned`, `cancel_and_drain`).
+- **Enforcer:** `crates/ferraid-datapath/src/coordinator/tests.rs`, `crates/ferraid-test/tests/dm_faults/` and `dm_soak.rs`.
+
+### Global lock ordering
+- **Invariant:**
+  - **Control/disk locks:** `PoolLockGuard` → `ExclusiveBacking` sorted by `DeviceKey` → host files.
+  - **Core async locks:** `RegionClearGate` → `RangeLockTable` (all-or-nothing, never nested) → `IntentLog::persist_lock`.
+  - **Shutdown/teardown:** Always two-phase `kill_dev` on all vdevs → join threads → `del_dev` (`del_dev_async_with_fallback`) to prevent AB-BA D-state deadlocks on mounted vdevs.
+- **Why / Failure Mode:** Violating lock or teardown order causes deadlocks across concurrent admins, mounted filesystems, or quiesced `ublk` queues.
+- **Code Anchor:** `crates/ferraid-control/src/control/pool_service/lifecycle.rs`, `crates/ferraid-core/src/array/mod.rs`, `crates/ferraid-core/src/sync/range_lock.rs`, `crates/ferraid-datapath/src/ublk/array_target.rs`.
+- **Enforcer:** `crates/ferraid-control/tests/sim_pool_lifecycle.rs`, `crates/ferraid-test/tests/conformance/control_plane.rs` (`conformance_flock_exclusivity`, `conformance_ublk_user_recovery`).
+
+### Algebraic slot handle ownership & `install_gen` lease gating
+- **Invariant:** `DataSlotState::Failed`/`Absent` hold zero device handles; `ParitySlotState::Failed`/`Absent` atomically drop both `dev` and `intent`. `install_gen` bumps only on `install_rebuilding` (preserved across `promote_rebuilding_to_healthy`).
+- **Why / Failure Mode:** Prevents stale in-flight I/O completions or late errors from a retired handle from failing or corrupting metrics on a newly installed replacement spare.
+- **Code Anchor:** `crates/ferraid-core/src/disk/data.rs`, `crates/ferraid-core/src/disk/parity.rs`, `crates/ferraid-core/src/disk/managed.rs`.
+- **Enforcer:** `crates/ferraid-sim/tests/sim/recovery/degraded_rebuild.rs`, `crates/ferraid-sim/src/fuzz/phases/rebuild.rs`.
+
+### `ublk/ramdisk.rs` preservation & `UBLK_ATTR_VOLATILE_CACHE`
+- **Invariant:** Never rewrite the proven `libublk` same-ring lifecycle in `crates/ferraid-datapath/src/ublk/ramdisk.rs`; wrap it. `basic_ublk_params` always sets `UBLK_ATTR_VOLATILE_CACHE` (omitting it causes the kernel to treat the device as write-through and suppress guest `FLUSH` commands).
+- **Why / Failure Mode:** Reordering `libublk` queue/ring calls breaks thread-local `io_uring` assumptions; missing `UBLK_ATTR_VOLATILE_CACHE` silently bypasses flush durability.
+- **Code Anchor:** `crates/ferraid-datapath/src/ublk/ramdisk.rs`, `crates/ferraid-datapath/src/ublk/mod.rs` (`basic_ublk_params`), `crates/ferraid-datapath/src/ublk/array_target.rs`.
+- **Enforcer:** `crates/ferraid-test/tests/conformance/core/ramdisk_conformance.rs`, `crates/ferraid-test/tests/conformance/core/passthrough_conformance.rs` (`passthrough_durability_smoke`), `crates/ferraid-test/tests/dm_faults/`.
+
+---
+
+## 5. Ownership, Planning & Code-Hygiene Guardrails
+
+| Invariant | Code Anchor | Enforcer (Automated Guard Test) |
+|---|---|---|
+| All live/offline backing opens in `ferraid-datapath` and `ferraid-control` go through `disk::device::{ExclusiveBacking, AnyExclusiveBacking, InspectBacking}` (no raw `FileDev::open*`, `File::open`, `OpenOptions::new`, or `fs::write` outside explicit allowlist `device.rs`, `fs_atomic.rs`, `pool_lock.rs`, `ublk/passthrough.rs`) | `crates/ferraid-datapath/src/disk/device.rs` | `disk::device::tests::no_unwrapped_file_dev_opens_in_production` |
+| Error classification walks `anyhow::Error::chain` via `downcast_ref` only — zero string matching on error messages across `proto`, `datapath`, `control`, `cli` (single allowlist: `!name.contains("..")` in `pool_lock.rs`) | `crates/ferraid-control/src/control/errors.rs` (`classify_error`) | `control::errors::tests::no_error_string_matching_in_production` |
+| No ephemeral ticket/audit/doc prefixes (`p0_`, `p1_10_`, `f1_`, `doc1_`, etc.) on `#[test]` / `#[tokio::test]` names | Workspace-wide `src/` and `tests/` | `control::errors::tests::no_ephemeral_ticket_prefixes_in_test_names` |
+| Active mounts and sysfs holders block mutating target operations unconditionally — `--force` cannot bypass `ensure_unmounted_and_unheld` | `crates/ferraid-datapath/src/disk/preflight.rs` | `crates/ferraid-test/tests/conformance/metadata_and_discovery.rs` (`preflight_blocks_mounted_and_held_disks`) |
+| `canary_*` tests in `sim_canaries.rs` must invoke only the default fuzzers (never call `ArrayCore::`, `ConfigMirror::`, or `SimDev::` directly) | `crates/ferraid-sim/tests/sim_canaries.rs` | `canary_tests_use_default_fuzzer_only` (`crates/ferraid-sim/tests/sim/array/fuzz_smoke.rs`) |
+| `ChaCha8Rng` only inside `ferraid-sim` (`SmallRng` banned for cross-platform deterministic replay) | `crates/ferraid-sim/src/seed.rs` | Review & `sim_regression_seeds` bit-identical replay |
+
+---
+
+## 6. 8-Canary Falsifiability Matrix
+
+Each feature flag in `crates/ferraid-core/Cargo.toml` (forwarded by `crates/ferraid-sim/Cargo.toml`) injects one deliberate mutation into production code. `just sim-canaries` compiles and runs each flag independently against `crates/ferraid-sim/tests/sim_canaries.rs` starting at seed `0xCA4A_0000` to prove the default fuzzers reliably catch every regression.
+
+| Feature Flag | Test in `sim_canaries.rs` | Production Mutation Location | Invariant Violated |
+|---|---|---|---|
+| `canary-skip-intent` | `canary_write_hole_is_caught` | `crates/ferraid-core/src/array/mod.rs` (`ArrayCore::write`) — skips `mark_regions_dirty` | Write-hole mark-before-write |
+| `canary-ignore-write-error` | `canary_swallowed_write_error_is_caught` | `crates/ferraid-core/src/array/mod.rs` (`ArrayCore::write`) — swallows `data_lease.write` error | Data write error propagation |
+| `canary-clear-idle-no-flush` | `canary_clear_idle_write_hole_is_caught` | `crates/ferraid-core/src/array/mod.rs` (`clear_idle`) — mints fake `AllWritableFlushedProof` without flushing | Flush-before-clear ordering |
+| `canary-rebuilding-parity-clear` | `canary_rebuilding_parity_clear_is_caught` | `crates/ferraid-core/src/array/mod.rs` (`clear_idle`, `clear_idle_region_on_parity`) — uses `writable_parity()` instead of `healthy_parity()` | Never clear `Rebuilding` parity dirty bits |
+| `canary-config-reuse-seqno` | `canary_config_reuse_seqno_is_caught` | `crates/ferraid-core/src/config_store.rs` (`try_update_reporting_failed`) — reuses `seqno + 1` instead of `next_seqno` | Strictly monotonic config seqnos |
+| `canary-2pc-skip-prepare` | `canary_2pc_skip_prepare_is_caught` | `crates/ferraid-core/src/config_store.rs` (`try_update_reporting_failed`) — skips Phase 1 `Tentative` | 2PC prepare-before-commit |
+| `canary-offarray-fail-parity-on-intent-eio` | `canary_offarray_fail_parity_on_intent_eio_is_caught` | `crates/ferraid-core/src/disk/parity.rs` (`IntentLocation::External` fatal branch) — calls `mark_failed` on parity disk | External intent `EIO` degrades intent, never fails parity |
+| `canary-stale-parity-epoch` | `canary_stale_parity_epoch_is_caught` | `crates/ferraid-core/src/meta.rs` (`fence_absent_parity_for_rw_degraded`) & `crates/ferraid-core/src/intent.rs` (`IntentParams::matches_expected`) — skips bump and check | Degraded R/W absent-parity epoch fence & stale replug rejection |
+
+Additionally, `crates/ferraid-test/tests/dm_soak.rs` documents falsifiability under `--features ferraid-core/canary-skip-intent` with `FERRAID_SOAK_OPS_FILTER=kill9`.

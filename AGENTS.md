@@ -23,6 +23,21 @@ confirmation flags `--yes`, `--keep-existing-data`, and `--confirm-pool`).
 Trust model: data disks are always ground truth (no content hashes); scrub
 rewrites parity from data on inconsistency.
 
+## Engineering knowledge base (`docs/`)
+
+See [`docs/README.md`](docs/README.md) for the full as-built technical reference.
+Load only the doc matching your task:
+
+| Change area | Read |
+|---|---|
+| Crate layering, threading, `ublk` ⇄ coordinator, read/write/recovery/shutdown flows | [`docs/architecture.md`](docs/architecture.md) |
+| Load-bearing correctness, durability, 2PC, lock-order invariants, and 8-canary matrix | [`docs/invariants.md`](docs/invariants.md) |
+| `SealedPage`/`AbPair`, `ConfigPage`/`ArrayMeta`, `ConfigMirror` 2PC, `IntentLog`, `RebuildState`, GPT, host/runtime files | [`docs/formats-and-metadata.md`](docs/formats-and-metadata.md) |
+| `BlockDev`/`UringDev`, `ublk`, `ExclusiveBacking`, assembly, `TargetAssessment`/`fingerprint_plan`/`OfflineOp`, NDJSON IPC, CLI/TUI, systemd/udev | [`docs/contracts.md`](docs/contracts.md) |
+| Existing helpers, pools, sync primitives, test rigs, and VM harnesses (reuse first) | [`docs/reusable-components.md`](docs/reusable-components.md) |
+| Test tiers, `SimDev`/`SimExecutor`, 14 `fuzz_*` & 15 `prop_*` targets, `bolero.sh`, VM conformance, coverage, benchmarks | [`docs/testing.md`](docs/testing.md) |
+| `GF(2^8)` field math, MDS proof, upstream `lib/raid6` / Unraid / OpenZFS mappings | [`crates/ferraid-parity/README.md`](crates/ferraid-parity/README.md) |
+
 ## Dev environment (Nix)
 
 The entire workspace targets **Linux** (all 9 crates build and test together via plain `cargo build` / `cargo test` — no `default-members` split). Use `nix-shell` (`shell.nix`) for all development (e.g. `nix-shell --run "just test"`). It pins:
@@ -45,7 +60,8 @@ The entire workspace targets **Linux** (all 9 crates build and test together via
 
 Regular fuzz and simulation testing is expected for changes to parity, metadata codecs, recovery, assembly, or config 2PC. Do most development with `cargo test` and `just test` on the Linux host — they exercise the full workspace and deterministic simulation without booting a VM.
 
-Keep this file current when you change a module interface, a format, or add a
+Keep this file and the affected `docs/*.md` files current when you change a
+module interface, format, invariant, contract, reusable primitive, or add a
 crate.
 
 ## Hard coding rules
@@ -63,9 +79,9 @@ crate.
   API, following the same `libublk` `loop.rs` same-ring pattern.
 - **Core crate (`ferraid-core`) purity:** no `spawn`, no wall clock / ambient
   time, no OS entropy, no dependence on `HashMap` iteration order, no `Drop`
-  durability side effects. Express concurrency with `join!` /
-  `FuturesUnordered`; make long-running work a resumable `async fn step()`. This
-  is what makes deterministic host simulation possible.
+  durability side effects. Express concurrency with drain-all `sync::join`
+  (`join2`, `join_array`, `join_opt_array`); make long-running work a resumable
+  `async fn step()`. This is what makes deterministic host simulation possible.
 - **Randomness:** `ChaCha8Rng` only inside `ferraid-sim` (`SmallRng` is banned)
   so runs are reproducible across platforms.
 - **Centralized backing-device opens:** in `ferraid-datapath` and
