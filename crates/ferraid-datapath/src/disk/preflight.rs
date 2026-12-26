@@ -919,18 +919,43 @@ pub fn assess_target_policy(
             .join(", ")
     };
 
-    let outcome = if summary.is_blank {
-        if opts.adopt && opts.force {
-            Err(PlanError::PreFlightFailed(format!(
-                "{display_path}: --keep-existing-data and --force are mutually exclusive"
-            )))
-        } else {
-            Ok(match (role, opts.adopt) {
-                (TargetRole::DataAdd, true) => PlannedAction::AdoptZeroTouch,
-                (TargetRole::DataAdd, false) => PlannedAction::CreateFreshGpt,
-                (TargetRole::Parity | TargetRole::DataReplace, _) => PlannedAction::FormatTarget,
-            })
+    let push_foreign_impacts = |impacts: &mut Vec<PlanImpact>, required: &mut ConfirmFlags| {
+        let mut sigs: Vec<String> = inspected
+            .signatures
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        sigs.sort();
+        sigs.dedup();
+        for signature in sigs {
+            impacts.push(PlanImpact::ForeignSignature {
+                device: display_path.clone(),
+                signature,
+            });
         }
+        required.force = true;
+    };
+    let target_noun = match role {
+        TargetRole::DataAdd => None,
+        TargetRole::Parity => Some("parity"),
+        TargetRole::DataReplace => Some("replacement"),
+    };
+
+    let outcome = if opts.adopt && opts.force {
+        if !summary.is_blank {
+            // Keep `impacts` and `required.force` consistent on non-blank targets
+            // even when rejecting mutually exclusive flags.
+            push_foreign_impacts(&mut impacts, &mut required);
+        }
+        Err(PlanError::PreFlightFailed(format!(
+            "{display_path}: --keep-existing-data and --force are mutually exclusive"
+        )))
+    } else if summary.is_blank {
+        Ok(match (role, opts.adopt) {
+            (TargetRole::DataAdd, true) => PlannedAction::AdoptZeroTouch,
+            (TargetRole::DataAdd, false) => PlannedAction::CreateFreshGpt,
+            (TargetRole::Parity | TargetRole::DataReplace, _) => PlannedAction::FormatTarget,
+        })
     } else {
         let adoptable_data = role == TargetRole::DataAdd && summary.is_adoptable_existing();
         if adoptable_data && !opts.force {
@@ -944,46 +969,24 @@ pub fn assess_target_policy(
             });
             required.adopt = true;
         } else {
-            let mut sigs: Vec<String> = inspected
-                .signatures
-                .iter()
-                .map(ToString::to_string)
-                .collect();
-            sigs.sort();
-            sigs.dedup();
-            for signature in sigs {
-                impacts.push(PlanImpact::ForeignSignature {
-                    device: display_path.clone(),
-                    signature,
-                });
-            }
-            required.force = true;
+            push_foreign_impacts(&mut impacts, &mut required);
         }
 
-        if opts.adopt && opts.force {
-            Err(PlanError::PreFlightFailed(format!(
-                "{display_path}: --keep-existing-data and --force are mutually exclusive"
-            )))
-        } else if opts.force {
+        if opts.force {
             Ok(match role {
                 TargetRole::DataAdd => PlannedAction::CreateFreshGpt,
                 TargetRole::Parity | TargetRole::DataReplace => PlannedAction::FormatTarget,
             })
         } else if summary.has_ferraid {
-            let detail = match role {
-                TargetRole::DataAdd => format!(
+            let detail = match target_noun {
+                Some(noun) => format!(
+                    "{display_path} contains existing Ferraid member metadata ({}); \
+                     refusing {noun} target without --force",
+                    sig_summary()
+                ),
+                None => format!(
                     "{display_path} contains existing Ferraid member metadata ({}); \
                      refusing without --force",
-                    sig_summary()
-                ),
-                TargetRole::Parity => format!(
-                    "{display_path} contains existing Ferraid member metadata ({}); \
-                     refusing parity target without --force",
-                    sig_summary()
-                ),
-                TargetRole::DataReplace => format!(
-                    "{display_path} contains existing Ferraid member metadata ({}); \
-                     refusing replacement target without --force",
                     sig_summary()
                 ),
             };
@@ -1002,18 +1005,14 @@ pub fn assess_target_policy(
                 )))
             }
         } else {
-            let msg = match role {
-                TargetRole::DataAdd => format!(
+            let msg = match target_noun {
+                Some(noun) => format!(
+                    "{display_path} is not blank (found: {}); refusing {noun} target without --force",
+                    sig_summary()
+                ),
+                None => format!(
                     "{display_path} is not blank (found: {}); pass --keep-existing-data for adoption \
                      or --force to wipe",
-                    sig_summary()
-                ),
-                TargetRole::Parity => format!(
-                    "{display_path} is not blank (found: {}); refusing parity target without --force",
-                    sig_summary()
-                ),
-                TargetRole::DataReplace => format!(
-                    "{display_path} is not blank (found: {}); refusing replacement target without --force",
                     sig_summary()
                 ),
             };
@@ -1492,6 +1491,10 @@ mod tests {
                 .any(|i| matches!(i, PlanImpact::AdoptsExistingData { .. }))
         );
         assert!(xfs_adopt.required.adopt && !xfs_adopt.required.force);
+        assert!(matches!(
+            xfs_adopt.outcome,
+            Err(PlanError::PreFlightFailed(_))
+        ));
         let xfs_force = assess_target_policy(
             &mounted_xfs,
             TargetRole::DataAdd,
@@ -1519,6 +1522,7 @@ mod tests {
                 .any(|i| matches!(i, PlanImpact::AdoptsExistingData { .. }))
         );
         assert!(xfs_force.required.force && !xfs_force.required.adopt);
+        assert_eq!(xfs_force.outcome, Ok(PlannedAction::CreateFreshGpt));
 
         let mut held = mounted;
         held.mounts.clear();

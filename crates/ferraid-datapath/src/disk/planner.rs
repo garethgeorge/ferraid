@@ -407,9 +407,7 @@ pub fn fingerprint_plan(
         }
         FingerprintTarget::MissingPath(path) => {
             hasher.update(&[3u8]);
-            let bytes = path.as_os_str().as_bytes();
-            hasher.update(&(bytes.len() as u64).to_le_bytes());
-            hasher.update(bytes);
+            hash_bytes(&mut hasher, path.as_os_str().as_bytes());
         }
     }
 
@@ -979,9 +977,13 @@ impl PlanCas {
     }
 }
 
+fn hash_bytes(hasher: &mut Xxh3, bytes: &[u8]) {
+    hasher.update(&(bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
 fn hash_str(hasher: &mut Xxh3, s: &str) {
-    hasher.update(&(s.len() as u64).to_le_bytes());
-    hasher.update(s.as_bytes());
+    hash_bytes(hasher, s.as_bytes());
 }
 
 #[cfg(test)]
@@ -1073,6 +1075,53 @@ mod tests {
         assert_ne!(
             base_single,
             fingerprint_plan(Some(g1), 7, FingerprintTarget::Devices(&[&d0_part]))
+        );
+
+        // Mutating signatures, mounts, or holders changes the digest; duplicates dedup identically.
+        let mut d0_sig = d0.clone();
+        d0_sig
+            .signatures
+            .push(ForeignSignature::Mdadm { offset: 4096 });
+        assert_ne!(
+            base_single,
+            fingerprint_plan(Some(g1), 7, FingerprintTarget::Devices(&[&d0_sig]))
+        );
+        let mut d0_sig_dup = d0.clone();
+        d0_sig_dup.signatures.push(d0.signatures[0].clone());
+        assert_eq!(
+            base_single,
+            fingerprint_plan(Some(g1), 7, FingerprintTarget::Devices(&[&d0_sig_dup]))
+        );
+
+        let mut d0_mnt = d0.clone();
+        d0_mnt.mounts.push(VdevMount {
+            mountpoint: "/mnt/c".into(),
+            fstype: "btrfs".into(),
+            read_only: false,
+            source: "/dev/sdc".into(),
+        });
+        assert_ne!(
+            base_single,
+            fingerprint_plan(Some(g1), 7, FingerprintTarget::Devices(&[&d0_mnt]))
+        );
+        let mut d0_mnt_dup = d0.clone();
+        d0_mnt_dup.mounts.push(d0.mounts[0].clone());
+        assert_eq!(
+            base_single,
+            fingerprint_plan(Some(g1), 7, FingerprintTarget::Devices(&[&d0_mnt_dup]))
+        );
+
+        let mut d0_hld = d0.clone();
+        d0_hld.holders.push("8:2:dm-2".into());
+        assert_ne!(
+            base_single,
+            fingerprint_plan(Some(g1), 7, FingerprintTarget::Devices(&[&d0_hld]))
+        );
+        let mut d0_hld_dup = d0.clone();
+        d0_hld_dup.holders.push(d0.holders[0].clone());
+        assert_eq!(
+            base_single,
+            fingerprint_plan(Some(g1), 7, FingerprintTarget::Devices(&[&d0_hld_dup]))
         );
 
         // Sensitivity to pool_guid (including None vs Some(all-zero)) and config_seqno.

@@ -166,17 +166,20 @@ pub(super) fn reject_standalone_meta_partition_leaf(
 /// Mirrors `allow_foreign`, `allow_bind_errors || devices.is_empty()`,
 /// standalone metadata partition rejection, auto-scanned partition-leaf
 /// lookup for `!has_config` members, and P2-only member presence under
-/// `allow_missing_payloads`.
+/// `allow_missing_payloads`. Member-size (`usable_bytes <= slice_len`/`dev_len`)
+/// and partition-leaf `intent_part_uuid().is_none()` checks are deferred to
+/// Phase 2.
 pub fn inspect_pool_readonly(devices: &[PathBuf], opts: &OpenPoolOptions) -> Result<InspectedPool> {
-    let auto_scanned = opts.auto_scan_when_empty && devices.is_empty();
     let snap = phase1_inspect_pool(devices, opts)?;
-    if !snap.bind_res.is_ok() && !(opts.allow_bind_errors || devices.is_empty()) {
-        return Err(AssembleError::IdentityBindFailed {
-            pool: snap.meta.array_name.to_string(),
-            detail: format_bind_errors(&snap.bind_res.errors),
-        }
-        .into());
-    }
+    finish_inspect_pool(snap, devices.is_empty(), opts)
+}
+
+pub(super) fn finish_inspect_pool(
+    snap: Phase1Snapshot,
+    devices_empty: bool,
+    opts: &OpenPoolOptions,
+) -> Result<InspectedPool> {
+    let auto_scanned = opts.auto_scan_when_empty && devices_empty;
 
     let ok_member_meta_uuids: BTreeSet<MetaPartUuid> = snap
         .meta
@@ -193,6 +196,14 @@ pub fn inspect_pool_readonly(devices: &[PathBuf], opts: &OpenPoolOptions) -> Res
             reject_standalone_meta_partition_leaf(&snap.selected.disks, rep)?;
             ok_reps_by_meta.insert(mpu, rep);
         }
+    }
+
+    if !snap.bind_res.is_ok() && !(opts.allow_bind_errors || devices_empty) {
+        return Err(AssembleError::IdentityBindFailed {
+            pool: snap.meta.array_name.to_string(),
+            detail: format_bind_errors(&snap.bind_res.errors),
+        }
+        .into());
     }
 
     let mut present_members = BTreeMap::new();

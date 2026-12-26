@@ -1355,6 +1355,165 @@ fn phase1_backing_store_and_resolve_edge_branches() {
     reactor.cancel_and_drain();
 }
 
+#[test]
+fn inspect_pool_readonly_rejects_standalone_meta_leaf_before_bind_error_and_handles_p2_only() {
+    use super::phase1::{
+        finish_inspect_pool, phase1_inspect_pool, reject_standalone_meta_partition_leaf,
+    };
+    use crate::disk::device::open_exclusive_backing;
+    use crate::disk::gpt::{FERRAID_META_TYPE_GUID_BYTES, read_gpt, write_gpt_layout};
+    use crate::disk::member_format::{commit_gpt_member, placement_tail_policy, plan_gpt_member};
+    use ferraid_core::meta::{
+        ARRAY_META_FORMAT_VERSION, ConfigPlacement, DEFAULT_IO_ALIGN, PoolName,
+    };
+    use ferraid_core::parity::{DataSlot, ParityKind};
+
+    let dir = tempdir();
+    let d0 = dir.path().join("d0.img");
+    let p0 = dir.path().join("p0.img");
+    let d0_p2_only = dir.path().join("d0_p2_only.img");
+    let host_dir = dir.path().join("pools");
+    std::fs::create_dir_all(&host_dir).unwrap();
+    for p in [&d0, &p0] {
+        std::fs::File::create(p).unwrap().set_len(16 << 20).unwrap();
+    }
+
+    let fmt_one = |path: &Path, role: MemberRole| {
+        let b = open_exclusive_backing::<crate::disk::device::ReadWrite>(path).unwrap();
+        let (has_c, res) = placement_tail_policy(ConfigPlacement::All, role);
+        let plan =
+            plan_gpt_member(path, b.as_backing_ref(), role, false, has_c, res, "p2only").unwrap();
+        commit_gpt_member(path, &b, &plan).unwrap()
+    };
+    let fmt_d0 = fmt_one(&d0, MemberRole::Data);
+    let fmt_p0 = fmt_one(&p0, MemberRole::Parity);
+    let usable = fmt_d0.usable_bytes.min(fmt_p0.usable_bytes);
+    let array_guid = PoolGuid::from_bytes([0xE9; 16]).unwrap();
+    let meta = ArrayMeta {
+        format_version: ARRAY_META_FORMAT_VERSION,
+        config_placement: ConfigPlacement::All,
+        array_guid,
+        array_name: PoolName::new("p2only").unwrap(),
+        granule_size: 4096,
+        region_size: 65536,
+        io_align: DEFAULT_IO_ALIGN,
+        expected_host_replicas: 1,
+        members: vec![
+            MemberMeta::new_data(
+                fmt_d0.part_uuid,
+                DataSlot::new(0).unwrap(),
+                MemberState::Ok,
+                usable,
+                fmt_d0.meta_part_uuid,
+            ),
+            MemberMeta::new_parity(
+                fmt_p0.part_uuid,
+                ParityKind::P,
+                MemberState::Ok,
+                usable,
+                0,
+                fmt_p0.meta_part_uuid,
+                None,
+            ),
+        ],
+        lineage: Vec::new(),
+    };
+    let cfg_path = host_dir.join(array_guid.to_hex()).join(CONFIG_IMG_FILENAME);
+    create_or_ensure_config_img(&cfg_path).unwrap();
+    smol::block_on(ConfigMirror::format(
+        vec![
+            (
+                fmt_d0.meta_slice.unwrap(),
+                ReplicaId::Disk(fmt_d0.meta_part_uuid.unwrap()),
+            ),
+            (
+                fmt_p0.meta_slice.unwrap(),
+                ReplicaId::Disk(fmt_p0.meta_part_uuid.unwrap()),
+            ),
+            (FileDev::open(&cfg_path, true).unwrap(), ReplicaId::Host(0)),
+        ],
+        meta,
+    ))
+    .unwrap();
+
+    // Build a P2-only copy of d0 (valid GPT containing only FERRAID_META_TYPE_GUID).
+    std::fs::copy(&d0, &d0_p2_only).unwrap();
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&d0_p2_only)
+        .unwrap();
+    let tbl = read_gpt(&f, 16 << 20, 512).unwrap().unwrap();
+    let p2_only: Vec<_> = tbl
+        .partitions
+        .into_iter()
+        .filter(|p| p.type_guid == FERRAID_META_TYPE_GUID_BYTES)
+        .collect();
+    assert_eq!(p2_only.len(), 1);
+    write_gpt_layout(&f, 16 << 20, 512, tbl.disk_guid, &p2_only).unwrap();
+    drop(f);
+
+    let mut opts = OpenPoolOptions::for_pool("p2only");
+    opts.host_config_dirs = vec![host_dir];
+    opts.auto_scan_when_empty = false;
+    opts.allow_missing_payloads = false;
+    let without_p2 =
+        super::inspect_pool_readonly(&[d0_p2_only.clone(), p0.clone()], &opts).unwrap();
+    assert!(
+        !without_p2
+            .present_members
+            .contains_key(&fmt_d0.part_uuid.as_guid())
+    );
+    assert!(
+        without_p2
+            .present_members
+            .contains_key(&fmt_p0.part_uuid.as_guid())
+    );
+
+    opts.allow_missing_payloads = true;
+    let with_p2 = super::inspect_pool_readonly(&[d0_p2_only.clone(), p0.clone()], &opts).unwrap();
+    assert_eq!(
+        with_p2.present_members.get(&fmt_d0.part_uuid.as_guid()),
+        Some(&d0_p2_only)
+    );
+    assert!(
+        with_p2
+            .present_members
+            .contains_key(&fmt_p0.part_uuid.as_guid())
+    );
+
+    // Direct helper check + precedence: InvalidMemberBacking must beat IdentityBindFailed.
+    let mut snap = phase1_inspect_pool(&[d0_p2_only, p0], &opts).unwrap();
+    let rep = snap.selected.disk_config_slices[0].clone();
+    assert!(reject_standalone_meta_partition_leaf(&snap.selected.disks, &rep).is_ok());
+    let disk = snap
+        .selected
+        .disks
+        .iter_mut()
+        .find(|d| d.key == rep.key)
+        .unwrap();
+    disk.is_partition = true;
+    assert!(matches!(
+        reject_standalone_meta_partition_leaf(&snap.selected.disks, &rep)
+            .unwrap_err()
+            .downcast_ref::<AssembleError>(),
+        Some(AssembleError::InvalidMemberBacking { .. })
+    ));
+    snap.bind_res
+        .errors
+        .push(crate::disk::identity_bind::BindError::AmbiguousMember {
+            member_guid: fmt_d0.part_uuid.as_guid(),
+            member_label: "data-0".into(),
+            candidates: Vec::new(),
+        });
+    opts.allow_bind_errors = false;
+    let err = finish_inspect_pool(snap, false, &opts).err().unwrap();
+    assert!(matches!(
+        err.downcast_ref::<AssembleError>(),
+        Some(AssembleError::InvalidMemberBacking { .. })
+    ));
+}
+
 // ---- Live daemon assembly & resume-candidate two-phase property fuzzer ------
 
 fn assemble_fuzz_seed() -> u64 {
