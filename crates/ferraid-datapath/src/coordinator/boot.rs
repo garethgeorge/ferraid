@@ -973,16 +973,11 @@ fn build_boot_member_inits(
                 len_bytes: md.payload_len,
                 io_align,
             },
-            Some(_) if md.member.state == MemberState::Failed && read_only => {
-                DataMemberInit::Failed {
-                    slot,
-                    len_bytes: md.payload_len,
-                    io_align,
-                }
-            }
-            Some(dev) if md.member.state == MemberState::Failed => {
-                DataMemberInit::FailedForRecovery { slot, dev }
-            }
+            Some(_) if md.member.state == MemberState::Failed => DataMemberInit::Failed {
+                slot,
+                len_bytes: md.payload_len,
+                io_align,
+            },
             Some(dev) => DataMemberInit::Healthy { slot, dev },
         };
         data_inits.push(init);
@@ -1168,6 +1163,7 @@ pub(super) fn assemble_core(
 
     let core: Rc<Core> = ArrayCore::new(layout, io_align, data_inits, parity_inits)
         .context("array assembly failed")?;
+    core.set_read_only(opts.read_only);
 
     for (j, loc) in locations.into_iter().enumerate() {
         if let Some(loc) = loc {
@@ -1398,7 +1394,7 @@ fn resolve_resume_plan(
             cursor_granule,
         } => {
             log::info!(
-                "resuming crashed parity rebuild for '{}' from granule {cursor_granule} after recomputing {} dirty region(s)",
+                "resuming crashed rebuild for '{}' from granule {cursor_granule} after recomputing {} dirty region(s)",
                 old_label,
                 regions.len()
             );
@@ -2080,14 +2076,55 @@ mod tests {
             payload_len: 4096,
             absent_ok: false,
         };
-        let self_plan =
-            resolve_resume_plan(&intent_dir, &failed_meta, None, 4, &[], &[self_member], &[])
-                .unwrap()
-                .expect("self_replace rebuild.state with matching member disk must resume");
-        assert!(self_plan.self_replace);
-        assert_eq!(self_plan.old_guid, d0_pu.as_guid());
-        assert_eq!(self_plan.cursor_granule, 2);
-        assert_eq!(self_plan.spare_path, self_path);
+        let self_plan_no_witness = resolve_resume_plan(
+            &intent_dir,
+            &failed_meta,
+            None,
+            4,
+            &[],
+            std::slice::from_ref(&self_member),
+            &[],
+        )
+        .unwrap()
+        .expect("self_replace rebuild.state with matching member disk must resume");
+        assert!(self_plan_no_witness.self_replace);
+        assert_eq!(self_plan_no_witness.old_guid, d0_pu.as_guid());
+        assert_eq!(
+            self_plan_no_witness.cursor_granule, 0,
+            "unclean data rebuild without boot_dirty_regions witness must RestartFromZero"
+        );
+        assert!(self_plan_no_witness.recompute_regions.is_empty());
+        assert_eq!(self_plan_no_witness.spare_path, self_path);
+
+        let self_plan_dirty = resolve_resume_plan(
+            &intent_dir,
+            &failed_meta,
+            Some(&[0, 1]),
+            4,
+            &[],
+            std::slice::from_ref(&self_member),
+            &[],
+        )
+        .unwrap()
+        .expect("self_replace rebuild.state with dirty witness must recompute then resume");
+        assert!(self_plan_dirty.self_replace);
+        assert_eq!(self_plan_dirty.cursor_granule, 2);
+        assert_eq!(self_plan_dirty.recompute_regions, vec![0]);
+
+        let self_plan_clean = resolve_resume_plan(
+            &intent_dir,
+            &failed_meta,
+            Some(&[]),
+            4,
+            &[],
+            &[self_member],
+            &[],
+        )
+        .unwrap()
+        .expect("self_replace rebuild.state with empty dirty witness must resume at cursor");
+        assert!(self_plan_clean.self_replace);
+        assert_eq!(self_plan_clean.cursor_granule, 2);
+        assert!(self_plan_clean.recompute_regions.is_empty());
 
         // self_replace without the device present retains rebuild.state.
         self_st.cursor_granule = 3;

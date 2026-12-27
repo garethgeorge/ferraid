@@ -260,6 +260,7 @@ impl<D: BlockDev> ArrayCore<D> {
             .reconstruct_missing_into(
                 granule,
                 ReconstructNeed::Single(target_ref),
+                None,
                 &mut bufs.members,
                 &mut bufs.reconstructed,
             )
@@ -290,18 +291,14 @@ impl<D: BlockDev> ArrayCore<D> {
 
     /// If `step` is STILL the active rebuild generation and `target` left
     /// `Rebuilding` (spare died or admin failed it), clear the dead rebuild
-    /// state and release the dead spare's handles. Never touches a newer
-    /// generation if `step` was cancelled and replaced.
+    /// state. Dead slots already drop handles by construction.
     fn cleanup_dead_rebuild(
         &self,
         step: &mut SweepStepGuard<'_, RebuildState, RebuildBufs>,
         target: DiskRef,
     ) {
-        if step.is_current()
-            && self.member_mut(target).health() != DiskHealth::Rebuilding
-            && step.abort_if_current()
-        {
-            self.member_mut(target).release_dead_handles();
+        if step.is_current() && self.member_mut(target).health() != DiskHealth::Rebuilding {
+            let _ = step.abort_if_current();
         }
     }
 
@@ -400,9 +397,9 @@ impl<D: BlockDev> ArrayCore<D> {
     }
 
     /// Recompute every granule in the listed dirty `regions` onto an active
-    /// `Rebuilding` parity member under per-granule stripe locks, then flush
-    /// the target spare. Used before resuming a crashed parity rebuild whose
-    /// `rebuild.state` checkpoint had `clean_pause == false`.
+    /// `Rebuilding` member (data or parity) under per-granule stripe locks,
+    /// then flush the target spare. Used before resuming a crashed rebuild
+    /// whose `rebuild.state` checkpoint had `clean_pause == false`.
     pub async fn rebuild_regions(&self, regions: &[u64]) -> Result<(), ArrayError> {
         let (mut step, target_ref) = self
             .rebuild
@@ -418,16 +415,11 @@ impl<D: BlockDev> ArrayCore<D> {
                 },
             )
             .await?;
-        let DiskRef::Parity(j) = target_ref else {
-            return Err(ArrayError::Geometry(
-                "rebuild_regions applies only to parity rebuilds",
-            ));
-        };
         if regions.is_empty() {
             return Ok(());
         }
         let res = self
-            .rebuild_regions_inner(&mut step, target_ref, j, regions)
+            .rebuild_regions_inner(&mut step, target_ref, regions)
             .await;
         if res.is_err() {
             self.cleanup_dead_rebuild(&mut step, target_ref);
@@ -439,14 +431,15 @@ impl<D: BlockDev> ArrayCore<D> {
         &self,
         step: &mut SweepStepGuard<'_, RebuildState, RebuildBufs>,
         target_ref: DiskRef,
-        parity_slot: u32,
         regions: &[u64],
     ) -> Result<(), ArrayError> {
         let g = self.layout.granule_size();
         let gpr = self.layout.granules_per_region();
-        let total = self.parity_cover.div_ceil(g);
         let target = self.member_mut(target_ref);
-        let target_idx = self.data.len() + parity_slot as usize;
+        let (target_idx, total) = match target_ref {
+            DiskRef::Data(i) => (i as usize, target.len().div_ceil(g)),
+            DiskRef::Parity(j) => (self.data.len() + j as usize, self.parity_cover.div_ceil(g)),
+        };
 
         step.ensure_current()?;
         if target.health() != DiskHealth::Rebuilding {

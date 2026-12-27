@@ -6,31 +6,12 @@
 use serde::{Deserialize, Serialize};
 
 use crate::bitset::Bitset;
-use crate::blockdev::{AlignedBuf, BlockDev, DevError, DevResult};
-use crate::disk::data::{DataDiskManager, HealthyData};
+use crate::blockdev::{AlignedBuf, BlockDev, DevError};
 use crate::disk_ref::DiskRef;
 use crate::sync::join::join_opt_array;
 
 use super::status::{OpKind, OpUnit, Progress};
 use super::{ArrayCore, ArrayError, DATA_IO_BATCH, DiskHealth};
-
-enum RecoverRead<'a, D: BlockDev> {
-    Healthy(HealthyData<'a, D>),
-    FailedForRecovery(&'a DataDiskManager<D>),
-}
-
-async fn read_recover_slot<D: BlockDev>(
-    mode: RecoverRead<'_, D>,
-    gstart: u64,
-    buf: &mut AlignedBuf,
-) -> DevResult<()> {
-    match mode {
-        RecoverRead::Healthy(lease) => lease.read_zero_extended(gstart, buf).await,
-        RecoverRead::FailedForRecovery(disk) => {
-            disk.read_zero_extended_for_recovery(gstart, buf).await
-        }
-    }
-}
 
 /// Reusable `N + P` granule buffers retained inside [`RecoverState`] across
 /// `recover_step` calls and released once recovery finishes.
@@ -260,7 +241,6 @@ impl<D: BlockDev> ArrayCore<D> {
             )
             .await
         else {
-            self.release_failed_devices();
             return Ok(RecoveryReport {
                 progress: recovery_progress(0, 0, true),
                 granules_rewritten: 0,
@@ -417,7 +397,6 @@ impl<D: BlockDev> ArrayCore<D> {
         self.settle_recovered_parity_logs(proof, &recovered_clean)
             .await?;
         step.finish()?;
-        self.release_failed_devices();
 
         if report.unrecoverable_granules > 0 {
             log::warn!(
@@ -432,14 +411,13 @@ impl<D: BlockDev> ArrayCore<D> {
 
     /// Fill `shards` with the data codeword at granule `granule` (byte start
     /// `gstart`) for recovery. The healthy path reads every data disk directly;
-    /// when a data member is `Absent`, `Rebuilding` (unfilled spare — never
-    /// ground truth), or `Failed` and returns a fatal read error, its shard is
-    /// reconstructed from the surviving members + parity, so parity can still
-    /// be recomputed without it. Present-but-`Failed` disks whose bytes ARE
-    /// still readable are read directly first so torn-region truth is
-    /// preserved. Returns `Ok(false)` when more members are missing than parity
-    /// can absorb — the codeword is unrecoverable and the caller leaves that
-    /// granule's parity untouched and pins the region unsettled.
+    /// when a data member is `Failed`, `Absent`, or `Rebuilding` (stale/absent
+    /// or unfilled spare — never ground truth, because parity is authoritative
+    /// for degraded writes), its shard is reconstructed from the surviving
+    /// healthy members + parity so parity can still be recomputed without it.
+    /// Returns `Ok(false)` when more members are missing than parity can absorb
+    /// — the codeword is unrecoverable and the caller leaves that granule's
+    /// parity untouched and pins the region unsettled.
     async fn recover_gather_codeword(
         &self,
         granule: u64,
@@ -461,7 +439,6 @@ impl<D: BlockDev> ArrayCore<D> {
             .zip(shards.chunks_mut(DATA_IO_BATCH))
             .zip(need_reconstruct.chunks_mut(DATA_IO_BATCH))
         {
-            let mut is_failed_slot = [false; DATA_IO_BATCH];
             let mut futs = [const { None }; DATA_IO_BATCH];
             for (k, ((d, shard), needs)) in data_chunk
                 .iter()
@@ -477,47 +454,25 @@ impl<D: BlockDev> ArrayCore<D> {
                     continue;
                 }
                 match d.health() {
-                    DiskHealth::Absent | DiskHealth::Rebuilding => {
-                        // Absent disks have no device; Rebuilding data disks hold
-                        // an unfilled (or partially filled) spare that must NEVER
-                        // be read as ground truth. Reconstruct from healthy
+                    DiskHealth::Absent | DiskHealth::Failed | DiskHealth::Rebuilding => {
+                        // Absent/Failed data disks hold no backing handle (parity
+                        // is authoritative for degraded writes); Rebuilding data
+                        // disks hold an unfilled/partially filled spare that must
+                        // never be read as ground truth. Reconstruct from healthy
                         // survivors + parity.
                         *needs = true;
                         any_reconstruct = true;
                     }
-                    DiskHealth::Failed => {
-                        // Present but Failed (e.g. degraded start with a flaky
-                        // drive): read its frozen bytes when readable, fall back to
-                        // reconstruction on a fatal read error instead of wedging
-                        // boot.
-                        is_failed_slot[k] = true;
-                        futs[k] = Some(read_recover_slot(
-                            RecoverRead::FailedForRecovery(d),
-                            gstart,
-                            shard,
-                        ));
-                    }
                     DiskHealth::Healthy => {
                         // Unexpected fatal read error on a Healthy disk still aborts.
                         let lease = d.as_healthy().ok_or(ArrayError::Dev(DevError::Dead))?;
-                        futs[k] = Some(read_recover_slot(
-                            RecoverRead::Healthy(lease),
-                            gstart,
-                            shard,
-                        ));
+                        futs[k] = Some(lease.read_zero_extended(gstart, shard));
                     }
                 }
             }
             let results = join_opt_array(futs).await;
-            for (k, res) in results.into_iter().enumerate() {
-                match res {
-                    None | Some(Ok(())) => {}
-                    Some(Err(e)) if is_failed_slot[k] && e.is_fatal() => {
-                        recon_chunk[k] = true;
-                        any_reconstruct = true;
-                    }
-                    Some(Err(e)) => return Err(e.into()),
-                }
+            for res in results.into_iter().flatten() {
+                res?;
             }
         }
 

@@ -12,7 +12,7 @@ use rand_chacha::ChaCha8Rng;
 use crate::testkit::{self, SimRig};
 use crate::{FaultAction, OpKind, RunOutcome, SimDev, SimExecutor, substream};
 
-use crate::fuzz::geometry::{build_rig, reopen_rig, reopen_rig_with_absent};
+use crate::fuzz::geometry::{build_rig, reopen_rig, reopen_rig_with_degraded};
 use crate::fuzz::harness::{Ev, Harness, committed, ensure, plan_lanes};
 use crate::fuzz::types::{Failure, FuzzConfig};
 
@@ -476,7 +476,7 @@ pub(in crate::fuzz) fn degraded_crash_phase(
         if v.absent {
             h.rig.core.mark_absent(v.disk);
         } else {
-            h.rig.core.fail_disk_for_recovery(v.disk);
+            h.rig.core.fail_disk(v.disk);
         }
         ensure!(
             h,
@@ -602,21 +602,22 @@ pub(in crate::fuzz) fn degraded_crash_phase(
     }
 
     // Power-cut discipline:
-    // - If ALL data victims are present-and-readable (`!has_unreadable_data`),
-    //   recovery reads every data disk directly, so a genuine mid-flight torn
-    //   power cut closes every write hole cleanly.
-    // - If any data victim is `Absent` or `bad_sector_on_recover`, recovery
-    //   must reconstruct that data shard from survivors + parity; an UNFLUSHED
-    //   torn write on a surviving data disk against parity is mathematically
-    //   unrecoverable with zero spare redundancy (standard RAID degraded write
-    //   hole). Therefore we run the live concurrent race to quiescence, flush
-    //   surviving vdevs (leaving >= 1 dirty region unsettled so `recover()`
-    //   genuinely reconstructs), then cut power.
-    let has_unreadable_data = victims.iter().any(|v| v.absent || v.bad_sector_on_recover);
+    // - If ALL victims are parity disks (`!has_data_victim`), every data disk
+    //   is healthy and read directly during recovery, so a genuine mid-flight
+    //   torn power cut closes every write hole cleanly.
+    // - If any victim is a `Data` disk (`Failed` or `Absent`), parity is
+    //   authoritative and recovery reconstructs that data shard from survivors
+    //   + parity; an UNFLUSHED torn write on a surviving data disk against
+    //   parity is mathematically unrecoverable with zero spare redundancy
+    //   (standard RAID degraded write hole). Therefore we run the live
+    //   concurrent race to quiescence, flush surviving vdevs (leaving >= 1
+    //   dirty region unsettled so `recover()` genuinely reconstructs), then cut
+    //   power.
+    let has_data_victim = victims.iter().any(|v| matches!(v.disk, DiskRef::Data(_)));
 
     let cut = drng.random_range(1..4000);
     let mut extra_dirty_lane: Option<(usize, u64, Vec<u8>)> = None;
-    if has_unreadable_data {
+    if has_data_victim {
         let out = h.exe.run_until(|| false, 10_000_000);
         ensure!(
             h,
@@ -710,15 +711,21 @@ pub(in crate::fuzz) fn degraded_crash_phase(
         }
     }
 
-    // F11: Reassemble via declarative `DataSlotSpec::absent` /
-    // `ParitySlotSpec::failed` (zero stand-in `SimDev` handles passed to
-    // `ArrayCore` for Absent data victims); re-apply present-Failed state
-    // BEFORE recover().
+    // Reassemble via declarative `DataSlotSpec::{failed, absent}` /
+    // `ParitySlotSpec::failed` (zero backing handles passed to `ArrayCore` for
+    // `Failed` or `Absent` victims; parity is authoritative).
     let (data, parity, intents) = (
         h.rig.data.clone(),
         h.rig.parity.clone(),
         h.rig.intents.clone(),
     );
+    let failed_data_indices: Vec<usize> = victims
+        .iter()
+        .filter_map(|v| match v.disk {
+            DiskRef::Data(i) if !v.absent => Some(i as usize),
+            _ => None,
+        })
+        .collect();
     let absent_data_indices: Vec<usize> = victims
         .iter()
         .filter_map(|v| match v.disk {
@@ -729,31 +736,32 @@ pub(in crate::fuzz) fn degraded_crash_phase(
     let failed_par_indices: Vec<usize> = victims
         .iter()
         .filter_map(|v| match v.disk {
-            DiskRef::Parity(j) if v.absent => Some(j as usize),
+            DiskRef::Parity(j) => Some(j as usize),
             _ => None,
         })
         .collect();
     let g = h.geo.clone();
     let seed = h.seed;
+    let fail_d = failed_data_indices.clone();
     let abs_d = absent_data_indices.clone();
     let fail_p = failed_par_indices.clone();
     let rig = h
         .drive(
-            async move { reopen_rig_with_absent(&g, data, parity, intents, &abs_d, &fail_p).await },
+            async move {
+                reopen_rig_with_degraded(&g, data, parity, intents, &fail_d, &abs_d, &fail_p).await
+            },
             "degraded-crash reopen",
         )?
         .map_err(|context| Failure::array(seed, None, context))?;
     h.rig = rig;
+    let mut armed_failed_eio_before: Vec<(usize, u64)> = Vec::new();
     for v in &victims {
-        if v.absent {
-            continue;
-        }
-        h.rig.core.fail_disk_for_recovery(v.disk);
         if v.bad_sector_on_recover
             && let DiskRef::Data(i) = v.disk
         {
-            h.rig.data[i as usize]
-                .set_fault_all(OpKind::Read, FaultAction::ErrIo { transient: false });
+            let idx = i as usize;
+            armed_failed_eio_before.push((idx, h.rig.data[idx].fault_fires().fatal_eio));
+            h.rig.data[idx].set_fault_all(OpKind::Read, FaultAction::ErrIo { transient: false });
             h.summary.failed_data_eio_recoveries += 1;
         }
     }
@@ -774,15 +782,19 @@ pub(in crate::fuzz) fn degraded_crash_phase(
         rec_report
     );
 
-    // Clear any recovery read-faults we armed on present-Failed data victims.
-    for v in &victims {
-        if v.bad_sector_on_recover {
-            victim_simdev(&h.rig, v.disk).clear_faults();
-        }
+    // Clear armed read-faults and confirm `recover()` never issued a read to
+    // any `Failed` data disk (parity is authoritative).
+    for (idx, before) in armed_failed_eio_before {
+        ensure!(
+            h,
+            h.rig.data[idx].fault_fires().fatal_eio == before,
+            "recover() read from Failed data[{idx}] instead of reconstructing from parity"
+        );
+        h.rig.data[idx].clear_faults();
     }
 
     // Standard crash oracle on the surviving writers.
-    if has_unreadable_data {
+    if has_data_victim {
         // Every lane completed and was flushed before the cut.
         for l in lanes.iter() {
             h.shadow[l.vdev][l.off as usize..l.off as usize + l.payload.len()]

@@ -877,14 +877,8 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
             parity_epoch: 0,
         };
         let dec1 = RebuildState::decode_page(&state1.encode_page()).unwrap();
-        let cursor_1: u64 =
-            match compute_resume_plan(&dec1, MemberRole::Data, true, 0, None, REGION / GRANULE) {
-                RebuildResumeDecision::ResumeAt(c) => c,
-                other => panic!("expected ResumeAt({ckpt1}), got {other:?}"),
-            };
-        assert_eq!(cursor_1, ckpt1);
 
-        // Advance 2 unflushed granules past cursor_1, then POWER CUT #1!
+        // Advance 2 unflushed granules past ckpt1, then POWER CUT #1!
         {
             let c = rig.core.clone();
             let extra = drive(&mut ex, async move { c.rebuild_step(2).await }).unwrap();
@@ -896,7 +890,7 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
         }
         spare.power_cut_deterministic(|_| false);
 
-        // Reopen #1 + mark_absent + recover + OOB check + resume at cursor_1!
+        // Reopen #1 + mark_absent + compute fenced resume plan from pre-recovery dirty regions + recover + OOB check + resume!
         rig = build_mixed(
             &mut ex,
             rig.data.clone(),
@@ -905,6 +899,23 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
             false,
         );
         rig.core.mark_absent(target);
+        let dirty_1: Vec<u64> = rig.core.dirty_region_union().ones().collect();
+        let (cursor_1, recompute_1) = match compute_resume_plan(
+            &dec1,
+            MemberRole::Data,
+            true,
+            0,
+            Some(&dirty_1),
+            REGION / GRANULE,
+        ) {
+            RebuildResumeDecision::ResumeAt(c) => (c, Vec::new()),
+            RebuildResumeDecision::RecomputeRegionsThenResume {
+                regions,
+                cursor_granule,
+            } => (cursor_granule, regions),
+            other => panic!("expected ResumeAt/RecomputeRegionsThenResume({ckpt1}), got {other:?}"),
+        };
+        assert_eq!(cursor_1, ckpt1);
         {
             let c = rig.core.clone();
             let rec = drive(&mut ex, async move { c.recover().await }).unwrap();
@@ -921,6 +932,14 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
         rig.core
             .replace_disk_at_cursor(target, spare.clone(), None, cursor_1)
             .unwrap();
+        if !recompute_1.is_empty() {
+            let c = rig.core.clone();
+            drive(
+                &mut ex,
+                async move { c.rebuild_regions(&recompute_1).await },
+            )
+            .unwrap();
+        }
         assert_eq!(rig.core.rebuild_report().unwrap().progress.cursor, cursor_1);
 
         // --- Leg 2: rebuild cursor_1..ckpt2, live write on Data(2), flush spare, persist cursor_2 ---
@@ -954,14 +973,8 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
             ..state1
         };
         let dec2 = RebuildState::decode_page(&state2.encode_page()).unwrap();
-        let cursor_2: u64 =
-            match compute_resume_plan(&dec2, MemberRole::Data, true, 0, None, REGION / GRANULE) {
-                RebuildResumeDecision::ResumeAt(c) => c,
-                other => panic!("expected ResumeAt({ckpt2}), got {other:?}"),
-            };
-        assert_eq!(cursor_2, ckpt2);
 
-        // Advance 1 unflushed granule past cursor_2, then POWER CUT #2 (reordered)!
+        // Advance 1 unflushed granule past ckpt2, then POWER CUT #2 (reordered)!
         {
             let c = rig.core.clone();
             let extra = drive(&mut ex, async move { c.rebuild_step(1).await }).unwrap();
@@ -972,7 +985,7 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
             d.power_cut_reordered(&mut rng);
         }
 
-        // Reopen #2 + mark_absent + recover + resume at cursor_2!
+        // Reopen #2 + mark_absent + compute fenced resume plan from pre-recovery dirty regions + recover + resume!
         rig = build_mixed(
             &mut ex,
             rig.data.clone(),
@@ -981,6 +994,23 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
             false,
         );
         rig.core.mark_absent(target);
+        let dirty_2: Vec<u64> = rig.core.dirty_region_union().ones().collect();
+        let (cursor_2, recompute_2) = match compute_resume_plan(
+            &dec2,
+            MemberRole::Data,
+            true,
+            0,
+            Some(&dirty_2),
+            REGION / GRANULE,
+        ) {
+            RebuildResumeDecision::ResumeAt(c) => (c, Vec::new()),
+            RebuildResumeDecision::RecomputeRegionsThenResume {
+                regions,
+                cursor_granule,
+            } => (cursor_granule, regions),
+            other => panic!("expected ResumeAt/RecomputeRegionsThenResume({ckpt2}), got {other:?}"),
+        };
+        assert_eq!(cursor_2, ckpt2);
         {
             let c = rig.core.clone();
             let rec = drive(&mut ex, async move { c.recover().await }).unwrap();
@@ -989,6 +1019,14 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
         rig.core
             .replace_disk_at_cursor(target, spare.clone(), None, cursor_2)
             .unwrap();
+        if !recompute_2.is_empty() {
+            let c = rig.core.clone();
+            drive(
+                &mut ex,
+                async move { c.rebuild_regions(&recompute_2).await },
+            )
+            .unwrap();
+        }
         assert_eq!(rig.core.rebuild_report().unwrap().progress.cursor, cursor_2);
 
         // --- Leg 3: finish cursor_2..total racing concurrent writers on Data(0) & Data(2) ---

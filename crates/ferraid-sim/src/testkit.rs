@@ -341,13 +341,8 @@ pub enum DataSlotSpec {
         dev: SimDev,
         usable_len: Option<u64>,
     },
-    /// Present data disk already marked `Failed` in config whose handle is
-    /// retained solely so `recover()` can read its frozen bytes.
-    FailedForRecovery {
-        dev: SimDev,
-        usable_len: Option<u64>,
-    },
-    /// Permanently failed data disk with no open device handle.
+    /// Permanently failed data disk with no open device handle (parity is
+    /// authoritative).
     Failed { len_bytes: u64, io_align: u32 },
     /// Vanished/absent data disk with no open device handle.
     Absent { len_bytes: u64, io_align: u32 },
@@ -368,10 +363,10 @@ impl DataSlotSpec {
         }
     }
 
-    pub fn failed_for_recovery(dev: SimDev) -> Self {
-        Self::FailedForRecovery {
-            dev,
-            usable_len: None,
+    pub fn failed(len_bytes: u64, io_align: u32) -> Self {
+        Self::Failed {
+            len_bytes,
+            io_align,
         }
     }
 
@@ -394,10 +389,6 @@ impl DataSlotSpec {
         };
         match self {
             Self::Healthy { dev, usable_len } => Ok(DataMemberInit::Healthy {
-                slot,
-                dev: clamp(dev, usable_len)?,
-            }),
-            Self::FailedForRecovery { dev, usable_len } => Ok(DataMemberInit::FailedForRecovery {
                 slot,
                 dev: clamp(dev, usable_len)?,
             }),

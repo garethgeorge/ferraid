@@ -238,10 +238,24 @@ fn rebuild_state_and_inspect_config_slot_status_matrix() {
         st.cursor_granule = cursor;
         st.parity_epoch = u64::MAX;
         st.member_role = MemberRole::Data;
+        let expected_data = if cursor == 0 {
+            RebuildResumeDecision::ResumeAt(0)
+        } else {
+            RebuildResumeDecision::RecomputeRegionsThenResume {
+                regions: vec![0, 1],
+                cursor_granule: cursor,
+            }
+        };
+        assert_eq!(
+            compute_resume_plan(&st, MemberRole::Data, true, 0, Some(&[0, 1, u64::MAX]), 4),
+            expected_data
+        );
+        st.clean_pause = true;
         assert_eq!(
             compute_resume_plan(&st, MemberRole::Data, true, 0, Some(&[0, 1, u64::MAX]), 4),
             RebuildResumeDecision::ResumeAt(cursor)
         );
+        st.clean_pause = false;
         st.member_role = MemberRole::Parity;
         assert_eq!(
             compute_resume_plan(&st, MemberRole::Parity, true, u64::MAX, Some(&[0]), 0),

@@ -386,7 +386,7 @@ mount -o ro /dev/disk/by-id/ata-DATA_A-part1 /mnt/inspect
 | `ferraid events [pool] [--follow]` | read-only | Show or tail the pool's bounded event ring |
 | `ferraid scrub [pool] [--verify-only] [--no-wait]` | online | Scrub (rewrite parity from data) or read-only verify |
 | `ferraid pause\|resume\|cancel <pool> <job>` | online | Control running `scrub`, `verify`, or `rebuild` jobs |
-| `ferraid disk fail <pool> <disk>` | online | Administratively fail a member |
+| `ferraid disk fail <pool> <disk>` | online | Administratively fail a member (R/W continues via parity while covered) |
 | `ferraid disk replace <pool> <old> <new_dev>` | online | Replace failed member with checkpointed background rebuild |
 | `ferraid disk reattach <pool> <disk>` | online | Rebuild failed member onto its own recorded device |
 | `ferraid disk add <pool> --data <dev>` | offline | Grow pool by adding data disk(s) (triggers full resync) |

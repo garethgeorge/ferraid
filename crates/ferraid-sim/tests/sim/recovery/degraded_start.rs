@@ -175,13 +175,12 @@ fn absent_beyond_parity_is_unrecoverable_but_starts() {
     }
 }
 
-/// Regression (#8.6): a degraded start where a data disk is present-but-`Failed`
-/// (not `Absent`) AND returns fatal `ErrIo` on a bad sector MUST fall back to
-/// reconstructing that granule from survivors + parity during `recover()`,
-/// instead of aborting boot.
+/// A degraded start where a data disk is `Failed` (even with stale/corrupt
+/// platters or read faults on the physical drive) NEVER reads the failed disk
+/// during `recover()`: parity is authoritative and preserves degraded writes.
 #[test]
-fn degraded_start_present_failed_data_with_bad_sector_reconstructs() {
-    let _seed = sim_test_seed("degraded_start_present_failed_data_with_bad_sector_reconstructs");
+fn degraded_start_failed_data_reconstructs_from_authoritative_parity() {
+    let _seed = sim_test_seed("degraded_start_failed_data_reconstructs_from_authoritative_parity");
     let master = _seed.get();
     let lens = vec![128 * 1024, 128 * 1024];
     let mut exe = SimExecutor::from_seed(master);
@@ -193,6 +192,7 @@ fn degraded_start_present_failed_data_with_bad_sector_reconstructs() {
     };
 
     let p0 = payload(master, 0, GRANULE as usize);
+    let p0_deg = payload(master, 10, GRANULE as usize);
     let p1 = payload(master, 1, GRANULE as usize);
 
     {
@@ -207,9 +207,19 @@ fn degraded_start_present_failed_data_with_bad_sector_reconstructs() {
         });
     }
 
-    // Data(0) is present-but-Failed (e.g. failed earlier, still attached at
-    // degraded start) and its sector at offset 0 returns a fatal read EIO.
-    rig.core.fail_disk_for_recovery(DiskRef::Data(0));
+    // Fail Data(0), then issue a degraded write (`p0_deg`) whose bytes live
+    // strictly in parity while Data(0)'s platter still holds stale `p0`.
+    rig.core.fail_disk(DiskRef::Data(0));
+    {
+        let core = rig.core.clone();
+        let p0_deg = p0_deg.clone();
+        drive(&mut exe, async move {
+            write_granule(&core, 0, &p0_deg).await;
+            core.flush(0).await.unwrap();
+        });
+    }
+
+    // Arm fatal read faults on Data(0) to prove recover() never touches it.
     rig.data[0].set_fault_all(OpKind::Read, FaultAction::ErrIo { transient: false });
 
     {
@@ -218,24 +228,29 @@ fn degraded_start_present_failed_data_with_bad_sector_reconstructs() {
             let report = core
                 .recover()
                 .await
-                .expect("recover must reconstruct present-Failed data disk on fatal read EIO");
+                .expect("recover must reconstruct Failed data disk from authoritative parity");
             assert_eq!(
                 report.unrecoverable_granules, 0,
                 "single failed data disk with P=1 must reconstruct cleanly: {report:?}"
             );
         });
     }
+    assert_eq!(
+        rig.data[0].fault_fires().fatal_eio,
+        0,
+        "recover() must never read a Failed data disk"
+    );
 
     {
         let core = rig.core.clone();
-        let (p0, p1) = (p0.clone(), p1.clone());
+        let (p0_deg, p1) = (p0_deg.clone(), p1.clone());
         drive(&mut exe, async move {
             let mut back = AlignedBuf::new(GRANULE as usize);
             core.read(0, 0, &mut back).await.expect("degraded read");
             assert_eq!(
                 back.as_slice(),
-                &p0[..],
-                "reconstructed read of present-Failed data[0] must match original payload"
+                &p0_deg[..],
+                "reconstructed read of Failed data[0] must preserve degraded write from parity"
             );
             let mut b1 = AlignedBuf::new(GRANULE as usize);
             core.read(1, 0, &mut b1).await.expect("survivor read");
@@ -302,10 +317,6 @@ mod degraded_param_fuzz {
             align_up(max_len, self.io_align as u64)
         }
 
-        pub(super) fn total_granules(&self) -> u64 {
-            self.parity_cover().div_ceil(self.granule)
-        }
-
         pub(super) fn last_region(&self) -> u64 {
             (self.parity_cover() - 1) / self.region
         }
@@ -330,8 +341,8 @@ mod degraded_param_fuzz {
         pub(super) absent_corrupt_placeholder_reconstructed: usize,
         pub(super) absent_zero_handle_and_mixed_parity: usize,
         pub(super) absent_mid_recover_parity_fault: usize,
-        pub(super) failed_for_recovery_final_fatal_fallback: usize,
-        pub(super) failed_for_recovery_final_transient_frozen_truth: usize,
+        pub(super) failed_data_zero_handle_reconstructed: usize,
+        pub(super) failed_data_degraded_write_survives_recover: usize,
         pub(super) beyond_tolerance_ragged_partial_tail_reconstructed: usize,
         pub(super) degraded_post_recovery_clear_idle_race: usize,
         // 2-bit io_align (0b11) and 3-bit ratio (0b111) masks per arm.
@@ -341,8 +352,8 @@ mod degraded_param_fuzz {
         pub(super) absent_zero_handle_ratio_mask: u8,
         pub(super) absent_mid_recover_align_mask: u8,
         pub(super) absent_mid_recover_ratio_mask: u8,
-        pub(super) ffr_fatal_align_mask: u8,
-        pub(super) ffr_transient_align_mask: u8,
+        pub(super) failed_zero_handle_align_mask: u8,
+        pub(super) failed_degraded_write_align_mask: u8,
         pub(super) beyond_tol_ragged_align_mask: u8,
         pub(super) beyond_tol_ragged_ratio_mask: u8,
     }
@@ -995,28 +1006,33 @@ mod degraded_param_fuzz {
         }
     }
 
-    /// Phase 2: Present-but-`FailedForRecovery` data disk with targeted
-    /// final-granule fatal EIO fallback (`arm2 == 0`) OR transient EIO retry
-    /// preserving torn frozen-byte ground truth (`arm2 == 1`).
-    pub(super) fn run_failed_for_recovery_phase(case_seed: u64, g: &CaseGeom, cov: &mut Coverage) {
-        let mut exe = SimExecutor::from_seed(substream_seed(case_seed, "exec-ffr"));
+    /// Phase 2: `DataSlotSpec::failed` carries zero handles at boot —
+    /// `recover()` never reads stale/faulted platters (`arm2 == 0`) AND
+    /// preserves degraded writes committed to parity over stale platters
+    /// (`arm2 == 1`).
+    pub(super) fn run_failed_data_parity_authoritative_phase(
+        case_seed: u64,
+        g: &CaseGeom,
+        cov: &mut Coverage,
+    ) {
+        let mut exe = SimExecutor::from_seed(substream_seed(case_seed, "exec-fd"));
         let rig = {
             let g = g.clone();
             drive(&mut exe, async move {
-                build_rig(case_seed, "ffr", &g).await.expect("ffr rig")
+                build_rig(case_seed, "fd", &g).await.expect("fd rig")
             })
         };
 
         if g.arm2() == 0 {
-            // Fatal EIO specifically on the final partial granule of a
-            // `FailedForRecovery` tall disk (optionally paired with 1 Absent
-            // disk when P >= 2): earlier granules read frozen bytes; final
-            // partial granule falls back to reconstruction!
+            // `DataSlotSpec::failed` tall disk (optionally paired with 1 Absent
+            // disk when P >= 2) with fatal read EIO armed on the underlying
+            // SimDev: proves `recover()` never reads `Failed` data disks and
+            // reconstructs cleanly from parity (including the partial tail).
             let shadow = {
                 let core = rig.core.clone();
                 let g = g.clone();
                 drive(&mut exe, async move {
-                    populate_all(&core, &g, case_seed, "ffr0-fill", false).await
+                    populate_all(&core, &g, case_seed, "fd0-fill", false).await
                 })
             };
             power_cut_all(&rig);
@@ -1032,7 +1048,7 @@ mod degraded_param_fuzz {
                 .enumerate()
                 .map(|(i, d)| {
                     if i == g.tall_idx {
-                        DataSlotSpec::failed_for_recovery(d.clone())
+                        DataSlotSpec::failed(g.data_lens[i], d.io_align())
                     } else if Some(i) == extra_absent {
                         DataSlotSpec::absent(g.data_lens[i], d.io_align())
                     } else {
@@ -1054,43 +1070,37 @@ mod degraded_param_fuzz {
                 drive(&mut exe, async move {
                     assemble_sim_core(params, data_specs, parity_specs)
                         .await
-                        .expect("ffr0 assemble")
+                        .expect("fd0 assemble")
                 })
             };
             let failed_before = core1.stats().disks_failed;
 
-            // Every dirty granule 0..(total-1) reads `data[tall_idx]`; arm
-            // fatal read EIO on the EXACT final partial granule.
-            let total = g.total_granules();
-            push_n_noop_then_fault(
-                &rig.data[g.tall_idx],
-                OpKind::Read,
-                total - 1,
-                FaultAction::ErrIo { transient: false },
-            );
+            rig.data[g.tall_idx]
+                .set_fault_all(OpKind::Read, FaultAction::ErrIo { transient: false });
             {
                 let c = core1.clone();
                 let dl = g.data_lens.clone();
                 let gran = g.granule;
                 let sh = shadow.clone();
                 drive(&mut exe, async move {
-                    let rep = c.recover().await.expect(
-                        "FailedForRecovery must fall back to reconstruction on final fatal EIO",
-                    );
+                    let rep = c
+                        .recover()
+                        .await
+                        .expect("Failed data disk must reconstruct from parity without reading");
                     assert!(rep.progress.done);
                     assert!(!rep.was_clean);
                     assert_eq!(rep.unrecoverable_granules, 0);
                     testkit::verify_all(&c, &dl, &sh, gran)
                         .await
-                        .expect("ffr0 shadow equality");
+                        .expect("fd0 shadow equality");
                 });
             }
-            assert_eq!(rig.data[g.tall_idx].fault_fires().fatal_eio, 1);
             assert_eq!(
-                core1.stats().disks_failed,
-                failed_before,
-                "FailedForRecovery -> Failed must not double-count disks_failed"
+                rig.data[g.tall_idx].fault_fires().fatal_eio,
+                0,
+                "recover() must never read a Failed data disk"
             );
+            assert_eq!(core1.stats().disks_failed, failed_before);
             assert!(core1.stats().reconstructed_granules > 0);
             let slices: Vec<&[u8]> = shadow.iter().map(Vec::as_slice).collect();
             check_parity_against_images(
@@ -1101,33 +1111,32 @@ mod degraded_param_fuzz {
                 g.granule,
                 None,
             )
-            .expect("ffr0 parity consistent with shadow");
-            cov.failed_for_recovery_final_fatal_fallback += 1;
-            cov.ffr_fatal_align_mask |= g.align_bit();
+            .expect("fd0 parity consistent with shadow");
+            cov.failed_data_zero_handle_reconstructed += 1;
+            cov.failed_zero_handle_align_mask |= g.align_bit();
         } else {
-            // Transient EIO on the final partial granule of a
-            // `FailedForRecovery` disk that holds a REAL torn write (newer
-            // frozen data, stale parity): transient error must propagate & keep
-            // dirty bits; retry reads frozen bytes and heals parity to match!
+            // Degraded write to a `Failed` tall disk's final partial granule
+            // (flushed to parity while the failed disk's stale platters remain
+            // untouched) MUST survive power cut + dirty recovery (parity is
+            // authoritative over stale platters!).
             let last_off = (g.data_lens[g.tall_idx].div_ceil(g.granule) - 1) * g.granule;
             let shadow = {
                 let core = rig.core.clone();
                 let g = g.clone();
-                let d_tall = rig.data[g.tall_idx].clone();
                 drive(&mut exe, async move {
-                    let mut s = populate_all(&core, &g, case_seed, "ffr1-fill", true).await;
-                    let mut wrng = substream(case_seed, "ffr1-tear");
+                    let mut s = populate_all(&core, &g, case_seed, "fd1-fill", true).await;
+                    core.fail_disk(DiskRef::Data(g.tall_idx as u32));
+                    let mut wrng = substream(case_seed, "fd1-degwrite");
                     write_clamped(&core, &g, g.tall_idx, last_off, &mut s, &mut wrng)
                         .await
-                        .expect("ffr1 tear final granule");
-                    d_tall.flush().await.unwrap();
+                        .expect("fd1 degraded write on final partial granule");
+                    core.flush(g.tall_idx).await.expect("fd1 degraded flush");
                     s
                 })
             };
-            for p in &rig.parity {
-                p.power_cut_deterministic(|_| false);
-            }
             power_cut_all(&rig);
+            // Stale `rig.data[tall_idx]` diverges from parity because degraded
+            // writes landed only in parity.
             assert!(
                 check_parity(
                     &rig.data,
@@ -1138,7 +1147,7 @@ mod degraded_param_fuzz {
                     None
                 )
                 .is_err(),
-                "precondition: torn frozen bytes must diverge from stale parity"
+                "precondition: stale failed platter must diverge from degraded-write parity"
             );
 
             let data_specs: Vec<DataSlotSpec> = rig
@@ -1147,7 +1156,7 @@ mod degraded_param_fuzz {
                 .enumerate()
                 .map(|(i, d)| {
                     if i == g.tall_idx {
-                        DataSlotSpec::failed_for_recovery(d.clone())
+                        DataSlotSpec::failed(g.data_lens[i], d.io_align())
                     } else {
                         DataSlotSpec::healthy(d.clone())
                     }
@@ -1167,18 +1176,9 @@ mod degraded_param_fuzz {
                 drive(&mut exe, async move {
                     assemble_sim_core(params, data_specs, parity_specs)
                         .await
-                        .expect("ffr1 assemble")
+                        .expect("fd1 assemble")
                 })
             };
-
-            let last_r = g.last_region();
-            let last_r_granules = g.last_region_granules();
-            push_n_noop_then_fault(
-                &rig.data[g.tall_idx],
-                OpKind::Read,
-                last_r_granules - 1,
-                FaultAction::ErrIo { transient: true },
-            );
             {
                 let c = core1.clone();
                 let intents = rig.intents.clone();
@@ -1186,23 +1186,7 @@ mod degraded_param_fuzz {
                 let gran = g.granule;
                 let sh = shadow.clone();
                 drive(&mut exe, async move {
-                    let err = c
-                        .recover_step(1)
-                        .await
-                        .expect_err("transient FailedForRecovery read must error");
-                    assert!(matches!(
-                        err,
-                        ArrayError::Dev(DevError::Io {
-                            transient: true,
-                            ..
-                        })
-                    ));
-                    for idev in &intents {
-                        let log = IntentLog::open(idev.clone()).await.unwrap();
-                        assert!(log.is_dirty(last_r));
-                        assert!(!log.was_clean_shutdown());
-                    }
-                    let rep = c.recover().await.expect("ffr1 retry recover");
+                    let rep = c.recover().await.expect("fd1 recover");
                     assert!(rep.progress.done);
                     assert!(!rep.was_clean);
                     assert_eq!(rep.unrecoverable_granules, 0);
@@ -1211,26 +1195,25 @@ mod degraded_param_fuzz {
                         assert!(log.dirty_regions().is_empty());
                         assert!(log.was_clean_shutdown());
                     }
-                    // Recovery released the FailedForRecovery handle; reading
-                    // `tall_idx` now reconstructs from freshly healed parity
-                    // and MUST return the post-tear frozen bytes!
+                    // Parity is authoritative: reconstructed read returns the
+                    // degraded write, NOT the stale bytes on `rig.data[tall_idx]`.
                     testkit::verify_all(&c, &dl, &sh, gran)
                         .await
-                        .expect("reconstructed read must match torn frozen bytes");
+                        .expect("reconstructed read must match post-fail degraded write");
                 });
             }
-            assert_eq!(rig.data[g.tall_idx].fault_fires().transient_eio, 1);
-            check_parity(
-                &rig.data,
+            let slices: Vec<&[u8]> = shadow.iter().map(Vec::as_slice).collect();
+            check_parity_against_images(
+                &slices,
                 &rig.parity,
-                &g.data_lens,
+                g.io_align,
                 g.n_parity,
                 g.granule,
                 None,
             )
-            .expect("ffr1 durable parity must match frozen data");
-            cov.failed_for_recovery_final_transient_frozen_truth += 1;
-            cov.ffr_transient_align_mask |= g.align_bit();
+            .expect("fd1 durable parity must match shadow including degraded write");
+            cov.failed_data_degraded_write_survives_recover += 1;
+            cov.failed_degraded_write_align_mask |= g.align_bit();
         }
     }
 
@@ -1387,9 +1370,9 @@ mod degraded_param_fuzz {
 /// Parameterized degraded-start matrix covering all combinations of
 /// `P ∈ {1, 2, 3}`, `region/granule ∈ {1, 4, 16}`, and
 /// `io_align ∈ {512 (non-4K partial final granules), 4096 (4Kn partial final granules)}`,
-/// across within-tolerance `Absent` data/parity, `FailedForRecovery` targeted
-/// final-granule fatal/transient faults, beyond-tolerance ragged zero-extended
-/// partial tails, and post-recovery degraded `clear_idle` races.
+/// across within-tolerance `Absent` data/parity, `Failed` data disks with
+/// authoritative parity (zero handles + degraded-write survival), beyond-tolerance
+/// ragged zero-extended partial tails, and post-recovery degraded `clear_idle` races.
 #[test]
 fn sim_degraded_start_sweep() {
     let seed = sim_test_seed("sim_degraded_start_sweep");
@@ -1422,10 +1405,14 @@ fn sim_degraded_start_sweep() {
 
                 degraded_param_fuzz::run_within_tolerance_phase(case_seed, &g, &mut cov);
                 if ratio < 16 {
-                    degraded_param_fuzz::run_failed_for_recovery_phase(case_seed, &g, &mut cov);
+                    degraded_param_fuzz::run_failed_data_parity_authoritative_phase(
+                        case_seed, &g, &mut cov,
+                    );
                     degraded_param_fuzz::run_beyond_tolerance_ragged_phase(case_seed, &g, &mut cov);
                 } else if matches!((n_parity, io_align), (1, 512) | (2, 4096) | (3, 512)) {
-                    degraded_param_fuzz::run_failed_for_recovery_phase(case_seed, &g, &mut cov);
+                    degraded_param_fuzz::run_failed_data_parity_authoritative_phase(
+                        case_seed, &g, &mut cov,
+                    );
                 } else {
                     degraded_param_fuzz::run_beyond_tolerance_ragged_phase(case_seed, &g, &mut cov);
                 }
@@ -1447,8 +1434,8 @@ fn sim_degraded_start_sweep() {
     assert_eq!(cov.absent_corrupt_placeholder_reconstructed, 6);
     assert_eq!(cov.absent_zero_handle_and_mixed_parity, 6);
     assert_eq!(cov.absent_mid_recover_parity_fault, 6);
-    assert!(cov.failed_for_recovery_final_fatal_fallback > 0);
-    assert!(cov.failed_for_recovery_final_transient_frozen_truth > 0);
+    assert!(cov.failed_data_zero_handle_reconstructed > 0);
+    assert!(cov.failed_data_degraded_write_survives_recover > 0);
     assert_eq!(cov.beyond_tolerance_ragged_partial_tail_reconstructed, 15);
     assert_eq!(cov.degraded_post_recovery_clear_idle_race, 6);
     assert_eq!(cov.absent_corrupt_align_mask, 0b11);
@@ -1457,8 +1444,8 @@ fn sim_degraded_start_sweep() {
     assert_eq!(cov.absent_zero_handle_ratio_mask, 0b111);
     assert_eq!(cov.absent_mid_recover_align_mask, 0b11);
     assert_eq!(cov.absent_mid_recover_ratio_mask, 0b111);
-    assert_eq!(cov.ffr_fatal_align_mask, 0b11);
-    assert_eq!(cov.ffr_transient_align_mask, 0b11);
+    assert_eq!(cov.failed_zero_handle_align_mask, 0b11);
+    assert_eq!(cov.failed_degraded_write_align_mask, 0b11);
     assert_eq!(cov.beyond_tol_ragged_align_mask, 0b11);
     assert_eq!(cov.beyond_tol_ragged_ratio_mask, 0b111);
     eprintln!("[sim_degraded_start_sweep] coverage: {cov:?}");

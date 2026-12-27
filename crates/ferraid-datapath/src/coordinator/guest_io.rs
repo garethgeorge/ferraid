@@ -107,6 +107,7 @@ impl CoordState {
                 VdevOp::Read { .. } => {}
             }
         }
+        let is_flush = matches!(op, VdevOp::Flush);
         let is_degraded_read = matches!(op, VdevOp::Read { .. })
             && self
                 .core
@@ -114,7 +115,14 @@ impl CoordState {
                 .is_some_and(|h| h != DiskHealth::Healthy);
         let state = Rc::clone(self);
         self.spawn(async move {
-            let (result, data) = handle_io(&state.core, vdev, op).await;
+            let (mut result, data) = handle_io(&state.core, vdev, op).await;
+            if is_flush
+                && result == 0
+                && let Err(e) = state.ensure_failed_data_persisted().await
+            {
+                log::warn!("flush vdev {vdev} failed-member persistence barrier: {e}");
+                result = -libc::EIO;
+            }
             // On normal healthy reads/writes/flushes, avoid snapshot
             // allocations; only sync transitions and publish immediately on
             // degraded-read reconstructions, errors, or any newly failed disk /
@@ -150,7 +158,14 @@ impl CoordState {
         }
         let state = Rc::clone(self);
         self.spawn(async move {
-            let res = state.core.settle().await.map_err(|e| e.to_string());
+            // Persist any runtime-failed data member to `ConfigMirror` BEFORE
+            // `core.settle()` clears dirty bits and writes `clean_shutdown = 1`,
+            // so a clean reboot with the failed disk still attached cannot boot
+            // "Healthy" with stale data and clean parity.
+            let res = match state.ensure_failed_data_persisted().await {
+                Ok(()) => state.core.settle().await.map_err(|e| e.to_string()),
+                Err(e) => Err(e),
+            };
             state.publish_snapshot();
             let _ = done.send(res);
         });

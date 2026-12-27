@@ -23,12 +23,13 @@
 //!    `verify_assert_zero`, and cleanly stop the systemd service.
 //! 4. [`qemu_hotplug_scsi_cable_yank_and_replug`] — Single-boot QMP virtio-scsi
 //!    hot-remove / hot-replug: live `D1` cable yank under concurrent RW XFS AND
-//!    RW ext4 IO (confirming clean `EIO`/`EROFS` on failed `vdev1` + degraded
-//!    `ro,noload` ext4 reconstruction via `d0 + p0`), stale `D1` replug
-//!    fencing, hot-add `SPARE0` + live replace/rebuild + aborted ext4 journal
-//!    replay + fsck + full verification, live `P0` cable yank + degraded
-//!    writes, stale `P0` replug fencing without `--allow-degraded`, and
-//!    in-place `DiskReattach` rebuild + full verification.
+//!    RW ext4 IO (confirming zero `EIO`/`EROFS` on failed `vdev1`, ext4 stays
+//!    mounted RW across yank and continued degraded writes via `d0 + p0`),
+//!    stale `D1` replug fencing (parity authoritative over stale platters),
+//!    hot-add `SPARE0` + live replace/rebuild with BOTH XFS and ext4 mounted RW
+//!    taking concurrent writes + fsck + full verification, live `P0` cable yank
+//!    and degraded writes, stale `P0` replug fencing without `--allow-degraded`,
+//!    and in-place `DiskReattach` rebuild + full verification.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -46,8 +47,7 @@ use ferraid_datapath::disk::rebuild_state::{read_rebuild_state, rebuild_state_pa
 use ferraid_proto::rpc::{PlanAction, StatusInfo};
 use ferraid_proto::status::CompletedJob;
 use ferraid_test::fs::{
-    FsType, XfsMount, e2fsck_check, force_unmount, mkfs, mount, mount_ro, mount_ro_norecovery,
-    xfs_repair_check,
+    FsType, XfsMount, e2fsck_check, mkfs, mount, mount_ro, mount_ro_norecovery, xfs_repair_check,
 };
 use ferraid_test::harness::{
     DaemonChild, DaemonOpts, DmDevice, admin_plan_exec, blockdev_getsz, cli_with_var_dir,
@@ -168,25 +168,6 @@ fn write_committed_file(dir: &Path, name: &str, len: usize) -> Result<String> {
         .with_context(|| format!("sync {}", path.display()))?;
     fsync_dir(dir)?;
     Ok(sha_hex)
-}
-
-/// Like [`write_committed_file`], returning raw `std::io::Result` so callers
-/// driving a live disk failure can inspect `raw_os_error()` (`EIO`/`EROFS`)
-/// without string matching and record `(name, sha)` strictly after all writes
-/// and fsyncs succeed.
-fn try_write_committed_file_io(dir: &Path, name: &str, len: usize) -> std::io::Result<String> {
-    let bytes = deterministic_bytes(name, len);
-    let sha_hex = hex_encode(&Sha256::digest(&bytes));
-    let path = dir.join(name);
-    let mut f = File::create(&path)?;
-    f.write_all(&bytes)?;
-    f.sync_all()?;
-    File::open(dir)?.sync_all()?;
-    Ok(sha_hex)
-}
-
-fn is_disk_fail_io_err(e: &std::io::Error) -> bool {
-    matches!(e.raw_os_error(), Some(libc::EIO | libc::EROFS))
 }
 
 fn parse_resumed_rebuild_granule(journal: &str, disk_label: &str) -> Option<u64> {
@@ -556,68 +537,6 @@ fn spawn_dirty_writer(
 
 fn drop_caches() -> Result<()> {
     fs::write("/proc/sys/vm/drop_caches", b"3\n").context("write /proc/sys/vm/drop_caches")
-}
-
-/// RAII guard for an ext4 `mount -o ro,noload` mount so a dirty/aborted ext4
-/// filesystem on a failed write-rejecting vdev can be inspected strictly
-/// read-only via parity reconstruction without triggering journal replay writes.
-struct RoNoloadMount {
-    mount_point: PathBuf,
-    active: bool,
-}
-
-impl RoNoloadMount {
-    fn mount(device: &Path, mount_point: &Path) -> Result<Self> {
-        log::info!(
-            "Mounting {} read-only (noload) at {}",
-            device.display(),
-            mount_point.display()
-        );
-        let out = Command::new("mount")
-            .args(["-o", "ro,noload"])
-            .arg(device)
-            .arg(mount_point)
-            .output()
-            .with_context(|| format!("failed to run mount -o ro,noload {}", device.display()))?;
-        ensure!(
-            out.status.success(),
-            "mount -o ro,noload {} at {} failed: {}",
-            device.display(),
-            mount_point.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-        Ok(Self {
-            mount_point: mount_point.to_path_buf(),
-            active: true,
-        })
-    }
-
-    fn unmount(mut self) -> Result<()> {
-        if !self.active {
-            return Ok(());
-        }
-        let out = Command::new("umount")
-            .arg(&self.mount_point)
-            .output()
-            .context("failed to run umount")?;
-        ensure!(
-            out.status.success(),
-            "umount {} failed: {}",
-            self.mount_point.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-        self.active = false;
-        Ok(())
-    }
-}
-
-impl Drop for RoNoloadMount {
-    fn drop(&mut self) {
-        if self.active {
-            self.active = false;
-            force_unmount(&self.mount_point);
-        }
-    }
 }
 
 /// Send one QMP request to `nix/run-hardware-tests.py` via `/run/vmrun/qmp_req.json`
@@ -1080,17 +999,11 @@ fn qemu_hotplug_scsi_cable_yank_and_replug() -> Result<()> {
         xfs_expected.push(("base_xfs.bin".into(), sha_base_xfs.clone()));
         ext4_expected.push(("base_ext4.bin".into(), sha_base_ext4.clone()));
 
-        // Checkpoint `base_ext4.bin` out of the jbd2 journal into ext4 home
-        // blocks, then remount `vdev1` READ-WRITE so `D1` is yanked under real
-        // live RW ext4 writes while `base_ext4.bin` stays inspectable under
-        // `ro,noload` before journal replay.
-        m_ext4.unmount()?;
-        let m_ext4 = mount(&v1, &mp_ext4)?;
-
-        // Concurrent writers across the live D1 yank:
-        // 1. Healthy vdev0 (XFS): must keep committing & reading with 0 errors.
-        // 2. Failing vdev1 (ext4, RW): commits unique files until D1 fails and
-        //    breaks cleanly on EIO/EROFS without hanging.
+        // Concurrent RW writers across the live D1 yank:
+        // 1. Healthy vdev0 (XFS): keeps committing & reading with 0 errors.
+        // 2. Failing vdev1 (ext4, RW): keeps committing & fsyncing unique files
+        //    with ZERO errors across the live D1 cable yank via seamless
+        //    failover + degraded reconstruct-write + flush persistence barrier!
         let stop = Arc::new(AtomicBool::new(false));
         let stop_xfs = Arc::clone(&stop);
         let bg_xfs_dir = mp_xfs.clone();
@@ -1115,33 +1028,26 @@ fn qemu_hotplug_scsi_cable_yank_and_replug() -> Result<()> {
         let ext4_committed_count = Arc::new(AtomicU64::new(0));
         let ext4_committed_bg = Arc::clone(&ext4_committed_count);
         let bg_ext4_dir = mp_ext4.clone();
-        let live_ext4 = std::thread::spawn(move || -> Result<(Vec<(String, String)>, bool)> {
+        let bg_ext4_sha = sha_base_ext4.clone();
+        let live_ext4 = std::thread::spawn(move || -> Result<Vec<(String, String)>> {
             let mut committed = Vec::new();
-            let mut saw_io_err = false;
             let mut n = 0u64;
             while !stop_ext4.load(Ordering::Relaxed) {
                 let name = format!("live_ext4_{n}.bin");
-                match try_write_committed_file_io(&bg_ext4_dir, &name, TX_FILE_BYTES) {
-                    Ok(sha) => {
-                        committed.push((name, sha));
-                        ext4_committed_bg.fetch_add(1, Ordering::Release);
-                    }
-                    Err(e) if is_disk_fail_io_err(&e) => {
-                        log::info!(
-                            "live RW ext4 writer observed expected disk-failure error on {name}: {e}"
-                        );
-                        saw_io_err = true;
-                        break;
-                    }
-                    Err(e) => {
-                        return Err(anyhow::Error::new(e)
-                            .context(format!("unexpected ext4 write error on {name}")));
-                    }
-                }
+                let sha = write_committed_file(&bg_ext4_dir, &name, TX_FILE_BYTES).with_context(
+                    || format!("live RW ext4 write failed on {name} during D1 yank"),
+                )?;
+                let got_base = file_sha256_hex(&bg_ext4_dir.join("base_ext4.bin"))?;
+                ensure!(
+                    got_base == bg_ext4_sha,
+                    "base_ext4.bin mismatch during D1 yank: got {got_base}, expected {bg_ext4_sha}"
+                );
+                committed.push((name, sha));
+                ext4_committed_bg.fetch_add(1, Ordering::Release);
                 n += 1;
                 std::thread::sleep(Duration::from_millis(20));
             }
-            Ok((committed, saw_io_err))
+            Ok(committed)
         });
 
         let yank_res = (|| -> Result<()> {
@@ -1168,6 +1074,20 @@ fn qemu_hotplug_scsi_cable_yank_and_replug() -> Result<()> {
                 Duration::from_secs(30),
                 |i| member_is(i, "data-1", DiskHealth::Failed, MemberState::Failed),
             )?;
+
+            // Confirm the still-mounted RW ext4 writer keeps committing new
+            // files AFTER data-1 is Failed (zero EIO/EROFS).
+            let post_yank_base = ext4_committed_count.load(Ordering::Acquire);
+            let post_yank_deadline = Instant::now() + Duration::from_secs(30);
+            while ext4_committed_count.load(Ordering::Acquire) < post_yank_base + 2
+                && !live_ext4.is_finished()
+            {
+                ensure!(
+                    Instant::now() < post_yank_deadline,
+                    "timed out waiting for live RW ext4 writer to commit >= 2 degraded files after D1 yank"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
             Ok(())
         })();
 
@@ -1186,70 +1106,45 @@ fn qemu_hotplug_scsi_cable_yank_and_replug() -> Result<()> {
         );
         log::info!("live XFS writer completed {live_iters} iterations cleanly across D1 yank");
 
-        let (committed_ext4, mut saw_ext4_io_err) = live_ext4_res?;
+        let committed_ext4 = live_ext4_res?;
         ensure!(
-            !committed_ext4.is_empty(),
-            "live RW ext4 writer committed 0 files before D1 yank"
-        );
-        if !saw_ext4_io_err {
-            // Edge case: yank landed between writer iterations before stop took
-            // effect; confirm one post-yank RW write fails cleanly with EIO/EROFS.
-            match try_write_committed_file_io(&mp_ext4, "post_yank_probe.bin", TX_FILE_BYTES) {
-                Ok(_) => bail!(
-                    "post-yank RW write on failed vdev1 unexpectedly succeeded after data-1 failed"
-                ),
-                Err(e) if is_disk_fail_io_err(&e) => {
-                    log::info!(
-                        "post-yank RW ext4 write probe failed cleanly with expected error: {e}"
-                    );
-                    saw_ext4_io_err = true;
-                }
-                Err(e) => {
-                    return Err(anyhow::Error::new(e)
-                        .context("post-yank RW ext4 write probe returned unexpected error"));
-                }
-            }
-        }
-        ensure!(
-            saw_ext4_io_err,
-            "expected EIO/EROFS on RW ext4 mount after live D1 cable yank"
+            committed_ext4.len() >= 3,
+            "live RW ext4 writer committed only {} files across D1 yank",
+            committed_ext4.len()
         );
         log::info!(
-            "live RW ext4 writer committed {} files before cleanly hitting EIO/EROFS on D1 yank",
+            "live RW ext4 writer committed {} files with zero errors across and after D1 yank",
             committed_ext4.len()
         );
         ext4_expected.extend(committed_ext4);
 
-        // Detach the aborted RW ext4 mount cleanly without double-unmount.
-        std::mem::forget(m_ext4);
-        force_unmount(&mp_ext4);
-
-        // Remount vdev1 strictly read-only without journal replay (`ro,noload`,
-        // avoiding journal replay writes onto failed `vdev1`), evict caches,
-        // and verify `base_ext4.bin` reconstructs via `d0 + p0`. All committed
-        // `live_ext4_*.bin` files in the aborted journal are verified after
-        // journal replay in Phase 2 once `SPARE0` completes rebuilding `data-1`.
-        let m_ext4_ro = RoNoloadMount::mount(&v1, &mp_ext4)?;
+        // Keep `m_ext4` mounted R/W! Evict page cache to force parity-backed
+        // reads of `base_ext4.bin` via `d0 + p0`, then commit additional
+        // degraded files onto BOTH XFS and ext4 while `data-1` is gone.
         drop_caches()?;
         let got_ext4 = file_sha256_hex(&mp_ext4.join("base_ext4.bin"))?;
         ensure!(
             got_ext4 == sha_base_ext4,
-            "degraded RO ext4 read mismatch after D1 yank: got {got_ext4}, expected {sha_base_ext4}"
+            "degraded RW ext4 read mismatch after D1 yank: got {got_ext4}, expected {sha_base_ext4}"
         );
 
         for seq in 0..=3u64 {
-            let name = format!("div_xfs_{seq}.bin");
-            let sha = write_committed_file(&mp_xfs, &name, TX_FILE_BYTES)?;
-            xfs_expected.push((name, sha));
+            let xfs_name = format!("div_xfs_{seq}.bin");
+            let xfs_sha = write_committed_file(&mp_xfs, &xfs_name, TX_FILE_BYTES)?;
+            xfs_expected.push((xfs_name, xfs_sha));
+
+            let ext4_name = format!("div_ext4_{seq}.bin");
+            let ext4_sha = write_committed_file(&mp_ext4, &ext4_name, TX_FILE_BYTES)?;
+            ext4_expected.push((ext4_name, ext4_sha));
         }
 
         m_xfs.unmount()?;
-        m_ext4_ro.unmount()?;
+        m_ext4.unmount()?;
         daemon.stop()?;
         wait_devices_gone(&dev_ids, Duration::from_secs(15));
     }
 
-    // ---- Phase 2: Stale D1 replug fencing + SPARE0 hot-add & replace -------
+    // ---- Phase 2: Stale D1 replug fencing + SPARE0 hot-add & RW rebuild ----
     qmp_request(&serde_json::json!({
         "op": "device_add",
         "id": "hd1_stale",
@@ -1277,7 +1172,8 @@ fn qemu_hotplug_scsi_cable_yank_and_replug() -> Result<()> {
         let (v0, v1) = vdevs_from_status(&info)?;
         let dev_ids = daemon.dev_ids();
 
-        // Hot-add fresh SPARE0 and rebuild data-1 under concurrent XFS writes.
+        // Hot-add fresh SPARE0 and rebuild data-1 under concurrent RW XFS AND
+        // RW ext4 writes (proving parity-first rebuilding writes + promotion).
         // Do NOT call global `udevadm settle` while DaemonChild holds
         // `flock(LOCK_EX)` on live backing disks (lock-contended events stay
         // queued in systemd-udevd); wait directly for SPARE0's by-id symlink.
@@ -1292,12 +1188,25 @@ fn qemu_hotplug_scsi_cable_yank_and_replug() -> Result<()> {
 
         {
             let m_xfs = XfsMount::mount_retry(&v0, mp_xfs.clone(), Duration::from_secs(30))?;
+            let m_ext4 = mount(&v1, &mp_ext4)?;
+
+            // Confirm degraded post-yank writes survived stale D1 replug (parity authoritative).
+            let (div0_name, div0_sha) = ext4_expected
+                .iter()
+                .find(|(n, _)| n == "div_ext4_0.bin")
+                .context("div_ext4_0.bin missing from ext4_expected")?;
+            let got_div0 = file_sha256_hex(&mp_ext4.join(div0_name))?;
+            ensure!(
+                got_div0 == *div0_sha,
+                "stale D1 replug corrupted post-yank {div0_name}: got {got_div0}, expected {div0_sha}"
+            );
+
             let stop = Arc::new(AtomicBool::new(false));
-            let stop_bg = Arc::clone(&stop);
+            let stop_xfs = Arc::clone(&stop);
             let bg_xfs_dir = mp_xfs.clone();
-            let rebuild_writer = std::thread::spawn(move || -> Result<u64> {
+            let rebuild_xfs_writer = std::thread::spawn(move || -> Result<u64> {
                 let mut n = 0u64;
-                while !stop_bg.load(Ordering::Relaxed) {
+                while !stop_xfs.load(Ordering::Relaxed) {
                     let name = format!("rebuild_xfs_{}.bin", n % 64);
                     let _ = write_committed_file(&bg_xfs_dir, &name, TX_FILE_BYTES)?;
                     n += 1;
@@ -1305,6 +1214,25 @@ fn qemu_hotplug_scsi_cable_yank_and_replug() -> Result<()> {
                 }
                 Ok(n)
             });
+
+            let stop_ext4 = Arc::clone(&stop);
+            let bg_ext4_dir = mp_ext4.clone();
+            let rebuild_ext4_writer =
+                std::thread::spawn(move || -> Result<Vec<(String, String)>> {
+                    let mut committed = Vec::new();
+                    let mut n = 0u64;
+                    while !stop_ext4.load(Ordering::Relaxed) {
+                        let name = format!("rebuild_ext4_{n}.bin");
+                        let sha = write_committed_file(&bg_ext4_dir, &name, TX_FILE_BYTES)
+                            .with_context(|| {
+                                format!("live RW ext4 write failed on {name} during SPARE0 rebuild")
+                            })?;
+                        committed.push((name, sha));
+                        n += 1;
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Ok(committed)
+                });
 
             let replace_res = (|| -> Result<CompletedJob> {
                 admin_plan_exec(
@@ -1317,19 +1245,31 @@ fn qemu_hotplug_scsi_cable_yank_and_replug() -> Result<()> {
                 wait_rpc_rebuild_done(&sock, Duration::from_secs(180))
             })();
             stop.store(true, Ordering::Relaxed);
-            let writer_res = rebuild_writer
+            let xfs_res = rebuild_xfs_writer
                 .join()
                 .map_err(|_| anyhow::anyhow!("rebuild XFS writer thread panicked"))?;
+            let ext4_res = rebuild_ext4_writer
+                .join()
+                .map_err(|_| anyhow::anyhow!("rebuild ext4 writer thread panicked"))?;
             let job = replace_res?;
-            let iters = writer_res?;
+            let xfs_iters = xfs_res?;
+            let rebuild_ext4_files = ext4_res?;
             ensure!(
-                iters > 0,
+                xfs_iters > 0,
                 "rebuild XFS writer completed 0 iterations during data-1 rebuild onto SPARE0"
             );
-            log::info!(
-                "rebuild XFS writer completed {iters} iterations cleanly during data-1 rebuild"
+            ensure!(
+                !rebuild_ext4_files.is_empty(),
+                "rebuild RW ext4 writer committed 0 files during data-1 rebuild onto SPARE0"
             );
+            log::info!(
+                "rebuild writers completed cleanly during data-1 rebuild onto SPARE0 \
+                 (xfs_iters={xfs_iters}, ext4_files={})",
+                rebuild_ext4_files.len()
+            );
+            ext4_expected.extend(rebuild_ext4_files);
             ensure!(job.ok(), "data-1 rebuild onto SPARE0 failed: {job:?}");
+            m_ext4.unmount()?;
             m_xfs.unmount()?;
         }
 
@@ -1344,13 +1284,6 @@ fn qemu_hotplug_scsi_cable_yank_and_replug() -> Result<()> {
                     .all(|m| m.health == DiskHealth::Healthy && m.state == MemberState::Ok)
             },
         )?;
-
-        // Replay the aborted ext4 journal on rebuilt `data-1` before `e2fsck -fn`
-        // so all committed `live_ext4_*.bin` transactions are recovered cleanly.
-        {
-            let m_ext4_replay = mount(&v1, &mp_ext4)?;
-            m_ext4_replay.unmount()?;
-        }
 
         xfs_repair_check(&v0)?;
         e2fsck_check(&v1)?;

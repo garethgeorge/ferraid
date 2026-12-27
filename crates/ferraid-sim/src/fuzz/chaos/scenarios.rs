@@ -13,7 +13,7 @@ use crate::exec::yield_now;
 use crate::testkit;
 use crate::{FaultAction, OpKind, RunOutcome, SimDev, substream};
 
-use crate::fuzz::geometry::reopen_rig;
+use crate::fuzz::geometry::{reopen_rig, reopen_rig_with_degraded};
 use crate::fuzz::harness::{Ev, Harness, committed, ensure, plan_lanes};
 use crate::fuzz::phases::crash_fault_corrupt::{ClearIdleCounters, spawn_clear_idle_task};
 use crate::fuzz::phases::degraded::{replace_and_rebuild_victim, victim_simdev};
@@ -632,10 +632,26 @@ pub(super) fn chaos_cascaded_rebuild_scenario(
         ci_counters.clone(),
     );
 
+    let v2_is_data = matches!(v2, DiskRef::Data(_));
     let cut = crng.random_range(15..600u64);
-    let cut_outcome = h.exe.run_until(|| false, cut);
-    if matches!(cut_outcome, RunOutcome::BudgetExceeded) {
-        h.summary.cut_in_flight += 1;
+    if v2_is_data {
+        let out = h.exe.run_until(|| false, 10_000_000);
+        ensure!(
+            h,
+            matches!(out, RunOutcome::Stalled),
+            "chaos cascade degraded-data workload stalled/budget ({out:?})"
+        );
+        let core = h.rig.core.clone();
+        h.drive(
+            async move { core.flush_all().await.map_err(|e| e.to_string()) },
+            "chaos cascade flush_all",
+        )?
+        .map_err(|context| h.fail(context))?;
+    } else {
+        let cut_outcome = h.exe.run_until(|| false, cut);
+        if matches!(cut_outcome, RunOutcome::BudgetExceeded) {
+            h.summary.cut_in_flight += 1;
+        }
     }
     ci_counters.fold_into_checked(h, "chaos_cascaded_rebuild")?;
     let events: Vec<Ev> = events.borrow().clone();
@@ -643,8 +659,14 @@ pub(super) fn chaos_cascaded_rebuild_scenario(
     testkit::power_cut_all(&h.rig);
     h.exe.clear_tasks();
 
-    // Reopen: v1's all-dirty parity spare is recovered in full while v2 is
-    // re-failed before recovery.
+    // Reopen:
+    // - If `v2` is a `Data` disk, `v1` (partially rebuilt parity spare) was
+    //   never promoted before the cut and `v2` is `Failed`, so reopen with
+    //   both `v1` and `v2` Failed (surviving healthy parity in `P >= 2`
+    //   covers `v2`).
+    // - If `v2` is a `Parity` disk, all data disks are healthy, so `v1`'s
+    //   all-dirty parity spare is recovered in full from healthy data while
+    //   `v2` stays Failed.
     let (data, parity, intents) = (
         h.rig.data.clone(),
         h.rig.parity.clone(),
@@ -652,14 +674,28 @@ pub(super) fn chaos_cascaded_rebuild_scenario(
     );
     let g = h.geo.clone();
     let seed = h.seed;
+    let (failed_data, failed_parity) = match v2 {
+        DiskRef::Data(d_idx) => (vec![d_idx as usize], vec![v1_idx]),
+        DiskRef::Parity(p_idx) => (Vec::new(), vec![p_idx as usize]),
+    };
     let rig = h
         .drive(
-            async move { reopen_rig(&g, data, parity, intents).await },
+            async move {
+                reopen_rig_with_degraded(
+                    &g,
+                    data,
+                    parity,
+                    intents,
+                    &failed_data,
+                    &[],
+                    &failed_parity,
+                )
+                .await
+            },
             "chaos cascade reopen",
         )?
         .map_err(|context| Failure::array(seed, None, context))?;
     h.rig = rig;
-    h.rig.core.fail_disk_for_recovery(v2);
     let core = h.rig.core.clone();
     h.drive(
         async move { core.recover().await.map_err(|e| e.to_string()) },
@@ -715,7 +751,10 @@ pub(super) fn chaos_cascaded_rebuild_scenario(
     }
     h.verify_shadow("chaos cascade degraded read-back")?;
 
-    // Replace + rebuild v2 to restore full health and verify full audit.
+    // Replace + rebuild failed victim(s) to restore full health and verify full audit.
+    if v2_is_data {
+        replace_and_rebuild_victim(h, v1, &format!("chaos-spare-{phase_no}-b1r"), None)?;
+    }
     replace_and_rebuild_victim(h, v2, &format!("chaos-spare-{phase_no}-b2"), None)?;
     let core = h.rig.core.clone();
     h.drive(

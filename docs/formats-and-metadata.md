@@ -106,12 +106,11 @@ Defined in `crates/ferraid-core/src/rebuild_state.rs` and persisted by `crates/f
 | Member Role | Condition | `compute_resume_plan` Decision |
 |---|---|---|
 | Either | `!member_is_failed` or role mismatch | `Invalid` |
-| `Data` | Valid failed data member | `ResumeAt(cursor_granule)` |
 | `Parity` | `state.parity_epoch != current_parity_epoch` | `RestartFromZero` |
-| `Parity` | `clean_pause == true` | `ResumeAt(cursor_granule)` |
-| `Parity` | Crashed (`!clean_pause`), missing `boot_dirty_regions` or `granules_per_region == 0` | `RestartFromZero` |
-| `Parity` | Crashed, dirty regions `< cursor_granule` empty | `ResumeAt(cursor_granule)` |
-| `Parity` | Crashed, sorted/deduped dirty regions `< cursor_granule` non-empty | `RecomputeRegionsThenResume { regions, cursor_granule }` |
+| Either | `clean_pause == true` | `ResumeAt(cursor_granule)` |
+| Either | Crashed (`!clean_pause`), missing `boot_dirty_regions` or `granules_per_region == 0` | `RestartFromZero` |
+| Either | Crashed, dirty regions `< cursor_granule` empty | `ResumeAt(cursor_granule)` |
+| Either | Crashed, sorted/deduped dirty regions `< cursor_granule` non-empty | `RecomputeRegionsThenResume { regions, cursor_granule }` |
 
 ---
 

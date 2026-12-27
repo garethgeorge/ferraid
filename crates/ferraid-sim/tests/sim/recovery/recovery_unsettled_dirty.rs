@@ -512,8 +512,10 @@ fn unflushed_failed_data_disk_preserves_dirty_bits_across_clear_idle_and_settle(
 
             // Write new data + parity into volatile caches without flushing data 0.
             write_at(&core, 0, 0, &p_new).await;
-            // Fail data 0 fatally before flush so `flush_all_writable()` skips it.
+            // Fail data 0 fatally (read + write) so self-heal cannot flush it
+            // before marking it Failed, leaving `has_unflushed_writes()` true.
             d0.set_fault_all(OpKind::Read, FaultAction::ErrIo { transient: false });
+            d0.set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
             let mut tmp = AlignedBuf::new(GRANULE as usize);
             let _ = core.read(0, 0, &mut tmp).await;
             d0.clear_faults();
@@ -1557,7 +1559,10 @@ mod unsettled_param_fuzz {
                     write_clamped(&core, &g, tall_v, last_off, &mut shadow, &mut wrng)
                         .await
                         .expect("unflushed final write");
+                    // Fail read + write so sector self-healing cannot flush
+                    // `d_tall` before marking it Failed.
                     d_tall.set_fault_all(OpKind::Read, FaultAction::ErrIo { transient: false });
+                    d_tall.set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
                     let mut tmp = AlignedBuf::new(g.io_align as usize);
                     let _ = core.read(tall_v, last_off, &mut tmp).await;
                     d_tall.clear_faults();

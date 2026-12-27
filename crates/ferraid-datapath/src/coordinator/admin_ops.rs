@@ -1027,42 +1027,62 @@ impl CoordState {
 
     /// Persist `MemberState::Failed` for `guids`, publish a fresh snapshot,
     /// and emit `EventKind::FailurePersisted` for every persisted member.
+    ///
+    /// When `only_if_ok` is true, re-checks `MemberState::Ok` strictly UNDER
+    /// `self.config.lock()` so concurrent flush barriers or housekeeping ticks
+    /// wait for any in-flight commit and never issue redundant commits.
     pub(super) async fn persist_failed_members(
         &self,
         guids: Vec<Guid>,
         only_if_ok: bool,
     ) -> Result<Option<(Vec<String>, u64)>, (Vec<String>, String)> {
-        let (doc, _) = self.config.current();
-        let target: Vec<Guid> = if only_if_ok {
-            guids
-                .into_iter()
-                .filter(|g| {
-                    doc.members
-                        .iter()
-                        .any(|m| m.part_uuid.as_guid() == *g && m.state == MemberState::Ok)
-                })
-                .collect()
-        } else {
-            guids
-        };
-        if target.is_empty() {
-            return Ok(None);
+        if only_if_ok {
+            let (doc, _) = self.config.current();
+            if !guids.iter().any(|g| {
+                doc.members
+                    .iter()
+                    .any(|m| m.part_uuid.as_guid() == *g && m.state == MemberState::Ok)
+            }) {
+                return Ok(None);
+            }
         }
-        let named: Vec<String> = doc
-            .members
-            .iter()
-            .filter(|m| target.contains(&m.part_uuid.as_guid()))
-            .map(|m| m.label())
-            .collect();
-        let res = self
-            .commit_config(|m| {
-                for g in &target {
-                    if let Some(mm) = m.members.iter_mut().find(|mm| mm.part_uuid.as_guid() == *g) {
-                        mm.state = MemberState::Failed;
+        let (named, res) = {
+            let mut guard = self.config.lock().await;
+            let (doc, _) = self.config.current();
+            let target: Vec<Guid> = if only_if_ok {
+                guids
+                    .into_iter()
+                    .filter(|g| {
+                        doc.members
+                            .iter()
+                            .any(|m| m.part_uuid.as_guid() == *g && m.state == MemberState::Ok)
+                    })
+                    .collect()
+            } else {
+                guids
+            };
+            if target.is_empty() {
+                return Ok(None);
+            }
+            let named: Vec<String> = doc
+                .members
+                .iter()
+                .filter(|m| target.contains(&m.part_uuid.as_guid()))
+                .map(|m| m.label())
+                .collect();
+            let res = self
+                .commit_config_locked(&mut guard, |m| {
+                    for g in &target {
+                        if let Some(mm) =
+                            m.members.iter_mut().find(|mm| mm.part_uuid.as_guid() == *g)
+                        {
+                            mm.state = MemberState::Failed;
+                        }
                     }
-                }
-            })
-            .await;
+                })
+                .await;
+            (named, res)
+        };
         self.publish_snapshot();
         match res {
             Ok(seqno) => {
@@ -1078,6 +1098,80 @@ impl CoordState {
                 Ok(Some((named, seqno)))
             }
             Err(e) => Err((named, e)),
+        }
+    }
+
+    /// Record `FailureReason::IoError` and emit `EventKind::DiskFailed` once
+    /// for each runtime-failed member in `guids`.
+    fn record_runtime_disk_failures(&self, guids: &[Guid]) {
+        if guids.is_empty() {
+            return;
+        }
+        let disk_metrics = self.core.disk_metrics();
+        for m in self.member_statuses() {
+            if !guids.contains(&m.guid) || self.failure_reason(m.guid).is_some() {
+                continue;
+            }
+            let err_str = disk_metrics
+                .iter()
+                .find(|&&(d, _)| d == m.dref)
+                .and_then(|&(_, mm)| mm.last_error)
+                .map(format_core_disk_error);
+            self.set_failure_reason(m.guid, FailureReason::IoError);
+            self.peek.emit_event(
+                Severity::Error,
+                EventKind::DiskFailed {
+                    disk: m.label(),
+                    reason: FailureReason::IoError,
+                    error: err_str,
+                },
+            );
+        }
+    }
+
+    /// Return member GUIDs of data disks that are `Failed`/`Absent` in
+    /// `ArrayCore` while `self.config` still records `MemberState::Ok`.
+    /// Zero-allocation in steady state (when all failures are persisted).
+    pub(super) fn unpersisted_failed_data_guids(&self) -> Vec<Guid> {
+        self.config.unpersisted_failed_data_guids(|idx| {
+            matches!(
+                self.core.data_health(idx),
+                Some(DiskHealth::Failed | DiskHealth::Absent)
+            )
+        })
+    }
+
+    /// Failed-data persistence barrier for `VdevOp::Flush` and clean-shutdown
+    /// `on_settle`: if any data vdev is `Failed` or `Absent` in `ArrayCore`
+    /// while `self.config.current().0` still shows `MemberState::Ok`, flush
+    /// `MemberState::Failed` to `ConfigMirror` BEFORE acknowledging the flush
+    /// or clearing dirty bits via `core.settle()`, so a degraded write cannot
+    /// be wiped if a stale failed disk returns after power loss or clean reboot.
+    ///
+    /// Zero allocations and zero locks once persisted (or while all data disks
+    /// are healthy). Returns `Err` iff persistence fails while at least one
+    /// config replica remains (`total_replica_count() > 0`).
+    pub(super) async fn ensure_failed_data_persisted(&self) -> Result<(), String> {
+        let stale_guids = self.unpersisted_failed_data_guids();
+        if stale_guids.is_empty() {
+            return Ok(());
+        }
+        self.record_runtime_disk_failures(&stale_guids);
+        match self.persist_failed_members(stale_guids, true).await {
+            Ok(_) => Ok(()),
+            Err((named, e)) if self.config.total_replica_count() > 0 => {
+                self.transitions.set_pending_failure_persist(true);
+                Err(format!(
+                    "could not persist failed data member(s) {named:?}: {e}"
+                ))
+            }
+            Err((named, e)) => {
+                log::warn!(
+                    "could not persist failed data member(s) {named:?} with zero remaining \
+                     config replicas (proceeding): {e}"
+                );
+                Ok(())
+            }
         }
     }
 
@@ -1140,8 +1234,7 @@ impl CoordState {
             return;
         }
         let health = self.core.health();
-        let disk_metrics = self.core.disk_metrics();
-        let stale: Vec<(Guid, String, Option<String>)> = self
+        let stale_guids: Vec<Guid> = self
             .member_statuses()
             .into_iter()
             .filter(|m| {
@@ -1150,35 +1243,14 @@ impl CoordState {
                         .iter()
                         .any(|&(d, h)| d == m.dref && h == DiskHealth::Failed)
             })
-            .map(|m| {
-                let err_str = disk_metrics
-                    .iter()
-                    .find(|&&(d, _)| d == m.dref)
-                    .and_then(|&(_, mm)| mm.last_error)
-                    .map(format_core_disk_error);
-                let label = m.label();
-                (m.guid, label, err_str)
-            })
+            .map(|m| m.guid)
             .collect();
         self.transitions.record_reconciled_health_gen(health_gen);
-        if stale.is_empty() {
+        if stale_guids.is_empty() {
             self.transitions.set_pending_failure_persist(false);
             return;
         }
-        for (g, name, err_str) in &stale {
-            if self.failure_reason(*g).is_none() {
-                self.set_failure_reason(*g, FailureReason::IoError);
-                self.peek.emit_event(
-                    Severity::Error,
-                    EventKind::DiskFailed {
-                        disk: name.clone(),
-                        reason: FailureReason::IoError,
-                        error: err_str.clone(),
-                    },
-                );
-            }
-        }
-        let stale_guids: Vec<Guid> = stale.into_iter().map(|(g, _, _)| g).collect();
+        self.record_runtime_disk_failures(&stale_guids);
         self.transitions.set_pending_failure_persist(true);
         let state = Rc::clone(self);
         self.spawn(async move {

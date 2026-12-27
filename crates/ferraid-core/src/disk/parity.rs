@@ -504,12 +504,14 @@ impl<D: BlockDev> ParityDiskManager<D> {
 
     /// True if a backing device handle is currently installed (`Healthy` or
     /// `Rebuilding`). Always equals [`Self::has_intent`].
+    #[cfg(test)]
     pub(crate) fn has_dev(&self) -> bool {
         self.state.borrow().dev().is_some()
     }
 
     /// True if an intent log handle is currently installed (`Healthy` or
     /// `Rebuilding`). Always equals [`Self::has_dev`].
+    #[cfg(test)]
     pub(crate) fn has_intent(&self) -> bool {
         self.state.borrow().intent().is_some()
     }

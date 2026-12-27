@@ -14,7 +14,7 @@ use crate::exec::yield_now;
 use crate::testkit;
 use crate::{FaultAction, OpKind, RunOutcome, SimDev, substream};
 
-use crate::fuzz::geometry::{Geometry, reopen_rig, reopen_rig_degraded};
+use crate::fuzz::geometry::{Geometry, reopen_rig, reopen_rig_degraded, reopen_rig_with_degraded};
 use crate::fuzz::harness::{Harness, Lane, ensure};
 use crate::fuzz::phases::crash_fault_corrupt::{ClearIdleCounters, spawn_clear_idle_task};
 use crate::fuzz::phases::degraded::replace_and_rebuild_victim;
@@ -551,6 +551,16 @@ pub(super) fn chaos_straggler_markov_scenario(
         d.clear_faults();
     }
 
+    // Flush surviving data + parity before power cut (standard degraded
+    // write-hole discipline since `d_victim` is Failed and parity is
+    // authoritative).
+    let core = h.rig.core.clone();
+    h.drive(
+        async move { core.flush_all().await.map_err(|e| e.to_string()) },
+        "straggler-markov stage2 flush_all",
+    )?
+    .map_err(|context| h.fail(context))?;
+
     testkit::power_cut_all(&h.rig);
     h.exe.clear_tasks();
 
@@ -562,12 +572,13 @@ pub(super) fn chaos_straggler_markov_scenario(
     let g = h.geo.clone();
     let rig = h
         .drive(
-            async move { reopen_rig(&g, data, parity, intents).await },
+            async move {
+                reopen_rig_with_degraded(&g, data, parity, intents, &[d_victim], &[], &[]).await
+            },
             "straggler-markov stage2 reopen",
         )?
         .map_err(|context| Failure::array(seed, None, context))?;
     h.rig = rig;
-    h.rig.core.fail_disk_for_recovery(victim_ref);
     let core = h.rig.core.clone();
     h.drive(
         async move { core.recover().await.map_err(|e| e.to_string()) },

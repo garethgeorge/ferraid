@@ -383,17 +383,26 @@ impl CoordState {
         }
     }
 
+    pub(super) async fn commit_config_locked(
+        &self,
+        guard: &mut config::ConfigCommitGuard<'_, UringDev>,
+        edit: impl FnMut(&mut ArrayMeta),
+    ) -> Result<u64, String> {
+        let mut hooks = CoordCommitHooks(self);
+        let res = guard.commit(&mut hooks, edit).await;
+        // Keep `config_hash` update ordered under the config lock (including
+        // after partial-commit errors where `config.current()` may have moved).
+        self.sync_ublk_config_hash(guard).await;
+        res
+    }
+
+    #[cfg(test)]
     pub(super) async fn commit_config(
         &self,
         edit: impl FnMut(&mut ArrayMeta),
     ) -> Result<u64, String> {
         let mut guard = self.config.lock().await;
-        let mut hooks = CoordCommitHooks(self);
-        let res = guard.commit(&mut hooks, edit).await;
-        // Keep `config_hash` update ordered under the config lock (including
-        // after partial-commit errors where `config.current()` may have moved).
-        self.sync_ublk_config_hash(&guard).await;
-        res
+        self.commit_config_locked(&mut guard, edit).await
     }
 
     pub(super) async fn commit_config_adding_replica(
@@ -646,7 +655,15 @@ impl CoordState {
         if !self.boot.read_only {
             self.reconcile_failed_members();
 
-            if !self.jobs.recovery.running() && self.jobs.try_begin_idle_clear() {
+            // Hold off lazy intent-log clearing while any runtime-failed data
+            // member has not yet been durably persisted to `ConfigMirror`:
+            // degraded writes update parity without touching the failed disk,
+            // so clearing dirty bits before `MemberState::Failed` is durable
+            // could leave parity ahead of a stale returning disk on power cut.
+            if !self.jobs.recovery.running()
+                && self.unpersisted_failed_data_guids().is_empty()
+                && self.jobs.try_begin_idle_clear()
+            {
                 let state = Rc::clone(self);
                 self.spawn(async move {
                     let (cleared, terminal, duration_ms) =

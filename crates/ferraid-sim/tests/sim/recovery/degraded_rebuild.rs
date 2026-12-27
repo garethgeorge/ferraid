@@ -135,22 +135,25 @@ fn degraded_reads_survive_p_failures() {
             // All reads still correct: vdevs 0 and 2 via reconstruction.
             verify_all(&core, &l, &sh).await;
 
-            // Writes to dead vdevs fail cleanly.
-            let buf = AlignedBuf::new(4096);
-            assert!(
-                matches!(
-                    core.write(0, 0, &buf).await,
-                    Err(ArrayError::Dev(DevError::Dead))
-                ),
-                "dead vdev 0 write must fail with Dead"
-            );
-            assert!(
-                matches!(
-                    core.write(2, 0, &buf).await,
-                    Err(ArrayError::Dev(DevError::Dead))
-                ),
-                "dead vdev 2 write must fail with Dead"
-            );
+            // Writes to dead vdevs succeed via reconstruct-write while
+            // missing_data (2) <= healthy_parity (2).
+            let mut b0 = AlignedBuf::new(4096);
+            b0.as_mut_slice().fill(0xAA);
+            core.write(0, 0, &b0)
+                .await
+                .expect("dead vdev 0 reconstruct-write succeeds under P=2");
+            let mut b2 = AlignedBuf::new(4096);
+            b2.as_mut_slice().fill(0xBB);
+            core.write(2, 0, &b2)
+                .await
+                .expect("dead vdev 2 reconstruct-write succeeds under P=2");
+
+            let mut r0 = AlignedBuf::new(4096);
+            let mut r2 = AlignedBuf::new(4096);
+            core.read(0, 0, &mut r0).await.unwrap();
+            core.read(2, 0, &mut r2).await.unwrap();
+            assert!(r0.as_slice().iter().all(|&b| b == 0xAA));
+            assert!(r2.as_slice().iter().all(|&b| b == 0xBB));
         });
     }
     let health = rig.core.health();
@@ -172,6 +175,25 @@ fn degraded_reads_survive_p_failures() {
             let mut back = AlignedBuf::new(4096);
             core.read(1, 8192, &mut back).await.expect("healthy read");
             assert!(back.as_slice().iter().all(|&b| b == 0xEE));
+
+            // Failing a parity disk drops healthy_parity (1) < missing_data (2):
+            // writes to dead vdevs must now fail cleanly with Dead.
+            core.fail_disk(DiskRef::Parity(0));
+            let z = AlignedBuf::new(4096);
+            assert!(
+                matches!(
+                    core.write(0, 0, &z).await,
+                    Err(ArrayError::Dev(DevError::Dead))
+                ),
+                "dead vdev 0 write must fail with Dead once healthy_parity < missing_data"
+            );
+            assert!(
+                matches!(
+                    core.write(2, 0, &z).await,
+                    Err(ArrayError::Dev(DevError::Dead))
+                ),
+                "dead vdev 2 write must fail with Dead once healthy_parity < missing_data"
+            );
         });
     }
     let stats = rig.core.stats();
@@ -700,23 +722,28 @@ fn sim_rebuild_regions_dedups_flushes_and_guards_target() {
         (idev, log)
     };
 
-    // 1. Data target rejected by rebuild_regions.
+    // 1. Data target IS supported by rebuild_regions (for crashed data rebuild resume fencing).
+    let ref_d0 = rig.data[0].durable_snapshot();
     rig.core.fail_disk(DiskRef::Data(0));
     let d_spare = SimDev::new(lens[0], substream(master, "rr-data-spare"));
     rig.core
-        .replace_disk(DiskRef::Data(0), d_spare, None)
+        .replace_disk(DiskRef::Data(0), d_spare.clone(), None)
         .unwrap();
     {
         let core = rig.core.clone();
-        let err = drive(&mut exe, async move { core.rebuild_regions(&[0]).await }).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                ArrayError::Geometry("rebuild_regions applies only to parity rebuilds")
-            ),
-            "unexpected error: {err:?}"
-        );
+        drive(&mut exe, async move { core.rebuild_regions(&[0]).await }).unwrap();
     }
+    let d_snap = d_spare.durable_snapshot();
+    let r0_end = (REGION as usize).min(lens[0] as usize);
+    assert_eq!(
+        &d_snap[..r0_end],
+        &ref_d0[..r0_end],
+        "region 0 reconstructed data mismatch"
+    );
+    assert!(
+        d_snap[r0_end..].iter().all(|&b| b == 0),
+        "untouched regions beyond region 0 must remain zero"
+    );
     assert!(rig.core.cancel_rebuild().is_some());
     // Restore data[0] before parity rebuild checks.
     let d_spare2 = SimDev::new(lens[0], substream(master, "rr-data-spare-2"));

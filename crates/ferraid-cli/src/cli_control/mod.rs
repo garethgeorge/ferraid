@@ -180,8 +180,8 @@ pub fn cmd_disk_fail(
     );
     if infer_failed_disk_role(&target, disk, &plan.summary) == Some(MemberRole::Data) {
         human.push_str(
-            "  note: reads on this data volume continue via parity reconstruction; \
-             writes return -EIO (use `-o ro,norecovery` if remounting XFS/ext4 before replacement)\n",
+            "  note: reads and writes on this data volume continue via parity while redundancy \
+             covers all failed data disks; replace or reattach it to restore fault tolerance\n",
         );
     }
     CommandOutcome::ok(

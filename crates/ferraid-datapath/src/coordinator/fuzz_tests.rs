@@ -149,19 +149,29 @@ fn run_one_seed(seed: u64, ops: usize) {
                 let fill: u8 = rng.random();
                 let off = (blk * BLOCK) as u64;
                 let rc = write_vdev(&handle, v, off, fill, BLOCK);
-                let v_is_failed = st
+                let missing_data = st
                     .members
                     .iter()
-                    .any(|m| m.label() == labels[v] && m.health == DiskHealth::Failed);
-                if v_is_failed {
+                    .filter(|m| m.role == MemberRole::Data && m.health != DiskHealth::Healthy)
+                    .count();
+                let healthy_parity = st
+                    .members
+                    .iter()
+                    .filter(|m| m.role == MemberRole::Parity && m.health == DiskHealth::Healthy)
+                    .count();
+                let v_is_healthy = st
+                    .members
+                    .iter()
+                    .any(|m| m.label() == labels[v] && m.health == DiskHealth::Healthy);
+                if !v_is_healthy && missing_data > healthy_parity {
                     assert!(
                         rc < 0,
-                        "seed {seed:#x} step {step}: write to failed vdev {v} must fail, got {rc}"
+                        "seed {seed:#x} step {step}: uncovered write to failed vdev {v} must fail, got {rc}"
                     );
                 } else {
                     assert_eq!(
                         rc, BLOCK as i32,
-                        "seed {seed:#x} step {step}: write to healthy vdev {v} must succeed, got {rc}"
+                        "seed {seed:#x} step {step}: write to vdev {v} (healthy={v_is_healthy}, missing_data={missing_data}, healthy_parity={healthy_parity}) must succeed, got {rc}"
                     );
                     shadows[v][blk * BLOCK..(blk + 1) * BLOCK].fill(fill);
                 }
@@ -182,19 +192,29 @@ fn run_one_seed(seed: u64, ops: usize) {
             55..=59 => {
                 let v = rng.random_range(0..2usize);
                 let rc = flush_vdev(&handle, v);
-                let v_is_failed = st
+                let missing_data = st
                     .members
                     .iter()
-                    .any(|m| m.label() == labels[v] && m.health == DiskHealth::Failed);
-                if v_is_failed {
+                    .filter(|m| m.role == MemberRole::Data && m.health != DiskHealth::Healthy)
+                    .count();
+                let healthy_parity = st
+                    .members
+                    .iter()
+                    .filter(|m| m.role == MemberRole::Parity && m.health == DiskHealth::Healthy)
+                    .count();
+                let v_is_healthy = st
+                    .members
+                    .iter()
+                    .any(|m| m.label() == labels[v] && m.health == DiskHealth::Healthy);
+                if !v_is_healthy && missing_data > healthy_parity {
                     assert!(
                         rc < 0,
-                        "seed {seed:#x} step {step}: flush on failed vdev {v} must fail, got {rc}"
+                        "seed {seed:#x} step {step}: uncovered flush on failed vdev {v} must fail, got {rc}"
                     );
                 } else {
                     assert!(
                         rc >= 0,
-                        "seed {seed:#x} step {step}: flush on healthy vdev {v} must succeed, got {rc}"
+                        "seed {seed:#x} step {step}: flush on vdev {v} (healthy={v_is_healthy}, missing_data={missing_data}, healthy_parity={healthy_parity}) must succeed, got {rc}"
                     );
                 }
             }
@@ -900,7 +920,7 @@ fn sim_coordinator_total_config_commit_failure() {
             seal_host();
 
             // Interleave guest I/O while degraded & config-sealed.
-            for v in 0..2 {
+            for (v, shadow_v) in shadows.iter_mut().enumerate() {
                 let (rc, data) = do_io(
                     &exe,
                     &reactor,
@@ -914,7 +934,7 @@ fn sim_coordinator_total_config_commit_failure() {
                     },
                 );
                 assert!(rc >= 0);
-                assert_eq!(data.unwrap().as_slice(), shadows[v].as_slice());
+                assert_eq!(data.unwrap().as_slice(), shadow_v.as_slice());
 
                 let mut wbuf = ferraid_core::blockdev::AlignedBuf::new(BLOCK);
                 wbuf.as_mut_slice().fill(0x5A);
@@ -927,15 +947,14 @@ fn sim_coordinator_total_config_commit_failure() {
                     v,
                     super::mailbox::VdevOp::Write { off: 0, data: wbuf },
                 );
-                if labels[v] == target_label {
-                    assert!(
-                        wrc < 0,
-                        "seed {seed:#x}: write to failed vdev {v} must fail"
-                    );
-                } else {
-                    assert_eq!(wrc, BLOCK as i32);
-                    shadows[v][..BLOCK].fill(0x5A);
-                }
+                // With P=1 healthy parity covering a single failed data disk,
+                // degraded writes succeed and update parity; writes to healthy
+                // data disks succeed even when parity-0 is failed.
+                assert_eq!(
+                    wrc, BLOCK as i32,
+                    "seed {seed:#x}: write to vdev {v} (target={target_label}) must succeed"
+                );
+                shadow_v[..BLOCK].fill(0x5A);
             }
 
             let (tx2, rx2) = mpsc::channel();

@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use ferraid_core::array::{ArrayCore, ArrayError};
+use ferraid_core::array::{ArrayCore, ArrayError, DiskHealth};
 use ferraid_core::blockdev::AlignedBuf;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::intent::IntentError;
@@ -13,8 +13,9 @@ use crate::exec::yield_now;
 use crate::testkit::{self, SimRig};
 use crate::{FaultAction, OpKind, RunOutcome, SimDev, SimExecutor, substream};
 
-use crate::fuzz::geometry::reopen_rig;
+use crate::fuzz::geometry::{reopen_rig, reopen_rig_with_degraded};
 use crate::fuzz::harness::{Ev, Harness, committed, ensure, plan_lanes};
+use crate::fuzz::phases::degraded::replace_and_rebuild_victim;
 use crate::fuzz::types::{Failure, FuzzConfig, FuzzSummary};
 
 use super::workload::TaskSlot;
@@ -272,14 +273,39 @@ fn crash_workload(
         }
     }
 
+    // Fatal faults on a data disk can self-fail the disk and seamlessly fail
+    // over to degraded writes whose durability lives strictly in parity. Like
+    // `degraded_crash_phase`, run to quiescence and flush surviving disks
+    // before the power cut (avoiding the standard un-flushed RAID degraded
+    // write hole on surviving disks vs parity) and reopen self-failed data
+    // disks as `DataMemberInit::Failed` (matching real `ConfigMirror`
+    // persistence).
+    let is_fatal_data_fault = matches!(
+        &fault,
+        Some(FaultSpec {
+            disk: DiskRef::Data(_),
+            action: FaultAction::ErrIo { transient: false },
+            ..
+        })
+    );
+
     let cut = rng.random_range(1..4000);
-    // `BudgetExceeded` means the executor still had runnable writer work when
-    // the budget ran out — i.e. the cut lands mid-flight. `Stalled` means the
-    // workload had already quiesced before the cut (every future self-wakes, so
-    // a stall can only mean all writers finished).
-    let cut_outcome = h.exe.run_until(|| false, cut);
-    if matches!(cut_outcome, RunOutcome::BudgetExceeded) {
-        h.summary.cut_in_flight += 1;
+    if is_fatal_data_fault {
+        let out = h.exe.run_until(|| false, 10_000_000);
+        ensure!(
+            h,
+            matches!(out, RunOutcome::Stalled),
+            "fault_phase fatal-data workload stalled/budget ({out:?})"
+        );
+    } else {
+        // `BudgetExceeded` means the executor still had runnable writer work when
+        // the budget ran out — i.e. the cut lands mid-flight. `Stalled` means the
+        // workload had already quiesced before the cut (every future self-wakes, so
+        // a stall can only mean all writers finished).
+        let cut_outcome = h.exe.run_until(|| false, cut);
+        if matches!(cut_outcome, RunOutcome::BudgetExceeded) {
+            h.summary.cut_in_flight += 1;
+        }
     }
     if fault.is_some() {
         ci_counters.fold_into_allowing_io_err(h, "fault_phase")?;
@@ -287,6 +313,21 @@ fn crash_workload(
         ci_counters.fold_into_checked(h, "crash_phase")?;
     }
     let events: Vec<Ev> = events.borrow().clone();
+
+    let failed_data_indices: Vec<usize> = (0..h.geo.data_lens.len())
+        .filter(|&i| h.rig.core.data_health(i) == Some(DiskHealth::Failed))
+        .collect();
+    if !failed_data_indices.is_empty() {
+        // Flush surviving data + parity before power cut (leaving dirty bits
+        // intact) so degraded writes committed in parity survive recovery
+        // cleanly without an unflushed survivor-vs-parity tear.
+        let core = h.rig.core.clone();
+        h.drive(
+            async move { core.flush_all().await.map_err(|e| e.to_string()) },
+            "fault_phase self-failed data flush_all",
+        )?
+        .map_err(|context| h.fail(context))?;
+    }
 
     // Fold in how many times this phase's fault actually fired.
     if let (Some(f), Some(before)) = (&fault, fires_before) {
@@ -328,7 +369,8 @@ fn crash_workload(
     testkit::power_cut_all(&h.rig);
     h.exe.clear_tasks();
 
-    // Reassemble + recover.
+    // Reassemble + recover (reopening any self-failed data disks as
+    // `DataMemberInit::Failed`, matching real `ConfigMirror` persistence).
     let (data, parity, intents) = (
         h.rig.data.clone(),
         h.rig.parity.clone(),
@@ -336,9 +378,16 @@ fn crash_workload(
     );
     let g = h.geo.clone();
     let seed = h.seed;
+    let failed_d = failed_data_indices.clone();
     let rig = h
         .drive(
-            async move { reopen_rig(&g, data, parity, intents).await },
+            async move {
+                if failed_d.is_empty() {
+                    reopen_rig(&g, data, parity, intents).await
+                } else {
+                    reopen_rig_with_degraded(&g, data, parity, intents, &failed_d, &[], &[]).await
+                }
+            },
             "crash reopen",
         )?
         .map_err(|context| Failure::array(seed, None, context))?;
@@ -408,6 +457,20 @@ fn crash_workload(
         }
         // Adopt the materialized outcome.
         h.shadow[l.vdev][l.off as usize..l.off as usize + got.len()].copy_from_slice(got);
+    }
+
+    if !failed_data_indices.is_empty() {
+        // Verify full degraded shadow before replacing & rebuilding self-failed
+        // data disk(s) back to all-healthy so subsequent phases compose cleanly.
+        h.verify_shadow("fault_phase degraded shadow")?;
+        for &idx in &failed_data_indices {
+            replace_and_rebuild_victim(
+                h,
+                DiskRef::Data(idx as u32),
+                &format!("fault-spare-{}-{idx}", h.epoch),
+                None,
+            )?;
+        }
     }
 
     // Recovery must have closed every write hole.

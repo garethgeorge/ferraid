@@ -2,9 +2,10 @@
 //!
 //! Tracks an active or paused disk replacement in `<intent_dir>/<pool_id>/rebuild.state`
 //! as a single [`SealedPage`] (4096 bytes) instead of mutating cluster configuration on every
-//! checkpoint. On restart, [`compute_resume_plan`] fences parity rebuild resumption against
-//! `parity_epoch`, `clean_pause`, and pre-recovery healthy parity dirty regions so crashed
-//! parity rebuilds never retain stale parity stripes.
+//! checkpoint. On restart, [`compute_resume_plan`] fences rebuild resumption for both
+//! `MemberRole::Data` and `MemberRole::Parity` against `clean_pause` and pre-recovery
+//! healthy parity dirty regions (plus `parity_epoch` for parity spares) so crashed rebuilds
+//! that accepted live guest writes never retain stale stripes below `cursor_granule`.
 
 use core::mem::{align_of, size_of};
 
@@ -158,7 +159,7 @@ pub enum RebuildResumeDecision {
     /// Resume directly at `cursor_granule` without pre-sweep.
     ResumeAt(u64),
     /// Recompute all granules in `regions` (dirty below `cursor_granule`) onto the
-    /// parity spare before resuming linear rebuild from `cursor_granule`.
+    /// rebuilding spare before resuming linear rebuild from `cursor_granule`.
     RecomputeRegionsThenResume {
         regions: Vec<u64>,
         cursor_granule: u64,
@@ -177,36 +178,31 @@ pub fn compute_resume_plan(
     if !member_is_failed || state.member_role != member_role {
         return RebuildResumeDecision::Invalid;
     }
-    match member_role {
-        MemberRole::Data => RebuildResumeDecision::ResumeAt(state.cursor_granule),
-        MemberRole::Parity => {
-            if state.parity_epoch != current_parity_epoch {
-                return RebuildResumeDecision::RestartFromZero;
-            }
-            if state.clean_pause {
-                return RebuildResumeDecision::ResumeAt(state.cursor_granule);
-            }
-            let Some(dirty) = boot_dirty_regions else {
-                return RebuildResumeDecision::RestartFromZero;
-            };
-            if granules_per_region == 0 {
-                return RebuildResumeDecision::RestartFromZero;
-            }
-            let mut regions: Vec<u64> = dirty
-                .iter()
-                .copied()
-                .filter(|&r| r.saturating_mul(granules_per_region) < state.cursor_granule)
-                .collect();
-            regions.sort_unstable();
-            regions.dedup();
-            if regions.is_empty() {
-                RebuildResumeDecision::ResumeAt(state.cursor_granule)
-            } else {
-                RebuildResumeDecision::RecomputeRegionsThenResume {
-                    regions,
-                    cursor_granule: state.cursor_granule,
-                }
-            }
+    if member_role == MemberRole::Parity && state.parity_epoch != current_parity_epoch {
+        return RebuildResumeDecision::RestartFromZero;
+    }
+    if state.clean_pause {
+        return RebuildResumeDecision::ResumeAt(state.cursor_granule);
+    }
+    let Some(dirty) = boot_dirty_regions else {
+        return RebuildResumeDecision::RestartFromZero;
+    };
+    if granules_per_region == 0 {
+        return RebuildResumeDecision::RestartFromZero;
+    }
+    let mut regions: Vec<u64> = dirty
+        .iter()
+        .copied()
+        .filter(|&r| r.saturating_mul(granules_per_region) < state.cursor_granule)
+        .collect();
+    regions.sort_unstable();
+    regions.dedup();
+    if regions.is_empty() {
+        RebuildResumeDecision::ResumeAt(state.cursor_granule)
+    } else {
+        RebuildResumeDecision::RecomputeRegionsThenResume {
+            regions,
+            cursor_granule: state.cursor_granule,
         }
     }
 }
@@ -314,23 +310,50 @@ mod tests {
 
     #[test]
     fn compute_resume_plan_covers_all_fencing_branches() {
-        let data_state = sample_state(MemberRole::Data, false);
+        let dirty_data = sample_state(MemberRole::Data, false);
         assert_eq!(
-            compute_resume_plan(&data_state, MemberRole::Data, false, 7, None, 64),
+            compute_resume_plan(&dirty_data, MemberRole::Data, false, 7, None, 64),
             RebuildResumeDecision::Invalid
         );
         assert_eq!(
-            compute_resume_plan(&data_state, MemberRole::Parity, true, 7, None, 64),
+            compute_resume_plan(&dirty_data, MemberRole::Parity, true, 7, None, 64),
             RebuildResumeDecision::Invalid
         );
-        // Data rebuild always trusts cursor_granule regardless of parity_epoch/clean_pause.
+        // Clean pause on Data resumes directly regardless of parity_epoch or dirty regions.
+        let clean_data = sample_state(MemberRole::Data, true);
         assert_eq!(
-            compute_resume_plan(&data_state, MemberRole::Data, true, 99, None, 64),
+            compute_resume_plan(&clean_data, MemberRole::Data, true, 99, Some(&[0, 1]), 64),
+            RebuildResumeDecision::ResumeAt(150)
+        );
+        // Unclean crash on Data without witness regions restarts from zero.
+        assert_eq!(
+            compute_resume_plan(&dirty_data, MemberRole::Data, true, 99, None, 64),
+            RebuildResumeDecision::RestartFromZero
+        );
+        // Unclean crash on Data with witness regions ignores parity_epoch and
+        // recomputes dirty regions below cursor_granule (150).
+        assert_eq!(
+            compute_resume_plan(
+                &dirty_data,
+                MemberRole::Data,
+                true,
+                99,
+                Some(&[3, 1, 2, 1, 0]),
+                64,
+            ),
+            RebuildResumeDecision::RecomputeRegionsThenResume {
+                regions: vec![0, 1, 2],
+                cursor_granule: 150,
+            }
+        );
+        // Unclean crash on Data with witness regions all >= cursor_granule resumes directly.
+        assert_eq!(
+            compute_resume_plan(&dirty_data, MemberRole::Data, true, 99, Some(&[3, 4]), 64),
             RebuildResumeDecision::ResumeAt(150)
         );
 
         let dirty_parity = sample_state(MemberRole::Parity, false);
-        // Epoch mismatch forces full restart from zero.
+        // Epoch mismatch forces full restart from zero for Parity.
         assert_eq!(
             compute_resume_plan(&dirty_parity, MemberRole::Parity, true, 8, Some(&[0]), 64),
             RebuildResumeDecision::RestartFromZero
@@ -481,14 +504,9 @@ mod tests {
                     }
                     assert_ne!(decision, RebuildResumeDecision::Invalid);
 
-                    // Data rebuild always resumes at cursor_granule.
-                    if member_role == MemberRole::Data {
-                        assert_eq!(decision, RebuildResumeDecision::ResumeAt(cursor_granule));
-                        return;
-                    }
-
-                    // Parity rebuild fences on epoch mismatch, clean_pause, and missing witness.
-                    if *state_epoch != current_epoch {
+                    // Parity rebuild fences on epoch mismatch; both Data and Parity
+                    // fence on clean_pause, witness availability, and dirty regions.
+                    if member_role == MemberRole::Parity && *state_epoch != current_epoch {
                         assert_eq!(decision, RebuildResumeDecision::RestartFromZero);
                         return;
                     }
@@ -532,7 +550,7 @@ mod tests {
                             }));
                             assert_eq!(regions, expected);
                         }
-                        other => panic!("unexpected parity resume decision: {other:?}"),
+                        other => panic!("unexpected resume decision: {other:?}"),
                     }
                 },
             );

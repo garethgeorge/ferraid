@@ -473,22 +473,17 @@ fn inflight_guard_never_leaks_on_cancellation_and_errors_record_exact_metadata()
 
     // Fatal write error on Data(1): bumps write_errors, does NOT bump
     // transient_errors, transitions disk to Failed (failed == 1), stamps
-    // last_error with IoOpKind::Write and exact offset 12288.
+    // last_error with IoOpKind::Write and exact offset 12288, and seamlessly
+    // fails over to healthy parity within the same request (zero EIO).
     rig.data[1].push_fault(DevOp::Write, FaultAction::ErrIo { transient: false });
     {
         let c = rig.core.clone();
-        let err = drive(&mut ex, async move {
-            let buf = AlignedBuf::new(4096);
+        drive(&mut ex, async move {
+            let mut buf = AlignedBuf::new(4096);
+            buf.as_mut_slice().fill(0x5A);
             c.write(1, 12288, &buf).await
         })
-        .expect_err("fatal data write fails request");
-        assert!(matches!(
-            err,
-            ArrayError::Dev(DevError::Io {
-                transient: false,
-                ..
-            })
-        ));
+        .expect("fatal data write seamlessly fails over to healthy parity");
     }
     let m1 = metrics_for(&rig.core, DiskRef::Data(1));
     assert_eq!(health_for(&rig.core, DiskRef::Data(1)), DiskHealth::Failed);
@@ -501,6 +496,34 @@ fn inflight_guard_never_leaks_on_cancellation_and_errors_record_exact_metadata()
     assert_eq!(last1.offset, 12288);
     assert!(last1.errno.is_some());
     assert_eq!(last1.class, DevErrorClass::Fatal);
+
+    // Second fatal write error on Data(0) exceeds healthy parity (2 > 1), so
+    // the fatal DevError propagates to the caller and stamps Data(0) metadata.
+    rig.data[0].push_fault(DevOp::Write, FaultAction::ErrIo { transient: false });
+    {
+        let c = rig.core.clone();
+        let err = drive(&mut ex, async move {
+            let buf = AlignedBuf::new(4096);
+            c.write(0, 16384, &buf).await
+        })
+        .expect_err("fatal write beyond parity coverage fails request");
+        assert!(matches!(
+            err,
+            ArrayError::Dev(DevError::Io {
+                transient: false,
+                ..
+            })
+        ));
+    }
+    let m0_after = metrics_for(&rig.core, DiskRef::Data(0));
+    assert_eq!(health_for(&rig.core, DiskRef::Data(0)), DiskHealth::Failed);
+    assert_eq!(m0_after.write_errors, 1);
+    assert_eq!(m0_after.failed, 1);
+    assert_eq!(m0_after.inflight, 0);
+    let last0 = m0_after.last_error.expect("last_error recorded on Data(0)");
+    assert_eq!(last0.op, IoOpKind::Write);
+    assert_eq!(last0.offset, 16384);
+    assert_eq!(last0.class, DevErrorClass::Fatal);
 
     // Direct IntentMeteredDev verification (read/write/flush + cancellation + errors).
     let shared = Rc::new(Cell::new(DiskMetrics::default()));
@@ -1064,17 +1087,6 @@ fn mid_rebuild_crash_resumed_at_cursor_granule_matches_oracle() {
         let state_page = persisted_state.encode_page();
         let reloaded_state = RebuildState::decode_page(&state_page).unwrap();
         assert_eq!(reloaded_state.cursor_granule, checkpoint);
-        let resume_cursor = match compute_resume_plan(
-            &reloaded_state,
-            MemberRole::Data,
-            true,
-            0,
-            None,
-            REGION / GRANULE,
-        ) {
-            RebuildResumeDecision::ResumeAt(c) => c,
-            other => panic!("expected ResumeAt({checkpoint}), got {other:?}"),
-        };
 
         // Advance 2 MORE granules WITHOUT flushing (5..7) + issue an interleaved live write
         // to surviving Data(0), then simulate an unclean power cut!
@@ -1107,7 +1119,8 @@ fn mid_rebuild_crash_resumed_at_cursor_granule_matches_oracle() {
         spare.power_cut_deterministic(|_| false); // drop all unflushed writes past checkpoint!
 
         // Reassemble from durable images (putting old killed data[1] placeholder in slot 1,
-        // marking Data(1) Absent as boot assembly does, and running recovery first).
+        // marking Data(1) Absent as boot assembly does, fencing resume on boot dirty regions,
+        // and running recovery first).
         let reopened = {
             let d = rig.data.clone();
             let p = rig.parity.clone();
@@ -1118,6 +1131,25 @@ fn mid_rebuild_crash_resumed_at_cursor_granule_matches_oracle() {
             .unwrap()
         };
         reopened.core.mark_absent(target);
+        let boot_dirty: Vec<u64> = reopened.core.dirty_region_union().ones().collect();
+        let (resume_cursor, recompute_regions) = match compute_resume_plan(
+            &reloaded_state,
+            MemberRole::Data,
+            true,
+            0,
+            Some(&boot_dirty),
+            REGION / GRANULE,
+        ) {
+            RebuildResumeDecision::ResumeAt(c) => (c, Vec::new()),
+            RebuildResumeDecision::RecomputeRegionsThenResume {
+                regions,
+                cursor_granule,
+            } => (cursor_granule, regions),
+            other => {
+                panic!("expected ResumeAt/RecomputeRegionsThenResume({checkpoint}), got {other:?}")
+            }
+        };
+        assert_eq!(resume_cursor, checkpoint);
         {
             let c = reopened.core.clone();
             drive(&mut ex, async move { c.recover().await }).unwrap();
@@ -1133,11 +1165,18 @@ fn mid_rebuild_crash_resumed_at_cursor_granule_matches_oracle() {
             assert_eq!(health_for(&reopened.core, target), DiskHealth::Absent);
         }
 
-        // Resume rebuild from persisted `resume_cursor` (5)!
+        // Resume rebuild from persisted `resume_cursor` (5) after recomputing any dirty regions!
         reopened
             .core
             .replace_disk_at_cursor(target, spare.clone(), None, resume_cursor)
             .unwrap();
+        if !recompute_regions.is_empty() {
+            let c = reopened.core.clone();
+            drive(&mut ex, async move {
+                c.rebuild_regions(&recompute_regions).await
+            })
+            .unwrap();
+        }
         let rb_snap = reopened.core.rebuild_report().unwrap();
         assert_eq!(rb_snap.progress.cursor, checkpoint);
         assert_eq!(rb_snap.progress.total, total);

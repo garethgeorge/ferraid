@@ -2386,7 +2386,7 @@ fn finish_online_rebuild_prints_started_before_watching_and_leaves_human_summary
 }
 
 #[test]
-fn cmd_disk_fail_emits_data_reconstruction_and_remount_note_only_for_data_disks() {
+fn cmd_disk_fail_emits_data_degraded_rw_note_only_for_data_disks() {
     use ferraid_core::meta::Guid;
     use ferraid_proto::rpc::ActionPlan;
 
@@ -2443,7 +2443,7 @@ fn cmd_disk_fail_emits_data_reconstruction_and_remount_note_only_for_data_disks(
         style: RenderStyle::PLAIN,
     };
 
-    // 1. Failing a data disk by label includes reconstruction / -EIO / ro,norecovery note.
+    // 1. Failing a data disk by label includes degraded R/W parity note.
     let out_data = cmd_disk_fail(
         "failpool",
         "data-0",
@@ -2460,13 +2460,12 @@ fn cmd_disk_fail_emits_data_reconstruction_and_remount_note_only_for_data_disks(
     let txt_data = String::from_utf8(buf_data).unwrap();
     assert!(txt_data.contains("disk data-0 marked failed in pool 'failpool'"));
     assert!(
-        txt_data.contains("parity reconstruction"),
-        "expected parity reconstruction note:\n{txt_data}"
+        txt_data.contains("reads and writes on this data volume continue via parity"),
+        "expected degraded R/W note:\n{txt_data}"
     );
-    assert!(txt_data.contains("-EIO"), "expected -EIO note:\n{txt_data}");
     assert!(
-        txt_data.contains("-o ro,norecovery"),
-        "expected -o ro,norecovery hint:\n{txt_data}"
+        !txt_data.contains("-EIO") && !txt_data.contains("ro,norecovery"),
+        "obsolete write -EIO / ro,norecovery warning must not appear:\n{txt_data}"
     );
 
     // 2. Failing a data disk addressed by GUID prefix still detects Data role via plan.summary.
@@ -2486,11 +2485,11 @@ fn cmd_disk_fail_emits_data_reconstruction_and_remount_note_only_for_data_disks(
     let txt_guid = String::from_utf8(buf_guid).unwrap();
     assert!(txt_guid.contains("disk deadbeef1234 marked failed in pool 'failpool'"));
     assert!(
-        txt_guid.contains("-o ro,norecovery"),
+        txt_guid.contains("reads and writes on this data volume continue via parity"),
         "expected data note when resolved via plan.summary:\n{txt_guid}"
     );
 
-    // 3. Failing a parity disk omits the data-volume -EIO / remount note.
+    // 3. Failing a parity disk omits the data-volume degraded R/W note.
     let out_par = cmd_disk_fail(
         "failpool",
         "parity-0",
@@ -2507,7 +2506,7 @@ fn cmd_disk_fail_emits_data_reconstruction_and_remount_note_only_for_data_disks(
     let txt_par = String::from_utf8(buf_par).unwrap();
     assert!(txt_par.contains("disk parity-0 marked failed in pool 'failpool'"));
     assert!(
-        !txt_par.contains("-EIO") && !txt_par.contains("ro,norecovery"),
+        !txt_par.contains("reads and writes on this data volume"),
         "parity fail must not emit data-volume -EIO/remount note:\n{txt_par}"
     );
 

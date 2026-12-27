@@ -121,6 +121,7 @@ pub(super) struct GptFixture {
     pub(super) d0: PathBuf,
     pub(super) d1: PathBuf,
     pub(super) p0: PathBuf,
+    pub(super) q0: Option<PathBuf>,
     pub(super) array_guid: Guid,
     pub(super) p0_guid: Guid,
     pub(super) p1_start: u64,
@@ -128,26 +129,32 @@ pub(super) struct GptFixture {
     pub(super) region_size: u64,
 }
 
-pub(super) fn create_gpt_fixture_sized(
+fn create_gpt_fixture_impl(
     _tag: &str,
     name: &str,
     disk_len: u64,
     region: u64,
+    parity_kinds: &[ParityKind],
 ) -> GptFixture {
+    assert!(!parity_kinds.is_empty());
     let dir = tempdir();
     let pools_dir = dir.path().join("pools");
     let d0 = dir.path().join("d0.img");
     let d1 = dir.path().join("d1.img");
     let p0 = dir.path().join("p0.img");
+    let q0 = (parity_kinds.len() >= 2).then(|| dir.path().join("q0.img"));
     let granule: u64 = 4096;
 
     for p in [&d0, &d1, &p0] {
         make_sparse(p, disk_len);
     }
+    if let Some(ref q) = q0 {
+        make_sparse(q, disk_len);
+    }
 
     let array_guid = generate_guid().unwrap();
 
-    let mut members = Vec::with_capacity(3);
+    let mut members = Vec::with_capacity(2 + parity_kinds.len());
     let mut mirror_replicas = Vec::new();
     let has_cfg = ConfigPlacement::OnDisk.has_disk_config();
     for (i, path) in [&d0, &d1].iter().enumerate() {
@@ -168,44 +175,53 @@ pub(super) fn create_gpt_fixture_sized(
     }
 
     let parity_cover = members[0].usable_bytes;
-    let p_lock = open_exclusive_backing::<ReadWrite>(&p0).unwrap();
-    let p_plan = plan_gpt_member(
-        &p0,
-        p_lock.as_backing_ref(),
-        MemberRole::Parity,
-        has_cfg,
-        name,
-    )
-    .unwrap();
-    let p_fmt = commit_gpt_member(&p0, &p_lock, &p_plan).unwrap();
-    let p0_guid = p_fmt.part_uuid;
-    let iparams = intent_params_with_epoch(
-        *array_guid.as_bytes(),
-        *p0_guid.as_bytes(),
-        region,
-        parity_cover,
-        0,
-    );
-    format_host_intent_file(
-        &pool_intent_path(&pools_dir, &array_guid.to_hex(), &p0_guid.to_hex()),
-        &iparams,
-    )
-    .unwrap();
-    assert_eq!(members[0].usable_bytes, p_fmt.usable_bytes);
-    assert_eq!(members[1].usable_bytes, p_fmt.usable_bytes);
-    let p1_start = p_fmt.payload_start;
-    let p1_len = p_fmt.usable_bytes;
-    let p_meta_pu = p_fmt.meta_part_uuid.unwrap();
-    mirror_replicas.push((p_fmt.meta_slice.unwrap(), ReplicaId::Disk(p_meta_pu)));
-    members.push(MemberMeta::new_parity(
-        p0_guid,
-        ParityKind::P,
-        MemberState::Ok,
-        p1_len,
-        0,
-        p_fmt.meta_part_uuid,
-        None,
-    ));
+    let mut p0_guid = None;
+    let mut p1_start = 0;
+    let mut p1_len = 0;
+    let parity_paths: Vec<&PathBuf> = std::iter::once(&p0).chain(q0.iter()).collect();
+    for (&kind, path) in parity_kinds.iter().zip(parity_paths) {
+        let p_lock = open_exclusive_backing::<ReadWrite>(path).unwrap();
+        let p_plan = plan_gpt_member(
+            path,
+            p_lock.as_backing_ref(),
+            MemberRole::Parity,
+            has_cfg,
+            name,
+        )
+        .unwrap();
+        let p_fmt = commit_gpt_member(path, &p_lock, &p_plan).unwrap();
+        let p_guid = p_fmt.part_uuid;
+        let iparams = intent_params_with_epoch(
+            *array_guid.as_bytes(),
+            *p_guid.as_bytes(),
+            region,
+            parity_cover,
+            0,
+        );
+        format_host_intent_file(
+            &pool_intent_path(&pools_dir, &array_guid.to_hex(), &p_guid.to_hex()),
+            &iparams,
+        )
+        .unwrap();
+        assert_eq!(members[0].usable_bytes, p_fmt.usable_bytes);
+        assert_eq!(members[1].usable_bytes, p_fmt.usable_bytes);
+        if p0_guid.is_none() {
+            p0_guid = Some(p_guid.as_guid());
+            p1_start = p_fmt.payload_start;
+            p1_len = p_fmt.usable_bytes;
+        }
+        let p_meta_pu = p_fmt.meta_part_uuid.unwrap();
+        mirror_replicas.push((p_fmt.meta_slice.unwrap(), ReplicaId::Disk(p_meta_pu)));
+        members.push(MemberMeta::new_parity(
+            p_guid,
+            kind,
+            MemberState::Ok,
+            p_fmt.usable_bytes,
+            0,
+            p_fmt.meta_part_uuid,
+            None,
+        ));
+    }
 
     let meta = ArrayMeta {
         format_version: ARRAY_META_FORMAT_VERSION,
@@ -231,16 +247,36 @@ pub(super) fn create_gpt_fixture_sized(
         d0,
         d1,
         p0,
+        q0,
         array_guid,
-        p0_guid: p0_guid.as_guid(),
+        p0_guid: p0_guid.unwrap(),
         p1_start,
         p1_len,
         region_size: region,
     }
 }
 
+pub(super) fn create_gpt_fixture_sized(
+    tag: &str,
+    name: &str,
+    disk_len: u64,
+    region: u64,
+) -> GptFixture {
+    create_gpt_fixture_impl(tag, name, disk_len, region, &[ParityKind::P])
+}
+
 fn create_gpt_fixture(tag: &str, name: &str) -> GptFixture {
     create_gpt_fixture_sized(tag, name, 20 << 20, 64 << 10)
+}
+
+fn create_gpt_fixture_2p(tag: &str, name: &str) -> GptFixture {
+    create_gpt_fixture_impl(
+        tag,
+        name,
+        20 << 20,
+        64 << 10,
+        &[ParityKind::P, ParityKind::Q],
+    )
 }
 
 fn read_file_range(path: &Path, off: u64, len: usize) -> Vec<u8> {
@@ -1811,41 +1847,66 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
 
 #[test]
 fn guest_read_absorbed_disk_failure_publishes_health_immediately_without_tick() {
-    let fx = create_gpt_fixture("absorbed_fail_snap", "afsnap");
+    let fx = create_gpt_fixture_2p("absorbed_fail_snap", "afsnap");
+    let q0 = fx.q0.clone().unwrap();
     let mut opts = StartOptions::for_pool("afsnap");
     opts.host_config_dir = Some(fx.pools_dir.clone());
-    let boot = spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], opts).unwrap();
+    let boot =
+        spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone(), q0], opts).unwrap();
     boot.waiter.wait().unwrap();
 
-    // Write a known pattern to vdev 1 (`d1`) and flush it cleanly so parity holds it.
+    // Write a known pattern to vdev 1 (`d1`) and flush it cleanly so both P and Q hold it.
     let off = 8 * 4096;
     assert_eq!(write_vdev(&boot.handle, 1, off, 0xA7, 4096), 4096);
     assert_eq!(flush_vdev(&boot.handle, 1), 0);
 
-    // Truncate `d1` behind the coordinator's open fd so the next read triggers a
-    // short-read EIO on `Data(1)` while parity reconstruction still succeeds
-    // (`result == 4096 > 0`).
+    // Truncate BOTH `d1` and `p0` behind the coordinator's open fds:
+    // - `d1`'s initial healthy read hits short-read EIO and enters sector self-healing;
+    // - reconstruction reads `p0` first, which hits short-read EIO and transitions
+    //   `Parity(0)` to `Failed` immediately while falling back to `q0`;
+    // - self-heal rewrites `[0xA7; 4096]` to `d1`, flushes, and verifies, keeping
+    //   `Data(1)` `Healthy` while `result == 4096 > 0` and `is_degraded_read == false`.
     OpenOptions::new()
         .write(true)
         .open(&fx.d1)
         .unwrap()
         .set_len(0)
         .unwrap();
+    OpenOptions::new()
+        .write(true)
+        .open(&fx.p0)
+        .unwrap()
+        .set_len(0)
+        .unwrap();
 
     let (rc, got) = read_vdev(&boot.handle, 1, off, 4096);
-    assert_eq!(rc, 4096, "parity must reconstruct read cleanly");
+    assert_eq!(rc, 4096, "parity fallback must reconstruct read cleanly");
     assert_eq!(got.as_deref(), Some(&[0xA7; 4096][..]));
 
     // Immediately querying status (with NO sleep or HousekeepingTick wait) must
-    // already report `Data(1)` as Failed and the array as Degraded.
+    // already report `Parity(0)` as Failed, `Data(1)` as Healthy (self-healed),
+    // and the array as Degraded.
     let st = boot.handle.status().unwrap();
+    let p0_health = st
+        .members
+        .iter()
+        .find(|m| m.dref == DiskRef::Parity(0))
+        .map(|m| m.health);
     let d1_health = st
         .members
         .iter()
         .find(|m| m.dref == DiskRef::Data(1))
         .map(|m| m.health);
-    assert_eq!(d1_health, Some(DiskHealth::Failed));
+    assert_eq!(p0_health, Some(DiskHealth::Failed));
+    assert_eq!(d1_health, Some(DiskHealth::Healthy));
     assert_eq!(st.state, ArrayState::Degraded);
+
+    // Proving `d1` actually self-healed on disk: fail `q0` too (zero parity left)
+    // and re-read `d1` directly — it still serves `[0xA7; 4096]`.
+    boot.handle.fail("parity-1".into()).unwrap();
+    let (rc2, got2) = read_vdev(&boot.handle, 1, off, 4096);
+    assert_eq!(rc2, 4096);
+    assert_eq!(got2.as_deref(), Some(&[0xA7; 4096][..]));
 
     stop_unclean(boot);
 }
@@ -1945,9 +2006,9 @@ fn fail_then_immediate_reattach_holds_flock_from_open() {
     assert_eq!(got.as_deref(), Some(&[0x4B; 8192][..]));
 
     // 3. Stop with data-0 Failed in config, then boot degraded with data-0 present:
-    //    `fail_disk_for_recovery` retains data-0 during boot recovery, then
-    //    `release_failed_devices` drops its fd/flock upon recovery completion
-    //    so immediate `reattach("data-0")` succeeds with flock held from open.
+    //    `Failed` data-0 drops its fd/flock immediately at boot (parity is
+    //    authoritative) so immediate `reattach("data-0")` succeeds with flock
+    //    held from open.
     stop_clean(boot);
     let boot2 = spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], {
         let mut opts = StartOptions::for_pool("reattpool");
@@ -3941,4 +4002,455 @@ fn execute_rejects_post_offload_config_seqno_toctou_with_stale_plan() {
         "expected post-offload StalePlan ({seq_before} -> {new_seq}), got {exec_res:?}"
     );
     reactor.cancel_and_drain();
+}
+
+fn complete_inprocess_recovery(state: &Rc<CoordState>) {
+    state.jobs.finish_job(
+        &state.jobs.recovery,
+        state.jobs.recovery.complete(
+            JobOutcome::Recovery {
+                report: ferraid_core::array::RecoveryReport {
+                    progress: ferraid_core::array::Progress {
+                        kind: OpKind::Recovery,
+                        unit: ferraid_core::array::OpUnit::Regions,
+                        cursor: 0,
+                        total: 0,
+                        done: true,
+                    },
+                    granules_rewritten: 0,
+                    unrecoverable_granules: 0,
+                    total_granules: 0,
+                    was_clean: true,
+                },
+            },
+            JobTerminalState::Succeeded,
+        ),
+    );
+    state.publish_snapshot();
+}
+
+fn drive_inprocess_on_io(
+    state: &Rc<CoordState>,
+    exe: &Rc<smol::LocalExecutor<'static>>,
+    reactor: &UringReactor,
+    channel: &Arc<DoorbellChannel<CoordMsg>>,
+    doorbell_buf: &mut Box<u64>,
+    vdev: usize,
+    op: VdevOp,
+) -> IoReply {
+    let bridge = QueueBridge::new().unwrap();
+    state.on_io(vdev, 7, op, Arc::clone(&bridge));
+    pump_inprocess_until(exe, reactor, channel, doorbell_buf, "on_io", || {
+        bridge.drain().pop()
+    })
+}
+
+#[test]
+fn flush_persistence_barrier_persists_runtime_failed_data_before_ack_and_fails_on_sealed_config() {
+    use std::os::unix::io::AsRawFd;
+
+    let complete_recovery = complete_inprocess_recovery;
+    let drive_on_io = drive_inprocess_on_io;
+
+    // Part 1: Unpersisted runtime-failed `data-0` (config still MemberState::Ok) ->
+    // `VdevOp::Flush` MUST persist MemberState::Failed to ConfigMirror BEFORE
+    // replying `0`, and a subsequent flush must perform zero extra commits.
+    let fx = create_gpt_fixture_sized("flush_barrier", "fbpool", 4 << 20, 16 << 10);
+    let mut opts = StartOptions::for_pool("fbpool");
+    opts.host_config_dir = Some(fx.pools_dir.clone());
+    let reactor = UringReactor::new(64).unwrap();
+    let exe = Rc::new(smol::LocalExecutor::new());
+    let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+    let mut doorbell_buf = Box::new(0u64);
+    let state = build_inprocess_coord_state(
+        &[fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
+        &opts,
+        &reactor,
+        &exe,
+        &channel,
+        &mut doorbell_buf,
+    );
+    complete_recovery(&state);
+
+    let (doc0, seq0) = state.config.current();
+    assert_eq!(doc0.members[0].state, MemberState::Ok);
+
+    // Simulate runtime failure inside ArrayCore WITHOUT calling the 1s tick.
+    state.core.fail_disk(DiskRef::Data(0));
+    let mut wbuf = AlignedBuf::new(4096);
+    wbuf.as_mut_slice().fill(0xC3);
+    let wrep = drive_on_io(
+        &state,
+        &exe,
+        &reactor,
+        &channel,
+        &mut doorbell_buf,
+        0,
+        VdevOp::Write { off: 0, data: wbuf },
+    );
+    assert_eq!(wrep.result, 4096, "degraded write on data-0 must succeed");
+    assert_eq!(
+        state.config.current().1,
+        seq0,
+        "write alone does not commit config"
+    );
+
+    let frep = drive_on_io(
+        &state,
+        &exe,
+        &reactor,
+        &channel,
+        &mut doorbell_buf,
+        0,
+        VdevOp::Flush,
+    );
+    assert_eq!(frep.result, 0, "degraded flush must succeed after barrier");
+    let (doc1, seq1) = state.config.current();
+    assert!(
+        seq1 > seq0,
+        "flush barrier must commit MemberState::Failed before replying 0"
+    );
+    assert_eq!(doc1.members[0].state, MemberState::Failed);
+    let events = state.peek.events(None, Some(64)).0;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(&e.kind, EventKind::DiskFailed { disk, .. } if disk == "data-0")),
+        "flush barrier must emit DiskFailed: {events:?}"
+    );
+    assert!(
+        events.iter().any(
+            |e| matches!(&e.kind, EventKind::FailurePersisted { disk, .. } if disk == "data-0")
+        ),
+        "flush barrier must emit FailurePersisted: {events:?}"
+    );
+
+    // Second flush: already persisted -> zero extra config commit.
+    let frep2 = drive_on_io(
+        &state,
+        &exe,
+        &reactor,
+        &channel,
+        &mut doorbell_buf,
+        0,
+        VdevOp::Flush,
+    );
+    assert_eq!(frep2.result, 0);
+    assert_eq!(
+        state.config.current().1,
+        seq1,
+        "already-persisted failed member must add zero config commits on flush"
+    );
+    reactor.cancel_and_drain();
+
+    // Part 2: Sealed single host replica (`total_replica_count() == 1 > 0`) ->
+    // `VdevOp::Flush` MUST fail with `-EIO` when persisting `Failed` fails.
+    let dir = tempdir();
+    let pools_dir = dir.path().join("pools");
+    let d0 = dir.path().join("d0.img");
+    let d1 = dir.path().join("d1.img");
+    let p0 = dir.path().join("p0.img");
+    for p in [&d0, &d1, &p0] {
+        make_sparse(p, 4 << 20);
+    }
+    let array_guid = generate_guid().unwrap();
+    let mut members = Vec::with_capacity(3);
+    for (slot, path) in [&d0, &d1].iter().enumerate() {
+        let lock = open_exclusive_backing::<ReadWrite>(path).unwrap();
+        let plan = plan_gpt_member(
+            path,
+            lock.as_backing_ref(),
+            MemberRole::Data,
+            false,
+            "fbhost",
+        )
+        .unwrap();
+        let fmt = commit_gpt_member(path, &lock, &plan).unwrap();
+        members.push(MemberMeta::new_data(
+            fmt.part_uuid,
+            DataSlot::new(slot as u8).unwrap(),
+            MemberState::Ok,
+            fmt.usable_bytes,
+            None,
+        ));
+    }
+    let parity_cover = members[0].usable_bytes;
+    let p_lock = open_exclusive_backing::<ReadWrite>(&p0).unwrap();
+    let p_plan = plan_gpt_member(
+        &p0,
+        p_lock.as_backing_ref(),
+        MemberRole::Parity,
+        false,
+        "fbhost",
+    )
+    .unwrap();
+    let p_fmt = commit_gpt_member(&p0, &p_lock, &p_plan).unwrap();
+    drop(p_lock);
+    let iparams = intent_params_with_epoch(
+        *array_guid.as_bytes(),
+        *p_fmt.part_uuid.as_bytes(),
+        16 << 10,
+        parity_cover,
+        0,
+    );
+    format_host_intent_file(
+        &pool_intent_path(&pools_dir, &array_guid.to_hex(), &p_fmt.part_uuid.to_hex()),
+        &iparams,
+    )
+    .unwrap();
+    members.push(MemberMeta::new_parity(
+        p_fmt.part_uuid,
+        ParityKind::P,
+        MemberState::Ok,
+        parity_cover,
+        0,
+        None,
+        None,
+    ));
+    let meta = ArrayMeta {
+        format_version: ARRAY_META_FORMAT_VERSION,
+        config_placement: ConfigPlacement::Host,
+        array_guid: PoolGuid::try_from(array_guid).unwrap(),
+        array_name: PoolName::new("fbhost").unwrap(),
+        granule_size: 4096,
+        region_size: 16 << 10,
+        io_align: DEFAULT_IO_ALIGN,
+        members,
+    };
+    let host_pool_dir = pools_dir.join(array_guid.to_hex());
+    fs::create_dir_all(&host_pool_dir).unwrap();
+    let boot_cfg_img = host_pool_dir.join(CONFIG_IMG_FILENAME);
+    make_sparse(&boot_cfg_img, 8192);
+    smol::block_on(ConfigMirror::format(
+        vec![(
+            FileDev::open(&boot_cfg_img, true).unwrap(),
+            ReplicaId::Host(0),
+        )],
+        meta,
+    ))
+    .unwrap();
+
+    let mut opts2 = StartOptions::for_pool("fbhost");
+    opts2.host_config_dir = Some(pools_dir);
+    let reactor2 = UringReactor::new(64).unwrap();
+    let exe2 = Rc::new(smol::LocalExecutor::new());
+    let channel2 = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+    let mut doorbell_buf2 = Box::new(0u64);
+    let boot_state = build_inprocess_coord_state(
+        &[d0, d1, p0],
+        &opts2,
+        &reactor2,
+        &exe2,
+        &channel2,
+        &mut doorbell_buf2,
+    );
+
+    let host_memfd = create_sealable_memfd("fbhost-single");
+    {
+        let cfg_bytes = fs::read(&boot_cfg_img).unwrap();
+        let mut f = File::from(host_memfd.try_clone().unwrap());
+        std::io::Write::write_all(&mut f, &cfg_bytes).unwrap();
+        f.sync_all().unwrap();
+    }
+    let cfg_link = dir.path().join("fbhost_memfd.img");
+    symlink(
+        format!("/proc/self/fd/{}", host_memfd.as_raw_fd()),
+        &cfg_link,
+    )
+    .unwrap();
+    let memfd_uring = UringDev::open(&cfg_link, reactor2.clone()).unwrap();
+    let pool_guid = PoolGuid::try_from(array_guid).unwrap();
+    let (init_doc, init_seqno) = boot_state.config.current();
+    let (memfd_mirror, _) = drive_inprocess(
+        &exe2,
+        &reactor2,
+        &channel2,
+        &mut doorbell_buf2,
+        async move {
+            ConfigMirror::assemble_tagged(
+                vec![(
+                    memfd_uring,
+                    ReplicaId::Host(0),
+                    crate::disk::assemble::MirrorReplicaTag::Host(cfg_link),
+                )],
+                Some(&pool_guid),
+            )
+            .await
+            .unwrap()
+        },
+    );
+    let state2 = {
+        let bs = Rc::try_unwrap(boot_state).ok().expect("sole Rc");
+        Rc::new(CoordState {
+            config: Rc::new(config::ConfigManager::new(
+                memfd_mirror,
+                None,
+                init_doc,
+                init_seqno,
+            )),
+            ..bs
+        })
+    };
+    complete_recovery(&state2);
+
+    // Seal the sole host config replica, fail data-0 in core (with zero
+    // unflushed writes on data-0), land a degraded write to dirty region 0,
+    // then verify BOTH `VdevOp::Flush` (`-EIO`) and `on_settle` (`Err`, leaving
+    // dirty bits intact and `!was_clean_shutdown()`) enforce the barrier!
+    unsafe {
+        assert_eq!(
+            libc::fcntl(
+                host_memfd.as_raw_fd(),
+                libc::F_ADD_SEALS,
+                libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK,
+            ),
+            0
+        );
+    }
+    state2.core.fail_disk(DiskRef::Data(0));
+    assert_eq!(state2.config.total_replica_count(), 1);
+    let mut wbuf_sealed = AlignedBuf::new(4096);
+    wbuf_sealed.as_mut_slice().fill(0xD5);
+    let wrep_sealed = drive_on_io(
+        &state2,
+        &exe2,
+        &reactor2,
+        &channel2,
+        &mut doorbell_buf2,
+        0,
+        VdevOp::Write {
+            off: 0,
+            data: wbuf_sealed,
+        },
+    );
+    assert_eq!(wrep_sealed.result, 4096);
+    let frep_sealed = drive_on_io(
+        &state2,
+        &exe2,
+        &reactor2,
+        &channel2,
+        &mut doorbell_buf2,
+        0,
+        VdevOp::Flush,
+    );
+    assert_eq!(
+        frep_sealed.result,
+        -libc::EIO,
+        "flush persistence barrier must return -EIO when config commit fails with total_replica_count() > 0"
+    );
+    assert_eq!(state2.config.current().0.members[0].state, MemberState::Ok);
+
+    // Clean-shutdown `on_settle` MUST also enforce the barrier: refuse to
+    // clear dirty bits or write `clean_shutdown = 1` when `ConfigMirror` cannot
+    // persist `MemberState::Failed`.
+    let (settle_tx, settle_rx) = mpsc::channel();
+    state2.on_settle(settle_tx);
+    let settle_sealed = pump_inprocess_until(
+        &exe2,
+        &reactor2,
+        &channel2,
+        &mut doorbell_buf2,
+        "sealed on_settle barrier",
+        || settle_rx.try_recv().ok(),
+    );
+    assert!(
+        settle_sealed.is_err(),
+        "on_settle must fail when config commit fails with total_replica_count() > 0"
+    );
+    assert_eq!(state2.config.current().0.members[0].state, MemberState::Ok);
+    assert!(
+        state2.core.dirty_region_union().get(0),
+        "failed on_settle barrier must leave region 0 dirty in parity intent log"
+    );
+    reactor2.cancel_and_drain();
+    drop(host_memfd);
+}
+
+#[test]
+fn on_settle_persistence_barrier_persists_runtime_failed_data_before_clearing_dirty_bits() {
+    let fx = create_gpt_fixture("settle_barrier", "sbpool");
+    let mut opts = StartOptions::for_pool("sbpool");
+    opts.host_config_dir = Some(fx.pools_dir.clone());
+
+    let reactor = UringReactor::new(64).unwrap();
+    let exe = Rc::new(smol::LocalExecutor::new());
+    let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+    let mut doorbell_buf = Box::new(0u64);
+    let state = build_inprocess_coord_state(
+        &[fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
+        &opts,
+        &reactor,
+        &exe,
+        &channel,
+        &mut doorbell_buf,
+    );
+    complete_inprocess_recovery(&state);
+
+    let (doc0, seq0) = state.config.current();
+    assert_eq!(doc0.members[1].state, MemberState::Ok);
+
+    // Fail `data-1` in `ArrayCore` with zero unflushed writes on `data-1`,
+    // land a degraded write to dirty region 0 on parity, then immediately run
+    // `on_settle` WITHOUT any `VdevOp::Flush` or 1 s housekeeping tick.
+    state.core.fail_disk(DiskRef::Data(1));
+    let mut wbuf = AlignedBuf::new(4096);
+    wbuf.as_mut_slice().fill(0x7E);
+    let wrep = drive_inprocess_on_io(
+        &state,
+        &exe,
+        &reactor,
+        &channel,
+        &mut doorbell_buf,
+        1,
+        VdevOp::Write { off: 0, data: wbuf },
+    );
+    assert_eq!(wrep.result, 4096);
+    assert_eq!(state.config.current().1, seq0);
+    assert!(state.core.dirty_region_union().get(0));
+
+    let (settle_tx, settle_rx) = mpsc::channel();
+    state.on_settle(settle_tx);
+    let settle_res = pump_inprocess_until(
+        &exe,
+        &reactor,
+        &channel,
+        &mut doorbell_buf,
+        "writable on_settle barrier",
+        || settle_rx.try_recv().ok(),
+    );
+    assert_eq!(settle_res, Ok(()));
+    let (doc1, seq1) = state.config.current();
+    assert!(
+        seq1 > seq0,
+        "on_settle must persist MemberState::Failed before clearing dirty bits"
+    );
+    assert_eq!(doc1.members[1].state, MemberState::Failed);
+    assert!(
+        state.core.dirty_region_union().ones().next().is_none(),
+        "on_settle clears dirty bits once failed data member is persisted"
+    );
+    let on_disk = read_verified_config_img(&fx.cfg_img).unwrap();
+    assert_eq!(on_disk.meta.members[1].state, MemberState::Failed);
+    drop(state);
+    reactor.cancel_and_drain();
+
+    // Verify `--read-only` boot propagates `read_only = true` into `ArrayCore`
+    // so sector self-healing never issues device writes on read-only mounts.
+    let mut ro_opts = StartOptions::for_pool("sbpool");
+    ro_opts.host_config_dir = Some(fx.pools_dir.clone());
+    ro_opts.read_only = true;
+    let reactor_ro = UringReactor::new(64).unwrap();
+    let exe_ro = Rc::new(smol::LocalExecutor::new());
+    let channel_ro = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+    let mut doorbell_ro = Box::new(0u64);
+    let ro_state = build_inprocess_coord_state(
+        &[fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
+        &ro_opts,
+        &reactor_ro,
+        &exe_ro,
+        &channel_ro,
+        &mut doorbell_ro,
+    );
+    assert!(ro_state.core.is_read_only());
+    reactor_ro.cancel_and_drain();
 }

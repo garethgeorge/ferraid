@@ -4,10 +4,10 @@
 //! slot state, monotonic `install_gen`, and per-disk metrics, and classifies
 //! its own IO failures:
 //! - `DataDiskManager` owns an algebraic `DataSlotState` (so `Failed` and
-//!   `Absent` slots hold zero handles by construction, while
-//!   `FailedForRecovery` retains a handle only until recovery completes) and
-//!   enforces the data-role write policy (`accepts_guest_writes` == `Healthy`)
-//!   via borrowed `HealthyData` leases and role-specific I/O methods.
+//!   `Absent` slots hold zero handles by construction) and enforces the
+//!   data-role I/O policy via borrowed `HealthyData` (read/write/flush) and
+//!   `WritableData` (write/flush across `Healthy | Rebuilding`) leases plus
+//!   role-specific rebuild methods.
 //! - [`ParityDiskManager`] owns an algebraic `ParitySlotState` (so `Failed`
 //!   and `Absent` parity slots hold zero `dev` or `intent` handles by
 //!   construction), keeps `Rc<Cell<DiskMetrics>>` outside its `RefCell` for

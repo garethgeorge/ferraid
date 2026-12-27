@@ -368,11 +368,12 @@ pub(super) async fn reopen_rig(
     })
 }
 
-pub(super) async fn reopen_rig_with_absent(
+pub(super) async fn reopen_rig_with_degraded(
     geo: &Geometry,
     data: Vec<SimDev>,
     parity: Vec<SimDev>,
     intent_devs: Vec<SimDev>,
+    failed_data: &[usize],
     absent_data: &[usize],
     failed_parity: &[usize],
 ) -> Result<SimRig, String> {
@@ -384,6 +385,8 @@ pub(super) async fn reopen_rig_with_absent(
         .map(|(i, (d, &len))| {
             if absent_data.contains(&i) {
                 DataSlotSpec::absent(len, geo.data_au[i])
+            } else if failed_data.contains(&i) {
+                DataSlotSpec::failed(len, geo.data_au[i])
             } else {
                 DataSlotSpec::healthy_clamped(d.clone(), len)
             }
@@ -409,6 +412,26 @@ pub(super) async fn reopen_rig_with_absent(
         parity,
         intents: intent_devs,
     })
+}
+
+pub(super) async fn reopen_rig_with_absent(
+    geo: &Geometry,
+    data: Vec<SimDev>,
+    parity: Vec<SimDev>,
+    intent_devs: Vec<SimDev>,
+    absent_data: &[usize],
+    failed_parity: &[usize],
+) -> Result<SimRig, String> {
+    reopen_rig_with_degraded(
+        geo,
+        data,
+        parity,
+        intent_devs,
+        &[],
+        absent_data,
+        failed_parity,
+    )
+    .await
 }
 
 pub(super) async fn reopen_rig_degraded(

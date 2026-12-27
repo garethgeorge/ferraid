@@ -3106,8 +3106,7 @@ fn sim_assemble_for_daemon_and_resume_candidates() {
                     Some(&dirty_probe),
                     gpr,
                 );
-                let expected_decision = if old_m.role() == MemberRole::Parity && !loaded.clean_pause
-                {
+                let expected_decision = if !loaded.clean_pause {
                     RebuildResumeDecision::RecomputeRegionsThenResume {
                         regions: vec![0],
                         cursor_granule: loaded.cursor_granule,

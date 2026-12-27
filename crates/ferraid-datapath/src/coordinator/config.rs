@@ -23,7 +23,10 @@ use ferraid_core::blockdev::BlockDev;
 use ferraid_core::config_store::{
     ConfigMirror, ConfigStoreError, ConfigUpdateOutcome, FailedReplica, ReplicaId,
 };
-use ferraid_core::meta::{ArrayMeta, ConfigPlacement, Guid, MetaPartUuid, PayloadPartUuid};
+use ferraid_core::disk_ref::DiskRef;
+use ferraid_core::meta::{
+    ArrayMeta, ConfigPlacement, Guid, MemberState, MetaPartUuid, PayloadPartUuid,
+};
 use ferraid_core::sync::{AsyncMutex, AsyncMutexGuard};
 use ferraid_proto::status::MetadataStatus;
 
@@ -102,6 +105,27 @@ impl<D: BlockDev> ConfigManager<D> {
     /// Last committed `(ArrayMeta, seqno)` snapshot (lock-free).
     pub(crate) fn current(&self) -> (ArrayMeta, u64) {
         (self.doc.borrow().clone(), self.seqno.get())
+    }
+
+    /// Collect GUIDs of any `MemberRole::Data` member whose committed config
+    /// still shows `MemberState::Ok` while `is_failed_in_core(vdev_idx)` is
+    /// true. Performs zero heap allocations when all data members are healthy
+    /// or already persisted as `MemberState::Failed`.
+    pub(crate) fn unpersisted_failed_data_guids(
+        &self,
+        mut is_failed_in_core: impl FnMut(usize) -> bool,
+    ) -> Vec<Guid> {
+        let doc = self.doc.borrow();
+        let mut out = Vec::new();
+        for (m, dref) in doc.members_with_refs() {
+            if let DiskRef::Data(idx) = dref
+                && m.state == MemberState::Ok
+                && is_failed_in_core(idx as usize)
+            {
+                out.push(m.part_uuid.as_guid());
+            }
+        }
+        out
     }
 
     /// Whether a [`ConfigCommitGuard`] currently owns the mirror across an `.await`.
