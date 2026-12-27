@@ -628,6 +628,7 @@ fn format_watch_plain_line_covers_healthy_degraded_rates_and_empty_ticks() {
             },
             clean_bytes: 5,
             repaired_parity: 0,
+            repaired_bytes: 0,
             repairs: Default::default(),
             aborted: false,
         }),
@@ -816,6 +817,7 @@ fn plain_status_is_strictly_ascii_with_full_content() {
             },
             clean_bytes: 2,
             repaired_parity: 0,
+            repaired_bytes: 0,
             repairs: Default::default(),
             aborted: false,
         }),
@@ -841,6 +843,7 @@ fn plain_status_is_strictly_ascii_with_full_content() {
                 },
                 clean_bytes: 9,
                 repaired_parity: 1,
+                repaired_bytes: 1,
                 repairs: ferraid_core::array::BoundedSample {
                     items: vec![3],
                     dropped: 2,
@@ -988,6 +991,7 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
                 },
                 clean_bytes: 3,
                 repaired_parity: 1,
+                repaired_bytes: 1,
                 repairs: Default::default(),
                 aborted: false,
             }),
@@ -1171,6 +1175,7 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
                     },
                     clean_bytes: 1,
                     repaired_parity: 0,
+                    repaired_bytes: 0,
                     repairs: BoundedSample::default(),
                     aborted: true,
                 },
@@ -1193,6 +1198,7 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
                     },
                     clean_bytes: 0,
                     repaired_parity: 0,
+                    repaired_bytes: 0,
                     repairs: BoundedSample::default(),
                     aborted: false,
                 },
@@ -1585,6 +1591,7 @@ fn status_retired_vs_active_errors_badge_warnings_and_exit_codes() {
                     },
                     clean_bytes: 3,
                     repaired_parity: 0,
+                    repaired_bytes: 0,
                     repairs: Default::default(),
                     aborted: true,
                 },
@@ -1765,4 +1772,44 @@ fn offline_status_not_scanned_hint_and_pools_table_12hex_guid_and_hint() {
     let without_hint = format_pools_table(&[row], RenderStyle::PLAIN);
     assert!(without_hint.contains("ebbbdd7645bd"));
     assert!(!without_hint.contains("pass --scan-disks"));
+}
+
+#[test]
+fn format_status_renders_persisted_last_sweep_summary_when_present() {
+    use ferraid_proto::status::LastSweepSummary;
+
+    let mut info = wrap_info(base_status());
+    info.last_sweep = Some(LastSweepSummary {
+        op: OpKind::Scrub,
+        finished_at_unix_ms: 1_750_000_000_000,
+        duration_ms: 9_500,
+        clean_bytes: 128 << 20,
+        mismatched_bytes: 0,
+        repaired_parity: 2,
+        repaired_bytes: 512 << 10,
+        terminal: JobTerminalState::Succeeded,
+    });
+    let (plain, outcome) =
+        format_status_styled(&info, Path::new("/run/ferraid/s"), RenderStyle::PLAIN);
+    assert_eq!(outcome, StatusOutcome::Healthy);
+    assert!(
+        plain.contains("last-sweep: scrub [OK] ok (clean 128.0 MiB, 2 repaired / 512.0 KiB, 9.5s)  finished_unix=1750000000"),
+        "expected last-sweep line in status:\n{plain}"
+    );
+
+    info.last_sweep = Some(LastSweepSummary {
+        op: OpKind::Verify,
+        finished_at_unix_ms: 1_750_000_123_000,
+        duration_ms: 4_000,
+        clean_bytes: 60 << 20,
+        mismatched_bytes: 4096,
+        repaired_parity: 0,
+        repaired_bytes: 0,
+        terminal: JobTerminalState::Succeeded,
+    });
+    let (plain_v, _) = format_status_styled(&info, Path::new("/run/ferraid/s"), RenderStyle::PLAIN);
+    assert!(
+        plain_v.contains("last-sweep: verify [WARN] 4.0 KiB mismatched (clean 60.0 MiB, 4.0s)  finished_unix=1750000123"),
+        "expected verify last-sweep line in status:\n{plain_v}"
+    );
 }

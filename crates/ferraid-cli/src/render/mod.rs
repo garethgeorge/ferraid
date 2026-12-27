@@ -4,6 +4,7 @@
 //! busy-mount refusal table, event lines, and `--watch --plain` single-line
 //! metrics stream.
 
+mod prometheus;
 mod status;
 #[cfg(test)]
 mod tests;
@@ -11,6 +12,10 @@ mod units;
 mod views;
 
 pub use ferraid_proto::status::StatusOutcome;
+pub use prometheus::{
+    PromPool, escape_prom_label_value, format_prometheus, format_prometheus_status,
+    format_prometheus_summaries,
+};
 pub(crate) use status::write_scrub_repairs;
 pub use status::{
     format_status_styled, format_watch_plain_line, needs_attention, render_status, status_outcome,

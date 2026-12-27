@@ -151,6 +151,7 @@ Single host config directory (`--host-config-dir`; default `$FERRAID_VAR_DIR/poo
 | `<host_dir>/<pool_guid_hex>/config.img` | 8192 B, `0640 root:ferraid-mon` (dir `0750`) | Host `ConfigPage` A/B replica (`O_NOFOLLOW`, `CONFIG_IMG_FILENAME`) |
 | `<intent_dir>/<pool_guid_hex>/intent_<member_uuid_hex>.img` | `>= device_len_required`, `0600` (dir `0750`) | External per-parity `IntentLog` (never truncated on reopen) |
 | `<intent_dir>/<pool_guid_hex>/rebuild.state` | 4096 B, `0640` (dir `0750`) | Sealed `RebuildState` checkpoint (atomic replace) |
+| `<intent_dir>/<pool_guid_hex>/last_sweep.json` | JSON, `0640 root:ferraid-mon` (dir `0750`) | Last completed `scrub`/`verify` summary (`LastSweepSummary`, atomic replace outside `ConfigPage`; corrupt JSON loads as `Ok(None)`) |
 
 ### Runtime Directory (`crates/ferraid-datapath/src/disk/pool_lock.rs`)
 Base: `--run-dir` → `$FERRAID_RUN_DIR` → `/run/ferraid`. Per-pool directory: `<run_dir>/pools/<pool_guid_hex>/` (`0750 root:ferraid-mon`, fallback `0755`).

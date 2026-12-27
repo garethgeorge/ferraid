@@ -50,6 +50,7 @@ fn sample_peek(boot_id: u64, array_name: &str) -> PeekHandle {
         disk_telemetry: Vec::new(),
         vdevs: Vec::new(),
         user_recovery_unavailable: false,
+        last_sweep: None,
     })
 }
 

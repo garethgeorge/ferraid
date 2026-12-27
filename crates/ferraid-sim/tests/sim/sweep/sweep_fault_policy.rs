@@ -1400,11 +1400,27 @@ mod sweep_param_fuzz {
                         .await
                         .expect_err("fatal verify fault must abort");
                     assert!(!is_transient_err(&err));
-                    let gate = core.verify_step(step).await;
-                    assert!(
-                        matches!(gate, Err(ArrayError::Geometry(_))),
-                        "degraded array must refuse verify: {gate:?}"
-                    );
+                    if core.can_verify() {
+                        // On P >= 2 with 1 failed disk, degraded verify can
+                        // still check the remaining parity syndrome(s), while
+                        // scrub remains strictly refused.
+                        let scrub_gate = core.scrub_step(step).await;
+                        assert!(
+                            matches!(scrub_gate, Err(ArrayError::Geometry(_))),
+                            "degraded array must still refuse scrub: {scrub_gate:?}"
+                        );
+                        let rep = core
+                            .verify_step(u64::MAX)
+                            .await
+                            .expect("degraded verify on P >= 2 succeeds");
+                        assert!(rep.progress.done);
+                    } else {
+                        let gate = core.verify_step(step).await;
+                        assert!(
+                            matches!(gate, Err(ArrayError::Geometry(_))),
+                            "insufficient parity must refuse verify: {gate:?}"
+                        );
+                    }
                 });
             }
             assert_eq!(health_for(&rig.core, target_ref), DiskHealth::Failed);

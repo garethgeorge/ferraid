@@ -198,5 +198,6 @@ pub fn sample_status_info() -> StatusInfo {
             guest_write_lat,
         }],
         recent_events: Vec::new(),
+        last_sweep: None,
     }
 }

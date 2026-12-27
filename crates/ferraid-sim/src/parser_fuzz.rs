@@ -723,6 +723,7 @@ fn sample_rpc_payloads() -> Vec<Vec<u8>> {
             guest_write_lat: LatencyHist::default(),
         }],
         recent_events: Vec::new(),
+        last_sweep: None,
     };
 
     let mut out: Vec<Vec<u8>> = vec![

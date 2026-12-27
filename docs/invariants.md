@@ -11,10 +11,10 @@ Every invariant below is structured as **Invariant → Why / Failure Mode → Co
 ## 1. Data, Parity & Trust Model
 
 ### Data disks are always ground truth
-- **Invariant:** Ferraid stores no per-block content hashes. Recovery and `scrub` never modify data disks to match parity; on inconsistency, `scrub` rewrites parity from data. `verify` never writes or flushes.
+- **Invariant:** Ferraid stores no per-block content hashes. Recovery and `scrub` never modify data disks to match parity; on inconsistency, `scrub` rewrites parity from data (refused while degraded). `verify` never writes or flushes, and runs while degraded when `healthy_parity > missing_data` (`ArrayCore::can_verify`, `ParityCode::verify_subset`, e.g. `P >= 2` with 1 failed data disk).
 - **Why / Failure Mode:** Plain independently mountable data disks cannot carry inline checksums; overwriting healthy data from stale/corrupt parity would destroy user filesystems.
-- **Code Anchor:** `crates/ferraid-core/src/array/scrub.rs`, `crates/ferraid-core/src/array/verify.rs`, `crates/ferraid-core/src/array/recover.rs` (`flush_writable_parity` never flushes data).
-- **Enforcer:** `crates/ferraid-sim/tests/sim/recovery/scrub_consistency.rs`, `crates/ferraid-test/tests/conformance/core/degraded_scrub_conformance.rs` (`degraded_scrub_adopts_backing_corruption`).
+- **Code Anchor:** `crates/ferraid-core/src/array/{scrub,verify,sweep}.rs`, `crates/ferraid-core/src/array/mod.rs` (`can_verify`), `crates/ferraid-core/src/array/recover.rs` (`flush_writable_parity` never flushes data), `crates/ferraid-parity/src/codec.rs` (`verify_subset`).
+- **Enforcer:** `crates/ferraid-sim/tests/sim/recovery/scrub_consistency.rs` (incl. `sim_degraded_verify_checks_remaining_syndromes_read_only_on_p_ge_2`, `sim_mid_sweep_geometry_failure_clears_slot_so_next_sweep_starts_at_zero`), `crates/ferraid-test/tests/conformance/core/degraded_scrub_conformance.rs` (`degraded_scrub_adopts_backing_corruption`).
 
 ### Positional `GF(2^8)` slot stability & persisted `io_align`
 - **Invariant:** `DataSlot` is strictly `0..=254` (`MAX_DATA_SLOT = 254`; slot `255` rejected because `2^255 == 2^0 == 1`). `ArrayMeta::members` order is canonical and positional. Shorter data disks contribute implicit zeros past `len_bytes()` up to `parity_cover = align_up(max_data_len, meta.io_align)`. `required_parity_len_aligned` rounds up to `io_align.max(1)` (bytewise `GF(2^8)` parity). Final partial sweep chunks clamp via `ArrayCore::clamp_step_span` and `clamp_to_unhealthy_data_boundary`. `ArrayMeta::validate` requires parity `usable_bytes` to align to `meta.io_align` while keeping `MIN_IO_ALIGN` (512 B) alignment for data members (preserving mixed 512e+4Kn pools). `ArrayCore::new` requires live members' lengths to align to each member's `io_align()` (and `MIN_IO_ALIGN` for absent/failed slots); `replace_disk_at_cursor` requires the replacement length (and fixed data member length) to align to the replacement's `io_align()`.
@@ -69,7 +69,7 @@ Every invariant below is structured as **Invariant → Why / Failure Mode → Co
 - **Enforcer:** Canary `canary-stale-parity-epoch` (`canary_stale_parity_epoch_is_caught`), `crates/ferraid-sim/tests/sim/intent/stale_parity_epoch.rs`, `prop_compute_resume_plan_invariants`, `crates/ferraid-test/tests/conformance/metadata_and_discovery.rs` (`degraded_rw_stale_parity_fence_vs_read_only`).
 
 ### Recovery strictly precedes guest I/O & clears only the allowlist
-- **Invariant:** `attach_or_recover_vdevs` runs strictly after `boot.waiter` reports recovery completion; guest I/O during recovery triggers `debug_assert!` and returns `-EIO`. Recovery flushes writable parity (`ParityFlushedProof`) and clears only the positive `recovered_clean` allowlist (excluding regions pinned in `unsettled` due to unrecoverable bytes).
+- **Invariant:** `attach_or_recover_vdevs` runs strictly after `boot.waiter` reports recovery completion; guest I/O during recovery triggers `debug_assert!` and returns `-EIO`. Recovery recomputes dirty-union regions across all writable parities (protecting against pre-persist parity self-fail or external `intent_degraded` across power cuts — e.g. `disk add --parity` marks only the new parity all-dirty while existing clean parities receive identical bytes from ground-truth data), flushes writable parity (`ParityFlushedProof`), and clears only the positive `recovered_clean` allowlist (excluding regions pinned in `unsettled` due to unrecoverable bytes).
 - **Why / Failure Mode:** Serving guest I/O against unrecovered dirty regions or clearing an unrecoverable region's dirty bit hides parity inconsistency.
 - **Code Anchor:** `crates/ferraid-control/src/control/pool_service/lifecycle.rs`, `crates/ferraid-datapath/src/coordinator/boot.rs`, `crates/ferraid-core/src/array/recover.rs`.
 - **Enforcer:** `crates/ferraid-sim/tests/sim/recovery/recovery_unsettled_dirty.rs`, `crates/ferraid-sim/tests/sim/intent/intent_and_partial_boot.rs`, `crates/ferraid-test/tests/dm_faults/dm_lifecycle.rs` (`dm_kill9_during_initial_recovery`).
@@ -138,6 +138,12 @@ Every invariant below is structured as **Invariant → Why / Failure Mode → Co
 - **Why / Failure Mode:** Rewriting reconstructed sectors during `--read-only` boot violates zero-write semantics, could overwrite data from dirty unrecovered parity, and masks `Read(EIO)` with `Write(EBADF)` on `O_RDONLY` handles.
 - **Code Anchor:** `crates/ferraid-core/src/array/mod.rs` (`ArrayCore::set_read_only`, `heal_vdev_locked`), `crates/ferraid-datapath/src/coordinator/boot.rs`.
 - **Enforcer:** `crates/ferraid-sim/tests/sim/recovery/degraded_rw_and_self_heal.rs` (`sim_read_only_fatal_read_never_writes_and_preserves_read_error`).
+
+### `SweepSlot` abort/cancel on failed or interrupted sweeps
+- **Invariant:** `consistency_sweep_step` clears/aborts `SweepSlot` on `ArrayError::Geometry(_)` (while preserving transient `ArrayError::Dev` for core-level retries), and `resolve_sweep_outcome` calls `cancel_scrub()` / `cancel_verify()` on `StepJobOutcome::Failed` and `StepJobOutcome::Interrupted`.
+- **Why / Failure Mode:** Leaving a stale `SweepSlot` cursor/counters after a terminated sweep would cause the next `verify`/`scrub` to silently skip `[0..cursor)` and carry over stale counts.
+- **Code Anchor:** `crates/ferraid-core/src/array/sweep.rs` (`consistency_sweep_step`), `crates/ferraid-datapath/src/coordinator/admin_ops.rs` (`resolve_sweep_outcome`).
+- **Enforcer:** `crates/ferraid-sim/tests/sim/recovery/scrub_consistency.rs` (`sim_mid_sweep_geometry_failure_clears_slot_so_next_sweep_starts_at_zero`).
 
 ### Algebraic slot handle ownership & `install_gen` lease gating
 - **Invariant:** `DataSlotState::Failed`/`Absent` hold zero device handles (parity is authoritative; `FailedForRecovery` does not exist); `ParitySlotState::Failed`/`Absent` atomically drop both `dev` and `intent`. `DataLease<'a, D, const REQUIRE_HEALTHY: bool>` (`HealthyData` / `WritableData`) mirrors `ParityLease`. `install_gen` bumps only on `install_rebuilding` (preserved across `promote_rebuilding_to_healthy`).

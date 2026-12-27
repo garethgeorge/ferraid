@@ -156,7 +156,7 @@ crate.
   required `VdevStatus.dref`), and `DiskRef`-keyed telemetry (`write_amp_x100`).
 - `ferraid-datapath` — Linux datapath & storage discovery: ublk passthrough and
   array targets (keeps `ublk/ramdisk.rs` async lifecycle untouched; `handle_io` bounds-hardened), `io_uring` `UringReactor` / `UringDev` /
-  `MeteredUringDev` (fixed 512-slot coordinator ring, CQE-draining `push_sqe` with `EBUSY` retry, transient `EAGAIN`/`EINTR`/`ENOMEM`/`EBUSY` classification, OS block/SCSI timeouts — no userspace `LinkTimeout`), `disk/{probe,select,assemble/,member_format/,gpt/,fs_atomic,intent_resolve,mountinfo,planner,pool_lock,rebuild_state,identity_bind,preflight,device,host_config,config_inspect}`
+  `MeteredUringDev` (fixed 512-slot coordinator ring, CQE-draining `push_sqe` with `EBUSY` retry, transient `EAGAIN`/`EINTR`/`ENOMEM`/`EBUSY` classification, OS block/SCSI timeouts — no userspace `LinkTimeout`), `disk/{probe,select,assemble/,member_format/,gpt/,fs_atomic,intent_resolve,mountinfo,planner,pool_lock,rebuild_state,last_sweep,identity_bind,preflight,device,host_config,config_inspect}`
   (with `PoolLockGuard` in `disk::pool_lock`, `fallocate` preallocation in `disk::fs_atomic`, and crash-safe GPT writes in `disk::gpt::codec` syncing Backup GPT before Primary GPT), and
   `coordinator/{boot,guest_io,jobs,mailbox,peek,replace,admin_ops,config}`.
 - `ferraid-control` — daemon service orchestration: `admin/{pool_create,pool_admin/}`,

@@ -10,8 +10,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 pub use crate::status::{
-    ArrayEvent, EventKind, FailureReason, JobHandle, Severity, StatusInfo, StopPhaseKind,
-    VdevMount, VdevStatus,
+    ArrayEvent, EventKind, FailureReason, JobHandle, LastSweepSummary, Severity, StatusInfo,
+    StopPhaseKind, VdevMount, VdevStatus,
 };
 pub use crate::telemetry::{ArrayLiveTotals, LatencyHist, MetricsSample};
 use ferraid_core::array::OpKind;
@@ -241,6 +241,23 @@ pub enum PlanImpact {
     FullParityResync {
         bytes: u64,
     },
+    /// Only tail regions covering `[start_offset..start_offset + bytes)` are
+    /// marked dirty on existing parities (used by `--clear` / `--precleared`
+    /// when a newly added data disk expands `parity_cover`).
+    PartialParityResync {
+        bytes: u64,
+        start_offset: u64,
+    },
+    /// Offline zero-fill of a new data disk payload before config commit.
+    ZeroFillsDevice {
+        device: String,
+        bytes: u64,
+    },
+    /// Caller asserts a new data disk is already all-zero; un-zeroed bytes
+    /// silently invalidate existing parity.
+    PreclearedDataWarning {
+        device: String,
+    },
     DegradesRedundancy {
         remaining_fault_tolerance: u32,
     },
@@ -423,6 +440,7 @@ mod tests {
                 guest_write_lat: LatencyHist::default(),
             }],
             recent_events: Vec::new(),
+            last_sweep: None,
         }
     }
 

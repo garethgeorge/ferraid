@@ -26,7 +26,7 @@ use crate::sync::join::{join_opt_array, join2};
 use crate::sync::{AsyncMutex, AsyncMutexGuard};
 
 use super::status::Progress;
-use super::{ArrayCore, ArrayError, DATA_IO_BATCH, MAX_PARITY};
+use super::{ArrayCore, ArrayError, DATA_IO_BATCH, MAX_DATA_DISKS, MAX_PARITY};
 
 /// Monotonic generation token distinguishing distinct sweep runs in a
 /// [`SweepSlot`]. Prevents ABA races when a run is cancelled and a new run is
@@ -388,6 +388,7 @@ impl ConsistencyBufs {
 /// buffers or compiles in parity-rewrite/flush paths.
 pub(super) trait ConsistencyReport: Clone {
     const REPAIRS_PARITY: bool;
+    const ALLOWS_DEGRADED: bool;
     const HEALTHY_ERR: &'static str;
 
     fn new_report(total_bytes: u64) -> Self;
@@ -398,6 +399,14 @@ pub(super) trait ConsistencyReport: Clone {
 }
 
 impl<D: BlockDev> ArrayCore<D> {
+    fn can_consistency_sweep(&self, allows_degraded: bool) -> bool {
+        if allows_degraded {
+            self.can_verify()
+        } else {
+            self.all_healthy()
+        }
+    }
+
     /// Shared byte-budgeted consistency sweep backing both [`Self::scrub_step`]
     /// and [`Self::verify_step`].
     pub(super) async fn consistency_sweep_step<R: ConsistencyReport>(
@@ -405,7 +414,8 @@ impl<D: BlockDev> ArrayCore<D> {
         slot: &SweepSlot<R, ConsistencyBufs>,
         max_bytes: u64,
     ) -> Result<R, ArrayError> {
-        if !self.all_healthy() {
+        if !self.can_consistency_sweep(R::ALLOWS_DEGRADED) {
+            slot.cancel();
             return Err(ArrayError::Geometry(R::HEALTHY_ERR));
         }
 
@@ -417,13 +427,17 @@ impl<D: BlockDev> ArrayCore<D> {
         let Some((mut step, mut report)) = slot
             .begin_or_try_init(
                 || {
-                    if !self.all_healthy() {
+                    if !self.can_consistency_sweep(R::ALLOWS_DEGRADED) {
                         return None;
                     }
                     Some(R::new_report(total))
                 },
                 Clone::clone,
-                |st, _| self.all_healthy() && max_bytes > 0 && st.progress().cursor < total,
+                |st, _| {
+                    self.can_consistency_sweep(R::ALLOWS_DEGRADED)
+                        && max_bytes > 0
+                        && st.progress().cursor < total
+                },
                 || ConsistencyBufs::new(n, p, buf_len, R::REPAIRS_PARITY),
             )
             .await
@@ -434,140 +448,263 @@ impl<D: BlockDev> ArrayCore<D> {
         // Re-check health after acquiring `step_lock` (covers the case where a
         // pre-existing run was already active in `slot` when a disk failed
         // while this call waited behind another step).
-        if !self.all_healthy() {
+        if !self.can_consistency_sweep(R::ALLOWS_DEGRADED) {
+            step.abort_if_current();
             return Err(ArrayError::Geometry(R::HEALTHY_ERR));
         }
 
-        if let (tok, Some(bufs)) = step.split_mut() {
-            let mut remaining = max_bytes;
-            while remaining > 0 && report.progress().cursor < total {
-                tok.ensure_current()?;
-                let off = report.progress().cursor;
-                let span = self.clamp_step_span(total - off, remaining);
-                for s in &mut bufs.shards {
-                    s.set_len(span);
-                }
-                for sp in &mut bufs.stored_parity {
-                    sp.set_len(span);
-                }
-                for po in &mut bufs.parity_out {
-                    po.set_len(span);
-                }
-                // Serialize against live RMW writes over the same parity bytes
-                // so a check/rewrite never observes or clobbers a concurrent
-                // write's parity delta.
-                let _guard = self
-                    .locks
-                    .lock(self.lock_range(off, off + span as u64))
-                    .await;
-                tok.ensure_current()?;
-                if !self.all_healthy() {
-                    return Err(ArrayError::Geometry(R::HEALTHY_ERR));
-                }
-
-                let mut p_leases: [Option<HealthyParity<'_, D>>; MAX_PARITY] =
-                    [const { None }; MAX_PARITY];
-                for (j, m) in self.parity.iter().enumerate() {
-                    let Some(p_lease) = m.as_healthy() else {
-                        return Err(ArrayError::Geometry(R::HEALTHY_ERR));
+        let loop_res: Result<(), ArrayError> = async {
+            if let (tok, Some(bufs)) = step.split_mut() {
+                let mut remaining = max_bytes;
+                while remaining > 0 && report.progress().cursor < total {
+                    tok.ensure_current()?;
+                    let off = report.progress().cursor;
+                    let raw_span = self.clamp_step_span(total - off, remaining);
+                    let span = if R::ALLOWS_DEGRADED {
+                        self.clamp_to_unhealthy_data_boundary(off, raw_span)
+                    } else {
+                        raw_span
                     };
-                    p_leases[j] = Some(p_lease);
-                }
-
-                // Concurrently read all `N` data shards and all `P` parity
-                // shards (strictly drain-all; check `tok.ensure_current()`
-                // around the batch, never cancelling an in-flight I/O).
-                let (data_read_res, parity_read_res) = {
-                    let mut parity_futs = [const { None }; MAX_PARITY];
-                    for (j, (lease_slot, sp)) in p_leases[..p]
-                        .iter()
-                        .zip(bufs.stored_parity.iter_mut())
-                        .enumerate()
-                    {
-                        if let Some(p_lease) = *lease_slot {
-                            parity_futs[j] = Some(p_lease.read(off, sp));
-                        }
+                    for s in &mut bufs.shards {
+                        s.set_len(span);
                     }
-                    let data_read_fut = async {
-                        for (data_chunk, shard_chunk) in self
-                            .data
-                            .chunks(DATA_IO_BATCH)
-                            .zip(bufs.shards.chunks_mut(DATA_IO_BATCH))
-                        {
-                            if !tok.is_current() {
-                                return Err(ArrayError::Cancelled);
-                            }
-                            let mut leases = [const { None }; DATA_IO_BATCH];
-                            for (k, disk) in data_chunk.iter().enumerate() {
-                                let Some(d_lease) = disk.as_healthy() else {
-                                    return Err(ArrayError::Geometry(R::HEALTHY_ERR));
-                                };
-                                leases[k] = Some(d_lease);
-                            }
-                            let mut futs = [const { None }; DATA_IO_BATCH];
-                            for ((dst, lease), shard) in
-                                futs.iter_mut().zip(leases).zip(shard_chunk.iter_mut())
+                    for sp in &mut bufs.stored_parity {
+                        sp.set_len(span);
+                    }
+                    for po in &mut bufs.parity_out {
+                        po.set_len(span);
+                    }
+                    // Serialize against live RMW writes over the same parity bytes
+                    // so a check/rewrite never observes or clobbers a concurrent
+                    // write's parity delta.
+                    let _guard = self
+                        .locks
+                        .lock(self.lock_range(off, off + span as u64))
+                        .await;
+                    tok.ensure_current()?;
+                    if !self.can_consistency_sweep(R::ALLOWS_DEGRADED) {
+                        return Err(ArrayError::Geometry(R::HEALTHY_ERR));
+                    }
+
+                    let codeword_ok = if self.all_healthy() {
+                        let mut p_leases: [Option<HealthyParity<'_, D>>; MAX_PARITY] =
+                            [const { None }; MAX_PARITY];
+                        for (j, m) in self.parity.iter().enumerate() {
+                            let Some(p_lease) = m.as_healthy() else {
+                                return Err(ArrayError::Geometry(R::HEALTHY_ERR));
+                            };
+                            p_leases[j] = Some(p_lease);
+                        }
+
+                        // Concurrently read all `N` data shards and all `P` parity
+                        // shards (strictly drain-all; check `tok.ensure_current()`
+                        // around the batch, never cancelling an in-flight I/O).
+                        let (data_read_res, parity_read_res) = {
+                            let mut parity_futs = [const { None }; MAX_PARITY];
+                            for (j, (lease_slot, sp)) in p_leases[..p]
+                                .iter()
+                                .zip(bufs.stored_parity.iter_mut())
+                                .enumerate()
                             {
-                                if let Some(l) = lease {
-                                    *dst = Some(l.read_zero_extended(off, shard));
+                                if let Some(p_lease) = *lease_slot {
+                                    parity_futs[j] = Some(p_lease.read(off, sp));
                                 }
                             }
-                            let results = join_opt_array(futs).await;
-                            for res in results.into_iter().flatten() {
+                            let data_read_fut = async {
+                                for (data_chunk, shard_chunk) in self
+                                    .data
+                                    .chunks(DATA_IO_BATCH)
+                                    .zip(bufs.shards.chunks_mut(DATA_IO_BATCH))
+                                {
+                                    if !tok.is_current() {
+                                        return Err(ArrayError::Cancelled);
+                                    }
+                                    let mut leases = [const { None }; DATA_IO_BATCH];
+                                    for (k, disk) in data_chunk.iter().enumerate() {
+                                        let Some(d_lease) = disk.as_healthy() else {
+                                            return Err(ArrayError::Geometry(R::HEALTHY_ERR));
+                                        };
+                                        leases[k] = Some(d_lease);
+                                    }
+                                    let mut futs = [const { None }; DATA_IO_BATCH];
+                                    for ((dst, lease), shard) in
+                                        futs.iter_mut().zip(leases).zip(shard_chunk.iter_mut())
+                                    {
+                                        if let Some(l) = lease {
+                                            *dst = Some(l.read_zero_extended(off, shard));
+                                        }
+                                    }
+                                    let results = join_opt_array(futs).await;
+                                    for res in results.into_iter().flatten() {
+                                        res?;
+                                    }
+                                }
+                                Ok::<(), ArrayError>(())
+                            };
+                            join2(data_read_fut, join_opt_array(parity_futs)).await
+                        };
+                        tok.ensure_current()?;
+                        data_read_res?;
+                        for res in parity_read_res.into_iter().flatten() {
+                            res?;
+                        }
+
+                        if !self.all_healthy() {
+                            return Err(ArrayError::Geometry(R::HEALTHY_ERR));
+                        }
+
+                        let ok = self.verify_codeword_sync(&bufs.shards, &bufs.stored_parity)?;
+                        if !ok && R::REPAIRS_PARITY {
+                            log::warn!(
+                                "scrub: inconsistent stripe at offset {off} (len {span}); rewriting parity from data"
+                            );
+                            self.encode_parity(&bufs.shards, &mut bufs.parity_out)?;
+                            let mut write_futs = [const { None }; MAX_PARITY];
+                            for (j, slot) in p_leases[..p].iter().enumerate() {
+                                let Some(p_lease) = *slot else {
+                                    return Err(ArrayError::Geometry(R::HEALTHY_ERR));
+                                };
+                                if !p_lease.is_valid() {
+                                    return Err(ArrayError::Geometry(R::HEALTHY_ERR));
+                                }
+                                write_futs[j] = Some(p_lease.write(off, &bufs.parity_out[j]));
+                            }
+                            let write_results = join_opt_array(write_futs).await;
+                            tok.ensure_current()?;
+                            for res in write_results.into_iter().flatten() {
                                 res?;
                             }
                         }
-                        Ok::<(), ArrayError>(())
-                    };
-                    join2(data_read_fut, join_opt_array(parity_futs)).await
-                };
-                tok.ensure_current()?;
-                data_read_res?;
-                for res in parity_read_res.into_iter().flatten() {
-                    res?;
-                }
-
-                if !self.all_healthy() {
-                    return Err(ArrayError::Geometry(R::HEALTHY_ERR));
-                }
-
-                let codeword_ok = self.verify_codeword_sync(&bufs.shards, &bufs.stored_parity)?;
-
-                if codeword_ok {
-                    report.note_clean(span as u64);
-                } else {
-                    if R::REPAIRS_PARITY {
-                        log::warn!(
-                            "scrub: inconsistent stripe at offset {off} (len {span}); rewriting parity from data"
-                        );
-                        self.encode_parity(&bufs.shards, &mut bufs.parity_out)?;
-                        let mut write_futs = [const { None }; MAX_PARITY];
-                        for (j, slot) in p_leases[..p].iter().enumerate() {
-                            let Some(p_lease) = *slot else {
-                                return Err(ArrayError::Geometry(R::HEALTHY_ERR));
-                            };
-                            if !p_lease.is_valid() {
-                                return Err(ArrayError::Geometry(R::HEALTHY_ERR));
+                        ok
+                    } else {
+                        // Degraded read-only `verify`: reconstruct missing data
+                        // shards from surviving data + `missing_data` healthy
+                        // parities and check the remaining healthy parity
+                        // syndromes (`healthy_parity >= missing_data + 1`) with
+                        // strictly zero writes.
+                        debug_assert!(R::ALLOWS_DEGRADED && !R::REPAIRS_PARITY);
+                        let mut p_leases: [Option<HealthyParity<'_, D>>; MAX_PARITY] =
+                            [const { None }; MAX_PARITY];
+                        let mut parity_present = [false; MAX_PARITY];
+                        let mut healthy_p_count = 0usize;
+                        for (j, m) in self.parity.iter().enumerate() {
+                            if let Some(p_lease) = m.as_healthy() {
+                                p_leases[j] = Some(p_lease);
+                                parity_present[j] = true;
+                                healthy_p_count += 1;
                             }
-                            write_futs[j] = Some(p_lease.write(off, &bufs.parity_out[j]));
                         }
-                        let write_results = join_opt_array(write_futs).await;
+
+                        let mut data_present = [false; MAX_DATA_DISKS];
+                        let mut missing_at_off = 0usize;
+                        for (i, disk) in self.data.iter().enumerate() {
+                            if off >= disk.len() {
+                                bufs.shards[i].zero();
+                                data_present[i] = true;
+                            } else if !disk.healthy() {
+                                missing_at_off += 1;
+                            }
+                        }
+                        if healthy_p_count <= missing_at_off {
+                            return Err(ArrayError::Geometry(R::HEALTHY_ERR));
+                        }
+
+                        let (data_read_res, parity_read_res) = {
+                            let mut parity_futs = [const { None }; MAX_PARITY];
+                            for (j, (lease_slot, sp)) in p_leases[..p]
+                                .iter()
+                                .zip(bufs.stored_parity.iter_mut())
+                                .enumerate()
+                            {
+                                if let Some(p_lease) = *lease_slot {
+                                    parity_futs[j] = Some(p_lease.read(off, sp));
+                                }
+                            }
+                            let data_present_slice = &mut data_present[..n];
+                            let data_read_fut = async {
+                                for ((data_chunk, shard_chunk), present_chunk) in self
+                                    .data
+                                    .chunks(DATA_IO_BATCH)
+                                    .zip(bufs.shards.chunks_mut(DATA_IO_BATCH))
+                                    .zip(data_present_slice.chunks_mut(DATA_IO_BATCH))
+                                {
+                                    if !tok.is_current() {
+                                        return Err(ArrayError::Cancelled);
+                                    }
+                                    let mut futs = [const { None }; DATA_IO_BATCH];
+                                    for (k, ((disk, shard), &already_present)) in data_chunk
+                                        .iter()
+                                        .zip(shard_chunk.iter_mut())
+                                        .zip(present_chunk.iter())
+                                        .enumerate()
+                                    {
+                                        if !already_present
+                                            && let Some(l) = disk.as_healthy()
+                                        {
+                                            futs[k] = Some(l.read_zero_extended(off, shard));
+                                        }
+                                    }
+                                    let results = join_opt_array(futs).await;
+                                    for (k, res) in results.into_iter().enumerate() {
+                                        if let Some(res) = res {
+                                            res?;
+                                            present_chunk[k] = true;
+                                        }
+                                    }
+                                }
+                                Ok::<(), ArrayError>(())
+                            };
+                            join2(data_read_fut, join_opt_array(parity_futs)).await
+                        };
                         tok.ensure_current()?;
-                        for res in write_results.into_iter().flatten() {
+                        data_read_res?;
+                        for res in parity_read_res.into_iter().flatten() {
                             res?;
                         }
-                    } else {
-                        log::warn!(
-                            "verify: inconsistent stripe at offset {off} (len {span}, read-only)"
-                        );
-                    }
-                    report.note_mismatch(off, span as u64);
-                }
+                        if !self.can_consistency_sweep(true) {
+                            return Err(ArrayError::Geometry(R::HEALTHY_ERR));
+                        }
 
-                report.progress_mut().cursor += span as u64;
-                remaining = remaining.saturating_sub(span as u64);
-                tok.update_state(|st| *st = report.clone())?;
+                        self.verify_degraded_codeword_sync(
+                            &mut bufs.shards,
+                            &bufs.stored_parity,
+                            &data_present[..n],
+                            &parity_present[..p],
+                        )?
+                    };
+
+                    if codeword_ok {
+                        report.note_clean(span as u64);
+                    } else {
+                        if !R::REPAIRS_PARITY {
+                            log::warn!(
+                                "verify: inconsistent stripe at offset {off} (len {span}, read-only)"
+                            );
+                        }
+                        report.note_mismatch(off, span as u64);
+                    }
+
+                    report.progress_mut().cursor += span as u64;
+                    remaining = remaining.saturating_sub(span as u64);
+                    tok.update_state(|st| *st = report.clone())?;
+                }
             }
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = loop_res {
+            // Fatal device errors and geometry disqualifications (e.g. losing
+            // too many disks mid-sweep) abort the active sweep slot so a later
+            // sweep never resumes a stale cursor and skips `[0..cursor)`.
+            // Transient device errors preserve the slot so core-level callers
+            // can retry from the same offset.
+            if matches!(&err, ArrayError::Geometry(_))
+                || matches!(&err, ArrayError::Dev(d) if d.is_fatal())
+            {
+                step.abort_if_current();
+            }
+            return Err(err);
         }
 
         report.progress_mut().done = report.progress().cursor >= total;
@@ -579,6 +716,7 @@ impl<D: BlockDev> ArrayCore<D> {
                 let mut flush_futs = [const { None }; MAX_PARITY];
                 for (j, m) in self.parity.iter().enumerate() {
                     let Some(p_lease) = m.as_healthy() else {
+                        step.abort_if_current();
                         return Err(ArrayError::Geometry(R::HEALTHY_ERR));
                     };
                     flush_futs[j] = Some(p_lease.flush());
@@ -586,7 +724,12 @@ impl<D: BlockDev> ArrayCore<D> {
                 let flush_results = join_opt_array(flush_futs).await;
                 step.ensure_current()?;
                 for res in flush_results.into_iter().flatten() {
-                    res?;
+                    if let Err(e) = res {
+                        if e.is_fatal() {
+                            step.abort_if_current();
+                        }
+                        return Err(e.into());
+                    }
                 }
             }
             step.finish()?;

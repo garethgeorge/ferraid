@@ -307,14 +307,58 @@ pub fn cmd_pool_recover(
 pub fn cmd_disk_add(
     pool: &str,
     data: &[PathBuf],
+    parity: &[PathBuf],
     devices: &[PathBuf],
     scan_dir: Option<PathBuf>,
     run_dir: Option<&Path>,
     opts: &pool_admin::AddOptions,
     plan_args: PlanConfirmArgs,
 ) -> Result<CommandOutcome> {
+    use std::cell::RefCell;
+    use std::time::{Duration, Instant};
+
+    use ferraid_core::array::{OpKind, OpUnit, Progress};
+
     let run_dir = resolve_run_dir(run_dir);
     let members = locate_offline_members(pool, devices, scan_dir, opts.host_config_dir.as_deref())?;
+
+    let reporter_state: RefCell<Option<(String, crate::render::ProgressReporter, Instant)>> =
+        RefCell::new(None);
+    let emit_progress = opts.clear_mode == pool_admin::DataClearMode::Clear && !plan_args.json;
+    let progress_cb = |p: pool_admin::ClearProgress<'_>| {
+        if !emit_progress {
+            return;
+        }
+        let mut guard = reporter_state.borrow_mut();
+        let now = Instant::now();
+        let done = p.bytes_cleared >= p.total_bytes;
+        let switched = guard
+            .as_ref()
+            .is_some_and(|(cur_lbl, _, _)| cur_lbl != p.label);
+        if switched && let Some((_, mut prev, _)) = guard.take() {
+            prev.finish();
+        }
+        let is_new = guard.is_none();
+        let (_, rep, last_emit) = guard.get_or_insert_with(|| {
+            println!("clearing {} ({})...", p.label, p.path.display());
+            (
+                p.label.to_string(),
+                crate::render::ProgressReporter::with_style("clear", 1, plan_args.style),
+                now,
+            )
+        });
+        if is_new || done || last_emit.elapsed() >= Duration::from_millis(250) {
+            rep.update(Progress {
+                kind: OpKind::Rebuild,
+                unit: OpUnit::Bytes,
+                cursor: p.bytes_cleared,
+                total: p.total_bytes,
+                done,
+            });
+            *last_emit = now;
+        }
+    };
+
     let op = pool_admin::AddDisksOp {
         target: LocalPoolTarget {
             pool,
@@ -323,9 +367,14 @@ pub fn cmd_disk_add(
             run_dir: opts.run_dir.as_deref().or(Some(run_dir.as_path())),
         },
         new_data: data,
+        new_parity: parity,
         opts,
+        on_clear_progress: emit_progress.then_some(&progress_cb),
     };
-    run_offline_op(&op, plan_args, |report| {
+    let outcome = run_offline_op(&op, plan_args, |report| {
+        if let Some((_, mut rep, _)) = reporter_state.borrow_mut().take() {
+            rep.finish();
+        }
         let added: Vec<_> = report
             .added
             .iter()
@@ -344,24 +393,78 @@ pub fn cmd_disk_add(
             report.seqno
         );
         for (label, mguid, path) in &report.added {
+            let role_word = if label.starts_with("parity-") {
+                "parity"
+            } else {
+                "data"
+            };
             let _ = writeln!(
                 human,
-                "  added data disk {} ({}): guid {}",
+                "  added {role_word} disk {} ({}): guid {}",
                 label,
                 path.display(),
                 mguid
             );
         }
-        let _ = writeln!(
-            human,
-            "  {} parity disk(s) marked ALL-DIRTY ({} regions each)",
-            report.parity_marked, report.regions_to_sync
-        );
-        let _ = writeln!(
-            human,
-            "NOTE: adding a data disk changes the array geometry, so ALL existing parity is \
-             now invalid. The next `ferraid up` runs a FULL parity resync before serving IO."
-        );
+        if report.bytes_cleared > 0 {
+            let _ = writeln!(
+                human,
+                "  zero-filled {} of new data payload offline before config commit",
+                human_bytes(report.bytes_cleared)
+            );
+        }
+        match report.parity_resync_kind {
+            pool_admin::AddParityResyncKind::None => {
+                let _ = writeln!(
+                    human,
+                    "  existing parity disks remain clean (0 regions to resync)"
+                );
+            }
+            pool_admin::AddParityResyncKind::NewParityOnly => {
+                let _ = writeln!(
+                    human,
+                    "  {} newly added parity disk(s) initialized ALL-DIRTY ({} regions); \
+                     existing parity disks remain clean",
+                    report.new_parity_initialized, report.regions_to_sync
+                );
+                let _ = writeln!(
+                    human,
+                    "NOTE: the next `ferraid up` populates the new parity disk(s) without \
+                     rewriting already-clean existing parity."
+                );
+            }
+            pool_admin::AddParityResyncKind::TailOnly => {
+                let _ = writeln!(
+                    human,
+                    "  {} existing parity disk(s) marked dirty on expanded tail ({} region(s))",
+                    report.parity_marked, report.regions_to_sync
+                );
+                if report.new_parity_initialized > 0 {
+                    let _ = writeln!(
+                        human,
+                        "  {} newly added parity disk(s) initialized ALL-DIRTY",
+                        report.new_parity_initialized
+                    );
+                }
+                let _ = writeln!(
+                    human,
+                    "NOTE: existing parity prefix stays clean; the next `ferraid up` resyncs \
+                     only the expanded tail regions (plus any newly added parity)."
+                );
+            }
+            pool_admin::AddParityResyncKind::Full => {
+                let _ = writeln!(
+                    human,
+                    "  {} parity disk(s) marked ALL-DIRTY ({} regions each)",
+                    report.parity_marked, report.regions_to_sync
+                );
+                let _ = writeln!(
+                    human,
+                    "NOTE: adding a data disk changes the array geometry, so ALL existing parity is \
+                     now invalid. The next `ferraid up` runs a FULL parity resync before serving IO."
+                );
+            }
+        }
         CommandOutcome::ok(
             human,
             &serde_json::json!({
@@ -369,10 +472,16 @@ pub fn cmd_disk_add(
                 "config_seqno": report.seqno,
                 "added": added,
                 "parity_marked": report.parity_marked,
+                "new_parity_initialized": report.new_parity_initialized,
                 "regions_to_sync": report.regions_to_sync,
+                "bytes_cleared": report.bytes_cleared,
             }),
         )
-    })
+    });
+    if let Some((_, mut rep, _)) = reporter_state.borrow_mut().take() {
+        rep.finish();
+    }
+    outcome
 }
 
 // ---- `ferraid disk remove` -------------------------------------------------
@@ -1038,6 +1147,7 @@ mod tests {
             cmd_disk_add(
                 "beta",
                 std::slice::from_ref(&d1),
+                &[],
                 &devs_3,
                 None,
                 Some(&run_dir),

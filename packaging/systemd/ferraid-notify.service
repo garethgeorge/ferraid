@@ -1,0 +1,21 @@
+[Unit]
+Description=Ferraid pool health alert monitor
+Documentation=man:ferraid(8)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RuntimeDirectory=ferraid
+RuntimeDirectoryPreserve=yes
+EnvironmentFile=-/etc/default/ferraid
+# Set FERRAID_NOTIFY_CMD in /etc/default/ferraid; receives `ferraid status --all --plain`
+# on stdin plus FERRAID_NOTIFY_EVENT (alert|recovered) and FERRAID_STATUS_RC (0|1|2|3).
+ExecStart=:/bin/sh -eu -c '\
+  [ -n "${FERRAID_NOTIFY_CMD:-}" ] || exit 0; \
+  state=/run/ferraid/notify.state; \
+  prev=0; [ -r "$state" ] && read -r prev < "$state" || true; prev=${prev:-0}; \
+  rc=0; out=$(/usr/bin/ferraid status --all --plain 2>&1) || rc=$?; \
+  [ "$rc" = "$prev" ] && exit 0; \
+  if [ "$rc" -eq 0 ]; then event=recovered; else event=alert; fi; \
+  printf "%%s\n" "$out" | FERRAID_NOTIFY_EVENT="$event" FERRAID_STATUS_RC="$rc" /bin/sh -c "$FERRAID_NOTIFY_CMD"; \
+  printf "%%s\n" "$rc" > "$state.tmp" && mv -f "$state.tmp" "$state"'

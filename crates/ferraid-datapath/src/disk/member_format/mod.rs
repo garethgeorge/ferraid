@@ -48,8 +48,8 @@ pub use gpt_member::{
 #[cfg(any(test, feature = "test-utils"))]
 pub use gpt_member::{MemberGptLayout, find_member_gpt_layout};
 pub use intent::{
-    ensure_external_intent_file, format_host_intent_file, format_parity_intent, intent_params,
-    intent_params_with_epoch, open_parity_intent,
+    ensure_external_intent_file, format_host_intent_file, format_parity_intent,
+    format_parity_intent_with_dirty, intent_params, intent_params_with_epoch, open_parity_intent,
 };
 pub use spare::{PreparedSpareLayout, SparePrepSpec, prepare_spare_disk};
 pub use wipe::{WipeScope, wipe_member_slices_locked};

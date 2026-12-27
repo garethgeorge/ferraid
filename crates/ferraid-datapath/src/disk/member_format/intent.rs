@@ -49,6 +49,19 @@ pub async fn format_parity_intent<D: BlockDev>(
     Ok(log)
 }
 
+/// Create a fresh intent log in `window` pre-populated with an explicit set of
+/// `dirty_regions` (and `clean_shutdown = dirty.is_empty()`) in a single flush.
+/// Used when expanding an existing parity intent log's `region_count` so
+/// previously clean regions remain clean while expanded tail regions are
+/// immediately durable-dirty.
+pub async fn format_parity_intent_with_dirty<D: BlockDev>(
+    window: D,
+    iparams: &IntentParams,
+    dirty_regions: impl IntoIterator<Item = u64>,
+) -> Result<IntentLog<D>, IntentError> {
+    IntentLog::create_with_dirty_regions(window, iparams.clone(), dirty_regions).await
+}
+
 /// Ensure a daemon-owned host intent-log file exists with mode `0600` and is
 /// at least `min_len` bytes long (without truncating an already-large-enough
 /// existing file), creating ancestor directories with mode `0750`.

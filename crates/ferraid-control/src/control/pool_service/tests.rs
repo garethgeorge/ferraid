@@ -849,6 +849,7 @@ fn build_status_info_populates_telemetry_guest_hists_and_recent_events() {
             guest_telemetry: guest_telem,
         }],
         user_recovery_unavailable: false,
+        last_sweep: None,
     };
     let peek = PeekHandle::new(snap);
     for g in 1..=15u64 {

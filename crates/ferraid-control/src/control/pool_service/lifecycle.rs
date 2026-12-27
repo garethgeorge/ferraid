@@ -282,6 +282,7 @@ pub fn build_status_info(peek: &PeekHandle) -> StatusInfo {
         disk_os,
         vdevs,
         recent_events: peek.recent_events(RECENT_EVENTS_COUNT),
+        last_sweep: snap.last_sweep.clone(),
     }
 }
 

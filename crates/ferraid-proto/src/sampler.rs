@@ -496,6 +496,7 @@ mod tests {
             disk_os: vec![DiskOsSnapshot::default(); 2],
             vdevs: Vec::new(),
             recent_events: Vec::new(),
+            last_sweep: None,
         }
     }
 

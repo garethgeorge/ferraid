@@ -1,0 +1,11 @@
+[Unit]
+Description=Ferraid scheduled parity verify for pool %i
+Documentation=man:ferraid(8)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+EnvironmentFile=-/etc/default/ferraid
+ExecStart=/usr/bin/ferraid scrub --verify-only %i

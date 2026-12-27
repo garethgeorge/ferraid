@@ -1006,10 +1006,71 @@ impl ArrayStatus {
     }
 }
 
+/// Minimal persisted summary of the most recently completed `scrub` or
+/// `verify` sweep, stored off-array in `<intent_dir>/<pool_guid_hex>/last_sweep.json`
+/// (never inside `ConfigPage`) so operators retain last-sweep visibility across
+/// daemon restarts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastSweepSummary {
+    /// Which consistency sweep ran (`OpKind::Scrub` or `OpKind::Verify`).
+    pub op: OpKind,
+    /// Unix timestamp in milliseconds when the sweep completed.
+    pub finished_at_unix_ms: u64,
+    /// Wall-clock duration of the sweep in milliseconds.
+    #[serde(default)]
+    pub duration_ms: u64,
+    /// Codeword-consistent bytes checked.
+    pub clean_bytes: u64,
+    /// Inconsistent bytes observed (`verify`: `mismatched_bytes`; `scrub`: `0`).
+    #[serde(default)]
+    pub mismatched_bytes: u64,
+    /// Number of inconsistent sweep chunks repaired (`scrub`: `repaired_parity`; `verify`: `0`).
+    #[serde(default)]
+    pub repaired_parity: u64,
+    /// Total inconsistent bytes repaired (`scrub`: `repaired_bytes`; `verify`: `0`).
+    #[serde(default)]
+    pub repaired_bytes: u64,
+    /// Terminal state (`Succeeded`, `Cancelled`, `Interrupted`, `Failed`).
+    pub terminal: JobTerminalState,
+}
+
+impl LastSweepSummary {
+    /// Extract a persisted summary from a completed `Scrub` or `Verify` job.
+    /// Returns `None` for other job kinds (`Rebuild`, `Recovery`, `IdleClear`).
+    pub fn from_completed_job(job: &CompletedJob) -> Option<Self> {
+        match &job.outcome {
+            JobOutcome::Scrub { report } => Some(Self {
+                op: OpKind::Scrub,
+                finished_at_unix_ms: job.finished_at_unix_ms,
+                duration_ms: job.duration_ms,
+                clean_bytes: report.clean_bytes,
+                mismatched_bytes: 0,
+                repaired_parity: report.repaired_parity,
+                repaired_bytes: report.repaired_bytes,
+                terminal: job.terminal.clone(),
+            }),
+            JobOutcome::Verify { report } => Some(Self {
+                op: OpKind::Verify,
+                finished_at_unix_ms: job.finished_at_unix_ms,
+                duration_ms: job.duration_ms,
+                clean_bytes: report.clean_bytes,
+                mismatched_bytes: report.mismatched_bytes,
+                repaired_parity: 0,
+                repaired_bytes: 0,
+                terminal: job.terminal.clone(),
+            }),
+            JobOutcome::Rebuild { .. }
+            | JobOutcome::Recovery { .. }
+            | JobOutcome::IdleClear { .. } => None,
+        }
+    }
+}
+
 /// Complete daemon/pool status snapshot returned by `RpcRequest::Status`:
 /// embeds [`ArrayStatus`] verbatim plus worker process identity, cumulative
 /// per-member OS latency snapshots, published vdev status + mounts + cumulative
-/// guest latency histograms, and the most recent events.
+/// guest latency histograms, the most recent events, and optional persisted
+/// last scrub/verify summary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusInfo {
     /// Daemon binary version.
@@ -1035,6 +1096,10 @@ pub struct StatusInfo {
     /// Up to the 10 most recent [`ArrayEvent`]s for zero-round-trip rendering.
     #[serde(default)]
     pub recent_events: Vec<ArrayEvent>,
+    /// Last completed `scrub` or `verify` summary persisted off-array in
+    /// `<intent_dir>/<pool_guid_hex>/last_sweep.json` (survives restarts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sweep: Option<LastSweepSummary>,
 }
 
 #[cfg(test)]
@@ -1089,6 +1154,7 @@ mod tests {
                     },
                     clean_bytes: seq * 4096,
                     repaired_parity: 0,
+                    repaired_bytes: 0,
                     repairs: Default::default(),
                     aborted,
                 },
@@ -1646,5 +1712,41 @@ mod tests {
         });
         let st: ArrayStatus = serde_json::from_value(no_pcover).unwrap();
         assert_eq!(st.parity_cover, 0);
+    }
+
+    #[test]
+    fn last_sweep_summary_extracts_scrub_and_verify_and_roundtrips() {
+        let mut scrub_job = mk_scrub(4, JobTerminalState::Succeeded);
+        if let JobOutcome::Scrub { ref mut report } = scrub_job.outcome {
+            report.repaired_parity = 2;
+            report.repaired_bytes = 8192;
+        }
+        let s = LastSweepSummary::from_completed_job(&scrub_job).expect("scrub summary");
+        assert_eq!(s.op, OpKind::Scrub);
+        assert_eq!(s.finished_at_unix_ms, scrub_job.finished_at_unix_ms);
+        assert_eq!(s.clean_bytes, 4 * 4096);
+        assert_eq!(s.repaired_parity, 2);
+        assert_eq!(s.repaired_bytes, 8192);
+        assert_eq!(s.mismatched_bytes, 0);
+        assert_eq!(s.terminal, JobTerminalState::Succeeded);
+        let raw = serde_json::to_string(&s).unwrap();
+        assert_eq!(serde_json::from_str::<LastSweepSummary>(&raw).unwrap(), s);
+
+        let verify_job = mk_verify(8192, JobTerminalState::Succeeded);
+        let v = LastSweepSummary::from_completed_job(&verify_job).expect("verify summary");
+        assert_eq!(v.op, OpKind::Verify);
+        assert_eq!(v.mismatched_bytes, 8192);
+        assert_eq!(v.repaired_parity, 0);
+        assert_eq!(v.repaired_bytes, 0);
+
+        assert_eq!(
+            LastSweepSummary::from_completed_job(&mk_rebuild(4096, JobTerminalState::Succeeded)),
+            None
+        );
+        assert_eq!(LastSweepSummary::from_completed_job(&mk_recovery(0)), None);
+        assert_eq!(
+            LastSweepSummary::from_completed_job(&mk_idle_clear(1, JobTerminalState::Succeeded)),
+            None
+        );
     }
 }

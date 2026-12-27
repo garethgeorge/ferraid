@@ -44,6 +44,14 @@ fn intent_error_policy_parser()
 
 // ---- Shared clap argument groups -----------------------------------------
 
+/// Output format for `ferraid status` (`--json` remains supported independently).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum StatusFormat {
+    #[default]
+    Human,
+    Prometheus,
+}
+
 /// Global output-formatting options (`--json`, `--plain`, `--color`),
 /// accepted before or after any subcommand (`P1-15`).
 #[derive(Args, Debug, Clone, Copy, Default)]
@@ -192,6 +200,9 @@ pub enum Command {
         /// Optional device directory to scan for foreign/unregistered pools.
         #[arg(long)]
         scan_dir: Option<PathBuf>,
+        /// Output format (`human` or `prometheus`; mutually exclusive with `--json`).
+        #[arg(long, value_enum, conflicts_with = "json")]
+        format: Option<StatusFormat>,
     },
 
     /// Interactive full-screen live dashboard (real-time IO graphs, latency, jobs, drill-down).
@@ -479,13 +490,16 @@ pub enum DiskCommand {
         confirm: ConfirmArgs,
     },
 
-    /// Offline: grow a stopped pool by adding one or more data disks.
+    /// Offline: grow a stopped pool by adding one or more data and/or parity disks.
     #[command(after_help = DISK_DISCOVERY_HELP)]
     Add {
         pool: String,
         /// New data disk device path (repeatable).
-        #[arg(long, required = true)]
+        #[arg(long, required_unless_present = "parity")]
         data: Vec<PathBuf>,
+        /// New parity disk device path (repeatable; allocates next unused P/Q/R slot up to 3 total).
+        #[arg(long, required_unless_present = "data")]
+        parity: Vec<PathBuf>,
         /// Existing member device paths (repeatable; skips scanning).
         #[arg(long)]
         device: Vec<PathBuf>,
@@ -493,9 +507,15 @@ pub enum DiskCommand {
         #[arg(long)]
         scan_dir: Option<PathBuf>,
         /// Keep existing data on pre-populated new data disks.
-        #[arg(long, conflicts_with = "force")]
+        #[arg(long, conflicts_with_all = ["force", "clear", "precleared"])]
         keep_existing_data: bool,
-        /// Overwrite existing foreign signatures on new data disks.
+        /// Offline zero-fill new data disk payload before config commit so existing parity stays valid.
+        #[arg(long, conflicts_with_all = ["keep_existing_data", "precleared"])]
+        clear: bool,
+        /// Skip zeroing new data disks (caller asserts all payload bytes are already zero; un-zeroed bytes invalidate parity).
+        #[arg(long, conflicts_with_all = ["keep_existing_data", "clear"])]
+        precleared: bool,
+        /// Overwrite existing foreign signatures on new disks.
         #[arg(long, conflicts_with = "keep_existing_data")]
         force: bool,
         /// Override directory for external write-intent logs.
@@ -724,12 +744,14 @@ fn dispatch_inner(
             all,
             scan_disks,
             scan_dir,
-        } => crate::cli_control::cmd_status(
+            format,
+        } => crate::cli_control::cmd_status_formatted(
             pool.as_deref(),
             all,
             scan_disks,
             output.plain,
             output.color,
+            format.unwrap_or_default(),
             scan_dir.as_deref(),
             run_dir.as_deref(),
             host_config_dir.as_deref(),
@@ -1006,9 +1028,12 @@ fn dispatch_inner(
             DiskCommand::Add {
                 pool,
                 data,
+                parity,
                 device,
                 scan_dir,
                 keep_existing_data,
+                clear,
+                precleared,
                 force,
                 intent_log_dir,
                 confirm,
@@ -1018,8 +1043,16 @@ fn dispatch_inner(
                 } else {
                     DataInitMode::Fresh
                 };
+                let clear_mode = if clear {
+                    ferraid_control::admin::pool_admin::DataClearMode::Clear
+                } else if precleared {
+                    ferraid_control::admin::pool_admin::DataClearMode::Precleared
+                } else {
+                    ferraid_control::admin::pool_admin::DataClearMode::Resync
+                };
                 let opts = ferraid_control::admin::pool_admin::AddOptions {
                     data_init,
+                    clear_mode,
                     force,
                     host_config_dir,
                     intent_log_dir,
@@ -1028,6 +1061,7 @@ fn dispatch_inner(
                 crate::cli_offline::cmd_disk_add(
                     &pool,
                     &data,
+                    &parity,
                     &device,
                     scan_dir,
                     run_dir.as_deref(),
@@ -2066,6 +2100,146 @@ mod tests {
             tmp.path()
                 .join("etc/systemd/system/ferraid@.service")
                 .is_file()
+        );
+    }
+
+    #[test]
+    fn parse_disk_add_parity_clear_precleared_and_status_format_prometheus() {
+        // 1. `ferraid disk add --parity <dev>` without `--data`
+        let add_par = Cli::try_parse_from([
+            "ferraid", "disk", "add", "tank", "--parity", "/dev/sdd", "--yes",
+        ])
+        .unwrap();
+        match add_par.command {
+            Command::Disk {
+                action:
+                    DiskCommand::Add {
+                        pool,
+                        data,
+                        parity,
+                        clear,
+                        precleared,
+                        keep_existing_data,
+                        ..
+                    },
+            } => {
+                assert_eq!(pool, "tank");
+                assert!(data.is_empty());
+                assert_eq!(parity, vec![PathBuf::from("/dev/sdd")]);
+                assert!(!clear && !precleared && !keep_existing_data);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // 2. `ferraid disk add --data <dev> --clear` and `--precleared`
+        let add_clear = Cli::try_parse_from([
+            "ferraid", "disk", "add", "tank", "--data", "/dev/sde", "--clear", "--yes",
+        ])
+        .unwrap();
+        assert!(matches!(
+            add_clear.command,
+            Command::Disk {
+                action: DiskCommand::Add {
+                    clear: true,
+                    precleared: false,
+                    ..
+                }
+            }
+        ));
+        let add_pre = Cli::try_parse_from([
+            "ferraid",
+            "disk",
+            "add",
+            "tank",
+            "--data",
+            "/dev/sde",
+            "--precleared",
+            "--yes",
+        ])
+        .unwrap();
+        assert!(matches!(
+            add_pre.command,
+            Command::Disk {
+                action: DiskCommand::Add {
+                    clear: false,
+                    precleared: true,
+                    ..
+                }
+            }
+        ));
+
+        // Conflicting / missing combinations rejected by clap.
+        assert!(Cli::try_parse_from(["ferraid", "disk", "add", "tank"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "ferraid",
+                "disk",
+                "add",
+                "tank",
+                "--data",
+                "/dev/sde",
+                "--clear",
+                "--precleared",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "ferraid",
+                "disk",
+                "add",
+                "tank",
+                "--data",
+                "/dev/sde",
+                "--keep-existing-data",
+                "--precleared",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "ferraid",
+                "disk",
+                "add",
+                "tank",
+                "--data",
+                "/dev/sde",
+                "--keep-existing-data",
+                "--clear",
+            ])
+            .is_err()
+        );
+
+        // 3. `ferraid status --format prometheus` (sole pool, named pool, `--all`)
+        //    and mutual exclusion with `--json` while keeping `--json` untouched.
+        let st_prom = Cli::try_parse_from(["ferraid", "status", "--format", "prometheus"]).unwrap();
+        assert!(matches!(
+            st_prom.command,
+            Command::Status {
+                pool: None,
+                all: false,
+                format: Some(StatusFormat::Prometheus),
+                ..
+            }
+        ));
+        let st_all_prom =
+            Cli::try_parse_from(["ferraid", "status", "--all", "--format", "prometheus"]).unwrap();
+        assert!(matches!(
+            st_all_prom.command,
+            Command::Status {
+                all: true,
+                format: Some(StatusFormat::Prometheus),
+                ..
+            }
+        ));
+        let st_json = Cli::try_parse_from(["ferraid", "status", "--json"]).unwrap();
+        assert!(st_json.output.json);
+        assert!(matches!(
+            st_json.command,
+            Command::Status { format: None, .. }
+        ));
+        assert!(
+            Cli::try_parse_from(["ferraid", "status", "--format", "prometheus", "--json"]).is_err()
         );
     }
 }

@@ -280,14 +280,40 @@ impl ParityCode {
     ///
     /// Both `data` and `parity` may appear in any order. Accumulates all byte
     /// differences without short-circuiting. Performs zero heap allocations in
-    /// steady state (reuses `self.scratch[0]`).
+    /// steady state (reuses `self.scratch[..parity.len()]`).
     pub fn verify(
         &mut self,
         data: &[DataShard<'_>],
         parity: &[ParityShard<'_>],
     ) -> Result<bool, ParityError> {
+        self.verify_impl(data, parity, true)
+    }
+
+    /// Re-encode `data` and compare against a non-empty subset of configured
+    /// `parity` shards, returning `true` when every supplied parity shard is
+    /// consistent. Used by degraded read-only `verify` sweeps (`healthy_parity >=
+    /// missing_data + 1`).
+    ///
+    /// Both `data` and `parity` may appear in any order. Every configured data
+    /// shard must be present; `parity` must be non-empty with no duplicates or
+    /// unconfigured kinds. Performs zero heap allocations in steady state
+    /// (reuses `self.scratch[..parity.len()]`).
+    pub fn verify_subset(
+        &mut self,
+        data: &[DataShard<'_>],
+        parity: &[ParityShard<'_>],
+    ) -> Result<bool, ParityError> {
+        self.verify_impl(data, parity, false)
+    }
+
+    fn verify_impl(
+        &mut self,
+        data: &[DataShard<'_>],
+        parity: &[ParityShard<'_>],
+        require_full_parity: bool,
+    ) -> Result<bool, ParityError> {
         self.validate_data_shards(data)?;
-        self.validate_parity_kinds(parity.iter().map(|p| p.kind))?;
+        self.validate_parity_kinds_impl(parity.iter().map(|p| p.kind), require_full_parity)?;
         let shard_bytes = validate_shard_lengths(
             data[0].bytes.len(),
             data.iter()
@@ -481,6 +507,14 @@ impl ParityCode {
         &self,
         kinds: impl Iterator<Item = ParityKind>,
     ) -> Result<(), ParityError> {
+        self.validate_parity_kinds_impl(kinds, true)
+    }
+
+    fn validate_parity_kinds_impl(
+        &self,
+        kinds: impl Iterator<Item = ParityKind>,
+        require_full_parity: bool,
+    ) -> Result<(), ParityError> {
         let mut seen = 0u8;
         for kind in kinds {
             let id = ShardId::Parity(kind);
@@ -491,7 +525,12 @@ impl ParityCode {
                 return Err(ParityError::DuplicateShard { id });
             }
         }
-        if seen != self.parity_mask {
+        let valid = if require_full_parity {
+            seen == self.parity_mask
+        } else {
+            seen != 0
+        };
+        if !valid {
             return Err(ParityError::IncompleteShardSet);
         }
         Ok(())
@@ -1239,5 +1278,77 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn verify_subset_checks_non_empty_parity_subsets_and_rejects_invalid() {
+        let d_slots = [DataSlot::new(0).unwrap(), DataSlot::new(3).unwrap()];
+        let mut pc = ParityCode::with_slots(&d_slots, &[ParityKind::P, ParityKind::Q]).unwrap();
+        let len = FUSE_CHUNK_BYTES + 128;
+        let d0: Vec<u8> = (0..len)
+            .map(|i| (i.wrapping_mul(17) ^ 0x5A) as u8)
+            .collect();
+        let d1: Vec<u8> = (0..len)
+            .map(|i| (i.wrapping_mul(29) ^ 0xA3) as u8)
+            .collect();
+        let ds = [
+            DataShard::new(d_slots[0], &d0),
+            DataShard::new(d_slots[1], &d1),
+        ];
+        let mut p_buf = vec![0u8; len];
+        let mut q_buf = vec![0u8; len];
+        pc.encode(
+            &ds,
+            &mut [
+                ParityShardMut::new(ParityKind::P, &mut p_buf),
+                ParityShardMut::new(ParityKind::Q, &mut q_buf),
+            ],
+        )
+        .unwrap();
+
+        // Single-parity subsets match cleanly even if the other parity is omitted.
+        assert!(
+            pc.verify_subset(&ds, &[ParityShard::new(ParityKind::P, &p_buf)])
+                .unwrap()
+        );
+        assert!(
+            pc.verify_subset(&ds, &[ParityShard::new(ParityKind::Q, &q_buf)])
+                .unwrap()
+        );
+
+        // Flip a bit in Q: subset [Q] catches it while subset [P] still passes.
+        q_buf[len - 1] ^= 0x04;
+        assert!(
+            pc.verify_subset(&ds, &[ParityShard::new(ParityKind::P, &p_buf)])
+                .unwrap()
+        );
+        assert!(
+            !pc.verify_subset(&ds, &[ParityShard::new(ParityKind::Q, &q_buf)])
+                .unwrap()
+        );
+
+        // Empty, duplicate, and unconfigured parity subsets are rejected cleanly.
+        assert_eq!(
+            pc.verify_subset(&ds, &[]),
+            Err(ParityError::IncompleteShardSet)
+        );
+        assert_eq!(
+            pc.verify_subset(
+                &ds,
+                &[
+                    ParityShard::new(ParityKind::P, &p_buf),
+                    ParityShard::new(ParityKind::P, &p_buf),
+                ]
+            ),
+            Err(ParityError::DuplicateShard {
+                id: ShardId::Parity(ParityKind::P)
+            })
+        );
+        assert_eq!(
+            pc.verify_subset(&ds, &[ParityShard::new(ParityKind::R, &q_buf)]),
+            Err(ParityError::UnknownShard {
+                id: ShardId::Parity(ParityKind::R)
+            })
+        );
     }
 }

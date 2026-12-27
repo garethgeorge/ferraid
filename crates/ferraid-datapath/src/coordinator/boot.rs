@@ -25,7 +25,7 @@ use ferraid_core::meta::{
 };
 use ferraid_core::parity::{DataSlot, ParityKind};
 use ferraid_core::rebuild_state::{RebuildResumeDecision, compute_resume_plan};
-use ferraid_proto::status::FailureReason;
+use ferraid_proto::status::{FailureReason, LastSweepSummary};
 use ferraid_proto::telemetry::IoClass;
 
 use super::BootContext;
@@ -39,6 +39,7 @@ use crate::disk::assemble::{
 };
 use crate::disk::device::AccessMode;
 use crate::disk::host_config::pool_intent_path;
+use crate::disk::last_sweep::{last_sweep_path, read_last_sweep};
 use crate::disk::member_format::{
     ensure_external_intent_file, format_parity_intent, intent_params_with_epoch, open_parity_intent,
 };
@@ -424,6 +425,7 @@ pub(super) struct BootAssembly {
     pub(super) info: AssembledInfo,
     pub(super) dev_telemetry: Rc<RefCell<BTreeMap<DiskRef, Arc<AtomicDiskTelemetry>>>>,
     pub(super) resume_rebuild: Option<MatchedResumeSpare>,
+    pub(super) last_sweep: Option<LastSweepSummary>,
 }
 
 /// Generate a random non-zero per-boot identifier from `getrandom(2)` so
@@ -1289,6 +1291,17 @@ pub(super) fn assemble_core(
         DEFAULT_REBUILD_CHECKPOINT_INTERVAL_SECS,
         1,
     ));
+    let last_sweep = {
+        let sweep_path = last_sweep_path(&assembly.intent_log_dir, &array_guid.to_hex());
+        match read_last_sweep(&sweep_path) {
+            Ok(opt) => opt,
+            Err(e) => {
+                log::warn!("failed to read {}: {e:#}", sweep_path.display());
+                None
+            }
+        }
+    };
+
     let boot_ctx = BootContext {
         array_guid,
         boot_id,
@@ -1322,6 +1335,7 @@ pub(super) fn assemble_core(
         info,
         dev_telemetry,
         resume_rebuild,
+        last_sweep,
     })
 }
 

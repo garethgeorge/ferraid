@@ -171,12 +171,17 @@ impl PlannedMemberLayout {
         match self {
             Self::ZeroTouch(z) => zero_touch_usable_bytes(z.usable_bytes, role, io_align),
             Self::GptFormat(p) => {
+                let aligned = if role == MemberRole::Parity {
+                    p.usable_bytes - (p.usable_bytes % io_align)
+                } else {
+                    p.usable_bytes
+                };
                 ensure!(
-                    p.usable_bytes > 0,
+                    aligned > 0,
                     "member usable capacity ({} bytes) is smaller than pool io_align ({io_align} bytes)",
                     p.usable_bytes
                 );
-                Ok(p.usable_bytes)
+                Ok(aligned)
             }
         }
     }
@@ -244,6 +249,18 @@ pub(crate) fn open_exclusive_members(
     config_placement: ConfigPlacement,
     data_init: DataInitMode,
 ) -> Result<Vec<AnyExclusiveBacking>> {
+    open_exclusive_members_with_clear(targets, config_placement, data_init, false)
+}
+
+/// Like [`open_exclusive_members`], optionally opening fresh data members
+/// `ReadWrite` even when they are `--host-only-config` kernel partition nodes
+/// (required for `disk add --data --clear` offline payload zeroing).
+pub(crate) fn open_exclusive_members_with_clear(
+    targets: &[(MemberRole, String, &Path)],
+    config_placement: ConfigPlacement,
+    data_init: DataInitMode,
+    clear_data: bool,
+) -> Result<Vec<AnyExclusiveBacking>> {
     let mut out = Vec::with_capacity(targets.len());
     let has_disk_config = config_placement.has_disk_config();
     for (role, label, path) in targets {
@@ -258,7 +275,8 @@ pub(crate) fn open_exclusive_members(
                 path.display(),
             );
         }
-        let zero_touch = adopt_role || (!has_disk_config && is_part);
+        let needs_rw_for_clear = *role == MemberRole::Data && clear_data && !adopt_role;
+        let zero_touch = adopt_role || (!has_disk_config && is_part && !needs_rw_for_clear);
         let ctx = || {
             format!(
                 "pre-flight check failed for {rname} disk {label} ({})",
@@ -516,6 +534,7 @@ pub(crate) fn reject_unplanned_outcomes(planned: &PlannedTargets) -> Result<()> 
 /// Result of committing a planned member via [`commit_planned_member`].
 pub(crate) struct CommittedMemberDisk {
     pub(crate) member: MemberMeta,
+    pub(crate) payload_start: u64,
     pub(crate) meta_bytes: u64,
     pub(crate) meta_slice: Option<(MetaPartUuid, FileDev)>,
     pub(crate) lock: AnyExclusiveBacking,
@@ -574,15 +593,21 @@ pub(crate) fn commit_planned_member(
                 }
                 None => None,
             };
-            let member = build_member_meta(
-                role,
-                slot,
-                fmt.part_uuid,
-                fmt.usable_bytes,
-                fmt.meta_part_uuid,
-            )?;
+            let usable_bytes = if role == MemberRole::Parity {
+                fmt.usable_bytes - (fmt.usable_bytes % io_align)
+            } else {
+                fmt.usable_bytes
+            };
+            ensure!(
+                usable_bytes > 0,
+                "member usable capacity ({} bytes) is smaller than pool io_align ({io_align} bytes)",
+                fmt.usable_bytes
+            );
+            let member =
+                build_member_meta(role, slot, fmt.part_uuid, usable_bytes, fmt.meta_part_uuid)?;
             Ok(CommittedMemberDisk {
                 member,
+                payload_start: fmt.payload_start,
                 meta_bytes,
                 meta_slice,
                 lock: lock.into(),
@@ -594,6 +619,24 @@ pub(crate) fn commit_planned_member(
             let member = build_member_meta(role, slot, probed.part_uuid, usable_bytes, None)?;
             Ok(CommittedMemberDisk {
                 member,
+                payload_start: 0,
+                meta_bytes: 0,
+                meta_slice: None,
+                lock: lock.into(),
+                wrote_block_gpt: false,
+            })
+        }
+        (AnyExclusiveBacking::Rw(lock), PlannedMemberLayout::ZeroTouch(probed))
+            if role == MemberRole::Data =>
+        {
+            // `--host-only-config` partition leaf opened ReadWrite solely so
+            // `disk add --data --clear` can zero-fill `[0..usable_bytes)`
+            // without touching the parent GPT.
+            let usable_bytes = zero_touch_usable_bytes(probed.usable_bytes, role, io_align)?;
+            let member = build_member_meta(role, slot, probed.part_uuid, usable_bytes, None)?;
+            Ok(CommittedMemberDisk {
+                member,
+                payload_start: 0,
                 meta_bytes: 0,
                 meta_slice: None,
                 lock: lock.into(),

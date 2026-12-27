@@ -90,6 +90,14 @@ Installable unit and udev templates live in `packaging/`:
   runs `/usr/bin/ferraid serve %i` (where `%i` is the canonical 128-bit pool
   GUID: 32 hex chars or 36-char UUID) with `Type=notify`, `WatchdogSec=30s`,
   and `KillMode=process`.
+- [`packaging/systemd/ferraid-scrub@.service`](packaging/systemd/ferraid-scrub@.service)
+  & [`ferraid-scrub@.timer`](packaging/systemd/ferraid-scrub@.timer) — monthly
+  low-priority `ferraid scrub --verify-only %i`.
+- [`packaging/systemd/ferraid-notify.service`](packaging/systemd/ferraid-notify.service)
+  & [`ferraid-notify.timer`](packaging/systemd/ferraid-notify.timer) — 5-minute
+  health monitor executing `FERRAID_NOTIFY_CMD` (`/etc/default/ferraid`) on
+  `ferraid status --all --plain` exit-code transitions with debounced
+  `/run/ferraid/notify.state`.
 - [`packaging/udev/90-ferraid.rules`](packaging/udev/90-ferraid.rules) — calls
   `/usr/bin/ferraid internal udev-link %k` to populate stable
   `/dev/disk/by-ferraid/<pool>/<member>` symlinks.
@@ -330,9 +338,12 @@ Stop the pool first (`umount ... && ferraid down tank`) before running offline
 structural commands:
 
 ```sh
-# Add one or more data disks (marks parity intent logs all-dirty;
-# next `ferraid up` performs a full parity resync)
-ferraid disk add tank --data /dev/disk/by-id/ata-DATA_C
+# Add one or more data disks (`--clear` zeroes payload offline before commit to
+# avoid full parity resync when within existing parity_cover; `--precleared`
+# skips zeroing; neither flag marks parity all-dirty for full resync)
+ferraid disk add tank --data /dev/disk/by-id/ata-DATA_C --clear
+# Or upgrade parity redundancy (P -> P+Q -> P+Q+R; marks only new parity dirty)
+ferraid disk add tank --parity /dev/disk/by-id/ata-PARITY_1
 # Use --keep-existing-data for a pre-populated disk or --force to wipe signatures
 
 # Remove a parity member or an already-failed member
@@ -380,7 +391,7 @@ mount -o ro /dev/disk/by-id/ata-DATA_A-part1 /mnt/inspect
 | `ferraid up <pool> [--foreground]` | lifecycle | Start a pool via `ferraid@.service` or in-process |
 | `ferraid serve <pool_guid>` | daemon | Systemd template unit worker (canonical 32-hex / UUID GUID) |
 | `ferraid down <pool> [--force]` | lifecycle | Mount-aware phased stop (exits `3` if mounted unless `--force`) |
-| `ferraid status [pool] [--all] [--scan-disks]` | read-only | One-shot status snapshot (alias `st`; exits `0`/`1`/`2`/`3`) |
+| `ferraid status [pool] [--all] [--scan-disks]` | read-only | One-shot status snapshot (alias `st`; `--format prometheus` for OpenMetrics; exits `0`/`1`/`2`/`3`) |
 | `ferraid top [pool] [--interval N]` | interactive | Live `ratatui` dashboard (graphs, latency, events, jobs) |
 | `ferraid events [pool] [--follow]` | read-only | Show or tail the pool's bounded event ring |
 | `ferraid scrub [pool] [--verify-only] [--no-wait]` | online | Scrub (rewrite parity from data) or read-only verify |
@@ -388,7 +399,7 @@ mount -o ro /dev/disk/by-id/ata-DATA_A-part1 /mnt/inspect
 | `ferraid disk fail <pool> <disk>` | online | Administratively fail a member (R/W continues via parity while covered) |
 | `ferraid disk replace <pool> <old> <new_dev>` | online | Replace failed member with checkpointed background rebuild |
 | `ferraid disk reattach <pool> <disk>` | online | Rebuild failed member onto its own recorded device |
-| `ferraid disk add <pool> --data <dev>` | offline | Grow pool by adding data disk(s) (triggers full resync) |
+| `ferraid disk add <pool> --data <dev>` | offline | Grow pool (`--clear`/`--precleared` avoids full resync within `parity_cover`) or add parity (`--parity <dev>`, up to `P+Q+R`) |
 | `ferraid disk remove <pool> <disk> [--wipe-metadata]` | offline | Remove a parity or failed member (triggers full resync) |
 | `ferraid disk wipe <dev>... --confirm-pool <pool>` | offline | Safely erase ferraid metadata from stopped member(s) |
 | `ferraid disk rebind <pool> <disk> <dev>` | offline | Rebind a member identity in a stopped pool |
@@ -403,10 +414,14 @@ mount -o ro /dev/disk/by-id/ata-DATA_A-part1 /mnt/inspect
 - **No silent-corruption / bit-rot attribution.** There are no per-block data
   checksums. Scrub detects parity mismatches and rewrites parity from data, so
   silently corrupted data is treated as truth.
-- **Offline grow/shrink with full resync.** `ferraid disk add` and
-  `ferraid disk remove` require the pool to be stopped and mark parity intent
-  logs all-dirty before committing, causing a full parity resync on the next
-  `ferraid up`.
+- **Offline grow/shrink.** `ferraid disk add` and `ferraid disk remove`
+  require the pool to be stopped. Default `disk add --data` and `disk remove`
+  mark surviving parity intent logs all-dirty for a full resync on next
+  `ferraid up`; `disk add --data --clear` (or `--precleared`) keeps existing
+  parity clean when `new_usable_bytes <= old_parity_cover` (marking only tail
+  regions dirty when expanding `parity_cover`), and `disk add --parity` marks
+  only the new parity all-dirty (boot recovery union-recomputes dirty regions
+  across writable parities from ground-truth data).
 - **No discard/TRIM passthrough** on array `ublk` vdevs.
 - **Removed parity disks retain ferraid metadata** until wiped via
   `--wipe-metadata` or `ferraid disk wipe`.

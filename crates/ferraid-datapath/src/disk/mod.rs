@@ -6,6 +6,7 @@ pub mod gpt;
 pub mod host_config;
 pub mod identity_bind;
 pub mod intent_resolve;
+pub mod last_sweep;
 pub mod member_format;
 pub mod mountinfo;
 pub mod planner;

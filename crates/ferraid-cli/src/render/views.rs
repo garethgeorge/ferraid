@@ -184,6 +184,34 @@ pub fn format_action_plan(plan: &ActionPlan, style: RenderStyle) -> String {
                         human_bytes(*bytes)
                     );
                 }
+                PlanImpact::PartialParityResync {
+                    bytes,
+                    start_offset,
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "    {} PartialParityResync: marks tail regions from {} dirty ({} resync on next `ferraid up`)",
+                        style.amber(bullet),
+                        human_bytes(*start_offset),
+                        human_bytes(*bytes)
+                    );
+                }
+                PlanImpact::ZeroFillsDevice { device, bytes } => {
+                    let _ = writeln!(
+                        out,
+                        "    {} ZeroFillsDevice: {device} -- offline zero-fill of {} before config commit",
+                        style.cyan(bullet),
+                        human_bytes(*bytes)
+                    );
+                }
+                PlanImpact::PreclearedDataWarning { device } => {
+                    let _ = writeln!(
+                        out,
+                        "    {} {}: {device} -- skips zeroing; any non-zero payload bytes will silently invalidate existing parity",
+                        style.amber(bullet),
+                        style.amber("PreclearedDataWarning")
+                    );
+                }
                 PlanImpact::DegradesRedundancy {
                     remaining_fault_tolerance,
                 } => {

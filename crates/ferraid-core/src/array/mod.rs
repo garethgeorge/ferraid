@@ -934,6 +934,22 @@ impl<D: BlockDev> ArrayCore<D> {
         self.all_members().all(MemberRef::healthy)
     }
 
+    /// True iff `scrub_step` is permitted (requires every data and parity
+    /// member strictly [`DiskHealth::Healthy`]).
+    pub fn can_scrub(&self) -> bool {
+        self.all_healthy()
+    }
+
+    /// True iff read-only `verify_step` is permitted: at least
+    /// `missing_data + 1` parity members are strictly [`DiskHealth::Healthy`]
+    /// so any missing data shards can be reconstructed with at least one
+    /// remaining parity syndrome left to verify.
+    pub fn can_verify(&self) -> bool {
+        let missing_data = self.data.iter().filter(|d| !d.healthy()).count();
+        let healthy_parity = self.parity.iter().filter(|p| p.healthy()).count();
+        healthy_parity > missing_data
+    }
+
     /// Live (non-Failed) parity disks — those that take writes, intent marks,
     /// and flushes. For a parity disk "not Failed" and "accepts writes"
     /// coincide (a Rebuilding parity disk keeps receiving delta writes).
@@ -2286,6 +2302,86 @@ impl<D: BlockDev> ArrayCore<D> {
         }
         let mut code = self.code.borrow_mut();
         Ok(code.verify(&data_shards[..n], &parity_shards[..p_len])?)
+    }
+
+    /// Reconstruct any missing data shards from surviving data + `missing_data`
+    /// healthy parities and verify the remaining healthy parity syndromes
+    /// (`>= 1`) synchronously on the call stack with zero heap allocations.
+    pub(super) fn verify_degraded_codeword_sync(
+        &self,
+        shards: &mut [AlignedBuf],
+        stored_parity: &[AlignedBuf],
+        data_present: &[bool],
+        parity_present: &[bool],
+    ) -> Result<bool, ArrayError> {
+        let slot0 = DataSlot::new(0).expect("slot 0 is valid");
+        let n = self.data.len();
+        let p_len = self.parity.len();
+        let missing_data = data_present[..n].iter().filter(|&&ok| !ok).count();
+        let present_parity = parity_present[..p_len].iter().filter(|&&ok| ok).count();
+        if present_parity <= missing_data {
+            return Err(ArrayError::Geometry(
+                "verify requires at least missing_data + 1 healthy parity disks",
+            ));
+        }
+
+        let mut code = self.code.borrow_mut();
+        let mut check_parities = [ParityShard::new(ParityKind::P, &[]); MAX_PARITY];
+        let mut check_cnt = 0usize;
+
+        if missing_data > 0 {
+            let mut present = [Shard::data(slot0, &[]); MAX_DATA_DISKS + MAX_PARITY];
+            let mut missing: [ShardMut<'_>; MAX_PARITY] =
+                std::array::from_fn(|_| ShardMut::data(slot0, &mut []));
+            let mut p_cnt = 0usize;
+            let mut m_cnt = 0usize;
+            for (i, buf) in shards[..n].iter_mut().enumerate() {
+                let sid = ShardId::Data(self.data[i].slot());
+                if data_present[i] {
+                    present[p_cnt] = Shard::new(sid, buf.as_slice());
+                    p_cnt += 1;
+                } else {
+                    missing[m_cnt] = ShardMut::new(sid, buf.as_mut_slice());
+                    m_cnt += 1;
+                }
+            }
+            let mut solve_used = 0usize;
+            for j in 0..p_len {
+                if !parity_present[j] {
+                    continue;
+                }
+                let kind = self.parity[j].kind();
+                if solve_used < missing_data {
+                    present[p_cnt] = Shard::new(ShardId::Parity(kind), stored_parity[j].as_slice());
+                    p_cnt += 1;
+                    solve_used += 1;
+                } else {
+                    check_parities[check_cnt] = ParityShard::new(kind, stored_parity[j].as_slice());
+                    check_cnt += 1;
+                }
+            }
+            debug_assert_eq!(solve_used, missing_data);
+            debug_assert!(check_cnt >= 1);
+            code.reconstruct_subset(&present[..p_cnt], &mut missing[..m_cnt])?;
+        } else {
+            for j in 0..p_len {
+                if parity_present[j] {
+                    check_parities[check_cnt] =
+                        ParityShard::new(self.parity[j].kind(), stored_parity[j].as_slice());
+                    check_cnt += 1;
+                }
+            }
+        }
+
+        let mut data_shards = [DataShard::new(slot0, &[]); MAX_DATA_DISKS];
+        for ((dst, d), b) in data_shards[..n]
+            .iter_mut()
+            .zip(self.data.iter())
+            .zip(shards[..n].iter())
+        {
+            *dst = DataShard::new(d.slot(), b.as_slice());
+        }
+        Ok(code.verify_subset(&data_shards[..n], &check_parities[..check_cnt])?)
     }
 
     /// Reconstruct only the needed missing shards in `member_bufs`
@@ -4009,7 +4105,9 @@ mod tests {
         core2.fail_disk(DiskRef::Data(1));
         assert!(matches!(
             poll_once(v_waiter.as_mut()),
-            std::task::Poll::Ready(Err(ArrayError::Geometry("verify requires a healthy array")))
+            std::task::Poll::Ready(Err(ArrayError::Geometry(
+                "verify requires at least missing_data + 1 healthy parity disks"
+            )))
         ));
         assert!(
             core2.verify_report().is_none() && !core2.verify.is_active(),
@@ -5922,5 +6020,126 @@ mod tests {
 
         let (wide, _) = make_array(20, 2);
         assert_eq!(wide.scratch.borrow().max_held(), (20 + 2) * 4);
+    }
+
+    #[test]
+    fn recover_populates_new_all_dirty_parity_and_preserves_existing_clean_parity() {
+        let region = 64 * 1024u64;
+        let dev_len = 256 * 1024u64;
+        let rc = dev_len / region;
+        let uuid = [0x61; 16];
+
+        // Start with 2D+1P, populate and settle so P is completely clean & valid.
+        let d0 = MemDev::new(dev_len as usize);
+        let d1 = MemDev::new(dev_len as usize);
+        let p0 = MemDev::new(dev_len as usize);
+        let i0_dev = MemDev::new(crate::intent::device_len_required(rc) as usize);
+        {
+            let layout1 = ArrayLayout::new(region, 2, 1).unwrap();
+            let i0 = smol::block_on(IntentLog::create(
+                i0_dev.clone(),
+                IntentParams::new(uuid, [0x70; 16], region, rc),
+            ))
+            .unwrap();
+            let core1 = ArrayCore::new(
+                layout1,
+                4096,
+                vec![
+                    DataMemberInit::Healthy {
+                        slot: DataSlot::new(0).unwrap(),
+                        dev: d0.clone(),
+                    },
+                    DataMemberInit::Healthy {
+                        slot: DataSlot::new(1).unwrap(),
+                        dev: d1.clone(),
+                    },
+                ],
+                vec![ParityMemberInit::Healthy {
+                    kind: ParityKind::P,
+                    dev: p0.clone(),
+                    intent: i0,
+                }],
+            )
+            .unwrap();
+            let mut b0 = AlignedBuf::new(4096);
+            b0.as_mut_slice().fill(0x3A);
+            let mut b1 = AlignedBuf::new(4096);
+            b1.as_mut_slice().fill(0xC5);
+            for r in 0..rc {
+                smol::block_on(core1.write(0, r * region, &b0)).unwrap();
+                smol::block_on(core1.write(1, r * region, &b1)).unwrap();
+            }
+            smol::block_on(core1.settle()).unwrap();
+        }
+
+        // Attach a freshly added Q disk whose intent log is ALL-DIRTY and whose
+        // backing bytes hold garbage, while P's intent log stays clean.
+        let q_dev = MemDev::new(dev_len as usize);
+        q_dev.data.borrow_mut().fill(0xAA);
+        let i1_dev = MemDev::new(crate::intent::device_len_required(rc) as usize);
+        let i0_reopened = smol::block_on(IntentLog::open(i0_dev.clone())).unwrap();
+        assert!(i0_reopened.was_clean_shutdown());
+        assert!(i0_reopened.dirty_regions().is_empty());
+        let i1 = smol::block_on(IntentLog::create_with_dirty_regions(
+            i1_dev.clone(),
+            IntentParams::new(uuid, [0x71; 16], region, rc),
+            0..rc,
+        ))
+        .unwrap();
+
+        let p0_bytes_before = p0.data.borrow().clone();
+
+        let layout2 = ArrayLayout::new(region, 2, 2).unwrap();
+        let core2 = ArrayCore::new(
+            layout2,
+            4096,
+            vec![
+                DataMemberInit::Healthy {
+                    slot: DataSlot::new(0).unwrap(),
+                    dev: d0,
+                },
+                DataMemberInit::Healthy {
+                    slot: DataSlot::new(1).unwrap(),
+                    dev: d1,
+                },
+            ],
+            vec![
+                ParityMemberInit::Healthy {
+                    kind: ParityKind::P,
+                    dev: p0.clone(),
+                    intent: i0_reopened,
+                },
+                ParityMemberInit::Healthy {
+                    kind: ParityKind::Q,
+                    dev: q_dev,
+                    intent: i1,
+                },
+            ],
+        )
+        .unwrap();
+        let rec = smol::block_on(core2.recover()).unwrap();
+        assert!(rec.progress.done);
+        assert!(!rec.was_clean);
+        assert_eq!(rec.progress.cursor, rc);
+        assert_eq!(rec.unrecoverable_bytes, 0);
+
+        // Union recovery writes identical P bytes from ground-truth data (so
+        // existing healthy P remains byte-for-byte valid throughout) while
+        // populating Q and settling both intent logs cleanly.
+        assert_eq!(*p0.data.borrow(), p0_bytes_before);
+        assert!(
+            core2.parity[1].metrics().dev_writes > 0,
+            "new dirty parity Q must be populated"
+        );
+        let i0_after = smol::block_on(IntentLog::open(i0_dev)).unwrap();
+        let i1_after = smol::block_on(IntentLog::open(i1_dev)).unwrap();
+        assert!(i0_after.was_clean_shutdown() && i0_after.dirty_regions().is_empty());
+        assert!(i1_after.was_clean_shutdown() && i1_after.dirty_regions().is_empty());
+
+        // Full P+Q verify confirms both P and newly populated Q match data.
+        let ver = smol::block_on(core2.verify_step(u64::MAX)).unwrap();
+        assert!(ver.progress.done);
+        assert_eq!(ver.mismatched_bytes, 0);
+        assert_eq!(ver.clean_bytes, dev_len);
     }
 }

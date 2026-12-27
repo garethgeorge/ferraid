@@ -316,10 +316,18 @@ impl<D: BlockDev> ArrayCore<D> {
                         .await?
                     {
                         self.encode_parity(&bufs.shards, &mut bufs.parity_out)?;
-                        // PARITY failure policy: degrade-and-continue. A fatal
-                        // write error marks that member Failed (self-marked) and
-                        // recovery keeps going on the survivors — the failed member
-                        // is skipped at every later chunk and at the settle below.
+                        // PARITY failure policy: degrade-and-continue. Write
+                        // EVERY writable parity member for every dirty-union
+                        // region (not just members whose own bitmap marks
+                        // `region` dirty): divergent bitmaps are normal after
+                        // pre-persist parity self-fail or external-intent
+                        // degradation across a power cut, so union-recompute
+                        // is required to close write holes. For a newly added
+                        // parity disk (`disk add --parity`), existing clean
+                        // parities receive identical bytes computed from
+                        // ground-truth data and stay valid throughout. A fatal
+                        // write error marks that member Failed (self-marked)
+                        // and recovery continues on survivors.
                         let parity_out = &bufs.parity_out;
                         self.join_writable_parity(|j, p| p.write(off, &parity_out[j]))
                             .await?;

@@ -14,7 +14,7 @@ pub(crate) use events::EventCursor;
 pub use events::cmd_events;
 pub(crate) use jobs::cmd_scrub_with_interval;
 pub use jobs::{cmd_job_control, cmd_scrub};
-pub use status::{cmd_pool_list, cmd_status, cmd_top};
+pub use status::{cmd_pool_list, cmd_status, cmd_status_formatted, cmd_top};
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};

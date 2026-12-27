@@ -18,7 +18,9 @@ use anyhow::{Context, Result};
 use ferraid_core::array::{ArrayCore, DiskHealth};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::meta::{ArrayMeta, Guid, MemberRole, MemberState};
-use ferraid_proto::status::{ArrayState, EventKind, FailureReason, MetadataStatus, Severity};
+use ferraid_proto::status::{
+    ArrayState, EventKind, FailureReason, LastSweepSummary, MetadataStatus, Severity,
+};
 use ferraid_proto::telemetry::{
     DevIoClassHist, IoClass, LatencyHist, ObserveOutcome, TelemetrySampler,
 };
@@ -281,6 +283,7 @@ pub(crate) struct CoordState {
     pub(crate) ublk_json_path: RefCell<Option<PathBuf>>,
     pub(super) telemetry_sampler: RefCell<TelemetrySampler>,
     pub(super) rebuild_target: RefCell<Option<(DiskRef, String)>>,
+    pub(super) last_sweep: RefCell<Option<LastSweepSummary>>,
 }
 
 struct CoordCommitHooks<'a>(&'a CoordState);
@@ -807,6 +810,7 @@ fn run(
         ublk_json_path: RefCell::new(None),
         telemetry_sampler: RefCell::new(TelemetrySampler::new()),
         rebuild_target: RefCell::new(None),
+        last_sweep: RefCell::new(boot.last_sweep),
     });
     state.sync_mirror_degraded();
     state.publish_snapshot();

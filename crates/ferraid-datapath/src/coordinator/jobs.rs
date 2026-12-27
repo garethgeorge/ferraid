@@ -1232,6 +1232,7 @@ mod tests {
             disk_telemetry: Vec::new(),
             vdevs: Vec::new(),
             user_recovery_unavailable: false,
+            last_sweep: None,
         })
     }
 
@@ -1246,6 +1247,7 @@ mod tests {
             },
             clean_bytes: cursor.saturating_sub(items.len() as u64),
             repaired_parity: items.len() as u64,
+            repaired_bytes: 0,
             repairs: BoundedSample {
                 items: items.to_vec(),
                 dropped: 0,

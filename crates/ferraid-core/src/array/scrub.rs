@@ -26,6 +26,9 @@ pub struct ScrubReport {
     pub clean_bytes: u64,
     /// Number of inconsistent sweep chunks where parity was rewritten from data.
     pub repaired_parity: u64,
+    /// Total bytes in inconsistent sweep chunks where parity was rewritten from data.
+    #[serde(default)]
+    pub repaired_bytes: u64,
     /// Byte offsets repaired, capped at [`SCRUB_REPAIR_SAMPLE_CAP`]
     /// (so an operator can see WHERE, without unbounded growth).
     pub repairs: BoundedSample<u64>,
@@ -36,6 +39,7 @@ pub struct ScrubReport {
 
 impl ConsistencyReport for ScrubReport {
     const REPAIRS_PARITY: bool = true;
+    const ALLOWS_DEGRADED: bool = false;
     const HEALTHY_ERR: &'static str = "scrub requires a healthy array";
 
     fn new_report(total_bytes: u64) -> Self {
@@ -49,6 +53,7 @@ impl ConsistencyReport for ScrubReport {
             },
             clean_bytes: 0,
             repaired_parity: 0,
+            repaired_bytes: 0,
             repairs: BoundedSample::default(),
             aborted: false,
         }
@@ -66,8 +71,9 @@ impl ConsistencyReport for ScrubReport {
         self.clean_bytes = self.clean_bytes.saturating_add(bytes);
     }
 
-    fn note_mismatch(&mut self, offset: u64, _bytes: u64) {
+    fn note_mismatch(&mut self, offset: u64, bytes: u64) {
         self.repaired_parity += 1;
+        self.repaired_bytes = self.repaired_bytes.saturating_add(bytes);
         self.repairs.push(SCRUB_REPAIR_SAMPLE_CAP, offset);
     }
 }

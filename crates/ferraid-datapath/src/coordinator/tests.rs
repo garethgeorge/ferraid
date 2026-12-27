@@ -2358,6 +2358,7 @@ pub(super) fn build_inprocess_coord_state(
         ublk_json_path: RefCell::new(None),
         telemetry_sampler: RefCell::new(ferraid_proto::telemetry::TelemetrySampler::new()),
         rebuild_target: RefCell::new(None),
+        last_sweep: RefCell::new(boot.last_sweep),
     })
 }
 
@@ -3476,6 +3477,7 @@ fn boot_recovery_sets_now_ticks_populates_parity_cover_and_reports_byte_progress
             ublk_json_path: RefCell::new(None),
             telemetry_sampler: RefCell::new(ferraid_proto::telemetry::TelemetrySampler::new()),
             rebuild_target: RefCell::new(None),
+            last_sweep: RefCell::new(boot_asm.last_sweep),
         });
         let (ready_tx, ready_waiter) = boot_ready_channel().unwrap();
         state2.start_boot_recovery(false, false, None, ready_tx);
@@ -3685,6 +3687,7 @@ fn ensure_member_failed_persisted_fails_with_replicas_and_proceeds_with_zero() {
                 ublk_json_path: RefCell::new(None),
                 telemetry_sampler: RefCell::new(ferraid_proto::telemetry::TelemetrySampler::new()),
                 rebuild_target: RefCell::new(None),
+                last_sweep: RefCell::new(None),
             })
         };
 
@@ -4441,4 +4444,88 @@ fn on_settle_persistence_barrier_persists_runtime_failed_data_before_clearing_di
     );
     assert!(ro_state.core.is_read_only());
     reactor_ro.cancel_and_drain();
+}
+
+#[test]
+fn last_sweep_persists_across_coordinator_restart_and_does_not_mutate_config_seqno() {
+    use crate::disk::last_sweep::{last_sweep_path, read_last_sweep};
+    use ferraid_core::array::OpKind;
+    use ferraid_proto::status::JobTerminalState;
+
+    let fx = create_gpt_fixture("last_sweep_persist", "sweeppool");
+    let devs = vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()];
+    let mut opts = StartOptions::for_pool("sweeppool");
+    opts.host_config_dir = Some(fx.pools_dir.clone());
+
+    let boot = spawn_with_options(devs.clone(), opts.clone()).unwrap();
+    boot.waiter.wait().unwrap();
+    let seq_before = boot.peek.snapshot().status.config_seqno;
+    assert_eq!(boot.peek.snapshot().last_sweep, None);
+
+    // Run a read-only verify sweep to completion and confirm `last_sweep.json`
+    // is written atomically and surfaced in CoreSnapshot without bumping ConfigPage seqno.
+    let v_handle = boot.handle.scrub_or_verify(true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        assert!(Instant::now() < deadline, "verify timed out");
+        let snap = boot.peek.snapshot();
+        if snap.status.job_by_handle(v_handle).is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let snap1 = boot.peek.snapshot();
+    assert_eq!(
+        snap1.status.config_seqno, seq_before,
+        "persisting last_sweep.json must NEVER mutate ConfigPage"
+    );
+    let sw1 = snap1
+        .last_sweep
+        .clone()
+        .expect("last_sweep surfaced in CoreSnapshot");
+    assert_eq!(sw1.op, OpKind::Verify);
+    assert_eq!(sw1.terminal, JobTerminalState::Succeeded);
+    assert_eq!(sw1.mismatched_bytes, 0);
+    assert_eq!(sw1.clean_bytes, snap1.status.parity_cover);
+    assert!(sw1.finished_at_unix_ms > 0);
+
+    let sweep_file = last_sweep_path(&fx.pools_dir, &snap1.status.array_guid.to_hex());
+    assert_eq!(read_last_sweep(&sweep_file).unwrap(), Some(sw1.clone()));
+
+    boot.handle.settle().unwrap();
+    boot.handle.shutdown();
+    boot.join.join().unwrap().unwrap();
+
+    // Restart coordinator: `last_sweep` is reloaded from `last_sweep.json` immediately!
+    let boot2 = spawn_with_options(devs, opts).unwrap();
+    boot2.waiter.wait().unwrap();
+    assert_eq!(boot2.peek.snapshot().last_sweep, Some(sw1));
+
+    // Running a full scrub updates `last_sweep.json` to `OpKind::Scrub`.
+    let s_handle = boot2.handle.scrub_or_verify(false).unwrap();
+    let deadline2 = Instant::now() + Duration::from_secs(15);
+    loop {
+        assert!(Instant::now() < deadline2, "scrub timed out");
+        let snap = boot2.peek.snapshot();
+        if snap.status.job_by_handle(s_handle).is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let sw2 = boot2
+        .peek
+        .snapshot()
+        .last_sweep
+        .clone()
+        .expect("scrub updated last_sweep");
+    assert_eq!(sw2.op, OpKind::Scrub);
+    assert_eq!(sw2.terminal, JobTerminalState::Succeeded);
+    assert_eq!(sw2.repaired_parity, 0);
+    assert_eq!(sw2.repaired_bytes, 0);
+    assert_eq!(read_last_sweep(&sweep_file).unwrap(), Some(sw2));
+
+    boot2.handle.settle().unwrap();
+    boot2.handle.shutdown();
+    boot2.join.join().unwrap().unwrap();
 }

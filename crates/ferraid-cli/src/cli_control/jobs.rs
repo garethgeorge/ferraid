@@ -202,6 +202,7 @@ pub(crate) fn cmd_scrub_with_interval(
                     "checked_bytes": report.progress.total,
                     "clean_bytes": report.clean_bytes,
                     "repaired_parity": report.repaired_parity,
+                    "repaired_bytes": report.repaired_bytes,
                     "aborted": report.aborted,
                     "duration_ms": completed.duration_ms,
                 }),

@@ -318,3 +318,412 @@ fn scrub_refuses_degraded_array() {
         "scrub must refuse a degraded array: {res:?}"
     );
 }
+
+/// Degraded read-only `verify` on `P >= 2`:
+/// - `P = 2` with 1 failed data disk passes clean with strictly zero writes.
+/// - Catches injected corruption on P, on Q, and on a surviving data disk,
+///   still with strictly zero writes, while `scrub` stays refused.
+/// - `P = 2` with 2 failed data disks (or `P = 1` with 1 failed data disk) is refused.
+/// - `P = 3` with 2 failed data disks catches injected corruption on R and
+///   passes clean with strictly zero writes.
+#[test]
+fn sim_degraded_verify_checks_remaining_syndromes_read_only_on_p_ge_2() {
+    let _seed = sim_test_seed("sim_degraded_verify_checks_remaining_syndromes_read_only_on_p_ge_2");
+    let master = _seed.get();
+
+    // ---- Part A: P = 2 (2D+2P ragged), fail Data(0) ----
+    {
+        let seed = _seed.derived(1);
+        let lens = lens_2(); // [128 KiB, 120 KiB]
+        let mut exe = SimExecutor::from_seed(seed);
+        let rig = {
+            let l = lens.clone();
+            drive(&mut exe, async move {
+                SimRig::build(seed, &l, 2, params())
+                    .await
+                    .expect("rig built")
+            })
+        };
+        {
+            let core = rig.core.clone();
+            let l = lens.clone();
+            drive(
+                &mut exe,
+                async move { fill_and_settle(&core, seed, &l).await },
+            );
+        }
+
+        // Fail Data(0): healthy_parity = 2 >= missing_data (1) + 1 -> verify allowed, scrub refused.
+        rig.data[0].kill();
+        rig.core.fail_disk(DiskRef::Data(0));
+        assert!(rig.core.can_verify());
+        assert!(!rig.core.can_scrub());
+
+        {
+            let core = rig.core.clone();
+            let err = drive(&mut exe, async move { core.scrub_step(u64::MAX).await })
+                .expect_err("scrub must stay refused on degraded P=2");
+            assert!(matches!(err, ArrayError::Geometry(_)));
+        }
+
+        let snap_before_all = |r: &SimRig| {
+            let d: Vec<_> = r.data.iter().map(|dev| dev.durable_snapshot()).collect();
+            let p: Vec<_> = r.parity.iter().map(|dev| dev.durable_snapshot()).collect();
+            (d, p, r.core.stats().dev_writes, r.core.stats().dev_flushes)
+        };
+
+        // 1. Clean degraded verify passes with zero writes and zero mismatches.
+        let (d_before, p_before, w_before, f_before) = snap_before_all(&rig);
+        let rep_clean = {
+            let core = rig.core.clone();
+            drive(&mut exe, async move {
+                core.verify_step(u64::MAX)
+                    .await
+                    .expect("clean degraded verify")
+            })
+        };
+        assert!(rep_clean.progress.done);
+        assert_eq!(rep_clean.mismatched_bytes, 0);
+        assert_eq!(rep_clean.clean_bytes, rig.core.parity_cover());
+        let (d_after, p_after, w_after, f_after) = snap_before_all(&rig);
+        assert_eq!(d_after, d_before);
+        assert_eq!(p_after, p_before);
+        assert_eq!(w_after, w_before, "degraded verify must issue zero writes");
+        assert_eq!(f_after, f_before, "degraded verify must issue zero flushes");
+
+        // 2. Inject parity corruption on Q (parity[1]) at offset STEP -> detected, zero writes!
+        {
+            let mut crng = substream(seed, "corrupt-q");
+            rig.parity[1].corrupt_durable(STEP + 64, 512, &mut crng);
+        }
+        let q_corrupt = rig.parity[1].durable_snapshot();
+        let w_pre = rig.core.stats().dev_writes;
+        let rep_q = {
+            let core = rig.core.clone();
+            drive(&mut exe, async move {
+                loop {
+                    let r = core.verify_step(STEP).await.expect("degraded verify step");
+                    if r.progress.done {
+                        break r;
+                    }
+                }
+            })
+        };
+        assert_eq!(
+            rep_q.mismatched_bytes, STEP,
+            "Q corruption must be detected: {rep_q:?}"
+        );
+        assert_eq!(rep_q.mismatches.items, vec![STEP]);
+        assert_eq!(rig.core.stats().dev_writes, w_pre);
+        assert_eq!(
+            rig.parity[1].durable_snapshot(),
+            q_corrupt,
+            "degraded verify must never repair or modify Q"
+        );
+
+        // 3. Inject parity corruption on P (parity[0]) at a distinct offset `2 * STEP`
+        //    -> reconstructing D0 from corrupt P diverges from clean Q syndrome, so
+        //    BOTH offsets (`STEP` on Q and `2 * STEP` on P) are caught with zero writes!
+        {
+            let mut crng = substream(seed, "corrupt-p");
+            rig.parity[0].corrupt_durable(2 * STEP + 16, 256, &mut crng);
+        }
+        let w_pre_p = rig.core.stats().dev_writes;
+        let rep_pq = {
+            let core = rig.core.clone();
+            drive(&mut exe, async move {
+                loop {
+                    let r = core.verify_step(STEP).await.expect("degraded verify step");
+                    if r.progress.done {
+                        break r;
+                    }
+                }
+            })
+        };
+        assert_eq!(
+            rep_pq.mismatched_bytes,
+            2 * STEP,
+            "both Q and P corruptions must be detected: {rep_pq:?}"
+        );
+        assert_eq!(rep_pq.mismatches.items, vec![STEP, 2 * STEP]);
+        assert_eq!(rig.core.stats().dev_writes, w_pre_p);
+
+        // 4. Failing a 2nd data disk on P=2 leaves healthy_parity=2 < missing_data+1=3 -> refused!
+        rig.data[1].kill();
+        rig.core.fail_disk(DiskRef::Data(1));
+        assert!(!rig.core.can_verify());
+        {
+            let core = rig.core.clone();
+            let err = drive(&mut exe, async move { core.verify_step(STEP).await })
+                .expect_err("2 failed data disks on P=2 must refuse verify");
+            assert!(matches!(err, ArrayError::Geometry(_)));
+        }
+    }
+
+    // ---- Part B: P = 3 (3D+3P), fail 2 data disks -> 1 remaining parity syndrome (R) ----
+    {
+        let seed = _seed.derived(2);
+        let lens = vec![64 * 1024, 64 * 1024, 64 * 1024];
+        let mut exe = SimExecutor::from_seed(seed);
+        let rig = {
+            let l = lens.clone();
+            drive(&mut exe, async move {
+                SimRig::build(seed, &l, 3, params())
+                    .await
+                    .expect("3P rig built")
+            })
+        };
+        {
+            let core = rig.core.clone();
+            let l = lens.clone();
+            drive(
+                &mut exe,
+                async move { fill_and_settle(&core, seed, &l).await },
+            );
+        }
+
+        rig.data[0].kill();
+        rig.data[2].kill();
+        rig.core.fail_disk(DiskRef::Data(0));
+        rig.core.fail_disk(DiskRef::Data(2));
+        assert!(rig.core.can_verify());
+        assert!(!rig.core.can_scrub());
+
+        let w_pre = rig.core.stats().dev_writes;
+        let rep_ok = {
+            let core = rig.core.clone();
+            drive(&mut exe, async move {
+                core.verify_step(u64::MAX)
+                    .await
+                    .expect("3P 2-failed clean verify")
+            })
+        };
+        assert_eq!(rep_ok.mismatched_bytes, 0);
+        assert_eq!(rep_ok.clean_bytes, 64 * 1024);
+        assert_eq!(rig.core.stats().dev_writes, w_pre);
+
+        // Corrupt R (parity[2]) at offset 0 -> caught with zero writes!
+        let mut crng = substream(master, "corrupt-r");
+        rig.parity[2].corrupt_durable(128, 64, &mut crng);
+        let rep_bad = {
+            let core = rig.core.clone();
+            drive(&mut exe, async move {
+                core.verify_step(STEP)
+                    .await
+                    .expect("3P 2-failed corrupt verify")
+            })
+        };
+        assert_eq!(rep_bad.mismatched_bytes, STEP);
+        assert_eq!(rig.core.stats().dev_writes, w_pre);
+    }
+}
+
+/// Regression: a mid-sweep `ArrayError::Geometry` disqualification (e.g. losing
+/// a 2nd data disk mid-degraded-`verify`, or losing a disk mid-`scrub`) must
+/// abort/clear the active `SweepSlot` so that after rebuilding back to a
+/// sweepable state, the next `verify`/`scrub` starts fresh at offset `0` rather
+/// than resuming the stale cursor and silently skipping `[0..cursor)`.
+#[test]
+fn sim_mid_sweep_geometry_failure_clears_slot_so_next_sweep_starts_at_zero() {
+    let _seed = sim_test_seed("sim_mid_sweep_geometry_failure_clears_slot");
+    let seed = _seed.derived(1);
+    let lens = vec![128 * 1024, 128 * 1024];
+    let cover = 128 * 1024u64;
+    let mut exe = SimExecutor::from_seed(seed);
+    let rig = {
+        let l = lens.clone();
+        drive(&mut exe, async move {
+            SimRig::build(seed, &l, 2, params())
+                .await
+                .expect("2P rig built")
+        })
+    };
+    {
+        let core = rig.core.clone();
+        let l = lens.clone();
+        drive(
+            &mut exe,
+            async move { fill_and_settle(&core, seed, &l).await },
+        );
+    }
+
+    // ---- Part A: degraded verify loses 2nd data disk mid-sweep ----
+    rig.data[0].kill();
+    rig.core.fail_disk(DiskRef::Data(0));
+    assert!(rig.core.can_verify());
+
+    // Advance degraded verify by 1 chunk (`cursor = STEP`, still in progress).
+    let step1 = {
+        let core = rig.core.clone();
+        drive(&mut exe, async move {
+            core.verify_step(STEP)
+                .await
+                .expect("first degraded verify step")
+        })
+    };
+    assert_eq!(step1.progress.cursor, STEP);
+    assert!(!step1.progress.done);
+    assert!(rig.core.verify_report().is_some());
+
+    // Fail the 2nd data disk mid-verify -> `!can_verify()` -> Geometry error
+    // MUST clear the active verify slot.
+    rig.data[1].kill();
+    rig.core.fail_disk(DiskRef::Data(1));
+    assert!(!rig.core.can_verify());
+    {
+        let core = rig.core.clone();
+        let err = drive(&mut exe, async move { core.verify_step(STEP).await })
+            .expect_err("mid-verify 2nd disk loss must return Geometry error");
+        assert!(matches!(err, ArrayError::Geometry(_)));
+    }
+    assert!(
+        rig.core.verify_report().is_none(),
+        "mid-verify Geometry error must clear SweepSlot"
+    );
+
+    // Replace & rebuild `Data(1)` so degraded verify (`Data(0)` failed, `P=2`)
+    // is legal again, then corrupt Q at offset `0` (inside `[0..STEP)`).
+    let spare_d1 = SimDev::with_atomic_unit(
+        lens[1],
+        rig.data[1].atomic_unit(),
+        substream(seed, "spare-d1"),
+    );
+    {
+        let core = rig.core.clone();
+        let sp = spare_d1.clone();
+        drive(&mut exe, async move {
+            core.replace_disk(DiskRef::Data(1), sp, None)
+                .expect("replace Data(1)");
+            loop {
+                let r = core.rebuild_step(u64::MAX).await.expect("rebuild Data(1)");
+                if r.progress.done {
+                    break;
+                }
+            }
+        });
+    }
+    assert!(rig.core.can_verify());
+    {
+        let mut crng = substream(seed, "corrupt-q-off0");
+        rig.parity[1].corrupt_durable(0, 64, &mut crng);
+    }
+
+    // Next verify MUST start at offset 0 and catch the offset-0 corruption
+    // (with fresh counters totaling `cover`, not `cover + STEP`).
+    let rep_v = {
+        let core = rig.core.clone();
+        drive(&mut exe, async move {
+            loop {
+                let r = core
+                    .verify_step(STEP)
+                    .await
+                    .expect("fresh verify after Geometry abort");
+                if r.progress.done {
+                    break r;
+                }
+            }
+        })
+    };
+    assert!(rep_v.progress.done);
+    assert_eq!(rep_v.mismatches.items, vec![0]);
+    assert_eq!(rep_v.mismatched_bytes, STEP);
+    assert_eq!(rep_v.clean_bytes, cover - STEP);
+
+    // ---- Part B: healthy scrub loses a disk mid-sweep ----
+    // Rebuild `Data(0)` back to all-healthy first, then repair Q via full scrub.
+    let spare_d0 = SimDev::with_atomic_unit(
+        lens[0],
+        rig.data[0].atomic_unit(),
+        substream(seed, "spare-d0"),
+    );
+    {
+        let core = rig.core.clone();
+        let sp = spare_d0.clone();
+        drive(&mut exe, async move {
+            core.replace_disk(DiskRef::Data(0), sp, None)
+                .expect("replace Data(0)");
+            loop {
+                let r = core.rebuild_step(u64::MAX).await.expect("rebuild Data(0)");
+                if r.progress.done {
+                    break;
+                }
+            }
+            let r = core
+                .scrub_step(u64::MAX)
+                .await
+                .expect("initial healing scrub");
+            assert!(r.progress.done);
+        });
+    }
+
+    // Advance healthy scrub by 1 chunk (`cursor = STEP`), then fail `Data(0)`.
+    let s1 = {
+        let core = rig.core.clone();
+        drive(&mut exe, async move {
+            core.scrub_step(STEP).await.expect("first scrub step")
+        })
+    };
+    assert_eq!(s1.progress.cursor, STEP);
+    assert!(!s1.progress.done);
+    assert!(rig.core.scrub_report().is_some());
+
+    spare_d0.kill();
+    rig.core.fail_disk(DiskRef::Data(0));
+    {
+        let core = rig.core.clone();
+        let err = drive(&mut exe, async move { core.scrub_step(STEP).await })
+            .expect_err("mid-scrub disk failure must return Geometry error");
+        assert!(matches!(err, ArrayError::Geometry(_)));
+    }
+    assert!(
+        rig.core.scrub_report().is_none(),
+        "mid-scrub Geometry error must clear SweepSlot"
+    );
+
+    // Rebuild `Data(0)` again, corrupt P at offset 0, and verify next scrub
+    // starts at offset 0 and repairs offset 0 with clean counters.
+    let spare_d0_b = SimDev::with_atomic_unit(
+        lens[0],
+        rig.data[0].atomic_unit(),
+        substream(seed, "spare-d0-b"),
+    );
+    {
+        let core = rig.core.clone();
+        let sp = spare_d0_b;
+        drive(&mut exe, async move {
+            core.replace_disk(DiskRef::Data(0), sp, None)
+                .expect("replace Data(0) again");
+            loop {
+                let r = core
+                    .rebuild_step(u64::MAX)
+                    .await
+                    .expect("rebuild Data(0) again");
+                if r.progress.done {
+                    break;
+                }
+            }
+        });
+    }
+    {
+        let mut crng = substream(seed, "corrupt-p-off0");
+        rig.parity[0].corrupt_durable(0, 64, &mut crng);
+    }
+    let rep_s = {
+        let core = rig.core.clone();
+        drive(&mut exe, async move {
+            loop {
+                let r = core
+                    .scrub_step(STEP)
+                    .await
+                    .expect("fresh scrub after Geometry abort");
+                if r.progress.done {
+                    break r;
+                }
+            }
+        })
+    };
+    assert!(rep_s.progress.done);
+    assert_eq!(rep_s.repaired_parity, 1);
+    assert_eq!(rep_s.repaired_bytes, STEP);
+    assert_eq!(rep_s.clean_bytes, cover - STEP);
+}

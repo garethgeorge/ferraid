@@ -1,6 +1,8 @@
 //! Read-only parity verification: sweep the parity extent checking
 //! codeword consistency and reporting any mismatches WITHOUT ever modifying
-//! data or parity disks. Requires an all-healthy array. Resumable via
+//! data or parity disks. Permitted whenever `healthy_parity >= missing_data + 1`
+//! (all-healthy arrays, or degraded `P >= 2` arrays with at least one spare
+//! parity syndrome after reconstructing missing data). Resumable via
 //! `verify_step`; state in `ArrayCore::verify`.
 
 use serde::{Deserialize, Serialize};
@@ -35,7 +37,9 @@ pub struct VerifyReport {
 
 impl ConsistencyReport for VerifyReport {
     const REPAIRS_PARITY: bool = false;
-    const HEALTHY_ERR: &'static str = "verify requires a healthy array";
+    const ALLOWS_DEGRADED: bool = true;
+    const HEALTHY_ERR: &'static str =
+        "verify requires at least missing_data + 1 healthy parity disks";
 
     fn new_report(total_bytes: u64) -> Self {
         Self {
@@ -77,9 +81,11 @@ impl<D: BlockDev> ArrayCore<D> {
     /// rounding positive budgets up to `io_align`).
     ///
     /// Starts implicitly at offset zero; resumable and executor-agnostic.
-    /// Requires an all-healthy array. NEVER writes to or flushes any data or
-    /// parity disk — mismatches are counted and sampled in [`VerifyReport`]
-    /// only.
+    /// Permitted whenever `healthy_parity >= missing_data + 1` (reconstructing
+    /// missing data from surviving data + `missing_data` healthy parities and
+    /// checking the remaining healthy parity syndromes). NEVER writes to or
+    /// flushes any data or parity disk — mismatches are counted and sampled in
+    /// [`VerifyReport`] only.
     ///
     /// Uses the same stripe locking (`locks.lock`) and tail clamping
     /// (`parity_cover`) as [`Self::scrub_step`].

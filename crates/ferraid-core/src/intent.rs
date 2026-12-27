@@ -700,15 +700,34 @@ impl<D: BlockDev> IntentLog<D> {
     /// Format a fresh log: an all-clean bitmap with `clean_shutdown = true`,
     /// both A/B slots written for every page, then flushed once.
     pub async fn create(dev: D, params: IntentParams) -> Result<Self, IntentError> {
+        Self::create_with_dirty_regions(dev, params, std::iter::empty()).await
+    }
+
+    /// Format a fresh log initialized with `dirty_regions` already set and
+    /// `clean_shutdown = dirty.is_empty()` across both A/B slots in a single
+    /// flush. Used when growing or recreating a parity intent log so there is
+    /// never a durable all-clean window before dirty bits are persisted.
+    pub async fn create_with_dirty_regions(
+        dev: D,
+        params: IntentParams,
+        dirty_regions: impl IntoIterator<Item = u64>,
+    ) -> Result<Self, IntentError> {
         check_alignment(&dev)?;
         let req_len = params.validate_geometry()?;
         if dev.len_bytes() < req_len {
             return Err(IntentError::DeviceTooSmall);
         }
 
-        let bits = Bitset::new(params.region_count);
+        let mut bits = Bitset::new(params.region_count);
+        for r in dirty_regions {
+            if r >= params.region_count {
+                return Err(IntentError::RegionOutOfRange { region: r });
+            }
+            bits.set(r);
+        }
+        let clean_shutdown = bits.is_empty();
         let header_pair = AbPair::init_both_unflushed(&dev, 0, 1, |epoch| {
-            IntentHeaderPage::new(&params, epoch, true)
+            IntentHeaderPage::new(&params, epoch, clean_shutdown)
         })
         .await?;
 
@@ -716,11 +735,13 @@ impl<D: BlockDev> IntentLog<D> {
         let np_usize = usize::try_from(np).map_err(|_| IntentError::InvalidParams)?;
         let mut bitmap_pairs = Vec::with_capacity(np_usize);
         for k in 0..np {
+            let (start, end) = pair_byte_range(k, params.region_count);
+            let slice = bits.byte_slice(start, end);
             let pair = AbPair::init_both_unflushed(
                 &dev,
                 bitmap_page_no(k, 0),
                 bitmap_page_no(k, 1),
-                |epoch| IntentBitmapPage::new(params.array_uuid, epoch, &[]),
+                |epoch| IntentBitmapPage::new(params.array_uuid, epoch, slice),
             )
             .await?;
             bitmap_pairs.push(pair);
@@ -729,7 +750,7 @@ impl<D: BlockDev> IntentLog<D> {
 
         let state = State {
             bits,
-            clean_shutdown: true,
+            clean_shutdown,
             header_pair,
             bitmap_pairs,
             invalid_page_pairs_seen: 0,
@@ -1443,5 +1464,28 @@ mod tests {
             assert_eq!(opened.params(), &params);
             assert!(!opened.was_clean_shutdown());
         }
+    }
+
+    #[test]
+    fn create_with_dirty_persists_partial_bitmap_in_single_flush() {
+        let rc = 10u64;
+        let params = IntentParams::new([0x33; 16], [0x44; 16], 64 << 10, rc).with_epoch(2);
+
+        let dev = MemDev::new(device_len_required(rc) as usize);
+        let log = block_on(IntentLog::create_with_dirty_regions(
+            dev.clone(),
+            params.clone(),
+            6..10,
+        ))
+        .unwrap();
+        assert!(!log.was_clean_shutdown());
+        assert_eq!(log.dirty_regions(), vec![6, 7, 8, 9]);
+        assert_eq!(dev.flushes.get(), 1);
+        drop(log);
+
+        let reopened = block_on(IntentLog::open(dev)).unwrap();
+        assert_eq!(reopened.params(), &params);
+        assert!(!reopened.was_clean_shutdown());
+        assert_eq!(reopened.dirty_regions(), vec![6, 7, 8, 9]);
     }
 }

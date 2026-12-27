@@ -24,8 +24,8 @@ use ferraid_core::array::{ArrayStats, DiskHealth};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::meta::{MemberRole, MemberState};
 use ferraid_proto::status::{
-    ArrayEvent, ArrayState, ArrayStatus, EventKind, FailureReason, MemberStatus, MetadataStatus,
-    PoolWarning, Severity,
+    ArrayEvent, ArrayState, ArrayStatus, EventKind, FailureReason, LastSweepSummary, MemberStatus,
+    MetadataStatus, PoolWarning, Severity,
 };
 use ferraid_proto::telemetry::MetricsSample;
 
@@ -56,6 +56,9 @@ pub struct CoreSnapshot {
     /// handles, aligned with `status.config_seqno`.
     pub vdevs: Vec<AttachedVdevBinding>,
     pub user_recovery_unavailable: bool,
+    /// Last completed `scrub` or `verify` summary (loaded from `last_sweep.json`
+    /// at boot and updated on sweep completion).
+    pub last_sweep: Option<LastSweepSummary>,
 }
 
 impl CoreSnapshot {
@@ -97,6 +100,7 @@ impl CoreSnapshot {
             disk_telemetry: Vec::new(),
             vdevs: Vec::new(),
             user_recovery_unavailable: false,
+            last_sweep: None,
         }
     }
 }
@@ -434,6 +438,7 @@ impl CoordState {
             disk_telemetry,
             vdevs: self.attached_vdevs.borrow().clone(),
             user_recovery_unavailable: self.user_recovery_unavailable.get(),
+            last_sweep: self.last_sweep.borrow().clone(),
         }
     }
 
@@ -739,6 +744,7 @@ mod tests {
             disk_telemetry: Vec::new(),
             vdevs: Vec::new(),
             user_recovery_unavailable: false,
+            last_sweep: None,
         }
     }
 

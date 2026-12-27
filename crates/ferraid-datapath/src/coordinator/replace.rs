@@ -1121,6 +1121,7 @@ mod tests {
             ublk_json_path: RefCell::new(None),
             telemetry_sampler: RefCell::new(ferraid_proto::telemetry::TelemetrySampler::new()),
             rebuild_target: RefCell::new(None),
+            last_sweep: RefCell::new(None),
         });
         (state, exe, reactor, channel, doorbell_buf)
     }
@@ -1663,6 +1664,7 @@ mod tests {
                         ferraid_proto::telemetry::TelemetrySampler::new(),
                     ),
                     rebuild_target: RefCell::new(None),
+                    last_sweep: RefCell::new(None),
                 });
 
                 // Initial failed parity-0 has zero disk config replicas and 1 host replica.

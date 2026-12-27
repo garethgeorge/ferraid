@@ -24,7 +24,8 @@ use ferraid_proto::rpc::{
     ActionPlan, ConfirmFlags, ConflictReason, JobAction, PlanAction, RpcErrorCode,
 };
 use ferraid_proto::status::{
-    EventKind, FailureReason, JobHandle, JobOutcome, JobTerminalState, LiveJobSnapshot, Severity,
+    EventKind, FailureReason, JobHandle, JobOutcome, JobTerminalState, LastSweepSummary,
+    LiveJobSnapshot, Severity,
 };
 
 use super::CoordState;
@@ -36,6 +37,7 @@ use super::replace::{ReplaceJob, ReplaceParams};
 use crate::disk::device::{
     BackingOpenError, ExclusiveBacking, ReadWrite, open_exclusive_backing, open_inspect_backing,
 };
+use crate::disk::last_sweep::{last_sweep_path, write_last_sweep};
 use crate::disk::planner::{
     OnlinePoolContext, PlanError, plan_online_action, verify_stateless_plan,
 };
@@ -171,6 +173,7 @@ fn empty_scrub_report(total: u64) -> ScrubReport {
         },
         clean_bytes: 0,
         repaired_parity: 0,
+        repaired_bytes: 0,
         repairs: Default::default(),
         aborted: false,
     }
@@ -197,6 +200,7 @@ fn resolve_sweep_outcome<R: std::fmt::Debug>(
     outcome: StepJobOutcome<R>,
     empty: impl FnOnce() -> R,
     mark_aborted: impl FnOnce(&mut R),
+    cancel_core_slot: impl FnOnce() -> Option<R>,
     to_outcome: impl FnOnce(R) -> JobOutcome,
 ) -> (JobOutcome, JobTerminalState) {
     let (report, terminal) = match outcome {
@@ -211,12 +215,14 @@ fn resolve_sweep_outcome<R: std::fmt::Debug>(
             (rep, JobTerminalState::Cancelled)
         }
         StepJobOutcome::Interrupted(last) => {
+            let _ = cancel_core_slot();
             log::info!("{label} interrupted by shutdown");
             let mut rep = last.unwrap_or_else(empty);
             mark_aborted(&mut rep);
             (rep, JobTerminalState::Interrupted)
         }
         StepJobOutcome::Failed(last, e) => {
+            let _ = cancel_core_slot();
             log::error!("{label} failed: {e}");
             (
                 last.unwrap_or_else(empty),
@@ -724,17 +730,19 @@ impl CoordState {
             return;
         };
         let op = kind.op();
-        if self
-            .core
-            .health()
-            .iter()
-            .any(|&(_, h)| h != DiskHealth::Healthy)
-        {
+        let allowed = match kind {
+            SweepKind::Scrub => self.core.can_scrub(),
+            SweepKind::Verify => self.core.can_verify(),
+        };
+        if !allowed {
             job.abort();
-            let _ = done.send(Err(CoordRpcError::err(
-                RpcErrorCode::InvalidState,
-                format!("{} requires a healthy array (rebuild first)", op.name()),
-            )));
+            let msg = match kind {
+                SweepKind::Scrub => "scrub requires a healthy array (rebuild first)",
+                SweepKind::Verify => {
+                    "verify requires at least missing_data + 1 healthy parity disks (rebuild first)"
+                }
+            };
+            let _ = done.send(Err(CoordRpcError::err(RpcErrorCode::InvalidState, msg)));
             return;
         }
         let total = self.boot.parity_cover;
@@ -766,6 +774,7 @@ impl CoordState {
                         step_out,
                         || empty_scrub_report(total),
                         |r| r.aborted = true,
+                        || state.core.cancel_scrub(),
                         |report| JobOutcome::Scrub { report },
                     )
                 }
@@ -786,6 +795,7 @@ impl CoordState {
                         step_out,
                         || empty_verify_report(total),
                         |r| r.aborted = true,
+                        || state.core.cancel_verify(),
                         |report| JobOutcome::Verify { report },
                     )
                 }
@@ -793,6 +803,28 @@ impl CoordState {
             let job = kind.job(&state.jobs);
             debug_assert_eq!(job.job_id(), job_id);
             let completed = job.complete(outcome, terminal);
+            if let Some(summary) = LastSweepSummary::from_completed_job(&completed) {
+                if !state.boot.read_only {
+                    let path = last_sweep_path(
+                        &state.boot.intent_log_dir,
+                        &state.boot.array_guid.to_hex(),
+                    );
+                    let summary_disk = summary.clone();
+                    match state
+                        .run_offload(move || write_last_sweep(&path, &summary_disk))
+                        .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            log::warn!("failed to persist last_sweep.json: {e:#}");
+                        }
+                        Err(e) => {
+                            log::warn!("failed to persist last_sweep.json: {e}");
+                        }
+                    }
+                }
+                *state.last_sweep.borrow_mut() = Some(summary);
+            }
             state.finish_job(job, completed);
         });
     }
@@ -1485,6 +1517,7 @@ mod tests {
             disk_telemetry: Vec::new(),
             vdevs: Vec::new(),
             user_recovery_unavailable: false,
+            last_sweep: None,
         }
     }
 
@@ -1883,6 +1916,7 @@ mod tests {
             ublk_json_path: RefCell::new(None),
             telemetry_sampler: RefCell::new(ferraid_proto::telemetry::TelemetrySampler::new()),
             rebuild_target: RefCell::new(None),
+            last_sweep: RefCell::new(None),
         });
 
         let drive_idle = |exe: &Rc<smol::LocalExecutor<'static>>,
@@ -2037,6 +2071,7 @@ mod tests {
             ublk_json_path: RefCell::new(None),
             telemetry_sampler: RefCell::new(ferraid_proto::telemetry::TelemetrySampler::new()),
             rebuild_target: RefCell::new(None),
+            last_sweep: RefCell::new(None),
         });
 
         let (_, d0_guid, _) = state.resolve("data-0").unwrap();
@@ -2356,6 +2391,7 @@ mod tests {
             ublk_json_path: RefCell::new(None),
             telemetry_sampler: RefCell::new(ferraid_proto::telemetry::TelemetrySampler::new()),
             rebuild_target: RefCell::new(None),
+            last_sweep: RefCell::new(None),
         });
 
         state.core.fail_disk(DiskRef::Data(0));

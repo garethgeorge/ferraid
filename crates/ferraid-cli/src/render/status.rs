@@ -5,8 +5,8 @@ use ferraid_core::array::{DiskHealth, OpKind, OpUnit, ScrubReport};
 use ferraid_core::meta::{MemberRole, MemberState};
 use ferraid_proto::rpc::{FailureReason, StatusInfo};
 use ferraid_proto::status::{
-    ArrayState, ArrayStatus, CompletedJob, JobOutcome, JobTerminalState, OpProgress, PoolWarning,
-    StatusOutcome,
+    ArrayState, ArrayStatus, CompletedJob, JobOutcome, JobTerminalState, LastSweepSummary,
+    OpProgress, PoolWarning, StatusOutcome,
 };
 use ferraid_proto::telemetry::{ArrayLiveTotals, LatencyHist, write_amp_x100};
 
@@ -46,6 +46,57 @@ pub(super) fn format_errs_compact(r: u64, w: u64, i: u64, style: RenderStyle) ->
         parts.push(format!("{i}I"));
     }
     style.red(&parts.join("/"))
+}
+
+fn format_last_sweep_line(sw: &LastSweepSummary, style: RenderStyle) -> String {
+    let op = sw.op.name();
+    let dur = human_duration_ms(sw.duration_ms);
+    let ts_s = sw.finished_at_unix_ms / 1_000;
+    let detail = match &sw.terminal {
+        JobTerminalState::Failed { message } => {
+            format!("{} failed ({message})", style.badge_fail())
+        }
+        JobTerminalState::Cancelled | JobTerminalState::Interrupted => {
+            format!(
+                "{} {} (clean {}, {dur})",
+                style.badge_warn(),
+                sw.terminal.as_str(),
+                human_bytes(sw.clean_bytes)
+            )
+        }
+        JobTerminalState::Succeeded => match sw.op {
+            OpKind::Verify if sw.mismatched_bytes > 0 => format!(
+                "{} {} mismatched (clean {}, {dur})",
+                style.badge_warn(),
+                human_bytes(sw.mismatched_bytes),
+                human_bytes(sw.clean_bytes)
+            ),
+            OpKind::Verify => format!(
+                "{} ok (clean {}, 0 mismatches, {dur})",
+                style.badge_ok(),
+                human_bytes(sw.clean_bytes)
+            ),
+            OpKind::Scrub if sw.repaired_parity > 0 => {
+                let bytes_part = if sw.repaired_bytes > 0 {
+                    format!(" / {}", human_bytes(sw.repaired_bytes))
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{} ok (clean {}, {} repaired{bytes_part}, {dur})",
+                    style.badge_ok(),
+                    human_bytes(sw.clean_bytes),
+                    sw.repaired_parity
+                )
+            }
+            _ => format!(
+                "{} ok (clean {}, 0 repaired, {dur})",
+                style.badge_ok(),
+                human_bytes(sw.clean_bytes)
+            ),
+        },
+    };
+    format!("last-sweep: {op} {detail}  finished_unix={ts_s}")
 }
 
 fn format_pool_box(
@@ -182,12 +233,19 @@ fn format_pool_box(
         "intent-settle: {idle_str}{verify_part}  sock: {}",
         style.dim(&socket.display().to_string())
     );
+    let line3 = info
+        .last_sweep
+        .as_ref()
+        .map(|sw| format_last_sweep_line(sw, style));
 
     let min_inner = 90usize;
-    let inner_w = min_inner
+    let mut inner_w = min_inner
         .max(visible_len(&title_left) + visible_len(&title_right) + 6)
         .max(visible_len(&line1) + 2)
         .max(visible_len(&line2) + 2);
+    if let Some(ref l3) = line3 {
+        inner_w = inner_w.max(visible_len(l3) + 2);
+    }
 
     if style.unicode {
         let fill = inner_w.saturating_sub(visible_len(&title_left) + visible_len(&title_right) + 4);
@@ -197,7 +255,10 @@ fn format_pool_box(
             "╭─ {title_left} {} {title_right} ─╮",
             style.dim(&dashes)
         );
-        for body in [&line1, &line2] {
+        for body in [Some(&line1), Some(&line2), line3.as_ref()]
+            .into_iter()
+            .flatten()
+        {
             let pad = inner_w.saturating_sub(visible_len(body) + 1);
             let _ = writeln!(out, "│ {body}{}│", " ".repeat(pad));
         }
@@ -207,6 +268,9 @@ fn format_pool_box(
         let _ = writeln!(out, "{title_left}  |  {title_right}");
         let _ = writeln!(out, "  {line1}");
         let _ = writeln!(out, "  {line2}");
+        if let Some(ref l3) = line3 {
+            let _ = writeln!(out, "  {l3}");
+        }
     }
 }
 

@@ -17,6 +17,7 @@ use ferraid_proto::rpc::{ArrayLiveTotals, StatusInfo};
 use ferraid_proto::status::ArrayState;
 use ferraid_proto::telemetry::{DiskLiveRates, DiskOsRates};
 
+use crate::cli::StatusFormat;
 use crate::output::CommandOutcome;
 #[cfg(feature = "tui")]
 use crate::render::stdout_is_tty;
@@ -320,6 +321,7 @@ fn render_pool_list(
     pools: &[KnownPool],
     style: RenderStyle,
     scanned: bool,
+    format: StatusFormat,
 ) -> Result<CommandOutcome> {
     let summaries: Vec<PoolSummary> = pools.iter().map(build_pool_summary).collect();
     let worst_class = summaries
@@ -327,6 +329,11 @@ fn render_pool_list(
         .map(|s| s.exit_code)
         .max_by_key(|c| c.code())
         .unwrap_or(ExitClass::Ok);
+
+    if format == StatusFormat::Prometheus {
+        let text = render::format_prometheus_summaries(&summaries);
+        return CommandOutcome::with_class(worst_class, Some(text), &summaries);
+    }
 
     let has_unprobed_stopped = !scanned
         && pools.iter().any(|kp| {
@@ -353,6 +360,7 @@ pub fn cmd_pool_list(
         scan_disks,
         is_root(),
         style,
+        StatusFormat::Human,
     )
 }
 
@@ -363,11 +371,12 @@ fn cmd_pool_list_with_root(
     scan_disks: bool,
     has_root: bool,
     style: RenderStyle,
+    format: StatusFormat,
 ) -> Result<CommandOutcome> {
     ensure_scan_disks_root_with_flag(scan_disks, has_root)?;
     let run_dir = resolve_run_dir(run_dir);
     let pools = discover_all_pools(&run_dir, host_config_dir, scan_dir, scan_disks)?;
-    render_pool_list(&pools, style, scan_disks || scan_dir.is_some())
+    render_pool_list(&pools, style, scan_disks || scan_dir.is_some(), format)
 }
 
 pub(super) const WATCH_INTERVAL_MIN_MS: u64 = 1_000;
@@ -579,13 +588,40 @@ pub fn cmd_status(
     run_dir: Option<&Path>,
     host_config_dir: Option<&Path>,
 ) -> Result<CommandOutcome> {
-    let mut stderr = std::io::stderr();
-    cmd_status_with_io(
+    cmd_status_formatted(
         pool,
         all,
         scan_disks,
         plain,
         color,
+        StatusFormat::Human,
+        scan_dir,
+        run_dir,
+        host_config_dir,
+    )
+}
+
+/// `ferraid status [pool] [--all] [--format human|prometheus] ...`
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_status_formatted(
+    pool: Option<&str>,
+    all: bool,
+    scan_disks: bool,
+    plain: bool,
+    color: ColorMode,
+    format: StatusFormat,
+    scan_dir: Option<&Path>,
+    run_dir: Option<&Path>,
+    host_config_dir: Option<&Path>,
+) -> Result<CommandOutcome> {
+    let mut stderr = std::io::stderr();
+    cmd_status_with_format_and_io(
+        pool,
+        all,
+        scan_disks,
+        plain,
+        color,
+        format,
         scan_dir,
         run_dir,
         host_config_dir,
@@ -594,6 +630,7 @@ pub fn cmd_status(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn cmd_status_with_io<W: Write>(
     pool: Option<&str>,
@@ -601,6 +638,35 @@ pub(super) fn cmd_status_with_io<W: Write>(
     scan_disks: bool,
     plain: bool,
     color: ColorMode,
+    scan_dir: Option<&Path>,
+    run_dir: Option<&Path>,
+    host_config_dir: Option<&Path>,
+    has_root: bool,
+    err: &mut W,
+) -> Result<CommandOutcome> {
+    cmd_status_with_format_and_io(
+        pool,
+        all,
+        scan_disks,
+        plain,
+        color,
+        StatusFormat::Human,
+        scan_dir,
+        run_dir,
+        host_config_dir,
+        has_root,
+        err,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn cmd_status_with_format_and_io<W: Write>(
+    pool: Option<&str>,
+    all: bool,
+    scan_disks: bool,
+    plain: bool,
+    color: ColorMode,
+    format: StatusFormat,
     scan_dir: Option<&Path>,
     run_dir: Option<&Path>,
     host_config_dir: Option<&Path>,
@@ -619,6 +685,7 @@ pub(super) fn cmd_status_with_io<W: Write>(
             scan_disks,
             has_root,
             style,
+            format,
         );
     }
 
@@ -644,7 +711,7 @@ pub(super) fn cmd_status_with_io<W: Write>(
     } else {
         let locals = discover_local_pools(&resolved_run_dir, host_config_dir);
         if pool.is_none() && locals.len() != 1 {
-            return render_pool_list(&locals, style, false);
+            return render_pool_list(&locals, style, false, format);
         }
         match_pool_in_list(&locals, pool, true)?.clone()
     };
@@ -658,12 +725,25 @@ pub(super) fn cmd_status_with_io<W: Write>(
                 );
             }
             let (info, chosen_sock) = fetch_status(&target.admin_sock, &target.mon_sock)?;
+            if format == StatusFormat::Prometheus {
+                let outcome = render::status_outcome(&info.status);
+                let text = render::format_prometheus_status(&info);
+                return CommandOutcome::with_class(
+                    exit_class_for_status(outcome),
+                    Some(text),
+                    &info,
+                );
+            }
             let (human, outcome) = render::format_status_styled(&info, &chosen_sock, style);
             return CommandOutcome::with_class(exit_class_for_status(outcome), Some(human), &info);
         }
         PoolLiveness::Unreachable(_) => {
             let summary = build_pool_summary(&target);
             let exit_class = summary.exit_code;
+            if format == StatusFormat::Prometheus {
+                let text = render::format_prometheus_summaries(std::slice::from_ref(&summary));
+                return CommandOutcome::with_class(exit_class, Some(text), &summary);
+            }
             let human = render::format_pools_table(std::slice::from_ref(&summary), style);
             return CommandOutcome::with_class(exit_class, Some(human), &summary);
         }
@@ -673,6 +753,10 @@ pub(super) fn cmd_status_with_io<W: Write>(
     // Stopped local (or scanned foreign) pool view.
     let summary = build_pool_summary(&target);
     let exit_class = summary.exit_code;
+    if format == StatusFormat::Prometheus {
+        let text = render::format_prometheus_summaries(std::slice::from_ref(&summary));
+        return CommandOutcome::with_class(exit_class, Some(text), &summary);
+    }
     let human = if let Some(ref meta) = target.meta {
         render::format_offline_pool(&render::OfflinePoolView {
             array_guid: target.pool_guid,
@@ -940,5 +1024,171 @@ mod tests {
         assert_eq!(proto_summary.health_kind, PoolHealthBadge::Fail);
         assert_eq!(proto_summary.exit_code, ExitClass::Attention);
         assert!(proto_summary.note.contains("corrupt frame"));
+    }
+
+    #[test]
+    fn status_format_prometheus_works_for_sole_pool_and_all_without_duplicate_headers() {
+        use std::collections::BTreeSet;
+        use std::sync::Arc;
+
+        use ferraid_control::control::ipc::{HandlerAction, IpcHandler, SocketRole, serve};
+        use ferraid_core::format::config_page::ConfigPage;
+        use ferraid_core::meta::{
+            ARRAY_META_FORMAT_VERSION, DEFAULT_IO_ALIGN, Hash128, MemberMeta, PoolGuid, PoolName,
+        };
+        use ferraid_datapath::disk::host_config::host_config_path_for_pool;
+        use ferraid_datapath::disk::pool_lock::{
+            RuntimeMeta, admin_sock_path, meta_json_path, mon_sock_path, write_runtime_meta,
+        };
+        use ferraid_proto::rpc::{PROTOCOL_VERSION, RpcRequest, RpcResponse};
+
+        use crate::output::emit_outcome;
+        use crate::test_support::{sample_status_info, with_vdev_count};
+
+        struct FakeStatusHandler(StatusInfo);
+        impl IpcHandler for FakeStatusHandler {
+            fn handle(&self, _role: SocketRole, req: RpcRequest) -> HandlerAction {
+                match req {
+                    RpcRequest::Ping => HandlerAction::Reply(RpcResponse::Pong),
+                    RpcRequest::Status => HandlerAction::Reply(RpcResponse::Status(self.0.clone())),
+                    _ => HandlerAction::Reply(RpcResponse::Ok),
+                }
+            }
+        }
+
+        let seed_live_pool = |run_dir: &Path, host_dir: &Path, name: &str, guid: Guid| {
+            let meta = ferraid_core::meta::ArrayMeta {
+                format_version: ARRAY_META_FORMAT_VERSION,
+                config_placement: ConfigPlacement::Host,
+                array_guid: PoolGuid::try_from(guid).unwrap(),
+                array_name: PoolName::new(name).unwrap(),
+                region_size: 65536,
+                io_align: DEFAULT_IO_ALIGN,
+                members: vec![
+                    MemberMeta::new_data(
+                        ferraid_core::meta::PayloadPartUuid::try_from(Guid([0x11; 16])).unwrap(),
+                        ferraid_core::parity::DataSlot::new(0).unwrap(),
+                        MemberState::Ok,
+                        1 << 20,
+                        None,
+                    ),
+                    MemberMeta::new_parity(
+                        ferraid_core::meta::PayloadPartUuid::try_from(Guid([0x22; 16])).unwrap(),
+                        ferraid_core::parity::ParityKind::P,
+                        MemberState::Ok,
+                        1 << 20,
+                        0,
+                        None,
+                        None,
+                    ),
+                ],
+            };
+            let page = ConfigPage::encode_page(&meta, 1, 1, Hash128::ZERO).unwrap();
+            let mut img = vec![0u8; 8192];
+            img[..4096].copy_from_slice(&page);
+            let path = host_config_path_for_pool(Some(host_dir), guid);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, &img).unwrap();
+
+            write_runtime_meta(
+                &meta_json_path(run_dir, guid),
+                &RuntimeMeta {
+                    pool_guid: guid.to_hex(),
+                    pool_name: name.into(),
+                    pid: std::process::id(),
+                    boot_id: 1,
+                    protocol_version: PROTOCOL_VERSION,
+                    started_at_unix: 0,
+                },
+            )
+            .unwrap();
+            let mut info = with_vdev_count(sample_status_info(name, guid), 1, 1 << 20);
+            info.vdevs[0].guest_read_lat.record_us(50);
+            let admin = admin_sock_path(run_dir, guid);
+            let mon = mon_sock_path(run_dir, guid);
+            serve(
+                &admin,
+                Some((mon.as_path(), None)),
+                Arc::new(FakeStatusHandler(info)),
+            )
+            .unwrap()
+        };
+
+        let tmp = tempfile::Builder::new()
+            .prefix("frpr")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let run_dir = tmp.path().join("r");
+        let host_dir = tmp.path().join("h");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::create_dir_all(&host_dir).unwrap();
+
+        let g1 = Guid([0xA1; 16]);
+        let srv1 = seed_live_pool(&run_dir, &host_dir, "alpha", g1);
+
+        // 1. Sole live pool auto-selected with `--format prometheus`.
+        let out_sole = cmd_status_formatted(
+            None,
+            false,
+            false,
+            false,
+            ColorMode::Auto,
+            StatusFormat::Prometheus,
+            None,
+            Some(&run_dir),
+            Some(&host_dir),
+        )
+        .unwrap();
+        assert_eq!(out_sole.exit_code(), 0);
+        let mut prom_sole = Vec::new();
+        emit_outcome(&out_sole, false, &mut prom_sole).unwrap();
+        let sole_text = String::from_utf8(prom_sole).unwrap();
+        assert!(sole_text.contains("ferraid_pool_online{pool=\"alpha\""));
+        assert!(sole_text.contains("le=\"+Inf\""));
+
+        // 2. Add a 2nd live pool and scrape `--all --format prometheus`: zero duplicate `# HELP`/`# TYPE`.
+        let g2 = Guid([0xB2; 16]);
+        let srv2 = seed_live_pool(&run_dir, &host_dir, "beta", g2);
+        let out_all = cmd_status_formatted(
+            None,
+            true,
+            false,
+            false,
+            ColorMode::Auto,
+            StatusFormat::Prometheus,
+            None,
+            Some(&run_dir),
+            Some(&host_dir),
+        )
+        .unwrap();
+        assert_eq!(out_all.exit_code(), 0);
+        let mut prom_all = Vec::new();
+        emit_outcome(&out_all, false, &mut prom_all).unwrap();
+        let all_text = String::from_utf8(prom_all).unwrap();
+        assert!(all_text.contains("pool=\"alpha\""));
+        assert!(all_text.contains("pool=\"beta\""));
+
+        let mut helps = BTreeSet::new();
+        let mut types = BTreeSet::new();
+        for line in all_text.lines() {
+            if let Some(rest) = line.strip_prefix("# HELP ") {
+                let family = rest.split_whitespace().next().unwrap();
+                assert!(
+                    helps.insert(family.to_string()),
+                    "duplicate # HELP for {family}"
+                );
+            } else if let Some(rest) = line.strip_prefix("# TYPE ") {
+                let family = rest.split_whitespace().next().unwrap();
+                assert!(
+                    types.insert(family.to_string()),
+                    "duplicate # TYPE for {family}"
+                );
+            }
+        }
+        assert!(!helps.is_empty());
+        assert_eq!(helps, types);
+
+        srv1.shutdown().unwrap();
+        srv2.shutdown().unwrap();
     }
 }

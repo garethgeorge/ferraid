@@ -1502,6 +1502,7 @@ impl FuzzEnv {
                             host_config_dir: Some(self.host_dir.clone()),
                             intent_log_dir: None,
                             run_dir: Some(self.run_dir.clone()),
+                            ..Default::default()
                         },
                     )
                     .unwrap_or_else(|e| panic!("offline add failed ({e:#}): {}", self.ctx()));
@@ -1525,6 +1526,7 @@ impl FuzzEnv {
                             host_config_dir: Some(self.host_dir.clone()),
                             intent_log_dir: None,
                             run_dir: Some(self.run_dir.clone()),
+                            ..Default::default()
                         },
                     );
                     assert!(

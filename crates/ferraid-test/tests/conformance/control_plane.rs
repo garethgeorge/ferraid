@@ -494,6 +494,7 @@ fn two_socket_permissions_and_observer_enforcement() {
                     disk_os: Vec::new(),
                     vdevs: Vec::new(),
                     recent_events: Vec::new(),
+                    last_sweep: None,
                 }),
                 RpcRequest::Events { .. } => RpcResponse::Events {
                     events: Vec::new(),

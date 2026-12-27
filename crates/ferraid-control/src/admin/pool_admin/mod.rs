@@ -20,9 +20,11 @@ mod remove;
 #[cfg(test)]
 mod tests;
 
+pub use grow::{
+    AddDisksOp, AddOptions, AddParityResyncKind, AddReport, ClearProgress, DataClearMode,
+};
 #[cfg(any(test, feature = "test-utils"))]
-pub use grow::add_data_disks_with_options;
-pub use grow::{AddDisksOp, AddOptions, AddReport};
+pub use grow::{add_data_disks_with_options, add_disks_with_options};
 #[cfg(any(test, feature = "test-utils"))]
 pub use import::import_pool;
 pub use import::{ImportPoolOp, ImportReport};
@@ -43,18 +45,22 @@ pub use remove::{remove_disk_with_options, remove_disk_with_wipe};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
+use ferraid_core::blockdev::BlockDev;
 use ferraid_core::config_store::ReplicaId;
 use ferraid_core::file_dev::FileDev;
-use ferraid_core::meta::{ArrayMeta, Guid, MemberRole, MemberState, MetaPartUuid, PayloadPartUuid};
+use ferraid_core::meta::{
+    ArrayMeta, Guid, MemberMeta, MemberRole, MemberState, MetaPartUuid, PayloadPartUuid,
+};
 
 use ferraid_datapath::disk::assemble::{
     MirrorReplicaTag, OfflineDisk, OfflinePool, OpenPoolOptions, open_offline_pool_with_lock,
 };
-use ferraid_datapath::disk::device::DeviceKey;
+use ferraid_datapath::disk::device::{DeviceKey, ReadWrite, open_exclusive_backing};
 use ferraid_datapath::disk::host_config::pool_intent_path;
 use ferraid_datapath::disk::member_format::{
-    format_host_intent_file, format_parity_intent, intent_params_with_epoch,
+    ensure_external_intent_file, format_parity_intent, format_parity_intent_with_dirty,
+    intent_params_with_epoch, open_parity_intent,
 };
 
 pub(super) fn disk_wipe_targets(d: &OfflineDisk) -> Vec<(DeviceKey, PathBuf)> {
@@ -204,6 +210,47 @@ pub(super) fn sync_and_commit_offline_update(
     Ok((seqno, replica_count))
 }
 
+fn resolve_parity_intent_dev(
+    lp: &OfflinePool,
+    m: &MemberMeta,
+    intent_dir: &Path,
+    pool_id: &str,
+    min_bytes: u64,
+) -> Result<FileDev> {
+    if m.intent_part_uuid().is_some() {
+        let Some(d) = lp.disks.get(&m.part_uuid.as_guid()) else {
+            bail!(
+                "parity member {} dedicated intent partition device must be present",
+                m.label()
+            );
+        };
+        let dev = d
+            .intent_part
+            .as_ref()
+            .map(|(dev, _)| dev.clone())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "parity disk {} dedicated intent partition not found",
+                    d.path.display()
+                )
+            })?;
+        ensure!(
+            dev.len_bytes() >= min_bytes,
+            "parity member {} dedicated intent partition ({} B) is too small ({} B required)",
+            m.label(),
+            dev.len_bytes(),
+            min_bytes
+        );
+        Ok(dev)
+    } else {
+        let ipath = pool_intent_path(intent_dir, pool_id, &m.part_uuid.to_hex());
+        ensure_external_intent_file(&ipath, min_bytes)?;
+        open_exclusive_backing::<ReadWrite>(&ipath)
+            .with_context(|| format!("open host intent file {}", ipath.display()))?
+            .into_file_dev()
+    }
+}
+
 /// Recreate every `state: ok` parity member's intent log (except `exclude`, if
 /// given) ALL-DIRTY with `parity_cover` at each parity member's own
 /// `parity_epoch`. Callers MUST run this BEFORE their config commit.
@@ -232,32 +279,103 @@ pub(super) fn mark_all_parity_dirty(
             parity_cover,
             m.parity_epoch(),
         );
-        if m.intent_part_uuid().is_some() {
-            let Some(d) = lp.disks.get(&m.part_uuid.as_guid()) else {
-                bail!(
-                    "parity member {} dedicated intent partition device must be present",
-                    m.label()
-                );
-            };
-            let idev = d
-                .intent_part
-                .as_ref()
-                .map(|(dev, _)| dev.clone())
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "parity disk {} dedicated intent partition not found",
-                        d.path.display()
-                    )
-                })?;
-            smol::block_on(format_parity_intent(idev, &iparams))
-                .with_context(|| format!("recreate dedicated intent partition on {}", m.label()))?;
-        } else {
-            let ipath = pool_intent_path(&intent_dir, &pool_id, &m.part_uuid.to_hex());
-            format_host_intent_file(&ipath, &iparams)
-                .with_context(|| format!("recreate host intent log for {}", m.label()))?;
-        }
+        let idev =
+            resolve_parity_intent_dev(lp, m, &intent_dir, &pool_id, iparams.device_len_required())?;
+        smol::block_on(format_parity_intent(idev, &iparams))
+            .with_context(|| format!("recreate intent log on {}", m.label()))?;
         rewritten += 1;
     }
 
     Ok(rewritten)
+}
+
+/// Update every `state: ok` existing parity member's intent log when adding
+/// zero-filled (`--clear` / `--precleared`) data disk(s) expands `parity_cover`
+/// from `old_parity_cover` to `new_parity_cover` (`new_parity_cover >
+/// old_parity_cover`).
+///
+/// Marks ONLY regions covering `[old_parity_cover..new_parity_cover)` dirty
+/// (preserving existing clean regions `[0..old_parity_cover / region_size)` and
+/// any pre-existing dirty bits). If an existing parity member's intent log is
+/// missing, corrupt, or fails geometry/epoch checks, falls back conservatively
+/// to ALL-DIRTY at `new_parity_cover`. Callers MUST run this BEFORE their
+/// config commit.
+pub(super) fn mark_parity_tail_dirty(
+    lp: &OfflinePool,
+    old_parity_cover: u64,
+    new_parity_cover: u64,
+    override_intent_dir: Option<&Path>,
+) -> Result<(usize, u64)> {
+    ensure!(
+        new_parity_cover > old_parity_cover,
+        "mark_parity_tail_dirty requires expanded parity_cover ({new_parity_cover} > {old_parity_cover})"
+    );
+    let uuid = *lp.meta.array_guid.as_bytes();
+    let pool_id = lp.meta.array_guid.to_hex();
+    let region_size = lp.meta.region_size;
+    let old_region_count = old_parity_cover.div_ceil(region_size).max(1);
+    let new_region_count = new_parity_cover.div_ceil(region_size).max(1);
+    let tail_start_region = old_parity_cover / region_size;
+    let tail_regions = new_region_count - tail_start_region;
+    let intent_dir = override_intent_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| lp.intent_log_dir.clone());
+
+    let mut updated = 0usize;
+    for m in lp.meta.members_of(MemberRole::Parity) {
+        if m.state != MemberState::Ok {
+            continue;
+        }
+        let old_iparams = intent_params_with_epoch(
+            uuid,
+            *m.part_uuid.as_bytes(),
+            region_size,
+            old_parity_cover,
+            m.parity_epoch(),
+        );
+        let new_iparams = intent_params_with_epoch(
+            uuid,
+            *m.part_uuid.as_bytes(),
+            region_size,
+            new_parity_cover,
+            m.parity_epoch(),
+        );
+        let idev = resolve_parity_intent_dev(
+            lp,
+            m,
+            &intent_dir,
+            &pool_id,
+            new_iparams.device_len_required(),
+        )?;
+
+        let existing = smol::block_on(open_parity_intent(idev.clone(), uuid, Some(&old_iparams)))
+            .with_context(|| format!("open existing intent log on {}", m.label()))?;
+        match existing {
+            None => {
+                smol::block_on(format_parity_intent(idev, &new_iparams)).with_context(|| {
+                    format!("recreate missing/stale intent log on {}", m.label())
+                })?;
+            }
+            Some(log) if new_region_count == old_region_count => {
+                smol::block_on(log.mark_dirty(tail_start_region..new_region_count))
+                    .with_context(|| format!("mark tail region(s) dirty on {}", m.label()))?;
+            }
+            Some(log) => {
+                let mut dirty: Vec<u64> = log
+                    .dirty_regions()
+                    .into_iter()
+                    .filter(|&r| r < new_region_count)
+                    .collect();
+                dirty.extend(tail_start_region..new_region_count);
+                drop(log);
+                smol::block_on(format_parity_intent_with_dirty(idev, &new_iparams, dirty))
+                    .with_context(|| {
+                        format!("expand intent log with tail dirty bits on {}", m.label())
+                    })?;
+            }
+        }
+        updated += 1;
+    }
+
+    Ok((updated, tail_regions))
 }
