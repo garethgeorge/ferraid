@@ -25,17 +25,17 @@ use ferraid_datapath::ublk::array_target::{self, ArrayHandle};
 /// rig arrays small while still exercising multi-region intent tracking.
 pub const RIG_REGION_SIZE: u64 = 64 << 20;
 
-/// Start offset of GPT Partition 1 (payload) on `ConfigPlacement::All`
+/// Start offset of GPT Partition 1 (payload) on `ConfigPlacement::OnDisk`
 /// member disks formatted by [`ArrayRig`] (1 MiB alignment).
 pub const GPT_PAYLOAD_OFFSET: u64 = 1 << 20;
 
-/// Symmetric GPT overhead per member disk in `ConfigPlacement::All`:
+/// Symmetric GPT overhead per member disk in `ConfigPlacement::OnDisk`:
 /// 1 MiB primary GPT head alignment + 1 MiB Partition 2 (`FERRAID_META_TYPE_GUID`)
 /// + 1 MiB backup GPT tail alignment = 3 MiB.
 pub const GPT_OVERHEAD_BYTES: u64 = (2 << 20) + DEFAULT_META_PARTITION_BYTES;
 
 /// Backing-file length for a desired USABLE (Partition 1 / vdev-visible) size
-/// under symmetric `ConfigPlacement::All`: `align_up(usable, 1 MiB) + 3 MiB`.
+/// under symmetric `ConfigPlacement::OnDisk`: `align_up(usable, 1 MiB) + 3 MiB`.
 /// Equal-sized data and parity disks get identical Partition 1 and Partition 2
 /// bounds.
 pub fn data_backing_len(usable: u64) -> u64 {
@@ -43,7 +43,7 @@ pub fn data_backing_len(usable: u64) -> u64 {
 }
 
 /// Parity backing-file length for a given parity cover under symmetric
-/// `ConfigPlacement::All`: identical to [`data_backing_len`].
+/// `ConfigPlacement::OnDisk`: identical to [`data_backing_len`].
 pub fn parity_backing_len(pcover: u64, _region_size: u64) -> u64 {
     let aligned_cover = align_up(pcover.max(1 << 20), 1 << 20);
     aligned_cover + GPT_OVERHEAD_BYTES
@@ -74,11 +74,11 @@ pub struct ArrayRig {
 }
 
 impl ArrayRig {
-    /// Build and format a symmetric `ConfigPlacement::All` array whose data vdevs
+    /// Build and format a symmetric `ConfigPlacement::OnDisk` array whose data vdevs
     /// expose the given USABLE byte sizes, with `parity_count` parity disks.
     /// Every member disk gets Partition 1 (payload) + 1 MiB Partition 2
-    /// (2PC `ConfigPage`), paired with an isolated per-rig `host_config_dir`
-    /// (`config.img` + `intent_p*.img`) under `<scratch>/pools`.
+    /// (`ConfigPage`), paired with an isolated per-rig `host_config_dir`
+    /// (`config.img` + `intent_*.img`) under `<scratch>/pools`.
     pub fn create(data_sizes: &[u64], parity_count: usize) -> Result<Self> {
         anyhow::ensure!(!data_sizes.is_empty(), "rig needs at least one data disk");
         anyhow::ensure!(parity_count >= 1, "rig needs at least one parity disk");
@@ -125,13 +125,13 @@ impl ArrayRig {
             DEFAULT_GRANULE_SIZE,
             RIG_REGION_SIZE,
             &CreateOptions {
-                config_placement: ConfigPlacement::All,
+                config_placement: ConfigPlacement::OnDisk,
                 data_init: DataInitMode::Fresh,
-                host_config_dirs: vec![host_config_dir.clone()],
+                host_config_dir: Some(host_config_dir.clone()),
                 ..Default::default()
             },
         )
-        .context("format_pool_with_options (ConfigPlacement::All)")?;
+        .context("format_pool_with_options (ConfigPlacement::OnDisk)")?;
 
         let run_dir_guard = tempfile::Builder::new()
             .prefix("fr-")
@@ -186,7 +186,7 @@ impl ArrayRig {
     /// this rig's isolated `host_config_dir`.
     pub fn start_with_devices(&self, devices: &[PathBuf]) -> Result<ArrayHandle> {
         let mut opts = StartOptions::for_pool("rig");
-        opts.host_config_dirs = vec![self.host_config_dir.clone()];
+        opts.host_config_dir = Some(self.host_config_dir.clone());
         array_target::start_array_with_options(devices, opts)
     }
 

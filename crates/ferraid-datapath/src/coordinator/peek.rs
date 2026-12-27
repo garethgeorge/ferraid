@@ -16,7 +16,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -104,14 +103,6 @@ impl CoreSnapshot {
     }
 }
 
-fn format_mirror_failures(failed: &[(PathBuf, String)]) -> String {
-    failed
-        .iter()
-        .map(|(p, e)| format!("{}: {e}", p.display()))
-        .collect::<Vec<_>>()
-        .join("; ")
-}
-
 /// Edge-triggered diff state for coordinator transitions and monotonic
 /// [`CoreSnapshot`] versioning.
 pub(crate) struct TransitionTracker {
@@ -121,7 +112,7 @@ pub(crate) struct TransitionTracker {
     pending_failure_persist: Cell<bool>,
     last_intent_degraded: RefCell<Vec<bool>>,
     last_intent_degraded_gen: Cell<u64>,
-    last_mirror_failures: RefCell<Vec<(PathBuf, String)>>,
+    last_mirror_failure: RefCell<Option<String>>,
     snapshot_version: Cell<u64>,
 }
 
@@ -140,7 +131,7 @@ impl TransitionTracker {
             pending_failure_persist: Cell::new(false),
             last_intent_degraded: RefCell::new(vec![false; n_parity]),
             last_intent_degraded_gen: Cell::new(0),
-            last_mirror_failures: RefCell::new(Vec::new()),
+            last_mirror_failure: RefCell::new(None),
             snapshot_version: Cell::new(0),
         }
     }
@@ -240,14 +231,18 @@ impl TransitionTracker {
         changed
     }
 
-    /// Update tracked config-mirror failures and emit `ConfigMirrorDegraded`
-    /// into `peek` when the non-empty failure set changes.
-    pub(crate) fn sync_mirror_degraded(&self, failed: Vec<(PathBuf, String)>, peek: &PeekHandle) {
-        let mut prev = self.last_mirror_failures.borrow_mut();
+    /// Update tracked config-mirror failure and emit `ConfigMirrorDegraded`
+    /// into `peek` when the failure detail changes.
+    pub(crate) fn sync_mirror_degraded(&self, failed: Option<String>, peek: &PeekHandle) {
+        let mut prev = self.last_mirror_failure.borrow_mut();
         if failed != *prev {
-            if !failed.is_empty() {
-                let detail = format_mirror_failures(&failed);
-                peek.emit_event(Severity::Warn, EventKind::ConfigMirrorDegraded { detail });
+            if let Some(ref detail) = failed {
+                peek.emit_event(
+                    Severity::Warn,
+                    EventKind::ConfigMirrorDegraded {
+                        detail: detail.clone(),
+                    },
+                );
             }
             *prev = failed;
         }
@@ -255,6 +250,24 @@ impl TransitionTracker {
 }
 
 impl CoordState {
+    /// Return [`PoolWarning::ReadOnlyDirtyDegraded`] when serving read-only
+    /// with degraded data disks and an unclean/dirty parity intent state.
+    pub(super) fn read_only_dirty_degraded_warning(&self) -> Option<PoolWarning> {
+        if !self.boot.read_only {
+            return None;
+        }
+        let dirty_regions = self.core.dirty_region_union().count_ones();
+        if self.boot.read_only_was_clean && dirty_regions == 0 {
+            return None;
+        }
+        let has_degraded_data = self
+            .core
+            .health()
+            .into_iter()
+            .any(|(d, h)| matches!(d, DiskRef::Data(_)) && h != DiskHealth::Healthy);
+        has_degraded_data.then_some(PoolWarning::ReadOnlyDirtyDegraded { dirty_regions })
+    }
+
     /// Re-evaluate `ArrayState` and emit `EventKind::StateChanged` on changes.
     pub(super) fn sync_array_state(&self) {
         let health = self.core.health();
@@ -281,11 +294,11 @@ impl CoordState {
         );
     }
 
-    /// Update tracked config host replica failures and emit
-    /// `ConfigMirrorDegraded` when the failure set changes.
+    /// Update tracked config host replica failure and emit
+    /// `ConfigMirrorDegraded` when the failure state changes.
     pub(super) fn sync_mirror_degraded(&self) {
         self.transitions
-            .sync_mirror_degraded(self.config.degraded_hosts(), &self.peek);
+            .sync_mirror_degraded(self.config.degraded_host(), &self.peek);
     }
 
     /// Construct a side-effect-free [`CoreSnapshot`] for `version`.
@@ -375,9 +388,6 @@ impl CoordState {
         let metadata = self.metadata_status();
 
         let dirty_regions = self.core.dirty_region_union().count_ones();
-        let has_degraded_data = members
-            .iter()
-            .any(|m| m.role == MemberRole::Data && m.health != DiskHealth::Healthy);
 
         let mut warnings = Vec::new();
         if self.config.is_single_config_copy() {
@@ -392,20 +402,14 @@ impl CoordState {
                     .into(),
             });
         }
-        let degraded_hosts = self.config.degraded_hosts();
-        if !degraded_hosts.is_empty() {
-            warnings.push(PoolWarning::ConfigMirrorDegraded {
-                detail: format_mirror_failures(&degraded_hosts),
-            });
+        if let Some(detail) = self.config.degraded_host() {
+            warnings.push(PoolWarning::ConfigMirrorDegraded { detail });
         }
         if self.user_recovery_unavailable.get() {
             warnings.push(PoolWarning::UserRecoveryUnavailable);
         }
-        if self.boot.read_only
-            && (!self.boot.read_only_was_clean || dirty_regions > 0)
-            && has_degraded_data
-        {
-            warnings.push(PoolWarning::ReadOnlyDirtyDegraded { dirty_regions });
+        if let Some(warn) = self.read_only_dirty_degraded_warning() {
+            warnings.push(warn);
         }
 
         CoreSnapshot {
@@ -804,18 +808,6 @@ mod tests {
     }
 
     #[test]
-    fn format_mirror_failures_joins_target_and_error_cleanly() {
-        let failed = vec![
-            (PathBuf::from("/mnt/usb"), "not found".to_string()),
-            (PathBuf::from("/boot/ferraid/cfg.json"), "timed out".into()),
-        ];
-        assert_eq!(
-            format_mirror_failures(&failed),
-            "/mnt/usb: not found; /boot/ferraid/cfg.json: timed out"
-        );
-    }
-
-    #[test]
     fn transition_tracker_detects_state_intent_and_mirror_edges() {
         let peek = PeekHandle::new(dummy_snapshot(1));
         let tracker = TransitionTracker::new(ArrayState::Recovering, 0, 2);
@@ -855,11 +847,11 @@ mod tests {
         assert!(!tracker.intent_degraded_gen_changed(1));
         assert!(tracker.intent_degraded_gen_changed(2));
 
-        // Mirror failures: emits on new non-empty set, ignores repeats, quiet on clear.
-        let fail1 = vec![(PathBuf::from("/mnt/usb"), "eio".into())];
+        // Mirror failure: emits on new Some detail, ignores repeats, quiet on clear.
+        let fail1 = Some("/mnt/usb: eio".to_string());
         tracker.sync_mirror_degraded(fail1.clone(), &peek);
         tracker.sync_mirror_degraded(fail1, &peek);
-        tracker.sync_mirror_degraded(Vec::new(), &peek);
+        tracker.sync_mirror_degraded(None, &peek);
 
         let (evs, latest, missed) = peek.events(None, None);
         assert_eq!(missed, 0);

@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, ensure};
-use ferraid_core::meta::Guid;
+use ferraid_core::meta::{Guid, PoolName};
 use serde::{Deserialize, Serialize};
 
 use crate::disk::fs_atomic::{
@@ -60,43 +60,6 @@ const POOL_LOCK_MODE: u32 = 0o600;
 const META_JSON_MODE: u32 = 0o644;
 const UBLK_JSON_MODE: u32 = 0o600;
 const POOL_GUID_MARKER_MODE: u32 = 0o644;
-
-// ---- Safe pool / member name validation ----------------------------------
-
-/// Validate a pool or member name against `^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`.
-///
-/// Rejects empty names, names longer than 63 characters, leading `.`, `-`, or
-/// `_`, path separators (`/`), `..`, NUL bytes, whitespace, and non-ASCII
-/// characters.
-pub fn validate_safe_name(name: &str) -> Result<()> {
-    ensure!(!name.is_empty(), "name must not be empty");
-    ensure!(
-        name.len() <= 63,
-        "name {:?} exceeds maximum length of 63 characters",
-        name
-    );
-
-    let bytes = name.as_bytes();
-    ensure!(
-        bytes[0].is_ascii_alphanumeric(),
-        "name {:?} must start with an ASCII alphanumeric character [A-Za-z0-9]",
-        name
-    );
-    for &b in &bytes[1..] {
-        ensure!(
-            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'),
-            "name {:?} contains disallowed byte {:#04x} (allowed: [A-Za-z0-9._-])",
-            name,
-            b
-        );
-    }
-    ensure!(
-        !name.contains(".."),
-        "name {:?} must not contain '..'",
-        name
-    );
-    Ok(())
-}
 
 // ---- Standardized runtime directory paths --------------------------------
 
@@ -398,8 +361,8 @@ pub(crate) fn member_symlink_path(
     pool_name: &str,
     member_name: &str,
 ) -> Result<PathBuf> {
-    validate_safe_name(pool_name).context("invalid pool name for symlink")?;
-    validate_safe_name(member_name).context("invalid member name for symlink")?;
+    PoolName::parse(pool_name).context("invalid pool name for symlink")?;
+    PoolName::parse(member_name).context("invalid member name for symlink")?;
     Ok(base_dir.join(pool_name).join(member_name))
 }
 
@@ -432,8 +395,8 @@ pub(crate) fn ensure_member_symlink(
     target_bdev: &Path,
     pool_guid: &str,
 ) -> Result<PathBuf> {
-    validate_safe_name(pool_name).context("invalid pool name for symlink")?;
-    validate_safe_name(member_name).context("invalid member name for symlink")?;
+    PoolName::parse(pool_name).context("invalid pool name for symlink")?;
+    PoolName::parse(member_name).context("invalid member name for symlink")?;
     let expected_guid = pool_guid.trim().to_ascii_lowercase();
     ensure!(!expected_guid.is_empty(), "pool guid must not be empty");
 
@@ -508,8 +471,8 @@ pub(crate) fn rotate_pool_symlinks(
     old_pool_name: &str,
     new_pool_name: &str,
 ) -> Result<PathBuf> {
-    validate_safe_name(old_pool_name).context("invalid old pool name for symlink rotation")?;
-    validate_safe_name(new_pool_name).context("invalid new pool name for symlink rotation")?;
+    PoolName::parse(old_pool_name).context("invalid old pool name for symlink rotation")?;
+    PoolName::parse(new_pool_name).context("invalid new pool name for symlink rotation")?;
 
     let old_dir = base_dir.join(old_pool_name);
     let new_dir = base_dir.join(new_pool_name);
@@ -565,7 +528,7 @@ pub fn remove_pool_symlinks_for_pool(
     pool_name: &str,
     pool_guid: &str,
 ) -> Result<bool> {
-    validate_safe_name(pool_name).context("invalid pool name for symlink removal")?;
+    PoolName::parse(pool_name).context("invalid pool name for symlink removal")?;
     let pool_dir = base_dir.join(pool_name);
     let expected = pool_guid.trim().to_ascii_lowercase();
     if let Some(owner) = read_pool_guid_marker(&pool_dir)?
@@ -664,44 +627,6 @@ mod tests {
             *slot = seed.wrapping_mul(17).wrapping_add(i as u8);
         }
         Guid(b)
-    }
-
-    #[test]
-    fn validate_safe_name_accepts_and_rejects_boundary_cases() {
-        // Valid names: 1 char, 63 chars, mixed alnum + ._-
-        assert!(validate_safe_name("a").is_ok());
-        assert!(validate_safe_name("0").is_ok());
-        assert!(validate_safe_name("tank").is_ok());
-        assert!(validate_safe_name("Pool_01-prod.v2").is_ok());
-        let max_len = "a".repeat(63);
-        assert!(validate_safe_name(&max_len).is_ok());
-
-        // Invalid names
-        let too_long = "a".repeat(64);
-        for bad in [
-            "",
-            &too_long,
-            ".hidden",
-            "-leading-dash",
-            "_leading_under",
-            ".",
-            "..",
-            "a..b",
-            "foo/bar",
-            "../escape",
-            "has space",
-            "has\ttab",
-            "has\nnewline",
-            "has\0nul",
-            "café",
-            "tank:1",
-        ] {
-            assert!(
-                validate_safe_name(bad).is_err(),
-                "expected {:?} to be rejected",
-                bad
-            );
-        }
     }
 
     #[test]

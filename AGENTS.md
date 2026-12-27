@@ -5,11 +5,11 @@ Partition 1) is passed through 1:1 as its own ublk device (plain XFS/ext4, zero
 ferraid metadata inside the mounted area), with redundancy in daemon-internal
 positional `GF(2^8)` P/Q/R parity disks implemented by `ferraid-parity`.
 Array membership and configuration (`ArrayMeta` / `ConfigPage`, sealed A/B
-slots) are replicated across GPT Partition 2 (`FERRAID_META_TYPE_GUID`) and/or
-equal host config directories (`<dir>/<pool_guid_hex>/config.img`, default
-`/var/lib/ferraid/pools`, repeatable via `--host-config-dir <DIR>` with no
-primary/secondary hierarchy), controlled by `ConfigPlacement`
-(`--config-placement all|parity|host`, default `all`). Parity write-intent logs
+slots, 1-phase monotonic commit) are replicated across GPT Partition 2
+(`FERRAID_META_TYPE_GUID`) and the host config directory
+(`<dir>/<pool_guid_hex>/config.img`, default `/var/lib/ferraid/pools`,
+overridable via `--host-config-dir <DIR>`), controlled by `ConfigPlacement`
+(`OnDisk` by default, or `Host` via `--host-only-config`). Parity write-intent logs
 live either in dedicated `FERRAID_INTENT_TYPE_GUID` GPT partitions or off-array
 in `<intent_dir>/<pool_id>/intent_<member_id>.img` (`intent_*.img`), alongside
 `<intent_dir>/<pool_id>/rebuild.state` for resumable rebuilds. Each member has
@@ -31,8 +31,8 @@ Load only the doc matching your task:
 | Change area | Read |
 |---|---|
 | Crate layering, threading, `ublk` ⇄ coordinator, read/write/recovery/shutdown flows | [`docs/architecture.md`](docs/architecture.md) |
-| Load-bearing correctness, durability, 2PC, lock-order invariants, and 8-canary matrix | [`docs/invariants.md`](docs/invariants.md) |
-| `SealedPage`/`AbPair`, `ConfigPage`/`ArrayMeta`, `ConfigMirror` 2PC, `IntentLog`, `RebuildState`, GPT, host/runtime files | [`docs/formats-and-metadata.md`](docs/formats-and-metadata.md) |
+| Load-bearing correctness, durability, config commit, lock-order invariants, and 7-canary matrix | [`docs/invariants.md`](docs/invariants.md) |
+| `SealedPage`/`AbPair`, `ConfigPage`/`ArrayMeta`, 1-phase `ConfigMirror`, `IntentLog`, `RebuildState`, GPT, host/runtime files | [`docs/formats-and-metadata.md`](docs/formats-and-metadata.md) |
 | `BlockDev`/`UringDev`, `ublk`, `ExclusiveBacking`, assembly, `TargetAssessment`/`fingerprint_plan`/`OfflineOp`, NDJSON IPC, CLI/TUI, systemd/udev | [`docs/contracts.md`](docs/contracts.md) |
 | Existing helpers, pools, sync primitives, test rigs, and VM harnesses (reuse first) | [`docs/reusable-components.md`](docs/reusable-components.md) |
 | Test tiers, `SimDev`/`SimExecutor`, 14 `fuzz_*` & 15 `prop_*` targets, `bolero.sh`, VM conformance, coverage, benchmarks | [`docs/testing.md`](docs/testing.md) |
@@ -54,11 +54,11 @@ The entire workspace targets **Linux** (all 9 crates build and test together via
 | Tier 1: Default gate | `just test` (alias: `just ci`) | `nix-shell` (~2.5–3 min warm / ~3.4 min cold `test-opt`; `fmt` + `clippy --all-targets` + `doc` + `cargo test --workspace` + `test-opt` `sim-smoke` ~29–41s, `sim_soak` ~78s, `sim_pool_lifecycle`) |
 | Parity C oracle (SIMD + scalar) | `just parity-test` | `nix-shell` (Intel ISA-L `BSD-3-Clause`) |
 | Tier 2a: Deep Fuzz (Bolero / libFuzzer) | `just fuzz` / `just fuzz-list` / `just fuzz-target` / `just fuzz-asan` / `just fuzz-explore` / `just fuzz-explore-asan` / `just fuzz-cov` / `just fuzz-reduce` / `just fuzz-novel` / `just fuzz-minimize` / `just fuzz-minimize-asan` | `nix-shell` (via `./scripts/bolero.sh`; all 14 byte targets + crate `prop_*` targets) |
-| Tier 2b: Deep Sim (Seeded `ChaCha8Rng`) | `just sim` / `just sim-smoke` / `just sim-explore` / `just sim-deep` / `just sim-repro <seed>` / `just sim-canaries` / `just sim-emit-seeds` | `nix-shell` (via `ferraid-sim` CLI + 8 falsifiability canaries) |
+| Tier 2b: Deep Sim (Seeded `ChaCha8Rng`) | `just sim` / `just sim-smoke` / `just sim-explore` / `just sim-deep` / `just sim-repro <seed>` / `just sim-canaries` / `just sim-emit-seeds` | `nix-shell` (via `ferraid-sim` CLI + 7 falsifiability canaries) |
 | Tier 3: Root VM conformance | `just conformance` / `just conformance-faults` / `just conformance-soak` / `just conformance-all` / `just conformance-qemu` / `just conformance-powercut` / `just conformance-hotplug` | Ephemeral NixOS KVM VM (`nix/vm.nix`), as root (including QEMU `SIGKILL` multi-boot power-cord yank + QMP `virtio-scsi` hotplug) |
 | Coverage (`opt-level = 0`) | `just coverage` / `just coverage-full` | Host / combined Host + VM (skips `sim_soak` & `dm_soak` by default; pass `--include-soak` for `dm_soak`) |
 
-Regular fuzz and simulation testing is expected for changes to parity, metadata codecs, recovery, assembly, or config 2PC. Do most development with `cargo test` and `just test` on the Linux host — they exercise the full workspace and deterministic simulation without booting a VM.
+Regular fuzz and simulation testing is expected for changes to parity, metadata codecs, recovery, assembly, or config replication. Do most development with `cargo test` and `just test` on the Linux host — they exercise the full workspace and deterministic simulation without booting a VM.
 
 Keep this file and the affected `docs/*.md` files current when you change a
 module interface, format, invariant, contract, reusable primitive, or add a

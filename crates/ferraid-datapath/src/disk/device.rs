@@ -31,31 +31,9 @@ pub enum AccessMode {
     ReadWrite,
 }
 
-mod sealed {
-    use super::{AccessKind, AnyExclusiveBacking, ExclusiveBacking, ReadOnly, ReadWrite};
-
-    pub trait AccessKindSealed: Sized {
-        fn wrap_any(backing: ExclusiveBacking<Self>) -> AnyExclusiveBacking
-        where
-            Self: AccessKind;
-    }
-
-    impl AccessKindSealed for ReadOnly {
-        fn wrap_any(backing: ExclusiveBacking<Self>) -> AnyExclusiveBacking {
-            AnyExclusiveBacking::Ro(backing)
-        }
-    }
-
-    impl AccessKindSealed for ReadWrite {
-        fn wrap_any(backing: ExclusiveBacking<Self>) -> AnyExclusiveBacking {
-            AnyExclusiveBacking::Rw(backing)
-        }
-    }
-}
-
 /// Compile-time access capability marker for [`ExclusiveBacking`] and
 /// [`crate::disk::preflight::VerifiedTarget`].
-pub trait AccessKind: sealed::AccessKindSealed + Copy + 'static {
+pub trait AccessKind: Copy + 'static {
     const MODE: AccessMode;
 }
 
@@ -345,10 +323,6 @@ impl<M: AccessKind> ExclusiveBacking<M> {
         M::MODE
     }
 
-    pub(crate) fn into_any(self) -> AnyExclusiveBacking {
-        M::wrap_any(self)
-    }
-
     #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn into_file(self) -> File {
         self.into_inner().into_file()
@@ -356,17 +330,23 @@ impl<M: AccessKind> ExclusiveBacking<M> {
 }
 
 /// Thin runtime bridge storing mixed `ReadOnly` / `ReadWrite` exclusive handles
-/// (e.g. `BackingStore` during pool assembly or `UringDev::from_exclusive`),
-/// while preserving the distinction so `Ro` handles can never silently be
-/// treated as `Rw`.
+/// (e.g. `BackingStore` during pool assembly, `pool_create` member opens, or
+/// `UringDev::from_exclusive`), while preserving the distinction so `Ro`
+/// handles can never silently be treated as `Rw`.
 pub enum AnyExclusiveBacking {
     Ro(ExclusiveBacking<ReadOnly>),
     Rw(ExclusiveBacking<ReadWrite>),
 }
 
-impl<M: AccessKind> From<ExclusiveBacking<M>> for AnyExclusiveBacking {
-    fn from(backing: ExclusiveBacking<M>) -> Self {
-        backing.into_any()
+impl From<ExclusiveBacking<ReadOnly>> for AnyExclusiveBacking {
+    fn from(backing: ExclusiveBacking<ReadOnly>) -> Self {
+        Self::Ro(backing)
+    }
+}
+
+impl From<ExclusiveBacking<ReadWrite>> for AnyExclusiveBacking {
+    fn from(backing: ExclusiveBacking<ReadWrite>) -> Self {
+        Self::Rw(backing)
     }
 }
 

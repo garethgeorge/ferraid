@@ -9,8 +9,7 @@ use ferraid_proto::rpc::{RpcRequest, RpcResponse};
 use crate::control::ipc::{self, RpcClientError};
 use ferraid_datapath::disk::device::has_sysfs_holders;
 use ferraid_datapath::disk::host_config::{
-    effective_intent_dir, host_config_paths_for_pool, matches_pool_selector,
-    read_verified_config_img_for_pool, resolve_host_config_dirs, scan_host_configs_in_dirs,
+    effective_intent_dir, matches_pool_selector, resolve_host_config_dir, scan_host_configs,
 };
 use ferraid_datapath::disk::pool_lock::{
     ADMIN_SOCK_FILENAME, MON_SOCK_FILENAME, RuntimeMeta, admin_sock_path, mon_sock_path,
@@ -151,30 +150,21 @@ pub fn probe_pool_liveness(admin_sock: &Path, mon_sock: &Path) -> PoolLiveness {
 }
 
 /// Discover all local pools (live `<run_dir>/pools/*/meta.json` + local stopped
-/// `<dir>/*/config.img` across equal `host_config_dirs`), merged by `pool_guid`.
+/// `<dir>/*/config.img` in `host_config_dir`), merged by `pool_guid`.
 /// Strictly read-only (zero member block-device IO).
-pub fn discover_local_pools(run_dir: &Path, host_config_dirs: &[PathBuf]) -> Vec<KnownPool> {
+pub fn discover_local_pools(run_dir: &Path, host_config_dir: Option<&Path>) -> Vec<KnownPool> {
     let mut by_guid: BTreeMap<Guid, KnownPool> = BTreeMap::new();
-    let host_dirs = resolve_host_config_dirs(host_config_dirs);
-    let intent_base = effective_intent_dir(None, &host_dirs);
+    let host_dir = resolve_host_config_dir(host_config_dir);
+    let intent_base = effective_intent_dir(None, Some(&host_dir));
 
     // 1. Local stopped / registered host configs (`<dir>/*/config.img`).
-    for (_path, env) in scan_host_configs_in_dirs(&host_dirs) {
+    for (_path, env) in scan_host_configs(&host_dir) {
         let guid = env.meta.array_guid.as_guid();
         let redundancy_warning = if env.meta.config_placement == ConfigPlacement::Host {
-            let paths = host_config_paths_for_pool(&host_dirs, guid);
-            let copies = paths
-                .iter()
-                .filter(|p| read_verified_config_img_for_pool(p, guid).is_some())
-                .count();
-            if copies <= 1 {
-                let parity_count = env.meta.members_of(MemberRole::Parity).count();
-                Some(format!(
-                    "SingleConfigCopy: host-only config placement with P={parity_count} parity has only {copies} config.img copy (pass repeatable --host-config-dir <DIR>)"
-                ))
-            } else {
-                None
-            }
+            let parity_count = env.meta.members_of(MemberRole::Parity).count();
+            Some(format!(
+                "SingleConfigCopy: host-only config placement with P={parity_count} parity has only 1 config.img copy (omit --host-only-config for on-disk Partition 2 redundancy)"
+            ))
         } else {
             None
         };
@@ -363,14 +353,14 @@ fn apply_probed_pool_group(
 /// root) on-disk foreign pools. Strictly read-only.
 pub fn discover_all_pools(
     run_dir: &Path,
-    host_config_dirs: &[PathBuf],
+    host_config_dir: Option<&Path>,
     scan_dir: Option<&Path>,
     include_device_scan: bool,
 ) -> Result<Vec<KnownPool>> {
-    let host_dirs = resolve_host_config_dirs(host_config_dirs);
+    let host_dir = resolve_host_config_dir(host_config_dir);
     let mut pools: BTreeMap<Guid, KnownPool> = BTreeMap::new();
 
-    for kp in discover_local_pools(run_dir, &host_dirs) {
+    for kp in discover_local_pools(run_dir, Some(&host_dir)) {
         pools.insert(kp.pool_guid, kp);
     }
 
@@ -393,7 +383,7 @@ pub fn discover_all_pools(
                 meta: None,
                 config_seqno: 0,
                 config_epoch: 0,
-                locality: classify_pool_locality(guid, &host_dirs),
+                locality: classify_pool_locality(guid, Some(&host_dir)),
                 member_paths: BTreeMap::new(),
                 config_replica_count: 0,
                 config_redundancy_warning: None,
@@ -537,9 +527,9 @@ pub fn resolve_live_pool(
     query: Option<&str>,
     allow_auto_single: bool,
     run_dir: &Path,
-    host_config_dirs: &[PathBuf],
+    host_config_dir: Option<&Path>,
 ) -> Result<KnownPool> {
-    let pools = discover_local_pools(run_dir, host_config_dirs);
+    let pools = discover_local_pools(run_dir, host_config_dir);
     resolve_live_pool_from(&pools, query, allow_auto_single)
 }
 
@@ -583,15 +573,13 @@ mod tests {
         }
         let meta = ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
-            config_placement: ConfigPlacement::All,
+            config_placement: ConfigPlacement::OnDisk,
             array_guid,
             array_name: PoolName::new("demo").unwrap(),
             granule_size: 4096,
             region_size: 64 << 10,
             io_align: DEFAULT_IO_ALIGN,
-            expected_host_replicas: 1,
             members,
-            lineage: Vec::new(),
         };
         (meta, uuids)
     }
@@ -782,8 +770,7 @@ mod tests {
     }
 
     #[test]
-    fn discover_local_pools_emits_single_config_copy_when_second_host_copy_is_zero_byte_or_wrong_guid()
-     {
+    fn discover_local_pools_emits_single_config_copy_for_host_only_placement() {
         use crate::test_support::tempdir;
         use ferraid_core::config_store::{ConfigMirror, ReplicaId};
         use ferraid_core::file_dev::FileDev;
@@ -792,12 +779,10 @@ mod tests {
         let tmp = tempdir();
         let run_dir = tmp.path().join("run");
         let dir_a = tmp.path().join("host-a");
-        let dir_b = tmp.path().join("host-b");
         std::fs::create_dir_all(&run_dir).unwrap();
 
         let (mut meta, _) = five_member_meta();
         meta.config_placement = ConfigPlacement::Host;
-        meta.expected_host_replicas = 2;
         for m in &mut meta.members {
             m.meta_part_uuid = None;
         }
@@ -807,59 +792,19 @@ mod tests {
         create_or_ensure_config_img(&cfg_a).unwrap();
         smol::block_on(ConfigMirror::format(
             vec![(FileDev::open(&cfg_a, true).unwrap(), ReplicaId::Host(0))],
-            meta.clone(),
+            meta,
         ))
         .unwrap();
 
-        // Second host dir has a 0-byte `config.img` -> MUST still emit SingleConfigCopy.
-        let cfg_b = host_config_path(&dir_b.join(guid.to_hex()));
-        std::fs::create_dir_all(cfg_b.parent().unwrap()).unwrap();
-        std::fs::write(&cfg_b, b"").unwrap();
-
-        let pools = discover_local_pools(&run_dir, &[dir_a.clone(), dir_b.clone()]);
+        let pools = discover_local_pools(&run_dir, Some(&dir_a));
         assert_eq!(pools.len(), 1);
         assert!(
             pools[0]
                 .config_redundancy_warning
                 .as_deref()
                 .is_some_and(|w| w.contains("SingleConfigCopy")),
-            "1 valid + 1 0-byte host config.img must emit SingleConfigCopy, got: {:?}",
+            "host-only placement must emit SingleConfigCopy, got: {:?}",
             pools[0].config_redundancy_warning
         );
-
-        // Second host dir has a valid ConfigPage for a DIFFERENT array_guid -> STILL SingleConfigCopy.
-        let mut other_meta = meta.clone();
-        other_meta.array_guid = PoolGuid::try_from(Guid([0xbb; 16])).unwrap();
-        other_meta.array_name = PoolName::new("other").unwrap();
-        create_or_ensure_config_img(&cfg_b).unwrap();
-        smol::block_on(ConfigMirror::format(
-            vec![(FileDev::open(&cfg_b, true).unwrap(), ReplicaId::Host(0))],
-            other_meta,
-        ))
-        .unwrap();
-
-        let pools_wrong = discover_local_pools(&run_dir, &[dir_a.clone(), dir_b.clone()]);
-        let target = pools_wrong
-            .iter()
-            .find(|p| p.pool_guid == guid)
-            .expect("target pool discovered");
-        assert!(
-            target
-                .config_redundancy_warning
-                .as_deref()
-                .is_some_and(|w| w.contains("SingleConfigCopy")),
-            "1 valid + 1 wrong-guid host copy must emit SingleConfigCopy, got: {:?}",
-            target.config_redundancy_warning
-        );
-
-        // Once dir_b holds a valid ConfigPage matching `guid`, SingleConfigCopy clears.
-        smol::block_on(ConfigMirror::format(
-            vec![(FileDev::open(&cfg_b, true).unwrap(), ReplicaId::Host(1))],
-            meta,
-        ))
-        .unwrap();
-        let pools_ok = discover_local_pools(&run_dir, &[dir_a, dir_b]);
-        assert_eq!(pools_ok.len(), 1);
-        assert_eq!(pools_ok[0].config_redundancy_warning, None);
     }
 }

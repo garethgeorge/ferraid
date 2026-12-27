@@ -30,7 +30,6 @@ pub(crate) struct MemDev {
     pub fail_read: Rc<Cell<Option<DevError>>>,
     pub fail_write: Rc<Cell<Option<DevError>>>,
     pub fail_flush: Rc<Cell<Option<DevError>>>,
-    pub fail_flush_skip: Rc<Cell<u32>>,
 }
 
 impl MemDev {
@@ -49,7 +48,6 @@ impl MemDev {
             fail_read: Rc::new(Cell::new(None)),
             fail_write: Rc::new(Cell::new(None)),
             fail_flush: Rc::new(Cell::new(None)),
-            fail_flush_skip: Rc::new(Cell::new(0)),
         }
     }
 
@@ -63,13 +61,7 @@ impl MemDev {
     }
 
     pub fn set_fail_flush(&self, err: Option<DevError>) {
-        self.fail_flush_skip.set(0);
         self.fail_flush.set(err);
-    }
-
-    pub fn set_fail_flush_after(&self, skip: u32, err: DevError) {
-        self.fail_flush_skip.set(skip);
-        self.fail_flush.set(Some(err));
     }
 
     fn check(&self, off: u64, len: usize) -> DevResult<(usize, usize)> {
@@ -115,11 +107,7 @@ impl BlockDev for MemDev {
 
     async fn flush(&self) -> DevResult<()> {
         if let Some(err) = self.fail_flush.get() {
-            let skip = self.fail_flush_skip.get();
-            if skip == 0 {
-                return Err(err);
-            }
-            self.fail_flush_skip.set(skip - 1);
+            return Err(err);
         }
         self.flushes.set(self.flushes.get() + 1);
         Ok(())

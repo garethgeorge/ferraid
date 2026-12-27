@@ -114,7 +114,7 @@ sim-explore *args:
 sim-deep *args:
     cargo run --release -p ferraid-sim --bin ferraid-sim -- --suite all --profile deep --iters 500 --jobs $(nproc) {{args}}
 
-# 8 falsifiability canaries (each compiled independently into tests/sim_canaries.rs)
+# 7 falsifiability canaries (each compiled independently into tests/sim_canaries.rs)
 sim-canaries:
     for f in \
         canary-skip-intent \
@@ -122,13 +122,12 @@ sim-canaries:
         canary-clear-idle-no-flush \
         canary-rebuilding-parity-clear \
         canary-config-reuse-seqno \
-        canary-2pc-skip-prepare \
         canary-offarray-fail-parity-on-intent-eio \
         canary-stale-parity-epoch; do \
         cargo test --release -p ferraid-sim --test sim_canaries --features "$f" || exit 1; \
     done
 
-# Full Tier 2b gate: standard sweep + parity 2000 + assemble 150 + 8 canaries
+# Full Tier 2b gate: standard sweep + parity 2000 + assemble 150 + 7 canaries
 sim:
     cargo run --release -p ferraid-sim --bin ferraid-sim -- --suite all --profile standard --iters 100 --jobs $(nproc)
     cargo run --release -p ferraid-sim --bin ferraid-sim -- --suite parity --iters 2000 --jobs $(nproc)

@@ -36,10 +36,9 @@ mod tests;
 mod wipe;
 
 use anyhow::Result;
-use ferraid_core::meta::{ConfigPlacement, Guid, MemberRole};
+use ferraid_core::meta::Guid;
 
 use crate::disk::device::fill_random_bytes;
-use crate::disk::gpt::DEFAULT_META_PARTITION_BYTES;
 pub use crate::disk::gpt::NotAdoptableError;
 
 pub use gpt_member::{
@@ -54,16 +53,6 @@ pub use intent::{
 };
 pub use spare::{PreparedSpareLayout, SparePrepSpec, prepare_spare_disk};
 pub use wipe::{WipeScope, wipe_member_slices_locked};
-
-/// Tail reservation policy (`(has_config, reserve_tail_bytes)`) for a fresh
-/// disk of `role` under `placement`.
-pub fn placement_tail_policy(placement: ConfigPlacement, role: MemberRole) -> (bool, u64) {
-    match placement {
-        ConfigPlacement::All => (true, DEFAULT_META_PARTITION_BYTES),
-        ConfigPlacement::Parity => (role == MemberRole::Parity, DEFAULT_META_PARTITION_BYTES),
-        ConfigPlacement::Host => (false, 0),
-    }
-}
 
 /// Generate a fresh RFC 4122 v4 / variant 1 128-bit [`Guid`] from `getrandom(2)`
 /// (identity generation lives in the daemon/engine only; `ferraid-core` stays

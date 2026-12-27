@@ -22,7 +22,7 @@ use super::{disk_wipe_targets, mark_all_parity_dirty, sync_and_commit_offline_up
 /// Options controlling [`RemoveDiskOp`] and `remove_disk_with_options`.
 #[derive(Debug, Clone, Default)]
 pub struct RemoveOptions {
-    pub host_config_dirs: Vec<PathBuf>,
+    pub host_config_dir: Option<PathBuf>,
     pub intent_log_dir: Option<PathBuf>,
     pub run_dir: Option<PathBuf>,
 }
@@ -172,7 +172,7 @@ pub fn remove_disk_with_wipe(
         target: LocalPoolTarget {
             pool,
             member_devices,
-            host_config_dirs: &opts.host_config_dirs,
+            host_config_dir: opts.host_config_dir.as_deref(),
             run_dir: opts.run_dir.as_deref(),
         },
         spec,
@@ -208,7 +208,7 @@ pub(super) fn remove_disk_inner_with_wiper(
             target: LocalPoolTarget {
                 pool,
                 member_devices,
-                host_config_dirs: &opts.host_config_dirs,
+                host_config_dir: opts.host_config_dir.as_deref(),
                 run_dir: opts.run_dir.as_deref(),
             },
             spec,
@@ -227,7 +227,8 @@ fn remove_disk_with_wiper(
 ) -> Result<RemoveReport> {
     let mut locked = op.target.lock(false, op.wipe.then_some(op.spec))?;
     let lp = &mut locked.lp;
-    let (live_plan, target, parity_cover) = plan_remove(&lp.as_view(), op.spec, op.wipe)?;
+    let (live_plan, target, parity_cover) =
+        plan_remove(&PoolView::from_offline(lp), op.spec, op.wipe)?;
     verify_expected_plan(expected, &live_plan, &op.confirm_flags())?;
 
     #[derive(Default)]
@@ -253,7 +254,7 @@ fn remove_disk_with_wiper(
         }
         for (key, path) in &targets {
             ensure!(
-                lp._locks
+                lp.locks
                     .get(key)
                     .and_then(AnyExclusiveBacking::as_rw)
                     .is_some(),
@@ -367,7 +368,7 @@ fn remove_disk_with_wiper(
     let mut wipe_errors: Vec<(PathBuf, String)> = Vec::new();
     for (key, path) in wipe_plan.targets {
         let rw = lp
-            ._locks
+            .locks
             .get(&key)
             .and_then(AnyExclusiveBacking::as_rw)
             .expect("pre-commit verified RW lock");

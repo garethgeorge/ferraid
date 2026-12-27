@@ -121,14 +121,13 @@ pub struct VdevStatus {
 /// Structured pool metadata persistence status surfaced in [`ArrayStatus`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetadataStatus {
-    /// Active pool config placement policy (`all`, `parity`, `host`).
+    /// Active pool config placement policy (`on_disk`, `host`).
     #[serde(default)]
     pub config_placement: ConfigPlacement,
     /// Number of active on-disk GPT Partition 2 config replicas.
     #[serde(default)]
     pub disk_copies: usize,
-    /// Host `config.img` replica paths (`<dir>/<pool_id>/config.img` across
-    /// all configured host config directories).
+    /// Host `config.img` replica path(s) (`<dir>/<pool_id>/config.img`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub host_config_paths: Vec<String>,
     /// Override directory for host intent logs (`None` = on-disk GPT
@@ -142,12 +141,11 @@ pub struct MetadataStatus {
 #[serde(tag = "warning", rename_all = "snake_case")]
 pub enum PoolWarning {
     /// Emitted when only a single config replica exists (e.g.
-    /// `config_placement = host` with a single host config directory).
+    /// `config_placement = host`).
     SingleConfigCopy { parity_count: usize },
     /// External intent log hit EIO; crash recovery will require full resync.
     IntentDegraded { disk: String, detail: String },
-    /// One or more host config replicas failed on the most recent config
-    /// commit.
+    /// Host config replica failed on the most recent config commit.
     ConfigMirrorDegraded { detail: String },
     /// Kernel lacks `UBLK_F_USER_RECOVERY`; crashes will drop mounted vdevs.
     UserRecoveryUnavailable,
@@ -162,7 +160,7 @@ impl fmt::Display for PoolWarning {
         match self {
             Self::SingleConfigCopy { parity_count } => write!(
                 f,
-                "single config copy: host-only config placement with P={parity_count} parity has only 1 config.img copy (pass repeatable --host-config-dir <DIR>)"
+                "single config copy: host-only config placement with P={parity_count} parity has only 1 config.img copy (back up the host config directory or use default on-disk placement)"
             ),
             Self::IntentDegraded { disk, detail } => {
                 write!(f, "intent degraded on {disk}: {detail}")

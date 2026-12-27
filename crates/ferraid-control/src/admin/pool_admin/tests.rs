@@ -5,8 +5,8 @@ use crate::admin::pool_create::{
     CreateOptions, DataInitMode, FormatReport, format_pool_with_options,
 };
 use crate::test_support::{make_disk, make_gpt_disk, stamp_xfs_magic, tempdir, write_test_gpt_p1};
-use ferraid_core::config_store::ReplicaId;
 use ferraid_core::config_store::read_best;
+use ferraid_core::config_store::{ConfigMirror, ReplicaId};
 use ferraid_core::format::config_page::{SlotInspectStatus, inspect_config_device};
 use ferraid_core::intent::IntentLog;
 use ferraid_core::meta::{
@@ -20,7 +20,7 @@ use ferraid_datapath::disk::host_config::{
 };
 use ferraid_datapath::disk::member_format::{find_member_gpt_layout, open_parity_intent};
 use ferraid_datapath::disk::rebuild_state::rebuild_state_path;
-use ferraid_datapath::disk::select::classify_pool_locality;
+use ferraid_datapath::disk::select::{PoolLocality, classify_pool_locality};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -53,7 +53,7 @@ fn create_pool_in(
         &CreateOptions {
             config_placement: placement,
             data_init,
-            host_config_dirs: vec![host_dir.to_path_buf()],
+            host_config_dir: Some(host_dir.to_path_buf()),
             ..Default::default()
         },
     )
@@ -86,7 +86,7 @@ fn remove_parity_marks_remaining_parity_all_dirty() {
         "tank",
         &[d0.clone(), d1.clone()],
         &[p0.clone(), p1.clone()],
-        ConfigPlacement::All,
+        ConfigPlacement::OnDisk,
         DataInitMode::Fresh,
         &pools_dir,
     );
@@ -120,7 +120,7 @@ fn remove_parity_marks_remaining_parity_all_dirty() {
         "parity-1",
         true,
         &RemoveOptions {
-            host_config_dirs: vec![pools_dir],
+            host_config_dir: Some(pools_dir),
             intent_log_dir: None,
             run_dir: Some(dir.path().join("run")),
         },
@@ -128,7 +128,7 @@ fn remove_parity_marks_remaining_parity_all_dirty() {
     .unwrap();
     assert_eq!(rep.removed.label(), "parity-1");
     assert!(rep.parity_resync);
-    assert_eq!(rep.config_placement, ConfigPlacement::All);
+    assert_eq!(rep.config_placement, ConfigPlacement::OnDisk);
 
     // Verify parity-1 Partition 2 ConfigPage slots were wiped cleanly.
     let p2_rep = smol::block_on(inspect_config_device(&open_p2_slice(&p1, false))).unwrap();
@@ -166,7 +166,7 @@ fn remove_with_second_absent_failed_data_member_does_not_panic() {
         "tank",
         &[d0.clone(), d1.clone(), d2.clone()],
         &[p0.clone(), p1.clone()],
-        ConfigPlacement::All,
+        ConfigPlacement::OnDisk,
         DataInitMode::Fresh,
         &pools_dir,
     );
@@ -175,7 +175,7 @@ fn remove_with_second_absent_failed_data_member_does_not_panic() {
         let mut lp = open_pool_in(
             "tank",
             &[d0.clone(), d1.clone(), d2.clone(), p0.clone(), p1.clone()],
-            std::slice::from_ref(&pools_dir),
+            Some(&pools_dir),
         )
         .unwrap();
         sync_and_commit_offline_update(&mut lp, None, Vec::new(), "mark d1+d2 failed", |m| {
@@ -194,7 +194,7 @@ fn remove_with_second_absent_failed_data_member_does_not_panic() {
         &[d0.clone(), p0.clone(), p1.clone()],
         "data-1",
         &RemoveOptions {
-            host_config_dirs: vec![pools_dir.clone()],
+            host_config_dir: Some(pools_dir.clone()),
             intent_log_dir: None,
             run_dir: Some(dir.path().join("run")),
         },
@@ -203,7 +203,7 @@ fn remove_with_second_absent_failed_data_member_does_not_panic() {
     assert_eq!(rep.removed.label(), "data-1");
     assert!(rep.parity_resync);
 
-    let lp = open_pool_in("tank", &[d0, p0, p1], std::slice::from_ref(&pools_dir)).unwrap();
+    let lp = open_pool_in("tank", &[d0, p0, p1], Some(&pools_dir)).unwrap();
     let labels: Vec<String> = lp.meta.members.iter().map(MemberMeta::label).collect();
     assert_eq!(labels, vec!["data-0", "data-2", "parity-0", "parity-1"]);
 }
@@ -220,7 +220,7 @@ fn open_pool_skips_roll_forward_on_failed_disk() {
         "tank",
         &[d0.clone(), d1.clone()],
         std::slice::from_ref(&p0),
-        ConfigPlacement::All,
+        ConfigPlacement::OnDisk,
         DataInitMode::Fresh,
         &pools_dir,
     );
@@ -229,7 +229,7 @@ fn open_pool_skips_roll_forward_on_failed_disk() {
         let mut lp = open_pool_in(
             "tank",
             &[d0.clone(), d1.clone(), p0.clone()],
-            std::slice::from_ref(&pools_dir),
+            Some(&pools_dir),
         )
         .unwrap();
         let d1_guid = lp
@@ -256,12 +256,7 @@ fn open_pool_skips_roll_forward_on_failed_disk() {
         assert_eq!(seq, 2);
     }
 
-    let lp = open_pool_in(
-        "tank",
-        &[d0, d1.clone(), p0],
-        std::slice::from_ref(&pools_dir),
-    )
-    .unwrap();
+    let lp = open_pool_in("tank", &[d0, d1.clone(), p0], Some(&pools_dir)).unwrap();
     assert_eq!(lp.seqno, 2);
     drop(lp);
 
@@ -290,13 +285,13 @@ fn add_data_disks_rejects_duplicate_paths() {
         "tank",
         std::slice::from_ref(&d0),
         std::slice::from_ref(&p0),
-        ConfigPlacement::All,
+        ConfigPlacement::OnDisk,
         DataInitMode::Fresh,
         &pools_dir,
     );
 
     let opts = AddOptions {
-        host_config_dirs: vec![pools_dir],
+        host_config_dir: Some(pools_dir),
         run_dir: Some(dir.path().join("run")),
         ..Default::default()
     };
@@ -326,8 +321,6 @@ fn import_pool_recovers_from_data_only_and_handles_assume_clean() {
     let new_host_default = dir.path().join("new_host_default");
     let new_host_clean = dir.path().join("new_host_clean");
     let data_only_host = dir.path().join("data_only_host");
-    let mirror_dir = dir.path().join("mirror_target");
-    std::fs::create_dir_all(&mirror_dir).unwrap();
 
     let [d0, p0]: [PathBuf; 2] = make_disks(dir.path(), &["d0.img", "p0.img"], DISK_LEN)
         .try_into()
@@ -337,22 +330,18 @@ fn import_pool_recovers_from_data_only_and_handles_assume_clean() {
         "nomad",
         std::slice::from_ref(&d0),
         std::slice::from_ref(&p0),
-        ConfigPlacement::All,
+        ConfigPlacement::OnDisk,
         DataInitMode::Fresh,
         &orig_host,
     );
 
     assert_eq!(
-        classify_pool_locality(created.array_guid, std::slice::from_ref(&new_host_clean)),
+        classify_pool_locality(created.array_guid, Some(&new_host_clean)),
         PoolLocality::Foreign
     );
-    let foreign_err = open_pool_in(
-        "nomad",
-        &[d0.clone(), p0.clone()],
-        std::slice::from_ref(&new_host_clean),
-    )
-    .err()
-    .expect("opening unimported foreign pool must fail");
+    let foreign_err = open_pool_in("nomad", &[d0.clone(), p0.clone()], Some(&new_host_clean))
+        .err()
+        .expect("opening unimported foreign pool must fail");
     assert_eq!(
         crate::control::errors::classify_error(&foreign_err).exit_class,
         crate::control::errors::ExitClass::Conflict,
@@ -368,13 +357,13 @@ fn import_pool_recovers_from_data_only_and_handles_assume_clean() {
     );
 
     let run_dir = dir.path().join("run");
-    // 1. Import with `--trust-existing-parity` onto equal host dirs `[new_host_clean, mirror_dir]`.
+    // 1. Import with `--trust-existing-parity` onto `new_host_clean`.
     let rep_clean = import_pool(
         "nomad",
         &[d0.clone(), p0.clone()],
         None,
         true,
-        &[new_host_clean, mirror_dir.clone()],
+        Some(&new_host_clean),
         Some(&run_dir),
     )
     .unwrap();
@@ -384,17 +373,8 @@ fn import_pool_recovers_from_data_only_and_handles_assume_clean() {
     assert!(rep_clean.assumed_clean);
     assert_eq!(rep_clean.epochs_bumped, 0);
     assert_eq!(rep_clean.seqno, 2);
-    assert_eq!(rep_clean.config_paths.len(), 2);
-    let env_clean = read_verified_config_img(&rep_clean.config_paths[0]).unwrap();
+    let env_clean = read_verified_config_img(&rep_clean.config_path).unwrap();
     assert_eq!(env_clean.meta.members[1].parity_epoch(), 0);
-    assert!(
-        read_verified_config_img(
-            &mirror_dir
-                .join(created.array_guid.to_hex())
-                .join(CONFIG_IMG_FILENAME)
-        )
-        .is_some()
-    );
 
     // 2. Default import onto `new_host_default`: bumps parity_epoch 0 -> 1.
     let rep_def = import_pool(
@@ -402,13 +382,13 @@ fn import_pool_recovers_from_data_only_and_handles_assume_clean() {
         &[d0.clone(), p0],
         None,
         false,
-        std::slice::from_ref(&new_host_default),
+        Some(&new_host_default),
         Some(&run_dir),
     )
     .unwrap();
     assert_eq!(rep_def.epochs_bumped, 1);
     assert_eq!(rep_def.seqno, 3);
-    let env_def = read_verified_config_img(&rep_def.config_paths[0]).unwrap();
+    let env_def = read_verified_config_img(&rep_def.config_path).unwrap();
     assert_eq!(env_def.meta.members[1].parity_epoch(), 1);
 
     // 3. Import from DATA DISK ALONE (parity lost + no host config)!
@@ -417,7 +397,7 @@ fn import_pool_recovers_from_data_only_and_handles_assume_clean() {
         std::slice::from_ref(&d0),
         None,
         false,
-        std::slice::from_ref(&data_only_host),
+        Some(&data_only_host),
         Some(&run_dir),
     )
     .unwrap();
@@ -451,7 +431,7 @@ fn rebind_disks_updates_part_uuid_and_rejects_undersized_target() {
         &CreateOptions {
             config_placement: ConfigPlacement::Host,
             data_init: DataInitMode::Adopt,
-            host_config_dirs: vec![pools_dir.clone()],
+            host_config_dir: Some(pools_dir.clone()),
             ..Default::default()
         },
     )
@@ -461,7 +441,7 @@ fn rebind_disks_updates_part_uuid_and_rejects_undersized_target() {
     let err = rebind_disks(
         "hostrebind",
         &[("data-0".into(), d0_tiny)],
-        std::slice::from_ref(&pools_dir),
+        Some(&pools_dir),
         false,
         Some(&run_dir),
     )
@@ -471,7 +451,7 @@ fn rebind_disks_updates_part_uuid_and_rejects_undersized_target() {
     let rep = rebind_disks(
         "hostrebind",
         &[("data-0".into(), d0_moved.clone())],
-        std::slice::from_ref(&pools_dir),
+        Some(&pools_dir),
         false,
         Some(&run_dir),
     )
@@ -481,25 +461,22 @@ fn rebind_disks_updates_part_uuid_and_rejects_undersized_target() {
     assert_eq!(rep.rebound[0].0, "data-0");
     assert_eq!(rep.rebound[0].1.to_string(), moved_p1_uuid);
 
-    let lp = open_pool_in(
-        "hostrebind",
-        &[d0_moved, p0],
-        std::slice::from_ref(&pools_dir),
-    )
-    .unwrap();
+    let lp = open_pool_in("hostrebind", &[d0_moved, p0], Some(&pools_dir)).unwrap();
     assert_eq!(lp.meta.members[0].part_uuid.to_string(), moved_p1_uuid);
 }
 
 #[test]
-fn gpt_add_joins_p2_to_config_mirror_and_host_remove_cleans_intent() {
+fn gpt_add_adopt_is_zero_touch_fresh_joins_p2_and_host_remove_cleans_intent() {
     let dir = tempdir();
     let pools_dir = dir.path().join("pools");
 
-    // 1. All-placement `--keep-existing-data` add of data-1: appends P2 and joins ConfigMirror!
+    // 1. OnDisk-placement `--keep-existing-data` add of data-1 is strictly zero-touch,
+    //    while fresh add of data-2 formats P2 and joins ConfigMirror!
     let d0 = dir.path().join("gpt_d0.img");
     let d1 = dir.path().join("gpt_d1.img");
+    let d2 = dir.path().join("gpt_d2.img");
     let p0 = dir.path().join("gpt_p0.img");
-    for p in [&d0, &d1, &p0] {
+    for p in [&d0, &d1, &d2, &p0] {
         make_disk(p, DISK_LEN);
     }
     {
@@ -508,6 +485,7 @@ fn gpt_add_joins_p2_to_config_mirror_and_host_remove_cleans_intent() {
         write_test_gpt_p1(&d1, DISK_LEN, p1_first_lba, p1_last_lba, 0, "adopted-d1");
         stamp_xfs_magic(&d1, p1_first_lba * 512, &[0x55; 16]);
     }
+    let d1_sha_before: [u8; 32] = Sha256::digest(std::fs::read(&d1).unwrap()).into();
     let created = format_pool_with_options(
         "gptgrow",
         std::slice::from_ref(&d0),
@@ -515,9 +493,9 @@ fn gpt_add_joins_p2_to_config_mirror_and_host_remove_cleans_intent() {
         GRANULE,
         REGION,
         &CreateOptions {
-            config_placement: ConfigPlacement::All,
+            config_placement: ConfigPlacement::OnDisk,
             data_init: DataInitMode::Fresh,
-            host_config_dirs: vec![pools_dir.clone()],
+            host_config_dir: Some(pools_dir.clone()),
             ..Default::default()
         },
     )
@@ -526,12 +504,12 @@ fn gpt_add_joins_p2_to_config_mirror_and_host_remove_cleans_intent() {
     let run_dir = dir.path().join("run");
     let add_rep = add_data_disks_with_options(
         "gptgrow",
-        &[d0, p0],
+        &[d0.clone(), p0.clone()],
         std::slice::from_ref(&d1),
         &AddOptions {
             data_init: DataInitMode::Adopt,
             force: false,
-            host_config_dirs: vec![pools_dir.clone()],
+            host_config_dir: Some(pools_dir.clone()),
             intent_log_dir: None,
             run_dir: Some(run_dir.clone()),
         },
@@ -540,13 +518,36 @@ fn gpt_add_joins_p2_to_config_mirror_and_host_remove_cleans_intent() {
     assert_eq!(add_rep.seqno, 2);
     assert_eq!(add_rep.parity_marked, 1);
     assert_eq!(add_rep.added[0].0, "data-1");
+    assert_eq!(
+        Sha256::digest(std::fs::read(&d1).unwrap()).as_slice(),
+        &d1_sha_before,
+        "Option 3B: OnDisk Adopt add must leave d1 byte-for-byte untouched"
+    );
+    let d1_layout = find_member_gpt_layout(&d1).unwrap().unwrap();
+    assert_eq!(d1_layout.partition_count, 1);
+    assert_eq!(d1_layout.meta_part_uuid, None);
 
-    // Verify d1 now carries Partition 2 with seqno 2 config!
-    let d1_p2 = open_p2_slice(&d1, false);
-    let rep = smol::block_on(inspect_config_device(&d1_p2)).unwrap();
+    // Fresh add of d2 under OnDisk formats Partition 2 and joins ConfigMirror at seqno 3!
+    let add_rep2 = add_data_disks_with_options(
+        "gptgrow",
+        &[d0, d1, p0],
+        std::slice::from_ref(&d2),
+        &AddOptions {
+            data_init: DataInitMode::Fresh,
+            force: false,
+            host_config_dir: Some(pools_dir.clone()),
+            intent_log_dir: None,
+            run_dir: Some(run_dir.clone()),
+        },
+    )
+    .unwrap();
+    assert_eq!(add_rep2.seqno, 3);
+    assert_eq!(add_rep2.added[0].0, "data-2");
+    let d2_p2 = open_p2_slice(&d2, false);
+    let rep = smol::block_on(inspect_config_device(&d2_p2)).unwrap();
     assert!(matches!(
         rep.active_slot.map(|i| &rep.slots[i]),
-        Some(SlotInspectStatus::Valid(d)) if d.seqno == 2 && d.meta.members.len() == 3 && d.meta.array_guid.as_guid() == created.array_guid
+        Some(SlotInspectStatus::Valid(d)) if d.seqno == 3 && d.meta.members.len() == 4 && d.meta.array_guid.as_guid() == created.array_guid
     ));
 
     // 2. Host-placement P=2 -> remove parity-1 cleans up obsolete host intent file.
@@ -565,7 +566,7 @@ fn gpt_add_joins_p2_to_config_mirror_and_host_remove_cleans_intent() {
         &CreateOptions {
             config_placement: ConfigPlacement::Host,
             data_init: DataInitMode::Fresh,
-            host_config_dirs: vec![pools_dir.clone()],
+            host_config_dir: Some(pools_dir.clone()),
             ..Default::default()
         },
     )
@@ -600,7 +601,7 @@ fn gpt_add_joins_p2_to_config_mirror_and_host_remove_cleans_intent() {
         &[od0, op0, op1],
         "parity-1",
         &RemoveOptions {
-            host_config_dirs: vec![pools_dir],
+            host_config_dir: Some(pools_dir),
             intent_log_dir: None,
             run_dir: Some(run_dir),
         },
@@ -626,7 +627,7 @@ fn gpt_import_boot_resync_semantics() {
         "traveler",
         std::slice::from_ref(&d0),
         std::slice::from_ref(&p0),
-        ConfigPlacement::All,
+        ConfigPlacement::OnDisk,
         DataInitMode::Fresh,
         &orig_host,
     );
@@ -634,7 +635,7 @@ fn gpt_import_boot_resync_semantics() {
     // Boot once on orig_host and settle cleanly so parity-0's IntentLog is CLEAN at epoch 0.
     {
         let mut start_opts = ferraid_datapath::coordinator::StartOptions::for_pool("traveler");
-        start_opts.host_config_dirs = vec![dir.path().join("orig_host")];
+        start_opts.host_config_dir = Some(dir.path().join("orig_host"));
         let boot = ferraid_datapath::coordinator::spawn_with_options(
             vec![d0.clone(), p0.clone()],
             start_opts,
@@ -654,14 +655,14 @@ fn gpt_import_boot_resync_semantics() {
         &[d0.clone(), p0.clone()],
         None,
         true,
-        std::slice::from_ref(&clean_host),
+        Some(&clean_host),
         Some(&run_dir),
     )
     .unwrap();
     assert_eq!(rep_clean.epochs_bumped, 0);
     {
         let mut start_opts = ferraid_datapath::coordinator::StartOptions::for_pool("traveler");
-        start_opts.host_config_dirs = vec![clean_host];
+        start_opts.host_config_dir = Some(clean_host);
         let boot = ferraid_datapath::coordinator::spawn_with_options(
             vec![d0.clone(), p0.clone()],
             start_opts,
@@ -681,14 +682,14 @@ fn gpt_import_boot_resync_semantics() {
         &[d0.clone(), p0.clone()],
         None,
         false,
-        std::slice::from_ref(&fenced_host),
+        Some(&fenced_host),
         Some(&run_dir),
     )
     .unwrap();
     assert_eq!(rep_fenced.epochs_bumped, 1);
     {
         let mut start_opts = ferraid_datapath::coordinator::StartOptions::for_pool("traveler");
-        start_opts.host_config_dirs = vec![fenced_host];
+        start_opts.host_config_dir = Some(fenced_host);
         let boot =
             ferraid_datapath::coordinator::spawn_with_options(vec![d0, p0], start_opts).unwrap();
         let o = boot.waiter.wait().unwrap();
@@ -739,7 +740,7 @@ fn host_placement_add_data_disks_adopt_fresh_and_raw_refusal() {
         &CreateOptions {
             config_placement: ConfigPlacement::Host,
             data_init: DataInitMode::Fresh,
-            host_config_dirs: vec![pools_dir.clone()],
+            host_config_dir: Some(pools_dir.clone()),
             ..Default::default()
         },
     )
@@ -754,7 +755,7 @@ fn host_placement_add_data_disks_adopt_fresh_and_raw_refusal() {
         &AddOptions {
             data_init: DataInitMode::Adopt,
             force: false,
-            host_config_dirs: vec![pools_dir.clone()],
+            host_config_dir: Some(pools_dir.clone()),
             intent_log_dir: None,
             run_dir: Some(run_dir.clone()),
         },
@@ -790,7 +791,7 @@ fn host_placement_add_data_disks_adopt_fresh_and_raw_refusal() {
         &AddOptions {
             data_init: DataInitMode::Fresh,
             force: false,
-            host_config_dirs: vec![pools_dir.clone()],
+            host_config_dir: Some(pools_dir.clone()),
             intent_log_dir: None,
             run_dir: Some(run_dir.clone()),
         },
@@ -809,7 +810,7 @@ fn host_placement_add_data_disks_adopt_fresh_and_raw_refusal() {
         &AddOptions {
             data_init: DataInitMode::Adopt,
             force: false,
-            host_config_dirs: vec![pools_dir.clone()],
+            host_config_dir: Some(pools_dir.clone()),
             intent_log_dir: None,
             run_dir: Some(run_dir),
         },
@@ -839,12 +840,7 @@ fn host_placement_add_data_disks_adopt_fresh_and_raw_refusal() {
     assert!(!intent.was_clean_shutdown());
     assert_eq!(intent.dirty_regions().len() as u64, rep2.regions_to_sync);
 
-    let lp = open_pool_in(
-        "hostgrow",
-        &[d0, d1_gpt, d2_fresh, p0],
-        std::slice::from_ref(&pools_dir),
-    )
-    .unwrap();
+    let lp = open_pool_in("hostgrow", &[d0, d1_gpt, d2_fresh, p0], Some(&pools_dir)).unwrap();
     assert_eq!(lp.seqno, 3);
     assert_eq!(lp.disks.len(), 4);
 }
@@ -870,7 +866,7 @@ fn host_add_data_disks_refuses_undersized_parity() {
         &CreateOptions {
             config_placement: ConfigPlacement::Host,
             data_init: DataInitMode::Adopt,
-            host_config_dirs: vec![pools_dir.clone()],
+            host_config_dir: Some(pools_dir.clone()),
             ..Default::default()
         },
     )
@@ -883,7 +879,7 @@ fn host_add_data_disks_refuses_undersized_parity() {
         &AddOptions {
             data_init: DataInitMode::Adopt,
             force: false,
-            host_config_dirs: vec![pools_dir.clone()],
+            host_config_dir: Some(pools_dir.clone()),
             intent_log_dir: None,
             run_dir: Some(dir.path().join("run")),
         },
@@ -938,13 +934,11 @@ fn allocate_data_slots_picks_lowest_unused_in_range() {
         granule_size: 4096,
         region_size: 65536,
         io_align: DEFAULT_IO_ALIGN,
-        expected_host_replicas: 0,
         members: vec![
             mk(MemberRole::Data, 0, 1),
             mk(MemberRole::Data, 2, 2),
             mk(MemberRole::Parity, 1, 3), // parity slot 1 must NOT block data slot 1
         ],
-        lineage: Vec::new(),
     };
     assert_eq!(allocate_data_slots(&meta, 2).unwrap(), vec![1, 3]);
 }
@@ -977,7 +971,7 @@ fn remove_wipe_handles_absent_precommit_and_non_config_stale_header() {
         "parity-1",
         true,
         &RemoveOptions {
-            host_config_dirs: vec![pools_dir.clone()],
+            host_config_dir: Some(pools_dir.clone()),
             intent_log_dir: None,
             run_dir: Some(run_dir.clone()),
         },
@@ -1047,7 +1041,7 @@ fn remove_wipe_handles_absent_precommit_and_non_config_stale_header() {
         "parity-1",
         true,
         &RemoveOptions {
-            host_config_dirs: vec![pools_dir],
+            host_config_dir: Some(pools_dir),
             intent_log_dir: None,
             run_dir: Some(run_dir),
         },
@@ -1097,8 +1091,8 @@ fn remove_wipe_isolates_shared_disk_sibling_intent_and_p2() {
         GRANULE,
         REGION,
         &CreateOptions {
-            config_placement: ConfigPlacement::All,
-            host_config_dirs: vec![pools_dir.clone()],
+            config_placement: ConfigPlacement::OnDisk,
+            host_config_dir: Some(pools_dir.clone()),
             ..Default::default()
         },
     )
@@ -1198,7 +1192,7 @@ fn remove_wipe_isolates_shared_disk_sibling_intent_and_p2() {
         let mut foreign_meta = open_pool_in(
             "sharedwipe",
             &[d0.clone(), p0.clone(), p1.clone()],
-            std::slice::from_ref(&pools_dir),
+            Some(&pools_dir),
         )
         .unwrap()
         .meta;
@@ -1217,7 +1211,7 @@ fn remove_wipe_isolates_shared_disk_sibling_intent_and_p2() {
         let mut lp = open_pool_in(
             "sharedwipe",
             &[d0.clone(), p0.clone(), p1.clone()],
-            std::slice::from_ref(&pools_dir),
+            Some(&pools_dir),
         )
         .unwrap();
         sync_and_commit_offline_update(&mut lp, None, Vec::new(), "attach intents", |m| {
@@ -1354,7 +1348,7 @@ fn remove_wipe_isolates_shared_disk_sibling_intent_and_p2() {
         "parity-1",
         true,
         &RemoveOptions {
-            host_config_dirs: vec![pools_dir],
+            host_config_dir: Some(pools_dir),
             intent_log_dir: None,
             run_dir: Some(run_dir),
         },
@@ -1416,8 +1410,8 @@ fn import_local_stale_intent_rename_collision_and_rebind_dup_uuid() {
         GRANULE,
         REGION,
         &CreateOptions {
-            config_placement: ConfigPlacement::All,
-            host_config_dirs: vec![pools_a.clone()],
+            config_placement: ConfigPlacement::OnDisk,
+            host_config_dir: Some(pools_a.clone()),
             ..Default::default()
         },
     )
@@ -1429,7 +1423,7 @@ fn import_local_stale_intent_rename_collision_and_rebind_dup_uuid() {
         &[d0.clone(), p0.clone()],
         None,
         false,
-        std::slice::from_ref(&pools_a),
+        Some(&pools_a),
         Some(&run_dir),
     )
     .expect_err("re-importing local pool must fail");
@@ -1461,7 +1455,7 @@ fn import_local_stale_intent_rename_collision_and_rebind_dup_uuid() {
         &[d0.clone(), p0.clone()],
         None,
         true,
-        std::slice::from_ref(&pools_b),
+        Some(&pools_b),
         Some(&run_dir),
     )
     .unwrap();
@@ -1489,7 +1483,7 @@ fn import_local_stale_intent_rename_collision_and_rebind_dup_uuid() {
         &CreateOptions {
             config_placement: ConfigPlacement::Host,
             data_init: DataInitMode::Adopt,
-            host_config_dirs: vec![pools_a.clone()],
+            host_config_dir: Some(pools_a.clone()),
             ..Default::default()
         },
     )
@@ -1500,7 +1494,7 @@ fn import_local_stale_intent_rename_collision_and_rebind_dup_uuid() {
         "beta",
         "alpha",
         &[d1_host.clone(), p0_host.clone()],
-        std::slice::from_ref(&pools_a),
+        Some(&pools_a),
         Some(&run_dir),
     )
     .expect_err("rename collision must fail");
@@ -1517,7 +1511,7 @@ fn import_local_stale_intent_rename_collision_and_rebind_dup_uuid() {
         "beta",
         &[d1_host, p0_host],
         &[("data-0".into(), d0_alt), ("parity-0".into(), d0_alt_dup)],
-        std::slice::from_ref(&pools_a),
+        Some(&pools_a),
         true,
         Some(&run_dir),
     )
@@ -1557,7 +1551,7 @@ fn rebind_parity_role_and_import_epoch_overflow_propagate() {
         REGION,
         &CreateOptions {
             config_placement: ConfigPlacement::Host,
-            host_config_dirs: vec![pools_a.clone()],
+            host_config_dir: Some(pools_a.clone()),
             ..Default::default()
         },
     )
@@ -1568,7 +1562,7 @@ fn rebind_parity_role_and_import_epoch_overflow_propagate() {
         "parrebind",
         &[d0.clone(), p0.clone()],
         &[("parity-0".into(), p0_xfs)],
-        std::slice::from_ref(&pools_a),
+        Some(&pools_a),
         false,
         Some(&run_dir),
     )
@@ -1583,7 +1577,7 @@ fn rebind_parity_role_and_import_epoch_overflow_propagate() {
         "parrebind",
         &[d0, p0],
         &[("parity-0".into(), p0_new)],
-        std::slice::from_ref(&pools_a),
+        Some(&pools_a),
         true,
         Some(&run_dir),
     )
@@ -1603,19 +1597,14 @@ fn rebind_parity_role_and_import_epoch_overflow_propagate() {
         GRANULE,
         REGION,
         &CreateOptions {
-            config_placement: ConfigPlacement::All,
-            host_config_dirs: vec![pools_a.clone()],
+            config_placement: ConfigPlacement::OnDisk,
+            host_config_dir: Some(pools_a.clone()),
             ..Default::default()
         },
     )
     .unwrap();
     {
-        let mut lp = open_pool_in(
-            "epochmax",
-            &[id0.clone(), ip0.clone()],
-            std::slice::from_ref(&pools_a),
-        )
-        .unwrap();
+        let mut lp = open_pool_in("epochmax", &[id0.clone(), ip0.clone()], Some(&pools_a)).unwrap();
         sync_and_commit_offline_update(&mut lp, None, Vec::new(), "max epoch", |m| {
             for mm in &mut m.members {
                 if let ferraid_core::meta::MemberRoleSpec::Parity { parity_epoch, .. } =
@@ -1632,7 +1621,7 @@ fn rebind_parity_role_and_import_epoch_overflow_propagate() {
         &[id0, ip0],
         None,
         false,
-        std::slice::from_ref(&pools_b),
+        Some(&pools_b),
         Some(&run_dir),
     )
     .expect_err("parity_epoch u64::MAX overflow must propagate");
@@ -1641,7 +1630,7 @@ fn rebind_parity_role_and_import_epoch_overflow_propagate() {
         "got: {err_ov:#}"
     );
     assert_eq!(
-        classify_pool_locality(ov.array_guid, &[pools_b]),
+        classify_pool_locality(ov.array_guid, Some(&pools_b)),
         PoolLocality::Foreign
     );
 }
@@ -1667,7 +1656,7 @@ fn remove_post_commit_wipe_error_preserves_report_and_runs_cleanup() {
         REGION,
         &CreateOptions {
             config_placement: ConfigPlacement::Host,
-            host_config_dirs: vec![pools_dir.clone()],
+            host_config_dir: Some(pools_dir.clone()),
             intent_log_dir: Some(intent_dir.clone()),
             ..Default::default()
         },
@@ -1704,7 +1693,7 @@ fn remove_post_commit_wipe_error_preserves_report_and_runs_cleanup() {
         "parity-1",
         true,
         &RemoveOptions {
-            host_config_dirs: vec![pools_dir],
+            host_config_dir: Some(pools_dir),
             intent_log_dir: Some(intent_dir),
             run_dir: Some(run_dir),
         },
@@ -1771,8 +1760,8 @@ fn wipe_devices_for_pool_rejects_unowned_or_mixed_and_wipes_intent_only() {
         GRANULE,
         REGION,
         &CreateOptions {
-            config_placement: ConfigPlacement::All,
-            host_config_dirs: vec![pools_a],
+            config_placement: ConfigPlacement::OnDisk,
+            host_config_dir: Some(pools_a),
             ..Default::default()
         },
     )
@@ -1784,15 +1773,15 @@ fn wipe_devices_for_pool_rejects_unowned_or_mixed_and_wipes_intent_only() {
         GRANULE,
         REGION,
         &CreateOptions {
-            config_placement: ConfigPlacement::All,
-            host_config_dirs: vec![pools_b],
+            config_placement: ConfigPlacement::OnDisk,
+            host_config_dir: Some(pools_b),
             ..Default::default()
         },
     )
     .unwrap();
 
     // 1. Blank/unowned disk paired with pool disk MUST be refused.
-    let err_blank = wipe_devices_for_pool(&[d0.clone(), blank], "wipea", &[], Some(&run_dir))
+    let err_blank = wipe_devices_for_pool(&[d0.clone(), blank], "wipea", None, Some(&run_dir))
         .expect_err("unowned disk must be refused");
     assert!(
         format!("{err_blank:#}").contains("no authenticated ferraid"),
@@ -1800,7 +1789,7 @@ fn wipe_devices_for_pool_rejects_unowned_or_mixed_and_wipes_intent_only() {
     );
 
     // 2. Mixed pools MUST be refused.
-    let err_mix = wipe_devices_for_pool(&[d0, d1], "wipea", &[], Some(&run_dir))
+    let err_mix = wipe_devices_for_pool(&[d0, d1], "wipea", None, Some(&run_dir))
         .expect_err("mixed pool devices must be refused");
     assert!(
         format!("{err_mix:#}").contains("multiple pools"),
@@ -1842,7 +1831,7 @@ fn wipe_devices_for_pool_rejects_unowned_or_mixed_and_wipes_intent_only() {
     let wrep = wipe_devices_for_pool(
         std::slice::from_ref(&intent_only),
         &alpha.array_guid.to_hex(),
-        &[],
+        None,
         Some(&run_dir),
     )
     .unwrap();
@@ -1865,7 +1854,7 @@ fn wipe_devices_for_pool_rejects_unowned_or_mixed_and_wipes_intent_only() {
     // 4. Matching 8-char GUID prefix wipes a parity member cleanly.
     let prefix = &alpha.array_guid.to_hex()[..8];
     let wrep_prefix =
-        wipe_devices_for_pool(std::slice::from_ref(&p0), prefix, &[], Some(&run_dir)).unwrap();
+        wipe_devices_for_pool(std::slice::from_ref(&p0), prefix, None, Some(&run_dir)).unwrap();
     assert_eq!(wrep_prefix.wiped_devices, vec![p0]);
 }
 
@@ -1898,7 +1887,7 @@ fn add_with_unwritable_intent_dir_leaves_new_disk_untouched() {
         &AddOptions {
             data_init: DataInitMode::Fresh,
             force: false,
-            host_config_dirs: vec![pools_dir],
+            host_config_dir: Some(pools_dir),
             intent_log_dir: Some(blocked_intent),
             run_dir: Some(run_dir),
         },
@@ -1938,8 +1927,8 @@ fn wipe_verifies_confirm_before_locking_and_import_rolls_back_on_error() {
         GRANULE,
         REGION,
         &CreateOptions {
-            config_placement: ConfigPlacement::All,
-            host_config_dirs: vec![pools_src.clone()],
+            config_placement: ConfigPlacement::OnDisk,
+            host_config_dir: Some(pools_src.clone()),
             ..Default::default()
         },
     )
@@ -1953,7 +1942,7 @@ fn wipe_verifies_confirm_before_locking_and_import_rolls_back_on_error() {
     let err_wrong = wipe_devices_for_pool(
         std::slice::from_ref(&d0),
         "wrongpool",
-        std::slice::from_ref(&pools_src),
+        Some(&pools_src),
         Some(&run_dir),
     )
     .expect_err("wrong confirm_pool must fail before locking");
@@ -1964,38 +1953,27 @@ fn wipe_verifies_confirm_before_locking_and_import_rolls_back_on_error() {
     drop(_pool_lock);
     drop(_dev_lock);
 
-    // P2-D10: if creating the second host `config.img` fails during `import_pool`, the
-    // first newly created `config.img` and its pool subdir are rolled back so the pool
-    // does not appear `Local` on retry.
+    // Import with unwritable host config dir fails cleanly before committing.
     let err_imp = import_pool(
         "lockord",
         &[d0.clone(), p0.clone()],
         None,
         false,
-        &[pools_ok.clone(), pools_bad],
+        Some(&pools_bad),
         Some(&run_dir),
     )
-    .expect_err("import with unwritable second host dir must fail");
+    .expect_err("import with unwritable host dir must fail");
     assert!(
         format!("{err_imp:#}").contains("create config.img dir")
             || format!("{err_imp:#}").contains("Not a directory"),
         "got: {err_imp:#}"
     );
-    let rolled_back_dir = pools_ok.join(created.array_guid.to_hex());
-    assert!(
-        !rolled_back_dir.join(CONFIG_IMG_FILENAME).exists(),
-        "newly created config.img must be rolled back on error"
-    );
-    assert!(
-        !rolled_back_dir.exists(),
-        "newly created pool dir must be rolled back on error"
-    );
     assert_eq!(
-        classify_pool_locality(created.array_guid, std::slice::from_ref(&pools_ok)),
+        classify_pool_locality(created.array_guid, Some(&pools_ok)),
         PoolLocality::Foreign
     );
 
-    // F-8(b): `import_pool(..., assume_clean = true)` with a blocking intent path rolls
+    // `import_pool(..., assume_clean = true)` with a blocking intent path rolls
     // back host `config.img` BEFORE committing so the pool remains `Foreign`.
     let p0_guid = created.disks[1].guid;
     let blocking_intent =
@@ -2006,7 +1984,7 @@ fn wipe_verifies_confirm_before_locking_and_import_rolls_back_on_error() {
         &[d0, p0],
         None,
         true,
-        std::slice::from_ref(&pools_ok),
+        Some(&pools_ok),
         Some(&run_dir),
     )
     .expect_err("assume_clean import with blocked intent file must fail");
@@ -2015,8 +1993,15 @@ fn wipe_verifies_confirm_before_locking_and_import_rolls_back_on_error() {
             || format!("{err_clean:#}").contains("directory"),
         "got: {err_clean:#}"
     );
+    assert!(
+        !pools_ok
+            .join(created.array_guid.to_hex())
+            .join(CONFIG_IMG_FILENAME)
+            .exists(),
+        "newly created config.img must be rolled back on blocked intent error"
+    );
     assert_eq!(
-        classify_pool_locality(created.array_guid, &[pools_ok]),
+        classify_pool_locality(created.array_guid, Some(&pools_ok)),
         PoolLocality::Foreign
     );
 }
@@ -2040,7 +2025,7 @@ fn offline_rename_op_rejects_stale_seqno_under_pool_lock() {
         "caspool",
         std::slice::from_ref(&d0),
         std::slice::from_ref(&p0),
-        ConfigPlacement::All,
+        ConfigPlacement::OnDisk,
         DataInitMode::Fresh,
         &host_dir,
     );
@@ -2050,7 +2035,7 @@ fn offline_rename_op_rejects_stale_seqno_under_pool_lock() {
         target: LocalPoolTarget {
             pool: "caspool",
             member_devices: &devs,
-            host_config_dirs: std::slice::from_ref(&host_dir),
+            host_config_dir: Some(&host_dir),
             run_dir: Some(&run_dir),
         },
         new_name: "caspool2",
@@ -2059,13 +2044,7 @@ fn offline_rename_op_rejects_stale_seqno_under_pool_lock() {
     assert_eq!(plan.config_seqno, 1);
 
     // Concurrent offline mutation bumps seqno 1 -> 2 before our rename acquires PoolLockGuard.
-    recover_pool_offline(
-        "caspool",
-        &devs,
-        std::slice::from_ref(&host_dir),
-        Some(&run_dir),
-    )
-    .unwrap();
+    recover_pool_offline("caspool", &devs, Some(&host_dir), Some(&run_dir)).unwrap();
 
     let err = op.apply(Some(&plan)).unwrap_err();
     assert!(
@@ -2078,7 +2057,7 @@ fn offline_rename_op_rejects_stale_seqno_under_pool_lock() {
     assert_eq!(classify_error(&err).exit_class, ExitClass::Conflict);
 
     // Pool name remained unchanged (`caspool`) at seqno 2.
-    let lp = open_pool_in("caspool", &devs, std::slice::from_ref(&host_dir)).unwrap();
+    let lp = open_pool_in("caspool", &devs, Some(&host_dir)).unwrap();
     assert_eq!(lp.meta.array_name, "caspool");
     assert_eq!(lp.seqno, 2);
 }
@@ -2100,7 +2079,7 @@ fn offline_mutations_refuse_orphaned_ublk_json_with_conflict() {
         std::fs::create_dir_all(d).unwrap();
     }
 
-    // Pool A (`ConfigPlacement::All`, 1 data + 2 parity) covers add, remove,
+    // Pool A (`ConfigPlacement::OnDisk`, 1 data + 2 parity) covers add, remove,
     // rename, recover, wipe, and foreign import.
     let a_d0 = dir.path().join("a_d0.img");
     let a_d1_spare = dir.path().join("a_d1_spare.img");
@@ -2116,9 +2095,9 @@ fn offline_mutations_refuse_orphaned_ublk_json_with_conflict() {
         GRANULE,
         REGION,
         &CreateOptions {
-            config_placement: ConfigPlacement::All,
+            config_placement: ConfigPlacement::OnDisk,
             data_init: DataInitMode::Fresh,
-            host_config_dirs: vec![all_host.clone()],
+            host_config_dir: Some(all_host.clone()),
             ..Default::default()
         },
     )
@@ -2143,7 +2122,7 @@ fn offline_mutations_refuse_orphaned_ublk_json_with_conflict() {
         &CreateOptions {
             config_placement: ConfigPlacement::Host,
             data_init: DataInitMode::Adopt,
-            host_config_dirs: vec![host_only.clone()],
+            host_config_dir: Some(host_only.clone()),
             ..Default::default()
         },
     )
@@ -2209,7 +2188,7 @@ fn offline_mutations_refuse_orphaned_ublk_json_with_conflict() {
             &a_devs,
             std::slice::from_ref(&a_d1_spare),
             &AddOptions {
-                host_config_dirs: vec![all_host.clone()],
+                host_config_dir: Some(all_host.clone()),
                 run_dir: Some(run_dir.clone()),
                 ..Default::default()
             },
@@ -2230,7 +2209,7 @@ fn offline_mutations_refuse_orphaned_ublk_json_with_conflict() {
             "parity-1",
             true,
             &RemoveOptions {
-                host_config_dirs: vec![all_host.clone()],
+                host_config_dir: Some(all_host.clone()),
                 intent_log_dir: None,
                 run_dir: Some(run_dir.clone()),
             },
@@ -2249,20 +2228,15 @@ fn offline_mutations_refuse_orphaned_ublk_json_with_conflict() {
             "orphana",
             "orphana2",
             &a_devs,
-            std::slice::from_ref(&all_host),
+            Some(&all_host),
             Some(&run_dir),
         )
         .unwrap_err();
         assert_conflict(&format!("{mode}/rename_pool_offline"), err, &a_ublk, &a_raw);
 
         // 4. recover_pool_offline
-        let err = recover_pool_offline(
-            "orphana",
-            &a_devs,
-            std::slice::from_ref(&all_host),
-            Some(&run_dir),
-        )
-        .unwrap_err();
+        let err =
+            recover_pool_offline("orphana", &a_devs, Some(&all_host), Some(&run_dir)).unwrap_err();
         assert_conflict(
             &format!("{mode}/recover_pool_offline"),
             err,
@@ -2274,7 +2248,7 @@ fn offline_mutations_refuse_orphaned_ublk_json_with_conflict() {
         let err = wipe_devices_for_pool(
             std::slice::from_ref(&a_p1),
             "orphana",
-            std::slice::from_ref(&all_host),
+            Some(&all_host),
             Some(&run_dir),
         )
         .unwrap_err();
@@ -2291,7 +2265,7 @@ fn offline_mutations_refuse_orphaned_ublk_json_with_conflict() {
             &a_devs,
             None,
             false,
-            std::slice::from_ref(&foreign_host),
+            Some(&foreign_host),
             Some(&run_dir),
         )
         .unwrap_err();
@@ -2302,7 +2276,7 @@ fn offline_mutations_refuse_orphaned_ublk_json_with_conflict() {
             "orphanb",
             &b_devs,
             &[("data-0".into(), b_d0_moved.clone())],
-            std::slice::from_ref(&host_only),
+            Some(&host_only),
             false,
             Some(&run_dir),
         )
@@ -2315,17 +2289,17 @@ fn offline_mutations_refuse_orphaned_ublk_json_with_conflict() {
         );
 
         // Verify zero mutations occurred on either pool or target devices.
-        let lp_a = open_pool_in("orphana", &a_devs, std::slice::from_ref(&all_host)).unwrap();
+        let lp_a = open_pool_in("orphana", &a_devs, Some(&all_host)).unwrap();
         assert_eq!(lp_a.meta.array_name, "orphana");
         assert_eq!(lp_a.seqno, 1);
         assert_eq!(lp_a.meta.members.len(), 3);
         let a_p1_sha_after: [u8; 32] = Sha256::digest(std::fs::read(&a_p1).unwrap()).into();
         assert_eq!(a_p1_sha_after, a_p1_sha_before);
         assert_eq!(
-            classify_pool_locality(a_created.array_guid, std::slice::from_ref(&foreign_host)),
+            classify_pool_locality(a_created.array_guid, Some(&foreign_host)),
             PoolLocality::Foreign
         );
-        let lp_b = open_pool_in("orphanb", &b_devs, std::slice::from_ref(&host_only)).unwrap();
+        let lp_b = open_pool_in("orphanb", &b_devs, Some(&host_only)).unwrap();
         assert_eq!(lp_b.seqno, 1);
         assert_ne!(lp_b.meta.members[0].part_uuid.to_string(), b_moved_p1_uuid);
     }
@@ -2340,7 +2314,7 @@ fn offline_mutations_refuse_orphaned_ublk_json_with_conflict() {
         "orphana",
         "orphana2",
         &a_devs,
-        std::slice::from_ref(&all_host),
+        Some(&all_host),
         Some(&run_dir),
     )
     .unwrap();
@@ -2350,7 +2324,7 @@ fn offline_mutations_refuse_orphaned_ublk_json_with_conflict() {
         "orphanb",
         &b_devs,
         &[("data-0".into(), b_d0_moved)],
-        std::slice::from_ref(&host_only),
+        Some(&host_only),
         false,
         Some(&run_dir),
     )
@@ -2378,7 +2352,7 @@ fn import_local_corrupt_refuses_without_force_and_repairs_with_force() {
         "corruptimp",
         std::slice::from_ref(&d0),
         std::slice::from_ref(&p0),
-        ConfigPlacement::All,
+        ConfigPlacement::OnDisk,
         DataInitMode::Fresh,
         &orig_host,
     );
@@ -2390,12 +2364,12 @@ fn import_local_corrupt_refuses_without_force_and_repairs_with_force() {
     std::fs::write(&zero_cfg, b"").unwrap();
 
     assert_eq!(
-        classify_pool_locality(created.array_guid, std::slice::from_ref(&corrupt_host)),
+        classify_pool_locality(created.array_guid, Some(&corrupt_host)),
         PoolLocality::LocalCorrupt
     );
 
     // 1. `open_pool_in` (`allow_foreign = false`) refuses `LocalCorrupt`.
-    let open_err = open_pool_in("corruptimp", &devs, std::slice::from_ref(&corrupt_host))
+    let open_err = open_pool_in("corruptimp", &devs, Some(&corrupt_host))
         .err()
         .expect("open_pool_in must refuse LocalCorrupt");
     assert!(
@@ -2412,7 +2386,7 @@ fn import_local_corrupt_refuses_without_force_and_repairs_with_force() {
         &devs,
         None,
         false,
-        std::slice::from_ref(&corrupt_host),
+        Some(&corrupt_host),
         Some(&run_dir),
     )
     .expect_err("import of LocalCorrupt without --force must fail");
@@ -2429,7 +2403,7 @@ fn import_local_corrupt_refuses_without_force_and_repairs_with_force() {
         "got: {err_no_force:#}"
     );
     assert_eq!(
-        classify_pool_locality(created.array_guid, std::slice::from_ref(&corrupt_host)),
+        classify_pool_locality(created.array_guid, Some(&corrupt_host)),
         PoolLocality::LocalCorrupt
     );
 
@@ -2441,7 +2415,7 @@ fn import_local_corrupt_refuses_without_force_and_repairs_with_force() {
         assume_clean: false,
         rename: None,
         force: true,
-        host_config_dirs: std::slice::from_ref(&corrupt_host),
+        host_config_dir: Some(&corrupt_host),
         run_dir: Some(&run_dir),
     }
     .apply(None)
@@ -2450,10 +2424,10 @@ fn import_local_corrupt_refuses_without_force_and_repairs_with_force() {
     assert_eq!(rep.array_guid, created.array_guid);
     assert_eq!(rep.seqno, 2);
     assert_eq!(
-        classify_pool_locality(created.array_guid, std::slice::from_ref(&corrupt_host)),
+        classify_pool_locality(created.array_guid, Some(&corrupt_host)),
         PoolLocality::Local
     );
-    let lp = open_pool_in("corruptimp", &devs, std::slice::from_ref(&corrupt_host)).unwrap();
+    let lp = open_pool_in("corruptimp", &devs, Some(&corrupt_host)).unwrap();
     assert_eq!(lp.seqno, 2);
     drop(lp);
 
@@ -2469,7 +2443,7 @@ fn import_local_corrupt_refuses_without_force_and_repairs_with_force() {
         assume_clean: false,
         rename: None,
         force: false,
-        host_config_dirs: std::slice::from_ref(&cas_corrupt_host),
+        host_config_dir: Some(&cas_corrupt_host),
         run_dir: Some(&run_dir),
     };
     let preview = op_no_force
@@ -2490,7 +2464,7 @@ fn import_local_corrupt_refuses_without_force_and_repairs_with_force() {
         "stale LocalCorrupt import without --force must leave corrupt config.img untouched"
     );
     assert_eq!(
-        classify_pool_locality(created.array_guid, std::slice::from_ref(&cas_corrupt_host)),
+        classify_pool_locality(created.array_guid, Some(&cas_corrupt_host)),
         PoolLocality::LocalCorrupt
     );
     assert!(matches!(
@@ -2509,7 +2483,7 @@ fn import_local_corrupt_refuses_without_force_and_repairs_with_force() {
         .expect("import with preview plan + force = true must repair LocalCorrupt");
     assert_eq!(rep_cas.seqno, 3);
     assert_eq!(
-        classify_pool_locality(created.array_guid, std::slice::from_ref(&cas_corrupt_host)),
+        classify_pool_locality(created.array_guid, Some(&cas_corrupt_host)),
         PoolLocality::Local
     );
 
@@ -2525,7 +2499,7 @@ fn import_local_corrupt_refuses_without_force_and_repairs_with_force() {
         "otherpool",
         std::slice::from_ref(&od0),
         std::slice::from_ref(&op0),
-        ConfigPlacement::All,
+        ConfigPlacement::OnDisk,
         DataInitMode::Fresh,
         &other_host,
     );
@@ -2551,7 +2525,7 @@ fn import_local_corrupt_refuses_without_force_and_repairs_with_force() {
     std::fs::copy(&other_cfg_src, &wrong_cfg).unwrap();
 
     assert_eq!(
-        classify_pool_locality(created.array_guid, std::slice::from_ref(&wrong_host)),
+        classify_pool_locality(created.array_guid, Some(&wrong_host)),
         PoolLocality::LocalCorrupt
     );
     assert!(
@@ -2560,7 +2534,7 @@ fn import_local_corrupt_refuses_without_force_and_repairs_with_force() {
             &devs,
             None,
             false,
-            std::slice::from_ref(&wrong_host),
+            Some(&wrong_host),
             Some(&run_dir),
         )
         .is_err(),
@@ -2574,7 +2548,7 @@ fn import_local_corrupt_refuses_without_force_and_repairs_with_force() {
         assume_clean: false,
         rename: None,
         force: true,
-        host_config_dirs: std::slice::from_ref(&wrong_host),
+        host_config_dir: Some(&wrong_host),
         run_dir: Some(&run_dir),
     }
     .apply(None)
@@ -2582,7 +2556,7 @@ fn import_local_corrupt_refuses_without_force_and_repairs_with_force() {
     assert_eq!(rep_wrong.array_guid, created.array_guid);
     assert_eq!(rep_wrong.seqno, 4);
     assert_eq!(
-        classify_pool_locality(created.array_guid, std::slice::from_ref(&wrong_host)),
+        classify_pool_locality(created.array_guid, Some(&wrong_host)),
         PoolLocality::Local
     );
     let scanned = ferraid_datapath::disk::host_config::scan_host_configs(&wrong_host);
@@ -2630,14 +2604,14 @@ fn rebind_disks_handles_swap_and_two_step_chain_by_immutable_slot() {
         &CreateOptions {
             config_placement: ConfigPlacement::Host,
             data_init: DataInitMode::Adopt,
-            host_config_dirs: vec![pools_dir.clone()],
+            host_config_dir: Some(pools_dir.clone()),
             ..Default::default()
         },
     )
     .unwrap();
 
     let slot_uuid = |pools_dir: &PathBuf, slot: u8| -> String {
-        let lp = open_pool_in("rebindchain", &[], std::slice::from_ref(pools_dir)).unwrap();
+        let lp = open_pool_in("rebindchain", &[], Some(pools_dir.as_path())).unwrap();
         lp.meta
             .members_of(MemberRole::Data)
             .find(|m| m.slot() == slot)
@@ -2652,7 +2626,7 @@ fn rebind_disks_handles_swap_and_two_step_chain_by_immutable_slot() {
     let swap_rep = rebind_disks(
         "rebindchain",
         &[("data-0".into(), d1.clone()), ("data-1".into(), d0.clone())],
-        std::slice::from_ref(&pools_dir),
+        Some(&pools_dir),
         false,
         Some(&run_dir),
     )
@@ -2665,7 +2639,7 @@ fn rebind_disks_handles_swap_and_two_step_chain_by_immutable_slot() {
     rebind_disks(
         "rebindchain",
         &[("data-0".into(), d0.clone()), ("data-1".into(), d1.clone())],
-        std::slice::from_ref(&pools_dir),
+        Some(&pools_dir),
         false,
         Some(&run_dir),
     )
@@ -2678,7 +2652,7 @@ fn rebind_disks_handles_swap_and_two_step_chain_by_immutable_slot() {
     let chain_rep = rebind_disks(
         "rebindchain",
         &[("data-0".into(), d1.clone()), ("data-1".into(), d2.clone())],
-        std::slice::from_ref(&pools_dir),
+        Some(&pools_dir),
         false,
         Some(&run_dir),
     )
@@ -2691,7 +2665,7 @@ fn rebind_disks_handles_swap_and_two_step_chain_by_immutable_slot() {
     rebind_disks(
         "rebindchain",
         &[("data-1".into(), d0), ("data-0".into(), d2)],
-        std::slice::from_ref(&pools_dir),
+        Some(&pools_dir),
         false,
         Some(&run_dir),
     )
@@ -2725,7 +2699,7 @@ fn import_rejects_local_name_collision_and_supports_rename() {
         "alpha",
         std::slice::from_ref(&a_d0),
         std::slice::from_ref(&a_p0),
-        ConfigPlacement::All,
+        ConfigPlacement::OnDisk,
         DataInitMode::Fresh,
         &local_host,
     );
@@ -2733,7 +2707,7 @@ fn import_rejects_local_name_collision_and_supports_rename() {
         "beta",
         std::slice::from_ref(&b_d0),
         std::slice::from_ref(&b_p0),
-        ConfigPlacement::All,
+        ConfigPlacement::OnDisk,
         DataInitMode::Fresh,
         &local_host,
     );
@@ -2742,7 +2716,7 @@ fn import_rejects_local_name_collision_and_supports_rename() {
         "alpha",
         std::slice::from_ref(&f_d0),
         std::slice::from_ref(&f_p0),
-        ConfigPlacement::All,
+        ConfigPlacement::OnDisk,
         DataInitMode::Fresh,
         &foreign_orig_host,
     );
@@ -2755,7 +2729,7 @@ fn import_rejects_local_name_collision_and_supports_rename() {
         &f_devs,
         None,
         false,
-        std::slice::from_ref(&local_host),
+        Some(&local_host),
         Some(&run_dir),
     )
     .expect_err("colliding local pool name must be rejected");
@@ -2765,7 +2739,7 @@ fn import_rejects_local_name_collision_and_supports_rename() {
         "got: {err_coll:#}"
     );
     assert_eq!(
-        classify_pool_locality(foreign_alpha.array_guid, std::slice::from_ref(&local_host)),
+        classify_pool_locality(foreign_alpha.array_guid, Some(&local_host)),
         PoolLocality::Foreign
     );
     assert!(
@@ -2781,7 +2755,7 @@ fn import_rejects_local_name_collision_and_supports_rename() {
         assume_clean: false,
         rename: Some("beta"),
         force: false,
-        host_config_dirs: std::slice::from_ref(&local_host),
+        host_config_dir: Some(&local_host),
         run_dir: Some(&run_dir),
     }
     .apply(None)
@@ -2791,7 +2765,7 @@ fn import_rejects_local_name_collision_and_supports_rename() {
         "got: {err_ren_coll:#}"
     );
     assert_eq!(
-        classify_pool_locality(foreign_alpha.array_guid, std::slice::from_ref(&local_host)),
+        classify_pool_locality(foreign_alpha.array_guid, Some(&local_host)),
         PoolLocality::Foreign
     );
 
@@ -2804,7 +2778,7 @@ fn import_rejects_local_name_collision_and_supports_rename() {
             assume_clean: false,
             rename: Some("../bad"),
             force: false,
-            host_config_dirs: std::slice::from_ref(&local_host),
+            host_config_dir: Some(&local_host),
             run_dir: Some(&run_dir),
         }
         .apply(None)
@@ -2819,7 +2793,7 @@ fn import_rejects_local_name_collision_and_supports_rename() {
         assume_clean: false,
         rename: Some("alpha-2"),
         force: false,
-        host_config_dirs: std::slice::from_ref(&local_host),
+        host_config_dir: Some(&local_host),
         run_dir: Some(&run_dir),
     }
     .apply(None)
@@ -2828,11 +2802,11 @@ fn import_rejects_local_name_collision_and_supports_rename() {
     assert_eq!(rep.array_guid, foreign_alpha.array_guid);
     assert!(rep.was_foreign);
     assert_eq!(
-        classify_pool_locality(foreign_alpha.array_guid, std::slice::from_ref(&local_host)),
+        classify_pool_locality(foreign_alpha.array_guid, Some(&local_host)),
         PoolLocality::Local
     );
 
-    let host_cfg = read_verified_config_img(&rep.config_paths[0]).unwrap();
+    let host_cfg = read_verified_config_img(&rep.config_path).unwrap();
     assert_eq!(host_cfg.meta.array_name, "alpha-2");
     let p2_doc = smol::block_on(read_best(
         &open_p2_slice(&f_d0, false),
@@ -2843,7 +2817,7 @@ fn import_rejects_local_name_collision_and_supports_rename() {
     assert_eq!(p2_doc.meta.array_name, "alpha-2");
 
     // Existing local `alpha` remains intact.
-    let lp_a = open_pool_in("alpha", &[a_d0, a_p0], std::slice::from_ref(&local_host)).unwrap();
+    let lp_a = open_pool_in("alpha", &[a_d0, a_p0], Some(&local_host)).unwrap();
     assert_eq!(lp_a.meta.array_guid.as_guid(), local_alpha.array_guid);
     assert_eq!(lp_a.meta.array_name, "alpha");
 }
@@ -2885,9 +2859,7 @@ fn allocate_data_slots_exhaustion_rename_same_name_noop_and_wipe_zero_error() {
         granule_size: GRANULE,
         region_size: REGION,
         io_align: DEFAULT_IO_ALIGN,
-        expected_host_replicas: 1,
         members,
-        lineage: Vec::new(),
     };
     let slot_err = allocate_data_slots(&full_meta, 1).unwrap_err();
     assert!(
@@ -2907,7 +2879,7 @@ fn allocate_data_slots_exhaustion_rename_same_name_noop_and_wipe_zero_error() {
         "samepool",
         std::slice::from_ref(&d0),
         std::slice::from_ref(&p0),
-        ConfigPlacement::All,
+        ConfigPlacement::OnDisk,
         DataInitMode::Fresh,
         &host_dir,
     );
@@ -2915,7 +2887,7 @@ fn allocate_data_slots_exhaustion_rename_same_name_noop_and_wipe_zero_error() {
         "samepool",
         "samepool",
         &[d0.clone(), p0.clone()],
-        std::slice::from_ref(&host_dir),
+        Some(&host_dir),
         Some(&run_dir),
     )
     .unwrap();
@@ -2928,7 +2900,7 @@ fn allocate_data_slots_exhaustion_rename_same_name_noop_and_wipe_zero_error() {
     let wipe_err = wipe_devices_for_pool(
         std::slice::from_ref(&blank),
         "samepool",
-        std::slice::from_ref(&host_dir),
+        Some(&host_dir),
         Some(run_dir.as_path()),
     )
     .unwrap_err();
@@ -2940,18 +2912,30 @@ fn allocate_data_slots_exhaustion_rename_same_name_noop_and_wipe_zero_error() {
 }
 
 #[test]
-fn add_data_disks_force_refuses_active_members_on_host_and_parity_placement() {
+fn add_data_disks_force_refuses_active_members_on_host_and_on_disk_placement() {
     use crate::admin::op::{LocalPoolTarget, OfflineOp};
     use ferraid_datapath::disk::planner::PlanError;
 
-    for placement in [ConfigPlacement::Host, ConfigPlacement::Parity] {
+    for placement in [ConfigPlacement::Host, ConfigPlacement::OnDisk] {
         let dir = tempdir();
         let pools_dir = dir.path().join("pools");
         let run_dir = dir.path().join("run");
         let d0 = dir.path().join("d0.img");
         let p0 = dir.path().join("p0.img");
-        make_disk(&d0, DISK_LEN);
         make_disk(&p0, DISK_LEN);
+        let data_init = match placement {
+            ConfigPlacement::Host => {
+                make_disk(&d0, DISK_LEN);
+                DataInitMode::Fresh
+            }
+            ConfigPlacement::OnDisk => {
+                // Zero-touch adopted data disk under OnDisk carries no P2, so
+                // passing only `p0` as `member_devices` satisfies
+                // `require_ok_members_present` while omitting `d0`.
+                make_gpt_disk(&d0, 8 << 20, "adopted-d0");
+                DataInitMode::Adopt
+            }
+        };
 
         let created = format_pool_with_options(
             "guardadd",
@@ -2961,8 +2945,8 @@ fn add_data_disks_force_refuses_active_members_on_host_and_parity_placement() {
             REGION,
             &CreateOptions {
                 config_placement: placement,
-                data_init: DataInitMode::Fresh,
-                host_config_dirs: vec![pools_dir.clone()],
+                data_init,
+                host_config_dir: Some(pools_dir.clone()),
                 ..Default::default()
             },
         )
@@ -2971,19 +2955,18 @@ fn add_data_disks_force_refuses_active_members_on_host_and_parity_placement() {
         let d0_sha_before: [u8; 32] = Sha256::digest(std::fs::read(&d0).unwrap()).into();
         let p0_sha_before: [u8; 32] = Sha256::digest(std::fs::read(&p0).unwrap()).into();
 
-        // For Parity placement, pass only `p0` as `member_devices` (simulating
-        // auto-scan which only discovers P2-bearing parity disks, never data disks).
-        // For Host placement, pass empty `member_devices = &[]` (matching `locate_offline_members`).
+        // For OnDisk placement with adopted data disk, pass only `p0` as
+        // `member_devices` (auto-scan discovers only P2-bearing members).
+        // For Host placement, pass empty `member_devices = &[]`.
         let member_devices: Vec<PathBuf> = match placement {
             ConfigPlacement::Host => Vec::new(),
-            ConfigPlacement::Parity => vec![p0.clone()],
-            ConfigPlacement::All => unreachable!(),
+            ConfigPlacement::OnDisk => vec![p0.clone()],
         };
 
         let opts = AddOptions {
             data_init: DataInitMode::Fresh,
             force: true,
-            host_config_dirs: vec![pools_dir.clone()],
+            host_config_dir: Some(pools_dir.clone()),
             intent_log_dir: None,
             run_dir: Some(run_dir.clone()),
         };
@@ -2994,7 +2977,7 @@ fn add_data_disks_force_refuses_active_members_on_host_and_parity_placement() {
             target: LocalPoolTarget {
                 pool: "guardadd",
                 member_devices: &member_devices,
-                host_config_dirs: &opts.host_config_dirs,
+                host_config_dir: opts.host_config_dir.as_deref(),
                 run_dir: opts.run_dir.as_deref(),
             },
             new_data: std::slice::from_ref(&d0),
@@ -3029,7 +3012,7 @@ fn add_data_disks_force_refuses_active_members_on_host_and_parity_placement() {
                 target: LocalPoolTarget {
                     pool: "guardadd",
                     member_devices: &[],
-                    host_config_dirs: &opts.host_config_dirs,
+                    host_config_dir: opts.host_config_dir.as_deref(),
                     run_dir: opts.run_dir.as_deref(),
                 },
                 new_data: std::slice::from_ref(&p0),
@@ -3073,4 +3056,368 @@ fn add_data_disks_force_refuses_active_members_on_host_and_parity_placement() {
         let env = read_verified_config_img(&cfg_path).unwrap();
         assert_eq!(env.seqno, 1);
     }
+}
+
+#[test]
+fn recover_pool_accept_replica_resolves_split_brain_and_lag_two_and_enforces_guards() {
+    use crate::admin::op::{LocalPoolTarget, OfflineOp};
+    use ferraid_core::config_store::{ConfigMirror, ConfigStoreError};
+    use ferraid_datapath::disk::planner::PlanError;
+    use ferraid_datapath::disk::pool_lock::{PoolLockGuard, PoolLockedError, pool_lock_path};
+
+    let dir = tempdir();
+    let pools_dir = dir.path().join("pools");
+    let run_dir = dir.path().join("run");
+    let [d0, d1, p0]: [PathBuf; 3] =
+        make_disks(dir.path(), &["d0.img", "d1.img", "p0.img"], DISK_LEN)
+            .try_into()
+            .unwrap();
+    let created = create_pool_in(
+        "splitpool",
+        &[d0.clone(), d1.clone()],
+        std::slice::from_ref(&p0),
+        ConfigPlacement::OnDisk,
+        DataInitMode::Fresh,
+        &pools_dir,
+    );
+    let pool_guid = PoolGuid::try_from(created.array_guid).unwrap();
+    let cfg_path = host_config_path(&pools_dir.join(created.array_guid.to_hex()));
+    let all_devs = vec![d0.clone(), d1.clone(), p0.clone()];
+
+    let d0_layout = find_member_gpt_layout(&d0).unwrap().unwrap();
+    let d1_layout = find_member_gpt_layout(&d1).unwrap().unwrap();
+    let p0_layout = find_member_gpt_layout(&p0).unwrap().unwrap();
+    let d0_mu = d0_layout.meta_part_uuid.unwrap();
+    let d1_mu = d1_layout.meta_part_uuid.unwrap();
+    let p0_mu = p0_layout.meta_part_uuid.unwrap();
+
+    // ---- Scenario A: Split-brain (Diverged at seqno 2) ----
+    // Branch A on (d0, d1): rename to `branch-a` at seqno 2.
+    {
+        let (mut m, _) = smol::block_on(ConfigMirror::assemble(
+            vec![
+                (open_p2_slice(&d0, true), ReplicaId::Disk(d0_mu)),
+                (open_p2_slice(&d1, true), ReplicaId::Disk(d1_mu)),
+            ],
+            Some(&pool_guid),
+        ))
+        .unwrap();
+        smol::block_on(m.update(|meta| {
+            meta.array_name = PoolName::new("branch-a").unwrap();
+        }))
+        .unwrap();
+    }
+    // Branch B on (p0, host): rename to `branch-b` at seqno 2.
+    {
+        let (mut m, _) = smol::block_on(ConfigMirror::assemble(
+            vec![
+                (open_p2_slice(&p0, true), ReplicaId::Disk(p0_mu)),
+                (FileDev::open(&cfg_path, true).unwrap(), ReplicaId::Host(0)),
+            ],
+            Some(&pool_guid),
+        ))
+        .unwrap();
+        smol::block_on(m.update(|meta| {
+            meta.array_name = PoolName::new("branch-b").unwrap();
+        }))
+        .unwrap();
+    }
+
+    // Normal open & normal recover MUST fail with Diverged carrying structured ReplicaSummary entries.
+    let err_open = open_pool_in(&pool_guid.to_hex(), &all_devs, Some(&pools_dir))
+        .err()
+        .expect("split-brain pool must fail normal open");
+    let cfg_err = err_open
+        .chain()
+        .find_map(|c| c.downcast_ref::<ConfigStoreError>())
+        .expect("expected ConfigStoreError::Diverged in chain");
+    assert!(
+        matches!(cfg_err, ConfigStoreError::Diverged { seqno: 2, replicas } if replicas.len() == 4),
+        "expected Diverged at seqno 2 with 4 replica summaries, got: {cfg_err:?}"
+    );
+    assert!(
+        recover_pool_offline(
+            &pool_guid.to_hex(),
+            &all_devs,
+            Some(&pools_dir),
+            Some(&run_dir)
+        )
+        .is_err(),
+        "normal recover without --accept-replica must fail on split-brain"
+    );
+
+    // Missing active member (`p0` omitted) fails closed in both preview() and apply().
+    let op_missing = RecoverPoolOp {
+        target: LocalPoolTarget {
+            pool: &pool_guid.to_hex(),
+            member_devices: &[d0.clone(), d1.clone()],
+            host_config_dir: Some(&pools_dir),
+            run_dir: Some(&run_dir),
+        },
+        accept_replica: Some("data-0".into()),
+    };
+    assert!(
+        format!("{:#}", op_missing.preview().unwrap_err()).contains("missing"),
+        "preview with missing active config member must fail closed"
+    );
+    assert!(
+        format!("{:#}", op_missing.apply(None).unwrap_err()).contains("missing"),
+        "apply with missing active config member must fail closed"
+    );
+
+    // Cloned disk (duplicate MetaPartUuid) fails closed in both preview() and apply().
+    let d0_clone = dir.path().join("d0_clone.img");
+    std::fs::copy(&d0, &d0_clone).unwrap();
+    let op_cloned = RecoverPoolOp {
+        target: LocalPoolTarget {
+            pool: &pool_guid.to_hex(),
+            member_devices: &[d0.clone(), d0_clone, d1.clone(), p0.clone()],
+            host_config_dir: Some(&pools_dir),
+            run_dir: Some(&run_dir),
+        },
+        accept_replica: Some("host".into()),
+    };
+    assert!(
+        format!("{:#}", op_cloned.preview().unwrap_err()).contains("duplicate GPT Partition 2"),
+        "cloned disk must be rejected in preview"
+    );
+    assert!(
+        format!("{:#}", op_cloned.apply(None).unwrap_err()).contains("duplicate GPT Partition 2"),
+        "cloned disk must be rejected in apply"
+    );
+
+    // Preview + stale plan check + PoolLockGuard contention + successful apply with `--accept-replica data-0`.
+    let op_accept_d0 = RecoverPoolOp {
+        target: LocalPoolTarget {
+            pool: &pool_guid.to_hex(),
+            member_devices: &all_devs,
+            host_config_dir: Some(&pools_dir),
+            run_dir: Some(&run_dir),
+        },
+        accept_replica: Some("data-0".into()),
+    };
+    let plan = op_accept_d0.preview().unwrap();
+    assert_eq!(plan.config_seqno, 2);
+    assert!(plan.summary.contains("data-0") && plan.summary.contains("seqno 3"));
+
+    let mut stale_plan = plan.clone();
+    stale_plan.config_seqno = 99;
+    assert!(matches!(
+        op_accept_d0
+            .apply(Some(&stale_plan))
+            .unwrap_err()
+            .downcast_ref::<PlanError>(),
+        Some(PlanError::StalePlan(_))
+    ));
+
+    // Held pool lock must fail closed with PoolLockedError.
+    {
+        let _held = PoolLockGuard::acquire(&pool_lock_path(&run_dir, created.array_guid)).unwrap();
+        let lock_err = op_accept_d0.apply(Some(&plan)).unwrap_err();
+        assert!(
+            lock_err.downcast_ref::<PoolLockedError>().is_some(),
+            "expected PoolLockedError, got: {lock_err:#}"
+        );
+    }
+
+    let rep = op_accept_d0.apply(Some(&plan)).unwrap();
+    assert_eq!(rep.array_name, "branch-a");
+    assert_eq!(rep.array_guid, created.array_guid);
+    assert_eq!(rep.prev_seqno, 2);
+    assert_eq!(rep.new_seqno, 3);
+    assert_eq!(rep.replicas_synced, 4);
+
+    // Standard open now succeeds cleanly at seqno 3 and every replica holds `branch-a`!
+    let lp = open_pool_in("branch-a", &all_devs, Some(&pools_dir)).unwrap();
+    assert_eq!(lp.seqno, 3);
+    assert_eq!(lp.meta.array_name, "branch-a");
+    drop(lp);
+
+    // ---- Scenario B: Lag >= 2 (LineageDiverged) & all target selector formats ----
+    // Advance (d0, p0, host) by 2 commits to seqno 5, leaving d1 lagging at seqno 3 (gap = 2).
+    {
+        let (mut m, _) = smol::block_on(ConfigMirror::assemble(
+            vec![
+                (open_p2_slice(&d0, true), ReplicaId::Disk(d0_mu)),
+                (open_p2_slice(&p0, true), ReplicaId::Disk(p0_mu)),
+                (FileDev::open(&cfg_path, true).unwrap(), ReplicaId::Host(0)),
+            ],
+            Some(&pool_guid),
+        ))
+        .unwrap();
+        smol::block_on(m.update(|meta| {
+            meta.array_name = PoolName::new("advance-4").unwrap();
+        }))
+        .unwrap();
+        smol::block_on(m.update(|meta| {
+            meta.array_name = PoolName::new("advance-5").unwrap();
+        }))
+        .unwrap();
+    }
+
+    let err_lag = open_pool_in(&pool_guid.to_hex(), &all_devs, Some(&pools_dir))
+        .err()
+        .expect("lag >= 2 active replica must fail normal open");
+    let lag_cfg_err = err_lag
+        .chain()
+        .find_map(|c| c.downcast_ref::<ConfigStoreError>())
+        .expect("expected ConfigStoreError::LineageDiverged in chain");
+    assert!(
+        matches!(
+            lag_cfg_err,
+            ConfigStoreError::LineageDiverged {
+                older_seq: 3,
+                newer_seq: 5,
+                replicas,
+            } if replicas.len() == 4
+        ),
+        "expected LineageDiverged(3 vs 5), got: {lag_cfg_err:?}"
+    );
+
+    // Verify every target format resolves cleanly in preview().
+    let selector_cases = [
+        "host".to_string(),
+        "host:0".to_string(),
+        "config.img".to_string(),
+        "data-0".to_string(),
+        format!("disk:{d0_mu}"),
+        d0_mu.to_string(),
+        d0_layout.payload_part_uuid.to_string(),
+        d0.display().to_string(),
+    ];
+    for sel in &selector_cases {
+        let p = RecoverPoolOp {
+            target: LocalPoolTarget {
+                pool: &pool_guid.to_hex(),
+                member_devices: &all_devs,
+                host_config_dir: Some(&pools_dir),
+                run_dir: Some(&run_dir),
+            },
+            accept_replica: Some(sel.clone()),
+        }
+        .preview()
+        .unwrap_or_else(|e| panic!("selector {sel:?} failed preview: {e:#}"));
+        assert_eq!(p.config_seqno, 5, "selector {sel:?}");
+    }
+
+    // Apply using `--accept-replica host`: commits at seqno 6 across all 4 replicas!
+    let rep_lag = RecoverPoolOp {
+        target: LocalPoolTarget {
+            pool: &pool_guid.to_hex(),
+            member_devices: &all_devs,
+            host_config_dir: Some(&pools_dir),
+            run_dir: Some(&run_dir),
+        },
+        accept_replica: Some("host".into()),
+    }
+    .apply(None)
+    .unwrap();
+    assert_eq!(rep_lag.array_name, "advance-5");
+    assert_eq!(rep_lag.prev_seqno, 5);
+    assert_eq!(rep_lag.new_seqno, 6);
+    assert_eq!(rep_lag.replicas_synced, 4);
+
+    let lp_final = open_pool_in("advance-5", &all_devs, Some(&pools_dir)).unwrap();
+    assert_eq!(lp_final.seqno, 6);
+    assert_eq!(lp_final.meta.array_name, "advance-5");
+    drop(lp_final);
+
+    // ---- Scenario C: Blank/corrupt-P2 active disk + retired/failed disk present ----
+    // 1. Mark `d1` Failed on (d0, p0, host) at seqno 7 -> `d1` is now a retired/failed disk.
+    // 2. Also bump `d1` independently to seqno 8 (`retired-branch`) so `d1` has a higher seqno
+    //    than active replicas AND conflicts with them; zero `p0`'s P2 (blank/corrupt active P2!).
+    // 3. Running `--accept-replica host` MUST repair `p0`'s blank P2, commit at seqno 9
+    //    (> max_observed_seqno = 8), and leave `d1` (retired/failed) byte-for-byte untouched!
+    {
+        let (mut m, _) = smol::block_on(ConfigMirror::assemble(
+            vec![
+                (open_p2_slice(&d0, true), ReplicaId::Disk(d0_mu)),
+                (open_p2_slice(&p0, true), ReplicaId::Disk(p0_mu)),
+                (FileDev::open(&cfg_path, true).unwrap(), ReplicaId::Host(0)),
+            ],
+            Some(&pool_guid),
+        ))
+        .unwrap();
+        smol::block_on(m.update(|meta| {
+            meta.members
+                .iter_mut()
+                .find(|mm| mm.label() == "data-1")
+                .unwrap()
+                .state = MemberState::Failed;
+            meta.array_name = PoolName::new("active-d1-failed").unwrap();
+        }))
+        .unwrap();
+    }
+    // Bump retired `d1` alone to seqno 7 then seqno 8 so it carries a stale divergent branch.
+    {
+        let (mut m_ret, _) = smol::block_on(ConfigMirror::assemble(
+            vec![(open_p2_slice(&d1, true), ReplicaId::Disk(d1_mu))],
+            Some(&pool_guid),
+        ))
+        .unwrap();
+        smol::block_on(m_ret.update(|meta| {
+            meta.array_name = PoolName::new("retired-7").unwrap();
+        }))
+        .unwrap();
+        smol::block_on(m_ret.update(|meta| {
+            meta.array_name = PoolName::new("retired-8").unwrap();
+        }))
+        .unwrap();
+    }
+    // Wipe `p0`'s Partition 2 A/B config slots to simulate a blank/corrupt active P2.
+    {
+        use ferraid_core::blockdev::{AlignedBuf, BlockDev};
+        let p0_p2 = open_p2_slice(&p0, true);
+        let zero = AlignedBuf::new(8192);
+        smol::block_on(async {
+            p0_p2.write_at(0, &zero).await.unwrap();
+            p0_p2.flush().await.unwrap();
+        });
+    }
+    let d1_before = std::fs::read(&d1).unwrap();
+
+    // Even while retired `d1` is held under an exclusive flock, `--accept-replica host`
+    // must NOT lock or open `d1` RW and must repair `p0`'s blank P2 cleanly!
+    let _retired_lock = ferraid_datapath::disk::device::open_exclusive_backing::<
+        ferraid_datapath::disk::device::ReadWrite,
+    >(&d1)
+    .unwrap();
+    let rep_blank = RecoverPoolOp {
+        target: LocalPoolTarget {
+            pool: &pool_guid.to_hex(),
+            member_devices: &all_devs,
+            host_config_dir: Some(&pools_dir),
+            run_dir: Some(&run_dir),
+        },
+        accept_replica: Some("host".into()),
+    }
+    .apply(None)
+    .unwrap();
+    assert_eq!(rep_blank.array_name, "active-d1-failed");
+    assert_eq!(rep_blank.prev_seqno, 8);
+    assert_eq!(rep_blank.new_seqno, 9);
+    // Active replicas are d0, p0 (repaired from blank!), and host = 3 (retired d1 excluded!).
+    assert_eq!(rep_blank.replicas_synced, 3);
+    drop(_retired_lock);
+
+    // Retired `d1` must be byte-for-byte untouched!
+    assert_eq!(
+        std::fs::read(&d1).unwrap(),
+        d1_before,
+        "retired/failed disk must not be modified by --accept-replica"
+    );
+    // Active `p0`'s formerly blank P2 must now carry seqno 9 (`active-d1-failed`).
+    let p0_doc = smol::block_on(ferraid_core::config_store::read_best(
+        &open_p2_slice(&p0, false),
+        Some(&pool_guid),
+    ))
+    .unwrap()
+    .expect("p0 blank P2 must be repaired by --accept-replica");
+    assert_eq!(p0_doc.seqno, 9);
+    assert_eq!(p0_doc.meta.array_name, "active-d1-failed");
+
+    // Standard open with all 3 disks (including retired d1 at seqno 8) now succeeds cleanly at seqno 9!
+    let lp_repaired = open_pool_in("active-d1-failed", &all_devs, Some(&pools_dir)).unwrap();
+    assert_eq!(lp_repaired.seqno, 9);
+    assert_eq!(lp_repaired.meta.array_name, "active-d1-failed");
 }

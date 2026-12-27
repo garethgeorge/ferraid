@@ -20,7 +20,6 @@ pub struct SparePrepSpec {
     pub role: MemberRole,
     pub required_len: u64,
     pub has_config: bool,
-    pub reserve_tail_bytes: u64,
     pub self_replace: bool,
     pub resuming: bool,
     /// Expected payload `UniquePartitionGUID` when reusing an existing GPT
@@ -104,7 +103,7 @@ pub(super) fn validate_partition_spare_spec(
     if has_config {
         bail!(
             "device {} is a kernel partition node; partition leaves cannot host \
-             Ferraid metadata partitions (use whole disks or --config-placement host)",
+             Ferraid metadata partitions (use whole disks or --host-only-config)",
             spare_path.display()
         );
     }
@@ -208,7 +207,6 @@ pub fn prepare_spare_disk(
         &payload_label,
         &spec.array_name,
         spec.has_config,
-        spec.reserve_tail_bytes,
     )
     .with_context(|| {
         format!(

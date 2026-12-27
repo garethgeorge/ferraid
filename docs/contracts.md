@@ -48,13 +48,14 @@
   - `BackingRef<'a>`: read-only handle view borrowed from `InspectBacking` or `ExclusiveBacking`, exposing `as_file`, `identity`, `key` (`DeviceKey::{Block(maj, min), File(dev, ino)}`), and `dev_num`.
 - **Discovery (`disk/probe.rs`, `disk/device.rs`):**
   - Auto-scan enumerates whole block devices from `/sys/block` (filtering `ram*`, `zram*`, `ublkb*`, `fd*`, `sr*`, and zero-sector devices), resolves safe `dm/name` → `/dev/mapper/<name>` verified by `DeviceKey`, and deduplicates by `DeviceKey`.
-  - Three probe branches: kernel partition leaf (never parses inner GPT or locks parent), whole disk/image GPT (`try_read_gpt_any_lbs`, `SliceOrigin::GptVirtual`), or raw `config.img`. Direct `/dev/disk/by-partuuid/<uuid>` lookups are restricted to partition-leaf fallback and dedicated intent-partition resolution.
+  - Three probe branches: kernel partition leaf (never parses inner GPT or locks parent), whole disk/image GPT (`read_gpt_any_lbs` / `try_read_gpt_any_lbs`, `SliceOrigin::GptVirtual`), or raw `config.img`. Direct `/dev/disk/by-partuuid/<uuid>` lookups are restricted to partition-leaf fallback and dedicated intent-partition resolution.
 - **Pool selection & locality (`disk/select.rs`):**
   - `select_by_pool_selector` enforces 3 strict tiers: (1) exact `array_name`, (2) exact full GUID (dashed or hex, case-insensitive), (3) unique `>= 4`-char hex GUID prefix. Empty selectors always return `PoolSelectError::NotFound`.
   - `classify_pool_locality`: `Local` (`>= 1` valid authenticated `config.img` matching `array_guid`), `LocalCorrupt` (file(s) present, zero valid), or `Foreign` (no file).
 - **Pure identity binding (`disk/identity_bind.rs`):** Zero-I/O 1-to-1 bijection matching `MemberMeta::part_uuid` against `CandidateDevice::part_uuid`. Rejects `FERRAID_META` / `FERRAID_INTENT` for all roles and `FERRAID_PARITY` for data; rejects shrunk devices (`dev_len_bytes < usable_bytes`); rejects duplicate candidates and ambiguous members.
 - **Two-phase assembly (`disk/assemble/`):**
-  - `phase1_lockless_consensus` → `open_pool_locked` → `open_offline_pool` (`FileDev` + `locks`, runs `roll_forward` if R/W), `assemble_for_daemon` (upgrades to `UringDev`, checks `--allow-degraded` — already-committed `MemberState::Failed` data or parity members assemble held-failed without `--allow-degraded` whether present or absent, while absent `MemberState::Ok` members fail closed with `AssembleError::DegradedRequiresFlag` — collects `ResumeCandidate`s), or `inspect_pool_readonly` (lockless inspection / import preview).
+  - `phase1_lockless_consensus` → `open_pool_locked` → `open_offline_pool` / `open_offline_pool_with_lock` (returns `OfflinePool` carrying `FileDev` + `locks`, runs `roll_forward` if R/W), `assemble_for_daemon` (upgrades to `UringDev`, checks `--allow-degraded` — already-committed `MemberState::Failed` data or parity members assemble held-failed without `--allow-degraded` whether present or absent, while absent `MemberState::Ok` members fail closed with `AssembleError::DegradedRequiresFlag` — collects `ResumeCandidate`s), or `inspect_pool_readonly` (lockless inspection / import preview).
+  - Operator conflict recovery (`disk/assemble/recovery.rs`): `inspect_replicas_for_recovery` / `open_replicas_for_recovery` share lockless RO `collect_recovery_replicas` (rejecting duplicate `MetaPartUuid`s before opening), bypassing `ConfigMirror::read_agree` for `ferraid pool recover --accept-replica <target>` (accepting member label, `host`/`host:0`/`config.img`, `disk:<uuid>`, UUID, or device path; binds `(accepted_id, accepted_doc.payload_hash)` into plan fingerprint; commits via `ConfigMirror::force_adopt` at `max_observed_seqno + 1` with `parent_hash = accepted.payload_hash`).
   - If whole-disk `O_EXCL` hits `EBUSY` on a `!has_config` member, `assemble/resolve.rs` falls back to `/dev/disk/by-partuuid/<uuid>` (`try_open_partition_leaf_for_member`).
 
 ---
@@ -78,7 +79,7 @@
 - **Online vs offline mutations:**
   - **Online (`admin.sock` `PreviewPlan -> Execute`):** `PlanAction` (`crates/ferraid-proto/src/rpc.rs`) accepts strictly `DiskFail { disk }`, `DiskReplace { disk, new_dev }`, and `DiskReattach { disk }`; offline actions fail deserialization.
   - **Offline (`OfflineOp`, `crates/ferraid-control/src/admin/op.rs`):** `preview() -> confirm -> apply(Some(&plan))` implemented by all 8 offline mutating commands: `CreatePoolOp`, `AddDisksOp`, `RemoveDiskOp`, `ImportPoolOp`, `RebindDiskOp`, `RenamePoolOp`, `RecoverPoolOp`, `WipeDisksOp`.
-- **Confirmation flags (`crates/ferraid-cli/src/cli.rs`):** `--dry-run`, `-y`/`--yes`, `--force` (only on verbs consuming it; conflicts with `--keep-existing-data` on `pool create` and `disk add`), `--keep-existing-data`, `--confirm-pool` (`disk wipe`), `--trust-existing-parity` (`pool import`), `--wipe-metadata` (`disk remove`).
+- **Confirmation flags (`crates/ferraid-cli/src/cli.rs`):** `--dry-run`, `-y`/`--yes`, `--force` (only on verbs consuming it; conflicts with `--keep-existing-data` on `pool create` and `disk add`), `--keep-existing-data`, `--host-only-config` (`pool create`), `--accept-replica <target>` (`pool recover`), `--confirm-pool` (`disk wipe`), `--trust-existing-parity` (`pool import`), `--wipe-metadata` (`disk remove`).
 
 ---
 
@@ -122,7 +123,7 @@ Defined in `crates/ferraid-proto/src/{rpc,status,telemetry,sampler}.rs` and `cra
 - **JSON envelope (`crates/ferraid-cli/src/output.rs`):**
   - Never uses `#[serde(flatten)]` on the outer envelope (avoids colliding with `StatusInfo::status`).
   - `0`/`2`: `CliJsonEnvelope<T>` = `{ "status": "ok"|"attention", "exit_code": 0|2, "data": <T> }`.
-  - `1`/`3`: `CliJsonErrorEnvelope` = `{ "status": "error"|"conflict", "exit_code": 1|3, "error": StructuredError }` (emitted to stdout under `--json`; human errors go to stderr).
+  - `1`/`3`: `CliJsonErrorEnvelope` = `{ "status": "error"|"conflict", "exit_code": 1|3, "error": StructuredError }` (emitted to stdout under `--json`; human errors go to stderr, rendering a `Table`-formatted conflict replica table with `--accept-replica` hint on `ConfigStoreError::conflict_replicas()`).
 - **Terminal rendering (`crates/ferraid-cli/src/render/`):** `RenderStyle` honors `NO_COLOR`, `--color=never`, `--plain`, and `!isatty(1)` with clean ASCII fallback (`[OK]`, `[WARN]`, `[RUN]`, `[FAIL]`). `Table` aligns columns with ANSI-aware `visible_len`. `ProgressReporter` uses `RateWindow`.
 - **Interactive TUI (`ferraid top`, feature `tui`, `crates/ferraid-cli/src/tui/`):**
   - Per-pool pollers seed up to 120 samples from `telemetry_history` and reconnect with 500 ms backoff (`200 ms` long-poll slices). Pure `AppState` / `render_dashboard` (tested with `ratatui::backend::TestBackend`).

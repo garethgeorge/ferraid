@@ -46,14 +46,10 @@ canary-clear-idle-no-flush = []
 # rebuild + `clear_idle` fuzz coverage is falsifiable.
 canary-rebuilding-parity-clear = []
 # Reuses committed `seqno + 1` instead of monotonic `next_seqno` in
-# `ConfigMirror::update_reporting_failed`. Deliberate split-brain bug
+# `ConfigMirror::try_update_reporting_failed`. Deliberate split-brain bug
 # (`ConfigStoreError::Diverged`) for proving `ConfigMirror` fuzz coverage is
 # falsifiable.
 canary-config-reuse-seqno = []
-# Skips Phase 1 (`Tentative`) in `ConfigMirror::update_reporting_failed` and
-# writes `Committed` directly. Deliberate 2PC bug for proving Phase-1 vanish +
-# survivor commit + return fuzz coverage is falsifiable.
-canary-2pc-skip-prepare = []
 # Fails a healthy parity disk on `External` intent-log `EIO`. Deliberate bug
 # for proving external intent resilience tests are falsifiable.
 canary-offarray-fail-parity-on-intent-eio = []

@@ -122,7 +122,7 @@ fn dm_flakey_transient_eio() {
     let pools_dir = dir.join("pools");
     std::fs::create_dir_all(&pools_dir).expect("create pools dir");
     let mut start_opts = ferraid_datapath::coordinator::StartOptions::for_pool("dmfault");
-    start_opts.host_config_dirs = vec![pools_dir.clone()];
+    start_opts.host_config_dir = Some(pools_dir.clone());
     let devices = vec![d0.clone(), flakey_path.clone(), p0.clone()];
     pool_create::format_pool_with_options(
         "dmfault",
@@ -131,7 +131,7 @@ fn dm_flakey_transient_eio() {
         DEFAULT_GRANULE_SIZE,
         RIG_REGION_SIZE,
         &pool_create::CreateOptions {
-            host_config_dirs: vec![pools_dir],
+            host_config_dir: Some(pools_dir),
             ..Default::default()
         },
     )
@@ -270,7 +270,7 @@ fn dm_dust_silent_bad_sectors() {
     let pools_dir = dir.join("pools");
     std::fs::create_dir_all(&pools_dir).expect("create pools dir");
     let mut start_opts = ferraid_datapath::coordinator::StartOptions::for_pool("dmfault");
-    start_opts.host_config_dirs = vec![pools_dir.clone()];
+    start_opts.host_config_dir = Some(pools_dir.clone());
     let devices = vec![d0.clone(), dust_path.clone(), p0.clone()];
     pool_create::format_pool_with_options(
         "dmfault",
@@ -279,7 +279,7 @@ fn dm_dust_silent_bad_sectors() {
         DEFAULT_GRANULE_SIZE,
         RIG_REGION_SIZE,
         &pool_create::CreateOptions {
-            host_config_dirs: vec![pools_dir],
+            host_config_dir: Some(pools_dir),
             ..Default::default()
         },
     )
@@ -301,7 +301,7 @@ fn dm_dust_silent_bad_sectors() {
 
     // Mark the marker's sectors bad on the dust target and enable failures, so
     // the next read of that region returns EIO from the underlying device.
-    // Under ConfigPlacement::All, Partition 1 begins at 1 MiB (sector 2048).
+    // Under ConfigPlacement::OnDisk, Partition 1 begins at 1 MiB (sector 2048).
     let block = (GPT_PAYLOAD_OFFSET + off) / 512; // 512-byte dust blocks
     for i in 0..(mark.len() as u64 / 512) {
         dust.message(&format!("addbadblock {}", block + i))
@@ -494,10 +494,11 @@ fn dm_fallback_random_corruption_scrub() {
 /// (all IO fails; part of dm core, no module required).
 ///
 /// The victim is the PARITY member: that is the case the reconciler exists
-/// for (stale parity re-admitted as trusted = silent corruption), and it is
-/// the only role that can complete the non-degraded restart leg — default boot
-/// without `--allow-degraded` refuses to start with a failed DATA member,
-/// which this test also relies on staying true elsewhere.
+/// for (stale parity re-admitted as trusted = silent corruption), and it keeps
+/// the restart leg directly testing parity-failure persistence and in-place
+/// reattach while guest reads remain served natively from the healthy data
+/// disks (only newly absent `Ok` members require `--allow-degraded`;
+/// already-committed `Failed` members re-admit as `Failed` without it).
 #[test]
 #[ignore]
 fn dm_error_runtime_failure_persisted_then_reattached() {
@@ -529,7 +530,7 @@ fn dm_error_runtime_failure_persisted_then_reattached() {
     let pools_dir = dir.join("pools");
     std::fs::create_dir_all(&pools_dir).expect("create pools dir");
     let mut start_opts = ferraid_datapath::coordinator::StartOptions::for_pool("dmerror");
-    start_opts.host_config_dirs = vec![pools_dir.clone()];
+    start_opts.host_config_dir = Some(pools_dir.clone());
     let devices = vec![d0.clone(), d1.clone(), dm_path.clone()];
     pool_create::format_pool_with_options(
         "dmerror",
@@ -538,7 +539,7 @@ fn dm_error_runtime_failure_persisted_then_reattached() {
         DEFAULT_GRANULE_SIZE,
         RIG_REGION_SIZE,
         &pool_create::CreateOptions {
-            host_config_dirs: vec![pools_dir],
+            host_config_dir: Some(pools_dir),
             ..Default::default()
         },
     )

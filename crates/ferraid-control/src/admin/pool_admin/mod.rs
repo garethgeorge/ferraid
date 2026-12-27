@@ -1,4 +1,4 @@
-//! OFFLINE pool administration across [`ConfigPlacement::{All, Parity, Host}`]:
+//! OFFLINE pool administration across [`ConfigPlacement::{OnDisk, Host}`]:
 //!
 //! All 7 existing-pool / wipe offline verbs implement [`super::op::OfflineOp`]:
 //! - [`AddDisksOp`] (`grow.rs`)
@@ -40,62 +40,22 @@ pub use remove::{RemoveDiskOp, RemoveOptions, RemoveReport};
 #[cfg(any(test, feature = "test-utils"))]
 pub use remove::{remove_disk_with_options, remove_disk_with_wipe};
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail, ensure};
-use ferraid_core::config_store::{ConfigMirror, ReplicaId};
+use anyhow::{Context, Result, bail};
+use ferraid_core::config_store::ReplicaId;
 use ferraid_core::file_dev::FileDev;
 use ferraid_core::meta::{ArrayMeta, Guid, MemberRole, MemberState, MetaPartUuid, PayloadPartUuid};
 
 use ferraid_datapath::disk::assemble::{
-    MirrorReplicaTag, OfflineDisk, OpenPoolOptions, open_offline_pool,
+    MirrorReplicaTag, OfflineDisk, OfflinePool, OpenPoolOptions, open_offline_pool_with_lock,
 };
-use ferraid_datapath::disk::device::{AnyExclusiveBacking, DeviceKey};
-use ferraid_datapath::disk::host_config::{pool_intent_path, resolve_host_config_dirs};
+use ferraid_datapath::disk::device::DeviceKey;
+use ferraid_datapath::disk::host_config::pool_intent_path;
 use ferraid_datapath::disk::member_format::{
     format_host_intent_file, format_parity_intent, intent_params_with_epoch,
 };
-use ferraid_datapath::disk::probe::ProbeOptions;
-use ferraid_datapath::disk::select::{PoolLocality, SelectPoolOptions, select_pool};
-
-use super::op::{PoolView, PresentMembers};
-
-/// A pool opened OFFLINE: the agreed config, its unified monomorphized
-/// [`ConfigMirror<FileDev>`], located member handles, and held exclusive locks.
-pub struct LocatedPool {
-    /// The adopted (highest-seqno) config document.
-    pub meta: ArrayMeta,
-    /// Its committed seqno.
-    pub seqno: u64,
-    /// Unified monomorphized config mirror (`ReplicaId::Disk(meta_part_uuid)`
-    /// Partition 2 slices followed by `ReplicaId::Host(idx)` `config.img` replicas),
-    /// tagged 1:1 with [`MirrorReplicaTag`].
-    pub mirror: ConfigMirror<FileDev, MirrorReplicaTag>,
-    /// Located member disks by member GPT payload UUID (`part_uuid`).
-    pub disks: BTreeMap<Guid, OfflineDisk>,
-    /// Whether this pool has a local `config.img` in any configured host config dir.
-    pub locality: PoolLocality,
-    /// Equal host config directories used when opening this pool.
-    pub host_config_dirs: Vec<PathBuf>,
-    /// Effective base directory for daemon-owned host intent files
-    /// (`<intent_dir>/<pool_id>/intent_<member_id>.img`) and `rebuild.state`.
-    pub intent_log_dir: PathBuf,
-    /// Exclusive `flock` handles kept alive for the lifetime of `LocatedPool`,
-    /// ordered deterministically by [`DeviceKey`].
-    pub(super) _locks: BTreeMap<DeviceKey, AnyExclusiveBacking>,
-}
-
-impl LocatedPool {
-    pub(super) fn as_view(&self) -> PoolView<'_> {
-        PoolView {
-            meta: &self.meta,
-            seqno: self.seqno,
-            host_config_dirs: &self.host_config_dirs,
-            present: PresentMembers::Located(&self.disks),
-        }
-    }
-}
 
 pub(super) fn disk_wipe_targets(d: &OfflineDisk) -> Vec<(DeviceKey, PathBuf)> {
     let mut out: Vec<(DeviceKey, PathBuf)> = Vec::new();
@@ -118,18 +78,18 @@ pub(super) fn disk_wipe_targets(d: &OfflineDisk) -> Vec<(DeviceKey, PathBuf)> {
     out
 }
 
-fn open_pool_internal(
+fn offline_open_options(
     pool: &str,
     devices: &[PathBuf],
-    host_config_dirs: &[PathBuf],
+    host_config_dir: Option<&Path>,
     allow_bind_errors: bool,
     rw_member_spec: Option<&str>,
-) -> Result<LocatedPool> {
+) -> OpenPoolOptions {
     let mut opts = OpenPoolOptions::for_pool(pool);
     opts.allow_degraded = true;
     opts.read_only = false;
     opts.allow_foreign = false;
-    opts.host_config_dirs = host_config_dirs.to_vec();
+    opts.host_config_dir = host_config_dir.map(Path::to_path_buf);
     opts.intent_log_dir = None;
     opts.scan_dir = None;
     opts.auto_scan_when_empty = false;
@@ -137,30 +97,19 @@ fn open_pool_internal(
     opts.allow_missing_payloads = true;
     opts.allow_bind_errors = allow_bind_errors || devices.is_empty();
     opts.rw_member_spec = rw_member_spec.map(str::to_string);
-
-    let off = open_offline_pool(devices, &opts)?;
-
-    Ok(LocatedPool {
-        meta: off.meta,
-        seqno: off.seqno,
-        mirror: off.mirror,
-        disks: off.disks,
-        locality: off.locality,
-        host_config_dirs: resolve_host_config_dirs(host_config_dirs),
-        intent_log_dir: off.intent_log_dir,
-        _locks: off.locks,
-    })
+    opts
 }
 
 /// Open `pool` offline from explicit member device paths (or host `config.img`
-/// when `devices` is empty) across equal `host_config_dirs`.
+/// when `devices` is empty) using the configured `host_config_dir`.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn open_pool_in(
     pool: &str,
     devices: &[PathBuf],
-    host_config_dirs: &[PathBuf],
-) -> Result<LocatedPool> {
-    open_pool_internal(pool, devices, host_config_dirs, false, None)
+    host_config_dir: Option<&Path>,
+) -> Result<OfflinePool> {
+    let opts = offline_open_options(pool, devices, host_config_dir, false, None);
+    ferraid_datapath::disk::assemble::open_offline_pool(devices, &opts)
 }
 
 pub(super) fn acquire_pool_lock_for(
@@ -190,47 +139,30 @@ pub(super) fn acquire_pool_lock_for(
 }
 
 pub(super) struct LockedPool {
-    pub(super) lp: LocatedPool,
+    pub(super) lp: OfflinePool,
     _pool_lock: ferraid_datapath::disk::pool_lock::PoolLockGuard,
 }
 
 pub(super) fn open_pool_locked(
     pool: &str,
     member_devices: &[PathBuf],
-    host_config_dirs: &[PathBuf],
+    host_config_dir: Option<&Path>,
     run_dir: Option<&Path>,
     allow_bind_errors: bool,
     rw_member_spec: Option<&str>,
 ) -> Result<LockedPool> {
-    // Global lock order: lockless select -> PoolLockGuard by GUID -> open (device flocks + 2PC).
-    let selected = select_pool(
+    // Global lock order in a single `select_pool` pass:
+    // lockless Phase 1 -> PoolLockGuard by GUID -> ExclusiveBacking + Phase 2.
+    let opts = offline_open_options(
         pool,
         member_devices,
-        &SelectPoolOptions {
-            host_config_dirs: resolve_host_config_dirs(host_config_dirs),
-            include_host_configs: true,
-            reject_other_disk_pools: true,
-            probe: ProbeOptions {
-                skip_unreadable: false,
-                scan_dir: None,
-                auto_scan_when_empty: false,
-            },
-        },
-    )?;
-    let expected_guid = selected.array_guid;
-    let pool_lock = acquire_pool_lock_for(run_dir, expected_guid)?;
-    let lp = open_pool_internal(
-        pool,
-        member_devices,
-        host_config_dirs,
+        host_config_dir,
         allow_bind_errors,
         rw_member_spec,
-    )?;
-    ensure!(
-        lp.meta.array_guid.as_guid() == expected_guid,
-        "pool GUID changed between select ({expected_guid}) and open ({})",
-        lp.meta.array_guid
     );
+    let (lp, pool_lock) = open_offline_pool_with_lock(member_devices, &opts, |guid| {
+        acquire_pool_lock_for(run_dir, guid)
+    })?;
     Ok(LockedPool {
         lp,
         _pool_lock: pool_lock,
@@ -238,7 +170,7 @@ pub(super) fn open_pool_locked(
 }
 
 pub(super) fn sync_and_commit_offline_update(
-    lp: &mut LocatedPool,
+    lp: &mut OfflinePool,
     exclude: Option<PayloadPartUuid>,
     extra: Vec<(PayloadPartUuid, MetaPartUuid, FileDev)>,
     context: &str,
@@ -276,7 +208,7 @@ pub(super) fn sync_and_commit_offline_update(
 /// given) ALL-DIRTY with `parity_cover` at each parity member's own
 /// `parity_epoch`. Callers MUST run this BEFORE their config commit.
 pub(super) fn mark_all_parity_dirty(
-    lp: &LocatedPool,
+    lp: &OfflinePool,
     parity_cover: u64,
     exclude: Option<Guid>,
     override_intent_dir: Option<&Path>,

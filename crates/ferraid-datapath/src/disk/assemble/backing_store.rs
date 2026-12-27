@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use ferraid_core::blockdev::BlockDev;
 use ferraid_core::file_dev::FileDev;
 use ferraid_core::meta::PartUuid;
@@ -9,7 +9,7 @@ use ferraid_core::meta::PartUuid;
 use super::AssembleError;
 use crate::disk::device::{
     AccessMode, AnyExclusiveBacking, BackingOpenError, DeviceKey, KernelPartVerifyError,
-    open_exclusive_backing_any, open_inspect_backing, verified_kernel_partition,
+    device_key_for, open_exclusive_backing_any, open_inspect_backing, verified_kernel_partition,
 };
 use crate::disk::gpt::{GptTable, try_read_gpt_any_lbs};
 use crate::disk::identity_bind::guid_eq;
@@ -143,6 +143,25 @@ impl BackingStore {
         let (base, _) = self.open_file_dev(key, path, access, exclusive)?;
         base.slice(off, len)
             .with_context(|| format!("file slice [{}..{})", off, off.saturating_add(len)))
+    }
+
+    /// Canonicalize, stat, and open a host `config.img` file through the
+    /// backing store, returning `(FileDev, SliceCoord)`.
+    pub(super) fn open_host_config(
+        &mut self,
+        cfg_path: &Path,
+        access: AccessMode,
+        exclusive: bool,
+    ) -> Result<(FileDev, SliceCoord)> {
+        let canon = std::fs::canonicalize(cfg_path)
+            .with_context(|| format!("canonicalize host config {}", cfg_path.display()))?;
+        let md = std::fs::metadata(&canon)
+            .with_context(|| format!("stat host config {}", canon.display()))?;
+        let Some((key, _, _)) = device_key_for(&md) else {
+            bail!("cannot derive device key for {}", canon.display());
+        };
+        let (hdev, len) = self.open_file_dev(key, &canon, access, exclusive)?;
+        Ok((hdev, SliceCoord { key, off: 0, len }))
     }
 
     fn verified_gpt(&mut self, key: DeviceKey) -> Option<&GptTable> {

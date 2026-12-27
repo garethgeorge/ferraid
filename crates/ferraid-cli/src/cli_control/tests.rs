@@ -45,9 +45,9 @@ fn offline_status_shows_foreign_gpt_and_local_external_warning() {
         4096,
         64 << 10,
         &CreateOptions {
-            config_placement: ConfigPlacement::All,
+            config_placement: ConfigPlacement::OnDisk,
             data_init: DataInitMode::Fresh,
-            host_config_dirs: vec![orig_host],
+            host_config_dir: Some(orig_host),
             ..Default::default()
         },
     )
@@ -66,21 +66,17 @@ fn offline_status_shows_foreign_gpt_and_local_external_warning() {
         &CreateOptions {
             config_placement: ConfigPlacement::Host,
             data_init: DataInitMode::Fresh,
-            host_config_dirs: vec![local_host.clone()],
+            host_config_dir: Some(local_host.clone()),
             ..Default::default()
         },
     )
     .unwrap();
 
-    let text = render_status_offline_for_test(
-        Some(scan_dir),
-        Some(run_dir),
-        std::slice::from_ref(&local_host),
-    )
-    .unwrap();
+    let text =
+        render_status_offline_for_test(Some(scan_dir), Some(run_dir), Some(&local_host)).unwrap();
     assert!(text.contains("pool foreign_pm"), "got:\n{text}");
     assert!(
-        text.contains("placement: all   locality: FOREIGN (not imported)"),
+        text.contains("placement: on_disk   locality: FOREIGN (not imported)"),
         "got:\n{text}"
     );
     assert!(
@@ -146,7 +142,7 @@ fn status_json_and_down_mounted_vdevs_exit_codes_0_2_3() {
         ColorMode::Never,
         None,
         Some(&run_dir),
-        std::slice::from_ref(&var_dir),
+        Some(&var_dir),
     )
     .unwrap();
     assert_eq!(out0.exit_code(), 0);
@@ -171,7 +167,7 @@ fn status_json_and_down_mounted_vdevs_exit_codes_0_2_3() {
         ColorMode::Never,
         None,
         Some(&run_dir),
-        std::slice::from_ref(&var_dir),
+        Some(&var_dir),
     )
     .unwrap();
     assert_eq!(out2.exit_code(), 2);
@@ -191,7 +187,7 @@ fn status_json_and_down_mounted_vdevs_exit_codes_0_2_3() {
         false,
         30,
         Some(&run_dir),
-        std::slice::from_ref(&var_dir),
+        Some(&var_dir),
         None,
         true,
         RenderStyle::PLAIN,
@@ -282,7 +278,7 @@ fn online_disk_fail_replace_reattach_json_execution() {
             "data-0",
             json_yes,
             Some(&run_dir),
-            std::slice::from_ref(&var_dir),
+            Some(&var_dir),
         )
         .unwrap(),
     );
@@ -298,7 +294,7 @@ fn online_disk_fail_replace_reattach_json_execution() {
             false,
             json_yes,
             Some(&run_dir),
-            std::slice::from_ref(&var_dir),
+            Some(&var_dir),
         )
         .unwrap(),
     );
@@ -314,7 +310,7 @@ fn online_disk_fail_replace_reattach_json_execution() {
             true,
             json_yes,
             Some(&run_dir),
-            std::slice::from_ref(&var_dir),
+            Some(&var_dir),
         )
         .unwrap(),
     );
@@ -331,7 +327,7 @@ fn online_disk_fail_replace_reattach_json_execution() {
             true,
             RenderStyle::PLAIN,
             Some(&run_dir),
-            std::slice::from_ref(&var_dir),
+            Some(&var_dir),
         )
         .unwrap(),
     );
@@ -347,7 +343,7 @@ fn online_disk_fail_replace_reattach_json_execution() {
             true,
             RenderStyle::PLAIN,
             Some(&run_dir),
-            std::slice::from_ref(&var_dir),
+            Some(&var_dir),
         )
         .unwrap(),
     );
@@ -362,7 +358,7 @@ fn online_disk_fail_replace_reattach_json_execution() {
             JobAction::Cancel,
             RenderStyle::PLAIN,
             Some(&run_dir),
-            std::slice::from_ref(&var_dir),
+            Some(&var_dir),
         )
         .unwrap(),
     );
@@ -445,7 +441,7 @@ fn verify_json_wait_mode_preserves_exit_attention_on_mismatches() {
         true,
         RenderStyle::PLAIN,
         Some(&run_dir),
-        std::slice::from_ref(&var_dir),
+        Some(&var_dir),
         Duration::ZERO,
     )
     .unwrap();
@@ -477,14 +473,13 @@ fn stopped_local_pool_exit_codes_and_scan_disks_root_gate() {
             granule_size: 4096,
             region_size: 65536,
             io_align: DEFAULT_IO_ALIGN,
-            expected_host_replicas: 0,
             members: vec![
                 MemberMeta::new_data(
                     ferraid_core::meta::PayloadPartUuid::try_from(Guid([1; 16])).unwrap(),
                     ferraid_core::parity::DataSlot::new(0).unwrap(),
                     d0_st,
                     1 << 20,
-                    (placement == ConfigPlacement::All).then(|| {
+                    (placement == ConfigPlacement::OnDisk).then(|| {
                         ferraid_core::meta::MetaPartUuid::try_from(Guid([11; 16])).unwrap()
                     }),
                 ),
@@ -494,13 +489,12 @@ fn stopped_local_pool_exit_codes_and_scan_disks_root_gate() {
                     p0_st,
                     1 << 20,
                     0,
-                    (placement != ConfigPlacement::Host).then(|| {
+                    (placement == ConfigPlacement::OnDisk).then(|| {
                         ferraid_core::meta::MetaPartUuid::try_from(Guid([22; 16])).unwrap()
                     }),
                     None,
                 ),
             ],
-            lineage: Vec::new(),
         };
 
     let make_kp = |meta: Option<ArrayMeta>, warn: Option<&str>, rebuild_pending: bool| KnownPool {
@@ -529,7 +523,7 @@ fn stopped_local_pool_exit_codes_and_scan_disks_root_gate() {
     // 2. Single failed member (failed <= parity) -> ExitClass::Attention, Warn, degraded.
     let summary = build_pool_summary(&make_kp(
         Some(base_meta(
-            ConfigPlacement::All,
+            ConfigPlacement::OnDisk,
             MemberState::Failed,
             MemberState::Ok,
         )),
@@ -544,7 +538,7 @@ fn stopped_local_pool_exit_codes_and_scan_disks_root_gate() {
     // 3. Two failed members (failed > parity) -> ExitClass::Attention, Fail, degraded.
     let summary = build_pool_summary(&make_kp(
         Some(base_meta(
-            ConfigPlacement::All,
+            ConfigPlacement::OnDisk,
             MemberState::Failed,
             MemberState::Failed,
         )),
@@ -557,7 +551,11 @@ fn stopped_local_pool_exit_codes_and_scan_disks_root_gate() {
     assert_eq!(summary.note, "ferraid up tank --allow-degraded");
 
     // 4. Pending replacement (failed member + rebuild.state) -> ExitClass::Attention, Warn, "rebuild pending".
-    let m_repl = base_meta(ConfigPlacement::All, MemberState::Failed, MemberState::Ok);
+    let m_repl = base_meta(
+        ConfigPlacement::OnDisk,
+        MemberState::Failed,
+        MemberState::Ok,
+    );
     let summary = build_pool_summary(&make_kp(Some(m_repl), None, true));
     assert_eq!(summary.exit_code, ExitClass::Attention);
     assert_eq!(summary.health_kind, PoolHealthBadge::Warn);
@@ -580,7 +578,7 @@ fn stopped_local_pool_exit_codes_and_scan_disks_root_gate() {
     // 6. Clean stopped local pool -> ExitClass::Ok, Ok, "clean".
     let summary = build_pool_summary(&make_kp(
         Some(base_meta(
-            ConfigPlacement::All,
+            ConfigPlacement::OnDisk,
             MemberState::Ok,
             MemberState::Ok,
         )),
@@ -662,7 +660,7 @@ fn cmd_events_oneshot_plain_empty_nonempty_and_json() {
         false,
         RenderStyle::PLAIN,
         Some(run_dir.path()),
-        &[host_dir.path().to_path_buf()],
+        Some(host_dir.path()),
     )
     .unwrap();
     let mut out = Vec::new();
@@ -690,7 +688,7 @@ fn cmd_events_oneshot_plain_empty_nonempty_and_json() {
         false,
         RenderStyle::PLAIN,
         Some(run_dir.path()),
-        &[host_dir.path().to_path_buf()],
+        Some(host_dir.path()),
     )
     .unwrap();
     let mut out = Vec::new();
@@ -726,7 +724,7 @@ fn cmd_events_oneshot_plain_empty_nonempty_and_json() {
         true,
         RenderStyle::PLAIN,
         Some(run_dir.path()),
-        &[host_dir.path().to_path_buf()],
+        Some(host_dir.path()),
     )
     .unwrap();
     let mut out = Vec::new();
@@ -890,7 +888,7 @@ fn cmd_events_follow_long_poll_plain_json_boot_reset_and_eof() {
             true,
             RenderStyle::PLAIN,
             Some(run_dir.path()),
-            &[host_dir.path().to_path_buf()],
+            Some(host_dir.path()),
         )
         .unwrap()
         .exit_code(),
@@ -1033,7 +1031,7 @@ fn run_watch_plain_and_cmd_top_plain_poll_telemetry_and_json() {
             ColorMode::Never,
             false,
             Some(run_dir.path()),
-            &[host_dir.path().to_path_buf()],
+            Some(host_dir.path()),
             &mut out,
         )
         .unwrap(),
@@ -1067,7 +1065,7 @@ fn run_watch_plain_and_cmd_top_plain_poll_telemetry_and_json() {
             ColorMode::Never,
             true,
             Some(run_dir.path()),
-            &[host_dir.path().to_path_buf()],
+            Some(host_dir.path()),
             &mut out,
         )
         .unwrap(),
@@ -1103,7 +1101,7 @@ fn run_watch_plain_and_cmd_top_plain_poll_telemetry_and_json() {
             ColorMode::Never,
             true,
             Some(run_dir.path()),
-            &[host_dir.path().to_path_buf()],
+            Some(host_dir.path()),
         )
         .unwrap(),
         ExitClass::Ok
@@ -1342,7 +1340,7 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
         json: true,
         style: RenderStyle::PLAIN,
     };
-    let host_slice = [host_dir.path().to_path_buf()];
+    let host_opt = Some(host_dir.path());
 
     check_terminal(
         mk_scrub(JobTerminalState::Cancelled, true),
@@ -1356,7 +1354,7 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
                 true,
                 RenderStyle::PLAIN,
                 Some(run_dir.path()),
-                &host_slice,
+                host_opt,
                 Duration::ZERO,
             )
         },
@@ -1373,7 +1371,7 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
                 true,
                 RenderStyle::PLAIN,
                 Some(run_dir.path()),
-                &host_slice,
+                host_opt,
                 Duration::ZERO,
             )
         },
@@ -1389,7 +1387,7 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
                 false,
                 json_yes,
                 Some(run_dir.path()),
-                &host_slice,
+                host_opt,
                 Duration::ZERO,
             )
         },
@@ -1406,7 +1404,7 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
                 true,
                 RenderStyle::PLAIN,
                 Some(run_dir.path()),
-                &host_slice,
+                host_opt,
                 Duration::ZERO,
             )
         },
@@ -1423,7 +1421,7 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
                 true,
                 RenderStyle::PLAIN,
                 Some(run_dir.path()),
-                &host_slice,
+                host_opt,
                 Duration::ZERO,
             )
         },
@@ -1439,7 +1437,7 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
                 false,
                 json_yes,
                 Some(run_dir.path()),
-                &host_slice,
+                host_opt,
                 Duration::ZERO,
             )
         },
@@ -1475,7 +1473,7 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
         true,
         RenderStyle::PLAIN,
         Some(run_dir.path()),
-        &host_slice,
+        host_opt,
         Duration::ZERO,
     )
     .unwrap_err();
@@ -1498,7 +1496,7 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
                 true,
                 RenderStyle::PLAIN,
                 Some(run_dir.path()),
-                &host_slice,
+                host_opt,
                 Duration::ZERO,
             )
         },
@@ -1514,7 +1512,7 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
                 true,
                 RenderStyle::PLAIN,
                 Some(run_dir.path()),
-                &host_slice,
+                host_opt,
                 Duration::ZERO,
             )
         },
@@ -1526,7 +1524,7 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
             false,
             json_yes,
             Some(run_dir.path()),
-            &host_slice,
+            host_opt,
             Duration::ZERO,
         )
     });
@@ -2451,7 +2449,7 @@ fn cmd_disk_fail_emits_data_reconstruction_and_remount_note_only_for_data_disks(
         "data-0",
         human_yes,
         Some(run_dir.path()),
-        &[host_dir.path().to_path_buf()],
+        Some(host_dir.path()),
     )
     .unwrap();
     let mut buf_data = Vec::new();
@@ -2477,7 +2475,7 @@ fn cmd_disk_fail_emits_data_reconstruction_and_remount_note_only_for_data_disks(
         "deadbeef1234",
         human_yes,
         Some(run_dir.path()),
-        &[host_dir.path().to_path_buf()],
+        Some(host_dir.path()),
     )
     .unwrap();
     let mut buf_guid = Vec::new();
@@ -2498,7 +2496,7 @@ fn cmd_disk_fail_emits_data_reconstruction_and_remount_note_only_for_data_disks(
         "parity-0",
         human_yes,
         Some(run_dir.path()),
-        &[host_dir.path().to_path_buf()],
+        Some(host_dir.path()),
     )
     .unwrap();
     let mut buf_par = Vec::new();
@@ -2527,13 +2525,12 @@ fn cmd_disk_fail_emits_data_reconstruction_and_remount_note_only_for_data_disks(
         let p0_guid = Guid([0x2b; 16]);
         let meta = ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
-            config_placement: ConfigPlacement::All,
+            config_placement: ConfigPlacement::OnDisk,
             array_guid: PoolGuid::try_from(guid).unwrap(),
             array_name: PoolName::new("failpool").unwrap(),
             granule_size: 4096,
             region_size: 65536,
             io_align: DEFAULT_IO_ALIGN,
-            expected_host_replicas: 0,
             members: vec![
                 MemberMeta::new_data(
                     PayloadPartUuid::try_from(d0_guid).unwrap(),
@@ -2552,7 +2549,6 @@ fn cmd_disk_fail_emits_data_reconstruction_and_remount_note_only_for_data_disks(
                     None,
                 ),
             ],
-            lineage: Vec::new(),
         };
         let kp_with_meta = KnownPool {
             pool_guid: guid,
@@ -2807,7 +2803,7 @@ fn online_status_scan_disks_notes_on_stderr_and_pool_summary_matches_outcome() {
         ColorMode::Never,
         None,
         Some(run_dir.path()),
-        &[host_dir.path().to_path_buf()],
+        Some(host_dir.path()),
         true,
         &mut err_buf,
     )
@@ -2880,9 +2876,9 @@ fn pool_list_and_offline_status_emit_scan_disks_hints_when_unscanned() {
         4096,
         64 << 10,
         &CreateOptions {
-            config_placement: ConfigPlacement::All,
+            config_placement: ConfigPlacement::OnDisk,
             data_init: DataInitMode::Fresh,
-            host_config_dirs: vec![host_dir.clone()],
+            host_config_dir: Some(host_dir.clone()),
             ..Default::default()
         },
     )
@@ -2893,7 +2889,7 @@ fn pool_list_and_offline_status_emit_scan_disks_hints_when_unscanned() {
     let list_unscanned = cmd_pool_list(
         None,
         Some(&run_dir),
-        std::slice::from_ref(&host_dir),
+        Some(&host_dir),
         false,
         RenderStyle::PLAIN,
     )
@@ -2918,7 +2914,7 @@ fn pool_list_and_offline_status_emit_scan_disks_hints_when_unscanned() {
     let list_scanned = cmd_pool_list(
         Some(&scan_dir),
         Some(&run_dir),
-        std::slice::from_ref(&host_dir),
+        Some(&host_dir),
         false,
         RenderStyle::PLAIN,
     )
@@ -2944,7 +2940,7 @@ fn pool_list_and_offline_status_emit_scan_disks_hints_when_unscanned() {
         ColorMode::Never,
         None,
         Some(&run_dir),
-        std::slice::from_ref(&host_dir),
+        Some(&host_dir),
     )
     .unwrap();
     let mut st_buf = Vec::new();
@@ -3095,7 +3091,7 @@ fn poll_socket_job_with_interval_rejects_boot_id_flip() {
         true,
         RenderStyle::PLAIN,
         Some(run_dir2.path()),
-        &[host_dir.path().to_path_buf()],
+        Some(host_dir.path()),
         Duration::ZERO,
     )
     .expect_err("cmd_scrub across boot_id flip must fail");

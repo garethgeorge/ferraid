@@ -4,11 +4,7 @@
 //! - Table-driven IEEE 802.3 CRC32 (polynomial `0xEDB8_8320`)
 //! - Protective MBR (LBA 0) + Primary GPT (LBA 1..) + Backup GPT (last LBAs)
 //! - 1 MiB-aligned GPT planning ([`plan_member_gpt`]: payload partition +
-//!   optional 1 MiB tail config replica partition, with bit-for-bit identical
-//!   payload sizes on equal-sized data and parity disks when reserving
-//!   tail headroom under `--config-placement parity`)
-//! - Non-destructive config-partition append in any free GPT slack `>= 8 KiB` for
-//!   `--keep-existing-data` ([`plan_append_meta_partition`])
+//!   optional 1 MiB tail config replica partition)
 //! - Safe `BLKRRPART` partition-table reread helper (no-op on regular files)
 
 mod codec;
@@ -24,13 +20,13 @@ pub use codec::read_gpt_at;
 #[cfg(test)]
 pub use codec::usable_lba_bounds;
 pub use codec::{
-    GptProbe, ReadAt, crc32_ieee, probe_gpt, probe_gpt_from, read_gpt, read_gpt_at_from,
-    read_gpt_from, reread_partition_table, try_read_gpt_any_lbs, write_gpt_layout,
-    write_gpt_to_slice,
+    GptProbe, ReadAt, crc32_ieee, probe_gpt, probe_gpt_from, read_gpt, read_gpt_any_lbs,
+    read_gpt_at_from, read_gpt_from, reread_partition_table, try_read_gpt_any_lbs,
+    write_gpt_layout, write_gpt_to_slice,
 };
 pub use plan::{
-    DEFAULT_META_PARTITION_BYTES, MemberGptBounds, NotAdoptableError, PlannedAppendMeta,
-    PlannedFreshGpt, plan_append_meta_partition, plan_member_gpt, plan_member_gpt_bounds,
+    DEFAULT_META_PARTITION_BYTES, MemberGptBounds, NotAdoptableError, PlannedFreshGpt,
+    plan_member_gpt, plan_member_gpt_bounds,
 };
 
 /// Standard UEFI GPT signature (`"EFI PART"`).
@@ -50,9 +46,6 @@ pub(crate) const GPT_ENTRY_COUNT: u32 = 128;
 
 /// Standard 1 MiB partition alignment boundary.
 pub(crate) const GPT_ALIGN_1MIB: u64 = 1 << 20;
-
-/// 4 KiB page / O_DIRECT alignment boundary.
-pub(crate) const GPT_ALIGN_4KIB: u64 = 4096;
 
 /// Maximum partition-entry array size accepted by [`read_gpt`] (4 MiB safety cap).
 pub(super) const MAX_ENTRY_ARRAY_BYTES: u64 = 4 << 20;

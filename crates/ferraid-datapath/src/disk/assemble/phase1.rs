@@ -1,10 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use ferraid_core::config_store::{
-    CommitPhase, ConfigMirror, DecodedConfigPage, ReplicaId, read_best,
-};
+use ferraid_core::config_store::{ConfigMirror, ReplicaId};
 use ferraid_core::file_dev::FileDev;
 use ferraid_core::meta::{
     ArrayMeta, Guid, MemberMeta, MemberRole, MemberState, MetaPartUuid, PoolGuid,
@@ -14,9 +12,9 @@ use super::backing_store::BackingStore;
 use super::{AssembleError, OpenPoolOptions};
 use crate::disk::device::{
     AccessMode, DEFAULT_PARTUUID_DIR, DeviceKey, device_key_for, is_block_partition,
-    open_inspect_backing, verified_kernel_partition,
+    verified_kernel_partition,
 };
-use crate::disk::host_config::{CONFIG_IMG_FILENAME, resolve_host_config_dirs};
+use crate::disk::host_config::{CONFIG_IMG_FILENAME, resolve_host_config_dir};
 use crate::disk::identity_bind::{
     self, BindResult, CandidateDevice, bind_array_members, is_disallowed_gpt_type_for_role,
 };
@@ -32,14 +30,14 @@ pub struct InspectedPool {
     pub meta: ArrayMeta,
     pub seqno: u64,
     pub locality: PoolLocality,
-    pub host_config_dirs: Vec<PathBuf>,
+    pub host_config_dir: PathBuf,
     pub present_members: BTreeMap<Guid, PathBuf>,
 }
 
 pub(super) struct Phase1Snapshot {
     pub selected: SelectedPool,
     pub locality: PoolLocality,
-    pub host_dirs: Vec<PathBuf>,
+    pub host_dir: PathBuf,
     pub meta: ArrayMeta,
     pub seqno: u64,
     pub bind_res: BindResult,
@@ -53,6 +51,43 @@ pub(super) fn format_bind_errors(errors: &[identity_bind::BindError]) -> String 
         .join("; ")
 }
 
+pub(super) fn check_pool_locality(
+    array_guid: Guid,
+    pool_name: &str,
+    locality: PoolLocality,
+    host_dir: &Path,
+    allow_foreign: bool,
+    allow_corrupt: bool,
+) -> Result<()> {
+    if allow_foreign {
+        return Ok(());
+    }
+    match locality {
+        PoolLocality::Local => Ok(()),
+        PoolLocality::Foreign => {
+            let detail = format!(
+                "pool '{pool_name}' ({array_guid}) is FOREIGN (no {CONFIG_IMG_FILENAME} in {}); \
+                 run `ferraid pool import {pool_name}` to import it before starting",
+                host_dir.display()
+            );
+            Err(AssembleError::ForeignPool {
+                pool_name: pool_name.to_string(),
+                pool_guid: array_guid,
+                detail,
+            }
+            .into())
+        }
+        PoolLocality::LocalCorrupt if allow_corrupt => Ok(()),
+        PoolLocality::LocalCorrupt => Err(PoolSelectError::Corrupt(format!(
+            "pool '{pool_name}' ({array_guid}) has corrupt or empty local {CONFIG_IMG_FILENAME} \
+             in {} (no valid host replica matching pool GUID); \
+             inspect with `ferraid inspect-config` or re-import with `ferraid pool import --force {pool_name}`",
+            host_dir.display()
+        ))
+        .into()),
+    }
+}
+
 /// Shared strictly lockless Phase 1 discovery + consensus + member binding used
 /// by both `open_pool_locked` and [`inspect_pool_readonly`].
 pub(super) fn phase1_inspect_pool(
@@ -60,13 +95,13 @@ pub(super) fn phase1_inspect_pool(
     opts: &OpenPoolOptions,
 ) -> Result<Phase1Snapshot> {
     let auto_scanned = opts.auto_scan_when_empty && devices.is_empty();
-    let host_dirs = resolve_host_config_dirs(&opts.host_config_dirs);
+    let host_dir = resolve_host_config_dir(opts.host_config_dir.as_deref());
 
     let selected = select_pool(
         &opts.pool,
         devices,
         &SelectPoolOptions {
-            host_config_dirs: host_dirs.clone(),
+            host_config_dir: Some(host_dir.clone()),
             include_host_configs: true,
             reject_other_disk_pools: opts.reject_other_disk_pools,
             probe: ProbeOptions {
@@ -78,50 +113,20 @@ pub(super) fn phase1_inspect_pool(
     )?;
 
     let array_guid = selected.array_guid;
-    let locality = classify_pool_locality(array_guid, &host_dirs);
-    if !opts.allow_foreign {
-        match locality {
-            PoolLocality::Local => {}
-            PoolLocality::Foreign => {
-                let dirs_desc = host_dirs
-                    .iter()
-                    .map(|d| d.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let pool_name = selected.best_meta.array_name.to_string();
-                let detail = format!(
-                    "pool '{pool_name}' ({array_guid}) is FOREIGN (no {CONFIG_IMG_FILENAME} in [{dirs_desc}]); \
-                     run `ferraid pool import {pool_name}` to import it before starting"
-                );
-                return Err(AssembleError::ForeignPool {
-                    pool_name,
-                    pool_guid: array_guid,
-                    detail,
-                }
-                .into());
-            }
-            PoolLocality::LocalCorrupt => {
-                let dirs_desc = host_dirs
-                    .iter()
-                    .map(|d| d.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let pool_name = selected.best_meta.array_name.to_string();
-                return Err(PoolSelectError::Corrupt(format!(
-                    "pool '{pool_name}' ({array_guid}) has corrupt or empty local {CONFIG_IMG_FILENAME} \
-                     in [{dirs_desc}] (zero valid host replicas matching pool GUID); \
-                     inspect with `ferraid inspect-config` or re-import with `ferraid pool import --force {pool_name}`"
-                ))
-                .into());
-            }
-        }
-    }
+    let locality = classify_pool_locality(array_guid, Some(&host_dir));
+    check_pool_locality(
+        array_guid,
+        selected.best_meta.array_name.as_str(),
+        locality,
+        &host_dir,
+        opts.allow_foreign,
+        false,
+    )?;
 
     let (meta, seqno) = phase1_lockless_consensus(
         array_guid,
-        &selected.best_page,
         &selected.disk_config_slices,
-        &selected.host_config_paths,
+        selected.host_config_path.as_deref(),
         opts.allow_degraded,
     )?;
     let all_cands: Vec<CandidateDevice> = selected
@@ -134,7 +139,7 @@ pub(super) fn phase1_inspect_pool(
     Ok(Phase1Snapshot {
         selected,
         locality,
-        host_dirs,
+        host_dir,
         meta,
         seqno,
         bind_res,
@@ -171,7 +176,7 @@ pub(super) fn reject_standalone_meta_partition_leaf(
     if disks.iter().any(|d| d.key == rep.key && d.is_partition) {
         return Err(AssembleError::InvalidMemberBacking {
             detail: format!(
-                "standalone metadata partition leaf {} is unsupported; use whole disks or --config-placement host",
+                "standalone metadata partition leaf {} is unsupported; use whole disks or --host-only-config",
                 rep.path.display()
             ),
         }
@@ -252,7 +257,7 @@ pub(super) fn finish_inspect_pool(
         meta: snap.meta,
         seqno: snap.seqno,
         locality: snap.locality,
-        host_config_dirs: snap.host_dirs,
+        host_config_dir: snap.host_dir,
         present_members,
     })
 }
@@ -274,90 +279,26 @@ pub(super) fn check_phase_drift(
     Ok(())
 }
 
-/// Compute the allowed active `Ok` disk `meta_part_uuid` set for Phase 1
-/// lockless consensus so stale/ejected or forked spares and `Failed` members
-/// never poison `ConfigMirror::read_agree` or trigger deterministic drift
-/// between Phase 1 and Phase 2.
-///
-/// Critical 2PC rule: when `best_page` is `Tentative(S+1)`, also union the `Ok`
-/// `meta_part_uuid`s from every `Committed(S)` page at `seqno == S` across disk
-/// and host replicas so a torn prepare replacing/failing a member still sees
-/// the full `Committed(S)` membership and discards cleanly instead of falsely
-/// rolling forward.
-fn phase1_allowed_disk_meta_uuids(
-    best_page: &DecodedConfigPage,
-    disk_config_slices: &[ProbedConfigSlice],
-    host_config_paths: &[PathBuf],
-) -> BTreeSet<MetaPartUuid> {
-    let mut allowed: BTreeSet<MetaPartUuid> = best_page
-        .meta
-        .members
-        .iter()
-        .filter(|m| m.state == MemberState::Ok)
-        .filter_map(|m| m.meta_part_uuid)
-        .collect();
-
-    if best_page.phase == CommitPhase::Tentative
-        && let Some(prev_seqno) = best_page.seqno.checked_sub(1)
-    {
-        for rep in disk_config_slices {
-            if let Some(ref d) = rep.decoded
-                && d.phase == CommitPhase::Committed
-                && d.seqno == prev_seqno
-            {
-                for m in &d.meta.members {
-                    if m.state == MemberState::Ok
-                        && let Some(mpu) = m.meta_part_uuid
-                    {
-                        allowed.insert(mpu);
-                    }
-                }
-            }
-        }
-        for cfg_path in host_config_paths {
-            if !cfg_path.is_file() {
-                continue;
-            }
-            if let Ok(b) = open_inspect_backing(cfg_path)
-                && let Ok(fdev) = b.into_file_dev()
-                && let Ok(Some(d)) = smol::block_on(read_best(&fdev, None))
-                && d.phase == CommitPhase::Committed
-                && d.seqno == prev_seqno
-                && d.meta.array_guid == best_page.meta.array_guid
-            {
-                for m in &d.meta.members {
-                    if m.state == MemberState::Ok
-                        && let Some(mpu) = m.meta_part_uuid
-                    {
-                        allowed.insert(mpu);
-                    }
-                }
-            }
-        }
-    }
-
-    allowed
-}
-
-/// Phase 1 (strictly lockless RO consensus): open active discovered disk config
-/// slices (filtered to `Ok` `meta_part_uuid`s, with `Committed(S)` union under
-/// `Tentative(S+1)`) and *existing* host `config.img` files via
-/// [`open_inspect_backing`] (zero `flock`, zero `O_EXCL`, NEVER calls
+/// Phase 1 (strictly lockless RO consensus): open all discovered disk config
+/// slices belonging to `array_guid` and the *existing* host `config.img` via
+/// [`crate::disk::device::open_inspect_backing`] (zero `flock`, zero `O_EXCL`, NEVER calls
 /// `create_or_ensure_config_img`) and run [`ConfigMirror::read_agree`] to
 /// determine the active `ArrayMeta` and `seqno`.
 ///
+/// Passing all discovered pool replicas directly to [`ConfigMirror::read_agree`]
+/// ensures equal-`seqno` split-brain across diverged active sets is always
+/// caught first, while retired/`Failed` disk replicas at older `seqno`s are
+/// warned and ignored directly inside `read_agree_tagged`.
+///
 /// Exported for `ferraid-control`'s `ImportPoolOp::preview()` so foreign-pool
-/// dry-runs perform lockless torn-prepare consensus directly over on-disk
-/// Partition 2 replicas.
+/// dry-runs perform lockless consensus directly over on-disk Partition 2
+/// replicas.
 pub fn phase1_lockless_consensus(
     array_guid: Guid,
-    best_page: &DecodedConfigPage,
     disk_config_slices: &[ProbedConfigSlice],
-    host_config_paths: &[PathBuf],
+    host_config_path: Option<&Path>,
     allow_degraded: bool,
 ) -> Result<(ArrayMeta, u64)> {
-    let allowed_meta_uuids =
-        phase1_allowed_disk_meta_uuids(best_page, disk_config_slices, host_config_paths);
     let mut ro_store = BackingStore::new();
     let mut ro_inputs: Vec<(FileDev, ReplicaId)> = Vec::new();
 
@@ -376,9 +317,6 @@ pub fn phase1_lockless_consensus(
                 return Err(AssembleError::InvalidMemberBacking { detail: msg }.into());
             }
         };
-        if !allowed_meta_uuids.contains(&meta_uuid) {
-            continue;
-        }
         match ro_store.slice_file_dev(
             rep.key,
             &rep.path,
@@ -398,27 +336,13 @@ pub fn phase1_lockless_consensus(
         }
     }
 
-    // Phase 1 NEVER creates missing host config.img files — only inspect files
-    // that already exist on disk.
-    let mut seen_host_keys: BTreeSet<DeviceKey> = BTreeSet::new();
-    for (dir_ordinal, cfg_path) in host_config_paths.iter().enumerate() {
-        if !cfg_path.is_file() {
-            continue;
-        }
-        let Ok(canon) = std::fs::canonicalize(cfg_path) else {
-            continue;
-        };
-        let Ok(md) = std::fs::metadata(&canon) else {
-            continue;
-        };
-        let Some((key, _, _)) = device_key_for(&md) else {
-            continue;
-        };
-        if !seen_host_keys.insert(key) {
-            continue;
-        }
-        match ro_store.open_file_dev(key, &canon, AccessMode::ReadOnly, false) {
-            Ok((hdev, _)) => ro_inputs.push((hdev, ReplicaId::Host(dir_ordinal))),
+    // Phase 1 NEVER creates missing host config.img files — only inspect a file
+    // that already exists on disk.
+    if let Some(cfg_path) = host_config_path
+        && cfg_path.is_file()
+    {
+        match ro_store.open_host_config(cfg_path, AccessMode::ReadOnly, false) {
+            Ok((hdev, _)) => ro_inputs.push((hdev, ReplicaId::Host(0))),
             Err(e) => {
                 log::warn!(
                     "ignoring unreadable host config {} during lockless phase 1: {e:#}",

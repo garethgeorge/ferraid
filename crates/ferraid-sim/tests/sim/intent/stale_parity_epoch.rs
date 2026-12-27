@@ -219,18 +219,16 @@ impl GptRig {
 
         let meta = ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
-            config_placement: ConfigPlacement::All,
+            config_placement: ConfigPlacement::OnDisk,
             array_guid,
             array_name: PoolName::new(format!("epoch-pool-{seed:x}")).expect("valid pool name"),
             granule_size,
             region_size,
             io_align: DEFAULT_IO_ALIGN,
-            expected_host_replicas: 0,
             members,
-            lineage: vec![],
         };
         meta.validate()
-            .expect("valid ConfigPlacement::All ArrayMeta");
+            .expect("valid ConfigPlacement::OnDisk ArrayMeta");
 
         // Stamp epoch-0 IntentLogs on each parity member's intent store.
         for (j, pint) in parity_intents.iter().take(n_parity).enumerate() {

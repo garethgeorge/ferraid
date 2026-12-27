@@ -158,10 +158,10 @@ pub fn cmd_disk_fail(
     disk: &str,
     plan_args: PlanConfirmArgs,
     run_dir: Option<&Path>,
-    host_config_dirs: &[PathBuf],
+    host_config_dir: Option<&Path>,
 ) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
-    let target = resolve_live_pool(Some(pool), false, &run_dir, host_config_dirs)?;
+    let target = resolve_live_pool(Some(pool), false, &run_dir, host_config_dir)?;
     let plan = match execute_online_plan(
         &target.admin_sock,
         PlanAction::DiskFail {
@@ -203,7 +203,7 @@ pub fn cmd_disk_replace(
     force: bool,
     plan_args: PlanConfirmArgs,
     run_dir: Option<&Path>,
-    host_config_dirs: &[PathBuf],
+    host_config_dir: Option<&Path>,
 ) -> Result<CommandOutcome> {
     cmd_disk_replace_with_interval(
         pool,
@@ -213,7 +213,7 @@ pub fn cmd_disk_replace(
         force,
         plan_args,
         run_dir,
-        host_config_dirs,
+        host_config_dir,
         poll_interval(),
     )
 }
@@ -227,11 +227,11 @@ pub(crate) fn cmd_disk_replace_with_interval(
     force: bool,
     plan_args: PlanConfirmArgs,
     run_dir: Option<&Path>,
-    host_config_dirs: &[PathBuf],
+    host_config_dir: Option<&Path>,
     interval: Duration,
 ) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
-    let target = resolve_live_pool(Some(pool), false, &run_dir, host_config_dirs)?;
+    let target = resolve_live_pool(Some(pool), false, &run_dir, host_config_dir)?;
     let confirm = ConfirmFlags {
         force,
         ..Default::default()
@@ -268,7 +268,7 @@ pub fn cmd_disk_reattach(
     no_wait: bool,
     plan_args: PlanConfirmArgs,
     run_dir: Option<&Path>,
-    host_config_dirs: &[PathBuf],
+    host_config_dir: Option<&Path>,
 ) -> Result<CommandOutcome> {
     cmd_disk_reattach_with_interval(
         pool,
@@ -276,7 +276,7 @@ pub fn cmd_disk_reattach(
         no_wait,
         plan_args,
         run_dir,
-        host_config_dirs,
+        host_config_dir,
         poll_interval(),
     )
 }
@@ -288,11 +288,11 @@ pub(crate) fn cmd_disk_reattach_with_interval(
     no_wait: bool,
     plan_args: PlanConfirmArgs,
     run_dir: Option<&Path>,
-    host_config_dirs: &[PathBuf],
+    host_config_dir: Option<&Path>,
     interval: Duration,
 ) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
-    let target = resolve_live_pool(Some(pool), false, &run_dir, host_config_dirs)?;
+    let target = resolve_live_pool(Some(pool), false, &run_dir, host_config_dir)?;
     let handle = match execute_online_plan(
         &target.admin_sock,
         PlanAction::DiskReattach {
@@ -319,7 +319,7 @@ pub fn cmd_down(
     force: bool,
     timeout_secs: u64,
     run_dir: Option<&Path>,
-    host_config_dirs: &[PathBuf],
+    host_config_dir: Option<&Path>,
     by_ferraid_dir: Option<&Path>,
     json: bool,
     style: RenderStyle,
@@ -329,7 +329,7 @@ pub fn cmd_down(
         force,
         timeout_secs,
         run_dir,
-        host_config_dirs,
+        host_config_dir,
         by_ferraid_dir,
         |phase, detail| {
             if !json {
@@ -376,10 +376,10 @@ pub fn cmd_down(
 pub(crate) fn render_status_offline_for_test(
     scan_dir: Option<std::path::PathBuf>,
     run_dir: Option<std::path::PathBuf>,
-    host_config_dirs: &[PathBuf],
+    host_config_dir: Option<&Path>,
 ) -> Result<String> {
     let rdir = resolve_run_dir(run_dir.as_deref());
-    let pools = discover_all_pools(&rdir, host_config_dirs, scan_dir.as_deref(), true)?;
+    let pools = discover_all_pools(&rdir, host_config_dir, scan_dir.as_deref(), true)?;
     let mut out = String::new();
     for kp in pools {
         if let Some(ref meta) = kp.meta {

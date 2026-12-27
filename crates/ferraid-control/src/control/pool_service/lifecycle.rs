@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail, ensure};
 use ferraid_core::array::status::{OpUnit, Progress};
 use ferraid_core::array::{ExternalIntentErrorPolicy, OpKind, RecoveryReport};
-use ferraid_core::meta::{ArrayMeta, Guid, PoolGuid};
+use ferraid_core::meta::{ArrayMeta, Guid, PoolGuid, PoolName};
 use ferraid_proto::rpc::{
     ConflictReason, PROTOCOL_VERSION, RpcErrorCode, RpcRequest, RpcResponse, StatusInfo,
     StopPhaseKind, VdevMount, VdevStatus,
@@ -24,14 +24,14 @@ use ferraid_datapath::coordinator::{
 };
 use ferraid_datapath::disk::fs_atomic::mon_group_gid;
 use ferraid_datapath::disk::host_config::{
-    lookup_host_pool, matches_pool_selector, resolve_host_config_dirs,
+    lookup_host_pool, matches_pool_selector, resolve_host_config_dir,
 };
 use ferraid_datapath::disk::mountinfo;
 use ferraid_datapath::disk::pool_lock::{
     DEFAULT_BY_FERRAID_DIR, PoolLockGuard, PoolLockedError, RuntimeMeta, admin_sock_path,
     meta_json_path, mon_sock_path, pool_lock_path, read_ublk_table, remove_pool_symlinks_for_pool,
     remove_runtime_meta, remove_ublk_table, resolve_run_dir, scan_runtime_pools, ublk_json_path,
-    validate_safe_name, write_runtime_meta,
+    write_runtime_meta,
 };
 use ferraid_datapath::disk::probe::probe_device_configs;
 use ferraid_datapath::disk::select::{PoolLocality, PoolSelectError, classify_pool_locality};
@@ -583,7 +583,7 @@ impl PoolService {
         F: FnMut(RecoveryProgressTick),
     {
         let run_dir = resolve_run_dir(cfg.run_dir.as_deref());
-        let host_dirs = resolve_host_config_dirs(&cfg.host_config_dirs);
+        let host_dir = resolve_host_config_dir(cfg.host_config_dir.as_deref());
         let stopping = Arc::new(AtomicBool::new(false));
         let mut lifecycle = RuntimeLifecycleGuard::new(Arc::clone(&stopping));
 
@@ -603,8 +603,8 @@ impl PoolService {
         );
 
         // 1. Pre-boot read-only resolution (exact name or unique >=4-char hex
-        //    GUID prefix) from equal host configs or explicit/scanned devices.
-        let matched_host = lookup_host_pool(&query, &host_dirs)?;
+        //    GUID prefix) from host config dir or explicit/scanned devices.
+        let matched_host = lookup_host_pool(&query, Some(&host_dir))?;
 
         let (devices, scan_dir, probed_meta, discovered_guid) = if !cfg.devices.is_empty() {
             let probed = probe_device_configs(&cfg.devices);
@@ -619,10 +619,10 @@ impl PoolService {
                 Some(guid),
             )
         } else {
-            // Single read-only scan across host configs and explicit `--scan-dir`
+            // Single read-only scan across host config dir and explicit `--scan-dir`
             // (or `/sys/block`).
             let all_on_disk =
-                discover_all_pools(&run_dir, &host_dirs, cfg.scan_dir.as_deref(), true)?;
+                discover_all_pools(&run_dir, Some(&host_dir), cfg.scan_dir.as_deref(), true)?;
             let found = match_pool_in_list(&all_on_disk, Some(&query), false)?;
             check_local_pool_locality(found.locality, &found.pool_name, found.pool_guid)?;
             let probed = found.meta.clone().map(|m| (found.pool_guid, m));
@@ -635,7 +635,7 @@ impl PoolService {
         };
 
         // 2. Pre-flight safety gates BEFORE opening/modifying any disk:
-        //    - Validate pool name (`validate_safe_name`)
+        //    - Validate pool name (`PoolName::parse`)
         //    - Refuse `PoolLocality::Foreign` (exit 3)
         let pre_meta: Option<&ArrayMeta> = matched_host
             .as_ref()
@@ -650,9 +650,9 @@ impl PoolService {
                     meta.array_guid.short_hex()
                 );
             }
-            validate_safe_name(&meta.array_name).context("invalid pool name in config")?;
+            PoolName::parse(&meta.array_name).context("invalid pool name in config")?;
             check_local_pool_locality(
-                classify_pool_locality(meta.array_guid.as_guid(), &host_dirs),
+                classify_pool_locality(meta.array_guid.as_guid(), Some(&host_dir)),
                 &meta.array_name,
                 meta.array_guid.as_guid(),
             )?;
@@ -667,7 +667,7 @@ impl PoolService {
             .or_else(|| Guid::parse(&query).ok())
             .ok_or_else(|| {
                 PoolSelectError::NotFound(format!(
-                    "pool '{query}' not found in host config directories or provided devices"
+                    "pool '{query}' not found in host config directory or provided devices"
                 ))
             })?;
         if lifecycle.pool_lock.is_none() {
@@ -682,7 +682,7 @@ impl PoolService {
         start_opts.allow_degraded = cfg.allow_degraded;
         start_opts.read_only = cfg.read_only;
         start_opts.allow_foreign = false;
-        start_opts.host_config_dirs = host_dirs.clone();
+        start_opts.host_config_dir = Some(host_dir.clone());
         start_opts.intent_log_dir = cfg.intent_log_dir.clone();
         start_opts.scan_dir = scan_dir;
         start_opts.external_intent_policy = cfg.external_intent_policy;
@@ -703,7 +703,7 @@ impl PoolService {
             );
         }
         if let Err(e) = check_local_pool_locality(
-            classify_pool_locality(boot.meta.array_guid.as_guid(), &host_dirs),
+            classify_pool_locality(boot.meta.array_guid.as_guid(), Some(&host_dir)),
             &boot.meta.array_name,
             boot.meta.array_guid.as_guid(),
         ) {
@@ -719,9 +719,9 @@ impl PoolService {
             abort_boot(boot);
             bail!("the given devices belong to pool '{found}', not '{query}'");
         }
-        if let Err(e) = validate_safe_name(&boot.meta.array_name) {
+        if let Err(e) = PoolName::parse(&boot.meta.array_name) {
             abort_boot(boot);
-            return Err(e.context("invalid pool name in assembled config"));
+            return Err(anyhow::Error::new(e).context("invalid pool name in assembled config"));
         }
 
         let array_name = boot.meta.array_name.to_string();
@@ -989,7 +989,7 @@ where
     // Refuse foreign pools before touching systemd.
     let all = discover_all_pools(
         &run_dir,
-        &cfg.host_config_dirs,
+        cfg.host_config_dir.as_deref(),
         cfg.scan_dir.as_deref(),
         true,
     )?;
@@ -1207,7 +1207,7 @@ pub fn down_pool<F>(
     force: bool,
     timeout_secs: u64,
     run_dir: Option<&Path>,
-    host_config_dirs: &[PathBuf],
+    host_config_dir: Option<&Path>,
     by_ferraid_dir: Option<&Path>,
     mut on_phase: F,
 ) -> Result<DownOutcome>
@@ -1215,7 +1215,7 @@ where
     F: FnMut(StopPhaseKind, &str),
 {
     let run_dir = resolve_run_dir(run_dir);
-    let pools = discover_local_pools(&run_dir, host_config_dirs);
+    let pools = discover_local_pools(&run_dir, host_config_dir);
     let target = match_pool_in_list(&pools, Some(pool), false)?.clone();
 
     let non_live_err = match target.liveness {
@@ -1350,8 +1350,8 @@ pub fn udev_link_lookup(devname: &str, run_dir: &Path) -> Result<Option<(String,
             continue;
         };
         if let Some(entry) = table.devices.iter().find(|d| d.dev_id == dev_id)
-            && validate_safe_name(&rmeta.pool_name).is_ok()
-            && validate_safe_name(&entry.label).is_ok()
+            && PoolName::parse(&rmeta.pool_name).is_ok()
+            && PoolName::parse(&entry.label).is_ok()
         {
             return Ok(Some((rmeta.pool_name, entry.label.clone())));
         }

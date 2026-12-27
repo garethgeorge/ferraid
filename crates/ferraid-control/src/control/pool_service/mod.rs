@@ -76,7 +76,7 @@ pub struct PoolServiceConfig {
     /// strictly as Step 1 BEFORE any host-config scan or disk I/O (`P2-K6`).
     pub required_guid: Option<PoolGuid>,
     pub run_dir: Option<PathBuf>,
-    pub host_config_dirs: Vec<PathBuf>,
+    pub host_config_dir: Option<PathBuf>,
     pub by_ferraid_dir: Option<PathBuf>,
     pub devices: Vec<PathBuf>,
     pub scan_dir: Option<PathBuf>,
@@ -93,7 +93,7 @@ impl PoolServiceConfig {
             pool: pool.into(),
             required_guid: None,
             run_dir: None,
-            host_config_dirs: Vec::new(),
+            host_config_dir: None,
             by_ferraid_dir: None,
             devices: Vec::new(),
             scan_dir: None,

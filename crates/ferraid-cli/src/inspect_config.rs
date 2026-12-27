@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use serde::Serialize;
 
-use ferraid_core::format::config_page::{CommitPhase, DecodedConfigPage, SlotInspectStatus};
+use ferraid_core::format::config_page::{DecodedConfigPage, SlotInspectStatus};
 use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::meta::{ArrayMeta, Guid, Hash128, MemberRole, PoolGuid};
 use ferraid_datapath::disk::config_inspect::{
@@ -85,13 +85,6 @@ fn slot_label(idx: usize) -> &'static str {
     if idx == 0 { "A" } else { "B" }
 }
 
-fn phase_str(phase: CommitPhase) -> &'static str {
-    match phase {
-        CommitPhase::Tentative => "tentative",
-        CommitPhase::Committed => "committed",
-    }
-}
-
 fn build_slot(idx: usize, st: SlotInspectStatus) -> InspectedSlot {
     let detail = match st {
         SlotInspectStatus::OutOfRange => InspectedSlotDetail::OutOfRange {
@@ -136,14 +129,14 @@ fn active_decoded_page(rep: &InspectedReplica) -> Option<&DecodedConfigPage> {
             InspectedSlotDetail::Valid(d) => Some(d),
             _ => None,
         })
-        .max_by_key(|d| (d.phase, d.seqno, d.epoch))
+        .max_by_key(|d| (d.seqno, d.epoch))
 }
 
 fn annotate_retired_replicas(replicas: &mut [InspectedReplica]) {
     let Some(best_page) = replicas
         .iter()
         .filter_map(active_decoded_page)
-        .max_by_key(|d| (d.phase, d.seqno, d.epoch))
+        .max_by_key(|d| (d.seqno, d.epoch))
         .cloned()
     else {
         return;
@@ -180,11 +173,11 @@ pub fn inspect_config_target(
     target: &str,
     devices: &[PathBuf],
     scan_dir: Option<&Path>,
-    host_config_dirs: &[PathBuf],
+    host_config_dir: Option<&Path>,
 ) -> Result<InspectConfigOutput> {
     let trimmed = target.trim();
     let direct_path = is_direct_path_target(trimmed);
-    let locs = resolve_config_replica_locations(trimmed, devices, scan_dir, host_config_dirs)?;
+    let locs = resolve_config_replica_locations(trimmed, devices, scan_dir, host_config_dir)?;
 
     let mut replicas = Vec::with_capacity(locs.len());
     for loc in &locs {
@@ -229,14 +222,6 @@ fn format_array_meta(out: &mut String, meta: &ArrayMeta, style: RenderStyle) {
         human_bytes(meta.granule_size),
         human_bytes(meta.region_size)
     );
-    if !meta.lineage.is_empty() {
-        let lin: Vec<String> = meta
-            .lineage
-            .iter()
-            .map(|l| format!("{}@{}", l.seqno, l.blob_hash.short_hex()))
-            .collect();
-        let _ = writeln!(out, "    lineage: {}", lin.join(" -> "));
-    }
     let _ = writeln!(out, "    members ({}):", meta.members.len());
     for m in &meta.members {
         let epoch_s = if m.role() == MemberRole::Parity {
@@ -272,10 +257,10 @@ fn format_array_meta(out: &mut String, meta: &ArrayMeta, style: RenderStyle) {
 /// Deduplication key for multi-replica `decoded ArrayMeta` rendering.
 ///
 /// Deliberately omits per-replica `epoch` because `ConfigMirror` increments
-/// `epoch` once per replica write during 2PC (so active replicas at the same
-/// committed `seqno` carry distinct `epoch`s for identical `ArrayMeta` bytes).
+/// `epoch` once per replica write (so active replicas at the same committed
+/// `seqno` carry distinct `epoch`s for identical `ArrayMeta` bytes).
 /// Including `array_guid` + `payload_hash` matches `DecodedConfigPage::same_content`.
-type PayloadDedupKey = (u64, CommitPhase, PoolGuid, Hash128);
+type PayloadDedupKey = (u64, PoolGuid, Hash128);
 
 struct DedupedPayload<'a> {
     key: PayloadDedupKey,
@@ -381,10 +366,9 @@ pub fn format_inspect_config(out_data: &InspectConfigOutput, style: RenderStyle)
                 }
                 InspectedSlotDetail::Blank => {}
                 InspectedSlotDetail::Valid(d) => {
-                    let ph = phase_str(d.phase);
                     let _ = writeln!(
                         out,
-                        "    seqno={} epoch={} phase={ph} payload_hash={} parent_hash={}",
+                        "    seqno={} epoch={} payload_hash={} parent_hash={}",
                         d.seqno, d.epoch, d.payload_hash, d.parent_hash
                     );
                     if is_active || decoded_page.is_none() {
@@ -395,12 +379,7 @@ pub fn format_inspect_config(out_data: &InspectConfigOutput, style: RenderStyle)
         }
         if let Some((slot_name, page)) = decoded_page {
             if dedup_payloads {
-                let key = (
-                    page.seqno,
-                    page.phase,
-                    page.meta.array_guid,
-                    page.payload_hash,
-                );
+                let key = (page.seqno, page.meta.array_guid, page.payload_hash);
                 let rep_entry = (
                     rep.path.as_str(),
                     slot_name,
@@ -430,17 +409,16 @@ pub fn format_inspect_config(out_data: &InspectConfigOutput, style: RenderStyle)
     }
 
     if dedup_payloads && !payload_groups.is_empty() {
-        payload_groups.sort_by_key(|g| (Reverse((g.key.0, g.key.1, g.max_epoch)), g.first_idx));
+        payload_groups.sort_by_key(|g| (Reverse((g.key.0, g.max_epoch)), g.first_idx));
         for group in payload_groups {
-            let (seqno, phase, _, payload_hash) = group.key;
+            let (seqno, _, payload_hash) = group.key;
             let count = group.replicas.len();
             let rep_word = if count == 1 { "replica" } else { "replicas" };
             let _ = writeln!(out);
             let _ = writeln!(
                 out,
-                "{} (seqno={seqno} phase={} payload_hash={payload_hash}, {count} {rep_word}):",
+                "{} (seqno={seqno} payload_hash={payload_hash}, {count} {rep_word}):",
                 style.bold("decoded ArrayMeta"),
-                phase_str(phase),
             );
             let _ = writeln!(out, "  replicas:");
             for (path, slot_name, epoch, is_stale) in group.replicas {
@@ -466,10 +444,10 @@ pub fn cmd_inspect_config(
     target: &str,
     devices: &[PathBuf],
     scan_dir: Option<&Path>,
-    host_config_dirs: &[PathBuf],
+    host_config_dir: Option<&Path>,
     style: RenderStyle,
 ) -> Result<CommandOutcome> {
-    let report = inspect_config_target(target, devices, scan_dir, host_config_dirs)?;
+    let report = inspect_config_target(target, devices, scan_dir, host_config_dir)?;
     let human = format_inspect_config(&report, style);
     CommandOutcome::ok(human, &report)
 }
@@ -496,7 +474,6 @@ mod tests {
     fn inspect_config_whole_disk_partition_and_config_img_human_and_json() {
         let dir = tempdir();
         let host_dir = dir.path().join("host");
-        let host_dir_2 = dir.path().join("host2");
         let d0 = dir.path().join("d0.img");
         let p0 = dir.path().join("p0.img");
         make_disk(&d0, 20 << 20);
@@ -509,9 +486,9 @@ mod tests {
             4096,
             64 << 10,
             &CreateOptions {
-                config_placement: ConfigPlacement::All,
+                config_placement: ConfigPlacement::OnDisk,
                 data_init: DataInitMode::Fresh,
-                host_config_dirs: vec![host_dir.clone(), host_dir_2],
+                host_config_dir: Some(host_dir.clone()),
                 ..Default::default()
             },
         )
@@ -524,7 +501,7 @@ mod tests {
             "inspectpool",
             "inspected",
             &[d0.clone(), p0.clone()],
-            std::slice::from_ref(&host_dir),
+            Some(&host_dir),
             Some(&run_dir),
         )
         .unwrap();
@@ -535,7 +512,7 @@ mod tests {
             &d0.display().to_string(),
             &[],
             None,
-            &[],
+            None,
             RenderStyle::PLAIN,
         )
         .unwrap();
@@ -551,7 +528,7 @@ mod tests {
         assert!(text.contains("seqno=2"), "got:\n{text}");
         assert!(text.contains("seqno=1"), "got:\n{text}");
         assert!(text.contains("pool: inspected"), "got:\n{text}");
-        assert!(text.contains("placement: all"), "got:\n{text}");
+        assert!(text.contains("placement: on_disk"), "got:\n{text}");
         assert!(text.contains("data-0 [data]"), "got:\n{text}");
         assert!(text.contains("parity-0 [parity]"), "got:\n{text}");
 
@@ -570,7 +547,7 @@ mod tests {
             &p2_copy.display().to_string(),
             &[],
             None,
-            &[],
+            None,
             RenderStyle::PLAIN,
         )
         .unwrap();
@@ -587,7 +564,6 @@ mod tests {
         assert_eq!(v["replicas"][0]["active_slot"], "A");
         assert_eq!(v["replicas"][0]["slots"][0]["seqno"], 2);
         assert_eq!(v["replicas"][0]["slots"][1]["seqno"], 1);
-        assert_eq!(v["replicas"][0]["slots"][0]["phase"], "committed");
         assert_eq!(
             v["replicas"][0]["slots"][0]["meta"]["array_name"],
             "inspected"
@@ -600,7 +576,7 @@ mod tests {
             &cfg_img.display().to_string(),
             &[],
             None,
-            &[],
+            None,
             RenderStyle::PLAIN,
         )
         .unwrap();
@@ -626,6 +602,7 @@ mod tests {
         let p0 = dir.path().join("p0.img");
         make_disk(&d0, 20 << 20);
         make_disk(&p0, 20 << 20);
+        crate::test_support::make_gpt_disk(&d0, 8 << 20, "adopted-d0");
 
         let created = format_pool_with_options(
             "corruptpool",
@@ -634,16 +611,16 @@ mod tests {
             4096,
             64 << 10,
             &CreateOptions {
-                config_placement: ConfigPlacement::Parity,
-                data_init: DataInitMode::Fresh,
-                host_config_dirs: vec![host_dir.clone()],
+                config_placement: ConfigPlacement::OnDisk,
+                data_init: DataInitMode::Adopt,
+                host_config_dir: Some(host_dir.clone()),
                 ..Default::default()
             },
         )
         .unwrap();
 
-        // Data disk under ConfigPlacement::Parity has GPT without Partition 2 -> clear error.
-        let err = inspect_config_target(&d0.display().to_string(), &[], None, &[]).unwrap_err();
+        // Zero-touch adopted data disk has GPT without Partition 2 -> clear error.
+        let err = inspect_config_target(&d0.display().to_string(), &[], None, None).unwrap_err();
         assert!(
             format!("{err:#}").contains("no ferraid config partition"),
             "got: {err:#}"
@@ -656,14 +633,14 @@ mod tests {
             "corruptpool",
             "corrupt2",
             std::slice::from_ref(&p0),
-            std::slice::from_ref(&host_dir),
+            Some(&host_dir),
             Some(&run_dir),
         )
         .unwrap();
         // Corrupt the active Slot (Slot A at offset 0) and confirm fallback to Slot B (seqno=1).
         let cfg_img = host_config_path(&host_dir.join(created.array_guid.to_hex()));
         let pre_rep =
-            inspect_config_target(&cfg_img.display().to_string(), &[], None, &[]).unwrap();
+            inspect_config_target(&cfg_img.display().to_string(), &[], None, None).unwrap();
         assert_eq!(pre_rep.replicas[0].active_slot.as_deref(), Some("A"));
         {
             let f = OpenOptions::new()
@@ -675,7 +652,7 @@ mod tests {
             f.sync_data().unwrap();
         }
 
-        let rep = inspect_config_target(&cfg_img.display().to_string(), &[], None, &[]).unwrap();
+        let rep = inspect_config_target(&cfg_img.display().to_string(), &[], None, None).unwrap();
         assert_eq!(rep.replicas[0].active_slot.as_deref(), Some("B"));
         assert!(matches!(
             rep.replicas[0].slots[0].detail,
@@ -694,7 +671,6 @@ mod tests {
         assert!(s0_json.get("seqno").is_none());
         assert_eq!(s1_json["status"], "valid");
         assert_eq!(s1_json["seqno"], 1);
-        assert_eq!(s1_json["phase"], "committed");
         assert!(
             s1_json["payload_hash"]
                 .as_str()
@@ -709,13 +685,9 @@ mod tests {
         assert!(s1_json.get("error").is_none());
 
         // Pool selector resolution finds BOTH host `config.img` and `--device` parity P2!
-        let by_pool = inspect_config_target(
-            "corrupt2",
-            std::slice::from_ref(&p0),
-            None,
-            std::slice::from_ref(&host_dir),
-        )
-        .unwrap();
+        let by_pool =
+            inspect_config_target("corrupt2", std::slice::from_ref(&p0), None, Some(&host_dir))
+                .unwrap();
         assert_eq!(by_pool.replicas.len(), 2);
         assert_eq!(by_pool.replicas[0].source_kind, "config_img");
         assert_eq!(by_pool.replicas[1].source_kind, "gpt_meta_partition");
@@ -724,7 +696,7 @@ mod tests {
         let blank_cfg = dir.path().join("config.img");
         make_disk(&blank_cfg, CONFIG_MIN_BYTES);
         let blank_rep =
-            inspect_config_target(&blank_cfg.display().to_string(), &[], None, &[]).unwrap();
+            inspect_config_target(&blank_cfg.display().to_string(), &[], None, None).unwrap();
         assert_eq!(blank_rep.replicas[0].active_slot, None);
         assert!(matches!(
             blank_rep.replicas[0].slots[0].detail,
@@ -753,8 +725,7 @@ mod tests {
         create_or_ensure_config_img(&cfg_img).unwrap();
         std::fs::write(&cfg_img, vec![0xAAu8; CONFIG_IMG_BYTES as usize]).unwrap();
 
-        let rep =
-            inspect_config_target("deadbeef", &[], None, std::slice::from_ref(&host_dir)).unwrap();
+        let rep = inspect_config_target("deadbeef", &[], None, Some(&host_dir)).unwrap();
         assert_eq!(rep.replicas.len(), 1);
         assert_eq!(rep.replicas[0].source_kind, "config_img");
         assert_eq!(rep.replicas[0].path, cfg_img.display().to_string());
@@ -783,19 +754,17 @@ mod tests {
     }
 
     #[test]
-    fn inspect_config_discovers_all_equal_host_config_dirs() {
+    fn inspect_config_discovers_host_only_config_dir() {
         let dir = tempdir();
-        let host_dir_a = dir.path().join("host_a");
-        let host_dir_b = dir.path().join("host_b");
+        let host_dir = dir.path().join("host");
         let intent_dir = dir.path().join("intent");
         let d0 = dir.path().join("d0.img");
         let p0 = dir.path().join("p0.img");
         make_disk(&d0, 20 << 20);
         make_disk(&p0, 20 << 20);
 
-        let host_dirs = vec![host_dir_a.clone(), host_dir_b.clone()];
         let created = format_pool_with_options(
-            "equalpool",
+            "hostonlypool",
             std::slice::from_ref(&d0),
             std::slice::from_ref(&p0),
             4096,
@@ -803,29 +772,22 @@ mod tests {
             &CreateOptions {
                 config_placement: ConfigPlacement::Host,
                 data_init: DataInitMode::Fresh,
-                host_config_dirs: host_dirs.clone(),
+                host_config_dir: Some(host_dir.clone()),
                 intent_log_dir: Some(intent_dir),
                 ..Default::default()
             },
         )
         .unwrap();
 
-        let cfg_a = host_config_path(&host_dir_a.join(created.array_guid.to_hex()));
-        let cfg_b = host_config_path(&host_dir_b.join(created.array_guid.to_hex()));
+        let cfg = host_config_path(&host_dir.join(created.array_guid.to_hex()));
 
-        let rep = inspect_config_target("equalpool", &[], None, &host_dirs).unwrap();
-        assert_eq!(rep.replicas.len(), 2);
+        let rep = inspect_config_target("hostonlypool", &[], None, Some(&host_dir)).unwrap();
+        assert_eq!(rep.replicas.len(), 1);
         assert_eq!(rep.replicas[0].source_kind, "config_img");
-        assert_eq!(rep.replicas[0].path, cfg_a.display().to_string());
-        assert_eq!(rep.replicas[1].source_kind, "config_img");
-        assert_eq!(rep.replicas[1].path, cfg_b.display().to_string());
+        assert_eq!(rep.replicas[0].path, cfg.display().to_string());
         assert!(matches!(
             rep.replicas[0].slots[0].detail,
-            InspectedSlotDetail::Valid(ref d) if d.meta.array_name == "equalpool"
-        ));
-        assert!(matches!(
-            rep.replicas[1].slots[0].detail,
-            InspectedSlotDetail::Valid(ref d) if d.meta.array_name == "equalpool"
+            InspectedSlotDetail::Valid(ref d) if d.meta.array_name == "hostonlypool"
         ));
     }
 
@@ -852,9 +814,9 @@ mod tests {
             4096,
             64 << 10,
             &CreateOptions {
-                config_placement: ConfigPlacement::All,
+                config_placement: ConfigPlacement::OnDisk,
                 data_init: DataInitMode::Fresh,
-                host_config_dirs: vec![host_dir.clone()],
+                host_config_dir: Some(host_dir.clone()),
                 ..Default::default()
             },
         )
@@ -868,7 +830,7 @@ mod tests {
             "parity-1",
             false,
             &pool_admin::RemoveOptions {
-                host_config_dirs: vec![host_dir.clone()],
+                host_config_dir: Some(host_dir.clone()),
                 intent_log_dir: None,
                 run_dir: Some(run_dir),
             },
@@ -878,13 +840,7 @@ mod tests {
 
         // 1. Multi-replica pool inspection flags the retired replica clearly in
         //    both human (plain + fancy) and `--json` outputs.
-        let report = inspect_config_target(
-            "demo",
-            &[],
-            Some(&scan_dir),
-            std::slice::from_ref(&host_dir),
-        )
-        .unwrap();
+        let report = inspect_config_target("demo", &[], Some(&scan_dir), Some(&host_dir)).unwrap();
         assert_eq!(report.replicas.len(), 4);
 
         let stale_reps: Vec<&InspectedReplica> = report
@@ -954,7 +910,7 @@ mod tests {
 
         // 2. Inspecting the retired disk directly as a standalone single file
         //    must NOT cross-check or tag it stale.
-        let single = inspect_config_target(&p1.display().to_string(), &[], None, &[]).unwrap();
+        let single = inspect_config_target(&p1.display().to_string(), &[], None, None).unwrap();
         assert_eq!(single.replicas.len(), 1);
         assert!(single.replicas[0].stale.is_none());
         let single_plain = format_inspect_config(&single, RenderStyle::PLAIN);
@@ -968,9 +924,7 @@ mod tests {
         assert!(single_json["replicas"][0].get("stale").is_none());
 
         // 3. Multi-replica pool with zero retired replicas keeps the clean `(N replica(s))` header.
-        let active_only =
-            inspect_config_target("demo", &[d0, p0], None, std::slice::from_ref(&host_dir))
-                .unwrap();
+        let active_only = inspect_config_target("demo", &[d0, p0], None, Some(&host_dir)).unwrap();
         assert_eq!(active_only.replicas.len(), 3);
         assert!(active_only.replicas.iter().all(|r| r.stale.is_none()));
         let active_plain = format_inspect_config(&active_only, RenderStyle::PLAIN);
@@ -1008,13 +962,12 @@ mod tests {
 
         let make_meta = |name: &str| ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
-            config_placement: ConfigPlacement::All,
+            config_placement: ConfigPlacement::OnDisk,
             array_guid: PoolGuid::try_from(Guid([0xab; 16])).unwrap(),
             array_name: PoolName::new(name).unwrap(),
             granule_size: 4096,
             region_size: 64 << 10,
             io_align: DEFAULT_IO_ALIGN,
-            expected_host_replicas: 1,
             members: vec![
                 MemberMeta::new_data(
                     PayloadPartUuid::try_from(Guid([0x01; 16])).unwrap(),
@@ -1033,18 +986,16 @@ mod tests {
                     None,
                 ),
             ],
-            lineage: Vec::new(),
         };
 
         let page_v2_a = DecodedConfigPage {
             seqno: 2,
             epoch: 8,
-            phase: CommitPhase::Committed,
             payload_hash: Hash128([0x22; 16]),
             parent_hash: Hash128([0x11; 16]),
             meta: make_meta("demo"),
         };
-        // Same committed seqno + payload_hash with a different per-replica 2PC epoch.
+        // Same seqno + payload_hash with a different per-replica epoch.
         let page_v2_a_other_epoch = DecodedConfigPage {
             epoch: 6,
             ..page_v2_a.clone()
@@ -1052,7 +1003,6 @@ mod tests {
         let page_v2_divergent = DecodedConfigPage {
             seqno: 2,
             epoch: 7,
-            phase: CommitPhase::Committed,
             payload_hash: Hash128([0x33; 16]),
             parent_hash: Hash128([0x11; 16]),
             meta: make_meta("demo-divergent"),
@@ -1060,7 +1010,6 @@ mod tests {
         let page_v1_stale = DecodedConfigPage {
             seqno: 1,
             epoch: 2,
-            phase: CommitPhase::Committed,
             payload_hash: Hash128([0x11; 16]),
             parent_hash: Hash128::ZERO,
             meta: make_meta("demo-old"),

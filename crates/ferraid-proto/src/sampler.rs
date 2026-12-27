@@ -485,7 +485,7 @@ mod tests {
                 region_size: 65_536,
                 parity_cover: 1 << 20,
                 metadata: MetadataStatus {
-                    config_placement: ConfigPlacement::All,
+                    config_placement: ConfigPlacement::OnDisk,
                     disk_copies: 2,
                     host_config_paths: Vec::new(),
                     intent_dir: None,

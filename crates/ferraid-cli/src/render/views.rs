@@ -381,13 +381,12 @@ mod tests {
     fn format_offline_pool_renders_local_corrupt_locality_and_force_import_hint() {
         let meta = ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
-            config_placement: ConfigPlacement::All,
+            config_placement: ConfigPlacement::OnDisk,
             array_guid: PoolGuid::try_from(Guid([0x55; 16])).unwrap(),
             array_name: PoolName::new("damaged").unwrap(),
             granule_size: 4096,
             region_size: 65536,
             io_align: DEFAULT_IO_ALIGN,
-            expected_host_replicas: 1,
             members: vec![
                 MemberMeta::new_data(
                     PayloadPartUuid::try_from(Guid([0x11; 16])).unwrap(),
@@ -406,7 +405,6 @@ mod tests {
                     None,
                 ),
             ],
-            lineage: Vec::new(),
         };
         let paths = BTreeMap::new();
         let text = format_offline_pool(&OfflinePoolView {

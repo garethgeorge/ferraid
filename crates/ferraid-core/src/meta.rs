@@ -32,12 +32,7 @@ use crate::parity::{DataSlot, MAX_PARITY, ParityKind};
 pub const ARRAY_META_FORMAT_VERSION: u32 = 2;
 /// Maximum total member count supported by the v2 fixed-size `ConfigPage`.
 pub const MAX_MEMBERS: usize = 64;
-/// Maximum expected host config replicas (`config.img`) accepted in [`ArrayMeta`].
-pub const MAX_HOST_CONFIG_REPLICAS: u16 = 64;
-/// Maximum ancestor entries retained in [`ArrayMeta::lineage`].
-pub const MAX_LINEAGE_ENTRIES: usize = 4;
-/// Maximum ASCII byte length of a validated [`PoolName`] (reconciled with
-/// `pool_lock::validate_safe_name`).
+/// Maximum ASCII byte length of a validated [`PoolName`].
 pub const MAX_ARRAY_NAME_LEN: usize = 63;
 /// Minimum supported pool I/O alignment in bytes (512-byte sector).
 pub const MIN_IO_ALIGN: u32 = 512;
@@ -592,7 +587,7 @@ impl From<IntentPartUuid> for PartUuid {
 }
 
 /// Validate a pool name against `^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$` and reject
-/// `".."` (matching `pool_lock::validate_safe_name`).
+/// `".."`.
 fn validate_pool_name(s: &str) -> Result<(), MetaError> {
     let bytes = s.as_bytes();
     if bytes.is_empty() || bytes.len() > MAX_ARRAY_NAME_LEN {
@@ -912,28 +907,39 @@ impl fmt::Display for MemberState {
 }
 
 /// Policy preset governing where on-disk config partitions are placed on pool
-/// members (`--config-placement all|parity|host`).
+/// members (`OnDisk` default vs `--host-only-config` -> `Host`).
 ///
 /// Individual members still record whether they actually carry an on-disk
 /// config replica via [`MemberMeta::meta_part_uuid`] (`Some` iff present;
-/// [`MemberMeta::has_config`]), e.g. an adopted disk without GPT slack can
-/// have `meta_part_uuid: None` even in an `All` or `Parity` pool.
+/// [`MemberMeta::has_config`]), e.g. an adopted existing data disk
+/// (`--keep-existing-data`) or kernel partition leaf has `meta_part_uuid: None`
+/// even in an `OnDisk` pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum ConfigPlacement {
+    /// Freshly formatted data and parity disks carry GPT Partition 2
+    /// (`FERRAID_META_TYPE_GUID`) alongside the host `config.img` replica.
+    /// Adopted existing data disks (`--keep-existing-data`) and kernel
+    /// partition leaves stay strictly zero-touch (`meta_part_uuid = None`).
     #[default]
-    All,
-    Parity,
+    OnDisk,
+    /// Zero GPT Partition 2 on any disk; config lives solely in host
+    /// `config.img`.
     Host,
 }
 
 impl ConfigPlacement {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::All => "all",
-            Self::Parity => "parity",
+            Self::OnDisk => "on_disk",
             Self::Host => "host",
         }
+    }
+
+    /// True when freshly formatted whole disks receive GPT Partition 2
+    /// (`FERRAID_META_TYPE_GUID`) config replicas.
+    pub const fn has_disk_config(self) -> bool {
+        matches!(self, Self::OnDisk)
     }
 }
 
@@ -960,14 +966,6 @@ pub struct FsSignature {
     pub kind: FsKind,
     /// Filesystem UUID (e.g. XFS `sb_uuid`, ext4 `s_uuid`, btrfs `fsid`).
     pub uuid: String,
-}
-
-/// One committed ancestor entry recorded in [`ArrayMeta::lineage`] for
-/// multi-step fork detection during assembly.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LineageEntry {
-    pub seqno: u64,
-    pub blob_hash: Hash128,
 }
 
 /// One member disk of the array.
@@ -1085,16 +1083,9 @@ pub struct ArrayMeta {
     /// `<= granule_size`). `parity_cover = align_up(max(data.usable_bytes), io_align)`.
     #[serde(default = "default_io_align")]
     pub io_align: u32,
-    /// Expected number of host config replicas (`config.img`) configured for
-    /// this pool (`0` when unset; used to gate `Tentative` discard in host-only pools).
-    #[serde(default)]
-    pub expected_host_replicas: u16,
     /// CANONICAL ORDER (see module docs). Role-local position maps to
     /// `DiskRef::Data(i)` / `DiskRef::Parity(j)`.
     pub members: Vec<MemberMeta>,
-    /// Last <= 4 committed `(seqno, blob_hash)` ancestors for fork detection.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub lineage: Vec<LineageEntry>,
 }
 
 fn default_format_version() -> u32 {
@@ -1138,8 +1129,6 @@ pub enum MetaError {
     TooManyMembers(usize),
     /// More than [`MAX_PARITY`] (`3`) parity members.
     TooManyParityMembers(usize),
-    /// `expected_host_replicas` exceeds [`MAX_HOST_CONFIG_REPLICAS`] (`64`).
-    TooManyHostReplicas(u16),
     /// Two identifiers within the array share a UUID (across `array_guid`,
     /// member `part_uuid`, `meta_part_uuid`, and `intent_part_uuid`).
     DuplicateGuid(Guid),
@@ -1149,8 +1138,6 @@ pub enum MetaError {
     BadMemberUsable(PayloadPartUuid),
     /// Two members of the same role share a `GF(2^8)` slot.
     DuplicateMemberSlot(PayloadPartUuid),
-    /// `lineage` exceeds [`MAX_LINEAGE_ENTRIES`] or has non-increasing seqnos.
-    InvalidLineage,
     /// A parity member's `parity_epoch` reached `u64::MAX` and cannot advance.
     ParityEpochOverflow(PayloadPartUuid),
     /// A size or geometry rule failed (delegated to [`ArrayLayout::new`]).
@@ -1184,12 +1171,6 @@ impl fmt::Display for MetaError {
             MetaError::TooManyParityMembers(n) => {
                 write!(f, "too many parity members ({n} > max {MAX_PARITY})")
             }
-            MetaError::TooManyHostReplicas(n) => {
-                write!(
-                    f,
-                    "too many expected host config replicas ({n} > max {MAX_HOST_CONFIG_REPLICAS})"
-                )
-            }
             MetaError::DuplicateGuid(g) => write!(f, "duplicate array/partition UUID: {g}"),
             MetaError::BadMemberUsable(g) => {
                 write!(f, "member {g} has invalid usable_bytes")
@@ -1197,7 +1178,6 @@ impl fmt::Display for MetaError {
             MetaError::DuplicateMemberSlot(g) => {
                 write!(f, "member {g} duplicates an existing parity/data slot")
             }
-            MetaError::InvalidLineage => f.write_str("config lineage ring is invalid"),
             MetaError::ParityEpochOverflow(g) => {
                 write!(f, "member {g} parity_epoch overflow")
             }
@@ -1223,7 +1203,7 @@ impl ArrayMeta {
         crate::format::config_page::canonical_meta_hash(self).map(|h| h.to_hex())
     }
 
-    /// Validate: format version, bounded lineage ring, member count (`<= 64`),
+    /// Validate: format version, member count (`<= 64`),
     /// at least one data and `1..=3` parity members, `io_align` bounds,
     /// global UUID uniqueness across `array_guid`, every member `part_uuid`,
     /// every `Some(meta_part_uuid)`, and every parity `Some(intent_part_uuid)`,
@@ -1232,13 +1212,6 @@ impl ArrayMeta {
     pub fn validate(&self) -> Result<(), MetaError> {
         if self.format_version != ARRAY_META_FORMAT_VERSION {
             return Err(MetaError::UnsupportedFormatVersion(self.format_version));
-        }
-
-        if self.lineage.len() > MAX_LINEAGE_ENTRIES
-            || self.lineage.iter().any(|e| e.seqno == 0)
-            || self.lineage.windows(2).any(|w| w[0].seqno >= w[1].seqno)
-        {
-            return Err(MetaError::InvalidLineage);
         }
 
         if self.members.len() > MAX_MEMBERS {
@@ -1254,9 +1227,6 @@ impl ArrayMeta {
         }
         if n_parity > MAX_PARITY {
             return Err(MetaError::TooManyParityMembers(n_parity));
-        }
-        if self.expected_host_replicas > MAX_HOST_CONFIG_REPLICAS {
-            return Err(MetaError::TooManyHostReplicas(self.expected_host_replicas));
         }
 
         if !self.io_align.is_power_of_two()
@@ -1556,19 +1526,17 @@ mod tests {
     fn base() -> ArrayMeta {
         ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
-            config_placement: ConfigPlacement::All,
+            config_placement: ConfigPlacement::OnDisk,
             array_guid: pool_guid(0xAA),
             array_name: pool_name("tank"),
             granule_size: 4096,
             region_size: 16384,
             io_align: DEFAULT_IO_ALIGN,
-            expected_host_replicas: 0,
             members: vec![
                 data_member(1, 0),
                 data_member(2, 1),
                 parity_member(3, ParityKind::P),
             ],
-            lineage: vec![],
         }
     }
 
@@ -1733,7 +1701,7 @@ mod tests {
         assert_eq!(PoolName::parse(&too_long), Err(MetaError::BadPoolName));
         assert!(serde_json::from_str::<PoolName>(&format!("\"{too_long}\"")).is_err());
 
-        // All invalid shapes matching pool_lock::validate_safe_name.
+        // All invalid pool name shapes (empty, leading punct, path separators, etc.).
         for bad in [
             "",
             ".hidden",
@@ -1780,11 +1748,10 @@ mod tests {
         );
         let m: ArrayMeta = serde_json::from_str(&sparse).unwrap();
         assert_eq!(m.format_version, ARRAY_META_FORMAT_VERSION);
-        assert_eq!(m.config_placement, ConfigPlacement::All);
+        assert_eq!(m.config_placement, ConfigPlacement::OnDisk);
         assert_eq!(m.granule_size, DEFAULT_GRANULE_SIZE);
         assert_eq!(m.region_size, DEFAULT_REGION_SIZE);
         assert_eq!(m.io_align, DEFAULT_IO_ALIGN);
-        assert_eq!(m.expected_host_replicas, 0);
         assert!(!m.members[0].has_config());
         assert_eq!(m.members[0].meta_part_uuid, None);
         assert_eq!(m.members[1].intent_part_uuid(), None);
@@ -1966,20 +1933,6 @@ mod tests {
         }
         m.members.push(parity_member(200, ParityKind::P));
         assert_eq!(m.validate(), Err(MetaError::TooManyMembers(65)));
-
-        // MAX_HOST_CONFIG_REPLICAS = 64 (0 remains valid for Parity placement / fixtures)
-        let mut m = base();
-        m.expected_host_replicas = 0;
-        assert_eq!(m.validate(), Ok(()));
-        m.expected_host_replicas = MAX_HOST_CONFIG_REPLICAS;
-        assert_eq!(m.validate(), Ok(()));
-        m.expected_host_replicas = MAX_HOST_CONFIG_REPLICAS + 1;
-        assert_eq!(
-            m.validate(),
-            Err(MetaError::TooManyHostReplicas(MAX_HOST_CONFIG_REPLICAS + 1))
-        );
-        m.expected_host_replicas = u16::MAX;
-        assert_eq!(m.validate(), Err(MetaError::TooManyHostReplicas(u16::MAX)));
     }
 
     #[test]
@@ -2027,19 +1980,17 @@ mod tests {
     fn spec_meta() -> ArrayMeta {
         ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
-            config_placement: ConfigPlacement::All,
+            config_placement: ConfigPlacement::OnDisk,
             array_guid: pool_guid(0xAA),
             array_name: pool_name("tank"),
             granule_size: 4096,
             region_size: 16384,
             io_align: DEFAULT_IO_ALIGN,
-            expected_host_replicas: 0,
             members: vec![
                 data_member(0x11, 0),
                 data_member(0x12, 1),
                 parity_member(0x21, ParityKind::P),
             ],
-            lineage: vec![],
         }
     }
 
@@ -2139,7 +2090,7 @@ mod tests {
     }
 
     #[test]
-    fn slot_and_lineage_and_placement_validation() {
+    fn slot_and_placement_validation() {
         let mut m = base();
         // Sparse data slots up to 254 and P+Q+R parity slots (0..=2)
         m.members = vec![
@@ -2191,37 +2142,24 @@ mod tests {
             parity_epoch: 0,
             intent_part_uuid: None,
         };
-
-        // Lineage cap = 4.
-        m.lineage = (1..=4)
-            .map(|s| LineageEntry {
-                seqno: s,
-                blob_hash: Hash128([s as u8; 16]),
-            })
-            .collect();
         assert_eq!(m.validate(), Ok(()));
-        m.lineage.push(LineageEntry {
-            seqno: 5,
-            blob_hash: Hash128([5; 16]),
-        });
-        assert_eq!(m.validate(), Err(MetaError::InvalidLineage));
     }
 
     #[test]
     fn config_placement_defaults_and_serde() {
-        assert_eq!(ConfigPlacement::default(), ConfigPlacement::All);
+        assert_eq!(ConfigPlacement::default(), ConfigPlacement::OnDisk);
         assert_eq!(
-            serde_json::to_string(&ConfigPlacement::All).unwrap(),
-            "\"all\""
-        );
-        assert_eq!(
-            serde_json::to_string(&ConfigPlacement::Parity).unwrap(),
-            "\"parity\""
+            serde_json::to_string(&ConfigPlacement::OnDisk).unwrap(),
+            "\"on_disk\""
         );
         assert_eq!(
             serde_json::to_string(&ConfigPlacement::Host).unwrap(),
             "\"host\""
         );
+        assert_eq!(ConfigPlacement::OnDisk.as_str(), "on_disk");
+        assert_eq!(ConfigPlacement::Host.as_str(), "host");
+        assert!(serde_json::from_str::<ConfigPlacement>("\"all\"").is_err());
+        assert!(serde_json::from_str::<ConfigPlacement>("\"parity\"").is_err());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Ferraid Invariants & Falsifiability Matrix
 
-> **Scope:** Load-bearing correctness, durability, 2PC, concurrency, memory, ownership, and hygiene invariants across the workspace.  
+> **Scope:** Load-bearing correctness, durability, config replication, concurrency, memory, ownership, and hygiene invariants across the workspace.  
 > **Owned Crates / Entry Points:** `crates/ferraid-parity`, `crates/ferraid-core`, `crates/ferraid-datapath`, `crates/ferraid-control`, `crates/ferraid-sim`.  
 > **Related Docs:** [architecture.md](architecture.md) · [formats-and-metadata.md](formats-and-metadata.md) · [contracts.md](contracts.md) · [testing.md](testing.md)
 
@@ -76,31 +76,31 @@ Every invariant below is structured as **Invariant → Why / Failure Mode → Co
 
 ---
 
-## 3. Config 2PC & Assembly Safety
+## 3. Config Replication & Assembly Safety
 
-### Monotonic `next_seqno` advanced before Phase 1
-- **Invariant:** `ConfigMirror::try_update_reporting_failed` advances `next_seqno` strictly before writing Phase-1 `Tentative` slots and never reuses a sequence number after an aborted or partial commit.
-- **Why / Failure Mode:** Reusing a seqno lets an orphaned `Tentative` page from an aborted transaction masquerade as part of a later transaction with divergent content across replicas.
+### Monotonic `next_seqno` advanced before write
+- **Invariant:** `ConfigMirror::try_update_reporting_failed` advances `next_seqno` strictly before writing `1 - live_slot` and never reuses a sequence number after an `InDoubt` or partial commit.
+- **Why / Failure Mode:** Reusing a seqno lets a volatile page from an earlier `InDoubt` attempt collide with a later transaction carrying divergent content across replicas.
 - **Code Anchor:** `crates/ferraid-core/src/config_store.rs` (`ConfigMirror::try_update_reporting_failed`).
 - **Enforcer:** Canary `canary-config-reuse-seqno` (`canary_config_reuse_seqno_is_caught`), `fuzz_config_2pc`, `crates/ferraid-sim/tests/sim/config/config_2pc_chaos.rs`.
 
-### Unanimous Phase-1 prepare before Phase-2 commit
-- **Invariant:** Phase 1 writes `CommitPhase::Tentative(seqno)` + `flush()` to `1 - live_slot` on *every* active replica; any single failure aborts without entering Phase 2. Phase 2 writes `CommitPhase::Committed(seqno)` + `flush()` to the same slot across all replicas, advancing `rep.ab` strictly after `flush()` succeeds (setting `rep.ab = None` on write-ok / flush-err so future writes re-probe). `InDoubt` (0 durable replicas, `>= 1` written) never advances in-RAM `current` / `seqno`.
-- **Why / Failure Mode:** Skipping prepare allows split-brain divergent `Committed` pages across replicas after partial writes or crashes.
+### 1-phase uniform commit, lazy-probe resilience & `InDoubt` barrier
+- **Invariant:** Writes go directly to `1 - live_slot` + `flush()` across all active replicas (disks first, then host), advancing `rep.ab` strictly after `flush()` succeeds (setting `rep.ab = None` on write-ok / flush-err so subsequent updates re-probe). Per-replica lazy-probe errors on `ab == None` skip only that replica (`target_slots[i] = None`) so surviving peers still commit; `Aborted` (preserving `next_seqno`) occurs only when zero replicas probe or write cleanly. `InDoubt` (0 durable replicas, `>= 1` written) never advances in-RAM `current` / `seqno` and leaves `next_seqno` advanced.
+- **Why / Failure Mode:** Advancing `rep.ab` before `flush()` risks overwriting the sole durable slot on power loss; aborting on a single dead `ab == None` replica unnecessarily fails degraded boots.
 - **Code Anchor:** `crates/ferraid-core/src/config_store.rs` (`ConfigMirror::try_update_reporting_failed`, `roll_forward_reporting_failed`).
-- **Enforcer:** Canary `canary-2pc-skip-prepare` (`canary_2pc_skip_prepare_is_caught`), `fuzz_config_2pc`, `crates/ferraid-sim/tests/sim/config/config_2pc_chaos.rs`.
+- **Enforcer:** `fuzz_config_2pc`, `crates/ferraid-sim/tests/sim/config/config_2pc_chaos.rs`, `lazy_probe_error_and_post_probe_epoch_overflow_preserve_next_seqno`.
 
-### Disk authority, lineage check & unanimous `Tentative` discard
-- **Invariant:** On-disk Partition 2 replicas (`ReplicaId::Disk(MetaPartUuid)`) always outrank host replicas (`ReplicaId::Host`). Authoritative replicas with equal `seqno` and divergent payload return `ConfigStoreError::Diverged`; non-ancestor older `Committed` pages return `ConfigStoreError::LineageDiverged`. A `Tentative(t_seq > c_seq)` page is discarded back to `Committed(c_seq)` *only* under unanimous authoritative coverage at `Committed(c_seq)`; otherwise it rolls forward.
-- **Why / Failure Mode:** Discarding an uncommitted prepare when a peer is offline risks reverting a transaction that the vanished peer already committed.
-- **Code Anchor:** `crates/ferraid-core/src/config_store.rs` (`read_agree_tagged`, `is_valid_ancestor`, `expected_disk_meta_uuids`).
-- **Enforcer:** `fuzz_config_2pc`, `fuzz_config_slots`, `crates/ferraid-sim/tests/sim/config/config_chaos.rs`, `crates/ferraid-sim/tests/sim/parser_contracts.rs`.
+### Uniform consensus, retired exclusion & single `parent_hash` rule
+- **Invariant:** Disk and host replicas are treated uniformly (no disk-vs-host precedence or silent host overwrite). Disk replicas not in `best.meta`'s active `MemberState::Ok` config-bearing set are warned and **excluded** from `ConfigMirror::replicas`. Any equal-`seqno` hash divergence returns `ConfigStoreError::Diverged { seqno, replicas }`. An active replica (disk OR host) at `older.seqno < best.seqno` auto rolls forward **only** when `older.seqno + 1 == best.seqno && older.payload_hash == best.parent_hash`; any `parent_hash` mismatch or active lag `>= 2` seqnos returns `ConfigStoreError::LineageDiverged { older_seq, newer_seq, replicas }`. `Host(0)` read `EIO` is tolerated only when at least one disk replica (or another host replica) exists.
+- **Why / Failure Mode:** Overwriting a lagging or divergent replica without proof of direct ancestry risks silently reverting a newer decision or masking split-brain; retaining retired/failed disks in `mirror_replicas` would mutate them on subsequent updates and mask `SingleConfigCopy`.
+- **Code Anchor:** `crates/ferraid-core/src/config_store.rs` (`read_agree_tagged`, `ConfigStoreError::conflict_replicas`, `ConfigMirror::force_adopt`).
+- **Enforcer:** `fuzz_config_2pc`, `fuzz_config_slots`, `crates/ferraid-sim/tests/sim/config/config_chaos.rs`, `crates/ferraid-sim/tests/sim/config/config_store.rs`, `crates/ferraid-sim/tests/sim/parser_contracts.rs`.
 
-### Two-phase assembly TOCTOU verification
-- **Invariant:** Phase 1 is strictly lockless and never creates `config.img`. Phase 2 claims only active `Ok` replicas (`phase1_allowed_disk_meta_uuids`, unioned with `Committed(S)` replicas when `best_page` is `Tentative(S+1)`), re-reads GPT or kernel partition metadata directly from each held exclusive fd (`BackingStore::verify_claimed_slice` → `AssembleError::DeviceDrift`), and verifies Phase 2 `(seqno, meta)` matches Phase 1 (`check_phase_drift` → `AssembleError::ConfigDrift`).
-- **Why / Failure Mode:** Hot-swapped devices, stale kernel partition tables, or racing offline mutations between scan and open would silently bind the wrong member or poison consensus with ejected spares.
-- **Code Anchor:** `crates/ferraid-datapath/src/disk/assemble/phase1.rs`, `crates/ferraid-datapath/src/disk/assemble/backing_store.rs`, `crates/ferraid-datapath/src/disk/assemble/resolve.rs`.
-- **Enforcer:** `fuzz_assemble`, `sim_assemble_for_daemon_and_resume_candidates`, `crates/ferraid-test/tests/conformance/metadata_and_discovery.rs` (`dm_verify_claimed_kernel_partition_drift`, `dm_assemble_rejects_standalone_meta_partition_leaf`).
+### Two-phase assembly TOCTOU verification & `--accept-replica` lock order
+- **Invariant:** Phase 1 is strictly lockless and never creates `config.img`. Phase 2 claims only active `Ok` replicas (`phase1_allowed_disk_meta_uuids`), re-reads GPT or kernel partition metadata directly from each held exclusive fd (`BackingStore::verify_claimed_slice` → `AssembleError::DeviceDrift`), and verifies Phase 2 `(seqno, meta)` matches Phase 1 (`check_phase_drift` → `AssembleError::ConfigDrift`). Recovery via `--accept-replica` (`disk/assemble/recovery.rs`) acquires `PoolLockGuard`, inspects candidates locklessly RO via `collect_recovery_replicas` (rejecting duplicate `MetaPartUuid`s before opening), locks only the required disk set (active RW; non-active accepted RO) in ascending `DeviceKey` order with slice + TOCTOU re-read checks, and stages/locks host `config.img` strictly last.
+- **Why / Failure Mode:** Hot-swapped devices, stale kernel partition tables, or out-of-order RW opens between scan and open would bind the wrong member, violate global lock order, or mutate retired disks.
+- **Code Anchor:** `crates/ferraid-datapath/src/disk/assemble/{phase1,backing_store,resolve,recovery}.rs`.
+- **Enforcer:** `fuzz_assemble`, `sim_assemble_for_daemon_and_resume_candidates`, `crates/ferraid-test/tests/conformance/metadata_and_discovery.rs` (`dm_verify_claimed_kernel_partition_drift`, `dm_assemble_rejects_standalone_meta_partition_leaf`), `crates/ferraid-control/src/admin/pool_admin/tests.rs`.
 
 ### Validate `SealedPage` semantics before comparing A/B epochs
 - **Invariant:** `AbPair::open_parsed` validates the XXH3-128 trailer *and* full `SealedRecord::parse_wire` invariants (magic, version, role, zeroed reserved bytes, non-zero GUIDs, geometry, bounds) on *both* slots before comparing epochs. Ties break to slot `0` (A).
@@ -152,16 +152,16 @@ Every invariant below is structured as **Invariant → Why / Failure Mode → Co
 | Invariant | Code Anchor | Enforcer (Automated Guard Test) |
 |---|---|---|
 | All live/offline backing opens in `ferraid-datapath` and `ferraid-control` go through `disk::device::{ExclusiveBacking, AnyExclusiveBacking, InspectBacking}` (no raw `FileDev::open*`, `File::open`, `OpenOptions::new`, or `fs::write` outside explicit allowlist `device.rs`, `fs_atomic.rs`, `pool_lock.rs`, `ublk/passthrough.rs`) | `crates/ferraid-datapath/src/disk/device.rs` | `disk::device::tests::no_unwrapped_file_dev_opens_in_production` |
-| Error classification walks `anyhow::Error::chain` via `downcast_ref` only — zero string matching on error messages across `proto`, `datapath`, `control`, `cli` (single allowlist: `!name.contains("..")` in `pool_lock.rs`) | `crates/ferraid-control/src/control/errors.rs` (`classify_error`) | `control::errors::tests::no_error_string_matching_in_production` |
+| Error classification walks `anyhow::Error::chain` via `downcast_ref` only — zero string matching on error messages across `proto`, `datapath`, `control`, `cli` (`NON_ERROR_VALIDATION_ALLOWLIST` is empty) | `crates/ferraid-control/src/control/errors.rs` (`classify_error`) | `control::errors::tests::no_error_string_matching_in_production` |
 | No ephemeral ticket/audit/doc prefixes (`p0_`, `p1_10_`, `f1_`, `doc1_`, etc.) on `#[test]` / `#[tokio::test]` names | Workspace-wide `src/` and `tests/` | `control::errors::tests::no_ephemeral_ticket_prefixes_in_test_names` |
 | Active mounts and sysfs holders block mutating target operations unconditionally — `--force` cannot bypass `ensure_unmounted_and_unheld` | `crates/ferraid-datapath/src/disk/preflight.rs` | `crates/ferraid-test/tests/conformance/metadata_and_discovery.rs` (`preflight_blocks_mounted_and_held_disks`) |
-| Active pool member partition UUIDs (`part_uuid`, `meta_part_uuid`, `intent_part_uuid()`) block `disk add` unconditionally (GPT Primary/Backup + 4096 B regular-file fallback and kernel partition UUID), even under `--force` or empty `member_devices` | `crates/ferraid-datapath/src/disk/preflight.rs` (`ensure_not_pool_member`), `crates/ferraid-control/src/admin/pool_admin/grow.rs` (`plan_add`) | `ensure_not_pool_member_matches_payload_meta_intent_and_4kn_backup_gpt` (`crates/ferraid-datapath/src/disk/preflight.rs`), `add_data_disks_force_refuses_active_members_on_host_and_parity_placement` (`crates/ferraid-control/src/admin/pool_admin/tests.rs`) |
+| Active pool member partition UUIDs (`part_uuid`, `meta_part_uuid`, `intent_part_uuid()`) block `disk add` unconditionally (GPT Primary/Backup + 4096 B regular-file fallback and kernel partition UUID), even under `--force` or empty `member_devices` | `crates/ferraid-datapath/src/disk/preflight.rs` (`ensure_not_pool_member`), `crates/ferraid-control/src/admin/pool_admin/grow.rs` (`plan_add`) | `ensure_not_pool_member_matches_payload_meta_intent_and_4kn_backup_gpt` (`crates/ferraid-datapath/src/disk/preflight.rs`), `add_data_disks_force_refuses_active_members_on_host_and_on_disk_placement` (`crates/ferraid-control/src/admin/pool_admin/tests.rs`) |
 | `canary_*` tests in `sim_canaries.rs` must invoke only the default fuzzers (never call `ArrayCore::`, `ConfigMirror::`, or `SimDev::` directly) | `crates/ferraid-sim/tests/sim_canaries.rs` | `canary_tests_use_default_fuzzer_only` (`crates/ferraid-sim/tests/sim/array/fuzz_smoke.rs`) |
 | `ChaCha8Rng` only inside `ferraid-sim` (`SmallRng` banned for cross-platform deterministic replay) | `crates/ferraid-sim/src/seed.rs` | Review & `sim_regression_seeds` bit-identical replay |
 
 ---
 
-## 6. 8-Canary Falsifiability Matrix
+## 6. 7-Canary Falsifiability Matrix
 
 Each feature flag in `crates/ferraid-core/Cargo.toml` (forwarded by `crates/ferraid-sim/Cargo.toml`) injects one deliberate mutation into production code. `just sim-canaries` compiles and runs each flag independently against `crates/ferraid-sim/tests/sim_canaries.rs` starting at seed `0xCA4A_0000` to prove the default fuzzers reliably catch every regression.
 
@@ -172,7 +172,6 @@ Each feature flag in `crates/ferraid-core/Cargo.toml` (forwarded by `crates/ferr
 | `canary-clear-idle-no-flush` | `canary_clear_idle_write_hole_is_caught` | `crates/ferraid-core/src/array/mod.rs` (`clear_idle`) — mints fake `AllWritableFlushedProof` without flushing | Flush-before-clear ordering |
 | `canary-rebuilding-parity-clear` | `canary_rebuilding_parity_clear_is_caught` | `crates/ferraid-core/src/array/mod.rs` (`clear_idle`, `clear_idle_region_on_parity`) — uses `writable_parity()` instead of `healthy_parity()` | Never clear `Rebuilding` parity dirty bits |
 | `canary-config-reuse-seqno` | `canary_config_reuse_seqno_is_caught` | `crates/ferraid-core/src/config_store.rs` (`try_update_reporting_failed`) — reuses `seqno + 1` instead of `next_seqno` | Strictly monotonic config seqnos |
-| `canary-2pc-skip-prepare` | `canary_2pc_skip_prepare_is_caught` | `crates/ferraid-core/src/config_store.rs` (`try_update_reporting_failed`) — skips Phase 1 `Tentative` | 2PC prepare-before-commit |
 | `canary-offarray-fail-parity-on-intent-eio` | `canary_offarray_fail_parity_on_intent_eio_is_caught` | `crates/ferraid-core/src/disk/parity.rs` (`IntentLocation::External` fatal branch) — calls `mark_failed` on parity disk | External intent `EIO` degrades intent, never fails parity |
 | `canary-stale-parity-epoch` | `canary_stale_parity_epoch_is_caught` | `crates/ferraid-core/src/meta.rs` (`fence_absent_parity_for_rw_degraded`) & `crates/ferraid-core/src/intent.rs` (`IntentParams::matches_expected`) — skips bump and check | Degraded R/W absent-parity epoch fence & stale replug rejection |
 

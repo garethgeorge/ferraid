@@ -795,7 +795,13 @@ mod tests {
             RpcErrorCode::NotFound
         );
         assert_eq!(
-            classify_error_code(&ConfigStoreError::Diverged { seqno: 2 }.into()),
+            classify_error_code(
+                &ConfigStoreError::Diverged {
+                    seqno: 2,
+                    replicas: Vec::new(),
+                }
+                .into()
+            ),
             RpcErrorCode::InvalidState
         );
         assert_eq!(
@@ -803,6 +809,7 @@ mod tests {
                 &ConfigStoreError::LineageDiverged {
                     older_seq: 1,
                     newer_seq: 3,
+                    replicas: Vec::new(),
                 }
                 .into()
             ),
@@ -930,13 +937,7 @@ mod tests {
     /// Permanent non-error input-validation `.contains("...")` allowlist.
     /// Each entry pins `(relative_path, exact_line_snippet)` so no other
     /// `.contains("...")` can be added to those files silently.
-    const NON_ERROR_VALIDATION_ALLOWLIST: &[(&str, &str)] = &[
-        // Pool name path-traversal validator (`validate_safe_name`).
-        (
-            "ferraid-datapath/src/disk/pool_lock.rs",
-            "!name.contains(\"..\")",
-        ),
-    ];
+    const NON_ERROR_VALIDATION_ALLOWLIST: &[(&str, &str)] = &[];
 
     fn is_allowlisted_line(rel_path: &str, trimmed: &str) -> bool {
         NON_ERROR_VALIDATION_ALLOWLIST

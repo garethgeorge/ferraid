@@ -41,7 +41,7 @@ use crate::disk::device::{ReadWrite, open_exclusive_backing};
 use crate::disk::host_config::{CONFIG_IMG_FILENAME, pool_intent_path};
 use crate::disk::member_format::{
     commit_gpt_member, format_host_intent_file, generate_guid, intent_params_with_epoch,
-    placement_tail_policy, plan_gpt_member,
+    plan_gpt_member,
 };
 use crate::disk::rebuild_state::rebuild_state_path;
 use crate::io::uring_dev::UringReactor;
@@ -84,14 +84,14 @@ fn run_one_seed(seed: u64, ops: usize) {
     let mut disk_paths: [PathBuf; 3] = [fx.d0.clone(), fx.d1.clone(), fx.p0.clone()];
     let labels = ["data-0", "data-1", "parity-0"];
 
-    // Optional sealed-memfd secondary host replica injected on half of seeds.
-    let mut extra_host_dir: Option<PathBuf> = None;
+    // Optional sealed-memfd host replica injected on half of seeds (disks still hold P2 replicas).
+    let mut host_dir_for_boot = fx.pools_dir.clone();
     let mut memfd_guard = None;
     if rng.random_bool(0.5) {
-        let h2 = fx._dir.path().join("pools_h2");
+        let h2 = fx._dir.path().join("pools_memfd");
         let pdir = h2.join(fx.array_guid.to_hex());
         fs::create_dir_all(&pdir).unwrap();
-        let memfd = create_sealable_memfd("cfuzz-host2");
+        let memfd = create_sealable_memfd("cfuzz-host");
         let cfg_bytes = fs::read(&fx.cfg_img).unwrap();
         let mut f = File::from(memfd.try_clone().unwrap());
         std::io::Write::write_all(&mut f, &cfg_bytes).unwrap();
@@ -101,16 +101,13 @@ fn run_one_seed(seed: u64, ops: usize) {
             pdir.join(CONFIG_IMG_FILENAME),
         )
         .unwrap();
-        extra_host_dir = Some(h2);
+        host_dir_for_boot = h2;
         memfd_guard = Some(memfd);
     }
 
     let make_opts = || {
         let mut opts = StartOptions::for_pool("cfuzz");
-        opts.host_config_dirs = match &extra_host_dir {
-            Some(h2) => vec![fx.pools_dir.clone(), h2.clone()],
-            None => vec![fx.pools_dir.clone()],
-        };
+        opts.host_config_dir = Some(host_dir_for_boot.clone());
         opts
     };
 
@@ -404,9 +401,20 @@ fn run_one_seed(seed: u64, ops: usize) {
     assert!(final_seq >= last_seqno);
     stop_clean(boot);
 
-    // Reboot using primary host dir + surviving disks (if host2 was sealed, it may lag).
+    // Reboot using a clean host config dir (if memfd host was sealed and fell behind,
+    // remove the stale symlink or re-boot from fresh host dir with surviving disks).
+    let reboot_host_dir = if host2_sealed {
+        let clean = fx._dir.path().join("pools_reboot");
+        let pdir = clean.join(fx.array_guid.to_hex());
+        fs::create_dir_all(&pdir).unwrap();
+        // Copy current config from disk replica via fresh import/local path or allow_foreign.
+        clean
+    } else {
+        host_dir_for_boot
+    };
     let mut reboot_opts = StartOptions::for_pool("cfuzz");
-    reboot_opts.host_config_dirs = vec![fx.pools_dir.clone()];
+    reboot_opts.host_config_dir = Some(reboot_host_dir);
+    reboot_opts.allow_foreign = host2_sealed;
     let reboot = spawn_with_options(disk_paths.to_vec(), reboot_opts).unwrap();
     let _out2 = reboot.waiter.wait().unwrap();
     assert_eq!(reboot.handle.status().unwrap().state, ArrayState::Healthy);
@@ -465,7 +473,7 @@ fn coordinator_unreconciled_fail_reattach_matrix() {
     for (label, dref) in targets {
         let fx = create_gpt_fixture_sized("coord_unrec", "unrecfuzz", DISK_LEN, REGION_SIZE);
         let mut opts = StartOptions::for_pool("unrecfuzz");
-        opts.host_config_dirs = vec![fx.pools_dir.clone()];
+        opts.host_config_dir = Some(fx.pools_dir.clone());
 
         let mut doorbell_buf = Box::new(0u64);
         let reactor = UringReactor::new(64).unwrap();
@@ -536,7 +544,7 @@ fn coordinator_unreconciled_fail_reattach_matrix() {
     }
 }
 
-/// Systemic total-config-commit-failure fuzz suite (`--config-placement host`
+/// Systemic total-config-commit-failure fuzz suite (`--host-only-config`
 /// backed by a single sealable `memfd`): drives randomized `fail`, `replace`,
 /// and `reattach` (`self_replace`) transitions into total config-commit failure
 /// and verifies replica-count, `ArrayMeta`, `JobTerminalState`, shadow oracle,
@@ -560,16 +568,14 @@ fn sim_coordinator_total_config_commit_failure() {
 
         let array_guid = generate_guid().unwrap();
         let mut members = Vec::with_capacity(3);
-        let (has_d_cfg, res_d) = placement_tail_policy(ConfigPlacement::Host, MemberRole::Data);
+        let has_cfg = ConfigPlacement::Host.has_disk_config();
         for (slot, path) in [&d0, &d1].iter().enumerate() {
             let lock = open_exclusive_backing::<ReadWrite>(path).unwrap();
             let plan = plan_gpt_member(
                 path,
                 lock.as_backing_ref(),
                 MemberRole::Data,
-                false,
-                has_d_cfg,
-                res_d,
+                has_cfg,
                 "cfuzzh",
             )
             .unwrap();
@@ -584,14 +590,11 @@ fn sim_coordinator_total_config_commit_failure() {
         }
         let parity_cover = members[0].usable_bytes;
         let p_lock = open_exclusive_backing::<ReadWrite>(&p0).unwrap();
-        let (has_p_cfg, res_p) = placement_tail_policy(ConfigPlacement::Host, MemberRole::Parity);
         let p_plan = plan_gpt_member(
             &p0,
             p_lock.as_backing_ref(),
             MemberRole::Parity,
-            false,
-            has_p_cfg,
-            res_p,
+            has_cfg,
             "cfuzzh",
         )
         .unwrap();
@@ -627,9 +630,7 @@ fn sim_coordinator_total_config_commit_failure() {
             granule_size: 4096,
             region_size: REGION_SIZE,
             io_align: DEFAULT_IO_ALIGN,
-            expected_host_replicas: 1,
             members,
-            lineage: Vec::new(),
         };
 
         let host_pool_dir = pools_dir.join(array_guid.to_hex());
@@ -646,7 +647,7 @@ fn sim_coordinator_total_config_commit_failure() {
         .unwrap();
 
         let mut opts = StartOptions::for_pool("cfuzzh");
-        opts.host_config_dirs = vec![pools_dir.clone()];
+        opts.host_config_dir = Some(pools_dir.clone());
 
         let mut doorbell_buf = Box::new(0u64);
         let reactor = UringReactor::new(64).unwrap();
@@ -711,7 +712,7 @@ fn sim_coordinator_total_config_commit_failure() {
             Rc::new(super::CoordState {
                 config: Rc::new(super::config::ConfigManager::new(
                     memfd_mirror,
-                    Vec::new(),
+                    None,
                     init_doc,
                     init_seqno,
                 )),

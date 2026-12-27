@@ -131,7 +131,7 @@ pub fn mount(device: &Path, mount_point: &Path) -> Result<MountGuard> {
 ///
 /// Mount a byte slice `[offset .. offset + sizelimit)` of a partitioned disk
 /// image read-only via a loop device (e.g. GPT Partition 1 of an ejected
-/// `ConfigPlacement::{All, Parity}` data disk).
+/// `ConfigPlacement::OnDisk` data disk).
 pub fn mount_loop_ro_slice(
     image: &Path,
     mount_point: &Path,

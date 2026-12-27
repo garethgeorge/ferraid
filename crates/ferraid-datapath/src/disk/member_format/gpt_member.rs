@@ -2,7 +2,6 @@ use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use ferraid_core::blockdev::BLOCK_ALIGN;
-use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
 use ferraid_core::layout::align_down;
 use ferraid_core::meta::{MemberRole, MetaPartUuid, PayloadPartUuid};
 
@@ -12,9 +11,8 @@ use crate::disk::device::{
     BackingRef, DeviceKey, ExclusiveBacking, ReadWrite, lookup_kernel_partition_for_dev,
 };
 use crate::disk::gpt::{
-    self, FERRAID_INTENT_TYPE_GUID, FERRAID_META_TYPE_GUID, GptTable, NotAdoptableError,
-    generate_gpt_uuid, plan_append_meta_partition, plan_member_gpt, reread_partition_table,
-    try_read_gpt_any_lbs, write_gpt_layout,
+    self, FERRAID_INTENT_TYPE_GUID, FERRAID_META_TYPE_GUID, NotAdoptableError, generate_gpt_uuid,
+    plan_member_gpt, reread_partition_table, try_read_gpt_any_lbs, write_gpt_layout,
 };
 #[cfg(any(test, feature = "test-utils"))]
 use crate::disk::gpt::{FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID_BYTES};
@@ -83,13 +81,6 @@ pub struct ZeroTouchMember {
 ///
 /// Raw unpartitioned disks/files and legacy MBR disks are rejected cleanly.
 pub fn probe_zero_touch_member(path: &Path, backing: BackingRef<'_>) -> Result<ZeroTouchMember> {
-    probe_zero_touch_member_with_gpt(path, backing).map(|(member, _)| member)
-}
-
-fn probe_zero_touch_member_with_gpt(
-    path: &Path,
-    backing: BackingRef<'_>,
-) -> Result<(ZeroTouchMember, Option<(GptTable, u64)>)> {
     let dev_len = backing.len_bytes();
     let logical_bs = u64::from(backing.logical_bs());
 
@@ -116,14 +107,11 @@ fn probe_zero_touch_member_with_gpt(
         );
         let part_uuid = PayloadPartUuid::from_guid(id.part_uuid.as_guid())
             .map_err(|_| anyhow::anyhow!("partition {} has all-zero PARTUUID", path.display()))?;
-        return Ok((
-            ZeroTouchMember {
-                usable_bytes,
-                payload_len: dev_len,
-                part_uuid,
-            },
-            None,
-        ));
+        return Ok(ZeroTouchMember {
+            usable_bytes,
+            payload_len: dev_len,
+            part_uuid,
+        });
     }
 
     // 2. Whole disk or regular `.img` file carrying a valid GPT with a unique adoptable payload.
@@ -160,23 +148,19 @@ fn probe_zero_touch_member_with_gpt(
         "adopted GPT disk {} payload partition {part_uuid} ({payload_len} B) is smaller than {BLOCK_ALIGN} B",
         path.display()
     );
-    Ok((
-        ZeroTouchMember {
-            usable_bytes,
-            payload_len,
-            part_uuid,
-        },
-        Some((gpt, payload_start)),
-    ))
+    Ok(ZeroTouchMember {
+        usable_bytes,
+        payload_len,
+        part_uuid,
+    })
 }
 
-/// Validated GPT layout plan for a member disk (`Phase A` of create/add),
-/// bound to the planned backing device's [`DeviceKey`] and length.
+/// Validated GPT layout plan for a freshly formatted member disk (`Phase A` of
+/// create/add), bound to the planned backing device's [`DeviceKey`] and length.
 #[derive(Debug, Clone)]
 pub struct PlannedGptMember {
     key: DeviceKey,
     has_config: bool,
-    wrote_gpt: bool,
     pub payload_part_uuid: PayloadPartUuid,
     pub meta_part_uuid: Option<MetaPartUuid>,
     disk_guid: [u8; 16],
@@ -210,110 +194,26 @@ pub(super) fn member_payload_label(role: MemberRole, pool_name: &str) -> String 
     }
 }
 
-/// Plan a member disk's GPT layout without mutating the disk (`Phase A`).
+/// Plan a fresh 1 MiB-aligned GPT layout for a whole member disk without
+/// mutating the disk (`Phase A`): payload partition plus optional 1 MiB tail
+/// metadata partition when `has_config == true`.
 ///
-/// - Fresh (`adopt == false`): formats a 1 MiB-aligned payload partition plus a
-///   tail metadata partition (`1 MiB`) when `has_config == true`, or reserves
-///   `reserve_tail_bytes` headroom when `has_config == false`.
-/// - Adopted (`adopt == true`): locates the unique adoptable payload partition
-///   by type (preserving it verbatim regardless of GPT slot index); when
-///   `has_config == true`, appends a `FERRAID_META_TYPE_GUID` partition in
-///   available GPT slack `>= 8 KiB`; when `has_config == false`, leaves the
-///   partition table completely untouched (supports both whole GPT disks/images
-///   and kernel partition nodes).
+/// Adopted existing data disks (`--keep-existing-data`) and kernel partition
+/// leaves are strictly zero-touch and use [`probe_zero_touch_member`] instead.
 pub fn plan_gpt_member(
     path: &Path,
     backing: BackingRef<'_>,
     role: MemberRole,
-    adopt: bool,
     has_config: bool,
-    reserve_tail_bytes: u64,
     pool_name: &str,
 ) -> Result<PlannedGptMember> {
     let key = backing.key();
     let dev_len = backing.len_bytes();
     let logical_bs = u64::from(backing.logical_bs());
-    let is_part = backing.is_partition();
-
-    if adopt {
-        ensure!(
-            role == MemberRole::Data,
-            "cannot adopt existing filesystem on a parity disk ({})",
-            path.display()
-        );
-        if is_part {
-            ensure!(
-                !has_config,
-                "cannot append a ferraid config partition onto kernel partition node {}; \
-                 pass the whole disk or use --config-placement parity / host",
-                path.display()
-            );
-        }
-
-        let (probed, existing_gpt) = probe_zero_touch_member_with_gpt(path, backing)?;
-        let (payload_start, tl, existing) = match existing_gpt {
-            Some((gpt, start)) => (start, gpt.logical_bs, Some(gpt)),
-            None => (0, logical_bs, None),
-        };
-
-        if !has_config {
-            return Ok(PlannedGptMember {
-                key,
-                has_config: false,
-                wrote_gpt: false,
-                payload_part_uuid: probed.part_uuid,
-                meta_part_uuid: None,
-                disk_guid: [0u8; 16],
-                specs: Vec::new(),
-                dev_len,
-                logical_bs: tl,
-                payload_start,
-                payload_len: probed.payload_len,
-                meta_len: 0,
-                usable_bytes: probed.usable_bytes,
-            });
-        }
-
-        let existing = existing.expect("non-partition adopt must yield parsed GPT");
-        let appended = plan_append_meta_partition(&existing, pool_name).with_context(|| {
-            format!(
-                "plan metadata partition append for existing disk ({})",
-                path.display()
-            )
-        })?;
-        let meta_part_uuid = appended.meta.meta_part_uuid().ok_or_else(|| {
-            anyhow::anyhow!(
-                "planned metadata partition on {} has invalid type or all-zero PARTUUID",
-                path.display()
-            )
-        })?;
-        let meta_len = appended.meta.len_bytes(tl);
-        ensure!(
-            meta_len >= CONFIG_MIN_BYTES,
-            "data disk ({}) metadata partition ({meta_len} B) smaller than {CONFIG_MIN_BYTES} B",
-            path.display()
-        );
-        return Ok(PlannedGptMember {
-            key,
-            has_config: true,
-            wrote_gpt: true,
-            payload_part_uuid: probed.part_uuid,
-            meta_part_uuid: Some(meta_part_uuid),
-            disk_guid: existing.disk_guid,
-            specs: appended.all_partitions,
-            dev_len,
-            logical_bs: tl,
-            payload_start,
-            payload_len: probed.payload_len,
-            meta_len,
-            usable_bytes: probed.usable_bytes,
-        });
-    }
-
     ensure!(
-        !is_part,
+        !backing.is_partition(),
         "fresh member formatting requires a whole disk, not partition node {} \
-         (pass --keep-existing-data to adopt a partition under --config-placement parity / host)",
+         (pass --keep-existing-data to adopt a data partition, or --host-only-config for partition-leaf arrays)",
         path.display()
     );
 
@@ -325,7 +225,6 @@ pub fn plan_gpt_member(
         &payload_label,
         pool_name,
         has_config,
-        reserve_tail_bytes,
     )
     .with_context(|| format!("plan GPT for disk ({})", path.display()))?;
     let payload_part_uuid = planned.payload.payload_part_uuid().ok_or_else(|| {
@@ -358,7 +257,6 @@ pub fn plan_gpt_member(
     Ok(PlannedGptMember {
         key,
         has_config,
-        wrote_gpt: true,
         payload_part_uuid,
         meta_part_uuid,
         disk_guid: generate_gpt_uuid()?,
@@ -424,9 +322,9 @@ pub(super) fn write_and_lookup_member_gpt(w: MemberGptWrite<'_>) -> Result<Writt
     })
 }
 
-/// Write a previously planned GPT layout (`write_gpt_layout` + `BLKRRPART`) if
-/// modified, and open/slice the metadata partition when `has_config == true`
-/// (`Phase B`). Locates both partitions strictly by their planned GUIDs.
+/// Write a previously planned GPT layout (`write_gpt_layout` + `BLKRRPART`) and
+/// open/slice the metadata partition when `has_config == true` (`Phase B`).
+/// Locates both partitions strictly by their planned GUIDs.
 ///
 /// Compile-time gated on `&ExclusiveBacking<ReadWrite>`.
 pub fn commit_gpt_member(
@@ -448,21 +346,6 @@ pub fn commit_gpt_member(
         backing.len_bytes(),
         plan.dev_len
     );
-
-    if !plan.wrote_gpt {
-        return Ok(FormattedMember {
-            part_uuid: plan.payload_part_uuid,
-            meta_part_uuid: None,
-            has_config: false,
-            payload_start: plan.payload_start,
-            payload_len: plan.payload_len,
-            meta_start: None,
-            meta_len: None,
-            usable_bytes: plan.usable_bytes,
-            meta_slice: None,
-            wrote_block_gpt: false,
-        });
-    }
 
     let lock_file = backing.as_file();
     let wrote_block_gpt = backing.is_block();

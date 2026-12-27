@@ -24,15 +24,6 @@ use ferraid_datapath::disk::planner::{PlanError, check_confirmations};
 
 // ---- Clap value parsers (direct domain types, zero mirror enums; `S8`) ----
 
-fn config_placement_parser() -> impl clap::builder::TypedValueParser<Value = ConfigPlacement> {
-    PossibleValuesParser::new(["all", "parity", "host"]).map(|s| match s.as_str() {
-        "all" => ConfigPlacement::All,
-        "parity" => ConfigPlacement::Parity,
-        "host" => ConfigPlacement::Host,
-        _ => unreachable!(),
-    })
-}
-
 fn job_kind_parser() -> impl clap::builder::TypedValueParser<Value = OpKind> {
     PossibleValuesParser::new(["scrub", "verify", "rebuild"]).map(|s| match s.as_str() {
         "scrub" => OpKind::Scrub,
@@ -130,13 +121,13 @@ impl ServeArgs {
         self,
         pool: String,
         run_dir: Option<PathBuf>,
-        host_config_dirs: Vec<PathBuf>,
+        host_config_dir: Option<PathBuf>,
     ) -> PoolServiceConfig {
         PoolServiceConfig {
             pool,
             required_guid: None,
             run_dir,
-            host_config_dirs,
+            host_config_dir,
             by_ferraid_dir: self.by_ferraid_dir,
             devices: self.device,
             scan_dir: self.scan_dir,
@@ -172,11 +163,11 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub run_dir: Option<PathBuf>,
 
-    /// Equal host config store base directory (repeatable; stores
+    /// Override host config store base directory (stores
     /// `<dir>/<pool_guid>/config.img`; defaults to $FERRAID_VAR_DIR/pools or
     /// /var/lib/ferraid/pools).
     #[arg(long = "host-config-dir", global = true)]
-    pub host_config_dirs: Vec<PathBuf>,
+    pub host_config_dir: Option<PathBuf>,
 
     #[command(flatten)]
     pub output: OutputArgs,
@@ -358,7 +349,7 @@ pub enum PoolCommand {
         scan_disks: bool,
     },
 
-    /// Initialize a new pool (defaults to `--config-placement all`).
+    /// Initialize a new pool (defaults to on-disk Partition 2 + host config).
     #[command(after_help = DISK_DISCOVERY_HELP)]
     Create {
         /// Pool name (`[A-Za-z0-9][A-Za-z0-9._-]{0,62}`).
@@ -369,9 +360,9 @@ pub enum PoolCommand {
         /// Parity disk device path (repeatable; order defines parity-0, parity-1, ...).
         #[arg(long, required = true)]
         parity: Vec<PathBuf>,
-        /// Config replica placement policy (`all`, `parity`, or `host`; default: `all`).
-        #[arg(long, value_parser = config_placement_parser(), default_value = "all")]
-        config_placement: ConfigPlacement,
+        /// Store config only on the host (`config.img`) with zero Partition 2 replicas on disks.
+        #[arg(long)]
+        host_only_config: bool,
         /// Directory for external write-intent logs (`intent_p*.img`).
         #[arg(long)]
         intent_log_dir: Option<PathBuf>,
@@ -381,7 +372,7 @@ pub enum PoolCommand {
         /// Write-intent dirty-region size in bytes.
         #[arg(long, default_value_t = DEFAULT_REGION_SIZE)]
         region_size: u64,
-        /// Keep existing data on pre-populated data disks.
+        /// Keep existing data on pre-populated data disks (strictly zero-touch).
         #[arg(long, conflicts_with = "force")]
         keep_existing_data: bool,
         /// Overwrite existing foreign signatures on target disks.
@@ -430,7 +421,7 @@ pub enum PoolCommand {
         confirm: ConfirmArgs,
     },
 
-    /// Offline 2PC `ConfigMirror` fork / roll-forward repair helper.
+    /// Offline `ConfigMirror` roll-forward / conflict-resolution repair helper.
     Recover {
         /// Pool name or unique GUID prefix.
         pool: String,
@@ -440,6 +431,11 @@ pub enum PoolCommand {
         /// Directory to scan for member devices.
         #[arg(long)]
         scan_dir: Option<PathBuf>,
+        /// Bypass consensus and force-adopt the specified replica (`data-0`/`parity-0`,
+        /// `host`/`host:0`/`config.img`, `disk:<uuid>`, UUID, or device path) to resolve
+        /// split-brain or active-replica lag >= 2.
+        #[arg(long, value_name = "TARGET")]
+        accept_replica: Option<String>,
         #[command(flatten)]
         confirm: ConfirmArgs,
     },
@@ -697,16 +693,9 @@ fn dispatch_job_control(
     action: JobAction,
     output: OutputArgs,
     run_dir: Option<&Path>,
-    host_config_dirs: &[PathBuf],
+    host_config_dir: Option<&Path>,
 ) -> Result<CommandOutcome> {
-    crate::cli_control::cmd_job_control(
-        pool,
-        job,
-        action,
-        output.style(),
-        run_dir,
-        host_config_dirs,
-    )
+    crate::cli_control::cmd_job_control(pool, job, action, output.style(), run_dir, host_config_dir)
 }
 
 /// Route a parsed `ferraid` command line and return a structured
@@ -729,7 +718,7 @@ fn dispatch_inner(
     job_poll_interval: Option<std::time::Duration>,
 ) -> Result<CommandOutcome> {
     let run_dir = cli.run_dir;
-    let host_config_dirs = cli.host_config_dirs;
+    let host_config_dir = cli.host_config_dir;
     let output = cli.output;
 
     match cli.command {
@@ -746,7 +735,7 @@ fn dispatch_inner(
             output.color,
             scan_dir.as_deref(),
             run_dir.as_deref(),
-            &host_config_dirs,
+            host_config_dir.as_deref(),
         ),
         Command::Top { pool, interval } => {
             let class = crate::cli_control::cmd_top(
@@ -756,7 +745,7 @@ fn dispatch_inner(
                 output.color,
                 output.json,
                 run_dir.as_deref(),
-                &host_config_dirs,
+                host_config_dir.as_deref(),
             )?;
             Ok(CommandOutcome::AlreadyEmitted(class))
         }
@@ -773,14 +762,14 @@ fn dispatch_inner(
             output.json,
             output.style(),
             run_dir.as_deref(),
-            &host_config_dirs,
+            host_config_dir.as_deref(),
         ),
         Command::Up {
             pool,
             foreground,
             serve,
         } => crate::cli_daemon::cmd_up(
-            serve.into_service_config(pool, run_dir, host_config_dirs),
+            serve.into_service_config(pool, run_dir, host_config_dir),
             foreground,
             output.json,
         ),
@@ -794,7 +783,7 @@ fn dispatch_inner(
             force,
             timeout,
             run_dir.as_deref(),
-            &host_config_dirs,
+            host_config_dir.as_deref(),
             by_ferraid_dir.as_deref(),
             output.json,
             output.style(),
@@ -811,7 +800,7 @@ fn dispatch_inner(
                 output.json,
                 output.style(),
                 run_dir.as_deref(),
-                &host_config_dirs,
+                host_config_dir.as_deref(),
                 iv,
             ),
             None => crate::cli_control::cmd_scrub(
@@ -821,7 +810,7 @@ fn dispatch_inner(
                 output.json,
                 output.style(),
                 run_dir.as_deref(),
-                &host_config_dirs,
+                host_config_dir.as_deref(),
             ),
         },
         Command::Cancel { pool, job } => dispatch_job_control(
@@ -830,7 +819,7 @@ fn dispatch_inner(
             JobAction::Cancel,
             output,
             run_dir.as_deref(),
-            &host_config_dirs,
+            host_config_dir.as_deref(),
         ),
         Command::Pause { pool, job } => dispatch_job_control(
             &pool,
@@ -838,7 +827,7 @@ fn dispatch_inner(
             JobAction::Pause,
             output,
             run_dir.as_deref(),
-            &host_config_dirs,
+            host_config_dir.as_deref(),
         ),
         Command::Resume { pool, job } => dispatch_job_control(
             &pool,
@@ -846,11 +835,11 @@ fn dispatch_inner(
             JobAction::Resume,
             output,
             run_dir.as_deref(),
-            &host_config_dirs,
+            host_config_dir.as_deref(),
         ),
         Command::Serve { pool_guid, serve } => crate::cli_daemon::cmd_serve(
             pool_guid,
-            serve.into_service_config(pool_guid.to_hex(), run_dir, host_config_dirs),
+            serve.into_service_config(pool_guid.to_hex(), run_dir, host_config_dir),
         ),
         Command::Pool { action } => match action {
             PoolCommand::List {
@@ -859,7 +848,7 @@ fn dispatch_inner(
             } => crate::cli_control::cmd_pool_list(
                 scan_dir.as_deref(),
                 run_dir.as_deref(),
-                &host_config_dirs,
+                host_config_dir.as_deref(),
                 scan_disks,
                 output.style(),
             ),
@@ -867,7 +856,7 @@ fn dispatch_inner(
                 pool,
                 data,
                 parity,
-                config_placement,
+                host_only_config,
                 intent_log_dir,
                 granule_size,
                 region_size,
@@ -875,6 +864,11 @@ fn dispatch_inner(
                 force,
                 confirm,
             } => {
+                let config_placement = if host_only_config {
+                    ConfigPlacement::Host
+                } else {
+                    ConfigPlacement::OnDisk
+                };
                 let data_init = if keep_existing_data {
                     DataInitMode::Adopt
                 } else {
@@ -884,7 +878,7 @@ fn dispatch_inner(
                     config_placement,
                     data_init,
                     force,
-                    host_config_dirs,
+                    host_config_dir,
                     intent_log_dir,
                     ..Default::default()
                 };
@@ -913,7 +907,7 @@ fn dispatch_inner(
                 trust_existing_parity,
                 rename.as_deref(),
                 force,
-                &host_config_dirs,
+                host_config_dir.as_deref(),
                 run_dir.as_deref(),
                 confirm.into_confirm(output),
             ),
@@ -929,20 +923,22 @@ fn dispatch_inner(
                 &device,
                 scan_dir,
                 run_dir.as_deref(),
-                &host_config_dirs,
+                host_config_dir.as_deref(),
                 confirm.into_confirm(output),
             ),
             PoolCommand::Recover {
                 pool,
                 device,
                 scan_dir,
+                accept_replica,
                 confirm,
             } => crate::cli_offline::cmd_pool_recover(
                 &pool,
                 &device,
                 scan_dir,
+                accept_replica,
                 run_dir.as_deref(),
-                &host_config_dirs,
+                host_config_dir.as_deref(),
                 confirm.into_confirm(output),
             ),
         },
@@ -956,7 +952,7 @@ fn dispatch_inner(
                 &disk,
                 confirm.into_confirm(output),
                 run_dir.as_deref(),
-                &host_config_dirs,
+                host_config_dir.as_deref(),
             ),
             DiskCommand::Replace {
                 pool,
@@ -974,7 +970,7 @@ fn dispatch_inner(
                     force,
                     confirm.into_confirm(output),
                     run_dir.as_deref(),
-                    &host_config_dirs,
+                    host_config_dir.as_deref(),
                     iv,
                 ),
                 None => crate::cli_control::cmd_disk_replace(
@@ -985,7 +981,7 @@ fn dispatch_inner(
                     force,
                     confirm.into_confirm(output),
                     run_dir.as_deref(),
-                    &host_config_dirs,
+                    host_config_dir.as_deref(),
                 ),
             },
             DiskCommand::Reattach {
@@ -1000,7 +996,7 @@ fn dispatch_inner(
                     no_wait,
                     confirm.into_confirm(output),
                     run_dir.as_deref(),
-                    &host_config_dirs,
+                    host_config_dir.as_deref(),
                     iv,
                 ),
                 None => crate::cli_control::cmd_disk_reattach(
@@ -1009,7 +1005,7 @@ fn dispatch_inner(
                     no_wait,
                     confirm.into_confirm(output),
                     run_dir.as_deref(),
-                    &host_config_dirs,
+                    host_config_dir.as_deref(),
                 ),
             },
             DiskCommand::Add {
@@ -1030,7 +1026,7 @@ fn dispatch_inner(
                 let opts = ferraid_control::admin::pool_admin::AddOptions {
                     data_init,
                     force,
-                    host_config_dirs,
+                    host_config_dir,
                     intent_log_dir,
                     run_dir: run_dir.clone(),
                 };
@@ -1054,7 +1050,7 @@ fn dispatch_inner(
                 confirm,
             } => {
                 let opts = ferraid_control::admin::pool_admin::RemoveOptions {
-                    host_config_dirs,
+                    host_config_dir,
                     intent_log_dir,
                     run_dir: run_dir.clone(),
                 };
@@ -1079,7 +1075,7 @@ fn dispatch_inner(
                 &confirm_pool,
                 force,
                 run_dir.as_deref(),
-                &host_config_dirs,
+                host_config_dir.as_deref(),
                 confirm.into_confirm(output),
             ),
             DiskCommand::Rebind {
@@ -1096,7 +1092,7 @@ fn dispatch_inner(
                 &device,
                 force,
                 run_dir.as_deref(),
-                &host_config_dirs,
+                host_config_dir.as_deref(),
                 confirm.into_confirm(output),
             ),
         },
@@ -1108,7 +1104,7 @@ fn dispatch_inner(
             &target,
             &device,
             scan_dir.as_deref(),
-            &host_config_dirs,
+            host_config_dir.as_deref(),
             output.style(),
         ),
         Command::Systemd { action } => match action {
@@ -1186,7 +1182,7 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
-    fn parse_pool_create_defaults_to_gpt_and_supports_locked_flags() {
+    fn parse_pool_create_defaults_to_on_disk_and_supports_locked_flags() {
         let cli = Cli::try_parse_from([
             "ferraid",
             "pool",
@@ -1198,8 +1194,6 @@ mod tests {
             "/dev/sdb",
             "--host-config-dir",
             "/mnt/usb",
-            "--host-config-dir",
-            "/mnt/nas",
             "--keep-existing-data",
             "--intent-log-dir",
             "/mnt/nvme/intents",
@@ -1207,16 +1201,13 @@ mod tests {
             "--yes",
         ])
         .unwrap();
-        assert_eq!(
-            cli.host_config_dirs,
-            vec![PathBuf::from("/mnt/usb"), PathBuf::from("/mnt/nas")]
-        );
+        assert_eq!(cli.host_config_dir, Some(PathBuf::from("/mnt/usb")));
         match cli.command {
             Command::Pool {
                 action:
                     PoolCommand::Create {
                         pool,
-                        config_placement,
+                        host_only_config,
                         keep_existing_data,
                         force,
                         intent_log_dir,
@@ -1225,7 +1216,7 @@ mod tests {
                     },
             } => {
                 assert_eq!(pool, "tank");
-                assert_eq!(config_placement, ConfigPlacement::All);
+                assert!(!host_only_config);
                 assert!(keep_existing_data && !force && dry_run && yes);
                 assert_eq!(intent_log_dir, Some(PathBuf::from("/mnt/nvme/intents")));
             }
@@ -1262,37 +1253,13 @@ mod tests {
             .is_err()
         );
 
-        // `--config-placement parity` and `--config-placement host` parse cleanly.
-        let par = Cli::try_parse_from([
-            "ferraid",
-            "pool",
-            "create",
-            "parpool",
-            "--config-placement",
-            "parity",
-            "--data",
-            "/dev/sda",
-            "--parity",
-            "/dev/sdb",
-        ])
-        .unwrap();
-        assert!(matches!(
-            par.command,
-            Command::Pool {
-                action: PoolCommand::Create {
-                    config_placement: ConfigPlacement::Parity,
-                    ..
-                }
-            }
-        ));
-
+        // `--host-only-config` parses cleanly.
         let host = Cli::try_parse_from([
             "ferraid",
             "pool",
             "create",
             "extpool",
-            "--config-placement",
-            "host",
+            "--host-only-config",
             "--data",
             "/dev/sda",
             "--parity",
@@ -1305,14 +1272,64 @@ mod tests {
             host.command,
             Command::Pool {
                 action: PoolCommand::Create {
-                    config_placement: ConfigPlacement::Host,
+                    host_only_config: true,
                     ..
                 }
             }
         ));
 
-        // Legacy flags are rejected cleanly.
+        // `pool recover --accept-replica <target>` parses cleanly.
+        let rec = Cli::try_parse_from([
+            "ferraid",
+            "pool",
+            "recover",
+            "tank",
+            "--accept-replica",
+            "data-0",
+            "--yes",
+        ])
+        .unwrap();
+        assert!(matches!(
+            rec.command,
+            Command::Pool {
+                action: PoolCommand::Recover {
+                    ref pool,
+                    accept_replica: Some(ref target),
+                    confirm: ConfirmArgs { yes: true, .. },
+                    ..
+                }
+            } if pool == "tank" && target == "data-0"
+        ));
+
+        // Legacy & removed flags (including `--config-placement` and repeatable
+        // `--host-config-dir`) are rejected cleanly.
         for bad in [
+            vec![
+                "ferraid",
+                "pool",
+                "create",
+                "t",
+                "--config-placement",
+                "all",
+                "--data",
+                "/dev/sda",
+                "--parity",
+                "/dev/sdb",
+            ],
+            vec![
+                "ferraid",
+                "pool",
+                "create",
+                "t",
+                "--host-config-dir",
+                "/mnt/a",
+                "--host-config-dir",
+                "/mnt/b",
+                "--data",
+                "/dev/sda",
+                "--parity",
+                "/dev/sdb",
+            ],
             vec![
                 "ferraid", "pool", "create", "t", "--data", "/dev/sda", "--parity", "/dev/sdb",
                 "--mode", "gpt",
@@ -1422,7 +1439,7 @@ mod tests {
             "--json",
         ])
         .unwrap();
-        assert_eq!(ic.host_config_dirs, vec![PathBuf::from("/mnt/usb")]);
+        assert_eq!(ic.host_config_dir, Some(PathBuf::from("/mnt/usb")));
         assert!(ic.output.json);
         assert!(matches!(
             ic.command,
@@ -1448,16 +1465,11 @@ mod tests {
             "fail-writes",
             "--host-config-dir",
             "/mnt/usb",
-            "--host-config-dir",
-            "/mnt/nas",
             "--run-dir",
             "/tmp/r",
         ])
         .unwrap();
-        assert_eq!(
-            up_cli.host_config_dirs,
-            vec![PathBuf::from("/mnt/usb"), PathBuf::from("/mnt/nas")]
-        );
+        assert_eq!(up_cli.host_config_dir, Some(PathBuf::from("/mnt/usb")));
         assert!(up_cli.output.json);
         assert!(matches!(
             up_cli.command,
@@ -1483,7 +1495,7 @@ mod tests {
             "/mnt/usb",
         ])
         .unwrap();
-        assert_eq!(serve_cli.host_config_dirs, vec![PathBuf::from("/mnt/usb")]);
+        assert_eq!(serve_cli.host_config_dir, Some(PathBuf::from("/mnt/usb")));
         assert!(matches!(
             serve_cli.command,
             Command::Serve {

@@ -14,13 +14,13 @@
 //!    backing devices (`LoopDev::attach_4k` + `DmLogWrites::create_4k`) across
 //!    `ExactBarrier` and `RandomSubsetWithTorn512B`.
 //! 3. [`dm_gpt_adopt_crash_consistency_via_log_writes`] — records
-//!    `ferraid pool create --keep-existing-data --config-placement all` onto a
-//!    pre-populated XFS GPT disk through `dm-log-writes`, verifies the Backup /
-//!    Primary `sync_data()` barrier yields `>= 2` distinct flush epochs, and
-//!    replays EVERY epoch under `ExactBarrier` and `RandomSubsetWithTorn512B`,
-//!    verifying both `read_gpt` and the Linux kernel EFI partition parser
-//!    (`LoopDev::attach_partscan`) preserve Partition 1 and `adopted.bin`
-//!    verbatim.
+//!    `ferraid pool create --keep-existing-data` (default on-disk placement)
+//!    onto a pre-populated XFS GPT disk through `dm-log-writes`, proving
+//!    strict zero-touch on `d0` (zero writes/discards logged to `d0`,
+//!    byte-for-byte identical image, single-partition GPT unchanged with no
+//!    Partition 2 appended, `data-0` recorded with `meta_part_uuid = None`
+//!    while `parity-0` carries Partition 2), and verifying Partition 1 mounts
+//!    cleanly via the kernel EFI parser with `adopted.bin` verbatim.
 //! 4. [`dm_hung_drive_liveness_and_timeout_degrade`] — suspends a data disk
 //!    (`d1`) and a parity disk (`p0`) via `dmsetup suspend --noflush --nolockfs`
 //!    to simulate a hung drive / SCSI timeout, proving sibling write/read
@@ -45,10 +45,12 @@ use ferraid_control::control::ipc;
 use ferraid_core::array::{DiskHealth, OpKind};
 use ferraid_core::blockdev::AlignedBuf;
 use ferraid_core::layout::DEFAULT_GRANULE_SIZE;
-use ferraid_core::meta::MemberState;
+use ferraid_core::meta::{ConfigPlacement, MemberRole, MemberState};
 use ferraid_datapath::disk::gpt::{
-    GptPartition, LINUX_FILESYSTEM_TYPE_GUID_BYTES, generate_gpt_uuid, read_gpt, write_gpt_layout,
+    FERRAID_META_TYPE_GUID_BYTES, GptPartition, LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+    generate_gpt_uuid, read_gpt, write_gpt_layout,
 };
+use ferraid_datapath::disk::host_config::{CONFIG_IMG_FILENAME, read_verified_config_img};
 use ferraid_proto::rpc::{RpcRequest, RpcResponse};
 use ferraid_test::array_rig::{create_sized_file, data_backing_len};
 use ferraid_test::fs::{
@@ -63,7 +65,7 @@ use ferraid_test::harness::{
 };
 use ferraid_test::log_writes::{
     CrashMode, DmLogWrites, LogEntryKind, ParsedLog, copy_sparse, count_volatile_epochs,
-    replay_crash_state, replay_epoch_crash_state,
+    replay_crash_state,
 };
 use rand::{Rng, RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -313,8 +315,6 @@ fn run_log_writes_crash_suite(use_4kn: bool, modes: &[CrashMode]) -> Result<()> 
                 os("create"),
                 os(pool_name),
                 os("--yes"),
-                os("--config-placement"),
-                os("all"),
                 os("--data"),
                 boot_devs[0].as_os_str(),
                 os("--data"),
@@ -751,7 +751,7 @@ fn dm_log_writes_4kn_crash_consistency() -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// Test 3: GPT --keep-existing-data adoption crash consistency via dm-log-writes
+// Test 3: GPT --keep-existing-data strict zero-touch verification via dm-log-writes
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -780,8 +780,8 @@ fn dm_gpt_adopt_crash_consistency_via_log_writes() -> Result<()> {
     create_sized_file(&d0_img, disk_bytes)?;
     create_sized_file(&p0_img, disk_bytes)?;
 
-    // Single GPT Partition 1 leaving >= 4 MiB trailing free space for Partition 2
-    // append during `--keep-existing-data --config-placement all`.
+    // Single GPT Partition 1 leaving >= 4 MiB trailing free space so we also
+    // prove Option 3B strictly never appends Partition 2 even when space exists.
     let p1_start: u64 = 1 << 20;
     let backup_end = (disk_bytes / lbs - 34) * lbs;
     let p1_end = ((backup_end - (4 << 20)) / (1 << 20)) * (1 << 20);
@@ -823,8 +823,9 @@ fn dm_gpt_adopt_crash_consistency_via_log_writes() -> Result<()> {
 
     let d0_base = scratch.path().join("d0.base");
     copy_sparse(&d0_img, &d0_base).context("snapshot d0.base before adoption")?;
+    let d0_base_sha = file_sha256_hex(&d0_base)?;
 
-    let (orig_p1_lbas, orig_p1_uuid) = {
+    let (orig_disk_guid, orig_p1_lbas, orig_p1_uuid) = {
         let f = File::open(&d0_base)
             .with_context(|| format!("open {} for read_gpt", d0_base.display()))?;
         let table = read_gpt(&f, disk_bytes, lbs)?
@@ -834,10 +835,10 @@ fn dm_gpt_adopt_crash_consistency_via_log_writes() -> Result<()> {
             .iter()
             .find(|p| p.part_num == 1)
             .context("d0.base GPT missing Partition 1")?;
-        ((p1.first_lba, p1.last_lba), p1.part_uuid)
+        (table.disk_guid, (p1.first_lba, p1.last_lba), p1.part_uuid)
     };
 
-    // Record `ferraid pool create --keep-existing-data --config-placement all` on d0.
+    // Record `ferraid pool create --keep-existing-data` (default on-disk placement) on d0.
     let d0_log = scratch.path().join("d0_adopt.log");
     create_sized_file(&d0_log, 64 << 20)?;
 
@@ -855,8 +856,6 @@ fn dm_gpt_adopt_crash_consistency_via_log_writes() -> Result<()> {
                 os("adoptpool"),
                 os("--yes"),
                 os("--keep-existing-data"),
-                os("--config-placement"),
-                os("all"),
                 os("--data"),
                 lw_d0.path().as_os_str(),
                 os("--parity"),
@@ -870,93 +869,113 @@ fn dm_gpt_adopt_crash_consistency_via_log_writes() -> Result<()> {
         lw_d0.finish()?
     };
 
-    // Backing images are no longer needed once the write log is finalized.
-    for img in [&d0_img, &p0_img] {
-        std::fs::remove_file(img)
-            .with_context(|| format!("remove adoption backing image {}", img.display()))?;
-    }
-
     let log = ParsedLog::parse(&d0_log_path)?;
-    let num_epochs = count_volatile_epochs(&log, 0)?;
+    let mutating_entries: Vec<_> = log
+        .entries()
+        .iter()
+        .filter(|e| matches!(e.kind, LogEntryKind::Write { .. } | LogEntryKind::Discard))
+        .collect();
     log::info!(
-        "dm-log-writes GPT adopt: total={} entries, num_epochs={num_epochs}",
-        log.entries().len()
+        "dm-log-writes GPT adopt (zero-touch): total={} entries, mutating={}",
+        log.entries().len(),
+        mutating_entries.len()
     );
     ensure!(
-        num_epochs >= 2,
-        "GPT adoption expected >= 2 volatile flush epochs (Backup GPT sync_data barrier before Primary GPT), got {num_epochs} (total entries={})",
+        mutating_entries.is_empty(),
+        "zero-touch --keep-existing-data must issue ZERO writes/discards to adopted data disk d0, observed {} mutating log entries (total entries={})",
+        mutating_entries.len(),
         log.entries().len()
     );
 
-    let replay_modes = [CrashMode::ExactBarrier, CrashMode::RandomSubsetWithTorn512B];
-    for ep in 0..num_epochs {
-        for (m_idx, mode) in replay_modes.into_iter().enumerate() {
-            let iter_dir = tempfile::Builder::new()
-                .prefix(&format!("adopt_ep{ep}_m{m_idx}_"))
-                .tempdir_in(scratch.path())
-                .context("create per-epoch adoption replay dir")?;
-            let replay_img = iter_dir.path().join("replay.img");
-            let seed = 0xAD09_0000_0000_0000u64 ^ ((ep as u64) << 8) ^ (m_idx as u64);
-            let mut rng = ChaCha8Rng::seed_from_u64(seed);
-            let stats =
-                replay_epoch_crash_state(&d0_base, &replay_img, &log, 0, ep, mode, &mut rng)?;
-            log::info!("adopt replay ep={ep} mode={mode:?}: {stats:?}");
+    // Adopted disk image must be byte-for-byte identical to pre-adoption snapshot.
+    let d0_after_sha = file_sha256_hex(&d0_img)?;
+    ensure!(
+        d0_after_sha == d0_base_sha,
+        "adopted data disk d0 bytes changed (after={d0_after_sha}, before={d0_base_sha})"
+    );
 
-            {
-                let f = File::open(&replay_img)
-                    .with_context(|| format!("open {} for read_gpt", replay_img.display()))?;
-                let table = read_gpt(&f, disk_bytes, lbs)
-                    .with_context(|| format!("read_gpt ep={ep} mode={mode:?}"))?
-                    .with_context(|| {
-                        format!(
-                            "ep={ep} mode={mode:?}: read_gpt returned None (both Primary and Backup GPT invalid)"
-                        )
-                    })?;
-                let p1 = table
-                    .partitions
-                    .iter()
-                    .find(|p| p.part_num == 1)
-                    .with_context(|| format!("ep={ep} mode={mode:?}: GPT missing Partition 1"))?;
-                ensure!(
-                    (p1.first_lba, p1.last_lba) == orig_p1_lbas,
-                    "ep={ep} mode={mode:?}: Partition 1 LBA range changed ({}..={} != {}..={})",
-                    p1.first_lba,
-                    p1.last_lba,
-                    orig_p1_lbas.0,
-                    orig_p1_lbas.1,
-                );
-                ensure!(
-                    p1.part_uuid == orig_p1_uuid,
-                    "ep={ep} mode={mode:?}: Partition 1 PARTUUID changed"
-                );
-            }
-
-            // Exercise the real Linux kernel EFI partition parser and RO XFS mount.
-            let rl = LoopDev::attach_partscan(&replay_img)
-                .with_context(|| format!("ep={ep} mode={mode:?}: attach_partscan"))?;
-            let p1_dev = rl.wait_part(1).with_context(|| {
-                format!("ep={ep} mode={mode:?}: kernel EFI parser did not expose Partition 1")
-            })?;
-            let mp = iter_dir.path().join("mp");
-            std::fs::create_dir_all(&mp)?;
-            {
-                let mnt = mount_ro_norecovery(&p1_dev, &mp)
-                    .with_context(|| format!("ep={ep} mode={mode:?}: mount_ro_norecovery p1"))?;
-                let adopted = mnt.path().join("adopted.bin");
-                ensure!(
-                    adopted.exists(),
-                    "ep={ep} mode={mode:?}: adopted.bin missing on Partition 1"
-                );
-                let actual_sha = file_sha256_hex(&adopted)?;
-                ensure!(
-                    actual_sha == expected_sha,
-                    "ep={ep} mode={mode:?}: adopted.bin SHA-256 mismatch (got {actual_sha}, expected {expected_sha})"
-                );
-                mnt.unmount()?;
-            }
-            drop(rl);
-        }
+    // GPT on d0 must still have ONLY Partition 1 (no Partition 2 appended).
+    {
+        let f = File::open(&d0_img)
+            .with_context(|| format!("open {} for post-adopt read_gpt", d0_img.display()))?;
+        let table = read_gpt(&f, disk_bytes, lbs)?
+            .context("expected valid GPT on d0 after zero-touch adoption")?;
+        ensure!(
+            table.disk_guid == orig_disk_guid,
+            "adopted data disk DiskGUID changed"
+        );
+        ensure!(
+            table.partitions.len() == 1,
+            "zero-touch adopted disk must still have exactly 1 partition, got {}",
+            table.partitions.len()
+        );
+        ensure!(
+            table.find_by_type(&FERRAID_META_TYPE_GUID_BYTES).is_empty(),
+            "zero-touch adopted disk must NOT have Partition 2 appended"
+        );
+        let p1 = &table.partitions[0];
+        ensure!(
+            p1.part_num == 1 && (p1.first_lba, p1.last_lba) == orig_p1_lbas,
+            "Partition 1 LBA range changed"
+        );
+        ensure!(p1.part_uuid == orig_p1_uuid, "Partition 1 PARTUUID changed");
     }
+
+    // Host config.img must record OnDisk placement with data-0 meta_part_uuid=None
+    // and parity-0 meta_part_uuid=Some(_).
+    let pool_dir = std::fs::read_dir(&host_dir)?
+        .filter_map(|e| e.ok())
+        .find(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        .context("missing pool subdir under host_dir")?
+        .path();
+    let cfg = read_verified_config_img(&pool_dir.join(CONFIG_IMG_FILENAME))
+        .context("verified host config.img missing after adoption")?;
+    ensure!(
+        cfg.meta.config_placement == ConfigPlacement::OnDisk,
+        "expected ConfigPlacement::OnDisk, got {:?}",
+        cfg.meta.config_placement
+    );
+    let data0 = cfg
+        .meta
+        .members
+        .iter()
+        .find(|m| m.role() == MemberRole::Data)
+        .context("missing data member in host config")?;
+    let parity0 = cfg
+        .meta
+        .members
+        .iter()
+        .find(|m| m.role() == MemberRole::Parity)
+        .context("missing parity member in host config")?;
+    ensure!(
+        data0.meta_part_uuid.is_none(),
+        "zero-touch adopted data-0 must have meta_part_uuid == None, got {:?}",
+        data0.meta_part_uuid
+    );
+    ensure!(
+        parity0.meta_part_uuid.is_some(),
+        "parity-0 must carry Partition 2 ConfigPage under ConfigPlacement::OnDisk"
+    );
+
+    // Exercise the real Linux kernel EFI partition parser and RO XFS mount on d0.
+    let rl = LoopDev::attach_partscan(&d0_img).context("attach_partscan post-adopt d0")?;
+    let p1_dev = rl
+        .wait_part(1)
+        .context("kernel EFI parser did not expose Partition 1")?;
+    let mp = scratch.path().join("adopt_verify_mp");
+    std::fs::create_dir_all(&mp)?;
+    {
+        let mnt = mount_ro_norecovery(&p1_dev, &mp).context("mount_ro_norecovery p1")?;
+        let adopted = mnt.path().join("adopted.bin");
+        ensure!(adopted.exists(), "adopted.bin missing on Partition 1");
+        let actual_sha = file_sha256_hex(&adopted)?;
+        ensure!(
+            actual_sha == expected_sha,
+            "adopted.bin SHA-256 mismatch (got {actual_sha}, expected {expected_sha})"
+        );
+        mnt.unmount()?;
+    }
+    drop(rl);
 
     Ok(())
 }
@@ -1030,8 +1049,6 @@ impl DmLinearArray {
                 os("create"),
                 os(pool_name),
                 os("--yes"),
-                os("--config-placement"),
-                os("all"),
                 os("--data"),
                 d0_path.as_os_str(),
                 os("--data"),
@@ -1444,14 +1461,8 @@ fn dm_multidisk_high_qd_uring_backpressure() -> Result<()> {
     }
 
     let devices: Vec<PathBuf> = loops.iter().map(|l| l.path().to_path_buf()).collect();
-    let mut create_args: Vec<&std::ffi::OsStr> = vec![
-        os("pool"),
-        os("create"),
-        os("hqdpool"),
-        os("--yes"),
-        os("--config-placement"),
-        os("all"),
-    ];
+    let mut create_args: Vec<&std::ffi::OsStr> =
+        vec![os("pool"), os("create"), os("hqdpool"), os("--yes")];
     for d in &devices[..NUM_DATA] {
         create_args.push(os("--data"));
         create_args.push(d.as_os_str());

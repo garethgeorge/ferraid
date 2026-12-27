@@ -11,7 +11,7 @@
 
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
 use ferraid_core::config_store::{
-    CommitPhase, ConfigMirror, ConfigStoreError, ReplicaId, read_best, read_both_slots, write_slot,
+    ConfigMirror, ConfigStoreError, ReplicaId, read_best, read_both_slots, write_slot,
 };
 use ferraid_core::format::config_page::{
     CONFIG_MIN_BYTES, CONFIG_PAYLOAD_LEN, ConfigDecodeError, ConfigPage, SlotInspectStatus,
@@ -25,8 +25,8 @@ use ferraid_core::intent::{
 };
 use ferraid_core::meta::{
     ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Guid, Hash128,
-    MAX_ARRAY_NAME_LEN, MAX_LINEAGE_ENTRIES, MAX_MEMBERS, MemberMeta, MemberRole, MemberState,
-    MetaPartUuid, PayloadPartUuid, PoolGuid, PoolName,
+    MAX_ARRAY_NAME_LEN, MAX_MEMBERS, MemberMeta, MemberRole, MemberState, MetaPartUuid,
+    PayloadPartUuid, PoolGuid, PoolName,
 };
 use ferraid_core::parity::{DataSlot, ParityKind};
 use ferraid_core::rebuild_state::{
@@ -76,10 +76,8 @@ fn sample_meta() -> ArrayMeta {
         granule_size: 4096,
         region_size: 16384,
         io_align: DEFAULT_IO_ALIGN,
-        expected_host_replicas: 0,
-        config_placement: ConfigPlacement::All,
+        config_placement: ConfigPlacement::OnDisk,
         members: vec![d0, d1, p0],
-        lineage: vec![],
     }
 }
 
@@ -160,8 +158,7 @@ fn sealed_page_and_config_decode_error_matrix() {
         );
     }
 
-    let cfg =
-        ConfigPage::try_from_meta(&meta, 7, 11, CommitPhase::Committed, Hash128::ZERO).unwrap();
+    let cfg = ConfigPage::try_from_meta(&meta, 7, 11, Hash128::ZERO).unwrap();
     let mut exact_out = AlignedBuf::new(PAGE_SIZE);
     SealedPage::seal_into(&cfg, &mut exact_out);
     assert!(SealedPage::open::<ConfigPage>(exact_out.as_slice()).is_some());
@@ -344,13 +341,13 @@ fn hostile_array_meta_and_rpc_json_docs() {
         b"".to_vec(), b"{}".to_vec(), b"null".to_vec(), b"[]".to_vec(), b"\xff\xfe\xfd\x00".to_vec(),
         deep_arr.clone(),
         deep_obj.clone(),
-        format!(r#"{{"format_version":2,"array_guid":"{g_arr}","array_name":"{}","granule_size":4096,"region_size":16384,"config_placement":"all","members":[]}}"#, "A".repeat(128 * 1024)).into_bytes(),
-        format!(r#"{{"format_version":2,"array_guid":"{g_arr}","array_name":"bad-cfg","granule_size":4096,"region_size":16384,"config_placement":"all","members":[{{"part_uuid":"{g_d0}","role":"data","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":0,"has_config":true,"meta_part_uuid":"00000000-0000-0000-0000-000000000000","intent_part_uuid":"00000000-0000-0000-0000-000000000000"}},{{"part_uuid":"{g_p0}","role":"parity","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":0,"has_config":true,"meta_part_uuid":"{g_p0_m}","intent_part_uuid":"00000000-0000-0000-0000-000000000000"}}]}}"#).into_bytes(),
-        format!(r#"{{"format_version":2,"array_guid":"{g_arr}","array_name":"bad-data-intent","granule_size":4096,"region_size":16384,"config_placement":"all","members":[{{"part_uuid":"{g_d0}","role":"data","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":1,"has_config":true,"meta_part_uuid":"{g_d0_m}","intent_part_uuid":"{g_p0_m}"}},{{"part_uuid":"{g_p0}","role":"parity","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":0,"has_config":true,"meta_part_uuid":"{g_p0_m}","intent_part_uuid":"00000000-0000-0000-0000-000000000000"}}]}}"#).into_bytes(),
+        format!(r#"{{"format_version":2,"array_guid":"{g_arr}","array_name":"{}","granule_size":4096,"region_size":16384,"config_placement":"on_disk","members":[]}}"#, "A".repeat(128 * 1024)).into_bytes(),
+        format!(r#"{{"format_version":2,"array_guid":"{g_arr}","array_name":"bad-cfg","granule_size":4096,"region_size":16384,"config_placement":"on_disk","members":[{{"part_uuid":"{g_d0}","role":"data","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":0,"has_config":true,"meta_part_uuid":"00000000-0000-0000-0000-000000000000","intent_part_uuid":"00000000-0000-0000-0000-000000000000"}},{{"part_uuid":"{g_p0}","role":"parity","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":0,"has_config":true,"meta_part_uuid":"{g_p0_m}","intent_part_uuid":"00000000-0000-0000-0000-000000000000"}}]}}"#).into_bytes(),
+        format!(r#"{{"format_version":2,"array_guid":"{g_arr}","array_name":"bad-data-intent","granule_size":4096,"region_size":16384,"config_placement":"on_disk","members":[{{"part_uuid":"{g_d0}","role":"data","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":1,"has_config":true,"meta_part_uuid":"{g_d0_m}","intent_part_uuid":"{g_p0_m}"}},{{"part_uuid":"{g_p0}","role":"parity","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":0,"has_config":true,"meta_part_uuid":"{g_p0_m}","intent_part_uuid":"00000000-0000-0000-0000-000000000000"}}]}}"#).into_bytes(),
     ];
     for &gs in &[0u64, 1, 511, 512, 4095, 4096, 1 << 63, u64::MAX] {
         for &rs in &[0u64, 1, 4096, 1 << 63, u64::MAX] {
-            meta_docs.push(format!(r#"{{"format_version":2,"array_guid":"{g_arr}","array_name":"sz","granule_size":{gs},"region_size":{rs},"config_placement":"all","members":[{{"part_uuid":"{g_d0}","role":"data","state":"ok","usable_bytes":1048576,"slot":0,"meta_part_uuid":"{g_d0_m}"}},{{"part_uuid":"{g_p0}","role":"parity","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":0,"meta_part_uuid":"{g_p0_m}"}}]}}"#).into_bytes());
+            meta_docs.push(format!(r#"{{"format_version":2,"array_guid":"{g_arr}","array_name":"sz","granule_size":{gs},"region_size":{rs},"config_placement":"on_disk","members":[{{"part_uuid":"{g_d0}","role":"data","state":"ok","usable_bytes":1048576,"slot":0,"meta_part_uuid":"{g_d0_m}"}},{{"part_uuid":"{g_p0}","role":"parity","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":0,"meta_part_uuid":"{g_p0_m}"}}]}}"#).into_bytes());
         }
     }
     for doc in &meta_docs {
@@ -358,10 +355,7 @@ fn hostile_array_meta_and_rpc_json_docs() {
             && meta.validate().is_ok()
         {
             assert!(meta.to_layout().is_ok());
-            assert!(
-                ConfigPage::try_from_meta(&meta, 1, 1, CommitPhase::Committed, Hash128::ZERO)
-                    .is_ok()
-            );
+            assert!(ConfigPage::try_from_meta(&meta, 1, 1, Hash128::ZERO).is_ok());
             for m in &meta.members {
                 let _ = m.label();
             }
@@ -404,20 +398,18 @@ fn config_slots_hostile_slot_a_fallback_and_counter_overflow() {
 
     drive(&mut ex, {
         let (d, m) = (dev.clone(), valid_meta.clone());
-        async move { write_slot(&d, 1, 1, 1, CommitPhase::Committed, Hash128::ZERO, &m).await }
+        async move { write_slot(&d, 1, 1, 1, Hash128::ZERO, &m).await }
     })
     .unwrap();
 
-    let valid_page =
-        ConfigPage::try_from_meta(&valid_meta, 50, 50, CommitPhase::Committed, Hash128::ZERO)
-            .unwrap();
+    let valid_page = ConfigPage::try_from_meta(&valid_meta, 50, 50, Hash128::ZERO).unwrap();
 
-    // 10 header defects (0..10) + 11 valid-payload_hash payload defects (10..21) -> Slot A rejected, Slot B fallback.
+    // 10 header defects (0..10) + 10 valid-payload_hash payload defects (10..20) -> Slot A rejected, Slot B fallback.
     let expected_errs = [
         ConfigDecodeError::BadMagic,
         ConfigDecodeError::UnsupportedFormatVersion(FORMAT_VERSION + 1),
         ConfigDecodeError::BadRole(PageRole::RebuildState as u8),
-        ConfigDecodeError::BadPhase(7),
+        ConfigDecodeError::NonZeroReserved,
         ConfigDecodeError::ZeroSeqno,
         ConfigDecodeError::ZeroEpoch,
         ConfigDecodeError::UnexpectedArrayGuid {
@@ -434,7 +426,6 @@ fn config_slots_hostile_slot_a_fallback_and_counter_overflow() {
         ConfigDecodeError::NonZeroReserved,
         ConfigDecodeError::BadConfigPlacement(99),
         ConfigDecodeError::TooManyMembers(MAX_MEMBERS as u16 + 1),
-        ConfigDecodeError::TooManyLineageEntries((MAX_LINEAGE_ENTRIES as u8) + 1),
         ConfigDecodeError::UnknownMemberFlags(0x8000_0000),
         ConfigDecodeError::InvalidMemberSlot(9),
         ConfigDecodeError::NonZeroReserved,
@@ -445,7 +436,7 @@ fn config_slots_hostile_slot_a_fallback_and_counter_overflow() {
             0 => p.header.magic = *b"BADMAGIC",
             1 => p.header.format_version = (FORMAT_VERSION + 1).into(),
             2 => p.header.role = PageRole::RebuildState as u8,
-            3 => p.header.phase = 7,
+            3 => p.header.reserved0[0] = 7,
             4 => p.header.seqno = 0u64.into(),
             5 => p.header.epoch = 0u64.into(),
             6 => p.header.array_guid = sample_guid(0x99).0,
@@ -465,9 +456,8 @@ fn config_slots_hostile_slot_a_fallback_and_counter_overflow() {
             }
             15 => p.payload.meta_header.config_placement = 99,
             16 => p.payload.meta_header.member_count = (MAX_MEMBERS as u16 + 1).into(),
-            17 => p.payload.meta_header.lineage_len = (MAX_LINEAGE_ENTRIES as u8) + 1,
-            18 => p.payload.members[0].flags = 0x8000_0000u32.into(),
-            19 => p.payload.members[2].slot = 9,
+            17 => p.payload.members[0].flags = 0x8000_0000u32.into(),
+            18 => p.payload.members[2].slot = 9,
             _ => p.payload.members[63].usable_bytes = 4096u64.into(),
         }
         if variant >= 10 {
@@ -503,9 +493,7 @@ fn config_slots_hostile_slot_a_fallback_and_counter_overflow() {
         (u64::MAX - 1, u64::MAX),
         (10, u64::MAX),
     ] {
-        let p =
-            ConfigPage::try_from_meta(&valid_meta, seq, ep, CommitPhase::Committed, Hash128::ZERO)
-                .unwrap();
+        let p = ConfigPage::try_from_meta(&valid_meta, seq, ep, Hash128::ZERO).unwrap();
         let sealed = SealedPage::seal_to_bytes(&p);
         let d = dev.clone();
         let d_stale = SimDev::new(CONFIG_MIN_BYTES, substream(seq ^ ep, "stale"));

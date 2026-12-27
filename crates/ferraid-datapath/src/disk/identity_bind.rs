@@ -784,16 +784,14 @@ mod tests {
 
                 let meta = ArrayMeta {
                     format_version: ARRAY_META_FORMAT_VERSION,
-                    config_placement: ConfigPlacement::All,
+                    config_placement: ConfigPlacement::OnDisk,
                     array_guid: PoolGuid::try_from(make_nonzero_guid(0xEE, case.array_guid_seed))
                         .unwrap(),
                     array_name: PoolName::new("idbind-prop").unwrap(),
                     granule_size: 4096,
                     region_size: 65536,
                     io_align: DEFAULT_IO_ALIGN,
-                    expected_host_replicas: 0,
                     members,
-                    lineage: Vec::new(),
                 };
 
                 let mut candidates: Vec<CandidateDevice> = Vec::new();

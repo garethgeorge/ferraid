@@ -441,11 +441,11 @@ impl CoordState {
 
     pub(super) fn metadata_status(&self) -> MetadataStatus {
         let doc = self.config.current().0;
-        let host_paths = self.config.host_paths();
+        let host_path = self.config.host_path();
         config::compute_metadata_status(
             doc.config_placement,
             self.config.disk_replica_count(),
-            &host_paths,
+            host_path.as_deref(),
             &self.boot.intent_log_dir,
         )
     }
@@ -735,11 +735,11 @@ fn run(
     let resume_rebuild = boot.resume_rebuild;
     let started_at = boot.boot_ctx.started_at;
 
-    let boot_host_paths = boot.config.host_paths();
+    let boot_host_path = boot.config.host_path();
     let placeholder_metadata = config::compute_metadata_status(
         boot.info.meta.config_placement,
         boot.config.disk_replica_count(),
-        &boot_host_paths,
+        boot_host_path.as_deref(),
         &boot.boot_ctx.intent_log_dir,
     );
     let peek = PeekHandle::new(CoreSnapshot::placeholder(

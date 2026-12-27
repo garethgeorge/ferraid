@@ -820,22 +820,33 @@ pub fn reread_partition_table(file: &File) -> Result<()> {
 
 // ---- Shared GPT probe helpers --------------------------------------------
 
-/// Read a UEFI GPT table using `logical_bs`, with a 4096 B fallback for
-/// regular `.img` files whose `backing_geometry` defaults to 512 B.
+/// Fallibly read a UEFI GPT table using `logical_bs`, with a 4096 B fallback
+/// for regular `.img` files whose `backing_geometry` defaults to 512 B.
+/// Propagates underlying I/O errors instead of swallowing them.
+pub fn read_gpt_any_lbs(
+    file: &File,
+    dev_len: u64,
+    logical_bs: u64,
+    is_block: bool,
+) -> Result<Option<GptTable>> {
+    if let Some(g) = read_gpt(file, dev_len, logical_bs)? {
+        return Ok(Some(g));
+    }
+    if !is_block && logical_bs == 512 {
+        return read_gpt(file, dev_len, 4096);
+    }
+    Ok(None)
+}
+
+/// Best-effort read of a UEFI GPT table using `logical_bs`, with a 4096 B
+/// fallback for regular `.img` files whose `backing_geometry` defaults to 512 B.
 pub fn try_read_gpt_any_lbs(
     file: &File,
     dev_len: u64,
     logical_bs: u64,
     is_block: bool,
 ) -> Option<GptTable> {
-    if let Ok(Some(g)) = read_gpt(file, dev_len, logical_bs) {
-        return Some(g);
-    }
-    if !is_block
-        && logical_bs == 512
-        && let Ok(Some(g)) = read_gpt(file, dev_len, 4096)
-    {
-        return Some(g);
-    }
-    None
+    read_gpt_any_lbs(file, dev_len, logical_bs, is_block)
+        .ok()
+        .flatten()
 }

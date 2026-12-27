@@ -1,6 +1,6 @@
 use std::fmt::Write as _;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::Result;
 use ferraid_control::control::errors::ExitClass;
@@ -91,10 +91,10 @@ pub fn cmd_events(
     json: bool,
     style: RenderStyle,
     run_dir: Option<&Path>,
-    host_config_dirs: &[PathBuf],
+    host_config_dir: Option<&Path>,
 ) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
-    let target = resolve_live_pool(pool, true, &run_dir, host_config_dirs)?;
+    let target = resolve_live_pool(pool, true, &run_dir, host_config_dir)?;
 
     if follow {
         let mut out = std::io::stdout();

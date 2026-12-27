@@ -1,5 +1,5 @@
 //! VM conformance test for the `ferraid` CLI: drives the REAL `ferraid`
-//! binary end to end with `std::process::Command` — `pool create` (`--config-placement all`,
+//! binary end to end with `std::process::Command` — `pool create` (default on-disk config,
 //! `--intent-log-dir`), `pool list` / `status --all`,
 //! `up --foreground --run-dir`, `internal udev-link`, `status` + `--json` +
 //! `--plain` / `--color never` + exit codes (`0`/`2`/`3`), `scrub` /
@@ -123,15 +123,13 @@ fn pool_cli_end_to_end() {
     let binary = ferraid_binary().expect("locate/build ferraid binary");
     let region = RIG_REGION_SIZE.to_string();
 
-    // 1. pool create --config-placement all --yes
+    // 1. pool create (default on-disk config) --yes
     let out = cli_ok(
         &binary,
         &[
             os("pool"),
             os("create"),
             os(POOL),
-            os("--config-placement"),
-            os("all"),
             os("--data"),
             d0.as_os_str(),
             os("--data"),
@@ -734,7 +732,7 @@ fn pool_cli_end_to_end() {
     }
 }
 
-/// Exit codes as a monitoring contract: symmetric `--config-placement all` pool exits `0`
+/// Exit codes as a monitoring contract: default on-disk config pool exits `0`
 /// while healthy and `2` once degraded — both while live and after `down`
 /// (stopped degraded pool) — honored identically across `status <pool>`,
 /// `pool list`, human `--plain` / `--color never` (zero `\x1b` ANSI escapes),
@@ -764,7 +762,7 @@ fn status_exit_codes() {
     let binary = ferraid_binary().expect("locate/build ferraid binary");
     let region = RIG_REGION_SIZE.to_string();
 
-    // Default `--config-placement all` (clean symmetric GPT).
+    // Default on-disk config placement (clean symmetric GPT).
     cli_ok(
         &binary,
         &[
@@ -1028,8 +1026,6 @@ fn double_start_refused() {
             os("pool"),
             os("create"),
             os(POOL2),
-            os("--config-placement"),
-            os("all"),
             os("--data"),
             d0.as_os_str(),
             os("--data"),
@@ -1139,8 +1135,6 @@ fn remove_end_to_end() {
             os("pool"),
             os("create"),
             os(RPOOL),
-            os("--config-placement"),
-            os("all"),
             os("--data"),
             d0.as_os_str(),
             os("--data"),
@@ -1409,8 +1403,6 @@ fn add_alternate_run_dir_flock_guard() {
             os("pool"),
             os("create"),
             os(SPOOL),
-            os("--config-placement"),
-            os("all"),
             os("--data"),
             d0.as_os_str(),
             os("--data"),
@@ -1606,10 +1598,10 @@ fn unprivileged_pool_list_and_scan_disks_guard() {
     );
 }
 
-/// `--config-placement all --intent-log-dir <DIR>` creates `intent_p0.img` inside `<DIR>`,
-/// boots, exercises uniform `--json` job control (`scrub --no-wait --json`,
-/// `pause`/`resume`/`cancel --json`, `scrub --verify-only --json`, `down --json`),
-/// and scrubs cleanly.
+/// Default on-disk config placement with `--intent-log-dir <DIR>` creates
+/// `intent_<member_id>.img` inside `<DIR>`, boots, exercises uniform `--json`
+/// job control (`scrub --no-wait --json`, `pause`/`resume`/`cancel --json`,
+/// `scrub --verify-only --json`, `down --json`), and scrubs cleanly.
 #[test]
 #[ignore]
 fn gpt_intent_log_dir_and_job_control_json() {
@@ -1630,7 +1622,7 @@ fn gpt_intent_log_dir_and_job_control_json() {
     let binary = ferraid_binary().expect("locate/build ferraid binary");
     let region = RIG_REGION_SIZE.to_string();
 
-    // `--config-placement all --intent-log-dir <DIR>` + job control `--json`
+    // Default on-disk config + `--intent-log-dir <DIR>` + job control `--json`
     let d0 = dir.path().join("d0.img");
     let d1 = dir.path().join("d1.img");
     let p0 = dir.path().join("p0.img");
@@ -1649,8 +1641,6 @@ fn gpt_intent_log_dir_and_job_control_json() {
             os("pool"),
             os("create"),
             os(INT_POOL),
-            os("--config-placement"),
-            os("all"),
             os("--intent-log-dir"),
             intent_dir.as_os_str(),
             os("--granule-size"),
@@ -1690,7 +1680,7 @@ fn gpt_intent_log_dir_and_job_control_json() {
         .to_hex();
     assert!(
         pool_intent_path(&intent_dir, &pool_id, &p0_id).is_file(),
-        "`--config-placement all --intent-log-dir` must create intent_<member_id>.img inside <intent_dir>/<pool_id>/"
+        "default on-disk placement with `--intent-log-dir` must create intent_<member_id>.img inside <intent_dir>/<pool_id>/"
     );
 
     {

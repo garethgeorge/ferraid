@@ -94,8 +94,7 @@ fn plan_rebind(
         ensure!(
             !member.has_config(),
             "member '{}' carries Partition 2 config metadata; rebind applies only to members \
-             without on-disk config replicas (`--config-placement host` or data members under \
-             `--config-placement parity`)",
+             without on-disk config replicas (`--host-only-config` or zero-touch adopted data disks)",
             member.label()
         );
         ensure!(
@@ -227,7 +226,12 @@ impl<'a> OfflineOp for RebindDiskOp<'a> {
 
         let (live_plan, planned) = {
             let backings: Vec<BackingRef<'_>> = locks.iter().map(|b| b.as_backing_ref()).collect();
-            plan_rebind(&lp.as_view(), self.maps, &backings, self.force)?
+            plan_rebind(
+                &PoolView::from_offline(lp),
+                self.maps,
+                &backings,
+                self.force,
+            )?
         };
         verify_plan_and_outcomes(expected, &live_plan, &self.confirm_flags(), || {
             enforce_outcomes(planned.iter().map(|item| {
@@ -267,11 +271,11 @@ impl<'a> OfflineOp for RebindDiskOp<'a> {
 pub fn rebind_disks(
     pool: &str,
     maps: &[(String, PathBuf)],
-    host_config_dirs: &[PathBuf],
+    host_config_dir: Option<&Path>,
     force: bool,
     run_dir: Option<&Path>,
 ) -> Result<RebindReport> {
-    rebind_disks_with_devices(pool, &[], maps, host_config_dirs, force, run_dir)
+    rebind_disks_with_devices(pool, &[], maps, host_config_dir, force, run_dir)
 }
 
 /// Like `rebind_disks`, additionally accepting explicit `member_devices`.
@@ -280,7 +284,7 @@ pub fn rebind_disks_with_devices(
     pool: &str,
     member_devices: &[PathBuf],
     maps: &[(String, PathBuf)],
-    host_config_dirs: &[PathBuf],
+    host_config_dir: Option<&Path>,
     force: bool,
     run_dir: Option<&Path>,
 ) -> Result<RebindReport> {
@@ -288,7 +292,7 @@ pub fn rebind_disks_with_devices(
         target: LocalPoolTarget {
             pool,
             member_devices,
-            host_config_dirs,
+            host_config_dir,
             run_dir,
         },
         maps,
@@ -319,7 +323,6 @@ mod tests {
             granule_size: 4096,
             region_size: 65536,
             io_align: 4096,
-            expected_host_replicas: 1,
             members: vec![
                 MemberMeta::new_data(
                     u0,
@@ -337,7 +340,6 @@ mod tests {
                 ),
                 MemberMeta::new_parity(up, ParityKind::P, MemberState::Ok, 1 << 20, 0, None, None),
             ],
-            lineage: Vec::new(),
         };
 
         apply_rebinds(

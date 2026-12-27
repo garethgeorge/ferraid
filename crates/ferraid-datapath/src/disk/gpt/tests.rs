@@ -1,7 +1,6 @@
 use super::codec::{encode_partition_entry, standard_gpt_bounds};
 use super::*;
 use crate::test_support::temp_disk;
-use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
 use ferraid_core::meta::MemberRole;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
@@ -116,7 +115,6 @@ fn gpt_roundtrip_512b_and_4kn_primary_and_backup_verified() {
             "ferraid-parity-tank",
             "tank",
             true,
-            DEFAULT_META_PARTITION_BYTES,
         )
         .unwrap();
         let specs = planned.partitions();
@@ -173,7 +171,6 @@ fn corrupt_primary_falls_back_to_backup_gpt() {
         "ferraid-data-tank",
         "tank",
         true,
-        DEFAULT_META_PARTITION_BYTES,
     )
     .unwrap()
     .partitions();
@@ -229,7 +226,6 @@ fn symmetric_member_gpt_data_p1_equals_parity_p1() {
             "ferraid-data-pool0",
             "pool0",
             true,
-            DEFAULT_META_PARTITION_BYTES,
         )
         .unwrap();
         let parity_plan = plan_member_gpt(
@@ -239,7 +235,6 @@ fn symmetric_member_gpt_data_p1_equals_parity_p1() {
             "ferraid-parity-pool0",
             "pool0",
             true,
-            DEFAULT_META_PARTITION_BYTES,
         )
         .unwrap();
 
@@ -280,21 +275,7 @@ fn symmetric_member_gpt_data_p1_equals_parity_p1() {
         let (_, last_usable) = usable_lba_bounds(dev_len, lbs).unwrap();
         assert!(pp2.last_lba <= last_usable);
 
-        // Parity-placement mode omits meta on data while reserving identical 1 MiB tail headroom.
-        let parity_only_data = plan_member_gpt(
-            dev_len,
-            lbs,
-            MemberRole::Data,
-            "ferraid-data-pool0",
-            "pool0",
-            false,
-            DEFAULT_META_PARTITION_BYTES,
-        )
-        .unwrap();
-        assert!(parity_only_data.meta.is_none());
-        assert_eq!(parity_only_data.payload.len_bytes(lbs), pp1.len_bytes(lbs));
-
-        // Host-placement mode omits meta and tail headroom on all disks.
+        // Host-only mode omits meta partition and leaves full usable space for payload.
         let host_only_data = plan_member_gpt(
             dev_len,
             lbs,
@@ -302,7 +283,6 @@ fn symmetric_member_gpt_data_p1_equals_parity_p1() {
             "ferraid-data-pool0",
             "pool0",
             false,
-            0,
         )
         .unwrap();
         assert!(host_only_data.meta.is_none());
@@ -311,143 +291,6 @@ fn symmetric_member_gpt_data_p1_equals_parity_p1() {
             pp1.len_bytes(lbs) + DEFAULT_META_PARTITION_BYTES
         );
     }
-}
-
-#[test]
-fn plan_append_meta_partition_preserves_p1_and_payload_verbatim() {
-    for &lbs in &[512u64, 4096u64] {
-        let dev_len = 64u64 << 20;
-        let tmp = temp_disk(dev_len);
-        let orig_disk_guid = generate_gpt_uuid().unwrap();
-        let orig_p1_uuid = generate_gpt_uuid().unwrap();
-        let p1_first_lba = GPT_ALIGN_1MIB / lbs;
-        let p1_last_lba = (40u64 << 20) / lbs - 1; // leaves > 23 MiB at GPT tail
-        let orig_specs = vec![GptPartition {
-            part_num: 1,
-            type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
-            part_uuid: orig_p1_uuid,
-            first_lba: p1_first_lba,
-            last_lba: p1_last_lba,
-            attributes: 0x0000_0000_0000_0005, // custom UEFI attribute bits
-            name: "existing-user-data".into(),
-        }];
-        let initial_table =
-            write_gpt_layout(tmp.as_file(), dev_len, lbs, orig_disk_guid, &orig_specs).unwrap();
-
-        // Write recognizable user payload bytes across Partition 1 head & tail.
-        let head_pattern = vec![0xA5u8; 8192];
-        let tail_pattern = vec![0x5Au8; 8192];
-        let p1_start = p1_first_lba * lbs;
-        let p1_end = (p1_last_lba + 1) * lbs;
-        tmp.as_file().write_all_at(&head_pattern, p1_start).unwrap();
-        tmp.as_file()
-            .write_all_at(&tail_pattern, p1_end - tail_pattern.len() as u64)
-            .unwrap();
-
-        let appended = plan_append_meta_partition(&initial_table, "keeppool").unwrap();
-        assert_eq!(appended.all_partitions.len(), 2);
-        let updated_table = write_gpt_layout(
-            tmp.as_file(),
-            dev_len,
-            lbs,
-            initial_table.disk_guid,
-            &appended.all_partitions,
-        )
-        .unwrap();
-
-        // DiskGUID and EVERY payload partition field must be preserved verbatim.
-        let orig_p1_guid = gpt_bytes_to_guid(&orig_p1_uuid);
-        assert_eq!(updated_table.disk_guid, orig_disk_guid);
-        let p1_before = initial_table.find_by_part_uuid(orig_p1_guid).unwrap();
-        let p1_after = updated_table.find_by_part_uuid(orig_p1_guid).unwrap();
-        assert_eq!(p1_after, p1_before);
-        assert_eq!(p1_after.attributes, 0x0000_0000_0000_0005);
-        assert_eq!(p1_after.name, "existing-user-data");
-        assert_eq!(p1_after.part_uuid, orig_p1_uuid);
-
-        // Appended metadata partition sits strictly after payload with exact 1 MiB size.
-        let p2 = updated_table
-            .find_by_part_uuid(appended.meta.part_uuid_guid())
-            .unwrap();
-        assert_eq!(p2.type_guid, FERRAID_META_TYPE_GUID_BYTES);
-        assert_eq!(p2.name, "ferraid-meta-keeppool");
-        assert!(p2.first_lba > p1_after.last_lba);
-        assert_eq!(p2.len_bytes(lbs), DEFAULT_META_PARTITION_BYTES);
-
-        // Partition 1 payload bytes must be 100% untouched.
-        let mut got_head = vec![0u8; head_pattern.len()];
-        let mut got_tail = vec![0u8; tail_pattern.len()];
-        ReadAt::read_exact_at(tmp.as_file(), &mut got_head, p1_start).unwrap();
-        ReadAt::read_exact_at(
-            tmp.as_file(),
-            &mut got_tail,
-            p1_end - tail_pattern.len() as u64,
-        )
-        .unwrap();
-        assert_eq!(got_head, head_pattern);
-        assert_eq!(got_tail, tail_pattern);
-
-        // Refuses if a FERRAID_META_TYPE_GUID partition already exists.
-        let err = plan_append_meta_partition(&updated_table, "keeppool").unwrap_err();
-        assert!(
-            err.to_string().contains("already contains"),
-            "unexpected error: {err:#}"
-        );
-    }
-
-    // Accepts small >= 8 KiB GPT slack in the head gap (before P1 @ 1 MiB) when tail is tight.
-    for &lbs in &[512u64, 4096u64] {
-        let dev_len = 64u64 << 20;
-        let (first_usable, last_usable) = usable_lba_bounds(dev_len, lbs).unwrap();
-        let full_tail_table = GptTable {
-            logical_bs: lbs,
-            disk_guid: generate_gpt_uuid().unwrap(),
-            first_usable_lba: first_usable,
-            last_usable_lba: last_usable,
-            partitions: vec![GptPartition {
-                part_num: 1,
-                type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
-                part_uuid: generate_gpt_uuid().unwrap(),
-                first_lba: GPT_ALIGN_1MIB / lbs,
-                last_lba: last_usable, // zero tail slack!
-                attributes: 0,
-                name: "full-tail".into(),
-            }],
-        };
-        let appended = plan_append_meta_partition(&full_tail_table, "headgap").unwrap();
-        assert_eq!(appended.all_partitions.len(), 2);
-        let p2 = &appended.meta;
-        assert_eq!(p2.type_guid, FERRAID_META_TYPE_GUID_BYTES);
-        assert!(p2.len_bytes(lbs) >= CONFIG_MIN_BYTES);
-        assert!(p2.first_lba >= first_usable);
-        assert!(p2.last_lba < GPT_ALIGN_1MIB / lbs);
-    }
-
-    // Refuses with actionable --config-placement hint when no gap has >= 8 KiB free.
-    let dev_len = 64u64 << 20;
-    let lbs = 512u64;
-    let (first_usable, last_usable) = usable_lba_bounds(dev_len, lbs).unwrap();
-    let full_table = GptTable {
-        logical_bs: lbs,
-        disk_guid: generate_gpt_uuid().unwrap(),
-        first_usable_lba: first_usable,
-        last_usable_lba: last_usable,
-        partitions: vec![GptPartition {
-            part_num: 1,
-            type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
-            part_uuid: generate_gpt_uuid().unwrap(),
-            first_lba: first_usable,
-            last_lba: last_usable - 8, // only 4 KiB free (< 8 KiB)
-            attributes: 0,
-            name: "truly-full".into(),
-        }],
-    };
-    let err = plan_append_meta_partition(&full_table, "pool0").unwrap_err();
-    let msg = format!("{err:#}");
-    assert!(
-        msg.contains("--config-placement"),
-        "unexpected error: {msg}"
-    );
 }
 
 #[test]
@@ -498,7 +341,6 @@ fn sfdisk_verifies_written_gpt_if_available() {
                     "ferraid-data-pool0",
                     "pool0",
                     true,
-                    DEFAULT_META_PARTITION_BYTES,
                 )
                 .unwrap()
                 .partitions(),
@@ -512,7 +354,6 @@ fn sfdisk_verifies_written_gpt_if_available() {
                     "ferraid-parity-pool0",
                     "pool0",
                     true,
-                    DEFAULT_META_PARTITION_BYTES,
                 )
                 .unwrap()
                 .partitions(),
@@ -621,17 +462,9 @@ fn parse_gpt_rejects_bad_revision_reserved_and_alternate_lba() {
     let make_valid_disk = || {
         let tmp = temp_disk(dev_len);
         let dg = generate_gpt_uuid().unwrap();
-        let specs = plan_member_gpt(
-            dev_len,
-            lbs,
-            MemberRole::Data,
-            "ferraid-data-t",
-            "t",
-            true,
-            DEFAULT_META_PARTITION_BYTES,
-        )
-        .unwrap()
-        .partitions();
+        let specs = plan_member_gpt(dev_len, lbs, MemberRole::Data, "ferraid-data-t", "t", true)
+            .unwrap()
+            .partitions();
         write_gpt_layout(tmp.as_file(), dev_len, lbs, dg, &specs).unwrap();
         tmp
     };
@@ -715,17 +548,9 @@ fn parse_gpt_rejects_entry_array_overlaps() {
     let make_valid_disk = || {
         let tmp = temp_disk(dev_len);
         let dg = generate_gpt_uuid().unwrap();
-        let specs = plan_member_gpt(
-            dev_len,
-            lbs,
-            MemberRole::Data,
-            "ferraid-data-t",
-            "t",
-            false,
-            0,
-        )
-        .unwrap()
-        .partitions();
+        let specs = plan_member_gpt(dev_len, lbs, MemberRole::Data, "ferraid-data-t", "t", false)
+            .unwrap()
+            .partitions();
         write_gpt_layout(tmp.as_file(), dev_len, lbs, dg, &specs).unwrap();
         tmp
     };
@@ -1373,45 +1198,6 @@ fn build_prop_partitions(
     parts
 }
 
-/// Independent reference oracle for `plan_append_meta_partition` slack feasibility.
-/// Returns `(has_1m_aligned_window, has_4k_aligned_ge_8k_window)`.
-fn oracle_meta_gap_availability(table: &GptTable) -> (bool, bool) {
-    let lbs = table.logical_bs;
-    let mut occ: Vec<(u64, u64)> = table
-        .partitions
-        .iter()
-        .map(|p| (p.first_lba * lbs, (p.last_lba + 1) * lbs))
-        .collect();
-    occ.sort_unstable();
-
-    let mut gaps = Vec::new();
-    let mut cur = table.first_usable_lba * lbs;
-    let usable_end = (table.last_usable_lba + 1) * lbs;
-    for (s, e) in occ {
-        if s > cur {
-            gaps.push((cur, s));
-        }
-        cur = cur.max(e);
-    }
-    if usable_end > cur {
-        gaps.push((cur, usable_end));
-    }
-
-    let has_1m = gaps.iter().any(|&(s, e)| {
-        (e - (e % GPT_ALIGN_1MIB))
-            .checked_sub(DEFAULT_META_PARTITION_BYTES)
-            .is_some_and(|st| st >= s)
-    });
-    let has_4k = gaps.iter().any(|&(s, e)| {
-        let a_start = s.next_multiple_of(GPT_ALIGN_4KIB);
-        let a_end = e - (e % GPT_ALIGN_4KIB);
-        a_end
-            .checked_sub(a_start)
-            .is_some_and(|avail| avail >= CONFIG_MIN_BYTES)
-    });
-    (has_1m, has_4k)
-}
-
 fn fill_pattern(slice: &mut [u8], tag: u8) {
     for (i, b) in slice.iter_mut().enumerate() {
         *b = tag.wrapping_mul(31).wrapping_add(i as u8);
@@ -1498,31 +1284,6 @@ fn assert_writer_rejects_and_write_raw(
 }
 
 #[derive(Debug, Clone, Copy, bolero::TypeGenerator)]
-enum ReserveTailChoice {
-    Zero,
-    OneMib,
-    TwoMib,
-    Misaligned4k,
-    MaxAligned,
-    MaxU64,
-    Arbitrary(u64),
-}
-
-impl ReserveTailChoice {
-    fn bytes(self) -> u64 {
-        match self {
-            Self::Zero => 0,
-            Self::OneMib => DEFAULT_META_PARTITION_BYTES,
-            Self::TwoMib => 2 * DEFAULT_META_PARTITION_BYTES,
-            Self::Misaligned4k => 4096,
-            Self::MaxAligned => u64::MAX - (u64::MAX % GPT_ALIGN_1MIB),
-            Self::MaxU64 => u64::MAX,
-            Self::Arbitrary(v) => v,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, bolero::TypeGenerator)]
 enum MemberDevLenChoice {
     Zero,
     SubTwoMib(#[generator(1..(2 << 20))] u64),
@@ -1554,48 +1315,7 @@ struct PlanMemberCase {
     lbs: LbsChoice,
     role: RoleChoice,
     has_config: bool,
-    reserve_tail: ReserveTailChoice,
     dev_len: MemberDevLenChoice,
-}
-
-#[derive(Debug, Clone, Copy, bolero::TypeGenerator)]
-enum AppendDevLenChoice {
-    CompactSlice {
-        #[generator(24..=128)]
-        extra_lbas: u64,
-        sub_sector_pick: u16,
-    },
-    MultiMibOddLbas {
-        #[generator(2..=5)]
-        mib: u64,
-        #[generator(1..=127)]
-        extra_lbas: u64,
-    },
-    MultiMibSubSector {
-        #[generator(2..=4)]
-        mib: u64,
-        #[generator(1..=4095)]
-        sub_bytes: u64,
-    },
-    MultiMibExact {
-        #[generator(2..=6)]
-        mib: u64,
-    },
-}
-
-#[derive(Debug, bolero::TypeGenerator)]
-struct PlanAppendCase {
-    lbs: LbsChoice,
-    profile: GptGapProfile,
-    dev_len: AppendDevLenChoice,
-    force_meta_roll: u8,
-    corrupt_backup_entries: bool,
-    head_gap_pick: u16,
-    tail_gap_pick: u16,
-    #[generator(bolero::produce::<Vec<PartGenSpec>>().with().len(0usize..=15))]
-    parts: Vec<PartGenSpec>,
-    disk_guid_seed: u16,
-    payload_seed: u8,
 }
 
 #[derive(Debug, bolero::TypeGenerator)]
@@ -1690,7 +1410,6 @@ struct StructuralMutationCase {
 #[derive(Debug, bolero::TypeGenerator)]
 enum GptPropCase {
     PlanMember(PlanMemberCase),
-    PlanAppend(PlanAppendCase),
     StructuralMutation(StructuralMutationCase),
 }
 
@@ -1698,19 +1417,10 @@ fn check_plan_member_case(case: &PlanMemberCase) {
     let lbs = case.lbs.bytes();
     let role = case.role.role();
     let has_config = case.has_config;
-    let reserve_tail_bytes = case.reserve_tail.bytes();
     let dev_len = case.dev_len.bytes(lbs);
 
-    let bounds_res = plan_member_gpt_bounds(dev_len, lbs, has_config, reserve_tail_bytes);
-    let plan_res = plan_member_gpt(
-        dev_len,
-        lbs,
-        role,
-        "prop-payload",
-        "prop",
-        has_config,
-        reserve_tail_bytes,
-    );
+    let bounds_res = plan_member_gpt_bounds(dev_len, lbs, has_config);
+    let plan_res = plan_member_gpt(dev_len, lbs, role, "prop-payload", "prop", has_config);
     assert_eq!(bounds_res.is_ok(), plan_res.is_ok());
 
     match plan_res {
@@ -1758,236 +1468,27 @@ fn check_plan_member_case(case: &PlanMemberCase) {
         }
         Err(_) => {
             let tail = if has_config {
-                reserve_tail_bytes.max(DEFAULT_META_PARTITION_BYTES)
+                DEFAULT_META_PARTITION_BYTES
             } else {
-                reserve_tail_bytes
+                0
             };
-            let should_fail = !tail.is_multiple_of(GPT_ALIGN_1MIB)
-                || standard_gpt_bounds(dev_len, lbs).is_err()
-                || {
-                    let (_, _, _, last_u) = standard_gpt_bounds(dev_len, lbs).unwrap();
-                    let Some(usable_end) = last_u.checked_add(1).and_then(|l| l.checked_mul(lbs))
-                    else {
-                        return;
-                    };
-                    let tail_end = usable_end - (usable_end % GPT_ALIGN_1MIB);
-                    tail_end
-                        .checked_sub(tail)
-                        .is_none_or(|pe| pe <= GPT_ALIGN_1MIB)
+            let should_fail = standard_gpt_bounds(dev_len, lbs).is_err() || {
+                let (_, _, _, last_u) = standard_gpt_bounds(dev_len, lbs).unwrap();
+                let Some(usable_end) = last_u.checked_add(1).and_then(|l| l.checked_mul(lbs))
+                else {
+                    return;
                 };
+                let tail_end = usable_end - (usable_end % GPT_ALIGN_1MIB);
+                tail_end
+                    .checked_sub(tail)
+                    .is_none_or(|pe| pe <= GPT_ALIGN_1MIB)
+            };
             assert!(
                 should_fail,
-                "unexpected Err (dev_len={dev_len}, lbs={lbs}, has_config={has_config}, tail={reserve_tail_bytes})"
+                "unexpected Err (dev_len={dev_len}, lbs={lbs}, has_config={has_config})"
             );
         }
     }
-}
-
-fn check_append_meta_invariants(initial: &GptTable, force_meta: bool) -> Option<PlannedAppendMeta> {
-    use std::collections::BTreeSet;
-
-    let lbs = initial.logical_bs;
-    let (has_1m, has_4k) = oracle_meta_gap_availability(initial);
-    let plan_res = plan_append_meta_partition(initial, "proppool");
-
-    if force_meta {
-        assert!(plan_res.is_err(), "existing meta must reject");
-        return None;
-    }
-    if !has_4k {
-        assert!(
-            plan_res.is_err(),
-            "no >= 8 KiB 4K-aligned gap must reject (lbs={lbs})"
-        );
-        return None;
-    }
-
-    let appended = plan_res.unwrap_or_else(|e| panic!("expected append Ok: {e:#}"));
-    assert_eq!(appended.all_partitions.len(), initial.partitions.len() + 1);
-    assert_eq!(appended.meta.type_guid, FERRAID_META_TYPE_GUID_BYTES);
-    assert_ne!(appended.meta.part_uuid, [0u8; 16]);
-
-    let used_slots: BTreeSet<u32> = initial.partitions.iter().map(|p| p.part_num).collect();
-    let expected_slot = (1..=GPT_ENTRY_COUNT)
-        .find(|s| !used_slots.contains(s))
-        .unwrap();
-    assert_eq!(appended.meta.part_num, expected_slot);
-    assert!(
-        appended.meta.first_lba >= initial.first_usable_lba
-            && appended.meta.last_lba <= initial.last_usable_lba
-    );
-    assert_eq!(appended.meta.start_bytes(lbs) % GPT_ALIGN_4KIB, 0);
-    assert!(
-        appended.meta.len_bytes(lbs) >= CONFIG_MIN_BYTES
-            && appended.meta.len_bytes(lbs) <= DEFAULT_META_PARTITION_BYTES
-            && appended.meta.len_bytes(lbs).is_multiple_of(GPT_ALIGN_4KIB)
-    );
-
-    if has_1m {
-        assert_eq!(appended.meta.start_bytes(lbs) % GPT_ALIGN_1MIB, 0);
-        assert_eq!(appended.meta.len_bytes(lbs), DEFAULT_META_PARTITION_BYTES);
-    }
-
-    for orig in &initial.partitions {
-        assert!(
-            appended.meta.last_lba < orig.first_lba || appended.meta.first_lba > orig.last_lba,
-            "appended meta overlaps part {}",
-            orig.part_num
-        );
-        assert_eq!(
-            appended
-                .all_partitions
-                .iter()
-                .find(|p| p.part_num == orig.part_num),
-            Some(orig)
-        );
-    }
-    assert!(
-        appended
-            .all_partitions
-            .windows(2)
-            .all(|w| w[0].part_num < w[1].part_num)
-    );
-
-    // Calling plan_append_meta_partition a second time on the updated table must reject.
-    let updated_meta_table = GptTable {
-        logical_bs: initial.logical_bs,
-        disk_guid: initial.disk_guid,
-        first_usable_lba: initial.first_usable_lba,
-        last_usable_lba: initial.last_usable_lba,
-        partitions: appended.all_partitions.clone(),
-    };
-    assert!(plan_append_meta_partition(&updated_meta_table, "proppool").is_err());
-
-    Some(appended)
-}
-
-fn check_plan_append_case(case: &PlanAppendCase) {
-    let lbs = case.lbs.bytes();
-    let (dev_len, run_slice_roundtrip) = match case.dev_len {
-        AppendDevLenChoice::CompactSlice {
-            extra_lbas,
-            sub_sector_pick,
-        } => {
-            let min_lbas = 2 + (16384 / lbs) * 2 + 2;
-            let capped_extra = if lbs == 4096 {
-                extra_lbas.min(64)
-            } else {
-                extra_lbas
-            };
-            let sub = u64::from(sub_sector_pick) % lbs;
-            ((min_lbas + capped_extra) * lbs + sub, true)
-        }
-        AppendDevLenChoice::MultiMibOddLbas { mib, extra_lbas } => {
-            ((mib << 20) + extra_lbas * lbs, false)
-        }
-        AppendDevLenChoice::MultiMibSubSector { mib, sub_bytes } => {
-            ((mib << 20) + (sub_bytes % (lbs - 1)) + 1, false)
-        }
-        AppendDevLenChoice::MultiMibExact { mib } => (mib << 20, false),
-    };
-
-    let (total_lbas, array_lbas, first_usable, last_usable) =
-        standard_gpt_bounds(dev_len, lbs).unwrap();
-    let backup_lba = total_lbas - 1;
-    let backup_entries_lba = backup_lba - array_lbas;
-    let force_meta = !case.parts.is_empty() && (case.force_meta_roll & 3 == 0);
-    let meta_idx = force_meta.then(|| usize::from(case.force_meta_roll >> 2) % case.parts.len());
-
-    let mut specs = build_prop_partitions(
-        &case.parts,
-        PartGenBounds {
-            first_usable,
-            last_usable,
-            lbs,
-        },
-        case.profile,
-        (case.head_gap_pick, case.tail_gap_pick),
-        meta_idx,
-    );
-    let disk_guid = make_gpt_uuid(0xD15C, case.disk_guid_seed);
-
-    if !run_slice_roundtrip {
-        // Pure multi-MiB metadata geometry check (zero multi-MiB buffer allocation).
-        specs.sort_by_key(|p| p.part_num);
-        let initial = GptTable {
-            logical_bs: lbs,
-            disk_guid,
-            first_usable_lba: first_usable,
-            last_usable_lba: last_usable,
-            partitions: specs,
-        };
-        let _ = check_append_meta_invariants(&initial, force_meta);
-        return;
-    }
-
-    // Compact slice: full write/read/payload-preservation/backup-fallback roundtrip.
-    let mut img = vec![0u8; dev_len as usize];
-    let initial = write_gpt_to_slice(&mut img, lbs, disk_guid, &specs)
-        .unwrap_or_else(|e| panic!("write_gpt_to_slice failed: {e:#}"));
-    assert_eq!(
-        read_gpt_at_from(&img, dev_len, lbs, 1).unwrap(),
-        Some(initial.clone())
-    );
-    assert_eq!(
-        read_gpt_at_from(&img, dev_len, lbs, backup_lba).unwrap(),
-        Some(initial.clone())
-    );
-    let probed = probe_gpt_from(&img, dev_len, lbs).unwrap();
-    assert!(probed.primary_sig && probed.backup_sig && probed.table.as_ref() == Some(&initial));
-
-    stamp_partition_payloads(&mut img, &initial, case.payload_seed);
-    let usable_start = (first_usable * lbs) as usize;
-    let usable_end = ((last_usable + 1) * lbs) as usize;
-    let usable_before = img[usable_start..usable_end].to_vec();
-
-    let Some(appended) = check_append_meta_invariants(&initial, force_meta) else {
-        return;
-    };
-
-    let updated = write_gpt_to_slice(&mut img, lbs, initial.disk_guid, &appended.all_partitions)
-        .unwrap_or_else(|e| panic!("rewrite GPT failed: {e:#}"));
-    assert_eq!(updated.disk_guid, initial.disk_guid);
-    assert_eq!(
-        read_gpt_at_from(&img, dev_len, lbs, 1).unwrap(),
-        Some(updated.clone())
-    );
-    assert_eq!(
-        read_gpt_at_from(&img, dev_len, lbs, backup_lba).unwrap(),
-        Some(updated.clone())
-    );
-    for orig in &initial.partitions {
-        assert_eq!(
-            updated.find_by_part_uuid(orig.part_uuid_guid()),
-            Some(orig),
-            "existing partition not preserved verbatim"
-        );
-    }
-    assert_eq!(
-        &img[usable_start..usable_end],
-        usable_before.as_slice(),
-        "GPT rewrite mutated usable payload bytes"
-    );
-    assert!(plan_append_meta_partition(&updated, "proppool").is_err());
-
-    // Primary CRC corruption falls back to backup; corrupting backup header or entries -> None.
-    let mut corrupt_img = img;
-    corrupt_img[lbs as usize + 24] ^= 0x01;
-    assert!(
-        read_gpt_at_from(&corrupt_img, dev_len, lbs, 1)
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(
-        read_gpt_from(&corrupt_img, dev_len, lbs).unwrap(),
-        Some(updated)
-    );
-    if case.corrupt_backup_entries {
-        corrupt_img[(backup_entries_lba * lbs) as usize + 10] ^= 0xFF;
-    } else {
-        corrupt_img[(backup_lba * lbs) as usize + 24] ^= 0x01;
-    }
-    assert!(read_gpt_from(&corrupt_img, dev_len, lbs).unwrap().is_none());
 }
 
 fn check_structural_mutation_case(case: &StructuralMutationCase) {
@@ -2227,223 +1728,6 @@ fn prop_gpt_planner_and_structural_mutation() {
         .with_iterations(384)
         .for_each(|case| match case {
             GptPropCase::PlanMember(c) => check_plan_member_case(c),
-            GptPropCase::PlanAppend(c) => check_plan_append_case(c),
             GptPropCase::StructuralMutation(c) => check_structural_mutation_case(c),
         });
-}
-
-#[test]
-fn gpt_append_meta_1mib_alignment_and_file_roundtrips() {
-    for lbs in [512u64, 4096u64] {
-        // 1. Empty 0-partition 4 MiB disk -> 1 MiB-aligned meta at tail + file roundtrip.
-        {
-            let dev_len = 4u64 << 20;
-            let tmp = temp_disk(dev_len);
-            let disk_guid = make_gpt_uuid(1, 0x10);
-            let initial = write_gpt_layout(tmp.as_file(), dev_len, lbs, disk_guid, &[]).unwrap();
-            assert_eq!(
-                read_gpt(tmp.as_file(), dev_len, lbs).unwrap(),
-                Some(initial.clone())
-            );
-            assert_eq!(oracle_meta_gap_availability(&initial), (true, true));
-
-            let appended = check_append_meta_invariants(&initial, false).unwrap();
-            assert_eq!(appended.meta.part_num, 1);
-            assert_eq!(appended.meta.start_bytes(lbs) % GPT_ALIGN_1MIB, 0);
-            assert_eq!(appended.meta.len_bytes(lbs), DEFAULT_META_PARTITION_BYTES);
-
-            let rewritten = write_gpt_layout(
-                tmp.as_file(),
-                dev_len,
-                lbs,
-                initial.disk_guid,
-                &appended.all_partitions,
-            )
-            .unwrap();
-            assert_eq!(
-                read_gpt(tmp.as_file(), dev_len, lbs).unwrap(),
-                Some(rewritten.clone())
-            );
-            let probe = probe_gpt(tmp.as_file(), dev_len, lbs).unwrap();
-            assert!(probe.primary_sig && probe.backup_sig && probe.table == Some(rewritten));
-        }
-
-        // 2. Multi-partition disk with sub-sector trailing bytes, sparse slots, >36-char name,
-        //    and >= 1 MiB tail gap -> 1 MiB-aligned append + file roundtrip + payload untouched.
-        {
-            let dev_len = (5u64 << 20) + (lbs - 1);
-            let tmp = temp_disk(dev_len);
-            let (_, _, first_usable, last_usable) = standard_gpt_bounds(dev_len, lbs).unwrap();
-            let p1_first = GPT_ALIGN_1MIB / lbs;
-            let p1_last = (2u64 << 20) / lbs - 1;
-            let p4_first = (2u64 << 20) / lbs;
-            let p4_last = (3u64 << 20) / lbs - 1;
-            let specs = vec![
-                GptPartition {
-                    part_num: 1,
-                    type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
-                    part_uuid: make_gpt_uuid(10, 0x21),
-                    first_lba: p1_first,
-                    last_lba: p1_last,
-                    attributes: 0xDEAD_BEEF_0000_0001,
-                    name: "long-gpt-partition-name-over-36-chars-truncation-check".into(),
-                },
-                GptPartition {
-                    part_num: 4,
-                    type_guid: MS_BASIC_DATA_TYPE_GUID_BYTES,
-                    part_uuid: make_gpt_uuid(20, 0x32),
-                    first_lba: p4_first,
-                    last_lba: p4_last,
-                    attributes: 0,
-                    name: "data-slot-4".into(),
-                },
-            ];
-            let disk_guid = make_gpt_uuid(2, 0x20);
-            let initial = write_gpt_layout(tmp.as_file(), dev_len, lbs, disk_guid, &specs).unwrap();
-            assert!(initial.partitions[0].name.len() == 36);
-            assert!(p4_last < last_usable && first_usable <= p1_first);
-
-            // Stamp head & tail payload bytes on file before rewriting GPT.
-            let head = vec![0xC3u8; 4096];
-            let tail = vec![0x3Cu8; 4096];
-            let p1_start = p1_first * lbs;
-            let p4_end = (p4_last + 1) * lbs;
-            tmp.as_file().write_all_at(&head, p1_start).unwrap();
-            tmp.as_file().write_all_at(&tail, p4_end - 4096).unwrap();
-
-            let appended = check_append_meta_invariants(&initial, false).unwrap();
-            assert_eq!(appended.meta.part_num, 2); // lowest free slot between 1 and 4
-            assert_eq!(appended.meta.start_bytes(lbs) % GPT_ALIGN_1MIB, 0);
-            assert_eq!(appended.meta.len_bytes(lbs), DEFAULT_META_PARTITION_BYTES);
-
-            let rewritten = write_gpt_layout(
-                tmp.as_file(),
-                dev_len,
-                lbs,
-                initial.disk_guid,
-                &appended.all_partitions,
-            )
-            .unwrap();
-            assert_eq!(
-                read_gpt(tmp.as_file(), dev_len, lbs).unwrap(),
-                Some(rewritten)
-            );
-            let mut got_head = vec![0u8; 4096];
-            let mut got_tail = vec![0u8; 4096];
-            ReadAt::read_exact_at(tmp.as_file(), &mut got_head, p1_start).unwrap();
-            ReadAt::read_exact_at(tmp.as_file(), &mut got_tail, p4_end - 4096).unwrap();
-            assert_eq!(got_head, head);
-            assert_eq!(got_tail, tail);
-        }
-
-        // 3. Tight tail (< 1 MiB) + 1 MiB-aligned interior gap -> Pass 1 picks the 1 MiB interior gap.
-        {
-            let dev_len = 5u64 << 20;
-            let (_, _, first_usable, last_usable) = standard_gpt_bounds(dev_len, lbs).unwrap();
-            let table = GptTable {
-                logical_bs: lbs,
-                disk_guid: make_gpt_uuid(3, 0x30),
-                first_usable_lba: first_usable,
-                last_usable_lba: last_usable,
-                partitions: vec![
-                    GptPartition {
-                        part_num: 1,
-                        type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
-                        part_uuid: make_gpt_uuid(31, 0x41),
-                        first_lba: GPT_ALIGN_1MIB / lbs,
-                        last_lba: (2u64 << 20) / lbs - 1,
-                        attributes: 0,
-                        name: "p1".into(),
-                    },
-                    GptPartition {
-                        part_num: 2,
-                        type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
-                        part_uuid: make_gpt_uuid(32, 0x42),
-                        first_lba: (3u64 << 20) / lbs,
-                        last_lba: last_usable,
-                        attributes: 0,
-                        name: "p2-fills-tail".into(),
-                    },
-                ],
-            };
-            assert_eq!(oracle_meta_gap_availability(&table), (true, true));
-            let appended = check_append_meta_invariants(&table, false).unwrap();
-            assert_eq!(appended.meta.start_bytes(lbs), 2u64 << 20);
-            assert_eq!(appended.meta.len_bytes(lbs), DEFAULT_META_PARTITION_BYTES);
-        }
-    }
-
-    // 4. Odd 512 B alignment edge: 17 raw sectors (8.5 KiB) misaligned to 4 KiB yields only
-    //    4 KiB aligned slack -> must reject; widening to 23 sectors yields 8 KiB aligned -> must accept.
-    {
-        let lbs = 512u64;
-        let dev_len = 2u64 << 20;
-        let (_, _, first_usable, last_usable) = standard_gpt_bounds(dev_len, lbs).unwrap();
-        // Gap [35..52) = 17 sectors (8.5 KiB raw): align_up(35*512, 4096) = 40*512,
-        // align_down(52*512, 4096) = 48*512 -> only 8 sectors = 4 KiB (< 8 KiB)!
-        let too_narrow = GptTable {
-            logical_bs: lbs,
-            disk_guid: make_gpt_uuid(4, 0x40),
-            first_usable_lba: first_usable,
-            last_usable_lba: last_usable,
-            partitions: vec![
-                GptPartition {
-                    part_num: 1,
-                    type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
-                    part_uuid: make_gpt_uuid(41, 0x51),
-                    first_lba: first_usable,
-                    last_lba: 34,
-                    attributes: 0,
-                    name: "head".into(),
-                },
-                GptPartition {
-                    part_num: 2,
-                    type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
-                    part_uuid: make_gpt_uuid(42, 0x52),
-                    first_lba: 52,
-                    last_lba: last_usable,
-                    attributes: 0,
-                    name: "rest".into(),
-                },
-            ],
-        };
-        assert_eq!(oracle_meta_gap_availability(&too_narrow), (false, false));
-        assert!(check_append_meta_invariants(&too_narrow, false).is_none());
-
-        // Gap [35..56) = 21 sectors: aligned [40..56) = 16 sectors = exact 8 KiB!
-        let mut just_enough = too_narrow;
-        just_enough.partitions[1].first_lba = 56;
-        assert_eq!(oracle_meta_gap_availability(&just_enough), (false, true));
-        let appended = check_append_meta_invariants(&just_enough, false).unwrap();
-        assert_eq!(appended.meta.first_lba, 40);
-        assert_eq!(appended.meta.last_lba, 55);
-        assert_eq!(appended.meta.len_bytes(lbs), CONFIG_MIN_BYTES);
-    }
-}
-
-#[test]
-fn gpt_append_meta_full_128_slots_fails_closed() {
-    use std::collections::BTreeSet;
-
-    for lbs in [512u64, 4096u64] {
-        let dev_len = 4u64 << 20;
-        let (_, _, first_usable, last_usable) = standard_gpt_bounds(dev_len, lbs).unwrap();
-        let mut used_uuids = BTreeSet::new();
-        let full_parts: Vec<GptPartition> = (0..GPT_ENTRY_COUNT)
-            .map(|i| GptPartition {
-                part_num: i + 1,
-                type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
-                part_uuid: make_unique_gpt_uuid(i + 1, 0x99, &mut used_uuids),
-                first_lba: first_usable + u64::from(i) * 2,
-                last_lba: first_usable + u64::from(i) * 2 + 1,
-                attributes: 0,
-                name: format!("slot-{}", i + 1),
-            })
-            .collect();
-        let mut img = vec![0u8; dev_len as usize];
-        let tbl =
-            write_gpt_to_slice(&mut img, lbs, make_gpt_uuid(0x128, 0x88), &full_parts).unwrap();
-        assert!(tbl.partitions.last().unwrap().last_lba < last_usable);
-        assert!(plan_append_meta_partition(&tbl, "fullpool").is_err());
-    }
 }

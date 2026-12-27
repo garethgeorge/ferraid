@@ -379,7 +379,7 @@ fn write_completed_job(
     let dur = human_duration_ms(job.duration_ms);
     let badge = if job.is_failed() {
         style.badge_fail()
-    } else if job.is_attention_worthy() || job.is_aborted() {
+    } else if job.is_attention_worthy() {
         style.badge_warn()
     } else {
         style.badge_ok()

@@ -93,9 +93,9 @@ pub struct StartOptions {
     pub read_only: bool,
     /// Permit starting a `PoolLocality::Foreign` pool without prior import.
     pub allow_foreign: bool,
-    /// Equal host config directories holding `<dir>/<pool_guid>/config.img`
-    /// (defaults to `[default_host_pools_dir()]` when empty).
-    pub host_config_dirs: Vec<PathBuf>,
+    /// Optional host config directory holding `<dir>/<pool_guid>/config.img`
+    /// (defaults to `default_host_pools_dir()` when `None`).
+    pub host_config_dir: Option<PathBuf>,
     /// Override directory for external intent logs (`intent_*.img`).
     pub intent_log_dir: Option<PathBuf>,
     /// Optional directory override for auto-scanning whole disks/images.
@@ -121,7 +121,7 @@ impl StartOptions {
             allow_degraded: false,
             read_only: false,
             allow_foreign: false,
-            host_config_dirs: Vec::new(),
+            host_config_dir: None,
             intent_log_dir: None,
             scan_dir: None,
             external_intent_policy: ExternalIntentErrorPolicy::default(),
@@ -137,7 +137,7 @@ impl StartOptions {
         opts.allow_degraded = self.allow_degraded;
         opts.read_only = self.read_only;
         opts.allow_foreign = self.allow_foreign;
-        opts.host_config_dirs = self.host_config_dirs.clone();
+        opts.host_config_dir = self.host_config_dir.clone();
         opts.intent_log_dir = self.intent_log_dir.clone();
         opts.scan_dir = self.scan_dir.clone();
         opts
@@ -437,7 +437,7 @@ pub(super) fn generate_boot_id() -> Result<u64> {
 
 fn drop_degraded_boot_host(
     mirror: &mut ConfigMirror<UringDev, MirrorReplicaTag>,
-    boot_degraded_hosts: &mut Vec<(PathBuf, String)>,
+    boot_degraded_host: &mut Option<String>,
     id: ReplicaId,
     op_label: &str,
     err: &dyn std::fmt::Display,
@@ -449,11 +449,13 @@ fn drop_degraded_boot_host(
         path.display(),
         mirror.total_replicas()
     );
-    boot_degraded_hosts.push((path, err.to_string()));
+    if boot_degraded_host.is_none() {
+        *boot_degraded_host = Some(format!("{}: {err}", path.display()));
+    }
 }
 
 /// Drive boot-time `roll_forward_reporting_failed` on `exe` + `reactor`,
-/// dropping unreachable/failed host replicas while at least one config replica
+/// dropping an unreachable/failed host replica while at least one disk replica
 /// survives.
 #[allow(clippy::too_many_arguments)]
 fn drive_boot_roll_forward<T, F, Fut>(
@@ -462,7 +464,7 @@ fn drive_boot_roll_forward<T, F, Fut>(
     channel: &Arc<DoorbellChannel<CoordMsg>>,
     doorbell_buf: &mut Box<u64>,
     mut mirror: ConfigMirror<UringDev, MirrorReplicaTag>,
-    boot_degraded_hosts: &mut Vec<(PathBuf, String)>,
+    boot_degraded_host: &mut Option<String>,
     op_label: &str,
     mut run_op: F,
 ) -> Result<(ConfigMirror<UringDev, MirrorReplicaTag>, T)>
@@ -489,21 +491,21 @@ where
                 }),
                 ConfigStoreError::Dev(e),
             )) if mirror.total_replicas() > 1 => {
-                drop_degraded_boot_host(&mut mirror, boot_degraded_hosts, id, op_label, &e);
+                drop_degraded_boot_host(&mut mirror, boot_degraded_host, id, op_label, &e);
             }
             Err((_, err)) => anyhow::bail!("{op_label}: {err}"),
         }
     }
 }
 
-/// Drive a boot-time two-phase [`ConfigMirror`] update (`ConfigUpdateOutcome`)
+/// Drive a boot-time [`ConfigMirror`] update (`ConfigUpdateOutcome`)
 /// on `exe` + `reactor`:
-/// - `Committed`: requires `durable_replicas >= 1`, degrades any failed host
-///   replicas and drops fatally-failed disk replicas while `total_replicas > 1`,
+/// - `Committed`: requires `durable_replicas >= 1`, degrades a failed host
+///   replica and drops fatally-failed disk replicas while `total_replicas > 1`,
 ///   and returns `Ok` without re-running the edit.
 /// - `InDoubt`: zero replicas completed `flush()` — ALWAYS returns `Err` so
 ///   degraded R/W boot never proceeds without a durable `parity_epoch` fence.
-/// - `Aborted`: drops failed host replicas on `Dev(_)` errors while
+/// - `Aborted`: drops a failed host replica on `Dev(_)` errors while
 ///   `total_replicas > 1` and retries; bails on any other failure.
 #[allow(clippy::too_many_arguments)]
 fn drive_boot_update<T, F, Fut>(
@@ -512,7 +514,7 @@ fn drive_boot_update<T, F, Fut>(
     channel: &Arc<DoorbellChannel<CoordMsg>>,
     doorbell_buf: &mut Box<u64>,
     mut mirror: ConfigMirror<UringDev, MirrorReplicaTag>,
-    boot_degraded_hosts: &mut Vec<(PathBuf, String)>,
+    boot_degraded_host: &mut Option<String>,
     op_label: &str,
     mut run_op: F,
 ) -> Result<(ConfigMirror<UringDev, MirrorReplicaTag>, T)>
@@ -549,7 +551,7 @@ where
                         ) if mirror.total_replicas() > 1 => {
                             drop_degraded_boot_host(
                                 &mut mirror,
-                                boot_degraded_hosts,
+                                boot_degraded_host,
                                 id,
                                 op_label,
                                 e,
@@ -599,7 +601,7 @@ where
                         ) if mirror.total_replicas() > 1 => {
                             drop_degraded_boot_host(
                                 &mut mirror,
-                                boot_degraded_hosts,
+                                boot_degraded_host,
                                 id,
                                 op_label,
                                 e,
@@ -652,7 +654,7 @@ fn fence_absent_parity_at_boot(
     data: &mut [MemberDisk<UringDev>],
     parity: &mut [MemberDisk<UringDev>],
     opts: &StartOptions,
-    boot_degraded_hosts: &mut Vec<(PathBuf, String)>,
+    boot_degraded_host: &mut Option<String>,
 ) -> Result<FenceBootOutcome> {
     // When starting R/W degraded with an absent parity member, durably mark it
     // Failed and increment its `parity_epoch` before any guest write can occur,
@@ -695,7 +697,7 @@ fn fence_absent_parity_at_boot(
         channel,
         doorbell_buf,
         mirror,
-        boot_degraded_hosts,
+        boot_degraded_host,
         "pre-write boot config commit failed",
         |mut mirror| {
             let fence_guids = absent_ok_parity.clone();
@@ -1051,7 +1053,7 @@ pub(super) fn assemble_core(
     let mut meta = assembly.meta.clone();
     let mut seqno = assembly.seqno;
     let mut mirror = assembly.mirror;
-    let mut boot_degraded_hosts: Vec<(PathBuf, String)> = Vec::new();
+    let mut boot_degraded_host: Option<String> = None;
 
     if !opts.read_only {
         let (m, _) = drive_boot_roll_forward(
@@ -1060,7 +1062,7 @@ pub(super) fn assemble_core(
             channel,
             doorbell_buf,
             mirror,
-            &mut boot_degraded_hosts,
+            &mut boot_degraded_host,
             "roll forward config",
             |mut mirror| async move {
                 let res = mirror.roll_forward_reporting_failed().await;
@@ -1083,7 +1085,7 @@ pub(super) fn assemble_core(
         &mut assembly.data,
         &mut assembly.parity,
         opts,
-        &mut boot_degraded_hosts,
+        &mut boot_degraded_host,
     )?;
     if let (Some(m), Some(s)) = (fenced_meta, fenced_seqno) {
         meta = m;
@@ -1274,7 +1276,7 @@ pub(super) fn assemble_core(
     let dev_telemetry = Rc::new(RefCell::new(dev_telemetry));
     let config = Rc::new(ConfigManager::new(
         mirror,
-        boot_degraded_hosts,
+        boot_degraded_host,
         meta.clone(),
         seqno,
     ));
@@ -1716,13 +1718,12 @@ mod tests {
         let d0_mu = ferraid_core::meta::MetaPartUuid::try_from(generate_guid().unwrap()).unwrap();
         let meta = ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
-            config_placement: ConfigPlacement::All,
+            config_placement: ConfigPlacement::OnDisk,
             array_guid,
             array_name: PoolName::new("bootmir").unwrap(),
             granule_size: 4096,
             region_size: 16384,
             io_align: DEFAULT_IO_ALIGN,
-            expected_host_replicas: 2,
             members: vec![
                 MemberMeta::new_data(
                     d0_pu,
@@ -1733,7 +1734,6 @@ mod tests {
                 ),
                 MemberMeta::new_parity(p0_pu, ParityKind::P, MemberState::Ok, 4096, 0, None, None),
             ],
-            lineage: Vec::new(),
         };
 
         let open_u = |p: &std::path::Path| UringDev::open(p, reactor.clone()).unwrap();
@@ -1783,7 +1783,7 @@ mod tests {
         .unwrap();
 
         // 1. Aborted with host Dev error drops h0 and succeeds on retry.
-        let mut degraded = Vec::new();
+        let mut degraded: Option<String> = None;
         let mut attempts = 0usize;
         let (mirror, val) = drive_boot_update(
             &exe,
@@ -1829,17 +1829,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(val, 42);
-        assert_eq!(degraded.len(), 1);
-        assert_eq!(degraded[0].0, h0_cfg);
+        assert!(
+            degraded
+                .as_deref()
+                .is_some_and(|s| s.contains(&h0_cfg.display().to_string()))
+        );
 
         // 2. Committed with durable_replicas >= 1 and a failed host drops h1 without retrying.
+        let mut degraded2: Option<String> = None;
         let (mirror, val) = drive_boot_update::<u32, _, _>(
             &exe,
             &reactor,
             &channel,
             &mut doorbell_buf,
             mirror,
-            &mut degraded,
+            &mut degraded2,
             "committed-drop",
             move |mut m| async move {
                 let seqno = m
@@ -1868,8 +1872,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(val, 7);
-        assert_eq!(degraded.len(), 2);
-        assert_eq!(degraded[1].0, h1_cfg);
+        assert!(
+            degraded2
+                .as_deref()
+                .is_some_and(|s| s.contains(&h1_cfg.display().to_string()))
+        );
 
         // 3. InDoubt (durable_replicas == 0) MUST fail boot fencing rather than returning Ok.
         let Err(err) = drive_boot_update::<u32, _, _>(
@@ -1966,7 +1973,6 @@ mod tests {
             granule_size: 4096,
             region_size: 16384,
             io_align: DEFAULT_IO_ALIGN,
-            expected_host_replicas: 1,
             members: vec![
                 MemberMeta::new_data(
                     d0_pu,
@@ -1985,7 +1991,6 @@ mod tests {
                     None,
                 ),
             ],
-            lineage: Vec::new(),
         };
         let rpath = rebuild_state_path(&intent_dir, &array_guid.to_hex());
 

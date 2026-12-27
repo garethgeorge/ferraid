@@ -1638,7 +1638,7 @@ mod tests {
         };
         use crate::disk::member_format::{
             commit_gpt_member, format_host_intent_file, generate_guid, intent_params_with_epoch,
-            placement_tail_policy, plan_gpt_member,
+            plan_gpt_member,
         };
         use crate::io::metered_dev::{AtomicDiskTelemetry, MeteredUringDev};
         use crate::io::uring_dev::{UringDev, UringReactor};
@@ -1672,16 +1672,14 @@ mod tests {
         let array_guid = generate_guid().unwrap();
         let mut members = Vec::with_capacity(4);
         let mut replicas = Vec::new();
-        let (has_d_cfg, res_d) = placement_tail_policy(ConfigPlacement::All, MemberRole::Data);
+        let has_cfg = ConfigPlacement::OnDisk.has_disk_config();
         for (i, path) in [&d0, &d1].iter().enumerate() {
             let lock = open_exclusive_backing::<ReadWrite>(path).unwrap();
             let plan = plan_gpt_member(
                 path,
                 lock.as_backing_ref(),
                 MemberRole::Data,
-                false,
-                has_d_cfg,
-                res_d,
+                has_cfg,
                 "p2p",
             )
             .unwrap();
@@ -1699,16 +1697,13 @@ mod tests {
             ));
         }
         let parity_cover = members[0].usable_bytes;
-        let (has_p_cfg, res_p) = placement_tail_policy(ConfigPlacement::All, MemberRole::Parity);
         for (kind, path) in [(ParityKind::P, &p0), (ParityKind::Q, &p1)] {
             let lock = open_exclusive_backing::<ReadWrite>(path).unwrap();
             let plan = plan_gpt_member(
                 path,
                 lock.as_backing_ref(),
                 MemberRole::Parity,
-                false,
-                has_p_cfg,
-                res_p,
+                has_cfg,
                 "p2p",
             )
             .unwrap();
@@ -1744,15 +1739,13 @@ mod tests {
 
         let meta = ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
-            config_placement: ConfigPlacement::All,
+            config_placement: ConfigPlacement::OnDisk,
             array_guid: PoolGuid::try_from(array_guid).unwrap(),
             array_name: PoolName::new("p2p").unwrap(),
             granule_size: 4096,
             region_size,
             io_align: DEFAULT_IO_ALIGN,
-            expected_host_replicas: 0,
             members,
-            lineage: Vec::new(),
         };
         let cfg_img = pools_dir
             .join(array_guid.to_hex())
@@ -1762,7 +1755,7 @@ mod tests {
         smol::block_on(ConfigMirror::format(replicas, meta)).unwrap();
 
         let mut opts = StartOptions::for_pool("p2p");
-        opts.host_config_dirs = vec![pools_dir];
+        opts.host_config_dir = Some(pools_dir);
         let mut doorbell_buf = Box::new(0u64);
         let reactor = UringReactor::new(64).unwrap();
         let exe = Rc::new(smol::LocalExecutor::new());
@@ -1779,11 +1772,11 @@ mod tests {
         let n_parity = boot.info.meta.members_of(MemberRole::Parity).count();
         let g = boot.core.layout().granule_size();
         let r = boot.core.layout().region_size();
-        let hp = boot.config.host_paths();
+        let hp = boot.config.host_path();
         let md = config::compute_metadata_status(
             boot.info.meta.config_placement,
             boot.config.disk_replica_count(),
-            &hp,
+            hp.as_deref(),
             &boot.boot_ctx.intent_log_dir,
         );
         let peek = PeekHandle::new(CoreSnapshot::placeholder(
@@ -1918,7 +1911,7 @@ mod tests {
 
         let fx = create_gpt_fixture_sized("reattach_p6", "reapool", 4 << 20, 16 << 10);
         let mut opts = StartOptions::for_pool("reapool");
-        opts.host_config_dirs = vec![fx.pools_dir.clone()];
+        opts.host_config_dir = Some(fx.pools_dir.clone());
         let mut doorbell_buf = Box::new(0u64);
         let reactor = UringReactor::new(64).unwrap();
         let exe = Rc::new(smol::LocalExecutor::new());
@@ -1935,11 +1928,11 @@ mod tests {
         let n_parity = boot.info.meta.members_of(MemberRole::Parity).count();
         let g = boot.core.layout().granule_size();
         let r = boot.core.layout().region_size();
-        let hp = boot.config.host_paths();
+        let hp = boot.config.host_path();
         let md = config::compute_metadata_status(
             boot.info.meta.config_placement,
             boot.config.disk_replica_count(),
-            &hp,
+            hp.as_deref(),
             &boot.boot_ctx.intent_log_dir,
         );
         let peek = PeekHandle::new(CoreSnapshot::placeholder(
@@ -2117,7 +2110,7 @@ mod tests {
         };
         use crate::disk::member_format::{
             commit_gpt_member, format_host_intent_file, generate_guid, intent_params_with_epoch,
-            placement_tail_policy, plan_gpt_member,
+            plan_gpt_member,
         };
         use crate::io::uring_dev::UringReactor;
         use crate::test_support::{make_sparse, tempdir};
@@ -2145,16 +2138,14 @@ mod tests {
         }
         let array_guid = generate_guid().unwrap();
         let mut members = Vec::with_capacity(3);
-        let (has_d_cfg, res_d) = placement_tail_policy(ConfigPlacement::Host, MemberRole::Data);
+        let has_cfg = ConfigPlacement::Host.has_disk_config();
         for (i, path) in [&d0, &d1].iter().enumerate() {
             let lock = open_exclusive_backing::<ReadWrite>(path).unwrap();
             let plan = plan_gpt_member(
                 path,
                 lock.as_backing_ref(),
                 MemberRole::Data,
-                false,
-                has_d_cfg,
-                res_d,
+                has_cfg,
                 "hpool",
             )
             .unwrap();
@@ -2168,15 +2159,12 @@ mod tests {
             ));
         }
         let parity_cover = members[0].usable_bytes;
-        let (has_p_cfg, res_p) = placement_tail_policy(ConfigPlacement::Host, MemberRole::Parity);
         let p_lock = open_exclusive_backing::<ReadWrite>(&p0).unwrap();
         let p_plan = plan_gpt_member(
             &p0,
             p_lock.as_backing_ref(),
             MemberRole::Parity,
-            false,
-            has_p_cfg,
-            res_p,
+            has_cfg,
             "hpool",
         )
         .unwrap();
@@ -2212,9 +2200,7 @@ mod tests {
             granule_size: 4096,
             region_size,
             io_align: DEFAULT_IO_ALIGN,
-            expected_host_replicas: 1,
             members,
-            lineage: Vec::new(),
         };
         let cfg_img = pools_dir
             .join(array_guid.to_hex())
@@ -2227,7 +2213,7 @@ mod tests {
         .unwrap();
 
         let mut opts = StartOptions::for_pool("hpool");
-        opts.host_config_dirs = vec![pools_dir];
+        opts.host_config_dir = Some(pools_dir);
         let mut doorbell_buf = Box::new(0u64);
         let reactor = UringReactor::new(64).unwrap();
         let exe = Rc::new(smol::LocalExecutor::new());
@@ -2244,11 +2230,11 @@ mod tests {
         let n_parity = boot.info.meta.members_of(MemberRole::Parity).count();
         let g = boot.core.layout().granule_size();
         let r = boot.core.layout().region_size();
-        let hp = boot.config.host_paths();
+        let hp = boot.config.host_path();
         let md = config::compute_metadata_status(
             boot.info.meta.config_placement,
             boot.config.disk_replica_count(),
-            &hp,
+            hp.as_deref(),
             &boot.boot_ctx.intent_log_dir,
         );
         let peek = PeekHandle::new(CoreSnapshot::placeholder(

@@ -1,5 +1,5 @@
 //! Pool locality classification and 3-tier pool selector matching across
-//! probed disks and equal host config directories.
+//! probed disks and the host config directory.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -9,46 +9,38 @@ use ferraid_core::config_store::DecodedConfigPage;
 use ferraid_core::meta::{ArrayMeta, Guid, MetaPartUuid};
 
 use crate::disk::host_config::{
-    host_config_paths_for_pool, normalized_hex_prefix, read_verified_config_img_for_pool,
-    scan_host_configs_in_dirs,
+    host_config_path_for_pool, normalized_hex_prefix, read_verified_config_img_for_pool,
+    resolve_host_config_dir, scan_host_configs,
 };
 use crate::disk::probe::{
     ProbeOptions, ProbedConfigSlice, ProbedDisk, probe_disks, probe_pools_in,
 };
 
-/// Host-side registration state for `array_guid` across configured equal host
-/// config directories.
+/// Host-side registration state for `array_guid` in the host config directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PoolLocality {
-    /// At least one configured host config directory carries an authenticated
-    /// `config.img` matching `array_guid`.
+    /// The host config directory carries an authenticated `config.img` matching
+    /// `array_guid`.
     Local,
-    /// Zero valid `config.img` replicas match `array_guid`, but at least one
-    /// corrupt, zero-byte, or wrong-pool `config.img` file exists on disk.
+    /// A corrupt, zero-byte, or wrong-pool `config.img` file exists on disk for
+    /// `array_guid`.
     LocalCorrupt,
-    /// No `config.img` exists for `array_guid` in any configured host config directory.
+    /// No `config.img` exists for `array_guid` in the host config directory.
     Foreign,
 }
 
-/// Classify whether `array_guid` is registered locally in any equal directory
-/// in `host_config_dirs` (falling back to `[default_host_pools_dir()]` when empty).
-/// Authenticates candidate `config.img` files strictly read-only via
-/// [`read_verified_config_img_for_pool`].
-pub fn classify_pool_locality(array_guid: Guid, host_config_dirs: &[PathBuf]) -> PoolLocality {
-    let mut saw_file = false;
-    for path in host_config_paths_for_pool(host_config_dirs, array_guid) {
-        if !path.is_file() {
-            continue;
-        }
-        saw_file = true;
-        if read_verified_config_img_for_pool(&path, array_guid).is_some() {
-            return PoolLocality::Local;
-        }
+/// Classify whether `array_guid` is registered locally in `host_config_dir`
+/// (falling back to `default_host_pools_dir()` when `None`). Authenticates
+/// `config.img` strictly read-only via [`read_verified_config_img_for_pool`].
+pub fn classify_pool_locality(array_guid: Guid, host_config_dir: Option<&Path>) -> PoolLocality {
+    let path = host_config_path_for_pool(host_config_dir, array_guid);
+    if !path.is_file() {
+        return PoolLocality::Foreign;
     }
-    if saw_file {
-        PoolLocality::LocalCorrupt
+    if read_verified_config_img_for_pool(&path, array_guid).is_some() {
+        PoolLocality::Local
     } else {
-        PoolLocality::Foreign
+        PoolLocality::LocalCorrupt
     }
 }
 
@@ -76,9 +68,9 @@ pub enum PoolSelectError {
 /// Options governing [`select_pool`].
 #[derive(Debug, Clone)]
 pub struct SelectPoolOptions {
-    /// Equal host config directories (defaults to `[default_host_pools_dir()]` when empty).
-    pub host_config_dirs: Vec<PathBuf>,
-    /// When `true`, include valid `config.img` entries from `host_config_dirs`.
+    /// Host config directory (defaults to `default_host_pools_dir()` when `None`).
+    pub host_config_dir: Option<PathBuf>,
+    /// When `true`, include valid `config.img` entries from `host_config_dir`.
     pub include_host_configs: bool,
     /// When `true`, reject on-disk config replicas belonging to any pool other
     /// than the matched pool (multi-pool disk set -> `Ambiguous`, wrong single
@@ -91,7 +83,7 @@ pub struct SelectPoolOptions {
 impl Default for SelectPoolOptions {
     fn default() -> Self {
         Self {
-            host_config_dirs: Vec::new(),
+            host_config_dir: None,
             include_host_configs: true,
             reject_other_disk_pools: false,
             probe: ProbeOptions::default(),
@@ -110,9 +102,9 @@ pub struct SelectedPool {
     /// On-disk `ConfigPage` slices belonging to `array_guid` (plus undecoded
     /// Partition 2 slices whose `part_uuid` is registered in `best_meta`).
     pub disk_config_slices: Vec<ProbedConfigSlice>,
-    /// Candidate `<dir>/<array_guid>/config.img` paths across equal host dirs
-    /// (empty when `include_host_configs == false`).
-    pub host_config_paths: Vec<PathBuf>,
+    /// Candidate `<host_dir>/<array_guid>/config.img` path (`None` when
+    /// `include_host_configs == false`).
+    pub host_config_path: Option<PathBuf>,
 }
 
 /// True when `(cand_seqno, cand_epoch)` is strictly newer than `(prev_seqno, prev_epoch)`.
@@ -162,7 +154,7 @@ pub fn select_by_pool_selector<'a>(
 }
 
 /// Select exactly one pool matching required non-empty `selector` across
-/// probed `devices` and (optionally) equal `opts.host_config_dirs`.
+/// probed `devices` and (optionally) `opts.host_config_dir`.
 ///
 /// Always enforces 3-tier matching — never silently overrides a mismatched
 /// selector with whatever pool happens to be on disk.
@@ -177,8 +169,9 @@ pub fn select_pool(
     }
 
     let disks = probe_disks(devices, &opts.probe)?;
+    let host_dir = resolve_host_config_dir(opts.host_config_dir.as_deref());
     let host_configs = if opts.include_host_configs {
-        scan_host_configs_in_dirs(&opts.host_config_dirs)
+        scan_host_configs(&host_dir)
     } else {
         Vec::new()
     };
@@ -319,11 +312,9 @@ pub fn select_pool(
         .cloned()
         .collect();
 
-    let host_config_paths = if opts.include_host_configs {
-        host_config_paths_for_pool(&opts.host_config_dirs, array_guid)
-    } else {
-        Vec::new()
-    };
+    let host_config_path = opts
+        .include_host_configs
+        .then(|| host_config_path_for_pool(Some(&host_dir), array_guid));
 
     Ok(SelectedPool {
         array_guid,
@@ -331,7 +322,7 @@ pub fn select_pool(
         best_page,
         disks,
         disk_config_slices,
-        host_config_paths,
+        host_config_path,
     })
 }
 
@@ -426,13 +417,12 @@ mod tests {
     fn make_meta(pool_guid: Guid, name: &str) -> ArrayMeta {
         ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
-            config_placement: ConfigPlacement::All,
+            config_placement: ConfigPlacement::OnDisk,
             array_guid: PoolGuid::try_from(pool_guid).unwrap(),
             array_name: PoolName::new(name).unwrap(),
             granule_size: 4096,
             region_size: 1 << 20,
             io_align: DEFAULT_IO_ALIGN,
-            expected_host_replicas: 0,
             members: vec![
                 MemberMeta::new_data(
                     ferraid_core::meta::PayloadPartUuid::try_from(guid(1)).unwrap(),
@@ -451,7 +441,6 @@ mod tests {
                     None,
                 ),
             ],
-            lineage: Vec::new(),
         }
     }
 
@@ -467,7 +456,6 @@ mod tests {
             "ferraid-member",
             &meta.array_name,
             true,
-            0,
         )
         .unwrap();
         planned.payload.part_uuid = *m.part_uuid.as_bytes();
@@ -494,56 +482,54 @@ mod tests {
     }
 
     #[test]
-    fn classify_pool_locality_checks_all_equal_dirs() {
+    fn classify_pool_locality_distinguishes_foreign_corrupt_and_local() {
         let tmp = tempdir();
-        let dir_a = tmp.path().join("a");
-        let dir_b = tmp.path().join("b");
+        let host_dir = tmp.path().join("pools");
         let g = guid(42);
         let other_g = guid(99);
 
-        // Multiple empty dirs must still be Foreign.
+        // Missing file -> Foreign.
         assert_eq!(
-            classify_pool_locality(g, &[dir_a.clone(), dir_b.clone()]),
+            classify_pool_locality(g, Some(&host_dir)),
             PoolLocality::Foreign
         );
 
-        // A 0-byte `config.img` in dir_a must classify as LocalCorrupt (never Local).
-        let cfg_a = host_config_path(&dir_a.join(g.to_hex()));
-        std::fs::create_dir_all(cfg_a.parent().unwrap()).unwrap();
-        std::fs::write(&cfg_a, b"").unwrap();
+        // 0-byte `config.img` -> LocalCorrupt.
+        let cfg = host_config_path(&host_dir.join(g.to_hex()));
+        std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        std::fs::write(&cfg, b"").unwrap();
         assert_eq!(
-            classify_pool_locality(g, &[dir_a.clone(), dir_b.clone()]),
+            classify_pool_locality(g, Some(&host_dir)),
             PoolLocality::LocalCorrupt
         );
 
-        // A blank 8 KiB zero `config.img` in dir_b also stays LocalCorrupt.
-        let cfg_b = host_config_path(&dir_b.join(g.to_hex()));
-        create_or_ensure_config_img(&cfg_b).unwrap();
+        // Blank 8 KiB zero `config.img` -> LocalCorrupt.
+        std::fs::remove_file(&cfg).unwrap();
+        create_or_ensure_config_img(&cfg).unwrap();
         assert_eq!(
-            classify_pool_locality(g, &[dir_a.clone(), dir_b.clone()]),
+            classify_pool_locality(g, Some(&host_dir)),
             PoolLocality::LocalCorrupt
         );
 
-        // A valid ConfigPage belonging to a DIFFERENT `array_guid` stays LocalCorrupt.
+        // Valid ConfigPage belonging to a DIFFERENT `array_guid` -> LocalCorrupt.
         smol::block_on(ConfigMirror::format(
-            vec![(FileDev::open(&cfg_b, true).unwrap(), ReplicaId::Host(0))],
+            vec![(FileDev::open(&cfg, true).unwrap(), ReplicaId::Host(0))],
             make_meta(other_g, "other"),
         ))
         .unwrap();
         assert_eq!(
-            classify_pool_locality(g, &[dir_a.clone(), dir_b.clone()]),
+            classify_pool_locality(g, Some(&host_dir)),
             PoolLocality::LocalCorrupt
         );
 
-        // Valid authenticated ConfigPage matching `g` in dir_b makes the pool Local
-        // even while dir_a still has a 0-byte file.
+        // Valid authenticated ConfigPage matching `g` -> Local.
         smol::block_on(ConfigMirror::format(
-            vec![(FileDev::open(&cfg_b, true).unwrap(), ReplicaId::Host(0))],
+            vec![(FileDev::open(&cfg, true).unwrap(), ReplicaId::Host(0))],
             make_meta(g, "target"),
         ))
         .unwrap();
         assert_eq!(
-            classify_pool_locality(g, &[dir_a, dir_b]),
+            classify_pool_locality(g, Some(&host_dir)),
             PoolLocality::Local
         );
     }
@@ -551,8 +537,7 @@ mod tests {
     #[test]
     fn select_pool_enforces_selector_and_reject_other_disk_pools() {
         let tmp = tempdir();
-        let host_a = tmp.path().join("host-a");
-        let host_b = tmp.path().join("host-b");
+        let host_dir = tmp.path().join("host");
         let d_alpha = tmp.path().join("alpha.img");
         let d_beta = tmp.path().join("beta.img");
 
@@ -566,7 +551,7 @@ mod tests {
 
         // Empty / whitespace selector always rejected.
         let opts = SelectPoolOptions {
-            host_config_dirs: vec![host_a.clone(), host_b.clone()],
+            host_config_dir: Some(host_dir.clone()),
             include_host_configs: true,
             reject_other_disk_pools: false,
             probe: ProbeOptions::default(),
@@ -604,7 +589,7 @@ mod tests {
         let picked = select_pool("alpha", &[d_alpha.clone(), d_beta.clone()], &opts).unwrap();
         assert_eq!(picked.array_guid, g_alpha);
         assert_eq!(picked.disk_config_slices.len(), 1);
-        assert_eq!(picked.host_config_paths.len(), 2);
+        assert!(picked.host_config_path.is_some());
 
         let amb = select_pool("alpha", &[d_alpha.clone(), d_beta.clone()], &strict).unwrap_err();
         assert!(matches!(
@@ -612,8 +597,8 @@ mod tests {
             Some(PoolSelectError::Ambiguous(_))
         ));
 
-        // Host config in second equal dir resolves even when no disks are passed.
-        let cfg_b = host_config_path(&host_b.join(g_beta.to_hex()));
+        // Host config resolves even when no disks are passed.
+        let cfg_b = host_config_path(&host_dir.join(g_beta.to_hex()));
         create_or_ensure_config_img(&cfg_b).unwrap();
         smol::block_on(ConfigMirror::format(
             vec![(FileDev::open(&cfg_b, true).unwrap(), ReplicaId::Host(0))],
@@ -626,7 +611,7 @@ mod tests {
 
         // Host config matches alpha while passed disk is beta with reject_other_disk_pools=true
         // -> PoolMismatch (never silently opens beta or uses alpha host config against beta disk).
-        let cfg_a = host_config_path(&host_a.join(g_alpha.to_hex()));
+        let cfg_a = host_config_path(&host_dir.join(g_alpha.to_hex()));
         create_or_ensure_config_img(&cfg_a).unwrap();
         smol::block_on(ConfigMirror::format(
             vec![(FileDev::open(&cfg_a, true).unwrap(), ReplicaId::Host(0))],
@@ -654,8 +639,6 @@ mod tests {
         bolero::check!(name = "prop_select_by_pool_selector_precedence")
             .with_type::<(Vec<([u8; 16], u8)>, u8, bool, u8)>()
             .for_each(|(raw_entries, sel_kind, upper, raw_prefix_len)| {
-                // Build unique non-zero GUIDs with bounded pool names (some deliberately
-                // equal to hex prefixes/GUIDs of other pools to stress tier precedence).
                 let mut seen = BTreeSet::new();
                 let mut entries: Vec<(Guid, String)> = Vec::new();
                 for (i, (bytes, name_tag)) in raw_entries.iter().take(6).enumerate() {

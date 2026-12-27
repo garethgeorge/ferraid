@@ -2115,7 +2115,7 @@ mod tests {
         let (dir, ublk_path, ctx, devs, pools_dir, _pool_guid) = setup_mock_ublk_pool("ublkpool");
         let boot_coord = || {
             let mut opts = StartOptions::for_pool("ublkpool");
-            opts.host_config_dirs = vec![pools_dir.clone()];
+            opts.host_config_dir = Some(pools_dir.clone());
             let boot = spawn_with_options(devs.clone(), opts).unwrap();
             let outcome = boot.waiter.wait().unwrap();
             (boot, outcome)
@@ -2489,7 +2489,7 @@ mod tests {
 
         let (_dir, _ublk_path, _ctx, devs, pools_dir, _pool_guid) = setup_mock_ublk_pool("waitreb");
         let mut opts = StartOptions::for_pool("waitreb");
-        opts.host_config_dirs = vec![pools_dir];
+        opts.host_config_dir = Some(pools_dir);
         let boot = spawn_with_options(devs, opts).unwrap();
         let boot_id = boot.boot_id;
         let outcome = boot.waiter.wait().unwrap();
@@ -2554,7 +2554,7 @@ mod tests {
         };
         use crate::disk::member_format::{
             commit_gpt_member, format_host_intent_file, generate_guid, intent_params_with_epoch,
-            placement_tail_policy, plan_gpt_member,
+            plan_gpt_member,
         };
         use crate::test_support::{make_sparse, tempdir};
         use ferraid_core::config_store::{ConfigMirror, ReplicaId};
@@ -2582,19 +2582,12 @@ mod tests {
         let array_guid = generate_guid().unwrap();
         let mut members = Vec::with_capacity(3);
         let mut replicas = Vec::new();
-        let (has_d_cfg, res_d) = placement_tail_policy(ConfigPlacement::All, MemberRole::Data);
+        let has_cfg = ConfigPlacement::OnDisk.has_disk_config();
         for (i, path) in [&d0, &d1].iter().enumerate() {
             let lock = open_exclusive_backing::<ReadWrite>(path).unwrap();
-            let plan = plan_gpt_member(
-                path,
-                lock.as_backing_ref(),
-                MemberRole::Data,
-                false,
-                has_d_cfg,
-                res_d,
-                name,
-            )
-            .unwrap();
+            let plan =
+                plan_gpt_member(path, lock.as_backing_ref(), MemberRole::Data, has_cfg, name)
+                    .unwrap();
             let fmt = commit_gpt_member(path, &lock, &plan).unwrap();
             replicas.push((
                 fmt.meta_slice.unwrap(),
@@ -2609,15 +2602,12 @@ mod tests {
             ));
         }
         let parity_cover = members[0].usable_bytes;
-        let (has_p_cfg, res_p) = placement_tail_policy(ConfigPlacement::All, MemberRole::Parity);
         let p_lock = open_exclusive_backing::<ReadWrite>(&p0).unwrap();
         let p_plan = plan_gpt_member(
             &p0,
             p_lock.as_backing_ref(),
             MemberRole::Parity,
-            false,
-            has_p_cfg,
-            res_p,
+            has_cfg,
             name,
         )
         .unwrap();
@@ -2650,15 +2640,13 @@ mod tests {
         let pool_guid = PoolGuid::try_from(array_guid).unwrap();
         let meta = ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
-            config_placement: ConfigPlacement::All,
+            config_placement: ConfigPlacement::OnDisk,
             array_guid: pool_guid,
             array_name: PoolName::new(name).unwrap(),
             granule_size: 4096,
             region_size,
             io_align: DEFAULT_IO_ALIGN,
-            expected_host_replicas: 1,
             members,
-            lineage: Vec::new(),
         };
         let cfg_img = pools_dir
             .join(array_guid.to_hex())
@@ -2682,7 +2670,7 @@ mod tests {
         mock.set_user_recovery_unavailable(true);
 
         let mut opts = StartOptions::for_pool("norecover");
-        opts.host_config_dirs = vec![pools_dir];
+        opts.host_config_dir = Some(pools_dir);
         let boot = spawn_with_options(devs, opts).unwrap();
         let outcome = boot.waiter.wait().unwrap();
         let handle = attach_or_recover_vdevs_with_backend(boot, outcome, Some(ctx), mock).unwrap();
@@ -2714,7 +2702,7 @@ mod tests {
         let (dir, ublk_path, ctx, devs, pools_dir, pool_guid) = setup_mock_ublk_pool("forcedel");
         let mock = MockUblkKernel::new();
         let mut opts = StartOptions::for_pool("forcedel");
-        opts.host_config_dirs = vec![pools_dir];
+        opts.host_config_dir = Some(pools_dir);
         let boot = spawn_with_options(devs, opts).unwrap();
         let outcome = boot.waiter.wait().unwrap();
         let handle =

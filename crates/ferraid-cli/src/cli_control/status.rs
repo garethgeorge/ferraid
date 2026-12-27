@@ -1,5 +1,5 @@
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
@@ -342,14 +342,14 @@ fn render_pool_list(
 pub fn cmd_pool_list(
     scan_dir: Option<&Path>,
     run_dir: Option<&Path>,
-    host_config_dirs: &[PathBuf],
+    host_config_dir: Option<&Path>,
     scan_disks: bool,
     style: RenderStyle,
 ) -> Result<CommandOutcome> {
     cmd_pool_list_with_root(
         scan_dir,
         run_dir,
-        host_config_dirs,
+        host_config_dir,
         scan_disks,
         is_root(),
         style,
@@ -359,14 +359,14 @@ pub fn cmd_pool_list(
 fn cmd_pool_list_with_root(
     scan_dir: Option<&Path>,
     run_dir: Option<&Path>,
-    host_config_dirs: &[PathBuf],
+    host_config_dir: Option<&Path>,
     scan_disks: bool,
     has_root: bool,
     style: RenderStyle,
 ) -> Result<CommandOutcome> {
     ensure_scan_disks_root_with_flag(scan_disks, has_root)?;
     let run_dir = resolve_run_dir(run_dir);
-    let pools = discover_all_pools(&run_dir, host_config_dirs, scan_dir, scan_disks)?;
+    let pools = discover_all_pools(&run_dir, host_config_dir, scan_dir, scan_disks)?;
     render_pool_list(&pools, style, scan_disks || scan_dir.is_some())
 }
 
@@ -488,7 +488,7 @@ pub fn cmd_top(
     color: ColorMode,
     json: bool,
     run_dir: Option<&Path>,
-    host_config_dirs: &[PathBuf],
+    host_config_dir: Option<&Path>,
 ) -> Result<ExitClass> {
     let mut out = std::io::stdout();
     cmd_top_with_io(
@@ -498,7 +498,7 @@ pub fn cmd_top(
         color,
         json,
         run_dir,
-        host_config_dirs,
+        host_config_dir,
         &mut out,
     )
 }
@@ -511,7 +511,7 @@ pub(super) fn cmd_top_with_io<W: Write>(
     color: ColorMode,
     json: bool,
     run_dir: Option<&Path>,
-    host_config_dirs: &[PathBuf],
+    host_config_dir: Option<&Path>,
     out: &mut W,
 ) -> Result<ExitClass> {
     let clamped_ms = clamp_watch_interval_ms(interval_ms);
@@ -522,7 +522,7 @@ pub(super) fn cmd_top_with_io<W: Write>(
         color,
         json,
         run_dir,
-        host_config_dirs,
+        host_config_dir,
         out,
     )
 }
@@ -535,11 +535,11 @@ pub(super) fn cmd_top_with_interval<W: Write>(
     color: ColorMode,
     json: bool,
     run_dir: Option<&Path>,
-    host_config_dirs: &[PathBuf],
+    host_config_dir: Option<&Path>,
     out: &mut W,
 ) -> Result<ExitClass> {
     let run_dir = resolve_run_dir(run_dir);
-    let pools = discover_local_pools(&run_dir, host_config_dirs);
+    let pools = discover_local_pools(&run_dir, host_config_dir);
     let target = resolve_live_pool_from(&pools, pool, true)?;
 
     #[cfg(feature = "tui")]
@@ -577,7 +577,7 @@ pub fn cmd_status(
     color: ColorMode,
     scan_dir: Option<&Path>,
     run_dir: Option<&Path>,
-    host_config_dirs: &[PathBuf],
+    host_config_dir: Option<&Path>,
 ) -> Result<CommandOutcome> {
     let mut stderr = std::io::stderr();
     cmd_status_with_io(
@@ -588,7 +588,7 @@ pub fn cmd_status(
         color,
         scan_dir,
         run_dir,
-        host_config_dirs,
+        host_config_dir,
         is_root(),
         &mut stderr,
     )
@@ -603,7 +603,7 @@ pub(super) fn cmd_status_with_io<W: Write>(
     color: ColorMode,
     scan_dir: Option<&Path>,
     run_dir: Option<&Path>,
-    host_config_dirs: &[PathBuf],
+    host_config_dir: Option<&Path>,
     has_root: bool,
     err: &mut W,
 ) -> Result<CommandOutcome> {
@@ -615,7 +615,7 @@ pub(super) fn cmd_status_with_io<W: Write>(
         return cmd_pool_list_with_root(
             scan_dir,
             Some(&resolved_run_dir),
-            host_config_dirs,
+            host_config_dir,
             scan_disks,
             has_root,
             style,
@@ -625,7 +625,7 @@ pub(super) fn cmd_status_with_io<W: Write>(
     let scanned = scan_disks || scan_dir.is_some();
     let target = if scanned {
         let live_local = if scan_dir.is_none() && pool.is_some() {
-            let locals = discover_local_pools(&resolved_run_dir, host_config_dirs);
+            let locals = discover_local_pools(&resolved_run_dir, host_config_dir);
             match_pool_in_list(&locals, pool, true)
                 .ok()
                 .filter(|kp| !kp.liveness.is_stopped())
@@ -637,12 +637,12 @@ pub(super) fn cmd_status_with_io<W: Write>(
             Some(kp) => kp,
             None => {
                 let pools =
-                    discover_all_pools(&resolved_run_dir, host_config_dirs, scan_dir, scan_disks)?;
+                    discover_all_pools(&resolved_run_dir, host_config_dir, scan_dir, scan_disks)?;
                 match_pool_in_list(&pools, pool, true)?.clone()
             }
         }
     } else {
-        let locals = discover_local_pools(&resolved_run_dir, host_config_dirs);
+        let locals = discover_local_pools(&resolved_run_dir, host_config_dir);
         if pool.is_none() && locals.len() != 1 {
             return render_pool_list(&locals, style, false);
         }
@@ -693,6 +693,8 @@ pub(super) fn cmd_status_with_io<W: Write>(
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
     use ferraid_core::meta::Guid;
     use std::collections::BTreeMap;
@@ -729,11 +731,11 @@ mod tests {
         use std::os::unix::net::UnixListener;
 
         use ferraid_control::control::ipc::RpcClientError;
-        use ferraid_core::format::config_page::{CommitPhase, ConfigPage};
+        use ferraid_core::format::config_page::ConfigPage;
         use ferraid_core::meta::{
             ARRAY_META_FORMAT_VERSION, DEFAULT_IO_ALIGN, Hash128, MemberMeta, PoolGuid, PoolName,
         };
-        use ferraid_datapath::disk::host_config::host_config_paths_for_pool;
+        use ferraid_datapath::disk::host_config::host_config_path_for_pool;
         use ferraid_datapath::disk::pool_lock::{
             RuntimeMeta, admin_sock_path, meta_json_path, write_runtime_meta,
         };
@@ -750,7 +752,6 @@ mod tests {
                 granule_size: 4096,
                 region_size: 65536,
                 io_align: DEFAULT_IO_ALIGN,
-                expected_host_replicas: 1,
                 members: vec![
                     MemberMeta::new_data(
                         ferraid_core::meta::PayloadPartUuid::try_from(Guid([0x11; 16])).unwrap(),
@@ -769,13 +770,11 @@ mod tests {
                         None,
                     ),
                 ],
-                lineage: Vec::new(),
             };
-            let page = ConfigPage::encode_page(&meta, 1, 1, CommitPhase::Committed, Hash128::ZERO)
-                .unwrap();
+            let page = ConfigPage::encode_page(&meta, 1, 1, Hash128::ZERO).unwrap();
             let mut img = vec![0u8; 8192];
             img[..4096].copy_from_slice(&page);
-            let path = host_config_paths_for_pool(&[host_dir.to_path_buf()], guid)[0].clone();
+            let path = host_config_path_for_pool(Some(host_dir), guid);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, &img).unwrap();
         };
@@ -829,7 +828,7 @@ mod tests {
             ColorMode::Never,
             None,
             Some(&run_dir),
-            std::slice::from_ref(&host_dir),
+            Some(&host_dir),
             false,
             &mut stderr,
         )
@@ -899,7 +898,7 @@ mod tests {
                 ColorMode::Never,
                 None,
                 Some(&run_dir),
-                std::slice::from_ref(&host_dir),
+                Some(&host_dir),
                 false,
                 &mut stderr2,
             )

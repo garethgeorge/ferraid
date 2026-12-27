@@ -41,7 +41,7 @@ pub(crate) fn make_gpt_disk(path: &Path, len: u64, label: &str) {
         .write(true)
         .open(path)
         .unwrap();
-    let parts = plan_member_gpt(len, 512, MemberRole::Data, label, label, false, 0)
+    let parts = plan_member_gpt(len, 512, MemberRole::Data, label, label, false)
         .unwrap()
         .partitions();
     write_gpt_layout(&f, len, 512, generate_gpt_uuid().unwrap(), &parts).unwrap();
@@ -115,7 +115,7 @@ pub(crate) fn sample_array_status(name: &str, guid: Guid) -> ArrayStatus {
     ];
     status.parity_cover = 1 << 20;
     status.metadata = MetadataStatus {
-        config_placement: ConfigPlacement::All,
+        config_placement: ConfigPlacement::OnDisk,
         disk_copies: 2,
         host_config_paths: Vec::new(),
         intent_dir: None,

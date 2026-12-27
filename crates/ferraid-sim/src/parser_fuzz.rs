@@ -13,9 +13,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use arbitrary::Unstructured;
 use ferraid_core::array::{ArrayStats, DiskHealth};
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
-use ferraid_core::config_store::{
-    CommitPhase, ConfigMirror, ReplicaId, read_best, read_both_slots,
-};
+use ferraid_core::config_store::{ConfigMirror, ReplicaId, read_best, read_both_slots};
 use ferraid_core::disk::DiskMetrics;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::format::config_page::{
@@ -100,13 +98,12 @@ fn sample_intent_uuid(seed: u8) -> IntentPartUuid {
 fn sample_meta() -> ArrayMeta {
     ArrayMeta {
         format_version: ARRAY_META_FORMAT_VERSION,
-        config_placement: ConfigPlacement::All,
+        config_placement: ConfigPlacement::OnDisk,
         array_guid: PoolGuid::try_new(sample_guid(0xAA)).expect("non-zero pool guid"),
         array_name: PoolName::new("tank").expect("valid pool name"),
         granule_size: 4096,
         region_size: 16384,
         io_align: DEFAULT_IO_ALIGN,
-        expected_host_replicas: 0,
         members: vec![
             MemberMeta::new_data(
                 sample_payload_uuid(0x10),
@@ -132,7 +129,6 @@ fn sample_meta() -> ArrayMeta {
                 Some(sample_intent_uuid(0x80)),
             ),
         ],
-        lineage: vec![],
     }
 }
 
@@ -286,15 +282,9 @@ pub fn fuzz_config_page_bytes(data: &[u8]) {
     // 4. Positive round-trip on a valid `Unstructured`-drawn `ArrayMeta` +
     //    `P0-2`/`F-12b` corrupt higher-epoch A/B fallback invariant.
     let valid_meta = structured::draw_valid_array_meta(&mut u);
-    let min_seq = structured::min_valid_page_seqno(&valid_meta);
-    let seqno = min_seq.saturating_add(u.int_in_range(0..=32u64).unwrap_or(0));
+    let seqno = 1u64.saturating_add(u.int_in_range(0..=32u64).unwrap_or(0));
     let epoch = u.int_in_range(1..=1024u64).unwrap_or(1);
-    let phase = if u.arbitrary().unwrap_or(true) {
-        CommitPhase::Committed
-    } else {
-        CommitPhase::Tentative
-    };
-    let valid_page = ConfigPage::encode_page(&valid_meta, seqno, epoch, phase, Hash128::ZERO)
+    let valid_page = ConfigPage::encode_page(&valid_meta, seqno, epoch, Hash128::ZERO)
         .expect("valid_meta encodes");
     let decoded = SealedPage::open::<ConfigPage>(&valid_page)
         .expect("sealed config page opens")
@@ -303,7 +293,6 @@ pub fn fuzz_config_page_bytes(data: &[u8]) {
     assert_eq!(decoded.meta, valid_meta);
     assert_eq!(decoded.seqno, seqno);
     assert_eq!(decoded.epoch, epoch);
-    assert_eq!(decoded.phase, phase);
 
     let corrupt_higher = structured::draw_corrupt_higher_epoch_config_page(
         &mut u,
@@ -315,7 +304,6 @@ pub fn fuzz_config_page_bytes(data: &[u8]) {
         &valid_meta,
         seqno,
         epoch,
-        phase,
         &corrupt_higher,
     );
 
@@ -465,10 +453,8 @@ pub fn fuzz_array_meta_bytes(data: &[u8]) {
                 serde_json::from_slice(&json).expect("serialized meta deserializes");
             assert_eq!(roundtrip, meta);
             assert_eq!(canonical_meta_hash(&roundtrip).ok(), Some(h1));
-            let min_seq = structured::min_valid_page_seqno(&meta);
-            let encoded =
-                ConfigPage::encode_page(&meta, min_seq, 1, CommitPhase::Committed, Hash128::ZERO)
-                    .expect("validated meta encodes");
+            let encoded = ConfigPage::encode_page(&meta, 1, 1, Hash128::ZERO)
+                .expect("validated meta encodes");
             let decoded = SealedPage::open::<ConfigPage>(&encoded)
                 .expect("encoded page opens")
                 .decode_and_verify(Some(&meta.array_guid))
@@ -573,14 +559,8 @@ pub fn fuzz_config_slots_bytes(data: &[u8]) {
     // 2. `Unstructured`-drawn valid `ArrayMeta` + corrupt higher-epoch A/B fallback (`P0-2`).
     let mut u = Unstructured::new(data);
     let meta = structured::draw_valid_array_meta(&mut u);
-    let min_seq = structured::min_valid_page_seqno(&meta);
-    let seqno = min_seq.saturating_add(u.int_in_range(0..=32u64).unwrap_or(0));
+    let seqno = 1u64.saturating_add(u.int_in_range(0..=32u64).unwrap_or(0));
     let epoch = u.int_in_range(1..=1000u64).unwrap_or(1);
-    let phase = if u.arbitrary().unwrap_or(true) {
-        CommitPhase::Committed
-    } else {
-        CommitPhase::Tentative
-    };
     let hdr_guid = meta.array_guid;
 
     let m0 = meta.members[0]
@@ -591,7 +571,7 @@ pub fn fuzz_config_slots_bytes(data: &[u8]) {
         .get(1)
         .and_then(|m| m.meta_part_uuid)
         .unwrap_or_else(|| sample_meta_uuid(0x60));
-    let slot0_page = ConfigPage::encode_page(&meta, seqno, epoch, phase, Hash128::ZERO)
+    let slot0_page = ConfigPage::encode_page(&meta, seqno, epoch, Hash128::ZERO)
         .expect("validated meta encodes cleanly");
     let slot1_page = structured::draw_corrupt_higher_epoch_config_page(
         &mut u,
@@ -599,13 +579,7 @@ pub fn fuzz_config_slots_bytes(data: &[u8]) {
         seqno.saturating_add(1),
         epoch.saturating_add(1),
     );
-    structured::assert_config_ab_corrupt_higher_epoch_fallback(
-        &meta,
-        seqno,
-        epoch,
-        phase,
-        &slot1_page,
-    );
+    structured::assert_config_ab_corrupt_higher_epoch_fallback(&meta, seqno, epoch, &slot1_page);
 
     drive(&mut ex, {
         let d0c = d0.clone();
@@ -627,7 +601,6 @@ pub fn fuzz_config_slots_bytes(data: &[u8]) {
                     .expect("valid slot present");
                 assert_eq!(best.seqno, seqno);
                 assert_eq!(best.epoch, epoch);
-                assert_eq!(best.phase, phase);
                 assert_eq!(best.meta, expected_meta);
             }
             let slot1_valid_unfiltered = SealedPage::open::<ConfigPage>(&slot1_page)
@@ -642,7 +615,6 @@ pub fn fuzz_config_slots_bytes(data: &[u8]) {
             } else {
                 assert_eq!(best_unfiltered.seqno, seqno);
                 assert_eq!(best_unfiltered.epoch, epoch);
-                assert_eq!(best_unfiltered.phase, phase);
                 assert_eq!(best_unfiltered.meta, expected_meta);
             }
             let mirror = ConfigMirror::read_agree(
@@ -877,10 +849,9 @@ pub fn fuzz_parsers_one(seed: u64, rounds_per_parser: usize) -> Result<ParserFuz
 
     let meta = sample_meta();
     let valid_meta_json = serde_json::to_vec(&meta).expect("serialize sample meta");
-    let valid_config_page =
-        ConfigPage::encode_page(&meta, 1, 7, CommitPhase::Committed, Hash128::ZERO)
-            .expect("encode sample config page")
-            .to_vec();
+    let valid_config_page = ConfigPage::encode_page(&meta, 1, 7, Hash128::ZERO)
+        .expect("encode sample config page")
+        .to_vec();
     let valid_rebuild = RebuildState {
         array_guid: meta.array_guid,
         member_role: MemberRole::Parity,
@@ -1201,8 +1172,8 @@ pub fn emit_host_seeds(out_dir: &std::path::Path) -> std::io::Result<usize> {
 
     let meta = sample_meta();
     let meta_json = serde_json::to_vec(&meta).expect("sample_meta serializes");
-    let cfg_page = ConfigPage::encode_page(&meta, 1, 1, CommitPhase::Committed, Hash128::ZERO)
-        .expect("sample_meta encodes");
+    let cfg_page =
+        ConfigPage::encode_page(&meta, 1, 1, Hash128::ZERO).expect("sample_meta encodes");
     let rs_page = RebuildState {
         array_guid: meta.array_guid,
         member_role: MemberRole::Data,
@@ -1358,20 +1329,14 @@ pub fn emit_host_seeds(out_dir: &std::path::Path) -> std::io::Result<usize> {
     // 9. fuzz_config_2pc
     write_seed(
         "fuzz_config_2pc",
-        "seed_all",
+        "seed_ondisk",
         &[0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 2, 1, 3, 5],
         &mut total,
     )?;
     write_seed(
         "fuzz_config_2pc",
-        "seed_parity",
-        &[1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 1, 2, 4, 5],
-        &mut total,
-    )?;
-    write_seed(
-        "fuzz_config_2pc",
         "seed_host",
-        &[2, 0, 0, 0, 0, 0, 0, 0, 2, 1, 0, 1, 2, 3, 5, 5],
+        &[1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 1, 2, 3, 5, 5],
         &mut total,
     )?;
 
@@ -1419,7 +1384,7 @@ pub fn emit_host_seeds(out_dir: &std::path::Path) -> std::io::Result<usize> {
 pub mod structured {
     use arbitrary::Unstructured;
     use ferraid_core::blockdev::BlockDev;
-    use ferraid_core::config_store::{CommitPhase, read_best};
+    use ferraid_core::config_store::read_best;
     use ferraid_core::format::config_page::{CONFIG_MIN_BYTES, CONFIG_PAYLOAD_LEN, ConfigPage};
     use ferraid_core::format::sealed::{
         FORMAT_VERSION, PAGE_SIZE, PageRole, SEALED_BODY_LEN, SealedPage,
@@ -1427,8 +1392,8 @@ pub mod structured {
     use ferraid_core::intent::{IntentBitmapPage, IntentHeaderPage, IntentLog};
     use ferraid_core::meta::{
         ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, Guid, Hash128, IntentPartUuid,
-        LineageEntry, MAX_ARRAY_NAME_LEN, MAX_LINEAGE_ENTRIES, MAX_MEMBERS, MemberMeta, MemberRole,
-        MemberRoleSpec, MemberState, MetaPartUuid, PayloadPartUuid, PoolGuid, PoolName,
+        MAX_ARRAY_NAME_LEN, MAX_MEMBERS, MemberMeta, MemberRole, MemberRoleSpec, MemberState,
+        MetaPartUuid, PayloadPartUuid, PoolGuid, PoolName,
     };
     use ferraid_core::parity::{DataSlot, ParityKind};
     use ferraid_core::rebuild_state::RebuildState;
@@ -1507,14 +1472,14 @@ pub mod structured {
         Guid(raw)
     }
 
-    /// Draw a guaranteed-valid [`ArrayMeta`] from `u` covering `All`/`Parity`/
-    /// `Host` placements, `1..=6` data + `1..=3` parity members, `512`/`4096`
-    /// `io_align`, unique non-zero member GUIDs, and bounded lineage entries.
+    /// Draw a guaranteed-valid [`ArrayMeta`] from `u` covering `OnDisk`/`Host`
+    /// placements, `1..=6` data + `1..=3` parity members, `512`/`4096`
+    /// `io_align`, and unique non-zero member GUIDs.
     pub fn draw_valid_array_meta(u: &mut Unstructured<'_>) -> ArrayMeta {
-        let placement = match u.int_in_range(0..=2u8).unwrap_or(0) {
-            0 => ConfigPlacement::All,
-            1 => ConfigPlacement::Parity,
-            _ => ConfigPlacement::Host,
+        let placement = if u.arbitrary().unwrap_or(true) {
+            ConfigPlacement::OnDisk
+        } else {
+            ConfigPlacement::Host
         };
         let io_align = if u.arbitrary().unwrap_or(false) {
             4096u32
@@ -1568,10 +1533,10 @@ pub mod structured {
                 _ => MemberState::Ok,
             };
             let meta_uuid = match placement {
-                ConfigPlacement::All => {
+                ConfigPlacement::OnDisk if u.arbitrary().unwrap_or(true) => {
                     Some(MetaPartUuid::try_new(next_guid()).expect("non-zero meta uuid"))
                 }
-                ConfigPlacement::Parity | ConfigPlacement::Host => None,
+                _ => None,
             };
             members.push(MemberMeta::new_data(
                 PayloadPartUuid::try_new(next_guid()).expect("non-zero payload uuid"),
@@ -1591,7 +1556,7 @@ pub mod structured {
             };
             let parity_epoch: u64 = u.int_in_range(0..=100u64).unwrap_or(0);
             let meta_uuid = match placement {
-                ConfigPlacement::All | ConfigPlacement::Parity => {
+                ConfigPlacement::OnDisk => {
                     Some(MetaPartUuid::try_new(next_guid()).expect("non-zero meta uuid"))
                 }
                 ConfigPlacement::Host => None,
@@ -1612,26 +1577,6 @@ pub mod structured {
             ));
         }
 
-        let expected_host_replicas = match placement {
-            ConfigPlacement::Host => u.int_in_range(1..=4u16).unwrap_or(2),
-            ConfigPlacement::All | ConfigPlacement::Parity => u.int_in_range(0..=2u16).unwrap_or(0),
-        };
-
-        let lineage_len = u.int_in_range(0..=MAX_LINEAGE_ENTRIES.min(6)).unwrap_or(0);
-        let mut lineage = Vec::with_capacity(lineage_len);
-        let mut seq = 1u64;
-        for _ in 0..lineage_len {
-            let mut h = [0u8; 16];
-            for byte in &mut h {
-                *byte = u.arbitrary().unwrap_or(0x42);
-            }
-            lineage.push(LineageEntry {
-                seqno: seq,
-                blob_hash: Hash128(h),
-            });
-            seq += u.int_in_range(1..=3u64).unwrap_or(1);
-        }
-
         ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
             config_placement: placement,
@@ -1640,9 +1585,7 @@ pub mod structured {
             granule_size,
             region_size,
             io_align,
-            expected_host_replicas,
             members,
-            lineage,
         }
     }
 
@@ -1786,26 +1729,20 @@ pub mod structured {
     }
 
     /// Build a **validly-sealed** higher-epoch `ConfigPage` containing a
-    /// fuzzer-selected semantic defect (`P0-2` / `F-12b`) across all 12 header
-    /// defects (`0..=11`) and all 11 valid-XXH3-128 & valid-`payload_hash`
-    /// `ConfigPayload` defects (`12..=22`).
+    /// fuzzer-selected semantic defect (`P0-2` / `F-12b`) across all 11 header
+    /// defects (`0..=10`) and all 11 valid-XXH3-128 & valid-`payload_hash`
+    /// `ConfigPayload` defects (`11..=21`).
     pub fn draw_corrupt_higher_epoch_config_page(
         u: &mut Unstructured<'_>,
         base_meta: &ArrayMeta,
         higher_seqno: u64,
         higher_epoch: u64,
     ) -> [u8; PAGE_SIZE] {
-        let mut p = ConfigPage::try_from_meta(
-            base_meta,
-            higher_seqno,
-            higher_epoch,
-            CommitPhase::Committed,
-            Hash128::ZERO,
-        )
-        .expect("valid base_meta encodes");
-        let mode = u.int_in_range(0..=22u8).unwrap_or(0);
+        let mut p = ConfigPage::try_from_meta(base_meta, higher_seqno, higher_epoch, Hash128::ZERO)
+            .expect("valid base_meta encodes");
+        let mode = u.int_in_range(0..=21u8).unwrap_or(0);
         match mode {
-            // --- Header defects (0..=11) ---
+            // --- Header defects (0..=10) ---
             0 => p.header.magic[0] ^= 0xFF,
             1 => p.header.format_version = (FORMAT_VERSION + 1).into(),
             2 => {
@@ -1815,68 +1752,69 @@ pub mod structured {
                     PageRole::IntentHeader as u8
                 };
             }
-            3 => p.header.phase = u.int_in_range(2..=255u8).unwrap_or(7),
-            4 => p.header.reserved0 = u.int_in_range(1..=u16::MAX).unwrap_or(1).into(),
-            5 => p.header.array_guid = [0u8; 16],
-            6 => p.header.payload_hash[0] ^= 0xFF,
-            7 => {
+            3 => {
+                let idx = u.int_in_range(0..=2usize).unwrap_or(0);
+                p.header.reserved0[idx] = u.int_in_range(1..=255u8).unwrap_or(1);
+            }
+            4 => p.header.array_guid = [0u8; 16],
+            5 => p.header.payload_hash[0] ^= 0xFF,
+            6 => {
                 let idx = u
                     .int_in_range(0..=(p.header.reserved1.len() - 1))
                     .unwrap_or(3);
                 p.header.reserved1[idx] = u.int_in_range(1..=255u8).unwrap_or(0xAA);
             }
-            8 => p.header.seqno = 0u64.into(),
-            9 => p.header.epoch = 0u64.into(),
-            10 => {
+            7 => p.header.seqno = 0u64.into(),
+            8 => p.header.epoch = 0u64.into(),
+            9 => {
                 // Foreign non-zero pool GUID (rejected whenever expect_guid is supplied).
                 p.header.array_guid[0] ^= 0xFF;
                 if p.header.array_guid == [0u8; 16] {
                     p.header.array_guid[1] ^= 0xFF;
                 }
             }
-            11 => {
+            10 => {
                 p.header.payload_len = if u.arbitrary().unwrap_or(true) {
                     (CONFIG_PAYLOAD_LEN as u16 + 1).into()
                 } else {
                     0u16.into()
                 };
             }
-            // --- Valid-XXH3-128 & valid-payload_hash ConfigPayload defects (12..=22) ---
-            12 => {
+            // --- Valid-XXH3-128 & valid-payload_hash ConfigPayload defects (11..=21) ---
+            11 => {
                 let idx = u
                     .int_in_range(0..=(p.payload.reserved_tail.len() - 1))
                     .unwrap_or(0);
                 p.payload.reserved_tail[idx] = u.int_in_range(1..=255u8).unwrap_or(1);
             }
-            13 => {
+            12 => {
                 let idx = u
                     .int_in_range(0..=(p.payload.meta_header.reserved.len() - 1))
                     .unwrap_or(17);
                 p.payload.meta_header.reserved[idx] = u.int_in_range(1..=255u8).unwrap_or(0x42);
             }
-            14 => p.payload.meta_header.array_name_len = (MAX_ARRAY_NAME_LEN as u8) + 1,
-            15 => {
+            13 => p.payload.meta_header.array_name_len = (MAX_ARRAY_NAME_LEN as u8) + 1,
+            14 => {
                 // Valid len, invalid UTF-8 bytes in array_name (zero tail so UTF-8 check trips).
                 p.payload.meta_header.array_name.fill(0);
                 p.payload.meta_header.array_name_len = 4;
                 p.payload.meta_header.array_name[0..4].copy_from_slice(&[0xFF, 0xFE, 0x80, 0x81]);
             }
-            16 => {
+            15 => {
                 // Non-zero trailing byte past array_name_len.
                 let n = p.payload.meta_header.array_name_len as usize;
                 p.payload.meta_header.array_name[n] = u.int_in_range(1..=255u8).unwrap_or(0x20);
             }
-            17 => p.payload.meta_header.config_placement = u.int_in_range(3..=255u8).unwrap_or(99),
-            18 => p.payload.meta_header.member_count = (MAX_MEMBERS as u16 + 1).into(),
-            19 => p.payload.meta_header.lineage_len = (MAX_LINEAGE_ENTRIES as u8) + 1,
-            20 => {
+            16 => p.payload.meta_header.config_placement = u.int_in_range(2..=255u8).unwrap_or(99),
+            17 => p.payload.meta_header.member_count = (MAX_MEMBERS as u16 + 1).into(),
+            18 => {
                 let m_idx = u
                     .int_in_range(0..=(base_meta.members.len() - 1))
                     .unwrap_or(0);
                 p.payload.members[m_idx].flags =
                     (p.payload.members[m_idx].flags.get() | 0x8000_0000).into();
             }
-            21 => {
+            19 => {
                 if let Some(parity_idx) = base_meta
                     .members
                     .iter()
@@ -1887,6 +1825,7 @@ pub mod structured {
                     p.payload.members[0].slot = u8::MAX;
                 }
             }
+            20 => p.payload.meta_header.granule_size = 0u64.into(),
             _ => {
                 // Non-zero unused member slot entry.
                 if base_meta.members.len() < MAX_MEMBERS {
@@ -1896,7 +1835,7 @@ pub mod structured {
                 }
             }
         }
-        if mode >= 12 {
+        if mode >= 11 {
             p.header.payload_hash = p.payload.hash().0;
         }
         SealedPage::seal_to_bytes(&p)
@@ -2026,12 +1965,6 @@ pub mod structured {
         }
     }
 
-    /// Minimum `ConfigPage` header `seqno` valid for `meta` (strictly greater
-    /// than every entry in `meta.lineage`, or `1` when lineage is empty).
-    pub fn min_valid_page_seqno(meta: &ArrayMeta) -> u64 {
-        meta.lineage.last().map_or(1, |e| e.seqno.saturating_add(1))
-    }
-
     /// `P0-2` / `F-12b` positive invariant for `ConfigPage` / `read_best`:
     /// valid Slot A + validly-sealed higher-epoch semantically-corrupt Slot B
     /// MUST fall back to Slot A in BOTH slot orientations.
@@ -2039,10 +1972,9 @@ pub mod structured {
         valid_meta: &ArrayMeta,
         seqno: u64,
         epoch: u64,
-        phase: CommitPhase,
         corrupt_higher_slot: &[u8; PAGE_SIZE],
     ) {
-        let valid_p = ConfigPage::encode_page(valid_meta, seqno, epoch, phase, Hash128::ZERO)
+        let valid_p = ConfigPage::encode_page(valid_meta, seqno, epoch, Hash128::ZERO)
             .expect("valid_meta encodes");
         let guid = valid_meta.array_guid;
 
@@ -2069,7 +2001,6 @@ pub mod structured {
             .expect("AbPair::open_parsed must fall back to intact config slot");
             assert_eq!(best.seqno, seqno);
             assert_eq!(best.epoch, epoch);
-            assert_eq!(best.phase, phase);
             assert_eq!(&best.meta, valid_meta);
         }
     }
@@ -2102,15 +2033,8 @@ mod tests {
             let meta = structured::draw_valid_array_meta(&mut u);
             meta.validate()
                 .unwrap_or_else(|e| panic!("round {round}: generated ArrayMeta invalid: {e}"));
-            let page_seqno = structured::min_valid_page_seqno(&meta);
-            let encoded = ConfigPage::encode_page(
-                &meta,
-                page_seqno,
-                10,
-                CommitPhase::Committed,
-                Hash128::ZERO,
-            )
-            .expect("generated ArrayMeta encodes");
+            let encoded = ConfigPage::encode_page(&meta, 1, 10, Hash128::ZERO)
+                .expect("generated ArrayMeta encodes");
             let cp = SealedPage::open::<ConfigPage>(&encoded).expect("sealed ConfigPage opens");
             let decoded = cp
                 .decode_and_verify(Some(&meta.array_guid))
@@ -2170,8 +2094,8 @@ mod tests {
             );
         }
 
-        // Sweep across 0..64 input bytes so every config-page corruption mode (0..=22) fires,
-        // and prove all 17 distinct ConfigDecodeError discriminants are actually produced.
+        // Sweep across 0..64 input bytes so every config-page corruption mode (0..=21) fires,
+        // and prove all 16 distinct ConfigDecodeError discriminants are actually produced.
         let meta = sample_meta();
         let mut seen_cfg_errors = std::collections::BTreeSet::new();
         for seed_b in 0..64u8 {
@@ -2183,18 +2107,12 @@ mod tests {
                 .decode_and_verify(Some(&meta.array_guid))
                 .expect_err("corrupt higher config page must fail decode_and_verify");
             seen_cfg_errors.insert(format!("{:?}", std::mem::discriminant(&err)));
-            structured::assert_config_ab_corrupt_higher_epoch_fallback(
-                &meta,
-                3,
-                5,
-                CommitPhase::Committed,
-                &corrupt_b,
-            );
+            structured::assert_config_ab_corrupt_higher_epoch_fallback(&meta, 3, 5, &corrupt_b);
         }
         assert_eq!(
             seen_cfg_errors.len(),
-            17,
-            "expected all 17 ConfigDecodeError variants across 23 corruption modes"
+            16,
+            "expected all 16 ConfigDecodeError variants across 22 corruption modes"
         );
     }
 

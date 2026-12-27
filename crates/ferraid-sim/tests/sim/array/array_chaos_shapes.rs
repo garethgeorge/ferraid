@@ -1206,15 +1206,13 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
 
         let init_meta = ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
-            config_placement: ConfigPlacement::All,
+            config_placement: ConfigPlacement::OnDisk,
             array_guid,
             array_name: PoolName::new(format!("race-pool-{seed}")).expect("valid pool name"),
             granule_size: GRANULE,
             region_size: REGION,
             io_align: DEFAULT_IO_ALIGN,
-            expected_host_replicas: 0,
             members,
-            lineage: vec![],
         };
         let fmt_pairs: Vec<(SimDev, ReplicaId)> = init_disk_entries
             .iter()

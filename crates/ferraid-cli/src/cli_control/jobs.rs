@@ -1,5 +1,5 @@
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
@@ -55,7 +55,7 @@ pub fn cmd_scrub(
     json: bool,
     style: RenderStyle,
     run_dir: Option<&Path>,
-    host_config_dirs: &[PathBuf],
+    host_config_dir: Option<&Path>,
 ) -> Result<CommandOutcome> {
     cmd_scrub_with_interval(
         pool,
@@ -64,7 +64,7 @@ pub fn cmd_scrub(
         json,
         style,
         run_dir,
-        host_config_dirs,
+        host_config_dir,
         poll_interval(),
     )
 }
@@ -77,11 +77,11 @@ pub(crate) fn cmd_scrub_with_interval(
     json: bool,
     style: RenderStyle,
     run_dir: Option<&Path>,
-    host_config_dirs: &[PathBuf],
+    host_config_dir: Option<&Path>,
     interval: Duration,
 ) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
-    let target = resolve_live_pool(pool, true, &run_dir, host_config_dirs)?;
+    let target = resolve_live_pool(pool, true, &run_dir, host_config_dir)?;
 
     let op_kind = if verify_only {
         OpKind::Verify
@@ -224,10 +224,10 @@ pub fn cmd_job_control(
     action: JobAction,
     style: RenderStyle,
     run_dir: Option<&Path>,
-    host_config_dirs: &[PathBuf],
+    host_config_dir: Option<&Path>,
 ) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
-    let target = resolve_live_pool(Some(pool), false, &run_dir, host_config_dirs)?;
+    let target = resolve_live_pool(Some(pool), false, &run_dir, host_config_dir)?;
     IpcClient::new(&target.admin_sock).job_control(op, action)?;
     let action_word = action.to_string();
     let human = format!(

@@ -56,8 +56,8 @@ fn canary_tests_use_default_fuzzer_only() {
 
     assert_eq!(
         blocks.len(),
-        8,
-        "expected exactly 8 #[cfg(feature = \"canary-...\")] tests in sim_canaries.rs, found {}: {:?}",
+        7,
+        "expected exactly 7 #[cfg(feature = \"canary-...\")] tests in sim_canaries.rs, found {}: {:?}",
         blocks.len(),
         blocks.iter().map(|(f, _)| f.as_str()).collect::<Vec<_>>()
     );

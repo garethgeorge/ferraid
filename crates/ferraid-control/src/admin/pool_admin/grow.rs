@@ -14,9 +14,9 @@ use ferraid_proto::rpc::{ActionPlan, ConfirmFlags, PlanImpact};
 
 use crate::admin::op::{LocalPoolTarget, OfflineOp, PoolView, verify_plan_and_outcomes};
 use crate::admin::pool_create::{
-    DataInitMode, MemberTargetInput, PlannedMemberLayout, PlannedTargets,
-    best_effort_udevadm_settle, commit_planned_member, enforce_planned_targets,
-    open_exclusive_members, open_inspect_all, plan_member_targets, reject_unplanned_outcomes,
+    DataInitMode, MemberTargetInput, PlannedTargets, best_effort_udevadm_settle,
+    commit_planned_member, enforce_planned_targets, open_exclusive_members, open_inspect_all,
+    plan_member_targets, reject_unplanned_outcomes,
 };
 
 use super::{mark_all_parity_dirty, sync_and_commit_offline_update};
@@ -28,7 +28,7 @@ use super::{mark_all_parity_dirty, sync_and_commit_offline_update};
 pub struct AddOptions {
     pub data_init: DataInitMode,
     pub force: bool,
-    pub host_config_dirs: Vec<PathBuf>,
+    pub host_config_dir: Option<PathBuf>,
     pub intent_log_dir: Option<PathBuf>,
     pub run_dir: Option<PathBuf>,
 }
@@ -151,21 +151,29 @@ fn plan_add(
     .context("invalid geometry after add")?;
 
     let parity_cover = if planned.layouts.iter().all(Option::is_some) {
+        let new_usables: Vec<u64> = planned
+            .layouts
+            .iter()
+            .map(|l| {
+                l.as_ref()
+                    .expect("all_planned")
+                    .usable_bytes_aligned(MemberRole::Data, io_align)
+            })
+            .collect::<Result<Vec<_>>>()?;
         let pc = compute_and_check_add_parity_cover(
             view.meta,
             &layout,
-            planned
-                .layouts
-                .iter()
-                .filter_map(|l| l.as_ref().map(PlannedMemberLayout::usable_bytes)),
+            new_usables.into_iter(),
             io_align,
         )?;
         let mut staged_meta = view.meta.clone();
         for (idx, item) in planned.layouts.iter().enumerate() {
             let item = item.as_ref().expect("all_planned");
-            staged_meta
-                .members
-                .push(item.staged_member_meta(MemberRole::Data, assigned_slots[idx])?);
+            staged_meta.members.push(item.staged_member_meta(
+                MemberRole::Data,
+                assigned_slots[idx],
+                io_align,
+            )?);
         }
         staged_meta
             .validate()
@@ -246,13 +254,14 @@ impl<'a> OfflineOp for AddDisksOp<'a> {
 
         let mut locked = self.target.lock(false, None)?;
         let lp = &mut locked.lp;
-        let view = lp.as_view();
+        let view = PoolView::from_offline(lp);
         let assigned_slots =
             validate_add_pre_open(&view, self.target.member_devices, self.new_data)?;
         let open_specs = build_add_specs(self.new_data, &assigned_slots);
         let opened =
             open_exclusive_members(&open_specs, view.meta.config_placement, self.opts.data_init)?;
 
+        let io_align = u64::from(view.meta.io_align);
         let pa = {
             let inputs: Vec<MemberTargetInput<'_>> = open_specs
                 .iter()
@@ -295,7 +304,7 @@ impl<'a> OfflineOp for AddDisksOp<'a> {
             let layout = layout.expect("verified Ok in enforce_planned_targets");
             let label = format!("data-{slot}");
             let committed =
-                commit_planned_member(path, MemberRole::Data, slot, open_handle, layout)
+                commit_planned_member(path, MemberRole::Data, slot, io_align, open_handle, layout)
                     .with_context(|| format!("format added disk {}", path.display()))?;
             wrote_block_gpt |= committed.wrote_block_gpt;
             let part_uuid = committed.member.part_uuid;
@@ -342,7 +351,7 @@ pub fn add_data_disks_with_options(
         target: LocalPoolTarget {
             pool,
             member_devices,
-            host_config_dirs: &opts.host_config_dirs,
+            host_config_dir: opts.host_config_dir.as_deref(),
             run_dir: opts.run_dir.as_deref(),
         },
         new_data,

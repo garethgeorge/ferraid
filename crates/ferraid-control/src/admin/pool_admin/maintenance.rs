@@ -3,17 +3,19 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use ferraid_core::meta::{Guid, PoolName};
+use ferraid_datapath::disk::assemble::{
+    OpenPoolOptions, RecoverySnapshot, inspect_replicas_for_recovery, open_replicas_for_recovery,
+};
 use ferraid_datapath::disk::device::{
     DeviceKey, ExclusiveBacking, ReadWrite, device_key_for, open_exclusive_backing,
     open_inspect_backing,
 };
 use ferraid_datapath::disk::host_config::{
-    find_host_pool_name_collision, matches_pool_selector, resolve_host_config_dirs,
-    scan_host_configs_in_dirs,
+    find_host_pool_name_collision, matches_pool_selector, resolve_host_config_dir,
+    scan_host_configs,
 };
 use ferraid_datapath::disk::member_format::{WipeScope, wipe_member_slices_locked};
 use ferraid_datapath::disk::planner::{FingerprintTarget, fingerprint_plan};
-use ferraid_datapath::disk::pool_lock::validate_safe_name;
 use ferraid_datapath::disk::preflight::{
     InspectedDevice, dedup_canonical_devices, ensure_unmounted_and_unheld, inspect_backing,
 };
@@ -42,13 +44,12 @@ pub struct RenamePoolOp<'a> {
 }
 
 fn plan_rename(view: &PoolView<'_>, new_name: &str) -> Result<(ActionPlan, PoolName, String)> {
-    validate_safe_name(new_name).context("invalid new pool name")?;
     let target_name = PoolName::new(new_name).context("invalid new pool name")?;
     view.require_ok_members_present(None)?;
     let old_name = view.meta.array_name.to_string();
     if old_name != new_name
         && let Some(existing_guid) = find_host_pool_name_collision(
-            view.host_config_dirs,
+            view.host_config_dir,
             &target_name,
             Some(view.meta.array_guid),
         )
@@ -84,7 +85,8 @@ impl<'a> OfflineOp for RenamePoolOp<'a> {
     fn apply(&self, expected: Option<&ActionPlan>) -> Result<RenamePoolReport> {
         let mut locked = self.target.lock(false, None)?;
         let lp = &mut locked.lp;
-        let (live_plan, target_name, old_name) = plan_rename(&lp.as_view(), self.new_name)?;
+        let (live_plan, target_name, old_name) =
+            plan_rename(&PoolView::from_offline(lp), self.new_name)?;
         verify_expected_plan(expected, &live_plan, &self.confirm_flags())?;
         if old_name == self.new_name {
             return Ok(RenamePoolReport {
@@ -113,14 +115,14 @@ pub fn rename_pool_offline(
     pool: &str,
     new_name: &str,
     member_devices: &[PathBuf],
-    host_config_dirs: &[PathBuf],
+    host_config_dir: Option<&Path>,
     run_dir: Option<&Path>,
 ) -> Result<RenamePoolReport> {
     RenamePoolOp {
         target: LocalPoolTarget {
             pool,
             member_devices,
-            host_config_dirs,
+            host_config_dir,
             run_dir,
         },
         new_name,
@@ -143,6 +145,24 @@ pub struct RecoverPoolReport {
 /// Offline `pool recover` operation implementing [`OfflineOp`].
 pub struct RecoverPoolOp<'a> {
     pub target: LocalPoolTarget<'a>,
+    /// Operator-authorized replica selector (`data-0`/`parity-0`,
+    /// `host`/`host:0`/`config.img`, `disk:<uuid>`, UUID, or device path) that
+    /// bypasses `ConfigMirror::read_agree` consensus to resolve split-brain
+    /// (`Diverged`) or active-replica lag `>= 2` (`LineageDiverged`).
+    pub accept_replica: Option<String>,
+}
+
+fn recovery_open_options(target: &LocalPoolTarget<'_>) -> OpenPoolOptions {
+    let mut opts = OpenPoolOptions::for_pool(target.pool);
+    opts.allow_degraded = true;
+    opts.read_only = false;
+    opts.allow_foreign = false;
+    opts.host_config_dir = target.host_config_dir.map(Path::to_path_buf);
+    opts.auto_scan_when_empty = false;
+    opts.reject_other_disk_pools = true;
+    opts.allow_missing_payloads = true;
+    opts.allow_bind_errors = true;
+    opts
 }
 
 fn plan_recover(view: &PoolView<'_>) -> ActionPlan {
@@ -160,18 +180,74 @@ fn plan_recover(view: &PoolView<'_>) -> ActionPlan {
     }
 }
 
+fn plan_recover_accept(snap: &RecoverySnapshot) -> ActionPlan {
+    let replica_id = snap.accepted.id.to_string();
+    let fp = fingerprint_plan(
+        Some(snap.array_guid),
+        snap.max_observed_seqno,
+        FingerprintTarget::AcceptReplica {
+            replica_id: &replica_id,
+            payload_hash: snap.accepted_doc.payload_hash,
+        },
+    );
+    let label_suffix = snap
+        .accepted
+        .label
+        .as_deref()
+        .map(|l| format!(" ({l})"))
+        .unwrap_or_default();
+    ActionPlan {
+        summary: format!(
+            "force-adopt config replica {replica_id}{label_suffix} (seqno {}, hash {}) \
+             for pool '{}' at seqno {}",
+            snap.accepted_doc.seqno,
+            snap.accepted_doc.payload_hash.short_hex(),
+            snap.accepted_doc.meta.array_name,
+            snap.max_observed_seqno.saturating_add(1),
+        ),
+        config_seqno: snap.max_observed_seqno,
+        target_fingerprint: fp,
+        impacts: Vec::new(),
+        required_confirmations: ConfirmFlags::default(),
+    }
+}
+
 impl<'a> OfflineOp for RecoverPoolOp<'a> {
     type Report = RecoverPoolReport;
 
     fn preview(&self) -> Result<ActionPlan> {
+        if let Some(ref target) = self.accept_replica {
+            let opts = recovery_open_options(&self.target);
+            let snap = inspect_replicas_for_recovery(self.target.member_devices, &opts, target)?;
+            return Ok(plan_recover_accept(&snap));
+        }
         let ro = self.target.inspect(false)?;
         Ok(plan_recover(&PoolView::from_inspected(&ro)))
     }
 
     fn apply(&self, expected: Option<&ActionPlan>) -> Result<RecoverPoolReport> {
+        if let Some(ref target) = self.accept_replica {
+            let opts = recovery_open_options(&self.target);
+            let opened =
+                open_replicas_for_recovery(self.target.member_devices, &opts, target, |guid| {
+                    acquire_pool_lock_for(self.target.run_dir, guid)
+                })?;
+            let live_plan = plan_recover_accept(&opened.snapshot);
+            verify_expected_plan(expected, &live_plan, &self.confirm_flags())?;
+            let prev_seqno = opened.snapshot.max_observed_seqno;
+            let array_guid = opened.snapshot.array_guid;
+            let (new_seqno, replicas_synced, committed_meta) = opened.commit()?;
+            return Ok(RecoverPoolReport {
+                array_name: committed_meta.array_name.into_string(),
+                array_guid,
+                prev_seqno,
+                new_seqno,
+                replicas_synced,
+            });
+        }
         let mut locked = self.target.lock(false, None)?;
         let lp = &mut locked.lp;
-        let live_plan = plan_recover(&lp.as_view());
+        let live_plan = plan_recover(&PoolView::from_offline(lp));
         verify_expected_plan(expected, &live_plan, &self.confirm_flags())?;
         let prev_seqno = lp.seqno;
         let (new_seqno, replicas_synced) = sync_and_commit_offline_update(
@@ -191,22 +267,23 @@ impl<'a> OfflineOp for RecoverPoolOp<'a> {
     }
 }
 
-/// OFFLINE `pool recover`: 2PC `ConfigMirror` roll-forward / replica resync
-/// repair helper.
+/// OFFLINE `pool recover`: `ConfigMirror` roll-forward / replica resync repair
+/// helper.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn recover_pool_offline(
     pool: &str,
     member_devices: &[PathBuf],
-    host_config_dirs: &[PathBuf],
+    host_config_dir: Option<&Path>,
     run_dir: Option<&Path>,
 ) -> Result<RecoverPoolReport> {
     RecoverPoolOp {
         target: LocalPoolTarget {
             pool,
             member_devices,
-            host_config_dirs,
+            host_config_dir,
             run_dir,
         },
+        accept_replica: None,
     }
     .apply(None)
 }
@@ -226,14 +303,14 @@ pub struct WipeDisksOp<'a> {
     pub devices: &'a [PathBuf],
     pub confirm_pool: &'a str,
     pub force: bool,
-    pub host_config_dirs: &'a [PathBuf],
+    pub host_config_dir: Option<&'a Path>,
     pub run_dir: Option<&'a Path>,
 }
 
 fn resolve_wipe_owner(
     devices: &[PathBuf],
     confirm_pool: &str,
-    host_dirs: &[PathBuf],
+    host_dir: &Path,
     owners: &[(BTreeSet<Guid>, Option<String>)],
 ) -> Result<(Guid, String, bool, u64)> {
     let mut all_guids: BTreeSet<Guid> = BTreeSet::new();
@@ -259,7 +336,7 @@ fn resolve_wipe_owner(
             .join(", ")
     );
     let pool_guid = *all_guids.iter().next().expect("checked len == 1");
-    let live_host = scan_host_configs_in_dirs(host_dirs)
+    let live_host = scan_host_configs(host_dir)
         .into_iter()
         .find(|(_, page)| page.meta.array_guid.as_guid() == pool_guid);
     let pool_name = live_host
@@ -281,12 +358,12 @@ fn resolve_wipe_owner(
 fn plan_wipe(
     devices: &[PathBuf],
     confirm_pool: &str,
-    host_dirs: &[PathBuf],
+    host_dir: &Path,
     inspected: &[InspectedDevice],
     owners: &[(BTreeSet<Guid>, Option<String>)],
 ) -> Result<(ActionPlan, Guid, String)> {
     let (pool_guid, pool_name, is_registered, seqno) =
-        resolve_wipe_owner(devices, confirm_pool, host_dirs, owners)?;
+        resolve_wipe_owner(devices, confirm_pool, host_dir, owners)?;
     let insp_refs: Vec<&InspectedDevice> = inspected.iter().collect();
     let fp = fingerprint_plan(
         Some(pool_guid),
@@ -321,7 +398,7 @@ fn plan_wipe(
 }
 
 impl<'a> WipeDisksOp<'a> {
-    fn validate_wipe_args(&self) -> Result<Vec<PathBuf>> {
+    fn validate_wipe_args(&self) -> Result<PathBuf> {
         ensure!(
             !self.devices.is_empty(),
             "at least one device path is required"
@@ -331,7 +408,7 @@ impl<'a> WipeDisksOp<'a> {
             "--confirm-pool <pool-or-guid> is required"
         );
         dedup_canonical_devices(self.devices)?;
-        Ok(resolve_host_config_dirs(self.host_config_dirs))
+        Ok(resolve_host_config_dir(self.host_config_dir))
     }
 }
 
@@ -347,7 +424,7 @@ impl<'a> OfflineOp for WipeDisksOp<'a> {
     }
 
     fn preview(&self) -> Result<ActionPlan> {
-        let host_dirs = self.validate_wipe_args()?;
+        let host_dir = self.validate_wipe_args()?;
         let mut inspected = Vec::with_capacity(self.devices.len());
         let mut owners = Vec::with_capacity(self.devices.len());
         for d in self.devices {
@@ -360,7 +437,7 @@ impl<'a> OfflineOp for WipeDisksOp<'a> {
         let (plan, _, _) = plan_wipe(
             self.devices,
             self.confirm_pool,
-            &host_dirs,
+            &host_dir,
             &inspected,
             &owners,
         )?;
@@ -368,7 +445,7 @@ impl<'a> OfflineOp for WipeDisksOp<'a> {
     }
 
     fn apply(&self, expected: Option<&ActionPlan>) -> Result<WipeReport> {
-        let host_dirs = self.validate_wipe_args()?;
+        let host_dir = self.validate_wipe_args()?;
 
         // 1. Lockless RO ownership & confirm_pool verification BEFORE taking pool.lock or RW locks.
         let mut ro_owners = Vec::with_capacity(self.devices.len());
@@ -378,7 +455,7 @@ impl<'a> OfflineOp for WipeDisksOp<'a> {
             ro_owners.push(inspect_device_pool_owners(backing.as_backing_ref())?);
         }
         let (pool_guid, _, _, _) =
-            resolve_wipe_owner(self.devices, self.confirm_pool, &host_dirs, &ro_owners)?;
+            resolve_wipe_owner(self.devices, self.confirm_pool, &host_dir, &ro_owners)?;
 
         // 2. Global lock order: PoolLockGuard -> ExclusiveBacking(RW) sorted by DeviceKey.
         let _pool_lock = acquire_pool_lock_for(self.run_dir, pool_guid)?;
@@ -427,7 +504,7 @@ impl<'a> OfflineOp for WipeDisksOp<'a> {
         let (live_plan, _, pool_name) = plan_wipe(
             &live_paths,
             self.confirm_pool,
-            &host_dirs,
+            &host_dir,
             &live_inspected,
             &live_owners,
         )?;
@@ -467,14 +544,14 @@ impl<'a> OfflineOp for WipeDisksOp<'a> {
 pub fn wipe_devices_for_pool(
     devices: &[PathBuf],
     confirm_pool: &str,
-    host_config_dirs: &[PathBuf],
+    host_config_dir: Option<&Path>,
     run_dir: Option<&Path>,
 ) -> Result<WipeReport> {
     WipeDisksOp {
         devices,
         confirm_pool,
         force: true,
-        host_config_dirs,
+        host_config_dir,
         run_dir,
     }
     .apply(None)

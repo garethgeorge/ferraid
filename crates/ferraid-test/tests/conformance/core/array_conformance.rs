@@ -378,7 +378,7 @@ fn array_replace_healthy_member_rejected() {
     assert_file_all_zero(&spare);
 
     // (c) No phantom replacement survives to the next assembly.
-    let intent_dir = effective_intent_dir(None, std::slice::from_ref(&rig.host_config_dir));
+    let intent_dir = effective_intent_dir(None, Some(&rig.host_config_dir));
     let rstate_path = rebuild_state_path(&intent_dir, &rig.array_guid.to_hex());
     assert!(
         read_rebuild_state(&rstate_path)
@@ -464,7 +464,7 @@ fn array_replace_while_rebuilding_rejected() {
     // Restart onto the post-replace member set (d0, spare1, p0): a completed
     // replacement — even one preceded by a rejected attempt — leaves no
     // rebuild.state behind.
-    let intent_dir = effective_intent_dir(None, std::slice::from_ref(&rig.host_config_dir));
+    let intent_dir = effective_intent_dir(None, Some(&rig.host_config_dir));
     let rstate_path = rebuild_state_path(&intent_dir, &rig.array_guid.to_hex());
     assert!(
         !rstate_path.exists(),
@@ -541,7 +541,7 @@ fn array_reattach_failed_member() {
 
     // Restart on the SAME device list: the reattached member (fresh GUID,
     // same path) assembles Ok, with no rebuild.state left behind.
-    let intent_dir = effective_intent_dir(None, std::slice::from_ref(&rig.host_config_dir));
+    let intent_dir = effective_intent_dir(None, Some(&rig.host_config_dir));
     let rstate_path = rebuild_state_path(&intent_dir, &rig.array_guid.to_hex());
     assert!(
         !rstate_path.exists(),
@@ -795,7 +795,7 @@ fn array_kill9_mid_parity_rebuild_recovers() {
     wait_devices_gone(&dev_ids, Duration::from_secs(10));
 
     // ---- Phase 2: off-array rebuild.state + in-process re-assembly ----
-    let intent_dir = effective_intent_dir(None, std::slice::from_ref(&rig.host_config_dir));
+    let intent_dir = effective_intent_dir(None, Some(&rig.host_config_dir));
     let rstate_path = rebuild_state_path(&intent_dir, &rig.array_guid.to_hex());
     let crashed_rs = read_rebuild_state(&rstate_path)
         .expect("read rebuild.state after kill -9")
@@ -966,7 +966,7 @@ fn array_kill9_mid_data_rebuild_traps_restart() {
 
     // Crash-visibility contract: the interrupted rebuild.state checkpoint is
     // durably on disk, and the mirrored config shows d1 Failed.
-    let intent_dir = effective_intent_dir(None, std::slice::from_ref(&rig.host_config_dir));
+    let intent_dir = effective_intent_dir(None, Some(&rig.host_config_dir));
     let rstate_path = rebuild_state_path(&intent_dir, &rig.array_guid.to_hex());
     let crashed_rs = read_rebuild_state(&rstate_path)
         .expect("read rebuild.state after kill -9")
@@ -976,7 +976,7 @@ fn array_kill9_mid_data_rebuild_traps_restart() {
     let lp = ferraid_control::admin::pool_admin::open_pool_in(
         "rig",
         &rig.device_paths(),
-        std::slice::from_ref(&rig.host_config_dir),
+        Some(&rig.host_config_dir),
     )
     .expect("offline open of the crashed pool");
     assert!(
@@ -987,7 +987,7 @@ fn array_kill9_mid_data_rebuild_traps_restart() {
         "data-1 must remain Failed in config: {:?}",
         lp.meta.members
     );
-    // Release `LocatedPool._locks` exclusive member `flock`s before `rig.start()`
+    // Release `OfflinePool._locks` exclusive member `flock`s before `rig.start()`
     // re-opens the same devices.
     drop(lp);
 
@@ -1075,7 +1075,7 @@ fn array_mid_rebuild_pause_resume_and_cancel() {
     let sock = rig.control_socket();
     wait_for_ping(sock, Duration::from_secs(30)).expect("ping");
 
-    let intent_dir = effective_intent_dir(None, std::slice::from_ref(&rig.host_config_dir));
+    let intent_dir = effective_intent_dir(None, Some(&rig.host_config_dir));
     let rstate_path = rebuild_state_path(&intent_dir, &rig.array_guid.to_hex());
 
     admin_plan_exec(
@@ -1372,7 +1372,7 @@ fn array_missing_failed_parity_standin() {
         handle.was_clean,
         "a clean-stopped fully-healed array must recover clean"
     );
-    let intent_dir = effective_intent_dir(None, std::slice::from_ref(&rig.host_config_dir));
+    let intent_dir = effective_intent_dir(None, Some(&rig.host_config_dir));
     assert!(
         !rebuild_state_path(&intent_dir, &rig.array_guid.to_hex()).exists(),
         "no rebuild.state may survive the completed replace"

@@ -642,7 +642,7 @@ mod tests {
         let lbs: u64 = 512;
         make_sparse(path, disk_len);
         let mut planned =
-            plan_member_gpt(disk_len, lbs, role, "ferraid-member", "tank", true, 0).unwrap();
+            plan_member_gpt(disk_len, lbs, role, "ferraid-member", "tank", true).unwrap();
         planned.payload.part_uuid = part_uuid.0;
         let meta_part = planned.meta.as_mut().unwrap();
         meta_part.part_uuid = meta_uuid.0;
@@ -682,13 +682,12 @@ mod tests {
 
         let meta = ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
-            config_placement: ConfigPlacement::All,
+            config_placement: ConfigPlacement::OnDisk,
             array_guid: PoolGuid::try_from(pool_guid).unwrap(),
             array_name: PoolName::new("tank").unwrap(),
             granule_size: 4096,
             region_size: 1 << 20,
             io_align: DEFAULT_IO_ALIGN,
-            expected_host_replicas: 0,
             members: vec![
                 MemberMeta::new_data(
                     ferraid_core::meta::PayloadPartUuid::try_from(d0_pu).unwrap(),
@@ -707,7 +706,6 @@ mod tests {
                     None,
                 ),
             ],
-            lineage: Vec::new(),
         };
 
         write_gpt_member_with_config(&d0_path, MemberRole::Data, d0_pu, d0_mu, &meta);
@@ -770,13 +768,12 @@ mod tests {
 
         let meta = ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
-            config_placement: ConfigPlacement::All,
+            config_placement: ConfigPlacement::OnDisk,
             array_guid: PoolGuid::try_from(pool_guid).unwrap(),
             array_name: PoolName::new("symlinkpool").unwrap(),
             granule_size: 4096,
             region_size: 1 << 20,
             io_align: DEFAULT_IO_ALIGN,
-            expected_host_replicas: 0,
             members: vec![
                 MemberMeta::new_data(
                     ferraid_core::meta::PayloadPartUuid::try_from(d0_pu).unwrap(),
@@ -795,7 +792,6 @@ mod tests {
                     None,
                 ),
             ],
-            lineage: Vec::new(),
         };
 
         write_gpt_member_with_config(&real_gpt, MemberRole::Data, d0_pu, d0_mu, &meta);

@@ -18,7 +18,7 @@
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use ferraid_core::meta::{Guid, MemberRole};
+use ferraid_core::meta::{Guid, Hash128, MemberRole};
 use ferraid_proto::rpc::{
     ActionPlan, ConfirmFlags, ConflictReason, PlanAction, PlanImpact, VdevMount,
 };
@@ -40,6 +40,12 @@ pub enum FingerprintTarget<'a> {
     /// Pool-level action (`pool_rename`, `pool_recover`); `pool_guid` is
     /// already hashed in the envelope header.
     PoolAction(&'a str),
+    /// Operator-authorized conflict resolution (`pool recover --accept-replica`):
+    /// binds both the selected replica identity and its verified payload digest.
+    AcceptReplica {
+        replica_id: &'a str,
+        payload_hash: Hash128,
+    },
 }
 
 /// Deterministic 32-char lowercase hex XXH3-128 fingerprint over pool identity,
@@ -140,6 +146,14 @@ pub fn fingerprint_plan(
         FingerprintTarget::PoolAction(action) => {
             hasher.update(&[4u8]);
             hash_str(&mut hasher, action);
+        }
+        FingerprintTarget::AcceptReplica {
+            replica_id,
+            payload_hash,
+        } => {
+            hasher.update(&[5u8]);
+            hash_str(&mut hasher, replica_id);
+            hasher.update(&payload_hash.0);
         }
     }
 

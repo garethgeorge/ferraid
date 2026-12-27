@@ -1,18 +1,17 @@
 //! Host-side 8 KiB `config.img` replica helpers and unprivileged offline pool
-//! config scanning across equal host config directories.
+//! config scanning in the host config directory.
 //!
 //! Layout and durability contract:
-//! - Default base directory: `/var/lib/ferraid/pools` (`$FERRAID_VAR_DIR/pools`)
-//! - Every host config directory is equal — no primary/secondary hierarchy and
-//!   no per-pool peer config file indirection. Each holds `<dir>/<pool_guid_hex>/config.img`
-//!   (`0750 root:ferraid-mon` dir, `0640 root:ferraid-mon` file).
+//! - Default base directory: `/var/lib/ferraid/pools` (`$FERRAID_VAR_DIR/pools`),
+//!   overridable by a single optional `--host-config-dir <DIR>`.
+//! - Each pool holds `<dir>/<pool_guid_hex>/config.img` (`0750 root:ferraid-mon`
+//!   dir, `0640 root:ferraid-mon` file).
 //! - `config.img` is an 8 KiB dual-slot `ConfigPage` file (`CONFIG_MIN_BYTES`),
 //!   identical in format to GPT Partition 2.
-//! - Offline read-only discovery (`scan_host_configs`, `scan_host_configs_in_dirs`,
-//!   `read_verified_config_img`) opens `config.img` via `open_inspect_backing`
-//!   (never `LOCK_EX`) so it works concurrently against a running daemon.
+//! - Offline read-only discovery (`scan_host_configs`, `read_verified_config_img`)
+//!   opens `config.img` via `open_inspect_backing` (never `LOCK_EX`) so it works
+//!   concurrently against a running daemon.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -62,20 +61,13 @@ pub fn default_host_pools_dir() -> PathBuf {
     default_host_pools_dir_inner(std::env::var_os(FERRAID_VAR_DIR_ENV))
 }
 
-/// Normalize and deduplicate equal host config directories preserving order.
-/// When `dirs` is empty, returns `[default_host_pools_dir()]`.
-pub fn resolve_host_config_dirs(dirs: &[PathBuf]) -> Vec<PathBuf> {
-    if dirs.is_empty() {
-        return vec![default_host_pools_dir()];
+/// Normalize optional host config directory, falling back to
+/// [`default_host_pools_dir`] when `None`.
+pub fn resolve_host_config_dir(dir: Option<&Path>) -> PathBuf {
+    match dir {
+        Some(d) => d.components().collect(),
+        None => default_host_pools_dir(),
     }
-    let mut out = Vec::with_capacity(dirs.len());
-    for dir in dirs {
-        let normalized: PathBuf = dir.components().collect();
-        if !out.contains(&normalized) {
-            out.push(normalized);
-        }
-    }
-    out
 }
 
 /// Path to `config.img` inside `pool_dir`.
@@ -83,28 +75,23 @@ pub fn host_config_path(pool_dir: &Path) -> PathBuf {
     pool_dir.join(CONFIG_IMG_FILENAME)
 }
 
-/// Construct the deduplicated list of `<dir>/<pool_guid_hex>/config.img` paths
-/// across equal `host_config_dirs` (falling back to `[default_host_pools_dir()]`
-/// when empty).
-pub fn host_config_paths_for_pool(host_config_dirs: &[PathBuf], pool_guid: Guid) -> Vec<PathBuf> {
-    let hex = pool_guid.to_hex();
-    resolve_host_config_dirs(host_config_dirs)
-        .into_iter()
-        .map(|dir| host_config_path(&dir.join(&hex)))
-        .collect()
+/// Construct `<dir>/<pool_guid_hex>/config.img` for `pool_guid` in the resolved
+/// host config directory.
+pub fn host_config_path_for_pool(host_config_dir: Option<&Path>, pool_guid: Guid) -> PathBuf {
+    host_config_path(&resolve_host_config_dir(host_config_dir).join(pool_guid.to_hex()))
 }
 
 /// Effective root directory for daemon-owned intent files and `rebuild.state`.
-/// Uses `override_dir` when supplied, otherwise falls back to the first entry
-/// of `resolve_host_config_dirs(host_config_dirs)`.
-pub fn effective_intent_dir(override_dir: Option<&Path>, host_config_dirs: &[PathBuf]) -> PathBuf {
+/// Uses `override_dir` when supplied, otherwise falls back to
+/// `resolve_host_config_dir(host_config_dir)`.
+pub fn effective_intent_dir(
+    override_dir: Option<&Path>,
+    host_config_dir: Option<&Path>,
+) -> PathBuf {
     if let Some(dir) = override_dir {
         return dir.to_path_buf();
     }
-    resolve_host_config_dirs(host_config_dirs)
-        .into_iter()
-        .next()
-        .expect("resolve_host_config_dirs is non-empty")
+    resolve_host_config_dir(host_config_dir)
 }
 
 /// Path to a parity member's daemon-owned host intent file:
@@ -147,14 +134,14 @@ pub fn read_verified_config_img_for_pool(
     read_verified_config_img_inner(path, Some(&expect))
 }
 
-/// Return the [`PoolGuid`] of any existing local pool in `host_dirs` whose
+/// Return the [`PoolGuid`] of any existing local pool in `host_dir` whose
 /// `array_name` matches `name`, ignoring `exclude_guid` when provided.
 pub fn find_host_pool_name_collision(
-    host_dirs: &[PathBuf],
+    host_dir: &Path,
     name: &PoolName,
     exclude_guid: Option<PoolGuid>,
 ) -> Option<PoolGuid> {
-    scan_host_configs_in_dirs(host_dirs)
+    scan_host_configs(host_dir)
         .into_iter()
         .find(|(_, page)| {
             page.meta.array_name == *name && Some(page.meta.array_guid) != exclude_guid
@@ -199,9 +186,9 @@ fn read_verified_config_img_inner(
     }
 }
 
-/// Read and authenticate the best committed (or lone tentative) [`DecodedConfigPage`]
-/// from a `config.img` file WITHOUT acquiring `LOCK_EX` (safe concurrently
-/// against a running daemon).
+/// Read and authenticate the best valid [`DecodedConfigPage`] from a
+/// `config.img` file WITHOUT acquiring `LOCK_EX` (safe concurrently against a
+/// running daemon).
 pub fn read_verified_config_img(path: &Path) -> Option<DecodedConfigPage> {
     read_verified_config_img_inner(path, None)
 }
@@ -231,81 +218,51 @@ pub fn scan_host_configs(base_dir: &Path) -> Vec<(PathBuf, DecodedConfigPage)> {
     out
 }
 
-/// Scan equal host config `dirs` (resolved via [`resolve_host_config_dirs`])
-/// read-only and return one entry per discovered `array_guid`, picking the
-/// highest `(seqno, epoch)` (breaking ties in favor of earlier entries in `dirs`).
-pub fn scan_host_configs_in_dirs(dirs: &[PathBuf]) -> Vec<(PathBuf, DecodedConfigPage)> {
-    let mut best_by_guid: BTreeMap<Guid, (PathBuf, DecodedConfigPage)> = BTreeMap::new();
-    let mut consider = |cfg_path: PathBuf, page: DecodedConfigPage| {
-        let guid = page.meta.array_guid.as_guid();
-        match best_by_guid.get(&guid) {
-            Some((_, prev))
-                if !crate::disk::select::is_newer_config_version(
-                    prev.seqno, prev.epoch, page.seqno, page.epoch,
-                ) => {}
-            _ => {
-                best_by_guid.insert(guid, (cfg_path, page));
-            }
-        }
-    };
-
-    for dir in resolve_host_config_dirs(dirs) {
-        for (cfg_path, page) in scan_host_configs(&dir) {
-            consider(cfg_path, page);
-        }
-    }
-
-    let mut out: Vec<(PathBuf, DecodedConfigPage)> = best_by_guid.into_values().collect();
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
-}
-
-/// Look up a single pool matching non-empty `selector` across equal host config
-/// `dirs` (resolved via [`resolve_host_config_dirs`]) using 3-tier precedence:
+/// Look up a single pool matching non-empty `selector` in the resolved host
+/// config directory using 3-tier precedence:
 /// exact pool name -> exact full GUID -> unique `>= 4`-char hex GUID prefix.
 ///
 /// Never auto-picks a single pool when `selector` is empty or does not match.
-pub fn lookup_host_pool(selector: &str, dirs: &[PathBuf]) -> Result<Option<DecodedConfigPage>> {
+pub fn lookup_host_pool(
+    selector: &str,
+    host_config_dir: Option<&Path>,
+) -> Result<Option<DecodedConfigPage>> {
     let trimmed = selector.trim();
     if trimmed.is_empty() {
         bail!("pool selector must not be empty");
     }
-    let configs = scan_host_configs_in_dirs(dirs);
+    let dir = resolve_host_config_dir(host_config_dir);
+    let configs = scan_host_configs(&dir);
     find_host_pool(&configs, trimmed).map(|opt| opt.cloned())
 }
 
-/// Find raw `<pool_guid>/config.img` files across equal `host_config_dirs`
-/// whose directory name matches `selector` by exact full hex GUID or `>= 4`-char
-/// hex prefix, even if both config slots are zeroed or corrupt. Deduplicated by
-/// canonical path.
-pub fn find_raw_host_config_imgs(host_config_dirs: &[PathBuf], selector: &str) -> Vec<PathBuf> {
+/// Find raw `<pool_guid>/config.img` files in the resolved host config
+/// directory whose directory name matches `selector` by exact full hex GUID or
+/// `>= 4`-char hex prefix, even if both config slots are zeroed or corrupt.
+pub fn find_raw_host_config_imgs(host_config_dir: Option<&Path>, selector: &str) -> Vec<PathBuf> {
     let trimmed = selector.trim();
     if trimmed.is_empty() {
         return Vec::new();
     }
+    let dir = resolve_host_config_dir(host_config_dir);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut subdirs: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|de| de.path()))
+        .filter(|p| p.is_dir())
+        .collect();
+    subdirs.sort();
+
     let mut out = Vec::new();
-    let mut seen = BTreeSet::new();
-    for dir in resolve_host_config_dirs(host_config_dirs) {
-        let Ok(entries) = fs::read_dir(&dir) else {
+    for subdir in subdirs {
+        let Some(name) = subdir.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        let mut subdirs: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok().map(|de| de.path()))
-            .filter(|p| p.is_dir())
-            .collect();
-        subdirs.sort();
-        for subdir in subdirs {
-            let Some(name) = subdir.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if matches_pool_selector_hex(trimmed, "", name) {
-                let cfg = host_config_path(&subdir);
-                if cfg.is_file() {
-                    let canon = fs::canonicalize(&cfg).unwrap_or_else(|_| cfg.clone());
-                    if seen.insert(canon) {
-                        out.push(cfg);
-                    }
-                }
+        if matches_pool_selector_hex(trimmed, "", name) {
+            let cfg = host_config_path(&subdir);
+            if cfg.is_file() {
+                out.push(cfg);
             }
         }
     }
@@ -437,8 +394,7 @@ mod tests {
     }
 
     fn make_meta(pool_guid: Guid, pool_name: &str, placement: ConfigPlacement) -> ArrayMeta {
-        let p_has_cfg = placement != ConfigPlacement::Host;
-        let d_has_cfg = placement == ConfigPlacement::All;
+        let has_cfg = placement.has_disk_config();
         ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
             config_placement: placement,
@@ -447,15 +403,13 @@ mod tests {
             granule_size: 64 << 10,
             region_size: 1 << 20,
             io_align: DEFAULT_IO_ALIGN,
-            expected_host_replicas: 0,
             members: vec![
                 MemberMeta::new_data(
                     ferraid_core::meta::PayloadPartUuid::try_from(guid(10)).unwrap(),
                     DataSlot::new(0).unwrap(),
                     MemberState::Ok,
                     16 << 20,
-                    d_has_cfg
-                        .then(|| ferraid_core::meta::MetaPartUuid::try_from(guid(11)).unwrap()),
+                    has_cfg.then(|| ferraid_core::meta::MetaPartUuid::try_from(guid(11)).unwrap()),
                 ),
                 MemberMeta::new_parity(
                     ferraid_core::meta::PayloadPartUuid::try_from(guid(20)).unwrap(),
@@ -463,41 +417,29 @@ mod tests {
                     MemberState::Ok,
                     16 << 20,
                     0,
-                    p_has_cfg
-                        .then(|| ferraid_core::meta::MetaPartUuid::try_from(guid(21)).unwrap()),
+                    has_cfg.then(|| ferraid_core::meta::MetaPartUuid::try_from(guid(21)).unwrap()),
                     None,
                 ),
             ],
-            lineage: Vec::new(),
         }
     }
 
     #[test]
-    fn resolve_host_config_dirs_defaults_and_dedups_preserving_order() {
+    fn resolve_host_config_dir_defaults_and_normalizes() {
         let a = PathBuf::from("/tmp/ferraid-a");
         let a_slash = PathBuf::from("/tmp/ferraid-a/");
-        let b = PathBuf::from("/tmp/ferraid-b");
 
-        assert_eq!(
-            resolve_host_config_dirs(&[]),
-            vec![default_host_pools_dir()]
-        );
-        assert_eq!(
-            resolve_host_config_dirs(&[b.clone(), a.clone(), a_slash, b.clone()]),
-            vec![b.clone(), a.clone()]
-        );
+        assert_eq!(resolve_host_config_dir(None), default_host_pools_dir());
+        assert_eq!(resolve_host_config_dir(Some(&a_slash)), a);
 
         let g = guid(5);
         assert_eq!(
-            host_config_paths_for_pool(&[a.clone(), b.clone(), a.clone()], g),
-            vec![
-                a.join(g.to_hex()).join(CONFIG_IMG_FILENAME),
-                b.join(g.to_hex()).join(CONFIG_IMG_FILENAME),
-            ]
+            host_config_path_for_pool(Some(&a), g),
+            a.join(g.to_hex()).join(CONFIG_IMG_FILENAME),
         );
-        assert_eq!(effective_intent_dir(None, &[b.clone(), a.clone()]), b);
+        assert_eq!(effective_intent_dir(None, Some(&a)), a);
         assert_eq!(
-            effective_intent_dir(Some(Path::new("/mnt/intent")), &[b, a]),
+            effective_intent_dir(Some(Path::new("/mnt/intent")), Some(&a)),
             PathBuf::from("/mnt/intent")
         );
         assert_eq!(
@@ -565,7 +507,7 @@ mod tests {
         let pools_base = tmp.path().join("pools");
         let p0_path = tmp.path().join("p0_meta.img");
         let pool_guid = guid(3);
-        let meta = make_meta(pool_guid, "beta", ConfigPlacement::Parity);
+        let meta = make_meta(pool_guid, "beta", ConfigPlacement::OnDisk);
 
         let p0_dev = FileDev::create_sized(&p0_path, 64 << 10).unwrap();
         let host_cfg = host_config_path(&pools_base.join(pool_guid.to_hex()));
@@ -602,71 +544,40 @@ mod tests {
     }
 
     #[test]
-    fn equal_dirs_scan_dedups_highest_seqno_and_enforces_selector() {
+    fn scan_and_lookup_host_pool_enforces_selector_and_skips_corrupt() {
         let tmp = tempdir();
-        let dir_a = tmp.path().join("host-a");
-        let dir_b = tmp.path().join("host-b");
+        let dir = tmp.path().join("pools");
 
         let g1 = guid(11);
         let g2 = guid(12);
         let g_bad = guid(13);
 
-        let p1_a = host_config_path(&dir_a.join(g1.to_hex()));
-        let p1_b = host_config_path(&dir_b.join(g1.to_hex()));
-        let p2_b = host_config_path(&dir_b.join(g2.to_hex()));
-        for p in [&p1_a, &p1_b, &p2_b] {
+        let p1 = host_config_path(&dir.join(g1.to_hex()));
+        let p2 = host_config_path(&dir.join(g2.to_hex()));
+        for p in [&p1, &p2] {
             create_or_ensure_config_img(p).unwrap();
         }
-
-        // seqno 1 on both dirs, then seqno 2 only on dir_b.
-        let m1_mirror = smol::block_on(ConfigMirror::format(
-            vec![
-                (FileDev::open(&p1_a, true).unwrap(), ReplicaId::Host(0)),
-                (FileDev::open(&p1_b, true).unwrap(), ReplicaId::Host(1)),
-            ],
-            make_meta(g1, "pool-one-old", ConfigPlacement::Host),
-        ))
-        .unwrap();
-        assert_eq!(m1_mirror.seqno(), 1);
-        drop(m1_mirror);
-
-        let expected_g1 = PoolGuid::try_from(g1).unwrap();
-        let mut dir_b_mirror = smol::block_on(ConfigMirror::assemble(
-            vec![(FileDev::open(&p1_b, true).unwrap(), ReplicaId::Host(0))],
-            Some(&expected_g1),
-        ))
-        .unwrap()
-        .0;
-        smol::block_on(dir_b_mirror.update(|m| {
-            m.array_name = PoolName::new("pool-one-new").unwrap();
-        }))
-        .unwrap();
-
         smol::block_on(ConfigMirror::format(
-            vec![(FileDev::open(&p2_b, true).unwrap(), ReplicaId::Host(0))],
+            vec![(FileDev::open(&p1, true).unwrap(), ReplicaId::Host(0))],
+            make_meta(g1, "pool-one", ConfigPlacement::Host),
+        ))
+        .unwrap();
+        smol::block_on(ConfigMirror::format(
+            vec![(FileDev::open(&p2, true).unwrap(), ReplicaId::Host(0))],
             make_meta(g2, "pool-two", ConfigPlacement::Host),
         ))
         .unwrap();
 
         // Corrupt third pool directory must be skipped cleanly.
-        let bad_dir = dir_a.join(g_bad.to_hex());
+        let bad_dir = dir.join(g_bad.to_hex());
         create_or_ensure_config_img(&host_config_path(&bad_dir)).unwrap();
         fs::write(host_config_path(&bad_dir), b"corrupt!").unwrap();
 
-        let found = scan_host_configs_in_dirs(&[dir_a.clone(), dir_b.clone()]);
+        let found = scan_host_configs(&dir);
         assert_eq!(found.len(), 2);
-        let found_g1 = found
-            .iter()
-            .find(|(_, p)| p.meta.array_guid.as_guid() == g1)
-            .expect("g1 discovered");
-        assert_eq!(found_g1.0, p1_b);
-        assert_eq!(found_g1.1.seqno, 2);
-        assert_eq!(found_g1.1.meta.array_name, "pool-one-new");
 
-        // Equal dir scan finds pool-two in dir_b regardless of order.
-        let dirs = [dir_a, dir_b];
         assert_eq!(
-            lookup_host_pool("pool-two", &dirs)
+            lookup_host_pool("pool-two", Some(&dir))
                 .unwrap()
                 .unwrap()
                 .meta
@@ -675,15 +586,15 @@ mod tests {
             g2
         );
         assert_eq!(
-            lookup_host_pool(&g1.to_string(), &dirs)
+            lookup_host_pool(&g1.to_string(), Some(&dir))
                 .unwrap()
                 .unwrap()
                 .meta
                 .array_name,
-            "pool-one-new"
+            "pool-one"
         );
         assert_eq!(
-            lookup_host_pool(&g1.to_hex()[..8], &dirs)
+            lookup_host_pool(&g1.to_hex()[..8], Some(&dir))
                 .unwrap()
                 .unwrap()
                 .meta
@@ -693,26 +604,25 @@ mod tests {
         );
 
         // Empty / whitespace selector MUST error (no auto-pick-single-pool).
-        let empty_err = lookup_host_pool("", &dirs).unwrap_err();
+        let empty_err = lookup_host_pool("", Some(&dir)).unwrap_err();
         assert!(
             format!("{empty_err:#}").contains("must not be empty"),
             "got: {empty_err:#}"
         );
-        let ws_err = lookup_host_pool("   ", &dirs).unwrap_err();
+        let ws_err = lookup_host_pool("   ", Some(&dir)).unwrap_err();
         assert!(
             format!("{ws_err:#}").contains("must not be empty"),
             "got: {ws_err:#}"
         );
         assert!(!matches_pool_selector("", "", &g1));
-        assert!(find_raw_host_config_imgs(&dirs, "").is_empty());
+        assert!(find_raw_host_config_imgs(Some(&dir), "").is_empty());
         assert!(scan_host_configs(&tmp.path().join("does_not_exist")).is_empty());
     }
 
     #[test]
     fn lookup_host_pool_three_tier_matching_and_ambiguity() {
         let tmp = tempdir();
-        let dir_a = tmp.path().join("dir-a");
-        let dir_b = tmp.path().join("dir-b");
+        let dir = tmp.path().join("pools");
 
         let g_a = Guid([
             0xab, 0xcd, 0x11, 0x22, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -723,8 +633,8 @@ mod tests {
             0x00, 0x02,
         ]);
         // Pool whose name equals g_a's hex prefix to verify name > guid > prefix precedence.
-        let p_a = host_config_path(&dir_a.join(g_a.to_hex()));
-        let p_b = host_config_path(&dir_b.join(g_b.to_hex()));
+        let p_a = host_config_path(&dir.join(g_a.to_hex()));
+        let p_b = host_config_path(&dir.join(g_b.to_hex()));
         for p in [&p_a, &p_b] {
             create_or_ensure_config_img(p).unwrap();
         }
@@ -739,10 +649,9 @@ mod tests {
         ))
         .unwrap();
 
-        let dirs = [dir_a, dir_b];
         // Tier 1: exact name wins even when it also matches both GUIDs as prefix.
         assert_eq!(
-            lookup_host_pool("abcd1122", &dirs)
+            lookup_host_pool("abcd1122", Some(&dir))
                 .unwrap()
                 .unwrap()
                 .meta
@@ -752,7 +661,7 @@ mod tests {
         );
         // Tier 2: exact full GUID (dashed or hex, case-insensitive).
         assert_eq!(
-            lookup_host_pool(&g_a.to_string().to_ascii_uppercase(), &dirs)
+            lookup_host_pool(&g_a.to_string().to_ascii_uppercase(), Some(&dir))
                 .unwrap()
                 .unwrap()
                 .meta
@@ -761,43 +670,34 @@ mod tests {
             g_a
         );
         // Tier 3: ambiguous prefix errors.
-        let err = lookup_host_pool("abcd11", &dirs).expect_err("ambiguous prefix must error");
+        let err = lookup_host_pool("abcd11", Some(&dir)).expect_err("ambiguous prefix must error");
         assert!(format!("{err:#}").contains("ambiguous"), "got: {err:#}");
-        // Single-pool directory still rejects empty selector.
-        let single_dir = [p_a.parent().unwrap().parent().unwrap().to_path_buf()];
-        let single_empty = lookup_host_pool("", &single_dir).unwrap_err();
         assert!(
-            format!("{single_empty:#}").contains("must not be empty"),
-            "got: {single_empty:#}"
-        );
-        assert!(
-            lookup_host_pool("nonexistent", &single_dir)
+            lookup_host_pool("nonexistent", Some(&dir))
                 .unwrap()
                 .is_none()
         );
     }
 
     #[test]
-    fn find_raw_host_config_imgs_matches_corrupt_config_by_prefix_and_dedups() {
+    fn find_raw_host_config_imgs_matches_corrupt_config_by_prefix() {
         let tmp = tempdir();
-        let dir_a = tmp.path().join("pools");
-        let dir_link = tmp.path().join("pools_link");
+        let dir = tmp.path().join("pools");
         let g = Guid([
             0xde, 0xad, 0xbe, 0xef, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x00, 0x11,
             0x22, 0x33,
         ]);
-        let cfg_path = host_config_path(&dir_a.join(g.to_hex()));
+        let cfg_path = host_config_path(&dir.join(g.to_hex()));
         create_or_ensure_config_img(&cfg_path).unwrap();
         fs::write(&cfg_path, vec![0xFFu8; CONFIG_IMG_BYTES as usize]).unwrap();
         assert!(read_verified_config_img(&cfg_path).is_none());
 
-        std::os::unix::fs::symlink(&dir_a, &dir_link).unwrap();
-        let found = find_raw_host_config_imgs(&[dir_a.clone(), dir_a, dir_link], "dead-beef");
+        let found = find_raw_host_config_imgs(Some(&dir), "dead-beef");
         assert_eq!(found, vec![cfg_path]);
     }
 
     #[test]
-    fn scan_host_configs_in_dirs_ignores_legacy_flat_config_img() {
+    fn scan_host_configs_ignores_legacy_flat_config_img() {
         let tmp = tempdir();
         let dir = tmp.path().join("pools");
         let g = guid(91);
@@ -809,12 +709,12 @@ mod tests {
         ))
         .unwrap();
 
-        assert!(scan_host_configs_in_dirs(&[dir]).is_empty());
+        assert!(scan_host_configs(&dir).is_empty());
     }
 
     #[test]
     fn read_verified_config_img_for_pool_filters_by_guid_per_slot_and_rejects_zero() {
-        use ferraid_core::config_store::{CommitPhase, write_slot};
+        use ferraid_core::config_store::write_slot;
         use ferraid_core::meta::Hash128;
 
         let tmp = tempdir();
@@ -828,28 +728,12 @@ mod tests {
         let meta_b = make_meta(g_b, "pool-b", ConfigPlacement::Host);
         // Slot 0 = pool A at seqno 2; Slot 1 = pool B at higher seqno 10.
         smol::block_on(async {
-            write_slot(
-                &dev,
-                0,
-                2,
-                2,
-                CommitPhase::Committed,
-                Hash128::ZERO,
-                &meta_a,
-            )
-            .await
-            .unwrap();
-            write_slot(
-                &dev,
-                1,
-                10,
-                10,
-                CommitPhase::Committed,
-                Hash128::ZERO,
-                &meta_b,
-            )
-            .await
-            .unwrap();
+            write_slot(&dev, 0, 2, 2, Hash128::ZERO, &meta_a)
+                .await
+                .unwrap();
+            write_slot(&dev, 1, 10, 10, Hash128::ZERO, &meta_b)
+                .await
+                .unwrap();
         });
         drop(dev);
 

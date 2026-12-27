@@ -51,7 +51,7 @@ use crate::disk::intent_resolve::{
 };
 use crate::disk::member_format::{
     PreparedSpareLayout, SparePrepSpec, ensure_external_intent_file, format_parity_intent,
-    intent_params_with_epoch, open_parity_intent, placement_tail_policy, prepare_spare_disk,
+    intent_params_with_epoch, open_parity_intent, prepare_spare_disk,
 };
 use crate::disk::preflight::VerifiedTarget;
 use crate::disk::rebuild_state::{rebuild_state_path, remove_rebuild_state, write_rebuild_state};
@@ -491,8 +491,13 @@ impl ReplaceJob {
     ) -> Result<(PreparedSpare, ClearRebuildTargetOnDrop), String> {
         self.check_target_failed().await?;
 
-        let (has_config, reserve_tail_bytes) =
-            placement_tail_policy(self.config_placement, self.role);
+        let has_config = if self.resuming {
+            self.expected_meta_uuid.is_some()
+        } else if self.self_replace && !self.old_member.has_config() {
+            false
+        } else {
+            self.config_placement.has_disk_config()
+        };
         let (expected_payload_uuid, expected_meta_uuid) = if self.resuming {
             (self.expected_payload_uuid, self.expected_meta_uuid)
         } else if self.self_replace {
@@ -507,7 +512,6 @@ impl ReplaceJob {
             role: self.role,
             required_len: self.required_len,
             has_config,
-            reserve_tail_bytes,
             self_replace: self.self_replace,
             resuming: self.resuming,
             expected_payload_uuid,
@@ -1033,7 +1037,7 @@ mod tests {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
-    use ferraid_core::format::config_page::{CommitPhase, ConfigPage};
+    use ferraid_core::format::config_page::ConfigPage;
     use ferraid_core::meta::{
         ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Hash128,
         MemberMeta, MemberState, PoolGuid, PoolName,
@@ -1069,7 +1073,7 @@ mod tests {
 
     fn make_state(fx: &crate::coordinator::tests::GptFixture) -> TestCoordHarness {
         let mut opts = StartOptions::for_pool("reppool");
-        opts.host_config_dirs = vec![fx.pools_dir.clone()];
+        opts.host_config_dir = Some(fx.pools_dir.clone());
         let mut doorbell_buf = Box::new(0u64);
         let reactor = UringReactor::new(64).unwrap();
         let exe = Rc::new(smol::LocalExecutor::new());
@@ -1086,11 +1090,11 @@ mod tests {
         let n_parity = boot.info.meta.members_of(MemberRole::Parity).count();
         let g = boot.core.layout().granule_size();
         let r = boot.core.layout().region_size();
-        let hp = boot.config.host_paths();
+        let hp = boot.config.host_path();
         let md = config::compute_metadata_status(
             boot.info.meta.config_placement,
             boot.config.disk_replica_count(),
-            &hp,
+            hp.as_deref(),
             &boot.boot_ctx.intent_log_dir,
         );
         let peek = PeekHandle::new(CoreSnapshot::placeholder(
@@ -1250,8 +1254,7 @@ mod tests {
 
         // 2. Same pool -> Ok.
         let (same_doc, _) = state.config.current();
-        let page = ConfigPage::encode_page(&same_doc, 1, 1, CommitPhase::Committed, Hash128::ZERO)
-            .unwrap();
+        let page = ConfigPage::encode_page(&same_doc, 1, 1, Hash128::ZERO).unwrap();
         let mut ab = [0u8; 8192];
         ab[..4096].copy_from_slice(&page);
         std::fs::write(&spare, ab).unwrap();
@@ -1271,7 +1274,6 @@ mod tests {
             granule_size: 4096,
             region_size: 16384,
             io_align: DEFAULT_IO_ALIGN,
-            expected_host_replicas: 1,
             members: vec![
                 MemberMeta::new_data(
                     PayloadPartUuid::try_from(generate_guid().unwrap()).unwrap(),
@@ -1290,11 +1292,8 @@ mod tests {
                     None,
                 ),
             ],
-            lineage: Vec::new(),
         };
-        let fpage =
-            ConfigPage::encode_page(&foreign_doc, 1, 1, CommitPhase::Committed, Hash128::ZERO)
-                .unwrap();
+        let fpage = ConfigPage::encode_page(&foreign_doc, 1, 1, Hash128::ZERO).unwrap();
         let mut fab = [0u8; 8192];
         fab[..4096].copy_from_slice(&fpage);
         std::fs::write(&spare, fab).unwrap();
@@ -1451,7 +1450,8 @@ mod tests {
             (path, memfd)
         }
 
-        let disk_len = 4u64 << 20;
+        let data_disk_len = 4u64 << 20;
+        let parity_disk_len = 5u64 << 20;
         let region_size = 16u64 << 10;
 
         for mode in [Mode::FreshSpare, Mode::SelfReplace, Mode::Resuming] {
@@ -1467,18 +1467,17 @@ mod tests {
                 let d0 = dir.path().join("d0.img");
                 let d1 = dir.path().join("d1.img");
                 let p0 = dir.path().join("p0.img");
-                for p in [&d0, &d1, &p0] {
-                    make_sparse(p, disk_len);
-                }
+                make_sparse(&d0, data_disk_len);
+                make_sparse(&d1, data_disk_len);
+                make_sparse(&p0, parity_disk_len);
 
                 let array_guid = generate_guid().unwrap();
                 let mut members = Vec::with_capacity(3);
                 let mut replicas = Vec::new();
-                // Use ConfigPlacement::Parity so ONLY parity-0 + host carry config replicas:
+                // Format data disks without P2 (like adopted data disks) and parity-0 with P2
+                // under ConfigPlacement::OnDisk so ONLY parity-0 + host carry config replicas:
                 // this exercises real `extra_replica = Some(...)` in `commit_adding_replica`
                 // while allowing deterministic `CommitErr` via sealing host + P2-truncating spare.
-                let (has_d_cfg, res_d) =
-                    placement_tail_policy(ConfigPlacement::Parity, MemberRole::Data);
                 for (i, path) in [&d0, &d1].iter().enumerate() {
                     let lock = open_exclusive_backing::<ReadWrite>(path).unwrap();
                     let plan = plan_gpt_member(
@@ -1486,8 +1485,6 @@ mod tests {
                         lock.as_backing_ref(),
                         MemberRole::Data,
                         false,
-                        has_d_cfg,
-                        res_d,
                         "matpool",
                     )
                     .unwrap();
@@ -1501,15 +1498,12 @@ mod tests {
                     ));
                 }
                 let p_lock = open_exclusive_backing::<ReadWrite>(&p0).unwrap();
-                let (has_p_cfg, res_p) =
-                    placement_tail_policy(ConfigPlacement::Parity, MemberRole::Parity);
+                let has_p_cfg = ConfigPlacement::OnDisk.has_disk_config();
                 let p_plan = plan_gpt_member(
                     &p0,
                     p_lock.as_backing_ref(),
                     MemberRole::Parity,
-                    false,
                     has_p_cfg,
-                    res_p,
                     "matpool",
                 )
                 .unwrap();
@@ -1541,15 +1535,13 @@ mod tests {
 
                 let meta = ArrayMeta {
                     format_version: ARRAY_META_FORMAT_VERSION,
-                    config_placement: ConfigPlacement::Parity,
+                    config_placement: ConfigPlacement::OnDisk,
                     array_guid: PoolGuid::try_from(array_guid).unwrap(),
                     array_name: PoolName::new("matpool").unwrap(),
                     granule_size: 4096,
                     region_size,
                     io_align: DEFAULT_IO_ALIGN,
-                    expected_host_replicas: 1,
                     members,
-                    lineage: Vec::new(),
                 };
 
                 let host_pool_dir = pools_dir.join(array_guid.to_hex());
@@ -1565,7 +1557,7 @@ mod tests {
                 let gate = TestRebuildGate::new_held();
                 let mut opts = StartOptions::for_pool("matpool");
                 opts.allow_degraded = true;
-                opts.host_config_dirs = vec![pools_dir.clone()];
+                opts.host_config_dir = Some(pools_dir.clone());
                 opts.test_rebuild_gate = Some(gate.clone());
 
                 let mut doorbell_buf = Box::new(0u64);
@@ -1610,7 +1602,7 @@ mod tests {
                     });
                 let config_mgr = Rc::new(config::ConfigManager::new(
                     memfd_mirror,
-                    Vec::new(),
+                    None,
                     boot.info.meta.clone(),
                     boot.info.seqno,
                 ));
@@ -1618,11 +1610,11 @@ mod tests {
                 let n_parity = boot.info.meta.members_of(MemberRole::Parity).count();
                 let g = boot.core.layout().granule_size();
                 let r = boot.core.layout().region_size();
-                let hp = config_mgr.host_paths();
+                let hp = config_mgr.host_path();
                 let md = config::compute_metadata_status(
                     boot.info.meta.config_placement,
                     config_mgr.disk_replica_count(),
-                    &hp,
+                    hp.as_deref(),
                     &boot.boot_ctx.intent_log_dir,
                 );
                 let peek = PeekHandle::new(CoreSnapshot::placeholder(
@@ -1678,7 +1670,7 @@ mod tests {
                 // Prepare target device + ReplaceParams per mode.
                 let (spare_path, spare_memfd, params, target, expected_new_pu_opt) = match mode {
                     Mode::FreshSpare => {
-                        let (sp, sp_fd) = make_memfd_file(dir.path(), "spare.img", disk_len);
+                        let (sp, sp_fd) = make_memfd_file(dir.path(), "spare.img", parity_disk_len);
                         let backing = open_exclusive_backing::<ReadWrite>(&sp).unwrap();
                         let vt = VerifiedTarget::for_existing_member(sp.clone(), backing).unwrap();
                         let resolved = state.resolve("parity-0").unwrap();
@@ -1705,7 +1697,8 @@ mod tests {
                         // Copy p0's formatted GPT image into a sealable memfd so
                         // CommitErr/StepFailed can seal/truncate it while reusing p0's
                         // exact payload & meta PARTUUIDs (`self_replace = true`).
-                        let (sp, sp_fd) = make_memfd_file(dir.path(), "self_p0.img", disk_len);
+                        let (sp, sp_fd) =
+                            make_memfd_file(dir.path(), "self_p0.img", parity_disk_len);
                         {
                             let bytes = std::fs::read(&p0).unwrap();
                             let mut f = std::fs::File::from(sp_fd.try_clone().unwrap());
@@ -1735,16 +1728,15 @@ mod tests {
                         )
                     }
                     Mode::Resuming => {
-                        let (sp, sp_fd) = make_memfd_file(dir.path(), "resume_spare.img", disk_len);
+                        let (sp, sp_fd) =
+                            make_memfd_file(dir.path(), "resume_spare.img", parity_disk_len);
                         let (sp_pu, sp_mu) = {
                             let lock = open_exclusive_backing::<ReadWrite>(&sp).unwrap();
                             let plan = plan_gpt_member(
                                 &sp,
                                 lock.as_backing_ref(),
                                 MemberRole::Parity,
-                                false,
                                 has_p_cfg,
-                                res_p,
                                 "matpool",
                             )
                             .unwrap();
@@ -2491,17 +2483,12 @@ mod tests {
         make_sparse(&spare_res, 4 << 20);
         let (res_part_uuid, res_meta_uuid) = {
             let b = open_exclusive_backing::<ReadWrite>(&spare_res).unwrap();
-            let (has_c, res_tail) = crate::disk::member_format::placement_tail_policy(
-                state.config.current().0.config_placement,
-                MemberRole::Parity,
-            );
+            let has_c = state.config.current().0.config_placement.has_disk_config();
             let plan = plan_gpt_member(
                 &spare_res,
                 b.as_backing_ref(),
                 MemberRole::Parity,
-                false,
                 has_c,
-                res_tail,
                 "reppool",
             )
             .unwrap();

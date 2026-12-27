@@ -5,10 +5,11 @@
 //! - the private `AsyncMutex` owning `ConfigMirror<D, MirrorReplicaTag>` behind
 //!   [`ConfigCommitGuard`] (RAII `Drop` unconditionally restores state even on
 //!   cancellation/unwind, preventing replica add/remove mutations from ever
-//!   racing with an in-flight 2PC commit),
-//! - lock-free snapshots of replica counts, host `config.img` paths, degraded
-//!   host replicas, and the last committed `(ArrayMeta, seqno)` for `PeekHandle`,
-//! - the retry/eject loop driven through [`CommitHooks`] that drops fatally
+//!   racing with an in-flight commit),
+//! - lock-free snapshots of replica counts, optional host `config.img` path,
+//!   degraded host replica status, and the last committed `(ArrayMeta, seqno)`
+//!   for `PeekHandle`,
+//! - the commit/eject loop driven through [`CommitHooks`] that drops fatally
 //!   broken disk or host replicas mid-commit while at least one config replica
 //!   survives.
 
@@ -75,7 +76,7 @@ pub(crate) struct ConfigManager<D: BlockDev = UringDev> {
     /// under [`ConfigCommitGuard`] so status/telemetry snapshots stay accurate
     /// while `state` is checked out across a serialized `.await`.
     snapshot_tags: RefCell<Vec<MirrorReplicaTag>>,
-    degraded_hosts: RefCell<Vec<(PathBuf, String)>>,
+    degraded_host: RefCell<Option<String>>,
     doc: RefCell<ArrayMeta>,
     seqno: Cell<u64>,
 }
@@ -83,7 +84,7 @@ pub(crate) struct ConfigManager<D: BlockDev = UringDev> {
 impl<D: BlockDev> ConfigManager<D> {
     pub(crate) fn new(
         mirror: ConfigMirror<D, MirrorReplicaTag>,
-        degraded_hosts: Vec<(PathBuf, String)>,
+        degraded_host: Option<String>,
         doc: ArrayMeta,
         seqno: u64,
     ) -> Self {
@@ -92,7 +93,7 @@ impl<D: BlockDev> ConfigManager<D> {
             commit_lock: AsyncMutex::new(),
             state: RefCell::new(Some(mirror)),
             snapshot_tags: RefCell::new(snapshot_tags),
-            degraded_hosts: RefCell::new(degraded_hosts),
+            degraded_host: RefCell::new(degraded_host),
             doc: RefCell::new(doc),
             seqno: Cell::new(seqno),
         }
@@ -132,21 +133,17 @@ impl<D: BlockDev> ConfigManager<D> {
         self.snapshot_tags.borrow().len()
     }
 
-    /// Active host `config.img` paths aligned with `ReplicaId::Host` replicas.
-    pub(crate) fn host_paths(&self) -> Vec<PathBuf> {
-        self.snapshot_tags
-            .borrow()
-            .iter()
-            .filter_map(|t| match t {
-                MirrorReplicaTag::Host(p) => Some(p.clone()),
-                MirrorReplicaTag::Disk(_) => None,
-            })
-            .collect()
+    /// Active host `config.img` path if a host replica is active.
+    pub(crate) fn host_path(&self) -> Option<PathBuf> {
+        self.snapshot_tags.borrow().iter().find_map(|t| match t {
+            MirrorReplicaTag::Host(p) => Some(p.clone()),
+            MirrorReplicaTag::Disk(_) => None,
+        })
     }
 
-    /// Host replicas dropped at boot or runtime commit with failure descriptions.
-    pub(crate) fn degraded_hosts(&self) -> Vec<(PathBuf, String)> {
-        self.degraded_hosts.borrow().clone()
+    /// Failure description when the host config replica was dropped at boot or runtime.
+    pub(crate) fn degraded_host(&self) -> Option<String> {
+        self.degraded_host.borrow().clone()
     }
 
     /// True when at most one active config replica remains (`<= 1`).
@@ -169,11 +166,11 @@ impl<D: BlockDev> ConfigManager<D> {
         }
     }
 
-    /// Record a failed host replica once (deduplicated by `config.img` path).
-    fn record_degraded_host(&self, path: PathBuf, detail: String) {
-        let mut degraded = self.degraded_hosts.borrow_mut();
-        if !degraded.iter().any(|(p, _)| p == &path) {
-            degraded.push((path, detail));
+    /// Record the failed host replica detail once.
+    fn record_degraded_host(&self, path: &Path, detail: &str) {
+        let mut degraded = self.degraded_host.borrow_mut();
+        if degraded.is_none() {
+            *degraded = Some(format!("{}: {detail}", path.display()));
         }
     }
 
@@ -257,8 +254,7 @@ impl<D: BlockDev> ConfigCommitGuard<'_, D> {
     ) {
         let failed_path = host_path_or_unknown(self.drop_replica(id));
         let detail = err.to_string();
-        self.mgr
-            .record_degraded_host(failed_path.clone(), detail.clone());
+        self.mgr.record_degraded_host(&failed_path, &detail);
         hooks.on_host_degraded(&failed_path, &detail);
     }
 
@@ -307,11 +303,11 @@ impl<D: BlockDev> ConfigCommitGuard<'_, D> {
         }
     }
 
-    /// Process every Phase-2 failure reported alongside a `Committed` or
+    /// Process every replica failure reported alongside a `Committed` or
     /// `InDoubt` outcome: eject fatally-failed disk replicas (`on_disk_fatal` +
-    /// `drop_replica`) and degrade failed host replicas while at least one
+    /// `drop_replica`) and degrade a failed host replica while at least one
     /// replica remains.
-    fn apply_phase2_failures(
+    fn apply_commit_failures(
         &mut self,
         doc: &ArrayMeta,
         failed: &[(Option<FailedReplica>, ConfigStoreError)],
@@ -338,8 +334,8 @@ impl<D: BlockDev> ConfigCommitGuard<'_, D> {
                         id: id @ ReplicaId::Host(_),
                         ..
                     }),
-                    err,
-                ) if self.mirror_mut().total_replicas() > 1 => {
+                    ConfigStoreError::Dev(e),
+                ) if e.is_fatal() && self.mirror_mut().total_replicas() > 1 => {
                     self.record_failed_host(*id, err, hooks);
                 }
                 _ => {}
@@ -403,13 +399,13 @@ impl<D: BlockDev> ConfigCommitGuard<'_, D> {
                 } => {
                     debug_assert!(durable_replicas >= 1);
                     let committed = self.mirror_mut().current();
-                    self.apply_phase2_failures(&committed, &failed, hooks);
+                    self.apply_commit_failures(&committed, &failed, hooks);
                     self.mgr.refresh_doc_seqno(committed.clone(), seqno);
                     hooks.on_committed(&committed, seqno);
                     return Ok(seqno);
                 }
                 ConfigUpdateOutcome::InDoubt { seqno, failed } => {
-                    self.apply_phase2_failures(&doc_before, &failed, hooks);
+                    self.apply_commit_failures(&doc_before, &failed, hooks);
                     return Err(format!(
                         "config commit in doubt at seqno {seqno} (zero durable replicas): {}",
                         format_config_errors(&failed)
@@ -446,8 +442,8 @@ impl<D: BlockDev> ConfigCommitGuard<'_, D> {
                                     id: id @ ReplicaId::Host(_),
                                     ..
                                 }),
-                                _,
-                            ) => {
+                                ConfigStoreError::Dev(e),
+                            ) if e.is_fatal() => {
                                 if self.mirror_mut().total_replicas() > 1 {
                                     self.record_failed_host(id, &err, hooks);
                                     ejected_any = true;
@@ -499,7 +495,7 @@ impl<D: BlockDev> ConfigCommitGuard<'_, D> {
     }
 }
 
-/// Run a single two-phase config commit against `mirror`, waking `doorbell` on
+/// Run a single 1-phase config commit against `mirror`, waking `doorbell` on
 /// completion if provided.
 async fn commit_mirror_doc<D: BlockDev, T>(
     mirror: &mut ConfigMirror<D, T>,
@@ -516,13 +512,15 @@ async fn commit_mirror_doc<D: BlockDev, T>(
 pub(super) fn compute_metadata_status(
     config_placement: ConfigPlacement,
     disk_copies: usize,
-    host_paths: &[PathBuf],
+    host_path: Option<&Path>,
     intent_log_dir: &Path,
 ) -> MetadataStatus {
     MetadataStatus {
         config_placement,
         disk_copies,
-        host_config_paths: host_paths.iter().map(|p| p.display().to_string()).collect(),
+        host_config_paths: host_path
+            .map(|p| vec![p.display().to_string()])
+            .unwrap_or_default(),
         intent_dir: Some(intent_log_dir.display().to_string()),
     }
 }
@@ -533,9 +531,7 @@ mod tests {
     use crate::coordinator::boot::drive_to_completion;
     use crate::disk::device::{ReadWrite, open_exclusive_backing};
     use crate::disk::host_config::{CONFIG_IMG_FILENAME, create_or_ensure_config_img};
-    use crate::disk::member_format::{
-        commit_gpt_member, find_member_gpt_layout, placement_tail_policy, plan_gpt_member,
-    };
+    use crate::disk::member_format::{commit_gpt_member, find_member_gpt_layout, plan_gpt_member};
     use crate::io::uring_dev::UringReactor;
     use crate::test_support::{make_sparse, tempdir};
     use ferraid_core::blockdev::{AlignedBuf, DevError};
@@ -568,15 +564,12 @@ mod tests {
 
         let f0 = open_exclusive_backing::<ReadWrite>(d0_path).unwrap();
         let f1 = open_exclusive_backing::<ReadWrite>(p0_path).unwrap();
-        let (has_c0, res0) = placement_tail_policy(ConfigPlacement::All, MemberRole::Data);
-        let (has_c1, res1) = placement_tail_policy(ConfigPlacement::All, MemberRole::Parity);
+        let has_cfg = ConfigPlacement::OnDisk.has_disk_config();
         let plan0 = plan_gpt_member(
             d0_path,
             f0.as_backing_ref(),
             MemberRole::Data,
-            false,
-            has_c0,
-            res0,
+            has_cfg,
             pool_name,
         )
         .unwrap();
@@ -584,9 +577,7 @@ mod tests {
             p0_path,
             f1.as_backing_ref(),
             MemberRole::Parity,
-            false,
-            has_c1,
-            res1,
+            has_cfg,
             pool_name,
         )
         .unwrap();
@@ -596,13 +587,12 @@ mod tests {
         let array_guid = PoolGuid::from_bytes([0xA1; 16]).unwrap();
         let doc = ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
-            config_placement: ConfigPlacement::All,
+            config_placement: ConfigPlacement::OnDisk,
             array_guid,
             array_name: PoolName::new(pool_name).unwrap(),
             granule_size: 4096,
             region_size: 64 * 4096,
             io_align: DEFAULT_IO_ALIGN,
-            expected_host_replicas: 0,
             members: vec![
                 MemberMeta::new_data(
                     fmt0.part_uuid,
@@ -621,7 +611,6 @@ mod tests {
                     None,
                 ),
             ],
-            lineage: Vec::new(),
         };
         let cfg_img = host_pool_dir.join(CONFIG_IMG_FILENAME);
         create_or_ensure_config_img(&cfg_img).unwrap();
@@ -692,12 +681,7 @@ mod tests {
             .await
             .unwrap();
             let doc = mirror.current();
-            Rc::new(ConfigManager::new(
-                mirror,
-                Vec::new(),
-                doc,
-                rep.adopted_seqno,
-            ))
+            Rc::new(ConfigManager::new(mirror, None, doc, rep.adopted_seqno))
         })
         .unwrap();
 
@@ -941,103 +925,70 @@ mod tests {
         ))
         .unwrap();
 
-        let mgr = ConfigManager::new(mirror, Vec::new(), doc0, 1);
+        let mgr = ConfigManager::new(mirror, None, doc0, 1);
 
         let res = smol::block_on(test_mgr_commit(&mgr, |m| {
-            m.array_name = PoolName::new("tank-phase2").unwrap();
+            m.array_name = PoolName::new("tank-commit").unwrap();
         }));
 
-        // Attempted seqno 2 aborted in Phase 1 on host -> retry committed seqno 3.
-        assert_eq!(res, Ok(3));
+        // Disks succeeded (durable_replicas == 2) while host failed write #1 ->
+        // Committed at seqno 2 with host degraded and dropped.
+        assert_eq!(res, Ok(2));
         assert_eq!(mgr.disk_replica_count(), 2);
         assert_eq!(mgr.host_replica_count(), 0);
-        let deg = mgr.degraded_hosts();
-        assert_eq!(deg.len(), 1);
-        assert_eq!(deg[0].0, cfg_img);
+        let deg = mgr.degraded_host().expect("host should be marked degraded");
+        assert!(deg.contains(&cfg_img.display().to_string()), "got: {deg}");
         let (committed_doc, committed_seq) = mgr.current();
-        assert_eq!(committed_seq, 3);
-        assert_eq!(committed_doc.array_name, "tank-phase2");
+        assert_eq!(committed_seq, 2);
+        assert_eq!(committed_doc.array_name, "tank-commit");
     }
 
     #[test]
-    fn peer_host_failure_mid_commit_survives_emits_degraded_and_flips_single_copy() {
+    fn host_failure_mid_commit_survives_emits_degraded_and_flips_single_copy() {
         use crate::coordinator::peek::{CoreSnapshot, PeekHandle, TransitionTracker};
         use ferraid_core::array::ArrayStats;
-        use ferraid_core::meta::MemberMeta;
         use ferraid_proto::rpc::EventKind;
         use ferraid_proto::status::ArrayState;
 
         let dir = tempdir();
-        let array_guid = PoolGuid::from_bytes([0xB2; 16]).unwrap();
-        let g0 = Guid([0x01; 16]);
-        let g1 = Guid([0x02; 16]);
-        let doc = ArrayMeta {
-            format_version: ARRAY_META_FORMAT_VERSION,
-            config_placement: ConfigPlacement::Host,
-            array_guid,
-            array_name: PoolName::new("ext-peer").unwrap(),
-            granule_size: 4096,
-            region_size: 64 * 4096,
-            io_align: DEFAULT_IO_ALIGN,
-            expected_host_replicas: 0,
-            members: vec![
-                MemberMeta::new_data(
-                    PayloadPartUuid::try_from(g0).unwrap(),
-                    DataSlot::new(0).unwrap(),
-                    MemberState::Ok,
-                    16 << 20,
-                    None,
-                ),
-                MemberMeta::new_parity(
-                    PayloadPartUuid::try_from(g1).unwrap(),
-                    ParityKind::P,
-                    MemberState::Ok,
-                    16 << 20,
-                    0,
-                    None,
-                    None,
-                ),
-            ],
-            lineage: Vec::new(),
-        };
-
-        let base0 = dir.path().join("var_main");
-        let base1 = dir.path().join("var_peer");
-        let cfg0 = base0.join(array_guid.to_hex()).join(CONFIG_IMG_FILENAME);
-        let cfg1 = base1.join(array_guid.to_hex()).join(CONFIG_IMG_FILENAME);
-        create_or_ensure_config_img(&cfg0).unwrap();
-        create_or_ensure_config_img(&cfg1).unwrap();
-
-        smol::block_on(ConfigMirror::format(
-            vec![
-                (FileDev::open(&cfg0, true).unwrap(), ReplicaId::Host(0)),
-                (FileDev::open(&cfg1, true).unwrap(), ReplicaId::Host(1)),
-            ],
-            doc.clone(),
-        ))
-        .unwrap();
+        let d0 = dir.path().join("d0.img");
+        let p0 = dir.path().join("p0.img");
+        let host_dir = dir.path().join("host_pool");
+        std::fs::create_dir_all(&host_dir).unwrap();
+        let (doc, cfg_img, (g0, _g1)) = format_gpt_fixture("ext-peer", &d0, &p0, &host_dir);
+        let array_guid = doc.array_guid;
+        let l0 = find_member_gpt_layout(&d0).unwrap().unwrap();
+        let s0 = FileDev::open(&d0, true)
+            .unwrap()
+            .slice(l0.meta_start.unwrap(), l0.meta_len.unwrap())
+            .unwrap();
+        let m0 = doc.members[0].meta_part_uuid.unwrap();
 
         let (mirror, _) = smol::block_on(ConfigMirror::assemble_tagged(
             vec![
                 (
-                    FaultOnWriteDev::new(FileDev::open(&cfg0, true).unwrap(), None, 0),
-                    ReplicaId::Host(0),
-                    MirrorReplicaTag::Host(cfg0.clone()),
+                    FaultOnWriteDev::new(s0, None, 0),
+                    ReplicaId::Disk(m0),
+                    MirrorReplicaTag::Disk(g0),
                 ),
                 (
-                    FaultOnWriteDev::new(FileDev::open(&cfg1, true).unwrap(), Some(1), libc::EIO),
-                    ReplicaId::Host(1),
-                    MirrorReplicaTag::Host(cfg1.clone()),
+                    FaultOnWriteDev::new(
+                        FileDev::open(&cfg_img, true).unwrap(),
+                        Some(1),
+                        libc::EIO,
+                    ),
+                    ReplicaId::Host(0),
+                    MirrorReplicaTag::Host(cfg_img.clone()),
                 ),
             ],
             Some(&array_guid),
         ))
         .unwrap();
 
-        let mgr = ConfigManager::new(mirror, Vec::new(), doc.clone(), 1);
-
-        let initial_hosts = mgr.host_paths();
-        assert_eq!(initial_hosts.len(), 2);
+        let mgr = ConfigManager::new(mirror, None, doc.clone(), 1);
+        assert_eq!(mgr.disk_replica_count(), 1);
+        assert_eq!(mgr.host_path(), Some(cfg_img.clone()));
+        assert!(!mgr.is_single_config_copy());
 
         let initial_snap = CoreSnapshot::placeholder(
             1,
@@ -1048,7 +999,7 @@ mod tests {
             4096,
             64 * 4096,
             64 << 20,
-            compute_metadata_status(ConfigPlacement::Host, 0, &initial_hosts, &base0),
+            compute_metadata_status(ConfigPlacement::OnDisk, 1, Some(&cfg_img), &host_dir),
             false,
         );
         let peek = PeekHandle::new(initial_snap);
@@ -1058,24 +1009,25 @@ mod tests {
         let res = smol::block_on(test_mgr_commit(&mgr, |m| {
             m.array_name = PoolName::new("ext-peer-surviving").unwrap();
         }));
-        assert_eq!(res, Ok(3));
+        assert_eq!(res, Ok(2));
 
-        let deg = mgr.degraded_hosts();
-        assert_eq!(deg.len(), 1);
-        assert_eq!(deg[0].0, cfg1);
-
-        let remaining_hosts = mgr.host_paths();
-        assert_eq!(remaining_hosts.len(), 1);
-        assert_eq!(remaining_hosts[0], cfg0);
+        let deg = mgr.degraded_host();
+        assert!(
+            deg.as_deref()
+                .is_some_and(|s| s.contains(&cfg_img.display().to_string())),
+            "expected degraded host to mention {}, got {deg:?}",
+            cfg_img.display()
+        );
+        assert!(mgr.host_path().is_none());
         assert!(mgr.is_single_config_copy());
         tracker.sync_mirror_degraded(deg, &peek);
 
         let mut next_snap = (*peek.snapshot()).clone();
         next_snap.status.config_seqno = mgr.current().1;
         next_snap.status.metadata =
-            compute_metadata_status(ConfigPlacement::Host, 0, &remaining_hosts, &base0);
-        assert_eq!(next_snap.status.metadata.disk_copies, 0);
-        assert_eq!(next_snap.status.metadata.host_config_paths.len(), 1);
+            compute_metadata_status(ConfigPlacement::OnDisk, 1, None, &host_dir);
+        assert_eq!(next_snap.status.metadata.disk_copies, 1);
+        assert!(next_snap.status.metadata.host_config_paths.is_empty());
         peek.publish_snapshot(next_snap);
 
         let (events, _, _) = peek.events(Some(0), Some(16));
@@ -1088,12 +1040,12 @@ mod tests {
     }
 
     #[test]
-    fn phase2_mid_commit_fatal_disk_error_ejects_disk_and_commits_without_double_applying_edit() {
-        struct RecordingPhase2Hooks {
+    fn mid_commit_fatal_disk_error_ejects_disk_and_commits_without_double_applying_edit() {
+        struct RecordingCommitHooks {
             dead_disks: Vec<PayloadPartUuid>,
         }
 
-        impl CommitHooks for RecordingPhase2Hooks {
+        impl CommitHooks for RecordingCommitHooks {
             fn on_disk_fatal(&mut self, _doc: &ArrayMeta, dead_guid: PayloadPartUuid) {
                 self.dead_disks.push(dead_guid);
             }
@@ -1125,10 +1077,9 @@ mod tests {
         let m1 = doc0.members[1].meta_part_uuid.unwrap();
         let (mirror, _) = smol::block_on(ConfigMirror::assemble_tagged(
             vec![
-                // A/B ConfigPage writes 1 page in Phase 1 (Tentative) and 1
-                // page in Phase 2 (Committed): write #2 hits Phase 2!
+                // 1-phase commit writes 1 page per replica: write #1 fails fatally on d0.
                 (
-                    FaultOnWriteDev::new(s0, Some(2), libc::EIO),
+                    FaultOnWriteDev::new(s0, Some(1), libc::EIO),
                     ReplicaId::Disk(m0),
                     MirrorReplicaTag::Disk(g0),
                 ),
@@ -1142,9 +1093,9 @@ mod tests {
         ))
         .unwrap();
 
-        let mgr = ConfigManager::new(mirror, Vec::new(), doc0, 1);
+        let mgr = ConfigManager::new(mirror, None, doc0, 1);
         let apply_count = AtomicUsize::new(0);
-        let mut hooks = RecordingPhase2Hooks {
+        let mut hooks = RecordingCommitHooks {
             dead_disks: Vec::new(),
         };
 
@@ -1153,32 +1104,28 @@ mod tests {
             guard
                 .commit(&mut hooks, |m| {
                     apply_count.fetch_add(1, Ordering::Relaxed);
-                    m.array_name = PoolName::new("tank-phase2").unwrap();
+                    m.array_name = PoolName::new("tank-commit").unwrap();
                 })
                 .await
         });
 
-        assert_eq!(
-            res,
-            Ok(2),
-            "phase-2 commit with >=1 durable replica must return Ok"
-        );
+        assert_eq!(res, Ok(2), "commit with >=1 durable replica must return Ok");
         assert_eq!(
             apply_count.load(Ordering::Relaxed),
             1,
-            "edit closure must run only once when phase 2 partially fails"
+            "edit closure must run only once when commit partially fails"
         );
         assert_eq!(
             hooks.dead_disks,
             vec![g0],
-            "fatal phase-2 disk error must invoke on_disk_fatal for dead replica"
+            "fatal disk error must invoke on_disk_fatal for dead replica"
         );
         assert_eq!(mgr.disk_replica_count(), 1);
         assert!(!mgr.contains_disk_replica(g0));
         assert!(mgr.contains_disk_replica(g1));
         let (doc, seqno) = mgr.current();
         assert_eq!(seqno, 2);
-        assert_eq!(doc.array_name, "tank-phase2");
+        assert_eq!(doc.array_name, "tank-commit");
     }
 
     #[test]
@@ -1277,7 +1224,7 @@ mod tests {
         ))
         .unwrap();
 
-        let mgr = Rc::new(ConfigManager::new(mirror, Vec::new(), doc0, 1));
+        let mgr = Rc::new(ConfigManager::new(mirror, None, doc0, 1));
 
         let exe = Rc::new(smol::LocalExecutor::new());
         smol::block_on(exe.run(async {
@@ -1335,7 +1282,7 @@ mod tests {
     }
 
     #[test]
-    fn phase2_simultaneous_fatal_disk_and_host_eio_ejects_disk_and_degrades_host() {
+    fn simultaneous_fatal_disk_and_host_eio_ejects_disk_and_degrades_host() {
         #[derive(Default)]
         struct CaptureHooks {
             dead_disks: Vec<PayloadPartUuid>,
@@ -1379,9 +1326,9 @@ mod tests {
         let m1 = doc0.members[1].meta_part_uuid.unwrap();
         let (mirror, _) = smol::block_on(ConfigMirror::assemble_tagged(
             vec![
-                // Disk 0 fails fatally in Phase 2 (write #2).
+                // Disk 0 fails fatally on write #1.
                 (
-                    FaultOnWriteDev::new(s0, Some(2), libc::EIO),
+                    FaultOnWriteDev::new(s0, Some(1), libc::EIO),
                     ReplicaId::Disk(m0),
                     MirrorReplicaTag::Disk(g0),
                 ),
@@ -1391,9 +1338,9 @@ mod tests {
                     ReplicaId::Disk(m1),
                     MirrorReplicaTag::Disk(g1),
                 ),
-                // Host 0 ALSO fails fatally in Phase 2 (write #2).
+                // Host 0 ALSO fails fatally on write #1.
                 (
-                    FaultOnWriteDev::new(host_f, Some(2), libc::EIO),
+                    FaultOnWriteDev::new(host_f, Some(1), libc::EIO),
                     ReplicaId::Host(0),
                     MirrorReplicaTag::Host(cfg_img.clone()),
                 ),
@@ -1402,7 +1349,7 @@ mod tests {
         ))
         .unwrap();
 
-        let mgr = ConfigManager::new(mirror, Vec::new(), doc0, 1);
+        let mgr = ConfigManager::new(mirror, None, doc0, 1);
         let mut hooks = CaptureHooks::default();
         let apply_count = AtomicUsize::new(0);
 
@@ -1411,7 +1358,7 @@ mod tests {
             guard
                 .commit(&mut hooks, |m| {
                     apply_count.fetch_add(1, Ordering::Relaxed);
-                    m.array_name = PoolName::new("both-p2-fail").unwrap();
+                    m.array_name = PoolName::new("both-fail").unwrap();
                 })
                 .await
         });
@@ -1425,14 +1372,17 @@ mod tests {
         assert!(!mgr.contains_disk_replica(g0));
         assert!(mgr.contains_disk_replica(g1));
         assert_eq!(mgr.host_replica_count(), 0);
-        assert_eq!(mgr.degraded_hosts().len(), 1);
-        assert_eq!(mgr.degraded_hosts()[0].0, cfg_img);
-        assert_eq!(mgr.current().0.array_name, "both-p2-fail");
+        assert!(
+            mgr.degraded_host()
+                .as_deref()
+                .is_some_and(|s| s.contains(&cfg_img.display().to_string()))
+        );
+        assert_eq!(mgr.current().0.array_name, "both-fail");
         assert_eq!(mgr.current().1, 2);
     }
 
     #[test]
-    fn phase2_in_doubt_returns_err_and_commit_adding_replica_rolls_back_on_self_replace_err() {
+    fn in_doubt_returns_err_and_commit_adding_replica_rolls_back_on_self_replace_err() {
         let dir = tempdir();
         let d0 = dir.path().join("d0.img");
         let p0 = dir.path().join("p0.img");
@@ -1455,18 +1405,17 @@ mod tests {
         let m0 = doc0.members[0].meta_part_uuid.unwrap();
         let m1 = doc0.members[1].meta_part_uuid.unwrap();
 
-        // 1. InDoubt: `assemble_tagged` calls `roll_forward` (flush #1 on Clean
-        //    replicas), Phase 1 is flush #2, and Phase 2 is flush #3; fail d0's
-        //    Phase-2 flush (#3) after write_at while p0 fails Phase-2 write_at (#2).
+        // 1. InDoubt: d0 writes page #1 then fails flush #2 (flush #1 is assemble
+        //    roll_forward) while p0 fails write #1 transiently.
         let (mirror_indoubt, _) = smol::block_on(ConfigMirror::assemble_tagged(
             vec![
                 (
-                    FaultOnWriteDev::with_flush_fault(s0, 3, libc::EIO),
+                    FaultOnWriteDev::with_flush_fault(s0, 2, libc::EIO),
                     ReplicaId::Disk(m0),
                     MirrorReplicaTag::Disk(g0),
                 ),
                 (
-                    FaultOnWriteDev::new(s1, Some(2), libc::EIO).transient(),
+                    FaultOnWriteDev::new(s1, Some(1), libc::EIO).transient(),
                     ReplicaId::Disk(m1),
                     MirrorReplicaTag::Disk(g1),
                 ),
@@ -1474,7 +1423,7 @@ mod tests {
             Some(&array_guid),
         ))
         .unwrap();
-        let mgr_indoubt = ConfigManager::new(mirror_indoubt, Vec::new(), doc0.clone(), 1);
+        let mgr_indoubt = ConfigManager::new(mirror_indoubt, None, doc0.clone(), 1);
         let err = smol::block_on(test_mgr_commit(&mgr_indoubt, |m| {
             m.array_name = PoolName::new("indoubt-fail").unwrap();
         }))
@@ -1487,21 +1436,21 @@ mod tests {
         assert_eq!(mgr_indoubt.current().0.array_name, "tank");
 
         // 2. self_replace commit_adding_replica: g0 is ALREADY in doc0.members
-        //    (MemberState::Failed); when commit() fails with a transient error,
+        //    (MemberState::Failed); when commit() fails with zero durable replicas,
         //    commit_adding_replica MUST unconditionally roll back g0's replica.
         let mut doc_failed = doc0;
         doc_failed.members[0].state = MemberState::Failed;
         let host_f = FileDev::open(&cfg_img, true).unwrap();
         let (mirror_self, _) = smol::block_on(ConfigMirror::assemble_tagged(
             vec![(
-                FaultOnWriteDev::new(host_f, None, 0),
+                FaultOnWriteDev::new(host_f, Some(1), libc::EAGAIN).transient(),
                 ReplicaId::Host(0),
                 MirrorReplicaTag::Host(cfg_img),
             )],
             Some(&array_guid),
         ))
         .unwrap();
-        let mgr_self = ConfigManager::new(mirror_self, Vec::new(), doc_failed, 1);
+        let mgr_self = ConfigManager::new(mirror_self, None, doc_failed, 1);
         assert_eq!(mgr_self.disk_replica_count(), 0);
         assert!(!mgr_self.contains_disk_replica(g0));
 
@@ -1519,7 +1468,10 @@ mod tests {
                 })
                 .await
         });
-        assert!(res.is_err(), "transient Phase-1 error must fail commit");
+        assert!(
+            res.is_err(),
+            "transient error across all replicas must fail commit"
+        );
         assert_eq!(
             mgr_self.disk_replica_count(),
             0,
@@ -1531,7 +1483,7 @@ mod tests {
     }
 
     #[test]
-    fn phase2_fatal_eio_on_newly_added_spare_passes_committed_doc_to_on_disk_fatal() {
+    fn fatal_eio_on_newly_added_spare_passes_committed_doc_to_on_disk_fatal() {
         use ferraid_core::disk_ref::DiskRef;
 
         #[derive(Default)]
@@ -1584,17 +1536,17 @@ mod tests {
         .unwrap();
         let mut doc_failed = doc0;
         doc_failed.members[0].state = MemberState::Failed;
-        let mgr = ConfigManager::new(mirror, Vec::new(), doc_failed, 1);
+        let mgr = ConfigManager::new(mirror, None, doc_failed, 1);
 
         // Fresh spare with brand-new PayloadPartUuid + MetaPartUuid absent from
-        // `doc_before`: Phase 1 write (#1) succeeds, Phase 2 write (#2) fails
-        // fatally with EIO while `p0` commits durably (`durable_replicas == 1`).
+        // `doc_before`: write #1 fails fatally with EIO while `p0` commits
+        // durably (`durable_replicas == 1`).
         let spare_p2 = dir.path().join("spare_p2.img");
         make_sparse(&spare_p2, 8192);
         let new_pu = PayloadPartUuid::try_new(Guid([0xEE; 16])).unwrap();
         let new_mu = MetaPartUuid::try_new(Guid([0xEF; 16])).unwrap();
         let failing_spare =
-            FaultOnWriteDev::new(FileDev::open(&spare_p2, true).unwrap(), Some(2), libc::EIO);
+            FaultOnWriteDev::new(FileDev::open(&spare_p2, true).unwrap(), Some(1), libc::EIO);
 
         let mut hooks = CaptureSpareHooks::default();
         let res = smol::block_on(async {
@@ -1624,7 +1576,7 @@ mod tests {
     }
 
     #[test]
-    fn config_manager_phase1_disk_ejection_and_last_replica_errors_without_panic() {
+    fn config_manager_disk_ejection_and_last_replica_errors_without_panic() {
         let dir = tempdir();
         let d0 = dir.path().join("d0.img");
         let p0 = dir.path().join("p0.img");
@@ -1646,7 +1598,7 @@ mod tests {
         let m0 = doc0.members[0].meta_part_uuid.unwrap();
         let m1 = doc0.members[1].meta_part_uuid.unwrap();
 
-        // 1. Fatal Phase-1 disk error with a surviving peer ejects the dead disk and retries to Ok.
+        // 1. Fatal disk error with a surviving peer ejects the dead disk and commits at seqno 2.
         #[derive(Default)]
         struct CaptureFatalHooks {
             dead: Vec<PayloadPartUuid>,
@@ -1672,24 +1624,24 @@ mod tests {
             Some(&array_guid),
         ))
         .unwrap();
-        let mgr_peer = ConfigManager::new(mirror_peer, Vec::new(), doc0.clone(), 1);
+        let mgr_peer = ConfigManager::new(mirror_peer, None, doc0.clone(), 1);
         let mut hooks = CaptureFatalHooks::default();
         let res = smol::block_on(async {
             let mut guard = mgr_peer.lock().await;
             guard
                 .commit(&mut hooks, |m| {
-                    m.array_name = PoolName::new("p1-ejected").unwrap();
+                    m.array_name = PoolName::new("disk-ejected").unwrap();
                 })
                 .await
         });
-        assert_eq!(res, Ok(3));
+        assert_eq!(res, Ok(2));
         assert_eq!(hooks.dead, vec![g0]);
         assert_eq!(mgr_peer.disk_replica_count(), 1);
         assert!(!mgr_peer.contains_disk_replica(g0));
         assert!(mgr_peer.contains_disk_replica(g1));
-        assert_eq!(mgr_peer.current().0.array_name, "p1-ejected");
+        assert_eq!(mgr_peer.current().0.array_name, "disk-ejected");
 
-        // 2. Last surviving disk replica failing fatally in Phase 1 returns Err without panic.
+        // 2. Last surviving disk replica failing fatally returns Err without panic.
         let s1_last = FileDev::open(&p0, true)
             .unwrap()
             .slice(l1.meta_start.unwrap(), l1.meta_len.unwrap())
@@ -1703,7 +1655,7 @@ mod tests {
             Some(&array_guid),
         ))
         .unwrap();
-        let mgr_last_disk = ConfigManager::new(mirror_last_disk, Vec::new(), doc0.clone(), 1);
+        let mgr_last_disk = ConfigManager::new(mirror_last_disk, None, doc0.clone(), 1);
         let err_disk = smol::block_on(test_mgr_commit(&mgr_last_disk, |m| {
             m.array_name = PoolName::new("last-disk-fail").unwrap();
         }))
@@ -1711,7 +1663,7 @@ mod tests {
         assert!(!err_disk.is_empty());
         assert_eq!(mgr_last_disk.current().1, 1);
 
-        // 3. Last surviving host replica failing fatally in Phase 1 returns Err without panic.
+        // 3. Last surviving host replica failing fatally returns Err without panic.
         let host_f = FileDev::open(&cfg_img, true).unwrap();
         let (mirror_last_host, _) = smol::block_on(ConfigMirror::assemble_tagged(
             vec![(
@@ -1722,7 +1674,7 @@ mod tests {
             Some(&array_guid),
         ))
         .unwrap();
-        let mgr_last_host = ConfigManager::new(mirror_last_host, Vec::new(), doc0, 1);
+        let mgr_last_host = ConfigManager::new(mirror_last_host, None, doc0, 1);
         let err_host = smol::block_on(test_mgr_commit(&mgr_last_host, |m| {
             m.array_name = PoolName::new("last-host-fail").unwrap();
         }))

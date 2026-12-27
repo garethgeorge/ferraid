@@ -24,7 +24,7 @@ use super::{
     AssembleError, MemberDisk, MirrorReplicaTag, OfflineDisk, OfflinePool, OpenMode,
     OpenPoolOptions, PoolAssembly,
 };
-use crate::disk::device::{AccessMode, DeviceKey, device_key_for};
+use crate::disk::device::{AccessMode, DeviceKey};
 use crate::disk::fs_atomic::CreatedPathsGuard;
 use crate::disk::gpt::{FERRAID_INTENT_TYPE_GUID, FERRAID_META_TYPE_GUID};
 use crate::disk::host_config::{create_or_ensure_config_img, effective_intent_dir};
@@ -50,13 +50,14 @@ struct OpenedPool {
     seqno: u64,
     locality: PoolLocality,
     mirror: ConfigMirror<FileDev, (SliceCoord, MirrorReplicaTag)>,
-    host_paths: Vec<PathBuf>,
+    host_dir: PathBuf,
+    host_path: Option<PathBuf>,
     present: BTreeMap<Guid, ResolvedCoords>,
     store: BackingStore,
     intent_log_dir: PathBuf,
     disks: Vec<ProbedDisk>,
     /// Declared LAST so `mirror` and `store` drop (closing fds) BEFORE any
-    /// armed rollback removes newly created host `config.img` files and dirs.
+    /// armed rollback removes a newly created host `config.img` file/dir.
     host_staging: CreatedPathsGuard,
 }
 
@@ -210,11 +211,12 @@ fn find_slice_for_candidate<'a>(
     None
 }
 
-fn open_pool_locked(
+fn open_pool_locked<L>(
     devices: &[PathBuf],
     opts: &OpenPoolOptions,
     mode: OpenMode,
-) -> Result<OpenedPool> {
+    acquire_lock: impl FnOnce(Guid) -> Result<L>,
+) -> Result<(OpenedPool, L)> {
     let read_only = mode.read_only(opts.read_only);
     let auto_scanned = opts.auto_scan_when_empty && devices.is_empty();
 
@@ -223,10 +225,13 @@ fn open_pool_locked(
     let selected = snap.selected;
     let array_guid = selected.array_guid;
     let locality = snap.locality;
-    let host_dirs = snap.host_dirs;
+    let host_dir = snap.host_dir;
     let p1_meta = snap.meta;
     let p1_seqno = snap.seqno;
     let bind_res = snap.bind_res;
+
+    // Global lock order: lockless Phase 1 -> PoolLockGuard by GUID -> ExclusiveBacking -> Phase 2 verification.
+    let pool_lock = acquire_lock(array_guid)?;
 
     #[cfg(test)]
     run_phase1_after_hook();
@@ -259,6 +264,7 @@ fn open_pool_locked(
             }
         }
     }
+    active_disk_reps.sort_by_key(|r| r.key);
 
     // Compute `rw_keys` only on offline read-write opens (daemon & RO boots never consult it).
     let mut rw_keys: BTreeSet<DeviceKey> = BTreeSet::new();
@@ -363,71 +369,44 @@ fn open_pool_locked(
         }
     }
 
-    // Symmetric equal-directory handling: create/ensure missing host config.img
-    // files ONLY in Phase 2 (never in Phase 1). Warn/continue on non-contention
-    // errors across ANY host config directory; propagate lock contention.
-    let mut host_paths: Vec<PathBuf> = Vec::new();
-    let mut seen_host_keys: BTreeSet<DeviceKey> = BTreeSet::new();
+    // Single host config.img handling: create/ensure a missing host config.img
+    // ONLY in Phase 2 (never in Phase 1). Warn on non-contention errors when
+    // disk replicas remain; propagate lock contention.
+    let mut host_path: Option<PathBuf> = None;
     let host_exclusive = mode.always_exclusive() || !read_only;
-    for (dir_ordinal, cfg_path) in selected.host_config_paths.iter().enumerate() {
+    if let Some(ref cfg_path) = selected.host_config_path {
         let mut entry_staging = CreatedPathsGuard::new();
-        if !read_only {
+        let ready = if !read_only {
             match create_or_ensure_config_img(cfg_path) {
-                Ok(res) => entry_staging.record(cfg_path, res),
+                Ok(res) => {
+                    entry_staging.record(cfg_path, res);
+                    true
+                }
                 Err(e) => {
                     log::warn!(
-                        "ignoring inaccessible host config dir entry {}: {e:#}",
+                        "ignoring inaccessible host config {}: {e:#}",
                         cfg_path.display()
                     );
-                    continue;
+                    false
                 }
             }
-        } else if !cfg_path.is_file() {
-            continue;
-        }
-        let canon = match std::fs::canonicalize(cfg_path) {
-            Ok(c) => c,
-            Err(e) => {
-                log::warn!(
-                    "ignoring unresolvable host config {}: {e}",
-                    cfg_path.display()
-                );
-                continue;
-            }
+        } else {
+            cfg_path.is_file()
         };
-        let md = match std::fs::metadata(&canon) {
-            Ok(m) => m,
-            Err(e) => {
-                log::warn!("ignoring unstatable host config {}: {e}", canon.display());
-                continue;
-            }
-        };
-        let Some((key, _, _)) = device_key_for(&md) else {
-            continue;
-        };
-        if !seen_host_keys.insert(key) {
-            log::warn!(
-                "ignoring duplicate host config alias {} (same backing device as earlier dir)",
-                cfg_path.display()
-            );
-            continue;
-        }
-        match store.open_file_dev(key, &canon, rep_access, host_exclusive) {
-            Ok((hdev, len)) => {
-                host_staging.absorb(entry_staging);
-                mirror_inputs.push((
-                    hdev,
-                    ReplicaId::Host(dir_ordinal),
-                    (SliceCoord { key, off: 0, len }, Some(cfg_path.clone())),
-                ));
-                host_paths.push(cfg_path.clone());
-            }
-            Err(e) if is_lock_contention(&e) => return Err(e),
-            Err(e) => {
-                log::warn!(
-                    "ignoring unreadable host config {}: {e:#}",
-                    cfg_path.display()
-                );
+        if ready {
+            match store.open_host_config(cfg_path, rep_access, host_exclusive) {
+                Ok((hdev, coord)) => {
+                    host_staging.absorb(entry_staging);
+                    mirror_inputs.push((hdev, ReplicaId::Host(0), (coord, Some(cfg_path.clone()))));
+                    host_path = Some(cfg_path.clone());
+                }
+                Err(e) if is_lock_contention(&e) => return Err(e),
+                Err(e) => {
+                    log::warn!(
+                        "ignoring unreadable host config {}: {e:#}",
+                        cfg_path.display()
+                    );
+                }
             }
         }
     }
@@ -683,26 +662,36 @@ fn open_pool_locked(
     }
 
     let seqno = mirror.seqno();
-    let intent_log_dir = effective_intent_dir(opts.intent_log_dir.as_deref(), &host_dirs);
+    let intent_log_dir = effective_intent_dir(opts.intent_log_dir.as_deref(), Some(&host_dir));
 
-    Ok(OpenedPool {
-        meta,
-        seqno,
-        locality,
-        mirror,
-        host_paths,
-        present,
-        store,
-        intent_log_dir,
-        disks: selected.disks,
-        host_staging,
-    })
+    Ok((
+        OpenedPool {
+            meta,
+            seqno,
+            locality,
+            mirror,
+            host_dir,
+            host_path,
+            present,
+            store,
+            intent_log_dir,
+            disks: selected.disks,
+            host_staging,
+        },
+        pool_lock,
+    ))
 }
 
-/// Open a pool offline for direct root administration, rolling config forward
-/// unless `opts.read_only` is true.
-pub fn open_offline_pool(devices: &[PathBuf], opts: &OpenPoolOptions) -> Result<OfflinePool> {
-    let mut opened = open_pool_locked(devices, opts, OpenMode::Offline)?;
+/// Open a pool offline for direct root administration, acquiring a pool lock
+/// between strictly lockless Phase 1 discovery and exclusive Phase 2 device
+/// locking (single `select_pool` pass), and rolling config forward unless
+/// `opts.read_only` is true.
+pub fn open_offline_pool_with_lock<L>(
+    devices: &[PathBuf],
+    opts: &OpenPoolOptions,
+    acquire_lock: impl FnOnce(Guid) -> Result<L>,
+) -> Result<(OfflinePool, L)> {
+    let (mut opened, pool_lock) = open_pool_locked(devices, opts, OpenMode::Offline, acquire_lock)?;
     let slice_opt = |coord: Option<SliceCoord>, store: &BackingStore| -> Result<Option<FileDev>> {
         let Some(c) = coord else {
             return Ok(None);
@@ -772,38 +761,49 @@ pub fn open_offline_pool(devices: &[PathBuf], opts: &OpenPoolOptions) -> Result<
     };
 
     opened.host_staging.disarm();
-    Ok(OfflinePool {
-        meta: opened.meta,
-        seqno: opened.seqno,
-        locality: opened.locality,
-        mirror,
-        host_paths: opened.host_paths,
-        disks,
-        intent_log_dir: opened.intent_log_dir,
-        locks: opened.store.exclusive,
-    })
+    Ok((
+        OfflinePool {
+            meta: opened.meta,
+            seqno: opened.seqno,
+            locality: opened.locality,
+            mirror,
+            host_config_dir: opened.host_dir,
+            host_path: opened.host_path,
+            disks,
+            intent_log_dir: opened.intent_log_dir,
+            locks: opened.store.exclusive,
+        },
+        pool_lock,
+    ))
+}
+
+/// Open a pool offline for direct root administration, rolling config forward
+/// unless `opts.read_only` is true.
+pub fn open_offline_pool(devices: &[PathBuf], opts: &OpenPoolOptions) -> Result<OfflinePool> {
+    open_offline_pool_with_lock(devices, opts, |_| Ok(())).map(|(p, ())| p)
 }
 
 /// Assemble a pool for the live daemon coordinator on `reactor`.
 ///
 /// Defers `ConfigMirror::roll_forward` so `coordinator::boot` can run
-/// `roll_forward_reporting_failed` on the reactor thread and drop unreachable
-/// host replicas when survivors remain.
+/// `roll_forward_reporting_failed` on the reactor thread and drop an
+/// unreachable host replica when disk replicas survive.
 pub fn assemble_for_daemon(
     devices: &[PathBuf],
     opts: &OpenPoolOptions,
     reactor: &Rc<UringReactor>,
 ) -> Result<PoolAssembly<UringDev>> {
-    let mut opened = open_pool_locked(
+    let (mut opened, ()) = open_pool_locked(
         devices,
         opts,
         OpenMode::Daemon {
             read_only: opts.read_only,
         },
+        |_| Ok(()),
     )?;
 
     // Upgrade every held ExclusiveBacking token directly to UringDev (zero double-open),
-    // recording every claimed backing key (active payloads, metas, intents, hosts)
+    // recording every claimed backing key (active payloads, metas, intents, host)
     // for `ClaimedDeviceSet`.
     let claimed_keys: Vec<DeviceKey> = opened.store.exclusive.keys().copied().collect();
     let mut uring_devs: BTreeMap<DeviceKey, UringDev> = BTreeMap::new();
@@ -852,93 +852,62 @@ pub fn assemble_for_daemon(
         absent_ok,
     };
 
-    let mut data: Vec<MemberDisk<UringDev>> = Vec::new();
-    for m in opened.meta.members_of(MemberRole::Data) {
-        match (m.state, opened.present.remove(&m.part_uuid.as_guid())) {
-            (MemberState::Ok, Some(rc)) | (MemberState::Failed, Some(rc)) => {
-                if m.state == MemberState::Failed {
+    let mut assemble_role = |role: MemberRole,
+                             absent_len: &dyn Fn(&MemberMeta) -> u64|
+     -> Result<Vec<MemberDisk<UringDev>>> {
+        let role_name = match role {
+            MemberRole::Data => "data",
+            MemberRole::Parity => "parity",
+        };
+        let mut out = Vec::new();
+        for m in opened.meta.members_of(role) {
+            match (m.state, opened.present.remove(&m.part_uuid.as_guid())) {
+                (MemberState::Ok, Some(rc)) | (MemberState::Failed, Some(rc)) => {
+                    if m.state == MemberState::Failed {
+                        log::warn!(
+                            "{role_name} member {} ({}) is marked failed; attaching it held failed until replaced",
+                            m.label(),
+                            m.part_uuid
+                        );
+                    }
+                    out.push(build_present_member(m, rc)?);
+                }
+                (MemberState::Failed, None) => {
                     log::warn!(
-                        "data member {} ({}) is marked failed; attaching it held failed \
-                         (reads reconstruct via parity) — `replace`/`reattach` it to restore redundancy",
+                        "{role_name} member {} ({}) is failed and absent; keeping slot absent held failed",
                         m.label(),
                         m.part_uuid
                     );
+                    out.push(absent_member(m, absent_len(m), false));
                 }
-                data.push(build_present_member(m, rc)?);
-            }
-            (MemberState::Failed, None) => {
-                log::warn!(
-                    "data member {} ({}) is failed and absent; keeping slot absent held failed",
-                    m.label(),
-                    m.part_uuid
-                );
-                data.push(absent_member(m, m.usable_bytes, false));
-            }
-            (MemberState::Ok, None) if opts.allow_degraded => {
-                log::warn!(
-                    "data member {} ({}) is absent; keeping slot absent held failed",
-                    m.label(),
-                    m.part_uuid
-                );
-                data.push(absent_member(m, m.usable_bytes, true));
-            }
-            (MemberState::Ok, None) => {
-                return Err(AssembleError::DegradedRequiresFlag {
-                    role: "data",
-                    label: m.label(),
-                    part_uuid: m.part_uuid,
-                    reason: "missing",
+                (MemberState::Ok, None) if opts.allow_degraded => {
+                    log::warn!(
+                        "{role_name} member {} ({}) is absent; keeping slot absent held failed",
+                        m.label(),
+                        m.part_uuid
+                    );
+                    out.push(absent_member(m, absent_len(m), true));
                 }
-                .into());
+                (MemberState::Ok, None) => {
+                    return Err(AssembleError::DegradedRequiresFlag {
+                        role: role_name,
+                        label: m.label(),
+                        part_uuid: m.part_uuid,
+                        reason: "missing",
+                    }
+                    .into());
+                }
             }
         }
-    }
+        Ok(out)
+    };
 
+    let data = assemble_role(MemberRole::Data, &|m| m.usable_bytes)?;
     let layout = opened.meta.to_layout().context("config geometry")?;
     let io_align = u64::from(opened.meta.io_align);
     let parity_cover =
         layout.required_parity_len_aligned(data.iter().map(|d| d.payload_len), io_align);
-
-    let mut parity: Vec<MemberDisk<UringDev>> = Vec::new();
-    for m in opened.meta.members_of(MemberRole::Parity) {
-        match (m.state, opened.present.remove(&m.part_uuid.as_guid())) {
-            (MemberState::Ok, Some(rc)) | (MemberState::Failed, Some(rc)) => {
-                if m.state == MemberState::Failed {
-                    log::warn!(
-                        "parity member {} ({}) is marked failed; attaching it held failed until replaced",
-                        m.label(),
-                        m.part_uuid
-                    );
-                }
-                parity.push(build_present_member(m, rc)?);
-            }
-            (MemberState::Failed, None) => {
-                log::warn!(
-                    "parity member {} ({}) is failed and absent; keeping slot absent",
-                    m.label(),
-                    m.part_uuid
-                );
-                parity.push(absent_member(m, parity_cover.max(m.usable_bytes), false));
-            }
-            (MemberState::Ok, None) if opts.allow_degraded => {
-                log::warn!(
-                    "parity member {} ({}) is absent; keeping slot absent held failed",
-                    m.label(),
-                    m.part_uuid
-                );
-                parity.push(absent_member(m, parity_cover.max(m.usable_bytes), true));
-            }
-            (MemberState::Ok, None) => {
-                return Err(AssembleError::DegradedRequiresFlag {
-                    role: "parity",
-                    label: m.label(),
-                    part_uuid: m.part_uuid,
-                    reason: "missing",
-                }
-                .into());
-            }
-        }
-    }
+    let parity = assemble_role(MemberRole::Parity, &|m| parity_cover.max(m.usable_bytes))?;
 
     let resume_candidates = if !opts.read_only {
         collect_resume_candidates(&claimed_keys, &data, &parity, &opened.disks)
@@ -954,7 +923,7 @@ pub fn assemble_for_daemon(
         data,
         parity,
         mirror,
-        host_paths: opened.host_paths,
+        host_path: opened.host_path,
         intent_log_dir: opened.intent_log_dir,
         resume_candidates,
     })

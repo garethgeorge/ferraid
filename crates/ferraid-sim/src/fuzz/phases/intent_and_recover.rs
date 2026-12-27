@@ -333,9 +333,7 @@ pub(in crate::fuzz) fn stale_parity_epoch_phase(h: &mut Harness) -> Result<(), F
         granule_size: h.geo.granule,
         region_size: h.geo.region,
         io_align: h.geo.data_au.iter().copied().max().unwrap_or(512),
-        expected_host_replicas: 1,
         members,
-        lineage: vec![],
     };
 
     let rc = h.geo.intent_region_count(h.pcover());

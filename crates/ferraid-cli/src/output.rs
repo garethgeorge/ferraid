@@ -11,10 +11,12 @@
 //! - Conflict / Error (`exit_code` `3` or `1`):
 //!   `{ "status": "conflict" | "error", "exit_code": 3 | 1, "error": StructuredError }`
 
+use std::fmt::Write as _;
 use std::io::Write;
 
 use anyhow::Result;
 use ferraid_control::control::errors::{ExitClass, StructuredError, classify_error};
+use ferraid_core::config_store::{ConfigStoreError, ReplicaSummary};
 use serde::{Deserialize, Serialize};
 
 /// Machine-readable JSON envelope for successful (`0`) or attention (`2`)
@@ -145,9 +147,43 @@ pub fn emit_outcome(outcome: &CommandOutcome, json: bool, out: &mut impl Write) 
     }
 }
 
+/// Render a deterministic ASCII table of conflicting config replicas and
+/// operator recovery guidance when a command fails with `Diverged` or
+/// `LineageDiverged`.
+pub fn format_config_conflict_table(replicas: &[ReplicaSummary]) -> String {
+    use crate::render::{Align, RenderStyle, Table};
+
+    let mut out = String::new();
+    let _ = writeln!(out, "\nConflicting config replicas:");
+    let mut table = Table::styled(
+        &["REPLICA", "SEQNO", "PAYLOAD_HASH", "PARENT_HASH"],
+        &[Align::Left, Align::Right, Align::Left, Align::Left],
+        RenderStyle::PLAIN,
+        false,
+    );
+    for r in replicas {
+        table.row(vec![
+            r.id.to_string(),
+            r.seqno.to_string(),
+            r.payload_hash.short_hex().to_string(),
+            r.parent_hash.short_hex().to_string(),
+        ]);
+    }
+    table.write_to(&mut out);
+    let _ = writeln!(
+        out,
+        "\nInspect replicas with `ferraid inspect-config <pool>`, then resolve with:\n  \
+         ferraid pool recover --accept-replica <target> <pool>\n  \
+         (<target>: member label such as `data-0`/`parity-0`, `host`, `disk:<uuid>`, UUID, or device path)"
+    );
+    out
+}
+
 /// Emit a classified CLI error centrally:
 /// - When `json == true`, writes [`CliJsonErrorEnvelope`] to `out` (stdout).
-/// - Otherwise, writes `Error: {err:#}` to `err_out` (stderr).
+/// - Otherwise, writes `Error: {err:#}` to `err_out` (stderr), appending a
+///   structured conflict replica table if the error chain carries a
+///   `ConfigStoreError::Diverged` / `LineageDiverged` with replicas.
 ///
 /// Returns the classified numeric exit code (`1` or `3`).
 pub fn emit_error(
@@ -172,6 +208,14 @@ pub fn emit_error(
         }
     } else {
         let _ = writeln!(err_out, "Error: {err:#}");
+        if let Some(replicas) = err
+            .chain()
+            .find_map(|c| c.downcast_ref::<ConfigStoreError>())
+            .and_then(ConfigStoreError::conflict_replicas)
+            .filter(|r| !r.is_empty())
+        {
+            let _ = write!(err_out, "{}", format_config_conflict_table(replicas));
+        }
     }
     exit_code
 }
@@ -301,5 +345,40 @@ mod tests {
         assert_eq!(emit_error(&foreign, false, &mut out3, &mut err3), 3);
         assert!(out3.is_empty());
         assert!(String::from_utf8(err3).unwrap().contains("foreign pool"));
+
+        // 4. ConfigStoreError::Diverged appends structured conflict replica table on stderr.
+        use ferraid_core::config_store::ReplicaId;
+        use ferraid_core::meta::{Hash128, MetaPartUuid};
+        let div_err: anyhow::Error = ConfigStoreError::Diverged {
+            seqno: 2,
+            replicas: vec![
+                ReplicaSummary {
+                    id: ReplicaId::Disk(MetaPartUuid::from_bytes([0x11; 16]).unwrap()),
+                    seqno: 2,
+                    payload_hash: Hash128([0xaa; 16]),
+                    parent_hash: Hash128([0x01; 16]),
+                },
+                ReplicaSummary {
+                    id: ReplicaId::Host(0),
+                    seqno: 2,
+                    payload_hash: Hash128([0xbb; 16]),
+                    parent_hash: Hash128([0x01; 16]),
+                },
+            ],
+        }
+        .into();
+        let mut out4 = Vec::new();
+        let mut err4 = Vec::new();
+        assert_eq!(emit_error(&div_err, false, &mut out4, &mut err4), 1);
+        assert!(out4.is_empty());
+        let err4_s = String::from_utf8(err4).unwrap();
+        assert!(err4_s.contains("Conflicting config replicas:"), "{err4_s}");
+        assert!(err4_s.contains("host:0"), "{err4_s}");
+        assert!(err4_s.contains("aaaaaaaaaaaa"), "{err4_s}");
+        assert!(err4_s.contains("bbbbbbbbbbbb"), "{err4_s}");
+        assert!(
+            err4_s.contains("ferraid pool recover --accept-replica <target> <pool>"),
+            "{err4_s}"
+        );
     }
 }

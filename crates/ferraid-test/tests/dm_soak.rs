@@ -2088,8 +2088,6 @@ fn dm_soak_random_walk() {
             os("pool"),
             os("create"),
             os(POOL),
-            os("--config-placement"),
-            os("all"),
             os("--run-dir"),
             run_dir.as_os_str(),
             os("--yes"),

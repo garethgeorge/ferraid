@@ -39,7 +39,7 @@ use crate::disk::device::{
 };
 use crate::disk::gpt::{
     FERRAID_INTENT_TYPE_GUID_BYTES, FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID_BYTES,
-    probe_gpt,
+    probe_gpt, read_gpt_any_lbs,
 };
 use crate::disk::intent_resolve::{IntentHeaderProbe, read_best_intent_header};
 #[cfg(test)]
@@ -703,14 +703,13 @@ fn find_matching_pool_member<'a>(
 
 fn collect_backing_part_uuids(backing: BackingRef<'_>) -> Result<Vec<Guid>> {
     let mut uuids = Vec::new();
-    let file = backing.as_file();
-    let dev_len = backing.len_bytes();
     let logical_bs = u64::from(backing.logical_bs()).max(512);
-    let mut gpt = probe_gpt(file, dev_len, logical_bs)?.table;
-    if gpt.is_none() && !backing.is_block() && logical_bs == 512 {
-        gpt = probe_gpt(file, dev_len, 4096)?.table;
-    }
-    if let Some(table) = gpt {
+    if let Some(table) = read_gpt_any_lbs(
+        backing.as_file(),
+        backing.len_bytes(),
+        logical_bs,
+        backing.is_block(),
+    )? {
         for part in &table.partitions {
             if let Some(pu) = part.part_uuid_typed() {
                 uuids.push(pu.as_guid());
@@ -735,7 +734,7 @@ fn collect_backing_part_uuids(backing: BackingRef<'_>) -> Result<Vec<Guid>> {
 /// `intent_part_uuid()` in `meta.members`.
 ///
 /// Never bypassable by `--force`, and works even when `member_devices` is
-/// empty (protecting `ConfigPlacement::{Parity, Host}` pools from wiping an
+/// empty (protecting `ConfigPlacement::{OnDisk, Host}` pools from wiping an
 /// active member during `disk add --force`).
 pub fn ensure_not_pool_member(
     path: &Path,
@@ -1179,9 +1178,7 @@ pub fn preflight_and_lock<M: AccessKind>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::disk::gpt::{
-        DEFAULT_META_PARTITION_BYTES, generate_gpt_uuid, plan_member_gpt, write_gpt_layout,
-    };
+    use crate::disk::gpt::{generate_gpt_uuid, plan_member_gpt, write_gpt_layout};
     use crate::test_support::{make_sparse, temp_disk, tempdir};
     use ferraid_core::config_store::{ConfigMirror, ReplicaId};
     use ferraid_core::intent::{IntentLog, IntentParams};
@@ -1195,13 +1192,12 @@ mod tests {
     fn sample_meta(array_guid: Guid, part_uuid: Guid, meta_part_uuid: Guid) -> ArrayMeta {
         ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
-            config_placement: ConfigPlacement::All,
+            config_placement: ConfigPlacement::OnDisk,
             array_guid: PoolGuid::try_from(array_guid).unwrap(),
             array_name: PoolName::new("poolx").unwrap(),
             granule_size: 4096,
             region_size: 65536,
             io_align: DEFAULT_IO_ALIGN,
-            expected_host_replicas: 0,
             members: vec![
                 MemberMeta::new_data(
                     ferraid_core::meta::PayloadPartUuid::from_bytes([0xD0; 16]).unwrap(),
@@ -1220,7 +1216,6 @@ mod tests {
                     None,
                 ),
             ],
-            lineage: Vec::new(),
         }
     }
 
@@ -1304,7 +1299,6 @@ mod tests {
                 "ferraid-parity-poolx",
                 "poolx",
                 true,
-                DEFAULT_META_PARTITION_BYTES,
             )
             .unwrap();
             let specs = planned.partitions();
@@ -3063,13 +3057,12 @@ mod tests {
 
         let meta = ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
-            config_placement: ConfigPlacement::All,
+            config_placement: ConfigPlacement::OnDisk,
             array_guid: PoolGuid::from_bytes([0xAA; 16]).unwrap(),
             array_name: PoolName::new("guardpool").unwrap(),
             granule_size: 4096,
             region_size: 65536,
             io_align: DEFAULT_IO_ALIGN,
-            expected_host_replicas: 1,
             members: vec![
                 MemberMeta::new_data(
                     d0_pu,
@@ -3088,7 +3081,6 @@ mod tests {
                     Some(p0_iu),
                 ),
             ],
-            lineage: Vec::new(),
         };
 
         // Pure matcher covers payload, meta, intent, and unrelated UUIDs.

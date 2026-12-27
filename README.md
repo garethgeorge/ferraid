@@ -33,12 +33,12 @@ the payload partition.
   GPT partition on the parity disk or off-array at
   `<intent_dir>/<pool_guid>/intent_<member_id>.img` — so an unclean crash
   recomputes parity only for regions that had writes in flight.
-- **Replicated two-phase commit (2PC) metadata.** Pool membership and layout
-  live in A/B `SealedPage` (XXH3-128) configuration pages replicated across
-  GPT Partition 2 (`FERRAID_META_TYPE_GUID`) and/or equal host config
-  directories (`<dir>/<pool_guid>/config.img`, default `/var/lib/ferraid/pools`,
-  repeatable via `--host-config-dir` with no primary/secondary hierarchy),
-  controlled by `--config-placement all|parity|host` (default `all`).
+- **Replicated A/B config metadata.** Pool membership and layout live in
+  A/B `SealedPage` (XXH3-128) configuration pages written via 1-phase monotonic
+  commit across GPT Partition 2 (`FERRAID_META_TYPE_GUID`) and the host config
+  file (`<dir>/<pool_guid>/config.img`, default `/var/lib/ferraid/pools`,
+  overridable via `--host-config-dir`), controlled by `ConfigPlacement`
+  (`OnDisk` by default, or `Host` via `--host-only-config`).
 - **Crash recovery & resumable rebuilds.** Workers recover dirty regions
   before reattaching quiesced `ublk` devices (`UBLK_F_USER_RECOVERY`). Online
   rebuilds checkpoint progress off-array (`<intent_dir>/<pool_guid>/rebuild.state`)
@@ -97,8 +97,7 @@ Installable unit and udev templates live in `packaging/`:
 Default host directories:
 
 - **Host config store:** `/var/lib/ferraid/pools/<pool_guid>/config.img`
-  (override base with `$FERRAID_VAR_DIR` or pass repeatable
-  `--host-config-dir <DIR>`).
+  (override base with `$FERRAID_VAR_DIR` or pass `--host-config-dir <DIR>`).
 - **Runtime state, locks & sockets:** `/run/ferraid/pools/<pool_guid>/`
   (`pool.lock`, `meta.json`, `ublk.json`, `admin.sock`, `mon.sock`; override
   with `--run-dir` or `$FERRAID_RUN_DIR`).
@@ -116,8 +115,8 @@ All operations go through the single `ferraid` binary.
 
 - **Global flags** (accepted before or after any subcommand):
   - `--run-dir <DIR>` — override `/run/ferraid` (`$FERRAID_RUN_DIR`).
-  - `--host-config-dir <DIR>` — equal host config directory (repeatable;
-    defaults to `$FERRAID_VAR_DIR/pools` or `/var/lib/ferraid/pools`).
+  - `--host-config-dir <DIR>` — override the host config directory
+    (defaults to `$FERRAID_VAR_DIR/pools` or `/var/lib/ferraid/pools`).
   - `--json` — machine-readable JSON envelope (`"data"` holds the payload).
   - `--plain` — ASCII-only output with no ANSI escapes or Unicode glyphs.
   - `--color auto|always|never` — control ANSI colors.
@@ -162,7 +161,7 @@ ferraid pool create tank \
   --parity /dev/disk/by-id/ata-PARITY_0 \
   --dry-run
 
-# Create (default --config-placement all)
+# Create (default on-disk Partition 2 + host config.img)
 ferraid pool create tank \
   --data   /dev/disk/by-id/ata-DATA_A \
   --data   /dev/disk/by-id/ata-DATA_B \
@@ -171,14 +170,14 @@ ferraid pool create tank \
 
 Common creation options:
 
-- `--keep-existing-data` — adopt pre-populated data disks without touching
-  their existing payload partition/filesystem (conflicts with `--force`).
+- `--keep-existing-data` — adopt pre-populated GPT data disks strictly
+  zero-touch (leaves the existing GPT and payload partition untouched;
+  conflicts with `--force`).
 - `--force` — overwrite existing foreign signatures on target disks (conflicts
   with `--keep-existing-data`).
-- `--config-placement all|parity|host` — where to replicate A/B `ConfigPage`
-  slots (default `all`: GPT Partition 2 on disks + equal host config dirs).
-- `--host-config-dir <DIR>` — specify one or more equal host config directories
-  (repeatable).
+- `--host-only-config` — store A/B `ConfigPage` slots only in the host
+  `config.img` (no GPT Partition 2 replicas on disks).
+- `--host-config-dir <DIR>` — override the host config directory.
 - `--intent-log-dir <DIR>` — override directory for off-array
   `intent_<member_id>.img` files.
 - `--granule-size <BYTES>` — lock / background-step unit (default 64 KiB).
@@ -356,8 +355,9 @@ ferraid pool rename tank archive
 # Rebind an HBA-swapped or external member path/identity
 ferraid disk rebind tank data-1 /dev/disk/by-id/ata-DATA_B_NEW
 
-# Attempt offline 2PC ConfigMirror fork / roll-forward repair
+# Attempt offline ConfigMirror roll-forward repair (or adopt a chosen replica on conflict)
 ferraid pool recover tank
+ferraid pool recover tank --accept-replica host
 ```
 
 To inspect a data disk standalone on any Linux machine, stop the pool (or fail
@@ -373,11 +373,11 @@ mount -o ro /dev/disk/by-id/ata-DATA_A-part1 /mnt/inspect
 
 | Command | Mode | Purpose |
 |---|---|---|
-| `ferraid pool create <pool> --data ... --parity ...` | offline | Create a new pool (`--config-placement all\|parity\|host`, `--keep-existing-data`, `--force`) |
+| `ferraid pool create <pool> --data ... --parity ...` | offline | Create a new pool (`--host-only-config`, `--keep-existing-data`, `--force`) |
 | `ferraid pool list [--scan-disks]` | offline / live | List local pools (and foreign pools with `--scan-disks` / `--scan-dir`) |
 | `ferraid pool import <pool_or_guid>` | offline | Import a foreign pool onto this host (`--trust-existing-parity`) |
 | `ferraid pool rename <pool> <new_name>` | offline | Rename a stopped pool |
-| `ferraid pool recover <pool>` | offline | Repair forked / incomplete 2PC `ConfigMirror` state |
+| `ferraid pool recover <pool> [--accept-replica <target>]` | offline | Repair lagging / forked `ConfigMirror` state |
 | `ferraid up <pool> [--foreground]` | lifecycle | Start a pool via `ferraid@.service` or in-process |
 | `ferraid serve <pool_guid>` | daemon | Systemd template unit worker (canonical 32-hex / UUID GUID) |
 | `ferraid down <pool> [--force]` | lifecycle | Mount-aware phased stop (exits `3` if mounted unless `--force`) |
@@ -411,11 +411,11 @@ mount -o ro /dev/disk/by-id/ata-DATA_A-part1 /mnt/inspect
 - **No discard/TRIM passthrough** on array `ublk` vdevs.
 - **Removed parity disks retain ferraid metadata** until wiped via
   `--wipe-metadata` or `ferraid disk wipe`.
-- **Host metadata directories.** If you store config replicas or external
-  intent logs on host paths (`--config-placement host`, default external
-  `intent_*.img`), back those directories up with standard backup tooling (or
-  configure multiple equal `--host-config-dir` locations alongside on-disk GPT
-  Partition 2 replicas).
+- **Host metadata directory.** If you store config replicas or external
+  intent logs on host paths (`--host-only-config`, default external
+  `intent_*.img`), back that directory up with standard backup tooling (or
+  omit `--host-only-config` to keep on-disk GPT Partition 2 replicas alongside
+  `config.img`).
 
 ---
 
@@ -437,9 +437,9 @@ All development commands run inside `nix-shell` (`shell.nix`), except
 | `just fuzz-cov <target> [--html <dir>]` | Tier 2a (Bolero) | `opt-level = 0` LLVM coverage for grown + checked-in corpus (`--checked-in-only` for deterministic CI seeds only) |
 | `just fuzz-minimize` / `just fuzz-minimize-asan <target> <crash> <name>` | Tier 2a (Bolero) | Minimize a crash directly into `__fuzz__/<target>/crashes/<name>` |
 | `just fuzz-reduce` / `just fuzz-novel <target>` | Tier 2a (Bolero) | Merge working corpus (`target/fuzz-corpus/`) or extract strictly novel seeds (`target/fuzz-novel/`) without modifying checked-in seeds |
-| `just sim` | Tier 2b (Sim) | Standard `ferraid-sim` sweep + parity 2000 + `sim_assemble` 150 + all 8 falsifiability canaries |
+| `just sim` | Tier 2b (Sim) | Standard `ferraid-sim` sweep + parity 2000 + `sim_assemble` 150 + all 7 falsifiability canaries |
 | `just sim-smoke` / `just sim-explore` / `just sim-deep` | Tier 2b (Sim) | Fast smoke, multi-core timed exploration (`--duration 10m --jobs 4`), or deep soak via `ferraid-sim` |
-| `just sim-repro <seed>` / `just sim-canaries` | Tier 2b (Sim) | Bit-identical seed reproduction / 8 mutation canaries proving fuzzers catch injected write-hole & 2PC bugs |
+| `just sim-repro <seed>` / `just sim-canaries` | Tier 2b (Sim) | Bit-identical seed reproduction / 7 mutation canaries proving fuzzers catch injected write-hole & config monotonicity bugs |
 | `just conformance` | Tier 3 (VM, root) | Core VM conformance suite (`tests/conformance`) in ephemeral NixOS KVM VM |
 | `just conformance-faults` / `just conformance-soak` / `just conformance-all` | Tier 3 (VM, root) | Device-mapper fault/lifecycle suite (`tests/dm_faults`), live-traffic soak (`tests/dm_soak`), or all VM suites |
 | `just coverage` | Coverage | Host workspace coverage (`opt-level = 0`, includes `sim_pool_lifecycle`, skips `sim_soak`) |

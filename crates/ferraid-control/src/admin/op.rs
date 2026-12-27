@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 use ferraid_core::meta::{ArrayMeta, Guid, MemberState};
 use ferraid_datapath::disk::assemble::{
-    InspectedPool, OfflineDisk, OpenPoolOptions, inspect_pool_readonly,
+    InspectedPool, OfflineDisk, OfflinePool, OpenPoolOptions, inspect_pool_readonly,
 };
 use ferraid_datapath::disk::planner::{check_confirmations, verify_stateless_plan};
 use ferraid_proto::rpc::{ActionPlan, ConfirmFlags};
@@ -78,7 +78,7 @@ pub(crate) fn verify_plan_and_outcomes(
 pub struct LocalPoolTarget<'a> {
     pub pool: &'a str,
     pub member_devices: &'a [PathBuf],
-    pub host_config_dirs: &'a [PathBuf],
+    pub host_config_dir: Option<&'a Path>,
     pub run_dir: Option<&'a Path>,
 }
 
@@ -90,7 +90,7 @@ impl<'a> LocalPoolTarget<'a> {
         opts.allow_degraded = true;
         opts.read_only = true;
         opts.allow_foreign = false;
-        opts.host_config_dirs = self.host_config_dirs.to_vec();
+        opts.host_config_dir = self.host_config_dir.map(Path::to_path_buf);
         opts.auto_scan_when_empty = false;
         opts.reject_other_disk_pools = true;
         opts.allow_missing_payloads = true;
@@ -99,7 +99,7 @@ impl<'a> LocalPoolTarget<'a> {
     }
 
     /// Step 3 (locked): `select_pool` -> `PoolLockGuard` (refuses `ublk.json`)
-    /// -> `open_offline_pool`.
+    /// -> `open_offline_pool_with_lock`.
     pub(in crate::admin) fn lock(
         &self,
         allow_bind_errors: bool,
@@ -108,7 +108,7 @@ impl<'a> LocalPoolTarget<'a> {
         open_pool_locked(
             self.pool,
             self.member_devices,
-            self.host_config_dirs,
+            self.host_config_dir,
             self.run_dir,
             allow_bind_errors,
             rw_member_spec,
@@ -117,7 +117,7 @@ impl<'a> LocalPoolTarget<'a> {
 }
 
 /// Zero-allocation member-presence view shared by [`InspectedPool`] and
-/// [`super::pool_admin::LocatedPool`].
+/// [`OfflinePool`].
 pub(crate) enum PresentMembers<'a> {
     Inspected(&'a BTreeMap<Guid, PathBuf>),
     Located(&'a BTreeMap<Guid, OfflineDisk>),
@@ -143,7 +143,7 @@ impl<'a> PresentMembers<'a> {
 pub(crate) struct PoolView<'a> {
     pub meta: &'a ArrayMeta,
     pub seqno: u64,
-    pub host_config_dirs: &'a [PathBuf],
+    pub host_config_dir: &'a Path,
     pub present: PresentMembers<'a>,
 }
 
@@ -152,8 +152,17 @@ impl<'a> PoolView<'a> {
         Self {
             meta: &p.meta,
             seqno: p.seqno,
-            host_config_dirs: &p.host_config_dirs,
+            host_config_dir: &p.host_config_dir,
             present: PresentMembers::Inspected(&p.present_members),
+        }
+    }
+
+    pub(crate) fn from_offline(p: &'a OfflinePool) -> Self {
+        Self {
+            meta: &p.meta,
+            seqno: p.seqno,
+            host_config_dir: &p.host_config_dir,
+            present: PresentMembers::Located(&p.disks),
         }
     }
 

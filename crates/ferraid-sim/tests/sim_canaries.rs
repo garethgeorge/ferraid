@@ -1,32 +1,15 @@
 //! Harness validation: each feature-gated canary injects a known bug into
-//! production code; the default array or 2PC config fuzzer
+//! production code; the default array or config fuzzer
 //! (`FuzzProfile::Standard`) MUST catch it quickly.
 #![cfg(any(
     feature = "canary-skip-intent",
     feature = "canary-ignore-write-error",
     feature = "canary-config-reuse-seqno",
-    feature = "canary-2pc-skip-prepare",
     feature = "canary-rebuilding-parity-clear",
     feature = "canary-clear-idle-no-flush",
     feature = "canary-stale-parity-epoch",
     feature = "canary-offarray-fail-parity-on-intent-eio",
 ))]
-
-/// With `canary-2pc-skip-prepare` compiled in
-/// (`ConfigMirror::update_reporting_failed` skips Phase 1 `Tentative` and
-/// writes `Committed` directly), the default 2PC config fuzzer
-/// (`FuzzProfile::Standard`) MUST catch `Diverged`.
-#[cfg(feature = "canary-2pc-skip-prepare")]
-#[test]
-fn canary_2pc_skip_prepare_is_caught() {
-    use ferraid_sim::config_2pc_fuzz::assert_2pc_fuzzer_catches_canary;
-
-    assert_2pc_fuzzer_catches_canary(
-        "canary-2pc-skip-prepare",
-        200,
-        "has divergent content across replicas",
-    );
-}
 
 /// With `canary-clear-idle-no-flush` compiled in
 /// (`ArrayCore::clear_idle` skips `flush_all_writable()` before clearing dirty

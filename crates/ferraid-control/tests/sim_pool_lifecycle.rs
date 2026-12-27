@@ -1,7 +1,7 @@
 //! Deterministic host-tier **Pool Lifecycle State-Machine Fuzzer** (`ChaCha8Rng`).
 //!
-//! Walks real pools (4 MiB sparse files, 4 KiB granules, 16 KiB regions, equal
-//! `host_config_dirs`, real `run_dir` with `pool.lock`/`meta.json`/`ublk.json`,
+//! Walks real pools (4 MiB sparse files, 4 KiB granules, 16 KiB regions, single
+//! `host_config_dir`, real `run_dir` with `pool.lock`/`meta.json`/`ublk.json`,
 //! real `by-ferraid` symlinks, real `ferraid-coord`, real
 //! `attach_or_recover_vdevs_with_backend` + `MockUblkKernel`, real
 //! `udev_link_lookup`, real `cleanup_orphan_runtime_with_backend`, and real
@@ -258,7 +258,7 @@ struct FuzzEnv {
     seed: u64,
     _dir: TempDir,
     run_dir: PathBuf,
-    host_dirs: Vec<PathBuf>,
+    host_dir: PathBuf,
     by_ferraid_dir: PathBuf,
     placement: ConfigPlacement,
     pool_guid: Guid,
@@ -290,21 +290,19 @@ impl FuzzEnv {
             .tempdir()
             .unwrap();
         let run_dir = dir.path().join("run");
-        let host_a = dir.path().join("host_a");
-        let host_b = dir.path().join("host_b");
+        let host_dir = dir.path().join("host");
         let by_ferraid_dir = dir.path().join("by-ferraid");
-        for d in [&run_dir, &host_a, &host_b, &by_ferraid_dir] {
+        for d in [&run_dir, &host_dir, &by_ferraid_dir] {
             fs::create_dir_all(d).unwrap();
         }
-        let host_dirs = vec![host_a, host_b];
 
         // Vary ConfigPlacement and initial parity count across seeds so every
         // offline verb (including `rebind`, `remove` parity, and `wipe`) is
         // exercised thoroughly.
-        let placement = match seed % 3 {
-            0 => ConfigPlacement::All,
-            1 => ConfigPlacement::Parity,
-            _ => ConfigPlacement::Host,
+        let placement = if seed % 3 == 2 {
+            ConfigPlacement::Host
+        } else {
+            ConfigPlacement::OnDisk
         };
         let n_parity = if rng.random_bool(0.55) { 2 } else { 1 };
 
@@ -331,7 +329,7 @@ impl FuzzEnv {
             &CreateOptions {
                 config_placement: placement,
                 data_init: DataInitMode::Fresh,
-                host_config_dirs: host_dirs.clone(),
+                host_config_dir: Some(host_dir.clone()),
                 ..Default::default()
             },
         )
@@ -352,7 +350,7 @@ impl FuzzEnv {
             seed,
             _dir: dir,
             run_dir,
-            host_dirs,
+            host_dir,
             by_ferraid_dir,
             placement,
             pool_guid: created.array_guid,
@@ -413,12 +411,9 @@ impl FuzzEnv {
         p
     }
 
-    fn snapshot_host_configs(&self) -> Vec<Option<Vec<u8>>> {
+    fn snapshot_host_config(&self) -> Option<Vec<u8>> {
         let hex = self.pool_guid.to_hex();
-        self.host_dirs
-            .iter()
-            .map(|d| fs::read(host_config_path(&d.join(&hex))).ok())
-            .collect()
+        fs::read(host_config_path(&self.host_dir.join(&hex))).ok()
     }
 
     /// Boot the pool from `Stopped` or `CrashedQuiesced` into `Live`, checking
@@ -451,7 +446,7 @@ impl FuzzEnv {
             .unwrap_or_else(|e| panic!("acquire pool.lock on boot failed ({e:#}): {}", self.ctx()));
 
         let mut opts = StartOptions::for_pool(self.pool_guid.to_hex());
-        opts.host_config_dirs = self.host_dirs.clone();
+        opts.host_config_dir = Some(self.host_dir.clone());
         opts.read_only = read_only;
         opts.allow_degraded = allow_degraded;
         let boot = spawn_with_options(self.active_devices(), opts)
@@ -886,7 +881,7 @@ impl FuzzEnv {
         let meta_path = meta_json_path(&self.run_dir, self.pool_guid);
         let ublk_before = fs::read(&ublk_path).ok();
         let meta_before = fs::read(&meta_path).ok();
-        let host_before = self.snapshot_host_configs();
+        let host_before = self.snapshot_host_config();
 
         let devs = self.active_devices();
         let spare = self._dir.path().join("excl_probe_spare.img");
@@ -929,16 +924,20 @@ impl FuzzEnv {
             &self.pool_name,
             "blockedname",
             &devs,
-            &self.host_dirs,
+            Some(self.host_dir.as_path()),
             Some(&self.run_dir),
         )
         .unwrap_err();
         check_conflict("rename_pool_offline", err, &ctx);
 
         // 2. recover_pool_offline
-        let err =
-            recover_pool_offline(&self.pool_name, &devs, &self.host_dirs, Some(&self.run_dir))
-                .unwrap_err();
+        let err = recover_pool_offline(
+            &self.pool_name,
+            &devs,
+            Some(self.host_dir.as_path()),
+            Some(&self.run_dir),
+        )
+        .unwrap_err();
         check_conflict("recover_pool_offline", err, &ctx);
 
         // 3. add_data_disks_with_options
@@ -947,7 +946,7 @@ impl FuzzEnv {
             &devs,
             std::slice::from_ref(&spare),
             &AddOptions {
-                host_config_dirs: self.host_dirs.clone(),
+                host_config_dir: Some(self.host_dir.clone()),
                 run_dir: Some(self.run_dir.clone()),
                 ..Default::default()
             },
@@ -966,7 +965,7 @@ impl FuzzEnv {
             &some_parity,
             false,
             &RemoveOptions {
-                host_config_dirs: self.host_dirs.clone(),
+                host_config_dir: Some(self.host_dir.clone()),
                 intent_log_dir: None,
                 run_dir: Some(self.run_dir.clone()),
             },
@@ -980,7 +979,7 @@ impl FuzzEnv {
             &self.pool_name,
             &devs,
             &[(some_data, spare.clone())],
-            &self.host_dirs,
+            Some(self.host_dir.as_path()),
             true,
             Some(&self.run_dir),
         )
@@ -993,7 +992,7 @@ impl FuzzEnv {
             let err = wipe_devices_for_pool(
                 std::slice::from_ref(&p_dev),
                 &self.pool_name,
-                &self.host_dirs,
+                Some(self.host_dir.as_path()),
                 Some(&self.run_dir),
             )
             .unwrap_err();
@@ -1012,7 +1011,7 @@ impl FuzzEnv {
             "Invariant 2: meta.json altered during refused offline ops: {ctx}"
         );
         assert_eq!(
-            self.snapshot_host_configs(),
+            self.snapshot_host_config(),
             host_before,
             "Invariant 2: host config.img altered during refused offline ops: {ctx}"
         );
@@ -1223,11 +1222,7 @@ impl FuzzEnv {
                         self.members.insert(target.clone(), spare);
                         self.failed_members.remove(&target);
                         // Retired disk carries authenticated P2 when placement puts config on it.
-                        let old_had_p2 = match self.placement {
-                            ConfigPlacement::All => true,
-                            ConfigPlacement::Parity => target.starts_with("parity-"),
-                            ConfigPlacement::Host => false,
-                        };
+                        let old_had_p2 = self.placement == ConfigPlacement::OnDisk;
                         if old_had_p2 {
                             self.retired_meta_disks.push(old_path);
                         }
@@ -1467,7 +1462,7 @@ impl FuzzEnv {
                     &self.pool_name,
                     &new_name,
                     &devs,
-                    &self.host_dirs,
+                    Some(self.host_dir.as_path()),
                     Some(&self.run_dir),
                 )
                 .unwrap_or_else(|e| panic!("offline rename failed ({e:#}): {}", self.ctx()));
@@ -1482,7 +1477,7 @@ impl FuzzEnv {
                 let rep = recover_pool_offline(
                     &self.pool_name,
                     &devs,
-                    &self.host_dirs,
+                    Some(self.host_dir.as_path()),
                     Some(&self.run_dir),
                 )
                 .unwrap_or_else(|e| panic!("offline recover failed ({e:#}): {}", self.ctx()));
@@ -1506,7 +1501,7 @@ impl FuzzEnv {
                         &AddOptions {
                             data_init: DataInitMode::Fresh,
                             force: false,
-                            host_config_dirs: self.host_dirs.clone(),
+                            host_config_dir: Some(self.host_dir.clone()),
                             intent_log_dir: None,
                             run_dir: Some(self.run_dir.clone()),
                         },
@@ -1529,7 +1524,7 @@ impl FuzzEnv {
                         &AddOptions {
                             data_init: DataInitMode::Fresh,
                             force: false,
-                            host_config_dirs: self.host_dirs.clone(),
+                            host_config_dir: Some(self.host_dir.clone()),
                             intent_log_dir: None,
                             run_dir: Some(self.run_dir.clone()),
                         },
@@ -1577,7 +1572,7 @@ impl FuzzEnv {
                         &target,
                         wipe_now,
                         &RemoveOptions {
-                            host_config_dirs: self.host_dirs.clone(),
+                            host_config_dir: Some(self.host_dir.clone()),
                             intent_log_dir: None,
                             run_dir: Some(self.run_dir.clone()),
                         },
@@ -1587,11 +1582,7 @@ impl FuzzEnv {
                     let old_path = self.members.remove(&target).unwrap();
                     self.failed_members.remove(&target);
                     self.shadows.remove(&target);
-                    let target_had_p2 = match self.placement {
-                        ConfigPlacement::All => true,
-                        ConfigPlacement::Parity => target.starts_with("parity-"),
-                        ConfigPlacement::Host => false,
-                    };
+                    let target_had_p2 = self.placement == ConfigPlacement::OnDisk;
                     if !wipe_now && target_had_p2 {
                         self.retired_meta_disks.push(old_path);
                     }
@@ -1604,7 +1595,7 @@ impl FuzzEnv {
             }
             // Offline rebind (`rebind_disks_with_devices`) on !has_config data member (6%).
             78..=83 => {
-                if self.placement != ConfigPlacement::All {
+                if self.placement == ConfigPlacement::Host {
                     let data_lbls = self.data_labels();
                     let target = data_lbls[rng.random_range(0..data_lbls.len())].clone();
                     let old_path = self.members.get(&target).cloned().unwrap();
@@ -1630,7 +1621,7 @@ impl FuzzEnv {
                         &self.pool_name,
                         &devs,
                         &[(target.clone(), new_path.clone())],
-                        &self.host_dirs,
+                        Some(self.host_dir.as_path()),
                         true,
                         Some(&self.run_dir),
                     )
@@ -1650,7 +1641,7 @@ impl FuzzEnv {
                     let rep = wipe_devices_for_pool(
                         std::slice::from_ref(&retired),
                         &self.pool_name,
-                        &self.host_dirs,
+                        Some(self.host_dir.as_path()),
                         Some(&self.run_dir),
                     )
                     .unwrap_or_else(|e| panic!("offline wipe failed ({e:#}): {}", self.ctx()));
@@ -1742,8 +1733,13 @@ impl FuzzEnv {
         self.stop_clean();
         self.assert_invariants(false);
 
-        // Final offline open check confirms all host configs & members agree cleanly.
-        let lp = open_pool_in(&self.pool_name, &self.active_devices(), &self.host_dirs).unwrap();
+        // Final offline open check confirms host config & members agree cleanly.
+        let lp = open_pool_in(
+            &self.pool_name,
+            &self.active_devices(),
+            Some(&self.host_dir),
+        )
+        .unwrap();
         assert_eq!(lp.meta.array_name, self.pool_name);
         assert_eq!(lp.meta.array_guid.as_guid(), self.pool_guid);
 

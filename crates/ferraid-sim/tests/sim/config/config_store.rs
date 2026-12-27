@@ -1,19 +1,19 @@
-//! Deterministic simulation tests for the unified 2PC mirrored config store
-//! (`ferraid_core::config_store`) and [`inspect_config_device`].
+//! Deterministic simulation tests for the 1-phase monotonic A/B mirrored config
+//! store (`ferraid_core::config_store`) and [`inspect_config_device`].
 //!
-//! These drive the real v2 [`ConfigPage`] / [`AbPair`] / [`ConfigMirror`]
+//! These drive the real [`ConfigPage`] / [`AbPair`] / [`ConfigMirror`]
 //! protocol over `8 KiB` [`SimDev`]s on the seeded [`SimExecutor`]. The signature
 //! tests are the crash ones: a torn slot write (executor crash-point sweep +
 //! per-sector torn power cut) must always fall back to a fully-valid previous
 //! doc or roll the new one forward — never a mixed/invalid doc — and assembly
-//! must re-propagate the adopted doc to every stale replica (roll-forward,
+//! must re-propagate the adopted doc to every stale active replica (roll-forward,
 //! never roll-back).
 //!
 //! All randomness comes from `substream(master, label)`; no wall clock.
 
 use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError};
 use ferraid_core::config_store::{
-    CommitPhase, ConfigMirror, ConfigStoreError, ConfigUpdateOutcome, DecodedConfigPage, ReplicaId,
+    ConfigMirror, ConfigStoreError, ConfigUpdateOutcome, DecodedConfigPage, ReplicaId,
     canonical_meta_hash, read_best, read_both_slots, write_slot,
 };
 use ferraid_core::format::config_page::{SlotInspectStatus, inspect_config_device};
@@ -72,15 +72,13 @@ fn meta_with_members(n_disks: usize) -> ArrayMeta {
     ));
     ArrayMeta {
         format_version: ARRAY_META_FORMAT_VERSION,
-        config_placement: ConfigPlacement::All,
+        config_placement: ConfigPlacement::OnDisk,
         array_guid: pool_guid(0xAA),
         array_name: PoolName::new("tank").expect("valid pool name"),
         granule_size: 4096,
         region_size: 16384,
         io_align: DEFAULT_IO_ALIGN,
-        expected_host_replicas: 0,
         members,
-        lineage: vec![],
     }
 }
 
@@ -96,7 +94,7 @@ fn make_disks(master: u64, n: usize) -> Vec<SimDev> {
 
 /// Tagged disk replica set over clones of `devs` (SimDev clones share state, so
 /// originals stay usable for inspection and crashes). Uses `meta_with_members`'s
-/// exact `meta_part_uuid` (`part_uuid(offset + i + 0x41)`) for each disk.
+/// exact `meta_part_uuid` (`meta_uuid(offset + i + 0x41)`) for each disk.
 fn mirror_set_from(devs: &[SimDev], offset: usize) -> Vec<(SimDev, ReplicaId)> {
     devs.iter()
         .enumerate()
@@ -218,13 +216,10 @@ fn torn_slot_write_falls_back() {
     let mut saw_old = 0usize;
     let mut saw_new = 0usize;
 
-    // Sweep every crash point, with slack past completion (a "crash" after
-    // the update finished must always yield seqno 2).
     for k in 0..=total_steps + 2 {
         let seed = master ^ ((k as u64) << 16);
         let devs = make_disks(seed, 2);
 
-        // Durable baseline at seqno 1, then an update crashed at step k.
         {
             let mut ex = SimExecutor::from_seed(seed);
             let mirror = run_to(&mut ex, {
@@ -244,13 +239,12 @@ fn torn_slot_write_falls_back() {
                 }
                 ex.step();
             }
-            ex.clear_tasks(); // drop the in-flight future (the crash)
+            ex.clear_tasks();
             for dev in &devs {
-                dev.power_cut(); // per-sector 50/50 torn cut, seeded
+                dev.power_cut();
             }
         }
 
-        // Reopen: assembly must find a fully-valid doc and agree everywhere.
         let mut ex = SimExecutor::from_seed(seed ^ 0xFF);
         let (mirror, report) = run_to(&mut ex, {
             let set = mirror_set(&devs);
@@ -276,7 +270,6 @@ fn torn_slot_write_falls_back() {
             "k={k}: never a foreign doc"
         );
 
-        // After assemble (roll-forward), every disk agrees on the adopted doc.
         for (i, dev) in devs.iter().enumerate() {
             let doc = best_of(&mut ex, dev).expect("doc after assemble");
             assert_eq!(
@@ -287,15 +280,12 @@ fn torn_slot_write_falls_back() {
         }
     }
 
-    // The sweep must span the transition.
     assert!(saw_old > 0, "some crash points fall back to seqno 1");
     assert!(saw_new > 0, "some crash points roll seqno 2 forward");
 }
 
-/// Test 3: a disk that missed a committed update is rolled forward. 3 disks
-/// at seqno 1; seqno 2 lands on disks 0 and 1 only (same edited doc, via
-/// `write_slot` directly). Assembly adopts 2, reports the torn adoption, and
-/// repropagates to disk 2.
+/// Test 3: a disk that missed a single committed update (`S` vs `S+1` with
+/// matching `parent_hash`) is rolled forward automatically.
 #[test]
 fn roll_forward_of_stale_disk() {
     let _seed = sim_test_seed("roll_forward_of_stale_disk");
@@ -318,16 +308,7 @@ fn roll_forward_of_stale_disk() {
         let d = dev.clone();
         let m = edited.clone();
         run_to(&mut ex, async move {
-            write_slot(
-                &d,
-                0,
-                2,
-                3 + i as u64,
-                CommitPhase::Committed,
-                init_hash,
-                &m,
-            )
-            .await
+            write_slot(&d, 0, 2, 3 + i as u64, init_hash, &m).await
         })
         .expect("manual seqno-2 write");
     }
@@ -352,9 +333,12 @@ fn roll_forward_of_stale_disk() {
     assert_eq!(doc.meta, edited);
 }
 
-/// Test 4: max-not-quorum — a single stale disk (still at seqno 1) can never
-/// override the committed seqno 5 held by the live pair; it gets rolled
-/// forward instead.
+/// Test 4: single `parent_hash` & retired-disk rules:
+/// - An active (`Ok`) disk lagging by `>= 2` seqnos (seqno 1 vs seqno 5) is
+///   refused with `LineageDiverged` (requiring operator `--accept-replica` /
+///   `force_adopt`), never silently overriding the newer disks.
+/// - A retired (`Failed`) disk lagging by `>= 2` seqnos is ignored directly
+///   inside `read_agree_tagged` and never overrides the live disks.
 #[test]
 fn stale_disk_never_overrides() {
     let _seed = sim_test_seed("stale_disk_never_overrides");
@@ -363,7 +347,7 @@ fn stale_disk_never_overrides() {
     let mut ex = SimExecutor::from_seed(master);
     let init = meta_with_members(3);
 
-    // Live pair: disks 0 and 1, updated to seqno 5.
+    // Live pair: disks 0 and 1, updated to seqno 5 (disk 2 still Ok -> lag >= 2).
     let mirror = SimMirror::new(
         run_to(&mut ex, {
             let set = mirror_set(&devs[..2]);
@@ -383,37 +367,68 @@ fn stale_disk_never_overrides() {
         .expect("update");
         assert_eq!(s, v);
     }
-    let committed = mirror.current();
-    assert_eq!(committed.array_name, "tank-v5");
 
-    // The stale disk only ever saw the original seqno-1 doc.
+    // Stale disk 2 only ever saw seqno 1.
     {
         let d = devs[2].clone();
+        let m = init.clone();
         run_to(&mut ex, async move {
-            write_slot(&d, 0, 1, 1, CommitPhase::Committed, Hash128::ZERO, &init).await
+            write_slot(&d, 0, 1, 1, Hash128::ZERO, &m).await
         })
         .expect("stale format");
     }
 
-    let (mirror, report) = run_to(&mut ex, {
+    // 1. Active disk lagging by 4 seqnos -> refused with LineageDiverged (never overrides).
+    let err = run_to(&mut ex, {
         let set = mirror_set(&devs);
         async move { ConfigMirror::assemble(set, None).await }
     })
-    .expect("assemble");
-
-    assert_eq!(report.adopted_seqno, 5, "newest committed doc wins");
-    assert_eq!(
-        report.repropagated,
-        vec![2],
-        "the stale disk is repropagated"
+    .err()
+    .expect("active disk lagging by >= 2 must fail closed");
+    assert!(
+        matches!(
+            err,
+            ConfigStoreError::LineageDiverged {
+                older_seq: 1,
+                newer_seq: 5,
+                ref replicas,
+            } if replicas.len() == 3
+        ),
+        "expected LineageDiverged(1, 5), got {err:?}"
     );
-    assert_eq!(mirror.current(), committed, "content is the committed doc");
-    let doc = best_of(&mut ex, &devs[2]).expect("doc");
-    assert_eq!((doc.seqno, doc.meta), (5, committed));
+
+    // 2. Mark disk 2 Failed on live pair (seqno 6) -> stale retired disk 2 is ignored cleanly!
+    {
+        let m = mirror.clone();
+        let s = run_to(&mut ex, async move {
+            m.update(|d| {
+                d.array_name = PoolName::new("tank-v6").expect("valid pool name");
+                d.members[2].state = MemberState::Failed;
+            })
+            .await
+        })
+        .expect("mark disk 2 failed");
+        assert_eq!(s, 6);
+    }
+    let committed = mirror.current();
+    drop(mirror);
+
+    let (assembled, report) = run_to(&mut ex, {
+        let set = mirror_set(&devs);
+        async move { ConfigMirror::assemble(set, None).await }
+    })
+    .expect("retired stale disk must be ignored cleanly");
+    assert_eq!(report.adopted_seqno, 6);
+    assert!(
+        report.repropagated.is_empty(),
+        "retired disk 2 must not be rewritten"
+    );
+    assert_eq!(assembled.current(), committed);
+    assert_eq!(best_of(&mut ex, &devs[2]).unwrap().seqno, 1);
 }
 
 /// Test 5: two disks presenting the SAME seqno with DIFFERENT content is
-/// split brain — assembly refuses with Diverged and never guesses.
+/// split brain — assembly refuses with Diverged and structured ReplicaSummary.
 #[test]
 fn diverged_same_seqno_rejected() {
     let _seed = sim_test_seed("diverged_same_seqno_rejected");
@@ -435,16 +450,7 @@ fn diverged_same_seqno_rejected() {
         m.array_name = PoolName::new(format!("brain-{i}")).expect("valid pool name");
         let d = dev.clone();
         run_to(&mut ex, async move {
-            write_slot(
-                &d,
-                0,
-                2,
-                3 + i as u64,
-                CommitPhase::Committed,
-                init_hash,
-                &m,
-            )
-            .await
+            write_slot(&d, 0, 2, 3 + i as u64, init_hash, &m).await
         })
         .expect("divergent write");
     }
@@ -456,8 +462,14 @@ fn diverged_same_seqno_rejected() {
     .err()
     .expect("assemble must fail");
     assert!(
-        matches!(err, ConfigStoreError::Diverged { seqno: 2 }),
-        "expected Diverged at seqno 2, got {err:?}"
+        matches!(
+            err,
+            ConfigStoreError::Diverged {
+                seqno: 2,
+                ref replicas
+            } if replicas.len() == 2
+        ),
+        "expected Diverged at seqno 2 with 2 replica summaries, got {err:?}"
     );
 }
 
@@ -482,9 +494,9 @@ fn no_valid_config_errors() {
 }
 
 /// Test 7: `inspect_config_device` roundtrip across Slot A / Slot B; a blank
-/// disk reports `Empty`, a bit-flipped page reports `Invalid`, and a valid
-/// `SealedPage` of the WRONG `PageRole` (e.g. `IntentHeader`) at Slot A reports
-/// `Invalid` (never decodes as a `ConfigPage`).
+/// disk reports `Blank`, a bit-flipped page reports `ChecksumMismatch`, and a
+/// valid `SealedPage` of the WRONG `PageRole` (`IntentHeader`) at Slot A
+/// reports `Invalid`.
 #[test]
 fn inspect_config_device_roundtrip_and_rejections() {
     let _seed = sim_test_seed("inspect_config_device_roundtrip_and_rejections");
@@ -493,7 +505,6 @@ fn inspect_config_device_roundtrip_and_rejections() {
     let dev = SimDev::new(DEV_LEN, substream(master, "inspect-dev"));
     let meta = base_meta();
 
-    // Format puts seqno 1 into both Slot A (epoch 1) and Slot B (epoch 2).
     {
         let d = dev.clone();
         let m = meta.clone();
@@ -508,17 +519,14 @@ fn inspect_config_device_roundtrip_and_rejections() {
             run_to(&mut ex, async move { inspect_config_device(&d).await }).expect("inspect io");
         assert!(matches!(
             rep.slots[0],
-            SlotInspectStatus::Valid(ref d)
-                if d.seqno == 1 && d.epoch == 1 && d.phase == CommitPhase::Committed
+            SlotInspectStatus::Valid(ref d) if d.seqno == 1 && d.epoch == 1
         ));
         assert!(matches!(
             rep.slots[1],
-            SlotInspectStatus::Valid(ref d)
-                if d.seqno == 1 && d.epoch == 2 && d.phase == CommitPhase::Committed
+            SlotInspectStatus::Valid(ref d) if d.seqno == 1 && d.epoch == 2
         ));
     }
 
-    // Blank disk -> both slots Blank.
     let blank = SimDev::new(DEV_LEN, substream(master, "inspect-blank"));
     {
         let d = blank.clone();
@@ -528,7 +536,6 @@ fn inspect_config_device_roundtrip_and_rejections() {
         assert_eq!(rep.slots[1], SlotInspectStatus::Blank);
     }
 
-    // One flipped bit in Slot A -> ChecksumMismatch, while Slot B remains Valid.
     let mut corrupt_rng = substream(master, "inspect-corruptor");
     dev.corrupt_durable(40, 1, &mut corrupt_rng);
     {
@@ -539,7 +546,6 @@ fn inspect_config_device_roundtrip_and_rejections() {
         assert!(matches!(rep.slots[1], SlotInspectStatus::Valid(_)));
     }
 
-    // A valid SealedPage of the WRONG role (`IntentHeader`) in Slot A reports Invalid.
     let imposter = SimDev::new(DEV_LEN, substream(master, "inspect-imposter"));
     {
         let w = imposter.clone();
@@ -574,11 +580,10 @@ fn update_survives_crash_then_retry() {
     let _seed = sim_test_seed("update_survives_crash_then_retry");
     let master = _seed.get();
 
-    for k in [1usize, 4, 8, 13] {
+    for k in [1usize, 3, 5, 8] {
         let seed = master ^ ((k as u64) << 20);
         let devs = make_disks(seed, 2);
 
-        // Baseline seqno 1, then crash an update after k steps.
         {
             let mut ex = SimExecutor::from_seed(seed);
             let mirror = run_to(&mut ex, {
@@ -606,7 +611,6 @@ fn update_survives_crash_then_retry() {
             }
         }
 
-        // Assemble adopts whichever version won...
         let mut ex = SimExecutor::from_seed(seed ^ 0xAB);
         let (mirror, report) = run_to(&mut ex, {
             let set = mirror_set(&devs);
@@ -619,7 +623,6 @@ fn update_survives_crash_then_retry() {
             "k={k}: adopted an impossible seqno {adopted}"
         );
 
-        // ...and a fresh committed update lands strictly past adopted everywhere.
         let mirror = SimMirror::new(mirror);
         let new_seq = {
             let m = mirror.clone();
@@ -629,10 +632,7 @@ fn update_survives_crash_then_retry() {
             })
             .unwrap_or_else(|e| panic!("k={k}: retry update failed: {e}"))
         };
-        assert!(
-            new_seq > adopted && new_seq <= adopted + 2,
-            "k={k}: retry lands strictly past adopted ({adopted}) without reusing a discarded tentative seqno, got {new_seq}"
-        );
+        assert_eq!(new_seq, adopted + 1, "k={k}: retry lands at adopted + 1");
         assert_eq!(mirror.seqno(), new_seq);
 
         for (i, dev) in devs.iter().enumerate() {
@@ -643,11 +643,10 @@ fn update_survives_crash_then_retry() {
     }
 }
 
-/// Regression (#8.2): a partial `update(edit_A)` that writes seqno N to some
-/// disks before failing on another disk MUST NOT reuse seqno N on a subsequent
-/// `update(edit_B)` — reusing seqno N with different content creates a
-/// permanent `ConfigStoreError::Diverged` split-brain when all disks are later
-/// assembled together.
+/// An `InDoubt` partial update that writes seqno N into disk 0's volatile cache
+/// before failing flush MUST NOT reuse seqno N on a subsequent update on the
+/// surviving replicas — reusing seqno N creates a same-seqno `Diverged`
+/// split-brain even when disk 0 is marked `Failed` in the follow-up commit.
 #[test]
 fn partial_update_failure_then_different_edit_no_diverged() {
     let _seed = sim_test_seed("partial_update_failure_then_different_edit_no_diverged");
@@ -663,144 +662,65 @@ fn partial_update_failure_then_different_edit_no_diverged() {
     .expect("format");
     assert_eq!(mirror.seqno(), 1);
 
-    // Scenario A: edit_A writes seqno 2 to disk 0 and disk 1, then fails on
-    // disk 2. Drop disk 2, then run edit_B on [disk 0, disk 1], failing on
-    // disk 1 mid-update (simulating crash/IO failure before disk 1 is updated).
-    devs[2].set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
-    let (mut mirror, res) = run_to(&mut ex, async move {
-        let r = mirror
-            .update(|d| d.array_name = PoolName::new("edit-A").expect("valid pool name"))
-            .await;
-        (mirror, r)
-    });
-    assert!(
-        matches!(
-            res,
-            Err(ConfigStoreError::Dev(DevError::Io {
-                transient: false,
-                ..
-            }))
-        ),
-        "edit_A must fail on disk 2: {res:?}"
-    );
-    devs[2].clear_fault_all(OpKind::Write);
-
-    // Drop the failed disk 2 and attempt edit_B on [disk 0, disk 1] with a
-    // failure on disk 1 so disk 0 gets edit_B while disk 1 still holds edit_A.
-    mirror.set_replicas(mirror_set(&devs[0..2]));
+    // Scenario A: `InDoubt` on disk 0 (write succeeds, flush fails) while disks 1 & 2
+    // fail write -> RAM stays at 1, `next_seqno` advances to 3.
+    devs[0].set_fault_all(OpKind::Flush, FaultAction::ErrIo { transient: false });
     devs[1].set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
-    let (_mirror, res) = run_to(&mut ex, async move {
+    devs[2].set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
+    let (mut mirror, out) = run_to(&mut ex, async move {
         let r = mirror
-            .update(|d| d.array_name = PoolName::new("edit-B").expect("valid pool name"))
+            .update_reporting_failed(|d| {
+                d.array_name = PoolName::new("indoubt-A").expect("valid pool name")
+            })
             .await;
         (mirror, r)
     });
     assert!(
-        matches!(
-            res,
-            Err(ConfigStoreError::Dev(DevError::Io {
-                transient: false,
-                ..
-            }))
-        ),
-        "edit_B must fail on disk 1: {res:?}"
+        matches!(out, ConfigUpdateOutcome::InDoubt { seqno: 2, .. }),
+        "expected InDoubt {{ seqno: 2 }}, got {out:?}"
     );
-    devs[1].clear_fault_all(OpKind::Write);
-
-    // Verify edit_B allocated a strictly higher seqno (>= 3) in disk 0's
-    // slot 0 (never reusing edit_A's seqno 2).
-    {
-        let d0 = devs[0].clone();
-        let slots =
-            run_to(&mut ex, async move { read_both_slots(&d0, None).await }).expect("read slot 0");
-        let s0 = slots[0]
-            .as_ref()
-            .expect("disk 0 slot 0 holds edit-B tentative");
-        assert!(
-            s0.seqno >= 3,
-            "edit_B must allocate seqno >= 3, got {}",
-            s0.seqno
-        );
-        assert_eq!(s0.phase, CommitPhase::Tentative);
-        assert_eq!(s0.meta.array_name, "edit-B");
+    for d in &devs {
+        d.clear_faults();
     }
 
-    // Reopen all three disks together: must NEVER return Diverged. Under 2PC
-    // Row 2, both edit_A and edit_B aborted in Phase 1 while all members of
-    // seqno 1 are present -> cleanly discards uncommitted tentatives back to
-    // Committed(1) and advances next_seqno past 3.
+    // Prune dead disk 0 and commit edit_B marking member 0 Failed on [disk 1, disk 2].
+    // Must allocate seqno 3 (never reusing 2), so full reassemble ignores retired disk 0!
+    mirror.set_replicas(mirror_set_from(&devs[1..3], 1));
+    let seq_b = run_to(&mut ex, async move {
+        mirror
+            .update(|d| {
+                d.array_name = PoolName::new("edit-B").expect("valid pool name");
+                d.members[0].state = MemberState::Failed;
+            })
+            .await
+    })
+    .expect("edit_B succeeds on [disk 1, disk 2]");
+    assert!(seq_b >= 3, "edit_B must allocate seqno >= 3, got {seq_b}");
+
     let (assembled, report) = run_to(&mut ex, {
         let set = mirror_set(&devs);
         async move { ConfigMirror::assemble(set, None).await }
     })
-    .expect("reopen after partial edit_A + partial edit_B must not return Diverged");
-    assert_eq!(report.adopted_seqno, 1);
-    assert!(report.tentative_discarded);
-    assert_eq!(assembled.current().array_name, "tank");
-    for (i, dev) in devs.iter().enumerate() {
+    .expect("reopen with retired disk 0 at InDoubt(2) must not return Diverged");
+    assert_eq!(report.adopted_seqno, seq_b);
+    assert_eq!(assembled.current().array_name, "edit-B");
+    for dev in &devs[1..3] {
         let doc = best_of(&mut ex, dev).expect("doc");
-        assert_eq!(
-            doc.seqno, report.adopted_seqno,
-            "disk {i} at adopted committed seqno"
-        );
-        assert_eq!(doc.meta.array_name, "tank", "disk {i} content");
+        assert_eq!(doc.seqno, seq_b);
+        assert_eq!(doc.meta.array_name, "edit-B");
     }
-
-    // Scenario B: partial edit_C writes disk 0 then fails on disk 1; disk 0 is
-    // then dropped and edit_D commits cleanly to [disk 1, disk 2]. Reopening
-    // all three disks must adopt edit_D without Diverged.
-    let mut mirror = assembled;
-    let base_seq = mirror.seqno();
-    devs[1].set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
-    let (mut mirror, res) = run_to(&mut ex, async move {
-        let r = mirror
-            .update(|d| d.array_name = PoolName::new("edit-C").expect("valid pool name"))
-            .await;
-        (mirror, r)
-    });
-    assert!(
-        matches!(
-            res,
-            Err(ConfigStoreError::Dev(DevError::Io {
-                transient: false,
-                ..
-            }))
-        ),
-        "edit_C must fail on disk 1: {res:?}"
-    );
-    devs[1].clear_fault_all(OpKind::Write);
-
-    mirror.set_replicas(mirror_set_from(&devs[1..3], 1));
-    let seq_d = run_to(&mut ex, async move {
-        mirror
-            .update(|d| d.array_name = PoolName::new("edit-D").expect("valid pool name"))
-            .await
-    })
-    .expect("edit_D succeeds on [disk 1, disk 2]");
-    assert!(
-        seq_d >= base_seq + 2,
-        "edit_D must skip edit_C's seqno ({base_seq}+1), got {seq_d}"
-    );
-
-    let (final_m, final_rep) = run_to(&mut ex, {
-        let set = mirror_set(&devs);
-        async move { ConfigMirror::assemble(set, None).await }
-    })
-    .expect("reopen after dropped disk 0 must not return Diverged");
-    assert_eq!(final_rep.adopted_seqno, seq_d);
-    assert_eq!(final_m.current().array_name, "edit-D");
 }
 
-/// Regression (#8.2 / #24 A/B slot discipline): after a partial failure burns
-/// seqno 2 (leaving disk 1 holding ONLY seqno 1 in slot 1), the next commit at
-/// seqno 3 MUST write to disk 1's inactive slot (slot 0), NOT `3 % 2 == 1` —
-/// otherwise a torn write on disk 1 destroys its sole valid config copy.
+/// A/B slot discipline after a skipped seqno: after an aborted update burns
+/// seqno 2 (leaving disks holding ONLY seqno 1 in slot 1), the next commit at
+/// odd seqno 3 MUST write to slot 0 (`1 - live_slot`), NOT `3 % 2 == 1` —
+/// otherwise a torn write destroys a disk's sole valid config copy.
 #[test]
 fn skipped_seqno_preserves_ab_fallback() {
     let _seed = sim_test_seed("skipped_seqno_preserves_ab_fallback");
     let master = _seed.get();
 
-    // Part 1: clean commit after skipped seqno preserves slot 1 (seqno 1) on disk 1.
+    // Part 1: clean commit after burned seqno 2 preserves slot 1 (seqno 1) on both disks.
     {
         let devs = make_disks(master, 2);
         let mut ex = SimExecutor::from_seed(master);
@@ -812,9 +732,10 @@ fn skipped_seqno_preserves_ab_fallback() {
             .expect("format"),
         );
 
-        // Fail disk 1 on the first update (burns seqno 2; disk 0 gets Tentative(2)
-        // in slot 0, disk 1 keeps seqno 1 in slot 1).
-        devs[1].set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
+        // Fail BOTH disks on Write -> Aborted (seqno stays 1 in slot 1, next_seqno = 3).
+        for d in &devs {
+            d.set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
+        }
         {
             let m = mirror.clone();
             let res = run_to(&mut ex, async move {
@@ -832,9 +753,11 @@ fn skipped_seqno_preserves_ab_fallback() {
                 "expected fatal ConfigStoreError::Dev, got {res:?}"
             );
         }
-        devs[1].clear_fault_all(OpKind::Write);
+        for d in &devs {
+            d.clear_fault_all(OpKind::Write);
+        }
 
-        // Next update MUST skip seqno 2 (>= 3) AND preserve disk 1's slot 1 fallback.
+        // Next update MUST skip seqno 2 (>= 3) AND preserve slot 1 fallback.
         let seq = {
             let m = mirror.clone();
             run_to(&mut ex, async move {
@@ -843,7 +766,7 @@ fn skipped_seqno_preserves_ab_fallback() {
             })
             .expect("retry update succeeds")
         };
-        assert!(seq >= 3, "failed seqno 2 must not be reused, got {seq}");
+        assert_eq!(seq, 3, "failed seqno 2 must not be reused, got {seq}");
 
         let slots = {
             let d = devs[1].clone();
@@ -863,9 +786,7 @@ fn skipped_seqno_preserves_ab_fallback() {
     }
 
     // Part 2: crash-point sweep tearing the skipped-seqno commit on disk 1.
-    // Disk 1 alone MUST always retain at least one valid config slot (seqno 1
-    // or seqno 3), never `NoValidConfig`.
-    for k in 1..=26usize {
+    for k in 1..=16usize {
         let seed = master ^ ((k as u64) << 16);
         let devs = make_disks(seed, 2);
         let mut ex = SimExecutor::from_seed(seed);
@@ -877,7 +798,9 @@ fn skipped_seqno_preserves_ab_fallback() {
             .expect("format"),
         );
 
-        devs[1].set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
+        for d in &devs {
+            d.set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
+        }
         {
             let m = mirror.clone();
             let _ = run_to(&mut ex, async move {
@@ -885,7 +808,9 @@ fn skipped_seqno_preserves_ab_fallback() {
                     .await
             });
         }
-        devs[1].clear_fault_all(OpKind::Write);
+        for d in &devs {
+            d.clear_fault_all(OpKind::Write);
+        }
 
         let m = mirror.clone();
         ex.spawn(async move {
@@ -915,11 +840,10 @@ fn skipped_seqno_preserves_ab_fallback() {
     }
 }
 
-/// Regression (#17.6): two-phase assembly (`read_agree` -> `retain_replicas`
-/// -> `roll_forward`) must inspect all disks strictly read-only so callers can
-/// exclude `Failed`/ejected disks before rolling forward; a stale `Failed`
-/// disk returning fatal `ErrIo` on write must never wedge assembly or be
-/// mutated.
+/// Two-phase assembly (`read_agree` -> `roll_forward`) inspects all disks
+/// strictly read-only AND directly marks `Failed`/retired disks `Ignore` so a
+/// stale `Failed` disk returning fatal `ErrIo` on write never wedges assembly
+/// or gets mutated — even if the caller did not manually prune it.
 #[test]
 fn read_agree_skips_roll_forward_on_failed_disk() {
     let _seed = sim_test_seed("read_agree_skips_roll_forward_on_failed_disk");
@@ -967,32 +891,36 @@ fn read_agree_skips_roll_forward_on_failed_disk() {
         "read_agree must issue zero writes"
     );
 
-    // Exclude Failed disk 1 before phase 2 roll-forward; active stale disk 2
-    // rolls forward cleanly to seqno 2 while disk 1 stays completely untouched.
-    agreed.retain_replicas(|idx| idx != 1);
+    // `read_agree` already excluded retired Failed disk 1, leaving active disks 0 and 2.
+    assert_eq!(agreed.total_replicas(), 2);
+    assert_eq!(agreed.disk_count(), 2);
+
+    // Even WITHOUT calling `retain_replicas`, `roll_forward` only covers active disks
+    // and rolls stale disk 2 (now index 1 in the filtered active mirror) forward to seqno 2!
     let (_agreed, report) = run_to(&mut ex, async move {
         let r = agreed.roll_forward().await;
         (agreed, r)
     });
-    let report = report.expect("roll_forward must succeed on retained active disks");
+    let report = report.expect("roll_forward must skip retired Failed disk 1");
     assert_eq!(report.adopted_seqno, 2);
     assert!(report.torn_adopted);
     assert_eq!(
         report.repropagated,
         vec![1],
-        "retained index 1 (original disk 2) must roll forward"
+        "only active disk 2 (mirror index 1 after excluding retired disk 1) rolls forward"
     );
+    assert_eq!(best_of(&mut ex, &devs[2]).expect("d2 doc").seqno, 2);
 
     assert_eq!(
         devs[1].fault_fires().fatal_eio,
         0,
-        "excluded Failed disk 1 must receive zero writes during roll_forward"
+        "retired Failed disk 1 must receive zero writes during roll_forward"
     );
     assert_eq!(devs[1].volatile_sector_count(), 0);
     assert_eq!(
         devs[1].durable_snapshot(),
         d1_before,
-        "excluded Failed disk 1 must remain byte-identical"
+        "retired Failed disk 1 must remain byte-identical"
     );
     assert_eq!(best_of(&mut ex, &devs[1]).expect("d1 doc").seqno, 1);
 
@@ -1002,10 +930,9 @@ fn read_agree_skips_roll_forward_on_failed_disk() {
 }
 
 /// Regression (sim-bytes seed `0xc6e6b7ff658eae6a`): a warm restart after a
-/// Phase-2 `Flush` EIO observes `Committed(S)` in volatile cache, marks the
-/// replica `Clean`, and previously skipped flushing it — losing `S` on a later
-/// power cut + host OS snapshot rollback. `roll_forward` must flush `Clean`
-/// replicas so convergence guarantees durability.
+/// `Flush` EIO observes `seqno 2` in volatile cache, marks the replica `Clean`,
+/// and must still flush `Clean` replicas in `roll_forward()` so a subsequent
+/// power cut + 1-step host OS snapshot rollback cannot lose seqno 2.
 #[test]
 fn warm_roll_forward_flushes_clean_replicas_before_power_cut() {
     let master = 0xC6E6_B7FF;
@@ -1030,10 +957,8 @@ fn warm_roll_forward_flushes_clean_replicas_before_power_cut() {
     .expect("format");
     let host_snap = host.snapshot();
 
-    // Let Phase 1 (`Tentative`) flush succeed, then fail Phase 2 `Flush` on
-    // every replica after `write_at(Committed(2))` lands in volatile cache.
+    // Fail `Flush` on every replica after `write_at(seqno 2)` lands in volatile cache.
     for d in disks.iter().chain(std::iter::once(&host)) {
-        d.push_fault(OpKind::Flush, FaultAction::DelaySteps(1));
         d.push_fault(OpKind::Flush, FaultAction::ErrIo { transient: true });
     }
     let (_, res) = run_to(&mut ex, async move {
@@ -1046,14 +971,14 @@ fn warm_roll_forward_flushes_clean_replicas_before_power_cut() {
     });
     assert!(
         matches!(res, ConfigUpdateOutcome::InDoubt { seqno: 2, .. }),
-        "expected Phase-2 InDoubt on all-flush EIO, got {res:?}"
+        "expected InDoubt on all-flush EIO, got {res:?}"
     );
     for d in disks.iter().chain(std::iter::once(&host)) {
         d.clear_faults();
     }
 
-    // Warm restart (no power cut): `read_agree` sees `Committed(2)` in cache
-    // and marks all replicas `Clean`. `roll_forward` must still flush them.
+    // Warm restart (no power cut): `read_agree` sees seqno 2 in cache and marks
+    // all replicas `Clean`. `roll_forward` must flush them so seqno 2 is durable.
     let mut warm = run_to(&mut ex, {
         let set = tagged();
         async move { ConfigMirror::read_agree(set, Some(&pg)).await }
@@ -1067,7 +992,7 @@ fn warm_roll_forward_flushes_clean_replicas_before_power_cut() {
     let report = report.expect("warm roll_forward");
     assert_eq!(report.adopted_seqno, 2);
 
-    // Power cut + host OS snapshot rollback must NOT lose seqno 2.
+    // Power cut + 1-step host OS snapshot rollback must NOT lose seqno 2.
     for d in disks.iter().chain(std::iter::once(&host)) {
         d.power_cut();
     }

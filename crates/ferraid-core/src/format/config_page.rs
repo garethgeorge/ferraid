@@ -10,10 +10,10 @@
 //! ```
 //!
 //! `ConfigPage` splits cleanly into:
-//! - `[0..96)` [`ConfigPageHeader`] (`magic`, `format_version`, `role`, `phase`,
+//! - `[0..96)` [`ConfigPageHeader`] (`magic`, `format_version`, `role`,
 //!   `array_guid`, `seqno`, `epoch`, `parent_hash`, `payload_hash`, `payload_len`)
 //! - `[96..4080)` [`ConfigPayload`] (`ArrayMetaHeader`, `[WireParityExtra; 3]`,
-//!   `[WireLineageEntry; 4]`, `[WireMemberEntry; 64]`, `reserved_tail`)
+//!   `[WireMemberEntry; 64]`, `reserved_tail`)
 //!
 //! `payload_hash` is `XXH3-128` over `[96..4080)` (`ConfigPayload::as_bytes()`),
 //! so [`canonical_meta_hash`] produces the exact same 128-bit digest directly
@@ -21,7 +21,7 @@
 
 use core::mem::{align_of, offset_of, size_of};
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use xxhash_rust::xxh3::xxh3_128;
 use zerocopy::little_endian::{U16, U32, U64};
 use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout};
@@ -33,8 +33,8 @@ use crate::format::sealed::{
 };
 use crate::meta::{
     ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, Guid, Hash128, IntentPartUuid,
-    LineageEntry, MAX_ARRAY_NAME_LEN, MAX_LINEAGE_ENTRIES, MAX_MEMBERS, MemberMeta, MemberRoleSpec,
-    MemberState, MetaError, MetaPartUuid, PayloadPartUuid, PoolGuid, PoolName,
+    MAX_ARRAY_NAME_LEN, MAX_MEMBERS, MemberMeta, MemberRoleSpec, MemberState, MetaError,
+    MetaPartUuid, PayloadPartUuid, PoolGuid, PoolName,
 };
 use crate::parity::{DataSlot, ParityKind};
 
@@ -57,27 +57,8 @@ const MEMBER_FLAG_IS_PARITY: u32 = 1 << 0;
 const MEMBER_FLAG_IS_FAILED: u32 = 1 << 1;
 const ALL_MEMBER_FLAGS: u32 = MEMBER_FLAG_IS_PARITY | MEMBER_FLAG_IS_FAILED;
 
-const PLACEMENT_ALL: u8 = 0;
-const PLACEMENT_PARITY: u8 = 1;
-const PLACEMENT_HOST: u8 = 2;
-
-/// 2PC commit state of a config version across all replicas.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CommitPhase {
-    Tentative = 0,
-    Committed = 1,
-}
-
-impl CommitPhase {
-    const fn from_u8(v: u8) -> Option<Self> {
-        match v {
-            0 => Some(Self::Tentative),
-            1 => Some(Self::Committed),
-            _ => None,
-        }
-    }
-}
+const PLACEMENT_ON_DISK: u8 = 0;
+const PLACEMENT_HOST: u8 = 1;
 
 /// 96-byte wire header at `[0..96)` inside [`ConfigPage`].
 #[derive(Debug, FromBytes, IntoBytes, Immutable, KnownLayout, Clone, Copy, PartialEq, Eq)]
@@ -86,8 +67,7 @@ pub struct ConfigPageHeader {
     pub magic: [u8; 8],
     pub format_version: U32,
     pub role: u8,
-    pub phase: u8,
-    pub reserved0: U16,
+    pub reserved0: [u8; 3],
     pub array_guid: [u8; 16],
     pub seqno: U64,
     pub epoch: U64,
@@ -99,6 +79,17 @@ pub struct ConfigPageHeader {
 
 const _: () = assert!(size_of::<ConfigPageHeader>() == CONFIG_HEADER_LEN);
 const _: () = assert!(align_of::<ConfigPageHeader>() == 1);
+const _: () = assert!(offset_of!(ConfigPageHeader, magic) == 0);
+const _: () = assert!(offset_of!(ConfigPageHeader, format_version) == 8);
+const _: () = assert!(offset_of!(ConfigPageHeader, role) == 12);
+const _: () = assert!(offset_of!(ConfigPageHeader, reserved0) == 13);
+const _: () = assert!(offset_of!(ConfigPageHeader, array_guid) == 16);
+const _: () = assert!(offset_of!(ConfigPageHeader, seqno) == 32);
+const _: () = assert!(offset_of!(ConfigPageHeader, epoch) == 40);
+const _: () = assert!(offset_of!(ConfigPageHeader, parent_hash) == 48);
+const _: () = assert!(offset_of!(ConfigPageHeader, payload_hash) == 64);
+const _: () = assert!(offset_of!(ConfigPageHeader, payload_len) == 80);
+const _: () = assert!(offset_of!(ConfigPageHeader, reserved1) == 82);
 
 /// 128-byte pool-level header inside [`ConfigPayload`].
 #[derive(Debug, FromBytes, IntoBytes, Immutable, KnownLayout, Clone, Copy, PartialEq, Eq)]
@@ -110,10 +101,8 @@ pub struct ArrayMetaHeader {
     pub member_count: U16,
     pub array_name_len: u8,
     pub config_placement: u8,
-    pub lineage_len: u8,
     pub io_align: U32,
-    pub expected_host_replicas: U16,
-    pub reserved: [u8; 37],
+    pub reserved: [u8; 40],
 }
 
 const _: () = assert!(size_of::<ArrayMetaHeader>() == 128);
@@ -124,10 +113,8 @@ const _: () = assert!(offset_of!(ArrayMetaHeader, region_size) == 72);
 const _: () = assert!(offset_of!(ArrayMetaHeader, member_count) == 80);
 const _: () = assert!(offset_of!(ArrayMetaHeader, array_name_len) == 82);
 const _: () = assert!(offset_of!(ArrayMetaHeader, config_placement) == 83);
-const _: () = assert!(offset_of!(ArrayMetaHeader, lineage_len) == 84);
-const _: () = assert!(offset_of!(ArrayMetaHeader, io_align) == 85);
-const _: () = assert!(offset_of!(ArrayMetaHeader, expected_host_replicas) == 89);
-const _: () = assert!(offset_of!(ArrayMetaHeader, reserved) == 91);
+const _: () = assert!(offset_of!(ArrayMetaHeader, io_align) == 84);
+const _: () = assert!(offset_of!(ArrayMetaHeader, reserved) == 88);
 
 /// 24-byte per-parity-slot fencing & intent-partition metadata (`P=0, Q=1, R=2`).
 #[derive(Debug, FromBytes, IntoBytes, Immutable, KnownLayout, Clone, Copy, PartialEq, Eq)]
@@ -139,17 +126,6 @@ pub struct WireParityExtra {
 
 const _: () = assert!(size_of::<WireParityExtra>() == 24);
 const _: () = assert!(align_of::<WireParityExtra>() == 1);
-
-/// 24-byte ancestor lineage entry inside [`ConfigPayload`].
-#[derive(Debug, FromBytes, IntoBytes, Immutable, KnownLayout, Clone, Copy, PartialEq, Eq)]
-#[repr(C)]
-pub struct WireLineageEntry {
-    pub seqno: U64,
-    pub blob_hash: [u8; 16],
-}
-
-const _: () = assert!(size_of::<WireLineageEntry>() == 24);
-const _: () = assert!(align_of::<WireLineageEntry>() == 1);
 
 /// 48-byte per-member wire record inside [`ConfigPayload`].
 ///
@@ -182,13 +158,16 @@ const _: () = assert!(offset_of!(WireMemberEntry, usable_bytes) == 40);
 pub struct ConfigPayload {
     pub meta_header: ArrayMetaHeader,
     pub parity_extra: [WireParityExtra; 3],
-    pub lineage: [WireLineageEntry; MAX_LINEAGE_ENTRIES],
     pub members: [WireMemberEntry; MAX_MEMBERS],
-    pub reserved_tail: [u8; 616],
+    pub reserved_tail: [u8; 712],
 }
 
 const _: () = assert!(size_of::<ConfigPayload>() == CONFIG_PAYLOAD_LEN);
 const _: () = assert!(align_of::<ConfigPayload>() == 1);
+const _: () = assert!(offset_of!(ConfigPayload, meta_header) == 0);
+const _: () = assert!(offset_of!(ConfigPayload, parity_extra) == 128);
+const _: () = assert!(offset_of!(ConfigPayload, members) == 200);
+const _: () = assert!(offset_of!(ConfigPayload, reserved_tail) == 3272);
 
 /// Complete 4080-byte body of one v2 `SealedPage` config slot.
 #[derive(Debug, FromBytes, IntoBytes, Immutable, KnownLayout, Clone, Copy, PartialEq, Eq)]
@@ -206,7 +185,6 @@ const _: () = assert!(align_of::<ConfigPage>() == 1);
 pub struct DecodedConfigPage {
     pub seqno: u64,
     pub epoch: u64,
-    pub phase: CommitPhase,
     pub payload_hash: Hash128,
     pub parent_hash: Hash128,
     pub meta: ArrayMeta,
@@ -237,7 +215,6 @@ pub enum ConfigDecodeError {
     BadMagic,
     UnsupportedFormatVersion(u32),
     BadRole(u8),
-    BadPhase(u8),
     ZeroSeqno,
     ZeroEpoch,
     UnexpectedArrayGuid { expected: PoolGuid, found: Guid },
@@ -248,7 +225,6 @@ pub enum ConfigDecodeError {
     BadArrayNameUtf8,
     BadConfigPlacement(u8),
     TooManyMembers(u16),
-    TooManyLineageEntries(u8),
     UnknownMemberFlags(u32),
     InvalidMemberSlot(u8),
     InvalidMeta(MetaError),
@@ -262,7 +238,6 @@ impl std::fmt::Display for ConfigDecodeError {
                 write!(f, "unsupported config page format_version: {v}")
             }
             ConfigDecodeError::BadRole(r) => write!(f, "unexpected page role: {r}"),
-            ConfigDecodeError::BadPhase(p) => write!(f, "invalid commit phase: {p}"),
             ConfigDecodeError::ZeroSeqno => f.write_str("config page seqno must be non-zero"),
             ConfigDecodeError::ZeroEpoch => f.write_str("config page epoch must be non-zero"),
             ConfigDecodeError::UnexpectedArrayGuid { expected, found } => {
@@ -287,9 +262,6 @@ impl std::fmt::Display for ConfigDecodeError {
             }
             ConfigDecodeError::TooManyMembers(n) => {
                 write!(f, "member_count {n} exceeds max {MAX_MEMBERS}")
-            }
-            ConfigDecodeError::TooManyLineageEntries(n) => {
-                write!(f, "lineage_len {n} exceeds max {MAX_LINEAGE_ENTRIES}")
             }
             ConfigDecodeError::UnknownMemberFlags(fl) => {
                 write!(f, "unknown member flags: {fl:#x}")
@@ -317,18 +289,10 @@ impl ConfigPayload {
         payload.meta_header.member_count = U16::new(meta.members.len() as u16);
         payload.meta_header.array_name_len = name_bytes.len() as u8;
         payload.meta_header.config_placement = match meta.config_placement {
-            ConfigPlacement::All => PLACEMENT_ALL,
-            ConfigPlacement::Parity => PLACEMENT_PARITY,
+            ConfigPlacement::OnDisk => PLACEMENT_ON_DISK,
             ConfigPlacement::Host => PLACEMENT_HOST,
         };
-        payload.meta_header.lineage_len = meta.lineage.len() as u8;
         payload.meta_header.io_align = U32::new(meta.io_align);
-        payload.meta_header.expected_host_replicas = U16::new(meta.expected_host_replicas);
-
-        for (dst, src) in payload.lineage.iter_mut().zip(meta.lineage.iter()) {
-            dst.seqno = U64::new(src.seqno);
-            dst.blob_hash = src.blob_hash.0;
-        }
 
         for (dst, src) in payload.members.iter_mut().zip(meta.members.iter()) {
             let mut flags = 0u32;
@@ -378,7 +342,6 @@ impl ConfigPage {
         meta: &ArrayMeta,
         seqno: u64,
         epoch: u64,
-        phase: CommitPhase,
         parent_hash: Hash128,
     ) -> Result<Self, MetaError> {
         let payload = ConfigPayload::try_from_meta(meta)?;
@@ -387,7 +350,6 @@ impl ConfigPage {
             meta.array_guid,
             seqno,
             epoch,
-            phase,
             parent_hash,
             payload_hash,
             payload,
@@ -401,7 +363,6 @@ impl ConfigPage {
         array_guid: PoolGuid,
         seqno: u64,
         epoch: u64,
-        phase: CommitPhase,
         parent_hash: Hash128,
         payload_hash: Hash128,
         payload: ConfigPayload,
@@ -411,8 +372,7 @@ impl ConfigPage {
                 magic: FORMAT_MAGIC,
                 format_version: U32::new(FORMAT_VERSION),
                 role: PageRole::Config as u8,
-                phase: phase as u8,
-                reserved0: U16::ZERO,
+                reserved0: [0u8; 3],
                 array_guid: *array_guid.as_bytes(),
                 seqno: U64::new(seqno),
                 epoch: U64::new(epoch),
@@ -430,10 +390,9 @@ impl ConfigPage {
         meta: &ArrayMeta,
         seqno: u64,
         epoch: u64,
-        phase: CommitPhase,
         parent_hash: Hash128,
     ) -> Result<[u8; PAGE_SIZE], MetaError> {
-        let body = Self::try_from_meta(meta, seqno, epoch, phase, parent_hash)?;
+        let body = Self::try_from_meta(meta, seqno, epoch, parent_hash)?;
         Ok(SealedPage::seal_to_bytes(&body))
     }
 
@@ -455,8 +414,7 @@ impl ConfigPage {
         if h.role != PageRole::Config as u8 {
             return Err(ConfigDecodeError::BadRole(h.role));
         }
-        let phase = CommitPhase::from_u8(h.phase).ok_or(ConfigDecodeError::BadPhase(h.phase))?;
-        if h.reserved0.get() != 0 || !is_all_zero(&h.reserved1) {
+        if !is_all_zero(&h.reserved0) || !is_all_zero(&h.reserved1) {
             return Err(ConfigDecodeError::NonZeroReserved);
         }
         let seqno = h.seqno.get();
@@ -504,8 +462,7 @@ impl ConfigPage {
         let array_name = PoolName::parse(name_str).map_err(ConfigDecodeError::InvalidMeta)?;
 
         let config_placement = match mh.config_placement {
-            PLACEMENT_ALL => ConfigPlacement::All,
-            PLACEMENT_PARITY => ConfigPlacement::Parity,
+            PLACEMENT_ON_DISK => ConfigPlacement::OnDisk,
             PLACEMENT_HOST => ConfigPlacement::Host,
             other => return Err(ConfigDecodeError::BadConfigPlacement(other)),
         };
@@ -514,31 +471,11 @@ impl ConfigPage {
         if member_count > MAX_MEMBERS {
             return Err(ConfigDecodeError::TooManyMembers(mh.member_count.get()));
         }
-        let lineage_len = mh.lineage_len as usize;
-        if lineage_len > MAX_LINEAGE_ENTRIES {
-            return Err(ConfigDecodeError::TooManyLineageEntries(mh.lineage_len));
-        }
 
-        for unused_lin in &self.payload.lineage[lineage_len..] {
-            if !is_all_zero(unused_lin.as_bytes()) {
-                return Err(ConfigDecodeError::NonZeroReserved);
-            }
-        }
         for unused_mem in &self.payload.members[member_count..] {
             if !is_all_zero(unused_mem.as_bytes()) {
                 return Err(ConfigDecodeError::NonZeroReserved);
             }
-        }
-
-        let lineage: Vec<LineageEntry> = self.payload.lineage[..lineage_len]
-            .iter()
-            .map(|e| LineageEntry {
-                seqno: e.seqno.get(),
-                blob_hash: Hash128(e.blob_hash),
-            })
-            .collect();
-        if lineage.iter().any(|e| e.seqno >= seqno) {
-            return Err(ConfigDecodeError::InvalidMeta(MetaError::InvalidLineage));
         }
 
         let mut used_parity_slots = [false; 3];
@@ -600,16 +537,13 @@ impl ConfigPage {
             granule_size: mh.granule_size.get(),
             region_size: mh.region_size.get(),
             io_align: mh.io_align.get(),
-            expected_host_replicas: mh.expected_host_replicas.get(),
             members,
-            lineage,
         };
         meta.validate().map_err(ConfigDecodeError::InvalidMeta)?;
 
         Ok(DecodedConfigPage {
             seqno,
             epoch,
-            phase,
             payload_hash: stored_hash,
             parent_hash: Hash128(h.parent_hash),
             meta,
@@ -638,7 +572,7 @@ pub enum SlotInspectStatus {
 pub struct ConfigInspectReport {
     pub device_len_bytes: u64,
     pub slots: [SlotInspectStatus; 2],
-    /// Index (`0` or `1`) of the winning slot maximizing `(phase, seqno, epoch)`.
+    /// Index (`0` or `1`) of the winning slot maximizing `(seqno, epoch)`.
     pub active_slot: Option<usize>,
 }
 
@@ -670,10 +604,10 @@ pub async fn inspect_config_device<D: BlockDev>(dev: &D) -> DevResult<ConfigInsp
     }
 
     let mut active_slot: Option<usize> = None;
-    let mut best_key: Option<(CommitPhase, u64, u64)> = None;
+    let mut best_key: Option<(u64, u64)> = None;
     for (idx, st) in slots.iter().enumerate() {
         if let SlotInspectStatus::Valid(d) = st {
-            let key = (d.phase, d.seqno, d.epoch);
+            let key = (d.seqno, d.epoch);
             if best_key.is_none_or(|b| key > b) {
                 best_key = Some(key);
                 active_slot = Some(idx);
@@ -717,13 +651,12 @@ mod tests {
     fn sample_meta() -> ArrayMeta {
         ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
-            config_placement: ConfigPlacement::Parity,
+            config_placement: ConfigPlacement::OnDisk,
             array_guid: pool_guid(0xAA),
             array_name: pool_name("tank-pool"),
             granule_size: 4096,
             region_size: 16384,
             io_align: 512,
-            expected_host_replicas: 3,
             members: vec![
                 MemberMeta::new_data(
                     part_uuid(0x11),
@@ -758,16 +691,6 @@ mod tests {
                     None,
                 ),
             ],
-            lineage: vec![
-                LineageEntry {
-                    seqno: 1,
-                    blob_hash: Hash128([0x10; 16]),
-                },
-                LineageEntry {
-                    seqno: 2,
-                    blob_hash: Hash128([0x20; 16]),
-                },
-            ],
         }
     }
 
@@ -776,10 +699,21 @@ mod tests {
         assert_eq!(size_of::<ConfigPageHeader>(), 96);
         assert_eq!(size_of::<ArrayMetaHeader>(), 128);
         assert_eq!(size_of::<WireParityExtra>(), 24);
-        assert_eq!(size_of::<WireLineageEntry>(), 24);
         assert_eq!(size_of::<WireMemberEntry>(), 48);
         assert_eq!(size_of::<ConfigPayload>(), 3984);
         assert_eq!(size_of::<ConfigPage>(), SEALED_BODY_LEN);
+
+        assert_eq!(offset_of!(ConfigPageHeader, magic), 0);
+        assert_eq!(offset_of!(ConfigPageHeader, format_version), 8);
+        assert_eq!(offset_of!(ConfigPageHeader, role), 12);
+        assert_eq!(offset_of!(ConfigPageHeader, reserved0), 13);
+        assert_eq!(offset_of!(ConfigPageHeader, array_guid), 16);
+        assert_eq!(offset_of!(ConfigPageHeader, seqno), 32);
+        assert_eq!(offset_of!(ConfigPageHeader, epoch), 40);
+        assert_eq!(offset_of!(ConfigPageHeader, parent_hash), 48);
+        assert_eq!(offset_of!(ConfigPageHeader, payload_hash), 64);
+        assert_eq!(offset_of!(ConfigPageHeader, payload_len), 80);
+        assert_eq!(offset_of!(ConfigPageHeader, reserved1), 82);
 
         assert_eq!(offset_of!(ArrayMetaHeader, array_name), 0);
         assert_eq!(offset_of!(ArrayMetaHeader, granule_size), 64);
@@ -787,10 +721,8 @@ mod tests {
         assert_eq!(offset_of!(ArrayMetaHeader, member_count), 80);
         assert_eq!(offset_of!(ArrayMetaHeader, array_name_len), 82);
         assert_eq!(offset_of!(ArrayMetaHeader, config_placement), 83);
-        assert_eq!(offset_of!(ArrayMetaHeader, lineage_len), 84);
-        assert_eq!(offset_of!(ArrayMetaHeader, io_align), 85);
-        assert_eq!(offset_of!(ArrayMetaHeader, expected_host_replicas), 89);
-        assert_eq!(offset_of!(ArrayMetaHeader, reserved), 91);
+        assert_eq!(offset_of!(ArrayMetaHeader, io_align), 84);
+        assert_eq!(offset_of!(ArrayMetaHeader, reserved), 88);
 
         assert_eq!(offset_of!(WireMemberEntry, flags), 0);
         assert_eq!(offset_of!(WireMemberEntry, slot), 4);
@@ -798,6 +730,11 @@ mod tests {
         assert_eq!(offset_of!(WireMemberEntry, part_uuid), 8);
         assert_eq!(offset_of!(WireMemberEntry, meta_part_uuid), 24);
         assert_eq!(offset_of!(WireMemberEntry, usable_bytes), 40);
+
+        assert_eq!(offset_of!(ConfigPayload, meta_header), 0);
+        assert_eq!(offset_of!(ConfigPayload, parity_extra), 128);
+        assert_eq!(offset_of!(ConfigPayload, members), 200);
+        assert_eq!(offset_of!(ConfigPayload, reserved_tail), 3272);
 
         assert_eq!(offset_of!(ConfigPage, header), 0);
         assert_eq!(offset_of!(ConfigPage, payload), 96);
@@ -809,38 +746,47 @@ mod tests {
         let parent_hash = Hash128([0x5A; 16]);
         let expected_hash = canonical_meta_hash(&meta).unwrap();
 
-        for phase in [CommitPhase::Tentative, CommitPhase::Committed] {
-            let page_bytes = ConfigPage::encode_page(&meta, 7, 19, phase, parent_hash).unwrap();
-            let raw = SealedPage::open::<ConfigPage>(&page_bytes).expect("valid sealed page");
-            assert_eq!(Hash128(raw.header.payload_hash), expected_hash);
-            assert_eq!(raw.payload.meta_header.io_align.get(), 512);
-            assert_eq!(raw.payload.meta_header.expected_host_replicas.get(), 3);
-            assert_eq!(raw.payload.members[0].meta_part_uuid, [0u8; 16]);
-            assert_eq!(raw.payload.members[1].meta_part_uuid, [0x92; 16]);
+        let page_bytes = ConfigPage::encode_page(&meta, 7, 19, parent_hash).unwrap();
+        let raw = SealedPage::open::<ConfigPage>(&page_bytes).expect("valid sealed page");
+        assert_eq!(Hash128(raw.header.payload_hash), expected_hash);
+        assert_eq!(raw.payload.meta_header.io_align.get(), 512);
+        assert_eq!(raw.payload.meta_header.config_placement, PLACEMENT_ON_DISK);
+        assert_eq!(raw.payload.members[0].meta_part_uuid, [0u8; 16]);
+        assert_eq!(raw.payload.members[1].meta_part_uuid, [0x92; 16]);
 
-            let dec = raw.decode_and_verify(Some(&meta.array_guid)).unwrap();
-            assert_eq!(dec.seqno, 7);
-            assert_eq!(dec.epoch, 19);
-            assert_eq!(dec.phase, phase);
-            assert_eq!(dec.parent_hash, parent_hash);
-            assert_eq!(dec.payload_hash, expected_hash);
-            assert_eq!(dec.meta, meta);
-            assert!(!dec.meta.members[0].has_config());
-            assert_eq!(dec.meta.members[0].meta_part_uuid, None);
-            assert_eq!(
-                dec.meta.members[1].meta_part_uuid,
-                Some(meta_part_uuid(0x92))
-            );
-            assert_eq!(dec.meta.io_align, 512);
-            assert_eq!(dec.meta.expected_host_replicas, 3);
-        }
+        let dec = raw.decode_and_verify(Some(&meta.array_guid)).unwrap();
+        assert_eq!(dec.seqno, 7);
+        assert_eq!(dec.epoch, 19);
+        assert_eq!(dec.parent_hash, parent_hash);
+        assert_eq!(dec.payload_hash, expected_hash);
+        assert_eq!(dec.meta, meta);
+        assert!(!dec.meta.members[0].has_config());
+        assert_eq!(dec.meta.members[0].meta_part_uuid, None);
+        assert_eq!(
+            dec.meta.members[1].meta_part_uuid,
+            Some(meta_part_uuid(0x92))
+        );
+        assert_eq!(dec.meta.io_align, 512);
+
+        // Host placement encodes to 1 and roundtrips cleanly.
+        let mut host_meta = meta;
+        host_meta.config_placement = ConfigPlacement::Host;
+        let host_bytes = ConfigPage::encode_page(&host_meta, 8, 20, expected_hash).unwrap();
+        let host_raw = SealedPage::open::<ConfigPage>(&host_bytes).unwrap();
+        assert_eq!(
+            host_raw.payload.meta_header.config_placement,
+            PLACEMENT_HOST
+        );
+        let host_dec = host_raw
+            .decode_and_verify(Some(&host_meta.array_guid))
+            .unwrap();
+        assert_eq!(host_dec.meta, host_meta);
     }
 
     #[test]
     fn single_bit_flip_anywhere_is_rejected() {
         let meta = sample_meta();
-        let sealed =
-            ConfigPage::encode_page(&meta, 1, 1, CommitPhase::Committed, Hash128::ZERO).unwrap();
+        let sealed = ConfigPage::encode_page(&meta, 1, 1, Hash128::ZERO).unwrap();
         for pos in 0..PAGE_SIZE {
             for bit in 0..8u8 {
                 let mut mutated = sealed;
@@ -879,23 +825,15 @@ mod tests {
         }
         let meta = ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
-            config_placement: ConfigPlacement::All,
+            config_placement: ConfigPlacement::OnDisk,
             array_guid: pool_guid(0xFE),
             array_name: PoolName::new("n".repeat(MAX_ARRAY_NAME_LEN)).unwrap(),
             granule_size: 4096,
             region_size: 16384,
             io_align: DEFAULT_IO_ALIGN,
-            expected_host_replicas: 2,
             members,
-            lineage: (1..=4)
-                .map(|s| LineageEntry {
-                    seqno: s,
-                    blob_hash: Hash128([s as u8; 16]),
-                })
-                .collect(),
         };
-        let encoded =
-            ConfigPage::encode_page(&meta, 5, 9, CommitPhase::Committed, Hash128::ZERO).unwrap();
+        let encoded = ConfigPage::encode_page(&meta, 5, 9, Hash128::ZERO).unwrap();
         let page = SealedPage::open::<ConfigPage>(&encoded).unwrap();
         assert_eq!(page.payload.meta_header.array_name_len, 63);
         assert_eq!(page.payload.meta_header.array_name[63], 0);
@@ -906,8 +844,7 @@ mod tests {
     #[test]
     fn strict_decode_rejects_every_malformed_or_non_zero_reserved_variant() {
         let meta = sample_meta();
-        let base =
-            ConfigPage::try_from_meta(&meta, 3, 4, CommitPhase::Committed, Hash128::ZERO).unwrap();
+        let base = ConfigPage::try_from_meta(&meta, 3, 4, Hash128::ZERO).unwrap();
         assert!(base.decode_and_verify(Some(&meta.array_guid)).is_ok());
 
         let resign = |mut p: ConfigPage| -> ConfigPage {
@@ -931,13 +868,6 @@ mod tests {
         assert_eq!(
             p.decode_and_verify(None),
             Err(ConfigDecodeError::BadRole(PageRole::IntentHeader as u8))
-        );
-
-        let mut p = base;
-        p.header.phase = 2;
-        assert_eq!(
-            p.decode_and_verify(None),
-            Err(ConfigDecodeError::BadPhase(2))
         );
 
         let mut p = base;
@@ -982,12 +912,15 @@ mod tests {
             Err(ConfigDecodeError::BadPayloadHash)
         );
 
-        let mut p = base;
-        p.header.reserved0 = U16::new(1);
-        assert_eq!(
-            p.decode_and_verify(None),
-            Err(ConfigDecodeError::NonZeroReserved)
-        );
+        // Every byte of reserved0 (replacing old phase + reserved0) must be zero.
+        for idx in 0..3 {
+            let mut p = base;
+            p.header.reserved0[idx] = 1;
+            assert_eq!(
+                p.decode_and_verify(None),
+                Err(ConfigDecodeError::NonZeroReserved)
+            );
+        }
 
         let mut p = base;
         p.header.reserved1[13] = 1;
@@ -1005,14 +938,14 @@ mod tests {
         );
 
         let mut p = base;
-        p.payload.meta_header.reserved[36] = 1;
+        p.payload.meta_header.reserved[39] = 1;
         assert_eq!(
             resign(p).decode_and_verify(None),
             Err(ConfigDecodeError::NonZeroReserved)
         );
 
         let mut p = base;
-        p.payload.reserved_tail[615] = 1;
+        p.payload.reserved_tail[711] = 1;
         assert_eq!(
             resign(p).decode_and_verify(None),
             Err(ConfigDecodeError::NonZeroReserved)
@@ -1068,14 +1001,6 @@ mod tests {
         assert_eq!(
             resign(p).decode_and_verify(None),
             Err(ConfigDecodeError::InvalidMeta(MetaError::BadIoAlign(0)))
-        );
-
-        // Non-zero unused lineage entry
-        let mut p = base;
-        p.payload.lineage[3].seqno = U64::new(99);
-        assert_eq!(
-            resign(p).decode_and_verify(None),
-            Err(ConfigDecodeError::NonZeroReserved)
         );
 
         // Non-zero unused member entry
@@ -1149,28 +1074,15 @@ mod tests {
             )))
         );
 
-        let mut p = base;
-        p.payload.meta_header.config_placement = 9;
-        assert_eq!(
-            resign(p).decode_and_verify(None),
-            Err(ConfigDecodeError::BadConfigPlacement(9))
-        );
-
-        // Lineage entry with seqno >= header.seqno is rejected (F-8c).
-        let mut p = base;
-        p.payload.lineage[1].seqno = base.header.seqno;
-        assert_eq!(
-            resign(p).decode_and_verify(None),
-            Err(ConfigDecodeError::InvalidMeta(MetaError::InvalidLineage))
-        );
-
-        // Non-increasing lineage ring ordering (lineage[0].seqno >= lineage[1].seqno).
-        let mut p = base;
-        p.payload.lineage[0].seqno = p.payload.lineage[1].seqno;
-        assert_eq!(
-            resign(p).decode_and_verify(None),
-            Err(ConfigDecodeError::InvalidMeta(MetaError::InvalidLineage))
-        );
+        // Any config_placement >= 2 (including old Parity/Host=2) is rejected.
+        for bad_pl in [2u8, 9] {
+            let mut p = base;
+            p.payload.meta_header.config_placement = bad_pl;
+            assert_eq!(
+                resign(p).decode_and_verify(None),
+                Err(ConfigDecodeError::BadConfigPlacement(bad_pl))
+            );
+        }
 
         // Non-power-of-two io_align on wire (300) is rejected.
         let mut p = base;
@@ -1178,16 +1090,6 @@ mod tests {
         assert_eq!(
             resign(p).decode_and_verify(None),
             Err(ConfigDecodeError::InvalidMeta(MetaError::BadIoAlign(300)))
-        );
-
-        // expected_host_replicas exceeding MAX_HOST_CONFIG_REPLICAS (64) is rejected.
-        let mut p = base;
-        p.payload.meta_header.expected_host_replicas = U16::new(65);
-        assert_eq!(
-            resign(p).decode_and_verify(None),
-            Err(ConfigDecodeError::InvalidMeta(
-                MetaError::TooManyHostReplicas(65)
-            ))
         );
 
         // Non-zero byte in header reserved1[0] is rejected.
@@ -1213,36 +1115,33 @@ mod tests {
         );
         assert_eq!(rep.active_slot, None);
 
-        // 8 KiB device: slot 0 = Valid(Committed seqno=3, epoch=3), slot 1 = Valid(Tentative seqno=4, epoch=4)
+        // 8 KiB device: slot 0 = Valid(seqno=3, epoch=3), slot 1 = Valid(seqno=4, epoch=4)
         let dev = MemDev::with_pages(2);
-        let p0 =
-            ConfigPage::encode_page(&meta, 3, 3, CommitPhase::Committed, Hash128::ZERO).unwrap();
-        let p1 =
-            ConfigPage::encode_page(&meta, 4, 4, CommitPhase::Tentative, Hash128::ZERO).unwrap();
+        let p0 = ConfigPage::encode_page(&meta, 3, 3, Hash128::ZERO).unwrap();
+        let p1 = ConfigPage::encode_page(&meta, 4, 4, Hash128::ZERO).unwrap();
         dev.data.borrow_mut()[..PAGE_SIZE].copy_from_slice(&p0);
         dev.data.borrow_mut()[PAGE_SIZE..].copy_from_slice(&p1);
 
         let rep = block_on(inspect_config_device(&dev)).unwrap();
         assert!(matches!(rep.slots[0], SlotInspectStatus::Valid(_)));
         assert!(matches!(rep.slots[1], SlotInspectStatus::Valid(_)));
-        assert_eq!(rep.active_slot, Some(0)); // Committed beats Tentative
+        assert_eq!(rep.active_slot, Some(1)); // Higher (seqno, epoch) wins
 
-        // Corrupt slot 0 checksum -> active_slot falls back to slot 1.
-        dev.data.borrow_mut()[10] ^= 0xFF;
+        // Corrupt slot 1 checksum -> active_slot falls back to slot 0.
+        dev.data.borrow_mut()[PAGE_SIZE + 10] ^= 0xFF;
         let rep = block_on(inspect_config_device(&dev)).unwrap();
-        assert_eq!(rep.slots[0], SlotInspectStatus::ChecksumMismatch);
-        assert!(matches!(rep.slots[1], SlotInspectStatus::Valid(_)));
-        assert_eq!(rep.active_slot, Some(1));
+        assert!(matches!(rep.slots[0], SlotInspectStatus::Valid(_)));
+        assert_eq!(rep.slots[1], SlotInspectStatus::ChecksumMismatch);
+        assert_eq!(rep.active_slot, Some(0));
 
-        // Put a valid-checksum page with bad magic in slot 0 -> Invalid { .. }.
-        let mut bad_page =
-            ConfigPage::try_from_meta(&meta, 5, 5, CommitPhase::Committed, Hash128::ZERO).unwrap();
+        // Put a valid-checksum page with bad magic in slot 1 -> Invalid { .. }.
+        let mut bad_page = ConfigPage::try_from_meta(&meta, 5, 5, Hash128::ZERO).unwrap();
         bad_page.header.magic[0] = b'X';
         let bad_bytes = SealedPage::seal_to_bytes(&bad_page);
-        dev.data.borrow_mut()[..PAGE_SIZE].copy_from_slice(&bad_bytes);
+        dev.data.borrow_mut()[PAGE_SIZE..].copy_from_slice(&bad_bytes);
         let rep = block_on(inspect_config_device(&dev)).unwrap();
-        assert!(matches!(rep.slots[0], SlotInspectStatus::Invalid { .. }));
-        assert_eq!(rep.active_slot, Some(1));
+        assert!(matches!(rep.slots[1], SlotInspectStatus::Invalid { .. }));
+        assert_eq!(rep.active_slot, Some(0));
     }
 
     #[test]
@@ -1251,21 +1150,18 @@ mod tests {
         let mut meta_b = meta_a.clone();
         meta_b.array_guid = pool_guid(0xBB);
 
-        let page_a =
-            ConfigPage::try_from_meta(&meta_a, 3, 1, CommitPhase::Committed, Hash128::ZERO)
-                .unwrap()
-                .decode_and_verify(None)
-                .unwrap();
-        let page_a2 =
-            ConfigPage::try_from_meta(&meta_a, 3, 2, CommitPhase::Committed, Hash128::ZERO)
-                .unwrap()
-                .decode_and_verify(None)
-                .unwrap();
-        let page_b =
-            ConfigPage::try_from_meta(&meta_b, 3, 1, CommitPhase::Committed, Hash128::ZERO)
-                .unwrap()
-                .decode_and_verify(None)
-                .unwrap();
+        let page_a = ConfigPage::try_from_meta(&meta_a, 3, 1, Hash128::ZERO)
+            .unwrap()
+            .decode_and_verify(None)
+            .unwrap();
+        let page_a2 = ConfigPage::try_from_meta(&meta_a, 3, 2, Hash128::ZERO)
+            .unwrap()
+            .decode_and_verify(None)
+            .unwrap();
+        let page_b = ConfigPage::try_from_meta(&meta_b, 3, 1, Hash128::ZERO)
+            .unwrap()
+            .decode_and_verify(None)
+            .unwrap();
 
         assert_eq!(page_a.payload_hash, page_b.payload_hash);
         assert!(page_a.same_content(&page_a2));
@@ -1273,11 +1169,10 @@ mod tests {
 
         let mut meta_c = meta_a.clone();
         meta_c.array_name = pool_name("other-pool");
-        let page_c =
-            ConfigPage::try_from_meta(&meta_c, 3, 1, CommitPhase::Committed, Hash128::ZERO)
-                .unwrap()
-                .decode_and_verify(None)
-                .unwrap();
+        let page_c = ConfigPage::try_from_meta(&meta_c, 3, 1, Hash128::ZERO)
+            .unwrap()
+            .decode_and_verify(None)
+            .unwrap();
         assert!(!page_a.same_content(&page_c));
     }
 }

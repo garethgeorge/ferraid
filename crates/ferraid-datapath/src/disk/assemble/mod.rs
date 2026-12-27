@@ -8,11 +8,12 @@
 //! [`ConfigMirror<FileDev>`] via [`ferraid_core::config_store::ConfigMirror::try_map_replicas`].
 //!
 //! Absent members are represented cleanly as `MemberDisk::dev = None` (zero
-//! sparse stand-in files). Every host config directory is treated symmetrically
-//! (no primary/secondary `idx > 0` branching).
+//! sparse stand-in files). A single optional host config directory is used
+//! (`--host-config-dir`, defaulting to `/var/lib/ferraid/pools`).
 
 mod backing_store;
 mod phase1;
+mod recovery;
 mod resolve;
 mod resume;
 #[cfg(test)]
@@ -32,7 +33,11 @@ use crate::disk::device::{AnyExclusiveBacking, BackingOpenError, DeviceKey};
 use crate::disk::select::PoolLocality;
 
 pub use phase1::{InspectedPool, inspect_pool_readonly, phase1_lockless_consensus};
-pub use resolve::{assemble_for_daemon, open_offline_pool};
+pub use recovery::{
+    OpenedRecoveryPool, RecoveryReplica, RecoverySnapshot, inspect_replicas_for_recovery,
+    open_replicas_for_recovery,
+};
+pub use resolve::{assemble_for_daemon, open_offline_pool, open_offline_pool_with_lock};
 
 /// Typed error returned by pool assembly ([`assemble_for_daemon`] and
 /// [`open_offline_pool`]), preserving lower-crate source errors
@@ -136,8 +141,8 @@ pub struct OpenPoolOptions {
     pub read_only: bool,
     /// Permit opening a `PoolLocality::Foreign` pool without prior import.
     pub allow_foreign: bool,
-    /// Equal host config directories (defaults to `[default_host_pools_dir()]` when empty).
-    pub host_config_dirs: Vec<PathBuf>,
+    /// Optional host config directory (defaults to `default_host_pools_dir()` when `None`).
+    pub host_config_dir: Option<PathBuf>,
     /// Override directory for daemon-owned parity intent logs and `rebuild.state`.
     pub intent_log_dir: Option<PathBuf>,
     /// Optional directory override for auto-scanning whole disks/images.
@@ -163,7 +168,7 @@ impl OpenPoolOptions {
             allow_degraded: false,
             read_only: false,
             allow_foreign: false,
-            host_config_dirs: Vec::new(),
+            host_config_dir: None,
             intent_log_dir: None,
             scan_dir: None,
             auto_scan_when_empty: true,
@@ -218,7 +223,7 @@ pub struct PoolAssembly<D: BlockDev> {
     pub data: Vec<MemberDisk<D>>,
     pub parity: Vec<MemberDisk<D>>,
     pub mirror: ConfigMirror<D, MirrorReplicaTag>,
-    pub host_paths: Vec<PathBuf>,
+    pub host_path: Option<PathBuf>,
     pub intent_log_dir: PathBuf,
     pub resume_candidates: Vec<ResumeCandidate>,
 }
@@ -252,7 +257,8 @@ pub struct OfflinePool {
     pub seqno: u64,
     pub locality: PoolLocality,
     pub mirror: ConfigMirror<FileDev, MirrorReplicaTag>,
-    pub host_paths: Vec<PathBuf>,
+    pub host_config_dir: PathBuf,
+    pub host_path: Option<PathBuf>,
     /// Present member disks keyed by member `part_uuid`.
     pub disks: BTreeMap<Guid, OfflineDisk>,
     pub intent_log_dir: PathBuf,

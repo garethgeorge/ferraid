@@ -43,12 +43,12 @@ fn locate_offline_members(
     pool: &str,
     devices: &[PathBuf],
     scan_dir: Option<PathBuf>,
-    host_config_dirs: &[PathBuf],
+    host_config_dir: Option<&Path>,
 ) -> Result<Vec<PathBuf>> {
     if !devices.is_empty() {
         return Ok(devices.to_vec());
     }
-    let host_match = lookup_host_pool(pool, host_config_dirs)?;
+    let host_match = lookup_host_pool(pool, host_config_dir)?;
     if let Some(ref env) = host_match
         && env.meta.config_placement == ConfigPlacement::Host
     {
@@ -153,7 +153,7 @@ pub fn cmd_pool_import(
     trust_existing_parity: bool,
     rename: Option<&str>,
     force: bool,
-    host_config_dirs: &[PathBuf],
+    host_config_dir: Option<&Path>,
     run_dir: Option<&Path>,
     plan_args: PlanConfirmArgs,
 ) -> Result<CommandOutcome> {
@@ -165,15 +165,10 @@ pub fn cmd_pool_import(
         assume_clean: trust_existing_parity,
         rename,
         force,
-        host_config_dirs,
+        host_config_dir,
         run_dir: Some(&run_dir),
     };
     run_offline_op(&op, plan_args, |rep| {
-        let config_paths: Vec<String> = rep
-            .config_paths
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect();
         let mut human = String::new();
         let _ = writeln!(
             human,
@@ -183,9 +178,7 @@ pub fn cmd_pool_import(
             config_placement_str(rep.config_placement),
             rep.seqno
         );
-        for path in &rep.config_paths {
-            let _ = writeln!(human, "  local config: {}", path.display());
-        }
+        let _ = writeln!(human, "  local config: {}", rep.config_path.display());
         let _ = writeln!(
             human,
             "  locality:     {}",
@@ -219,7 +212,7 @@ pub fn cmd_pool_import(
                 "was_foreign": rep.was_foreign,
                 "assumed_clean": rep.assumed_clean,
                 "epochs_bumped": rep.epochs_bumped,
-                "config_paths": config_paths,
+                "config_path": rep.config_path.display().to_string(),
             }),
         )
     })
@@ -234,16 +227,16 @@ pub fn cmd_pool_rename(
     devices: &[PathBuf],
     scan_dir: Option<PathBuf>,
     run_dir: Option<&Path>,
-    host_config_dirs: &[PathBuf],
+    host_config_dir: Option<&Path>,
     plan_args: PlanConfirmArgs,
 ) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
-    let members = locate_offline_members(pool, devices, scan_dir, host_config_dirs)?;
+    let members = locate_offline_members(pool, devices, scan_dir, host_config_dir)?;
     let op = pool_admin::RenamePoolOp {
         target: LocalPoolTarget {
             pool,
             member_devices: &members,
-            host_config_dirs,
+            host_config_dir,
             run_dir: Some(&run_dir),
         },
         new_name,
@@ -271,23 +264,26 @@ pub fn cmd_pool_rename(
 
 // ---- `ferraid pool recover` ------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_pool_recover(
     pool: &str,
     devices: &[PathBuf],
     scan_dir: Option<PathBuf>,
+    accept_replica: Option<String>,
     run_dir: Option<&Path>,
-    host_config_dirs: &[PathBuf],
+    host_config_dir: Option<&Path>,
     plan_args: PlanConfirmArgs,
 ) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
-    let members = locate_offline_members(pool, devices, scan_dir, host_config_dirs)?;
+    let members = locate_offline_members(pool, devices, scan_dir, host_config_dir)?;
     let op = pool_admin::RecoverPoolOp {
         target: LocalPoolTarget {
             pool,
             member_devices: &members,
-            host_config_dirs,
+            host_config_dir,
             run_dir: Some(&run_dir),
         },
+        accept_replica,
     };
     run_offline_op(&op, plan_args, |rep| {
         let human = format!(
@@ -320,12 +316,12 @@ pub fn cmd_disk_add(
     plan_args: PlanConfirmArgs,
 ) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
-    let members = locate_offline_members(pool, devices, scan_dir, &opts.host_config_dirs)?;
+    let members = locate_offline_members(pool, devices, scan_dir, opts.host_config_dir.as_deref())?;
     let op = pool_admin::AddDisksOp {
         target: LocalPoolTarget {
             pool,
             member_devices: &members,
-            host_config_dirs: &opts.host_config_dirs,
+            host_config_dir: opts.host_config_dir.as_deref(),
             run_dir: opts.run_dir.as_deref().or(Some(run_dir.as_path())),
         },
         new_data: data,
@@ -474,12 +470,12 @@ pub fn cmd_disk_remove(
     plan_args: PlanConfirmArgs,
 ) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
-    let members = locate_offline_members(pool, devices, scan_dir, &opts.host_config_dirs)?;
+    let members = locate_offline_members(pool, devices, scan_dir, opts.host_config_dir.as_deref())?;
     let op = pool_admin::RemoveDiskOp {
         target: LocalPoolTarget {
             pool,
             member_devices: &members,
-            host_config_dirs: &opts.host_config_dirs,
+            host_config_dir: opts.host_config_dir.as_deref(),
             run_dir: opts.run_dir.as_deref().or(Some(run_dir.as_path())),
         },
         spec: disk,
@@ -499,7 +495,7 @@ pub fn cmd_disk_wipe(
     confirm_pool: &str,
     force: bool,
     run_dir: Option<&Path>,
-    host_config_dirs: &[PathBuf],
+    host_config_dir: Option<&Path>,
     plan_args: PlanConfirmArgs,
 ) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
@@ -507,7 +503,7 @@ pub fn cmd_disk_wipe(
         devices,
         confirm_pool,
         force,
-        host_config_dirs,
+        host_config_dir,
         run_dir: Some(&run_dir),
     };
     run_offline_op(&op, plan_args, |rep| {
@@ -548,7 +544,7 @@ pub fn cmd_disk_rebind(
     member_devices: &[PathBuf],
     force: bool,
     run_dir: Option<&Path>,
-    host_config_dirs: &[PathBuf],
+    host_config_dir: Option<&Path>,
     plan_args: PlanConfirmArgs,
 ) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
@@ -557,7 +553,7 @@ pub fn cmd_disk_rebind(
         target: LocalPoolTarget {
             pool,
             member_devices,
-            host_config_dirs,
+            host_config_dir,
             run_dir: Some(&run_dir),
         },
         maps: &maps,
@@ -631,7 +627,7 @@ mod tests {
             4096,
             65536,
             &pool_create::CreateOptions {
-                host_config_dirs: vec![host_dir.clone()],
+                host_config_dir: Some(host_dir.clone()),
                 ..Default::default()
             },
         )
@@ -641,7 +637,7 @@ mod tests {
             target: LocalPoolTarget {
                 pool: "tank",
                 member_devices: &devs,
-                host_config_dirs: std::slice::from_ref(&host_dir),
+                host_config_dir: Some(&host_dir),
                 run_dir: None,
             },
             new_name: "vault",
@@ -684,10 +680,9 @@ mod tests {
 
     #[test]
     fn dry_run_surfaces_real_validation_force_semantics_and_torn_import() {
-        use ferraid_core::config_store::CommitPhase;
         use ferraid_core::format::config_page::ConfigPage;
         use ferraid_core::format::sealed::{PAGE_SIZE, SealedPage};
-        use ferraid_core::meta::{MemberState, PoolGuid};
+        use ferraid_core::meta::PoolGuid;
         use ferraid_proto::rpc::PlanImpact;
         use std::os::unix::fs::FileExt;
 
@@ -717,7 +712,7 @@ mod tests {
 
         let adopt_opts = pool_create::CreateOptions {
             data_init: pool_create::DataInitMode::Adopt,
-            host_config_dirs: vec![host_a.clone()],
+            host_config_dir: Some(host_a.clone()),
             ..Default::default()
         };
         assert!(
@@ -736,7 +731,7 @@ mod tests {
 
         let force_opts = pool_create::CreateOptions {
             force: true,
-            host_config_dirs: vec![host_a.clone()],
+            host_config_dir: Some(host_a.clone()),
             ..Default::default()
         };
         let force_plan = pool_create::CreatePoolOp {
@@ -770,7 +765,7 @@ mod tests {
         assert!(force_plan.required_confirmations.force);
 
         let unflagged_opts = pool_create::CreateOptions {
-            host_config_dirs: vec![host_a.clone()],
+            host_config_dir: Some(host_a.clone()),
             ..Default::default()
         };
         let fallback_plan = pool_create::CreatePoolOp {
@@ -819,8 +814,9 @@ mod tests {
             "pool create dry-run must reject undersized parity disk"
         );
 
-        // 3. Torn Tentative(S+1) on a foreign pool: ImportPoolOp::preview()
-        //    and apply(Some(&plan)) agree at Committed(S) with zero false StalePlan.
+        // 3. Torn 1-phase commit (d0 at S+1 with parent_hash == S, p0 still at S) on a
+        //    foreign pool: ImportPoolOp::preview() and apply(Some(&plan)) both roll
+        //    forward cleanly to S+1 with zero false StalePlan.
         let id0 = dir.path().join("id0.img");
         let ip0 = dir.path().join("ip0.img");
         make_disk(&id0, 12 << 20);
@@ -832,7 +828,7 @@ mod tests {
             4096,
             65536,
             &pool_create::CreateOptions {
-                host_config_dirs: vec![host_a],
+                host_config_dir: Some(host_a),
                 ..Default::default()
             },
         )
@@ -859,15 +855,16 @@ mod tests {
             .max_by_key(|(_, d)| d.seqno)
             .unwrap();
         let mut torn = best.meta.clone();
-        torn.members[1].state = MemberState::Failed;
-        let page = ConfigPage::encode_page(
-            &torn,
-            best.seqno + 1,
-            best.epoch + 1,
-            CommitPhase::Tentative,
-            best.payload_hash,
-        )
-        .unwrap();
+        if let ferraid_core::meta::MemberRoleSpec::Parity {
+            ref mut parity_epoch,
+            ..
+        } = torn.members[1].role_spec
+        {
+            *parity_epoch = 1;
+        }
+        let page =
+            ConfigPage::encode_page(&torn, best.seqno + 1, best.epoch + 1, best.payload_hash)
+                .unwrap();
         d0_file
             .write_all_at(&page, meta_off + (1 - slot) * PAGE_SIZE as u64)
             .unwrap();
@@ -882,11 +879,11 @@ mod tests {
             assume_clean: false,
             rename: None,
             force: false,
-            host_config_dirs: std::slice::from_ref(&host_b),
+            host_config_dir: Some(&host_b),
             run_dir: Some(&run_dir),
         };
         let imp_plan = imp_op.preview().unwrap();
-        assert_eq!(imp_plan.config_seqno, best.seqno);
+        assert_eq!(imp_plan.config_seqno, best.seqno + 1);
         let imp_rep = imp_op.apply(Some(&imp_plan)).unwrap();
         assert_eq!(imp_rep.array_guid, created.array_guid);
     }
@@ -917,7 +914,7 @@ mod tests {
             65536,
             &pool_create::CreateOptions {
                 config_placement: ConfigPlacement::Host,
-                host_config_dirs: vec![host_dir.clone()],
+                host_config_dir: Some(host_dir.clone()),
                 intent_log_dir: Some(dir.path().join("intent")),
                 ..Default::default()
             },
@@ -945,7 +942,7 @@ mod tests {
             &[],
             None,
             Some(&run_dir),
-            std::slice::from_ref(&host_dir),
+            Some(&host_dir),
             PlanConfirmArgs {
                 dry_run: false,
                 yes: true,
@@ -986,9 +983,9 @@ mod tests {
             style: RenderStyle::PLAIN,
         };
         let create_opts = pool_create::CreateOptions {
-            config_placement: ConfigPlacement::All,
+            config_placement: ConfigPlacement::OnDisk,
             data_init: pool_create::DataInitMode::Fresh,
-            host_config_dirs: vec![host_dir.clone()],
+            host_config_dir: Some(host_dir.clone()),
             ..Default::default()
         };
 
@@ -1026,7 +1023,7 @@ mod tests {
                 &devs_3,
                 None,
                 Some(&run_dir),
-                std::slice::from_ref(&host_dir),
+                Some(&host_dir),
                 json_yes,
             )
             .unwrap()
@@ -1038,8 +1035,9 @@ mod tests {
                 "beta",
                 &devs_3,
                 None,
+                None,
                 Some(&run_dir),
-                std::slice::from_ref(&host_dir),
+                Some(&host_dir),
                 json_yes,
             )
             .unwrap()
@@ -1054,7 +1052,7 @@ mod tests {
                 None,
                 Some(&run_dir),
                 &pool_admin::AddOptions {
-                    host_config_dirs: vec![host_dir.clone()],
+                    host_config_dir: Some(host_dir.clone()),
                     ..Default::default()
                 },
                 json_yes,
@@ -1074,7 +1072,7 @@ mod tests {
                 false,
                 Some(&run_dir),
                 &pool_admin::RemoveOptions {
-                    host_config_dirs: vec![host_dir.clone()],
+                    host_config_dir: Some(host_dir.clone()),
                     ..Default::default()
                 },
                 json_yes,
@@ -1089,7 +1087,7 @@ mod tests {
                 "beta",
                 false,
                 Some(&run_dir),
-                std::slice::from_ref(&host_dir),
+                Some(&host_dir),
                 json_yes,
             )
             .unwrap()
@@ -1121,7 +1119,7 @@ mod tests {
             &pool_create::CreateOptions {
                 config_placement: ConfigPlacement::Host,
                 data_init: pool_create::DataInitMode::Fresh,
-                host_config_dirs: vec![host_dir.clone()],
+                host_config_dir: Some(host_dir.clone()),
                 ..Default::default()
             },
         )
@@ -1142,7 +1140,7 @@ mod tests {
             true,
             Some(&run_dir),
             &pool_admin::RemoveOptions {
-                host_config_dirs: vec![host_dir],
+                host_config_dir: Some(host_dir),
                 ..Default::default()
             },
             json_yes,
@@ -1181,7 +1179,7 @@ mod tests {
             removed,
             parity_resync: true,
             seqno: 7,
-            config_placement: ConfigPlacement::All,
+            config_placement: ConfigPlacement::OnDisk,
             wiped: false,
             wiped_paths: Vec::new(),
             wipe_errors: vec![(PathBuf::from("/dev/fake-p1"), "simulated EIO".into())],
@@ -1246,9 +1244,9 @@ mod tests {
             4096,
             64 << 10,
             &pool_create::CreateOptions {
-                config_placement: ConfigPlacement::All,
+                config_placement: ConfigPlacement::OnDisk,
                 data_init: pool_create::DataInitMode::Fresh,
-                host_config_dirs: vec![orig_host],
+                host_config_dir: Some(orig_host),
                 ..Default::default()
             },
         )
@@ -1275,7 +1273,7 @@ mod tests {
                 guid_prefix,
                 false,
                 Some(&run_dir),
-                std::slice::from_ref(&empty_host),
+                Some(&empty_host),
                 dry_args,
             )
             .unwrap()
@@ -1289,7 +1287,7 @@ mod tests {
             guid_prefix,
             false,
             Some(&run_dir),
-            std::slice::from_ref(&empty_host),
+            Some(&empty_host),
             exec_args,
         )
         .unwrap_err();
@@ -1305,7 +1303,7 @@ mod tests {
                 guid_prefix,
                 true,
                 Some(&run_dir),
-                std::slice::from_ref(&empty_host),
+                Some(&empty_host),
                 exec_args,
             )
             .unwrap()
@@ -1335,7 +1333,7 @@ mod tests {
             style: RenderStyle::PLAIN,
         };
 
-        // 1. `--dry-run` exits 0 without importing into `host_config_dirs`, then
+        // 1. `--dry-run` exits 0 without importing into `host_config_dir`, then
         //    human `--yes` imports the foreign pool and bumps parity epoch 0 -> 1.
         {
             let dir = tempdir();
@@ -1357,9 +1355,9 @@ mod tests {
                 4096,
                 64 << 10,
                 &pool_create::CreateOptions {
-                    config_placement: ConfigPlacement::All,
+                    config_placement: ConfigPlacement::OnDisk,
                     data_init: pool_create::DataInitMode::Fresh,
-                    host_config_dirs: vec![orig_host],
+                    host_config_dir: Some(orig_host),
                     ..Default::default()
                 },
             )
@@ -1374,7 +1372,7 @@ mod tests {
                     false,
                     None,
                     false,
-                    std::slice::from_ref(&local_host),
+                    Some(&local_host),
                     Some(&run_dir),
                     dry_args,
                 )
@@ -1394,7 +1392,7 @@ mod tests {
                 false,
                 None,
                 false,
-                std::slice::from_ref(&local_host),
+                Some(&local_host),
                 Some(&run_dir),
                 human_yes,
             )
@@ -1447,9 +1445,9 @@ mod tests {
                 4096,
                 64 << 10,
                 &pool_create::CreateOptions {
-                    config_placement: ConfigPlacement::All,
+                    config_placement: ConfigPlacement::OnDisk,
                     data_init: pool_create::DataInitMode::Fresh,
-                    host_config_dirs: vec![orig_host],
+                    host_config_dir: Some(orig_host),
                     ..Default::default()
                 },
             )
@@ -1462,7 +1460,7 @@ mod tests {
                 true,
                 None,
                 false,
-                std::slice::from_ref(&local_host),
+                Some(&local_host),
                 Some(&run_dir),
                 json_yes,
             )
@@ -1520,9 +1518,9 @@ mod tests {
                 4096,
                 64 << 10,
                 &pool_create::CreateOptions {
-                    config_placement: ConfigPlacement::All,
+                    config_placement: ConfigPlacement::OnDisk,
                     data_init: pool_create::DataInitMode::Fresh,
-                    host_config_dirs: vec![orig_host],
+                    host_config_dir: Some(orig_host),
                     ..Default::default()
                 },
             )
@@ -1536,7 +1534,7 @@ mod tests {
                     false,
                     None,
                     false,
-                    std::slice::from_ref(&local_host),
+                    Some(&local_host),
                     Some(&run_dir),
                     human_yes,
                 )
@@ -1572,8 +1570,8 @@ mod tests {
                 4096,
                 64 << 10,
                 &pool_create::CreateOptions {
-                    config_placement: ConfigPlacement::All,
-                    host_config_dirs: vec![orig_host],
+                    config_placement: ConfigPlacement::OnDisk,
+                    host_config_dir: Some(orig_host),
                     ..Default::default()
                 },
             )
@@ -1595,7 +1593,7 @@ mod tests {
                     false,
                     Some("imp_renamed"),
                     false,
-                    std::slice::from_ref(&local_host),
+                    Some(&local_host),
                     Some(&run_dir),
                     human_yes,
                 )
@@ -1610,7 +1608,7 @@ mod tests {
                 false,
                 Some("imp_renamed"),
                 true,
-                std::slice::from_ref(&local_host),
+                Some(&local_host),
                 Some(&run_dir),
                 human_yes,
             )
@@ -1670,7 +1668,7 @@ mod tests {
             &pool_create::CreateOptions {
                 config_placement: ConfigPlacement::Host,
                 data_init: pool_create::DataInitMode::Adopt,
-                host_config_dirs: vec![host_dir.clone()],
+                host_config_dir: Some(host_dir.clone()),
                 ..Default::default()
             },
         )
@@ -1713,7 +1711,7 @@ mod tests {
                 &[],
                 false,
                 Some(&run_dir),
-                std::slice::from_ref(&host_dir),
+                Some(&host_dir),
                 dry_args,
             )
             .unwrap()
@@ -1741,7 +1739,7 @@ mod tests {
             &[],
             false,
             Some(&run_dir),
-            std::slice::from_ref(&host_dir),
+            Some(&host_dir),
             human_yes,
         )
         .unwrap();
@@ -1766,12 +1764,9 @@ mod tests {
                 .member(ferraid_core::meta::PayloadPartUuid::try_from(d0_new_p1).unwrap())
                 .is_some()
         );
-        let lp = pool_admin::open_pool_in(
-            "extrebind",
-            &[d0_new.clone(), p0.clone()],
-            std::slice::from_ref(&host_dir),
-        )
-        .unwrap();
+        let lp =
+            pool_admin::open_pool_in("extrebind", &[d0_new.clone(), p0.clone()], Some(&host_dir))
+                .unwrap();
         assert_eq!(lp.disks.get(&d0_new_p1).unwrap().path, new_canon);
         drop(lp);
 
@@ -1784,7 +1779,7 @@ mod tests {
             &[],
             false,
             Some(&run_dir),
-            std::slice::from_ref(&host_dir),
+            Some(&host_dir),
             json_yes,
         )
         .unwrap();
@@ -1806,9 +1801,7 @@ mod tests {
 
         let after_json = scan_host_configs(&host_dir);
         assert_eq!(after_json[0].1.seqno, 3);
-        let lp2 =
-            pool_admin::open_pool_in("extrebind", &[d0_new2, p0], std::slice::from_ref(&host_dir))
-                .unwrap();
+        let lp2 = pool_admin::open_pool_in("extrebind", &[d0_new2, p0], Some(&host_dir)).unwrap();
         assert_eq!(lp2.disks.get(&d0_new2_p1).unwrap().path, new2_canon);
     }
 
@@ -1836,8 +1829,8 @@ mod tests {
             4096,
             64 << 10,
             &pool_create::CreateOptions {
-                config_placement: ConfigPlacement::All,
-                host_config_dirs: vec![orig_host],
+                config_placement: ConfigPlacement::OnDisk,
+                host_config_dir: Some(orig_host),
                 ..Default::default()
             },
         )
@@ -1853,7 +1846,7 @@ mod tests {
             assume_clean: false,
             rename: None,
             force: false,
-            host_config_dirs: std::slice::from_ref(&local_host),
+            host_config_dir: Some(&local_host),
             run_dir: Some(&run_dir),
         }
         .preview()
@@ -1884,7 +1877,7 @@ mod tests {
             &[],
             false,
             Some(&run_dir),
-            std::slice::from_ref(&local_host),
+            Some(&local_host),
             PlanConfirmArgs {
                 dry_run: true,
                 yes: false,
@@ -1909,12 +1902,13 @@ mod tests {
         let ambig_b = dir.path().join("ambig_b");
         std::fs::create_dir_all(&ambig_a).unwrap();
         std::fs::create_dir_all(&ambig_b).unwrap();
+        let mut guids = Vec::new();
         for (idx, hdir) in [&ambig_a, &ambig_b].into_iter().enumerate() {
             let da = dir.path().join(format!("ambig_d{idx}.img"));
             let pa = dir.path().join(format!("ambig_p{idx}.img"));
             make_disk(&da, 8 << 20);
             make_disk(&pa, 8 << 20);
-            pool_create::format_pool_with_options(
+            let rep = pool_create::format_pool_with_options(
                 "dup_pool",
                 std::slice::from_ref(&da),
                 std::slice::from_ref(&pa),
@@ -1922,13 +1916,18 @@ mod tests {
                 65536,
                 &pool_create::CreateOptions {
                     config_placement: ConfigPlacement::Host,
-                    host_config_dirs: vec![hdir.clone()],
+                    host_config_dir: Some(hdir.clone()),
                     intent_log_dir: Some(dir.path().join(format!("ambig_intent_{idx}"))),
                     ..Default::default()
                 },
             )
             .unwrap();
+            guids.push(rep.array_guid);
         }
+        let src_dir = ambig_b.join(guids[1].to_hex());
+        let dst_dir = ambig_a.join(guids[1].to_hex());
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        std::fs::copy(src_dir.join("config.img"), dst_dir.join("config.img")).unwrap();
 
         let ambig_err = cmd_pool_rename(
             "dup_pool",
@@ -1936,7 +1935,7 @@ mod tests {
             &[],
             None,
             Some(&run_dir),
-            &[ambig_a, ambig_b],
+            Some(&ambig_a),
             PlanConfirmArgs {
                 dry_run: true,
                 yes: false,
@@ -1967,7 +1966,12 @@ mod tests {
         out
     }
 
-    fn format_all_pool(name: &str, data: &[PathBuf], parity: &[PathBuf], host_dir: &Path) -> Guid {
+    fn format_on_disk_pool(
+        name: &str,
+        data: &[PathBuf],
+        parity: &[PathBuf],
+        host_dir: &Path,
+    ) -> Guid {
         pool_create::format_pool_with_options(
             name,
             data,
@@ -1975,9 +1979,9 @@ mod tests {
             4096,
             64 << 10,
             &pool_create::CreateOptions {
-                config_placement: ConfigPlacement::All,
+                config_placement: ConfigPlacement::OnDisk,
                 data_init: pool_create::DataInitMode::Fresh,
-                host_config_dirs: vec![host_dir.to_path_buf()],
+                host_config_dir: Some(host_dir.to_path_buf()),
                 ..Default::default()
             },
         )
@@ -2016,10 +2020,10 @@ mod tests {
             p
         };
 
-        // Base `ConfigPlacement::All` pool (`base0`), foreign pool (`forpool`),
+        // Base `ConfigPlacement::OnDisk` pool (`base0`), foreign pool (`forpool`),
         // and three 1D+2P pools (`rempool_{human,plain,json}`) for remove -> wipe.
         let (base_d0, base_p0) = (mk20("base_d0.img"), mk20("base_p0.img"));
-        let base_guid = format_all_pool(
+        let base_guid = format_on_disk_pool(
             "base0",
             std::slice::from_ref(&base_d0),
             std::slice::from_ref(&base_p0),
@@ -2027,7 +2031,7 @@ mod tests {
         );
 
         let (for_d0, for_p0) = (mk20("for_d0.img"), mk20("for_p0.img"));
-        let for_guid = format_all_pool(
+        let for_guid = format_on_disk_pool(
             "forpool",
             std::slice::from_ref(&for_d0),
             std::slice::from_ref(&for_p0),
@@ -2058,7 +2062,7 @@ mod tests {
             &pool_create::CreateOptions {
                 config_placement: ConfigPlacement::Host,
                 data_init: pool_create::DataInitMode::Adopt,
-                host_config_dirs: vec![warn_host.clone()],
+                host_config_dir: Some(warn_host.clone()),
                 intent_log_dir: Some(dir.path().join("reb_intent")),
                 ..Default::default()
             },
@@ -2076,7 +2080,7 @@ mod tests {
                     mk20(&format!("rem_{tag}_p0.img")),
                     mk20(&format!("rem_{tag}_p1.img")),
                 );
-                let g = format_all_pool(
+                let g = format_on_disk_pool(
                     &name,
                     std::slice::from_ref(&d0),
                     &[p0.clone(), p1.clone()],
@@ -2503,7 +2507,7 @@ mod tests {
             4096,
             65536,
             &pool_create::CreateOptions {
-                host_config_dirs: vec![host_dir.clone()],
+                host_config_dir: Some(host_dir.clone()),
                 ..Default::default()
             },
         )
@@ -2699,6 +2703,138 @@ mod tests {
         }
 
         assert_eq!(total_cells, 111, "expected 111 offline matrix cells");
+    }
+
+    #[test]
+    fn cli_pool_recover_accept_replica_displays_conflict_table_and_resolves_split_brain() {
+        use clap::Parser as _;
+        use ferraid_core::format::config_page::ConfigPage;
+        use ferraid_core::format::sealed::{PAGE_SIZE, SealedPage};
+        use ferraid_core::meta::{PoolGuid, PoolName};
+        use std::os::unix::fs::FileExt;
+
+        let dir = tempdir();
+        let run_dir = dir.path().join("run");
+        let host_dir = dir.path().join("host");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::create_dir_all(&host_dir).unwrap();
+
+        let d0 = dir.path().join("d0.img");
+        let p0 = dir.path().join("p0.img");
+        make_disk(&d0, 12 << 20);
+        make_disk(&p0, 12 << 20);
+        let created = pool_create::format_pool_with_options(
+            "splitcli",
+            std::slice::from_ref(&d0),
+            std::slice::from_ref(&p0),
+            4096,
+            65536,
+            &pool_create::CreateOptions {
+                host_config_dir: Some(host_dir.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ag = PoolGuid::try_from(created.array_guid).unwrap();
+
+        // Induce same-seqno split-brain: d0 gets seqno=2 ("splitcli"), p0 gets seqno=2 ("othername").
+        let write_fork = |path: &Path, new_name: &str| {
+            let layout = find_member_gpt_layout(path).unwrap().unwrap();
+            let meta_off = layout.meta_start.unwrap();
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .unwrap();
+            let (slot, cur) = (0u64..2)
+                .filter_map(|s| {
+                    let mut raw = [0u8; PAGE_SIZE];
+                    f.read_exact_at(&mut raw, meta_off + s * PAGE_SIZE as u64)
+                        .unwrap();
+                    let dec = SealedPage::open::<ConfigPage>(&raw)?
+                        .decode_and_verify(Some(&ag))
+                        .ok()?;
+                    Some((s, dec))
+                })
+                .max_by_key(|(_, d)| d.seqno)
+                .unwrap();
+            let mut next = cur.meta.clone();
+            next.array_name = PoolName::new(new_name).unwrap();
+            let page =
+                ConfigPage::encode_page(&next, cur.seqno + 1, cur.epoch + 1, cur.payload_hash)
+                    .unwrap();
+            f.write_all_at(&page, meta_off + (1 - slot) * PAGE_SIZE as u64)
+                .unwrap();
+            f.sync_all().unwrap();
+        };
+        write_fork(&d0, "split_d0");
+        write_fork(&p0, "split_p0");
+
+        let d0_s = d0.display().to_string();
+        let p0_s = p0.display().to_string();
+        let guid_hex = created.array_guid.to_hex();
+
+        // 1. Plain `ferraid pool recover <guid>` without `--accept-replica` fails and
+        //    emits the structured replica table + `--accept-replica` hint on stderr.
+        let cli_fail = crate::cli::Cli::try_parse_from([
+            "ferraid",
+            "--run-dir",
+            &run_dir.display().to_string(),
+            "--host-config-dir",
+            &host_dir.display().to_string(),
+            "pool",
+            "recover",
+            &guid_hex,
+            "--device",
+            &d0_s,
+            "--device",
+            &p0_s,
+            "--yes",
+        ])
+        .unwrap();
+        let err = crate::cli::dispatch(cli_fail).unwrap_err();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = crate::output::emit_error(&err, false, &mut stdout, &mut stderr);
+        assert_eq!(code, 1);
+        assert!(stdout.is_empty());
+        let err_s = String::from_utf8(stderr).unwrap();
+        assert!(err_s.contains("REPLICA"), "stderr:\n{err_s}");
+        assert!(err_s.contains("PAYLOAD_HASH"), "stderr:\n{err_s}");
+        assert!(
+            err_s.contains("ferraid pool recover --accept-replica <target> <pool>"),
+            "stderr:\n{err_s}"
+        );
+
+        // 2. `ferraid pool recover <guid> --accept-replica data-0 --yes` resolves split-brain.
+        let cli_ok = crate::cli::Cli::try_parse_from([
+            "ferraid",
+            "--run-dir",
+            &run_dir.display().to_string(),
+            "--host-config-dir",
+            &host_dir.display().to_string(),
+            "pool",
+            "recover",
+            &guid_hex,
+            "--device",
+            &d0_s,
+            "--device",
+            &p0_s,
+            "--accept-replica",
+            "data-0",
+            "--yes",
+            "--json",
+        ])
+        .unwrap();
+        let out = crate::cli::dispatch(cli_ok).unwrap();
+        assert_eq!(out.exit_code(), 0);
+        let mut json_buf = Vec::new();
+        crate::output::emit_outcome(&out, true, &mut json_buf).unwrap();
+        let env: serde_json::Value = serde_json::from_slice(&json_buf).unwrap();
+        assert_eq!(env["status"], "ok");
+        assert_eq!(env["data"]["pool"], "split_d0");
+        assert_eq!(env["data"]["config_seqno"], 3);
+        assert_eq!(env["data"]["replicas_synced"], 3);
     }
 }
 

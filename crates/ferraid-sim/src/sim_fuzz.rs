@@ -16,7 +16,7 @@ use std::task::{Context, Waker};
 use arbitrary::Unstructured;
 use ferraid_core::array::{DiskHealth, ExternalIntentErrorPolicy};
 use ferraid_core::blockdev::AlignedBuf;
-use ferraid_core::config_store::{CommitPhase, ConfigMirror, ReplicaId, read_best};
+use ferraid_core::config_store::{ConfigMirror, ConfigStoreError, ReplicaId, read_best};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::meta::{
@@ -46,31 +46,28 @@ fn make_guid(tag: u8, idx: u8, salt: u64) -> Guid {
     Guid(b)
 }
 
-/// `Unstructured`-driven short 2PC config-mirror op interpreter
+/// `Unstructured`-driven short 1-phase uniform config-mirror op interpreter
 /// (`ConfigMirror::{format, update_reporting_failed, read_agree, roll_forward,
-/// retain_replicas}` + `SimDev` faults, power cuts, and snapshot rollback).
+/// force_adopt, retain_replicas}` + `SimDev` faults, power cuts, and snapshot
+/// rollback).
 pub fn fuzz_config_2pc_bytes(data: &[u8]) {
     let mut u = Unstructured::new(data);
     let seed: u64 = u.arbitrary().unwrap_or(0x20C1_0001);
-    let placement = match u.int_in_range(0..=2u8).unwrap_or(0) {
-        0 => ConfigPlacement::All,
-        1 => ConfigPlacement::Parity,
-        _ => ConfigPlacement::Host,
+    let placement = if u.arbitrary().unwrap_or(true) {
+        ConfigPlacement::OnDisk
+    } else {
+        ConfigPlacement::Host
     };
     let n_data = u.int_in_range(1..=2usize).unwrap_or(2);
     let n_parity = u.int_in_range(1..=2usize).unwrap_or(1);
-    let n_hosts = match placement {
-        ConfigPlacement::Host => u.int_in_range(2..=3usize).unwrap_or(2),
-        ConfigPlacement::Parity => u.int_in_range(1..=2usize).unwrap_or(1),
-        ConfigPlacement::All => u.int_in_range(1..=2usize).unwrap_or(1),
-    };
+    let adopt_first_data =
+        matches!(placement, ConfigPlacement::OnDisk) && u.arbitrary().unwrap_or(false);
 
-    let data_has_cfg = matches!(placement, ConfigPlacement::All);
-    let par_has_cfg = matches!(placement, ConfigPlacement::All | ConfigPlacement::Parity);
     let mut members = Vec::with_capacity(n_data + n_parity);
     let mut disk_ids = Vec::new();
     for i in 0..n_data {
-        let meta_id = data_has_cfg
+        let meta_id = (matches!(placement, ConfigPlacement::OnDisk)
+            && !(adopt_first_data && i == 0))
             .then(|| MetaPartUuid::try_new(make_guid(0xF0, i as u8, seed)).expect("non-zero"));
         if let Some(id) = meta_id {
             disk_ids.push(id);
@@ -84,7 +81,7 @@ pub fn fuzz_config_2pc_bytes(data: &[u8]) {
         ));
     }
     for j in 0..n_parity {
-        let meta_id = par_has_cfg
+        let meta_id = matches!(placement, ConfigPlacement::OnDisk)
             .then(|| MetaPartUuid::try_new(make_guid(0xF8, j as u8, seed)).expect("non-zero"));
         if let Some(id) = meta_id {
             disk_ids.push(id);
@@ -99,6 +96,10 @@ pub fn fuzz_config_2pc_bytes(data: &[u8]) {
             None,
         ));
     }
+    let has_host = match placement {
+        ConfigPlacement::Host => true,
+        ConfigPlacement::OnDisk => disk_ids.len() == 1 || u.arbitrary().unwrap_or(true),
+    };
     let pool_guid = PoolGuid::try_new(make_guid(0xAA, 0, seed)).expect("non-zero");
     let init_name = PoolName::new("fuzz-init").expect("valid name");
     let init_meta = ArrayMeta {
@@ -109,45 +110,35 @@ pub fn fuzz_config_2pc_bytes(data: &[u8]) {
         granule_size: 4096,
         region_size: 16384,
         io_align: DEFAULT_IO_ALIGN,
-        expected_host_replicas: if matches!(placement, ConfigPlacement::Host) {
-            n_hosts as u16
-        } else {
-            0
-        },
         members,
-        lineage: vec![],
     };
 
     let disks: Vec<SimDev> = (0..disk_ids.len())
         .map(|i| SimDev::new(CFG_DEV_BYTES, substream(seed, &format!("d-{i}"))))
         .collect();
-    let hosts: Vec<SimDev> = (0..n_hosts)
-        .map(|j| SimDev::new(CFG_DEV_BYTES, substream(seed, &format!("h-{j}"))))
-        .collect();
+    let host: Option<SimDev> = has_host.then(|| SimDev::new(CFG_DEV_BYTES, substream(seed, "h-0")));
 
     let tagged = || -> Vec<(SimDev, ReplicaId)> {
-        disks
+        let mut out: Vec<(SimDev, ReplicaId)> = disks
             .iter()
             .zip(&disk_ids)
             .map(|(d, &id)| (d.clone(), ReplicaId::Disk(id)))
-            .chain(
-                hosts
-                    .iter()
-                    .enumerate()
-                    .map(|(j, h)| (h.clone(), ReplicaId::Host(j))),
-            )
-            .collect()
+            .collect();
+        if let Some(ref h) = host {
+            out.push((h.clone(), ReplicaId::Host(0)));
+        }
+        out
     };
 
     let reentrant: bool = u.arbitrary().unwrap_or(true);
     let mut ex = SimExecutor::from_seed(seed);
     ex.set_reentrant(reentrant);
     let mut mirror = drive(&mut ex, ConfigMirror::format(tagged(), init_meta))
-        .expect("initial 2pc format succeeds");
+        .expect("initial config format succeeds");
     let mut model: BTreeMap<u64, PoolName> = BTreeMap::new();
     model.insert(1, init_name);
     let mut committed_seq = 1u64;
-    let mut saved_hosts = hosts.iter().map(SimDev::snapshot).collect::<Vec<_>>();
+    let mut saved_host = host.as_ref().map(|h| (1u64, h.snapshot()));
     let mut edit = 1u64;
 
     let check_converged = |ex: &mut SimExecutor,
@@ -166,11 +157,22 @@ pub fn fuzz_config_2pc_bytes(data: &[u8]) {
         );
         let want = model.get(&seq).expect("converged seqno recorded in model");
         assert_eq!(&m_out.current().array_name, want);
-        for (d, _) in tagged() {
+        let active_disk_uuids: std::collections::BTreeSet<MetaPartUuid> = m_out
+            .current()
+            .members
+            .iter()
+            .filter(|m| m.state == MemberState::Ok)
+            .filter_map(|m| m.meta_part_uuid)
+            .collect();
+        for (d, id) in tagged() {
+            if let ReplicaId::Disk(mpu) = id
+                && !active_disk_uuids.contains(&mpu)
+            {
+                continue;
+            }
             let best = drive(ex, async move { read_best(&d, Some(&pool_guid)).await })
                 .expect("read_best ok")
                 .expect("slot present");
-            assert_eq!(best.phase, CommitPhase::Committed);
             assert_eq!(best.seqno, seq);
         }
         m_out
@@ -178,10 +180,16 @@ pub fn fuzz_config_2pc_bytes(data: &[u8]) {
 
     let ops = u.int_in_range(1..=12usize).unwrap_or(4);
     for step in 0..ops {
-        let all_devs: Vec<SimDev> = disks.iter().chain(&hosts).cloned().collect();
+        let mut all_devs: Vec<SimDev> = disks.clone();
+        if let Some(ref h) = host {
+            all_devs.push(h.clone());
+        }
         match u.int_in_range(0..=5u8).unwrap_or(0) {
             // Clean update.
             0 => {
+                if let Some(ref h) = host {
+                    saved_host = Some((committed_seq, h.snapshot()));
+                }
                 edit += 1;
                 let name = PoolName::new(format!("u-{step}-{edit}")).expect("valid name");
                 let n = name.clone();
@@ -195,9 +203,6 @@ pub fn fuzz_config_2pc_bytes(data: &[u8]) {
                 assert!(s > committed_seq, "seqno must advance");
                 committed_seq = s;
                 model.insert(s, name);
-                if u.arbitrary().unwrap_or(false) {
-                    saved_hosts = hosts.iter().map(SimDev::snapshot).collect();
-                }
             }
             // Faulted update + clear + re-assemble/roll_forward.
             1..=2 => {
@@ -210,13 +215,10 @@ pub fn fuzz_config_2pc_bytes(data: &[u8]) {
                     OpKind::Flush
                 };
                 let transient = u.arbitrary().unwrap_or(true);
-                if u.arbitrary().unwrap_or(false) {
-                    all_devs[victim].push_fault(op_kind, FaultAction::DelaySteps(1));
-                }
                 all_devs[victim].push_fault(op_kind, FaultAction::ErrIo { transient });
                 model.insert(mirror.next_seqno(), name.clone());
                 let n = name.clone();
-                let (mut surv, res) = drive(&mut ex, async move {
+                let (surv, _res) = drive(&mut ex, async move {
                     let mut m = mirror;
                     let r = m.update_reporting_failed(|doc| doc.array_name = n).await;
                     (m, r)
@@ -225,29 +227,6 @@ pub fn fuzz_config_2pc_bytes(data: &[u8]) {
                     d.clear_faults();
                 }
                 committed_seq = committed_seq.max(surv.seqno());
-                if let Some((Some(rep), _)) = res.failed().first()
-                    && !transient
-                    && u.arbitrary().unwrap_or(false)
-                    && (surv.disk_count() + surv.host_count()) >= 2
-                {
-                    let drop_idx = rep.index;
-                    let can_drop = if drop_idx < disks.len() {
-                        surv.disk_count() >= 2
-                    } else {
-                        surv.host_count() >= 2
-                    };
-                    if can_drop {
-                        surv.retain_replicas(|i| i != drop_idx);
-                        edit += 1;
-                        let rname = PoolName::new(format!("r-{step}-{edit}")).expect("valid name");
-                        model.insert(surv.next_seqno(), rname.clone());
-                        let rn = rname.clone();
-                        let _ = drive(&mut ex, async move {
-                            let mut m = surv;
-                            m.update_reporting_failed(|doc| doc.array_name = rn).await
-                        });
-                    }
-                }
                 let reps = tagged();
                 let ro = drive(&mut ex, async move {
                     ConfigMirror::read_agree(reps, Some(&pool_guid)).await
@@ -261,9 +240,15 @@ pub fn fuzz_config_2pc_bytes(data: &[u8]) {
                 rf.expect("post-fault roll_forward succeeds");
                 mirror = m_out;
                 committed_seq = committed_seq.max(mirror.seqno());
+                model
+                    .entry(mirror.seqno())
+                    .or_insert_with(|| mirror.current().array_name);
             }
             // Mid-update power cut + optional host OS snapshot rollback.
             3..=4 => {
+                if let Some(ref h) = host {
+                    saved_host = Some((committed_seq, h.snapshot()));
+                }
                 edit += 1;
                 let name = PoolName::new(format!("c-{step}-{edit}")).expect("valid name");
                 model.insert(mirror.next_seqno(), name.clone());
@@ -282,23 +267,59 @@ pub fn fuzz_config_2pc_bytes(data: &[u8]) {
                 for d in &all_devs {
                     d.power_cut();
                 }
-                if u.arbitrary().unwrap_or(false) && !hosts.is_empty() {
-                    if matches!(placement, ConfigPlacement::Host) {
-                        let victim = u.int_in_range(0..=(hosts.len() - 1)).unwrap_or(0);
-                        hosts[victim].restore(&saved_hosts[victim]);
-                    } else {
-                        for (j, h) in hosts.iter().enumerate() {
-                            h.restore(&saved_hosts[j]);
-                        }
-                    }
+                let mut rolled_seq: Option<u64> = None;
+                if matches!(placement, ConfigPlacement::OnDisk)
+                    && u.arbitrary().unwrap_or(false)
+                    && let (Some(h), Some((s, snap))) = (&host, &saved_host)
+                {
+                    h.restore(snap);
+                    rolled_seq = Some(*s);
                 }
                 let reps = tagged();
-                let (m_out, _) = drive(&mut ex, async move {
+                mirror = match drive(&mut ex, async move {
                     ConfigMirror::assemble(reps, Some(&pool_guid)).await
-                })
-                .expect("post-cut assemble converges");
-                mirror = m_out;
+                }) {
+                    Ok((m_out, _)) => m_out,
+                    Err(ConfigStoreError::LineageDiverged {
+                        older_seq,
+                        newer_seq,
+                        ..
+                    }) if rolled_seq == Some(older_seq)
+                        && newer_seq.saturating_sub(older_seq) >= 2 =>
+                    {
+                        let mut best_doc = None;
+                        for d in &disks {
+                            if let Some(doc) = drive(&mut ex, {
+                                let dc = d.clone();
+                                async move { read_best(&dc, Some(&pool_guid)).await }
+                            })
+                            .expect("read_best ok")
+                                && best_doc.as_ref().is_none_or(
+                                    |b: &ferraid_core::config_store::DecodedConfigPage| {
+                                        doc.seqno > b.seqno
+                                    },
+                                )
+                            {
+                                best_doc = Some(doc);
+                            }
+                        }
+                        let doc = best_doc.expect("at least one readable disk");
+                        let chosen = doc.meta.array_name.clone();
+                        let reps: Vec<_> =
+                            tagged().into_iter().map(|(d, id)| (d, id, ())).collect();
+                        let forced = drive(&mut ex, async move {
+                            ConfigMirror::force_adopt(reps, &doc, 0).await
+                        })
+                        .expect("force_adopt succeeds");
+                        model.insert(forced.seqno(), chosen);
+                        forced
+                    }
+                    Err(e) => panic!("post-cut assemble failed unexpectedly: {e}"),
+                };
                 committed_seq = committed_seq.max(mirror.seqno());
+                model
+                    .entry(mirror.seqno())
+                    .or_insert_with(|| mirror.current().array_name);
             }
             // Converged-state consistency check across every replica.
             _ => {

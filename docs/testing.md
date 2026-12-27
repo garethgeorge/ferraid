@@ -14,7 +14,7 @@ Run all commands inside `nix-shell` (`shell.nix` pins stable Rust `1.100.1`, `ca
 | Tier 1 (`ci`) | `just test` | `dev` + `test-opt` | `fmt --check`, `clippy --all-targets -D warnings`, `just doc` (`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`), `cargo test --workspace`, `sim-smoke`, `sim_soak`, `sim_pool_lifecycle` | Multi-minute libFuzzer exploration, real kernel `ublk`/`dm`/XFS |
 | Parity C oracle | `just parity-test` | `dev` | SIMD/scalar `ferraid-parity` matches vendored Intel ISA-L bit-for-bit (mandatory unless `FERRAID_SKIP_C_ORACLE=1`) | Upper RAID/IO layers |
 | Tier 2a (Fuzz) | `just fuzz` (and `fuzz-*`) | `fuzz` (`opt-level = 3`) | Coverage-guided libFuzzer across all 14 byte targets (pure stable + opt-in ASan via `RUSTC_BOOTSTRAP=1`) | Multi-process/kernel interactions |
-| Tier 2b (Sim) | `just sim` (and `sim-*`) | `release` + `test-opt` | Standard `ferraid-sim` sweep + parity 2000 + `sim_assemble_for_daemon_and_resume_candidates` (`150` iters) + all 8 `sim_canaries` | Real Linux `io_uring`/`ublk`/`dm`/XFS timing |
+| Tier 2b (Sim) | `just sim` (and `sim-*`) | `release` + `test-opt` | Standard `ferraid-sim` sweep + parity 2000 + `sim_assemble_for_daemon_and_resume_candidates` (`150` iters) + all 7 `sim_canaries` | Real Linux `io_uring`/`ublk`/`dm`/XFS timing |
 | Tier 3 (VM) | `just conformance`, `conformance-faults`, `conformance-soak`, `conformance-all` | `dev` | Ephemeral KVM NixOS VM as root: `ublk_drv`, `io_uring`, `O_DIRECT \| O_EXCL` + `flock`, `UBLK_F_USER_RECOVERY`, `dm-flakey`/`dm-dust`/`dm-delay`, real XFS/ext4, `kill -9`, `systemd` watchdog, `mon.sock` permissions | Cross-machine hardware controllers, long-term SSD burn-in |
 | Coverage | `just coverage` / `just coverage-full` | `dev` (`opt-level = 0`) | Line/region coverage across the 6 production crates (`--host-only` or combined Host + VM) | `sim_soak` (skipped to avoid `__profc_*` contention) and `dm_soak` (opt-in `--include-soak`) |
 | Benches | `cargo bench -p ferraid-core --bench alloc_counts` / `hot_paths` | `release` / bench | Steady-state allocation counts (diagnostic table, not an assertion) and Criterion throughput | Not run in `just test` |
@@ -29,8 +29,8 @@ Cargo custom profiles (`Cargo.toml`): `fuzz` (`dev`, `opt-level = 3`, `increment
 |---|---|---|
 | Pure algorithm, codec, planner, histogram, selector | Bolero structured property test | `prop_<invariant>` using explicit `bolero::check!(name = "prop_...")` in the owning crate |
 | Untrusted / on-disk parser, wire JSON, GPT, mountinfo, assembly | Bolero raw `&[u8]` byte target | `fuzz_<target>` strictly in `crates/ferraid-fuzz/tests/` |
-| Faults, power cuts, concurrent interleavings, 2PC, lifecycle | Seeded `ChaCha8Rng` simulation test | `sim_<scope>` in `crates/ferraid-sim/tests/sim/` or `crates/ferraid-control/tests/` |
-| Proving a core write-hole or 2PC invariant is catchable | Mutation canary | `canary_<bug>` in `crates/ferraid-sim/tests/sim_canaries.rs` + `canary-*` feature |
+| Faults, power cuts, concurrent interleavings, config commit, lifecycle | Seeded `ChaCha8Rng` simulation test | `sim_<scope>` in `crates/ferraid-sim/tests/sim/` or `crates/ferraid-control/tests/` |
+| Proving a core write-hole or config monotonicity invariant is catchable | Mutation canary | `canary_<bug>` in `crates/ferraid-sim/tests/sim_canaries.rs` + `canary-*` feature |
 | Real kernel `ublk`, `dm-*`, `O_DIRECT`, XFS/ext4, `systemd`, sockets | Root NixOS VM conformance | `dm_<scenario>` (`crates/ferraid-test/tests/dm_faults/`, `dm_soak.rs`) or `tests/conformance/` |
 
 Ephemeral ticket/audit/doc prefixes (`p0_*`, `p1_10_*`, `f1_*`, `doc1_*`, etc.) are strictly forbidden on `#[test]` functions by `no_ephemeral_ticket_prefixes_in_test_names` (`crates/ferraid-control/src/control/errors.rs`).
@@ -52,11 +52,11 @@ Ephemeral ticket/audit/doc prefixes (`p0_*`, `p1_10_*`, `f1_*`, `doc1_*`, etc.) 
 - **`FuzzProfile` (`crates/ferraid-sim/src/fuzz/types.rs`):** Every tier enables the full adversarial surface and varies only depth: `Smoke` (`6` phases, `12` lanes/epoch), `Standard` (`12`, `20`), `Deep` (`18`, `28`). Geometries (`ShapeKind`): `Baseline`, `SingleData`, `WideMultiPage`, `TripleParity`, `ExtremeRagged`, `TinySubRegion`, plus mixed `512`/`4096` sector sizes.
 - **Suites under `crates/ferraid-sim/tests/sim/`:** `array/`, `config/`, `intent/`, `recovery/`, `sweep/`, and `parser_contracts.rs`.
 - **`sim_soak.rs` (`#[ignore]`, run in `just test`):** Smoke & standard liveness sweeps (asserts every phase/fault/oracle/shape counter > 0), clean canary seed range without canary features, and adversarial/chaos verify-cancel-resume sweeps.
-- **`sim_pool_lifecycle.rs` (`#[ignore]`, `crates/ferraid-control/tests/sim_pool_lifecycle.rs`):** Deterministic `ChaCha8Rng` lifecycle fuzzer over real sparse files, `host_config_dirs`, `pool.lock`/`meta.json`/`ublk.json`, `by-ferraid` symlinks, `ferraid-coord`, and `MockUblkKernel` across `Live`, `CrashedQuiesced`, and `Stopped`.
+- **`sim_pool_lifecycle.rs` (`#[ignore]`, `crates/ferraid-control/tests/sim_pool_lifecycle.rs`):** Deterministic `ChaCha8Rng` lifecycle fuzzer over real sparse files, `host_config_dir`, `pool.lock`/`meta.json`/`ublk.json`, `by-ferraid` symlinks, `ferraid-coord`, and `MockUblkKernel` across `Live`, `CrashedQuiesced`, and `Stopped`.
 - **`coordinator_control_integration.rs` (`crates/ferraid-control/tests/`):** Fast non-ignored tests wiring real `ferraid-coord`, `PeekHandle`, `build_status_info`, and `IpcServer`/`IpcClient`.
 - **`ferraid-sim` CLI (`crates/ferraid-sim/src/bin/ferraid-sim.rs`):** Supports `--suite <array|config-2pc|parsers|parity|sim-bytes|all>`, `--profile <smoke|standard|deep>`, `--seed 0xHEX`, `--iters N` (`0` = unlimited), `--duration <ms|s|m|h|secs>`, `--jobs N`, and `--emit-seeds <DIR>`.
 - **`REGRESSION_SEEDS` (`crates/ferraid-sim/tests/sim/array/fuzz_smoke.rs`):** Every fixed `sim_*` failure appends `(seed, note)` here and replays automatically on every `cargo test`.
-- **Canaries:** See the 8-canary falsifiability matrix in [invariants.md](invariants.md#6-8-canary-falsifiability-matrix).
+- **Canaries:** See the 7-canary falsifiability matrix in [invariants.md](invariants.md#6-7-canary-falsifiability-matrix).
 
 ---
 
@@ -75,7 +75,7 @@ Ephemeral ticket/audit/doc prefixes (`p0_*`, `p1_10_*`, `f1_*`, `doc1_*`, etc.) 
 | `fuzz_rpc_json` | Yes | `WireHeader`, `WireRequest`, `WireResponse`, `RpcRequest`, `RpcResponse`, `ArrayEvent` JSON |
 | `fuzz_config_slots` | No | `read_best`, `read_both_slots`, `ConfigMirror::read_agree` over 2 Disk + 1 Host `SimDev`s |
 | `fuzz_parity` | No | `ParityCode` & `xor_into` across dense/sparse topologies, unaligned offsets, shuffled orders, deltas, reconstruction |
-| `fuzz_config_2pc` | No | `ConfigMirror` 2PC state machine under `SimDev` faults, power cuts, and snapshot rollback |
+| `fuzz_config_2pc` | No | 1-phase uniform `ConfigMirror` state machine under `SimDev` faults, power cuts, `InDoubt` barrier, and snapshot rollback |
 | `fuzz_sync_reentrant` | No | `RangeLockTable` & `AsyncMutex` under inline re-entrant waking & cancel-drop |
 | `fuzz_array_core` | No | Compact `ArrayCore<SimDev>` op interpreter (shadow + durable parity oracle) |
 | `fuzz_gpt` | Yes | `read_gpt_from`, `probe_gpt_from`, `read_gpt_at_from` (512/4096 B), backup fallback (`tests/datapath/gpt.rs`) |
@@ -112,7 +112,7 @@ Subcommands: `list`, `run [--asan]`, `explore [--asan]`, `minimize [--asan]`, `r
 - **Conformance runner (`nix/run-conformance.sh`):** Profiles `core` (`tests/conformance`), `faults` (`tests/dm_faults`), `soak` (`tests/dm_soak`), `all`. Pre-filters binaries on the host before booting the VM, copies `ferraid` to `/run/ferraid-bin/ferraid` (`FERRAID_BIN`), forwards `FERRAID_SOAK_*`, and runs serialized with `--ignored --test-threads=1`.
 - **The 3 VM test binaries (`crates/ferraid-test/tests/`):**
   - `conformance`: core ramdisk/passthrough/array/degraded/scrub/geometry-4Kn-PQR suites (`core/`), `control_plane.rs` (flock, mount-aware down, `UBLK_F_USER_RECOVERY`, stale fallback, dual-socket auth via subprocess helper, systemd unit/watchdog, stop during recovery, `O_EXCL`), `metadata_and_discovery.rs` (GPT, zero-touch adopt, preflight mounts/holders, foreign import, stale parity fence, partition-leaf lifecycle & drift, intent reuse, scoped wipe), and `pool_cli.rs`. Also contains a small set of non-ignored host tests run by `cargo test`.
-  - `dm_faults`: `dm_faults.rs` (`dm-flakey` transient EIO & `drop_writes`, `dm-dust` bad sectors, random corruption scrub, runtime `linear`↔`error` swap + reattach) and `dm_lifecycle.rs` (mounted XFS crash story, `kill -9` during initial recovery, 10 s `clear_idle` ticker).
+  - `dm_faults`: `dm_faults.rs` (`dm-flakey` transient EIO & `drop_writes`, `dm-dust` bad sectors, random corruption scrub, runtime `linear`↔`error` swap + reattach), `dm_lifecycle.rs` (mounted XFS crash story, `kill -9` during initial recovery, 10 s `clear_idle` ticker), and `dm_hardware.rs` (5 tests including `dm-log-writes` XFS/ext4 & 4Kn crash consistency, Option 3B strict zero-touch `dm_gpt_adopt_crash_consistency_via_log_writes`, hung-drive timeout degrade, and high-QD `io_uring` backpressure).
   - `dm_soak.rs`: continuous `O_DIRECT` 64 KiB random-walk soak behind `dm` `linear`/`error` (weighted deck: `scrub`, `fail_data`, `dm_error`, `kill9`, `kill9_user_recovery`, `clean_restart`, `toggle_add_remove`). Env knobs: `FERRAID_SOAK_SECS`, `FERRAID_SOAK_OPS`, `FERRAID_SOAK_SEED`, `FERRAID_SOAK_OPS_FILTER`.
 - **Combined LLVM coverage (`nix/run-coverage.sh`):**
   - Measures strictly the 6 production crates (`ferraid-parity`, `ferraid-core`, `ferraid-proto`, `ferraid-datapath`, `ferraid-control`, `ferraid-cli`), ignoring `/(tests|test_support|test_seed|[^/]*_tests)(\.rs$|/)`.

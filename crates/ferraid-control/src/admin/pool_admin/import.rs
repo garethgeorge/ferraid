@@ -13,12 +13,11 @@ use ferraid_datapath::disk::device::{
     DeviceKey, ReadWrite, open_exclusive_backing, open_inspect_backing,
 };
 use ferraid_datapath::disk::host_config::{
-    effective_intent_dir, find_host_pool_name_collision, host_config_paths_for_pool,
-    pool_intent_path, resolve_host_config_dirs,
+    effective_intent_dir, find_host_pool_name_collision, host_config_path_for_pool,
+    pool_intent_path, resolve_host_config_dir,
 };
 use ferraid_datapath::disk::member_format::intent_params_with_epoch;
 use ferraid_datapath::disk::planner::{FingerprintTarget, PlanError, fingerprint_plan};
-use ferraid_datapath::disk::pool_lock::validate_safe_name;
 use ferraid_datapath::disk::preflight::{InspectedDevice, inspect_backing};
 use ferraid_datapath::disk::probe::{ProbeOptions, ProbedConfigSlice};
 use ferraid_datapath::disk::select::{
@@ -43,7 +42,7 @@ pub struct ImportReport {
     pub assumed_clean: bool,
     pub epochs_bumped: usize,
     pub was_foreign: bool,
-    pub config_paths: Vec<PathBuf>,
+    pub config_path: PathBuf,
 }
 
 /// Offline `pool import` operation implementing [`OfflineOp`].
@@ -54,7 +53,7 @@ pub struct ImportPoolOp<'a> {
     pub assume_clean: bool,
     pub rename: Option<&'a str>,
     pub force: bool,
-    pub host_config_dirs: &'a [PathBuf],
+    pub host_config_dir: Option<&'a Path>,
     pub run_dir: Option<&'a Path>,
 }
 
@@ -64,18 +63,18 @@ struct ImportSelection {
     active_reps: Vec<ProbedConfigSlice>,
     meta: ArrayMeta,
     seqno: u64,
-    host_dirs: Vec<PathBuf>,
+    host_dir: PathBuf,
     rename_target: Option<PoolName>,
 }
 
 fn check_import_name_collision(
-    host_dirs: &[PathBuf],
+    host_dir: &Path,
     effective_name: &PoolName,
     pool_guid: PoolGuid,
     renamed: bool,
 ) -> Result<()> {
     if let Some(existing_guid) =
-        find_host_pool_name_collision(host_dirs, effective_name, Some(pool_guid))
+        find_host_pool_name_collision(host_dir, effective_name, Some(pool_guid))
     {
         if renamed {
             bail!(
@@ -93,66 +92,47 @@ fn check_import_name_collision(
     Ok(())
 }
 
-fn validate_import_targets(
+fn validate_import_target(
     pool: &str,
     array_guid: Guid,
     locality: PoolLocality,
-    host_dirs: &[PathBuf],
+    host_dir: &Path,
     allow_corrupt_overwrite: bool,
-) -> Result<(Vec<PathBuf>, u16)> {
-    let dirs_desc = || {
-        host_dirs
-            .iter()
-            .map(|d| d.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
+) -> Result<PathBuf> {
     match locality {
         PoolLocality::Local => {
             bail!(
-                "pool '{pool}' ({array_guid}) is already local in [{}]; nothing to import",
-                dirs_desc()
+                "pool '{pool}' ({array_guid}) is already local in {}; nothing to import",
+                host_dir.display()
             );
         }
         PoolLocality::LocalCorrupt if !allow_corrupt_overwrite => {
             return Err(PlanError::MissingConfirmation(format!(
-                "pool '{pool}' ({array_guid}) has a corrupt or empty local config.img in [{}]; \
+                "pool '{pool}' ({array_guid}) has a corrupt or empty local config.img in {}; \
                  inspect with `ferraid inspect-config` or re-run `ferraid pool import --force {pool}` \
                  to overwrite it from verified on-disk Partition 2 replicas",
-                dirs_desc()
+                host_dir.display()
             ))
             .into());
         }
         PoolLocality::LocalCorrupt | PoolLocality::Foreign => {}
     }
-    let cfg_paths = host_config_paths_for_pool(host_dirs, array_guid);
-    let expected_host_replicas =
-        u16::try_from(cfg_paths.len()).context("too many host config directories for u16")?;
-    if expected_host_replicas > ferraid_core::meta::MAX_HOST_CONFIG_REPLICAS {
-        bail!(
-            "too many host config directories ({expected_host_replicas} > {})",
-            ferraid_core::meta::MAX_HOST_CONFIG_REPLICAS
-        );
-    }
-    Ok((cfg_paths, expected_host_replicas))
+    Ok(host_config_path_for_pool(Some(host_dir), array_guid))
 }
 
 fn select_import_pool(op: &ImportPoolOp<'_>) -> Result<ImportSelection> {
     let pool = op.pool.trim();
     ensure!(!pool.is_empty(), "pool name or GUID prefix is required");
     let rename_target = match op.rename {
-        Some(new_name) => {
-            validate_safe_name(new_name).context("invalid --rename pool name")?;
-            Some(PoolName::new(new_name).context("invalid --rename pool name")?)
-        }
+        Some(new_name) => Some(PoolName::new(new_name).context("invalid --rename pool name")?),
         None => None,
     };
-    let host_dirs = resolve_host_config_dirs(op.host_config_dirs);
+    let host_dir = resolve_host_config_dir(op.host_config_dir);
     let selected = select_pool(
         pool,
         op.devices,
         &SelectPoolOptions {
-            host_config_dirs: host_dirs.clone(),
+            host_config_dir: Some(host_dir.clone()),
             include_host_configs: false,
             reject_other_disk_pools: false,
             probe: ProbeOptions {
@@ -173,9 +153,8 @@ fn select_import_pool(op: &ImportPoolOp<'_>) -> Result<ImportSelection> {
     // missing PARTUUIDs, `Failed` members, and stale/ejected slices).
     let (meta, seqno) = phase1_lockless_consensus(
         selected.array_guid,
-        &selected.best_page,
         &selected.disk_config_slices,
-        &[],
+        None,
         true,
     )?;
     let active_meta_uuids: BTreeSet<MetaPartUuid> = meta
@@ -203,7 +182,7 @@ fn select_import_pool(op: &ImportPoolOp<'_>) -> Result<ImportSelection> {
         active_reps,
         meta,
         seqno,
-        host_dirs,
+        host_dir,
         rename_target,
     })
 }
@@ -216,16 +195,16 @@ fn plan_import(
     locality: PoolLocality,
     replica_inspected: &[InspectedDevice],
 ) -> Result<(ActionPlan, u64)> {
-    validate_import_targets(
+    validate_import_target(
         op.pool.trim(),
         sel.array_guid,
         locality,
-        &sel.host_dirs,
+        &sel.host_dir,
         true,
     )?;
     let effective_name = sel.rename_target.as_ref().unwrap_or(&meta.array_name);
     check_import_name_collision(
-        &sel.host_dirs,
+        &sel.host_dir,
         effective_name,
         sel.pool_guid,
         sel.rename_target.is_some(),
@@ -288,7 +267,7 @@ impl<'a> OfflineOp for ImportPoolOp<'a> {
 
     fn preview(&self) -> Result<ActionPlan> {
         let sel = select_import_pool(self)?;
-        let locality = classify_pool_locality(sel.array_guid, &sel.host_dirs);
+        let locality = classify_pool_locality(sel.array_guid, Some(&sel.host_dir));
 
         // Inspect each unique active replica backing locklessly so preview
         // hashes the exact same backing device set as apply().
@@ -303,7 +282,7 @@ impl<'a> OfflineOp for ImportPoolOp<'a> {
         let array_guid = sel.array_guid;
         let _pool_lock = acquire_pool_lock_for(self.run_dir, array_guid)?;
 
-        let locality = classify_pool_locality(array_guid, &sel.host_dirs);
+        let locality = classify_pool_locality(array_guid, Some(&sel.host_dir));
         // When `LocalCorrupt && !self.force` with a previewed plan, check the
         // lockless snapshot first so `StalePlan` takes precedence over
         // `MissingConfirmation` without locking RW or staging host files.
@@ -317,15 +296,15 @@ impl<'a> OfflineOp for ImportPoolOp<'a> {
             verify_expected_plan(Some(prev), &ro_plan, &self.confirm_flags())?;
         }
         // Never touch disk locks or stage/overwrite corrupt host config.img without `--force`.
-        let (cfg_paths, expected_host_replicas) =
-            validate_import_targets(pool, array_guid, locality, &sel.host_dirs, self.force)?;
+        let cfg_path =
+            validate_import_target(pool, array_guid, locality, &sel.host_dir, self.force)?;
         let was_foreign = locality == PoolLocality::Foreign;
-        let intent_dir = effective_intent_dir(None, &sel.host_dirs);
+        let intent_dir = effective_intent_dir(None, Some(&sel.host_dir));
 
         // Reject colliding local pool names before touching any disk locks or host files.
         let pre_effective_name = sel.rename_target.as_ref().unwrap_or(&sel.meta.array_name);
         check_import_name_collision(
-            &sel.host_dirs,
+            &sel.host_dir,
             pre_effective_name,
             sel.pool_guid,
             sel.rename_target.is_some(),
@@ -337,7 +316,7 @@ impl<'a> OfflineOp for ImportPoolOp<'a> {
         // host files/dirs.
         let mut staging = HostFileStaging::new();
 
-        // Global lock order: PoolLockGuard -> ExclusiveBacking(RW) on active replicas sorted by DeviceKey -> host files.
+        // Global lock order: PoolLockGuard -> ExclusiveBacking(RW) on active replicas sorted by DeviceKey -> host file.
         let mut locked_devs: BTreeMap<DeviceKey, FileDev> = BTreeMap::new();
         let mut replica_inspected: Vec<InspectedDevice> = Vec::new();
         let mut replica_inputs: Vec<(FileDev, ReplicaId)> = Vec::new();
@@ -367,10 +346,8 @@ impl<'a> OfflineOp for ImportPoolOp<'a> {
         }
 
         let mut preopened_intents: Vec<(ferraid_core::intent::IntentParams, FileDev)> = Vec::new();
-        for (host_idx, cfg_path) in cfg_paths.iter().enumerate() {
-            let hdev = staging.stage_config_img(cfg_path)?;
-            replica_inputs.push((hdev, ReplicaId::Host(host_idx)));
-        }
+        let hdev = staging.stage_config_img(&cfg_path)?;
+        replica_inputs.push((hdev, ReplicaId::Host(0)));
 
         let mut mirror = smol::block_on(ConfigMirror::read_agree(
             replica_inputs,
@@ -435,7 +412,6 @@ impl<'a> OfflineOp for ImportPoolOp<'a> {
             if let Some(ref new_name) = sel.rename_target {
                 m.array_name = new_name.clone();
             }
-            m.expected_host_replicas = expected_host_replicas;
             if !self.assume_clean {
                 m.bump_all_parity_epochs()
             } else {
@@ -463,7 +439,7 @@ impl<'a> OfflineOp for ImportPoolOp<'a> {
             assumed_clean: self.assume_clean,
             epochs_bumped,
             was_foreign,
-            config_paths: cfg_paths,
+            config_path: cfg_path,
         })
     }
 }
@@ -476,7 +452,7 @@ pub fn import_pool(
     devices: &[PathBuf],
     scan_dir: Option<&Path>,
     assume_clean: bool,
-    host_config_dirs: &[PathBuf],
+    host_config_dir: Option<&Path>,
     run_dir: Option<&Path>,
 ) -> Result<ImportReport> {
     ImportPoolOp {
@@ -486,7 +462,7 @@ pub fn import_pool(
         assume_clean,
         rename: None,
         force: false,
-        host_config_dirs,
+        host_config_dir,
         run_dir,
     }
     .apply(None)

@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use arbitrary::Unstructured;
-use ferraid_core::format::config_page::{CONFIG_MIN_BYTES, CommitPhase, ConfigPage};
+use ferraid_core::format::config_page::{CONFIG_MIN_BYTES, ConfigPage};
 use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::meta::{
     ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Guid, Hash128,
@@ -32,8 +32,7 @@ const META_OFF: usize = (META_FIRST_LBA * LBS) as usize;
 pub struct AssembleScratch {
     _base: tempfile::TempDir,
     scan_dir: PathBuf,
-    host0: PathBuf,
-    host1: PathBuf,
+    host_dir: PathBuf,
 }
 
 impl AssembleScratch {
@@ -43,16 +42,13 @@ impl AssembleScratch {
             .tempdir()
             .expect("create assemble scratch tempdir");
         let scan_dir = base.path().join("scan");
-        let host0 = base.path().join("host0");
-        let host1 = base.path().join("host1");
+        let host_dir = base.path().join("host");
         fs::create_dir_all(&scan_dir).expect("create scan dir");
-        fs::create_dir_all(&host0).expect("create host0");
-        fs::create_dir_all(&host1).expect("create host1");
+        fs::create_dir_all(&host_dir).expect("create host dir");
         Self {
             _base: base,
             scan_dir,
-            host0,
-            host1,
+            host_dir,
         }
     }
 }
@@ -72,21 +68,23 @@ fn make_member_guid(tag: u8, idx: u8) -> Guid {
     Guid(b)
 }
 
-fn encode_ab_config(
-    meta: &ArrayMeta,
-    seq_a: u64,
-    seq_b: u64,
-    phase_b: CommitPhase,
-) -> [u8; CONFIG_MIN_BYTES as usize] {
+fn encode_ab_config(meta: &ArrayMeta, seq_a: u64, seq_b: u64) -> [u8; CONFIG_MIN_BYTES as usize] {
     let mut buf = [0u8; CONFIG_MIN_BYTES as usize];
+    let mut hash_a = Hash128::ZERO;
     if seq_a > 0
-        && let Ok(page_a) =
-            ConfigPage::encode_page(meta, seq_a, 1, CommitPhase::Committed, Hash128::ZERO)
+        && let Ok(page_a) = ConfigPage::encode_page(meta, seq_a, 1, Hash128::ZERO)
     {
         buf[..PAGE_SIZE].copy_from_slice(&page_a);
+        hash_a =
+            ferraid_core::format::config_page::canonical_meta_hash(meta).unwrap_or(Hash128::ZERO);
     }
+    let parent_b = if seq_a > 0 && seq_b == seq_a.saturating_add(1) {
+        hash_a
+    } else {
+        Hash128::ZERO
+    };
     if seq_b > 0
-        && let Ok(page_b) = ConfigPage::encode_page(meta, seq_b, 1, phase_b, Hash128::ZERO)
+        && let Ok(page_b) = ConfigPage::encode_page(meta, seq_b, 2, parent_b)
     {
         buf[PAGE_SIZE..].copy_from_slice(&page_b);
     }
@@ -132,8 +130,7 @@ pub fn fuzz_assemble_bytes_opens_pool(sc: &AssembleScratch, data: &[u8]) -> bool
 
 fn fuzz_assemble_bytes_inner(sc: &AssembleScratch, data: &[u8]) -> bool {
     reset_dir(&sc.scan_dir);
-    reset_dir(&sc.host0);
-    reset_dir(&sc.host1);
+    reset_dir(&sc.host_dir);
 
     let mut u = Unstructured::new(data);
     let raw_mode = u.int_in_range(0..=3u8).unwrap_or(0) == 0;
@@ -178,13 +175,12 @@ fn fuzz_assemble_bytes_inner(sc: &AssembleScratch, data: &[u8]) -> bool {
         };
         let meta = ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
-            config_placement: ConfigPlacement::All,
+            config_placement: ConfigPlacement::OnDisk,
             array_guid: pool_guid,
             array_name: PoolName::new("fuzzpool").unwrap(),
             granule_size: 4096,
             region_size: 4096,
             io_align: DEFAULT_IO_ALIGN,
-            expected_host_replicas: 0,
             members: vec![
                 MemberMeta::new_data(
                     d0_pu,
@@ -210,7 +206,6 @@ fn fuzz_assemble_bytes_inner(sc: &AssembleScratch, data: &[u8]) -> bool {
                     None,
                 ),
             ],
-            lineage: Vec::new(),
         };
         let mut foreign_meta = meta.clone();
         foreign_meta.array_guid = foreign_guid;
@@ -239,8 +234,7 @@ fn fuzz_assemble_bytes_inner(sc: &AssembleScratch, data: &[u8]) -> bool {
 
         let dup_d1_to_d0 = u.arbitrary().unwrap_or(false);
         let add_stale_spare = u.arbitrary().unwrap_or(false);
-        let write_host0 = u.arbitrary().unwrap_or(true);
-        let write_host1 = u.arbitrary().unwrap_or(false);
+        let write_host = u.arbitrary().unwrap_or(true);
         let base_seq = u.int_in_range(1..=10u64).unwrap_or(1);
 
         for (idx, (fname, mut pay_g, meta_g, pay_type)) in specs.into_iter().enumerate() {
@@ -276,13 +270,8 @@ fn fuzz_assemble_bytes_inner(sc: &AssembleScratch, data: &[u8]) -> bool {
 
             let use_foreign = u.int_in_range(0..=7u8).unwrap_or(0) == 0;
             let seq_off = u.int_in_range(0..=2u64).unwrap_or(0);
-            let phase_b = if u.arbitrary().unwrap_or(false) {
-                CommitPhase::Tentative
-            } else {
-                CommitPhase::Committed
-            };
             let doc = if use_foreign { &foreign_meta } else { &meta };
-            let cfg = encode_ab_config(doc, base_seq, base_seq + seq_off, phase_b);
+            let cfg = encode_ab_config(doc, base_seq, base_seq + seq_off);
             img[META_OFF..META_OFF + cfg.len()].copy_from_slice(&cfg);
 
             // Optional byte mutation anywhere in the disk image.
@@ -321,8 +310,7 @@ fn fuzz_assemble_bytes_inner(sc: &AssembleScratch, data: &[u8]) -> bool {
                 },
             ];
             let _ = write_gpt_to_slice(&mut img, LBS, [0x77; 16], &parts);
-            let cfg =
-                encode_ab_config(&meta, base_seq.saturating_sub(1), 0, CommitPhase::Committed);
+            let cfg = encode_ab_config(&meta, base_seq.saturating_sub(1), 0);
             img[META_OFF..META_OFF + cfg.len()].copy_from_slice(&cfg);
             let p = sc.scan_dir.join("spare.img");
             fs::write(&p, &img).expect("write spare img");
@@ -331,21 +319,15 @@ fn fuzz_assemble_bytes_inner(sc: &AssembleScratch, data: &[u8]) -> bool {
 
         let host_seq_a = u.int_in_range(0..=12u64).unwrap_or(base_seq);
         let host_seq_b = u.int_in_range(0..=12u64).unwrap_or(0);
-        if write_host0 {
-            let pdir = sc.host0.join(pool_guid.to_hex());
-            fs::create_dir_all(&pdir).expect("create host0 pool dir");
-            let mut cfg = encode_ab_config(&meta, host_seq_a, host_seq_b, CommitPhase::Committed);
+        if write_host {
+            let pdir = sc.host_dir.join(pool_guid.to_hex());
+            fs::create_dir_all(&pdir).expect("create host pool dir");
+            let mut cfg = encode_ab_config(&meta, host_seq_a, host_seq_b);
             if u.int_in_range(0..=4u8).unwrap_or(0) == 0 {
                 let off = u.int_in_range(0..=(cfg.len() - 1)).unwrap_or(0);
                 cfg[off] ^= 0xA5;
             }
-            fs::write(pdir.join(CONFIG_IMG_FILENAME), cfg).expect("write host0 config");
-        }
-        if write_host1 {
-            let pdir = sc.host1.join(pool_guid.to_hex());
-            fs::create_dir_all(&pdir).expect("create host1 pool dir");
-            let cfg = encode_ab_config(&meta, host_seq_a + 1, 0, CommitPhase::Committed);
-            fs::write(pdir.join(CONFIG_IMG_FILENAME), cfg).expect("write host1 config");
+            fs::write(pdir.join(CONFIG_IMG_FILENAME), cfg).expect("write host config");
         }
     }
 
@@ -367,7 +349,7 @@ fn fuzz_assemble_bytes_inner(sc: &AssembleScratch, data: &[u8]) -> bool {
     let mut sel_opts = SelectPoolOptions::default();
     sel_opts.probe.auto_scan_when_empty = false;
     sel_opts.probe.skip_unreadable = true;
-    sel_opts.host_config_dirs = vec![sc.host0.clone(), sc.host1.clone()];
+    sel_opts.host_config_dir = Some(sc.host_dir.clone());
     sel_opts.include_host_configs = true;
     let _ = select_pool("fuzzpool", &paths, &sel_opts);
 
@@ -377,7 +359,7 @@ fn fuzz_assemble_bytes_inner(sc: &AssembleScratch, data: &[u8]) -> bool {
         opts.auto_scan_when_empty = false;
         opts.allow_foreign = true;
         opts.read_only = read_only;
-        opts.host_config_dirs = vec![sc.host0.clone(), sc.host1.clone()];
+        opts.host_config_dir = Some(sc.host_dir.clone());
         opts
     };
     let summary_fwd = open_offline_pool(&paths, &make_opts()).ok().map(|p| {

@@ -11,7 +11,7 @@ use crate::test_support::{
 use ferraid_core::file_dev::FileDev;
 use ferraid_core::meta::{ArrayMeta, ConfigPlacement, MemberState};
 use ferraid_datapath::coordinator::{self, BootWaitEvent, PeekHandle, StartOptions};
-use ferraid_datapath::disk::host_config::host_config_paths_for_pool;
+use ferraid_datapath::disk::host_config::host_config_path_for_pool;
 use ferraid_datapath::disk::mountinfo;
 use ferraid_datapath::disk::pool_lock::PoolLockedError;
 use ferraid_datapath::disk::pool_lock::{
@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 /// Serializes any test that installs process-global `SIGINT`/`SIGTERM` handlers.
 static SIGNAL_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-/// Format a fresh 1-data + 1-parity `ConfigPlacement::All` pool in `dir`
+/// Format a fresh 1-data + 1-parity `ConfigPlacement::OnDisk` pool in `dir`
 /// backed by `host_dir`.
 fn format_two_disk_pool(
     dir: &Path,
@@ -56,9 +56,9 @@ fn format_two_disk_pool(
         4096,
         64 << 10,
         &CreateOptions {
-            config_placement: ConfigPlacement::All,
+            config_placement: ConfigPlacement::OnDisk,
             data_init: DataInitMode::Fresh,
-            host_config_dirs: vec![host_dir.to_path_buf()],
+            host_config_dir: Some(host_dir.to_path_buf()),
             ..Default::default()
         },
     )
@@ -298,7 +298,7 @@ fn pool_service_refuses_foreign_pool_and_held_lock_with_exit_3() {
     // 1. Foreign pool (not registered in `local_host`) refused with exit 3.
     let mut foreign_cfg = PoolServiceConfig::for_pool("guardpool");
     foreign_cfg.run_dir = Some(run_dir.clone());
-    foreign_cfg.host_config_dirs = vec![local_host];
+    foreign_cfg.host_config_dir = Some(local_host);
     foreign_cfg.devices = vec![d0.clone(), p0.clone()];
     let err = PoolService::run(foreign_cfg).unwrap_err();
     assert_eq!(
@@ -312,7 +312,7 @@ fn pool_service_refuses_foreign_pool_and_held_lock_with_exit_3() {
     let _held = PoolLockGuard::acquire(&lock_path).unwrap();
     let mut locked_cfg = PoolServiceConfig::for_pool("guardpool");
     locked_cfg.run_dir = Some(run_dir.clone());
-    locked_cfg.host_config_dirs = vec![orig_host.clone()];
+    locked_cfg.host_config_dir = Some(orig_host.clone());
     locked_cfg.devices = vec![d0.clone(), p0.clone()];
     let err2 = PoolService::run(locked_cfg).unwrap_err();
     assert_eq!(
@@ -329,7 +329,7 @@ fn pool_service_refuses_foreign_pool_and_held_lock_with_exit_3() {
         format_two_disk_pool(&scan_dir, &dir.path().join("f_orig"), "scanfor", 20 << 20);
     let mut scan_foreign_cfg = PoolServiceConfig::for_pool("scanfor");
     scan_foreign_cfg.run_dir = Some(run_dir.clone());
-    scan_foreign_cfg.host_config_dirs = vec![orig_host.clone()];
+    scan_foreign_cfg.host_config_dir = Some(orig_host.clone());
     scan_foreign_cfg.scan_dir = Some(scan_dir);
     let scan_err = PoolService::run(scan_foreign_cfg).unwrap_err();
     let scan_cls = classify_error(&scan_err);
@@ -348,7 +348,7 @@ fn pool_service_refuses_foreign_pool_and_held_lock_with_exit_3() {
     // 4. Wrong --device pool selector mismatch refused before opening/locking pool.
     let mut mismatch_cfg = PoolServiceConfig::for_pool("wrongpool");
     mismatch_cfg.run_dir = Some(run_dir);
-    mismatch_cfg.host_config_dirs = vec![orig_host];
+    mismatch_cfg.host_config_dir = Some(orig_host);
     mismatch_cfg.devices = vec![d0, p0];
     let mismatch_err = PoolService::run(mismatch_cfg).unwrap_err();
     assert!(
@@ -368,7 +368,7 @@ fn pool_ipc_handler_roles_actions_stopping_gate_and_dead_coord() {
     let (d0, p0, created) = format_two_disk_pool(dir.path(), &host_dir, "renpool", 16 << 20);
 
     let mut opts = StartOptions::for_pool("renpool");
-    opts.host_config_dirs = vec![host_dir];
+    opts.host_config_dir = Some(host_dir);
     let boot = coordinator::spawn_with_options(vec![d0, p0], opts).unwrap();
     boot.waiter.wait().unwrap();
     assert_eq!(created.array_guid, boot.meta.array_guid.as_guid());
@@ -662,7 +662,6 @@ fn seed_external_host_pool(host_dir: &Path, name: &str, guid: Guid) {
         granule_size: 4096,
         region_size: 65536,
         io_align: DEFAULT_IO_ALIGN,
-        expected_host_replicas: 0,
         members: vec![
             MemberMeta::new_data(
                 ferraid_core::meta::PayloadPartUuid::try_from(Guid(
@@ -687,16 +686,15 @@ fn seed_external_host_pool(host_dir: &Path, name: &str, guid: Guid) {
                 None,
             ),
         ],
-        lineage: Vec::new(),
     };
-    let host_paths = host_config_paths_for_pool(&[host_dir.to_path_buf()], guid);
-    let mut replicas = Vec::with_capacity(host_paths.len());
-    for (host_idx, p) in host_paths.into_iter().enumerate() {
-        create_or_ensure_config_img(&p).unwrap();
-        let dev = FileDev::open_locked(&p).unwrap();
-        replicas.push((dev, ReplicaId::Host(host_idx)));
-    }
-    smol::block_on(ConfigMirror::<FileDev>::format(replicas, meta)).unwrap();
+    let host_path = host_config_path_for_pool(Some(host_dir), guid);
+    create_or_ensure_config_img(&host_path).unwrap();
+    let dev = FileDev::open_locked(&host_path).unwrap();
+    smol::block_on(ConfigMirror::<FileDev>::format(
+        vec![(dev, ReplicaId::Host(0))],
+        meta,
+    ))
+    .unwrap();
 }
 
 #[test]
@@ -716,7 +714,7 @@ fn cmd_up_with_outcome_refuses_foreign_live_unknown_and_overrides_before_systemc
     let (_d0, _p0, created) = format_two_disk_pool(&scan_dir, &orig_host, "foreignup", 20 << 20);
     let mut foreign_cfg = PoolServiceConfig::for_pool("foreignup");
     foreign_cfg.run_dir = Some(run_dir.clone());
-    foreign_cfg.host_config_dirs = vec![local_host.clone()];
+    foreign_cfg.host_config_dir = Some(local_host.clone());
     foreign_cfg.scan_dir = Some(scan_dir.clone());
     let err = cmd_up_with_outcome(foreign_cfg, |_, _| panic!("systemctl must not be invoked"))
         .unwrap_err();
@@ -750,7 +748,7 @@ fn cmd_up_with_outcome_refuses_foreign_live_unknown_and_overrides_before_systemc
     .unwrap();
     let mut live_cfg = PoolServiceConfig::for_pool("liveup");
     live_cfg.run_dir = Some(run_dir.clone());
-    live_cfg.host_config_dirs = vec![local_host.clone()];
+    live_cfg.host_config_dir = Some(local_host.clone());
     live_cfg.scan_dir = Some(scan_dir.clone());
     let err =
         cmd_up_with_outcome(live_cfg, |_, _| panic!("systemctl must not be invoked")).unwrap_err();
@@ -771,7 +769,7 @@ fn cmd_up_with_outcome_refuses_foreign_live_unknown_and_overrides_before_systemc
     seed_external_host_pool(&local_host, "uppool", up_guid);
     let mut missing = PoolServiceConfig::for_pool("nope");
     missing.run_dir = Some(run_dir.clone());
-    missing.host_config_dirs = vec![local_host.clone()];
+    missing.host_config_dir = Some(local_host.clone());
     missing.scan_dir = Some(scan_dir.clone());
     let missing_err =
         cmd_up_with_outcome(missing, |_, _| panic!("systemctl must not be invoked")).unwrap_err();
@@ -793,7 +791,7 @@ fn cmd_up_with_outcome_refuses_foreign_live_unknown_and_overrides_before_systemc
     for mutate in cases {
         let mut cfg = PoolServiceConfig::for_pool("uppool");
         cfg.run_dir = Some(run_dir.clone());
-        cfg.host_config_dirs = vec![local_host.clone()];
+        cfg.host_config_dir = Some(local_host.clone());
         cfg.scan_dir = Some(scan_dir.clone());
         mutate(&mut cfg);
         let mut started = false;
@@ -932,7 +930,7 @@ fn down_force_refuses_orphan_cleanup_when_pool_lock_held() {
         true,
         5,
         Some(&run_dir),
-        std::slice::from_ref(&host_dir),
+        Some(&host_dir),
         None,
         |_, _| {},
     )
@@ -1110,13 +1108,7 @@ fn resolve_live_pool_auto_picks_sole_live_with_stopped_peers() {
     })
     .unwrap();
 
-    let auto = resolve_live_pool(
-        None,
-        true,
-        run_dir_guard.path(),
-        std::slice::from_ref(&host_dir),
-    )
-    .unwrap();
+    let auto = resolve_live_pool(None, true, run_dir_guard.path(), Some(&host_dir)).unwrap();
     assert_eq!(auto.pool_guid, g_live);
     assert_eq!(auto.pool_name, "livepool");
     srv.shutdown().unwrap();
@@ -1130,10 +1122,8 @@ fn discover_pools_merges_by_seqno_and_epoch_and_preserves_is_live() {
 
     let run_dir_guard = short_tempdir();
     let dir = tempdir();
-    let host_dir_a = dir.path().join("host_a");
-    let host_dir_b = dir.path().join("host_b");
-    std::fs::create_dir_all(&host_dir_a).unwrap();
-    std::fs::create_dir_all(&host_dir_b).unwrap();
+    let host_dir = dir.path().join("host");
+    std::fs::create_dir_all(&host_dir).unwrap();
 
     let guid = Guid([0x95; 16]);
     let make_meta = |name: &str| ArrayMeta {
@@ -1144,7 +1134,6 @@ fn discover_pools_merges_by_seqno_and_epoch_and_preserves_is_live() {
         granule_size: 4096,
         region_size: 65536,
         io_align: DEFAULT_IO_ALIGN,
-        expected_host_replicas: 0,
         members: vec![
             MemberMeta::new_data(
                 ferraid_core::meta::PayloadPartUuid::try_from(Guid([0x96; 16])).unwrap(),
@@ -1163,32 +1152,22 @@ fn discover_pools_merges_by_seqno_and_epoch_and_preserves_is_live() {
                 None,
             ),
         ],
-        lineage: Vec::new(),
     };
 
-    // Write seqno 1 (epoch 1) to host_a, and commit seqno 2 (epoch 2) to host_b.
-    let path_a = host_config_paths_for_pool(std::slice::from_ref(&host_dir_a), guid)[0].clone();
-    create_or_ensure_config_img(&path_a).unwrap();
-    let dev_a = FileDev::open_locked(&path_a).unwrap();
-    smol::block_on(ConfigMirror::<FileDev>::format(
-        vec![(dev_a, ReplicaId::Host(0))],
+    // Format seqno 1 and update to seqno 2 (`newname`) in host_dir.
+    let path = host_config_path_for_pool(Some(&host_dir), guid);
+    create_or_ensure_config_img(&path).unwrap();
+    let dev = FileDev::open_locked(&path).unwrap();
+    let mut mirror = smol::block_on(ConfigMirror::<FileDev>::format(
+        vec![(dev, ReplicaId::Host(0))],
         make_meta("oldname"),
     ))
     .unwrap();
-
-    let path_b = host_config_paths_for_pool(std::slice::from_ref(&host_dir_b), guid)[0].clone();
-    create_or_ensure_config_img(&path_b).unwrap();
-    let dev_b = FileDev::open_locked(&path_b).unwrap();
-    let mut mirror_b = smol::block_on(ConfigMirror::<FileDev>::format(
-        vec![(dev_b, ReplicaId::Host(0))],
-        make_meta("oldname"),
-    ))
-    .unwrap();
-    smol::block_on(mirror_b.update(|m| {
+    smol::block_on(mirror.update(|m| {
         m.array_name = PoolName::new("newname").unwrap();
     }))
     .unwrap();
-    drop(mirror_b);
+    drop(mirror);
 
     // Also seed a live runtime dir plus a second stale runtime dir with the same GUID.
     write_test_runtime_meta(run_dir_guard.path(), guid, "newname", std::process::id());
@@ -1213,7 +1192,7 @@ fn discover_pools_merges_by_seqno_and_epoch_and_preserves_is_live() {
     )
     .unwrap();
 
-    let discovered = discover_local_pools(run_dir_guard.path(), &[host_dir_a, host_dir_b]);
+    let discovered = discover_local_pools(run_dir_guard.path(), Some(&host_dir));
     assert_eq!(discovered.len(), 1);
     assert_eq!(discovered[0].pool_guid, guid);
     assert_eq!(discovered[0].pool_name, "newname");
@@ -1243,7 +1222,7 @@ fn serve_acquires_pool_lock_as_step_one_before_host_or_disk_io() {
     // immediately on `PoolLockGuard` (exit 3) as Step 1.
     let mut cfg = PoolServiceConfig::for_pool(guid.to_hex());
     cfg.run_dir = Some(run_dir);
-    cfg.host_config_dirs = vec![missing_host];
+    cfg.host_config_dir = Some(missing_host);
     let err = PoolService::serve_with_progress(pool_guid, cfg, Duration::from_secs(1), |_| {})
         .unwrap_err();
     let c = classify_error(&err);
@@ -1301,7 +1280,7 @@ fn watchdog_guard_emits_when_live_withholds_when_wedged_and_stops_promptly() {
     srv.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
 
     let mut opts = StartOptions::for_pool("wdpool");
-    opts.host_config_dirs = vec![host_dir];
+    opts.host_config_dir = Some(host_dir);
     let boot = coordinator::spawn_with_options(vec![d0, p0], opts).unwrap();
     boot.waiter.wait().unwrap();
     let dead_handle = boot.handle.clone();
@@ -1375,7 +1354,7 @@ fn down_pool_covers_fake_uds_outcomes_and_not_running_paths() {
             force,
             1,
             Some(&run_dir),
-            std::slice::from_ref(&host_dir),
+            Some(&host_dir),
             None,
             |_, _| {},
         )
@@ -1406,7 +1385,7 @@ fn down_pool_covers_fake_uds_outcomes_and_not_running_paths() {
         false,
         2,
         Some(&run_dir),
-        std::slice::from_ref(&host_dir),
+        Some(&host_dir),
         None,
         |_, _| {},
     )
@@ -1436,7 +1415,7 @@ fn down_pool_covers_fake_uds_outcomes_and_not_running_paths() {
         false,
         2,
         Some(&run_dir),
-        std::slice::from_ref(&host_dir),
+        Some(&host_dir),
         None,
         |_, _| {},
     )
@@ -1459,7 +1438,7 @@ fn down_pool_covers_fake_uds_outcomes_and_not_running_paths() {
         false,
         2,
         Some(&run_dir),
-        std::slice::from_ref(&host_dir),
+        Some(&host_dir),
         None,
         |_, _| {},
     )
@@ -1482,7 +1461,7 @@ fn down_pool_covers_fake_uds_outcomes_and_not_running_paths() {
         false,
         2,
         Some(&run_dir),
-        std::slice::from_ref(&host_dir),
+        Some(&host_dir),
         None,
         |_, _| {},
     )
@@ -1543,7 +1522,7 @@ fn down_pool_covers_fake_uds_outcomes_and_not_running_paths() {
         false,
         2,
         Some(&run_dir),
-        std::slice::from_ref(&host_dir),
+        Some(&host_dir),
         None,
         |p, _| phases.push(p),
     )
@@ -1590,7 +1569,7 @@ fn down_pool_covers_fake_uds_outcomes_and_not_running_paths() {
         false,
         2,
         Some(&run_dir),
-        std::slice::from_ref(&host_dir),
+        Some(&host_dir),
         None,
         |_, _| {},
     )
@@ -1619,7 +1598,7 @@ fn down_pool_covers_fake_uds_outcomes_and_not_running_paths() {
         false,
         0,
         Some(&run_dir),
-        std::slice::from_ref(&host_dir),
+        Some(&host_dir),
         None,
         |_, _| {},
     )
@@ -1653,7 +1632,7 @@ fn cleanup_orphan_runtime_handles_corrupt_v2_and_stale_hash_ublk_json() {
 
     let seed_quiesced = || -> i32 {
         let mut opts = StartOptions::for_pool("orphantest");
-        opts.host_config_dirs = vec![host_dir.clone()];
+        opts.host_config_dir = Some(host_dir.clone());
         let boot = coordinator::spawn_with_options(vec![d0.clone(), p0.clone()], opts).unwrap();
         let outcome = boot.waiter.wait().unwrap();
         let handle = attach_or_recover_vdevs_with_backend(
@@ -1924,7 +1903,7 @@ fn down_pool_rejects_disconnect_without_complete_for_orphaned_locked_and_missed_
         false,
         2,
         Some(&run_dir),
-        std::slice::from_ref(&host_dir),
+        Some(&host_dir),
         None,
         |_, _| {},
     )
@@ -1948,7 +1927,7 @@ fn down_pool_rejects_disconnect_without_complete_for_orphaned_locked_and_missed_
         false,
         2,
         Some(&run_dir),
-        std::slice::from_ref(&host_dir),
+        Some(&host_dir),
         None,
         |_, _| {},
     )
@@ -1973,7 +1952,7 @@ fn down_pool_rejects_disconnect_without_complete_for_orphaned_locked_and_missed_
         false,
         2,
         Some(&run_dir),
-        std::slice::from_ref(&host_dir),
+        Some(&host_dir),
         None,
         |_, _| {},
     )
@@ -2029,7 +2008,7 @@ fn probe_discovery_and_down_preserve_unreachable_liveness_for_stalled_protocol_a
         PoolLiveness::Unreachable(RpcClientError::Timeout)
     ));
 
-    let discovered = discover_local_pools(&run_dir, std::slice::from_ref(&host_dir));
+    let discovered = discover_local_pools(&run_dir, Some(&host_dir));
     assert_eq!(discovered.len(), 1);
     assert!(
         matches!(
@@ -2043,7 +2022,7 @@ fn probe_discovery_and_down_preserve_unreachable_liveness_for_stalled_protocol_a
     // Unregistered stalled pool (no host config) MUST still be discovered as Unreachable.
     let empty_host = tmp.path().join("empty_host");
     std::fs::create_dir_all(&empty_host).unwrap();
-    let unreg = discover_local_pools(&run_dir, std::slice::from_ref(&empty_host));
+    let unreg = discover_local_pools(&run_dir, Some(&empty_host));
     assert_eq!(unreg.len(), 1);
     assert!(matches!(
         unreg[0].liveness,
@@ -2056,7 +2035,7 @@ fn probe_discovery_and_down_preserve_unreachable_liveness_for_stalled_protocol_a
         false,
         1,
         Some(&run_dir),
-        std::slice::from_ref(&host_dir),
+        Some(&host_dir),
         None,
         |_, _| {},
     )
@@ -2079,7 +2058,7 @@ fn probe_discovery_and_down_preserve_unreachable_liveness_for_stalled_protocol_a
         true,
         1,
         Some(&run_dir),
-        std::slice::from_ref(&host_dir),
+        Some(&host_dir),
         None,
         |_, _| {},
     )
@@ -2136,7 +2115,7 @@ fn probe_discovery_and_down_preserve_unreachable_liveness_for_stalled_protocol_a
             probe_pool_liveness(&denied_admin, &denied_mon),
             PoolLiveness::Unreachable(RpcClientError::PermissionDenied { .. })
         ));
-        let discovered = discover_local_pools(&run_dir, std::slice::from_ref(&host_dir));
+        let discovered = discover_local_pools(&run_dir, Some(&host_dir));
         let denied = discovered
             .iter()
             .find(|p| p.pool_guid == denied_guid)
@@ -2151,7 +2130,7 @@ fn probe_discovery_and_down_preserve_unreachable_liveness_for_stalled_protocol_a
             false,
             1,
             Some(&run_dir),
-            std::slice::from_ref(&host_dir),
+            Some(&host_dir),
             None,
             |_, _| {},
         )
@@ -2331,7 +2310,7 @@ fn discover_local_pools_tracks_rebuild_pending_only_for_matching_failed_member()
     let pool_guid = PoolGuid::try_from(guid).unwrap();
 
     // Open host config and mark data-0 as Failed (seqno 2).
-    let cfg_path = host_config_paths_for_pool(std::slice::from_ref(&host_dir), guid)[0].clone();
+    let cfg_path = host_config_path_for_pool(Some(&host_dir), guid);
     create_or_ensure_config_img(&cfg_path).unwrap();
     let dev = FileDev::open_locked(&cfg_path).unwrap();
     let (mut mirror, _) = smol::block_on(ConfigMirror::<FileDev>::assemble(
@@ -2357,7 +2336,7 @@ fn discover_local_pools_tracks_rebuild_pending_only_for_matching_failed_member()
 
     // 1. RebuildState matching an Ok member -> rebuild_pending == false.
     write_rebuild_state(&rpath, &mk_state(pool_guid, MemberRole::Data, d0_part)).unwrap();
-    let pools = discover_local_pools(run_dir_guard.path(), std::slice::from_ref(&host_dir));
+    let pools = discover_local_pools(run_dir_guard.path(), Some(&host_dir));
     assert_eq!(pools.len(), 1);
     assert!(!pools[0].rebuild_pending);
 
@@ -2366,17 +2345,17 @@ fn discover_local_pools_tracks_rebuild_pending_only_for_matching_failed_member()
         m.members[0].state = MemberState::Failed;
     }))
     .unwrap();
-    let pools = discover_local_pools(run_dir_guard.path(), std::slice::from_ref(&host_dir));
+    let pools = discover_local_pools(run_dir_guard.path(), Some(&host_dir));
     assert!(pools[0].rebuild_pending);
 
     // 3. Mismatched array_guid -> rebuild_pending == false.
     let other_guid = PoolGuid::try_from(Guid([0xef; 16])).unwrap();
     write_rebuild_state(&rpath, &mk_state(other_guid, MemberRole::Data, d0_part)).unwrap();
-    let pools = discover_local_pools(run_dir_guard.path(), std::slice::from_ref(&host_dir));
+    let pools = discover_local_pools(run_dir_guard.path(), Some(&host_dir));
     assert!(!pools[0].rebuild_pending);
 
     // 4. Mismatched role/member (healthy parity-0) -> rebuild_pending == false.
     write_rebuild_state(&rpath, &mk_state(pool_guid, MemberRole::Parity, p0_part)).unwrap();
-    let pools = discover_local_pools(run_dir_guard.path(), std::slice::from_ref(&host_dir));
+    let pools = discover_local_pools(run_dir_guard.path(), Some(&host_dir));
     assert!(!pools[0].rebuild_pending);
 }

@@ -427,13 +427,12 @@ fn render_offline_pool_displays_foreign_hint_epochs_and_warning() {
     use ferraid_core::meta::{DEFAULT_IO_ALIGN, PoolGuid, PoolName};
     let meta = ArrayMeta {
         format_version: ARRAY_META_FORMAT_VERSION,
-        config_placement: ConfigPlacement::All,
+        config_placement: ConfigPlacement::OnDisk,
         array_guid: PoolGuid::try_from(Guid([0xAA; 16])).unwrap(),
         array_name: PoolName::new("nomad").unwrap(),
         granule_size: 4096,
         region_size: 65536,
         io_align: DEFAULT_IO_ALIGN,
-        expected_host_replicas: 0,
         members: vec![
             MemberMeta::new_data(
                 ferraid_core::meta::PayloadPartUuid::try_from(Guid([1; 16])).unwrap(),
@@ -452,7 +451,6 @@ fn render_offline_pool_displays_foreign_hint_epochs_and_warning() {
                 None,
             ),
         ],
-        lineage: Vec::new(),
     };
     let mut paths = BTreeMap::new();
     paths.insert(Guid([2; 16]), "/dev/sdb2".to_string());
@@ -1673,13 +1671,12 @@ fn offline_status_not_scanned_hint_and_pools_table_12hex_guid_and_hint() {
 
     let meta = ArrayMeta {
         format_version: ARRAY_META_FORMAT_VERSION,
-        config_placement: ConfigPlacement::All,
+        config_placement: ConfigPlacement::OnDisk,
         array_guid: PoolGuid::try_from(Guid([0xeb; 16])).unwrap(),
         array_name: PoolName::new("demo").unwrap(),
         granule_size: 4096,
         region_size: 65536,
         io_align: DEFAULT_IO_ALIGN,
-        expected_host_replicas: 0,
         members: vec![MemberMeta::new_data(
             ferraid_core::meta::PayloadPartUuid::try_from(Guid([0x5a; 16])).unwrap(),
             ferraid_core::parity::DataSlot::new(0).unwrap(),
@@ -1687,7 +1684,6 @@ fn offline_status_not_scanned_hint_and_pools_table_12hex_guid_and_hint() {
             1 << 20,
             None,
         )],
-        lineage: Vec::new(),
     };
     let empty_paths = BTreeMap::new();
 
@@ -1744,7 +1740,7 @@ fn offline_status_not_scanned_hint_and_pools_table_12hex_guid_and_hint() {
         health_kind: PoolHealthBadge::Ok,
         health: "clean".into(),
         scheme: "gf28-pq (3D+2P)".into(),
-        config_placement: "all".into(),
+        config_placement: "on_disk".into(),
         disks: "5 configured".into(),
         note: "ferraid up demo".into(),
         exit_code: ExitClass::Ok,
