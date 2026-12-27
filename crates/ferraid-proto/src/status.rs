@@ -151,6 +151,10 @@ pub enum PoolWarning {
     ConfigMirrorDegraded { detail: String },
     /// Kernel lacks `UBLK_F_USER_RECOVERY`; crashes will drop mounted vdevs.
     UserRecoveryUnavailable,
+    /// Pool booted `--read-only` with degraded data member(s) and dirty or
+    /// unclean parity intent logs (recovery is skipped in read-only mode, so
+    /// reconstructed reads in dirty regions may observe pre-crash parity).
+    ReadOnlyDirtyDegraded { dirty_regions: u64 },
 }
 
 impl fmt::Display for PoolWarning {
@@ -168,6 +172,13 @@ impl fmt::Display for PoolWarning {
             }
             Self::UserRecoveryUnavailable => f.write_str(
                 "UBLK_F_USER_RECOVERY unavailable on this kernel; worker crashes will drop mounted vdevs",
+            ),
+            Self::ReadOnlyDirtyDegraded { dirty_regions } if *dirty_regions > 0 => write!(
+                f,
+                "read-only boot with degraded data and {dirty_regions} dirty parity region(s): crash recovery is skipped in --read-only mode; reconstructed reads in dirty regions may observe inconsistent pre-crash parity"
+            ),
+            Self::ReadOnlyDirtyDegraded { .. } => f.write_str(
+                "read-only boot with degraded data and unclean parity intent log: crash recovery is skipped in --read-only mode; reconstructed reads may observe inconsistent pre-crash parity",
             ),
         }
     }
@@ -715,13 +726,14 @@ impl CompletedJob {
     }
 
     /// True if this completed job warrants operator attention (exit code 2):
-    /// hard failure, shutdown interruption, verify mismatches, or unrecoverable
-    /// recovery granules.
+    /// hard failure, cancellation or shutdown interruption, verify mismatches,
+    /// rebuild read errors, or unrecoverable recovery granules.
     pub fn is_attention_worthy(&self) -> bool {
         self.is_failed()
-            || matches!(self.terminal, JobTerminalState::Interrupted)
+            || self.is_aborted()
             || match &self.outcome {
                 JobOutcome::Verify { report } => report.mismatched_granules > 0,
+                JobOutcome::Rebuild { report, .. } => report.read_errors > 0,
                 JobOutcome::Recovery { report } => report.unrecoverable_granules > 0,
                 _ => false,
             }
@@ -967,8 +979,8 @@ impl ArrayStatus {
     /// (`active_member_errors()` sum `> 0`), non-empty
     /// `intent_degraded_members`, any active [`PoolWarning`], or any
     /// attention-worthy most-recent completed job per `OpKind` (recorded
-    /// failure, shutdown interruption, verify mismatches, or unrecoverable
-    /// recovery granules).
+    /// failure, cancellation/interruption, verify mismatches, rebuild read
+    /// errors, or unrecoverable recovery granules).
     pub fn needs_attention(&self) -> bool {
         let (active_r, active_w, active_i) = self.active_member_errors();
         self.state != ArrayState::Healthy
@@ -1188,6 +1200,10 @@ mod tests {
 
     #[test]
     fn completed_job_helpers_and_serde_roundtrip() {
+        let mut rebuild_with_read_err = mk_rebuild(100, JobTerminalState::Succeeded);
+        if let JobOutcome::Rebuild { ref mut report, .. } = rebuild_with_read_err.outcome {
+            report.read_errors = 2;
+        }
         let jobs = vec![
             mk_recovery(0),
             mk_recovery(3),
@@ -1202,6 +1218,7 @@ mod tests {
                     message: "io error".into(),
                 },
             ),
+            rebuild_with_read_err,
         ];
         assert!(jobs[0].ok());
         assert!(!jobs[0].is_attention_worthy());
@@ -1210,18 +1227,21 @@ mod tests {
         assert!(jobs[2].ok());
         assert!(!jobs[2].is_aborted());
         assert!(!jobs[2].is_failed());
+        assert!(!jobs[2].is_attention_worthy());
         assert!(jobs[3].is_aborted());
         assert!(!jobs[3].is_failed());
-        assert!(!jobs[3].is_attention_worthy());
+        assert!(jobs[3].is_attention_worthy());
         assert!(jobs[4].is_aborted());
         assert!(jobs[4].is_attention_worthy());
         assert!(jobs[5].is_aborted());
-        assert!(!jobs[5].is_attention_worthy());
+        assert!(jobs[5].is_attention_worthy());
         assert!(jobs[6].is_attention_worthy());
         assert!(jobs[7].is_failed());
         assert_eq!(jobs[7].error_message(), Some("io error"));
         assert!(jobs[7].is_attention_worthy());
         assert_eq!(jobs[7].bytes_rebuilt(4096), None);
+        assert!(jobs[8].ok());
+        assert!(jobs[8].is_attention_worthy());
 
         for job in &jobs {
             let json = serde_json::to_string(job).unwrap();
@@ -1457,6 +1477,8 @@ mod tests {
                 detail: "/mnt/usb/config.img: timed out".into(),
             },
             PoolWarning::UserRecoveryUnavailable,
+            PoolWarning::ReadOnlyDirtyDegraded { dirty_regions: 3 },
+            PoolWarning::ReadOnlyDirtyDegraded { dirty_regions: 0 },
         ];
         let wraw = serde_json::to_string(&warns).unwrap();
         assert_eq!(
@@ -1472,6 +1494,8 @@ mod tests {
             "config mirror degraded: /mnt/usb/config.img: timed out"
         );
         assert!(warns[3].to_string().contains("UBLK_F_USER_RECOVERY"));
+        assert!(warns[4].to_string().contains("3 dirty parity region(s)"));
+        assert!(warns[5].to_string().contains("unclean parity intent log"));
 
         assert_eq!(StopPhaseKind::DrainingUblk.to_string(), "draining ublk");
         assert_eq!(StopPhaseKind::SettlingParity.to_string(), "settling parity");

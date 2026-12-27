@@ -7,7 +7,9 @@ use ferraid_core::meta::{ArrayMeta, Guid, MemberRole, MemberState, MetaPartUuid,
 use ferraid_core::parity::{MAX_DATA_DISKS, MAX_DATA_SLOT};
 use ferraid_datapath::disk::device::AnyExclusiveBacking;
 use ferraid_datapath::disk::planner::{FingerprintTarget, fingerprint_plan};
-use ferraid_datapath::disk::preflight::{InspectedDevice, dedup_canonical_devices};
+use ferraid_datapath::disk::preflight::{
+    InspectedDevice, dedup_canonical_devices, ensure_not_pool_member,
+};
 use ferraid_proto::rpc::{ActionPlan, ConfirmFlags, PlanImpact};
 
 use crate::admin::op::{LocalPoolTarget, OfflineOp, PoolView, verify_plan_and_outcomes};
@@ -119,6 +121,10 @@ fn plan_add(
     opts: &AddOptions,
     inputs: &[MemberTargetInput<'_>],
 ) -> Result<PlannedAdd> {
+    for input in inputs {
+        ensure_not_pool_member(input.path, input.backing, view.meta)?;
+    }
+
     let planned = plan_member_targets(
         inputs,
         view.meta.config_placement,

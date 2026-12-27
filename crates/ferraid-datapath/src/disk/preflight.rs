@@ -28,13 +28,14 @@ use ferraid_core::config_store::read_best;
 use ferraid_core::file_dev::FileDev;
 use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
 use ferraid_core::format::sealed::PAGE_SIZE;
-use ferraid_core::meta::{FsKind, FsSignature, Guid};
+use ferraid_core::meta::{ArrayMeta, FsKind, FsSignature, Guid, MemberMeta};
 use ferraid_proto::rpc::{ConfirmFlags, PlanImpact, VdevMount};
 
 use crate::disk::device::{
     AccessKind, BackingIdentity, BackingOpenError, BackingRef, DeviceKey, ExclusiveBacking,
-    collect_related_block_devs_in, device_key_for, map_open_io_err, open_exclusive_backing,
-    open_inspect_backing, read_aligned_at, read_sysfs_holders_in, resolve_parent_dev_num_in,
+    collect_related_block_devs_in, device_key_for, lookup_kernel_partition_for_dev,
+    map_open_io_err, open_exclusive_backing, open_inspect_backing, read_aligned_at,
+    read_sysfs_holders_in, resolve_parent_dev_num_in,
 };
 use crate::disk::gpt::{
     FERRAID_INTENT_TYPE_GUID_BYTES, FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID_BYTES,
@@ -678,6 +679,82 @@ pub fn check_mounts_and_holders_for_backing<M: AccessKind>(
         Path::new("/sys"),
         Path::new("/proc/self/mountinfo"),
     )
+}
+
+fn find_matching_pool_member<'a>(
+    uuids: &[Guid],
+    meta: &'a ArrayMeta,
+) -> Option<(&'a MemberMeta, &'static str, Guid)> {
+    for &u in uuids {
+        for m in &meta.members {
+            if m.part_uuid.as_guid() == u {
+                return Some((m, "payload", u));
+            }
+            if m.meta_part_uuid.is_some_and(|mpu| mpu.as_guid() == u) {
+                return Some((m, "config metadata", u));
+            }
+            if m.intent_part_uuid().is_some_and(|ipu| ipu.as_guid() == u) {
+                return Some((m, "intent log", u));
+            }
+        }
+    }
+    None
+}
+
+fn collect_backing_part_uuids(backing: BackingRef<'_>) -> Result<Vec<Guid>> {
+    let mut uuids = Vec::new();
+    let file = backing.as_file();
+    let dev_len = backing.len_bytes();
+    let logical_bs = u64::from(backing.logical_bs()).max(512);
+    let mut gpt = probe_gpt(file, dev_len, logical_bs)?.table;
+    if gpt.is_none() && !backing.is_block() && logical_bs == 512 {
+        gpt = probe_gpt(file, dev_len, 4096)?.table;
+    }
+    if let Some(table) = gpt {
+        for part in &table.partitions {
+            if let Some(pu) = part.part_uuid_typed() {
+                uuids.push(pu.as_guid());
+            }
+        }
+    }
+    if backing.is_partition()
+        && let Some(id) = lookup_kernel_partition_for_dev(backing.dev_num())
+    {
+        let g = id.part_uuid.as_guid();
+        if !uuids.contains(&g) {
+            uuids.push(g);
+        }
+    }
+    Ok(uuids)
+}
+
+/// Unconditionally refuse if `backing` carries any GPT partition `PARTUUID`
+/// (Primary or Backup GPT, with 4096 B fallback on regular `.img` files) or
+/// verified kernel partition `PARTUUID` (when `backing.is_partition()`) that
+/// matches an existing member's `part_uuid`, `meta_part_uuid`, or
+/// `intent_part_uuid()` in `meta.members`.
+///
+/// Never bypassable by `--force`, and works even when `member_devices` is
+/// empty (protecting `ConfigPlacement::{Parity, Host}` pools from wiping an
+/// active member during `disk add --force`).
+pub fn ensure_not_pool_member(
+    path: &Path,
+    backing: BackingRef<'_>,
+    meta: &ArrayMeta,
+) -> Result<()> {
+    let uuids = collect_backing_part_uuids(backing)
+        .with_context(|| format!("probe partition UUIDs on {}", path.display()))?;
+    if let Some((member, kind, uuid)) = find_matching_pool_member(&uuids, meta) {
+        return Err(PlanError::PreFlightFailed(format!(
+            "target {} carries {kind} partition UUID {uuid} belonging to existing member {} \
+             of pool '{}' — unconditional safety refusal (cannot be overridden with --force)",
+            path.display(),
+            member.label(),
+            meta.array_name,
+        ))
+        .into());
+    }
+    Ok(())
 }
 
 // ---- Shared pure signature classification --------------------------------
@@ -2960,6 +3037,160 @@ mod tests {
         assert!(
             probe_sealed_config_or_intent(&wronly_a, 512, &wronly_fdev, 0, 4096).is_err(),
             "read error on single-page intent window must return Err instead of Ok(None)"
+        );
+    }
+
+    #[test]
+    fn ensure_not_pool_member_matches_payload_meta_intent_and_4kn_backup_gpt() {
+        use crate::disk::gpt::{
+            FERRAID_INTENT_TYPE_GUID_BYTES, FERRAID_META_TYPE_GUID_BYTES, GptPartition,
+            LINUX_FILESYSTEM_TYPE_GUID_BYTES, generate_gpt_uuid, guid_to_gpt_bytes,
+            write_gpt_layout,
+        };
+        use ferraid_core::meta::{
+            ARRAY_META_FORMAT_VERSION, ConfigPlacement, DEFAULT_IO_ALIGN, IntentPartUuid,
+            MemberState, MetaPartUuid, PayloadPartUuid, PoolGuid, PoolName,
+        };
+        use ferraid_core::parity::{DataSlot, ParityKind};
+        use std::os::unix::fs::FileExt;
+
+        let d0_pu = PayloadPartUuid::from_bytes([0x11; 16]).unwrap();
+        let d0_mu = MetaPartUuid::from_bytes([0x12; 16]).unwrap();
+        let p0_pu = PayloadPartUuid::from_bytes([0x21; 16]).unwrap();
+        let p0_mu = MetaPartUuid::from_bytes([0x22; 16]).unwrap();
+        let p0_iu = IntentPartUuid::from_bytes([0x23; 16]).unwrap();
+        let other_pu = Guid([0x99; 16]);
+
+        let meta = ArrayMeta {
+            format_version: ARRAY_META_FORMAT_VERSION,
+            config_placement: ConfigPlacement::All,
+            array_guid: PoolGuid::from_bytes([0xAA; 16]).unwrap(),
+            array_name: PoolName::new("guardpool").unwrap(),
+            granule_size: 4096,
+            region_size: 65536,
+            io_align: DEFAULT_IO_ALIGN,
+            expected_host_replicas: 1,
+            members: vec![
+                MemberMeta::new_data(
+                    d0_pu,
+                    DataSlot::new(0).unwrap(),
+                    MemberState::Ok,
+                    1 << 20,
+                    Some(d0_mu),
+                ),
+                MemberMeta::new_parity(
+                    p0_pu,
+                    ParityKind::P,
+                    MemberState::Ok,
+                    1 << 20,
+                    0,
+                    Some(p0_mu),
+                    Some(p0_iu),
+                ),
+            ],
+            lineage: Vec::new(),
+        };
+
+        // Pure matcher covers payload, meta, intent, and unrelated UUIDs.
+        assert_eq!(
+            find_matching_pool_member(&[other_pu, d0_pu.as_guid()], &meta).map(|(m, k, g)| (
+                m.label(),
+                k,
+                g
+            )),
+            Some(("data-0".into(), "payload", d0_pu.as_guid()))
+        );
+        assert_eq!(
+            find_matching_pool_member(&[d0_mu.as_guid()], &meta).map(|(m, k, g)| (m.label(), k, g)),
+            Some(("data-0".into(), "config metadata", d0_mu.as_guid()))
+        );
+        assert_eq!(
+            find_matching_pool_member(&[p0_iu.as_guid()], &meta).map(|(m, k, g)| (m.label(), k, g)),
+            Some(("parity-0".into(), "intent log", p0_iu.as_guid()))
+        );
+        assert!(find_matching_pool_member(&[other_pu], &meta).is_none());
+
+        // On-disk 4096 B GPT image with primary header zeroed (Backup GPT only)
+        // carrying a member's intent_part_uuid must still be rejected.
+        let disk = temp_disk(4 << 20);
+        write_gpt_layout(
+            disk.as_file(),
+            4 << 20,
+            4096,
+            generate_gpt_uuid().unwrap(),
+            &[GptPartition {
+                part_num: 1,
+                type_guid: FERRAID_INTENT_TYPE_GUID_BYTES,
+                part_uuid: guid_to_gpt_bytes(p0_iu.as_guid()),
+                first_lba: (1 << 20) / 4096,
+                last_lba: ((2 << 20) / 4096) - 1,
+                attributes: 0,
+                name: "intent".into(),
+            }],
+        )
+        .unwrap();
+        // Corrupt Primary GPT at LBA 1 (offset 4096) so Backup GPT fallback is exercised.
+        disk.as_file().write_all_at(&[0u8; 4096], 4096).unwrap();
+        let insp = open_inspect_backing(disk.path()).unwrap();
+        let err = ensure_not_pool_member(disk.path(), insp.as_backing_ref(), &meta).unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<PlanError>(),
+                Some(PlanError::PreFlightFailed(msg))
+                    if msg.contains("intent log") && msg.contains("parity-0")
+            ),
+            "expected PreFlightFailed on backup 4Kn GPT intent UUID, got: {err:#}"
+        );
+
+        // Disk with only an unrelated GPT partition passes.
+        let ok_disk = temp_disk(4 << 20);
+        write_gpt_layout(
+            ok_disk.as_file(),
+            4 << 20,
+            512,
+            generate_gpt_uuid().unwrap(),
+            &[GptPartition {
+                part_num: 1,
+                type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+                part_uuid: guid_to_gpt_bytes(other_pu),
+                first_lba: (1 << 20) / 512,
+                last_lba: ((2 << 20) / 512) - 1,
+                attributes: 0,
+                name: "other".into(),
+            }],
+        )
+        .unwrap();
+        let ok_insp = open_inspect_backing(ok_disk.path()).unwrap();
+        ensure_not_pool_member(ok_disk.path(), ok_insp.as_backing_ref(), &meta).unwrap();
+
+        // Disk carrying a member's meta_part_uuid in Partition 2 is also rejected.
+        let meta_disk = temp_disk(4 << 20);
+        write_gpt_layout(
+            meta_disk.as_file(),
+            4 << 20,
+            512,
+            generate_gpt_uuid().unwrap(),
+            &[GptPartition {
+                part_num: 2,
+                type_guid: FERRAID_META_TYPE_GUID_BYTES,
+                part_uuid: guid_to_gpt_bytes(p0_mu.as_guid()),
+                first_lba: (1 << 20) / 512,
+                last_lba: ((2 << 20) / 512) - 1,
+                attributes: 0,
+                name: "meta".into(),
+            }],
+        )
+        .unwrap();
+        let meta_insp = open_inspect_backing(meta_disk.path()).unwrap();
+        let meta_err = ensure_not_pool_member(meta_disk.path(), meta_insp.as_backing_ref(), &meta)
+            .unwrap_err();
+        assert!(
+            matches!(
+                meta_err.downcast_ref::<PlanError>(),
+                Some(PlanError::PreFlightFailed(msg))
+                    if msg.contains("config metadata") && msg.contains("parity-0")
+            ),
+            "expected PreFlightFailed on meta_part_uuid, got: {meta_err:#}"
         );
     }
 }

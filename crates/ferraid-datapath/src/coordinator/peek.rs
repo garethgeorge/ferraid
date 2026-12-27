@@ -374,6 +374,11 @@ impl CoordState {
             .collect();
         let metadata = self.metadata_status();
 
+        let dirty_regions = self.core.dirty_region_union().count_ones();
+        let has_degraded_data = members
+            .iter()
+            .any(|m| m.role == MemberRole::Data && m.health != DiskHealth::Healthy);
+
         let mut warnings = Vec::new();
         if self.config.is_single_config_copy() {
             warnings.push(PoolWarning::SingleConfigCopy {
@@ -396,6 +401,12 @@ impl CoordState {
         if self.user_recovery_unavailable.get() {
             warnings.push(PoolWarning::UserRecoveryUnavailable);
         }
+        if self.boot.read_only
+            && (!self.boot.read_only_was_clean || dirty_regions > 0)
+            && has_degraded_data
+        {
+            warnings.push(PoolWarning::ReadOnlyDirtyDegraded { dirty_regions });
+        }
 
         CoreSnapshot {
             snapshot_version: version,
@@ -407,7 +418,7 @@ impl CoordState {
                 config_seqno: seqno,
                 state,
                 stats: self.core.stats(),
-                dirty_regions: self.core.dirty_region_union().count_ones(),
+                dirty_regions,
                 members,
                 ops,
                 recent_jobs: self.jobs.history_snapshot(),

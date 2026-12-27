@@ -219,6 +219,9 @@ fn format_attention_job(job: &CompletedJob) -> String {
     if let Some(msg) = job.error_message() {
         return format!("last {label} failed: {msg}");
     }
+    if matches!(job.terminal, JobTerminalState::Cancelled) {
+        return format!("last {label} cancelled before completion");
+    }
     if matches!(job.terminal, JobTerminalState::Interrupted) {
         return format!("last {label} interrupted before completion");
     }
@@ -227,6 +230,12 @@ fn format_attention_job(job: &CompletedJob) -> String {
             format!(
                 "last verify found {} mismatched granule(s)",
                 report.mismatched_granules
+            )
+        }
+        JobOutcome::Rebuild { report, .. } if report.read_errors > 0 => {
+            format!(
+                "last rebuild encountered {} survivor read error(s)",
+                report.read_errors
             )
         }
         JobOutcome::Recovery { report } if report.unrecoverable_granules > 0 => {

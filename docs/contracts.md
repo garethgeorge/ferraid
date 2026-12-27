@@ -54,7 +54,7 @@
   - `classify_pool_locality`: `Local` (`>= 1` valid authenticated `config.img` matching `array_guid`), `LocalCorrupt` (file(s) present, zero valid), or `Foreign` (no file).
 - **Pure identity binding (`disk/identity_bind.rs`):** Zero-I/O 1-to-1 bijection matching `MemberMeta::part_uuid` against `CandidateDevice::part_uuid`. Rejects `FERRAID_META` / `FERRAID_INTENT` for all roles and `FERRAID_PARITY` for data; rejects shrunk devices (`dev_len_bytes < usable_bytes`); rejects duplicate candidates and ambiguous members.
 - **Two-phase assembly (`disk/assemble/`):**
-  - `phase1_lockless_consensus` → `open_pool_locked` → `open_offline_pool` (`FileDev` + `locks`, runs `roll_forward` if R/W), `assemble_for_daemon` (upgrades to `UringDev`, checks `--allow-degraded`, collects `ResumeCandidate`s), or `inspect_pool_readonly` (lockless inspection / import preview).
+  - `phase1_lockless_consensus` → `open_pool_locked` → `open_offline_pool` (`FileDev` + `locks`, runs `roll_forward` if R/W), `assemble_for_daemon` (upgrades to `UringDev`, checks `--allow-degraded` — already-committed `MemberState::Failed` data or parity members assemble held-failed without `--allow-degraded` whether present or absent, while absent `MemberState::Ok` members fail closed with `AssembleError::DegradedRequiresFlag` — collects `ResumeCandidate`s), or `inspect_pool_readonly` (lockless inspection / import preview).
   - If whole-disk `O_EXCL` hits `EBUSY` on a `!has_config` member, `assemble/resolve.rs` falls back to `/dev/disk/by-partuuid/<uuid>` (`try_open_partition_leaf_for_member`).
 
 ---
@@ -66,6 +66,7 @@
   - `assess_target_policy(inspected, role: TargetRole, opts: PreflightOpts) -> TargetAssessment` returns `{ impacts: Vec<PlanImpact>, required: ConfirmFlags, outcome: Result<PlannedAction, PlanError> }` (`TargetRole::{DataAdd, Parity, DataReplace}`; `PlannedAction::{CreateFreshGpt, AdoptZeroTouch, FormatTarget}`).
   - `SignatureSummary::blocks_adopt()` blocks `--keep-existing-data` on `has_ferraid || has_lvm2 || has_mdadm || has_legacy_mbr`.
   - `ensure_unmounted_and_unheld` / `check_mounts_and_holders_for_backing` enforce active mounts/holders unconditionally — **never overridable by `--force`**.
+  - `ensure_not_pool_member` (called by `grow.rs::plan_add` in both `AddDisksOp::preview` and `apply`) inspects GPT partition UUIDs (Primary/Backup + 4096 B fallback on regular files) and kernel partition UUID (`lookup_kernel_partition_for_dev` when `backing.is_partition()`) against `part_uuid`, `meta_part_uuid`, and `intent_part_uuid()` in `ArrayMeta::members`, refusing with `PlanError::PreFlightFailed` unconditionally — **never overridable by `--force`**, even when `member_devices` is empty.
   - `VerifiedTarget<M: AccessKind>` is the single-open capability token returned by `preflight_and_lock<M>`, `preflight_locked_backing`, and `verify_locked_inspected`.
 - **Stateless plan fingerprinting (`crates/ferraid-datapath/src/disk/planner.rs`):**
   - `fingerprint_plan` hashes domain tag `b"ferraid-plan-fp-v2\0"`, `Option<Guid>`, `config_seqno`, and `FingerprintTarget` (`Devices` sorted/deduped by `DeviceKey`, `Member`, `MissingPath`, or `PoolAction`) with XXH3-128 into 32 lowercase hex chars. Never hashes freshly generated GPT UUIDs.
@@ -116,7 +117,7 @@ Defined in `crates/ferraid-proto/src/{rpc,status,telemetry,sampler}.rs` and `cra
 ## 6. CLI Output, Error Classification, TUI & System Integration
 
 - **Exit codes & error classification (`crates/ferraid-control/src/control/errors.rs`):**
-  - `ExitClass`: `Ok = 0`, `Error = 1`, `Attention = 2` (degraded, rebuilding, warnings, mismatch, cancelled/interrupted job), `Conflict = 3` (mounted vdevs, locked pool, stale plan, foreign pool).
+  - `ExitClass`: `Ok = 0`, `Error = 1`, `Attention = 2` (degraded, rebuilding, warnings, mismatch, rebuild read errors, cancelled/interrupted job — `classify_completed_job` delegates directly to `CompletedJob::is_failed()` / `is_attention_worthy()`), `Conflict = 3` (mounted vdevs, locked pool, stale plan, foreign pool).
   - `classify_error` walks `anyhow::Error::chain` via `downcast_ref` **only** (Pass 1: typed domain errors; Pass 2: `std::io::Error`; default `(Error, Internal)`), producing `(ExitClass, RpcErrorCode)` and `StructuredError`.
 - **JSON envelope (`crates/ferraid-cli/src/output.rs`):**
   - Never uses `#[serde(flatten)]` on the outer envelope (avoids colliding with `StatusInfo::status`).

@@ -423,7 +423,6 @@ pub(super) struct BootAssembly {
     pub(super) boot_ctx: BootContext,
     pub(super) info: AssembledInfo,
     pub(super) dev_telemetry: Rc<RefCell<BTreeMap<DiskRef, Arc<AtomicDiskTelemetry>>>>,
-    pub(super) read_only_was_clean: bool,
     pub(super) resume_rebuild: Option<MatchedResumeSpare>,
 }
 
@@ -1303,6 +1302,7 @@ pub(super) fn assemble_core(
         parity_cover,
         scrub_total_granules,
         read_only: opts.read_only,
+        read_only_was_clean,
         intent_log_dir: assembly.intent_log_dir,
         external_intent_policy: opts.external_intent_policy,
         rebuild_checkpoint_bytes: checkpoint_bytes,
@@ -1326,7 +1326,6 @@ pub(super) fn assemble_core(
         boot_ctx,
         info,
         dev_telemetry,
-        read_only_was_clean,
         resume_rebuild,
     })
 }

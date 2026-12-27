@@ -3625,6 +3625,7 @@ fn ensure_member_failed_persisted_fails_with_replicas_and_proceeds_with_zero() {
                 parity_cover: state.boot.parity_cover,
                 scrub_total_granules: state.boot.scrub_total_granules,
                 read_only: state.boot.read_only,
+                read_only_was_clean: state.boot.read_only_was_clean,
                 intent_log_dir: state.boot.intent_log_dir.clone(),
                 external_intent_policy: state.boot.external_intent_policy,
                 rebuild_checkpoint_bytes: state.boot.rebuild_checkpoint_bytes,
@@ -3779,6 +3780,90 @@ fn read_only_boot_with_missing_or_stale_intent_marks_unclean_without_rewriting()
         .unwrap();
     assert_eq!(p0_st2.health, DiskHealth::Failed);
     stop_clean(ro_stale);
+}
+
+#[test]
+fn read_only_boot_warns_only_when_intent_dirty_and_data_degraded() {
+    let fx = create_gpt_fixture_sized("ro_dirty_deg", "rodegpool", 4 << 20, 16 << 10);
+    let mut base_opts = StartOptions::for_pool("rodegpool");
+    base_opts.host_config_dirs = vec![fx.pools_dir.clone()];
+
+    // Fresh fixture starts with all parity intent regions dirty.
+    // 1. Read-only boot with dirty intent + degraded data (d1 absent) emits ReadOnlyDirtyDegraded.
+    let ro_dirty_deg = spawn_with_options(
+        vec![fx.d0.clone(), fx.p0.clone()],
+        StartOptions {
+            allow_degraded: true,
+            read_only: true,
+            ..base_opts.clone()
+        },
+    )
+    .unwrap();
+    let out1 = ro_dirty_deg.waiter.wait().unwrap();
+    assert!(!out1.was_clean);
+    let st1 = ro_dirty_deg.handle.status().unwrap();
+    assert!(
+        st1.warnings.iter().any(|w| matches!(
+            w,
+            PoolWarning::ReadOnlyDirtyDegraded { dirty_regions } if *dirty_regions > 0
+        )),
+        "expected ReadOnlyDirtyDegraded warning on dirty+degraded RO boot, got: {:?}",
+        st1.warnings
+    );
+    stop_clean(ro_dirty_deg);
+
+    // 2. Read-only boot with dirty intent + ALL data healthy does NOT emit ReadOnlyDirtyDegraded.
+    let ro_dirty_ok = spawn_with_options(
+        vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
+        StartOptions {
+            allow_degraded: false,
+            read_only: true,
+            ..base_opts.clone()
+        },
+    )
+    .unwrap();
+    let out2 = ro_dirty_ok.waiter.wait().unwrap();
+    assert!(!out2.was_clean);
+    let st2 = ro_dirty_ok.handle.status().unwrap();
+    assert!(
+        !st2.warnings
+            .iter()
+            .any(|w| matches!(w, PoolWarning::ReadOnlyDirtyDegraded { .. })),
+        "healthy-data dirty RO boot must not emit ReadOnlyDirtyDegraded: {:?}",
+        st2.warnings
+    );
+    stop_clean(ro_dirty_ok);
+
+    // 3. Run R/W boot + clean stop so intent logs are clean, then read-only boot
+    //    with degraded data (d1 absent) -> must NOT emit ReadOnlyDirtyDegraded.
+    let rw_clean = spawn_with_options(
+        vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
+        base_opts.clone(),
+    )
+    .unwrap();
+    rw_clean.waiter.wait().unwrap();
+    stop_clean(rw_clean);
+
+    let ro_clean_deg = spawn_with_options(
+        vec![fx.d0.clone(), fx.p0.clone()],
+        StartOptions {
+            allow_degraded: true,
+            read_only: true,
+            ..base_opts
+        },
+    )
+    .unwrap();
+    let out3 = ro_clean_deg.waiter.wait().unwrap();
+    assert!(out3.was_clean);
+    let st3 = ro_clean_deg.handle.status().unwrap();
+    assert!(
+        !st3.warnings
+            .iter()
+            .any(|w| matches!(w, PoolWarning::ReadOnlyDirtyDegraded { .. })),
+        "clean-intent degraded RO boot must not emit ReadOnlyDirtyDegraded: {:?}",
+        st3.warnings
+    );
+    stop_clean(ro_clean_deg);
 }
 
 #[test]

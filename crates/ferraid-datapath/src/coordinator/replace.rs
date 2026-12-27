@@ -90,6 +90,7 @@ struct PreparedSpare {
     intent_created: bool,
     new_part_uuid: PayloadPartUuid,
     new_meta_part_uuid: Option<MetaPartUuid>,
+    new_payload_len: u64,
 }
 
 pub(crate) struct ReplaceParams {
@@ -524,13 +525,13 @@ impl ReplaceJob {
 
         let dev = UringDev::from_exclusive(target.into_backing(), self.state.reactor.clone());
 
-        let (part_uuid, meta_part_uuid, payload_start, fanout_meta) = match layout {
+        let (part_uuid, meta_part_uuid, payload_start, payload_len, fanout_meta) = match layout {
             PreparedSpareLayout::WholeDisk {
                 reused_existing,
                 part_uuid,
                 meta_part_uuid,
                 payload_start,
-                payload_len: _,
+                payload_len,
                 meta_range,
             } => {
                 let fanout_meta = if let Some((meta_start, meta_len)) = meta_range {
@@ -544,12 +545,18 @@ impl ReplaceJob {
                 } else {
                     None
                 };
-                (part_uuid, meta_part_uuid, payload_start, fanout_meta)
+                (
+                    part_uuid,
+                    meta_part_uuid,
+                    payload_start,
+                    payload_len,
+                    fanout_meta,
+                )
             }
             PreparedSpareLayout::PartitionNode {
                 part_uuid,
-                payload_len: _,
-            } => (part_uuid, None, 0, None),
+                payload_len,
+            } => (part_uuid, None, 0, payload_len, None),
         };
         let member_dev = self.metered_payload(&dev, payload_start, self.required_len)?;
         let mut prepared = PreparedSpare {
@@ -561,6 +568,7 @@ impl ReplaceJob {
             intent_created: false,
             new_part_uuid: part_uuid,
             new_meta_part_uuid: meta_part_uuid,
+            new_payload_len: payload_len,
         };
         let mut intent_guard = CreatedPathsGuard::new();
         let intent = match self.dref {
@@ -871,8 +879,10 @@ impl ReplaceJob {
                         ))
                     }
                     Ok((extra_replica, new_meta_typed)) => {
+                        let new_payload_len = prepared.new_payload_len;
                         let commit = state
                             .commit_config_adding_replica(extra_replica, |m| {
+                                let io_align = u64::from(m.io_align);
                                 if let Some(mm) = m
                                     .members
                                     .iter_mut()
@@ -880,7 +890,14 @@ impl ReplaceJob {
                                 {
                                     mm.part_uuid = new_part_typed;
                                     mm.state = MemberState::Ok;
-                                    mm.usable_bytes = required_len;
+                                    mm.usable_bytes = match role {
+                                        MemberRole::Data => required_len,
+                                        MemberRole::Parity => ferraid_core::layout::align_down(
+                                            new_payload_len,
+                                            io_align,
+                                        )
+                                        .max(required_len),
+                                    };
                                     mm.meta_part_uuid = new_meta_typed;
                                     if let MemberRoleSpec::Parity {
                                         ref mut intent_part_uuid,
@@ -2557,6 +2574,224 @@ mod tests {
             res_intent_path.exists(),
             "resuming replace_disk_at_cursor error must preserve existing intent_*.img"
         );
+
+        reactor.cancel_and_drain();
+    }
+
+    #[test]
+    fn replace_parity_with_larger_spare_updates_usable_bytes_and_preserves_data_size() {
+        let fx = create_gpt_fixture_sized("rep_cap_upgrade", "reppool", 4 << 20, 16 << 10);
+        let (state, exe, reactor, channel, mut doorbell_buf) = make_state(&fx);
+        let initial_cover = state.boot.parity_cover;
+        assert_eq!(initial_cover, 1 << 20);
+
+        let run_replace = |state: &Rc<CoordState>,
+                           exe: &Rc<smol::LocalExecutor<'static>>,
+                           reactor: &UringReactor,
+                           channel: &Arc<DoorbellChannel<CoordMsg>>,
+                           doorbell_buf: &mut Box<u64>,
+                           disk: &str,
+                           spare_path: PathBuf,
+                           expected_payload_uuid: Option<PayloadPartUuid>,
+                           expected_meta_uuid: Option<MetaPartUuid>,
+                           resuming: bool| {
+            let resolved = state.resolve(disk).unwrap();
+            let backing = open_exclusive_backing::<ReadWrite>(&spare_path).unwrap();
+            let target = VerifiedTarget::for_existing_member(spare_path.clone(), backing).unwrap();
+            assert!(state.jobs.try_begin(&state.jobs.rebuild).is_some());
+            let job = ReplaceJob::new(
+                Rc::clone(state),
+                ReplaceParams {
+                    disk: disk.into(),
+                    resolved,
+                    spare_path_buf: spare_path,
+                    self_replace: false,
+                    start_granule: 0,
+                    recompute_regions: Vec::new(),
+                    expected_payload_uuid,
+                    expected_meta_uuid,
+                    target_intent_part_uuid: None,
+                    resuming,
+                },
+            )
+            .unwrap();
+            let (acc_tx, acc_rx) = mpsc::channel();
+            exe.spawn(async move {
+                job.run(target, move |r| {
+                    let _ = acc_tx.send(r);
+                })
+                .await;
+            })
+            .detach();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut accepted = false;
+            loop {
+                assert!(Instant::now() < deadline, "replace {disk} timed out");
+                while exe.try_tick() {}
+                if !accepted && let Ok(res) = acc_rx.try_recv() {
+                    res.unwrap_or_else(|e| panic!("replace {disk} rejected: {e}"));
+                    accepted = true;
+                }
+                if accepted && !state.jobs.rebuild.running() {
+                    break;
+                }
+                if reactor.submit_and_drain().unwrap() {
+                    reactor
+                        .arm_doorbell(
+                            channel.eventfd_raw(),
+                            &mut **doorbell_buf as *mut u64 as *mut u8,
+                        )
+                        .unwrap();
+                }
+            }
+            while exe.try_tick() {}
+            let completed = state
+                .peek
+                .array_status()
+                .last_job(OpKind::Rebuild)
+                .cloned()
+                .expect("completed rebuild");
+            assert_eq!(completed.terminal, JobTerminalState::Succeeded);
+        };
+
+        // 1. Replace failed parity-0 (1 MiB usable) with an 8 MiB fresh spare (5 MiB usable).
+        state.core.fail_disk(DiskRef::Parity(0));
+        let bigger_parity = fx._dir.path().join("p0_bigger.img");
+        make_sparse(&bigger_parity, 8 << 20);
+        run_replace(
+            &state,
+            &exe,
+            &reactor,
+            &channel,
+            &mut doorbell_buf,
+            "parity-0",
+            bigger_parity.clone(),
+            None,
+            None,
+            false,
+        );
+
+        let sp_layout = find_member_gpt_layout(&bigger_parity)
+            .unwrap()
+            .expect("bigger parity GPT layout");
+        assert_eq!(sp_layout.payload_len, 5 << 20);
+        let (doc_after_p, _) = state.config.current();
+        doc_after_p
+            .validate()
+            .expect("upgraded parity meta must validate");
+        let p0_meta = doc_after_p
+            .members_of(MemberRole::Parity)
+            .next()
+            .expect("parity-0");
+        assert_eq!(p0_meta.part_uuid, sp_layout.payload_part_uuid);
+        assert_eq!(p0_meta.usable_bytes, 5 << 20);
+        assert!(p0_meta.usable_bytes > initial_cover);
+
+        // 2. Replacing failed parity-0 with a reused GPT carrying a 512-ragged
+        //    payload `(6 MiB + 512 B)` on a 4096-aligned pool commits `6 MiB`
+        //    (aligned down to `io_align`, never invalidating `ArrayMeta::validate`).
+        {
+            use crate::disk::gpt::{
+                FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID_BYTES, GptPartition,
+                generate_gpt_uuid, guid_to_gpt_bytes, write_gpt_layout,
+            };
+
+            state.core.fail_disk(DiskRef::Parity(0));
+            let ragged_parity = fx._dir.path().join("p0_ragged.img");
+            let dev_len = 10u64 << 20;
+            let lbs = 512u64;
+            make_sparse(&ragged_parity, dev_len);
+            let ragged_pu = PayloadPartUuid::try_from(generate_guid().unwrap()).unwrap();
+            let ragged_mu = MetaPartUuid::try_from(generate_guid().unwrap()).unwrap();
+            let p_off = 1u64 << 20;
+            let p_len = (6u64 << 20) + 512;
+            let m_off = 8u64 << 20;
+            let m_len = 1u64 << 20;
+            {
+                let f = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&ragged_parity)
+                    .unwrap();
+                write_gpt_layout(
+                    &f,
+                    dev_len,
+                    lbs,
+                    generate_gpt_uuid().unwrap(),
+                    &[
+                        GptPartition {
+                            part_num: 1,
+                            type_guid: FERRAID_PARITY_TYPE_GUID_BYTES,
+                            part_uuid: guid_to_gpt_bytes(ragged_pu.as_guid()),
+                            first_lba: p_off / lbs,
+                            last_lba: (p_off + p_len) / lbs - 1,
+                            attributes: 0,
+                            name: "ferraid-parity".into(),
+                        },
+                        GptPartition {
+                            part_num: 2,
+                            type_guid: FERRAID_META_TYPE_GUID_BYTES,
+                            part_uuid: guid_to_gpt_bytes(ragged_mu.as_guid()),
+                            first_lba: m_off / lbs,
+                            last_lba: (m_off + m_len) / lbs - 1,
+                            attributes: 0,
+                            name: "ferraid-meta".into(),
+                        },
+                    ],
+                )
+                .unwrap();
+                f.sync_all().unwrap();
+            }
+            run_replace(
+                &state,
+                &exe,
+                &reactor,
+                &channel,
+                &mut doorbell_buf,
+                "parity-0",
+                ragged_parity.clone(),
+                Some(ragged_pu),
+                Some(ragged_mu),
+                true,
+            );
+            let (doc_ragged, _) = state.config.current();
+            doc_ragged
+                .validate()
+                .expect("aligned ragged parity meta must validate");
+            let p0_ragged = doc_ragged
+                .members_of(MemberRole::Parity)
+                .next()
+                .expect("parity-0");
+            assert_eq!(p0_ragged.part_uuid, ragged_pu);
+            assert_eq!(p0_ragged.usable_bytes, 6 << 20);
+        }
+
+        // 3. Replacing failed data-0 (1 MiB usable) with an 8 MiB spare MUST
+        //    keep `data-0.usable_bytes == 1 MiB` (live vdev size invariant).
+        state.core.fail_disk(DiskRef::Data(0));
+        let bigger_data = fx._dir.path().join("d0_bigger.img");
+        make_sparse(&bigger_data, 8 << 20);
+        run_replace(
+            &state,
+            &exe,
+            &reactor,
+            &channel,
+            &mut doorbell_buf,
+            "data-0",
+            bigger_data,
+            None,
+            None,
+            false,
+        );
+        let (doc_after_d, _) = state.config.current();
+        doc_after_d
+            .validate()
+            .expect("data replace meta must validate");
+        let d0_meta = doc_after_d
+            .members_of(MemberRole::Data)
+            .next()
+            .expect("data-0");
+        assert_eq!(d0_meta.usable_bytes, initial_cover);
 
         reactor.cancel_and_drain();
     }

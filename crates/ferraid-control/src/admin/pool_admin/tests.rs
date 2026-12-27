@@ -2938,3 +2938,139 @@ fn allocate_data_slots_exhaustion_rename_same_name_noop_and_wipe_zero_error() {
         "expected no-authenticated-metadata refusal, got: {wipe_err:#}"
     );
 }
+
+#[test]
+fn add_data_disks_force_refuses_active_members_on_host_and_parity_placement() {
+    use crate::admin::op::{LocalPoolTarget, OfflineOp};
+    use ferraid_datapath::disk::planner::PlanError;
+
+    for placement in [ConfigPlacement::Host, ConfigPlacement::Parity] {
+        let dir = tempdir();
+        let pools_dir = dir.path().join("pools");
+        let run_dir = dir.path().join("run");
+        let d0 = dir.path().join("d0.img");
+        let p0 = dir.path().join("p0.img");
+        make_disk(&d0, DISK_LEN);
+        make_disk(&p0, DISK_LEN);
+
+        let created = format_pool_with_options(
+            "guardadd",
+            std::slice::from_ref(&d0),
+            std::slice::from_ref(&p0),
+            GRANULE,
+            REGION,
+            &CreateOptions {
+                config_placement: placement,
+                data_init: DataInitMode::Fresh,
+                host_config_dirs: vec![pools_dir.clone()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let d0_sha_before: [u8; 32] = Sha256::digest(std::fs::read(&d0).unwrap()).into();
+        let p0_sha_before: [u8; 32] = Sha256::digest(std::fs::read(&p0).unwrap()).into();
+
+        // For Parity placement, pass only `p0` as `member_devices` (simulating
+        // auto-scan which only discovers P2-bearing parity disks, never data disks).
+        // For Host placement, pass empty `member_devices = &[]` (matching `locate_offline_members`).
+        let member_devices: Vec<PathBuf> = match placement {
+            ConfigPlacement::Host => Vec::new(),
+            ConfigPlacement::Parity => vec![p0.clone()],
+            ConfigPlacement::All => unreachable!(),
+        };
+
+        let opts = AddOptions {
+            data_init: DataInitMode::Fresh,
+            force: true,
+            host_config_dirs: vec![pools_dir.clone()],
+            intent_log_dir: None,
+            run_dir: Some(run_dir.clone()),
+        };
+
+        // 1. Targeting active `data-0` with `--force` and omitted data member must be
+        //    unconditionally refused in BOTH `preview()` and `apply()`.
+        let op_d0 = AddDisksOp {
+            target: LocalPoolTarget {
+                pool: "guardadd",
+                member_devices: &member_devices,
+                host_config_dirs: &opts.host_config_dirs,
+                run_dir: opts.run_dir.as_deref(),
+            },
+            new_data: std::slice::from_ref(&d0),
+            opts: &opts,
+        };
+        let prev_err = op_d0
+            .preview()
+            .expect_err("preview must refuse active data-0 even with --force");
+        assert!(
+            matches!(
+                prev_err.downcast_ref::<PlanError>(),
+                Some(PlanError::PreFlightFailed(msg)) if msg.contains("data-0")
+            ),
+            "{placement:?}: expected PreFlightFailed naming data-0 in preview, got: {prev_err:#}"
+        );
+        let apply_err = op_d0
+            .apply(None)
+            .err()
+            .expect("apply must refuse active data-0 even with --force");
+        assert!(
+            matches!(
+                apply_err.downcast_ref::<PlanError>(),
+                Some(PlanError::PreFlightFailed(msg)) if msg.contains("data-0")
+            ),
+            "{placement:?}: expected PreFlightFailed naming data-0 in apply, got: {apply_err:#}"
+        );
+
+        // 2. On Host placement with empty `member_devices`, targeting `parity-0`
+        //    with `--force` must also be refused in BOTH `preview()` and `apply()`.
+        if placement == ConfigPlacement::Host {
+            let op_p0 = AddDisksOp {
+                target: LocalPoolTarget {
+                    pool: "guardadd",
+                    member_devices: &[],
+                    host_config_dirs: &opts.host_config_dirs,
+                    run_dir: opts.run_dir.as_deref(),
+                },
+                new_data: std::slice::from_ref(&p0),
+                opts: &opts,
+            };
+            let prev_p0_err = op_p0
+                .preview()
+                .expect_err("preview must refuse active parity-0 even with --force");
+            assert!(
+                matches!(
+                    prev_p0_err.downcast_ref::<PlanError>(),
+                    Some(PlanError::PreFlightFailed(msg)) if msg.contains("parity-0")
+                ),
+                "Host: expected PreFlightFailed naming parity-0 in preview, got: {prev_p0_err:#}"
+            );
+            let apply_p0_err = op_p0
+                .apply(None)
+                .err()
+                .expect("apply must refuse active parity-0 even with --force");
+            assert!(
+                matches!(
+                    apply_p0_err.downcast_ref::<PlanError>(),
+                    Some(PlanError::PreFlightFailed(msg)) if msg.contains("parity-0")
+                ),
+                "Host: expected PreFlightFailed naming parity-0 in apply, got: {apply_p0_err:#}"
+            );
+        }
+
+        // Neither member disk was modified, and config seqno stayed at 1.
+        assert_eq!(
+            Sha256::digest(std::fs::read(&d0).unwrap()).as_slice(),
+            &d0_sha_before,
+            "{placement:?}: refused add --force must not touch data-0 bytes"
+        );
+        assert_eq!(
+            Sha256::digest(std::fs::read(&p0).unwrap()).as_slice(),
+            &p0_sha_before,
+            "{placement:?}: refused add --force must not touch parity-0 bytes"
+        );
+        let cfg_path = host_config_path(&pools_dir.join(created.array_guid.to_hex()));
+        let env = read_verified_config_img(&cfg_path).unwrap();
+        assert_eq!(env.seqno, 1);
+    }
+}

@@ -19,24 +19,20 @@ use crate::render::{
 
 use super::{fetch_status_watch, poll_interval};
 
-/// Single canonical exit-class mapping for completed background jobs (`P1-11`).
+/// Single canonical exit-class mapping for completed background jobs:
 ///
-/// - `Succeeded`: `Attention` (2) if verify mismatches, rebuild read errors, or
-///   unrecoverable recovery granules occurred; otherwise `Ok` (0).
-/// - `Cancelled` | `Interrupted`: `Attention` (2).
 /// - `Failed { .. }`: `Error` (1).
+/// - Any attention-worthy completion ([`CompletedJob::is_attention_worthy`]:
+///   `Cancelled`, `Interrupted`, verify mismatches, rebuild read errors, or
+///   unrecoverable recovery granules): `Attention` (2).
+/// - Clean `Succeeded`: `Ok` (0).
 pub(super) fn classify_completed_job(job: &CompletedJob) -> ExitClass {
-    match &job.terminal {
-        JobTerminalState::Failed { .. } => ExitClass::Error,
-        JobTerminalState::Cancelled | JobTerminalState::Interrupted => ExitClass::Attention,
-        JobTerminalState::Succeeded => match &job.outcome {
-            JobOutcome::Verify { report } if report.mismatched_granules > 0 => ExitClass::Attention,
-            JobOutcome::Rebuild { report, .. } if report.read_errors > 0 => ExitClass::Attention,
-            JobOutcome::Recovery { report } if report.unrecoverable_granules > 0 => {
-                ExitClass::Attention
-            }
-            _ => ExitClass::Ok,
-        },
+    if job.is_failed() {
+        ExitClass::Error
+    } else if job.is_attention_worthy() {
+        ExitClass::Attention
+    } else {
+        ExitClass::Ok
     }
 }
 

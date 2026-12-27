@@ -3044,18 +3044,18 @@ fn sim_assemble_for_daemon_and_resume_candidates() {
             continue;
         }
 
-        // Check degraded gate (mirrors resolve.rs exact Data-then-Parity check).
+        // Check degraded gate (mirrors resolve.rs exact Data-then-Parity check:
+        // already-committed `MemberState::Failed` members assemble without
+        // `--allow-degraded`; only newly absent `MemberState::Ok` members require it).
         let mut expected_degraded: Option<(&'static str, &'static str)> = None;
         for (i, m) in win_meta.members.iter().enumerate() {
-            if m.role() == MemberRole::Data {
-                if m.state == MemberState::Failed && !allow_degraded {
-                    expected_degraded = Some(("data", "marked failed"));
-                    break;
-                }
-                if m.state == MemberState::Ok && members_fx[i].omitted && !allow_degraded {
-                    expected_degraded = Some(("data", "missing"));
-                    break;
-                }
+            if m.role() == MemberRole::Data
+                && m.state == MemberState::Ok
+                && members_fx[i].omitted
+                && !allow_degraded
+            {
+                expected_degraded = Some(("data", "missing"));
+                break;
             }
         }
         if expected_degraded.is_none() {
@@ -3680,6 +3680,129 @@ fn phase2_open_pool_locked_failure_rolls_back_newly_created_config_img() {
     assert_eq!(
         classify_pool_locality(pool_guid, &[host_b]),
         PoolLocality::Foreign
+    );
+    reactor.cancel_and_drain();
+}
+
+#[test]
+fn assemble_allows_committed_failed_data_without_allow_degraded_and_rejects_absent_ok() {
+    let dir = tempdir();
+    let host_dir = dir.path().join("host");
+    let d0 = dir.path().join("d0.img");
+    let d1 = dir.path().join("d1.img");
+    let p0 = dir.path().join("p0.img");
+
+    let pool_guid = PoolGuid::from_bytes([0xC7; 16]).unwrap();
+    let (d0_pu, d0_mu, d0_len, d0_p2) =
+        write_member_gpt(&d0, MemberRole::Data, "data-0", "faildata", true);
+    let (d1_pu, d1_mu, d1_len, _) =
+        write_member_gpt(&d1, MemberRole::Data, "data-1", "faildata", true);
+    let (p0_pu, p0_mu, p0_len, p0_p2) =
+        write_member_gpt(&p0, MemberRole::Parity, "parity-0", "faildata", true);
+
+    let meta = ArrayMeta {
+        format_version: ARRAY_META_FORMAT_VERSION,
+        config_placement: ConfigPlacement::All,
+        array_guid: pool_guid,
+        array_name: PoolName::new("faildata").unwrap(),
+        granule_size: 4096,
+        region_size: 65536,
+        io_align: DEFAULT_IO_ALIGN,
+        expected_host_replicas: 1,
+        members: vec![
+            MemberMeta::new_data(
+                PayloadPartUuid::try_from(d0_pu).unwrap(),
+                DataSlot::new(0).unwrap(),
+                MemberState::Ok,
+                align_down(d0_len, 4096),
+                MetaPartUuid::try_new(d0_mu),
+            ),
+            MemberMeta::new_data(
+                PayloadPartUuid::try_from(d1_pu).unwrap(),
+                DataSlot::new(1).unwrap(),
+                MemberState::Failed,
+                align_down(d1_len, 4096),
+                MetaPartUuid::try_new(d1_mu),
+            ),
+            MemberMeta::new_parity(
+                PayloadPartUuid::try_from(p0_pu).unwrap(),
+                ParityKind::P,
+                MemberState::Ok,
+                align_down(p0_len, 4096),
+                0,
+                MetaPartUuid::try_new(p0_mu),
+                None,
+            ),
+        ],
+        lineage: Vec::new(),
+    };
+
+    let (d0_p2_path, d0_p2_off, d0_p2_len) = d0_p2.unwrap();
+    let (p0_p2_path, p0_p2_off, p0_p2_len) = p0_p2.unwrap();
+    let cfg_path = host_config_path(&host_dir.join(pool_guid.to_hex()));
+    create_or_ensure_config_img(&cfg_path).unwrap();
+    smol::block_on(ConfigMirror::format(
+        vec![
+            (
+                FileDev::open(&d0_p2_path, true)
+                    .unwrap()
+                    .slice(d0_p2_off, d0_p2_len)
+                    .unwrap(),
+                ReplicaId::Disk(MetaPartUuid::try_from(d0_mu).unwrap()),
+            ),
+            (
+                FileDev::open(&p0_p2_path, true)
+                    .unwrap()
+                    .slice(p0_p2_off, p0_p2_len)
+                    .unwrap(),
+                ReplicaId::Disk(MetaPartUuid::try_from(p0_mu).unwrap()),
+            ),
+            (FileDev::open(&cfg_path, true).unwrap(), ReplicaId::Host(0)),
+        ],
+        meta,
+    ))
+    .unwrap();
+
+    let reactor = Rc::new(UringReactor::new(16).unwrap());
+    let mut opts = OpenPoolOptions::for_pool("faildata");
+    opts.host_config_dirs = vec![host_dir];
+    opts.allow_degraded = false;
+    opts.auto_scan_when_empty = false;
+
+    // 1. Committed `MemberState::Failed` data disk PRESENT assembles without `--allow-degraded`.
+    {
+        let asm = assemble_for_daemon(&[d0.clone(), d1.clone(), p0.clone()], &opts, &reactor)
+            .expect("present committed-Failed data disk must assemble without --allow-degraded");
+        assert_eq!(asm.data.len(), 2);
+        assert_eq!(asm.data[1].member.state, MemberState::Failed);
+        assert!(asm.data[1].dev.is_some());
+        assert!(!asm.data[1].absent_ok);
+    }
+
+    // 2. Committed `MemberState::Failed` data disk ABSENT also assembles without `--allow-degraded`.
+    {
+        let asm = assemble_for_daemon(&[d0.clone(), p0.clone()], &opts, &reactor)
+            .expect("absent committed-Failed data disk must assemble without --allow-degraded");
+        assert_eq!(asm.data.len(), 2);
+        assert_eq!(asm.data[1].member.state, MemberState::Failed);
+        assert!(asm.data[1].dev.is_none());
+        assert!(!asm.data[1].absent_ok);
+    }
+
+    // 3. Newly absent `MemberState::Ok` data disk (`d0` omitted) STILL requires `--allow-degraded`.
+    let err = assemble_for_daemon(&[d1, p0], &opts, &reactor)
+        .err()
+        .expect("missing Ok data disk without --allow-degraded must fail");
+    assert!(
+        matches!(
+            err.downcast_ref::<AssembleError>(),
+            Some(AssembleError::DegradedRequiresFlag {
+                role: "data",
+                reason: "missing",
+                ..
+            })
+        ),
+        "expected DegradedRequiresFlag(data, missing), got: {err:#}"
     );
     reactor.cancel_and_drain();
 }

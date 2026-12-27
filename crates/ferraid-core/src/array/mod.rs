@@ -654,14 +654,39 @@ impl<D: BlockDev> ArrayCore<D> {
         {
             return Err(ArrayError::Geometry("unsupported array io_align"));
         }
-        for m_align in data_members
+        for (m_len, m_align, has_live_dev) in data_members
             .iter()
-            .map(DataMemberInit::io_align)
-            .chain(parity_members.iter().map(ParityMemberInit::io_align))
+            .map(|m| {
+                (
+                    m.len_bytes(),
+                    m.io_align(),
+                    matches!(
+                        m,
+                        DataMemberInit::Healthy { .. } | DataMemberInit::FailedForRecovery { .. }
+                    ),
+                )
+            })
+            .chain(parity_members.iter().map(|m| {
+                (
+                    m.len_bytes(),
+                    m.io_align(),
+                    matches!(m, ParityMemberInit::Healthy { .. }),
+                )
+            }))
         {
             if !m_align.is_power_of_two() || m_align < MIN_IO_ALIGN || m_align > io_align {
                 return Err(ArrayError::Geometry(
                     "member io_align invalid or exceeds array io_align",
+                ));
+            }
+            let req_len_align = if has_live_dev {
+                u64::from(m_align)
+            } else {
+                u64::from(MIN_IO_ALIGN)
+            };
+            if m_len == 0 || !m_len.is_multiple_of(req_len_align) {
+                return Err(ArrayError::Geometry(
+                    "member length is zero or not aligned to member io_align",
                 ));
             }
         }
@@ -798,7 +823,7 @@ impl<D: BlockDev> ArrayCore<D> {
     }
 
     /// Byte length of the codeword at `granule` (clamped to `parity_cover` on
-    /// the final partial granule). Always non-zero, even, and a multiple of
+    /// the final partial granule). Always non-zero and a multiple of
     /// `io_align` for `granule < parity_cover.div_ceil(granule_size)`.
     pub(super) fn granule_span(&self, granule: u64) -> usize {
         let g = self.layout.granule_size();
@@ -3688,6 +3713,92 @@ mod tests {
                 ArrayError::Geometry("replacement device io_align exceeds array io_align")
             ),
             "unexpected error: {err:?}"
+        );
+
+        // Step 6: Live member whose length is not aligned to its own io_align
+        // (e.g. 512-ragged 4Kn device) is rejected at ArrayCore::new and
+        // replace_disk_at_cursor, preventing unaligned O_DIRECT tail reads.
+        struct RaggedLenDev {
+            inner: MemDev,
+            len: u64,
+            align: u32,
+        }
+        impl BlockDev for RaggedLenDev {
+            fn len_bytes(&self) -> u64 {
+                self.len
+            }
+            fn io_align(&self) -> u32 {
+                self.align
+            }
+            async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
+                self.inner.read_at(off, buf).await
+            }
+            async fn write_at(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
+                self.inner.write_at(off, buf).await
+            }
+            async fn flush(&self) -> DevResult<()> {
+                self.inner.flush().await
+            }
+        }
+        let bad_4k_data = RaggedLenDev {
+            inner: MemDev::with_align((granule + 4096) as usize, 4096),
+            len: granule + 512,
+            align: 4096,
+        };
+        let p0_wrapped = RaggedLenDev {
+            inner: MemDev::with_align(p0_len as usize, 4096),
+            len: p0_len,
+            align: 4096,
+        };
+        let i_bad = RaggedLenDev {
+            inner: MemDev::with_align(ilen, 4096),
+            len: ilen as u64,
+            align: 4096,
+        };
+        let log_bad = smol::block_on(IntentLog::create(
+            i_bad,
+            IntentParams::new([0x42; 16], [0x51; 16], region, 2),
+        ))
+        .unwrap();
+        let bad_err = ArrayCore::new(
+            ArrayLayout::new(granule, region, 1, 1).unwrap(),
+            4096,
+            vec![DataMemberInit::Healthy {
+                slot: DataSlot::new(0).unwrap(),
+                dev: bad_4k_data,
+            }],
+            vec![ParityMemberInit::Healthy {
+                kind: ParityKind::P,
+                dev: p0_wrapped,
+                intent: log_bad,
+            }],
+        )
+        .err()
+        .expect("unaligned 4Kn live member must be rejected");
+        assert!(
+            matches!(
+                bad_err,
+                ArrayError::Geometry("member length is zero or not aligned to member io_align")
+            ),
+            "unexpected unaligned 4Kn member error: {bad_err:?}"
+        );
+
+        // Replacing a 512-ragged data disk in a 4Kn-aligned array with a 4Kn spare
+        // is also rejected because the fixed logical vdev length is not 4Kn-aligned.
+        deg.fail_disk(DiskRef::Data(0));
+        let ragged_replace_err = deg
+            .replace_disk(
+                DiskRef::Data(0),
+                MemDev::with_align((granule + 4096) as usize, 4096),
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                ragged_replace_err,
+                ArrayError::Geometry("data member length is not aligned to replacement io_align")
+            ),
+            "unexpected ragged data 4Kn replace error: {ragged_replace_err:?}"
         );
     }
 

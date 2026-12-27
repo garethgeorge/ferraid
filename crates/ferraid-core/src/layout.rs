@@ -185,15 +185,16 @@ impl ArrayLayout {
 
     /// Minimum parity-disk length required to protect data disks of the given
     /// lengths when clamping the final partial granule to `io_align`: the
-    /// largest data length rounded up to `io_align.max(2)` (since `ParityCode`
-    /// only requires non-zero even shard lengths). `io_align` must be a power
-    /// of two (or 0/1, which clamps to 2). Returns 0 for an empty set.
+    /// largest data length rounded up to `io_align.max(1)` (`ParityCode`
+    /// operates bytewise and accepts any non-zero shard length). `io_align`
+    /// must be a power of two (or 0, which clamps to 1). Returns 0 for an empty
+    /// set.
     pub fn required_parity_len_aligned(
         &self,
         data_lens: impl IntoIterator<Item = u64>,
         io_align: u64,
     ) -> u64 {
-        let align = io_align.max(2);
+        let align = io_align.max(1);
         debug_assert!(
             align.is_power_of_two(),
             "io_align must be a power of two (got {io_align})"
@@ -320,9 +321,9 @@ mod tests {
             l.required_parity_len_aligned([65_536 + 512], 4096),
             65_536 + 4096
         );
-        // Small io_align (0 or 1) clamps to even minimum of 2 bytes.
-        assert_eq!(l.required_parity_len_aligned([1], 0), 2);
-        assert_eq!(l.required_parity_len_aligned([1], 1), 2);
+        // Zero io_align clamps to 1 byte (bytewise GF(2^8) parity).
+        assert_eq!(l.required_parity_len_aligned([1], 0), 1);
+        assert_eq!(l.required_parity_len_aligned([1], 1), 1);
         assert_eq!(l.required_parity_len_aligned([3], 2), 4);
         // Empty set -> zero.
         assert_eq!(l.required_parity_len_aligned([], 4096), 0);

@@ -855,32 +855,32 @@ pub fn assemble_for_daemon(
     let mut data: Vec<MemberDisk<UringDev>> = Vec::new();
     for m in opened.meta.members_of(MemberRole::Data) {
         match (m.state, opened.present.remove(&m.part_uuid.as_guid())) {
-            (MemberState::Ok, Some(rc)) => data.push(build_present_member(m, rc)?),
-            (MemberState::Failed, Some(rc)) if opts.allow_degraded => {
+            (MemberState::Ok, Some(rc)) | (MemberState::Failed, Some(rc)) => {
+                if m.state == MemberState::Failed {
+                    log::warn!(
+                        "data member {} ({}) is marked failed; attaching it held failed \
+                         (reads reconstruct via parity) — `replace`/`reattach` it to restore redundancy",
+                        m.label(),
+                        m.part_uuid
+                    );
+                }
+                data.push(build_present_member(m, rc)?);
+            }
+            (MemberState::Failed, None) => {
                 log::warn!(
-                    "data member {} ({}) is marked failed; attaching it held failed \
-                     (reads reconstruct via parity) — `replace`/`reattach` it to restore redundancy",
+                    "data member {} ({}) is failed and absent; keeping slot absent held failed",
                     m.label(),
                     m.part_uuid
                 );
-                data.push(build_present_member(m, rc)?);
+                data.push(absent_member(m, m.usable_bytes, false));
             }
-            (_, None) if opts.allow_degraded => {
+            (MemberState::Ok, None) if opts.allow_degraded => {
                 log::warn!(
                     "data member {} ({}) is absent; keeping slot absent held failed",
                     m.label(),
                     m.part_uuid
                 );
-                data.push(absent_member(m, m.usable_bytes, m.state == MemberState::Ok));
-            }
-            (MemberState::Failed, _) => {
-                return Err(AssembleError::DegradedRequiresFlag {
-                    role: "data",
-                    label: m.label(),
-                    part_uuid: m.part_uuid,
-                    reason: "marked failed",
-                }
-                .into());
+                data.push(absent_member(m, m.usable_bytes, true));
             }
             (MemberState::Ok, None) => {
                 return Err(AssembleError::DegradedRequiresFlag {

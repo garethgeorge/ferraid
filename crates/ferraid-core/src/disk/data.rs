@@ -634,6 +634,11 @@ impl<D: BlockDev> DataDiskManager<D> {
             return self.read_pinned(install_gen, dev, off, buf).await;
         }
         if avail > 0 {
+            debug_assert!(
+                avail.is_multiple_of(self.io_align.get() as usize),
+                "zero-extended read tail {avail} must align to member io_align {}",
+                self.io_align.get()
+            );
             buf.set_len(avail);
             let res = self.read_pinned(install_gen, dev, off, buf).await;
             buf.set_len(want);

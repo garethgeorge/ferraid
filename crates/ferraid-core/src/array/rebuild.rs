@@ -123,6 +123,16 @@ impl<D: BlockDev> ArrayCore<D> {
                 "replacement device io_align exceeds array io_align",
             ));
         }
+        if !new_dev.len_bytes().is_multiple_of(u64::from(dev_align)) {
+            return Err(ArrayError::Geometry(
+                "replacement device length is not aligned to its io_align",
+            ));
+        }
+        if matches!(disk, DiskRef::Data(_)) && !m.len().is_multiple_of(u64::from(dev_align)) {
+            return Err(ArrayError::Geometry(
+                "data member length is not aligned to replacement io_align",
+            ));
+        }
         let required = match disk {
             DiskRef::Data(_) => m.len(),
             DiskRef::Parity(_) => self.parity_cover,

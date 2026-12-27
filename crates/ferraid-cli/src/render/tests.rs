@@ -1574,6 +1574,50 @@ fn status_retired_vs_active_errors_badge_warnings_and_exit_codes() {
             duration_ms: 10,
             finished_at_unix_ms: 0,
         },
+        CompletedJob {
+            boot_id: 1,
+            job_id: 4,
+            outcome: JobOutcome::Scrub {
+                report: ferraid_core::array::ScrubReport {
+                    progress: Progress {
+                        kind: OpKind::Scrub,
+                        unit: OpUnit::Granules,
+                        cursor: 3,
+                        total: 10,
+                        done: false,
+                    },
+                    clean: 3,
+                    repaired_parity: 0,
+                    repairs: Default::default(),
+                    aborted: true,
+                },
+            },
+            terminal: JobTerminalState::Cancelled,
+            duration_ms: 15,
+            finished_at_unix_ms: 0,
+        },
+        CompletedJob {
+            boot_id: 1,
+            job_id: 5,
+            outcome: JobOutcome::Rebuild {
+                disk: "data-1".into(),
+                dev_path: "/dev/sde".into(),
+                report: ferraid_core::array::RebuildReport {
+                    target: DiskRef::Data(1),
+                    progress: Progress {
+                        kind: OpKind::Rebuild,
+                        unit: OpUnit::Granules,
+                        cursor: 10,
+                        total: 10,
+                        done: true,
+                    },
+                    read_errors: 2,
+                },
+            },
+            terminal: JobTerminalState::Succeeded,
+            duration_ms: 25,
+            finished_at_unix_ms: 0,
+        },
     ];
     let (multi_plain, multi_out) =
         format_status_styled(&wrap_info(multi), sock, RenderStyle::PLAIN);
@@ -1588,6 +1632,8 @@ fn status_retired_vs_active_errors_badge_warnings_and_exit_codes() {
         "last verify found 2 mismatched granule(s)",
         "last recovery left 4 unrecoverable granule(s)",
         "last intent-settle failed: intent flush EIO",
+        "last scrub cancelled before completion",
+        "last rebuild encountered 2 survivor read error(s)",
     ] {
         assert!(
             multi_plain.contains(needle),

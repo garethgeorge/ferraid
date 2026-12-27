@@ -56,7 +56,7 @@
 
 | Component & Canonical Path | Purpose / When to Use | Anti-Pattern / Forbidden Alternative |
 |---|---|---|
-| `inspect_backing`, `assess_target_policy`, `TargetAssessment`, `VerifiedTarget`, `ensure_unmounted_and_unheld` (`crates/ferraid-datapath/src/disk/preflight.rs`) | Single-probe signature/mount/holder inspection and Role×Signature policy matrix | Ad-hoc signature probing or bypassing mount/holder checks with `--force` |
+| `inspect_backing`, `assess_target_policy`, `TargetAssessment`, `VerifiedTarget`, `ensure_unmounted_and_unheld`, `ensure_not_pool_member` (`crates/ferraid-datapath/src/disk/preflight.rs`) | Single-probe signature/mount/holder inspection, Role×Signature policy matrix, and unconditional active-member UUID wipe guard | Ad-hoc signature probing or bypassing mount/holder/active-member checks with `--force` |
 | `fingerprint_plan`, `verify_stateless_plan`, `check_confirmations`, `PlanError` (`crates/ferraid-datapath/src/disk/planner.rs`) | Stateless XXH3-128 anti-TOCTOU CAS and confirmation flag validation | Server-side plan sessions; checking confirmations before `StalePlan`; hashing fresh UUIDs |
 | `OfflineOp`, `verify_plan_and_outcomes` (`crates/ferraid-control/src/admin/op.rs`) | Uniform `preview() -> confirm -> apply(Some(&plan))` trait for offline mutating verbs | Mutating disk/config outside `PoolLockGuard` + `ExclusiveBacking` |
 | `WireRequest`, `WireResponse`, `RpcRequest`, `RpcResponse`, `RpcErrorCode`, `ConflictReason`, `PlanAction`, `ActionPlan`, `ConfirmFlags` (`crates/ferraid-proto/src/rpc.rs`) | Versioned pure NDJSON wire contract and online `PreviewPlan -> Execute` schemas | Adding offline actions to `PlanAction` or skipping pre-decode `WireHeader` version check |

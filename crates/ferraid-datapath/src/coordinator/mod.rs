@@ -148,6 +148,7 @@ pub(crate) struct BootContext {
     pub(crate) parity_cover: u64,
     pub(crate) scrub_total_granules: u64,
     pub(crate) read_only: bool,
+    pub(crate) read_only_was_clean: bool,
     pub(crate) intent_log_dir: PathBuf,
     pub(crate) external_intent_policy: ferraid_core::array::ExternalIntentErrorPolicy,
     pub(crate) rebuild_checkpoint_bytes: u64,
@@ -730,7 +731,7 @@ fn run(
     let granule_size = boot.core.layout().granule_size();
     let region_size = boot.core.layout().region_size();
     let read_only = boot.boot_ctx.read_only;
-    let read_only_was_clean = boot.read_only_was_clean;
+    let read_only_was_clean = boot.boot_ctx.read_only_was_clean;
     let resume_rebuild = boot.resume_rebuild;
     let started_at = boot.boot_ctx.started_at;
 

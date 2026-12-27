@@ -892,20 +892,11 @@ fn array_kill9_mid_parity_rebuild_recovers() {
     handle.stop().expect("final clean stop");
 }
 
-/// Group 1, DATA-member leg — non-degraded restart refusal after mid-rebuild
-/// crash (default boot requires all data disks present without `--allow-degraded`).
-///
-/// Same choreography with d1 (a DATA member) as the victim: `fail d1`,
-/// `replace d1`, `kill -9` mid-rebuild. Then a restart with the ORIGINAL
-/// devices FAILS: the completing commit never ran, so d1 is still a Failed
-/// data member and discovery refuses to assemble ("replace the failed data
-/// disk before starting"). The crashed `rebuild.state` checkpoint is still on disk
-/// (an offline scan sees it), so the operator CAN re-run replace after a
-/// start — but they cannot start with the original devices first. The other
-/// escape (offline `remove` of the failed data member, which changes N and
-/// forces a full parity resync — the data-loss trap) is already pinned
-/// end-to-end by `pool_cli::remove_end_to_end`, so it is not
-/// duplicated here.
+/// Group 1, DATA-member leg — non-degraded restart succeeds cleanly after a
+/// mid-rebuild crash when `data-1` is already durably committed `MemberState::Failed`
+/// (matching the parity leg so `ferraid@.service` / `UBLK_F_USER_RECOVERY` does
+/// not crash-loop), while omitting a healthy `MemberState::Ok` data disk without
+/// `--allow-degraded` is still refused.
 #[test]
 #[ignore]
 fn array_kill9_mid_data_rebuild_traps_restart() {
@@ -1000,16 +991,47 @@ fn array_kill9_mid_data_rebuild_traps_restart() {
     // re-opens the same devices.
     drop(lp);
 
-    // ---- Phase 2: restart with the ORIGINAL devices must FAIL --------------
-    // (`ArrayHandle` is not `Debug`, so map the Ok away before `expect_err`.)
+    // ---- Phase 2: restart with the ORIGINAL devices (without --allow-degraded)
+    //      MUST succeed because `data-1` is already committed Failed, keeping
+    //      `data-1` held Failed and preserving `rebuild.state` on disk. --------
+    let handle = rig.start().expect(
+        "restart with already-committed Failed data member must succeed without --allow-degraded",
+    );
+    let d1 = handle
+        .meta
+        .members
+        .iter()
+        .find(|m| m.label() == "data-1")
+        .expect("data-1 in config");
+    assert_eq!(d1.state, MemberState::Failed);
+    let snap = handle.status().expect("status after restart");
+    let d1_health = snap
+        .members
+        .iter()
+        .find(|m| m.dref == DiskRef::Data(1))
+        .map(|m| m.health);
+    assert_eq!(
+        d1_health,
+        Some(DiskHealth::Failed),
+        "data-1 must be held Failed after crash restart, got {d1_health:?}"
+    );
+    assert!(
+        rstate_path.exists(),
+        "rebuild.state must remain intact when spare is absent on restart"
+    );
+    handle.stop().expect("clean stop after degraded restart");
+
+    // ---- Phase 3: omitting healthy `MemberState::Ok` data-0 without
+    //      `--allow-degraded` MUST still fail closed. --------------------------
+    let missing_ok_devices = vec![rig.data_paths[1].clone(), rig.parity_paths[0].clone()];
     let err = rig
-        .start()
+        .start_with_devices(&missing_ok_devices)
         .map(|_| ())
-        .expect_err("assembly with a crashed-mid-rebuild failed data member must be refused");
+        .expect_err("missing Ok data-0 without --allow-degraded must be refused");
     let msg = format!("{err:#}");
     assert!(
-        msg.contains("is marked failed") && msg.contains("--allow-degraded"),
-        "the trap must name the failed-data-disk refusal, got: {msg}"
+        msg.contains("is missing") && msg.contains("--allow-degraded"),
+        "expected missing-Ok data refusal, got: {msg}"
     );
 }
 

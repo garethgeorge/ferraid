@@ -21,11 +21,12 @@ use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use ferraid_core::array::{ArrayError, OpKind, OpUnit, Progress, RecoveryReport};
+use ferraid_core::array::{ArrayError, DiskHealth, OpKind, OpUnit, Progress, RecoveryReport};
+use ferraid_core::disk_ref::DiskRef;
 use ferraid_proto::rpc::{JobAction, RpcErrorCode};
 use ferraid_proto::status::{
     CompletedJob, EventKind, JobHistory, JobOutcome, JobTerminalState, LiveJobSnapshot, OpProgress,
-    Severity, WindowedRate,
+    PoolWarning, Severity, WindowedRate,
 };
 
 use super::boot::{BootError, BootPhase, BootReadySender, MatchedResumeSpare, RecoveryOutcome};
@@ -886,6 +887,15 @@ impl CoordState {
         ready_tx: BootReadySender,
     ) {
         if read_only {
+            let dirty_regions = self.core.dirty_region_union().count_ones();
+            let has_degraded_data = self
+                .core
+                .health()
+                .into_iter()
+                .any(|(d, h)| matches!(d, DiskRef::Data(_)) && h != DiskHealth::Healthy);
+            if (!read_only_was_clean || dirty_regions > 0) && has_degraded_data {
+                log::warn!("{}", PoolWarning::ReadOnlyDirtyDegraded { dirty_regions });
+            }
             let report = RecoveryReport {
                 progress: Progress {
                     kind: OpKind::Recovery,

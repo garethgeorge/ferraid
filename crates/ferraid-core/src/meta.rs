@@ -1143,7 +1143,9 @@ pub enum MetaError {
     /// Two identifiers within the array share a UUID (across `array_guid`,
     /// member `part_uuid`, `meta_part_uuid`, and `intent_part_uuid`).
     DuplicateGuid(Guid),
-    /// A member's `usable_bytes` is zero or not 512-byte sector-aligned.
+    /// A member's `usable_bytes` is zero or not properly aligned (512-byte
+    /// sector-aligned for data members; pool `io_align`-aligned for parity
+    /// members).
     BadMemberUsable(PayloadPartUuid),
     /// Two members of the same role share a `GF(2^8)` slot.
     DuplicateMemberSlot(PayloadPartUuid),
@@ -1279,7 +1281,11 @@ impl ArrayMeta {
             {
                 return Err(MetaError::DuplicateGuid(meta_uuid.as_guid()));
             }
-            if m.usable_bytes == 0 || !m.usable_bytes.is_multiple_of(512) {
+            let req_align = match m.role() {
+                MemberRole::Data => u64::from(MIN_IO_ALIGN),
+                MemberRole::Parity => u64::from(self.io_align),
+            };
+            if m.usable_bytes == 0 || !m.usable_bytes.is_multiple_of(req_align) {
                 return Err(MetaError::BadMemberUsable(m.part_uuid));
             }
 
@@ -2145,12 +2151,19 @@ mod tests {
         ];
         assert_eq!(m.validate(), Ok(()));
 
-        // 512-byte aligned usable_bytes ok; 256-byte rejected.
+        // 512-byte aligned data usable_bytes ok (mixed 512e+4Kn); 256-byte rejected.
         m.members[0].usable_bytes = (1 << 20) + 512;
         assert_eq!(m.validate(), Ok(()));
         m.members[0].usable_bytes = (1 << 20) + 256;
         assert_eq!(m.validate(), Err(MetaError::BadMemberUsable(part_uuid(10))));
         m.members[0].usable_bytes = 1 << 20;
+
+        // Parity usable_bytes must align to pool io_align (4096), not just 512.
+        m.members[2].usable_bytes = (1 << 20) + 512;
+        assert_eq!(m.validate(), Err(MetaError::BadMemberUsable(part_uuid(12))));
+        m.members[2].usable_bytes = (1 << 20) + 4096;
+        assert_eq!(m.validate(), Ok(()));
+        m.members[2].usable_bytes = 1 << 20;
 
         // Duplicate slots rejected.
         m.members[1].role_spec = MemberRoleSpec::Data {

@@ -201,8 +201,9 @@ ferraid up tank --foreground     # run directly in the current terminal
 
 Useful runtime flags (shared by `up` and `serve`):
 
-- `--allow-degraded` — bring the pool online even when data or parity disks are
-  missing or failed.
+- `--allow-degraded` — bring the pool online even when `Ok` data or parity
+  disks are missing (already-committed `Failed` members start held-failed
+  without this flag).
 - `--read-only` — serve strictly read-only (zero metadata or intent-log writes).
 - `--device <PATH>` — repeatable explicit member paths (skips scanning).
 - `--scan-dir <DIR>` — override device scan directory (default: whole block
