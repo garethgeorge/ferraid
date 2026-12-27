@@ -137,7 +137,7 @@ Every invariant below is structured as **Invariant → Why / Failure Mode → Co
 - **Invariant:** When `ArrayCore::is_read_only()` is true (set by `boot.rs` from `opts.read_only`), `heal_vdev_locked` skips rewrite/flush/verify-read sector self-healing, fails the disk preserving its original `IoOpKind::Read` error, and returns reconstructed bytes with zero device writes.
 - **Why / Failure Mode:** Rewriting reconstructed sectors during `--read-only` boot violates zero-write semantics, could overwrite data from dirty unrecovered parity, and masks `Read(EIO)` with `Write(EBADF)` on `O_RDONLY` handles.
 - **Code Anchor:** `crates/ferraid-core/src/array/mod.rs` (`ArrayCore::set_read_only`, `heal_vdev_locked`), `crates/ferraid-datapath/src/coordinator/boot.rs`.
-- **Enforcer:** `crates/ferraid-sim/tests/sim/recovery/degraded_rw_and_self_heal.rs` (`sim_read_only_fatal_read_never_writes_and_preserves_read_error`).
+- **Enforcer:** `crates/ferraid-sim/tests/sim/recovery/degraded_rw_and_self_heal.rs` (`sim_read_only_fatal_read_never_writes_and_preserves_read_error`), `crates/ferraid-test/tests/dm_faults/dm_faults.rs` (`dm_dust_silent_bad_sectors`).
 
 ### `SweepSlot` abort/cancel on failed or interrupted sweeps
 - **Invariant:** `consistency_sweep_step` clears/aborts `SweepSlot` on `ArrayError::Geometry(_)` (while preserving transient `ArrayError::Dev` for core-level retries), and `resolve_sweep_outcome` calls `cancel_scrub()` / `cancel_verify()` on `StepJobOutcome::Failed` and `StepJobOutcome::Interrupted`.

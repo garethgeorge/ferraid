@@ -68,13 +68,15 @@ const RAW_DISK: u64 = 64 << 20;
 
 /// Put ONE data disk on a dm-flakey target (3 s up / 2 s down) over a loop
 /// device, run a real XFS workload on the healthy vdev while hammering the
-/// flakey vdev with raw writes for ~10 s, tolerating the EIO from the down
-/// windows. dm-flakey returns EIO during down windows, which the health machine
-/// treats as fatal (io_uring surfaces it as a non-transient error) — so the
-/// flakey member getting marked `Failed` is EXPECTED and fine. The assertion is
-/// about **correctness, not availability**: after the storm the healthy fs must
-/// still verify, the flakey member must be marked `Failed`, and after replacing
-/// and rebuilding it a full scrub must complete cleanly with zero repairs.
+/// flakey vdev with raw writes for ~10 s. dm-flakey returns EIO during down
+/// windows, which the health machine treats as fatal (io_uring surfaces it as
+/// a non-transient error) — so the flakey member getting marked `Failed` is
+/// EXPECTED. Under degraded R/W, healthy parity seamlessly absorbs the
+/// failing write and subsequent writes into parity with zero guest EIOs. After
+/// the storm the healthy fs must still verify, the flakey member must be
+/// marked `Failed`, post-failure degraded writes must survive replace/rebuild
+/// onto a clean spare verbatim, and a full scrub must complete cleanly with
+/// zero repairs.
 #[test]
 #[ignore]
 fn dm_flakey_transient_eio() {
@@ -175,13 +177,19 @@ fn dm_flakey_transient_eio() {
         outcome.failed
     );
 
-    // The 10 s storm spans multiple 2 s down-windows; it must trigger EIO and
-    // fail the flakey member deterministically.
+    // The 10 s storm spans multiple 2 s down-windows: dm-flakey's EIO must
+    // fail data-1 deterministically while healthy parity-0 seamlessly absorbs
+    // the failing write and subsequent degraded writes with zero guest EIOs.
     assert!(
-        outcome.eio > 0,
-        "dm-flakey storm observed zero EIOs (ok={}, failed={})",
-        outcome.ok,
+        outcome.ok > 0,
+        "dm-flakey storm completed zero writes (eio={}, failed={})",
+        outcome.eio,
         outcome.failed
+    );
+    assert_eq!(
+        outcome.eio, 0,
+        "healthy parity-0 must seamlessly absorb dm-flakey EIOs with zero guest EIOs (ok={}, failed={})",
+        outcome.ok, outcome.failed
     );
     assert!(
         outcome.failed,
@@ -196,6 +204,17 @@ fn dm_flakey_transient_eio() {
         outcome.eio
     );
 
+    // Confirm degraded R/W writes on the failed vdev survive replace + rebuild.
+    let post_fail_mark = marker(0x99);
+    write_marker(&vdevs[1], 0, &post_fail_mark)
+        .expect("degraded write to failed data-1 vdev must succeed via parity-0");
+    flush_bufs(&vdevs[1]).expect("flushbufs degraded vdev1");
+    assert_eq!(
+        read_dev(&vdevs[1], 0, post_fail_mark.len()).expect("degraded read on failed data-1"),
+        post_fail_mark,
+        "degraded read must reconstruct post-failure write from parity-0"
+    );
+
     log::info!("flakey member Failed as expected — replacing + rebuilding");
     let spare = dir.join("spare_data1.img");
     create_sized_file(&spare, data_backing_len(RAW_DISK)).expect("create spare");
@@ -203,6 +222,13 @@ fn dm_flakey_transient_eio() {
         .replace("data-1", &spare)
         .expect("replace failed flakey member");
     wait_rebuild_done(&handle, dev1, Duration::from_secs(180)).expect("rebuild completes");
+
+    flush_bufs(&vdevs[1]).expect("flushbufs rebuilt vdev1");
+    assert_eq!(
+        read_dev(&vdevs[1], 0, post_fail_mark.len()).expect("read marker after rebuild"),
+        post_fail_mark,
+        "rebuilt data-1 must preserve degraded writes absorbed after dm-flakey failure"
+    );
 
     // The headline correctness assertion: after rebuilding data-1 from
     // survivors, a full scrub must complete cleanly with zero repairs needed.
@@ -226,10 +252,17 @@ fn dm_flakey_transient_eio() {
 // Test 2: dm-dust silent bad sectors (fail-closed if module is absent)
 // ---------------------------------------------------------------------------
 
-/// Exercise the degraded read path over dm-dust bad blocks: dm-dust returns EIO
-/// on marked-bad blocks, so a read of a corrupted region on the dust-backed
-/// vdev must fail that member and reconstruct from parity — returning the
-/// original bytes, NEVER an error or wrong bytes.
+/// Exercise parity-backed sector self-healing and read-only gating over
+/// dm-dust bad blocks:
+/// - In normal R/W mode, dm-dust returns EIO on marked-bad blocks; the
+///   coordinator reconstructs from parity, rewrites the reconstructed bytes to
+///   d1 (clearing dm-dust's bad blocks in place, simulating sector
+///   reallocation), flushes, and verify-reads — returning the original bytes
+///   and keeping d1 `Healthy`. A subsequent cold read hits d1 directly with
+///   zero additional errors, and a full scrub completes cleanly.
+/// - In `--read-only` mode, sector self-healing is strictly gated off: reading
+///   re-injected bad blocks still reconstructs and returns the original bytes
+///   verbatim, marks d1 `Failed`, and issues zero device writes.
 ///
 /// Fails closed if the `dm-dust` kernel target is unavailable.
 #[test]
@@ -296,68 +329,155 @@ fn dm_dust_silent_bad_sectors() {
         handle.stop().expect("clean stop #1");
     }
 
+    let block = (GPT_PAYLOAD_OFFSET + off) / 512; // 512-byte dust blocks
+    let block_count = mark.len() as u64 / 512;
+    let inject_bad_blocks = |disable_first: bool| {
+        if disable_first {
+            dust.message("disable").expect("dmsetup message disable");
+        }
+        for i in 0..block_count {
+            dust.message(&format!("addbadblock {}", block + i))
+                .expect("dmsetup message addbadblock");
+        }
+        dust.message("enable").expect("dmsetup message enable");
+    };
+
     // Mark the marker's sectors bad on the dust target and enable failures, so
     // the next read of that region returns EIO from the underlying device.
     // Under ConfigPlacement::OnDisk, Partition 1 begins at 1 MiB (sector 2048).
-    let block = (GPT_PAYLOAD_OFFSET + off) / 512; // 512-byte dust blocks
-    for i in 0..(mark.len() as u64 / 512) {
-        dust.message(&format!("addbadblock {}", block + i))
-            .expect("dmsetup message addbadblock");
+    inject_bad_blocks(false);
+
+    // Phase 2: restart R/W and read the marker region back through the array.
+    // The dm-dust EIO triggers parity-backed sector self-healing: reconstruct
+    // from parity, rewrite to dm-dust (which clears the bad blocks on write),
+    // flush, and verify-read — keeping d1 Healthy and returning exact bytes.
+    {
+        let handle =
+            array_target::start_array_with_options(&devices, start_opts.clone()).expect("start #2");
+        let vdev1 = handle.vdevs()[1].bdev_path.clone();
+        let dev1 = DiskRef::Data(1);
+        flush_bufs(&vdev1).expect("flushbufs dust vdev");
+
+        let got = read_dev(&vdev1, off, mark.len())
+            .expect("dust-backed vdev self-healed read must reconstruct the original marker");
+        assert_eq!(
+            got, mark,
+            "dust-backed vdev must reconstruct the original marker, never wrong bytes"
+        );
+
+        handle
+            .coord()
+            .settle()
+            .expect("settle publishes self-heal metrics");
+        assert_eq!(
+            member_health(&handle, dev1),
+            Some(DiskHealth::Healthy),
+            "dm-dust bad sectors cleared on rewrite must self-heal d1 in place"
+        );
+        let healed_metrics = member_metrics(&handle, dev1).expect("d1 metrics after self-heal");
+        assert_eq!(
+            healed_metrics.failed, 0,
+            "self-healed d1 must have zero failures: {healed_metrics:?}"
+        );
+        assert!(
+            healed_metrics.read_errors >= 1,
+            "expected dm-dust EIO to record read_errors >= 1: {healed_metrics:?}"
+        );
+        assert!(
+            healed_metrics.degraded_reads >= 1
+                && healed_metrics.reconstructed_bytes >= mark.len() as u64,
+            "expected parity reconstruction during self-heal: {healed_metrics:?}"
+        );
+        assert!(
+            healed_metrics.dev_writes >= 1,
+            "expected self-heal rewrite on d1: {healed_metrics:?}"
+        );
+
+        // Cold re-read after page-cache flush must hit d1 directly with zero
+        // additional read errors or degraded reconstructions.
+        flush_bufs(&vdev1).expect("flushbufs self-healed dust vdev");
+        assert_eq!(
+            read_dev(&vdev1, off, mark.len()).expect("read marker after self-heal"),
+            mark,
+            "self-healed d1 must serve the original marker directly"
+        );
+        handle
+            .coord()
+            .settle()
+            .expect("settle publishes post-reread metrics");
+        let after_reread = member_metrics(&handle, dev1).expect("d1 metrics after reread");
+        assert_eq!(
+            after_reread.read_errors, healed_metrics.read_errors,
+            "self-healed sectors must not trigger further read errors"
+        );
+        assert_eq!(
+            after_reread.degraded_reads, healed_metrics.degraded_reads,
+            "self-healed sectors must not trigger further degraded reads"
+        );
+        assert_eq!(
+            member_health(&handle, dev1),
+            Some(DiskHealth::Healthy),
+            "d1 must remain Healthy after cold re-read"
+        );
+
+        // Array remained healthy throughout: a full scrub must complete cleanly.
+        let summary = handle
+            .scrub()
+            .expect("scrub must complete on self-healed array");
+        let report = summary.scrub_report().expect("scrub report");
+        assert!(report.progress.total > 0, "scrub covered no bytes");
+        assert!(!report.aborted, "post-dust scrub was aborted: {summary:?}");
+        assert_eq!(
+            report.repaired_parity, 0,
+            "self-healed array must be codeword-consistent, got {summary:?}"
+        );
+        log::info!("post-dust scrub: {summary:?}");
+
+        handle.stop().expect("clean stop #2");
     }
-    dust.message("enable").expect("dmsetup message enable");
 
-    // Phase 2: restart and read the marker region back through the array. The
-    // dust EIO fails the member; the coordinator reconstructs from parity. The
-    // returned bytes must equal the original marker (never wrong bytes).
-    let handle = array_target::start_array_with_options(&devices, start_opts).expect("start #2");
-    let vdev1 = handle.vdevs()[1].bdev_path.clone();
-    let dev1 = DiskRef::Data(1);
-    flush_bufs(&vdev1).expect("flushbufs dust vdev");
+    // Phase 3: re-inject bad blocks and boot `--read-only`. Sector
+    // self-healing must be strictly gated off: the read still returns the
+    // exact reconstructed marker, fails d1, and performs zero device writes.
+    inject_bad_blocks(true);
 
-    let got = read_dev(&vdev1, off, mark.len())
-        .expect("dust-backed vdev degraded read must reconstruct the original marker");
-    assert_eq!(
-        got, mark,
-        "dust-backed vdev must reconstruct the original marker, never wrong bytes"
-    );
+    {
+        let mut ro_opts = start_opts;
+        ro_opts.read_only = true;
+        let handle =
+            array_target::start_array_with_options(&devices, ro_opts).expect("start #3 (--ro)");
+        let vdev1 = handle.vdevs()[1].bdev_path.clone();
+        let dev1 = DiskRef::Data(1);
+        flush_bufs(&vdev1).expect("flushbufs dust vdev (--ro)");
 
-    // Reading the bad sectors fails d1 cleanly, and the coordinator refuses
-    // scrub on a degraded array. Verify d1 failed, replace/rebuild it onto a
-    // clean spare, wait until healthy, then run a full scrub (matching
-    // `dm_flakey_transient_eio`).
-    assert_eq!(
-        member_health(&handle, dev1),
-        Some(DiskHealth::Failed),
-        "reading dm-dust bad sectors must fail d1"
-    );
-    let spare = dir.join("spare_data1.img");
-    create_sized_file(&spare, data_backing_len(RAW_DISK)).expect("create spare");
-    handle
-        .replace("data-1", &spare)
-        .expect("replace failed dust member");
-    wait_rebuild_done(&handle, dev1, Duration::from_secs(180)).expect("rebuild completes");
+        let got = read_dev(&vdev1, off, mark.len())
+            .expect("read-only dust-backed read must reconstruct the original marker");
+        assert_eq!(
+            got, mark,
+            "read-only dust-backed read must return exact reconstructed marker"
+        );
 
-    flush_bufs(&vdev1).expect("flushbufs rebuilt vdev");
-    assert_eq!(
-        read_dev(&vdev1, off, mark.len()).expect("read marker after rebuild"),
-        mark,
-        "rebuilt d1 must preserve the original marker"
-    );
+        handle
+            .coord()
+            .settle()
+            .expect("settle publishes read-only fault metrics");
+        assert_eq!(
+            member_health(&handle, dev1),
+            Some(DiskHealth::Failed),
+            "read-only fatal read must fail d1 instead of attempting self-heal rewrite"
+        );
+        let ro_metrics = member_metrics(&handle, dev1).expect("d1 metrics (--ro)");
+        assert_eq!(
+            ro_metrics.dev_writes, 0,
+            "read-only fatal read must issue zero device writes: {ro_metrics:?}"
+        );
+        assert!(
+            ro_metrics.read_errors >= 1 && ro_metrics.degraded_reads >= 1,
+            "read-only fatal read must record read error + reconstruction: {ro_metrics:?}"
+        );
 
-    // Array is healthy again: a full scrub must complete cleanly.
-    let summary = handle
-        .scrub()
-        .expect("scrub must complete after replacing dust member");
-    let report = summary.scrub_report().expect("scrub report");
-    assert!(report.progress.total > 0, "scrub covered no bytes");
-    assert!(!report.aborted, "post-dust scrub was aborted: {summary:?}");
-    assert_eq!(
-        report.repaired_parity, 0,
-        "rebuilt array must be codeword-consistent, got {summary:?}"
-    );
-    log::info!("post-dust scrub: {summary:?}");
-
-    handle.stop().expect("clean stop #2");
+        handle.stop().expect("clean stop #3");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -699,6 +819,17 @@ fn member_health(handle: &ArrayHandle, disk: DiskRef) -> Option<DiskHealth> {
     ferraid_test::harness::handle_member_health(handle, disk)
 }
 
+/// The current per-disk metrics of member `disk`, if the status query succeeds.
+fn member_metrics(handle: &ArrayHandle, disk: DiskRef) -> Option<ferraid_core::disk::DiskMetrics> {
+    handle
+        .status()
+        .ok()?
+        .members
+        .into_iter()
+        .find(|m| m.dref == disk)
+        .map(|m| m.metrics)
+}
+
 /// Outcome of a raw-write storm against one vdev.
 struct StormOutcome {
     ok: u64,
@@ -708,9 +839,9 @@ struct StormOutcome {
 }
 
 /// Hammer `dev` (a vdev block device) with 64 KiB raw writes for `dur`,
-/// tolerating EIO from the flakey down-windows (and from the member once it is
-/// failed). A block-device fd can latch a writeback error, so we reopen it after
-/// each failure. Returns once the member is observed Failed or `dur` elapses.
+/// recording any guest EIOs and stopping once `disk` transitions to `Failed`
+/// (or `dur` elapses). Under degraded R/W, healthy parity seamlessly absorbs
+/// single-disk dm-flakey EIOs so `eio` stays 0 while `failed` flips true.
 fn storm_raw_writes(
     dev: &Path,
     handle: &ArrayHandle,

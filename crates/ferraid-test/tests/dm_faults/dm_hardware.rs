@@ -25,7 +25,8 @@
 //!    (`d1`) and a parity disk (`p0`) via `dmsetup suspend --noflush --nolockfs`
 //!    to simulate a hung drive / SCSI timeout, proving sibling write/read
 //!    liveness while stalled, transient stall recovery, and clean EIO degrade
-//!    with intact pre-fail reconstruction and degraded writes.
+//!    with seamless degraded R/W failover, reconstruction, and follow-up
+//!    degraded writes.
 //! 5. [`dm_multidisk_high_qd_uring_backpressure`] — drives 48 concurrent
 //!    `O_DIRECT` threads (8 disjoint 1 MiB lanes per vdev across a 6 data + 2
 //!    parity `P = 2` array) concurrently with `RpcRequest::Scrub { verify_only:
@@ -1191,24 +1192,26 @@ fn dm_hung_drive_liveness_and_timeout_degrade() -> Result<()> {
             verify_assert_zero(&sock, "post-transient-stall")?;
         }
 
-        // ---- Subcase 1b: SCSI-timeout-to-EIO degrade -----------------------
+        // ---- Subcase 1b: SCSI-timeout-to-EIO degrade + degraded R/W failover --
         {
-            let doomed_d1_4 = deterministic_payload(0x41, 2, MARKER_LEN);
+            let failover_d1_4 = deterministic_payload(0x41, 2, MARKER_LEN);
             let sib_v0_20 = deterministic_payload(0x42, 20, MARKER_LEN);
+            let followup_d1_20 = deterministic_payload(0x43, 21, MARKER_LEN);
 
             let guard = arr.dm_d1.suspend_noflush_nolockfs(arr.s_d1)?;
 
             let (tx, rx) = mpsc::channel::<Result<()>>();
             let f_v1_clone = f_v1.try_clone()?;
+            let payload = failover_d1_4.clone();
             let writer = std::thread::spawn(move || {
-                let _ = tx.send(write_odirect_marker(&f_v1_clone, OFF_4M, &doomed_d1_4));
+                let _ = tx.send(write_odirect_marker(&f_v1_clone, OFF_4M, &payload));
             });
 
             wait_member_inflight(&sock, "data-1", Duration::from_secs(10))?;
 
             ensure!(
                 rx.try_recv().is_err(),
-                "Subcase 1b: doomed vdev1 write finished before vdev0 liveness check"
+                "Subcase 1b: in-flight vdev1 write finished before vdev0 liveness check"
             );
             let t0 = Instant::now();
             write_odirect_marker(&f_v0, OFF_20M, &sib_v0_20)?;
@@ -1224,26 +1227,31 @@ fn dm_hung_drive_liveness_and_timeout_degrade() -> Result<()> {
             );
             ensure!(
                 rx.try_recv().is_err(),
-                "Subcase 1b: doomed vdev1 write finished before dm-error reload"
+                "Subcase 1b: in-flight vdev1 write finished before dm-error reload"
             );
 
             guard.reload_error_and_resume()?;
 
-            let write_res = rx
-                .recv_timeout(Duration::from_secs(15))
-                .context("Subcase 1b: doomed vdev1 write did not return after dm-error")?;
+            // Under degraded R/W, a fatal EIO on hung data-1 fails data-1 and
+            // seamlessly fails over the in-flight write to degraded
+            // reconstruct-write into healthy parity-0 (zero guest EIO).
+            rx.recv_timeout(Duration::from_secs(15))
+                .context("Subcase 1b: vdev1 write did not finish after dm-error")??;
             let _ = writer.join();
-            ensure!(
-                write_res.is_err(),
-                "Subcase 1b: expected doomed vdev1 write to fail with EIO, got Ok(())"
-            );
 
             wait_member_health(&sock, "data-1", DiskHealth::Failed, Duration::from_secs(15))?;
 
             let got_v1 = read_odirect_marker(&f_v1, OFF_4M, MARKER_LEN)?;
             ensure!(
-                got_v1 == stall_rec_d1_4,
-                "Subcase 1b: reconstructed vdev1 at 4 MiB must equal pre-fail stall_rec_d1_4, not doomed_d1_4"
+                got_v1 == failover_d1_4,
+                "Subcase 1b: reconstructed vdev1 at 4 MiB must equal seamlessly failed-over failover_d1_4"
+            );
+
+            // Follow-up degraded write + read on failed vdev1 must also succeed.
+            write_odirect_marker(&f_v1, OFF_20M, &followup_d1_20)?;
+            ensure!(
+                read_odirect_marker(&f_v1, OFF_20M, MARKER_LEN)? == followup_d1_20,
+                "Subcase 1b: degraded follow-up write/read on vdev1 at 20 MiB mismatch"
             );
 
             let st = rpc_status(&sock)?;

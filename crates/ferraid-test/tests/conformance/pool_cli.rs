@@ -193,7 +193,7 @@ fn pool_cli_end_to_end() {
         .find(|item| item["name"] == POOL)
         .unwrap_or_else(|| panic!("pool '{POOL}' missing from pool list --json:\n{ljout}"));
     assert_eq!(stopped_entry["status"], "stopped");
-    assert_eq!(stopped_entry["config_placement"], "all");
+    assert_eq!(stopped_entry["config_placement"], "on_disk");
     assert_eq!(stopped_entry["exit_code"], 0);
 
     // 3. up <pool> --foreground --run-dir <run_dir> --device ...
