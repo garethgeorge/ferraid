@@ -31,7 +31,7 @@ use ferraid_core::blockdev::BlockDev;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::format::config_page::{SlotInspectStatus, inspect_config_device};
 use ferraid_core::intent::{IntentLog, IntentParams};
-use ferraid_core::layout::{SWEEP_CHUNK_BYTES, align_down};
+use ferraid_core::layout::align_down;
 use ferraid_core::meta::{
     ConfigPlacement, Guid, IntentPartUuid, MemberMeta, MemberRole, MemberRoleSpec, MemberState,
     MetaPartUuid, PayloadPartUuid, PoolGuid,
@@ -725,10 +725,12 @@ impl ReplaceJob {
         let last_ckpt = Cell::new((self.start_bytes, Instant::now()));
         let last_cursor = Cell::new(self.start_bytes);
         let was_paused = Cell::new(false);
+        let pacer = self.state.job_pacer();
         drive_step_job_with_hook(
             &self.state.jobs.rebuild,
             &self.state.shutdown_flag,
-            || {
+            Some(&pacer),
+            |step_bytes| {
                 let was_paused = &was_paused;
                 let last_cursor = &last_cursor;
                 async move {
@@ -736,7 +738,7 @@ impl ReplaceJob {
                         self.write_checkpoint(prepared, last_cursor.get(), false)
                             .await;
                     }
-                    self.state.core.rebuild_step(SWEEP_CHUNK_BYTES).await
+                    self.state.core.rebuild_step(step_bytes).await
                 }
             },
             || self.state.core.cancel_rebuild(),

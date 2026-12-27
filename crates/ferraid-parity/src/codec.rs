@@ -201,9 +201,7 @@ impl ParityCode {
             data: &'a [DataShard<'d>],
             parity_out: &'a mut [ParityShardMut<'p>],
         }, |ops| {
-            for out in parity_out.iter_mut() {
-                encode_single_parity(ops, out.kind, data, out.bytes);
-            }
+            encode_fused(ops, data, parity_out);
         });
         Ok(())
     }
@@ -297,20 +295,25 @@ impl ParityCode {
                 .chain(parity.iter().map(|p| p.bytes.len())),
         )?;
 
+        let chunk_cap = shard_bytes.min(FUSE_CHUNK_BYTES);
         let scratch_guard = ScratchTrimGuard(&mut self.scratch);
-        let recomp = ensure_scratch(&mut scratch_guard.0[0], shard_bytes);
+        let mut recomp_shards: [ParityShardMut<'_>; MAX_PARITY] =
+            std::array::from_fn(|_| ParityShardMut::new(ParityKind::P, &mut []));
+        for ((dst, buf), given) in recomp_shards
+            .iter_mut()
+            .zip(scratch_guard.0.iter_mut())
+            .zip(parity.iter())
+        {
+            *dst = ParityShardMut::new(given.kind, ensure_scratch(buf, chunk_cap));
+        }
+        let recomp = &mut recomp_shards[..parity.len()];
 
-        let ok = dispatch_run!(self.dispatch, <'a, 'd, 'p>, {
+        let ok = dispatch_run!(self.dispatch, <'a, 'd, 'p, 'r>, {
             data: &'a [DataShard<'d>],
             parity: &'a [ParityShard<'p>],
-            recomp: &'a mut [u8],
+            recomp: &'a mut [ParityShardMut<'r>],
         } -> bool, |ops| {
-            let mut acc = 0u8;
-            for given in parity {
-                encode_single_parity(ops, given.kind, data, recomp);
-                acc |= ops.xor_or_reduce(recomp, given.bytes);
-            }
-            acc == 0
+            verify_fused(ops, data, parity, recomp)
         });
         drop(scratch_guard);
         Ok(ok)
@@ -747,17 +750,77 @@ fn accumulate_shard<O: KernelOps>(
     }
 }
 
+/// L1-resident chunk size for fused multi-parity [`ParityCode::encode`] and
+/// [`ParityCode::verify`] loops.
+///
+/// At 4 KiB, up to `MAX_PARITY` (3) parity accumulator slices (`12 KiB`) plus
+/// one active data shard chunk (`4 KiB`) occupy `16 KiB` — comfortably inside
+/// a 32 KiB 8-way L1d cache without page-aligned set-conflict thrashing — so
+/// each data shard chunk is read once and folded into all requested parities
+/// (`P`/`Q`/`R`) while hot in L1.
+const FUSE_CHUNK_BYTES: usize = 4096;
+
 #[inline(always)]
-fn encode_single_parity<O: KernelOps>(
+fn encode_chunk<O: KernelOps>(
     ops: O,
-    kind: ParityKind,
     data: &[DataShard<'_>],
-    out: &mut [u8],
+    off: usize,
+    end: usize,
+    parity_out: &mut [ParityShardMut<'_>],
+    out_off: usize,
 ) {
+    let chunk_len = end - off;
     let mut first = true;
     for d in data {
-        accumulate_shard(ops, kind, d.slot, d.bytes, out, &mut first);
+        let src = &d.bytes[off..end];
+        for out in parity_out.iter_mut() {
+            let coeff = gf_coeff(out.kind, d.slot);
+            let dst = &mut out.bytes[out_off..out_off + chunk_len];
+            if first {
+                ops.gf_mul_into(coeff, dst, src);
+            } else {
+                ops.gf_mul_xor_into(coeff, dst, src);
+            }
+        }
+        first = false;
     }
+}
+
+#[inline(always)]
+fn encode_fused<O: KernelOps>(
+    ops: O,
+    data: &[DataShard<'_>],
+    parity_out: &mut [ParityShardMut<'_>],
+) {
+    let shard_len = data[0].bytes.len();
+    let mut off = 0;
+    while off < shard_len {
+        let end = (off + FUSE_CHUNK_BYTES).min(shard_len);
+        encode_chunk(ops, data, off, end, parity_out, off);
+        off = end;
+    }
+}
+
+#[inline(always)]
+fn verify_fused<O: KernelOps>(
+    ops: O,
+    data: &[DataShard<'_>],
+    parity: &[ParityShard<'_>],
+    recomp: &mut [ParityShardMut<'_>],
+) -> bool {
+    let shard_len = data[0].bytes.len();
+    let mut acc = 0u8;
+    let mut off = 0;
+    while off < shard_len {
+        let end = (off + FUSE_CHUNK_BYTES).min(shard_len);
+        let chunk_len = end - off;
+        encode_chunk(ops, data, off, end, recomp, 0);
+        for (out, given) in recomp.iter().zip(parity.iter()) {
+            acc |= ops.xor_or_reduce(&out.bytes[..chunk_len], &given.bytes[off..end]);
+        }
+        off = end;
+    }
+    acc == 0
 }
 
 #[inline(always)]
@@ -1063,5 +1126,118 @@ mod tests {
             ),
             Err(ParityError::IncompleteShardSet)
         );
+    }
+
+    #[test]
+    fn fused_encode_and_verify_match_single_parity_across_chunk_boundaries() {
+        let d_slots = [ds(0), ds(3), ds(17), ds(64), ds(254)];
+        let subsets: &[&[ParityKind]] = &[
+            &[ParityKind::P],
+            &[ParityKind::Q],
+            &[ParityKind::R],
+            &[ParityKind::Q, ParityKind::P],
+            &[ParityKind::R, ParityKind::P],
+            &[ParityKind::R, ParityKind::Q],
+            &[ParityKind::R, ParityKind::P, ParityKind::Q],
+        ];
+        let lens = [
+            1usize,
+            17,
+            FUSE_CHUNK_BYTES - 1,
+            FUSE_CHUNK_BYTES,
+            FUSE_CHUNK_BYTES + 1,
+            FUSE_CHUNK_BYTES * 2,
+            FUSE_CHUNK_BYTES * 3 + 13,
+            65_536,
+        ];
+
+        for &len in &lens {
+            let data: Vec<Vec<u8>> = (0..d_slots.len())
+                .map(|i| {
+                    (0..len)
+                        .map(|b| ((b.wrapping_mul(41) ^ (i * 97 + 19)) & 0xFF) as u8)
+                        .collect()
+                })
+                .collect();
+            let ds_in: Vec<_> = d_slots
+                .iter()
+                .zip(&data)
+                .map(|(&s, b)| DataShard::new(s, b))
+                .collect();
+
+            // Reference single-parity outputs computed independently via single-kind ParityCodes.
+            let mut expected = [vec![0u8; len], vec![0u8; len], vec![0u8; len]];
+            for kind in ParityKind::ALL {
+                let single = ParityCode::with_slots(&d_slots, &[kind]).unwrap();
+                single
+                    .encode(
+                        &ds_in,
+                        &mut [ParityShardMut::new(
+                            kind,
+                            &mut expected[kind.as_u8() as usize],
+                        )],
+                    )
+                    .unwrap();
+            }
+
+            for &kinds in subsets {
+                let mut pc = ParityCode::with_slots(&d_slots, kinds).unwrap();
+                let mut par_bufs: Vec<Vec<u8>> =
+                    (0..kinds.len()).map(|_| vec![0xAA; len]).collect();
+                {
+                    let mut ps_out: Vec<_> = kinds
+                        .iter()
+                        .zip(&mut par_bufs)
+                        .map(|(&k, b)| ParityShardMut::new(k, b))
+                        .collect();
+                    pc.encode(&ds_in, &mut ps_out).unwrap();
+                }
+
+                for (&k, got) in kinds.iter().zip(&par_bufs) {
+                    assert_eq!(
+                        got.as_slice(),
+                        expected[k.as_u8() as usize].as_slice(),
+                        "fused encode mismatch for {kinds:?} kind={k} len={len}"
+                    );
+                }
+
+                // Verify matches on valid parity and bounds verify scratch to FUSE_CHUNK_BYTES.
+                {
+                    let ps_in: Vec<_> = kinds
+                        .iter()
+                        .zip(&par_bufs)
+                        .map(|(&k, b)| ParityShard::new(k, b))
+                        .collect();
+                    assert!(pc.verify(&ds_in, &ps_in).unwrap());
+                }
+                for s in &pc.scratch[..kinds.len()] {
+                    assert!(s.capacity() <= FUSE_CHUNK_BYTES.max(64));
+                }
+
+                // Flip a single bit at key chunk boundary offsets on the last parity
+                // shard and verify non-short-circuiting detection catches every offset.
+                let last_idx = kinds.len() - 1;
+                let probe_offsets = [
+                    0,
+                    len.saturating_sub(1),
+                    (FUSE_CHUNK_BYTES - 1).min(len - 1),
+                    FUSE_CHUNK_BYTES.min(len - 1),
+                    (FUSE_CHUNK_BYTES + 1).min(len - 1),
+                ];
+                for off in probe_offsets {
+                    par_bufs[last_idx][off] ^= 0x01;
+                    let ps_in: Vec<_> = kinds
+                        .iter()
+                        .zip(&par_bufs)
+                        .map(|(&k, b)| ParityShard::new(k, b))
+                        .collect();
+                    assert!(
+                        !pc.verify(&ds_in, &ps_in).unwrap(),
+                        "fused verify missed bit flip at off={off} len={len} kinds={kinds:?}"
+                    );
+                    par_bufs[last_idx][off] ^= 0x01;
+                }
+            }
+        }
     }
 }

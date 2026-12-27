@@ -19,7 +19,7 @@
 //!   `clear_idle_region_on_parity`.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::ops::Range;
 use std::pin::Pin;
@@ -168,8 +168,8 @@ struct RegionClearGateState {
     /// the write hot path performs zero heap allocations regardless of total
     /// `region_count`.
     in_flight_writes: Vec<(u64, u32)>,
-    /// Regions currently executing `clear_idle_region_on_parity` (unique).
-    clearing: Vec<u64>,
+    /// Regions currently executing `clear_idle_page_on_parity` (unique).
+    clearing: BTreeSet<u64>,
     /// Writers waiting for `!clearing[r]` for every `r` in `regions`.
     waiters: BTreeMap<u64, ClearWaiter>,
     next_id: u64,
@@ -179,7 +179,7 @@ impl RegionClearGateState {
     fn new() -> Self {
         Self {
             in_flight_writes: Vec::with_capacity(16),
-            clearing: Vec::with_capacity(4),
+            clearing: BTreeSet::new(),
             waiters: BTreeMap::new(),
             next_id: 0,
         }
@@ -198,7 +198,12 @@ impl RegionClearGateState {
     }
 
     fn any_clearing(&self, regions: &Range<u64>) -> bool {
-        !self.clearing.is_empty() && self.clearing.iter().any(|&r| regions.contains(&r))
+        !self.clearing.is_empty()
+            && self
+                .clearing
+                .range(regions.start..regions.end)
+                .next()
+                .is_some()
     }
 
     fn inc_in_flight(&mut self, regions: Range<u64>) {
@@ -296,7 +301,8 @@ impl RegionClearGate {
         if state.is_busy(region) {
             return None;
         }
-        state.clearing.push(region);
+        let inserted = state.clearing.insert(region);
+        debug_assert!(inserted);
         Some(RegionClearGuard { gate: self, region })
     }
 
@@ -392,15 +398,12 @@ impl Drop for RegionClearGuard<'_> {
     fn drop(&mut self) {
         let to_wake = {
             let mut state = self.gate.state.borrow_mut();
-            if let Some(pos) = state.clearing.iter().position(|&r| r == self.region) {
-                state.clearing.swap_remove(pos);
-            } else {
-                debug_assert!(
-                    false,
-                    "clearing region {} missing on guard drop",
-                    self.region
-                );
-            }
+            let removed = state.clearing.remove(&self.region);
+            debug_assert!(
+                removed,
+                "clearing region {} missing on guard drop",
+                self.region
+            );
             state.drain_unblocked_waiters()
         };
         for waker in to_wake {

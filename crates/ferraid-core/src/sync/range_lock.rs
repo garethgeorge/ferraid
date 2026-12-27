@@ -27,6 +27,70 @@ fn ranges_overlap(a: &Range<u64>, b: &Range<u64>) -> bool {
     a.start < b.end && b.start < a.end
 }
 
+/// Inline waker slots stored on the stack inside [`RangeWakeBatch`] so
+/// contended unlocks waking up to 4 waiters incur zero heap allocations and
+/// zero post-wake `RefCell` re-borrows.
+const INLINE_WAKERS: usize = 4;
+
+/// Upper bound on retained scratch vector capacity inside [`RangeLockState`]
+/// so a one-off huge waiter spike does not pin memory indefinitely.
+const MAX_RETAINED_SCRATCH: usize = 256;
+
+/// Eligible waiter wakers collected by [`RangeLockState::collect_eligible_wakers`].
+///
+/// Must be woken via [`Self::wake_all`] strictly *after* dropping the
+/// `RefCell` borrow on `RangeLockTable::state`, preventing re-entrant
+/// `BorrowMutError` panics when a waker polls or drops a future inline.
+#[must_use = "call wake_all() after releasing the RefCell borrow"]
+struct RangeWakeBatch {
+    inline: [Option<Waker>; INLINE_WAKERS],
+    inline_len: usize,
+    overflow: Vec<Waker>,
+}
+
+impl RangeWakeBatch {
+    fn empty() -> Self {
+        Self {
+            inline: [const { None }; INLINE_WAKERS],
+            inline_len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, waker: Waker, spill: &mut Vec<Waker>) {
+        if self.inline_len < INLINE_WAKERS {
+            self.inline[self.inline_len] = Some(waker);
+            self.inline_len += 1;
+        } else {
+            if self.overflow.capacity() == 0 && spill.capacity() > 0 {
+                self.overflow = std::mem::take(spill);
+                self.overflow.clear();
+            }
+            self.overflow.push(waker);
+        }
+    }
+
+    /// Wake every collected waiter in FIFO order strictly outside any
+    /// `RefCell` borrow, returning any retained overflow buffer to `state`.
+    fn wake_all(mut self, state: &RefCell<RangeLockState>) {
+        for slot in &mut self.inline[..self.inline_len] {
+            if let Some(waker) = slot.take() {
+                waker.wake();
+            }
+        }
+        for waker in self.overflow.drain(..) {
+            waker.wake();
+        }
+        if self.overflow.capacity() > 0
+            && self.overflow.capacity() <= MAX_RETAINED_SCRATCH
+            && let Ok(mut st) = state.try_borrow_mut()
+            && st.wake_overflow.capacity() < self.overflow.capacity()
+        {
+            st.wake_overflow = self.overflow;
+        }
+    }
+}
+
 pub struct RangeLockTable {
     state: RefCell<RangeLockState>,
 }
@@ -45,6 +109,13 @@ struct RangeLockState {
     /// Queued waiters in arrival order (strictly monotonic `id`).
     waiters: BTreeMap<u64, Waiter>,
     next_id: u64,
+    /// Reusable scratch buffer for `collect_eligible_wakers` (cleared before
+    /// releasing the `RefCell` borrow so re-entrant unlocks never see stale
+    /// entries and contended unlocks avoid per-unlock `Vec` allocations).
+    earlier_ranges: Vec<Range<u64>>,
+    /// Reusable overflow buffer recycled by [`RangeWakeBatch::wake_all`] when
+    /// more than [`INLINE_WAKERS`] waiters wake simultaneously.
+    wake_overflow: Vec<Waker>,
 }
 
 impl RangeLockState {
@@ -62,28 +133,33 @@ impl RangeLockState {
     /// `self.locked` nor any earlier queued waiter, clearing each woken
     /// waiter's `waker` while keeping its queue entry intact.
     ///
-    /// Returns an empty `Vec` with zero heap allocations on the uncontended
-    /// path (`self.waiters.is_empty()`). Callers MUST drop the `RefCell`
-    /// borrow BEFORE invoking `wake()` on the returned wakers.
-    fn collect_eligible_wakers(&mut self) -> Vec<Waker> {
+    /// Performs zero heap allocations on both uncontended unlocks and steady-
+    /// state contended unlocks. Callers MUST drop the `RefCell` borrow BEFORE
+    /// invoking [`RangeWakeBatch::wake_all`].
+    fn collect_eligible_wakers(&mut self) -> RangeWakeBatch {
         if self.waiters.is_empty() {
-            return Vec::new();
+            return RangeWakeBatch::empty();
         }
-        let mut to_wake = Vec::new();
-        let mut earlier_ranges: Vec<Range<u64>> = Vec::with_capacity(self.waiters.len());
+        let mut batch = RangeWakeBatch::empty();
+        self.earlier_ranges.clear();
         for waiter in self.waiters.values_mut() {
             if waiter.waker.is_some()
                 && Self::is_locked_free(&self.locked, &waiter.range)
-                && !earlier_ranges
+                && !self
+                    .earlier_ranges
                     .iter()
                     .any(|r| ranges_overlap(r, &waiter.range))
                 && let Some(waker) = waiter.waker.take()
             {
-                to_wake.push(waker);
+                batch.push(waker, &mut self.wake_overflow);
             }
-            earlier_ranges.push(waiter.range.clone());
+            self.earlier_ranges.push(waiter.range.clone());
         }
-        to_wake
+        self.earlier_ranges.clear();
+        if self.earlier_ranges.capacity() > MAX_RETAINED_SCRATCH {
+            self.earlier_ranges = Vec::new();
+        }
+        batch
     }
 }
 
@@ -94,6 +170,8 @@ impl RangeLockTable {
                 locked: BTreeMap::new(),
                 waiters: BTreeMap::new(),
                 next_id: 0,
+                earlier_ranges: Vec::new(),
+                wake_overflow: Vec::new(),
             }),
         }
     }
@@ -207,17 +285,15 @@ impl Drop for LockFuture<'_> {
         let Some(id) = self.waiter_id.take() else {
             return;
         };
-        let to_wake = {
+        let batch = {
             let mut state = self.table.state.borrow_mut();
             if state.waiters.remove(&id).is_some() {
                 state.collect_eligible_wakers()
             } else {
-                Vec::new()
+                RangeWakeBatch::empty()
             }
         };
-        for waker in to_wake {
-            waker.wake();
-        }
+        batch.wake_all(&self.table.state);
     }
 }
 
@@ -230,15 +306,13 @@ pub struct RangeGuard<'a> {
 
 impl Drop for RangeGuard<'_> {
     fn drop(&mut self) {
-        let to_wake = {
+        let batch = {
             let mut state = self.table.state.borrow_mut();
             let removed = state.locked.remove(&self.range.start);
             debug_assert_eq!(removed, Some(self.range.end));
             state.collect_eligible_wakers()
         };
-        for waker in to_wake {
-            waker.wake();
-        }
+        batch.wake_all(&self.table.state);
     }
 }
 
@@ -653,6 +727,147 @@ mod tests {
             Poll::Pending => panic!("b must acquire after ga releases"),
         };
         drop(gb);
+        assert_eq!(table.locked_ranges(), 0);
+        assert_eq!(table.waiter_count(), 0);
+    }
+
+    #[test]
+    fn contended_unlock_reuses_scratch_and_wakes_inline_and_overflow_batches() {
+        let table = RangeLockTable::new();
+
+        // 1. Waking <= INLINE_WAKERS (3) waiters reuses `earlier_ranges` across
+        //    unlocks and never allocates `wake_overflow`.
+        let mut earlier_ptr_first = std::ptr::null();
+        for round in 0..3 {
+            let mut wide = Box::pin(table.lock(0..6));
+            let g_wide = match poll_once(&mut wide) {
+                Poll::Ready(g) => g,
+                Poll::Pending => panic!("wide must acquire"),
+            };
+            let counts: Vec<_> = (0..3).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+            let wakers: Vec<_> = counts
+                .iter()
+                .map(|c| counting_waker(Arc::clone(c)))
+                .collect();
+            let mut futs: Vec<_> = (0..3)
+                .map(|i| Box::pin(table.lock((i * 2)..(i * 2 + 2))))
+                .collect();
+            for (f, w) in futs.iter_mut().zip(&wakers) {
+                assert!(f.as_mut().poll(&mut Context::from_waker(w)).is_pending());
+            }
+            drop(g_wide);
+            for c in &counts {
+                assert_eq!(c.load(Ordering::SeqCst), 1);
+            }
+            {
+                let st = table.state.borrow();
+                assert!(st.earlier_ranges.is_empty());
+                assert!(st.earlier_ranges.capacity() >= 3);
+                assert_eq!(
+                    st.wake_overflow.capacity(),
+                    0,
+                    "<= INLINE_WAKERS wakes must not allocate wake_overflow"
+                );
+                if round == 0 {
+                    earlier_ptr_first = st.earlier_ranges.as_ptr();
+                } else {
+                    assert_eq!(
+                        st.earlier_ranges.as_ptr(),
+                        earlier_ptr_first,
+                        "earlier_ranges allocation must be reused across contended unlocks"
+                    );
+                }
+            }
+            for (f, w) in futs.iter_mut().zip(&wakers) {
+                let g = match f.as_mut().poll(&mut Context::from_waker(w)) {
+                    Poll::Ready(g) => g,
+                    Poll::Pending => panic!("disjoint waiter must acquire"),
+                };
+                drop(g);
+            }
+        }
+
+        // 2. Waking > INLINE_WAKERS (8) simultaneous disjoint waiters reuses
+        //    `wake_overflow` across rounds and wakes every waiter in FIFO order.
+        let mut overflow_ptr_first = std::ptr::null();
+        for round in 0..3 {
+            let mut wide = Box::pin(table.lock(0..16));
+            let g_wide = match poll_once(&mut wide) {
+                Poll::Ready(g) => g,
+                Poll::Pending => panic!("wide must acquire"),
+            };
+            let counts: Vec<_> = (0..8).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+            let wakers: Vec<_> = counts
+                .iter()
+                .map(|c| counting_waker(Arc::clone(c)))
+                .collect();
+            let mut futs: Vec<_> = (0..8)
+                .map(|i| Box::pin(table.lock((i * 2)..(i * 2 + 2))))
+                .collect();
+            for (f, w) in futs.iter_mut().zip(&wakers) {
+                assert!(f.as_mut().poll(&mut Context::from_waker(w)).is_pending());
+            }
+            drop(g_wide);
+            for (i, c) in counts.iter().enumerate() {
+                assert_eq!(
+                    c.load(Ordering::SeqCst),
+                    1,
+                    "waiter {i} must wake on round {round}"
+                );
+            }
+            {
+                let st = table.state.borrow();
+                assert!(st.wake_overflow.is_empty());
+                assert!(st.wake_overflow.capacity() >= 4);
+                if round == 0 {
+                    overflow_ptr_first = st.wake_overflow.as_ptr();
+                } else {
+                    assert_eq!(
+                        st.wake_overflow.as_ptr(),
+                        overflow_ptr_first,
+                        "wake_overflow allocation must be reused across >4-waiter unlocks"
+                    );
+                }
+            }
+            for (f, w) in futs.iter_mut().zip(&wakers) {
+                let g = match f.as_mut().poll(&mut Context::from_waker(w)) {
+                    Poll::Ready(g) => g,
+                    Poll::Pending => panic!("disjoint waiter must acquire"),
+                };
+                drop(g);
+            }
+        }
+
+        // 3. One-off waiter burst > MAX_RETAINED_SCRATCH trims retained scratch
+        //    back to zero so memory is never pinned indefinitely.
+        {
+            let burst = MAX_RETAINED_SCRATCH + 16;
+            let mut wide = Box::pin(table.lock(0..(burst as u64)));
+            let g_wide = match poll_once(&mut wide) {
+                Poll::Ready(g) => g,
+                Poll::Pending => panic!("wide must acquire"),
+            };
+            let mut futs: Vec<_> = (0..burst)
+                .map(|i| Box::pin(table.lock((i as u64)..(i as u64 + 1))))
+                .collect();
+            for f in &mut futs {
+                assert!(poll_once(f).is_pending());
+            }
+            drop(g_wide);
+            {
+                let st = table.state.borrow();
+                assert_eq!(st.earlier_ranges.capacity(), 0);
+                assert!(st.wake_overflow.capacity() <= MAX_RETAINED_SCRATCH);
+            }
+            for f in &mut futs {
+                let g = match poll_once(f) {
+                    Poll::Ready(g) => g,
+                    Poll::Pending => panic!("burst waiter must acquire"),
+                };
+                drop(g);
+            }
+        }
+
         assert_eq!(table.locked_ranges(), 0);
         assert_eq!(table.waiter_count(), 0);
     }

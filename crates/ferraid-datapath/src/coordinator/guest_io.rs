@@ -113,8 +113,10 @@ impl CoordState {
                 .core
                 .data_health(vdev)
                 .is_some_and(|h| h != DiskHealth::Healthy);
+        let guest_io_guard = self.jobs.enter_guest_io();
         let state = Rc::clone(self);
         self.spawn(async move {
+            let _guest_io_guard = guest_io_guard;
             let (mut result, data) = handle_io(&state.core, vdev, op).await;
             if is_flush
                 && result == 0

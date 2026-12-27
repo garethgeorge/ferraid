@@ -543,6 +543,12 @@ impl CoordState {
             .detach();
     }
 
+    /// Construct a guest-activity-aware pacer for cooperative background sweeps
+    /// (`rebuild`, `scrub`, `verify`) wired to this coordinator's doorbell.
+    pub(super) fn job_pacer(&self) -> jobs::JobPacer {
+        self.jobs.pacer(Arc::clone(&self.doorbell))
+    }
+
     /// Run a blocking closure via `smol::unblock` with panic containment while
     /// automatically waking the coordinator's `io_uring` doorbell upon
     /// completion.

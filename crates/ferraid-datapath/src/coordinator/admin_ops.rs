@@ -747,16 +747,14 @@ impl CoordState {
         let state = Rc::clone(self);
         self.spawn(async move {
             let label = op.name();
+            let pacer = state.job_pacer();
             let (outcome, terminal) = match kind {
                 SweepKind::Scrub => {
                     let step_out = drive_step_job_with_hook(
                         &state.jobs.scrub,
                         &state.shutdown_flag,
-                        || {
-                            state
-                                .core
-                                .scrub_step(ferraid_core::layout::SWEEP_CHUNK_BYTES)
-                        },
+                        Some(&pacer),
+                        |step_bytes| state.core.scrub_step(step_bytes),
                         || state.core.cancel_scrub(),
                         |r| LiveJobSnapshot::Scrub(r.clone()),
                         |r| r.progress.done,
@@ -775,11 +773,8 @@ impl CoordState {
                     let step_out = drive_step_job_with_hook(
                         &state.jobs.verify,
                         &state.shutdown_flag,
-                        || {
-                            state
-                                .core
-                                .verify_step(ferraid_core::layout::SWEEP_CHUNK_BYTES)
-                        },
+                        Some(&pacer),
+                        |step_bytes| state.core.verify_step(step_bytes),
                         || state.core.cancel_verify(),
                         |r| LiveJobSnapshot::Verify(r.clone()),
                         |r| r.progress.done,

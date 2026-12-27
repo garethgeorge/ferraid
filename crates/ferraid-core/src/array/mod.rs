@@ -52,7 +52,7 @@ use std::rc::Rc;
 use crate::bitset::Bitset;
 use crate::blockdev::{AlignedBuf, BlockDev, DevError, PooledBuf, ScratchPool};
 use crate::disk_ref::DiskRef;
-use crate::intent::{IntentError, IntentLog};
+use crate::intent::{IntentError, IntentLog, REGIONS_PER_PAGE};
 use crate::layout::{ArrayLayout, SWEEP_CHUNK_BYTES, align_up};
 use crate::meta::{MAX_IO_ALIGN, MIN_IO_ALIGN};
 use crate::parity::{
@@ -779,6 +779,8 @@ impl<D: BlockDev> ArrayCore<D> {
             .unwrap_or(0)
             .max(min_regions);
 
+        let scratch_cap = ((data.len() + parity.len()) * 4).max(64);
+
         Ok(Rc::new(Self {
             layout,
             io_align,
@@ -798,11 +800,11 @@ impl<D: BlockDev> ArrayCore<D> {
             retired_stats: Cell::new(ArrayStats::default()),
             health_gen,
             intent_degraded_gen,
-            // 32 buffers comfortably covers the deepest realistic op overlap
-            // (queue-depth writes at 3-ish buffers each is bounded by the
-            // ublk queue depth upstream); beyond that, get() falls back to
-            // plain allocation.
-            scratch: RefCell::new(ScratchPool::new(32)),
+            // Scale retained scratch buffers with `(N + P)` (min 64) so
+            // concurrent RMW writes and wide degraded reads/writes avoid
+            // `alloc_zeroed`/`dealloc` churn; beyond that, `get()` falls back
+            // to plain allocation.
+            scratch: RefCell::new(ScratchPool::new(scratch_cap)),
         }))
     }
 
@@ -1958,38 +1960,64 @@ impl<D: BlockDev> ArrayCore<D> {
         Ok(())
     }
 
-    /// Clear region `r` across eligible parity intent logs strictly after
-    /// [`Self::flush_all_writable`] minted `_proof`.
-    async fn clear_idle_region_on_parity(
+    /// Clear one bitmap page's eligible regions (`page_regions`, all sharing
+    /// `r / REGIONS_PER_PAGE`) across eligible parity intent logs strictly
+    /// after [`Self::flush_all_writable`] minted `_proof`.
+    ///
+    /// Issues at most one `p.clear_dirty(&p_batch)` call (one bitmap page
+    /// write and one flush) per eligible parity disk for the entire page
+    /// batch. Marks `cleared_flags[i] = true` for each region cleared on at
+    /// least one non-degraded parity and returns `Ok(cleared_count)` only when
+    /// zero parities returned a transient/non-fatal error; on any transient
+    /// error returns `Err` immediately so the caller leaves all regions in the
+    /// page batch eligible in [`RegionDirtyTracker`].
+    async fn clear_idle_page_on_parity(
         &self,
         _proof: &AllWritableFlushedProof,
-        r: u64,
-    ) -> Result<bool, ArrayError> {
-        let mut cleared_any = false;
+        page_regions: &[u64],
+        cleared_flags: &mut [bool],
+        p_batch: &mut Vec<u64>,
+        p_indices: &mut Vec<usize>,
+    ) -> Result<u64, ArrayError> {
+        debug_assert_eq!(page_regions.len(), cleared_flags.len());
+        cleared_flags.fill(false);
+
         #[cfg(not(feature = "canary-rebuilding-parity-clear"))]
         let parity_iter = self.healthy_parity();
         // CANARY: clears dirty bits on Rebuilding parity disks as well as
         // strictly healthy ones. Never ships enabled.
         #[cfg(feature = "canary-rebuilding-parity-clear")]
         let parity_iter = self.writable_parity();
+
         for p in parity_iter {
             if p.intent_degraded() {
                 continue;
             }
-            if p.is_dirty(r) {
-                match p.clear_dirty(&[r]).await {
-                    Ok(()) => {
-                        if !p.intent_degraded() {
-                            cleared_any = true;
-                        }
-                    }
-                    // Already recorded error + marked Failed by ParityDiskManager.
-                    Err(IntentError::Dev(e)) if e.is_fatal() => continue,
-                    Err(e) => return Err(e.into()),
+            p_batch.clear();
+            p_indices.clear();
+            for (idx, &r) in page_regions.iter().enumerate() {
+                if p.is_dirty(r) {
+                    p_batch.push(r);
+                    p_indices.push(idx);
                 }
             }
+            if p_batch.is_empty() {
+                continue;
+            }
+            match p.clear_dirty(p_batch).await {
+                Ok(()) => {
+                    if !p.intent_degraded() {
+                        for &idx in p_indices.iter() {
+                            cleared_flags[idx] = true;
+                        }
+                    }
+                }
+                // Already recorded error + marked Failed by ParityDiskManager.
+                Err(IntentError::Dev(e)) if e.is_fatal() => continue,
+                Err(e) => return Err(e.into()),
+            }
         }
-        Ok(cleared_any)
+        Ok(cleared_flags.iter().filter(|&&c| c).count() as u64)
     }
 
     /// Dwell-based lazy clearing: durably clear regions that have been
@@ -2001,16 +2029,17 @@ impl<D: BlockDev> ArrayCore<D> {
     /// arrays without paying intent IO on the hot path. Returns the number of
     /// regions cleared.
     ///
-    /// Ordering per region (the settle rule, made concurrent-safe without
+    /// Ordering per bitmap page (the settle rule, made concurrent-safe without
     /// full-region stripe locks): snapshot `write_gen` and flush data + parity
     /// FIRST (once, for the whole batch), skipping busy regions
     /// (`in_flight_writes[r] > 0 || clearing[r]`) in the candidate pass; then
-    /// for each candidate synchronously re-check `recover_state.is_active()`,
-    /// `has_unflushed_failed_data()`, `can_clear_after_flush(...)`, and
-    /// `in_flight_writes[r] == 0 && !clearing[r]` before setting
-    /// `clearing[r] = true` via RAII `RegionClearGuard` across
-    /// `clear_idle_region_on_parity`. A torn clear merely re-runs recovery for
-    /// that region — the safe direction.
+    /// group candidates by bitmap page (`r / REGIONS_PER_PAGE`), synchronously
+    /// re-check `recover_state.is_active()`, `has_unflushed_failed_data()`,
+    /// `can_clear_after_flush(...)`, and acquire non-blocking RAII
+    /// `RegionClearGuard`s via `try_begin_clear(r)` for all still-eligible
+    /// regions in that page before calling `clear_idle_page_on_parity` (1
+    /// bitmap write + 1 flush per parity disk per page). A torn clear merely
+    /// re-runs recovery for that region — the safe direction.
     pub async fn clear_idle(&self, now_ticks: u64, dwell_ticks: u64) -> Result<u64, ArrayError> {
         if self.recover_state.is_active() {
             return Err(ArrayError::Geometry("recovery in progress"));
@@ -2029,7 +2058,8 @@ impl<D: BlockDev> ArrayCore<D> {
 
         // Candidate pass (no locks): dirty on any strictly-HEALTHY parity log,
         // no in-flight write or active clear on the region, not pinned
-        // unsettled, and idle past the dwell.
+        // unsettled, and idle past the dwell. `Bitset::ones()` yields strictly
+        // ascending indices, so regions sharing a bitmap page are contiguous.
         let candidates: Vec<u64> = {
             let tracker = self.dirty.borrow();
             #[cfg(not(feature = "canary-rebuilding-parity-clear"))]
@@ -2068,31 +2098,67 @@ impl<D: BlockDev> ArrayCore<D> {
         }
 
         let mut cleared = 0u64;
-        for r in candidates {
+        let mut page_regions = Vec::new();
+        let mut clear_guards = Vec::new();
+        let mut cleared_flags = Vec::new();
+        let mut p_batch = Vec::new();
+        let mut p_indices = Vec::new();
+
+        for page_candidates in
+            candidates.chunk_by(|a, b| a / REGIONS_PER_PAGE == b / REGIONS_PER_PAGE)
+        {
             // Re-check all preconditions synchronously (zero `.await` between
-            // checks and setting `clearing[r] = true`): skip if recovery
-            // started, unflushed failed data appeared, any write touched or
-            // pinned `r` since `gen_before`, or any write/clear is active on `r`.
+            // checks and acquiring `clear_guards`): skip if recovery started,
+            // unflushed failed data appeared, any write touched or pinned `r`
+            // since `gen_before`, or any write/clear is active on `r`.
             if self.recover_state.is_active() {
                 return Err(ArrayError::Geometry("recovery in progress"));
             }
             if self.has_unflushed_failed_data() {
                 return Ok(cleared);
             }
-            if !self
-                .dirty
-                .borrow()
-                .can_clear_after_flush(r, gen_before, now, dwell_ticks)
+
+            page_regions.clear();
+            clear_guards.clear();
             {
+                let tracker = self.dirty.borrow();
+                for &r in page_candidates {
+                    if !tracker.can_clear_after_flush(r, gen_before, now, dwell_ticks) {
+                        continue;
+                    }
+                    if let Some(guard) = self.clear_gate.try_begin_clear(r) {
+                        page_regions.push(r);
+                        clear_guards.push(guard);
+                    }
+                }
+            }
+            if page_regions.is_empty() {
                 continue;
             }
-            let Some(_clear_guard) = self.clear_gate.try_begin_clear(r) else {
-                continue;
-            };
-            if self.clear_idle_region_on_parity(&proof, r).await? {
-                self.dirty.borrow_mut().on_region_cleared(r);
-                cleared += 1;
+
+            cleared_flags.resize(page_regions.len(), false);
+            let cleared_in_page = self
+                .clear_idle_page_on_parity(
+                    &proof,
+                    &page_regions,
+                    &mut cleared_flags,
+                    &mut p_batch,
+                    &mut p_indices,
+                )
+                .await?;
+            if cleared_in_page > 0 {
+                let mut tracker = self.dirty.borrow_mut();
+                for (&r, &was_cleared) in page_regions.iter().zip(cleared_flags.iter()) {
+                    if was_cleared {
+                        tracker.on_region_cleared(r);
+                    }
+                }
+                cleared += cleared_in_page;
             }
+            // Drop all clear guards strictly AFTER evicting stamps and
+            // releasing `self.dirty.borrow_mut()` so parked writers wake with
+            // zero `RefCell` borrows held.
+            clear_guards.clear();
         }
         Ok(cleared)
     }
@@ -5686,5 +5752,175 @@ mod tests {
         let ver_512 = smol::block_on(core_512.verify_step(u64::MAX)).unwrap();
         assert!(ver_512.progress.done);
         assert_eq!(ver_512.mismatched_bytes, 0);
+    }
+
+    #[test]
+    fn clear_idle_batches_per_bitmap_page_and_preserves_eligibility_on_partial_transient_err() {
+        let region = 8192u64;
+        let disk_len = 32 * 1024u64; // 4 regions, all on bitmap page 0
+        let region_count = disk_len / region;
+        let layout = ArrayLayout::new(region, 2, 2).unwrap();
+        let data_devs = vec![
+            MemDev::with_align(disk_len as usize, 4096),
+            MemDev::with_align(disk_len as usize, 4096),
+        ];
+        let parity_devs = vec![
+            MemDev::with_align(disk_len as usize, 4096),
+            MemDev::with_align(disk_len as usize, 4096),
+        ];
+        let params = IntentParams::new([0x44; 16], [0x55; 16], region, region_count);
+        let ilen = params.device_len_required() as usize;
+        let p0_intent_dev = MemDev::new(ilen);
+        let p1_intent_dev = MemDev::new(ilen);
+        let intents = vec![
+            smol::block_on(IntentLog::create(p0_intent_dev.clone(), params.clone())).unwrap(),
+            smol::block_on(IntentLog::create(p1_intent_dev.clone(), params)).unwrap(),
+        ];
+        let core = ArrayCore::new(
+            layout,
+            DEFAULT_IO_ALIGN,
+            dense_data(data_devs),
+            dense_parity(parity_devs, intents),
+        )
+        .unwrap();
+        smol::block_on(core.settle()).unwrap();
+
+        let mut w = AlignedBuf::new(4096);
+        w.as_mut_slice().fill(0x3C);
+
+        // Part 1: Dirty all 4 regions on bitmap page 0 -> clear_idle must issue
+        // exactly 1 intent write + 1 intent flush per parity disk (not 4).
+        for r in 0..4u64 {
+            smol::block_on(core.write(0, r * region, &w)).unwrap();
+        }
+        assert_eq!(core.dirty.borrow().tracked_stamps_len(), 4);
+
+        let p0_m_before = core.parity[0].metrics();
+        let p1_m_before = core.parity[1].metrics();
+        let p0_flushes_before = p0_intent_dev.flushes.get();
+        let p1_flushes_before = p1_intent_dev.flushes.get();
+
+        let cleared = smol::block_on(core.clear_idle(100, 10)).unwrap();
+        assert_eq!(cleared, 4);
+        assert!(core.dirty_region_union().is_empty());
+        assert_eq!(core.dirty.borrow().tracked_stamps_len(), 0);
+
+        let p0_m_after = core.parity[0].metrics();
+        let p1_m_after = core.parity[1].metrics();
+        assert_eq!(
+            p0_m_after.intent_writes - p0_m_before.intent_writes,
+            1,
+            "P0 must batch 4 same-page clears into 1 bitmap page write"
+        );
+        assert_eq!(
+            p0_m_after.intent_flushes - p0_m_before.intent_flushes,
+            1,
+            "P0 must batch 4 same-page clears into 1 intent flush"
+        );
+        assert_eq!(p0_intent_dev.flushes.get() - p0_flushes_before, 1);
+        assert_eq!(
+            p1_m_after.intent_writes - p1_m_before.intent_writes,
+            1,
+            "P1 must batch 4 same-page clears into 1 bitmap page write"
+        );
+        assert_eq!(
+            p1_m_after.intent_flushes - p1_m_before.intent_flushes,
+            1,
+            "P1 must batch 4 same-page clears into 1 intent flush"
+        );
+        assert_eq!(p1_intent_dev.flushes.get() - p1_flushes_before, 1);
+
+        // Part 2: Partial transient error (P0 succeeds, P1 hits transient EAGAIN):
+        // clear_idle returns Err, does NOT evict RegionDirtyTracker stamps, and
+        // a retry after fault clears finishes P1 in 1 batched flush with 0 IO on P0.
+        for r in 0..4u64 {
+            smol::block_on(core.write(1, r * region, &w)).unwrap();
+        }
+        assert_eq!(core.dirty.borrow().tracked_stamps_len(), 4);
+
+        p1_intent_dev.set_fail_flush(Some(DevError::Io {
+            errno: 11,
+            transient: true,
+        }));
+        let err = smol::block_on(core.clear_idle(200, 10)).unwrap_err();
+        assert!(
+            matches!(err, ArrayError::Intent(IntentError::Dev(e)) if !e.is_fatal()),
+            "expected transient intent error, got {err:?}"
+        );
+        assert!(
+            !core.parity[0].has_dirty_regions(),
+            "P0 cleared its bitmap page before P1 failed"
+        );
+        assert_eq!(
+            core.parity[1].dirty_regions(),
+            vec![0, 1, 2, 3],
+            "P1 must still hold all 4 regions dirty after transient flush error"
+        );
+        assert_eq!(
+            core.dirty.borrow().tracked_stamps_len(),
+            4,
+            "partial transient failure must keep all 4 regions tracked in RegionDirtyTracker"
+        );
+
+        // Clear fault on P1 and retry: P0 does 0 IO, P1 clears all 4 in 1 flush.
+        p1_intent_dev.set_fail_flush(None);
+        let p0_flushes_retry = p0_intent_dev.flushes.get();
+        let p1_flushes_retry = p1_intent_dev.flushes.get();
+        let p0_writes_retry = core.parity[0].metrics().intent_writes;
+        let p1_writes_retry = core.parity[1].metrics().intent_writes;
+
+        let cleared_retry = smol::block_on(core.clear_idle(200, 10)).unwrap();
+        assert_eq!(cleared_retry, 4);
+        assert!(core.dirty_region_union().is_empty());
+        assert_eq!(core.dirty.borrow().tracked_stamps_len(), 0);
+        assert_eq!(
+            p0_intent_dev.flushes.get() - p0_flushes_retry,
+            0,
+            "P0 already clean; retry must issue 0 flushes on P0"
+        );
+        assert_eq!(
+            core.parity[0].metrics().intent_writes - p0_writes_retry,
+            0,
+            "P0 already clean; retry must issue 0 writes on P0"
+        );
+        assert_eq!(
+            p1_intent_dev.flushes.get() - p1_flushes_retry,
+            1,
+            "P1 retry must clear all 4 regions in 1 flush"
+        );
+        assert_eq!(
+            core.parity[1].metrics().intent_writes - p1_writes_retry,
+            1,
+            "P1 retry must clear all 4 regions in 1 write"
+        );
+
+        // Part 3: Busy/unsettled regions inside a bitmap page are skipped while
+        // the remaining eligible regions in the same page still batch into 1 flush.
+        for r in 0..4u64 {
+            smol::block_on(core.write(0, r * region, &w)).unwrap();
+        }
+        core.dirty.borrow_mut().pin_unsettled(2);
+        let write_gate_r1 = smol::block_on(core.clear_gate.enter_write(1..2));
+        let p0_flushes_part3 = p0_intent_dev.flushes.get();
+        let p1_flushes_part3 = p1_intent_dev.flushes.get();
+
+        let cleared_part3 = smol::block_on(core.clear_idle(300, 10)).unwrap();
+        assert_eq!(cleared_part3, 2, "only regions 0 and 3 are eligible");
+        assert_eq!(p0_intent_dev.flushes.get() - p0_flushes_part3, 1);
+        assert_eq!(p1_intent_dev.flushes.get() - p1_flushes_part3, 1);
+        assert!(!core.dirty_region_union().get(0));
+        assert!(core.dirty_region_union().get(1));
+        assert!(core.dirty_region_union().get(2));
+        assert!(!core.dirty_region_union().get(3));
+        drop(write_gate_r1);
+    }
+
+    #[test]
+    fn scratch_pool_scales_with_member_count() {
+        let (small, _) = make_array(2, 1);
+        assert_eq!(small.scratch.borrow().max_held(), 64);
+
+        let (wide, _) = make_array(20, 2);
+        assert_eq!(wide.scratch.borrow().max_held(), (20 + 2) * 4);
     }
 }

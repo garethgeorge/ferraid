@@ -285,6 +285,11 @@ impl ScratchPool {
     pub(crate) fn free_len(&self) -> usize {
         self.free.len()
     }
+
+    #[cfg(test)]
+    pub(crate) fn max_held(&self) -> usize {
+        self.max_held
+    }
 }
 
 /// Single-threaded RAII guard owning an [`AlignedBuf`] checked out from a

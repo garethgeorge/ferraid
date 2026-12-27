@@ -18,8 +18,9 @@ use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ferraid_core::array::{ArrayError, OpKind, OpUnit, Progress, RecoveryReport};
 use ferraid_core::layout::SWEEP_CHUNK_BYTES;
@@ -30,9 +31,216 @@ use ferraid_proto::status::{
 };
 
 use super::boot::{BootError, BootPhase, BootReadySender, MatchedResumeSpare, RecoveryOutcome};
-use super::mailbox::CoordRpcError;
+use super::mailbox::{CoordRpcError, DoorbellWakeFuture, EventfdDoorbell, wake_doorbell};
 use super::peek::PeekHandle;
 use super::{CoordState, Core};
+
+/// Reduced background sweep step budget (64 KiB vs 256 KiB idle) while
+/// foreground guest I/O is active or recently active, shrinking stripe-lock
+/// contention and per-step disk queue bursts.
+pub(crate) const THROTTLED_STEP_BYTES: u64 = 64 * 1024;
+/// Cooldown window after the last foreground guest I/O completes during which
+/// background sweeps remain paced (bridges gaps in synchronous QD=1 bursts).
+pub(crate) const GUEST_ACTIVITY_WINDOW: Duration = Duration::from_millis(100);
+/// Bounded cooperative pause between throttled background steps while
+/// foreground guest I/O is active/recent, yielding the coordinator loop so
+/// incoming guest I/Os drain promptly without starving background progress.
+pub(crate) const GUEST_ACTIVE_STEP_PAUSE: Duration = Duration::from_millis(2);
+
+/// Single-threaded foreground guest I/O activity tracker owned by
+/// [`JobRegistry`] to pace cooperative background sweeps (`rebuild`, `scrub`,
+/// `verify`).
+///
+/// Zero-cost when idle (`inflight == 0 && last_completed.is_none()` requires
+/// zero clock reads or timers) and zero clock reads while `inflight > 0`
+/// (only records `Instant::now()` when `inflight` drains `1 -> 0`).
+pub(crate) struct GuestIoActivity {
+    inflight: Cell<u32>,
+    last_completed: Cell<Option<Instant>>,
+    busy_window: Duration,
+    step_pause: Duration,
+}
+
+impl GuestIoActivity {
+    pub(crate) fn new() -> Self {
+        Self::with_params(GUEST_ACTIVITY_WINDOW, GUEST_ACTIVE_STEP_PAUSE)
+    }
+
+    pub(crate) fn with_params(busy_window: Duration, step_pause: Duration) -> Self {
+        Self {
+            inflight: Cell::new(0),
+            last_completed: Cell::new(None),
+            busy_window,
+            step_pause,
+        }
+    }
+
+    /// Enter a foreground guest I/O request, returning an RAII guard that
+    /// decrements `inflight` and starts the cooldown window when the last
+    /// concurrent request completes.
+    pub(crate) fn enter(self: &Rc<Self>) -> GuestIoGuard {
+        let next = self.inflight.get().saturating_add(1);
+        self.inflight.set(next);
+        GuestIoGuard {
+            activity: Rc::clone(self),
+        }
+    }
+
+    /// True if any foreground guest I/O is currently in flight or completed
+    /// within `busy_window` of `now`. Clears `last_completed` once expired so
+    /// subsequent idle checks avoid calling `Instant::now()`.
+    pub(crate) fn is_busy_at(&self, now: Instant) -> bool {
+        if self.inflight.get() > 0 {
+            return true;
+        }
+        let Some(last) = self.last_completed.get() else {
+            return false;
+        };
+        if now.saturating_duration_since(last) < self.busy_window {
+            true
+        } else {
+            self.last_completed.set(None);
+            false
+        }
+    }
+
+    /// True if foreground guest I/O is active or within `busy_window`.
+    pub(crate) fn is_busy(&self) -> bool {
+        if self.inflight.get() > 0 {
+            return true;
+        }
+        if self.last_completed.get().is_none() {
+            return false;
+        }
+        self.is_busy_at(Instant::now())
+    }
+
+    /// Per-step byte budget (`SWEEP_CHUNK_BYTES` when idle,
+    /// `THROTTLED_STEP_BYTES` while guest I/O is active/recent).
+    pub(crate) fn step_bytes(&self) -> u64 {
+        if self.is_busy() {
+            THROTTLED_STEP_BYTES
+        } else {
+            SWEEP_CHUNK_BYTES
+        }
+    }
+
+    /// Bounded cooperative pause after a non-terminal step, or `None` when
+    /// foreground guest I/O is idle (full speed).
+    pub(crate) fn pause_duration(&self) -> Option<Duration> {
+        if !self.step_pause.is_zero() && self.is_busy() {
+            Some(self.step_pause)
+        } else {
+            None
+        }
+    }
+}
+
+/// RAII token tracking one active foreground guest I/O on `ferraid-coord`.
+pub(crate) struct GuestIoGuard {
+    activity: Rc<GuestIoActivity>,
+}
+
+impl Drop for GuestIoGuard {
+    fn drop(&mut self) {
+        let next = self.activity.inflight.get().saturating_sub(1);
+        self.activity.inflight.set(next);
+        if next == 0 {
+            self.activity.last_completed.set(Some(Instant::now()));
+        }
+    }
+}
+
+/// Guest-activity-aware pacer passed into [`drive_step_job_with_hook`] for
+/// `rebuild`, `scrub`, and `verify`.
+pub(crate) struct JobPacer {
+    activity: Rc<GuestIoActivity>,
+    doorbell: Option<Arc<EventfdDoorbell>>,
+}
+
+impl JobPacer {
+    pub(crate) fn new(activity: Rc<GuestIoActivity>, doorbell: Arc<EventfdDoorbell>) -> Self {
+        Self {
+            activity,
+            doorbell: Some(doorbell),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_without_doorbell(activity: Rc<GuestIoActivity>) -> Self {
+        Self {
+            activity,
+            doorbell: None,
+        }
+    }
+
+    pub(crate) fn step_bytes(&self) -> u64 {
+        self.activity.step_bytes()
+    }
+
+    /// Yield for a bounded cooperative pause between non-terminal background
+    /// steps while foreground guest I/O is active/recent. Returns immediately
+    /// (zero timer overhead) when idle, and wakes immediately on `pause`,
+    /// `cancel`, or `shutdown`.
+    pub(crate) async fn wait_if_busy(&self, job: &BackgroundJob, shutdown: &Cell<bool>) {
+        if job.is_cancelled() || job.is_paused() || shutdown.get() {
+            return;
+        }
+        let Some(dur) = self.activity.pause_duration() else {
+            return;
+        };
+
+        enum PaceTimer {
+            WithDoorbell(DoorbellWakeFuture<smol::Timer>),
+            Plain(smol::Timer),
+        }
+
+        struct ThrottleWait<'a> {
+            job: &'a BackgroundJob,
+            shutdown: &'a Cell<bool>,
+            timer: PaceTimer,
+        }
+
+        impl Drop for ThrottleWait<'_> {
+            fn drop(&mut self) {
+                let _ = self.job.waker.take();
+            }
+        }
+
+        impl Future for ThrottleWait<'_> {
+            type Output = ();
+
+            fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+                if self.job.is_cancelled() || self.job.is_paused() || self.shutdown.get() {
+                    return Poll::Ready(());
+                }
+                let ready = match &mut self.timer {
+                    PaceTimer::WithDoorbell(t) => Pin::new(t).poll(cx).is_ready(),
+                    PaceTimer::Plain(t) => Pin::new(t).poll(cx).is_ready(),
+                };
+                if ready {
+                    Poll::Ready(())
+                } else {
+                    self.job.waker.set(Some(cx.waker().clone()));
+                    Poll::Pending
+                }
+            }
+        }
+
+        let timer = match &self.doorbell {
+            Some(db) => {
+                PaceTimer::WithDoorbell(wake_doorbell(Arc::clone(db), smol::Timer::after(dur)))
+            }
+            None => PaceTimer::Plain(smol::Timer::after(dur)),
+        };
+        ThrottleWait {
+            job,
+            shutdown,
+            timer,
+        }
+        .await;
+    }
+}
 
 /// Current wall-clock timestamp in Unix milliseconds.
 pub(crate) fn now_unix_ms() -> u64 {
@@ -390,7 +598,6 @@ impl BackgroundJob {
             return false;
         }
         self.paused.set(true);
-        #[cfg(test)]
         self.wake_for_shutdown();
         true
     }
@@ -514,6 +721,7 @@ pub(crate) struct JobRegistry {
     pub(crate) scrub: BackgroundJob,
     pub(crate) verify: BackgroundJob,
     pub(crate) recovery: BackgroundJob,
+    guest_activity: Rc<GuestIoActivity>,
     boot_id: u64,
     next_job_id: Cell<u64>,
     idle_clear_running: Cell<bool>,
@@ -527,11 +735,23 @@ impl JobRegistry {
             scrub: BackgroundJob::new(boot_id, 1, true),
             verify: BackgroundJob::new(boot_id, 1, true),
             recovery: BackgroundJob::new_boot_recovery(boot_id, 1, region_size),
+            guest_activity: Rc::new(GuestIoActivity::new()),
             boot_id,
             next_job_id: Cell::new(2),
             idle_clear_running: Cell::new(false),
             history: RefCell::new(JobHistory::default()),
         }
+    }
+
+    /// Record an in-flight foreground guest I/O request via RAII guard.
+    pub(crate) fn enter_guest_io(&self) -> GuestIoGuard {
+        self.guest_activity.enter()
+    }
+
+    /// Construct a [`JobPacer`] tied to this registry's foreground guest I/O
+    /// activity tracker and the coordinator's `io_uring` wakeup doorbell.
+    pub(crate) fn pacer(&self, doorbell: Arc<EventfdDoorbell>) -> JobPacer {
+        JobPacer::new(Rc::clone(&self.guest_activity), doorbell)
     }
 
     fn alloc_job_id(&self) -> u64 {
@@ -771,15 +991,18 @@ pub(crate) enum StepJobOutcome<R> {
 }
 
 /// Generic cooperative async driver for pauseable/cancellable background jobs
-/// (`Scrub`, `Verify`, `Rebuild`), with an optional async `after_step` hook
-/// invoked after each non-terminal step (e.g. rebuild checkpointing).
+/// (`Scrub`, `Verify`, `Rebuild`), with optional guest-activity-aware pacing
+/// and an async `after_step` hook invoked after each non-terminal step (e.g.
+/// rebuild checkpointing).
 ///
 /// Checks pause, cancel, and shutdown strictly between `step_fn` batches (never
 /// holding stripe locks while parked) and publishes snapshots on every step.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn drive_step_job_with_hook<R, StepFut, HookFut>(
     job: &BackgroundJob,
     shutdown: &Cell<bool>,
-    mut step_fn: impl FnMut() -> StepFut,
+    pacer: Option<&JobPacer>,
+    mut step_fn: impl FnMut(u64) -> StepFut,
     mut cancel_fn: impl FnMut() -> Option<R>,
     mut to_snapshot: impl FnMut(&R) -> LiveJobSnapshot,
     mut is_done: impl FnMut(&R) -> bool,
@@ -805,12 +1028,19 @@ where
         if shutdown.get() {
             return StepJobOutcome::Interrupted(last);
         }
-        match step_fn().await {
+        let step_bytes = pacer.map_or(SWEEP_CHUNK_BYTES, JobPacer::step_bytes);
+        match step_fn(step_bytes).await {
             Ok(r) => {
                 let done = is_done(&r);
                 job.publish_snapshot(to_snapshot(&r));
                 if done {
                     return StepJobOutcome::Done(r);
+                }
+                // Pace BEFORE `after_step` so any `Pause` or `Shutdown` arriving
+                // while parked in `ThrottleWait` still runs `after_step` (e.g.
+                // writing a clean-pause rebuild checkpoint) before parking/exiting.
+                if let Some(pacer) = pacer {
+                    pacer.wait_if_busy(job, shutdown).await;
                 }
                 after_step(&r).await;
                 last = Some(r);
@@ -1035,7 +1265,8 @@ mod tests {
         drive_step_job_with_hook(
             job,
             shutdown,
-            || {
+            None,
+            |_| {
                 let n = steps.get() + 1;
                 steps.set(n);
                 std::future::ready(step_fn(n))
@@ -1439,7 +1670,8 @@ mod tests {
         let fut = drive_step_job_with_hook(
             &job,
             &shutdown,
-            || {
+            None,
+            |_| {
                 let n = calls.get();
                 calls.set(n + 1);
                 async move {
@@ -1566,5 +1798,216 @@ mod tests {
         assert_eq!(registry.history_snapshot(), vec![failed_job]);
         assert!(registry.try_begin_idle_clear());
         registry.release_idle_clear();
+    }
+
+    #[test]
+    fn guest_io_activity_paces_while_active_or_in_cooldown_and_resets_when_idle() {
+        let activity = Rc::new(GuestIoActivity::with_params(
+            Duration::from_millis(50),
+            Duration::from_millis(2),
+        ));
+        let t0 = Instant::now();
+        assert!(!activity.is_busy_at(t0));
+        assert_eq!(activity.step_bytes(), SWEEP_CHUNK_BYTES);
+        assert_eq!(activity.pause_duration(), None);
+
+        // Overlapping foreground I/Os keep `is_busy` true until the last guard drops.
+        let g1 = activity.enter();
+        let g2 = activity.enter();
+        assert!(activity.is_busy());
+        assert_eq!(activity.step_bytes(), THROTTLED_STEP_BYTES);
+        assert_eq!(activity.pause_duration(), Some(Duration::from_millis(2)));
+
+        drop(g1);
+        assert!(activity.is_busy());
+        assert!(activity.last_completed.get().is_none());
+
+        drop(g2);
+        let done_at = activity
+            .last_completed
+            .get()
+            .expect("last_completed stamped");
+        assert!(activity.is_busy_at(done_at + Duration::from_millis(25)));
+        assert!(!activity.is_busy_at(done_at + Duration::from_millis(50)));
+        assert!(
+            activity.last_completed.get().is_none(),
+            "expired cooldown must clear last_completed so idle checks skip clock reads"
+        );
+        assert_eq!(activity.step_bytes(), SWEEP_CHUNK_BYTES);
+        assert_eq!(activity.pause_duration(), None);
+    }
+
+    #[test]
+    fn drive_step_job_adjusts_step_budget_for_guest_activity_and_interrupts_pause_immediately() {
+        // 1. Step budget dynamically switches 256 KiB -> 64 KiB under guest I/O and back.
+        let activity = Rc::new(GuestIoActivity::with_params(
+            Duration::ZERO,
+            Duration::from_millis(1),
+        ));
+        let pacer = JobPacer::new_without_doorbell(Rc::clone(&activity));
+        let job = BackgroundJob::new(11, 1, true);
+        assert!(job.try_begin(1));
+        let shutdown = Cell::new(false);
+        let budgets = RefCell::new(Vec::new());
+        let active_guard: RefCell<Option<GuestIoGuard>> = RefCell::new(None);
+        let step_idx = Cell::new(0u64);
+
+        let outcome = smol::block_on(drive_step_job_with_hook(
+            &job,
+            &shutdown,
+            Some(&pacer),
+            |step_bytes| {
+                budgets.borrow_mut().push(step_bytes);
+                let n = step_idx.get() + 1;
+                step_idx.set(n);
+                std::future::ready(Ok(scrub_report(n, 3, n >= 3, &[])))
+            },
+            || None,
+            |r| LiveJobSnapshot::Scrub(r.clone()),
+            |r| r.progress.done,
+            |r| {
+                if r.progress.cursor == 1 {
+                    *active_guard.borrow_mut() = Some(activity.enter());
+                } else if r.progress.cursor == 2 {
+                    *active_guard.borrow_mut() = None;
+                }
+                std::future::ready(())
+            },
+        ));
+        assert!(matches!(outcome, StepJobOutcome::Done(_)));
+        assert_eq!(
+            *budgets.borrow(),
+            vec![SWEEP_CHUNK_BYTES, THROTTLED_STEP_BYTES, SWEEP_CHUNK_BYTES]
+        );
+
+        // 2. Cancel and shutdown must wake a parked throttle timer immediately
+        //    (never waiting out a long step_pause).
+        for trigger_cancel in [true, false] {
+            let exe = smol::LocalExecutor::new();
+            let slow_activity = Rc::new(GuestIoActivity::with_params(
+                Duration::from_secs(10),
+                Duration::from_secs(10),
+            ));
+            let _held = slow_activity.enter();
+            let slow_pacer = Rc::new(JobPacer::new_without_doorbell(Rc::clone(&slow_activity)));
+            let slow_job = Rc::new(BackgroundJob::new(12, 1, true));
+            assert!(slow_job.try_begin(1));
+            let sd = Rc::new(Cell::new(false));
+
+            let job_t = Rc::clone(&slow_job);
+            let sd_t = Rc::clone(&sd);
+            let pacer_t = Rc::clone(&slow_pacer);
+            let steps = Rc::new(Cell::new(0u64));
+            let steps_t = Rc::clone(&steps);
+
+            let task = exe.spawn(async move {
+                drive_step_job_with_hook(
+                    &job_t,
+                    &sd_t,
+                    Some(&pacer_t),
+                    |_| {
+                        let n = steps_t.get() + 1;
+                        steps_t.set(n);
+                        std::future::ready(Ok(scrub_report(n, 5, false, &[])))
+                    },
+                    || Some(scrub_report(steps_t.get(), 5, false, &[])),
+                    |r| LiveJobSnapshot::Scrub(r.clone()),
+                    |r| r.progress.done,
+                    |_| std::future::ready(()),
+                )
+                .await
+            });
+
+            while exe.try_tick() {}
+            assert_eq!(steps.get(), 1);
+            assert!(
+                !task.is_finished(),
+                "job must be parked in ThrottleWait after step 1"
+            );
+
+            let t0 = Instant::now();
+            if trigger_cancel {
+                assert!(slow_job.request_cancel());
+            } else {
+                sd.set(true);
+                slow_job.wake_for_shutdown();
+            }
+            let out = smol::block_on(exe.run(task));
+            assert!(
+                t0.elapsed() < Duration::from_secs(1),
+                "throttle pause must wake immediately on cancel/shutdown, took {:?}",
+                t0.elapsed()
+            );
+            assert_eq!(steps.get(), 1);
+            if trigger_cancel {
+                assert!(matches!(out, StepJobOutcome::Cancelled(Some(_))));
+            } else {
+                assert!(matches!(out, StepJobOutcome::Interrupted(Some(_))));
+            }
+        }
+
+        // 3. Pause arriving while parked in ThrottleWait must wake immediately,
+        //    run `after_step` (so rebuild writes its clean-pause checkpoint),
+        //    and then park cleanly in `wait_if_paused` until resumed.
+        {
+            let exe = smol::LocalExecutor::new();
+            let slow_activity = Rc::new(GuestIoActivity::with_params(
+                Duration::from_secs(10),
+                Duration::from_secs(10),
+            ));
+            let _held = slow_activity.enter();
+            let slow_pacer = Rc::new(JobPacer::new_without_doorbell(Rc::clone(&slow_activity)));
+            let slow_job = Rc::new(BackgroundJob::new(13, 1, true));
+            assert!(slow_job.try_begin(1));
+            let sd = Rc::new(Cell::new(false));
+            let after_saw_paused = Rc::new(Cell::new(false));
+
+            let job_t = Rc::clone(&slow_job);
+            let sd_t = Rc::clone(&sd);
+            let pacer_t = Rc::clone(&slow_pacer);
+            let saw_paused_t = Rc::clone(&after_saw_paused);
+            let steps = Rc::new(Cell::new(0u64));
+            let steps_t = Rc::clone(&steps);
+
+            let task = exe.spawn(async move {
+                drive_step_job_with_hook(
+                    &job_t,
+                    &sd_t,
+                    Some(&pacer_t),
+                    |_| {
+                        let n = steps_t.get() + 1;
+                        steps_t.set(n);
+                        std::future::ready(Ok(scrub_report(n, 2, n >= 2, &[])))
+                    },
+                    || None,
+                    |r| LiveJobSnapshot::Scrub(r.clone()),
+                    |r| r.progress.done,
+                    |_| {
+                        if job_t.is_paused() {
+                            saw_paused_t.set(true);
+                        }
+                        std::future::ready(())
+                    },
+                )
+                .await
+            });
+
+            while exe.try_tick() {}
+            assert_eq!(steps.get(), 1);
+            assert!(!after_saw_paused.get());
+
+            assert!(slow_job.request_pause());
+            while exe.try_tick() {}
+            assert!(
+                after_saw_paused.get(),
+                "Pause arriving during ThrottleWait must invoke after_step before parking"
+            );
+            assert_eq!(steps.get(), 1, "must stay parked until resumed");
+            assert!(!task.is_finished());
+
+            assert!(slow_job.request_resume());
+            let out = smol::block_on(exe.run(task));
+            assert!(matches!(out, StepJobOutcome::Done(r) if r.progress.cursor == 2));
+        }
     }
 }
