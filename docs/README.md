@@ -21,6 +21,7 @@ It intentionally complements rather than duplicates:
 | [contracts.md](contracts.md) | `BlockDev` / `AlignedBuf` / `UringDev`, `ublk` target & `UBLK_F_USER_RECOVERY`, centralized device opens & discovery/assembly, unified planning/preflight/confirmation (`TargetAssessment`, `fingerprint_plan`, `OfflineOp`), dual-socket NDJSON IPC & telemetry, CLI output / `ExitClass`, TUI keybindings, and `systemd` / `udev` / `tmpfiles.d` integration |
 | [reusable-components.md](reusable-components.md) | "Reuse, don't reinvent" catalog of canonical shared primitives, test utilities, and VM harnesses across all 9 crates, paired with forbidden alternatives |
 | [testing.md](testing.md) | Verification tiers and Cargo profiles, test-type decision matrix, `SimDev` / `SimExecutor` physics, `ferraid-sim` suites and regression seeds, all 14 `fuzz_*` and 15 `prop_*` targets, `./scripts/bolero.sh` wrapper traps, Tier 3 KVM VM conformance (`ferraid-test`), combined coverage (`nix/run-coverage.sh`), and benchmarks |
+| [triage.md](triage.md) | Severity rubric (`S0`–`S3`), plain-English reporting guardrails, and right-sizing / anti-bloat rules for bugs, audit findings, and proposed fixes |
 
 ## Reading Paths by Task
 
@@ -34,7 +35,7 @@ Start with the minimal set of docs relevant to your change:
 - **On-disk formats, GPT layout, `ConfigMirror` commit, `IntentLog`, or `RebuildState`:**
   1. [formats-and-metadata.md](formats-and-metadata.md)
   2. [invariants.md](invariants.md) (`parent_hash` rule, `parity_epoch`, and evolution rules)
-  3. [testing.md](testing.md) (`fuzz_*` byte targets, `prop_*` tests, `sim_config_2pc`, and canaries)
+  3. [testing.md](testing.md) (`fuzz_*` byte targets, `prop_*` tests, `fuzz_config_2pc`, and canaries)
 - **`ublk`, `io_uring`, coordinator, backing opens, discovery, or pool assembly:**
   1. [architecture.md](architecture.md) (threading & doorbell mailbox model)
   2. [contracts.md](contracts.md) (`UringDev`, `ublk` recovery, `ExclusiveBacking`, two-phase assembly)
@@ -46,6 +47,10 @@ Start with the minimal set of docs relevant to your change:
   1. [testing.md](testing.md)
   2. [invariants.md](invariants.md) (canary matrix & architectural guard tests)
   3. [reusable-components.md](reusable-components.md) (`test_seed`, `SimRig`, `define_fuzz_summary!`, `ArrayRig`, `DaemonChild`, `DmDevice`, `LoopDev`)
+- **Triaging bugs, audit findings, or scoping proposed fixes:**
+  1. [triage.md](triage.md) (`S0`–`S3` rubric, plain-English reporting, and anti-bloat rules)
+  2. [invariants.md](invariants.md) (when checking whether a finding violates a load-bearing invariant)
+  3. [reusable-components.md](reusable-components.md) (to keep fixes minimal via existing helpers)
 
 ## Maintenance Rules
 

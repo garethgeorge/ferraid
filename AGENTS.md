@@ -36,6 +36,7 @@ Load only the doc matching your task:
 | `BlockDev`/`UringDev`, `ublk`, `ExclusiveBacking`, assembly, `TargetAssessment`/`fingerprint_plan`/`OfflineOp`, NDJSON IPC, CLI/TUI, systemd/udev | [`docs/contracts.md`](docs/contracts.md) |
 | Existing helpers, pools, sync primitives, test rigs, and VM harnesses (reuse first) | [`docs/reusable-components.md`](docs/reusable-components.md) |
 | Test tiers, `SimDev`/`SimExecutor`, 14 `fuzz_*` & 15 `prop_*` targets, `bolero.sh`, VM conformance, coverage, benchmarks | [`docs/testing.md`](docs/testing.md) |
+| Severity rubric (`S0`–`S3`), plain-English reporting guardrails, and right-sizing / anti-bloat rules | [`docs/triage.md`](docs/triage.md) |
 | `GF(2^8)` field math, MDS proof, upstream `lib/raid6` / Unraid / OpenZFS mappings | [`crates/ferraid-parity/README.md`](crates/ferraid-parity/README.md) |
 
 ## Dev environment (Nix)

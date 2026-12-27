@@ -53,7 +53,7 @@ Every invariant below is structured as **Invariant → Why / Failure Mode → Co
 ### Never clear dirty bits on a `Rebuilding` parity disk
 - **Invariant:** `clear_idle()` and `settle()` collect candidates and clear dirty bits strictly on `healthy_parity()` (`Healthy && !intent_degraded`), never on `Rebuilding` parity disks.
 - **Why / Failure Mode:** A rebuilding parity disk still lacks consistent parity in un-rebuilt regions; clearing its dirty bits prematurely hides inconsistent regions across a crash.
-- **Code Anchor:** `crates/ferraid-core/src/array/mod.rs` (`healthy_dirty_region_union`, `clear_idle_region_on_parity`).
+- **Code Anchor:** `crates/ferraid-core/src/array/mod.rs` (`healthy_dirty_region_union`, `clear_idle_page_on_parity`).
 - **Enforcer:** Canary `canary-rebuilding-parity-clear` (`canary_rebuilding_parity_clear_is_caught`).
 
 ### External intent-log `EIO` never fails a healthy parity disk
@@ -182,7 +182,7 @@ Each feature flag in `crates/ferraid-core/Cargo.toml` (forwarded by `crates/ferr
 | `canary-skip-intent` | `canary_write_hole_is_caught` | `crates/ferraid-core/src/array/mod.rs` (`ArrayCore::write`) — skips `mark_regions_dirty` | Write-hole mark-before-write |
 | `canary-ignore-write-error` | `canary_swallowed_write_error_is_caught` | `crates/ferraid-core/src/array/mod.rs` (`ArrayCore::write`) — swallows `data_lease.write` error | Data write error propagation |
 | `canary-clear-idle-no-flush` | `canary_clear_idle_write_hole_is_caught` | `crates/ferraid-core/src/array/mod.rs` (`clear_idle`) — mints fake `AllWritableFlushedProof` without flushing | Flush-before-clear ordering |
-| `canary-rebuilding-parity-clear` | `canary_rebuilding_parity_clear_is_caught` | `crates/ferraid-core/src/array/mod.rs` (`clear_idle`, `clear_idle_region_on_parity`) — uses `writable_parity()` instead of `healthy_parity()` | Never clear `Rebuilding` parity dirty bits |
+| `canary-rebuilding-parity-clear` | `canary_rebuilding_parity_clear_is_caught` | `crates/ferraid-core/src/array/mod.rs` (`clear_idle`, `clear_idle_page_on_parity`) — uses `writable_parity()` instead of `healthy_parity()` | Never clear `Rebuilding` parity dirty bits |
 | `canary-config-reuse-seqno` | `canary_config_reuse_seqno_is_caught` | `crates/ferraid-core/src/config_store.rs` (`try_update_reporting_failed`) — reuses `seqno + 1` instead of `next_seqno` | Strictly monotonic config seqnos |
 | `canary-offarray-fail-parity-on-intent-eio` | `canary_offarray_fail_parity_on_intent_eio_is_caught` | `crates/ferraid-core/src/disk/parity.rs` (`IntentLocation::External` fatal branch) — calls `mark_failed` on parity disk | External intent `EIO` degrades intent, never fails parity |
 | `canary-stale-parity-epoch` | `canary_stale_parity_epoch_is_caught` | `crates/ferraid-core/src/meta.rs` (`fence_absent_parity_for_rw_degraded`) & `crates/ferraid-core/src/intent.rs` (`IntentParams::matches_expected`) — skips bump and check | Degraded R/W absent-parity epoch fence & stale replug rejection |

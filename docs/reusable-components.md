@@ -15,7 +15,7 @@
 | `sync::range_lock::RangeLockTable` (`crates/ferraid-core/src/sync/range_lock.rs`) | Conflict-ordered FIFO exclusive interval lock over `Range<u64>` with recycled scratch and stack-inline `RangeWakeBatch` (`INLINE_WAKERS = 4`) | Nesting two range locks, passing empty ranges, or rolling ad-hoc stripe lock maps |
 | `sync::waiters::{WaiterSet, WakeBatch, WaitCell}` (`crates/ferraid-core/src/sync/waiters.rs`) | Borrow-safe waiter parking that guarantees `RefCell` borrows drop before `Waker::wake()` | Calling `waker.wake()` while holding a `RefCell` borrow |
 
-## 2. Sealed Persistence, Identity & 2PC (`ferraid-core`)
+## 2. Sealed Persistence, Identity & 1-Phase Config (`ferraid-core`)
 
 | Component & Canonical Path | Purpose / When to Use | Anti-Pattern / Forbidden Alternative |
 |---|---|---|
@@ -85,7 +85,7 @@
 | Component & Canonical Path | Purpose / When to Use | Anti-Pattern / Forbidden Alternative |
 |---|---|---|
 | `scratch_base()` (`crates/ferraid-test/src/lib.rs`) | Returns `FERRAID_TEST_TMPDIR` or `/var/tmp` (real on-disk FS for `O_DIRECT` backing images) | Using `/tmp` (may be tmpfs in VMs and reject `O_DIRECT`) |
-| `ArrayRig` (`crates/ferraid-test/src/array_rig.rs`) | Throwaway `ConfigPlacement::All` pool (`RIG_REGION_SIZE = 64 MiB`) with isolated `host_config_dir` and short `/tmp/fr-*` run dir | Sharing global `/var/lib/ferraid/pools` or `/run/ferraid` across tests |
+| `ArrayRig` (`crates/ferraid-test/src/array_rig.rs`) | Throwaway `ConfigPlacement::OnDisk` pool (`RIG_REGION_SIZE = 64 MiB`) with isolated `host_config_dir` and short `/tmp/fr-*` run dir | Sharing global `/var/lib/ferraid/pools` or `/run/ferraid` across tests |
 | `DaemonChild`, `DaemonOpts` (`crates/ferraid-test/src/harness.rs`) | Spawns real `ferraid up --foreground`, parses socket/ublk output, supports graceful `stop()`, `kill9()`, and `kill9_preserve_quiesced()` | Raw `Command::spawn` without RAII teardown or quiesced-ublk cleanup |
 | `LoopDev`, `DmDevice`, `dm_target_available`, `dm_flakey_drop_writes_table` (`crates/ferraid-test/src/harness.rs`) | RAII `losetup` (with `--partscan` / `--sector-size`) and `dmsetup` wrappers with retry loops on reload/drop | Leaking loop or device-mapper devices on test panic |
 | `fs::{mkfs, mount, mount_loop_ro_slice, mount_ro_norecovery, xfs_repair_check, e2fsck_check, force_unmount}` (`crates/ferraid-test/src/fs.rs`) | RAII `MountGuard`, filesystem creation/checks, and post-`SIGKILL` cleanup | Manual `mount`/`umount` without drop guard |

@@ -88,7 +88,7 @@ A running pool daemon (`ferraid serve <PoolGuid>` or `ferraid up --foreground`) 
 flowchart LR
     kernel["Linux kernel\n/dev/ublkbN (per data vdev)"]
     vd["ferraid-vd{vdev} (1 per data vdev)\nnr_queues=1, queue_depth=64\nUblkQueue + LocalExecutor\nReplyRouter + ScratchPool + vd_pump_task"]
-    coord["ferraid-coord (1 thread)\nLocalExecutor<'static>\nUringReactor (256 slots)\nRc<ArrayCore<MeteredUringDev>>\nRc<ConfigManager<UringDev>>\nJobRegistry + 1s housekeeping"]
+    coord["ferraid-coord (1 thread)\nLocalExecutor<'static>\nUringReactor (512 slots)\nRc<ArrayCore<MeteredUringDev>>\nRc<ConfigManager<UringDev>>\nJobRegistry + 1s housekeeping"]
     unblock["smol::unblock pool\nConfigManager host commits,\nspare prep, rebuild.state,\nublk.json hash sync, Execute preflight"]
     disks["Backing devices\nO_DIRECT | O_EXCL + flock"]
     peek["PeekHandle\nRwLock<Arc<CoreSnapshot>>\nAtomicDiskTelemetry / AtomicIoClassHist\nEventLog (256) + Telemetry ring (120)"]
