@@ -8,9 +8,9 @@
 //! - [`control`]: `PoolService` worker lifecycle (`ferraid serve <PoolGuid>`,
 //!   `up`, mount-aware phased `down`, orphan cleanup, `udev-link`,
 //!   `WatchdogGuard`, pure-Rust `sd_notify`), the dual-socket NDJSON IPC reactor
-//!   (`admin.sock` `0600` / `mon.sock` `0660 root:ferraid-mon`), embedded
-//!   systemd/udev/tmpfiles installation, and `downcast_ref`-only error
-//!   classification (`ExitClass`, `CliExitError`, `classify_error`).
+//!   (`admin.sock` `0600` / `mon.sock` `0660 root:ferraid-mon`), and
+//!   `downcast_ref`-only error classification (`ExitClass`, `CliExitError`,
+//!   `classify_error`).
 
 #![allow(async_fn_in_trait)]
 

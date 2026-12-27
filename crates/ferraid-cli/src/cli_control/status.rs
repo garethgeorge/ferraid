@@ -25,7 +25,7 @@ use crate::render::{
     self, ColorMode, PoolHealthBadge, PoolSummary, RenderStyle, config_placement_str,
     parity_coding_label,
 };
-use crate::sampler::{ObserveOutcome, TelemetrySampler};
+use ferraid_proto::sampler::{ObserveOutcome, TelemetrySampler};
 
 use super::fetch_status;
 

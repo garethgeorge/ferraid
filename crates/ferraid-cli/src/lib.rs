@@ -2,7 +2,7 @@
 //!
 //! Dispatches daily top-level verbs (`status`, `top`, `events`, `up`, `down`,
 //! `scrub`, `cancel`, `pause`, `resume`, `serve`) alongside `pool`, `disk`,
-//! `inspect-config`, `systemd`, `completions`, and hidden `internal udev-link`
+//! `inspect-config`, `completions`, and hidden `internal udev-link`
 //! subcommands ([`cli`], [`cli_control`], [`cli_offline`], [`cli_daemon`],
 //! [`inspect_config`]). Wraps `--json` results in nested `CliJsonEnvelope` /
 //! `CliJsonErrorEnvelope` with exit codes `0`/`1`/`2`/`3` ([`output`]), renders
@@ -16,7 +16,10 @@ pub mod cli_offline;
 pub mod inspect_config;
 pub mod output;
 pub mod render;
-pub mod sampler;
+// Keep `crates/ferraid-cli/src/tui/` `crate::sampler::*` paths resolving
+// without retaining a separate pass-through `sampler.rs` file.
+#[cfg(feature = "tui")]
+pub(crate) use ferraid_proto::sampler;
 #[cfg(test)]
 pub(crate) mod test_support;
 #[cfg(feature = "tui")]

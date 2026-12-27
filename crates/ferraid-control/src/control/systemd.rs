@@ -11,6 +11,42 @@ use std::os::unix::net::{SocketAddr, UnixDatagram};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
+use ferraid_core::meta::PoolGuid;
+
+/// Standard systemd unit search paths checked by
+/// [`is_ferraid_service_unit_installed`].
+pub const SYSTEMD_UNIT_SEARCH_PATHS: &[&str] = &[
+    "/etc/systemd/system/ferraid@.service",
+    "/run/systemd/system/ferraid@.service",
+    "/usr/local/lib/systemd/system/ferraid@.service",
+    "/usr/lib/systemd/system/ferraid@.service",
+    "/lib/systemd/system/ferraid@.service",
+];
+
+/// Return `true` iff any path in `candidates` resolves via `stat(2)` to a
+/// regular file (following symlinks so NixOS/systemd symlinked unit files
+/// return `true`, while missing paths, directories, dangling symlinks, and
+/// `/dev/null` masks return `false`).
+pub fn unit_installed_in<P: AsRef<Path>>(candidates: &[P]) -> bool {
+    candidates.iter().any(|p| p.as_ref().is_file())
+}
+
+/// Stat-only check (zero subprocess spawn; safe in containers and NixOS) for
+/// whether `ferraid@.service` is installed in any standard systemd unit search
+/// directory.
+pub fn is_ferraid_service_unit_installed() -> bool {
+    unit_installed_in(SYSTEMD_UNIT_SEARCH_PATHS)
+}
+
+/// Shared remediation instruction when `ferraid@.service` is not installed.
+pub fn missing_service_unit_remediation(pool: &str, pool_guid: PoolGuid) -> String {
+    format!(
+        "install the packaged `ferraid@.service` unit (`packaging/systemd/ferraid@.service`, \
+         plus udev/tmpfiles rules) and run `systemctl daemon-reload`, or serve manually with \
+         `ferraid up --foreground {pool}` or `ferraid serve {}`",
+        pool_guid.to_hex()
+    )
+}
 
 /// Environment variable set by `systemd` for `Type=notify` services.
 pub(crate) const NOTIFY_SOCKET_ENV: &str = "NOTIFY_SOCKET";
@@ -259,5 +295,71 @@ mod tests {
         let tmp = tempdir();
         let missing = tmp.path().join("does-not-exist.sock");
         assert!(sd_notify_to(Some(missing.as_os_str()), "READY=1").is_err());
+    }
+
+    #[test]
+    fn unit_installed_in_checks_regular_files_and_symlinks_only() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempdir();
+        let missing = tmp.path().join("missing.service");
+        let dir_path = tmp.path().join("dir.service");
+        std::fs::create_dir(&dir_path).unwrap();
+
+        let dangling = tmp.path().join("dangling.service");
+        symlink(tmp.path().join("no-such-target"), &dangling).unwrap();
+
+        let masked = tmp.path().join("masked.service");
+        symlink("/dev/null", &masked).unwrap();
+
+        assert!(!unit_installed_in::<&Path>(&[]));
+        assert!(!unit_installed_in(&[
+            missing.as_path(),
+            dir_path.as_path(),
+            dangling.as_path(),
+            masked.as_path(),
+        ]));
+
+        // Regular file at any position returns true.
+        let regular = tmp.path().join("ferraid@.service");
+        std::fs::write(&regular, b"[Unit]\nDescription=test\n").unwrap();
+        assert!(unit_installed_in(&[missing.as_path(), regular.as_path()]));
+
+        // NixOS-style symlink resolving to a regular file returns true.
+        let store_unit = tmp.path().join("nix-store-unit");
+        std::fs::write(&store_unit, b"[Unit]\nDescription=nix\n").unwrap();
+        let linked = tmp.path().join("linked-ferraid@.service");
+        symlink(&store_unit, &linked).unwrap();
+        assert!(unit_installed_in(&[missing.as_path(), linked.as_path()]));
+
+        // Standard search list has all 5 expected systemd paths.
+        assert_eq!(
+            SYSTEMD_UNIT_SEARCH_PATHS,
+            &[
+                "/etc/systemd/system/ferraid@.service",
+                "/run/systemd/system/ferraid@.service",
+                "/usr/local/lib/systemd/system/ferraid@.service",
+                "/usr/lib/systemd/system/ferraid@.service",
+                "/lib/systemd/system/ferraid@.service",
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_service_unit_remediation_includes_packaged_and_manual_options() {
+        let guid = PoolGuid::try_from(ferraid_core::meta::Guid([0xab; 16])).unwrap();
+        let msg = missing_service_unit_remediation("tank", guid);
+        assert!(msg.contains("ferraid@.service"), "got: {msg}");
+        assert!(
+            msg.contains("packaging/systemd/ferraid@.service"),
+            "got: {msg}"
+        );
+        assert!(msg.contains("udev/tmpfiles"), "got: {msg}");
+        assert!(msg.contains("ferraid up --foreground tank"), "got: {msg}");
+        assert!(
+            msg.contains(&format!("ferraid serve {}", guid.to_hex())),
+            "got: {msg}"
+        );
+        assert!(!msg.contains("sudo ferraid"), "got: {msg}");
     }
 }

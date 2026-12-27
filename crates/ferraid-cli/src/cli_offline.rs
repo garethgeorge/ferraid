@@ -2,41 +2,67 @@
 //! `pool rename` (offline only), `pool recover`, `disk add`, `disk remove`,
 //! `disk wipe`, and `disk rebind`.
 //!
-//! Every mutating verb executes one uniform `Preview -> Confirm -> Lock & Apply`
-//! pipeline via [`OfflineOp`] and `run_offline_op`: dry-run runs only
-//! `preview()`, wet-run confirms the plan and invokes `apply(Some(&plan))`
-//! under `PoolLockGuard` and exclusive backing locks.
+//! Every mutating verb executes via [`OfflineOp`] and `run_offline_op`:
+//! dry-run (`--dry-run`) runs only `preview()`; non-interactive `--yes` runs
+//! single-pass `apply(None)` directly under `PoolLockGuard` and exclusive
+//! backing locks (still enforcing confirmations, mounts/holders, and preflight
+//! guards); interactive wet-run runs `preview() -> confirm -> apply(Some(&plan))`.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use ferraid_core::meta::ConfigPlacement;
+use ferraid_core::meta::{ConfigPlacement, Guid, PoolGuid};
 
 use crate::cli::{PlanConfirmArgs, PlanConfirmOutcome, confirm_action_plan, guid_short, role_str};
 use crate::output::CommandOutcome;
-use crate::render::{config_placement_str, human_bytes};
+use crate::render::{RenderStyle, config_placement_str, human_bytes};
 use ferraid_control::admin::op::{LocalPoolTarget, OfflineOp};
 use ferraid_control::admin::{pool_admin, pool_create};
+use ferraid_control::control::systemd::{
+    is_ferraid_service_unit_installed, missing_service_unit_remediation,
+};
 use ferraid_datapath::disk::host_config::lookup_host_pool;
 use ferraid_datapath::disk::pool_lock::resolve_run_dir;
 use ferraid_datapath::disk::select::{PoolSelectError, locate_pool_devices};
 
-/// Universal offline runner: dry-run executes only `op.preview()`; wet-run
-/// confirms the previewed plan and calls `op.apply(Some(&plan))`.
+/// Universal offline runner:
+/// - `--yes` without `--dry-run`: single-pass `op.apply(None)` directly under
+///   locks (enforcing confirmations, mounts/holders, and preflight guards).
+/// - Otherwise: `op.preview()` -> `confirm_action_plan()` -> `op.apply(Some(&plan))`
+///   (returning early on `--dry-run`).
 fn run_offline_op<O: OfflineOp>(
     op: &O,
     plan_args: PlanConfirmArgs,
     render_report: impl FnOnce(O::Report) -> Result<CommandOutcome>,
 ) -> Result<CommandOutcome> {
-    let plan = op.preview()?;
-    if let PlanConfirmOutcome::DryRun(outcome) =
-        confirm_action_plan(&plan, &op.confirm_flags(), plan_args)?
-    {
-        return Ok(outcome);
-    }
-    let report = op.apply(Some(&plan))?;
+    let report = if plan_args.yes && !plan_args.dry_run {
+        op.apply(None)?
+    } else {
+        let plan = op.preview()?;
+        if let PlanConfirmOutcome::DryRun(outcome) =
+            confirm_action_plan(&plan, &op.confirm_flags(), plan_args)?
+        {
+            return Ok(outcome);
+        }
+        op.apply(Some(&plan))?
+    };
     render_report(report)
+}
+
+fn append_missing_systemd_unit_hint(
+    human: &mut String,
+    pool: &str,
+    array_guid: Guid,
+    unit_installed: bool,
+) {
+    if !unit_installed && let Ok(pool_guid) = PoolGuid::try_from(array_guid) {
+        let _ = writeln!(
+            human,
+            "NOTE: `ferraid@.service` is not installed; {}.",
+            missing_service_unit_remediation(pool, pool_guid)
+        );
+    }
 }
 
 fn locate_offline_members(
@@ -71,6 +97,64 @@ fn locate_offline_members(
 
 // ---- `ferraid pool create` -------------------------------------------------
 
+fn format_pool_create_outcome(
+    pool: &str,
+    report: &pool_create::FormatReport,
+    unit_installed: bool,
+) -> Result<CommandOutcome> {
+    let mut human = String::new();
+    let _ = writeln!(human, "pool '{pool}' created:");
+    let _ = writeln!(human, "  array guid: {}", report.array_guid);
+    let _ = writeln!(
+        human,
+        "  placement:  {}",
+        config_placement_str(report.config_placement)
+    );
+    for d in &report.disks {
+        let role = role_str(d.role);
+        let meta_desc = if d.meta_bytes == 0 {
+            "0 bytes ferraid config metadata (zero-touch)".to_string()
+        } else {
+            format!("{} reserved for config partition", d.meta_bytes)
+        };
+        let _ = writeln!(
+            human,
+            "  {role} disk {} ({}): {} ({} usable bytes), {meta_desc}\n    guid {}",
+            d.label,
+            d.path.display(),
+            human_bytes(d.usable_bytes),
+            d.usable_bytes,
+            d.guid
+        );
+    }
+    let _ = writeln!(
+        human,
+        "  parity cover: {} ({} bytes)",
+        human_bytes(report.parity_cover),
+        report.parity_cover
+    );
+    let _ = writeln!(
+        human,
+        "  {} region(s) marked for initial parity sync (runs on first `ferraid up`)",
+        report.regions_to_sync
+    );
+    if let Some(ref warn) = report.config_redundancy_warning {
+        let _ = writeln!(human, "WARNING: {warn}");
+    }
+    append_missing_systemd_unit_hint(&mut human, pool, report.array_guid, unit_installed);
+    CommandOutcome::ok(
+        human,
+        &serde_json::json!({
+            "pool": pool,
+            "array_guid": report.array_guid.to_hex(),
+            "config_placement": config_placement_str(report.config_placement),
+            "parity_cover": report.parity_cover,
+            "regions_to_sync": report.regions_to_sync,
+            "warning": report.config_redundancy_warning,
+        }),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_pool_create(
     pool: &str,
@@ -88,60 +172,65 @@ pub fn cmd_pool_create(
         opts,
     };
     run_offline_op(&op, plan_args, |report| {
-        let mut human = String::new();
-        let _ = writeln!(human, "pool '{pool}' created:");
-        let _ = writeln!(human, "  array guid: {}", report.array_guid);
-        let _ = writeln!(
-            human,
-            "  placement:  {}",
-            config_placement_str(report.config_placement)
-        );
-        for d in &report.disks {
-            let role = role_str(d.role);
-            let meta_desc = if d.meta_bytes == 0 {
-                "0 bytes ferraid config metadata (zero-touch)".to_string()
-            } else {
-                format!("{} reserved for config partition", d.meta_bytes)
-            };
-            let _ = writeln!(
-                human,
-                "  {role} disk {} ({}): {} ({} usable bytes), {meta_desc}\n    guid {}",
-                d.label,
-                d.path.display(),
-                human_bytes(d.usable_bytes),
-                d.usable_bytes,
-                d.guid
-            );
-        }
-        let _ = writeln!(
-            human,
-            "  parity cover: {} ({} bytes)",
-            human_bytes(report.parity_cover),
-            report.parity_cover
-        );
-        let _ = writeln!(
-            human,
-            "  {} region(s) marked for initial parity sync (runs on first `ferraid up`)",
-            report.regions_to_sync
-        );
-        if let Some(ref warn) = report.config_redundancy_warning {
-            let _ = writeln!(human, "WARNING: {warn}");
-        }
-        CommandOutcome::ok(
-            human,
-            &serde_json::json!({
-                "pool": pool,
-                "array_guid": report.array_guid.to_hex(),
-                "config_placement": config_placement_str(report.config_placement),
-                "parity_cover": report.parity_cover,
-                "regions_to_sync": report.regions_to_sync,
-                "warning": report.config_redundancy_warning,
-            }),
-        )
+        format_pool_create_outcome(pool, &report, is_ferraid_service_unit_installed())
     })
 }
 
 // ---- `ferraid pool import` -------------------------------------------------
+
+fn format_pool_import_outcome(
+    rep: &pool_admin::ImportReport,
+    style: RenderStyle,
+    unit_installed: bool,
+) -> Result<CommandOutcome> {
+    let mut human = String::new();
+    let _ = writeln!(
+        human,
+        "pool '{}' imported (guid {}, placement {}, config seqno {}):",
+        rep.array_name,
+        guid_short(rep.array_guid.short_hex(), style),
+        config_placement_str(rep.config_placement),
+        rep.seqno
+    );
+    let _ = writeln!(human, "  local config: {}", rep.config_path.display());
+    let _ = writeln!(
+        human,
+        "  locality:     {}",
+        if rep.was_foreign {
+            "foreign -> local"
+        } else {
+            "local-corrupt -> local (repaired with --force)"
+        }
+    );
+    if rep.assumed_clean {
+        let _ = writeln!(
+            human,
+            "  parity epoch: preserved (--trust-existing-parity); run `ferraid scrub {}` after \
+             starting to verify parity consistency",
+            rep.array_name
+        );
+    } else {
+        let _ = writeln!(
+            human,
+            "  parity epoch: bumped on {} parity member(s) (first `ferraid up` will run a full \
+             parity resync to fence any stale parity)",
+            rep.epochs_bumped
+        );
+    }
+    append_missing_systemd_unit_hint(&mut human, &rep.array_name, rep.array_guid, unit_installed);
+    CommandOutcome::ok(
+        human,
+        &serde_json::json!({
+            "pool": rep.array_name,
+            "array_guid": rep.array_guid.to_hex(),
+            "config_seqno": rep.seqno,
+            "was_foreign": rep.was_foreign,
+            "assumed_clean": rep.assumed_clean,
+            "epochs_bumped": rep.epochs_bumped,
+            "config_path": rep.config_path.display().to_string(),
+        }),
+    )
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_pool_import(
@@ -167,52 +256,7 @@ pub fn cmd_pool_import(
         run_dir: Some(&run_dir),
     };
     run_offline_op(&op, plan_args, |rep| {
-        let mut human = String::new();
-        let _ = writeln!(
-            human,
-            "pool '{}' imported (guid {}, placement {}, config seqno {}):",
-            rep.array_name,
-            guid_short(rep.array_guid.short_hex(), plan_args.style),
-            config_placement_str(rep.config_placement),
-            rep.seqno
-        );
-        let _ = writeln!(human, "  local config: {}", rep.config_path.display());
-        let _ = writeln!(
-            human,
-            "  locality:     {}",
-            if rep.was_foreign {
-                "foreign -> local"
-            } else {
-                "local-corrupt -> local (repaired with --force)"
-            }
-        );
-        if rep.assumed_clean {
-            let _ = writeln!(
-                human,
-                "  parity epoch: preserved (--trust-existing-parity); run `ferraid scrub {}` after \
-                 starting to verify parity consistency",
-                rep.array_name
-            );
-        } else {
-            let _ = writeln!(
-                human,
-                "  parity epoch: bumped on {} parity member(s) (first `ferraid up` will run a full \
-                 parity resync to fence any stale parity)",
-                rep.epochs_bumped
-            );
-        }
-        CommandOutcome::ok(
-            human,
-            &serde_json::json!({
-                "pool": rep.array_name,
-                "array_guid": rep.array_guid.to_hex(),
-                "config_seqno": rep.seqno,
-                "was_foreign": rep.was_foreign,
-                "assumed_clean": rep.assumed_clean,
-                "epochs_bumped": rep.epochs_bumped,
-                "config_path": rep.config_path.display().to_string(),
-            }),
-        )
+        format_pool_import_outcome(&rep, plan_args.style, is_ferraid_service_unit_installed())
     })
 }
 
@@ -2916,6 +2960,471 @@ mod tests {
         assert_eq!(env["data"]["pool"], "split_d0");
         assert_eq!(env["data"]["config_seqno"], 3);
         assert_eq!(env["data"]["replicas_synced"], 3);
+    }
+
+    #[test]
+    fn pool_create_and_import_missing_systemd_unit_hint_is_human_only() {
+        let guid = Guid([0x2a; 16]);
+        let guid_hex = guid.to_hex();
+
+        let create_rep = pool_create::FormatReport {
+            array_guid: guid,
+            config_placement: ConfigPlacement::OnDisk,
+            disks: vec![pool_create::FormatDiskReport {
+                label: "data-0".into(),
+                guid: Guid([0x01; 16]),
+                path: PathBuf::from("/dev/sda"),
+                role: MemberRole::Data,
+                usable_bytes: 16 << 20,
+                meta_bytes: 1 << 20,
+            }],
+            parity_cover: 16 << 20,
+            regions_to_sync: 256,
+            config_redundancy_warning: None,
+        };
+        let create_missing = format_pool_create_outcome("tank", &create_rep, false).unwrap();
+        let create_present = format_pool_create_outcome("tank", &create_rep, true).unwrap();
+
+        let mut human_missing = Vec::new();
+        let mut human_present = Vec::new();
+        let mut json_missing = Vec::new();
+        let mut json_present = Vec::new();
+        crate::output::emit_outcome(&create_missing, false, &mut human_missing).unwrap();
+        crate::output::emit_outcome(&create_present, false, &mut human_present).unwrap();
+        crate::output::emit_outcome(&create_missing, true, &mut json_missing).unwrap();
+        crate::output::emit_outcome(&create_present, true, &mut json_present).unwrap();
+
+        let create_missing_s = String::from_utf8(human_missing).unwrap();
+        let create_present_s = String::from_utf8(human_present).unwrap();
+        assert!(
+            create_missing_s.contains("ferraid@.service"),
+            "{create_missing_s}"
+        );
+        assert!(
+            create_missing_s.contains("packaging/systemd/ferraid@.service"),
+            "{create_missing_s}"
+        );
+        assert!(
+            create_missing_s.contains("ferraid up --foreground tank"),
+            "{create_missing_s}"
+        );
+        assert!(
+            create_missing_s.contains(&format!("ferraid serve {guid_hex}")),
+            "{create_missing_s}"
+        );
+        assert!(!create_missing_s.contains("sudo ferraid"));
+        assert!(!create_present_s.contains("ferraid@.service"));
+        assert_eq!(
+            json_missing, json_present,
+            "pool create --json output must stay unchanged regardless of systemd unit presence"
+        );
+
+        let import_rep = pool_admin::ImportReport {
+            array_name: "vault".into(),
+            array_guid: guid,
+            config_placement: ConfigPlacement::OnDisk,
+            seqno: 4,
+            assumed_clean: false,
+            epochs_bumped: 1,
+            was_foreign: true,
+            config_path: PathBuf::from("/var/lib/ferraid/pools/x/config.img"),
+        };
+        let imp_missing =
+            format_pool_import_outcome(&import_rep, RenderStyle::PLAIN, false).unwrap();
+        let imp_present =
+            format_pool_import_outcome(&import_rep, RenderStyle::PLAIN, true).unwrap();
+
+        let mut imp_h_miss = Vec::new();
+        let mut imp_h_pres = Vec::new();
+        let mut imp_j_miss = Vec::new();
+        let mut imp_j_pres = Vec::new();
+        crate::output::emit_outcome(&imp_missing, false, &mut imp_h_miss).unwrap();
+        crate::output::emit_outcome(&imp_present, false, &mut imp_h_pres).unwrap();
+        crate::output::emit_outcome(&imp_missing, true, &mut imp_j_miss).unwrap();
+        crate::output::emit_outcome(&imp_present, true, &mut imp_j_pres).unwrap();
+
+        let imp_miss_s = String::from_utf8(imp_h_miss).unwrap();
+        let imp_pres_s = String::from_utf8(imp_h_pres).unwrap();
+        assert!(imp_miss_s.contains("ferraid@.service"), "{imp_miss_s}");
+        assert!(
+            imp_miss_s.contains("packaging/systemd/ferraid@.service"),
+            "{imp_miss_s}"
+        );
+        assert!(
+            imp_miss_s.contains("ferraid up --foreground vault"),
+            "{imp_miss_s}"
+        );
+        assert!(
+            imp_miss_s.contains(&format!("ferraid serve {guid_hex}")),
+            "{imp_miss_s}"
+        );
+        assert!(!imp_pres_s.contains("ferraid@.service"));
+        assert_eq!(
+            imp_j_miss, imp_j_pres,
+            "pool import --json output must stay unchanged regardless of systemd unit presence"
+        );
+    }
+
+    #[test]
+    fn run_offline_op_single_pass_yes_skips_preview_and_dry_run_wins() {
+        use ferraid_proto::rpc::{ActionPlan, ConfirmFlags};
+        use std::cell::Cell;
+
+        struct CountingOp {
+            previews: Cell<usize>,
+            applies: Cell<usize>,
+            last_expected_was_some: Cell<Option<bool>>,
+            fail_mount: bool,
+        }
+
+        impl OfflineOp for CountingOp {
+            type Report = ();
+
+            fn preview(&self) -> Result<ActionPlan> {
+                self.previews.set(self.previews.get() + 1);
+                Ok(ActionPlan {
+                    summary: "counting test op".into(),
+                    config_seqno: 1,
+                    target_fingerprint: "0123456789abcdef0123456789abcdef".into(),
+                    impacts: Vec::new(),
+                    required_confirmations: ConfirmFlags::default(),
+                })
+            }
+
+            fn apply(&self, expected: Option<&ActionPlan>) -> Result<()> {
+                self.applies.set(self.applies.get() + 1);
+                self.last_expected_was_some.set(Some(expected.is_some()));
+                if self.fail_mount {
+                    use ferraid_datapath::disk::device::{BackingIdentity, DeviceKey};
+                    use ferraid_datapath::disk::preflight::{
+                        InspectedDevice, SignatureSummary, ensure_unmounted_and_unheld,
+                    };
+                    use ferraid_proto::rpc::VdevMount;
+                    let mounted = InspectedDevice {
+                        path: PathBuf::from("/dev/sda1"),
+                        identity: BackingIdentity {
+                            is_block: true,
+                            is_partition: true,
+                            len_bytes: 16 << 20,
+                            logical_bs: 512,
+                            physical_bs: 4096,
+                            key: DeviceKey::Block(8, 1),
+                            dev_num: (8, 1),
+                        },
+                        signatures: Vec::new(),
+                        summary: SignatureSummary {
+                            is_blank: true,
+                            has_ferraid: false,
+                            has_lvm2: false,
+                            has_mdadm: false,
+                            has_legacy_mbr: false,
+                            has_gpt: false,
+                            fs_sig: None,
+                        },
+                        mounts: vec![VdevMount {
+                            mountpoint: "/mnt/data".into(),
+                            fstype: "ext4".into(),
+                            read_only: false,
+                            source: "/dev/sda1".into(),
+                        }],
+                        holders: Vec::new(),
+                    };
+                    ensure_unmounted_and_unheld(&mounted)?;
+                }
+                Ok(())
+            }
+        }
+
+        let make_op = |fail_mount| CountingOp {
+            previews: Cell::new(0),
+            applies: Cell::new(0),
+            last_expected_was_some: Cell::new(None),
+            fail_mount,
+        };
+
+        // 1. `--yes` without `--dry-run`: single-pass `apply(None)` with 0 preview calls.
+        let op_yes = make_op(false);
+        let out = run_offline_op(
+            &op_yes,
+            PlanConfirmArgs {
+                dry_run: false,
+                yes: true,
+                json: false,
+                style: RenderStyle::PLAIN,
+            },
+            |()| CommandOutcome::ok("done", &serde_json::json!({})),
+        )
+        .unwrap();
+        assert_eq!(out.exit_code(), 0);
+        assert_eq!(op_yes.previews.get(), 0);
+        assert_eq!(op_yes.applies.get(), 1);
+        assert_eq!(op_yes.last_expected_was_some.get(), Some(false));
+
+        // 2. `--dry-run` (even combined with `--yes`) runs ONLY `preview()` and never `apply()`.
+        for yes in [false, true] {
+            let op_dry = make_op(false);
+            let dry = run_offline_op(
+                &op_dry,
+                PlanConfirmArgs {
+                    dry_run: true,
+                    yes,
+                    json: true,
+                    style: RenderStyle::PLAIN,
+                },
+                |()| unreachable!("dry-run must not render apply report"),
+            )
+            .unwrap();
+            assert_eq!(dry.exit_code(), 0);
+            assert_eq!(op_dry.previews.get(), 1);
+            assert_eq!(op_dry.applies.get(), 0);
+        }
+
+        // 3. Single-pass `--yes` enforces active-mount guard inside `apply(None)`.
+        let op_mounted = make_op(true);
+        let err = run_offline_op(
+            &op_mounted,
+            PlanConfirmArgs {
+                dry_run: false,
+                yes: true,
+                json: false,
+                style: RenderStyle::PLAIN,
+            },
+            |()| unreachable!("mounted guard must abort apply"),
+        )
+        .unwrap_err();
+        assert_eq!(op_mounted.previews.get(), 0);
+        assert_eq!(op_mounted.applies.get(), 1);
+        assert!(
+            matches!(
+                err.downcast_ref::<PlanError>(),
+                Some(PlanError::PreFlightFailed(_))
+            ),
+            "expected PlanError::PreFlightFailed, got: {err:#}"
+        );
+    }
+
+    #[test]
+    fn single_pass_yes_enforces_confirm_pool_pool_member_adopt_and_local_corrupt_guards() {
+        use std::os::unix::fs::FileExt;
+
+        let dir = tempdir();
+        let run_dir = dir.path().join("run");
+        let host_dir = dir.path().join("host");
+        let import_host = dir.path().join("import_host");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::create_dir_all(&host_dir).unwrap();
+        std::fs::create_dir_all(&import_host).unwrap();
+
+        let d0 = dir.path().join("d0.img");
+        let p0 = dir.path().join("p0.img");
+        make_disk(&d0, 16 << 20);
+        make_disk(&p0, 16 << 20);
+        let created = pool_create::format_pool_with_options(
+            "guardpool",
+            std::slice::from_ref(&d0),
+            std::slice::from_ref(&p0),
+            64 << 10,
+            &pool_create::CreateOptions {
+                config_placement: ConfigPlacement::OnDisk,
+                host_config_dir: Some(host_dir.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let yes_args = PlanConfirmArgs {
+            dry_run: false,
+            yes: true,
+            json: true,
+            style: RenderStyle::PLAIN,
+        };
+
+        // 1. Missing/empty and mismatched `--confirm-pool` on `disk wipe --yes` fail
+        //    and leave on-disk GPT/config metadata intact.
+        for bad_confirm in ["", "   ", "wrongpool"] {
+            let err = cmd_disk_wipe(
+                std::slice::from_ref(&p0),
+                bad_confirm,
+                true,
+                Some(&run_dir),
+                Some(&host_dir),
+                yes_args,
+            )
+            .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("confirm-pool")
+                    || format!("{err:#}").contains("belong to pool"),
+                "confirm={bad_confirm:?}, got: {err:#}"
+            );
+        }
+        assert!(
+            find_member_gpt_layout(&p0).unwrap().is_some(),
+            "failed wipe must not erase GPT/config metadata"
+        );
+
+        // 2. `disk add --force --yes` (even with empty `member_devices`) still enforces
+        //    `ensure_not_pool_member` in single-pass mode across both OnDisk and Host pools.
+        let err_member = cmd_disk_add(
+            "guardpool",
+            std::slice::from_ref(&d0),
+            &[],
+            &[d0.clone(), p0.clone()],
+            None,
+            Some(&run_dir),
+            &pool_admin::AddOptions {
+                force: true,
+                host_config_dir: Some(host_dir.clone()),
+                ..Default::default()
+            },
+            yes_args,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err_member.downcast_ref::<PlanError>(),
+                Some(PlanError::PreFlightFailed(_))
+            ),
+            "expected PreFlightFailed on active-member add, got: {err_member:#}"
+        );
+
+        let hd0 = dir.path().join("hd0.img");
+        let hp0 = dir.path().join("hp0.img");
+        make_disk(&hd0, 16 << 20);
+        make_disk(&hp0, 16 << 20);
+        pool_create::format_pool_with_options(
+            "hostguard",
+            std::slice::from_ref(&hd0),
+            std::slice::from_ref(&hp0),
+            64 << 10,
+            &pool_create::CreateOptions {
+                config_placement: ConfigPlacement::Host,
+                host_config_dir: Some(host_dir.clone()),
+                intent_log_dir: Some(dir.path().join("host_intent")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let err_host_member = cmd_disk_add(
+            "hostguard",
+            std::slice::from_ref(&hd0),
+            &[],
+            &[],
+            None,
+            Some(&run_dir),
+            &pool_admin::AddOptions {
+                force: true,
+                host_config_dir: Some(host_dir.clone()),
+                ..Default::default()
+            },
+            yes_args,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err_host_member.downcast_ref::<PlanError>(),
+                Some(PlanError::PreFlightFailed(_))
+            ),
+            "expected ensure_not_pool_member PreFlightFailed with empty member_devices, got: {err_host_member:#}"
+        );
+
+        // 3. `pool create --yes` on a populated data disk without `--keep-existing-data`
+        //    or `--force` refuses without mutating the disk.
+        let pop = dir.path().join("populated.img");
+        let fresh_p = dir.path().join("fresh_p.img");
+        make_disk(&pop, 16 << 20);
+        make_disk(&fresh_p, 16 << 20);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&pop)
+            .unwrap()
+            .write_all_at(b"XFSB", 0)
+            .unwrap();
+        let err_pop = cmd_pool_create(
+            "popfail",
+            std::slice::from_ref(&pop),
+            std::slice::from_ref(&fresh_p),
+            64 << 10,
+            &pool_create::CreateOptions {
+                host_config_dir: Some(host_dir.clone()),
+                ..Default::default()
+            },
+            yes_args,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err_pop.downcast_ref::<PlanError>(),
+                Some(PlanError::PreFlightFailed(_))
+            ),
+            "expected PreFlightFailed on non-blank data disk, got: {err_pop:#}"
+        );
+        let mut magic = [0u8; 4];
+        std::fs::File::open(&pop)
+            .unwrap()
+            .read_exact_at(&mut magic, 0)
+            .unwrap();
+        assert_eq!(&magic, b"XFSB", "populated disk must remain untouched");
+
+        // 3b. `pool create --keep-existing-data --yes` adopts an existing GPT disk zero-touch
+        //     in single-pass mode, preserving its existing Partition 1 UUID.
+        let adopt_d = dir.path().join("adopt_d0.img");
+        let adopt_p = dir.path().join("adopt_p0.img");
+        make_gpt_disk(&adopt_d, 16 << 20, "adopt_d0");
+        make_disk(&adopt_p, 20 << 20);
+        let orig_p1_uuid = find_member_gpt_layout(&adopt_d)
+            .unwrap()
+            .unwrap()
+            .payload_part_uuid;
+        let adopt_out = cmd_pool_create(
+            "adoptpool",
+            std::slice::from_ref(&adopt_d),
+            std::slice::from_ref(&adopt_p),
+            64 << 10,
+            &pool_create::CreateOptions {
+                data_init: pool_create::DataInitMode::Adopt,
+                host_config_dir: Some(host_dir),
+                ..Default::default()
+            },
+            yes_args,
+        )
+        .unwrap();
+        assert_eq!(adopt_out.exit_code(), 0);
+        assert_eq!(
+            find_member_gpt_layout(&adopt_d)
+                .unwrap()
+                .unwrap()
+                .payload_part_uuid,
+            orig_p1_uuid,
+            "single-pass --keep-existing-data --yes must stay zero-touch"
+        );
+
+        // 4. `pool import --yes` on `LocalCorrupt` without `--force` returns typed
+        //    `PlanError::MissingConfirmation` and leaves the corrupt `config.img` untouched.
+        let corrupt_cfg = import_host
+            .join(created.array_guid.to_hex())
+            .join("config.img");
+        std::fs::create_dir_all(corrupt_cfg.parent().unwrap()).unwrap();
+        std::fs::write(&corrupt_cfg, b"bad").unwrap();
+        let err_corrupt = cmd_pool_import(
+            "guardpool",
+            &[d0, p0],
+            None,
+            true,
+            None,
+            false,
+            Some(&import_host),
+            Some(&run_dir),
+            yes_args,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err_corrupt.downcast_ref::<PlanError>(),
+                Some(PlanError::MissingConfirmation(_))
+            ),
+            "expected PlanError::MissingConfirmation for LocalCorrupt without --force, got: {err_corrupt:#}"
+        );
+        assert_eq!(std::fs::read(&corrupt_cfg).unwrap(), b"bad");
     }
 }
 

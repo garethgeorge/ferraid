@@ -39,7 +39,8 @@ pub use discovery::{
     probe_pool_liveness, resolve_live_pool, resolve_live_pool_from,
 };
 pub use lifecycle::{
-    StopOutcomeUnknown, build_status_info, cmd_udev_link, cmd_up_with_outcome, down_pool, is_root,
+    StopOutcomeUnknown, build_status_info, cmd_udev_link, cmd_up_with_outcome, down_pool,
+    human_bytes, is_root,
 };
 #[cfg(any(test, feature = "test-utils"))]
 pub use lifecycle::{cleanup_orphan_runtime_with_backend, udev_link_lookup};

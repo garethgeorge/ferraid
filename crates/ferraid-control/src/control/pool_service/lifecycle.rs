@@ -18,7 +18,9 @@ use ferraid_proto::telemetry::DiskOsSnapshot;
 
 use crate::control::errors;
 use crate::control::ipc::{self, HandlerAction, IpcHandler, RpcClientError, SocketRole};
-use crate::control::systemd::{sd_notify_ready, sd_notify_status, sd_notify_stopping};
+use crate::control::systemd::{
+    missing_service_unit_remediation, sd_notify_ready, sd_notify_status, sd_notify_stopping,
+};
 use ferraid_datapath::coordinator::{
     self, BootWaitEvent, CoordHandle, CoordRpcError, ExecuteOutcome, PeekHandle, StartOptions,
 };
@@ -51,24 +53,20 @@ use super::{
 
 const RECENT_EVENTS_COUNT: usize = 10;
 
-fn format_bytes(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = 1024.0 * 1024.0;
-    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-    let b = bytes as f64;
-    if b >= GIB {
-        format!("{:.1} GiB", b / GIB)
-    } else if b >= MIB {
-        format!("{:.1} MiB", b / MIB)
-    } else if b >= KIB {
-        format!("{:.1} KiB", b / KIB)
-    } else {
-        format!("{bytes} B")
+/// `1536 → "1.5 KiB"`; whole bytes below 1 KiB. Promotes at `1023.95` so
+/// values like `1_048_575` render as `"1.0 MiB"` rather than `"1024.0 KiB"`.
+pub fn human_bytes(b: u64) -> String {
+    const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+    if b < 1024 {
+        return format!("{b} B");
     }
-}
-
-fn format_bytes_per_sec(bytes_per_sec: u64) -> String {
-    format!("{}/s", format_bytes(bytes_per_sec))
+    let mut v = b as f64 / 1024.0;
+    let mut u = 1;
+    while v >= 1023.95 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    format!("{v:.1} {}", UNITS[u])
 }
 
 fn format_eta_ms(eta_ms: u64) -> String {
@@ -93,13 +91,13 @@ pub(super) fn format_recovery_sd_status(report: &RecoveryReport, rate: &Windowed
         let pct = done.saturating_mul(100) / report.total_bytes;
         let mut s = format!(
             "recovering parity ({}/{}, {pct}%, {}/{} regions",
-            format_bytes(done),
-            format_bytes(report.total_bytes),
+            human_bytes(done),
+            human_bytes(report.total_bytes),
             report.progress.cursor,
             report.progress.total
         );
         if rate.bytes_per_sec > 0 {
-            s.push_str(&format!(", {}", format_bytes_per_sec(rate.bytes_per_sec)));
+            s.push_str(&format!(", {}/s", human_bytes(rate.bytes_per_sec)));
             if let Some(eta_ms) = rate.eta_ms {
                 s.push_str(&format!(", ETA {}", format_eta_ms(eta_ms)));
             }
@@ -133,7 +131,7 @@ pub(super) fn format_recovery_start(
         if total_bytes > 0 {
             format!(
                 "{total_regions} dirty {reg_word} ({}) to sync",
-                format_bytes(total_bytes)
+                human_bytes(total_bytes)
             )
         } else {
             format!("{total_regions} dirty {reg_word} to sync")
@@ -965,14 +963,14 @@ impl PoolService {
 pub(super) fn format_systemctl_start_error(
     unit: &str,
     pool: &str,
+    pool_guid: PoolGuid,
     code: Option<i32>,
     status: &str,
 ) -> String {
     if code == Some(5) {
         format!(
-            "`systemctl start {unit}` failed with exit code 5 (unit not installed); \
-             run `sudo ferraid systemd install` to install the systemd unit and udev rules, \
-             or run `ferraid up {pool} --foreground` to start without systemd"
+            "`systemctl start {unit}` failed with exit code 5 (unit not installed); {}",
+            missing_service_unit_remediation(pool, pool_guid)
         )
     } else {
         format!("`systemctl start {unit}` failed with {status}")
@@ -1051,11 +1049,14 @@ where
             format!("invoke `systemctl start {unit}` (use --foreground without systemd)")
         })?;
     if !status.success() {
+        let pool_guid = PoolGuid::try_from(target.pool_guid)
+            .context("pool GUID must be non-zero for systemd start error")?;
         bail!(
             "{}",
             format_systemctl_start_error(
                 &unit,
                 &target.pool_name,
+                pool_guid,
                 status.code(),
                 &status.to_string(),
             )
@@ -1374,29 +1375,39 @@ pub fn cmd_udev_link(devname: &str, run_dir: Option<&Path>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::format_systemctl_start_error;
+    use ferraid_core::meta::{Guid, PoolGuid};
 
     #[test]
     fn format_systemctl_start_error_gives_actionable_hint_on_exit_code_5() {
-        let unit = "ferraid@11111111111111111111111111111111.service";
-        let missing = format_systemctl_start_error(unit, "tank", Some(5), "exit status: 5");
-        assert!(missing.contains(unit), "got: {missing}");
+        let pool_guid = PoolGuid::try_from(Guid([0x11; 16])).unwrap();
+        let unit = format!("ferraid@{}.service", pool_guid.to_hex());
+        let missing =
+            format_systemctl_start_error(&unit, "tank", pool_guid, Some(5), "exit status: 5");
+        assert!(missing.contains(&unit), "got: {missing}");
         assert!(missing.contains("exit code 5"), "got: {missing}");
+        assert!(!missing.contains("sudo ferraid"), "got: {missing}");
         assert!(
-            missing.contains("sudo ferraid systemd install"),
+            missing.contains("packaging/systemd/ferraid@.service"),
+            "got: {missing}"
+        );
+        assert!(missing.contains("udev/tmpfiles"), "got: {missing}");
+        assert!(
+            missing.contains("ferraid up --foreground tank"),
             "got: {missing}"
         );
         assert!(
-            missing.contains("ferraid up tank --foreground"),
+            missing.contains(&format!("ferraid serve {}", pool_guid.to_hex())),
             "got: {missing}"
         );
 
-        let generic = format_systemctl_start_error(unit, "tank", Some(1), "exit status: 1");
+        let generic =
+            format_systemctl_start_error(&unit, "tank", pool_guid, Some(1), "exit status: 1");
         assert_eq!(
             generic,
             format!("`systemctl start {unit}` failed with exit status: 1")
         );
 
-        let signal = format_systemctl_start_error(unit, "tank", None, "signal: 9");
+        let signal = format_systemctl_start_error(&unit, "tank", pool_guid, None, "signal: 9");
         assert_eq!(
             signal,
             format!("`systemctl start {unit}` failed with signal: 9")

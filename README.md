@@ -422,6 +422,14 @@ mount -o ro /dev/disk/by-id/ata-DATA_A-part1 /mnt/inspect
   regions dirty when expanding `parity_cover`), and `disk add --parity` marks
   only the new parity all-dirty (boot recovery union-recomputes dirty regions
   across writable parities from ground-truth data).
+- **Raw-disk mount / `zfs-import-cache` hazard.** **Never** mount, fsck, or
+  auto-import raw backing disks directly while a pool is managed by `ferraid`
+  — always access data exclusively through `/dev/ublkb*` or
+  `/dev/disk/by-ferraid/<pool>/<member>`. Writes directly to a backing
+  partition bypass parity and silently corrupt redundancy. If you run ZFS on
+  top of `ferraid` vdevs, disable `zfs-import-cache.service` (or set
+  `cachefile=none` on the zpool) so systemd boot scripts cannot auto-import
+  the underlying raw partitions before `ferraid@.service` starts.
 - **No discard/TRIM passthrough** on array `ublk` vdevs.
 - **Removed parity disks retain ferraid metadata** until wiped via
   `--wipe-metadata` or `ferraid disk wipe`.
@@ -477,15 +485,15 @@ ferraid/
 ├── docs/                 # as-built engineering knowledge base (see docs/README.md)
 ├── scripts/              # developer scripts (bolero.sh wrapper for Bolero / libFuzzer)
 ├── nix/                  # ephemeral NixOS VM (vm.nix, run-vm.sh, run-conformance.sh, run-coverage.sh)
-├── packaging/            # systemd unit (ferraid@.service) & udev rule (90-ferraid.rules)
+├── packaging/            # systemd units/timers (ferraid@.{service}, scrub@, notify), udev rule & tmpfiles.d
 └── crates/
     ├── ferraid-parity/   # safe GF(2^8) P/Q/R positional parity codec + ISA-L oracle & prop_* tests
     ├── ferraid-core/     # pure async RAID engine, SealedPage, ConfigMirror, IntentLog, sync/, test_seed
     ├── ferraid-proto/    # wire RPC protocol, ActionPlan, StatusInfo, telemetry histograms + prop_* tests
     ├── ferraid-datapath/ # ublk, io_uring, GPT, ExclusiveBacking, assembly, planner, coordinator
     ├── ferraid-control/  # PoolService, Unix IPC server/client, systemd, pool create/admin, sim_pool_lifecycle
-    ├── ferraid-cli/      # `ferraid` binary, output/JSON envelope, sampler, render, ratatui TUI
+    ├── ferraid-cli/      # `ferraid` binary, output/JSON envelope, render/prometheus, ratatui TUI
     ├── ferraid-sim/      # deterministic simulator (SimDev/SimExecutor), `ferraid-sim` CLI & 3 test bins (sim, sim_soak, sim_canaries)
     ├── ferraid-fuzz/     # pure Bolero 14-target byte-fuzz crate (zero [[bin]]) & checked-in seeds/dicts/crashes
-    └── ferraid-test/     # root NixOS VM conformance harness & 3 test bins (conformance, dm_faults, dm_soak)
+    └── ferraid-test/     # root NixOS VM conformance harness & 4 test bins (conformance, dm_faults, dm_soak, qemu_hardware)
 ```

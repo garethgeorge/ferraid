@@ -49,21 +49,7 @@ pub(crate) const fn clamped_dirty_bytes(
 
 // ---- Humanized units -------------------------------------------------------
 
-/// `1536 → "1.5 KiB"`; whole bytes below 1 KiB. Promotes at `1023.95` so
-/// values like `1_048_575` render as `"1.0 MiB"` rather than `"1024.0 KiB"`.
-pub fn human_bytes(b: u64) -> String {
-    const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
-    if b < 1024 {
-        return format!("{b} B");
-    }
-    let mut v = b as f64 / 1024.0;
-    let mut u = 1;
-    while v >= 1023.95 && u < UNITS.len() - 1 {
-        v /= 1024.0;
-        u += 1;
-    }
-    format!("{v:.1} {}", UNITS[u])
-}
+pub use ferraid_control::control::pool_service::human_bytes;
 
 /// `4200 → "4.2s"`, scaling through ms/s/min/h/d.
 pub fn human_duration_ms(ms: u64) -> String {

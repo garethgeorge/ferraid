@@ -66,7 +66,8 @@
 | `IpcClient`, `ipc::serve`, `CappedLineAcc` (`crates/ferraid-control/src/control/ipc/`) | Dual-socket NDJSON server (`admin.sock`/`mon.sock`) and fallback read-only client | Bypassing the 1 MiB frame cap or running mutations on the reactor thread |
 | `classify_error`, `CliExitError`, `ExitClass`, `StructuredError` (`crates/ferraid-control/src/control/errors.rs`) | Typed `downcast_ref`-only error → `(ExitClass, RpcErrorCode, StructuredError)` mapping | Substring matching on `anyhow::Error` messages (blocked by guard test) |
 | `CliJsonEnvelope`, `CliJsonErrorEnvelope`, `CommandOutcome`, `confirm_action_plan` (`crates/ferraid-cli/src/output.rs`, `cli.rs`) | Uniform nested `--json` envelopes and TTY-safe plan confirmation prompt | `#[serde(flatten)]` on outer JSON envelope; prompting on stdout |
-| `RenderStyle`, `Table`, `ProgressReporter`, `units` (`crates/ferraid-cli/src/render/`) | `NO_COLOR`/`--plain`/ASCII-safe terminal formatting and ANSI-aware column widths | Hardcoding ANSI escapes or Unicode glyphs; skipping `visible_len` |
+| `RenderStyle`, `Table`, `ProgressReporter`, `units` (`crates/ferraid-cli/src/render/`) | `NO_COLOR`/`--plain`/ASCII-safe terminal formatting, ANSI-aware column widths, re-exports canonical `ferraid_control::control::pool_service::human_bytes` | Hardcoding ANSI escapes or Unicode glyphs; skipping `visible_len`; duplicating `human_bytes` |
+| `SYSTEMD_UNIT_SEARCH_PATHS`, `unit_installed_in`, `is_ferraid_service_unit_installed`, `missing_service_unit_remediation` (`crates/ferraid-control/src/control/systemd.rs`) | Stat-only `ferraid@.service` presence check (follows symlinks via `is_file()`, zero subprocesses) and shared remediation text | Spawning `systemctl` just to check unit presence or duplicating remediation messages |
 
 ## 6. Deterministic Simulation & Host Test Utilities (`ferraid-core`, `ferraid-datapath`, `ferraid-control`, `ferraid-sim`)
 

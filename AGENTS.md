@@ -163,7 +163,7 @@ crate.
   `control/{pool_service/,ipc/,errors,systemd}`, `serve <PoolGuid>` worker
   orchestration, `CliExitError`/`ExitClass`, Unix IPC server/roles, systemd
   notify, and `test-utils` feature.
-- `ferraid-cli` — the `ferraid` binary: CLI (`clap`), `output.rs`, `sampler.rs`,
+- `ferraid-cli` — the `ferraid` binary: CLI (`clap`), `output.rs`,
   `cli_control/`, `cli_offline.rs`, `cli_daemon.rs`, `render/`,
   `inspect-config`, and `tui/` (`ratatui` `ferraid top`).
 - `ferraid-sim` — deterministic simulator library (`SimDev`, `SimExecutor`,
