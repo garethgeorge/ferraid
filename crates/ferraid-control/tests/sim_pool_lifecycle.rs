@@ -1,6 +1,6 @@
 //! Deterministic host-tier **Pool Lifecycle State-Machine Fuzzer** (`ChaCha8Rng`).
 //!
-//! Walks real pools (4 MiB sparse files, 4 KiB granules, 16 KiB regions, single
+//! Walks real pools (4 MiB sparse files, 4 KiB alignment, 16 KiB regions, single
 //! `host_config_dir`, real `run_dir` with `pool.lock`/`meta.json`/`ublk.json`,
 //! real `by-ferraid` symlinks, real `ferraid-coord`, real
 //! `attach_or_recover_vdevs_with_backend` + `MockUblkKernel`, real
@@ -77,7 +77,6 @@ use rand_chacha::rand_core::SeedableRng;
 use tempfile::TempDir;
 
 const DISK_LEN: u64 = 4 << 20;
-const GRANULE: u64 = 4096;
 const REGION: u64 = 16 << 10;
 const BLOCK: usize = 4096;
 const SHADOW_LEN: usize = 64 * 1024;
@@ -324,7 +323,6 @@ impl FuzzEnv {
             &pool_name,
             &data_paths,
             &parity_paths,
-            GRANULE,
             REGION,
             &CreateOptions {
                 config_placement: placement,
@@ -1080,10 +1078,10 @@ impl FuzzEnv {
             );
             if let JobOutcome::Verify { report } = &rep.outcome {
                 assert_eq!(
-                    report.mismatched_granules,
+                    report.mismatched_bytes,
                     0,
-                    "Invariant 6: parity verify found {} mismatched granules: {}",
-                    report.mismatched_granules,
+                    "Invariant 6: parity verify found {} mismatched bytes: {}",
+                    report.mismatched_bytes,
                     self.ctx()
                 );
             }

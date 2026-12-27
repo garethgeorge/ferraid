@@ -22,21 +22,21 @@ use ferraid_sim::testkit::{self, RigParams, SimRig, drive};
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, sim_test_seed, substream};
 use rand::Rng;
 
-const GRANULE: u64 = 16 * 1024;
+const STEP: u64 = 16 * 1024;
 const REGION: u64 = 64 * 1024;
 const LANE: u64 = 4096;
 const UUID: [u8; 16] = [3u8; 16];
 
 fn params() -> RigParams {
-    RigParams::new(GRANULE, REGION, UUID)
+    RigParams::new(REGION, UUID)
 }
 
-fn granules(len: u64) -> u64 {
-    testkit::granules(len, GRANULE)
+fn chunk_count(len: u64) -> u64 {
+    len.div_ceil(STEP)
 }
 
 fn pcover(data_lens: &[u64]) -> u64 {
-    testkit::pcover(data_lens, GRANULE)
+    testkit::pcover(data_lens, 512)
 }
 
 /// Format a fresh intent log on `dev`, optionally all-dirty (the parity-spare path).
@@ -62,9 +62,9 @@ async fn seed_writes(
     let mut rng = substream(master, "seed-writes");
     for k in 0..lanes {
         let v = rng.random_range(0..data_lens.len());
-        let gc = granules(data_lens[v]);
+        let gc = chunk_count(data_lens[v]);
         let g = rng.random_range(0..gc);
-        let off = g * GRANULE;
+        let off = g * STEP;
         let max = (data_lens[v] - off).min(LANE);
         let mut buf = AlignedBuf::new(max as usize);
         let pay = payload(master, k, max as usize);
@@ -76,7 +76,7 @@ async fn seed_writes(
 
 /// Read every vdev fully through the core and compare with the shadow.
 async fn verify_all(core: &ArrayCore<SimDev>, data_lens: &[u64], shadow: &[Vec<u8>]) {
-    testkit::verify_all(core, data_lens, shadow, GRANULE)
+    testkit::verify_all(core, data_lens, shadow)
         .await
         .expect("read-back matches shadow");
 }
@@ -84,7 +84,7 @@ async fn verify_all(core: &ArrayCore<SimDev>, data_lens: &[u64], shadow: &[Vec<u
 /// Parity codeword audit against durable snapshots (post-settle), over
 /// [0, pcover) only — above the usable prefix is the tail metadata window.
 fn audit(rig: &SimRig, data_lens: &[u64], n_parity: u32) {
-    testkit::check_parity(&rig.data, &rig.parity, data_lens, n_parity, GRANULE, None)
+    testkit::check_parity(&rig.data, &rig.parity, data_lens, n_parity, None)
         .expect("parity codeword consistency");
 }
 
@@ -198,7 +198,7 @@ fn degraded_reads_survive_p_failures() {
     }
     let stats = rig.core.stats();
     assert!(stats.degraded_reads > 0);
-    assert!(stats.reconstructed_granules > 0);
+    assert!(stats.reconstructed_bytes > 0);
 }
 
 #[test]
@@ -333,9 +333,9 @@ fn rebuild_case(master: u64, target: DiskRef) {
         drive(&mut exe, async move {
             let mut k = 0u64;
             loop {
-                let progress = core.rebuild_step(4).await.expect("rebuild step");
+                let progress = core.rebuild_step(4 * STEP).await.expect("rebuild step");
                 // Interleave a live write on a healthy vdev.
-                let off = (k % 8) * GRANULE;
+                let off = (k % 8) * STEP;
                 let mut buf = AlignedBuf::new(LANE as usize);
                 let pay = payload(master ^ k, k, LANE as usize);
                 buf.as_mut_slice().copy_from_slice(&pay);
@@ -514,7 +514,7 @@ fn replace_disk_with_inflight_read_no_panic() {
         let core = rig.core.clone();
         drive(&mut exe, async move {
             loop {
-                let p = core.rebuild_step(8).await.expect("rebuild step");
+                let p = core.rebuild_step(8 * STEP).await.expect("rebuild step");
                 if p.progress.done {
                     break;
                 }
@@ -584,7 +584,10 @@ fn fail_disk_mid_rebuild_aborts_and_never_promotes_healthy() {
     {
         let core = rig.core.clone();
         drive(&mut exe, async move {
-            let p = core.rebuild_step(4).await.expect("initial rebuild step");
+            let p = core
+                .rebuild_step(4 * STEP)
+                .await
+                .expect("initial rebuild step");
             assert!(!p.progress.done, "must pause mid-rebuild");
         });
     }
@@ -594,14 +597,14 @@ fn fail_disk_mid_rebuild_aborts_and_never_promotes_healthy() {
     let snap_at_fail = spare1.durable_snapshot();
     let vol_at_fail = spare1.volatile_sector_count();
 
-    // Driving rebuild_step must error out instead of writing more granules or
+    // Driving rebuild_step must error out instead of writing more chunks or
     // promoting the failed target back to Healthy.
     {
         let core = rig.core.clone();
         drive(&mut exe, async move {
             let mut res = Ok(());
             for _ in 0..16 {
-                match core.rebuild_step(16).await {
+                match core.rebuild_step(16 * STEP).await {
                     Ok(p) if p.progress.done => break,
                     Ok(_) => {}
                     Err(e) => {
@@ -648,7 +651,7 @@ fn fail_disk_mid_rebuild_aborts_and_never_promotes_healthy() {
         let core = rig.core.clone();
         drive(&mut exe, async move {
             loop {
-                let p = core.rebuild_step(8).await.expect("rebuild 2");
+                let p = core.rebuild_step(8 * STEP).await.expect("rebuild 2");
                 if p.progress.done {
                     break;
                 }
@@ -753,7 +756,7 @@ fn sim_rebuild_regions_dedups_flushes_and_guards_target() {
     {
         let core = rig.core.clone();
         drive(&mut exe, async move {
-            assert!(core.rebuild_step(100).await.unwrap().progress.done);
+            assert!(core.rebuild_step(100 * STEP).await.unwrap().progress.done);
         });
     }
     let mut new_data = rig.data.clone();

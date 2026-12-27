@@ -350,7 +350,7 @@ impl<S, B> Drop for SweepStepGuard<'_, S, B> {
 // Unified consistency sweep engine (shared by `scrub` and `verify`)
 // ---------------------------------------------------------------------------
 
-/// Reusable granule buffers retained across `scrub_step` (`N + 2P`) or
+/// Reusable sweep chunk buffers retained across `scrub_step` (`N + 2P`) or
 /// `verify_step` (`N + P`, with empty `parity_out`) calls and released on
 /// completion or cancellation.
 pub(super) struct ConsistencyBufs {
@@ -360,12 +360,12 @@ pub(super) struct ConsistencyBufs {
 }
 
 impl ConsistencyBufs {
-    pub(super) fn new(n: usize, p: usize, gsize: usize, with_repair_out: bool) -> Self {
+    pub(super) fn new(n: usize, p: usize, buf_len: usize, with_repair_out: bool) -> Self {
         Self {
-            shards: (0..n).map(|_| AlignedBuf::new(gsize)).collect(),
-            stored_parity: (0..p).map(|_| AlignedBuf::new(gsize)).collect(),
+            shards: (0..n).map(|_| AlignedBuf::new(buf_len)).collect(),
+            stored_parity: (0..p).map(|_| AlignedBuf::new(buf_len)).collect(),
             parity_out: if with_repair_out {
-                (0..p).map(|_| AlignedBuf::new(gsize)).collect()
+                (0..p).map(|_| AlignedBuf::new(buf_len)).collect()
             } else {
                 Vec::new()
             },
@@ -390,28 +390,27 @@ pub(super) trait ConsistencyReport: Clone {
     const REPAIRS_PARITY: bool;
     const HEALTHY_ERR: &'static str;
 
-    fn new_report(total: u64) -> Self;
+    fn new_report(total_bytes: u64) -> Self;
     fn progress(&self) -> &Progress;
     fn progress_mut(&mut self) -> &mut Progress;
-    fn note_clean(&mut self);
-    fn note_mismatch(&mut self, granule: u64);
+    fn note_clean(&mut self, bytes: u64);
+    fn note_mismatch(&mut self, offset: u64, bytes: u64);
 }
 
 impl<D: BlockDev> ArrayCore<D> {
-    /// Shared per-granule consistency sweep backing both [`Self::scrub_step`]
+    /// Shared byte-budgeted consistency sweep backing both [`Self::scrub_step`]
     /// and [`Self::verify_step`].
     pub(super) async fn consistency_sweep_step<R: ConsistencyReport>(
         &self,
         slot: &SweepSlot<R, ConsistencyBufs>,
-        max_granules: u64,
+        max_bytes: u64,
     ) -> Result<R, ArrayError> {
         if !self.all_healthy() {
             return Err(ArrayError::Geometry(R::HEALTHY_ERR));
         }
 
-        let g = self.layout.granule_size();
-        let gsize = g as usize;
-        let total = self.parity_cover.div_ceil(g);
+        let total = self.parity_cover;
+        let buf_len = self.sweep_buf_len();
         let n = self.data.len();
         let p = self.parity.len();
 
@@ -424,8 +423,8 @@ impl<D: BlockDev> ArrayCore<D> {
                     Some(R::new_report(total))
                 },
                 Clone::clone,
-                |st, _| self.all_healthy() && max_granules > 0 && st.progress().cursor < total,
-                || ConsistencyBufs::new(n, p, gsize, R::REPAIRS_PARITY),
+                |st, _| self.all_healthy() && max_bytes > 0 && st.progress().cursor < total,
+                || ConsistencyBufs::new(n, p, buf_len, R::REPAIRS_PARITY),
             )
             .await
         else {
@@ -440,14 +439,11 @@ impl<D: BlockDev> ArrayCore<D> {
         }
 
         if let (tok, Some(bufs)) = step.split_mut() {
-            for _ in 0..max_granules {
-                if report.progress().cursor >= total {
-                    break;
-                }
+            let mut remaining = max_bytes;
+            while remaining > 0 && report.progress().cursor < total {
                 tok.ensure_current()?;
-                let granule = report.progress().cursor;
-                let gstart = self.layout.granule_start(granule);
-                let span = (self.parity_cover - gstart).min(g) as usize;
+                let off = report.progress().cursor;
+                let span = self.clamp_step_span(total - off, remaining);
                 for s in &mut bufs.shards {
                     s.set_len(span);
                 }
@@ -460,7 +456,10 @@ impl<D: BlockDev> ArrayCore<D> {
                 // Serialize against live RMW writes over the same parity bytes
                 // so a check/rewrite never observes or clobbers a concurrent
                 // write's parity delta.
-                let _guard = self.locks.lock(granule..granule + 1).await;
+                let _guard = self
+                    .locks
+                    .lock(self.lock_range(off, off + span as u64))
+                    .await;
                 tok.ensure_current()?;
                 if !self.all_healthy() {
                     return Err(ArrayError::Geometry(R::HEALTHY_ERR));
@@ -486,7 +485,7 @@ impl<D: BlockDev> ArrayCore<D> {
                         .enumerate()
                     {
                         if let Some(p_lease) = *lease_slot {
-                            parity_futs[j] = Some(p_lease.read(gstart, sp));
+                            parity_futs[j] = Some(p_lease.read(off, sp));
                         }
                     }
                     let data_read_fut = async {
@@ -510,7 +509,7 @@ impl<D: BlockDev> ArrayCore<D> {
                                 futs.iter_mut().zip(leases).zip(shard_chunk.iter_mut())
                             {
                                 if let Some(l) = lease {
-                                    *dst = Some(l.read_zero_extended(gstart, shard));
+                                    *dst = Some(l.read_zero_extended(off, shard));
                                 }
                             }
                             let results = join_opt_array(futs).await;
@@ -535,11 +534,11 @@ impl<D: BlockDev> ArrayCore<D> {
                 let codeword_ok = self.verify_codeword_sync(&bufs.shards, &bufs.stored_parity)?;
 
                 if codeword_ok {
-                    report.note_clean();
+                    report.note_clean(span as u64);
                 } else {
                     if R::REPAIRS_PARITY {
                         log::warn!(
-                            "scrub: inconsistent stripe at granule {granule}; rewriting parity from data"
+                            "scrub: inconsistent stripe at offset {off} (len {span}); rewriting parity from data"
                         );
                         self.encode_parity(&bufs.shards, &mut bufs.parity_out)?;
                         let mut write_futs = [const { None }; MAX_PARITY];
@@ -550,7 +549,7 @@ impl<D: BlockDev> ArrayCore<D> {
                             if !p_lease.is_valid() {
                                 return Err(ArrayError::Geometry(R::HEALTHY_ERR));
                             }
-                            write_futs[j] = Some(p_lease.write(gstart, &bufs.parity_out[j]));
+                            write_futs[j] = Some(p_lease.write(off, &bufs.parity_out[j]));
                         }
                         let write_results = join_opt_array(write_futs).await;
                         tok.ensure_current()?;
@@ -558,12 +557,15 @@ impl<D: BlockDev> ArrayCore<D> {
                             res?;
                         }
                     } else {
-                        log::warn!("verify: inconsistent stripe at granule {granule} (read-only)");
+                        log::warn!(
+                            "verify: inconsistent stripe at offset {off} (len {span}, read-only)"
+                        );
                     }
-                    report.note_mismatch(granule);
+                    report.note_mismatch(off, span as u64);
                 }
 
-                report.progress_mut().cursor += 1;
+                report.progress_mut().cursor += span as u64;
+                remaining = remaining.saturating_sub(span as u64);
                 tok.update_state(|st| *st = report.clone())?;
             }
         }

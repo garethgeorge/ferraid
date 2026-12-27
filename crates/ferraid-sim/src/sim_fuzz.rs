@@ -107,7 +107,6 @@ pub fn fuzz_config_2pc_bytes(data: &[u8]) {
         config_placement: placement,
         array_guid: pool_guid,
         array_name: init_name.clone(),
-        granule_size: 4096,
         region_size: 16384,
         io_align: DEFAULT_IO_ALIGN,
         members,
@@ -340,7 +339,7 @@ pub fn fuzz_config_2pc_bytes(data: &[u8]) {
 pub fn fuzz_sync_reentrant_bytes(data: &[u8]) {
     let mut u = Unstructured::new(data);
     let seed: u64 = u.arbitrary().unwrap_or(0x51C0_0001);
-    let max_granule = u.int_in_range(2..=12u64).unwrap_or(6);
+    let max_unit = u.int_in_range(2..=12u64).unwrap_or(6);
     let n_tasks = u.int_in_range(2..=10usize).unwrap_or(5);
 
     let table = Rc::new(RangeLockTable::new());
@@ -355,10 +354,8 @@ pub fn fuzz_sync_reentrant_bytes(data: &[u8]) {
 
     for _ in 0..n_tasks {
         let mode = u.int_in_range(0..=4u8).unwrap_or(0);
-        let start = u.int_in_range(0..=(max_granule - 1)).unwrap_or(0);
-        let len = u
-            .int_in_range(1..=(max_granule - start).min(4))
-            .unwrap_or(1);
+        let start = u.int_in_range(0..=(max_unit - 1)).unwrap_or(0);
+        let len = u.int_in_range(1..=(max_unit - start).min(4)).unwrap_or(1);
         let end = start + len;
         let hold_yields = u.int_in_range(0..=3usize).unwrap_or(1);
         let cancel_yields = u.int_in_range(0..=3usize).unwrap_or(1);
@@ -472,7 +469,7 @@ pub fn fuzz_sync_reentrant_bytes(data: &[u8]) {
 /// settles, `clear_idle`, degraded failures/absences, power cuts + `recover`,
 /// `scrub`, and `verify`.
 pub fn fuzz_array_core_bytes(data: &[u8]) {
-    const GRANULE: u64 = 4096;
+    const STEP_BYTES: u64 = 4096;
     const REGION: u64 = 16384;
     const DISK_LEN: u64 = 2 * REGION;
     const UUID: [u8; 16] = [0xAC; 16];
@@ -482,7 +479,7 @@ pub fn fuzz_array_core_bytes(data: &[u8]) {
     let n_data = u.int_in_range(2..=3usize).unwrap_or(2);
     let n_par = u.int_in_range(1..=2usize).unwrap_or(1);
     let use_external = u.arbitrary().unwrap_or(false);
-    let params = RigParams::new(GRANULE, REGION, UUID);
+    let params = RigParams::new(REGION, UUID);
 
     let data_devs: Vec<SimDev> = (0..n_data)
         .map(|i| SimDev::with_atomic_unit(DISK_LEN, 512, substream(seed, &format!("d-{i}"))))
@@ -637,9 +634,10 @@ pub fn fuzz_array_core_bytes(data: &[u8]) {
                     let lens = vec![DISK_LEN; n_data];
                     let sh = shadow.clone();
                     let c = core.clone();
-                    drive(&mut ex, async move {
-                        testkit::verify_all(&c, &lens, &sh, GRANULE).await
-                    })
+                    drive(
+                        &mut ex,
+                        async move { testkit::verify_all(&c, &lens, &sh).await },
+                    )
                     .expect("verify_all ok");
                     let shadow_refs: Vec<&[u8]> = shadow.iter().map(Vec::as_slice).collect();
                     testkit::check_parity_against_images(
@@ -647,7 +645,6 @@ pub fn fuzz_array_core_bytes(data: &[u8]) {
                         &par_devs,
                         512,
                         n_par as u32,
-                        GRANULE,
                         None,
                     )
                     .expect("parity matches shadow after settle");
@@ -688,7 +685,7 @@ pub fn fuzz_array_core_bytes(data: &[u8]) {
                 let c = core.clone();
                 let rep = drive(&mut ex, async move { c.recover().await }).expect("recover ok");
                 if absent_data.len() + failed_parity.len() <= n_par {
-                    assert_eq!(rep.unrecoverable_granules, 0);
+                    assert_eq!(rep.unrecoverable_bytes, 0);
                 }
             }
             // Scrub / verify (when all healthy).
@@ -699,12 +696,13 @@ pub fn fuzz_array_core_bytes(data: &[u8]) {
                 {
                     let c = core.clone();
                     if u.arbitrary().unwrap_or(false) {
-                        let rep = drive(&mut ex, async move { c.verify_step(4).await })
-                            .expect("healthy verify_step succeeds");
-                        assert_eq!(rep.mismatched_granules, 0, "healthy verify saw mismatches");
+                        let rep =
+                            drive(&mut ex, async move { c.verify_step(4 * STEP_BYTES).await })
+                                .expect("healthy verify_step succeeds");
+                        assert_eq!(rep.mismatched_bytes, 0, "healthy verify saw mismatches");
                         let _ = core.cancel_verify();
                     } else {
-                        let rep = drive(&mut ex, async move { c.scrub_step(4).await })
+                        let rep = drive(&mut ex, async move { c.scrub_step(4 * STEP_BYTES).await })
                             .expect("healthy scrub_step succeeds");
                         assert_eq!(rep.repaired_parity, 0, "healthy scrub repaired parity");
                         let _ = core.cancel_scrub();
@@ -739,15 +737,8 @@ pub fn fuzz_array_core_bytes(data: &[u8]) {
         let c = core.clone();
         drive(&mut ex, async move { c.settle().await }).expect("final settle");
         let shadow_refs: Vec<&[u8]> = shadow.iter().map(Vec::as_slice).collect();
-        testkit::check_parity_against_images(
-            &shadow_refs,
-            &par_devs,
-            512,
-            n_par as u32,
-            GRANULE,
-            None,
-        )
-        .expect("final parity audit");
+        testkit::check_parity_against_images(&shadow_refs, &par_devs, 512, n_par as u32, None)
+            .expect("final parity audit");
     }
 }
 

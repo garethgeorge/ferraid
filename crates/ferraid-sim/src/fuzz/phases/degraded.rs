@@ -35,7 +35,7 @@ use super::crash_fault_corrupt::{ClearIdleCounters, spawn_clear_idle_task};
 /// victim's vdev rejects guest writes at the health gate (EIO), so its
 /// lanes are excluded from the plan and the committed-set oracle. For a
 /// DATA victim a concurrent reader additionally issues degraded reads of
-/// the failed vdev at the same granule positions the surviving writers hit:
+/// the failed vdev at the same stripe offsets the surviving writers hit:
 /// reconstruct-under-the-stripe-lock racing live RMW on shared parity
 /// stripes. That race is decidable, not merely legal: the victim's content
 /// is frozen (its writes are rejected) and both reconstruction and RMW run
@@ -148,11 +148,16 @@ pub(in crate::fuzz) fn replace_and_rebuild_victim(
         }
     }
 
+    let step_unit = h.geo.step_unit;
     if let (DiskRef::Parity(_), Some(dwell)) = (target, mid_rebuild_clear_idle) {
         let core = h.rig.core.clone();
         let first = h
             .drive(
-                async move { core.rebuild_step(4).await.map_err(|e| e.to_string()) },
+                async move {
+                    core.rebuild_step(4 * step_unit)
+                        .await
+                        .map_err(|e| e.to_string())
+                },
                 "rebuild first step",
             )?
             .map_err(|context| h.fail(context))?;
@@ -182,7 +187,10 @@ pub(in crate::fuzz) fn replace_and_rebuild_victim(
         h.drive(
             async move {
                 loop {
-                    let p = core.rebuild_step(8).await.map_err(|e| e.to_string())?;
+                    let p = core
+                        .rebuild_step(8 * step_unit)
+                        .await
+                        .map_err(|e| e.to_string())?;
                     if p.progress.done {
                         return Ok::<_, String>(());
                     }
@@ -196,7 +204,7 @@ pub(in crate::fuzz) fn replace_and_rebuild_victim(
 }
 
 /// Scratch check of `> P` missing members during degraded recovery: verifies
-/// `recover()` completes without wedging, reports `unrecoverable_granules > 0`,
+/// `recover()` completes without wedging, reports `unrecoverable_bytes > 0`,
 /// refuses reads on absent vdevs, and serves healthy survivors cleanly. Runs
 /// on a lightweight scratch `SimRig` matching `h.geo` so `h.rig` stays intact
 /// for phase composition.
@@ -214,12 +222,12 @@ pub(in crate::fuzz) fn beyond_tolerance_scratch_check(h: &mut Harness) -> Result
         .map_err(|out| h.fail(format!("beyond-tolerance build stalled ({out:?})")))?
         .map_err(|context| h.fail(context))?;
 
-    // Write & flush one granule (or full disk if smaller) per vdev into region
+    // Write & flush one step unit (or full disk if smaller) per vdev into region
     // 0 without settling so region 0 is dirty on every parity disk.
     let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(n_data);
     let data_lens = h.geo.data_lens.clone();
     for (v, vlen) in data_lens.into_iter().enumerate() {
-        let len = vlen.min(h.geo.granule) as usize;
+        let len = vlen.min(h.geo.step_unit) as usize;
         let mut rng = substream(h.seed, &format!("bt-pay-{idx}-{v}"));
         payloads.push((0..len).map(|_| rng.random()).collect());
     }
@@ -270,8 +278,8 @@ pub(in crate::fuzz) fn beyond_tolerance_scratch_check(h: &mut Harness) -> Result
     };
     ensure!(
         h,
-        report.progress.done && report.unrecoverable_granules > 0,
-        "beyond-tolerance (> P) recovery must complete with unrecoverable_granules > 0: {report:?}"
+        report.progress.done && report.unrecoverable_bytes > 0,
+        "beyond-tolerance (> P) recovery must complete with unrecoverable_bytes > 0: {report:?}"
     );
 
     // P0-1 multi-reboot dirty-bit audit: unrecoverable regions MUST remain
@@ -349,8 +357,8 @@ pub(in crate::fuzz) fn beyond_tolerance_scratch_check(h: &mut Harness) -> Result
         let core = reopened.core.clone();
         testkit::try_drive(&mut exe, async move {
             let r = core.recover().await.map_err(|e| e.to_string())?;
-            if r.unrecoverable_granules != 0 {
-                return Err(format!("reboot recovery had unrecoverable granules: {r:?}"));
+            if r.unrecoverable_bytes != 0 {
+                return Err(format!("reboot recovery had unrecoverable bytes: {r:?}"));
             }
             core.settle().await.map_err(|e| e.to_string())
         })
@@ -362,7 +370,6 @@ pub(in crate::fuzz) fn beyond_tolerance_scratch_check(h: &mut Harness) -> Result
         &reopened.parity,
         &h.geo.data_lens,
         h.geo.n_parity,
-        h.geo.granule,
         None,
     )
     .map_err(|e| h.fail(format!("P0-1 reboot recovery parity audit failed: {e}")))?;
@@ -546,22 +553,22 @@ pub(in crate::fuzz) fn degraded_crash_phase(
         })
         .collect();
     if !data_victim_indices.is_empty() {
-        let granule = h.geo.granule;
+        let step_unit = h.geo.step_unit;
         let mut plan: Vec<(usize, u64, usize)> = Vec::new();
         for &vd in &data_victim_indices {
             let vlen = h.geo.data_lens[vd];
-            let vgran = h.granules(vlen);
+            let vsteps = h.step_count(vlen);
             if lanes.is_empty() {
                 // Single-data-disk (N=1) degraded read when Data(0) is the
                 // victim: still exercise degraded reconstruction directly.
-                for g_idx in 0..vgran.min(4) {
-                    let off = g_idx * granule;
-                    plan.push((vd, off, granule.min(vlen - off) as usize));
+                for g_idx in 0..vsteps.min(4) {
+                    let off = g_idx * step_unit;
+                    plan.push((vd, off, step_unit.min(vlen - off) as usize));
                 }
             } else {
                 for l in lanes.iter() {
-                    let off = ((l.off / granule) % vgran) * granule;
-                    plan.push((vd, off, granule.min(vlen - off) as usize));
+                    let off = ((l.off / step_unit) % vsteps) * step_unit;
+                    plan.push((vd, off, step_unit.min(vlen - off) as usize));
                 }
             }
         }
@@ -648,7 +655,7 @@ pub(in crate::fuzz) fn degraded_crash_phase(
             let align = h.rig.core.vdev_io_align(v).unwrap_or(512) as u64;
             let pay_len = 4096u64
                 .max(align)
-                .min(h.geo.granule)
+                .min(h.geo.step_unit)
                 .min(h.geo.data_lens[v]) as usize;
             let pay: Vec<u8> = (0..pay_len).map(|_| erng.random()).collect();
             let core = h.rig.core.clone();
@@ -775,8 +782,8 @@ pub(in crate::fuzz) fn degraded_crash_phase(
         .map_err(|context| Failure::array(seed, None, context))?;
     ensure!(
         h,
-        rec_report.unrecoverable_granules == 0,
-        "within-tolerance degraded recovery (victims={} <= P={}) reported unrecoverable granules: {:?}",
+        rec_report.unrecoverable_bytes == 0,
+        "within-tolerance degraded recovery (victims={} <= P={}) reported unrecoverable bytes: {:?}",
         victims.len(),
         n_par,
         rec_report
@@ -879,7 +886,6 @@ pub(in crate::fuzz) fn degraded_crash_phase(
         &h.rig.parity,
         h.rig.core.io_align(),
         h.geo.n_parity,
-        h.geo.granule,
         Some(&live),
     )
     .map_err(|e| {
@@ -930,7 +936,7 @@ pub(in crate::fuzz) fn degraded_crash_phase(
     .map_err(|context| Failure::array(seed, None, context))?;
     h.audit_durable("degraded-crash post-rebuild audit")?;
 
-    // Periodically verify `> P` missing unrecoverable-granule accounting on a
+    // Periodically verify `> P` missing unrecoverable-byte accounting on a
     // lightweight scratch rig matching this seed's geometry.
     if erng.random_bool(0.65) {
         beyond_tolerance_scratch_check(h)?;

@@ -11,14 +11,14 @@
 //!    oracle entries + `verify_assert_zero`, fail `data-1` (with `vdev1` ext4
 //!    cleanly unmounted), start `dm-delay`-throttled rebuild onto
 //!    `FERRAID_SPARE0`, wait for durable `rebuild.state` with
-//!    `cursor_granule > 0`, commit Boot-2 XFS files, signal
+//!    `cursor_bytes > 0`, commit Boot-2 XFS files, signal
 //!    `/run/vmrun/rebuild_active`, and keep writing until host `SIGKILL`s QEMU
 //!    mid-rebuild.
 //! 3. [`qemu_powercut_boot3_resume_and_final_verify`] — Boot 3: verify
-//!    on-disk `rebuild.state` survived `SIGKILL` with `cursor_granule > 0`,
+//!    on-disk `rebuild.state` survived `SIGKILL` with `cursor_bytes > 0`,
 //!    auto-scan cold boot with `--allow-degraded` and raw `FERRAID_SPARE0`,
 //!    wait for automatic checkpointed rebuild resume to finish, assert
-//!    `journalctl` logs resuming `data-1` from the persisted non-zero granule,
+//!    `journalctl` logs resuming `data-1` from the persisted non-zero byte offset,
 //!    replay + fsck + verify all Boot-1 & Boot-2 oracle entries +
 //!    `verify_assert_zero`, and cleanly stop the systemd service.
 //! 4. [`qemu_hotplug_scsi_cable_yank_and_replug`] — Single-boot QMP virtio-scsi
@@ -170,8 +170,8 @@ fn write_committed_file(dir: &Path, name: &str, len: usize) -> Result<String> {
     Ok(sha_hex)
 }
 
-fn parse_resumed_rebuild_granule(journal: &str, disk_label: &str) -> Option<u64> {
-    let prefix = format!("resuming checkpointed rebuild for {disk_label} from granule ");
+fn parse_resumed_rebuild_offset(journal: &str, disk_label: &str) -> Option<u64> {
+    let prefix = format!("resuming checkpointed rebuild for {disk_label} from offset ");
     journal.lines().find_map(|line| {
         let tail = line.split_once(&prefix)?.1;
         tail.split_whitespace().next()?.parse::<u64>().ok()
@@ -738,19 +738,19 @@ fn qemu_powercut_boot2_verify_and_mid_rebuild_yank() -> Result<()> {
     )?;
 
     // Poll on-disk `rebuild.state` until a real durable non-zero checkpoint
-    // (`cursor_granule > 0`, triggered at 4 MiB = 64 granules) has landed.
+    // (`cursor_bytes > 0`, triggered at 4 MiB) has landed.
     let rstate_path = rebuild_state_path(&Path::new(POWERCUT_VAR_DIR).join("pools"), &pool_guid);
     let rebuild_deadline = Instant::now() + Duration::from_secs(60);
-    let ckpt_granule = loop {
+    let ckpt_bytes = loop {
         if let Some(rstate) = read_rebuild_state(&rstate_path)?
-            && rstate.cursor_granule > 0
+            && rstate.cursor_bytes > 0
         {
             log::info!(
-                "boot 2 durable rebuild checkpoint landed at {}: cursor_granule={}",
+                "boot 2 durable rebuild checkpoint landed at {}: cursor_bytes={}",
                 rstate_path.display(),
-                rstate.cursor_granule
+                rstate.cursor_bytes
             );
-            break rstate.cursor_granule;
+            break rstate.cursor_bytes;
         }
         let st = rpc_status(&sock)?;
         if let Some(last) = st.status.last_job(OpKind::Rebuild)
@@ -770,7 +770,7 @@ fn qemu_powercut_boot2_verify_and_mid_rebuild_yank() -> Result<()> {
         );
         std::thread::sleep(Duration::from_millis(50));
     };
-    ensure!(ckpt_granule > 0);
+    ensure!(ckpt_bytes > 0);
     if let Some(parent) = rstate_path.parent() {
         fsync_dir(parent)?;
     }
@@ -832,13 +832,13 @@ fn qemu_powercut_boot3_resume_and_final_verify() -> Result<()> {
     let pre_boot_state = read_rebuild_state(&rstate_path)?
         .with_context(|| format!("boot 3 missing rebuild.state at {}", rstate_path.display()))?;
     ensure!(
-        pre_boot_state.cursor_granule > 0,
-        "boot 3 rebuild.state at {} had cursor_granule == 0 (checkpoint did not survive SIGKILL): {pre_boot_state:?}",
+        pre_boot_state.cursor_bytes > 0,
+        "boot 3 rebuild.state at {} had cursor_bytes == 0 (checkpoint did not survive SIGKILL): {pre_boot_state:?}",
         rstate_path.display()
     );
     log::info!(
-        "boot 3 verified persisted rebuild.state before start: cursor_granule={}",
-        pre_boot_state.cursor_granule
+        "boot 3 verified persisted rebuild.state before start: cursor_bytes={}",
+        pre_boot_state.cursor_bytes
     );
 
     let binary = ferraid_binary()?;
@@ -885,18 +885,18 @@ fn qemu_powercut_boot3_resume_and_final_verify() -> Result<()> {
     let journal =
         run_cmd_stdout(Command::new("journalctl").args(["-b", "-u", &unit_name, "--no-pager"]))
             .with_context(|| format!("read systemd journal for {unit_name}"))?;
-    let resumed_granule = parse_resumed_rebuild_granule(&journal, "data-1").with_context(|| {
+    let resumed_offset = parse_resumed_rebuild_offset(&journal, "data-1").with_context(|| {
         format!(
-            "boot 3 journal for {unit_name} missing `resuming checkpointed rebuild for data-1 from granule <N>`:\n{journal}"
+            "boot 3 journal for {unit_name} missing `resuming checkpointed rebuild for data-1 from offset <N>`:\n{journal}"
         )
     })?;
     ensure!(
-        resumed_granule > 0 && resumed_granule == pre_boot_state.cursor_granule,
-        "boot 3 expected resumed rebuild for data-1 from granule {} (> 0), journal reported {resumed_granule}:\n{journal}",
-        pre_boot_state.cursor_granule
+        resumed_offset > 0 && resumed_offset == pre_boot_state.cursor_bytes,
+        "boot 3 expected resumed rebuild for data-1 from offset {} (> 0), journal reported {resumed_offset}:\n{journal}",
+        pre_boot_state.cursor_bytes
     );
     log::info!(
-        "boot 3 confirmed checkpointed rebuild resume for data-1 from granule {resumed_granule}"
+        "boot 3 confirmed checkpointed rebuild resume for data-1 from offset {resumed_offset}"
     );
 
     let (v0, v1) = vdevs_from_status(&info)?;

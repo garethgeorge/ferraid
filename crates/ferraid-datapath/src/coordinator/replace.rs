@@ -31,6 +31,7 @@ use ferraid_core::blockdev::BlockDev;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::format::config_page::{SlotInspectStatus, inspect_config_device};
 use ferraid_core::intent::{IntentLog, IntentParams};
+use ferraid_core::layout::{SWEEP_CHUNK_BYTES, align_down};
 use ferraid_core::meta::{
     ConfigPlacement, Guid, IntentPartUuid, MemberMeta, MemberRole, MemberRoleSpec, MemberState,
     MetaPartUuid, PayloadPartUuid, PoolGuid,
@@ -98,7 +99,7 @@ pub(crate) struct ReplaceParams {
     pub(crate) resolved: (DiskRef, Guid, MemberRole),
     pub(crate) spare_path_buf: PathBuf,
     pub(crate) self_replace: bool,
-    pub(crate) start_granule: u64,
+    pub(crate) start_bytes: u64,
     pub(crate) recompute_regions: Vec<u64>,
     pub(crate) expected_payload_uuid: Option<PayloadPartUuid>,
     pub(crate) expected_meta_uuid: Option<MetaPartUuid>,
@@ -116,7 +117,7 @@ pub(crate) struct ReplaceJob {
     spare_telem: Arc<AtomicDiskTelemetry>,
     spare_path: String,
     self_replace: bool,
-    start_granule: u64,
+    start_bytes: u64,
     recompute_regions: Vec<u64>,
     expected_payload_uuid: Option<PayloadPartUuid>,
     expected_meta_uuid: Option<MetaPartUuid>,
@@ -124,9 +125,7 @@ pub(crate) struct ReplaceJob {
     resuming: bool,
     config_placement: ConfigPlacement,
     array_name: String,
-    granule_size: u64,
     required_len: u64,
-    total_granules: u64,
     rebuild_state_file: PathBuf,
 }
 
@@ -144,16 +143,15 @@ impl ReplaceJob {
                     params.disk
                 )
             })?;
-        let granule_size = state.core.layout().granule_size();
-        let (required_len, total_granules) = match dref {
-            DiskRef::Data(i) => {
-                let len = state.boot.vdevs[i as usize].size_bytes;
-                (len, len.div_ceil(granule_size))
-            }
-            DiskRef::Parity(_) => (
-                state.boot.parity_cover,
-                state.boot.parity_cover.div_ceil(granule_size),
-            ),
+        let required_len = match dref {
+            DiskRef::Data(i) => state.boot.vdevs[i as usize].size_bytes,
+            DiskRef::Parity(_) => state.boot.parity_cover,
+        };
+        let io_align = u64::from(state.core.io_align());
+        let start_bytes = if params.start_bytes >= required_len {
+            required_len
+        } else {
+            align_down(params.start_bytes, io_align)
         };
         let spare_telem = Arc::new(AtomicDiskTelemetry::new(state.boot.started_at));
         let rebuild_state_file =
@@ -168,7 +166,7 @@ impl ReplaceJob {
             spare_telem,
             spare_path,
             self_replace: params.self_replace,
-            start_granule: params.start_granule.min(total_granules),
+            start_bytes,
             recompute_regions: params.recompute_regions,
             expected_payload_uuid: params.expected_payload_uuid,
             expected_meta_uuid: params.expected_meta_uuid,
@@ -176,9 +174,7 @@ impl ReplaceJob {
             resuming: params.resuming,
             config_placement: doc.config_placement,
             array_name: doc.array_name.into_string(),
-            granule_size,
             required_len,
-            total_granules,
             rebuild_state_file,
         })
     }
@@ -220,7 +216,7 @@ impl ReplaceJob {
         new_part_uuid: PayloadPartUuid,
         new_meta_part_uuid: Option<MetaPartUuid>,
         new_intent_part_uuid: Option<IntentPartUuid>,
-        cursor_granule: u64,
+        cursor_bytes: u64,
         clean_pause: bool,
     ) -> RebuildState {
         RebuildState {
@@ -232,7 +228,7 @@ impl ReplaceJob {
             new_part_uuid,
             new_meta_part_uuid,
             new_intent_part_uuid,
-            cursor_granule,
+            cursor_bytes,
             parity_epoch: self.old_member.parity_epoch(),
         }
     }
@@ -605,7 +601,7 @@ impl ReplaceJob {
                 prepared.new_part_uuid,
                 prepared.new_meta_part_uuid,
                 prepared.new_intent_part_uuid,
-                self.start_granule,
+                self.start_bytes,
                 false,
             );
             if let Err(e) = self.persist_rebuild_state(init_state).await {
@@ -615,12 +611,11 @@ impl ReplaceJob {
             }
         }
 
-        if let Err(e) = self.state.core.replace_disk_at_cursor(
-            self.dref,
-            member_dev,
-            intent,
-            self.start_granule,
-        ) {
+        if let Err(e) =
+            self.state
+                .core
+                .replace_disk_at_cursor(self.dref, member_dev, intent, self.start_bytes)
+        {
             if !self.resuming {
                 let created_intent = prepared
                     .intent_created
@@ -676,7 +671,7 @@ impl ReplaceJob {
         );
         if let Err(e) = self.persist_rebuild_state(st).await {
             log::warn!(
-                "persisting rebuild.state for {} at granule {cursor} failed: {e}",
+                "persisting rebuild.state for {} at offset {cursor} failed: {e}",
                 self.disk
             );
         }
@@ -686,7 +681,7 @@ impl ReplaceJob {
     async fn flush_and_checkpoint(&self, prepared: &PreparedSpare, cursor: u64) {
         if let Err(e) = prepared.dev.flush().await {
             log::warn!(
-                "rebuild checkpoint flush of {} at granule {cursor} failed: {e}",
+                "rebuild checkpoint flush of {} at offset {cursor} failed: {e}",
                 self.disk
             );
             return;
@@ -717,9 +712,9 @@ impl ReplaceJob {
             target: self.dref,
             progress: Progress {
                 kind: OpKind::Rebuild,
-                unit: OpUnit::Granules,
-                cursor: self.start_granule,
-                total: self.total_granules,
+                unit: OpUnit::Bytes,
+                cursor: self.start_bytes,
+                total: self.required_len,
                 done: false,
             },
             read_errors: 0,
@@ -727,8 +722,8 @@ impl ReplaceJob {
     }
 
     async fn drive_rebuild(&self, prepared: &PreparedSpare) -> StepJobOutcome<RebuildReport> {
-        let last_ckpt = Cell::new((self.start_granule, Instant::now()));
-        let last_cursor = Cell::new(self.start_granule);
+        let last_ckpt = Cell::new((self.start_bytes, Instant::now()));
+        let last_cursor = Cell::new(self.start_bytes);
         let was_paused = Cell::new(false);
         drive_step_job_with_hook(
             &self.state.jobs.rebuild,
@@ -741,7 +736,7 @@ impl ReplaceJob {
                         self.write_checkpoint(prepared, last_cursor.get(), false)
                             .await;
                     }
-                    self.state.core.rebuild_step(16).await
+                    self.state.core.rebuild_step(SWEEP_CHUNK_BYTES).await
                 }
             },
             || self.state.core.cancel_rebuild(),
@@ -755,9 +750,7 @@ impl ReplaceJob {
                 let shutdown_now = self.state.shutdown_flag.get();
                 let (prev_cursor, prev_at) = last_ckpt.get();
                 let should_ckpt = cursor > prev_cursor
-                    && (cursor
-                        .saturating_sub(prev_cursor)
-                        .saturating_mul(self.granule_size)
+                    && (cursor.saturating_sub(prev_cursor)
                         >= self.state.boot.rebuild_checkpoint_bytes
                         || prev_at.elapsed() >= self.state.boot.rebuild_checkpoint_interval);
                 let last_ckpt = &last_ckpt;
@@ -838,7 +831,7 @@ impl ReplaceJob {
             let clean = self.flush_all_for_clean_pause(&prepared).await;
             let cursor = last
                 .as_ref()
-                .map_or(self.start_granule, |r| r.progress.cursor);
+                .map_or(self.start_bytes, |r| r.progress.cursor);
             self.write_checkpoint(&prepared, cursor, clean).await;
         }
 
@@ -850,7 +843,6 @@ impl ReplaceJob {
             spare_path,
             resuming,
             required_len,
-            start_granule,
             rebuild_state_file,
             ..
         } = self;
@@ -896,11 +888,9 @@ impl ReplaceJob {
                                     mm.state = MemberState::Ok;
                                     mm.usable_bytes = match role {
                                         MemberRole::Data => required_len,
-                                        MemberRole::Parity => ferraid_core::layout::align_down(
-                                            new_payload_len,
-                                            io_align,
-                                        )
-                                        .max(required_len),
+                                        MemberRole::Parity => {
+                                            align_down(new_payload_len, io_align).max(required_len)
+                                        }
                                     };
                                     mm.meta_part_uuid = new_meta_typed;
                                     if let MemberRoleSpec::Parity {
@@ -971,7 +961,6 @@ impl ReplaceJob {
                 (last.unwrap_or(fallback_report), JobTerminalState::Cancelled)
             }
             StepJobOutcome::Interrupted(last) => {
-                let _ = start_granule;
                 drop(prepared);
                 log::info!(
                     "rebuild of {disk} interrupted by shutdown; resumes from rebuild.state on next start"
@@ -1088,7 +1077,6 @@ mod tests {
         )
         .unwrap();
         let n_parity = boot.info.meta.members_of(MemberRole::Parity).count();
-        let g = boot.core.layout().granule_size();
         let r = boot.core.layout().region_size();
         let hp = boot.config.host_path();
         let md = config::compute_metadata_status(
@@ -1103,7 +1091,6 @@ mod tests {
             &boot.info.meta,
             boot.info.seqno,
             boot.core.stats(),
-            g,
             r,
             boot.boot_ctx.parity_cover,
             md,
@@ -1111,7 +1098,7 @@ mod tests {
         ));
         let transitions =
             TransitionTracker::new(ArrayState::Healthy, boot.core.failed_disk_count(), n_parity);
-        let jobs = JobRegistry::new(boot.boot_ctx.boot_id, g, r);
+        let jobs = JobRegistry::new(boot.boot_ctx.boot_id, r);
         jobs.recovery.abort();
         let state = Rc::new(CoordState {
             core: boot.core,
@@ -1167,7 +1154,7 @@ mod tests {
     }
 
     #[test]
-    fn replace_job_new_clamps_start_granule_and_rejects_missing_member() {
+    fn replace_job_new_clamps_and_aligns_start_bytes_and_rejects_missing_member() {
         let fx = create_gpt_fixture_sized("rep_new", "reppool", 4 << 20, 16 << 10);
         let (state, _exe, reactor, _channel, _buf) = make_state(&fx);
         let spare = fx._dir.path().join("sp.img");
@@ -1180,7 +1167,7 @@ mod tests {
                 resolved: (DiskRef::Data(0), generate_guid().unwrap(), MemberRole::Data),
                 spare_path_buf: spare.clone(),
                 self_replace: false,
-                start_granule: 0,
+                start_bytes: 0,
                 recompute_regions: Vec::new(),
                 expected_payload_uuid: None,
                 expected_meta_uuid: None,
@@ -1194,16 +1181,16 @@ mod tests {
             "unexpected ReplaceJob::new error: {missing_err}"
         );
 
-        // Huge start_granule clamps to total_granules.
+        // Huge start_bytes clamps to required_len.
         let resolved = state.resolve("data-0").unwrap();
         let job = ReplaceJob::new(
             Rc::clone(&state),
             ReplaceParams {
                 disk: "data-0".into(),
                 resolved,
-                spare_path_buf: spare,
+                spare_path_buf: spare.clone(),
                 self_replace: false,
-                start_granule: u64::MAX,
+                start_bytes: u64::MAX,
                 recompute_regions: Vec::new(),
                 expected_payload_uuid: None,
                 expected_meta_uuid: None,
@@ -1212,7 +1199,26 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(job.start_granule, job.total_granules);
+        assert_eq!(job.start_bytes, job.required_len);
+
+        // Unaligned sub-EOF start_bytes aligns down to io_align.
+        let aligned_job = ReplaceJob::new(
+            Rc::clone(&state),
+            ReplaceParams {
+                disk: "data-0".into(),
+                resolved,
+                spare_path_buf: spare,
+                self_replace: false,
+                start_bytes: 8192 + 123,
+                recompute_regions: Vec::new(),
+                expected_payload_uuid: None,
+                expected_meta_uuid: None,
+                target_intent_part_uuid: None,
+                resuming: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(aligned_job.start_bytes, 8192);
         reactor.cancel_and_drain();
     }
 
@@ -1231,7 +1237,7 @@ mod tests {
                     resolved,
                     spare_path_buf: spare.clone(),
                     self_replace: false,
-                    start_granule: 0,
+                    start_bytes: 0,
                     recompute_regions: Vec::new(),
                     expected_payload_uuid: None,
                     expected_meta_uuid: None,
@@ -1271,7 +1277,6 @@ mod tests {
             config_placement: ConfigPlacement::Host,
             array_guid: PoolGuid::try_from(generate_guid().unwrap()).unwrap(),
             array_name: PoolName::new("otherpool").unwrap(),
-            granule_size: 4096,
             region_size: 16384,
             io_align: DEFAULT_IO_ALIGN,
             members: vec![
@@ -1348,7 +1353,7 @@ mod tests {
                     resolved,
                     spare_path_buf: spare.clone(),
                     self_replace: false,
-                    start_granule: 0,
+                    start_bytes: 0,
                     recompute_regions: Vec::new(),
                     expected_payload_uuid: None,
                     expected_meta_uuid: None,
@@ -1538,7 +1543,6 @@ mod tests {
                     config_placement: ConfigPlacement::OnDisk,
                     array_guid: PoolGuid::try_from(array_guid).unwrap(),
                     array_name: PoolName::new("matpool").unwrap(),
-                    granule_size: 4096,
                     region_size,
                     io_align: DEFAULT_IO_ALIGN,
                     members,
@@ -1608,7 +1612,6 @@ mod tests {
                 ));
 
                 let n_parity = boot.info.meta.members_of(MemberRole::Parity).count();
-                let g = boot.core.layout().granule_size();
                 let r = boot.core.layout().region_size();
                 let hp = config_mgr.host_path();
                 let md = config::compute_metadata_status(
@@ -1623,7 +1626,6 @@ mod tests {
                     &boot.info.meta,
                     boot.info.seqno,
                     boot.core.stats(),
-                    g,
                     r,
                     boot.boot_ctx.parity_cover,
                     md,
@@ -1634,7 +1636,7 @@ mod tests {
                     boot.core.failed_disk_count(),
                     n_parity,
                 );
-                let jobs = JobRegistry::new(boot.boot_ctx.boot_id, g, r);
+                let jobs = JobRegistry::new(boot.boot_ctx.boot_id, r);
                 jobs.recovery.abort();
                 jobs.rebuild
                     .set_test_step_gate(Some((gate.clone(), channel.doorbell())));
@@ -1682,7 +1684,7 @@ mod tests {
                                 resolved,
                                 spare_path_buf: sp,
                                 self_replace: false,
-                                start_granule: 0,
+                                start_bytes: 0,
                                 recompute_regions: Vec::new(),
                                 expected_payload_uuid: None,
                                 expected_meta_uuid: None,
@@ -1716,7 +1718,7 @@ mod tests {
                                 resolved,
                                 spare_path_buf: sp,
                                 self_replace: true,
-                                start_granule: 0,
+                                start_bytes: 0,
                                 recompute_regions: Vec::new(),
                                 expected_payload_uuid: None,
                                 expected_meta_uuid: None,
@@ -1763,7 +1765,7 @@ mod tests {
                                 new_part_uuid: sp_pu,
                                 new_meta_part_uuid: Some(sp_mu),
                                 new_intent_part_uuid: None,
-                                cursor_granule: 16,
+                                cursor_bytes: 16 * 4096,
                                 parity_epoch: 0,
                             },
                         )
@@ -1779,7 +1781,7 @@ mod tests {
                                 resolved,
                                 spare_path_buf: sp,
                                 self_replace: false,
-                                start_granule: 16,
+                                start_bytes: 16 * 4096,
                                 recompute_regions: Vec::new(),
                                 expected_payload_uuid: Some(sp_pu),
                                 expected_meta_uuid: Some(sp_mu),
@@ -2074,7 +2076,7 @@ mod tests {
                     resolved,
                     spare_path_buf: dummy_spare.clone(),
                     self_replace,
-                    start_granule: 0,
+                    start_bytes: 0,
                     recompute_regions: Vec::new(),
                     expected_payload_uuid: None,
                     expected_meta_uuid: None,
@@ -2221,7 +2223,7 @@ mod tests {
                 resolved,
                 spare_path_buf: fresh_spare,
                 self_replace: false,
-                start_granule: 0,
+                start_bytes: 0,
                 recompute_regions: Vec::new(),
                 expected_payload_uuid: None,
                 expected_meta_uuid: None,
@@ -2316,7 +2318,7 @@ mod tests {
                     resolved,
                     spare_path_buf: spare_path.clone(),
                     self_replace: false,
-                    start_granule: 0,
+                    start_bytes: 0,
                     recompute_regions: Vec::new(),
                     expected_payload_uuid: Some(spare_pu),
                     expected_meta_uuid: None,
@@ -2446,7 +2448,7 @@ mod tests {
                 resolved,
                 spare_path_buf: spare_fresh.clone(),
                 self_replace: false,
-                start_granule: 0,
+                start_bytes: 0,
                 recompute_regions: Vec::new(),
                 expected_payload_uuid: None,
                 expected_meta_uuid: None,
@@ -2516,7 +2518,7 @@ mod tests {
             new_part_uuid: res_part_uuid,
             new_meta_part_uuid: res_meta_uuid,
             new_intent_part_uuid: None,
-            cursor_granule: 0,
+            cursor_bytes: 0,
             parity_epoch: 0,
         };
         crate::disk::rebuild_state::write_rebuild_state(&rstate_path, &st).unwrap();
@@ -2532,7 +2534,7 @@ mod tests {
                 resolved,
                 spare_path_buf: spare_res.clone(),
                 self_replace: false,
-                start_granule: 0,
+                start_bytes: 0,
                 recompute_regions: Vec::new(),
                 expected_payload_uuid: Some(res_part_uuid),
                 expected_meta_uuid: res_meta_uuid,
@@ -2593,7 +2595,7 @@ mod tests {
                     resolved,
                     spare_path_buf: spare_path,
                     self_replace: false,
-                    start_granule: 0,
+                    start_bytes: 0,
                     recompute_regions: Vec::new(),
                     expected_payload_uuid,
                     expected_meta_uuid,

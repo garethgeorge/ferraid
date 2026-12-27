@@ -126,5 +126,5 @@ Subcommands: `list`, `run [--asan]`, `explore [--asan]`, `minimize [--asan]`, `r
 
 Both benches live in `crates/ferraid-core/benches/` (`harness = false`) and share `benches/support/mod.rs` (synchronous in-memory `MemDev` over `smol::block_on` — deliberately not `SimDev` — across `2d1p_p`, `4d2p_pq`, `4d3p_pqr`).
 
-- **`alloc_counts.rs`** (`cargo bench -p ferraid-core --bench alloc_counts`): Wraps `std::alloc::System` in a counting allocator outside Criterion, measuring `allocs/op`, `bytes/op`, and rough `ns/op` across `parity/*`, `array_write/*`, `array_read/*`, and `sweep_step/{scrub,verify,rebuild}_step_1granule`. Prints a diagnostic table; it does **not** hard-assert zero allocations.
-- **`hot_paths.rs`** (`cargo bench -p ferraid-core --bench hot_paths`): Criterion `Throughput::Bytes` benchmarks covering the same groups (except `verify_step_1granule`, which is only in `alloc_counts.rs`).
+- **`alloc_counts.rs`** (`cargo bench -p ferraid-core --bench alloc_counts`): Wraps `std::alloc::System` in a counting allocator outside Criterion, measuring `allocs/op`, `bytes/op`, and rough `ns/op` across `parity/*`, `array_write/*`, `array_read/*`, and `sweep_step/{scrub,verify,rebuild}_step_chunk`. Prints a diagnostic table; it does **not** hard-assert zero allocations.
+- **`hot_paths.rs`** (`cargo bench -p ferraid-core --bench hot_paths`): Criterion `Throughput::Bytes` benchmarks covering the same groups (except `verify_step_chunk`, which is only in `alloc_counts.rs`).

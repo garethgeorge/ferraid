@@ -420,7 +420,6 @@ mod tests {
             config_placement: ConfigPlacement::OnDisk,
             array_guid: PoolGuid::try_from(pool_guid).unwrap(),
             array_name: PoolName::new(name).unwrap(),
-            granule_size: 4096,
             region_size: 1 << 20,
             io_align: DEFAULT_IO_ALIGN,
             members: vec![

@@ -647,7 +647,6 @@ pub struct CreatePoolOp<'a> {
     pub name: &'a str,
     pub data: &'a [PathBuf],
     pub parity: &'a [PathBuf],
-    pub granule_size: u64,
     pub region_size: u64,
     pub opts: &'a CreateOptions,
 }
@@ -720,13 +719,8 @@ fn plan_create(op: &CreatePoolOp<'_>, targets: &[MemberTargetInput<'_>]) -> Resu
         );
     }
 
-    let layout = ArrayLayout::new(
-        op.granule_size,
-        op.region_size,
-        op.data.len() as u32,
-        op.parity.len() as u32,
-    )
-    .context("invalid geometry")?;
+    let layout = ArrayLayout::new(op.region_size, op.data.len() as u32, op.parity.len() as u32)
+        .context("invalid geometry")?;
 
     let planned = plan_member_targets(
         targets,
@@ -750,13 +744,13 @@ fn plan_create(op: &CreatePoolOp<'_>, targets: &[MemberTargetInput<'_>]) -> Resu
         .filter(|&a| {
             a.is_power_of_two()
                 && (MIN_IO_ALIGN..=MAX_IO_ALIGN).contains(&a)
-                && u64::from(a) <= op.granule_size
+                && u64::from(a) <= op.region_size
         })
         .ok_or_else(|| {
             anyhow::anyhow!(
                 "effective io_align ({effective_io_align_u64}) must be a power of two in \
-                 {MIN_IO_ALIGN}..={MAX_IO_ALIGN} and <= granule_size ({})",
-                op.granule_size
+                 {MIN_IO_ALIGN}..={MAX_IO_ALIGN} and <= region_size ({})",
+                op.region_size
             )
         })?;
     let io_align_u64 = u64::from(effective_io_align);
@@ -912,7 +906,6 @@ impl<'a> OfflineOp for CreatePoolOp<'a> {
             config_placement: self.opts.config_placement,
             array_guid: pool_guid,
             array_name: pc.pool_name,
-            granule_size: self.granule_size,
             region_size: self.region_size,
             io_align: pc.effective_io_align,
             members: staged_members,
@@ -1020,7 +1013,6 @@ pub fn format_pool_with_options(
     name: &str,
     data: &[PathBuf],
     parity: &[PathBuf],
-    granule_size: u64,
     region_size: u64,
     opts: &CreateOptions,
 ) -> Result<FormatReport> {
@@ -1028,7 +1020,6 @@ pub fn format_pool_with_options(
         name,
         data,
         parity,
-        granule_size,
         region_size,
         opts,
     }
@@ -1082,7 +1073,6 @@ mod tests {
 
     // 20 MiB equal-sized disks: P1 = 18 MiB on both data & parity, P2 = 1 MiB.
     const DISK_LEN: u64 = 20 << 20;
-    const GRANULE: u64 = 4096;
     const REGION: u64 = 64 << 10;
 
     fn setup(dir: &tempfile::TempDir) -> (Vec<PathBuf>, Vec<PathBuf>, CreateOptions) {
@@ -1105,7 +1095,7 @@ mod tests {
         let (data, parity, opts) = setup(&dir);
         let pools_dir = opts.host_config_dir.clone().unwrap();
 
-        let rep = format_pool_with_options("tank", &data, &parity, GRANULE, REGION, &opts).unwrap();
+        let rep = format_pool_with_options("tank", &data, &parity, REGION, &opts).unwrap();
         assert_eq!(rep.config_placement, ConfigPlacement::OnDisk);
         assert_eq!(rep.config_redundancy_warning, None);
         assert_eq!(rep.disks.len(), 3);
@@ -1230,7 +1220,6 @@ mod tests {
             "adopted",
             std::slice::from_ref(&d0),
             std::slice::from_ref(&small_p0),
-            GRANULE,
             REGION,
             &CreateOptions {
                 config_placement: ConfigPlacement::OnDisk,
@@ -1252,7 +1241,6 @@ mod tests {
             "adopted",
             std::slice::from_ref(&d0),
             std::slice::from_ref(&p0),
-            GRANULE,
             REGION,
             &CreateOptions {
                 config_placement: ConfigPlacement::OnDisk,
@@ -1314,7 +1302,6 @@ mod tests {
             "mbr",
             &[d0],
             &[p0],
-            GRANULE,
             REGION,
             &CreateOptions {
                 config_placement: ConfigPlacement::OnDisk,
@@ -1338,8 +1325,7 @@ mod tests {
         let intent_dir = dir.path().join("nvme_intents");
         opts.intent_log_dir = Some(intent_dir.clone());
 
-        let rep =
-            format_pool_with_options("extint", &data, &parity, GRANULE, REGION, &opts).unwrap();
+        let rep = format_pool_with_options("extint", &data, &parity, REGION, &opts).unwrap();
         let p0_guid = rep.disks[2].guid;
         let ipath = pool_intent_path(&intent_dir, &rep.array_guid.to_hex(), &p0_guid.to_hex());
         assert!(ipath.is_file(), "external intent file must be created");
@@ -1372,7 +1358,6 @@ mod tests {
             "host1",
             std::slice::from_ref(&d0),
             std::slice::from_ref(&p0),
-            GRANULE,
             REGION,
             &CreateOptions {
                 config_placement: ConfigPlacement::Host,
@@ -1438,32 +1423,24 @@ mod tests {
         // Missing disk
         let mut missing = data.clone();
         missing[0] = dir.path().join("nope.img");
-        assert!(format_pool_with_options("t", &missing, &parity, GRANULE, REGION, &opts).is_err());
+        assert!(format_pool_with_options("t", &missing, &parity, REGION, &opts).is_err());
 
         // Tiny data disk (< 3 MiB usable + overhead)
         let tiny = dir.path().join("tiny.img");
         make_disk(&tiny, 2 << 20);
-        assert!(format_pool_with_options("t", &[tiny], &parity, GRANULE, REGION, &opts).is_err());
+        assert!(format_pool_with_options("t", &[tiny], &parity, REGION, &opts).is_err());
 
         // Undersized parity (19 MiB -> P1 = 17 MiB < 18 MiB)
         let small_p = dir.path().join("small_p.img");
         make_disk(&small_p, 19 << 20);
-        let err =
-            format_pool_with_options("t", &data, &[small_p], GRANULE, REGION, &opts).unwrap_err();
+        let err = format_pool_with_options("t", &data, &[small_p], REGION, &opts).unwrap_err();
         assert!(format!("{err:#}").contains("too small"), "got: {err:#}");
 
         // Duplicate devices (via symlink)
         let link = dir.path().join("d0_link.img");
         std::os::unix::fs::symlink(&data[0], &link).unwrap();
-        let err = format_pool_with_options(
-            "dup",
-            &[data[0].clone(), link],
-            &parity,
-            GRANULE,
-            REGION,
-            &opts,
-        )
-        .unwrap_err();
+        let err = format_pool_with_options("dup", &[data[0].clone(), link], &parity, REGION, &opts)
+            .unwrap_err();
         assert!(
             format!("{err:#}").contains("duplicate device"),
             "got: {err:#}"
@@ -1472,8 +1449,7 @@ mod tests {
         // Flocked device
         {
             let _held = FileDev::open_locked(&data[0]).unwrap();
-            let err = format_pool_with_options("lck", &data, &parity, GRANULE, REGION, &opts)
-                .unwrap_err();
+            let err = format_pool_with_options("lck", &data, &parity, REGION, &opts).unwrap_err();
             assert!(
                 matches!(
                     err.downcast_ref::<ferraid_datapath::disk::device::BackingOpenError>(),
@@ -1488,7 +1464,7 @@ mod tests {
         }
 
         // Format once, then refuse existing Ferraid metadata on BOTH data and parity!
-        format_pool_with_options("first", &data, &parity, GRANULE, REGION, &opts).unwrap();
+        format_pool_with_options("first", &data, &parity, REGION, &opts).unwrap();
         let fresh_d = dir.path().join("fresh_d.img");
         let fresh_p = dir.path().join("fresh_p.img");
         make_disk(&fresh_d, DISK_LEN);
@@ -1498,7 +1474,6 @@ mod tests {
             "re-d",
             &[fresh_d.clone(), data[0].clone()],
             std::slice::from_ref(&fresh_p),
-            GRANULE,
             REGION,
             &opts,
         )
@@ -1512,7 +1487,6 @@ mod tests {
             "re-p",
             &[fresh_d],
             std::slice::from_ref(&parity[0]),
-            GRANULE,
             REGION,
             &opts,
         )
@@ -1542,7 +1516,6 @@ mod tests {
             "too-many-p",
             &[d0.clone(), d1.clone()],
             &parity,
-            GRANULE,
             REGION,
             &opts,
         )
@@ -1553,8 +1526,7 @@ mod tests {
         );
 
         let rep =
-            format_pool_with_options("p3-ok", &[d0, d1], &parity[..3], GRANULE, REGION, &opts)
-                .unwrap();
+            format_pool_with_options("p3-ok", &[d0, d1], &parity[..3], REGION, &opts).unwrap();
         let cfg_path = host_config_path(&dir.path().join("pools").join(rep.array_guid.to_hex()));
         let cfg = read_verified_config_img(&cfg_path).unwrap();
         let d_slots: Vec<u8> = cfg
@@ -1591,7 +1563,6 @@ mod tests {
             "host-one",
             std::slice::from_ref(&d0),
             std::slice::from_ref(&p0),
-            GRANULE,
             REGION,
             &fresh_opts,
         )
@@ -1621,7 +1592,6 @@ mod tests {
             "adopt-512",
             std::slice::from_ref(&ad0),
             std::slice::from_ref(&ap0),
-            GRANULE,
             REGION,
             &adopt_opts,
         )
@@ -1648,7 +1618,6 @@ mod tests {
             "adopt-64k",
             std::slice::from_ref(&hd0),
             std::slice::from_ref(&hp0),
-            64 << 10,
             REGION,
             &CreateOptions {
                 config_placement: ConfigPlacement::OnDisk,
@@ -1693,8 +1662,7 @@ mod tests {
         std::fs::write(&blocked_host, b"not-a-dir").unwrap();
         opts.host_config_dir = Some(blocked_host);
         let host_err =
-            format_pool_with_options("unwritable-host", &data, &parity, GRANULE, REGION, &opts)
-                .unwrap_err();
+            format_pool_with_options("unwritable-host", &data, &parity, REGION, &opts).unwrap_err();
         assert!(
             host_err
                 .chain()
@@ -1717,7 +1685,7 @@ mod tests {
         opts.host_config_dir = Some(good_host.clone());
         opts.intent_log_dir = Some(blocked_intent);
         let intent_err =
-            format_pool_with_options("unwritable-intent", &data, &parity, GRANULE, REGION, &opts)
+            format_pool_with_options("unwritable-intent", &data, &parity, REGION, &opts)
                 .unwrap_err();
         assert!(
             intent_err
@@ -1737,16 +1705,16 @@ mod tests {
         // 3. Invalid pool name and duplicate local pool name rejected before writes.
         opts.intent_log_dir = None;
         let bad_name_err =
-            format_pool_with_options("../bad", &data, &parity, GRANULE, REGION, &opts).unwrap_err();
+            format_pool_with_options("../bad", &data, &parity, REGION, &opts).unwrap_err();
         assert!(
             format!("{bad_name_err:#}").contains("invalid pool name"),
             "expected invalid pool name error, got: {bad_name_err:#}"
         );
-        format_pool_with_options("dupname", &data, &parity, GRANULE, REGION, &opts).unwrap();
+        format_pool_with_options("dupname", &data, &parity, REGION, &opts).unwrap();
 
         let (data2, parity2, mut opts2) = setup(&dir);
         opts2.host_config_dir = Some(good_host);
-        let err = format_pool_with_options("dupname", &data2, &parity2, GRANULE, REGION, &opts2)
+        let err = format_pool_with_options("dupname", &data2, &parity2, REGION, &opts2)
             .expect_err("duplicate local pool name must fail");
         assert!(
             format!("{err:#}").contains("already exists"),

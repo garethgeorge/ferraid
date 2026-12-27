@@ -42,7 +42,6 @@ fn offline_status_shows_foreign_gpt_and_local_external_warning() {
         "foreign_pm",
         std::slice::from_ref(&pm_d0),
         std::slice::from_ref(&pm_p0),
-        4096,
         64 << 10,
         &CreateOptions {
             config_placement: ConfigPlacement::OnDisk,
@@ -61,7 +60,6 @@ fn offline_status_shows_foreign_gpt_and_local_external_warning() {
         "local_off",
         std::slice::from_ref(&off_d0),
         std::slice::from_ref(&off_p0),
-        4096,
         64 << 10,
         &CreateOptions {
             config_placement: ConfigPlacement::Host,
@@ -414,13 +412,13 @@ fn verify_json_wait_mode_preserves_exit_attention_on_mismatches() {
                     report: VerifyReport {
                         progress: Progress {
                             kind: OpKind::Verify,
-                            unit: OpUnit::Granules,
+                            unit: OpUnit::Bytes,
                             cursor: 10,
                             total: 10,
                             done: true,
                         },
-                        clean_granules: 8,
-                        mismatched_granules: 2,
+                        clean_bytes: 8,
+                        mismatched_bytes: 2,
                         mismatches: Default::default(),
                         aborted: false,
                     },
@@ -470,7 +468,6 @@ fn stopped_local_pool_exit_codes_and_scan_disks_root_gate() {
             config_placement: placement,
             array_guid: PoolGuid::try_from(Guid([0x33; 16])).unwrap(),
             array_name: PoolName::new("tank").unwrap(),
-            granule_size: 4096,
             region_size: 65536,
             io_align: DEFAULT_IO_ALIGN,
             members: vec![
@@ -1123,12 +1120,12 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
             report: ScrubReport {
                 progress: Progress {
                     kind: OpKind::Scrub,
-                    unit: OpUnit::Granules,
+                    unit: OpUnit::Bytes,
                     cursor: 5,
                     total: 10,
                     done: !aborted && terminal.is_ok(),
                 },
-                clean: 5,
+                clean_bytes: 5,
                 repaired_parity: 0,
                 repairs: Default::default(),
                 aborted,
@@ -1145,13 +1142,13 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
             report: VerifyReport {
                 progress: Progress {
                     kind: OpKind::Verify,
-                    unit: OpUnit::Granules,
+                    unit: OpUnit::Bytes,
                     cursor: 5,
                     total: 10,
                     done: !aborted && terminal.is_ok(),
                 },
-                clean_granules: 5,
-                mismatched_granules: mismatches,
+                clean_bytes: 5,
+                mismatched_bytes: mismatches,
                 mismatches: Default::default(),
                 aborted,
             },
@@ -1170,7 +1167,7 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
                 target: DiskRef::Data(0),
                 progress: Progress {
                     kind: OpKind::Rebuild,
-                    unit: OpUnit::Granules,
+                    unit: OpUnit::Bytes,
                     cursor: 4,
                     total: 10,
                     done: terminal.is_ok(),
@@ -1183,7 +1180,7 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
         finished_at_unix_ms: 0,
     };
 
-    let mk_recovery = |terminal: JobTerminalState, unrecoverable_granules: u64| CompletedJob {
+    let mk_recovery = |terminal: JobTerminalState, unrecoverable_bytes: u64| CompletedJob {
         boot_id: 1,
         job_id: 5,
         outcome: JobOutcome::Recovery {
@@ -1195,9 +1192,9 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
                     total: 2,
                     done: terminal.is_ok(),
                 },
-                granules_rewritten: 8,
-                unrecoverable_granules,
-                total_granules: 8 + unrecoverable_granules,
+                bytes_rewritten: 8,
+                unrecoverable_bytes,
+                total_bytes: 8 + unrecoverable_bytes,
                 was_clean: false,
             },
         },
@@ -1456,9 +1453,9 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
                     total: 1,
                     done: true,
                 },
-                granules_rewritten: 1,
-                unrecoverable_granules: 0,
-                total_granules: 1,
+                bytes_rewritten: 1,
+                unrecoverable_bytes: 0,
+                total_bytes: 1,
                 was_clean: false,
             },
         },
@@ -1641,12 +1638,12 @@ fn spawn_online_matrix_server(
                                 report: ScrubReport {
                                     progress: Progress {
                                         kind: OpKind::Scrub,
-                                        unit: OpUnit::Granules,
+                                        unit: OpUnit::Bytes,
                                         cursor: 4,
                                         total: 10,
                                         done: false,
                                     },
-                                    clean: 4,
+                                    clean_bytes: 4,
                                     repaired_parity: 0,
                                     repairs: Default::default(),
                                     aborted: true,
@@ -1663,13 +1660,13 @@ fn spawn_online_matrix_server(
                                 report: VerifyReport {
                                     progress: Progress {
                                         kind: OpKind::Verify,
-                                        unit: OpUnit::Granules,
+                                        unit: OpUnit::Bytes,
                                         cursor: 10,
                                         total: 10,
                                         done: true,
                                     },
-                                    clean_granules: 8,
-                                    mismatched_granules: 2,
+                                    clean_bytes: 8,
+                                    mismatched_bytes: 2,
                                     mismatches: Default::default(),
                                     aborted: false,
                                 },
@@ -1688,7 +1685,7 @@ fn spawn_online_matrix_server(
                                     target: DiskRef::Data(0),
                                     progress: Progress {
                                         kind: OpKind::Rebuild,
-                                        unit: OpUnit::Granules,
+                                        unit: OpUnit::Bytes,
                                         cursor: 10,
                                         total: 10,
                                         done: rebuild_terminal.is_ok(),
@@ -2134,7 +2131,7 @@ fn cli_online_envelope_and_exit_class_matrix() {
             data_check: |d| {
                 assert_eq!(d["job"], "verify");
                 assert_eq!(d["waited"], true);
-                assert_eq!(d["mismatched_granules"], 2);
+                assert_eq!(d["mismatched_bytes"], 2);
             },
         },
         WaitAttentionRow {
@@ -2219,7 +2216,7 @@ fn finish_online_rebuild_prints_started_before_watching_and_leaves_human_summary
                         target: DiskRef::Data(0),
                         progress: Progress {
                             kind: OpKind::Rebuild,
-                            unit: OpUnit::Granules,
+                            unit: OpUnit::Bytes,
                             cursor: 8,
                             total: 8,
                             done: true,
@@ -2380,7 +2377,7 @@ fn finish_online_rebuild_prints_started_before_watching_and_leaves_human_summary
     let env: serde_json::Value = serde_json::from_slice(&json_buf).unwrap();
     assert_eq!(env["status"], "ok");
     assert_eq!(env["data"]["waited"], true);
-    assert_eq!(env["data"]["rebuild"]["rebuilt_granules"], 8);
+    assert_eq!(env["data"]["rebuild"]["rebuilt_bytes"], 8);
 
     server.shutdown().unwrap();
 }
@@ -2527,7 +2524,6 @@ fn cmd_disk_fail_emits_data_degraded_rw_note_only_for_data_disks() {
             config_placement: ConfigPlacement::OnDisk,
             array_guid: PoolGuid::try_from(guid).unwrap(),
             array_name: PoolName::new("failpool").unwrap(),
-            granule_size: 4096,
             region_size: 65536,
             io_align: DEFAULT_IO_ALIGN,
             members: vec![
@@ -2872,7 +2868,6 @@ fn pool_list_and_offline_status_emit_scan_disks_hints_when_unscanned() {
         "stopped_demo",
         std::slice::from_ref(&d0),
         std::slice::from_ref(&p0),
-        4096,
         64 << 10,
         &CreateOptions {
             config_placement: ConfigPlacement::OnDisk,
@@ -2986,12 +2981,12 @@ fn poll_socket_job_with_interval_rejects_boot_id_flip() {
             snapshot: LiveJobSnapshot::Scrub(ScrubReport {
                 progress: Progress {
                     kind: OpKind::Scrub,
-                    unit: OpUnit::Granules,
+                    unit: OpUnit::Bytes,
                     cursor,
                     total: 10,
                     done: false,
                 },
-                clean: cursor,
+                clean_bytes: cursor,
                 repaired_parity: 0,
                 repairs: Default::default(),
                 aborted: false,
@@ -3013,12 +3008,12 @@ fn poll_socket_job_with_interval_rejects_boot_id_flip() {
                     report: ScrubReport {
                         progress: Progress {
                             kind: OpKind::Scrub,
-                            unit: OpUnit::Granules,
+                            unit: OpUnit::Bytes,
                             cursor: 10,
                             total: 10,
                             done: true,
                         },
-                        clean: 10,
+                        clean_bytes: 10,
                         repaired_parity: 0,
                         repairs: Default::default(),
                         aborted: false,
@@ -3120,12 +3115,12 @@ fn poll_socket_job_with_interval_rejects_superseded_job_id_on_cancel_and_restart
         snapshot: LiveJobSnapshot::Scrub(ScrubReport {
             progress: Progress {
                 kind: OpKind::Scrub,
-                unit: OpUnit::Granules,
+                unit: OpUnit::Bytes,
                 cursor,
                 total: 10,
                 done: false,
             },
-            clean: cursor,
+            clean_bytes: cursor,
             repaired_parity: 0,
             repairs: Default::default(),
             aborted: false,
@@ -3142,12 +3137,12 @@ fn poll_socket_job_with_interval_rejects_superseded_job_id_on_cancel_and_restart
             report: ScrubReport {
                 progress: Progress {
                     kind: OpKind::Scrub,
-                    unit: OpUnit::Granules,
+                    unit: OpUnit::Bytes,
                     cursor: if terminal.is_ok() { 10 } else { 4 },
                     total: 10,
                     done: terminal.is_ok(),
                 },
-                clean: if terminal.is_ok() { 10 } else { 4 },
+                clean_bytes: if terminal.is_ok() { 10 } else { 4 },
                 repaired_parity: 0,
                 repairs: Default::default(),
                 aborted: terminal.is_aborted(),
@@ -3236,7 +3231,7 @@ fn poll_socket_job_with_interval_rejects_superseded_job_id_on_cancel_and_restart
         ],
         false,
     );
-    let (done, _) = poll_socket_job_with_interval(
+    let done = poll_socket_job_with_interval(
         &mock.admin_sock,
         &mock.mon_sock,
         target,
@@ -3261,7 +3256,7 @@ fn poll_socket_job_with_interval_rejects_superseded_job_id_on_cancel_and_restart
         )],
         false,
     );
-    let (done2, _) = poll_socket_job_with_interval(
+    let done2 = poll_socket_job_with_interval(
         &mock.admin_sock,
         &mock.mon_sock,
         target,

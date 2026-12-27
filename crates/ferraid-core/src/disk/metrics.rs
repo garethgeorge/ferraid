@@ -194,9 +194,9 @@ pub struct DiskMetrics {
     /// Guest reads on this data disk served by reconstruction while it was
     /// unhealthy (0 for parity disks).
     pub degraded_reads: u64,
-    /// Times this disk's contents were reconstructed at a granule position
-    /// (degraded reads + rebuild), attributed to the missing disk.
-    pub reconstructed_granules: u64,
+    /// Total bytes reconstructed for this disk (degraded reads, self-healing,
+    /// and rebuild), attributed to the missing disk.
+    pub reconstructed_bytes: u64,
 
     // Device-level (attributed inside `managed::run_metered_pinned_io`)
     /// Physical read operations issued against this disk (data and parity alike).
@@ -280,7 +280,7 @@ impl DiskMetrics {
     /// `*_errors`, `failed`, and `last_error`) for archival into
     /// `ArrayCore::retired_stats` on disk replacement, while preserving
     /// vdev-scoped guest counters (`guest_*`, `degraded_reads`,
-    /// `reconstructed_granules`) and the live `inflight` gauge.
+    /// `reconstructed_bytes`) and the live `inflight` gauge.
     pub(crate) fn take_physical_metrics(&mut self) -> DiskMetrics {
         DiskMetrics {
             dev_reads: std::mem::take(&mut self.dev_reads),

@@ -46,9 +46,9 @@ use crate::disk::rebuild_state::{read_rebuild_state, rebuild_state_path, remove_
 use crate::io::metered_dev::{AtomicDiskTelemetry, MeteredUringDev};
 use crate::io::uring_dev::{UringDev, UringReactor};
 
-/// Default bytes written between durable rebuild `cursor_granule` checkpoints (1 GiB).
+/// Default bytes written between durable rebuild `cursor_bytes` checkpoints (1 GiB).
 pub(crate) const DEFAULT_REBUILD_CHECKPOINT_BYTES: u64 = 1 << 30;
-/// Default wall-clock seconds between durable rebuild `cursor_granule` checkpoints (60 s).
+/// Default wall-clock seconds between durable rebuild `cursor_bytes` checkpoints (60 s).
 pub(crate) const DEFAULT_REBUILD_CHECKPOINT_INTERVAL_SECS: u64 = 60;
 const FERRAID_REBUILD_CHECKPOINT_BYTES_ENV: &str = "FERRAID_REBUILD_CHECKPOINT_BYTES";
 const FERRAID_REBUILD_CHECKPOINT_INTERVAL_SECS_ENV: &str =
@@ -409,7 +409,7 @@ pub(super) struct MatchedResumeSpare {
     pub(super) old_guid: Guid,
     pub(super) expected_payload_uuid: PayloadPartUuid,
     pub(super) expected_meta_uuid: Option<MetaPartUuid>,
-    pub(super) cursor_granule: u64,
+    pub(super) cursor_bytes: u64,
     pub(super) recompute_regions: Vec<u64>,
     pub(super) new_intent_part_uuid: Option<IntentPartUuid>,
     pub(super) self_replace: bool,
@@ -1234,12 +1234,13 @@ pub(super) fn assemble_core(
     let boot_dirty_regions: Option<Vec<u64>> =
         has_parity_witness.then(|| core.dirty_region_union().ones().collect());
 
+    let region_size = layout.region_size();
     let resume_rebuild = if !opts.read_only {
         resolve_resume_plan(
             &assembly.intent_log_dir,
             &meta,
             boot_dirty_regions.as_deref(),
-            core.layout().granules_per_region(),
+            region_size,
             &assembly.resume_candidates,
             &assembly.data,
             &assembly.parity,
@@ -1249,9 +1250,6 @@ pub(super) fn assemble_core(
     };
 
     let parity_cover = core.parity_cover();
-    let granule_size = core.layout().granule_size();
-    let scrub_total_granules = parity_cover.div_ceil(granule_size);
-    let region_size = layout.region_size();
 
     let vdevs: Vec<VdevSpec> = assembly
         .data
@@ -1282,7 +1280,7 @@ pub(super) fn assemble_core(
         FERRAID_REBUILD_CHECKPOINT_BYTES_ENV,
         std::env::var_os(FERRAID_REBUILD_CHECKPOINT_BYTES_ENV),
         DEFAULT_REBUILD_CHECKPOINT_BYTES,
-        granule_size,
+        u64::from(core.io_align()),
     );
     let checkpoint_interval = Duration::from_secs(resolve_u64_opt_with_env(
         opts.rebuild_checkpoint_interval_secs,
@@ -1298,7 +1296,6 @@ pub(super) fn assemble_core(
         vdevs: vdevs.clone(),
         region_size,
         parity_cover,
-        scrub_total_granules,
         read_only: opts.read_only,
         read_only_was_clean,
         intent_log_dir: assembly.intent_log_dir,
@@ -1333,7 +1330,7 @@ fn resolve_resume_plan(
     intent_dir: &std::path::Path,
     meta: &ArrayMeta,
     boot_dirty_regions: Option<&[u64]>,
-    granules_per_region: u64,
+    region_size: u64,
     resume_candidates: &[ResumeCandidate],
     data: &[MemberDisk<UringDev>],
     parity: &[MemberDisk<UringDev>],
@@ -1368,10 +1365,10 @@ fn resolve_resume_plan(
         old_m.state == MemberState::Failed,
         old_m.parity_epoch(),
         boot_dirty_regions,
-        granules_per_region,
+        region_size,
     );
     let old_label = old_m.label();
-    let (cursor_granule, recompute_regions) = match decision {
+    let (cursor_bytes, recompute_regions) = match decision {
         RebuildResumeDecision::Invalid => {
             log::warn!(
                 "discarding stale rebuild checkpoint {} for member '{}'",
@@ -1383,7 +1380,7 @@ fn resolve_resume_plan(
         }
         RebuildResumeDecision::RestartFromZero => {
             log::info!(
-                "restarting interrupted rebuild for '{}' from granule 0 after fencing check",
+                "restarting interrupted rebuild for '{}' from offset 0 after fencing check",
                 old_label
             );
             (0, Vec::new())
@@ -1391,14 +1388,14 @@ fn resolve_resume_plan(
         RebuildResumeDecision::ResumeAt(c) => (c, Vec::new()),
         RebuildResumeDecision::RecomputeRegionsThenResume {
             regions,
-            cursor_granule,
+            cursor_bytes,
         } => {
             log::info!(
-                "resuming crashed rebuild for '{}' from granule {cursor_granule} after recomputing {} dirty region(s)",
+                "resuming crashed rebuild for '{}' from offset {cursor_bytes} after recomputing {} dirty region(s)",
                 old_label,
                 regions.len()
             );
-            (cursor_granule, regions)
+            (cursor_bytes, regions)
         }
     };
 
@@ -1413,7 +1410,7 @@ fn resolve_resume_plan(
             old_guid: old_m.part_uuid.as_guid(),
             expected_payload_uuid: rstate.new_part_uuid,
             expected_meta_uuid: rstate.new_meta_part_uuid,
-            cursor_granule,
+            cursor_bytes,
             recompute_regions,
             new_intent_part_uuid: rstate.new_intent_part_uuid,
             self_replace: false,
@@ -1439,7 +1436,7 @@ fn resolve_resume_plan(
                 old_guid: old_m.part_uuid.as_guid(),
                 expected_payload_uuid: old_m.part_uuid,
                 expected_meta_uuid: rstate.new_meta_part_uuid.or(old_m.meta_part_uuid),
-                cursor_granule,
+                cursor_bytes,
                 recompute_regions,
                 new_intent_part_uuid: rstate.new_intent_part_uuid,
                 self_replace: true,
@@ -1717,7 +1714,6 @@ mod tests {
             config_placement: ConfigPlacement::OnDisk,
             array_guid,
             array_name: PoolName::new("bootmir").unwrap(),
-            granule_size: 4096,
             region_size: 16384,
             io_align: DEFAULT_IO_ALIGN,
             members: vec![
@@ -1966,7 +1962,6 @@ mod tests {
             config_placement: ConfigPlacement::Host,
             array_guid,
             array_name: PoolName::new("respool").unwrap(),
-            granule_size: 4096,
             region_size: 16384,
             io_align: DEFAULT_IO_ALIGN,
             members: vec![
@@ -2006,12 +2001,12 @@ mod tests {
             new_part_uuid: sp_pu,
             new_meta_part_uuid: None,
             new_intent_part_uuid: None,
-            cursor_granule: 0,
+            cursor_bytes: 0,
             parity_epoch: 0,
         };
         write_rebuild_state(&rpath, &st).unwrap();
         assert!(
-            resolve_resume_plan(&intent_dir, &meta, None, 4, &[], &[], &[])
+            resolve_resume_plan(&intent_dir, &meta, None, 16384, &[], &[], &[])
                 .unwrap()
                 .is_none()
         );
@@ -2022,7 +2017,7 @@ mod tests {
         st.old_part_uuid = PayloadPartUuid::try_from(generate_guid().unwrap()).unwrap();
         write_rebuild_state(&rpath, &st).unwrap();
         assert!(
-            resolve_resume_plan(&intent_dir, &meta, None, 4, &[], &[], &[])
+            resolve_resume_plan(&intent_dir, &meta, None, 16384, &[], &[], &[])
                 .unwrap()
                 .is_none()
         );
@@ -2032,7 +2027,7 @@ mod tests {
         st.old_part_uuid = d0_pu;
         write_rebuild_state(&rpath, &st).unwrap();
         assert!(
-            resolve_resume_plan(&intent_dir, &meta, None, 4, &[], &[], &[])
+            resolve_resume_plan(&intent_dir, &meta, None, 16384, &[], &[], &[])
                 .unwrap()
                 .is_none()
         );
@@ -2043,7 +2038,7 @@ mod tests {
         failed_meta.members[0].state = MemberState::Failed;
         write_rebuild_state(&rpath, &st).unwrap();
         assert!(
-            resolve_resume_plan(&intent_dir, &failed_meta, None, 4, &[], &[], &[])
+            resolve_resume_plan(&intent_dir, &failed_meta, None, 16384, &[], &[], &[])
                 .unwrap()
                 .is_none()
         );
@@ -2059,7 +2054,7 @@ mod tests {
             new_part_uuid: d0_pu,
             new_meta_part_uuid: None,
             new_intent_part_uuid: None,
-            cursor_granule: 2,
+            cursor_bytes: 8192,
             parity_epoch: 0,
         };
         write_rebuild_state(&rpath, &self_st).unwrap();
@@ -2080,7 +2075,7 @@ mod tests {
             &intent_dir,
             &failed_meta,
             None,
-            4,
+            16384,
             &[],
             std::slice::from_ref(&self_member),
             &[],
@@ -2090,7 +2085,7 @@ mod tests {
         assert!(self_plan_no_witness.self_replace);
         assert_eq!(self_plan_no_witness.old_guid, d0_pu.as_guid());
         assert_eq!(
-            self_plan_no_witness.cursor_granule, 0,
+            self_plan_no_witness.cursor_bytes, 0,
             "unclean data rebuild without boot_dirty_regions witness must RestartFromZero"
         );
         assert!(self_plan_no_witness.recompute_regions.is_empty());
@@ -2100,7 +2095,7 @@ mod tests {
             &intent_dir,
             &failed_meta,
             Some(&[0, 1]),
-            4,
+            16384,
             &[],
             std::slice::from_ref(&self_member),
             &[],
@@ -2108,14 +2103,14 @@ mod tests {
         .unwrap()
         .expect("self_replace rebuild.state with dirty witness must recompute then resume");
         assert!(self_plan_dirty.self_replace);
-        assert_eq!(self_plan_dirty.cursor_granule, 2);
+        assert_eq!(self_plan_dirty.cursor_bytes, 8192);
         assert_eq!(self_plan_dirty.recompute_regions, vec![0]);
 
         let self_plan_clean = resolve_resume_plan(
             &intent_dir,
             &failed_meta,
             Some(&[]),
-            4,
+            16384,
             &[],
             &[self_member],
             &[],
@@ -2123,14 +2118,14 @@ mod tests {
         .unwrap()
         .expect("self_replace rebuild.state with empty dirty witness must resume at cursor");
         assert!(self_plan_clean.self_replace);
-        assert_eq!(self_plan_clean.cursor_granule, 2);
+        assert_eq!(self_plan_clean.cursor_bytes, 8192);
         assert!(self_plan_clean.recompute_regions.is_empty());
 
         // self_replace without the device present retains rebuild.state.
-        self_st.cursor_granule = 3;
+        self_st.cursor_bytes = 12288;
         write_rebuild_state(&rpath, &self_st).unwrap();
         assert!(
-            resolve_resume_plan(&intent_dir, &failed_meta, None, 4, &[], &[], &[])
+            resolve_resume_plan(&intent_dir, &failed_meta, None, 16384, &[], &[], &[])
                 .unwrap()
                 .is_none()
         );

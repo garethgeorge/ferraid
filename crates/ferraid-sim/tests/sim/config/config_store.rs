@@ -75,7 +75,6 @@ fn meta_with_members(n_disks: usize) -> ArrayMeta {
         config_placement: ConfigPlacement::OnDisk,
         array_guid: pool_guid(0xAA),
         array_name: PoolName::new("tank").expect("valid pool name"),
-        granule_size: 4096,
         region_size: 16384,
         io_align: DEFAULT_IO_ALIGN,
         members,

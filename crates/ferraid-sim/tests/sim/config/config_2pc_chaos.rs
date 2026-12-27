@@ -47,7 +47,6 @@ use rand::Rng;
 const PAGE: u64 = PAGE_SIZE as u64;
 const CONFIG_BYTES: u64 = 2 * PAGE;
 const USABLE_LEN: u64 = 128 * 1024;
-const GRANULE: u64 = 4096;
 const REGION: u64 = 16384;
 
 const _: () = assert!(CONFIG_BYTES == CONFIG_MIN_BYTES);
@@ -91,7 +90,6 @@ fn doc_with_placement(
         format_version: ARRAY_META_FORMAT_VERSION,
         array_guid: make_pool_guid(0xAA ^ (placement as u8), 0, seed),
         array_name: PoolName::new(format!("{prefix}-{seed}")).expect("valid pool name"),
-        granule_size: GRANULE,
         region_size: REGION,
         io_align: DEFAULT_IO_ALIGN,
         config_placement: placement,

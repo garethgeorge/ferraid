@@ -16,22 +16,24 @@ use crate::fuzz::geometry::{reopen_rig, reopen_rig_degraded};
 use crate::fuzz::harness::{Harness, ensure};
 use crate::fuzz::types::{Failure, FuzzConfig};
 
-use super::workload::{disk_dev_writes, probe_granule_locks};
+use super::workload::{disk_dev_write_bytes, disk_dev_writes, probe_stripe_locks};
 
 /// Cooperative mid-sweep `cancel_rebuild` alongside active writers (or
 /// degraded reads when `N == 1` and the sole data disk is rebuilding).
 /// Verifies `cancel_rebuild` resets target health back to `Failed` without
 /// double-counting `disks_failed`, frees `RangeLockTable` stripe locks at the
-/// cancelled granules, and allows subsequent writers + `settle()` to complete.
+/// cancelled offsets, and allows subsequent writers + `settle()` to complete.
 fn cancel_rebuild_with_writers(
     h: &mut Harness,
     target: DiskRef,
     spare_len: u64,
     spare_au: u32,
-    total_granules: u64,
+    total_bytes: u64,
     rb_rng: &mut ChaCha8Rng,
 ) -> Result<(), Failure> {
     let seed = h.seed;
+    let step_unit = h.geo.step_unit;
+    let total_steps = total_bytes.div_ceil(step_unit);
     let failed_before = h.rig.core.stats().disks_failed;
     let spare = SimDev::with_atomic_unit(
         spare_len,
@@ -81,8 +83,8 @@ fn cancel_rebuild_with_writers(
             continue;
         }
         let align = h.rig.core.vdev_io_align(v).unwrap_or(512) as u64;
-        for g_idx in 0..vlen.div_ceil(h.geo.granule) {
-            let lo = g_idx * h.geo.granule;
+        for g_idx in 0..vlen.div_ceil(step_unit) {
+            let lo = g_idx * step_unit;
             let len = align.min(vlen - lo) as usize;
             candidates.push((v, lo, len));
         }
@@ -124,15 +126,14 @@ fn cancel_rebuild_with_writers(
         // N = 1 rebuilding Data(0): race degraded reads instead of writes.
         let v = i as usize;
         let vlen = h.geo.data_lens[v];
-        let granule = h.geo.granule;
         let sh = h.shadow[v].clone();
         let core = h.rig.core.clone();
         let slot = wres0.clone();
         h.exe.spawn(async move {
             let mut out = Ok(());
-            for g_idx in 0..total_granules.min(4) {
-                let off = g_idx * granule;
-                let len = granule.min(vlen - off) as usize;
+            for g_idx in 0..total_steps.min(4) {
+                let off = g_idx * step_unit;
+                let len = step_unit.min(vlen - off) as usize;
                 let mut buf = AlignedBuf::new(len);
                 match core.read(v, off, &mut buf).await {
                     Ok(()) if buf.as_slice() == &sh[off as usize..off as usize + len] => {}
@@ -154,7 +155,7 @@ fn cancel_rebuild_with_writers(
         *wres1.borrow_mut() = Some(Ok(()));
     }
 
-    let b1 = rb_rng.random_range(1..=(total_granules / 2).max(1));
+    let b1_bytes = rb_rng.random_range(1..=(total_steps / 2).max(1)) * step_unit;
     let second_step = rb_rng.random_bool(0.5);
     let pre_cancel_yield = rb_rng.random_bool(0.5);
     let cres: Rc<RefCell<Option<Result<u64, String>>>> = Rc::new(RefCell::new(None));
@@ -164,17 +165,17 @@ fn cancel_rebuild_with_writers(
         h.exe.spawn(async move {
             let out = async {
                 let r1 = core
-                    .rebuild_step(b1)
+                    .rebuild_step(b1_bytes)
                     .await
                     .map_err(|e| format!("cancel_rebuild step1: {e}"))?;
-                if r1.progress.done || r1.target != target || r1.progress.cursor != b1 {
+                if r1.progress.done || r1.target != target || r1.progress.cursor != b1_bytes {
                     return Err(format!("unexpected rebuild step1 report: {r1:?}"));
                 }
                 let mut expected_cursor = r1.progress.cursor;
-                if second_step && expected_cursor + 1 < total_granules {
+                if second_step && expected_cursor + step_unit < total_bytes {
                     yield_now().await;
                     let r2 = core
-                        .rebuild_step(1)
+                        .rebuild_step(step_unit)
                         .await
                         .map_err(|e| format!("cancel_rebuild step2: {e}"))?;
                     if r2.progress.done || r2.target != target {
@@ -245,9 +246,9 @@ fn cancel_rebuild_with_writers(
     for (v, lo, pay) in active_lanes.iter() {
         h.shadow[*v][*lo as usize..*lo as usize + pay.len()].copy_from_slice(pay);
     }
-    probe_granule_locks(
+    probe_stripe_locks(
         h,
-        &[cursor.saturating_sub(1), cursor],
+        &[cursor.saturating_sub(step_unit), cursor],
         exclude_vdev,
         rb_rng,
         "post-cancel_rebuild lock probe",
@@ -266,7 +267,7 @@ fn cancel_rebuild_with_writers(
 
 /// Issue one aligned live write + flush on a surviving data disk (if any)
 /// during a checkpointed rebuild leg so `recover()` on reopen exercises
-/// non-trivial dirty recovery alongside `cursor_granule` resume.
+/// non-trivial dirty recovery alongside `cursor_bytes` resume.
 fn live_flushed_write_surviving(
     h: &mut Harness,
     target: DiskRef,
@@ -305,7 +306,7 @@ fn live_flushed_write_surviving(
 }
 
 /// Reopen after a mid-rebuild power cut, run `recover()`, verify out-of-bounds
-/// `start_granule` rejection (when `check_oob` is set), and resume rebuilding
+/// `start_bytes` rejection (when `check_oob` is set), and resume rebuilding
 /// `target` onto `spare` from `cursor` via `replace_disk_at_cursor`.
 fn reopen_recover_resume_at_cursor(
     h: &mut Harness,
@@ -342,8 +343,8 @@ fn reopen_recover_resume_at_cursor(
                 .map_err(|context| Failure::array(seed, None, context))?;
             ensure!(
                 h,
-                rec.unrecoverable_granules == 0,
-                "{what}: degraded recovery reported unrecoverable granules: {rec:?}"
+                rec.unrecoverable_bytes == 0,
+                "{what}: degraded recovery reported unrecoverable bytes: {rec:?}"
             );
             ensure!(
                 h,
@@ -363,7 +364,7 @@ fn reopen_recover_resume_at_cursor(
                     h,
                     matches!(err, Err(ArrayError::Geometry(_)))
                         && h.rig.core.health().contains(&(target, DiskHealth::Absent)),
-                    "{what}: out-of-bounds start_granule was not cleanly rejected: {err:?}"
+                    "{what}: out-of-bounds start_bytes was not cleanly rejected: {err:?}"
                 );
             }
             let win = spare
@@ -398,8 +399,8 @@ fn reopen_recover_resume_at_cursor(
                 .map_err(|context| Failure::array(seed, None, context))?;
             ensure!(
                 h,
-                rec.unrecoverable_granules == 0,
-                "{what}: parity-degraded recovery reported unrecoverable granules: {rec:?}"
+                rec.unrecoverable_bytes == 0,
+                "{what}: parity-degraded recovery reported unrecoverable bytes: {rec:?}"
             );
             ensure!(
                 h,
@@ -415,11 +416,11 @@ fn reopen_recover_resume_at_cursor(
                     h,
                     matches!(err, Err(ArrayError::Geometry(_)))
                         && h.rig.core.health().contains(&(target, DiskHealth::Failed)),
-                    "{what}: out-of-bounds parity start_granule was not cleanly rejected: {err:?}"
+                    "{what}: out-of-bounds parity start_bytes was not cleanly rejected: {err:?}"
                 );
             }
             // Format fresh all-dirty intent log on standalone intent device;
-            // parity disk [0..pcover) retains flushed granules 0..cursor.
+            // parity disk [0..pcover) retains flushed bytes 0..cursor.
             let (g2, pcover) = (h.geo.clone(), h.pcover());
             let sp_int = h.rig.intents[j as usize].clone();
             let ilog = h
@@ -454,15 +455,15 @@ fn reopen_recover_resume_at_cursor(
     Ok(())
 }
 
-/// Multi-crash `cursor_granule` checkpointed rebuild resume
+/// Multi-crash `cursor_bytes` checkpointed rebuild resume
 /// (`replace_disk_at_cursor`):
 /// 1. Leg 1: rebuild partial batch (`cursor_1 > 0 && !done`), flush spare +
-///    record `cursor_1`, optionally write an unflushed granule past `cursor_1`,
+///    record `cursor_1`, optionally write an unflushed chunk past `cursor_1`,
 ///    then **power cut #1** -> reopen -> recover -> `replace_disk_at_cursor(..., cursor_1)`.
 /// 2. Leg 2: rebuild more batches (`cursor_2 > cursor_1 && !done`), flush spare
-///    and record `cursor_2`, optionally write an unflushed granule past `cursor_2`,
+///    and record `cursor_2`, optionally write an unflushed chunk past `cursor_2`,
 ///    then **power cut #2** -> reopen -> recover -> `replace_disk_at_cursor(..., cursor_2)`.
-/// 3. Leg 3: finish rebuild to completion (verifying exact remaining write count
+/// 3. Leg 3: finish rebuild to completion (verifying exact remaining write bytes
 ///    `total - cursor_2`), settle, `verify_shadow`, and `audit_durable`.
 fn multi_crash_checkpoint_rebuild(
     h: &mut Harness,
@@ -472,10 +473,12 @@ fn multi_crash_checkpoint_rebuild(
     ckpt_rng: &mut ChaCha8Rng,
 ) -> Result<(), Failure> {
     let seed = h.seed;
+    let step_unit = h.geo.step_unit;
     let total = match target {
-        DiskRef::Data(i) => h.granules(h.geo.data_lens[i as usize]),
-        DiskRef::Parity(_) => h.granules(h.rig.core.parity_cover()),
+        DiskRef::Data(i) => h.geo.data_lens[i as usize],
+        DiskRef::Parity(_) => h.rig.core.parity_cover(),
     };
+    let total_steps = total.div_ceil(step_unit);
     let spare = match target {
         DiskRef::Data(i) => h.rig.data[i as usize].clone(),
         DiskRef::Parity(j) => h.rig.parity[j as usize].clone(),
@@ -485,18 +488,22 @@ fn multi_crash_checkpoint_rebuild(
     let cursor_1 = if let Some(c1) = cursor_1_already {
         c1
     } else {
-        let max_s1 = (total / 2).max(1).min(total - 2);
-        let step1 = ckpt_rng.random_range(1..=max_s1);
+        let max_s1 = (total_steps / 2).max(1).min(total_steps - 2);
+        let step1_bytes = ckpt_rng.random_range(1..=max_s1) * step_unit;
         let core = h.rig.core.clone();
         let rep1 = h
             .drive(
-                async move { core.rebuild_step(step1).await.map_err(|e| e.to_string()) },
+                async move {
+                    core.rebuild_step(step1_bytes)
+                        .await
+                        .map_err(|e| e.to_string())
+                },
                 "ckpt rebuild leg1",
             )?
             .map_err(|context| Failure::array(seed, None, context))?;
         ensure!(
             h,
-            rep1.progress.cursor == step1 && rep1.progress.cursor > 0 && !rep1.progress.done,
+            rep1.progress.cursor == step1_bytes && rep1.progress.cursor > 0 && !rep1.progress.done,
             "ckpt rebuild leg1 unexpected report: {rep1:?}"
         );
         rep1.progress.cursor
@@ -519,12 +526,16 @@ fn multi_crash_checkpoint_rebuild(
         "ckpt rebuild leg1 spare volatile cache non-empty after flush"
     );
 
-    // Optional unflushed granule past cursor_1 to test torn writes past checkpoint.
-    if cursor_1 + 1 < total && ckpt_rng.random_bool(0.75) {
+    // Optional unflushed chunk past cursor_1 to test torn writes past checkpoint.
+    if cursor_1 + step_unit < total && ckpt_rng.random_bool(0.75) {
         let core = h.rig.core.clone();
         let extra = h
             .drive(
-                async move { core.rebuild_step(1).await.map_err(|e| e.to_string()) },
+                async move {
+                    core.rebuild_step(step_unit)
+                        .await
+                        .map_err(|e| e.to_string())
+                },
                 "ckpt rebuild leg1 unflushed step",
             )?
             .map_err(|context| Failure::array(seed, None, context))?;
@@ -541,22 +552,26 @@ fn multi_crash_checkpoint_rebuild(
     reopen_recover_resume_at_cursor(h, target, &spare, cursor_1, total, true, "ckpt crash1")?;
 
     // --- Leg 2: cursor_1 .. cursor_2 ---
-    let rem1 = total - cursor_1;
-    let step2 = ckpt_rng.random_range(1..=(rem1 - 1));
+    let rem_steps = (total - cursor_1).div_ceil(step_unit);
+    let step2_bytes = ckpt_rng.random_range(1..=(rem_steps - 1)) * step_unit;
     let cursor_2 = {
         let core = h.rig.core.clone();
         let rep2 = h
             .drive(
-                async move { core.rebuild_step(step2).await.map_err(|e| e.to_string()) },
+                async move {
+                    core.rebuild_step(step2_bytes)
+                        .await
+                        .map_err(|e| e.to_string())
+                },
                 "ckpt rebuild leg2",
             )?
             .map_err(|context| Failure::array(seed, None, context))?;
         ensure!(
             h,
-            rep2.progress.cursor == cursor_1 + step2
+            rep2.progress.cursor == cursor_1 + step2_bytes
                 && rep2.progress.cursor > cursor_1
                 && !rep2.progress.done,
-            "ckpt rebuild leg2 unexpected report (cursor_1={cursor_1}, step2={step2}): {rep2:?}"
+            "ckpt rebuild leg2 unexpected report (cursor_1={cursor_1}, step2_bytes={step2_bytes}): {rep2:?}"
         );
         rep2.progress.cursor
     };
@@ -578,11 +593,15 @@ fn multi_crash_checkpoint_rebuild(
         "ckpt rebuild leg2 spare volatile cache non-empty after flush"
     );
 
-    if cursor_2 + 1 < total && ckpt_rng.random_bool(0.75) {
+    if cursor_2 + step_unit < total && ckpt_rng.random_bool(0.75) {
         let core = h.rig.core.clone();
         let extra2 = h
             .drive(
-                async move { core.rebuild_step(1).await.map_err(|e| e.to_string()) },
+                async move {
+                    core.rebuild_step(step_unit)
+                        .await
+                        .map_err(|e| e.to_string())
+                },
                 "ckpt rebuild leg2 unflushed step",
             )?
             .map_err(|context| Failure::array(seed, None, context))?;
@@ -606,11 +625,12 @@ fn multi_crash_checkpoint_rebuild(
 
     // --- Leg 3: cursor_2 .. total to completion ---
     let writes_before = disk_dev_writes(&h.rig.core, target);
-    let batch3 = ckpt_rng.random_range(1..=4u64);
+    let write_bytes_before = disk_dev_write_bytes(&h.rig.core, target);
+    let batch3_bytes = ckpt_rng.random_range(1..=4u64) * step_unit;
 
     // For a Data target with surviving peers, race a live writer concurrently
     // with the final resume leg; `Data(i)` rejects guest writes while
-    // rebuilding, so its `dev_writes` delta is still strictly `total - cursor_2`.
+    // rebuilding, so its `dev_write_bytes` delta is still strictly `total - cursor_2`.
     let race_lane: Option<(usize, u64, Vec<u8>)> = if let DiskRef::Data(di) = target {
         let surv: Vec<usize> = (0..h.geo.data_lens.len())
             .filter(|&v| v != di as usize)
@@ -648,7 +668,7 @@ fn multi_crash_checkpoint_rebuild(
             let rres = rres.clone();
             h.exe.spawn(async move {
                 let out = loop {
-                    match core.rebuild_step(batch3).await {
+                    match core.rebuild_step(batch3_bytes).await {
                         Ok(p) if p.progress.done => break Ok(()),
                         Ok(_) => yield_now().await,
                         Err(e) => break Err(format!("ckpt leg3 rebuild: {e}")),
@@ -681,7 +701,10 @@ fn multi_crash_checkpoint_rebuild(
         h.drive(
             async move {
                 loop {
-                    let p = core.rebuild_step(batch3).await.map_err(|e| e.to_string())?;
+                    let p = core
+                        .rebuild_step(batch3_bytes)
+                        .await
+                        .map_err(|e| e.to_string())?;
                     if p.progress.done {
                         return Ok::<_, String>(());
                     }
@@ -693,11 +716,16 @@ fn multi_crash_checkpoint_rebuild(
     }
 
     let writes_after = disk_dev_writes(&h.rig.core, target);
+    let write_bytes_after = disk_dev_write_bytes(&h.rig.core, target);
+    let expected_writes = (total - cursor_2).div_ceil(batch3_bytes);
     ensure!(
         h,
-        writes_after - writes_before == total - cursor_2,
-        "ckpt leg3 wrote {} granules instead of remaining {} (cursor_2={cursor_2}, total={total})",
+        writes_after - writes_before == expected_writes
+            && write_bytes_after - write_bytes_before == total - cursor_2,
+        "ckpt leg3 wrote {} ops / {} bytes instead of {} ops / {} remaining bytes (cursor_2={cursor_2}, total={total})",
         writes_after - writes_before,
+        write_bytes_after - write_bytes_before,
+        expected_writes,
         total - cursor_2
     );
     ensure!(
@@ -764,21 +792,23 @@ pub(in crate::fuzz) fn fail_rebuild_phase(
         h.seed,
         &format!("fr-cancel-ckpt-{}", h.summary.fail_rebuilds),
     );
-    let target_total_granules = match target {
-        DiskRef::Data(i) => h.granules(h.geo.data_lens[i as usize]),
-        DiskRef::Parity(_) => h.granules(h.rig.core.parity_cover()),
+    let step_unit = h.geo.step_unit;
+    let target_total_bytes = match target {
+        DiskRef::Data(i) => h.geo.data_lens[i as usize],
+        DiskRef::Parity(_) => h.rig.core.parity_cover(),
     };
+    let target_total_steps = target_total_bytes.div_ceil(step_unit);
 
     // Periodically exercise cooperative mid-sweep `cancel_rebuild` alongside
     // active writers before installing the final spare (leaves `target` back
     // in `Failed` so the full replace + rebuild flow below runs unchanged).
-    if target_total_granules >= 2 && rb_rng.random_bool(0.45) {
+    if target_total_steps >= 2 && rb_rng.random_bool(0.45) {
         cancel_rebuild_with_writers(
             h,
             target,
             spare_len,
             spare_au,
-            target_total_granules,
+            target_total_bytes,
             &mut rb_rng,
         )?;
     }
@@ -823,22 +853,27 @@ pub(in crate::fuzz) fn fail_rebuild_phase(
     // substream `fr-clear-idle-{n}`) and occasionally cut power mid-rebuild to
     // verify `clear_idle` never clears a rebuilding parity spare's un-rebuilt
     // regions (#8.1B). When the single-cut arm does not fire and at least 2
-    // granules remain, optionally run the 2-crash `replace_disk_at_cursor`
+    // step units remain, optionally run the 2-crash `replace_disk_at_cursor`
     // checkpoint resume flow.
     if matches!(target, DiskRef::Parity(_)) {
         let mut fr_rng = substream(
             h.seed,
             &format!("fr-clear-idle-{}", h.summary.fail_rebuilds),
         );
-        let step_n = if target_total_granules >= 3 {
-            4u64.min(target_total_granules - 2)
+        let step_n = if target_total_steps >= 3 {
+            4u64.min(target_total_steps - 2)
         } else {
             1
         };
+        let step_bytes = step_n * step_unit;
         let core = h.rig.core.clone();
         let first = h
             .drive(
-                async move { core.rebuild_step(step_n).await.map_err(|e| e.to_string()) },
+                async move {
+                    core.rebuild_step(step_bytes)
+                        .await
+                        .map_err(|e| e.to_string())
+                },
                 "parity rebuild first step",
             )?
             .map_err(|context| h.fail(context))?;
@@ -893,8 +928,8 @@ pub(in crate::fuzz) fn fail_rebuild_phase(
                 .map_err(|context| Failure::array(seed, None, context))?;
                 return h.audit_durable("mid-parity-rebuild crash recovery audit");
             }
-            if target_total_granules >= 3
-                && first.progress.cursor + 1 < target_total_granules
+            if target_total_steps >= 3
+                && first.progress.cursor + step_unit < target_total_bytes
                 && rb_rng.random_bool(0.70)
             {
                 return multi_crash_checkpoint_rebuild(
@@ -906,18 +941,20 @@ pub(in crate::fuzz) fn fail_rebuild_phase(
                 );
             }
         }
-    } else {
-        if target_total_granules >= 3 && rb_rng.random_bool(0.65) {
-            return multi_crash_checkpoint_rebuild(h, cfg, target, None, &mut rb_rng);
-        }
+    } else if target_total_steps >= 3 && rb_rng.random_bool(0.65) {
+        return multi_crash_checkpoint_rebuild(h, cfg, target, None, &mut rb_rng);
     }
 
     let core = h.rig.core.clone();
+    let final_step_bytes = 8 * step_unit;
     if core.rebuild_report().is_some() {
         h.drive(
             async move {
                 loop {
-                    let p = core.rebuild_step(8).await.map_err(|e| e.to_string())?;
+                    let p = core
+                        .rebuild_step(final_step_bytes)
+                        .await
+                        .map_err(|e| e.to_string())?;
                     if p.progress.done {
                         return Ok::<_, String>(());
                     }

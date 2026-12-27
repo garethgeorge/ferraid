@@ -1195,7 +1195,6 @@ mod tests {
             config_placement: ConfigPlacement::OnDisk,
             array_guid: PoolGuid::try_from(array_guid).unwrap(),
             array_name: PoolName::new("poolx").unwrap(),
-            granule_size: 4096,
             region_size: 65536,
             io_align: DEFAULT_IO_ALIGN,
             members: vec![
@@ -3060,7 +3059,6 @@ mod tests {
             config_placement: ConfigPlacement::OnDisk,
             array_guid: PoolGuid::from_bytes([0xAA; 16]).unwrap(),
             array_name: PoolName::new("guardpool").unwrap(),
-            granule_size: 4096,
             region_size: 65536,
             io_align: DEFAULT_IO_ALIGN,
             members: vec![

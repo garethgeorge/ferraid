@@ -33,7 +33,6 @@ fn open_p2_slice(path: &Path, rw: bool) -> FileDev {
 }
 
 const DISK_LEN: u64 = 20 << 20;
-const GRANULE: u64 = 4096;
 const REGION: u64 = 64 << 10;
 
 fn create_pool_in(
@@ -48,7 +47,6 @@ fn create_pool_in(
         name,
         data,
         parity,
-        GRANULE,
         REGION,
         &CreateOptions {
             config_placement: placement,
@@ -426,7 +424,6 @@ fn rebind_disks_updates_part_uuid_and_rejects_undersized_target() {
         "hostrebind",
         std::slice::from_ref(&d0),
         std::slice::from_ref(&p0),
-        GRANULE,
         REGION,
         &CreateOptions {
             config_placement: ConfigPlacement::Host,
@@ -490,7 +487,6 @@ fn gpt_add_adopt_is_zero_touch_fresh_joins_p2_and_host_remove_cleans_intent() {
         "gptgrow",
         std::slice::from_ref(&d0),
         std::slice::from_ref(&p0),
-        GRANULE,
         REGION,
         &CreateOptions {
             config_placement: ConfigPlacement::OnDisk,
@@ -561,7 +557,6 @@ fn gpt_add_adopt_is_zero_touch_fresh_joins_p2_and_host_remove_cleans_intent() {
         "hostrm",
         std::slice::from_ref(&od0),
         &[op0.clone(), op1.clone()],
-        GRANULE,
         REGION,
         &CreateOptions {
             config_placement: ConfigPlacement::Host,
@@ -735,7 +730,6 @@ fn host_placement_add_data_disks_adopt_fresh_and_raw_refusal() {
         "hostgrow",
         std::slice::from_ref(&d0),
         std::slice::from_ref(&p0),
-        GRANULE,
         REGION,
         &CreateOptions {
             config_placement: ConfigPlacement::Host,
@@ -861,7 +855,6 @@ fn host_add_data_disks_refuses_undersized_parity() {
         "hostsmallp",
         std::slice::from_ref(&d0),
         std::slice::from_ref(&p0),
-        GRANULE,
         REGION,
         &CreateOptions {
             config_placement: ConfigPlacement::Host,
@@ -931,7 +924,6 @@ fn allocate_data_slots_picks_lowest_unused_in_range() {
         config_placement: ConfigPlacement::Host,
         array_guid: PoolGuid::try_from(Guid([0xAA; 16])).unwrap(),
         array_name: PoolName::new("slots").unwrap(),
-        granule_size: 4096,
         region_size: 65536,
         io_align: DEFAULT_IO_ALIGN,
         members: vec![
@@ -1088,7 +1080,6 @@ fn remove_wipe_isolates_shared_disk_sibling_intent_and_p2() {
         "sharedwipe",
         std::slice::from_ref(&d0),
         &[p0.clone(), p1.clone()],
-        GRANULE,
         REGION,
         &CreateOptions {
             config_placement: ConfigPlacement::OnDisk,
@@ -1407,7 +1398,6 @@ fn import_local_stale_intent_rename_collision_and_rebind_dup_uuid() {
         "alpha",
         std::slice::from_ref(&d0),
         std::slice::from_ref(&p0),
-        GRANULE,
         REGION,
         &CreateOptions {
             config_placement: ConfigPlacement::OnDisk,
@@ -1478,7 +1468,6 @@ fn import_local_stale_intent_rename_collision_and_rebind_dup_uuid() {
         "beta",
         std::slice::from_ref(&d1_host),
         std::slice::from_ref(&p0_host),
-        GRANULE,
         REGION,
         &CreateOptions {
             config_placement: ConfigPlacement::Host,
@@ -1547,7 +1536,6 @@ fn rebind_parity_role_and_import_epoch_overflow_propagate() {
         "parrebind",
         std::slice::from_ref(&d0),
         std::slice::from_ref(&p0),
-        GRANULE,
         REGION,
         &CreateOptions {
             config_placement: ConfigPlacement::Host,
@@ -1594,7 +1582,6 @@ fn rebind_parity_role_and_import_epoch_overflow_propagate() {
         "epochmax",
         std::slice::from_ref(&id0),
         std::slice::from_ref(&ip0),
-        GRANULE,
         REGION,
         &CreateOptions {
             config_placement: ConfigPlacement::OnDisk,
@@ -1652,7 +1639,6 @@ fn remove_post_commit_wipe_error_preserves_report_and_runs_cleanup() {
         "wiperr",
         std::slice::from_ref(&d0),
         &[p0.clone(), p1.clone()],
-        GRANULE,
         REGION,
         &CreateOptions {
             config_placement: ConfigPlacement::Host,
@@ -1681,7 +1667,7 @@ fn remove_post_commit_wipe_error_preserves_report_and_runs_cleanup() {
         new_intent_part_uuid: Some(
             ferraid_core::meta::IntentPartUuid::from_bytes([0x9a; 16]).unwrap(),
         ),
-        cursor_granule: 7,
+        cursor_bytes: 7 * 4096,
         parity_epoch: 0,
     };
     ferraid_datapath::disk::rebuild_state::write_rebuild_state(&rstate_path, &rstate).unwrap();
@@ -1757,7 +1743,6 @@ fn wipe_devices_for_pool_rejects_unowned_or_mixed_and_wipes_intent_only() {
         "wipea",
         std::slice::from_ref(&d0),
         std::slice::from_ref(&p0),
-        GRANULE,
         REGION,
         &CreateOptions {
             config_placement: ConfigPlacement::OnDisk,
@@ -1770,7 +1755,6 @@ fn wipe_devices_for_pool_rejects_unowned_or_mixed_and_wipes_intent_only() {
         "wipeb",
         std::slice::from_ref(&d1),
         std::slice::from_ref(&p1),
-        GRANULE,
         REGION,
         &CreateOptions {
             config_placement: ConfigPlacement::OnDisk,
@@ -1924,7 +1908,6 @@ fn wipe_verifies_confirm_before_locking_and_import_rolls_back_on_error() {
         "lockord",
         std::slice::from_ref(&d0),
         std::slice::from_ref(&p0),
-        GRANULE,
         REGION,
         &CreateOptions {
             config_placement: ConfigPlacement::OnDisk,
@@ -2092,7 +2075,6 @@ fn offline_mutations_refuse_orphaned_ublk_json_with_conflict() {
         "orphana",
         std::slice::from_ref(&a_d0),
         &[a_p0.clone(), a_p1.clone()],
-        GRANULE,
         REGION,
         &CreateOptions {
             config_placement: ConfigPlacement::OnDisk,
@@ -2117,7 +2099,6 @@ fn offline_mutations_refuse_orphaned_ublk_json_with_conflict() {
         "orphanb",
         std::slice::from_ref(&b_d0),
         std::slice::from_ref(&b_p0),
-        GRANULE,
         REGION,
         &CreateOptions {
             config_placement: ConfigPlacement::Host,
@@ -2599,7 +2580,6 @@ fn rebind_disks_handles_swap_and_two_step_chain_by_immutable_slot() {
         "rebindchain",
         &[d0.clone(), d1.clone()],
         std::slice::from_ref(&p0),
-        GRANULE,
         REGION,
         &CreateOptions {
             config_placement: ConfigPlacement::Host,
@@ -2856,7 +2836,6 @@ fn allocate_data_slots_exhaustion_rename_same_name_noop_and_wipe_zero_error() {
         config_placement: ConfigPlacement::Host,
         array_guid: PoolGuid::try_from(Guid([0x55; 16])).unwrap(),
         array_name: PoolName::new("fullslots").unwrap(),
-        granule_size: GRANULE,
         region_size: REGION,
         io_align: DEFAULT_IO_ALIGN,
         members,
@@ -2941,7 +2920,6 @@ fn add_data_disks_force_refuses_active_members_on_host_and_on_disk_placement() {
             "guardadd",
             std::slice::from_ref(&d0),
             std::slice::from_ref(&p0),
-            GRANULE,
             REGION,
             &CreateOptions {
                 config_placement: placement,

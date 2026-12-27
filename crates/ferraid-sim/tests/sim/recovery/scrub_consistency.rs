@@ -1,7 +1,7 @@
 //! M8 integration: UNRAID-style scrub consistency.
 //!
 //! Post-blocksum-removal policy: scrub checks codeword consistency per
-//! granule position and, on mismatch, trusts the DATA disks and rewrites
+//! sweep chunk and, on mismatch, trusts the DATA disks and rewrites
 //! parity to match them. There is no attribution and data is never
 //! repaired, so:
 //!
@@ -18,30 +18,27 @@
 use ferraid_core::array::{ArrayCore, ArrayError};
 use ferraid_core::blockdev::AlignedBuf;
 use ferraid_core::disk_ref::DiskRef;
+use ferraid_core::layout::SWEEP_CHUNK_BYTES;
 use ferraid_sim::testkit::{self, RigParams, SimRig, drive};
 use ferraid_sim::{SimDev, SimExecutor, sim_test_seed, substream};
 use rand::Rng;
 
-const GRANULE: u64 = 16 * 1024;
+const STEP: u64 = 16 * 1024;
 const REGION: u64 = 64 * 1024;
 const UUID: [u8; 16] = [8u8; 16];
 
 fn params() -> RigParams {
-    RigParams::new(GRANULE, REGION, UUID)
+    RigParams::new(REGION, UUID)
 }
 
-fn granules(len: u64) -> u64 {
-    testkit::granules(len, GRANULE)
-}
-
-/// Write a deterministic pattern into every granule of every vdev, settle.
+/// Write a deterministic pattern into every chunk of every vdev, settle.
 async fn fill_and_settle(core: &ArrayCore<SimDev>, master: u64, data_lens: &[u64]) -> Vec<Vec<u8>> {
     let mut shadow: Vec<Vec<u8>> = data_lens.iter().map(|&l| vec![0u8; l as usize]).collect();
     for (v, &vlen) in data_lens.iter().enumerate() {
-        for gidx in 0..granules(vlen) {
-            let off = gidx * GRANULE;
-            let len = (vlen - off).min(GRANULE) as usize;
-            let mut rng = substream(master, &format!("fill-{v}-{gidx}"));
+        for cidx in 0..vlen.div_ceil(STEP) {
+            let off = cidx * STEP;
+            let len = (vlen - off).min(STEP) as usize;
+            let mut rng = substream(master, &format!("fill-{v}-{cidx}"));
             let pay: Vec<u8> = (0..len).map(|_| rng.random()).collect();
             let mut buf = AlignedBuf::new(len);
             buf.as_mut_slice().copy_from_slice(&pay);
@@ -72,7 +69,7 @@ async fn scrub_to_completion(
 /// Codeword consistency on the durable images: recomputed parity from the
 /// (possibly corrupt) durable data must equal the stored durable parity.
 fn audit_parity(rig: &SimRig, data_lens: &[u64], n_parity: u32) {
-    testkit::check_parity(&rig.data, &rig.parity, data_lens, n_parity, GRANULE, None)
+    testkit::check_parity(&rig.data, &rig.parity, data_lens, n_parity, None)
         .expect("parity codeword consistency");
 }
 
@@ -106,13 +103,13 @@ fn scrub_repairs_parity_corruption() {
     };
 
     let mut crng = substream(master, "corrupt-parity");
-    rig.parity[1].corrupt_durable(GRANULE + 100, 2048, &mut crng);
+    rig.parity[1].corrupt_durable(STEP + 100, 2048, &mut crng);
     let data_before: Vec<Vec<u8>> = rig.data.iter().map(|d| d.durable_snapshot()).collect();
 
     let report = {
         let core = rig.core.clone();
         drive(&mut exe, async move {
-            let r = scrub_to_completion(&core, 8).await;
+            let r = scrub_to_completion(&core, STEP).await;
             core.settle().await.unwrap();
             r
         })
@@ -121,11 +118,11 @@ fn scrub_repairs_parity_corruption() {
     // corrupted position must have been detected and rewritten.
     assert!(report.repaired_parity >= 1, "{report:?}");
     // The report says WHERE: the repair sample records every repaired
-    // granule (well under the cap here) and covers the corrupted range.
+    // offset (well under the cap here) and covers the corrupted range.
     assert_eq!(report.repairs.total(), report.repaired_parity, "{report:?}");
     assert!(
-        report.repairs.items.contains(&1),
-        "corruption at granule 1 must appear in the repair sample: {report:?}"
+        report.repairs.items.contains(&STEP),
+        "corruption at offset {STEP} must appear in the repair sample: {report:?}"
     );
 
     // Parity is a valid codeword again and the data disks were not touched
@@ -142,7 +139,7 @@ fn scrub_repairs_parity_corruption() {
             for (v, &vlen) in l.iter().enumerate() {
                 let mut off = 0u64;
                 while off < vlen {
-                    let chunk = GRANULE.min(vlen - off) as usize;
+                    let chunk = STEP.min(vlen - off) as usize;
                     let mut buf = AlignedBuf::new(chunk);
                     core.read(v, off, &mut buf).await.expect("read");
                     assert_eq!(
@@ -183,18 +180,18 @@ fn scrub_adopts_data_corruption_into_parity() {
         )
     };
 
-    // Flip bits inside granule 2 of data disk 0 (durable, silent).
+    // Flip bits inside chunk 2 of data disk 0 (durable, silent).
     let mut crng = substream(master, "corrupt");
-    rig.data[0].corrupt_durable(2 * GRANULE + 512, 1024, &mut crng);
+    rig.data[0].corrupt_durable(2 * STEP + 512, 1024, &mut crng);
     let corrupted = rig.data[0].durable_snapshot();
-    let gs = 2 * GRANULE as usize;
-    let ge = 3 * GRANULE as usize;
+    let gs = 2 * STEP as usize;
+    let ge = 3 * STEP as usize;
     assert_ne!(&corrupted[gs..ge], &shadow[0][gs..ge], "corruption landed");
 
     let report = {
         let core = rig.core.clone();
         drive(&mut exe, async move {
-            let r = scrub_to_completion(&core, 8).await;
+            let r = scrub_to_completion(&core, 8 * STEP).await;
             core.settle().await.unwrap();
             r
         })
@@ -218,8 +215,9 @@ fn scrub_adopts_data_corruption_into_parity() {
     audit_parity(&rig, &lens, 2);
 }
 
-/// Resumability: driving scrub in 1-granule increments produces the same
-/// durable state and the same report totals as one big pass.
+/// Resumability: driving scrub in small byte increments produces the same
+/// durable state as one big pass, and matching chunk budgets produce identical
+/// reports.
 #[test]
 fn scrub_small_steps_equal_one_big_pass() {
     let _seed = sim_test_seed("scrub_small_steps_equal_one_big_pass");
@@ -246,7 +244,7 @@ fn scrub_small_steps_equal_one_big_pass() {
         }
         // Identical corruption in both runs (same substream label).
         let mut crng = substream(master, "corrupt-resume");
-        rig.parity[0].corrupt_durable(3 * GRANULE + 64, 512, &mut crng);
+        rig.parity[0].corrupt_durable(3 * STEP + 64, 512, &mut crng);
 
         let report = {
             let core = rig.core.clone();
@@ -265,19 +263,16 @@ fn scrub_small_steps_equal_one_big_pass() {
     };
 
     let (big, big_snaps) = run(1_000_000);
-    let (small, small_snaps) = run(1);
-    assert!(big.progress.done && small.progress.done);
+    let (chunked, chunked_snaps) = run(SWEEP_CHUNK_BYTES);
+    let (small, small_snaps) = run(STEP);
+    assert!(big.progress.done && chunked.progress.done && small.progress.done);
     assert_eq!(big.progress.total, small.progress.total);
-    assert_eq!(big.clean, small.clean, "clean counts diverge");
-    assert_eq!(
-        big.repaired_parity, small.repaired_parity,
-        "repair counts diverge"
-    );
+    assert_eq!(big, chunked, "equal chunking must yield identical reports");
+    assert_eq!(big_snaps, chunked_snaps);
     assert!(big.repaired_parity >= 1, "{big:?}");
-    assert_eq!(
-        big.repairs, small.repairs,
-        "repair samples diverge between step sizes"
-    );
+    assert_eq!(small.repaired_parity, 1, "{small:?}");
+    assert_eq!(small.repairs.items, vec![3 * STEP]);
+    assert_eq!(small.clean_bytes + STEP, small.progress.total);
     assert_eq!(
         big_snaps, small_snaps,
         "incremental scrub must converge to the same durable state"
@@ -313,7 +308,7 @@ fn scrub_refuses_degraded_array() {
 
     let res = {
         let core = rig.core.clone();
-        drive(&mut exe, async move { core.scrub_step(8).await })
+        drive(&mut exe, async move { core.scrub_step(8 * STEP).await })
     };
     assert!(
         matches!(

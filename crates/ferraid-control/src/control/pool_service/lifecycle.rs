@@ -51,20 +51,24 @@ use super::{
 
 const RECENT_EVENTS_COUNT: usize = 10;
 
-fn format_bytes_per_sec(bytes_per_sec: u64) -> String {
+fn format_bytes(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     const MIB: f64 = 1024.0 * 1024.0;
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-    let b = bytes_per_sec as f64;
+    let b = bytes as f64;
     if b >= GIB {
-        format!("{:.1} GiB/s", b / GIB)
+        format!("{:.1} GiB", b / GIB)
     } else if b >= MIB {
-        format!("{:.1} MiB/s", b / MIB)
+        format!("{:.1} MiB", b / MIB)
     } else if b >= KIB {
-        format!("{:.1} KiB/s", b / KIB)
+        format!("{:.1} KiB", b / KIB)
     } else {
-        format!("{bytes_per_sec} B/s")
+        format!("{bytes} B")
     }
+}
+
+fn format_bytes_per_sec(bytes_per_sec: u64) -> String {
+    format!("{}/s", format_bytes(bytes_per_sec))
 }
 
 fn format_eta_ms(eta_ms: u64) -> String {
@@ -79,17 +83,20 @@ fn format_eta_ms(eta_ms: u64) -> String {
 }
 
 /// Format a systemd `STATUS=` line describing live boot recovery progress at
-/// granule granularity (including `%`, throughput, and ETA when available).
+/// byte granularity (including `%`, throughput, and ETA when available).
 pub(super) fn format_recovery_sd_status(report: &RecoveryReport, rate: &WindowedRate) -> String {
-    if report.total_granules > 0 {
+    if report.total_bytes > 0 {
         let done = report
-            .granules_rewritten
-            .saturating_add(report.unrecoverable_granules)
-            .min(report.total_granules);
-        let pct = done.saturating_mul(100) / report.total_granules;
+            .bytes_rewritten
+            .saturating_add(report.unrecoverable_bytes)
+            .min(report.total_bytes);
+        let pct = done.saturating_mul(100) / report.total_bytes;
         let mut s = format!(
-            "recovering parity ({done}/{} granules, {pct}%, {}/{} regions",
-            report.total_granules, report.progress.cursor, report.progress.total
+            "recovering parity ({}/{}, {pct}%, {}/{} regions",
+            format_bytes(done),
+            format_bytes(report.total_bytes),
+            report.progress.cursor,
+            report.progress.total
         );
         if rate.bytes_per_sec > 0 {
             s.push_str(&format!(", {}", format_bytes_per_sec(rate.bytes_per_sec)));
@@ -116,20 +123,18 @@ pub(super) fn format_recovery_start(
     rate: &WindowedRate,
 ) -> (String, String) {
     let total_regions = report.progress.total;
-    let total_granules = report.total_granules;
+    let total_bytes = report.total_bytes;
     let extent = if total_regions > 0 {
         let reg_word = if total_regions == 1 {
             "region"
         } else {
             "regions"
         };
-        if total_granules > 0 {
-            let gran_word = if total_granules == 1 {
-                "granule"
-            } else {
-                "granules"
-            };
-            format!("{total_regions} dirty {reg_word} ({total_granules} {gran_word}) to sync")
+        if total_bytes > 0 {
+            format!(
+                "{total_regions} dirty {reg_word} ({}) to sync",
+                format_bytes(total_bytes)
+            )
         } else {
             format!("{total_regions} dirty {reg_word} to sync")
         }
@@ -143,9 +148,9 @@ pub(super) fn format_recovery_start(
     (banner, format_recovery_sd_status(report, rate))
 }
 
-/// Converts live recovery snapshots into deduplicated granule-level
+/// Converts live recovery snapshots into deduplicated byte-level
 /// [`RecoveryProgressTick::Progress`] events so callers (`ferraid serve`,
-/// `ferraid up --foreground`) report live granule counts, percentage,
+/// `ferraid up --foreground`) report live byte progress, percentage,
 /// throughput, and ETA without repeating identical lines.
 #[derive(Default)]
 pub(super) struct RecoveryProgressTracker {
@@ -156,29 +161,28 @@ impl RecoveryProgressTracker {
     pub(super) fn next_tick(
         &mut self,
         op: &OpProgress,
-        granule_size: u64,
         region_size: u64,
     ) -> Option<RecoveryProgressTick> {
         let tick = match &op.snapshot {
-            LiveJobSnapshot::Recovery(r) if r.total_granules > 0 && granule_size > 0 => {
+            LiveJobSnapshot::Recovery(r) if r.total_bytes > 0 => {
                 let done = r
-                    .granules_rewritten
-                    .saturating_add(r.unrecoverable_granules)
-                    .min(r.total_granules);
+                    .bytes_rewritten
+                    .saturating_add(r.unrecoverable_bytes)
+                    .min(r.total_bytes);
                 RecoveryProgressTick::Progress {
-                    region_size: granule_size,
+                    unit_bytes: 1,
                     progress: Progress {
                         kind: OpKind::Recovery,
-                        unit: OpUnit::Granules,
+                        unit: OpUnit::Bytes,
                         cursor: done,
-                        total: r.total_granules,
+                        total: r.total_bytes,
                         done: r.progress.done,
                     },
                 }
             }
             LiveJobSnapshot::Recovery(r) if r.progress.total > 0 => {
                 RecoveryProgressTick::Progress {
-                    region_size,
+                    unit_bytes: region_size,
                     progress: r.progress,
                 }
             }
@@ -830,11 +834,8 @@ impl PoolService {
                                 last_sd_status = Some(sd_status);
                             }
                         }
-                        if let Some(tick) = progress_tracker.next_tick(
-                            op,
-                            snap.status.granule_size,
-                            snap.status.region_size,
-                        ) {
+                        if let Some(tick) = progress_tracker.next_tick(op, snap.status.region_size)
+                        {
                             on_progress(tick);
                         }
                     }

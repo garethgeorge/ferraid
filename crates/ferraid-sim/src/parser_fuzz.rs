@@ -101,7 +101,6 @@ fn sample_meta() -> ArrayMeta {
         config_placement: ConfigPlacement::OnDisk,
         array_guid: PoolGuid::try_new(sample_guid(0xAA)).expect("non-zero pool guid"),
         array_name: PoolName::new("tank").expect("valid pool name"),
-        granule_size: 4096,
         region_size: 16384,
         io_align: DEFAULT_IO_ALIGN,
         members: vec![
@@ -147,7 +146,14 @@ fn other_pool_guid(raw: [u8; 16]) -> PoolGuid {
 fn exercise_resume_plan(st: &RebuildState) {
     let dirty = [0u64, 2, 5];
     let extreme_dirty = [0u64, 1, u64::MAX];
-    let _ = compute_resume_plan(st, st.member_role, true, st.parity_epoch, Some(&dirty), 4);
+    let _ = compute_resume_plan(
+        st,
+        st.member_role,
+        true,
+        st.parity_epoch,
+        Some(&dirty),
+        16384,
+    );
     let _ = compute_resume_plan(
         st,
         st.member_role,
@@ -156,9 +162,16 @@ fn exercise_resume_plan(st: &RebuildState) {
         None,
         0,
     );
-    let _ = compute_resume_plan(st, MemberRole::Data, true, 0, Some(&extreme_dirty), 4);
+    let _ = compute_resume_plan(st, MemberRole::Data, true, 0, Some(&extreme_dirty), 16384);
     let _ = compute_resume_plan(st, MemberRole::Parity, true, u64::MAX, None, 0);
-    let _ = compute_resume_plan(st, st.member_role, true, u64::MAX, Some(&extreme_dirty), 4);
+    let _ = compute_resume_plan(
+        st,
+        st.member_role,
+        true,
+        u64::MAX,
+        Some(&extreme_dirty),
+        16384,
+    );
 }
 
 /// Fuzz target 1: `SealedPage::open` on raw bytes, torn half-pages across all
@@ -352,7 +365,7 @@ pub fn fuzz_rebuild_state_bytes(data: &[u8]) {
 
     // Extreme cursor / epoch boundary exercise into `compute_resume_plan`.
     let mut extreme = roundtrip;
-    extreme.cursor_granule = u64::MAX;
+    extreme.cursor_bytes = u64::MAX;
     extreme.parity_epoch = u64::MAX;
     exercise_resume_plan(&extreme);
 }
@@ -689,7 +702,6 @@ fn sample_rpc_payloads() -> Vec<Vec<u8>> {
             }],
             ops: vec![],
             recent_jobs: vec![],
-            granule_size: 4096,
             region_size: 16384,
             parity_cover: 65536,
             metadata: MetadataStatus::default(),
@@ -860,7 +872,7 @@ pub fn fuzz_parsers_one(seed: u64, rounds_per_parser: usize) -> Result<ParserFuz
         new_part_uuid: sample_payload_uuid(0x31),
         new_meta_part_uuid: Some(sample_meta_uuid(0x71)),
         new_intent_part_uuid: Some(sample_intent_uuid(0x81)),
-        cursor_granule: 42,
+        cursor_bytes: 42 * 4096,
         parity_epoch: 3,
     };
     let valid_rebuild_page = valid_rebuild.encode_page().to_vec();
@@ -979,7 +991,7 @@ pub fn fuzz_parsers_one(seed: u64, rounds_per_parser: usize) -> Result<ParserFuz
                     3 => wire.member_role = rng.random_range(2..=255u8),
                     4 => wire.clean_pause = rng.random_range(2..=255u8),
                     5 => {
-                        wire.cursor_granule = u64::MAX.into();
+                        wire.cursor_bytes = u64::MAX.into();
                         wire.parity_epoch = u64::MAX.into();
                     }
                     _ => wire.array_guid = [0u8; 16],
@@ -1182,7 +1194,7 @@ pub fn emit_host_seeds(out_dir: &std::path::Path) -> std::io::Result<usize> {
         new_part_uuid: sample_payload_uuid(0x77),
         new_meta_part_uuid: Some(sample_meta_uuid(0x88)),
         new_intent_part_uuid: None,
-        cursor_granule: 2,
+        cursor_bytes: 2 * 4096,
         parity_epoch: 0,
     }
     .encode_page();
@@ -1486,13 +1498,13 @@ pub mod structured {
         } else {
             512u32
         };
-        let granule_size = *[4096u64, 8192, 16384, 65536]
+        let step_bytes = *[4096u64, 8192, 16384, 65536]
             .get(u.int_in_range(0..=3usize).unwrap_or(0))
             .unwrap();
         let region_mult = *[1u64, 4, 8, 16]
             .get(u.int_in_range(0..=3usize).unwrap_or(1))
             .unwrap();
-        let region_size = granule_size * region_mult;
+        let region_size = step_bytes * region_mult;
 
         let n_data = u.int_in_range(1..=6usize).unwrap_or(2);
         let n_parity = u.int_in_range(1..=3usize).unwrap_or(1);
@@ -1525,8 +1537,8 @@ pub mod structured {
         let mut members = Vec::with_capacity(n_data + n_parity);
         let mut max_data_usable = 0u64;
         for i in 0..n_data {
-            let granules = u.int_in_range(1..=16u64).unwrap_or(4);
-            let usable_bytes = granules * granule_size;
+            let blocks = u.int_in_range(1..=16u64).unwrap_or(4);
+            let usable_bytes = blocks * step_bytes;
             max_data_usable = max_data_usable.max(usable_bytes);
             let state = match u.int_in_range(0..=5u8).unwrap_or(0) {
                 0 => MemberState::Failed,
@@ -1549,7 +1561,7 @@ pub mod structured {
 
         let parity_min = ferraid_core::layout::align_up(max_data_usable, u64::from(io_align));
         for j in 0..n_parity {
-            let extra = u.int_in_range(0..=4u64).unwrap_or(0) * granule_size;
+            let extra = u.int_in_range(0..=4u64).unwrap_or(0) * step_bytes;
             let state = match u.int_in_range(0..=5u8).unwrap_or(0) {
                 0 => MemberState::Failed,
                 _ => MemberState::Ok,
@@ -1582,7 +1594,6 @@ pub mod structured {
             config_placement: placement,
             array_guid,
             array_name,
-            granule_size,
             region_size,
             io_align,
             members,
@@ -1622,7 +1633,7 @@ pub mod structured {
             new_part_uuid,
             new_meta_part_uuid,
             new_intent_part_uuid,
-            cursor_granule: u.arbitrary().unwrap_or(0),
+            cursor_bytes: u.arbitrary().unwrap_or(0),
             parity_epoch: u.arbitrary().unwrap_or(0),
         }
     }
@@ -1825,7 +1836,7 @@ pub mod structured {
                     p.payload.members[0].slot = u8::MAX;
                 }
             }
-            20 => p.payload.meta_header.granule_size = 0u64.into(),
+            20 => p.payload.meta_header.region_size = 0u64.into(),
             _ => {
                 // Non-zero unused member slot entry.
                 if base_meta.members.len() < MAX_MEMBERS {

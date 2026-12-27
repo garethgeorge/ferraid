@@ -27,12 +27,12 @@ use ferraid_sim::testkit::{RigParams, SimRig, check_parity, drive, max_io_align,
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, sim_test_seed, substream};
 use rand::Rng;
 
-const GRANULE: u64 = 16 * 1024;
+const CHUNK: u64 = 16 * 1024;
 const REGION: u64 = 64 * 1024;
 const UUID: [u8; 16] = [0x91; 16];
 
 fn params() -> RigParams {
-    RigParams::new(GRANULE, REGION, UUID)
+    RigParams::new(REGION, UUID)
 }
 
 fn payload(master: u64, tag: u64, len: usize) -> Vec<u8> {
@@ -55,7 +55,7 @@ async fn open_with_absent_data(
 ) -> Rc<ArrayCore<SimDev>> {
     let n_data = data.len();
     let n_parity = parity.len();
-    let layout = ArrayLayout::new(GRANULE, REGION, n_data as u32, n_parity as u32).unwrap();
+    let layout = ArrayLayout::new(REGION, n_data as u32, n_parity as u32).unwrap();
     let data_inits: Vec<DataMemberInit<SimDev>> = data
         .iter()
         .enumerate()
@@ -109,11 +109,11 @@ fn beyond_tolerance_recovery_preserves_dirty_and_recomputes_on_disk_return() {
         })
     };
 
-    let p0_old = payload(master, 0, GRANULE as usize);
-    let p0_new = payload(master, 10, GRANULE as usize);
-    let p1 = payload(master, 1, GRANULE as usize);
-    let p2 = payload(master, 2, GRANULE as usize);
-    let p2_r1 = payload(master, 21, GRANULE as usize);
+    let p0_old = payload(master, 0, CHUNK as usize);
+    let p0_new = payload(master, 10, CHUNK as usize);
+    let p1 = payload(master, 1, CHUNK as usize);
+    let p2 = payload(master, 2, CHUNK as usize);
+    let p2_r1 = payload(master, 21, CHUNK as usize);
 
     {
         let core = rig.core.clone();
@@ -142,7 +142,7 @@ fn beyond_tolerance_recovery_preserves_dirty_and_recomputes_on_disk_return() {
     }
     power_cut_all(&rig);
     assert!(
-        check_parity(&rig.data, &rig.parity, &lens, 1, GRANULE, None).is_err(),
+        check_parity(&rig.data, &rig.parity, &lens, 1, None).is_err(),
         "precondition: parity must be inconsistent with durable data after torn write"
     );
 
@@ -162,8 +162,8 @@ fn beyond_tolerance_recovery_preserves_dirty_and_recomputes_on_disk_return() {
             assert!(rep1.progress.done);
             assert!(!rep1.was_clean);
             assert!(
-                rep1.unrecoverable_granules > 0,
-                "two absent data disks past P=1 must leave unrecoverable granules: {rep1:?}"
+                rep1.unrecoverable_bytes > 0,
+                "two absent data disks past P=1 must leave unrecoverable bytes: {rep1:?}"
             );
             assert!(
                 core1.dirty_region_union().get(0),
@@ -197,7 +197,7 @@ fn beyond_tolerance_recovery_preserves_dirty_and_recomputes_on_disk_return() {
             );
 
             // Surviving Data(2) continues serving its own intact bytes.
-            let mut b2 = AlignedBuf::new(GRANULE as usize);
+            let mut b2 = AlignedBuf::new(CHUNK as usize);
             core1.read(2, 0, &mut b2).await.unwrap();
             assert_eq!(b2.as_slice(), &p2[..]);
             core1.read(2, REGION, &mut b2).await.unwrap();
@@ -227,9 +227,9 @@ fn beyond_tolerance_recovery_preserves_dirty_and_recomputes_on_disk_return() {
                 !rep2.was_clean,
                 "boot 2 must run recovery rather than taking clean fast path"
             );
-            assert_eq!(rep2.unrecoverable_granules, 0);
+            assert_eq!(rep2.unrecoverable_bytes, 0);
             assert!(
-                rep2.granules_rewritten > 0,
+                rep2.bytes_rewritten > 0,
                 "boot 2 recovery must rewrite region 0 parity: {rep2:?}"
             );
             assert!(core2.dirty_region_union().is_empty());
@@ -239,12 +239,12 @@ fn beyond_tolerance_recovery_preserves_dirty_and_recomputes_on_disk_return() {
             assert!(log_after_boot2.was_clean_shutdown());
 
             // Verify zero parity mismatches and accurate degraded reconstruction.
-            let ver = core2.verify_step(1000).await.unwrap();
+            let ver = core2.verify_step(1000 * CHUNK).await.unwrap();
             assert!(ver.progress.done);
-            assert_eq!(ver.mismatched_granules, 0);
+            assert_eq!(ver.mismatched_bytes, 0);
 
             core2.fail_disk(DiskRef::Data(0));
-            let mut rebuilt0 = AlignedBuf::new(GRANULE as usize);
+            let mut rebuilt0 = AlignedBuf::new(CHUNK as usize);
             core2.read(0, 0, &mut rebuilt0).await.unwrap();
             assert_eq!(
                 rebuilt0.as_slice(),
@@ -254,7 +254,7 @@ fn beyond_tolerance_recovery_preserves_dirty_and_recomputes_on_disk_return() {
         });
     }
 
-    check_parity(&rig.data, &rig.parity, &lens, 1, GRANULE, None)
+    check_parity(&rig.data, &rig.parity, &lens, 1, None)
         .expect("durable parity must match all data disks after boot 2 recovery");
 }
 
@@ -281,12 +281,12 @@ fn beyond_tolerance_partial_ragged_recovery_clears_only_recovered_clean_regions(
         })
     };
 
-    let p0 = payload(master, 0, GRANULE as usize);
-    let p1 = payload(master, 1, GRANULE as usize);
-    let p2_r0 = payload(master, 20, GRANULE as usize);
-    let p2_r1 = payload(master, 21, GRANULE as usize);
-    let p0_torn = payload(master, 30, GRANULE as usize);
-    let p2_r1_torn = payload(master, 31, GRANULE as usize);
+    let p0 = payload(master, 0, CHUNK as usize);
+    let p1 = payload(master, 1, CHUNK as usize);
+    let p2_r0 = payload(master, 20, CHUNK as usize);
+    let p2_r1 = payload(master, 21, CHUNK as usize);
+    let p0_torn = payload(master, 30, CHUNK as usize);
+    let p2_r1_torn = payload(master, 31, CHUNK as usize);
 
     {
         let core = rig.core.clone();
@@ -330,8 +330,8 @@ fn beyond_tolerance_partial_ragged_recovery_clears_only_recovered_clean_regions(
             let rep1 = core1.recover().await.unwrap();
             assert!(rep1.progress.done);
             assert!(!rep1.was_clean);
-            assert_eq!(rep1.unrecoverable_granules, REGION / GRANULE);
-            assert_eq!(rep1.granules_rewritten, REGION / GRANULE);
+            assert_eq!(rep1.unrecoverable_bytes, REGION);
+            assert_eq!(rep1.bytes_rewritten, REGION);
 
             let log = IntentLog::open(intents[0].clone()).await.unwrap();
             assert!(log.is_dirty(0), "unrecoverable region 0 must stay dirty");
@@ -357,9 +357,9 @@ fn beyond_tolerance_partial_ragged_recovery_clears_only_recovered_clean_regions(
             let rep2 = core2.recover().await.unwrap();
             assert!(rep2.progress.done);
             assert!(!rep2.was_clean);
-            assert_eq!(rep2.unrecoverable_granules, 0);
+            assert_eq!(rep2.unrecoverable_bytes, 0);
             assert_eq!(rep2.progress.total, 1, "only region 0 should remain dirty");
-            assert_eq!(rep2.granules_rewritten, REGION / GRANULE);
+            assert_eq!(rep2.bytes_rewritten, REGION);
 
             let log = IntentLog::open(intents[0].clone()).await.unwrap();
             assert!(log.dirty_regions().is_empty());
@@ -367,7 +367,7 @@ fn beyond_tolerance_partial_ragged_recovery_clears_only_recovered_clean_regions(
         });
     }
 
-    check_parity(&rig.data, &rig.parity, &lens, 1, GRANULE, None)
+    check_parity(&rig.data, &rig.parity, &lens, 1, None)
         .expect("both regions must have consistent durable parity after boot 2");
 }
 
@@ -390,10 +390,10 @@ fn beyond_tolerance_p2_returning_single_disk_recovers_within_tolerance() {
         })
     };
 
-    let p0 = payload(master, 0, GRANULE as usize);
-    let p1 = payload(master, 1, GRANULE as usize);
-    let p2 = payload(master, 2, GRANULE as usize);
-    let p3 = payload(master, 3, GRANULE as usize);
+    let p0 = payload(master, 0, CHUNK as usize);
+    let p1 = payload(master, 1, CHUNK as usize);
+    let p2 = payload(master, 2, CHUNK as usize);
+    let p3 = payload(master, 3, CHUNK as usize);
 
     {
         let core = rig.core.clone();
@@ -423,7 +423,7 @@ fn beyond_tolerance_p2_returning_single_disk_recovers_within_tolerance() {
             let rep1 = core1.recover().await.unwrap();
             assert!(rep1.progress.done);
             assert!(!rep1.was_clean);
-            assert!(rep1.unrecoverable_granules > 0);
+            assert!(rep1.unrecoverable_bytes > 0);
             for (j, idev) in intents.iter().enumerate() {
                 let log = IntentLog::open(idev.clone()).await.unwrap();
                 assert!(
@@ -453,8 +453,8 @@ fn beyond_tolerance_p2_returning_single_disk_recovers_within_tolerance() {
             let rep2 = core2.recover().await.unwrap();
             assert!(rep2.progress.done);
             assert!(!rep2.was_clean);
-            assert_eq!(rep2.unrecoverable_granules, 0);
-            assert!(rep2.granules_rewritten > 0);
+            assert_eq!(rep2.unrecoverable_bytes, 0);
+            assert!(rep2.bytes_rewritten > 0);
 
             for (j, idev) in intents.iter().enumerate() {
                 let log = IntentLog::open(idev.clone()).await.unwrap();
@@ -468,8 +468,8 @@ fn beyond_tolerance_p2_returning_single_disk_recovers_within_tolerance() {
                 );
             }
 
-            let mut r0 = AlignedBuf::new(GRANULE as usize);
-            let mut r1 = AlignedBuf::new(GRANULE as usize);
+            let mut r0 = AlignedBuf::new(CHUNK as usize);
+            let mut r1 = AlignedBuf::new(CHUNK as usize);
             core2.read(0, 0, &mut r0).await.unwrap();
             core2.read(1, 0, &mut r1).await.unwrap();
             assert_eq!(r0.as_slice(), &p0[..]);
@@ -499,8 +499,8 @@ fn unflushed_failed_data_disk_preserves_dirty_bits_across_clear_idle_and_settle(
         })
     };
 
-    let p_old = payload(master, 1, GRANULE as usize);
-    let p_new = payload(master, 2, GRANULE as usize);
+    let p_old = payload(master, 1, CHUNK as usize);
+    let p_new = payload(master, 2, CHUNK as usize);
     {
         let core = rig.core.clone();
         let d0 = rig.data[0].clone();
@@ -516,7 +516,7 @@ fn unflushed_failed_data_disk_preserves_dirty_bits_across_clear_idle_and_settle(
             // before marking it Failed, leaving `has_unflushed_writes()` true.
             d0.set_fault_all(OpKind::Read, FaultAction::ErrIo { transient: false });
             d0.set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
-            let mut tmp = AlignedBuf::new(GRANULE as usize);
+            let mut tmp = AlignedBuf::new(CHUNK as usize);
             let _ = core.read(0, 0, &mut tmp).await;
             d0.clear_faults();
 
@@ -552,10 +552,10 @@ fn unflushed_failed_data_disk_preserves_dirty_bits_across_clear_idle_and_settle(
             let rep = core.recover().await.unwrap();
             assert!(rep.progress.done);
             assert!(!rep.was_clean);
-            assert_eq!(rep.unrecoverable_granules, 0);
+            assert_eq!(rep.unrecoverable_bytes, 0);
         });
     }
-    check_parity(&rig.data, &rig.parity, &lens, 1, GRANULE, None)
+    check_parity(&rig.data, &rig.parity, &lens, 1, None)
         .expect("durable parity must match all data disks after power cut + recovery");
 }
 
@@ -584,8 +584,7 @@ mod unsettled_param_fuzz {
         pub(super) r_i: usize,
         pub(super) a_i: usize,
         pub(super) n_parity: u32,
-        pub(super) ratio: u64,
-        pub(super) granule: u64,
+        pub(super) step_unit: u64,
         pub(super) region: u64,
         pub(super) io_align: u32,
         pub(super) data_lens: Vec<u64>,
@@ -612,7 +611,7 @@ mod unsettled_param_fuzz {
         }
 
         pub(super) fn params(&self) -> RigParams {
-            RigParams::new(self.granule, self.region, self.uuid)
+            RigParams::new(self.region, self.uuid)
         }
 
         pub(super) fn parity_cover(&self) -> u64 {
@@ -624,9 +623,9 @@ mod unsettled_param_fuzz {
             (self.parity_cover() - 1) / self.region
         }
 
-        pub(super) fn last_region_granules(&self) -> u64 {
+        pub(super) fn last_region_bytes(&self) -> u64 {
             let rstart = self.last_region() * self.region;
-            (self.parity_cover() - rstart).div_ceil(self.granule)
+            self.parity_cover() - rstart
         }
     }
 
@@ -668,12 +667,12 @@ mod unsettled_param_fuzz {
         }
     }
 
-    fn pick_partial_tail(granule: u64, io_align: u32, rng: &mut ChaCha8Rng) -> u64 {
+    fn pick_partial_tail(step_unit: u64, io_align: u32, rng: &mut ChaCha8Rng) -> u64 {
         if io_align == 512 {
             const ODD_512: &[u64] = &[512, 1536, 2560, 3584];
             ODD_512[rng.random_range(0..ODD_512.len())]
         } else {
-            let max_blocks = (granule / 4096) - 1;
+            let max_blocks = (step_unit / 4096) - 1;
             rng.random_range(1..=max_blocks) * 4096
         }
     }
@@ -692,16 +691,16 @@ mod unsettled_param_fuzz {
         let n_parity = PARITIES[p_i];
         let ratio = RATIOS[r_i];
         let io_align = ALIGNS[a_i];
-        let granule: u64 = if io_align == 512 { 4096 } else { 8192 };
-        let region = granule * ratio;
+        let step_unit: u64 = if io_align == 512 { 4096 } else { 8192 };
+        let region = step_unit * ratio;
         let n_data = (n_parity as usize) + 2;
         let survivor_idx = rng.random_range(0..n_data);
         let victims: Vec<usize> = (0..n_data).filter(|&i| i != survivor_idx).collect();
         assert_eq!(victims.len(), (n_parity as usize) + 1);
 
-        let tall_tail = pick_partial_tail(granule, io_align, rng);
+        let tall_tail = pick_partial_tail(step_unit, io_align, rng);
         let tall_len = region + tall_tail;
-        assert_ne!(tall_len % granule, 0);
+        assert_ne!(tall_len % step_unit, 0);
         if io_align == 512 {
             assert_eq!(tall_len % 512, 0);
             assert_ne!(tall_len % 4096, 0);
@@ -716,13 +715,13 @@ mod unsettled_param_fuzz {
                 // region 0 (`<= region`), while the tall survivor extends into
                 // region 1 (`tall_len = region + partial_tail`). When ratio > 1,
                 // give one victim a shorter partial length inside region 0 so
-                // region 0 has BOTH unrecoverable and recoverable granules
+                // region 0 has BOTH unrecoverable and recoverable spans
                 // (proving the whole region stays dirty).
                 data_lens[survivor_idx] = tall_len;
                 for (k, &v) in victims.iter().enumerate() {
                     if k == 0 && ratio >= 4 {
-                        let short_tail = pick_partial_tail(granule, io_align, rng);
-                        data_lens[v] = granule + short_tail;
+                        let short_tail = pick_partial_tail(step_unit, io_align, rng);
+                        data_lens[v] = step_unit + short_tail;
                     } else if k == 0 && io_align == 512 {
                         data_lens[v] = region - 512;
                     } else {
@@ -732,14 +731,14 @@ mod unsettled_param_fuzz {
             }
             1 => {
                 // All P+1 victims AND the survivor cover the final partial
-                // granule in region 1 so the final partial granule ITSELF is
+                // tail in region 1 so the final partial tail ITSELF is
                 // unrecoverable on Boot 1!
                 data_lens[survivor_idx] = tall_len;
                 for (k, &v) in victims.iter().enumerate() {
                     data_lens[v] = if k == 0 {
                         tall_len
                     } else {
-                        // Still covers `region` (start of final partial granule)
+                        // Still covers `region` (start of final partial tail)
                         // with distinct ragged tails!
                         region + io_align as u64
                     };
@@ -748,13 +747,13 @@ mod unsettled_param_fuzz {
             _ => {
                 // Partial return within tolerance (`P+1 -> P`): ragged lengths
                 // where multiple victims (including the one returning and those
-                // staying absent) cover the final partial granule.
+                // staying absent) cover the final partial tail.
                 data_lens[survivor_idx] = region;
                 for (k, &v) in victims.iter().enumerate() {
                     data_lens[v] = if k < 2 {
                         tall_len
                     } else {
-                        let t = pick_partial_tail(granule, io_align, rng);
+                        let t = pick_partial_tail(step_unit, io_align, rng);
                         (region + t).min(tall_len)
                     };
                 }
@@ -772,8 +771,7 @@ mod unsettled_param_fuzz {
             r_i,
             a_i,
             n_parity,
-            ratio,
-            granule,
+            step_unit,
             region,
             io_align,
             data_lens,
@@ -784,7 +782,7 @@ mod unsettled_param_fuzz {
     }
 
     async fn build_rig(case_seed: u64, tag: &str, g: &CaseGeom) -> Result<SimRig, String> {
-        let pc = pcover(&g.data_lens, g.granule);
+        let pc = pcover(&g.data_lens, u64::from(g.io_align));
         let plen = parity_dev_len(pc, g.region);
         let ilen = intent_dev_len(pc, g.region);
 
@@ -873,7 +871,7 @@ mod unsettled_param_fuzz {
         rng: &mut ChaCha8Rng,
     ) -> Result<(), ArrayError> {
         let vlen = g.data_lens[vdev];
-        let len = align_down((vlen - off).min(g.granule), g.io_align as u64) as usize;
+        let len = align_down((vlen - off).min(g.step_unit), g.io_align as u64) as usize;
         assert!(len > 0);
         let pay = fill_bytes(rng, len);
         let mut buf = AlignedBuf::new(len);
@@ -893,15 +891,15 @@ mod unsettled_param_fuzz {
         let mut rng = substream(seed, tag);
         let mut shadow: Vec<Vec<u8>> = g.data_lens.iter().map(|&l| vec![0u8; l as usize]).collect();
         for (v, &vlen) in g.data_lens.iter().enumerate() {
-            let gc = vlen.div_ceil(g.granule);
+            let gc = vlen.div_ceil(g.step_unit);
             let indices: Vec<u64> = if gc <= 6 {
                 (0..gc).collect()
             } else {
                 vec![0, 1, gc / 2, gc - 2, gc - 1]
             };
             for gidx in indices {
-                let off = gidx * g.granule;
-                let len = align_down((vlen - off).min(g.granule), g.io_align as u64);
+                let off = gidx * g.step_unit;
+                let len = align_down((vlen - off).min(g.step_unit), g.io_align as u64);
                 if len == 0 {
                     continue;
                 }
@@ -925,7 +923,7 @@ mod unsettled_param_fuzz {
         let vlen = g.data_lens[vdev];
         let mut off = 0u64;
         while off < vlen {
-            let len = align_down((vlen - off).min(g.granule), g.io_align as u64) as usize;
+            let len = align_down((vlen - off).min(g.step_unit), g.io_align as u64) as usize;
             let mut buf = AlignedBuf::new(len);
             core.read(vdev, off, &mut buf).await.expect("vdev read");
             assert_eq!(
@@ -937,37 +935,36 @@ mod unsettled_param_fuzz {
         }
     }
 
-    /// Exact pure oracle for degraded recovery over `dirty_regions`.
+    /// Exact pure byte-level oracle for degraded recovery over `dirty_regions`.
     fn expected_recovery_outcome(
         g: &CaseGeom,
         absent_data: &[usize],
         dirty_regions: &[u64],
     ) -> (u64, u64, BTreeSet<u64>, BTreeSet<u64>) {
         let pc = g.parity_cover();
-        let gpr = g.region / g.granule;
+        let align = u64::from(g.io_align);
         let mut unrec = 0u64;
         let mut rewritten = 0u64;
         let mut clean_regions = BTreeSet::new();
         let mut dirty_kept = BTreeSet::new();
         for &r in dirty_regions {
             let mut region_unrec = false;
-            let start_g = r * gpr;
-            let end_g = (r + 1) * gpr;
-            for gidx in start_g..end_g {
-                let gstart = gidx * g.granule;
-                if gstart >= pc {
-                    break;
-                }
+            let rstart = r * g.region;
+            let rend = (rstart + g.region).min(pc);
+            let mut off = rstart;
+            while off < rend {
+                let span = align.min(rend - off);
                 let missing = absent_data
                     .iter()
-                    .filter(|&&i| gstart < g.data_lens[i])
+                    .filter(|&&i| off < g.data_lens[i])
                     .count();
                 if missing > g.n_parity as usize {
-                    unrec += 1;
+                    unrec += span;
                     region_unrec = true;
                 } else {
-                    rewritten += 1;
+                    rewritten += span;
                 }
+                off += span;
             }
             if region_unrec {
                 dirty_kept.insert(r);
@@ -985,7 +982,7 @@ mod unsettled_param_fuzz {
     /// Arm 1: Beyond-tolerance multi-reboot recovery across `P ∈ {1,2,3}`,
     /// `ratio ∈ {1,4,16}`, `io_align ∈ {512,4096}`, testing:
     /// - ragged `recovered_clean` positive allowlist (`arm3 == 0`)
-    /// - unrecoverable final partial granule + concurrent `clear_idle` race (`arm3 == 1`)
+    /// - unrecoverable final partial tail + concurrent `clear_idle` race (`arm3 == 1`)
     /// - partial return within tolerance `P+1 -> P` (`arm3 == 2`)
     pub(super) fn run_beyond_tolerance_arm(case_seed: u64, g: &CaseGeom, cov: &mut Coverage) {
         let mut exe = SimExecutor::from_seed(substream_seed(case_seed, "exec-bt"));
@@ -1001,7 +998,7 @@ mod unsettled_param_fuzz {
         match g.arm3() {
             0 => {
                 // Ragged split: region 0 unrecoverable (P+1 absent), region 1
-                // (containing the partial final granule) recoverable via
+                // (containing the partial final tail) recoverable via
                 // positive `recovered_clean` allowlist.
                 let shadow = {
                     let core = rig.core.clone();
@@ -1012,12 +1009,12 @@ mod unsettled_param_fuzz {
                         let mut s = populate_all(&core, &g, case_seed, "bt0-fill", true).await;
                         let mut wrng = substream(case_seed, "bt0-tear");
                         // Tear BOTH region 0 (on victim 0) AND region 1's final
-                        // partial granule (on tall survivor).
+                        // partial tail (on tall survivor).
                         write_clamped(&core, &g, g.victims[0], 0, &mut s, &mut wrng)
                             .await
                             .expect("tear r0");
                         let surv_last_off =
-                            (g.data_lens[g.survivor_idx].div_ceil(g.granule) - 1) * g.granule;
+                            (g.data_lens[g.survivor_idx].div_ceil(g.step_unit) - 1) * g.step_unit;
                         write_clamped(&core, &g, g.survivor_idx, surv_last_off, &mut s, &mut wrng)
                             .await
                             .expect("tear r1 final");
@@ -1031,15 +1028,7 @@ mod unsettled_param_fuzz {
                 }
                 power_cut_all(&rig);
                 assert!(
-                    check_parity(
-                        &rig.data,
-                        &rig.parity,
-                        &g.data_lens,
-                        g.n_parity,
-                        g.granule,
-                        None
-                    )
-                    .is_err(),
+                    check_parity(&rig.data, &rig.parity, &g.data_lens, g.n_parity, None).is_err(),
                     "precondition: torn write hole must break parity"
                 );
 
@@ -1050,7 +1039,7 @@ mod unsettled_param_fuzz {
                 assert!(exp_dirty.contains(&0));
 
                 // Boot 1: P+1 victims absent, injecting a transient parity
-                // write fault on region 1's exact final partial granule.
+                // write fault on region 1's final partial tail.
                 {
                     let g = g.clone();
                     let d = rig.data.clone();
@@ -1061,15 +1050,11 @@ mod unsettled_param_fuzz {
                         let core1 = reopen_with_absent(&g, &d, &p, &i, &g.victims).await;
                         let r0 = core1.recover_step(1).await.expect("recover r0");
                         assert!(!r0.progress.done);
-                        let skip = g.last_region_granules() - 1;
-                        for _ in 0..skip {
-                            p[0].push_fault(OpKind::Write, FaultAction::DelaySteps(0));
-                        }
                         p[0].push_fault(OpKind::Write, FaultAction::ErrIo { transient: true });
                         let err = core1
                             .recover_step(1)
                             .await
-                            .expect_err("transient parity write on final granule must error");
+                            .expect_err("transient parity write on final tail must error");
                         assert!(matches!(
                             err,
                             ArrayError::Dev(DevError::Io {
@@ -1086,8 +1071,8 @@ mod unsettled_param_fuzz {
                         let rep1 = core1.recover().await.expect("boot 1 recover");
                         assert!(rep1.progress.done);
                         assert!(!rep1.was_clean);
-                        assert_eq!(rep1.unrecoverable_granules, exp_unrec);
-                        assert_eq!(rep1.granules_rewritten, exp_rewritten);
+                        assert_eq!(rep1.unrecoverable_bytes, exp_unrec);
+                        assert_eq!(rep1.bytes_rewritten, exp_rewritten);
 
                         for (j, idev) in i.iter().enumerate() {
                             let log = IntentLog::open(idev.clone()).await.unwrap();
@@ -1131,9 +1116,9 @@ mod unsettled_param_fuzz {
                         let rep2 = core2.recover().await.expect("boot 2 recover");
                         assert!(rep2.progress.done);
                         assert!(!rep2.was_clean);
-                        assert_eq!(rep2.unrecoverable_granules, 0);
+                        assert_eq!(rep2.unrecoverable_bytes, 0);
                         assert_eq!(rep2.progress.total, 1);
-                        assert_eq!(rep2.granules_rewritten, g.ratio);
+                        assert_eq!(rep2.bytes_rewritten, g.region);
 
                         for (j, idev) in i.iter().enumerate() {
                             let log = IntentLog::open(idev.clone()).await.unwrap();
@@ -1143,32 +1128,25 @@ mod unsettled_param_fuzz {
                             );
                             assert!(log.was_clean_shutdown());
                         }
-                        let ver = core2.verify_step(1000).await.unwrap();
+                        let ver = core2.verify_step(1000 * g.step_unit).await.unwrap();
                         assert!(ver.progress.done);
-                        assert_eq!(ver.mismatched_granules, 0);
-                        testkit::verify_all(&core2, &g.data_lens, &sh, g.granule)
+                        assert_eq!(ver.mismatched_bytes, 0);
+                        testkit::verify_all(&core2, &g.data_lens, &sh)
                             .await
                             .expect("boot 2 shadow equality");
                     });
                 }
-                check_parity(
-                    &rig.data,
-                    &rig.parity,
-                    &g.data_lens,
-                    g.n_parity,
-                    g.granule,
-                    None,
-                )
-                .expect("boot 2 durable parity consistent");
+                check_parity(&rig.data, &rig.parity, &g.data_lens, g.n_parity, None)
+                    .expect("boot 2 durable parity consistent");
                 cov.ragged_allowlist_cases += 1;
                 cov.ragged_allowlist_align_mask |= g.align_bit();
                 cov.ragged_allowlist_ratio_mask |= g.ratio_bit();
             }
             1 => {
-                // Final partial granule itself is covered by all P+1 absent
+                // Final partial tail itself is covered by all P+1 absent
                 // disks -> unrecoverable on Boot 1; verify concurrent
                 // clear_idle + survivor write race NEVER false-clears pinned
-                // region 1, and Boot 2 heals the final partial granule.
+                // region 1, and Boot 2 heals the final partial tail.
                 let mut shadow = {
                     let core = rig.core.clone();
                     let g = g.clone();
@@ -1177,10 +1155,10 @@ mod unsettled_param_fuzz {
                         let mut s = populate_all(&core, &g, case_seed, "bt1-fill", true).await;
                         let mut wrng = substream(case_seed, "bt1-tear");
                         let v0 = g.victims[0];
-                        let last_off = (g.data_lens[v0].div_ceil(g.granule) - 1) * g.granule;
+                        let last_off = (g.data_lens[v0].div_ceil(g.step_unit) - 1) * g.step_unit;
                         write_clamped(&core, &g, v0, last_off, &mut s, &mut wrng)
                             .await
-                            .expect("tear final partial granule");
+                            .expect("tear final partial tail");
                         d_v0.flush().await.unwrap();
                         s
                     })
@@ -1190,15 +1168,7 @@ mod unsettled_param_fuzz {
                 }
                 power_cut_all(&rig);
                 assert!(
-                    check_parity(
-                        &rig.data,
-                        &rig.parity,
-                        &g.data_lens,
-                        g.n_parity,
-                        g.granule,
-                        None
-                    )
-                    .is_err()
+                    check_parity(&rig.data, &rig.parity, &g.data_lens, g.n_parity, None).is_err()
                 );
 
                 let (exp_unrec, exp_rewritten, _, exp_dirty) =
@@ -1217,8 +1187,8 @@ mod unsettled_param_fuzz {
                         let rep = c.recover().await.expect("boot 1 recover");
                         assert!(rep.progress.done);
                         assert!(!rep.was_clean);
-                        assert_eq!(rep.unrecoverable_granules, exp_unrec);
-                        assert_eq!(rep.granules_rewritten, exp_rewritten);
+                        assert_eq!(rep.unrecoverable_bytes, exp_unrec);
+                        assert_eq!(rep.bytes_rewritten, exp_rewritten);
                         c
                     })
                 };
@@ -1333,7 +1303,7 @@ mod unsettled_param_fuzz {
                 drop(core1);
                 power_cut_all(&rig);
 
-                // Boot 2: all disks return; recovery heals final partial granule.
+                // Boot 2: all disks return; recovery heals final partial tail.
                 {
                     let g = g.clone();
                     let d = rig.data.clone();
@@ -1345,30 +1315,23 @@ mod unsettled_param_fuzz {
                         let rep2 = core2.recover().await.expect("boot 2 recover");
                         assert!(rep2.progress.done);
                         assert!(!rep2.was_clean);
-                        assert_eq!(rep2.unrecoverable_granules, 0);
-                        assert!(rep2.granules_rewritten >= g.last_region_granules());
+                        assert_eq!(rep2.unrecoverable_bytes, 0);
+                        assert!(rep2.bytes_rewritten >= g.last_region_bytes());
                         for idev in &i {
                             let log = IntentLog::open(idev.clone()).await.unwrap();
                             assert!(log.dirty_regions().is_empty());
                             assert!(log.was_clean_shutdown());
                         }
-                        let ver = core2.verify_step(1000).await.unwrap();
+                        let ver = core2.verify_step(1000 * g.step_unit).await.unwrap();
                         assert!(ver.progress.done);
-                        assert_eq!(ver.mismatched_granules, 0);
-                        testkit::verify_all(&core2, &g.data_lens, &sh, g.granule)
+                        assert_eq!(ver.mismatched_bytes, 0);
+                        testkit::verify_all(&core2, &g.data_lens, &sh)
                             .await
                             .expect("boot 2 shadow equality");
                     });
                 }
-                check_parity(
-                    &rig.data,
-                    &rig.parity,
-                    &g.data_lens,
-                    g.n_parity,
-                    g.granule,
-                    None,
-                )
-                .expect("boot 2 durable parity consistent");
+                check_parity(&rig.data, &rig.parity, &g.data_lens, g.n_parity, None)
+                    .expect("boot 2 durable parity consistent");
                 cov.final_partial_unrecoverable_cases += 1;
                 cov.final_partial_unrec_align_mask |= g.align_bit();
                 cov.final_partial_unrec_ratio_mask |= g.ratio_bit();
@@ -1403,8 +1366,8 @@ mod unsettled_param_fuzz {
                         let rep1 = core1.recover().await.expect("boot 1 recover");
                         assert!(rep1.progress.done);
                         assert!(!rep1.was_clean);
-                        assert_eq!(rep1.unrecoverable_granules, exp_unrec);
-                        assert_eq!(rep1.granules_rewritten, exp_rewritten);
+                        assert_eq!(rep1.unrecoverable_bytes, exp_unrec);
+                        assert_eq!(rep1.bytes_rewritten, exp_rewritten);
                         assert_eq!(core1.clear_idle(10_000, 0).await.unwrap(), 0);
                         core1.settle().await.unwrap();
                         for (j, idev) in i.iter().enumerate() {
@@ -1423,7 +1386,7 @@ mod unsettled_param_fuzz {
 
                 // Boot 2: return 1 absent disk -> exactly `P` absent (within
                 // tolerance!). Recovery reconstructs all `P` still-absent disks
-                // including partial final granules, clears logs, records clean.
+                // including partial final tails, clears logs, records clean.
                 let still_absent = g.victims[..g.n_parity as usize].to_vec();
                 {
                     let g = g.clone();
@@ -1439,8 +1402,8 @@ mod unsettled_param_fuzz {
                             .expect("boot 2 within-tolerance recover");
                         assert!(rep2.progress.done);
                         assert!(!rep2.was_clean);
-                        assert_eq!(rep2.unrecoverable_granules, 0);
-                        assert!(rep2.granules_rewritten > 0);
+                        assert_eq!(rep2.unrecoverable_bytes, 0);
+                        assert!(rep2.bytes_rewritten > 0);
                         for (j, idev) in i.iter().enumerate() {
                             let log = IntentLog::open(idev.clone()).await.unwrap();
                             assert!(
@@ -1449,23 +1412,14 @@ mod unsettled_param_fuzz {
                             );
                             assert!(log.was_clean_shutdown());
                         }
-                        testkit::verify_all(&core2, &g.data_lens, &sh, g.granule)
-                            .await
-                            .expect(
-                                "all disks (incl. P still-absent) must reconstruct exact shadow",
-                            );
+                        testkit::verify_all(&core2, &g.data_lens, &sh).await.expect(
+                            "all disks (incl. P still-absent) must reconstruct exact shadow",
+                        );
                     });
                 }
                 let slices: Vec<&[u8]> = shadow.iter().map(Vec::as_slice).collect();
-                check_parity_against_images(
-                    &slices,
-                    &rig.parity,
-                    g.io_align,
-                    g.n_parity,
-                    g.granule,
-                    None,
-                )
-                .expect("parity matches shadow after partial-return within-tolerance recovery");
+                check_parity_against_images(&slices, &rig.parity, g.io_align, g.n_parity, None)
+                    .expect("parity matches shadow after partial-return within-tolerance recovery");
                 cov.partial_return_within_tolerance_cases += 1;
                 cov.partial_return_align_mask |= g.align_bit();
                 cov.partial_return_ratio_mask |= g.ratio_bit();
@@ -1474,7 +1428,7 @@ mod unsettled_param_fuzz {
     }
 
     /// Arm 2: Transient parity write rollback (`arm2 == 0`) OR unflushed failed
-    /// data disk (`arm2 == 1`) on the final partial granule -> `clear_idle` &
+    /// data disk (`arm2 == 1`) on the final partial tail -> `clear_idle` &
     /// `settle` preserve dirty bits + `!was_clean_shutdown()` -> power cut +
     /// recovery heals and clears cleanly.
     pub(super) fn run_unsettled_write_arm(case_seed: u64, g: &CaseGeom, cov: &mut Coverage) {
@@ -1493,7 +1447,7 @@ mod unsettled_param_fuzz {
             })
         };
 
-        // Pick a data disk whose length covers the final partial granule.
+        // Pick a data disk whose length covers the final partial tail.
         let tall_v = g
             .data_lens
             .iter()
@@ -1501,12 +1455,12 @@ mod unsettled_param_fuzz {
             .max_by_key(|&(_, &l)| l)
             .unwrap()
             .0;
-        let last_off = (g.data_lens[tall_v].div_ceil(g.granule) - 1) * g.granule;
+        let last_off = (g.data_lens[tall_v].div_ceil(g.step_unit) - 1) * g.step_unit;
         let last_r = g.last_region();
         let is_transient_arm = g.arm2() == 0;
 
         if is_transient_arm {
-            // Transient parity write error on final partial granule -> rollback
+            // Transient parity write error on final partial tail -> rollback
             // + pin_unsettled_range.
             let p_vic = g.arm3() % g.n_parity as usize;
             rig.parity[p_vic].push_fault(OpKind::Write, FaultAction::ErrIo { transient: true });
@@ -1548,7 +1502,7 @@ mod unsettled_param_fuzz {
             cov.transient_parity_write_unsettled += 1;
             cov.transient_parity_align_mask |= g.align_bit();
         } else {
-            // Unflushed write to final partial granule + fatal failure of data
+            // Unflushed write to final partial tail + fatal failure of data
             // disk -> `has_unflushed_failed_data()` blocks clear_idle + settle.
             shadow = {
                 let core = rig.core.clone();
@@ -1593,7 +1547,7 @@ mod unsettled_param_fuzz {
         }
 
         // Reboot healthy after power cut: recovery MUST run and restore exact
-        // durable parity consistency across every granule including final tail.
+        // durable parity consistency across the entire cover including final tail.
         power_cut_all(&rig);
         {
             let g = g.clone();
@@ -1606,34 +1560,27 @@ mod unsettled_param_fuzz {
                 let rep = core2.recover().await.expect("post-unsettled recover");
                 assert!(rep.progress.done);
                 assert!(!rep.was_clean);
-                assert_eq!(rep.unrecoverable_granules, 0);
+                assert_eq!(rep.unrecoverable_bytes, 0);
                 for idev in &i {
                     let log = IntentLog::open(idev.clone()).await.unwrap();
                     assert!(log.dirty_regions().is_empty());
                     assert!(log.was_clean_shutdown());
                 }
                 if is_transient_arm {
-                    testkit::verify_all(&core2, &g.data_lens, &sh, g.granule)
+                    testkit::verify_all(&core2, &g.data_lens, &sh)
                         .await
                         .expect("rolled-back shadow preserved after reboot recovery");
                 }
             });
         }
-        check_parity(
-            &rig.data,
-            &rig.parity,
-            &g.data_lens,
-            g.n_parity,
-            g.granule,
-            None,
-        )
-        .expect("durable parity consistent after unsettled reboot recovery");
+        check_parity(&rig.data, &rig.parity, &g.data_lens, g.n_parity, None)
+            .expect("durable parity consistent after unsettled reboot recovery");
     }
 }
 
 /// Parameterized unsettled-dirty & multi-reboot recovery matrix covering all
-/// combinations of `P ∈ {1, 2, 3}`, `region/granule ∈ {1, 4, 16}`, and
-/// `io_align ∈ {512 (non-4K partial final granules), 4096 (4Kn partial final granules)}`.
+/// combinations of `P ∈ {1, 2, 3}`, `region/step ∈ {1, 4, 16}`, and
+/// `io_align ∈ {512 (non-4K partial final tails), 4096 (4Kn partial final tails)}`.
 #[test]
 fn sim_recovery_unsettled_dirty_sweep() {
     let seed = sim_test_seed("sim_recovery_unsettled_dirty_sweep");

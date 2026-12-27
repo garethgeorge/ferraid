@@ -39,12 +39,12 @@ fn run_pool_service_with_tty_progress(
     let mut reporter: Option<crate::render::ProgressReporter> = None;
     let on_progress = |tick: RecoveryProgressTick| match tick {
         RecoveryProgressTick::Progress {
-            region_size,
+            unit_bytes,
             progress,
         } => {
             reporter
                 .get_or_insert_with(|| {
-                    crate::render::ProgressReporter::new("recovering", region_size)
+                    crate::render::ProgressReporter::new("recovering", unit_bytes)
                 })
                 .update(progress);
         }

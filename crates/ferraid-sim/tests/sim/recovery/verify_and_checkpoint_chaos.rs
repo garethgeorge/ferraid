@@ -1,14 +1,14 @@
 //! Deterministic chaos and edge tests for:
 //! Multi-seed `FuzzProfile::Standard` sweeps live in `tests/sim_soak.rs`.
 //! 1. Read-only `verify_step` racing concurrent writers on both clean parity
-//!    (`mismatched_granules == 0`) and silently corrupted parity
-//!    (`mismatched_granules > 0`, asserting zero disk/intent writes and
+//!    (`mismatched_bytes == 0`) and silently corrupted parity
+//!    (`mismatched_bytes > 0`, asserting zero disk/intent writes and
 //!    byte-identical durable snapshots).
 //! 2. Cooperative mid-sweep cancellation (`cancel_verify`, `cancel_scrub`,
 //!    `cancel_rebuild` for both data and parity) alongside active writers,
-//!    immediately followed by overlapping multi-granule writers at the exact
-//!    cancelled granules verifying zero `RangeLockTable` stripe-lock leaks.
-//! 3. Two-crash `cursor_granule` checkpointed rebuild resume via
+//!    immediately followed by overlapping multi-chunk writers at the exact
+//!    cancelled offsets verifying zero `RangeLockTable` stripe-lock leaks.
+//! 3. Two-crash `cursor_bytes` checkpointed rebuild resume via
 //!    `replace_disk_at_cursor` for both ragged mixed-AU data targets and
 //!    `P = 2` / `P = 1` parity targets against shadow and durable codeword
 //!    oracles.
@@ -32,7 +32,7 @@ use ferraid_sim::testkit::{
 use ferraid_sim::{RunOutcome, SimDev, SimExecutor, sim_test_seed, substream};
 use rand_chacha::ChaCha8Rng;
 
-const GRANULE: u64 = 8 * 1024;
+const CHUNK: u64 = 8 * 1024;
 const REGION: u64 = 32 * 1024;
 const UUID: [u8; 16] = [0xC7; 16];
 
@@ -42,14 +42,14 @@ fn populate_and_settle(
     ex: &mut SimExecutor,
     core: &Rc<ArrayCore<SimDev>>,
     data_lens: &[u64],
-    granule: u64,
+    step: u64,
     rng: &mut ChaCha8Rng,
 ) -> Vec<Vec<u8>> {
     let mut shadow: Vec<Vec<u8>> = data_lens.iter().map(|&l| vec![0u8; l as usize]).collect();
     for (v, &vlen) in data_lens.iter().enumerate() {
         let mut off = 0u64;
         while off < vlen {
-            let chunk = granule.min(vlen - off) as usize;
+            let chunk = step.min(vlen - off) as usize;
             let b = make_buf(chunk, rng);
             shadow[v][off as usize..off as usize + chunk].copy_from_slice(b.as_slice());
             let c = core.clone();
@@ -74,67 +74,57 @@ fn verify_step_races_concurrent_writers_clean_and_corrupt_read_only() {
         .enumerate()
     {
         let seed = _seed.derived(idx as u64);
-        // Ragged geometry with a partial final granule on Data(0) (10.5 granules = 84 KiB).
-        let data_lens = [10 * GRANULE + 4096, 8 * GRANULE, 6 * GRANULE + 2048];
-        let total_granules = pcover(&data_lens, GRANULE).div_ceil(GRANULE);
-        assert_eq!(total_granules, 11);
+        // Ragged geometry with a partial final tail on Data(0) (84 KiB).
+        let data_lens = [10 * CHUNK + 4096, 8 * CHUNK, 6 * CHUNK + 2048];
+        let total_bytes = pcover(&data_lens, 512);
+        assert_eq!(total_bytes, 10 * CHUNK + 4096);
 
-        let params = RigParams::new(GRANULE, REGION, UUID);
+        let params = RigParams::new(REGION, UUID);
         let mut ex = SimExecutor::from_seed(seed);
         let mut rng = substream(seed, label);
         let rig = drive(&mut ex, async move {
             SimRig::build(seed, &data_lens, n_parity, params).await
         })
         .unwrap();
-        let mut shadow = populate_and_settle(&mut ex, &rig.core, &data_lens, GRANULE, &mut rng);
+        let mut shadow = populate_and_settle(&mut ex, &rig.core, &data_lens, CHUNK, &mut rng);
 
         // --- Part A: Clean parity racing 3 concurrent disjoint-lane writer tasks ---
-        // Include multi-granule wide lanes crossing granule & region boundaries, plus
-        // distinct vdevs contending on the same granule stripes!
+        // Include multi-chunk wide lanes crossing chunk & region boundaries, plus
+        // distinct vdevs contending on the same stripes!
         let mut lanes: Vec<(usize, u64, Vec<u8>)> = vec![
             (
                 0,
                 0,
-                make_buf((GRANULE * 3 / 2) as usize, &mut rng)
+                make_buf((CHUNK * 3 / 2) as usize, &mut rng)
                     .as_slice()
                     .to_vec(),
             ),
             (
                 1,
                 0,
-                make_buf((GRANULE * 2) as usize, &mut rng)
-                    .as_slice()
-                    .to_vec(),
+                make_buf((CHUNK * 2) as usize, &mut rng).as_slice().to_vec(),
             ),
             (
                 2,
-                GRANULE,
-                make_buf((GRANULE * 3 / 2) as usize, &mut rng)
+                CHUNK,
+                make_buf((CHUNK * 3 / 2) as usize, &mut rng)
                     .as_slice()
                     .to_vec(),
             ),
-            // Cross region boundary (region = 4 granules = 32 KiB)
+            // Cross region boundary (region = 32 KiB)
             (
                 0,
-                3 * GRANULE + 2048,
-                make_buf((GRANULE * 2) as usize, &mut rng)
-                    .as_slice()
-                    .to_vec(),
+                3 * CHUNK + 2048,
+                make_buf((CHUNK * 2) as usize, &mut rng).as_slice().to_vec(),
             ),
             (
                 1,
-                3 * GRANULE,
-                make_buf((GRANULE * 2) as usize, &mut rng)
-                    .as_slice()
-                    .to_vec(),
+                3 * CHUNK,
+                make_buf((CHUNK * 2) as usize, &mut rng).as_slice().to_vec(),
             ),
-            // Touch partial final granule on Data(0) and Data(2)
-            (
-                0,
-                10 * GRANULE,
-                make_buf(4096, &mut rng).as_slice().to_vec(),
-            ),
-            (2, 6 * GRANULE, make_buf(2048, &mut rng).as_slice().to_vec()),
+            // Touch partial final tail on Data(0) and Data(2)
+            (0, 10 * CHUNK, make_buf(4096, &mut rng).as_slice().to_vec()),
+            (2, 6 * CHUNK, make_buf(2048, &mut rng).as_slice().to_vec()),
         ];
         let lanes_rc = Rc::new(lanes.clone());
         let wres: Vec<TaskSlot<()>> = (0..3).map(|_| Rc::new(RefCell::new(None))).collect();
@@ -164,7 +154,7 @@ fn verify_step_races_concurrent_writers_clean_and_corrupt_read_only() {
             let vres = vres.clone();
             ex.spawn(async move {
                 let out = loop {
-                    match core.verify_step(1).await {
+                    match core.verify_step(CHUNK).await {
                         Ok(r) if r.progress.done => break Ok(r),
                         Ok(_) => yield_now().await,
                         Err(e) => break Err(format!("{label} clean verify: {e}")),
@@ -190,10 +180,10 @@ fn verify_step_races_concurrent_writers_clean_and_corrupt_read_only() {
         assert!(clean_rep.progress.done);
         assert!(!clean_rep.aborted);
         assert_eq!(
-            clean_rep.mismatched_granules, 0,
+            clean_rep.mismatched_bytes, 0,
             "{label}: clean verify saw mismatch"
         );
-        assert_eq!(clean_rep.clean_granules, total_granules);
+        assert_eq!(clean_rep.clean_bytes, total_bytes);
         assert!(rig.core.verify_report().is_none());
 
         for (v, off, pay) in lanes.drain(..) {
@@ -203,13 +193,13 @@ fn verify_step_races_concurrent_writers_clean_and_corrupt_read_only() {
             let c = rig.core.clone();
             drive(&mut ex, async move { c.settle().await }).unwrap();
         }
-        check_parity(&rig.data, &rig.parity, &data_lens, n_parity, GRANULE, None).unwrap();
+        check_parity(&rig.data, &rig.parity, &data_lens, n_parity, None).unwrap();
 
-        // --- Part B: Silent parity bit flips (including partial final granule!) ---
-        // Corrupt granule 2 on Parity(0) and partial final granule 10 on last parity disk.
+        // --- Part B: Silent parity bit flips (including partial final tail!) ---
+        // Corrupt chunk 2 on Parity(0) and partial final tail at 10*CHUNK on last parity disk.
         let p_last = (n_parity - 1) as usize;
-        rig.parity[0].corrupt_durable(2 * GRANULE + 128, 64, &mut rng);
-        rig.parity[p_last].corrupt_durable(10 * GRANULE + 64, 64, &mut rng);
+        rig.parity[0].corrupt_durable(2 * CHUNK + 128, 64, &mut rng);
+        rig.parity[p_last].corrupt_durable(10 * CHUNK + 64, 64, &mut rng);
 
         // Quiescent strict zero-write check across all disks and counters.
         let stats_before = rig.core.stats();
@@ -225,7 +215,7 @@ fn verify_step_races_concurrent_writers_clean_and_corrupt_read_only() {
             let c = rig.core.clone();
             drive(&mut ex, async move {
                 loop {
-                    let r = c.verify_step(2).await.unwrap();
+                    let r = c.verify_step(CHUNK).await.unwrap();
                     if r.progress.done {
                         return r;
                     }
@@ -233,11 +223,12 @@ fn verify_step_races_concurrent_writers_clean_and_corrupt_read_only() {
             })
         };
         assert_eq!(
-            corrupt_rep.mismatched_granules, 2,
+            corrupt_rep.mismatched_bytes,
+            CHUNK + 4096,
             "{label}: {corrupt_rep:?}"
         );
-        assert_eq!(corrupt_rep.clean_granules, total_granules - 2);
-        assert_eq!(corrupt_rep.mismatches.items, vec![2, 10]);
+        assert_eq!(corrupt_rep.clean_bytes, total_bytes - (CHUNK + 4096));
+        assert_eq!(corrupt_rep.mismatches.items, vec![2 * CHUNK, 10 * CHUNK]);
         assert!(!corrupt_rep.aborted);
         assert!(rig.core.verify_report().is_none());
 
@@ -256,17 +247,16 @@ fn verify_step_races_concurrent_writers_clean_and_corrupt_read_only() {
             assert_eq!(p.durable_snapshot(), *before);
         }
 
-        // Now race `verify_step(1)` against active writers on BOTH clean granules
-        // AND RMW on corrupted granule 2 (GF linear RMW preserves the bit flip!),
-        // while leaving corrupted partial final granule 10 untouched by writers!
-        let g10_before = parity_snaps_before[p_last]
-            [10 * GRANULE as usize..10 * GRANULE as usize + 4096]
-            .to_vec();
+        // Now race `verify_step(CHUNK)` against active writers on BOTH clean chunks
+        // AND RMW on corrupted chunk 2 (GF linear RMW preserves the bit flip!),
+        // while leaving corrupted partial final tail 10 untouched by writers!
+        let g10_before =
+            parity_snaps_before[p_last][10 * CHUNK as usize..10 * CHUNK as usize + 4096].to_vec();
         let race_lanes = Rc::new(vec![
             (0, 0, make_buf(4096, &mut rng).as_slice().to_vec()),
-            (1, 2 * GRANULE, make_buf(4096, &mut rng).as_slice().to_vec()), // RMW on corrupted g2
-            (2, 4 * GRANULE, make_buf(4096, &mut rng).as_slice().to_vec()),
-            (0, 7 * GRANULE, make_buf(4096, &mut rng).as_slice().to_vec()),
+            (1, 2 * CHUNK, make_buf(4096, &mut rng).as_slice().to_vec()), // RMW on corrupted chunk 2
+            (2, 4 * CHUNK, make_buf(4096, &mut rng).as_slice().to_vec()),
+            (0, 7 * CHUNK, make_buf(4096, &mut rng).as_slice().to_vec()),
         ]);
         let rw0: Rc<RefCell<Option<Result<(), String>>>> = Rc::new(RefCell::new(None));
         let rw1: Rc<RefCell<Option<Result<(), String>>>> = Rc::new(RefCell::new(None));
@@ -295,7 +285,7 @@ fn verify_step_races_concurrent_writers_clean_and_corrupt_read_only() {
             let rv = rv.clone();
             ex.spawn(async move {
                 let out = loop {
-                    match core.verify_step(1).await {
+                    match core.verify_step(CHUNK).await {
                         Ok(r) if r.progress.done => break Ok(r),
                         Ok(_) => yield_now().await,
                         Err(e) => break Err(format!("{label} corrupt race verify: {e}")),
@@ -313,8 +303,12 @@ fn verify_step_races_concurrent_writers_clean_and_corrupt_read_only() {
         rw0.borrow_mut().take().unwrap().unwrap();
         rw1.borrow_mut().take().unwrap().unwrap();
         let race_rep = rv.borrow_mut().take().unwrap().unwrap();
-        assert_eq!(race_rep.mismatched_granules, 2, "{label}: {race_rep:?}");
-        assert_eq!(race_rep.mismatches.items, vec![2, 10]);
+        assert_eq!(
+            race_rep.mismatched_bytes,
+            CHUNK + 4096,
+            "{label}: {race_rep:?}"
+        );
+        assert_eq!(race_rep.mismatches.items, vec![2 * CHUNK, 10 * CHUNK]);
 
         for (v, off, pay) in race_lanes.iter() {
             shadow[*v][*off as usize..*off as usize + pay.len()].copy_from_slice(pay);
@@ -324,19 +318,19 @@ fn verify_step_races_concurrent_writers_clean_and_corrupt_read_only() {
             drive(&mut ex, async move { c.settle().await }).unwrap();
         }
         let g10_after = rig.parity[p_last].durable_snapshot()
-            [10 * GRANULE as usize..10 * GRANULE as usize + 4096]
+            [10 * CHUNK as usize..10 * CHUNK as usize + 4096]
             .to_vec();
         assert_eq!(
             g10_after, g10_before,
-            "{label}: racing verify_step modified untouched corrupted parity granule 10"
+            "{label}: racing verify_step modified untouched corrupted parity tail"
         );
 
-        // Scrub now repairs both still-corrupted granules cleanly.
+        // Scrub now repairs both still-corrupted chunks cleanly.
         let scrub_rep = {
             let c = rig.core.clone();
             drive(&mut ex, async move {
                 loop {
-                    let r = c.scrub_step(16).await.unwrap();
+                    let r = c.scrub_step(CHUNK).await.unwrap();
                     if r.progress.done {
                         return r;
                     }
@@ -344,34 +338,36 @@ fn verify_step_races_concurrent_writers_clean_and_corrupt_read_only() {
             })
         };
         assert_eq!(scrub_rep.repaired_parity, 2);
-        check_parity(&rig.data, &rig.parity, &data_lens, n_parity, GRANULE, None).unwrap();
+        check_parity(&rig.data, &rig.parity, &data_lens, n_parity, None).unwrap();
         let c = rig.core.clone();
         let sh = shadow.clone();
-        drive(&mut ex, async move {
-            verify_all(&c, &data_lens, &sh, GRANULE).await
-        })
+        drive(
+            &mut ex,
+            async move { verify_all(&c, &data_lens, &sh).await },
+        )
         .unwrap();
     }
 }
 
 // ============================================================================
-// 3. Direct edge test: mid-sweep cancel_* + overlapping writers at cancelled granule
+// 3. Direct edge test: mid-sweep cancel_* + overlapping writers at cancelled offset
 // ============================================================================
 
 /// Helper: spawn overlapping concurrent writers across surviving vdevs hitting
-/// exact granules `k - 1`, `k`, and a multi-granule range spanning `k - 1..=k + 1`
+/// exact chunks `k - 1`, `k`, and a multi-chunk range spanning `k - 1..=k + 1`
 /// (verifying zero `RangeLockTable` stripe-lock leaks), then settle!
-fn assert_overlapping_writers_free_at_granule(
+fn assert_overlapping_writers_free_at_offset(
     ex: &mut SimExecutor,
     core: &Rc<ArrayCore<SimDev>>,
     shadow: &mut [Vec<u8>],
-    cancelled_cursor: u64,
+    cancelled_cursor_bytes: u64,
     exclude_vdev: Option<usize>,
     rng: &mut ChaCha8Rng,
     what: &str,
 ) {
-    let g_prev = cancelled_cursor.saturating_sub(1);
-    let g_cur = cancelled_cursor;
+    let cancelled_idx = cancelled_cursor_bytes / CHUNK;
+    let g_prev = cancelled_idx.saturating_sub(1);
+    let g_cur = cancelled_idx;
     let survivors: Vec<usize> = (0..shadow.len())
         .filter(|&v| exclude_vdev != Some(v))
         .collect();
@@ -379,12 +375,12 @@ fn assert_overlapping_writers_free_at_granule(
     let v0 = survivors[0];
     let v1 = survivors[1];
 
-    // Two concurrent tasks writing DIFFERENT vdevs at the EXACT same granules
+    // Two concurrent tasks writing DIFFERENT vdevs at the EXACT same offsets
     // (`g_prev`, `g_cur`, and wide `g_prev..=g_cur+1`), so they contend with
     // each other AND any leaked stripe lock on `g_prev` or `g_cur`!
-    let p_prev = make_buf(GRANULE as usize, rng).as_slice().to_vec();
-    let p_cur = make_buf(GRANULE as usize, rng).as_slice().to_vec();
-    let p_wide = make_buf((GRANULE * 3) as usize, rng).as_slice().to_vec();
+    let p_prev = make_buf(CHUNK as usize, rng).as_slice().to_vec();
+    let p_cur = make_buf(CHUNK as usize, rng).as_slice().to_vec();
+    let p_wide = make_buf((CHUNK * 3) as usize, rng).as_slice().to_vec();
 
     let w0: Rc<RefCell<Option<Result<(), String>>>> = Rc::new(RefCell::new(None));
     let w1: Rc<RefCell<Option<Result<(), String>>>> = Rc::new(RefCell::new(None));
@@ -397,12 +393,12 @@ fn assert_overlapping_writers_free_at_granule(
             let out = async {
                 let mut b1 = AlignedBuf::new(a.len());
                 b1.as_mut_slice().copy_from_slice(&a);
-                c.write(v0, g_prev * GRANULE, &b1)
+                c.write(v0, g_prev * CHUNK, &b1)
                     .await
                     .map_err(|e| format!("w0 g_prev: {e}"))?;
                 let mut b2 = AlignedBuf::new(b.len());
                 b2.as_mut_slice().copy_from_slice(&b);
-                c.write(v0, g_cur * GRANULE, &b2)
+                c.write(v0, g_cur * CHUNK, &b2)
                     .await
                     .map_err(|e| format!("w0 g_cur: {e}"))?;
                 Ok::<(), String>(())
@@ -419,7 +415,7 @@ fn assert_overlapping_writers_free_at_granule(
             let mut buf = AlignedBuf::new(w.len());
             buf.as_mut_slice().copy_from_slice(&w);
             let out = c
-                .write(v1, g_prev * GRANULE, &buf)
+                .write(v1, g_prev * CHUNK, &buf)
                 .await
                 .map_err(|e| format!("w1 wide: {e}"));
             *w1.borrow_mut() = Some(out);
@@ -432,33 +428,33 @@ fn assert_overlapping_writers_free_at_granule(
     );
     assert!(
         matches!(outcome, RunOutcome::PredicateMet),
-        "{what}: overlapping writers at cancelled granules [{g_prev}, {g_cur}] stalled ({outcome:?}) — RangeLockTable leak!"
+        "{what}: overlapping writers at cancelled chunks [{g_prev}, {g_cur}] stalled ({outcome:?}) — RangeLockTable leak!"
     );
     w0.borrow_mut().take().unwrap().unwrap();
     w1.borrow_mut().take().unwrap().unwrap();
 
-    shadow[v0][g_prev as usize * GRANULE as usize..(g_prev as usize + 1) * GRANULE as usize]
+    shadow[v0][g_prev as usize * CHUNK as usize..(g_prev as usize + 1) * CHUNK as usize]
         .copy_from_slice(&p_prev);
-    shadow[v0][g_cur as usize * GRANULE as usize..(g_cur as usize + 1) * GRANULE as usize]
+    shadow[v0][g_cur as usize * CHUNK as usize..(g_cur as usize + 1) * CHUNK as usize]
         .copy_from_slice(&p_cur);
-    shadow[v1][g_prev as usize * GRANULE as usize..(g_prev as usize + 3) * GRANULE as usize]
+    shadow[v1][g_prev as usize * CHUNK as usize..(g_prev as usize + 3) * CHUNK as usize]
         .copy_from_slice(&p_wide);
 
     // If a data disk is currently Failed after `cancel_rebuild`, also verify a
     // locked degraded read at `g_prev` and `g_cur` succeeds without hanging!
     if let Some(failed_v) = exclude_vdev {
         for g_idx in [g_prev, g_cur] {
-            let off = g_idx * GRANULE;
+            let off = g_idx * CHUNK;
             let c = core.clone();
             let got = drive(ex, async move {
-                let mut buf = AlignedBuf::new(GRANULE as usize);
+                let mut buf = AlignedBuf::new(CHUNK as usize);
                 c.read(failed_v, off, &mut buf).await.unwrap();
                 buf.as_slice().to_vec()
             });
             assert_eq!(
                 got.as_slice(),
-                &shadow[failed_v][off as usize..off as usize + GRANULE as usize],
-                "{what}: degraded read at cancelled granule {g_idx} diverged"
+                &shadow[failed_v][off as usize..off as usize + CHUNK as usize],
+                "{what}: degraded read at cancelled chunk {g_idx} diverged"
             );
         }
     }
@@ -473,10 +469,10 @@ fn mid_sweep_cancel_verify_scrub_rebuild_frees_range_locks_for_overlapping_write
         "mid_sweep_cancel_verify_scrub_rebuild_frees_range_locks_for_overlapping_writers",
     );
     let seed = _seed.get();
-    let data_lens = [10 * GRANULE, 10 * GRANULE, 10 * GRANULE];
+    let data_lens = [10 * CHUNK, 10 * CHUNK, 10 * CHUNK];
     let n_parity = 2u32;
-    let pc = pcover(&data_lens, GRANULE);
-    let params = RigParams::new(GRANULE, REGION, UUID);
+    let pc = pcover(&data_lens, 512);
+    let params = RigParams::new(REGION, UUID);
     let mut ex = SimExecutor::from_seed(seed);
     let mut rng = substream(seed, "cancel-locks");
 
@@ -484,11 +480,11 @@ fn mid_sweep_cancel_verify_scrub_rebuild_frees_range_locks_for_overlapping_write
         SimRig::build(seed, &data_lens, n_parity, params).await
     })
     .unwrap();
-    let mut shadow = populate_and_settle(&mut ex, &rig.core, &data_lens, GRANULE, &mut rng);
+    let mut shadow = populate_and_settle(&mut ex, &rig.core, &data_lens, CHUNK, &mut rng);
 
     // --- 1. cancel_verify racing active writers ---
     {
-        let bg_pay = make_buf(GRANULE as usize, &mut rng).as_slice().to_vec();
+        let bg_pay = make_buf(CHUNK as usize, &mut rng).as_slice().to_vec();
         let wres: Rc<RefCell<Option<Result<(), String>>>> = Rc::new(RefCell::new(None));
         {
             let c = rig.core.clone();
@@ -497,10 +493,7 @@ fn mid_sweep_cancel_verify_scrub_rebuild_frees_range_locks_for_overlapping_write
             ex.spawn(async move {
                 let mut buf = AlignedBuf::new(p.len());
                 buf.as_mut_slice().copy_from_slice(&p);
-                let out = c
-                    .write(0, 3 * GRANULE, &buf)
-                    .await
-                    .map_err(|e| e.to_string());
+                let out = c.write(0, 3 * CHUNK, &buf).await.map_err(|e| e.to_string());
                 *wres.borrow_mut() = Some(out);
             });
         }
@@ -510,13 +503,13 @@ fn mid_sweep_cancel_verify_scrub_rebuild_frees_range_locks_for_overlapping_write
             let cres = cres.clone();
             ex.spawn(async move {
                 let out = async {
-                    let r1 = c.verify_step(2).await.map_err(|e| e.to_string())?;
-                    assert!(!r1.progress.done && r1.progress.cursor == 2);
+                    let r1 = c.verify_step(2 * CHUNK).await.map_err(|e| e.to_string())?;
+                    assert!(!r1.progress.done && r1.progress.cursor == 2 * CHUNK);
                     yield_now().await;
-                    let r2 = c.verify_step(2).await.map_err(|e| e.to_string())?;
-                    assert!(!r2.progress.done && r2.progress.cursor == 4);
+                    let r2 = c.verify_step(2 * CHUNK).await.map_err(|e| e.to_string())?;
+                    assert!(!r2.progress.done && r2.progress.cursor == 4 * CHUNK);
                     let rep = c.cancel_verify().expect("active verify cancelled");
-                    assert!(rep.aborted && !rep.progress.done && rep.progress.cursor == 4);
+                    assert!(rep.aborted && !rep.progress.done && rep.progress.cursor == 4 * CHUNK);
                     assert!(c.verify_report().is_none() && c.cancel_verify().is_none());
                     Ok::<u64, String>(rep.progress.cursor)
                 }
@@ -534,9 +527,9 @@ fn mid_sweep_cancel_verify_scrub_rebuild_frees_range_locks_for_overlapping_write
         ));
         wres.borrow_mut().take().unwrap().unwrap();
         let cursor = cres.borrow_mut().take().unwrap().unwrap();
-        shadow[0][3 * GRANULE as usize..4 * GRANULE as usize].copy_from_slice(&bg_pay);
+        shadow[0][3 * CHUNK as usize..4 * CHUNK as usize].copy_from_slice(&bg_pay);
 
-        assert_overlapping_writers_free_at_granule(
+        assert_overlapping_writers_free_at_offset(
             &mut ex,
             &rig.core,
             &mut shadow,
@@ -548,13 +541,13 @@ fn mid_sweep_cancel_verify_scrub_rebuild_frees_range_locks_for_overlapping_write
 
         // Fresh verify starts cleanly from cursor 0 and finishes clean.
         let c = rig.core.clone();
-        let rep = drive(&mut ex, async move { c.verify_step(100).await }).unwrap();
-        assert!(rep.progress.done && !rep.aborted && rep.mismatched_granules == 0);
+        let rep = drive(&mut ex, async move { c.verify_step(100 * CHUNK).await }).unwrap();
+        assert!(rep.progress.done && !rep.aborted && rep.mismatched_bytes == 0);
     }
 
     // --- 2. cancel_scrub racing active writers ---
     {
-        let bg_pay = make_buf(GRANULE as usize, &mut rng).as_slice().to_vec();
+        let bg_pay = make_buf(CHUNK as usize, &mut rng).as_slice().to_vec();
         let wres: Rc<RefCell<Option<Result<(), String>>>> = Rc::new(RefCell::new(None));
         {
             let c = rig.core.clone();
@@ -563,10 +556,7 @@ fn mid_sweep_cancel_verify_scrub_rebuild_frees_range_locks_for_overlapping_write
             ex.spawn(async move {
                 let mut buf = AlignedBuf::new(p.len());
                 buf.as_mut_slice().copy_from_slice(&p);
-                let out = c
-                    .write(1, 5 * GRANULE, &buf)
-                    .await
-                    .map_err(|e| e.to_string());
+                let out = c.write(1, 5 * CHUNK, &buf).await.map_err(|e| e.to_string());
                 *wres.borrow_mut() = Some(out);
             });
         }
@@ -576,17 +566,21 @@ fn mid_sweep_cancel_verify_scrub_rebuild_frees_range_locks_for_overlapping_write
             let cres = cres.clone();
             ex.spawn(async move {
                 let out = async {
-                    let r1 = c.scrub_step(3).await.map_err(|e| e.to_string())?;
+                    let r1 = c.scrub_step(3 * CHUNK).await.map_err(|e| e.to_string())?;
                     assert!(
-                        !r1.progress.done && r1.progress.cursor == 3 && r1.repaired_parity == 0
+                        !r1.progress.done
+                            && r1.progress.cursor == 3 * CHUNK
+                            && r1.repaired_parity == 0
                     );
                     yield_now().await;
-                    let r2 = c.scrub_step(2).await.map_err(|e| e.to_string())?;
+                    let r2 = c.scrub_step(2 * CHUNK).await.map_err(|e| e.to_string())?;
                     assert!(
-                        !r2.progress.done && r2.progress.cursor == 5 && r2.repaired_parity == 0
+                        !r2.progress.done
+                            && r2.progress.cursor == 5 * CHUNK
+                            && r2.repaired_parity == 0
                     );
                     let rep = c.cancel_scrub().expect("active scrub cancelled");
-                    assert!(rep.aborted && !rep.progress.done && rep.progress.cursor == 5);
+                    assert!(rep.aborted && !rep.progress.done && rep.progress.cursor == 5 * CHUNK);
                     assert!(c.scrub_report().is_none() && c.cancel_scrub().is_none());
                     Ok::<u64, String>(rep.progress.cursor)
                 }
@@ -604,9 +598,9 @@ fn mid_sweep_cancel_verify_scrub_rebuild_frees_range_locks_for_overlapping_write
         ));
         wres.borrow_mut().take().unwrap().unwrap();
         let cursor = cres.borrow_mut().take().unwrap().unwrap();
-        shadow[1][5 * GRANULE as usize..6 * GRANULE as usize].copy_from_slice(&bg_pay);
+        shadow[1][5 * CHUNK as usize..6 * CHUNK as usize].copy_from_slice(&bg_pay);
 
-        assert_overlapping_writers_free_at_granule(
+        assert_overlapping_writers_free_at_offset(
             &mut ex,
             &rig.core,
             &mut shadow,
@@ -618,7 +612,7 @@ fn mid_sweep_cancel_verify_scrub_rebuild_frees_range_locks_for_overlapping_write
 
         // Fresh scrub starts cleanly from cursor 0 and finishes clean.
         let c = rig.core.clone();
-        let rep = drive(&mut ex, async move { c.scrub_step(100).await }).unwrap();
+        let rep = drive(&mut ex, async move { c.scrub_step(100 * CHUNK).await }).unwrap();
         assert!(rep.progress.done && !rep.aborted && rep.repaired_parity == 0);
     }
 
@@ -648,7 +642,7 @@ fn mid_sweep_cancel_verify_scrub_rebuild_frees_range_locks_for_overlapping_write
         assert_eq!(health_for(&rig.core, target), DiskHealth::Rebuilding);
 
         let bg_v = if target == DiskRef::Data(1) { 0 } else { 2 };
-        let bg_pay = make_buf(GRANULE as usize, &mut rng).as_slice().to_vec();
+        let bg_pay = make_buf(CHUNK as usize, &mut rng).as_slice().to_vec();
         let wres: Rc<RefCell<Option<Result<(), String>>>> = Rc::new(RefCell::new(None));
         {
             let c = rig.core.clone();
@@ -658,7 +652,7 @@ fn mid_sweep_cancel_verify_scrub_rebuild_frees_range_locks_for_overlapping_write
                 let mut buf = AlignedBuf::new(p.len());
                 buf.as_mut_slice().copy_from_slice(&p);
                 let out = c
-                    .write(bg_v, 4 * GRANULE, &buf)
+                    .write(bg_v, 4 * CHUNK, &buf)
                     .await
                     .map_err(|e| e.to_string());
                 *wres.borrow_mut() = Some(out);
@@ -670,14 +664,14 @@ fn mid_sweep_cancel_verify_scrub_rebuild_frees_range_locks_for_overlapping_write
             let cres = cres.clone();
             ex.spawn(async move {
                 let out = async {
-                    let r1 = c.rebuild_step(2).await.map_err(|e| e.to_string())?;
-                    assert!(!r1.progress.done && r1.progress.cursor == 2);
+                    let r1 = c.rebuild_step(2 * CHUNK).await.map_err(|e| e.to_string())?;
+                    assert!(!r1.progress.done && r1.progress.cursor == 2 * CHUNK);
                     yield_now().await;
-                    let r2 = c.rebuild_step(2).await.map_err(|e| e.to_string())?;
-                    assert!(!r2.progress.done && r2.progress.cursor == 4);
+                    let r2 = c.rebuild_step(2 * CHUNK).await.map_err(|e| e.to_string())?;
+                    assert!(!r2.progress.done && r2.progress.cursor == 4 * CHUNK);
                     let rep = c.cancel_rebuild().expect("active rebuild cancelled");
                     assert_eq!(rep.target, target);
-                    assert!(!rep.progress.done && rep.progress.cursor == 4);
+                    assert!(!rep.progress.done && rep.progress.cursor == 4 * CHUNK);
                     assert!(c.rebuild_report().is_none() && c.cancel_rebuild().is_none());
                     Ok::<u64, String>(rep.progress.cursor)
                 }
@@ -695,7 +689,7 @@ fn mid_sweep_cancel_verify_scrub_rebuild_frees_range_locks_for_overlapping_write
         ));
         wres.borrow_mut().take().unwrap().unwrap();
         let cursor = cres.borrow_mut().take().unwrap().unwrap();
-        shadow[bg_v][4 * GRANULE as usize..5 * GRANULE as usize].copy_from_slice(&bg_pay);
+        shadow[bg_v][4 * CHUNK as usize..5 * CHUNK as usize].copy_from_slice(&bg_pay);
 
         assert_eq!(health_for(&rig.core, target), DiskHealth::Failed);
         assert_eq!(rig.core.stats().disks_failed, failed_before);
@@ -704,7 +698,7 @@ fn mid_sweep_cancel_verify_scrub_rebuild_frees_range_locks_for_overlapping_write
             DiskRef::Data(i) => Some(i as usize),
             DiskRef::Parity(_) => None,
         };
-        assert_overlapping_writers_free_at_granule(
+        assert_overlapping_writers_free_at_offset(
             &mut ex,
             &rig.core,
             &mut shadow,
@@ -741,7 +735,7 @@ fn mid_sweep_cancel_verify_scrub_rebuild_frees_range_locks_for_overlapping_write
         }
         {
             let c = rig.core.clone();
-            let rep = drive(&mut ex, async move { c.rebuild_step(100).await }).unwrap();
+            let rep = drive(&mut ex, async move { c.rebuild_step(100 * CHUNK).await }).unwrap();
             assert!(rep.progress.done);
         }
         {
@@ -751,11 +745,12 @@ fn mid_sweep_cancel_verify_scrub_rebuild_frees_range_locks_for_overlapping_write
         assert_eq!(health_for(&rig.core, target), DiskHealth::Healthy);
     }
 
-    check_parity(&rig.data, &rig.parity, &data_lens, n_parity, GRANULE, None).unwrap();
+    check_parity(&rig.data, &rig.parity, &data_lens, n_parity, None).unwrap();
     let c = rig.core.clone();
-    drive(&mut ex, async move {
-        verify_all(&c, &data_lens, &shadow, GRANULE).await
-    })
+    drive(
+        &mut ex,
+        async move { verify_all(&c, &data_lens, &shadow).await },
+    )
     .unwrap();
 }
 
@@ -771,12 +766,12 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
     {
         let seed = _seed.derived(0);
         // Mixed atomic units (512 on Data(0)/Parity(1), 4096 on Data(1)/Data(2)/Parity(0))
-        // and ragged partial final granule on Data(1) (9.5 granules = 76 KiB -> 10 granules).
-        let data_lens = [12 * GRANULE, 9 * GRANULE + 4096, 8 * GRANULE];
+        // and ragged partial final tail on Data(1) (76 KiB).
+        let data_lens = [12 * CHUNK, 9 * CHUNK + 4096, 8 * CHUNK];
         let data_au = [512u32, 4096, 4096];
         let parity_au = [4096u32, 512];
         let n_parity = 2u32;
-        let pc = pcover(&data_lens, GRANULE);
+        let pc = pcover(&data_lens, 4096);
         let plen = parity_dev_len(pc, REGION);
         let mut ex = SimExecutor::from_seed(seed);
         let mut rng = substream(seed, "2crash-data");
@@ -787,7 +782,7 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
                            intent_devs: Vec<SimDev>,
                            fresh: bool|
          -> SimRig {
-            let layout = ArrayLayout::new(GRANULE, REGION, 3, n_parity).unwrap();
+            let layout = ArrayLayout::new(REGION, 3, n_parity).unwrap();
             let mut intents = Vec::with_capacity(2);
             for idev in &intent_devs {
                 let i_cl = idev.clone();
@@ -827,13 +822,12 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
             .map(|j| SimDev::new(ilen, substream(seed, &format!("2cd-i{j}"))))
             .collect();
         let mut rig = build_mixed(&mut ex, init_data, init_parity, init_intents, true);
-        let mut shadow = populate_and_settle(&mut ex, &rig.core, &data_lens, GRANULE, &mut rng);
+        let mut shadow = populate_and_settle(&mut ex, &rig.core, &data_lens, CHUNK, &mut rng);
 
         let target = DiskRef::Data(1);
-        let total = data_lens[1].div_ceil(GRANULE); // 10 granules (last is 4 KiB partial)
-        assert_eq!(total, 10);
-        let ckpt1 = 3u64;
-        let ckpt2 = 7u64;
+        let total = data_lens[1]; // 76 KiB (last 4 KiB partial)
+        let ckpt1 = 3 * CHUNK;
+        let ckpt2 = 7 * CHUNK;
 
         rig.data[1].kill();
         rig.core.fail_disk(target);
@@ -852,7 +846,7 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
         }
         {
             let pay = make_buf(4096, &mut rng);
-            let off = 4 * GRANULE;
+            let off = 4 * CHUNK;
             shadow[0][off as usize..off as usize + 4096].copy_from_slice(pay.as_slice());
             let c = rig.core.clone();
             drive(&mut ex, async move {
@@ -873,16 +867,16 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
             new_part_uuid: ferraid_core::meta::PayloadPartUuid::from_bytes([0x22; 16]).unwrap(),
             new_meta_part_uuid: None,
             new_intent_part_uuid: None,
-            cursor_granule: ckpt1,
+            cursor_bytes: ckpt1,
             parity_epoch: 0,
         };
         let dec1 = RebuildState::decode_page(&state1.encode_page()).unwrap();
 
-        // Advance 2 unflushed granules past ckpt1, then POWER CUT #1!
+        // Advance 2 unflushed chunks past ckpt1, then POWER CUT #1!
         {
             let c = rig.core.clone();
-            let extra = drive(&mut ex, async move { c.rebuild_step(2).await }).unwrap();
-            assert_eq!(extra.progress.cursor, ckpt1 + 2);
+            let extra = drive(&mut ex, async move { c.rebuild_step(2 * CHUNK).await }).unwrap();
+            assert_eq!(extra.progress.cursor, ckpt1 + 2 * CHUNK);
             assert!(!extra.progress.done);
         }
         for d in rig.data.iter().chain(&rig.parity).chain(&rig.intents) {
@@ -900,26 +894,22 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
         );
         rig.core.mark_absent(target);
         let dirty_1: Vec<u64> = rig.core.dirty_region_union().ones().collect();
-        let (cursor_1, recompute_1) = match compute_resume_plan(
-            &dec1,
-            MemberRole::Data,
-            true,
-            0,
-            Some(&dirty_1),
-            REGION / GRANULE,
-        ) {
-            RebuildResumeDecision::ResumeAt(c) => (c, Vec::new()),
-            RebuildResumeDecision::RecomputeRegionsThenResume {
-                regions,
-                cursor_granule,
-            } => (cursor_granule, regions),
-            other => panic!("expected ResumeAt/RecomputeRegionsThenResume({ckpt1}), got {other:?}"),
-        };
+        let (cursor_1, recompute_1) =
+            match compute_resume_plan(&dec1, MemberRole::Data, true, 0, Some(&dirty_1), REGION) {
+                RebuildResumeDecision::ResumeAt(c) => (c, Vec::new()),
+                RebuildResumeDecision::RecomputeRegionsThenResume {
+                    regions,
+                    cursor_bytes,
+                } => (cursor_bytes, regions),
+                other => {
+                    panic!("expected ResumeAt/RecomputeRegionsThenResume({ckpt1}), got {other:?}")
+                }
+            };
         assert_eq!(cursor_1, ckpt1);
         {
             let c = rig.core.clone();
             let rec = drive(&mut ex, async move { c.recover().await }).unwrap();
-            assert_eq!(rec.unrecoverable_granules, 0);
+            assert_eq!(rec.unrecoverable_bytes, 0);
         }
         {
             let err = rig
@@ -955,7 +945,7 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
         }
         {
             let pay = make_buf(4096, &mut rng);
-            let off = 2 * GRANULE;
+            let off = 2 * CHUNK;
             shadow[2][off as usize..off as usize + 4096].copy_from_slice(pay.as_slice());
             let c = rig.core.clone();
             drive(&mut ex, async move {
@@ -969,16 +959,16 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
         }
         assert_eq!(spare.volatile_sector_count(), 0);
         let state2 = RebuildState {
-            cursor_granule: ckpt2,
+            cursor_bytes: ckpt2,
             ..state1
         };
         let dec2 = RebuildState::decode_page(&state2.encode_page()).unwrap();
 
-        // Advance 1 unflushed granule past ckpt2, then POWER CUT #2 (reordered)!
+        // Advance 1 unflushed chunk past ckpt2, then POWER CUT #2 (reordered)!
         {
             let c = rig.core.clone();
-            let extra = drive(&mut ex, async move { c.rebuild_step(1).await }).unwrap();
-            assert_eq!(extra.progress.cursor, ckpt2 + 1);
+            let extra = drive(&mut ex, async move { c.rebuild_step(CHUNK).await }).unwrap();
+            assert_eq!(extra.progress.cursor, ckpt2 + CHUNK);
             assert!(!extra.progress.done);
         }
         for d in rig.data.iter().chain(&rig.parity).chain(&rig.intents) {
@@ -995,26 +985,22 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
         );
         rig.core.mark_absent(target);
         let dirty_2: Vec<u64> = rig.core.dirty_region_union().ones().collect();
-        let (cursor_2, recompute_2) = match compute_resume_plan(
-            &dec2,
-            MemberRole::Data,
-            true,
-            0,
-            Some(&dirty_2),
-            REGION / GRANULE,
-        ) {
-            RebuildResumeDecision::ResumeAt(c) => (c, Vec::new()),
-            RebuildResumeDecision::RecomputeRegionsThenResume {
-                regions,
-                cursor_granule,
-            } => (cursor_granule, regions),
-            other => panic!("expected ResumeAt/RecomputeRegionsThenResume({ckpt2}), got {other:?}"),
-        };
+        let (cursor_2, recompute_2) =
+            match compute_resume_plan(&dec2, MemberRole::Data, true, 0, Some(&dirty_2), REGION) {
+                RebuildResumeDecision::ResumeAt(c) => (c, Vec::new()),
+                RebuildResumeDecision::RecomputeRegionsThenResume {
+                    regions,
+                    cursor_bytes,
+                } => (cursor_bytes, regions),
+                other => {
+                    panic!("expected ResumeAt/RecomputeRegionsThenResume({ckpt2}), got {other:?}")
+                }
+            };
         assert_eq!(cursor_2, ckpt2);
         {
             let c = rig.core.clone();
             let rec = drive(&mut ex, async move { c.recover().await }).unwrap();
-            assert_eq!(rec.unrecoverable_granules, 0);
+            assert_eq!(rec.unrecoverable_bytes, 0);
         }
         rig.core
             .replace_disk_at_cursor(target, spare.clone(), None, cursor_2)
@@ -1030,7 +1016,7 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
         assert_eq!(rig.core.rebuild_report().unwrap().progress.cursor, cursor_2);
 
         // --- Leg 3: finish cursor_2..total racing concurrent writers on Data(0) & Data(2) ---
-        let writes_before = metrics_for(&rig.core, target).dev_writes;
+        let write_bytes_before = metrics_for(&rig.core, target).dev_write_bytes;
         let pay0 = make_buf(4096, &mut rng).as_slice().to_vec();
         let pay2 = make_buf(4096, &mut rng).as_slice().to_vec();
         let wres: Rc<RefCell<Option<Result<(), String>>>> = Rc::new(RefCell::new(None));
@@ -1043,12 +1029,12 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
                 let out = async {
                     let mut b0 = AlignedBuf::new(p0.len());
                     b0.as_mut_slice().copy_from_slice(&p0);
-                    c.write(0, 8 * GRANULE, &b0)
+                    c.write(0, 8 * CHUNK, &b0)
                         .await
                         .map_err(|e| e.to_string())?;
                     let mut b2 = AlignedBuf::new(p2.len());
                     b2.as_mut_slice().copy_from_slice(&p2);
-                    c.write(2, 6 * GRANULE, &b2)
+                    c.write(2, 6 * CHUNK, &b2)
                         .await
                         .map_err(|e| e.to_string())?;
                     Ok::<(), String>(())
@@ -1063,7 +1049,7 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
             let rres = rres.clone();
             ex.spawn(async move {
                 let out = loop {
-                    match c.rebuild_step(1).await {
+                    match c.rebuild_step(CHUNK).await {
                         Ok(p) if p.progress.done => break Ok(()),
                         Ok(_) => yield_now().await,
                         Err(e) => break Err(e.to_string()),
@@ -1082,14 +1068,14 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
         ));
         wres.borrow_mut().take().unwrap().unwrap();
         rres.borrow_mut().take().unwrap().unwrap();
-        shadow[0][8 * GRANULE as usize..8 * GRANULE as usize + 4096].copy_from_slice(&pay0);
-        shadow[2][6 * GRANULE as usize..6 * GRANULE as usize + 4096].copy_from_slice(&pay2);
+        shadow[0][8 * CHUNK as usize..8 * CHUNK as usize + 4096].copy_from_slice(&pay0);
+        shadow[2][6 * CHUNK as usize..6 * CHUNK as usize + 4096].copy_from_slice(&pay2);
 
-        let writes_after = metrics_for(&rig.core, target).dev_writes;
+        let write_bytes_after = metrics_for(&rig.core, target).dev_write_bytes;
         assert_eq!(
-            writes_after - writes_before,
+            write_bytes_after - write_bytes_before,
             total - cursor_2,
-            "Leg 3 must write only the remaining granules cursor_2..total"
+            "Leg 3 must write only the remaining bytes cursor_2..total"
         );
         assert_eq!(health_for(&rig.core, target), DiskHealth::Healthy);
         assert!(rig.core.rebuild_report().is_none());
@@ -1098,23 +1084,24 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
             let c = rig.core.clone();
             drive(&mut ex, async move { c.settle().await }).unwrap();
         }
-        check_parity(&rig.data, &rig.parity, &data_lens, n_parity, GRANULE, None).unwrap();
+        check_parity(&rig.data, &rig.parity, &data_lens, n_parity, None).unwrap();
         let c = rig.core.clone();
-        drive(&mut ex, async move {
-            verify_all(&c, &data_lens, &shadow, GRANULE).await
-        })
+        drive(
+            &mut ex,
+            async move { verify_all(&c, &data_lens, &shadow).await },
+        )
         .unwrap();
     }
 
     // --- Case B: Parity(0) 2-crash checkpoint resume on BOTH P = 2 (RS) and P = 1 (XOR) ---
     for (idx, n_parity) in [2u32, 1u32].into_iter().enumerate() {
         let seed = _seed.derived(1 + idx as u64);
-        let data_lens = [10 * GRANULE + 2048, 7 * GRANULE, 6 * GRANULE];
-        let pc = pcover(&data_lens, GRANULE);
-        let total = pc.div_ceil(GRANULE); // 11 granules (partial final granule)
-        let ckpt1 = 4u64;
-        let ckpt2 = 8u64;
-        let params = RigParams::new(GRANULE, REGION, UUID);
+        let data_lens = [10 * CHUNK + 2048, 7 * CHUNK, 6 * CHUNK];
+        let pc = pcover(&data_lens, 512);
+        let total = pc; // 82 KiB (partial final tail)
+        let ckpt1 = 4 * CHUNK;
+        let ckpt2 = 8 * CHUNK;
+        let params = RigParams::new(REGION, UUID);
         let mut ex = SimExecutor::from_seed(seed);
         let mut rng = substream(seed, &format!("2crash-par-p{n_parity}"));
 
@@ -1122,7 +1109,7 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
             SimRig::build(seed, &data_lens, n_parity, params).await
         })
         .unwrap();
-        let mut shadow = populate_and_settle(&mut ex, &rig.core, &data_lens, GRANULE, &mut rng);
+        let mut shadow = populate_and_settle(&mut ex, &rig.core, &data_lens, CHUNK, &mut rng);
 
         let target = DiskRef::Parity(0);
         rig.parity[0].kill();
@@ -1153,7 +1140,7 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
                                   data: Vec<SimDev>,
                                   parity: Vec<SimDev>,
                                   intent_devs: Vec<SimDev>| {
-            let layout = ArrayLayout::new(GRANULE, REGION, 3, n_parity).unwrap();
+            let layout = ArrayLayout::new(REGION, 3, n_parity).unwrap();
             let d_inits = data_inits(data.clone());
             let mut p_inits = Vec::with_capacity(n_parity as usize);
             p_inits.push(ParityMemberInit::Failed {
@@ -1193,7 +1180,7 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
         {
             // Live write inside ALREADY-rebuilt range (< ckpt1) flushed through Rebuilding parity!
             let pay = make_buf(4096, &mut rng);
-            let off = GRANULE;
+            let off = CHUNK;
             shadow[0][off as usize..off as usize + 4096].copy_from_slice(pay.as_slice());
             let c = rig.core.clone();
             drive(&mut ex, async move {
@@ -1207,7 +1194,7 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
         }
         {
             let c = rig.core.clone();
-            let _ = drive(&mut ex, async move { c.rebuild_step(1).await }).unwrap();
+            let _ = drive(&mut ex, async move { c.rebuild_step(CHUNK).await }).unwrap();
         }
         power_cut_all(&rig);
 
@@ -1222,7 +1209,7 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
         {
             let c = rig.core.clone();
             let rec = drive(&mut ex, async move { c.recover().await }).unwrap();
-            assert_eq!(rec.unrecoverable_granules, 0);
+            assert_eq!(rec.unrecoverable_bytes, 0);
         }
         {
             let sp = spare_int.clone();
@@ -1244,7 +1231,7 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
         }
         {
             let pay = make_buf(4096, &mut rng);
-            let off = 5 * GRANULE;
+            let off = 5 * CHUNK;
             shadow[1][off as usize..off as usize + 4096].copy_from_slice(pay.as_slice());
             let c = rig.core.clone();
             drive(&mut ex, async move {
@@ -1258,7 +1245,7 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
         }
         {
             let c = rig.core.clone();
-            let _ = drive(&mut ex, async move { c.rebuild_step(1).await }).unwrap();
+            let _ = drive(&mut ex, async move { c.rebuild_step(CHUNK).await }).unwrap();
         }
         for d in rig.data.iter().chain(&rig.parity).chain(&rig.intents) {
             d.power_cut_reordered(&mut rng);
@@ -1275,7 +1262,7 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
         {
             let c = rig.core.clone();
             let rec = drive(&mut ex, async move { c.recover().await }).unwrap();
-            assert_eq!(rec.unrecoverable_granules, 0);
+            assert_eq!(rec.unrecoverable_bytes, 0);
         }
         {
             let sp = spare_int.clone();
@@ -1287,12 +1274,12 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
                 .replace_disk_at_cursor(target, spare_p.clone(), Some(ilog), ckpt2)
                 .unwrap();
         }
-        let writes_before = metrics_for(&rig.core, target).dev_writes;
+        let write_bytes_before = metrics_for(&rig.core, target).dev_write_bytes;
         {
             let c = rig.core.clone();
             let rep = drive(&mut ex, async move {
                 loop {
-                    let r = c.rebuild_step(2).await.unwrap();
+                    let r = c.rebuild_step(2 * CHUNK).await.unwrap();
                     if r.progress.done {
                         return r;
                     }
@@ -1300,22 +1287,23 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
             });
             assert_eq!(rep.progress.cursor, total);
         }
-        let writes_after = metrics_for(&rig.core, target).dev_writes;
+        let write_bytes_after = metrics_for(&rig.core, target).dev_write_bytes;
         assert_eq!(
-            writes_after - writes_before,
+            write_bytes_after - write_bytes_before,
             total - ckpt2,
-            "P={n_parity}: Leg 3 must only write remaining granules ckpt2..total"
+            "P={n_parity}: Leg 3 must only write remaining bytes ckpt2..total"
         );
         assert_eq!(health_for(&rig.core, target), DiskHealth::Healthy);
         {
             let c = rig.core.clone();
             drive(&mut ex, async move { c.settle().await }).unwrap();
         }
-        check_parity(&rig.data, &rig.parity, &data_lens, n_parity, GRANULE, None).unwrap();
+        check_parity(&rig.data, &rig.parity, &data_lens, n_parity, None).unwrap();
         let c = rig.core.clone();
-        drive(&mut ex, async move {
-            verify_all(&c, &data_lens, &shadow, GRANULE).await
-        })
+        drive(
+            &mut ex,
+            async move { verify_all(&c, &data_lens, &shadow).await },
+        )
         .unwrap();
     }
 }

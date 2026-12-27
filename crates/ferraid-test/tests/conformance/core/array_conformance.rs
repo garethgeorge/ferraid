@@ -234,7 +234,7 @@ fn array_unclean_restart_recovers() {
     let rig = ArrayRig::create_mb(&[128, 128], 1).expect("create rig");
     let binary = ferraid_binary().expect("locate/build ferraid binary");
 
-    const MARK_OFF: u64 = 8 * 1024 * 1024; // 8 MiB (granule-aligned)
+    const MARK_OFF: u64 = 8 * 1024 * 1024; // 8 MiB (4 KiB-aligned)
     const MARK_LEN: usize = 1024 * 1024; // 1 MiB
     let marker: Vec<u8> = (0..MARK_LEN).map(|i| (i as u8) ^ 0x5A).collect();
 
@@ -402,7 +402,7 @@ fn array_replace_healthy_member_rejected() {
 fn array_replace_while_rebuilding_rejected() {
     env_logger::try_init().ok();
 
-    // d1 is 256 MiB so its rebuild (4096 granules of real IO) comfortably
+    // d1 is 256 MiB so its rebuild (256 MiB of real IO) comfortably
     // outlives the immediate second replace attempt below.
     let rig = ArrayRig::create_mb(&[64, 256], 1).expect("create rig");
     let spare1 = rig.make_spare(1).expect("make spare1");
@@ -534,7 +534,7 @@ fn array_reattach_failed_member() {
         let summary = handle.scrub().expect("scrub after reattach");
         assert!(
             summary.scrub_report().unwrap().progress.total > 0,
-            "scrub covered no granules"
+            "scrub covered no bytes"
         );
         handle.stop().expect("clean stop");
     }
@@ -678,7 +678,7 @@ fn wait_rebuild_in_flight(sock: &Path, timeout: Duration) -> Result<()> {
         let info = rpc_status(sock).context("status during rebuild")?;
         match info.status.op(OpKind::Rebuild) {
             Some(rb) if rb.progress().cursor > 0 => return Ok(()),
-            Some(_) => {} // accepted, no granule rebuilt yet — keep polling
+            Some(_) => {} // accepted, no bytes rebuilt yet — keep polling
             None => {
                 if let Some(last) = info.status.last_job(OpKind::Rebuild) {
                     if last.ok() {
@@ -700,8 +700,8 @@ fn wait_rebuild_in_flight(sock: &Path, timeout: Duration) -> Result<()> {
     }
 }
 
-const G1_MARK_OFF: u64 = 8 * 1024 * 1024; // 8 MiB (granule-aligned, region 0)
-const G1_MARK_LEN: usize = 256 * 1024; // 256 KiB (4 granules)
+const G1_MARK_OFF: u64 = 8 * 1024 * 1024; // 8 MiB (4 KiB-aligned, region 0)
+const G1_MARK_LEN: usize = 256 * 1024; // 256 KiB
 
 /// Group 1, parity leg. The choreographed crash-safety path, end to end:
 ///
@@ -847,7 +847,7 @@ fn array_kill9_mid_parity_rebuild_recovers() {
     // is consistent with the data).
     let scrub = handle.scrub().expect("scrub after re-replace");
     let rep = scrub.scrub_report().unwrap();
-    assert!(rep.progress.total > 0, "scrub covered no granules");
+    assert!(rep.progress.total > 0, "scrub covered no bytes");
     assert_eq!(
         rep.repaired_parity, 0,
         "re-replaced parity must scrub clean"
@@ -1251,8 +1251,8 @@ fn array_missing_ok_member_rejected() {
     handle.stop().expect("clean stop #2");
 }
 
-const G2_MARK_OFF: u64 = 4 * 1024 * 1024; // 4 MiB (granule-aligned, region 0)
-const G2_MARK_LEN: usize = 128 * 1024; // 128 KiB (2 granules)
+const G2_MARK_OFF: u64 = 4 * 1024 * 1024; // 4 MiB (4 KiB-aligned, region 0)
+const G2_MARK_LEN: usize = 128 * 1024; // 128 KiB
 
 /// Group 2(b): a missing FAILED parity member is represented as `dev: None`
 /// (no sparse stand-in file).
@@ -1347,7 +1347,7 @@ fn array_missing_failed_parity_standin() {
         let scrub = handle.scrub().expect("scrub after replace");
         assert!(
             scrub.scrub_report().unwrap().progress.total > 0,
-            "scrub covered no granules"
+            "scrub covered no bytes"
         );
         assert_eq!(
             read_marker_flushed(&vdev0, G2_MARK_OFF, G2_MARK_LEN)

@@ -31,7 +31,7 @@ use std::fmt::Write as _;
 use std::io::IsTerminal;
 use std::time::Instant;
 
-use ferraid_core::array::Progress;
+use ferraid_core::array::{OpUnit, Progress};
 use ferraid_proto::telemetry::RateWindow;
 
 // ---- Color & ASCII fallback discipline -------------------------------------
@@ -356,30 +356,24 @@ impl ProgressReporter {
                 tail.push_str(&format!("   ETA {}", human_duration_ms(eta)));
             }
         }
+        let progress_text = match p.unit {
+            OpUnit::Bytes => format!("{}/{}", human_bytes(p.cursor), human_bytes(p.total)),
+            OpUnit::Regions => format!("{}/{} {}", p.cursor, p.total, p.unit.name()),
+        };
         if self.tty {
             use std::io::Write;
             print!(
-                "\r\x1b[K{} {:>3}% {} {}/{} {}{}",
+                "\r\x1b[K{} {:>3}% {} {}{}",
                 self.label,
                 p.pct(),
                 progress_bar(p.pct(), 22, self.style),
-                p.cursor,
-                p.total,
-                p.unit.name(),
+                progress_text,
                 tail
             );
             let _ = std::io::stdout().flush();
             self.wrote_line = true;
         } else {
-            println!(
-                "{}: {}/{} {} ({}%){}",
-                self.label,
-                p.cursor,
-                p.total,
-                p.unit.name(),
-                p.pct(),
-                tail
-            );
+            println!("{}: {} ({}%){}", self.label, progress_text, p.pct(), tail);
         }
     }
 

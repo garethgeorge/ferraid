@@ -131,7 +131,6 @@ fn create_gpt_fixture(name: &str) -> PoolFixture {
         name,
         &[d0.clone(), d1.clone()],
         std::slice::from_ref(&p0),
-        4096,
         64 << 10,
         &CreateOptions {
             host_config_dir: Some(pools_dir.clone()),
@@ -257,8 +256,8 @@ fn verify_scrub_telemetry_events_and_heartbeat() {
     assert_eq!(vs.terminal, JobTerminalState::Succeeded);
     let vrep = vs.verify_report().unwrap();
     assert!(!vrep.aborted);
-    assert_eq!(vrep.mismatched_granules, 0);
-    assert!(vrep.clean_granules > 0);
+    assert_eq!(vrep.mismatched_bytes, 0);
+    assert!(vrep.clean_bytes > 0);
 
     // Run full scrub sweep too.
     let sop = boot.handle.scrub_or_verify(false).unwrap();

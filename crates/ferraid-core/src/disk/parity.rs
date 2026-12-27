@@ -529,8 +529,8 @@ impl<D: BlockDev> ParityDiskManager<D> {
         update_metrics(&self.metrics, f);
     }
 
-    pub(crate) fn note_reconstructed(&self) {
-        self.bump(|m| m.reconstructed_granules += 1);
+    pub(crate) fn note_reconstructed(&self, bytes: u64) {
+        self.bump(|m| m.reconstructed_bytes = m.reconstructed_bytes.saturating_add(bytes));
     }
 
     /// Mark this parity disk `Failed` and atomically drop BOTH `dev` and
@@ -905,7 +905,7 @@ impl<D: BlockDev> ParityDiskManager<D> {
         }
     }
 
-    /// Write a reconstructed granule onto a strictly `Rebuilding` parity spare.
+    /// Write a reconstructed chunk onto a strictly `Rebuilding` parity spare.
     pub(crate) async fn write_rebuilding(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
         let install_gen = self.install_gen.get();
         let dev = match &*self.state.borrow() {

@@ -788,7 +788,6 @@ mod tests {
                     array_guid: PoolGuid::try_from(make_nonzero_guid(0xEE, case.array_guid_seed))
                         .unwrap(),
                     array_name: PoolName::new("idbind-prop").unwrap(),
-                    granule_size: 4096,
                     region_size: 65536,
                     io_align: DEFAULT_IO_ALIGN,
                     members,

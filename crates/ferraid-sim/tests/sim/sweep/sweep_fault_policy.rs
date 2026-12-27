@@ -26,17 +26,17 @@ use ferraid_sim::testkit::{self, RigParams, SimRig, drive};
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, sim_test_seed, substream};
 use rand::Rng;
 
-const GRANULE: u64 = 16 * 1024;
+const STEP: u64 = 16 * 1024;
 const REGION: u64 = 64 * 1024;
 const LANE: u64 = 4096;
 const UUID: [u8; 16] = [7u8; 16];
 
 fn params() -> RigParams {
-    RigParams::new(GRANULE, REGION, UUID)
+    RigParams::new(REGION, UUID)
 }
 
-fn granules(len: u64) -> u64 {
-    testkit::granules(len, GRANULE)
+fn chunk_count(len: u64) -> u64 {
+    len.div_ceil(STEP)
 }
 
 async fn build_rig(master: u64, data_lens: &[u64], n_parity: u32) -> SimRig {
@@ -61,9 +61,9 @@ async fn seed_writes(
     let mut rng = substream(master, "seed-writes");
     for k in 0..lanes {
         let v = rng.random_range(0..data_lens.len());
-        let gc = granules(data_lens[v]);
+        let gc = chunk_count(data_lens[v]);
         let g = rng.random_range(0..gc);
-        let off = g * GRANULE;
+        let off = g * STEP;
         let max = (data_lens[v] - off).min(LANE);
         let mut buf = AlignedBuf::new(max as usize);
         let pay = payload(master, k, max as usize);
@@ -75,7 +75,7 @@ async fn seed_writes(
 
 /// Read every vdev fully through the core and compare with the shadow.
 async fn verify_all(core: &ArrayCore<SimDev>, data_lens: &[u64], shadow: &[Vec<u8>]) {
-    testkit::verify_all(core, data_lens, shadow, GRANULE)
+    testkit::verify_all(core, data_lens, shadow)
         .await
         .expect("read-back matches shadow");
 }
@@ -88,7 +88,6 @@ fn audit_survivors(rig: &SimRig, data_lens: &[u64], n_parity: u32, check_parity:
         &rig.parity,
         data_lens,
         n_parity,
-        GRANULE,
         Some(check_parity),
     )
     .expect("parity codeword consistency");
@@ -142,7 +141,7 @@ fn rebuild_spare_fatal_fails_spare_and_fresh_replace_succeeds() {
     {
         let core = rig.core.clone();
         drive(&mut exe, async move {
-            let err = core.rebuild_step(4).await;
+            let err = core.rebuild_step(4 * STEP).await;
             assert!(
                 matches!(
                     err,
@@ -163,7 +162,7 @@ fn rebuild_spare_fatal_fails_spare_and_fresh_replace_succeeds() {
     {
         let core = rig.core.clone();
         drive(&mut exe, async move {
-            let err = core.rebuild_step(1).await;
+            let err = core.rebuild_step(STEP).await;
             assert!(
                 matches!(err, Err(ArrayError::Geometry("no rebuild in progress"))),
                 "stale rebuild state must be dropped: {err:?}"
@@ -180,7 +179,7 @@ fn rebuild_spare_fatal_fails_spare_and_fresh_replace_succeeds() {
         let core = rig.core.clone();
         drive(&mut exe, async move {
             loop {
-                let p = core.rebuild_step(4).await.expect("rebuild step");
+                let p = core.rebuild_step(4 * STEP).await.expect("rebuild step");
                 if p.progress.done {
                     break;
                 }
@@ -258,7 +257,7 @@ fn recovery_survives_parity_disk_failure() {
 
     // Every write to parity 0 now dies fatally. If recovery failed to skip
     // the disk after the first fatal error, the sticky fault would error
-    // every later granule too — completing at all proves the skip.
+    // every later chunk too — completing at all proves the skip.
     rig.parity[0].set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
 
     {
@@ -341,7 +340,7 @@ fn scrub_fatal_error_fails_disk_and_aborts() {
     {
         let core = rig.core.clone();
         drive(&mut exe, async move {
-            let err = core.scrub_step(8).await;
+            let err = core.scrub_step(8 * STEP).await;
             assert!(
                 matches!(
                     err,
@@ -369,7 +368,7 @@ fn scrub_fatal_error_fails_disk_and_aborts() {
     {
         let core = rig.core.clone();
         drive(&mut exe, async move {
-            let err = core.scrub_step(1).await;
+            let err = core.scrub_step(STEP).await;
             assert!(
                 matches!(err, Err(ArrayError::Geometry(_))),
                 "degraded array must refuse scrub: {err:?}"
@@ -401,7 +400,7 @@ mod sweep_param_fuzz {
         pub(super) r_i: usize,
         pub(super) a_i: usize,
         pub(super) n_parity: u32,
-        pub(super) granule: u64,
+        pub(super) step_unit: u64,
         pub(super) region: u64,
         pub(super) io_align: u32,
         pub(super) data_lens: Vec<u64>,
@@ -427,7 +426,7 @@ mod sweep_param_fuzz {
         }
 
         pub(super) fn params(&self) -> RigParams {
-            RigParams::new(self.granule, self.region, self.uuid)
+            RigParams::new(self.region, self.uuid)
         }
 
         pub(super) fn parity_cover(&self) -> u64 {
@@ -435,21 +434,12 @@ mod sweep_param_fuzz {
             align_up(max_len, self.io_align as u64)
         }
 
-        pub(super) fn total_granules(&self) -> u64 {
-            self.parity_cover().div_ceil(self.granule)
-        }
-
-        pub(super) fn last_granule(&self) -> u64 {
-            self.total_granules() - 1
+        pub(super) fn last_chunk_offset(&self) -> u64 {
+            ((self.parity_cover() - 1) / self.step_unit) * self.step_unit
         }
 
         pub(super) fn last_region(&self) -> u64 {
             (self.parity_cover() - 1) / self.region
-        }
-
-        pub(super) fn last_region_granules(&self) -> u64 {
-            let rstart = self.last_region() * self.region;
-            (self.parity_cover() - rstart).div_ceil(self.granule)
         }
     }
 
@@ -512,13 +502,13 @@ mod sweep_param_fuzz {
         let n_parity = PARITIES[p_i];
         let ratio = RATIOS[r_i];
         let io_align = ALIGNS[a_i];
-        let granule: u64 = if io_align == 512 { 4096 } else { 8192 };
-        let region = granule * ratio;
+        let step_unit: u64 = if io_align == 512 { 4096 } else { 8192 };
+        let region = step_unit * ratio;
         let n_data = (n_parity as usize) + 1;
         let tall_idx = rng.random_range(0..n_data);
 
-        // Tallest disk always spans 2 regions (region 0 + partial final granule
-        // in region 1): non-4K 512B when io_align == 512; 4K-aligned < granule
+        // Tallest disk always spans 2 regions (region 0 + partial final tail
+        // in region 1): non-4K 512B when io_align == 512; 4K-aligned < step_unit
         // when io_align == 4096.
         let tall_tail: u64 = if io_align == 512 {
             // Non-4K 512B partial tail in {512, 1536, 2560, 3584}.
@@ -528,8 +518,8 @@ mod sweep_param_fuzz {
             4096
         };
         let extra_g: u64 = if ratio == 4 { 1 } else { 0 };
-        let tall_len = region + extra_g * granule + tall_tail;
-        assert_ne!(tall_len % granule, 0);
+        let tall_len = region + extra_g * step_unit + tall_tail;
+        assert_ne!(tall_len % step_unit, 0);
         if io_align == 512 {
             assert_eq!(tall_len % 512, 0);
             assert_ne!(tall_len % 4096, 0);
@@ -558,7 +548,7 @@ mod sweep_param_fuzz {
                 } else {
                     0
                 };
-                let len = (full_g * granule + short_tail).min(tall_len - io_align as u64);
+                let len = (full_g * step_unit + short_tail).min(tall_len - io_align as u64);
                 let aligned = align_down(len.max(io_align as u64), io_align as u64);
                 data_lens.push(aligned);
             }
@@ -575,7 +565,7 @@ mod sweep_param_fuzz {
             r_i,
             a_i,
             n_parity,
-            granule,
+            step_unit,
             region,
             io_align,
             data_lens,
@@ -597,7 +587,7 @@ mod sweep_param_fuzz {
         tag: &str,
         g: &CaseGeom,
     ) -> Result<SimRig, String> {
-        let pc = pcover(&g.data_lens, g.granule);
+        let pc = pcover(&g.data_lens, u64::from(g.io_align));
         let plen = parity_dev_len(pc, g.region);
         let ilen = intent_dev_len(pc, g.region);
 
@@ -667,9 +657,9 @@ mod sweep_param_fuzz {
         (0..len).map(|_| rng.random()).collect()
     }
 
-    /// Populate granules (all granules when `gc <= 6`, or start/middle/boundary/
-    /// final partial granules when `gc > 6`, clamping every write to
-    /// `align_down((disk_len - off).min(granule), io_align)`) and settle.
+    /// Populate chunks (all chunks when `gc <= 6`, or start/middle/boundary/
+    /// final partial tail when `gc > 6`, clamping every write to
+    /// `align_down((disk_len - off).min(step_unit), io_align)`) and settle.
     pub(super) async fn populate_and_settle(
         core: &ArrayCore<SimDev>,
         g: &CaseGeom,
@@ -679,15 +669,15 @@ mod sweep_param_fuzz {
         let mut rng = substream(seed, tag);
         let mut shadow: Vec<Vec<u8>> = g.data_lens.iter().map(|&l| vec![0u8; l as usize]).collect();
         for (v, &vlen) in g.data_lens.iter().enumerate() {
-            let gc = vlen.div_ceil(g.granule);
+            let gc = vlen.div_ceil(g.step_unit);
             let indices: Vec<u64> = if gc <= 6 {
                 (0..gc).collect()
             } else {
                 vec![0, 1, gc / 2, gc - 2, gc - 1]
             };
             for gidx in indices {
-                let off = gidx * g.granule;
-                let len = align_down((vlen - off).min(g.granule), g.io_align as u64) as usize;
+                let off = gidx * g.step_unit;
+                let len = align_down((vlen - off).min(g.step_unit), g.io_align as u64) as usize;
                 if len == 0 {
                     continue;
                 }
@@ -702,8 +692,8 @@ mod sweep_param_fuzz {
         shadow
     }
 
-    /// Write to the exact final partial granule of `vdev`, updating `shadow`.
-    pub(super) async fn write_final_granule(
+    /// Write to the exact final partial tail of `vdev`, updating `shadow`.
+    pub(super) async fn write_final_tail(
         core: &ArrayCore<SimDev>,
         g: &CaseGeom,
         vdev: usize,
@@ -711,9 +701,9 @@ mod sweep_param_fuzz {
         rng: &mut ChaCha8Rng,
     ) -> Result<(), ArrayError> {
         let vlen = g.data_lens[vdev];
-        let last_g = vlen.div_ceil(g.granule) - 1;
-        let off = last_g * g.granule;
-        let len = align_down((vlen - off).min(g.granule), g.io_align as u64) as usize;
+        let last_g = vlen.div_ceil(g.step_unit) - 1;
+        let off = last_g * g.step_unit;
+        let len = align_down((vlen - off).min(g.step_unit), g.io_align as u64) as usize;
         assert!(len > 0);
         let pay = fill_bytes(rng, len);
         let mut buf = AlignedBuf::new(len);
@@ -740,7 +730,7 @@ mod sweep_param_fuzz {
         )
     }
 
-    /// Sub-phase A: Rebuild final-granule transient + fatal write/flush policy
+    /// Sub-phase A: Rebuild final-tail transient + fatal write/flush policy
     /// (both data and parity targets), parity `clear_idle` protection while
     /// rebuilding, and multi-parity survivor fatal degrade during rebuild.
     pub(super) fn run_rebuild_phase(case_seed: u64, g: &CaseGeom, cov: &mut Coverage) {
@@ -760,18 +750,11 @@ mod sweep_param_fuzz {
                 populate_and_settle(&core, &g, case_seed, "reb-fill").await
             })
         };
-        testkit::check_parity(
-            &rig.data,
-            &rig.parity,
-            &g.data_lens,
-            g.n_parity,
-            g.granule,
-            None,
-        )
-        .expect("reb baseline parity");
+        testkit::check_parity(&rig.data, &rig.parity, &g.data_lens, g.n_parity, None)
+            .expect("reb baseline parity");
 
         let is_parity_target = g.arm2() == 1;
-        let pc = pcover(&g.data_lens, g.granule);
+        let pc = pcover(&g.data_lens, u64::from(g.io_align));
         let plen = parity_dev_len(pc, g.region);
         let ilen = intent_dev_len(pc, g.region);
 
@@ -811,15 +794,15 @@ mod sweep_param_fuzz {
             None
         };
 
-        let total = g.total_granules();
-        assert!(total >= 2);
-        // Advance right up to the final partial granule.
-        if total > 1 {
+        let prefix = g.last_chunk_offset();
+        assert!(prefix > 0);
+        // Advance right up to the final partial tail.
+        {
             let core = rig.core.clone();
             drive(&mut exe, async move {
-                let rep = core.rebuild_step(total - 1).await.expect("prefix rebuild");
+                let rep = core.rebuild_step(prefix).await.expect("prefix rebuild");
                 assert!(!rep.progress.done);
-                assert_eq!(rep.progress.cursor, total - 1);
+                assert_eq!(rep.progress.cursor, prefix);
             });
         }
 
@@ -844,7 +827,7 @@ mod sweep_param_fuzz {
             cov.rebuild_parity_clear_idle_blocked += 1;
         }
 
-        // 1) Transient error on the final partial granule (Write or Flush):
+        // 1) Transient error on the final partial tail (Write or Flush):
         //    target must stay Rebuilding and rebuild_report() must stay active.
         let failed_before = rig.core.stats().disks_failed;
         let transient_before = rig.core.stats().transient_errors;
@@ -865,11 +848,12 @@ mod sweep_param_fuzz {
         }
         {
             let core = rig.core.clone();
+            let step = g.step_unit;
             drive(&mut exe, async move {
                 let err = core
-                    .rebuild_step(1)
+                    .rebuild_step(step)
                     .await
-                    .expect_err("transient fault on final granule must error");
+                    .expect_err("transient fault on final tail must error");
                 assert!(is_transient_err(&err), "expected transient error: {err:?}");
             });
         }
@@ -884,7 +868,7 @@ mod sweep_param_fuzz {
             cov.rebuild_data_final_transient += 1;
         }
 
-        // 2) Fatal error on the final partial granule (Write or Flush):
+        // 2) Fatal error on the final partial tail (Write or Flush):
         //    spare self-marks Failed, dead rebuild state is dropped.
         let fatal_on_flush = sub_arm != 0;
         if fatal_on_flush {
@@ -894,11 +878,12 @@ mod sweep_param_fuzz {
         }
         {
             let core = rig.core.clone();
+            let step = g.step_unit;
             drive(&mut exe, async move {
                 let err = core
-                    .rebuild_step(1)
+                    .rebuild_step(step)
                     .await
-                    .expect_err("fatal fault on final granule must error");
+                    .expect_err("fatal fault on final tail must error");
                 assert!(!is_transient_err(&err), "expected fatal error: {err:?}");
             });
         }
@@ -908,8 +893,9 @@ mod sweep_param_fuzz {
         assert_eq!(spare1.fault_fires().fatal_eio, 1);
         {
             let core = rig.core.clone();
+            let step = g.step_unit;
             drive(&mut exe, async move {
-                let err = core.rebuild_step(1).await;
+                let err = core.rebuild_step(step).await;
                 assert!(
                     matches!(err, Err(ArrayError::Geometry(_))),
                     "dead rebuild state must be dropped: {err:?}"
@@ -932,8 +918,8 @@ mod sweep_param_fuzz {
 
         // 3) Fresh replace with spare2 completes cleanly. When P >= 2 and
         //    `(p_i + r_i + a_i)` is even, inject a fatal Read on surviving data
-        //    disk `(tall_idx + 1) % n_data` at its own last granule to verify
-        //    reconstruct_missing_into degrades that survivor and finishes!
+        //    disk `(tall_idx + 1) % n_data` at its own last chunk to verify
+        //    reconstruct_span_into degrades that survivor and finishes!
         let spare2 = make_dev(spare1_len, g.io_align, substream(case_seed, "reb-spare2"));
         let spare2_intent_dev = if is_parity_target {
             let idev = SimDev::new(ilen, substream(case_seed, "reb-spare2-i"));
@@ -958,11 +944,11 @@ mod sweep_param_fuzz {
         let mut extra_failed_data: Option<usize> = None;
         if g.n_parity >= 2 && (g.p_i + g.r_i + g.a_i).is_multiple_of(2) {
             let victim_d = (g.tall_idx + 1) % g.data_lens.len();
-            let victim_granules = g.data_lens[victim_d].div_ceil(g.granule);
+            let victim_chunks = g.data_lens[victim_d].div_ceil(g.step_unit);
             push_n_noop_then_fault(
                 &rig.data[victim_d],
                 OpKind::Read,
-                victim_granules - 1,
+                victim_chunks - 1,
                 FaultAction::ErrIo { transient: false },
             );
             extra_failed_data = Some(victim_d);
@@ -970,9 +956,10 @@ mod sweep_param_fuzz {
 
         {
             let core = rig.core.clone();
+            let step = g.step_unit;
             drive(&mut exe, async move {
                 loop {
-                    let rep = core.rebuild_step(3).await.expect("spare2 rebuild step");
+                    let rep = core.rebuild_step(step).await.expect("spare2 rebuild step");
                     if rep.progress.done {
                         break;
                     }
@@ -1015,29 +1002,21 @@ mod sweep_param_fuzz {
                 });
             }
         }
-        testkit::check_parity(
-            &final_data,
-            &final_parity,
-            &g.data_lens,
-            g.n_parity,
-            g.granule,
-            None,
-        )
-        .expect("post-rebuild parity oracle");
+        testkit::check_parity(&final_data, &final_parity, &g.data_lens, g.n_parity, None)
+            .expect("post-rebuild parity oracle");
         {
             let core = rig.core.clone();
             let dl = g.data_lens.clone();
-            let gran = g.granule;
             let sh = shadow.clone();
             drive(&mut exe, async move {
-                testkit::verify_all(&core, &dl, &sh, gran)
+                testkit::verify_all(&core, &dl, &sh)
                     .await
                     .expect("post-rebuild shadow equality");
             });
         }
     }
 
-    /// Sub-phase B: Recovery targeted final-granule transient parity error,
+    /// Sub-phase B: Recovery targeted final-tail transient parity error,
     /// fatal parity degrade-and-continue, and fatal healthy-data abort.
     pub(super) fn run_recovery_phase(case_seed: u64, g: &CaseGeom, cov: &mut Coverage) {
         let mut exe = SimExecutor::from_seed(substream_seed(case_seed, "exec-rec"));
@@ -1056,7 +1035,7 @@ mod sweep_param_fuzz {
             drive(&mut exe, async move {
                 let mut s = populate_and_settle(&core, &g, case_seed, "rec-fill").await;
                 let mut wrng = substream(case_seed, "rec-tear");
-                // Touch region 0 AND the final partial granule (last_region),
+                // Touch region 0 AND the final partial tail (last_region),
                 // flushing ONLY data to create a genuine torn write hole.
                 let pay0 = fill_bytes(&mut wrng, g.io_align as usize);
                 let mut b0 = AlignedBuf::new(g.io_align as usize);
@@ -1064,7 +1043,7 @@ mod sweep_param_fuzz {
                 core.write(g.tall_idx, 0, &b0).await.expect("r0 tear write");
                 s[g.tall_idx][..g.io_align as usize].copy_from_slice(&pay0);
 
-                write_final_granule(&core, &g, g.tall_idx, &mut s, &mut wrng)
+                write_final_tail(&core, &g, g.tall_idx, &mut s, &mut wrng)
                     .await
                     .expect("final tear write");
                 d_tall.flush().await.expect("flush tall data only");
@@ -1072,7 +1051,7 @@ mod sweep_param_fuzz {
             })
         };
         // Drop unflushed parity sectors deterministically so even a 1-sector
-        // (512B or 4Kn) partial final granule produces a real torn write hole.
+        // (512B or 4Kn) partial final tail produces a real torn write hole.
         for p in &rig.parity {
             p.power_cut_deterministic(|_| false);
         }
@@ -1091,11 +1070,11 @@ mod sweep_param_fuzz {
         };
 
         let last_r = g.last_region();
-        let last_r_granules = g.last_region_granules();
         assert!(rig.core.dirty_region_union().get(last_r));
 
         // Step past region 0 (if distinct from last_r) so the next region is
-        // strictly `last_r` (containing the partial final granule).
+        // strictly `last_r` (containing the partial final tail, processed in
+        // one chunk since its length <= SWEEP_CHUNK_BYTES).
         if last_r > 0 {
             let core = rig.core.clone();
             drive(&mut exe, async move {
@@ -1105,20 +1084,15 @@ mod sweep_param_fuzz {
             });
         }
 
-        // 1) Transient parity write error on the EXACT final partial granule.
-        push_n_noop_then_fault(
-            &rig.parity[0],
-            OpKind::Write,
-            last_r_granules - 1,
-            FaultAction::ErrIo { transient: true },
-        );
+        // 1) Transient parity write error on the final partial region.
+        rig.parity[0].push_fault(OpKind::Write, FaultAction::ErrIo { transient: true });
         {
             let core = rig.core.clone();
             drive(&mut exe, async move {
                 let err = core
                     .recover_step(1)
                     .await
-                    .expect_err("transient parity write in final granule must error");
+                    .expect_err("transient parity write in final region must error");
                 assert!(is_transient_err(&err), "expected transient error: {err:?}");
             });
         }
@@ -1131,7 +1105,7 @@ mod sweep_param_fuzz {
         cov.recover_final_transient += 1;
 
         if g.arm2() == 0 {
-            // 2a) Fatal parity fault on final partial granule (Write or Flush):
+            // 2a) Fatal parity fault on final partial region (Write or Flush):
             //     degrade-and-continue, recovery completes on survivors.
             let victim_p = g.arm3() % g.n_parity as usize;
             let fatal_on_flush = g.arm2_alt() == 1;
@@ -1139,12 +1113,8 @@ mod sweep_param_fuzz {
                 rig.parity[victim_p]
                     .push_fault(OpKind::Flush, FaultAction::ErrIo { transient: false });
             } else {
-                push_n_noop_then_fault(
-                    &rig.parity[victim_p],
-                    OpKind::Write,
-                    last_r_granules - 1,
-                    FaultAction::ErrIo { transient: false },
-                );
+                rig.parity[victim_p]
+                    .push_fault(OpKind::Write, FaultAction::ErrIo { transient: false });
             }
             {
                 let core = rig.core.clone();
@@ -1155,7 +1125,7 @@ mod sweep_param_fuzz {
                         .expect("recovery must degrade-and-continue past fatal parity error");
                     assert!(rep.progress.done);
                     assert!(!rep.was_clean);
-                    assert_eq!(rep.unrecoverable_granules, 0);
+                    assert_eq!(rep.unrecoverable_bytes, 0);
                 });
             }
             assert_eq!(
@@ -1176,7 +1146,6 @@ mod sweep_param_fuzz {
                     &rig.parity,
                     &g.data_lens,
                     g.n_parity,
-                    g.granule,
                     Some(&live_parity),
                 )
                 .expect("surviving parity consistent after degraded recovery");
@@ -1184,10 +1153,9 @@ mod sweep_param_fuzz {
             {
                 let core = rig.core.clone();
                 let dl = g.data_lens.clone();
-                let gran = g.granule;
                 let sh = shadow.clone();
                 drive(&mut exe, async move {
-                    testkit::verify_all(&core, &dl, &sh, gran)
+                    testkit::verify_all(&core, &dl, &sh)
                         .await
                         .expect("shadow matches after degraded recovery");
                 });
@@ -1196,14 +1164,9 @@ mod sweep_param_fuzz {
             cov.recover_fatal_parity_align_mask |= g.align_bit();
         } else {
             // 2b) Fatal read error on a HEALTHY data disk at the final partial
-            //     granule: must self-mark Failed, abort recovery, and preserve
+            //     region: must self-mark Failed, abort recovery, and preserve
             //     dirty bits on disk (zero false clears!).
-            push_n_noop_then_fault(
-                &rig.data[g.tall_idx],
-                OpKind::Read,
-                last_r_granules - 1,
-                FaultAction::ErrIo { transient: false },
-            );
+            rig.data[g.tall_idx].push_fault(OpKind::Read, FaultAction::ErrIo { transient: false });
             {
                 let core = rig.core.clone();
                 drive(&mut exe, async move {
@@ -1236,7 +1199,7 @@ mod sweep_param_fuzz {
         }
     }
 
-    /// Sub-phase C: Verify + Scrub targeted final-granule transient & fatal
+    /// Sub-phase C: Verify + Scrub targeted final-tail transient & fatal
     /// fault policy, plus strict read-only invariant for verify.
     pub(super) fn run_verify_and_scrub_phase(case_seed: u64, g: &CaseGeom, cov: &mut Coverage) {
         let mut exe = SimExecutor::from_seed(substream_seed(case_seed, "exec-vs"));
@@ -1256,30 +1219,29 @@ mod sweep_param_fuzz {
             })
         };
 
-        let last_g = g.last_granule();
-        let last_gstart = last_g * g.granule;
-        let final_span = g.parity_cover() - last_gstart;
-        assert!(final_span > 0 && final_span < g.granule);
+        let last_off = g.last_chunk_offset();
+        let final_span = g.parity_cover() - last_off;
+        assert!(final_span > 0 && final_span < g.step_unit);
 
-        // Corrupt one parity disk strictly inside the final partial granule.
+        // Corrupt one parity disk strictly inside the final partial tail.
         let corrupt_p = g.arm3() % g.n_parity as usize;
         {
             let mut crng = substream(case_seed, "vs-corrupt");
-            rig.parity[corrupt_p].corrupt_durable(last_gstart, final_span, &mut crng);
+            rig.parity[corrupt_p].corrupt_durable(last_off, final_span, &mut crng);
         }
         let data_snaps_before: Vec<Vec<u8>> =
             rig.data.iter().map(|d| d.durable_snapshot()).collect();
         let parity_snaps_before: Vec<Vec<u8>> =
             rig.parity.iter().map(|p| p.durable_snapshot()).collect();
 
-        // 1) Verify: advance to last_g, inject transient read fault on final
-        //    partial granule, retry, confirm mismatch detected with ZERO writes.
-        if last_g > 0 {
+        // 1) Verify: advance to last_off, inject transient read fault on final
+        //    partial tail, retry, confirm mismatch detected with ZERO writes.
+        if last_off > 0 {
             let core = rig.core.clone();
             drive(&mut exe, async move {
-                let rep = core.verify_step(last_g).await.expect("verify prefix");
+                let rep = core.verify_step(last_off).await.expect("verify prefix");
                 assert!(!rep.progress.done);
-                assert_eq!(rep.mismatched_granules, 0);
+                assert_eq!(rep.mismatched_bytes, 0);
             });
         }
         let v_fault_dev = if g.arm2_alt() == 0 {
@@ -1290,9 +1252,10 @@ mod sweep_param_fuzz {
         v_fault_dev.push_fault(OpKind::Read, FaultAction::ErrIo { transient: true });
         {
             let core = rig.core.clone();
+            let step = g.step_unit;
             drive(&mut exe, async move {
                 let err = core
-                    .verify_step(1)
+                    .verify_step(step)
                     .await
                     .expect_err("transient verify read must error");
                 assert!(is_transient_err(&err));
@@ -1310,11 +1273,12 @@ mod sweep_param_fuzz {
 
         {
             let core = rig.core.clone();
+            let step = g.step_unit;
             drive(&mut exe, async move {
-                let rep = core.verify_step(1).await.expect("verify retry");
+                let rep = core.verify_step(step).await.expect("verify retry");
                 assert!(rep.progress.done);
-                assert_eq!(rep.mismatched_granules, 1);
-                assert_eq!(rep.mismatches.items, vec![last_g]);
+                assert_eq!(rep.mismatched_bytes, final_span);
+                assert_eq!(rep.mismatches.items, vec![last_off]);
             });
         }
         for (i, d) in rig.data.iter().enumerate() {
@@ -1333,13 +1297,13 @@ mod sweep_param_fuzz {
         }
         cov.verify_readonly_preserved += 1;
 
-        // 2) Scrub: advance to last_g, inject transient fault on final partial
-        //    granule (rotating across Read / Write / Flush), retry, confirm
-        //    repair heals parity across the exact final partial granule.
-        if last_g > 0 {
+        // 2) Scrub: advance to last_off, inject transient fault on final partial
+        //    tail (rotating across Read / Write / Flush), retry, confirm
+        //    repair heals parity across the exact final partial tail.
+        if last_off > 0 {
             let core = rig.core.clone();
             drive(&mut exe, async move {
-                let rep = core.scrub_step(last_g).await.expect("scrub prefix");
+                let rep = core.scrub_step(last_off).await.expect("scrub prefix");
                 assert!(!rep.progress.done);
                 assert_eq!(rep.repaired_parity, 0);
             });
@@ -1366,11 +1330,12 @@ mod sweep_param_fuzz {
         };
         {
             let core = rig.core.clone();
+            let step = g.step_unit;
             drive(&mut exe, async move {
                 let err = core
-                    .scrub_step(1)
+                    .scrub_step(step)
                     .await
-                    .expect_err("transient scrub fault on final granule must error");
+                    .expect_err("transient scrub fault on final tail must error");
                 assert!(is_transient_err(&err));
             });
         }
@@ -1386,41 +1351,34 @@ mod sweep_param_fuzz {
 
         {
             let core = rig.core.clone();
+            let step = g.step_unit;
             drive(&mut exe, async move {
-                let rep = core.scrub_step(1).await.expect("scrub retry");
+                let rep = core.scrub_step(step).await.expect("scrub retry");
                 assert!(rep.progress.done);
                 assert_eq!(rep.repaired_parity, 1);
-                assert_eq!(rep.repairs.items, vec![last_g]);
+                assert_eq!(rep.repairs.items, vec![last_off]);
             });
         }
-        testkit::check_parity(
-            &rig.data,
-            &rig.parity,
-            &g.data_lens,
-            g.n_parity,
-            g.granule,
-            None,
-        )
-        .expect("scrub must repair final partial granule parity");
+        testkit::check_parity(&rig.data, &rig.parity, &g.data_lens, g.n_parity, None)
+            .expect("scrub must repair final partial tail parity");
         {
             let core = rig.core.clone();
             let dl = g.data_lens.clone();
-            let gran = g.granule;
             let sh = shadow.clone();
             drive(&mut exe, async move {
-                testkit::verify_all(&core, &dl, &sh, gran)
+                testkit::verify_all(&core, &dl, &sh)
                     .await
                     .expect("data shadow preserved after scrub");
             });
         }
 
-        // 3) Fatal fault on final partial granule during verify (`arm2 == 0`) or
+        // 3) Fatal fault on final partial tail during verify (`arm2 == 0`) or
         //    scrub (`arm2 == 1`, covering Read/Write/Flush across both 512B & 4Kn).
         if g.arm2() == 0 {
-            if last_g > 0 {
+            if last_off > 0 {
                 let core = rig.core.clone();
                 drive(&mut exe, async move {
-                    let rep = core.verify_step(last_g).await.expect("verify2 prefix");
+                    let rep = core.verify_step(last_off).await.expect("verify2 prefix");
                     assert!(!rep.progress.done);
                 });
             }
@@ -1435,13 +1393,14 @@ mod sweep_param_fuzz {
             };
             {
                 let core = rig.core.clone();
+                let step = g.step_unit;
                 drive(&mut exe, async move {
                     let err = core
-                        .verify_step(1)
+                        .verify_step(step)
                         .await
                         .expect_err("fatal verify fault must abort");
                     assert!(!is_transient_err(&err));
-                    let gate = core.verify_step(1).await;
+                    let gate = core.verify_step(step).await;
                     assert!(
                         matches!(gate, Err(ArrayError::Geometry(_))),
                         "degraded array must refuse verify: {gate:?}"
@@ -1456,12 +1415,12 @@ mod sweep_param_fuzz {
         } else {
             {
                 let mut crng = substream(case_seed, "vs-corrupt2");
-                rig.parity[corrupt_p].corrupt_durable(last_gstart, final_span, &mut crng);
+                rig.parity[corrupt_p].corrupt_durable(last_off, final_span, &mut crng);
             }
-            if last_g > 0 {
+            if last_off > 0 {
                 let core = rig.core.clone();
                 drive(&mut exe, async move {
-                    let rep = core.scrub_step(last_g).await.expect("scrub2 prefix");
+                    let rep = core.scrub_step(last_off).await.expect("scrub2 prefix");
                     assert!(!rep.progress.done);
                 });
             }
@@ -1486,13 +1445,14 @@ mod sweep_param_fuzz {
             };
             {
                 let core = rig.core.clone();
+                let step = g.step_unit;
                 drive(&mut exe, async move {
                     let err = core
-                        .scrub_step(1)
+                        .scrub_step(step)
                         .await
                         .expect_err("fatal scrub fault must abort");
                     assert!(!is_transient_err(&err));
-                    let gate = core.scrub_step(1).await;
+                    let gate = core.scrub_step(step).await;
                     assert!(
                         matches!(gate, Err(ArrayError::Geometry(_))),
                         "degraded array must refuse scrub: {gate:?}"
@@ -1507,7 +1467,7 @@ mod sweep_param_fuzz {
     }
 
     /// Sub-phase D: Concurrent `clear_idle(now, 0)` vs overlapping writer on
-    /// the final partial granule (zero false clears + zero write holes on power
+    /// the final partial tail (zero false clears + zero write holes on power
     /// cut), plus transient parity write rollback pinning the final region.
     pub(super) fn run_clear_idle_race_phase(case_seed: u64, g: &CaseGeom, cov: &mut Coverage) {
         let mut exe = SimExecutor::from_seed(substream_seed(case_seed, "exec-ci"));
@@ -1532,7 +1492,7 @@ mod sweep_param_fuzz {
                 b0.as_mut_slice().copy_from_slice(&pay0);
                 core.write(g.tall_idx, 0, &b0).await.expect("r0 write");
                 s[g.tall_idx][..g.io_align as usize].copy_from_slice(&pay0);
-                write_final_granule(&core, &g, g.tall_idx, &mut s, &mut wrng)
+                write_final_tail(&core, &g, g.tall_idx, &mut s, &mut wrng)
                     .await
                     .expect("final pre-write");
                 s
@@ -1573,7 +1533,7 @@ mod sweep_param_fuzz {
             let mut s = shadow;
             exe.spawn(async move {
                 let mut wrng = substream(case_seed, "ci-overlap");
-                write_final_granule(&core, &g, g.tall_idx, &mut s, &mut wrng)
+                write_final_tail(&core, &g, g.tall_idx, &mut s, &mut wrng)
                     .await
                     .expect("overlapping final write");
                 *wr_done.borrow_mut() = true;
@@ -1624,21 +1584,14 @@ mod sweep_param_fuzz {
                 let rep = r.core.recover().await.expect("recover after ci race");
                 assert!(rep.progress.done);
                 assert!(!rep.was_clean);
-                assert_eq!(rep.unrecoverable_granules, 0);
+                assert_eq!(rep.unrecoverable_bytes, 0);
                 r
             })
         };
-        testkit::check_parity(
-            &rig2.data,
-            &rig2.parity,
-            &g.data_lens,
-            g.n_parity,
-            g.granule,
-            None,
-        )
-        .expect("parity consistent after clear_idle race + power cut + recover");
+        testkit::check_parity(&rig2.data, &rig2.parity, &g.data_lens, g.n_parity, None)
+            .expect("parity consistent after clear_idle race + power cut + recover");
 
-        // Transient parity write fault on final partial granule -> rollback +
+        // Transient parity write fault on final partial tail -> rollback +
         // unsettled pin prevents both clear_idle and settle from false-clearing.
         let p_victim = g.arm3() % g.n_parity as usize;
         rig2.parity[p_victim].push_fault(OpKind::Write, FaultAction::ErrIo { transient: true });
@@ -1649,7 +1602,7 @@ mod sweep_param_fuzz {
                 g.data_lens.iter().map(|&l| vec![0u8; l as usize]).collect();
             drive(&mut exe, async move {
                 let mut wrng = substream(case_seed, "ci-transient");
-                let err = write_final_granule(&core, &g, g.tall_idx, &mut dummy_shadow, &mut wrng)
+                let err = write_final_tail(&core, &g, g.tall_idx, &mut dummy_shadow, &mut wrng)
                     .await
                     .expect_err("transient parity write must fail guest write");
                 assert!(is_transient_err(&err));
@@ -1677,9 +1630,9 @@ mod sweep_param_fuzz {
 }
 
 /// Parameterized sweep fault-policy & `clear_idle`-race matrix covering all
-/// combinations of `P ∈ {1, 2, 3}`, `region/granule ∈ {1, 4, 16}`, and
-/// `io_align ∈ {512 (non-4K partial final granules), 4096 (4Kn partial final granules)}`,
-/// with targeted final-granule transient & fatal faults across rebuild,
+/// combinations of `P ∈ {1, 2, 3}`, `region/step ∈ {1, 4, 16}`, and
+/// `io_align ∈ {512 (non-4K partial final tails), 4096 (4Kn partial final tails)}`,
+/// with targeted final-tail transient & fatal faults across rebuild,
 /// recovery, verify, scrub, and concurrent `clear_idle` races.
 #[test]
 fn sim_fault_policy_sweep() {

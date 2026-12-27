@@ -107,9 +107,10 @@ pub(super) fn chaos_fault_storm_scenario(
     {
         let core = h.rig.core.clone();
         let serr = scrub_err.clone();
+        let step_bytes = 2 * h.geo.step_unit;
         h.exe.spawn(async move {
             for _ in 0..8 {
-                match core.scrub_step(2).await {
+                match core.scrub_step(step_bytes).await {
                     Ok(r) if r.progress.done => break,
                     Ok(_) => yield_now().await,
                     Err(e) => {
@@ -313,9 +314,10 @@ pub(super) fn chaos_mid_rebuild_parity_scenario(
     }
     {
         let core = h.rig.core.clone();
+        let step_bytes = 2 * h.geo.step_unit;
         h.exe.spawn(async move {
             loop {
-                match core.rebuild_step(2).await {
+                match core.rebuild_step(step_bytes).await {
                     Ok(p) if p.progress.done => break,
                     Ok(_) => yield_now().await,
                     Err(_) => break,
@@ -486,9 +488,14 @@ pub(super) fn chaos_cascaded_rebuild_scenario(
         }
 
         let core = h.rig.core.clone();
+        let step_unit = h.geo.step_unit;
         let step1 = h
             .drive(
-                async move { core.rebuild_step(2).await.map_err(|e| e.to_string()) },
+                async move {
+                    core.rebuild_step(2 * step_unit)
+                        .await
+                        .map_err(|e| e.to_string())
+                },
                 "chaos self-fail step1",
             )?
             .map_err(|context| h.fail(context))?;
@@ -498,7 +505,7 @@ pub(super) fn chaos_cascaded_rebuild_scenario(
             let aborted = h.drive(
                 async move {
                     for _ in 0..8 {
-                        match core.rebuild_step(8).await {
+                        match core.rebuild_step(8 * step_unit).await {
                             Ok(p) if p.progress.done => return false,
                             Ok(_) => {}
                             Err(_) => return true,
@@ -575,9 +582,14 @@ pub(super) fn chaos_cascaded_rebuild_scenario(
 
     // Step v1 partway, then fail v2 mid-rebuild.
     let core = h.rig.core.clone();
+    let step_bytes = 2 * h.geo.step_unit;
     let _ = h
         .drive(
-            async move { core.rebuild_step(2).await.map_err(|e| e.to_string()) },
+            async move {
+                core.rebuild_step(step_bytes)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
             "chaos b1 step",
         )?
         .map_err(|context| h.fail(context))?;
@@ -970,7 +982,7 @@ pub(super) fn chaos_phantom_misdirected_scenario(
     let use_misdirected = prng.random_bool(0.5);
     let action = if use_misdirected {
         let pc = h.rig.core.parity_cover();
-        let g = h.geo.granule;
+        let g = h.geo.step_unit;
         let par_align = align.max(h.rig.parity[j].atomic_unit() as u64);
         let target_off = if pc > g {
             let cur_g = off / g;
@@ -990,7 +1002,7 @@ pub(super) fn chaos_phantom_misdirected_scenario(
     };
 
     let pc = h.rig.core.parity_cover();
-    let g = h.geo.granule;
+    let g = h.geo.step_unit;
     let before = h.rig.parity[j].fault_fires();
     let before_target = if let FaultAction::MisdirectedWrite { target_off } = action
         && pc > g
@@ -1054,11 +1066,12 @@ pub(super) fn chaos_phantom_misdirected_scenario(
 
     let data_before: Vec<Vec<u8>> = h.rig.data.iter().map(|d| d.durable_snapshot()).collect();
     let core = h.rig.core.clone();
+    let g = h.geo.step_unit;
     let report = h
         .drive(
             async move {
                 loop {
-                    let r = core.scrub_step(16).await.map_err(|e| e.to_string())?;
+                    let r = core.scrub_step(g).await.map_err(|e| e.to_string())?;
                     if r.progress.done {
                         return Ok::<_, String>(r);
                     }
@@ -1067,10 +1080,9 @@ pub(super) fn chaos_phantom_misdirected_scenario(
             "parity phantom/misdirected scrub",
         )?
         .map_err(|context| Failure::array(seed, None, context))?;
-    // F12: A MisdirectedWrite landing in a distinct granule leaves `off` stale
-    // AND corrupts `target_off`, so scrub MUST repair at least 2 parity granules.
+    // F12: A MisdirectedWrite landing in a distinct step_unit chunk leaves `off` stale
+    // AND corrupts `target_off`, so scrub MUST repair at least 2 parity chunks.
     let pc = h.rig.core.parity_cover();
-    let g = h.geo.granule;
     let expected_repaired = if let FaultAction::MisdirectedWrite { target_off } = action
         && pc > g
         && (target_off / g) != (off / g)
@@ -1082,7 +1094,7 @@ pub(super) fn chaos_phantom_misdirected_scenario(
     ensure!(
         h,
         report.repaired_parity >= expected_repaired,
-        "scrub repaired {} granules (expected >= {expected_repaired}) for parity {action:?}: {report:?}",
+        "scrub repaired {} chunks (expected >= {expected_repaired}) for parity {action:?}: {report:?}",
         report.repaired_parity
     );
     h.audit_durable("parity phantom/misdirected post-scrub audit")?;
@@ -1131,11 +1143,15 @@ pub(super) fn chaos_phantom_misdirected_scenario(
     // Scrub must adopt the retained old data bytes cleanly into parity without
     // panicking, leaking stripe locks, or corrupting unrelated stripes.
     let core = h.rig.core.clone();
+    let scrub_bytes = 16 * h.geo.step_unit;
     let report = h
         .drive(
             async move {
                 loop {
-                    let r = core.scrub_step(16).await.map_err(|e| e.to_string())?;
+                    let r = core
+                        .scrub_step(scrub_bytes)
+                        .await
+                        .map_err(|e| e.to_string())?;
                     if r.progress.done {
                         return Ok::<_, String>(r);
                     }

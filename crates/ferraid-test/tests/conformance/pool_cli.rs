@@ -21,8 +21,7 @@ use std::time::{Duration, Instant};
 
 use ferraid_control::control::ipc;
 use ferraid_core::array::{OpKind, OpUnit};
-use ferraid_core::layout::DEFAULT_GRANULE_SIZE;
-use ferraid_core::meta::MemberRole;
+use ferraid_core::meta::{DEFAULT_IO_ALIGN, MemberRole};
 use ferraid_datapath::disk::host_config::{
     CONFIG_IMG_FILENAME, pool_intent_path, read_verified_config_img,
 };
@@ -117,7 +116,7 @@ fn pool_cli_end_to_end() {
     for p in [&d0, &d1, &d2] {
         create_sized_file(p, data_backing_len(DATA_USABLE)).expect("data backing file");
     }
-    let pcover = DATA_USABLE.next_multiple_of(DEFAULT_GRANULE_SIZE);
+    let pcover = DATA_USABLE.next_multiple_of(u64::from(DEFAULT_IO_ALIGN));
     create_sized_file(&p0, parity_backing_len(pcover, RIG_REGION_SIZE))
         .expect("parity backing file");
     let binary = ferraid_binary().expect("locate/build ferraid binary");
@@ -349,7 +348,7 @@ fn pool_cli_end_to_end() {
         assert_eq!(parsed.status.members.len(), 3);
 
         // 4b. scrub RPC + CLI wrapper (default wait + --no-wait).
-        let expected_granules = pcover / DEFAULT_GRANULE_SIZE;
+        let expected_bytes = pcover;
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             match ipc::request(&conv_sock, &RpcRequest::Scrub { verify_only: false })
@@ -368,8 +367,8 @@ fn pool_cli_end_to_end() {
             match ipc::request(&conv_sock, &RpcRequest::Status).expect("status rpc") {
                 RpcResponse::Status(info) => {
                     if let Some(s) = info.status.op(OpKind::Scrub) {
-                        assert_eq!(s.progress().unit, OpUnit::Granules);
-                        assert_eq!(s.progress().total, expected_granules);
+                        assert_eq!(s.progress().unit, OpUnit::Bytes);
+                        assert_eq!(s.progress().total, expected_bytes);
                     } else {
                         break info
                             .status
@@ -383,10 +382,7 @@ fn pool_cli_end_to_end() {
             assert!(Instant::now() < deadline, "scrub did not finish in time");
             std::thread::sleep(Duration::from_millis(50));
         };
-        assert_eq!(
-            last.scrub_report().unwrap().progress.total,
-            expected_granules
-        );
+        assert_eq!(last.scrub_report().unwrap().progress.total, expected_bytes);
         assert!(last.ok(), "expected succeeded scrub, got {last:?}");
 
         let out = cli_ok(
@@ -450,7 +446,7 @@ fn pool_cli_end_to_end() {
         assert_eq!(vval["pool"], POOL);
         assert_eq!(vval["job"], "verify");
         assert_eq!(vval["waited"], true);
-        assert_eq!(vval["mismatched_granules"], 0);
+        assert_eq!(vval["mismatched_bytes"], 0);
         assert_eq!(vval["terminal"]["state"], "succeeded");
 
         // Write durable marker through vdev0.
@@ -1014,7 +1010,7 @@ fn double_start_refused() {
     for p in [&d0, &d1] {
         create_sized_file(p, data_backing_len(DATA_USABLE)).expect("data backing file");
     }
-    let pcover = DATA_USABLE.next_multiple_of(DEFAULT_GRANULE_SIZE);
+    let pcover = DATA_USABLE.next_multiple_of(u64::from(DEFAULT_IO_ALIGN));
     create_sized_file(&p0, parity_backing_len(pcover, RIG_REGION_SIZE))
         .expect("parity backing file");
     let binary = ferraid_binary().expect("locate/build ferraid binary");
@@ -1120,7 +1116,7 @@ fn remove_end_to_end() {
     for p in [&d0, &d1] {
         create_sized_file(p, data_backing_len(DATA_USABLE)).expect("data backing file");
     }
-    let pcover = DATA_USABLE.next_multiple_of(DEFAULT_GRANULE_SIZE);
+    let pcover = DATA_USABLE.next_multiple_of(u64::from(DEFAULT_IO_ALIGN));
     for p in [&p0, &p1] {
         create_sized_file(p, parity_backing_len(pcover, RIG_REGION_SIZE))
             .expect("parity backing file");
@@ -1391,7 +1387,7 @@ fn add_alternate_run_dir_flock_guard() {
     for p in [&d0, &d1, &d2] {
         create_sized_file(p, data_backing_len(DATA_USABLE)).expect("data backing file");
     }
-    let pcover = DATA_USABLE.next_multiple_of(DEFAULT_GRANULE_SIZE);
+    let pcover = DATA_USABLE.next_multiple_of(u64::from(DEFAULT_IO_ALIGN));
     create_sized_file(&p0, parity_backing_len(pcover, RIG_REGION_SIZE))
         .expect("parity backing file");
     let binary = ferraid_binary().expect("locate/build ferraid binary");
@@ -1629,12 +1625,25 @@ fn gpt_intent_log_dir_and_job_control_json() {
     for p in [&d0, &d1] {
         create_sized_file(p, data_backing_len(DATA_USABLE)).expect("data backing file");
     }
-    let pcover = DATA_USABLE.next_multiple_of(DEFAULT_GRANULE_SIZE);
+    let pcover = DATA_USABLE.next_multiple_of(u64::from(DEFAULT_IO_ALIGN));
     create_sized_file(&p0, parity_backing_len(pcover, RIG_REGION_SIZE))
         .expect("parity backing file");
 
-    // Use 4 KiB granules (16,384 granules over 64 MiB) so a live scrub runs long
-    // enough for `pause` / `resume` / `cancel --json` to catch it deterministically.
+    // Pace reads on d0 with a small dm-delay (8 ms read delay, 0 ms write delay)
+    // so a live 64 MiB scrub (256 x 256 KiB chunks, ~2 s) runs long enough for
+    // `pause` / `resume` / `cancel --json` to catch it deterministically.
+    let l_d0 = harness::LoopDev::attach_raw(&d0).expect("attach delayed d0 loop");
+    let d0_sectors = harness::blockdev_getsz(l_d0.path()).expect("getsz d0");
+    let dm_d0 = harness::DmDevice::delay(
+        &harness::unique_name("cli_scrub_delay"),
+        l_d0.path(),
+        d0_sectors,
+        8,
+        0,
+    )
+    .expect("create dm-delay for d0");
+    let d0_dev = dm_d0.path();
+
     cli_ok(
         &binary,
         &[
@@ -1643,12 +1652,10 @@ fn gpt_intent_log_dir_and_job_control_json() {
             os(INT_POOL),
             os("--intent-log-dir"),
             intent_dir.as_os_str(),
-            os("--granule-size"),
-            os("4096"),
             os("--region-size"),
             os(&region),
             os("--data"),
-            d0.as_os_str(),
+            d0_dev.as_os_str(),
             os("--data"),
             d1.as_os_str(),
             os("--parity"),
@@ -1684,7 +1691,7 @@ fn gpt_intent_log_dir_and_job_control_json() {
     );
 
     {
-        let devices = [d0.clone(), d1.clone(), p0.clone()];
+        let devices = [d0_dev.clone(), d1.clone(), p0.clone()];
         let intent_dir_s = intent_dir.to_string_lossy().into_owned();
         let daemon = DaemonChild::spawn(DaemonOpts {
             extra_args: &["--intent-log-dir", &intent_dir_s],
@@ -1847,6 +1854,14 @@ fn gpt_intent_log_dir_and_job_control_json() {
         })
         .expect("cancelled scrub exits");
 
+        // Remove the read delay before running the full clean scrub + verify.
+        dm_d0
+            .reload(&format!(
+                "0 {d0_sectors} linear {} 0",
+                l_d0.path().display()
+            ))
+            .expect("reload d0 to linear");
+
         // Run a full clean scrub + read-only verify (`--json`) over the external intent log pool.
         let (fc, fj, fcomb) = cli_run(
             &binary,
@@ -1883,7 +1898,7 @@ fn gpt_intent_log_dir_and_job_control_json() {
         assert_eq!(vc, Some(0), "scrub --verify-only --json failed:\n{vcomb}");
         let vval = parse_json_envelope(&vj, "ok", 0);
         assert_eq!(vval["job"], "verify");
-        assert_eq!(vval["mismatched_granules"], 0);
+        assert_eq!(vval["mismatched_bytes"], 0);
         assert_eq!(vval["terminal"]["state"], "succeeded");
 
         let (dc, dj, dcomb) = cli_run(

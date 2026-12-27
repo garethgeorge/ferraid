@@ -26,7 +26,7 @@ pub(super) enum ShapeKind {
 pub(super) struct Geometry {
     pub(super) data_lens: Vec<u64>,
     pub(super) n_parity: u32,
-    pub(super) granule: u64,
+    pub(super) step_unit: u64,
     pub(super) region: u64,
     pub(super) data_au: Vec<u32>,
     pub(super) parity_au: Vec<u32>,
@@ -35,6 +35,15 @@ pub(super) struct Geometry {
 }
 
 impl Geometry {
+    pub(super) fn pool_io_align(&self) -> u64 {
+        self.data_au
+            .iter()
+            .chain(&self.parity_au)
+            .copied()
+            .max()
+            .unwrap_or(512) as u64
+    }
+
     pub(super) fn is_baseline_512(&self) -> bool {
         self.intent_regions_override.is_none()
             && self.data_au.iter().all(|&a| a == 512)
@@ -91,12 +100,12 @@ impl Geometry {
     }
 }
 
-fn aligned_ragged_tail(granule: u64, align: u64, rng: &mut ChaCha8Rng) -> u64 {
-    let steps = granule / align;
+fn aligned_ragged_tail(step_unit: u64, align: u64, rng: &mut ChaCha8Rng) -> u64 {
+    let steps = step_unit / align;
     if steps > 1 && rng.random_bool(0.4) {
         rng.random_range(1..steps) * align
     } else {
-        granule
+        step_unit
     }
 }
 
@@ -112,7 +121,7 @@ pub(super) fn pick_geometry(seed: u64, _cfg: &FuzzConfig) -> Geometry {
         _ => ShapeKind::Baseline,
     };
 
-    let (n_data, n_parity, granule, region_mult, intent_regions_override) = match shape_kind {
+    let (n_data, n_parity, step_unit, region_mult, intent_regions_override) = match shape_kind {
         ShapeKind::SingleData => {
             let g = *[8 * 1024u64, 16 * 1024].choose(&mut rng).unwrap();
             let rm = *[2u64, 4, 8].choose(&mut rng).unwrap();
@@ -195,20 +204,20 @@ pub(super) fn pick_geometry(seed: u64, _cfg: &FuzzConfig) -> Geometry {
         ShapeKind::SingleData => {
             let align = max_par_au as u64;
             let gc = rng.random_range(3..=8u64);
-            vec![(gc - 1) * granule + aligned_ragged_tail(granule, align, &mut rng)]
+            vec![(gc - 1) * step_unit + aligned_ragged_tail(step_unit, align, &mut rng)]
         }
         ShapeKind::WideMultiPage => (0..n_data)
             .map(|_| {
                 let align = max_par_au as u64;
                 let gc = rng.random_range(2..=4u64);
-                (gc - 1) * granule + aligned_ragged_tail(granule, align, &mut rng)
+                (gc - 1) * step_unit + aligned_ragged_tail(step_unit, align, &mut rng)
             })
             .collect(),
         ShapeKind::TripleParity => (0..n_data)
             .map(|_| {
                 let align = max_par_au as u64;
                 let gc = rng.random_range(3..=5u64);
-                (gc - 1) * granule + aligned_ragged_tail(granule, align, &mut rng)
+                (gc - 1) * step_unit + aligned_ragged_tail(step_unit, align, &mut rng)
             })
             .collect(),
         ShapeKind::ExtremeRagged => {
@@ -218,13 +227,13 @@ pub(super) fn pick_geometry(seed: u64, _cfg: &FuzzConfig) -> Geometry {
                 .map(|i| {
                     let align = max_par_au as u64;
                     if i == shallow_idx {
-                        granule
+                        step_unit
                     } else if i == deep_idx {
                         // Guarantees max_len / min_len ∈ [9, 16] (>= 8..16x).
-                        rng.random_range(9..=16u64) * granule
+                        rng.random_range(9..=16u64) * step_unit
                     } else {
                         let gc = rng.random_range(2..=4u64);
-                        (gc - 1) * granule + aligned_ragged_tail(granule, align, &mut rng)
+                        (gc - 1) * step_unit + aligned_ragged_tail(step_unit, align, &mut rng)
                     }
                 })
                 .collect()
@@ -234,9 +243,9 @@ pub(super) fn pick_geometry(seed: u64, _cfg: &FuzzConfig) -> Geometry {
                 let align = max_par_au as u64;
                 let gc = rng.random_range(1..=2u64);
                 if gc == 1 {
-                    granule
+                    step_unit
                 } else {
-                    granule + aligned_ragged_tail(granule, align, &mut rng)
+                    step_unit + aligned_ragged_tail(step_unit, align, &mut rng)
                 }
             })
             .collect(),
@@ -255,7 +264,7 @@ pub(super) fn pick_geometry(seed: u64, _cfg: &FuzzConfig) -> Geometry {
                     } else {
                         rng.random_range(3..=6u64)
                     };
-                    (gc - 1) * granule + aligned_ragged_tail(granule, align, &mut rng)
+                    (gc - 1) * step_unit + aligned_ragged_tail(step_unit, align, &mut rng)
                 })
                 .collect()
         }
@@ -264,8 +273,8 @@ pub(super) fn pick_geometry(seed: u64, _cfg: &FuzzConfig) -> Geometry {
     Geometry {
         data_lens,
         n_parity,
-        granule,
-        region: granule * region_mult,
+        step_unit,
+        region: step_unit * region_mult,
         data_au,
         parity_au,
         intent_regions_override,
@@ -278,9 +287,9 @@ pub(super) async fn build_rig(seed: u64, geo: &Geometry) -> Result<SimRig, Strin
         return SimRig::build(seed, &geo.data_lens, geo.n_parity, rig_params(geo)).await;
     }
     let n_data = geo.data_lens.len() as u32;
-    let layout = ArrayLayout::new(geo.granule, geo.region, n_data, geo.n_parity)
-        .map_err(|e| format!("layout: {e}"))?;
-    let pc = testkit::pcover(&geo.data_lens, geo.granule);
+    let layout =
+        ArrayLayout::new(geo.region, n_data, geo.n_parity).map_err(|e| format!("layout: {e}"))?;
+    let pc = testkit::pcover(&geo.data_lens, geo.pool_io_align());
     let data: Vec<SimDev> = geo
         .data_lens
         .iter()
@@ -346,9 +355,9 @@ pub(super) async fn reopen_rig(
         .await;
     }
     let n_data = geo.data_lens.len() as u32;
-    let layout = ArrayLayout::new(geo.granule, geo.region, n_data, geo.n_parity)
-        .map_err(|e| format!("layout: {e}"))?;
-    let pc = testkit::pcover(&geo.data_lens, geo.granule);
+    let layout =
+        ArrayLayout::new(geo.region, n_data, geo.n_parity).map_err(|e| format!("layout: {e}"))?;
+    let pc = testkit::pcover(&geo.data_lens, geo.pool_io_align());
     let mut intents = Vec::with_capacity(parity.len());
     for dev in &intent_devs {
         intents.push(geo.open_or_recreate_intent(dev, pc).await?);
@@ -451,9 +460,9 @@ pub(super) async fn reopen_rig_all_dirty(
     intent_devs: Vec<SimDev>,
 ) -> Result<SimRig, String> {
     let n_data = geo.data_lens.len() as u32;
-    let layout = ArrayLayout::new(geo.granule, geo.region, n_data, geo.n_parity)
-        .map_err(|e| format!("layout: {e}"))?;
-    let pc = testkit::pcover(&geo.data_lens, geo.granule);
+    let layout =
+        ArrayLayout::new(geo.region, n_data, geo.n_parity).map_err(|e| format!("layout: {e}"))?;
+    let pc = testkit::pcover(&geo.data_lens, geo.pool_io_align());
     let mut intents = Vec::with_capacity(parity.len());
     for dev in &intent_devs {
         intents.push(geo.create_intent(dev, pc, true).await?);
@@ -479,5 +488,5 @@ pub(super) const FUZZ_UUID: [u8; 16] = [0xFA; 16];
 /// each disk (data members are zero-based full windows), and each parity
 /// disk's tail metadata window carries its own intent log.
 pub(super) fn rig_params(geo: &Geometry) -> RigParams {
-    RigParams::new(geo.granule, geo.region, FUZZ_UUID)
+    RigParams::new(geo.region, FUZZ_UUID)
 }

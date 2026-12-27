@@ -350,8 +350,8 @@ impl<D: BlockDev> DataDiskManager<D> {
         self.bump(|m| m.degraded_reads += 1);
     }
 
-    pub(crate) fn note_reconstructed(&self) {
-        self.bump(|m| m.reconstructed_granules += 1);
+    pub(crate) fn note_reconstructed(&self, bytes: u64) {
+        self.bump(|m| m.reconstructed_bytes = m.reconstructed_bytes.saturating_add(bytes));
     }
 
     /// Acquire a borrowed [`HealthyData`] capability lease iff this data disk
@@ -434,7 +434,7 @@ impl<D: BlockDev> DataDiskManager<D> {
     /// [`DataSlotState::Rebuilding`]. Increments `install_gen`, keeps this
     /// data member's fixed logical vdev length, updates `io_align`, resets
     /// `write_epoch`/`flushed_epoch`, and resets physical-disk counters
-    /// (preserving vdev-scoped `guest_*`/`degraded_reads`/`reconstructed_granules`
+    /// (preserving vdev-scoped `guest_*`/`degraded_reads`/`reconstructed_bytes`
     /// and `inflight`), returning the evicted physical metrics for archival.
     pub(crate) fn install_rebuilding(&self, new: D) -> DiskMetrics {
         self.io_align.set(new.io_align());
@@ -500,7 +500,7 @@ impl<D: BlockDev> DataDiskManager<D> {
 
     // ---- role-specific direct I/O methods ---------------------------------
 
-    /// Write a reconstructed granule onto a strictly `Rebuilding` data spare.
+    /// Write a reconstructed chunk onto a strictly `Rebuilding` data spare.
     pub(crate) async fn write_rebuilding(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
         let install_gen = self.install_gen.get();
         let dev = match &*self.state.borrow() {

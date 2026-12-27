@@ -180,7 +180,7 @@ fn fuzz_one_inner(seed: u64, cfg: &FuzzConfig) -> Result<FuzzSummary, Failure> {
     .map_err(|context| Failure::array(seed, None, context))?;
     h.audit_durable("final audit")?;
 
-    // F10: Unaligned / sub-granule verify_shadow check when any vdev is 512B-aligned.
+    // F10: Unaligned / 512-byte verify_shadow check when any vdev is 512B-aligned.
     unaligned_verify_shadow(&mut h)?;
 
     // F10: External intent (`IntentLocation::External`) + `DiskTarget::Intent`

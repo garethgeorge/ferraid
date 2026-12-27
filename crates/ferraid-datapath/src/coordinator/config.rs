@@ -614,7 +614,6 @@ mod tests {
             config_placement: ConfigPlacement::OnDisk,
             array_guid,
             array_name: PoolName::new(pool_name).unwrap(),
-            granule_size: 4096,
             region_size: 64 * 4096,
             io_align: DEFAULT_IO_ALIGN,
             members: vec![
@@ -1020,7 +1019,6 @@ mod tests {
             &doc,
             1,
             ArrayStats::default(),
-            4096,
             64 * 4096,
             64 << 20,
             compute_metadata_status(ConfigPlacement::OnDisk, 1, Some(&cfg_img), &host_dir),

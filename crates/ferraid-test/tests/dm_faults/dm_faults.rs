@@ -37,7 +37,6 @@ use anyhow::{Context, Result};
 use ferraid_control::admin::pool_create;
 use ferraid_core::array::DiskHealth;
 use ferraid_core::disk_ref::DiskRef;
-use ferraid_core::layout::DEFAULT_GRANULE_SIZE;
 use ferraid_core::meta::MemberState;
 use ferraid_datapath::ublk::array_target::{self, ArrayHandle};
 use ferraid_test::array_rig::{
@@ -53,8 +52,8 @@ use ferraid_test::workload::{self, WorkloadConfig};
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 
-/// One 64 KiB granule — the unit of the marker writes and corruption below.
-const GRAN: u64 = DEFAULT_GRANULE_SIZE;
+/// 64 KiB marker/corruption chunk size.
+const CHUNK: u64 = 64 * 1024;
 /// USABLE (vdev-visible) size of a data disk that must hold a real XFS
 /// filesystem (xfsprogs refuses < ~300 MB). Backing files add the 64 MiB
 /// tail metadata reserve on top ([`data_backing_len`]).
@@ -128,7 +127,6 @@ fn dm_flakey_transient_eio() {
         "dmfault",
         &[d0.clone(), flakey_path.clone()],
         std::slice::from_ref(&p0),
-        DEFAULT_GRANULE_SIZE,
         RIG_REGION_SIZE,
         &pool_create::CreateOptions {
             host_config_dir: Some(pools_dir),
@@ -212,7 +210,7 @@ fn dm_flakey_transient_eio() {
         .scrub()
         .expect("scrub must complete after the flakey storm");
     let report = summary.scrub_report().expect("scrub report");
-    assert!(report.progress.total > 0, "scrub covered no granules");
+    assert!(report.progress.total > 0, "scrub covered no bytes");
     assert!(!report.aborted, "post-storm scrub was aborted: {summary:?}");
     assert_eq!(
         report.repaired_parity, 0,
@@ -276,7 +274,6 @@ fn dm_dust_silent_bad_sectors() {
         "dmfault",
         &[d0.clone(), dust_path.clone()],
         std::slice::from_ref(&p0),
-        DEFAULT_GRANULE_SIZE,
         RIG_REGION_SIZE,
         &pool_create::CreateOptions {
             host_config_dir: Some(pools_dir),
@@ -286,7 +283,7 @@ fn dm_dust_silent_bad_sectors() {
     .expect("format_pool");
 
     let mark = marker(0x33);
-    let off = 8 * 1024 * 1024; // granule-aligned, region 0
+    let off = 8 * 1024 * 1024; // 4 KiB-aligned, region 0
 
     // Phase 1: write a durable marker to the dust-backed vdev; clean stop so
     // the marker's parity contribution is durable (reconstruction relies on
@@ -352,7 +349,7 @@ fn dm_dust_silent_bad_sectors() {
         .scrub()
         .expect("scrub must complete after replacing dust member");
     let report = summary.scrub_report().expect("scrub report");
-    assert!(report.progress.total > 0, "scrub covered no granules");
+    assert!(report.progress.total > 0, "scrub covered no bytes");
     assert!(!report.aborted, "post-dust scrub was aborted: {summary:?}");
     assert_eq!(
         report.repaired_parity, 0,
@@ -368,7 +365,7 @@ fn dm_dust_silent_bad_sectors() {
 // ---------------------------------------------------------------------------
 
 /// Nightly substitute for the dm-dust test on kernels without that target:
-/// corrupt a data backing file directly at 3 random granule offsets while the
+/// corrupt a data backing file directly at 3 random 64 KiB offsets while the
 /// array is stopped, restart, scrub, and assert codeword consistency was
 /// restored by REWRITING PARITY (`repaired_parity >= 1`) while the corrupted
 /// bytes themselves REMAIN and are served as-is. The untouched XFS workload on
@@ -388,13 +385,13 @@ fn dm_fallback_random_corruption_scrub() {
     let rig = ArrayRig::create(&[FS_DISK, RAW_DISK], 1).expect("create rig");
     let wl = small_workload(0xF0);
 
-    // Choose 3 distinct granule-aligned offsets within vdev1.
-    let n_gran = RAW_DISK / GRAN;
+    // Choose 3 distinct 64 KiB-aligned offsets within vdev1.
+    let n_chunks = RAW_DISK / CHUNK;
     let mut rng = SmallRng::seed_from_u64(0xFA11_BACC);
     let mut offs: Vec<u64> = Vec::new();
     while offs.len() < 3 {
-        let g = rng.random_range(0..n_gran);
-        let off = g * GRAN;
+        let g = rng.random_range(0..n_chunks);
+        let off = g * CHUNK;
         if !offs.contains(&off) {
             offs.push(off);
         }
@@ -536,7 +533,6 @@ fn dm_error_runtime_failure_persisted_then_reattached() {
         "dmerror",
         &[d0.clone(), d1.clone()],
         std::slice::from_ref(&dm_path),
-        DEFAULT_GRANULE_SIZE,
         RIG_REGION_SIZE,
         &pool_create::CreateOptions {
             host_config_dir: Some(pools_dir),
@@ -572,7 +568,7 @@ fn dm_error_runtime_failure_persisted_then_reattached() {
             Instant::now() < deadline,
             "runtime parity EIO must mark p0 Failed"
         );
-        write_marker(&vdevs[0], GRAN, &marker(0xEF)).expect("degraded guest write");
+        write_marker(&vdevs[0], CHUNK, &marker(0xEF)).expect("degraded guest write");
         std::thread::sleep(Duration::from_millis(100));
     }
 
@@ -642,7 +638,7 @@ fn dm_error_runtime_failure_persisted_then_reattached() {
     );
     let summary = handle.scrub().expect("scrub after reattach");
     let report = summary.scrub_report().unwrap();
-    assert!(report.progress.total > 0, "scrub covered no granules");
+    assert!(report.progress.total > 0, "scrub covered no bytes");
     assert_eq!(
         report.repaired_parity, 0,
         "rebuilt parity must already be consistent, got {summary:?}"
@@ -655,8 +651,8 @@ fn dm_error_runtime_failure_persisted_then_reattached() {
 // Marker helpers (shared with the degraded/scrub CI tests' conventions)
 // ---------------------------------------------------------------------------
 
-/// Marker length: one whole 64 KiB granule.
-const MARK_LEN: usize = GRAN as usize;
+/// Marker length: 64 KiB.
+const MARK_LEN: usize = CHUNK as usize;
 
 /// A deterministic marker byte pattern (never all-zero).
 fn marker(salt: u8) -> Vec<u8> {
@@ -711,7 +707,7 @@ struct StormOutcome {
     failed: bool,
 }
 
-/// Hammer `dev` (a vdev block device) with granule-sized raw writes for `dur`,
+/// Hammer `dev` (a vdev block device) with 64 KiB raw writes for `dur`,
 /// tolerating EIO from the flakey down-windows (and from the member once it is
 /// failed). A block-device fd can latch a writeback error, so we reopen it after
 /// each failure. Returns once the member is observed Failed or `dur` elapses.
@@ -722,8 +718,8 @@ fn storm_raw_writes(
     dur: Duration,
 ) -> Result<StormOutcome> {
     let deadline = Instant::now() + dur;
-    let chunk = vec![0xC7u8; GRAN as usize];
-    let n_gran = RAW_DISK / GRAN;
+    let chunk = vec![0xC7u8; CHUNK as usize];
+    let n_chunks = RAW_DISK / CHUNK;
     let open = || OpenOptions::new().write(true).open(dev);
     let mut f = open().with_context(|| format!("open {} for storm", dev.display()))?;
     let mut ok = 0u64;
@@ -732,7 +728,7 @@ fn storm_raw_writes(
     let mut failed = false;
 
     while Instant::now() < deadline {
-        let off = (g % n_gran) * GRAN;
+        let off = (g % n_chunks) * CHUNK;
         g += 1;
         let res = f
             .seek(SeekFrom::Start(off))
@@ -937,7 +933,7 @@ fn dm_flakey_drop_writes_xfs_and_ext4_crash_consistency() -> Result<()> {
         mx.unmount()?;
     }
 
-    // Read-only verify must report 0 mismatched granules.
+    // Read-only verify must report 0 mismatched bytes.
     ferraid_test::harness::verify_assert_zero(&sock, "post-drop_writes verify")?;
 
     daemon.stop()?;

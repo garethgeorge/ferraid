@@ -86,7 +86,6 @@ fn make_initial_meta(seed: u64, n_data: usize, n_parity: usize) -> ArrayMeta {
         config_placement: ConfigPlacement::OnDisk,
         array_guid: make_pool_guid(0xAA, 0, seed),
         array_name: PoolName::new(format!("pool-s{seed}-init")).expect("valid pool name"),
-        granule_size: 4096,
         region_size: 16384,
         io_align: DEFAULT_IO_ALIGN,
         members,

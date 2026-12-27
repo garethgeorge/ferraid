@@ -108,13 +108,10 @@ impl PoolServiceConfig {
 /// Recovery progress event emitted by [`PoolService::run_with_progress`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoveryProgressTick {
-    /// Periodic recovery progress update (`region_size` carries the byte size
-    /// of one unit in `progress` — granule size when reporting granule-level
-    /// recovery progress, or region size fallback).
-    Progress {
-        region_size: u64,
-        progress: Progress,
-    },
+    /// Periodic recovery progress update (`unit_bytes` carries the byte size
+    /// of one unit in `progress` — `1` when reporting byte-level recovery
+    /// progress, or region size fallback).
+    Progress { unit_bytes: u64, progress: Progress },
     /// Recovery finished or stopped cleanly; flush any terminal progress line.
     Finished,
 }

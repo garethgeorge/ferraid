@@ -153,7 +153,6 @@ fn format_find_and_wipe_gpt_member_roundtrip() {
         config_placement: ConfigPlacement::OnDisk,
         array_guid: PoolGuid::try_from(array_guid).unwrap(),
         array_name: PoolName::new("tank").unwrap(),
-        granule_size: 4096,
         region_size: REGION,
         io_align: DEFAULT_IO_ALIGN,
         members: vec![
@@ -455,7 +454,7 @@ fn prepare_spare_disk_resume_in_gpt_slot_3_reuses_without_reformat() {
     )
     .unwrap();
 
-    // Populate granules 0..start_granule (first 64 KiB of slot 3 payload)
+    // Populate bytes 0..start_bytes (first 64 KiB of slot 3 payload)
     // with a recognizable sentinel pattern and snapshot primary GPT bytes.
     let sentinel = vec![0x5Au8; 64 << 10];
     disk.as_file()
@@ -507,7 +506,7 @@ fn prepare_spare_disk_resume_in_gpt_slot_3_reuses_without_reformat() {
         PreparedSpareLayout::PartitionNode { .. } => panic!("expected WholeDisk"),
     }
 
-    // Primary GPT sectors and granules 0..start_granule must be byte-for-byte untouched!
+    // Primary GPT sectors and bytes 0..start_bytes must be byte-for-byte untouched!
     let mut gpt_head_after = vec![0u8; gpt_head_before.len()];
     disk.as_file()
         .read_exact_at(&mut gpt_head_after, 0)
@@ -520,7 +519,7 @@ fn prepare_spare_disk_resume_in_gpt_slot_3_reuses_without_reformat() {
         .unwrap();
     assert_eq!(
         got_sentinel, sentinel,
-        "granules 0..start_granule must stay untouched"
+        "bytes 0..start_bytes must stay untouched"
     );
 
     // Resuming with a non-matching expected_payload_uuid MUST fail without reformatting!
@@ -770,7 +769,6 @@ fn wipe_member_slices_locked_isolates_shared_disk_siblings_and_clears_unowned_po
         config_placement: ConfigPlacement::OnDisk,
         array_guid: pool,
         array_name: PoolName::new("shared").unwrap(),
-        granule_size: 4096,
         region_size: 16384,
         io_align: DEFAULT_IO_ALIGN,
         members: vec![
@@ -952,7 +950,6 @@ fn wipe_member_slices_raw_container_respects_allow_unowned_pool_headers() {
         config_placement: ConfigPlacement::OnDisk,
         array_guid: pool_a,
         array_name: PoolName::new("rawwipe").unwrap(),
-        granule_size: 4096,
         region_size: REGION,
         io_align: DEFAULT_IO_ALIGN,
         members: vec![

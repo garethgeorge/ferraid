@@ -601,15 +601,15 @@ pub(in crate::fuzz) fn corrupt_phase(h: &mut Harness, rng: &mut ChaCha8Rng) -> R
     // [0, pcover), which the parity-data window maps at base 0 — never the
     // tail metadata window (intent-log damage is a different fault, and
     // corrupting it here would invalidate the scrub assertions below).
-    // After the settle above the codeword is consistent at every granule
-    // position, so flipping bits is guaranteed to differ from the
-    // recomputed parity.
+    // After the settle above the codeword is consistent everywhere, so
+    // flipping bits is guaranteed to differ from the recomputed parity.
     let j = rng.random_range(0..h.rig.parity.len());
     let dev = &h.rig.parity[j];
     let pc = h.rig.core.parity_cover();
-    let granule = rng.random_range(0..pc.div_ceil(h.geo.granule));
-    let gstart = granule * h.geo.granule;
-    let span = (pc - gstart).min(h.geo.granule);
+    let step_unit = h.geo.step_unit;
+    let corrupt_idx = rng.random_range(0..pc.div_ceil(step_unit));
+    let gstart = corrupt_idx * step_unit;
+    let span = (pc - gstart).min(step_unit);
     let mut crng = substream(h.seed, &format!("corrupt-{}", h.summary.corruptions));
     // F10: Exercise 1-byte silent parity corruptions alongside multi-byte flips.
     let len = if crng.random_bool(0.35) {
@@ -632,11 +632,10 @@ pub(in crate::fuzz) fn corrupt_phase(h: &mut Harness, rng: &mut ChaCha8Rng) -> R
 
     // Read-only `verify_step` check right after silent parity corruption (from
     // dedicated substream `corrupt-verify-{n}`): must detect the corrupted
-    // granule (`mismatched_granules == 1`) while performing ZERO writes or
-    // flushes to any data or parity disk.
+    // chunk while performing ZERO writes or flushes to any data or parity disk.
     {
         let mut vrng = substream(h.seed, &format!("corrupt-verify-{}", h.summary.corruptions));
-        let total_granules = pc.div_ceil(h.geo.granule);
+        let total_steps = pc.div_ceil(step_unit);
         let stats_before = h.rig.core.stats();
         let data_snap_before: Vec<Vec<u8>> =
             h.rig.data.iter().map(|d| d.durable_snapshot()).collect();
@@ -658,26 +657,26 @@ pub(in crate::fuzz) fn corrupt_phase(h: &mut Harness, rng: &mut ChaCha8Rng) -> R
         }
 
         // Occasionally cancel a corrupted verify mid-sweep and restart cleanly.
-        if total_granules >= 2 && vrng.random_bool(0.35) {
-            let b1 = vrng.random_range(1..total_granules);
+        if total_steps >= 2 && vrng.random_bool(0.35) {
+            let b1_bytes = vrng.random_range(1..total_steps) * step_unit;
             let core = h.rig.core.clone();
             let part = h
                 .drive(
-                    async move { core.verify_step(b1).await.map_err(|e| e.to_string()) },
+                    async move { core.verify_step(b1_bytes).await.map_err(|e| e.to_string()) },
                     "corrupt verify partial before cancel",
                 )?
                 .map_err(|context| h.fail(context))?;
             ensure!(
                 h,
-                !part.progress.done && !part.aborted && part.progress.cursor == b1,
+                !part.progress.done && !part.aborted && part.progress.cursor == b1_bytes,
                 "unexpected partial verify report before cancel: {part:?}"
             );
             let cancelled = h.rig.core.cancel_verify();
             ensure!(
                 h,
-                cancelled
-                    .as_ref()
-                    .is_some_and(|r| r.aborted && !r.progress.done && r.progress.cursor == b1),
+                cancelled.as_ref().is_some_and(|r| r.aborted
+                    && !r.progress.done
+                    && r.progress.cursor == b1_bytes),
                 "cancel_verify on corrupted array returned unexpected report: {cancelled:?}"
             );
             ensure!(
@@ -689,13 +688,18 @@ pub(in crate::fuzz) fn corrupt_phase(h: &mut Harness, rng: &mut ChaCha8Rng) -> R
             h.summary.cancel_verify_runs += 1;
         }
 
-        let batch = vrng.random_range(1..=4u64);
+        let chunk_bytes = vrng.random_range(1..=4u64) * step_unit;
+        let expected_chunk_off = (off / chunk_bytes) * chunk_bytes;
+        let expected_chunk_span = (pc - expected_chunk_off).min(chunk_bytes);
         let core = h.rig.core.clone();
         let vrep = h
             .drive(
                 async move {
                     loop {
-                        let r = core.verify_step(batch).await.map_err(|e| e.to_string())?;
+                        let r = core
+                            .verify_step(chunk_bytes)
+                            .await
+                            .map_err(|e| e.to_string())?;
                         if r.progress.done {
                             return Ok::<_, String>(r);
                         }
@@ -708,10 +712,10 @@ pub(in crate::fuzz) fn corrupt_phase(h: &mut Harness, rng: &mut ChaCha8Rng) -> R
             h,
             vrep.progress.done
                 && !vrep.aborted
-                && vrep.mismatched_granules == 1
-                && vrep.mismatches.items == vec![granule]
-                && vrep.clean_granules + vrep.mismatched_granules == vrep.progress.total,
-            "corrupt verify report mismatch (expected granule {granule}): {vrep:?}"
+                && vrep.mismatched_bytes == expected_chunk_span
+                && vrep.mismatches.items == vec![expected_chunk_off]
+                && vrep.clean_bytes + vrep.mismatched_bytes == vrep.progress.total,
+            "corrupt verify report mismatch (expected off {expected_chunk_off}, span {expected_chunk_span}): {vrep:?}"
         );
         ensure!(
             h,
@@ -746,20 +750,20 @@ pub(in crate::fuzz) fn corrupt_phase(h: &mut Harness, rng: &mut ChaCha8Rng) -> R
         h.summary.verify_runs += 1;
         h.summary.verify_corrupt_runs += 1;
 
-        // Half the time when multiple granules exist, ALSO race `verify_step`
-        // against active disjoint-lane writers on non-corrupted granules,
-        // confirming `mismatched_granules == 1` and that the corrupted parity
-        // granule stays byte-identical (zero repair writes by `verify_step`).
-        if total_granules >= 2 && vrng.random_bool(0.5) {
+        // Half the time when multiple chunks exist, ALSO race `verify_step`
+        // against active disjoint-lane writers on non-corrupted stripes,
+        // confirming exact mismatch reporting and that the corrupted parity
+        // slice stays byte-identical (zero repair writes by `verify_step`).
+        if total_steps >= 2 && vrng.random_bool(0.5) {
             let mut candidates: Vec<(usize, u64, usize)> = Vec::new();
             let data_lens = h.geo.data_lens.clone();
             for (v, vlen) in data_lens.into_iter().enumerate() {
                 let align = h.rig.core.vdev_io_align(v).unwrap_or(512) as u64;
-                for g_idx in 0..vlen.div_ceil(h.geo.granule) {
-                    if g_idx == granule {
+                for g_idx in 0..vlen.div_ceil(step_unit) {
+                    if g_idx == corrupt_idx {
                         continue;
                     }
-                    let lo = g_idx * h.geo.granule;
+                    let lo = g_idx * step_unit;
                     let len = align.min(vlen - lo) as usize;
                     candidates.push((v, lo, len));
                 }
@@ -798,16 +802,18 @@ pub(in crate::fuzz) fn corrupt_phase(h: &mut Harness, rng: &mut ChaCha8Rng) -> R
                         *slot.borrow_mut() = Some(out);
                     });
                 }
-                let race_batch = vrng.random_range(1..=3u64);
+                let race_chunk = vrng.random_range(1..=3u64) * step_unit;
+                let expected_race_off = (off / race_chunk) * race_chunk;
+                let expected_race_span = (pc - expected_race_off).min(race_chunk);
                 let vres: TaskSlot<(u64, Vec<u64>)> = Rc::new(RefCell::new(None));
                 {
                     let core = h.rig.core.clone();
                     let vres = vres.clone();
                     h.exe.spawn(async move {
                         let out = loop {
-                            match core.verify_step(race_batch).await {
+                            match core.verify_step(race_chunk).await {
                                 Ok(r) if r.progress.done => {
-                                    break Ok((r.mismatched_granules, r.mismatches.items));
+                                    break Ok((r.mismatched_bytes, r.mismatches.items));
                                 }
                                 Ok(_) => yield_now().await,
                                 Err(e) => break Err(format!("corrupt race verify: {e}")),
@@ -843,8 +849,8 @@ pub(in crate::fuzz) fn corrupt_phase(h: &mut Harness, rng: &mut ChaCha8Rng) -> R
                     .map_err(|context| h.fail(context))?;
                 ensure!(
                     h,
-                    mismatched == 1 && items == vec![granule],
-                    "corrupt+writers racing verify missed granule {granule}: mismatched={mismatched} items={items:?}"
+                    mismatched == expected_race_span && items == vec![expected_race_off],
+                    "corrupt+writers racing verify missed off {expected_race_off}: mismatched={mismatched} (want {expected_race_span}) items={items:?}"
                 );
                 for (v, lo, pay) in race_lanes.iter() {
                     h.shadow[*v][*lo as usize..*lo as usize + pay.len()].copy_from_slice(pay);
@@ -861,7 +867,7 @@ pub(in crate::fuzz) fn corrupt_phase(h: &mut Harness, rng: &mut ChaCha8Rng) -> R
                 ensure!(
                     h,
                     corrupt_slice_after == corrupt_slice_before,
-                    "racing verify_step modified corrupted parity[{j}] granule {granule}"
+                    "racing verify_step modified corrupted parity[{j}] at off {gstart}"
                 );
                 h.summary.verify_runs += 1;
                 h.summary.verify_corrupt_runs += 1;
@@ -873,11 +879,15 @@ pub(in crate::fuzz) fn corrupt_phase(h: &mut Harness, rng: &mut ChaCha8Rng) -> R
     let data_before: Vec<Vec<u8>> = h.rig.data.iter().map(|d| d.durable_snapshot()).collect();
 
     let core = h.rig.core.clone();
+    let scrub_bytes = 16 * step_unit;
     let report = h
         .drive(
             async move {
                 loop {
-                    let r = core.scrub_step(16).await.map_err(|e| e.to_string())?;
+                    let r = core
+                        .scrub_step(scrub_bytes)
+                        .await
+                        .map_err(|e| e.to_string())?;
                     if r.progress.done {
                         return Ok::<_, String>(r);
                     }
@@ -887,7 +897,7 @@ pub(in crate::fuzz) fn corrupt_phase(h: &mut Harness, rng: &mut ChaCha8Rng) -> R
         )?
         .map_err(|context| h.fail(context))?;
     // Deterministic (not a soft check): the array was settled-consistent
-    // before the bit flips, so the corrupted granule mismatches and scrub
+    // before the bit flips, so the corrupted chunk mismatches and scrub
     // must have rewritten it.
     ensure!(
         h,

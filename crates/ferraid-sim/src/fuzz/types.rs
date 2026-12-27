@@ -214,14 +214,14 @@ crate::define_fuzz_summary! {
             /// degraded recovery (proves fallback to reconstruction).
             pub failed_data_eio_recoveries: u32 => "failed-data-eio",
             /// Beyond-tolerance (`> P` missing) scratch recovery checks completed with
-            /// `unrecoverable_granules > 0` without wedging.
+            /// `unrecoverable_bytes > 0` without wedging.
             pub beyond_tolerance_recoveries: u32 => "beyond-tolerance",
         }
         @section "verify & cancel & checkpoint" {
             /// Read-only `verify_step` sweeps completed (clean concurrent and post-corruption).
             pub verify_runs: u32 => "verify_runs",
             /// Read-only `verify_step` sweeps after silent parity corruption confirming
-            /// `mismatched_granules > 0` and zero writes to any disk.
+            /// `mismatched_bytes > 0` and zero writes to any disk.
             pub verify_corrupt_runs: u32 => "verify_corrupt",
             /// Cooperative mid-sweep cancellations (`cancel_verify`, `cancel_scrub`,
             /// `cancel_rebuild`) verified free of `RangeLockTable` stripe-lock leaks.
@@ -232,7 +232,7 @@ crate::define_fuzz_summary! {
             pub cancel_scrub_runs: u32 => "cancel_scrub",
             /// Mid-sweep `cancel_rebuild` runs alongside active writers.
             pub cancel_rebuild_runs: u32 => "cancel_rebuild",
-            /// Multi-crash `cursor_granule` checkpointed rebuild resumes (`replace_disk_at_cursor`).
+            /// Multi-crash `cursor_bytes` checkpointed rebuild resumes (`replace_disk_at_cursor`).
             pub multi_crash_checkpoint_resumes: u32 => "multi_crash_checkpoint_resumes",
         }
         @section "chaos & shapes" {
@@ -270,7 +270,7 @@ crate::define_fuzz_summary! {
             pub shape_triple_parity: u32 => "P=3",
             /// Runs configured with extreme ragged aspect skew (`max_len / min_len >= 8x`).
             pub shape_extreme_ragged: u32 => "ragged",
-            /// Runs configured with sub-region (1–2 granule) tiny disks.
+            /// Runs configured with sub-region tiny disks.
             pub shape_tiny_subregion: u32 => "tiny-subregion",
         }
         @section "F10 coverage" {
@@ -286,7 +286,7 @@ crate::define_fuzz_summary! {
             pub flush_eio_faults: u32 => "flush_eio",
             /// Faults injected during `recover()` (transient retry + dirty preservation).
             pub recover_fault_runs: u32 => "recover_faults",
-            /// Sub-granule / 512B-aligned `verify_shadow` reads executed.
+            /// 512B-aligned `verify_shadow` reads executed.
             pub unaligned_verify_runs: u32 => "unaligned_verify",
             /// Single-byte silent parity corruptions verified by `verify_step` + `scrub`.
             pub one_byte_corruptions: u32 => "one_byte_corrupt",

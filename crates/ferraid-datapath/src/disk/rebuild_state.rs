@@ -77,7 +77,7 @@ mod tests {
             new_part_uuid: PayloadPartUuid::from_bytes([0x56; 16]).unwrap(),
             new_meta_part_uuid: Some(MetaPartUuid::from_bytes([0x78; 16]).unwrap()),
             new_intent_part_uuid: Some(IntentPartUuid::from_bytes([0x9a; 16]).unwrap()),
-            cursor_granule: 42,
+            cursor_bytes: 42 * 4096,
             parity_epoch: 3,
         }
     }

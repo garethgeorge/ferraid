@@ -3,22 +3,31 @@
 //! In the positional scheme byte X of the virtual device *is* byte X of the
 //! backing data disk, and parity byte X is a codeword over byte X of every
 //! data disk. There is no striping to compute. What remains is bookkeeping
-//! for the two fixed-size units the array is quantized into:
+//! for the write-intent dirty-region unit:
 //!
-//! - **granule** — the stripe-lock granularity and the step unit for
-//!   background sweeps (recovery, rebuild, scrub). Default 64 KiB. Parity is
-//!   bytewise, so granules never affect parity math — they bound how much
-//!   work one lock acquisition / one resumable step covers.
-//! - **region** — the write-intent dirty-region unit (default 64 MiB). A
+//! - **region** — the write-intent dirty-region unit (default 1 GiB). A
 //!   region is marked dirty before a write into it lands and cleared once
 //!   the write's data and parity are durable.
+//!
+//! Background sweeps (recovery, rebuild, scrub, verify) and large degraded
+//! reads stream internally in [`SWEEP_CHUNK_BYTES`] (256 KiB) chunks;
+//! stripe locks operate in `io_align` units, completely decoupled from sweep
+//! chunk sizing.
 //!
 //! Every method here is pure integer arithmetic with zero allocation.
 
 use crate::blockdev::BLOCK_ALIGN;
+use crate::meta::MAX_IO_ALIGN;
 
-/// Default granule size (64 KiB): the stripe-lock / background-step unit.
-pub const DEFAULT_GRANULE_SIZE: u64 = 64 * 1024;
+/// Internal streaming sweep chunk size (256 KiB) used by background sweeps
+/// (recovery, rebuild, scrub, verify) and large degraded reads.
+///
+/// Not persisted in config or checkpoints, so tuning this constant never
+/// breaks wire or `rebuild.state` compatibility.
+pub const SWEEP_CHUNK_BYTES: u64 = 256 * 1024;
+
+const _: () =
+    assert!(SWEEP_CHUNK_BYTES >= MAX_IO_ALIGN as u64 && SWEEP_CHUNK_BYTES.is_power_of_two());
 
 /// Default region size (1 GiB): the write-intent dirty-region unit.
 ///
@@ -33,14 +42,10 @@ pub const DEFAULT_REGION_SIZE: u64 = 1 << 30;
 /// Why an [`ArrayLayout`] failed validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayoutError {
-    /// `granule_size` is not a power of two.
-    GranuleNotPowerOfTwo,
-    /// `granule_size` is smaller than [`BLOCK_ALIGN`].
-    GranuleTooSmall,
     /// `region_size` is not a power of two.
     RegionNotPowerOfTwo,
-    /// `region_size` is not a multiple of `granule_size` (or is smaller).
-    RegionNotMultipleOfGranule,
+    /// `region_size` is smaller than [`BLOCK_ALIGN`].
+    RegionTooSmall,
     /// The array declares zero data disks.
     NoDataDisks,
     /// The array declares zero parity disks.
@@ -50,12 +55,8 @@ pub enum LayoutError {
 impl std::fmt::Display for LayoutError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let msg = match self {
-            LayoutError::GranuleNotPowerOfTwo => "granule size must be a power of two",
-            LayoutError::GranuleTooSmall => "granule size must be at least BLOCK_ALIGN",
             LayoutError::RegionNotPowerOfTwo => "region size must be a power of two",
-            LayoutError::RegionNotMultipleOfGranule => {
-                "region size must be a multiple of the granule size"
-            }
+            LayoutError::RegionTooSmall => "region size must be at least BLOCK_ALIGN",
             LayoutError::NoDataDisks => "array must have at least one data disk",
             LayoutError::NoParityDisks => "array must have at least one parity disk",
         };
@@ -86,13 +87,12 @@ pub const fn align_up(value: u64, align: u64) -> u64 {
     }
 }
 
-/// The granule/region geometry of a positional array.
+/// The region geometry of a positional array.
 ///
 /// Fields are private; construct via [`ArrayLayout::new`] so an instance is
 /// always valid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArrayLayout {
-    granule_size: u64,
     region_size: u64,
     num_data: u32,
     num_parity: u32,
@@ -101,27 +101,14 @@ pub struct ArrayLayout {
 impl ArrayLayout {
     /// Build a layout, validating the size invariants.
     ///
-    /// `granule_size` must be a power of two ≥ [`BLOCK_ALIGN`]. `region_size`
-    /// must be a power of two that is a whole multiple of `granule_size`. The
-    /// array needs at least one data disk and one parity disk.
-    pub fn new(
-        granule_size: u64,
-        region_size: u64,
-        num_data: u32,
-        num_parity: u32,
-    ) -> Result<Self, LayoutError> {
-        if !granule_size.is_power_of_two() {
-            return Err(LayoutError::GranuleNotPowerOfTwo);
-        }
-        if granule_size < BLOCK_ALIGN as u64 {
-            return Err(LayoutError::GranuleTooSmall);
-        }
+    /// `region_size` must be a power of two ≥ [`BLOCK_ALIGN`]. The array needs
+    /// at least one data disk and one parity disk.
+    pub fn new(region_size: u64, num_data: u32, num_parity: u32) -> Result<Self, LayoutError> {
         if !region_size.is_power_of_two() {
             return Err(LayoutError::RegionNotPowerOfTwo);
         }
-        // Both sizes are powers of two, so "multiple" reduces to "≥".
-        if region_size < granule_size {
-            return Err(LayoutError::RegionNotMultipleOfGranule);
+        if region_size < BLOCK_ALIGN as u64 {
+            return Err(LayoutError::RegionTooSmall);
         }
         if num_data == 0 {
             return Err(LayoutError::NoDataDisks);
@@ -130,16 +117,10 @@ impl ArrayLayout {
             return Err(LayoutError::NoParityDisks);
         }
         Ok(Self {
-            granule_size,
             region_size,
             num_data,
             num_parity,
         })
-    }
-
-    /// Granule size in bytes.
-    pub fn granule_size(&self) -> u64 {
-        self.granule_size
     }
 
     /// Region size in bytes.
@@ -157,38 +138,20 @@ impl ArrayLayout {
         self.num_parity
     }
 
-    /// Number of granules that make up one region.
-    pub fn granules_per_region(&self) -> u64 {
-        self.region_size / self.granule_size
-    }
-
     // ---- offset -> index ------------------------------------------------
-
-    /// Index of the granule containing byte `offset`.
-    pub fn granule_index(&self, offset: u64) -> u64 {
-        offset / self.granule_size
-    }
 
     /// Index of the region containing byte `offset`.
     pub(crate) fn region_index(&self, offset: u64) -> u64 {
         offset / self.region_size
     }
 
-    // ---- index -> byte position -----------------------------------------
-
-    /// Start byte offset of granule `index`.
-    pub(crate) fn granule_start(&self, index: u64) -> u64 {
-        index * self.granule_size
-    }
-
     // ---- zero-extension rules -------------------------------------------
 
     /// Minimum parity-disk length required to protect data disks of the given
-    /// lengths when clamping the final partial granule to `io_align`: the
-    /// largest data length rounded up to `io_align.max(1)` (`ParityCode`
-    /// operates bytewise and accepts any non-zero shard length). `io_align`
-    /// must be a power of two (or 0, which clamps to 1). Returns 0 for an empty
-    /// set.
+    /// lengths: the largest data length rounded up to `io_align.max(1)`
+    /// (`ParityCode` operates bytewise and accepts any non-zero shard length).
+    /// `io_align` must be a power of two (or 0, which clamps to 1). Returns 0
+    /// for an empty set.
     pub fn required_parity_len_aligned(
         &self,
         data_lens: impl IntoIterator<Item = u64>,
@@ -209,72 +172,45 @@ mod tests {
     use super::*;
 
     fn layout() -> ArrayLayout {
-        // 4 KiB granule, 16 KiB region — small so span math is easy to reason
-        // about while still exercising the multi-granule-per-region path.
-        ArrayLayout::new(4096, 16384, 3, 2).unwrap()
+        // 16 KiB region — small so span math is easy to reason about.
+        ArrayLayout::new(16384, 3, 2).unwrap()
     }
 
     #[test]
     fn defaults_are_valid() {
-        let l = ArrayLayout::new(DEFAULT_GRANULE_SIZE, DEFAULT_REGION_SIZE, 8, 2).unwrap();
-        assert_eq!(l.granule_size(), 65536);
+        let l = ArrayLayout::new(DEFAULT_REGION_SIZE, 8, 2).unwrap();
+        assert_eq!(SWEEP_CHUNK_BYTES, 256 * 1024);
         assert_eq!(l.region_size(), 1 << 30);
         assert_eq!(l.num_data(), 8);
         assert_eq!(l.num_parity(), 2);
-        assert_eq!(l.granules_per_region(), 16384);
     }
 
     #[test]
     fn validation_failures() {
-        // granule not a power of two
-        assert_eq!(
-            ArrayLayout::new(4096 * 3, 65536, 1, 1),
-            Err(LayoutError::GranuleNotPowerOfTwo)
-        );
-        // granule below BLOCK_ALIGN
-        assert_eq!(
-            ArrayLayout::new(2048, 65536, 1, 1),
-            Err(LayoutError::GranuleTooSmall)
-        );
         // region not a power of two
         assert_eq!(
-            ArrayLayout::new(4096, 4096 * 3, 1, 1),
+            ArrayLayout::new(4096 * 3, 1, 1),
             Err(LayoutError::RegionNotPowerOfTwo)
         );
-        // region smaller than granule
+        // region below BLOCK_ALIGN
         assert_eq!(
-            ArrayLayout::new(8192, 4096, 1, 1),
-            Err(LayoutError::RegionNotMultipleOfGranule)
+            ArrayLayout::new(2048, 1, 1),
+            Err(LayoutError::RegionTooSmall)
         );
-        // no data disks
-        assert_eq!(
-            ArrayLayout::new(4096, 4096, 0, 1),
-            Err(LayoutError::NoDataDisks)
-        );
-        // no parity disks
-        assert_eq!(
-            ArrayLayout::new(4096, 4096, 1, 0),
-            Err(LayoutError::NoParityDisks)
-        );
-        // region == granule is allowed (1x multiple)
-        assert!(ArrayLayout::new(4096, 4096, 1, 1).is_ok());
         // zero is not a power of two
         assert_eq!(
-            ArrayLayout::new(0, 4096, 1, 1),
-            Err(LayoutError::GranuleNotPowerOfTwo)
+            ArrayLayout::new(0, 1, 1),
+            Err(LayoutError::RegionNotPowerOfTwo)
         );
-    }
-
-    #[test]
-    fn granule_index_of_offset() {
-        let l = layout();
-        assert_eq!(l.granule_index(0), 0);
-        assert_eq!(l.granule_index(1), 0);
-        assert_eq!(l.granule_index(4095), 0);
-        // boundary: first byte of granule 1
-        assert_eq!(l.granule_index(4096), 1);
-        assert_eq!(l.granule_index(4097), 1);
-        assert_eq!(l.granule_index(8192), 2);
+        // no data disks
+        assert_eq!(ArrayLayout::new(4096, 0, 1), Err(LayoutError::NoDataDisks));
+        // no parity disks
+        assert_eq!(
+            ArrayLayout::new(4096, 1, 0),
+            Err(LayoutError::NoParityDisks)
+        );
+        // region == BLOCK_ALIGN is allowed
+        assert!(ArrayLayout::new(4096, 1, 1).is_ok());
     }
 
     #[test]
@@ -288,13 +224,6 @@ mod tests {
     }
 
     #[test]
-    fn index_to_byte_position() {
-        let l = layout();
-        assert_eq!(l.granule_start(0), 0);
-        assert_eq!(l.granule_start(3), 12288);
-    }
-
-    #[test]
     fn generic_alignment_helpers() {
         assert_eq!(align_down(1000, 256), 768);
         assert_eq!(align_up(1000, 256), 1024);
@@ -304,9 +233,8 @@ mod tests {
 
     #[test]
     fn required_parity_len_aligned_uses_io_align() {
-        let l = ArrayLayout::new(64 * 1024, 64 * 1024, 2, 1).unwrap();
-        // 132 KiB is 4 KiB-aligned but NOT 64 KiB-aligned: stays 132 KiB
-        // under io_align = 4 KiB.
+        let l = ArrayLayout::new(64 * 1024, 2, 1).unwrap();
+        // 132 KiB is 4 KiB-aligned: stays 132 KiB under io_align = 4 KiB.
         assert_eq!(
             l.required_parity_len_aligned([132 * 1024, 68 * 1024], 4096),
             132 * 1024

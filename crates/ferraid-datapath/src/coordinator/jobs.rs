@@ -22,6 +22,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use ferraid_core::array::{ArrayError, OpKind, OpUnit, Progress, RecoveryReport};
+use ferraid_core::layout::SWEEP_CHUNK_BYTES;
 use ferraid_proto::rpc::{JobAction, RpcErrorCode};
 use ferraid_proto::status::{
     CompletedJob, EventKind, JobHistory, JobOutcome, JobTerminalState, LiveJobSnapshot, OpProgress,
@@ -54,7 +55,6 @@ pub(crate) struct BackgroundJob {
     running: Cell<bool>,
     cancellable: Cell<bool>,
     unit_bytes: Cell<u64>,
-    granule_bytes: Cell<u64>,
     snapshot: RefCell<Option<LiveJobSnapshot>>,
     cancelled: Cell<bool>,
     paused: Cell<bool>,
@@ -229,7 +229,6 @@ impl BackgroundJob {
         snapshot: Option<LiveJobSnapshot>,
         started: Option<Instant>,
         unit_bytes: u64,
-        granule_bytes: u64,
         cancellable: bool,
     ) -> Self {
         Self {
@@ -238,7 +237,6 @@ impl BackgroundJob {
             running: Cell::new(running),
             cancellable: Cell::new(cancellable),
             unit_bytes: Cell::new(unit_bytes),
-            granule_bytes: Cell::new(granule_bytes),
             snapshot: RefCell::new(snapshot),
             cancelled: Cell::new(false),
             paused: Cell::new(false),
@@ -269,16 +267,7 @@ impl BackgroundJob {
     }
 
     pub(crate) fn new(boot_id: u64, unit_bytes: u64, cancellable: bool) -> Self {
-        Self::new_with(
-            boot_id,
-            0,
-            false,
-            None,
-            None,
-            unit_bytes,
-            unit_bytes,
-            cancellable,
-        )
+        Self::new_with(boot_id, 0, false, None, None, unit_bytes, cancellable)
     }
 
     /// A job born already running (boot recovery driver).
@@ -287,7 +276,6 @@ impl BackgroundJob {
         job_id: u64,
         initial: LiveJobSnapshot,
         unit_bytes: u64,
-        granule_bytes: u64,
         cancellable: bool,
     ) -> Self {
         Self::new_with(
@@ -297,18 +285,12 @@ impl BackgroundJob {
             Some(initial),
             Some(Instant::now()),
             unit_bytes,
-            granule_bytes,
             cancellable,
         )
     }
 
     /// Initial boot-time recovery job, born running before the first step.
-    pub(crate) fn new_boot_recovery(
-        boot_id: u64,
-        job_id: u64,
-        granule_size: u64,
-        region_size: u64,
-    ) -> Self {
+    pub(crate) fn new_boot_recovery(boot_id: u64, job_id: u64, region_size: u64) -> Self {
         Self::new_running(
             boot_id,
             job_id,
@@ -320,13 +302,12 @@ impl BackgroundJob {
                     total: 0,
                     done: false,
                 },
-                granules_rewritten: 0,
-                unrecoverable_granules: 0,
-                total_granules: 0,
+                bytes_rewritten: 0,
+                unrecoverable_bytes: 0,
+                total_bytes: 0,
                 was_clean: false,
             }),
             region_size,
-            granule_size,
             false,
         )
     }
@@ -476,19 +457,15 @@ impl BackgroundJob {
         let elapsed_ms = self.elapsed_ms();
         let paused = self.paused.get();
         let unit_bytes = self.unit_bytes.get();
-        let granule_bytes = self.granule_bytes.get();
         let rate = if elapsed_ms > 0 && !paused {
             let (done_bytes, remaining_bytes) = match &snapshot {
-                LiveJobSnapshot::Recovery(r) if r.total_granules > 0 && granule_bytes > 0 => {
+                LiveJobSnapshot::Recovery(r) if r.total_bytes > 0 => {
                     let done = r
-                        .granules_rewritten
-                        .saturating_add(r.unrecoverable_granules)
-                        .min(r.total_granules);
-                    let rem = r.total_granules.saturating_sub(done);
-                    (
-                        done.saturating_mul(granule_bytes),
-                        rem.saturating_mul(granule_bytes),
-                    )
+                        .bytes_rewritten
+                        .saturating_add(r.unrecoverable_bytes)
+                        .min(r.total_bytes);
+                    let rem = r.total_bytes.saturating_sub(done);
+                    (done, rem)
                 }
                 _ => {
                     let p = snapshot.progress();
@@ -544,12 +521,12 @@ pub(crate) struct JobRegistry {
 }
 
 impl JobRegistry {
-    pub(crate) fn new(boot_id: u64, granule_size: u64, region_size: u64) -> Self {
+    pub(crate) fn new(boot_id: u64, region_size: u64) -> Self {
         Self {
-            rebuild: BackgroundJob::new(boot_id, granule_size, true),
-            scrub: BackgroundJob::new(boot_id, granule_size, true),
-            verify: BackgroundJob::new(boot_id, granule_size, true),
-            recovery: BackgroundJob::new_boot_recovery(boot_id, 1, granule_size, region_size),
+            rebuild: BackgroundJob::new(boot_id, 1, true),
+            scrub: BackgroundJob::new(boot_id, 1, true),
+            verify: BackgroundJob::new(boot_id, 1, true),
+            recovery: BackgroundJob::new_boot_recovery(boot_id, 1, region_size),
             boot_id,
             next_job_id: Cell::new(2),
             idle_clear_running: Cell::new(false),
@@ -720,12 +697,12 @@ fn apply_job_control_to(
     }
 }
 
-/// Granules processed per `recover_step_granules` batch during boot recovery
-/// (matching `scrub_step(32)` / `verify_step(32)`).
-pub(crate) const RECOVERY_STEP_GRANULES: u64 = 32;
+/// Bytes processed per `recover_step_bytes` batch during boot recovery
+/// (1 internal [`SWEEP_CHUNK_BYTES`] = 256 KiB wave per cooperative yield).
+pub(crate) const RECOVERY_STEP_BYTES: u64 = SWEEP_CHUNK_BYTES;
 
-/// Drive boot-time dirty-region recovery to completion using granule-bounded
-/// batches (`recover_step_granules`), updating progress snapshots after each
+/// Drive boot-time dirty-region recovery to completion using byte-bounded
+/// batches (`recover_step_bytes`), updating progress snapshots after each
 /// batch and aborting cleanly on shutdown.
 pub(crate) async fn run_recovery(
     core: &Core,
@@ -733,7 +710,7 @@ pub(crate) async fn run_recovery(
     shutdown: &Cell<bool>,
     mut on_progress: impl FnMut(),
 ) -> Result<Option<RecoveryReport>, ArrayError> {
-    let plan = core.recover_step_granules(0).await?;
+    let plan = core.recover_step_bytes(0).await?;
     job.publish_snapshot(LiveJobSnapshot::Recovery(plan));
     on_progress();
     if plan.progress.done {
@@ -743,7 +720,7 @@ pub(crate) async fn run_recovery(
         if shutdown.get() {
             return Ok(None);
         }
-        let r = core.recover_step_granules(RECOVERY_STEP_GRANULES).await?;
+        let r = core.recover_step_bytes(RECOVERY_STEP_BYTES).await?;
         job.publish_snapshot(LiveJobSnapshot::Recovery(r));
         on_progress();
         if r.progress.done {
@@ -897,9 +874,9 @@ impl CoordState {
                     total: 0,
                     done: true,
                 },
-                granules_rewritten: 0,
-                unrecoverable_granules: 0,
-                total_granules: 0,
+                bytes_rewritten: 0,
+                unrecoverable_bytes: 0,
+                total_bytes: 0,
                 was_clean: read_only_was_clean,
             };
             self.core.set_now_ticks(self.now_ticks_ms());
@@ -935,10 +912,10 @@ impl CoordState {
                 Ok(Some(r)) => {
                     st.core.set_now_ticks(st.now_ticks_ms());
                     log::info!(
-                        "recovery: clean={} regions={} granules={}",
+                        "recovery: clean={} regions={} bytes={}",
                         r.was_clean,
                         r.progress.total,
-                        r.granules_rewritten
+                        r.bytes_rewritten
                     );
                     let outcome = RecoveryOutcome {
                         recovered_regions: r.progress.total,
@@ -1015,7 +992,6 @@ mod tests {
                 members: Vec::new(),
                 ops: Vec::new(),
                 recent_jobs: Vec::new(),
-                granule_size: 4096,
                 region_size: 65536,
                 parity_cover: 65536,
                 metadata: MetadataStatus::default(),
@@ -1033,12 +1009,12 @@ mod tests {
         ScrubReport {
             progress: Progress {
                 kind: OpKind::Scrub,
-                unit: OpUnit::Granules,
+                unit: OpUnit::Bytes,
                 cursor,
                 total,
                 done,
             },
-            clean: cursor.saturating_sub(items.len() as u64),
+            clean_bytes: cursor.saturating_sub(items.len() as u64),
             repaired_parity: items.len() as u64,
             repairs: BoundedSample {
                 items: items.to_vec(),
@@ -1092,7 +1068,7 @@ mod tests {
     ) -> PausedTestHarness {
         let exe = smol::LocalExecutor::new();
         let peek = test_peek();
-        let registry = Rc::new(JobRegistry::new(1, 4096, 65536));
+        let registry = Rc::new(JobRegistry::new(1, 65536));
         let shutdown = Rc::new(Cell::new(false));
         let steps_run = Rc::new(Cell::new(0u64));
         let cancel_called = Rc::new(Cell::new(false));
@@ -1350,7 +1326,7 @@ mod tests {
     #[test]
     fn job_registry_controls_and_outcome_visible_before_progress_clears() {
         let peek = test_peek();
-        let registry = JobRegistry::new(77, 4096, 65536);
+        let registry = JobRegistry::new(77, 65536);
 
         // Boot recovery starts running with (boot_id=77, job_id=1) and appears in active progress.
         let active = registry.collect_active_progress();
@@ -1503,14 +1479,13 @@ mod tests {
     }
 
     #[test]
-    fn recovery_op_progress_uses_granules_for_rate_and_eta_mid_region() {
-        let granule_size = 4096u64;
+    fn recovery_op_progress_uses_bytes_for_rate_and_eta_mid_region() {
         let region_size = 1 << 20;
-        let job = BackgroundJob::new_boot_recovery(9, 1, granule_size, region_size);
+        let job = BackgroundJob::new_boot_recovery(9, 1, region_size);
         job.started
             .set(Some(Instant::now() - std::time::Duration::from_secs(2)));
 
-        // Mid-region progress: 0/1 regions finished, but 500/1000 granules done.
+        // Mid-region progress: 0/1 regions finished, but 2_048_000 / 4_096_000 bytes done.
         job.publish_snapshot(LiveJobSnapshot::Recovery(RecoveryReport {
             progress: Progress {
                 kind: OpKind::Recovery,
@@ -1519,16 +1494,16 @@ mod tests {
                 total: 1,
                 done: false,
             },
-            granules_rewritten: 450,
-            unrecoverable_granules: 50,
-            total_granules: 1000,
+            bytes_rewritten: 450 * 4096,
+            unrecoverable_bytes: 50 * 4096,
+            total_bytes: 1000 * 4096,
             was_clean: false,
         }));
         let op = job.op_progress().expect("recovery progress active");
         // 500 * 4096 = 2_048_000 bytes over ~2 s => ~1_024_000 B/s, ETA ~2000 ms.
         assert!(
             op.rate.bytes_per_sec >= 500_000 && op.rate.bytes_per_sec <= 1_100_000,
-            "expected granule-based throughput ~1 MiB/s mid-region, got {:?}",
+            "expected byte-based throughput ~1 MiB/s mid-region, got {:?}",
             op.rate
         );
         let eta = op.rate.eta_ms.expect("ETA must be computed mid-region");
@@ -1537,7 +1512,7 @@ mod tests {
             "expected ETA ~2000 ms, got {eta} ms"
         );
 
-        // Fallback when total_granules == 0 uses region_size.
+        // Fallback when total_bytes == 0 uses region_size.
         job.publish_snapshot(LiveJobSnapshot::Recovery(RecoveryReport {
             progress: Progress {
                 kind: OpKind::Recovery,
@@ -1546,9 +1521,9 @@ mod tests {
                 total: 4,
                 done: false,
             },
-            granules_rewritten: 0,
-            unrecoverable_granules: 0,
-            total_granules: 0,
+            bytes_rewritten: 0,
+            unrecoverable_bytes: 0,
+            total_bytes: 0,
             was_clean: false,
         }));
         let fallback = job.op_progress().expect("fallback progress active");
@@ -1562,7 +1537,7 @@ mod tests {
 
     #[test]
     fn job_registry_release_idle_clear_preserves_history_and_releases_slot() {
-        let registry = JobRegistry::new(55, 4096, 65536);
+        let registry = JobRegistry::new(55, 65536);
 
         // 1. Real clear allocates job_id=2, records history, and releases the slot.
         assert!(registry.try_begin_idle_clear());

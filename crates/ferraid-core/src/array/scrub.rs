@@ -1,4 +1,4 @@
-//! Scrub: sweep every granule position checking codeword consistency and, on
+//! Scrub: sweep the parity extent checking codeword consistency and, on
 //! mismatch, trusting the data disks and rewriting parity to match (never the
 //! reverse — there is no attribution). Requires an all-healthy array. Resumable
 //! via `scrub_step`; state in `ArrayCore::scrub`.
@@ -11,7 +11,7 @@ use super::status::{BoundedSample, OpKind, OpUnit, Progress};
 use super::sweep::ConsistencyReport;
 use super::{ArrayCore, ArrayError};
 
-/// How many repaired granule indices a scrub report keeps verbatim; further
+/// How many repaired byte offsets a scrub report keeps verbatim; further
 /// repairs only increment `repairs.dropped`.
 pub const SCRUB_REPAIR_SAMPLE_CAP: usize = 16;
 
@@ -20,13 +20,13 @@ pub const SCRUB_REPAIR_SAMPLE_CAP: usize = 16;
 /// [`ArrayCore::scrub_report`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScrubReport {
-    /// Granule cursor over the parity extent.
+    /// Byte cursor over the parity extent (`parity_cover`).
     pub progress: Progress,
-    /// Codeword-consistent granule positions.
-    pub clean: u64,
-    /// Inconsistent positions where parity was rewritten from data.
+    /// Codeword-consistent bytes checked.
+    pub clean_bytes: u64,
+    /// Number of inconsistent sweep chunks where parity was rewritten from data.
     pub repaired_parity: u64,
-    /// The granule indices repaired, capped at [`SCRUB_REPAIR_SAMPLE_CAP`]
+    /// Byte offsets repaired, capped at [`SCRUB_REPAIR_SAMPLE_CAP`]
     /// (so an operator can see WHERE, without unbounded growth).
     pub repairs: BoundedSample<u64>,
     /// True when the scrub was cancelled before completion.
@@ -38,16 +38,16 @@ impl ConsistencyReport for ScrubReport {
     const REPAIRS_PARITY: bool = true;
     const HEALTHY_ERR: &'static str = "scrub requires a healthy array";
 
-    fn new_report(total: u64) -> Self {
+    fn new_report(total_bytes: u64) -> Self {
         Self {
             progress: Progress {
                 kind: OpKind::Scrub,
-                unit: OpUnit::Granules,
+                unit: OpUnit::Bytes,
                 cursor: 0,
-                total,
+                total: total_bytes,
                 done: false,
             },
-            clean: 0,
+            clean_bytes: 0,
             repaired_parity: 0,
             repairs: BoundedSample::default(),
             aborted: false,
@@ -62,23 +62,25 @@ impl ConsistencyReport for ScrubReport {
         &mut self.progress
     }
 
-    fn note_clean(&mut self) {
-        self.clean += 1;
+    fn note_clean(&mut self, bytes: u64) {
+        self.clean_bytes = self.clean_bytes.saturating_add(bytes);
     }
 
-    fn note_mismatch(&mut self, granule: u64) {
+    fn note_mismatch(&mut self, offset: u64, _bytes: u64) {
         self.repaired_parity += 1;
-        self.repairs.push(SCRUB_REPAIR_SAMPLE_CAP, granule);
+        self.repairs.push(SCRUB_REPAIR_SAMPLE_CAP, offset);
     }
 }
 
 impl<D: BlockDev> ArrayCore<D> {
-    /// Advance a scrub by up to `max_granules` granule positions.
+    /// Advance a scrub by up to `max_bytes` bytes (streaming in
+    /// [`crate::layout::SWEEP_CHUNK_BYTES`] chunks, rounding positive budgets
+    /// up to `io_align`).
     ///
-    /// Starts implicitly at position zero; resumable and executor-agnostic.
+    /// Starts implicitly at offset zero; resumable and executor-agnostic.
     /// Requires an all-healthy array (degraded arrays should rebuild first).
     ///
-    /// UNRAID-style policy: per granule position, check codeword consistency
+    /// UNRAID-style policy: per sweep chunk, check codeword consistency
     /// (parity recomputed from data == stored parity). On mismatch, the data
     /// disks are trusted and parity is rewritten to match them. With no
     /// content hashes there is no attribution: a silently-corrupt DATA disk
@@ -90,8 +92,8 @@ impl<D: BlockDev> ArrayCore<D> {
     /// scrub with the error; the healthy-array gate then refuses further
     /// steps until the disk is replaced and rebuilt. Scrub is a maintenance
     /// sweep — unlike recovery it has no reason to limp on degraded.
-    pub async fn scrub_step(&self, max_granules: u64) -> Result<ScrubReport, ArrayError> {
-        self.consistency_sweep_step(&self.scrub, max_granules).await
+    pub async fn scrub_step(&self, max_bytes: u64) -> Result<ScrubReport, ArrayError> {
+        self.consistency_sweep_step(&self.scrub, max_bytes).await
     }
 
     /// Live snapshot of the in-flight scrub, if one is running (equal to

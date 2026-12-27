@@ -216,10 +216,9 @@ fn format_array_meta(out: &mut String, meta: &ArrayMeta, style: RenderStyle) {
     );
     let _ = writeln!(
         out,
-        "    format_version: {}   placement: {}   granule: {}   region: {}",
+        "    format_version: {}   placement: {}   region: {}",
         meta.format_version,
         meta.config_placement,
-        human_bytes(meta.granule_size),
         human_bytes(meta.region_size)
     );
     let _ = writeln!(out, "    members ({}):", meta.members.len());
@@ -483,7 +482,6 @@ mod tests {
             "inspectpool",
             std::slice::from_ref(&d0),
             std::slice::from_ref(&p0),
-            4096,
             64 << 10,
             &CreateOptions {
                 config_placement: ConfigPlacement::OnDisk,
@@ -608,7 +606,6 @@ mod tests {
             "corruptpool",
             std::slice::from_ref(&d0),
             std::slice::from_ref(&p0),
-            4096,
             64 << 10,
             &CreateOptions {
                 config_placement: ConfigPlacement::OnDisk,
@@ -767,7 +764,6 @@ mod tests {
             "hostonlypool",
             std::slice::from_ref(&d0),
             std::slice::from_ref(&p0),
-            4096,
             64 << 10,
             &CreateOptions {
                 config_placement: ConfigPlacement::Host,
@@ -811,7 +807,6 @@ mod tests {
             "demo",
             std::slice::from_ref(&d0),
             &[p0.clone(), p1.clone()],
-            4096,
             64 << 10,
             &CreateOptions {
                 config_placement: ConfigPlacement::OnDisk,
@@ -965,7 +960,6 @@ mod tests {
             config_placement: ConfigPlacement::OnDisk,
             array_guid: PoolGuid::try_from(Guid([0xab; 16])).unwrap(),
             array_name: PoolName::new(name).unwrap(),
-            granule_size: 4096,
             region_size: 64 << 10,
             io_align: DEFAULT_IO_ALIGN,
             members: vec![

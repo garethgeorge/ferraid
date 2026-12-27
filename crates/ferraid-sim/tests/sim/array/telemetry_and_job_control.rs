@@ -10,11 +10,11 @@
 //!    and `FailClosed`) bumping `intent_errors` + `last_error` and latching
 //!    `intent_degraded` without failing healthy parity disks, contrasted with
 //!    `OnParityDisk`.
-//! 4. Read-only `verify_step`, `verify_report`, partial-final-granule handling,
+//! 4. Read-only `verify_step`, `verify_report`, partial-final-tail handling,
 //!    mismatch sample capping, and `cancel_verify`.
 //! 5. `cancel_scrub` and `cancel_rebuild` (data and parity) cleanly resetting
 //!    active ops and returning rebuilding members to `Failed`.
-//! 6. Mid-rebuild simulated crash at persisted `RebuildState::cursor_granule`
+//! 6. Mid-rebuild simulated crash at persisted `RebuildState::cursor_bytes`
 //!    resumed via `replace_disk_at_cursor` reconstructing the full disk matching
 //!    the oracle 100% (both data and parity rebuilds, plus `start == total`
 //!    and `start > total` boundary checks).
@@ -46,7 +46,7 @@ use ferraid_sim::testkit::{
 };
 use ferraid_sim::{FaultAction, OpKind as DevOp, SimDev, SimExecutor, sim_test_seed, substream};
 
-const GRANULE: u64 = 4096;
+const CHUNK: u64 = 4096;
 const REGION: u64 = 16 * 1024;
 const UUID: [u8; 16] = [0xD2; 16];
 
@@ -59,7 +59,7 @@ fn assert_stats_sum_with_retired<D: BlockDev>(core: &ArrayCore<D>, retired: Arra
         expected.guest_read_bytes += m.guest_read_bytes;
         expected.guest_write_bytes += m.guest_write_bytes;
         expected.degraded_reads += m.degraded_reads;
-        expected.reconstructed_granules += m.reconstructed_granules;
+        expected.reconstructed_bytes += m.reconstructed_bytes;
         expected.dev_reads += m.dev_reads;
         expected.dev_writes += m.dev_writes;
         expected.dev_read_bytes += m.dev_read_bytes;
@@ -102,8 +102,8 @@ fn exact_counters_and_write_amp_rmw_degraded_rebuild_scrub_verify() {
     let _seed = sim_test_seed("exact_counters_and_write_amp_rmw_degraded_rebuild_scrub_verify");
     for &(n_data, n_parity) in &[(2usize, 1u32), (3usize, 2u32)] {
         let seed = _seed.derived(n_parity as u64);
-        let data_lens = vec![32 * 1024; n_data]; // 8 granules, 2 regions
-        let params = RigParams::new(GRANULE, REGION, UUID);
+        let data_lens = vec![32 * 1024; n_data]; // 32 KiB, 2 regions
+        let params = RigParams::new(REGION, UUID);
         let mut ex = SimExecutor::from_seed(seed);
         let mut rng = substream(seed, "counters");
 
@@ -224,7 +224,7 @@ fn exact_counters_and_write_amp_rmw_degraded_rebuild_scrub_verify() {
         assert_eq!(s4.dev_read_bytes - s3.dev_read_bytes, 8192);
         assert_eq!(s4.degraded_reads, 0);
 
-        // --- E. Degraded read of 2 granules (8 KiB) on failed Data(0) ---
+        // --- E. Degraded read of 8 KiB on failed Data(0) ---
         let d0_before = metrics_for(&rig.core, DiskRef::Data(0));
         rig.core.fail_disk(DiskRef::Data(0));
         {
@@ -241,19 +241,19 @@ fn exact_counters_and_write_amp_rmw_degraded_rebuild_scrub_verify() {
         assert_eq!(d0_after.guest_read_bytes - d0_before.guest_read_bytes, 8192);
         assert_eq!(d0_after.degraded_reads - d0_before.degraded_reads, 1);
         assert_eq!(
-            d0_after.reconstructed_granules - d0_before.reconstructed_granules,
-            2
+            d0_after.reconstructed_bytes - d0_before.reconstructed_bytes,
+            8192
         );
         // Failed disk itself received ZERO physical reads!
         assert_eq!(d0_after.dev_reads - d0_before.dev_reads, 0);
         // Minimal-parity decode reads (n_data - 1) healthy data disks + only 1
-        // healthy parity disk (`P`) = `n_data` disks per granule (2 granules);
-        // extra healthy parities (`Q`/`R`) are neither read nor reconstructed.
+        // healthy parity disk (`P`) = `n_data` disks in a single 8 KiB span
+        // (extra healthy parities `Q`/`R` are neither read nor reconstructed).
         let minimal_survivors = n_data as u64;
-        assert_eq!(s5.dev_reads - s4.dev_reads, 2 * minimal_survivors);
+        assert_eq!(s5.dev_reads - s4.dev_reads, minimal_survivors);
         assert_eq!(
             s5.dev_read_bytes - s4.dev_read_bytes,
-            2 * minimal_survivors * GRANULE
+            minimal_survivors * 8192
         );
 
         // --- F. Rebuild Data(0) ---
@@ -280,7 +280,7 @@ fn exact_counters_and_write_amp_rmw_degraded_rebuild_scrub_verify() {
             intent_errors: d0_evicted.intent_errors,
             ..ArrayStats::default()
         };
-        let total_granules = data_lens[0] / GRANULE;
+        let total_chunks = data_lens[0] / CHUNK;
         let spare = SimDev::new(data_lens[0], substream(seed, "spare-d0"));
         rig.core
             .replace_disk(DiskRef::Data(0), spare.clone(), None)
@@ -303,8 +303,8 @@ fn exact_counters_and_write_amp_rmw_degraded_rebuild_scrub_verify() {
         assert_eq!(d0_pre_rb.guest_write_bytes, d0_evicted.guest_write_bytes);
         assert_eq!(d0_pre_rb.degraded_reads, d0_evicted.degraded_reads);
         assert_eq!(
-            d0_pre_rb.reconstructed_granules,
-            d0_evicted.reconstructed_granules
+            d0_pre_rb.reconstructed_bytes,
+            d0_evicted.reconstructed_bytes
         );
         let s_pre_rb = rig.core.stats();
         assert_eq!(
@@ -313,25 +313,26 @@ fn exact_counters_and_write_amp_rmw_degraded_rebuild_scrub_verify() {
         );
         {
             let c = rig.core.clone();
-            let rep = drive(&mut ex, async move { c.rebuild_step(100).await }).unwrap();
+            let rep = drive(&mut ex, async move { c.rebuild_step(100 * CHUNK).await }).unwrap();
             assert!(rep.progress.done);
         }
         let d0_post_rb = metrics_for(&rig.core, DiskRef::Data(0));
         let s_post_rb = rig.core.stats();
         assert_eq!(d0_post_rb.guest_writes - d0_pre_rb.guest_writes, 0);
-        assert_eq!(d0_post_rb.dev_writes - d0_pre_rb.dev_writes, total_granules);
+        assert_eq!(d0_post_rb.dev_writes - d0_pre_rb.dev_writes, 1);
         assert_eq!(
             d0_post_rb.dev_write_bytes - d0_pre_rb.dev_write_bytes,
             data_lens[0]
         );
         assert_eq!(d0_post_rb.dev_flushes - d0_pre_rb.dev_flushes, 1);
         assert_eq!(
-            d0_post_rb.reconstructed_granules - d0_pre_rb.reconstructed_granules,
-            total_granules
+            d0_post_rb.reconstructed_bytes - d0_pre_rb.reconstructed_bytes,
+            data_lens[0]
         );
+        assert_eq!(s_post_rb.dev_reads - s_pre_rb.dev_reads, minimal_survivors);
         assert_eq!(
-            s_post_rb.dev_reads - s_pre_rb.dev_reads,
-            total_granules * minimal_survivors
+            s_post_rb.dev_read_bytes - s_pre_rb.dev_read_bytes,
+            data_lens[0] * minimal_survivors
         );
 
         // Settle before verify/scrub so parity is completely clean.
@@ -340,21 +341,28 @@ fn exact_counters_and_write_amp_rmw_degraded_rebuild_scrub_verify() {
             drive(&mut ex, async move { c.settle().await }).unwrap();
         }
 
-        // Corrupt 2 parity granules directly on Parity(0).
+        // Corrupt 2 parity chunks directly on Parity(0).
         rig.parity[0].corrupt_durable(0, 16, &mut rng);
-        rig.parity[0].corrupt_durable(3 * GRANULE, 16, &mut rng);
+        rig.parity[0].corrupt_durable(3 * CHUNK, 16, &mut rng);
         let p0_before_verify = rig.parity[0].durable_snapshot();
 
         // --- G. Verify (strictly read-only!) ---
         let s_pre_ver = rig.core.stats();
         {
             let c = rig.core.clone();
-            let vrep = drive(&mut ex, async move { c.verify_step(100).await }).unwrap();
+            let vrep = drive(&mut ex, async move {
+                loop {
+                    let r = c.verify_step(CHUNK).await.unwrap();
+                    if r.progress.done {
+                        return r;
+                    }
+                }
+            });
             assert!(vrep.progress.done);
             assert!(!vrep.aborted);
-            assert_eq!(vrep.clean_granules, total_granules - 2);
-            assert_eq!(vrep.mismatched_granules, 2);
-            assert_eq!(vrep.mismatches.items, vec![0, 3]);
+            assert_eq!(vrep.clean_bytes, data_lens[0] - 2 * CHUNK);
+            assert_eq!(vrep.mismatched_bytes, 2 * CHUNK);
+            assert_eq!(vrep.mismatches.items, vec![0, 3 * CHUNK]);
         }
         let s_post_ver = rig.core.stats();
         assert_eq!(s_post_ver.guest_reads - s_pre_ver.guest_reads, 0);
@@ -364,7 +372,7 @@ fn exact_counters_and_write_amp_rmw_degraded_rebuild_scrub_verify() {
         let all_members = n_data as u64 + p;
         assert_eq!(
             s_post_ver.dev_reads - s_pre_ver.dev_reads,
-            total_granules * all_members
+            total_chunks * all_members
         );
         assert_eq!(
             rig.parity[0].durable_snapshot(),
@@ -372,29 +380,36 @@ fn exact_counters_and_write_amp_rmw_degraded_rebuild_scrub_verify() {
             "verify must NEVER mutate parity bytes"
         );
 
-        // --- H. Scrub repairs the 2 mismatched granules ---
+        // --- H. Scrub repairs the 2 mismatched chunks ---
         let s_pre_scrub = rig.core.stats();
         {
             let c = rig.core.clone();
-            let srep = drive(&mut ex, async move { c.scrub_step(100).await }).unwrap();
+            let srep = drive(&mut ex, async move {
+                loop {
+                    let r = c.scrub_step(CHUNK).await.unwrap();
+                    if r.progress.done {
+                        return r;
+                    }
+                }
+            });
             assert!(srep.progress.done);
             assert!(!srep.aborted);
-            assert_eq!(srep.clean, total_granules - 2);
+            assert_eq!(srep.clean_bytes, data_lens[0] - 2 * CHUNK);
             assert_eq!(srep.repaired_parity, 2);
-            assert_eq!(srep.repairs.items, vec![0, 3]);
+            assert_eq!(srep.repairs.items, vec![0, 3 * CHUNK]);
         }
         let s_post_scrub = rig.core.stats();
         assert_eq!(s_post_scrub.guest_reads - s_pre_scrub.guest_reads, 0);
         assert_eq!(s_post_scrub.guest_writes - s_pre_scrub.guest_writes, 0);
         assert_eq!(
             s_post_scrub.dev_reads - s_pre_scrub.dev_reads,
-            total_granules * all_members
+            total_chunks * all_members
         );
-        // Only the 2 mismatched granules rewrite parity (all P parity disks), then flush P parity disks.
+        // Only the 2 mismatched chunks rewrite parity (all P parity disks), then flush P parity disks.
         assert_eq!(s_post_scrub.dev_writes - s_pre_scrub.dev_writes, 2 * p);
         assert_eq!(
             s_post_scrub.dev_write_bytes - s_pre_scrub.dev_write_bytes,
-            2 * p * GRANULE
+            2 * p * CHUNK
         );
         assert_eq!(s_post_scrub.dev_flushes - s_pre_scrub.dev_flushes, p);
         assert_stats_sum_with_retired(&rig.core, retired_d0);
@@ -412,7 +427,7 @@ fn inflight_guard_never_leaks_on_cancellation_and_errors_record_exact_metadata()
     );
     let seed = _seed.get();
     let data_lens = [32 * 1024, 32 * 1024];
-    let params = RigParams::new(GRANULE, REGION, UUID);
+    let params = RigParams::new(REGION, UUID);
     let mut ex = SimExecutor::from_seed(seed);
     let rig = drive(&mut ex, async move {
         SimRig::build(seed, &data_lens, 1, params).await
@@ -611,7 +626,7 @@ fn external_intent_eio_bumps_intent_errors_and_latches_degraded_without_failing_
             IoOpKind::IntentFlush,
         ),
     ] {
-        let layout = ArrayLayout::new(GRANULE, REGION, 2, 1).unwrap();
+        let layout = ArrayLayout::new(REGION, 2, 1).unwrap();
         let d0 = SimDev::new(disk_len, substream(seed, "oa-d0"));
         let d1 = SimDev::new(disk_len, substream(seed, "oa-d1"));
         let p0 = SimDev::new(disk_len, substream(seed, "oa-p0"));
@@ -662,7 +677,7 @@ fn external_intent_eio_bumps_intent_errors_and_latches_degraded_without_failing_
     }
 
     // Contrast: OnParityDisk fatal intent EIO records intent_errors AND marks parity Failed.
-    let layout = ArrayLayout::new(GRANULE, REGION, 2, 1).unwrap();
+    let layout = ArrayLayout::new(REGION, 2, 1).unwrap();
     let d0 = SimDev::new(disk_len, substream(seed, "op-d0"));
     let d1 = SimDev::new(disk_len, substream(seed, "op-d1"));
     let p0 = SimDev::new(disk_len, substream(seed, "op-p0"));
@@ -689,17 +704,17 @@ fn external_intent_eio_bumps_intent_errors_and_latches_degraded_without_failing_
 }
 
 // ============================================================================
-// 4. Verify (read-only), partial final granule, mismatch cap, and cancel_verify
+// 4. Verify (read-only), partial final tail, mismatch cap, and cancel_verify
 // ============================================================================
 
 #[test]
-fn verify_step_detects_mismatches_read_only_partial_granule_cap_and_cancel() {
+fn verify_step_detects_mismatches_read_only_partial_tail_cap_and_cancel() {
     let _seed =
-        sim_test_seed("verify_step_detects_mismatches_read_only_partial_granule_cap_and_cancel");
-    // Part A: Partial final granule (granule = 64 KiB, data_lens = [68 KiB, 32 KiB], parity_cover = 68 KiB).
+        sim_test_seed("verify_step_detects_mismatches_read_only_partial_tail_cap_and_cancel");
+    // Part A: Partial final tail (data_lens = [68 KiB, 32 KiB], parity_cover = 68 KiB).
     {
         let seed = _seed.derived(0);
-        const G64: u64 = 64 * 1024;
+        const C64: u64 = 64 * 1024;
         const R64: u64 = 64 * 1024;
         let data_lens = [68 * 1024u64, 32 * 1024u64];
         let parity_len = 68 * 1024u64;
@@ -707,7 +722,7 @@ fn verify_step_detects_mismatches_read_only_partial_granule_cap_and_cancel() {
         let mut ex = SimExecutor::from_seed(seed);
         let mut rng = substream(seed, "verify-partial");
 
-        let layout = ArrayLayout::new(G64, R64, 2, 2).unwrap();
+        let layout = ArrayLayout::new(R64, 2, 2).unwrap();
         let d_devs: Vec<SimDev> = data_lens
             .iter()
             .enumerate()
@@ -731,7 +746,7 @@ fn verify_step_detects_mismatches_read_only_partial_granule_cap_and_cancel() {
             .collect();
         let core = open_sim_core(layout, d_devs.clone(), p_devs.clone(), intents).unwrap();
 
-        // Populate data including the 4 KiB partial final granule [64 KiB..68 KiB).
+        // Populate data including the 4 KiB partial final tail [64 KiB..68 KiB).
         let wbuf = make_buf(4096, &mut rng);
         {
             let c = core.clone();
@@ -741,46 +756,53 @@ fn verify_step_detects_mismatches_read_only_partial_granule_cap_and_cancel() {
             });
         }
 
-        // Clean verify over 2 granules (64 KiB + 4 KiB partial).
+        // Clean verify over 68 KiB (64 KiB + 4 KiB partial).
         {
             let c = core.clone();
-            let rep = drive(&mut ex, async move { c.verify_step(10).await }).unwrap();
+            let rep = drive(&mut ex, async move { c.verify_step(10 * C64).await }).unwrap();
             assert_eq!(rep.progress.kind, OpKind::Verify);
-            assert_eq!(rep.progress.total, 2);
-            assert_eq!(rep.progress.cursor, 2);
+            assert_eq!(rep.progress.total, parity_len);
+            assert_eq!(rep.progress.cursor, parity_len);
             assert!(rep.progress.done);
             assert!(!rep.aborted);
-            assert_eq!(rep.clean_granules, 2);
-            assert_eq!(rep.mismatched_granules, 0);
+            assert_eq!(rep.clean_bytes, parity_len);
+            assert_eq!(rep.mismatched_bytes, 0);
             assert!(core.verify_report().is_none());
         }
 
-        // Corrupt bytes inside the partial final granule on Parity(1) and verify read-only!
+        // Corrupt bytes inside the partial final tail on Parity(1) and verify read-only!
         p_devs[1].corrupt_durable(64 * 1024 + 17, 16, &mut rng);
         let p1_snap = p_devs[1].durable_snapshot();
         let pre_writes = core.stats().dev_writes;
         {
             let c = core.clone();
-            let rep = drive(&mut ex, async move { c.verify_step(10).await }).unwrap();
+            let rep = drive(&mut ex, async move {
+                loop {
+                    let r = c.verify_step(C64).await.unwrap();
+                    if r.progress.done {
+                        return r;
+                    }
+                }
+            });
             assert!(rep.progress.done);
-            assert_eq!(rep.clean_granules, 1);
-            assert_eq!(rep.mismatched_granules, 1);
-            assert_eq!(rep.mismatches.items, vec![1]);
+            assert_eq!(rep.clean_bytes, C64);
+            assert_eq!(rep.mismatched_bytes, 4096);
+            assert_eq!(rep.mismatches.items, vec![C64]);
         }
         assert_eq!(core.stats().dev_writes, pre_writes);
         assert_eq!(
             p_devs[1].durable_snapshot(),
             p1_snap,
-            "verify must not rewrite partial final granule on parity"
+            "verify must not rewrite partial final tail on parity"
         );
     }
 
     // Part B: Sample cap (> 16 mismatches), incremental stepping, cancel_verify, and degraded gate.
     {
         let seed = _seed.derived(1);
-        let total_granules = 24u64;
-        let data_lens = [total_granules * GRANULE, total_granules * GRANULE];
-        let params = RigParams::new(GRANULE, REGION, UUID);
+        let total_chunks = 24u64;
+        let data_lens = [total_chunks * CHUNK, total_chunks * CHUNK];
+        let params = RigParams::new(REGION, UUID);
         let mut ex = SimExecutor::from_seed(seed);
         let mut rng = substream(seed, "verify-cap");
         let rig = drive(&mut ex, async move {
@@ -788,28 +810,34 @@ fn verify_step_detects_mismatches_read_only_partial_granule_cap_and_cancel() {
         })
         .unwrap();
 
-        // Corrupt 20 out of 24 granules on Parity(0).
+        // Corrupt 20 out of 24 chunks on Parity(0).
         for g in 0..20u64 {
-            rig.parity[0].corrupt_durable(g * GRANULE + 3, 16, &mut rng);
+            rig.parity[0].corrupt_durable(g * CHUNK + 3, 16, &mut rng);
         }
         let parity_before = rig.parity[0].durable_snapshot();
 
-        // Step 1: check first 5 granules, inspect live verify_report(), then cancel!
+        // Step 1: check first 5 chunks, inspect live verify_report(), then cancel!
         {
             let c = rig.core.clone();
-            let r1 = drive(&mut ex, async move { c.verify_step(5).await }).unwrap();
+            let r1 = drive(&mut ex, async move {
+                let mut last = None;
+                for _ in 0..5 {
+                    last = Some(c.verify_step(CHUNK).await.unwrap());
+                }
+                last.unwrap()
+            });
             assert!(!r1.progress.done);
             assert!(!r1.aborted);
-            assert_eq!(r1.progress.cursor, 5);
-            assert_eq!(r1.mismatched_granules, 5);
+            assert_eq!(r1.progress.cursor, 5 * CHUNK);
+            assert_eq!(r1.mismatched_bytes, 5 * CHUNK);
             assert_eq!(rig.core.verify_report(), Some(r1));
         }
 
         let cancelled = rig.core.cancel_verify().expect("active verify cancelled");
         assert!(cancelled.aborted);
         assert!(!cancelled.progress.done);
-        assert_eq!(cancelled.progress.cursor, 5);
-        assert_eq!(cancelled.mismatched_granules, 5);
+        assert_eq!(cancelled.progress.cursor, 5 * CHUNK);
+        assert_eq!(cancelled.mismatched_bytes, 5 * CHUNK);
         assert!(rig.core.verify_report().is_none());
         assert!(rig.core.cancel_verify().is_none());
 
@@ -817,17 +845,17 @@ fn verify_step_detects_mismatches_read_only_partial_granule_cap_and_cancel() {
         let mut steps = 0u64;
         let final_rep = loop {
             let c = rig.core.clone();
-            let r = drive(&mut ex, async move { c.verify_step(7).await }).unwrap();
+            let r = drive(&mut ex, async move { c.verify_step(CHUNK).await }).unwrap();
             steps += 1;
             if r.progress.done {
                 break r;
             }
             assert!(rig.core.verify_report().is_some());
         };
-        assert_eq!(steps, 4); // 7 + 7 + 7 + 3 = 24
+        assert_eq!(steps, total_chunks);
         assert!(!final_rep.aborted);
-        assert_eq!(final_rep.clean_granules, 4);
-        assert_eq!(final_rep.mismatched_granules, 20);
+        assert_eq!(final_rep.clean_bytes, 4 * CHUNK);
+        assert_eq!(final_rep.mismatched_bytes, 20 * CHUNK);
         assert_eq!(final_rep.mismatches.items.len(), VERIFY_MISMATCH_SAMPLE_CAP);
         assert_eq!(
             final_rep.mismatches.dropped,
@@ -840,7 +868,7 @@ fn verify_step_detects_mismatches_read_only_partial_granule_cap_and_cancel() {
         // Degraded array refuses verify_step.
         rig.core.fail_disk(DiskRef::Data(0));
         let c = rig.core.clone();
-        let err = drive(&mut ex, async move { c.verify_step(1).await })
+        let err = drive(&mut ex, async move { c.verify_step(CHUNK).await })
             .expect_err("degraded array must refuse verify");
         assert!(matches!(err, ArrayError::Geometry(_)));
     }
@@ -854,8 +882,8 @@ fn verify_step_detects_mismatches_read_only_partial_granule_cap_and_cancel() {
 fn cancel_scrub_and_cancel_rebuild_reset_active_ops_cleanly() {
     let _seed = sim_test_seed("cancel_scrub_and_cancel_rebuild_reset_active_ops_cleanly");
     let seed = _seed.get();
-    let data_lens = [32 * 1024, 32 * 1024]; // 8 granules
-    let params = RigParams::new(GRANULE, REGION, UUID);
+    let data_lens = [32 * 1024, 32 * 1024]; // 8 chunks
+    let params = RigParams::new(REGION, UUID);
     let mut ex = SimExecutor::from_seed(seed);
     let mut rng = substream(seed, "cancel-ops");
     let mut rig = drive(&mut ex, async move {
@@ -868,11 +896,11 @@ fn cancel_scrub_and_cancel_rebuild_reset_active_ops_cleanly() {
     for (v, &vlen) in data_lens.iter().enumerate() {
         let mut off = 0;
         while off < vlen {
-            let b = make_buf(GRANULE as usize, &mut rng);
-            shadow[v][off as usize..off as usize + GRANULE as usize].copy_from_slice(b.as_slice());
+            let b = make_buf(CHUNK as usize, &mut rng);
+            shadow[v][off as usize..off as usize + CHUNK as usize].copy_from_slice(b.as_slice());
             let c = rig.core.clone();
             drive(&mut ex, async move { c.write(v, off, &b).await }).unwrap();
-            off += GRANULE;
+            off += CHUNK;
         }
     }
     {
@@ -884,36 +912,36 @@ fn cancel_scrub_and_cancel_rebuild_reset_active_ops_cleanly() {
     assert!(rig.core.cancel_scrub().is_none());
     {
         let c = rig.core.clone();
-        let r = drive(&mut ex, async move { c.scrub_step(3).await }).unwrap();
+        let r = drive(&mut ex, async move { c.scrub_step(3 * CHUNK).await }).unwrap();
         assert!(!r.progress.done);
         assert!(!r.aborted);
-        assert_eq!(r.progress.cursor, 3);
+        assert_eq!(r.progress.cursor, 3 * CHUNK);
         assert!(rig.core.scrub_report().is_some());
     }
     let cancelled_scrub = rig.core.cancel_scrub().expect("active scrub cancelled");
     assert!(cancelled_scrub.aborted);
     assert!(!cancelled_scrub.progress.done);
-    assert_eq!(cancelled_scrub.progress.cursor, 3);
+    assert_eq!(cancelled_scrub.progress.cursor, 3 * CHUNK);
     assert!(rig.core.scrub_report().is_none());
     assert!(rig.core.cancel_scrub().is_none());
     // Subsequent scrub restarts cleanly from cursor 0.
     {
         let c = rig.core.clone();
-        let r = drive(&mut ex, async move { c.scrub_step(2).await }).unwrap();
-        assert_eq!(r.progress.cursor, 2);
+        let r = drive(&mut ex, async move { c.scrub_step(2 * CHUNK).await }).unwrap();
+        assert_eq!(r.progress.cursor, 2 * CHUNK);
         assert!(!r.aborted);
     }
     let _ = rig.core.cancel_scrub();
 
     // --- cancel_rebuild (both Data(1) and Parity(0)) ---
     assert!(rig.core.cancel_rebuild().is_none());
-    let pc = pcover(&data_lens, GRANULE);
+    let pc = pcover(&data_lens, 512);
 
     for target in [DiskRef::Data(1), DiskRef::Parity(0)] {
         rig.core.fail_disk(target);
         let failed_before = rig.core.stats().disks_failed;
 
-        // Start rebuild #1 onto a spare, advance 3 granules, then cancel.
+        // Start rebuild #1 onto a spare, advance 12 KiB, then cancel.
         match target {
             DiskRef::Data(i) => {
                 let sp = SimDev::new(data_lens[i as usize], substream(seed, "cancel-d-sp1"));
@@ -937,15 +965,15 @@ fn cancel_scrub_and_cancel_rebuild_reset_active_ops_cleanly() {
 
         {
             let c = rig.core.clone();
-            let r = drive(&mut ex, async move { c.rebuild_step(3).await }).unwrap();
+            let r = drive(&mut ex, async move { c.rebuild_step(3 * CHUNK).await }).unwrap();
             assert!(!r.progress.done);
-            assert_eq!(r.progress.cursor, 3);
+            assert_eq!(r.progress.cursor, 3 * CHUNK);
             assert!(rig.core.rebuild_report().is_some());
         }
 
         let cancelled_rb = rig.core.cancel_rebuild().expect("active rebuild cancelled");
         assert_eq!(cancelled_rb.target, target);
-        assert_eq!(cancelled_rb.progress.cursor, 3);
+        assert_eq!(cancelled_rb.progress.cursor, 3 * CHUNK);
         assert!(!cancelled_rb.progress.done);
         assert!(rig.core.rebuild_report().is_none());
         assert!(rig.core.cancel_rebuild().is_none());
@@ -961,7 +989,7 @@ fn cancel_scrub_and_cancel_rebuild_reset_active_ops_cleanly() {
         );
         {
             let c = rig.core.clone();
-            let err = drive(&mut ex, async move { c.rebuild_step(1).await })
+            let err = drive(&mut ex, async move { c.rebuild_step(CHUNK).await })
                 .expect_err("no rebuild in progress after cancel");
             assert!(matches!(err, ArrayError::Geometry(_)));
         }
@@ -993,7 +1021,7 @@ fn cancel_scrub_and_cancel_rebuild_reset_active_ops_cleanly() {
         }
         {
             let c = rig.core.clone();
-            let rep = drive(&mut ex, async move { c.rebuild_step(100).await }).unwrap();
+            let rep = drive(&mut ex, async move { c.rebuild_step(100 * CHUNK).await }).unwrap();
             assert!(rep.progress.done);
         }
         {
@@ -1003,27 +1031,28 @@ fn cancel_scrub_and_cancel_rebuild_reset_active_ops_cleanly() {
         assert_eq!(health_for(&rig.core, target), DiskHealth::Healthy);
     }
 
-    check_parity(&rig.data, &rig.parity, &data_lens, 2, GRANULE, None).unwrap();
+    check_parity(&rig.data, &rig.parity, &data_lens, 2, None).unwrap();
     let c = rig.core.clone();
-    drive(&mut ex, async move {
-        verify_all(&c, &data_lens, &shadow, GRANULE).await
-    })
+    drive(
+        &mut ex,
+        async move { verify_all(&c, &data_lens, &shadow).await },
+    )
     .unwrap();
 }
 
 // ============================================================================
-// 6. Mid-rebuild simulated crash at cursor_granule resumed via replace_disk_at_cursor
+// 6. Mid-rebuild simulated crash at cursor_bytes resumed via replace_disk_at_cursor
 // ============================================================================
 
 #[test]
-fn mid_rebuild_crash_resumed_at_cursor_granule_matches_oracle() {
-    let _seed = sim_test_seed("mid_rebuild_crash_resumed_at_cursor_granule_matches_oracle");
+fn mid_rebuild_crash_resumed_at_cursor_bytes_matches_oracle() {
+    let _seed = sim_test_seed("mid_rebuild_crash_resumed_at_cursor_bytes_matches_oracle");
     let seed = _seed.get();
-    // Ragged 3D + 2P RS array (data disks: 12, 10, 8 granules; parity_cover = 12 granules).
-    let data_lens = [12 * GRANULE, 10 * GRANULE, 8 * GRANULE];
+    // Ragged 3D + 2P RS array (data disks: 48, 40, 32 KiB; parity_cover = 48 KiB).
+    let data_lens = [12 * CHUNK, 10 * CHUNK, 8 * CHUNK];
     let n_parity = 2u32;
-    let pc = pcover(&data_lens, GRANULE);
-    let params = RigParams::new(GRANULE, REGION, UUID);
+    let pc = pcover(&data_lens, 512);
+    let params = RigParams::new(REGION, UUID);
     let mut ex = SimExecutor::from_seed(seed);
     let mut rng = substream(seed, "resume-cursor");
 
@@ -1033,28 +1062,28 @@ fn mid_rebuild_crash_resumed_at_cursor_granule_matches_oracle() {
     .unwrap();
     let mut shadow: Vec<Vec<u8>> = data_lens.iter().map(|&l| vec![0u8; l as usize]).collect();
 
-    // Populate every granule on all 3 data disks with deterministic random bytes.
+    // Populate every chunk on all 3 data disks with deterministic random bytes.
     for (v, &vlen) in data_lens.iter().enumerate() {
         let mut off = 0u64;
         while off < vlen {
-            let b = make_buf(GRANULE as usize, &mut rng);
-            shadow[v][off as usize..off as usize + GRANULE as usize].copy_from_slice(b.as_slice());
+            let b = make_buf(CHUNK as usize, &mut rng);
+            shadow[v][off as usize..off as usize + CHUNK as usize].copy_from_slice(b.as_slice());
             let c = rig.core.clone();
             drive(&mut ex, async move { c.write(v, off, &b).await }).unwrap();
-            off += GRANULE;
+            off += CHUNK;
         }
     }
     {
         let c = rig.core.clone();
         drive(&mut ex, async move { c.settle().await }).unwrap();
     }
-    check_parity(&rig.data, &rig.parity, &data_lens, n_parity, GRANULE, None).unwrap();
+    check_parity(&rig.data, &rig.parity, &data_lens, n_parity, None).unwrap();
 
     // --- Case A: Data(1) mid-rebuild crash + checkpoint resume ---
     {
         let target = DiskRef::Data(1);
-        let total = data_lens[1] / GRANULE; // 10 granules
-        let checkpoint = 5u64;
+        let total = data_lens[1]; // 40 KiB
+        let checkpoint = 5 * CHUNK; // 20 KiB
 
         rig.core.fail_disk(target);
         rig.data[1].kill();
@@ -1062,7 +1091,7 @@ fn mid_rebuild_crash_resumed_at_cursor_granule_matches_oracle() {
         let spare = SimDev::new(data_lens[1], substream(seed, "resume-d1-spare"));
         rig.core.replace_disk(target, spare.clone(), None).unwrap();
 
-        // Rebuild granules 0..5, then FLUSH spare and persist RebuildState checkpoint.
+        // Rebuild 0..checkpoint, then FLUSH spare and persist RebuildState checkpoint.
         {
             let c = rig.core.clone();
             let rep = drive(&mut ex, async move { c.rebuild_step(checkpoint).await }).unwrap();
@@ -1081,25 +1110,24 @@ fn mid_rebuild_crash_resumed_at_cursor_granule_matches_oracle() {
             new_part_uuid: ferraid_core::meta::PayloadPartUuid::from_bytes([0x22; 16]).unwrap(),
             new_meta_part_uuid: None,
             new_intent_part_uuid: None,
-            cursor_granule: checkpoint,
+            cursor_bytes: checkpoint,
             parity_epoch: 0,
         };
         let state_page = persisted_state.encode_page();
         let reloaded_state = RebuildState::decode_page(&state_page).unwrap();
-        assert_eq!(reloaded_state.cursor_granule, checkpoint);
+        assert_eq!(reloaded_state.cursor_bytes, checkpoint);
 
-        // Advance 2 MORE granules WITHOUT flushing (5..7) + issue an interleaved live write
+        // Advance 8 KiB MORE WITHOUT flushing + issue an interleaved live write
         // to surviving Data(0), then simulate an unclean power cut!
         {
             let c = rig.core.clone();
-            let rep = drive(&mut ex, async move { c.rebuild_step(2).await }).unwrap();
-            assert_eq!(rep.progress.cursor, checkpoint + 2);
+            let rep = drive(&mut ex, async move { c.rebuild_step(2 * CHUNK).await }).unwrap();
+            assert_eq!(rep.progress.cursor, checkpoint + 2 * CHUNK);
         }
         {
-            let wbuf = make_buf(GRANULE as usize, &mut rng);
-            let off = 2 * GRANULE;
-            shadow[0][off as usize..off as usize + GRANULE as usize]
-                .copy_from_slice(wbuf.as_slice());
+            let wbuf = make_buf(CHUNK as usize, &mut rng);
+            let off = 2 * CHUNK;
+            shadow[0][off as usize..off as usize + CHUNK as usize].copy_from_slice(wbuf.as_slice());
             let c = rig.core.clone();
             drive(&mut ex, async move {
                 c.write(0, off, &wbuf).await.unwrap();
@@ -1107,7 +1135,7 @@ fn mid_rebuild_crash_resumed_at_cursor_granule_matches_oracle() {
             });
         }
 
-        // Power-cut everything: spare's flushed 0..checkpoint is durable; unflushed 5..7 is lost!
+        // Power-cut everything: spare's flushed 0..checkpoint is durable; unflushed writes past checkpoint are lost!
         for d in rig
             .data
             .iter()
@@ -1138,13 +1166,13 @@ fn mid_rebuild_crash_resumed_at_cursor_granule_matches_oracle() {
             true,
             0,
             Some(&boot_dirty),
-            REGION / GRANULE,
+            REGION,
         ) {
             RebuildResumeDecision::ResumeAt(c) => (c, Vec::new()),
             RebuildResumeDecision::RecomputeRegionsThenResume {
                 regions,
-                cursor_granule,
-            } => (cursor_granule, regions),
+                cursor_bytes,
+            } => (cursor_bytes, regions),
             other => {
                 panic!("expected ResumeAt/RecomputeRegionsThenResume({checkpoint}), got {other:?}")
             }
@@ -1155,17 +1183,22 @@ fn mid_rebuild_crash_resumed_at_cursor_granule_matches_oracle() {
             drive(&mut ex, async move { c.recover().await }).unwrap();
         }
 
-        // Out-of-bounds start_granule > total must be rejected WITHOUT mutating health!
+        // Out-of-bounds start_bytes > total and unaligned start_bytes must be rejected WITHOUT mutating health!
         {
             let err = reopened
                 .core
                 .replace_disk_at_cursor(target, spare.clone(), None, total + 1)
-                .expect_err("start_granule > total must be rejected");
+                .expect_err("start_bytes > total must be rejected");
             assert!(matches!(err, ArrayError::Geometry(_)));
+            let err_unaligned = reopened
+                .core
+                .replace_disk_at_cursor(target, spare.clone(), None, checkpoint + 1)
+                .expect_err("unaligned start_bytes must be rejected");
+            assert!(matches!(err_unaligned, ArrayError::Geometry(_)));
             assert_eq!(health_for(&reopened.core, target), DiskHealth::Absent);
         }
 
-        // Resume rebuild from persisted `resume_cursor` (5) after recomputing any dirty regions!
+        // Resume rebuild from persisted `resume_cursor` after recomputing any dirty regions!
         reopened
             .core
             .replace_disk_at_cursor(target, spare.clone(), None, resume_cursor)
@@ -1182,16 +1215,16 @@ fn mid_rebuild_crash_resumed_at_cursor_granule_matches_oracle() {
         assert_eq!(rb_snap.progress.total, total);
         assert!(!rb_snap.progress.done);
 
-        // Resume to completion in 2-granule chunks with interleaved live writes on Data(2)!
-        let writes_before = metrics_for(&reopened.core, target).dev_writes;
+        // Resume to completion in 8 KiB chunks with interleaved live writes on Data(2)!
+        let write_bytes_before = metrics_for(&reopened.core, target).dev_write_bytes;
         let mut live_g = 0u64;
         loop {
             let c = reopened.core.clone();
-            let rep = drive(&mut ex, async move { c.rebuild_step(2).await }).unwrap();
-            if live_g < data_lens[2] / GRANULE {
-                let off = live_g * GRANULE;
-                let wbuf = make_buf(GRANULE as usize, &mut rng);
-                shadow[2][off as usize..off as usize + GRANULE as usize]
+            let rep = drive(&mut ex, async move { c.rebuild_step(2 * CHUNK).await }).unwrap();
+            if live_g < data_lens[2] / CHUNK {
+                let off = live_g * CHUNK;
+                let wbuf = make_buf(CHUNK as usize, &mut rng);
+                shadow[2][off as usize..off as usize + CHUNK as usize]
                     .copy_from_slice(wbuf.as_slice());
                 let c2 = reopened.core.clone();
                 drive(&mut ex, async move { c2.write(2, off, &wbuf).await }).unwrap();
@@ -1201,9 +1234,9 @@ fn mid_rebuild_crash_resumed_at_cursor_granule_matches_oracle() {
                 break;
             }
         }
-        // Only the remaining `total - checkpoint` granules were rewritten to the spare!
-        let writes_after = metrics_for(&reopened.core, target).dev_writes;
-        assert_eq!(writes_after - writes_before, total - checkpoint);
+        // Only the remaining `total - checkpoint` bytes were rewritten to the spare!
+        let write_bytes_after = metrics_for(&reopened.core, target).dev_write_bytes;
+        assert_eq!(write_bytes_after - write_bytes_before, total - checkpoint);
         assert_eq!(health_for(&reopened.core, target), DiskHealth::Healthy);
 
         {
@@ -1216,20 +1249,21 @@ fn mid_rebuild_crash_resumed_at_cursor_granule_matches_oracle() {
             parity: reopened.parity,
             intents: reopened.intents,
         };
-        check_parity(&rig.data, &rig.parity, &data_lens, n_parity, GRANULE, None).unwrap();
+        check_parity(&rig.data, &rig.parity, &data_lens, n_parity, None).unwrap();
         let c = rig.core.clone();
         let sh = shadow.clone();
-        drive(&mut ex, async move {
-            verify_all(&c, &data_lens, &sh, GRANULE).await
-        })
+        drive(
+            &mut ex,
+            async move { verify_all(&c, &data_lens, &sh).await },
+        )
         .unwrap();
     }
 
     // --- Case B: Parity(0) mid-rebuild crash + checkpoint resume + start == total edge ---
     {
         let target = DiskRef::Parity(0);
-        let total = pc / GRANULE; // 12 granules
-        let checkpoint = 6u64;
+        let total = pc; // 48 KiB
+        let checkpoint = 6 * CHUNK; // 24 KiB
 
         rig.core.fail_disk(target);
         rig.parity[0].kill();
@@ -1251,7 +1285,7 @@ fn mid_rebuild_crash_resumed_at_cursor_granule_matches_oracle() {
             .replace_disk(target, spare_p.clone(), Some(ilog))
             .unwrap();
 
-        // Rebuild 0..6, flush spare, advance 2 unflushed granules, then power-cut!
+        // Rebuild 0..checkpoint, flush spare, advance 8 KiB unflushed, then power-cut!
         {
             let c = rig.core.clone();
             let rep = drive(&mut ex, async move { c.rebuild_step(checkpoint).await }).unwrap();
@@ -1263,7 +1297,7 @@ fn mid_rebuild_crash_resumed_at_cursor_granule_matches_oracle() {
         }
         {
             let c = rig.core.clone();
-            let _ = drive(&mut ex, async move { c.rebuild_step(2).await }).unwrap();
+            let _ = drive(&mut ex, async move { c.rebuild_step(2 * CHUNK).await }).unwrap();
         }
         for d in rig
             .data
@@ -1278,8 +1312,8 @@ fn mid_rebuild_crash_resumed_at_cursor_granule_matches_oracle() {
 
         // Reopen via new_with_optional_intents (mirroring daemon boot for a Failed parity
         // slot: slot 0 gets `None` intent so zero IO hits the dead old parity disk; slot 1
-        // reopens its live intent log), then resume rebuild on spare_p at cursor 6!
-        let layout = ArrayLayout::new(GRANULE, REGION, 3, n_parity).unwrap();
+        // reopens its live intent log), then resume rebuild on spare_p at checkpoint!
+        let layout = ArrayLayout::new(REGION, 3, n_parity).unwrap();
         let i1_clone = rig.intents[1].clone();
         let p1_log = drive(&mut ex, async move {
             open_or_recreate_intent(&i1_clone, REGION, pc, UUID).await
@@ -1312,7 +1346,7 @@ fn mid_rebuild_crash_resumed_at_cursor_granule_matches_oracle() {
             .unwrap();
         {
             let c = reopened_core.clone();
-            let rep = drive(&mut ex, async move { c.rebuild_step(100).await }).unwrap();
+            let rep = drive(&mut ex, async move { c.rebuild_step(100 * CHUNK).await }).unwrap();
             assert!(rep.progress.done);
             assert_eq!(rep.progress.cursor, total);
         }
@@ -1321,9 +1355,9 @@ fn mid_rebuild_crash_resumed_at_cursor_granule_matches_oracle() {
             drive(&mut ex, async move { c.settle().await }).unwrap();
         }
         let parity_now = vec![spare_p.clone(), rig.parity[1].clone()];
-        check_parity(&rig.data, &parity_now, &data_lens, n_parity, GRANULE, None).unwrap();
+        check_parity(&rig.data, &parity_now, &data_lens, n_parity, None).unwrap();
 
-        // Edge case: resuming at `start_granule == total` completes immediately on first step.
+        // Edge case: resuming at `start_bytes == total` completes immediately on first step.
         reopened_core.fail_disk(target);
         let sp_cl3 = spare_intent.clone();
         let ilog3 = drive(&mut ex, async move {
@@ -1336,7 +1370,7 @@ fn mid_rebuild_crash_resumed_at_cursor_granule_matches_oracle() {
         let writes_before = metrics_for(&reopened_core, target).dev_writes;
         {
             let c = reopened_core.clone();
-            let rep = drive(&mut ex, async move { c.rebuild_step(1).await }).unwrap();
+            let rep = drive(&mut ex, async move { c.rebuild_step(CHUNK).await }).unwrap();
             assert!(rep.progress.done);
             assert_eq!(rep.progress.cursor, total);
         }

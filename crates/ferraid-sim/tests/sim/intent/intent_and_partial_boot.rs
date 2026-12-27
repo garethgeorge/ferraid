@@ -1,12 +1,12 @@
-//! Deterministic simulator tests for partial-granule geometry, epoch-bound
+//! Deterministic simulator tests for partial-tail geometry, epoch-bound
 //! intent logs, and external-intent degradation & boot recovery:
 //!
-//! 1. Partial final granule clamping across RMW writes, degraded reads, crash +
+//! 1. Partial final tail clamping across RMW writes, degraded reads, crash +
 //!    `recover`, `rebuild` (both data and parity targets), and `scrub` repair:
-//!    - `P = 1` XOR (`[132 KiB, 68 KiB]` + `132 KiB` parity, 64 KiB granule,
+//!    - `P = 1` XOR (`[132 KiB, 68 KiB]` + `132 KiB` parity, 64 KiB step,
 //!      4 KiB `io_align`, final `span = 4 KiB`)
 //!    - `P = 2` Reed-Solomon (`[132 KiB, 68 KiB, 100 KiB]` + `2 × 132 KiB`
-//!      parity, 64 KiB granule, 4 KiB `io_align`, final `span = 4 KiB`)
+//!      parity, 64 KiB step, 4 KiB `io_align`, final `span = 4 KiB`)
 //!    - `512 B`-aligned non-4K tail (`[65_536 + 512]` and `P = 2` RS
 //!      `[65_536 + 512, 512]` with `atomic_unit = 512`, final `span = 512 B`)
 //! 2. Epoch-bound `IntentLog` header (`IntentHeaderPage`, `SealedPage`, `parity_epoch: u64`):
@@ -39,7 +39,7 @@ use ferraid_core::layout::ArrayLayout;
 use ferraid_sim::testkit::{check_parity_exact, drive, make_buf, open_sim_core};
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, sim_test_seed, substream};
 
-const GRANULE_64K: u64 = 64 * 1024;
+const CHUNK_64K: u64 = 64 * 1024;
 const REGION_64K: u64 = 64 * 1024;
 const UUID: [u8; 16] = [0xD1; 16];
 
@@ -49,12 +49,12 @@ async fn verify_all_exact(
     core: &ArrayCore<SimDev>,
     data_lens: &[u64],
     shadow: &[Vec<u8>],
-    granule: u64,
+    step: u64,
 ) -> Result<(), String> {
     for (v, &vlen) in data_lens.iter().enumerate() {
         let mut off = 0u64;
         while off < vlen {
-            let chunk = granule.min(vlen - off) as usize;
+            let chunk = step.min(vlen - off) as usize;
             let mut buf = AlignedBuf::new(chunk);
             core.read(v, off, &mut buf)
                 .await
@@ -83,8 +83,7 @@ fn build_exact_rig(
     n_parity: u32,
     atomic_unit: u32,
 ) -> ExactRig {
-    let layout =
-        ArrayLayout::new(GRANULE_64K, REGION_64K, data_lens.len() as u32, n_parity).unwrap();
+    let layout = ArrayLayout::new(REGION_64K, data_lens.len() as u32, n_parity).unwrap();
     let expected_pc =
         layout.required_parity_len_aligned(data_lens.iter().copied(), atomic_unit as u64);
     assert!(parity_len >= expected_pc);
@@ -132,13 +131,7 @@ fn reopen_exact_rig(
     recreate_all_dirty: bool,
     parity_epoch: u64,
 ) -> Rc<ArrayCore<SimDev>> {
-    let layout = ArrayLayout::new(
-        GRANULE_64K,
-        REGION_64K,
-        data.len() as u32,
-        parity.len() as u32,
-    )
-    .unwrap();
+    let layout = ArrayLayout::new(REGION_64K, data.len() as u32, parity.len() as u32).unwrap();
     let io_align = data
         .iter()
         .chain(parity.iter())
@@ -169,12 +162,12 @@ fn reopen_exact_rig(
 }
 
 // ============================================================================
-// 1. Partial Final Granule Sweeps (P=1 4K, P=2 RS 4K, and 512B non-4K tail)
+// 1. Partial Final Tail Sweeps (P=1 4K, P=2 RS 4K, and 512B non-4K tail)
 // ============================================================================
 
 #[test]
-fn partial_final_granule_p1_4k_sweep() {
-    let _seed = sim_test_seed("partial_final_granule_p1_4k_sweep");
+fn partial_final_tail_p1_4k_sweep() {
+    let _seed = sim_test_seed("partial_final_tail_p1_4k_sweep");
     let seed = _seed.get();
     let data_lens = [132 * 1024u64, 68 * 1024u64];
     let parity_len = 132 * 1024u64; // 2 * 64 KiB + 4 KiB (NOT 64 KiB aligned!)
@@ -183,7 +176,7 @@ fn partial_final_granule_p1_4k_sweep() {
 
     // Verify a too-small parity disk (128 KiB < 132 KiB) is still rejected.
     {
-        let layout = ArrayLayout::new(GRANULE_64K, REGION_64K, 2, 1).unwrap();
+        let layout = ArrayLayout::new(REGION_64K, 2, 1).unwrap();
         let d0 = SimDev::with_atomic_unit(data_lens[0], 4096, substream(seed, "chk-d0"));
         let d1 = SimDev::with_atomic_unit(data_lens[1], 4096, substream(seed, "chk-d1"));
         let small_p = SimDev::with_atomic_unit(128 * 1024, 4096, substream(seed, "chk-p"));
@@ -204,14 +197,14 @@ fn partial_final_granule_p1_4k_sweep() {
 
     let mut shadow: Vec<Vec<u8>> = data_lens.iter().map(|&l| vec![0u8; l as usize]).collect();
 
-    // (a) RMW writes covering full granules, ragged Data(1) tail, boundary
-    // crossing 124 KiB..132 KiB, and overwriting the final 4 KiB partial granule.
+    // (a) RMW writes covering full regions, ragged Data(1) tail, boundary
+    // crossing 124 KiB..132 KiB, and overwriting the final 4 KiB partial tail.
     for &(v, off, len) in &[
         (0usize, 0u64, 8192usize),
         (1, 0, 4096),
         (1, 64 * 1024, 4096),  // Data(1) ragged tail
-        (0, 124 * 1024, 8192), // straddles granule 1 -> final partial granule 2
-        (0, 128 * 1024, 4096), // RMW overwrite of exact final 4 KiB partial granule
+        (0, 124 * 1024, 8192), // straddles region 1 -> final partial region 2
+        (0, 128 * 1024, 4096), // RMW overwrite of exact final 4 KiB partial tail
     ] {
         let buf = make_buf(len, &mut rng);
         let bytes = buf.as_slice().to_vec();
@@ -223,17 +216,9 @@ fn partial_final_granule_p1_4k_sweep() {
         let c = rig.core.clone();
         drive(&mut ex, async move { c.settle().await }).unwrap();
     }
-    check_parity_exact(
-        &rig.data,
-        &rig.parity,
-        &data_lens,
-        GRANULE_64K,
-        parity_len,
-        None,
-    )
-    .unwrap();
+    check_parity_exact(&rig.data, &rig.parity, &data_lens, parity_len, None).unwrap();
 
-    // (b) Degraded reads on Data(0), including exact partial final granule and
+    // (b) Degraded reads on Data(0), including exact partial final tail and
     // straddling read across 124 KiB..132 KiB.
     rig.core.fail_disk(DiskRef::Data(0));
     rig.data[0].kill();
@@ -241,7 +226,7 @@ fn partial_final_granule_p1_4k_sweep() {
         let c = rig.core.clone();
         let sh = shadow.clone();
         drive(&mut ex, async move {
-            verify_all_exact(&c, &data_lens, &sh, GRANULE_64K).await
+            verify_all_exact(&c, &data_lens, &sh, CHUNK_64K).await
         })
         .unwrap();
         let c = rig.core.clone();
@@ -253,7 +238,7 @@ fn partial_final_granule_p1_4k_sweep() {
         assert_eq!(got, shadow[0][124 * 1024..132 * 1024]);
     }
 
-    // (c) Rebuild Data(0) onto an exact 132 KiB 4Kn spare (`total == 3` granules).
+    // (c) Rebuild Data(0) onto an exact 132 KiB 4Kn spare (`total == 132 KiB`).
     let spare_d0 = SimDev::with_atomic_unit(data_lens[0], 4096, substream(seed, "spare-d0"));
     rig.core
         .replace_disk(DiskRef::Data(0), spare_d0.clone(), None)
@@ -262,8 +247,8 @@ fn partial_final_granule_p1_4k_sweep() {
     let mut steps = 0u64;
     loop {
         let c = rig.core.clone();
-        let rep = drive(&mut ex, async move { c.rebuild_step(1).await }).unwrap();
-        assert_eq!(rep.progress.total, 3);
+        let rep = drive(&mut ex, async move { c.rebuild_step(CHUNK_64K).await }).unwrap();
+        assert_eq!(rep.progress.total, data_lens[0]);
         steps += 1;
         if rep.progress.done {
             break;
@@ -271,18 +256,9 @@ fn partial_final_granule_p1_4k_sweep() {
     }
     assert_eq!(steps, 3);
     assert_eq!(rig.data[0].durable_snapshot(), shadow[0]);
-    check_parity_exact(
-        &rig.data,
-        &rig.parity,
-        &data_lens,
-        GRANULE_64K,
-        parity_len,
-        None,
-    )
-    .unwrap();
+    check_parity_exact(&rig.data, &rig.parity, &data_lens, parity_len, None).unwrap();
 
-    // (d) Rebuild Parity(0) onto an exact 132 KiB 4Kn spare (`total == 3`,
-    // final granule clamped to 4 KiB).
+    // (d) Rebuild Parity(0) onto an exact 132 KiB 4Kn spare (final chunk clamped to 4 KiB).
     rig.core.fail_disk(DiskRef::Parity(0));
     rig.parity[0].kill();
     let spare_p0 = SimDev::with_atomic_unit(parity_len, 4096, substream(seed, "spare-p0"));
@@ -304,8 +280,8 @@ fn partial_final_granule_p1_4k_sweep() {
     rig.intents[0] = spare_i0;
     loop {
         let c = rig.core.clone();
-        let rep = drive(&mut ex, async move { c.rebuild_step(1).await }).unwrap();
-        assert_eq!(rep.progress.total, 3);
+        let rep = drive(&mut ex, async move { c.rebuild_step(CHUNK_64K).await }).unwrap();
+        assert_eq!(rep.progress.total, parity_len);
         if rep.progress.done {
             break;
         }
@@ -314,64 +290,40 @@ fn partial_final_granule_p1_4k_sweep() {
         let c = rig.core.clone();
         drive(&mut ex, async move { c.settle().await }).unwrap();
     }
-    check_parity_exact(
-        &rig.data,
-        &rig.parity,
-        &data_lens,
-        GRANULE_64K,
-        parity_len,
-        None,
-    )
-    .unwrap();
+    check_parity_exact(&rig.data, &rig.parity, &data_lens, parity_len, None).unwrap();
 
-    // (e) Scrub repairs parity corruption inside the final 4 KiB partial granule.
+    // (e) Scrub repairs parity corruption inside the final 4 KiB partial tail.
     rig.parity[0].corrupt_durable(128 * 1024 + 512, 128, &mut rng);
-    assert!(
-        check_parity_exact(
-            &rig.data,
-            &rig.parity,
-            &data_lens,
-            GRANULE_64K,
-            parity_len,
-            None
-        )
-        .is_err()
-    );
+    assert!(check_parity_exact(&rig.data, &rig.parity, &data_lens, parity_len, None).is_err());
     let scrub_rep = {
         let c = rig.core.clone();
         drive(&mut ex, async move {
             loop {
-                let r = c.scrub_step(1).await.unwrap();
-                assert_eq!(r.progress.total, 3);
+                let r = c.scrub_step(CHUNK_64K).await.unwrap();
+                assert_eq!(r.progress.total, parity_len);
                 if r.progress.done {
                     return r;
                 }
             }
         })
     };
-    assert_eq!(scrub_rep.clean, 2);
+    assert_eq!(scrub_rep.clean_bytes, 128 * 1024);
     assert_eq!(scrub_rep.repaired_parity, 1);
-    assert_eq!(scrub_rep.repairs.items, vec![2]);
-    check_parity_exact(
-        &rig.data,
-        &rig.parity,
-        &data_lens,
-        GRANULE_64K,
-        parity_len,
-        None,
-    )
-    .unwrap();
+    assert_eq!(scrub_rep.repairs.items, vec![128 * 1024]);
+    check_parity_exact(&rig.data, &rig.parity, &data_lens, parity_len, None).unwrap();
 
-    // Second scrub must report all 3 granules clean.
+    // Second scrub must report all 132 KiB clean.
     let scrub_rep2 = {
         let c = rig.core.clone();
-        drive(&mut ex, async move { c.scrub_step(16).await.unwrap() })
+        drive(&mut ex, async move {
+            c.scrub_step(16 * CHUNK_64K).await.unwrap()
+        })
     };
     assert!(scrub_rep2.progress.done);
-    assert_eq!(scrub_rep2.clean, 3);
+    assert_eq!(scrub_rep2.clean_bytes, parity_len);
     assert_eq!(scrub_rep2.repaired_parity, 0);
 
-    // (f) Crash + recover when data lands in the final partial granule and
+    // (f) Crash + recover when data lands in the final partial tail and
     // parity's volatile write is lost.
     let new_tail = make_buf(4096, &mut rng);
     let tail_bytes = new_tail.as_slice().to_vec();
@@ -382,22 +334,12 @@ fn partial_final_granule_p1_4k_sweep() {
         });
     }
     shadow[0][128 * 1024..132 * 1024].copy_from_slice(&tail_bytes);
-    // Data write survives, parity write lost -> classic write-hole crash in final partial granule.
+    // Data write survives, parity write lost -> classic write-hole crash in final partial tail.
     rig.data[0].power_cut_deterministic(|_| true);
     rig.data[1].power_cut_deterministic(|_| true);
     rig.parity[0].power_cut_deterministic(|_| false);
     rig.intents[0].power_cut_deterministic(|_| false);
-    assert!(
-        check_parity_exact(
-            &rig.data,
-            &rig.parity,
-            &data_lens,
-            GRANULE_64K,
-            parity_len,
-            None
-        )
-        .is_err()
-    );
+    assert!(check_parity_exact(&rig.data, &rig.parity, &data_lens, parity_len, None).is_err());
 
     let core2 = reopen_exact_rig(
         &mut ex,
@@ -413,29 +355,21 @@ fn partial_final_granule_p1_4k_sweep() {
     };
     assert!(!rec.was_clean);
     assert_eq!(rec.progress.total, 1); // region 2 only
-    assert_eq!(rec.granules_rewritten, 1); // final 4 KiB granule
-    check_parity_exact(
-        &rig.data,
-        &rig.parity,
-        &data_lens,
-        GRANULE_64K,
-        parity_len,
-        None,
-    )
-    .unwrap();
+    assert_eq!(rec.bytes_rewritten, 4096); // final 4 KiB tail
+    check_parity_exact(&rig.data, &rig.parity, &data_lens, parity_len, None).unwrap();
     {
         let c = core2.clone();
         let sh = shadow.clone();
         drive(&mut ex, async move {
-            verify_all_exact(&c, &data_lens, &sh, GRANULE_64K).await
+            verify_all_exact(&c, &data_lens, &sh, CHUNK_64K).await
         })
         .unwrap();
     }
 }
 
 #[test]
-fn partial_final_granule_p2_rs_4k_sweep() {
-    let _seed = sim_test_seed("partial_final_granule_p2_rs_4k_sweep");
+fn partial_final_tail_p2_rs_4k_sweep() {
+    let _seed = sim_test_seed("partial_final_tail_p2_rs_4k_sweep");
     let seed = _seed.get();
     let data_lens = [132 * 1024u64, 68 * 1024u64, 100 * 1024u64];
     let parity_len = 132 * 1024u64; // 2 × 132 KiB parity, final span = 4 KiB
@@ -447,15 +381,15 @@ fn partial_final_granule_p2_rs_4k_sweep() {
 
     let mut shadow: Vec<Vec<u8>> = data_lens.iter().map(|&l| vec![0u8; l as usize]).collect();
 
-    // Populate every disk including every ragged tail and the final 4 KiB granule.
+    // Populate every disk including every ragged tail and the final 4 KiB tail.
     for &(v, off, len) in &[
         (0usize, 0u64, 16 * 1024usize),
         (1, 0, 8 * 1024),
         (1, 64 * 1024, 4096), // d1 tail
         (2, 0, 12 * 1024),
         (2, 64 * 1024, 36 * 1024), // d2 tail
-        (0, 124 * 1024, 8192),     // straddles into final 4 KiB granule
-        (0, 128 * 1024, 4096),     // RMW overwrite in final 4 KiB granule
+        (0, 124 * 1024, 8192),     // straddles into final 4 KiB tail
+        (0, 128 * 1024, 4096),     // RMW overwrite in final 4 KiB tail
     ] {
         let buf = make_buf(len, &mut rng);
         let bytes = buf.as_slice().to_vec();
@@ -467,15 +401,7 @@ fn partial_final_granule_p2_rs_4k_sweep() {
         let c = rig.core.clone();
         drive(&mut ex, async move { c.settle().await }).unwrap();
     }
-    check_parity_exact(
-        &rig.data,
-        &rig.parity,
-        &data_lens,
-        GRANULE_64K,
-        parity_len,
-        None,
-    )
-    .unwrap();
+    check_parity_exact(&rig.data, &rig.parity, &data_lens, parity_len, None).unwrap();
 
     // 2-disk degraded reads: fail BOTH Data(0) (132 KiB) and Data(2) (100 KiB).
     rig.core.fail_disk(DiskRef::Data(0));
@@ -486,13 +412,13 @@ fn partial_final_granule_p2_rs_4k_sweep() {
         let c = rig.core.clone();
         let sh = shadow.clone();
         drive(&mut ex, async move {
-            verify_all_exact(&c, &data_lens, &sh, GRANULE_64K).await
+            verify_all_exact(&c, &data_lens, &sh, CHUNK_64K).await
         })
         .unwrap();
     }
 
-    // Rebuild Data(0) (132 KiB, 3 granules) then Data(2) (100 KiB, 2 granules).
-    for (idx, expect_granules) in [(0usize, 3u64), (2usize, 2u64)] {
+    // Rebuild Data(0) (132 KiB) then Data(2) (100 KiB).
+    for idx in [0usize, 2usize] {
         let sp =
             SimDev::with_atomic_unit(data_lens[idx], 4096, substream(seed, &format!("sp-d{idx}")));
         rig.core
@@ -501,25 +427,17 @@ fn partial_final_granule_p2_rs_4k_sweep() {
         rig.data[idx] = sp;
         loop {
             let c = rig.core.clone();
-            let rep = drive(&mut ex, async move { c.rebuild_step(1).await }).unwrap();
-            assert_eq!(rep.progress.total, expect_granules);
+            let rep = drive(&mut ex, async move { c.rebuild_step(CHUNK_64K).await }).unwrap();
+            assert_eq!(rep.progress.total, data_lens[idx]);
             if rep.progress.done {
                 break;
             }
         }
         assert_eq!(rig.data[idx].durable_snapshot(), shadow[idx]);
     }
-    check_parity_exact(
-        &rig.data,
-        &rig.parity,
-        &data_lens,
-        GRANULE_64K,
-        parity_len,
-        None,
-    )
-    .unwrap();
+    check_parity_exact(&rig.data, &rig.parity, &data_lens, parity_len, None).unwrap();
 
-    // Rebuild Parity(1) onto an exact 132 KiB spare (3 granules, final 4 KiB).
+    // Rebuild Parity(1) onto an exact 132 KiB spare (final 4 KiB).
     rig.core.fail_disk(DiskRef::Parity(1));
     rig.parity[1].kill();
     let sp_p1 = SimDev::with_atomic_unit(parity_len, 4096, substream(seed, "sp-p1"));
@@ -541,8 +459,8 @@ fn partial_final_granule_p2_rs_4k_sweep() {
     rig.intents[1] = sp_i1;
     loop {
         let c = rig.core.clone();
-        let rep = drive(&mut ex, async move { c.rebuild_step(1).await }).unwrap();
-        assert_eq!(rep.progress.total, 3);
+        let rep = drive(&mut ex, async move { c.rebuild_step(CHUNK_64K).await }).unwrap();
+        assert_eq!(rep.progress.total, parity_len);
         if rep.progress.done {
             break;
         }
@@ -551,39 +469,30 @@ fn partial_final_granule_p2_rs_4k_sweep() {
         let c = rig.core.clone();
         drive(&mut ex, async move { c.settle().await }).unwrap();
     }
-    check_parity_exact(
-        &rig.data,
-        &rig.parity,
-        &data_lens,
-        GRANULE_64K,
-        parity_len,
-        None,
-    )
-    .unwrap();
+    check_parity_exact(&rig.data, &rig.parity, &data_lens, parity_len, None).unwrap();
 
-    // Corrupt BOTH RS parity disks in the final 4 KiB partial granule and repair with scrub.
+    // Corrupt BOTH RS parity disks in the final 4 KiB partial tail and repair with scrub.
     rig.parity[0].corrupt_durable(128 * 1024, 64, &mut rng);
     rig.parity[1].corrupt_durable(128 * 1024 + 2048, 64, &mut rng);
     let rep = {
         let c = rig.core.clone();
-        drive(&mut ex, async move { c.scrub_step(16).await.unwrap() })
+        drive(&mut ex, async move {
+            loop {
+                let r = c.scrub_step(CHUNK_64K).await.unwrap();
+                if r.progress.done {
+                    return r;
+                }
+            }
+        })
     };
     assert!(rep.progress.done);
-    assert_eq!(rep.progress.total, 3);
-    assert_eq!(rep.clean, 2);
+    assert_eq!(rep.progress.total, parity_len);
+    assert_eq!(rep.clean_bytes, 128 * 1024);
     assert_eq!(rep.repaired_parity, 1);
-    assert_eq!(rep.repairs.items, vec![2]);
-    check_parity_exact(
-        &rig.data,
-        &rig.parity,
-        &data_lens,
-        GRANULE_64K,
-        parity_len,
-        None,
-    )
-    .unwrap();
+    assert_eq!(rep.repairs.items, vec![128 * 1024]);
+    check_parity_exact(&rig.data, &rig.parity, &data_lens, parity_len, None).unwrap();
 
-    // Crash with uncommitted final-partial-granule write on Data(0) -> recover restores both P0 and P1.
+    // Crash with uncommitted final-partial-tail write on Data(0) -> recover restores both P0 and P1.
     let tail_buf = make_buf(4096, &mut rng);
     {
         let c = rig.core.clone();
@@ -613,23 +522,15 @@ fn partial_final_granule_p2_rs_4k_sweep() {
         drive(&mut ex, async move { c.recover().await.unwrap() })
     };
     assert!(!rec.was_clean);
-    assert_eq!(rec.granules_rewritten, 1);
-    check_parity_exact(
-        &rig.data,
-        &rig.parity,
-        &data_lens,
-        GRANULE_64K,
-        parity_len,
-        None,
-    )
-    .unwrap();
+    assert_eq!(rec.bytes_rewritten, 4096);
+    check_parity_exact(&rig.data, &rig.parity, &data_lens, parity_len, None).unwrap();
 }
 
 #[test]
-fn partial_final_granule_512b_non_4k_tail_sweep() {
+fn partial_final_tail_512b_non_4k_tail_sweep() {
     // Test BOTH P=1 XOR ([65_536 + 512]) and P=2 RS ([65_536 + 512, 512]) with
-    // atomic_unit = 512 so final partial granule span is exact 512 bytes.
-    let _seed = sim_test_seed("partial_final_granule_512b_non_4k_tail_sweep");
+    // atomic_unit = 512 so final partial tail span is exact 512 bytes.
+    let _seed = sim_test_seed("partial_final_tail_512b_non_4k_tail_sweep");
     for (case_idx, (data_lens, n_parity)) in [
         (vec![65_536 + 512u64], 1u32),
         (vec![65_536 + 512u64, 512u64], 2u32),
@@ -651,8 +552,8 @@ fn partial_final_granule_512b_non_4k_tail_sweep() {
         // Writes touching start, straddling 64 KiB boundary, and overwriting the 512 B tail.
         let mut writes: Vec<(usize, u64, usize)> = vec![
             (0, 0, 1024),
-            (0, 65_536 - 512, 1024), // straddles granule 0 -> 512 B final granule 1
-            (0, 65_536, 512),        // exact 512 B final partial granule
+            (0, 65_536 - 512, 1024), // straddles region 0 -> 512 B final tail
+            (0, 65_536, 512),        // exact 512 B final partial tail
         ];
         if data_lens.len() > 1 {
             writes.push((1, 0, 512));
@@ -668,15 +569,7 @@ fn partial_final_granule_512b_non_4k_tail_sweep() {
             let c = rig.core.clone();
             drive(&mut ex, async move { c.settle().await }).unwrap();
         }
-        check_parity_exact(
-            &rig.data,
-            &rig.parity,
-            &data_lens,
-            GRANULE_64K,
-            parity_len,
-            None,
-        )
-        .unwrap();
+        check_parity_exact(&rig.data, &rig.parity, &data_lens, parity_len, None).unwrap();
 
         // Degraded read of Data(0)'s 512 B final tail + full disk verify.
         rig.core.fail_disk(DiskRef::Data(0));
@@ -686,12 +579,12 @@ fn partial_final_granule_512b_non_4k_tail_sweep() {
             let dl = data_lens.clone();
             let sh = shadow.clone();
             drive(&mut ex, async move {
-                verify_all_exact(&c, &dl, &sh, GRANULE_64K).await
+                verify_all_exact(&c, &dl, &sh, CHUNK_64K).await
             })
             .unwrap();
         }
 
-        // Rebuild Data(0) onto an exact 66_048 B 512e spare (2 granules).
+        // Rebuild Data(0) onto an exact 66_048 B 512e spare.
         let sp_d0 = SimDev::with_atomic_unit(data_lens[0], 512, substream(seed, "sp-d0"));
         rig.core
             .replace_disk(DiskRef::Data(0), sp_d0.clone(), None)
@@ -699,15 +592,15 @@ fn partial_final_granule_512b_non_4k_tail_sweep() {
         rig.data[0] = sp_d0;
         loop {
             let c = rig.core.clone();
-            let rep = drive(&mut ex, async move { c.rebuild_step(1).await }).unwrap();
-            assert_eq!(rep.progress.total, 2);
+            let rep = drive(&mut ex, async move { c.rebuild_step(CHUNK_64K).await }).unwrap();
+            assert_eq!(rep.progress.total, data_lens[0]);
             if rep.progress.done {
                 break;
             }
         }
         assert_eq!(rig.data[0].durable_snapshot(), shadow[0]);
 
-        // Rebuild Parity(0) onto an exact 66_048 B 512e spare (2 granules).
+        // Rebuild Parity(0) onto an exact 66_048 B 512e spare.
         rig.core.fail_disk(DiskRef::Parity(0));
         rig.parity[0].kill();
         let sp_p0 = SimDev::with_atomic_unit(parity_len, 512, substream(seed, "sp-p0"));
@@ -729,8 +622,8 @@ fn partial_final_granule_512b_non_4k_tail_sweep() {
         rig.intents[0] = sp_i0;
         loop {
             let c = rig.core.clone();
-            let rep = drive(&mut ex, async move { c.rebuild_step(1).await }).unwrap();
-            assert_eq!(rep.progress.total, 2);
+            let rep = drive(&mut ex, async move { c.rebuild_step(CHUNK_64K).await }).unwrap();
+            assert_eq!(rep.progress.total, parity_len);
             if rep.progress.done {
                 break;
             }
@@ -739,36 +632,27 @@ fn partial_final_granule_512b_non_4k_tail_sweep() {
             let c = rig.core.clone();
             drive(&mut ex, async move { c.settle().await }).unwrap();
         }
-        check_parity_exact(
-            &rig.data,
-            &rig.parity,
-            &data_lens,
-            GRANULE_64K,
-            parity_len,
-            None,
-        )
-        .unwrap();
+        check_parity_exact(&rig.data, &rig.parity, &data_lens, parity_len, None).unwrap();
 
         // Corrupt parity inside the 512 B partial tail and scrub-repair it.
         rig.parity[0].corrupt_durable(65_536 + 17, 32, &mut rng);
         let srep = {
             let c = rig.core.clone();
-            drive(&mut ex, async move { c.scrub_step(8).await.unwrap() })
+            drive(&mut ex, async move {
+                loop {
+                    let r = c.scrub_step(CHUNK_64K).await.unwrap();
+                    if r.progress.done {
+                        return r;
+                    }
+                }
+            })
         };
         assert!(srep.progress.done);
-        assert_eq!(srep.progress.total, 2);
-        assert_eq!(srep.clean, 1);
+        assert_eq!(srep.progress.total, parity_len);
+        assert_eq!(srep.clean_bytes, 65_536);
         assert_eq!(srep.repaired_parity, 1);
-        assert_eq!(srep.repairs.items, vec![1]);
-        check_parity_exact(
-            &rig.data,
-            &rig.parity,
-            &data_lens,
-            GRANULE_64K,
-            parity_len,
-            None,
-        )
-        .unwrap();
+        assert_eq!(srep.repairs.items, vec![65_536]);
+        check_parity_exact(&rig.data, &rig.parity, &data_lens, parity_len, None).unwrap();
 
         // Crash + recover on uncommitted 512 B final tail write.
         let tail = make_buf(512, &mut rng);
@@ -800,16 +684,8 @@ fn partial_final_granule_512b_non_4k_tail_sweep() {
             drive(&mut ex, async move { c.recover().await.unwrap() })
         };
         assert!(!rec.was_clean);
-        assert_eq!(rec.granules_rewritten, 1);
-        check_parity_exact(
-            &rig.data,
-            &rig.parity,
-            &data_lens,
-            GRANULE_64K,
-            parity_len,
-            None,
-        )
-        .unwrap();
+        assert_eq!(rec.bytes_rewritten, 512);
+        check_parity_exact(&rig.data, &rig.parity, &data_lens, parity_len, None).unwrap();
     }
 }
 
@@ -1034,15 +910,7 @@ fn external_intent_eio_degrade_intent_resilience() {
     rig.parity[0].power_cut_deterministic(|_| false); // drop parity write in region 3
     rig.intents[0].power_cut_deterministic(|_| false);
     assert!(
-        check_parity_exact(
-            &rig.data,
-            &rig.parity,
-            &data_lens,
-            GRANULE_64K,
-            parity_len,
-            None
-        )
-        .is_err(),
+        check_parity_exact(&rig.data, &rig.parity, &data_lens, parity_len, None).is_err(),
         "torn parity write must be inconsistent prior to full resync"
     );
 
@@ -1066,21 +934,13 @@ fn external_intent_eio_degrade_intent_resilience() {
         rec.progress.total, 4,
         "all-dirty resync covers all 4 regions"
     );
-    assert_eq!(rec.granules_rewritten, 4);
-    check_parity_exact(
-        &rig.data,
-        &rig.parity,
-        &data_lens,
-        GRANULE_64K,
-        parity_len,
-        None,
-    )
-    .unwrap();
+    assert_eq!(rec.bytes_rewritten, parity_len);
+    check_parity_exact(&rig.data, &rig.parity, &data_lens, parity_len, None).unwrap();
     {
         let c = core2.clone();
         let sh = shadow.clone();
         drive(&mut ex, async move {
-            verify_all_exact(&c, &data_lens, &sh, GRANULE_64K).await
+            verify_all_exact(&c, &data_lens, &sh, CHUNK_64K).await
         })
         .unwrap();
     }

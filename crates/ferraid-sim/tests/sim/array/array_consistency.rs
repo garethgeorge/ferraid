@@ -1,14 +1,14 @@
 //! M4 integration: `ArrayCore` over `SimDev`s under the deterministic
 //! executor. Seeded concurrent workloads — including cross-vdev writes to
-//! the same granule index, which contend on parity — followed by a full
+//! the same stripe chunk, which contend on parity — followed by a full
 //! settle and two verifications on the durable images:
 //!
 //! 1. read-back through the core matches a shadow model
-//! 2. parity bytes equal the RS/XOR codeword of the data at every granule
+//! 2. parity bytes equal the RS/XOR codeword of the data across the cover
 //!
-//! Per-task write lanes within a granule keep same-vdev shadow updates
-//! unambiguous while still hammering the stripe locks (same granule, any
-//! vdev — and same granule, same vdev, different lanes).
+//! Per-task write lanes within a chunk keep same-vdev shadow updates
+//! unambiguous while still hammering the stripe locks (same stripe, any
+//! vdev — and same stripe, same vdev, different lanes).
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -18,19 +18,19 @@ use ferraid_sim::testkit::{self, RigParams, SimRig};
 use ferraid_sim::{RunOutcome, SimExecutor, sim_test_seed, substream};
 use rand::Rng;
 
-const GRANULE: u64 = 16 * 1024;
+const CHUNK: u64 = 16 * 1024;
 const REGION: u64 = 64 * 1024;
 const TASKS: usize = 4;
 const OPS_PER_TASK: usize = 60;
-const LANE: u64 = GRANULE / TASKS as u64; // 4 KiB write lane per task
+const LANE: u64 = CHUNK / TASKS as u64; // 4 KiB write lane per task
 const UUID: [u8; 16] = [7u8; 16];
 
 fn params() -> RigParams {
-    RigParams::new(GRANULE, REGION, UUID)
+    RigParams::new(REGION, UUID)
 }
 
-fn granules(len: u64) -> u64 {
-    testkit::granules(len, GRANULE)
+fn chunk_count(len: u64) -> u64 {
+    len.div_ceil(CHUNK)
 }
 
 fn op_payload(master: u64, task: usize, op: usize, len: usize) -> Vec<u8> {
@@ -79,10 +79,10 @@ fn run_workload(master: u64, data_lens: Vec<u64>, n_parity: u32) -> Vec<u8> {
             for op in 0..OPS_PER_TASK {
                 let v = rng.random_range(0..dl.len());
                 let vlen = dl[v];
-                let g = rng.random_range(0..granules(vlen));
-                let lane_start = g * GRANULE + t as u64 * LANE;
+                let g = rng.random_range(0..chunk_count(vlen));
+                let lane_start = g * CHUNK + t as u64 * LANE;
                 if lane_start >= vlen {
-                    continue; // task's lane falls past a short tail granule
+                    continue; // task's lane falls past a short tail chunk
                 }
                 let max_len = LANE.min(vlen - lane_start);
                 let len = (rng.random_range(1..=max_len / 512) * 512) as usize;
@@ -139,7 +139,7 @@ fn run_workload(master: u64, data_lens: Vec<u64>, n_parity: u32) -> Vec<u8> {
             for (v, &vlen) in dl.iter().enumerate() {
                 let mut off = 0u64;
                 while off < vlen {
-                    let chunk = GRANULE.min(vlen - off) as usize;
+                    let chunk = CHUNK.min(vlen - off) as usize;
                     let mut buf = AlignedBuf::new(chunk);
                     core.read(v, off, &mut buf).await.expect("verified read");
                     let shadow = shadows[v].borrow();
@@ -164,7 +164,7 @@ fn run_workload(master: u64, data_lens: Vec<u64>, n_parity: u32) -> Vec<u8> {
     // (2) Parity codeword consistency on the durable images, over
     // [0, pcover) only (above the usable prefix is the tail metadata
     // window, not parity).
-    testkit::check_parity(&rig.data, &rig.parity, &data_lens, n_parity, GRANULE, None)
+    testkit::check_parity(&rig.data, &rig.parity, &data_lens, n_parity, None)
         .expect("parity codeword consistency");
 
     // The parity snapshots include each disk's tail metadata window, so the
@@ -179,7 +179,7 @@ fn run_workload(master: u64, data_lens: Vec<u64>, n_parity: u32) -> Vec<u8> {
 }
 
 /// 512-aligned disk lengths; the third disk ends 8 KiB into its last
-/// granule, exercising the zero-extension convention.
+/// chunk, exercising the zero-extension convention.
 fn rs_geometry() -> Vec<u64> {
     vec![512 * 1024, 512 * 1024, 512 * 1024 - 8 * 1024]
 }

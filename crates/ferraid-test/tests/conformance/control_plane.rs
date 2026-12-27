@@ -479,7 +479,6 @@ fn two_socket_permissions_and_observer_enforcement() {
                         members: Vec::new(),
                         ops: Vec::new(),
                         recent_jobs: Vec::new(),
-                        granule_size: 4096,
                         region_size: 65536,
                         parity_cover: 1 << 20,
                         metadata: MetadataStatus {
@@ -605,7 +604,7 @@ fn two_socket_permissions_and_observer_enforcement() {
         RpcResponse::Accepted { .. }
     ));
 
-    let _ = OpUnit::Granules;
+    let _ = OpUnit::Bytes;
     srv.shutdown().unwrap();
 }
 
@@ -885,7 +884,7 @@ fn conformance_ublk_user_recovery() -> Result<()> {
         rec.ok()
             && rec
                 .recovery_report()
-                .is_some_and(|r| r.unrecoverable_granules == 0),
+                .is_some_and(|r| r.unrecoverable_bytes == 0),
         "unexpected recovery failure: {rec:?}"
     );
     ensure!(
@@ -1353,7 +1352,7 @@ fn run_verify_zero_mismatches(fx: &Doc2PoolFixture, guid: &str) -> Result<()> {
         verify.ok()
             && verify
                 .verify_report()
-                .is_some_and(|r| r.mismatched_granules == 0),
+                .is_some_and(|r| r.mismatched_bytes == 0),
         "parity verify reported mismatches: {verify:?}"
     );
     Ok(())
@@ -2006,7 +2005,7 @@ fn conformance_stop_during_boot_recovery() -> Result<()> {
     let dm_p0 = DmDevice::linear(&unique_name("stopboot_p0"), l_p0.path(), p0_sectors)?;
     let lin_p0 = format!("0 {p0_sectors} linear {} 0", l_p0.path().display());
     let delay_p0 = format!(
-        "0 {p0_sectors} delay {} 0 0 {} 0 15",
+        "0 {p0_sectors} delay {} 0 0 {} 0 100",
         l_p0.path().display(),
         l_p0.path().display()
     );
@@ -2020,8 +2019,6 @@ fn conformance_stop_during_boot_recovery() -> Result<()> {
             "create",
             "stopboot",
             "--yes",
-            "--granule-size",
-            "4096",
             "--region-size",
             "65536",
             "--data",
@@ -2073,7 +2070,7 @@ fn conformance_stop_during_boot_recovery() -> Result<()> {
     let pid1: u32 = systemctl_show_prop(&unit_instance, "MainPID")?.parse()?;
     let vdev0 = PathBuf::from("/dev/disk/by-ferraid/stopboot/data-0");
     let mark = vec![0x33u8; 4096];
-    for r in 0..8u64 {
+    for r in 0..24u64 {
         write_marker(&vdev0, r * 65536, &mark)?;
     }
     let st_pre = match uds_rpc_sync(&admin_sock_path(&run_dir, guid), RpcRequest::Status)?.resp {

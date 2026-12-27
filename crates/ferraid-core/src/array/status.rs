@@ -53,15 +53,15 @@ impl OpKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OpUnit {
-    Granules,
+    Bytes,
     Regions,
 }
 
 impl OpUnit {
-    /// Human-readable lowercase name (`"granules"` / `"regions"`).
+    /// Human-readable lowercase name (`"bytes"` / `"regions"`).
     pub fn name(&self) -> &'static str {
         match self {
-            OpUnit::Granules => "granules",
+            OpUnit::Bytes => "bytes",
             OpUnit::Regions => "regions",
         }
     }
@@ -94,7 +94,7 @@ impl Progress {
     }
 }
 
-/// A capacity-bounded sample of per-event detail (e.g. the granule indices
+/// A capacity-bounded sample of per-event detail (e.g. the byte offsets
 /// scrub repaired) plus a count of how many further events were dropped once
 /// the cap was reached — "where it happened" without unbounded growth.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,7 +129,7 @@ mod tests {
     fn pct_rounds_down_and_handles_empty() {
         let p = |cursor, total| Progress {
             kind: OpKind::Scrub,
-            unit: OpUnit::Granules,
+            unit: OpUnit::Bytes,
             cursor,
             total,
             done: false,
@@ -144,7 +144,7 @@ mod tests {
     fn pct_handles_large_u64_without_overflow() {
         let p = |cursor, total| Progress {
             kind: OpKind::Rebuild,
-            unit: OpUnit::Granules,
+            unit: OpUnit::Bytes,
             cursor,
             total,
             done: false,

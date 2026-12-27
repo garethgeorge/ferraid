@@ -45,7 +45,7 @@ use ferraid_core::config_store::{ConfigMirror, ConfigStoreError, ReplicaId, read
 use ferraid_core::file_dev::FileDev;
 use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::intent::IntentLog;
-use ferraid_core::layout::{DEFAULT_GRANULE_SIZE, align_up};
+use ferraid_core::layout::align_up;
 use ferraid_core::meta::{
     ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, FsKind, Guid,
     IntentPartUuid, MemberMeta, MemberRole, MemberState, MetaPartUuid, PartUuid, PayloadPartUuid,
@@ -96,7 +96,7 @@ use ferraid_test::workload::{self, WorkloadConfig};
 const XFS_DISK_BYTES: u64 = 400 << 20;
 /// Fast raw-disk size (MiB) for GPT / marker / External conformance tests.
 const RAW_DISK_BYTES: u64 = 64 << 20;
-/// Marker offset inside data payload (granule-aligned, inside region 0).
+/// Marker offset inside data payload (4 KiB-aligned, inside region 0).
 const MARK_OFF: u64 = 4 << 20;
 const MARK_LEN: usize = 128 << 10;
 
@@ -286,7 +286,6 @@ fn format_gpt_on_p2(
         array_guid: PoolGuid::try_new(array_guid).context("array_guid must be non-zero")?,
         array_name: PoolName::new(pool_name)
             .map_err(|e| anyhow::anyhow!("invalid pool name: {e}"))?,
-        granule_size: DEFAULT_GRANULE_SIZE,
         region_size,
         io_align: DEFAULT_IO_ALIGN,
         members,
@@ -393,7 +392,6 @@ fn gpt_sfdisk_verify_nonroot() {
         "sym-nonroot",
         &[sym_d0.clone(), sym_d1.clone()],
         std::slice::from_ref(&sym_p0),
-        DEFAULT_GRANULE_SIZE,
         RIG_REGION_SIZE,
         &CreateOptions {
             config_placement: ConfigPlacement::OnDisk,
@@ -472,7 +470,6 @@ fn gpt_sfdisk_verify_nonroot() {
         "adopt-nonroot",
         std::slice::from_ref(&d_b),
         std::slice::from_ref(&p_b),
-        DEFAULT_GRANULE_SIZE,
         RIG_REGION_SIZE,
         &CreateOptions {
             config_placement: ConfigPlacement::OnDisk,
@@ -577,7 +574,6 @@ fn external_secondary_mirror_recovery_nonroot() {
         "external-mirror-smoke",
         std::slice::from_ref(&d0),
         std::slice::from_ref(&p0),
-        4096,
         64 << 10,
         &CreateOptions {
             config_placement: ConfigPlacement::Host,
@@ -684,7 +680,6 @@ fn gpt_symmetric_partition_verification() {
         "sympool",
         &[loop_d0.path().to_path_buf(), loop_d1.path().to_path_buf()],
         &[loop_p0.path().to_path_buf()],
-        DEFAULT_GRANULE_SIZE,
         RIG_REGION_SIZE,
         &CreateOptions {
             config_placement: ConfigPlacement::OnDisk,
@@ -844,7 +839,6 @@ fn gpt_symmetric_partition_verification() {
         "adopt-sym-loop",
         &[loop_db.path().to_path_buf()],
         &[loop_pb.path().to_path_buf()],
-        DEFAULT_GRANULE_SIZE,
         RIG_REGION_SIZE,
         &CreateOptions {
             config_placement: ConfigPlacement::OnDisk,
@@ -940,7 +934,6 @@ fn zero_touch_xfs_adopt_conformance() {
         "adoptpool",
         &[loop_d.path().to_path_buf()],
         &[loop_p.path().to_path_buf()],
-        DEFAULT_GRANULE_SIZE,
         RIG_REGION_SIZE,
         &CreateOptions {
             config_placement: ConfigPlacement::OnDisk,
@@ -1956,7 +1949,6 @@ fn external_secondary_mirror_recovery() {
         "external-vm-pool",
         &[d0_p1.clone(), d1_p1.clone()],
         std::slice::from_ref(&p0_p1),
-        DEFAULT_GRANULE_SIZE,
         RIG_REGION_SIZE,
         &CreateOptions {
             config_placement: ConfigPlacement::Host,
@@ -2721,7 +2713,6 @@ fn create_external_intent_pool(pool_name: &str) -> Result<ExternalIntentPoolFixt
         config_placement: ConfigPlacement::OnDisk,
         array_guid: PoolGuid::try_new(array_guid).unwrap(),
         array_name: PoolName::new(pool_name).map_err(|e| anyhow::anyhow!("{e}"))?,
-        granule_size: DEFAULT_GRANULE_SIZE,
         region_size: RIG_REGION_SIZE,
         io_align: DEFAULT_IO_ALIGN,
         members: vec![
@@ -2873,7 +2864,6 @@ fn dm_partition_leaf_ebusy_fallback_with_mounted_sibling() {
         "ebusypool",
         &[d0.p2.clone(), d1.p2.clone()],
         std::slice::from_ref(&p0.p2),
-        DEFAULT_GRANULE_SIZE,
         RIG_REGION_SIZE,
         &CreateOptions {
             config_placement: ConfigPlacement::Host,
@@ -3075,7 +3065,6 @@ fn dm_assemble_rejects_standalone_meta_partition_leaf() {
         "metaleaf",
         std::slice::from_ref(&d0_img),
         std::slice::from_ref(&p0_img),
-        DEFAULT_GRANULE_SIZE,
         RIG_REGION_SIZE,
         &CreateOptions {
             config_placement: ConfigPlacement::OnDisk,
@@ -3174,7 +3163,6 @@ fn dm_verify_claimed_kernel_partition_drift() {
             "driftpool",
             std::slice::from_ref(&d0.p2),
             &[loop_p0.path().to_path_buf()],
-            DEFAULT_GRANULE_SIZE,
             RIG_REGION_SIZE,
             &CreateOptions {
                 config_placement: ConfigPlacement::Host,
@@ -3615,7 +3603,6 @@ fn dm_wipe_member_slices_kernel_partition_leaf() {
         config_placement: ConfigPlacement::OnDisk,
         array_guid: PoolGuid::try_new(array_guid).unwrap(),
         array_name: PoolName::new("wipeleaf").unwrap(),
-        granule_size: DEFAULT_GRANULE_SIZE,
         region_size: RIG_REGION_SIZE,
         io_align: DEFAULT_IO_ALIGN,
         members: vec![

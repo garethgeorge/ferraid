@@ -53,7 +53,6 @@ fn format_two_disk_pool(
         name,
         std::slice::from_ref(&d0),
         std::slice::from_ref(&p0),
-        4096,
         64 << 10,
         &CreateOptions {
             config_placement: ConfigPlacement::OnDisk,
@@ -659,7 +658,6 @@ fn seed_external_host_pool(host_dir: &Path, name: &str, guid: Guid) {
         config_placement: ConfigPlacement::Host,
         array_guid: PoolGuid::try_from(guid).unwrap(),
         array_name: PoolName::new(name).unwrap(),
-        granule_size: 4096,
         region_size: 65536,
         io_align: DEFAULT_IO_ALIGN,
         members: vec![
@@ -1131,7 +1129,6 @@ fn discover_pools_merges_by_seqno_and_epoch_and_preserves_is_live() {
         config_placement: ConfigPlacement::Host,
         array_guid: PoolGuid::try_from(guid).unwrap(),
         array_name: PoolName::new(name).unwrap(),
-        granule_size: 4096,
         region_size: 65536,
         io_align: DEFAULT_IO_ALIGN,
         members: vec![
@@ -2150,7 +2147,7 @@ fn probe_discovery_and_down_preserve_unreachable_liveness_for_stalled_protocol_a
 }
 
 #[test]
-fn recovery_banner_sd_status_and_dedup_granule_progress_tracker() {
+fn recovery_banner_sd_status_and_dedup_byte_progress_tracker() {
     use super::lifecycle::{
         RecoveryProgressTracker, format_recovery_sd_status, format_recovery_start,
     };
@@ -2158,26 +2155,25 @@ fn recovery_banner_sd_status_and_dedup_granule_progress_tracker() {
     use ferraid_core::array::status::{OpKind, OpUnit, Progress};
     use ferraid_proto::status::{LiveJobSnapshot, OpProgress, WindowedRate};
 
-    let make_report =
-        |cursor: u64, total: u64, rewritten: u64, total_granules: u64| RecoveryReport {
-            progress: Progress {
-                kind: OpKind::Recovery,
-                unit: OpUnit::Regions,
-                cursor,
-                total,
-                done: false,
-            },
-            granules_rewritten: rewritten,
-            unrecoverable_granules: 0,
-            total_granules,
-            was_clean: false,
-        };
+    let make_report = |cursor: u64, total: u64, rewritten: u64, total_bytes: u64| RecoveryReport {
+        progress: Progress {
+            kind: OpKind::Recovery,
+            unit: OpUnit::Regions,
+            cursor,
+            total,
+            done: false,
+        },
+        bytes_rewritten: rewritten,
+        unrecoverable_bytes: 0,
+        total_bytes,
+        was_clean: false,
+    };
 
-    // 1. Startup banner fixes misleading "0/1 regions to sync" wording.
-    let single = make_report(0, 1, 0, 6352);
+    // 1. Startup banner formats byte totals cleanly without misleading "0/1 regions".
+    let single = make_report(0, 1, 0, 400 << 20);
     let (banner_single, sd_single) = format_recovery_start(&single, &WindowedRate::default());
     assert!(
-        banner_single.contains("1 dirty region (6352 granules) to sync"),
+        banner_single.contains("1 dirty region (400.0 MiB) to sync"),
         "unexpected single-region banner: {banner_single}"
     );
     assert!(
@@ -2186,13 +2182,13 @@ fn recovery_banner_sd_status_and_dedup_granule_progress_tracker() {
     );
     assert_eq!(
         sd_single,
-        "recovering parity (0/6352 granules, 0%, 0/1 regions)"
+        "recovering parity (0 B/400.0 MiB, 0%, 0/1 regions)"
     );
 
-    let multi = make_report(0, 3, 0, 19056);
+    let multi = make_report(0, 3, 0, 3 * (400 << 20));
     let (banner_multi, _) = format_recovery_start(&multi, &WindowedRate::default());
     assert!(
-        banner_multi.contains("3 dirty regions (19056 granules) to sync"),
+        banner_multi.contains("3 dirty regions (1.2 GiB) to sync"),
         "unexpected multi-region banner: {banner_multi}"
     );
 
@@ -2201,8 +2197,8 @@ fn recovery_banner_sd_status_and_dedup_granule_progress_tracker() {
     assert!(banner_sizing.contains("sizing the dirty-region work list"));
     assert_eq!(sd_sizing, "recovering parity (sizing dirty regions)");
 
-    // 2. Systemd status includes live granule progress, %, throughput, and ETA.
-    let mid = make_report(0, 1, 3176, 6352);
+    // 2. Systemd status includes live byte progress, %, throughput, and ETA.
+    let mid = make_report(0, 1, 200 << 20, 400 << 20);
     let rate = WindowedRate {
         bytes_per_sec: 120 << 20,
         eta_ms: Some(1_600),
@@ -2210,10 +2206,10 @@ fn recovery_banner_sd_status_and_dedup_granule_progress_tracker() {
     let sd_mid = format_recovery_sd_status(&mid, &rate);
     assert_eq!(
         sd_mid,
-        "recovering parity (3176/6352 granules, 50%, 0/1 regions, 120.0 MiB/s, ETA 2s)"
+        "recovering parity (200.0 MiB/400.0 MiB, 50%, 0/1 regions, 120.0 MiB/s, ETA 2s)"
     );
 
-    // 3. RecoveryProgressTracker emits granule-level ticks, skips 0/0 sizing,
+    // 3. RecoveryProgressTracker emits byte-level ticks, skips 0/0 sizing,
     //    and suppresses identical repeated ticks.
     let mut tracker = RecoveryProgressTracker::default();
     let wrap = |r: RecoveryReport| OpProgress {
@@ -2226,20 +2222,20 @@ fn recovery_banner_sd_status_and_dedup_granule_progress_tracker() {
         cancellable: false,
     };
 
-    assert_eq!(tracker.next_tick(&wrap(sizing), 65536, 1 << 30), None);
+    assert_eq!(tracker.next_tick(&wrap(sizing), 1 << 30), None);
 
     let tick1 = tracker
-        .next_tick(&wrap(make_report(0, 1, 128, 6352)), 65536, 1 << 30)
-        .expect("first non-empty granule tick must emit");
+        .next_tick(&wrap(make_report(0, 1, 8 << 20, 400 << 20)), 1 << 30)
+        .expect("first non-empty byte tick must emit");
     assert_eq!(
         tick1,
         RecoveryProgressTick::Progress {
-            region_size: 65536,
+            unit_bytes: 1,
             progress: Progress {
                 kind: OpKind::Recovery,
-                unit: OpUnit::Granules,
-                cursor: 128,
-                total: 6352,
+                unit: OpUnit::Bytes,
+                cursor: 8 << 20,
+                total: 400 << 20,
                 done: false,
             },
         }
@@ -2247,38 +2243,38 @@ fn recovery_banner_sd_status_and_dedup_granule_progress_tracker() {
 
     // Identical progress must NOT emit a duplicate tick.
     assert_eq!(
-        tracker.next_tick(&wrap(make_report(0, 1, 128, 6352)), 65536, 1 << 30),
+        tracker.next_tick(&wrap(make_report(0, 1, 8 << 20, 400 << 20)), 1 << 30),
         None
     );
 
-    // Advancing granules emits the updated tick.
+    // Advancing bytes emits the updated tick.
     let tick2 = tracker
-        .next_tick(&wrap(make_report(0, 1, 256, 6352)), 65536, 1 << 30)
-        .expect("advanced granule tick must emit");
+        .next_tick(&wrap(make_report(0, 1, 16 << 20, 400 << 20)), 1 << 30)
+        .expect("advanced byte tick must emit");
     assert_eq!(
         tick2,
         RecoveryProgressTick::Progress {
-            region_size: 65536,
+            unit_bytes: 1,
             progress: Progress {
                 kind: OpKind::Recovery,
-                unit: OpUnit::Granules,
-                cursor: 256,
-                total: 6352,
+                unit: OpUnit::Bytes,
+                cursor: 16 << 20,
+                total: 400 << 20,
                 done: false,
             },
         }
     );
 
-    // Legacy fallback when total_granules == 0 still emits region progress, deduplicated.
+    // Legacy fallback when total_bytes == 0 still emits region progress, deduplicated.
     let mut legacy_tracker = RecoveryProgressTracker::default();
     let legacy_op = wrap(make_report(1, 4, 0, 0));
     let legacy_tick = legacy_tracker
-        .next_tick(&legacy_op, 65536, 1 << 30)
+        .next_tick(&legacy_op, 1 << 30)
         .expect("legacy region tick must emit");
     assert_eq!(
         legacy_tick,
         RecoveryProgressTick::Progress {
-            region_size: 1 << 30,
+            unit_bytes: 1 << 30,
             progress: Progress {
                 kind: OpKind::Recovery,
                 unit: OpUnit::Regions,
@@ -2288,7 +2284,7 @@ fn recovery_banner_sd_status_and_dedup_granule_progress_tracker() {
             },
         }
     );
-    assert_eq!(legacy_tracker.next_tick(&legacy_op, 65536, 1 << 30), None);
+    assert_eq!(legacy_tracker.next_tick(&legacy_op, 1 << 30), None);
 }
 
 #[test]
@@ -2330,7 +2326,7 @@ fn discover_local_pools_tracks_rebuild_pending_only_for_matching_failed_member()
         new_part_uuid: old_part_uuid,
         new_meta_part_uuid: None,
         new_intent_part_uuid: None,
-        cursor_granule: 0,
+        cursor_bytes: 0,
         parity_epoch: 0,
     };
 

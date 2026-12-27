@@ -686,7 +686,7 @@ impl RateWindow {
     }
 
     /// Create a rate window anchored at a known starting `(cursor_bytes, elapsed_ms)`
-    /// (safe for checkpoint-resumed rebuilds starting at `cursor_granule > 0`).
+    /// (safe for checkpoint-resumed rebuilds starting at `cursor_bytes > 0`).
     pub const fn with_start(cursor_bytes: u64, elapsed_ms: u64) -> Self {
         Self {
             deltas: [RateDelta { bytes: 0, dt_ms: 0 }; Self::WINDOW],

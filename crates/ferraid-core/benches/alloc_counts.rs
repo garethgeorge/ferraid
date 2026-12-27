@@ -245,33 +245,33 @@ fn main() {
     for &(nd, np, tag) in GEOMS {
         let array = build_array(nd, np, DISK_LEN);
         rows.push(bench(
-            format!("sweep_step/scrub_step_1granule/{tag}"),
+            format!("sweep_step/scrub_step_chunk/{tag}"),
             n,
             noop,
             || {
-                block_on(array.scrub_step(1)).unwrap();
+                block_on(array.scrub_step(SWEEP_CHUNK)).unwrap();
             },
         ));
     }
     for &(nd, np, tag) in GEOMS {
         let array = build_array(nd, np, DISK_LEN);
         rows.push(bench(
-            format!("sweep_step/verify_step_1granule/{tag}"),
+            format!("sweep_step/verify_step_chunk/{tag}"),
             n,
             noop,
             || {
-                block_on(array.verify_step(1)).unwrap();
+                block_on(array.verify_step(SWEEP_CHUNK)).unwrap();
             },
         ));
     }
     for &(nd, np, tag) in GEOMS {
         let array = build_array(nd, np, REBUILD_DISK_LEN);
         rows.push(bench(
-            format!("sweep_step/rebuild_step_1granule/{tag}"),
+            format!("sweep_step/rebuild_step_chunk/{tag}"),
             n,
             || arm_rebuild(&array, DiskRef::Data(1), REBUILD_DISK_LEN),
             || {
-                block_on(array.rebuild_step(1)).unwrap();
+                block_on(array.rebuild_step(SWEEP_CHUNK)).unwrap();
             },
         ));
     }

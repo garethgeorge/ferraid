@@ -35,7 +35,7 @@ use ferraid_core::blockdev::{AlignedBuf, BlockDev};
 use ferraid_core::disk::DiskMetrics;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::intent::{IntentError, IntentLog, IntentParams};
-use ferraid_core::layout::ArrayLayout;
+use ferraid_core::layout::{ArrayLayout, SWEEP_CHUNK_BYTES};
 use ferraid_core::meta::{Guid, IntentPartUuid, MetaPartUuid, PayloadPartUuid, PoolGuid};
 use ferraid_core::parity::{DataShard, DataSlot, ParityCode, ParityKind, ParityShardMut};
 use rand::Rng;
@@ -43,35 +43,25 @@ use rand_chacha::ChaCha8Rng;
 
 use crate::{FaultAction, OpKind, RunOutcome, SimDev, SimExecutor, substream};
 
-/// Geometry + identity knobs shared by every rig builder. `granule`/`region`
-/// are fixed constants in the integration tests and randomized in the fuzz
-/// harness; `uuid` is stamped into each intent-log header (it is part of the
-/// durable image, so distinct suites keep distinct uuids).
+/// Geometry + identity knobs shared by every rig builder. `region` is a fixed
+/// constant in the integration tests and randomized in the fuzz harness; `uuid`
+/// is stamped into each intent-log header (it is part of the durable image, so
+/// distinct suites keep distinct uuids).
 #[derive(Clone, Copy)]
 pub struct RigParams {
-    pub granule: u64,
     pub region: u64,
     pub uuid: [u8; 16],
 }
 
 impl RigParams {
-    pub fn new(granule: u64, region: u64, uuid: [u8; 16]) -> Self {
-        Self {
-            granule,
-            region,
-            uuid,
-        }
+    pub fn new(region: u64, uuid: [u8; 16]) -> Self {
+        Self { region, uuid }
     }
 }
 
-/// Granule count covering `len`.
-pub fn granules(len: u64, granule: u64) -> u64 {
-    len.div_ceil(granule)
-}
-
-/// Bytes of parity coverage: the largest data disk rounded up to a granule.
-pub fn pcover(data_lens: &[u64], granule: u64) -> u64 {
-    granules(data_lens.iter().copied().max().unwrap(), granule) * granule
+/// Bytes of parity coverage: the largest data disk rounded up to `io_align`.
+pub fn pcover(data_lens: &[u64], io_align: u64) -> u64 {
+    ferraid_core::layout::align_up(data_lens.iter().copied().max().unwrap(), io_align)
 }
 
 /// Smallest parity `SimDev` length covering at least `pcover` parity bytes.
@@ -203,9 +193,18 @@ impl SimRig {
         devs: Option<(Vec<SimDev>, Vec<SimDev>, Vec<SimDev>)>,
     ) -> Result<SimRig, String> {
         let n_data = data_lens.len() as u32;
-        let layout = ArrayLayout::new(p.granule, p.region, n_data, n_parity)
-            .map_err(|e| format!("layout: {e}"))?;
-        let pc = pcover(data_lens, p.granule);
+        let layout =
+            ArrayLayout::new(p.region, n_data, n_parity).map_err(|e| format!("layout: {e}"))?;
+        let io_align = match &devs {
+            Some((d, pp, _)) => d
+                .iter()
+                .chain(pp.iter())
+                .map(|dev| u64::from(dev.io_align()))
+                .max()
+                .unwrap_or(512),
+            None => 512,
+        };
+        let pc = pcover(data_lens, io_align);
 
         let (data, parity, intent_devs, fresh) = match devs {
             Some((d, pp, ii)) => (d, pp, ii, false),
@@ -475,6 +474,13 @@ impl ParitySlotSpec {
             io_align,
         }
     }
+
+    pub fn io_align(&self) -> u32 {
+        match self {
+            Self::Healthy { dev, .. } => dev.io_align(),
+            Self::Failed { io_align, .. } | Self::Absent { io_align, .. } => *io_align,
+        }
+    }
 }
 
 /// Convert contiguous [`DataSlotSpec`]s (`0..n`) into [`DataMemberInit<SimDev>`]s.
@@ -576,17 +582,20 @@ pub async fn assemble_sim_core(
 ) -> Result<Rc<ArrayCore<SimDev>>, String> {
     let n_data = data_specs.len() as u32;
     let n_parity = parity_specs.len() as u32;
-    let layout = ArrayLayout::new(params.granule, params.region, n_data, n_parity)
-        .map_err(|e| format!("layout: {e}"))?;
+    let layout =
+        ArrayLayout::new(params.region, n_data, n_parity).map_err(|e| format!("layout: {e}"))?;
     let d_inits = data_inits_from_specs(data_specs)?;
-    let max_data_len = d_inits
+    let io_align = d_inits
         .iter()
-        .map(DataMemberInit::len_bytes)
+        .map(DataMemberInit::io_align)
+        .chain(parity_specs.iter().map(ParitySlotSpec::io_align))
         .max()
-        .unwrap_or(0);
-    let pc = granules(max_data_len, params.granule) * params.granule;
+        .unwrap_or(512);
+    let pc = layout.required_parity_len_aligned(
+        d_inits.iter().map(DataMemberInit::len_bytes),
+        u64::from(io_align),
+    );
     let (p_inits, p_modes) = parity_inits_from_specs(parity_specs, pc, params).await?;
-    let io_align = max_io_align(&d_inits, &p_inits);
     let core =
         ArrayCore::new(layout, io_align, d_inits, p_inits).map_err(|e| format!("assemble: {e}"))?;
     for (j, mode) in p_modes.into_iter().enumerate() {
@@ -646,12 +655,11 @@ pub async fn verify_all(
     core: &ArrayCore<SimDev>,
     data_lens: &[u64],
     shadow: &[Vec<u8>],
-    granule: u64,
 ) -> Result<(), String> {
     for (v, &vlen) in data_lens.iter().enumerate() {
         let mut off = 0u64;
         while off < vlen {
-            let chunk = granule.min(vlen - off) as usize;
+            let chunk = SWEEP_CHUNK_BYTES.min(vlen - off) as usize;
             let mut buf = AlignedBuf::new(chunk);
             core.read(v, off, &mut buf)
                 .await
@@ -819,7 +827,6 @@ pub fn check_parity_against_images(
     parity: &[SimDev],
     io_align: u32,
     n_parity: u32,
-    granule: u64,
     live: Option<&[usize]>,
 ) -> Result<(), String> {
     let align = (io_align as u64).max(2);
@@ -829,7 +836,7 @@ pub fn check_parity_against_images(
         .max()
         .unwrap_or(0);
     let pc = ferraid_core::layout::align_up(max_data, align);
-    check_parity_against_images_with_cover(data_images, parity, pc, n_parity, granule, live)
+    check_parity_against_images_with_cover(data_images, parity, pc, n_parity, live)
 }
 
 fn check_parity_against_images_with_cover(
@@ -837,10 +844,9 @@ fn check_parity_against_images_with_cover(
     parity: &[SimDev],
     parity_cover: u64,
     n_parity: u32,
-    granule: u64,
     live: Option<&[usize]>,
 ) -> Result<(), String> {
-    let gsize = granule as usize;
+    let chunk = SWEEP_CHUNK_BYTES as usize;
     let pc = parity_cover as usize;
     let n_parity = n_parity as usize;
     let all: Vec<usize> = (0..n_parity).collect();
@@ -855,16 +861,16 @@ fn check_parity_against_images_with_cover(
         })
         .collect();
     let code = ParityCode::new(data_images.len(), n_parity).unwrap();
-    for gpos in 0..pc.div_ceil(gsize) {
-        let gs = gpos * gsize;
-        let span = (pc - gs).min(gsize);
+    let mut off = 0usize;
+    while off < pc {
+        let span = (pc - off).min(chunk);
         let shards: Vec<Vec<u8>> = data_images
             .iter()
             .map(|s| {
                 let mut v = vec![0u8; span];
-                if gs < s.len() {
-                    let n = (s.len() - gs).min(span);
-                    v[..n].copy_from_slice(&s[gs..gs + n]);
+                if off < s.len() {
+                    let n = (s.len() - off).min(span);
+                    v[..n].copy_from_slice(&s[off..off + n]);
                 }
                 v
             })
@@ -885,42 +891,33 @@ fn check_parity_against_images_with_cover(
         code.encode(&data_shards, &mut par_shards).unwrap();
         for &j in indices {
             let psnap = psnaps[j].as_ref().expect("live parity snapshot present");
-            if pout[j].as_slice() != &psnap[gs..gs + span] {
+            if pout[j].as_slice() != &psnap[off..off + span] {
                 return Err(format!(
-                    "parity {j} inconsistent at granule {gpos} (span {span})"
+                    "parity {j} inconsistent at offset {off} (span {span})"
                 ));
             }
         }
+        off += span;
     }
     Ok(())
 }
 
-/// Pure durable parity audit over exact `[0, parity_cover)`, clamping the final
-/// partial granule to `span = (parity_cover - gstart).min(granule)`.
+/// Pure durable parity audit over exact `[0, parity_cover)`.
 pub fn check_parity_exact(
     data: &[SimDev],
     parity: &[SimDev],
     data_lens: &[u64],
-    granule: u64,
     parity_cover: u64,
     live: Option<&[usize]>,
 ) -> Result<(), String> {
     debug_assert_eq!(data.len(), data_lens.len());
     let dsnaps: Vec<Vec<u8>> = data.iter().map(|d| d.durable_snapshot()).collect();
     let slices: Vec<&[u8]> = dsnaps.iter().map(Vec::as_slice).collect();
-    check_parity_against_images_with_cover(
-        &slices,
-        parity,
-        parity_cover,
-        parity.len() as u32,
-        granule,
-        live,
-    )
+    check_parity_against_images_with_cover(&slices, parity, parity_cover, parity.len() as u32, live)
 }
 
 /// Parity codeword audit on durable snapshots over `[0, parity_cover)` —
-/// where `parity_cover = align_up(max_data_len, max_io_align)` and the final
-/// partial granule is clamped to `(parity_cover - gstart).min(granule)`.
+/// where `parity_cover = align_up(max_data_len, max_io_align)`.
 /// Everything above `parity_cover` (including the tail metadata window) is not
 /// parity. When `live` is `Some`, only those parity indices are checked (a
 /// failed member's bytes prove nothing). Returns `Err(context)` on the first
@@ -932,7 +929,6 @@ pub fn check_parity(
     parity: &[SimDev],
     data_lens: &[u64],
     n_parity: u32,
-    granule: u64,
     live: Option<&[usize]>,
 ) -> Result<(), String> {
     let dsnaps: Vec<Vec<u8>> = data.iter().map(|d| d.durable_snapshot()).collect();
@@ -947,7 +943,7 @@ pub fn check_parity(
         .map(|d| d.io_align())
         .max()
         .unwrap_or(ferraid_core::blockdev::BLOCK_ALIGN as u32);
-    check_parity_against_images(&slices, parity, io_align, n_parity, granule, live)
+    check_parity_against_images(&slices, parity, io_align, n_parity, live)
 }
 
 /// `'static`-friendly interior-mutable test wrapper over [`ferraid_core::config_store::ConfigMirror`] for
@@ -1044,9 +1040,8 @@ mod tests {
 
     #[test]
     fn assemble_sim_core_supports_absent_ragged_external_intent_and_shadow_audit() {
-        const GRANULE: u64 = 16 * 1024;
         const REGION: u64 = 64 * 1024;
-        let params = RigParams::new(GRANULE, REGION, [0x77; 16]);
+        let params = RigParams::new(REGION, [0x77; 16]);
         let mut ex = SimExecutor::from_seed(0xF11_0001);
 
         // Ragged sizes with mixed 4Kn + 512e atomic units:
@@ -1054,7 +1049,7 @@ mod tests {
         // - data[1]: 40 KiB @ 512 B (backed by an oversized 64 KiB SimDev clamped to 40 KiB)
         let d0 = SimDev::with_atomic_unit(20 * 1024, 4096, substream(1, "d0"));
         let d1_raw = SimDev::with_atomic_unit(64 * 1024, 512, substream(1, "d1"));
-        let pc = pcover(&[20 * 1024, 40 * 1024], GRANULE);
+        let pc = pcover(&[20 * 1024, 40 * 1024], 4096);
         let p0 = SimDev::with_atomic_unit(parity_dev_len(pc, REGION), 512, substream(1, "p0"));
         let p1 = SimDev::with_atomic_unit(parity_dev_len(pc, REGION), 4096, substream(1, "p1"));
         let i0 = SimDev::new(intent_dev_len(pc, REGION), substream(1, "i0"));
@@ -1201,7 +1196,6 @@ mod tests {
             &[p0, p1],
             4096,
             2,
-            GRANULE,
             Some(&[0]),
         )
         .expect("shadow-based survivor parity audit must pass");

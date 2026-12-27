@@ -164,12 +164,12 @@ fn empty_scrub_report(total: u64) -> ScrubReport {
     ScrubReport {
         progress: Progress {
             kind: OpKind::Scrub,
-            unit: OpUnit::Granules,
+            unit: OpUnit::Bytes,
             cursor: 0,
             total,
             done: false,
         },
-        clean: 0,
+        clean_bytes: 0,
         repaired_parity: 0,
         repairs: Default::default(),
         aborted: false,
@@ -180,13 +180,13 @@ fn empty_verify_report(total: u64) -> VerifyReport {
     VerifyReport {
         progress: Progress {
             kind: OpKind::Verify,
-            unit: OpUnit::Granules,
+            unit: OpUnit::Bytes,
             cursor: 0,
             total,
             done: false,
         },
-        clean_granules: 0,
-        mismatched_granules: 0,
+        clean_bytes: 0,
+        mismatched_bytes: 0,
         mismatches: Default::default(),
         aborted: false,
     }
@@ -584,7 +584,7 @@ impl CoordState {
                     resolved,
                     spare_path_buf: path,
                     self_replace,
-                    start_granule: 0,
+                    start_bytes: 0,
                     recompute_regions: Vec::new(),
                     expected_payload_uuid: None,
                     expected_meta_uuid: None,
@@ -640,7 +640,7 @@ impl CoordState {
             };
             let disk_name = plan.member_label.clone();
             let spare_display = plan.spare_path.clone();
-            let cursor_granule = plan.cursor_granule;
+            let cursor_bytes = plan.cursor_bytes;
             let job = match ReplaceJob::new(
                 Rc::clone(&state),
                 ReplaceParams {
@@ -648,7 +648,7 @@ impl CoordState {
                     resolved: (plan.dref, plan.old_guid, plan.role),
                     spare_path_buf: plan.spare_path,
                     self_replace: plan.self_replace,
-                    start_granule: cursor_granule,
+                    start_bytes: cursor_bytes,
                     recompute_regions: plan.recompute_regions,
                     expected_payload_uuid: Some(plan.expected_payload_uuid),
                     expected_meta_uuid: plan.expected_meta_uuid,
@@ -659,14 +659,12 @@ impl CoordState {
                 Ok(j) => j,
                 Err(e) => {
                     state.jobs.rebuild.abort();
-                    log::error!(
-                        "could not initialize resumed rebuild for {disk_name}: {e}"
-                    );
+                    log::error!("could not initialize resumed rebuild for {disk_name}: {e}");
                     return;
                 }
             };
             log::info!(
-                "resuming checkpointed rebuild for {disk_name} from granule {cursor_granule} onto {}",
+                "resuming checkpointed rebuild for {disk_name} from offset {cursor_bytes} onto {}",
                 spare_display.display()
             );
             job.run(target, move |res| {
@@ -739,7 +737,7 @@ impl CoordState {
             )));
             return;
         }
-        let total = self.boot.scrub_total_granules;
+        let total = self.boot.parity_cover;
         job.publish_snapshot(kind.empty_snapshot(total));
         self.publish_snapshot();
         self.peek
@@ -754,7 +752,11 @@ impl CoordState {
                     let step_out = drive_step_job_with_hook(
                         &state.jobs.scrub,
                         &state.shutdown_flag,
-                        || state.core.scrub_step(32),
+                        || {
+                            state
+                                .core
+                                .scrub_step(ferraid_core::layout::SWEEP_CHUNK_BYTES)
+                        },
                         || state.core.cancel_scrub(),
                         |r| LiveJobSnapshot::Scrub(r.clone()),
                         |r| r.progress.done,
@@ -773,7 +775,11 @@ impl CoordState {
                     let step_out = drive_step_job_with_hook(
                         &state.jobs.verify,
                         &state.shutdown_flag,
-                        || state.core.verify_step(32),
+                        || {
+                            state
+                                .core
+                                .verify_step(ferraid_core::layout::SWEEP_CHUNK_BYTES)
+                        },
                         || state.core.cancel_verify(),
                         |r| LiveJobSnapshot::Verify(r.clone()),
                         |r| r.progress.done,
@@ -1398,9 +1404,9 @@ mod tests {
                         total: 4,
                         done: false,
                     },
-                    granules_rewritten: 0,
-                    unrecoverable_granules: 0,
-                    total_granules: 0,
+                    bytes_rewritten: 0,
+                    unrecoverable_bytes: 0,
+                    total_bytes: 0,
                     was_clean: false,
                 }),
                 elapsed_ms: 10,
@@ -1474,7 +1480,6 @@ mod tests {
                 ],
                 ops,
                 recent_jobs: Vec::new(),
-                granule_size: 4096,
                 region_size: 65536,
                 parity_cover: 1 << 20,
                 metadata: MetadataStatus::default(),
@@ -1814,7 +1819,6 @@ mod tests {
             config_placement: ConfigPlacement::OnDisk,
             array_guid: PoolGuid::try_from(array_guid).unwrap(),
             array_name: PoolName::new("p2p").unwrap(),
-            granule_size: 4096,
             region_size,
             io_align: DEFAULT_IO_ALIGN,
             members,
@@ -1842,7 +1846,6 @@ mod tests {
         )
         .unwrap();
         let n_parity = boot.info.meta.members_of(MemberRole::Parity).count();
-        let g = boot.core.layout().granule_size();
         let r = boot.core.layout().region_size();
         let hp = boot.config.host_path();
         let md = config::compute_metadata_status(
@@ -1857,7 +1860,6 @@ mod tests {
             &boot.info.meta,
             boot.info.seqno,
             boot.core.stats(),
-            g,
             r,
             boot.boot_ctx.parity_cover,
             md,
@@ -1865,7 +1867,7 @@ mod tests {
         ));
         let transitions =
             TransitionTracker::new(ArrayState::Healthy, boot.core.failed_disk_count(), n_parity);
-        let jobs = JobRegistry::new(boot.boot_ctx.boot_id, g, r);
+        let jobs = JobRegistry::new(boot.boot_ctx.boot_id, r);
         jobs.recovery.abort();
         let state = Rc::new(CoordState {
             core: boot.core,
@@ -1998,7 +2000,6 @@ mod tests {
         )
         .unwrap();
         let n_parity = boot.info.meta.members_of(MemberRole::Parity).count();
-        let g = boot.core.layout().granule_size();
         let r = boot.core.layout().region_size();
         let hp = boot.config.host_path();
         let md = config::compute_metadata_status(
@@ -2013,7 +2014,6 @@ mod tests {
             &boot.info.meta,
             boot.info.seqno,
             boot.core.stats(),
-            g,
             r,
             boot.boot_ctx.parity_cover,
             md,
@@ -2021,7 +2021,7 @@ mod tests {
         ));
         let transitions =
             TransitionTracker::new(ArrayState::Healthy, boot.core.failed_disk_count(), n_parity);
-        let jobs = JobRegistry::new(boot.boot_ctx.boot_id, g, r);
+        let jobs = JobRegistry::new(boot.boot_ctx.boot_id, r);
         jobs.recovery.abort();
         let state = Rc::new(CoordState {
             core: boot.core,
@@ -2269,7 +2269,6 @@ mod tests {
             config_placement: ConfigPlacement::Host,
             array_guid: PoolGuid::try_from(array_guid).unwrap(),
             array_name: PoolName::new("hpool").unwrap(),
-            granule_size: 4096,
             region_size,
             io_align: DEFAULT_IO_ALIGN,
             members,
@@ -2300,7 +2299,6 @@ mod tests {
         )
         .unwrap();
         let n_parity = boot.info.meta.members_of(MemberRole::Parity).count();
-        let g = boot.core.layout().granule_size();
         let r = boot.core.layout().region_size();
         let hp = boot.config.host_path();
         let md = config::compute_metadata_status(
@@ -2315,7 +2313,6 @@ mod tests {
             &boot.info.meta,
             boot.info.seqno,
             boot.core.stats(),
-            g,
             r,
             boot.boot_ctx.parity_cover,
             md,
@@ -2323,7 +2320,7 @@ mod tests {
         ));
         let transitions =
             TransitionTracker::new(ArrayState::Healthy, boot.core.failed_disk_count(), n_parity);
-        let jobs = JobRegistry::new(boot.boot_ctx.boot_id, g, r);
+        let jobs = JobRegistry::new(boot.boot_ctx.boot_id, r);
         jobs.finish_job(
             &jobs.recovery,
             jobs.recovery.complete(
@@ -2336,9 +2333,9 @@ mod tests {
                             total: 0,
                             done: true,
                         },
-                        granules_rewritten: 0,
-                        unrecoverable_granules: 0,
-                        total_granules: 0,
+                        bytes_rewritten: 0,
+                        unrecoverable_bytes: 0,
+                        total_bytes: 0,
                         was_clean: true,
                     },
                 },

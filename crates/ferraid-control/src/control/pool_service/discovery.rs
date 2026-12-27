@@ -576,7 +576,6 @@ mod tests {
             config_placement: ConfigPlacement::OnDisk,
             array_guid,
             array_name: PoolName::new("demo").unwrap(),
-            granule_size: 4096,
             region_size: 64 << 10,
             io_align: DEFAULT_IO_ALIGN,
             members,

@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use ferraid_control::admin::pool_create::{self, CreateOptions, DataInitMode};
-use ferraid_core::layout::{DEFAULT_GRANULE_SIZE, align_up};
-use ferraid_core::meta::{ConfigPlacement, Guid};
+use ferraid_core::layout::align_up;
+use ferraid_core::meta::{ConfigPlacement, DEFAULT_IO_ALIGN, Guid};
 use ferraid_datapath::coordinator::StartOptions;
 use ferraid_datapath::disk::gpt::DEFAULT_META_PARTITION_BYTES;
 use ferraid_datapath::ublk::array_target::{self, ArrayHandle};
@@ -105,10 +105,8 @@ impl ArrayRig {
 
         // Parity backing files: cover the largest data Partition 1 + 3 MiB GPT overhead.
         let max_data = data_sizes.iter().copied().max().unwrap_or(0);
-        let pcover = max_data
-            .div_ceil(DEFAULT_GRANULE_SIZE)
-            .max(1)
-            .saturating_mul(DEFAULT_GRANULE_SIZE);
+        let align = u64::from(DEFAULT_IO_ALIGN);
+        let pcover = max_data.div_ceil(align).max(1).saturating_mul(align);
         let parity_size = parity_backing_len(pcover, RIG_REGION_SIZE);
         let mut parity_paths = Vec::with_capacity(parity_count);
         for i in 0..parity_count {
@@ -122,7 +120,6 @@ impl ArrayRig {
             "rig",
             &data_paths,
             &parity_paths,
-            DEFAULT_GRANULE_SIZE,
             RIG_REGION_SIZE,
             &CreateOptions {
                 config_placement: ConfigPlacement::OnDisk,

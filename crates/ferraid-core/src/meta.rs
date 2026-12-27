@@ -23,9 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::blockdev::BLOCK_ALIGN;
 use crate::disk_ref::DiskRef;
-use crate::layout::{
-    ArrayLayout, DEFAULT_GRANULE_SIZE, DEFAULT_REGION_SIZE, LayoutError, align_up,
-};
+use crate::layout::{ArrayLayout, DEFAULT_REGION_SIZE, LayoutError, align_up};
 use crate::parity::{DataSlot, MAX_PARITY, ParityKind};
 
 /// Current [`ArrayMeta::format_version`] (v2 binary `ConfigPage` format).
@@ -1073,14 +1071,11 @@ pub struct ArrayMeta {
     /// Human-readable pool name (`1..=63` ASCII chars matching
     /// `^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`, no `".."`).
     pub array_name: PoolName,
-    /// Stripe-lock / background-step unit (power of two >= `BLOCK_ALIGN`).
-    #[serde(default = "default_granule")]
-    pub granule_size: u64,
-    /// Write-intent dirty-region unit (power of two, >= `granule_size`).
+    /// Write-intent dirty-region unit (power of two >= `BLOCK_ALIGN`).
     #[serde(default = "default_region")]
     pub region_size: u64,
     /// Authoritative I/O alignment in bytes (power of two in `512..=65536`,
-    /// `<= granule_size`). `parity_cover = align_up(max(data.usable_bytes), io_align)`.
+    /// `<= region_size`). `parity_cover = align_up(max(data.usable_bytes), io_align)`.
     #[serde(default = "default_io_align")]
     pub io_align: u32,
     /// CANONICAL ORDER (see module docs). Role-local position maps to
@@ -1090,10 +1085,6 @@ pub struct ArrayMeta {
 
 fn default_format_version() -> u32 {
     ARRAY_META_FORMAT_VERSION
-}
-
-fn default_granule() -> u64 {
-    DEFAULT_GRANULE_SIZE
 }
 
 fn default_region() -> u64 {
@@ -1119,7 +1110,7 @@ pub enum MetaError {
     ZeroPartUuid,
     /// Pool name does not match `^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$` or contains `".."`.
     BadPoolName,
-    /// `io_align` is not a power of two in `512..=65536` or exceeds `granule_size`.
+    /// `io_align` is not a power of two in `512..=65536` or exceeds `region_size`.
     BadIoAlign(u32),
     /// No `role: data` members.
     NoDataMembers,
@@ -1161,7 +1152,7 @@ impl fmt::Display for MetaError {
             ),
             MetaError::BadIoAlign(a) => write!(
                 f,
-                "io_align ({a}) must be a power of two in {MIN_IO_ALIGN}..={MAX_IO_ALIGN} and <= granule_size"
+                "io_align ({a}) must be a power of two in {MIN_IO_ALIGN}..={MAX_IO_ALIGN} and <= region_size"
             ),
             MetaError::NoDataMembers => f.write_str("config declares no data members"),
             MetaError::NoParityMembers => f.write_str("config declares no parity members"),
@@ -1208,7 +1199,7 @@ impl ArrayMeta {
     /// global UUID uniqueness across `array_guid`, every member `part_uuid`,
     /// every `Some(meta_part_uuid)`, and every parity `Some(intent_part_uuid)`,
     /// unique per-role `GF(2^8)` slots, valid `usable_bytes`, and valid layout
-    /// geometry (`io_align <= granule_size`).
+    /// geometry (`io_align <= region_size`).
     pub fn validate(&self) -> Result<(), MetaError> {
         if self.format_version != ARRAY_META_FORMAT_VERSION {
             return Err(MetaError::UnsupportedFormatVersion(self.format_version));
@@ -1289,7 +1280,7 @@ impl ArrayMeta {
         }
 
         self.to_layout()?;
-        if (self.io_align as u64) > self.granule_size {
+        if (self.io_align as u64) > self.region_size {
             return Err(MetaError::BadIoAlign(self.io_align));
         }
         Ok(())
@@ -1298,7 +1289,6 @@ impl ArrayMeta {
     /// Build the [`ArrayLayout`] this document describes.
     pub fn to_layout(&self) -> Result<ArrayLayout, LayoutError> {
         ArrayLayout::new(
-            self.granule_size,
             self.region_size,
             self.members_of(MemberRole::Data).count() as u32,
             self.members_of(MemberRole::Parity).count() as u32,
@@ -1529,7 +1519,6 @@ mod tests {
             config_placement: ConfigPlacement::OnDisk,
             array_guid: pool_guid(0xAA),
             array_name: pool_name("tank"),
-            granule_size: 4096,
             region_size: 16384,
             io_align: DEFAULT_IO_ALIGN,
             members: vec![
@@ -1749,7 +1738,6 @@ mod tests {
         let m: ArrayMeta = serde_json::from_str(&sparse).unwrap();
         assert_eq!(m.format_version, ARRAY_META_FORMAT_VERSION);
         assert_eq!(m.config_placement, ConfigPlacement::OnDisk);
-        assert_eq!(m.granule_size, DEFAULT_GRANULE_SIZE);
         assert_eq!(m.region_size, DEFAULT_REGION_SIZE);
         assert_eq!(m.io_align, DEFAULT_IO_ALIGN);
         assert!(!m.members[0].has_config());
@@ -1798,7 +1786,7 @@ mod tests {
         assert_eq!(m.validate(), Err(MetaError::NoDataMembers));
 
         let mut m = base();
-        m.granule_size = 4096 * 3;
+        m.region_size = 4096 * 3;
         assert!(matches!(m.validate(), Err(MetaError::Layout(_))));
 
         // Mixed per-member meta_part_uuid = None + Some is valid (adopted disks).
@@ -1938,7 +1926,6 @@ mod tests {
     #[test]
     fn io_align_and_parity_cover_validation() {
         let mut m = base();
-        m.granule_size = 65536;
         m.region_size = 65536 * 4;
 
         for valid in [512u32, 1024, 2048, 4096, 8192, 16384, 32768, 65536] {
@@ -1950,8 +1937,8 @@ mod tests {
             assert_eq!(m.validate(), Err(MetaError::BadIoAlign(bad)));
         }
 
-        // io_align > granule_size rejected.
-        m.granule_size = 4096;
+        // io_align > region_size rejected.
+        m.region_size = 4096;
         m.io_align = 8192;
         assert_eq!(m.validate(), Err(MetaError::BadIoAlign(8192)));
 
@@ -1983,7 +1970,6 @@ mod tests {
             config_placement: ConfigPlacement::OnDisk,
             array_guid: pool_guid(0xAA),
             array_name: pool_name("tank"),
-            granule_size: 4096,
             region_size: 16384,
             io_align: DEFAULT_IO_ALIGN,
             members: vec![

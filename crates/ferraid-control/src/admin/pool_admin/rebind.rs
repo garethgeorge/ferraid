@@ -320,7 +320,6 @@ mod tests {
             config_placement: ConfigPlacement::Host,
             array_guid: PoolGuid::try_from(Guid([0x77; 16])).unwrap(),
             array_name: PoolName::new("swaptest").unwrap(),
-            granule_size: 4096,
             region_size: 65536,
             io_align: 4096,
             members: vec![

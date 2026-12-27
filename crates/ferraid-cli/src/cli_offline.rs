@@ -76,7 +76,6 @@ pub fn cmd_pool_create(
     pool: &str,
     data: &[PathBuf],
     parity: &[PathBuf],
-    granule_size: u64,
     region_size: u64,
     opts: &pool_create::CreateOptions,
     plan_args: PlanConfirmArgs,
@@ -85,7 +84,6 @@ pub fn cmd_pool_create(
         name: pool,
         data,
         parity,
-        granule_size,
         region_size,
         opts,
     };
@@ -624,7 +622,6 @@ mod tests {
             "tank",
             std::slice::from_ref(&d0),
             std::slice::from_ref(&p0),
-            4096,
             65536,
             &pool_create::CreateOptions {
                 host_config_dir: Some(host_dir.clone()),
@@ -720,7 +717,6 @@ mod tests {
                 name: "xfsraw",
                 data: std::slice::from_ref(&raw_xfs),
                 parity: std::slice::from_ref(&p0),
-                granule_size: 4096,
                 region_size: 65536,
                 opts: &adopt_opts,
             }
@@ -738,7 +734,6 @@ mod tests {
             name: "xfsraw",
             data: std::slice::from_ref(&raw_xfs),
             parity: std::slice::from_ref(&p0),
-            granule_size: 4096,
             region_size: 65536,
             opts: &force_opts,
         }
@@ -772,7 +767,6 @@ mod tests {
             name: "xfsraw",
             data: std::slice::from_ref(&raw_xfs),
             parity: std::slice::from_ref(&p0),
-            granule_size: 4096,
             region_size: 65536,
             opts: &unflagged_opts,
         }
@@ -805,7 +799,6 @@ mod tests {
                 name: "tiny",
                 data: std::slice::from_ref(&raw_xfs),
                 parity: std::slice::from_ref(&tiny_p),
-                granule_size: 4096,
                 region_size: 65536,
                 opts: &force_opts,
             }
@@ -825,7 +818,6 @@ mod tests {
             "tornimp",
             std::slice::from_ref(&id0),
             std::slice::from_ref(&ip0),
-            4096,
             65536,
             &pool_create::CreateOptions {
                 host_config_dir: Some(host_a),
@@ -910,7 +902,6 @@ mod tests {
             "livepool",
             std::slice::from_ref(&d0),
             std::slice::from_ref(&p0),
-            4096,
             65536,
             &pool_create::CreateOptions {
                 config_placement: ConfigPlacement::Host,
@@ -993,7 +984,6 @@ mod tests {
             "alpha",
             std::slice::from_ref(&d0),
             &[p0.clone(), p1.clone()],
-            4096,
             64 << 10,
             &create_opts,
             json_yes,
@@ -1114,7 +1104,6 @@ mod tests {
             "hostrm",
             std::slice::from_ref(&d0),
             &[p0.clone(), p1.clone()],
-            4096,
             64 << 10,
             &pool_create::CreateOptions {
                 config_placement: ConfigPlacement::Host,
@@ -1241,7 +1230,6 @@ mod tests {
             "foreignpool",
             std::slice::from_ref(&d0),
             std::slice::from_ref(&p0),
-            4096,
             64 << 10,
             &pool_create::CreateOptions {
                 config_placement: ConfigPlacement::OnDisk,
@@ -1352,7 +1340,6 @@ mod tests {
                 "imp_human",
                 std::slice::from_ref(&d0),
                 std::slice::from_ref(&p0),
-                4096,
                 64 << 10,
                 &pool_create::CreateOptions {
                     config_placement: ConfigPlacement::OnDisk,
@@ -1442,7 +1429,6 @@ mod tests {
                 "imp_trust",
                 std::slice::from_ref(&d0),
                 std::slice::from_ref(&p0),
-                4096,
                 64 << 10,
                 &pool_create::CreateOptions {
                     config_placement: ConfigPlacement::OnDisk,
@@ -1515,7 +1501,6 @@ mod tests {
                 "imp_scan",
                 std::slice::from_ref(&d0),
                 std::slice::from_ref(&p0),
-                4096,
                 64 << 10,
                 &pool_create::CreateOptions {
                     config_placement: ConfigPlacement::OnDisk,
@@ -1567,7 +1552,6 @@ mod tests {
                 "imp_corrupt",
                 std::slice::from_ref(&d0),
                 std::slice::from_ref(&p0),
-                4096,
                 64 << 10,
                 &pool_create::CreateOptions {
                     config_placement: ConfigPlacement::OnDisk,
@@ -1663,7 +1647,6 @@ mod tests {
             "extrebind",
             std::slice::from_ref(&d0),
             std::slice::from_ref(&p0),
-            4096,
             64 << 10,
             &pool_create::CreateOptions {
                 config_placement: ConfigPlacement::Host,
@@ -1826,7 +1809,6 @@ mod tests {
             "imp_plan",
             std::slice::from_ref(&d0),
             std::slice::from_ref(&p0),
-            4096,
             64 << 10,
             &pool_create::CreateOptions {
                 config_placement: ConfigPlacement::OnDisk,
@@ -1912,7 +1894,6 @@ mod tests {
                 "dup_pool",
                 std::slice::from_ref(&da),
                 std::slice::from_ref(&pa),
-                4096,
                 65536,
                 &pool_create::CreateOptions {
                     config_placement: ConfigPlacement::Host,
@@ -1976,7 +1957,6 @@ mod tests {
             name,
             data,
             parity,
-            4096,
             64 << 10,
             &pool_create::CreateOptions {
                 config_placement: ConfigPlacement::OnDisk,
@@ -2057,7 +2037,6 @@ mod tests {
             "rebpool",
             std::slice::from_ref(&reb_d0),
             std::slice::from_ref(&reb_p0),
-            4096,
             64 << 10,
             &pool_create::CreateOptions {
                 config_placement: ConfigPlacement::Host,
@@ -2121,8 +2100,6 @@ mod tests {
                     &dry_cd0_s,
                     "--parity",
                     &dry_cp0_s,
-                    "--granule-size",
-                    "4096",
                     "--region-size",
                     "65536",
                     "--dry-run",
@@ -2299,8 +2276,6 @@ mod tests {
                     &cd_s,
                     "--parity",
                     &cp_s,
-                    "--granule-size",
-                    "4096",
                     "--region-size",
                     "65536",
                     "--yes",
@@ -2480,8 +2455,6 @@ mod tests {
                 &lock_d0_s,
                 "--parity",
                 &lock_p0_s,
-                "--granule-size",
-                "4096",
                 "--region-size",
                 "65536",
                 "--yes",
@@ -2504,7 +2477,6 @@ mod tests {
             "rmlock",
             std::slice::from_ref(&rml_d0),
             &[rml_p0.clone(), rml_p1.clone()],
-            4096,
             65536,
             &pool_create::CreateOptions {
                 host_config_dir: Some(host_dir.clone()),
@@ -2727,7 +2699,6 @@ mod tests {
             "splitcli",
             std::slice::from_ref(&d0),
             std::slice::from_ref(&p0),
-            4096,
             65536,
             &pool_create::CreateOptions {
                 host_config_dir: Some(host_dir.clone()),

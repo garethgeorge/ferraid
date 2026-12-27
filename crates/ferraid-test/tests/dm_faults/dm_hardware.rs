@@ -44,7 +44,6 @@ use anyhow::{Context, Result, bail, ensure};
 use ferraid_control::control::ipc;
 use ferraid_core::array::{DiskHealth, OpKind};
 use ferraid_core::blockdev::AlignedBuf;
-use ferraid_core::layout::DEFAULT_GRANULE_SIZE;
 use ferraid_core::meta::{ConfigPlacement, MemberRole, MemberState};
 use ferraid_datapath::disk::gpt::{
     FERRAID_META_TYPE_GUID_BYTES, GptPartition, LINUX_FILESYSTEM_TYPE_GUID_BYTES,
@@ -70,7 +69,7 @@ use ferraid_test::log_writes::{
 use rand::{Rng, RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
-const MARKER_LEN: usize = DEFAULT_GRANULE_SIZE as usize; // 64 KiB (granule- & 4 KiB-aligned)
+const MARKER_LEN: usize = 64 * 1024; // 64 KiB (4 KiB-aligned)
 const OFF_4M: u64 = 4 << 20;
 const OFF_16M: u64 = 16 << 20;
 const OFF_20M: u64 = 20 << 20;
@@ -1680,9 +1679,9 @@ fn dm_multidisk_high_qd_uring_backpressure() -> Result<()> {
                         )
                     })?;
                     ensure!(
-                        report.mismatched_granules == 0,
-                        "concurrent verify #{concurrent_verifies} found {} mismatched granules: {job:?}",
-                        report.mismatched_granules
+                        report.mismatched_bytes == 0,
+                        "concurrent verify #{concurrent_verifies} found {} mismatched bytes: {job:?}",
+                        report.mismatched_bytes
                     );
                     concurrent_verifies += 1;
                     break;

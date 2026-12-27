@@ -142,13 +142,8 @@ fn plan_add(
 
     let n_data = view.meta.members_of(MemberRole::Data).count() + new_data.len();
     let n_parity = view.meta.members_of(MemberRole::Parity).count();
-    let layout = ArrayLayout::new(
-        view.meta.granule_size,
-        view.meta.region_size,
-        n_data as u32,
-        n_parity as u32,
-    )
-    .context("invalid geometry after add")?;
+    let layout = ArrayLayout::new(view.meta.region_size, n_data as u32, n_parity as u32)
+        .context("invalid geometry after add")?;
 
     let parity_cover = if planned.layouts.iter().all(Option::is_some) {
         let new_usables: Vec<u64> = planned

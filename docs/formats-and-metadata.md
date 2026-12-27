@@ -36,7 +36,7 @@ The exact same 8192-byte dual-slot layout (`CONFIG_MIN_BYTES = 8192`: Page 0 = S
 | `96..4080` | `ConfigPayload` | 3984 B | Covered by `payload_hash`: `ArrayMetaHeader` (128 B) + `parity_extra[3]` (72 B) + `members[64]` (3072 B) + `reserved_tail` (712 B, zero) |
 
 `ConfigPayload` inner structs:
-- **`ArrayMetaHeader` (128 B):** `array_name[64]` (`0..64`), `granule_size: U64` (`64..72`), `region_size: U64` (`72..80`), `member_count: U16` (`80..82`), `array_name_len: u8` (`82..83`), `config_placement: u8` (`83..84`; `0 = OnDisk`, `1 = Host`), `io_align: U32` (`84..88`), `reserved[40]` (`88..128`, zero).
+- **`ArrayMetaHeader` (128 B):** `array_name[64]` (`0..64`), `region_size: U64` (`64..72`), `member_count: U16` (`72..74`), `array_name_len: u8` (`74..75`), `config_placement: u8` (`75..76`; `0 = OnDisk`, `1 = Host`), `io_align: U32` (`76..80`), `reserved[48]` (`80..128`, zero).
 - **`WireParityExtra` (24 B × 3, payload offset `128..200`):** `parity_epoch: U64`, `intent_part_uuid[16]` (unused entries zero).
 - **`WireMemberEntry` (48 B × 64, payload offset `200..3272`):** `flags: U32` (`MEMBER_FLAG_IS_PARITY = 1 << 0`, `MEMBER_FLAG_IS_FAILED = 1 << 1`), `slot: u8`, `reserved[3]`, `part_uuid[16]`, `meta_part_uuid[16]`, `usable_bytes: U64` (unused entries zero). On-disk config-replica presence is encoded directly by non-zero `meta_part_uuid` (no separate `HAS_CONFIG` bit).
 
@@ -46,7 +46,7 @@ The exact same 8192-byte dual-slot layout (`CONFIG_MIN_BYTES = 8192`: Page 0 = S
 - **Typed UUIDs (`define_nonzero_guid!`):** `Guid([u8; 16])` allows zero; `PoolGuid`, `PartUuid`, `PayloadPartUuid`, `MetaPartUuid`, and `IntentPartUuid` reject all-zero values on parse, construct, and deserialize. `Hash128` holds XXH3-128 digests. Zero-alloc display helpers: `ShortHex` (first 12 hex chars) and `ShortGuidEllipsis` (`xxxx...yyyy`).
 - **`PoolName`:** Matches `^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$` and rejects `".."`.
 - **`MemberMeta`:** `part_uuid: PayloadPartUuid`, `role_spec: MemberRoleSpec::{Data { slot: DataSlot }, Parity { kind: ParityKind, parity_epoch: u64, intent_part_uuid: Option<IntentPartUuid> }}`, `state: MemberState::{Ok, Failed}` (no retired/tombstone state), `usable_bytes` (non-zero; `MIN_IO_ALIGN` (512 B)-aligned for data members to support mixed 512e+4Kn pools, `ArrayMeta::io_align`-aligned for parity members), `meta_part_uuid: Option<MetaPartUuid>`. Deterministic label via `MemberMeta::label()`: `"data-{slot}"` or `"parity-{slot}"` (`0 = P`, `1 = Q`, `2 = R`).
-- **`ArrayMeta::validate()`:** Enforces global UUID uniqueness across `array_guid`, `part_uuid`, `meta_part_uuid`, and `intent_part_uuid`, unique per-role `GF(2^8)` slots, `1..=3` parity, `>= 1` data, and `io_align <= granule_size`.
+- **`ArrayMeta::validate()`:** Enforces global UUID uniqueness across `array_guid`, `part_uuid`, `meta_part_uuid`, and `intent_part_uuid`, unique per-role `GF(2^8)` slots, `1..=3` parity, `>= 1` data, and `io_align <= region_size`.
 - **Offline inspector:** `inspect_config_device` (`crates/ferraid-core/src/format/config_page.rs`) returns `SlotInspectStatus::{OutOfRange, Blank, ChecksumMismatch, Invalid { reason }, Valid(DecodedConfigPage)}` and selects `active_slot` maximizing `(seqno, epoch)`.
 
 ---
@@ -100,17 +100,17 @@ Defined in `crates/ferraid-core/src/intent.rs`, `crates/ferraid-core/src/bitset.
 Defined in `crates/ferraid-core/src/rebuild_state.rs` and persisted by `crates/ferraid-datapath/src/disk/rebuild_state.rs`.
 
 - **Layout:** Single 4096-byte `SealedPage` (`RebuildStatePage`, `PageRole::RebuildState = 4`, no A/B pair — atomically replaced on host via `atomic_write_with_group`):
-  - `magic[8]`, `format_version: U32`, `role: u8 (4)`, `member_role: u8 (0=Data, 1=Parity)`, `clean_pause: u8 (0|1)`, `reserved0: u8`, `array_guid[16]`, `old_part_uuid[16]`, `new_part_uuid[16]`, `new_meta_part_uuid[16]` (0 = `None`), `new_intent_part_uuid[16]` (0 = `None`), `cursor_granule: U64`, `parity_epoch: U64`, `reserved_tail[3968]`.
+  - `magic[8]`, `format_version: U32`, `role: u8 (4)`, `member_role: u8 (0=Data, 1=Parity)`, `clean_pause: u8 (0|1)`, `reserved0: u8`, `array_guid[16]`, `old_part_uuid[16]`, `new_part_uuid[16]`, `new_meta_part_uuid[16]` (0 = `None`), `new_intent_part_uuid[16]` (0 = `None`), `cursor_bytes: U64` (aligned to `io_align`), `parity_epoch: U64`, `reserved_tail[3968]`.
   - Requires non-zero `array_guid`, `old_part_uuid`, `new_part_uuid`, and all-zero `reserved0` / `reserved_tail`. Corrupt or missing files load as `Ok(None)`.
 
 | Member Role | Condition | `compute_resume_plan` Decision |
 |---|---|---|
 | Either | `!member_is_failed` or role mismatch | `Invalid` |
 | `Parity` | `state.parity_epoch != current_parity_epoch` | `RestartFromZero` |
-| Either | `clean_pause == true` | `ResumeAt(cursor_granule)` |
-| Either | Crashed (`!clean_pause`), missing `boot_dirty_regions` or `granules_per_region == 0` | `RestartFromZero` |
-| Either | Crashed, dirty regions `< cursor_granule` empty | `ResumeAt(cursor_granule)` |
-| Either | Crashed, sorted/deduped dirty regions `< cursor_granule` non-empty | `RecomputeRegionsThenResume { regions, cursor_granule }` |
+| Either | `clean_pause == true` | `ResumeAt(cursor_bytes)` |
+| Either | Crashed (`!clean_pause`), missing `boot_dirty_regions` or `region_size == 0` | `RestartFromZero` |
+| Either | Crashed, dirty regions with `r * region_size < cursor_bytes` empty | `ResumeAt(cursor_bytes)` |
+| Either | Crashed, sorted/deduped dirty regions with `r * region_size < cursor_bytes` non-empty | `RecomputeRegionsThenResume { regions, cursor_bytes }` |
 
 ---
 

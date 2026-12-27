@@ -534,7 +534,7 @@ mod tests {
                     target: DiskRef::Data(0),
                     progress: Progress {
                         kind: OpKind::Rebuild,
-                        unit: OpUnit::Granules,
+                        unit: OpUnit::Bytes,
                         cursor: 42,
                         total: 100,
                         done: false,
@@ -650,7 +650,7 @@ mod tests {
                     target: DiskRef::Data(0),
                     progress: Progress {
                         kind: OpKind::Rebuild,
-                        unit: OpUnit::Granules,
+                        unit: OpUnit::Bytes,
                         cursor: 42 + i / 5,
                         total: 100,
                         done: false,
@@ -1045,9 +1045,9 @@ mod tests {
                     total: 4,
                     done: false,
                 },
-                granules_rewritten: 0,
-                unrecoverable_granules: 0,
-                total_granules: 0,
+                bytes_rewritten: 0,
+                unrecoverable_bytes: 0,
+                total_bytes: 0,
                 was_clean: false,
             }),
             elapsed_ms: 1_000,
@@ -1610,7 +1610,6 @@ mod tests {
         st.config_seqno = 2;
         st.state = ArrayState::Healthy;
         st.dirty_regions = 1;
-        st.granule_size = 64 * 1024;
         st.region_size = 1 << 30;
         st.parity_cover = 381 << 20;
         st.stats.dev_read_bytes = 1_395_864_371;

@@ -409,7 +409,7 @@ impl Serialize for MemberStatus {
 
 /// Live typed snapshot of an in-flight background job, carrying the full core
 /// report struct so consumers see live repairs, mismatches, read errors, and
-/// unrecoverable granules without extra RPCs.
+/// unrecoverable bytes without extra RPCs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LiveJobSnapshot {
@@ -456,10 +456,10 @@ impl LiveJobSnapshot {
         }
     }
 
-    /// Live mismatched granule count (verify only).
-    pub fn mismatched_granules(&self) -> Option<u64> {
+    /// Live mismatched byte count (verify only).
+    pub fn mismatched_bytes(&self) -> Option<u64> {
         match self {
-            LiveJobSnapshot::Verify(r) => Some(r.mismatched_granules),
+            LiveJobSnapshot::Verify(r) => Some(r.mismatched_bytes),
             _ => None,
         }
     }
@@ -588,9 +588,9 @@ impl OpProgress {
         self.snapshot.read_errors()
     }
 
-    /// Live mismatched granule count (verify only).
-    pub fn mismatched_granules(&self) -> Option<u64> {
-        self.snapshot.mismatched_granules()
+    /// Live mismatched byte count (verify only).
+    pub fn mismatched_bytes(&self) -> Option<u64> {
+        self.snapshot.mismatched_bytes()
     }
 }
 
@@ -725,24 +725,22 @@ impl CompletedJob {
 
     /// True if this completed job warrants operator attention (exit code 2):
     /// hard failure, cancellation or shutdown interruption, verify mismatches,
-    /// rebuild read errors, or unrecoverable recovery granules.
+    /// rebuild read errors, or unrecoverable recovery bytes.
     pub fn is_attention_worthy(&self) -> bool {
         self.is_failed()
             || self.is_aborted()
             || match &self.outcome {
-                JobOutcome::Verify { report } => report.mismatched_granules > 0,
+                JobOutcome::Verify { report } => report.mismatched_bytes > 0,
                 JobOutcome::Rebuild { report, .. } => report.read_errors > 0,
-                JobOutcome::Recovery { report } => report.unrecoverable_granules > 0,
+                JobOutcome::Recovery { report } => report.unrecoverable_bytes > 0,
                 _ => false,
             }
     }
 
     /// Bytes reconstructed onto the target device (`Rebuild` only).
-    pub fn bytes_rebuilt(&self, granule_size: u64) -> Option<u64> {
+    pub fn bytes_rebuilt(&self) -> Option<u64> {
         match &self.outcome {
-            JobOutcome::Rebuild { report, .. } => {
-                Some(report.progress.cursor.saturating_mul(granule_size))
-            }
+            JobOutcome::Rebuild { report, .. } => Some(report.progress.cursor),
             _ => None,
         }
     }
@@ -851,9 +849,6 @@ pub struct ArrayStatus {
     /// Bounded newest-first history of completed background operations.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_jobs: Vec<CompletedJob>,
-    /// Stripe-lock / background-step granule size in bytes (the unit of
-    /// granule-typed cursors and `reconstructed_granules`).
-    pub granule_size: u64,
     /// Write-intent dirty-region size in bytes (the unit of `dirty_regions`
     /// and region-typed cursors).
     pub region_size: u64,
@@ -978,7 +973,7 @@ impl ArrayStatus {
     /// `intent_degraded_members`, any active [`PoolWarning`], or any
     /// attention-worthy most-recent completed job per `OpKind` (recorded
     /// failure, cancellation/interruption, verify mismatches, rebuild read
-    /// errors, or unrecoverable recovery granules).
+    /// errors, or unrecoverable recovery bytes).
     pub fn needs_attention(&self) -> bool {
         let (active_r, active_w, active_i) = self.active_member_errors();
         self.state != ArrayState::Healthy
@@ -1059,7 +1054,6 @@ mod tests {
             "dirty_regions": 0,
             "members": [],
             "ops": [],
-            "granule_size": 4096,
             "region_size": 16384,
             "parity_cover": 65536
         });
@@ -1088,12 +1082,12 @@ mod tests {
                 report: ScrubReport {
                     progress: Progress {
                         kind: OpKind::Scrub,
-                        unit: OpUnit::Granules,
-                        cursor: seq,
-                        total: 100,
+                        unit: OpUnit::Bytes,
+                        cursor: seq * 4096,
+                        total: 100 * 4096,
                         done,
                     },
-                    clean: seq,
+                    clean_bytes: seq * 4096,
                     repaired_parity: 0,
                     repairs: Default::default(),
                     aborted,
@@ -1118,9 +1112,9 @@ mod tests {
                         total: 2,
                         done: true,
                     },
-                    granules_rewritten: 4,
-                    unrecoverable_granules: unrecoverable,
-                    total_granules: 4 + unrecoverable,
+                    bytes_rewritten: 4 * 4096,
+                    unrecoverable_bytes: unrecoverable,
+                    total_bytes: 4 * 4096 + unrecoverable,
                     was_clean: false,
                 },
             },
@@ -1130,7 +1124,7 @@ mod tests {
         }
     }
 
-    fn mk_rebuild(cursor: u64, terminal: JobTerminalState) -> CompletedJob {
+    fn mk_rebuild(cursor_bytes: u64, terminal: JobTerminalState) -> CompletedJob {
         let done = terminal.is_ok();
         CompletedJob {
             boot_id: 1,
@@ -1142,9 +1136,9 @@ mod tests {
                     target: DiskRef::Data(1),
                     progress: Progress {
                         kind: OpKind::Rebuild,
-                        unit: OpUnit::Granules,
-                        cursor,
-                        total: 100,
+                        unit: OpUnit::Bytes,
+                        cursor: cursor_bytes,
+                        total: 100 * 4096,
                         done,
                     },
                     read_errors: 0,
@@ -1156,9 +1150,10 @@ mod tests {
         }
     }
 
-    fn mk_verify(mismatches: u64, terminal: JobTerminalState) -> CompletedJob {
+    fn mk_verify(mismatched_bytes: u64, terminal: JobTerminalState) -> CompletedJob {
         let aborted = terminal.is_aborted();
         let done = terminal.is_ok();
+        let total = 50 * 4096;
         CompletedJob {
             boot_id: 1,
             job_id: 3,
@@ -1166,13 +1161,13 @@ mod tests {
                 report: VerifyReport {
                     progress: Progress {
                         kind: OpKind::Verify,
-                        unit: OpUnit::Granules,
-                        cursor: 50,
-                        total: 50,
+                        unit: OpUnit::Bytes,
+                        cursor: total,
+                        total,
                         done,
                     },
-                    clean_granules: 50 - mismatches,
-                    mismatched_granules: mismatches,
+                    clean_bytes: total - mismatched_bytes,
+                    mismatched_bytes,
                     mismatches: Default::default(),
                     aborted,
                 },
@@ -1198,18 +1193,18 @@ mod tests {
 
     #[test]
     fn completed_job_helpers_and_serde_roundtrip() {
-        let mut rebuild_with_read_err = mk_rebuild(100, JobTerminalState::Succeeded);
+        let mut rebuild_with_read_err = mk_rebuild(100 * 4096, JobTerminalState::Succeeded);
         if let JobOutcome::Rebuild { ref mut report, .. } = rebuild_with_read_err.outcome {
             report.read_errors = 2;
         }
         let jobs = vec![
             mk_recovery(0),
-            mk_recovery(3),
-            mk_rebuild(25, JobTerminalState::Succeeded),
-            mk_rebuild(10, JobTerminalState::Cancelled),
-            mk_rebuild(10, JobTerminalState::Interrupted),
+            mk_recovery(3 * 4096),
+            mk_rebuild(25 * 4096, JobTerminalState::Succeeded),
+            mk_rebuild(10 * 4096, JobTerminalState::Cancelled),
+            mk_rebuild(10 * 4096, JobTerminalState::Interrupted),
             mk_scrub(100, JobTerminalState::Cancelled),
-            mk_verify(2, JobTerminalState::Succeeded),
+            mk_verify(2 * 4096, JobTerminalState::Succeeded),
             mk_idle_clear(
                 4,
                 JobTerminalState::Failed {
@@ -1221,7 +1216,7 @@ mod tests {
         assert!(jobs[0].ok());
         assert!(!jobs[0].is_attention_worthy());
         assert!(jobs[1].is_attention_worthy());
-        assert_eq!(jobs[2].bytes_rebuilt(4096), Some(25 * 4096));
+        assert_eq!(jobs[2].bytes_rebuilt(), Some(25 * 4096));
         assert!(jobs[2].ok());
         assert!(!jobs[2].is_aborted());
         assert!(!jobs[2].is_failed());
@@ -1237,7 +1232,7 @@ mod tests {
         assert!(jobs[7].is_failed());
         assert_eq!(jobs[7].error_message(), Some("io error"));
         assert!(jobs[7].is_attention_worthy());
-        assert_eq!(jobs[7].bytes_rebuilt(4096), None);
+        assert_eq!(jobs[7].bytes_rebuilt(), None);
         assert!(jobs[8].ok());
         assert!(jobs[8].is_attention_worthy());
 
@@ -1299,7 +1294,6 @@ mod tests {
             members: Vec::new(),
             ops: Vec::new(),
             recent_jobs: h.snapshot(),
-            granule_size: 4096,
             region_size: 65536,
             parity_cover: 65536,
             metadata: MetadataStatus::default(),
@@ -1327,13 +1321,13 @@ mod tests {
             snapshot: LiveJobSnapshot::Verify(VerifyReport {
                 progress: Progress {
                     kind: OpKind::Verify,
-                    unit: OpUnit::Granules,
-                    cursor: 12,
-                    total: 100,
+                    unit: OpUnit::Bytes,
+                    cursor: 12 * 4096,
+                    total: 100 * 4096,
                     done: false,
                 },
-                clean_granules: 10,
-                mismatched_granules: 2,
+                clean_bytes: 10 * 4096,
+                mismatched_bytes: 2 * 4096,
                 mismatches: Default::default(),
                 aborted: false,
             }),
@@ -1347,8 +1341,8 @@ mod tests {
         };
         assert_eq!(op.kind(), OpKind::Verify);
         assert_eq!(op.handle(), JobHandle::new(OpKind::Verify, 77, 5));
-        assert_eq!(op.progress().cursor, 12);
-        assert_eq!(op.mismatched_granules(), Some(2));
+        assert_eq!(op.progress().cursor, 12 * 4096);
+        assert_eq!(op.mismatched_bytes(), Some(2 * 4096));
         assert_eq!(op.repaired_parity(), None);
         assert_eq!(op.read_errors(), None);
 
@@ -1368,7 +1362,6 @@ mod tests {
             members: Vec::new(),
             ops: vec![op.clone()],
             recent_jobs: vec![completed.clone()],
-            granule_size: 4096,
             region_size: 65536,
             parity_cover: 65536,
             metadata: MetadataStatus::default(),
@@ -1528,7 +1521,6 @@ mod tests {
             members: Vec::new(),
             ops: Vec::new(),
             recent_jobs: Vec::new(),
-            granule_size: 4096,
             region_size: 65536,
             parity_cover: 65536,
             metadata: MetadataStatus::default(),
@@ -1650,7 +1642,6 @@ mod tests {
             "dirty_regions": 0,
             "members": [],
             "ops": [],
-            "granule_size": 4096,
             "region_size": 16384
         });
         let st: ArrayStatus = serde_json::from_value(no_pcover).unwrap();

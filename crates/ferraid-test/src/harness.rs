@@ -278,7 +278,7 @@ fn run_consistency_sweep(sock: &Path, verify_only: bool) -> Result<CompletedJob>
     Ok(info.status.last_job(kind).unwrap().clone())
 }
 
-/// Kick a scrub and assert it repairs zero parity granules (retries while recovering).
+/// Kick a scrub and assert it repairs zero parity chunks (retries while recovering).
 pub fn scrub_assert_zero(sock: &Path, why: &str) -> Result<()> {
     let last = run_consistency_sweep(sock, false)?;
     ensure!(last.ok(), "scrub ({why}) did not succeed: {last:?}");
@@ -286,22 +286,22 @@ pub fn scrub_assert_zero(sock: &Path, why: &str) -> Result<()> {
         .scrub_report()
         .with_context(|| format!("scrub ({why}) produced unexpected job outcome: {last:?}"))?;
     log::info!(
-        "scrub ({why}): {} granules, {} clean, {} repaired, {} ms",
+        "scrub ({why}): {} bytes, {} clean bytes, {} repaired chunks, {} ms",
         report.progress.total,
-        report.clean,
+        report.clean_bytes,
         report.repaired_parity,
         last.duration_ms
     );
     ensure!(
         report.repaired_parity == 0,
-        "write hole: scrub ({why}) repaired {} parity granules — {last:?}",
+        "write hole: scrub ({why}) repaired {} parity chunks — {last:?}",
         report.repaired_parity
     );
     Ok(())
 }
 
 /// Kick a read-only verify (`scrub --verify-only`) and assert it observes zero
-/// mismatched granules (retries while recovering).
+/// mismatched bytes (retries while recovering).
 pub fn verify_assert_zero(sock: &Path, why: &str) -> Result<()> {
     let last = run_consistency_sweep(sock, true)?;
     ensure!(last.ok(), "verify ({why}) did not succeed: {last:?}");
@@ -309,16 +309,16 @@ pub fn verify_assert_zero(sock: &Path, why: &str) -> Result<()> {
         bail!("verify ({why}) produced unexpected job outcome: {last:?}");
     };
     log::info!(
-        "verify ({why}): {} granules, {} clean, {} mismatched, {} ms",
+        "verify ({why}): {} bytes, {} clean bytes, {} mismatched bytes, {} ms",
         report.progress.total,
-        report.clean_granules,
-        report.mismatched_granules,
+        report.clean_bytes,
+        report.mismatched_bytes,
         last.duration_ms
     );
     ensure!(
-        report.mismatched_granules == 0,
-        "parity mismatch: verify ({why}) found {} mismatched granules — {last:?}",
-        report.mismatched_granules
+        report.mismatched_bytes == 0,
+        "parity mismatch: verify ({why}) found {} mismatched bytes — {last:?}",
+        report.mismatched_bytes
     );
     Ok(())
 }

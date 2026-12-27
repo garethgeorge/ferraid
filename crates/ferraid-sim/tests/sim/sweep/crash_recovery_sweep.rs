@@ -9,7 +9,7 @@
 //! 1. **durability** — every write acked before an issued-and-completed
 //!    FLUSH on its vdev reads back exactly; every other written lane is
 //!    either its payload or untouched zeros (lanes are written at most once)
-//! 2. **parity** — data ⊕ parity form a valid codeword at every granule
+//! 2. **parity** — data ⊕ parity form a valid codeword at every offset
 //!    position (recovery must close every write hole)
 //! 3. **termination** — recovery completes within a step budget, and a
 //!    second crash *during* recovery followed by another recovery still
@@ -25,19 +25,19 @@ use ferraid_sim::{RunOutcome, SimDev, SimExecutor, sim_test_seed, substream};
 use rand::Rng;
 use rand::seq::SliceRandom;
 
-const GRANULE: u64 = 16 * 1024;
+const CHUNK: u64 = 16 * 1024;
 const REGION: u64 = 64 * 1024;
 const TASKS: usize = 2;
-const LANE: u64 = GRANULE / TASKS as u64; // 8 KiB, one write per (task, vdev, granule)
+const LANE: u64 = CHUNK / TASKS as u64; // 8 KiB, one write per (task, vdev, chunk)
 const RECOVERY_BUDGET: u64 = 500_000;
 const UUID: [u8; 16] = [9u8; 16];
 
 fn params() -> RigParams {
-    RigParams::new(GRANULE, REGION, UUID)
+    RigParams::new(REGION, UUID)
 }
 
-fn granules(len: u64) -> u64 {
-    testkit::granules(len, GRANULE)
+fn chunk_count(len: u64) -> u64 {
+    len.div_ceil(CHUNK)
 }
 
 #[derive(Clone)]
@@ -64,7 +64,7 @@ async fn build_rig(master: u64, data_lens: &[u64], n_parity: u32) -> SimRig {
         .expect("rig built")
 }
 
-/// Deterministic per-task op plans: unique (vdev, granule) pairs per task,
+/// Deterministic per-task op plans: unique (vdev, chunk) pairs per task,
 /// lane = task index, so every byte range is written at most once globally.
 fn plan_ops(master: u64, data_lens: &[u64], ops_per_task: usize) -> Vec<Vec<OpRec>> {
     let mut plans = Vec::new();
@@ -73,8 +73,8 @@ fn plan_ops(master: u64, data_lens: &[u64], ops_per_task: usize) -> Vec<Vec<OpRe
         let mut rng = substream(master, &format!("plan{t}"));
         let mut slots: Vec<(usize, u64)> = Vec::new();
         for (v, &vlen) in data_lens.iter().enumerate() {
-            for g in 0..granules(vlen) {
-                let lane_start = g * GRANULE + t as u64 * LANE;
+            for g in 0..chunk_count(vlen) {
+                let lane_start = g * CHUNK + t as u64 * LANE;
                 if lane_start + LANE <= vlen {
                     slots.push((v, lane_start));
                 }
@@ -258,7 +258,7 @@ fn reopen_and_recover(seed: u64, rig: &SimRig, data_lens: &[u64], n_parity: u32)
 /// usable prefix is the disk's tail metadata window, not parity.
 fn audit(rig: &SimRig, data_lens: &[u64], n_parity: u32, ctx: &str) {
     // Invariant 2: parity codeword everywhere.
-    testkit::check_parity(&rig.data, &rig.parity, data_lens, n_parity, GRANULE, None)
+    testkit::check_parity(&rig.data, &rig.parity, data_lens, n_parity, None)
         .unwrap_or_else(|e| panic!("{ctx}: write hole — {e}"));
 }
 

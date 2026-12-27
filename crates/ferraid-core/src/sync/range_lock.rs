@@ -1,8 +1,8 @@
-//! Async exclusive locks over granule-index ranges (stripe locks).
+//! Async exclusive locks over `io_align`-unit stripe-index ranges.
 //!
 //! Writes to *different* data disks at the *same* offset contend on the same
 //! parity bytes, so the array core serializes conflicting operations by
-//! locking the granule-index range they touch. Locks are exclusive and
+//! locking the `io_align`-unit index range they touch. Locks are exclusive and
 //! acquired all-or-nothing: an operation locks exactly one contiguous range
 //! once, so hold-and-wait across acquisitions — and therefore deadlock —
 //! cannot occur.
@@ -98,7 +98,7 @@ impl RangeLockTable {
         }
     }
 
-    /// Acquire an exclusive lock over the granule-index range.
+    /// Acquire an exclusive lock over the `io_align`-unit stripe-index range.
     ///
     /// Empty ranges are rejected (a caller bug). The future is cancel-safe:
     /// dropping it before acquisition deregisters the waiter and wakes any
@@ -221,8 +221,8 @@ impl Drop for LockFuture<'_> {
     }
 }
 
-/// Exclusive hold over a granule-index range; releases and wakes newly-eligible
-/// waiters on drop.
+/// Exclusive hold over an `io_align`-unit stripe-index range; releases and
+/// wakes newly-eligible waiters on drop.
 pub struct RangeGuard<'a> {
     table: &'a RangeLockTable,
     range: Range<u64>,

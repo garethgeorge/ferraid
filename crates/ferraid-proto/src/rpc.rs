@@ -392,7 +392,6 @@ mod tests {
                 members: Vec::new(),
                 ops: Vec::new(),
                 recent_jobs: Vec::new(),
-                granule_size: 4096,
                 region_size: 65536,
                 parity_cover: 1 << 20,
                 metadata: MetadataStatus {

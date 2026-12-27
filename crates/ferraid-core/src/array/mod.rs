@@ -9,7 +9,7 @@
 //!
 //! ## Trust model (UNRAID-style)
 //!
-//! Data disks are always ground truth. There are no per-granule content
+//! Data disks are always ground truth. There are no per-block content
 //! hashes: silent corruption is *detectable* (parity inconsistency, found by
 //! scrub) but not *attributable* — scrub trusts the data disks and rewrites
 //! parity to match them. Reconstruction (degraded reads, rebuild) is repair
@@ -21,8 +21,8 @@
 //!
 //! ## Write path (RMW)
 //! For a write to vdev `i` at `[off, off+len)`:
-//! 1. lock the covered granule range (stripe lock — serializes against
-//!    writes to the same granules on *any* vdev, which share parity bytes)
+//! 1. lock the covered `io_align`-unit range (stripe lock — serializes against
+//!    writes to the same parity offsets on *any* vdev)
 //! 2. durably mark the covered regions dirty in the intent log
 //! 3. read old data and old parity over the exact write range
 //! 4. `delta = old ⊕ new`; per-parity delta via linear RS; patch buffers
@@ -33,10 +33,9 @@
 //! Parity is defined over `io_align`-aligned content up to `parity_cover =
 //! align_up(max data len, io_align)`. A data disk shorter than `parity_cover`
 //! contributes implicit zeros up to `parity_cover`; parity devices must cover
-//! `parity_cover`, and the final granule is clamped to `span = (parity_cover -
-//! gstart).min(granule_size)` when `parity_cover` is not a multiple of
-//! `granule_size`. Recovery, reconstruction, rebuild, and scrub all apply this
-//! same convention.
+//! `parity_cover`, and background sweeps stream in [`SWEEP_CHUNK_BYTES`]
+//! (256 KiB) chunks clamped to `parity_cover` at the tail. Recovery,
+//! reconstruction, rebuild, and scrub all apply this same convention.
 //!
 //! ## Initial sync
 //! Freshly-created arrays have never-synced parity, and nothing else in the
@@ -54,7 +53,7 @@ use crate::bitset::Bitset;
 use crate::blockdev::{AlignedBuf, BlockDev, DevError, PooledBuf, ScratchPool};
 use crate::disk_ref::DiskRef;
 use crate::intent::{IntentError, IntentLog};
-use crate::layout::ArrayLayout;
+use crate::layout::{ArrayLayout, SWEEP_CHUNK_BYTES, align_up};
 use crate::meta::{MAX_IO_ALIGN, MIN_IO_ALIGN};
 use crate::parity::{
     DataShard, DataSlot, MAX_DATA_DISKS, MAX_PARITY, ParityCode, ParityError, ParityKind,
@@ -71,7 +70,7 @@ use crate::sync::range_lock::RangeLockTable;
 /// bounded async state-machine size.
 pub(super) const DATA_IO_BATCH: usize = 16;
 
-/// Which missing shards [`ArrayCore::reconstruct_missing_into`] must produce.
+/// Which missing shards [`ArrayCore::reconstruct_span_into`] must produce.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ReconstructNeed {
     /// Reconstruct all missing data shards only (used by degraded crash
@@ -84,7 +83,7 @@ pub(super) enum ReconstructNeed {
 }
 
 /// Per-parity read state tracked across fallback rounds in
-/// [`ArrayCore::reconstruct_missing_into`].
+/// [`ArrayCore::reconstruct_span_into`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ParityReadState {
     /// Healthy parity not yet read (available as fallback).
@@ -159,7 +158,7 @@ pub struct ArrayStats {
     pub guest_read_bytes: u64,
     pub guest_write_bytes: u64,
     pub degraded_reads: u64,
-    pub reconstructed_granules: u64,
+    pub reconstructed_bytes: u64,
 
     // Physical device-level totals across all members (data + parity)
     pub dev_reads: u64,
@@ -199,9 +198,9 @@ impl ArrayStats {
         self.guest_read_bytes = self.guest_read_bytes.saturating_add(m.guest_read_bytes);
         self.guest_write_bytes = self.guest_write_bytes.saturating_add(m.guest_write_bytes);
         self.degraded_reads = self.degraded_reads.saturating_add(m.degraded_reads);
-        self.reconstructed_granules = self
-            .reconstructed_granules
-            .saturating_add(m.reconstructed_granules);
+        self.reconstructed_bytes = self
+            .reconstructed_bytes
+            .saturating_add(m.reconstructed_bytes);
         self.dev_reads = self.dev_reads.saturating_add(m.dev_reads);
         self.dev_writes = self.dev_writes.saturating_add(m.dev_writes);
         self.dev_read_bytes = self.dev_read_bytes.saturating_add(m.dev_read_bytes);
@@ -222,7 +221,7 @@ impl ArrayStats {
     }
 }
 
-/// Internal monomorphized buffer slot adapter allowing `reconstruct_missing_into`
+/// Internal monomorphized buffer slot adapter allowing `reconstruct_span_into`
 /// to write directly into either `&mut [AlignedBuf]` (rebuild) or
 /// `&mut [PooledBuf<'_>]` (degraded reads / degraded recovery).
 pub(super) trait BufSlot {
@@ -559,8 +558,8 @@ impl<D: BlockDev> MemberRef<'_, D> {
     pub(super) fn metrics(self) -> DiskMetrics {
         dispatch_member!(self, m => m.metrics())
     }
-    pub(super) fn note_reconstructed(self) {
-        dispatch_member!(self, m => m.note_reconstructed())
+    pub(super) fn note_reconstructed(self, bytes: u64) {
+        dispatch_member!(self, m => m.note_reconstructed(bytes))
     }
     pub(super) fn cancel_rebuilding(self) {
         dispatch_member!(self, m => m.cancel_rebuilding())
@@ -652,10 +651,9 @@ impl<D: BlockDev> ArrayCore<D> {
         if parity_members.len() != layout.num_parity() as usize {
             return Err(ArrayError::Geometry("parity device count != layout"));
         }
-        let g = layout.granule_size();
         if !io_align.is_power_of_two()
             || !(MIN_IO_ALIGN..=MAX_IO_ALIGN).contains(&io_align)
-            || (io_align as u64) > g
+            || (io_align as u64) > layout.region_size()
         {
             return Err(ArrayError::Geometry("unsupported array io_align"));
         }
@@ -833,13 +831,48 @@ impl<D: BlockDev> ArrayCore<D> {
         self.parity_cover
     }
 
-    /// Byte length of the codeword at `granule` (clamped to `parity_cover` on
-    /// the final partial granule). Always non-zero and a multiple of
-    /// `io_align` for `granule < parity_cover.div_ceil(granule_size)`.
-    pub(super) fn granule_span(&self, granule: u64) -> usize {
-        let g = self.layout.granule_size();
-        let gstart = self.layout.granule_start(granule);
-        self.parity_cover.saturating_sub(gstart).min(g) as usize
+    /// Bounded buffer capacity for background sweeps (`rebuild`, `scrub`,
+    /// `verify`, `recover`): `SWEEP_CHUNK_BYTES.min(parity_cover.max(io_align))`
+    /// so small synthetic disks do not over-allocate 256 KiB per shard.
+    #[inline]
+    pub(super) fn sweep_buf_len(&self) -> usize {
+        SWEEP_CHUNK_BYTES.min(self.parity_cover.max(u64::from(self.io_align))) as usize
+    }
+
+    /// Convert a non-empty byte range `[off, end)` into the covering exclusive
+    /// `RangeLockTable` index range quantized in `lock_unit = u64::from(self.io_align)`.
+    #[inline]
+    pub(super) fn lock_range(&self, off: u64, end: u64) -> Range<u64> {
+        debug_assert!(off < end, "empty byte range for lock_range");
+        let unit = u64::from(self.io_align);
+        (off / unit)..((end - 1) / unit + 1)
+    }
+
+    /// Compute the next chunk span for a byte-budgeted background sweep,
+    /// clamped by `remaining_extent`, [`SWEEP_CHUNK_BYTES`], and
+    /// `align_up(remaining_budget, io_align)`.
+    #[inline]
+    pub(super) fn clamp_step_span(&self, remaining_extent: u64, remaining_budget: u64) -> usize {
+        let align = u64::from(self.io_align);
+        let budget = align_up(remaining_budget, align);
+        remaining_extent.min(SWEEP_CHUNK_BYTES).min(budget) as usize
+    }
+
+    /// Clamp `span` so it does not straddle the `io_align`-rounded EOF of any
+    /// non-healthy data disk (`Failed`, `Absent`, or `Rebuilding`), preserving
+    /// per-stripe recoverability across ragged arrays regardless of chunk size.
+    pub(super) fn clamp_to_unhealthy_data_boundary(&self, off: u64, span: usize) -> usize {
+        let align = u64::from(self.io_align);
+        let mut clamped_end = off + span as u64;
+        for d in &self.data {
+            if !d.healthy() {
+                let d_end = align_up(d.len(), align);
+                if off < d_end && d_end < clamped_end {
+                    clamped_end = d_end;
+                }
+            }
+        }
+        (clamped_end - off) as usize
     }
 
     /// Configure the intent-log physical location and external error policy
@@ -1159,8 +1192,7 @@ impl<D: BlockDev> ArrayCore<D> {
         orig_err: DevError,
     ) -> Result<(), ArrayError> {
         let end = off + buf.len() as u64;
-        let range = self.layout.granule_index(off)..self.layout.granule_index(end - 1) + 1;
-        let _guard = self.locks.lock(range).await;
+        let _guard = self.locks.lock(self.lock_range(off, end)).await;
         if !lease.is_valid() {
             return self.degraded_read_locked(vdev, off, buf).await;
         }
@@ -1256,8 +1288,7 @@ impl<D: BlockDev> ArrayCore<D> {
         // decrementing `in_flight_writes[r]`.
         let _write_gate = self.clear_gate.enter_write(regions.clone()).await;
 
-        let granules = self.layout.granule_index(off)..self.layout.granule_index(end - 1) + 1;
-        let _guard = self.locks.lock(granules.clone()).await;
+        let _guard = self.locks.lock(self.lock_range(off, end)).await;
 
         // Re-check after waiting on clear gate / stripe lock: if non-healthy
         // and parity cannot cover missing data, reject before dirtying regions.
@@ -2066,26 +2097,26 @@ impl<D: BlockDev> ArrayCore<D> {
         Ok(cleared)
     }
 
-    /// Read the data half of the codeword at granule start `gstart`
-    /// concurrently across data disks (in zero-alloc drain-all waves of
-    /// `DATA_IO_BATCH`): one shard per data disk matching each buffer's current
-    /// visible length (`span <= granule_size`, clamped to `parity_cover` on the
-    /// final partial granule), applying the zero-extension convention
-    /// unconditionally via `read_zero_extended` (a disk shorter than the offset
-    /// contributes implicit zeros — see the module docs; this is THE
-    /// definition, don't re-derive it with length guards at call sites). A
-    /// fatal read error marks the disk Failed (self-marked) and propagates; the
-    /// caller decides whether that aborts the sweep.
+    /// Read the data half of the codeword at byte offset `off` concurrently
+    /// across data disks (in zero-alloc drain-all waves of `DATA_IO_BATCH`):
+    /// one shard per data disk matching each buffer's current visible length
+    /// (`span <= SWEEP_CHUNK_BYTES`, clamped to `parity_cover` at the tail),
+    /// applying the zero-extension convention unconditionally via
+    /// `read_zero_extended` (a disk shorter than the offset contributes
+    /// implicit zeros — see the module docs; this is THE definition, don't
+    /// re-derive it with length guards at call sites). A fatal read error marks
+    /// the disk Failed (self-marked) and propagates; the caller decides whether
+    /// that aborts the sweep.
     async fn read_data_codeword(
         &self,
-        gstart: u64,
+        off: u64,
         shards: &mut [AlignedBuf],
     ) -> Result<(), ArrayError> {
         debug_assert_eq!(shards.len(), self.data.len());
         debug_assert!(
             shards
                 .iter()
-                .all(|s| !s.is_empty() && s.len() as u64 <= self.layout.granule_size())
+                .all(|s| !s.is_empty() && s.len() as u64 <= SWEEP_CHUNK_BYTES)
         );
         for (data_chunk, shard_chunk) in self
             .data
@@ -2099,7 +2130,7 @@ impl<D: BlockDev> ArrayCore<D> {
             let mut futs = [const { None }; DATA_IO_BATCH];
             for ((dst, lease), shard) in futs.iter_mut().zip(leases).zip(shard_chunk.iter_mut()) {
                 if let Some(l) = lease {
-                    *dst = Some(l.read_zero_extended(gstart, shard));
+                    *dst = Some(l.read_zero_extended(off, shard));
                 }
             }
             let results = join_opt_array(futs).await;
@@ -2278,35 +2309,6 @@ impl<D: BlockDev> ArrayCore<D> {
         Ok(leases)
     }
 
-    /// Reconstruct the codeword contents (exact `span = (parity_cover -
-    /// gstart).min(granule_size)` bytes) required by `need` at `granule` into
-    /// caller-supplied reusable per-member buffers (`0..N` data, `N..N+P`
-    /// parity).
-    ///
-    /// When `skip_healthy_vdev` is `Some(v)`, treats `v` as missing even while
-    /// still `Healthy` (used by read-error sector self-healing).
-    pub(super) async fn reconstruct_missing_into<B: BufSlot>(
-        &self,
-        granule: u64,
-        need: ReconstructNeed,
-        skip_healthy_vdev: Option<usize>,
-        member_bufs: &mut [B],
-        reconstructed: &mut [bool],
-    ) -> Result<usize, ArrayError> {
-        let gstart = self.layout.granule_start(granule);
-        let span = self.granule_span(granule);
-        self.reconstruct_span_into(
-            gstart,
-            span,
-            need,
-            skip_healthy_vdev,
-            None,
-            member_bufs,
-            reconstructed,
-        )
-        .await
-    }
-
     /// Minimal-parity concurrent survivor gather and reconstruction over an
     /// arbitrary `io_align`-aligned byte span `[off, off + span)`.
     ///
@@ -2319,8 +2321,10 @@ impl<D: BlockDev> ArrayCore<D> {
     /// - When `overwrite_vdev` is `None` (reads, self-healing, rebuild,
     ///   recovery), reads `missing` healthy parities (`0` when all data disks
     ///   are healthy) and reconstructs the shards required by `need`.
+    /// - When `skip_healthy_vdev` is `Some(v)`, treats `v` as missing even
+    ///   while still `Healthy` (used by read-error sector self-healing).
     #[allow(clippy::too_many_arguments)]
-    async fn reconstruct_span_into<B: BufSlot>(
+    pub(super) async fn reconstruct_span_into<B: BufSlot>(
         &self,
         off: u64,
         span: usize,
@@ -2559,24 +2563,23 @@ impl<D: BlockDev> ArrayCore<D> {
                     } else {
                         DiskRef::Parity((idx - n) as u32)
                     };
-                    self.member_mut(d).note_reconstructed();
+                    self.member_mut(d).note_reconstructed(span as u64);
                 }
             }
         }
         Ok(reconstructed_count)
     }
 
-    /// Reconstruct the codeword contents (exact `span = (parity_cover -
-    /// gstart).min(granule_size)` bytes) of every missing data member at
-    /// `granule` from the healthy survivors, returning only the reconstructed
-    /// `(DiskRef, PooledBuf)` pairs (survivor buffers are immediately returned
-    /// to `self.scratch`). Fails cleanly if more data members are missing than
-    /// healthy parity can absorb.
+    /// Reconstruct the codeword contents over `[off, off + span)` of every
+    /// missing data member from the healthy survivors, returning only the
+    /// reconstructed `(DiskRef, PooledBuf)` pairs (survivor buffers are
+    /// immediately returned to `self.scratch`). Fails cleanly if more data
+    /// members are missing than healthy parity can absorb.
     async fn reconstruct_missing(
         &self,
-        granule: u64,
+        off: u64,
+        span: usize,
     ) -> Result<Vec<(DiskRef, PooledBuf<'_>)>, ArrayError> {
-        let span = self.granule_span(granule);
         if span == 0 {
             return Err(ArrayError::InvalidRequest);
         }
@@ -2587,9 +2590,11 @@ impl<D: BlockDev> ArrayCore<D> {
             .collect();
         let mut reconstructed = [false; MAX_DATA_DISKS + MAX_PARITY];
         let missing_count = self
-            .reconstruct_missing_into(
-                granule,
+            .reconstruct_span_into(
+                off,
+                span,
                 ReconstructNeed::DataOnly,
+                None,
                 None,
                 &mut member_bufs,
                 &mut reconstructed[..total],
@@ -2612,8 +2617,10 @@ impl<D: BlockDev> ArrayCore<D> {
         Ok(out)
     }
 
-    /// Reconstruct `[off, off + buf.len())` of `vdev` granule-by-granule into
-    /// `buf` under the caller's held stripe lock.
+    /// Reconstruct exact `[off, off + buf.len())` of `vdev` directly into `buf`
+    /// (chunked at [`SWEEP_CHUNK_BYTES`] only when `buf.len() > SWEEP_CHUNK_BYTES`,
+    /// and split at non-healthy ragged data disk boundaries) under the caller's
+    /// held stripe lock.
     async fn reconstruct_vdev_range_into(
         &self,
         vdev: usize,
@@ -2624,31 +2631,29 @@ impl<D: BlockDev> ArrayCore<D> {
         let end = off + buf.len() as u64;
         let n = self.data.len();
         let total = n + self.parity.len();
+        let mut cur = off;
 
-        for granule in self.layout.granule_index(off)..self.layout.granule_index(end - 1) + 1 {
-            let span = self.granule_span(granule);
-            if span == 0 {
-                return Err(ArrayError::InvalidRequest);
-            }
+        while cur < end {
+            let raw_span = (end - cur).min(SWEEP_CHUNK_BYTES) as usize;
+            let span = self.clamp_to_unhealthy_data_boundary(cur, raw_span);
             let mut member_bufs: Vec<PooledBuf<'_>> = (0..total)
                 .map(|_| ScratchPool::take_pooled(&self.scratch, span))
                 .collect();
             let mut reconstructed = [false; MAX_DATA_DISKS + MAX_PARITY];
-            self.reconstruct_missing_into(
-                granule,
+            self.reconstruct_span_into(
+                cur,
+                span,
                 ReconstructNeed::Single(DiskRef::Data(vdev as u32)),
                 skip_healthy_vdev,
+                None,
                 &mut member_bufs,
                 &mut reconstructed[..total],
             )
             .await?;
-            let content = &member_bufs[vdev];
-            let gstart = self.layout.granule_start(granule);
-            let from = off.max(gstart);
-            let to = end.min(gstart + content.len() as u64);
-            buf.as_mut_slice()[(from - off) as usize..(to - off) as usize].copy_from_slice(
-                &content.as_slice()[(from - gstart) as usize..(to - gstart) as usize],
-            );
+            let dst_off = (cur - off) as usize;
+            buf.as_mut_slice()[dst_off..dst_off + span]
+                .copy_from_slice(&member_bufs[vdev].as_slice()[..span]);
+            cur += span as u64;
         }
         Ok(())
     }
@@ -2663,8 +2668,7 @@ impl<D: BlockDev> ArrayCore<D> {
         buf: &mut AlignedBuf,
     ) -> Result<(), ArrayError> {
         let end = off + buf.len() as u64;
-        let range = self.layout.granule_index(off)..self.layout.granule_index(end - 1) + 1;
-        let _guard = self.locks.lock(range).await;
+        let _guard = self.locks.lock(self.lock_range(off, end)).await;
         self.degraded_read_locked(vdev, off, buf).await
     }
 
@@ -2723,11 +2727,10 @@ mod tests {
     }
 
     fn make_array(n_data: usize, n_parity: usize) -> (Rc<ArrayCore<MemDev>>, MemDev) {
-        let granule = 4096u64;
         let region = 8192u64;
-        let disk_len = 32 * 1024u64; // 8 granules, 4 regions
+        let disk_len = 32 * 1024u64; // 4 regions
         let region_count = disk_len / region;
-        let layout = ArrayLayout::new(granule, region, n_data as u32, n_parity as u32).unwrap();
+        let layout = ArrayLayout::new(region, n_data as u32, n_parity as u32).unwrap();
         let d0 = MemDev::with_align(disk_len as usize, 4096);
         let d0_handle = d0.clone();
         let data_devs: Vec<MemDev> = (0..n_data)
@@ -2764,29 +2767,29 @@ mod tests {
         let (core, d0) = make_array(3, 2); // N=3, P=2 => N+2P=7, N+P=5
 
         // 1. Scrub retains N+2P buffers across steps, releases on cancel & completion.
-        smol::block_on(core.scrub_step(1)).unwrap();
+        smol::block_on(core.scrub_step(4096)).unwrap();
         let scrub_ptrs1 = core.scrub.with_bufs(ConsistencyBufs::buf_ptrs).unwrap();
         assert_eq!(scrub_ptrs1.len(), 7);
-        smol::block_on(core.scrub_step(2)).unwrap();
+        smol::block_on(core.scrub_step(8192)).unwrap();
         let scrub_ptrs2 = core.scrub.with_bufs(ConsistencyBufs::buf_ptrs).unwrap();
         assert_eq!(scrub_ptrs1, scrub_ptrs2);
         assert!(core.cancel_scrub().is_some());
         assert!(!core.scrub.is_active());
 
-        smol::block_on(core.scrub_step(100)).unwrap();
+        smol::block_on(core.scrub_step(u64::MAX)).unwrap();
         assert!(!core.scrub.is_active());
 
         // 2. Verify retains N+P buffers across steps, releases on cancel & completion.
-        smol::block_on(core.verify_step(1)).unwrap();
+        smol::block_on(core.verify_step(4096)).unwrap();
         let ver_ptrs1 = core.verify.with_bufs(ConsistencyBufs::buf_ptrs).unwrap();
         assert_eq!(ver_ptrs1.len(), 5);
-        smol::block_on(core.verify_step(2)).unwrap();
+        smol::block_on(core.verify_step(8192)).unwrap();
         let ver_ptrs2 = core.verify.with_bufs(ConsistencyBufs::buf_ptrs).unwrap();
         assert_eq!(ver_ptrs1, ver_ptrs2);
         assert!(core.cancel_verify().is_some());
         assert!(!core.verify.is_active());
 
-        smol::block_on(core.verify_step(100)).unwrap();
+        smol::block_on(core.verify_step(u64::MAX)).unwrap();
         assert!(!core.verify.is_active());
 
         // 3. Recover retains N+P buffers across dirty-region steps, releases on completion.
@@ -2813,7 +2816,7 @@ mod tests {
             .unwrap();
         let rb_ptrs0 = core.rebuild.with_bufs(RebuildBufs::buf_ptrs).unwrap();
         assert_eq!(rb_ptrs0.len(), 5);
-        smol::block_on(core.rebuild_step(2)).unwrap();
+        smol::block_on(core.rebuild_step(8192)).unwrap();
         let rb_ptrs1 = core.rebuild.with_bufs(RebuildBufs::buf_ptrs).unwrap();
         assert_eq!(rb_ptrs0, rb_ptrs1);
         assert!(core.cancel_rebuild().is_some());
@@ -2821,7 +2824,7 @@ mod tests {
 
         core.replace_disk(DiskRef::Data(1), MemDev::with_align(32 * 1024, 4096), None)
             .unwrap();
-        let rb_done = smol::block_on(core.rebuild_step(100)).unwrap();
+        let rb_done = smol::block_on(core.rebuild_step(u64::MAX)).unwrap();
         assert!(rb_done.progress.done);
         assert!(!core.rebuild.is_active());
 
@@ -2930,11 +2933,10 @@ mod tests {
     }
 
     fn make_tracked_array(n_data: usize, n_parity: usize) -> TrackedArray {
-        let granule = 4096u64;
         let region = 8192u64;
         let disk_len = 32 * 1024usize;
         let region_count = disk_len as u64 / region;
-        let layout = ArrayLayout::new(granule, region, n_data as u32, n_parity as u32).unwrap();
+        let layout = ArrayLayout::new(region, n_data as u32, n_parity as u32).unwrap();
         let params = IntentParams::new([0x77; 16], [0x81; 16], region, region_count);
         let ilen = params.device_len_required() as usize;
 
@@ -3016,7 +3018,7 @@ mod tests {
     #[test]
     fn failed_data_init_drops_handle_immediately_and_parity_is_authoritative_at_recovery() {
         let disk_len = 8 * 4096usize;
-        let layout = ArrayLayout::new(4096, 8192, 2, 1).unwrap();
+        let layout = ArrayLayout::new(8192, 2, 1).unwrap();
         let params = IntentParams::new([0x42; 16], [0x51; 16], 8192, 4);
         let d0 = MemDev::with_align(disk_len, 4096);
         let d1 = MemDev::with_align(disk_len, 4096);
@@ -3072,7 +3074,7 @@ mod tests {
         let step_done = smol::block_on(reopened.recover()).unwrap();
         assert!(!step_done.was_clean);
         assert!(step_done.progress.done);
-        assert_eq!(step_done.unrecoverable_granules, 0);
+        assert_eq!(step_done.unrecoverable_bytes, 0);
 
         // Parity is authoritative: degraded read returns 0x77, NOT stale 0x55 on d0.
         let mut rbuf = AlignedBuf::new(4096);
@@ -3091,7 +3093,7 @@ mod tests {
             .replace_disk(DiskRef::Data(0), d_spare, None)
             .unwrap();
         assert_eq!(d_probe.live.get(), 1);
-        let p = smol::block_on(arr.core.rebuild_step(2)).unwrap();
+        let p = smol::block_on(arr.core.rebuild_step(8192)).unwrap();
         assert!(!p.progress.done);
         assert_eq!(d_probe.live.get(), 1);
         assert!(arr.core.cancel_rebuild().is_some());
@@ -3109,7 +3111,7 @@ mod tests {
             .unwrap();
         assert_eq!(p_probe.live.get(), 1);
         assert_eq!(m_probe.live.get(), 1);
-        let p = smol::block_on(arr.core.rebuild_step(2)).unwrap();
+        let p = smol::block_on(arr.core.rebuild_step(8192)).unwrap();
         assert!(!p.progress.done);
         assert!(arr.core.cancel_rebuild().is_some());
         assert_eq!(p_probe.live.get(), 0);
@@ -3197,7 +3199,7 @@ mod tests {
             .replace_disk(DiskRef::Parity(0), p_spare, Some(log))
             .unwrap();
         p_probe.fatal_writes.set(true);
-        let err = smol::block_on(arr3.core.rebuild_step(1)).unwrap_err();
+        let err = smol::block_on(arr3.core.rebuild_step(4096)).unwrap_err();
         assert!(
             matches!(err, ArrayError::Dev(e) if e == eio),
             "expected {eio:?}, got {err:?}"
@@ -3216,7 +3218,7 @@ mod tests {
             .replace_disk(DiskRef::Data(0), d_spare, None)
             .unwrap();
         d_probe.fatal_writes.set(true);
-        let err = smol::block_on(arr4.core.rebuild_step(1)).unwrap_err();
+        let err = smol::block_on(arr4.core.rebuild_step(4096)).unwrap_err();
         assert!(
             matches!(err, ArrayError::Dev(e) if e == eio),
             "expected {eio:?}, got {err:?}"
@@ -3229,7 +3231,7 @@ mod tests {
     #[test]
     fn sparse_slots_q_only_and_p_plus_r_write_verify_scrub_degraded() {
         let disk_len = 8 * 4096usize;
-        let layout = ArrayLayout::new(4096, 16384, 3, 2).unwrap();
+        let layout = ArrayLayout::new(16384, 3, 2).unwrap();
         let params = IntentParams::new([0x77; 16], [0x81; 16], 16384, 2);
         let d_slots = [
             DataSlot::new(1).unwrap(),
@@ -3272,9 +3274,9 @@ mod tests {
         }
         smol::block_on(core.settle()).unwrap();
 
-        let ver = smol::block_on(core.verify_step(8)).unwrap();
+        let ver = smol::block_on(core.verify_step(u64::MAX)).unwrap();
         assert!(ver.progress.done);
-        assert_eq!(ver.mismatched_granules, 0);
+        assert_eq!(ver.mismatched_bytes, 0);
 
         // Fail 2 data disks and verify Q+R reconstructs both accurately.
         core.fail_disk(DiskRef::Data(0));
@@ -3287,7 +3289,7 @@ mod tests {
         assert_eq!(r2.as_slice(), &[0x33; 4096]);
 
         // Also verify Q-only single-parity does NOT take an XOR shortcut.
-        let layout1 = ArrayLayout::new(4096, 16384, 1, 1).unwrap();
+        let layout1 = ArrayLayout::new(16384, 1, 1).unwrap();
         let (d1, _) = DropCountingDev::new(disk_len);
         let (p1, _) = DropCountingDev::new(disk_len);
         let (m1, _) = DropCountingDev::new(params.device_len_required() as usize);
@@ -3310,9 +3312,9 @@ mod tests {
         wq.as_mut_slice().fill(0x55);
         smol::block_on(q_only.write(0, 0, &wq)).unwrap();
         smol::block_on(q_only.settle()).unwrap();
-        let ver_q = smol::block_on(q_only.verify_step(8)).unwrap();
+        let ver_q = smol::block_on(q_only.verify_step(u64::MAX)).unwrap();
         assert!(ver_q.progress.done);
-        assert_eq!(ver_q.mismatched_granules, 0);
+        assert_eq!(ver_q.mismatched_bytes, 0);
         q_only.fail_disk(DiskRef::Data(0));
         let mut rq = AlignedBuf::new(4096);
         smol::block_on(q_only.read(0, 0, &mut rq)).unwrap();
@@ -3347,7 +3349,7 @@ mod tests {
     #[test]
     fn new_with_member_slots_reconstructs_absent_data_disk() {
         let disk_len = 8 * 4096usize;
-        let layout = ArrayLayout::new(4096, 16384, 2, 1).unwrap();
+        let layout = ArrayLayout::new(16384, 2, 1).unwrap();
         let params = IntentParams::new([0x42; 16], [0x51; 16], 16384, 2);
 
         // First populate a healthy 2+1 array so parity matches known data.
@@ -3409,7 +3411,7 @@ mod tests {
         assert_eq!(r1.as_slice(), &[0x5A; 4096]);
 
         // Booting with ParityMemberInit::Failed and ParityMemberInit::Absent carries zero handles.
-        let layout2 = ArrayLayout::new(4096, 16384, 2, 2).unwrap();
+        let layout2 = ArrayLayout::new(16384, 2, 2).unwrap();
         let degraded = ArrayCore::new(
             layout2,
             DEFAULT_IO_ALIGN,
@@ -3494,7 +3496,7 @@ mod tests {
         let rep = smol::block_on(core.recover()).unwrap();
         assert!(rep.progress.done);
         assert!(!rep.was_clean);
-        assert!(rep.unrecoverable_granules > 0);
+        assert!(rep.unrecoverable_bytes > 0);
 
         // Unrecoverable regions MUST remain dirty, pinned unsettled, and
         // clean_shutdown MUST stay false.
@@ -3528,11 +3530,11 @@ mod tests {
         smol::block_on(core.write(1, 0, &w1)).unwrap();
         smol::block_on(core.settle()).unwrap();
 
-        // Start rebuilding Data(0) and advance 1 granule.
+        // Start rebuilding Data(0) and advance 4 KiB.
         core.fail_disk(DiskRef::Data(0));
         core.replace_disk(DiskRef::Data(0), MemDev::with_align(32 * 1024, 4096), None)
             .unwrap();
-        let partial = smol::block_on(core.rebuild_step(1)).unwrap();
+        let partial = smol::block_on(core.rebuild_step(4096)).unwrap();
         assert!(!partial.progress.done);
         assert!(core.rebuild_report().is_some());
 
@@ -3544,7 +3546,7 @@ mod tests {
         // and succeed instead of failing with "another rebuild is in progress".
         core.replace_disk(DiskRef::Data(0), MemDev::with_align(32 * 1024, 4096), None)
             .unwrap();
-        let done = smol::block_on(core.rebuild_step(100)).unwrap();
+        let done = smol::block_on(core.rebuild_step(u64::MAX)).unwrap();
         assert!(done.progress.done);
         assert_eq!(core.data[0].health(), DiskHealth::Healthy);
 
@@ -3563,7 +3565,7 @@ mod tests {
             Some(log1),
         )
         .unwrap();
-        let p_partial = smol::block_on(core.rebuild_step(1)).unwrap();
+        let p_partial = smol::block_on(core.rebuild_step(4096)).unwrap();
         assert!(!p_partial.progress.done);
 
         core.mark_absent(DiskRef::Parity(0));
@@ -3576,7 +3578,7 @@ mod tests {
             Some(log2),
         )
         .unwrap();
-        let p_done = smol::block_on(core.rebuild_step(100)).unwrap();
+        let p_done = smol::block_on(core.rebuild_step(u64::MAX)).unwrap();
         assert!(p_done.progress.done);
         assert_eq!(core.parity[0].health(), DiskHealth::Healthy);
     }
@@ -3611,8 +3613,8 @@ mod tests {
         let reads_before = core.data[0].metrics().dev_reads;
         let rep = smol::block_on(core.recover()).unwrap();
         assert!(rep.progress.done);
-        assert_eq!(rep.unrecoverable_granules, 0);
-        assert!(rep.granules_rewritten > 0);
+        assert_eq!(rep.unrecoverable_bytes, 0);
+        assert!(rep.bytes_rewritten > 0);
 
         // Recovery must NEVER have read the unfilled Rebuilding spare as ground truth.
         assert_eq!(
@@ -3627,11 +3629,11 @@ mod tests {
         assert_eq!(r0.as_slice(), &[0x5A; 4096]);
 
         // Completing rebuild restores Data(0) cleanly and verify reports 0 mismatches.
-        let rb = smol::block_on(core.rebuild_step(100)).unwrap();
+        let rb = smol::block_on(core.rebuild_step(u64::MAX)).unwrap();
         assert!(rb.progress.done);
-        let ver = smol::block_on(core.verify_step(100)).unwrap();
+        let ver = smol::block_on(core.verify_step(u64::MAX)).unwrap();
         assert!(ver.progress.done);
-        assert_eq!(ver.mismatched_granules, 0);
+        assert_eq!(ver.mismatched_bytes, 0);
     }
 
     #[derive(Clone)]
@@ -3686,11 +3688,10 @@ mod tests {
         n_data: usize,
         n_parity: usize,
     ) -> (Rc<ArrayCore<GatedDev>>, Vec<GatedDev>, Vec<GatedDev>) {
-        let granule = 4096u64;
         let region = 8192u64;
         let disk_len = 32 * 1024usize;
         let region_count = disk_len as u64 / region;
-        let layout = ArrayLayout::new(granule, region, n_data as u32, n_parity as u32).unwrap();
+        let layout = ArrayLayout::new(region, n_data as u32, n_parity as u32).unwrap();
         let data_devs: Vec<GatedDev> = (0..n_data).map(|_| GatedDev::new(disk_len)).collect();
         let parity_devs: Vec<GatedDev> = (0..n_parity).map(|_| GatedDev::new(disk_len)).collect();
         let params = IntentParams::new([0x42; 16], [0x51; 16], region, region_count);
@@ -3718,7 +3719,7 @@ mod tests {
         smol::block_on(core.write(0, 0, &w)).unwrap();
         smol::block_on(core.settle()).unwrap();
 
-        // Corrupt parity granule 0 directly so scrub has a real mismatch to repair.
+        // Corrupt parity at offset 0 directly so scrub has a real mismatch to repair.
         let mut bad = AlignedBuf::new(4096);
         bad.as_mut_slice().fill(0xFF);
         smol::block_on(parity_devs[0].write_at(0, &bad)).unwrap();
@@ -3726,7 +3727,7 @@ mod tests {
 
         // Park scrub #1 mid-read on parity[0].
         parity_devs[0].gate_reads.set(true);
-        let mut stale_fut = Box::pin(core.scrub_step(4));
+        let mut stale_fut = Box::pin(core.scrub_step(16384));
         assert!(poll_once(stale_fut.as_mut()).is_pending());
         assert_eq!(core.scrub_report().unwrap().progress.cursor, 0);
 
@@ -3736,7 +3737,7 @@ mod tests {
         assert_eq!(cancelled.progress.cursor, 0);
         assert!(!core.scrub.is_active());
 
-        let mut fresh_fut = Box::pin(core.scrub_step(1));
+        let mut fresh_fut = Box::pin(core.scrub_step(4096));
         assert!(
             poll_once(fresh_fut.as_mut()).is_pending(),
             "fresh scrub serializes on step_lock until stale step unwinds"
@@ -3756,16 +3757,16 @@ mod tests {
         );
         assert!(!core.scrub.is_active());
 
-        // Fresh scrub #2 acquires step_lock, repairs granule 0, and completes cleanly.
+        // Fresh scrub #2 acquires step_lock, repairs offset 0, and completes cleanly.
         let rep2_step1 = match poll_once(fresh_fut.as_mut()) {
             std::task::Poll::Ready(Ok(r)) => r,
             other => panic!("expected Ready(Ok) from fresh scrub, got {other:?}"),
         };
         assert!(!rep2_step1.aborted);
-        assert_eq!(rep2_step1.progress.cursor, 1);
+        assert_eq!(rep2_step1.progress.cursor, 4096);
         assert_eq!(rep2_step1.repaired_parity, 1);
 
-        let rep2_done = smol::block_on(core.scrub_step(100)).unwrap();
+        let rep2_done = smol::block_on(core.scrub_step(u64::MAX)).unwrap();
         assert!(rep2_done.progress.done);
         assert!(!rep2_done.aborted);
         assert_eq!(rep2_done.repaired_parity, 1);
@@ -3777,19 +3778,19 @@ mod tests {
         let (core, data_devs, _parity_devs) = make_gated_array(2, 1);
         smol::block_on(core.settle()).unwrap();
 
-        // Advance verify #1 by 2 granules, then park its next step mid-read.
-        let step1 = smol::block_on(core.verify_step(2)).unwrap();
-        assert_eq!(step1.progress.cursor, 2);
+        // Advance verify #1 by 8 KiB, then park its next step mid-read.
+        let step1 = smol::block_on(core.verify_step(8192)).unwrap();
+        assert_eq!(step1.progress.cursor, 8192);
         data_devs[0].gate_reads.set(true);
-        let mut stale_fut = Box::pin(core.verify_step(4));
+        let mut stale_fut = Box::pin(core.verify_step(16384));
         assert!(poll_once(stale_fut.as_mut()).is_pending());
 
         // Cancel mid-await and immediately start fresh verify #2.
         let cancelled = core.cancel_verify().expect("active verify cancelled");
         assert!(cancelled.aborted);
-        assert_eq!(cancelled.progress.cursor, 2);
+        assert_eq!(cancelled.progress.cursor, 8192);
 
-        let mut fresh_fut = Box::pin(core.verify_step(3));
+        let mut fresh_fut = Box::pin(core.verify_step(12288));
         assert!(poll_once(fresh_fut.as_mut()).is_pending());
 
         // Unblock stale read -> returns Cancelled without mutating run #2.
@@ -3800,19 +3801,19 @@ mod tests {
         }
         assert!(!core.verify.is_active());
 
-        // Fresh verify #2 starts cleanly at cursor 0 -> advances to 3, then finishes.
+        // Fresh verify #2 starts cleanly at cursor 0 -> advances to 12 KiB, then finishes.
         let rep2 = match poll_once(fresh_fut.as_mut()) {
             std::task::Poll::Ready(Ok(r)) => r,
             other => panic!("expected Ready(Ok) from fresh verify, got {other:?}"),
         };
         assert!(!rep2.aborted);
-        assert_eq!(rep2.progress.cursor, 3);
-        assert_eq!(rep2.clean_granules, 3);
+        assert_eq!(rep2.progress.cursor, 12288);
+        assert_eq!(rep2.clean_bytes, 12288);
 
-        let done = smol::block_on(core.verify_step(100)).unwrap();
+        let done = smol::block_on(core.verify_step(u64::MAX)).unwrap();
         assert!(done.progress.done);
         assert!(!done.aborted);
-        assert_eq!(done.clean_granules, 8);
+        assert_eq!(done.clean_bytes, 32 * 1024);
     }
 
     #[test]
@@ -3827,29 +3828,29 @@ mod tests {
         smol::block_on(core.write(1, 0, &w1)).unwrap();
         smol::block_on(core.settle()).unwrap();
 
-        // Fail Data(0), install spare #1, advance 2 granules.
+        // Fail Data(0), install spare #1, advance 8 KiB.
         core.fail_disk(DiskRef::Data(0));
         let spare1 = GatedDev::new(32 * 1024);
         core.replace_disk(DiskRef::Data(0), spare1, None).unwrap();
-        let rb1_part = smol::block_on(core.rebuild_step(2)).unwrap();
-        assert_eq!(rb1_part.progress.cursor, 2);
+        let rb1_part = smol::block_on(core.rebuild_step(8192)).unwrap();
+        assert_eq!(rb1_part.progress.cursor, 8192);
 
         // Park rebuild #1 mid-await during survivor read on Data(1).
         data_devs[1].gate_reads.set(true);
-        let mut stale_fut = Box::pin(core.rebuild_step(4));
+        let mut stale_fut = Box::pin(core.rebuild_step(16384));
         assert!(poll_once(stale_fut.as_mut()).is_pending());
 
         // Cancel rebuild #1 AND immediately restart rebuild #2 on the SAME
         // target slot (true ABA: Data(0) is `DiskHealth::Rebuilding` again!).
         let cancelled = core.cancel_rebuild().expect("active rebuild cancelled");
-        assert_eq!(cancelled.progress.cursor, 2);
+        assert_eq!(cancelled.progress.cursor, 8192);
         let spare2 = GatedDev::new(32 * 1024);
         core.replace_disk(DiskRef::Data(0), spare2, None).unwrap();
         assert_eq!(core.data[0].health(), DiskHealth::Rebuilding);
         let run2_buf_ptrs = core.rebuild.with_bufs(RebuildBufs::buf_ptrs).unwrap();
         let spare2_writes_before = core.data[0].metrics().dev_writes;
 
-        let mut fresh_fut = Box::pin(core.rebuild_step(100));
+        let mut fresh_fut = Box::pin(core.rebuild_step(u64::MAX));
         assert!(poll_once(fresh_fut.as_mut()).is_pending());
 
         // Unblock survivor read: stale_fut MUST see generation mismatch, return
@@ -3879,7 +3880,7 @@ mod tests {
             other => panic!("expected Ready(Ok) from fresh rebuild, got {other:?}"),
         };
         assert!(done.progress.done);
-        assert_eq!(done.progress.cursor, 8);
+        assert_eq!(done.progress.cursor, 32 * 1024);
         assert_eq!(core.data[0].health(), DiskHealth::Healthy);
         assert!(!core.rebuild.is_active());
 
@@ -3896,10 +3897,10 @@ mod tests {
         smol::block_on(core.settle()).unwrap();
 
         data_devs[0].gate_reads.set(true);
-        let mut fut1 = Box::pin(core.scrub_step(100));
+        let mut fut1 = Box::pin(core.scrub_step(u64::MAX));
         assert!(poll_once(fut1.as_mut()).is_pending());
 
-        let mut waiter = Box::pin(core.scrub_step(1));
+        let mut waiter = Box::pin(core.scrub_step(4096));
         assert!(poll_once(waiter.as_mut()).is_pending());
 
         assert!(core.cancel_scrub().is_some());
@@ -3925,10 +3926,10 @@ mod tests {
         smol::block_on(core2.settle()).unwrap();
 
         data_devs2[0].gate_reads.set(true);
-        let mut v1 = Box::pin(core2.verify_step(100));
+        let mut v1 = Box::pin(core2.verify_step(u64::MAX));
         assert!(poll_once(v1.as_mut()).is_pending());
 
-        let mut v_waiter = Box::pin(core2.verify_step(1));
+        let mut v_waiter = Box::pin(core2.verify_step(4096));
         assert!(poll_once(v_waiter.as_mut()).is_pending());
 
         data_devs2[0].gate_reads.set(false);
@@ -3990,7 +3991,7 @@ mod tests {
     #[test]
     fn parity_fail_absent_and_cancel_drop_handles_to_rc_strong_count_1() {
         let disk_len = 32 * 1024usize;
-        let layout = ArrayLayout::new(4096, 8192, 2, 2).unwrap();
+        let layout = ArrayLayout::new(8192, 2, 2).unwrap();
         let params = IntentParams::new([0x42; 16], [0x51; 16], 8192, 4);
         let ilen = params.device_len_required() as usize;
 
@@ -4075,20 +4076,20 @@ mod tests {
     }
 
     #[test]
-    fn degraded_512b_boot_with_persisted_4k_io_align_rebuilds_4k_tail_granule() {
+    fn degraded_512b_boot_with_persisted_4k_io_align_rebuilds_4k_tail_stripe() {
         // Regression test:
-        // Pool has persisted io_align = 4096, 64 KiB granules, 64 KiB regions.
+        // Pool has persisted io_align = 4096, 64 KiB regions.
         // - Data(0): 512 B logical sector, ragged length = 64 KiB + 512 B (NOT 4 KiB aligned!)
         // - Data(1): 4096 B (4Kn), length = 64 KiB + 4096 B
         // - Parity(0): 512 B logical sector, length = 64 KiB + 4096 B (aligned parity_cover)
         //
-        // Step 1: Populate full healthy array, writing into the tail granule on both disks.
-        let granule = 65536u64;
+        // Step 1: Populate full healthy array, writing into the tail stripe on both disks.
+        let base_off = 65536u64;
         let region = 65536u64;
-        let d0_len = granule + 512;
-        let d1_len = granule + 4096;
-        let p0_len = granule + 4096;
-        let layout = ArrayLayout::new(granule, region, 2, 1).unwrap();
+        let d0_len = base_off + 512;
+        let d1_len = base_off + 4096;
+        let p0_len = base_off + 4096;
+        let layout = ArrayLayout::new(region, 2, 1).unwrap();
         let params = IntentParams::new([0x42; 16], [0x51; 16], region, 2);
         let ilen = params.device_len_required() as usize;
 
@@ -4118,7 +4119,7 @@ mod tests {
             }],
         )
         .unwrap();
-        assert_eq!(core0.parity_cover(), granule + 4096);
+        assert_eq!(core0.parity_cover(), base_off + 4096);
         assert_eq!(core0.vdev_io_align(0), Some(4096));
         assert_eq!(core0.vdev_io_align(1), Some(4096));
 
@@ -4127,7 +4128,7 @@ mod tests {
         let mut tail_512 = AlignedBuf::new(512);
         tail_512.as_mut_slice().fill(0xAB);
         assert!(matches!(
-            smol::block_on(core0.write(0, granule, &tail_512)),
+            smol::block_on(core0.write(0, base_off, &tail_512)),
             Err(ArrayError::InvalidRequest)
         ));
 
@@ -4136,7 +4137,7 @@ mod tests {
         let mut tail_d1 = AlignedBuf::new(4096);
         tail_d1.as_mut_slice().fill(0xCD);
         smol::block_on(core0.write(0, 0, &head_d0)).unwrap();
-        smol::block_on(core0.write(1, granule, &tail_d1)).unwrap();
+        smol::block_on(core0.write(1, base_off, &tail_d1)).unwrap();
         smol::block_on(core0.settle()).unwrap();
 
         // Step 2: Degraded boot where ONLY 512 B disks (d0 and p0) are present;
@@ -4166,25 +4167,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(deg.io_align(), 4096);
-        assert_eq!(deg.parity_cover(), granule + 4096);
+        assert_eq!(deg.parity_cover(), base_off + 4096);
         assert_eq!(deg.vdev_io_align(0), Some(4096));
         assert_eq!(deg.vdev_io_align(1), Some(4096));
 
-        // Step 3: Replace absent d1 with a 4Kn spare -> tail granule rebuild writes
+        // Step 3: Replace absent d1 with a 4Kn spare -> tail rebuild writes
         // 4096 bytes cleanly and restores exact 0xCD payload without InvalidRange!
         let d1_spare = MemDev::with_align(d1_len as usize, 4096);
         deg.replace_disk(DiskRef::Data(1), d1_spare, None).unwrap();
-        let rb_d1 = smol::block_on(deg.rebuild_step(16)).unwrap();
+        let rb_d1 = smol::block_on(deg.rebuild_step(u64::MAX)).unwrap();
         assert!(rb_d1.progress.done);
         assert_eq!(deg.data[1].health(), DiskHealth::Healthy);
 
         let mut read_d1_tail = AlignedBuf::new(4096);
-        smol::block_on(deg.read(1, granule, &mut read_d1_tail)).unwrap();
+        smol::block_on(deg.read(1, base_off, &mut read_d1_tail)).unwrap();
         assert_eq!(read_d1_tail.as_slice(), &[0xCD; 4096]);
 
         // Step 4: Now fail 512 B p0 and replace it with a 4Kn parity spare!
         // Because parity_cover remained 64 KiB + 4096 B (never shrunk to +512 B),
-        // parity rebuild writes the full 4096 B tail granule cleanly to the 4Kn spare.
+        // parity rebuild writes the full 4096 B tail cleanly to the 4Kn spare.
         deg.fail_disk(DiskRef::Parity(0));
         let p0_4k_spare = MemDev::with_align(p0_len as usize, 4096);
         let i0_4k = MemDev::with_align(ilen, 4096);
@@ -4193,20 +4194,20 @@ mod tests {
             .unwrap();
         assert_eq!(deg.vdev_io_align(0), Some(4096));
         assert_eq!(deg.vdev_io_align(1), Some(4096));
-        let rb_p0 = smol::block_on(deg.rebuild_step(16)).unwrap();
+        let rb_p0 = smol::block_on(deg.rebuild_step(u64::MAX)).unwrap();
         assert!(rb_p0.progress.done);
         assert_eq!(deg.parity[0].health(), DiskHealth::Healthy);
 
-        let ver = smol::block_on(deg.verify_step(16)).unwrap();
+        let ver = smol::block_on(deg.verify_step(u64::MAX)).unwrap();
         assert!(ver.progress.done);
-        assert_eq!(ver.mismatched_granules, 0);
+        assert_eq!(ver.mismatched_bytes, 0);
 
         // Step 5: A 512 B-only array (io_align = 512) exports 512 B alignment,
         // accepts 512 B tail writes, and cleanly rejects a 4Kn spare at replace_disk.
         let i_512 = MemDev::with_align(ilen, 512);
         let log_512 = smol::block_on(IntentLog::create(i_512, params)).unwrap();
         let array_512 = ArrayCore::new(
-            ArrayLayout::new(granule, region, 1, 1).unwrap(),
+            ArrayLayout::new(region, 1, 1).unwrap(),
             512,
             vec![DataMemberInit::Healthy {
                 slot: DataSlot::new(0).unwrap(),
@@ -4221,12 +4222,12 @@ mod tests {
         .unwrap();
         assert_eq!(array_512.parity_cover(), d0_len);
         assert_eq!(array_512.vdev_io_align(0), Some(512));
-        smol::block_on(array_512.write(0, granule, &tail_512)).unwrap();
+        smol::block_on(array_512.write(0, base_off, &tail_512)).unwrap();
         array_512.fail_disk(DiskRef::Data(0));
         let err = array_512
             .replace_disk(
                 DiskRef::Data(0),
-                MemDev::with_align((granule + 4096) as usize, 4096),
+                MemDev::with_align((base_off + 4096) as usize, 4096),
                 None,
             )
             .unwrap_err();
@@ -4264,8 +4265,8 @@ mod tests {
             }
         }
         let bad_4k_data = RaggedLenDev {
-            inner: MemDev::with_align((granule + 4096) as usize, 4096),
-            len: granule + 512,
+            inner: MemDev::with_align((base_off + 4096) as usize, 4096),
+            len: base_off + 512,
             align: 4096,
         };
         let p0_wrapped = RaggedLenDev {
@@ -4284,7 +4285,7 @@ mod tests {
         ))
         .unwrap();
         let bad_err = ArrayCore::new(
-            ArrayLayout::new(granule, region, 1, 1).unwrap(),
+            ArrayLayout::new(region, 1, 1).unwrap(),
             4096,
             vec![DataMemberInit::Healthy {
                 slot: DataSlot::new(0).unwrap(),
@@ -4312,7 +4313,7 @@ mod tests {
         let ragged_replace_err = deg
             .replace_disk(
                 DiskRef::Data(0),
-                MemDev::with_align((granule + 4096) as usize, 4096),
+                MemDev::with_align((base_off + 4096) as usize, 4096),
                 None,
             )
             .unwrap_err();
@@ -4447,7 +4448,7 @@ mod tests {
         // Data(0) or Parity(0), that member MUST be marked Failed rather than
         // staying Healthy with silent data/parity mismatch.
         let disk_len = 32 * 1024usize;
-        let layout = ArrayLayout::new(4096, 8192, 2, 2).unwrap();
+        let layout = ArrayLayout::new(8192, 2, 2).unwrap();
         let params = IntentParams::new([0x42; 16], [0x51; 16], 8192, 4);
         let ilen = params.device_len_required() as usize;
         let transient_io = DevError::Io {
@@ -4535,7 +4536,7 @@ mod tests {
         // a pool with persisted `io_align = 4096` exports 4096 across healthy
         // boot, degraded boot (Absent member), and 4Kn parity hot-replacement.
         let disk_len = 32 * 1024usize;
-        let layout = ArrayLayout::new(4096, 8192, 2, 1).unwrap();
+        let layout = ArrayLayout::new(8192, 2, 1).unwrap();
         let params = IntentParams::new([0x42; 16], [0x51; 16], 8192, 4);
         let ilen = params.device_len_required() as usize;
 
@@ -4595,7 +4596,7 @@ mod tests {
         //    before, during, and after rebuild.
         degraded.replace_disk(DiskRef::Data(1), d1, None).unwrap();
         assert!(
-            smol::block_on(degraded.rebuild_step(16))
+            smol::block_on(degraded.rebuild_step(u64::MAX))
                 .unwrap()
                 .progress
                 .done
@@ -4610,7 +4611,7 @@ mod tests {
         assert_eq!(degraded.vdev_io_align(0), Some(4096));
         assert_eq!(degraded.vdev_io_align(1), Some(4096));
         assert!(
-            smol::block_on(degraded.rebuild_step(16))
+            smol::block_on(degraded.rebuild_step(u64::MAX))
                 .unwrap()
                 .progress
                 .done
@@ -4685,12 +4686,12 @@ mod tests {
         }
         smol::block_on(core.write(0, 0, &expected)).unwrap();
 
-        // Fail Data(0) and replace with a spare, then rebuild all granules.
+        // Fail Data(0) and replace with a spare, then rebuild the full disk.
         core.fail_disk(DiskRef::Data(0));
         let spare = MemDev::with_align(32 * 1024, 4096);
         core.replace_disk(DiskRef::Data(0), spare, None).unwrap();
 
-        // Hold granule 0's lock so `read(0, 0, ...)` takes `degraded_read` and
+        // Hold block 0's lock so `read(0, 0, ...)` takes `degraded_read` and
         // parks before reconstructing.
         let lock_guard = smol::block_on(core.locks.lock(0..1));
         let mut out = AlignedBuf::new(4096);
@@ -4720,7 +4721,7 @@ mod tests {
         smol::block_on(core.parity[1].as_healthy().unwrap().read(0, &mut q_before)).unwrap();
 
         let lock_guard = smol::block_on(core.locks.lock(0..1));
-        let mut s_fut = Box::pin(core.scrub_step(1));
+        let mut s_fut = Box::pin(core.scrub_step(4096));
         assert!(poll_once(s_fut.as_mut()).is_pending());
 
         core.fail_disk(DiskRef::Data(0));
@@ -4828,7 +4829,7 @@ mod tests {
         assert_eq!(d0_after.guest_writes, d0_before.guest_writes);
         assert_eq!(core.stats(), stats_before_data_replace);
         assert!(
-            smol::block_on(core.rebuild_step(100))
+            smol::block_on(core.rebuild_step(u64::MAX))
                 .unwrap()
                 .progress
                 .done
@@ -4867,10 +4868,10 @@ mod tests {
     }
 
     #[test]
-    fn recover_step_granules_reports_live_progress_and_preserves_unrecoverable_unsettled() {
-        // 2D+1P array with 4 KiB granules, 16 KiB regions (4 granules/region), 32 KiB disks.
+    fn recover_step_bytes_reports_live_progress_and_preserves_unrecoverable_unsettled() {
+        // 2D+1P array with 4 KiB io_align, 16 KiB regions, 32 KiB disks.
         let disk_len = 32 * 1024usize;
-        let layout = ArrayLayout::new(4096, 16384, 2, 1).unwrap();
+        let layout = ArrayLayout::new(16384, 2, 1).unwrap();
         let params = IntentParams::new([0x42; 16], [0x51; 16], 16384, 2);
         let ilen = params.device_len_required() as usize;
 
@@ -4887,37 +4888,37 @@ mod tests {
         )
         .unwrap();
 
-        // Dirty BOTH regions (8 granules total).
+        // Dirty BOTH regions (32 KiB total).
         let mut w = AlignedBuf::new(4096);
         w.as_mut_slice().fill(0x55);
         smol::block_on(core.write(0, 0, &w)).unwrap();
         smol::block_on(core.write(0, 16384, &w)).unwrap();
 
-        // Plan call with 0 granules reports exact total_granules without completing.
-        let plan = smol::block_on(core.recover_step_granules(0)).unwrap();
+        // Plan call with 0 bytes reports exact total_bytes without completing.
+        let plan = smol::block_on(core.recover_step_bytes(0)).unwrap();
         assert!(!plan.progress.done);
         assert_eq!(plan.progress.cursor, 0);
         assert_eq!(plan.progress.total, 2);
-        assert_eq!(plan.total_granules, 8);
-        assert_eq!(plan.granules_rewritten, 0);
+        assert_eq!(plan.total_bytes, 32768);
+        assert_eq!(plan.bytes_rewritten, 0);
 
-        // Step 2 granules: halfway through region 0 -> live granules_rewritten == 2,
+        // Step 8 KiB: halfway through region 0 -> live bytes_rewritten == 8192,
         // region cursor still 0.
-        let s1 = smol::block_on(core.recover_step_granules(2)).unwrap();
+        let s1 = smol::block_on(core.recover_step_bytes(8192)).unwrap();
         assert!(!s1.progress.done);
         assert_eq!(s1.progress.cursor, 0);
-        assert_eq!(s1.granules_rewritten, 2);
-        assert_eq!(s1.total_granules, 8);
+        assert_eq!(s1.bytes_rewritten, 8192);
+        assert_eq!(s1.total_bytes, 32768);
         assert_eq!(core.recovery_report(), Some(s1));
 
-        // Inject a transient read error on the next granule: retry must resume
-        // at granule 2 without double-counting granules 0..2.
+        // Inject a transient read error on the next chunk: retry must resume
+        // at offset 8192 without double-counting bytes 0..8192.
         let eio_transient = DevError::Io {
             errno: 5,
             transient: true,
         };
         d0.fail_read.set(Some(eio_transient));
-        let err = smol::block_on(core.recover_step_granules(2)).unwrap_err();
+        let err = smol::block_on(core.recover_step_bytes(8192)).unwrap_err();
         assert!(
             matches!(err, ArrayError::Dev(e) if e == eio_transient),
             "expected {eio_transient:?}, got {err:?}"
@@ -4925,30 +4926,30 @@ mod tests {
         d0.fail_read.set(None);
         assert_eq!(core.recovery_report(), Some(s1));
 
-        // Step 3 granules: finishes region 0 (granules 2,3 -> cursor=1) and does
-        // granule 0 of region 1 (granules_rewritten=5).
-        let s2 = smol::block_on(core.recover_step_granules(3)).unwrap();
+        // Step 12 KiB: finishes region 0 (+8 KiB -> cursor=1) and does
+        // first 4 KiB of region 1 (bytes_rewritten=20480).
+        let s2 = smol::block_on(core.recover_step_bytes(12288)).unwrap();
         assert!(!s2.progress.done);
         assert_eq!(s2.progress.cursor, 1);
-        assert_eq!(s2.granules_rewritten, 5);
-        assert_eq!(s2.total_granules, 8);
+        assert_eq!(s2.bytes_rewritten, 20480);
+        assert_eq!(s2.total_bytes, 32768);
 
-        // Finish remaining 3 granules via recover_step_granules.
-        let s3 = smol::block_on(core.recover_step_granules(10)).unwrap();
+        // Finish remaining 12 KiB via recover_step_bytes.
+        let s3 = smol::block_on(core.recover_step_bytes(u64::MAX)).unwrap();
         assert!(s3.progress.done);
         assert_eq!(s3.progress.cursor, 2);
-        assert_eq!(s3.granules_rewritten, 8);
-        assert_eq!(s3.total_granules, 8);
+        assert_eq!(s3.bytes_rewritten, 32768);
+        assert_eq!(s3.total_bytes, 32768);
         assert!(core.dirty_region_union().is_empty());
         assert!(core.parity[0].was_clean_shutdown());
 
-        // Part B: Unrecoverable granule in batch 1 of a region MUST pin that
+        // Part B: Unrecoverable span in batch 1 of a region MUST pin that
         // region unsettled and prevent clearing its dirty bit even when batch 2
         // completes the rest of the region cleanly!
         // Build a ragged 2D+1P array where Data(0)=16 KiB (region 0 full) and
-        // Data(1)=8 KiB (first 2 granules of region 0); both Data(0) and Data(1)
-        // are Absent -> granules 0..2 have 2 missing shards (> P=1 -> unrecoverable!),
-        // while granules 2..4 only have Data(0) missing (Data(1) zero-extends -> recoverable!).
+        // Data(1)=8 KiB (first half of region 0); both Data(0) and Data(1)
+        // are Absent -> [0..8 KiB) has 2 missing shards (> P=1 -> unrecoverable!),
+        // while [8 KiB..16 KiB) only has Data(0) missing (Data(1) zero-extends -> recoverable!).
         let params_b = IntentParams::new([0x43; 16], [0x52; 16], 16384, 1);
         let p0_b = MemDev::with_align(16384, 4096);
         let i0_b = MemDev::with_align(params_b.device_len_required() as usize, 4096);
@@ -4977,30 +4978,30 @@ mod tests {
         )
         .unwrap();
 
-        // Batch 1 (2 granules): granules 0 and 1 are unrecoverable!
-        let b1 = smol::block_on(deg.recover_step_granules(2)).unwrap();
+        // Batch 1 (8 KiB): [0..8 KiB) is unrecoverable!
+        let b1 = smol::block_on(deg.recover_step_bytes(8192)).unwrap();
         assert!(!b1.progress.done);
         assert_eq!(b1.progress.cursor, 0);
-        assert_eq!(b1.granules_rewritten, 0);
-        assert_eq!(b1.unrecoverable_granules, 2);
-        assert_eq!(b1.total_granules, 4);
+        assert_eq!(b1.bytes_rewritten, 0);
+        assert_eq!(b1.unrecoverable_bytes, 8192);
+        assert_eq!(b1.total_bytes, 16384);
 
-        // Batch 2 (2 granules): granules 2 and 3 reconstruct cleanly, finishing region 0!
+        // Batch 2 (8 KiB): [8 KiB..16 KiB) reconstructs cleanly, finishing region 0!
         // Because batch 1 recorded `region_unrecoverable = true`, region 0 MUST
         // stay pinned unsettled and dirty with `!was_clean_shutdown()`.
-        let b2 = smol::block_on(deg.recover_step_granules(2)).unwrap();
+        let b2 = smol::block_on(deg.recover_step_bytes(8192)).unwrap();
         assert!(b2.progress.done);
         assert_eq!(b2.progress.cursor, 1);
-        assert_eq!(b2.granules_rewritten, 2);
-        assert_eq!(b2.unrecoverable_granules, 2);
-        assert_eq!(b2.total_granules, 4);
+        assert_eq!(b2.bytes_rewritten, 8192);
+        assert_eq!(b2.unrecoverable_bytes, 8192);
+        assert_eq!(b2.total_bytes, 16384);
         assert!(
             deg.dirty.borrow().is_unsettled(0),
-            "unrecoverable granule in earlier batch must keep region pinned unsettled"
+            "unrecoverable span in earlier batch must keep region pinned unsettled"
         );
         assert!(
             deg.dirty_region_union().get(0),
-            "dirty bit must NEVER be cleared on a region with an unrecoverable granule"
+            "dirty bit must NEVER be cleared on a region with an unrecoverable span"
         );
         assert!(!deg.parity[0].was_clean_shutdown());
     }
@@ -5022,11 +5023,11 @@ mod tests {
         smol::block_on(core.flush_all()).unwrap();
 
         // Verify & scrub across both waves.
-        let ver = smol::block_on(core.verify_step(100)).unwrap();
+        let ver = smol::block_on(core.verify_step(u64::MAX)).unwrap();
         assert!(ver.progress.done);
-        assert_eq!(ver.mismatched_granules, 0);
+        assert_eq!(ver.mismatched_bytes, 0);
 
-        let scr = smol::block_on(core.scrub_step(100)).unwrap();
+        let scr = smol::block_on(core.scrub_step(u64::MAX)).unwrap();
         assert!(scr.progress.done);
         assert_eq!(scr.repaired_parity, 0);
 
@@ -5049,7 +5050,7 @@ mod tests {
         core.replace_disk(DiskRef::Data((n_data - 1) as u32), spare_hi, None)
             .unwrap();
         assert!(
-            smol::block_on(core.rebuild_step(100))
+            smol::block_on(core.rebuild_step(u64::MAX))
                 .unwrap()
                 .progress
                 .done
@@ -5058,24 +5059,23 @@ mod tests {
         let spare_lo = MemDev::with_align(32 * 1024, 4096);
         core.replace_disk(DiskRef::Data(0), spare_lo, None).unwrap();
         assert!(
-            smol::block_on(core.rebuild_step(100))
+            smol::block_on(core.rebuild_step(u64::MAX))
                 .unwrap()
                 .progress
                 .done
         );
 
-        let ver2 = smol::block_on(core.verify_step(100)).unwrap();
+        let ver2 = smol::block_on(core.verify_step(u64::MAX)).unwrap();
         assert!(ver2.progress.done);
-        assert_eq!(ver2.mismatched_granules, 0);
+        assert_eq!(ver2.mismatched_bytes, 0);
     }
 
     #[test]
     fn transition_generations_advance_monotonically_across_health_and_intent_edges() {
-        let granule = 4096u64;
         let region = 8192u64;
         let disk_len = 32 * 1024u64;
         let region_count = disk_len / region;
-        let layout = ArrayLayout::new(granule, region, 2, 2).unwrap();
+        let layout = ArrayLayout::new(region, 2, 2).unwrap();
         let params = IntentParams::new([0x42; 16], [0x51; 16], region, region_count);
         let ilen = params.device_len_required() as usize;
         let intent0_dev = MemDev::new(ilen);
@@ -5128,7 +5128,7 @@ mod tests {
             .unwrap();
         assert_eq!(core.health_transition_gen(), 5);
         assert!(
-            smol::block_on(core.rebuild_step(100))
+            smol::block_on(core.rebuild_step(u64::MAX))
                 .unwrap()
                 .progress
                 .done
@@ -5263,11 +5263,10 @@ mod tests {
             }
         }
 
-        let granule = 4096u64;
         let region = 8192u64;
         let disk_len = 32 * 1024usize;
         let region_count = (disk_len as u64) / region;
-        let layout = ArrayLayout::new(granule, region, 2, 1).unwrap();
+        let layout = ArrayLayout::new(region, 2, 1).unwrap();
         let params = IntentParams::new([0x42; 16], [0x51; 16], region, region_count);
         let ilen = params.device_len_required() as usize;
 
@@ -5496,5 +5495,196 @@ mod tests {
             "unexpected error: {err:?}"
         );
         assert_eq!(snapshot(&core), before);
+    }
+
+    #[test]
+    fn degraded_read_4k_avoids_read_amplification_and_large_read_chunks_at_sweep_chunk() {
+        let disk_len = 512 * 1024usize; // 512 KiB (> SWEEP_CHUNK_BYTES = 256 KiB)
+        let region = 256 * 1024u64;
+        let layout = ArrayLayout::new(region, 3, 1).unwrap();
+        let params = IntentParams::new([0x42; 16], [0x51; 16], region, 2);
+        let ilen = params.device_len_required() as usize;
+
+        let data_devs: Vec<MemDev> = (0..3).map(|_| MemDev::with_align(disk_len, 4096)).collect();
+        let parity_devs = vec![MemDev::with_align(disk_len, 4096)];
+        let intents = vec![smol::block_on(IntentLog::create(MemDev::new(ilen), params)).unwrap()];
+        let core = ArrayCore::new(
+            layout,
+            DEFAULT_IO_ALIGN,
+            dense_data(data_devs),
+            dense_parity(parity_devs, intents),
+        )
+        .unwrap();
+
+        // Populate distinct per-page patterns across the full 512 KiB extent on all 3 data disks.
+        let mut expected_d0 = vec![0u8; disk_len];
+        for v in 0..3usize {
+            let mut full = AlignedBuf::new(disk_len);
+            for (idx, b) in full.as_mut_slice().iter_mut().enumerate() {
+                *b = ((idx / 4096) as u8)
+                    .wrapping_mul(17)
+                    .wrapping_add((v as u8 + 1) * 31)
+                    ^ (idx as u8);
+            }
+            if v == 0 {
+                expected_d0.copy_from_slice(full.as_slice());
+            }
+            smol::block_on(core.write(v, 0, &full)).unwrap();
+        }
+        smol::block_on(core.settle()).unwrap();
+
+        core.fail_disk(DiskRef::Data(0));
+
+        // 1. Single 4 KiB degraded read at offset 4096 must read EXACTLY 4 KiB
+        //    per healthy survivor (zero 64 KiB / 256 KiB read amplification).
+        let d1_before = core.data[1].metrics();
+        let d2_before = core.data[2].metrics();
+        let p0_before = core.parity[0].metrics();
+        let d0_before = core.data[0].metrics();
+
+        let mut r4k = AlignedBuf::new(4096);
+        smol::block_on(core.read(0, 4096, &mut r4k)).unwrap();
+        assert_eq!(r4k.as_slice(), &expected_d0[4096..8192]);
+
+        assert_eq!(
+            core.data[1].metrics().dev_read_bytes - d1_before.dev_read_bytes,
+            4096
+        );
+        assert_eq!(core.data[1].metrics().dev_reads - d1_before.dev_reads, 1);
+        assert_eq!(
+            core.data[2].metrics().dev_read_bytes - d2_before.dev_read_bytes,
+            4096
+        );
+        assert_eq!(core.data[2].metrics().dev_reads - d2_before.dev_reads, 1);
+        assert_eq!(
+            core.parity[0].metrics().dev_read_bytes - p0_before.dev_read_bytes,
+            4096
+        );
+        assert_eq!(core.parity[0].metrics().dev_reads - p0_before.dev_reads, 1);
+        assert_eq!(
+            core.data[0].metrics().reconstructed_bytes - d0_before.reconstructed_bytes,
+            4096
+        );
+
+        // 2. Large degraded read (> SWEEP_CHUNK_BYTES = 256 KiB): 320 KiB chunks
+        //    cleanly into 256 KiB + 64 KiB (2 reads per survivor, exact 320 KiB total).
+        let d1_mid = core.data[1].metrics();
+        let p0_mid = core.parity[0].metrics();
+        let large_len = (SWEEP_CHUNK_BYTES + 64 * 1024) as usize;
+        let mut r_large = AlignedBuf::new(large_len);
+        smol::block_on(core.read(0, 0, &mut r_large)).unwrap();
+        assert_eq!(r_large.as_slice(), &expected_d0[..large_len]);
+        assert_eq!(
+            core.data[1].metrics().dev_read_bytes - d1_mid.dev_read_bytes,
+            large_len as u64
+        );
+        assert_eq!(core.data[1].metrics().dev_reads - d1_mid.dev_reads, 2);
+        assert_eq!(
+            core.parity[0].metrics().dev_read_bytes - p0_mid.dev_read_bytes,
+            large_len as u64
+        );
+        assert_eq!(core.parity[0].metrics().dev_reads - p0_mid.dev_reads, 2);
+    }
+
+    #[test]
+    fn range_lock_table_decoupled_to_io_align_allows_concurrent_disjoint_writes_in_same_window() {
+        // Part A (io_align = 4096): non-overlapping 4 KiB writes within the same
+        // 64 KiB / 256 KiB window do not contend on RangeLockTable.
+        let disk_len = 256 * 1024usize;
+        let region = 256 * 1024u64;
+        let layout = ArrayLayout::new(region, 2, 1).unwrap();
+        let params = IntentParams::new([0x42; 16], [0x51; 16], region, 1);
+        let ilen = params.device_len_required() as usize;
+        let core = ArrayCore::new(
+            layout,
+            4096,
+            dense_data(vec![
+                MemDev::with_align(disk_len, 4096),
+                MemDev::with_align(disk_len, 4096),
+            ]),
+            dense_parity(
+                vec![MemDev::with_align(disk_len, 4096)],
+                vec![smol::block_on(IntentLog::create(MemDev::new(ilen), params)).unwrap()],
+            ),
+        )
+        .unwrap();
+
+        // Hold lock strictly on [0, 4096) (lock range 0..1).
+        let guard_0_4k = smol::block_on(core.locks.lock(core.lock_range(0, 4096)));
+
+        // Disjoint 4 KiB write at [4096, 8192) on Data(1) (same 64/256 KiB window)
+        // must acquire immediately and complete while [0, 4096) stays locked!
+        let mut w_adj = AlignedBuf::new(4096);
+        w_adj.as_mut_slice().fill(0xAB);
+        let mut adj_fut = Box::pin(core.write(1, 4096, &w_adj));
+        assert!(
+            matches!(poll_once(adj_fut.as_mut()), std::task::Poll::Ready(Ok(()))),
+            "disjoint 4 KiB write at [4096, 8192) must not contend with lock on [0, 4096)"
+        );
+
+        // Overlapping 8 KiB write at [0, 8192) MUST park behind [0, 4096).
+        let mut w_ov = AlignedBuf::new(8192);
+        w_ov.as_mut_slice().fill(0xCD);
+        let mut ov_fut = Box::pin(core.write(0, 0, &w_ov));
+        assert!(
+            poll_once(ov_fut.as_mut()).is_pending(),
+            "overlapping write at [0, 8192) must park behind lock on [0, 4096)"
+        );
+
+        drop(guard_0_4k);
+        smol::block_on(ov_fut).unwrap();
+        assert_eq!(core.locks.locked_ranges(), 0);
+
+        // Verify parity consistency after concurrent/overlapping writes.
+        let ver = smol::block_on(core.verify_step(u64::MAX)).unwrap();
+        assert!(ver.progress.done);
+        assert_eq!(ver.mismatched_bytes, 0);
+
+        // Part B (io_align = 512): adjacent 512 B sectors within the same 4 KiB
+        // page do not contend on RangeLockTable.
+        let disk_512 = 32 * 1024usize;
+        let region_512 = 8192u64;
+        let layout_512 = ArrayLayout::new(region_512, 2, 1).unwrap();
+        let params_512 = IntentParams::new([0x43; 16], [0x52; 16], region_512, 4);
+        let ilen_512 = params_512.device_len_required() as usize;
+        let core_512 = ArrayCore::new(
+            layout_512,
+            512,
+            dense_data(vec![
+                MemDev::with_align(disk_512, 512),
+                MemDev::with_align(disk_512, 512),
+            ]),
+            dense_parity(
+                vec![MemDev::with_align(disk_512, 512)],
+                vec![smol::block_on(IntentLog::create(MemDev::new(ilen_512), params_512)).unwrap()],
+            ),
+        )
+        .unwrap();
+
+        let guard_0_512 = smol::block_on(core_512.locks.lock(core_512.lock_range(0, 512)));
+        let mut w512_adj = AlignedBuf::new(512);
+        w512_adj.as_mut_slice().fill(0x55);
+        let mut adj512_fut = Box::pin(core_512.write(1, 512, &w512_adj));
+        assert!(
+            matches!(
+                poll_once(adj512_fut.as_mut()),
+                std::task::Poll::Ready(Ok(()))
+            ),
+            "disjoint 512 B write at [512, 1024) must not contend with lock on [0, 512)"
+        );
+
+        let mut w512_ov = AlignedBuf::new(512);
+        w512_ov.as_mut_slice().fill(0x77);
+        let mut ov512_fut = Box::pin(core_512.write(0, 0, &w512_ov));
+        assert!(
+            poll_once(ov512_fut.as_mut()).is_pending(),
+            "overlapping 512 B write at [0, 512) must park behind lock on [0, 512)"
+        );
+
+        drop(guard_0_512);
+        smol::block_on(ov512_fut).unwrap();
+        let ver_512 = smol::block_on(core_512.verify_step(u64::MAX)).unwrap();
+        assert!(ver_512.progress.done);
+        assert_eq!(ver_512.mismatched_bytes, 0);
     }
 }

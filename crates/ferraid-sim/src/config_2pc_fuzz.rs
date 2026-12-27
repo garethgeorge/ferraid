@@ -29,7 +29,7 @@ use crate::{FaultAction, OpKind, SimDev, SimDevSnapshot, SimExecutor, substream}
 const PAGE: u64 = PAGE_SIZE as u64;
 const CONFIG_DEV_BYTES: u64 = 2 * PAGE;
 const USABLE_LEN: u64 = 128 * 1024;
-const GRANULE: u64 = 4096;
+const ALIGN_STEP: u64 = 4096;
 const REGION: u64 = 16384;
 
 crate::define_fuzz_summary! {
@@ -100,7 +100,6 @@ fn make_doc(
             }
         ))
         .expect("valid pool name"),
-        granule_size: GRANULE,
         region_size: REGION,
         io_align: DEFAULT_IO_ALIGN,
         members,
@@ -298,11 +297,11 @@ fn apply_member_mutation(doc: &mut ArrayMeta, rng: &mut ChaCha8Rng, new_name: Po
                 };
             }
         }
-        // Grow parity usable_bytes by one granule (always satisfies parity >= max data).
+        // Grow parity usable_bytes by one aligned step (always satisfies parity >= max data).
         _ => {
             for m in &mut doc.members {
                 if matches!(m.role_spec, MemberRoleSpec::Parity { .. }) {
-                    m.usable_bytes = m.usable_bytes.saturating_add(GRANULE);
+                    m.usable_bytes = m.usable_bytes.saturating_add(ALIGN_STEP);
                 }
             }
         }

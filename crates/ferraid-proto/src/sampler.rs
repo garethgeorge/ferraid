@@ -121,11 +121,12 @@ impl TelemetrySampler {
     }
 
     fn seed_job_rates(&mut self, info: &StatusInfo) {
+        let region_size = info.status.region_size;
         for op in &info.status.ops {
             let p = op.progress();
             let unit_bytes = match p.unit {
-                OpUnit::Regions => info.status.region_size,
-                OpUnit::Granules => info.status.granule_size,
+                OpUnit::Regions => region_size,
+                OpUnit::Bytes => 1,
             };
             let cursor_bytes = p.cursor.saturating_mul(unit_bytes);
             let slot = p.kind.index();
@@ -148,13 +149,12 @@ impl TelemetrySampler {
             }
         }
 
-        let granule_size = info.status.granule_size;
         let region_size = info.status.region_size;
         for op in &mut info.status.ops {
             let p = op.progress();
             let unit_bytes = match p.unit {
                 OpUnit::Regions => region_size,
-                OpUnit::Granules => granule_size,
+                OpUnit::Bytes => 1,
             };
             let cursor_bytes = p.cursor.saturating_mul(unit_bytes);
             let slot = p.kind.index();
@@ -481,7 +481,6 @@ mod tests {
                 members,
                 ops: Vec::new(),
                 recent_jobs: Vec::new(),
-                granule_size: 4096,
                 region_size: 65_536,
                 parity_cover: 1 << 20,
                 metadata: MetadataStatus {
@@ -699,9 +698,9 @@ mod tests {
                     total: 10,
                     done: false,
                 },
-                granules_rewritten: 0,
-                unrecoverable_granules: 0,
-                total_granules: 0,
+                bytes_rewritten: 0,
+                unrecoverable_bytes: 0,
+                total_bytes: 0,
                 was_clean: false,
             }),
             elapsed_ms: 1_000,
@@ -725,9 +724,9 @@ mod tests {
                     total: 10,
                     done: false,
                 },
-                granules_rewritten: 4,
-                unrecoverable_granules: 0,
-                total_granules: 0,
+                bytes_rewritten: 4 * 4096,
+                unrecoverable_bytes: 0,
+                total_bytes: 0,
                 was_clean: false,
             }),
             elapsed_ms: 2_000,
@@ -745,7 +744,7 @@ mod tests {
         let sample2 = sampler.observe(&mut s2);
         assert_eq!(sample2.array_totals.guest_read_iops, 0);
 
-        // Start a Rebuild job (OpUnit::Granules, granule_size=4096) on boot_id=1.
+        // Start a Rebuild job (OpUnit::Bytes) on boot_id=1.
         let mut s3 = make_status(1, 4_000, 1);
         s3.status.stats.guest_reads = 510;
         s3.status.ops = vec![OpProgress {
@@ -755,9 +754,9 @@ mod tests {
                 target: DiskRef::Data(0),
                 progress: Progress {
                     kind: OpKind::Rebuild,
-                    unit: OpUnit::Granules,
-                    cursor: 10,
-                    total: 100,
+                    unit: OpUnit::Bytes,
+                    cursor: 10 * 4096,
+                    total: 100 * 4096,
                     done: false,
                 },
                 read_errors: 0,
@@ -779,9 +778,9 @@ mod tests {
                 target: DiskRef::Data(0),
                 progress: Progress {
                     kind: OpKind::Rebuild,
-                    unit: OpUnit::Granules,
-                    cursor: 30,
-                    total: 100,
+                    unit: OpUnit::Bytes,
+                    cursor: 30 * 4096,
+                    total: 100 * 4096,
                     done: false,
                 },
                 read_errors: 0,
@@ -806,9 +805,9 @@ mod tests {
                 target: DiskRef::Data(0),
                 progress: Progress {
                     kind: OpKind::Rebuild,
-                    unit: OpUnit::Granules,
-                    cursor: 1,
-                    total: 100,
+                    unit: OpUnit::Bytes,
+                    cursor: 4096,
+                    total: 100 * 4096,
                     done: false,
                 },
                 read_errors: 0,
@@ -833,9 +832,9 @@ mod tests {
                 target: DiskRef::Data(0),
                 progress: Progress {
                     kind: OpKind::Rebuild,
-                    unit: OpUnit::Granules,
-                    cursor: 11,
-                    total: 100,
+                    unit: OpUnit::Bytes,
+                    cursor: 11 * 4096,
+                    total: 100 * 4096,
                     done: false,
                 },
                 read_errors: 0,

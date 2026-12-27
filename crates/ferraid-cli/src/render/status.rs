@@ -166,10 +166,10 @@ fn format_pool_box(
         Some(CompletedJob {
             outcome: JobOutcome::Verify { report },
             ..
-        }) if report.mismatched_granules > 0 => format!(
-            "  verified: {} {} mismatches",
+        }) if report.mismatched_bytes > 0 => format!(
+            "  verified: {} {} mismatched",
             style.badge_warn(),
-            report.mismatched_granules
+            human_bytes(report.mismatched_bytes)
         ),
         Some(v) => format!(
             "  verified: {} ok (0 mismatches, {})",
@@ -226,10 +226,10 @@ fn format_attention_job(job: &CompletedJob) -> String {
         return format!("last {label} interrupted before completion");
     }
     match &job.outcome {
-        JobOutcome::Verify { report } if report.mismatched_granules > 0 => {
+        JobOutcome::Verify { report } if report.mismatched_bytes > 0 => {
             format!(
-                "last verify found {} mismatched granule(s)",
-                report.mismatched_granules
+                "last verify found {} mismatched",
+                human_bytes(report.mismatched_bytes)
             )
         }
         JobOutcome::Rebuild { report, .. } if report.read_errors > 0 => {
@@ -238,10 +238,10 @@ fn format_attention_job(job: &CompletedJob) -> String {
                 report.read_errors
             )
         }
-        JobOutcome::Recovery { report } if report.unrecoverable_granules > 0 => {
+        JobOutcome::Recovery { report } if report.unrecoverable_bytes > 0 => {
             format!(
-                "last recovery left {} unrecoverable granule(s)",
-                report.unrecoverable_granules
+                "last recovery left {} unrecoverable",
+                human_bytes(report.unrecoverable_bytes)
             )
         }
         _ => format!("last {label} needs attention"),
@@ -297,16 +297,10 @@ fn collect_warning_lines(st: &ArrayStatus) -> Vec<String> {
     lines
 }
 
-fn write_op(
-    out: &mut String,
-    op: &OpProgress,
-    granule_size: u64,
-    region_size: u64,
-    style: RenderStyle,
-) {
+fn write_op(out: &mut String, op: &OpProgress, region_size: u64, style: RenderStyle) {
     let p = op.progress();
     let unit_bytes = match p.unit {
-        OpUnit::Granules => granule_size,
+        OpUnit::Bytes => 1,
         OpUnit::Regions => region_size,
     };
     let done_b = p.cursor.saturating_mul(unit_bytes);
@@ -333,10 +327,10 @@ fn write_op(
     if let Some(errs) = op.read_errors() {
         tail.push_str(&format!("  ({errs} read errs)"));
     }
-    if let Some(mm) = op.mismatched_granules()
+    if let Some(mm) = op.mismatched_bytes()
         && mm > 0
     {
-        tail.push_str(&format!("  ({mm} mismatches)"));
+        tail.push_str(&format!("  ({} mismatched)", human_bytes(mm)));
     }
     let _ = writeln!(
         out,
@@ -364,18 +358,12 @@ pub(crate) fn write_scrub_repairs(out: &mut String, indent: &str, report: &Scrub
     };
     let _ = writeln!(
         out,
-        "{indent}repaired parity at granule(s) {}{more}",
+        "{indent}repaired parity at offset(s) {}{more}",
         idx.join(", ")
     );
 }
 
-fn write_completed_job(
-    out: &mut String,
-    prefix: &str,
-    job: &CompletedJob,
-    granule_size: u64,
-    style: RenderStyle,
-) {
+fn write_completed_job(out: &mut String, prefix: &str, job: &CompletedJob, style: RenderStyle) {
     let dur = human_duration_ms(job.duration_ms);
     let badge = if job.is_failed() {
         style.badge_fail()
@@ -398,18 +386,19 @@ fn write_completed_job(
                     "{prefix}{badge} recovery  clean shutdown, nothing to sync (checked in {dur})"
                 );
             } else {
-                let unrec = if report.unrecoverable_granules > 0 {
+                let unrec = if report.unrecoverable_bytes > 0 {
                     format!(
-                        ", {} UNRECOVERABLE granule(s)",
-                        report.unrecoverable_granules
+                        ", {} UNRECOVERABLE",
+                        human_bytes(report.unrecoverable_bytes)
                     )
                 } else {
                     String::new()
                 };
                 let _ = writeln!(
                     out,
-                    "{prefix}{badge} recovery  synced {} dirty region(s), {} granule(s) rewritten{unrec}, in {dur}",
-                    report.progress.cursor, report.granules_rewritten
+                    "{prefix}{badge} recovery  synced {} dirty region(s), {} rewritten{unrec}, in {dur}",
+                    report.progress.cursor,
+                    human_bytes(report.bytes_rewritten)
                 );
             }
         }
@@ -418,15 +407,16 @@ fn write_completed_job(
             if let Some(e) = job.error_message() {
                 let _ = writeln!(
                     out,
-                    "{prefix}{badge} scrub     FAILED after {dur} ({} of {} granules checked): {e}",
-                    p.cursor, p.total
+                    "{prefix}{badge} scrub     FAILED after {dur} ({} of {} checked): {e}",
+                    human_bytes(p.cursor),
+                    human_bytes(p.total)
                 );
             } else {
                 let aborted = if job.is_aborted() { " (aborted)" } else { "" };
                 let _ = writeln!(
                     out,
-                    "{prefix}{badge} scrub     {} granules checked, {} parity repaired{aborted}, in {dur}",
-                    human_count(p.total),
+                    "{prefix}{badge} scrub     {} checked, {} parity repaired{aborted}, in {dur}",
+                    human_bytes(p.total),
                     report.repaired_parity
                 );
             }
@@ -437,17 +427,18 @@ fn write_completed_job(
             if let Some(e) = job.error_message() {
                 let _ = writeln!(
                     out,
-                    "{prefix}{badge} verify    FAILED after {dur} ({} of {} granules checked): {e}",
-                    p.cursor, p.total
+                    "{prefix}{badge} verify    FAILED after {dur} ({} of {} checked): {e}",
+                    human_bytes(p.cursor),
+                    human_bytes(p.total)
                 );
             } else {
                 let aborted = if job.is_aborted() { " (aborted)" } else { "" };
                 let _ = writeln!(
                     out,
-                    "{prefix}{badge} verify    {} granules checked, {} clean, {} mismatches{aborted}, in {dur}",
-                    human_count(p.total),
-                    report.clean_granules,
-                    report.mismatched_granules
+                    "{prefix}{badge} verify    {} checked, {} clean, {} mismatched{aborted}, in {dur}",
+                    human_bytes(p.total),
+                    human_bytes(report.clean_bytes),
+                    human_bytes(report.mismatched_bytes)
                 );
             }
         }
@@ -457,28 +448,31 @@ fn write_completed_job(
             report,
         } => {
             let p = report.progress;
-            let bytes = job.bytes_rebuilt(granule_size).unwrap_or(0);
+            let bytes = job.bytes_rebuilt().unwrap_or(0);
             match &job.terminal {
                 JobTerminalState::Failed { message } => {
                     let _ = writeln!(
                         out,
-                        "{prefix}{badge} rebuild   {disk} onto {dev_path} -- FAILED after {dur} ({} of {} granules): {message}",
-                        p.cursor, p.total
+                        "{prefix}{badge} rebuild   {disk} onto {dev_path} -- FAILED after {dur} ({} of {}): {message}",
+                        human_bytes(p.cursor),
+                        human_bytes(p.total)
                     );
                     let _ = writeln!(out, "{prefix}          re-run replace with a fresh device");
                 }
                 JobTerminalState::Cancelled => {
                     let _ = writeln!(
                         out,
-                        "{prefix}{badge} rebuild   {disk} onto {dev_path} -- cancelled after {dur} ({} of {} granules)",
-                        p.cursor, p.total
+                        "{prefix}{badge} rebuild   {disk} onto {dev_path} -- cancelled after {dur} ({} of {})",
+                        human_bytes(p.cursor),
+                        human_bytes(p.total)
                     );
                 }
                 JobTerminalState::Interrupted => {
                     let _ = writeln!(
                         out,
-                        "{prefix}{badge} rebuild   {disk} onto {dev_path} -- interrupted after {dur} ({} of {} granules)",
-                        p.cursor, p.total
+                        "{prefix}{badge} rebuild   {disk} onto {dev_path} -- interrupted after {dur} ({} of {})",
+                        human_bytes(p.cursor),
+                        human_bytes(p.total)
                     );
                 }
                 JobTerminalState::Succeeded => {
@@ -857,7 +851,7 @@ pub fn format_status_styled(
         let _ = writeln!(out, "  idle");
     } else {
         for op in &st.ops {
-            write_op(&mut out, op, st.granule_size, st.region_size, style);
+            write_op(&mut out, op, st.region_size, style);
         }
     }
 
@@ -871,7 +865,7 @@ pub fn format_status_styled(
         let _ = writeln!(out);
         let _ = writeln!(out, "{}", style.bold("RECENT OPS"));
         for job in visible_recent {
-            write_completed_job(&mut out, "  ", job, st.granule_size, style);
+            write_completed_job(&mut out, "  ", job, style);
         }
     }
 

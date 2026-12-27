@@ -114,7 +114,6 @@ fn format_gpt_pool_fixture(
         config_placement: placement,
         array_guid: PoolGuid::try_from(pool_guid).unwrap(),
         array_name: PoolName::new(name).unwrap(),
-        granule_size: 4096,
         region_size: 1 << 20,
         io_align: DEFAULT_IO_ALIGN,
         members,
@@ -212,7 +211,6 @@ fn open_offline_pool_separates_payload_and_meta_and_rejects_foreign() {
         config_placement: ConfigPlacement::OnDisk,
         array_guid: PoolGuid::try_from(pool_guid).unwrap(),
         array_name: PoolName::new("vault").unwrap(),
-        granule_size: 4096,
         region_size: 1 << 20,
         io_align: DEFAULT_IO_ALIGN,
         members: vec![
@@ -840,7 +838,6 @@ fn phase1_ignores_retired_spare_catches_split_brain_and_lag_and_recovers_via_acc
         config_placement: ConfigPlacement::OnDisk,
         array_guid,
         array_name: PoolName::new("f3pool").unwrap(),
-        granule_size: 4096,
         region_size: 65536,
         io_align: DEFAULT_IO_ALIGN,
         members: vec![
@@ -1219,7 +1216,6 @@ fn phase1_backing_store_and_resolve_edge_branches() {
         config_placement: ConfigPlacement::OnDisk,
         array_guid,
         array_name: PoolName::new("edgepool").unwrap(),
-        granule_size: 4096,
         region_size: 65536,
         io_align: DEFAULT_IO_ALIGN,
         members: vec![
@@ -1406,7 +1402,6 @@ fn phase1_backing_store_and_resolve_edge_branches() {
             config_placement: ConfigPlacement::OnDisk,
             array_guid: p2_guid,
             array_name: PoolName::new("p2only").unwrap(),
-            granule_size: 4096,
             region_size: 65536,
             io_align: DEFAULT_IO_ALIGN,
             members: vec![
@@ -1602,7 +1597,6 @@ fn inspect_pool_readonly_rejects_standalone_meta_leaf_before_bind_error_and_hand
         config_placement: ConfigPlacement::OnDisk,
         array_guid,
         array_name: PoolName::new("p2only").unwrap(),
-        granule_size: 4096,
         region_size: 65536,
         io_align: DEFAULT_IO_ALIGN,
         members: vec![
@@ -2283,7 +2277,6 @@ fn sim_assemble_for_daemon_and_resume_candidates() {
             config_placement: placement,
             array_guid: pool_guid,
             array_name: PoolName::new(&pool_name).unwrap(),
-            granule_size: 4096,
             region_size: 65536,
             io_align: DEFAULT_IO_ALIGN,
             members: init_members,
@@ -2705,7 +2698,7 @@ fn sim_assemble_for_daemon_and_resume_candidates() {
                     new_part_uuid: PayloadPartUuid::try_from(spare_payload_uuids[0]).unwrap(),
                     new_meta_part_uuid: spare_meta_uuid.map(|u| MetaPartUuid::try_from(u).unwrap()),
                     new_intent_part_uuid: None,
-                    cursor_granule: rng.random_range(1..=128u64),
+                    cursor_bytes: rng.random_range(1..=128u64) * 4096,
                     parity_epoch: old_m.parity_epoch(),
                 };
                 written_rebuild_state = Some((rstate, canon_spare));
@@ -3096,7 +3089,6 @@ fn sim_assemble_for_daemon_and_resume_candidates() {
                     .iter()
                     .find(|m| m.part_uuid == loaded.old_part_uuid)
                     .unwrap();
-                let gpr = asm.meta.region_size / asm.meta.granule_size;
                 let dirty_probe = [0u64];
                 let decision = compute_resume_plan(
                     &loaded,
@@ -3104,15 +3096,15 @@ fn sim_assemble_for_daemon_and_resume_candidates() {
                     old_m.state == MemberState::Failed,
                     old_m.parity_epoch(),
                     Some(&dirty_probe),
-                    gpr,
+                    asm.meta.region_size,
                 );
                 let expected_decision = if !loaded.clean_pause {
                     RebuildResumeDecision::RecomputeRegionsThenResume {
                         regions: vec![0],
-                        cursor_granule: loaded.cursor_granule,
+                        cursor_bytes: loaded.cursor_bytes,
                     }
                 } else {
-                    RebuildResumeDecision::ResumeAt(loaded.cursor_granule)
+                    RebuildResumeDecision::ResumeAt(loaded.cursor_bytes)
                 };
                 assert_eq!(decision, expected_decision);
                 rebuild_state_resumes_verified += 1;
@@ -3200,7 +3192,6 @@ fn local_corrupt_zero_byte_config_img_refused_when_foreign_disallowed() {
         config_placement: ConfigPlacement::OnDisk,
         array_guid: PoolGuid::try_from(pool_guid).unwrap(),
         array_name: PoolName::new("corruptpool").unwrap(),
-        granule_size: 4096,
         region_size: 65536,
         io_align: DEFAULT_IO_ALIGN,
         members: vec![
@@ -3309,7 +3300,6 @@ fn phase2_open_pool_locked_failure_rolls_back_newly_created_config_img() {
         config_placement: ConfigPlacement::OnDisk,
         array_guid: PoolGuid::try_from(pool_guid).unwrap(),
         array_name: PoolName::new("rollbackpool").unwrap(),
-        granule_size: 4096,
         region_size: 65536,
         io_align: DEFAULT_IO_ALIGN,
         members: vec![
@@ -3473,7 +3463,6 @@ fn assemble_allows_committed_failed_data_without_allow_degraded_and_rejects_abse
         config_placement: ConfigPlacement::OnDisk,
         array_guid: pool_guid,
         array_name: PoolName::new("faildata").unwrap(),
-        granule_size: 4096,
         region_size: 65536,
         io_align: DEFAULT_IO_ALIGN,
         members: vec![

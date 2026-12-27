@@ -102,7 +102,6 @@ fn plan_remove(
         .map(|m| m.usable_bytes)
         .collect();
     let layout = ArrayLayout::new(
-        view.meta.granule_size,
         view.meta.region_size,
         data_after as u32,
         parity_after as u32,

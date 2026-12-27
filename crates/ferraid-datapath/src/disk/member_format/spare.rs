@@ -188,7 +188,7 @@ pub fn prepare_spare_disk(
             });
         }
         // Resuming an interrupted rebuild MUST NEVER silently reformat the
-        // spare (doing so would destroy granules 0..start_granule).
+        // spare (doing so would destroy bytes 0..start_bytes).
         if spec.resuming {
             bail!(
                 "resumed spare {} does not carry expected GPT payload partition {:?} \

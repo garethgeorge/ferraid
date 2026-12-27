@@ -29,11 +29,11 @@ use ferraid_test::workload::{self, WorkloadConfig};
 /// refuses to make a filesystem smaller than 300 MB).
 const FS_DISK_MB: u64 = 400;
 /// Size for a data disk exercised only at the device level (raw markers). Kept
-/// small so rebuild/scrub over its granules is quick.
+/// small so rebuild/scrub over its data is quick.
 const RAW_DISK_MB: u64 = 64;
-/// Marker offset — granule-aligned (64 KiB granule), inside region 0.
+/// Marker offset — 4 KiB-aligned, inside region 0.
 const MARK_OFF: u64 = 8 * 1024 * 1024;
-/// Marker length — 2 whole 64 KiB granules.
+/// Marker length — 128 KiB.
 const MARK_LEN: usize = 128 * 1024;
 
 /// A modest workload (few small files) — fast, and well within a 64 MiB fs.
@@ -123,9 +123,9 @@ fn degraded_scrub_read_and_rebuild() {
             snap.stats.degraded_reads
         );
         assert!(
-            snap.stats.reconstructed_granules >= 1,
-            "expected reconstructed granules, got {}",
-            snap.stats.reconstructed_granules
+            snap.stats.reconstructed_bytes >= 1,
+            "expected reconstructed bytes, got {}",
+            snap.stats.reconstructed_bytes
         );
     }
 
@@ -138,7 +138,7 @@ fn degraded_scrub_read_and_rebuild() {
     // stripe codeword-consistent (nothing for it to rewrite).
     let summary = handle.scrub().expect("scrub");
     let report = summary.scrub_report().unwrap();
-    assert!(report.progress.total > 0, "scrub covered no granules");
+    assert!(report.progress.total > 0, "scrub covered no bytes");
     assert_eq!(
         report.repaired_parity, 0,
         "scrub after rebuild must find the array consistent, got {summary:?}"

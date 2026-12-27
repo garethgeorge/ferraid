@@ -55,7 +55,7 @@ use rand_chacha::ChaCha8Rng;
 
 const PAGE: u64 = PAGE_SIZE as u64;
 const CONFIG_DEV_BYTES: u64 = 2 * PAGE;
-const GRANULE: u64 = 4096;
+const STEP: u64 = 4096;
 const REGION: u64 = 16384;
 
 type SimCore = ArrayCore<SimDev>;
@@ -79,12 +79,11 @@ async fn verify_all_against_oracle(
     core: &SimCore,
     data_lens: &[u64],
     oracle: &[Vec<u8>],
-    granule: u64,
 ) -> Result<(), String> {
     for (v, &vlen) in data_lens.iter().enumerate() {
         let mut off = 0u64;
         while off < vlen {
-            let chunk = granule.min(vlen - off) as usize;
+            let chunk = STEP.min(vlen - off) as usize;
             let mut buf = AlignedBuf::new(chunk);
             core.read(v, off, &mut buf)
                 .await
@@ -124,7 +123,6 @@ struct GptRig {
     array_guid: PoolGuid,
     data_lens: Vec<u64>,
     parity_len: u64,
-    granule_size: u64,
     region_size: u64,
     region_count: u64,
     data_devs: Vec<SimDev>,
@@ -145,16 +143,10 @@ impl GptRig {
         seed: u64,
         data_lens: &[u64],
         n_parity: usize,
-        granule_size: u64,
         region_size: u64,
     ) -> Self {
-        let layout = ArrayLayout::new(
-            granule_size,
-            region_size,
-            data_lens.len() as u32,
-            n_parity as u32,
-        )
-        .expect("valid layout");
+        let layout = ArrayLayout::new(region_size, data_lens.len() as u32, n_parity as u32)
+            .expect("valid layout");
         let parity_len = layout.required_parity_len_aligned(data_lens.iter().copied(), 4096);
         let region_count = parity_len.div_ceil(region_size).max(1);
         let array_guid = make_pool_guid(0xAA, 0, seed);
@@ -222,7 +214,6 @@ impl GptRig {
             config_placement: ConfigPlacement::OnDisk,
             array_guid,
             array_name: PoolName::new(format!("epoch-pool-{seed:x}")).expect("valid pool name"),
-            granule_size,
             region_size,
             io_align: DEFAULT_IO_ALIGN,
             members,
@@ -272,7 +263,6 @@ impl GptRig {
             array_guid,
             data_lens: data_lens.to_vec(),
             parity_len,
-            granule_size,
             region_size,
             region_count,
             data_devs,
@@ -290,7 +280,6 @@ impl GptRig {
 
     fn layout(&self) -> ArrayLayout {
         ArrayLayout::new(
-            self.granule_size,
             self.region_size,
             self.data_lens.len() as u32,
             self.parity_payloads.len() as u32,
@@ -384,7 +373,6 @@ impl GptRig {
             &self.data_devs,
             &self.parity_payloads,
             &self.data_lens,
-            self.granule_size,
             self.parity_len,
             live_parity,
         )
@@ -394,9 +382,8 @@ impl GptRig {
         let c = core.clone();
         let dl = self.data_lens.clone();
         let oracle = self.oracle.clone();
-        let g = self.granule_size;
         drive(ex, async move {
-            verify_all_against_oracle(&c, &dl, &oracle, g).await
+            verify_all_against_oracle(&c, &dl, &oracle).await
         })
         .expect("all data vdevs must match oracle");
     }
@@ -414,7 +401,7 @@ fn p1_rw_degraded_boot_fences_stale_parity_and_rebuilds() {
     let mut rng: ChaCha8Rng = substream(seed, "workload");
     let data_lens = [64 * 1024u64, 48 * 1024u64];
 
-    let mut rig = GptRig::build(&mut ex, seed, &data_lens, 1, GRANULE, REGION);
+    let mut rig = GptRig::build(&mut ex, seed, &data_lens, 1, REGION);
     let p0_guid = rig.parity_guids[0];
 
     // Step 1: Healthy P=1 boot, land initial writes, clean shutdown.
@@ -606,7 +593,7 @@ fn p1_rw_degraded_boot_fences_stale_parity_and_rebuilds() {
 
     loop {
         let c = rebuild_core.clone();
-        let r = drive(&mut ex, async move { c.rebuild_step(2).await }).unwrap();
+        let r = drive(&mut ex, async move { c.rebuild_step(2 * STEP).await }).unwrap();
         if r.progress.done {
             break;
         }
@@ -668,7 +655,7 @@ fn p1_read_only_degraded_boot_preserves_epoch_zero_and_needs_zero_resync() {
     let mut rng: ChaCha8Rng = substream(seed, "ro-workload");
     let data_lens = [64 * 1024u64, 64 * 1024u64];
 
-    let mut rig = GptRig::build(&mut ex, seed, &data_lens, 1, GRANULE, REGION);
+    let mut rig = GptRig::build(&mut ex, seed, &data_lens, 1, REGION);
     let p0_guid = rig.parity_guids[0];
 
     // Healthy boot, write data, settle cleanly.
@@ -775,8 +762,8 @@ fn p1_read_only_degraded_boot_preserves_epoch_zero_and_needs_zero_resync() {
     );
     assert_eq!(rec.progress.total, 0, "zero regions should require resync");
     assert_eq!(
-        rec.granules_rewritten, 0,
-        "zero granules should be rewritten on replug after --read-only"
+        rec.bytes_rewritten, 0,
+        "zero bytes should be rewritten on replug after --read-only"
     );
 
     rig.verify_all(&mut ex, &core);
@@ -803,7 +790,7 @@ fn foreign_import_epoch_bump_invalidates_prior_clean_intent_headers() {
         let mut rng: ChaCha8Rng = substream(seed, "foreign-workload");
         let data_lens = vec![48 * 1024u64; n_data];
 
-        let mut rig = GptRig::build(&mut ex, seed, &data_lens, n_parity, GRANULE, REGION);
+        let mut rig = GptRig::build(&mut ex, seed, &data_lens, n_parity, REGION);
 
         // Initial healthy writes + clean shutdown (all parity IntentLogs clean at epoch 0).
         {
@@ -942,7 +929,7 @@ fn foreign_import_epoch_bump_invalidates_prior_clean_intent_headers() {
         };
         assert!(!rec.was_clean, "epoch-bumped import must force full resync");
         assert_eq!(rec.progress.total, rig.region_count);
-        assert!(rec.granules_rewritten > 0);
+        assert!(rec.bytes_rewritten > 0);
         {
             let c = core.clone();
             drive(&mut ex, async move { c.settle().await }).unwrap();
@@ -996,11 +983,11 @@ fn run_matrix_seed(seed: u64, n_parity: usize) {
     let mut data_lens = Vec::with_capacity(n_data);
     data_lens.push(max_len);
     for _ in 1..n_data {
-        let granules = rng.random_range(1..=(max_len / GRANULE));
-        data_lens.push(granules * GRANULE);
+        let blocks = rng.random_range(1..=(max_len / STEP));
+        data_lens.push(blocks * STEP);
     }
 
-    let mut rig = GptRig::build(&mut ex, seed, &data_lens, n_parity, GRANULE, REGION);
+    let mut rig = GptRig::build(&mut ex, seed, &data_lens, n_parity, REGION);
 
     // Phase 1: Initial healthy writes + clean shutdown.
     {
@@ -1008,11 +995,11 @@ fn run_matrix_seed(seed: u64, n_parity: usize) {
         let init_ops: usize = rng.random_range(2..=8);
         for _ in 0..init_ops {
             let v = rng.random_range(0..n_data);
-            let max_g = (data_lens[v] / GRANULE) as usize;
+            let max_g = (data_lens[v] / STEP) as usize;
             let g_start = rng.random_range(0..max_g);
             let g_cnt = rng.random_range(1..=(max_g - g_start).min(3));
-            let off = (g_start as u64) * GRANULE;
-            let len = g_cnt * (GRANULE as usize);
+            let off = (g_start as u64) * STEP;
+            let len = g_cnt * (STEP as usize);
             let buf = make_buf(len, &mut rng);
             rig.write_and_record(&mut ex, &core, v, off, buf);
         }
@@ -1065,7 +1052,7 @@ fn run_matrix_seed(seed: u64, n_parity: usize) {
             drive(&mut ex, async move { c.recover().await }).unwrap()
         };
         assert!(rec.was_clean);
-        assert_eq!(rec.granules_rewritten, 0);
+        assert_eq!(rec.bytes_rewritten, 0);
     }
 
     // Phase 3: Degraded R/W boot with `absent_indices` detached -> fence ONLY absent parity!
@@ -1130,11 +1117,11 @@ fn run_matrix_seed(seed: u64, n_parity: usize) {
         let absent_ops: usize = rng.random_range(1..=6);
         for _ in 0..absent_ops {
             let v = rng.random_range(0..n_data);
-            let max_g = (data_lens[v] / GRANULE) as usize;
+            let max_g = (data_lens[v] / STEP) as usize;
             let g_start = rng.random_range(0..max_g);
             let g_cnt = rng.random_range(1..=(max_g - g_start).min(3));
-            let off = (g_start as u64) * GRANULE;
-            let len = g_cnt * (GRANULE as usize);
+            let off = (g_start as u64) * STEP;
+            let len = g_cnt * (STEP as usize);
             let prev = rig.oracle[v][off as usize..off as usize + len].to_vec();
             let buf = make_distinct_buf(&prev, &mut rng);
             rig.write_and_record(&mut ex, &deg_core, v, off, buf);
@@ -1222,7 +1209,7 @@ fn run_matrix_seed(seed: u64, n_parity: usize) {
         .unwrap();
         loop {
             let c = core.clone();
-            let r = drive(&mut ex, async move { c.rebuild_step(4).await }).unwrap();
+            let r = drive(&mut ex, async move { c.rebuild_step(4 * STEP).await }).unwrap();
             if r.progress.done {
                 break;
             }

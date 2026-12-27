@@ -17,12 +17,12 @@ use ferraid_sim::testkit::{
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, sim_test_seed, substream};
 use rand::Rng;
 
-const GRANULE: u64 = 8 * 1024;
+const CHUNK: u64 = 8 * 1024;
 const REGION: u64 = 32 * 1024;
 const UUID: [u8; 16] = [0x33; 16];
 
 fn params() -> RigParams {
-    RigParams::new(GRANULE, REGION, UUID)
+    RigParams::new(REGION, UUID)
 }
 
 fn fill_bytes(seed: u64, tag: &str, len: usize) -> Vec<u8> {
@@ -57,10 +57,10 @@ fn sim_degraded_write_single_missing_zero_parity_reads_and_reconstructs() {
         })
     };
 
-    let b0_init = fill_bytes(master, "d0-init", GRANULE as usize);
-    let b1_init = fill_bytes(master, "d1-init", GRANULE as usize);
-    let b2_init = fill_bytes(master, "d2-init", GRANULE as usize);
-    let b0_deg = fill_bytes(master, "d0-deg", GRANULE as usize);
+    let b0_init = fill_bytes(master, "d0-init", CHUNK as usize);
+    let b1_init = fill_bytes(master, "d1-init", CHUNK as usize);
+    let b2_init = fill_bytes(master, "d2-init", CHUNK as usize);
+    let b0_deg = fill_bytes(master, "d0-deg", CHUNK as usize);
 
     {
         let c = rig.core.clone();
@@ -122,8 +122,8 @@ fn sim_degraded_write_single_missing_zero_parity_reads_and_reconstructs() {
         let expect = b0_deg.clone();
         drive(&mut exe, async move {
             let rep = c.recover().await.unwrap();
-            assert_eq!(rep.unrecoverable_granules, 0);
-            let mut got = AlignedBuf::new(GRANULE as usize);
+            assert_eq!(rep.unrecoverable_bytes, 0);
+            let mut got = AlignedBuf::new(CHUNK as usize);
             c.read(0, 0, &mut got).await.unwrap();
             assert_eq!(got.as_slice(), expect.as_slice());
         });
@@ -164,10 +164,10 @@ fn sim_degraded_write_multi_missing_and_transient_parity_rollback() {
     };
 
     let init: Vec<Vec<u8>> = (0..4)
-        .map(|i| fill_bytes(master, &format!("init-{i}"), GRANULE as usize))
+        .map(|i| fill_bytes(master, &format!("init-{i}"), CHUNK as usize))
         .collect();
-    let d0_new = fill_bytes(master, "d0-new", GRANULE as usize);
-    let d0_abort = fill_bytes(master, "d0-abort", GRANULE as usize);
+    let d0_new = fill_bytes(master, "d0-new", CHUNK as usize);
+    let d0_abort = fill_bytes(master, "d0-abort", CHUNK as usize);
 
     {
         let c = rig.core.clone();
@@ -220,7 +220,7 @@ fn sim_degraded_write_multi_missing_and_transient_parity_rollback() {
             let wb = to_aligned(&w);
             c.write(0, 0, &wb).await.unwrap();
             let rep = c.recover().await.unwrap();
-            assert_eq!(rep.unrecoverable_granules, 0);
+            assert_eq!(rep.unrecoverable_bytes, 0);
             c.settle().await.unwrap();
         });
     }
@@ -229,7 +229,7 @@ fn sim_degraded_write_multi_missing_and_transient_parity_rollback() {
     // 1. Degraded write to `Data(0)` reconstructs `Data(1)` from `D2, D3, P, Q`,
     //    writes `P', Q'`, and leaves `Data(1)` intact!
     rig.core.fail_disk(DiskRef::Data(1));
-    let d0_v2 = fill_bytes(master, "d0-v2", GRANULE as usize);
+    let d0_v2 = fill_bytes(master, "d0-v2", CHUNK as usize);
     {
         let c = rig.core.clone();
         let w = d0_v2.clone();
@@ -240,8 +240,8 @@ fn sim_degraded_write_multi_missing_and_transient_parity_rollback() {
                 .await
                 .expect("missing_data==2 degraded write");
             c.flush(0).await.expect("missing_data==2 degraded flush");
-            let mut r0 = AlignedBuf::new(GRANULE as usize);
-            let mut r1 = AlignedBuf::new(GRANULE as usize);
+            let mut r0 = AlignedBuf::new(CHUNK as usize);
+            let mut r1 = AlignedBuf::new(CHUNK as usize);
             c.read(0, 0, &mut r0).await.unwrap();
             c.read(1, 0, &mut r1).await.unwrap();
             assert_eq!(r0.as_slice(), w.as_slice());
@@ -267,8 +267,8 @@ fn sim_degraded_write_multi_missing_and_transient_parity_rollback() {
                     ..
                 })
             ));
-            let mut r0 = AlignedBuf::new(GRANULE as usize);
-            let mut r1 = AlignedBuf::new(GRANULE as usize);
+            let mut r0 = AlignedBuf::new(CHUNK as usize);
+            let mut r1 = AlignedBuf::new(CHUNK as usize);
             c.read(0, 0, &mut r0).await.unwrap();
             c.read(1, 0, &mut r1).await.unwrap();
             assert_eq!(
@@ -299,11 +299,11 @@ fn sim_degraded_write_rebuilding_data_parity_first_and_p_healthy_q_rebuilding() 
         })
     };
 
-    let init0 = fill_bytes(master, "r-init0", GRANULE as usize);
-    let init1 = fill_bytes(master, "r-init1", GRANULE as usize);
-    let w_fail_p = fill_bytes(master, "r-fail-p", GRANULE as usize);
-    let w_ok = fill_bytes(master, "r-ok", GRANULE as usize);
-    let w_fail_sp = fill_bytes(master, "r-fail-sp", GRANULE as usize);
+    let init0 = fill_bytes(master, "r-init0", CHUNK as usize);
+    let init1 = fill_bytes(master, "r-init1", CHUNK as usize);
+    let w_fail_p = fill_bytes(master, "r-fail-p", CHUNK as usize);
+    let w_ok = fill_bytes(master, "r-ok", CHUNK as usize);
+    let w_fail_sp = fill_bytes(master, "r-fail-sp", CHUNK as usize);
 
     {
         let c = rig.core.clone();
@@ -324,7 +324,10 @@ fn sim_degraded_write_rebuilding_data_parity_first_and_p_healthy_q_rebuilding() 
         .unwrap();
     {
         let c = rig.core.clone();
-        drive(&mut exe, async move { c.rebuild_step(2).await.unwrap() });
+        drive(
+            &mut exe,
+            async move { c.rebuild_step(2 * CHUNK).await.unwrap() },
+        );
     }
     let sp0_writes_before = metrics_for(&rig.core, DiskRef::Data(0)).dev_writes;
 
@@ -366,7 +369,7 @@ fn sim_degraded_write_rebuilding_data_parity_first_and_p_healthy_q_rebuilding() 
         });
     }
     assert_eq!(
-        &sp0.durable_snapshot()[..GRANULE as usize],
+        &sp0.durable_snapshot()[..CHUNK as usize],
         w_ok.as_slice(),
         "successful write on Rebuilding data spare must mirror bytes to spare"
     );
@@ -382,7 +385,7 @@ fn sim_degraded_write_rebuilding_data_parity_first_and_p_healthy_q_rebuilding() 
             c.write(0, 0, &wb)
                 .await
                 .expect("write must succeed via parity when post-parity spare write fails");
-            let mut got = AlignedBuf::new(GRANULE as usize);
+            let mut got = AlignedBuf::new(CHUNK as usize);
             c.read(0, 0, &mut got).await.unwrap();
             assert_eq!(got.as_slice(), w.as_slice());
         });
@@ -398,7 +401,7 @@ fn sim_degraded_write_rebuilding_data_parity_first_and_p_healthy_q_rebuilding() 
     // while guest write still succeeds via P; flush succeeds while P survives and
     // fails with Dead when P dies fatally!
     rig.core.fail_disk(DiskRef::Parity(1));
-    let pc = pcover(&lens, GRANULE);
+    let pc = pcover(&lens, 512);
     let q_spare = SimDev::new(parity_dev_len(pc, REGION), substream(master, "q-spare"));
     let q_int_dev = SimDev::new(intent_dev_len(pc, REGION), substream(master, "q-int"));
     let q_log = {
@@ -423,7 +426,7 @@ fn sim_degraded_write_rebuilding_data_parity_first_and_p_healthy_q_rebuilding() 
         DiskHealth::Rebuilding
     );
 
-    let w_pq = fill_bytes(master, "r-pq", GRANULE as usize);
+    let w_pq = fill_bytes(master, "r-pq", CHUNK as usize);
     let q_writes_before = metrics_for(&rig.core, DiskRef::Parity(1)).dev_writes;
     {
         let c = rig.core.clone();
@@ -444,7 +447,7 @@ fn sim_degraded_write_rebuilding_data_parity_first_and_p_healthy_q_rebuilding() 
     );
 
     // Fatal write on Rebuilding Q degrades Q while guest write still succeeds via P.
-    let w_p_only = fill_bytes(master, "r-p-only", GRANULE as usize);
+    let w_p_only = fill_bytes(master, "r-p-only", CHUNK as usize);
     q_spare.set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
     {
         let c = rig.core.clone();
@@ -454,7 +457,7 @@ fn sim_degraded_write_rebuilding_data_parity_first_and_p_healthy_q_rebuilding() 
             c.write(0, 0, &wb)
                 .await
                 .expect("fatal write on Rebuilding Q must degrade Q and succeed via P");
-            let mut got = AlignedBuf::new(GRANULE as usize);
+            let mut got = AlignedBuf::new(CHUNK as usize);
             c.read(0, 0, &mut got).await.unwrap();
             assert_eq!(got.as_slice(), w.as_slice());
         });
@@ -489,7 +492,7 @@ fn sim_seamless_healthy_write_and_flush_failover() {
             SimRig::build(master, &l, 1, params()).await.expect("rig1")
         })
     };
-    let w1 = fill_bytes(master, "sf-w1", GRANULE as usize);
+    let w1 = fill_bytes(master, "sf-w1", CHUNK as usize);
     rig1.data[0].set_fault_all(OpKind::Read, FaultAction::ErrIo { transient: false });
     {
         let c = rig1.core.clone();
@@ -500,7 +503,7 @@ fn sim_seamless_healthy_write_and_flush_failover() {
             c.write(0, 0, &wb)
                 .await
                 .expect("fatal RMW read error must seamlessly fail over to degraded write");
-            let mut got = AlignedBuf::new(GRANULE as usize);
+            let mut got = AlignedBuf::new(CHUNK as usize);
             c.read(0, 0, &mut got).await.unwrap();
             assert_eq!(got.as_slice(), w.as_slice());
         });
@@ -517,7 +520,7 @@ fn sim_seamless_healthy_write_and_flush_failover() {
                 .expect("rig2")
         })
     };
-    let w2 = fill_bytes(master, "sf-w2", GRANULE as usize);
+    let w2 = fill_bytes(master, "sf-w2", CHUNK as usize);
     rig2.data[0].push_fault(OpKind::Write, FaultAction::ErrIo { transient: true });
     rig2.data[1].set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
     {
@@ -539,7 +542,7 @@ fn sim_seamless_healthy_write_and_flush_failover() {
             c.write(1, 0, &wb)
                 .await
                 .expect("fatal RMW write error must seamlessly fail over to degraded write");
-            let mut got = AlignedBuf::new(GRANULE as usize);
+            let mut got = AlignedBuf::new(CHUNK as usize);
             c.read(1, 0, &mut got).await.unwrap();
             assert_eq!(got.as_slice(), w.as_slice());
         });
@@ -556,7 +559,7 @@ fn sim_seamless_healthy_write_and_flush_failover() {
                 .expect("rig3")
         })
     };
-    let w3 = fill_bytes(master, "sf-w3", GRANULE as usize);
+    let w3 = fill_bytes(master, "sf-w3", CHUNK as usize);
     {
         let c = rig3.core.clone();
         let w = w3.clone();
@@ -599,7 +602,7 @@ fn sim_seamless_healthy_write_and_flush_failover() {
         let expect = w3.clone();
         drive(&mut exe, async move {
             c.recover().await.unwrap();
-            let mut got = AlignedBuf::new(GRANULE as usize);
+            let mut got = AlignedBuf::new(CHUNK as usize);
             c.read(0, 0, &mut got).await.unwrap();
             assert_eq!(got.as_slice(), expect.as_slice());
         });
@@ -619,9 +622,9 @@ fn sim_read_error_sector_self_healing() {
         })
     };
 
-    let b0 = fill_bytes(master, "sh-b0", GRANULE as usize);
-    let b1 = fill_bytes(master, "sh-b1", GRANULE as usize);
-    let b2 = fill_bytes(master, "sh-b2", GRANULE as usize);
+    let b0 = fill_bytes(master, "sh-b0", CHUNK as usize);
+    let b1 = fill_bytes(master, "sh-b1", CHUNK as usize);
+    let b2 = fill_bytes(master, "sh-b2", CHUNK as usize);
 
     {
         let c = rig.core.clone();
@@ -637,14 +640,14 @@ fn sim_read_error_sector_self_healing() {
 
     // 1. One-shot bad sector on Data(0): reconstruct -> rewrite -> flush -> verify read
     //    succeeds, keeping Data(0) Healthy and recording the read error!
-    rig.data[0].corrupt_durable(0, GRANULE, &mut substream(master, "sh-corrupt-0"));
+    rig.data[0].corrupt_durable(0, CHUNK, &mut substream(master, "sh-corrupt-0"));
     rig.data[0].push_fault(OpKind::Read, FaultAction::ErrIo { transient: false });
     let writes_before = metrics_for(&rig.core, DiskRef::Data(0)).dev_writes;
     {
         let c = rig.core.clone();
         let expect = b0.clone();
         drive(&mut exe, async move {
-            let mut got = AlignedBuf::new(GRANULE as usize);
+            let mut got = AlignedBuf::new(CHUNK as usize);
             c.read(0, 0, &mut got).await.expect("self-healed read");
             assert_eq!(got.as_slice(), expect.as_slice());
         });
@@ -659,7 +662,7 @@ fn sim_read_error_sector_self_healing() {
     assert_eq!(m0.failed, 0);
     assert!(m0.dev_writes > writes_before);
     assert_eq!(
-        &rig.data[0].durable_snapshot()[..GRANULE as usize],
+        &rig.data[0].durable_snapshot()[..CHUNK as usize],
         b0.as_slice(),
         "self-heal rewrite + flush must persist reconstructed bytes onto Data(0)"
     );
@@ -669,7 +672,7 @@ fn sim_read_error_sector_self_healing() {
         let c = rig.core.clone();
         let expect = b0.clone();
         drive(&mut exe, async move {
-            let mut got = AlignedBuf::new(GRANULE as usize);
+            let mut got = AlignedBuf::new(CHUNK as usize);
             c.read(0, 0, &mut got).await.unwrap();
             assert_eq!(got.as_slice(), expect.as_slice());
         });
@@ -687,7 +690,7 @@ fn sim_read_error_sector_self_healing() {
         let c = rig.core.clone();
         let expect = b0.clone();
         drive(&mut exe, async move {
-            let mut got = AlignedBuf::new(GRANULE as usize);
+            let mut got = AlignedBuf::new(CHUNK as usize);
             c.read(0, 0, &mut got)
                 .await
                 .expect("read must still return reconstructed bytes on verify mismatch");
@@ -725,7 +728,7 @@ fn sim_read_error_sector_self_healing() {
         let c = rig2.core.clone();
         let expect = b1.clone();
         drive(&mut exe, async move {
-            let mut got = AlignedBuf::new(GRANULE as usize);
+            let mut got = AlignedBuf::new(CHUNK as usize);
             c.read(1, 0, &mut got)
                 .await
                 .expect("sticky read-only fault must still return reconstructed bytes");
@@ -744,7 +747,7 @@ fn sim_read_error_sector_self_healing() {
     {
         let c = rig2.core.clone();
         drive(&mut exe, async move {
-            let mut got = AlignedBuf::new(GRANULE as usize);
+            let mut got = AlignedBuf::new(CHUNK as usize);
             let err = c.read(0, 0, &mut got).await.unwrap_err();
             assert!(matches!(err, ArrayError::Dev(DevError::Dead)), "{err:?}");
         });
@@ -760,7 +763,7 @@ fn sim_read_error_sector_self_healing() {
 fn sim_data_rebuild_crash_resume_fencing_recomputes_dirty_regions() {
     let seed = sim_test_seed("sim_data_rebuild_crash_resume_fencing_recomputes_dirty_regions");
     let master = seed.get();
-    let lens = vec![64 * 1024; 3]; // 8 granules, 2 regions (4 granules/region)
+    let lens = vec![64 * 1024; 3]; // 8 chunks, 2 regions (4 chunks/region)
     let mut exe = SimExecutor::from_seed(master);
     let rig = {
         let l = lens.clone();
@@ -777,9 +780,9 @@ fn sim_data_rebuild_crash_resume_fencing_recomputes_dirty_regions() {
             c.settle().await.unwrap();
             for (v, sv) in s.iter_mut().enumerate() {
                 for g in 0..8u64 {
-                    let b = fill_bytes(master, &format!("init-{v}-{g}"), GRANULE as usize);
-                    let off = g * GRANULE;
-                    sv[off as usize..off as usize + GRANULE as usize].copy_from_slice(b.as_slice());
+                    let b = fill_bytes(master, &format!("init-{v}-{g}"), CHUNK as usize);
+                    let off = g * CHUNK;
+                    sv[off as usize..off as usize + CHUNK as usize].copy_from_slice(b.as_slice());
                     write_full(&c, v, off, &b).await;
                 }
             }
@@ -788,13 +791,13 @@ fn sim_data_rebuild_crash_resume_fencing_recomputes_dirty_regions() {
         });
     }
 
-    // Fail Data(0), start rebuild onto `sp0`, advance to checkpoint granule 5 (region 1), flush `sp0`.
+    // Fail Data(0), start rebuild onto `sp0`, advance to checkpoint 5*STEP (region 1), flush `sp0`.
     rig.core.fail_disk(DiskRef::Data(0));
     let sp0 = SimDev::new(lens[0], substream(master, "fence-sp0"));
     rig.core
         .replace_disk(DiskRef::Data(0), sp0.clone(), None)
         .unwrap();
-    let ckpt = 5u64;
+    let ckpt = 5 * CHUNK;
     {
         let c = rig.core.clone();
         let sp = sp0.clone();
@@ -813,32 +816,32 @@ fn sim_data_rebuild_crash_resume_fencing_recomputes_dirty_regions() {
         new_part_uuid: PayloadPartUuid::from_bytes([0x22; 16]).unwrap(),
         new_meta_part_uuid: None,
         new_intent_part_uuid: None,
-        cursor_granule: ckpt,
+        cursor_bytes: ckpt,
         parity_epoch: 0,
     };
 
-    // Issue a live degraded write to Rebuilding Data(0) in region 0 (granule 1 < ckpt!).
+    // Issue a live degraded write to Rebuilding Data(0) in region 0 (offset STEP < ckpt!).
     // Parity lands durably with region 0 marked dirty, while `sp0`'s volatile
     // write is lost on the simulated power cut!
-    let updated_g1 = fill_bytes(master, "updated-g1", GRANULE as usize);
-    shadow[0][GRANULE as usize..2 * GRANULE as usize].copy_from_slice(updated_g1.as_slice());
+    let updated_g1 = fill_bytes(master, "updated-g1", CHUNK as usize);
+    shadow[0][CHUNK as usize..2 * CHUNK as usize].copy_from_slice(updated_g1.as_slice());
     {
         let c = rig.core.clone();
         let p0 = rig.parity[0].clone();
         let w = updated_g1.clone();
         drive(&mut exe, async move {
             let wb = to_aligned(&w);
-            c.write(0, GRANULE, &wb).await.unwrap();
+            c.write(0, CHUNK, &wb).await.unwrap();
             p0.flush().await.unwrap();
         });
     }
-    // Simulate unclean crash: spare loses volatile write to granule 1; parity kept it.
+    // Simulate unclean crash: spare loses volatile write; parity kept it.
     sp0.power_cut_deterministic(|_| false);
     power_cut_all(&rig);
     assert_ne!(
-        &sp0.durable_snapshot()[GRANULE as usize..2 * GRANULE as usize],
+        &sp0.durable_snapshot()[CHUNK as usize..2 * CHUNK as usize],
         updated_g1.as_slice(),
-        "precondition: spare lost volatile update below cursor_granule"
+        "precondition: spare lost volatile update below cursor_bytes"
     );
 
     // Reboot: Data(0) is Failed, read `boot_dirty_regions` BEFORE recovery, fence resume plan!
@@ -867,13 +870,13 @@ fn sim_data_rebuild_crash_resume_fencing_recomputes_dirty_regions() {
         true,
         0,
         Some(&boot_dirty),
-        REGION / GRANULE,
+        REGION,
     );
     assert_eq!(
         decision,
         RebuildResumeDecision::RecomputeRegionsThenResume {
             regions: vec![0],
-            cursor_granule: ckpt,
+            cursor_bytes: ckpt,
         }
     );
 
@@ -886,12 +889,12 @@ fn sim_data_rebuild_crash_resume_fencing_recomputes_dirty_regions() {
             c.replace_disk_at_cursor(DiskRef::Data(0), sp, None, ckpt)
                 .unwrap();
             c.rebuild_regions(&[0]).await.unwrap();
-            let done = c.rebuild_step(64).await.unwrap();
+            let done = c.rebuild_step(64 * CHUNK).await.unwrap();
             assert!(done.progress.done);
             c.settle().await.unwrap();
-            let ver = c.verify_step(64).await.unwrap();
+            let ver = c.verify_step(64 * CHUNK).await.unwrap();
             assert!(ver.progress.done);
-            assert_eq!(ver.mismatched_granules, 0);
+            assert_eq!(ver.mismatched_bytes, 0);
         });
     }
 
@@ -901,7 +904,7 @@ fn sim_data_rebuild_crash_resume_fencing_recomputes_dirty_regions() {
         "fenced data rebuild must recompute dirty region 0 onto spare and match full shadow"
     );
     let slices: Vec<&[u8]> = shadow.iter().map(Vec::as_slice).collect();
-    check_parity_against_images(&slices, &rig.parity, 512, 1, GRANULE, None)
+    check_parity_against_images(&slices, &rig.parity, 512, 1, None)
         .expect("parity consistent with shadow after fenced data rebuild");
 }
 
@@ -936,11 +939,11 @@ fn sim_degraded_write_single_missing_transient_parity_partial_rollback_and_fallb
     let lens = vec![64 * 1024, 64 * 1024]; // N = 2, P = 2
     let mut exe = SimExecutor::from_seed(master);
 
-    let b0 = fill_bytes(master, "p-old-d0", GRANULE as usize);
-    let b1 = fill_bytes(master, "p-old-d1", GRANULE as usize);
-    let b0_new = fill_bytes(master, "p-new-d0", GRANULE as usize);
+    let b0 = fill_bytes(master, "p-old-d0", CHUNK as usize);
+    let b1 = fill_bytes(master, "p-old-d1", CHUNK as usize);
+    let b0_new = fill_bytes(master, "p-new-d0", CHUNK as usize);
 
-    // Path A: Rebuilding Data(0) (granule 0 already holds b0), P & Q Healthy.
+    // Path A: Rebuilding Data(0) (chunk 0 already holds b0), P & Q Healthy.
     // Guest writes `b0_new` to Data(0); P writes NEW, Q fails transiently.
     // Rollback must read Q, restore P to OLD, and after rebuild promotes
     // Data(0) to Healthy (no crash!), verify == 0 and failing Data(1)
@@ -955,7 +958,7 @@ fn sim_degraded_write_single_missing_transient_parity_partial_rollback_and_fallb
     {
         let c = rig_a.core.clone();
         drive(&mut exe, async move {
-            let rep = c.rebuild_step(1).await.unwrap();
+            let rep = c.rebuild_step(CHUNK).await.unwrap();
             assert!(!rep.progress.done);
         });
     }
@@ -978,23 +981,23 @@ fn sim_degraded_write_single_missing_transient_parity_partial_rollback_and_fallb
                 })
             ));
             // Finish rebuild without crashing: Data(0) promotes Healthy!
-            let done = c.rebuild_step(64).await.unwrap();
+            let done = c.rebuild_step(64 * CHUNK).await.unwrap();
             assert!(done.progress.done);
             assert_eq!(health_for(&c, DiskRef::Data(0)), DiskHealth::Healthy);
             assert_eq!(health_for(&c, DiskRef::Parity(0)), DiskHealth::Healthy);
             assert_eq!(health_for(&c, DiskRef::Parity(1)), DiskHealth::Healthy);
 
-            let ver = c.verify_step(64).await.unwrap();
+            let ver = c.verify_step(64 * CHUNK).await.unwrap();
             assert!(ver.progress.done);
             assert_eq!(
-                ver.mismatched_granules, 0,
+                ver.mismatched_bytes, 0,
                 "Path A: rollback from Q must restore P to OLD so promoted Data(0) matches P and Q"
             );
 
             // Fail Data(1) and Q so Data(1) is reconstructed strictly from Data(0) + P.
             c.fail_disk(DiskRef::Data(1));
             c.fail_disk(DiskRef::Parity(1));
-            let mut got_d1 = AlignedBuf::new(GRANULE as usize);
+            let mut got_d1 = AlignedBuf::new(CHUNK as usize);
             c.read(1, 0, &mut got_d1).await.unwrap();
             assert_eq!(got_d1.as_slice(), expect_d1.as_slice());
         });
@@ -1023,8 +1026,8 @@ fn sim_degraded_write_single_missing_transient_parity_partial_rollback_and_fallb
             ));
             // Now Data(1) fails online without any crash -> missing_data == 2.
             c.fail_disk(DiskRef::Data(1));
-            let mut got_d1 = AlignedBuf::new(GRANULE as usize);
-            let mut got_d0 = AlignedBuf::new(GRANULE as usize);
+            let mut got_d1 = AlignedBuf::new(CHUNK as usize);
+            let mut got_d0 = AlignedBuf::new(CHUNK as usize);
             c.read(1, 0, &mut got_d1).await.unwrap();
             c.read(0, 0, &mut got_d0).await.unwrap();
             assert_eq!(
@@ -1053,7 +1056,7 @@ fn sim_degraded_write_single_missing_transient_parity_partial_rollback_and_fallb
     {
         let c = rig_c.core.clone();
         drive(&mut exe, async move {
-            let _ = c.rebuild_step(1).await.unwrap();
+            let _ = c.rebuild_step(CHUNK).await.unwrap();
         });
     }
     rig_c.parity[1].push_fault(OpKind::Write, FaultAction::ErrIo { transient: true });
@@ -1078,17 +1081,17 @@ fn sim_degraded_write_single_missing_transient_parity_partial_rollback_and_fallb
                 "Path C: written P must be marked Failed when rollback read on healthy Q fails"
             );
             assert_eq!(health_for(&c, DiskRef::Parity(1)), DiskHealth::Healthy);
-            let done = c.rebuild_step(64).await.unwrap();
+            let done = c.rebuild_step(64 * CHUNK).await.unwrap();
             assert!(done.progress.done);
             assert_eq!(health_for(&c, DiskRef::Data(0)), DiskHealth::Healthy);
 
             // Prove promoted Data(0) and surviving healthy Q both agree on OLD:
             // read Data(0) directly == b0, and fail Data(1) to reconstruct b1 via Data(0) + Q.
-            let mut got_d0 = AlignedBuf::new(GRANULE as usize);
+            let mut got_d0 = AlignedBuf::new(CHUNK as usize);
             c.read(0, 0, &mut got_d0).await.unwrap();
             assert_eq!(got_d0.as_slice(), expect_d0.as_slice());
             c.fail_disk(DiskRef::Data(1));
-            let mut got_d1 = AlignedBuf::new(GRANULE as usize);
+            let mut got_d1 = AlignedBuf::new(CHUNK as usize);
             c.read(1, 0, &mut got_d1).await.unwrap();
             assert_eq!(got_d1.as_slice(), expect_d1.as_slice());
         });
@@ -1140,7 +1143,7 @@ fn sim_degraded_write_single_missing_transient_parity_partial_rollback_and_fallb
                 DiskHealth::Failed,
                 "Path D1: unwritten Rebuilding Q must be marked Failed against NEW P"
             );
-            let mut got = AlignedBuf::new(GRANULE as usize);
+            let mut got = AlignedBuf::new(CHUNK as usize);
             c.read(0, 0, &mut got).await.unwrap();
             assert_eq!(got.as_slice(), w.as_slice());
         });
@@ -1160,7 +1163,7 @@ fn sim_degraded_write_single_missing_transient_parity_partial_rollback_and_fallb
     {
         let c = rig_d2.core.clone();
         drive(&mut exe, async move {
-            let _ = c.rebuild_step(1).await.unwrap();
+            let _ = c.rebuild_step(CHUNK).await.unwrap();
         });
     }
     rig_d2.parity[1].push_fault(OpKind::Write, FaultAction::ErrIo { transient: true });
@@ -1185,7 +1188,7 @@ fn sim_degraded_write_single_missing_transient_parity_partial_rollback_and_fallb
                 DiskHealth::Failed,
                 "Path D2: Rebuilding D0 spare must be marked Failed so it cannot promote stale OLD against NEW P"
             );
-            let mut got = AlignedBuf::new(GRANULE as usize);
+            let mut got = AlignedBuf::new(CHUNK as usize);
             c.read(0, 0, &mut got).await.unwrap();
             assert_eq!(got.as_slice(), w.as_slice());
         });
@@ -1205,8 +1208,8 @@ fn sim_read_only_fatal_read_never_writes_and_preserves_read_error() {
         })
     };
 
-    let b0 = fill_bytes(master, "ro-d0", GRANULE as usize);
-    let b1 = fill_bytes(master, "ro-d1", GRANULE as usize);
+    let b0 = fill_bytes(master, "ro-d0", CHUNK as usize);
+    let b1 = fill_bytes(master, "ro-d1", CHUNK as usize);
     {
         let c = rig.core.clone();
         let (a, b) = (b0.clone(), b1.clone());
@@ -1229,7 +1232,7 @@ fn sim_read_only_fatal_read_never_writes_and_preserves_read_error() {
         let c = rig.core.clone();
         let expect = b1.clone();
         drive(&mut exe, async move {
-            let mut got = AlignedBuf::new(GRANULE as usize);
+            let mut got = AlignedBuf::new(CHUNK as usize);
             c.read(1, 0, &mut got)
                 .await
                 .expect("read-only fatal read must still reconstruct from parity");

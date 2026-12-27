@@ -1585,7 +1585,6 @@ mod tests {
             config_placement: ConfigPlacement::OnDisk,
             array_guid: pool_guid(0xAA),
             array_name: pool_name("tank"),
-            granule_size: 4096,
             region_size: 16384,
             io_align: DEFAULT_IO_ALIGN,
             members: vec![

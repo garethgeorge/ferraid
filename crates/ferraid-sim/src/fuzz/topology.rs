@@ -77,15 +77,15 @@ fn topo_add_data_disk(
     let align = pool_au as u64;
     let raise_pcover = trng.random_bool(0.65);
     let new_len = if raise_pcover {
-        let extra_g = if old_pcover >= 12 * h.geo.granule {
+        let extra_g = if old_pcover >= 12 * h.geo.step_unit {
             1u64
         } else {
             trng.random_range(1..=2u64)
         };
-        ferraid_core::layout::align_up(old_pcover, align) + extra_g * h.geo.granule
+        ferraid_core::layout::align_up(old_pcover, align) + extra_g * h.geo.step_unit
     } else {
         let gc = trng.random_range(1..=3u64);
-        ((gc * h.geo.granule) / align) * align
+        ((gc * h.geo.step_unit) / align) * align
     };
 
     let new_dev = SimDev::with_atomic_unit(
@@ -367,7 +367,7 @@ fn topo_replace_with_larger_spare(
     let seed = h.seed;
     let i = trng.random_range(0..h.geo.data_lens.len());
     let orig_len = h.geo.data_lens[i];
-    let extra = h.geo.granule * trng.random_range(1..=4u64);
+    let extra = h.geo.step_unit * trng.random_range(1..=4u64);
     let target = DiskRef::Data(i as u32);
 
     h.rig.data[i].kill();
@@ -389,11 +389,15 @@ fn topo_replace_with_larger_spare(
     h.rig.data[i] = spare;
 
     let core = h.rig.core.clone();
+    let step_bytes = 8 * h.geo.step_unit;
     if core.rebuild_report().is_some() {
         h.drive(
             async move {
                 loop {
-                    let p = core.rebuild_step(8).await.map_err(|e| e.to_string())?;
+                    let p = core
+                        .rebuild_step(step_bytes)
+                        .await
+                        .map_err(|e| e.to_string())?;
                     if p.progress.done {
                         return Ok::<_, String>(());
                     }

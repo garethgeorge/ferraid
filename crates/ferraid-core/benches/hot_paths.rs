@@ -45,7 +45,7 @@ fn bench_parity(c: &mut Criterion) {
         });
 
         // encode_delta at several sizes: the RMW parity primitive. Scaling here
-        // tracks WRITE size (the delta length), never the granule size.
+        // tracks WRITE size (the delta length).
         let slot0 = DataSlot::new(0).unwrap();
         for &sz in &[K4, K64, K256] {
             let (code, _d, mut pdelta) = parity_fixture(nd, np, sz);
@@ -193,28 +193,28 @@ fn bench_array_read(c: &mut Criterion) {
 fn bench_sweep_step(c: &mut Criterion) {
     let mut g = c.benchmark_group("sweep_step");
     for &(nd, np, tag) in GEOMS {
-        // scrub_step over an all-consistent array: one granule/iteration
+        // scrub_step over an all-consistent array: one 256 KiB sweep chunk/iteration
         // (verify recomputes parity and compares). Self-advancing cursor cycles
         // through the sweep across criterion iterations.
         let array = build_array(nd, np, DISK_LEN);
-        g.throughput(Throughput::Bytes(GRANULE));
-        g.bench_function(BenchmarkId::new("scrub_step_1granule", tag), |b| {
+        g.throughput(Throughput::Bytes(SWEEP_CHUNK));
+        g.bench_function(BenchmarkId::new("scrub_step_chunk", tag), |b| {
             b.iter(|| {
-                block_on(array.scrub_step(1)).unwrap();
+                block_on(array.scrub_step(SWEEP_CHUNK)).unwrap();
             });
         });
     }
 
-    // rebuild_step: reconstruct + write one granule. Re-arm a fresh spare every
-    // iteration (untimed setup) so the target is always mid-rebuild.
+    // rebuild_step: reconstruct + write one 256 KiB chunk. Re-arm a fresh spare
+    // every iteration (untimed setup) so the target is always mid-rebuild.
     for &(nd, np, tag) in GEOMS {
         let array = build_array(nd, np, REBUILD_DISK_LEN);
-        g.throughput(Throughput::Bytes(GRANULE));
-        g.bench_function(BenchmarkId::new("rebuild_step_1granule", tag), |b| {
+        g.throughput(Throughput::Bytes(SWEEP_CHUNK));
+        g.bench_function(BenchmarkId::new("rebuild_step_chunk", tag), |b| {
             b.iter_batched(
                 || arm_rebuild(&array, DiskRef::Data(1), REBUILD_DISK_LEN),
                 |()| {
-                    block_on(array.rebuild_step(1)).unwrap();
+                    block_on(array.rebuild_step(SWEEP_CHUNK)).unwrap();
                 },
                 criterion::BatchSize::PerIteration,
             );

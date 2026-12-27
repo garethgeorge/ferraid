@@ -96,25 +96,23 @@ const _: () = assert!(offset_of!(ConfigPageHeader, reserved1) == 82);
 #[repr(C)]
 pub struct ArrayMetaHeader {
     pub array_name: [u8; ARRAY_NAME_WIRE_BYTES],
-    pub granule_size: U64,
     pub region_size: U64,
     pub member_count: U16,
     pub array_name_len: u8,
     pub config_placement: u8,
     pub io_align: U32,
-    pub reserved: [u8; 40],
+    pub reserved: [u8; 48],
 }
 
 const _: () = assert!(size_of::<ArrayMetaHeader>() == 128);
 const _: () = assert!(align_of::<ArrayMetaHeader>() == 1);
 const _: () = assert!(offset_of!(ArrayMetaHeader, array_name) == 0);
-const _: () = assert!(offset_of!(ArrayMetaHeader, granule_size) == 64);
-const _: () = assert!(offset_of!(ArrayMetaHeader, region_size) == 72);
-const _: () = assert!(offset_of!(ArrayMetaHeader, member_count) == 80);
-const _: () = assert!(offset_of!(ArrayMetaHeader, array_name_len) == 82);
-const _: () = assert!(offset_of!(ArrayMetaHeader, config_placement) == 83);
-const _: () = assert!(offset_of!(ArrayMetaHeader, io_align) == 84);
-const _: () = assert!(offset_of!(ArrayMetaHeader, reserved) == 88);
+const _: () = assert!(offset_of!(ArrayMetaHeader, region_size) == 64);
+const _: () = assert!(offset_of!(ArrayMetaHeader, member_count) == 72);
+const _: () = assert!(offset_of!(ArrayMetaHeader, array_name_len) == 74);
+const _: () = assert!(offset_of!(ArrayMetaHeader, config_placement) == 75);
+const _: () = assert!(offset_of!(ArrayMetaHeader, io_align) == 76);
+const _: () = assert!(offset_of!(ArrayMetaHeader, reserved) == 80);
 
 /// 24-byte per-parity-slot fencing & intent-partition metadata (`P=0, Q=1, R=2`).
 #[derive(Debug, FromBytes, IntoBytes, Immutable, KnownLayout, Clone, Copy, PartialEq, Eq)]
@@ -284,7 +282,6 @@ impl ConfigPayload {
         let mut payload = Self::new_zeroed();
         let name_bytes = meta.array_name.as_bytes();
         payload.meta_header.array_name[..name_bytes.len()].copy_from_slice(name_bytes);
-        payload.meta_header.granule_size = U64::new(meta.granule_size);
         payload.meta_header.region_size = U64::new(meta.region_size);
         payload.meta_header.member_count = U16::new(meta.members.len() as u16);
         payload.meta_header.array_name_len = name_bytes.len() as u8;
@@ -534,7 +531,6 @@ impl ConfigPage {
             config_placement,
             array_guid,
             array_name,
-            granule_size: mh.granule_size.get(),
             region_size: mh.region_size.get(),
             io_align: mh.io_align.get(),
             members,
@@ -654,7 +650,6 @@ mod tests {
             config_placement: ConfigPlacement::OnDisk,
             array_guid: pool_guid(0xAA),
             array_name: pool_name("tank-pool"),
-            granule_size: 4096,
             region_size: 16384,
             io_align: 512,
             members: vec![
@@ -716,13 +711,12 @@ mod tests {
         assert_eq!(offset_of!(ConfigPageHeader, reserved1), 82);
 
         assert_eq!(offset_of!(ArrayMetaHeader, array_name), 0);
-        assert_eq!(offset_of!(ArrayMetaHeader, granule_size), 64);
-        assert_eq!(offset_of!(ArrayMetaHeader, region_size), 72);
-        assert_eq!(offset_of!(ArrayMetaHeader, member_count), 80);
-        assert_eq!(offset_of!(ArrayMetaHeader, array_name_len), 82);
-        assert_eq!(offset_of!(ArrayMetaHeader, config_placement), 83);
-        assert_eq!(offset_of!(ArrayMetaHeader, io_align), 84);
-        assert_eq!(offset_of!(ArrayMetaHeader, reserved), 88);
+        assert_eq!(offset_of!(ArrayMetaHeader, region_size), 64);
+        assert_eq!(offset_of!(ArrayMetaHeader, member_count), 72);
+        assert_eq!(offset_of!(ArrayMetaHeader, array_name_len), 74);
+        assert_eq!(offset_of!(ArrayMetaHeader, config_placement), 75);
+        assert_eq!(offset_of!(ArrayMetaHeader, io_align), 76);
+        assert_eq!(offset_of!(ArrayMetaHeader, reserved), 80);
 
         assert_eq!(offset_of!(WireMemberEntry, flags), 0);
         assert_eq!(offset_of!(WireMemberEntry, slot), 4);
@@ -828,7 +822,6 @@ mod tests {
             config_placement: ConfigPlacement::OnDisk,
             array_guid: pool_guid(0xFE),
             array_name: PoolName::new("n".repeat(MAX_ARRAY_NAME_LEN)).unwrap(),
-            granule_size: 4096,
             region_size: 16384,
             io_align: DEFAULT_IO_ALIGN,
             members,
@@ -938,7 +931,7 @@ mod tests {
         );
 
         let mut p = base;
-        p.payload.meta_header.reserved[39] = 1;
+        p.payload.meta_header.reserved[47] = 1;
         assert_eq!(
             resign(p).decode_and_verify(None),
             Err(ConfigDecodeError::NonZeroReserved)

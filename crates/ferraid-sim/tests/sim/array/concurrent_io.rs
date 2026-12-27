@@ -9,10 +9,10 @@
 //! (b) Minimal-parity reconstruction with `P` fatal read -> `Q` fallback —
 //!     verifying surviving data shards are preserved (read once), `P` is marked
 //!     Failed, data is intact, and `R` sees zero reads and zero spurious
-//!     `reconstructed_granules`.
+//!     `reconstructed_bytes`.
 //! (c) Parity rebuild with all data healthy — verifying **0** parity reads on
 //!     healthy parity siblings (`dev_reads == 0`), zero inflation of
-//!     `reconstructed_granules` on healthy parity disks, and degraded parity
+//!     `reconstructed_bytes` on healthy parity disks, and degraded parity
 //!     rebuild reading only `m_d` healthy parities.
 //! (d) Out-of-order concurrent `flush` / `flush_all` / `scrub` / `verify` /
 //!     `recover` completions with staggered delays, mixed fatal/transient
@@ -32,12 +32,12 @@ use ferraid_sim::testkit::{
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, sim_test_seed, substream};
 use rand::Rng;
 
-const GRANULE: u64 = 16 * 1024;
+const STEP: u64 = 16 * 1024;
 const REGION: u64 = 64 * 1024;
 const UUID: [u8; 16] = [0x66; 16];
 
 fn params() -> RigParams {
-    RigParams::new(GRANULE, REGION, UUID)
+    RigParams::new(REGION, UUID)
 }
 
 fn metrics_for(core: &ArrayCore<SimDev>, disk: DiskRef) -> DiskMetrics {
@@ -66,7 +66,7 @@ async fn seed_all_disks(core: &ArrayCore<SimDev>, master: u64, data_lens: &[u64]
         let data = payload(master, &format!("init-d{v}"), len as usize);
         let mut off = 0u64;
         while off < len {
-            let chunk = (len - off).min(GRANULE) as usize;
+            let chunk = (len - off).min(STEP) as usize;
             write_bytes(core, v, off, &data[off as usize..off as usize + chunk]).await;
             off += chunk as u64;
         }
@@ -87,7 +87,7 @@ fn concurrent_write_parity0_transient_err_rolls_back_parity1_and_pins_unsettled(
     );
     let master = seed.get();
     let mut ex = SimExecutor::from_seed(master);
-    let data_lens = vec![128 * 1024; 3]; // 3d2p, 2 regions, 8 granules
+    let data_lens = vec![128 * 1024; 3]; // 3d2p, 2 regions
 
     let rig = drive(&mut ex, async move {
         SimRig::build(master, &data_lens, 2, params())
@@ -197,15 +197,15 @@ fn concurrent_write_parity0_transient_err_rolls_back_parity1_and_pins_unsettled(
         &shadows[0][..4096],
         "data[0] must be rolled back to original payload"
     );
-    check_parity(&rig.data, &rig.parity, &data_lens, 2, GRANULE, None)
+    check_parity(&rig.data, &rig.parity, &data_lens, 2, None)
         .expect("both P and Q must match original data after rollback");
 
     let ver = {
         let core = rig.core.clone();
-        drive(&mut ex, async move { core.verify_step(100).await }).expect("verify")
+        drive(&mut ex, async move { core.verify_step(u64::MAX).await }).expect("verify")
     };
     assert!(ver.progress.done);
-    assert_eq!(ver.mismatched_granules, 0);
+    assert_eq!(ver.mismatched_bytes, 0);
 }
 
 #[test]
@@ -293,15 +293,8 @@ fn concurrent_write_3p_mixed_transient_fatal_and_ok_rolls_back_higher_parity() {
         }
     });
     assert_eq!(read_back, &shadows[0][..4096]);
-    check_parity(
-        &rig.data,
-        &rig.parity,
-        &data_lens,
-        3,
-        GRANULE,
-        Some(&[0, 2]),
-    )
-    .expect("surviving P and R must both match original data after rollback");
+    check_parity(&rig.data, &rig.parity, &data_lens, 3, Some(&[0, 2]))
+        .expect("surviving P and R must both match original data after rollback");
 }
 
 // ---------------------------------------------------------------------------
@@ -315,7 +308,7 @@ fn minimal_parity_decode_p_fatal_falls_back_to_q_preserving_survivors_and_skippi
     );
     let master = seed.get();
     let mut ex = SimExecutor::from_seed(master);
-    let data_lens = vec![64 * 1024; 4]; // 4d3p, 4 granules
+    let data_lens = vec![64 * 1024; 4]; // 4d3p, 64 KiB
 
     let rig = drive(&mut ex, async move {
         SimRig::build(master, &data_lens, 3, params())
@@ -339,7 +332,7 @@ fn minimal_parity_decode_p_fatal_falls_back_to_q_preserving_survivors_and_skippi
         let a = metrics_for(after, dref);
         (
             a.dev_reads - b.dev_reads,
-            a.reconstructed_granules - b.reconstructed_granules,
+            a.reconstructed_bytes - b.reconstructed_bytes,
         )
     };
 
@@ -351,18 +344,18 @@ fn minimal_parity_decode_p_fatal_falls_back_to_q_preserving_survivors_and_skippi
     rig.parity[0].push_fault(OpKind::Read, FaultAction::ErrIo { transient: false });
     rig.parity[1].push_fault(OpKind::Read, FaultAction::DelaySteps(2));
 
-    // Degraded read of 1 granule on Data(1).
+    // Degraded read of 16 KiB on Data(1).
     let got = drive(&mut ex, {
         let c = rig.core.clone();
         async move {
-            let mut rbuf = AlignedBuf::new(GRANULE as usize);
+            let mut rbuf = AlignedBuf::new(STEP as usize);
             c.read(1, 0, &mut rbuf)
                 .await
                 .expect("degraded read with Q fallback");
             rbuf.as_slice().to_vec()
         }
     });
-    assert_eq!(got, &shadows[1][..GRANULE as usize]);
+    assert_eq!(got, &shadows[1][..STEP as usize]);
 
     // P must be marked Failed; Q and R stay Healthy.
     let health = rig.core.health();
@@ -374,13 +367,13 @@ fn minimal_parity_decode_p_fatal_falls_back_to_q_preserving_survivors_and_skippi
     assert_eq!(delta(&rig.core, DiskRef::Data(0)), (1, 0));
     assert_eq!(delta(&rig.core, DiskRef::Data(2)), (1, 0));
     assert_eq!(delta(&rig.core, DiskRef::Data(3)), (1, 0));
-    // Target Data(1) had 0 physical reads and 1 reconstructed granule.
-    assert_eq!(delta(&rig.core, DiskRef::Data(1)), (0, 1));
+    // Target Data(1) had 0 physical reads and STEP reconstructed bytes.
+    assert_eq!(delta(&rig.core, DiskRef::Data(1)), (0, STEP));
     // P attempted 1 read (failed fatally), 0 reconstructed.
     assert_eq!(delta(&rig.core, DiskRef::Parity(0)), (1, 0));
     // Q served the fallback with 1 read and 0 reconstructed.
     assert_eq!(delta(&rig.core, DiskRef::Parity(1)), (1, 0));
-    // R was NEVER read and NEVER had reconstructed_granules bumped!
+    // R was NEVER read and NEVER had reconstructed_bytes bumped!
     assert_eq!(delta(&rig.core, DiskRef::Parity(2)), (0, 0));
 
     // Also test a mid-reconstruction fatal DATA read error on 4d3p:
@@ -409,7 +402,7 @@ fn minimal_parity_decode_p_fatal_falls_back_to_q_preserving_survivors_and_skippi
         let a = metrics_for(&rig2.core, dref);
         (
             a.dev_reads - b.dev_reads,
-            a.reconstructed_granules - b.reconstructed_granules,
+            a.reconstructed_bytes - b.reconstructed_bytes,
         )
     };
 
@@ -422,14 +415,14 @@ fn minimal_parity_decode_p_fatal_falls_back_to_q_preserving_survivors_and_skippi
     let got2 = drive(&mut ex, {
         let c = rig2.core.clone();
         async move {
-            let mut rbuf = AlignedBuf::new(GRANULE as usize);
-            c.read(0, GRANULE, &mut rbuf)
+            let mut rbuf = AlignedBuf::new(STEP as usize);
+            c.read(0, STEP, &mut rbuf)
                 .await
                 .expect("2-erasure fallback read via P+Q");
             rbuf.as_slice().to_vec()
         }
     });
-    assert_eq!(got2, &shadows2[0][GRANULE as usize..(2 * GRANULE) as usize]);
+    assert_eq!(got2, &shadows2[0][STEP as usize..(2 * STEP) as usize]);
 
     assert_eq!(rig2.core.data_health(2), Some(DiskHealth::Failed));
     assert_eq!(delta2(DiskRef::Data(1)), (1, 0));
@@ -437,8 +430,8 @@ fn minimal_parity_decode_p_fatal_falls_back_to_q_preserving_survivors_and_skippi
     assert_eq!(delta2(DiskRef::Parity(0)), (1, 0));
     assert_eq!(delta2(DiskRef::Parity(1)), (1, 0));
     assert_eq!(delta2(DiskRef::Parity(2)), (0, 0)); // R untouched!
-    assert_eq!(delta2(DiskRef::Data(0)), (0, 1));
-    assert_eq!(delta2(DiskRef::Data(2)), (1, 1)); // failed read + solved in 2x2 system
+    assert_eq!(delta2(DiskRef::Data(0)), (0, STEP));
+    assert_eq!(delta2(DiskRef::Data(2)), (1, STEP)); // failed read + solved in 2x2 system
 }
 
 // ---------------------------------------------------------------------------
@@ -452,8 +445,9 @@ fn parity_rebuild_all_data_healthy_issues_zero_parity_reads_and_no_spurious_reco
     );
     let master = seed.get();
     let mut ex = SimExecutor::from_seed(master);
-    let data_lens = vec![128 * 1024; 4]; // 4d3p, 8 granules
-    let total_granules = 128 * 1024 / GRANULE;
+    let data_lens = vec![128 * 1024; 4]; // 4d3p, 8 x 16 KiB steps
+    let total_steps = 128 * 1024 / STEP;
+    let total_bytes = 128 * 1024;
 
     let mut rig = drive(&mut ex, {
         let lens = data_lens.clone();
@@ -471,7 +465,7 @@ fn parity_rebuild_all_data_healthy_issues_zero_parity_reads_and_no_spurious_reco
 
     // Fail Q (Parity(1)) and install a fresh spare with all-dirty intent log.
     rig.core.fail_disk(DiskRef::Parity(1));
-    let pc = pcover(&data_lens, GRANULE);
+    let pc = pcover(&data_lens, 512);
     let spare_p = SimDev::new(parity_dev_len(pc, REGION), substream(master, "spare-q"));
     let spare_i = SimDev::new(intent_dev_len(pc, REGION), substream(master, "spare-qi"));
     let spare_log = drive(&mut ex, {
@@ -488,8 +482,8 @@ fn parity_rebuild_all_data_healthy_issues_zero_parity_reads_and_no_spurious_reco
     rig.parity[1] = spare_p;
     rig.intents[1] = spare_i;
 
-    // Stagger data reads across granules so they complete out of order.
-    for g in 0..total_granules {
+    // Stagger data reads across steps so they complete out of order.
+    for g in 0..total_steps {
         rig.data[0].push_fault(OpKind::Read, FaultAction::DelaySteps(((g + 3) % 5) as u32));
         rig.data[1].push_fault(OpKind::Read, FaultAction::DelaySteps(((g + 1) % 4) as u32));
         rig.data[2].push_fault(OpKind::Read, FaultAction::DelaySteps(((g + 2) % 3) as u32));
@@ -505,17 +499,24 @@ fn parity_rebuild_all_data_healthy_issues_zero_parity_reads_and_no_spurious_reco
 
     let rep = drive(&mut ex, {
         let c = rig.core.clone();
-        async move { c.rebuild_step(100).await }
+        async move {
+            loop {
+                let r = c.rebuild_step(STEP).await?;
+                if r.progress.done {
+                    return Ok::<_, ArrayError>(r);
+                }
+            }
+        }
     })
     .expect("rebuild Q");
     assert!(rep.progress.done);
-    assert_eq!(rep.progress.cursor, total_granules);
+    assert_eq!(rep.progress.cursor, total_bytes);
 
     let p0_after = metrics_for(&rig.core, DiskRef::Parity(0));
     let p1_after = metrics_for(&rig.core, DiskRef::Parity(1));
     let p2_after = metrics_for(&rig.core, DiskRef::Parity(2));
 
-    // Healthy parity siblings P and R MUST see ZERO reads and ZERO reconstructed_granules!
+    // Healthy parity siblings P and R MUST see ZERO reads and ZERO reconstructed_bytes!
     assert_eq!(
         p0_after.dev_reads - p0_before.dev_reads,
         0,
@@ -527,35 +528,35 @@ fn parity_rebuild_all_data_healthy_issues_zero_parity_reads_and_no_spurious_reco
         "healthy R must receive 0 reads during all-data-healthy Q rebuild"
     );
     assert_eq!(
-        p0_after.reconstructed_granules - p0_before.reconstructed_granules,
+        p0_after.reconstructed_bytes - p0_before.reconstructed_bytes,
         0,
-        "healthy P must NOT inflate reconstructed_granules"
+        "healthy P must NOT inflate reconstructed_bytes"
     );
     assert_eq!(
-        p2_after.reconstructed_granules - p2_before.reconstructed_granules,
+        p2_after.reconstructed_bytes - p2_before.reconstructed_bytes,
         0,
-        "healthy R must NOT inflate reconstructed_granules"
+        "healthy R must NOT inflate reconstructed_bytes"
     );
 
-    // Target Q wrote and reconstructed every granule and promoted Healthy.
+    // Target Q wrote and reconstructed every byte and promoted Healthy.
     assert!(
         rig.core
             .health()
             .contains(&(DiskRef::Parity(1), DiskHealth::Healthy))
     );
-    assert_eq!(p1_after.dev_writes - p1_before.dev_writes, total_granules);
+    assert_eq!(p1_after.dev_writes - p1_before.dev_writes, total_steps);
     assert_eq!(
-        p1_after.reconstructed_granules - p1_before.reconstructed_granules,
-        total_granules
+        p1_after.reconstructed_bytes - p1_before.reconstructed_bytes,
+        total_bytes
     );
     for (i, b) in d_before.iter().enumerate() {
         let a = metrics_for(&rig.core, DiskRef::Data(i as u32));
-        assert_eq!(a.dev_reads - b.dev_reads, total_granules);
-        assert_eq!(a.reconstructed_granules - b.reconstructed_granules, 0);
+        assert_eq!(a.dev_reads - b.dev_reads, total_steps);
+        assert_eq!(a.reconstructed_bytes - b.reconstructed_bytes, 0);
     }
 
     // All 3 parities must match the data codeword-for-codeword.
-    check_parity(&rig.data, &rig.parity, &data_lens, 3, GRANULE, None)
+    check_parity(&rig.data, &rig.parity, &data_lens, 3, None)
         .expect("all 3 parities consistent after minimal-read Q rebuild");
 
     // Degraded parity rebuild: fail Data(0) AND Parity(1) (Q) on 4d3p ->
@@ -583,7 +584,14 @@ fn parity_rebuild_all_data_healthy_issues_zero_parity_reads_and_no_spurious_reco
 
     let rep2 = drive(&mut ex, {
         let c = rig.core.clone();
-        async move { c.rebuild_step(100).await }
+        async move {
+            loop {
+                let r = c.rebuild_step(STEP).await?;
+                if r.progress.done {
+                    return Ok::<_, ArrayError>(r);
+                }
+            }
+        }
     })
     .expect("degraded Q rebuild");
     assert!(rep2.progress.done);
@@ -592,10 +600,10 @@ fn parity_rebuild_all_data_healthy_issues_zero_parity_reads_and_no_spurious_reco
     let p2_deg_after = metrics_for(&rig.core, DiskRef::Parity(2));
     assert_eq!(
         p0_deg_after.dev_reads - p0_deg_before.dev_reads,
-        total_granules
+        total_steps
     );
     assert_eq!(
-        p0_deg_after.reconstructed_granules - p0_deg_before.reconstructed_granules,
+        p0_deg_after.reconstructed_bytes - p0_deg_before.reconstructed_bytes,
         0
     );
     assert_eq!(
@@ -604,10 +612,10 @@ fn parity_rebuild_all_data_healthy_issues_zero_parity_reads_and_no_spurious_reco
         "R must remain untouched during 1-data-missing Q rebuild"
     );
     assert_eq!(
-        p2_deg_after.reconstructed_granules - p2_deg_before.reconstructed_granules,
+        p2_deg_after.reconstructed_bytes - p2_deg_before.reconstructed_bytes,
         0
     );
-    check_parity(&rig.data, &rig.parity, &data_lens, 3, GRANULE, None)
+    check_parity(&rig.data, &rig.parity, &data_lens, 3, None)
         .expect("rebuilt Q matches codeword even under degraded data");
 }
 
@@ -714,7 +722,7 @@ fn out_of_order_concurrent_flush_and_flush_all_preserve_error_semantics() {
     drive(&mut ex, {
         let c = rig.core.clone();
         let w2 = w2.clone();
-        async move { write_bytes(&c, 2, GRANULE, &w2).await }
+        async move { write_bytes(&c, 2, STEP, &w2).await }
     });
     for (i, d) in [6u32, 1, 4, 0].into_iter().enumerate() {
         rig.data[i].push_fault(OpKind::Flush, FaultAction::DelaySteps(d));
@@ -728,15 +736,8 @@ fn out_of_order_concurrent_flush_and_flush_all_preserve_error_semantics() {
     })
     .expect("concurrent settle");
     power_cut_all(&rig);
-    check_parity(
-        &rig.data,
-        &rig.parity,
-        &data_lens,
-        3,
-        GRANULE,
-        Some(&[1, 2]),
-    )
-    .expect("durable surviving parities consistent after out-of-order settle + power cut");
+    check_parity(&rig.data, &rig.parity, &data_lens, 3, Some(&[1, 2]))
+        .expect("durable surviving parities consistent after out-of-order settle + power cut");
 }
 
 #[test]
@@ -744,7 +745,7 @@ fn out_of_order_concurrent_verify_scrub_and_cancel_drain_cleanly() {
     let seed = sim_test_seed("out_of_order_concurrent_verify_scrub_and_cancel_drain_cleanly");
     let master = seed.get();
     let mut ex = SimExecutor::from_seed(master);
-    let data_lens = vec![64 * 1024; 4]; // 4d3p, 4 granules
+    let data_lens = vec![64 * 1024; 4]; // 4d3p, 64 KiB
 
     let rig = drive(&mut ex, {
         let lens = data_lens.clone();
@@ -760,10 +761,10 @@ fn out_of_order_concurrent_verify_scrub_and_cancel_drain_cleanly() {
         async move { seed_all_disks(&core, master, &lens).await }
     });
 
-    // Corrupt granule 0 on P and granule 2 on R.
+    // Corrupt offset 0 on P and offset 2*STEP on R.
     let mut corrupt_rng = substream(master, "corrupt");
     rig.parity[0].corrupt_durable(0, 32, &mut corrupt_rng);
-    rig.parity[2].corrupt_durable(2 * GRANULE, 32, &mut corrupt_rng);
+    rig.parity[2].corrupt_durable(2 * STEP, 32, &mut corrupt_rng);
 
     // 1. Out-of-order concurrent `verify_step` across all 4+3=7 disks.
     for g in 0..4u32 {
@@ -776,13 +777,20 @@ fn out_of_order_concurrent_verify_scrub_and_cancel_drain_cleanly() {
     }
     let ver = drive(&mut ex, {
         let c = rig.core.clone();
-        async move { c.verify_step(100).await }
+        async move {
+            loop {
+                let r = c.verify_step(STEP).await?;
+                if r.progress.done {
+                    return Ok::<_, ArrayError>(r);
+                }
+            }
+        }
     })
     .expect("concurrent verify");
     assert!(ver.progress.done);
-    assert_eq!(ver.clean_granules, 2);
-    assert_eq!(ver.mismatched_granules, 2);
-    assert_eq!(ver.mismatches.items, vec![0, 2]);
+    assert_eq!(ver.clean_bytes, 2 * STEP);
+    assert_eq!(ver.mismatched_bytes, 2 * STEP);
+    assert_eq!(ver.mismatches.items, vec![0, 2 * STEP]);
     assert_eq!(rig.core.stats().inflight, 0);
 
     // 2. Mid-batch scrub cancellation: arm slow read on parity[2], step the
@@ -797,7 +805,7 @@ fn out_of_order_concurrent_verify_scrub_and_cancel_drain_cleanly() {
         let core = rig.core.clone();
         let out = Rc::clone(&cancel_out);
         ex.spawn(async move {
-            *out.borrow_mut() = Some(core.scrub_step(10).await);
+            *out.borrow_mut() = Some(core.scrub_step(10 * STEP).await);
         });
     }
     ex.step();
@@ -823,7 +831,7 @@ fn out_of_order_concurrent_verify_scrub_and_cancel_drain_cleanly() {
     assert_eq!(rig.core.stats().inflight, 0);
 
     // 3. Full out-of-order concurrent `scrub_step` (staggered reads, staggered repair
-    //    writes on granules 0 & 2, and staggered end-of-scrub parity flushes).
+    //    writes at 0 & 2*STEP, and staggered end-of-scrub parity flushes).
     for g in 0..4u32 {
         for (i, delay) in [4u32, 0, 3, 1].into_iter().enumerate() {
             rig.data[i].push_fault(OpKind::Read, FaultAction::DelaySteps((delay + g) % 5));
@@ -843,17 +851,24 @@ fn out_of_order_concurrent_verify_scrub_and_cancel_drain_cleanly() {
 
     let scrub = drive(&mut ex, {
         let c = rig.core.clone();
-        async move { c.scrub_step(100).await }
+        async move {
+            loop {
+                let r = c.scrub_step(STEP).await?;
+                if r.progress.done {
+                    return Ok::<_, ArrayError>(r);
+                }
+            }
+        }
     })
     .expect("concurrent scrub");
     assert!(scrub.progress.done);
-    assert_eq!(scrub.clean, 2);
+    assert_eq!(scrub.clean_bytes, 2 * STEP);
     assert_eq!(scrub.repaired_parity, 2);
     assert_eq!(rig.core.stats().inflight, 0);
 
     // Power cut proves end-of-scrub concurrent flushes persisted all repairs.
     power_cut_all(&rig);
-    check_parity(&rig.data, &rig.parity, &data_lens, 3, GRANULE, None)
+    check_parity(&rig.data, &rig.parity, &data_lens, 3, None)
         .expect("all 3 parities durable and consistent after concurrent scrub");
 }
 
@@ -863,7 +878,7 @@ fn out_of_order_concurrent_recover_completes_with_mid_recovery_parity_failure() 
         sim_test_seed("out_of_order_concurrent_recover_completes_with_mid_recovery_parity_failure");
     let master = seed.get();
     let mut ex = SimExecutor::from_seed(master);
-    let data_lens = vec![128 * 1024; 4]; // 4d3p, 2 regions, 8 granules
+    let data_lens = vec![128 * 1024; 4]; // 4d3p, 2 regions (64 KiB each)
 
     let rig = drive(&mut ex, {
         let lens = data_lens.clone();
@@ -875,8 +890,8 @@ fn out_of_order_concurrent_recover_completes_with_mid_recovery_parity_failure() 
     });
     // Write to both region 0 and region 1 without settling, then power-cut to
     // force a real dirty-region crash recovery.
-    let w0 = payload(master, "rec-r0", GRANULE as usize);
-    let w1 = payload(master, "rec-r1", GRANULE as usize);
+    let w0 = payload(master, "rec-r0", STEP as usize);
+    let w1 = payload(master, "rec-r1", STEP as usize);
     drive(&mut ex, {
         let c = rig.core.clone();
         let w0 = w0.clone();
@@ -907,10 +922,10 @@ fn out_of_order_concurrent_recover_completes_with_mid_recovery_parity_failure() 
         }
     });
 
-    // Stagger concurrent N data reads across all 8 granules, stagger P parity
-    // writes, inject a fatal write error on parity[0] at granule 1 while
+    // Stagger concurrent N data reads across both 64 KiB regions, stagger P parity
+    // writes, inject a fatal write error on parity[0] at region 1 while
     // parity[1] & parity[2] finish out of order, and stagger final parity flushes.
-    for g in 0..8u32 {
+    for g in 0..2u32 {
         reopened.data[0].push_fault(OpKind::Read, FaultAction::DelaySteps((g + 4) % 5));
         reopened.data[1].push_fault(OpKind::Read, FaultAction::DelaySteps((g + 1) % 4));
         reopened.data[2].push_fault(OpKind::Read, FaultAction::DelaySteps((g + 2) % 3));
@@ -918,7 +933,7 @@ fn out_of_order_concurrent_recover_completes_with_mid_recovery_parity_failure() 
     }
     reopened.parity[0].push_fault(OpKind::Write, FaultAction::DelaySteps(2));
     reopened.parity[0].push_fault(OpKind::Write, FaultAction::ErrIo { transient: false });
-    for g in 0..8u32 {
+    for g in 0..2u32 {
         reopened.parity[1].push_fault(OpKind::Write, FaultAction::DelaySteps((g + 3) % 5));
         reopened.parity[2].push_fault(OpKind::Write, FaultAction::DelaySteps((g + 1) % 4));
     }
@@ -932,8 +947,8 @@ fn out_of_order_concurrent_recover_completes_with_mid_recovery_parity_failure() 
     .expect("concurrent recover degrades failed P and completes on Q+R");
     assert!(rep.progress.done);
     assert!(!rep.was_clean);
-    assert_eq!(rep.granules_rewritten, 8);
-    assert_eq!(rep.unrecoverable_granules, 0);
+    assert_eq!(rep.bytes_rewritten, 128 * 1024);
+    assert_eq!(rep.unrecoverable_bytes, 0);
     assert_eq!(reopened.core.stats().inflight, 0);
 
     // P failed mid-recovery; Q and R survived, flushed durably, and match data!
@@ -963,7 +978,6 @@ fn out_of_order_concurrent_recover_completes_with_mid_recovery_parity_failure() 
         &reopened.parity,
         &data_lens,
         3,
-        GRANULE,
         Some(&[1, 2]),
     )
     .expect("surviving Q and R must be durable and codeword-consistent after concurrent recover");

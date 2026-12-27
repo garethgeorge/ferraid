@@ -24,7 +24,7 @@ use super::{fetch_status_watch, poll_interval};
 /// - `Failed { .. }`: `Error` (1).
 /// - Any attention-worthy completion ([`CompletedJob::is_attention_worthy`]:
 ///   `Cancelled`, `Interrupted`, verify mismatches, rebuild read errors, or
-///   unrecoverable recovery granules): `Attention` (2).
+///   unrecoverable recovery bytes): `Attention` (2).
 /// - Clean `Succeeded`: `Ok` (0).
 pub(super) fn classify_completed_job(job: &CompletedJob) -> ExitClass {
     if job.is_failed() {
@@ -125,7 +125,7 @@ pub(crate) fn cmd_scrub_with_interval(
         );
     }
 
-    let (completed, _granule_size) = poll_socket_job_with_interval(
+    let completed = poll_socket_job_with_interval(
         &target.admin_sock,
         &target.mon_sock,
         handle,
@@ -141,9 +141,17 @@ pub(crate) fn cmd_scrub_with_interval(
         JobOutcome::Verify { report } => {
             let mut human = String::new();
             let _ = writeln!(human, "{}", job_heading("verify", &completed.terminal));
-            let _ = writeln!(human, "  checked:    {} granules", report.progress.total);
-            let _ = writeln!(human, "  clean:      {}", report.clean_granules);
-            let _ = writeln!(human, "  mismatches: {}", report.mismatched_granules);
+            let _ = writeln!(
+                human,
+                "  checked:    {}",
+                human_bytes(report.progress.total)
+            );
+            let _ = writeln!(human, "  clean:      {}", human_bytes(report.clean_bytes));
+            let _ = writeln!(
+                human,
+                "  mismatches: {}",
+                human_bytes(report.mismatched_bytes)
+            );
             let _ = writeln!(
                 human,
                 "  took:       {}",
@@ -160,9 +168,9 @@ pub(crate) fn cmd_scrub_with_interval(
                     "job_id": completed.job_id,
                     "waited": true,
                     "terminal": completed.terminal,
-                    "checked_granules": report.progress.total,
-                    "clean_granules": report.clean_granules,
-                    "mismatched_granules": report.mismatched_granules,
+                    "checked_bytes": report.progress.total,
+                    "clean_bytes": report.clean_bytes,
+                    "mismatched_bytes": report.mismatched_bytes,
                     "aborted": report.aborted,
                     "duration_ms": completed.duration_ms,
                 }),
@@ -171,8 +179,8 @@ pub(crate) fn cmd_scrub_with_interval(
         JobOutcome::Scrub { report } => {
             let mut human = String::new();
             let _ = writeln!(human, "{}", job_heading("scrub", &completed.terminal));
-            let _ = writeln!(human, "  checked:   {} granules", report.progress.total);
-            let _ = writeln!(human, "  clean:     {}", report.clean);
+            let _ = writeln!(human, "  checked:   {}", human_bytes(report.progress.total));
+            let _ = writeln!(human, "  clean:     {}", human_bytes(report.clean_bytes));
             let _ = writeln!(human, "  repaired:  {} parity", report.repaired_parity);
             render::write_scrub_repairs(&mut human, "  ", report);
             let _ = writeln!(
@@ -191,8 +199,8 @@ pub(crate) fn cmd_scrub_with_interval(
                     "job_id": completed.job_id,
                     "waited": true,
                     "terminal": completed.terminal,
-                    "checked_granules": report.progress.total,
-                    "clean_granules": report.clean,
+                    "checked_bytes": report.progress.total,
+                    "clean_bytes": report.clean_bytes,
                     "repaired_parity": report.repaired_parity,
                     "aborted": report.aborted,
                     "duration_ms": completed.duration_ms,
@@ -256,7 +264,7 @@ pub(super) fn poll_socket_job_with_interval(
     style: RenderStyle,
     emit_progress: bool,
     interval: Duration,
-) -> Result<(CompletedJob, u64)> {
+) -> Result<CompletedJob> {
     let mut reporter: Option<ProgressReporter> = None;
     let res = ferraid_datapath::ublk::array_target::poll_job_to_completion(
         handle,
@@ -265,11 +273,11 @@ pub(super) fn poll_socket_job_with_interval(
             let info = fetch_status_watch(admin_sock, mon_sock, handle.boot_id)?;
             Ok((info.boot_id, info.status))
         },
-        |op, granule_size| {
+        |op| {
             if emit_progress {
                 reporter
                     .get_or_insert_with(|| {
-                        ProgressReporter::with_style(handle.kind.name(), granule_size, style)
+                        ProgressReporter::with_style(handle.kind.name(), 1, style)
                     })
                     .update(op.progress());
             }
@@ -281,7 +289,7 @@ pub(super) fn poll_socket_job_with_interval(
     res
 }
 
-fn rebuild_summary_json(completed: &CompletedJob, granule_size: u64) -> serde_json::Value {
+fn rebuild_summary_json(completed: &CompletedJob) -> serde_json::Value {
     let JobOutcome::Rebuild {
         disk,
         dev_path,
@@ -293,8 +301,7 @@ fn rebuild_summary_json(completed: &CompletedJob, granule_size: u64) -> serde_js
     serde_json::json!({
         "disk": disk,
         "dev_path": dev_path,
-        "rebuilt_granules": report.progress.cursor,
-        "rebuilt_bytes": completed.bytes_rebuilt(granule_size).unwrap_or(0),
+        "rebuilt_bytes": completed.bytes_rebuilt().unwrap_or(0),
         "read_errors": report.read_errors,
         "duration_ms": completed.duration_ms,
     })
@@ -374,7 +381,7 @@ pub(super) fn finish_online_rebuild_with_io_and_interval<W: std::io::Write>(
         );
         let _ = pre_out.flush();
     }
-    let (completed, granule_size) = poll_socket_job_with_interval(
+    let completed = poll_socket_job_with_interval(
         &target.admin_sock,
         &target.mon_sock,
         handle,
@@ -393,7 +400,7 @@ pub(super) fn finish_online_rebuild_with_io_and_interval<W: std::io::Write>(
             completed_outcome_name(&completed.outcome)
         );
     };
-    let bytes = completed.bytes_rebuilt(granule_size).unwrap_or(0);
+    let bytes = completed.bytes_rebuilt().unwrap_or(0);
     if let JobTerminalState::Failed { ref message } = completed.terminal {
         return Err(CliExitError::error(format!("rebuild failed: {message}")).into());
     }
@@ -401,12 +408,7 @@ pub(super) fn finish_online_rebuild_with_io_and_interval<W: std::io::Write>(
     let mut human = String::new();
     let _ = writeln!(human, "{}", job_heading("rebuild", &completed.terminal));
     let _ = writeln!(human, "  member:    {rebuilt_disk} (now on {dev_path})");
-    let _ = writeln!(
-        human,
-        "  rebuilt:   {} granules, {}",
-        report.progress.cursor,
-        human_bytes(bytes)
-    );
+    let _ = writeln!(human, "  rebuilt:   {}", human_bytes(bytes));
     if report.read_errors > 0 {
         let _ = writeln!(
             human,
@@ -422,6 +424,6 @@ pub(super) fn finish_online_rebuild_with_io_and_interval<W: std::io::Write>(
         human_rate(bytes, completed.duration_ms)
     );
     payload["terminal"] = serde_json::to_value(&completed.terminal)?;
-    payload["rebuild"] = rebuild_summary_json(&completed, granule_size);
+    payload["rebuild"] = rebuild_summary_json(&completed);
     CommandOutcome::with_class(exit_class, Some(human), &payload)
 }

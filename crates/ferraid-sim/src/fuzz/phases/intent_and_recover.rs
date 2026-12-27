@@ -20,7 +20,7 @@ use crate::fuzz::geometry::{
 use crate::fuzz::harness::{Harness, ensure};
 use crate::fuzz::types::Failure;
 
-/// F10: Verify sub-granule 512-byte offset/length reads against `h.shadow`
+/// F10: Verify 512-byte offset/length reads against `h.shadow`
 /// whenever a vdev supports 512-byte alignment and is at least 1024 bytes.
 pub(in crate::fuzz) fn unaligned_verify_shadow(h: &mut Harness) -> Result<(), Failure> {
     let mut checked = false;
@@ -28,7 +28,7 @@ pub(in crate::fuzz) fn unaligned_verify_shadow(h: &mut Harness) -> Result<(), Fa
     let data_lens = h.geo.data_lens.clone();
     for (v, vlen) in data_lens.into_iter().enumerate() {
         let align = h.rig.core.vdev_io_align(v).unwrap_or(4096) as u64;
-        if align >= h.geo.granule || vlen < align * 2 {
+        if align >= h.geo.step_unit || vlen < align * 2 {
             continue;
         }
         let max_slots = vlen / align;
@@ -82,7 +82,7 @@ pub(in crate::fuzz) fn external_intent_fault_phase(h: &mut Harness) -> Result<()
         let data_lens = h.geo.data_lens.clone();
         let g = h.geo.clone();
         let params = rig_params(&g);
-        let pcover = testkit::pcover(&data_lens, g.granule);
+        let pcover = testkit::pcover(&data_lens, g.pool_io_align());
         let mut data_devs = Vec::with_capacity(data_lens.len());
         let data_specs: Vec<DataSlotSpec> = data_lens
             .iter()
@@ -268,15 +268,8 @@ pub(in crate::fuzz) fn external_intent_fault_phase(h: &mut Harness) -> Result<()
                 got2 == expected,
                 "external-intent DegradeIntent post-recover read-back mismatch"
             );
-            testkit::check_parity(
-                &rig2.data,
-                &rig2.parity,
-                &g.data_lens,
-                g.n_parity,
-                g.granule,
-                None,
-            )
-            .map_err(|e| h.fail(format!("external-intent DegradeIntent parity audit: {e}")))?;
+            testkit::check_parity(&rig2.data, &rig2.parity, &g.data_lens, g.n_parity, None)
+                .map_err(|e| h.fail(format!("external-intent DegradeIntent parity audit: {e}")))?;
         }
     }
     h.summary.external_intent_faults += 1;
@@ -330,7 +323,6 @@ pub(in crate::fuzz) fn stale_parity_epoch_phase(h: &mut Harness) -> Result<(), F
         config_placement: ConfigPlacement::Host,
         array_guid: pool_guid,
         array_name: PoolName::new(format!("ep-{}", h.seed)).expect("valid pool name"),
-        granule_size: h.geo.granule,
         region_size: h.geo.region,
         io_align: h.geo.data_au.iter().copied().max().unwrap_or(512),
         members,
@@ -417,9 +409,8 @@ pub(in crate::fuzz) fn stale_parity_epoch_phase(h: &mut Harness) -> Result<(), F
     let core = h
         .drive(
             async move {
-                let layout =
-                    ArrayLayout::new(g.granule, g.region, g.data_lens.len() as u32, g.n_parity)
-                        .map_err(|e| format!("layout: {e}"))?;
+                let layout = ArrayLayout::new(g.region, g.data_lens.len() as u32, g.n_parity)
+                    .map_err(|e| format!("layout: {e}"))?;
                 let mut open_intents = Vec::with_capacity(intents.len());
                 for (j, idev) in intents.iter().enumerate() {
                     if j == 0 {
@@ -551,7 +542,7 @@ pub(in crate::fuzz) fn recover_fault_phase(
         let core = rig.core.clone();
         testkit::try_drive(&mut exe, async move {
             let r = core.recover().await.map_err(|e| e.to_string())?;
-            if r.unrecoverable_granules != 0 {
+            if r.unrecoverable_bytes != 0 {
                 return Err(format!("recover retry had unrecoverable: {r:?}"));
             }
             core.settle().await.map_err(|e| e.to_string())
@@ -564,7 +555,6 @@ pub(in crate::fuzz) fn recover_fault_phase(
         &rig.parity,
         &h.geo.data_lens,
         h.geo.n_parity,
-        h.geo.granule,
         None,
     )
     .map_err(|e| h.fail(format!("recover-fault post-retry parity audit: {e}")))?;

@@ -51,7 +51,7 @@ fn arm_markov_transient_storm(dev: &SimDev, op: OpKind, rng: &mut ChaCha8Rng) ->
     pushed
 }
 
-/// Plan deliberately overlapping wide lanes spanning `1..=2.5` granules (when
+/// Plan deliberately overlapping wide lanes spanning `1..=2.5` step units (when
 /// disk size permits), aligned to each vdev's `vdev_io_align`.
 fn plan_overlapping_wide_lanes(
     seed: u64,
@@ -78,8 +78,8 @@ fn plan_overlapping_wide_lanes(
         };
         let vlen = geo.data_lens[vdev];
         let align = core.vdev_io_align(vdev).unwrap_or(512) as u64;
-        let lo = geo.granule.min(vlen);
-        let hi = (geo.granule * 5 / 2).min(vlen);
+        let lo = geo.step_unit.min(vlen);
+        let hi = (geo.step_unit * 5 / 2).min(vlen);
         let size = if hi > lo {
             ((rng.random_range(lo..=hi) / align) * align).max(align)
         } else {
@@ -88,9 +88,9 @@ fn plan_overlapping_wide_lanes(
         .min(vlen);
         let max_off = vlen - size;
         let off = if k > 0 && k % 2 == 1 && out[k - 1].vdev == vdev && max_off > 0 {
-            // Overlap the previous lane by shifting by +/- align..granule.
+            // Overlap the previous lane by shifting by +/- align..step_unit.
             let prev = out[k - 1].off;
-            let shift = rng.random_range(0..=(geo.granule / align)) * align;
+            let shift = rng.random_range(0..=(geo.step_unit / align)) * align;
             let cand = if prev + shift <= max_off {
                 prev + shift
             } else {
@@ -151,7 +151,7 @@ fn verify_and_adopt_legal(
     let seed = h.seed;
     let core = h.rig.core.clone();
     let lens = h.geo.data_lens.clone();
-    let granule = h.geo.granule;
+    let step_unit = h.geo.step_unit;
     let vdevs = check_vdevs.to_vec();
     let what_owned = what.to_string();
     let images: Vec<(usize, Vec<u8>)> = h
@@ -163,7 +163,7 @@ fn verify_and_adopt_legal(
                     let mut img = Vec::with_capacity(vlen as usize);
                     let mut off = 0u64;
                     while off < vlen {
-                        let chunk = granule.min(vlen - off) as usize;
+                        let chunk = step_unit.min(vlen - off) as usize;
                         let mut buf = AlignedBuf::new(chunk);
                         core.read(v, off, &mut buf)
                             .await
@@ -318,9 +318,10 @@ pub(super) fn chaos_straggler_markov_scenario(
     {
         let core = h.rig.core.clone();
         let serr = scrub_err.clone();
+        let step_bytes = 2 * h.geo.step_unit;
         h.exe.spawn(async move {
             for _ in 0..6 {
-                match core.scrub_step(2).await {
+                match core.scrub_step(step_bytes).await {
                     Ok(r) if r.progress.done => break,
                     Ok(_) => yield_now().await,
                     Err(e) => {
@@ -485,14 +486,14 @@ pub(super) fn chaos_straggler_markov_scenario(
     {
         let core = h.rig.core.clone();
         let vlen = h.geo.data_lens[d_victim];
-        let granule = h.geo.granule;
-        let vgran = h.granules(vlen);
+        let step_unit = h.geo.step_unit;
+        let vsteps = h.step_count(vlen);
         let victim_shadow = h.shadow[d_victim].clone();
         let (dr, rerr) = (degraded_reads.clone(), read_err.clone());
         h.exe.spawn(async move {
-            for gi in 0..vgran.min(4) {
-                let off = gi * granule;
-                let len = granule.min(vlen - off) as usize;
+            for gi in 0..vsteps.min(4) {
+                let off = gi * step_unit;
+                let len = step_unit.min(vlen - off) as usize;
                 let mut buf = AlignedBuf::new(len);
                 let mut succeeded = false;
                 for _ in 0..24 {
@@ -642,9 +643,14 @@ pub(super) fn chaos_chained_cascade_scenario(
     h.rig.data[d0_idx] = s1;
 
     let core = h.rig.core.clone();
+    let step_unit = h.geo.step_unit;
     let _ = h
         .drive(
-            async move { core.rebuild_step(1).await.map_err(|e| e.to_string()) },
+            async move {
+                core.rebuild_step(step_unit)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
             "cascade s1 partial rebuild",
         )?
         .map_err(|context| Failure::array(seed, None, context))?;
@@ -708,8 +714,8 @@ pub(super) fn chaos_chained_cascade_scenario(
         .map_err(|context| Failure::array(seed, None, context))?;
     ensure!(
         h,
-        rec.unrecoverable_granules == 0,
-        "cascade degraded recovery reported unrecoverable granules: {rec:?}"
+        rec.unrecoverable_bytes == 0,
+        "cascade degraded recovery reported unrecoverable bytes: {rec:?}"
     );
     h.verify_shadow("cascade degraded-start read-back")?;
 
@@ -728,7 +734,11 @@ pub(super) fn chaos_chained_cascade_scenario(
     let core = h.rig.core.clone();
     let step2 = h
         .drive(
-            async move { core.rebuild_step(1).await.map_err(|e| e.to_string()) },
+            async move {
+                core.rebuild_step(step_unit)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
             "cascade s2 partial rebuild",
         )?
         .map_err(|context| Failure::array(seed, None, context))?;
@@ -739,7 +749,7 @@ pub(super) fn chaos_chained_cascade_scenario(
         let aborted = h.drive(
             async move {
                 for _ in 0..8 {
-                    match core.rebuild_step(4).await {
+                    match core.rebuild_step(4 * step_unit).await {
                         Ok(p) if p.progress.done => return false,
                         Ok(_) => {}
                         Err(_) => return true,
@@ -778,11 +788,15 @@ pub(super) fn chaos_chained_cascade_scenario(
     .map_err(|context| Failure::array(seed, None, context))?;
 
     let core = h.rig.core.clone();
+    let scrub_bytes = 16 * step_unit;
     let scrub = h
         .drive(
             async move {
                 loop {
-                    let r = core.scrub_step(16).await.map_err(|e| e.to_string())?;
+                    let r = core
+                        .scrub_step(scrub_bytes)
+                        .await
+                        .map_err(|e| e.to_string())?;
                     if r.progress.done {
                         return Ok::<_, String>(r);
                     }

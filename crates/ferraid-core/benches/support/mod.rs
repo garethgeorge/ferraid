@@ -17,24 +17,24 @@ use ferraid_core::array::{ArrayCore, DataMemberInit, ParityMemberInit};
 use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError, DevResult};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::intent::{IntentLog, IntentParams};
-use ferraid_core::layout::{ArrayLayout, align_up};
+use ferraid_core::layout::{ArrayLayout, SWEEP_CHUNK_BYTES, align_up};
 use ferraid_core::meta::DEFAULT_IO_ALIGN;
 use ferraid_core::parity::{DataShard, DataSlot, ParityCode, ParityKind, ParityShardMut};
 
 // ---- geometry the benches share --------------------------------------------
 
-/// Production-like granule (64 KiB): stripe-lock / sweep-step unit.
-pub const GRANULE: u64 = 64 * 1024;
+/// Streaming sweep step size (256 KiB) used by background sweep benches.
+pub const SWEEP_CHUNK: u64 = SWEEP_CHUNK_BYTES;
 /// Region (1 MiB): the write-intent dirty unit. Scaled down from the 1 GiB
-/// production default so an array is a handful of regions (16 granules each)
-/// and intent marking amortizes over a realistic granule count per region.
+/// production default so an array is a handful of regions and intent marking
+/// amortizes over a realistic extent per region.
 pub const REGION: u64 = 1024 * 1024;
-/// Data-disk length for the write/read/scrub arrays (4 MiB => 4 regions, 64
-/// granules). Big enough that geometry is realistic, small enough to build fast.
+/// Data-disk length for the write/read/scrub arrays (4 MiB => 4 regions).
+/// Big enough that geometry is realistic, small enough to build fast.
 pub const DISK_LEN: u64 = 4 * 1024 * 1024;
-/// Smaller disk for the rebuild array (1 MiB => 1 region, 16 granules): the
-/// rebuild bench re-arms (fresh spare) every iteration, so a small spare keeps
-/// the untimed setup cheap.
+/// Smaller disk for the rebuild array (1 MiB => 1 region): the rebuild bench
+/// re-arms (fresh spare) every iteration, so a small spare keeps the untimed
+/// setup cheap.
 pub const REBUILD_DISK_LEN: u64 = 1024 * 1024;
 
 const IO_ALIGN: u32 = 4096;
@@ -120,7 +120,7 @@ fn fill_pattern(len: usize, seed: u64) -> Vec<u8> {
 }
 
 /// Compute positional parity over whole-disk shards (parity is bytewise, so one
-/// encode over `disk_len`-sized shards is exactly the granule-wise result).
+/// encode over `disk_len`-sized shards is identical to chunk-wise encoding).
 fn compute_parity(data: &[Vec<u8>], num_parity: usize, cover: usize) -> Vec<Vec<u8>> {
     let code = ParityCode::new(data.len(), num_parity).unwrap();
     // All data disks are `cover` bytes here (no zero-extension needed).
@@ -137,9 +137,9 @@ fn compute_parity(data: &[Vec<u8>], num_parity: usize, cover: usize) -> Vec<Vec<
 }
 
 /// Build an `ArrayCore` over `MemDev`s with consistent parity and all-clean
-/// intent logs. `disk_len` must be a multiple of `GRANULE` and `REGION`.
+/// intent logs. `disk_len` must be a multiple of `REGION`.
 pub fn build_array(num_data: usize, num_parity: usize, disk_len: u64) -> Rc<ArrayCore<MemDev>> {
-    let cover = align_up(disk_len, GRANULE);
+    let cover = align_up(disk_len, u64::from(DEFAULT_IO_ALIGN));
     let data: Vec<Vec<u8>> = (0..num_data)
         .map(|i| fill_pattern(disk_len as usize, i as u64 + 1))
         .collect();
@@ -172,14 +172,14 @@ pub fn build_array(num_data: usize, num_parity: usize, disk_len: u64) -> Rc<Arra
         })
         .collect();
 
-    let layout = ArrayLayout::new(GRANULE, REGION, num_data as u32, num_parity as u32).unwrap();
+    let layout = ArrayLayout::new(REGION, num_data as u32, num_parity as u32).unwrap();
     ArrayCore::new(layout, DEFAULT_IO_ALIGN, data_members, parity_members).unwrap()
 }
 
 /// A freshly formatted, all-dirty intent log on a spare's tail (parity replace
 /// requires one). Geometry matches the array.
 pub fn fresh_intent(disk_len: u64) -> IntentLog<MemDev> {
-    let cover = align_up(disk_len, GRANULE);
+    let cover = align_up(disk_len, u64::from(DEFAULT_IO_ALIGN));
     let region_count = cover / REGION;
     let params = IntentParams::new([0xA1; 16], [0xC1; 16], REGION, region_count);
     let dev = MemDev::new(params.device_len_required() as usize);

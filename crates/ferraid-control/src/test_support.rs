@@ -154,7 +154,6 @@ pub fn sample_array_status(name: &str, guid: Guid) -> ArrayStatus {
         members: Vec::new(),
         ops: Vec::new(),
         recent_jobs: Vec::new(),
-        granule_size: 4096,
         region_size: 65536,
         parity_cover: 65536,
         metadata: MetadataStatus::default(),

@@ -25,7 +25,7 @@ use ferraid_sim::testkit::{self, RigParams, SimRig, drive, intent_dev_len, power
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, sim_test_seed, substream};
 use rand::Rng;
 
-const GRANULE: u64 = 16 * 1024;
+const STEP: u64 = 16 * 1024;
 const REGION: u64 = 64 * 1024;
 const LANE: u64 = 4096;
 /// Logical dwell (ticks are test-chosen; no wall clock anywhere).
@@ -33,11 +33,11 @@ const DWELL: u64 = 1_000;
 const UUID: [u8; 16] = [0x2D; 16];
 
 fn params() -> RigParams {
-    RigParams::new(GRANULE, REGION, UUID)
+    RigParams::new(REGION, UUID)
 }
 
 fn pcover(data_lens: &[u64]) -> u64 {
-    testkit::pcover(data_lens, GRANULE)
+    testkit::pcover(data_lens, 512)
 }
 
 /// A fresh intent log on `dev`, optionally all-dirty (the parity-spare path).
@@ -85,7 +85,7 @@ async fn write_lane(
 
 /// Full read-back of every vdev through the core vs the shadow.
 async fn verify_all(core: &ArrayCore<SimDev>, data_lens: &[u64], shadow: &[Vec<u8>]) {
-    testkit::verify_all(core, data_lens, shadow, GRANULE)
+    testkit::verify_all(core, data_lens, shadow)
         .await
         .expect("read-back matches shadow");
 }
@@ -98,14 +98,13 @@ fn audit_parity(rig: &SimRig, data_lens: &[u64], live: &[usize]) {
         &rig.parity,
         data_lens,
         rig.parity.len() as u32,
-        GRANULE,
         Some(live),
     )
     .expect("parity codeword consistency");
 }
 
 fn lens_2() -> Vec<u64> {
-    vec![256 * 1024, 248 * 1024] // pcover = 256 KiB = 4 regions, 16 granules
+    vec![256 * 1024, 248 * 1024] // pcover = 256 KiB = 4 regions
 }
 
 // ---------------------------------------------------------------------------
@@ -392,7 +391,7 @@ fn failed_parity_skipped_and_replaced() {
         let core = rig.core.clone();
         drive(&mut exe, async move {
             loop {
-                let p = core.rebuild_step(4).await.expect("rebuild step");
+                let p = core.rebuild_step(4 * STEP).await.expect("rebuild step");
                 if p.progress.done {
                     break;
                 }
@@ -524,16 +523,16 @@ fn crash_mid_rebuild_all_dirty_recovers() {
         intents: vec![spare_intent],
     };
 
-    // Rebuild part-way (8 of 16 granules), then crash.
+    // Rebuild part-way (128 KiB of 256 KiB), then crash.
     {
         let core = rig.core.clone();
         drive(&mut exe, async move {
-            let p = core.rebuild_step(4).await.expect("rebuild step");
+            let p = core.rebuild_step(4 * STEP).await.expect("rebuild step");
             assert!(!p.progress.done);
             // The in-flight getter is a snapshot of the same report the
             // step returned.
             assert_eq!(core.rebuild_report(), Some(p));
-            let p = core.rebuild_step(4).await.expect("rebuild step");
+            let p = core.rebuild_step(4 * STEP).await.expect("rebuild step");
             assert!(!p.progress.done, "crash must land mid-rebuild");
         });
     }
@@ -669,7 +668,7 @@ fn recover_step_equals_one_shot() {
     assert_eq!(report_a.was_clean, progress_b.was_clean);
     assert!(!report_a.was_clean, "the crash left dirty regions");
     assert_eq!(report_a.progress.total, progress_b.progress.total);
-    assert_eq!(report_a.granules_rewritten, progress_b.granules_rewritten);
+    assert_eq!(report_a.bytes_rewritten, progress_b.bytes_rewritten);
     // Both converge to clean: a crashless reopen + recover reports clean.
     for (data, parity, intents) in [
         (
@@ -977,11 +976,14 @@ fn clear_idle_and_settle_skip_rebuilding_parity() {
             intents: vec![spare_intent.clone(), rig.intents[1].clone()],
         };
 
-        // Rebuild only region 0 (4 granules); regions 1..3 remain zeros on spare.
+        // Rebuild only region 0 (64 KiB); regions 1..3 remain zeros on spare.
         {
             let core = rig.core.clone();
             drive(&mut exe, async move {
-                let p = core.rebuild_step(4).await.expect("partial rebuild step");
+                let p = core
+                    .rebuild_step(4 * STEP)
+                    .await
+                    .expect("partial rebuild step");
                 assert!(!p.progress.done, "{tag}: must stop mid-rebuild");
                 if use_settle {
                     core.settle().await.expect("settle mid-rebuild");
@@ -1052,7 +1054,7 @@ fn recover_settle_degrades_on_fatal_parity_intent_error() {
         })
     };
 
-    // Settle baseline, then write & flush ONE dirty region (region 0 = 4 granules)
+    // Settle baseline, then write & flush ONE dirty region (region 0 = 64 KiB)
     // without settling so recovery must recompute region 0 and then settle logs.
     {
         let core = rig.core.clone();

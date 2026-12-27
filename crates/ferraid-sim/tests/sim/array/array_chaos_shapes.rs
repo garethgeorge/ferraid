@@ -52,7 +52,7 @@ const PAGE: u64 = PAGE_SIZE as u64;
 
 #[test]
 fn p3_rs_three_disk_degraded_sequential_rebuild_and_beyond_tolerance() {
-    const GRANULE: u64 = 4096;
+    const CHUNK: u64 = 4096;
     const REGION: u64 = 16384;
     const N_PARITY: u32 = 3;
 
@@ -66,7 +66,7 @@ fn p3_rs_three_disk_degraded_sequential_rebuild_and_beyond_tolerance() {
     let _seed = sim_test_seed("p3_rs_three_disk_degraded_sequential_rebuild_and_beyond_tolerance");
     for (shape_idx, &data_lens) in shapes.iter().enumerate() {
         let seed = _seed.derived(shape_idx as u64);
-        let params = RigParams::new(GRANULE, REGION, [0x40 + shape_idx as u8; 16]);
+        let params = RigParams::new(REGION, [0x40 + shape_idx as u8; 16]);
         let mut ex = SimExecutor::from_seed(seed);
         let mut rng = substream(seed, "p3.workload");
 
@@ -78,7 +78,7 @@ fn p3_rs_three_disk_degraded_sequential_rebuild_and_beyond_tolerance() {
         for (v, &vlen) in data_lens.iter().enumerate() {
             let mut off = 0u64;
             while off < vlen {
-                let len = (GRANULE.min(vlen - off)) as usize;
+                let len = (CHUNK.min(vlen - off)) as usize;
                 let buf = make_buf(len, &mut rng);
                 let core = rig.core.clone();
                 let res = drive(&mut ex, async move { core.write(v, off, &buf).await });
@@ -98,7 +98,7 @@ fn p3_rs_three_disk_degraded_sequential_rebuild_and_beyond_tolerance() {
             let core = rig.core.clone();
             drive(&mut ex, async move { core.settle().await }).expect("settle");
         }
-        check_parity(&rig.data, &rig.parity, data_lens, N_PARITY, GRANULE, None)
+        check_parity(&rig.data, &rig.parity, data_lens, N_PARITY, None)
             .expect("initial P=3 parity consistent");
 
         // --- Simultaneous 3-disk degraded reads ---
@@ -124,10 +124,8 @@ fn p3_rs_three_disk_degraded_sequential_rebuild_and_beyond_tolerance() {
             let core = rig.core.clone();
             let dl = data_lens.to_vec();
             let sh = shadow.clone();
-            drive(&mut ex, async move {
-                verify_all(&core, &dl, &sh, GRANULE).await
-            })
-            .unwrap_or_else(|e| panic!("shape {shape_idx}: 3-disk degraded read failed: {e}"));
+            drive(&mut ex, async move { verify_all(&core, &dl, &sh).await })
+                .unwrap_or_else(|e| panic!("shape {shape_idx}: 3-disk degraded read failed: {e}"));
         }
 
         // For N >= 5, also verify live writes to a surviving healthy data disk while
@@ -136,7 +134,7 @@ fn p3_rs_three_disk_degraded_sequential_rebuild_and_beyond_tolerance() {
             let live_vdev = (0..data_lens.len())
                 .find(|&i| !victims.contains(&DiskRef::Data(i as u32)))
                 .unwrap();
-            let wbuf = make_buf(GRANULE as usize, &mut rng);
+            let wbuf = make_buf(CHUNK as usize, &mut rng);
             let wbytes = wbuf.as_slice().to_vec();
             let core = rig.core.clone();
             drive(
@@ -144,19 +142,17 @@ fn p3_rs_three_disk_degraded_sequential_rebuild_and_beyond_tolerance() {
                 async move { core.write(live_vdev, 0, &wbuf).await },
             )
             .expect("write while 3 disks failed");
-            shadow[live_vdev][..GRANULE as usize].copy_from_slice(&wbytes);
+            shadow[live_vdev][..CHUNK as usize].copy_from_slice(&wbytes);
 
             let core = rig.core.clone();
             let dl = data_lens.to_vec();
             let sh = shadow.clone();
-            drive(&mut ex, async move {
-                verify_all(&core, &dl, &sh, GRANULE).await
-            })
-            .expect("verify after write in 3-disk degraded mode");
+            drive(&mut ex, async move { verify_all(&core, &dl, &sh).await })
+                .expect("verify after write in 3-disk degraded mode");
         }
 
         // --- Sequential 3-disk rebuilds (with interleaved live writes on survivors) ---
-        let pc = pcover(data_lens, GRANULE);
+        let pc = pcover(data_lens, 512);
         for (step_idx, &victim) in victims.iter().enumerate() {
             match victim {
                 DiskRef::Data(i) => {
@@ -191,10 +187,10 @@ fn p3_rs_three_disk_degraded_sequential_rebuild_and_beyond_tolerance() {
                 }
             }
 
-            // Drive incremental rebuild_step(2) with interleaved live reads/writes!
+            // Drive incremental rebuild_step with interleaved live reads/writes!
             loop {
                 let core = rig.core.clone();
-                let rep = drive(&mut ex, async move { core.rebuild_step(2).await })
+                let rep = drive(&mut ex, async move { core.rebuild_step(2 * CHUNK).await })
                     .unwrap_or_else(|e| panic!("shape {shape_idx} rebuild {victim:?}: {e}"));
 
                 // Interleave a live write to a healthy data disk if one exists.
@@ -204,8 +200,8 @@ fn p3_rs_three_disk_degraded_sequential_rebuild_and_beyond_tolerance() {
                         .iter()
                         .any(|&(r, h)| r == DiskRef::Data(i as u32) && h == DiskHealth::Healthy)
                 }) {
-                    let off = (rng.random_range(0..(data_lens[healthy_v] / GRANULE))) * GRANULE;
-                    let wbuf = make_buf(GRANULE as usize, &mut rng);
+                    let off = (rng.random_range(0..(data_lens[healthy_v] / CHUNK))) * CHUNK;
+                    let wbuf = make_buf(CHUNK as usize, &mut rng);
                     let wbytes = wbuf.as_slice().to_vec();
                     let core = rig.core.clone();
                     drive(
@@ -213,7 +209,7 @@ fn p3_rs_three_disk_degraded_sequential_rebuild_and_beyond_tolerance() {
                         async move { core.write(healthy_v, off, &wbuf).await },
                     )
                     .expect("interleaved live write during rebuild");
-                    shadow[healthy_v][off as usize..off as usize + GRANULE as usize]
+                    shadow[healthy_v][off as usize..off as usize + CHUNK as usize]
                         .copy_from_slice(&wbytes);
                 }
 
@@ -235,16 +231,14 @@ fn p3_rs_three_disk_degraded_sequential_rebuild_and_beyond_tolerance() {
             let core = rig.core.clone();
             drive(&mut ex, async move { core.settle().await }).expect("post-rebuild settle");
         }
-        check_parity(&rig.data, &rig.parity, data_lens, N_PARITY, GRANULE, None)
+        check_parity(&rig.data, &rig.parity, data_lens, N_PARITY, None)
             .unwrap_or_else(|e| panic!("shape {shape_idx}: post-rebuild parity mismatch: {e}"));
         {
             let core = rig.core.clone();
             let dl = data_lens.to_vec();
             let sh = shadow.clone();
-            drive(&mut ex, async move {
-                verify_all(&core, &dl, &sh, GRANULE).await
-            })
-            .unwrap_or_else(|e| panic!("shape {shape_idx}: post-rebuild verify failed: {e}"));
+            drive(&mut ex, async move { verify_all(&core, &dl, &sh).await })
+                .unwrap_or_else(|e| panic!("shape {shape_idx}: post-rebuild verify failed: {e}"));
         }
 
         // --- 4-disk beyond-tolerance clean failure ---
@@ -266,7 +260,7 @@ fn p3_rs_three_disk_degraded_sequential_rebuild_and_beyond_tolerance() {
         for failed_v in 0..3usize {
             let core = rig.core.clone();
             let res = drive(&mut ex, async move {
-                let mut buf = AlignedBuf::new(GRANULE as usize);
+                let mut buf = AlignedBuf::new(CHUNK as usize);
                 core.read(failed_v, 0, &mut buf).await
             });
             assert!(
@@ -278,13 +272,13 @@ fn p3_rs_three_disk_degraded_sequential_rebuild_and_beyond_tolerance() {
         // Reading a STILL-HEALTHY data disk (Data(3)) must still succeed cleanly!
         {
             let core = rig.core.clone();
-            let mut buf = AlignedBuf::new(GRANULE as usize);
+            let mut buf = AlignedBuf::new(CHUNK as usize);
             let (res, got) = drive(&mut ex, async move {
                 let r = core.read(3, 0, &mut buf).await;
                 (r, buf)
             });
             res.expect("healthy Data(3) still readable even with 4 other disks failed");
-            assert_eq!(got.as_slice(), &shadow[3][..GRANULE as usize]);
+            assert_eq!(got.as_slice(), &shadow[3][..CHUNK as usize]);
         }
     }
 }
@@ -295,7 +289,7 @@ fn p3_rs_three_disk_degraded_sequential_rebuild_and_beyond_tolerance() {
 
 #[test]
 fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
-    const GRANULE: u64 = 4096;
+    const CHUNK: u64 = 4096;
     const REGION: u64 = 4096;
     const N_DATA: usize = 12;
     const N_PARITY: u32 = 2;
@@ -325,7 +319,7 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
             _ => ((i as u64 + 2) * 4) * REGION,
         };
     }
-    let pc = pcover(&data_lens, GRANULE);
+    let pc = pcover(&data_lens, 512);
     assert_eq!(pc, FULL_LEN);
 
     let mut ex = SimExecutor::from_seed(seed);
@@ -382,33 +376,33 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
             assert_eq!(log.params().region_count(), REGION_COUNT);
             intents.push(log);
         }
-        let layout = ArrayLayout::new(GRANULE, REGION, N_DATA as u32, N_PARITY).unwrap();
+        let layout = ArrayLayout::new(REGION, N_DATA as u32, N_PARITY).unwrap();
         open_sim_core(layout, data.to_vec(), parity.to_vec(), intents).expect("wide ArrayCore::new")
     };
 
     let core = build_core(&mut ex, &data_devs, &parity_devs, &intent_devs, true);
 
-    // Sparse shadow of touched (vdev, granule_index) -> 4 KiB bytes.
+    // Sparse shadow of touched (vdev, chunk_index) -> 4 KiB bytes.
     let mut shadow: BTreeMap<(usize, u64), Vec<u8>> = BTreeMap::new();
-    let mut touched_granules: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+    let mut touched_chunks: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
 
-    // Helper: write a granule on `vdev` at `gpos`, updating sparse shadow.
+    // Helper: write a chunk on `vdev` at `cpos`, updating sparse shadow.
     fn do_wide_write(
         ex: &mut SimExecutor,
         core: &Rc<ArrayCore<SimDev>>,
         vdev: usize,
-        gpos: u64,
+        cpos: u64,
         rng: &mut rand_chacha::ChaCha8Rng,
         shadow: &mut BTreeMap<(usize, u64), Vec<u8>>,
         touched: &mut std::collections::BTreeSet<u64>,
     ) {
-        let buf = make_buf(GRANULE as usize, rng);
+        let buf = make_buf(CHUNK as usize, rng);
         let bytes = buf.as_slice().to_vec();
         let c = core.clone();
-        drive(ex, async move { c.write(vdev, gpos * GRANULE, &buf).await })
-            .unwrap_or_else(|e| panic!("wide write vdev {vdev} gpos {gpos} failed: {e}"));
-        shadow.insert((vdev, gpos), bytes);
-        touched.insert(gpos);
+        drive(ex, async move { c.write(vdev, cpos * CHUNK, &buf).await })
+            .unwrap_or_else(|e| panic!("wide write vdev {vdev} cpos {cpos} failed: {e}"));
+        shadow.insert((vdev, cpos), bytes);
+        touched.insert(cpos);
     }
 
     // Phase 1: Write across ALL 12 data disks in page 0, across the exact page 0/1
@@ -421,7 +415,7 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
             0,
             &mut rng,
             &mut shadow,
-            &mut touched_granules,
+            &mut touched_chunks,
         );
         do_wide_write(
             &mut ex,
@@ -430,24 +424,21 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
             (v as u64 % 5) + 1,
             &mut rng,
             &mut shadow,
-            &mut touched_granules,
+            &mut touched_chunks,
         );
     }
-    // Straddle the exact 32_319 -> 32_320 bitmap page boundary with a single 2-granule write!
+    // Straddle the exact 32_319 -> 32_320 bitmap page boundary with a single 2-chunk write!
     {
-        let buf = make_buf((2 * GRANULE) as usize, &mut rng);
+        let buf = make_buf((2 * CHUNK) as usize, &mut rng);
         let bytes = buf.as_slice().to_vec();
         let c = core.clone();
-        let off = (REGIONS_PER_PAGE - 1) * GRANULE;
+        let off = (REGIONS_PER_PAGE - 1) * CHUNK;
         drive(&mut ex, async move { c.write(0, off, &buf).await })
             .expect("boundary-straddling write");
-        shadow.insert(
-            (0, REGIONS_PER_PAGE - 1),
-            bytes[..GRANULE as usize].to_vec(),
-        );
-        shadow.insert((0, REGIONS_PER_PAGE), bytes[GRANULE as usize..].to_vec());
-        touched_granules.insert(REGIONS_PER_PAGE - 1);
-        touched_granules.insert(REGIONS_PER_PAGE);
+        shadow.insert((0, REGIONS_PER_PAGE - 1), bytes[..CHUNK as usize].to_vec());
+        shadow.insert((0, REGIONS_PER_PAGE), bytes[CHUNK as usize..].to_vec());
+        touched_chunks.insert(REGIONS_PER_PAGE - 1);
+        touched_chunks.insert(REGIONS_PER_PAGE);
     }
     do_wide_write(
         &mut ex,
@@ -456,8 +447,8 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
         REGIONS_PER_PAGE,
         &mut rng,
         &mut shadow,
-        &mut touched_granules,
-    ); // last granule of Data(6), page 1!
+        &mut touched_chunks,
+    ); // last chunk of Data(6), page 1!
     do_wide_write(
         &mut ex,
         &core,
@@ -465,7 +456,7 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
         REGIONS_PER_PAGE + 10,
         &mut rng,
         &mut shadow,
-        &mut touched_granules,
+        &mut touched_chunks,
     );
     do_wide_write(
         &mut ex,
@@ -474,7 +465,7 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
         REGION_COUNT - 1,
         &mut rng,
         &mut shadow,
-        &mut touched_granules,
+        &mut touched_chunks,
     ); // very last region 32_199!
     do_wide_write(
         &mut ex,
@@ -483,7 +474,7 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
         REGION_COUNT - 1,
         &mut rng,
         &mut shadow,
-        &mut touched_granules,
+        &mut touched_chunks,
     );
 
     // Assert dirty bitmap has bits set on BOTH page 0 and page 1!
@@ -516,7 +507,7 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
         2,
         &mut rng,
         &mut shadow,
-        &mut touched_granules,
+        &mut touched_chunks,
     );
     do_wide_write(
         &mut ex,
@@ -525,7 +516,7 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
         REGIONS_PER_PAGE - 1,
         &mut rng,
         &mut shadow,
-        &mut touched_granules,
+        &mut touched_chunks,
     );
     do_wide_write(
         &mut ex,
@@ -534,7 +525,7 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
         REGIONS_PER_PAGE,
         &mut rng,
         &mut shadow,
-        &mut touched_granules,
+        &mut touched_chunks,
     );
     do_wide_write(
         &mut ex,
@@ -543,23 +534,23 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
         REGION_COUNT - 1,
         &mut rng,
         &mut shadow,
-        &mut touched_granules,
+        &mut touched_chunks,
     );
 
     // Clear ONLY regions idle before tick 115? Advance to 105 with dwell 50 (none cleared),
     // then add a concurrent un-flushed write + DelaySteps on parity before power cut!
     parity_devs[0].push_fault(OpKind::Write, FaultAction::DelaySteps(2));
     {
-        let buf = make_buf(GRANULE as usize, &mut rng);
+        let buf = make_buf(CHUNK as usize, &mut rng);
         let c = core.clone();
         ex.spawn(async move {
-            let _ = c.write(11, (REGIONS_PER_PAGE + 3) * GRANULE, &buf).await;
+            let _ = c.write(11, (REGIONS_PER_PAGE + 3) * CHUNK, &buf).await;
         });
         for _ in 0..3 {
             ex.step();
         }
         ex.clear_tasks();
-        touched_granules.insert(REGIONS_PER_PAGE + 3);
+        touched_chunks.insert(REGIONS_PER_PAGE + 3);
     }
     drop(core);
 
@@ -587,24 +578,24 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
         drive(&mut ex, async move { c.recover().await }).expect("multi-page recover")
     };
     assert!(rep.progress.done);
-    assert!(rep.granules_rewritten > 0);
+    assert!(rep.bytes_rewritten > 0);
 
-    // Phase 5: Sparse RS codeword audit across EVERY touched granule (page 0, boundary, page 1)!
+    // Phase 5: Sparse RS codeword audit across EVERY touched chunk (page 0, boundary, page 1)!
     let code = ParityCode::new(N_DATA, N_PARITY as usize).unwrap();
-    for &gpos in &touched_granules {
+    for &cpos in &touched_chunks {
         let mut shards: Vec<Vec<u8>> = Vec::with_capacity(N_DATA);
         for v in 0..N_DATA {
-            let off = gpos * GRANULE;
+            let off = cpos * CHUNK;
             if off < data_lens[v] {
                 let d = data_devs[v].clone();
-                let mut buf = AlignedBuf::new(GRANULE as usize);
+                let mut buf = AlignedBuf::new(CHUNK as usize);
                 let got = drive(&mut ex, async move {
                     d.read_at(off, &mut buf).await.unwrap();
                     buf
                 });
                 shards.push(got.as_slice().to_vec());
             } else {
-                shards.push(vec![0u8; GRANULE as usize]);
+                shards.push(vec![0u8; CHUNK as usize]);
             }
         }
         let data_shards: Vec<DataShard<'_>> = shards
@@ -612,7 +603,7 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
             .enumerate()
             .map(|(i, s)| DataShard::new(DataSlot::new(i as u8).unwrap(), s.as_slice()))
             .collect();
-        let mut expected_p = vec![vec![0u8; GRANULE as usize]; N_PARITY as usize];
+        let mut expected_p = vec![vec![0u8; CHUNK as usize]; N_PARITY as usize];
         let mut par_shards: Vec<ParityShardMut<'_>> = expected_p
             .iter_mut()
             .enumerate()
@@ -624,15 +615,15 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
 
         for j in 0..N_PARITY as usize {
             let p = parity_devs[j].clone();
-            let mut pbuf = AlignedBuf::new(GRANULE as usize);
+            let mut pbuf = AlignedBuf::new(CHUNK as usize);
             let got = drive(&mut ex, async move {
-                p.read_at(gpos * GRANULE, &mut pbuf).await.unwrap();
+                p.read_at(cpos * CHUNK, &mut pbuf).await.unwrap();
                 pbuf
             });
             assert_eq!(
                 got.as_slice(),
                 expected_p[j].as_slice(),
-                "wide N=12 parity {j} inconsistent at granule {gpos} after multi-page recovery!"
+                "wide N=12 parity {j} inconsistent at chunk {cpos} after multi-page recovery!"
             );
         }
     }
@@ -644,23 +635,23 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
     data_devs[0].kill();
     data_devs[11].kill();
 
-    for (&(vdev, gpos), expected) in &shadow {
-        if vdev == 11 && gpos == REGIONS_PER_PAGE + 3 {
+    for (&(vdev, cpos), expected) in &shadow {
+        if vdev == 11 && cpos == REGIONS_PER_PAGE + 3 {
             continue; // was in-flight at power cut
         }
         // Check against durable state (all Phase 1 & Phase 2 writes were flushed by clear_idle!)
-        if gpos == 0 || gpos == REGIONS_PER_PAGE + 10 {
+        if cpos == 0 || cpos == REGIONS_PER_PAGE + 10 {
             let c = recovered_core.clone();
-            let mut buf = AlignedBuf::new(GRANULE as usize);
+            let mut buf = AlignedBuf::new(CHUNK as usize);
             let (r, got) = drive(&mut ex, async move {
-                let r = c.read(vdev, gpos * GRANULE, &mut buf).await;
+                let r = c.read(vdev, cpos * CHUNK, &mut buf).await;
                 (r, buf)
             });
-            r.unwrap_or_else(|e| panic!("wide degraded read vdev {vdev} gpos {gpos}: {e}"));
+            r.unwrap_or_else(|e| panic!("wide degraded read vdev {vdev} cpos {cpos}: {e}"));
             assert_eq!(
                 got.as_slice(),
                 expected.as_slice(),
-                "wide degraded mismatch vdev {vdev} gpos {gpos}"
+                "wide degraded mismatch vdev {vdev} cpos {cpos}"
             );
         }
     }
@@ -673,7 +664,7 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
 #[test]
 fn mixed_512e_4kn_alignment_and_ragged_zero_extension() {
     let _seed = sim_test_seed("mixed_512e_4kn_alignment_and_ragged_zero_extension");
-    const GRANULE: u64 = 65536; // 64 KiB granule — disks below are NON-64KiB-aligned!
+    const STEP: u64 = 65536; // 64 KiB region — disks below are NON-64KiB-aligned!
     const REGION: u64 = 65536;
     const UUID: [u8; 16] = [0x51; 16];
 
@@ -684,8 +675,8 @@ fn mixed_512e_4kn_alignment_and_ragged_zero_extension() {
     // Parity(0): 512e
     {
         let seed = _seed.derived(0);
-        let data_lens = [4096 + 512, GRANULE + 12288, 2 * GRANULE + 1536];
-        let pc = pcover(&data_lens, GRANULE);
+        let data_lens = [4096 + 512, STEP + 12288, 2 * STEP + 1536];
+        let pc = pcover(&data_lens, 512);
         let mut ex = SimExecutor::from_seed(seed);
         let mut rng = substream(seed, "mixed.a");
 
@@ -702,7 +693,7 @@ fn mixed_512e_4kn_alignment_and_ragged_zero_extension() {
             })
             .unwrap()
         };
-        let layout = ArrayLayout::new(GRANULE, REGION, 3, 1).unwrap();
+        let layout = ArrayLayout::new(REGION, 3, 1).unwrap();
         let data_devs = vec![d0, d1, d2];
         let parity_devs = vec![p0];
         let core = open_sim_core(
@@ -739,10 +730,10 @@ fn mixed_512e_4kn_alignment_and_ragged_zero_extension() {
             (0usize, 0u64, 512usize),
             (0, 4096, 512), // exact ragged tail of Data(0)
             (1, 0, 4096),
-            (1, GRANULE + 8192, 4096), // exact ragged tail of Data(1)
+            (1, STEP + 8192, 4096), // exact ragged tail of Data(1)
             (2, 0, 1536),
-            (2, GRANULE - 512, 1024), // crosses 64 KiB granule boundary at 512B align!
-            (2, 2 * GRANULE + 1024, 512), // exact ragged tail beyond shorter disks' EOF!
+            (2, STEP - 512, 1024), // crosses 64 KiB region boundary at 512B align!
+            (2, 2 * STEP + 1024, 512), // exact ragged tail beyond shorter disks' EOF!
         ] {
             let b = make_buf(len, &mut rng);
             let bytes = b.as_slice().to_vec();
@@ -764,7 +755,7 @@ fn mixed_512e_4kn_alignment_and_ragged_zero_extension() {
 
         let c = core.clone();
         drive(&mut ex, async move { c.settle().await }).unwrap();
-        check_parity(&data_devs, &parity_devs, &data_lens, 1, GRANULE, None)
+        check_parity(&data_devs, &parity_devs, &data_lens, 1, None)
             .expect("subcase A ragged zero-extension parity");
 
         // Fail longest ragged disk Data(2) -> reconstruct every byte including beyond
@@ -775,11 +766,8 @@ fn mixed_512e_4kn_alignment_and_ragged_zero_extension() {
             let c = core.clone();
             let dl = data_lens.to_vec();
             let sh = shadow.clone();
-            drive(
-                &mut ex,
-                async move { verify_all(&c, &dl, &sh, GRANULE).await },
-            )
-            .expect("subcase A degraded verify with Data(2) failed");
+            drive(&mut ex, async move { verify_all(&c, &dl, &sh).await })
+                .expect("subcase A degraded verify with Data(2) failed");
         }
     }
 
@@ -788,8 +776,8 @@ fn mixed_512e_4kn_alignment_and_ragged_zero_extension() {
     {
         let seed = _seed.derived(1);
         // All lengths are 4KiB multiples, NONE are 64KiB multiples!
-        let data_lens = [5 * 4096, GRANULE + 3 * 4096, 2 * GRANULE + 4096];
-        let pc = pcover(&data_lens, GRANULE);
+        let data_lens = [5 * 4096, STEP + 3 * 4096, 2 * STEP + 4096];
+        let pc = pcover(&data_lens, 4096);
         let mut ex = SimExecutor::from_seed(seed);
         let mut rng = substream(seed, "mixed.b");
 
@@ -811,7 +799,7 @@ fn mixed_512e_4kn_alignment_and_ragged_zero_extension() {
                 .unwrap(),
             );
         }
-        let layout = ArrayLayout::new(GRANULE, REGION, 3, 2).unwrap();
+        let layout = ArrayLayout::new(REGION, 3, 2).unwrap();
         let mut data_devs = vec![d0, d1, d2];
         let parity_devs = vec![p0, p1];
         let core = open_sim_core(layout, data_devs.clone(), parity_devs.clone(), intents)
@@ -831,7 +819,7 @@ fn mixed_512e_4kn_alignment_and_ragged_zero_extension() {
         }
 
         // 4 KiB-aligned writes across all ragged disks (including crossing 64 KiB boundary
-        // and writing tail partial granules).
+        // and writing tail partial blocks).
         let mut shadow: Vec<Vec<u8>> = data_lens.iter().map(|&l| vec![0u8; l as usize]).collect();
         for (v, &vlen) in data_lens.iter().enumerate() {
             let mut off = 0u64;
@@ -849,7 +837,7 @@ fn mixed_512e_4kn_alignment_and_ragged_zero_extension() {
             let c = core.clone();
             drive(&mut ex, async move { c.settle().await }).unwrap();
         }
-        check_parity(&data_devs, &parity_devs, &data_lens, 2, GRANULE, None)
+        check_parity(&data_devs, &parity_devs, &data_lens, 2, None)
             .expect("subcase B ragged parity");
 
         // Fail BOTH shortest Data(0) (512e) and longest Data(2) (512e) simultaneously!
@@ -861,11 +849,8 @@ fn mixed_512e_4kn_alignment_and_ragged_zero_extension() {
             let c = core.clone();
             let dl = data_lens.to_vec();
             let sh = shadow.clone();
-            drive(
-                &mut ex,
-                async move { verify_all(&c, &dl, &sh, GRANULE).await },
-            )
-            .expect("subcase B 2-disk degraded verify");
+            drive(&mut ex, async move { verify_all(&c, &dl, &sh).await })
+                .expect("subcase B 2-disk degraded verify");
         }
 
         // Rebuild shortest ragged disk Data(0) onto a 4Kn spare of exact ragged length!
@@ -875,7 +860,7 @@ fn mixed_512e_4kn_alignment_and_ragged_zero_extension() {
         data_devs[0] = spare0;
         loop {
             let c = core.clone();
-            let rep = drive(&mut ex, async move { c.rebuild_step(1).await }).unwrap();
+            let rep = drive(&mut ex, async move { c.rebuild_step(STEP).await }).unwrap();
             if rep.progress.done {
                 break;
             }
@@ -885,11 +870,8 @@ fn mixed_512e_4kn_alignment_and_ragged_zero_extension() {
             let c = core.clone();
             let dl = data_lens.to_vec();
             let sh = shadow.clone();
-            drive(
-                &mut ex,
-                async move { verify_all(&c, &dl, &sh, GRANULE).await },
-            )
-            .expect("subcase B post-rebuild verify");
+            drive(&mut ex, async move { verify_all(&c, &dl, &sh).await })
+                .expect("subcase B post-rebuild verify");
         }
     }
 }
@@ -1137,7 +1119,7 @@ impl CoordinatorConfig {
 
 #[test]
 fn simulated_coordinator_lifecycle_races_on_executor() {
-    const GRANULE: u64 = 4096;
+    const CHUNK: u64 = 4096;
     const REGION: u64 = 16384;
     const N_PARITY: u32 = 2;
     const SEEDS: u64 = 12;
@@ -1148,9 +1130,9 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
         let mut rng = substream(seed, "coord_race.setup");
         let n_data: usize = if case_idx % 2 == 0 { 3 } else { 4 };
         let data_usable_lens: Vec<u64> = (0..n_data)
-            .map(|i| (8 + (i as u64) * 2) * GRANULE) // ragged: 32, 40, 48 (, 56) KiB
+            .map(|i| (8 + (i as u64) * 2) * CHUNK) // ragged: 32, 40, 48 (, 56) KiB
             .collect();
-        let pc = pcover(&data_usable_lens, GRANULE);
+        let pc = pcover(&data_usable_lens, 512);
         let array_guid = coord_pool_guid(seed, 0xAA, 0);
         let uuid = array_guid.as_guid().0;
 
@@ -1209,7 +1191,6 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
             config_placement: ConfigPlacement::OnDisk,
             array_guid,
             array_name: PoolName::new(format!("race-pool-{seed}")).expect("valid pool name"),
-            granule_size: GRANULE,
             region_size: REGION,
             io_align: DEFAULT_IO_ALIGN,
             members,
@@ -1233,7 +1214,7 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
             .expect("coord intent create");
             intents.push(log);
         }
-        let layout = ArrayLayout::new(GRANULE, REGION, n_data as u32, N_PARITY).unwrap();
+        let layout = ArrayLayout::new(REGION, n_data as u32, N_PARITY).unwrap();
         let data_wins: Vec<SimDev> = raw_data
             .iter()
             .zip(&data_usable_lens)
@@ -1263,18 +1244,18 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
         for (v, &vlen) in data_usable_lens.iter().enumerate() {
             let mut off = 0u64;
             while off < vlen {
-                let b = make_buf(GRANULE as usize, &mut rng);
+                let b = make_buf(CHUNK as usize, &mut rng);
                 let bytes = b.as_slice().to_vec();
                 let c = core.clone();
                 drive(&mut ex, async move { c.write(v, off, &b).await }).unwrap();
-                shadow.borrow_mut()[v][off as usize..off as usize + GRANULE as usize]
+                shadow.borrow_mut()[v][off as usize..off as usize + CHUNK as usize]
                     .copy_from_slice(&bytes);
-                off += GRANULE;
+                off += CHUNK;
             }
         }
 
         // --- Task group 1: 3 concurrent guest IO workers (reads, writes, flushes) ---
-        // Each worker owns a DISJOINT set of granule offsets so concurrent writes never
+        // Each worker owns a DISJOINT set of chunk offsets so concurrent writes never
         // race each other on the exact same byte in `shadow`, while still hammering
         // shared stripes, shared intent logs, `clear_idle`, and rebuilds!
         for worker_id in 0..3usize {
@@ -1286,28 +1267,28 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
             ex.spawn(async move {
                 while !stop.get() {
                     let v = wrng.random_range(0..dl.len());
-                    let n_grans = (dl[v] / GRANULE) as usize;
-                    // Partition granules by `g % 3 == worker_id` so shadow updates are exact.
-                    let candidates: Vec<u64> = (0..n_grans)
+                    let n_chunks = (dl[v] / CHUNK) as usize;
+                    // Partition chunks by `g % 3 == worker_id` so shadow updates are exact.
+                    let candidates: Vec<u64> = (0..n_chunks)
                         .filter(|g| g % 3 == worker_id)
                         .map(|g| g as u64)
                         .collect();
-                    let gpos = candidates[wrng.random_range(0..candidates.len())];
-                    let off = gpos * GRANULE;
+                    let cpos = candidates[wrng.random_range(0..candidates.len())];
+                    let off = cpos * CHUNK;
                     match wrng.random_range(0..10u8) {
                         0..=5 => {
-                            let buf = make_buf(GRANULE as usize, &mut wrng);
+                            let buf = make_buf(CHUNK as usize, &mut wrng);
                             let bytes = buf.as_slice().to_vec();
                             if c.write(v, off, &buf).await.is_ok() {
-                                sh.borrow_mut()[v][off as usize..off as usize + GRANULE as usize]
+                                sh.borrow_mut()[v][off as usize..off as usize + CHUNK as usize]
                                     .copy_from_slice(&bytes);
                             }
                         }
                         6..=8 => {
-                            let mut buf = AlignedBuf::new(GRANULE as usize);
+                            let mut buf = AlignedBuf::new(CHUNK as usize);
                             if c.read(v, off, &mut buf).await.is_ok() {
                                 let exp =
-                                    &sh.borrow()[v][off as usize..off as usize + GRANULE as usize];
+                                    &sh.borrow()[v][off as usize..off as usize + CHUNK as usize];
                                 assert_eq!(
                                     buf.as_slice(),
                                     exp,
@@ -1419,7 +1400,7 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                         .expect("non-zero spare1 guid"),
                     new_meta_part_uuid: None,
                     new_intent_part_uuid: None,
-                    cursor_granule: 0,
+                    cursor_bytes: 0,
                     parity_epoch: 0,
                 };
                 *rstate.borrow_mut() = Some(rs1.encode_page().to_vec());
@@ -1447,14 +1428,17 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                     }
                 }
 
-                // Step rebuild PARTWAY (2 granules), then inject MID-REBUILD `fail_disk` race!
-                let r1 = c.rebuild_step(2).await.expect("partial rebuild_step");
+                // Step rebuild PARTWAY (8 KiB), then inject MID-REBUILD `fail_disk` race!
+                let r1 = c
+                    .rebuild_step(2 * CHUNK)
+                    .await
+                    .expect("partial rebuild_step");
                 assert!(!r1.progress.done, "rebuild should still be in progress");
 
                 // Fail the SPARE ITSELF mid-rebuild!
                 c.fail_disk(first_target);
                 spare1.kill();
-                let mid_err = c.rebuild_step(2).await;
+                let mid_err = c.rebuild_step(2 * CHUNK).await;
                 assert!(
                     mid_err.is_err(),
                     "seed {seed}: rebuild_step must fail cleanly after spare failed mid-rebuild"
@@ -1516,7 +1500,10 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                     }
                 }
                 loop {
-                    let rep = c.rebuild_step(2).await.expect("spare #2 rebuild_step");
+                    let rep = c
+                        .rebuild_step(2 * CHUNK)
+                        .await
+                        .expect("spare #2 rebuild_step");
                     yield_now().await;
                     if rep.progress.done {
                         break;
@@ -1585,7 +1572,10 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                     }
                 }
                 loop {
-                    let rep = c.rebuild_step(2).await.expect("spare #3 rebuild_step");
+                    let rep = c
+                        .rebuild_step(2 * CHUNK)
+                        .await
+                        .expect("spare #3 rebuild_step");
                     yield_now().await;
                     if rep.progress.done {
                         break;
@@ -1657,17 +1647,14 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
             // Audit data shadow & full RS parity on live disks!
             let ld = live_data.borrow().clone();
             let lp = live_parity.borrow().clone();
-            check_usable_parity(&ld, &lp, &data_usable_lens, N_PARITY, GRANULE, None)
+            check_parity(&ld, &lp, &data_usable_lens, N_PARITY, None)
                 .unwrap_or_else(|e| panic!("seed {seed}: post-settle parity error: {e}"));
             {
                 let c = core.clone();
                 let dl = data_usable_lens.clone();
                 let sh = shadow.borrow().clone();
-                drive(
-                    &mut ex,
-                    async move { verify_all(&c, &dl, &sh, GRANULE).await },
-                )
-                .unwrap_or_else(|e| panic!("seed {seed}: post-settle verify error: {e}"));
+                drive(&mut ex, async move { verify_all(&c, &dl, &sh).await })
+                    .unwrap_or_else(|e| panic!("seed {seed}: post-settle verify error: {e}"));
             }
         } else if case_idx % 3 == 1 {
             // Run until lifecycle completes (while IO + clear_idle + reconcile are still raging!),
@@ -1747,7 +1734,7 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
             assert!(rec.progress.done);
 
             // 3. Post-recovery RS parity MUST be 100% consistent across all live disks!
-            check_usable_parity(&ld, &lp, &data_usable_lens, N_PARITY, GRANULE, None)
+            check_parity(&ld, &lp, &data_usable_lens, N_PARITY, None)
                 .unwrap_or_else(|e| panic!("seed {seed}: post-crash-recovery parity error: {e}"));
 
             // 4. Verify degraded reads after failing 2 disks match the surviving durable data!
@@ -1764,7 +1751,7 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                 let c = reopened_core.clone();
                 let dl = data_usable_lens.clone();
                 drive(&mut ex, async move {
-                    verify_all(&c, &dl, &post_durable_data, GRANULE).await
+                    verify_all(&c, &dl, &post_durable_data).await
                 })
                 .unwrap_or_else(|e| panic!("seed {seed}: post-crash 2-disk degraded read: {e}"));
             }
@@ -1894,8 +1881,8 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
             };
             assert!(rec.progress.done);
             assert_eq!(
-                rec.unrecoverable_granules, 0,
-                "seed {seed}: within P=2 tolerance, all granules must be recoverable"
+                rec.unrecoverable_bytes, 0,
+                "seed {seed}: within P=2 tolerance, all bytes must be recoverable"
             );
 
             // Rebuild any absent members back to Healthy, settle, and assert 100% RS parity!
@@ -1939,7 +1926,8 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                 }
                 loop {
                     let c = reopened_core.clone();
-                    let rep = drive(&mut ex, async move { c.rebuild_step(4).await }).unwrap();
+                    let rep =
+                        drive(&mut ex, async move { c.rebuild_step(4 * CHUNK).await }).unwrap();
                     if rep.progress.done {
                         break;
                     }
@@ -1949,7 +1937,7 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                 let c = reopened_core.clone();
                 drive(&mut ex, async move { c.settle().await }).unwrap();
             }
-            check_usable_parity(&ld, &lp, &data_usable_lens, N_PARITY, GRANULE, None)
+            check_parity(&ld, &lp, &data_usable_lens, N_PARITY, None)
                 .unwrap_or_else(|e| panic!("seed {seed}: post-mid-crash rebuild parity: {e}"));
         }
     }
@@ -1963,12 +1951,12 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
 /// dirty bit — permanently corrupting parity!).
 #[test]
 fn ragged_absent_short_disk_recovery_must_zero_extend_past_eof() {
-    const GRANULE: u64 = 4096;
+    const CHUNK: u64 = 4096;
     const REGION: u64 = 4096;
     let _seed = sim_test_seed("ragged_absent_short_disk_recovery_must_zero_extend_past_eof");
     let seed = _seed.get();
-    let params = RigParams::new(GRANULE, REGION, [0x99; 16]);
-    const DATA_LENS: [u64; 2] = [4096, 8192]; // Data(0) = 1 granule, Data(1) = 2 granules
+    let params = RigParams::new(REGION, [0x99; 16]);
+    const DATA_LENS: [u64; 2] = [4096, 8192]; // Data(0) = 4 KiB, Data(1) = 8 KiB
 
     let mut ex = SimExecutor::from_seed(seed);
     let rig = drive(&mut ex, SimRig::build(seed, &DATA_LENS, 1, params)).unwrap();
@@ -1977,13 +1965,13 @@ fn ragged_absent_short_disk_recovery_must_zero_extend_past_eof() {
     rig.core.fail_disk(DiskRef::Data(0));
     rig.data[0].kill();
 
-    // Write `0xAB` to Data(1) at granule 1 (off = 4096 >= Data(0).len() = 4096, region 1).
+    // Write `0xAB` to Data(1) at offset 4096 (>= Data(0).len() = 4096, region 1).
     // Flush Data(1) so the new data is durable, while tearing Parity(0)'s parity-data write
     // AFTER its intent-log mark for region 1 was durably flushed!
     rig.parity[0].push_fault(OpKind::Write, FaultAction::DropWrite); // RMW parity write torn!
     {
         let c = rig.core.clone();
-        let mut buf = AlignedBuf::new(GRANULE as usize);
+        let mut buf = AlignedBuf::new(CHUNK as usize);
         buf.as_mut_slice().fill(0xAB);
         drive(&mut ex, async move {
             c.write(1, 4096, &buf).await.unwrap();
@@ -2017,7 +2005,7 @@ fn ragged_absent_short_disk_recovery_must_zero_extend_past_eof() {
     );
 
     // Reboot with Data(0) Absent (inert stand-in of len 4096), Data(1) Healthy, Parity(0) Healthy.
-    let pc = pcover(&DATA_LENS, GRANULE);
+    let pc = pcover(&DATA_LENS, 512);
     let i0_cl = intent_devs[0].clone();
     let reopened_intent = drive(&mut ex, async move {
         ferraid_sim::testkit::open_or_recreate_intent(&i0_cl, REGION, pc, params.uuid).await
@@ -2028,7 +2016,7 @@ fn ragged_absent_short_disk_recovery_must_zero_extend_past_eof() {
         "region 1 must be dirty on Parity(0) after power cut"
     );
 
-    let layout = ArrayLayout::new(GRANULE, REGION, 2, 1).unwrap();
+    let layout = ArrayLayout::new(REGION, 2, 1).unwrap();
     let d_inits = vec![
         DataMemberInit::Absent {
             slot: DataSlot::new(0).unwrap(),
@@ -2050,73 +2038,14 @@ fn ragged_absent_short_disk_recovery_must_zero_extend_past_eof() {
         drive(&mut ex, async move { c.recover().await }).unwrap()
     };
     assert!(rec.progress.done);
-    assert_eq!(rec.unrecoverable_granules, 0);
+    assert_eq!(rec.unrecoverable_bytes, 0);
 
-    // Granule 1 lies strictly past Data(0).len() (4096), so Data(0)[1] == 0x00!
-    // Parity(0)[1] MUST now be `0x00 ^ 0xAB == 0xAB`, NOT stale `0x00`!
+    // Offset 4096..8192 lies strictly past Data(0).len() (4096), so Data(0) is 0x00!
+    // Parity(0)[4096..8192] MUST now be `0x00 ^ 0xAB == 0xAB`, NOT stale `0x00`!
     let p_snap = parity_devs[0].durable_snapshot();
     assert!(
         p_snap[4096..8192].iter().all(|&b| b == 0xAB),
         "silent parity corruption: Parity(0)[1] stayed {:02x} instead of 0xAB after degraded recovery past absent Data(0) EOF!",
         p_snap[4096]
     );
-}
-
-/// Like `testkit::check_parity`, but slices each data disk's durable snapshot to its
-/// `usable` prefix `[0, data_lens[i])` so tail metadata regions on data disks are never
-/// folded into the RS codeword check.
-fn check_usable_parity(
-    data: &[SimDev],
-    parity: &[SimDev],
-    data_usable_lens: &[u64],
-    n_parity: u32,
-    granule: u64,
-    live: Option<&[usize]>,
-) -> Result<(), String> {
-    let dsnaps: Vec<Vec<u8>> = data
-        .iter()
-        .zip(data_usable_lens)
-        .map(|(d, &ulen)| d.durable_snapshot()[..ulen as usize].to_vec())
-        .collect();
-    let psnaps: Vec<Vec<u8>> = parity.iter().map(|p| p.durable_snapshot()).collect();
-    let gsize = granule as usize;
-    let pc = pcover(data_usable_lens, granule) as usize;
-    let n_parity = n_parity as usize;
-    let all: Vec<usize> = (0..n_parity).collect();
-    let indices: &[usize] = live.unwrap_or(&all);
-    let code = ParityCode::new(data_usable_lens.len(), n_parity).unwrap();
-    for gpos in 0..pc / gsize {
-        let gs = gpos * gsize;
-        let shards: Vec<Vec<u8>> = dsnaps
-            .iter()
-            .map(|s| {
-                let mut v = vec![0u8; gsize];
-                if gs < s.len() {
-                    let n = (s.len() - gs).min(gsize);
-                    v[..n].copy_from_slice(&s[gs..gs + n]);
-                }
-                v
-            })
-            .collect();
-        let data_shards: Vec<DataShard<'_>> = shards
-            .iter()
-            .enumerate()
-            .map(|(i, v)| DataShard::new(DataSlot::new(i as u8).unwrap(), v.as_slice()))
-            .collect();
-        let mut pout: Vec<Vec<u8>> = (0..n_parity).map(|_| vec![0u8; gsize]).collect();
-        let mut par_shards: Vec<ParityShardMut<'_>> = pout
-            .iter_mut()
-            .enumerate()
-            .map(|(j, v)| {
-                ParityShardMut::new(ParityKind::try_from(j as u8).unwrap(), v.as_mut_slice())
-            })
-            .collect();
-        code.encode(&data_shards, &mut par_shards).unwrap();
-        for &j in indices {
-            if pout[j].as_slice() != &psnaps[j][gs..gs + gsize] {
-                return Err(format!("parity {j} inconsistent at granule {gpos}"));
-            }
-        }
-    }
-    Ok(())
 }

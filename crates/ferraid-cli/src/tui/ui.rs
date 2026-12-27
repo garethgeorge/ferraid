@@ -662,7 +662,7 @@ fn render_active_op(state: &AppState, pool: &PoolSession, area: Rect, buf: &mut 
     if let Some(op) = st.ops.first() {
         let p = op.progress();
         let unit_b = match p.unit {
-            OpUnit::Granules => st.granule_size,
+            OpUnit::Bytes => 1,
             OpUnit::Regions => st.region_size,
         };
         let done_b = p.cursor.saturating_mul(unit_b);
@@ -706,8 +706,8 @@ fn render_active_op(state: &AppState, pool: &PoolSession, area: Rect, buf: &mut 
         if let Some(e) = op.read_errors() {
             extras.push_str(&format!("  read_errors: {e}"));
         }
-        if let Some(m) = op.mismatched_granules() {
-            extras.push_str(&format!("  mismatches: {m}"));
+        if let Some(m) = op.mismatched_bytes() {
+            extras.push_str(&format!("  mismatched: {}", human_bytes(m)));
         }
         let block = Block::default().borders(Borders::ALL).title(title);
         let inner = block.inner(area);

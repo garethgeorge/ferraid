@@ -11,7 +11,7 @@ use anyhow::Result;
 use clap::builder::{PossibleValuesParser, TypedValueParser as _};
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use ferraid_core::array::{ExternalIntentErrorPolicy, OpKind};
-use ferraid_core::layout::{DEFAULT_GRANULE_SIZE, DEFAULT_REGION_SIZE};
+use ferraid_core::layout::DEFAULT_REGION_SIZE;
 use ferraid_core::meta::{ConfigPlacement, Guid, MemberRole, MemberState, PoolGuid, ShortHex};
 use ferraid_proto::rpc::{ActionPlan, ConfirmFlags, JobAction};
 
@@ -366,9 +366,6 @@ pub enum PoolCommand {
         /// Directory for external write-intent logs (`intent_p*.img`).
         #[arg(long)]
         intent_log_dir: Option<PathBuf>,
-        /// Stripe-lock / background-step granule size in bytes.
-        #[arg(long, default_value_t = DEFAULT_GRANULE_SIZE)]
-        granule_size: u64,
         /// Write-intent dirty-region size in bytes.
         #[arg(long, default_value_t = DEFAULT_REGION_SIZE)]
         region_size: u64,
@@ -858,7 +855,6 @@ fn dispatch_inner(
                 parity,
                 host_only_config,
                 intent_log_dir,
-                granule_size,
                 region_size,
                 keep_existing_data,
                 force,
@@ -886,7 +882,6 @@ fn dispatch_inner(
                     &pool,
                     &data,
                     &parity,
-                    granule_size,
                     region_size,
                     &opts,
                     confirm.into_confirm(output),

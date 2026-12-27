@@ -25,27 +25,35 @@ pub(super) fn disk_dev_writes(core: &ArrayCore<SimDev>, target: DiskRef) -> u64 
         .unwrap_or(0)
 }
 
-/// Probe `RangeLockTable` liveness at specific granule indices right after a
+/// Helper: read `dev_write_bytes` for `target` from `ArrayCore::disk_metrics()`.
+pub(super) fn disk_dev_write_bytes(core: &ArrayCore<SimDev>, target: DiskRef) -> u64 {
+    core.disk_metrics()
+        .into_iter()
+        .find(|(d, _)| *d == target)
+        .map(|(_, m)| m.dev_write_bytes)
+        .unwrap_or(0)
+}
+
+/// Probe `RangeLockTable` liveness at specific byte offsets right after a
 /// cooperative mid-sweep cancel (`cancel_verify` / `cancel_scrub` /
 /// `cancel_rebuild`): writes to a healthy covering vdev (or issues a locked
-/// degraded read on `exclude_vdev` when no other disk covers that granule, e.g.
+/// degraded read on `exclude_vdev` when no other disk covers that offset, e.g.
 /// `N = 1` or a ragged deep disk). Any leaked stripe lock stalls `h.drive`.
-pub(super) fn probe_granule_locks(
+pub(super) fn probe_stripe_locks(
     h: &mut Harness,
-    granules: &[u64],
+    offsets: &[u64],
     exclude_vdev: Option<usize>,
     rng: &mut ChaCha8Rng,
     what: &str,
 ) -> Result<(), Failure> {
     let seed = h.seed;
-    let total_granules = h.rig.core.parity_cover().div_ceil(h.geo.granule);
-    let mut seen: Vec<u64> = Vec::with_capacity(granules.len());
-    for &g_idx in granules {
-        if g_idx >= total_granules || seen.contains(&g_idx) {
+    let pc = h.rig.core.parity_cover();
+    let mut seen: Vec<u64> = Vec::with_capacity(offsets.len());
+    for &off in offsets {
+        if off >= pc || seen.contains(&off) {
             continue;
         }
-        seen.push(g_idx);
-        let off = g_idx * h.geo.granule;
+        seen.push(off);
         let healthy_v = (0..h.geo.data_lens.len()).find(|&v| {
             exclude_vdev != Some(v)
                 && h.geo.data_lens[v] > off
@@ -70,7 +78,7 @@ pub(super) fn probe_granule_locks(
         } else if let Some(v) = exclude_vdev
             && h.geo.data_lens[v] > off
         {
-            // Degraded read acquires `self.locks.lock(g_idx..g_idx + 1)` too.
+            // Degraded read acquires the stripe lock over `[off, off + len)` too.
             let align = h.rig.core.vdev_io_align(v).unwrap_or(512) as u64;
             let len = align.min(h.geo.data_lens[v] - off) as usize;
             let expected = h.shadow[v][off as usize..off as usize + len].to_vec();
@@ -90,7 +98,7 @@ pub(super) fn probe_granule_locks(
             ensure!(
                 h,
                 got == expected,
-                "{what}: degraded lock-probe read of vdev {v} granule {g_idx} mismatched shadow"
+                "{what}: degraded lock-probe read of vdev {v} off {off} mismatched shadow"
             );
         }
     }
@@ -102,15 +110,15 @@ pub(super) fn probe_granule_locks(
 /// writer lanes (the scrub-vs-live-RMW stripe-lock interaction). On the
 /// remaining phases, a dedicated substream (`wl-verify-cancel-{epoch}`)
 /// additionally exercises concurrent read-only `verify_step` (asserting
-/// `mismatched_granules == 0`) and mid-sweep cooperative `cancel_verify` /
+/// `mismatched_bytes == 0`) and mid-sweep cooperative `cancel_verify` /
 /// `cancel_scrub` alongside active disjoint-lane writers with lock-leak
-/// probes at the exact cancelled granules.
+/// probes at the exact cancelled offsets.
 ///
 /// Why the existing oracles stay valid with the scrub/verify in the mix: every
 /// phase exits through a settle (or scrub-done flush) + `audit_durable`, so
 /// a workload phase always *starts* with the live view a consistent codeword
 /// everywhere, and each `ArrayCore::write` preserves live consistency under
-/// its stripe lock. `scrub_step` and `verify_step` inspect each granule under
+/// its stripe lock. `scrub_step` and `verify_step` inspect each chunk under
 /// that same lock, so they can only ever observe a consistent live codeword —
 /// `scrub_step` repairs nothing and `verify_step` reports zero mismatches,
 /// leaving the shadow, the durable data images, and `audit_durable`'s
@@ -158,9 +166,10 @@ pub(in crate::fuzz) fn workload_phase(h: &mut Harness, cfg: &FuzzConfig) -> Resu
         {
             let core = core.clone();
             let sres = sres.clone();
+            let step_bytes = 4 * h.geo.step_unit;
             h.exe.spawn(async move {
                 let out = loop {
-                    match core.scrub_step(4).await {
+                    match core.scrub_step(step_bytes).await {
                         Ok(r) if r.progress.done => break Ok(r.repaired_parity),
                         Ok(_) => {}
                         Err(e) => break Err(format!("concurrent scrub: {e}")),
@@ -186,7 +195,7 @@ pub(in crate::fuzz) fn workload_phase(h: &mut Harness, cfg: &FuzzConfig) -> Resu
         ensure!(
             h,
             repaired == 0,
-            "concurrent scrub repaired {repaired} granules in a consistent \
+            "concurrent scrub repaired {repaired} chunks in a consistent \
              array (live write hole under the stripe lock)"
         );
         h.summary.workload_scrubs += 1;
@@ -205,8 +214,10 @@ pub(in crate::fuzz) fn workload_phase(h: &mut Harness, cfg: &FuzzConfig) -> Resu
 
     let mut vrng = substream(h.seed, &format!("wl-verify-cancel-{}", h.epoch));
     if vrng.random_bool(0.85) {
-        let total_granules = h.rig.core.parity_cover().div_ceil(h.geo.granule);
-        let mode = if total_granules >= 2 {
+        let step_unit = h.geo.step_unit;
+        let total_bytes = h.rig.core.parity_cover();
+        let total_steps = total_bytes.div_ceil(step_unit);
+        let mode = if total_steps >= 2 {
             vrng.random_range(0..3u32)
         } else {
             0
@@ -237,21 +248,21 @@ pub(in crate::fuzz) fn workload_phase(h: &mut Harness, cfg: &FuzzConfig) -> Resu
         match mode {
             0 => {
                 // Concurrent clean `verify_step` racing active disjoint-lane writers.
-                let batch = vrng.random_range(1..=4u64);
+                let batch_bytes = vrng.random_range(1..=4u64) * step_unit;
                 let vres: TaskSlot<(u64, u64, u64)> = Rc::new(RefCell::new(None));
                 {
                     let core = core.clone();
                     let vres = vres.clone();
                     h.exe.spawn(async move {
                         let out = loop {
-                            match core.verify_step(batch).await {
+                            match core.verify_step(batch_bytes).await {
                                 Ok(r) if r.progress.done => {
                                     if r.aborted {
                                         break Err("completed verify reported aborted=true".into());
                                     }
                                     break Ok((
-                                        r.clean_granules,
-                                        r.mismatched_granules,
+                                        r.clean_bytes,
+                                        r.mismatched_bytes,
                                         r.progress.total,
                                     ));
                                 }
@@ -305,7 +316,7 @@ pub(in crate::fuzz) fn workload_phase(h: &mut Harness, cfg: &FuzzConfig) -> Resu
             }
             1 => {
                 // Cooperative mid-sweep `cancel_verify` between step batches alongside writers.
-                let b1 = vrng.random_range(1..=(total_granules / 2).max(1));
+                let b1_bytes = vrng.random_range(1..=(total_steps / 2).max(1)) * step_unit;
                 let second_step = vrng.random_bool(0.5);
                 let pre_cancel_yield = vrng.random_bool(0.5);
                 let cres: Rc<RefCell<Option<Result<u64, String>>>> = Rc::new(RefCell::new(None));
@@ -315,20 +326,20 @@ pub(in crate::fuzz) fn workload_phase(h: &mut Harness, cfg: &FuzzConfig) -> Resu
                     h.exe.spawn(async move {
                         let out = async {
                             let r1 = core
-                                .verify_step(b1)
+                                .verify_step(b1_bytes)
                                 .await
                                 .map_err(|e| format!("cancel_verify step1: {e}"))?;
-                            if r1.progress.done || r1.aborted || r1.mismatched_granules != 0 {
+                            if r1.progress.done || r1.aborted || r1.mismatched_bytes != 0 {
                                 return Err(format!("unexpected verify step1 report: {r1:?}"));
                             }
                             let mut expected_cursor = r1.progress.cursor;
-                            if second_step && expected_cursor + 1 < total_granules {
+                            if second_step && expected_cursor + step_unit < total_bytes {
                                 yield_now().await;
                                 let r2 = core
-                                    .verify_step(1)
+                                    .verify_step(step_unit)
                                     .await
                                     .map_err(|e| format!("cancel_verify step2: {e}"))?;
-                                if r2.progress.done || r2.aborted || r2.mismatched_granules != 0 {
+                                if r2.progress.done || r2.aborted || r2.mismatched_bytes != 0 {
                                     return Err(format!("unexpected verify step2 report: {r2:?}"));
                                 }
                                 expected_cursor = r2.progress.cursor;
@@ -342,7 +353,7 @@ pub(in crate::fuzz) fn workload_phase(h: &mut Harness, cfg: &FuzzConfig) -> Resu
                             if !cancelled.aborted
                                 || cancelled.progress.done
                                 || cancelled.progress.cursor != expected_cursor
-                                || cancelled.mismatched_granules != 0
+                                || cancelled.mismatched_bytes != 0
                             {
                                 return Err(format!("bad cancel_verify report: {cancelled:?}"));
                             }
@@ -384,9 +395,9 @@ pub(in crate::fuzz) fn workload_phase(h: &mut Harness, cfg: &FuzzConfig) -> Resu
                     h.shadow[l.vdev][l.off as usize..l.off as usize + l.payload.len()]
                         .copy_from_slice(&l.payload);
                 }
-                probe_granule_locks(
+                probe_stripe_locks(
                     h,
-                    &[cursor.saturating_sub(1), cursor],
+                    &[cursor.saturating_sub(step_unit), cursor],
                     None,
                     &mut vrng,
                     "post-cancel_verify lock probe",
@@ -396,7 +407,7 @@ pub(in crate::fuzz) fn workload_phase(h: &mut Harness, cfg: &FuzzConfig) -> Resu
             }
             _ => {
                 // Cooperative mid-sweep `cancel_scrub` between step batches alongside writers.
-                let b1 = vrng.random_range(1..=(total_granules / 2).max(1));
+                let b1_bytes = vrng.random_range(1..=(total_steps / 2).max(1)) * step_unit;
                 let second_step = vrng.random_bool(0.5);
                 let pre_cancel_yield = vrng.random_bool(0.5);
                 let cres: Rc<RefCell<Option<Result<u64, String>>>> = Rc::new(RefCell::new(None));
@@ -406,17 +417,17 @@ pub(in crate::fuzz) fn workload_phase(h: &mut Harness, cfg: &FuzzConfig) -> Resu
                     h.exe.spawn(async move {
                         let out = async {
                             let r1 = core
-                                .scrub_step(b1)
+                                .scrub_step(b1_bytes)
                                 .await
                                 .map_err(|e| format!("cancel_scrub step1: {e}"))?;
                             if r1.progress.done || r1.aborted || r1.repaired_parity != 0 {
                                 return Err(format!("unexpected scrub step1 report: {r1:?}"));
                             }
                             let mut expected_cursor = r1.progress.cursor;
-                            if second_step && expected_cursor + 1 < total_granules {
+                            if second_step && expected_cursor + step_unit < total_bytes {
                                 yield_now().await;
                                 let r2 = core
-                                    .scrub_step(1)
+                                    .scrub_step(step_unit)
                                     .await
                                     .map_err(|e| format!("cancel_scrub step2: {e}"))?;
                                 if r2.progress.done || r2.aborted || r2.repaired_parity != 0 {
@@ -442,7 +453,7 @@ pub(in crate::fuzz) fn workload_phase(h: &mut Harness, cfg: &FuzzConfig) -> Resu
                             }
                             // F10: scrub vs verify mutual-exclusion / independent restart race.
                             let v_part = core
-                                .verify_step(1)
+                                .verify_step(step_unit)
                                 .await
                                 .map_err(|e| format!("post-cancel_scrub verify_step: {e}"))?;
                             if let Some(vc) = core.cancel_verify()
@@ -488,9 +499,9 @@ pub(in crate::fuzz) fn workload_phase(h: &mut Harness, cfg: &FuzzConfig) -> Resu
                     h.shadow[l.vdev][l.off as usize..l.off as usize + l.payload.len()]
                         .copy_from_slice(&l.payload);
                 }
-                probe_granule_locks(
+                probe_stripe_locks(
                     h,
-                    &[cursor.saturating_sub(1), cursor],
+                    &[cursor.saturating_sub(step_unit), cursor],
                     None,
                     &mut vrng,
                     "post-cancel_scrub lock probe",

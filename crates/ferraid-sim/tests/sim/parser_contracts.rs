@@ -73,7 +73,6 @@ fn sample_meta() -> ArrayMeta {
         format_version: ARRAY_META_FORMAT_VERSION,
         array_guid: PoolGuid::try_new(sample_guid(0xAA)).unwrap(),
         array_name: PoolName::new("tank").unwrap(),
-        granule_size: 4096,
         region_size: 16384,
         io_align: DEFAULT_IO_ALIGN,
         config_placement: ConfigPlacement::OnDisk,
@@ -90,7 +89,7 @@ fn sample_rebuild_state() -> RebuildState {
         new_part_uuid: PayloadPartUuid::try_new(sample_guid(0x40)).unwrap(),
         new_meta_part_uuid: Some(MetaPartUuid::try_new(sample_guid(0x41)).unwrap()),
         new_intent_part_uuid: None,
-        cursor_granule: 128,
+        cursor_bytes: 128 * 4096,
         parity_epoch: 7,
     }
 }
@@ -235,7 +234,7 @@ fn rebuild_state_and_inspect_config_slot_status_matrix() {
 
     for cursor in [0u64, 1 << 62, u64::MAX] {
         let mut st = valid_rb.clone();
-        st.cursor_granule = cursor;
+        st.cursor_bytes = cursor;
         st.parity_epoch = u64::MAX;
         st.member_role = MemberRole::Data;
         let expected_data = if cursor == 0 {
@@ -243,16 +242,30 @@ fn rebuild_state_and_inspect_config_slot_status_matrix() {
         } else {
             RebuildResumeDecision::RecomputeRegionsThenResume {
                 regions: vec![0, 1],
-                cursor_granule: cursor,
+                cursor_bytes: cursor,
             }
         };
         assert_eq!(
-            compute_resume_plan(&st, MemberRole::Data, true, 0, Some(&[0, 1, u64::MAX]), 4),
+            compute_resume_plan(
+                &st,
+                MemberRole::Data,
+                true,
+                0,
+                Some(&[0, 1, u64::MAX]),
+                16384
+            ),
             expected_data
         );
         st.clean_pause = true;
         assert_eq!(
-            compute_resume_plan(&st, MemberRole::Data, true, 0, Some(&[0, 1, u64::MAX]), 4),
+            compute_resume_plan(
+                &st,
+                MemberRole::Data,
+                true,
+                0,
+                Some(&[0, 1, u64::MAX]),
+                16384
+            ),
             RebuildResumeDecision::ResumeAt(cursor)
         );
         st.clean_pause = false;
@@ -355,13 +368,13 @@ fn hostile_array_meta_and_rpc_json_docs() {
         b"".to_vec(), b"{}".to_vec(), b"null".to_vec(), b"[]".to_vec(), b"\xff\xfe\xfd\x00".to_vec(),
         deep_arr.clone(),
         deep_obj.clone(),
-        format!(r#"{{"format_version":2,"array_guid":"{g_arr}","array_name":"{}","granule_size":4096,"region_size":16384,"config_placement":"on_disk","members":[]}}"#, "A".repeat(128 * 1024)).into_bytes(),
-        format!(r#"{{"format_version":2,"array_guid":"{g_arr}","array_name":"bad-cfg","granule_size":4096,"region_size":16384,"config_placement":"on_disk","members":[{{"part_uuid":"{g_d0}","role":"data","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":0,"has_config":true,"meta_part_uuid":"00000000-0000-0000-0000-000000000000","intent_part_uuid":"00000000-0000-0000-0000-000000000000"}},{{"part_uuid":"{g_p0}","role":"parity","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":0,"has_config":true,"meta_part_uuid":"{g_p0_m}","intent_part_uuid":"00000000-0000-0000-0000-000000000000"}}]}}"#).into_bytes(),
-        format!(r#"{{"format_version":2,"array_guid":"{g_arr}","array_name":"bad-data-intent","granule_size":4096,"region_size":16384,"config_placement":"on_disk","members":[{{"part_uuid":"{g_d0}","role":"data","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":1,"has_config":true,"meta_part_uuid":"{g_d0_m}","intent_part_uuid":"{g_p0_m}"}},{{"part_uuid":"{g_p0}","role":"parity","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":0,"has_config":true,"meta_part_uuid":"{g_p0_m}","intent_part_uuid":"00000000-0000-0000-0000-000000000000"}}]}}"#).into_bytes(),
+        format!(r#"{{"format_version":2,"array_guid":"{g_arr}","array_name":"{}","region_size":16384,"config_placement":"on_disk","members":[]}}"#, "A".repeat(128 * 1024)).into_bytes(),
+        format!(r#"{{"format_version":2,"array_guid":"{g_arr}","array_name":"bad-cfg","region_size":16384,"config_placement":"on_disk","members":[{{"part_uuid":"{g_d0}","role":"data","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":0,"has_config":true,"meta_part_uuid":"00000000-0000-0000-0000-000000000000","intent_part_uuid":"00000000-0000-0000-0000-000000000000"}},{{"part_uuid":"{g_p0}","role":"parity","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":0,"has_config":true,"meta_part_uuid":"{g_p0_m}","intent_part_uuid":"00000000-0000-0000-0000-000000000000"}}]}}"#).into_bytes(),
+        format!(r#"{{"format_version":2,"array_guid":"{g_arr}","array_name":"bad-data-intent","region_size":16384,"config_placement":"on_disk","members":[{{"part_uuid":"{g_d0}","role":"data","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":1,"has_config":true,"meta_part_uuid":"{g_d0_m}","intent_part_uuid":"{g_p0_m}"}},{{"part_uuid":"{g_p0}","role":"parity","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":0,"has_config":true,"meta_part_uuid":"{g_p0_m}","intent_part_uuid":"00000000-0000-0000-0000-000000000000"}}]}}"#).into_bytes(),
     ];
-    for &gs in &[0u64, 1, 511, 512, 4095, 4096, 1 << 63, u64::MAX] {
+    for &ia in &[0u32, 1, 511, 512, 4095, 4096, 65536, u32::MAX] {
         for &rs in &[0u64, 1, 4096, 1 << 63, u64::MAX] {
-            meta_docs.push(format!(r#"{{"format_version":2,"array_guid":"{g_arr}","array_name":"sz","granule_size":{gs},"region_size":{rs},"config_placement":"on_disk","members":[{{"part_uuid":"{g_d0}","role":"data","state":"ok","usable_bytes":1048576,"slot":0,"meta_part_uuid":"{g_d0_m}"}},{{"part_uuid":"{g_p0}","role":"parity","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":0,"meta_part_uuid":"{g_p0_m}"}}]}}"#).into_bytes());
+            meta_docs.push(format!(r#"{{"format_version":2,"array_guid":"{g_arr}","array_name":"sz","io_align":{ia},"region_size":{rs},"config_placement":"on_disk","members":[{{"part_uuid":"{g_d0}","role":"data","state":"ok","usable_bytes":1048576,"slot":0,"meta_part_uuid":"{g_d0_m}"}},{{"part_uuid":"{g_p0}","role":"parity","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":0,"meta_part_uuid":"{g_p0_m}"}}]}}"#).into_bytes());
         }
     }
     for doc in &meta_docs {

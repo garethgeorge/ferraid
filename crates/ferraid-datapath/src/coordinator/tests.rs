@@ -143,7 +143,6 @@ fn create_gpt_fixture_impl(
     let d1 = dir.path().join("d1.img");
     let p0 = dir.path().join("p0.img");
     let q0 = (parity_kinds.len() >= 2).then(|| dir.path().join("q0.img"));
-    let granule: u64 = 4096;
 
     for p in [&d0, &d1, &p0] {
         make_sparse(p, disk_len);
@@ -228,7 +227,6 @@ fn create_gpt_fixture_impl(
         config_placement: ConfigPlacement::OnDisk,
         array_guid: PoolGuid::try_from(array_guid).unwrap(),
         array_name: PoolName::new(name).unwrap(),
-        granule_size: granule,
         region_size: region,
         io_align: DEFAULT_IO_ALIGN,
         members,
@@ -816,7 +814,6 @@ fn create_external_fixture(_tag: &str, name: &str) -> ExternalFixture {
         config_placement: ConfigPlacement::Host,
         array_guid: PoolGuid::try_from(array_guid).unwrap(),
         array_name: PoolName::new(name).unwrap(),
-        granule_size: 4096,
         region_size: 64 << 10,
         io_align: DEFAULT_IO_ALIGN,
         members: vec![
@@ -1223,7 +1220,7 @@ fn checkpointed_rebuild_persists_cursor_and_resumes_on_reboot() {
     assert_eq!(mid_st.member_role, MemberRole::Parity);
     assert!(mid_st.clean_pause);
     assert!(
-        mid_st.cursor_granule > 0,
+        mid_st.cursor_bytes > 0,
         "expected rebuild to checkpoint non-zero progress before pause"
     );
 
@@ -1407,7 +1404,7 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
                 new_part_uuid,
                 new_meta_part_uuid,
                 new_intent_part_uuid: None,
-                cursor_granule: 16,
+                cursor_bytes: 16 * 4096,
                 parity_epoch: p0_m.parity_epoch(),
             },
         )
@@ -1447,7 +1444,7 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
     stop_clean(boot_res);
 
     // Part C: parity_epoch mismatch in rebuild.state must fence to RestartFromZero
-    // and overwrite poisoned granules below cursor_granule!
+    // and overwrite poisoned stripes below cursor_bytes!
     let fx_ep = create_gpt_fixture_sized("w2_jobctl_ep", "eppool", 4 << 20, 64 << 10);
     let mut ep_opts = StartOptions::for_pool("eppool");
     ep_opts.host_config_dir = Some(fx_ep.pools_dir.clone());
@@ -1495,7 +1492,7 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
         &ep_iparams,
     )
     .unwrap();
-    // Poison granule 0 on ep_spare, yet set cursor_granule = 16 with wrong parity_epoch.
+    // Poison offset 0 on ep_spare, yet set cursor_bytes = 64 KiB with wrong parity_epoch.
     {
         let sf = OpenOptions::new()
             .read(true)
@@ -1524,7 +1521,7 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
                 new_part_uuid: ep_part_uuid,
                 new_meta_part_uuid: ep_meta_part_uuid,
                 new_intent_part_uuid: None,
-                cursor_granule: 16,
+                cursor_bytes: 16 * 4096,
                 parity_epoch: p0_m.parity_epoch() + 99,
             },
         )
@@ -1543,7 +1540,7 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
     assert_eq!(
         b0.unwrap(),
         vec![0x7E; 8192],
-        "epoch mismatch fence must restart from granule 0 and heal poisoned parity"
+        "epoch mismatch fence must restart from offset 0 and heal poisoned parity"
     );
     stop_clean(boot_ep_res);
 }
@@ -1745,7 +1742,6 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
         config_placement: ConfigPlacement::OnDisk,
         array_guid: PoolGuid::try_from(array_guid).unwrap(),
         array_name: PoolName::new("p2intent").unwrap(),
-        granule_size: 4096,
         region_size: region,
         io_align: DEFAULT_IO_ALIGN,
         members,
@@ -1772,8 +1768,8 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
     stop_unclean(boot);
 
     // Prepare a parity-0 spare whose region 0 parity is poisoned with zeros, plus a crashed
-    // (`clean_pause = false`, cursor = 16) rebuild.state. Witness q0 has region 0 dirty,
-    // so boot must compute RecomputeRegionsThenResume { regions: [0], cursor_granule: 16 }
+    // (`clean_pause = false`, cursor = 64 KiB) rebuild.state. Witness q0 has region 0 dirty,
+    // so boot must compute RecomputeRegionsThenResume { regions: [0], cursor_bytes: 65536 }
     // and recompute region 0 on p0_spare!
     let p0_spare = dir.path().join("p0_crash_spare.img");
     make_sparse(&p0_spare, disk_len);
@@ -1820,7 +1816,7 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
             new_part_uuid: sp_part_uuid,
             new_meta_part_uuid: sp_meta_part_uuid,
             new_intent_part_uuid: None,
-            cursor_granule: 16,
+            cursor_bytes: 16 * 4096,
             parity_epoch: p0_m.parity_epoch(),
         },
     )
@@ -2320,7 +2316,6 @@ pub(super) fn build_inprocess_coord_state(
 ) -> Rc<CoordState> {
     let boot = assemble_core(devices, opts, reactor, exe, channel, doorbell_buf).unwrap();
     let n_parity = boot.info.meta.members_of(MemberRole::Parity).count();
-    let granule_size = boot.core.layout().granule_size();
     let region_size = boot.core.layout().region_size();
     let boot_host_path = boot.config.host_path();
     let placeholder_metadata = config::compute_metadata_status(
@@ -2335,7 +2330,6 @@ pub(super) fn build_inprocess_coord_state(
         &boot.info.meta,
         boot.info.seqno,
         boot.core.stats(),
-        granule_size,
         region_size,
         boot.boot_ctx.parity_cover,
         placeholder_metadata,
@@ -2343,7 +2337,7 @@ pub(super) fn build_inprocess_coord_state(
     ));
     let transitions =
         TransitionTracker::new(ArrayState::Healthy, boot.core.failed_disk_count(), n_parity);
-    let jobs = JobRegistry::new(boot.boot_ctx.boot_id, granule_size, region_size);
+    let jobs = JobRegistry::new(boot.boot_ctx.boot_id, region_size);
     jobs.recovery.abort();
     Rc::new(CoordState {
         core: boot.core,
@@ -3281,18 +3275,18 @@ fn housekeeping_sets_now_ticks_unconditionally_and_skips_noop_idle_clear() {
 }
 
 #[test]
-fn boot_recovery_sets_now_ticks_populates_parity_cover_and_reports_granule_progress() {
+fn boot_recovery_sets_now_ticks_populates_parity_cover_and_reports_byte_progress() {
     use ferraid_proto::status::LiveJobSnapshot;
 
-    // 4 MiB disks with ConfigPlacement::OnDisk => 1 MiB usable payload = 256 4 KiB
-    // granules inside a SINGLE 1 MiB dirty region.
+    // 4 MiB disks with ConfigPlacement::OnDisk => 1 MiB usable payload inside
+    // a SINGLE 1 MiB dirty region (4 x 256 KiB sweep chunks).
     let fx = create_gpt_fixture_sized("gran_recov", "granpool", 4 << 20, 1 << 20);
     assert_eq!(fx.p1_len, 1 << 20);
     let mut opts = StartOptions::for_pool("granpool");
     opts.host_config_dir = Some(fx.pools_dir.clone());
 
-    // Part A: `run_recovery` steps via `recover_step_granules`, publishing live
-    // mid-region granule progress inside the single dirty region, and
+    // Part A: `run_recovery` steps via `recover_step_bytes`, publishing live
+    // mid-region byte progress inside the single dirty region, and
     // `ArrayStatus.parity_cover` matches `core.parity_cover()`.
     {
         let mut doorbell_buf = Box::new(0u64);
@@ -3341,37 +3335,37 @@ fn boot_recovery_sets_now_ticks_populates_parity_cover_and_reports_granule_progr
         .expect("recovery must complete");
 
         let snapshots = seen.borrow();
-        let expected_granules = (1u64 << 20) / 4096; // 256
+        let expected_bytes = 1u64 << 20;
         assert!(
             snapshots.len() >= 3,
-            "expected plan + multiple granule batches within 1 dirty region, got {}",
+            "expected plan + multiple byte batches within 1 dirty region, got {}",
             snapshots.len()
         );
         assert_eq!(snapshots[0].progress.total, 1);
-        assert_eq!(snapshots[0].total_granules, expected_granules);
-        assert_eq!(snapshots[0].granules_rewritten, 0);
+        assert_eq!(snapshots[0].total_bytes, expected_bytes);
+        assert_eq!(snapshots[0].bytes_rewritten, 0);
         assert!(!snapshots[0].progress.done);
 
-        // Mid-region batches advance granules while region cursor is still 0.
+        // Mid-region batches advance bytes while region cursor is still 0.
         let mid: Vec<u64> = snapshots
             .iter()
-            .filter(|r| !r.progress.done && r.progress.cursor == 0 && r.granules_rewritten > 0)
-            .map(|r| r.granules_rewritten)
+            .filter(|r| !r.progress.done && r.progress.cursor == 0 && r.bytes_rewritten > 0)
+            .map(|r| r.bytes_rewritten)
             .collect();
         assert!(
             mid.len() >= 2,
-            "expected live mid-region granule progress snapshots, got {mid:?}"
+            "expected live mid-region byte progress snapshots, got {mid:?}"
         );
         assert!(
             mid.windows(2).all(|w| w[0] < w[1]),
-            "mid-region granules_rewritten must strictly increase: {mid:?}"
+            "mid-region bytes_rewritten must strictly increase: {mid:?}"
         );
 
         assert!(report.progress.done);
         assert_eq!(report.progress.cursor, 1);
         assert_eq!(report.progress.total, 1);
-        assert_eq!(report.granules_rewritten, expected_granules);
-        assert_eq!(report.total_granules, expected_granules);
+        assert_eq!(report.bytes_rewritten, expected_bytes);
+        assert_eq!(report.total_bytes, expected_bytes);
         assert!(!report.was_clean);
     }
 
@@ -3389,7 +3383,7 @@ fn boot_recovery_sets_now_ticks_populates_parity_cover_and_reports_granule_progr
         assert_eq!(write_vdev(&boot.handle, 0, 0, 0xCC, 4096), 4096);
         stop_unclean(boot);
 
-        // Abort mid-region after 1 granule batch.
+        // Abort mid-region after 1 chunk batch.
         let mut doorbell_buf = Box::new(0u64);
         let reactor = UringReactor::new(64).unwrap();
         let exe = Rc::new(smol::LocalExecutor::new());
@@ -3411,7 +3405,7 @@ fn boot_recovery_sets_now_ticks_populates_parity_cover_and_reports_granule_progr
                 || {
                     if let Some(op) = st_abort.jobs.recovery.op_progress()
                         && let LiveJobSnapshot::Recovery(r) = op.snapshot
-                        && r.granules_rewritten > 0
+                        && r.bytes_rewritten > 0
                     {
                         st_abort.shutdown_flag.set(true);
                     }
@@ -3450,7 +3444,6 @@ fn boot_recovery_sets_now_ticks_populates_parity_cover_and_reports_granule_progr
         )
         .unwrap();
         boot_asm.boot_ctx.started_at = Instant::now() - Duration::from_secs(25);
-        let granule_size = boot_asm.core.layout().granule_size();
         let region_size = boot_asm.core.layout().region_size();
         let n_parity = boot_asm.info.meta.members_of(MemberRole::Parity).count();
         let peek = PeekHandle::new(CoreSnapshot::placeholder(
@@ -3459,7 +3452,6 @@ fn boot_recovery_sets_now_ticks_populates_parity_cover_and_reports_granule_progr
             &boot_asm.info.meta,
             boot_asm.info.seqno,
             boot_asm.core.stats(),
-            granule_size,
             region_size,
             boot_asm.core.parity_cover(),
             MetadataStatus::default(),
@@ -3473,7 +3465,7 @@ fn boot_recovery_sets_now_ticks_populates_parity_cover_and_reports_granule_progr
             inflight: Rc::new(Cell::new(0usize)),
             config: boot_asm.config,
             members: RefCell::new(boot_asm.members),
-            jobs: JobRegistry::new(boot_asm.boot_ctx.boot_id, granule_size, region_size),
+            jobs: JobRegistry::new(boot_asm.boot_ctx.boot_id, region_size),
             transitions: TransitionTracker::new(ArrayState::Recovering, 0, n_parity),
             boot: boot_asm.boot_ctx,
             peek,
@@ -3648,7 +3640,6 @@ fn ensure_member_failed_persisted_fails_with_replicas_and_proceeds_with_zero() {
                 seq_cur,
             ));
             let n_parity = doc_cur.members_of(MemberRole::Parity).count();
-            let g = state.core.layout().granule_size();
             let r = state.core.layout().region_size();
             let boot_ctx = BootContext {
                 array_guid: state.boot.array_guid,
@@ -3657,7 +3648,6 @@ fn ensure_member_failed_persisted_fails_with_replicas_and_proceeds_with_zero() {
                 vdevs: state.boot.vdevs.clone(),
                 region_size: state.boot.region_size,
                 parity_cover: state.boot.parity_cover,
-                scrub_total_granules: state.boot.scrub_total_granules,
                 read_only: state.boot.read_only,
                 read_only_was_clean: state.boot.read_only_was_clean,
                 intent_log_dir: state.boot.intent_log_dir.clone(),
@@ -3674,7 +3664,7 @@ fn ensure_member_failed_persisted_fails_with_replicas_and_proceeds_with_zero() {
                 inflight: Rc::new(Cell::new(0usize)),
                 config: cfg_mgr,
                 members: RefCell::new(state.members.borrow().clone()),
-                jobs: JobRegistry::new(state.boot.boot_id, g, r),
+                jobs: JobRegistry::new(state.boot.boot_id, r),
                 transitions: TransitionTracker::new(ArrayState::Healthy, 0, n_parity),
                 boot: boot_ctx,
                 peek: PeekHandle::new(CoreSnapshot::placeholder(
@@ -3683,7 +3673,6 @@ fn ensure_member_failed_persisted_fails_with_replicas_and_proceeds_with_zero() {
                     &doc_cur,
                     seq_cur,
                     state.core.stats(),
-                    g,
                     r,
                     state.boot.parity_cover,
                     MetadataStatus::default(),
@@ -3930,9 +3919,9 @@ fn execute_rejects_post_offload_config_seqno_toctou_with_stale_plan() {
                         total: 0,
                         done: true,
                     },
-                    granules_rewritten: 0,
-                    unrecoverable_granules: 0,
-                    total_granules: 0,
+                    bytes_rewritten: 0,
+                    unrecoverable_bytes: 0,
+                    total_bytes: 0,
                     was_clean: true,
                 },
             },
@@ -4017,9 +4006,9 @@ fn complete_inprocess_recovery(state: &Rc<CoordState>) {
                         total: 0,
                         done: true,
                     },
-                    granules_rewritten: 0,
-                    unrecoverable_granules: 0,
-                    total_granules: 0,
+                    bytes_rewritten: 0,
+                    unrecoverable_bytes: 0,
+                    total_bytes: 0,
                     was_clean: true,
                 },
             },
@@ -4212,7 +4201,6 @@ fn flush_persistence_barrier_persists_runtime_failed_data_before_ack_and_fails_o
         config_placement: ConfigPlacement::Host,
         array_guid: PoolGuid::try_from(array_guid).unwrap(),
         array_name: PoolName::new("fbhost").unwrap(),
-        granule_size: 4096,
         region_size: 16 << 10,
         io_align: DEFAULT_IO_ALIGN,
         members,

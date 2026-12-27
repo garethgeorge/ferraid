@@ -3,7 +3,6 @@
 "config_placement"
 "array_guid"
 "array_name"
-"granule_size"
 "region_size"
 "io_align"
 "members"

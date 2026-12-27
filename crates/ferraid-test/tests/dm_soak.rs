@@ -39,15 +39,15 @@
 //! behind a device-mapper device that can be swapped `linear` <-> `error`
 //! at runtime (the runtime-failure fault). A 4th data member (d3) is
 //! toggled in and out by the offline add/remove op. Region size is 64 MiB
-//! (2 intent regions per member), granule 64 KiB. The demo daemon (pool
+//! (2 intent regions per member). The demo daemon (pool
 //! "tank", /var/tmp/ferraid-demo) is never touched: everything here lives
 //! in its own scratch dir on an explicit control socket.
 //!
 //! # Shadow model and oracles
 //!
-//! Guest IO is raw 64 KiB lane writes (one lane == one granule, so live
-//! reads/writes of a lane are atomic under the array's stripe lock) at
-//! granule-aligned, mutually disjoint offsets, via O_DIRECT so every
+//! Guest IO is raw 64 KiB lane writes (live reads/writes of a lane are atomic
+//! under the array's stripe lock) at 64 KiB-aligned, mutually disjoint offsets,
+//! via O_DIRECT so every
 //! request genuinely traverses ublk -> daemon -> array (no page cache).
 //! Every 512-byte sector of a payload is SELF-DESCRIBING: a magic header
 //! naming (member, lane, sector, seq) plus a deterministic fill derived
@@ -150,7 +150,6 @@ use std::time::{Duration, Instant};
 use ferraid_control::control::ipc;
 use ferraid_core::array::OpKind;
 use ferraid_core::blockdev::AlignedBuf;
-use ferraid_core::layout::DEFAULT_GRANULE_SIZE;
 use ferraid_proto::rpc::{RpcRequest, RpcResponse, StatusInfo};
 use ferraid_proto::status::ArrayState;
 use ferraid_test::array_rig::{
@@ -166,11 +165,11 @@ use rand::{Rng, SeedableRng};
 const POOL: &str = "soakpool";
 /// Usable bytes per data member (128 MiB = 2 intent regions at 64 MiB).
 const DATA_USABLE: u64 = 128 << 20;
-/// One lane = one 64 KiB granule, so live lane IO is atomic under the
+/// One lane = 64 KiB, so live lane IO is atomic under the
 /// array's stripe lock (a racing read sees a whole old or new payload).
-const LANE_LEN: usize = DEFAULT_GRANULE_SIZE as usize;
-/// Lanes sit 1 MiB apart: disjoint, granule-aligned, spread over the disk.
-const LANE_STRIDE: u64 = DEFAULT_GRANULE_SIZE * 16;
+const LANE_LEN: usize = 64 * 1024;
+/// Lanes sit 1 MiB apart: disjoint, 64 KiB-aligned, spread over the disk.
+const LANE_STRIDE: u64 = (LANE_LEN as u64) * 16;
 /// Lanes per data vdev (96 x 1 MiB stride spans 96 of the 128 MiB).
 const LANES_PER_VDEV: u32 = 96;
 const SECTOR: usize = 512;
@@ -1179,13 +1178,13 @@ impl Driver<'_> {
         let last = info.status.last_job(OpKind::Scrub).unwrap();
         let report = last.scrub_report().unwrap();
         self.tr(format!(
-            "scrub ({why}): {} granules, {} clean, {} repaired, {} ms",
-            report.progress.total, report.clean, report.repaired_parity, last.duration_ms
+            "scrub ({why}): {} bytes, {} clean bytes, {} repaired chunks, {} ms",
+            report.progress.total, report.clean_bytes, report.repaired_parity, last.duration_ms
         ));
         if report.repaired_parity != 0 {
             return Err(format!(
                 "INVARIANT 2 (write hole) violated: scrub ({why}) repaired {} parity \
-                 granules — recovery/settlement left an open write hole: {last:?}",
+                 chunks — recovery/settlement left an open write hole: {last:?}",
                 report.repaired_parity
             ));
         }
@@ -1318,7 +1317,7 @@ impl Driver<'_> {
     /// INVARIANT 3: while `name` is failed, its lanes with exact knowledge
     /// must read back bit-exactly through the vdev (reconstruction-served),
     /// racing the writers still hammering the surviving vdevs at the same
-    /// granule positions (shared parity stripes -> shared stripe locks).
+    /// byte offsets (shared parity stripes -> shared stripe locks).
     fn degraded_exact_burst(&mut self, name: &str, dur: Duration) -> Result<u64, String> {
         let (pid, vdev, lanes): (u32, PathBuf, Vec<(u32, u64)>) = {
             let m = self.sh.model.lock().unwrap();
@@ -2058,7 +2057,7 @@ fn dm_soak_random_walk() {
     for p in &d_backings {
         create_sized_file(p, data_backing_len(DATA_USABLE)).expect("data backing file");
     }
-    let pcover = DATA_USABLE; // 128 MiB is already granule-aligned
+    let pcover = DATA_USABLE; // 128 MiB is already 4 KiB-aligned
     let p0_backing = dir.join("p0.img");
     create_sized_file(&p0_backing, parity_backing_len(pcover, RIG_REGION_SIZE))
         .expect("parity backing file");

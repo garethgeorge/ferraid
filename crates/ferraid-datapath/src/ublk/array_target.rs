@@ -834,7 +834,7 @@ pub struct ArrayHandle {
 }
 
 /// Poll a specific background job `handle` (`(kind, boot_id, job_id)`) until
-/// it completes, returning `(CompletedJob, granule_size)`.
+/// it completes, returning its [`CompletedJob`].
 ///
 /// Fails explicitly via [`ferraid_proto::status::JobPollError`] on `boot_id`
 /// change or missing / superseded `job_id`. Terminal job failures are returned
@@ -844,20 +844,19 @@ pub fn poll_job_to_completion(
     handle: JobHandle,
     interval: std::time::Duration,
     mut poll_status: impl FnMut() -> Result<(u64, ArrayStatus)>,
-    mut on_progress: impl FnMut(&OpProgress, u64),
-) -> Result<(CompletedJob, u64)> {
+    mut on_progress: impl FnMut(&OpProgress),
+) -> Result<CompletedJob> {
     loop {
         let (boot_id, status) = poll_status()?;
-        let granule_size = status.granule_size;
         match status.poll_job(boot_id, handle)? {
             JobPollStatus::Running(active) => {
-                on_progress(active, granule_size);
+                on_progress(active);
                 if !interval.is_zero() {
                     std::thread::sleep(interval);
                 }
             }
             JobPollStatus::Completed(completed) => {
-                return Ok((completed.clone(), granule_size));
+                return Ok(completed.clone());
             }
         }
     }
@@ -922,11 +921,11 @@ impl ArrayHandle {
                 *pending = None;
             }
         }
-        let (completed, _granule_size) = poll_job_to_completion(
+        let completed = poll_job_to_completion(
             handle,
             std::time::Duration::from_millis(50),
             || Ok((self.coord.peek().boot_id(), self.coord.status()?)),
-            |_progress, _granule_size| {},
+            |_progress| {},
         )?;
         if let Some(e) = completed.error_message() {
             match &completed.outcome {
@@ -935,14 +934,14 @@ impl ArrayHandle {
                 }
                 JobOutcome::Scrub { report } => {
                     anyhow::bail!(
-                        "scrub failed after {} of {} granules: {e}",
+                        "scrub failed after {} of {} bytes: {e}",
                         report.progress.cursor,
                         report.progress.total
                     );
                 }
                 JobOutcome::Verify { report } => {
                     anyhow::bail!(
-                        "verify failed after {} of {} granules: {e}",
+                        "verify failed after {} of {} bytes: {e}",
                         report.progress.cursor,
                         report.progress.total
                     );
@@ -2336,7 +2335,6 @@ mod tests {
             members: Vec::new(),
             ops,
             recent_jobs,
-            granule_size: 4096,
             region_size: 65536,
             parity_cover: 65536,
             metadata: MetadataStatus::default(),
@@ -2350,12 +2348,12 @@ mod tests {
             snapshot: LiveJobSnapshot::Scrub(ScrubReport {
                 progress: Progress {
                     kind: OpKind::Scrub,
-                    unit: OpUnit::Granules,
+                    unit: OpUnit::Bytes,
                     cursor,
-                    total: 10,
+                    total: 10 * 4096,
                     done: false,
                 },
-                clean: cursor,
+                clean_bytes: cursor,
                 repaired_parity: 0,
                 repairs: Default::default(),
                 aborted: false,
@@ -2372,12 +2370,12 @@ mod tests {
                 report: ScrubReport {
                     progress: Progress {
                         kind: OpKind::Scrub,
-                        unit: OpUnit::Granules,
-                        cursor: 10,
-                        total: 10,
+                        unit: OpUnit::Bytes,
+                        cursor: 10 * 4096,
+                        total: 10 * 4096,
                         done: terminal.is_ok(),
                     },
-                    clean: 10,
+                    clean_bytes: 10 * 4096,
                     repaired_parity: 0,
                     repairs: Default::default(),
                     aborted: terminal.is_aborted(),
@@ -2392,7 +2390,7 @@ mod tests {
 
         // 1. boot_id flip rejects even if new boot has a CompletedJob with job_id == 5.
         let mut polls = VecDeque::from([
-            (10, mk_status(vec![mk_scrub_op(10, 5, 2)], vec![])),
+            (10, mk_status(vec![mk_scrub_op(10, 5, 8192)], vec![])),
             (
                 11,
                 mk_status(
@@ -2406,10 +2404,10 @@ mod tests {
             target,
             std::time::Duration::ZERO,
             || Ok(polls.pop_front().expect("scripted poll")),
-            |p, _| seen.push(p.progress().cursor),
+            |p| seen.push(p.progress().cursor),
         )
         .unwrap_err();
-        assert_eq!(seen, vec![2]);
+        assert_eq!(seen, vec![8192]);
         assert_eq!(
             err.downcast_ref::<ferraid_proto::status::JobPollError>(),
             Some(&ferraid_proto::status::JobPollError::BootIdChanged {
@@ -2423,7 +2421,7 @@ mod tests {
         let mut polls = VecDeque::from([(
             10,
             mk_status(
-                vec![mk_scrub_op(10, 6, 1)],
+                vec![mk_scrub_op(10, 6, 4096)],
                 vec![mk_scrub_done(10, 4, JobTerminalState::Succeeded)],
             ),
         )]);
@@ -2431,7 +2429,7 @@ mod tests {
             target,
             std::time::Duration::ZERO,
             || Ok(polls.pop_front().expect("scripted poll")),
-            |_, _| {},
+            |_| {},
         )
         .unwrap_err();
         assert_eq!(
@@ -2447,18 +2445,17 @@ mod tests {
         let mut polls = VecDeque::from([(
             10,
             mk_status(
-                vec![mk_scrub_op(10, 6, 1)],
+                vec![mk_scrub_op(10, 6, 4096)],
                 vec![mk_scrub_done(10, 5, JobTerminalState::Cancelled)],
             ),
         )]);
-        let (done, granule_size) = poll_job_to_completion(
+        let done = poll_job_to_completion(
             target,
             std::time::Duration::ZERO,
             || Ok(polls.pop_front().expect("scripted poll")),
-            |_, _| {},
+            |_| {},
         )
         .unwrap();
-        assert_eq!(granule_size, 4096);
         assert_eq!(done.handle(), target);
         assert_eq!(done.terminal, JobTerminalState::Cancelled);
 
@@ -2474,7 +2471,7 @@ mod tests {
             target,
             std::time::Duration::ZERO,
             || Ok(polls.pop_front().expect("scripted poll")),
-            |_, _| {},
+            |_| {},
         )
         .unwrap_err();
         assert_eq!(
@@ -2643,7 +2640,6 @@ mod tests {
             config_placement: ConfigPlacement::OnDisk,
             array_guid: pool_guid,
             array_name: PoolName::new(name).unwrap(),
-            granule_size: 4096,
             region_size,
             io_align: DEFAULT_IO_ALIGN,
             members,

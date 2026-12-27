@@ -400,7 +400,6 @@ mod tests {
             config_placement: placement,
             array_guid: PoolGuid::try_from(pool_guid).unwrap(),
             array_name: PoolName::new(pool_name).unwrap(),
-            granule_size: 64 << 10,
             region_size: 1 << 20,
             io_align: DEFAULT_IO_ALIGN,
             members: vec![

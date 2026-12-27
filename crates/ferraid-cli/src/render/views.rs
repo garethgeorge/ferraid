@@ -384,7 +384,6 @@ mod tests {
             config_placement: ConfigPlacement::OnDisk,
             array_guid: PoolGuid::try_from(Guid([0x55; 16])).unwrap(),
             array_name: PoolName::new("damaged").unwrap(),
-            granule_size: 4096,
             region_size: 65536,
             io_align: DEFAULT_IO_ALIGN,
             members: vec![

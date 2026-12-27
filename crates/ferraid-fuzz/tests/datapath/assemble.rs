@@ -178,7 +178,6 @@ fn fuzz_assemble_bytes_inner(sc: &AssembleScratch, data: &[u8]) -> bool {
             config_placement: ConfigPlacement::OnDisk,
             array_guid: pool_guid,
             array_name: PoolName::new("fuzzpool").unwrap(),
-            granule_size: 4096,
             region_size: 4096,
             io_align: DEFAULT_IO_ALIGN,
             members: vec![

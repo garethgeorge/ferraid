@@ -180,7 +180,6 @@ Common creation options:
 - `--host-config-dir <DIR>` — override the host config directory.
 - `--intent-log-dir <DIR>` — override directory for off-array
   `intent_<member_id>.img` files.
-- `--granule-size <BYTES>` — lock / background-step unit (default 64 KiB).
 - `--region-size <BYTES>` — write-intent dirty-region unit (default 1 GiB).
 
 All validation and host directory checks run before any GPT headers are

@@ -146,7 +146,6 @@ pub(crate) struct BootContext {
     pub(crate) vdevs: Vec<VdevSpec>,
     pub(crate) region_size: u64,
     pub(crate) parity_cover: u64,
-    pub(crate) scrub_total_granules: u64,
     pub(crate) read_only: bool,
     pub(crate) read_only_was_clean: bool,
     pub(crate) intent_log_dir: PathBuf,
@@ -745,7 +744,6 @@ fn run(
 
     let boot = assemble_core(&devices, &opts, &reactor, &exe, &channel, &mut doorbell_buf)?;
     let n_parity = boot.info.meta.members_of(MemberRole::Parity).count();
-    let granule_size = boot.core.layout().granule_size();
     let region_size = boot.core.layout().region_size();
     let read_only = boot.boot_ctx.read_only;
     let read_only_was_clean = boot.boot_ctx.read_only_was_clean;
@@ -765,7 +763,6 @@ fn run(
         &boot.info.meta,
         boot.info.seqno,
         boot.core.stats(),
-        granule_size,
         region_size,
         boot.core.parity_cover(),
         placeholder_metadata,
@@ -778,7 +775,7 @@ fn run(
         n_parity,
     );
 
-    let jobs = JobRegistry::new(boot.boot_ctx.boot_id, granule_size, region_size);
+    let jobs = JobRegistry::new(boot.boot_ctx.boot_id, region_size);
     #[cfg(test)]
     if let Some(gate) = boot.boot_ctx.test_rebuild_gate.clone() {
         jobs.rebuild

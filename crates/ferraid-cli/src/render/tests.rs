@@ -203,7 +203,7 @@ fn plain_vs_fancy_status_snapshots_and_exit_codes() {
 }
 
 #[test]
-fn status_outcome_flags_warnings_idle_clear_and_unrecoverable_granules() {
+fn status_outcome_flags_warnings_idle_clear_and_unrecoverable_bytes() {
     use ferraid_proto::status::PoolWarning;
 
     let ok = base_status();
@@ -258,9 +258,9 @@ fn status_outcome_flags_warnings_idle_clear_and_unrecoverable_granules() {
                     total: 1,
                     done: true,
                 },
-                granules_rewritten: 0,
-                unrecoverable_granules: 3,
-                total_granules: 3,
+                bytes_rewritten: 0,
+                unrecoverable_bytes: 3,
+                total_bytes: 3,
                 was_clean: false,
             },
         },
@@ -284,7 +284,7 @@ fn status_outcome_flags_warnings_idle_clear_and_unrecoverable_granules() {
                     target: DiskRef::Data(1),
                     progress: Progress {
                         kind: OpKind::Rebuild,
-                        unit: OpUnit::Granules,
+                        unit: OpUnit::Bytes,
                         cursor: 10,
                         total: 10,
                         done: true,
@@ -306,7 +306,7 @@ fn status_outcome_flags_warnings_idle_clear_and_unrecoverable_granules() {
                     target: DiskRef::Data(1),
                     progress: Progress {
                         kind: OpKind::Rebuild,
-                        unit: OpUnit::Granules,
+                        unit: OpUnit::Bytes,
                         cursor: 3,
                         total: 10,
                         done: false,
@@ -430,7 +430,6 @@ fn render_offline_pool_displays_foreign_hint_epochs_and_warning() {
         config_placement: ConfigPlacement::OnDisk,
         array_guid: PoolGuid::try_from(Guid([0xAA; 16])).unwrap(),
         array_name: PoolName::new("nomad").unwrap(),
-        granule_size: 4096,
         region_size: 65536,
         io_align: DEFAULT_IO_ALIGN,
         members: vec![
@@ -622,12 +621,12 @@ fn format_watch_plain_line_covers_healthy_degraded_rates_and_empty_ticks() {
         snapshot: LiveJobSnapshot::Scrub(ScrubReport {
             progress: Progress {
                 kind: OpKind::Scrub,
-                unit: OpUnit::Granules,
+                unit: OpUnit::Bytes,
                 cursor: 5,
                 total: 10,
                 done: false,
             },
-            clean: 5,
+            clean_bytes: 5,
             repaired_parity: 0,
             repairs: Default::default(),
             aborted: false,
@@ -660,7 +659,7 @@ fn format_watch_plain_line_covers_healthy_degraded_rates_and_empty_ticks() {
             target: DiskRef::Data(0),
             progress: Progress {
                 kind: OpKind::Rebuild,
-                unit: OpUnit::Granules,
+                unit: OpUnit::Bytes,
                 cursor: 3,
                 total: 10,
                 done: false,
@@ -738,13 +737,13 @@ fn format_pool_box_aborted_verify_and_plain_fancy_header_parity() {
             report: ferraid_core::array::VerifyReport {
                 progress: Progress {
                     kind: OpKind::Verify,
-                    unit: OpUnit::Granules,
+                    unit: OpUnit::Bytes,
                     cursor: 5,
                     total: 10,
                     done: false,
                 },
-                clean_granules: 5,
-                mismatched_granules: 0,
+                clean_bytes: 5,
+                mismatched_bytes: 0,
                 mismatches: Default::default(),
                 aborted: true,
             },
@@ -810,12 +809,12 @@ fn plain_status_is_strictly_ascii_with_full_content() {
         snapshot: ferraid_proto::status::LiveJobSnapshot::Scrub(ferraid_core::array::ScrubReport {
             progress: Progress {
                 kind: OpKind::Scrub,
-                unit: OpUnit::Granules,
+                unit: OpUnit::Bytes,
                 cursor: 2,
                 total: 10,
                 done: false,
             },
-            clean: 2,
+            clean_bytes: 2,
             repaired_parity: 0,
             repairs: Default::default(),
             aborted: false,
@@ -835,12 +834,12 @@ fn plain_status_is_strictly_ascii_with_full_content() {
             report: ferraid_core::array::ScrubReport {
                 progress: Progress {
                     kind: OpKind::Scrub,
-                    unit: OpUnit::Granules,
+                    unit: OpUnit::Bytes,
                     cursor: 10,
                     total: 10,
                     done: true,
                 },
-                clean: 9,
+                clean_bytes: 9,
                 repaired_parity: 1,
                 repairs: ferraid_core::array::BoundedSample {
                     items: vec![3],
@@ -942,9 +941,9 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
                     total: 8,
                     done: false,
                 },
-                granules_rewritten: 4,
-                unrecoverable_granules: 1,
-                total_granules: 16,
+                bytes_rewritten: 4,
+                unrecoverable_bytes: 1,
+                total_bytes: 16,
                 was_clean: false,
             }),
             elapsed_ms: 2_000,
@@ -961,13 +960,13 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
             snapshot: LiveJobSnapshot::Verify(VerifyReport {
                 progress: Progress {
                     kind: OpKind::Verify,
-                    unit: OpUnit::Granules,
+                    unit: OpUnit::Bytes,
                     cursor: 3,
                     total: 10,
                     done: false,
                 },
-                clean_granules: 2,
-                mismatched_granules: 1,
+                clean_bytes: 2,
+                mismatched_bytes: 1,
                 mismatches: Default::default(),
                 aborted: false,
             }),
@@ -982,12 +981,12 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
             snapshot: LiveJobSnapshot::Scrub(ScrubReport {
                 progress: Progress {
                     kind: OpKind::Scrub,
-                    unit: OpUnit::Granules,
+                    unit: OpUnit::Bytes,
                     cursor: 4,
                     total: 10,
                     done: false,
                 },
-                clean: 3,
+                clean_bytes: 3,
                 repaired_parity: 1,
                 repairs: Default::default(),
                 aborted: false,
@@ -1013,13 +1012,13 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
                     report: VerifyReport {
                         progress: Progress {
                             kind: OpKind::Verify,
-                            unit: OpUnit::Granules,
+                            unit: OpUnit::Bytes,
                             cursor: 10,
                             total: 10,
                             done: true,
                         },
-                        clean_granules: 8,
-                        mismatched_granules: 2,
+                        clean_bytes: 8,
+                        mismatched_bytes: 2,
                         mismatches: Default::default(),
                         aborted: false,
                     },
@@ -1102,9 +1101,9 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
                         total: 4,
                         done: false,
                     },
-                    granules_rewritten: 0,
-                    unrecoverable_granules: 0,
-                    total_granules: 0,
+                    bytes_rewritten: 0,
+                    unrecoverable_bytes: 0,
+                    total_bytes: 0,
                     was_clean: false,
                 },
             },
@@ -1126,9 +1125,9 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
                         total: 0,
                         done: true,
                     },
-                    granules_rewritten: 0,
-                    unrecoverable_granules: 0,
-                    total_granules: 0,
+                    bytes_rewritten: 0,
+                    unrecoverable_bytes: 0,
+                    total_bytes: 0,
                     was_clean: true,
                 },
             },
@@ -1148,9 +1147,9 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
                         total: 4,
                         done: true,
                     },
-                    granules_rewritten: 3,
-                    unrecoverable_granules: 2,
-                    total_granules: 5,
+                    bytes_rewritten: 3,
+                    unrecoverable_bytes: 2,
+                    total_bytes: 5,
                     was_clean: false,
                 },
             },
@@ -1165,12 +1164,12 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
                 report: ScrubReport {
                     progress: Progress {
                         kind: OpKind::Scrub,
-                        unit: OpUnit::Granules,
+                        unit: OpUnit::Bytes,
                         cursor: 1,
                         total: 4,
                         done: false,
                     },
-                    clean: 1,
+                    clean_bytes: 1,
                     repaired_parity: 0,
                     repairs: BoundedSample::default(),
                     aborted: true,
@@ -1187,12 +1186,12 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
                 report: ScrubReport {
                     progress: Progress {
                         kind: OpKind::Scrub,
-                        unit: OpUnit::Granules,
+                        unit: OpUnit::Bytes,
                         cursor: 1,
                         total: 4,
                         done: false,
                     },
-                    clean: 0,
+                    clean_bytes: 0,
                     repaired_parity: 0,
                     repairs: BoundedSample::default(),
                     aborted: false,
@@ -1211,13 +1210,13 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
                 report: VerifyReport {
                     progress: Progress {
                         kind: OpKind::Verify,
-                        unit: OpUnit::Granules,
+                        unit: OpUnit::Bytes,
                         cursor: 1,
                         total: 4,
                         done: false,
                     },
-                    clean_granules: 0,
-                    mismatched_granules: 0,
+                    clean_bytes: 0,
+                    mismatched_bytes: 0,
                     mismatches: BoundedSample::default(),
                     aborted: false,
                 },
@@ -1238,7 +1237,7 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
                     target: DiskRef::Data(0),
                     progress: Progress {
                         kind: OpKind::Rebuild,
-                        unit: OpUnit::Granules,
+                        unit: OpUnit::Bytes,
                         cursor: 1,
                         total: 4,
                         done: false,
@@ -1262,7 +1261,7 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
                     target: DiskRef::Data(0),
                     progress: Progress {
                         kind: OpKind::Rebuild,
-                        unit: OpUnit::Granules,
+                        unit: OpUnit::Bytes,
                         cursor: 2,
                         total: 4,
                         done: false,
@@ -1284,7 +1283,7 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
                     target: DiskRef::Data(0),
                     progress: Progress {
                         kind: OpKind::Rebuild,
-                        unit: OpUnit::Granules,
+                        unit: OpUnit::Bytes,
                         cursor: 2,
                         total: 4,
                         done: false,
@@ -1306,7 +1305,7 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
                     target: DiskRef::Data(0),
                     progress: Progress {
                         kind: OpKind::Rebuild,
-                        unit: OpUnit::Granules,
+                        unit: OpUnit::Bytes,
                         cursor: 4,
                         total: 4,
                         done: true,
@@ -1509,7 +1508,7 @@ fn status_retired_vs_active_errors_badge_warnings_and_exit_codes() {
     assert!(strip_ansi(&act_fancy).contains("▲ healthy (warnings)"));
 
     // 3. Non-PoolWarning triggers: config-failed healthy member, uncovered intent_degraded_members,
-    //    verify mismatches, recovery unrecoverable granules, and failed intent-settle.
+    //    verify mismatches, recovery unrecoverable bytes, and failed intent-settle.
     let mut multi = base_status();
     multi.members[0].state = MemberState::Failed;
     multi.warnings.push(PoolWarning::IntentDegraded {
@@ -1525,13 +1524,13 @@ fn status_retired_vs_active_errors_badge_warnings_and_exit_codes() {
                 report: VerifyReport {
                     progress: Progress {
                         kind: OpKind::Verify,
-                        unit: OpUnit::Granules,
+                        unit: OpUnit::Bytes,
                         cursor: 10,
                         total: 10,
                         done: true,
                     },
-                    clean_granules: 8,
-                    mismatched_granules: 2,
+                    clean_bytes: 8,
+                    mismatched_bytes: 2,
                     mismatches: Default::default(),
                     aborted: false,
                 },
@@ -1552,9 +1551,9 @@ fn status_retired_vs_active_errors_badge_warnings_and_exit_codes() {
                         total: 1,
                         done: true,
                     },
-                    granules_rewritten: 0,
-                    unrecoverable_granules: 4,
-                    total_granules: 4,
+                    bytes_rewritten: 0,
+                    unrecoverable_bytes: 4,
+                    total_bytes: 4,
                     was_clean: false,
                 },
             },
@@ -1579,12 +1578,12 @@ fn status_retired_vs_active_errors_badge_warnings_and_exit_codes() {
                 report: ferraid_core::array::ScrubReport {
                     progress: Progress {
                         kind: OpKind::Scrub,
-                        unit: OpUnit::Granules,
+                        unit: OpUnit::Bytes,
                         cursor: 3,
                         total: 10,
                         done: false,
                     },
-                    clean: 3,
+                    clean_bytes: 3,
                     repaired_parity: 0,
                     repairs: Default::default(),
                     aborted: true,
@@ -1604,7 +1603,7 @@ fn status_retired_vs_active_errors_badge_warnings_and_exit_codes() {
                     target: DiskRef::Data(1),
                     progress: Progress {
                         kind: OpKind::Rebuild,
-                        unit: OpUnit::Granules,
+                        unit: OpUnit::Bytes,
                         cursor: 10,
                         total: 10,
                         done: true,
@@ -1627,8 +1626,8 @@ fn status_retired_vs_active_errors_badge_warnings_and_exit_codes() {
         "intent degraded on parity-0: EIO",
         "intent degraded on parity-1",
         "data-0 marked failed in config (live health: healthy)",
-        "last verify found 2 mismatched granule(s)",
-        "last recovery left 4 unrecoverable granule(s)",
+        "last verify found 2 B mismatched",
+        "last recovery left 4 B unrecoverable",
         "last intent-settle failed: intent flush EIO",
         "last scrub cancelled before completion",
         "last rebuild encountered 2 survivor read error(s)",
@@ -1674,7 +1673,6 @@ fn offline_status_not_scanned_hint_and_pools_table_12hex_guid_and_hint() {
         config_placement: ConfigPlacement::OnDisk,
         array_guid: PoolGuid::try_from(Guid([0xeb; 16])).unwrap(),
         array_name: PoolName::new("demo").unwrap(),
-        granule_size: 4096,
         region_size: 65536,
         io_align: DEFAULT_IO_ALIGN,
         members: vec![MemberMeta::new_data(

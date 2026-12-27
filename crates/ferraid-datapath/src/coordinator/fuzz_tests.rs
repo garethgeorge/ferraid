@@ -1,7 +1,7 @@
 //! Deterministic host-tier coordinator state-machine fuzzer (`ChaCha8Rng`).
 //!
 //! Spawns real `ferraid-coord` instances (`UringReactor` + `smol::LocalExecutor`)
-//! over small sparse temporary images (4 MiB data/parity, 4 KiB granule, 16 KiB
+//! over small sparse temporary images (4 MiB data/parity, 4 KiB alignment, 16 KiB
 //! region) and randomly interleaves guest I/O (checked against a byte shadow
 //! oracle), `fail`, un-reconciled `core.fail_disk`, `reattach` (self-reattach),
 //! `replace`, `scrub` / `verify`, `pause` / `resume` / `cancel`, and host
@@ -411,7 +411,7 @@ fn run_one_seed(seed: u64, ops: usize) {
     match &rep.outcome {
         JobOutcome::Verify { report } => {
             assert_eq!(
-                report.mismatched_granules, 0,
+                report.mismatched_bytes, 0,
                 "seed {seed:#x}: parity mismatch after fuzz"
             );
         }
@@ -647,7 +647,6 @@ fn sim_coordinator_total_config_commit_failure() {
             config_placement: ConfigPlacement::Host,
             array_guid: PoolGuid::try_from(array_guid).unwrap(),
             array_name: PoolName::new("cfuzzh").unwrap(),
-            granule_size: 4096,
             region_size: REGION_SIZE,
             io_align: DEFAULT_IO_ALIGN,
             members,

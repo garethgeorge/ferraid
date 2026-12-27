@@ -1,6 +1,6 @@
 //! Crash-point sweep over scrub running CONCURRENTLY with guest writes.
 //!
-//! The risk being pinned: `scrub_step` repairs an inconsistent granule by
+//! The risk being pinned: `scrub_step` repairs an inconsistent chunk by
 //! rewriting parity **with no intent mark** and flushes only when the whole
 //! sweep completes (`array/scrub.rs`). A power cut mid-scrub can therefore
 //! leave a repair torn or volatile-reverted in a region whose dirty bit is
@@ -15,17 +15,17 @@
 //!    writer lanes are byte-identical to the baseline (this also proves
 //!    scrub NEVER wrote a data disk, mid-flight or otherwise)
 //! 3. **re-run converges** — a scrub re-run to completion after recovery
-//!    leaves the durable array a valid codeword at every granule position
-//!    (a torn repair may leave parity inconsistent at that granule *until*
-//!    the re-run; scrub without per-granule intent logging does not promise more)
+//!    leaves the durable array a valid codeword at every offset
+//!    (a torn repair may leave parity inconsistent at that chunk *until*
+//!    the re-run; scrub without per-chunk intent logging does not promise more)
 //! 4. **completed scrub + settle is already consistent** — when the cut
 //!    lands after the scrub finished (its done-flush ran) and the
 //!    supervisor settle completed, durable parity is consistent immediately
 //!    after recovery, with every seeded corruption repaired, no re-run
 //!    needed
 //!
-//! Scenario per crash point `k`: build a rig, fill every granule with real
-//! content and settle, corrupt durable parity at 2-3 granule positions on
+//! Scenario per crash point `k`: build a rig, fill every chunk with real
+//! content and settle, corrupt durable parity at 2-3 chunk positions on
 //! one parity disk (some overlapping planned writer lanes, some not — both
 //! kinds are asserted present), then run a scrub-to-completion task and two
 //! disjoint-lane writer tasks concurrently, cut power after exactly `k`
@@ -43,30 +43,30 @@ use ferraid_sim::{RunOutcome, SimDev, SimExecutor, sim_test_seed, substream, yie
 use rand::Rng;
 use rand::seq::SliceRandom;
 
-const GRANULE: u64 = 16 * 1024;
-const REGION: u64 = 64 * 1024; // 4 granules per region
+const STEP: u64 = 16 * 1024;
+const REGION: u64 = 64 * 1024; // 4 steps per region
 const TASKS: usize = 2;
-const LANE: u64 = GRANULE / TASKS as u64; // 8 KiB, one write per (task, vdev, granule)
+const LANE: u64 = STEP / TASKS as u64; // 8 KiB, one write per (task, vdev, step)
 const RECOVERY_BUDGET: u64 = 500_000;
 const UUID: [u8; 16] = [0xA5; 16];
 
 fn params() -> RigParams {
-    RigParams::new(GRANULE, REGION, UUID)
+    RigParams::new(REGION, UUID)
 }
 
-fn granules(len: u64) -> u64 {
-    testkit::granules(len, GRANULE)
+fn chunk_count(len: u64) -> u64 {
+    len.div_ceil(STEP)
 }
 
-/// Write a seeded pattern into every granule of every vdev, then settle, so
+/// Write a seeded pattern into every chunk of every vdev, then settle, so
 /// the segment under test runs over real (non-zero) content and a durable,
 /// consistent codeword. Returns the baseline shadow.
 async fn fill_and_settle(core: &ArrayCore<SimDev>, master: u64, data_lens: &[u64]) -> Vec<Vec<u8>> {
     let mut shadow: Vec<Vec<u8>> = data_lens.iter().map(|&l| vec![0u8; l as usize]).collect();
     for (v, &vlen) in data_lens.iter().enumerate() {
-        for gidx in 0..granules(vlen) {
-            let off = gidx * GRANULE;
-            let len = (vlen - off).min(GRANULE) as usize;
+        for gidx in 0..chunk_count(vlen) {
+            let off = gidx * STEP;
+            let len = (vlen - off).min(STEP) as usize;
             let mut rng = substream(master, &format!("fill-{v}-{gidx}"));
             let pay: Vec<u8> = (0..len).map(|_| rng.random()).collect();
             let mut buf = AlignedBuf::new(len);
@@ -95,7 +95,7 @@ enum Event {
     SettleDone,
 }
 
-/// Deterministic per-task op plans: unique (vdev, granule) pairs per task,
+/// Deterministic per-task op plans: unique (vdev, chunk) pairs per task,
 /// lane = task index, so the two writers are DISJOINT from each other and
 /// every byte range is written at most once in the segment.
 fn plan_ops(master: u64, data_lens: &[u64], ops_per_task: usize) -> Vec<Vec<OpRec>> {
@@ -105,8 +105,8 @@ fn plan_ops(master: u64, data_lens: &[u64], ops_per_task: usize) -> Vec<Vec<OpRe
         let mut rng = substream(master, &format!("plan{t}"));
         let mut slots: Vec<(usize, u64)> = Vec::new();
         for (v, &vlen) in data_lens.iter().enumerate() {
-            for g in 0..granules(vlen) {
-                let lane_start = g * GRANULE + t as u64 * LANE;
+            for g in 0..chunk_count(vlen) {
+                let lane_start = g * STEP + t as u64 * LANE;
                 if lane_start + LANE <= vlen {
                     slots.push((v, lane_start));
                 }
@@ -125,16 +125,16 @@ fn plan_ops(master: u64, data_lens: &[u64], ops_per_task: usize) -> Vec<Vec<OpRe
     plans
 }
 
-/// The seeded corruption plan: granule positions on one parity disk that the
+/// The seeded corruption plan: chunk positions on one parity disk that the
 /// segment's scrub must repair. Picks up to two positions a writer lane
 /// overlaps and one no writer touches, so both interaction kinds (repair
 /// racing an RMW in the same stripe / repair alone in a clean region) appear
-/// at every crash point. Ops are single-granule (LANE < GRANULE), so an op's
-/// granule position is `off / GRANULE`.
+/// at every crash point. Ops are single-chunk (LANE < STEP), so an op's
+/// chunk position is `off / STEP`.
 fn plan_corruption(master: u64, data_lens: &[u64], ops: &[OpRec]) -> (usize, Vec<u64>, u32) {
-    let n_positions = testkit::pcover(data_lens, GRANULE) / GRANULE;
+    let n_positions = testkit::pcover(data_lens, 512) / STEP;
     let covered: Vec<u64> = {
-        let mut c: Vec<u64> = ops.iter().map(|o| o.off / GRANULE).collect();
+        let mut c: Vec<u64> = ops.iter().map(|o| o.off / STEP).collect();
         c.sort_unstable();
         c.dedup();
         c
@@ -142,7 +142,7 @@ fn plan_corruption(master: u64, data_lens: &[u64], ops: &[OpRec]) -> (usize, Vec
     let uncovered: Vec<u64> = (0..n_positions).filter(|g| !covered.contains(g)).collect();
     assert!(
         !covered.is_empty() && !uncovered.is_empty(),
-        "geometry must yield both writer-covered and writer-free granules \
+        "geometry must yield both writer-covered and writer-free chunks \
          (covered {covered:?} of {n_positions})"
     );
     let mut rng = substream(master, "scrub-victim");
@@ -197,7 +197,7 @@ fn start_run(master: u64, data_lens: &[u64], n_parity: u32, ops_per_task: usize)
     for (i, &g) in targets.iter().enumerate() {
         let mut crng = substream(master, &format!("scrub-corrupt-{i}"));
         let len = crng.random_range(64..=2048u64);
-        let off = g * GRANULE + crng.random_range(0..=(GRANULE - len));
+        let off = g * STEP + crng.random_range(0..=(STEP - len));
         rig.parity[victim].corrupt_durable(off, len, &mut crng);
     }
     let baseline: Vec<Vec<u8>> = rig.data.iter().map(|d| d.durable_snapshot()).collect();
@@ -240,14 +240,14 @@ fn start_run(master: u64, data_lens: &[u64], n_parity: u32, ops_per_task: usize)
         });
     }
     // Scrub task: whole-array sweep in small resumable steps, concurrent with
-    // the writers (serialized per granule by the stripe lock only).
+    // the writers (serialized by the stripe range lock only).
     {
         let core = rig.core.clone();
         let events = events.clone();
         let scrub_done = scrub_done.clone();
         exe.spawn(async move {
             loop {
-                let rep = core.scrub_step(2).await.expect("scrub step");
+                let rep = core.scrub_step(STEP).await.expect("scrub step");
                 if rep.progress.done {
                     events.borrow_mut().push(Event::ScrubDone {
                         repaired: rep.repaired_parity,
@@ -422,7 +422,7 @@ fn crash_at(master: u64, data_lens: &[u64], n_parity: u32, ops_per_task: usize, 
     // corruption repaired, no re-run needed.
     let settled = events.contains(&Event::SettleDone);
     if settled {
-        testkit::check_parity(&rig.data, &rig.parity, data_lens, n_parity, GRANULE, None)
+        testkit::check_parity(&rig.data, &rig.parity, data_lens, n_parity, None)
             .unwrap_or_else(|e| panic!("{ctx}: settled pre-cut but parity inconsistent — {e}"));
         let repaired = events
             .iter()
@@ -439,14 +439,14 @@ fn crash_at(master: u64, data_lens: &[u64], n_parity: u32, ops_per_task: usize, 
     }
 
     // (iv): a RE-RUN scrub converges — this is the honest contract for a cut
-    // mid-scrub (a torn unmarked repair may leave that granule inconsistent
+    // mid-scrub (a torn unmarked repair may leave that chunk inconsistent
     // until now). Data disks must come through the re-run byte-identical.
     let data_before: Vec<Vec<u8>> = rig.data.iter().map(|d| d.durable_snapshot()).collect();
     {
         let core = rig.core.clone();
         drive(&mut exe, async move {
             loop {
-                let rep = core.scrub_step(4).await.expect("re-run scrub step");
+                let rep = core.scrub_step(4 * STEP).await.expect("re-run scrub step");
                 if rep.progress.done {
                     break;
                 }
@@ -456,7 +456,7 @@ fn crash_at(master: u64, data_lens: &[u64], n_parity: u32, ops_per_task: usize, 
             core.settle().await.expect("post-rescrub settle");
         });
     }
-    testkit::check_parity(&rig.data, &rig.parity, data_lens, n_parity, GRANULE, None)
+    testkit::check_parity(&rig.data, &rig.parity, data_lens, n_parity, None)
         .unwrap_or_else(|e| panic!("{ctx}: re-run scrub did not converge — {e}"));
     let data_after: Vec<Vec<u8>> = rig.data.iter().map(|d| d.durable_snapshot()).collect();
     assert_eq!(
@@ -506,8 +506,8 @@ fn sweep(master: u64, data_lens: &[u64], n_parity: u32, ops_per_task: usize, str
     assert!(any_settled, "the settled strong branch never ran");
 }
 
-/// Deep first disk (14 / 10 granule positions), so `plan_corruption` always
-/// finds both writer-covered and writer-free granules under the planned ops.
+/// Deep first disk (14 / 10 step positions), so `plan_corruption` always
+/// finds both writer-covered and writer-free chunks under the planned ops.
 fn xor_geometry() -> Vec<u64> {
     vec![224 * 1024, 88 * 1024]
 }

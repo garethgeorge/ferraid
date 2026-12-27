@@ -187,7 +187,7 @@ fn dm_mounted_xfs_daemon_crash_story() {
 /// but ~2x the wall time). Sparse-backed, so real disk usage stays low. Tune up
 /// if a slower VM ever shrinks the window below ~3 s.
 const REC_USABLE: u64 = 1 << 30; // 1 GiB
-const REC_MARK_OFF: u64 = 8 * 1024 * 1024; // 8 MiB (granule-aligned, region 0)
+const REC_MARK_OFF: u64 = 8 * 1024 * 1024; // 8 MiB (4 KiB-aligned, region 0)
 const REC_MARK_LEN: usize = 256 * 1024; // 256 KiB
 
 /// Poll until a parity resync is genuinely in flight (`state == "recovering"`
@@ -441,7 +441,7 @@ fn reorder_data_then_parity(rig: &ArrayRig, current: &[PathBuf]) -> Vec<PathBuf>
 // Test 3: the 2 s ticker + 10 s dwell clears write-idle dirty regions.
 // ===========================================================================
 
-const DWELL_MARK_OFF: u64 = 8 * 1024 * 1024; // 8 MiB (granule-aligned, region 0)
+const DWELL_MARK_OFF: u64 = 8 * 1024 * 1024; // 8 MiB (4 KiB-aligned, region 0)
 const DWELL_MARK_LEN: usize = 256 * 1024; // 256 KiB
 
 /// The dwell-based settlement path (`coordinator::{TICK_MS = 2 s, DWELL_MS =
