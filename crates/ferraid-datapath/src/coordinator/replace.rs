@@ -4,17 +4,17 @@
 //! Contracts & invariants:
 //! - Blocking spare syscalls (single-pass spare preparation via
 //!   [`crate::disk::member_format::prepare_spare_disk`], host intent file
-//!   sizing, and atomic `rebuild.state` writes/unlinks) all execute via
+//!   sizing, and atomic `checkpoints.state` writes/unlinks) all execute via
 //!   `smol::unblock` so live disk replacement never stalls guest IO or
 //!   `CoordMsg::Heartbeat` on `ferraid-coord`.
 //! - Wraps the replacement device and (for parity) its intent log in
 //!   [`MeteredUringDev`] sharing one `Arc<AtomicDiskTelemetry>` anchored to the
 //!   array's shared `started_at`.
-//! - Zero intermediate 2PC config commits occur during start, checkpointing,
-//!   pause, resume, shutdown, or cancel. Checkpoints write `<intent_dir>/<pool_id>/rebuild.state`
-//!   after flushing the spare; only completion commits the single 2PC config update
+//! - Zero intermediate config commits occur during start, checkpointing,
+//!   pause, resume, shutdown, or cancel. Checkpoints write `<intent_dir>/<pool_id>/checkpoints.state`
+//!   after flushing the spare; only completion commits the single config update
 //!   swapping the replacement `part_uuid` / identity into `ArrayMeta`, followed by
-//!   unlinking `rebuild.state`.
+//!   removing its entry from `checkpoints.state`.
 //! - Clean pause / clean shutdown flush all data + parity + spare and set `clean_pause = true`
 //!   so restarted parity rebuilds resume cleanly without recomputation, while crashed parity
 //!   rebuilds (`clean_pause == false`) fence against `(parity_epoch, boot_dirty_regions)` and
@@ -28,6 +28,7 @@ use std::time::Instant;
 
 use ferraid_core::array::{DiskHealth, IntentLocation, OpKind, OpUnit, Progress, RebuildReport};
 use ferraid_core::blockdev::BlockDev;
+use ferraid_core::checkpoints::{TaskCheckpoint, TaskCheckpoints, TaskKind};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::format::config_page::{SlotInspectStatus, inspect_config_device};
 use ferraid_core::intent::{IntentLog, IntentParams};
@@ -36,7 +37,6 @@ use ferraid_core::meta::{
     ConfigPlacement, Guid, IntentPartUuid, MemberMeta, MemberRole, MemberRoleSpec, MemberState,
     MetaPartUuid, PayloadPartUuid, PoolGuid,
 };
-use ferraid_core::rebuild_state::RebuildState;
 use ferraid_proto::status::{
     EventKind, JobHandle, JobOutcome, JobTerminalState, LiveJobSnapshot, Severity,
 };
@@ -44,6 +44,7 @@ use ferraid_proto::telemetry::IoClass;
 
 use super::jobs::{StepJobOutcome, drive_step_job_with_hook};
 use super::{CoordState, Dev};
+use crate::disk::checkpoints::{checkpoints_path, remove_checkpoint_for_member, write_checkpoints};
 use crate::disk::device::{ExclusiveBacking, ReadWrite, open_exclusive_backing};
 use crate::disk::fs_atomic::{CreatedPathsGuard, remove_file_synced};
 use crate::disk::host_config::pool_intent_path;
@@ -55,7 +56,6 @@ use crate::disk::member_format::{
     intent_params_with_epoch, open_parity_intent, prepare_spare_disk,
 };
 use crate::disk::preflight::VerifiedTarget;
-use crate::disk::rebuild_state::{rebuild_state_path, remove_rebuild_state, write_rebuild_state};
 use crate::io::metered_dev::{AtomicDiskTelemetry, MeteredUringDev};
 use crate::io::uring_dev::UringDev;
 
@@ -126,7 +126,7 @@ pub(crate) struct ReplaceJob {
     config_placement: ConfigPlacement,
     array_name: String,
     required_len: u64,
-    rebuild_state_file: PathBuf,
+    checkpoints_file: PathBuf,
 }
 
 impl ReplaceJob {
@@ -154,8 +154,8 @@ impl ReplaceJob {
             align_down(params.start_bytes, io_align)
         };
         let spare_telem = Arc::new(AtomicDiskTelemetry::new(state.boot.started_at));
-        let rebuild_state_file =
-            rebuild_state_path(&state.boot.intent_log_dir, &state.boot.array_guid.to_hex());
+        let checkpoints_file =
+            checkpoints_path(&state.boot.intent_log_dir, &state.boot.array_guid.to_hex());
         Ok(Self {
             state,
             disk: params.disk,
@@ -175,7 +175,7 @@ impl ReplaceJob {
             config_placement: doc.config_placement,
             array_name: doc.array_name.into_string(),
             required_len,
-            rebuild_state_file,
+            checkpoints_file,
         })
     }
 
@@ -211,34 +211,46 @@ impl ReplaceJob {
         ))
     }
 
-    fn build_rebuild_state(
+    fn build_checkpoint(
         &self,
         new_part_uuid: PayloadPartUuid,
         new_meta_part_uuid: Option<MetaPartUuid>,
         new_intent_part_uuid: Option<IntentPartUuid>,
         cursor_bytes: u64,
         clean_pause: bool,
-    ) -> RebuildState {
-        RebuildState {
-            array_guid: PoolGuid::try_new(self.state.boot.array_guid)
-                .expect("boot array_guid must be non-zero"),
-            member_role: self.role,
-            clean_pause,
-            old_part_uuid: self.old_member.part_uuid,
-            new_part_uuid,
-            new_meta_part_uuid,
-            new_intent_part_uuid,
-            cursor_bytes,
-            parity_epoch: self.old_member.parity_epoch(),
-        }
+    ) -> TaskCheckpoints {
+        let (task_kind, intent_uuid, parity_epoch) = match self.role {
+            MemberRole::Data => (TaskKind::RebuildData, None, 0),
+            MemberRole::Parity => (
+                TaskKind::RebuildParity,
+                new_intent_part_uuid,
+                self.old_member.parity_epoch(),
+            ),
+        };
+        let array_guid = PoolGuid::try_new(self.state.boot.array_guid)
+            .expect("boot array_guid must be non-zero");
+        TaskCheckpoints::single(
+            array_guid,
+            TaskCheckpoint {
+                task_kind,
+                clean_pause,
+                phase: 0,
+                old_part_uuid: self.old_member.part_uuid,
+                new_part_uuid,
+                new_meta_part_uuid,
+                new_intent_part_uuid: intent_uuid,
+                cursor_bytes,
+                parity_epoch,
+            },
+        )
     }
 
-    async fn persist_rebuild_state(&self, st: RebuildState) -> Result<(), String> {
-        let path = self.rebuild_state_file.clone();
+    async fn persist_checkpoints(&self, st: TaskCheckpoints) -> Result<(), String> {
+        let path = self.checkpoints_file.clone();
         self.state
-            .run_offload(move || write_rebuild_state(&path, &st).map_err(|e| format!("{e:#}")))
+            .run_offload(move || write_checkpoints(&path, &st).map_err(|e| format!("{e:#}")))
             .await
-            .map_err(|e| format!("offload write rebuild.state failed: {e}"))?
+            .map_err(|e| format!("offload write checkpoints.state failed: {e}"))?
     }
 
     async fn check_target_failed(&self) -> Result<(), String> {
@@ -597,14 +609,14 @@ impl ReplaceJob {
                 let _ = self.state.run_offload(move || drop(intent_guard)).await;
                 return Err(e);
             }
-            let init_state = self.build_rebuild_state(
+            let init_state = self.build_checkpoint(
                 prepared.new_part_uuid,
                 prepared.new_meta_part_uuid,
                 prepared.new_intent_part_uuid,
                 self.start_bytes,
                 false,
             );
-            if let Err(e) = self.persist_rebuild_state(init_state).await {
+            if let Err(e) = self.persist_checkpoints(init_state).await {
                 drop(intent);
                 let _ = self.state.run_offload(move || drop(intent_guard)).await;
                 return Err(e);
@@ -623,7 +635,8 @@ impl ReplaceJob {
                     .flatten();
                 cleanup_rebuild_artifacts(
                     &self.state,
-                    self.rebuild_state_file.clone(),
+                    self.checkpoints_file.clone(),
+                    self.old_member.part_uuid,
                     created_intent,
                 )
                 .await;
@@ -662,16 +675,16 @@ impl ReplaceJob {
     }
 
     async fn write_checkpoint(&self, prepared: &PreparedSpare, cursor: u64, clean_pause: bool) {
-        let st = self.build_rebuild_state(
+        let st = self.build_checkpoint(
             prepared.new_part_uuid,
             prepared.new_meta_part_uuid,
             prepared.new_intent_part_uuid,
             cursor,
             clean_pause,
         );
-        if let Err(e) = self.persist_rebuild_state(st).await {
+        if let Err(e) = self.persist_checkpoints(st).await {
             log::warn!(
-                "persisting rebuild.state for {} at offset {cursor} failed: {e}",
+                "persisting checkpoints.state for {} at offset {cursor} failed: {e}",
                 self.disk
             );
         }
@@ -758,13 +771,14 @@ impl ReplaceJob {
                 let last_ckpt = &last_ckpt;
                 let was_paused = &was_paused;
                 async move {
-                    if paused_now || shutdown_now {
+                    if shutdown_now {
+                        // Handled once in `run()` on `StepJobOutcome::Interrupted`
+                        // to avoid double-flushing on graceful shutdown.
+                    } else if paused_now {
                         let clean = self.flush_all_for_clean_pause(prepared).await;
                         self.write_checkpoint(prepared, cursor, clean).await;
                         last_ckpt.set((cursor, Instant::now()));
-                        if paused_now {
-                            was_paused.set(true);
-                        }
+                        was_paused.set(true);
                     } else if should_ckpt {
                         self.flush_and_checkpoint(prepared, cursor).await;
                         last_ckpt.set((cursor, Instant::now()));
@@ -789,6 +803,7 @@ impl ReplaceJob {
                 drop(self);
                 state.jobs.rebuild.abort();
                 on_accept(Err(e));
+                state.maybe_start_pending_sync_parity();
                 return;
             }
             Ok((prepared, guard)) => {
@@ -848,12 +863,14 @@ impl ReplaceJob {
             disk,
             role,
             old_guid,
+            old_member,
             spare_path,
             resuming,
             required_len,
-            rebuild_state_file,
+            checkpoints_file,
             ..
         } = self;
+        let old_part_uuid = old_member.part_uuid;
         let dev_path = spare_path.clone();
         let spare_inode = prepared.dev.dev_inode();
         let new_part_guid = prepared.new_part_uuid.as_guid();
@@ -933,7 +950,8 @@ impl ReplaceJob {
                                 });
                                 cleanup_rebuild_artifacts(
                                     &state,
-                                    rebuild_state_file.clone(),
+                                    checkpoints_file.clone(),
+                                    old_part_uuid,
                                     stale_intent,
                                 )
                                 .await;
@@ -970,7 +988,13 @@ impl ReplaceJob {
                     None
                 };
                 drop(prepared);
-                cleanup_rebuild_artifacts(&state, rebuild_state_file, removable_intent).await;
+                cleanup_rebuild_artifacts(
+                    &state,
+                    checkpoints_file,
+                    old_part_uuid,
+                    removable_intent,
+                )
+                .await;
                 log::info!(
                     "rebuild of {} cancelled; member remains failed",
                     ferraid_core::meta::format_member_display(&disk, old_guid)
@@ -980,7 +1004,7 @@ impl ReplaceJob {
             StepJobOutcome::Interrupted(last) => {
                 drop(prepared);
                 log::info!(
-                    "rebuild of {} interrupted by shutdown; resumes from rebuild.state on next start",
+                    "rebuild of {} interrupted by shutdown; resumes from checkpoints.state on next start",
                     ferraid_core::meta::format_member_display(&disk, old_guid)
                 );
                 (
@@ -989,6 +1013,7 @@ impl ReplaceJob {
                 )
             }
             StepJobOutcome::Failed(last, e) => {
+                let _ = state.core.cancel_rebuild();
                 let removable_intent = if prepared.intent_created
                     || (resuming && prepared.new_part_uuid.as_guid() != old_guid)
                 {
@@ -997,7 +1022,13 @@ impl ReplaceJob {
                     None
                 };
                 drop(prepared);
-                cleanup_rebuild_artifacts(&state, rebuild_state_file, removable_intent).await;
+                cleanup_rebuild_artifacts(
+                    &state,
+                    checkpoints_file,
+                    old_part_uuid,
+                    removable_intent,
+                )
+                .await;
                 log::error!(
                     "rebuild of {} failed: {e} (run replace again with a fresh device)",
                     ferraid_core::meta::format_member_display(&disk, old_guid)
@@ -1026,17 +1057,22 @@ impl ReplaceJob {
         );
         drop(rebuild_target_guard);
         state.finish_job(&state.jobs.rebuild, completed);
+        state.maybe_start_pending_sync_parity();
     }
 }
 
 async fn cleanup_rebuild_artifacts(
     state: &CoordState,
-    rebuild_state_file: PathBuf,
+    checkpoints_file: PathBuf,
+    old_part_uuid: PayloadPartUuid,
     intent_file: Option<PathBuf>,
 ) {
+    let array_guid = PoolGuid::try_new(state.boot.array_guid);
     let _ = state
         .run_offload(move || {
-            let _ = remove_rebuild_state(&rebuild_state_file);
+            if let Some(pg) = array_guid {
+                let _ = remove_checkpoint_for_member(&checkpoints_file, pg, old_part_uuid);
+            }
             if let Some(ip) = intent_file {
                 let _ = remove_file_synced(&ip);
             }
@@ -1137,6 +1173,7 @@ mod tests {
             ublk_json_path: RefCell::new(None),
             telemetry_sampler: RefCell::new(ferraid_proto::telemetry::TelemetrySampler::new()),
             rebuild_target: RefCell::new(None),
+            pending_sync_parity: RefCell::new(Vec::new()),
             last_sweep: RefCell::new(None),
         });
         (state, exe, reactor, channel, doorbell_buf)
@@ -1337,16 +1374,31 @@ mod tests {
     fn cleanup_rebuild_artifacts_removes_state_and_intent_file() {
         let fx = create_gpt_fixture_sized("rep_clean", "reppool", 4 << 20, 16 << 10);
         let (state, exe, reactor, channel, mut doorbell_buf) = make_state(&fx);
-        let rstate = fx._dir.path().join("rebuild.state");
+        let rstate = fx._dir.path().join("checkpoints.state");
         let intent = fx._dir.path().join("intent_test.img");
-        std::fs::write(&rstate, b"state").unwrap();
+        let old_pu = state.config.current().0.members[0].part_uuid;
+        let cp = TaskCheckpoints::single(
+            PoolGuid::try_from(state.boot.array_guid).unwrap(),
+            TaskCheckpoint {
+                task_kind: TaskKind::RebuildData,
+                clean_pause: false,
+                phase: 0,
+                old_part_uuid: old_pu,
+                new_part_uuid: old_pu,
+                new_meta_part_uuid: None,
+                new_intent_part_uuid: None,
+                cursor_bytes: 0,
+                parity_epoch: 0,
+            },
+        );
+        write_checkpoints(&rstate, &cp).unwrap();
         std::fs::write(&intent, b"intent").unwrap();
 
         drive_local(&exe, &reactor, &channel, &mut doorbell_buf, {
             let st = Rc::clone(&state);
             let rs = rstate.clone();
             let ip = intent.clone();
-            async move { cleanup_rebuild_artifacts(&st, rs, Some(ip)).await }
+            async move { cleanup_rebuild_artifacts(&st, rs, old_pu, Some(ip)).await }
         });
         assert!(!rstate.exists());
         assert!(!intent.exists());
@@ -1674,6 +1726,7 @@ mod tests {
                         ferraid_proto::telemetry::TelemetrySampler::new(),
                     ),
                     rebuild_target: RefCell::new(None),
+                    pending_sync_parity: RefCell::new(Vec::new()),
                     last_sweep: RefCell::new(None),
                 });
 
@@ -1681,7 +1734,7 @@ mod tests {
                 assert_eq!(state.config.disk_replica_count(), 0, "{tag}");
                 assert_eq!(state.config.host_replica_count(), 1, "{tag}");
                 let init_seqno = state.config.current().1;
-                let rstate_file = rebuild_state_path(&pools_dir, &array_guid.to_hex());
+                let rstate_file = checkpoints_path(&pools_dir, &array_guid.to_hex());
 
                 // Prepare target device + ReplaceParams per mode.
                 let (spare_path, spare_memfd, params, target, expected_new_pu_opt) = match mode {
@@ -1769,19 +1822,22 @@ mod tests {
                         let sp_intent_path =
                             pool_intent_path(&pools_dir, &array_guid.to_hex(), &sp_pu.to_hex());
                         format_host_intent_file(&sp_intent_path, &sp_iparams).unwrap();
-                        write_rebuild_state(
+                        write_checkpoints(
                             &rstate_file,
-                            &RebuildState {
-                                array_guid: PoolGuid::try_from(array_guid).unwrap(),
-                                member_role: MemberRole::Parity,
-                                clean_pause: true,
-                                old_part_uuid: old_pu,
-                                new_part_uuid: sp_pu,
-                                new_meta_part_uuid: Some(sp_mu),
-                                new_intent_part_uuid: None,
-                                cursor_bytes: 16 * 4096,
-                                parity_epoch: 0,
-                            },
+                            &TaskCheckpoints::single(
+                                PoolGuid::try_from(array_guid).unwrap(),
+                                TaskCheckpoint {
+                                    task_kind: TaskKind::RebuildParity,
+                                    clean_pause: true,
+                                    phase: 0,
+                                    old_part_uuid: old_pu,
+                                    new_part_uuid: sp_pu,
+                                    new_meta_part_uuid: Some(sp_mu),
+                                    new_intent_part_uuid: None,
+                                    cursor_bytes: 16 * 4096,
+                                    parity_epoch: 0,
+                                },
+                            ),
                         )
                         .unwrap();
                         let backing = open_exclusive_backing::<ReadWrite>(&sp).unwrap();
@@ -2202,7 +2258,7 @@ mod tests {
         //    `old_intent_path` (self_replace) stays intact.
         state.core.fail_disk(DiskRef::Parity(0));
         let rstate_dir =
-            rebuild_state_path(&state.boot.intent_log_dir, &state.boot.array_guid.to_hex());
+            checkpoints_path(&state.boot.intent_log_dir, &state.boot.array_guid.to_hex());
         std::fs::create_dir_all(&rstate_dir).unwrap();
         std::fs::write(rstate_dir.join("blocker"), b"x").unwrap();
 
@@ -2407,7 +2463,7 @@ mod tests {
         let (state, exe, reactor, channel, mut doorbell_buf) = make_state(&fx);
         let resolved = state.resolve("parity-0").unwrap();
         let rstate_path =
-            rebuild_state_path(&state.boot.intent_log_dir, &state.boot.array_guid.to_hex());
+            checkpoints_path(&state.boot.intent_log_dir, &state.boot.array_guid.to_hex());
         let pool_dir = state
             .boot
             .intent_log_dir
@@ -2524,18 +2580,21 @@ mod tests {
                 / state.core.layout().region_size(),
         );
         format_host_intent_file(&res_intent_path, &res_iparams).unwrap();
-        let st = ferraid_core::rebuild_state::RebuildState {
-            array_guid: PoolGuid::try_from(state.boot.array_guid).unwrap(),
-            member_role: MemberRole::Parity,
-            clean_pause: false,
-            old_part_uuid: PayloadPartUuid::try_from(resolved.1).unwrap(),
-            new_part_uuid: res_part_uuid,
-            new_meta_part_uuid: res_meta_uuid,
-            new_intent_part_uuid: None,
-            cursor_bytes: 0,
-            parity_epoch: 0,
-        };
-        crate::disk::rebuild_state::write_rebuild_state(&rstate_path, &st).unwrap();
+        let st = TaskCheckpoints::single(
+            PoolGuid::try_from(state.boot.array_guid).unwrap(),
+            TaskCheckpoint {
+                task_kind: TaskKind::RebuildParity,
+                clean_pause: false,
+                phase: 0,
+                old_part_uuid: PayloadPartUuid::try_from(resolved.1).unwrap(),
+                new_part_uuid: res_part_uuid,
+                new_meta_part_uuid: res_meta_uuid,
+                new_intent_part_uuid: None,
+                cursor_bytes: 0,
+                parity_epoch: 0,
+            },
+        );
+        write_checkpoints(&rstate_path, &st).unwrap();
         let vt_res = VerifiedTarget::for_existing_member(
             spare_res.clone(),
             open_exclusive_backing::<ReadWrite>(&spare_res).unwrap(),

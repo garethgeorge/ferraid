@@ -53,9 +53,12 @@ pub const CONFIG_MIN_BYTES: u64 = 2 * PAGE_SIZE as u64;
 /// `[array_name_len..64)` (including byte `63`) are always zero.
 pub(crate) const ARRAY_NAME_WIRE_BYTES: usize = 64;
 
-const MEMBER_FLAG_IS_PARITY: u32 = 1 << 0;
-const MEMBER_FLAG_IS_FAILED: u32 = 1 << 1;
-const ALL_MEMBER_FLAGS: u32 = MEMBER_FLAG_IS_PARITY | MEMBER_FLAG_IS_FAILED;
+pub const MEMBER_FLAG_IS_PARITY: u32 = 1 << 0;
+pub const MEMBER_FLAG_IS_FAILED: u32 = 1 << 1;
+pub const MEMBER_FLAG_CLEARING: u32 = 1 << 2;
+pub const MEMBER_FLAG_SYNCING: u32 = 1 << 3;
+const MEMBER_STATE_FLAGS: u32 = MEMBER_FLAG_IS_FAILED | MEMBER_FLAG_CLEARING | MEMBER_FLAG_SYNCING;
+const ALL_MEMBER_FLAGS: u32 = MEMBER_FLAG_IS_PARITY | MEMBER_STATE_FLAGS;
 
 const PLACEMENT_ON_DISK: u8 = 0;
 const PLACEMENT_HOST: u8 = 1;
@@ -167,7 +170,7 @@ const _: () = assert!(offset_of!(ConfigPayload, parity_extra) == 128);
 const _: () = assert!(offset_of!(ConfigPayload, members) == 200);
 const _: () = assert!(offset_of!(ConfigPayload, reserved_tail) == 3272);
 
-/// Complete 4080-byte body of one v2 `SealedPage` config slot.
+/// Complete 4080-byte body of one v1 `SealedPage` config slot.
 #[derive(Debug, FromBytes, IntoBytes, Immutable, KnownLayout, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
 pub struct ConfigPage {
@@ -224,6 +227,7 @@ pub enum ConfigDecodeError {
     BadConfigPlacement(u8),
     TooManyMembers(u16),
     UnknownMemberFlags(u32),
+    InvalidMemberFlags(u32),
     InvalidMemberSlot(u8),
     InvalidMeta(MetaError),
 }
@@ -263,6 +267,9 @@ impl std::fmt::Display for ConfigDecodeError {
             }
             ConfigDecodeError::UnknownMemberFlags(fl) => {
                 write!(f, "unknown member flags: {fl:#x}")
+            }
+            ConfigDecodeError::InvalidMemberFlags(fl) => {
+                write!(f, "conflicting or role-invalid member flags: {fl:#x}")
             }
             ConfigDecodeError::InvalidMemberSlot(s) => {
                 write!(f, "invalid member slot {s} in config page")
@@ -308,8 +315,11 @@ impl ConfigPayload {
                     kind as u8
                 }
             };
-            if src.state == MemberState::Failed {
-                flags |= MEMBER_FLAG_IS_FAILED;
+            match src.state {
+                MemberState::Ok => {}
+                MemberState::Failed => flags |= MEMBER_FLAG_IS_FAILED,
+                MemberState::Clearing => flags |= MEMBER_FLAG_CLEARING,
+                MemberState::Syncing => flags |= MEMBER_FLAG_SYNCING,
             }
             dst.flags = U32::new(flags);
             dst.slot = slot;
@@ -485,16 +495,33 @@ impl ConfigPage {
             if flags & !ALL_MEMBER_FLAGS != 0 {
                 return Err(ConfigDecodeError::UnknownMemberFlags(flags));
             }
+            let is_parity = (flags & MEMBER_FLAG_IS_PARITY) != 0;
+            let state_bits = flags & MEMBER_STATE_FLAGS;
+            if state_bits.count_ones() > 1 {
+                return Err(ConfigDecodeError::InvalidMemberFlags(flags));
+            }
+            let state = match state_bits {
+                0 => MemberState::Ok,
+                MEMBER_FLAG_IS_FAILED => MemberState::Failed,
+                MEMBER_FLAG_CLEARING => {
+                    if is_parity {
+                        return Err(ConfigDecodeError::InvalidMemberFlags(flags));
+                    }
+                    MemberState::Clearing
+                }
+                MEMBER_FLAG_SYNCING => {
+                    if !is_parity {
+                        return Err(ConfigDecodeError::InvalidMemberFlags(flags));
+                    }
+                    MemberState::Syncing
+                }
+                _ => return Err(ConfigDecodeError::InvalidMemberFlags(flags)),
+            };
             let part_uuid = PayloadPartUuid::from_bytes(wm.part_uuid)
                 .map_err(ConfigDecodeError::InvalidMeta)?;
             let meta_part_uuid = MetaPartUuid::try_from_bytes(wm.meta_part_uuid);
-            let state = if (flags & MEMBER_FLAG_IS_FAILED) != 0 {
-                MemberState::Failed
-            } else {
-                MemberState::Ok
-            };
 
-            let role_spec = if (flags & MEMBER_FLAG_IS_PARITY) != 0 {
+            let role_spec = if is_parity {
                 let kind = ParityKind::from_u8(wm.slot)
                     .ok_or(ConfigDecodeError::InvalidMemberSlot(wm.slot))?;
                 used_parity_slots[kind as usize] = true;
@@ -850,10 +877,12 @@ mod tests {
         assert_eq!(p.decode_and_verify(None), Err(ConfigDecodeError::BadMagic));
 
         let mut p = base;
-        p.header.format_version = U32::new(1);
+        p.header.format_version = U32::new(FORMAT_VERSION + 1);
         assert_eq!(
             p.decode_and_verify(None),
-            Err(ConfigDecodeError::UnsupportedFormatVersion(1))
+            Err(ConfigDecodeError::UnsupportedFormatVersion(
+                FORMAT_VERSION + 1
+            ))
         );
 
         let mut p = base;
@@ -1021,10 +1050,10 @@ mod tests {
         );
 
         let mut p = base;
-        p.payload.members[0].flags = U32::new(1 << 2);
+        p.payload.members[0].flags = U32::new(1 << 4);
         assert_eq!(
             resign(p).decode_and_verify(None),
-            Err(ConfigDecodeError::UnknownMemberFlags(1 << 2))
+            Err(ConfigDecodeError::UnknownMemberFlags(1 << 4))
         );
 
         let mut p = base;
@@ -1033,6 +1062,49 @@ mod tests {
             resign(p).decode_and_verify(None),
             Err(ConfigDecodeError::UnknownMemberFlags(1 << 10))
         );
+
+        // Clearing/Syncing mutual exclusion and role validity on wire.
+        for bad_flags in [
+            MEMBER_FLAG_IS_FAILED | MEMBER_FLAG_CLEARING,
+            MEMBER_FLAG_IS_FAILED | MEMBER_FLAG_SYNCING,
+            MEMBER_FLAG_CLEARING | MEMBER_FLAG_SYNCING,
+            MEMBER_FLAG_IS_FAILED | MEMBER_FLAG_CLEARING | MEMBER_FLAG_SYNCING,
+            MEMBER_FLAG_SYNCING, // Syncing on Data (!IS_PARITY)
+        ] {
+            let mut p = base;
+            p.payload.members[0].flags = U32::new(bad_flags);
+            assert_eq!(
+                resign(p).decode_and_verify(None),
+                Err(ConfigDecodeError::InvalidMemberFlags(bad_flags)),
+                "data flags {bad_flags:#x} must be rejected"
+            );
+        }
+        for bad_flags in [
+            MEMBER_FLAG_IS_PARITY | MEMBER_FLAG_IS_FAILED | MEMBER_FLAG_SYNCING,
+            MEMBER_FLAG_IS_PARITY | MEMBER_FLAG_CLEARING, // Clearing on Parity
+        ] {
+            let mut p = base;
+            p.payload.members[2].flags = U32::new(bad_flags);
+            assert_eq!(
+                resign(p).decode_and_verify(None),
+                Err(ConfigDecodeError::InvalidMemberFlags(bad_flags)),
+                "parity flags {bad_flags:#x} must be rejected"
+            );
+        }
+
+        // Valid Clearing (data) and Syncing (parity) roundtrip.
+        let mut cs_meta = sample_meta();
+        cs_meta.members[1].state = MemberState::Clearing;
+        cs_meta.members[3].state = MemberState::Syncing;
+        let cs_bytes = ConfigPage::encode_page(&cs_meta, 9, 10, Hash128::ZERO).unwrap();
+        let cs_raw = SealedPage::open::<ConfigPage>(&cs_bytes).unwrap();
+        assert_eq!(cs_raw.payload.members[1].flags.get(), MEMBER_FLAG_CLEARING);
+        assert_eq!(
+            cs_raw.payload.members[3].flags.get(),
+            MEMBER_FLAG_IS_PARITY | MEMBER_FLAG_SYNCING
+        );
+        let cs_dec = cs_raw.decode_and_verify(Some(&cs_meta.array_guid)).unwrap();
+        assert_eq!(cs_dec.meta, cs_meta);
 
         // Invalid data slot 255 and invalid parity slot 3.
         let mut p = base;

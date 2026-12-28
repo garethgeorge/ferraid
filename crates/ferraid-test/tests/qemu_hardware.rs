@@ -43,7 +43,7 @@ use anyhow::{Context, Result, bail, ensure};
 use ferraid_core::array::{DiskHealth, OpKind};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::meta::MemberState;
-use ferraid_datapath::disk::rebuild_state::{read_rebuild_state, rebuild_state_path};
+use ferraid_datapath::disk::checkpoints::{checkpoints_path, read_checkpoints};
 use ferraid_proto::rpc::{PlanAction, StatusInfo};
 use ferraid_proto::status::CompletedJob;
 use ferraid_test::fs::{
@@ -737,12 +737,13 @@ fn qemu_powercut_boot2_verify_and_mid_rebuild_yank() -> Result<()> {
         },
     )?;
 
-    // Poll on-disk `rebuild.state` until a real durable non-zero checkpoint
+    // Poll on-disk `checkpoints.state` until a real durable non-zero checkpoint
     // (`cursor_bytes > 0`, triggered at 4 MiB) has landed.
-    let rstate_path = rebuild_state_path(&Path::new(POWERCUT_VAR_DIR).join("pools"), &pool_guid);
+    let rstate_path = checkpoints_path(&Path::new(POWERCUT_VAR_DIR).join("pools"), &pool_guid);
     let rebuild_deadline = Instant::now() + Duration::from_secs(60);
     let ckpt_bytes = loop {
-        if let Some(rstate) = read_rebuild_state(&rstate_path)?
+        if let Some(doc) = read_checkpoints(&rstate_path)?
+            && let Some(rstate) = doc.entries.first()
             && rstate.cursor_bytes > 0
         {
             log::info!(
@@ -757,13 +758,13 @@ fn qemu_powercut_boot2_verify_and_mid_rebuild_yank() -> Result<()> {
             && st.status.op(OpKind::Rebuild).is_none()
         {
             bail!(
-                "boot 2 rebuild finished before a non-zero rebuild.state checkpoint landed at {} (last={last:?})",
+                "boot 2 rebuild finished before a non-zero checkpoints.state checkpoint landed at {} (last={last:?})",
                 rstate_path.display()
             );
         }
         ensure!(
             Instant::now() < rebuild_deadline,
-            "timed out waiting for non-zero rebuild.state checkpoint at {} (ops={:?}, last={:?})",
+            "timed out waiting for non-zero checkpoints.state checkpoint at {} (ops={:?}, last={:?})",
             rstate_path.display(),
             st.status.ops,
             st.status.last_job(OpKind::Rebuild)
@@ -828,16 +829,26 @@ fn qemu_powercut_boot3_resume_and_final_verify() -> Result<()> {
     }
 
     let pool_guid = read_pool_guid()?;
-    let rstate_path = rebuild_state_path(&Path::new(POWERCUT_VAR_DIR).join("pools"), &pool_guid);
-    let pre_boot_state = read_rebuild_state(&rstate_path)?
-        .with_context(|| format!("boot 3 missing rebuild.state at {}", rstate_path.display()))?;
+    let rstate_path = checkpoints_path(&Path::new(POWERCUT_VAR_DIR).join("pools"), &pool_guid);
+    let pre_boot_doc = read_checkpoints(&rstate_path)?.with_context(|| {
+        format!(
+            "boot 3 missing checkpoints.state at {}",
+            rstate_path.display()
+        )
+    })?;
+    let pre_boot_state = pre_boot_doc.entries.first().with_context(|| {
+        format!(
+            "boot 3 empty checkpoints.state at {}",
+            rstate_path.display()
+        )
+    })?;
     ensure!(
         pre_boot_state.cursor_bytes > 0,
-        "boot 3 rebuild.state at {} had cursor_bytes == 0 (checkpoint did not survive SIGKILL): {pre_boot_state:?}",
+        "boot 3 checkpoints.state at {} had cursor_bytes == 0 (checkpoint did not survive SIGKILL): {pre_boot_state:?}",
         rstate_path.display()
     );
     log::info!(
-        "boot 3 verified persisted rebuild.state before start: cursor_bytes={}",
+        "boot 3 verified persisted checkpoints.state before start: cursor_bytes={}",
         pre_boot_state.cursor_bytes
     );
 

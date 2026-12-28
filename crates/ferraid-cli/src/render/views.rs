@@ -353,6 +353,9 @@ pub(crate) fn format_offline_pool(view: &OfflinePoolView<'_>) -> String {
         let state_str = match m.state {
             MemberState::Ok => style.green(crate::cli::state_str(m.state)),
             MemberState::Failed => style.red(crate::cli::state_str(m.state)),
+            MemberState::Clearing | MemberState::Syncing => {
+                style.cyan(crate::cli::state_str(m.state))
+            }
         };
         let epoch_tag = if m.role() == MemberRole::Parity {
             format!(" epoch={}", m.parity_epoch())

@@ -80,7 +80,7 @@ pub struct CreateOptions {
     /// (and default intent logs; defaults to `host_config::default_host_pools_dir()`).
     pub host_config_dir: Option<PathBuf>,
     /// Override directory for host parity intent files (`<dir>/<pool_id>/intent_<member_id>.img`)
-    /// and `rebuild.state`.
+    /// and `checkpoints.state`.
     pub intent_log_dir: Option<PathBuf>,
     /// IO alignment floor for `layout.required_parity_len_aligned` and the
     /// persisted pool block size (bytes; `0` = auto: `BLOCK_ALIGN` = 4096 for

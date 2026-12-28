@@ -432,14 +432,14 @@ pub fn cmd_disk_add(
             pool_admin::AddParityResyncKind::NewParityOnly => {
                 let _ = writeln!(
                     human,
-                    "  {} newly added parity disk(s) initialized ALL-DIRTY ({} regions); \
-                     existing parity disks remain clean",
+                    "  {} newly added parity disk(s) committed as syncing ({} regions); \
+                     existing parity disks remain healthy and untouched",
                     report.new_parity_initialized, report.regions_to_sync
                 );
                 let _ = writeln!(
                     human,
-                    "NOTE: the next `ferraid up` populates the new parity disk(s) without \
-                     rewriting already-clean existing parity."
+                    "NOTE: the next `ferraid up` starts immediately and syncs the new parity \
+                     disk(s) online in the background without rewriting already-clean existing parity."
                 );
             }
             pool_admin::AddParityResyncKind::TailOnly => {
@@ -451,14 +451,15 @@ pub fn cmd_disk_add(
                 if report.new_parity_initialized > 0 {
                     let _ = writeln!(
                         human,
-                        "  {} newly added parity disk(s) initialized ALL-DIRTY",
+                        "  {} newly added parity disk(s) committed as syncing \
+                         (background sync on `ferraid up`)",
                         report.new_parity_initialized
                     );
                 }
                 let _ = writeln!(
                     human,
                     "NOTE: existing parity prefix stays clean; the next `ferraid up` resyncs \
-                     only the expanded tail regions (plus any newly added parity)."
+                     only the expanded tail regions (and syncs any newly added parity online in the background)."
                 );
             }
             pool_admin::AddParityResyncKind::Full => {
@@ -3632,6 +3633,63 @@ mod tests {
         )
         .unwrap();
         assert_eq!(adopt_ok.exit_code(), 0);
+    }
+
+    #[test]
+    fn disk_add_parity_prints_online_background_sync_wording() {
+        let dir = tempdir();
+        let host_dir = dir.path().join("host");
+        let run_dir = dir.path().join("run");
+        std::fs::create_dir_all(&host_dir).unwrap();
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let d0 = dir.path().join("d0.img");
+        let p0 = dir.path().join("p0.img");
+        let p1 = dir.path().join("p1.img");
+        make_disk(&d0, 12 << 20);
+        make_disk(&p0, 12 << 20);
+        make_disk(&p1, 12 << 20);
+
+        pool_create::format_pool_with_options(
+            "parmsg",
+            std::slice::from_ref(&d0),
+            std::slice::from_ref(&p0),
+            65536,
+            &pool_create::CreateOptions {
+                host_config_dir: Some(host_dir.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let scan = ScanConfig::only_dir(dir.path());
+        let out = cmd_disk_add(
+            "parmsg",
+            &[],
+            std::slice::from_ref(&p1),
+            &scan,
+            Some(&run_dir),
+            &pool_admin::AddOptions {
+                host_config_dir: Some(host_dir),
+                ..Default::default()
+            },
+            PlanConfirmArgs {
+                dry_run: false,
+                yes: true,
+                json: false,
+                style: RenderStyle::PLAIN,
+            },
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        assert_eq!(
+            crate::output::emit_outcome(&out, false, &mut buf).unwrap(),
+            0
+        );
+        let text = String::from_utf8(buf).unwrap();
+        assert!(
+            text.contains("committed as syncing") && text.contains("online in the background"),
+            "expected online background sync wording, got:\n{text}"
+        );
     }
 }
 

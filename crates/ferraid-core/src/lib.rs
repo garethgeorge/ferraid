@@ -12,15 +12,16 @@
 //! (I/O trait, aligned buffer pools, cold-path file backend), [`layout`] /
 //! [`disk_ref`] / [`parity`] (positional geometry and `GF(2^8)` P/Q/R codec),
 //! [`sync`] (clock-free `AsyncMutex`, FIFO `RangeLockTable`, drain-all `join`),
-//! and [`mod@format`] / [`meta`] / [`config_store`] / [`intent`] / [`rebuild_state`]
-//! (4 KiB XXH3-128 sealed pages, A/B pairs, 2PC config mirror, write-intent
-//! logs, and resumable rebuild checkpoints).
+//! and [`mod@format`] / [`meta`] / [`config_store`] / [`intent`] / [`checkpoints`]
+//! (4 KiB XXH3-128 sealed pages, A/B pairs, 1-phase config mirror, write-intent
+//! logs, and unified resumable task checkpoints).
 
 #![allow(async_fn_in_trait)]
 
 pub mod array;
 pub(crate) mod bitset;
 pub mod blockdev;
+pub mod checkpoints;
 pub mod config_store;
 pub mod disk;
 pub mod disk_ref;
@@ -30,7 +31,6 @@ pub mod intent;
 pub mod layout;
 pub mod meta;
 pub use ferraid_parity as parity;
-pub mod rebuild_state;
 pub mod sync;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_seed;

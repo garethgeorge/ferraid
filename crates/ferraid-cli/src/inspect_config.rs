@@ -11,7 +11,7 @@ use serde::Serialize;
 
 use ferraid_core::format::config_page::{DecodedConfigPage, SlotInspectStatus};
 use ferraid_core::format::sealed::PAGE_SIZE;
-use ferraid_core::meta::{ArrayMeta, Guid, Hash128, MemberRole, MemberState, PoolGuid};
+use ferraid_core::meta::{ArrayMeta, Guid, Hash128, MemberRole, PoolGuid};
 use ferraid_datapath::disk::assemble::{MissingMember, format_missing_members_lines};
 use ferraid_datapath::disk::config_inspect::{
     inspect_config_location, resolve_config_replica_locations,
@@ -150,7 +150,7 @@ fn annotate_retired_replicas(replicas: &mut [InspectedReplica]) {
         .meta
         .members
         .iter()
-        .filter(|m| m.state == MemberState::Ok)
+        .filter(|m| m.state.is_active())
         .filter_map(|m| m.meta_part_uuid.map(|u| u.as_guid()))
         .collect();
 
@@ -1246,5 +1246,66 @@ mod tests {
         let j: serde_json::Value = serde_json::to_value(&rep_missing).unwrap();
         assert_eq!(j["missing_members"].as_array().unwrap().len(), 1);
         assert_eq!(j["missing_members"][0]["label"], "parity-0");
+    }
+
+    #[test]
+    fn inspect_config_does_not_mark_syncing_parity_blank_p2_as_stale() {
+        let dir = tempdir();
+        let host_dir = dir.path().join("host");
+        let run_dir = dir.path().join("run");
+        std::fs::create_dir_all(&host_dir).unwrap();
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let d0 = dir.path().join("d0.img");
+        let p0 = dir.path().join("p0.img");
+        let p1 = dir.path().join("p1.img");
+        make_disk(&d0, 12 << 20);
+        make_disk(&p0, 12 << 20);
+        make_disk(&p1, 12 << 20);
+
+        format_pool_with_options(
+            "syncinsp",
+            std::slice::from_ref(&d0),
+            std::slice::from_ref(&p0),
+            64 << 10,
+            &CreateOptions {
+                config_placement: ConfigPlacement::OnDisk,
+                data_init: DataInitMode::Fresh,
+                host_config_dir: Some(host_dir.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let scan = ScanConfig::only_dir(dir.path());
+        pool_admin::add_disks_with_options(
+            "syncinsp",
+            &scan,
+            &[],
+            std::slice::from_ref(&p1),
+            &pool_admin::AddOptions {
+                host_config_dir: Some(host_dir.clone()),
+                run_dir: Some(run_dir),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let rep = inspect_config_target("syncinsp", &scan, Some(&host_dir)).unwrap();
+        assert!(rep.missing_members.is_empty());
+        let p1_rep = rep
+            .replicas
+            .iter()
+            .find(|r| r.path.ends_with("p1.img"))
+            .expect("syncing parity p1 blank P2 inspected");
+        assert_eq!(
+            p1_rep.stale, None,
+            "blank P2 on Syncing parity member must NOT be tagged retired/stale"
+        );
+        assert!(matches!(p1_rep.slots[0].detail, InspectedSlotDetail::Blank));
+        assert!(matches!(p1_rep.slots[1].detail, InspectedSlotDetail::Blank));
+
+        let plain = format_inspect_config(&rep, RenderStyle::PLAIN);
+        assert!(plain.contains("parity-1 [parity] syncing"), "got:\n{plain}");
+        assert!(!plain.contains("[STALE"), "got:\n{plain}");
     }
 }

@@ -38,6 +38,7 @@ mod jobs;
 mod mailbox;
 pub mod peek;
 mod replace;
+mod sync_parity;
 #[cfg(test)]
 mod tests;
 
@@ -277,6 +278,7 @@ pub(crate) struct CoordState {
     pub(crate) ublk_json_path: RefCell<Option<PathBuf>>,
     pub(super) telemetry_sampler: RefCell<TelemetrySampler>,
     pub(super) rebuild_target: RefCell<Option<(DiskRef, String)>>,
+    pending_sync_parity: RefCell<Vec<boot::SyncParityTargetPlan>>,
     pub(super) last_sweep: RefCell<Option<LastSweepSummary>>,
 }
 
@@ -750,6 +752,7 @@ fn run(
     let read_only = boot.boot_ctx.read_only;
     let read_only_was_clean = boot.boot_ctx.read_only_was_clean;
     let resume_rebuild = boot.resume_rebuild;
+    let sync_parity_plans = boot.sync_parity_plans;
     let started_at = boot.boot_ctx.started_at;
 
     let boot_host_path = boot.config.host_path();
@@ -803,6 +806,7 @@ fn run(
         ublk_json_path: RefCell::new(None),
         telemetry_sampler: RefCell::new(TelemetrySampler::new()),
         rebuild_target: RefCell::new(None),
+        pending_sync_parity: RefCell::new(Vec::new()),
         last_sweep: RefCell::new(boot.last_sweep),
     });
     state.sync_mirror_degraded();
@@ -812,7 +816,13 @@ fn run(
     let _ = assembled_tx.send(Ok((boot.info, peek.clone())));
 
     let mut shutting_down = false;
-    state.start_boot_recovery(read_only, read_only_was_clean, resume_rebuild, ready_tx);
+    state.start_boot_recovery(
+        read_only,
+        read_only_was_clean,
+        resume_rebuild,
+        sync_parity_plans,
+        ready_tx,
+    );
 
     let mut hk_task = Some(exe.spawn({
         let state = Rc::clone(&state);

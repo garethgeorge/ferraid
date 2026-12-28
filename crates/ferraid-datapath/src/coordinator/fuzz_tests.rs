@@ -37,13 +37,13 @@ use super::tests::{
     read_vdev, stop_clean, wait_rebuild_done, write_vdev,
 };
 use super::{CoordHandle, spawn_with_options};
+use crate::disk::checkpoints::checkpoints_path;
 use crate::disk::device::{ReadWrite, open_exclusive_backing};
 use crate::disk::host_config::{CONFIG_IMG_FILENAME, pool_intent_path};
 use crate::disk::member_format::{
     commit_gpt_member, format_host_intent_file, generate_guid, intent_params_with_epoch,
     plan_gpt_member,
 };
-use crate::disk::rebuild_state::rebuild_state_path;
 use crate::io::uring_dev::UringReactor;
 use crate::test_support::{make_sparse, tempdir};
 
@@ -820,7 +820,7 @@ fn sim_coordinator_total_config_commit_failure() {
             shadows[v][blk * BLOCK..(blk + 1) * BLOCK].fill(fill);
         }
 
-        let rstate_path = rebuild_state_path(&pools_dir, &array_guid.to_hex());
+        let rstate_path = checkpoints_path(&pools_dir, &array_guid.to_hex());
         assert!(!rstate_path.exists());
 
         let target_idx = (i as usize) % labels.len();

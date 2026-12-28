@@ -1,4 +1,5 @@
 pub mod assemble;
+pub mod checkpoints;
 pub mod config_inspect;
 pub mod device;
 pub mod fs_atomic;
@@ -13,5 +14,4 @@ pub mod planner;
 pub mod pool_lock;
 pub mod preflight;
 pub mod probe;
-pub mod rebuild_state;
 pub mod select;

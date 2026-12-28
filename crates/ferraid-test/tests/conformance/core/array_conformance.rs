@@ -29,10 +29,11 @@ use anyhow::{Context, Result};
 use ferraid_control::control::ipc;
 use ferraid_control::test_support::AttachedSet;
 use ferraid_core::array::{DiskHealth, OpKind};
+use ferraid_core::checkpoints::TaskKind;
 use ferraid_core::disk_ref::DiskRef;
-use ferraid_core::meta::{MemberRole, MemberState};
+use ferraid_core::meta::MemberState;
+use ferraid_datapath::disk::checkpoints::{checkpoints_path, read_checkpoints};
 use ferraid_datapath::disk::host_config::effective_intent_dir;
-use ferraid_datapath::disk::rebuild_state::{read_rebuild_state, rebuild_state_path};
 use ferraid_proto::rpc::{PlanAction, RpcRequest, RpcResponse};
 use ferraid_proto::status::ArrayState;
 use ferraid_test::array_rig::{ArrayRig, create_sized_file};
@@ -386,12 +387,12 @@ fn array_replace_healthy_member_rejected() {
 
     // (c) No phantom replacement survives to the next assembly.
     let intent_dir = effective_intent_dir(None, Some(&rig.host_config_dir));
-    let rstate_path = rebuild_state_path(&intent_dir, &rig.array_guid.to_hex());
+    let rstate_path = checkpoints_path(&intent_dir, &rig.array_guid.to_hex());
     assert!(
-        read_rebuild_state(&rstate_path)
-            .expect("read rebuild.state")
+        read_checkpoints(&rstate_path)
+            .expect("read checkpoints.state")
             .is_none(),
-        "a rejected replace must leave no rebuild.state"
+        "a rejected replace must leave no checkpoints.state"
     );
     let handle = rig.start().expect("restart after rejected replace");
     assert!(handle.was_clean, "clean-stopped array must recover clean");
@@ -472,10 +473,10 @@ fn array_replace_while_rebuilding_rejected() {
     // replacement — even one preceded by a rejected attempt — leaves no
     // rebuild.state behind.
     let intent_dir = effective_intent_dir(None, Some(&rig.host_config_dir));
-    let rstate_path = rebuild_state_path(&intent_dir, &rig.array_guid.to_hex());
+    let rstate_path = checkpoints_path(&intent_dir, &rig.array_guid.to_hex());
     assert!(
         !rstate_path.exists(),
-        "no rebuild.state may survive a completed replace"
+        "no checkpoints.state may survive a completed replace"
     );
     let attached = AttachedSet::new(&[&rig.data_paths[0], &spare1, &rig.parity_paths[0]]);
     let handle = rig
@@ -545,10 +546,10 @@ fn array_reattach_failed_member() {
     // Restart on the SAME device list: the reattached member (fresh GUID,
     // same path) assembles Ok, with no rebuild.state left behind.
     let intent_dir = effective_intent_dir(None, Some(&rig.host_config_dir));
-    let rstate_path = rebuild_state_path(&intent_dir, &rig.array_guid.to_hex());
+    let rstate_path = checkpoints_path(&intent_dir, &rig.array_guid.to_hex());
     assert!(
         !rstate_path.exists(),
-        "no rebuild.state may survive a completed reattach"
+        "no checkpoints.state may survive a completed reattach"
     );
     let handle = rig.start().expect("restart after reattach");
     assert!(handle.was_clean, "clean-stopped array must recover clean");
@@ -814,16 +815,20 @@ fn array_kill9_mid_parity_rebuild_recovers() {
     };
     wait_devices_gone(&dev_ids, Duration::from_secs(10));
 
-    // ---- Phase 2: off-array rebuild.state + in-process re-assembly ----
+    // ---- Phase 2: off-array checkpoints.state + in-process re-assembly ----
     let intent_dir = effective_intent_dir(None, Some(&rig.host_config_dir));
-    let rstate_path = rebuild_state_path(&intent_dir, &rig.array_guid.to_hex());
-    let crashed_rs = read_rebuild_state(&rstate_path)
-        .expect("read rebuild.state after kill -9")
-        .expect("crash-visibility contract: rebuild.state must exist after kill -9 mid-rebuild");
+    let rstate_path = checkpoints_path(&intent_dir, &rig.array_guid.to_hex());
+    let crashed_doc = read_checkpoints(&rstate_path)
+        .expect("read checkpoints.state after kill -9")
+        .expect(
+            "crash-visibility contract: checkpoints.state must exist after kill -9 mid-rebuild",
+        );
+    assert_eq!(crashed_doc.entries.len(), 1);
+    let crashed_rs = &crashed_doc.entries[0];
     assert_eq!(
-        crashed_rs.member_role,
-        MemberRole::Parity,
-        "the surviving rebuild.state must record the parity leg: {crashed_rs:?}"
+        crashed_rs.task_kind,
+        TaskKind::RebuildParity,
+        "the surviving checkpoints.state must record the parity leg: {crashed_rs:?}"
     );
     assert!(
         !crashed_rs.clean_pause,
@@ -997,11 +1002,13 @@ fn array_kill9_mid_data_rebuild_traps_restart() {
     // Crash-visibility contract: the interrupted rebuild.state checkpoint is
     // durably on disk, and the mirrored config shows d1 Failed.
     let intent_dir = effective_intent_dir(None, Some(&rig.host_config_dir));
-    let rstate_path = rebuild_state_path(&intent_dir, &rig.array_guid.to_hex());
-    let crashed_rs = read_rebuild_state(&rstate_path)
-        .expect("read rebuild.state after kill -9")
-        .expect("the interrupted DATA rebuild must be recorded in rebuild.state");
-    assert_eq!(crashed_rs.member_role, MemberRole::Data);
+    let rstate_path = checkpoints_path(&intent_dir, &rig.array_guid.to_hex());
+    let crashed_doc = read_checkpoints(&rstate_path)
+        .expect("read checkpoints.state after kill -9")
+        .expect("the interrupted DATA rebuild must be recorded in checkpoints.state");
+    assert_eq!(crashed_doc.entries.len(), 1);
+    let crashed_rs = &crashed_doc.entries[0];
+    assert_eq!(crashed_rs.task_kind, TaskKind::RebuildData);
     assert!(!crashed_rs.clean_pause);
     let lp = ferraid_control::admin::pool_admin::open_pool_in(
         "rig",
@@ -1121,7 +1128,7 @@ fn array_mid_rebuild_pause_resume_and_cancel() {
     wait_for_ping(sock, Duration::from_secs(30)).expect("ping");
 
     let intent_dir = effective_intent_dir(None, Some(&rig.host_config_dir));
-    let rstate_path = rebuild_state_path(&intent_dir, &rig.array_guid.to_hex());
+    let rstate_path = checkpoints_path(&intent_dir, &rig.array_guid.to_hex());
 
     admin_plan_exec(
         sock,
@@ -1179,12 +1186,14 @@ fn array_mid_rebuild_pause_resume_and_cancel() {
     if let Some(op) = st_frozen.status.op(OpKind::Rebuild) {
         assert_eq!(op.progress().cursor, paused_cursor, "paused cursor moved");
     }
-    let rs = read_rebuild_state(&rstate_path)
-        .expect("read rebuild.state")
-        .expect("rebuild.state exists while paused");
+    let rs_doc = read_checkpoints(&rstate_path)
+        .expect("read checkpoints.state")
+        .expect("checkpoints.state exists while paused");
+    assert_eq!(rs_doc.entries.len(), 1);
+    let rs = &rs_doc.entries[0];
     assert!(
         rs.clean_pause,
-        "paused rebuild.state must set clean_pause=true"
+        "paused checkpoints.state must set clean_pause=true"
     );
 
     // 2. Resume -> verify cursor advances.
@@ -1417,8 +1426,8 @@ fn array_missing_failed_parity_standin() {
     );
     let intent_dir = effective_intent_dir(None, Some(&rig.host_config_dir));
     assert!(
-        !rebuild_state_path(&intent_dir, &rig.array_guid.to_hex()).exists(),
-        "no rebuild.state may survive the completed replace"
+        !checkpoints_path(&intent_dir, &rig.array_guid.to_hex()).exists(),
+        "no checkpoints.state may survive the completed replace"
     );
     assert_eq!(
         read_marker_flushed(&handle.vdevs()[0].bdev_path, G2_MARK_OFF, G2_MARK_LEN)

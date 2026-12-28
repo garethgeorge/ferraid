@@ -432,6 +432,38 @@ impl<D: BlockDev> ParityDiskManager<D> {
         )
     }
 
+    /// Construct a syncing parity slot starting directly in
+    /// [`ParitySlotState::Rebuilding`] with `metrics.failed == 0` and
+    /// `install_gen == 0` (used for newly added `MemberState::Syncing` parity
+    /// members). Accepts live parity writes and intent marks, but is never
+    /// read for reconstruction until promoted to `Healthy`.
+    pub(crate) fn new_rebuilding(
+        id: DiskRef,
+        kind: ParityKind,
+        dev: D,
+        intent: IntentLog<D>,
+    ) -> Self {
+        let len = dev.len_bytes();
+        let io_align = dev.io_align();
+        let metrics = Rc::new(Cell::new(DiskMetrics::default()));
+        let install_gen = Rc::new(Cell::new(0u64));
+        let metered = intent.map_dev(|m| {
+            IntentMeteredDev::with_install_gen(m, Rc::clone(&metrics), 0, Rc::clone(&install_gen))
+        });
+        Self::from_state(
+            id,
+            kind,
+            len,
+            io_align,
+            metrics,
+            install_gen,
+            ParitySlotState::Rebuilding {
+                dev: Rc::new(dev),
+                intent: Rc::new(metered),
+            },
+        )
+    }
+
     /// Construct an already-failed parity slot with NO backing device or intent
     /// log handle. Starts in [`DiskHealth::Failed`] with
     /// `metrics.failed == 1`.

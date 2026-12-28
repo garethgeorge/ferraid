@@ -19,7 +19,9 @@ use std::time::{Duration, Instant};
 use ferraid_core::array::{DiskHealth, OpKind, OpUnit, Progress, ScrubReport, VerifyReport};
 use ferraid_core::disk::CoreDiskError;
 use ferraid_core::disk_ref::DiskRef;
-use ferraid_core::meta::{Guid, MemberRole, MemberState, PayloadPartUuid};
+use ferraid_core::meta::{
+    Guid, MemberRole, MemberRoleSpec, MemberState, PayloadPartUuid, PoolGuid,
+};
 use ferraid_proto::rpc::{
     ActionPlan, ConfirmFlags, ConflictReason, JobAction, PlanAction, RpcErrorCode,
 };
@@ -642,6 +644,7 @@ impl CoordState {
                         plan.spare_path.display(),
                         plan.member_label
                     );
+                    state.maybe_start_pending_sync_parity();
                     return;
                 }
             };
@@ -667,6 +670,7 @@ impl CoordState {
                 Err(e) => {
                     state.jobs.rebuild.abort();
                     log::error!("could not initialize resumed rebuild for {disk_name}: {e}");
+                    state.maybe_start_pending_sync_parity();
                     return;
                 }
             };
@@ -1068,34 +1072,41 @@ impl CoordState {
     /// Persist `MemberState::Failed` for `guids`, publish a fresh snapshot,
     /// and emit `EventKind::FailurePersisted` for every persisted member.
     ///
-    /// When `only_if_ok` is true, re-checks `MemberState::Ok` strictly UNDER
+    /// When a `MemberState::Syncing` parity member transitions to `Failed`,
+    /// its `parity_epoch` is incremented atomically in the same config commit
+    /// and any stale `SyncParity` checkpoint entry in `checkpoints.state` is
+    /// removed.
+    ///
+    /// When `only_if_active` is true, re-checks `Ok | Syncing` strictly UNDER
     /// `self.config.lock()` so concurrent flush barriers or housekeeping ticks
     /// wait for any in-flight commit and never issue redundant commits.
     pub(super) async fn persist_failed_members(
         &self,
         guids: Vec<Guid>,
-        only_if_ok: bool,
+        only_if_active: bool,
     ) -> Result<Option<(Vec<String>, u64)>, (Vec<String>, String)> {
-        if only_if_ok {
+        let matches_persistable =
+            |s: MemberState| matches!(s, MemberState::Ok | MemberState::Syncing);
+        if only_if_active {
             let (doc, _) = self.config.current();
             if !guids.iter().any(|g| {
                 doc.members
                     .iter()
-                    .any(|m| m.part_uuid.as_guid() == *g && m.state == MemberState::Ok)
+                    .any(|m| m.part_uuid.as_guid() == *g && matches_persistable(m.state))
             }) {
                 return Ok(None);
             }
         }
-        let (named, res) = {
+        let (named, failed_syncing_pus, res) = {
             let mut guard = self.config.lock().await;
             let (doc, _) = self.config.current();
-            let target: Vec<Guid> = if only_if_ok {
+            let target: Vec<Guid> = if only_if_active {
                 guids
                     .into_iter()
                     .filter(|g| {
                         doc.members
                             .iter()
-                            .any(|m| m.part_uuid.as_guid() == *g && m.state == MemberState::Ok)
+                            .any(|m| m.part_uuid.as_guid() == *g && matches_persistable(m.state))
                     })
                     .collect()
             } else {
@@ -1110,19 +1121,68 @@ impl CoordState {
                 .filter(|m| target.contains(&m.part_uuid.as_guid()))
                 .map(|m| (m.label(), m.part_uuid.as_guid()))
                 .collect();
+            let failed_syncing_pus: Vec<PayloadPartUuid> = doc
+                .members
+                .iter()
+                .filter(|m| {
+                    m.state == MemberState::Syncing && target.contains(&m.part_uuid.as_guid())
+                })
+                .map(|m| m.part_uuid)
+                .collect();
+            for m in &doc.members {
+                if m.state == MemberState::Syncing
+                    && target.contains(&m.part_uuid.as_guid())
+                    && let MemberRoleSpec::Parity { parity_epoch, .. } = m.role_spec
+                    && parity_epoch.checked_add(1).is_none()
+                {
+                    return Err((
+                        named.into_iter().map(|(d, _)| d).collect(),
+                        format!("parity_epoch overflow fencing {}", m.label()),
+                    ));
+                }
+            }
             let res = self
                 .commit_config_locked(&mut guard, |m| {
                     for g in &target {
                         if let Some(mm) =
                             m.members.iter_mut().find(|mm| mm.part_uuid.as_guid() == *g)
                         {
+                            let was_syncing = mm.state == MemberState::Syncing;
                             mm.state = MemberState::Failed;
+                            if was_syncing
+                                && let MemberRoleSpec::Parity {
+                                    ref mut parity_epoch,
+                                    ..
+                                } = mm.role_spec
+                            {
+                                *parity_epoch = parity_epoch
+                                    .checked_add(1)
+                                    .expect("pre-checked syncing parity_epoch overflow");
+                            }
                         }
                     }
                 })
                 .await;
-            (named, res)
+            (named, failed_syncing_pus, res)
         };
+        if res.is_ok()
+            && !failed_syncing_pus.is_empty()
+            && let Some(pool_guid) = PoolGuid::try_new(self.boot.array_guid)
+        {
+            let cp_path = crate::disk::checkpoints::checkpoints_path(
+                &self.boot.intent_log_dir,
+                &self.boot.array_guid.to_hex(),
+            );
+            let _ = self
+                .run_offload(move || {
+                    for pu in failed_syncing_pus {
+                        let _ = crate::disk::checkpoints::remove_checkpoint_for_member(
+                            &cp_path, pool_guid, pu,
+                        );
+                    }
+                })
+                .await;
+        }
         self.publish_snapshot();
         match res {
             Ok(seqno) => {
@@ -1144,7 +1204,7 @@ impl CoordState {
 
     /// Record `FailureReason::IoError` and emit `EventKind::DiskFailed` once
     /// for each runtime-failed member in `guids`.
-    fn record_runtime_disk_failures(&self, guids: &[Guid]) {
+    pub(super) fn record_runtime_disk_failures(&self, guids: &[Guid]) {
         if guids.is_empty() {
             return;
         }
@@ -1280,7 +1340,7 @@ impl CoordState {
             .member_statuses()
             .into_iter()
             .filter(|m| {
-                m.state == MemberState::Ok
+                matches!(m.state, MemberState::Ok | MemberState::Syncing)
                     && health
                         .iter()
                         .any(|&(d, h)| d == m.dref && h == DiskHealth::Failed)
@@ -1918,6 +1978,7 @@ mod tests {
             ublk_json_path: RefCell::new(None),
             telemetry_sampler: RefCell::new(ferraid_proto::telemetry::TelemetrySampler::new()),
             rebuild_target: RefCell::new(None),
+            pending_sync_parity: RefCell::new(Vec::new()),
             last_sweep: RefCell::new(None),
         });
 
@@ -2066,6 +2127,7 @@ mod tests {
             ublk_json_path: RefCell::new(None),
             telemetry_sampler: RefCell::new(ferraid_proto::telemetry::TelemetrySampler::new()),
             rebuild_target: RefCell::new(None),
+            pending_sync_parity: RefCell::new(Vec::new()),
             last_sweep: RefCell::new(None),
         });
 
@@ -2379,6 +2441,7 @@ mod tests {
             ublk_json_path: RefCell::new(None),
             telemetry_sampler: RefCell::new(ferraid_proto::telemetry::TelemetrySampler::new()),
             rebuild_target: RefCell::new(None),
+            pending_sync_parity: RefCell::new(Vec::new()),
             last_sweep: RefCell::new(None),
         });
 

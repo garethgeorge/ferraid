@@ -15,16 +15,19 @@ use ferraid_core::array::{
     ArrayCore, DataMemberInit, DiskHealth, ExternalIntentErrorPolicy, IntentLocation,
     ParityMemberInit,
 };
+use ferraid_core::checkpoints::{
+    ResumeDecision, TaskCheckpoint, TaskCheckpoints, TaskKind, compute_resume_plan,
+};
 use ferraid_core::config_store::{
     ConfigMirror, ConfigStoreError, ConfigUpdateOutcome, FailedReplica, ReplicaId,
 };
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::intent::{IntentLog, IntentParams};
+use ferraid_core::layout::align_down;
 use ferraid_core::meta::{
     ArrayMeta, Guid, IntentPartUuid, MemberRole, MemberState, MetaPartUuid, PayloadPartUuid,
 };
 use ferraid_core::parity::{DataSlot, ParityKind};
-use ferraid_core::rebuild_state::{RebuildResumeDecision, compute_resume_plan};
 use ferraid_proto::status::{FailureReason, LastSweepSummary};
 use ferraid_proto::telemetry::IoClass;
 
@@ -37,6 +40,9 @@ use super::{Core, Dev};
 use crate::disk::assemble::{
     MemberDisk, MirrorReplicaTag, OpenPoolOptions, ResumeCandidate, assemble_for_daemon,
 };
+use crate::disk::checkpoints::{
+    checkpoints_path, read_checkpoints, remove_checkpoints, write_checkpoints,
+};
 use crate::disk::device::AccessMode;
 use crate::disk::host_config::pool_intent_path;
 use crate::disk::last_sweep::{last_sweep_path, read_last_sweep};
@@ -44,7 +50,6 @@ use crate::disk::member_format::{
     ensure_external_intent_file, format_parity_intent, intent_params_with_epoch, open_parity_intent,
 };
 use crate::disk::probe::ScanConfig;
-use crate::disk::rebuild_state::{read_rebuild_state, rebuild_state_path, remove_rebuild_state};
 use crate::io::metered_dev::{AtomicDiskTelemetry, MeteredUringDev};
 use crate::io::uring_dev::{UringDev, UringReactor};
 
@@ -402,7 +407,7 @@ pub fn test_boot_waiter_pair() -> Result<(TestBootReadySender, BootWaiter)> {
     Ok((TestBootReadySender(tx), rx))
 }
 
-/// Matched interrupted replacement resolved from `<intent_dir>/<pool_id>/rebuild.state`
+/// Matched interrupted replacement resolved from `<intent_dir>/<pool_id>/checkpoints.state`
 /// during coordinator boot.
 #[derive(Debug, Clone)]
 pub(super) struct MatchedResumeSpare {
@@ -419,6 +424,23 @@ pub(super) struct MatchedResumeSpare {
     pub(super) spare_path: PathBuf,
 }
 
+/// Present `MemberState::Syncing` parity target scheduled for background
+/// single-pass parallel `SyncParity` after boot recovery completes.
+#[derive(Clone)]
+pub(super) struct SyncParityTargetPlan {
+    pub(super) parity_idx: usize,
+    pub(super) dref: DiskRef,
+    pub(super) label: String,
+    pub(super) part_uuid: PayloadPartUuid,
+    pub(super) meta_part_uuid: Option<MetaPartUuid>,
+    pub(super) meta_dev: Option<UringDev>,
+    pub(super) intent_part_uuid: Option<IntentPartUuid>,
+    pub(super) parity_epoch: u64,
+    pub(super) dev_path: String,
+    pub(super) start_bytes: u64,
+    pub(super) recompute_regions: Vec<u64>,
+}
+
 pub(super) struct BootAssembly {
     pub(super) core: Rc<Core>,
     pub(super) config: Rc<ConfigManager>,
@@ -427,6 +449,7 @@ pub(super) struct BootAssembly {
     pub(super) info: AssembledInfo,
     pub(super) dev_telemetry: Rc<RefCell<BTreeMap<DiskRef, Arc<AtomicDiskTelemetry>>>>,
     pub(super) resume_rebuild: Option<MatchedResumeSpare>,
+    pub(super) sync_parity_plans: Vec<SyncParityTargetPlan>,
     pub(super) last_sweep: Option<LastSweepSummary>,
 }
 
@@ -660,19 +683,22 @@ fn fence_absent_parity_at_boot(
     opts: &StartOptions,
     boot_degraded_host: &mut Option<String>,
 ) -> Result<FenceBootOutcome> {
-    // When starting R/W degraded with an absent parity member, durably mark it
-    // Failed and increment its `parity_epoch` before any guest write can occur,
-    // preventing a stale replugged parity disk from later claiming a clean log.
-    let absent_ok_parity: Vec<PayloadPartUuid> = if opts.allow_missing_disks {
+    // When starting R/W degraded with an absent `Ok` or `Syncing` parity member,
+    // durably mark it Failed and increment its `parity_epoch` before any guest
+    // write can occur, preventing a stale replugged parity disk from later
+    // claiming a clean log or resuming a stale sync cursor.
+    let absent_active_parity: Vec<PayloadPartUuid> = if opts.allow_missing_disks {
         parity
             .iter()
-            .filter(|md| md.absent_ok && md.member.state == MemberState::Ok)
+            .filter(|md| {
+                md.absent_ok && matches!(md.member.state, MemberState::Ok | MemberState::Syncing)
+            })
             .map(|md| md.member.part_uuid)
             .collect()
     } else {
         Vec::new()
     };
-    if absent_ok_parity.is_empty() {
+    if absent_active_parity.is_empty() {
         return Ok(FenceBootOutcome {
             mirror,
             meta: None,
@@ -682,7 +708,7 @@ fn fence_absent_parity_at_boot(
     if opts.read_only {
         log::info!(
             "read-only boot: skipping degraded parity fencing ({} absent)",
-            absent_ok_parity.len()
+            absent_active_parity.len()
         );
         return Ok(FenceBootOutcome {
             mirror,
@@ -693,7 +719,7 @@ fn fence_absent_parity_at_boot(
 
     let mut preview = mirror.current();
     preview
-        .fence_absent_parity_for_rw_degraded(&absent_ok_parity)
+        .fence_absent_parity_for_rw_degraded(&absent_active_parity)
         .context("fence absent parity members")?;
     let (mirror, _) = drive_boot_update(
         exe,
@@ -704,7 +730,7 @@ fn fence_absent_parity_at_boot(
         boot_degraded_host,
         "pre-write boot config commit failed",
         |mut mirror| {
-            let fence_guids = absent_ok_parity.clone();
+            let fence_guids = absent_active_parity.clone();
             async move {
                 let res = mirror
                     .try_update_reporting_failed(|m| {
@@ -719,7 +745,7 @@ fn fence_absent_parity_at_boot(
     let seqno = mirror.seqno();
     log::warn!(
         "fenced {} absent parity member(s) for degraded R/W boot (committed config seqno {seqno})",
-        absent_ok_parity.len()
+        absent_active_parity.len()
     );
     for md in data.iter_mut() {
         if let Some(updated) = meta.member(md.member.part_uuid) {
@@ -785,8 +811,10 @@ fn open_boot_parity_intents(
         telem: Arc<AtomicDiskTelemetry>,
         target: Option<ParityIntentTarget>,
         skip_reason: Option<ParitySkipReason>,
+        is_ok_parity: bool,
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn open_or_init_intent_dev(
         dev: UringDev,
         telem: Arc<AtomicDiskTelemetry>,
@@ -794,13 +822,14 @@ fn open_boot_parity_intents(
         expected: &IntentParams,
         name: &str,
         read_only: bool,
+        is_ok_parity: bool,
         ro_clean: &mut bool,
     ) -> Result<Option<IntentLog<Dev>>> {
         let mk_dev =
             || MeteredUringDev::with_telemetry(dev.clone(), Arc::clone(&telem), IoClass::Intent);
         match open_parity_intent(mk_dev(), uuid, Some(expected)).await? {
             Some(log) => {
-                if !log.was_clean_shutdown() || !log.dirty_regions().is_empty() {
+                if is_ok_parity && (!log.was_clean_shutdown() || !log.dirty_regions().is_empty()) {
                     *ro_clean = false;
                 }
                 Ok(Some(log))
@@ -811,7 +840,9 @@ fn open_boot_parity_intents(
                      (expected parity_epoch={}); holding parity failed without modifying backing",
                     expected.parity_epoch()
                 );
-                *ro_clean = false;
+                if is_ok_parity {
+                    *ro_clean = false;
+                }
                 Ok(None)
             }
             None => {
@@ -833,6 +864,7 @@ fn open_boot_parity_intents(
     for (j, md) in parity.iter().enumerate() {
         let telem = Arc::clone(&parity_telems[j]);
         let label = md.member.label();
+        let is_ok_parity = md.member.state == MemberState::Ok;
         let expected = intent_params_with_epoch(
             uuid,
             *md.member.part_uuid.as_bytes(),
@@ -851,6 +883,7 @@ fn open_boot_parity_intents(
                 } else {
                     ParitySkipReason::ConfigFailed
                 }),
+                is_ok_parity,
             });
             continue;
         }
@@ -879,6 +912,7 @@ fn open_boot_parity_intents(
             telem,
             target,
             skip_reason,
+            is_ok_parity,
         });
     }
 
@@ -894,7 +928,9 @@ fn open_boot_parity_intents(
                     "holding parity member {} inactive ({reason}) — skipping intent-log IO",
                     plan.name
                 );
-                if plan.skip_reason == Some(ParitySkipReason::DedicatedIntentPartitionMissing) {
+                if plan.is_ok_parity
+                    && plan.skip_reason == Some(ParitySkipReason::DedicatedIntentPartitionMissing)
+                {
                     ro_clean = false;
                 }
                 intents.push(None);
@@ -916,7 +952,9 @@ fn open_boot_parity_intents(
                                 path.display(),
                                 plan.name
                             );
-                            ro_clean = false;
+                            if plan.is_ok_parity {
+                                ro_clean = false;
+                            }
                             intents.push(None);
                             locations.push(Some(IntentLocation::External));
                             continue;
@@ -944,6 +982,7 @@ fn open_boot_parity_intents(
                 &plan.expected,
                 &plan.name,
                 read_only,
+                plan.is_ok_parity,
                 &mut ro_clean,
             )
             .await?;
@@ -992,7 +1031,10 @@ fn build_boot_member_inits(
         let kind = ParityKind::try_from(md.member.slot())
             .map_err(|e| anyhow::anyhow!("invalid parity member slot {}: {e}", md.member.slot()))?;
         let is_absent = md.dev.is_none();
-        let init = if is_absent && md.member.state == MemberState::Ok && read_only {
+        let init = if is_absent
+            && matches!(md.member.state, MemberState::Ok | MemberState::Syncing)
+            && read_only
+        {
             ParityMemberInit::Absent {
                 kind,
                 len_bytes: md.payload_len,
@@ -1003,6 +1045,15 @@ fn build_boot_member_inits(
                 kind,
                 len_bytes: md.payload_len,
                 io_align,
+            }
+        } else if md.member.state == MemberState::Syncing {
+            match (dev, intent) {
+                (Some(dev), Some(intent)) => ParityMemberInit::Syncing { kind, dev, intent },
+                _ => ParityMemberInit::Failed {
+                    kind,
+                    len_bytes: md.payload_len,
+                    io_align,
+                },
             }
         } else {
             match (dev, intent) {
@@ -1227,7 +1278,10 @@ pub(super) fn assemble_core(
     }
     for (j, md) in assembly.parity.iter().enumerate() {
         let is_absent = md.dev.is_none();
-        if is_absent && md.member.state == MemberState::Ok && opts.read_only {
+        if is_absent
+            && matches!(md.member.state, MemberState::Ok | MemberState::Syncing)
+            && opts.read_only
+        {
             if let Some(rt) = members.get_mut(&md.member.part_uuid.as_guid()) {
                 rt.failure_reason = Some(FailureReason::AbsentOnBoot);
             }
@@ -1248,24 +1302,36 @@ pub(super) fn assemble_core(
         .into_iter()
         .any(|(d, h)| matches!(d, DiskRef::Parity(_)) && h == DiskHealth::Healthy);
     let boot_dirty_regions: Option<Vec<u64>> =
-        has_parity_witness.then(|| core.dirty_region_union().ones().collect());
+        has_parity_witness.then(|| core.healthy_dirty_region_union().ones().collect());
 
     let region_size = layout.region_size();
-    let resume_rebuild = if !opts.read_only {
-        resolve_resume_plan(
+    let parity_cover = core.parity_cover();
+    let parity_rebuilding: Vec<bool> = {
+        let health = core.health();
+        (0..assembly.parity.len())
+            .map(|j| {
+                health
+                    .iter()
+                    .any(|&(d, h)| d == DiskRef::Parity(j as u32) && h == DiskHealth::Rebuilding)
+            })
+            .collect()
+    };
+    let (resume_rebuild, sync_parity_plans) = if !opts.read_only {
+        resolve_boot_checkpoints(
             &assembly.intent_log_dir,
             &meta,
             boot_dirty_regions.as_deref(),
             region_size,
+            u64::from(core.io_align()),
+            parity_cover,
             &assembly.resume_candidates,
             &assembly.data,
             &assembly.parity,
+            &parity_rebuilding,
         )?
     } else {
-        None
+        (None, Vec::new())
     };
-
-    let parity_cover = core.parity_cover();
 
     let vdevs: Vec<VdevSpec> = assembly
         .data
@@ -1355,136 +1421,252 @@ pub(super) fn assemble_core(
         info,
         dev_telemetry,
         resume_rebuild,
+        sync_parity_plans,
         last_sweep,
     })
 }
 
 #[allow(clippy::too_many_arguments)]
-fn resolve_resume_plan(
+fn resolve_boot_checkpoints(
     intent_dir: &std::path::Path,
     meta: &ArrayMeta,
     boot_dirty_regions: Option<&[u64]>,
     region_size: u64,
+    io_align: u64,
+    parity_cover: u64,
     resume_candidates: &[ResumeCandidate],
     data: &[MemberDisk<UringDev>],
     parity: &[MemberDisk<UringDev>],
-) -> Result<Option<MatchedResumeSpare>> {
-    let rstate_path = rebuild_state_path(intent_dir, &meta.array_guid.to_hex());
-    let Some(rstate) = read_rebuild_state(&rstate_path)? else {
-        return Ok(None);
-    };
-    if rstate.array_guid != meta.array_guid {
-        log::warn!(
-            "discarding rebuild checkpoint {} with mismatched array_guid",
-            rstate_path.display()
-        );
-        let _ = remove_rebuild_state(&rstate_path);
-        return Ok(None);
-    }
-    let Some((old_m, dref)) = meta
-        .members_with_refs()
-        .find(|(m, _)| m.part_uuid == rstate.old_part_uuid)
-    else {
-        log::warn!(
-            "discarding rebuild checkpoint {}: target member no longer exists in config",
-            rstate_path.display()
-        );
-        let _ = remove_rebuild_state(&rstate_path);
-        return Ok(None);
-    };
-
-    let decision = compute_resume_plan(
-        &rstate,
-        old_m.role(),
-        old_m.state == MemberState::Failed,
-        old_m.parity_epoch(),
-        boot_dirty_regions,
-        region_size,
-    );
-    let old_label = old_m.label();
-    let (cursor_bytes, recompute_regions) = match decision {
-        RebuildResumeDecision::Invalid => {
+    parity_rebuilding: &[bool],
+) -> Result<(Option<MatchedResumeSpare>, Vec<SyncParityTargetPlan>)> {
+    let cp_path = checkpoints_path(intent_dir, &meta.array_guid.to_hex());
+    let loaded = match read_checkpoints(&cp_path)? {
+        Some(cp) if cp.array_guid != meta.array_guid => {
             log::warn!(
-                "discarding stale rebuild checkpoint {} for member '{}'",
-                rstate_path.display(),
-                old_label
+                "discarding task checkpoints {} with mismatched array_guid",
+                cp_path.display()
             );
-            let _ = remove_rebuild_state(&rstate_path);
-            return Ok(None);
+            let _ = remove_checkpoints(&cp_path);
+            None
         }
-        RebuildResumeDecision::RestartFromZero => {
-            log::info!(
-                "restarting interrupted rebuild for '{}' from offset 0 after fencing check",
-                old_label
-            );
-            (0, Vec::new())
-        }
-        RebuildResumeDecision::ResumeAt(c) => (c, Vec::new()),
-        RebuildResumeDecision::RecomputeRegionsThenResume {
-            regions,
-            cursor_bytes,
-        } => {
-            log::info!(
-                "resuming crashed rebuild for '{}' from offset {cursor_bytes} after recomputing {} dirty region(s)",
-                old_label,
-                regions.len()
-            );
-            (cursor_bytes, regions)
-        }
+        other => other,
     };
 
-    if let Some(cand) = resume_candidates
-        .iter()
-        .find(|c| c.part_uuid == Some(rstate.new_part_uuid.as_guid()))
-    {
-        return Ok(Some(MatchedResumeSpare {
-            member_label: old_label,
-            dref,
-            role: old_m.role(),
-            old_guid: old_m.part_uuid.as_guid(),
-            expected_payload_uuid: rstate.new_part_uuid,
-            expected_meta_uuid: rstate.new_meta_part_uuid,
-            cursor_bytes,
-            recompute_regions,
-            new_intent_part_uuid: rstate.new_intent_part_uuid,
-            self_replace: false,
-            spare_path: cand.spare_path.clone(),
-        }));
-    }
+    let mut resume_rebuild: Option<MatchedResumeSpare> = None;
+    let mut sync_resumes: BTreeMap<PayloadPartUuid, (u64, Vec<u64>)> = BTreeMap::new();
 
-    // Reattach/self-replace reuses the existing partition UUID already opened
-    // at `dref` as a present Failed member.
-    if rstate.old_part_uuid == rstate.new_part_uuid {
-        let target_md = match dref {
-            DiskRef::Data(i) => data.get(i as usize),
-            DiskRef::Parity(j) => parity.get(j as usize),
-        };
-        if let Some(md) = target_md
-            && md.dev.is_some()
-            && !md.path.as_os_str().is_empty()
-        {
-            return Ok(Some(MatchedResumeSpare {
-                member_label: old_label,
-                dref,
-                role: old_m.role(),
-                old_guid: old_m.part_uuid.as_guid(),
-                expected_payload_uuid: old_m.part_uuid,
-                expected_meta_uuid: rstate.new_meta_part_uuid.or(old_m.meta_part_uuid),
-                cursor_bytes,
-                recompute_regions,
-                new_intent_part_uuid: rstate.new_intent_part_uuid,
-                self_replace: true,
-                spare_path: md.path.clone(),
-            }));
+    if let Some(cp) = loaded {
+        let mut retained_entries: Vec<TaskCheckpoint> = Vec::with_capacity(cp.entries.len());
+        let mut dirty_rewrite = false;
+
+        for entry in &cp.entries {
+            let Some((old_m, dref)) = meta
+                .members_with_refs()
+                .find(|(m, _)| m.part_uuid == entry.old_part_uuid)
+            else {
+                log::warn!(
+                    "discarding stale checkpoint entry in {}: target member no longer exists in config",
+                    cp_path.display()
+                );
+                dirty_rewrite = true;
+                continue;
+            };
+
+            let decision = compute_resume_plan(
+                entry,
+                old_m.role(),
+                old_m.state,
+                old_m.parity_epoch(),
+                boot_dirty_regions,
+                region_size,
+            );
+            let restart_from_zero = matches!(decision, ResumeDecision::RestartFromZero);
+            let old_label = old_m.label();
+            let (cursor_bytes, recompute_regions) = match decision {
+                ResumeDecision::Invalid => {
+                    log::warn!(
+                        "discarding stale checkpoint entry in {} for member '{}'",
+                        cp_path.display(),
+                        old_label
+                    );
+                    dirty_rewrite = true;
+                    continue;
+                }
+                ResumeDecision::RestartFromZero => {
+                    log::info!(
+                        "restarting interrupted {:?} for '{}' from offset 0 after fencing check",
+                        entry.task_kind,
+                        old_label
+                    );
+                    (0, Vec::new())
+                }
+                ResumeDecision::ResumeAt(c) => (c, Vec::new()),
+                ResumeDecision::RecomputeRegionsThenResume {
+                    regions,
+                    cursor_bytes,
+                } => {
+                    log::info!(
+                        "resuming crashed {:?} for '{}' from offset {cursor_bytes} after recomputing {} dirty region(s)",
+                        entry.task_kind,
+                        old_label,
+                        regions.len()
+                    );
+                    (cursor_bytes, regions)
+                }
+            };
+
+            // CRITICAL R/W boot invariants strictly BEFORE enabling guest I/O:
+            // 1. On `RestartFromZero`, atomically rewind `cursor_bytes = 0`,
+            //    `clean_pause = false`, and (for parity tasks) update
+            //    `parity_epoch` on disk so a crash before the first periodic
+            //    checkpoint (after boot recovery cleans witness parity) can
+            //    never re-read the stale cursor and silently skip `[0..cursor)`.
+            // 2. For every active `Rebuild*` / `SyncParity` entry, flip
+            //    `clean_pause = false` on disk so guest writes arriving before
+            //    the first periodic checkpoint can never skip `boot_dirty_regions`
+            //    fencing on a subsequent power cut.
+            let mut updated = entry.clone();
+            if restart_from_zero {
+                if updated.cursor_bytes != 0 {
+                    updated.cursor_bytes = 0;
+                    dirty_rewrite = true;
+                }
+                if updated.clean_pause {
+                    updated.clean_pause = false;
+                    dirty_rewrite = true;
+                }
+                if matches!(
+                    updated.task_kind,
+                    TaskKind::RebuildParity | TaskKind::SyncParity
+                ) && updated.parity_epoch != old_m.parity_epoch()
+                {
+                    updated.parity_epoch = old_m.parity_epoch();
+                    dirty_rewrite = true;
+                }
+            } else if updated.task_kind.needs_boot_clean_pause_clear() && updated.clean_pause {
+                updated.clean_pause = false;
+                dirty_rewrite = true;
+            }
+            retained_entries.push(updated);
+
+            match entry.task_kind {
+                TaskKind::RebuildData | TaskKind::RebuildParity => {
+                    if resume_rebuild.is_some() {
+                        continue;
+                    }
+                    if let Some(cand) = resume_candidates
+                        .iter()
+                        .find(|c| c.part_uuid == Some(entry.new_part_uuid.as_guid()))
+                    {
+                        resume_rebuild = Some(MatchedResumeSpare {
+                            member_label: old_label,
+                            dref,
+                            role: old_m.role(),
+                            old_guid: old_m.part_uuid.as_guid(),
+                            expected_payload_uuid: entry.new_part_uuid,
+                            expected_meta_uuid: entry.new_meta_part_uuid,
+                            cursor_bytes,
+                            recompute_regions,
+                            new_intent_part_uuid: entry.new_intent_part_uuid,
+                            self_replace: false,
+                            spare_path: cand.spare_path.clone(),
+                        });
+                    } else if entry.old_part_uuid == entry.new_part_uuid {
+                        let target_md = match dref {
+                            DiskRef::Data(i) => data.get(i as usize),
+                            DiskRef::Parity(j) => parity.get(j as usize),
+                        };
+                        if let Some(md) = target_md
+                            && md.dev.is_some()
+                            && !md.path.as_os_str().is_empty()
+                        {
+                            resume_rebuild = Some(MatchedResumeSpare {
+                                member_label: old_label,
+                                dref,
+                                role: old_m.role(),
+                                old_guid: old_m.part_uuid.as_guid(),
+                                expected_payload_uuid: old_m.part_uuid,
+                                expected_meta_uuid: entry
+                                    .new_meta_part_uuid
+                                    .or(old_m.meta_part_uuid),
+                                cursor_bytes,
+                                recompute_regions,
+                                new_intent_part_uuid: entry.new_intent_part_uuid,
+                                self_replace: true,
+                                spare_path: md.path.clone(),
+                            });
+                        } else {
+                            log::warn!(
+                                "spare device for interrupted rebuild of '{}' is not currently present; leaving member failed and retaining {}",
+                                old_label,
+                                cp_path.display()
+                            );
+                        }
+                    } else {
+                        log::warn!(
+                            "spare device for interrupted rebuild of '{}' is not currently present; leaving member failed and retaining {}",
+                            old_label,
+                            cp_path.display()
+                        );
+                    }
+                }
+                TaskKind::SyncParity => {
+                    sync_resumes.insert(old_m.part_uuid, (cursor_bytes, recompute_regions));
+                }
+                TaskKind::ClearData => {}
+            }
+        }
+
+        if retained_entries.is_empty() {
+            let _ = remove_checkpoints(&cp_path);
+        } else if dirty_rewrite {
+            write_checkpoints(
+                &cp_path,
+                &TaskCheckpoints {
+                    array_guid: meta.array_guid,
+                    entries: retained_entries,
+                },
+            )
+            .context("clear clean_pause on boot in checkpoints.state")?;
         }
     }
 
-    log::warn!(
-        "spare device for interrupted rebuild of '{}' is not currently present; leaving member failed and retaining {}",
-        old_label,
-        rstate_path.display()
-    );
-    Ok(None)
+    // Schedule online single-pass parallel SyncParity across every present
+    // `MemberState::Syncing` parity member that booted into `DiskHealth::Rebuilding`.
+    let mut sync_parity_plans = Vec::new();
+    for (j, md) in parity.iter().enumerate() {
+        if md.member.state != MemberState::Syncing
+            || md.dev.is_none()
+            || !parity_rebuilding.get(j).copied().unwrap_or(false)
+        {
+            continue;
+        }
+        let (raw_cursor, recompute_regions) = sync_resumes
+            .remove(&md.member.part_uuid)
+            .unwrap_or((0, Vec::new()));
+        let start_bytes = if raw_cursor >= parity_cover {
+            parity_cover
+        } else if io_align > 0 {
+            align_down(raw_cursor, io_align)
+        } else {
+            raw_cursor
+        };
+        sync_parity_plans.push(SyncParityTargetPlan {
+            parity_idx: j,
+            dref: DiskRef::Parity(j as u32),
+            label: md.member.label(),
+            part_uuid: md.member.part_uuid,
+            meta_part_uuid: md.member.meta_part_uuid,
+            meta_dev: md.meta_dev.clone(),
+            intent_part_uuid: md.member.intent_part_uuid(),
+            parity_epoch: md.member.parity_epoch(),
+            dev_path: md.path.display().to_string(),
+            start_bytes,
+            recompute_regions,
+        });
+    }
+
+    Ok((resume_rebuild, sync_parity_plans))
 }
 
 /// Drive one future (mixing io_uring IO and offloaded `smol::unblock` tasks)
@@ -1992,15 +2174,16 @@ mod tests {
     }
 
     #[test]
-    fn resolve_resume_plan_handles_missing_mismatch_invalid_and_missing_spare() {
+    fn resolve_boot_checkpoints_handles_missing_mismatch_invalid_clean_pause_clear_and_sync_parity()
+    {
+        use crate::disk::checkpoints::{checkpoints_path, read_checkpoints, write_checkpoints};
         use crate::disk::member_format::generate_guid;
-        use crate::disk::rebuild_state::write_rebuild_state;
+        use ferraid_core::checkpoints::{TaskCheckpoint, TaskCheckpoints, TaskKind};
         use ferraid_core::meta::{
             ARRAY_META_FORMAT_VERSION, ConfigPlacement, DEFAULT_IO_ALIGN, MemberMeta, MemberState,
             PoolGuid, PoolName,
         };
         use ferraid_core::parity::{DataSlot, ParityKind};
-        use ferraid_core::rebuild_state::RebuildState;
 
         let dir = crate::test_support::tempdir();
         let intent_dir = dir.path().join("intents");
@@ -2008,6 +2191,7 @@ mod tests {
         let other_guid = PoolGuid::try_from(generate_guid().unwrap()).unwrap();
         let d0_pu = PayloadPartUuid::try_from(generate_guid().unwrap()).unwrap();
         let sp_pu = PayloadPartUuid::try_from(generate_guid().unwrap()).unwrap();
+        let p0_pu = PayloadPartUuid::try_from(generate_guid().unwrap()).unwrap();
         let meta = ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
             config_placement: ConfigPlacement::Host,
@@ -2023,31 +2207,32 @@ mod tests {
                     4096,
                     None,
                 ),
-                MemberMeta::new_parity(
-                    PayloadPartUuid::try_from(generate_guid().unwrap()).unwrap(),
-                    ParityKind::P,
-                    MemberState::Ok,
-                    4096,
-                    0,
-                    None,
-                    None,
-                ),
+                MemberMeta::new_parity(p0_pu, ParityKind::P, MemberState::Ok, 4096, 0, None, None),
             ],
         };
-        let rpath = rebuild_state_path(&intent_dir, &array_guid.to_hex());
+        let cp_path = checkpoints_path(&intent_dir, &array_guid.to_hex());
 
-        // 1. No rebuild.state -> Ok(None).
-        assert!(
-            resolve_resume_plan(&intent_dir, &meta, None, 4, &[], &[], &[])
-                .unwrap()
-                .is_none()
-        );
+        // 1. No checkpoints.state -> Ok((None, [])).
+        let (rb, sp) = resolve_boot_checkpoints(
+            &intent_dir,
+            &meta,
+            None,
+            16384,
+            4096,
+            65536,
+            &[],
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert!(rb.is_none() && sp.is_empty());
 
-        // 2. Mismatched array_guid -> unlinks rebuild.state.
-        let mut st = RebuildState {
-            array_guid: other_guid,
-            member_role: MemberRole::Data,
+        // 2. Mismatched array_guid -> unlinks checkpoints.state.
+        let mut entry = TaskCheckpoint {
+            task_kind: TaskKind::RebuildData,
             clean_pause: false,
+            phase: 0,
             old_part_uuid: d0_pu,
             new_part_uuid: sp_pu,
             new_meta_part_uuid: None,
@@ -2055,52 +2240,123 @@ mod tests {
             cursor_bytes: 0,
             parity_epoch: 0,
         };
-        write_rebuild_state(&rpath, &st).unwrap();
+        write_checkpoints(
+            &cp_path,
+            &TaskCheckpoints::single(other_guid, entry.clone()),
+        )
+        .unwrap();
         assert!(
-            resolve_resume_plan(&intent_dir, &meta, None, 16384, &[], &[], &[])
-                .unwrap()
-                .is_none()
+            resolve_boot_checkpoints(
+                &intent_dir,
+                &meta,
+                None,
+                16384,
+                4096,
+                65536,
+                &[],
+                &[],
+                &[],
+                &[],
+            )
+            .unwrap()
+            .0
+            .is_none()
         );
-        assert!(!rpath.exists());
+        assert!(!cp_path.exists());
 
-        // 3. Missing old_part_uuid -> unlinks rebuild.state.
-        st.array_guid = array_guid;
-        st.old_part_uuid = PayloadPartUuid::try_from(generate_guid().unwrap()).unwrap();
-        write_rebuild_state(&rpath, &st).unwrap();
+        // 3. Missing old_part_uuid -> unlinks checkpoints.state.
+        entry.old_part_uuid = PayloadPartUuid::try_from(generate_guid().unwrap()).unwrap();
+        write_checkpoints(
+            &cp_path,
+            &TaskCheckpoints::single(array_guid, entry.clone()),
+        )
+        .unwrap();
         assert!(
-            resolve_resume_plan(&intent_dir, &meta, None, 16384, &[], &[], &[])
-                .unwrap()
-                .is_none()
+            resolve_boot_checkpoints(
+                &intent_dir,
+                &meta,
+                None,
+                16384,
+                4096,
+                65536,
+                &[],
+                &[],
+                &[],
+                &[],
+            )
+            .unwrap()
+            .0
+            .is_none()
         );
-        assert!(!rpath.exists());
+        assert!(!cp_path.exists());
 
-        // 4. Target member is Ok (Invalid) -> unlinks rebuild.state.
-        st.old_part_uuid = d0_pu;
-        write_rebuild_state(&rpath, &st).unwrap();
+        // 4. Target member is Ok (Invalid) -> unlinks checkpoints.state.
+        entry.old_part_uuid = d0_pu;
+        write_checkpoints(
+            &cp_path,
+            &TaskCheckpoints::single(array_guid, entry.clone()),
+        )
+        .unwrap();
         assert!(
-            resolve_resume_plan(&intent_dir, &meta, None, 16384, &[], &[], &[])
-                .unwrap()
-                .is_none()
+            resolve_boot_checkpoints(
+                &intent_dir,
+                &meta,
+                None,
+                16384,
+                4096,
+                65536,
+                &[],
+                &[],
+                &[],
+                &[],
+            )
+            .unwrap()
+            .0
+            .is_none()
         );
-        assert!(!rpath.exists());
+        assert!(!cp_path.exists());
 
-        // 5. Failed target with missing spare candidate -> retains rebuild.state.
+        // 5. Failed target with missing spare candidate + clean_pause == true ->
+        //    retains checkpoints.state AND flips clean_pause = false on disk!
         let mut failed_meta = meta.clone();
         failed_meta.members[0].state = MemberState::Failed;
-        write_rebuild_state(&rpath, &st).unwrap();
+        entry.clean_pause = true;
+        write_checkpoints(
+            &cp_path,
+            &TaskCheckpoints::single(array_guid, entry.clone()),
+        )
+        .unwrap();
         assert!(
-            resolve_resume_plan(&intent_dir, &failed_meta, None, 16384, &[], &[], &[])
-                .unwrap()
-                .is_none()
+            resolve_boot_checkpoints(
+                &intent_dir,
+                &failed_meta,
+                None,
+                16384,
+                4096,
+                65536,
+                &[],
+                &[],
+                &[],
+                &[],
+            )
+            .unwrap()
+            .0
+            .is_none()
         );
-        assert!(rpath.exists(), "missing spare must keep rebuild.state");
+        let reloaded = read_checkpoints(&cp_path)
+            .unwrap()
+            .expect("missing spare must keep checkpoints.state");
+        assert!(
+            !reloaded.entries[0].clean_pause,
+            "R/W boot must flip clean_pause = false on disk before guest I/O"
+        );
 
         // 6. self_replace (new_part_uuid == old_part_uuid) matches the already-opened
         //    Failed member in `data`/`parity` (not `resume_candidates`), setting self_replace=true.
-        let mut self_st = RebuildState {
-            array_guid,
-            member_role: MemberRole::Data,
+        let mut self_entry = TaskCheckpoint {
+            task_kind: TaskKind::RebuildData,
             clean_pause: false,
+            phase: 0,
             old_part_uuid: d0_pu,
             new_part_uuid: d0_pu,
             new_meta_part_uuid: None,
@@ -2108,11 +2364,15 @@ mod tests {
             cursor_bytes: 8192,
             parity_epoch: 0,
         };
-        write_rebuild_state(&rpath, &self_st).unwrap();
+        write_checkpoints(
+            &cp_path,
+            &TaskCheckpoints::single(array_guid, self_entry.clone()),
+        )
+        .unwrap();
         let self_path = dir.path().join("d0.img");
         crate::test_support::make_sparse(&self_path, 4096);
         let reactor = UringReactor::new(4).unwrap();
-        let self_dev = UringDev::open(&self_path, reactor).unwrap();
+        let self_dev = UringDev::open(&self_path, reactor.clone()).unwrap();
         let self_member = MemberDisk {
             member: failed_meta.members[0].clone(),
             path: self_path.clone(),
@@ -2122,17 +2382,21 @@ mod tests {
             payload_len: 4096,
             absent_ok: false,
         };
-        let self_plan_no_witness = resolve_resume_plan(
+        let self_plan_no_witness = resolve_boot_checkpoints(
             &intent_dir,
             &failed_meta,
             None,
             16384,
+            4096,
+            65536,
             &[],
             std::slice::from_ref(&self_member),
             &[],
+            &[],
         )
         .unwrap()
-        .expect("self_replace rebuild.state with matching member disk must resume");
+        .0
+        .expect("self_replace checkpoint with matching member disk must resume");
         assert!(self_plan_no_witness.self_replace);
         assert_eq!(self_plan_no_witness.old_guid, d0_pu.as_guid());
         assert_eq!(
@@ -2141,49 +2405,222 @@ mod tests {
         );
         assert!(self_plan_no_witness.recompute_regions.is_empty());
         assert_eq!(self_plan_no_witness.spare_path, self_path);
+        assert_eq!(
+            read_checkpoints(&cp_path).unwrap().unwrap().entries[0].cursor_bytes,
+            0,
+            "RestartFromZero without witness must atomically rewind cursor_bytes to 0 on disk"
+        );
 
-        let self_plan_dirty = resolve_resume_plan(
+        // Restore cursor_bytes = 8192 before exercising witness-present resume paths.
+        write_checkpoints(
+            &cp_path,
+            &TaskCheckpoints::single(array_guid, self_entry.clone()),
+        )
+        .unwrap();
+
+        let self_plan_dirty = resolve_boot_checkpoints(
             &intent_dir,
             &failed_meta,
             Some(&[0, 1]),
             16384,
+            4096,
+            65536,
             &[],
             std::slice::from_ref(&self_member),
             &[],
+            &[],
         )
         .unwrap()
-        .expect("self_replace rebuild.state with dirty witness must recompute then resume");
+        .0
+        .expect("self_replace checkpoint with dirty witness must recompute then resume");
         assert!(self_plan_dirty.self_replace);
         assert_eq!(self_plan_dirty.cursor_bytes, 8192);
         assert_eq!(self_plan_dirty.recompute_regions, vec![0]);
 
-        let self_plan_clean = resolve_resume_plan(
+        let self_plan_clean = resolve_boot_checkpoints(
             &intent_dir,
             &failed_meta,
             Some(&[]),
             16384,
+            4096,
+            65536,
             &[],
             &[self_member],
             &[],
+            &[],
         )
         .unwrap()
-        .expect("self_replace rebuild.state with empty dirty witness must resume at cursor");
+        .0
+        .expect("self_replace checkpoint with empty dirty witness must resume at cursor");
         assert!(self_plan_clean.self_replace);
         assert_eq!(self_plan_clean.cursor_bytes, 8192);
         assert!(self_plan_clean.recompute_regions.is_empty());
 
-        // self_replace without the device present retains rebuild.state.
-        self_st.cursor_bytes = 12288;
-        write_rebuild_state(&rpath, &self_st).unwrap();
+        // self_replace without the device present retains checkpoints.state.
+        self_entry.cursor_bytes = 12288;
+        write_checkpoints(&cp_path, &TaskCheckpoints::single(array_guid, self_entry)).unwrap();
         assert!(
-            resolve_resume_plan(&intent_dir, &failed_meta, None, 16384, &[], &[], &[])
-                .unwrap()
-                .is_none()
+            resolve_boot_checkpoints(
+                &intent_dir,
+                &failed_meta,
+                None,
+                16384,
+                4096,
+                65536,
+                &[],
+                &[],
+                &[],
+                &[],
+            )
+            .unwrap()
+            .0
+            .is_none()
         );
         assert!(
-            rpath.exists(),
-            "missing self_replace disk must keep rebuild.state"
+            cp_path.exists(),
+            "missing self_replace disk must keep checkpoints.state"
         );
+
+        // 7. SyncParity entry with clean_pause == true resumes at cursor AND
+        //    clears clean_pause = false on disk; missing checkpoint falls back to 0.
+        let q_pu = PayloadPartUuid::try_from(generate_guid().unwrap()).unwrap();
+        let mut sync_meta = meta.clone();
+        sync_meta.members.push(MemberMeta::new_parity(
+            q_pu,
+            ParityKind::Q,
+            MemberState::Syncing,
+            65536,
+            0,
+            None,
+            None,
+        ));
+        let q_path = dir.path().join("q.img");
+        crate::test_support::make_sparse(&q_path, 65536);
+        let q_dev = UringDev::open(&q_path, reactor.clone()).unwrap();
+        let p0_path = dir.path().join("p0.img");
+        crate::test_support::make_sparse(&p0_path, 65536);
+        let p0_dev = UringDev::open(&p0_path, reactor).unwrap();
+        let parity_disks = vec![
+            MemberDisk {
+                member: sync_meta.members[1].clone(),
+                path: p0_path,
+                dev: Some(p0_dev),
+                meta_dev: None,
+                intent_part: None,
+                payload_len: 65536,
+                absent_ok: false,
+            },
+            MemberDisk {
+                member: sync_meta.members[2].clone(),
+                path: q_path,
+                dev: Some(q_dev),
+                meta_dev: None,
+                intent_part: None,
+                payload_len: 65536,
+                absent_ok: false,
+            },
+        ];
+        let sync_entry = TaskCheckpoint {
+            task_kind: TaskKind::SyncParity,
+            clean_pause: true,
+            phase: 0,
+            old_part_uuid: q_pu,
+            new_part_uuid: q_pu,
+            new_meta_part_uuid: None,
+            new_intent_part_uuid: None,
+            cursor_bytes: 32768,
+            parity_epoch: 0,
+        };
+        write_checkpoints(&cp_path, &TaskCheckpoints::single(array_guid, sync_entry)).unwrap();
+        let (_, plans) = resolve_boot_checkpoints(
+            &intent_dir,
+            &sync_meta,
+            Some(&[0, 1]),
+            16384,
+            4096,
+            65536,
+            &[],
+            &[],
+            &parity_disks,
+            &[false, true],
+        )
+        .unwrap();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].parity_idx, 1);
+        assert_eq!(plans[0].start_bytes, 32768);
+        assert!(plans[0].recompute_regions.is_empty());
+        let after = read_checkpoints(&cp_path).unwrap().unwrap();
+        assert!(
+            !after.entries[0].clean_pause,
+            "SyncParity clean_pause must be flipped false on R/W boot"
+        );
+
+        // RestartFromZero (parity_epoch mismatch) MUST atomically rewind
+        // `cursor_bytes = 0`, `clean_pause = false`, and update `parity_epoch`
+        // on disk strictly before boot recovery / guest I/O.
+        let stale_epoch_entry = TaskCheckpoint {
+            task_kind: TaskKind::SyncParity,
+            clean_pause: true,
+            phase: 0,
+            old_part_uuid: q_pu,
+            new_part_uuid: q_pu,
+            new_meta_part_uuid: None,
+            new_intent_part_uuid: None,
+            cursor_bytes: 32768,
+            parity_epoch: 99,
+        };
+        write_checkpoints(
+            &cp_path,
+            &TaskCheckpoints::single(array_guid, stale_epoch_entry),
+        )
+        .unwrap();
+        let (_, reset_plans) = resolve_boot_checkpoints(
+            &intent_dir,
+            &sync_meta,
+            Some(&[0, 1]),
+            16384,
+            4096,
+            65536,
+            &[],
+            &[],
+            &parity_disks,
+            &[false, true],
+        )
+        .unwrap();
+        assert_eq!(reset_plans.len(), 1);
+        assert_eq!(reset_plans[0].start_bytes, 0);
+        let rewound = read_checkpoints(&cp_path).unwrap().unwrap();
+        assert_eq!(rewound.entries.len(), 1);
+        assert_eq!(
+            rewound.entries[0].cursor_bytes, 0,
+            "RestartFromZero must rewind stale cursor_bytes to 0 on disk"
+        );
+        assert!(
+            !rewound.entries[0].clean_pause,
+            "RestartFromZero must clear clean_pause on disk"
+        );
+        assert_eq!(
+            rewound.entries[0].parity_epoch, 0,
+            "RestartFromZero must update persisted parity_epoch on disk"
+        );
+
+        // Missing/corrupt checkpoints.state falls back safely to start_bytes = 0.
+        std::fs::write(&cp_path, b"corrupt-bytes").unwrap();
+        let (_, fallback_plans) = resolve_boot_checkpoints(
+            &intent_dir,
+            &sync_meta,
+            Some(&[0, 1]),
+            16384,
+            4096,
+            65536,
+            &[],
+            &[],
+            &parity_disks,
+            &[false, true],
+        )
+        .unwrap();
+        assert_eq!(fallback_plans.len(), 1);
+        assert_eq!(fallback_plans[0].start_bytes, 0);
     }
 
     #[test]

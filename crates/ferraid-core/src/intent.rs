@@ -1118,7 +1118,7 @@ mod tests {
         assert_eq!(ParsedIntentHeader::parse_wire(&bad_magic, dev_len), None);
 
         let mut bad_ver = hdr;
-        bad_ver.format_version = U32::new(1);
+        bad_ver.format_version = U32::new(FORMAT_VERSION + 1);
         assert_eq!(ParsedIntentHeader::parse_wire(&bad_ver, dev_len), None);
 
         let mut bad_role = hdr;

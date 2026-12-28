@@ -8,7 +8,7 @@ use anyhow::Result;
 use ferraid_core::meta::{ArrayMeta, Guid};
 use ferraid_datapath::disk::assemble::{
     AssembleError, InspectedPool, OfflineDisk, OfflinePool, OpenPoolOptions,
-    collect_missing_ok_members, inspect_pool_readonly,
+    collect_missing_active_members, inspect_pool_readonly,
 };
 use ferraid_datapath::disk::planner::{check_confirmations, verify_stateless_plan};
 use ferraid_datapath::disk::probe::ScanConfig;
@@ -186,11 +186,12 @@ impl<'a> PoolView<'a> {
         self.require_ok_members_present_excluding(&skip_set)
     }
 
-    /// Require every `MemberState::Ok` member (excluding any GUID in `skip`)
-    /// to be present, hard-refusing with [`AssembleError::MissingMembers`]
-    /// (`overridable: false`) when any member is missing.
+    /// Require every active (`Ok`, `Clearing`, `Syncing`) member (excluding any
+    /// GUID in `skip`) to be present, hard-refusing with
+    /// [`AssembleError::MissingMembers`] (`overridable: false`) when any member
+    /// is missing.
     pub(crate) fn require_ok_members_present_excluding(&self, skip: &BTreeSet<Guid>) -> Result<()> {
-        let missing = collect_missing_ok_members(self.meta, skip, |g| self.present.contains(g));
+        let missing = collect_missing_active_members(self.meta, skip, |g| self.present.contains(g));
         if !missing.is_empty() {
             return Err(AssembleError::MissingMembers {
                 pool: self.meta.array_name.to_string(),
@@ -203,15 +204,16 @@ impl<'a> PoolView<'a> {
         Ok(())
     }
 
-    /// Require every `MemberState::Ok` member to be present unless
-    /// `allow_missing_disks` is set, failing closed with an overridable
+    /// Require every active (`Ok`, `Clearing`, `Syncing`) member to be present
+    /// unless `allow_missing_disks` is set, failing closed with an overridable
     /// [`AssembleError::MissingMembers`] (`overridable: true`).
     pub(crate) fn check_ok_members_for_recovery(&self, allow_missing_disks: bool) -> Result<()> {
         if allow_missing_disks {
             return Ok(());
         }
-        let missing =
-            collect_missing_ok_members(self.meta, &BTreeSet::new(), |g| self.present.contains(g));
+        let missing = collect_missing_active_members(self.meta, &BTreeSet::new(), |g| {
+            self.present.contains(g)
+        });
         if !missing.is_empty() {
             return Err(AssembleError::MissingMembers {
                 pool: self.meta.array_name.to_string(),

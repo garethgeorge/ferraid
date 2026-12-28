@@ -1,6 +1,6 @@
 //! Zero-unsafe 4 KiB self-verifying page container backed by `zerocopy`.
 //!
-//! Every persistent v2 metadata page has a fixed 4096-byte layout:
+//! Every persistent v1 metadata page has a fixed 4096-byte layout:
 //!
 //! ```text
 //! [0..4080)     T          (`SEALED_BODY_LEN` bytes, `zerocopy` repr(C), zero padding)
@@ -25,11 +25,11 @@ pub(crate) const TRAILER_LEN: usize = 16;
 /// Exact byte length of every typed page body (`PAGE_SIZE - TRAILER_LEN`).
 pub const SEALED_BODY_LEN: usize = PAGE_SIZE - TRAILER_LEN;
 
-/// Magic bytes identifying v2 `SealedPage` payloads (`FERRMD02`).
-pub const FORMAT_MAGIC: [u8; 8] = *b"FERRMD02";
+/// Magic bytes identifying v1 `SealedPage` payloads (`FERRMD01`).
+pub const FORMAT_MAGIC: [u8; 8] = *b"FERRMD01";
 
-/// Format version stamped in all v2 `SealedPage` page headers.
-pub const FORMAT_VERSION: u32 = 2;
+/// Format version stamped in all v1 `SealedPage` page headers.
+pub const FORMAT_VERSION: u32 = 1;
 
 /// Discriminant identifying the typed record carried inside a [`SealedPage`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -41,8 +41,8 @@ pub enum PageRole {
     IntentHeader = 2,
     /// Write-intent-log bitmap page (`IntentBitmapPage`).
     IntentBitmap = 3,
-    /// Host-side rebuild checkpoint state (`rebuild.state`).
-    RebuildState = 4,
+    /// Host-side unified task checkpoints (`checkpoints.state`).
+    TaskCheckpoints = 4,
 }
 
 /// Returns `true` iff every byte in `bytes` is `0`.
@@ -52,7 +52,7 @@ pub(crate) fn is_all_zero(bytes: &[u8]) -> bool {
 }
 
 /// Validate the common `[magic, format_version, role]` prefix shared by every
-/// v2 [`SealedPage`] record.
+/// v1 [`SealedPage`] record.
 #[inline]
 pub(crate) fn check_common_header(
     magic: [u8; 8],
@@ -182,8 +182,8 @@ mod tests {
         assert_eq!(PAGE_SIZE, 4096);
         assert_eq!(TRAILER_LEN, 16);
         assert_eq!(SEALED_BODY_LEN, 4080);
-        assert_eq!(&FORMAT_MAGIC, b"FERRMD02");
-        assert_eq!(FORMAT_VERSION, 2);
+        assert_eq!(&FORMAT_MAGIC, b"FERRMD01");
+        assert_eq!(FORMAT_VERSION, 1);
     }
 
     #[test]

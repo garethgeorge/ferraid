@@ -18,7 +18,8 @@ use crate::disk::gpt::{
 use crate::disk::identity_bind::guid_eq;
 use crate::disk::preflight::{FerraidMetaKind, probe_sealed_config_or_intent};
 
-async fn zero_ab_header_pages<D: BlockDev>(
+/// Zero the two A/B header pages (`[0..CONFIG_MIN_BYTES)`) on `dev` and flush.
+pub async fn zero_ab_header_pages<D: BlockDev>(
     dev: &D,
     zero_page: &AlignedBuf,
 ) -> Result<(), DevError> {

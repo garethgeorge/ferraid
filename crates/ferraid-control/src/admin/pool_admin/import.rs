@@ -9,7 +9,7 @@ use ferraid_core::meta::{
     ArrayMeta, ConfigPlacement, Guid, MemberRole, MemberState, MetaPartUuid, PoolGuid, PoolName,
 };
 use ferraid_datapath::disk::assemble::{
-    AssembleError, find_missing_ok_members_in_selected, phase1_lockless_consensus,
+    AssembleError, find_missing_active_members_in_selected, phase1_lockless_consensus,
 };
 use ferraid_datapath::disk::device::{
     DeviceKey, ReadWrite, open_exclusive_backing, open_inspect_backing,
@@ -154,7 +154,7 @@ fn select_import_pool(op: &ImportPoolOp<'_>) -> Result<ImportSelection> {
         op.allow_missing_disks,
     )?;
     if !op.allow_missing_disks {
-        let missing = find_missing_ok_members_in_selected(&selected, &meta, op.scan, true);
+        let missing = find_missing_active_members_in_selected(&selected, &meta, op.scan, true);
         if !missing.is_empty() {
             return Err(AssembleError::MissingMembers {
                 pool: meta.array_name.to_string(),

@@ -205,15 +205,18 @@ impl<D: BlockDev> ArrayCore<D> {
             RecoverBudget::Regions(n) | RecoverBudget::Bytes(n) => n > 0,
         };
 
-        // First call: snapshot the dirty union as the (dense) work list (or
-        // take the clean-shutdown fast path). Subsequent calls reuse the
-        // retained `N + P` sweep buffers under `SweepSlot`'s `step_lock`.
+        // First call: snapshot the strictly-healthy dirty union as the (dense)
+        // work list (or take the clean-shutdown fast path). `Rebuilding` parity
+        // members (such as newly added `Syncing` parity disks) carry all-dirty
+        // logs and are populated online by background `SyncParity`, so they must
+        // never trigger a blocking boot-time full-array recovery; any genuinely
+        // dirty region from healthy parity still writes to `join_writable_parity`.
         let Some((mut step, (mut in_progress, mut report))) = self
             .recover_state
             .begin_or_try_init(
                 || {
-                    let dirty = self.dirty_region_union();
-                    let all_clean = self.writable_parity().all(|p| p.was_clean_shutdown());
+                    let dirty = self.healthy_dirty_region_union();
+                    let all_clean = self.healthy_parity().all(|p| p.was_clean_shutdown());
                     if all_clean && dirty.is_empty() {
                         return None;
                     }

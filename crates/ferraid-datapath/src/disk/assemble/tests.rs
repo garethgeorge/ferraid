@@ -2094,12 +2094,14 @@ enum AssembleScenarioHint {
 #[test]
 fn sim_assemble_for_daemon_and_resume_candidates() {
     use super::resume::collect_resume_candidates;
+    use crate::disk::checkpoints::{checkpoints_path, read_checkpoints, write_checkpoints};
     use crate::disk::device::{ReadWrite, open_exclusive_backing};
     use crate::disk::probe::probe_disks;
-    use crate::disk::rebuild_state::{read_rebuild_state, rebuild_state_path, write_rebuild_state};
     use crate::disk::select::PoolSelectError;
+    use ferraid_core::checkpoints::{
+        ResumeDecision, TaskCheckpoint, TaskCheckpoints, TaskKind, compute_resume_plan,
+    };
     use ferraid_core::config_store::ConfigStoreError;
-    use ferraid_core::rebuild_state::{RebuildResumeDecision, RebuildState, compute_resume_plan};
     use rand::Rng;
     use rand_chacha::ChaCha8Rng;
     use rand_chacha::rand_core::SeedableRng;
@@ -2657,7 +2659,7 @@ fn sim_assemble_for_daemon_and_resume_candidates() {
         let mut unlocked_stale_paths: Vec<PathBuf> = Vec::new();
         let mut injected_clone = false;
         let mut cloned_p2_ver: Option<(u64, u64)> = None;
-        let mut written_rebuild_state: Option<(RebuildState, PathBuf)> = None;
+        let mut written_checkpoint: Option<(TaskCheckpoint, PathBuf)> = None;
 
         let active_max_seqno = active_versions.iter().map(|&(s, _)| s).max();
 
@@ -2747,15 +2749,18 @@ fn sim_assemble_for_daemon_and_resume_candidates() {
                 });
             }
 
-            if written_rebuild_state.is_none()
+            if written_checkpoint.is_none()
                 && let Some(fi) = mark_failed_idx
                 && active_max_seqno == Some(latest_seqno)
             {
                 let old_m = &meta_by_seq[&latest_seqno].members[fi];
-                let rstate = RebuildState {
-                    array_guid: pool_guid,
-                    member_role: old_m.role(),
+                let entry = TaskCheckpoint {
+                    task_kind: match old_m.role() {
+                        MemberRole::Data => TaskKind::RebuildData,
+                        MemberRole::Parity => TaskKind::RebuildParity,
+                    },
                     clean_pause: rng.random_bool(0.5),
+                    phase: 0,
                     old_part_uuid: old_m.part_uuid,
                     new_part_uuid: PayloadPartUuid::try_from(spare_payload_uuids[0]).unwrap(),
                     new_meta_part_uuid: spare_meta_uuid.map(|u| MetaPartUuid::try_from(u).unwrap()),
@@ -2763,16 +2768,20 @@ fn sim_assemble_for_daemon_and_resume_candidates() {
                     cursor_bytes: rng.random_range(1..=128u64) * 4096,
                     parity_epoch: old_m.parity_epoch(),
                 };
-                written_rebuild_state = Some((rstate, canon_spare));
+                written_checkpoint = Some((entry, canon_spare));
             }
 
             spare_paths.push(spare_path);
         }
 
         let intent_dir = tmp.path().join("intent");
-        if let Some((ref rstate, _)) = written_rebuild_state {
-            let rpath = rebuild_state_path(&intent_dir, &pool_guid.to_hex());
-            write_rebuild_state(&rpath, rstate).unwrap();
+        if let Some((ref entry, _)) = written_checkpoint {
+            let cpath = checkpoints_path(&intent_dir, &pool_guid.to_hex());
+            let doc = TaskCheckpoints {
+                array_guid: pool_guid,
+                entries: vec![entry.clone()],
+            };
+            write_checkpoints(&cpath, &doc).unwrap();
         }
 
         let mut devices: Vec<PathBuf> = members_fx
@@ -3031,7 +3040,7 @@ fn sim_assemble_for_daemon_and_resume_candidates() {
                 assert!(md.meta_dev.is_none());
                 assert!(md.path.as_os_str().is_empty());
                 assert_eq!(md.payload_len, expected_absent_len);
-                assert_eq!(md.absent_ok, exp_m.state == MemberState::Ok);
+                assert_eq!(md.absent_ok, exp_m.state.is_active());
             } else {
                 assert!(md.dev.is_some());
                 assert!(!md.absent_ok);
@@ -3130,17 +3139,20 @@ fn sim_assemble_for_daemon_and_resume_candidates() {
             if !asm.resume_candidates.is_empty() {
                 resume_candidates_verified += asm.resume_candidates.len();
             }
-            if let Some((ref expected_rstate, ref expected_spare_path)) = written_rebuild_state {
-                let rpath = rebuild_state_path(&asm.intent_log_dir, &pool_guid.to_hex());
-                let loaded = read_rebuild_state(&rpath)
+            if let Some((ref expected_entry, ref expected_spare_path)) = written_checkpoint {
+                let cpath = checkpoints_path(&asm.intent_log_dir, &pool_guid.to_hex());
+                let doc = read_checkpoints(&cpath)
                     .unwrap()
-                    .expect("rebuild.state present");
-                assert_eq!(&loaded, expected_rstate);
+                    .expect("checkpoints.state present");
+                assert_eq!(doc.array_guid, pool_guid);
+                assert_eq!(doc.entries.len(), 1);
+                let loaded = &doc.entries[0];
+                assert_eq!(loaded, expected_entry);
                 let matched = asm
                     .resume_candidates
                     .iter()
                     .find(|c| c.part_uuid == Some(loaded.new_part_uuid.as_guid()))
-                    .expect("rebuild.state spare must be present in resume_candidates");
+                    .expect("checkpoints.state spare must be present in resume_candidates");
                 assert_eq!(
                     std::fs::canonicalize(&matched.spare_path).unwrap(),
                     *expected_spare_path
@@ -3157,20 +3169,20 @@ fn sim_assemble_for_daemon_and_resume_candidates() {
                     .unwrap();
                 let dirty_probe = [0u64];
                 let decision = compute_resume_plan(
-                    &loaded,
+                    loaded,
                     old_m.role(),
-                    old_m.state == MemberState::Failed,
+                    old_m.state,
                     old_m.parity_epoch(),
                     Some(&dirty_probe),
                     asm.meta.region_size,
                 );
                 let expected_decision = if !loaded.clean_pause {
-                    RebuildResumeDecision::RecomputeRegionsThenResume {
+                    ResumeDecision::RecomputeRegionsThenResume {
                         regions: vec![0],
                         cursor_bytes: loaded.cursor_bytes,
                     }
                 } else {
-                    RebuildResumeDecision::ResumeAt(loaded.cursor_bytes)
+                    ResumeDecision::ResumeAt(loaded.cursor_bytes)
                 };
                 assert_eq!(decision, expected_decision);
                 rebuild_state_resumes_verified += 1;

@@ -774,7 +774,7 @@ fn intent_log_parity_epoch_roundtrip_v1_compat_and_mismatch() {
         };
         let bad_ver_hdr = IntentHeaderPage {
             magic: FORMAT_MAGIC,
-            format_version: 1u32.into(),
+            format_version: (FORMAT_VERSION + 1).into(),
             ..bad_magic_hdr
         };
         drive(&mut ex, async move {

@@ -81,7 +81,7 @@ pub fn host_config_path_for_pool(host_config_dir: Option<&Path>, pool_guid: Guid
     host_config_path(&resolve_host_config_dir(host_config_dir).join(pool_guid.to_hex()))
 }
 
-/// Effective root directory for daemon-owned intent files and `rebuild.state`.
+/// Effective root directory for daemon-owned intent files and `checkpoints.state`.
 /// Uses `override_dir` when supplied, otherwise falls back to
 /// `resolve_host_config_dir(host_config_dir)`.
 pub fn effective_intent_dir(

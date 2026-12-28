@@ -796,7 +796,21 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
         let mut max_observed_seqno = adopted.seqno;
         for p in &probed {
             if is_retired_disk(p.id) {
-                if let Some(d) = p.doc() {
+                let is_pending_promotion = matches!(
+                    p.id,
+                    ReplicaId::Disk(mpu)
+                        if adopted.meta.members.iter().any(|m| {
+                            m.meta_part_uuid == Some(mpu)
+                                && matches!(m.state, MemberState::Clearing | MemberState::Syncing)
+                        })
+                );
+                if is_pending_promotion && p.doc().is_none() {
+                    log::debug!(
+                        "ignoring blank config replica {} on clearing/syncing member (seqno {})",
+                        p.id,
+                        adopted.seqno
+                    );
+                } else if let Some(d) = p.doc() {
                     log::warn!(
                         "ignoring stale/retired disk config replica {} (seqno {}, not in active Ok members of seqno {})",
                         p.id,

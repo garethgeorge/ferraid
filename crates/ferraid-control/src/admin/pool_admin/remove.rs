@@ -4,15 +4,13 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail, ensure};
 use ferraid_core::layout::ArrayLayout;
 use ferraid_core::meta::{ConfigPlacement, MemberMeta, MemberRole, MemberState, PartUuid};
+use ferraid_datapath::disk::checkpoints::{checkpoints_path, remove_checkpoint_for_member};
 use ferraid_datapath::disk::device::{AnyExclusiveBacking, DeviceKey, ExclusiveBacking, ReadWrite};
 use ferraid_datapath::disk::host_config::pool_intent_path;
 use ferraid_datapath::disk::member_format::{WipeScope, wipe_member_slices_locked};
 use ferraid_datapath::disk::planner::{FingerprintTarget, fingerprint_plan};
 #[cfg(any(test, feature = "test-utils"))]
 use ferraid_datapath::disk::probe::ScanConfig;
-use ferraid_datapath::disk::rebuild_state::{
-    read_rebuild_state, rebuild_state_path, remove_rebuild_state,
-};
 use ferraid_proto::rpc::{ActionPlan, ConfirmFlags, PlanImpact};
 
 use crate::admin::op::{LocalPoolTarget, OfflineOp, PoolView, verify_expected_plan};
@@ -88,12 +86,21 @@ fn plan_remove(
         .members_of(MemberRole::Data)
         .filter(|m| m.part_uuid != target.part_uuid)
         .count();
+    let non_clearing_data_after = view
+        .meta
+        .members_of(MemberRole::Data)
+        .filter(|m| m.part_uuid != target.part_uuid && m.state != MemberState::Clearing)
+        .count();
     let parity_after = view
         .meta
         .members_of(MemberRole::Parity)
         .filter(|m| m.part_uuid != target.part_uuid)
         .count();
     ensure!(data_after >= 1, "cannot remove the last data member");
+    ensure!(
+        non_clearing_data_after >= 1,
+        "cannot remove the last non-clearing data member"
+    );
     ensure!(parity_after >= 1, "cannot remove the last parity member");
 
     view.require_ok_members_present(Some(target.part_uuid.as_guid()))?;
@@ -309,8 +316,16 @@ fn remove_disk_with_wiper(
 
     let target_uuid = target.part_uuid;
     let pool_guid = lp.meta.array_guid.as_guid();
+    let pool_guid_typed = lp.meta.array_guid;
     let pool_id = lp.meta.array_guid.to_hex();
     let config_placement = lp.meta.config_placement;
+    let removed_is_data = target.role() == MemberRole::Data;
+    if removed_is_data {
+        lp.meta
+            .clone()
+            .bump_syncing_parity_epochs()
+            .context("bump syncing parity epochs before data removal")?;
+    }
     let (seqno, _) = sync_and_commit_offline_update(
         lp,
         Some(target.part_uuid),
@@ -318,33 +333,29 @@ fn remove_disk_with_wiper(
         "commit config update",
         |m| {
             m.members.retain(|mm| mm.part_uuid != target_uuid);
+            if removed_is_data {
+                // Removing a data disk changes array geometry; fence any
+                // surviving `Syncing` parity checkpoint so it restarts from 0.
+                m.bump_syncing_parity_epochs()
+                    .expect("pre-checked syncing parity epoch bump");
+            }
         },
     )?;
 
-    // Run local rebuild.state / host intent cleanup unconditionally after commit
-    // so a post-commit wipe error never skips cleanup or loses `RemoveReport`.
+    // Run local checkpoints.state / host intent cleanup unconditionally after
+    // commit so a post-commit wipe error never skips cleanup or loses
+    // `RemoveReport`.
     let intent_dir = op
         .opts
         .intent_log_dir
         .clone()
         .unwrap_or_else(|| lp.intent_log_dir.clone());
-    let rstate_path = rebuild_state_path(&intent_dir, &pool_id);
-    match read_rebuild_state(&rstate_path) {
-        Ok(Some(rstate)) if target.part_uuid == rstate.old_part_uuid => {
-            if let Err(e) = remove_rebuild_state(&rstate_path) {
-                log::warn!(
-                    "could not remove obsolete rebuild state {}: {e}",
-                    rstate_path.display()
-                );
-            }
-        }
-        Ok(_) => {}
-        Err(e) => {
-            log::warn!(
-                "could not read rebuild state {}: {e}",
-                rstate_path.display()
-            );
-        }
+    let cpath = checkpoints_path(&intent_dir, &pool_id);
+    if let Err(e) = remove_checkpoint_for_member(&cpath, pool_guid_typed, target.part_uuid) {
+        log::warn!(
+            "could not update checkpoints state {}: {e}",
+            cpath.display()
+        );
     }
 
     if target.role() == MemberRole::Parity && target.intent_part_uuid().is_none() {

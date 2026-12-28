@@ -16,6 +16,7 @@ use ferraid_core::meta::{
 };
 use ferraid_core::parity::DataSlot;
 use ferraid_datapath::disk::assemble::AssembleError;
+use ferraid_datapath::disk::checkpoints::checkpoints_path;
 use ferraid_datapath::disk::device::{ReadWrite, open_exclusive_backing};
 use ferraid_datapath::disk::host_config::pool_intent_path;
 use ferraid_datapath::disk::host_config::{
@@ -23,7 +24,6 @@ use ferraid_datapath::disk::host_config::{
 };
 use ferraid_datapath::disk::member_format::{find_member_gpt_layout, open_parity_intent};
 use ferraid_datapath::disk::probe::ScanConfig;
-use ferraid_datapath::disk::rebuild_state::rebuild_state_path;
 use ferraid_datapath::disk::select::{PoolLocality, classify_pool_locality};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -1732,21 +1732,24 @@ fn remove_post_commit_wipe_error_preserves_report_and_runs_cleanup() {
     let ipath = pool_intent_path(&intent_dir, &pool_id, &p1_guid.to_hex());
     assert!(ipath.exists(), "host intent file for parity-1 must exist");
 
-    let rstate_path = rebuild_state_path(&intent_dir, &pool_id);
-    let rstate = ferraid_core::rebuild_state::RebuildState {
+    let rstate_path = checkpoints_path(&intent_dir, &pool_id);
+    let rstate = ferraid_core::checkpoints::TaskCheckpoints {
         array_guid: PoolGuid::try_new(created.array_guid).unwrap(),
-        member_role: MemberRole::Parity,
-        clean_pause: false,
-        old_part_uuid: PayloadPartUuid::try_new(p1_guid).unwrap(),
-        new_part_uuid: PayloadPartUuid::from_bytes([0x56; 16]).unwrap(),
-        new_meta_part_uuid: Some(MetaPartUuid::from_bytes([0x78; 16]).unwrap()),
-        new_intent_part_uuid: Some(
-            ferraid_core::meta::IntentPartUuid::from_bytes([0x9a; 16]).unwrap(),
-        ),
-        cursor_bytes: 7 * 4096,
-        parity_epoch: 0,
+        entries: vec![ferraid_core::checkpoints::TaskCheckpoint {
+            task_kind: ferraid_core::checkpoints::TaskKind::RebuildParity,
+            clean_pause: false,
+            phase: 0,
+            old_part_uuid: PayloadPartUuid::try_new(p1_guid).unwrap(),
+            new_part_uuid: PayloadPartUuid::from_bytes([0x56; 16]).unwrap(),
+            new_meta_part_uuid: Some(MetaPartUuid::from_bytes([0x78; 16]).unwrap()),
+            new_intent_part_uuid: Some(
+                ferraid_core::meta::IntentPartUuid::from_bytes([0x9a; 16]).unwrap(),
+            ),
+            cursor_bytes: 7 * 4096,
+            parity_epoch: 0,
+        }],
     };
-    ferraid_datapath::disk::rebuild_state::write_rebuild_state(&rstate_path, &rstate).unwrap();
+    ferraid_datapath::disk::checkpoints::write_checkpoints(&rstate_path, &rstate).unwrap();
     assert!(rstate_path.exists());
 
     let scan = ScanConfig::only_dir(dir.path());
@@ -1791,7 +1794,7 @@ fn remove_post_commit_wipe_error_preserves_report_and_runs_cleanup() {
     );
     assert!(
         !rstate_path.exists(),
-        "rebuild.state cleanup must run despite post-commit wipe error"
+        "checkpoints.state cleanup must run despite post-commit wipe error"
     );
     assert!(
         !ipath.exists(),
@@ -4409,4 +4412,189 @@ fn disk_add_non_blank_warns_destructive_and_adopt_requires_parity_invalidation_g
         Sha256::digest(std::fs::read(&d_gpt).unwrap()).as_slice(),
         &d_gpt_sha_before
     );
+}
+
+#[test]
+fn add_parity_commits_syncing_with_blank_p2_checks_cover_and_removes_zero_resync() {
+    use ferraid_core::checkpoints::{TaskCheckpoint, TaskCheckpoints, TaskKind};
+    use ferraid_core::format::config_page::{
+        CONFIG_MIN_BYTES, SlotInspectStatus, inspect_config_device,
+    };
+    use ferraid_datapath::disk::checkpoints::{read_checkpoints, write_checkpoints};
+    use ferraid_datapath::disk::member_format::find_member_gpt_layout;
+    use std::os::unix::fs::FileExt;
+
+    let dir = tempdir();
+    let pools_dir = dir.path().join("pools");
+    let run_dir = dir.path().join("run");
+    let d0 = dir.path().join("d0.img");
+    let p0 = dir.path().join("p0.img");
+    let p1 = dir.path().join("p1.img");
+    let d1_too_big = dir.path().join("d1_big.img");
+    make_disk(&d0, 12 << 20);
+    make_disk(&p0, 20 << 20);
+    // p1 is 12 MiB (enough for d0, NOT enough for 18 MiB d1_too_big!).
+    make_disk(&p1, 12 << 20);
+    make_disk(&d1_too_big, 18 << 20);
+    // Fill p1 completely with non-zero bytes so `--force` proves Partition 2 is
+    // explicitly zeroed rather than inheriting stale garbage bytes.
+    {
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&p1)
+            .unwrap();
+        let junk = vec![0xCCu8; 1 << 20];
+        for mb in 0..12u64 {
+            f.write_all_at(&junk, mb << 20).unwrap();
+        }
+        f.sync_data().unwrap();
+    }
+
+    let created = create_pool_in(
+        "syncadd",
+        std::slice::from_ref(&d0),
+        std::slice::from_ref(&p0),
+        ConfigPlacement::OnDisk,
+        DataInitMode::Fresh,
+        &pools_dir,
+    );
+    let scan = ScanConfig::only_dir(dir.path());
+    let rep_q = add_disks_with_options(
+        "syncadd",
+        &scan,
+        &[],
+        std::slice::from_ref(&p1),
+        &AddOptions {
+            force: true,
+            host_config_dir: Some(pools_dir.clone()),
+            run_dir: Some(run_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rep_q.parity_resync_kind, AddParityResyncKind::NewParityOnly);
+    assert_eq!(rep_q.parity_marked, 0);
+    assert_eq!(rep_q.new_parity_initialized, 1);
+
+    // 1. Committed config has parity-1 in `MemberState::Syncing`, NOT in ConfigMirror,
+    //    and its GPT Partition 2 first 8 KiB are strictly all-zero (`Blank`).
+    let lp = open_pool_in("syncadd", &scan, Some(&pools_dir)).unwrap();
+    let p1_m = lp
+        .meta
+        .members
+        .iter()
+        .find(|m| m.label() == "parity-1")
+        .expect("parity-1 committed");
+    assert_eq!(p1_m.state, MemberState::Syncing);
+    assert!(p1_m.meta_part_uuid.is_some());
+    // ConfigMirror has ONLY Ok replicas: d0 + p0 + host = 3 (NOT p1!).
+    assert_eq!(lp.mirror.total_replicas(), 3);
+    let p1_pu = p1_m.part_uuid;
+    drop(lp);
+
+    let lay = find_member_gpt_layout(&p1).unwrap().unwrap();
+    let p2_dev = FileDev::open(&p1, false)
+        .unwrap()
+        .slice(lay.meta_start.unwrap(), lay.meta_len.unwrap())
+        .unwrap();
+    let insp = smol::block_on(inspect_config_device(&p2_dev)).unwrap();
+    assert!(matches!(insp.slots[0], SlotInspectStatus::Blank));
+    assert!(matches!(insp.slots[1], SlotInspectStatus::Blank));
+    let mut raw_p2 = vec![0xFFu8; CONFIG_MIN_BYTES as usize];
+    std::fs::File::open(&p1)
+        .unwrap()
+        .read_exact_at(&mut raw_p2, lay.meta_start.unwrap())
+        .unwrap();
+    assert!(
+        raw_p2.iter().all(|&b| b == 0),
+        "syncing parity GPT Partition 2 must be zeroed over CONFIG_MIN_BYTES"
+    );
+
+    // 2. `compute_and_check_add_parity_cover` enforces `usable_bytes >= parity_cover`
+    //    against `MemberState::Syncing` parity-1 when adding a larger data disk.
+    let err_small = add_disks_with_options(
+        "syncadd",
+        &scan,
+        std::slice::from_ref(&d1_too_big),
+        &[],
+        &AddOptions {
+            host_config_dir: Some(pools_dir.clone()),
+            run_dir: Some(run_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .err()
+    .expect("adding data disk larger than Syncing parity-1 must fail");
+    assert!(
+        format!("{err_small:#}").contains("parity-1")
+            && format!("{err_small:#}").contains("too small"),
+        "unexpected cover error: {err_small:#}"
+    );
+
+    // 3. `disk remove` of `Syncing` parity-1 succeeds with zero resync, removes ONLY
+    //    parity-1's checkpoint entry (preserving sibling), and removes its host intent.
+    let pool_id = created.array_guid.to_hex();
+    let pool_guid = PoolGuid::try_new(created.array_guid).unwrap();
+    let cp_path = checkpoints_path(&pools_dir, &pool_id);
+    let sibling_pu = PayloadPartUuid::from_bytes([0x99; 16]).unwrap();
+    write_checkpoints(
+        &cp_path,
+        &TaskCheckpoints {
+            array_guid: pool_guid,
+            entries: vec![
+                TaskCheckpoint {
+                    task_kind: TaskKind::SyncParity,
+                    clean_pause: true,
+                    phase: 0,
+                    old_part_uuid: p1_pu,
+                    new_part_uuid: p1_pu,
+                    new_meta_part_uuid: None,
+                    new_intent_part_uuid: None,
+                    cursor_bytes: 64 << 10,
+                    parity_epoch: 0,
+                },
+                TaskCheckpoint {
+                    task_kind: TaskKind::SyncParity,
+                    clean_pause: false,
+                    phase: 0,
+                    old_part_uuid: sibling_pu,
+                    new_part_uuid: sibling_pu,
+                    new_meta_part_uuid: None,
+                    new_intent_part_uuid: None,
+                    cursor_bytes: 32 << 10,
+                    parity_epoch: 0,
+                },
+            ],
+        },
+    )
+    .unwrap();
+    let p1_intent = pool_intent_path(&pools_dir, &pool_id, &p1_pu.to_hex());
+    assert!(p1_intent.exists());
+
+    let rem = remove_disk_with_options(
+        "syncadd",
+        &scan,
+        "parity-1",
+        &RemoveOptions {
+            host_config_dir: Some(pools_dir.clone()),
+            run_dir: Some(run_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        !rem.parity_resync,
+        "removing Syncing parity requires zero resync"
+    );
+    assert_eq!(rem.removed.state, MemberState::Syncing);
+    assert!(
+        !p1_intent.exists(),
+        "host intent file for removed Syncing parity must be removed"
+    );
+    let remaining_cp = read_checkpoints(&cp_path)
+        .unwrap()
+        .expect("sibling entry must keep checkpoints.state alive");
+    assert_eq!(remaining_cp.entries.len(), 1);
+    assert_eq!(remaining_cp.entries[0].old_part_uuid, sibling_pu);
 }

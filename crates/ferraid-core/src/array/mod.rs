@@ -80,6 +80,10 @@ pub(super) enum ReconstructNeed {
     /// non-healthy parity disk (used by degraded reads and single-disk
     /// rebuild). Unneeded healthy parity disks are neither read nor re-encoded.
     Single(DiskRef),
+    /// Reconstruct all missing data shards plus every non-healthy parity disk
+    /// whose role-local index `j` has bit `(1 << j)` set in `mask` (used by
+    /// single-pass parallel `SyncParity` across up to `MAX_PARITY` parities).
+    ParityMask(u8),
 }
 
 /// Per-parity read state tracked across fallback rounds in
@@ -473,6 +477,15 @@ pub enum ParityMemberInit<D: BlockDev> {
         dev: D,
         intent: IntentLog<D>,
     },
+    /// Newly added parity disk (`MemberState::Syncing`) being populated online
+    /// from ground-truth data (starts in [`DiskHealth::Rebuilding`] with
+    /// `metrics.failed == 0` and `install_gen == 0`; accepts live parity writes
+    /// and intent marks, but is never read for reconstruction until promoted).
+    Syncing {
+        kind: ParityKind,
+        dev: D,
+        intent: IntentLog<D>,
+    },
     /// Already-failed parity disk (starts in [`DiskHealth::Failed`] with
     /// `metrics.failed == 1`, zero backing device or intent log handle).
     Failed {
@@ -494,16 +507,17 @@ impl<D: BlockDev> ParityMemberInit<D> {
     /// Configured parity syndrome kind (`P`, `Q`, or `R`).
     pub fn kind(&self) -> ParityKind {
         match self {
-            Self::Healthy { kind, .. } | Self::Failed { kind, .. } | Self::Absent { kind, .. } => {
-                *kind
-            }
+            Self::Healthy { kind, .. }
+            | Self::Syncing { kind, .. }
+            | Self::Failed { kind, .. }
+            | Self::Absent { kind, .. } => *kind,
         }
     }
 
     /// Logical byte length of this parity member.
     pub fn len_bytes(&self) -> u64 {
         match self {
-            Self::Healthy { dev, .. } => dev.len_bytes(),
+            Self::Healthy { dev, .. } | Self::Syncing { dev, .. } => dev.len_bytes(),
             Self::Failed { len_bytes, .. } | Self::Absent { len_bytes, .. } => *len_bytes,
         }
     }
@@ -511,7 +525,7 @@ impl<D: BlockDev> ParityMemberInit<D> {
     /// Member logical I/O alignment in bytes.
     pub fn io_align(&self) -> u32 {
         match self {
-            Self::Healthy { dev, .. } => dev.io_align(),
+            Self::Healthy { dev, .. } | Self::Syncing { dev, .. } => dev.io_align(),
             Self::Failed { io_align, .. } | Self::Absent { io_align, .. } => *io_align,
         }
     }
@@ -670,7 +684,10 @@ impl<D: BlockDev> ArrayCore<D> {
                 (
                     m.len_bytes(),
                     m.io_align(),
-                    matches!(m, ParityMemberInit::Healthy { .. }),
+                    matches!(
+                        m,
+                        ParityMemberInit::Healthy { .. } | ParityMemberInit::Syncing { .. }
+                    ),
                 )
             }))
         {
@@ -711,7 +728,9 @@ impl<D: BlockDev> ArrayCore<D> {
 
         let min_regions = parity_cover.div_ceil(layout.region_size());
         for p in &parity_members {
-            if let ParityMemberInit::Healthy { intent, .. } = p {
+            if let ParityMemberInit::Healthy { intent, .. }
+            | ParityMemberInit::Syncing { intent, .. } = p
+            {
                 if intent.params().region_size() != layout.region_size() {
                     return Err(ArrayError::Geometry("intent log region size != layout"));
                 }
@@ -756,6 +775,9 @@ impl<D: BlockDev> ArrayCore<D> {
                 let mgr = match init {
                     ParityMemberInit::Healthy { kind, dev, intent } => {
                         ParityDiskManager::new_healthy(id, kind, dev, intent)
+                    }
+                    ParityMemberInit::Syncing { kind, dev, intent } => {
+                        ParityDiskManager::new_rebuilding(id, kind, dev, intent)
                     }
                     ParityMemberInit::Failed {
                         kind,
@@ -969,11 +991,12 @@ impl<D: BlockDev> ArrayCore<D> {
             .filter(|p| p.healthy() && !p.intent_degraded())
     }
 
-    /// Regions dirty on ANY strictly-healthy parity member's log (used by
-    /// `clear_idle` so a `Rebuilding` parity disk's all-dirty bitmap neither
-    /// gets cleared nor triggers useless flush passes).
-    #[cfg_attr(feature = "canary-rebuilding-parity-clear", allow(dead_code))]
-    fn healthy_dirty_region_union(&self) -> Bitset {
+    /// Regions dirty on ANY strictly-healthy parity member's log (excludes
+    /// `Rebuilding` parity disks and `intent_degraded` logs; used by boot
+    /// recovery, `boot_dirty_regions`, `--read-only` warnings, and `clear_idle`
+    /// so a `Rebuilding`/`Syncing` parity disk's all-dirty bitmap never blocks
+    /// boot recovery or triggers useless clear passes).
+    pub fn healthy_dirty_region_union(&self) -> Bitset {
         let max_rc = self
             .healthy_parity()
             .map(|p| p.region_count())
@@ -2698,12 +2721,24 @@ impl<D: BlockDev> ArrayCore<D> {
                 reconstructed_count += 1;
             }
         }
-        if let ReconstructNeed::Single(DiskRef::Parity(target_j)) = need {
-            let j = target_j as usize;
-            if j < p && parity_state[j] == ParityReadState::Unavailable {
-                parity_bufs[j].as_buf_mut().set_len(span);
-                reconstructed[n + j] = true;
-                reconstructed_count += 1;
+        match need {
+            ReconstructNeed::DataOnly | ReconstructNeed::Single(DiskRef::Data(_)) => {}
+            ReconstructNeed::Single(DiskRef::Parity(target_j)) => {
+                let j = target_j as usize;
+                if j < p && parity_state[j] == ParityReadState::Unavailable {
+                    parity_bufs[j].as_buf_mut().set_len(span);
+                    reconstructed[n + j] = true;
+                    reconstructed_count += 1;
+                }
+            }
+            ReconstructNeed::ParityMask(mask) => {
+                for j in 0..p {
+                    if (mask & (1u8 << j)) != 0 && parity_state[j] == ParityReadState::Unavailable {
+                        parity_bufs[j].as_buf_mut().set_len(span);
+                        reconstructed[n + j] = true;
+                        reconstructed_count += 1;
+                    }
+                }
             }
         }
         if reconstructed_count == 0 {

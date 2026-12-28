@@ -18,7 +18,7 @@ use super::backing_store::BackingStore;
 use super::phase1::{
     check_pool_locality, reject_standalone_meta_partition_leaf, resolve_partition_leaf_for_member,
 };
-use super::{AssembleError, OpenPoolOptions, collect_missing_ok_members};
+use super::{AssembleError, OpenPoolOptions, collect_missing_active_members};
 use crate::disk::device::{AccessMode, DeviceKey};
 use crate::disk::fs_atomic::CreatedPathsGuard;
 use crate::disk::gpt::FERRAID_META_TYPE_GUID;
@@ -326,10 +326,12 @@ fn resolve_active_recovery_members(
     let mut required = Vec::new();
     let mut present_guids: BTreeSet<Guid> = BTreeSet::new();
     for m in &accepted_meta.members {
-        if m.state != MemberState::Ok {
+        if !m.state.is_active() {
             continue;
         }
-        if let Some(mpu) = m.meta_part_uuid {
+        if m.state == MemberState::Ok
+            && let Some(mpu) = m.meta_part_uuid
+        {
             if let Some(slice) = find_probed_slice_by_meta_uuid(selected, mpu)? {
                 reject_standalone_meta_partition_leaf(&selected.disks, slice)?;
                 required.push((mpu, slice.clone()));
@@ -343,7 +345,7 @@ fn resolve_active_recovery_members(
     }
 
     if !opts.allow_missing_disks {
-        let missing = collect_missing_ok_members(accepted_meta, &BTreeSet::new(), |g| {
+        let missing = collect_missing_active_members(accepted_meta, &BTreeSet::new(), |g| {
             present_guids.contains(&g)
         });
         if !missing.is_empty() {

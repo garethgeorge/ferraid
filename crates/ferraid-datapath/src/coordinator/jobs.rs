@@ -30,7 +30,10 @@ use ferraid_proto::status::{
     Severity, WindowedRate,
 };
 
-use super::boot::{BootError, BootPhase, BootReadySender, MatchedResumeSpare, RecoveryOutcome};
+use super::boot::{
+    BootError, BootPhase, BootReadySender, MatchedResumeSpare, RecoveryOutcome,
+    SyncParityTargetPlan,
+};
 use super::mailbox::{CoordRpcError, DoorbellWakeFuture, EventfdDoorbell, wake_doorbell};
 use super::peek::PeekHandle;
 use super::{CoordState, Core};
@@ -261,7 +264,9 @@ pub(crate) struct BackgroundJob {
     boot_id: u64,
     job_id: Cell<u64>,
     running: Cell<bool>,
+    default_cancellable: bool,
     cancellable: Cell<bool>,
+    pauseable: Cell<bool>,
     unit_bytes: Cell<u64>,
     snapshot: RefCell<Option<LiveJobSnapshot>>,
     target_disk: RefCell<Option<(String, ferraid_core::meta::Guid)>>,
@@ -439,12 +444,15 @@ impl BackgroundJob {
         started: Option<Instant>,
         unit_bytes: u64,
         cancellable: bool,
+        pauseable: bool,
     ) -> Self {
         Self {
             boot_id,
             job_id: Cell::new(job_id),
             running: Cell::new(running),
+            default_cancellable: cancellable,
             cancellable: Cell::new(cancellable),
+            pauseable: Cell::new(pauseable),
             unit_bytes: Cell::new(unit_bytes),
             snapshot: RefCell::new(snapshot),
             target_disk: RefCell::new(None),
@@ -477,7 +485,16 @@ impl BackgroundJob {
     }
 
     pub(crate) fn new(boot_id: u64, unit_bytes: u64, cancellable: bool) -> Self {
-        Self::new_with(boot_id, 0, false, None, None, unit_bytes, cancellable)
+        Self::new_with(
+            boot_id,
+            0,
+            false,
+            None,
+            None,
+            unit_bytes,
+            cancellable,
+            cancellable,
+        )
     }
 
     /// A job born already running (boot recovery driver).
@@ -495,6 +512,7 @@ impl BackgroundJob {
             Some(initial),
             Some(Instant::now()),
             unit_bytes,
+            cancellable,
             cancellable,
         )
     }
@@ -525,8 +543,16 @@ impl BackgroundJob {
     fn reset_tokens(&self) {
         self.cancelled.set(false);
         self.paused.set(false);
+        self.cancellable.set(self.default_cancellable);
         let _ = self.waker.take();
         let _ = self.target_disk.take();
+    }
+
+    /// Override cancellability for the active run (e.g., `SyncParity` is
+    /// pause/resume-only online while `ReplaceJob` remains cancellable).
+    /// Automatically restored to `default_cancellable` on `abort()` / `clear_active()`.
+    pub(crate) fn set_cancellable(&self, cancellable: bool) {
+        self.cancellable.set(cancellable);
     }
 
     pub(crate) fn set_target_disk(&self, disk: String, guid: ferraid_core::meta::Guid) {
@@ -601,10 +627,7 @@ impl BackgroundJob {
 
     /// Returns `true` if transitioned from running -> paused.
     pub(crate) fn request_pause(&self) -> bool {
-        if !self.running.get()
-            || !self.cancellable.get()
-            || self.paused.get()
-            || self.cancelled.get()
+        if !self.running.get() || !self.pauseable.get() || self.paused.get() || self.cancelled.get()
         {
             return false;
         }
@@ -615,7 +638,7 @@ impl BackgroundJob {
 
     /// Returns `true` if transitioned from paused -> running.
     pub(crate) fn request_resume(&self) -> bool {
-        if !self.running.get() || !self.cancellable.get() || !self.paused.get() {
+        if !self.running.get() || !self.pauseable.get() || !self.paused.get() {
             return false;
         }
         self.paused.set(false);
@@ -1112,12 +1135,13 @@ impl CoordState {
 
     /// Start boot-time dirty-region recovery (or complete immediately in
     /// read-only mode), notifying `ready_tx` and resuming any checkpointed
-    /// rebuild once recovery completes cleanly.
+    /// rebuild or starting online `SyncParity` once recovery completes cleanly.
     pub(super) fn start_boot_recovery(
         self: &Rc<Self>,
         read_only: bool,
         read_only_was_clean: bool,
         resume_rebuild: Option<MatchedResumeSpare>,
+        sync_parity_plans: Vec<SyncParityTargetPlan>,
         ready_tx: BootReadySender,
     ) {
         if read_only {
@@ -1189,7 +1213,12 @@ impl CoordState {
                         ),
                     );
                     if let Some(plan) = resume_rebuild {
+                        if !sync_parity_plans.is_empty() {
+                            *st.pending_sync_parity.borrow_mut() = sync_parity_plans;
+                        }
                         st.start_resumed_rebuild(plan);
+                    } else if !sync_parity_plans.is_empty() {
+                        st.start_sync_parity(sync_parity_plans);
                     }
                     ready_tx.send(Ok(outcome));
                 }

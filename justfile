@@ -85,7 +85,7 @@ fuzz-cov target *args:
 
 # Smoke-sweep all 14 byte targets (pure stable)
 fuzz-smoke parser_runs="10000" sim_runs="2000":
-    for t in fuzz_sealed_page fuzz_config_page fuzz_rebuild_state fuzz_intent_log fuzz_array_meta fuzz_rpc_json fuzz_config_slots fuzz_gpt fuzz_mountinfo; do \
+    for t in fuzz_sealed_page fuzz_config_page fuzz_task_checkpoints fuzz_intent_log fuzz_array_meta fuzz_rpc_json fuzz_config_slots fuzz_gpt fuzz_mountinfo; do \
         just fuzz-target "$t" -r "{{parser_runs}}" || exit 1; \
     done
     for t in fuzz_parity fuzz_config_2pc fuzz_sync_reentrant fuzz_array_core fuzz_assemble; do \
@@ -94,7 +94,7 @@ fuzz-smoke parser_runs="10000" sim_runs="2000":
 
 # Smoke-sweep all 14 byte targets (ASan via RUSTC_BOOTSTRAP=1 + -Zsanitizer=address on stable 1.100.1)
 fuzz-smoke-asan parser_runs="2000" sim_runs="500":
-    for t in fuzz_sealed_page fuzz_config_page fuzz_rebuild_state fuzz_intent_log fuzz_array_meta fuzz_rpc_json fuzz_config_slots fuzz_gpt fuzz_mountinfo; do \
+    for t in fuzz_sealed_page fuzz_config_page fuzz_task_checkpoints fuzz_intent_log fuzz_array_meta fuzz_rpc_json fuzz_config_slots fuzz_gpt fuzz_mountinfo; do \
         just fuzz-asan "$t" -r "{{parser_runs}}" || exit 1; \
     done
     for t in fuzz_parity fuzz_config_2pc fuzz_sync_reentrant fuzz_array_core fuzz_assemble; do \

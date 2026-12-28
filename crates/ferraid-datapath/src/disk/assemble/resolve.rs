@@ -22,7 +22,7 @@ use super::resume::collect_resume_candidates;
 use super::run_phase1_after_hook;
 use super::{
     AssembleError, MemberDisk, MirrorReplicaTag, OfflineDisk, OfflinePool, OpenMode,
-    OpenPoolOptions, PoolAssembly, collect_missing_ok_members,
+    OpenPoolOptions, PoolAssembly, collect_missing_active_members,
 };
 use crate::disk::device::{AccessMode, DeviceKey};
 use crate::disk::fs_atomic::CreatedPathsGuard;
@@ -555,15 +555,32 @@ fn open_pool_locked<L>(
                 }
                 .into());
             }
-            let meta_coord = meta_coord.or_else(|| {
-                any_rep.and_then(|r| {
-                    (r.key == disk.key).then_some(SliceCoord {
-                        key: r.key,
-                        off: r.slice_off,
-                        len: r.slice_len,
-                    })
-                })
-            });
+            // Attach (and TOCTOU-verify) Partition 2 `meta_dev` for non-`Ok`
+            // members (`Clearing`/`Syncing`, whose blank P2 is activated on
+            // promotion via `commit_config_adding_replica`, as well as `Failed`
+            // members for offline `--wipe-metadata`) from `disk.config_slices`.
+            let meta_coord = match meta_coord {
+                Some(c) => Some(c),
+                None => match (m.meta_part_uuid, any_rep) {
+                    (Some(mpu), Some(r)) if r.key == disk.key => {
+                        store.verify_claimed_slice(
+                            r.key,
+                            &r.path,
+                            mpu.into(),
+                            r.slice_off,
+                            r.slice_len,
+                            Some(FERRAID_META_TYPE_GUID),
+                            r.is_whole_container(),
+                        )?;
+                        Some(SliceCoord {
+                            key: r.key,
+                            off: r.slice_off,
+                            len: r.slice_len,
+                        })
+                    }
+                    _ => None,
+                },
+            };
             present.insert(
                 m.part_uuid.as_guid(),
                 ResolvedCoords {
@@ -806,11 +823,11 @@ pub fn assemble_for_daemon(
         |_| Ok(()),
     )?;
 
-    // Check ALL expected `MemberState::Ok` members (data + parity, both
-    // config-bearing and payload-only) before upgrading to UringDev so every
-    // missing disk is reported in a single structured error.
+    // Check ALL expected active (`Ok`, `Clearing`, `Syncing`) members (data +
+    // parity, both config-bearing and payload-only) before upgrading to UringDev
+    // so every missing disk is reported in a single structured error.
     if !opts.allow_missing_disks {
-        let missing = collect_missing_ok_members(&opened.meta, &BTreeSet::new(), |g| {
+        let missing = collect_missing_active_members(&opened.meta, &BTreeSet::new(), |g| {
             opened.present.contains_key(&g)
         });
         if !missing.is_empty() {
@@ -884,14 +901,15 @@ pub fn assemble_for_daemon(
         let mut out = Vec::new();
         for m in opened.meta.members_of(role) {
             match (m.state, opened.present.remove(&m.part_uuid.as_guid())) {
-                (MemberState::Ok, Some(rc)) | (MemberState::Failed, Some(rc)) => {
-                    if m.state == MemberState::Failed {
-                        log::warn!(
-                            "{role_name} member {} ({}) is marked failed; attaching it held failed until replaced",
-                            m.label(),
-                            m.part_uuid
-                        );
-                    }
+                (MemberState::Ok | MemberState::Clearing | MemberState::Syncing, Some(rc)) => {
+                    out.push(build_present_member(m, rc)?);
+                }
+                (MemberState::Failed, Some(rc)) => {
+                    log::warn!(
+                        "{role_name} member {} ({}) is marked failed; attaching it held failed until replaced",
+                        m.label(),
+                        m.part_uuid
+                    );
                     out.push(build_present_member(m, rc)?);
                 }
                 (MemberState::Failed, None) => {
@@ -902,15 +920,16 @@ pub fn assemble_for_daemon(
                     );
                     out.push(absent_member(m, absent_len(m), false));
                 }
-                (MemberState::Ok, None) => {
+                (MemberState::Ok | MemberState::Clearing | MemberState::Syncing, None) => {
                     debug_assert!(
                         opts.allow_missing_disks,
-                        "missing Ok members must be rejected upfront when !allow_missing_disks"
+                        "missing active members must be rejected upfront when !allow_missing_disks"
                     );
                     log::warn!(
-                        "{role_name} member {} ({}) is absent; keeping slot absent held failed",
+                        "{role_name} member {} ({}, state={}) is absent; keeping slot absent held failed",
                         m.label(),
-                        m.part_uuid
+                        m.part_uuid,
+                        m.state
                     );
                     out.push(absent_member(m, absent_len(m), true));
                 }

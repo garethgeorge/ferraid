@@ -12,7 +12,7 @@ use ferraid_core::format::config_page::{
 use ferraid_core::meta::Guid;
 use serde::Serialize;
 
-use crate::disk::assemble::{MissingMember, find_missing_ok_members_in_selected};
+use crate::disk::assemble::{MissingMember, find_missing_active_members_in_selected};
 use crate::disk::device::open_inspect_backing;
 use crate::disk::host_config::{CONFIG_IMG_FILENAME, find_raw_host_config_imgs, host_config_path};
 use crate::disk::probe::{ScanConfig, probe_one_path};
@@ -200,7 +200,7 @@ pub fn resolve_config_replica_locations(
             };
 
             let missing_members =
-                find_missing_ok_members_in_selected(&found, &found.best_meta, scan, true);
+                find_missing_active_members_in_selected(&found, &found.best_meta, scan, true);
 
             // Host `config.img` replica first, then on-disk replicas.
             if let Some(p) = found.host_config_path

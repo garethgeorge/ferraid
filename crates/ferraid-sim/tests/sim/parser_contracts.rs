@@ -10,6 +10,10 @@
 //!    defects) & 4-case `(u64::MAX / MAX-1)` `CounterOverflow` tests
 
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
+use ferraid_core::checkpoints::{
+    ResumeDecision, TaskCheckpoint, TaskCheckpoints, TaskCheckpointsPage, TaskKind,
+    compute_resume_plan,
+};
 use ferraid_core::config_store::{
     ConfigMirror, ConfigStoreError, ReplicaId, read_best, read_both_slots, write_slot,
 };
@@ -29,9 +33,6 @@ use ferraid_core::meta::{
     PayloadPartUuid, PoolGuid, PoolName,
 };
 use ferraid_core::parity::{DataSlot, ParityKind};
-use ferraid_core::rebuild_state::{
-    RebuildResumeDecision, RebuildState, RebuildStatePage, compute_resume_plan,
-};
 use ferraid_proto::rpc::{ArrayEvent, RpcRequest, RpcResponse, WireRequest, WireResponse};
 use ferraid_sim::parser_fuzz::structured::stamp_sealed_trailer;
 use ferraid_sim::testkit::drive;
@@ -80,17 +81,20 @@ fn sample_meta() -> ArrayMeta {
     }
 }
 
-fn sample_rebuild_state() -> RebuildState {
-    RebuildState {
+fn sample_task_checkpoints() -> TaskCheckpoints {
+    TaskCheckpoints {
         array_guid: PoolGuid::try_new(sample_guid(0xAA)).unwrap(),
-        member_role: MemberRole::Data,
-        clean_pause: false,
-        old_part_uuid: PayloadPartUuid::try_new(sample_guid(0x10)).unwrap(),
-        new_part_uuid: PayloadPartUuid::try_new(sample_guid(0x40)).unwrap(),
-        new_meta_part_uuid: Some(MetaPartUuid::try_new(sample_guid(0x41)).unwrap()),
-        new_intent_part_uuid: None,
-        cursor_bytes: 128 * 4096,
-        parity_epoch: 7,
+        entries: vec![TaskCheckpoint {
+            task_kind: TaskKind::RebuildData,
+            clean_pause: false,
+            phase: 0,
+            old_part_uuid: PayloadPartUuid::try_new(sample_guid(0x10)).unwrap(),
+            new_part_uuid: PayloadPartUuid::try_new(sample_guid(0x40)).unwrap(),
+            new_meta_part_uuid: Some(MetaPartUuid::try_new(sample_guid(0x41)).unwrap()),
+            new_intent_part_uuid: None,
+            cursor_bytes: 128 * 4096,
+            parity_epoch: 0,
+        }],
     }
 }
 
@@ -110,7 +114,7 @@ fn sealed_page_and_config_decode_error_matrix() {
     assert!(SealedPage::open::<ConfigPage>(&zeros).is_none());
     assert!(SealedPage::open::<IntentHeaderPage>(&zeros).is_none());
     assert!(SealedPage::open::<IntentBitmapPage>(&zeros).is_none());
-    assert!(SealedPage::open::<RebuildStatePage>(&zeros).is_none());
+    assert!(SealedPage::open::<TaskCheckpointsPage>(&zeros).is_none());
 
     let check = |magic: [u8; 8], version: u32, role: u8, err: ConfigDecodeError, check_rb: bool| {
         let mut p = [0u8; PAGE_SIZE];
@@ -122,8 +126,8 @@ fn sealed_page_and_config_decode_error_matrix() {
         let cp = SealedPage::open::<ConfigPage>(&p).unwrap();
         assert_eq!(cp.decode_and_verify(Some(&guid)), Err(err));
         if check_rb {
-            let rb = SealedPage::open::<RebuildStatePage>(&p).unwrap();
-            assert!(RebuildState::try_from_wire(rb).is_none());
+            let tc = SealedPage::open::<TaskCheckpointsPage>(&p).unwrap();
+            assert!(TaskCheckpoints::try_from_wire(tc).is_none());
         }
     };
 
@@ -134,20 +138,20 @@ fn sealed_page_and_config_decode_error_matrix() {
         ConfigDecodeError::BadMagic,
         true,
     );
-    for bad_ver in [0u32, 1, FORMAT_VERSION + 1, u32::MAX] {
+    for bad_ver in [0u32, FORMAT_VERSION + 1, FORMAT_VERSION + 2, u32::MAX] {
         let err = ConfigDecodeError::UnsupportedFormatVersion(bad_ver);
         check(FORMAT_MAGIC, bad_ver, PageRole::Config as u8, err, true);
     }
     let bad_roles = [
         PageRole::IntentHeader as u8,
         PageRole::IntentBitmap as u8,
-        PageRole::RebuildState as u8,
+        PageRole::TaskCheckpoints as u8,
         0,
         5,
         255,
     ];
     for role in bad_roles {
-        let check_rb = role != PageRole::RebuildState as u8;
+        let check_rb = role != PageRole::TaskCheckpoints as u8;
         check(
             FORMAT_MAGIC,
             FORMAT_VERSION,
@@ -181,22 +185,22 @@ fn rebuild_state_and_inspect_config_slot_status_matrix() {
         }
     }
 
-    let valid_rb = sample_rebuild_state();
-    let valid_rb_page = valid_rb.encode_page();
+    let valid_tc = sample_task_checkpoints();
+    let valid_tc_page = valid_tc.encode_page().unwrap();
     assert_eq!(
-        RebuildState::decode_page(&valid_rb_page),
-        Some(valid_rb.clone())
+        TaskCheckpoints::decode_page(&valid_tc_page),
+        Some(valid_tc.clone())
     );
 
     let cfg_dev = SimDev::new(CONFIG_MIN_BYTES, substream(1, "inspect-matrix-dev"));
-    let mut flipped = valid_rb_page;
+    let mut flipped = valid_tc_page;
     flipped[100] ^= 0x01;
-    assert!(RebuildState::decode_page(&flipped).is_none());
+    assert!(TaskCheckpoints::decode_page(&flipped).is_none());
     let rep = drive(&mut ex, {
         let d = cfg_dev.clone();
         async move {
             write_page_durable(&d, 0, &flipped).await;
-            write_page_durable(&d, PAGE, &valid_rb_page).await;
+            write_page_durable(&d, PAGE, &valid_tc_page).await;
             inspect_config_device(&d).await
         }
     })
@@ -205,21 +209,21 @@ fn rebuild_state_and_inspect_config_slot_status_matrix() {
     assert!(matches!(rep.slots[1], SlotInspectStatus::Invalid { .. }));
 
     for variant in 0..9usize {
-        let mut wire = valid_rb.to_wire();
+        let mut wire = valid_tc.try_to_wire().unwrap();
         match variant {
             0 => wire.magic = *b"BADMAGIC",
             1 => wire.format_version = (FORMAT_VERSION + 1).into(),
             2 => wire.role = PageRole::Config as u8,
-            3 => wire.member_role = 2,
-            4 => wire.member_role = 255,
-            5 => wire.clean_pause = 2,
-            6 => wire.clean_pause = 255,
+            3 => wire.entries[0].task_kind = 5,
+            4 => wire.entries[0].task_kind = 255,
+            5 => wire.entries[0].clean_pause = 2,
+            6 => wire.entries[0].clean_pause = 255,
             7 => wire.array_guid = [0u8; 16],
-            _ => wire.new_part_uuid = [0u8; 16],
+            _ => wire.entries[0].new_part_uuid = [0u8; 16],
         }
         let sealed = SealedPage::seal_to_bytes(&wire);
         assert_eq!(
-            RebuildState::decode_page(&sealed),
+            TaskCheckpoints::decode_page(&sealed),
             None,
             "variant {variant}"
         );
@@ -233,14 +237,14 @@ fn rebuild_state_and_inspect_config_slot_status_matrix() {
     }
 
     for cursor in [0u64, 1 << 62, u64::MAX] {
-        let mut st = valid_rb.clone();
+        let mut st = valid_tc.entries[0].clone();
         st.cursor_bytes = cursor;
-        st.parity_epoch = u64::MAX;
-        st.member_role = MemberRole::Data;
+        st.parity_epoch = 0;
+        st.task_kind = TaskKind::RebuildData;
         let expected_data = if cursor == 0 {
-            RebuildResumeDecision::ResumeAt(0)
+            ResumeDecision::ResumeAt(0)
         } else {
-            RebuildResumeDecision::RecomputeRegionsThenResume {
+            ResumeDecision::RecomputeRegionsThenResume {
                 regions: vec![0, 1],
                 cursor_bytes: cursor,
             }
@@ -249,7 +253,7 @@ fn rebuild_state_and_inspect_config_slot_status_matrix() {
             compute_resume_plan(
                 &st,
                 MemberRole::Data,
-                true,
+                MemberState::Failed,
                 0,
                 Some(&[0, 1, u64::MAX]),
                 16384
@@ -261,18 +265,26 @@ fn rebuild_state_and_inspect_config_slot_status_matrix() {
             compute_resume_plan(
                 &st,
                 MemberRole::Data,
-                true,
+                MemberState::Failed,
                 0,
                 Some(&[0, 1, u64::MAX]),
                 16384
             ),
-            RebuildResumeDecision::ResumeAt(cursor)
+            ResumeDecision::ResumeAt(cursor)
         );
         st.clean_pause = false;
-        st.member_role = MemberRole::Parity;
+        st.task_kind = TaskKind::RebuildParity;
+        st.parity_epoch = u64::MAX;
         assert_eq!(
-            compute_resume_plan(&st, MemberRole::Parity, true, u64::MAX, Some(&[0]), 0),
-            RebuildResumeDecision::RestartFromZero
+            compute_resume_plan(
+                &st,
+                MemberRole::Parity,
+                MemberState::Failed,
+                u64::MAX,
+                Some(&[0]),
+                0
+            ),
+            ResumeDecision::RestartFromZero
         );
     }
 }
@@ -331,7 +343,7 @@ fn intent_log_open_hostile_header_matrix() {
         match variant {
             0 => hdr.magic = *b"BADMAGIC",
             1 => hdr.format_version = 0u32.into(),
-            2 => hdr.format_version = 1u32.into(),
+            2 => hdr.format_version = (FORMAT_VERSION + 2).into(),
             3 => hdr.format_version = (FORMAT_VERSION + 1).into(),
             4 => hdr.role = PageRole::IntentBitmap as u8,
             5 => hdr.role = PageRole::Config as u8,
@@ -368,13 +380,13 @@ fn hostile_array_meta_and_rpc_json_docs() {
         b"".to_vec(), b"{}".to_vec(), b"null".to_vec(), b"[]".to_vec(), b"\xff\xfe\xfd\x00".to_vec(),
         deep_arr.clone(),
         deep_obj.clone(),
-        format!(r#"{{"format_version":2,"array_guid":"{g_arr}","array_name":"{}","region_size":16384,"config_placement":"on_disk","members":[]}}"#, "A".repeat(128 * 1024)).into_bytes(),
-        format!(r#"{{"format_version":2,"array_guid":"{g_arr}","array_name":"bad-cfg","region_size":16384,"config_placement":"on_disk","members":[{{"part_uuid":"{g_d0}","role":"data","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":0,"has_config":true,"meta_part_uuid":"00000000-0000-0000-0000-000000000000","intent_part_uuid":"00000000-0000-0000-0000-000000000000"}},{{"part_uuid":"{g_p0}","role":"parity","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":0,"has_config":true,"meta_part_uuid":"{g_p0_m}","intent_part_uuid":"00000000-0000-0000-0000-000000000000"}}]}}"#).into_bytes(),
-        format!(r#"{{"format_version":2,"array_guid":"{g_arr}","array_name":"bad-data-intent","region_size":16384,"config_placement":"on_disk","members":[{{"part_uuid":"{g_d0}","role":"data","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":1,"has_config":true,"meta_part_uuid":"{g_d0_m}","intent_part_uuid":"{g_p0_m}"}},{{"part_uuid":"{g_p0}","role":"parity","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":0,"has_config":true,"meta_part_uuid":"{g_p0_m}","intent_part_uuid":"00000000-0000-0000-0000-000000000000"}}]}}"#).into_bytes(),
+        format!(r#"{{"format_version":1,"array_guid":"{g_arr}","array_name":"{}","region_size":16384,"config_placement":"on_disk","members":[]}}"#, "A".repeat(128 * 1024)).into_bytes(),
+        format!(r#"{{"format_version":1,"array_guid":"{g_arr}","array_name":"bad-cfg","region_size":16384,"config_placement":"on_disk","members":[{{"part_uuid":"{g_d0}","role":"data","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":0,"has_config":true,"meta_part_uuid":"00000000-0000-0000-0000-000000000000","intent_part_uuid":"00000000-0000-0000-0000-000000000000"}},{{"part_uuid":"{g_p0}","role":"parity","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":0,"has_config":true,"meta_part_uuid":"{g_p0_m}","intent_part_uuid":"00000000-0000-0000-0000-000000000000"}}]}}"#).into_bytes(),
+        format!(r#"{{"format_version":1,"array_guid":"{g_arr}","array_name":"bad-data-intent","region_size":16384,"config_placement":"on_disk","members":[{{"part_uuid":"{g_d0}","role":"data","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":1,"has_config":true,"meta_part_uuid":"{g_d0_m}","intent_part_uuid":"{g_p0_m}"}},{{"part_uuid":"{g_p0}","role":"parity","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":0,"has_config":true,"meta_part_uuid":"{g_p0_m}","intent_part_uuid":"00000000-0000-0000-0000-000000000000"}}]}}"#).into_bytes(),
     ];
     for &ia in &[0u32, 1, 511, 512, 4095, 4096, 65536, u32::MAX] {
         for &rs in &[0u64, 1, 4096, 1 << 63, u64::MAX] {
-            meta_docs.push(format!(r#"{{"format_version":2,"array_guid":"{g_arr}","array_name":"sz","io_align":{ia},"region_size":{rs},"config_placement":"on_disk","members":[{{"part_uuid":"{g_d0}","role":"data","state":"ok","usable_bytes":1048576,"slot":0,"meta_part_uuid":"{g_d0_m}"}},{{"part_uuid":"{g_p0}","role":"parity","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":0,"meta_part_uuid":"{g_p0_m}"}}]}}"#).into_bytes());
+            meta_docs.push(format!(r#"{{"format_version":1,"array_guid":"{g_arr}","array_name":"sz","io_align":{ia},"region_size":{rs},"config_placement":"on_disk","members":[{{"part_uuid":"{g_d0}","role":"data","state":"ok","usable_bytes":1048576,"slot":0,"meta_part_uuid":"{g_d0_m}"}},{{"part_uuid":"{g_p0}","role":"parity","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":0,"meta_part_uuid":"{g_p0_m}"}}]}}"#).into_bytes());
         }
     }
     for doc in &meta_docs {
@@ -435,7 +447,7 @@ fn config_slots_hostile_slot_a_fallback_and_counter_overflow() {
     let expected_errs = [
         ConfigDecodeError::BadMagic,
         ConfigDecodeError::UnsupportedFormatVersion(FORMAT_VERSION + 1),
-        ConfigDecodeError::BadRole(PageRole::RebuildState as u8),
+        ConfigDecodeError::BadRole(PageRole::TaskCheckpoints as u8),
         ConfigDecodeError::NonZeroReserved,
         ConfigDecodeError::ZeroSeqno,
         ConfigDecodeError::ZeroEpoch,
@@ -462,7 +474,7 @@ fn config_slots_hostile_slot_a_fallback_and_counter_overflow() {
         match variant {
             0 => p.header.magic = *b"BADMAGIC",
             1 => p.header.format_version = (FORMAT_VERSION + 1).into(),
-            2 => p.header.role = PageRole::RebuildState as u8,
+            2 => p.header.role = PageRole::TaskCheckpoints as u8,
             3 => p.header.reserved0[0] = 7,
             4 => p.header.seqno = 0u64.into(),
             5 => p.header.epoch = 0u64.into(),

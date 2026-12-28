@@ -1,26 +1,33 @@
-//! Rebuild: swap a fresh device in for a Failed member and refill it from the
-//! survivors, one bounded `rebuild_step` at a time. `replace_disk` /
-//! `replace_disk_at_cursor` (which starts or resumes the rebuild from a
-//! flushed byte checkpoint) live here too.
+//! Rebuild & online single-pass parallel parity sync:
+//! - `replace_disk` / `replace_disk_at_cursor`: swap a fresh device in for a
+//!   Failed/Absent member and refill it from the survivors, one bounded
+//!   `rebuild_step` at a time.
+//! - `start_parity_sync_at_cursor`: populate 1..=MAX_PARITY already-installed
+//!   `ParitySlotState::Rebuilding` parity slots (`MemberState::Syncing`) in a
+//!   single data-read pass with per-parity start cursors and concurrent
+//!   `join_opt_array::<MAX_PARITY>` writes/flushes.
 
 use serde::{Deserialize, Serialize};
 
-use crate::blockdev::{AlignedBuf, BlockDev, DevError};
+use crate::blockdev::{AlignedBuf, BlockDev, DevError, DevResult};
 use crate::disk_ref::DiskRef;
 use crate::intent::IntentLog;
 use crate::layout::{SWEEP_CHUNK_BYTES, align_up};
+use crate::parity::MAX_PARITY;
+use crate::sync::join::join_opt_array;
 
 use super::status::{OpKind, OpUnit, Progress};
 use super::sweep::{SweepStepGuard, SweepToken};
 use super::{ArrayCore, ArrayError, DiskHealth, ReconstructNeed};
 
-/// Progress + counters of a rebuild, returned by every [`ArrayCore::rebuild_step`]
-/// and snapshottable in flight via [`ArrayCore::rebuild_report`].
+/// Progress + counters of a rebuild or parity sync, returned by every
+/// [`ArrayCore::rebuild_step`] and snapshottable in flight via
+/// [`ArrayCore::rebuild_report`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RebuildReport {
-    /// The member being refilled.
+    /// The member being refilled (representative first target for multi-parity sync).
     pub target: DiskRef,
-    /// Byte cursor over the rebuild extent.
+    /// Byte cursor over the rebuild extent (`min` active cursor for multi-parity sync).
     pub progress: Progress,
     /// Array-wide read errors observed since this rebuild started (survivor
     /// gather retries, plus any concurrent guest IO — during a rebuild
@@ -53,16 +60,96 @@ impl RebuildBufs {
     }
 }
 
-/// In-flight rebuild state: report + error baseline (buffers and generation
-/// lifecycle are managed by [`super::sweep::SweepSlot`]).
+#[derive(Clone, Copy)]
+enum RebuildMode {
+    /// Single-disk replacement (data or parity).
+    Single { target: DiskRef },
+    /// Single-pass parallel parity sync across 1..=MAX_PARITY already-installed
+    /// `ParitySlotState::Rebuilding` parity slots.
+    ParitySync {
+        /// Bit `j` is set for every parity slot still actively syncing
+        /// (cleared once slot `j` finishes & promotes OR fails fatally).
+        active_mask: u8,
+        /// Per-parity byte cursor (`0..=parity_cover`). For active slots,
+        /// `report.progress.cursor == min_{j in active} cursors[j]`.
+        cursors: [u64; MAX_PARITY],
+        /// True once at least one target parity in this sync run has flushed
+        /// and promoted `Rebuilding -> Healthy`.
+        any_promoted: bool,
+    },
+}
+
+/// In-flight rebuild/sync state: report + mode + error baseline (buffers and
+/// generation lifecycle are managed by [`super::sweep::SweepSlot`]).
 pub(super) struct RebuildState {
     report: RebuildReport,
+    mode: RebuildMode,
     /// `stats().read_errors` when the rebuild began, so the report carries
     /// the errors attributable to this rebuild's lifetime as a delta.
     read_errors_base: u64,
 }
 
+fn min_active_cursor(
+    active_mask: u8,
+    cursors: &[u64; MAX_PARITY],
+    n_parity: usize,
+    total: u64,
+) -> u64 {
+    let mut min_c = total;
+    for (j, &c) in cursors.iter().enumerate().take(n_parity) {
+        if (active_mask & (1u8 << j)) != 0 {
+            min_c = min_c.min(c);
+        }
+    }
+    min_c
+}
+
+/// Fold concurrent `[Option<DevResult<()>>; MAX_PARITY]` write/flush outcomes
+/// for active `ParitySync` slots, pruning fatally-failed slots from
+/// `active_mask`, running `on_ok(j)` on each succeeding slot, and returning
+/// `(first_transient, last_fatal)`.
+fn fold_parity_sync_results(
+    results: [Option<DevResult<()>>; MAX_PARITY],
+    parity_len: usize,
+    active_mask: &mut u8,
+    mut on_ok: impl FnMut(usize),
+) -> (Option<DevError>, Option<DevError>) {
+    let mut first_transient: Option<DevError> = None;
+    let mut last_fatal: Option<DevError> = None;
+    for (j, res) in results.into_iter().enumerate().take(parity_len) {
+        let Some(r) = res else { continue };
+        match r {
+            Ok(()) => on_ok(j),
+            Err(e) if e.is_fatal() => {
+                *active_mask &= !(1u8 << j);
+                last_fatal = Some(e);
+            }
+            Err(e) => {
+                first_transient.get_or_insert(e);
+            }
+        }
+    }
+    (first_transient, last_fatal)
+}
+
 impl<D: BlockDev> ArrayCore<D> {
+    /// Clear any stale `self.rebuild` whose target(s) have all left `Rebuilding`.
+    fn clear_stale_dead_rebuild(&self) {
+        self.rebuild.clear_if(|st| match st.mode {
+            RebuildMode::Single { target } => matches!(
+                self.member_mut(target).health(),
+                DiskHealth::Failed | DiskHealth::Absent
+            ),
+            RebuildMode::ParitySync { active_mask, .. } => {
+                let any_live = (0..self.parity.len()).any(|j| {
+                    (active_mask & (1u8 << j)) != 0
+                        && self.parity[j].health() == DiskHealth::Rebuilding
+                });
+                !any_live
+            }
+        });
+    }
+
     /// Swap a fresh device in for a Failed/Absent member and begin rebuilding
     /// from byte offset `0`. Delegates to [`Self::replace_disk_at_cursor`].
     ///
@@ -84,7 +171,7 @@ impl<D: BlockDev> ArrayCore<D> {
 
     /// Swap a device in for a Failed/Absent member and start or resume
     /// rebuilding at byte offset `start_bytes` (for resuming from a flushed
-    /// `rebuild.state` checkpoint after crash/restart).
+    /// `checkpoints.state` checkpoint after crash/restart).
     ///
     /// Rejects `start_bytes > total` or an unaligned `start_bytes < total`
     /// (must be a multiple of `self.io_align`) without mutating any disk state.
@@ -107,14 +194,7 @@ impl<D: BlockDev> ArrayCore<D> {
                 return Err(ArrayError::Geometry("replace target is not failed"));
             }
         }
-        // A rebuild whose target has since gone Failed or Absent (a fatal spare
-        // error self-marked it, an admin failed it, or the spare vanished) can
-        // never finish; discard the stale state so it doesn't block this replace.
-        self.rebuild
-            .clear_if(|st| match self.member_mut(st.report.target).health() {
-                DiskHealth::Failed | DiskHealth::Absent => true,
-                DiskHealth::Rebuilding | DiskHealth::Healthy => false,
-            });
+        self.clear_stale_dead_rebuild();
         if self.rebuild.is_active() {
             return Err(ArrayError::Geometry("another rebuild is in progress"));
         }
@@ -206,11 +286,126 @@ impl<D: BlockDev> ArrayCore<D> {
                     },
                     read_errors: 0,
                 },
+                mode: RebuildMode::Single { target: disk },
                 read_errors_base: self.stats().read_errors,
             },
             bufs,
         );
         Ok(())
+    }
+
+    /// Start or resume a single-pass parallel parity sync over 1..=MAX_PARITY
+    /// already-installed `ParitySlotState::Rebuilding` parity slots (e.g.
+    /// newly added `MemberState::Syncing` parity disks booted via
+    /// [`super::ParityMemberInit::Syncing`]).
+    ///
+    /// Each `(parity_idx, start_bytes)` specifies a role-local parity index
+    /// (`0..self.parity.len()`) and its resumed byte offset (`0..=parity_cover`,
+    /// aligned to `self.io_align` when `< parity_cover`). During
+    /// [`Self::rebuild_step`], data disks are read ONCE per chunk, parities
+    /// below their resumed cursor skip writes, all active parities at the
+    /// current offset are written concurrently via `join_opt_array::<MAX_PARITY>`,
+    /// and each parity flushes and promotes `Rebuilding -> Healthy` upon
+    /// reaching `parity_cover`.
+    pub fn start_parity_sync_at_cursor(&self, targets: &[(usize, u64)]) -> Result<(), ArrayError> {
+        if targets.is_empty() || targets.len() > MAX_PARITY {
+            return Err(ArrayError::Geometry("invalid parity sync target count"));
+        }
+        self.clear_stale_dead_rebuild();
+        if self.rebuild.is_active() {
+            return Err(ArrayError::Geometry("another rebuild is in progress"));
+        }
+        let total = self.parity_cover;
+        let mut active_mask = 0u8;
+        let mut cursors = [0u64; MAX_PARITY];
+        for &(j, start_bytes) in targets {
+            if j >= self.parity.len() {
+                return Err(ArrayError::Geometry("parity sync index out of range"));
+            }
+            let bit = 1u8 << j;
+            if (active_mask & bit) != 0 {
+                return Err(ArrayError::Geometry("duplicate parity sync target"));
+            }
+            if self.parity[j].health() != DiskHealth::Rebuilding {
+                return Err(ArrayError::Geometry("parity sync target is not rebuilding"));
+            }
+            if start_bytes > total {
+                return Err(ArrayError::Geometry(
+                    "rebuild start_bytes exceeds total bytes",
+                ));
+            }
+            if start_bytes < total && !start_bytes.is_multiple_of(u64::from(self.io_align)) {
+                return Err(ArrayError::Geometry(
+                    "rebuild start_bytes is not aligned to array io_align",
+                ));
+            }
+            active_mask |= bit;
+            cursors[j] = start_bytes;
+        }
+
+        let min_cursor = min_active_cursor(active_mask, &cursors, self.parity.len(), total);
+        let rep_target = DiskRef::Parity(targets[0].0 as u32);
+        let bufs = (min_cursor < total)
+            .then(|| RebuildBufs::new(self.data.len() + self.parity.len(), self.sweep_buf_len()));
+        self.rebuild.install(
+            RebuildState {
+                report: RebuildReport {
+                    target: rep_target,
+                    progress: Progress {
+                        kind: OpKind::Rebuild,
+                        unit: OpUnit::Bytes,
+                        cursor: min_cursor,
+                        total,
+                        done: false,
+                    },
+                    read_errors: 0,
+                },
+                mode: RebuildMode::ParitySync {
+                    active_mask,
+                    cursors,
+                    any_promoted: false,
+                },
+                read_errors_base: self.stats().read_errors,
+            },
+            bufs,
+        );
+        Ok(())
+    }
+
+    /// Snapshot per-parity cursors for an active parallel parity sync
+    /// (`Some(cursor)` for each parity slot still actively syncing, `None`
+    /// otherwise). Returns `None` when no parallel parity sync is active.
+    pub fn rebuild_parity_cursors(&self) -> Option<[Option<u64>; MAX_PARITY]> {
+        self.rebuild.with_state(|st| match st.mode {
+            RebuildMode::Single { .. } => None,
+            RebuildMode::ParitySync {
+                active_mask,
+                cursors,
+                ..
+            } => {
+                let mut out = [None; MAX_PARITY];
+                for (j, slot) in out.iter_mut().enumerate().take(self.parity.len()) {
+                    if (active_mask & (1u8 << j)) != 0 {
+                        *slot = Some(cursors[j]);
+                    }
+                }
+                Some(out)
+            }
+        })?
+    }
+
+    /// Concurrently flush every parity slot currently in
+    /// [`DiskHealth::Rebuilding`] via `ParityDiskManager::flush_rebuilding`
+    /// (zero stall to guest data disks; updates parity metrics and self-marks
+    /// fatally-failed parities as `Failed`).
+    pub async fn flush_rebuilding_parities(&self) -> [Option<DevResult<()>>; MAX_PARITY] {
+        let mut futs = [const { None }; MAX_PARITY];
+        for (j, p) in self.parity.iter().enumerate() {
+            if p.health() == DiskHealth::Rebuilding {
+                futs[j] = Some(p.flush_rebuilding());
+            }
+        }
+        join_opt_array(futs).await
     }
 
     /// Live snapshot of the in-flight rebuild, if one is running (equal to
@@ -221,15 +416,46 @@ impl<D: BlockDev> ArrayCore<D> {
     }
 
     /// Cancel an in-flight rebuild, clearing the core's rebuild state,
-    /// returning the target member from `Rebuilding` back to `Failed` (without
-    /// inflating `disks_failed`), immediately releasing the spare device handle
-    /// (and parity intent handle, if any), and returning the partial
-    /// [`RebuildReport`]. Returns `None` if no rebuild is currently in progress.
+    /// returning the target member(s) from `Rebuilding` back to `Failed`
+    /// (without inflating `disks_failed`), immediately releasing the spare
+    /// device handle (and parity intent handle, if any), and returning the
+    /// partial [`RebuildReport`]. Returns `None` if no rebuild is currently in
+    /// progress.
     pub fn cancel_rebuild(&self) -> Option<RebuildReport> {
         let st = self.rebuild.cancel()?;
         let report = self.refresh_report(st.report, st.read_errors_base);
-        self.member_mut(report.target).cancel_rebuilding();
+        match st.mode {
+            RebuildMode::Single { target } => self.member_mut(target).cancel_rebuilding(),
+            RebuildMode::ParitySync { active_mask, .. } => {
+                for (j, p) in self.parity.iter().enumerate() {
+                    if (active_mask & (1u8 << j)) != 0 {
+                        p.cancel_rebuilding();
+                    }
+                }
+            }
+        }
         Some(report)
+    }
+
+    /// Detach an active `RebuildMode::ParitySync` sweep without reverting any
+    /// surviving syncing parity out of `ParitySlotState::Rebuilding`.
+    ///
+    /// Frees `RebuildBufs` and clears `self.rebuild` so subsequent operations
+    /// (e.g. online `replace_disk_at_cursor` for a failed data disk) are not
+    /// blocked after a transient `SyncParity` error, while keeping healthy
+    /// syncing parities in `Rebuilding` so they keep receiving live delta
+    /// writes and resume cleanly on next boot. No-op (returns `None`) if no
+    /// `ParitySync` sweep is active.
+    pub fn detach_parity_sync(&self) -> Option<RebuildReport> {
+        let is_parity_sync = self
+            .rebuild
+            .with_state(|st| matches!(st.mode, RebuildMode::ParitySync { .. }))
+            .unwrap_or(false);
+        if !is_parity_sync {
+            return None;
+        }
+        let st = self.rebuild.cancel()?;
+        Some(self.refresh_report(st.report, st.read_errors_base))
     }
 
     /// Fold the volatile error delta into the rebuild report.
@@ -293,63 +519,283 @@ impl<D: BlockDev> ArrayCore<D> {
         Ok(())
     }
 
-    /// If `step` is STILL the active rebuild generation and `target` left
-    /// `Rebuilding` (spare died or admin failed it), clear the dead rebuild
-    /// state. Dead slots already drop handles by construction.
-    fn cleanup_dead_rebuild(
+    /// Single-pass parallel parity sync chunk: under one `io_align`-unit stripe
+    /// lock, read data disks ONCE, reconstruct every parity slot in `chunk_mask`
+    /// via `ReconstructNeed::ParityMask`, and write all live slots concurrently
+    /// via `join_opt_array::<MAX_PARITY>`.
+    ///
+    /// When `advance_cursors` is true (`rebuild_step`), advances `cursors[j]`
+    /// for every slot whose write succeeded. Fatal write errors drop only the
+    /// failed slot from `active_mask` (allowing sibling syncing parities to
+    /// finish), propagating `Err` only if ALL active slots failed fatally or
+    /// any slot hit a transient error.
+    #[allow(clippy::too_many_arguments)]
+    async fn sync_parity_one_chunk(
+        &self,
+        tok: SweepToken<'_, RebuildState, RebuildBufs>,
+        off: u64,
+        rec_span: usize,
+        chunk_mask: u8,
+        active_mask: &mut u8,
+        cursors: &mut [u64; MAX_PARITY],
+        advance_cursors: bool,
+        bufs: &mut RebuildBufs,
+    ) -> Result<(), ArrayError> {
+        let n = self.data.len();
+        let _guard = self
+            .locks
+            .lock(self.lock_range(off, off + rec_span as u64))
+            .await;
+        tok.ensure_current()?;
+
+        // Drop any parity that left `Rebuilding` while waiting on the lock.
+        let mut live_mask = 0u8;
+        for (j, p) in self.parity.iter().enumerate() {
+            let bit = 1u8 << j;
+            if (*active_mask & bit) != 0 && p.health() != DiskHealth::Rebuilding {
+                *active_mask &= !bit;
+            }
+            if (chunk_mask & bit) != 0 && (*active_mask & bit) != 0 {
+                live_mask |= bit;
+            }
+        }
+        if *active_mask == 0 {
+            return Err(ArrayError::Dev(DevError::Dead));
+        }
+        if live_mask == 0 {
+            return Ok(());
+        }
+
+        let rec_res = self
+            .reconstruct_span_into(
+                off,
+                rec_span,
+                ReconstructNeed::ParityMask(live_mask),
+                None,
+                None,
+                &mut bufs.members,
+                &mut bufs.reconstructed,
+            )
+            .await;
+        tok.ensure_current()?;
+        rec_res?;
+
+        // Re-check liveness after survivor reads and issue concurrent writes to
+        // all live target parities (strictly drain-all via `join_opt_array`).
+        let mut write_mask = 0u8;
+        for j in 0..self.parity.len() {
+            let bit = 1u8 << j;
+            if (live_mask & bit) == 0 {
+                continue;
+            }
+            if self.parity[j].health() != DiskHealth::Rebuilding {
+                *active_mask &= !bit;
+                continue;
+            }
+            if !bufs.reconstructed[n + j] {
+                return Err(ArrayError::Geometry("sync parity target not missing"));
+            }
+            bufs.members[n + j].set_len(rec_span);
+            write_mask |= bit;
+        }
+        if *active_mask == 0 {
+            return Err(ArrayError::Dev(DevError::Dead));
+        }
+        if write_mask == 0 {
+            return Ok(());
+        }
+
+        let results = {
+            let mut futs = [const { None }; MAX_PARITY];
+            for (j, (dst, buf)) in futs
+                .iter_mut()
+                .zip(bufs.members[n..].iter())
+                .enumerate()
+                .take(self.parity.len())
+            {
+                if (write_mask & (1u8 << j)) != 0 {
+                    *dst = Some(self.parity[j].write_rebuilding(off, buf));
+                }
+            }
+            join_opt_array(futs).await
+        };
+        tok.ensure_current()?;
+
+        let (first_transient, last_fatal) =
+            fold_parity_sync_results(results, self.parity.len(), active_mask, |j| {
+                if advance_cursors {
+                    cursors[j] = off + rec_span as u64;
+                }
+            });
+        if let Some(e) = first_transient {
+            return Err(e.into());
+        }
+        if *active_mask == 0 {
+            return Err(last_fatal.unwrap_or(DevError::Dead).into());
+        }
+        Ok(())
+    }
+
+    /// Flush and promote (`Rebuilding -> Healthy`) every active syncing parity
+    /// slot whose cursor has reached `total` (`parity_cover`).
+    async fn try_promote_finished_parities(
         &self,
         step: &mut SweepStepGuard<'_, RebuildState, RebuildBufs>,
-        target: DiskRef,
-    ) {
-        if step.is_current() && self.member_mut(target).health() != DiskHealth::Rebuilding {
+        active_mask: &mut u8,
+        cursors: &[u64; MAX_PARITY],
+        any_promoted: &mut bool,
+        total: u64,
+    ) -> Result<(), ArrayError> {
+        let mut ready_mask = 0u8;
+        for j in 0..self.parity.len() {
+            let bit = 1u8 << j;
+            if (*active_mask & bit) == 0 {
+                continue;
+            }
+            if self.parity[j].health() != DiskHealth::Rebuilding {
+                *active_mask &= !bit;
+                continue;
+            }
+            if cursors[j] >= total {
+                ready_mask |= bit;
+            }
+        }
+        if ready_mask == 0 {
+            return Ok(());
+        }
+
+        let results = {
+            let mut futs = [const { None }; MAX_PARITY];
+            for (j, dst) in futs.iter_mut().enumerate().take(self.parity.len()) {
+                if (ready_mask & (1u8 << j)) != 0 {
+                    *dst = Some(self.parity[j].flush_rebuilding());
+                }
+            }
+            join_opt_array(futs).await
+        };
+        step.ensure_current()?;
+
+        let mut promoted_mask = 0u8;
+        let (first_transient, _) =
+            fold_parity_sync_results(results, self.parity.len(), active_mask, |j| {
+                // Re-check after flush await: an admin `fail` during flush
+                // must never be overwritten back to `Healthy`.
+                if self.parity[j].health() == DiskHealth::Rebuilding {
+                    let promoted = self.parity[j].promote_rebuilding_to_healthy();
+                    debug_assert!(promoted);
+                    *any_promoted = true;
+                    log::info!(
+                        "parity sync of {:?} complete ({total} bytes)",
+                        DiskRef::Parity(j as u32)
+                    );
+                }
+                promoted_mask |= 1u8 << j;
+            });
+        *active_mask &= !promoted_mask;
+
+        let mask_now = *active_mask;
+        let promoted_now = *any_promoted;
+        let _ = step.token().update_state(|st| {
+            if let RebuildMode::ParitySync {
+                active_mask: ref mut am,
+                any_promoted: ref mut ap,
+                ..
+            } = st.mode
+            {
+                *am = mask_now;
+                *ap = promoted_now;
+            }
+        });
+
+        if let Some(e) = first_transient {
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    /// If `step` is STILL the active rebuild generation and all targets left
+    /// `Rebuilding` (spare died or admin failed it), clear the dead rebuild
+    /// state. Dead slots already drop handles by construction.
+    fn cleanup_dead_rebuild(&self, step: &mut SweepStepGuard<'_, RebuildState, RebuildBufs>) {
+        if !step.is_current() {
+            return;
+        }
+        let is_dead = step
+            .read_state(|st| match st.mode {
+                RebuildMode::Single { target } => {
+                    self.member_mut(target).health() != DiskHealth::Rebuilding
+                }
+                RebuildMode::ParitySync { active_mask, .. } => !(0..self.parity.len()).any(|j| {
+                    (active_mask & (1u8 << j)) != 0
+                        && self.parity[j].health() == DiskHealth::Rebuilding
+                }),
+            })
+            .unwrap_or(false);
+        if is_dead {
             let _ = step.abort_if_current();
         }
     }
 
-    /// Advance the in-flight rebuild by up to `max_bytes` bytes (streaming in
-    /// [`SWEEP_CHUNK_BYTES`] chunks, rounding positive budgets up to
-    /// `io_align`). Resumable and executor-agnostic: the caller (coordinator,
-    /// sim, or CLI-driven loop) decides pacing. Coexists with live IO via the
-    /// stripe locks.
-    ///
-    /// Failure policy: a fatal IO error on the SPARE marks it Failed
-    /// (self-marked by the disk manager) and the step returns the error; the dead
-    /// rebuild state is dropped so a fresh `replace_disk` with a new spare
-    /// can start cleanly. A fatal error on a survivor mid-reconstruction
-    /// follows `reconstruct_span_into`'s mark-and-retry policy; other errors
-    /// leave the rebuild resumable. If `cancel_rebuild` fires while a step is
-    /// suspended at an `.await`, the step returns [`ArrayError::Cancelled`]
-    /// without mutating any restarted run.
+    /// Advance the in-flight rebuild or parallel parity sync by up to
+    /// `max_bytes` bytes (streaming in [`SWEEP_CHUNK_BYTES`] chunks, rounding
+    /// positive budgets up to `io_align`). Resumable and executor-agnostic: the
+    /// caller (coordinator, sim, or CLI-driven loop) decides pacing. Coexists
+    /// with live IO via the stripe locks.
     pub async fn rebuild_step(&self, max_bytes: u64) -> Result<RebuildReport, ArrayError> {
-        let (mut step, (report, read_errors_base)) = self
+        let (mut step, (report, mode, read_errors_base)) = self
             .rebuild
             .begin_existing(
                 ArrayError::Geometry("no rebuild in progress"),
-                |st| (st.report, st.read_errors_base),
+                |st| (st.report, st.mode, st.read_errors_base),
                 |st, _| max_bytes > 0 && st.report.progress.cursor < st.report.progress.total,
                 || RebuildBufs::new(self.data.len() + self.parity.len(), self.sweep_buf_len()),
             )
             .await?;
-        let target = report.target;
-        let res = self
-            .rebuild_step_inner(&mut step, report, read_errors_base, max_bytes)
-            .await;
+        let res = match mode {
+            RebuildMode::Single { target } => {
+                self.rebuild_single_step_inner(
+                    &mut step,
+                    report,
+                    target,
+                    read_errors_base,
+                    max_bytes,
+                )
+                .await
+            }
+            RebuildMode::ParitySync {
+                active_mask,
+                cursors,
+                any_promoted,
+            } => {
+                self.rebuild_parity_sync_step_inner(
+                    &mut step,
+                    report,
+                    active_mask,
+                    cursors,
+                    any_promoted,
+                    read_errors_base,
+                    max_bytes,
+                )
+                .await
+            }
+        };
         if res.is_err() {
-            self.cleanup_dead_rebuild(&mut step, target);
+            self.cleanup_dead_rebuild(&mut step);
         }
         res
     }
 
-    async fn rebuild_step_inner(
+    async fn rebuild_single_step_inner(
         &self,
         step: &mut SweepStepGuard<'_, RebuildState, RebuildBufs>,
         mut report: RebuildReport,
+        target_ref: DiskRef,
         read_errors_base: u64,
         max_bytes: u64,
     ) -> Result<RebuildReport, ArrayError> {
-        let target = self.member_mut(report.target);
+        let target = self.member_mut(target_ref);
         let total = report.progress.total;
-        let target_idx = match report.target {
+        let target_idx = match target_ref {
             DiskRef::Data(i) => i as usize,
             DiskRef::Parity(j) => self.data.len() + j as usize,
         };
@@ -366,16 +812,8 @@ impl<D: BlockDev> ArrayCore<D> {
                 let raw_span = self.clamp_step_span(self.parity_cover - off, remaining);
                 let rec_span = self.clamp_to_unhealthy_data_boundary(off, raw_span);
                 let write_len = (total - off).min(rec_span as u64) as usize;
-                self.rebuild_one_chunk(
-                    tok,
-                    report.target,
-                    target_idx,
-                    off,
-                    rec_span,
-                    write_len,
-                    bufs,
-                )
-                .await?;
+                self.rebuild_one_chunk(tok, target_ref, target_idx, off, rec_span, write_len, bufs)
+                    .await?;
                 report.progress.cursor += write_len as u64;
                 remaining = remaining.saturating_sub(write_len as u64);
                 report = self.refresh_report(report, read_errors_base);
@@ -401,21 +839,141 @@ impl<D: BlockDev> ArrayCore<D> {
             step.finish()?;
             let promoted = target.promote_rebuilding_to_healthy();
             debug_assert!(promoted);
-            log::info!("rebuild of {:?} complete ({total} bytes)", report.target);
+            log::info!("rebuild of {:?} complete ({total} bytes)", target_ref);
+        }
+        Ok(report)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn rebuild_parity_sync_step_inner(
+        &self,
+        step: &mut SweepStepGuard<'_, RebuildState, RebuildBufs>,
+        mut report: RebuildReport,
+        mut active_mask: u8,
+        mut cursors: [u64; MAX_PARITY],
+        mut any_promoted: bool,
+        read_errors_base: u64,
+        max_bytes: u64,
+    ) -> Result<RebuildReport, ArrayError> {
+        let total = report.progress.total;
+        step.ensure_current()?;
+
+        // Immediately flush & promote any target that started already at `total`.
+        self.try_promote_finished_parities(
+            step,
+            &mut active_mask,
+            &cursors,
+            &mut any_promoted,
+            total,
+        )
+        .await?;
+
+        if let (tok, Some(bufs)) = step.split_mut() {
+            let mut remaining = max_bytes;
+            while remaining > 0 && active_mask != 0 {
+                // Prune any parity that failed concurrently (e.g. live guest write or admin fail).
+                for (j, p) in self.parity.iter().enumerate() {
+                    let bit = 1u8 << j;
+                    if (active_mask & bit) != 0 && p.health() != DiskHealth::Rebuilding {
+                        active_mask &= !bit;
+                    }
+                }
+                if active_mask == 0 {
+                    break;
+                }
+                let off = min_active_cursor(active_mask, &cursors, self.parity.len(), total);
+                if off >= total {
+                    break;
+                }
+
+                let raw_span = self.clamp_step_span(total - off, remaining);
+                let mut rec_span = self.clamp_to_unhealthy_data_boundary(off, raw_span);
+                // Clamp so this chunk never straddles a peer parity's resumed cursor,
+                // guaranteeing parities below their resumed cursor skip writes strictly.
+                for (j, &cj) in cursors.iter().enumerate().take(self.parity.len()) {
+                    if (active_mask & (1u8 << j)) != 0 && off < cj && cj < off + rec_span as u64 {
+                        rec_span = (cj - off) as usize;
+                    }
+                }
+                let mut chunk_mask = 0u8;
+                for (j, &cj) in cursors.iter().enumerate().take(self.parity.len()) {
+                    if (active_mask & (1u8 << j)) != 0 && cj == off {
+                        chunk_mask |= 1u8 << j;
+                    }
+                }
+                debug_assert!(chunk_mask != 0);
+
+                let chunk_res = self
+                    .sync_parity_one_chunk(
+                        tok,
+                        off,
+                        rec_span,
+                        chunk_mask,
+                        &mut active_mask,
+                        &mut cursors,
+                        true,
+                        bufs,
+                    )
+                    .await;
+                report.progress.cursor =
+                    min_active_cursor(active_mask, &cursors, self.parity.len(), total);
+                report = self.refresh_report(report, read_errors_base);
+                let _ = tok.update_state(|st| {
+                    st.report = report;
+                    st.mode = RebuildMode::ParitySync {
+                        active_mask,
+                        cursors,
+                        any_promoted,
+                    };
+                });
+                chunk_res?;
+                remaining = remaining.saturating_sub(rec_span as u64);
+            }
+        }
+
+        self.try_promote_finished_parities(
+            step,
+            &mut active_mask,
+            &cursors,
+            &mut any_promoted,
+            total,
+        )
+        .await?;
+
+        report.progress.cursor = min_active_cursor(active_mask, &cursors, self.parity.len(), total);
+        report = self.refresh_report(report, read_errors_base);
+        if active_mask == 0 {
+            if !any_promoted {
+                return Err(ArrayError::Dev(DevError::Dead));
+            }
+            report.progress.cursor = total;
+            report.progress.done = true;
+            step.finish()?;
+        } else {
+            report.progress.done = false;
+            step.token().update_state(|st| {
+                st.report = report;
+                st.mode = RebuildMode::ParitySync {
+                    active_mask,
+                    cursors,
+                    any_promoted,
+                };
+            })?;
         }
         Ok(report)
     }
 
     /// Recompute every stripe in the listed dirty `regions` onto an active
-    /// `Rebuilding` member (data or parity) under `io_align`-unit stripe locks,
-    /// then flush the target spare. Used before resuming a crashed rebuild
-    /// whose `rebuild.state` checkpoint had `clean_pause == false`.
+    /// `Rebuilding` member (single replacement or parallel syncing parities)
+    /// under `io_align`-unit stripe locks, then flush the target(s). Used
+    /// before resuming a crashed rebuild/sync whose `checkpoints.state` entry
+    /// had `clean_pause == false`.
     pub async fn rebuild_regions(&self, regions: &[u64]) -> Result<(), ArrayError> {
-        let (mut step, target_ref) = self
+        let (mut step, mode) = self
             .rebuild
             .begin_existing(
                 ArrayError::Geometry("no rebuild in progress"),
-                |st| st.report.target,
+                |st| st.mode,
                 |_, _| !regions.is_empty(),
                 || RebuildBufs::new(self.data.len() + self.parity.len(), self.sweep_buf_len()),
             )
@@ -423,16 +981,27 @@ impl<D: BlockDev> ArrayCore<D> {
         if regions.is_empty() {
             return Ok(());
         }
-        let res = self
-            .rebuild_regions_inner(&mut step, target_ref, regions)
-            .await;
+        let res = match mode {
+            RebuildMode::Single { target } => {
+                self.rebuild_single_regions_inner(&mut step, target, regions)
+                    .await
+            }
+            RebuildMode::ParitySync {
+                active_mask,
+                cursors,
+                ..
+            } => {
+                self.rebuild_parity_sync_regions_inner(&mut step, active_mask, cursors, regions)
+                    .await
+            }
+        };
         if res.is_err() {
-            self.cleanup_dead_rebuild(&mut step, target_ref);
+            self.cleanup_dead_rebuild(&mut step);
         }
         res
     }
 
-    async fn rebuild_regions_inner(
+    async fn rebuild_single_regions_inner(
         &self,
         step: &mut SweepStepGuard<'_, RebuildState, RebuildBufs>,
         target_ref: DiskRef,
@@ -480,6 +1049,120 @@ impl<D: BlockDev> ArrayCore<D> {
         flush_res?;
         if target.health() != DiskHealth::Rebuilding {
             return Err(ArrayError::Dev(DevError::Dead));
+        }
+        Ok(())
+    }
+
+    async fn rebuild_parity_sync_regions_inner(
+        &self,
+        step: &mut SweepStepGuard<'_, RebuildState, RebuildBufs>,
+        mut active_mask: u8,
+        mut cursors: [u64; MAX_PARITY],
+        regions: &[u64],
+    ) -> Result<(), ArrayError> {
+        let region_size = self.layout.region_size();
+        let align = u64::from(self.io_align);
+        let total = self.parity_cover;
+
+        step.ensure_current()?;
+
+        let mut sorted = regions.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+
+        if let (tok, Some(bufs)) = step.split_mut() {
+            for r in sorted {
+                let rstart = r.saturating_mul(region_size);
+                let rend = rstart.saturating_add(region_size).min(total);
+                let mut max_end = 0u64;
+                for (j, &cj) in cursors.iter().enumerate().take(self.parity.len()) {
+                    if (active_mask & (1u8 << j)) != 0
+                        && self.parity[j].health() == DiskHealth::Rebuilding
+                    {
+                        max_end = max_end.max(cj.min(rend));
+                    }
+                }
+                let mut off = rstart;
+                while off < max_end && active_mask != 0 {
+                    let rem = max_end - off;
+                    let raw_span =
+                        align_up(rem, align).min(total - off).min(SWEEP_CHUNK_BYTES) as usize;
+                    let mut rec_span = self.clamp_to_unhealthy_data_boundary(off, raw_span);
+                    for (j, &cj) in cursors.iter().enumerate().take(self.parity.len()) {
+                        if (active_mask & (1u8 << j)) != 0 && off < cj && cj < off + rec_span as u64
+                        {
+                            rec_span = (cj - off) as usize;
+                        }
+                    }
+                    let mut chunk_mask = 0u8;
+                    for (j, &cj) in cursors.iter().enumerate().take(self.parity.len()) {
+                        if (active_mask & (1u8 << j)) != 0
+                            && self.parity[j].health() == DiskHealth::Rebuilding
+                            && off < cj
+                        {
+                            chunk_mask |= 1u8 << j;
+                        }
+                    }
+                    if chunk_mask == 0 {
+                        break;
+                    }
+                    let chunk_res = self
+                        .sync_parity_one_chunk(
+                            tok,
+                            off,
+                            rec_span,
+                            chunk_mask,
+                            &mut active_mask,
+                            &mut cursors,
+                            false,
+                            bufs,
+                        )
+                        .await;
+                    let _ = tok.update_state(|st| {
+                        if let RebuildMode::ParitySync {
+                            active_mask: ref mut am,
+                            ..
+                        } = st.mode
+                        {
+                            *am = active_mask;
+                        }
+                    });
+                    chunk_res?;
+                    off += rec_span as u64;
+                }
+            }
+        }
+
+        // Flush every surviving active syncing parity concurrently.
+        let results = {
+            let mut futs = [const { None }; MAX_PARITY];
+            for (j, dst) in futs.iter_mut().enumerate().take(self.parity.len()) {
+                if (active_mask & (1u8 << j)) != 0
+                    && self.parity[j].health() == DiskHealth::Rebuilding
+                {
+                    *dst = Some(self.parity[j].flush_rebuilding());
+                }
+            }
+            join_opt_array(futs).await
+        };
+        step.ensure_current()?;
+
+        let (first_transient, last_fatal) =
+            fold_parity_sync_results(results, self.parity.len(), &mut active_mask, |_| {});
+        let _ = step.token().update_state(|st| {
+            if let RebuildMode::ParitySync {
+                active_mask: ref mut am,
+                ..
+            } = st.mode
+            {
+                *am = active_mask;
+            }
+        });
+        if let Some(e) = first_transient {
+            return Err(e.into());
+        }
+        if active_mask == 0 {
+            return Err(last_fatal.unwrap_or(DevError::Dead).into());
         }
         Ok(())
     }

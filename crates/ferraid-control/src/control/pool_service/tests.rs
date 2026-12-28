@@ -2342,11 +2342,11 @@ fn recovery_banner_sd_status_and_dedup_byte_progress_tracker() {
 
 #[test]
 fn discover_local_pools_tracks_rebuild_pending_only_for_matching_failed_member() {
+    use ferraid_core::checkpoints::{TaskCheckpoint, TaskCheckpoints, TaskKind};
     use ferraid_core::config_store::{ConfigMirror, ReplicaId};
     use ferraid_core::meta::{MemberRole, PoolGuid};
-    use ferraid_core::rebuild_state::RebuildState;
+    use ferraid_datapath::disk::checkpoints::{checkpoints_path, write_checkpoints};
     use ferraid_datapath::disk::host_config::create_or_ensure_config_img;
-    use ferraid_datapath::disk::rebuild_state::{rebuild_state_path, write_rebuild_state};
 
     let run_dir_guard = short_tempdir();
     let dir = tempdir();
@@ -2370,26 +2370,32 @@ fn discover_local_pools_tracks_rebuild_pending_only_for_matching_failed_member()
     let d0_part = mirror.current().members[0].part_uuid;
     let p0_part = mirror.current().members[1].part_uuid;
 
-    let rpath = rebuild_state_path(&host_dir, &guid.to_hex());
-    let mk_state = |array_guid: PoolGuid, member_role: MemberRole, old_part_uuid| RebuildState {
+    let rpath = checkpoints_path(&host_dir, &guid.to_hex());
+    let mk_state = |array_guid: PoolGuid, member_role: MemberRole, old_part_uuid| TaskCheckpoints {
         array_guid,
-        member_role,
-        clean_pause: false,
-        old_part_uuid,
-        new_part_uuid: old_part_uuid,
-        new_meta_part_uuid: None,
-        new_intent_part_uuid: None,
-        cursor_bytes: 0,
-        parity_epoch: 0,
+        entries: vec![TaskCheckpoint {
+            task_kind: match member_role {
+                MemberRole::Data => TaskKind::RebuildData,
+                MemberRole::Parity => TaskKind::RebuildParity,
+            },
+            clean_pause: false,
+            phase: 0,
+            old_part_uuid,
+            new_part_uuid: old_part_uuid,
+            new_meta_part_uuid: None,
+            new_intent_part_uuid: None,
+            cursor_bytes: 0,
+            parity_epoch: 0,
+        }],
     };
 
-    // 1. RebuildState matching an Ok member -> rebuild_pending == false.
-    write_rebuild_state(&rpath, &mk_state(pool_guid, MemberRole::Data, d0_part)).unwrap();
+    // 1. TaskCheckpoints matching an Ok member -> rebuild_pending == false.
+    write_checkpoints(&rpath, &mk_state(pool_guid, MemberRole::Data, d0_part)).unwrap();
     let pools = discover_local_pools(run_dir_guard.path(), Some(&host_dir));
     assert_eq!(pools.len(), 1);
     assert!(!pools[0].rebuild_pending);
 
-    // 2. Mark data-0 Failed -> matching RebuildState sets rebuild_pending == true.
+    // 2. Mark data-0 Failed -> matching TaskCheckpoints sets rebuild_pending == true.
     smol::block_on(mirror.update(|m| {
         m.members[0].state = MemberState::Failed;
     }))
@@ -2399,12 +2405,12 @@ fn discover_local_pools_tracks_rebuild_pending_only_for_matching_failed_member()
 
     // 3. Mismatched array_guid -> rebuild_pending == false.
     let other_guid = PoolGuid::try_from(Guid([0xef; 16])).unwrap();
-    write_rebuild_state(&rpath, &mk_state(other_guid, MemberRole::Data, d0_part)).unwrap();
+    write_checkpoints(&rpath, &mk_state(other_guid, MemberRole::Data, d0_part)).unwrap();
     let pools = discover_local_pools(run_dir_guard.path(), Some(&host_dir));
     assert!(!pools[0].rebuild_pending);
 
     // 4. Mismatched role/member (healthy parity-0) -> rebuild_pending == false.
-    write_rebuild_state(&rpath, &mk_state(pool_guid, MemberRole::Parity, p0_part)).unwrap();
+    write_checkpoints(&rpath, &mk_state(pool_guid, MemberRole::Parity, p0_part)).unwrap();
     let pools = discover_local_pools(run_dir_guard.path(), Some(&host_dir));
     assert!(!pools[0].rebuild_pending);
 }

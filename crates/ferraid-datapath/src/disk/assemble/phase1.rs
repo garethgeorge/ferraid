@@ -9,7 +9,7 @@ use ferraid_core::meta::{
 };
 
 use super::backing_store::BackingStore;
-use super::{AssembleError, MissingMember, OpenPoolOptions, collect_missing_ok_members};
+use super::{AssembleError, MissingMember, OpenPoolOptions, collect_missing_active_members};
 use crate::disk::device::{
     AccessMode, DEFAULT_PARTUUID_DIR, DeviceKey, device_key_for, is_block_partition,
     verified_kernel_partition,
@@ -136,11 +136,12 @@ pub(super) fn phase1_inspect_pool(opts: &OpenPoolOptions) -> Result<Phase1Snapsh
     })
 }
 
-/// Collect all `MemberState::Ok` members in `meta` absent from `selected`,
-/// checking payload bindings, standard-block-device `/dev/disk/by-partuuid`
-/// fallback for `!has_config` members (when `scan.includes_sys_block()`), and
-/// — when `allow_p2_only` is true — matching on-disk Partition 2 config slices.
-pub fn find_missing_ok_members_in_selected(
+/// Collect all active (`Ok`, `Clearing`, or `Syncing`) members in `meta` absent
+/// from `selected`, checking payload bindings, standard-block-device
+/// `/dev/disk/by-partuuid` fallback for `!has_config` members (when
+/// `scan.includes_sys_block()`), and — when `allow_p2_only` is true — matching
+/// on-disk Partition 2 config slices.
+pub fn find_missing_active_members_in_selected(
     selected: &SelectedPool,
     meta: &ArrayMeta,
     scan: &crate::disk::probe::ScanConfig,
@@ -177,7 +178,7 @@ pub fn find_missing_ok_members_in_selected(
             present_guids.insert(m.part_uuid.as_guid());
         }
     }
-    collect_missing_ok_members(meta, &BTreeSet::new(), |g| present_guids.contains(&g))
+    collect_missing_active_members(meta, &BTreeSet::new(), |g| present_guids.contains(&g))
 }
 
 /// Pure lockless lookup of a kernel partition leaf matching `m.part_uuid` under

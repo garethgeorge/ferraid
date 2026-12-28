@@ -17,6 +17,8 @@
 "on_disk"
 "ok"
 "failed"
+"clearing"
+"syncing"
 "absent"
 "rebuilding"
 "type"

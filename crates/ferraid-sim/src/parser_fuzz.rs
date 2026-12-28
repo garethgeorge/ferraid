@@ -13,6 +13,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use arbitrary::Unstructured;
 use ferraid_core::array::{ArrayStats, DiskHealth};
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
+use ferraid_core::checkpoints::{
+    CLEAR_PHASE_PARITY_TAIL, TaskCheckpoint, TaskCheckpoints, TaskCheckpointsPage, TaskKind,
+    compute_resume_plan,
+};
 use ferraid_core::config_store::{ConfigMirror, ReplicaId, read_best, read_both_slots};
 use ferraid_core::disk::DiskMetrics;
 use ferraid_core::disk_ref::DiskRef;
@@ -31,7 +35,6 @@ use ferraid_core::meta::{
     PoolName,
 };
 use ferraid_core::parity::{DataSlot, ParityKind};
-use ferraid_core::rebuild_state::{RebuildState, RebuildStatePage, compute_resume_plan};
 use ferraid_proto::rpc::{
     ArrayEvent, ConfirmFlags, JobAction, LatencyHist, PlanAction, RpcErrorCode, RpcRequest,
     RpcResponse, StatusInfo, VdevStatus, WireHeader, WireRequest, WireResponse,
@@ -56,7 +59,7 @@ crate::define_fuzz_summary! {
         pub total_inputs: u64 => "total_inputs",
         pub sealed_page_inputs: u64 => "sealed",
         pub config_page_inputs: u64 => "config",
-        pub rebuild_state_inputs: u64 => "rebuild",
+        pub task_checkpoints_inputs: u64 => "checkpoints",
         pub intent_log_inputs: u64 => "intent_log",
         pub array_meta_inputs: u64 => "array_meta",
         pub rpc_json_inputs: u64 => "rpc_json",
@@ -142,36 +145,54 @@ fn other_pool_guid(raw: [u8; 16]) -> PoolGuid {
 }
 
 /// Exercise [`compute_resume_plan`] across normal and extreme (`dirty = &[0, 1, u64::MAX]`,
-/// `epoch = u64::MAX`) arguments for both data and parity member roles.
-fn exercise_resume_plan(st: &RebuildState) {
+/// `epoch = u64::MAX`) arguments for all member roles and states.
+fn exercise_resume_plan(doc: &TaskCheckpoints) {
     let dirty = [0u64, 2, 5];
     let extreme_dirty = [0u64, 1, u64::MAX];
-    let _ = compute_resume_plan(
-        st,
-        st.member_role,
-        true,
-        st.parity_epoch,
-        Some(&dirty),
-        16384,
-    );
-    let _ = compute_resume_plan(
-        st,
-        st.member_role,
-        false,
-        st.parity_epoch.wrapping_add(1),
-        None,
-        0,
-    );
-    let _ = compute_resume_plan(st, MemberRole::Data, true, 0, Some(&extreme_dirty), 16384);
-    let _ = compute_resume_plan(st, MemberRole::Parity, true, u64::MAX, None, 0);
-    let _ = compute_resume_plan(
-        st,
-        st.member_role,
-        true,
-        u64::MAX,
-        Some(&extreme_dirty),
-        16384,
-    );
+    for st in &doc.entries {
+        let role = st.task_kind.member_role();
+        for member_state in [
+            MemberState::Ok,
+            MemberState::Failed,
+            MemberState::Clearing,
+            MemberState::Syncing,
+        ] {
+            let _ =
+                compute_resume_plan(st, role, member_state, st.parity_epoch, Some(&dirty), 16384);
+            let _ = compute_resume_plan(
+                st,
+                role,
+                member_state,
+                st.parity_epoch.wrapping_add(1),
+                None,
+                0,
+            );
+        }
+        let _ = compute_resume_plan(
+            st,
+            MemberRole::Data,
+            MemberState::Failed,
+            0,
+            Some(&extreme_dirty),
+            16384,
+        );
+        let _ = compute_resume_plan(
+            st,
+            MemberRole::Parity,
+            MemberState::Syncing,
+            u64::MAX,
+            None,
+            0,
+        );
+        let _ = compute_resume_plan(
+            st,
+            role,
+            MemberState::Failed,
+            u64::MAX,
+            Some(&extreme_dirty),
+            16384,
+        );
+    }
 }
 
 /// Fuzz target 1: `SealedPage::open` on raw bytes, torn half-pages across all
@@ -189,10 +210,10 @@ pub fn fuzz_sealed_page_bytes(data: &[u8]) {
     }
     let _ = SealedPage::open::<IntentHeaderPage>(data);
     let _ = SealedPage::open::<IntentBitmapPage>(data);
-    if let Some(rsp) = SealedPage::open::<RebuildStatePage>(data) {
-        let _ = RebuildState::try_from_wire(rsp);
+    if let Some(tcp) = SealedPage::open::<TaskCheckpointsPage>(data) {
+        let _ = TaskCheckpoints::try_from_wire(tcp);
     }
-    let _ = RebuildState::decode_page(data);
+    let _ = TaskCheckpoints::decode_page(data);
 
     // 2. `Unstructured`-drawn 4096-byte page carrying valid XXH3-128 trailer.
     let mut u = Unstructured::new(data);
@@ -208,12 +229,12 @@ pub fn fuzz_sealed_page_bytes(data: &[u8]) {
     }
     let _ = SealedPage::open::<IntentHeaderPage>(&page);
     let _ = SealedPage::open::<IntentBitmapPage>(&page);
-    if let Some(rsp) = SealedPage::open::<RebuildStatePage>(&page)
-        && let Some(decoded) = RebuildState::try_from_wire(rsp)
+    if let Some(tcp) = SealedPage::open::<TaskCheckpointsPage>(&page)
+        && let Some(decoded) = TaskCheckpoints::try_from_wire(tcp)
     {
-        let reencoded = decoded.encode_page();
+        let reencoded = decoded.encode_page().expect("decoded checkpoints encode");
         assert_eq!(
-            RebuildState::decode_page(&reencoded).as_ref(),
+            TaskCheckpoints::decode_page(&reencoded).as_ref(),
             Some(&decoded)
         );
     }
@@ -240,8 +261,8 @@ pub fn fuzz_sealed_page_bytes(data: &[u8]) {
         }
         let _ = SealedPage::open::<IntentHeaderPage>(&torn);
         let _ = SealedPage::open::<IntentBitmapPage>(&torn);
-        if let Some(rsp) = SealedPage::open::<RebuildStatePage>(&torn) {
-            let _ = RebuildState::try_from_wire(rsp);
+        if let Some(tcp) = SealedPage::open::<TaskCheckpointsPage>(&torn) {
+            let _ = TaskCheckpoints::try_from_wire(tcp);
         }
     }
 }
@@ -333,10 +354,10 @@ pub fn fuzz_config_page_bytes(data: &[u8]) {
     });
 }
 
-/// Fuzz target 3: `RebuildState::decode_page`, `try_from_wire`, positive
+/// Fuzz target 3: `TaskCheckpoints::decode_page`, `try_from_wire`, positive
 /// `Unstructured` round-trip, and `compute_resume_plan`.
-pub fn fuzz_rebuild_state_bytes(data: &[u8]) {
-    if let Some(raw_decoded) = RebuildState::decode_page(data) {
+pub fn fuzz_task_checkpoints_bytes(data: &[u8]) {
+    if let Some(raw_decoded) = TaskCheckpoints::decode_page(data) {
         exercise_resume_plan(&raw_decoded);
     }
 
@@ -344,29 +365,31 @@ pub fn fuzz_rebuild_state_bytes(data: &[u8]) {
     let mut body = structured::draw_page_body(&mut u);
     body[0..8].copy_from_slice(&FORMAT_MAGIC);
     body[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
-    body[12] = PageRole::RebuildState as u8;
+    body[12] = PageRole::TaskCheckpoints as u8;
     let page = structured::stamp_sealed_page(&body);
 
-    if let Some(decoded) = RebuildState::decode_page(&page) {
-        let reencoded = decoded.encode_page();
+    if let Some(decoded) = TaskCheckpoints::decode_page(&page) {
+        let reencoded = decoded.encode_page().expect("decoded checkpoints encode");
         assert_eq!(
-            RebuildState::decode_page(&reencoded).as_ref(),
+            TaskCheckpoints::decode_page(&reencoded).as_ref(),
             Some(&decoded)
         );
         exercise_resume_plan(&decoded);
     }
 
-    // Positive round-trip on valid `Unstructured`-drawn `RebuildState`.
-    let valid = structured::draw_valid_rebuild_state(&mut u);
-    let enc = valid.encode_page();
-    let roundtrip = RebuildState::decode_page(&enc).expect("valid rebuild state decodes");
+    // Positive round-trip on valid `Unstructured`-drawn `TaskCheckpoints`.
+    let valid = structured::draw_valid_task_checkpoints(&mut u);
+    let enc = valid.encode_page().expect("valid checkpoints encode");
+    let roundtrip = TaskCheckpoints::decode_page(&enc).expect("valid checkpoints decode");
     assert_eq!(roundtrip, valid);
     exercise_resume_plan(&roundtrip);
 
     // Extreme cursor / epoch boundary exercise into `compute_resume_plan`.
     let mut extreme = roundtrip;
-    extreme.cursor_bytes = u64::MAX;
-    extreme.parity_epoch = u64::MAX;
+    for entry in &mut extreme.entries {
+        entry.cursor_bytes = u64::MAX;
+        entry.parity_epoch = u64::MAX;
+    }
     exercise_resume_plan(&extreme);
 }
 
@@ -865,18 +888,24 @@ pub fn fuzz_parsers_one(seed: u64, rounds_per_parser: usize) -> Result<ParserFuz
     let valid_config_page = ConfigPage::encode_page(&meta, 1, 7, Hash128::ZERO)
         .expect("encode sample config page")
         .to_vec();
-    let valid_rebuild = RebuildState {
+    let valid_checkpoints = TaskCheckpoints {
         array_guid: meta.array_guid,
-        member_role: MemberRole::Parity,
-        clean_pause: true,
-        old_part_uuid: sample_payload_uuid(0x30),
-        new_part_uuid: sample_payload_uuid(0x31),
-        new_meta_part_uuid: Some(sample_meta_uuid(0x71)),
-        new_intent_part_uuid: Some(sample_intent_uuid(0x81)),
-        cursor_bytes: 42 * 4096,
-        parity_epoch: 3,
+        entries: vec![TaskCheckpoint {
+            task_kind: TaskKind::RebuildParity,
+            clean_pause: true,
+            phase: 0,
+            old_part_uuid: sample_payload_uuid(0x30),
+            new_part_uuid: sample_payload_uuid(0x31),
+            new_meta_part_uuid: Some(sample_meta_uuid(0x71)),
+            new_intent_part_uuid: Some(sample_intent_uuid(0x81)),
+            cursor_bytes: 42 * 4096,
+            parity_epoch: 3,
+        }],
     };
-    let valid_rebuild_page = valid_rebuild.encode_page().to_vec();
+    let valid_checkpoints_page = valid_checkpoints
+        .encode_page()
+        .expect("encode sample checkpoints")
+        .to_vec();
     let rpc_samples = sample_rpc_payloads();
 
     let valid_intent_params = IntentParams::new(DEFAULT_UUID, [0x77; 16], 4096, 64);
@@ -888,7 +917,7 @@ pub fn fuzz_parsers_one(seed: u64, rounds_per_parser: usize) -> Result<ParserFuz
         valid_config_page.as_slice(),
         valid_intent_page.as_slice(),
         valid_intent_bm_page.as_slice(),
-        valid_rebuild_page.as_slice(),
+        valid_checkpoints_page.as_slice(),
     ];
 
     // Per-arm seed-derived phase offsets ensure sub-arm selectors (whose modulus
@@ -974,26 +1003,28 @@ pub fn fuzz_parsers_one(seed: u64, rounds_per_parser: usize) -> Result<ParserFuz
         summary.config_page_inputs += 1;
         summary.total_inputs += 1;
 
-        // 3. RebuildStatePage (raw + valid-checksum semantic mutations)
-        let rb_buf = match round % 4 {
-            0 => mutate_bytes(&valid_rebuild_page, &mut rng),
+        // 3. TaskCheckpointsPage (raw + valid-checksum semantic mutations)
+        let tc_buf = match round % 4 {
+            0 => mutate_bytes(&valid_checkpoints_page, &mut rng),
             1 => {
-                let mut r = valid_rebuild_page.clone();
+                let mut r = valid_checkpoints_page.clone();
                 let off = rng.random_range(0..SEALED_BODY_LEN);
                 r[off] = rng.random();
                 r
             }
             2 => {
-                let mut wire = valid_rebuild.to_wire();
+                let mut wire = valid_checkpoints
+                    .try_to_wire()
+                    .expect("valid checkpoints wire");
                 match sub4.wrapping_add(rb_mut_phase) % 7 {
                     0 => wire.magic = *b"BADMAGIC",
                     1 => wire.format_version = (FORMAT_VERSION + 1).into(),
                     2 => wire.role = PageRole::Config as u8,
-                    3 => wire.member_role = rng.random_range(2..=255u8),
-                    4 => wire.clean_pause = rng.random_range(2..=255u8),
+                    3 => wire.entries[0].task_kind = rng.random_range(5..=255u8),
+                    4 => wire.entries[0].clean_pause = rng.random_range(2..=255u8),
                     5 => {
-                        wire.cursor_bytes = u64::MAX.into();
-                        wire.parity_epoch = u64::MAX.into();
+                        wire.entries[0].cursor_bytes = u64::MAX.into();
+                        wire.entries[0].parity_epoch = u64::MAX.into();
                     }
                     _ => wire.array_guid = [0u8; 16],
                 }
@@ -1004,10 +1035,10 @@ pub fn fuzz_parsers_one(seed: u64, rounds_per_parser: usize) -> Result<ParserFuz
                 rand_bytes(&mut rng, len)
             }
         };
-        run_guarded(seed, "rebuild_state", round, || {
-            fuzz_rebuild_state_bytes(&rb_buf)
+        run_guarded(seed, "task_checkpoints", round, || {
+            fuzz_task_checkpoints_bytes(&tc_buf)
         })?;
-        summary.rebuild_state_inputs += 1;
+        summary.task_checkpoints_inputs += 1;
         summary.total_inputs += 1;
 
         // 4. IntentLog (hostile sealed header + hostile sealed bitmap + raw mutations)
@@ -1170,7 +1201,7 @@ pub fn fuzz_parsers_one(seed: u64, rounds_per_parser: usize) -> Result<ParserFuz
 
 /// Emit compact, deterministic curated seed files for all 11 host-native
 /// libFuzzer targets (`fuzz_sealed_page`, `fuzz_config_page`,
-/// `fuzz_rebuild_state`, `fuzz_intent_log`, `fuzz_array_meta`, `fuzz_rpc_json`,
+/// `fuzz_task_checkpoints`, `fuzz_intent_log`, `fuzz_array_meta`, `fuzz_rpc_json`,
 /// `fuzz_config_slots`, `fuzz_parity`, `fuzz_config_2pc`,
 /// `fuzz_sync_reentrant`, `fuzz_array_core`) under `out_dir/<target>/corpus/`.
 pub fn emit_host_seeds(out_dir: &std::path::Path) -> std::io::Result<usize> {
@@ -1187,18 +1218,51 @@ pub fn emit_host_seeds(out_dir: &std::path::Path) -> std::io::Result<usize> {
     let meta_json = serde_json::to_vec(&meta).expect("sample_meta serializes");
     let cfg_page =
         ConfigPage::encode_page(&meta, 1, 1, Hash128::ZERO).expect("sample_meta encodes");
-    let rs_page = RebuildState {
+    let cp_rebuild_page = TaskCheckpoints {
         array_guid: meta.array_guid,
-        member_role: MemberRole::Data,
-        clean_pause: false,
-        old_part_uuid: meta.members[0].part_uuid,
-        new_part_uuid: sample_payload_uuid(0x77),
-        new_meta_part_uuid: Some(sample_meta_uuid(0x88)),
-        new_intent_part_uuid: None,
-        cursor_bytes: 2 * 4096,
-        parity_epoch: 0,
+        entries: vec![TaskCheckpoint {
+            task_kind: TaskKind::RebuildData,
+            clean_pause: false,
+            phase: 0,
+            old_part_uuid: meta.members[0].part_uuid,
+            new_part_uuid: sample_payload_uuid(0x77),
+            new_meta_part_uuid: Some(sample_meta_uuid(0x88)),
+            new_intent_part_uuid: None,
+            cursor_bytes: 2 * 4096,
+            parity_epoch: 0,
+        }],
     }
-    .encode_page();
+    .encode_page()
+    .expect("sample rebuild checkpoints encode");
+    let cp_sync_clear_page = TaskCheckpoints {
+        array_guid: meta.array_guid,
+        entries: vec![
+            TaskCheckpoint {
+                task_kind: TaskKind::SyncParity,
+                clean_pause: true,
+                phase: 0,
+                old_part_uuid: meta.members[2].part_uuid,
+                new_part_uuid: meta.members[2].part_uuid,
+                new_meta_part_uuid: meta.members[2].meta_part_uuid,
+                new_intent_part_uuid: meta.members[2].intent_part_uuid(),
+                cursor_bytes: 4 * 4096,
+                parity_epoch: 0,
+            },
+            TaskCheckpoint {
+                task_kind: TaskKind::ClearData,
+                clean_pause: false,
+                phase: CLEAR_PHASE_PARITY_TAIL,
+                old_part_uuid: meta.members[1].part_uuid,
+                new_part_uuid: meta.members[1].part_uuid,
+                new_meta_part_uuid: meta.members[1].meta_part_uuid,
+                new_intent_part_uuid: None,
+                cursor_bytes: 8 * 4096,
+                parity_epoch: 0,
+            },
+        ],
+    }
+    .encode_page()
+    .expect("sample sync/clear checkpoints encode");
     let ih_params = IntentParams::new(
         *meta.array_guid.as_bytes(),
         *meta.members[1].part_uuid.as_bytes(),
@@ -1214,7 +1278,12 @@ pub fn emit_host_seeds(out_dir: &std::path::Path) -> std::io::Result<usize> {
 
     // 1. fuzz_sealed_page
     write_seed("fuzz_sealed_page", "seed_config", &cfg_page, &mut total)?;
-    write_seed("fuzz_sealed_page", "seed_rebuild", &rs_page, &mut total)?;
+    write_seed(
+        "fuzz_sealed_page",
+        "seed_rebuild",
+        &cp_rebuild_page,
+        &mut total,
+    )?;
     write_seed("fuzz_sealed_page", "seed_intent_hdr", &ih_page, &mut total)?;
     write_seed("fuzz_sealed_page", "seed_intent_bm", &bm_page, &mut total)?;
     write_seed("fuzz_sealed_page", "seed_empty", &[], &mut total)?;
@@ -1238,15 +1307,26 @@ pub fn emit_host_seeds(out_dir: &std::path::Path) -> std::io::Result<usize> {
     )?;
     write_seed("fuzz_config_page", "seed_empty", &[], &mut total)?;
 
-    // 3. fuzz_rebuild_state
-    write_seed("fuzz_rebuild_state", "seed_valid", &rs_page, &mut total)?;
+    // 3. fuzz_task_checkpoints
     write_seed(
-        "fuzz_rebuild_state",
+        "fuzz_task_checkpoints",
+        "seed_valid_rebuild",
+        &cp_rebuild_page,
+        &mut total,
+    )?;
+    write_seed(
+        "fuzz_task_checkpoints",
+        "seed_valid_sync_clear",
+        &cp_sync_clear_page,
+        &mut total,
+    )?;
+    write_seed(
+        "fuzz_task_checkpoints",
         "seed_compact",
         &[0, 1, 2, 3, 4, 5, 6, 7],
         &mut total,
     )?;
-    write_seed("fuzz_rebuild_state", "seed_empty", &[], &mut total)?;
+    write_seed("fuzz_task_checkpoints", "seed_empty", &[], &mut total)?;
 
     // 4. fuzz_intent_log
     write_seed("fuzz_intent_log", "seed_header", &ih_page, &mut total)?;
@@ -1397,19 +1477,23 @@ pub fn emit_host_seeds(out_dir: &std::path::Path) -> std::io::Result<usize> {
 pub mod structured {
     use arbitrary::Unstructured;
     use ferraid_core::blockdev::BlockDev;
+    use ferraid_core::checkpoints::{
+        CLEAR_PHASE_PARITY_TAIL, CLEAR_PHASE_PAYLOAD, MAX_CHECKPOINT_SLOTS, TaskCheckpoint,
+        TaskCheckpoints, TaskKind,
+    };
     use ferraid_core::config_store::read_best;
     use ferraid_core::format::config_page::{CONFIG_MIN_BYTES, CONFIG_PAYLOAD_LEN, ConfigPage};
+    use ferraid_core::format::config_page::{MEMBER_FLAG_CLEARING, MEMBER_FLAG_SYNCING};
     use ferraid_core::format::sealed::{
         FORMAT_VERSION, PAGE_SIZE, PageRole, SEALED_BODY_LEN, SealedPage,
     };
     use ferraid_core::intent::{IntentBitmapPage, IntentHeaderPage, IntentLog};
     use ferraid_core::meta::{
         ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, Guid, Hash128, IntentPartUuid,
-        MAX_ARRAY_NAME_LEN, MAX_MEMBERS, MemberMeta, MemberRole, MemberRoleSpec, MemberState,
-        MetaPartUuid, PayloadPartUuid, PoolGuid, PoolName,
+        MAX_ARRAY_NAME_LEN, MAX_MEMBERS, MemberMeta, MemberRoleSpec, MemberState, MetaPartUuid,
+        PayloadPartUuid, PoolGuid, PoolName,
     };
     use ferraid_core::parity::{DataSlot, ParityKind};
-    use ferraid_core::rebuild_state::RebuildState;
 
     use super::{PAGE, write_page_durable};
     use crate::testkit::drive;
@@ -1543,6 +1627,7 @@ pub mod structured {
             max_data_usable = max_data_usable.max(usable_bytes);
             let state = match u.int_in_range(0..=5u8).unwrap_or(0) {
                 0 => MemberState::Failed,
+                1 if i > 0 => MemberState::Clearing,
                 _ => MemberState::Ok,
             };
             let meta_uuid = match placement {
@@ -1565,6 +1650,7 @@ pub mod structured {
             let extra = u.int_in_range(0..=4u64).unwrap_or(0) * step_bytes;
             let state = match u.int_in_range(0..=5u8).unwrap_or(0) {
                 0 => MemberState::Failed,
+                1 => MemberState::Syncing,
                 _ => MemberState::Ok,
             };
             let parity_epoch: u64 = u.int_in_range(0..=100u64).unwrap_or(0);
@@ -1601,41 +1687,111 @@ pub mod structured {
         }
     }
 
-    /// Draw a guaranteed-valid [`RebuildState`] from `u` (all GUIDs non-zero,
-    /// valid `Data`/`Parity` role).
-    pub fn draw_valid_rebuild_state(u: &mut Unstructured<'_>) -> RebuildState {
+    /// Draw a guaranteed-valid [`TaskCheckpoints`] from `u` covering both
+    /// single-slot `Rebuild*` and multi-slot `SyncParity`/`ClearData` modes.
+    pub fn draw_valid_task_checkpoints(u: &mut Unstructured<'_>) -> TaskCheckpoints {
         let array_guid = PoolGuid::try_new(draw_nonzero_guid(u)).expect("non-zero pool guid");
-        let old_part_uuid =
-            PayloadPartUuid::try_new(draw_nonzero_guid(u)).expect("non-zero old part uuid");
-        let new_part_uuid =
-            PayloadPartUuid::try_new(draw_nonzero_guid(u)).expect("non-zero new part uuid");
-        let member_role = if u.arbitrary().unwrap_or(false) {
-            MemberRole::Parity
+        let is_rebuild = u.arbitrary().unwrap_or(false);
+        if is_rebuild {
+            let old_part_uuid =
+                PayloadPartUuid::try_new(draw_nonzero_guid(u)).expect("non-zero old part uuid");
+            let new_part_uuid =
+                PayloadPartUuid::try_new(draw_nonzero_guid(u)).expect("non-zero new part uuid");
+            let task_kind = if u.arbitrary().unwrap_or(false) {
+                TaskKind::RebuildParity
+            } else {
+                TaskKind::RebuildData
+            };
+            let new_meta_part_uuid = if u.arbitrary().unwrap_or(false) {
+                Some(MetaPartUuid::try_new(draw_nonzero_guid(u)).expect("non-zero meta part uuid"))
+            } else {
+                None
+            };
+            let new_intent_part_uuid =
+                if task_kind == TaskKind::RebuildParity && u.arbitrary().unwrap_or(false) {
+                    Some(
+                        IntentPartUuid::try_new(draw_nonzero_guid(u))
+                            .expect("non-zero intent part uuid"),
+                    )
+                } else {
+                    None
+                };
+            let parity_epoch = if task_kind == TaskKind::RebuildParity {
+                u.arbitrary().unwrap_or(0)
+            } else {
+                0
+            };
+            TaskCheckpoints {
+                array_guid,
+                entries: vec![TaskCheckpoint {
+                    task_kind,
+                    clean_pause: u.arbitrary().unwrap_or(false),
+                    phase: 0,
+                    old_part_uuid,
+                    new_part_uuid,
+                    new_meta_part_uuid,
+                    new_intent_part_uuid,
+                    cursor_bytes: u.arbitrary().unwrap_or(0),
+                    parity_epoch,
+                }],
+            }
         } else {
-            MemberRole::Data
-        };
-        let new_meta_part_uuid = if u.arbitrary().unwrap_or(false) {
-            Some(MetaPartUuid::try_new(draw_nonzero_guid(u)).expect("non-zero meta part uuid"))
-        } else {
-            None
-        };
-        let new_intent_part_uuid = if member_role == MemberRole::Parity
-            && u.arbitrary().unwrap_or(false)
-        {
-            Some(IntentPartUuid::try_new(draw_nonzero_guid(u)).expect("non-zero intent part uuid"))
-        } else {
-            None
-        };
-        RebuildState {
-            array_guid,
-            member_role,
-            clean_pause: u.arbitrary().unwrap_or(false),
-            old_part_uuid,
-            new_part_uuid,
-            new_meta_part_uuid,
-            new_intent_part_uuid,
-            cursor_bytes: u.arbitrary().unwrap_or(0),
-            parity_epoch: u.arbitrary().unwrap_or(0),
+            let count = u.int_in_range(1..=MAX_CHECKPOINT_SLOTS).unwrap_or(1);
+            let base_tag: u8 = u.arbitrary().unwrap_or(1).max(1);
+            let mut entries = Vec::with_capacity(count);
+            for i in 0..count {
+                let mut raw = [0u8; 16];
+                raw[0] = base_tag;
+                raw[8..16].copy_from_slice(&((i as u64) + 1).to_le_bytes());
+                let part_uuid = PayloadPartUuid::try_new(Guid(raw)).expect("non-zero part uuid");
+                let task_kind = if u.arbitrary().unwrap_or(false) {
+                    TaskKind::SyncParity
+                } else {
+                    TaskKind::ClearData
+                };
+                let new_meta_part_uuid = if u.arbitrary().unwrap_or(false) {
+                    Some(
+                        MetaPartUuid::try_new(draw_nonzero_guid(u))
+                            .expect("non-zero meta part uuid"),
+                    )
+                } else {
+                    None
+                };
+                let new_intent_part_uuid =
+                    if task_kind == TaskKind::SyncParity && u.arbitrary().unwrap_or(false) {
+                        Some(
+                            IntentPartUuid::try_new(draw_nonzero_guid(u))
+                                .expect("non-zero intent part uuid"),
+                        )
+                    } else {
+                        None
+                    };
+                let phase = if task_kind == TaskKind::ClearData && u.arbitrary().unwrap_or(false) {
+                    CLEAR_PHASE_PARITY_TAIL
+                } else {
+                    CLEAR_PHASE_PAYLOAD
+                };
+                let parity_epoch = if task_kind == TaskKind::SyncParity {
+                    u.arbitrary().unwrap_or(0)
+                } else {
+                    0
+                };
+                entries.push(TaskCheckpoint {
+                    task_kind,
+                    clean_pause: u.arbitrary().unwrap_or(false),
+                    phase,
+                    old_part_uuid: part_uuid,
+                    new_part_uuid: part_uuid,
+                    new_meta_part_uuid,
+                    new_intent_part_uuid,
+                    cursor_bytes: u.arbitrary().unwrap_or(0),
+                    parity_epoch,
+                });
+            }
+            TaskCheckpoints {
+                array_guid,
+                entries,
+            }
         }
     }
 
@@ -1658,7 +1814,7 @@ pub mod structured {
             1 => {
                 corrupt.format_version = match u.int_in_range(0..=2u8).unwrap_or(2) {
                     0 => 0u32.into(),
-                    1 => 1u32.into(),
+                    1 => (FORMAT_VERSION + 2).into(),
                     _ => (FORMAT_VERSION + 1).into(),
                 };
             }
@@ -1711,7 +1867,7 @@ pub mod structured {
             1 => {
                 corrupt.format_version = match u.int_in_range(0..=2u8).unwrap_or(2) {
                     0 => 0u32.into(),
-                    1 => 1u32.into(),
+                    1 => (FORMAT_VERSION + 2).into(),
                     _ => (FORMAT_VERSION + 1).into(),
                 };
             }
@@ -1752,14 +1908,14 @@ pub mod structured {
     ) -> [u8; PAGE_SIZE] {
         let mut p = ConfigPage::try_from_meta(base_meta, higher_seqno, higher_epoch, Hash128::ZERO)
             .expect("valid base_meta encodes");
-        let mode = u.int_in_range(0..=21u8).unwrap_or(0);
+        let mode = u.int_in_range(0..=22u8).unwrap_or(0);
         match mode {
             // --- Header defects (0..=10) ---
             0 => p.header.magic[0] ^= 0xFF,
             1 => p.header.format_version = (FORMAT_VERSION + 1).into(),
             2 => {
                 p.header.role = if u.arbitrary().unwrap_or(false) {
-                    PageRole::RebuildState as u8
+                    PageRole::TaskCheckpoints as u8
                 } else {
                     PageRole::IntentHeader as u8
                 };
@@ -1838,6 +1994,15 @@ pub mod structured {
                 }
             }
             20 => p.payload.meta_header.region_size = 0u64.into(),
+            21 => {
+                let m_idx = u
+                    .int_in_range(0..=(base_meta.members.len() - 1))
+                    .unwrap_or(0);
+                p.payload.members[m_idx].flags = (p.payload.members[m_idx].flags.get()
+                    | MEMBER_FLAG_CLEARING
+                    | MEMBER_FLAG_SYNCING)
+                    .into();
+            }
             _ => {
                 // Non-zero unused member slot entry.
                 if base_meta.members.len() < MAX_MEMBERS {
@@ -2057,9 +2222,9 @@ mod tests {
                 serde_json::from_slice(&json).expect("ArrayMeta deserializes from JSON");
             assert_eq!(from_json, meta);
 
-            let rs = structured::draw_valid_rebuild_state(&mut u);
-            let rs_page = rs.encode_page();
-            assert_eq!(RebuildState::decode_page(&rs_page), Some(rs));
+            let tc = structured::draw_valid_task_checkpoints(&mut u);
+            let tc_page = tc.encode_page().expect("generated checkpoints encode");
+            assert_eq!(TaskCheckpoints::decode_page(&tc_page), Some(tc));
         }
     }
 
@@ -2106,8 +2271,8 @@ mod tests {
             );
         }
 
-        // Sweep across 0..64 input bytes so every config-page corruption mode (0..=21) fires,
-        // and prove all 16 distinct ConfigDecodeError discriminants are actually produced.
+        // Sweep across 0..64 input bytes so every config-page corruption mode (0..=22) fires,
+        // and prove all 17 distinct ConfigDecodeError discriminants are actually produced.
         let meta = sample_meta();
         let mut seen_cfg_errors = std::collections::BTreeSet::new();
         for seed_b in 0..64u8 {
@@ -2123,8 +2288,8 @@ mod tests {
         }
         assert_eq!(
             seen_cfg_errors.len(),
-            16,
-            "expected all 16 ConfigDecodeError variants across 22 corruption modes"
+            17,
+            "expected all 17 ConfigDecodeError variants across 23 corruption modes"
         );
     }
 
@@ -2139,7 +2304,7 @@ mod tests {
                 .unwrap_or_else(|f| panic!("fuzz_parsers_one({seed:#x}) failed: {f}"));
             assert_eq!(s.sealed_page_inputs, ROUNDS as u64);
             assert_eq!(s.config_page_inputs, ROUNDS as u64);
-            assert_eq!(s.rebuild_state_inputs, ROUNDS as u64);
+            assert_eq!(s.task_checkpoints_inputs, ROUNDS as u64);
             assert_eq!(s.intent_log_inputs, ROUNDS as u64);
             assert_eq!(s.array_meta_inputs, ROUNDS as u64);
             assert_eq!(s.rpc_json_inputs, ROUNDS as u64);

@@ -425,6 +425,15 @@ pub enum ParitySlotSpec {
         intent_mode: SimIntentMode,
         intent_regions: Option<u64>,
     },
+    /// Newly added `MemberState::Syncing` parity disk: starts in
+    /// `ParitySlotState::Rebuilding` with an all-dirty intent log and is
+    /// excluded from `healthy_dirty_region_union()` and reconstruction reads
+    /// until promoted.
+    Syncing {
+        dev: SimDev,
+        intent_dev: SimDev,
+        intent_mode: SimIntentMode,
+    },
     Failed {
         len_bytes: u64,
         io_align: u32,
@@ -468,6 +477,14 @@ impl ParitySlotSpec {
         self
     }
 
+    pub fn syncing(dev: SimDev, intent_dev: SimDev) -> Self {
+        Self::Syncing {
+            dev,
+            intent_dev,
+            intent_mode: SimIntentMode::OnDisk,
+        }
+    }
+
     pub fn failed(len_bytes: u64, io_align: u32) -> Self {
         Self::Failed {
             len_bytes,
@@ -477,7 +494,7 @@ impl ParitySlotSpec {
 
     pub fn io_align(&self) -> u32 {
         match self {
-            Self::Healthy { dev, .. } => dev.io_align(),
+            Self::Healthy { dev, .. } | Self::Syncing { dev, .. } => dev.io_align(),
             Self::Failed { io_align, .. } | Self::Absent { io_align, .. } => *io_align,
         }
     }
@@ -538,6 +555,22 @@ async fn parity_inits_from_specs(
                     }
                 };
                 inits.push(ParityMemberInit::Healthy { kind, dev, intent });
+                modes.push(Some(intent_mode));
+            }
+            ParitySlotSpec::Syncing {
+                dev,
+                intent_dev,
+                intent_mode,
+            } => {
+                let intent = create_intent_with_regions(
+                    &intent_dev,
+                    params.region,
+                    min_rc,
+                    params.uuid,
+                    true,
+                )
+                .await?;
+                inits.push(ParityMemberInit::Syncing { kind, dev, intent });
                 modes.push(Some(intent_mode));
             }
             ParitySlotSpec::Failed {

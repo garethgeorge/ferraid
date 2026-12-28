@@ -293,7 +293,9 @@ fn apply_member_mutation(doc: &mut ArrayMeta, rng: &mut ChaCha8Rng, new_name: Po
                 let idx = non_cfg_data[rng.random_range(0..non_cfg_data.len())];
                 doc.members[idx].state = match doc.members[idx].state {
                     MemberState::Ok => MemberState::Failed,
-                    MemberState::Failed => MemberState::Ok,
+                    MemberState::Failed | MemberState::Clearing | MemberState::Syncing => {
+                        MemberState::Ok
+                    }
                 };
             }
         }

@@ -30,14 +30,17 @@ use ferraid_core::array::{
     OpKind, ParityMemberInit, VERIFY_MISMATCH_SAMPLE_CAP,
 };
 use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError};
+use ferraid_core::checkpoints::{
+    ResumeDecision, TaskCheckpoint, TaskCheckpoints, TaskKind, compute_resume_plan,
+};
 use ferraid_core::disk::{DevErrorClass, DiskMetrics, IntentMeteredDev, IoOpKind};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::intent::{IntentError, IntentLog, IntentParams, device_len_required};
 use ferraid_core::layout::ArrayLayout;
 use ferraid_core::meta::MemberRole;
+use ferraid_core::meta::MemberState;
 use ferraid_core::parity::ParityKind;
-use ferraid_core::rebuild_state::{RebuildResumeDecision, RebuildState, compute_resume_plan};
 use ferraid_proto::telemetry::{LatencyHist, compute_array_totals, compute_disk_rates};
 use ferraid_sim::testkit::{
     RigParams, SimRig, check_parity, create_intent, data_inits, drive, health_for, intent_dev_len,
@@ -1102,19 +1105,23 @@ fn mid_rebuild_crash_resumed_at_cursor_bytes_matches_oracle() {
             let sp = spare.clone();
             drive(&mut ex, async move { sp.flush().await }).unwrap();
         }
-        let persisted_state = RebuildState {
+        let persisted_state = TaskCheckpoints {
             array_guid: ferraid_core::meta::PoolGuid::from_bytes(UUID).unwrap(),
-            member_role: MemberRole::Data,
-            clean_pause: false,
-            old_part_uuid: ferraid_core::meta::PayloadPartUuid::from_bytes([0x11; 16]).unwrap(),
-            new_part_uuid: ferraid_core::meta::PayloadPartUuid::from_bytes([0x22; 16]).unwrap(),
-            new_meta_part_uuid: None,
-            new_intent_part_uuid: None,
-            cursor_bytes: checkpoint,
-            parity_epoch: 0,
+            entries: vec![TaskCheckpoint {
+                task_kind: TaskKind::RebuildData,
+                clean_pause: false,
+                phase: 0,
+                old_part_uuid: ferraid_core::meta::PayloadPartUuid::from_bytes([0x11; 16]).unwrap(),
+                new_part_uuid: ferraid_core::meta::PayloadPartUuid::from_bytes([0x22; 16]).unwrap(),
+                new_meta_part_uuid: None,
+                new_intent_part_uuid: None,
+                cursor_bytes: checkpoint,
+                parity_epoch: 0,
+            }],
         };
-        let state_page = persisted_state.encode_page();
-        let reloaded_state = RebuildState::decode_page(&state_page).unwrap();
+        let state_page = persisted_state.encode_page().unwrap();
+        let reloaded_doc = TaskCheckpoints::decode_page(&state_page).unwrap();
+        let reloaded_state = &reloaded_doc.entries[0];
         assert_eq!(reloaded_state.cursor_bytes, checkpoint);
 
         // Advance 8 KiB MORE WITHOUT flushing + issue an interleaved live write
@@ -1161,15 +1168,15 @@ fn mid_rebuild_crash_resumed_at_cursor_bytes_matches_oracle() {
         reopened.core.mark_absent(target);
         let boot_dirty: Vec<u64> = reopened.core.dirty_region_union().ones().collect();
         let (resume_cursor, recompute_regions) = match compute_resume_plan(
-            &reloaded_state,
+            reloaded_state,
             MemberRole::Data,
-            true,
+            MemberState::Failed,
             0,
             Some(&boot_dirty),
             REGION,
         ) {
-            RebuildResumeDecision::ResumeAt(c) => (c, Vec::new()),
-            RebuildResumeDecision::RecomputeRegionsThenResume {
+            ResumeDecision::ResumeAt(c) => (c, Vec::new()),
+            ResumeDecision::RecomputeRegionsThenResume {
                 regions,
                 cursor_bytes,
             } => (cursor_bytes, regions),

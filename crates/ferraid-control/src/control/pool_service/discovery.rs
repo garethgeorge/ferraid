@@ -3,11 +3,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Result, bail, ensure};
+use ferraid_core::checkpoints::TaskKind;
 use ferraid_core::meta::{ArrayMeta, ConfigPlacement, Guid, MemberRole, MemberState};
 use ferraid_proto::rpc::{RpcErrorCode, RpcRequest, RpcResponse};
 
 use crate::control::errors::classify_error_code;
 use crate::control::ipc::{self, RpcClientError};
+use ferraid_datapath::disk::checkpoints::{checkpoints_path, read_checkpoints};
 use ferraid_datapath::disk::device::{has_sysfs_holders, open_inspect_backing};
 use ferraid_datapath::disk::host_config::{
     effective_intent_dir, host_config_path, matches_pool_selector, resolve_host_config_dir,
@@ -18,7 +20,6 @@ use ferraid_datapath::disk::pool_lock::{
     mon_sock_path, pools_run_dir, read_runtime_meta, scan_runtime_pools,
 };
 use ferraid_datapath::disk::probe::{ProbedPool, ScanConfig, probe_pools};
-use ferraid_datapath::disk::rebuild_state::{read_rebuild_state, rebuild_state_path};
 use ferraid_datapath::disk::select::{PoolLocality, classify_pool_locality};
 
 // ---- Unified Pool Discovery & Target Resolution ----------------------------
@@ -112,8 +113,8 @@ pub struct KnownPool {
     pub member_paths: BTreeMap<Guid, String>,
     pub config_replica_count: usize,
     pub config_redundancy_warning: Option<String>,
-    /// True when `<pools_base>/<pool_guid>/rebuild.state` exists and targets a
-    /// currently failed member (interrupted disk rebuild pending resume).
+    /// True when `<pools_base>/<pool_guid>/checkpoints.state` targets a pending
+    /// member task or any member is in `MemberState::Syncing | Clearing`.
     pub rebuild_pending: bool,
 }
 
@@ -172,17 +173,33 @@ pub fn discover_local_pools(run_dir: &Path, host_config_dir: Option<&Path>) -> V
         };
         let admin_sock = admin_sock_path(run_dir, guid);
         let mon_sock = mon_sock_path(run_dir, guid);
-        let rebuild_pending = read_rebuild_state(&rebuild_state_path(&intent_base, &guid.to_hex()))
-            .ok()
-            .flatten()
-            .is_some_and(|st| {
-                st.array_guid.as_guid() == guid
-                    && env.meta.members.iter().any(|m| {
-                        m.state == MemberState::Failed
-                            && m.role() == st.member_role
-                            && m.part_uuid == st.old_part_uuid
-                    })
-            });
+        let has_syncing_or_clearing = env
+            .meta
+            .members
+            .iter()
+            .any(|m| matches!(m.state, MemberState::Syncing | MemberState::Clearing));
+        let has_matching_checkpoint =
+            read_checkpoints(&checkpoints_path(&intent_base, &guid.to_hex()))
+                .ok()
+                .flatten()
+                .is_some_and(|doc| {
+                    doc.array_guid.as_guid() == guid
+                        && doc.entries.iter().any(|st| {
+                            let expected_state = match st.task_kind {
+                                TaskKind::RebuildData | TaskKind::RebuildParity => {
+                                    MemberState::Failed
+                                }
+                                TaskKind::SyncParity => MemberState::Syncing,
+                                TaskKind::ClearData => MemberState::Clearing,
+                            };
+                            env.meta.members.iter().any(|m| {
+                                m.state == expected_state
+                                    && m.role() == st.task_kind.member_role()
+                                    && m.part_uuid == st.old_part_uuid
+                            })
+                        })
+                });
+        let rebuild_pending = has_syncing_or_clearing || has_matching_checkpoint;
         let candidate = KnownPool {
             pool_guid: guid,
             pool_name: env.meta.array_name.to_string(),

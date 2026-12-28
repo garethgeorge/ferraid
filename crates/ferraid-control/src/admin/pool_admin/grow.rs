@@ -4,12 +4,15 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use ferraid_core::blockdev::{AlignedBuf, BLOCK_ALIGN};
 use ferraid_core::file_dev::FileDev;
+use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::layout::ArrayLayout;
 use ferraid_core::meta::{ArrayMeta, Guid, MemberRole, MemberState, MetaPartUuid, PayloadPartUuid};
 use ferraid_core::parity::{MAX_DATA_DISKS, MAX_DATA_SLOT, MAX_PARITY, ParityKind};
 use ferraid_datapath::disk::device::AnyExclusiveBacking;
 use ferraid_datapath::disk::host_config::pool_intent_path;
-use ferraid_datapath::disk::member_format::{format_parity_intent, intent_params_with_epoch};
+use ferraid_datapath::disk::member_format::{
+    format_parity_intent, intent_params_with_epoch, zero_ab_header_pages,
+};
 use ferraid_datapath::disk::planner::{FingerprintTarget, fingerprint_plan};
 use ferraid_datapath::disk::preflight::{
     InspectedDevice, dedup_canonical_devices, ensure_not_pool_member,
@@ -340,9 +343,11 @@ fn plan_add(
         let mut staged_meta = view.meta.clone();
         for (spec, item) in specs.iter().zip(&planned.layouts) {
             let item = item.as_ref().expect("all_planned");
-            staged_meta
-                .members
-                .push(item.staged_member_meta(spec.role, spec.slot, io_align)?);
+            let mut mm = item.staged_member_meta(spec.role, spec.slot, io_align)?;
+            if spec.role == MemberRole::Parity {
+                mm.state = MemberState::Syncing;
+            }
+            staged_meta.members.push(mm);
         }
         staged_meta
             .validate()
@@ -675,7 +680,7 @@ impl<'a> OfflineOp for AddDisksOp<'a> {
 
         for ((spec, open_handle), layout_opt) in specs.iter().zip(opened).zip(pa.planned.layouts) {
             let layout = layout_opt.expect("verified Ok in enforce_planned_targets");
-            let committed = commit_planned_member(
+            let mut committed = commit_planned_member(
                 spec.path,
                 spec.role,
                 spec.slot,
@@ -701,7 +706,24 @@ impl<'a> OfflineOp for AddDisksOp<'a> {
             }
 
             let part_uuid = committed.member.part_uuid;
-            if let Some((meta_pu, meta_slice)) = committed.meta_slice {
+            if spec.role == MemberRole::Parity {
+                // Newly added parity members start in `MemberState::Syncing`
+                // with a blank/zeroed GPT Partition 2 and stay OUT of
+                // `ConfigMirror` until online background sync completes and
+                // promotes them via `commit_config_adding_replica`.
+                committed.member.state = MemberState::Syncing;
+                if let Some((_meta_pu, meta_slice)) = committed.meta_slice.take() {
+                    let zero_page = AlignedBuf::new(PAGE_SIZE);
+                    smol::block_on(zero_ab_header_pages(&meta_slice, &zero_page)).with_context(
+                        || {
+                            format!(
+                                "zero blank config partition on syncing parity {}",
+                                spec.path.display()
+                            )
+                        },
+                    )?;
+                }
+            } else if let Some((meta_pu, meta_slice)) = committed.meta_slice {
                 extra_mirror_disks.push((part_uuid, meta_pu, meta_slice));
             }
             added.push((
@@ -732,12 +754,28 @@ impl<'a> OfflineOp for AddDisksOp<'a> {
             };
         }
 
+        let full_resync = pa.parity_resync_kind == AddParityResyncKind::Full;
+        if full_resync {
+            // Pre-check checked_add(1) overflow before committing config update.
+            lp.meta
+                .clone()
+                .bump_syncing_parity_epochs()
+                .context("bump syncing parity epochs before full resync")?;
+        }
         let (seqno, _) = sync_and_commit_offline_update(
             lp,
             None,
             extra_mirror_disks,
             "commit config update",
-            |m| m.members.extend(new_members.clone()),
+            |m| {
+                if full_resync {
+                    // Fence any pre-existing `Syncing` parity checkpoint when
+                    // adding non-zeroed data disks invalidates all parity.
+                    m.bump_syncing_parity_epochs()
+                        .expect("pre-checked syncing parity epoch bump");
+                }
+                m.members.extend(new_members.clone());
+            },
         )?;
 
         staging.disarm();
@@ -808,7 +846,7 @@ fn compute_and_check_add_parity_cover(
         .collect();
     let parity_cover = layout.required_parity_len_aligned(data_usables, io_align);
     for m in meta.members_of(MemberRole::Parity) {
-        if m.state != MemberState::Ok {
+        if !matches!(m.state, MemberState::Ok | MemberState::Syncing) {
             continue;
         }
         if m.usable_bytes < parity_cover {

@@ -28,10 +28,10 @@ fn fuzz_config_page() {
 }
 
 #[test]
-fn fuzz_rebuild_state() {
-    bolero::check!(name = "fuzz_rebuild_state")
+fn fuzz_task_checkpoints() {
+    bolero::check!(name = "fuzz_task_checkpoints")
         .with_iterations(128)
-        .for_each(ferraid_sim::parser_fuzz::fuzz_rebuild_state_bytes);
+        .for_each(ferraid_sim::parser_fuzz::fuzz_task_checkpoints_bytes);
 }
 
 #[test]
@@ -130,7 +130,7 @@ fn all_bolero_seeds_present_and_replay() {
     use ferraid_sim::parser_fuzz::{
         assert_valid_structured_config_page_seed, emit_host_seeds, fuzz_array_meta_bytes,
         fuzz_config_page_bytes, fuzz_config_slots_bytes, fuzz_intent_log_bytes,
-        fuzz_rebuild_state_bytes, fuzz_rpc_json_bytes, fuzz_sealed_page_bytes,
+        fuzz_rpc_json_bytes, fuzz_sealed_page_bytes, fuzz_task_checkpoints_bytes,
     };
     use ferraid_sim::sim_fuzz::{
         fuzz_array_core_bytes, fuzz_config_2pc_bytes, fuzz_sync_reentrant_bytes,
@@ -187,7 +187,7 @@ fn all_bolero_seeds_present_and_replay() {
     let host_targets: &[HostTargetEntry] = &[
         ("fuzz_sealed_page", true, fuzz_sealed_page_bytes),
         ("fuzz_config_page", true, fuzz_config_page_bytes),
-        ("fuzz_rebuild_state", false, fuzz_rebuild_state_bytes),
+        ("fuzz_task_checkpoints", false, fuzz_task_checkpoints_bytes),
         ("fuzz_intent_log", true, fuzz_intent_log_bytes),
         ("fuzz_array_meta", true, fuzz_array_meta_bytes),
         ("fuzz_rpc_json", true, fuzz_rpc_json_bytes),

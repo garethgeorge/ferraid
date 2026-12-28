@@ -259,7 +259,7 @@ impl CoordState {
         if !self.boot.read_only {
             return None;
         }
-        let dirty_regions = self.core.dirty_region_union().count_ones();
+        let dirty_regions = self.core.healthy_dirty_region_union().count_ones();
         if self.boot.read_only_was_clean && dirty_regions == 0 {
             return None;
         }

@@ -36,7 +36,7 @@ use crate::disk::probe::ScanConfig;
 use crate::disk::select::PoolLocality;
 
 pub use phase1::{
-    InspectedPool, find_missing_ok_members_in_selected, inspect_pool_readonly,
+    InspectedPool, find_missing_active_members_in_selected, inspect_pool_readonly,
     phase1_lockless_consensus,
 };
 pub use recovery::{
@@ -45,13 +45,13 @@ pub use recovery::{
 };
 pub use resolve::{assemble_for_daemon, open_offline_pool, open_offline_pool_with_lock};
 
-/// Standardized resolution guidance when missing `MemberState::Ok` disks cannot
-/// be bypassed with `--allow-missing-disks`.
+/// Standardized resolution guidance when missing active (`Ok`/`Clearing`/`Syncing`)
+/// disks cannot be bypassed with `--allow-missing-disks`.
 pub const MISSING_MEMBERS_HARD_RESOLUTION: &str = "reconnect the disk(s), mark them failed (`ferraid disk fail`), or replace them \
      (`ferraid disk replace`) before running other operations on this pool.";
 
-/// One expected `MemberState::Ok` pool member that could not be found during
-/// discovery or assembly.
+/// One expected active (`Ok`, `Clearing`, or `Syncing`) pool member that could
+/// not be found during discovery or assembly.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MissingMember {
     pub label: String,
@@ -73,17 +73,17 @@ impl MissingMember {
     }
 }
 
-/// Collect every `MemberState::Ok` member in `meta` (in canonical data-then-parity
-/// order, excluding any GUID in `skip_guids`) whose `part_uuid` is absent from
-/// `is_present`.
-pub fn collect_missing_ok_members(
+/// Collect every active (`MemberState::Ok | Clearing | Syncing`) member in
+/// `meta` (in canonical data-then-parity order, excluding any GUID in
+/// `skip_guids`) whose `part_uuid` is absent from `is_present`.
+pub fn collect_missing_active_members(
     meta: &ArrayMeta,
     skip_guids: &BTreeSet<Guid>,
     mut is_present: impl FnMut(Guid) -> bool,
 ) -> Vec<MissingMember> {
     meta.members_of(MemberRole::Data)
         .chain(meta.members_of(MemberRole::Parity))
-        .filter(|m| m.state == MemberState::Ok && !skip_guids.contains(&m.part_uuid.as_guid()))
+        .filter(|m| m.state.is_active() && !skip_guids.contains(&m.part_uuid.as_guid()))
         .filter(|m| !is_present(m.part_uuid.as_guid()))
         .map(MissingMember::missing)
         .collect()
@@ -229,8 +229,8 @@ impl OpenMode {
 pub struct OpenPoolOptions {
     /// Required non-empty pool name, full GUID, or unique `>= 4`-char hex prefix.
     pub pool: String,
-    /// Permit proceeding when expected `MemberState::Ok` data or parity members
-    /// are missing.
+    /// Permit proceeding when expected active (`Ok`/`Clearing`/`Syncing`) data
+    /// or parity members are missing.
     pub allow_missing_disks: bool,
     /// Strictly read-only: skips config creation and roll-forward writes.
     pub read_only: bool,
@@ -238,7 +238,7 @@ pub struct OpenPoolOptions {
     pub allow_foreign: bool,
     /// Optional host config directory (defaults to `default_host_pools_dir()` when `None`).
     pub host_config_dir: Option<PathBuf>,
-    /// Override directory for daemon-owned parity intent logs and `rebuild.state`.
+    /// Override directory for daemon-owned parity intent logs and `checkpoints.state`.
     pub intent_log_dir: Option<PathBuf>,
     /// Unified disk discovery configuration (`/sys/block` UNION `extra_dirs`).
     pub scan: ScanConfig,
@@ -292,11 +292,12 @@ pub struct MemberDisk<D> {
     pub path: PathBuf,
     /// Dedicated GPT `FERRAID_INTENT_TYPE_GUID` partition slice when resolved.
     pub intent_part: Option<(D, IntentLocation)>,
-    /// True when this member was `MemberState::Ok` in config but absent on disk.
+    /// True when this member was active (`Ok`, `Clearing`, or `Syncing`) in
+    /// config but absent on disk.
     pub absent_ok: bool,
 }
 
-/// Unused disk/partition candidate available for resuming an interrupted `rebuild.state`.
+/// Unused disk/partition candidate available for resuming an interrupted `checkpoints.state`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResumeCandidate {
     pub spare_path: PathBuf,

@@ -543,7 +543,7 @@ fn stopped_local_pool_exit_codes_and_degraded_hints() {
     assert_eq!(summary.health, "degraded (2 failed)");
     assert_eq!(summary.note, "ferraid up tank --allow-missing-disks");
 
-    // 4. Pending replacement (failed member + rebuild.state) -> ExitClass::Attention, Warn, "rebuild pending".
+    // 4. Pending replacement (failed member + checkpoints.state) -> ExitClass::Attention, Warn, "rebuild pending".
     let m_repl = base_meta(
         ConfigPlacement::OnDisk,
         MemberState::Failed,

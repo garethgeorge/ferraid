@@ -4,11 +4,11 @@
 
 use ferraid_core::array::{ArrayCore, ArrayError, DiskHealth};
 use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError};
+use ferraid_core::checkpoints::{ResumeDecision, TaskCheckpoint, TaskKind, compute_resume_plan};
 use ferraid_core::disk::IoOpKind;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::intent::IntentLog;
-use ferraid_core::meta::{MemberRole, PayloadPartUuid, PoolGuid};
-use ferraid_core::rebuild_state::{RebuildResumeDecision, RebuildState, compute_resume_plan};
+use ferraid_core::meta::{MemberRole, MemberState, PayloadPartUuid};
 use ferraid_sim::testkit::{
     DataSlotSpec, IntentInitMode, ParitySlotSpec, RigParams, SimRig, assemble_sim_core,
     check_parity_against_images, drive, health_for, intent_dev_len, metrics_for, parity_dev_len,
@@ -808,10 +808,10 @@ fn sim_data_rebuild_crash_resume_fencing_recomputes_dirty_regions() {
         });
     }
 
-    let rstate = RebuildState {
-        array_guid: PoolGuid::from_bytes(UUID).unwrap(),
-        member_role: MemberRole::Data,
+    let rstate = TaskCheckpoint {
+        task_kind: TaskKind::RebuildData,
         clean_pause: false,
+        phase: 0,
         old_part_uuid: PayloadPartUuid::from_bytes([0x11; 16]).unwrap(),
         new_part_uuid: PayloadPartUuid::from_bytes([0x22; 16]).unwrap(),
         new_meta_part_uuid: None,
@@ -867,14 +867,14 @@ fn sim_data_rebuild_crash_resume_fencing_recomputes_dirty_regions() {
     let decision = compute_resume_plan(
         &rstate,
         MemberRole::Data,
-        true,
+        MemberState::Failed,
         0,
         Some(&boot_dirty),
         REGION,
     );
     assert_eq!(
         decision,
-        RebuildResumeDecision::RecomputeRegionsThenResume {
+        ResumeDecision::RecomputeRegionsThenResume {
             regions: vec![0],
             cursor_bytes: ckpt,
         }

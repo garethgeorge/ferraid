@@ -23,6 +23,7 @@ use std::rc::Rc;
 
 use ferraid_core::array::{ArrayCore, ArrayError, DataMemberInit, DiskHealth, ParityMemberInit};
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
+use ferraid_core::checkpoints::{TaskCheckpoint, TaskCheckpoints, TaskKind};
 use ferraid_core::config_store::{ConfigMirror, ConfigUpdateOutcome, FailedReplica, ReplicaId};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::format::sealed::PAGE_SIZE;
@@ -32,10 +33,9 @@ use ferraid_core::intent::{
 use ferraid_core::layout::ArrayLayout;
 use ferraid_core::meta::{
     ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Guid, MemberMeta,
-    MemberRole, MemberState, MetaPartUuid, PayloadPartUuid, PoolGuid, PoolName,
+    MemberState, MetaPartUuid, PayloadPartUuid, PoolGuid, PoolName,
 };
 use ferraid_core::parity::{DataShard, DataSlot, ParityCode, ParityKind, ParityShardMut};
-use ferraid_core::rebuild_state::RebuildState;
 use ferraid_core::sync::AsyncMutex;
 use ferraid_sim::testkit::{
     RigParams, SimRig, check_parity, create_intent, drive, intent_dev_len, make_buf, max_io_align,
@@ -1387,23 +1387,26 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                     }
                 };
                 let old_guid = sg.borrow()[&first_target];
-                let target_role = match first_target {
-                    DiskRef::Data(_) => MemberRole::Data,
-                    DiskRef::Parity(_) => MemberRole::Parity,
+                let task_kind = match first_target {
+                    DiskRef::Data(_) => TaskKind::RebuildData,
+                    DiskRef::Parity(_) => TaskKind::RebuildParity,
                 };
-                let rs1 = RebuildState {
+                let rs1 = TaskCheckpoints {
                     array_guid,
-                    member_role: target_role,
-                    clean_pause: false,
-                    old_part_uuid: old_guid,
-                    new_part_uuid: ferraid_core::meta::PayloadPartUuid::try_new(spare1_guid)
-                        .expect("non-zero spare1 guid"),
-                    new_meta_part_uuid: None,
-                    new_intent_part_uuid: None,
-                    cursor_bytes: 0,
-                    parity_epoch: 0,
+                    entries: vec![TaskCheckpoint {
+                        task_kind,
+                        clean_pause: false,
+                        phase: 0,
+                        old_part_uuid: old_guid,
+                        new_part_uuid: ferraid_core::meta::PayloadPartUuid::try_new(spare1_guid)
+                            .expect("non-zero spare1 guid"),
+                        new_meta_part_uuid: None,
+                        new_intent_part_uuid: None,
+                        cursor_bytes: 0,
+                        parity_epoch: 0,
+                    }],
                 };
-                *rstate.borrow_mut() = Some(rs1.encode_page().to_vec());
+                *rstate.borrow_mut() = Some(rs1.encode_page().unwrap().to_vec());
 
                 match first_target {
                     DiskRef::Data(i) => {

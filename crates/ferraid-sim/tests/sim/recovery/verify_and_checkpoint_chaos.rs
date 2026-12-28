@@ -18,11 +18,14 @@ use std::rc::Rc;
 
 use ferraid_core::array::{ArrayCore, ArrayError, DiskHealth, OpKind, ParityMemberInit};
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
+use ferraid_core::checkpoints::{
+    ResumeDecision, TaskCheckpoint, TaskCheckpoints, TaskKind, compute_resume_plan,
+};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::layout::ArrayLayout;
 use ferraid_core::meta::MemberRole;
+use ferraid_core::meta::MemberState;
 use ferraid_core::parity::ParityKind;
-use ferraid_core::rebuild_state::{RebuildResumeDecision, RebuildState, compute_resume_plan};
 use ferraid_sim::exec::yield_now;
 use ferraid_sim::testkit::{
     RigParams, SimRig, check_parity, create_intent, data_inits, drive, health_for, intent_dev_len,
@@ -859,18 +862,21 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
             drive(&mut ex, async move { sp.flush().await }).unwrap();
         }
         assert_eq!(spare.volatile_sector_count(), 0);
-        let state1 = RebuildState {
+        let state1 = TaskCheckpoints {
             array_guid: ferraid_core::meta::PoolGuid::from_bytes(UUID).unwrap(),
-            member_role: MemberRole::Data,
-            clean_pause: false,
-            old_part_uuid: ferraid_core::meta::PayloadPartUuid::from_bytes([0x11; 16]).unwrap(),
-            new_part_uuid: ferraid_core::meta::PayloadPartUuid::from_bytes([0x22; 16]).unwrap(),
-            new_meta_part_uuid: None,
-            new_intent_part_uuid: None,
-            cursor_bytes: ckpt1,
-            parity_epoch: 0,
+            entries: vec![TaskCheckpoint {
+                task_kind: TaskKind::RebuildData,
+                clean_pause: false,
+                phase: 0,
+                old_part_uuid: ferraid_core::meta::PayloadPartUuid::from_bytes([0x11; 16]).unwrap(),
+                new_part_uuid: ferraid_core::meta::PayloadPartUuid::from_bytes([0x22; 16]).unwrap(),
+                new_meta_part_uuid: None,
+                new_intent_part_uuid: None,
+                cursor_bytes: ckpt1,
+                parity_epoch: 0,
+            }],
         };
-        let dec1 = RebuildState::decode_page(&state1.encode_page()).unwrap();
+        let dec1 = TaskCheckpoints::decode_page(&state1.encode_page().unwrap()).unwrap();
 
         // Advance 2 unflushed chunks past ckpt1, then POWER CUT #1!
         {
@@ -894,17 +900,23 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
         );
         rig.core.mark_absent(target);
         let dirty_1: Vec<u64> = rig.core.dirty_region_union().ones().collect();
-        let (cursor_1, recompute_1) =
-            match compute_resume_plan(&dec1, MemberRole::Data, true, 0, Some(&dirty_1), REGION) {
-                RebuildResumeDecision::ResumeAt(c) => (c, Vec::new()),
-                RebuildResumeDecision::RecomputeRegionsThenResume {
-                    regions,
-                    cursor_bytes,
-                } => (cursor_bytes, regions),
-                other => {
-                    panic!("expected ResumeAt/RecomputeRegionsThenResume({ckpt1}), got {other:?}")
-                }
-            };
+        let (cursor_1, recompute_1) = match compute_resume_plan(
+            &dec1.entries[0],
+            MemberRole::Data,
+            MemberState::Failed,
+            0,
+            Some(&dirty_1),
+            REGION,
+        ) {
+            ResumeDecision::ResumeAt(c) => (c, Vec::new()),
+            ResumeDecision::RecomputeRegionsThenResume {
+                regions,
+                cursor_bytes,
+            } => (cursor_bytes, regions),
+            other => {
+                panic!("expected ResumeAt/RecomputeRegionsThenResume({ckpt1}), got {other:?}")
+            }
+        };
         assert_eq!(cursor_1, ckpt1);
         {
             let c = rig.core.clone();
@@ -958,11 +970,9 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
             drive(&mut ex, async move { sp.flush().await }).unwrap();
         }
         assert_eq!(spare.volatile_sector_count(), 0);
-        let state2 = RebuildState {
-            cursor_bytes: ckpt2,
-            ..state1
-        };
-        let dec2 = RebuildState::decode_page(&state2.encode_page()).unwrap();
+        let mut state2 = state1.clone();
+        state2.entries[0].cursor_bytes = ckpt2;
+        let dec2 = TaskCheckpoints::decode_page(&state2.encode_page().unwrap()).unwrap();
 
         // Advance 1 unflushed chunk past ckpt2, then POWER CUT #2 (reordered)!
         {
@@ -985,17 +995,23 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
         );
         rig.core.mark_absent(target);
         let dirty_2: Vec<u64> = rig.core.dirty_region_union().ones().collect();
-        let (cursor_2, recompute_2) =
-            match compute_resume_plan(&dec2, MemberRole::Data, true, 0, Some(&dirty_2), REGION) {
-                RebuildResumeDecision::ResumeAt(c) => (c, Vec::new()),
-                RebuildResumeDecision::RecomputeRegionsThenResume {
-                    regions,
-                    cursor_bytes,
-                } => (cursor_bytes, regions),
-                other => {
-                    panic!("expected ResumeAt/RecomputeRegionsThenResume({ckpt2}), got {other:?}")
-                }
-            };
+        let (cursor_2, recompute_2) = match compute_resume_plan(
+            &dec2.entries[0],
+            MemberRole::Data,
+            MemberState::Failed,
+            0,
+            Some(&dirty_2),
+            REGION,
+        ) {
+            ResumeDecision::ResumeAt(c) => (c, Vec::new()),
+            ResumeDecision::RecomputeRegionsThenResume {
+                regions,
+                cursor_bytes,
+            } => (cursor_bytes, regions),
+            other => {
+                panic!("expected ResumeAt/RecomputeRegionsThenResume({ckpt2}), got {other:?}")
+            }
+        };
         assert_eq!(cursor_2, ckpt2);
         {
             let c = rig.core.clone();

@@ -11,6 +11,7 @@ use crate::test_support::{AttachedSet, make_sparse, tempdir};
 
 use ferraid_core::array::{DiskHealth, ExternalIntentErrorPolicy, OpKind};
 use ferraid_core::blockdev::AlignedBuf;
+use ferraid_core::checkpoints::{TaskCheckpoint, TaskCheckpoints, TaskKind};
 use ferraid_core::config_store::{ConfigMirror, ReplicaId};
 use ferraid_core::file_dev::FileDev;
 use ferraid_core::format::config_page::{SlotInspectStatus, inspect_config_device};
@@ -19,12 +20,12 @@ use ferraid_core::meta::{
     MemberState, PoolGuid, PoolName,
 };
 use ferraid_core::parity::{DataSlot, ParityKind};
-use ferraid_core::rebuild_state::RebuildState;
 use ferraid_proto::rpc::{ConfirmFlags, ConflictReason, JobAction, PlanAction, RpcErrorCode};
 use ferraid_proto::status::{
     CompletedJob, FailureReason, JobOutcome, JobTerminalState, MetadataStatus, PoolWarning,
 };
 
+use crate::disk::checkpoints::{checkpoints_path, read_checkpoints, write_checkpoints};
 use crate::disk::device::{ReadWrite, open_exclusive_backing};
 use crate::disk::gpt::{
     DEFAULT_META_PARTITION_BYTES, FERRAID_INTENT_TYPE_GUID_BYTES, FERRAID_META_TYPE_GUID_BYTES,
@@ -39,7 +40,6 @@ use crate::disk::member_format::{
     commit_gpt_member, find_member_gpt_layout, format_host_intent_file, generate_guid,
     intent_params_with_epoch, open_parity_intent, plan_gpt_member,
 };
-use crate::disk::rebuild_state::{read_rebuild_state, rebuild_state_path, write_rebuild_state};
 
 fn send_io(handle: &CoordHandle, vdev: usize, op: VdevOp) -> IoReply {
     let bridge = QueueBridge::new().unwrap();
@@ -1117,7 +1117,7 @@ fn offline_renames_rejected_online_and_stale_plan_detected() {
 fn checkpointed_rebuild_persists_cursor_and_resumes_on_reboot() {
     let fx = create_gpt_fixture_sized("w2_ckpt", "ckptpool", 4 << 20, 64 << 10);
     let file_len = fs::metadata(&fx.p0).unwrap().len();
-    let rstate_path = rebuild_state_path(&fx.pools_dir, &fx.array_guid.to_hex());
+    let rstate_path = checkpoints_path(&fx.pools_dir, &fx.array_guid.to_hex());
     let mut opts = StartOptions::for_pool("ckptpool");
     opts.host_config_dir = Some(fx.pools_dir.clone());
     opts.scan = fx.scan();
@@ -1187,10 +1187,10 @@ fn checkpointed_rebuild_persists_cursor_and_resumes_on_reboot() {
         .replace("parity-0".into(), p0_spare2.clone())
         .unwrap();
     gate.wait_parked(1);
-    // rebuild.state exists immediately once ReplaceJob swaps the spare in.
+    // checkpoints.state exists immediately once ReplaceJob swaps the spare in.
     assert!(
-        read_rebuild_state(&rstate_path).unwrap().is_some(),
-        "rebuild.state must exist mid-rebuild"
+        read_checkpoints(&rstate_path).unwrap().is_some(),
+        "checkpoints.state must exist mid-rebuild"
     );
     boot2
         .handle
@@ -1198,11 +1198,13 @@ fn checkpointed_rebuild_persists_cursor_and_resumes_on_reboot() {
         .unwrap();
     stop_unclean(boot2);
 
-    // rebuild.state persists across shutdown while rebuild is unfinished.
-    let mid_st = read_rebuild_state(&rstate_path)
+    // checkpoints.state persists across shutdown while rebuild is unfinished.
+    let mid_doc = read_checkpoints(&rstate_path)
         .unwrap()
-        .expect("rebuild.state must remain present when interrupted mid-rebuild");
-    assert_eq!(mid_st.member_role, MemberRole::Parity);
+        .expect("checkpoints.state must remain present when interrupted mid-rebuild");
+    assert_eq!(mid_doc.entries.len(), 1);
+    let mid_st = &mid_doc.entries[0];
+    assert_eq!(mid_st.task_kind, TaskKind::RebuildParity);
     assert!(mid_st.clean_pause);
     assert!(
         mid_st.cursor_bytes > 0,
@@ -1232,7 +1234,7 @@ fn checkpointed_rebuild_persists_cursor_and_resumes_on_reboot() {
 fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback() {
     let fx = create_gpt_fixture_sized("w2_jobctl", "jctlpool", 4 << 20, 64 << 10);
     let file_len = fs::metadata(&fx.p0).unwrap().len();
-    let rstate_path = rebuild_state_path(&fx.pools_dir, &fx.array_guid.to_hex());
+    let rstate_path = checkpoints_path(&fx.pools_dir, &fx.array_guid.to_hex());
     let gate = TestRebuildGate::new_with_steps(1);
     let mut opts = StartOptions::for_pool("jctlpool");
     opts.host_config_dir = Some(fx.pools_dir.clone());
@@ -1367,18 +1369,21 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
             .iter()
             .find(|mm| mm.label() == "parity-0")
             .unwrap();
-        write_rebuild_state(
+        write_checkpoints(
             &rstate_path,
-            &RebuildState {
+            &TaskCheckpoints {
                 array_guid: ferraid_core::meta::PoolGuid::try_new(fx.array_guid).unwrap(),
-                member_role: MemberRole::Parity,
-                clean_pause: true,
-                old_part_uuid: p0_m.part_uuid,
-                new_part_uuid,
-                new_meta_part_uuid,
-                new_intent_part_uuid: None,
-                cursor_bytes: 16 * 4096,
-                parity_epoch: p0_m.parity_epoch(),
+                entries: vec![TaskCheckpoint {
+                    task_kind: TaskKind::RebuildParity,
+                    clean_pause: true,
+                    phase: 0,
+                    old_part_uuid: p0_m.part_uuid,
+                    new_part_uuid,
+                    new_meta_part_uuid,
+                    new_intent_part_uuid: None,
+                    cursor_bytes: 16 * 4096,
+                    parity_epoch: p0_m.parity_epoch(),
+                }],
             },
         )
         .unwrap();
@@ -1465,7 +1470,7 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
         sf.sync_all().unwrap();
     }
     {
-        let ep_rstate_path = rebuild_state_path(&fx_ep.pools_dir, &fx_ep.array_guid.to_hex());
+        let ep_rstate_path = checkpoints_path(&fx_ep.pools_dir, &fx_ep.array_guid.to_hex());
         let cfg = read_verified_config_img(&fx_ep.cfg_img).unwrap();
         let p0_m = cfg
             .meta
@@ -1473,18 +1478,21 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
             .iter()
             .find(|mm| mm.label() == "parity-0")
             .unwrap();
-        write_rebuild_state(
+        write_checkpoints(
             &ep_rstate_path,
-            &RebuildState {
+            &TaskCheckpoints {
                 array_guid: ferraid_core::meta::PoolGuid::try_new(fx_ep.array_guid).unwrap(),
-                member_role: MemberRole::Parity,
-                clean_pause: true,
-                old_part_uuid: p0_m.part_uuid,
-                new_part_uuid: ep_part_uuid,
-                new_meta_part_uuid: ep_meta_part_uuid,
-                new_intent_part_uuid: None,
-                cursor_bytes: 16 * 4096,
-                parity_epoch: p0_m.parity_epoch() + 99,
+                entries: vec![TaskCheckpoint {
+                    task_kind: TaskKind::RebuildParity,
+                    clean_pause: true,
+                    phase: 0,
+                    old_part_uuid: p0_m.part_uuid,
+                    new_part_uuid: ep_part_uuid,
+                    new_meta_part_uuid: ep_meta_part_uuid,
+                    new_intent_part_uuid: None,
+                    cursor_bytes: 16 * 4096,
+                    parity_epoch: p0_m.parity_epoch() + 99,
+                }],
             },
         )
         .unwrap();
@@ -1767,18 +1775,21 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
         .iter()
         .find(|mm| mm.label() == "parity-0")
         .unwrap();
-    write_rebuild_state(
-        &rebuild_state_path(&pools_dir, &array_guid.to_hex()),
-        &RebuildState {
+    write_checkpoints(
+        &checkpoints_path(&pools_dir, &array_guid.to_hex()),
+        &TaskCheckpoints {
             array_guid: ferraid_core::meta::PoolGuid::try_new(array_guid).unwrap(),
-            member_role: MemberRole::Parity,
-            clean_pause: false,
-            old_part_uuid: p0_m.part_uuid,
-            new_part_uuid: sp_part_uuid,
-            new_meta_part_uuid: sp_meta_part_uuid,
-            new_intent_part_uuid: None,
-            cursor_bytes: 16 * 4096,
-            parity_epoch: p0_m.parity_epoch(),
+            entries: vec![TaskCheckpoint {
+                task_kind: TaskKind::RebuildParity,
+                clean_pause: false,
+                phase: 0,
+                old_part_uuid: p0_m.part_uuid,
+                new_part_uuid: sp_part_uuid,
+                new_meta_part_uuid: sp_meta_part_uuid,
+                new_intent_part_uuid: None,
+                cursor_bytes: 16 * 4096,
+                parity_epoch: p0_m.parity_epoch(),
+            }],
         },
     )
     .unwrap();
@@ -2322,6 +2333,7 @@ pub(super) fn build_inprocess_coord_state(
         ublk_json_path: RefCell::new(None),
         telemetry_sampler: RefCell::new(ferraid_proto::telemetry::TelemetrySampler::new()),
         rebuild_target: RefCell::new(None),
+        pending_sync_parity: RefCell::new(Vec::new()),
         last_sweep: RefCell::new(boot.last_sweep),
     })
 }
@@ -2602,14 +2614,14 @@ fn replace_healthy_member_rejected_without_side_effects() {
 
     // No durable side effect reached the spare or rebuild.state.
     assert_file_all_zero(&spare, file_len);
-    let rstate_path = rebuild_state_path(&fx.pools_dir, &fx.array_guid.to_hex());
+    let rstate_path = checkpoints_path(&fx.pools_dir, &fx.array_guid.to_hex());
     assert!(
         !rstate_path.exists(),
         "a rejected replace must leave no rebuild.state file"
     );
     assert!(
-        read_rebuild_state(&rstate_path).unwrap().is_none(),
-        "a rejected replace must leave no rebuild.state"
+        read_checkpoints(&rstate_path).unwrap().is_none(),
+        "a rejected replace must leave no checkpoints.state"
     );
 
     // Clean restart sees all members Ok and intact data on data-1.
@@ -2831,12 +2843,12 @@ fn replace_while_rebuilding_rejected_and_first_rebuild_completes() {
 
     // Rejected second spare was never written, and no rebuild.state survives completion.
     assert_file_all_zero(&spare2, file_len);
-    let rstate_path = rebuild_state_path(&fx.pools_dir, &fx.array_guid.to_hex());
+    let rstate_path = checkpoints_path(&fx.pools_dir, &fx.array_guid.to_hex());
     assert!(
         !rstate_path.exists(),
         "no rebuild.state may survive a completed replace"
     );
-    assert!(read_rebuild_state(&rstate_path).unwrap().is_none());
+    assert!(read_checkpoints(&rstate_path).unwrap().is_none());
 
     // Restart onto [d0, spare1, p0] recovers clean with all members Ok and data intact.
     let _ = spare1;
@@ -2921,7 +2933,7 @@ fn replace_foreign_pool_member_rejected_without_touching_foreign_disk() {
         stop_clean(boot_a);
     }
 
-    let rstate_a = rebuild_state_path(&fx_a.pools_dir, &fx_a.array_guid.to_hex());
+    let rstate_a = checkpoints_path(&fx_a.pools_dir, &fx_a.array_guid.to_hex());
     assert!(
         !rstate_a.exists(),
         "rejected foreign-member replace must leave no rebuild.state"
@@ -3420,10 +3432,11 @@ fn boot_recovery_sets_now_ticks_populates_parity_cover_and_reports_byte_progress
             ublk_json_path: RefCell::new(None),
             telemetry_sampler: RefCell::new(ferraid_proto::telemetry::TelemetrySampler::new()),
             rebuild_target: RefCell::new(None),
+            pending_sync_parity: RefCell::new(Vec::new()),
             last_sweep: RefCell::new(boot_asm.last_sweep),
         });
         let (ready_tx, ready_waiter) = boot_ready_channel().unwrap();
-        state2.start_boot_recovery(false, false, None, ready_tx);
+        state2.start_boot_recovery(false, false, None, Vec::new(), ready_tx);
         drive_coord_quiescent(&state2, &exe2, &reactor2, &channel2, &mut doorbell_buf2);
         let outcome = ready_waiter.wait().unwrap();
         assert!(!outcome.was_clean);
@@ -3618,6 +3631,7 @@ fn ensure_member_failed_persisted_fails_with_replicas_and_proceeds_with_zero() {
                 ublk_json_path: RefCell::new(None),
                 telemetry_sampler: RefCell::new(ferraid_proto::telemetry::TelemetrySampler::new()),
                 rebuild_target: RefCell::new(None),
+                pending_sync_parity: RefCell::new(Vec::new()),
                 last_sweep: RefCell::new(None),
             })
         };
@@ -4419,4 +4433,517 @@ fn last_sweep_persists_across_coordinator_restart_and_does_not_mutate_config_seq
     boot2.handle.settle().unwrap();
     boot2.handle.shutdown();
     boot2.join.join().unwrap().unwrap();
+}
+
+/// Format `path` as a newly added `MemberState::Syncing` parity disk for `fx`
+/// (GPT P1 + blank zeroed P2, all-dirty host intent log, NOT added to
+/// `ConfigMirror`) and commit the updated `ArrayMeta`.
+fn attach_syncing_parity_to_fixture(
+    fx: &GptFixture,
+    path: &Path,
+    kind: ParityKind,
+    disk_len: u64,
+    poison_fill: Option<u8>,
+) -> (
+    ferraid_core::meta::PayloadPartUuid,
+    ferraid_core::meta::MetaPartUuid,
+    u64,
+) {
+    use ferraid_core::blockdev::BlockDev;
+    use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
+
+    make_sparse(path, disk_len);
+    let lock = open_exclusive_backing::<ReadWrite>(path).unwrap();
+    let plan = plan_gpt_member(
+        path,
+        lock.as_backing_ref(),
+        MemberRole::Parity,
+        true,
+        "syncpool",
+    )
+    .unwrap();
+    let fmt = commit_gpt_member(path, &lock, &plan).unwrap();
+    let part_uuid = fmt.part_uuid;
+    let meta_pu = fmt.meta_part_uuid.unwrap();
+    let meta_slice = fmt.meta_slice.unwrap();
+    let payload_start = fmt.payload_start;
+    let usable_bytes = fmt.usable_bytes;
+    // Explicitly zero Partition 2 so it is guaranteed blank (not in ConfigMirror).
+    let zeros = AlignedBuf::new(CONFIG_MIN_BYTES as usize);
+    smol::block_on(meta_slice.write_at(0, &zeros)).unwrap();
+    smol::block_on(meta_slice.flush()).unwrap();
+    if let Some(fill) = poison_fill {
+        let poison = vec![fill; 16 * 4096];
+        lock.as_file().write_all_at(&poison, payload_start).unwrap();
+        lock.as_file().sync_data().unwrap();
+    }
+    drop(meta_slice);
+    drop(lock);
+
+    let iparams = intent_params_with_epoch(
+        *fx.array_guid.as_bytes(),
+        *part_uuid.as_bytes(),
+        fx.region_size,
+        usable_bytes,
+        0,
+    );
+    format_host_intent_file(
+        &pool_intent_path(&fx.pools_dir, &fx.array_guid.to_hex(), &part_uuid.to_hex()),
+        &iparams,
+    )
+    .unwrap();
+
+    // Commit `MemberState::Syncing` on existing Ok replicas + host config only.
+    let mut open_opts = crate::disk::assemble::OpenPoolOptions::for_pool(fx.array_guid.to_hex());
+    open_opts.host_config_dir = Some(fx.pools_dir.clone());
+    open_opts.scan = fx.scan();
+    let mut lp = crate::disk::assemble::open_offline_pool(&open_opts).unwrap();
+    let new_m = MemberMeta::new_parity(
+        part_uuid,
+        kind,
+        MemberState::Syncing,
+        usable_bytes,
+        0,
+        Some(meta_pu),
+        None,
+    );
+    smol::block_on(lp.mirror.update(|m| m.members.push(new_m))).unwrap();
+    drop(lp);
+    (part_uuid, meta_pu, payload_start)
+}
+
+#[test]
+fn sync_parity_parallel_qr_boots_clean_pauses_rejects_cancel_and_promotes_p2() {
+    let fx = create_gpt_fixture_sized("sync_par_qr", "syncpool", 4 << 20, 64 << 10);
+    let disk_len = fs::metadata(&fx.p0).unwrap().len();
+    let cp_path = checkpoints_path(&fx.pools_dir, &fx.array_guid.to_hex());
+
+    let mut opts = StartOptions::for_pool("syncpool");
+    opts.host_config_dir = Some(fx.pools_dir.clone());
+    opts.scan = fx.scan();
+
+    // Seed known data on data-0 and data-1 and stop cleanly so P is clean.
+    let boot0 = spawn_with_options(opts.clone()).unwrap();
+    boot0.waiter.wait().unwrap();
+    assert_eq!(write_vdev(&boot0.handle, 0, 0, 0x4A, 8192), 8192);
+    assert_eq!(write_vdev(&boot0.handle, 1, 0, 0xB5, 8192), 8192);
+    assert_eq!(write_vdev(&boot0.handle, 0, 32 * 4096, 0x6C, 8192), 8192);
+    assert_eq!(flush_vdev(&boot0.handle, 0), 0);
+    assert_eq!(flush_vdev(&boot0.handle, 1), 0);
+    stop_clean(boot0);
+
+    // Attach BOTH Q and R as `MemberState::Syncing` with poisoned payloads and blank P2.
+    let q0 = fx._dir.path().join("q0.img");
+    let r0 = fx._dir.path().join("r0.img");
+    let (q_pu, _, _) =
+        attach_syncing_parity_to_fixture(&fx, &q0, ParityKind::Q, disk_len, Some(0xEE));
+    let (r_pu, _, _) =
+        attach_syncing_parity_to_fixture(&fx, &r0, ParityKind::R, disk_len, Some(0xDD));
+
+    // Confirm both Q and R have blank GPT Partition 2 before boot.
+    for path in [&q0, &r0] {
+        let lay = find_member_gpt_layout(path).unwrap().unwrap();
+        let dev = FileDev::open(path, false)
+            .unwrap()
+            .slice(lay.meta_start.unwrap(), lay.meta_len.unwrap())
+            .unwrap();
+        let insp = smol::block_on(inspect_config_device(&dev)).unwrap();
+        assert!(matches!(insp.slots[0], SlotInspectStatus::Blank));
+        assert!(matches!(insp.slots[1], SlotInspectStatus::Blank));
+    }
+
+    // Boot with a rebuild gate so we can test immediate clean boot, Cancel rejection,
+    // Pause checkpointing, and Resume -> completion + P2 promotion.
+    let gate = TestRebuildGate::new_with_steps(1);
+    let mut gated_opts = opts.clone();
+    gated_opts.rebuild_checkpoint_bytes = Some(64 << 10);
+    gated_opts.test_rebuild_gate = Some(gate.clone());
+    let boot = spawn_with_options(gated_opts).unwrap();
+    let outcome = boot.waiter.wait().unwrap();
+    assert!(
+        outcome.was_clean,
+        "boot with clean P + Syncing Q/R must be immediately clean, got {outcome:?}"
+    );
+    assert_eq!(outcome.recovered_regions, 0);
+
+    gate.wait_parked(1);
+
+    // Cancel MUST be rejected on online SyncParity (pause/resume-only).
+    assert!(matches!(
+        boot.handle
+            .job_control_rpc(OpKind::Rebuild, JobAction::Cancel)
+            .unwrap(),
+        Err(CoordRpcError::Error {
+            code: RpcErrorCode::InvalidRequest,
+            ..
+        })
+    ));
+
+    // Pause -> verify paused=true -> Resume -> Pause -> graceful stop_unclean
+    // persists 2 `SyncParity` entries with `clean_pause = true, cursor_bytes > 0`
+    // -> reboot resumes & promotes!
+    boot.handle
+        .job_control_rpc(OpKind::Rebuild, JobAction::Pause)
+        .unwrap()
+        .expect("Pause must succeed on SyncParity");
+    assert!(
+        boot.handle
+            .status()
+            .unwrap()
+            .op(OpKind::Rebuild)
+            .is_some_and(|op| op.paused),
+        "paused SyncParity must surface paused=true in OpProgress"
+    );
+    boot.handle
+        .job_control_rpc(OpKind::Rebuild, JobAction::Resume)
+        .unwrap()
+        .expect("Resume must succeed on SyncParity");
+    assert!(
+        boot.handle
+            .status()
+            .unwrap()
+            .op(OpKind::Rebuild)
+            .is_some_and(|op| !op.paused),
+        "resumed SyncParity must surface paused=false in OpProgress"
+    );
+    boot.handle
+        .job_control_rpc(OpKind::Rebuild, JobAction::Pause)
+        .unwrap()
+        .expect("second Pause must succeed on SyncParity");
+    stop_unclean(boot);
+
+    let paused_doc = read_checkpoints(&cp_path)
+        .unwrap()
+        .expect("checkpoints.state must exist after paused SyncParity shutdown");
+    assert_eq!(paused_doc.entries.len(), 2);
+    for (entry, expected_pu) in paused_doc.entries.iter().zip([q_pu, r_pu]) {
+        assert_eq!(entry.task_kind, TaskKind::SyncParity);
+        assert_eq!(entry.old_part_uuid, expected_pu);
+        assert_eq!(entry.new_part_uuid, expected_pu);
+        assert!(entry.clean_pause);
+        assert!(entry.cursor_bytes > 0);
+    }
+
+    // Reboot: resumes from `checkpoints.state` and finishes promoting both Q and R!
+    let boot2 = spawn_with_options(opts).unwrap();
+    let outcome2 = boot2.waiter.wait().unwrap();
+    assert!(outcome2.was_clean);
+    let rep = wait_rebuild_done(&boot2.handle);
+    assert_eq!(rep.terminal, JobTerminalState::Succeeded, "rep={rep:?}");
+    assert!(
+        !cp_path.exists(),
+        "completed SyncParity must unlink checkpoints.state"
+    );
+
+    let st = boot2.handle.status().unwrap();
+    assert_eq!(st.state, ArrayState::Healthy);
+    for lbl in ["parity-0", "parity-1", "parity-2"] {
+        let m = st.members.iter().find(|m| m.label() == lbl).unwrap();
+        assert_eq!(m.state, MemberState::Ok, "{lbl} must be Ok");
+        assert_eq!(m.health, DiskHealth::Healthy, "{lbl} must be Healthy");
+    }
+
+    // Fail BOTH data-0 AND parity-0 so reconstruction MUST come from newly promoted Q/R!
+    boot2.handle.fail("data-0".into()).unwrap();
+    boot2.handle.fail("parity-0".into()).unwrap();
+    let (r0_rc, b0) = read_vdev(&boot2.handle, 0, 0, 8192);
+    assert_eq!(r0_rc, 8192);
+    assert_eq!(b0.unwrap(), vec![0x4A; 8192]);
+    let (r1_rc, b1) = read_vdev(&boot2.handle, 0, 32 * 4096, 8192);
+    assert_eq!(r1_rc, 8192);
+    assert_eq!(b1.unwrap(), vec![0x6C; 8192]);
+    stop_clean(boot2);
+
+    // Verify Q and R's previously blank GPT Partition 2s now carry valid populated ConfigPages!
+    for path in [&q0, &r0] {
+        let lay = find_member_gpt_layout(path).unwrap().unwrap();
+        let dev = FileDev::open(path, false)
+            .unwrap()
+            .slice(lay.meta_start.unwrap(), lay.meta_len.unwrap())
+            .unwrap();
+        let insp = smol::block_on(inspect_config_device(&dev)).unwrap();
+        assert!(
+            insp.active_slot.is_some(),
+            "promoted {} must have active ConfigPage in GPT P2: {insp:?}",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn rw_boot_flips_clean_pause_false_before_guest_io_and_corrupt_checkpoints_fallback() {
+    let fx = create_gpt_fixture_sized("sync_clean_flip", "syncpool", 4 << 20, 64 << 10);
+    let disk_len = fs::metadata(&fx.p0).unwrap().len();
+    let cp_path = checkpoints_path(&fx.pools_dir, &fx.array_guid.to_hex());
+
+    let mut opts = StartOptions::for_pool("syncpool");
+    opts.host_config_dir = Some(fx.pools_dir.clone());
+    opts.scan = fx.scan();
+
+    let boot0 = spawn_with_options(opts.clone()).unwrap();
+    boot0.waiter.wait().unwrap();
+    assert_eq!(write_vdev(&boot0.handle, 0, 0, 0x5E, 8192), 8192);
+    assert_eq!(flush_vdev(&boot0.handle, 0), 0);
+    stop_clean(boot0);
+
+    let q0 = fx._dir.path().join("q0.img");
+    let (q_pu, q_mu, _) =
+        attach_syncing_parity_to_fixture(&fx, &q0, ParityKind::Q, disk_len, Some(0xFE));
+
+    // Part A: Pre-write `checkpoints.state` with `clean_pause = true` and verify
+    // `assemble_and_build` flips `clean_pause = false` on disk STRICTLY BEFORE
+    // guest I/O or `SyncParityJob` starts!
+    write_checkpoints(
+        &cp_path,
+        &TaskCheckpoints {
+            array_guid: PoolGuid::try_new(fx.array_guid).unwrap(),
+            entries: vec![TaskCheckpoint {
+                task_kind: TaskKind::SyncParity,
+                clean_pause: true,
+                phase: 0,
+                old_part_uuid: q_pu,
+                new_part_uuid: q_pu,
+                new_meta_part_uuid: Some(q_mu),
+                new_intent_part_uuid: None,
+                cursor_bytes: 64 << 10,
+                parity_epoch: 0,
+            }],
+        },
+    )
+    .unwrap();
+    assert!(read_checkpoints(&cp_path).unwrap().unwrap().entries[0].clean_pause);
+
+    {
+        let reactor = UringReactor::new(64).unwrap();
+        let exe = Rc::new(smol::LocalExecutor::new());
+        let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+        let mut doorbell_buf = Box::new(0u64);
+        let state = build_inprocess_coord_state(&opts, &reactor, &exe, &channel, &mut doorbell_buf);
+        // Immediately after `assemble_and_build` (before boot recovery / guest IO / SyncParity):
+        let on_disk = read_checkpoints(&cp_path)
+            .unwrap()
+            .expect("checkpoints.state must remain present");
+        assert_eq!(on_disk.entries.len(), 1);
+        assert!(
+            !on_disk.entries[0].clean_pause,
+            "R/W boot must atomically flip clean_pause=false on disk before enabling guest IO"
+        );
+        assert_eq!(on_disk.entries[0].cursor_bytes, 64 << 10);
+        drop(state);
+        reactor.cancel_and_drain();
+    }
+
+    // Part B: Corrupt `checkpoints.state` (garbage bytes) with poisoned sectors at
+    // offset 0 on Q -> boot falls back cleanly to cursor 0 and overwrites poisoned Q!
+    fs::write(&cp_path, [0xA5u8; 4096]).unwrap();
+    let boot2 = spawn_with_options(opts).unwrap();
+    let out2 = boot2.waiter.wait().unwrap();
+    assert!(out2.was_clean);
+    let rep = wait_rebuild_done(&boot2.handle);
+    assert_eq!(rep.terminal, JobTerminalState::Succeeded);
+    assert!(!cp_path.exists());
+
+    // Fail data-0 AND parity-0: Q must reconstruct offset 0 cleanly (proving
+    // corrupt checkpoints.state fell back to offset 0 and overwrote 0xFE poison).
+    boot2.handle.fail("data-0".into()).unwrap();
+    boot2.handle.fail("parity-0".into()).unwrap();
+    let (rc, got) = read_vdev(&boot2.handle, 0, 0, 8192);
+    assert_eq!(rc, 8192);
+    assert_eq!(got.unwrap(), vec![0x5E; 8192]);
+    stop_clean(boot2);
+}
+
+#[test]
+fn sync_parity_absent_rw_degraded_fences_and_runtime_failure_persists_failed() {
+    // Part A: Absent `MemberState::Syncing` parity on R/W degraded boot is fenced
+    // `Syncing -> Failed` with `parity_epoch += 1`.
+    {
+        let fx = create_gpt_fixture_sized("sync_absent_fence", "syncpool", 4 << 20, 64 << 10);
+        let disk_len = fs::metadata(&fx.p0).unwrap().len();
+        let q0 = fx._dir.path().join("q0.img");
+        let (q_pu, _, _) =
+            attach_syncing_parity_to_fixture(&fx, &q0, ParityKind::Q, disk_len, None);
+
+        let without_q = AttachedSet::new(&[&fx.d0, &fx.d1, &fx.p0]);
+        let mut opts = StartOptions::for_pool("syncpool");
+        opts.host_config_dir = Some(fx.pools_dir.clone());
+        opts.scan = without_q.scan();
+        opts.allow_missing_disks = true;
+
+        let boot = spawn_with_options(opts).unwrap();
+        boot.waiter.wait().unwrap();
+        let st = boot.handle.status().unwrap();
+        let q_m = st
+            .members
+            .iter()
+            .find(|m| m.guid == q_pu.as_guid())
+            .expect("parity-1 present in status");
+        assert_eq!(q_m.state, MemberState::Failed);
+        assert_eq!(q_m.health, DiskHealth::Failed);
+        let p_m = st.members.iter().find(|m| m.label() == "parity-0").unwrap();
+        assert_eq!(p_m.state, MemberState::Ok);
+        assert_eq!(p_m.health, DiskHealth::Healthy);
+        stop_clean(boot);
+
+        let cfg = read_verified_config_img(&fx.cfg_img).unwrap();
+        let q_cfg = cfg.meta.member(q_pu).unwrap();
+        assert_eq!(q_cfg.state, MemberState::Failed);
+        assert_eq!(
+            q_cfg.parity_epoch(),
+            1,
+            "absent Syncing parity fence must bump parity_epoch"
+        );
+    }
+
+    // Part B: Failing a syncing parity (`Q`) mid-parallel-sync persists
+    // `Syncing -> Failed` + `parity_epoch += 1` and removes its checkpoint while
+    // sibling `R` finishes and promotes to `Ok`.
+    {
+        let fx = create_gpt_fixture_sized("sync_runtime_fail", "syncpool", 4 << 20, 64 << 10);
+        let disk_len = fs::metadata(&fx.p0).unwrap().len();
+        let cp_path = checkpoints_path(&fx.pools_dir, &fx.array_guid.to_hex());
+
+        let q0 = fx._dir.path().join("q0.img");
+        let r0 = fx._dir.path().join("r0.img");
+        let (q_pu, _, _) =
+            attach_syncing_parity_to_fixture(&fx, &q0, ParityKind::Q, disk_len, None);
+        let (r_pu, _, _) =
+            attach_syncing_parity_to_fixture(&fx, &r0, ParityKind::R, disk_len, None);
+
+        let gate = TestRebuildGate::new_with_steps(1);
+        let mut opts = StartOptions::for_pool("syncpool");
+        opts.host_config_dir = Some(fx.pools_dir.clone());
+        opts.scan = fx.scan();
+        opts.test_rebuild_gate = Some(gate.clone());
+
+        let boot = spawn_with_options(opts).unwrap();
+        boot.waiter.wait().unwrap();
+        gate.wait_parked(1);
+
+        boot.handle.fail("parity-1".into()).unwrap();
+        gate.release();
+        let rep = wait_rebuild_done(&boot.handle);
+        assert!(
+            matches!(rep.terminal, JobTerminalState::Failed { .. }),
+            "expected Failed terminal state when parity-1 failed mid-sync, got {rep:?}"
+        );
+        assert!(
+            !cp_path.exists(),
+            "checkpoints.state must be unlinked once Q failed and R promoted"
+        );
+        stop_clean(boot);
+
+        let cfg = read_verified_config_img(&fx.cfg_img).unwrap();
+        let q_cfg = cfg.meta.member(q_pu).unwrap();
+        assert_eq!(q_cfg.state, MemberState::Failed);
+        assert_eq!(
+            q_cfg.parity_epoch(),
+            1,
+            "runtime failure of Syncing parity must bump parity_epoch"
+        );
+        let r_cfg = cfg.meta.member(r_pu).unwrap();
+        assert_eq!(
+            r_cfg.state,
+            MemberState::Ok,
+            "sibling syncing parity R must still complete and promote to Ok"
+        );
+    }
+}
+
+#[test]
+fn boot_with_resumable_rebuild_and_syncing_parity_completes_both_and_promotes_all() {
+    let fx = create_gpt_fixture_2p("boot_both_rb_sync", "bothpool");
+    let disk_len = fs::metadata(&fx.p0).unwrap().len();
+    let cp_path = checkpoints_path(&fx.pools_dir, &fx.array_guid.to_hex());
+
+    let mut opts = StartOptions::for_pool("bothpool");
+    opts.host_config_dir = Some(fx.pools_dir.clone());
+    opts.scan = fx.scan();
+
+    // 1. Seed known payload on data-0 and data-1, flush cleanly, then fail parity-0
+    //    and start a gated replacement onto `p0_spare`, leaving an interrupted
+    //    `RebuildParity` entry in `checkpoints.state`.
+    let p0_spare = fx._dir.path().join("p0_spare.img");
+    make_sparse(&p0_spare, disk_len);
+    let gate = TestRebuildGate::new_with_steps(1);
+    let mut boot1_opts = opts.clone();
+    boot1_opts.rebuild_checkpoint_bytes = Some(64 << 10);
+    boot1_opts.test_rebuild_gate = Some(gate.clone());
+    let boot1 = spawn_with_options(boot1_opts).unwrap();
+    boot1.waiter.wait().unwrap();
+    assert_eq!(write_vdev(&boot1.handle, 0, 0, 0x3A, 8192), 8192);
+    assert_eq!(write_vdev(&boot1.handle, 1, 0, 0xC5, 8192), 8192);
+    assert_eq!(flush_vdev(&boot1.handle, 0), 0);
+    assert_eq!(flush_vdev(&boot1.handle, 1), 0);
+    boot1.handle.fail("parity-0".into()).unwrap();
+    boot1
+        .handle
+        .replace("parity-0".into(), p0_spare.clone())
+        .unwrap();
+    gate.wait_parked(1);
+    stop_unclean(boot1);
+
+    let mid_doc = read_checkpoints(&cp_path)
+        .unwrap()
+        .expect("interrupted RebuildParity must persist in checkpoints.state");
+    assert_eq!(mid_doc.entries.len(), 1);
+    assert_eq!(mid_doc.entries[0].task_kind, TaskKind::RebuildParity);
+
+    // 2. While offline, add a 3rd parity disk R (`parity-2`) as `MemberState::Syncing`
+    //    with blank zeroed P2 and poisoned payload (leaving `parity-0` Failed with
+    //    its resumable `RebuildParity` checkpoint intact!).
+    let r0 = fx._dir.path().join("r0.img");
+    let (r_pu, _, _) =
+        attach_syncing_parity_to_fixture(&fx, &r0, ParityKind::R, disk_len, Some(0xEE));
+
+    // 3. Boot R/W: resumed RebuildParity for `parity-0` runs FIRST, and upon
+    //    completion queued `SyncParity` for `parity-2` auto-launches and promotes!
+    let boot2 = spawn_with_options(opts).unwrap();
+    boot2.waiter.wait().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for both resumed RebuildParity and queued SyncParity to finish: {:?}",
+            boot2.handle.status()
+        );
+        let st = boot2.handle.status().unwrap();
+        let all_ok_healthy = st.members.len() == 5
+            && st
+                .members
+                .iter()
+                .all(|m| m.state == MemberState::Ok && m.health == DiskHealth::Healthy);
+        if all_ok_healthy && st.op(OpKind::Rebuild).is_none() && !cp_path.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Fail data-0, parity-0, AND parity-1 so reconstruction MUST come solely from newly promoted R!
+    boot2.handle.fail("data-0".into()).unwrap();
+    boot2.handle.fail("parity-0".into()).unwrap();
+    boot2.handle.fail("parity-1".into()).unwrap();
+    let (rc, got) = read_vdev(&boot2.handle, 0, 0, 8192);
+    assert_eq!(rc, 8192);
+    assert_eq!(
+        got.unwrap(),
+        vec![0x3A; 8192],
+        "queued SyncParity R must reconstruct data-0 accurately after RebuildParity + SyncParity"
+    );
+    stop_clean(boot2);
+
+    // Verify R's previously blank Partition 2 now holds a valid active ConfigPage and state Ok.
+    let cfg = read_verified_config_img(&fx.cfg_img).unwrap();
+    assert_eq!(cfg.meta.member(r_pu).unwrap().state, MemberState::Ok);
+    let lay = find_member_gpt_layout(&r0).unwrap().unwrap();
+    let r_p2 = FileDev::open(&r0, false)
+        .unwrap()
+        .slice(lay.meta_start.unwrap(), lay.meta_len.unwrap())
+        .unwrap();
+    let insp = smol::block_on(inspect_config_device(&r_p2)).unwrap();
+    assert!(
+        insp.active_slot.is_some(),
+        "promoted R must carry an active ConfigPage in GPT P2: {insp:?}"
+    );
 }

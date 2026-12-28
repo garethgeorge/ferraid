@@ -1098,6 +1098,8 @@ pub(crate) fn state_str(s: MemberState) -> &'static str {
     match s {
         MemberState::Ok => "ok",
         MemberState::Failed => "failed",
+        MemberState::Clearing => "clearing",
+        MemberState::Syncing => "syncing",
     }
 }
 

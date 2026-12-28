@@ -68,7 +68,7 @@ pub enum FerraidMetaKind {
 /// One on-disk signature discovered read-only by `probe_foreign_signatures`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForeignSignature {
-    /// Existing Ferraid v2 metadata (`FERRMD02` sealed pages or Ferraid GPT
+    /// Existing Ferraid v1 metadata (`FERRMD01` sealed pages or Ferraid GPT
     /// partition type GUIDs), either directly on this device/partition
     /// (`in_gpt_part: None`) or inside a child GPT partition (`in_gpt_part: Some(n)`).
     FerraidMetadata {
@@ -1166,7 +1166,7 @@ pub struct VerifiedTarget<M: AccessKind> {
 
 impl<M: AccessKind> VerifiedTarget<M> {
     /// Construct a verified token for an existing pool member being reattached
-    /// (`self_replace`) or resumed (`rebuild.state`), bypassing foreign-signature
+    /// (`self_replace`) or resumed (`checkpoints.state`), bypassing foreign-signature
     /// refusal while STILL enforcing unconditional mount and sysfs-holder checks
     /// on the opened `backing.dev_num()`.
     pub(crate) fn for_existing_member(path: PathBuf, backing: ExclusiveBacking<M>) -> Result<Self> {

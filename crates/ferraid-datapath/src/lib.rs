@@ -10,7 +10,7 @@
 //! Also owns Linux storage mechanics ([`disk`]): centralized `O_DIRECT | O_EXCL`
 //! with `flock` backing opens, pure-Rust UEFI GPT slicing/formatting/adoption,
 //! equal host `config.img` replicas, dedicated/external parity intent logs,
-//! `rebuild.state` checkpoints, mountinfo tracking, preflight/planning, and
+//! `checkpoints.state` checkpoints, mountinfo tracking, preflight/planning, and
 //! two-phase lockless-consensus to exclusive-claim pool assembly.
 
 #![allow(async_fn_in_trait)]

@@ -26,9 +26,9 @@ use crate::disk_ref::DiskRef;
 use crate::layout::{ArrayLayout, DEFAULT_REGION_SIZE, LayoutError, align_up};
 use crate::parity::{DataSlot, MAX_PARITY, ParityKind};
 
-/// Current [`ArrayMeta::format_version`] (v2 binary `ConfigPage` format).
-pub const ARRAY_META_FORMAT_VERSION: u32 = 2;
-/// Maximum total member count supported by the v2 fixed-size `ConfigPage`.
+/// Current [`ArrayMeta::format_version`] (v1 binary `ConfigPage` format).
+pub const ARRAY_META_FORMAT_VERSION: u32 = 1;
+/// Maximum total member count supported by the v1 fixed-size `ConfigPage`.
 pub const MAX_MEMBERS: usize = 64;
 /// Maximum ASCII byte length of a validated [`PoolName`].
 pub const MAX_ARRAY_NAME_LEN: usize = 63;
@@ -894,14 +894,23 @@ impl<'de> Deserialize<'de> for MemberRoleSpec {
 
 /// A member's administrative state, as recorded in the mirrored config.
 ///
-/// `Failed` is the durable form of the RAM health machine's Failed state: a
-/// member the array must not trust or write. Its parity/intent state is
-/// recovered only by a full rebuild onto a replacement.
+/// - `Ok`: active, consistent member participating in normal I/O and (when
+///   `meta_part_uuid.is_some()`) active `ConfigMirror` replication.
+/// - `Failed`: durable form of the RAM health machine's `Failed` state: a
+///   member the array must not trust or write; excluded from `ConfigMirror`.
+/// - `Clearing` *(data-only)*: newly added data disk being zeroed online;
+///   contributes implicit `0` to parity and is withheld from `ublk` until
+///   promoted to `Ok`.
+/// - `Syncing` *(parity-only)*: newly added parity disk being populated online
+///   via `ParitySlotState::Rebuilding`; never read for reconstruction until
+///   promoted to `Ok`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MemberState {
     Ok,
     Failed,
+    Clearing,
+    Syncing,
 }
 
 impl MemberState {
@@ -909,7 +918,15 @@ impl MemberState {
         match self {
             Self::Ok => "ok",
             Self::Failed => "failed",
+            Self::Clearing => "clearing",
+            Self::Syncing => "syncing",
         }
+    }
+
+    /// True when this member is expected to be present at normal pool boot and
+    /// offline operations (`Ok`, `Clearing`, or `Syncing`; excludes `Failed`).
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Ok | Self::Clearing | Self::Syncing)
     }
 }
 
@@ -1154,8 +1171,18 @@ pub enum MetaError {
     BadIoAlign(u32),
     /// No `role: data` members.
     NoDataMembers,
+    /// All data members are in `MemberState::Clearing` (at least one
+    /// non-`Clearing` data member is required).
+    NoNonClearingDataMembers,
     /// No `role: parity` members.
     NoParityMembers,
+    /// A member's `state` is incompatible with its `role` (e.g. `Clearing` on
+    /// a parity member, or `Syncing` on a data member).
+    InvalidMemberState {
+        member: PayloadPartUuid,
+        role: MemberRole,
+        state: MemberState,
+    },
     /// Total members exceed [`MAX_MEMBERS`] (`64`).
     TooManyMembers(usize),
     /// More than [`MAX_PARITY`] (`3`) parity members.
@@ -1195,7 +1222,18 @@ impl fmt::Display for MetaError {
                 "io_align ({a}) must be a power of two in {MIN_IO_ALIGN}..={MAX_IO_ALIGN} and <= region_size"
             ),
             MetaError::NoDataMembers => f.write_str("config declares no data members"),
+            MetaError::NoNonClearingDataMembers => {
+                f.write_str("config requires at least one non-clearing data member")
+            }
             MetaError::NoParityMembers => f.write_str("config declares no parity members"),
+            MetaError::InvalidMemberState {
+                member,
+                role,
+                state,
+            } => write!(
+                f,
+                "member {member} has invalid state '{state}' for role '{role}'"
+            ),
             MetaError::TooManyMembers(n) => {
                 write!(f, "too many members ({n} > max {MAX_MEMBERS})")
             }
@@ -1272,6 +1310,7 @@ impl ArrayMeta {
 
         let mut seen_data_slots = [0u64; 4];
         let mut seen_parity_slots = 0u8;
+        let mut non_clearing_data = 0usize;
 
         for m in &self.members {
             if !seen_uuids.insert(m.part_uuid.as_guid()) {
@@ -1292,6 +1331,16 @@ impl ArrayMeta {
 
             match m.role_spec {
                 MemberRoleSpec::Data { slot } => {
+                    if m.state == MemberState::Syncing {
+                        return Err(MetaError::InvalidMemberState {
+                            member: m.part_uuid,
+                            role: MemberRole::Data,
+                            state: m.state,
+                        });
+                    }
+                    if m.state != MemberState::Clearing {
+                        non_clearing_data += 1;
+                    }
                     let s = slot.get();
                     let word = (s / 64) as usize;
                     let bit = 1u64 << (s % 64);
@@ -1305,6 +1354,13 @@ impl ArrayMeta {
                     intent_part_uuid,
                     ..
                 } => {
+                    if m.state == MemberState::Clearing {
+                        return Err(MetaError::InvalidMemberState {
+                            member: m.part_uuid,
+                            role: MemberRole::Parity,
+                            state: m.state,
+                        });
+                    }
                     let bit = 1u8 << (kind as u8);
                     if (seen_parity_slots & bit) != 0 {
                         return Err(MetaError::DuplicateMemberSlot(m.part_uuid));
@@ -1317,6 +1373,9 @@ impl ArrayMeta {
                     }
                 }
             }
+        }
+        if non_clearing_data == 0 {
+            return Err(MetaError::NoNonClearingDataMembers);
         }
 
         self.to_layout()?;
@@ -1428,16 +1487,16 @@ impl ArrayMeta {
         }
     }
 
-    /// Fence absent `MemberState::Ok` parity members before serving degraded
-    /// R/W writes: transitions every matching parity member from `Ok` to
-    /// `Failed` and increments its `parity_epoch` via `checked_add(1)`
-    /// (atomically pre-checked for overflow).
+    /// Fence absent `MemberState::Ok` and `MemberState::Syncing` parity members
+    /// before serving degraded R/W writes: transitions every matching parity
+    /// member from `Ok`/`Syncing` to `Failed` and increments its `parity_epoch`
+    /// via `checked_add(1)` (atomically pre-checked for overflow).
     ///
     /// Under the `canary-stale-parity-epoch` falsifiability feature, the
     /// `parity_epoch` bump is deliberately skipped so stale-parity tests prove
     /// they catch missing epoch fencing.
     ///
-    /// Returns the `part_uuid`s transitioned from `Ok -> Failed`.
+    /// Returns the `part_uuid`s transitioned from `Ok`/`Syncing -> Failed`.
     pub fn fence_absent_parity_for_rw_degraded(
         &mut self,
         absent_parity_uuids: &[PayloadPartUuid],
@@ -1445,7 +1504,7 @@ impl ArrayMeta {
         #[cfg(not(feature = "canary-stale-parity-epoch"))]
         for m in &self.members {
             if let MemberRoleSpec::Parity { parity_epoch, .. } = m.role_spec
-                && m.state == MemberState::Ok
+                && matches!(m.state, MemberState::Ok | MemberState::Syncing)
                 && absent_parity_uuids.contains(&m.part_uuid)
                 && parity_epoch.checked_add(1).is_none()
             {
@@ -1461,7 +1520,7 @@ impl ArrayMeta {
                 ref mut parity_epoch,
                 ..
             } = m.role_spec
-                && m.state == MemberState::Ok
+                && matches!(m.state, MemberState::Ok | MemberState::Syncing)
                 && absent_parity_uuids.contains(&part_uuid)
             {
                 m.state = MemberState::Failed;
@@ -1496,6 +1555,38 @@ impl ArrayMeta {
                 ref mut parity_epoch,
                 ..
             } = m.role_spec
+            {
+                *parity_epoch = parity_epoch
+                    .checked_add(1)
+                    .ok_or(MetaError::ParityEpochOverflow(part_uuid))?;
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    /// Increment `parity_epoch` on every `MemberState::Syncing` parity member
+    /// via `checked_add(1)` (used when an offline data-disk geometry change
+    /// invalidates parity so any pre-existing `SyncParity` checkpoint restarts
+    /// from offset 0). Atomic on overflow: leaves `self` unchanged if any
+    /// syncing parity member would overflow `u64::MAX`.
+    pub fn bump_syncing_parity_epochs(&mut self) -> Result<usize, MetaError> {
+        for m in &self.members {
+            if m.state == MemberState::Syncing
+                && let MemberRoleSpec::Parity { parity_epoch, .. } = m.role_spec
+                && parity_epoch.checked_add(1).is_none()
+            {
+                return Err(MetaError::ParityEpochOverflow(m.part_uuid));
+            }
+        }
+        let mut count = 0usize;
+        for m in &mut self.members {
+            let part_uuid = m.part_uuid;
+            if m.state == MemberState::Syncing
+                && let MemberRoleSpec::Parity {
+                    ref mut parity_epoch,
+                    ..
+                } = m.role_spec
             {
                 *parity_epoch = parity_epoch
                     .checked_add(1)
@@ -2357,5 +2448,74 @@ mod tests {
         );
         assert_eq!(MemberState::Ok.to_string(), "ok");
         assert_eq!(MemberState::Failed.to_string(), "failed");
+        assert_eq!(MemberState::Clearing.to_string(), "clearing");
+        assert_eq!(MemberState::Syncing.to_string(), "syncing");
+        assert!(MemberState::Ok.is_active());
+        assert!(MemberState::Clearing.is_active());
+        assert!(MemberState::Syncing.is_active());
+        assert!(!MemberState::Failed.is_active());
+    }
+
+    #[test]
+    fn clearing_and_syncing_member_state_validation_and_fencing() {
+        // Clearing on data (with at least 1 non-Clearing data) and Syncing on parity are valid;
+        // 0 non-Syncing parity members is explicitly permitted.
+        let mut m = base();
+        m.members[1].state = MemberState::Clearing;
+        m.members[2].state = MemberState::Syncing;
+        assert_eq!(m.validate(), Ok(()));
+
+        // All data members Clearing is rejected.
+        let mut all_clearing = base();
+        all_clearing.members[0].state = MemberState::Clearing;
+        all_clearing.members[1].state = MemberState::Clearing;
+        assert_eq!(
+            all_clearing.validate(),
+            Err(MetaError::NoNonClearingDataMembers)
+        );
+
+        // Syncing on Data and Clearing on Parity are rejected.
+        let mut bad_data = base();
+        bad_data.members[0].state = MemberState::Syncing;
+        assert_eq!(
+            bad_data.validate(),
+            Err(MetaError::InvalidMemberState {
+                member: bad_data.members[0].part_uuid,
+                role: MemberRole::Data,
+                state: MemberState::Syncing,
+            })
+        );
+
+        let mut bad_parity = base();
+        bad_parity.members[2].state = MemberState::Clearing;
+        assert_eq!(
+            bad_parity.validate(),
+            Err(MetaError::InvalidMemberState {
+                member: bad_parity.members[2].part_uuid,
+                role: MemberRole::Parity,
+                state: MemberState::Clearing,
+            })
+        );
+
+        // Absent Syncing parity is fenced to Failed + parity_epoch += 1 just like Ok parity.
+        let mut fence_meta = base();
+        let mut q = parity_member(4, ParityKind::Q);
+        q.state = MemberState::Syncing;
+        q.role_spec = MemberRoleSpec::Parity {
+            kind: ParityKind::Q,
+            parity_epoch: 2,
+            intent_part_uuid: None,
+        };
+        let q_pu = q.part_uuid;
+        fence_meta.members.push(q);
+        let fenced = fence_meta
+            .fence_absent_parity_for_rw_degraded(&[q_pu])
+            .unwrap();
+        assert_eq!(fenced, vec![q_pu]);
+        assert_eq!(fence_meta.members[3].state, MemberState::Failed);
+        #[cfg(not(feature = "canary-stale-parity-epoch"))]
+        assert_eq!(fence_meta.members[3].parity_epoch(), 3);
+        #[cfg(feature = "canary-stale-parity-epoch")]
+        assert_eq!(fence_meta.members[3].parity_epoch(), 2);
     }
 }
