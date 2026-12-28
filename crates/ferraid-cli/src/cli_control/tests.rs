@@ -2,8 +2,7 @@ use super::events::cmd_events_follow_with_polls;
 use super::jobs::classify_completed_job;
 use super::status::{
     WATCH_INTERVAL_MAX_MS, WATCH_INTERVAL_MIN_MS, WatchSample, build_pool_summary,
-    clamp_watch_interval_ms, cmd_status_with_io, cmd_top_with_interval,
-    ensure_scan_disks_root_with_flag, run_watch_plain_with_interval,
+    clamp_watch_interval_ms, cmd_top_with_interval, run_watch_plain_with_interval,
 };
 use super::*;
 use crate::render::{ColorMode, PoolHealthBadge};
@@ -17,6 +16,7 @@ use ferraid_control::control::ipc::EventsReply;
 use ferraid_control::control::pool_service::{KnownPool, PoolLiveness};
 use ferraid_core::array::OpKind;
 use ferraid_core::meta::{ConfigPlacement, MemberState};
+use ferraid_datapath::disk::probe::ScanConfig;
 use ferraid_datapath::disk::select::PoolLocality;
 use ferraid_proto::rpc::JobAction;
 use ferraid_proto::rpc::{RpcRequest, RpcResponse};
@@ -70,8 +70,12 @@ fn offline_status_shows_foreign_gpt_and_local_external_warning() {
     )
     .unwrap();
 
-    let text =
-        render_status_offline_for_test(Some(scan_dir), Some(run_dir), Some(&local_host)).unwrap();
+    let text = render_status_offline_for_test(
+        &ScanConfig::only_dir(&scan_dir),
+        Some(run_dir),
+        Some(&local_host),
+    )
+    .unwrap();
     assert!(text.contains("pool foreign_pm"), "got:\n{text}");
     assert!(
         text.contains("placement: on_disk   locality: FOREIGN (not imported)"),
@@ -135,10 +139,9 @@ fn status_json_and_down_mounted_vdevs_exit_codes_0_2_3() {
     let out0 = cmd_status(
         None,
         false,
-        false,
         true,
         ColorMode::Never,
-        None,
+        &ScanConfig::empty(),
         Some(&run_dir),
         Some(&var_dir),
     )
@@ -160,10 +163,9 @@ fn status_json_and_down_mounted_vdevs_exit_codes_0_2_3() {
     let out2 = cmd_status(
         Some("7777"),
         false,
-        false,
         true,
         ColorMode::Never,
-        None,
+        &ScanConfig::empty(),
         Some(&run_dir),
         Some(&var_dir),
     )
@@ -449,18 +451,12 @@ fn verify_json_wait_mode_preserves_exit_attention_on_mismatches() {
 }
 
 #[test]
-fn stopped_local_pool_exit_codes_and_scan_disks_root_gate() {
+fn stopped_local_pool_exit_codes_and_degraded_hints() {
     use ferraid_core::meta::{
         ARRAY_META_FORMAT_VERSION, ArrayMeta, DEFAULT_IO_ALIGN, Guid, MemberMeta, PoolGuid,
         PoolName,
     };
     use std::collections::BTreeMap;
-
-    // Root gating on `--scan-disks`.
-    let non_root_err = ensure_scan_disks_root_with_flag(true, false).unwrap_err();
-    assert!(format!("{non_root_err:#}").contains("--scan-disks requires root privileges"));
-    assert!(ensure_scan_disks_root_with_flag(true, true).is_ok());
-    assert!(ensure_scan_disks_root_with_flag(false, false).is_ok());
 
     let base_meta =
         |placement: ConfigPlacement, d0_st: MemberState, p0_st: MemberState| ArrayMeta {
@@ -530,7 +526,7 @@ fn stopped_local_pool_exit_codes_and_scan_disks_root_gate() {
     assert_eq!(summary.exit_code, ExitClass::Attention);
     assert_eq!(summary.health_kind, PoolHealthBadge::Warn);
     assert_eq!(summary.health, "degraded (1 failed)");
-    assert_eq!(summary.note, "ferraid up tank --allow-degraded");
+    assert_eq!(summary.note, "ferraid up tank --allow-missing-disks");
 
     // 3. Two failed members (failed > parity) -> ExitClass::Attention, Fail, degraded.
     let summary = build_pool_summary(&make_kp(
@@ -545,7 +541,7 @@ fn stopped_local_pool_exit_codes_and_scan_disks_root_gate() {
     assert_eq!(summary.exit_code, ExitClass::Attention);
     assert_eq!(summary.health_kind, PoolHealthBadge::Fail);
     assert_eq!(summary.health, "degraded (2 failed)");
-    assert_eq!(summary.note, "ferraid up tank --allow-degraded");
+    assert_eq!(summary.note, "ferraid up tank --allow-missing-disks");
 
     // 4. Pending replacement (failed member + rebuild.state) -> ExitClass::Attention, Warn, "rebuild pending".
     let m_repl = base_meta(
@@ -2766,7 +2762,7 @@ fn top_plain_seeds_tick_one_from_fresh_history_and_falls_back_on_error_or_stale(
 }
 
 #[test]
-fn online_status_scan_disks_notes_on_stderr_and_pool_summary_matches_outcome() {
+fn online_status_json_and_pool_summary_matches_outcome() {
     use ferraid_core::meta::Guid;
     use std::collections::BTreeMap;
 
@@ -2790,27 +2786,18 @@ fn online_status_scan_disks_notes_on_stderr_and_pool_summary_matches_outcome() {
     })
     .unwrap();
 
-    // 1. Online `status livepool --scan-disks` writes note to stderr while keeping JSON stdout pure.
-    let mut err_buf = Vec::new();
-    let outcome = cmd_status_with_io(
+    // 1. Online `status livepool` works without `--scan-disks` and keeps JSON stdout pure.
+    let outcome = cmd_status(
         Some("livepool"),
         false,
         true,
-        true,
         ColorMode::Never,
-        None,
+        &ScanConfig::empty(),
         Some(run_dir.path()),
         Some(host_dir.path()),
-        true,
-        &mut err_buf,
     )
     .unwrap();
     assert_eq!(outcome.exit_code(), 0);
-    let err_s = String::from_utf8(err_buf).unwrap();
-    assert_eq!(
-        err_s.trim(),
-        "note: --scan-disks ignored because pool 'livepool' is already online"
-    );
     let mut json_stdout = Vec::new();
     assert_eq!(
         crate::output::emit_outcome(&outcome, true, &mut json_stdout).unwrap(),
@@ -2819,6 +2806,59 @@ fn online_status_scan_disks_notes_on_stderr_and_pool_summary_matches_outcome() {
     let parsed: serde_json::Value = serde_json::from_slice(&json_stdout).unwrap();
     assert_eq!(parsed["status"], "ok");
     assert_eq!(parsed["data"]["status"]["array_name"], "livepool");
+
+    // 1b. Live-pool IPC fast-path: invalid explicit `--scan-dir` still fails loudly,
+    //     while a valid scan dir containing a same-named foreign pool is bypassed
+    //     without touching block devices or hitting Ambiguous.
+    let bad_dir = host_dir.path().join("does-not-exist");
+    let bad_err = cmd_status(
+        Some("livepool"),
+        false,
+        true,
+        ColorMode::Never,
+        &ScanConfig::only_dir(&bad_dir),
+        Some(run_dir.path()),
+        Some(host_dir.path()),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{bad_err:#}").contains("scan directory"),
+        "invalid --scan-dir must fail loudly even for a live pool: {bad_err:#}"
+    );
+
+    let foreign_dir = tempdir();
+    let foreign_host = tempdir();
+    let fd0 = foreign_dir.path().join("fd0.img");
+    let fp0 = foreign_dir.path().join("fp0.img");
+    make_disk(&fd0, 20 << 20);
+    make_disk(&fp0, 20 << 20);
+    format_pool_with_options(
+        "livepool",
+        std::slice::from_ref(&fd0),
+        std::slice::from_ref(&fp0),
+        64 << 10,
+        &CreateOptions {
+            config_placement: ConfigPlacement::OnDisk,
+            data_init: DataInitMode::Fresh,
+            host_config_dir: Some(foreign_host.path().to_path_buf()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Named live `status livepool` short-circuits via `discover_local_pools`
+    // (zero disk scan, so the same-named foreign pool in `foreign_dir` does not
+    // trigger Ambiguous).
+    let fast_outcome = cmd_status(
+        Some("livepool"),
+        false,
+        true,
+        ColorMode::Never,
+        &ScanConfig::only_dir(foreign_dir.path()),
+        Some(run_dir.path()),
+        Some(host_dir.path()),
+    )
+    .unwrap();
+    assert_eq!(fast_outcome.exit_code(), 0);
 
     // 2. `build_pool_summary` uses `outcome == NeedsAttention`:
     //    retired-only errors stay `healthy` (exit 0); active member errors become `healthy (warnings)` (exit 2).
@@ -2853,7 +2893,7 @@ fn online_status_scan_disks_notes_on_stderr_and_pool_summary_matches_outcome() {
 }
 
 #[test]
-fn pool_list_and_offline_status_emit_scan_disks_hints_when_unscanned() {
+fn pool_list_and_offline_status_work_with_always_scan_and_unprivileged_host_config() {
     let dir = tempdir();
     let scan_dir = dir.path().join("devs");
     let host_dir = dir.path().join("host");
@@ -2881,37 +2921,30 @@ fn pool_list_and_offline_status_emit_scan_disks_hints_when_unscanned() {
     .unwrap();
     let short_guid = rep.array_guid.short_hex().to_string();
 
-    // 1. `pool list` without scanning prints 12-hex GUID + `2 configured` + `--scan-disks` hint.
-    let list_unscanned = cmd_pool_list(
-        None,
+    // 1. `pool list` with default ScanConfig (no extra scan_dir, unprivileged /sys/block EACCES skipped)
+    //    succeeds cleanly from host `config.img` and prints 12-hex GUID + `2 configured`.
+    let list_default = cmd_pool_list(
+        &ScanConfig::default(),
         Some(&run_dir),
         Some(&host_dir),
-        false,
         RenderStyle::PLAIN,
     )
     .unwrap();
     let mut list_buf = Vec::new();
     assert_eq!(
-        crate::output::emit_outcome(&list_unscanned, false, &mut list_buf).unwrap(),
+        crate::output::emit_outcome(&list_default, false, &mut list_buf).unwrap(),
         0
     );
     let list_txt = String::from_utf8(list_buf).unwrap();
     assert!(list_txt.is_ascii() && !list_txt.contains('\x1b'));
     assert!(list_txt.contains(&short_guid), "got:\n{list_txt}");
     assert!(list_txt.contains("2 configured"), "got:\n{list_txt}");
-    assert!(
-        list_txt.contains(
-            "hint: pass --scan-disks (as root) to probe block devices for stopped/foreign pools"
-        ),
-        "expected pool list scan hint:\n{list_txt}"
-    );
 
-    // 2. `pool list --scan-dir` probes devices -> `2/2 found` and omits the hint.
+    // 2. `pool list` with `scan_dir` probes devices -> `2/2 found`.
     let list_scanned = cmd_pool_list(
-        Some(&scan_dir),
+        &ScanConfig::only_dir(&scan_dir),
         Some(&run_dir),
         Some(&host_dir),
-        false,
         RenderStyle::PLAIN,
     )
     .unwrap();
@@ -2922,26 +2955,22 @@ fn pool_list_and_offline_status_emit_scan_disks_hints_when_unscanned() {
     );
     let list_sc_txt = String::from_utf8(list_sc_buf).unwrap();
     assert!(list_sc_txt.contains("2/2 found"), "got:\n{list_sc_txt}");
-    assert!(
-        !list_sc_txt.contains("pass --scan-disks"),
-        "got:\n{list_sc_txt}"
-    );
 
-    // 3. Offline `status stopped_demo` without scanning prints `(not scanned)` + hint + clean 12-hex GUID.
-    let st_unscanned = cmd_status(
+    // 3. Offline `status stopped_demo` works with default ScanConfig (unprivileged fallback)
+    //    and locates member paths automatically when `scan_dir` is included.
+    let st_default = cmd_status(
         Some("stopped_demo"),
-        false,
         false,
         true,
         ColorMode::Never,
-        None,
+        &ScanConfig::default(),
         Some(&run_dir),
         Some(&host_dir),
     )
     .unwrap();
     let mut st_buf = Vec::new();
     assert_eq!(
-        crate::output::emit_outcome(&st_unscanned, false, &mut st_buf).unwrap(),
+        crate::output::emit_outcome(&st_default, false, &mut st_buf).unwrap(),
         0
     );
     let st_txt = String::from_utf8(st_buf).unwrap();
@@ -2950,13 +2979,27 @@ fn pool_list_and_offline_status_emit_scan_disks_hints_when_unscanned() {
         st_txt.contains(&format!("pool stopped_demo (guid {short_guid},")),
         "got:\n{st_txt}"
     );
-    assert!(st_txt.contains("(not scanned)"), "got:\n{st_txt}");
-    assert!(!st_txt.contains("(device not found)"), "got:\n{st_txt}");
+    assert!(st_txt.contains("(device not found)"), "got:\n{st_txt}");
+
+    let st_scanned = cmd_status(
+        Some("stopped_demo"),
+        false,
+        true,
+        ColorMode::Never,
+        &ScanConfig::only_dir(&scan_dir),
+        Some(&run_dir),
+        Some(&host_dir),
+    )
+    .unwrap();
+    let mut st_sc_buf = Vec::new();
+    assert_eq!(
+        crate::output::emit_outcome(&st_scanned, false, &mut st_sc_buf).unwrap(),
+        0
+    );
+    let st_sc_txt = String::from_utf8(st_sc_buf).unwrap();
     assert!(
-        st_txt.contains(
-            "hint: devices not probed; pass --scan-disks (as root) to locate member block devices"
-        ),
-        "got:\n{st_txt}"
+        st_sc_txt.contains("d0.img") && st_sc_txt.contains("p0.img"),
+        "got:\n{st_sc_txt}"
     );
 }
 

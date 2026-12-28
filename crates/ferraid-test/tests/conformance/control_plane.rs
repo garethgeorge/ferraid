@@ -122,7 +122,7 @@ impl Drop for ChildGuard {
 
 struct Doc2PoolFixture {
     data_loops: Vec<LoopDev>,
-    parity_loops: Vec<LoopDev>,
+    _parity_loops: Vec<LoopDev>,
     /// Short `/tmp/fr-XXXXXX` runtime dir so `<run_dir>/pools/<32-hex>/admin.sock`
     /// stays strictly below Linux's 108-byte `SUN_LEN` limit; cleaned up on `Drop`.
     _run_dir: tempfile::TempDir,
@@ -196,7 +196,7 @@ impl Doc2PoolFixture {
 
         Ok(Self {
             data_loops,
-            parity_loops,
+            _parity_loops: parity_loops,
             _run_dir: run_dir_guard,
             _dir: dir,
             pool_name: pool_name.to_string(),
@@ -653,8 +653,8 @@ fn conformance_flock_exclusivity() -> Result<()> {
         String::from_utf8_lossy(&add_out.stderr)
     );
 
-    // 3. Alternate `--run-dir` opener passing raw member devices -> blocked by
-    //    ascending-`st_rdev` member `flock` -> exit 3!
+    // 3. Alternate `--run-dir` opener auto-scanning the member loop devices ->
+    //    blocked by ascending-`st_rdev` member `flock` -> exit 3!
     //    Keep `alt_run_dir` in a short `/tmp/fr-XXXXXX` tempdir (removed on Drop)
     //    so `<alt_run_dir>/pools/<32-hex>/admin.sock` stays strictly < 100 bytes.
     let alt_run_guard = create_short_run_dir()?;
@@ -664,12 +664,6 @@ fn conformance_flock_exclusivity() -> Result<()> {
         .env("FERRAID_RUN_DIR", alt_run_dir)
         .args(["up", &fx.pool_name, "--foreground", "--run-dir"])
         .arg(alt_run_dir);
-    for d in &fx.data_loops {
-        alt_cmd.arg("--device").arg(d.path());
-    }
-    for p in &fx.parity_loops {
-        alt_cmd.arg("--device").arg(p.path());
-    }
     let alt_out = run_cmd(&mut alt_cmd)?;
     ensure!(
         alt_out.status.code() == Some(3),
@@ -2048,15 +2042,13 @@ fn conformance_stop_during_boot_recovery() -> Result<()> {
          NotifyAccess=main\n\
          Environment=FERRAID_RUN_DIR={run_dir}\n\
          Environment=FERRAID_VAR_DIR={var_dir}\n\
-         ExecStart={bin} serve %i --run-dir {run_dir} --device {d0} --device {p0}\n\
+         ExecStart={bin} serve %i --run-dir {run_dir}\n\
          TimeoutStartSec=120s\n\
          TimeoutStopSec=30s\n\
          KillMode=process\n",
         run_dir = run_dir.display(),
         var_dir = var_dir.display(),
         bin = binary.display(),
-        d0 = l_d0.path().display(),
-        p0 = dm_p0.path().display(),
     );
     fs::write(&unit_file, unit_body)?;
     let unit_instance = format!("ferraid-stopboot-conformance@{guid_hex}.service");

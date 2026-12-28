@@ -1065,19 +1065,12 @@ mod tests {
     fn make_state(fx: &crate::coordinator::tests::GptFixture) -> TestCoordHarness {
         let mut opts = StartOptions::for_pool("reppool");
         opts.host_config_dir = Some(fx.pools_dir.clone());
+        opts.scan = crate::disk::probe::ScanConfig::only_dir(fx._dir.path());
         let mut doorbell_buf = Box::new(0u64);
         let reactor = UringReactor::new(64).unwrap();
         let exe = Rc::new(smol::LocalExecutor::new());
         let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
-        let boot = assemble_core(
-            &[fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
-            &opts,
-            &reactor,
-            &exe,
-            &channel,
-            &mut doorbell_buf,
-        )
-        .unwrap();
+        let boot = assemble_core(&opts, &reactor, &exe, &channel, &mut doorbell_buf).unwrap();
         let n_parity = boot.info.meta.members_of(MemberRole::Parity).count();
         let r = boot.core.layout().region_size();
         let hp = boot.config.host_path();
@@ -1563,23 +1556,17 @@ mod tests {
 
                 let gate = TestRebuildGate::new_held();
                 let mut opts = StartOptions::for_pool("matpool");
-                opts.allow_degraded = true;
+                opts.allow_missing_disks = true;
                 opts.host_config_dir = Some(pools_dir.clone());
+                opts.scan = crate::disk::probe::ScanConfig::only_dir(dir.path());
                 opts.test_rebuild_gate = Some(gate.clone());
 
                 let mut doorbell_buf = Box::new(0u64);
                 let reactor = UringReactor::new(64).unwrap();
                 let exe = Rc::new(smol::LocalExecutor::new());
                 let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
-                let boot = assemble_core(
-                    &[d0, d1, p0.clone()],
-                    &opts,
-                    &reactor,
-                    &exe,
-                    &channel,
-                    &mut doorbell_buf,
-                )
-                .unwrap();
+                let boot =
+                    assemble_core(&opts, &reactor, &exe, &channel, &mut doorbell_buf).unwrap();
 
                 // Swap ConfigManager's single host replica to a sealable memfd seeded
                 // with the exact formatted config image so CommitErr seals it cleanly.

@@ -98,7 +98,7 @@ pub(super) fn collect_resume_candidates_with_claimed(
 ) -> Vec<ResumeCandidate> {
     let mut out: Vec<ResumeCandidate> = Vec::new();
     for disk in disks {
-        if claimed.is_disk_claimed(disk) {
+        if disk.has_holders || claimed.is_disk_claimed(disk) {
             continue;
         }
         let disk_meta_uuid = (disk.config_slices.len() == 1)

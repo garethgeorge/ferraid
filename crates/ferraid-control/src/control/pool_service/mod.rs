@@ -52,6 +52,7 @@ use std::path::PathBuf;
 use ferraid_core::array::ExternalIntentErrorPolicy;
 use ferraid_core::array::status::Progress;
 use ferraid_core::meta::{Guid, PoolGuid};
+use ferraid_datapath::disk::probe::ScanConfig;
 use ferraid_proto::rpc::{ConflictReason, VdevMount};
 
 /// Shared structured conflict refusal for foreign (unimported) pools (exit 3).
@@ -79,10 +80,14 @@ pub struct PoolServiceConfig {
     pub run_dir: Option<PathBuf>,
     pub host_config_dir: Option<PathBuf>,
     pub by_ferraid_dir: Option<PathBuf>,
-    pub devices: Vec<PathBuf>,
-    pub scan_dir: Option<PathBuf>,
+    /// Unified disk discovery configuration (`/sys/block` UNION `extra_dirs`).
+    pub scan: ScanConfig,
+    /// Explicit CLI `--scan-dir` flags supplied to `ferraid up` (non-empty
+    /// triggers a loud refusal under systemd without `--foreground`, directing
+    /// the operator to set `FERRAID_SCAN_DIRS` in `/etc/default/ferraid`).
+    pub cli_scan_dirs: Vec<PathBuf>,
     pub intent_log_dir: Option<PathBuf>,
-    pub allow_degraded: bool,
+    pub allow_missing_disks: bool,
     pub read_only: bool,
     pub external_intent_policy: ExternalIntentErrorPolicy,
 }
@@ -96,10 +101,10 @@ impl PoolServiceConfig {
             run_dir: None,
             host_config_dir: None,
             by_ferraid_dir: None,
-            devices: Vec::new(),
-            scan_dir: None,
+            scan: ScanConfig::empty(),
+            cli_scan_dirs: Vec::new(),
             intent_log_dir: None,
-            allow_degraded: false,
+            allow_missing_disks: false,
             read_only: false,
             external_intent_policy: ExternalIntentErrorPolicy::DegradeIntent,
         }

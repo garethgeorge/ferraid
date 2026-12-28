@@ -1,6 +1,6 @@
 //! Degraded start: bringing an array online with a data disk ABSENT (its
 //! device gone, backed by an inert placeholder). The two behaviours proved
-//! here are the ones the daemon's `--allow-degraded` path relies on:
+//! here are the ones the daemon's `--allow-missing-disks` path relies on:
 //!
 //! - recovery of a dirty region RECONSTRUCTS an absent disk's shard from the
 //!   survivors + parity instead of reading the placeholder — verified by

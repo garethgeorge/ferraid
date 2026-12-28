@@ -12,9 +12,7 @@ use crate::disk::host_config::{
     host_config_path_for_pool, normalized_hex_prefix, read_verified_config_img_for_pool,
     resolve_host_config_dir, scan_host_configs,
 };
-use crate::disk::probe::{
-    ProbeOptions, ProbedConfigSlice, ProbedDisk, probe_disks, probe_pools_in,
-};
+use crate::disk::probe::{ProbedConfigSlice, ProbedDisk, ScanConfig, probe_disks};
 
 /// Host-side registration state for `array_guid` in the host config directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,17 +42,15 @@ pub fn classify_pool_locality(array_guid: Guid, host_config_dir: Option<&Path>) 
     }
 }
 
-/// Structured error returned by [`select_pool`] and [`locate_pool_devices`] so
-/// callers can distinguish missing pools, ambiguity, mismatched devices,
-/// foreign pools, and corrupt metadata via `downcast_ref::<PoolSelectError>()`.
+/// Structured error returned by [`select_pool`] so callers can distinguish
+/// missing pools, ambiguity, foreign pools, and corrupt metadata via
+/// `downcast_ref::<PoolSelectError>()`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PoolSelectError {
     #[error("{0}")]
     NotFound(String),
     #[error("{0}")]
     Ambiguous(String),
-    #[error("{0}")]
-    PoolMismatch(String),
     #[error("{detail}")]
     ForeignPool {
         pool_name: String,
@@ -72,12 +68,8 @@ pub struct SelectPoolOptions {
     pub host_config_dir: Option<PathBuf>,
     /// When `true`, include valid `config.img` entries from `host_config_dir`.
     pub include_host_configs: bool,
-    /// When `true`, reject on-disk config replicas belonging to any pool other
-    /// than the matched pool (multi-pool disk set -> `Ambiguous`, wrong single
-    /// pool -> `PoolMismatch`).
-    pub reject_other_disk_pools: bool,
-    /// Read-only disk probing options.
-    pub probe: ProbeOptions,
+    /// Unified disk discovery configuration (`/sys/block` UNION `extra_dirs`).
+    pub scan: ScanConfig,
 }
 
 impl Default for SelectPoolOptions {
@@ -85,8 +77,7 @@ impl Default for SelectPoolOptions {
         Self {
             host_config_dir: None,
             include_host_configs: true,
-            reject_other_disk_pools: false,
-            probe: ProbeOptions::default(),
+            scan: ScanConfig::default(),
         }
     }
 }
@@ -154,21 +145,19 @@ pub fn select_by_pool_selector<'a>(
 }
 
 /// Select exactly one pool matching required non-empty `selector` across
-/// probed `devices` and (optionally) `opts.host_config_dir`.
+/// scanned disks (`/sys/block` UNION `opts.scan.extra_dirs`) and (optionally)
+/// `opts.host_config_dir`.
 ///
 /// Always enforces 3-tier matching — never silently overrides a mismatched
-/// selector with whatever pool happens to be on disk.
-pub fn select_pool(
-    selector: &str,
-    devices: &[PathBuf],
-    opts: &SelectPoolOptions,
-) -> Result<SelectedPool> {
+/// selector with whatever pool happens to be on disk. Multi-pool hosts are
+/// supported naturally under union scanning.
+pub fn select_pool(selector: &str, opts: &SelectPoolOptions) -> Result<SelectedPool> {
     let selector = selector.trim();
     if selector.is_empty() {
         return Err(PoolSelectError::NotFound("pool selector must not be empty".into()).into());
     }
 
-    let disks = probe_disks(devices, &opts.probe)?;
+    let disks = probe_disks(&opts.scan)?;
     let host_dir = resolve_host_config_dir(opts.host_config_dir.as_deref());
     let host_configs = if opts.include_host_configs {
         scan_host_configs(&host_dir)
@@ -177,7 +166,6 @@ pub fn select_pool(
     };
 
     let mut by_guid: BTreeMap<Guid, DecodedConfigPage> = BTreeMap::new();
-    let mut disk_guids: BTreeSet<Guid> = BTreeSet::new();
     let mut consider = |page: &DecodedConfigPage| {
         let guid = page.meta.array_guid.as_guid();
         match by_guid.get(&guid) {
@@ -192,39 +180,12 @@ pub fn select_pool(
     for disk in &disks {
         for cfg in &disk.config_slices {
             if let Some(ref d) = cfg.decoded {
-                disk_guids.insert(d.meta.array_guid.as_guid());
                 consider(d);
             }
         }
     }
     for (_, page) in &host_configs {
         consider(page);
-    }
-
-    if opts.reject_other_disk_pools && disk_guids.len() > 1 {
-        let mut groups: BTreeMap<Guid, Vec<&Path>> = BTreeMap::new();
-        for disk in &disks {
-            for cfg in &disk.config_slices {
-                if let Some(ref d) = cfg.decoded {
-                    groups
-                        .entry(d.meta.array_guid.as_guid())
-                        .or_default()
-                        .push(&cfg.path);
-                }
-            }
-        }
-        let mut msg = String::from("the given devices belong to different pools:");
-        for (g, paths) in &groups {
-            msg.push_str(&format!(
-                "\n  pool {g}: {}",
-                paths
-                    .iter()
-                    .map(|p| p.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-        }
-        return Err(PoolSelectError::Ambiguous(msg).into());
     }
 
     let matches = select_by_pool_selector(
@@ -238,33 +199,9 @@ pub fn select_pool(
         1 => {
             let guid = matches[0].0;
             let page = by_guid.remove(&guid).expect("matched guid present");
-            if opts.reject_other_disk_pools
-                && let Some(&disk_guid) = disk_guids.iter().next()
-                && disk_guid != guid
-            {
-                let disk_name = by_guid
-                    .get(&disk_guid)
-                    .map(|p| p.meta.array_name.as_str())
-                    .unwrap_or("<unknown>");
-                return Err(PoolSelectError::PoolMismatch(format!(
-                    "the given devices belong to pool '{disk_name}' ({disk_guid}), not '{selector}'"
-                ))
-                .into());
-            }
             (guid, page)
         }
         0 => {
-            if opts.reject_other_disk_pools
-                && disk_guids.len() == 1
-                && let Some(&disk_guid) = disk_guids.iter().next()
-                && let Some(disk_page) = by_guid.get(&disk_guid)
-            {
-                return Err(PoolSelectError::PoolMismatch(format!(
-                    "the given devices belong to pool '{}' ({disk_guid}), not '{selector}'",
-                    disk_page.meta.array_name
-                ))
-                .into());
-            }
             if by_guid.is_empty() {
                 return Err(PoolSelectError::NotFound(format!(
                     "no pool matching '{selector}' found"
@@ -324,71 +261,6 @@ pub fn select_pool(
         disk_config_slices,
         host_config_path,
     })
-}
-
-/// Member device paths for selector-addressed verbs: explicit `devices`, or
-/// the scanned member set of the pool matching non-empty `selector`.
-pub fn locate_pool_devices(
-    selector: &str,
-    devices: &[PathBuf],
-    scan_dir: Option<&Path>,
-) -> Result<Vec<PathBuf>> {
-    let selector = selector.trim();
-    if selector.is_empty() {
-        return Err(PoolSelectError::NotFound("pool selector must not be empty".into()).into());
-    }
-    if !devices.is_empty() {
-        return Ok(devices.to_vec());
-    }
-    let mut pools = probe_pools_in(scan_dir)?;
-    let where_desc = scan_dir
-        .map(|d| d.display().to_string())
-        .unwrap_or_else(|| "/sys/block".to_string());
-    if pools.is_empty() {
-        return Err(PoolSelectError::NotFound(format!(
-            "no pool named '{selector}' found (no ferraid members under {where_desc})"
-        ))
-        .into());
-    }
-    let matches = select_by_pool_selector(
-        pools
-            .iter()
-            .map(|(guid, p)| (*guid, p.meta.array_name.as_str())),
-        selector,
-    );
-    let guid = match matches.len() {
-        1 => matches[0].0,
-        0 => {
-            let names: Vec<String> = pools
-                .iter()
-                .map(|(guid, p)| format!("{} ({}…)", p.meta.array_name, guid.short_hex()))
-                .collect();
-            return Err(PoolSelectError::NotFound(format!(
-                "no pool named '{selector}' found under {where_desc}; available pools: {}",
-                names.join(", ")
-            ))
-            .into());
-        }
-        n => {
-            return Err(PoolSelectError::Ambiguous(format!(
-                "pool selector '{selector}' is ambiguous across {n} pools ({}); \
-                 pass the member devices explicitly with --device",
-                matches
-                    .iter()
-                    .map(|(g, _)| format!("{}…", g.short_hex()))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ))
-            .into());
-        }
-    };
-    let pool = pools.remove(&guid).expect("matched guid present");
-    let paths: Vec<PathBuf> = pool.member_paths.into_iter().map(|(p, _)| p).collect();
-    log::info!(
-        "scanned {where_desc}: found {} member device(s) for pool '{selector}'",
-        paths.len()
-    );
-    Ok(paths)
 }
 
 #[cfg(test)]
@@ -534,11 +406,13 @@ mod tests {
     }
 
     #[test]
-    fn select_pool_enforces_selector_and_reject_other_disk_pools() {
+    fn select_pool_enforces_selector_and_multi_pool_union_scan() {
         let tmp = tempdir();
         let host_dir = tmp.path().join("host");
-        let d_alpha = tmp.path().join("alpha.img");
-        let d_beta = tmp.path().join("beta.img");
+        let disks_dir = tmp.path().join("disks");
+        std::fs::create_dir_all(&disks_dir).unwrap();
+        let d_alpha = disks_dir.join("alpha.img");
+        let d_beta = disks_dir.join("beta.img");
 
         let g_alpha = guid(10);
         let g_beta = guid(20);
@@ -552,51 +426,37 @@ mod tests {
         let opts = SelectPoolOptions {
             host_config_dir: Some(host_dir.clone()),
             include_host_configs: true,
-            reject_other_disk_pools: false,
-            probe: ProbeOptions::default(),
+            scan: ScanConfig::only_dir(&disks_dir),
         };
-        let empty_err = select_pool("", std::slice::from_ref(&d_alpha), &opts).unwrap_err();
+        let empty_err = select_pool("", &opts).unwrap_err();
         assert!(matches!(
             empty_err.downcast_ref::<PoolSelectError>(),
             Some(PoolSelectError::NotFound(msg)) if msg.contains("must not be empty")
         ));
-        let ws_err = select_pool("  ", std::slice::from_ref(&d_alpha), &opts).unwrap_err();
+        let ws_err = select_pool("  ", &opts).unwrap_err();
         assert!(matches!(
             ws_err.downcast_ref::<PoolSelectError>(),
             Some(PoolSelectError::NotFound(msg)) if msg.contains("must not be empty")
         ));
 
-        // Mismatched selector against single disk pool NEVER silently overrides.
-        let err = select_pool("wrong-name", std::slice::from_ref(&d_alpha), &opts).unwrap_err();
+        // Mismatched selector NEVER silently overrides.
+        let err = select_pool("wrong-name", &opts).unwrap_err();
         assert!(matches!(
             err.downcast_ref::<PoolSelectError>(),
             Some(PoolSelectError::NotFound(_))
         ));
 
-        // With reject_other_disk_pools, single mismatched disk pool returns PoolMismatch.
-        let strict = SelectPoolOptions {
-            reject_other_disk_pools: true,
-            ..opts.clone()
-        };
-        let err = select_pool("wrong-name", std::slice::from_ref(&d_alpha), &strict).unwrap_err();
-        assert!(matches!(
-            err.downcast_ref::<PoolSelectError>(),
-            Some(PoolSelectError::PoolMismatch(_))
-        ));
-
-        // Multi-pool disk set: permissive picks alpha; strict errors Ambiguous.
-        let picked = select_pool("alpha", &[d_alpha.clone(), d_beta.clone()], &opts).unwrap();
+        // Multi-pool scan dir: selects the matching pool naturally without rejecting co-located pools.
+        let picked = select_pool("alpha", &opts).unwrap();
         assert_eq!(picked.array_guid, g_alpha);
         assert_eq!(picked.disk_config_slices.len(), 1);
         assert!(picked.host_config_path.is_some());
 
-        let amb = select_pool("alpha", &[d_alpha.clone(), d_beta.clone()], &strict).unwrap_err();
-        assert!(matches!(
-            amb.downcast_ref::<PoolSelectError>(),
-            Some(PoolSelectError::Ambiguous(_))
-        ));
+        let picked_beta = select_pool(&g_beta.to_hex()[..8], &opts).unwrap();
+        assert_eq!(picked_beta.array_guid, g_beta);
+        assert_eq!(picked_beta.disk_config_slices.len(), 1);
 
-        // Host config resolves even when no disks are passed.
+        // Host config resolves even when no disk directories are scanned.
         let cfg_b = host_config_path(&host_dir.join(g_beta.to_hex()));
         create_or_ensure_config_img(&cfg_b).unwrap();
         smol::block_on(ConfigMirror::format(
@@ -604,33 +464,14 @@ mod tests {
             m_beta,
         ))
         .unwrap();
-        let from_host = select_pool(&g_beta.to_hex()[..8], &[], &opts).unwrap();
+        let host_only_opts = SelectPoolOptions {
+            host_config_dir: Some(host_dir),
+            include_host_configs: true,
+            scan: ScanConfig::empty(),
+        };
+        let from_host = select_pool(&g_beta.to_hex()[..8], &host_only_opts).unwrap();
         assert_eq!(from_host.array_guid, g_beta);
         assert!(from_host.disk_config_slices.is_empty());
-
-        // Host config matches alpha while passed disk is beta with reject_other_disk_pools=true
-        // -> PoolMismatch (never silently opens beta or uses alpha host config against beta disk).
-        let cfg_a = host_config_path(&host_dir.join(g_alpha.to_hex()));
-        create_or_ensure_config_img(&cfg_a).unwrap();
-        smol::block_on(ConfigMirror::format(
-            vec![(FileDev::open(&cfg_a, true).unwrap(), ReplicaId::Host(0))],
-            m_alpha,
-        ))
-        .unwrap();
-        let mismatch = select_pool("alpha", std::slice::from_ref(&d_beta), &strict).unwrap_err();
-        assert!(matches!(
-            mismatch.downcast_ref::<PoolSelectError>(),
-            Some(PoolSelectError::PoolMismatch(msg)) if msg.contains("beta") && msg.contains("alpha")
-        ));
-
-        // locate_pool_devices rejects empty selector with NotFound and matches by prefix.
-        let loc_empty = locate_pool_devices("", &[], Some(tmp.path())).unwrap_err();
-        assert!(matches!(
-            loc_empty.downcast_ref::<PoolSelectError>(),
-            Some(PoolSelectError::NotFound(msg)) if msg.contains("must not be empty")
-        ));
-        let located = locate_pool_devices(&g_alpha.to_hex()[..8], &[], Some(tmp.path())).unwrap();
-        assert_eq!(located, vec![d_alpha]);
     }
 
     #[test]

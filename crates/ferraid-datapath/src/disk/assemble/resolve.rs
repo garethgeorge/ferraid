@@ -22,7 +22,7 @@ use super::resume::collect_resume_candidates;
 use super::run_phase1_after_hook;
 use super::{
     AssembleError, MemberDisk, MirrorReplicaTag, OfflineDisk, OfflinePool, OpenMode,
-    OpenPoolOptions, PoolAssembly,
+    OpenPoolOptions, PoolAssembly, collect_missing_ok_members,
 };
 use crate::disk::device::{AccessMode, DeviceKey};
 use crate::disk::fs_atomic::CreatedPathsGuard;
@@ -96,13 +96,15 @@ fn open_parity_intent_opt(
 fn try_open_partition_leaf_for_member(
     m: &MemberMeta,
     payload_access: AccessMode,
+    probed_len: Option<u64>,
     store: &mut BackingStore,
 ) -> Result<Option<ResolvedCoords>> {
-    let Some((canon, key, _dev_num)) = resolve_partition_leaf_for_member(m) else {
+    let Some((canon, key, leaf_len)) = resolve_partition_leaf_for_member(m) else {
         return Ok(None);
     };
+    let expected_len = probed_len.unwrap_or(leaf_len);
     let (_, dev_len) = store.open_file_dev(key, &canon, payload_access, true)?;
-    store.verify_claimed_slice(key, &canon, m.part_uuid.into(), 0, dev_len, None, true)?;
+    store.verify_claimed_slice(key, &canon, m.part_uuid.into(), 0, expected_len, None, true)?;
     let usable = m.usable_bytes;
     if usable > dev_len {
         return Err(AssembleError::InvalidMemberBacking {
@@ -212,16 +214,15 @@ fn find_slice_for_candidate<'a>(
 }
 
 fn open_pool_locked<L>(
-    devices: &[PathBuf],
     opts: &OpenPoolOptions,
     mode: OpenMode,
     acquire_lock: impl FnOnce(Guid) -> Result<L>,
 ) -> Result<(OpenedPool, L)> {
     let read_only = mode.read_only(opts.read_only);
-    let auto_scanned = opts.auto_scan_when_empty && devices.is_empty();
+    let include_sys_block = opts.scan.includes_sys_block();
 
     // ---- Phase 1: strictly lockless RO read_agree (zero locks, zero host file creation) ----
-    let snap = phase1_inspect_pool(devices, opts)?;
+    let snap = phase1_inspect_pool(opts)?;
     let selected = snap.selected;
     let array_guid = selected.array_guid;
     let locality = snap.locality;
@@ -359,7 +360,7 @@ fn open_pool_locked<L>(
                 ));
                 opened_disk_reps.push((*rep).clone());
             }
-            Err(e) if opts.allow_degraded && !is_lock_contention(&e) => {
+            Err(e) if opts.allow_missing_disks && !is_lock_contention(&e) => {
                 log::warn!(
                     "degraded probe: skipping unreadable GPT Partition 2 {}: {e:#}",
                     rep.path.display()
@@ -516,8 +517,13 @@ fn open_pool_locked<L>(
                         slice.origin == SliceOrigin::KernelPartitionLeaf,
                     )?;
                 }
-                Err(e) if !m.has_config() && is_kernel_ebusy(&e) => {
-                    if let Some(rc) = try_open_partition_leaf_for_member(m, p_access, &mut store)? {
+                Err(e) if include_sys_block && !m.has_config() && is_kernel_ebusy(&e) => {
+                    if let Some(rc) = try_open_partition_leaf_for_member(
+                        m,
+                        p_access,
+                        Some(slice.slice_len),
+                        &mut store,
+                    )? {
                         present.insert(m.part_uuid.as_guid(), rc);
                         continue;
                     }
@@ -573,7 +579,7 @@ fn open_pool_locked<L>(
                     intent_path,
                 },
             );
-        } else if auto_scanned
+        } else if include_sys_block
             && !m.has_config()
             && let Some(rc) = try_open_partition_leaf_for_member(
                 m,
@@ -586,6 +592,7 @@ fn open_pool_locked<L>(
                 } else {
                     rep_access
                 },
+                None,
                 &mut store,
             )?
         {
@@ -687,11 +694,10 @@ fn open_pool_locked<L>(
 /// locking (single `select_pool` pass), and rolling config forward unless
 /// `opts.read_only` is true.
 pub fn open_offline_pool_with_lock<L>(
-    devices: &[PathBuf],
     opts: &OpenPoolOptions,
     acquire_lock: impl FnOnce(Guid) -> Result<L>,
 ) -> Result<(OfflinePool, L)> {
-    let (mut opened, pool_lock) = open_pool_locked(devices, opts, OpenMode::Offline, acquire_lock)?;
+    let (mut opened, pool_lock) = open_pool_locked(opts, OpenMode::Offline, acquire_lock)?;
     let slice_opt = |coord: Option<SliceCoord>, store: &BackingStore| -> Result<Option<FileDev>> {
         let Some(c) = coord else {
             return Ok(None);
@@ -779,8 +785,8 @@ pub fn open_offline_pool_with_lock<L>(
 
 /// Open a pool offline for direct root administration, rolling config forward
 /// unless `opts.read_only` is true.
-pub fn open_offline_pool(devices: &[PathBuf], opts: &OpenPoolOptions) -> Result<OfflinePool> {
-    open_offline_pool_with_lock(devices, opts, |_| Ok(())).map(|(p, ())| p)
+pub fn open_offline_pool(opts: &OpenPoolOptions) -> Result<OfflinePool> {
+    open_offline_pool_with_lock(opts, |_| Ok(())).map(|(p, ())| p)
 }
 
 /// Assemble a pool for the live daemon coordinator on `reactor`.
@@ -789,18 +795,34 @@ pub fn open_offline_pool(devices: &[PathBuf], opts: &OpenPoolOptions) -> Result<
 /// `roll_forward_reporting_failed` on the reactor thread and drop an
 /// unreachable host replica when disk replicas survive.
 pub fn assemble_for_daemon(
-    devices: &[PathBuf],
     opts: &OpenPoolOptions,
     reactor: &Rc<UringReactor>,
 ) -> Result<PoolAssembly<UringDev>> {
     let (mut opened, ()) = open_pool_locked(
-        devices,
         opts,
         OpenMode::Daemon {
             read_only: opts.read_only,
         },
         |_| Ok(()),
     )?;
+
+    // Check ALL expected `MemberState::Ok` members (data + parity, both
+    // config-bearing and payload-only) before upgrading to UringDev so every
+    // missing disk is reported in a single structured error.
+    if !opts.allow_missing_disks {
+        let missing = collect_missing_ok_members(&opened.meta, &BTreeSet::new(), |g| {
+            opened.present.contains_key(&g)
+        });
+        if !missing.is_empty() {
+            return Err(AssembleError::MissingMembers {
+                pool: opened.meta.array_name.to_string(),
+                pool_guid: opened.meta.array_guid.as_guid(),
+                missing,
+                overridable: true,
+            }
+            .into());
+        }
+    }
 
     // Upgrade every held ExclusiveBacking token directly to UringDev (zero double-open),
     // recording every claimed backing key (active payloads, metas, intents, host)
@@ -880,22 +902,17 @@ pub fn assemble_for_daemon(
                     );
                     out.push(absent_member(m, absent_len(m), false));
                 }
-                (MemberState::Ok, None) if opts.allow_degraded => {
+                (MemberState::Ok, None) => {
+                    debug_assert!(
+                        opts.allow_missing_disks,
+                        "missing Ok members must be rejected upfront when !allow_missing_disks"
+                    );
                     log::warn!(
                         "{role_name} member {} ({}) is absent; keeping slot absent held failed",
                         m.label(),
                         m.part_uuid
                     );
                     out.push(absent_member(m, absent_len(m), true));
-                }
-                (MemberState::Ok, None) => {
-                    return Err(AssembleError::DegradedRequiresFlag {
-                        role: role_name,
-                        label: m.label(),
-                        part_uuid: m.part_uuid,
-                        reason: "missing",
-                    }
-                    .into());
                 }
             }
         }

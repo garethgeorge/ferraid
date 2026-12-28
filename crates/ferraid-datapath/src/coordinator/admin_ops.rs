@@ -1860,19 +1860,12 @@ mod tests {
 
         let mut opts = StartOptions::for_pool("p2p");
         opts.host_config_dir = Some(pools_dir);
+        opts.scan = crate::disk::probe::ScanConfig::only_dir(dir.path());
         let mut doorbell_buf = Box::new(0u64);
         let reactor = UringReactor::new(64).unwrap();
         let exe = Rc::new(smol::LocalExecutor::new());
         let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
-        let boot = assemble_core(
-            &[d0, d1, p0, p1],
-            &opts,
-            &reactor,
-            &exe,
-            &channel,
-            &mut doorbell_buf,
-        )
-        .unwrap();
+        let boot = assemble_core(&opts, &reactor, &exe, &channel, &mut doorbell_buf).unwrap();
         let n_parity = boot.info.meta.members_of(MemberRole::Parity).count();
         let r = boot.core.layout().region_size();
         let hp = boot.config.host_path();
@@ -2015,19 +2008,12 @@ mod tests {
         let fx = create_gpt_fixture_sized("reattach_p6", "reapool", 4 << 20, 16 << 10);
         let mut opts = StartOptions::for_pool("reapool");
         opts.host_config_dir = Some(fx.pools_dir.clone());
+        opts.scan = crate::disk::probe::ScanConfig::only_dir(fx._dir.path());
         let mut doorbell_buf = Box::new(0u64);
         let reactor = UringReactor::new(64).unwrap();
         let exe = Rc::new(smol::LocalExecutor::new());
         let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
-        let boot = assemble_core(
-            &[fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
-            &opts,
-            &reactor,
-            &exe,
-            &channel,
-            &mut doorbell_buf,
-        )
-        .unwrap();
+        let boot = assemble_core(&opts, &reactor, &exe, &channel, &mut doorbell_buf).unwrap();
         let n_parity = boot.info.meta.members_of(MemberRole::Parity).count();
         let r = boot.core.layout().region_size();
         let hp = boot.config.host_path();
@@ -2315,19 +2301,12 @@ mod tests {
 
         let mut opts = StartOptions::for_pool("hpool");
         opts.host_config_dir = Some(pools_dir);
+        opts.scan = crate::disk::probe::ScanConfig::only_dir(dir.path());
         let mut doorbell_buf = Box::new(0u64);
         let reactor = UringReactor::new(64).unwrap();
         let exe = Rc::new(smol::LocalExecutor::new());
         let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
-        let boot = assemble_core(
-            &[d0.clone(), d1, p0],
-            &opts,
-            &reactor,
-            &exe,
-            &channel,
-            &mut doorbell_buf,
-        )
-        .unwrap();
+        let boot = assemble_core(&opts, &reactor, &exe, &channel, &mut doorbell_buf).unwrap();
         let n_parity = boot.info.meta.members_of(MemberRole::Parity).count();
         let r = boot.core.layout().region_size();
         let hp = boot.config.host_path();

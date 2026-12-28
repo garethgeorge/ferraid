@@ -17,6 +17,7 @@ use std::io::Write;
 use anyhow::Result;
 use ferraid_control::control::errors::{ExitClass, StructuredError, classify_error};
 use ferraid_core::config_store::{ConfigStoreError, ReplicaSummary};
+use ferraid_datapath::disk::assemble::AssembleError;
 use serde::{Deserialize, Serialize};
 
 /// Machine-readable JSON envelope for successful (`0`) or attention (`2`)
@@ -206,6 +207,10 @@ pub fn emit_error(
         } else {
             let _ = writeln!(err_out, "Error: {err:#}");
         }
+    } else if let Some(missing_err @ AssembleError::MissingMembers { .. }) =
+        err.chain().find_map(|c| c.downcast_ref::<AssembleError>())
+    {
+        let _ = writeln!(err_out, "error: {missing_err}");
     } else {
         let _ = writeln!(err_out, "Error: {err:#}");
         if let Some(replicas) = err
@@ -380,5 +385,112 @@ mod tests {
             err4_s.contains("ferraid pool recover --accept-replica <target> <pool>"),
             "{err4_s}"
         );
+    }
+
+    #[test]
+    fn emit_error_renders_multi_disk_missing_members_in_human_and_json() {
+        use ferraid_core::meta::{MemberRole, MemberState};
+        use ferraid_datapath::disk::assemble::MissingMember;
+
+        let missing = vec![
+            MissingMember {
+                label: "data-1".into(),
+                role: MemberRole::Data,
+                guid: Guid([0x11; 16]),
+                state: MemberState::Ok,
+                reason: "missing".into(),
+            },
+            MissingMember {
+                label: "parity-0".into(),
+                role: MemberRole::Parity,
+                guid: Guid([0x22; 16]),
+                state: MemberState::Ok,
+                reason: "missing".into(),
+            },
+        ];
+
+        // 1. Overridable (`up` / `serve` / `pool import` / `pool recover`).
+        let overridable_err: anyhow::Error = AssembleError::MissingMembers {
+            pool: "tank".into(),
+            pool_guid: Guid([0xaa; 16]),
+            missing: missing.clone(),
+            overridable: true,
+        }
+        .into();
+
+        let mut human_out = Vec::new();
+        let mut human_err = Vec::new();
+        assert_eq!(
+            emit_error(&overridable_err, false, &mut human_out, &mut human_err),
+            1
+        );
+        assert!(human_out.is_empty());
+        let h = String::from_utf8(human_err).unwrap();
+        assert!(
+            h.contains("error: pool 'tank' is missing 2 expected member(s):"),
+            "{h}"
+        );
+        assert!(h.contains("data-1"), "{h}");
+        assert!(h.contains("parity-0"), "{h}");
+        assert!(h.contains("--scan-dir"), "{h}");
+        assert!(h.contains("FERRAID_SCAN_DIRS"), "{h}");
+        assert!(h.contains("--allow-missing-disks"), "{h}");
+
+        let mut json_out = Vec::new();
+        let mut json_err = Vec::new();
+        assert_eq!(
+            emit_error(&overridable_err, true, &mut json_out, &mut json_err),
+            1
+        );
+        assert!(json_err.is_empty());
+        let j: serde_json::Value = serde_json::from_slice(&json_out).unwrap();
+        assert_eq!(j["status"], "error");
+        assert_eq!(j["exit_code"], 1);
+        assert_eq!(j["error"]["reason"], "missing_members");
+        assert_eq!(j["error"]["pool"], "tank");
+        assert_eq!(j["error"]["override_flag"], "--allow-missing-disks");
+        assert!(j["error"].get("resolution").is_none());
+        let arr = j["error"]["missing_members"].as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["label"], "data-1");
+        assert_eq!(arr[0]["role"], "data");
+        assert_eq!(arr[0]["reason"], "missing");
+        assert_eq!(arr[1]["label"], "parity-0");
+        assert_eq!(arr[1]["role"], "parity");
+
+        // 2. Hard-refused (offline mutations such as `disk add` / `disk rebind`).
+        let hard_err: anyhow::Error = AssembleError::MissingMembers {
+            pool: "tank".into(),
+            pool_guid: Guid([0xaa; 16]),
+            missing,
+            overridable: false,
+        }
+        .into();
+
+        let mut hard_human_err = Vec::new();
+        assert_eq!(
+            emit_error(&hard_err, false, &mut Vec::new(), &mut hard_human_err),
+            1
+        );
+        let hh = String::from_utf8(hard_human_err).unwrap();
+        assert!(hh.contains("data-1") && hh.contains("parity-0"), "{hh}");
+        assert!(
+            hh.contains("ferraid disk fail") && hh.contains("ferraid disk replace"),
+            "{hh}"
+        );
+        assert!(!hh.contains("--allow-missing-disks"), "{hh}");
+
+        let mut hard_json_out = Vec::new();
+        assert_eq!(
+            emit_error(&hard_err, true, &mut hard_json_out, &mut Vec::new()),
+            1
+        );
+        let hj: serde_json::Value = serde_json::from_slice(&hard_json_out).unwrap();
+        assert_eq!(hj["error"]["reason"], "missing_members");
+        assert_eq!(hj["error"]["pool"], "tank");
+        assert!(hj["error"].get("override_flag").is_none());
+        let res = hj["error"]["resolution"].as_str().unwrap();
+        assert!(res.contains("ferraid disk fail") && res.contains("ferraid disk replace"));
+        assert_eq!(hj["error"]["missing_members"].as_array().unwrap().len(), 2);
     }
 }

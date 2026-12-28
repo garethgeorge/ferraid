@@ -51,7 +51,7 @@ fn geometry_4kn_mixed_uneven_and_multiparity_pqr() -> Result<()> {
         let l_p0 = LoopDev::attach_4k(&p0_img, false)?;
         let l_sp = LoopDev::attach_4k(&sp_img, false)?;
 
-        let devices = vec![
+        let devices = [
             l_d0.path().to_path_buf(),
             l_d1.path().to_path_buf(),
             l_d2.path().to_path_buf(),
@@ -80,7 +80,7 @@ fn geometry_4kn_mixed_uneven_and_multiparity_pqr() -> Result<()> {
 
         let daemon = DaemonChild::spawn(DaemonOpts {
             var_dir: Some(&var_dir),
-            ..DaemonOpts::new(&binary, "geompool", &devices, run_dir.path(), &host_dir, 3)
+            ..DaemonOpts::new(&binary, "geompool", None, run_dir.path(), &host_dir, 3)
         })?;
         let sock = daemon.socket_path.clone().unwrap();
         let st = rpc_status(&sock)?;

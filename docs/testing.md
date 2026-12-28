@@ -80,7 +80,7 @@ Ephemeral ticket/audit/doc prefixes (`p0_*`, `p1_10_*`, `f1_*`, `doc1_*`, etc.) 
 | `fuzz_array_core` | No | Compact `ArrayCore<SimDev>` op interpreter (shadow + durable parity oracle) |
 | `fuzz_gpt` | Yes | `read_gpt_from`, `probe_gpt_from`, `read_gpt_at_from` (512/4096 B), backup fallback (`tests/datapath/gpt.rs`) |
 | `fuzz_mountinfo` | Yes | `unescape_mountinfo`, `parse_mountinfo_for_dev{,s}` (`tests/datapath/mountinfo.rs`) |
-| `fuzz_assemble` | No | `probe_pools_in`, `select_pool`, forward-vs-reversed `open_offline_pool` (`tests/datapath/assemble.rs`) |
+| `fuzz_assemble` | No | `probe_pools`, `select_pool`, forward-vs-reversed `open_offline_pool` (`tests/datapath/assemble.rs`) |
 
 ### All 15 `prop_*` Property Tests
 - `ferraid-core` (`crates/ferraid-core/src/rebuild_state.rs`): `prop_compute_resume_plan_invariants`.

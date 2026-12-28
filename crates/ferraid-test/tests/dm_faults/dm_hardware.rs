@@ -301,7 +301,7 @@ fn run_log_writes_crash_suite(use_4kn: bool, modes: &[CrashMode]) -> Result<()> 
         let l_d0 = attach_loop(&d0_img)?;
         let l_d1 = attach_loop(&d1_img)?;
         let l_p0 = attach_loop(&p0_img)?;
-        let boot_devs = vec![
+        let boot_devs = [
             l_d0.path().to_path_buf(),
             l_d1.path().to_path_buf(),
             l_p0.path().to_path_buf(),
@@ -328,14 +328,7 @@ fn run_log_writes_crash_suite(use_4kn: bool, modes: &[CrashMode]) -> Result<()> 
 
         let daemon = DaemonChild::spawn(DaemonOpts {
             var_dir: Some(&var_dir),
-            ..DaemonOpts::new(
-                &binary,
-                pool_name,
-                &boot_devs,
-                boot_run_dir.path(),
-                &host_dir,
-                2,
-            )
+            ..DaemonOpts::new(&binary, pool_name, None, boot_run_dir.path(), &host_dir, 2)
         })?;
         let sock = daemon
             .socket_path
@@ -396,24 +389,12 @@ fn run_log_writes_crash_suite(use_4kn: bool, modes: &[CrashMode]) -> Result<()> 
         let lw_d0 = create_lw(&unique_name("lw_d0"), &d0_img, &d0_log)?;
         let lw_d1 = create_lw(&unique_name("lw_d1"), &d1_img, &d1_log)?;
         let lw_p0 = create_lw(&unique_name("lw_p0"), &p0_img, &p0_log)?;
-        let rec_devs = vec![
-            lw_d0.path().to_path_buf(),
-            lw_d1.path().to_path_buf(),
-            lw_p0.path().to_path_buf(),
-        ];
 
         {
             let rec_run_dir = create_short_run_dir()?;
             let mut daemon = DaemonChild::spawn(DaemonOpts {
                 var_dir: Some(&var_dir),
-                ..DaemonOpts::new(
-                    &binary,
-                    pool_name,
-                    &rec_devs,
-                    rec_run_dir.path(),
-                    &host_dir,
-                    2,
-                )
+                ..DaemonOpts::new(&binary, pool_name, None, rec_run_dir.path(), &host_dir, 2)
             })?;
             let sock = daemon
                 .socket_path
@@ -616,21 +597,16 @@ fn run_log_writes_crash_suite(use_4kn: bool, modes: &[CrashMode]) -> Result<()> 
         }
 
         // Loop devices drop AFTER daemon inside this iteration.
-        let rl_d0 = attach_loop(&r_d0)?;
-        let rl_d1 = attach_loop(&r_d1)?;
-        let rl_p0 = attach_loop(&r_p0)?;
-        let replay_devs = vec![
-            rl_d0.path().to_path_buf(),
-            rl_d1.path().to_path_buf(),
-            rl_p0.path().to_path_buf(),
-        ];
+        let _rl_d0 = attach_loop(&r_d0)?;
+        let _rl_d1 = attach_loop(&r_d1)?;
+        let _rl_p0 = attach_loop(&r_p0)?;
 
         let daemon = DaemonChild::spawn(DaemonOpts {
             var_dir: Some(&replay_var),
             ..DaemonOpts::new(
                 &binary,
                 pool_name,
-                &replay_devs,
+                None,
                 run_dir.path(),
                 &replay_host_dir,
                 2,
@@ -991,7 +967,7 @@ fn dm_gpt_adopt_crash_consistency_via_log_writes() -> Result<()> {
 /// `DmDevice`s are removed before underlying `LoopDev`s detach and before the
 /// scratch directory is deleted.
 struct DmLinearArray {
-    dm_d0: DmDevice,
+    _dm_d0: DmDevice,
     dm_d1: DmDevice,
     dm_p0: DmDevice,
     s_d1: u64,
@@ -1061,7 +1037,7 @@ impl DmLinearArray {
         )?;
 
         Ok(Self {
-            dm_d0,
+            _dm_d0: dm_d0,
             dm_d1,
             dm_p0,
             s_d1,
@@ -1079,13 +1055,12 @@ impl DmLinearArray {
     }
 
     fn spawn_daemon(&self) -> Result<DaemonChild> {
-        let devices = vec![self.dm_d0.path(), self.dm_d1.path(), self.dm_p0.path()];
         DaemonChild::spawn(DaemonOpts {
             var_dir: Some(&self.var_dir),
             ..DaemonOpts::new(
                 &self.binary,
                 &self.pool_name,
-                &devices,
+                None,
                 self.run_dir.path(),
                 &self.host_dir,
                 2,
@@ -1487,7 +1462,7 @@ fn dm_multidisk_high_qd_uring_backpressure() -> Result<()> {
         ..DaemonOpts::new(
             &binary,
             "hqdpool",
-            &devices,
+            None,
             run_dir.path(),
             &host_dir,
             NUM_DATA,

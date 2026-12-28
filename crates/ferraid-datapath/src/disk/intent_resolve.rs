@@ -718,6 +718,7 @@ mod tests {
                 logical_bs: 512,
                 is_block: true,
                 is_partition: origin == SliceOrigin::KernelPartitionLeaf,
+                has_holders: false,
                 disk_guid: None,
                 slices: vec![ProbedSlice {
                     origin,

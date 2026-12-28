@@ -41,9 +41,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ferraid_control::admin::pool_admin::{
-    AddOptions, RemoveOptions, add_data_disks_with_options, open_pool_in,
-    rebind_disks_with_devices, recover_pool_offline, remove_disk_with_wipe, rename_pool_offline,
-    wipe_devices_for_pool,
+    AddOptions, RemoveOptions, add_data_disks_with_options, open_pool_in, rebind_disks,
+    recover_pool_offline, remove_disk_with_wipe, rename_pool_offline, wipe_devices_for_pool,
 };
 use ferraid_control::admin::pool_create::{CreateOptions, DataInitMode, format_pool_with_options};
 use ferraid_control::control::errors::{
@@ -65,6 +64,7 @@ use ferraid_datapath::disk::pool_lock::{
     meta_json_path, pool_lock_path, read_ublk_table, remove_runtime_meta, ublk_json_path,
     write_runtime_meta, write_ublk_table,
 };
+use ferraid_datapath::disk::probe::ScanConfig;
 use ferraid_datapath::ublk::array_target::{
     ArrayHandle, MockUblkDevState, MockUblkKernel, UblkRecoveryContext,
     attach_or_recover_vdevs_with_backend,
@@ -378,8 +378,8 @@ impl FuzzEnv {
         )
     }
 
-    fn active_devices(&self) -> Vec<PathBuf> {
-        self.members.values().cloned().collect()
+    fn scan(&self) -> ScanConfig {
+        ScanConfig::only_dir(self._dir.path())
     }
 
     fn data_labels(&self) -> Vec<String> {
@@ -416,7 +416,7 @@ impl FuzzEnv {
 
     /// Boot the pool from `Stopped` or `CrashedQuiesced` into `Live`, checking
     /// Invariant 1 (seamless recovery) or Invariant 5 (faulted recovery cleanup).
-    fn boot(&mut self, read_only: bool, allow_degraded: bool) {
+    fn boot(&mut self, read_only: bool, allow_missing_disks: bool) {
         let prev = std::mem::replace(&mut self.state, PoolState::Stopped);
         let expect_seamless = matches!(
             &prev,
@@ -445,9 +445,10 @@ impl FuzzEnv {
 
         let mut opts = StartOptions::for_pool(self.pool_guid.to_hex());
         opts.host_config_dir = Some(self.host_dir.clone());
+        opts.scan = self.scan();
         opts.read_only = read_only;
-        opts.allow_degraded = allow_degraded;
-        let boot = spawn_with_options(self.active_devices(), opts)
+        opts.allow_missing_disks = allow_missing_disks;
+        let boot = spawn_with_options(opts)
             .unwrap_or_else(|e| panic!("spawn_with_options failed ({e:#}): {}", self.ctx()));
         let boot_id = boot.boot_id;
         let booted_name = boot.meta.array_name.to_string();
@@ -881,7 +882,7 @@ impl FuzzEnv {
         let meta_before = fs::read(&meta_path).ok();
         let host_before = self.snapshot_host_config();
 
-        let devs = self.active_devices();
+        let scan = self.scan();
         let spare = self._dir.path().join("excl_probe_spare.img");
         if !spare.exists() {
             make_sparse(&spare, DISK_LEN);
@@ -921,7 +922,7 @@ impl FuzzEnv {
         let err = rename_pool_offline(
             &self.pool_name,
             "blockedname",
-            &devs,
+            &scan,
             Some(self.host_dir.as_path()),
             Some(&self.run_dir),
         )
@@ -931,7 +932,8 @@ impl FuzzEnv {
         // 2. recover_pool_offline
         let err = recover_pool_offline(
             &self.pool_name,
-            &devs,
+            &scan,
+            false,
             Some(self.host_dir.as_path()),
             Some(&self.run_dir),
         )
@@ -941,7 +943,7 @@ impl FuzzEnv {
         // 3. add_data_disks_with_options
         let err = add_data_disks_with_options(
             &self.pool_name,
-            &devs,
+            &scan,
             std::slice::from_ref(&spare),
             &AddOptions {
                 host_config_dir: Some(self.host_dir.clone()),
@@ -959,7 +961,7 @@ impl FuzzEnv {
         // 4. remove_disk_with_wipe
         let err = remove_disk_with_wipe(
             &self.pool_name,
-            &devs,
+            &scan,
             &some_parity,
             false,
             &RemoveOptions {
@@ -972,17 +974,17 @@ impl FuzzEnv {
         .expect("remove_disk_with_wipe must fail while Live/CrashedQuiesced");
         check_conflict("remove_disk_with_wipe", err, &ctx);
 
-        // 5. rebind_disks_with_devices
-        let err = rebind_disks_with_devices(
+        // 5. rebind_disks
+        let err = rebind_disks(
             &self.pool_name,
-            &devs,
+            &scan,
             &[(some_data, spare.clone())],
             Some(self.host_dir.as_path()),
             true,
             Some(&self.run_dir),
         )
         .unwrap_err();
-        check_conflict("rebind_disks_with_devices", err, &ctx);
+        check_conflict("rebind_disks", err, &ctx);
 
         // 6. wipe_devices_for_pool (when any member carries on-disk P2 metadata)
         if self.placement != ConfigPlacement::Host {
@@ -1455,11 +1457,11 @@ impl FuzzEnv {
             34..=47 => {
                 self.rename_seq += 1;
                 let new_name = format!("lcfuzz{}_r{}", self.seed & 0xffff, self.rename_seq);
-                let devs = self.active_devices();
+                let scan = self.scan();
                 let rep = rename_pool_offline(
                     &self.pool_name,
                     &new_name,
-                    &devs,
+                    &scan,
                     Some(self.host_dir.as_path()),
                     Some(&self.run_dir),
                 )
@@ -1471,10 +1473,11 @@ impl FuzzEnv {
             }
             // Offline recover (`recover_pool_offline`) (10%).
             48..=57 => {
-                let devs = self.active_devices();
+                let scan = self.scan();
                 let rep = recover_pool_offline(
                     &self.pool_name,
-                    &devs,
+                    &scan,
+                    false,
                     Some(self.host_dir.as_path()),
                     Some(&self.run_dir),
                 )
@@ -1491,10 +1494,10 @@ impl FuzzEnv {
                     .any(|lbl| lbl.starts_with("data-"));
                 if self.data_labels().len() < MAX_DATA_DISKS && !any_failed_data {
                     let new_disk = self.next_disk_path("add");
-                    let devs = self.active_devices();
+                    let scan = self.scan();
                     let rep = add_data_disks_with_options(
                         &self.pool_name,
-                        &devs,
+                        &scan,
                         std::slice::from_ref(&new_disk),
                         &AddOptions {
                             data_init: DataInitMode::Fresh,
@@ -1515,10 +1518,10 @@ impl FuzzEnv {
                 } else if any_failed_data {
                     // Growing with a failed data member must fail closed cleanly.
                     let candidate = self.next_disk_path("add_refused");
-                    let devs = self.active_devices();
+                    let scan = self.scan();
                     let res = add_data_disks_with_options(
                         &self.pool_name,
-                        &devs,
+                        &scan,
                         std::slice::from_ref(&candidate),
                         &AddOptions {
                             data_init: DataInitMode::Fresh,
@@ -1564,11 +1567,11 @@ impl FuzzEnv {
                     removable_parity
                 };
                 if let Some(target) = target_opt {
-                    let devs = self.active_devices();
+                    let scan = self.scan();
                     let wipe_now = rng.random_bool(0.5);
                     let rep = remove_disk_with_wipe(
                         &self.pool_name,
-                        &devs,
+                        &scan,
                         &target,
                         wipe_now,
                         &RemoveOptions {
@@ -1593,7 +1596,7 @@ impl FuzzEnv {
                     self.boot(false, true);
                 }
             }
-            // Offline rebind (`rebind_disks_with_devices`) on !has_config data member (6%).
+            // Offline rebind (`rebind_disks`) on !has_config data member (6%).
             78..=83 => {
                 if self.placement == ConfigPlacement::Host {
                     let data_lbls = self.data_labels();
@@ -1616,10 +1619,10 @@ impl FuzzEnv {
                         let parts = tbl.partitions;
                         write_gpt_layout(&f, DISK_LEN, 512, new_disk_guid, &parts).unwrap();
                     }
-                    let devs = self.active_devices();
-                    let rep = rebind_disks_with_devices(
+                    let scan = self.scan();
+                    let rep = rebind_disks(
                         &self.pool_name,
-                        &devs,
+                        &scan,
                         &[(target.clone(), new_path.clone())],
                         Some(self.host_dir.as_path()),
                         true,
@@ -1734,12 +1737,7 @@ impl FuzzEnv {
         self.assert_invariants(false);
 
         // Final offline open check confirms host config & members agree cleanly.
-        let lp = open_pool_in(
-            &self.pool_name,
-            &self.active_devices(),
-            Some(&self.host_dir),
-        )
-        .unwrap();
+        let lp = open_pool_in(&self.pool_name, &self.scan(), Some(&self.host_dir)).unwrap();
         assert_eq!(lp.meta.array_name, self.pool_name);
         assert_eq!(lp.meta.array_guid.as_guid(), self.pool_guid);
 

@@ -38,6 +38,7 @@ use ferraid_control::admin::pool_create;
 use ferraid_core::array::DiskHealth;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::meta::MemberState;
+use ferraid_datapath::disk::probe::ScanConfig;
 use ferraid_datapath::ublk::array_target::{self, ArrayHandle};
 use ferraid_test::array_rig::{
     ArrayRig, GPT_PAYLOAD_OFFSET, RIG_REGION_SIZE, create_sized_file, data_backing_len,
@@ -93,10 +94,14 @@ fn dm_flakey_transient_eio() {
         .tempdir_in(ferraid_test::scratch_base())
         .expect("scratch dir under scratch_base");
     let dir = scratch.path().to_path_buf();
+    let disks_dir = dir.join("disks");
+    let backing_dir = dir.join("backing");
+    std::fs::create_dir_all(&disks_dir).expect("create disks dir");
+    std::fs::create_dir_all(&backing_dir).expect("create backing dir");
 
-    let d0 = dir.join("data0.img"); // healthy, XFS-backed
-    let d1_backing = dir.join("data1_flakey.img"); // behind the flakey target
-    let p0 = dir.join("parity0.img");
+    let d0 = disks_dir.join("data0.img"); // healthy, XFS-backed
+    let d1_backing = backing_dir.join("data1_flakey.img"); // behind the flakey target
+    let p0 = disks_dir.join("parity0.img");
     create_sized_file(&d0, data_backing_len(FS_DISK)).expect("create data0");
     create_sized_file(&d1_backing, data_backing_len(RAW_DISK)).expect("create data1 backing");
     // Covers the max usable data len + the tail metadata reserve (intent log).
@@ -124,7 +129,7 @@ fn dm_flakey_transient_eio() {
     std::fs::create_dir_all(&pools_dir).expect("create pools dir");
     let mut start_opts = ferraid_datapath::coordinator::StartOptions::for_pool("dmfault");
     start_opts.host_config_dir = Some(pools_dir.clone());
-    let devices = vec![d0.clone(), flakey_path.clone(), p0.clone()];
+    start_opts.scan = ScanConfig::new(vec![disks_dir.clone()]);
     pool_create::format_pool_with_options(
         "dmfault",
         &[d0.clone(), flakey_path.clone()],
@@ -139,7 +144,7 @@ fn dm_flakey_transient_eio() {
 
     // First start: run the initial parity sync over the linear table, stop.
     {
-        let handle = array_target::start_array_with_options(&devices, start_opts.clone())
+        let handle = array_target::start_array_with_options(start_opts.clone())
             .expect("start array (initial sync)");
         assert!(!handle.was_clean, "first start performs the initial sync");
         handle.stop().expect("clean stop after initial sync");
@@ -148,7 +153,7 @@ fn dm_flakey_transient_eio() {
     // Start over the benign linear table so discovery never races a flakey
     // down-window, then swap in the flakey table (3 s up / 2 s down) live
     // before starting the EIO storm.
-    let handle = array_target::start_array_with_options(&devices, start_opts).expect("start array");
+    let handle = array_target::start_array_with_options(start_opts).expect("start array");
     let flakey_table = format!("0 {sectors} flakey {} 0 3 2", loopdev.path().display());
     flakey
         .reload(&flakey_table)
@@ -281,10 +286,14 @@ fn dm_dust_silent_bad_sectors() {
         .tempdir_in(ferraid_test::scratch_base())
         .expect("scratch dir under scratch_base");
     let dir = scratch.path().to_path_buf();
+    let disks_dir = dir.join("disks");
+    let backing_dir = dir.join("backing");
+    std::fs::create_dir_all(&disks_dir).expect("create disks dir");
+    std::fs::create_dir_all(&backing_dir).expect("create backing dir");
 
-    let d0 = dir.join("data0.img");
-    let d1_backing = dir.join("data1_dust.img");
-    let p0 = dir.join("parity0.img");
+    let d0 = disks_dir.join("data0.img");
+    let d1_backing = backing_dir.join("data1_dust.img");
+    let p0 = disks_dir.join("parity0.img");
     create_sized_file(&d0, data_backing_len(RAW_DISK)).expect("create data0");
     create_sized_file(&d1_backing, data_backing_len(RAW_DISK)).expect("create data1 backing");
     // Covers the max usable data len + the tail metadata reserve (intent log).
@@ -302,7 +311,7 @@ fn dm_dust_silent_bad_sectors() {
     std::fs::create_dir_all(&pools_dir).expect("create pools dir");
     let mut start_opts = ferraid_datapath::coordinator::StartOptions::for_pool("dmfault");
     start_opts.host_config_dir = Some(pools_dir.clone());
-    let devices = vec![d0.clone(), dust_path.clone(), p0.clone()];
+    start_opts.scan = ScanConfig::new(vec![disks_dir]);
     pool_create::format_pool_with_options(
         "dmfault",
         &[d0.clone(), dust_path.clone()],
@@ -322,8 +331,7 @@ fn dm_dust_silent_bad_sectors() {
     // the marker's parity contribution is durable (reconstruction relies on
     // parity alone — there are no content hashes).
     {
-        let handle =
-            array_target::start_array_with_options(&devices, start_opts.clone()).expect("start #1");
+        let handle = array_target::start_array_with_options(start_opts.clone()).expect("start #1");
         let vdev1 = handle.vdevs()[1].bdev_path.clone();
         write_marker(&vdev1, off, &mark).expect("write marker to dust vdev");
         handle.stop().expect("clean stop #1");
@@ -352,8 +360,7 @@ fn dm_dust_silent_bad_sectors() {
     // from parity, rewrite to dm-dust (which clears the bad blocks on write),
     // flush, and verify-read — keeping d1 Healthy and returning exact bytes.
     {
-        let handle =
-            array_target::start_array_with_options(&devices, start_opts.clone()).expect("start #2");
+        let handle = array_target::start_array_with_options(start_opts.clone()).expect("start #2");
         let vdev1 = handle.vdevs()[1].bdev_path.clone();
         let dev1 = DiskRef::Data(1);
         flush_bufs(&vdev1).expect("flushbufs dust vdev");
@@ -444,8 +451,7 @@ fn dm_dust_silent_bad_sectors() {
     {
         let mut ro_opts = start_opts;
         ro_opts.read_only = true;
-        let handle =
-            array_target::start_array_with_options(&devices, ro_opts).expect("start #3 (--ro)");
+        let handle = array_target::start_array_with_options(ro_opts).expect("start #3 (--ro)");
         let vdev1 = handle.vdevs()[1].bdev_path.clone();
         let dev1 = DiskRef::Data(1);
         flush_bufs(&vdev1).expect("flushbufs dust vdev (--ro)");
@@ -614,7 +620,7 @@ fn dm_fallback_random_corruption_scrub() {
 /// for (stale parity re-admitted as trusted = silent corruption), and it keeps
 /// the restart leg directly testing parity-failure persistence and in-place
 /// reattach while guest reads remain served natively from the healthy data
-/// disks (only newly absent `Ok` members require `--allow-degraded`;
+/// disks (only newly absent `Ok` members require `--allow-missing-disks`;
 /// already-committed `Failed` members re-admit as `Failed` without it).
 #[test]
 #[ignore]
@@ -627,10 +633,14 @@ fn dm_error_runtime_failure_persisted_then_reattached() {
         .tempdir_in(ferraid_test::scratch_base())
         .expect("scratch dir under scratch_base");
     let dir = scratch.path().to_path_buf();
+    let disks_dir = dir.join("disks");
+    let backing_dir = dir.join("backing");
+    std::fs::create_dir_all(&disks_dir).expect("create disks dir");
+    std::fs::create_dir_all(&backing_dir).expect("create backing dir");
 
-    let d0 = dir.join("data0.img");
-    let d1 = dir.join("data1.img");
-    let p0_backing = dir.join("parity0_error.img");
+    let d0 = disks_dir.join("data0.img");
+    let d1 = disks_dir.join("data1.img");
+    let p0_backing = backing_dir.join("parity0_error.img");
     create_sized_file(&d0, data_backing_len(RAW_DISK)).expect("create data0");
     create_sized_file(&d1, data_backing_len(RAW_DISK)).expect("create data1");
     create_sized_file(&p0_backing, parity_backing_len(RAW_DISK, RIG_REGION_SIZE))
@@ -648,7 +658,7 @@ fn dm_error_runtime_failure_persisted_then_reattached() {
     std::fs::create_dir_all(&pools_dir).expect("create pools dir");
     let mut start_opts = ferraid_datapath::coordinator::StartOptions::for_pool("dmerror");
     start_opts.host_config_dir = Some(pools_dir.clone());
-    let devices = vec![d0.clone(), d1.clone(), dm_path.clone()];
+    start_opts.scan = ScanConfig::new(vec![disks_dir]);
     pool_create::format_pool_with_options(
         "dmerror",
         &[d0.clone(), d1.clone()],
@@ -663,7 +673,7 @@ fn dm_error_runtime_failure_persisted_then_reattached() {
 
     // First start: initial parity sync over the benign linear table, stop.
     {
-        let handle = array_target::start_array_with_options(&devices, start_opts.clone())
+        let handle = array_target::start_array_with_options(start_opts.clone())
             .expect("start (initial sync)");
         handle.stop().expect("clean stop after initial sync");
     }
@@ -673,8 +683,7 @@ fn dm_error_runtime_failure_persisted_then_reattached() {
     // (intent-log mark and/or parity delta), whose EIO self-marks it Failed
     // — while the GUEST write still succeeds (redundancy degrades, life
     // goes on).
-    let handle =
-        array_target::start_array_with_options(&devices, start_opts.clone()).expect("start #2");
+    let handle = array_target::start_array_with_options(start_opts.clone()).expect("start #2");
     let vdevs: Vec<PathBuf> = handle.vdevs().iter().map(|v| v.bdev_path.clone()).collect();
     let par0 = DiskRef::Parity(0);
     dmdev
@@ -722,8 +731,7 @@ fn dm_error_runtime_failure_persisted_then_reattached() {
     dmdev
         .reload(&linear_table)
         .expect("heal: swap error table back to linear");
-    let handle =
-        array_target::start_array_with_options(&devices, start_opts).expect("restart after heal");
+    let handle = array_target::start_array_with_options(start_opts).expect("restart after heal");
     assert_eq!(
         handle
             .meta
@@ -940,7 +948,7 @@ fn dm_flakey_drop_writes_xfs_and_ext4_crash_consistency() -> Result<()> {
     let lin_d1 = format!("0 {s_d1} linear {} 0", l_d1.path().display());
     let lin_p0 = format!("0 {s_p0} linear {} 0", l_p0.path().display());
 
-    let devices = vec![dm_d0.path(), dm_d1.path(), dm_p0.path()];
+    let devices = [dm_d0.path(), dm_d1.path(), dm_p0.path()];
     cli_with_var_dir(
         &binary,
         &var_dir,
@@ -966,7 +974,7 @@ fn dm_flakey_drop_writes_xfs_and_ext4_crash_consistency() -> Result<()> {
     let spawn_daemon = || -> Result<DaemonChild> {
         DaemonChild::spawn(DaemonOpts {
             var_dir: Some(&var_dir),
-            ..DaemonOpts::new(&binary, "droppool", &devices, run_dir.path(), &host_dir, 2)
+            ..DaemonOpts::new(&binary, "droppool", None, run_dir.path(), &host_dir, 2)
         })
     };
 

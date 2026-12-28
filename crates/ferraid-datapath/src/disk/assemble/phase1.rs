@@ -9,7 +9,7 @@ use ferraid_core::meta::{
 };
 
 use super::backing_store::BackingStore;
-use super::{AssembleError, OpenPoolOptions};
+use super::{AssembleError, MissingMember, OpenPoolOptions, collect_missing_ok_members};
 use crate::disk::device::{
     AccessMode, DEFAULT_PARTUUID_DIR, DeviceKey, device_key_for, is_block_partition,
     verified_kernel_partition,
@@ -18,7 +18,7 @@ use crate::disk::host_config::{CONFIG_IMG_FILENAME, resolve_host_config_dir};
 use crate::disk::identity_bind::{
     self, BindResult, CandidateDevice, bind_array_members, is_disallowed_gpt_type_for_role,
 };
-use crate::disk::probe::{ProbeOptions, ProbedConfigSlice, ProbedDisk};
+use crate::disk::probe::{ProbedConfigSlice, ProbedDisk};
 use crate::disk::select::{
     PoolLocality, PoolSelectError, SelectPoolOptions, SelectedPool, classify_pool_locality,
     select_pool,
@@ -90,25 +90,15 @@ pub(super) fn check_pool_locality(
 
 /// Shared strictly lockless Phase 1 discovery + consensus + member binding used
 /// by both `open_pool_locked` and [`inspect_pool_readonly`].
-pub(super) fn phase1_inspect_pool(
-    devices: &[PathBuf],
-    opts: &OpenPoolOptions,
-) -> Result<Phase1Snapshot> {
-    let auto_scanned = opts.auto_scan_when_empty && devices.is_empty();
+pub(super) fn phase1_inspect_pool(opts: &OpenPoolOptions) -> Result<Phase1Snapshot> {
     let host_dir = resolve_host_config_dir(opts.host_config_dir.as_deref());
 
     let selected = select_pool(
         &opts.pool,
-        devices,
         &SelectPoolOptions {
             host_config_dir: Some(host_dir.clone()),
             include_host_configs: true,
-            reject_other_disk_pools: opts.reject_other_disk_pools,
-            probe: ProbeOptions {
-                skip_unreadable: opts.allow_degraded || auto_scanned,
-                scan_dir: opts.scan_dir.clone(),
-                auto_scan_when_empty: opts.auto_scan_when_empty,
-            },
+            scan: opts.scan.clone(),
         },
     )?;
 
@@ -127,7 +117,7 @@ pub(super) fn phase1_inspect_pool(
         array_guid,
         &selected.disk_config_slices,
         selected.host_config_path.as_deref(),
-        opts.allow_degraded,
+        opts.allow_missing_disks,
     )?;
     let all_cands: Vec<CandidateDevice> = selected
         .disks
@@ -146,11 +136,55 @@ pub(super) fn phase1_inspect_pool(
     })
 }
 
+/// Collect all `MemberState::Ok` members in `meta` absent from `selected`,
+/// checking payload bindings, standard-block-device `/dev/disk/by-partuuid`
+/// fallback for `!has_config` members (when `scan.includes_sys_block()`), and
+/// — when `allow_p2_only` is true — matching on-disk Partition 2 config slices.
+pub fn find_missing_ok_members_in_selected(
+    selected: &SelectedPool,
+    meta: &ArrayMeta,
+    scan: &crate::disk::probe::ScanConfig,
+    allow_p2_only: bool,
+) -> Vec<MissingMember> {
+    let all_cands: Vec<CandidateDevice> = selected
+        .disks
+        .iter()
+        .flat_map(ProbedDisk::to_bind_candidates)
+        .collect();
+    let bind_res = bind_array_members(meta, &all_cands);
+    let include_sys_block = scan.includes_sys_block();
+    let present_meta_uuids: BTreeSet<MetaPartUuid> = if allow_p2_only {
+        selected
+            .disk_config_slices
+            .iter()
+            .filter_map(|r| r.part_uuid)
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+
+    let mut present_guids = BTreeSet::new();
+    for m in &meta.members {
+        let bound = bind_res.binding_for(m.part_uuid.as_guid()).is_some();
+        let leaf = !bound
+            && include_sys_block
+            && !m.has_config()
+            && resolve_partition_leaf_for_member(m).is_some();
+        let p2 = allow_p2_only
+            && m.meta_part_uuid
+                .is_some_and(|mpu| present_meta_uuids.contains(&mpu));
+        if bound || leaf || p2 {
+            present_guids.insert(m.part_uuid.as_guid());
+        }
+    }
+    collect_missing_ok_members(meta, &BTreeSet::new(), |g| present_guids.contains(&g))
+}
+
 /// Pure lockless lookup of a kernel partition leaf matching `m.part_uuid` under
 /// `/dev/disk/by-partuuid`, verifying GPT type compatibility for `m.role()`.
-pub(super) fn resolve_partition_leaf_for_member(
+pub(crate) fn resolve_partition_leaf_for_member(
     m: &MemberMeta,
-) -> Option<(PathBuf, DeviceKey, (u32, u32))> {
+) -> Option<(PathBuf, DeviceKey, u64)> {
     let by_pu_path = std::path::Path::new(DEFAULT_PARTUUID_DIR).join(m.part_uuid.to_string());
     let canon = std::fs::canonicalize(&by_pu_path).ok()?;
     if !is_block_partition(&canon) {
@@ -164,7 +198,7 @@ pub(super) fn resolve_partition_leaf_for_member(
     if is_disallowed_gpt_type_for_role(m.role(), &id.gpt_type_guid) {
         return None;
     }
-    Some((canon, key, dev_num))
+    Some((canon, key, id.len_bytes))
 }
 
 /// Reject standalone kernel metadata partition leaves for active config slices
@@ -188,24 +222,21 @@ pub(super) fn reject_standalone_meta_partition_leaf(
 /// Strictly lockless read-only pool inspection (zero `flock`, zero `O_EXCL`,
 /// zero host `config.img` creation).
 ///
-/// Mirrors `allow_foreign`, `allow_bind_errors || devices.is_empty()`,
-/// standalone metadata partition rejection, auto-scanned partition-leaf
-/// lookup for `!has_config` members, and P2-only member presence under
-/// `allow_missing_payloads`. Member-size (`usable_bytes <= slice_len`/`dev_len`)
-/// and partition-leaf `intent_part_uuid().is_none()` checks are deferred to
-/// Phase 2.
-pub fn inspect_pool_readonly(devices: &[PathBuf], opts: &OpenPoolOptions) -> Result<InspectedPool> {
-    let snap = phase1_inspect_pool(devices, opts)?;
-    finish_inspect_pool(snap, devices.is_empty(), opts)
+/// Mirrors `allow_foreign`, `allow_bind_errors`, standalone metadata partition
+/// rejection, standard-block-device partition-leaf lookup for `!has_config`
+/// members (when `opts.scan.includes_sys_block()`), and P2-only member presence
+/// under `allow_missing_payloads`. Member-size (`usable_bytes <= slice_len`/
+/// `dev_len`) and partition-leaf `intent_part_uuid().is_none()` checks are
+/// deferred to Phase 2.
+pub fn inspect_pool_readonly(opts: &OpenPoolOptions) -> Result<InspectedPool> {
+    let snap = phase1_inspect_pool(opts)?;
+    finish_inspect_pool(snap, opts)
 }
 
 pub(super) fn finish_inspect_pool(
     snap: Phase1Snapshot,
-    devices_empty: bool,
     opts: &OpenPoolOptions,
 ) -> Result<InspectedPool> {
-    let auto_scanned = opts.auto_scan_when_empty && devices_empty;
-
     let ok_member_meta_uuids: BTreeSet<MetaPartUuid> = snap
         .meta
         .members
@@ -223,7 +254,7 @@ pub(super) fn finish_inspect_pool(
         }
     }
 
-    if !snap.bind_res.is_ok() && !(opts.allow_bind_errors || devices_empty) {
+    if !snap.bind_res.is_ok() && !opts.allow_bind_errors {
         return Err(AssembleError::IdentityBindFailed {
             pool: snap.meta.array_name.to_string(),
             detail: format_bind_errors(&snap.bind_res.errors),
@@ -231,6 +262,7 @@ pub(super) fn finish_inspect_pool(
         .into());
     }
 
+    let include_sys_block = opts.scan.includes_sys_block();
     let mut present_members = BTreeMap::new();
     for m in snap
         .meta
@@ -239,7 +271,7 @@ pub(super) fn finish_inspect_pool(
     {
         if let Some(binding) = snap.bind_res.binding_for(m.part_uuid.as_guid()) {
             present_members.insert(m.part_uuid.as_guid(), binding.candidate.path.clone());
-        } else if auto_scanned
+        } else if include_sys_block
             && !m.has_config()
             && let Some((canon, _, _)) = resolve_partition_leaf_for_member(m)
         {
@@ -297,7 +329,7 @@ pub fn phase1_lockless_consensus(
     array_guid: Guid,
     disk_config_slices: &[ProbedConfigSlice],
     host_config_path: Option<&Path>,
-    allow_degraded: bool,
+    allow_missing_disks: bool,
 ) -> Result<(ArrayMeta, u64)> {
     let mut ro_store = BackingStore::new();
     let mut ro_inputs: Vec<(FileDev, ReplicaId)> = Vec::new();
@@ -310,7 +342,7 @@ pub fn phase1_lockless_consensus(
                     "GPT Partition 2 {} is missing a valid non-zero metadata partition UUID",
                     rep.path.display()
                 );
-                if allow_degraded {
+                if allow_missing_disks {
                     log::warn!("degraded probe: skipping {msg}");
                     continue;
                 }
@@ -326,7 +358,7 @@ pub fn phase1_lockless_consensus(
             false,
         ) {
             Ok(slice) => ro_inputs.push((slice, ReplicaId::Disk(meta_uuid))),
-            Err(e) if allow_degraded => {
+            Err(e) if allow_missing_disks => {
                 log::warn!(
                     "degraded probe: skipping unreadable GPT Partition 2 {}: {e:#}",
                     rep.path.display()

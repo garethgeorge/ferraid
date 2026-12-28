@@ -15,8 +15,10 @@ use ferraid_core::file_dev::FileDev;
 use ferraid_core::meta::{ArrayMeta, Guid, MemberState, MetaPartUuid, PayloadPartUuid, PoolGuid};
 
 use super::backing_store::BackingStore;
-use super::phase1::{check_pool_locality, reject_standalone_meta_partition_leaf};
-use super::{AssembleError, OpenPoolOptions};
+use super::phase1::{
+    check_pool_locality, reject_standalone_meta_partition_leaf, resolve_partition_leaf_for_member,
+};
+use super::{AssembleError, OpenPoolOptions, collect_missing_ok_members};
 use crate::disk::device::{AccessMode, DeviceKey};
 use crate::disk::fs_atomic::CreatedPathsGuard;
 use crate::disk::gpt::FERRAID_META_TYPE_GUID;
@@ -24,7 +26,8 @@ use crate::disk::host_config::{
     CONFIG_IMG_FILENAME, create_or_ensure_config_img, normalized_hex_prefix,
     resolve_host_config_dir,
 };
-use crate::disk::probe::{ProbeOptions, ProbedConfigSlice};
+use crate::disk::identity_bind::{CandidateDevice, bind_array_members};
+use crate::disk::probe::{ProbedConfigSlice, ProbedDisk};
 use crate::disk::select::{
     PoolLocality, SelectPoolOptions, SelectedPool, classify_pool_locality, select_pool,
 };
@@ -94,23 +97,15 @@ impl<L> OpenedRecoveryPool<L> {
 }
 
 fn select_pool_for_recovery(
-    devices: &[PathBuf],
     opts: &OpenPoolOptions,
 ) -> Result<(SelectedPool, PoolLocality, PathBuf, PoolGuid)> {
-    let auto_scanned = opts.auto_scan_when_empty && devices.is_empty();
     let host_dir = resolve_host_config_dir(opts.host_config_dir.as_deref());
     let selected = select_pool(
         &opts.pool,
-        devices,
         &SelectPoolOptions {
             host_config_dir: Some(host_dir.clone()),
             include_host_configs: true,
-            reject_other_disk_pools: opts.reject_other_disk_pools,
-            probe: ProbeOptions {
-                skip_unreadable: false,
-                scan_dir: opts.scan_dir.clone(),
-                auto_scan_when_empty: auto_scanned,
-            },
+            scan: opts.scan.clone(),
         },
     )?;
     let array_guid = selected.array_guid;
@@ -315,29 +310,53 @@ fn find_probed_slice_by_meta_uuid(
     Ok(found)
 }
 
-fn ensure_active_disk_replicas_present(
+fn resolve_active_recovery_members(
     selected: &SelectedPool,
     accepted_meta: &ArrayMeta,
+    opts: &OpenPoolOptions,
 ) -> Result<Vec<(MetaPartUuid, ProbedConfigSlice)>> {
+    let all_cands: Vec<CandidateDevice> = selected
+        .disks
+        .iter()
+        .flat_map(ProbedDisk::to_bind_candidates)
+        .collect();
+    let bind_res = bind_array_members(accepted_meta, &all_cands);
+    let include_sys_block = opts.scan.includes_sys_block();
+
     let mut required = Vec::new();
+    let mut present_guids: BTreeSet<Guid> = BTreeSet::new();
     for m in &accepted_meta.members {
         if m.state != MemberState::Ok {
             continue;
         }
-        let Some(mpu) = m.meta_part_uuid else {
-            continue;
-        };
-        let Some(slice) = find_probed_slice_by_meta_uuid(selected, mpu)? else {
-            bail!(
-                "active member '{}' ({}) config replica {mpu} is missing from the provided devices; \
-                 attach all active config-bearing members before running --accept-replica",
-                m.label(),
-                m.part_uuid
-            );
-        };
-        reject_standalone_meta_partition_leaf(&selected.disks, slice)?;
-        required.push((mpu, slice.clone()));
+        if let Some(mpu) = m.meta_part_uuid {
+            if let Some(slice) = find_probed_slice_by_meta_uuid(selected, mpu)? {
+                reject_standalone_meta_partition_leaf(&selected.disks, slice)?;
+                required.push((mpu, slice.clone()));
+                present_guids.insert(m.part_uuid.as_guid());
+            }
+        } else if bind_res.binding_for(m.part_uuid.as_guid()).is_some()
+            || (include_sys_block && resolve_partition_leaf_for_member(m).is_some())
+        {
+            present_guids.insert(m.part_uuid.as_guid());
+        }
     }
+
+    if !opts.allow_missing_disks {
+        let missing = collect_missing_ok_members(accepted_meta, &BTreeSet::new(), |g| {
+            present_guids.contains(&g)
+        });
+        if !missing.is_empty() {
+            return Err(AssembleError::MissingMembers {
+                pool: accepted_meta.array_name.to_string(),
+                pool_guid: accepted_meta.array_guid.as_guid(),
+                missing,
+                overridable: true,
+            }
+            .into());
+        }
+    }
+
     required.sort_by_key(|(_, s)| s.key);
     Ok(required)
 }
@@ -363,11 +382,10 @@ struct InspectedRecovery {
 /// resolves `accept_target`, and checks that all active config-bearing members
 /// of the accepted metadata are present.
 fn collect_recovery_replicas(
-    devices: &[PathBuf],
     opts: &OpenPoolOptions,
     accept_target: &str,
 ) -> Result<InspectedRecovery> {
-    let (selected, locality, host_dir, pool_guid) = select_pool_for_recovery(devices, opts)?;
+    let (selected, locality, host_dir, pool_guid) = select_pool_for_recovery(opts)?;
     let mut ro_store = BackingStore::new();
     let mut replicas: Vec<RecoveryReplica> = Vec::new();
     let mut disk_slices_by_uuid: BTreeMap<MetaPartUuid, ProbedConfigSlice> = BTreeMap::new();
@@ -450,7 +468,7 @@ fn collect_recovery_replicas(
     }
 
     let (accepted, accepted_doc) = resolve_accept_target(&replicas, accept_target, pool_guid)?;
-    let required_disks = ensure_active_disk_replicas_present(&selected, &accepted_doc.meta)?;
+    let required_disks = resolve_active_recovery_members(&selected, &accepted_doc.meta, opts)?;
     let accepted_disk_slice = match accepted.id {
         ReplicaId::Disk(mpu) => disk_slices_by_uuid.remove(&mpu).map(|s| (mpu, s)),
         ReplicaId::Host(_) => None,
@@ -477,11 +495,10 @@ fn collect_recovery_replicas(
 /// active config-bearing members of the accepted metadata are present, and
 /// returns the snapshot used to fingerprint the recovery `ActionPlan`.
 pub fn inspect_replicas_for_recovery(
-    devices: &[PathBuf],
     opts: &OpenPoolOptions,
     accept_target: &str,
 ) -> Result<RecoverySnapshot> {
-    let inspected = collect_recovery_replicas(devices, opts, accept_target)?;
+    let inspected = collect_recovery_replicas(opts, accept_target)?;
     Ok(RecoverySnapshot {
         array_guid: inspected.selected.array_guid,
         pool_guid: inspected.pool_guid,
@@ -507,18 +524,17 @@ pub fn inspect_replicas_for_recovery(
 ///    verification of `accepted_doc`.
 /// 4. RW host `config.img` staging and lock strictly LAST.
 pub fn open_replicas_for_recovery<L>(
-    devices: &[PathBuf],
     opts: &OpenPoolOptions,
     accept_target: &str,
     acquire_lock: impl FnOnce(Guid) -> Result<L>,
 ) -> Result<OpenedRecoveryPool<L>> {
-    let (pre_selected, _, _, _) = select_pool_for_recovery(devices, opts)?;
+    let (pre_selected, _, _, _) = select_pool_for_recovery(opts)?;
     let pool_lock = acquire_lock(pre_selected.array_guid)?;
 
     // Inspect candidates locklessly RO under `PoolLockGuard` before claiming
     // any exclusive disk handle, rejecting duplicate MetaPartUuids upfront and
     // resolving the exact required disk set.
-    let inspected = collect_recovery_replicas(devices, opts, accept_target)?;
+    let inspected = collect_recovery_replicas(opts, accept_target)?;
     if inspected.selected.array_guid != pre_selected.array_guid {
         return Err(AssembleError::DeviceDrift {
             path: inspected.accepted.path.clone(),

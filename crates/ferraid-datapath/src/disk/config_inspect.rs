@@ -12,9 +12,10 @@ use ferraid_core::format::config_page::{
 use ferraid_core::meta::Guid;
 use serde::Serialize;
 
+use crate::disk::assemble::{MissingMember, find_missing_ok_members_in_selected};
 use crate::disk::device::open_inspect_backing;
 use crate::disk::host_config::{CONFIG_IMG_FILENAME, find_raw_host_config_imgs, host_config_path};
-use crate::disk::probe::{ProbeOptions, probe_one_path};
+use crate::disk::probe::{ScanConfig, probe_one_path};
 use crate::disk::select::{PoolSelectError, SelectPoolOptions, select_pool};
 
 /// Kind of 8 KiB A/B `ConfigPage` backing container discovered for inspection.
@@ -97,7 +98,7 @@ fn resolve_direct_path(path: &Path) -> Result<Vec<ConfigReplicaLocation>> {
 
     // Reuse `probe_one_path` so whole-disk GPT slicing, regular files, and
     // kernel partition nodes share a single lockless probing implementation.
-    let Some(disk) = probe_one_path(path, false, false)? else {
+    let Some(disk) = probe_one_path(path, false)? else {
         let kind = classify_direct_replica_kind(path, false, 0);
         return Ok(vec![ConfigReplicaLocation {
             path: path.to_path_buf(),
@@ -142,17 +143,28 @@ fn resolve_direct_path(path: &Path) -> Result<Vec<ConfigReplicaLocation>> {
     }])
 }
 
+/// Result of [`resolve_config_replica_locations`]: all discovered inspectable
+/// replica locations plus any missing `MemberState::Ok` pool members (empty for
+/// direct file/device targets).
+#[derive(Debug, Clone)]
+pub struct ResolvedConfigReplicas {
+    pub locations: Vec<ConfigReplicaLocation>,
+    pub pool_name: Option<String>,
+    pub missing_members: Vec<MissingMember>,
+}
+
 /// Resolve `target` (either a filesystem/device path or a pool name/GUID
-/// selector) into deduplicated, locklessly inspectable [`ConfigReplicaLocation`]s.
+/// selector) into deduplicated, locklessly inspectable [`ConfigReplicaLocation`]s
+/// plus any missing `MemberState::Ok` pool members.
 ///
-/// For pool selectors, the existing host `config.img` replica is ordered first,
-/// followed by on-disk Partition 2 replicas.
+/// For pool selectors, scans `/sys/block` UNION `scan.extra_dirs`, ordering the
+/// existing host `config.img` replica first followed by on-disk Partition 2
+/// replicas.
 pub fn resolve_config_replica_locations(
     target: &str,
-    devices: &[PathBuf],
-    scan_dir: Option<&Path>,
+    scan: &ScanConfig,
     host_config_dir: Option<&Path>,
-) -> Result<Vec<ConfigReplicaLocation>> {
+) -> Result<ResolvedConfigReplicas> {
     let trimmed = target.trim();
     if trimmed.is_empty() {
         bail!("inspect-config target must not be empty");
@@ -160,22 +172,19 @@ pub fn resolve_config_replica_locations(
 
     let direct = Path::new(trimmed);
     if is_path_shaped(trimmed) && direct.exists() {
-        return resolve_direct_path(direct);
+        return Ok(ResolvedConfigReplicas {
+            locations: resolve_direct_path(direct)?,
+            pool_name: None,
+            missing_members: Vec::new(),
+        });
     }
 
-    let auto_scan = scan_dir.is_some() && devices.is_empty();
     let selected = select_pool(
         trimmed,
-        devices,
         &SelectPoolOptions {
             host_config_dir: host_config_dir.map(Path::to_path_buf),
             include_host_configs: true,
-            reject_other_disk_pools: false,
-            probe: ProbeOptions {
-                skip_unreadable: auto_scan,
-                scan_dir: scan_dir.map(Path::to_path_buf),
-                auto_scan_when_empty: auto_scan,
-            },
+            scan: scan.clone(),
         },
     );
 
@@ -189,6 +198,9 @@ pub fn resolve_config_replica_locations(
                     locs.push(loc);
                 }
             };
+
+            let missing_members =
+                find_missing_ok_members_in_selected(&found, &found.best_meta, scan, true);
 
             // Host `config.img` replica first, then on-disk replicas.
             if let Some(p) = found.host_config_path
@@ -216,7 +228,12 @@ pub fn resolve_config_replica_locations(
             if locs.is_empty() {
                 bail!("no config replicas or config.img found matching '{trimmed}'");
             }
-            Ok(locs)
+
+            Ok(ResolvedConfigReplicas {
+                locations: locs,
+                pool_name: Some(found.best_meta.array_name.to_string()),
+                missing_members,
+            })
         }
         Err(e)
             if e.downcast_ref::<PoolSelectError>()
@@ -226,10 +243,14 @@ pub fn resolve_config_replica_locations(
             if raw.is_empty() {
                 bail!("no config replicas or config.img found matching '{trimmed}'");
             }
-            Ok(raw
-                .into_iter()
-                .map(ConfigReplicaLocation::config_img)
-                .collect())
+            Ok(ResolvedConfigReplicas {
+                locations: raw
+                    .into_iter()
+                    .map(ConfigReplicaLocation::config_img)
+                    .collect(),
+                pool_name: None,
+                missing_members: Vec::new(),
+            })
         }
         Err(e) => Err(e),
     }
@@ -327,11 +348,14 @@ mod tests {
         ))
         .unwrap();
 
-        let locs =
-            resolve_config_replica_locations("host-pool", &[], None, Some(&host_dir)).unwrap();
+        let resolved =
+            resolve_config_replica_locations("host-pool", &ScanConfig::empty(), Some(&host_dir))
+                .unwrap();
+        let locs = resolved.locations;
         assert_eq!(locs.len(), 1);
         assert_eq!(locs[0].path, cfg);
         assert_eq!(locs[0].kind, ConfigReplicaKind::ConfigImg);
+        assert_eq!(resolved.missing_members.len(), 2);
 
         let rep = inspect_config_location(&locs[0]).unwrap();
         assert!(matches!(rep.slots[0], SlotInspectStatus::Valid(_)));
@@ -350,7 +374,9 @@ mod tests {
         fs::write(&cfg, vec![0xAAu8; CONFIG_IMG_BYTES as usize]).unwrap();
 
         let locs =
-            resolve_config_replica_locations("cafebabe", &[], None, Some(&pools_base)).unwrap();
+            resolve_config_replica_locations("cafebabe", &ScanConfig::empty(), Some(&pools_base))
+                .unwrap()
+                .locations;
         assert_eq!(locs.len(), 1);
         assert_eq!(locs[0].path, cfg);
         assert_eq!(locs[0].kind, ConfigReplicaKind::ConfigImg);
@@ -377,9 +403,13 @@ mod tests {
         .unwrap();
 
         // Keep exclusive lock alive while running lockless resolution + inspection.
-        let locs =
-            resolve_config_replica_locations(cfg.to_str().unwrap(), &[], None, Some(&pools_base))
-                .unwrap();
+        let locs = resolve_config_replica_locations(
+            cfg.to_str().unwrap(),
+            &ScanConfig::empty(),
+            Some(&pools_base),
+        )
+        .unwrap()
+        .locations;
         assert_eq!(locs.len(), 1);
         let rep = inspect_config_location(&locs[0]).unwrap();
         assert!(rep.active_slot.is_some());
@@ -438,8 +468,13 @@ mod tests {
         ))
         .unwrap();
 
-        let locs =
-            resolve_config_replica_locations(local_dir_name, &[], None, Some(&pools_base)).unwrap();
+        let locs = resolve_config_replica_locations(
+            local_dir_name,
+            &ScanConfig::empty(),
+            Some(&pools_base),
+        )
+        .unwrap()
+        .locations;
         assert_eq!(locs.len(), 1);
         assert_eq!(locs[0].path, cfg);
         assert_eq!(locs[0].kind, ConfigReplicaKind::ConfigImg);
@@ -513,8 +548,13 @@ mod tests {
         ))
         .unwrap();
 
-        let locs =
-            resolve_config_replica_locations(disk_path.to_str().unwrap(), &[], None, None).unwrap();
+        let locs = resolve_config_replica_locations(
+            disk_path.to_str().unwrap(),
+            &ScanConfig::empty(),
+            None,
+        )
+        .unwrap()
+        .locations;
         assert_eq!(locs.len(), 1);
         assert_eq!(locs[0].kind, ConfigReplicaKind::GptMetaPartition);
         assert_eq!(locs[0].kind.as_str(), "gpt_meta_partition");

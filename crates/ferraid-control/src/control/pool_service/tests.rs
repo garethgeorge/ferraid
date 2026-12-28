@@ -21,6 +21,7 @@ use ferraid_datapath::disk::pool_lock::{
 use ferraid_datapath::disk::pool_lock::{
     UBLK_TABLE_SCHEMA_VERSION, UblkDeviceEntry, UblkRecoveryTable, write_ublk_table,
 };
+use ferraid_datapath::disk::probe::ScanConfig;
 use ferraid_datapath::disk::select::PoolLocality;
 use ferraid_proto::rpc::{ConfirmFlags, PlanAction};
 use ferraid_proto::rpc::{PROTOCOL_VERSION, RpcErrorCode, RpcRequest, RpcResponse, StopPhaseKind};
@@ -292,13 +293,14 @@ fn pool_service_refuses_foreign_pool_and_held_lock_with_exit_3() {
     std::fs::create_dir_all(&run_dir).unwrap();
     std::fs::create_dir_all(&local_host).unwrap();
 
-    let (d0, p0, rep) = format_two_disk_pool(dir.path(), &orig_host, "guardpool", 20 << 20);
+    let (_d0, _p0, rep) = format_two_disk_pool(dir.path(), &orig_host, "guardpool", 20 << 20);
+    let pool_scan = ScanConfig::only_dir(dir.path());
 
     // 1. Foreign pool (not registered in `local_host`) refused with exit 3.
     let mut foreign_cfg = PoolServiceConfig::for_pool("guardpool");
     foreign_cfg.run_dir = Some(run_dir.clone());
     foreign_cfg.host_config_dir = Some(local_host);
-    foreign_cfg.devices = vec![d0.clone(), p0.clone()];
+    foreign_cfg.scan = pool_scan.clone();
     let err = PoolService::run(foreign_cfg).unwrap_err();
     assert_eq!(
         classify_error_exit(&err),
@@ -312,7 +314,7 @@ fn pool_service_refuses_foreign_pool_and_held_lock_with_exit_3() {
     let mut locked_cfg = PoolServiceConfig::for_pool("guardpool");
     locked_cfg.run_dir = Some(run_dir.clone());
     locked_cfg.host_config_dir = Some(orig_host.clone());
-    locked_cfg.devices = vec![d0.clone(), p0.clone()];
+    locked_cfg.scan = pool_scan.clone();
     let err2 = PoolService::run(locked_cfg).unwrap_err();
     assert_eq!(
         classify_error_exit(&err2),
@@ -321,7 +323,7 @@ fn pool_service_refuses_foreign_pool_and_held_lock_with_exit_3() {
     );
     drop(_held);
 
-    // 3. Scan-mode foreign pool refusal (no explicit --device, discovered via --scan-dir).
+    // 3. Scan-mode foreign pool refusal discovered via scan dir.
     let scan_dir = dir.path().join("scan_foreign");
     std::fs::create_dir_all(&scan_dir).unwrap();
     let (_fd0, _fp0, frep) =
@@ -329,7 +331,7 @@ fn pool_service_refuses_foreign_pool_and_held_lock_with_exit_3() {
     let mut scan_foreign_cfg = PoolServiceConfig::for_pool("scanfor");
     scan_foreign_cfg.run_dir = Some(run_dir.clone());
     scan_foreign_cfg.host_config_dir = Some(orig_host.clone());
-    scan_foreign_cfg.scan_dir = Some(scan_dir);
+    scan_foreign_cfg.scan = ScanConfig::only_dir(&scan_dir);
     let scan_err = PoolService::run(scan_foreign_cfg).unwrap_err();
     let scan_cls = classify_error(&scan_err);
     assert_eq!(
@@ -344,15 +346,15 @@ fn pool_service_refuses_foreign_pool_and_held_lock_with_exit_3() {
         })
     );
 
-    // 4. Wrong --device pool selector mismatch refused before opening/locking pool.
+    // 4. Unknown pool selector under union scan refused before opening/locking pool.
     let mut mismatch_cfg = PoolServiceConfig::for_pool("wrongpool");
     mismatch_cfg.run_dir = Some(run_dir);
     mismatch_cfg.host_config_dir = Some(orig_host);
-    mismatch_cfg.devices = vec![d0, p0];
+    mismatch_cfg.scan = pool_scan;
     let mismatch_err = PoolService::run(mismatch_cfg).unwrap_err();
     assert!(
-        format!("{mismatch_err:#}").contains("belong to pool 'guardpool'"),
-        "expected wrong-device pool mismatch error, got: {mismatch_err:#}"
+        format!("{mismatch_err:#}").contains("not found"),
+        "expected not found error for unknown selector, got: {mismatch_err:#}"
     );
 }
 
@@ -364,11 +366,12 @@ fn pool_ipc_handler_roles_actions_stopping_gate_and_dead_coord() {
 
     let dir = tempdir();
     let host_dir = dir.path().join("var");
-    let (d0, p0, created) = format_two_disk_pool(dir.path(), &host_dir, "renpool", 16 << 20);
+    let (_d0, _p0, created) = format_two_disk_pool(dir.path(), &host_dir, "renpool", 16 << 20);
 
     let mut opts = StartOptions::for_pool("renpool");
     opts.host_config_dir = Some(host_dir);
-    let boot = coordinator::spawn_with_options(vec![d0, p0], opts).unwrap();
+    opts.scan = ScanConfig::only_dir(dir.path());
+    let boot = coordinator::spawn_with_options(opts).unwrap();
     boot.waiter.wait().unwrap();
     assert_eq!(created.array_guid, boot.meta.array_guid.as_guid());
 
@@ -713,7 +716,7 @@ fn cmd_up_with_outcome_refuses_foreign_live_unknown_and_overrides_before_systemc
     let mut foreign_cfg = PoolServiceConfig::for_pool("foreignup");
     foreign_cfg.run_dir = Some(run_dir.clone());
     foreign_cfg.host_config_dir = Some(local_host.clone());
-    foreign_cfg.scan_dir = Some(scan_dir.clone());
+    foreign_cfg.scan = ScanConfig::only_dir(&scan_dir);
     let err = cmd_up_with_outcome(foreign_cfg, |_, _| panic!("systemctl must not be invoked"))
         .unwrap_err();
     let cli_err = err
@@ -747,7 +750,7 @@ fn cmd_up_with_outcome_refuses_foreign_live_unknown_and_overrides_before_systemc
     let mut live_cfg = PoolServiceConfig::for_pool("liveup");
     live_cfg.run_dir = Some(run_dir.clone());
     live_cfg.host_config_dir = Some(local_host.clone());
-    live_cfg.scan_dir = Some(scan_dir.clone());
+    live_cfg.scan = ScanConfig::only_dir(&scan_dir);
     let err =
         cmd_up_with_outcome(live_cfg, |_, _| panic!("systemctl must not be invoked")).unwrap_err();
     let cli_err = err
@@ -768,7 +771,7 @@ fn cmd_up_with_outcome_refuses_foreign_live_unknown_and_overrides_before_systemc
     let mut missing = PoolServiceConfig::for_pool("nope");
     missing.run_dir = Some(run_dir.clone());
     missing.host_config_dir = Some(local_host.clone());
-    missing.scan_dir = Some(scan_dir.clone());
+    missing.scan = ScanConfig::only_dir(&scan_dir);
     let missing_err =
         cmd_up_with_outcome(missing, |_, _| panic!("systemctl must not be invoked")).unwrap_err();
     assert!(
@@ -776,12 +779,36 @@ fn cmd_up_with_outcome_refuses_foreign_live_unknown_and_overrides_before_systemc
         "expected NotFound error for missing pool, got: {missing_err:#}"
     );
 
-    // 4. Every non-systemd runtime override flag refused before systemctl.
+    // 4. Explicit CLI --scan-dir refused before systemctl with deduplicated FERRAID_SCAN_DIRS guidance.
+    {
+        let extra_env_dir = dir.path().join("env_scan");
+        std::fs::create_dir_all(&extra_env_dir).unwrap();
+        let mut cfg = PoolServiceConfig::for_pool("uppool");
+        cfg.run_dir = Some(run_dir.clone());
+        cfg.host_config_dir = Some(local_host.clone());
+        cfg.scan = ScanConfig::with_extra_dirs_only([extra_env_dir.clone(), scan_dir.clone()]);
+        cfg.cli_scan_dirs = vec![scan_dir.clone(), scan_dir.clone()];
+        let err =
+            cmd_up_with_outcome(cfg, |_, _| panic!("systemctl must not be invoked")).unwrap_err();
+        let msg = format!("{err:#}");
+        let expected_env = format!(
+            "FERRAID_SCAN_DIRS={}:{}",
+            extra_env_dir.display(),
+            scan_dir.display()
+        );
+        assert!(
+            msg.contains(&expected_env)
+                && msg.contains("/etc/default/ferraid")
+                && msg.contains("--foreground"),
+            "CLI --scan-dir refusal must mention merged `{expected_env}`, /etc/default/ferraid, and --foreground, got: {msg}"
+        );
+    }
+
+    // 5. Every non-systemd runtime override flag refused before systemctl.
     type ConfigMutator = Box<dyn FnOnce(&mut PoolServiceConfig)>;
     let cases: Vec<ConfigMutator> = vec![
-        Box::new(|c| c.allow_degraded = true),
+        Box::new(|c| c.allow_missing_disks = true),
         Box::new(|c| c.read_only = true),
-        Box::new(|c| c.devices = vec![PathBuf::from("/dev/null")]),
         Box::new(|c| c.intent_log_dir = Some(PathBuf::from("/tmp/i"))),
         Box::new(|c| c.by_ferraid_dir = Some(PathBuf::from("/tmp/b"))),
         Box::new(|c| c.external_intent_policy = ExternalIntentErrorPolicy::FailClosed),
@@ -790,7 +817,7 @@ fn cmd_up_with_outcome_refuses_foreign_live_unknown_and_overrides_before_systemc
         let mut cfg = PoolServiceConfig::for_pool("uppool");
         cfg.run_dir = Some(run_dir.clone());
         cfg.host_config_dir = Some(local_host.clone());
-        cfg.scan_dir = Some(scan_dir.clone());
+        cfg.scan = ScanConfig::only_dir(&scan_dir);
         mutate(&mut cfg);
         let mut started = false;
         let err = cmd_up_with_outcome(cfg, |_, _| started = true).unwrap_err();
@@ -1271,7 +1298,7 @@ fn watchdog_guard_emits_when_live_withholds_when_wedged_and_stops_promptly() {
 
     let tmp = short_tempdir();
     let host_dir = tmp.path().join("var");
-    let (d0, p0, _) = format_two_disk_pool(tmp.path(), &host_dir, "wdpool", 16 << 20);
+    let (_d0, _p0, _) = format_two_disk_pool(tmp.path(), &host_dir, "wdpool", 16 << 20);
 
     let notify_sock = tmp.path().join("notify.sock");
     let srv = UnixDatagram::bind(&notify_sock).unwrap();
@@ -1279,7 +1306,8 @@ fn watchdog_guard_emits_when_live_withholds_when_wedged_and_stops_promptly() {
 
     let mut opts = StartOptions::for_pool("wdpool");
     opts.host_config_dir = Some(host_dir);
-    let boot = coordinator::spawn_with_options(vec![d0, p0], opts).unwrap();
+    opts.scan = ScanConfig::only_dir(tmp.path());
+    let boot = coordinator::spawn_with_options(opts).unwrap();
     boot.waiter.wait().unwrap();
     let dead_handle = boot.handle.clone();
 
@@ -1644,7 +1672,7 @@ fn cleanup_orphan_runtime_handles_corrupt_v2_and_stale_hash_ublk_json() {
     std::fs::create_dir_all(&run_dir).unwrap();
     std::fs::create_dir_all(&by_ferraid).unwrap();
 
-    let (d0, p0, created) = format_two_disk_pool(dir.path(), &host_dir, "orphantest", 4 << 20);
+    let (_d0, _p0, created) = format_two_disk_pool(dir.path(), &host_dir, "orphantest", 4 << 20);
     let guid = created.array_guid;
     let ublk_path = ublk_json_path(&run_dir, guid);
     let meta_path = meta_json_path(&run_dir, guid);
@@ -1654,7 +1682,8 @@ fn cleanup_orphan_runtime_handles_corrupt_v2_and_stale_hash_ublk_json() {
     let seed_quiesced = || -> i32 {
         let mut opts = StartOptions::for_pool("orphantest");
         opts.host_config_dir = Some(host_dir.clone());
-        let boot = coordinator::spawn_with_options(vec![d0.clone(), p0.clone()], opts).unwrap();
+        opts.scan = ScanConfig::only_dir(dir.path());
+        let boot = coordinator::spawn_with_options(opts).unwrap();
         let outcome = boot.waiter.wait().unwrap();
         let handle = attach_or_recover_vdevs_with_backend(
             boot,

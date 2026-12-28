@@ -43,6 +43,7 @@ use crate::disk::last_sweep::{last_sweep_path, read_last_sweep};
 use crate::disk::member_format::{
     ensure_external_intent_file, format_parity_intent, intent_params_with_epoch, open_parity_intent,
 };
+use crate::disk::probe::ScanConfig;
 use crate::disk::rebuild_state::{read_rebuild_state, rebuild_state_path, remove_rebuild_state};
 use crate::io::metered_dev::{AtomicDiskTelemetry, MeteredUringDev};
 use crate::io::uring_dev::{UringDev, UringReactor};
@@ -87,8 +88,9 @@ fn resolve_u64_opt_with_env(
 pub struct StartOptions {
     /// Required non-empty pool name, full GUID, or unique `>= 4`-char hex prefix.
     pub pool: String,
-    /// Allow degraded assembly when data or parity members are missing/failed.
-    pub allow_degraded: bool,
+    /// Allow degraded assembly when expected `MemberState::Ok` data or parity
+    /// members are missing.
+    pub allow_missing_disks: bool,
     /// Mount/serve the array strictly read-only (zero disk writes, zero
     /// degraded parity fencing, zero recovery resync).
     pub read_only: bool,
@@ -99,8 +101,8 @@ pub struct StartOptions {
     pub host_config_dir: Option<PathBuf>,
     /// Override directory for external intent logs (`intent_*.img`).
     pub intent_log_dir: Option<PathBuf>,
-    /// Optional directory override for auto-scanning whole disks/images.
-    pub scan_dir: Option<PathBuf>,
+    /// Unified disk discovery configuration (`/sys/block` UNION `extra_dirs`).
+    pub scan: ScanConfig,
     /// External intent-log IO error policy (`DegradeIntent` default, or `FailClosed`).
     pub external_intent_policy: ExternalIntentErrorPolicy,
     /// Override bytes threshold between persisted rebuild checkpoints (defaults
@@ -119,12 +121,12 @@ impl StartOptions {
     pub fn for_pool(pool: impl Into<String>) -> Self {
         Self {
             pool: pool.into(),
-            allow_degraded: false,
+            allow_missing_disks: false,
             read_only: false,
             allow_foreign: false,
             host_config_dir: None,
             intent_log_dir: None,
-            scan_dir: None,
+            scan: ScanConfig::default(),
             external_intent_policy: ExternalIntentErrorPolicy::default(),
             rebuild_checkpoint_bytes: None,
             rebuild_checkpoint_interval_secs: None,
@@ -135,12 +137,12 @@ impl StartOptions {
 
     pub(crate) fn to_open_pool_options(&self) -> OpenPoolOptions {
         let mut opts = OpenPoolOptions::for_pool(self.pool.clone());
-        opts.allow_degraded = self.allow_degraded;
+        opts.allow_missing_disks = self.allow_missing_disks;
         opts.read_only = self.read_only;
         opts.allow_foreign = self.allow_foreign;
         opts.host_config_dir = self.host_config_dir.clone();
         opts.intent_log_dir = self.intent_log_dir.clone();
-        opts.scan_dir = self.scan_dir.clone();
+        opts.scan = self.scan.clone();
         opts
     }
 }
@@ -661,7 +663,7 @@ fn fence_absent_parity_at_boot(
     // When starting R/W degraded with an absent parity member, durably mark it
     // Failed and increment its `parity_epoch` before any guest write can occur,
     // preventing a stale replugged parity disk from later claiming a clean log.
-    let absent_ok_parity: Vec<PayloadPartUuid> = if opts.allow_degraded {
+    let absent_ok_parity: Vec<PayloadPartUuid> = if opts.allow_missing_disks {
         parity
             .iter()
             .filter(|md| md.absent_ok && md.member.state == MemberState::Ok)
@@ -1041,7 +1043,6 @@ fn aligned_vdev_size_or_warn(label: &str, raw_size: u64, vdev_align: u32) -> (u6
 /// Leaves `channel`'s eventfd armed on `reactor` with `doorbell_buf` so the
 /// coordinator service loop can enter immediately upon return.
 pub(super) fn assemble_core(
-    devices: &[PathBuf],
     opts: &StartOptions,
     reactor: &UringReactor,
     exe: &Rc<smol::LocalExecutor<'static>>,
@@ -1051,7 +1052,7 @@ pub(super) fn assemble_core(
     let started_at = Instant::now();
     let boot_id = generate_boot_id()?;
     let reactor_rc = Rc::new(reactor.clone());
-    let mut assembly = assemble_for_daemon(devices, &opts.to_open_pool_options(), &reactor_rc)?;
+    let mut assembly = assemble_for_daemon(&opts.to_open_pool_options(), &reactor_rc)?;
 
     // Arm the coordinator's wakeup eventfd now so offloaded host-config futures
     // driven during boot wake `UringReactor::submit_and_drain` immediately.

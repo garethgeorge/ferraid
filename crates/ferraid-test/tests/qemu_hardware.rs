@@ -16,7 +16,7 @@
 //!    mid-rebuild.
 //! 3. [`qemu_powercut_boot3_resume_and_final_verify`] — Boot 3: verify
 //!    on-disk `rebuild.state` survived `SIGKILL` with `cursor_bytes > 0`,
-//!    auto-scan cold boot with `--allow-degraded` and raw `FERRAID_SPARE0`,
+//!    auto-scan cold boot with `--allow-missing-disks` and raw `FERRAID_SPARE0`,
 //!    wait for automatic checkpointed rebuild resume to finish, assert
 //!    `journalctl` logs resuming `data-1` from the persisted non-zero byte offset,
 //!    replay + fsck + verify all Boot-1 & Boot-2 oracle entries +
@@ -28,7 +28,7 @@
 //!    stale `D1` replug fencing (parity authoritative over stale platters),
 //!    hot-add `SPARE0` + live replace/rebuild with BOTH XFS and ext4 mounted RW
 //!    taking concurrent writes + fsck + full verification, live `P0` cable yank
-//!    and degraded writes, stale `P0` replug fencing without `--allow-degraded`,
+//!    and degraded writes, stale `P0` replug fencing without `--allow-missing-disks`,
 //!    and in-place `DiskReattach` rebuild + full verification.
 
 use std::fs::{self, File, OpenOptions};
@@ -842,9 +842,9 @@ fn qemu_powercut_boot3_resume_and_final_verify() -> Result<()> {
     );
 
     let binary = ferraid_binary()?;
-    // `--allow-degraded` is required on cold boot because `data-1` is
+    // `--allow-missing-disks` is required on cold boot because `data-1` is
     // `MemberState::Failed` while its checkpointed rebuild resumes onto SPARE0.
-    let unit = HwUnitGuard::start(&binary, &pool_guid, &[], &["--allow-degraded"])?;
+    let unit = HwUnitGuard::start(&binary, &pool_guid, &[], &["--allow-missing-disks"])?;
     let sock = unit.socket().to_path_buf();
 
     // Do NOT assert `op(OpKind::Rebuild).is_some()` immediately after READY=1:
@@ -961,7 +961,6 @@ fn qemu_hotplug_scsi_cable_yank_and_replug() -> Result<()> {
         ],
     )?;
 
-    let initial_devs = vec![d0.clone(), d1.clone(), p0.clone()];
     let mp_xfs = scratch.path().join("mp_xfs");
     let mp_ext4 = scratch.path().join("mp_ext4");
     fs::create_dir_all(&mp_xfs)?;
@@ -974,14 +973,7 @@ fn qemu_hotplug_scsi_cable_yank_and_replug() -> Result<()> {
     {
         let daemon = DaemonChild::spawn(DaemonOpts {
             var_dir: Some(&var_dir),
-            ..DaemonOpts::new(
-                &binary,
-                HOTPLUG_POOL,
-                &initial_devs,
-                run_dir.path(),
-                &host_dir,
-                2,
-            )
+            ..DaemonOpts::new(&binary, HOTPLUG_POOL, None, run_dir.path(), &host_dir, 2)
         })?;
         let sock = daemon.socket_path.clone().context("daemon socket_path")?;
         wait_for_ping(&sock, Duration::from_secs(30))?;
@@ -1158,8 +1150,8 @@ fn qemu_hotplug_scsi_cable_yank_and_replug() -> Result<()> {
     let seqno_before_p0 = {
         let daemon = DaemonChild::spawn(DaemonOpts {
             var_dir: Some(&var_dir),
-            extra_args: &["--allow-degraded"],
-            ..DaemonOpts::new(&binary, HOTPLUG_POOL, &[], run_dir.path(), &host_dir, 2)
+            extra_args: &["--allow-missing-disks"],
+            ..DaemonOpts::new(&binary, HOTPLUG_POOL, None, run_dir.path(), &host_dir, 2)
         })?;
         let sock = daemon.socket_path.clone().context("daemon socket_path")?;
         wait_for_ping(&sock, Duration::from_secs(30))?;
@@ -1324,7 +1316,7 @@ fn qemu_hotplug_scsi_cable_yank_and_replug() -> Result<()> {
         seqno_before
     };
 
-    // ---- Phase 4: Stale P0 replug fencing (no --allow-degraded) & reattach -
+    // ---- Phase 4: Stale P0 replug fencing (no --allow-missing-disks) & reattach -
     qmp_request(&serde_json::json!({
         "op": "device_add",
         "id": "hd2_stale",
@@ -1337,7 +1329,7 @@ fn qemu_hotplug_scsi_cable_yank_and_replug() -> Result<()> {
 
     let daemon = DaemonChild::spawn(DaemonOpts {
         var_dir: Some(&var_dir),
-        ..DaemonOpts::new(&binary, HOTPLUG_POOL, &[], run_dir.path(), &host_dir, 2)
+        ..DaemonOpts::new(&binary, HOTPLUG_POOL, None, run_dir.path(), &host_dir, 2)
     })?;
     let sock = daemon.socket_path.clone().context("daemon socket_path")?;
     wait_for_ping(&sock, Duration::from_secs(30))?;

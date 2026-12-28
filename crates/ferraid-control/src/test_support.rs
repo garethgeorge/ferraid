@@ -163,6 +163,45 @@ pub fn sample_array_status(name: &str, guid: Guid) -> ArrayStatus {
     }
 }
 
+/// Isolated temporary scan directory populated with symlinks to an exact
+/// attached subset of test backing files, paired with `ScanConfig::only_dir`.
+pub struct AttachedSet {
+    dir: TempDir,
+    scan: ferraid_datapath::disk::probe::ScanConfig,
+}
+
+impl AttachedSet {
+    pub fn new<P: AsRef<std::path::Path>>(paths: &[P]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let mut used_names = std::collections::BTreeSet::new();
+        for (i, p) in paths.iter().enumerate() {
+            let p = p.as_ref();
+            let base = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| format!("dev_{i:02}.img"));
+            let name = if used_names.insert(base.clone()) {
+                base
+            } else {
+                let unique = format!("{i:02}_{base}");
+                used_names.insert(unique.clone());
+                unique
+            };
+            std::os::unix::fs::symlink(p, dir.path().join(name)).expect("symlink attached device");
+        }
+        let scan = ferraid_datapath::disk::probe::ScanConfig::only_dir(dir.path());
+        Self { dir, scan }
+    }
+
+    pub fn dir(&self) -> &std::path::Path {
+        self.dir.path()
+    }
+
+    pub fn scan(&self) -> ferraid_datapath::disk::probe::ScanConfig {
+        self.scan.clone()
+    }
+}
+
 pub fn sample_status_info() -> StatusInfo {
     let mut guest_read_lat = LatencyHist::default();
     guest_read_lat.record_us(120);

@@ -128,6 +128,11 @@ All operations go through the single `ferraid` binary.
   - `--run-dir <DIR>` — override `/run/ferraid` (`$FERRAID_RUN_DIR`).
   - `--host-config-dir <DIR>` — override the host config directory
     (defaults to `$FERRAID_VAR_DIR/pools` or `/var/lib/ferraid/pools`).
+  - `--scan-dir <DIR>` — repeatable additional directory scanned in union with
+    `/sys/block` (merged with `:`-separated `FERRAID_SCAN_DIRS`; explicit
+    missing/unreadable directories fail loudly, while `ferraid up` without
+    `--foreground` refuses CLI `--scan-dir` and points to `FERRAID_SCAN_DIRS`
+    in `/etc/default/ferraid` or `--foreground`).
   - `--json` — machine-readable JSON envelope (`"data"` holds the payload).
   - `--plain` — ASCII-only output with no ANSI escapes or Unicode glyphs.
   - `--color auto|always|never` — control ANSI colors.
@@ -210,13 +215,11 @@ ferraid up tank --foreground     # run directly in the current terminal
 
 Useful runtime flags (shared by `up` and `serve`):
 
-- `--allow-degraded` — bring the pool online even when `Ok` data or parity
-  disks are missing (already-committed `Failed` members start held-failed
-  without this flag).
+- `--allow-missing-disks` — bring the pool online even when one or more
+  expected `MemberState::Ok` data or parity disks are missing (all missing
+  members are listed on refusal; already-committed `Failed` members start
+  held-failed without this flag).
 - `--read-only` — serve strictly read-only (zero metadata or intent-log writes).
-- `--device <PATH>` — repeatable explicit member paths (skips scanning).
-- `--scan-dir <DIR>` — override device scan directory (default: whole block
-  devices in `/sys/block`).
 - `--intent-log-dir <DIR>` — override external write-intent directory.
 - `--by-ferraid-dir <DIR>` — override `/dev/disk/by-ferraid` symlink base.
 - `--intent-error-policy degrade-log|fail-writes` — behavior when an external
@@ -262,13 +265,15 @@ devices after a crash loop (still guarded by `pool.lock`).
 ferraid status tank                  # one-shot operator view (alias: st)
 ferraid status tank --json           # structured JSON envelope
 ferraid status tank --plain          # ASCII-only output for logs/scripts
-ferraid status --all                 # summary across all local pools
-ferraid status --all --scan-disks    # also scan /sys/block for foreign pools (root)
+ferraid status --all                 # summary across all local & discovered pools
+                                     # (silently skips EACCES when unprivileged)
 
-ferraid pool list [--scan-disks]     # list local (and optionally foreign) pools
+ferraid pool list                    # list local & discovered foreign pools
 ferraid events tank --follow         # stream bounded event ring (also --since, --limit)
 ferraid inspect-config <target>      # inspect A/B ConfigPage slots on a device,
                                      # partition, config.img, or pool name/GUID
+                                     # (scans /sys/block + --scan-dir/FERRAID_SCAN_DIRS;
+                                     # warns non-fatally if Ok members are missing)
 ```
 
 Interactive full-screen dashboard (replaces the removed `status -w` flag):
@@ -334,7 +339,7 @@ If a disk is missing at boot time, bring the pool up degraded (or strictly
 read-only for inspection):
 
 ```sh
-ferraid up tank --allow-degraded
+ferraid up tank --allow-missing-disks
 ferraid up tank --read-only
 ```
 
@@ -348,7 +353,10 @@ never modified by recovery.
 ### 6. Growing, shrinking & offline maintenance
 
 Stop the pool first (`umount ... && ferraid down tank`) before running offline
-structural commands:
+structural commands (`disk add`, `disk remove`, `pool rename`, and `disk rebind`
+require all expected `MemberState::Ok` members present — excluding any
+removed/rebound target — and hard-refuse with reconnect / `ferraid disk fail` /
+`ferraid disk replace` guidance when any are missing):
 
 ```sh
 # Add one or more data disks (`--clear` zeroes payload offline before commit to
@@ -397,14 +405,14 @@ mount -o ro /dev/disk/by-id/ata-DATA_A-part1 /mnt/inspect
 | Command | Mode | Purpose |
 |---|---|---|
 | `ferraid pool create <pool> --data ... --parity ...` | offline | Create a new pool (`--host-only-config`, `--keep-existing-data`, `--force`) |
-| `ferraid pool list [--scan-disks]` | offline / live | List local pools (and foreign pools with `--scan-disks` / `--scan-dir`) |
-| `ferraid pool import <pool_or_guid>` | offline | Import a foreign pool onto this host (`--trust-existing-parity`) |
+| `ferraid pool list` | offline / live | List local pools and any foreign pools discovered on disk |
+| `ferraid pool import <pool_or_guid> [--allow-missing-disks]` | offline | Import a foreign pool onto this host (`--trust-existing-parity`) |
 | `ferraid pool rename <pool> <new_name>` | offline | Rename a stopped pool |
-| `ferraid pool recover <pool> [--accept-replica <target>]` | offline | Repair lagging / forked `ConfigMirror` state |
-| `ferraid up <pool> [--foreground]` | lifecycle | Start a pool via `ferraid@.service` or in-process |
+| `ferraid pool recover <pool> [--allow-missing-disks] [--accept-replica <target>]` | offline | Repair lagging / forked `ConfigMirror` state |
+| `ferraid up <pool> [--foreground]` | lifecycle | Start a pool via `ferraid@.service` or in-process (`--allow-missing-disks`) |
 | `ferraid serve <pool_guid>` | daemon | Systemd template unit worker (canonical 32-hex / UUID GUID) |
 | `ferraid down <pool> [--force]` | lifecycle | Mount- and holder-aware phased stop (exits `3` if mounted or held unless `--force`) |
-| `ferraid status [pool] [--all] [--scan-disks]` | read-only | One-shot status snapshot (alias `st`; `--format prometheus` for OpenMetrics; exits `0`/`1`/`2`/`3`) |
+| `ferraid status [pool] [--all]` | read-only | One-shot status snapshot (alias `st`; `--format prometheus` for OpenMetrics; exits `0`/`1`/`2`/`3`) |
 | `ferraid top [pool] [--interval N]` | interactive | Live `ratatui` dashboard (graphs, latency, events, jobs) |
 | `ferraid events [pool] [--follow]` | read-only | Show or tail the pool's bounded event ring |
 | `ferraid scrub [pool] [--verify-only] [--no-wait]` | online | Scrub (rewrite parity from data) or read-only verify |

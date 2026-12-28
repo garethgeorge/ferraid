@@ -77,7 +77,7 @@ const COORDINATOR_RING_DEPTH: u32 = 512;
 // ---- Public Spawn API ------------------------------------------------------
 
 /// Spawn the coordinator with full [`StartOptions`].
-pub fn spawn_with_options(devices: Vec<PathBuf>, opts: StartOptions) -> Result<CoordinatorBoot> {
+pub fn spawn_with_options(opts: StartOptions) -> Result<CoordinatorBoot> {
     let channel = Arc::new(DoorbellChannel::<CoordMsg>::new()?);
     let thread_channel = Arc::clone(&channel);
 
@@ -89,13 +89,7 @@ pub fn spawn_with_options(devices: Vec<PathBuf>, opts: StartOptions) -> Result<C
         .name("ferraid-coord".into())
         .spawn(move || {
             let _close_guard = CloseOnDrop::new(Arc::clone(&thread_channel));
-            let res = run(
-                devices,
-                opts,
-                thread_channel,
-                assembled_tx.clone(),
-                ready_tx.clone(),
-            );
+            let res = run(opts, thread_channel, assembled_tx.clone(), ready_tx.clone());
             match res {
                 Ok(()) => Ok(()),
                 Err(e) => {
@@ -738,7 +732,6 @@ impl CoordState {
 // ---- Coordinator Main Loop -------------------------------------------------
 
 fn run(
-    devices: Vec<PathBuf>,
     opts: StartOptions,
     channel: Arc<DoorbellChannel<CoordMsg>>,
     assembled_tx: mpsc::Sender<Result<(AssembledInfo, PeekHandle), BootError>>,
@@ -751,7 +744,7 @@ fn run(
     let reactor = UringReactor::new(COORDINATOR_RING_DEPTH)?;
     let exe = Rc::new(smol::LocalExecutor::new());
 
-    let boot = assemble_core(&devices, &opts, &reactor, &exe, &channel, &mut doorbell_buf)?;
+    let boot = assemble_core(&opts, &reactor, &exe, &channel, &mut doorbell_buf)?;
     let n_parity = boot.info.meta.members_of(MemberRole::Parity).count();
     let region_size = boot.core.layout().region_size();
     let read_only = boot.boot_ctx.read_only;

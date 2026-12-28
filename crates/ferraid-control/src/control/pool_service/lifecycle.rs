@@ -36,7 +36,6 @@ use ferraid_datapath::disk::pool_lock::{
     remove_runtime_meta, remove_ublk_table, resolve_run_dir, scan_runtime_pools, ublk_json_path,
     write_runtime_meta,
 };
-use ferraid_datapath::disk::probe::probe_device_configs;
 use ferraid_datapath::disk::select::{PoolLocality, PoolSelectError, classify_pool_locality};
 use ferraid_datapath::ublk::array_target::{self, UblkRecoveryContext};
 
@@ -644,35 +643,20 @@ impl PoolService {
         );
 
         // 1. Pre-boot read-only resolution (exact name or unique >=4-char hex
-        //    GUID prefix) from host config dir or explicit/scanned devices.
+        //    GUID prefix) from host config dir or scanned devices.
         let matched_host = lookup_host_pool(&query, Some(&host_dir))?;
 
-        let (devices, scan_dir, probed_meta, discovered_guid) = if !cfg.devices.is_empty() {
-            let probed = probe_device_configs(&cfg.devices);
-            let guid = probed.as_ref().map(|(g, _)| *g);
-            (cfg.devices.clone(), None, probed, guid)
-        } else if let Some(ref env) = matched_host {
+        let (probed_meta, discovered_guid) = if let Some(ref env) = matched_host {
             let guid = env.meta.array_guid.as_guid();
-            (
-                Vec::new(),
-                cfg.scan_dir.clone(),
-                Some((guid, env.meta.clone())),
-                Some(guid),
-            )
+            (Some((guid, env.meta.clone())), Some(guid))
         } else {
-            // Single read-only scan across host config dir and explicit `--scan-dir`
-            // (or `/sys/block`).
-            let all_on_disk =
-                discover_all_pools(&run_dir, Some(&host_dir), cfg.scan_dir.as_deref(), true)?;
+            // Single read-only union scan across host config dir and `cfg.scan`
+            // (`/sys/block` UNION `extra_dirs`).
+            let all_on_disk = discover_all_pools(&run_dir, Some(&host_dir), &cfg.scan)?;
             let found = match_pool_in_list(&all_on_disk, Some(&query), false)?;
             check_local_pool_locality(found.locality, &found.pool_name, found.pool_guid)?;
             let probed = found.meta.clone().map(|m| (found.pool_guid, m));
-            (
-                Vec::new(),
-                cfg.scan_dir.clone(),
-                probed,
-                Some(found.pool_guid),
-            )
+            (probed, Some(found.pool_guid))
         };
 
         // 2. Pre-flight safety gates BEFORE opening/modifying any disk:
@@ -686,7 +670,7 @@ impl PoolService {
         if let Some(meta) = pre_meta {
             if !matches_pool_selector(&query, &meta.array_name, &meta.array_guid.as_guid()) {
                 bail!(
-                    "the given devices belong to pool '{}' ({}), not '{query}'",
+                    "discovered pool '{}' ({}) does not match selector '{query}'",
                     meta.array_name,
                     meta.array_guid.short_hex()
                 );
@@ -708,7 +692,7 @@ impl PoolService {
             .or_else(|| Guid::parse(&query).ok())
             .ok_or_else(|| {
                 PoolSelectError::NotFound(format!(
-                    "pool '{query}' not found in host config directory or provided devices"
+                    "pool '{query}' not found in host config directory or scanned devices"
                 ))
             })?;
         if lifecycle.pool_lock.is_none() {
@@ -720,17 +704,17 @@ impl PoolService {
 
         let effective_by_ferraid = default_by_ferraid_dir(cfg.by_ferraid_dir.as_deref());
         let mut start_opts = StartOptions::for_pool(locked_guid.to_hex());
-        start_opts.allow_degraded = cfg.allow_degraded;
+        start_opts.allow_missing_disks = cfg.allow_missing_disks;
         start_opts.read_only = cfg.read_only;
         start_opts.allow_foreign = false;
         start_opts.host_config_dir = Some(host_dir.clone());
         start_opts.intent_log_dir = cfg.intent_log_dir.clone();
-        start_opts.scan_dir = scan_dir;
+        start_opts.scan = cfg.scan;
         start_opts.external_intent_policy = cfg.external_intent_policy;
 
         // 4. Boot coordinator (opens member devices exclusively and begins
         //    crash/initial parity recovery asynchronously).
-        let boot = coordinator::spawn_with_options(devices, start_opts)?;
+        let boot = coordinator::spawn_with_options(start_opts)?;
         // Post-open verification under `pool.lock` + `UringDev` exclusive `flock`s:
         // reject any GUID drift or foreign-pool substitution.
         if boot.meta.array_guid.as_guid() != locked_guid {
@@ -1024,14 +1008,18 @@ where
 {
     let run_dir = resolve_run_dir(cfg.run_dir.as_deref());
 
-    // Refuse foreign pools before touching systemd.
-    let all = discover_all_pools(
-        &run_dir,
-        cfg.host_config_dir.as_deref(),
-        cfg.scan_dir.as_deref(),
-        true,
-    )?;
-    let target = match_pool_in_list(&all, Some(&cfg.pool), false)?;
+    // Fast-path already running/unreachable local pools without scanning
+    // `/sys/block`, then fall back to `discover_all_pools` to resolve stopped
+    // local or foreign pools (refusing foreign pools before touching systemd).
+    let locals = discover_local_pools(&run_dir, cfg.host_config_dir.as_deref());
+    let target = if let Ok(kp) = match_pool_in_list(&locals, Some(&cfg.pool), false)
+        && !kp.liveness.is_stopped()
+    {
+        kp.clone()
+    } else {
+        let all = discover_all_pools(&run_dir, cfg.host_config_dir.as_deref(), &cfg.scan)?;
+        match_pool_in_list(&all, Some(&cfg.pool), false)?.clone()
+    };
     check_local_pool_locality(target.locality, &target.pool_name, target.pool_guid)?;
     match &target.liveness {
         PoolLiveness::Live => {
@@ -1063,15 +1051,32 @@ where
         PoolLiveness::Stopped => {}
     }
 
-    if cfg.allow_degraded
+    if !cfg.cli_scan_dirs.is_empty() {
+        let hint_dirs = if !cfg.scan.extra_dirs.is_empty() {
+            &cfg.scan.extra_dirs
+        } else {
+            &cfg.cli_scan_dirs
+        };
+        let joined = hint_dirs
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(":");
+        bail!(
+            "`--scan-dir` cannot be forwarded to systemd (`ferraid@{}.service`); \
+             set `FERRAID_SCAN_DIRS={joined}` in /etc/default/ferraid or pass --foreground",
+            target.pool_guid.to_hex()
+        );
+    }
+
+    if cfg.allow_missing_disks
         || cfg.read_only
-        || !cfg.devices.is_empty()
         || cfg.intent_log_dir.is_some()
         || cfg.by_ferraid_dir.is_some()
         || cfg.external_intent_policy != ExternalIntentErrorPolicy::DegradeIntent
     {
         bail!(
-            "runtime override flags (--allow-degraded/--read-only/--device/--intent-log-dir/\
+            "runtime override flags (--allow-missing-disks/--read-only/--intent-log-dir/\
              --by-ferraid-dir/--intent-error-policy) cannot be forwarded to systemd; pass \
              --foreground or configure a ferraid@{}.service drop-in",
             target.pool_guid.to_hex()

@@ -2,16 +2,17 @@ use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use ferraid_control::control::errors::ExitClass;
 use ferraid_control::control::ipc::IpcClient;
 use ferraid_control::control::pool_service::{
-    KnownPool, PoolLiveness, discover_all_pools, discover_local_pools, is_root, match_pool_in_list,
+    KnownPool, PoolLiveness, discover_all_pools, discover_local_pools, match_pool_in_list,
     resolve_live_pool_from,
 };
 use ferraid_core::array::DiskHealth;
 use ferraid_core::meta::{ConfigPlacement, MemberRole, MemberState};
 use ferraid_datapath::disk::pool_lock::resolve_run_dir;
+use ferraid_datapath::disk::probe::ScanConfig;
 use ferraid_datapath::disk::select::PoolLocality;
 use ferraid_proto::rpc::{ArrayLiveTotals, StatusInfo};
 use ferraid_proto::status::ArrayState;
@@ -106,7 +107,7 @@ impl OfflineHealth {
                     PoolHealthBadge::Warn
                 },
                 format!("degraded ({failed} failed)"),
-                format!("ferraid up {pool_name} --allow-degraded"),
+                format!("ferraid up {pool_name} --allow-missing-disks"),
             ),
             Self::RebuildPending => (
                 "stopped".into(),
@@ -307,20 +308,9 @@ pub(super) fn build_pool_summary(kp: &KnownPool) -> PoolSummary {
     }
 }
 
-pub(super) fn ensure_scan_disks_root_with_flag(scan_disks: bool, has_root: bool) -> Result<()> {
-    if scan_disks && !has_root {
-        bail!(
-            "--scan-disks requires root privileges (uid == 0) to probe block devices; \
-             omit --scan-disks to list known pools"
-        );
-    }
-    Ok(())
-}
-
 fn render_pool_list(
     pools: &[KnownPool],
     style: RenderStyle,
-    scanned: bool,
     format: StatusFormat,
 ) -> Result<CommandOutcome> {
     let summaries: Vec<PoolSummary> = pools.iter().map(build_pool_summary).collect();
@@ -335,48 +325,33 @@ fn render_pool_list(
         return CommandOutcome::with_class(worst_class, Some(text), &summaries);
     }
 
-    let has_unprobed_stopped = !scanned
-        && pools.iter().any(|kp| {
-            kp.liveness.is_stopped() && kp.member_paths.is_empty() && kp.config_replica_count == 0
-        });
-    let human = render::format_pools_table_with_hint(&summaries, style, has_unprobed_stopped);
+    let human = render::format_pools_table(&summaries, style);
     CommandOutcome::with_class(worst_class, Some(human), &summaries)
 }
 
 /// Multi-pool table listing (`ferraid status --all` / `ferraid pool list`).
-/// Returns the highest attention exit code observed (`2` if any pool needs
-/// attention, `0` otherwise).
+/// Always scans `/sys/block` UNION `scan.extra_dirs` (silently skipping `EACCES`
+/// when unprivileged). Returns the highest attention exit code observed (`2` if
+/// any pool needs attention, `0` otherwise).
 pub fn cmd_pool_list(
-    scan_dir: Option<&Path>,
+    scan: &ScanConfig,
     run_dir: Option<&Path>,
     host_config_dir: Option<&Path>,
-    scan_disks: bool,
     style: RenderStyle,
 ) -> Result<CommandOutcome> {
-    cmd_pool_list_with_root(
-        scan_dir,
-        run_dir,
-        host_config_dir,
-        scan_disks,
-        is_root(),
-        style,
-        StatusFormat::Human,
-    )
+    cmd_pool_list_formatted(scan, run_dir, host_config_dir, style, StatusFormat::Human)
 }
 
-fn cmd_pool_list_with_root(
-    scan_dir: Option<&Path>,
+fn cmd_pool_list_formatted(
+    scan: &ScanConfig,
     run_dir: Option<&Path>,
     host_config_dir: Option<&Path>,
-    scan_disks: bool,
-    has_root: bool,
     style: RenderStyle,
     format: StatusFormat,
 ) -> Result<CommandOutcome> {
-    ensure_scan_disks_root_with_flag(scan_disks, has_root)?;
     let run_dir = resolve_run_dir(run_dir);
-    let pools = discover_all_pools(&run_dir, host_config_dir, scan_dir, scan_disks)?;
-    render_pool_list(&pools, style, scan_disks || scan_dir.is_some(), format)
+    let pools = discover_all_pools(&run_dir, host_config_dir, scan)?;
+    render_pool_list(&pools, style, format)
 }
 
 pub(super) const WATCH_INTERVAL_MIN_MS: u64 = 1_000;
@@ -576,26 +551,24 @@ pub(super) fn cmd_top_with_interval<W: Write>(
     )
 }
 
-/// `ferraid status [pool] [--all] [--scan-disks] [--plain] [--color ...] [--json]`
+/// `ferraid status [pool] [--all] [--plain] [--color ...] [--json]`
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_status(
     pool: Option<&str>,
     all: bool,
-    scan_disks: bool,
     plain: bool,
     color: ColorMode,
-    scan_dir: Option<&Path>,
+    scan: &ScanConfig,
     run_dir: Option<&Path>,
     host_config_dir: Option<&Path>,
 ) -> Result<CommandOutcome> {
     cmd_status_formatted(
         pool,
         all,
-        scan_disks,
         plain,
         color,
         StatusFormat::Human,
-        scan_dir,
+        scan,
         run_dir,
         host_config_dir,
     )
@@ -606,124 +579,53 @@ pub fn cmd_status(
 pub fn cmd_status_formatted(
     pool: Option<&str>,
     all: bool,
-    scan_disks: bool,
     plain: bool,
     color: ColorMode,
     format: StatusFormat,
-    scan_dir: Option<&Path>,
+    scan: &ScanConfig,
     run_dir: Option<&Path>,
     host_config_dir: Option<&Path>,
 ) -> Result<CommandOutcome> {
-    let mut stderr = std::io::stderr();
-    cmd_status_with_format_and_io(
-        pool,
-        all,
-        scan_disks,
-        plain,
-        color,
-        format,
-        scan_dir,
-        run_dir,
-        host_config_dir,
-        is_root(),
-        &mut stderr,
-    )
-}
-
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn cmd_status_with_io<W: Write>(
-    pool: Option<&str>,
-    all: bool,
-    scan_disks: bool,
-    plain: bool,
-    color: ColorMode,
-    scan_dir: Option<&Path>,
-    run_dir: Option<&Path>,
-    host_config_dir: Option<&Path>,
-    has_root: bool,
-    err: &mut W,
-) -> Result<CommandOutcome> {
-    cmd_status_with_format_and_io(
-        pool,
-        all,
-        scan_disks,
-        plain,
-        color,
-        StatusFormat::Human,
-        scan_dir,
-        run_dir,
-        host_config_dir,
-        has_root,
-        err,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn cmd_status_with_format_and_io<W: Write>(
-    pool: Option<&str>,
-    all: bool,
-    scan_disks: bool,
-    plain: bool,
-    color: ColorMode,
-    format: StatusFormat,
-    scan_dir: Option<&Path>,
-    run_dir: Option<&Path>,
-    host_config_dir: Option<&Path>,
-    has_root: bool,
-    err: &mut W,
-) -> Result<CommandOutcome> {
-    ensure_scan_disks_root_with_flag(scan_disks, has_root)?;
     let style = RenderStyle::resolve(color, plain);
-
     let resolved_run_dir = resolve_run_dir(run_dir);
-    if all || (pool.is_none() && (scan_dir.is_some() || scan_disks)) {
-        return cmd_pool_list_with_root(
-            scan_dir,
+    if all {
+        return cmd_pool_list_formatted(
+            scan,
             Some(&resolved_run_dir),
             host_config_dir,
-            scan_disks,
-            has_root,
             style,
             format,
         );
     }
 
-    let scanned = scan_disks || scan_dir.is_some();
-    let target = if scanned {
-        let live_local = if scan_dir.is_none() && pool.is_some() {
-            let locals = discover_local_pools(&resolved_run_dir, host_config_dir);
-            match_pool_in_list(&locals, pool, true)
-                .ok()
-                .filter(|kp| !kp.liveness.is_stopped())
-                .cloned()
+    // Validate explicit `--scan-dir` / `FERRAID_SCAN_DIRS` entries upfront so
+    // an invalid directory still fails loudly even on the live-pool fast-path.
+    scan.validate_extra_dirs()?;
+
+    // Fast-path for a named live/unreachable local pool: resolve straight from
+    // `run_dir` + `host_config_dir` with zero `/sys/block` `O_DIRECT` I/O
+    // (preserves hung-drive isolation via `PeekHandle` and avoids waking
+    // standby disks on Prometheus scrapes).
+    let target = if let Some(sel) = pool {
+        let locals = discover_local_pools(&resolved_run_dir, host_config_dir);
+        if let Ok(kp) = match_pool_in_list(&locals, Some(sel), false)
+            && !kp.liveness.is_stopped()
+        {
+            kp.clone()
         } else {
-            None
-        };
-        match live_local {
-            Some(kp) => kp,
-            None => {
-                let pools =
-                    discover_all_pools(&resolved_run_dir, host_config_dir, scan_dir, scan_disks)?;
-                match_pool_in_list(&pools, pool, true)?.clone()
-            }
+            let pools = discover_all_pools(&resolved_run_dir, host_config_dir, scan)?;
+            match_pool_in_list(&pools, pool, true)?.clone()
         }
     } else {
-        let locals = discover_local_pools(&resolved_run_dir, host_config_dir);
-        if pool.is_none() && locals.len() != 1 {
-            return render_pool_list(&locals, style, false, format);
+        let pools = discover_all_pools(&resolved_run_dir, host_config_dir, scan)?;
+        if pools.len() != 1 {
+            return render_pool_list(&pools, style, format);
         }
-        match_pool_in_list(&locals, pool, true)?.clone()
+        match_pool_in_list(&pools, None, true)?.clone()
     };
+
     match &target.liveness {
         PoolLiveness::Live => {
-            if scan_disks {
-                let _ = writeln!(
-                    err,
-                    "note: --scan-disks ignored because pool '{}' is already online",
-                    target.pool_name
-                );
-            }
             let (info, chosen_sock) = fetch_status(&target.admin_sock, &target.mon_sock)?;
             if format == StatusFormat::Prometheus {
                 let outcome = render::status_outcome(&info.status);
@@ -750,7 +652,7 @@ pub(super) fn cmd_status_with_format_and_io<W: Write>(
         PoolLiveness::Stopped => {}
     }
 
-    // Stopped local (or scanned foreign) pool view.
+    // Stopped local or foreign pool view.
     let summary = build_pool_summary(&target);
     let exit_class = summary.exit_code;
     if format == StatusFormat::Prometheus {
@@ -766,7 +668,6 @@ pub(super) fn cmd_status_with_format_and_io<W: Write>(
             daemon: "stopped",
             config_redundancy_warning: target.config_redundancy_warning.as_deref(),
             member_paths: &target.member_paths,
-            scanned,
             style,
         })
     } else {
@@ -902,18 +803,14 @@ mod tests {
             drop(held);
         });
 
-        let mut stderr = Vec::new();
-        let outcome = cmd_status_with_io(
+        let outcome = cmd_status(
             Some("stalled"),
-            false,
             false,
             true,
             ColorMode::Never,
-            None,
+            &ScanConfig::empty(),
             Some(&run_dir),
             Some(&host_dir),
-            false,
-            &mut stderr,
         )
         .unwrap();
         assert_eq!(outcome.exit_code(), ExitClass::Attention.code());
@@ -944,7 +841,7 @@ mod tests {
         let _ = std::fs::remove_file(&stalled_sock);
 
         // 2. Permission-denied socket (non-root only) -> `unreachable` + ExitClass::Attention.
-        if !is_root() {
+        if !ferraid_control::control::pool_service::is_root() {
             let denied_guid = Guid([0x42; 16]);
             seed_pool(&host_dir, "denied", denied_guid);
             write_runtime_meta(
@@ -972,18 +869,14 @@ mod tests {
             let _restore = RestoreMode(denied_sock.clone());
             std::fs::set_permissions(&denied_sock, std::fs::Permissions::from_mode(0o000)).unwrap();
 
-            let mut stderr2 = Vec::new();
-            let out_denied = cmd_status_with_io(
+            let out_denied = cmd_status(
                 Some("denied"),
-                false,
                 false,
                 true,
                 ColorMode::Never,
-                None,
+                &ScanConfig::empty(),
                 Some(&run_dir),
                 Some(&host_dir),
-                false,
-                &mut stderr2,
             )
             .unwrap();
             assert_eq!(out_denied.exit_code(), ExitClass::Attention.code());
@@ -1131,10 +1024,9 @@ mod tests {
             None,
             false,
             false,
-            false,
             ColorMode::Auto,
             StatusFormat::Prometheus,
-            None,
+            &ScanConfig::empty(),
             Some(&run_dir),
             Some(&host_dir),
         )
@@ -1153,10 +1045,9 @@ mod tests {
             None,
             true,
             false,
-            false,
             ColorMode::Auto,
             StatusFormat::Prometheus,
-            None,
+            &ScanConfig::empty(),
             Some(&run_dir),
             Some(&host_dir),
         )

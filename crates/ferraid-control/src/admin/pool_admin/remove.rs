@@ -8,6 +8,8 @@ use ferraid_datapath::disk::device::{AnyExclusiveBacking, DeviceKey, ExclusiveBa
 use ferraid_datapath::disk::host_config::pool_intent_path;
 use ferraid_datapath::disk::member_format::{WipeScope, wipe_member_slices_locked};
 use ferraid_datapath::disk::planner::{FingerprintTarget, fingerprint_plan};
+#[cfg(any(test, feature = "test-utils"))]
+use ferraid_datapath::disk::probe::ScanConfig;
 use ferraid_datapath::disk::rebuild_state::{
     read_rebuild_state, rebuild_state_path, remove_rebuild_state,
 };
@@ -148,7 +150,7 @@ impl<'a> OfflineOp for RemoveDiskOp<'a> {
     type Report = RemoveReport;
 
     fn preview(&self) -> Result<ActionPlan> {
-        let ro = self.target.inspect(false)?;
+        let ro = self.target.inspect(false, false)?;
         let (plan, _, _) = plan_remove(&PoolView::from_inspected(&ro), self.spec, self.wipe)?;
         Ok(plan)
     }
@@ -162,7 +164,7 @@ impl<'a> OfflineOp for RemoveDiskOp<'a> {
 #[cfg(any(test, feature = "test-utils"))]
 pub fn remove_disk_with_wipe(
     pool: &str,
-    member_devices: &[PathBuf],
+    scan: &ScanConfig,
     spec: &str,
     wipe: bool,
     opts: &RemoveOptions,
@@ -170,7 +172,7 @@ pub fn remove_disk_with_wipe(
     RemoveDiskOp {
         target: LocalPoolTarget {
             pool,
-            member_devices,
+            scan,
             host_config_dir: opts.host_config_dir.as_deref(),
             run_dir: opts.run_dir.as_deref(),
         },
@@ -186,17 +188,17 @@ pub fn remove_disk_with_wipe(
 #[cfg(any(test, feature = "test-utils"))]
 pub fn remove_disk_with_options(
     pool: &str,
-    member_devices: &[PathBuf],
+    scan: &ScanConfig,
     spec: &str,
     opts: &RemoveOptions,
 ) -> Result<RemoveReport> {
-    remove_disk_with_wipe(pool, member_devices, spec, false, opts)
+    remove_disk_with_wipe(pool, scan, spec, false, opts)
 }
 
 #[cfg(test)]
 pub(super) fn remove_disk_inner_with_wiper(
     pool: &str,
-    member_devices: &[PathBuf],
+    scan: &ScanConfig,
     spec: &str,
     wipe: bool,
     opts: &RemoveOptions,
@@ -206,7 +208,7 @@ pub(super) fn remove_disk_inner_with_wiper(
         &RemoveDiskOp {
             target: LocalPoolTarget {
                 pool,
-                member_devices,
+                scan,
                 host_config_dir: opts.host_config_dir.as_deref(),
                 run_dir: opts.run_dir.as_deref(),
             },
@@ -224,7 +226,7 @@ fn remove_disk_with_wiper(
     expected: Option<&ActionPlan>,
     wiper: impl Fn(&ExclusiveBacking<ReadWrite>, &WipeScope) -> Result<bool>,
 ) -> Result<RemoveReport> {
-    let mut locked = op.target.lock(false, op.wipe.then_some(op.spec))?;
+    let mut locked = op.target.lock(false, false, op.wipe.then_some(op.spec))?;
     let lp = &mut locked.lp;
     let (live_plan, target, parity_cover) =
         plan_remove(&PoolView::from_offline(lp), op.spec, op.wipe)?;

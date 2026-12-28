@@ -1036,8 +1036,8 @@ pub struct DaemonChild {
 pub struct DaemonOpts<'a> {
     pub binary: &'a Path,
     pub pool: &'a str,
-    pub devices: &'a [PathBuf],
     pub scan_dir: Option<&'a Path>,
+    pub extra_scan_dirs: &'a [PathBuf],
     pub run_dir: &'a Path,
     pub host_config_dir: &'a Path,
     pub extra_args: &'a [&'a str],
@@ -1055,7 +1055,7 @@ impl<'a> DaemonOpts<'a> {
     pub fn new(
         binary: &'a Path,
         pool: &'a str,
-        devices: &'a [PathBuf],
+        scan_dir: Option<&'a Path>,
         run_dir: &'a Path,
         host_config_dir: &'a Path,
         num_vdevs: usize,
@@ -1063,8 +1063,8 @@ impl<'a> DaemonOpts<'a> {
         Self {
             binary,
             pool,
-            devices,
-            scan_dir: None,
+            scan_dir,
+            extra_scan_dirs: &[],
             run_dir,
             host_config_dir,
             extra_args: &[],
@@ -1085,15 +1085,15 @@ impl DaemonChild {
         if let Some(scan_dir) = opts.scan_dir {
             cmd.arg("--scan-dir").arg(scan_dir);
         }
+        for dir in opts.extra_scan_dirs {
+            cmd.arg("--scan-dir").arg(dir);
+        }
         cmd.arg("--run-dir")
             .arg(opts.run_dir)
             .arg("--host-config-dir")
             .arg(opts.host_config_dir);
         for extra in opts.extra_args {
             cmd.arg(extra);
-        }
-        for d in opts.devices {
-            cmd.arg("--device").arg(d);
         }
         if let Some(var_dir) = opts.var_dir {
             cmd.env("FERRAID_VAR_DIR", var_dir);

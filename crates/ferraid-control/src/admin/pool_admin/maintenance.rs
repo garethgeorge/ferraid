@@ -19,6 +19,8 @@ use ferraid_datapath::disk::planner::{FingerprintTarget, fingerprint_plan};
 use ferraid_datapath::disk::preflight::{
     InspectedDevice, dedup_canonical_devices, ensure_unmounted_and_unheld, inspect_backing,
 };
+#[cfg(any(test, feature = "test-utils"))]
+use ferraid_datapath::disk::probe::ScanConfig;
 use ferraid_datapath::disk::probe::inspect_device_pool_owners;
 use ferraid_proto::rpc::{ActionPlan, ConfirmFlags, PlanImpact};
 
@@ -77,13 +79,13 @@ impl<'a> OfflineOp for RenamePoolOp<'a> {
     type Report = RenamePoolReport;
 
     fn preview(&self) -> Result<ActionPlan> {
-        let ro = self.target.inspect(false)?;
+        let ro = self.target.inspect(false, false)?;
         let (plan, _, _) = plan_rename(&PoolView::from_inspected(&ro), self.new_name)?;
         Ok(plan)
     }
 
     fn apply(&self, expected: Option<&ActionPlan>) -> Result<RenamePoolReport> {
-        let mut locked = self.target.lock(false, None)?;
+        let mut locked = self.target.lock(false, false, None)?;
         let lp = &mut locked.lp;
         let (live_plan, target_name, old_name) =
             plan_rename(&PoolView::from_offline(lp), self.new_name)?;
@@ -114,14 +116,14 @@ impl<'a> OfflineOp for RenamePoolOp<'a> {
 pub fn rename_pool_offline(
     pool: &str,
     new_name: &str,
-    member_devices: &[PathBuf],
+    scan: &ScanConfig,
     host_config_dir: Option<&Path>,
     run_dir: Option<&Path>,
 ) -> Result<RenamePoolReport> {
     RenamePoolOp {
         target: LocalPoolTarget {
             pool,
-            member_devices,
+            scan,
             host_config_dir,
             run_dir,
         },
@@ -150,34 +152,39 @@ pub struct RecoverPoolOp<'a> {
     /// bypasses `ConfigMirror::read_agree` consensus to resolve split-brain
     /// (`Diverged`) or active-replica lag `>= 2` (`LineageDiverged`).
     pub accept_replica: Option<String>,
+    /// Permit proceeding when expected `MemberState::Ok` pool members are missing.
+    pub allow_missing_disks: bool,
 }
 
-fn recovery_open_options(target: &LocalPoolTarget<'_>) -> OpenPoolOptions {
+fn recovery_open_options(
+    target: &LocalPoolTarget<'_>,
+    allow_missing_disks: bool,
+) -> OpenPoolOptions {
     let mut opts = OpenPoolOptions::for_pool(target.pool);
-    opts.allow_degraded = true;
+    opts.allow_missing_disks = allow_missing_disks;
     opts.read_only = false;
     opts.allow_foreign = false;
     opts.host_config_dir = target.host_config_dir.map(Path::to_path_buf);
-    opts.auto_scan_when_empty = false;
-    opts.reject_other_disk_pools = true;
+    opts.scan = target.scan.clone();
     opts.allow_missing_payloads = true;
     opts.allow_bind_errors = true;
     opts
 }
 
-fn plan_recover(view: &PoolView<'_>) -> ActionPlan {
+fn plan_recover(view: &PoolView<'_>, allow_missing_disks: bool) -> Result<ActionPlan> {
+    view.check_ok_members_for_recovery(allow_missing_disks)?;
     let fp = fingerprint_plan(
         Some(view.meta.array_guid.as_guid()),
         view.seqno,
         FingerprintTarget::PoolAction("pool_recover"),
     );
-    ActionPlan {
+    Ok(ActionPlan {
         summary: format!("recover config mirror for pool '{}'", view.meta.array_name),
         config_seqno: view.seqno,
         target_fingerprint: fp,
         impacts: Vec::new(),
         required_confirmations: ConfirmFlags::default(),
-    }
+    })
 }
 
 fn plan_recover_accept(snap: &RecoverySnapshot) -> ActionPlan {
@@ -217,21 +224,20 @@ impl<'a> OfflineOp for RecoverPoolOp<'a> {
 
     fn preview(&self) -> Result<ActionPlan> {
         if let Some(ref target) = self.accept_replica {
-            let opts = recovery_open_options(&self.target);
-            let snap = inspect_replicas_for_recovery(self.target.member_devices, &opts, target)?;
+            let opts = recovery_open_options(&self.target, self.allow_missing_disks);
+            let snap = inspect_replicas_for_recovery(&opts, target)?;
             return Ok(plan_recover_accept(&snap));
         }
-        let ro = self.target.inspect(false)?;
-        Ok(plan_recover(&PoolView::from_inspected(&ro)))
+        let ro = self.target.inspect(false, self.allow_missing_disks)?;
+        plan_recover(&PoolView::from_inspected(&ro), self.allow_missing_disks)
     }
 
     fn apply(&self, expected: Option<&ActionPlan>) -> Result<RecoverPoolReport> {
         if let Some(ref target) = self.accept_replica {
-            let opts = recovery_open_options(&self.target);
-            let opened =
-                open_replicas_for_recovery(self.target.member_devices, &opts, target, |guid| {
-                    acquire_pool_lock_for(self.target.run_dir, guid)
-                })?;
+            let opts = recovery_open_options(&self.target, self.allow_missing_disks);
+            let opened = open_replicas_for_recovery(&opts, target, |guid| {
+                acquire_pool_lock_for(self.target.run_dir, guid)
+            })?;
             let live_plan = plan_recover_accept(&opened.snapshot);
             verify_expected_plan(expected, &live_plan, &self.confirm_flags())?;
             let prev_seqno = opened.snapshot.max_observed_seqno;
@@ -245,9 +251,9 @@ impl<'a> OfflineOp for RecoverPoolOp<'a> {
                 replicas_synced,
             });
         }
-        let mut locked = self.target.lock(false, None)?;
+        let mut locked = self.target.lock(false, self.allow_missing_disks, None)?;
         let lp = &mut locked.lp;
-        let live_plan = plan_recover(&PoolView::from_offline(lp));
+        let live_plan = plan_recover(&PoolView::from_offline(lp), self.allow_missing_disks)?;
         verify_expected_plan(expected, &live_plan, &self.confirm_flags())?;
         let prev_seqno = lp.seqno;
         let (new_seqno, replicas_synced) = sync_and_commit_offline_update(
@@ -272,18 +278,20 @@ impl<'a> OfflineOp for RecoverPoolOp<'a> {
 #[cfg(any(test, feature = "test-utils"))]
 pub fn recover_pool_offline(
     pool: &str,
-    member_devices: &[PathBuf],
+    scan: &ScanConfig,
+    allow_missing_disks: bool,
     host_config_dir: Option<&Path>,
     run_dir: Option<&Path>,
 ) -> Result<RecoverPoolReport> {
     RecoverPoolOp {
         target: LocalPoolTarget {
             pool,
-            member_devices,
+            scan,
             host_config_dir,
             run_dir,
         },
         accept_replica: None,
+        allow_missing_disks,
     }
     .apply(None)
 }

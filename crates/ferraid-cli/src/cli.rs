@@ -21,6 +21,7 @@ use ferraid_control::admin::pool_create::DataInitMode;
 use ferraid_control::control::errors::ExitClass;
 use ferraid_control::control::pool_service::{self, PoolServiceConfig};
 use ferraid_datapath::disk::planner::{PlanError, check_confirmations};
+use ferraid_datapath::disk::probe::ScanConfig;
 
 // ---- Clap value parsers (direct domain types, zero mirror enums; `S8`) ----
 
@@ -101,18 +102,13 @@ impl ConfirmArgs {
 /// Common pool-service runtime options shared between `up` and `serve`.
 #[derive(Args, Debug, Clone)]
 pub struct ServeArgs {
-    /// Bring the array online even if data or parity disks are missing/failed.
+    /// Bring the array online even if expected `MemberState::Ok` data or parity
+    /// disks are missing.
     #[arg(long)]
-    pub allow_degraded: bool,
+    pub allow_missing_disks: bool,
     /// Serve the pool strictly read-only (zero metadata/intent writes).
     #[arg(long)]
     pub read_only: bool,
-    /// Explicit member device paths (repeatable; skips scanning).
-    #[arg(long)]
-    pub device: Vec<PathBuf>,
-    /// Directory to scan for member devices (default: /sys/block whole block devices).
-    #[arg(long)]
-    pub scan_dir: Option<PathBuf>,
     /// Override directory for external write-intent logs (`intent_p*.img`).
     #[arg(long)]
     pub intent_log_dir: Option<PathBuf>,
@@ -130,6 +126,8 @@ impl ServeArgs {
         pool: String,
         run_dir: Option<PathBuf>,
         host_config_dir: Option<PathBuf>,
+        scan: ScanConfig,
+        cli_scan_dirs: Vec<PathBuf>,
     ) -> PoolServiceConfig {
         PoolServiceConfig {
             pool,
@@ -137,10 +135,10 @@ impl ServeArgs {
             run_dir,
             host_config_dir,
             by_ferraid_dir: self.by_ferraid_dir,
-            devices: self.device,
-            scan_dir: self.scan_dir,
+            scan,
+            cli_scan_dirs,
             intent_log_dir: self.intent_log_dir,
-            allow_degraded: self.allow_degraded,
+            allow_missing_disks: self.allow_missing_disks,
             read_only: self.read_only,
             external_intent_policy: self.intent_error_policy,
         }
@@ -177,6 +175,11 @@ pub struct Cli {
     #[arg(long = "host-config-dir", global = true)]
     pub host_config_dir: Option<PathBuf>,
 
+    /// Additional directory to scan for member disks/images in union with
+    /// `/sys/block` (repeatable; merged with `:`-separated `FERRAID_SCAN_DIRS`).
+    #[arg(long = "scan-dir", global = true, value_name = "DIR")]
+    pub scan_dir: Vec<PathBuf>,
+
     #[command(flatten)]
     pub output: OutputArgs,
 
@@ -194,12 +197,6 @@ pub enum Command {
         /// Show all known pools in a summary table.
         #[arg(long)]
         all: bool,
-        /// Probe `/sys/block` whole block devices for foreign/unregistered pools (requires root).
-        #[arg(long)]
-        scan_disks: bool,
-        /// Optional device directory to scan for foreign/unregistered pools.
-        #[arg(long)]
-        scan_dir: Option<PathBuf>,
         /// Output format (`human` or `prometheus`; mutually exclusive with `--json`).
         #[arg(long, value_enum, conflicts_with = "json")]
         format: Option<StatusFormat>,
@@ -319,12 +316,6 @@ pub enum Command {
     InspectConfig {
         /// File path / block device / partition node, OR pool name / unique >=4-char hex GUID prefix.
         target: String,
-        /// Explicit member device paths (repeatable; used when resolving a pool target).
-        #[arg(long)]
-        device: Vec<PathBuf>,
-        /// Directory to scan for GPT Partition 2 replicas when resolving a pool target.
-        #[arg(long)]
-        scan_dir: Option<PathBuf>,
     },
 
     /// Generate static shell completion scripts (`bash`, `zsh`, `fish`, ...).
@@ -344,15 +335,8 @@ pub enum Command {
 
 #[derive(Subcommand, Debug)]
 pub enum PoolCommand {
-    /// List local live/stopped pools (and foreign pools when `--scan-disks` or `--scan-dir`).
-    List {
-        /// Optional device directory to scan for foreign pools.
-        #[arg(long)]
-        scan_dir: Option<PathBuf>,
-        /// Probe `/sys/block` whole block devices for foreign/unregistered pools (requires root).
-        #[arg(long)]
-        scan_disks: bool,
-    },
+    /// List local live/stopped pools and any foreign pools discovered on disk.
+    List,
 
     /// Initialize a new pool (defaults to on-disk Partition 2 + host config).
     #[command(after_help = DISK_DISCOVERY_HELP)]
@@ -388,12 +372,9 @@ pub enum PoolCommand {
     Import {
         /// Pool name or GUID prefix.
         pool_or_guid: String,
-        /// Optional explicit member device paths (repeatable).
+        /// Permit importing even if one or more expected `MemberState::Ok` disks are missing.
         #[arg(long)]
-        device: Vec<PathBuf>,
-        /// Directory to scan for member devices.
-        #[arg(long)]
-        scan_dir: Option<PathBuf>,
+        allow_missing_disks: bool,
         /// Preserve existing parity epochs instead of forcing full parity resync.
         #[arg(long)]
         trust_existing_parity: bool,
@@ -413,12 +394,6 @@ pub enum PoolCommand {
         pool: String,
         /// New pool name (`[A-Za-z0-9][A-Za-z0-9._-]{0,62}`).
         new_name: String,
-        /// Explicit member device paths (repeatable).
-        #[arg(long)]
-        device: Vec<PathBuf>,
-        /// Directory to scan for member devices.
-        #[arg(long)]
-        scan_dir: Option<PathBuf>,
         #[command(flatten)]
         confirm: ConfirmArgs,
     },
@@ -427,12 +402,9 @@ pub enum PoolCommand {
     Recover {
         /// Pool name or unique GUID prefix.
         pool: String,
-        /// Explicit member device paths (repeatable).
+        /// Permit recovering even if one or more expected `MemberState::Ok` disks are missing.
         #[arg(long)]
-        device: Vec<PathBuf>,
-        /// Directory to scan for member devices.
-        #[arg(long)]
-        scan_dir: Option<PathBuf>,
+        allow_missing_disks: bool,
         /// Bypass consensus and force-adopt the specified replica (`data-0`/`parity-0`,
         /// `host`/`host:0`/`config.img`, `disk:<uuid>`, UUID, or device path) to resolve
         /// split-brain or active-replica lag >= 2.
@@ -494,12 +466,6 @@ pub enum DiskCommand {
         /// New parity disk device path (repeatable; allocates next unused P/Q/R slot up to 3 total).
         #[arg(long, required_unless_present = "data")]
         parity: Vec<PathBuf>,
-        /// Existing member device paths (repeatable; skips scanning).
-        #[arg(long)]
-        device: Vec<PathBuf>,
-        /// Directory to scan for existing member devices.
-        #[arg(long)]
-        scan_dir: Option<PathBuf>,
         /// Keep existing data on pre-populated new data disks.
         #[arg(long, conflicts_with_all = ["force", "clear", "precleared"])]
         keep_existing_data: bool,
@@ -524,12 +490,6 @@ pub enum DiskCommand {
         pool: String,
         /// Member name or GUID prefix.
         disk: String,
-        /// Existing member device paths (repeatable; skips scanning).
-        #[arg(long)]
-        device: Vec<PathBuf>,
-        /// Directory to scan for existing member devices.
-        #[arg(long)]
-        scan_dir: Option<PathBuf>,
         /// Erase ferraid metadata on the removed disk after config commit.
         #[arg(long)]
         wipe_metadata: bool,
@@ -562,9 +522,6 @@ pub enum DiskCommand {
         disk: String,
         /// New device path to bind.
         dev: PathBuf,
-        /// Optional existing member/parity device paths (for GPT Partition 2 commit).
-        #[arg(long)]
-        device: Vec<PathBuf>,
         /// Bypass non-blank/foreign signature checks on the rebind target.
         #[arg(long)]
         force: bool,
@@ -708,23 +665,18 @@ fn dispatch_inner(
 ) -> Result<CommandOutcome> {
     let run_dir = cli.run_dir;
     let host_config_dir = cli.host_config_dir;
+    let cli_scan_dirs = cli.scan_dir;
+    let scan = ScanConfig::from_cli_and_env(&cli_scan_dirs);
     let output = cli.output;
 
     match cli.command {
-        Command::Status {
-            pool,
-            all,
-            scan_disks,
-            scan_dir,
-            format,
-        } => crate::cli_control::cmd_status_formatted(
+        Command::Status { pool, all, format } => crate::cli_control::cmd_status_formatted(
             pool.as_deref(),
             all,
-            scan_disks,
             output.plain,
             output.color,
             format.unwrap_or_default(),
-            scan_dir.as_deref(),
+            &scan,
             run_dir.as_deref(),
             host_config_dir.as_deref(),
         ),
@@ -760,7 +712,7 @@ fn dispatch_inner(
             foreground,
             serve,
         } => crate::cli_daemon::cmd_up(
-            serve.into_service_config(pool, run_dir, host_config_dir),
+            serve.into_service_config(pool, run_dir, host_config_dir, scan, cli_scan_dirs),
             foreground,
             output.json,
         ),
@@ -830,17 +782,19 @@ fn dispatch_inner(
         ),
         Command::Serve { pool_guid, serve } => crate::cli_daemon::cmd_serve(
             pool_guid,
-            serve.into_service_config(pool_guid.to_hex(), run_dir, host_config_dir),
+            serve.into_service_config(
+                pool_guid.to_hex(),
+                run_dir,
+                host_config_dir,
+                scan,
+                Vec::new(),
+            ),
         ),
         Command::Pool { action } => match action {
-            PoolCommand::List {
-                scan_dir,
-                scan_disks,
-            } => crate::cli_control::cmd_pool_list(
-                scan_dir.as_deref(),
+            PoolCommand::List => crate::cli_control::cmd_pool_list(
+                &scan,
                 run_dir.as_deref(),
                 host_config_dir.as_deref(),
-                scan_disks,
                 output.style(),
             ),
             PoolCommand::Create {
@@ -883,16 +837,15 @@ fn dispatch_inner(
             }
             PoolCommand::Import {
                 pool_or_guid,
-                device,
-                scan_dir,
+                allow_missing_disks,
                 trust_existing_parity,
                 rename,
                 force,
                 confirm,
             } => crate::cli_offline::cmd_pool_import(
                 &pool_or_guid,
-                &device,
-                scan_dir,
+                &scan,
+                allow_missing_disks,
                 trust_existing_parity,
                 rename.as_deref(),
                 force,
@@ -903,28 +856,24 @@ fn dispatch_inner(
             PoolCommand::Rename {
                 pool,
                 new_name,
-                device,
-                scan_dir,
                 confirm,
             } => crate::cli_offline::cmd_pool_rename(
                 &pool,
                 &new_name,
-                &device,
-                scan_dir,
+                &scan,
                 run_dir.as_deref(),
                 host_config_dir.as_deref(),
                 confirm.into_confirm(output),
             ),
             PoolCommand::Recover {
                 pool,
-                device,
-                scan_dir,
+                allow_missing_disks,
                 accept_replica,
                 confirm,
             } => crate::cli_offline::cmd_pool_recover(
                 &pool,
-                &device,
-                scan_dir,
+                &scan,
+                allow_missing_disks,
                 accept_replica,
                 run_dir.as_deref(),
                 host_config_dir.as_deref(),
@@ -1001,8 +950,6 @@ fn dispatch_inner(
                 pool,
                 data,
                 parity,
-                device,
-                scan_dir,
                 keep_existing_data,
                 clear,
                 precleared,
@@ -1034,8 +981,7 @@ fn dispatch_inner(
                     &pool,
                     &data,
                     &parity,
-                    &device,
-                    scan_dir,
+                    &scan,
                     run_dir.as_deref(),
                     &opts,
                     confirm.into_confirm(output),
@@ -1044,8 +990,6 @@ fn dispatch_inner(
             DiskCommand::Remove {
                 pool,
                 disk,
-                device,
-                scan_dir,
                 wipe_metadata,
                 intent_log_dir,
                 confirm,
@@ -1058,8 +1002,7 @@ fn dispatch_inner(
                 crate::cli_offline::cmd_disk_remove(
                     &pool,
                     &disk,
-                    &device,
-                    scan_dir,
+                    &scan,
                     wipe_metadata,
                     run_dir.as_deref(),
                     &opts,
@@ -1083,28 +1026,22 @@ fn dispatch_inner(
                 pool,
                 disk,
                 dev,
-                device,
                 force,
                 confirm,
             } => crate::cli_offline::cmd_disk_rebind(
                 &pool,
                 &disk,
                 &dev,
-                &device,
+                &scan,
                 force,
                 run_dir.as_deref(),
                 host_config_dir.as_deref(),
                 confirm.into_confirm(output),
             ),
         },
-        Command::InspectConfig {
-            target,
-            device,
-            scan_dir,
-        } => crate::inspect_config::cmd_inspect_config(
+        Command::InspectConfig { target } => crate::inspect_config::cmd_inspect_config(
             &target,
-            &device,
-            scan_dir.as_deref(),
+            &scan,
             host_config_dir.as_deref(),
             output.style(),
         ),
@@ -1362,12 +1299,69 @@ mod tests {
         // Read-only / safe verbs allow omitting <pool>.
         assert!(Cli::try_parse_from(["ferraid", "st", "--plain"]).is_ok());
         assert!(Cli::try_parse_from(["ferraid", "status", "--all", "--json"]).is_ok());
-        // Global OutputArgs accepted before OR after subcommand (`P1-15`).
+        // Global OutputArgs and --scan-dir accepted before OR after subcommand.
         let pre_json = Cli::try_parse_from(["ferraid", "--json", "status", "--all"]).unwrap();
         assert!(pre_json.output.json);
-        assert!(Cli::try_parse_from(["ferraid", "status", "--scan-disks"]).is_ok());
-        assert!(Cli::try_parse_from(["ferraid", "pool", "list", "--scan-disks"]).is_ok());
+        assert!(Cli::try_parse_from(["ferraid", "status"]).is_ok());
+        assert!(Cli::try_parse_from(["ferraid", "pool", "list"]).is_ok());
         assert!(Cli::try_parse_from(["ferraid", "pool", "list", "--all"]).is_err());
+
+        // Legacy discovery flags are rejected everywhere (`--scan-disks`, `--allow-degraded`, `--device`).
+        for rejected in [
+            vec!["ferraid", "status", "--scan-disks"],
+            vec!["ferraid", "pool", "list", "--scan-disks"],
+            vec!["ferraid", "up", "tank", "--allow-degraded"],
+            vec!["ferraid", "up", "tank", "--device", "/dev/sda"],
+            vec!["ferraid", "inspect-config", "tank", "--device", "/dev/sda"],
+            vec!["ferraid", "pool", "import", "tank", "--device", "/dev/sda"],
+            vec![
+                "ferraid", "pool", "rename", "tank", "v2", "--device", "/dev/sda",
+            ],
+            vec!["ferraid", "pool", "recover", "tank", "--device", "/dev/sda"],
+            vec![
+                "ferraid", "disk", "add", "tank", "--data", "/dev/sdb", "--device", "/dev/sda",
+            ],
+            vec![
+                "ferraid", "disk", "remove", "tank", "p1", "--device", "/dev/sda",
+            ],
+            vec![
+                "ferraid", "disk", "rebind", "tank", "d0", "/dev/sdb", "--device", "/dev/sda",
+            ],
+        ] {
+            assert!(
+                Cli::try_parse_from(&rejected).is_err(),
+                "legacy discovery flag must be rejected: {rejected:?}"
+            );
+        }
+
+        // Global repeatable `--scan-dir` works before or after subcommands (including nested).
+        let before_scan = Cli::try_parse_from([
+            "ferraid",
+            "--scan-dir",
+            "/tmp/a",
+            "--scan-dir",
+            "/tmp/b",
+            "status",
+        ])
+        .unwrap();
+        assert_eq!(
+            before_scan.scan_dir,
+            vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")]
+        );
+        let after_scan = Cli::try_parse_from([
+            "ferraid",
+            "pool",
+            "list",
+            "--scan-dir",
+            "/tmp/a",
+            "--scan-dir",
+            "/tmp/b",
+        ])
+        .unwrap();
+        assert_eq!(
+            after_scan.scan_dir,
+            vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")]
+        );
 
         // `status -w` / `--watch` is dropped (use `ferraid top`; `P2-K15`).
         assert!(Cli::try_parse_from(["ferraid", "st", "-w"]).is_err());
@@ -1403,13 +1397,11 @@ mod tests {
         assert!(Cli::try_parse_from(["ferraid", "cancel", "scrub"]).is_err());
         assert!(Cli::try_parse_from(["ferraid", "serve"]).is_err());
 
-        // Top-level `inspect-config` parses target + options cleanly.
+        // Top-level `inspect-config` parses target + global options cleanly.
         let ic = Cli::try_parse_from([
             "ferraid",
             "inspect-config",
             "/dev/sda",
-            "--device",
-            "/dev/sdb",
             "--scan-dir",
             "/tmp/devs",
             "--host-config-dir",
@@ -1418,14 +1410,11 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(ic.host_config_dir, Some(PathBuf::from("/mnt/usb")));
+        assert_eq!(ic.scan_dir, vec![PathBuf::from("/tmp/devs")]);
         assert!(ic.output.json);
         assert!(matches!(
             ic.command,
-            Command::InspectConfig {
-                ref target,
-                ref device,
-                scan_dir: Some(_),
-            } if target == "/dev/sda" && device == &[PathBuf::from("/dev/sdb")]
+            Command::InspectConfig { ref target } if target == "/dev/sda"
         ));
         assert!(Cli::try_parse_from(["ferraid", "inspect-config"]).is_err());
         assert!(Cli::try_parse_from(["ferraid", "disk", "rename", "tank", "data-0", "x"]).is_err());
@@ -1529,6 +1518,7 @@ mod tests {
             "import",
             "tank",
             "--trust-existing-parity",
+            "--allow-missing-disks",
             "--rename",
             "tank2",
             "--force",
@@ -1541,12 +1531,42 @@ mod tests {
                 action: PoolCommand::Import {
                     ref pool_or_guid,
                     trust_existing_parity: true,
+                    allow_missing_disks: true,
                     rename: Some(ref new_name),
                     force: true,
                     confirm: ConfirmArgs { dry_run: true, .. },
                     ..
                 }
             } if pool_or_guid == "tank" && new_name == "tank2"
+        ));
+        let rec_cli = Cli::try_parse_from([
+            "ferraid",
+            "pool",
+            "recover",
+            "tank",
+            "--allow-missing-disks",
+        ])
+        .unwrap();
+        assert!(matches!(
+            rec_cli.command,
+            Command::Pool {
+                action: PoolCommand::Recover {
+                    allow_missing_disks: true,
+                    ..
+                }
+            }
+        ));
+        let up_missing =
+            Cli::try_parse_from(["ferraid", "up", "tank", "--allow-missing-disks"]).unwrap();
+        assert!(matches!(
+            up_missing.command,
+            Command::Up {
+                serve: ServeArgs {
+                    allow_missing_disks: true,
+                    ..
+                },
+                ..
+            }
         ));
         assert!(
             Cli::try_parse_from(["ferraid", "pool", "import", "tank", "--assume-clean"]).is_err()

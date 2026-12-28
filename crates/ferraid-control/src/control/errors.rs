@@ -14,7 +14,9 @@ use ferraid_core::array::ArrayError;
 use ferraid_core::config_store::ConfigStoreError;
 use ferraid_core::meta::MetaError;
 use ferraid_datapath::coordinator::CoordRpcError;
-use ferraid_datapath::disk::assemble::AssembleError;
+use ferraid_datapath::disk::assemble::{
+    AssembleError, MISSING_MEMBERS_HARD_RESOLUTION, MissingMember,
+};
 use ferraid_datapath::disk::device::BackingOpenError;
 use ferraid_datapath::disk::identity_bind::BindError;
 use ferraid_datapath::disk::planner::PlanError;
@@ -95,6 +97,21 @@ pub struct StructuredError {
     /// Structured conflict detail when `exit_class == ExitClass::Conflict`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conflict: Option<ConflictReason>,
+    /// Machine-readable sub-reason (e.g. `"missing_members"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Pool name associated with a structured error (e.g. `"missing_members"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
+    /// All missing `MemberState::Ok` pool members when `reason == "missing_members"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing_members: Option<Vec<MissingMember>>,
+    /// CLI override flag when a missing-member refusal is overridable (`"--allow-missing-disks"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_flag: Option<String>,
+    /// Resolution guidance when a missing-member refusal is hard-refused (non-overridable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<String>,
 }
 
 /// Complete typed classification of an [`anyhow::Error`].
@@ -140,6 +157,11 @@ fn classified(
             code: code.into(),
             message,
             conflict,
+            reason: None,
+            pool: None,
+            missing_members: None,
+            override_flag: None,
+            resolution: None,
         },
     }
 }
@@ -220,7 +242,7 @@ fn classify_cause(
             AssembleError::NoConfigReplicas { .. } => (RpcErrorCode::NotFound, None, None),
             AssembleError::CorruptConfig { .. }
             | AssembleError::IdentityBindFailed { .. }
-            | AssembleError::DegradedRequiresFlag { .. }
+            | AssembleError::MissingMembers { .. }
             | AssembleError::InvalidMemberBacking { .. } => {
                 (RpcErrorCode::InvalidState, None, None)
             }
@@ -248,9 +270,7 @@ fn classify_cause(
     if let Some(sel_err) = cause.downcast_ref::<PoolSelectError>() {
         return Some(match sel_err {
             PoolSelectError::NotFound(_) => (RpcErrorCode::NotFound, None, None),
-            PoolSelectError::Ambiguous(_) | PoolSelectError::PoolMismatch(_) => {
-                (RpcErrorCode::InvalidRequest, None, None)
-            }
+            PoolSelectError::Ambiguous(_) => (RpcErrorCode::InvalidRequest, None, None),
             PoolSelectError::ForeignPool { pool_guid, .. } => (
                 RpcErrorCode::Conflict,
                 None,
@@ -336,13 +356,30 @@ pub fn classify_error(err: &anyhow::Error) -> ClassifiedError {
         }
 
         if let Some((rpc_code, code_override, conflict)) = classify_cause(cause) {
-            return classified(
+            let mut out = classified(
                 exit_class_for_rpc_code(rpc_code),
                 rpc_code,
                 code_override.unwrap_or(rpc_code.as_str()),
                 message,
                 conflict,
             );
+            if let Some(AssembleError::MissingMembers {
+                pool,
+                missing,
+                overridable,
+                ..
+            }) = cause.downcast_ref::<AssembleError>()
+            {
+                out.error.reason = Some("missing_members".to_string());
+                out.error.pool = Some(pool.clone());
+                out.error.missing_members = Some(missing.clone());
+                if *overridable {
+                    out.error.override_flag = Some("--allow-missing-disks".to_string());
+                } else {
+                    out.error.resolution = Some(MISSING_MEMBERS_HARD_RESOLUTION.to_string());
+                }
+            }
+            return out;
         }
     }
 
@@ -390,7 +427,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use ferraid_core::blockdev::DevError;
-    use ferraid_core::meta::{Guid, PayloadPartUuid};
+    use ferraid_core::meta::Guid;
     use ferraid_datapath::coordinator::{BootError, BootPhase};
 
     use super::*;
@@ -530,10 +567,6 @@ mod tests {
             RpcErrorCode::InvalidRequest
         );
         assert_eq!(
-            classify_error_code(&PoolSelectError::PoolMismatch("other".into()).into()),
-            RpcErrorCode::InvalidRequest
-        );
-        assert_eq!(
             classify_error_code(&PoolSelectError::Corrupt("bad".into()).into()),
             RpcErrorCode::InvalidState
         );
@@ -591,17 +624,53 @@ mod tests {
             classify_error_code(&AssembleError::NoConfigReplicas { detail: "0".into() }.into()),
             RpcErrorCode::NotFound
         );
-        assert_eq!(
-            classify_error_code(
-                &AssembleError::DegradedRequiresFlag {
-                    role: "data",
+        let missing_overridable = classify_error(
+            &AssembleError::MissingMembers {
+                pool: "tank".into(),
+                pool_guid: guid,
+                missing: vec![MissingMember {
                     label: "data-0".into(),
-                    part_uuid: PayloadPartUuid::try_new(guid).unwrap(),
-                    reason: "missing",
-                }
-                .into()
-            ),
-            RpcErrorCode::InvalidState
+                    role: ferraid_core::meta::MemberRole::Data,
+                    guid,
+                    state: ferraid_core::meta::MemberState::Ok,
+                    reason: "missing".into(),
+                }],
+                overridable: true,
+            }
+            .into(),
+        );
+        assert_eq!(missing_overridable.rpc_code, RpcErrorCode::InvalidState);
+        assert_eq!(
+            missing_overridable.error.reason.as_deref(),
+            Some("missing_members")
+        );
+        assert_eq!(missing_overridable.error.pool.as_deref(), Some("tank"));
+        assert_eq!(
+            missing_overridable.error.override_flag.as_deref(),
+            Some("--allow-missing-disks")
+        );
+        assert_eq!(missing_overridable.error.resolution, None);
+
+        let missing_hard = classify_error(
+            &AssembleError::MissingMembers {
+                pool: "tank".into(),
+                pool_guid: guid,
+                missing: vec![MissingMember {
+                    label: "parity-0".into(),
+                    role: ferraid_core::meta::MemberRole::Parity,
+                    guid,
+                    state: ferraid_core::meta::MemberState::Ok,
+                    reason: "missing".into(),
+                }],
+                overridable: false,
+            }
+            .into(),
+        );
+        assert_eq!(missing_hard.rpc_code, RpcErrorCode::InvalidState);
+        assert_eq!(missing_hard.error.override_flag, None);
+        assert_eq!(
+            missing_hard.error.resolution.as_deref(),
+            Some(MISSING_MEMBERS_HARD_RESOLUTION)
         );
 
         // PlanError

@@ -108,10 +108,11 @@ fn run_one_seed(seed: u64, ops: usize) {
     let make_opts = || {
         let mut opts = StartOptions::for_pool("cfuzz");
         opts.host_config_dir = Some(host_dir_for_boot.clone());
+        opts.scan = crate::disk::probe::ScanConfig::only_dir(fx._dir.path());
         opts
     };
 
-    let boot = spawn_with_options(disk_paths.to_vec(), make_opts()).unwrap();
+    let boot = spawn_with_options(make_opts()).unwrap();
     let _out = boot.waiter.wait().unwrap();
     let handle = boot.handle.clone();
 
@@ -435,7 +436,8 @@ fn run_one_seed(seed: u64, ops: usize) {
     let mut reboot_opts = StartOptions::for_pool("cfuzz");
     reboot_opts.host_config_dir = Some(reboot_host_dir);
     reboot_opts.allow_foreign = host2_sealed;
-    let reboot = spawn_with_options(disk_paths.to_vec(), reboot_opts).unwrap();
+    reboot_opts.scan = crate::disk::probe::ScanConfig::only_dir(fx._dir.path());
+    let reboot = spawn_with_options(reboot_opts).unwrap();
     let _out2 = reboot.waiter.wait().unwrap();
     assert_eq!(reboot.handle.status().unwrap().state, ArrayState::Healthy);
     verify_shadow(&reboot.handle, &shadows, &[0, 1]);
@@ -494,19 +496,13 @@ fn coordinator_unreconciled_fail_reattach_matrix() {
         let fx = create_gpt_fixture_sized("coord_unrec", "unrecfuzz", DISK_LEN, REGION_SIZE);
         let mut opts = StartOptions::for_pool("unrecfuzz");
         opts.host_config_dir = Some(fx.pools_dir.clone());
+        opts.scan = crate::disk::probe::ScanConfig::only_dir(fx._dir.path());
 
         let mut doorbell_buf = Box::new(0u64);
         let reactor = UringReactor::new(64).unwrap();
         let exe = Rc::new(smol::LocalExecutor::new());
         let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
-        let state = build_inprocess_coord_state(
-            &[fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
-            &opts,
-            &reactor,
-            &exe,
-            &channel,
-            &mut doorbell_buf,
-        );
+        let state = build_inprocess_coord_state(&opts, &reactor, &exe, &channel, &mut doorbell_buf);
 
         let (_, guid, _) = state.resolve(label).unwrap();
         let pu = PayloadPartUuid::try_new(guid).unwrap();
@@ -667,19 +663,14 @@ fn sim_coordinator_total_config_commit_failure() {
 
         let mut opts = StartOptions::for_pool("cfuzzh");
         opts.host_config_dir = Some(pools_dir.clone());
+        opts.scan = crate::disk::probe::ScanConfig::only_dir(dir.path());
 
         let mut doorbell_buf = Box::new(0u64);
         let reactor = UringReactor::new(64).unwrap();
         let exe = Rc::new(smol::LocalExecutor::new());
         let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
-        let boot_state = build_inprocess_coord_state(
-            &[d0.clone(), d1.clone(), p0.clone()],
-            &opts,
-            &reactor,
-            &exe,
-            &channel,
-            &mut doorbell_buf,
-        );
+        let boot_state =
+            build_inprocess_coord_state(&opts, &reactor, &exe, &channel, &mut doorbell_buf);
 
         // Swap the single host config replica to a sealable memfd carrying the
         // identical formatted config image so sealing induces true total commit failure.

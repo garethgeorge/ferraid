@@ -1110,11 +1110,8 @@ impl Drop for ArrayHandle {
 
 /// Assemble and start the array with full [`coordinator::StartOptions`].
 #[cfg(any(test, feature = "test-utils"))]
-pub fn start_array_with_options(
-    devices: &[PathBuf],
-    opts: coordinator::StartOptions,
-) -> Result<ArrayHandle> {
-    let boot = coordinator::spawn_with_options(devices.to_vec(), opts)?;
+pub fn start_array_with_options(opts: coordinator::StartOptions) -> Result<ArrayHandle> {
+    let boot = coordinator::spawn_with_options(opts)?;
     let outcome = match boot.waiter.wait() {
         Ok(o) => o,
         Err(e) => {
@@ -2111,11 +2108,13 @@ mod tests {
             }
         }
 
-        let (dir, ublk_path, ctx, devs, pools_dir, _pool_guid) = setup_mock_ublk_pool("ublkpool");
+        let (dir, ublk_path, ctx, _devs, pools_dir, _pool_guid) = setup_mock_ublk_pool("ublkpool");
+        let scan_dir = dir.path().to_path_buf();
         let boot_coord = || {
             let mut opts = StartOptions::for_pool("ublkpool");
             opts.host_config_dir = Some(pools_dir.clone());
-            let boot = spawn_with_options(devs.clone(), opts).unwrap();
+            opts.scan = crate::disk::probe::ScanConfig::only_dir(&scan_dir);
+            let boot = spawn_with_options(opts).unwrap();
             let outcome = boot.waiter.wait().unwrap();
             (boot, outcome)
         };
@@ -2486,10 +2485,11 @@ mod tests {
     fn array_handle_wait_rebuild_rejects_idle_after_earlier_completed_rebuild() {
         use crate::coordinator::{StartOptions, spawn_with_options};
 
-        let (_dir, _ublk_path, _ctx, devs, pools_dir, _pool_guid) = setup_mock_ublk_pool("waitreb");
+        let (dir, _ublk_path, _ctx, _devs, pools_dir, _pool_guid) = setup_mock_ublk_pool("waitreb");
         let mut opts = StartOptions::for_pool("waitreb");
         opts.host_config_dir = Some(pools_dir);
-        let boot = spawn_with_options(devs, opts).unwrap();
+        opts.scan = crate::disk::probe::ScanConfig::only_dir(dir.path());
+        let boot = spawn_with_options(opts).unwrap();
         let boot_id = boot.boot_id;
         let outcome = boot.waiter.wait().unwrap();
         let handle =
@@ -2663,13 +2663,14 @@ mod tests {
     fn user_recovery_unavailable_removes_ublk_json_clears_active_path_and_warns() {
         use crate::coordinator::{StartOptions, spawn_with_options};
 
-        let (_dir, ublk_path, ctx, devs, pools_dir, _pool_guid) = setup_mock_ublk_pool("norecover");
+        let (dir, ublk_path, ctx, _devs, pools_dir, _pool_guid) = setup_mock_ublk_pool("norecover");
         let mock = MockUblkKernel::new();
         mock.set_user_recovery_unavailable(true);
 
         let mut opts = StartOptions::for_pool("norecover");
         opts.host_config_dir = Some(pools_dir);
-        let boot = spawn_with_options(devs, opts).unwrap();
+        opts.scan = crate::disk::probe::ScanConfig::only_dir(dir.path());
+        let boot = spawn_with_options(opts).unwrap();
         let outcome = boot.waiter.wait().unwrap();
         let handle = attach_or_recover_vdevs_with_backend(boot, outcome, Some(ctx), mock).unwrap();
 
@@ -2697,11 +2698,12 @@ mod tests {
         use crate::coordinator::{StartOptions, spawn_with_options};
         use crate::disk::pool_lock::PoolLockGuard;
 
-        let (dir, ublk_path, ctx, devs, pools_dir, pool_guid) = setup_mock_ublk_pool("forcedel");
+        let (dir, ublk_path, ctx, _devs, pools_dir, pool_guid) = setup_mock_ublk_pool("forcedel");
         let mock = MockUblkKernel::new();
         let mut opts = StartOptions::for_pool("forcedel");
         opts.host_config_dir = Some(pools_dir);
-        let boot = spawn_with_options(devs, opts).unwrap();
+        opts.scan = crate::disk::probe::ScanConfig::only_dir(dir.path());
+        let boot = spawn_with_options(opts).unwrap();
         let outcome = boot.waiter.wait().unwrap();
         let handle =
             attach_or_recover_vdevs_with_backend(boot, outcome, Some(ctx), mock.clone()).unwrap();

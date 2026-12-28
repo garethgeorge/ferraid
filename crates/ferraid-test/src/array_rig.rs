@@ -1,8 +1,8 @@
 //! Array conformance test rig: build a complete, throwaway ferraid pool under
 //! `/var/tmp` (backing files carrying their own on-disk identity), format it
 //! with [`pool_create::format_pool_with_options`], and start/stop it through
-//! [`array_target::start_array_with_options`] with an explicit device list — exactly what
-//! `ferraid pool create <pool>` / `ferraid up <pool> --foreground --device ...`
+//! [`array_target::start_array_with_options`] with [`ScanConfig`] — exactly what
+//! `ferraid pool create <pool>` / `ferraid up <pool> --foreground --scan-dir ...`
 //! do. Rig pools are always named "rig".
 //!
 //! The rig owns its scratch directory: backing files survive an intentional
@@ -19,6 +19,7 @@ use ferraid_core::layout::align_up;
 use ferraid_core::meta::{ConfigPlacement, DEFAULT_IO_ALIGN, Guid};
 use ferraid_datapath::coordinator::StartOptions;
 use ferraid_datapath::disk::gpt::DEFAULT_META_PARTITION_BYTES;
+use ferraid_datapath::disk::probe::ScanConfig;
 use ferraid_datapath::ublk::array_target::{self, ArrayHandle};
 
 /// Region size for rig arrays. `DEFAULT_REGION_SIZE` is 1 GiB; 64 MiB keeps
@@ -155,15 +156,23 @@ impl ArrayRig {
         Self::create(&sizes, parity_count)
     }
 
-    /// Every member device path, data disks then parity disks — what
-    /// `ferraid up rig --foreground --device ...` (and [`start`](Self::start))
-    /// consume.
+    /// Every member device path, data disks then parity disks.
     pub fn device_paths(&self) -> Vec<PathBuf> {
         self.data_paths
             .iter()
             .chain(self.parity_paths.iter())
             .cloned()
             .collect()
+    }
+
+    /// Directory containing all rig member images (for `--scan-dir`).
+    pub fn scan_dir(&self) -> &Path {
+        self._dir.path()
+    }
+
+    /// Isolated [`ScanConfig`] covering only this rig's scratch directory.
+    pub fn scan_config(&self) -> ScanConfig {
+        ScanConfig::only_dir(self._dir.path())
     }
 
     /// Per-rig isolated host config store directory (`<scratch>/pools`).
@@ -175,16 +184,17 @@ impl ArrayRig {
     /// The returned [`ArrayHandle`]'s `stop` performs a clean shutdown; its
     /// `Drop` tears the ublk devices down regardless.
     pub fn start(&self) -> Result<ArrayHandle> {
-        self.start_with_devices(&self.device_paths())
+        self.start_with_scan(self.scan_config())
     }
 
-    /// Assemble and start the array in-process over a caller-chosen device
-    /// list (e.g. after swapping in a spare or omitting a failed disk) using
-    /// this rig's isolated `host_config_dir`.
-    pub fn start_with_devices(&self, devices: &[PathBuf]) -> Result<ArrayHandle> {
+    /// Assemble and start the array in-process using a caller-chosen
+    /// [`ScanConfig`] (e.g. an `AttachedSet` omitting a disk) and this rig's
+    /// isolated `host_config_dir`.
+    pub fn start_with_scan(&self, scan: ScanConfig) -> Result<ArrayHandle> {
         let mut opts = StartOptions::for_pool("rig");
         opts.host_config_dir = Some(self.host_config_dir.clone());
-        array_target::start_array_with_options(devices, opts)
+        opts.scan = scan;
+        array_target::start_array_with_options(opts)
     }
 
     /// Standardized runtime directory (`--run-dir`) for child-daemon runs.

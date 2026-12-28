@@ -4,7 +4,9 @@ use super::*;
 use crate::admin::pool_create::{
     CreateOptions, DataInitMode, FormatReport, format_pool_with_options,
 };
-use crate::test_support::{make_disk, make_gpt_disk, stamp_xfs_magic, tempdir, write_test_gpt_p1};
+use crate::test_support::{
+    AttachedSet, make_disk, make_gpt_disk, stamp_xfs_magic, tempdir, write_test_gpt_p1,
+};
 use ferraid_core::config_store::read_best;
 use ferraid_core::config_store::{ConfigMirror, ReplicaId};
 use ferraid_core::format::config_page::{SlotInspectStatus, inspect_config_device};
@@ -13,12 +15,14 @@ use ferraid_core::meta::{
     ConfigPlacement, MemberMeta, MemberRole, MemberState, PartUuid, PoolGuid, PoolName,
 };
 use ferraid_core::parity::DataSlot;
+use ferraid_datapath::disk::assemble::AssembleError;
 use ferraid_datapath::disk::device::{ReadWrite, open_exclusive_backing};
 use ferraid_datapath::disk::host_config::pool_intent_path;
 use ferraid_datapath::disk::host_config::{
     CONFIG_IMG_FILENAME, host_config_path, read_verified_config_img,
 };
 use ferraid_datapath::disk::member_format::{find_member_gpt_layout, open_parity_intent};
+use ferraid_datapath::disk::probe::ScanConfig;
 use ferraid_datapath::disk::rebuild_state::rebuild_state_path;
 use ferraid_datapath::disk::select::{PoolLocality, classify_pool_locality};
 use sha2::{Digest, Sha256};
@@ -112,9 +116,10 @@ fn remove_parity_marks_remaining_parity_all_dirty() {
         assert!(intent.was_clean_shutdown());
     }
 
+    let scan = ScanConfig::only_dir(dir.path());
     let rep = remove_disk_with_wipe(
         "tank",
-        &[d0.clone(), d1.clone(), p0.clone(), p1.clone()],
+        &scan,
         "parity-1",
         true,
         &RemoveOptions {
@@ -169,13 +174,9 @@ fn remove_with_second_absent_failed_data_member_does_not_panic() {
         &pools_dir,
     );
 
+    let all_scan = ScanConfig::only_dir(dir.path());
     {
-        let mut lp = open_pool_in(
-            "tank",
-            &[d0.clone(), d1.clone(), d2.clone(), p0.clone(), p1.clone()],
-            Some(&pools_dir),
-        )
-        .unwrap();
+        let mut lp = open_pool_in("tank", &all_scan, Some(&pools_dir)).unwrap();
         sync_and_commit_offline_update(&mut lp, None, Vec::new(), "mark d1+d2 failed", |m| {
             for mm in &mut m.members {
                 let lbl = mm.label();
@@ -187,9 +188,10 @@ fn remove_with_second_absent_failed_data_member_does_not_panic() {
         .unwrap();
     }
 
+    let attached = AttachedSet::new(&[&d0, &p0, &p1]);
     let rep = remove_disk_with_options(
         "tank",
-        &[d0.clone(), p0.clone(), p1.clone()],
+        &attached.scan(),
         "data-1",
         &RemoveOptions {
             host_config_dir: Some(pools_dir.clone()),
@@ -201,7 +203,7 @@ fn remove_with_second_absent_failed_data_member_does_not_panic() {
     assert_eq!(rep.removed.label(), "data-1");
     assert!(rep.parity_resync);
 
-    let lp = open_pool_in("tank", &[d0, p0, p1], Some(&pools_dir)).unwrap();
+    let lp = open_pool_in("tank", &attached.scan(), Some(&pools_dir)).unwrap();
     let labels: Vec<String> = lp.meta.members.iter().map(MemberMeta::label).collect();
     assert_eq!(labels, vec!["data-0", "data-2", "parity-0", "parity-1"]);
 }
@@ -223,13 +225,9 @@ fn open_pool_skips_roll_forward_on_failed_disk() {
         &pools_dir,
     );
 
+    let scan = ScanConfig::only_dir(dir.path());
     {
-        let mut lp = open_pool_in(
-            "tank",
-            &[d0.clone(), d1.clone(), p0.clone()],
-            Some(&pools_dir),
-        )
-        .unwrap();
+        let mut lp = open_pool_in("tank", &scan, Some(&pools_dir)).unwrap();
         let d1_guid = lp
             .meta
             .members
@@ -254,7 +252,7 @@ fn open_pool_skips_roll_forward_on_failed_disk() {
         assert_eq!(seq, 2);
     }
 
-    let lp = open_pool_in("tank", &[d0, d1.clone(), p0], Some(&pools_dir)).unwrap();
+    let lp = open_pool_in("tank", &scan, Some(&pools_dir)).unwrap();
     assert_eq!(lp.seqno, 2);
     drop(lp);
 
@@ -288,24 +286,23 @@ fn add_data_disks_rejects_duplicate_paths() {
         &pools_dir,
     );
 
+    let scan = ScanConfig::only_dir(dir.path());
     let opts = AddOptions {
         host_config_dir: Some(pools_dir),
         run_dir: Some(dir.path().join("run")),
         ..Default::default()
     };
-    let err =
-        add_data_disks_with_options("tank", &[d0.clone(), p0.clone()], &[d1.clone(), d1], &opts)
-            .err()
-            .expect("duplicate new_data must fail");
+    let err = add_data_disks_with_options("tank", &scan, &[d1.clone(), d1], &opts)
+        .err()
+        .expect("duplicate new_data must fail");
     assert!(
         format!("{err:#}").contains("duplicate device"),
         "got: {err:#}"
     );
 
-    let err =
-        add_data_disks_with_options("tank", &[d0.clone(), p0], std::slice::from_ref(&d0), &opts)
-            .err()
-            .expect("existing member as new_data must fail");
+    let err = add_data_disks_with_options("tank", &scan, std::slice::from_ref(&d0), &opts)
+        .err()
+        .expect("existing member as new_data must fail");
     assert!(
         format!("{err:#}").contains("duplicate device"),
         "got: {err:#}"
@@ -333,11 +330,12 @@ fn import_pool_recovers_from_data_only_and_handles_assume_clean() {
         &orig_host,
     );
 
+    let scan = ScanConfig::only_dir(dir.path());
     assert_eq!(
         classify_pool_locality(created.array_guid, Some(&new_host_clean)),
         PoolLocality::Foreign
     );
-    let foreign_err = open_pool_in("nomad", &[d0.clone(), p0.clone()], Some(&new_host_clean))
+    let foreign_err = open_pool_in("nomad", &scan, Some(&new_host_clean))
         .err()
         .expect("opening unimported foreign pool must fail");
     assert_eq!(
@@ -347,8 +345,8 @@ fn import_pool_recovers_from_data_only_and_handles_assume_clean() {
     );
     assert!(
         matches!(
-            foreign_err.downcast_ref::<ferraid_datapath::disk::assemble::AssembleError>(),
-            Some(ferraid_datapath::disk::assemble::AssembleError::ForeignPool { pool_guid, .. })
+            foreign_err.downcast_ref::<AssembleError>(),
+            Some(AssembleError::ForeignPool { pool_guid, .. })
                 if *pool_guid == created.array_guid
         ),
         "expected AssembleError::ForeignPool, got: {foreign_err:#}"
@@ -358,8 +356,8 @@ fn import_pool_recovers_from_data_only_and_handles_assume_clean() {
     // 1. Import with `--trust-existing-parity` onto `new_host_clean`.
     let rep_clean = import_pool(
         "nomad",
-        &[d0.clone(), p0.clone()],
-        None,
+        &scan,
+        false,
         true,
         Some(&new_host_clean),
         Some(&run_dir),
@@ -377,8 +375,8 @@ fn import_pool_recovers_from_data_only_and_handles_assume_clean() {
     // 2. Default import onto `new_host_default`: bumps parity_epoch 0 -> 1.
     let rep_def = import_pool(
         "nomad",
-        &[d0.clone(), p0],
-        None,
+        &scan,
+        false,
         false,
         Some(&new_host_default),
         Some(&run_dir),
@@ -389,11 +387,33 @@ fn import_pool_recovers_from_data_only_and_handles_assume_clean() {
     let env_def = read_verified_config_img(&rep_def.config_path).unwrap();
     assert_eq!(env_def.meta.members[1].parity_epoch(), 1);
 
-    // 3. Import from DATA DISK ALONE (parity lost + no host config)!
+    // 3. Import from DATA DISK ALONE (parity lost + no host config):
+    //    fails closed without `--allow-missing-disks`, succeeds with it!
+    let data_only = AttachedSet::new(&[&d0]);
+    let missing_err = import_pool(
+        "nomad",
+        &data_only.scan(),
+        false,
+        false,
+        Some(&data_only_host),
+        Some(&run_dir),
+    )
+    .expect_err("import with missing Ok parity must fail without --allow-missing-disks");
+    assert!(
+        matches!(
+            missing_err.downcast_ref::<AssembleError>(),
+            Some(AssembleError::MissingMembers {
+                missing,
+                overridable: true,
+                ..
+            }) if missing.len() == 1 && missing[0].label == "parity-0"
+        ),
+        "expected MissingMembers(parity-0, overridable=true), got: {missing_err:#}"
+    );
     let rep_data = import_pool(
         "nomad",
-        std::slice::from_ref(&d0),
-        None,
+        &data_only.scan(),
+        true,
         false,
         Some(&data_only_host),
         Some(&run_dir),
@@ -435,8 +455,10 @@ fn rebind_disks_updates_part_uuid_and_rejects_undersized_target() {
     .unwrap();
 
     let run_dir = dir.path().join("run");
+    let scan = ScanConfig::only_dir(dir.path());
     let err = rebind_disks(
         "hostrebind",
+        &scan,
         &[("data-0".into(), d0_tiny)],
         Some(&pools_dir),
         false,
@@ -447,6 +469,7 @@ fn rebind_disks_updates_part_uuid_and_rejects_undersized_target() {
 
     let rep = rebind_disks(
         "hostrebind",
+        &scan,
         &[("data-0".into(), d0_moved.clone())],
         Some(&pools_dir),
         false,
@@ -458,7 +481,7 @@ fn rebind_disks_updates_part_uuid_and_rejects_undersized_target() {
     assert_eq!(rep.rebound[0].0, "data-0");
     assert_eq!(rep.rebound[0].1.to_string(), moved_p1_uuid);
 
-    let lp = open_pool_in("hostrebind", &[d0_moved, p0], Some(&pools_dir)).unwrap();
+    let lp = open_pool_in("hostrebind", &scan, Some(&pools_dir)).unwrap();
     assert_eq!(lp.meta.members[0].part_uuid.to_string(), moved_p1_uuid);
 }
 
@@ -498,9 +521,10 @@ fn gpt_add_adopt_is_zero_touch_fresh_joins_p2_and_host_remove_cleans_intent() {
     .unwrap();
 
     let run_dir = dir.path().join("run");
+    let scan = ScanConfig::only_dir(dir.path());
     let add_rep = add_data_disks_with_options(
         "gptgrow",
-        &[d0.clone(), p0.clone()],
+        &scan,
         std::slice::from_ref(&d1),
         &AddOptions {
             data_init: DataInitMode::Adopt,
@@ -527,7 +551,7 @@ fn gpt_add_adopt_is_zero_touch_fresh_joins_p2_and_host_remove_cleans_intent() {
     // Fresh add of d2 under OnDisk formats Partition 2 and joins ConfigMirror at seqno 3!
     let add_rep2 = add_data_disks_with_options(
         "gptgrow",
-        &[d0, d1, p0],
+        &scan,
         std::slice::from_ref(&d2),
         &AddOptions {
             data_init: DataInitMode::Fresh,
@@ -595,7 +619,7 @@ fn gpt_add_adopt_is_zero_touch_fresh_joins_p2_and_host_remove_cleans_intent() {
 
     let rm_rep = remove_disk_with_options(
         "hostrm",
-        &[od0, op0, op1],
+        &scan,
         "parity-1",
         &RemoveOptions {
             host_config_dir: Some(pools_dir),
@@ -629,15 +653,13 @@ fn gpt_import_boot_resync_semantics() {
         &orig_host,
     );
 
+    let scan = ScanConfig::only_dir(dir.path());
     // Boot once on orig_host and settle cleanly so parity-0's IntentLog is CLEAN at epoch 0.
     {
         let mut start_opts = ferraid_datapath::coordinator::StartOptions::for_pool("traveler");
         start_opts.host_config_dir = Some(dir.path().join("orig_host"));
-        let boot = ferraid_datapath::coordinator::spawn_with_options(
-            vec![d0.clone(), p0.clone()],
-            start_opts,
-        )
-        .unwrap();
+        start_opts.scan = scan.clone();
+        let boot = ferraid_datapath::coordinator::spawn_with_options(start_opts).unwrap();
         let o = boot.waiter.wait().unwrap();
         assert!(!o.was_clean);
         boot.handle.settle().unwrap();
@@ -649,8 +671,8 @@ fn gpt_import_boot_resync_semantics() {
     // Import with `--trust-existing-parity` onto `clean_host`: next boot is CLEAN.
     let rep_clean = import_pool(
         "traveler",
-        &[d0.clone(), p0.clone()],
-        None,
+        &scan,
+        false,
         true,
         Some(&clean_host),
         Some(&run_dir),
@@ -660,11 +682,8 @@ fn gpt_import_boot_resync_semantics() {
     {
         let mut start_opts = ferraid_datapath::coordinator::StartOptions::for_pool("traveler");
         start_opts.host_config_dir = Some(clean_host);
-        let boot = ferraid_datapath::coordinator::spawn_with_options(
-            vec![d0.clone(), p0.clone()],
-            start_opts,
-        )
-        .unwrap();
+        start_opts.scan = scan.clone();
+        let boot = ferraid_datapath::coordinator::spawn_with_options(start_opts).unwrap();
         let o = boot.waiter.wait().unwrap();
         assert!(o.was_clean);
         assert_eq!(o.recovered_regions, 0);
@@ -676,8 +695,8 @@ fn gpt_import_boot_resync_semantics() {
     // Default import onto `fenced_host`: bumps parity_epoch 0 -> 1 -> FULL resync.
     let rep_fenced = import_pool(
         "traveler",
-        &[d0.clone(), p0.clone()],
-        None,
+        &scan,
+        false,
         false,
         Some(&fenced_host),
         Some(&run_dir),
@@ -687,8 +706,8 @@ fn gpt_import_boot_resync_semantics() {
     {
         let mut start_opts = ferraid_datapath::coordinator::StartOptions::for_pool("traveler");
         start_opts.host_config_dir = Some(fenced_host);
-        let boot =
-            ferraid_datapath::coordinator::spawn_with_options(vec![d0, p0], start_opts).unwrap();
+        start_opts.scan = scan;
+        let boot = ferraid_datapath::coordinator::spawn_with_options(start_opts).unwrap();
         let o = boot.waiter.wait().unwrap();
         assert!(!o.was_clean && o.recovered_regions == created.regions_to_sync);
         boot.handle.settle().unwrap();
@@ -743,10 +762,11 @@ fn host_placement_add_data_disks_adopt_fresh_and_raw_refusal() {
     .unwrap();
 
     let run_dir = dir.path().join("run");
+    let scan = ScanConfig::only_dir(dir.path());
     // 1. Add d1_gpt with DataInitMode::Adopt (zero writes to existing GPT disk).
     let rep1 = add_data_disks_with_options(
         "hostgrow",
-        &[d0.clone(), p0.clone()],
+        &scan,
         std::slice::from_ref(&d1_gpt),
         &AddOptions {
             data_init: DataInitMode::Adopt,
@@ -783,7 +803,7 @@ fn host_placement_add_data_disks_adopt_fresh_and_raw_refusal() {
     // 2. Add blank d2_fresh with DataInitMode::Fresh -> formats GPT P1 ONLY (no P2).
     let rep2 = add_data_disks_with_options(
         "hostgrow",
-        &[d0.clone(), d1_gpt.clone(), p0.clone()],
+        &scan,
         std::slice::from_ref(&d2_fresh),
         &AddOptions {
             data_init: DataInitMode::Fresh,
@@ -803,7 +823,7 @@ fn host_placement_add_data_disks_adopt_fresh_and_raw_refusal() {
     // 3. Adding an unpartitioned raw disk with Adopt is refused cleanly.
     let err_raw = add_data_disks_with_options(
         "hostgrow",
-        &[d0.clone(), d1_gpt.clone(), d2_fresh.clone(), p0.clone()],
+        &scan,
         std::slice::from_ref(&d3_raw),
         &AddOptions {
             data_init: DataInitMode::Adopt,
@@ -839,7 +859,7 @@ fn host_placement_add_data_disks_adopt_fresh_and_raw_refusal() {
     assert!(!intent.was_clean_shutdown());
     assert_eq!(intent.dirty_regions().len() as u64, rep2.regions_to_sync);
 
-    let lp = open_pool_in("hostgrow", &[d0, d1_gpt, d2_fresh, p0], Some(&pools_dir)).unwrap();
+    let lp = open_pool_in("hostgrow", &scan, Some(&pools_dir)).unwrap();
     assert_eq!(lp.seqno, 3);
     assert_eq!(lp.disks.len(), 4);
 }
@@ -870,9 +890,10 @@ fn host_add_data_disks_refuses_undersized_parity() {
     )
     .unwrap();
 
+    let scan = ScanConfig::only_dir(dir.path());
     let err = add_data_disks_with_options(
         "hostsmallp",
-        &[d0, p0],
+        &scan,
         std::slice::from_ref(&d_big),
         &AddOptions {
             data_init: DataInitMode::Adopt,
@@ -963,9 +984,10 @@ fn remove_wipe_handles_absent_precommit_and_non_config_stale_header() {
     // 1. Absent member with `--wipe-metadata` fails pre-commit without bumping seqno.
     let cfg_path = host_config_path(&pools_dir.join(created.array_guid.to_hex()));
     let seq_before = read_verified_config_img(&cfg_path).unwrap().seqno;
+    let without_p1 = AttachedSet::new(&[&d0, &p0]);
     let err_absent = remove_disk_with_wipe(
         "hostwipe",
-        &[d0.clone(), p0.clone()], // p1 omitted
+        &without_p1.scan(),
         "parity-1",
         true,
         &RemoveOptions {
@@ -1033,9 +1055,10 @@ fn remove_wipe_handles_absent_precommit_and_non_config_stale_header() {
         );
         smol::block_on(IntentLog::create(p1_slice, ip)).unwrap();
     }
+    let full_scan = ScanConfig::only_dir(dir.path());
     let rep = remove_disk_with_wipe(
         "hostwipe",
-        &[d0, p0, p1.clone()],
+        &full_scan,
         "parity-1",
         true,
         &RemoveOptions {
@@ -1186,13 +1209,10 @@ fn remove_wipe_isolates_shared_disk_sibling_intent_and_p2() {
         ))
         .unwrap();
 
-        let mut foreign_meta = open_pool_in(
-            "sharedwipe",
-            &[d0.clone(), p0.clone(), p1.clone()],
-            Some(&pools_dir),
-        )
-        .unwrap()
-        .meta;
+        let scan = ScanConfig::only_dir(dir.path());
+        let mut foreign_meta = open_pool_in("sharedwipe", &scan, Some(&pools_dir))
+            .unwrap()
+            .meta;
         foreign_meta.array_guid = PoolGuid::try_from(Guid([0xEE; 16])).unwrap();
         foreign_meta.array_name = PoolName::new("otherpool").unwrap();
         smol::block_on(ConfigMirror::format(
@@ -1205,12 +1225,7 @@ fn remove_wipe_isolates_shared_disk_sibling_intent_and_p2() {
         .unwrap();
 
         // Record both dedicated intent UUIDs in the pool config.
-        let mut lp = open_pool_in(
-            "sharedwipe",
-            &[d0.clone(), p0.clone(), p1.clone()],
-            Some(&pools_dir),
-        )
-        .unwrap();
+        let mut lp = open_pool_in("sharedwipe", &scan, Some(&pools_dir)).unwrap();
         sync_and_commit_offline_update(&mut lp, None, Vec::new(), "attach intents", |m| {
             for mm in &mut m.members {
                 if mm.part_uuid.as_guid() == p0_guid
@@ -1236,8 +1251,7 @@ fn remove_wipe_isolates_shared_disk_sibling_intent_and_p2() {
     }
 
     // First verify the low-level slice wiper isolates sibling intent AND a
-    // foreign pool's P2 on the same shared disk (open_pool_locked itself
-    // fails closed on explicit mixed-pool device lists via reject_other_disk_pools).
+    // foreign pool's P2 on the same shared disk.
     {
         let lock = ferraid_datapath::disk::device::open_exclusive_backing::<
             ferraid_datapath::disk::device::ReadWrite,
@@ -1339,9 +1353,10 @@ fn remove_wipe_isolates_shared_disk_sibling_intent_and_p2() {
         .unwrap();
     }
 
+    let scan = ScanConfig::only_dir(dir.path());
     let rep = remove_disk_with_wipe(
         "sharedwipe",
-        &[d0, p0, p1, shared.clone()],
+        &scan,
         "parity-1",
         true,
         &RemoveOptions {
@@ -1413,16 +1428,10 @@ fn import_local_stale_intent_rename_collision_and_rebind_dup_uuid() {
     )
     .unwrap();
 
+    let scan = ScanConfig::only_dir(dir.path());
     // P2-D10: re-importing an already-local pool is rejected.
-    let err_local = import_pool(
-        "alpha",
-        &[d0.clone(), p0.clone()],
-        None,
-        false,
-        Some(&pools_a),
-        Some(&run_dir),
-    )
-    .expect_err("re-importing local pool must fail");
+    let err_local = import_pool("alpha", &scan, false, false, Some(&pools_a), Some(&run_dir))
+        .expect_err("re-importing local pool must fail");
     assert!(
         format!("{err_local:#}").contains("already local"),
         "got: {err_local:#}"
@@ -1446,15 +1455,7 @@ fn import_local_stale_intent_rename_collision_and_rebind_dup_uuid() {
         smol::block_on(log.mark_dirty(0..1)).unwrap();
         assert!(!log.was_clean_shutdown());
     }
-    let imp = import_pool(
-        "alpha",
-        &[d0.clone(), p0.clone()],
-        None,
-        true,
-        Some(&pools_b),
-        Some(&run_dir),
-    )
-    .unwrap();
+    let imp = import_pool("alpha", &scan, false, true, Some(&pools_b), Some(&run_dir)).unwrap();
     assert_eq!(imp.epochs_bumped, 0);
     let idev = FileDev::open(&stale_ipath, false).unwrap();
     let reopened_intent =
@@ -1485,14 +1486,8 @@ fn import_local_stale_intent_rename_collision_and_rebind_dup_uuid() {
     .unwrap();
 
     // P2-D11: renaming `beta` -> `alpha` collides with existing local pool `alpha`.
-    let err_rename = rename_pool_offline(
-        "beta",
-        "alpha",
-        &[d1_host.clone(), p0_host.clone()],
-        Some(&pools_a),
-        Some(&run_dir),
-    )
-    .expect_err("rename collision must fail");
+    let err_rename = rename_pool_offline("beta", "alpha", &scan, Some(&pools_a), Some(&run_dir))
+        .expect_err("rename collision must fail");
     assert!(
         format!("{err_rename:#}").contains("already uses that name"),
         "got: {err_rename:#}"
@@ -1502,9 +1497,9 @@ fn import_local_stale_intent_rename_collision_and_rebind_dup_uuid() {
     // GPT `part_uuid` violates global UUID uniqueness and fails `preview.validate()`.
     let d0_alt_dup = dir.path().join("d0_alt_dup.img");
     std::fs::copy(&d0_alt, &d0_alt_dup).unwrap();
-    let err_dup_uuid = rebind_disks_with_devices(
+    let err_dup_uuid = rebind_disks(
         "beta",
-        &[d1_host, p0_host],
+        &scan,
         &[("data-0".into(), d0_alt), ("parity-0".into(), d0_alt_dup)],
         Some(&pools_a),
         true,
@@ -1551,10 +1546,11 @@ fn rebind_parity_role_and_import_epoch_overflow_propagate() {
     )
     .unwrap();
 
+    let scan = ScanConfig::only_dir(dir.path());
     // P2-D12: `TargetRole::Parity` refuses unforced foreign XFS target (unlike DataAdd+adopt).
-    let err_xfs = rebind_disks_with_devices(
+    let err_xfs = rebind_disks(
         "parrebind",
-        &[d0.clone(), p0.clone()],
+        &scan,
         &[("parity-0".into(), p0_xfs)],
         Some(&pools_a),
         false,
@@ -1567,9 +1563,9 @@ fn rebind_parity_role_and_import_epoch_overflow_propagate() {
     );
 
     // With `force = true`, parity rebind succeeds.
-    let rep = rebind_disks_with_devices(
+    let rep = rebind_disks(
         "parrebind",
-        &[d0, p0],
+        &scan,
         &[("parity-0".into(), p0_new)],
         Some(&pools_a),
         true,
@@ -1597,7 +1593,7 @@ fn rebind_parity_role_and_import_epoch_overflow_propagate() {
     )
     .unwrap();
     {
-        let mut lp = open_pool_in("epochmax", &[id0.clone(), ip0.clone()], Some(&pools_a)).unwrap();
+        let mut lp = open_pool_in("epochmax", &scan, Some(&pools_a)).unwrap();
         sync_and_commit_offline_update(&mut lp, None, Vec::new(), "max epoch", |m| {
             for mm in &mut m.members {
                 if let ferraid_core::meta::MemberRoleSpec::Parity { parity_epoch, .. } =
@@ -1611,8 +1607,8 @@ fn rebind_parity_role_and_import_epoch_overflow_propagate() {
     }
     let err_ov = import_pool(
         "epochmax",
-        &[id0, ip0],
-        None,
+        &scan,
+        false,
         false,
         Some(&pools_b),
         Some(&run_dir),
@@ -1679,9 +1675,10 @@ fn remove_post_commit_wipe_error_preserves_report_and_runs_cleanup() {
     ferraid_datapath::disk::rebuild_state::write_rebuild_state(&rstate_path, &rstate).unwrap();
     assert!(rstate_path.exists());
 
+    let scan = ScanConfig::only_dir(dir.path());
     let rep = remove_disk_inner_with_wiper(
         "wiperr",
-        &[d0, p0, p1.clone()],
+        &scan,
         "parity-1",
         true,
         &RemoveOptions {
@@ -1870,9 +1867,10 @@ fn add_with_unwritable_intent_dir_leaves_new_disk_untouched() {
     let blocked_intent = dir.path().join("blocked_intent");
     std::fs::write(&blocked_intent, b"not-a-dir").unwrap();
 
+    let scan = ScanConfig::only_dir(dir.path());
     let add_err = add_data_disks_with_options(
         "addstage",
-        &[d0, p0],
+        &scan,
         std::slice::from_ref(&d1_new),
         &AddOptions {
             data_init: DataInitMode::Fresh,
@@ -1943,11 +1941,12 @@ fn wipe_verifies_confirm_before_locking_and_import_rolls_back_on_error() {
     drop(_pool_lock);
     drop(_dev_lock);
 
+    let scan = ScanConfig::only_dir(dir.path());
     // Import with unwritable host config dir fails cleanly before committing.
     let err_imp = import_pool(
         "lockord",
-        &[d0.clone(), p0.clone()],
-        None,
+        &scan,
+        false,
         false,
         Some(&pools_bad),
         Some(&run_dir),
@@ -1971,8 +1970,8 @@ fn wipe_verifies_confirm_before_locking_and_import_rolls_back_on_error() {
     std::fs::create_dir_all(&blocking_intent).unwrap();
     let err_clean = import_pool(
         "lockord",
-        &[d0, p0],
-        None,
+        &scan,
+        false,
         true,
         Some(&pools_ok),
         Some(&run_dir),
@@ -2020,11 +2019,11 @@ fn offline_rename_op_rejects_stale_seqno_under_pool_lock() {
         &host_dir,
     );
 
-    let devs = vec![d0.clone(), p0.clone()];
+    let scan = ScanConfig::only_dir(dir.path());
     let op = RenamePoolOp {
         target: LocalPoolTarget {
             pool: "caspool",
-            member_devices: &devs,
+            scan: &scan,
             host_config_dir: Some(&host_dir),
             run_dir: Some(&run_dir),
         },
@@ -2034,7 +2033,7 @@ fn offline_rename_op_rejects_stale_seqno_under_pool_lock() {
     assert_eq!(plan.config_seqno, 1);
 
     // Concurrent offline mutation bumps seqno 1 -> 2 before our rename acquires PoolLockGuard.
-    recover_pool_offline("caspool", &devs, Some(&host_dir), Some(&run_dir)).unwrap();
+    recover_pool_offline("caspool", &scan, false, Some(&host_dir), Some(&run_dir)).unwrap();
 
     let err = op.apply(Some(&plan)).unwrap_err();
     assert!(
@@ -2047,7 +2046,7 @@ fn offline_rename_op_rejects_stale_seqno_under_pool_lock() {
     assert_eq!(classify_error(&err).exit_class, ExitClass::Conflict);
 
     // Pool name remained unchanged (`caspool`) at seqno 2.
-    let lp = open_pool_in("caspool", &devs, Some(&host_dir)).unwrap();
+    let lp = open_pool_in("caspool", &scan, Some(&host_dir)).unwrap();
     assert_eq!(lp.meta.array_name, "caspool");
     assert_eq!(lp.seqno, 2);
 }
@@ -2069,6 +2068,7 @@ fn offline_mutations_refuse_orphaned_ublk_json_with_conflict() {
         std::fs::create_dir_all(d).unwrap();
     }
 
+    let scan = ScanConfig::only_dir(dir.path());
     // Pool A (`ConfigPlacement::OnDisk`, 1 data + 2 parity) covers add, remove,
     // rename, recover, wipe, and foreign import.
     let a_d0 = dir.path().join("a_d0.img");
@@ -2091,7 +2091,6 @@ fn offline_mutations_refuse_orphaned_ublk_json_with_conflict() {
         },
     )
     .unwrap();
-    let a_devs = vec![a_d0.clone(), a_p0.clone(), a_p1.clone()];
 
     // Pool B (`ConfigPlacement::Host`, 1 data + 1 parity) covers rebind_disks.
     let b_d0 = dir.path().join("b_d0.img");
@@ -2115,7 +2114,6 @@ fn offline_mutations_refuse_orphaned_ublk_json_with_conflict() {
         },
     )
     .unwrap();
-    let b_devs = vec![b_d0.clone(), b_p0.clone()];
 
     let assert_conflict = |op: &str, err: anyhow::Error, expected_ublk: &Path, raw: &[u8]| {
         let cli_err = err
@@ -2173,7 +2171,7 @@ fn offline_mutations_refuse_orphaned_ublk_json_with_conflict() {
         // 1. add_data_disks_with_options
         let err = add_data_disks_with_options(
             "orphana",
-            &a_devs,
+            &scan,
             std::slice::from_ref(&a_d1_spare),
             &AddOptions {
                 host_config_dir: Some(all_host.clone()),
@@ -2193,7 +2191,7 @@ fn offline_mutations_refuse_orphaned_ublk_json_with_conflict() {
         // 2. remove_disk_with_wipe
         let err = remove_disk_with_wipe(
             "orphana",
-            &a_devs,
+            &scan,
             "parity-1",
             true,
             &RemoveOptions {
@@ -2215,7 +2213,7 @@ fn offline_mutations_refuse_orphaned_ublk_json_with_conflict() {
         let err = rename_pool_offline(
             "orphana",
             "orphana2",
-            &a_devs,
+            &scan,
             Some(&all_host),
             Some(&run_dir),
         )
@@ -2223,8 +2221,8 @@ fn offline_mutations_refuse_orphaned_ublk_json_with_conflict() {
         assert_conflict(&format!("{mode}/rename_pool_offline"), err, &a_ublk, &a_raw);
 
         // 4. recover_pool_offline
-        let err =
-            recover_pool_offline("orphana", &a_devs, Some(&all_host), Some(&run_dir)).unwrap_err();
+        let err = recover_pool_offline("orphana", &scan, false, Some(&all_host), Some(&run_dir))
+            .unwrap_err();
         assert_conflict(
             &format!("{mode}/recover_pool_offline"),
             err,
@@ -2250,8 +2248,8 @@ fn offline_mutations_refuse_orphaned_ublk_json_with_conflict() {
         // 6. import_pool (against foreign host dir)
         let err = import_pool(
             "orphana",
-            &a_devs,
-            None,
+            &scan,
+            false,
             false,
             Some(&foreign_host),
             Some(&run_dir),
@@ -2259,25 +2257,20 @@ fn offline_mutations_refuse_orphaned_ublk_json_with_conflict() {
         .unwrap_err();
         assert_conflict(&format!("{mode}/import_pool"), err, &a_ublk, &a_raw);
 
-        // 7. rebind_disks_with_devices (on Host-placement pool B)
-        let err = rebind_disks_with_devices(
+        // 7. rebind_disks (on Host-placement pool B)
+        let err = rebind_disks(
             "orphanb",
-            &b_devs,
+            &scan,
             &[("data-0".into(), b_d0_moved.clone())],
             Some(&host_only),
             false,
             Some(&run_dir),
         )
         .unwrap_err();
-        assert_conflict(
-            &format!("{mode}/rebind_disks_with_devices"),
-            err,
-            &b_ublk,
-            &b_raw,
-        );
+        assert_conflict(&format!("{mode}/rebind_disks"), err, &b_ublk, &b_raw);
 
         // Verify zero mutations occurred on either pool or target devices.
-        let lp_a = open_pool_in("orphana", &a_devs, Some(&all_host)).unwrap();
+        let lp_a = open_pool_in("orphana", &scan, Some(&all_host)).unwrap();
         assert_eq!(lp_a.meta.array_name, "orphana");
         assert_eq!(lp_a.seqno, 1);
         assert_eq!(lp_a.meta.members.len(), 3);
@@ -2287,7 +2280,7 @@ fn offline_mutations_refuse_orphaned_ublk_json_with_conflict() {
             classify_pool_locality(a_created.array_guid, Some(&foreign_host)),
             PoolLocality::Foreign
         );
-        let lp_b = open_pool_in("orphanb", &b_devs, Some(&host_only)).unwrap();
+        let lp_b = open_pool_in("orphanb", &scan, Some(&host_only)).unwrap();
         assert_eq!(lp_b.seqno, 1);
         assert_ne!(lp_b.meta.members[0].part_uuid.to_string(), b_moved_p1_uuid);
     }
@@ -2301,16 +2294,16 @@ fn offline_mutations_refuse_orphaned_ublk_json_with_conflict() {
     let ren = rename_pool_offline(
         "orphana",
         "orphana2",
-        &a_devs,
+        &scan,
         Some(&all_host),
         Some(&run_dir),
     )
     .unwrap();
     assert_eq!(ren.new_name, "orphana2");
 
-    let reb = rebind_disks_with_devices(
+    let reb = rebind_disks(
         "orphanb",
-        &b_devs,
+        &scan,
         &[("data-0".into(), b_d0_moved)],
         Some(&host_only),
         false,
@@ -2344,7 +2337,7 @@ fn import_local_corrupt_refuses_without_force_and_repairs_with_force() {
         DataInitMode::Fresh,
         &orig_host,
     );
-    let devs = vec![d0.clone(), p0.clone()];
+    let scan = ScanConfig::only_dir(dir.path());
 
     // Plant a 0-byte `config.img` at `corrupt_host/<guid>/config.img`.
     let zero_cfg = host_config_path(&corrupt_host.join(created.array_guid.to_hex()));
@@ -2357,7 +2350,7 @@ fn import_local_corrupt_refuses_without_force_and_repairs_with_force() {
     );
 
     // 1. `open_pool_in` (`allow_foreign = false`) refuses `LocalCorrupt`.
-    let open_err = open_pool_in("corruptimp", &devs, Some(&corrupt_host))
+    let open_err = open_pool_in("corruptimp", &scan, Some(&corrupt_host))
         .err()
         .expect("open_pool_in must refuse LocalCorrupt");
     assert!(
@@ -2371,8 +2364,8 @@ fn import_local_corrupt_refuses_without_force_and_repairs_with_force() {
     // 2. `import` without `--force` refuses with a clear error explaining corrupt/empty config.img.
     let err_no_force = import_pool(
         "corruptimp",
-        &devs,
-        None,
+        &scan,
+        false,
         false,
         Some(&corrupt_host),
         Some(&run_dir),
@@ -2398,8 +2391,8 @@ fn import_local_corrupt_refuses_without_force_and_repairs_with_force() {
     // 3. `ImportPoolOp { force: true, .. }.apply(None)` overwrites the 0-byte file from verified P2 replicas.
     let rep = ImportPoolOp {
         pool: "corruptimp",
-        devices: &devs,
-        scan_dir: None,
+        scan: &scan,
+        allow_missing_disks: false,
         assume_clean: false,
         rename: None,
         force: true,
@@ -2415,7 +2408,7 @@ fn import_local_corrupt_refuses_without_force_and_repairs_with_force() {
         classify_pool_locality(created.array_guid, Some(&corrupt_host)),
         PoolLocality::Local
     );
-    let lp = open_pool_in("corruptimp", &devs, Some(&corrupt_host)).unwrap();
+    let lp = open_pool_in("corruptimp", &scan, Some(&corrupt_host)).unwrap();
     assert_eq!(lp.seqno, 2);
     drop(lp);
 
@@ -2426,8 +2419,8 @@ fn import_local_corrupt_refuses_without_force_and_repairs_with_force() {
     std::fs::write(&zero_cfg_cas, b"").unwrap();
     let op_no_force = ImportPoolOp {
         pool: "corruptimp",
-        devices: &devs,
-        scan_dir: None,
+        scan: &scan,
+        allow_missing_disks: false,
         assume_clean: false,
         rename: None,
         force: false,
@@ -2519,8 +2512,8 @@ fn import_local_corrupt_refuses_without_force_and_repairs_with_force() {
     assert!(
         import_pool(
             "corruptimp",
-            &devs,
-            None,
+            &scan,
+            false,
             false,
             Some(&wrong_host),
             Some(&run_dir),
@@ -2531,8 +2524,8 @@ fn import_local_corrupt_refuses_without_force_and_repairs_with_force() {
 
     let rep_wrong = ImportPoolOp {
         pool: "corruptimp",
-        devices: &devs,
-        scan_dir: None,
+        scan: &scan,
+        allow_missing_disks: false,
         assume_clean: false,
         rename: None,
         force: true,
@@ -2597,8 +2590,9 @@ fn rebind_disks_handles_swap_and_two_step_chain_by_immutable_slot() {
     )
     .unwrap();
 
+    let scan = ScanConfig::only_dir(dir.path());
     let slot_uuid = |pools_dir: &PathBuf, slot: u8| -> String {
-        let lp = open_pool_in("rebindchain", &[], Some(pools_dir.as_path())).unwrap();
+        let lp = open_pool_in("rebindchain", &scan, Some(pools_dir.as_path())).unwrap();
         lp.meta
             .members_of(MemberRole::Data)
             .find(|m| m.slot() == slot)
@@ -2612,6 +2606,7 @@ fn rebind_disks_handles_swap_and_two_step_chain_by_immutable_slot() {
     // 1. Direct swap: (data-0: U0 -> U1, data-1: U1 -> U0).
     let swap_rep = rebind_disks(
         "rebindchain",
+        &scan,
         &[("data-0".into(), d1.clone()), ("data-1".into(), d0.clone())],
         Some(&pools_dir),
         false,
@@ -2625,6 +2620,7 @@ fn rebind_disks_handles_swap_and_two_step_chain_by_immutable_slot() {
     // Swap back to (data-0 = U0, data-1 = U1) before testing 2-step chain.
     rebind_disks(
         "rebindchain",
+        &scan,
         &[("data-0".into(), d0.clone()), ("data-1".into(), d1.clone())],
         Some(&pools_dir),
         false,
@@ -2638,6 +2634,7 @@ fn rebind_disks_handles_swap_and_two_step_chain_by_immutable_slot() {
     //    Old mutable-UUID lookup corrupted this into (data-0: U2, data-1: U1).
     let chain_rep = rebind_disks(
         "rebindchain",
+        &scan,
         &[("data-0".into(), d1.clone()), ("data-1".into(), d2.clone())],
         Some(&pools_dir),
         false,
@@ -2651,6 +2648,7 @@ fn rebind_disks_handles_swap_and_two_step_chain_by_immutable_slot() {
     // 3. Reversed-order 2-step chain: (data-1: U2 -> U0, data-0: U1 -> U2).
     rebind_disks(
         "rebindchain",
+        &scan,
         &[("data-1".into(), d0), ("data-0".into(), d2)],
         Some(&pools_dir),
         false,
@@ -2708,13 +2706,15 @@ fn import_rejects_local_name_collision_and_supports_rename() {
         &foreign_orig_host,
     );
     assert_ne!(local_alpha.array_guid, foreign_alpha.array_guid);
-    let f_devs = vec![f_d0.clone(), f_p0.clone()];
+    let f_attached = AttachedSet::new(&[&f_d0, &f_p0]);
+    let f_scan = f_attached.scan();
+    let a_attached = AttachedSet::new(&[&a_d0, &a_p0]);
 
     // 1. Importing colliding name without `--rename` is rejected cleanly with zero host writes.
     let err_coll = import_pool(
         "alpha",
-        &f_devs,
-        None,
+        &f_scan,
+        false,
         false,
         Some(&local_host),
         Some(&run_dir),
@@ -2737,8 +2737,8 @@ fn import_rejects_local_name_collision_and_supports_rename() {
     // 2. `--rename` to another colliding local name (`beta`) is also rejected.
     let err_ren_coll = ImportPoolOp {
         pool: "alpha",
-        devices: &f_devs,
-        scan_dir: None,
+        scan: &f_scan,
+        allow_missing_disks: false,
         assume_clean: false,
         rename: Some("beta"),
         force: false,
@@ -2760,8 +2760,8 @@ fn import_rejects_local_name_collision_and_supports_rename() {
     assert!(
         ImportPoolOp {
             pool: "alpha",
-            devices: &f_devs,
-            scan_dir: None,
+            scan: &f_scan,
+            allow_missing_disks: false,
             assume_clean: false,
             rename: Some("../bad"),
             force: false,
@@ -2775,8 +2775,8 @@ fn import_rejects_local_name_collision_and_supports_rename() {
     // 4. `--rename` to a non-colliding name (`alpha-2`) succeeds and persists across P2 + host.
     let rep = ImportPoolOp {
         pool: "alpha",
-        devices: &f_devs,
-        scan_dir: None,
+        scan: &f_scan,
+        allow_missing_disks: false,
         assume_clean: false,
         rename: Some("alpha-2"),
         force: false,
@@ -2804,7 +2804,7 @@ fn import_rejects_local_name_collision_and_supports_rename() {
     assert_eq!(p2_doc.meta.array_name, "alpha-2");
 
     // Existing local `alpha` remains intact.
-    let lp_a = open_pool_in("alpha", &[a_d0, a_p0], Some(&local_host)).unwrap();
+    let lp_a = open_pool_in("alpha", &a_attached.scan(), Some(&local_host)).unwrap();
     assert_eq!(lp_a.meta.array_guid.as_guid(), local_alpha.array_guid);
     assert_eq!(lp_a.meta.array_name, "alpha");
 }
@@ -2869,10 +2869,11 @@ fn allocate_data_slots_exhaustion_rename_same_name_noop_and_wipe_zero_error() {
         DataInitMode::Fresh,
         &host_dir,
     );
+    let scan = ScanConfig::only_dir(dir.path());
     let rep = rename_pool_offline(
         "samepool",
         "samepool",
-        &[d0.clone(), p0.clone()],
+        &scan,
         Some(&host_dir),
         Some(&run_dir),
     )
@@ -2939,14 +2940,16 @@ fn add_data_disks_force_refuses_active_members_on_host_and_on_disk_placement() {
 
         let d0_sha_before: [u8; 32] = Sha256::digest(std::fs::read(&d0).unwrap()).into();
         let p0_sha_before: [u8; 32] = Sha256::digest(std::fs::read(&p0).unwrap()).into();
+        let scan = ScanConfig::only_dir(dir.path());
 
-        // For OnDisk placement with adopted data disk, pass only `p0` as
-        // `member_devices` (auto-scan discovers only P2-bearing members).
-        // For Host placement, pass empty `member_devices = &[]`.
-        let member_devices: Vec<PathBuf> = match placement {
-            ConfigPlacement::Host => Vec::new(),
-            ConfigPlacement::OnDisk => vec![p0.clone()],
-        };
+        // Separate copy outside `scan` carrying the active member's GPT UUID
+        // exercises `ensure_not_pool_member` directly even when canonical path
+        // dedup does not fire.
+        let copy_dir = tempdir();
+        let d0_copy = copy_dir.path().join("d0_copy.img");
+        let p0_copy = copy_dir.path().join("p0_copy.img");
+        std::fs::copy(&d0, &d0_copy).unwrap();
+        std::fs::copy(&p0, &p0_copy).unwrap();
 
         let opts = AddOptions {
             data_init: DataInitMode::Fresh,
@@ -2957,16 +2960,32 @@ fn add_data_disks_force_refuses_active_members_on_host_and_on_disk_placement() {
             run_dir: Some(run_dir.clone()),
         };
 
-        // 1. Targeting active `data-0` with `--force` and omitted data member must be
-        //    unconditionally refused in BOTH `preview()` and `apply()`.
-        let op_d0 = AddDisksOp {
+        // 1. Targeting active `data-0` directly with `--force` is rejected by
+        //    canonical dedup, and a separate copy carrying `data-0`'s GPT UUID
+        //    is refused by `ensure_not_pool_member` in BOTH `preview()` and `apply()`.
+        let op_d0_direct = AddDisksOp {
             target: LocalPoolTarget {
                 pool: "guardadd",
-                member_devices: &member_devices,
+                scan: &scan,
                 host_config_dir: opts.host_config_dir.as_deref(),
                 run_dir: opts.run_dir.as_deref(),
             },
             new_data: std::slice::from_ref(&d0),
+            new_parity: &[],
+            opts: &opts,
+            on_clear_progress: None,
+        };
+        assert!(op_d0_direct.preview().is_err());
+        assert!(op_d0_direct.apply(None).is_err());
+
+        let op_d0 = AddDisksOp {
+            target: LocalPoolTarget {
+                pool: "guardadd",
+                scan: &scan,
+                host_config_dir: opts.host_config_dir.as_deref(),
+                run_dir: opts.run_dir.as_deref(),
+            },
+            new_data: std::slice::from_ref(&d0_copy),
             new_parity: &[],
             opts: &opts,
             on_clear_progress: None,
@@ -2993,17 +3012,16 @@ fn add_data_disks_force_refuses_active_members_on_host_and_on_disk_placement() {
             "{placement:?}: expected PreFlightFailed naming data-0 in apply, got: {apply_err:#}"
         );
 
-        // 2. On Host placement with empty `member_devices`, targeting `parity-0`
-        //    with `--force` must also be refused in BOTH `preview()` and `apply()`.
+        // 2. Targeting `parity-0` with `--force` is likewise refused in BOTH `preview()` and `apply()`.
         if placement == ConfigPlacement::Host {
             let op_p0 = AddDisksOp {
                 target: LocalPoolTarget {
                     pool: "guardadd",
-                    member_devices: &[],
+                    scan: &scan,
                     host_config_dir: opts.host_config_dir.as_deref(),
                     run_dir: opts.run_dir.as_deref(),
                 },
-                new_data: std::slice::from_ref(&p0),
+                new_data: std::slice::from_ref(&p0_copy),
                 new_parity: &[],
                 opts: &opts,
                 on_clear_progress: None,
@@ -3072,7 +3090,7 @@ fn recover_pool_accept_replica_resolves_split_brain_and_lag_two_and_enforces_gua
     );
     let pool_guid = PoolGuid::try_from(created.array_guid).unwrap();
     let cfg_path = host_config_path(&pools_dir.join(created.array_guid.to_hex()));
-    let all_devs = vec![d0.clone(), d1.clone(), p0.clone()];
+    let all_scan = ScanConfig::only_dir(dir.path());
 
     let d0_layout = find_member_gpt_layout(&d0).unwrap().unwrap();
     let d1_layout = find_member_gpt_layout(&d1).unwrap().unwrap();
@@ -3114,7 +3132,7 @@ fn recover_pool_accept_replica_resolves_split_brain_and_lag_two_and_enforces_gua
     }
 
     // Normal open & normal recover MUST fail with Diverged carrying structured ReplicaSummary entries.
-    let err_open = open_pool_in(&pool_guid.to_hex(), &all_devs, Some(&pools_dir))
+    let err_open = open_pool_in(&pool_guid.to_hex(), &all_scan, Some(&pools_dir))
         .err()
         .expect("split-brain pool must fail normal open");
     let cfg_err = err_open
@@ -3128,7 +3146,8 @@ fn recover_pool_accept_replica_resolves_split_brain_and_lag_two_and_enforces_gua
     assert!(
         recover_pool_offline(
             &pool_guid.to_hex(),
-            &all_devs,
+            &all_scan,
+            false,
             Some(&pools_dir),
             Some(&run_dir)
         )
@@ -3136,36 +3155,65 @@ fn recover_pool_accept_replica_resolves_split_brain_and_lag_two_and_enforces_gua
         "normal recover without --accept-replica must fail on split-brain"
     );
 
-    // Missing active member (`p0` omitted) fails closed in both preview() and apply().
+    // Missing active member (`p0` omitted) fails closed without `--allow-missing-disks` in both preview() and apply().
+    let without_p0 = AttachedSet::new(&[&d0, &d1]);
+    let without_p0_scan = without_p0.scan();
     let op_missing = RecoverPoolOp {
         target: LocalPoolTarget {
             pool: &pool_guid.to_hex(),
-            member_devices: &[d0.clone(), d1.clone()],
+            scan: &without_p0_scan,
             host_config_dir: Some(&pools_dir),
             run_dir: Some(&run_dir),
         },
         accept_replica: Some("data-0".into()),
+        allow_missing_disks: false,
     };
+    let prev_missing_err = op_missing.preview().unwrap_err();
     assert!(
-        format!("{:#}", op_missing.preview().unwrap_err()).contains("missing"),
-        "preview with missing active config member must fail closed"
+        matches!(
+            prev_missing_err.downcast_ref::<AssembleError>(),
+            Some(AssembleError::MissingMembers {
+                missing,
+                overridable: true,
+                ..
+            }) if missing.len() == 1 && missing[0].label == "parity-0"
+        ),
+        "preview with missing active config member must return MissingMembers(parity-0, overridable=true), got: {prev_missing_err:#}"
     );
+    let apply_missing_err = op_missing.apply(None).unwrap_err();
     assert!(
-        format!("{:#}", op_missing.apply(None).unwrap_err()).contains("missing"),
-        "apply with missing active config member must fail closed"
+        matches!(
+            apply_missing_err.downcast_ref::<AssembleError>(),
+            Some(AssembleError::MissingMembers {
+                missing,
+                overridable: true,
+                ..
+            }) if missing.len() == 1 && missing[0].label == "parity-0"
+        ),
+        "apply with missing active config member must return MissingMembers(parity-0, overridable=true), got: {apply_missing_err:#}"
     );
+    // With `allow_missing_disks: true`, preview succeeds cleanly even with `p0` absent!
+    let op_missing_ok = RecoverPoolOp {
+        allow_missing_disks: true,
+        ..op_missing
+    };
+    assert!(op_missing_ok.preview().is_ok());
 
     // Cloned disk (duplicate MetaPartUuid) fails closed in both preview() and apply().
-    let d0_clone = dir.path().join("d0_clone.img");
+    let clone_dir = tempdir();
+    let d0_clone = clone_dir.path().join("d0_clone.img");
     std::fs::copy(&d0, &d0_clone).unwrap();
+    let with_clone = AttachedSet::new(&[&d0, &d0_clone, &d1, &p0]);
+    let with_clone_scan = with_clone.scan();
     let op_cloned = RecoverPoolOp {
         target: LocalPoolTarget {
             pool: &pool_guid.to_hex(),
-            member_devices: &[d0.clone(), d0_clone, d1.clone(), p0.clone()],
+            scan: &with_clone_scan,
             host_config_dir: Some(&pools_dir),
             run_dir: Some(&run_dir),
         },
         accept_replica: Some("host".into()),
+        allow_missing_disks: false,
     };
     assert!(
         format!("{:#}", op_cloned.preview().unwrap_err()).contains("duplicate GPT Partition 2"),
@@ -3180,11 +3228,12 @@ fn recover_pool_accept_replica_resolves_split_brain_and_lag_two_and_enforces_gua
     let op_accept_d0 = RecoverPoolOp {
         target: LocalPoolTarget {
             pool: &pool_guid.to_hex(),
-            member_devices: &all_devs,
+            scan: &all_scan,
             host_config_dir: Some(&pools_dir),
             run_dir: Some(&run_dir),
         },
         accept_replica: Some("data-0".into()),
+        allow_missing_disks: false,
     };
     let plan = op_accept_d0.preview().unwrap();
     assert_eq!(plan.config_seqno, 2);
@@ -3218,7 +3267,7 @@ fn recover_pool_accept_replica_resolves_split_brain_and_lag_two_and_enforces_gua
     assert_eq!(rep.replicas_synced, 4);
 
     // Standard open now succeeds cleanly at seqno 3 and every replica holds `branch-a`!
-    let lp = open_pool_in("branch-a", &all_devs, Some(&pools_dir)).unwrap();
+    let lp = open_pool_in("branch-a", &all_scan, Some(&pools_dir)).unwrap();
     assert_eq!(lp.seqno, 3);
     assert_eq!(lp.meta.array_name, "branch-a");
     drop(lp);
@@ -3245,7 +3294,7 @@ fn recover_pool_accept_replica_resolves_split_brain_and_lag_two_and_enforces_gua
         .unwrap();
     }
 
-    let err_lag = open_pool_in(&pool_guid.to_hex(), &all_devs, Some(&pools_dir))
+    let err_lag = open_pool_in(&pool_guid.to_hex(), &all_scan, Some(&pools_dir))
         .err()
         .expect("lag >= 2 active replica must fail normal open");
     let lag_cfg_err = err_lag
@@ -3279,11 +3328,12 @@ fn recover_pool_accept_replica_resolves_split_brain_and_lag_two_and_enforces_gua
         let p = RecoverPoolOp {
             target: LocalPoolTarget {
                 pool: &pool_guid.to_hex(),
-                member_devices: &all_devs,
+                scan: &all_scan,
                 host_config_dir: Some(&pools_dir),
                 run_dir: Some(&run_dir),
             },
             accept_replica: Some(sel.clone()),
+            allow_missing_disks: false,
         }
         .preview()
         .unwrap_or_else(|e| panic!("selector {sel:?} failed preview: {e:#}"));
@@ -3294,11 +3344,12 @@ fn recover_pool_accept_replica_resolves_split_brain_and_lag_two_and_enforces_gua
     let rep_lag = RecoverPoolOp {
         target: LocalPoolTarget {
             pool: &pool_guid.to_hex(),
-            member_devices: &all_devs,
+            scan: &all_scan,
             host_config_dir: Some(&pools_dir),
             run_dir: Some(&run_dir),
         },
         accept_replica: Some("host".into()),
+        allow_missing_disks: false,
     }
     .apply(None)
     .unwrap();
@@ -3307,7 +3358,7 @@ fn recover_pool_accept_replica_resolves_split_brain_and_lag_two_and_enforces_gua
     assert_eq!(rep_lag.new_seqno, 6);
     assert_eq!(rep_lag.replicas_synced, 4);
 
-    let lp_final = open_pool_in("advance-5", &all_devs, Some(&pools_dir)).unwrap();
+    let lp_final = open_pool_in("advance-5", &all_scan, Some(&pools_dir)).unwrap();
     assert_eq!(lp_final.seqno, 6);
     assert_eq!(lp_final.meta.array_name, "advance-5");
     drop(lp_final);
@@ -3375,11 +3426,12 @@ fn recover_pool_accept_replica_resolves_split_brain_and_lag_two_and_enforces_gua
     let rep_blank = RecoverPoolOp {
         target: LocalPoolTarget {
             pool: &pool_guid.to_hex(),
-            member_devices: &all_devs,
+            scan: &all_scan,
             host_config_dir: Some(&pools_dir),
             run_dir: Some(&run_dir),
         },
         accept_replica: Some("host".into()),
+        allow_missing_disks: false,
     }
     .apply(None)
     .unwrap();
@@ -3407,7 +3459,7 @@ fn recover_pool_accept_replica_resolves_split_brain_and_lag_two_and_enforces_gua
     assert_eq!(p0_doc.meta.array_name, "active-d1-failed");
 
     // Standard open with all 3 disks (including retired d1 at seqno 8) now succeeds cleanly at seqno 9!
-    let lp_repaired = open_pool_in("active-d1-failed", &all_devs, Some(&pools_dir)).unwrap();
+    let lp_repaired = open_pool_in("active-d1-failed", &all_scan, Some(&pools_dir)).unwrap();
     assert_eq!(lp_repaired.seqno, 9);
     assert_eq!(lp_repaired.meta.array_name, "active-d1-failed");
 }
@@ -3468,10 +3520,11 @@ fn add_parity_upgrades_p_to_q_to_r_keeps_existing_clean_and_enforces_guards() {
         ..Default::default()
     };
 
+    let scan = ScanConfig::only_dir(dir.path());
     // 1. Undersized parity disk is cleanly rejected before touching anything.
     let err_small = add_disks_with_options(
         "growpar",
-        &[d0.clone(), d1.clone(), p0.clone()],
+        &scan,
         &[],
         std::slice::from_ref(&tiny_p),
         &base_opts,
@@ -3483,10 +3536,10 @@ fn add_parity_upgrades_p_to_q_to_r_keeps_existing_clean_and_enforces_guards() {
         "unexpected err: {err_small:#}"
     );
 
-    // 2. Active pool member passed to `--parity --force` with empty
-    //    `member_devices` (Host placement) is unconditionally refused in BOTH
-    //    `preview()` and `apply()` by `ensure_not_pool_member`, leaving disks
-    //    byte-for-byte untouched.
+    // 2. Active pool member passed to `--parity --force` (even as a distinct
+    //    file carrying the active member's GPT UUID) is unconditionally refused
+    //    in BOTH `preview()` and `apply()` by `ensure_not_pool_member`, leaving
+    //    disks byte-for-byte untouched.
     {
         let h_dir = tempdir();
         let h_pools = h_dir.path().join("pools");
@@ -3504,17 +3557,23 @@ fn add_parity_upgrades_p_to_q_to_r_keeps_existing_clean_and_enforces_guards() {
         );
         let hd0_sha: [u8; 32] = Sha256::digest(std::fs::read(&hd0).unwrap()).into();
         let hp0_sha: [u8; 32] = Sha256::digest(std::fs::read(&hp0).unwrap()).into();
+        let h_scan = ScanConfig::only_dir(h_dir.path());
+        let copy_dir = tempdir();
+        let hd0_copy = copy_dir.path().join("hd0_copy.img");
+        let hp0_copy = copy_dir.path().join("hp0_copy.img");
+        std::fs::copy(&hd0, &hd0_copy).unwrap();
+        std::fs::copy(&hp0, &hp0_copy).unwrap();
         let force_opts = AddOptions {
             force: true,
             host_config_dir: Some(h_pools.clone()),
             run_dir: Some(h_run.clone()),
             ..Default::default()
         };
-        for (dev, expected_lbl) in [(&hd0, "data-0"), (&hp0, "parity-0")] {
+        for (dev, expected_lbl) in [(&hd0_copy, "data-0"), (&hp0_copy, "parity-0")] {
             let active_op = AddDisksOp {
                 target: crate::admin::op::LocalPoolTarget {
                     pool: "hostpar",
-                    member_devices: &[],
+                    scan: &h_scan,
                     host_config_dir: Some(&h_pools),
                     run_dir: Some(&h_run),
                 },
@@ -3543,14 +3602,9 @@ fn add_parity_upgrades_p_to_q_to_r_keeps_existing_clean_and_enforces_guards() {
     }
 
     // 3. Add Q (`parity-1`): existing P intent log stays CLEAN, ONLY Q is all-dirty (`parity_epoch = 0`).
-    let rep_q = add_disks_with_options(
-        "growpar",
-        &[d0.clone(), d1.clone(), p0.clone()],
-        &[],
-        std::slice::from_ref(&p1),
-        &base_opts,
-    )
-    .unwrap();
+    let rep_q =
+        add_disks_with_options("growpar", &scan, &[], std::slice::from_ref(&p1), &base_opts)
+            .unwrap();
     assert_eq!(rep_q.added.len(), 1);
     assert_eq!(rep_q.added[0].0, "parity-1");
     assert_eq!(
@@ -3596,25 +3650,15 @@ fn add_parity_upgrades_p_to_q_to_r_keeps_existing_clean_and_enforces_guards() {
 
     // Mark Q clean too, then add R (`parity-2`).
     mark_intent_clean(&pools_dir, created.array_guid, p1_guid);
-    let rep_r = add_disks_with_options(
-        "growpar",
-        &[d0.clone(), d1.clone(), p0.clone(), p1.clone()],
-        &[],
-        std::slice::from_ref(&p2),
-        &base_opts,
-    )
-    .unwrap();
+    let rep_r =
+        add_disks_with_options("growpar", &scan, &[], std::slice::from_ref(&p2), &base_opts)
+            .unwrap();
     assert_eq!(rep_r.added[0].0, "parity-2");
     assert_eq!(rep_r.parity_marked, 0);
     assert_eq!(rep_r.new_parity_initialized, 1);
 
     // Config carries P, Q, R in order.
-    let lp = open_pool_in(
-        "growpar",
-        &[d0.clone(), d1.clone(), p0.clone(), p1.clone(), p2.clone()],
-        Some(&pools_dir),
-    )
-    .unwrap();
+    let lp = open_pool_in("growpar", &scan, Some(&pools_dir)).unwrap();
     let pkinds: Vec<ParityKind> = lp
         .meta
         .members_of(MemberRole::Parity)
@@ -3659,15 +3703,10 @@ fn add_parity_upgrades_p_to_q_to_r_keeps_existing_clean_and_enforces_guards() {
     );
 
     // 4. Attempting to add a 4th parity disk is cleanly rejected.
-    let err_4th = add_disks_with_options(
-        "growpar",
-        &[d0, d1, p0, p1, p2],
-        &[],
-        std::slice::from_ref(&p3),
-        &base_opts,
-    )
-    .err()
-    .expect("4th parity must be rejected");
+    let err_4th =
+        add_disks_with_options("growpar", &scan, &[], std::slice::from_ref(&p3), &base_opts)
+            .err()
+            .expect("4th parity must be rejected");
     assert!(
         format!("{err_4th:#}").contains("max 3"),
         "unexpected err: {err_4th:#}"
@@ -3735,11 +3774,11 @@ fn add_data_clear_zeroes_payload_keeps_parity_clean_and_guards_tail_expansion() 
         progress_calls.fetch_add(1, Ordering::Relaxed);
         last_cleared.store(p.bytes_cleared, Ordering::Relaxed);
     };
-    let devs_1 = vec![d0.clone(), p0.clone()];
+    let scan = ScanConfig::only_dir(dir.path());
     let op_same = AddDisksOp {
         target: crate::admin::op::LocalPoolTarget {
             pool: "cleartank",
-            member_devices: &devs_1,
+            scan: &scan,
             host_config_dir: Some(&pools_dir),
             run_dir: Some(&run_dir),
         },
@@ -3805,11 +3844,10 @@ fn add_data_clear_zeroes_payload_keeps_parity_clean_and_guards_tail_expansion() 
     //    regions [old_cover / REGION .. new_regions) are marked dirty!
     let d2 = dir.path().join("d2.img");
     make_disk(&d2, 16 << 20);
-    let devs_2 = vec![d0.clone(), d1.clone(), p0.clone()];
     let op_expand = AddDisksOp {
         target: crate::admin::op::LocalPoolTarget {
             pool: "cleartank",
-            member_devices: &devs_2,
+            scan: &scan,
             host_config_dir: Some(&pools_dir),
             run_dir: Some(&run_dir),
         },
@@ -3832,12 +3870,7 @@ fn add_data_clear_zeroes_payload_keeps_parity_clean_and_guards_tail_expansion() 
     assert_eq!(rep_expand.parity_marked, 1);
     assert_eq!(rep_expand.parity_resync_kind, AddParityResyncKind::TailOnly);
 
-    let lp_after = open_pool_in(
-        "cleartank",
-        &[d0.clone(), d1.clone(), d2.clone(), p0.clone()],
-        Some(&pools_dir),
-    )
-    .unwrap();
+    let lp_after = open_pool_in("cleartank", &scan, Some(&pools_dir)).unwrap();
     let new_cover = lp_after.meta.parity_cover();
     assert!(new_cover > old_cover);
     let new_regions = new_cover.div_ceil(REGION);
@@ -3880,11 +3913,10 @@ fn add_data_clear_zeroes_payload_keeps_parity_clean_and_guards_tail_expansion() 
         run_dir: Some(run_dir.clone()),
         ..Default::default()
     };
-    let devs_3 = vec![d0.clone(), d1.clone(), d2.clone(), p0.clone()];
     let op_pre = AddDisksOp {
         target: crate::admin::op::LocalPoolTarget {
             pool: "cleartank",
-            member_devices: &devs_3,
+            scan: &scan,
             host_config_dir: Some(&pools_dir),
             run_dir: Some(&run_dir),
         },
@@ -3933,11 +3965,135 @@ fn add_data_clear_zeroes_payload_keeps_parity_clean_and_guards_tail_expansion() 
     };
     let d4 = dir.path().join("d4.img");
     make_disk(&d4, 10 << 20);
-    let err_conflict = add_data_disks_with_options("cleartank", &devs_3, &[d4], &bad_opts)
+    let err_conflict = add_data_disks_with_options("cleartank", &scan, &[d4], &bad_opts)
         .err()
         .expect("adopt + precleared must fail");
     assert!(
         format!("{err_conflict:#}").contains("--keep-existing-data"),
         "unexpected err: {err_conflict:#}"
     );
+}
+
+#[test]
+fn rebind_on_disk_pool_refuses_missing_ok_config_member_with_resolution_guidance() {
+    let dir = tempdir();
+    let pools_dir = dir.path().join("pools");
+    let run_dir = dir.path().join("run");
+    let d0 = dir.path().join("d0.img");
+    let d1 = dir.path().join("d1.img");
+    let p0 = dir.path().join("p0.img");
+    let d0_moved = dir.path().join("d0_moved.img");
+    // OnDisk pool with adopted data-0 (no P2, rebind-eligible) and fresh data-1 + parity-0 (with P2).
+    make_gpt_disk(&d0, 16 << 20, "d0");
+    make_disk(&d1, DISK_LEN);
+    make_disk(&p0, DISK_LEN);
+    make_gpt_disk(&d0_moved, 16 << 20, "d0_moved");
+
+    create_pool_in(
+        "ondiskrebind",
+        std::slice::from_ref(&d0),
+        std::slice::from_ref(&p0),
+        ConfigPlacement::OnDisk,
+        DataInitMode::Adopt,
+        &pools_dir,
+    );
+    let full_scan = ScanConfig::only_dir(dir.path());
+    add_data_disks_with_options(
+        "ondiskrebind",
+        &full_scan,
+        std::slice::from_ref(&d1),
+        &AddOptions {
+            data_init: DataInitMode::Fresh,
+            host_config_dir: Some(pools_dir.clone()),
+            run_dir: Some(run_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Omit `data-1` (an Ok config-bearing member) while attempting to rebind `data-0`.
+    let without_d1 = AttachedSet::new(&[&d0, &p0]);
+    let err = rebind_disks(
+        "ondiskrebind",
+        &without_d1.scan(),
+        &[("data-0".into(), d0_moved)],
+        Some(&pools_dir),
+        false,
+        Some(&run_dir),
+    )
+    .expect_err("rebind on OnDisk pool must refuse when an Ok config member is missing");
+
+    let missing_err = err
+        .downcast_ref::<AssembleError>()
+        .expect("expected AssembleError::MissingMembers");
+    match missing_err {
+        AssembleError::MissingMembers {
+            missing,
+            overridable,
+            ..
+        } => {
+            assert!(
+                !*overridable,
+                "offline rebind refusal must be hard-refused (not overridable)"
+            );
+            assert_eq!(missing.len(), 1);
+            assert_eq!(missing[0].label, "data-1");
+        }
+        other => panic!("expected MissingMembers, got: {other:?}"),
+    }
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("ferraid disk fail") && msg.contains("ferraid disk replace"),
+        "rebind refusal must include fail/replace guidance, got: {msg}"
+    );
+}
+
+#[test]
+fn plain_recover_requires_allow_missing_disks_when_ok_member_missing() {
+    let dir = tempdir();
+    let pools_dir = dir.path().join("pools");
+    let run_dir = dir.path().join("run");
+    let [d0, d1, p0]: [PathBuf; 3] =
+        make_disks(dir.path(), &["d0.img", "d1.img", "p0.img"], DISK_LEN)
+            .try_into()
+            .unwrap();
+    create_pool_in(
+        "recovmiss",
+        &[d0.clone(), d1.clone()],
+        std::slice::from_ref(&p0),
+        ConfigPlacement::OnDisk,
+        DataInitMode::Fresh,
+        &pools_dir,
+    );
+
+    let without_d1 = AttachedSet::new(&[&d0, &p0]);
+    let err = recover_pool_offline(
+        "recovmiss",
+        &without_d1.scan(),
+        false,
+        Some(&pools_dir),
+        Some(&run_dir),
+    )
+    .expect_err("plain recover must fail when Ok member is missing without --allow-missing-disks");
+    assert!(
+        matches!(
+            err.downcast_ref::<AssembleError>(),
+            Some(AssembleError::MissingMembers {
+                missing,
+                overridable: true,
+                ..
+            }) if missing.len() == 1 && missing[0].label == "data-1"
+        ),
+        "expected MissingMembers(data-1, overridable=true), got: {err:#}"
+    );
+
+    let rep = recover_pool_offline(
+        "recovmiss",
+        &without_d1.scan(),
+        true,
+        Some(&pools_dir),
+        Some(&run_dir),
+    )
+    .expect("plain recover with allow_missing_disks=true must succeed");
+    assert_eq!(rep.new_seqno, 2);
 }

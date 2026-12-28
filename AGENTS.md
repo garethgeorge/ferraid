@@ -102,9 +102,15 @@ crate.
   the `no_error_string_matching_in_production` unit test.
 - **Whole-disk GPT slicing & partition-leaf discovery:** prefer whole-disk
   userspace GPT slicing with explicit kernel partition-leaf support (no
-  child-partition expansion or 3-tree udev merging). Auto-scan enumerates whole
-  block devices from `/sys/block`, and direct `/dev/disk/by-partuuid/<uuid>`
-  lookups are used only for partition-leaf / external intent binding.
+  child-partition expansion or 3-tree udev merging). Unified `ScanConfig`
+  always scans whole block devices from `/sys/block` **UNION** `extra_dirs`
+  (global repeatable `--scan-dir` + `:`-separated `FERRAID_SCAN_DIRS`; test-only
+  `include_sys_block` gated under `#[cfg(any(test, feature = "test-utils"))]`),
+  suppressing shadowed held backing disks (`suppress_shadowed_held_disks` via
+  `ProbedDisk.has_holders`) while preserving unshadowed held pool disks.
+  Direct `/dev/disk/by-partuuid/<uuid>` lookups are used only for
+  partition-leaf (when `includes_sys_block()` is true) / external intent
+  binding.
 - **Test taxonomy & naming rules:**
   - `fuzz_<target>`: Bolero raw `&[u8]` byte targets (`crates/ferraid-fuzz`
     only, for untrusted/on-disk parsing and protocol boundaries).

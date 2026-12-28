@@ -29,6 +29,48 @@ pub(crate) fn temp_disk(len: u64) -> NamedTempFile {
     f
 }
 
+/// Isolated temporary scan directory populated with symlinks to an exact
+/// attached subset of test backing files, paired with `ScanConfig::only_dir`.
+#[cfg(test)]
+pub(crate) struct AttachedSet {
+    _dir: TempDir,
+    pub(crate) scan: crate::disk::probe::ScanConfig,
+}
+
+#[cfg(test)]
+impl AttachedSet {
+    pub(crate) fn new<P: AsRef<Path>>(paths: &[P]) -> Self {
+        let owned: Vec<std::path::PathBuf> =
+            paths.iter().map(|p| p.as_ref().to_path_buf()).collect();
+        Self::from_paths(&owned)
+    }
+
+    pub(crate) fn from_paths(paths: &[std::path::PathBuf]) -> Self {
+        let dir = tempdir();
+        let mut used_names = std::collections::BTreeSet::new();
+        for (i, p) in paths.iter().enumerate() {
+            let base = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| format!("dev_{i:02}.img"));
+            let name = if used_names.insert(base.clone()) {
+                base
+            } else {
+                let unique = format!("{i:02}_{base}");
+                used_names.insert(unique.clone());
+                unique
+            };
+            std::os::unix::fs::symlink(p, dir.path().join(name)).expect("symlink attached device");
+        }
+        let scan = crate::disk::probe::ScanConfig::only_dir(dir.path());
+        Self { _dir: dir, scan }
+    }
+
+    pub(crate) fn scan(&self) -> crate::disk::probe::ScanConfig {
+        self.scan.clone()
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SkipState {
     None,

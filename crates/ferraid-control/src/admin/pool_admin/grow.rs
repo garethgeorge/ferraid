@@ -14,6 +14,8 @@ use ferraid_datapath::disk::planner::{FingerprintTarget, fingerprint_plan};
 use ferraid_datapath::disk::preflight::{
     InspectedDevice, dedup_canonical_devices, ensure_not_pool_member,
 };
+#[cfg(any(test, feature = "test-utils"))]
+use ferraid_datapath::disk::probe::ScanConfig;
 use ferraid_proto::rpc::{ActionPlan, ConfirmFlags, PlanImpact};
 
 use crate::admin::op::{LocalPoolTarget, OfflineOp, PoolView, verify_plan_and_outcomes};
@@ -135,19 +137,10 @@ struct AddTargetSpec<'a> {
 
 fn check_add_dedup(
     view: &PoolView<'_>,
-    member_devices: &[PathBuf],
     new_data: &[PathBuf],
     new_parity: &[PathBuf],
 ) -> Result<()> {
     let mut check_paths = view.present.collect_paths();
-    for p in member_devices {
-        let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
-        if !check_paths.iter().any(|existing| {
-            std::fs::canonicalize(existing).unwrap_or_else(|_| existing.clone()) == canon
-        }) {
-            check_paths.push(p.clone());
-        }
-    }
     check_paths.extend(new_data.iter().cloned());
     check_paths.extend(new_parity.iter().cloned());
     dedup_canonical_devices(&check_paths)
@@ -182,7 +175,6 @@ fn validate_add_flags(
 
 fn validate_add_pre_open(
     view: &PoolView<'_>,
-    member_devices: &[PathBuf],
     new_data: &[PathBuf],
     new_parity: &[PathBuf],
     opts: &AddOptions,
@@ -199,7 +191,7 @@ fn validate_add_pre_open(
             );
         }
     }
-    check_add_dedup(view, member_devices, new_data, new_parity)?;
+    check_add_dedup(view, new_data, new_parity)?;
     let n_data = view.meta.members_of(MemberRole::Data).count() + new_data.len();
     ensure!(
         n_data <= MAX_DATA_DISKS,
@@ -492,15 +484,9 @@ impl<'a> OfflineOp for AddDisksOp<'a> {
 
     fn preview(&self) -> Result<ActionPlan> {
         validate_add_flags(self.new_data, self.new_parity, self.opts)?;
-        let ro = self.target.inspect(false)?;
+        let ro = self.target.inspect(false, false)?;
         let view = PoolView::from_inspected(&ro);
-        let slots = validate_add_pre_open(
-            &view,
-            self.target.member_devices,
-            self.new_data,
-            self.new_parity,
-            self.opts,
-        )?;
+        let slots = validate_add_pre_open(&view, self.new_data, self.new_parity, self.opts)?;
         let all_paths: Vec<PathBuf> = self
             .new_data
             .iter()
@@ -534,16 +520,10 @@ impl<'a> OfflineOp for AddDisksOp<'a> {
     fn apply(&self, expected: Option<&ActionPlan>) -> Result<AddReport> {
         validate_add_flags(self.new_data, self.new_parity, self.opts)?;
 
-        let mut locked = self.target.lock(false, None)?;
+        let mut locked = self.target.lock(false, false, None)?;
         let lp = &mut locked.lp;
         let view = PoolView::from_offline(lp);
-        let slots = validate_add_pre_open(
-            &view,
-            self.target.member_devices,
-            self.new_data,
-            self.new_parity,
-            self.opts,
-        )?;
+        let slots = validate_add_pre_open(&view, self.new_data, self.new_parity, self.opts)?;
         let specs = build_add_specs(self.new_data, self.new_parity, &slots);
         let open_specs: Vec<(MemberRole, String, &Path)> = specs
             .iter()
@@ -736,18 +716,18 @@ impl<'a> OfflineOp for AddDisksOp<'a> {
 #[cfg(any(test, feature = "test-utils"))]
 pub fn add_data_disks_with_options(
     pool: &str,
-    member_devices: &[PathBuf],
+    scan: &ScanConfig,
     new_data: &[PathBuf],
     opts: &AddOptions,
 ) -> Result<AddReport> {
-    add_disks_with_options(pool, member_devices, new_data, &[], opts)
+    add_disks_with_options(pool, scan, new_data, &[], opts)
 }
 
 /// OFFLINE `add`: append new data and/or parity disks to `pool`.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn add_disks_with_options(
     pool: &str,
-    member_devices: &[PathBuf],
+    scan: &ScanConfig,
     new_data: &[PathBuf],
     new_parity: &[PathBuf],
     opts: &AddOptions,
@@ -755,7 +735,7 @@ pub fn add_disks_with_options(
     AddDisksOp {
         target: LocalPoolTarget {
             pool,
-            member_devices,
+            scan,
             host_config_dir: opts.host_config_dir.as_deref(),
             run_dir: opts.run_dir.as_deref(),
         },

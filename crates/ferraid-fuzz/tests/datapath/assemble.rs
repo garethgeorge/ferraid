@@ -16,7 +16,7 @@ use ferraid_datapath::disk::gpt::{
     LINUX_FILESYSTEM_TYPE_GUID_BYTES, write_gpt_to_slice,
 };
 use ferraid_datapath::disk::host_config::CONFIG_IMG_FILENAME;
-use ferraid_datapath::disk::probe::{probe_device_configs, probe_pools_in};
+use ferraid_datapath::disk::probe::{ScanConfig, probe_pools};
 use ferraid_datapath::disk::select::{SelectPoolOptions, select_pool};
 
 const LBS: u64 = 512;
@@ -32,6 +32,7 @@ const META_OFF: usize = (META_FIRST_LBA * LBS) as usize;
 pub struct AssembleScratch {
     _base: tempfile::TempDir,
     scan_dir: PathBuf,
+    scan_dir_rev: PathBuf,
     host_dir: PathBuf,
 }
 
@@ -42,12 +43,15 @@ impl AssembleScratch {
             .tempdir()
             .expect("create assemble scratch tempdir");
         let scan_dir = base.path().join("scan");
+        let scan_dir_rev = base.path().join("scan_rev");
         let host_dir = base.path().join("host");
         fs::create_dir_all(&scan_dir).expect("create scan dir");
+        fs::create_dir_all(&scan_dir_rev).expect("create rev scan dir");
         fs::create_dir_all(&host_dir).expect("create host dir");
         Self {
             _base: base,
             scan_dir,
+            scan_dir_rev,
             host_dir,
         }
     }
@@ -130,6 +134,7 @@ pub fn fuzz_assemble_bytes_opens_pool(sc: &AssembleScratch, data: &[u8]) -> bool
 
 fn fuzz_assemble_bytes_inner(sc: &AssembleScratch, data: &[u8]) -> bool {
     reset_dir(&sc.scan_dir);
+    reset_dir(&sc.scan_dir_rev);
     reset_dir(&sc.host_dir);
 
     let mut u = Unstructured::new(data);
@@ -330,42 +335,56 @@ fn fuzz_assemble_bytes_inner(sc: &AssembleScratch, data: &[u8]) -> bool {
         }
     }
 
-    let mut rev_paths = paths.clone();
-    rev_paths.reverse();
+    for (i, p) in paths.iter().rev().enumerate() {
+        let _ = std::os::unix::fs::symlink(p, sc.scan_dir_rev.join(format!("rev_{i:02}.img")));
+    }
+    let scan_fwd = ScanConfig::only_dir(&sc.scan_dir);
+    let scan_rev = ScanConfig::only_dir(&sc.scan_dir_rev);
 
-    // 1. Auto-scan probe on scratch dir.
-    let _ = probe_pools_in(Some(&sc.scan_dir));
-
-    // 2. Order independence for probe_device_configs.
-    let p_fwd = probe_device_configs(&paths);
-    let p_rev = probe_device_configs(&rev_paths);
-    if let (Some((g1, m1)), Some((g2, m2))) = (&p_fwd, &p_rev) {
-        assert_eq!(g1, g2, "probe_device_configs order-dependent pool guid");
-        assert_eq!(m1, m2, "probe_device_configs order-dependent meta");
+    // 1. Order independence for probe_pools.
+    let p_fwd = probe_pools(&scan_fwd);
+    let p_rev = probe_pools(&scan_rev);
+    if let (Ok(m_fwd), Ok(m_rev)) = (&p_fwd, &p_rev) {
+        assert_eq!(
+            m_fwd.len(),
+            m_rev.len(),
+            "probe_pools order-dependent count"
+        );
+        for (g, pool_fwd) in m_fwd {
+            let pool_rev = m_rev.get(g).expect("probe_pools missing guid in rev scan");
+            assert_eq!(
+                pool_fwd.seqno, pool_rev.seqno,
+                "probe_pools order-dependent seqno"
+            );
+            assert_eq!(
+                pool_fwd.meta, pool_rev.meta,
+                "probe_pools order-dependent meta"
+            );
+        }
     }
 
-    // 3. select_pool must never panic.
-    let mut sel_opts = SelectPoolOptions::default();
-    sel_opts.probe.auto_scan_when_empty = false;
-    sel_opts.probe.skip_unreadable = true;
-    sel_opts.host_config_dir = Some(sc.host_dir.clone());
-    sel_opts.include_host_configs = true;
-    let _ = select_pool("fuzzpool", &paths, &sel_opts);
+    // 2. select_pool must never panic.
+    let sel_opts = SelectPoolOptions {
+        scan: scan_fwd.clone(),
+        host_config_dir: Some(sc.host_dir.clone()),
+        include_host_configs: true,
+    };
+    let _ = select_pool("fuzzpool", &sel_opts);
 
-    // 4. open_offline_pool differential check (forward vs reversed).
-    let make_opts = || {
+    // 3. open_offline_pool differential check (forward vs reversed scan dir order).
+    let make_opts = |scan: ScanConfig| {
         let mut opts = OpenPoolOptions::for_pool("fuzzpool");
-        opts.auto_scan_when_empty = false;
+        opts.scan = scan;
         opts.allow_foreign = true;
         opts.read_only = read_only;
         opts.host_config_dir = Some(sc.host_dir.clone());
         opts
     };
-    let summary_fwd = open_offline_pool(&paths, &make_opts()).ok().map(|p| {
+    let summary_fwd = open_offline_pool(&make_opts(scan_fwd)).ok().map(|p| {
         assert_no_misbind(&p);
         (p.meta.array_guid, p.seqno, p.meta.clone())
     });
-    let summary_rev = open_offline_pool(&rev_paths, &make_opts()).ok().map(|p| {
+    let summary_rev = open_offline_pool(&make_opts(scan_rev)).ok().map(|p| {
         assert_no_misbind(&p);
         (p.meta.array_guid, p.seqno, p.meta.clone())
     });

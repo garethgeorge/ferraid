@@ -26,7 +26,7 @@ pub use units::{
     pool_locality_str,
 };
 pub(crate) use units::{clamped_dirty_bytes, format_write_amp};
-pub(crate) use views::{OfflinePoolView, format_offline_pool, format_pools_table_with_hint};
+pub(crate) use views::{OfflinePoolView, format_offline_pool};
 pub use views::{
     PoolHealthBadge, PoolSummary, format_action_plan, format_mounted_vdevs_refusal,
     format_pools_table,

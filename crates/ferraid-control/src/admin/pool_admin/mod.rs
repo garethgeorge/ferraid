@@ -33,10 +33,8 @@ pub use maintenance::{
 };
 #[cfg(any(test, feature = "test-utils"))]
 pub use maintenance::{recover_pool_offline, rename_pool_offline, wipe_devices_for_pool};
-#[cfg(test)]
-pub use rebind::rebind_disks;
 #[cfg(any(test, feature = "test-utils"))]
-pub use rebind::rebind_disks_with_devices;
+pub use rebind::rebind_disks;
 pub use rebind::{RebindDiskOp, RebindReport};
 pub use remove::{RemoveDiskOp, RemoveOptions, RemoveReport};
 #[cfg(any(test, feature = "test-utils"))]
@@ -62,6 +60,7 @@ use ferraid_datapath::disk::member_format::{
     ensure_external_intent_file, format_parity_intent, format_parity_intent_with_dirty,
     intent_params_with_epoch, open_parity_intent,
 };
+use ferraid_datapath::disk::probe::ScanConfig;
 
 pub(super) fn disk_wipe_targets(d: &OfflineDisk) -> Vec<(DeviceKey, PathBuf)> {
     let mut out: Vec<(DeviceKey, PathBuf)> = Vec::new();
@@ -86,36 +85,34 @@ pub(super) fn disk_wipe_targets(d: &OfflineDisk) -> Vec<(DeviceKey, PathBuf)> {
 
 fn offline_open_options(
     pool: &str,
-    devices: &[PathBuf],
+    scan: &ScanConfig,
     host_config_dir: Option<&Path>,
     allow_bind_errors: bool,
+    allow_missing_disks: bool,
     rw_member_spec: Option<&str>,
 ) -> OpenPoolOptions {
     let mut opts = OpenPoolOptions::for_pool(pool);
-    opts.allow_degraded = true;
+    opts.allow_missing_disks = allow_missing_disks;
     opts.read_only = false;
     opts.allow_foreign = false;
     opts.host_config_dir = host_config_dir.map(Path::to_path_buf);
     opts.intent_log_dir = None;
-    opts.scan_dir = None;
-    opts.auto_scan_when_empty = false;
-    opts.reject_other_disk_pools = true;
+    opts.scan = scan.clone();
     opts.allow_missing_payloads = true;
-    opts.allow_bind_errors = allow_bind_errors || devices.is_empty();
+    opts.allow_bind_errors = allow_bind_errors;
     opts.rw_member_spec = rw_member_spec.map(str::to_string);
     opts
 }
 
-/// Open `pool` offline from explicit member device paths (or host `config.img`
-/// when `devices` is empty) using the configured `host_config_dir`.
+/// Open `pool` offline using `scan` and the configured `host_config_dir`.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn open_pool_in(
     pool: &str,
-    devices: &[PathBuf],
+    scan: &ScanConfig,
     host_config_dir: Option<&Path>,
 ) -> Result<OfflinePool> {
-    let opts = offline_open_options(pool, devices, host_config_dir, false, None);
-    ferraid_datapath::disk::assemble::open_offline_pool(devices, &opts)
+    let opts = offline_open_options(pool, scan, host_config_dir, false, false, None);
+    ferraid_datapath::disk::assemble::open_offline_pool(&opts)
 }
 
 pub(super) fn acquire_pool_lock_for(
@@ -151,24 +148,25 @@ pub(super) struct LockedPool {
 
 pub(super) fn open_pool_locked(
     pool: &str,
-    member_devices: &[PathBuf],
+    scan: &ScanConfig,
     host_config_dir: Option<&Path>,
     run_dir: Option<&Path>,
     allow_bind_errors: bool,
+    allow_missing_disks: bool,
     rw_member_spec: Option<&str>,
 ) -> Result<LockedPool> {
     // Global lock order in a single `select_pool` pass:
     // lockless Phase 1 -> PoolLockGuard by GUID -> ExclusiveBacking + Phase 2.
     let opts = offline_open_options(
         pool,
-        member_devices,
+        scan,
         host_config_dir,
         allow_bind_errors,
+        allow_missing_disks,
         rw_member_spec,
     );
-    let (lp, pool_lock) = open_offline_pool_with_lock(member_devices, &opts, |guid| {
-        acquire_pool_lock_for(run_dir, guid)
-    })?;
+    let (lp, pool_lock) =
+        open_offline_pool_with_lock(&opts, |guid| acquire_pool_lock_for(run_dir, guid))?;
     Ok(LockedPool {
         lp,
         _pool_lock: pool_lock,

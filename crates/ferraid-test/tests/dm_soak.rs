@@ -914,7 +914,6 @@ struct Driver<'a> {
     var_dir: PathBuf,
     socket: PathBuf,
     scratch: PathBuf,
-    parity_dev: PathBuf,
     dm: &'a DmDevice,
     linear_table: String,
     error_table: String,
@@ -964,22 +963,13 @@ impl Driver<'_> {
         self.sh.tr(msg);
     }
 
-    /// Current `--device` list: data member backings in member order + p0.
-    fn device_list(&self) -> Vec<PathBuf> {
-        let m = self.sh.model.lock().unwrap();
-        let mut v: Vec<PathBuf> = m.members.iter().map(|mm| mm.backing.clone()).collect();
-        v.push(self.parity_dev.clone());
-        v
-    }
-
     fn data_member_count(&self) -> usize {
         self.sh.model.lock().unwrap().members.len()
     }
 
-    /// Spawn the daemon on the current device list, wait for ping, and
-    /// re-derive every member's vdev path from the daemon's stdout.
+    /// Spawn the daemon on the current scan directory + `/sys/block`, wait for
+    /// ping, and re-derive every member's vdev path from the daemon's stdout.
     fn start_daemon(&mut self) -> Result<String, String> {
-        let devices = self.device_list();
         let n = self.data_member_count();
         let host_config_dir = self.var_dir.join("pools");
         let d = DaemonChild::spawn(DaemonOpts {
@@ -988,7 +978,7 @@ impl Driver<'_> {
             ..DaemonOpts::new(
                 &self.binary,
                 POOL,
-                &devices,
+                Some(&self.scratch),
                 &self.run_dir,
                 &host_config_dir,
                 n,
@@ -1821,21 +1811,18 @@ impl Driver<'_> {
             let d3 = self.scratch.join(format!("d3_{}.img", self.d3_counter));
             create_sized_file(&d3, data_backing_len(DATA_USABLE))
                 .map_err(|e| format!("create d3 backing: {e:#}"))?;
-            let devices = self.device_list();
-            let mut args: Vec<&std::ffi::OsStr> = vec![
+            let args: Vec<&std::ffi::OsStr> = vec![
                 os("disk"),
                 os("add"),
                 os(POOL),
                 os("--data"),
                 d3.as_os_str(),
+                os("--scan-dir"),
+                self.scratch.as_os_str(),
                 os("--run-dir"),
                 self.run_dir.as_os_str(),
                 os("--yes"),
             ];
-            for dev in &devices {
-                args.push(os("--device"));
-                args.push(dev.as_os_str());
-            }
             let out = cli(&self.binary, &self.var_dir, &args)?;
             if !out.contains("added data disk data-3") {
                 return Err(format!("offline add output unexpected:\n{out}"));
@@ -1879,20 +1866,17 @@ impl Driver<'_> {
                 let mut m = self.sh.model.lock().unwrap();
                 m.daemon_up = false;
             }
-            let devices = self.device_list();
-            let mut args: Vec<&std::ffi::OsStr> = vec![
+            let args: Vec<&std::ffi::OsStr> = vec![
                 os("disk"),
                 os("remove"),
                 os(POOL),
                 os("data-3"),
+                os("--scan-dir"),
+                self.scratch.as_os_str(),
                 os("--run-dir"),
                 self.run_dir.as_os_str(),
                 os("--yes"),
             ];
-            for dev in &devices {
-                args.push(os("--device"));
-                args.push(dev.as_os_str());
-            }
             let out = cli(&self.binary, &self.var_dir, &args)?;
             if !out.contains("removed data member data-3") {
                 return Err(format!("offline remove output unexpected:\n{out}"));
@@ -2052,13 +2036,19 @@ fn dm_soak_random_walk() {
         .tempdir_in(ferraid_test::scratch_base())
         .expect("scratch dir under scratch_base");
     let dir = scratch_dir.path().to_path_buf();
+    let disks_dir = dir.join("disks");
+    let backing_dir = dir.join("backing");
+    std::fs::create_dir_all(&disks_dir).expect("create soak disks dir");
+    std::fs::create_dir_all(&backing_dir).expect("create soak backing dir");
 
-    let d_backings: Vec<PathBuf> = (0..3).map(|i| dir.join(format!("d{i}.img"))).collect();
+    let d_backings: Vec<PathBuf> = (0..3)
+        .map(|i| disks_dir.join(format!("d{i}.img")))
+        .collect();
     for p in &d_backings {
         create_sized_file(p, data_backing_len(DATA_USABLE)).expect("data backing file");
     }
     let pcover = DATA_USABLE; // 128 MiB is already 4 KiB-aligned
-    let p0_backing = dir.join("p0.img");
+    let p0_backing = backing_dir.join("p0.img");
     create_sized_file(&p0_backing, parity_backing_len(pcover, RIG_REGION_SIZE))
         .expect("parity backing file");
 
@@ -2141,8 +2131,7 @@ fn dm_soak_random_walk() {
             run_dir: run_dir.clone(),
             var_dir: var_dir.clone(),
             socket: PathBuf::new(),
-            scratch: dir.clone(),
-            parity_dev: parity_dev.clone(),
+            scratch: disks_dir.clone(),
             dm: &dmdev,
             linear_table: linear_table.clone(),
             error_table: error_table.clone(),

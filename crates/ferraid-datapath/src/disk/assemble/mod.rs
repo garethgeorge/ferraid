@@ -19,25 +19,115 @@ mod resume;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use ferraid_core::array::IntentLocation;
 use ferraid_core::blockdev::BlockDev;
 use ferraid_core::config_store::{ConfigMirror, ConfigStoreError};
 use ferraid_core::file_dev::FileDev;
-use ferraid_core::meta::{ArrayMeta, Guid, MemberMeta, PayloadPartUuid};
+use ferraid_core::meta::{ArrayMeta, Guid, MemberMeta, MemberRole, MemberState, PayloadPartUuid};
 use ferraid_proto::rpc::ConflictReason;
+use serde::{Deserialize, Serialize};
 
 use crate::disk::device::{AnyExclusiveBacking, BackingOpenError, DeviceKey};
+use crate::disk::probe::ScanConfig;
 use crate::disk::select::PoolLocality;
 
-pub use phase1::{InspectedPool, inspect_pool_readonly, phase1_lockless_consensus};
+pub use phase1::{
+    InspectedPool, find_missing_ok_members_in_selected, inspect_pool_readonly,
+    phase1_lockless_consensus,
+};
 pub use recovery::{
     OpenedRecoveryPool, RecoveryReplica, RecoverySnapshot, inspect_replicas_for_recovery,
     open_replicas_for_recovery,
 };
 pub use resolve::{assemble_for_daemon, open_offline_pool, open_offline_pool_with_lock};
+
+/// Standardized resolution guidance when missing `MemberState::Ok` disks cannot
+/// be bypassed with `--allow-missing-disks`.
+pub const MISSING_MEMBERS_HARD_RESOLUTION: &str = "reconnect the disk(s), mark them failed (`ferraid disk fail`), or replace them \
+     (`ferraid disk replace`) before running other operations on this pool.";
+
+/// One expected `MemberState::Ok` pool member that could not be found during
+/// discovery or assembly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissingMember {
+    pub label: String,
+    pub role: MemberRole,
+    pub guid: Guid,
+    pub state: MemberState,
+    pub reason: String,
+}
+
+impl MissingMember {
+    pub fn missing(m: &MemberMeta) -> Self {
+        Self {
+            label: m.label(),
+            role: m.role(),
+            guid: m.part_uuid.as_guid(),
+            state: m.state,
+            reason: "missing".to_string(),
+        }
+    }
+}
+
+/// Collect every `MemberState::Ok` member in `meta` (in canonical data-then-parity
+/// order, excluding any GUID in `skip_guids`) whose `part_uuid` is absent from
+/// `is_present`.
+pub fn collect_missing_ok_members(
+    meta: &ArrayMeta,
+    skip_guids: &BTreeSet<Guid>,
+    mut is_present: impl FnMut(Guid) -> bool,
+) -> Vec<MissingMember> {
+    meta.members_of(MemberRole::Data)
+        .chain(meta.members_of(MemberRole::Parity))
+        .filter(|m| m.state == MemberState::Ok && !skip_guids.contains(&m.part_uuid.as_guid()))
+        .filter(|m| !is_present(m.part_uuid.as_guid()))
+        .map(MissingMember::missing)
+        .collect()
+}
+
+/// Format the standardized missing-member lines (header, per-member rows, and
+/// `--scan-dir` / `FERRAID_SCAN_DIRS` hint) shared across CLI errors and
+/// read-only `inspect-config` warnings.
+pub fn format_missing_members_lines(pool: &str, missing: &[MissingMember], dash: &str) -> String {
+    let mut out = format!(
+        "pool '{pool}' is missing {} expected member(s):\n",
+        missing.len()
+    );
+    for m in missing {
+        let _ = writeln!(
+            out,
+            "  {}  (role={}, state={}, guid={}) {dash} {}",
+            m.label, m.role, m.state, m.guid, m.reason
+        );
+    }
+    out.push_str(
+        "If disks are image files or in a non-standard directory, pass --scan-dir <DIR>\n\
+         (or set FERRAID_SCAN_DIRS=<DIR>).",
+    );
+    out
+}
+
+/// Format the full standardized missing-member error body (without leading
+/// `error: ` prefix).
+pub fn format_missing_members_error_body(
+    pool: &str,
+    missing: &[MissingMember],
+    overridable: bool,
+) -> String {
+    let mut out = format_missing_members_lines(pool, missing, "—");
+    out.push('\n');
+    if overridable {
+        out.push_str("To proceed anyway with missing disk(s), re-run with --allow-missing-disks.");
+    } else {
+        out.push_str("To resolve this, ");
+        out.push_str(MISSING_MEMBERS_HARD_RESOLUTION);
+    }
+    out
+}
 
 /// Typed error returned by pool assembly ([`assemble_for_daemon`] and
 /// [`open_offline_pool`]), preserving lower-crate source errors
@@ -81,12 +171,16 @@ pub enum AssembleError {
     #[error("member identity binding failed for pool '{pool}': {detail}")]
     IdentityBindFailed { pool: String, detail: String },
 
-    #[error("{role} member {label} ({part_uuid}) is {reason}; re-run with --allow-degraded")]
-    DegradedRequiresFlag {
-        role: &'static str,
-        label: String,
-        part_uuid: PayloadPartUuid,
-        reason: &'static str,
+    #[error("{}", format_missing_members_error_body(.pool, .missing, *.overridable))]
+    MissingMembers {
+        pool: String,
+        pool_guid: Guid,
+        missing: Vec<MissingMember>,
+        /// True when `--allow-missing-disks` can override this refusal
+        /// (`up`/`serve`/`pool import`/`pool recover`); false for offline
+        /// mutations (`disk add`/`remove`/`rebind`, `pool rename`) that refuse
+        /// missing members unconditionally.
+        overridable: bool,
     },
 
     #[error("{detail}")]
@@ -135,8 +229,9 @@ impl OpenMode {
 pub struct OpenPoolOptions {
     /// Required non-empty pool name, full GUID, or unique `>= 4`-char hex prefix.
     pub pool: String,
-    /// Permit degraded assembly when data or parity members are missing/failed.
-    pub allow_degraded: bool,
+    /// Permit proceeding when expected `MemberState::Ok` data or parity members
+    /// are missing.
+    pub allow_missing_disks: bool,
     /// Strictly read-only: skips config creation and roll-forward writes.
     pub read_only: bool,
     /// Permit opening a `PoolLocality::Foreign` pool without prior import.
@@ -145,12 +240,8 @@ pub struct OpenPoolOptions {
     pub host_config_dir: Option<PathBuf>,
     /// Override directory for daemon-owned parity intent logs and `rebuild.state`.
     pub intent_log_dir: Option<PathBuf>,
-    /// Optional directory override for auto-scanning whole disks/images.
-    pub scan_dir: Option<PathBuf>,
-    /// When `true` and `devices` is empty, auto-scan `scan_dir` (or `/sys/block`).
-    pub auto_scan_when_empty: bool,
-    /// Reject on-disk config replicas belonging to any pool other than `pool`.
-    pub reject_other_disk_pools: bool,
+    /// Unified disk discovery configuration (`/sys/block` UNION `extra_dirs`).
+    pub scan: ScanConfig,
     /// Offline only: allow GPT Partition 2 replicas without a paired Partition 1 payload.
     pub allow_missing_payloads: bool,
     /// Offline only: tolerate identity binding errors (e.g. `disk rebind`).
@@ -165,14 +256,12 @@ impl OpenPoolOptions {
     pub fn for_pool(pool: impl Into<String>) -> Self {
         Self {
             pool: pool.into(),
-            allow_degraded: false,
+            allow_missing_disks: false,
             read_only: false,
             allow_foreign: false,
             host_config_dir: None,
             intent_log_dir: None,
-            scan_dir: None,
-            auto_scan_when_empty: true,
-            reject_other_disk_pools: false,
+            scan: ScanConfig::default(),
             allow_missing_payloads: false,
             allow_bind_errors: false,
             rw_member_spec: None,

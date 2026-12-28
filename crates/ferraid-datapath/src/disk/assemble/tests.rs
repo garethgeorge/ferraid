@@ -10,9 +10,9 @@ use crate::disk::gpt::{
 use crate::disk::gpt::{generate_gpt_uuid, plan_member_gpt, write_gpt_layout};
 use crate::disk::host_config::host_config_path;
 use crate::disk::host_config::{CONFIG_IMG_FILENAME, create_or_ensure_config_img};
-use crate::disk::probe::{ProbeOptions, ProbedDisk, ProbedSlice, SliceOrigin};
+use crate::disk::probe::{ProbedDisk, ProbedSlice, ScanConfig, SliceOrigin};
 use crate::io::uring_dev::UringReactor;
-use crate::test_support::{make_sparse, tempdir};
+use crate::test_support::{AttachedSet, make_sparse, tempdir};
 use ferraid_core::config_store::ReplicaId;
 use ferraid_core::layout::align_down;
 use ferraid_core::meta::{ARRAY_META_FORMAT_VERSION, ConfigPlacement, DEFAULT_IO_ALIGN, PoolName};
@@ -155,12 +155,14 @@ fn assemble_for_daemon_handles_absent_slots_and_inaccessible_host_dir() {
     );
 
     let reactor = Rc::new(UringReactor::new(16).unwrap());
+    let attached = AttachedSet::from_paths(&[d0.clone(), p0.clone()]);
     let mut opts = OpenPoolOptions::for_pool("tank");
     opts.host_config_dir = Some(host_a.clone());
-    opts.allow_degraded = true;
+    opts.allow_missing_disks = true;
+    opts.scan = attached.scan.clone();
 
     // Omit d1: must assemble with d1 as dev: None, absent_ok: true, and host replica present.
-    let asm = assemble_for_daemon(&[d0.clone(), p0.clone()], &opts, &reactor).unwrap();
+    let asm = assemble_for_daemon(&opts, &reactor).unwrap();
     assert_eq!(asm.meta.array_guid.as_guid(), pool_guid);
     assert_eq!(asm.locality, PoolLocality::Local);
     assert!(asm.data[0].dev.is_some());
@@ -186,7 +188,7 @@ fn assemble_for_daemon_handles_absent_slots_and_inaccessible_host_dir() {
     std::fs::write(&bad_host, b"blocker").unwrap();
     opts.host_config_dir = Some(bad_host);
     opts.allow_foreign = true;
-    let asm2 = assemble_for_daemon(&[d0, p0], &opts, &reactor).unwrap();
+    let asm2 = assemble_for_daemon(&opts, &reactor).unwrap();
     assert_eq!(asm2.meta.array_guid.as_guid(), pool_guid);
     assert!(asm2.host_path.is_none());
     assert_eq!(asm2.mirror.disk_count(), 2);
@@ -253,7 +255,8 @@ fn open_offline_pool_separates_payload_and_meta_and_rejects_foreign() {
     let mut foreign_opts = OpenPoolOptions::for_pool("vault");
     foreign_opts.host_config_dir = Some(host_empty);
     foreign_opts.allow_foreign = false;
-    let foreign_err = open_offline_pool(&[d0.clone(), p0.clone()], &foreign_opts)
+    foreign_opts.scan = ScanConfig::only_dir(tmp.path());
+    let foreign_err = open_offline_pool(&foreign_opts)
         .err()
         .expect("foreign pool must be rejected");
     assert!(matches!(
@@ -268,12 +271,12 @@ fn open_offline_pool_separates_payload_and_meta_and_rejects_foreign() {
         Some(ConflictReason::ForeignPoolNotImported { pool_guid })
     );
 
-    // Offline open with allow_degraded works and separates payload/meta cleanly.
+    // Offline open works and separates payload/meta cleanly.
     let mut opts = OpenPoolOptions::for_pool("vault");
     opts.host_config_dir = Some(host_a);
-    opts.allow_degraded = true;
-    opts.auto_scan_when_empty = false;
-    let off = open_offline_pool(&[d0, p0], &opts).unwrap();
+    opts.allow_missing_disks = true;
+    opts.scan = ScanConfig::only_dir(tmp.path());
+    let off = open_offline_pool(&opts).unwrap();
     assert_eq!(off.meta.array_guid.as_guid(), pool_guid);
     assert_eq!(off.locality, PoolLocality::Local);
     let d_off = off.disks.get(&d_pu).unwrap();
@@ -396,14 +399,14 @@ fn stale_locked_p2_spare_does_not_block_daemon_or_offline_assembly() {
     let reactor = Rc::new(UringReactor::new(16).unwrap());
     let mut opts = OpenPoolOptions::for_pool("twophase");
     opts.host_config_dir = Some(host_a.clone());
-    opts.auto_scan_when_empty = false;
+    opts.scan = ScanConfig::only_dir(tmp.path());
 
     // Phase 1 read-only open against an empty host_b (allow_foreign) MUST NOT create host_b/config.img!
     let mut ro_opts = opts.clone();
     ro_opts.host_config_dir = Some(host_b.clone());
     ro_opts.allow_foreign = true;
     ro_opts.read_only = true;
-    let ro_off = open_offline_pool(&[d0.clone(), p0.clone(), stale_d0.clone()], &ro_opts)
+    let ro_off = open_offline_pool(&ro_opts)
         .expect("read-only offline open must ignore locked stale P2 spare");
     assert_eq!(ro_off.seqno, active_seqno);
     assert!(
@@ -416,12 +419,8 @@ fn stale_locked_p2_spare_does_not_block_daemon_or_offline_assembly() {
     let mut foreign_rw_opts = opts.clone();
     foreign_rw_opts.host_config_dir = Some(host_b.clone());
     foreign_rw_opts.allow_foreign = true;
-    let asm = assemble_for_daemon(
-        &[d0.clone(), p0.clone(), stale_d0.clone()],
-        &foreign_rw_opts,
-        &reactor,
-    )
-    .expect("assemble_for_daemon must succeed while stale P2 spare is locked");
+    let asm = assemble_for_daemon(&foreign_rw_opts, &reactor)
+        .expect("assemble_for_daemon must succeed while stale P2 spare is locked");
     assert_eq!(asm.meta.array_guid.as_guid(), pool_guid);
     assert_eq!(asm.data[0].member.part_uuid.as_guid(), d0_pu);
     assert_eq!(asm.parity[0].member.part_uuid.as_guid(), p_pu);
@@ -430,14 +429,14 @@ fn stale_locked_p2_spare_does_not_block_daemon_or_offline_assembly() {
     drop(asm);
 
     // Offline RW open also succeeds while stale_d0 is locked...
-    let off = open_offline_pool(&[d0.clone(), p0.clone(), stale_d0.clone()], &opts)
+    let off = open_offline_pool(&opts)
         .expect("open_offline_pool must succeed while stale P2 spare is locked");
     assert_eq!(off.seqno, active_seqno);
     drop(off);
 
     // ...and even when stale_d0 is unlocked, open_offline_pool MUST NOT lock it!
     drop(held_stale_lock);
-    let off2 = open_offline_pool(&[d0.clone(), p0.clone(), stale_d0.clone()], &opts).unwrap();
+    let off2 = open_offline_pool(&opts).unwrap();
     assert!(
         open_exclusive_backing::<ReadWrite>(&stale_d0).is_ok(),
         "stale/ejected spare must remain unlocked after open_offline_pool"
@@ -455,7 +454,7 @@ fn stale_locked_p2_spare_does_not_block_daemon_or_offline_assembly() {
     // Active member flock contention surfaces typed AssembleError::LockContention
     // with BackingOpenError::FlockContention preserved as source.
     let _active_lock = open_exclusive_backing::<ReadWrite>(&d0).unwrap();
-    let busy_err = open_offline_pool(&[d0, p0], &opts)
+    let busy_err = open_offline_pool(&opts)
         .err()
         .expect("locked active member must fail with LockContention");
     assert!(matches!(
@@ -540,9 +539,9 @@ fn open_offline_pool_detects_real_concurrent_config_drift_between_phases() {
 
     let mut opts = OpenPoolOptions::for_pool("drift2p");
     opts.host_config_dir = Some(host_a);
-    opts.auto_scan_when_empty = false;
+    opts.scan = ScanConfig::only_dir(tmp.path());
 
-    let err = open_offline_pool(&[d0, p0], &opts)
+    let err = open_offline_pool(&opts)
         .err()
         .expect("concurrent seqno advance between Phase 1 and Phase 2 must fail");
     assert!(
@@ -603,6 +602,7 @@ fn claimed_device_set_excludes_parent_whole_disk_of_active_partition_leaves() {
             logical_bs: 512,
             is_block: true,
             is_partition: false,
+            has_holders: false,
             disk_guid: None,
             slices: vec![ProbedSlice {
                 origin: SliceOrigin::GptVirtual,
@@ -624,6 +624,7 @@ fn claimed_device_set_excludes_parent_whole_disk_of_active_partition_leaves() {
             logical_bs: 512,
             is_block: true,
             is_partition: true,
+            has_holders: false,
             disk_guid: None,
             slices: vec![ProbedSlice {
                 origin: SliceOrigin::KernelPartitionLeaf,
@@ -645,6 +646,7 @@ fn claimed_device_set_excludes_parent_whole_disk_of_active_partition_leaves() {
             logical_bs: 512,
             is_block: true,
             is_partition: false,
+            has_holders: false,
             disk_guid: None,
             slices: vec![ProbedSlice {
                 origin: SliceOrigin::GptVirtual,
@@ -652,6 +654,29 @@ fn claimed_device_set_excludes_parent_whole_disk_of_active_partition_leaves() {
                 slice_off: 1 << 20,
                 slice_len: 16 << 20,
                 part_uuid: Some(sdb1_pu),
+                gpt_type_guid: Some(crate::disk::gpt::LINUX_FILESYSTEM_TYPE_GUID.into()),
+                disk_guid: None,
+            }],
+            config_slices: Vec::new(),
+        },
+        // Unclaimed disk with active sysfs holders must never be offered as a spare.
+        ProbedDisk {
+            key: DeviceKey::Block(8, 32),
+            path: PathBuf::from("/dev/sdc"),
+            dev_num: (8, 32),
+            parent_dev_num: None,
+            dev_len_bytes: 20 << 20,
+            logical_bs: 512,
+            is_block: true,
+            is_partition: false,
+            has_holders: true,
+            disk_guid: None,
+            slices: vec![ProbedSlice {
+                origin: SliceOrigin::GptVirtual,
+                path: PathBuf::from("/dev/sdc"),
+                slice_off: 1 << 20,
+                slice_len: 16 << 20,
+                part_uuid: Some(guid(0x33)),
                 gpt_type_guid: Some(crate::disk::gpt::LINUX_FILESYSTEM_TYPE_GUID.into()),
                 disk_guid: None,
             }],
@@ -770,11 +795,7 @@ fn collect_resume_candidates_emits_slot2_payload_and_skips_esp() {
         write_gpt_layout(&f, dev_len, lbs, generate_gpt_uuid().unwrap(), &specs_b).unwrap();
     }
 
-    let probed = probe_disks(
-        &[spare_a.clone(), spare_b.clone()],
-        &ProbeOptions::default(),
-    )
-    .unwrap();
+    let probed = probe_disks(&ScanConfig::only_dir(tmp.path())).unwrap();
     let cands = collect_resume_candidates_with_claimed(&ClaimedDeviceSet::default(), &probed);
 
     assert!(
@@ -893,9 +914,13 @@ fn phase1_ignores_retired_spare_catches_split_brain_and_lag_and_recovers_via_acc
     ))
     .unwrap();
 
+    let all_three = AttachedSet::from_paths(&[d0.clone(), p0.clone(), stale.clone()]);
+    let active_two = AttachedSet::from_paths(&[d0.clone(), p0.clone()]);
+
     let mut opts = OpenPoolOptions::for_pool("f3pool-v2");
     opts.host_config_dir = Some(host_dir.clone());
-    let opened = open_offline_pool(&[d0.clone(), p0.clone(), stale.clone()], &opts)
+    opts.scan = all_three.scan.clone();
+    let opened = open_offline_pool(&opts)
         .expect("retired spare at older seqno must be ignored and must not block assembly");
     assert_eq!(opened.seqno, 2);
     assert_eq!(opened.meta.array_name, "f3pool-v2");
@@ -911,8 +936,9 @@ fn phase1_ignores_retired_spare_catches_split_brain_and_lag_and_recovers_via_acc
     let lock_cfg =
         crate::disk::device::open_exclusive_backing::<crate::disk::device::ReadWrite>(&cfg_path)
             .unwrap();
-    let inspected = super::inspect_pool_readonly(&[d0.clone(), p0.clone()], &opts)
-        .expect("inspect_pool_readonly must succeed locklessly");
+    opts.scan = active_two.scan.clone();
+    let inspected =
+        super::inspect_pool_readonly(&opts).expect("inspect_pool_readonly must succeed locklessly");
     assert_eq!(inspected.seqno, 2);
     assert_eq!(inspected.locality, crate::disk::select::PoolLocality::Local);
     assert_eq!(inspected.host_config_dir, host_dir);
@@ -923,15 +949,14 @@ fn phase1_ignores_retired_spare_catches_split_brain_and_lag_and_recovers_via_acc
     std::fs::create_dir_all(&foreign_dir).unwrap();
     let mut foreign_opts = OpenPoolOptions::for_pool("f3pool-v2");
     foreign_opts.host_config_dir = Some(foreign_dir);
-    let foreign_err = super::inspect_pool_readonly(&[d0.clone(), p0.clone()], &foreign_opts)
-        .err()
-        .unwrap();
+    foreign_opts.scan = active_two.scan.clone();
+    let foreign_err = super::inspect_pool_readonly(&foreign_opts).err().unwrap();
     assert!(matches!(
         foreign_err.downcast_ref::<AssembleError>(),
         Some(AssembleError::ForeignPool { .. })
     ));
     foreign_opts.allow_foreign = true;
-    let foreign_ok = super::inspect_pool_readonly(&[d0.clone(), p0.clone()], &foreign_opts)
+    let foreign_ok = super::inspect_pool_readonly(&foreign_opts)
         .expect("allow_foreign must inspect foreign pool locklessly");
     assert_eq!(
         foreign_ok.locality,
@@ -947,7 +972,8 @@ fn phase1_ignores_retired_spare_catches_split_brain_and_lag_and_recovers_via_acc
     .unwrap();
     drop(stale_mirror);
 
-    let div_err = open_offline_pool(&[d0.clone(), p0.clone(), stale.clone()], &opts)
+    opts.scan = all_three.scan.clone();
+    let div_err = open_offline_pool(&opts)
         .err()
         .expect("equal-seqno split-brain must be refused");
     assert!(matches!(
@@ -991,7 +1017,8 @@ fn phase1_ignores_retired_spare_catches_split_brain_and_lag_and_recovers_via_acc
     assert_eq!(m_d0_host.seqno(), 4);
     drop(m_d0_host);
 
-    let lag_err = open_offline_pool(&[d0.clone(), p0.clone()], &opts)
+    opts.scan = active_two.scan.clone();
+    let lag_err = open_offline_pool(&opts)
         .err()
         .expect("active replica lagging by >= 2 seqnos must be refused");
     assert!(matches!(
@@ -1007,11 +1034,10 @@ fn phase1_ignores_retired_spare_catches_split_brain_and_lag_and_recovers_via_acc
     ));
 
     // Recover by accepting `data-0`: bypasses read_agree, commits seqno 5 across d0, p0, host.
-    let snap = inspect_replicas_for_recovery(&[d0.clone(), p0.clone()], &opts, "data-0").unwrap();
+    let snap = inspect_replicas_for_recovery(&opts, "data-0").unwrap();
     assert_eq!(snap.max_observed_seqno, 4);
     assert_eq!(snap.accepted_doc.seqno, 4);
-    let opened_rec =
-        open_replicas_for_recovery(&[d0.clone(), p0.clone()], &opts, "data-0", |_| Ok(())).unwrap();
+    let opened_rec = open_replicas_for_recovery(&opts, "data-0", |_| Ok(())).unwrap();
     let (new_seq, synced, final_meta) = opened_rec.commit().unwrap();
     assert_eq!(new_seq, 5);
     assert_eq!(synced, 3);
@@ -1019,7 +1045,7 @@ fn phase1_ignores_retired_spare_catches_split_brain_and_lag_and_recovers_via_acc
 
     // Pool now assembles cleanly at seqno 5 with all 3 replicas synchronized!
     let _ = p0_layout;
-    let clean = open_offline_pool(&[d0, p0], &opts).unwrap();
+    let clean = open_offline_pool(&opts).unwrap();
     assert_eq!(clean.seqno, 5);
     assert_eq!(clean.meta.region_size, 262_144);
     assert_eq!(clean.mirror.disk_count(), 2);
@@ -1274,7 +1300,7 @@ fn phase1_backing_store_and_resolve_edge_branches() {
     ));
 
     // 3. phase1_lockless_consensus: disk replica with part_uuid == None errors
-    //    when !allow_degraded and skips cleanly when allow_degraded.
+    //    when !allow_missing_disks and skips cleanly when allow_missing_disks.
     let bad_slice = crate::disk::probe::ProbedConfigSlice {
         key: crate::disk::device::device_key_for(&std::fs::metadata(&d0).unwrap())
             .unwrap()
@@ -1354,25 +1380,53 @@ fn phase1_backing_store_and_resolve_edge_branches() {
         "unexpected error: {missing_uring_err:#}"
     );
 
-    // 6. assemble_for_daemon degraded matrix: missing data/parity require allow_degraded.
+    // 6. assemble_for_daemon degraded matrix: missing data/parity require allow_missing_disks,
+    //    and missing BOTH reports ALL missing members together.
     let reactor = Rc::new(UringReactor::new(16).unwrap());
     let mut opts = OpenPoolOptions::for_pool("edgepool");
     opts.host_config_dir = Some(host_dir.clone());
-    opts.allow_degraded = false;
-    let Err(err) = assemble_for_daemon(std::slice::from_ref(&d0), &opts, &reactor) else {
+    opts.allow_missing_disks = false;
+
+    let only_d0 = AttachedSet::from_paths(std::slice::from_ref(&d0));
+    opts.scan = only_d0.scan.clone();
+    let Err(err) = assemble_for_daemon(&opts, &reactor) else {
         panic!("expected missing parity error");
     };
     assert!(matches!(
         err.downcast_ref::<AssembleError>(),
-        Some(AssembleError::DegradedRequiresFlag { role: "parity", .. })
+        Some(AssembleError::MissingMembers { missing, overridable: true, .. })
+            if missing.len() == 1 && missing[0].role == MemberRole::Parity
     ));
-    let Err(err) = assemble_for_daemon(std::slice::from_ref(&p0), &opts, &reactor) else {
+
+    let only_p0 = AttachedSet::from_paths(std::slice::from_ref(&p0));
+    opts.scan = only_p0.scan.clone();
+    let Err(err) = assemble_for_daemon(&opts, &reactor) else {
         panic!("expected missing data error");
     };
     assert!(matches!(
         err.downcast_ref::<AssembleError>(),
-        Some(AssembleError::DegradedRequiresFlag { role: "data", .. })
+        Some(AssembleError::MissingMembers { missing, overridable: true, .. })
+            if missing.len() == 1 && missing[0].role == MemberRole::Data
     ));
+
+    // Missing BOTH data-0 and parity-0 reports BOTH members in one structured error.
+    opts.scan = ScanConfig::empty();
+    let Err(err) = assemble_for_daemon(&opts, &reactor) else {
+        panic!("expected multi-disk missing error");
+    };
+    match err.downcast_ref::<AssembleError>() {
+        Some(AssembleError::MissingMembers {
+            pool,
+            missing,
+            overridable: true,
+            ..
+        }) => {
+            assert_eq!(pool, "edgepool");
+            let labels: Vec<&str> = missing.iter().map(|m| m.label.as_str()).collect();
+            assert_eq!(labels, vec!["data-0", "parity-0"]);
+        }
+        other => panic!("expected MissingMembers with both disks, got {other:?}"),
+    }
 
     // Offline `allow_missing_payloads = true` opens P2-only disks (missing P1 payload),
     // populating `dev = None`, `meta_dev = Some`, `payload_len`, and dedicated GPT `intent_part`.
@@ -1520,12 +1574,13 @@ fn phase1_backing_store_and_resolve_edge_branches() {
             .unwrap();
         smol::block_on(format_parity_intent(p0_p3_slice, &iparams)).unwrap();
 
+        let p2_attached = AttachedSet::from_paths(&[d0_p2_only.clone(), p0_p2_only.clone()]);
         let mut off_opts = OpenPoolOptions::for_pool("p2only");
         off_opts.host_config_dir = Some(host_dir.clone());
-        off_opts.auto_scan_when_empty = false;
+        off_opts.scan = p2_attached.scan.clone();
         off_opts.read_only = true;
         off_opts.allow_missing_payloads = true;
-        let offline = open_offline_pool(&[d0_p2_only.clone(), p0_p2_only.clone()], &off_opts)
+        let offline = open_offline_pool(&off_opts)
             .expect("P2-only disks must open cleanly with allow_missing_payloads = true");
         assert_eq!(offline.meta.array_guid, p2_guid);
         assert_eq!(offline.disks.len(), 2);
@@ -1554,7 +1609,7 @@ fn phase1_backing_store_and_resolve_edge_branches() {
 
         // Negative control: with `allow_missing_payloads = false`, P2-only disks are NOT populated.
         off_opts.allow_missing_payloads = false;
-        let without_flag = open_offline_pool(&[d0_p2_only, p0_p2_only], &off_opts).unwrap();
+        let without_flag = open_offline_pool(&off_opts).unwrap();
         assert!(without_flag.disks.is_empty());
     }
     reactor.cancel_and_drain();
@@ -1653,12 +1708,12 @@ fn inspect_pool_readonly_rejects_standalone_meta_leaf_before_bind_error_and_hand
     write_gpt_layout(&f, 16 << 20, 512, tbl.disk_guid, &p2_only).unwrap();
     drop(f);
 
+    let p2_set = AttachedSet::from_paths(&[d0_p2_only.clone(), p0.clone()]);
     let mut opts = OpenPoolOptions::for_pool("p2only");
     opts.host_config_dir = Some(host_dir);
-    opts.auto_scan_when_empty = false;
+    opts.scan = p2_set.scan.clone();
     opts.allow_missing_payloads = false;
-    let without_p2 =
-        super::inspect_pool_readonly(&[d0_p2_only.clone(), p0.clone()], &opts).unwrap();
+    let without_p2 = super::inspect_pool_readonly(&opts).unwrap();
     assert!(
         !without_p2
             .present_members
@@ -1671,10 +1726,16 @@ fn inspect_pool_readonly_rejects_standalone_meta_leaf_before_bind_error_and_hand
     );
 
     opts.allow_missing_payloads = true;
-    let with_p2 = super::inspect_pool_readonly(&[d0_p2_only.clone(), p0.clone()], &opts).unwrap();
+    let with_p2 = super::inspect_pool_readonly(&opts).unwrap();
     assert_eq!(
-        with_p2.present_members.get(&fmt_d0.part_uuid.as_guid()),
-        Some(&d0_p2_only)
+        std::fs::canonicalize(
+            with_p2
+                .present_members
+                .get(&fmt_d0.part_uuid.as_guid())
+                .unwrap()
+        )
+        .unwrap(),
+        std::fs::canonicalize(&d0_p2_only).unwrap()
     );
     assert!(
         with_p2
@@ -1683,7 +1744,7 @@ fn inspect_pool_readonly_rejects_standalone_meta_leaf_before_bind_error_and_hand
     );
 
     // Direct helper check + precedence: InvalidMemberBacking must beat IdentityBindFailed.
-    let mut snap = phase1_inspect_pool(&[d0_p2_only, p0], &opts).unwrap();
+    let mut snap = phase1_inspect_pool(&opts).unwrap();
     let rep = snap.selected.disk_config_slices[0].clone();
     assert!(reject_standalone_meta_partition_leaf(&snap.selected.disks, &rep).is_ok());
     let disk = snap
@@ -1707,7 +1768,7 @@ fn inspect_pool_readonly_rejects_standalone_meta_leaf_before_bind_error_and_hand
             candidates: Vec::new(),
         });
     opts.allow_bind_errors = false;
-    let err = finish_inspect_pool(snap, false, &opts).err().unwrap();
+    let err = finish_inspect_pool(snap, &opts).err().unwrap();
     assert!(matches!(
         err.downcast_ref::<AssembleError>(),
         Some(AssembleError::InvalidMemberBacking { .. })
@@ -2022,7 +2083,7 @@ enum AssembleScenarioHint {
     ForeignRefused,
     ShrunkMember,
     ClonedActiveMember,
-    DegradedRequiresFlag,
+    MissingMembersRefusal,
     HostBeatsP2,
     P2BeatsHost,
     ActiveLagRefused,
@@ -2093,7 +2154,7 @@ fn sim_assemble_for_daemon_and_resume_candidates() {
             1 => Some(AssembleScenarioHint::ForeignRefused),
             2 => Some(AssembleScenarioHint::ShrunkMember),
             3 => Some(AssembleScenarioHint::ClonedActiveMember),
-            4 => Some(AssembleScenarioHint::DegradedRequiresFlag),
+            4 => Some(AssembleScenarioHint::MissingMembersRefusal),
             5 => Some(AssembleScenarioHint::HostBeatsP2),
             6 => Some(AssembleScenarioHint::P2BeatsHost),
             7 => Some(AssembleScenarioHint::ActiveLagRefused),
@@ -2110,7 +2171,7 @@ fn sim_assemble_for_daemon_and_resume_candidates() {
                     AssembleScenarioHint::ForeignRefused => (0, 0, 0),
                     AssembleScenarioHint::ShrunkMember => (0, 1, 0),
                     AssembleScenarioHint::ClonedActiveMember => (0, 1, 1),
-                    AssembleScenarioHint::DegradedRequiresFlag => (1, 1, 0),
+                    AssembleScenarioHint::MissingMembersRefusal => (1, 1, 0),
                     AssembleScenarioHint::HostBeatsP2 => (0, 1, 0),
                     AssembleScenarioHint::P2BeatsHost => (0, 1, 0),
                     AssembleScenarioHint::ActiveLagRefused => (0, 1, 0),
@@ -2229,13 +2290,14 @@ fn sim_assemble_for_daemon_and_resume_candidates() {
         if placement == ConfigPlacement::Host && has_host_cfg == 0 {
             let empty_host = tmp.path().join("host-empty");
             std::fs::create_dir_all(&empty_host).unwrap();
+            let dev_paths: Vec<PathBuf> = members_fx.iter().map(|m| m.path.clone()).collect();
+            let attached = AttachedSet::from_paths(&dev_paths);
             let mut opts = OpenPoolOptions::for_pool(pool_guid.to_hex());
             opts.host_config_dir = Some(empty_host);
             opts.allow_foreign = true;
-            opts.allow_degraded = true;
-            opts.auto_scan_when_empty = false;
-            let dev_paths: Vec<PathBuf> = members_fx.iter().map(|m| m.path.clone()).collect();
-            let err = assemble_for_daemon(&dev_paths, &opts, &reactor)
+            opts.allow_missing_disks = true;
+            opts.scan = attached.scan.clone();
+            let err = assemble_for_daemon(&opts, &reactor)
                 .err()
                 .expect("Host placement without host config.img must fail closed");
             assert!(
@@ -2372,9 +2434,9 @@ fn sim_assemble_for_daemon_and_resume_candidates() {
         drop(mirror);
 
         // ---- Decide scenario faults ----
-        let (read_only, allow_degraded, allow_foreign) = match hint {
+        let (read_only, allow_missing_disks, allow_foreign) = match hint {
             Some(AssembleScenarioHint::ForeignRefused) => (false, true, false),
-            Some(AssembleScenarioHint::DegradedRequiresFlag) => (false, false, true),
+            Some(AssembleScenarioHint::MissingMembersRefusal) => (false, false, true),
             Some(AssembleScenarioHint::ReadOnlyWithStaleSpares) => (true, true, true),
             Some(_) => (false, true, true),
             None => (
@@ -2386,7 +2448,7 @@ fn sim_assemble_for_daemon_and_resume_candidates() {
 
         // Pick member omissions (0..=2, keeping at least 1 present member).
         match hint {
-            Some(AssembleScenarioHint::DegradedRequiresFlag) => {
+            Some(AssembleScenarioHint::MissingMembersRefusal) => {
                 members_fx[0].omitted = true;
             }
             Some(_) => {}
@@ -2746,15 +2808,16 @@ fn sim_assemble_for_daemon_and_resume_candidates() {
 
         let winning_ver = all_valid_versions.iter().copied().max();
 
+        let attached = AttachedSet::from_paths(&devices);
         let mut opts = OpenPoolOptions::for_pool(pool_guid.to_hex());
         opts.host_config_dir = Some(host_dir.clone());
         opts.intent_log_dir = Some(intent_dir.clone());
-        opts.allow_degraded = allow_degraded;
+        opts.allow_missing_disks = allow_missing_disks;
         opts.allow_foreign = allow_foreign;
         opts.read_only = read_only;
-        opts.auto_scan_when_empty = false;
+        opts.scan = attached.scan.clone();
 
-        let res = assemble_for_daemon(&devices, &opts, &reactor);
+        let res = assemble_for_daemon(&opts, &reactor);
 
         // ---- Exact fail-closed vs success oracle verification ----
         if !has_any_valid_config {
@@ -2865,42 +2928,40 @@ fn sim_assemble_for_daemon_and_resume_candidates() {
             continue;
         }
 
-        let mut expected_degraded: Option<(&'static str, &'static str)> = None;
-        for (i, m) in win_meta.members.iter().enumerate() {
-            if m.role() == MemberRole::Data
-                && m.state == MemberState::Ok
-                && members_fx[i].omitted
-                && !allow_degraded
-            {
-                expected_degraded = Some(("data", "missing"));
-                break;
-            }
-        }
-        if expected_degraded.is_none() {
-            for (i, m) in win_meta.members.iter().enumerate() {
-                if m.role() == MemberRole::Parity
-                    && m.state == MemberState::Ok
-                    && members_fx[i].omitted
-                    && !allow_degraded
-                {
-                    expected_degraded = Some(("parity", "missing"));
-                    break;
+        let expected_missing_guids: Vec<Guid> = if !allow_missing_disks {
+            let mut missing = Vec::new();
+            for role in [MemberRole::Data, MemberRole::Parity] {
+                for (i, m) in win_meta.members.iter().enumerate() {
+                    if m.role() == role && m.state == MemberState::Ok && members_fx[i].omitted {
+                        missing.push(m.part_uuid.as_guid());
+                    }
                 }
             }
-        }
+            missing
+        } else {
+            Vec::new()
+        };
 
-        if let Some((exp_role, exp_reason)) = expected_degraded {
+        if !expected_missing_guids.is_empty() {
             let err = res
                 .err()
-                .expect("degraded array without flag must fail closed");
-            assert!(
-                matches!(
-                    err.downcast_ref::<AssembleError>(),
-                    Some(AssembleError::DegradedRequiresFlag { role, reason, .. })
-                        if *role == exp_role && *reason == exp_reason
+                .expect("missing Ok member(s) without flag must fail closed");
+            match err.downcast_ref::<AssembleError>() {
+                Some(AssembleError::MissingMembers {
+                    missing,
+                    overridable: true,
+                    ..
+                }) => {
+                    let got_guids: Vec<Guid> = missing.iter().map(|m| m.guid).collect();
+                    assert_eq!(
+                        got_guids, expected_missing_guids,
+                        "seed {seed:#x} iter {iter}: missing member set mismatch"
+                    );
+                }
+                _ => panic!(
+                    "seed {seed:#x} iter {iter}: expected MissingMembers({expected_missing_guids:?}), got {err:#}"
                 ),
-                "seed {seed:#x} iter {iter}: expected DegradedRequiresFlag({exp_role}, {exp_reason}), got {err:#}"
-            );
+            }
             fail_degraded_flag += 1;
             continue;
         }
@@ -2908,7 +2969,7 @@ fn sim_assemble_for_daemon_and_resume_candidates() {
         let asm = res.unwrap_or_else(|e| {
             panic!(
                 "seed {seed:#x} iter {iter} (D={d} P={p} placement={placement:?} \
-                 has_host={has_host_cfg} ro={read_only} deg={allow_degraded} \
+                 has_host={has_host_cfg} ro={read_only} deg={allow_missing_disks} \
                  for={allow_foreign}): unexpected assemble_for_daemon failure: {e:#}"
             )
         });
@@ -2976,8 +3037,9 @@ fn sim_assemble_for_daemon_and_resume_candidates() {
                 assert!(!md.absent_ok);
                 assert_eq!(md.payload_len, exp_m.usable_bytes);
                 let canon_fx = std::fs::canonicalize(&fx.path).unwrap();
-                assert_eq!(md.path, canon_fx);
-                assert!(seen_paths.insert(md.path.clone()));
+                let canon_md = std::fs::canonicalize(&md.path).unwrap();
+                assert_eq!(canon_md, canon_fx);
+                assert!(seen_paths.insert(canon_md.clone()));
                 active_canon_paths.insert(canon_fx);
                 assert_eq!(md.meta_dev.is_some(), fx.meta_uuid.is_some());
                 if fx.grown {
@@ -3048,15 +3110,16 @@ fn sim_assemble_for_daemon_and_resume_candidates() {
         let check_resume_cands = |cands: &[ResumeCandidate]| {
             let mut seen_cands: BTreeSet<(PathBuf, Option<Guid>, Option<Guid>)> = BTreeSet::new();
             for c in cands {
-                assert!(!active_canon_paths.contains(&c.spare_path));
-                assert!(seen_cands.insert((c.spare_path.clone(), c.part_uuid, c.meta_part_uuid)));
+                let canon = std::fs::canonicalize(&c.spare_path).unwrap();
+                assert!(!active_canon_paths.contains(&canon));
+                assert!(seen_cands.insert((canon, c.part_uuid, c.meta_part_uuid)));
             }
             assert_eq!(seen_cands, expected_resume_set);
         };
 
         if read_only {
             assert!(asm.resume_candidates.is_empty());
-            let probed = probe_disks(&devices, &ProbeOptions::default()).unwrap();
+            let probed = probe_disks(&attached.scan).unwrap();
             let direct_cands = collect_resume_candidates(&[], &asm.data, &asm.parity, &probed);
             check_resume_cands(&direct_cands);
             if !direct_cands.is_empty() {
@@ -3078,7 +3141,10 @@ fn sim_assemble_for_daemon_and_resume_candidates() {
                     .iter()
                     .find(|c| c.part_uuid == Some(loaded.new_part_uuid.as_guid()))
                     .expect("rebuild.state spare must be present in resume_candidates");
-                assert_eq!(&matched.spare_path, expected_spare_path);
+                assert_eq!(
+                    std::fs::canonicalize(&matched.spare_path).unwrap(),
+                    *expected_spare_path
+                );
                 assert_eq!(
                     matched.meta_part_uuid,
                     loaded.new_meta_part_uuid.map(MetaPartUuid::as_guid)
@@ -3251,9 +3317,9 @@ fn local_corrupt_zero_byte_config_img_refused_when_foreign_disallowed() {
     let mut opts = OpenPoolOptions::for_pool("corruptpool");
     opts.host_config_dir = Some(corrupt_host.clone());
     opts.allow_foreign = false;
-    opts.auto_scan_when_empty = false;
+    opts.scan = ScanConfig::only_dir(tmp.path());
 
-    let off_err = open_offline_pool(&[d0.clone(), p0.clone()], &opts)
+    let off_err = open_offline_pool(&opts)
         .err()
         .expect("open_offline_pool(allow_foreign=false) must refuse LocalCorrupt");
     assert!(
@@ -3265,7 +3331,7 @@ fn local_corrupt_zero_byte_config_img_refused_when_foreign_disallowed() {
     );
 
     let reactor = Rc::new(UringReactor::new(16).unwrap());
-    let daemon_err = assemble_for_daemon(&[d0, p0], &opts, &reactor)
+    let daemon_err = assemble_for_daemon(&opts, &reactor)
         .err()
         .expect("assemble_for_daemon(allow_foreign=false) must refuse LocalCorrupt");
     assert!(
@@ -3392,8 +3458,8 @@ fn phase2_open_pool_locked_failure_rolls_back_newly_created_config_img() {
     let mut opts = OpenPoolOptions::for_pool("rollbackpool");
     opts.host_config_dir = Some(host_b.clone());
     opts.allow_foreign = true;
-    opts.auto_scan_when_empty = false;
-    let err = open_offline_pool(&[d0.clone(), p0.clone()], &opts)
+    opts.scan = ScanConfig::only_dir(tmp.path());
+    let err = open_offline_pool(&opts)
         .err()
         .expect("injected Phase-2 config drift must fail");
     assert!(
@@ -3413,23 +3479,25 @@ fn phase2_open_pool_locked_failure_rolls_back_newly_created_config_img() {
     );
 
     // Case 2: Foreign boot (`allow_foreign = true`) with empty `host_b` that fails in
-    // `assemble_for_daemon` (missing parity without `--allow-degraded`) must also roll back
+    // `assemble_for_daemon` (missing parity without `--allow-missing-disks`) must also roll back
     // newly created `host_b/<guid>/config.img`, leaving locality `Foreign`.
     let reactor = Rc::new(UringReactor::new(16).unwrap());
+    let only_d0 = AttachedSet::from_paths(std::slice::from_ref(&d0));
     let mut foreign_opts = OpenPoolOptions::for_pool("rollbackpool");
     foreign_opts.host_config_dir = Some(host_b.clone());
     foreign_opts.allow_foreign = true;
-    foreign_opts.allow_degraded = false;
-    foreign_opts.auto_scan_when_empty = false;
-    let deg_err = assemble_for_daemon(std::slice::from_ref(&d0), &foreign_opts, &reactor)
+    foreign_opts.allow_missing_disks = false;
+    foreign_opts.scan = only_d0.scan.clone();
+    let deg_err = assemble_for_daemon(&foreign_opts, &reactor)
         .err()
-        .expect("missing parity without allow_degraded must fail");
+        .expect("missing parity without allow_missing_disks must fail");
     assert!(
         matches!(
             deg_err.downcast_ref::<AssembleError>(),
-            Some(AssembleError::DegradedRequiresFlag { role: "parity", .. })
+            Some(AssembleError::MissingMembers { missing, overridable: true, .. })
+                if missing.len() == 1 && missing[0].role == MemberRole::Parity
         ),
-        "expected DegradedRequiresFlag, got: {deg_err:#}"
+        "expected MissingMembers(parity), got: {deg_err:#}"
     );
     assert!(
         !cfg_b.exists() && !cfg_b.parent().unwrap().exists(),
@@ -3443,7 +3511,7 @@ fn phase2_open_pool_locked_failure_rolls_back_newly_created_config_img() {
 }
 
 #[test]
-fn assemble_allows_committed_failed_data_without_allow_degraded_and_rejects_absent_ok() {
+fn assemble_allows_committed_failed_data_without_allow_missing_disks_and_rejects_absent_ok() {
     let dir = tempdir();
     let host_dir = dir.path().join("host");
     let d0 = dir.path().join("d0.img");
@@ -3521,43 +3589,48 @@ fn assemble_allows_committed_failed_data_without_allow_degraded_and_rejects_abse
     let reactor = Rc::new(UringReactor::new(16).unwrap());
     let mut opts = OpenPoolOptions::for_pool("faildata");
     opts.host_config_dir = Some(host_dir);
-    opts.allow_degraded = false;
-    opts.auto_scan_when_empty = false;
+    opts.allow_missing_disks = false;
 
-    // 1. Committed `MemberState::Failed` data disk PRESENT assembles without `--allow-degraded`.
+    // 1. Committed `MemberState::Failed` data disk PRESENT assembles without `--allow-missing-disks`.
     {
-        let asm = assemble_for_daemon(&[d0.clone(), d1.clone(), p0.clone()], &opts, &reactor)
-            .expect("present committed-Failed data disk must assemble without --allow-degraded");
+        opts.scan = ScanConfig::only_dir(dir.path());
+        let asm = assemble_for_daemon(&opts, &reactor).expect(
+            "present committed-Failed data disk must assemble without --allow-missing-disks",
+        );
         assert_eq!(asm.data.len(), 2);
         assert_eq!(asm.data[1].member.state, MemberState::Failed);
         assert!(asm.data[1].dev.is_some());
         assert!(!asm.data[1].absent_ok);
     }
 
-    // 2. Committed `MemberState::Failed` data disk ABSENT also assembles without `--allow-degraded`.
+    // 2. Committed `MemberState::Failed` data disk ABSENT also assembles without `--allow-missing-disks`.
     {
-        let asm = assemble_for_daemon(&[d0.clone(), p0.clone()], &opts, &reactor)
-            .expect("absent committed-Failed data disk must assemble without --allow-degraded");
+        let without_d1 = AttachedSet::from_paths(&[d0.clone(), p0.clone()]);
+        opts.scan = without_d1.scan.clone();
+        let asm = assemble_for_daemon(&opts, &reactor).expect(
+            "absent committed-Failed data disk must assemble without --allow-missing-disks",
+        );
         assert_eq!(asm.data.len(), 2);
         assert_eq!(asm.data[1].member.state, MemberState::Failed);
         assert!(asm.data[1].dev.is_none());
         assert!(!asm.data[1].absent_ok);
     }
 
-    // 3. Newly absent `MemberState::Ok` data disk (`d0` omitted) STILL requires `--allow-degraded`.
-    let err = assemble_for_daemon(&[d1, p0], &opts, &reactor)
+    // 3. Newly absent `MemberState::Ok` data disk (`d0` omitted) STILL requires `--allow-missing-disks`.
+    let without_d0 = AttachedSet::from_paths(&[d1, p0]);
+    opts.scan = without_d0.scan.clone();
+    let err = assemble_for_daemon(&opts, &reactor)
         .err()
-        .expect("missing Ok data disk without --allow-degraded must fail");
+        .expect("missing Ok data disk without --allow-missing-disks must fail");
     assert!(
         matches!(
             err.downcast_ref::<AssembleError>(),
-            Some(AssembleError::DegradedRequiresFlag {
-                role: "data",
-                reason: "missing",
-                ..
-            })
+            Some(AssembleError::MissingMembers { missing, overridable: true, .. })
+                if missing.len() == 1
+                    && missing[0].role == MemberRole::Data
+                    && missing[0].reason == "missing"
         ),
-        "expected DegradedRequiresFlag(data, missing), got: {err:#}"
+        "expected MissingMembers(data, missing), got: {err:#}"
     );
     reactor.cancel_and_drain();
 }

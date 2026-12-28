@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, ensure};
 use ferraid_core::meta::{ArrayMeta, Guid, MemberRole, PayloadPartUuid};
 use ferraid_datapath::disk::device::{
-    BackingRef, ExclusiveBacking, ReadOnly, open_exclusive_backing, open_inspect_backing,
+    BackingRef, DeviceKey, ExclusiveBacking, ReadOnly, device_key_for, open_exclusive_backing,
+    open_inspect_backing,
 };
 use ferraid_datapath::disk::member_format::probe_zero_touch_member;
 use ferraid_datapath::disk::planner::{FingerprintTarget, PlanError, fingerprint_plan};
@@ -14,6 +15,8 @@ use ferraid_datapath::disk::preflight::{
     InspectedDevice, PlannedAction, PreflightOpts, TargetRole, assess_target_policy,
     dedup_canonical_devices, inspect_backing,
 };
+#[cfg(any(test, feature = "test-utils"))]
+use ferraid_datapath::disk::probe::ScanConfig;
 use ferraid_proto::rpc::{ActionPlan, ConfirmFlags};
 
 use crate::admin::op::{LocalPoolTarget, OfflineOp, PoolView, verify_plan_and_outcomes};
@@ -23,7 +26,7 @@ use super::sync_and_commit_offline_update;
 
 // ---- Offline `rebind` (manual GPT Partition UUID recovery) -----------------
 
-/// Summary of [`RebindDiskOp`] / `rebind_disks_with_devices`.
+/// Summary of [`RebindDiskOp`] / `rebind_disks`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RebindReport {
     pub array_name: String,
@@ -142,6 +145,11 @@ fn plan_rebind(
         });
     }
 
+    // Require every OTHER `MemberState::Ok` member (including all `Ok`
+    // config-bearing replicas on `OnDisk` pools) to be present so rebind never
+    // silently leaves on-disk config replicas lagging behind host `config.img`.
+    view.require_ok_members_present_excluding(&seen_guids)?;
+
     let mut preview = view.meta.clone();
     apply_rebinds(
         &mut preview,
@@ -193,7 +201,7 @@ impl<'a> OfflineOp for RebindDiskOp<'a> {
 
     fn preview(&self) -> Result<ActionPlan> {
         let map_paths = validate_rebind_maps(self.maps)?;
-        let ro = self.target.inspect(true)?;
+        let ro = self.target.inspect(true, false)?;
         let opened = map_paths
             .iter()
             .map(|p| {
@@ -212,20 +220,38 @@ impl<'a> OfflineOp for RebindDiskOp<'a> {
     }
 
     fn apply(&self, expected: Option<&ActionPlan>) -> Result<RebindReport> {
+        enum RebindTargetLock {
+            PoolLock(DeviceKey),
+            Extra(ExclusiveBacking<ReadOnly>),
+        }
+
         let map_paths = validate_rebind_maps(self.maps)?;
-        let mut locked = self.target.lock(true, None)?;
+        let mut locked = self.target.lock(true, false, None)?;
         let lp = &mut locked.lp;
-        let locks: Vec<ExclusiveBacking<ReadOnly>> = map_paths
+        let target_locks: Vec<RebindTargetLock> = map_paths
             .iter()
             .map(|p| {
-                open_exclusive_backing::<ReadOnly>(p).with_context(|| {
+                if let Some((key, _, _)) =
+                    std::fs::metadata(p).ok().and_then(|md| device_key_for(&md))
+                    && lp.locks.contains_key(&key)
+                {
+                    return Ok(RebindTargetLock::PoolLock(key));
+                }
+                let lock = open_exclusive_backing::<ReadOnly>(p).with_context(|| {
                     format!("pre-flight check failed for rebind target {}", p.display())
-                })
+                })?;
+                Ok(RebindTargetLock::Extra(lock))
             })
             .collect::<Result<Vec<_>>>()?;
 
         let (live_plan, planned) = {
-            let backings: Vec<BackingRef<'_>> = locks.iter().map(|b| b.as_backing_ref()).collect();
+            let backings: Vec<BackingRef<'_>> = target_locks
+                .iter()
+                .map(|t| match t {
+                    RebindTargetLock::PoolLock(key) => lp.locks[key].as_backing_ref(),
+                    RebindTargetLock::Extra(lock) => lock.as_backing_ref(),
+                })
+                .collect();
             plan_rebind(
                 &PoolView::from_offline(lp),
                 self.maps,
@@ -251,7 +277,7 @@ impl<'a> OfflineOp for RebindDiskOp<'a> {
             |m| apply_rebinds(m, planned.iter().map(|p| (p.role, p.slot, p.new_uuid))),
         )?;
 
-        drop(locks);
+        drop(target_locks);
 
         Ok(RebindReport {
             array_name: lp.meta.array_name.to_string(),
@@ -267,22 +293,10 @@ impl<'a> OfflineOp for RebindDiskOp<'a> {
 
 /// Explicitly rebind member GPT `part_uuid`s (`--map LABEL=PATH`) on stopped
 /// members without Partition 2 config metadata (`has_config == false`).
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 pub fn rebind_disks(
     pool: &str,
-    maps: &[(String, PathBuf)],
-    host_config_dir: Option<&Path>,
-    force: bool,
-    run_dir: Option<&Path>,
-) -> Result<RebindReport> {
-    rebind_disks_with_devices(pool, &[], maps, host_config_dir, force, run_dir)
-}
-
-/// Like `rebind_disks`, additionally accepting explicit `member_devices`.
-#[cfg(any(test, feature = "test-utils"))]
-pub fn rebind_disks_with_devices(
-    pool: &str,
-    member_devices: &[PathBuf],
+    scan: &ScanConfig,
     maps: &[(String, PathBuf)],
     host_config_dir: Option<&Path>,
     force: bool,
@@ -291,7 +305,7 @@ pub fn rebind_disks_with_devices(
     RebindDiskOp {
         target: LocalPoolTarget {
             pool,
-            member_devices,
+            scan,
             host_config_dir,
             run_dir,
         },

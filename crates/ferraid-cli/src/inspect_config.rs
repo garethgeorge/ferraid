@@ -4,18 +4,20 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::Result;
 use serde::Serialize;
 
 use ferraid_core::format::config_page::{DecodedConfigPage, SlotInspectStatus};
 use ferraid_core::format::sealed::PAGE_SIZE;
-use ferraid_core::meta::{ArrayMeta, Guid, Hash128, MemberRole, PoolGuid};
+use ferraid_core::meta::{ArrayMeta, Guid, Hash128, MemberRole, MemberState, PoolGuid};
+use ferraid_datapath::disk::assemble::{MissingMember, format_missing_members_lines};
 use ferraid_datapath::disk::config_inspect::{
     inspect_config_location, resolve_config_replica_locations,
 };
 use ferraid_datapath::disk::host_config::CONFIG_IMG_FILENAME;
+use ferraid_datapath::disk::probe::ScanConfig;
 
 use crate::cli::{role_str, state_str};
 use crate::output::CommandOutcome;
@@ -27,6 +29,8 @@ use crate::render::{RenderStyle, human_bytes};
 pub struct InspectConfigOutput {
     pub target: String,
     pub replicas: Vec<InspectedReplica>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_members: Vec<MissingMember>,
 }
 
 /// Staleness annotation attached to a retired on-disk replica whose
@@ -146,6 +150,7 @@ fn annotate_retired_replicas(replicas: &mut [InspectedReplica]) {
         .meta
         .members
         .iter()
+        .filter(|m| m.state == MemberState::Ok)
         .filter_map(|m| m.meta_part_uuid.map(|u| u.as_guid()))
         .collect();
 
@@ -171,16 +176,15 @@ fn annotate_retired_replicas(replicas: &mut [InspectedReplica]) {
 /// build the full [`InspectConfigOutput`]. Strictly read-only, zero `LOCK_EX`.
 pub fn inspect_config_target(
     target: &str,
-    devices: &[PathBuf],
-    scan_dir: Option<&Path>,
+    scan: &ScanConfig,
     host_config_dir: Option<&Path>,
 ) -> Result<InspectConfigOutput> {
     let trimmed = target.trim();
     let direct_path = is_direct_path_target(trimmed);
-    let locs = resolve_config_replica_locations(trimmed, devices, scan_dir, host_config_dir)?;
+    let resolved = resolve_config_replica_locations(trimmed, scan, host_config_dir)?;
 
-    let mut replicas = Vec::with_capacity(locs.len());
-    for loc in &locs {
+    let mut replicas = Vec::with_capacity(resolved.locations.len());
+    for loc in &resolved.locations {
         let report = inspect_config_location(loc)?;
         let [s0, s1] = report.slots;
         replicas.push(InspectedReplica {
@@ -202,8 +206,9 @@ pub fn inspect_config_target(
     }
 
     Ok(InspectConfigOutput {
-        target: trimmed.to_string(),
+        target: resolved.pool_name.unwrap_or_else(|| trimmed.to_string()),
         replicas,
+        missing_members: resolved.missing_members,
     })
 }
 
@@ -435,18 +440,23 @@ pub fn format_inspect_config(out_data: &InspectConfigOutput, style: RenderStyle)
             format_array_meta(&mut out, group.meta, style);
         }
     }
+    if !out_data.missing_members.is_empty() {
+        let dash = if style.unicode { "—" } else { "--" };
+        let body = format_missing_members_lines(&out_data.target, &out_data.missing_members, dash);
+        let _ = writeln!(out);
+        let _ = writeln!(out, "{} {body}", style.amber("WARNING:"));
+    }
     out
 }
 
 /// CLI entrypoint for `ferraid inspect-config <TARGET>`.
 pub fn cmd_inspect_config(
     target: &str,
-    devices: &[PathBuf],
-    scan_dir: Option<&Path>,
+    scan: &ScanConfig,
     host_config_dir: Option<&Path>,
     style: RenderStyle,
 ) -> Result<CommandOutcome> {
-    let report = inspect_config_target(target, devices, scan_dir, host_config_dir)?;
+    let report = inspect_config_target(target, scan, host_config_dir)?;
     let human = format_inspect_config(&report, style);
     CommandOutcome::ok(human, &report)
 }
@@ -459,6 +469,7 @@ mod tests {
     use ferraid_control::admin::pool_create::{
         CreateOptions, DataInitMode, format_pool_with_options,
     };
+    use ferraid_control::test_support::AttachedSet;
     use ferraid_core::file_dev::FileDev;
     use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
     use ferraid_core::meta::{ConfigPlacement, Guid};
@@ -494,11 +505,12 @@ mod tests {
 
         let run_dir = dir.path().join("run");
         std::fs::create_dir_all(&run_dir).unwrap();
+        let scan = ScanConfig::only_dir(dir.path());
         // Bump seqno to 2 via offline rename so both Slot A and Slot B are populated!
         pool_admin::rename_pool_offline(
             "inspectpool",
             "inspected",
-            &[d0.clone(), p0.clone()],
+            &scan,
             Some(&host_dir),
             Some(&run_dir),
         )
@@ -508,8 +520,7 @@ mod tests {
         let _lock = FileDev::open_locked(&d0).unwrap();
         let outcome = cmd_inspect_config(
             &d0.display().to_string(),
-            &[],
-            None,
+            &ScanConfig::empty(),
             None,
             RenderStyle::PLAIN,
         )
@@ -543,8 +554,7 @@ mod tests {
         }
         let outcome_part = cmd_inspect_config(
             &p2_copy.display().to_string(),
-            &[],
-            None,
+            &ScanConfig::empty(),
             None,
             RenderStyle::PLAIN,
         )
@@ -572,8 +582,7 @@ mod tests {
         let _host_lock = FileDev::open_locked(&cfg_img).unwrap();
         let outcome_img = cmd_inspect_config(
             &cfg_img.display().to_string(),
-            &[],
-            None,
+            &ScanConfig::empty(),
             None,
             RenderStyle::PLAIN,
         )
@@ -617,7 +626,9 @@ mod tests {
         .unwrap();
 
         // Zero-touch adopted data disk has GPT without Partition 2 -> clear error.
-        let err = inspect_config_target(&d0.display().to_string(), &[], None, None).unwrap_err();
+        let empty_scan = ScanConfig::empty();
+        let scan = ScanConfig::only_dir(dir.path());
+        let err = inspect_config_target(&d0.display().to_string(), &empty_scan, None).unwrap_err();
         assert!(
             format!("{err:#}").contains("no ferraid config partition"),
             "got: {err:#}"
@@ -629,7 +640,7 @@ mod tests {
         pool_admin::rename_pool_offline(
             "corruptpool",
             "corrupt2",
-            std::slice::from_ref(&p0),
+            &scan,
             Some(&host_dir),
             Some(&run_dir),
         )
@@ -637,7 +648,7 @@ mod tests {
         // Corrupt the active Slot (Slot A at offset 0) and confirm fallback to Slot B (seqno=1).
         let cfg_img = host_config_path(&host_dir.join(created.array_guid.to_hex()));
         let pre_rep =
-            inspect_config_target(&cfg_img.display().to_string(), &[], None, None).unwrap();
+            inspect_config_target(&cfg_img.display().to_string(), &empty_scan, None).unwrap();
         assert_eq!(pre_rep.replicas[0].active_slot.as_deref(), Some("A"));
         {
             let f = OpenOptions::new()
@@ -649,7 +660,7 @@ mod tests {
             f.sync_data().unwrap();
         }
 
-        let rep = inspect_config_target(&cfg_img.display().to_string(), &[], None, None).unwrap();
+        let rep = inspect_config_target(&cfg_img.display().to_string(), &empty_scan, None).unwrap();
         assert_eq!(rep.replicas[0].active_slot.as_deref(), Some("B"));
         assert!(matches!(
             rep.replicas[0].slots[0].detail,
@@ -681,10 +692,8 @@ mod tests {
         assert_eq!(s1_json["meta"]["array_name"], "corruptpool");
         assert!(s1_json.get("error").is_none());
 
-        // Pool selector resolution finds BOTH host `config.img` and `--device` parity P2!
-        let by_pool =
-            inspect_config_target("corrupt2", std::slice::from_ref(&p0), None, Some(&host_dir))
-                .unwrap();
+        // Pool selector resolution finds BOTH host `config.img` and scanned parity P2!
+        let by_pool = inspect_config_target("corrupt2", &scan, Some(&host_dir)).unwrap();
         assert_eq!(by_pool.replicas.len(), 2);
         assert_eq!(by_pool.replicas[0].source_kind, "config_img");
         assert_eq!(by_pool.replicas[1].source_kind, "gpt_meta_partition");
@@ -693,7 +702,7 @@ mod tests {
         let blank_cfg = dir.path().join("config.img");
         make_disk(&blank_cfg, CONFIG_MIN_BYTES);
         let blank_rep =
-            inspect_config_target(&blank_cfg.display().to_string(), &[], None, None).unwrap();
+            inspect_config_target(&blank_cfg.display().to_string(), &empty_scan, None).unwrap();
         assert_eq!(blank_rep.replicas[0].active_slot, None);
         assert!(matches!(
             blank_rep.replicas[0].slots[0].detail,
@@ -722,7 +731,7 @@ mod tests {
         create_or_ensure_config_img(&cfg_img).unwrap();
         std::fs::write(&cfg_img, vec![0xAAu8; CONFIG_IMG_BYTES as usize]).unwrap();
 
-        let rep = inspect_config_target("deadbeef", &[], None, Some(&host_dir)).unwrap();
+        let rep = inspect_config_target("deadbeef", &ScanConfig::empty(), Some(&host_dir)).unwrap();
         assert_eq!(rep.replicas.len(), 1);
         assert_eq!(rep.replicas[0].source_kind, "config_img");
         assert_eq!(rep.replicas[0].path, cfg_img.display().to_string());
@@ -777,7 +786,8 @@ mod tests {
 
         let cfg = host_config_path(&host_dir.join(created.array_guid.to_hex()));
 
-        let rep = inspect_config_target("hostonlypool", &[], None, Some(&host_dir)).unwrap();
+        let rep =
+            inspect_config_target("hostonlypool", &ScanConfig::empty(), Some(&host_dir)).unwrap();
         assert_eq!(rep.replicas.len(), 1);
         assert_eq!(rep.replicas[0].source_kind, "config_img");
         assert_eq!(rep.replicas[0].path, cfg.display().to_string());
@@ -817,11 +827,12 @@ mod tests {
         )
         .unwrap();
 
+        let scan = ScanConfig::only_dir(&scan_dir);
         // Remove `parity-1` WITHOUT wiping its GPT Partition 2 so it remains in
         // `scan_dir` carrying seqno=1 while active replicas advance to seqno=2.
         let remove_rep = pool_admin::remove_disk_with_wipe(
             "demo",
-            &[d0.clone(), p0.clone(), p1.clone()],
+            &scan,
             "parity-1",
             false,
             &pool_admin::RemoveOptions {
@@ -835,7 +846,7 @@ mod tests {
 
         // 1. Multi-replica pool inspection flags the retired replica clearly in
         //    both human (plain + fancy) and `--json` outputs.
-        let report = inspect_config_target("demo", &[], Some(&scan_dir), Some(&host_dir)).unwrap();
+        let report = inspect_config_target("demo", &scan, Some(&host_dir)).unwrap();
         assert_eq!(report.replicas.len(), 4);
 
         let stale_reps: Vec<&InspectedReplica> = report
@@ -905,7 +916,8 @@ mod tests {
 
         // 2. Inspecting the retired disk directly as a standalone single file
         //    must NOT cross-check or tag it stale.
-        let single = inspect_config_target(&p1.display().to_string(), &[], None, None).unwrap();
+        let single =
+            inspect_config_target(&p1.display().to_string(), &ScanConfig::empty(), None).unwrap();
         assert_eq!(single.replicas.len(), 1);
         assert!(single.replicas[0].stale.is_none());
         let single_plain = format_inspect_config(&single, RenderStyle::PLAIN);
@@ -919,7 +931,9 @@ mod tests {
         assert!(single_json["replicas"][0].get("stale").is_none());
 
         // 3. Multi-replica pool with zero retired replicas keeps the clean `(N replica(s))` header.
-        let active_only = inspect_config_target("demo", &[d0, p0], None, Some(&host_dir)).unwrap();
+        let active_set = AttachedSet::new(&[&d0, &p0]);
+        let active_only =
+            inspect_config_target("demo", &active_set.scan(), Some(&host_dir)).unwrap();
         assert_eq!(active_only.replicas.len(), 3);
         assert!(active_only.replicas.iter().all(|r| r.stale.is_none()));
         let active_plain = format_inspect_config(&active_only, RenderStyle::PLAIN);
@@ -1050,6 +1064,7 @@ mod tests {
                 Some("A"),
                 None,
             )],
+            missing_members: Vec::new(),
         };
         let single_text = format_inspect_config(&single, RenderStyle::PLAIN);
         assert!(single_text.is_ascii());
@@ -1100,6 +1115,7 @@ mod tests {
                     }),
                 ),
             ],
+            missing_members: Vec::new(),
         };
         let multi_text = format_inspect_config(&multi, RenderStyle::PLAIN);
         assert!(multi_text.is_ascii(), "must be plain ASCII:\n{multi_text}");
@@ -1125,5 +1141,110 @@ mod tests {
                 .count(),
             4
         );
+    }
+
+    #[test]
+    fn inspect_config_uses_sys_block_by_default_tags_failed_replica_stale_and_warns_missing() {
+        use ferraid_core::format::config_page::ConfigPage;
+        use ferraid_core::format::sealed::PAGE_SIZE;
+        use ferraid_core::meta::MemberState;
+        use ferraid_datapath::disk::host_config::read_verified_config_img;
+
+        // 1. Default ScanConfig always includes /sys/block for pool inspection.
+        let default_scan = ScanConfig::default();
+        assert!(
+            default_scan.includes_sys_block(),
+            "default ScanConfig must scan /sys/block"
+        );
+
+        let dir = tempdir();
+        let host_dir = dir.path().join("host");
+        let d0 = dir.path().join("d0.img");
+        let d1 = dir.path().join("d1.img");
+        let p0 = dir.path().join("p0.img");
+        for p in [&d0, &d1, &p0] {
+            make_disk(p, 20 << 20);
+        }
+        let created = format_pool_with_options(
+            "failedinsp",
+            &[d0.clone(), d1.clone()],
+            std::slice::from_ref(&p0),
+            64 << 10,
+            &CreateOptions {
+                config_placement: ConfigPlacement::OnDisk,
+                data_init: DataInitMode::Fresh,
+                host_config_dir: Some(host_dir.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Mark `data-1` Failed on host + d0 + p0 (seqno 2 in Slot B), leaving d1's P2 at seqno 1.
+        let cfg_img = host_config_path(&host_dir.join(created.array_guid.to_hex()));
+        let env1 = read_verified_config_img(&cfg_img).unwrap();
+        let mut next_meta = env1.meta.clone();
+        next_meta
+            .members
+            .iter_mut()
+            .find(|mm| mm.label() == "data-1")
+            .unwrap()
+            .state = MemberState::Failed;
+        let page2 = ConfigPage::encode_page(
+            &next_meta,
+            env1.seqno + 1,
+            env1.epoch + 1,
+            env1.payload_hash,
+        )
+        .unwrap();
+        // Write seqno=2 to Slot B (offset PAGE_SIZE) on host config.img, d0 P2, and p0 P2.
+        let write_slot_b = |path: &std::path::Path, base_off: u64| {
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .unwrap();
+            f.write_all_at(&page2, base_off + PAGE_SIZE as u64).unwrap();
+            f.sync_all().unwrap();
+        };
+        write_slot_b(&cfg_img, 0);
+        for disk in [&d0, &p0] {
+            let l = find_member_gpt_layout(disk).unwrap().unwrap();
+            write_slot_b(disk, l.meta_start.unwrap());
+        }
+
+        // 2. Inspecting the pool with `d1` (Failed) still present tags d1's old P2 as retired/stale!
+        let mut scan_all = ScanConfig::default();
+        scan_all.extra_dirs.push(dir.path().to_path_buf());
+        let rep = inspect_config_target("failedinsp", &scan_all, Some(&host_dir)).unwrap();
+        assert!(rep.missing_members.is_empty());
+        let d1_rep = rep
+            .replicas
+            .iter()
+            .find(|r| r.path.ends_with("d1.img"))
+            .expect("d1 replica inspected");
+        assert_eq!(
+            d1_rep.stale,
+            Some(ReplicaStaleStatus {
+                reason: "not_in_active_config".into(),
+                replica_seqno: Some(1),
+                active_seqno: 2,
+            }),
+            "Failed member's stale P2 replica must be tagged retired/stale"
+        );
+
+        // 3. Omitting an Ok member (`parity-0`) succeeds read-only and emits standardized warning + JSON field!
+        let without_p0 = AttachedSet::new(&[&d0, &d1]);
+        let rep_missing =
+            inspect_config_target("failedinsp", &without_p0.scan(), Some(&host_dir)).unwrap();
+        assert_eq!(rep_missing.missing_members.len(), 1);
+        assert_eq!(rep_missing.missing_members[0].label, "parity-0");
+
+        let plain = format_inspect_config(&rep_missing, RenderStyle::PLAIN);
+        assert!(plain.contains("WARNING:"), "got:\n{plain}");
+        assert!(plain.contains("parity-0"), "got:\n{plain}");
+        assert!(plain.contains("--scan-dir"), "got:\n{plain}");
+        let j: serde_json::Value = serde_json::to_value(&rep_missing).unwrap();
+        assert_eq!(j["missing_members"].as_array().unwrap().len(), 1);
+        assert_eq!(j["missing_members"][0]["label"], "parity-0");
     }
 }

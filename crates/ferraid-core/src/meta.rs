@@ -757,6 +757,21 @@ pub enum MemberRole {
     Parity,
 }
 
+impl MemberRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Data => "data",
+            Self::Parity => "parity",
+        }
+    }
+}
+
+impl fmt::Display for MemberRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Role-specific configuration for a pool member.
 ///
 /// Separating `Data` and `Parity` variants makes invalid cross-role states

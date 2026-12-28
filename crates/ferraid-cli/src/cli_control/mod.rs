@@ -374,12 +374,12 @@ pub fn cmd_down(
 /// Helper kept for tests: render all discovered offline pools into a string.
 #[cfg(test)]
 pub(crate) fn render_status_offline_for_test(
-    scan_dir: Option<std::path::PathBuf>,
+    scan: &ferraid_datapath::disk::probe::ScanConfig,
     run_dir: Option<std::path::PathBuf>,
     host_config_dir: Option<&Path>,
 ) -> Result<String> {
     let rdir = resolve_run_dir(run_dir.as_deref());
-    let pools = discover_all_pools(&rdir, host_config_dir, scan_dir.as_deref(), true)?;
+    let pools = discover_all_pools(&rdir, host_config_dir, scan)?;
     let mut out = String::new();
     for kp in pools {
         if let Some(ref meta) = kp.meta {
@@ -395,7 +395,6 @@ pub(crate) fn render_status_offline_for_test(
                 },
                 config_redundancy_warning: kp.config_redundancy_warning.as_deref(),
                 member_paths: &kp.member_paths,
-                scanned: true,
                 style: RenderStyle::PLAIN,
             }));
         }

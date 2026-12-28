@@ -12,7 +12,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use ferraid_core::meta::{ConfigPlacement, Guid, PoolGuid};
+use ferraid_core::meta::{Guid, PoolGuid};
 
 use crate::cli::{PlanConfirmArgs, PlanConfirmOutcome, confirm_action_plan, guid_short, role_str};
 use crate::output::CommandOutcome;
@@ -22,9 +22,8 @@ use ferraid_control::admin::{pool_admin, pool_create};
 use ferraid_control::control::systemd::{
     is_ferraid_service_unit_installed, missing_service_unit_remediation,
 };
-use ferraid_datapath::disk::host_config::lookup_host_pool;
 use ferraid_datapath::disk::pool_lock::resolve_run_dir;
-use ferraid_datapath::disk::select::{PoolSelectError, locate_pool_devices};
+use ferraid_datapath::disk::probe::ScanConfig;
 
 /// Universal offline runner:
 /// - `--yes` without `--dry-run`: single-pass `op.apply(None)` directly under
@@ -62,36 +61,6 @@ fn append_missing_systemd_unit_hint(
             "NOTE: `ferraid@.service` is not installed; {}.",
             missing_service_unit_remediation(pool, pool_guid)
         );
-    }
-}
-
-fn locate_offline_members(
-    pool: &str,
-    devices: &[PathBuf],
-    scan_dir: Option<PathBuf>,
-    host_config_dir: Option<&Path>,
-) -> Result<Vec<PathBuf>> {
-    if !devices.is_empty() {
-        return Ok(devices.to_vec());
-    }
-    let host_match = lookup_host_pool(pool, host_config_dir)?;
-    if let Some(ref env) = host_match
-        && env.meta.config_placement == ConfigPlacement::Host
-    {
-        return Ok(Vec::new());
-    }
-    match locate_pool_devices(pool, devices, scan_dir.as_deref()) {
-        Ok(paths) => Ok(paths),
-        Err(e)
-            if host_match.is_some()
-                && matches!(
-                    e.downcast_ref::<PoolSelectError>(),
-                    Some(PoolSelectError::NotFound(_))
-                ) =>
-        {
-            Ok(Vec::new())
-        }
-        Err(e) => Err(e),
     }
 }
 
@@ -235,8 +204,8 @@ fn format_pool_import_outcome(
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_pool_import(
     pool: &str,
-    devices: &[PathBuf],
-    scan_dir: Option<PathBuf>,
+    scan: &ScanConfig,
+    allow_missing_disks: bool,
     trust_existing_parity: bool,
     rename: Option<&str>,
     force: bool,
@@ -247,8 +216,8 @@ pub fn cmd_pool_import(
     let run_dir = resolve_run_dir(run_dir);
     let op = pool_admin::ImportPoolOp {
         pool,
-        devices,
-        scan_dir: scan_dir.as_deref(),
+        scan,
+        allow_missing_disks,
         assume_clean: trust_existing_parity,
         rename,
         force,
@@ -266,18 +235,16 @@ pub fn cmd_pool_import(
 pub fn cmd_pool_rename(
     pool: &str,
     new_name: &str,
-    devices: &[PathBuf],
-    scan_dir: Option<PathBuf>,
+    scan: &ScanConfig,
     run_dir: Option<&Path>,
     host_config_dir: Option<&Path>,
     plan_args: PlanConfirmArgs,
 ) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
-    let members = locate_offline_members(pool, devices, scan_dir, host_config_dir)?;
     let op = pool_admin::RenamePoolOp {
         target: LocalPoolTarget {
             pool,
-            member_devices: &members,
+            scan,
             host_config_dir,
             run_dir: Some(&run_dir),
         },
@@ -309,23 +276,23 @@ pub fn cmd_pool_rename(
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_pool_recover(
     pool: &str,
-    devices: &[PathBuf],
-    scan_dir: Option<PathBuf>,
+    scan: &ScanConfig,
+    allow_missing_disks: bool,
     accept_replica: Option<String>,
     run_dir: Option<&Path>,
     host_config_dir: Option<&Path>,
     plan_args: PlanConfirmArgs,
 ) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
-    let members = locate_offline_members(pool, devices, scan_dir, host_config_dir)?;
     let op = pool_admin::RecoverPoolOp {
         target: LocalPoolTarget {
             pool,
-            member_devices: &members,
+            scan,
             host_config_dir,
             run_dir: Some(&run_dir),
         },
         accept_replica,
+        allow_missing_disks,
     };
     run_offline_op(&op, plan_args, |rep| {
         let human = format!(
@@ -352,8 +319,7 @@ pub fn cmd_disk_add(
     pool: &str,
     data: &[PathBuf],
     parity: &[PathBuf],
-    devices: &[PathBuf],
-    scan_dir: Option<PathBuf>,
+    scan: &ScanConfig,
     run_dir: Option<&Path>,
     opts: &pool_admin::AddOptions,
     plan_args: PlanConfirmArgs,
@@ -364,7 +330,6 @@ pub fn cmd_disk_add(
     use ferraid_core::array::{OpKind, OpUnit, Progress};
 
     let run_dir = resolve_run_dir(run_dir);
-    let members = locate_offline_members(pool, devices, scan_dir, opts.host_config_dir.as_deref())?;
 
     let reporter_state: RefCell<Option<(String, crate::render::ProgressReporter, Instant)>> =
         RefCell::new(None);
@@ -406,7 +371,7 @@ pub fn cmd_disk_add(
     let op = pool_admin::AddDisksOp {
         target: LocalPoolTarget {
             pool,
-            member_devices: &members,
+            scan,
             host_config_dir: opts.host_config_dir.as_deref(),
             run_dir: opts.run_dir.as_deref().or(Some(run_dir.as_path())),
         },
@@ -613,19 +578,17 @@ fn format_disk_remove_outcome<W: std::io::Write>(
 pub fn cmd_disk_remove(
     pool: &str,
     disk: &str,
-    devices: &[PathBuf],
-    scan_dir: Option<PathBuf>,
+    scan: &ScanConfig,
     wipe: bool,
     run_dir: Option<&Path>,
     opts: &pool_admin::RemoveOptions,
     plan_args: PlanConfirmArgs,
 ) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
-    let members = locate_offline_members(pool, devices, scan_dir, opts.host_config_dir.as_deref())?;
     let op = pool_admin::RemoveDiskOp {
         target: LocalPoolTarget {
             pool,
-            member_devices: &members,
+            scan,
             host_config_dir: opts.host_config_dir.as_deref(),
             run_dir: opts.run_dir.as_deref().or(Some(run_dir.as_path())),
         },
@@ -692,7 +655,7 @@ pub fn cmd_disk_rebind(
     pool: &str,
     disk: &str,
     dev: &Path,
-    member_devices: &[PathBuf],
+    scan: &ScanConfig,
     force: bool,
     run_dir: Option<&Path>,
     host_config_dir: Option<&Path>,
@@ -703,7 +666,7 @@ pub fn cmd_disk_rebind(
     let op = pool_admin::RebindDiskOp {
         target: LocalPoolTarget {
             pool,
-            member_devices,
+            scan,
             host_config_dir,
             run_dir: Some(&run_dir),
         },
@@ -756,10 +719,11 @@ mod tests {
     use super::*;
     use crate::render::RenderStyle;
     use crate::test_support::{make_disk, make_gpt_disk, tempdir};
-    use ferraid_core::meta::{Guid, MemberRole};
+    use ferraid_core::meta::{ConfigPlacement, Guid, MemberRole};
     use ferraid_datapath::disk::host_config::scan_host_configs;
     use ferraid_datapath::disk::member_format::find_member_gpt_layout;
     use ferraid_datapath::disk::planner::{PlanError, verify_stateless_plan};
+    use ferraid_datapath::disk::select::PoolSelectError;
     use ferraid_proto::rpc::ConflictReason;
 
     #[test]
@@ -782,11 +746,11 @@ mod tests {
             },
         )
         .unwrap();
-        let devs = vec![d0, p0];
+        let scan = ScanConfig::only_dir(dir.path());
         let op = pool_admin::RenamePoolOp {
             target: LocalPoolTarget {
                 pool: "tank",
-                member_devices: &devs,
+                scan: &scan,
                 host_config_dir: Some(&host_dir),
                 run_dir: None,
             },
@@ -1016,11 +980,11 @@ mod tests {
         d0_file.sync_all().unwrap();
         drop(d0_file);
 
-        let imp_devs = vec![id0, ip0];
+        let imp_scan = ScanConfig::only_dir(dir.path());
         let imp_op = pool_admin::ImportPoolOp {
             pool: "tornimp",
-            devices: &imp_devs,
-            scan_dir: None,
+            scan: &imp_scan,
+            allow_missing_disks: false,
             assume_clean: false,
             rename: None,
             force: false,
@@ -1083,8 +1047,7 @@ mod tests {
         let err = cmd_pool_rename(
             "livepool",
             "newname",
-            &[],
-            None,
+            &ScanConfig::only_dir(dir.path()),
             Some(&run_dir),
             Some(&host_dir),
             PlanConfirmArgs {
@@ -1158,13 +1121,12 @@ mod tests {
             "pool create must format human-readable parity cover:\n{create_txt}"
         );
 
-        let devs_3 = vec![d0.clone(), p0.clone(), p1.clone()];
+        let scan = ScanConfig::only_dir(dir.path());
         assert_eq!(
             cmd_pool_rename(
                 "alpha",
                 "beta",
-                &devs_3,
-                None,
+                &scan,
                 Some(&run_dir),
                 Some(&host_dir),
                 json_yes,
@@ -1176,8 +1138,8 @@ mod tests {
         assert_eq!(
             cmd_pool_recover(
                 "beta",
-                &devs_3,
-                None,
+                &scan,
+                false,
                 None,
                 Some(&run_dir),
                 Some(&host_dir),
@@ -1192,8 +1154,7 @@ mod tests {
                 "beta",
                 std::slice::from_ref(&d1),
                 &[],
-                &devs_3,
-                None,
+                &scan,
                 Some(&run_dir),
                 &pool_admin::AddOptions {
                     host_config_dir: Some(host_dir.clone()),
@@ -1206,13 +1167,11 @@ mod tests {
             0
         );
 
-        let devs_4 = vec![d0.clone(), d1.clone(), p0.clone(), p1.clone()];
         assert_eq!(
             cmd_disk_remove(
                 "beta",
                 "parity-1",
-                &devs_4,
-                None,
+                &scan,
                 false,
                 Some(&run_dir),
                 &pool_admin::RemoveOptions {
@@ -1274,12 +1233,11 @@ mod tests {
             json: true,
             style: RenderStyle::PLAIN,
         };
-        let devs = vec![d0.clone(), p0.clone(), p1.clone()];
+        let scan = ScanConfig::only_dir(dir.path());
         let out = cmd_disk_remove(
             "hostrm",
             "parity-1",
-            &devs,
-            None,
+            &scan,
             true,
             Some(&run_dir),
             &pool_admin::RemoveOptions {
@@ -1504,12 +1462,12 @@ mod tests {
             )
             .unwrap();
 
-            let devs = vec![d0, p0];
+            let scan = ScanConfig::only_dir(dir.path());
             assert_eq!(
                 cmd_pool_import(
                     "imp_human",
-                    &devs,
-                    None,
+                    &scan,
+                    false,
                     false,
                     None,
                     false,
@@ -1528,8 +1486,8 @@ mod tests {
 
             let outcome = cmd_pool_import(
                 "imp_human",
-                &devs,
-                None,
+                &scan,
+                false,
                 false,
                 None,
                 false,
@@ -1593,10 +1551,11 @@ mod tests {
             )
             .unwrap();
 
+            let scan = ScanConfig::only_dir(dir.path());
             let outcome = cmd_pool_import(
                 "imp_trust",
-                &[d0, p0],
-                None,
+                &scan,
+                false,
                 true,
                 None,
                 false,
@@ -1635,7 +1594,7 @@ mod tests {
             );
         }
 
-        // 3. `--scan-dir` discovery without explicit `--device` args.
+        // 3. `--scan-dir` discovery via `ScanConfig`.
         {
             let dir = tempdir();
             let scan_dir = dir.path().join("scan");
@@ -1668,8 +1627,8 @@ mod tests {
             assert_eq!(
                 cmd_pool_import(
                     "imp_scan",
-                    &[],
-                    Some(scan_dir),
+                    &ScanConfig::only_dir(&scan_dir),
+                    false,
                     false,
                     None,
                     false,
@@ -1722,12 +1681,12 @@ mod tests {
             std::fs::create_dir_all(zero_cfg.parent().unwrap()).unwrap();
             std::fs::write(&zero_cfg, b"").unwrap();
 
-            let devs = vec![d0, p0];
+            let scan = ScanConfig::only_dir(dir.path());
             assert!(
                 cmd_pool_import(
                     "imp_corrupt",
-                    &devs,
-                    None,
+                    &scan,
+                    false,
                     false,
                     Some("imp_renamed"),
                     false,
@@ -1741,8 +1700,8 @@ mod tests {
 
             let outcome = cmd_pool_import(
                 "imp_corrupt",
-                &devs,
-                None,
+                &scan,
+                false,
                 false,
                 Some("imp_renamed"),
                 true,
@@ -1839,13 +1798,14 @@ mod tests {
             style: RenderStyle::PLAIN,
         };
 
+        let scan = ScanConfig::only_dir(dir.path());
         // 1. `--dry-run` performs no mutation.
         assert_eq!(
             cmd_disk_rebind(
                 "extrebind",
                 "data-0",
                 &d0_new,
-                &[],
+                &scan,
                 false,
                 Some(&run_dir),
                 Some(&host_dir),
@@ -1873,7 +1833,7 @@ mod tests {
             "extrebind",
             "data-0",
             &d0_new,
-            &[],
+            &scan,
             false,
             Some(&run_dir),
             Some(&host_dir),
@@ -1901,9 +1861,7 @@ mod tests {
                 .member(ferraid_core::meta::PayloadPartUuid::try_from(d0_new_p1).unwrap())
                 .is_some()
         );
-        let lp =
-            pool_admin::open_pool_in("extrebind", &[d0_new.clone(), p0.clone()], Some(&host_dir))
-                .unwrap();
+        let lp = pool_admin::open_pool_in("extrebind", &scan, Some(&host_dir)).unwrap();
         assert_eq!(lp.disks.get(&d0_new_p1).unwrap().path, new_canon);
         drop(lp);
 
@@ -1913,7 +1871,7 @@ mod tests {
             "extrebind",
             "data-0",
             &d0_new2,
-            &[],
+            &scan,
             false,
             Some(&run_dir),
             Some(&host_dir),
@@ -1938,7 +1896,7 @@ mod tests {
 
         let after_json = scan_host_configs(&host_dir);
         assert_eq!(after_json[0].1.seqno, 3);
-        let lp2 = pool_admin::open_pool_in("extrebind", &[d0_new2, p0], Some(&host_dir)).unwrap();
+        let lp2 = pool_admin::open_pool_in("extrebind", &scan, Some(&host_dir)).unwrap();
         assert_eq!(lp2.disks.get(&d0_new2_p1).unwrap().path, new2_canon);
     }
 
@@ -1974,11 +1932,11 @@ mod tests {
 
         // 1. Probing foreign pool before `pool import` yields a REAL non-vacuous plan
         //    (non-zero seqno, real GUID, real FullParityResync impact, non-empty fingerprint).
-        let devs = vec![d0.clone(), p0.clone()];
+        let scan = ScanConfig::only_dir(dir.path());
         let plan = pool_admin::ImportPoolOp {
             pool: "imp_plan",
-            devices: &devs,
-            scan_dir: None,
+            scan: &scan,
+            allow_missing_disks: false,
             assume_clean: false,
             rename: None,
             force: false,
@@ -2010,7 +1968,7 @@ mod tests {
             "imp_plan",
             "data-0",
             Path::new("/nonexistent/ferraid/rebind_dev"),
-            &[],
+            &ScanConfig::empty(),
             false,
             Some(&run_dir),
             Some(&local_host),
@@ -2067,8 +2025,7 @@ mod tests {
         let ambig_err = cmd_pool_rename(
             "dup_pool",
             "renamed",
-            &[],
-            None,
+            &scan,
             Some(&run_dir),
             Some(&ambig_a),
             PlanConfirmArgs {
@@ -2090,15 +2047,6 @@ mod tests {
 
     fn s_args(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|s| (*s).to_string()).collect()
-    }
-
-    fn dev_flags(devs: &[PathBuf]) -> Vec<String> {
-        let mut out = Vec::with_capacity(devs.len() * 2);
-        for d in devs {
-            out.push("--device".into());
-            out.push(d.display().to_string());
-        }
-        out
     }
 
     fn format_on_disk_pool(
@@ -2232,15 +2180,11 @@ mod tests {
         let mut total_cells = 0usize;
 
         // ---- 1. `--dry-run` parity on all 8 offline mutating verbs × {human, --plain, --json} ----
+        let scan_s = ps(dir.path());
         let (dry_cd0_s, dry_cp0_s) = (ps(&dry_cd0), ps(&dry_cp0));
-        let (for_d0_s, for_p0_s) = (ps(&for_d0), ps(&for_p0));
-        let (base_d0_s, base_p0_s) = (ps(&base_d0), ps(&base_p0));
+        let for_p0_s = ps(&for_p0);
         let (add0_s, reb0_s) = (ps(&add_disks[0]), ps(&reb_targets[0]));
-        let (rem0_d0_s, rem0_p0_s, rem0_p1_s) = (
-            ps(&rem_pools[0].2),
-            ps(&rem_pools[0].3),
-            ps(&rem_pools[0].4),
-        );
+        let rem0_p1_s = ps(&rem_pools[0].4);
 
         let dry_run_rows: Vec<(&str, &Path, Vec<String>)> = vec![
             (
@@ -2266,10 +2210,8 @@ mod tests {
                     "pool",
                     "import",
                     "forpool",
-                    "--device",
-                    &for_d0_s,
-                    "--device",
-                    &for_p0_s,
+                    "--scan-dir",
+                    &scan_s,
                     "--dry-run",
                 ]),
             ),
@@ -2281,10 +2223,8 @@ mod tests {
                     "rename",
                     "base0",
                     "base_dry",
-                    "--device",
-                    &base_d0_s,
-                    "--device",
-                    &base_p0_s,
+                    "--scan-dir",
+                    &scan_s,
                     "--dry-run",
                 ]),
             ),
@@ -2295,10 +2235,8 @@ mod tests {
                     "pool",
                     "recover",
                     "base0",
-                    "--device",
-                    &base_d0_s,
-                    "--device",
-                    &base_p0_s,
+                    "--scan-dir",
+                    &scan_s,
                     "--dry-run",
                 ]),
             ),
@@ -2311,10 +2249,8 @@ mod tests {
                     "base0",
                     "--data",
                     &add0_s,
-                    "--device",
-                    &base_d0_s,
-                    "--device",
-                    &base_p0_s,
+                    "--scan-dir",
+                    &scan_s,
                     "--dry-run",
                 ]),
             ),
@@ -2326,12 +2262,8 @@ mod tests {
                     "remove",
                     &rem_pools[0].0,
                     "parity-1",
-                    "--device",
-                    &rem0_d0_s,
-                    "--device",
-                    &rem0_p0_s,
-                    "--device",
-                    &rem0_p1_s,
+                    "--scan-dir",
+                    &scan_s,
                     "--dry-run",
                 ]),
             ),
@@ -2350,7 +2282,16 @@ mod tests {
             (
                 "disk rebind",
                 &warn_host,
-                s_args(&["disk", "rebind", "rebpool", "data-0", &reb0_s, "--dry-run"]),
+                s_args(&[
+                    "disk",
+                    "rebind",
+                    "rebpool",
+                    "data-0",
+                    &reb0_s,
+                    "--scan-dir",
+                    &scan_s,
+                    "--dry-run",
+                ]),
             ),
         ];
 
@@ -2443,10 +2384,7 @@ mod tests {
             assert_cli_cell(
                 &run_dir,
                 &imp_host,
-                &s_args(&[
-                    "pool", "import", "forpool", "--device", &for_d0_s, "--device", &for_p0_s,
-                    "--yes",
-                ]),
+                &s_args(&["pool", "import", "forpool", "--scan-dir", &scan_s, "--yes"]),
                 emit,
                 &CellExpect::ok("pool import", |d| {
                     assert_eq!(d["pool"], "forpool");
@@ -2465,8 +2403,13 @@ mod tests {
                 &run_dir,
                 &host_dir,
                 &s_args(&[
-                    "pool", "rename", old_name, new_name, "--device", &base_d0_s, "--device",
-                    &base_p0_s, "--yes",
+                    "pool",
+                    "rename",
+                    old_name,
+                    new_name,
+                    "--scan-dir",
+                    &scan_s,
+                    "--yes",
                 ]),
                 emit,
                 &CellExpect::ok("pool rename", |d| {
@@ -2482,10 +2425,7 @@ mod tests {
             assert_cli_cell(
                 &run_dir,
                 &host_dir,
-                &s_args(&[
-                    "pool", "recover", "base3", "--device", &base_d0_s, "--device", &base_p0_s,
-                    "--yes",
-                ]),
+                &s_args(&["pool", "recover", "base3", "--scan-dir", &scan_s, "--yes"]),
                 emit,
                 &CellExpect::ok("pool recover", |d| {
                     assert_eq!(d["pool"], "base3");
@@ -2495,12 +2435,18 @@ mod tests {
             total_cells += 1;
         }
 
-        let mut base_members = vec![base_d0.clone(), base_p0.clone()];
         for (idx, emit) in EmitMode::ALL.into_iter().enumerate() {
             let add_s = ps(&add_disks[idx]);
-            let mut args = s_args(&["disk", "add", "base3", "--data", &add_s]);
-            args.extend(dev_flags(&base_members));
-            args.push("--yes".into());
+            let args = s_args(&[
+                "disk",
+                "add",
+                "base3",
+                "--data",
+                &add_s,
+                "--scan-dir",
+                &scan_s,
+                "--yes",
+            ]);
             assert_cli_cell(
                 &run_dir,
                 &host_dir,
@@ -2511,19 +2457,22 @@ mod tests {
                     assert_eq!(d["added"].as_array().unwrap().len(), 1);
                 }),
             );
-            base_members.push(add_disks[idx].clone());
             total_cells += 1;
         }
 
         for (idx, emit) in EmitMode::ALL.into_iter().enumerate() {
-            let (ref name, _, ref d0, ref p0, ref p1) = rem_pools[idx];
-            let (d0_s, p0_s, p1_s) = (ps(d0), ps(p0), ps(p1));
+            let (ref name, _, _, _, _) = rem_pools[idx];
             assert_cli_cell(
                 &run_dir,
                 &host_dir,
                 &s_args(&[
-                    "disk", "remove", name, "parity-1", "--device", &d0_s, "--device", &p0_s,
-                    "--device", &p1_s, "--yes",
+                    "disk",
+                    "remove",
+                    name,
+                    "parity-1",
+                    "--scan-dir",
+                    &scan_s,
+                    "--yes",
                 ]),
                 emit,
                 &CellExpect::ok("disk remove", |d| {
@@ -2568,7 +2517,16 @@ mod tests {
             assert_cli_cell(
                 &run_dir,
                 &warn_host,
-                &s_args(&["disk", "rebind", "rebpool", "data-0", &reb_s, "--yes"]),
+                &s_args(&[
+                    "disk",
+                    "rebind",
+                    "rebpool",
+                    "data-0",
+                    &reb_s,
+                    "--scan-dir",
+                    &scan_s,
+                    "--yes",
+                ]),
                 emit,
                 &CellExpect::ok("disk rebind", |d| {
                     assert_eq!(d["pool"], "rebpool");
@@ -2578,14 +2536,7 @@ mod tests {
             assert_cli_cell(
                 &run_dir,
                 &host_dir,
-                &s_args(&[
-                    "inspect-config",
-                    "base3",
-                    "--device",
-                    &base_d0_s,
-                    "--device",
-                    &base_p0_s,
-                ]),
+                &s_args(&["inspect-config", "base3", "--scan-dir", &scan_s]),
                 emit,
                 &CellExpect::ok("inspect-config", |d| {
                     let reps = d["replicas"].as_array().unwrap();
@@ -2620,7 +2571,6 @@ mod tests {
             }
         }
 
-        let base_dev_args = dev_flags(&base_members);
         let extra_add_s = ps(&extra_add);
         let (rml_d0, rml_p0, rml_p1) = (
             mk20("rmlock_d0.img"),
@@ -2639,73 +2589,76 @@ mod tests {
         )
         .unwrap()
         .array_guid;
-        let rml_dev_args = s_args(&[
-            "--device",
-            &ps(&rml_d0),
-            "--device",
-            &ps(&rml_p0),
-            "--device",
-            &ps(&rml_p1),
-        ]);
         let lock_conflicts: Vec<(&str, Guid, &Path, Vec<String>)> = vec![
             (
                 "pool import",
                 for_guid,
                 &empty_host,
-                s_args(&[
-                    "pool", "import", "forpool", "--device", &for_d0_s, "--device", &for_p0_s,
-                    "--yes",
-                ]),
+                s_args(&["pool", "import", "forpool", "--scan-dir", &scan_s, "--yes"]),
             ),
             (
                 "pool rename",
                 base_guid,
                 &host_dir,
-                [
-                    s_args(&["pool", "rename", "base3", "base4"]),
-                    base_dev_args.clone(),
-                    s_args(&["--yes"]),
-                ]
-                .concat(),
+                s_args(&[
+                    "pool",
+                    "rename",
+                    "base3",
+                    "base4",
+                    "--scan-dir",
+                    &scan_s,
+                    "--yes",
+                ]),
             ),
             (
                 "pool recover",
                 base_guid,
                 &host_dir,
-                [
-                    s_args(&["pool", "recover", "base3"]),
-                    base_dev_args.clone(),
-                    s_args(&["--yes"]),
-                ]
-                .concat(),
+                s_args(&["pool", "recover", "base3", "--scan-dir", &scan_s, "--yes"]),
             ),
             (
                 "disk add",
                 base_guid,
                 &host_dir,
-                [
-                    s_args(&["disk", "add", "base3", "--data", &extra_add_s]),
-                    base_dev_args.clone(),
-                    s_args(&["--yes"]),
-                ]
-                .concat(),
+                s_args(&[
+                    "disk",
+                    "add",
+                    "base3",
+                    "--data",
+                    &extra_add_s,
+                    "--scan-dir",
+                    &scan_s,
+                    "--yes",
+                ]),
             ),
             (
                 "disk remove",
                 rml_guid,
                 &host_dir,
-                [
-                    s_args(&["disk", "remove", "rmlock", "parity-1"]),
-                    rml_dev_args,
-                    s_args(&["--yes"]),
-                ]
-                .concat(),
+                s_args(&[
+                    "disk",
+                    "remove",
+                    "rmlock",
+                    "parity-1",
+                    "--scan-dir",
+                    &scan_s,
+                    "--yes",
+                ]),
             ),
             (
                 "disk rebind",
                 reb_guid,
                 &warn_host,
-                s_args(&["disk", "rebind", "rebpool", "data-0", &reb0_s, "--yes"]),
+                s_args(&[
+                    "disk",
+                    "rebind",
+                    "rebpool",
+                    "data-0",
+                    &reb0_s,
+                    "--scan-dir",
+                    &scan_s,
+                    "--yes",
+                ]),
             ),
         ];
 
@@ -2742,52 +2695,62 @@ mod tests {
                     "pool",
                     "import",
                     "ghostpool",
-                    "--device",
-                    &for_d0_s,
-                    "--device",
-                    &for_p0_s,
+                    "--scan-dir",
+                    &scan_s,
                     "--yes",
                 ]),
             ),
             (
                 "pool rename",
                 &host_dir,
-                [
-                    s_args(&["pool", "rename", "base3", "../bad"]),
-                    base_dev_args.clone(),
-                    s_args(&["--yes"]),
-                ]
-                .concat(),
+                s_args(&[
+                    "pool",
+                    "rename",
+                    "base3",
+                    "../bad",
+                    "--scan-dir",
+                    &scan_s,
+                    "--yes",
+                ]),
             ),
             (
                 "pool recover",
                 &host_dir,
-                [
-                    s_args(&["pool", "recover", "ghostpool"]),
-                    base_dev_args.clone(),
-                    s_args(&["--yes"]),
-                ]
-                .concat(),
+                s_args(&[
+                    "pool",
+                    "recover",
+                    "ghostpool",
+                    "--scan-dir",
+                    &scan_s,
+                    "--yes",
+                ]),
             ),
             (
                 "disk add",
                 &host_dir,
-                [
-                    s_args(&["disk", "add", "ghostpool", "--data", &extra_add_s]),
-                    base_dev_args.clone(),
-                    s_args(&["--yes"]),
-                ]
-                .concat(),
+                s_args(&[
+                    "disk",
+                    "add",
+                    "ghostpool",
+                    "--data",
+                    &extra_add_s,
+                    "--scan-dir",
+                    &scan_s,
+                    "--yes",
+                ]),
             ),
             (
                 "disk remove",
                 &host_dir,
-                [
-                    s_args(&["disk", "remove", "base3", "parity-9"]),
-                    base_dev_args,
-                    s_args(&["--yes"]),
-                ]
-                .concat(),
+                s_args(&[
+                    "disk",
+                    "remove",
+                    "base3",
+                    "parity-9",
+                    "--scan-dir",
+                    &scan_s,
+                    "--yes",
+                ]),
             ),
             (
                 "disk wipe",
@@ -2810,6 +2773,8 @@ mod tests {
                     "rebpool",
                     "data-0",
                     &missing_dev_s,
+                    "--scan-dir",
+                    &scan_s,
                     "--yes",
                 ]),
             ),
@@ -2895,8 +2860,7 @@ mod tests {
         write_fork(&d0, "split_d0");
         write_fork(&p0, "split_p0");
 
-        let d0_s = d0.display().to_string();
-        let p0_s = p0.display().to_string();
+        let scan_s = dir.path().display().to_string();
         let guid_hex = created.array_guid.to_hex();
 
         // 1. Plain `ferraid pool recover <guid>` without `--accept-replica` fails and
@@ -2907,13 +2871,11 @@ mod tests {
             &run_dir.display().to_string(),
             "--host-config-dir",
             &host_dir.display().to_string(),
+            "--scan-dir",
+            &scan_s,
             "pool",
             "recover",
             &guid_hex,
-            "--device",
-            &d0_s,
-            "--device",
-            &p0_s,
             "--yes",
         ])
         .unwrap();
@@ -2938,13 +2900,11 @@ mod tests {
             &run_dir.display().to_string(),
             "--host-config-dir",
             &host_dir.display().to_string(),
+            "--scan-dir",
+            &scan_s,
             "pool",
             "recover",
             &guid_hex,
-            "--device",
-            &d0_s,
-            "--device",
-            &p0_s,
             "--accept-replica",
             "data-0",
             "--yes",
@@ -3262,14 +3222,18 @@ mod tests {
             "failed wipe must not erase GPT/config metadata"
         );
 
-        // 2. `disk add --force --yes` (even with empty `member_devices`) still enforces
-        //    `ensure_not_pool_member` in single-pass mode across both OnDisk and Host pools.
+        // 2. `disk add --force --yes` still enforces `ensure_not_pool_member` in
+        //    single-pass mode across both OnDisk and Host pools (tested via a
+        //    separate copy outside `scan` carrying the active member's GPT UUID).
+        let scan = ScanConfig::only_dir(dir.path());
+        let copy_dir = tempdir();
+        let d0_copy = copy_dir.path().join("d0_copy.img");
+        std::fs::copy(&d0, &d0_copy).unwrap();
         let err_member = cmd_disk_add(
             "guardpool",
-            std::slice::from_ref(&d0),
+            std::slice::from_ref(&d0_copy),
             &[],
-            &[d0.clone(), p0.clone()],
-            None,
+            &scan,
             Some(&run_dir),
             &pool_admin::AddOptions {
                 force: true,
@@ -3304,12 +3268,13 @@ mod tests {
             },
         )
         .unwrap();
+        let hd0_copy = copy_dir.path().join("hd0_copy.img");
+        std::fs::copy(&hd0, &hd0_copy).unwrap();
         let err_host_member = cmd_disk_add(
             "hostguard",
-            std::slice::from_ref(&hd0),
+            std::slice::from_ref(&hd0_copy),
             &[],
-            &[],
-            None,
+            &scan,
             Some(&run_dir),
             &pool_admin::AddOptions {
                 force: true,
@@ -3324,7 +3289,7 @@ mod tests {
                 err_host_member.downcast_ref::<PlanError>(),
                 Some(PlanError::PreFlightFailed(_))
             ),
-            "expected ensure_not_pool_member PreFlightFailed with empty member_devices, got: {err_host_member:#}"
+            "expected ensure_not_pool_member PreFlightFailed, got: {err_host_member:#}"
         );
 
         // 3. `pool create --yes` on a populated data disk without `--keep-existing-data`
@@ -3407,8 +3372,8 @@ mod tests {
         std::fs::write(&corrupt_cfg, b"bad").unwrap();
         let err_corrupt = cmd_pool_import(
             "guardpool",
-            &[d0, p0],
-            None,
+            &scan,
+            false,
             true,
             None,
             false,
@@ -3425,6 +3390,80 @@ mod tests {
             "expected PlanError::MissingConfirmation for LocalCorrupt without --force, got: {err_corrupt:#}"
         );
         assert_eq!(std::fs::read(&corrupt_cfg).unwrap(), b"bad");
+    }
+
+    #[test]
+    fn cli_invalid_scan_dir_fails_loudly_and_up_without_foreground_refuses_scan_dir() {
+        use clap::Parser as _;
+
+        let dir = tempdir();
+        let run_dir = dir.path().join("run");
+        let host_dir = dir.path().join("host");
+        let scan_dir = dir.path().join("disks");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::create_dir_all(&host_dir).unwrap();
+        std::fs::create_dir_all(&scan_dir).unwrap();
+
+        let d0 = scan_dir.join("d0.img");
+        let p0 = scan_dir.join("p0.img");
+        make_disk(&d0, 16 << 20);
+        make_disk(&p0, 16 << 20);
+        pool_create::format_pool_with_options(
+            "upcli",
+            std::slice::from_ref(&d0),
+            std::slice::from_ref(&p0),
+            64 << 10,
+            &pool_create::CreateOptions {
+                config_placement: ConfigPlacement::OnDisk,
+                host_config_dir: Some(host_dir.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // 1. Non-existent explicit `--scan-dir` fails loudly.
+        let bogus_dir = dir.path().join("no_such_scan_dir");
+        let cli_bad_scan = crate::cli::Cli::try_parse_from([
+            "ferraid",
+            "--run-dir",
+            &run_dir.display().to_string(),
+            "--host-config-dir",
+            &host_dir.display().to_string(),
+            "--scan-dir",
+            &bogus_dir.display().to_string(),
+            "pool",
+            "list",
+        ])
+        .unwrap();
+        let bad_err = crate::cli::dispatch(cli_bad_scan).unwrap_err();
+        let bad_msg = format!("{bad_err:#}");
+        assert!(
+            bad_msg.contains("no_such_scan_dir"),
+            "missing explicit --scan-dir must fail loudly naming the dir, got: {bad_msg}"
+        );
+
+        // 2. `ferraid up <pool> --scan-dir <dir>` without `--foreground` refuses loudly
+        //    instructing `FERRAID_SCAN_DIRS` in `/etc/default/ferraid` or `--foreground`.
+        let cli_up = crate::cli::Cli::try_parse_from([
+            "ferraid",
+            "--run-dir",
+            &run_dir.display().to_string(),
+            "--host-config-dir",
+            &host_dir.display().to_string(),
+            "--scan-dir",
+            &scan_dir.display().to_string(),
+            "up",
+            "upcli",
+        ])
+        .unwrap();
+        let up_err = crate::cli::dispatch(cli_up).unwrap_err();
+        let up_msg = format!("{up_err:#}");
+        assert!(
+            up_msg.contains("FERRAID_SCAN_DIRS")
+                && up_msg.contains("/etc/default/ferraid")
+                && up_msg.contains("--foreground"),
+            "up without --foreground must refuse --scan-dir cleanly, got: {up_msg}"
+        );
     }
 }
 

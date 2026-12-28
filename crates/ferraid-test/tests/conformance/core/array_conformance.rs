@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use ferraid_control::control::ipc;
+use ferraid_control::test_support::AttachedSet;
 use ferraid_core::array::{DiskHealth, OpKind};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::meta::{MemberRole, MemberState};
@@ -241,7 +242,6 @@ fn array_unclean_restart_recovers() {
     let var_dir = rig.host_config_dir().parent().unwrap().to_path_buf();
 
     // Phase 1: run the real daemon and crash it.
-    let devices = rig.device_paths();
     let host_config_dir = var_dir.join("pools");
     let mut daemon = DaemonChild::spawn(DaemonOpts {
         var_dir: Some(&var_dir),
@@ -249,7 +249,14 @@ fn array_unclean_restart_recovers() {
         require_online: false,
         require_socket: false,
         timeout: Duration::from_secs(60),
-        ..DaemonOpts::new(&binary, "rig", &devices, rig.run_dir(), &host_config_dir, 2)
+        ..DaemonOpts::new(
+            &binary,
+            "rig",
+            Some(rig.scan_dir()),
+            rig.run_dir(),
+            &host_config_dir,
+            2,
+        )
     })
     .expect("spawn daemon");
     let dev_ids: Vec<i32> = daemon
@@ -470,13 +477,9 @@ fn array_replace_while_rebuilding_rejected() {
         !rstate_path.exists(),
         "no rebuild.state may survive a completed replace"
     );
-    let devices = vec![
-        rig.data_paths[0].clone(),
-        spare1.clone(),
-        rig.parity_paths[0].clone(),
-    ];
+    let attached = AttachedSet::new(&[&rig.data_paths[0], &spare1, &rig.parity_paths[0]]);
     let handle = rig
-        .start_with_devices(&devices)
+        .start_with_scan(attached.scan())
         .expect("restart onto the rebuilt spare");
     assert!(
         handle
@@ -723,7 +726,18 @@ fn array_kill9_mid_parity_rebuild_recovers() {
 
     let rig = ArrayRig::create_mb(&[64, 64], 1).expect("create rig");
     let binary = ferraid_binary().expect("locate/build ferraid binary");
-    let spare1 = spare_like(&rig.parity_paths[0], "spare_p0_a.img").expect("parity spare #1");
+    // Keep the loop-backed dm-delay spare file outside `rig.scan_dir()` so the
+    // backing file never collides with `/dev/mapper/rb_par_delay` in union scan.
+    let dm_backing_dir = tempfile::Builder::new()
+        .prefix("ferraid-dm-sp-")
+        .tempdir_in(ferraid_test::scratch_base())
+        .expect("create dm spare dir");
+    let spare1 = dm_backing_dir.path().join("spare_p0_a.img");
+    create_sized_file(
+        &spare1,
+        std::fs::metadata(&rig.parity_paths[0]).unwrap().len(),
+    )
+    .expect("parity spare #1");
     let l_sp1 = harness::LoopDev::attach_raw(&spare1).expect("attach delayed spare loop");
     let sp1_sectors = harness::blockdev_getsz(l_sp1.path()).expect("getsz spare1");
     let dm_sp1 = harness::DmDevice::delay(
@@ -737,7 +751,6 @@ fn array_kill9_mid_parity_rebuild_recovers() {
     let marker: Vec<u8> = (0..G1_MARK_LEN).map(|i| (i as u8) ^ 0x3C).collect();
 
     let var_dir = rig.host_config_dir().parent().unwrap().to_path_buf();
-    let devices = rig.device_paths();
     let host_config_dir = var_dir.join("pools");
 
     // ---- Phase 1: real daemon, crash it mid-rebuild ------------------------
@@ -748,7 +761,14 @@ fn array_kill9_mid_parity_rebuild_recovers() {
             require_online: false,
             require_socket: false,
             timeout: Duration::from_secs(60),
-            ..DaemonOpts::new(&binary, "rig", &devices, rig.run_dir(), &host_config_dir, 2)
+            ..DaemonOpts::new(
+                &binary,
+                "rig",
+                Some(rig.scan_dir()),
+                rig.run_dir(),
+                &host_config_dir,
+                2,
+            )
         })
         .expect("spawn daemon");
         let sock = rig.control_socket();
@@ -872,13 +892,9 @@ fn array_kill9_mid_parity_rebuild_recovers() {
         !rstate_path.exists(),
         "a completed replace must remove rebuild.state"
     );
-    let devices = vec![
-        rig.data_paths[0].clone(),
-        rig.data_paths[1].clone(),
-        spare2.clone(),
-    ];
+    let attached = AttachedSet::new(&[&rig.data_paths[0], &rig.data_paths[1], &spare2]);
     let handle = rig
-        .start_with_devices(&devices)
+        .start_with_scan(attached.scan())
         .expect("restart onto the rebuilt parity");
     assert!(
         handle
@@ -896,7 +912,7 @@ fn array_kill9_mid_parity_rebuild_recovers() {
 /// mid-rebuild crash when `data-1` is already durably committed `MemberState::Failed`
 /// (matching the parity leg so `ferraid@.service` / `UBLK_F_USER_RECOVERY` does
 /// not crash-loop), while omitting a healthy `MemberState::Ok` data disk without
-/// `--allow-degraded` is still refused.
+/// `--allow-missing-disks` is still refused.
 #[test]
 #[ignore]
 fn array_kill9_mid_data_rebuild_traps_restart() {
@@ -904,7 +920,15 @@ fn array_kill9_mid_data_rebuild_traps_restart() {
 
     let rig = ArrayRig::create_mb(&[64, 64], 1).expect("create rig");
     let binary = ferraid_binary().expect("locate/build ferraid binary");
-    let spare = rig.make_spare(1).expect("data spare for d1");
+    // Keep the loop-backed dm-delay spare file outside `rig.scan_dir()` so it
+    // does not collide with `dm_sp` or auto-resume in Phase 2.
+    let dm_backing_dir = tempfile::Builder::new()
+        .prefix("ferraid-dm-sp-")
+        .tempdir_in(ferraid_test::scratch_base())
+        .expect("create dm spare dir");
+    let spare = dm_backing_dir.path().join("spare_data1.img");
+    create_sized_file(&spare, std::fs::metadata(&rig.data_paths[1]).unwrap().len())
+        .expect("data spare for d1");
     let l_sp = harness::LoopDev::attach_raw(&spare).expect("attach delayed data spare loop");
     let sp_sectors = harness::blockdev_getsz(l_sp.path()).expect("getsz data spare");
     let dm_sp = harness::DmDevice::delay(
@@ -917,7 +941,6 @@ fn array_kill9_mid_data_rebuild_traps_restart() {
     .expect("create dm-delay data spare");
 
     let var_dir = rig.host_config_dir().parent().unwrap().to_path_buf();
-    let devices = rig.device_paths();
     let host_config_dir = var_dir.join("pools");
 
     // ---- Phase 1: real daemon, crash it mid data-rebuild -------------------
@@ -928,7 +951,14 @@ fn array_kill9_mid_data_rebuild_traps_restart() {
             require_online: false,
             require_socket: false,
             timeout: Duration::from_secs(60),
-            ..DaemonOpts::new(&binary, "rig", &devices, rig.run_dir(), &host_config_dir, 2)
+            ..DaemonOpts::new(
+                &binary,
+                "rig",
+                Some(rig.scan_dir()),
+                rig.run_dir(),
+                &host_config_dir,
+                2,
+            )
         })
         .expect("spawn daemon");
         let sock = rig.control_socket();
@@ -975,7 +1005,7 @@ fn array_kill9_mid_data_rebuild_traps_restart() {
     assert!(!crashed_rs.clean_pause);
     let lp = ferraid_control::admin::pool_admin::open_pool_in(
         "rig",
-        &rig.device_paths(),
+        &rig.scan_config(),
         Some(&rig.host_config_dir),
     )
     .expect("offline open of the crashed pool");
@@ -987,15 +1017,15 @@ fn array_kill9_mid_data_rebuild_traps_restart() {
         "data-1 must remain Failed in config: {:?}",
         lp.meta.members
     );
-    // Release `OfflinePool._locks` exclusive member `flock`s before `rig.start()`
+    // Release `OfflinePool::locks` exclusive member `flock`s before `rig.start()`
     // re-opens the same devices.
     drop(lp);
 
-    // ---- Phase 2: restart with the ORIGINAL devices (without --allow-degraded)
+    // ---- Phase 2: restart with the ORIGINAL devices (without --allow-missing-disks)
     //      MUST succeed because `data-1` is already committed Failed, keeping
     //      `data-1` held Failed and preserving `rebuild.state` on disk. --------
     let handle = rig.start().expect(
-        "restart with already-committed Failed data member must succeed without --allow-degraded",
+        "restart with already-committed Failed data member must succeed without --allow-missing-disks",
     );
     let d1 = handle
         .meta
@@ -1022,15 +1052,15 @@ fn array_kill9_mid_data_rebuild_traps_restart() {
     handle.stop().expect("clean stop after degraded restart");
 
     // ---- Phase 3: omitting healthy `MemberState::Ok` data-0 without
-    //      `--allow-degraded` MUST still fail closed. --------------------------
-    let missing_ok_devices = vec![rig.data_paths[1].clone(), rig.parity_paths[0].clone()];
+    //      `--allow-missing-disks` MUST still fail closed. --------------------
+    let missing_ok = AttachedSet::new(&[&rig.data_paths[1], &rig.parity_paths[0]]);
     let err = rig
-        .start_with_devices(&missing_ok_devices)
+        .start_with_scan(missing_ok.scan())
         .map(|_| ())
-        .expect_err("missing Ok data-0 without --allow-degraded must be refused");
+        .expect_err("missing Ok data-0 without --allow-missing-disks must be refused");
     let msg = format!("{err:#}");
     assert!(
-        msg.contains("is missing") && msg.contains("--allow-degraded"),
+        msg.contains("missing") && msg.contains("data-0") && msg.contains("--allow-missing-disks"),
         "expected missing-Ok data refusal, got: {msg}"
     );
 }
@@ -1046,7 +1076,16 @@ fn array_mid_rebuild_pause_resume_and_cancel() {
     env_logger::try_init().ok();
     let rig = ArrayRig::create_mb(&[64, 64], 1).expect("create rig");
     let binary = ferraid_binary().expect("locate/build ferraid binary");
-    let spare1 = spare_like(&rig.parity_paths[0], "prc_sp1.img").expect("spare1");
+    let dm_backing_dir = tempfile::Builder::new()
+        .prefix("ferraid-dm-sp-")
+        .tempdir_in(ferraid_test::scratch_base())
+        .expect("create dm spare dir");
+    let spare1 = dm_backing_dir.path().join("prc_sp1.img");
+    create_sized_file(
+        &spare1,
+        std::fs::metadata(&rig.parity_paths[0]).unwrap().len(),
+    )
+    .expect("spare1");
     let spare2 = spare_like(&rig.parity_paths[0], "prc_sp2.img").expect("spare2");
 
     let l_sp = harness::LoopDev::attach_raw(&spare1).expect("attach spare1 loop");
@@ -1061,7 +1100,6 @@ fn array_mid_rebuild_pause_resume_and_cancel() {
     .expect("create dm-delay spare1");
 
     let var_dir = rig.host_config_dir().parent().unwrap().to_path_buf();
-    let devices = rig.device_paths();
     let host_config_dir = var_dir.join("pools");
     let daemon = DaemonChild::spawn(DaemonOpts {
         var_dir: Some(&var_dir),
@@ -1069,7 +1107,14 @@ fn array_mid_rebuild_pause_resume_and_cancel() {
         require_online: false,
         require_socket: false,
         timeout: Duration::from_secs(60),
-        ..DaemonOpts::new(&binary, "rig", &devices, rig.run_dir(), &host_config_dir, 2)
+        ..DaemonOpts::new(
+            &binary,
+            "rig",
+            Some(rig.scan_dir()),
+            rig.run_dir(),
+            &host_config_dir,
+            2,
+        )
     })
     .expect("spawn daemon");
     let sock = rig.control_socket();
@@ -1233,10 +1278,10 @@ fn array_missing_ok_member_rejected() {
         .stop()
         .expect("clean stop #1");
 
-    // Assemble with d1 (an OK data member) omitted → hard error.
-    let without_d1 = vec![rig.data_paths[0].clone(), rig.parity_paths[0].clone()];
+    // Assemble with d1 (an OK data member) omitted -> hard error.
+    let without_d1 = AttachedSet::new(&[&rig.data_paths[0], &rig.parity_paths[0]]);
     let err = rig
-        .start_with_devices(&without_d1)
+        .start_with_scan(without_d1.scan())
         .map(|_| ())
         .expect_err("assembly without an ok member must be refused");
     let msg = format!("{err:#}");
@@ -1282,15 +1327,12 @@ fn array_missing_failed_parity_standin() {
         handle.stop().expect("clean stop #1");
     }
 
-    // ---- Phase 2: assemble WITHOUT p1 → the stand-in path fires ------------
-    let without_p1 = vec![
-        rig.data_paths[0].clone(),
-        rig.data_paths[1].clone(),
-        rig.parity_paths[0].clone(),
-    ];
+    // ---- Phase 2: assemble WITHOUT p1 -> the stand-in path fires -----------
+    let without_p1 =
+        AttachedSet::new(&[&rig.data_paths[0], &rig.data_paths[1], &rig.parity_paths[0]]);
     {
         let handle = rig
-            .start_with_devices(&without_p1)
+            .start_with_scan(without_p1.scan())
             .expect("assemble with a missing FAILED parity member (stand-in)");
 
         // Status shows p1 failed with no attached device (the stand-in has an
@@ -1359,14 +1401,15 @@ fn array_missing_failed_parity_standin() {
     }
 
     // ---- Phase 4: restart on the full NEW device set is clean --------------
-    let full = vec![
-        rig.data_paths[0].clone(),
-        rig.data_paths[1].clone(),
-        rig.parity_paths[0].clone(),
-        rig.parity_paths[1].parent().unwrap().join("spare_p1.img"),
-    ];
+    let spare_p1 = rig.parity_paths[1].parent().unwrap().join("spare_p1.img");
+    let full = AttachedSet::new(&[
+        &rig.data_paths[0],
+        &rig.data_paths[1],
+        &rig.parity_paths[0],
+        &spare_p1,
+    ]);
     let handle = rig
-        .start_with_devices(&full)
+        .start_with_scan(full.scan())
         .expect("restart on the full new set");
     assert!(
         handle.was_clean,

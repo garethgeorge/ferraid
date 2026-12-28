@@ -77,7 +77,7 @@ fn dm_mounted_xfs_daemon_crash_story() {
     let binary = ferraid_binary().expect("locate/build ferraid");
     let run_dir = rig.run_dir().to_path_buf();
     let socket = rig.control_socket().to_path_buf();
-    let devices = rig.device_paths();
+    let scan_dir = rig.scan_dir().to_path_buf();
     let scratch = rig.data_backing(0).parent().unwrap().to_path_buf();
     let var_dir = rig.host_config_dir().parent().unwrap().to_path_buf();
 
@@ -95,7 +95,14 @@ fn dm_mounted_xfs_daemon_crash_story() {
         fallback_socket: Some(socket.clone()),
         require_socket: false,
         timeout: Duration::from_secs(600),
-        ..DaemonOpts::new(&binary, POOL, &devices, &run_dir, &host_config_dir, 1)
+        ..DaemonOpts::new(
+            &binary,
+            POOL,
+            Some(&scan_dir),
+            &run_dir,
+            &host_config_dir,
+            1,
+        )
     })
     .expect("spawn daemon #1");
     wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #1");
@@ -153,7 +160,14 @@ fn dm_mounted_xfs_daemon_crash_story() {
         fallback_socket: Some(socket.clone()),
         require_socket: false,
         timeout: Duration::from_secs(600),
-        ..DaemonOpts::new(&binary, POOL, &devices, &run_dir, &host_config_dir, 1)
+        ..DaemonOpts::new(
+            &binary,
+            POOL,
+            Some(&scan_dir),
+            &run_dir,
+            &host_config_dir,
+            1,
+        )
     })
     .expect("spawn daemon #2");
     wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #2");
@@ -204,30 +218,27 @@ fn wait_recovering(sock: &Path, timeout: Duration) -> Result<()> {
 }
 
 /// Offline `add` a fresh, zeroed data member (changes N → marks all parity
-/// dirty → the next `start` runs a full parity resync). Returns the new member
-/// backing path (appended to the device list for subsequent starts).
+/// dirty → the next `start` runs a full parity resync).
 fn offline_add_data(
     binary: &Path,
     run_dir: &Path,
     var_dir: &Path,
-    existing: &[PathBuf],
+    scan_dir: &Path,
     new_file: &Path,
 ) -> Result<()> {
     create_sized_file(new_file, data_backing_len(REC_USABLE)).context("create added member")?;
-    let mut args: Vec<&std::ffi::OsStr> = vec![
+    let args: Vec<&std::ffi::OsStr> = vec![
         os("disk"),
         os("add"),
         os(POOL),
         os("--data"),
         new_file.as_os_str(),
+        os("--scan-dir"),
+        scan_dir.as_os_str(),
         os("--run-dir"),
         run_dir.as_os_str(),
         os("--yes"),
     ];
-    for dev in existing {
-        args.push(os("--device"));
-        args.push(dev.as_os_str());
-    }
     let out = cli(binary, var_dir, &args)?;
     anyhow::ensure!(
         out.contains("added data disk"),
@@ -255,12 +266,10 @@ fn dm_kill9_during_initial_recovery() {
     let binary = ferraid_binary().expect("locate/build ferraid");
     let run_dir = rig.run_dir().to_path_buf();
     let socket = rig.control_socket().to_path_buf();
-    let scratch = rig.data_backing(0).parent().unwrap().to_path_buf();
+    let scan_dir = rig.scan_dir().to_path_buf();
     let var_dir = rig.host_config_dir().parent().unwrap().to_path_buf();
     let marker: Vec<u8> = (0..REC_MARK_LEN).map(|i| (i as u8) ^ 0x6B).collect();
 
-    // Running device list (data members then parity); grows with each add.
-    let mut devices = rig.device_paths();
     let mut num_vdevs = rig.data_paths.len();
 
     // ---- Phase 1: start #1 completes the initial sync; write marker; stop --
@@ -274,7 +283,7 @@ fn dm_kill9_during_initial_recovery() {
             ..DaemonOpts::new(
                 &binary,
                 POOL,
-                &devices,
+                Some(&scan_dir),
                 &run_dir,
                 &host_config_dir,
                 num_vdevs,
@@ -293,13 +302,9 @@ fn dm_kill9_during_initial_recovery() {
     }
 
     // ---- Re-dirty every region so start #2 runs a multi-second resync ------
-    let added = scratch.join("added_kill.img");
-    offline_add_data(&binary, &run_dir, &var_dir, &devices, &added)
+    let added = scan_dir.join("added_kill.img");
+    offline_add_data(&binary, &run_dir, &var_dir, &scan_dir, &added)
         .expect("offline add for resync");
-    devices.push(added);
-    // add appends the new member AFTER the data disks but the daemon's device
-    // list is data-then-parity; rebuild it so parity stays last.
-    devices = reorder_data_then_parity(&rig, &devices);
     num_vdevs += 1;
 
     // ---- Phase 2: kill -9 MID-recovery, then restart to completion ---------
@@ -310,7 +315,14 @@ fn dm_kill9_during_initial_recovery() {
             require_online: false,
             require_socket: false,
             timeout: Duration::from_secs(60),
-            ..DaemonOpts::new(&binary, POOL, &devices, &run_dir, &host_config_dir, 0)
+            ..DaemonOpts::new(
+                &binary,
+                POOL,
+                Some(&scan_dir),
+                &run_dir,
+                &host_config_dir,
+                0,
+            )
         })
         .expect("start #2");
         wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #2");
@@ -328,7 +340,7 @@ fn dm_kill9_during_initial_recovery() {
         ..DaemonOpts::new(
             &binary,
             POOL,
-            &devices,
+            Some(&scan_dir),
             &run_dir,
             &host_config_dir,
             num_vdevs,
@@ -365,11 +377,9 @@ fn dm_kill9_during_initial_recovery() {
     daemon3.stop().expect("clean stop #3");
 
     // ---- Phase 3: the stop-mid-recovery leg (fresh full resync) ------------
-    let added2 = scratch.join("added_stop.img");
-    offline_add_data(&binary, &run_dir, &var_dir, &devices, &added2)
+    let added2 = scan_dir.join("added_stop.img");
+    offline_add_data(&binary, &run_dir, &var_dir, &scan_dir, &added2)
         .expect("offline add for stop-leg resync");
-    devices.push(added2);
-    devices = reorder_data_then_parity(&rig, &devices);
     num_vdevs += 1;
 
     {
@@ -379,7 +389,14 @@ fn dm_kill9_during_initial_recovery() {
             require_online: false,
             require_socket: false,
             timeout: Duration::from_secs(60),
-            ..DaemonOpts::new(&binary, POOL, &devices, &run_dir, &host_config_dir, 0)
+            ..DaemonOpts::new(
+                &binary,
+                POOL,
+                Some(&scan_dir),
+                &run_dir,
+                &host_config_dir,
+                0,
+            )
         })
         .expect("start #4");
         wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #4");
@@ -399,7 +416,7 @@ fn dm_kill9_during_initial_recovery() {
         ..DaemonOpts::new(
             &binary,
             POOL,
-            &devices,
+            Some(&scan_dir),
             &run_dir,
             &host_config_dir,
             num_vdevs,
@@ -420,21 +437,6 @@ fn dm_kill9_during_initial_recovery() {
         "the durable marker must survive the stop + redo recovery"
     );
     daemon5.stop().expect("clean stop #5");
-}
-
-/// Rebuild a device list as (all data-member backings, in their existing
-/// order) then (all parity backings), so a data file appended by offline `add`
-/// (pushed onto the tail of `current`, after the parity entries) is moved back
-/// ahead of parity — keeping the daemon's `--device` list data-then-parity.
-fn reorder_data_then_parity(rig: &ArrayRig, current: &[PathBuf]) -> Vec<PathBuf> {
-    let parity: Vec<PathBuf> = rig.parity_paths.clone();
-    let mut data: Vec<PathBuf> = current
-        .iter()
-        .filter(|p| !parity.contains(p))
-        .cloned()
-        .collect();
-    data.extend(parity);
-    data
 }
 
 // ===========================================================================
@@ -462,7 +464,7 @@ fn dm_clear_idle_ticker() {
     let binary = ferraid_binary().expect("locate/build ferraid");
     let run_dir = rig.run_dir().to_path_buf();
     let socket = rig.control_socket().to_path_buf();
-    let devices = rig.device_paths();
+    let scan_dir = rig.scan_dir().to_path_buf();
     let var_dir = rig.host_config_dir().parent().unwrap().to_path_buf();
     let marker: Vec<u8> = (0..DWELL_MARK_LEN).map(|i| (i as u8) ^ 0x2D).collect();
 
@@ -473,7 +475,14 @@ fn dm_clear_idle_ticker() {
         fallback_socket: Some(socket.clone()),
         require_socket: false,
         timeout: Duration::from_secs(600),
-        ..DaemonOpts::new(&binary, POOL, &devices, &run_dir, &host_config_dir, 1)
+        ..DaemonOpts::new(
+            &binary,
+            POOL,
+            Some(&scan_dir),
+            &run_dir,
+            &host_config_dir,
+            1,
+        )
     })
     .expect("start #1");
     wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #1");
@@ -519,7 +528,14 @@ fn dm_clear_idle_ticker() {
         fallback_socket: Some(socket.clone()),
         require_socket: false,
         timeout: Duration::from_secs(600),
-        ..DaemonOpts::new(&binary, POOL, &devices, &run_dir, &host_config_dir, 1)
+        ..DaemonOpts::new(
+            &binary,
+            POOL,
+            Some(&scan_dir),
+            &run_dir,
+            &host_config_dir,
+            1,
+        )
     })
     .expect("restart #2");
     wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #2");

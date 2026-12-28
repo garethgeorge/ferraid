@@ -462,7 +462,6 @@ fn render_offline_pool_displays_foreign_hint_epochs_and_warning() {
         daemon: "not running",
         config_redundancy_warning: Some("SingleConfigCopy: only 1 config copy"),
         member_paths: &paths,
-        scanned: true,
         style: RenderStyle::PLAIN,
     });
     assert!(!text.contains('\x1b'), "plain must have zero ANSI escapes");
@@ -488,7 +487,6 @@ fn render_offline_pool_displays_foreign_hint_epochs_and_warning() {
         daemon: "not running",
         config_redundancy_warning: Some("SingleConfigCopy: only 1 config copy"),
         member_paths: &paths,
-        scanned: true,
         style: RenderStyle::FANCY,
     });
     assert!(fancy.contains('\x1b'), "fancy must emit ANSI escapes");
@@ -1671,7 +1669,7 @@ fn status_retired_vs_active_errors_badge_warnings_and_exit_codes() {
 }
 
 #[test]
-fn offline_status_not_scanned_hint_and_pools_table_12hex_guid_and_hint() {
+fn offline_status_missing_device_and_pools_table_12hex_guid() {
     use ferraid_control::control::errors::ExitClass;
     use ferraid_core::meta::{DEFAULT_IO_ALIGN, PoolGuid, PoolName};
 
@@ -1692,7 +1690,7 @@ fn offline_status_not_scanned_hint_and_pools_table_12hex_guid_and_hint() {
     };
     let empty_paths = BTreeMap::new();
 
-    let not_scanned_txt = format_offline_pool(&OfflinePoolView {
+    let missing_txt = format_offline_pool(&OfflinePoolView {
         array_guid: meta.array_guid.as_guid(),
         meta: &meta,
         seqno: 1,
@@ -1700,39 +1698,10 @@ fn offline_status_not_scanned_hint_and_pools_table_12hex_guid_and_hint() {
         daemon: "stopped",
         config_redundancy_warning: None,
         member_paths: &empty_paths,
-        scanned: false,
         style: RenderStyle::PLAIN,
     });
-    assert!(not_scanned_txt.is_ascii() && !not_scanned_txt.contains('\x1b'));
-    assert!(
-        not_scanned_txt.contains("(not scanned)"),
-        "unscanned offline status must say (not scanned):\n{not_scanned_txt}"
-    );
-    assert!(
-        !not_scanned_txt.contains("(device not found)"),
-        "unscanned offline status must not say (device not found):\n{not_scanned_txt}"
-    );
-    assert!(
-        not_scanned_txt.contains(
-            "hint: devices not probed; pass --scan-disks (as root) to locate member block devices"
-        ),
-        "unscanned offline status must emit --scan-disks hint:\n{not_scanned_txt}"
-    );
-
-    let scanned_missing = format_offline_pool(&OfflinePoolView {
-        array_guid: meta.array_guid.as_guid(),
-        meta: &meta,
-        seqno: 1,
-        locality: PoolLocality::Local,
-        daemon: "stopped",
-        config_redundancy_warning: None,
-        member_paths: &empty_paths,
-        scanned: true,
-        style: RenderStyle::PLAIN,
-    });
-    assert!(scanned_missing.contains("(device not found)"));
-    assert!(!scanned_missing.contains("(not scanned)"));
-    assert!(!scanned_missing.contains("devices not probed"));
+    assert!(missing_txt.is_ascii() && !missing_txt.contains('\x1b'));
+    assert!(missing_txt.contains("(device not found)"));
 
     let row = PoolSummary {
         name: "demo".into(),
@@ -1751,27 +1720,16 @@ fn offline_status_not_scanned_hint_and_pools_table_12hex_guid_and_hint() {
         exit_code: ExitClass::Ok,
         live: None,
     };
-    let with_hint =
-        format_pools_table_with_hint(std::slice::from_ref(&row), RenderStyle::PLAIN, true);
-    assert!(with_hint.is_ascii() && !with_hint.contains('\x1b'));
+    let table = format_pools_table(&[row], RenderStyle::PLAIN);
+    assert!(table.is_ascii() && !table.contains('\x1b'));
     assert!(
-        with_hint.contains("ebbbdd7645bd"),
-        "POOLS table must show 12-hex short_hex GUID:\n{with_hint}"
+        table.contains("ebbbdd7645bd"),
+        "POOLS table must show 12-hex short_hex GUID:\n{table}"
     );
     assert!(
-        !with_hint.contains("ebbb...76c7"),
-        "POOLS table must not use short_ellipsis GUID:\n{with_hint}"
+        !table.contains("ebbb...76c7"),
+        "POOLS table must not use short_ellipsis GUID:\n{table}"
     );
-    assert!(
-        with_hint.contains(
-            "hint: pass --scan-disks (as root) to probe block devices for stopped/foreign pools"
-        ),
-        "POOLS table must append --scan-disks hint when requested:\n{with_hint}"
-    );
-
-    let without_hint = format_pools_table(&[row], RenderStyle::PLAIN);
-    assert!(without_hint.contains("ebbbdd7645bd"));
-    assert!(!without_hint.contains("pass --scan-disks"));
 }
 
 #[test]

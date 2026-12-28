@@ -6,6 +6,7 @@
 //! parent whole disk.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -18,7 +19,7 @@ use ferraid_core::meta::{ArrayMeta, Guid, MetaPartUuid};
 
 use crate::disk::device::{
     BackingRef, DeviceKey, device_key_for, is_block_partition, lookup_kernel_partition_for_dev,
-    open_inspect_backing, resolve_parent_dev_num, scan_whole_block_devices,
+    open_inspect_backing, read_sysfs_holders_in, resolve_parent_dev_num, scan_whole_block_devices,
 };
 use crate::disk::gpt::{
     FERRAID_INTENT_TYPE_GUID, FERRAID_INTENT_TYPE_GUID_BYTES, FERRAID_META_TYPE_GUID,
@@ -163,6 +164,10 @@ pub struct ProbedDisk {
     pub logical_bs: u32,
     pub is_block: bool,
     pub is_partition: bool,
+    /// True when this Linux block device has active sysfs consumers under
+    /// `/sys/dev/block/<maj>:<min>/holders/` (e.g. `loop0` under `dm-0`, or a
+    /// raw disk claimed by LVM/md/dm-crypt). Always `false` for regular files.
+    pub has_holders: bool,
     pub disk_guid: Option<String>,
     /// Non-metadata slices (payload / intent / whole raw).
     pub slices: Vec<ProbedSlice>,
@@ -192,17 +197,126 @@ impl ProbedDisk {
     }
 }
 
-/// Options controlling `probe_disks` and `probe_pools`.
-#[derive(Debug, Clone, Default)]
-pub struct ProbeOptions {
-    /// Skip unreadable, unstatable, unsupported, or zero-size paths instead of failing.
-    pub skip_unreadable: bool,
-    /// Optional directory override used when `devices` is empty and
-    /// `auto_scan_when_empty` is `true`. When `None`, enumerates whole block
-    /// devices via `scan_whole_block_devices`.
-    pub scan_dir: Option<PathBuf>,
-    /// When `true` and `devices` is empty, scan `scan_dir` (or `/sys/block`).
-    pub auto_scan_when_empty: bool,
+/// Environment variable supplying `:`-separated additional scan directories
+/// merged with CLI `--scan-dir` flags.
+pub const FERRAID_SCAN_DIRS_ENV: &str = "FERRAID_SCAN_DIRS";
+
+/// Unified disk discovery configuration: always scans `/sys/block` whole block
+/// devices UNION all `extra_dirs` (deduplicated by `DeviceKey`).
+///
+/// Explicitly supplied `extra_dirs` must exist and be readable (otherwise
+/// probing fails loudly). Individual unreadable or zero-size entries inside
+/// `/sys/block` or `extra_dirs` are skipped consistently at `debug` level.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanConfig {
+    /// Additional directories scanned in union with `/sys/block` (from
+    /// `FERRAID_SCAN_DIRS` and/or repeatable `--scan-dir`).
+    pub extra_dirs: Vec<PathBuf>,
+    /// Test-only isolation toggle. Always `true` in production builds; tests
+    /// may set `false` via [`ScanConfig::with_extra_dirs_only`] to avoid
+    /// probing host `/sys/block` or `/dev/disk/by-partuuid`.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub include_sys_block: bool,
+}
+
+impl Default for ScanConfig {
+    fn default() -> Self {
+        Self {
+            extra_dirs: Vec::new(),
+            #[cfg(any(test, feature = "test-utils"))]
+            include_sys_block: true,
+        }
+    }
+}
+
+impl ScanConfig {
+    /// Scan `/sys/block` UNION `extra_dirs`.
+    pub fn new(extra_dirs: Vec<PathBuf>) -> Self {
+        Self {
+            extra_dirs,
+            #[cfg(any(test, feature = "test-utils"))]
+            include_sys_block: true,
+        }
+    }
+
+    /// Merge `FERRAID_SCAN_DIRS` (from the process environment) with repeated
+    /// CLI `--scan-dir` flags, ignoring empty segments and deduplicating while
+    /// preserving order.
+    pub fn from_cli_and_env(cli_dirs: &[PathBuf]) -> Self {
+        let env_val = std::env::var_os(FERRAID_SCAN_DIRS_ENV);
+        Self::from_cli_and_env_os(cli_dirs, env_val.as_deref())
+    }
+
+    /// Pure, deterministic variant of [`Self::from_cli_and_env`] taking an
+    /// explicit `FERRAID_SCAN_DIRS` value (used directly by unit tests without
+    /// mutating global process environment).
+    pub fn from_cli_and_env_os(cli_dirs: &[PathBuf], env_val: Option<&OsStr>) -> Self {
+        let mut merged = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut push_dedup = |p: PathBuf| {
+            if p.as_os_str().is_empty() {
+                return;
+            }
+            let key = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if seen.insert(key) {
+                merged.push(p);
+            }
+        };
+        if let Some(raw) = env_val {
+            for p in std::env::split_paths(raw) {
+                push_dedup(p);
+            }
+        }
+        for p in cli_dirs {
+            push_dedup(p.clone());
+        }
+        Self::new(merged)
+    }
+
+    /// Validate that every explicitly supplied scan directory exists and is
+    /// readable without scanning `/sys/block`.
+    pub fn validate_extra_dirs(&self) -> Result<()> {
+        for dir in &self.extra_dirs {
+            std::fs::read_dir(dir).with_context(|| format!("scan directory {}", dir.display()))?;
+        }
+        Ok(())
+    }
+
+    /// True when host `/sys/block` (and `/dev/disk/by-partuuid` partition-leaf
+    /// fallback) should be included in discovery. Always `true` in production.
+    pub const fn includes_sys_block(&self) -> bool {
+        #[cfg(any(test, feature = "test-utils"))]
+        {
+            self.include_sys_block
+        }
+        #[cfg(not(any(test, feature = "test-utils")))]
+        {
+            true
+        }
+    }
+
+    /// Test-only constructor scanning ONLY `extra_dirs` (skipping `/sys/block`
+    /// and `/dev/disk/by-partuuid`).
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn with_extra_dirs_only(extra_dirs: impl IntoIterator<Item = PathBuf>) -> Self {
+        Self {
+            extra_dirs: extra_dirs.into_iter().collect(),
+            include_sys_block: false,
+        }
+    }
+
+    /// Test-only convenience scanning a single isolated directory.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn only_dir(dir: impl Into<PathBuf>) -> Self {
+        Self::with_extra_dirs_only([dir.into()])
+    }
+
+    /// Test-only convenience scanning zero directories and zero host block
+    /// devices (for host-config-only tests).
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn empty() -> Self {
+        Self::with_extra_dirs_only(std::iter::empty())
+    }
 }
 
 /// One pool grouped from readable on-disk `ConfigPage` replicas.
@@ -225,7 +339,7 @@ fn read_scan_dir_entries(dir: &Path) -> Result<Vec<PathBuf>> {
     entries.sort();
     Ok(entries
         .into_iter()
-        .filter(|p| !is_block_partition(p))
+        .filter(|p| !is_block_partition(p) && !std::fs::metadata(p).is_ok_and(|md| md.is_dir()))
         .collect())
 }
 
@@ -258,52 +372,24 @@ fn dedup_input_paths(raw_paths: Vec<PathBuf>) -> Vec<PathBuf> {
     out
 }
 
-fn collect_input_paths(devices: &[PathBuf], opts: &ProbeOptions) -> Result<(Vec<PathBuf>, bool)> {
-    let auto_scanned = opts.auto_scan_when_empty && devices.is_empty();
-    if devices.is_empty() && !auto_scanned {
-        return Ok((Vec::new(), false));
+fn collect_input_paths(scan: &ScanConfig) -> Result<Vec<PathBuf>> {
+    let mut raw_paths: Vec<PathBuf> = Vec::new();
+    if scan.includes_sys_block() {
+        raw_paths.extend(scan_whole_block_devices());
     }
-
-    let raw_paths: Vec<PathBuf> = if !devices.is_empty() {
-        devices.to_vec()
-    } else if let Some(ref dir) = opts.scan_dir {
-        match read_scan_dir_entries(dir) {
-            Ok(entries) => entries,
-            Err(e) if opts.skip_unreadable => {
-                log::debug!("auto-scan: skipping unreadable scan dir: {e:#}");
-                Vec::new()
-            }
-            Err(e) => return Err(e),
-        }
-    } else {
-        scan_whole_block_devices()
-    };
-
-    Ok((dedup_input_paths(raw_paths), auto_scanned))
-}
-
-fn log_skip(auto_scanned: bool, msg: std::fmt::Arguments<'_>) {
-    if auto_scanned {
-        log::debug!("auto-scan: {msg}");
-    } else {
-        log::warn!("degraded probe: {msg}");
+    for dir in &scan.extra_dirs {
+        raw_paths.extend(read_scan_dir_entries(dir)?);
     }
+    Ok(dedup_input_paths(raw_paths))
 }
 
 /// Probe a single path strictly read-only via [`open_inspect_backing`].
-/// Returns `Ok(None)` when skipped under `skip_unreadable`.
-pub(crate) fn probe_one_path(
-    path: &Path,
-    skip_unreadable: bool,
-    auto_scanned: bool,
-) -> Result<Option<ProbedDisk>> {
+/// Returns `Ok(None)` when skipped under `skip_unreadable` (logged at `debug`).
+pub(crate) fn probe_one_path(path: &Path, skip_unreadable: bool) -> Result<Option<ProbedDisk>> {
     let canon = match std::fs::canonicalize(path) {
         Ok(c) => c,
         Err(e) if skip_unreadable => {
-            log_skip(
-                auto_scanned,
-                format_args!("skipping unreadable path {}: {e}", path.display()),
-            );
+            log::debug!("scan: skipping unreadable path {}: {e}", path.display());
             return Ok(None);
         }
         Err(e) => return Err(e).with_context(|| format!("resolve {}", path.display())),
@@ -316,19 +402,16 @@ pub(crate) fn probe_one_path(
     let backing = match open_inspect_backing(&canon) {
         Ok(b) => b,
         Err(e) if skip_unreadable => {
-            log_skip(
-                auto_scanned,
-                format_args!("skipping unreadable device {}: {e:#}", canon.display()),
+            log::debug!(
+                "scan: skipping unreadable device {}: {e:#}",
+                canon.display()
             );
             return Ok(None);
         }
         Err(e) => return Err(e),
     };
     if backing.len_bytes() == 0 && skip_unreadable {
-        log_skip(
-            auto_scanned,
-            format_args!("skipping zero-size device {}", canon.display()),
-        );
+        log::debug!("scan: skipping zero-size device {}", canon.display());
         return Ok(None);
     }
 
@@ -336,6 +419,8 @@ pub(crate) fn probe_one_path(
     let dev_num = backing.dev_num();
     let is_block = backing.is_block();
     let is_partition = backing.is_partition();
+    let has_holders =
+        is_block && !read_sysfs_holders_in(Path::new("/sys"), dev_num.0, dev_num.1).is_empty();
     let dev_len = backing.len_bytes();
     let logical_bs = backing.logical_bs();
 
@@ -355,10 +440,7 @@ pub(crate) fn probe_one_path(
         let fdev = match backing.into_file_dev() {
             Ok(d) => d,
             Err(e) if skip_unreadable => {
-                log_skip(
-                    auto_scanned,
-                    format_args!("skipping {}: {e:#}", canon.display()),
-                );
+                log::debug!("scan: skipping {}: {e:#}", canon.display());
                 return Ok(None);
             }
             Err(e) => return Err(e),
@@ -406,6 +488,7 @@ pub(crate) fn probe_one_path(
             logical_bs,
             is_block,
             is_partition,
+            has_holders,
             disk_guid,
             slices,
             config_slices,
@@ -417,10 +500,7 @@ pub(crate) fn probe_one_path(
     let fdev = match backing.into_file_dev() {
         Ok(d) => d,
         Err(e) if skip_unreadable => {
-            log_skip(
-                auto_scanned,
-                format_args!("skipping {}: {e:#}", canon.display()),
-            );
+            log::debug!("scan: skipping {}: {e:#}", canon.display());
             return Ok(None);
         }
         Err(e) => return Err(e),
@@ -479,6 +559,7 @@ pub(crate) fn probe_one_path(
             logical_bs,
             is_block,
             is_partition,
+            has_holders,
             disk_guid: Some(disk_guid_str),
             slices,
             config_slices,
@@ -515,22 +596,64 @@ pub(crate) fn probe_one_path(
         logical_bs,
         is_block,
         is_partition,
+        has_holders,
         disk_guid: None,
         slices: Vec::new(),
         config_slices,
     }))
 }
 
-/// Strictly read-only inspection of `devices` (or `scan_dir` / `/sys/block`
-/// when empty and `auto_scan_when_empty == true`).
-pub(crate) fn probe_disks(devices: &[PathBuf], opts: &ProbeOptions) -> Result<Vec<ProbedDisk>> {
-    let (input_paths, auto_scanned) = collect_input_paths(devices, opts)?;
+/// Suppress slices and config replicas on held backing block devices
+/// (`disk.has_holders == true`, e.g. `loop0` underneath `dm-0`) whenever the
+/// exact same GPT `part_uuid` or `meta_part_uuid` is already exposed by an
+/// unheld upper device (`!disk.has_holders`).
+///
+/// Unshadowed held disks (whose GPT UUIDs are NOT exposed on any unheld
+/// overlay) are preserved intact so Phase 2 surfaces `O_EXCL` /
+/// `KernelExclusiveBusy` instead of misreporting the member as missing.
+fn suppress_shadowed_held_disks(disks: &mut Vec<ProbedDisk>) {
+    let mut unheld_slice_uuids: BTreeSet<Guid> = BTreeSet::new();
+    let mut unheld_meta_uuids: BTreeSet<MetaPartUuid> = BTreeSet::new();
+    for disk in disks.iter().filter(|d| !d.has_holders) {
+        for s in &disk.slices {
+            if let Some(pu) = s.part_uuid {
+                unheld_slice_uuids.insert(pu);
+            }
+        }
+        for c in &disk.config_slices {
+            if let Some(mpu) = c.part_uuid {
+                unheld_meta_uuids.insert(mpu);
+            }
+        }
+    }
+
+    for disk in disks.iter_mut().filter(|d| d.has_holders) {
+        disk.slices.retain(|s| {
+            s.part_uuid
+                .is_none_or(|pu| !unheld_slice_uuids.contains(&pu))
+        });
+        disk.config_slices.retain(|c| {
+            c.part_uuid
+                .is_none_or(|mpu| !unheld_meta_uuids.contains(&mpu))
+        });
+    }
+    disks.retain(|d| !d.has_holders || !d.slices.is_empty() || !d.config_slices.is_empty());
+}
+
+/// Strictly read-only inspection of `/sys/block` UNION `scan.extra_dirs`.
+///
+/// Explicitly supplied `extra_dirs` fail loudly when missing/unreadable;
+/// individual unreadable or zero-size entries inside scanned directories are
+/// skipped consistently at `debug` level.
+pub(crate) fn probe_disks(scan: &ScanConfig) -> Result<Vec<ProbedDisk>> {
+    let input_paths = collect_input_paths(scan)?;
     let mut disks = Vec::with_capacity(input_paths.len());
     for path in &input_paths {
-        if let Some(disk) = probe_one_path(path, opts.skip_unreadable, auto_scanned)? {
+        if let Some(disk) = probe_one_path(path, true)? {
             disks.push(disk);
         }
     }
+    suppress_shadowed_held_disks(&mut disks);
     Ok(disks)
 }
 
@@ -569,44 +692,11 @@ pub(crate) fn group_probed_pools(disks: &[ProbedDisk]) -> BTreeMap<Guid, ProbedP
     pools
 }
 
-/// Probe `devices` read-only and group discovered `ConfigPage` replicas by pool GUID.
-pub(crate) fn probe_pools(
-    devices: &[PathBuf],
-    opts: &ProbeOptions,
-) -> Result<BTreeMap<Guid, ProbedPool>> {
-    let disks = probe_disks(devices, opts)?;
+/// Scan `/sys/block` UNION `scan.extra_dirs` read-only and group all discovered
+/// on-disk `ConfigPage` replicas by pool GUID in a single pass.
+pub fn probe_pools(scan: &ScanConfig) -> Result<BTreeMap<Guid, ProbedPool>> {
+    let disks = probe_disks(scan)?;
     Ok(group_probed_pools(&disks))
-}
-
-/// Scan `scan_dir` (or `/sys/block` when `None`) and group all discovered
-/// on-disk `ConfigPage` replicas by pool GUID in a single read-only pass.
-pub fn probe_pools_in(scan_dir: Option<&Path>) -> Result<BTreeMap<Guid, ProbedPool>> {
-    let input_paths = if let Some(dir) = scan_dir {
-        dedup_input_paths(read_scan_dir_entries(dir)?)
-    } else {
-        dedup_input_paths(scan_whole_block_devices())
-    };
-    let mut disks = Vec::with_capacity(input_paths.len());
-    for path in &input_paths {
-        if let Some(disk) = probe_one_path(path, true, true)? {
-            disks.push(disk);
-        }
-    }
-    Ok(group_probed_pools(&disks))
-}
-
-/// Best-effort read-only config probe over explicit `devices`: returns the
-/// `(array_guid, ArrayMeta)` of the highest `(seqno, epoch)` `ConfigPage` found.
-pub fn probe_device_configs(devices: &[PathBuf]) -> Option<(Guid, ArrayMeta)> {
-    let opts = ProbeOptions {
-        skip_unreadable: true,
-        ..ProbeOptions::default()
-    };
-    let pools = probe_pools(devices, &opts).ok()?;
-    pools
-        .into_iter()
-        .max_by_key(|(_, p)| (p.seqno, p.epoch))
-        .map(|(guid, p)| (guid, p.meta))
 }
 
 #[cfg(test)]
@@ -710,11 +800,7 @@ mod tests {
         write_gpt_member_with_config(&d0_path, MemberRole::Data, d0_pu, d0_mu, &meta);
         write_gpt_member_with_config(&p0_path, MemberRole::Parity, p0_pu, p0_mu, &meta);
 
-        let disks = probe_disks(
-            &[d0_path.clone(), p0_path.clone()],
-            &ProbeOptions::default(),
-        )
-        .unwrap();
+        let disks = probe_disks(&ScanConfig::only_dir(tmp.path())).unwrap();
         assert_eq!(disks.len(), 2);
 
         for disk in &disks {
@@ -739,18 +825,51 @@ mod tests {
         // Symlink deduplication keeps only one ProbedDisk per backing file.
         let link = tmp.path().join("d0_link.img");
         std::os::unix::fs::symlink(&d0_path, &link).unwrap();
-        let deduped = probe_disks(&[d0_path, link], &ProbeOptions::default()).unwrap();
-        assert_eq!(deduped.len(), 1);
+        let deduped = probe_disks(&ScanConfig::only_dir(tmp.path())).unwrap();
+        assert_eq!(deduped.len(), 2);
 
-        // probe_pools_in validates scan_dir and discovers both images.
-        let scanned = probe_pools_in(Some(tmp.path())).unwrap();
+        // probe_pools validates extra_dirs loudly and discovers both images.
+        let scanned = probe_pools(&ScanConfig::only_dir(tmp.path())).unwrap();
         assert_eq!(scanned.len(), 1);
-        let missing_err = probe_pools_in(Some(&tmp.path().join("missing"))).unwrap_err();
+        let missing_err =
+            probe_pools(&ScanConfig::only_dir(tmp.path().join("missing"))).unwrap_err();
         let io_err = missing_err
             .chain()
             .find_map(|c| c.downcast_ref::<std::io::Error>())
-            .expect("expected io::Error for missing scan_dir");
+            .expect("expected io::Error for missing extra_dir");
         assert_eq!(io_err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn scan_config_merges_env_and_cli_dirs_skipping_empty_and_deduplicating() {
+        let tmp = tempdir();
+        let dir_a = tmp.path().join("a");
+        let dir_b = tmp.path().join("b");
+        let dir_c = tmp.path().join("c");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::create_dir_all(&dir_c).unwrap();
+        let alias_b = tmp.path().join("b_link");
+        std::os::unix::fs::symlink(&dir_b, &alias_b).unwrap();
+
+        let env_str = format!("::{}::{}::", dir_a.display(), dir_b.display());
+        let cfg = ScanConfig::from_cli_and_env_os(
+            &[alias_b, dir_c.clone(), dir_a.clone()],
+            Some(OsStr::new(&env_str)),
+        );
+        assert!(cfg.includes_sys_block());
+        assert_eq!(cfg.extra_dirs, vec![dir_a, dir_b, dir_c]);
+
+        // Empty env yields empty extra_dirs while still including /sys/block.
+        let empty_cfg = ScanConfig::from_cli_and_env_os(&[], Some(OsStr::new(":::")));
+        assert!(empty_cfg.includes_sys_block());
+        assert!(empty_cfg.extra_dirs.is_empty());
+
+        // Missing explicit directory is preserved so probe_disks fails loudly.
+        let missing = tmp.path().join("does_not_exist");
+        let bad_cfg = ScanConfig::from_cli_and_env_os(std::slice::from_ref(&missing), None);
+        assert_eq!(bad_cfg.extra_dirs, vec![missing]);
+        assert!(probe_disks(&bad_cfg).is_err());
     }
 
     #[test]
@@ -810,7 +929,7 @@ mod tests {
         std::os::unix::fs::symlink(&real_cfg, &alias_cfg).unwrap();
 
         // 1. Absolute symlink to GPT disk preserves symlink path in ProbedDisk, ProbedSlice, and ProbedConfigSlice.
-        let probed_gpt = probe_one_path(&alias_gpt, false, false).unwrap().unwrap();
+        let probed_gpt = probe_one_path(&alias_gpt, false).unwrap().unwrap();
         assert_eq!(probed_gpt.path, alias_gpt);
         assert_eq!(probed_gpt.slices.len(), 1);
         assert_eq!(probed_gpt.slices[0].path, alias_gpt);
@@ -818,7 +937,7 @@ mod tests {
         assert_eq!(probed_gpt.config_slices[0].path, alias_gpt);
 
         // 2. Absolute symlink to raw config.img preserves symlink path in ProbedDisk and ProbedConfigSlice.
-        let probed_cfg = probe_one_path(&alias_cfg, false, false).unwrap().unwrap();
+        let probed_cfg = probe_one_path(&alias_cfg, false).unwrap().unwrap();
         assert_eq!(probed_cfg.path, alias_cfg);
         assert_eq!(probed_cfg.config_slices.len(), 1);
         assert_eq!(probed_cfg.config_slices[0].path, alias_cfg);
@@ -838,7 +957,7 @@ mod tests {
             }
         }
         assert!(!rel_gpt.is_absolute());
-        let probed_rel = probe_one_path(&rel_gpt, false, false).unwrap().unwrap();
+        let probed_rel = probe_one_path(&rel_gpt, false).unwrap().unwrap();
         assert_eq!(probed_rel.path, canon_gpt);
         assert_eq!(probed_rel.slices[0].path, canon_gpt);
         assert_eq!(probed_rel.config_slices[0].path, canon_gpt);
@@ -852,5 +971,125 @@ mod tests {
             dedup_input_paths(vec![real_gpt.clone(), alias_gpt]),
             vec![real_gpt]
         );
+    }
+
+    #[test]
+    fn suppress_shadowed_held_disks_drops_shadowed_and_preserves_unshadowed_held_disks() {
+        let pu_shadowed = Guid([0xA1; 16]);
+        let mu_shadowed = MetaPartUuid::try_from(Guid([0xA2; 16])).unwrap();
+        let pu_unshadowed = Guid([0xB1; 16]);
+        let mu_unshadowed = MetaPartUuid::try_from(Guid([0xB2; 16])).unwrap();
+        let pu_extra_unshadowed = Guid([0xC1; 16]);
+
+        let make_slice = |path: &str, pu: Guid| ProbedSlice {
+            origin: SliceOrigin::GptVirtual,
+            path: PathBuf::from(path),
+            slice_off: 1 << 20,
+            slice_len: 16 << 20,
+            part_uuid: Some(pu),
+            gpt_type_guid: Some(crate::disk::gpt::LINUX_FILESYSTEM_TYPE_GUID.into()),
+            disk_guid: None,
+        };
+        let make_cfg = |key: DeviceKey, path: &str, mpu: MetaPartUuid| ProbedConfigSlice {
+            key,
+            path: PathBuf::from(path),
+            slice_off: 17 << 20,
+            slice_len: 1 << 20,
+            dev_len_bytes: 20 << 20,
+            part_uuid: Some(mpu),
+            disk_guid: None,
+            decoded: None,
+        };
+
+        let mut disks = vec![
+            // Unheld DM overlay exposing (pu_shadowed, mu_shadowed).
+            ProbedDisk {
+                key: DeviceKey::Block(253, 0),
+                path: PathBuf::from("/dev/mapper/dm-d0"),
+                dev_num: (253, 0),
+                parent_dev_num: None,
+                dev_len_bytes: 20 << 20,
+                logical_bs: 512,
+                is_block: true,
+                is_partition: false,
+                has_holders: false,
+                disk_guid: None,
+                slices: vec![make_slice("/dev/mapper/dm-d0", pu_shadowed)],
+                config_slices: vec![make_cfg(
+                    DeviceKey::Block(253, 0),
+                    "/dev/mapper/dm-d0",
+                    mu_shadowed,
+                )],
+            },
+            // Held backing loop0 completely shadowed by dm-d0 -> must be dropped.
+            ProbedDisk {
+                key: DeviceKey::Block(7, 0),
+                path: PathBuf::from("/dev/loop0"),
+                dev_num: (7, 0),
+                parent_dev_num: None,
+                dev_len_bytes: 20 << 20,
+                logical_bs: 512,
+                is_block: true,
+                is_partition: false,
+                has_holders: true,
+                disk_guid: None,
+                slices: vec![make_slice("/dev/loop0", pu_shadowed)],
+                config_slices: vec![make_cfg(DeviceKey::Block(7, 0), "/dev/loop0", mu_shadowed)],
+            },
+            // Held disk whose UUIDs are NOT shadowed by any unheld disk -> must be preserved
+            // so Phase 2 hits O_EXCL / KernelExclusiveBusy instead of reporting it missing.
+            ProbedDisk {
+                key: DeviceKey::Block(8, 0),
+                path: PathBuf::from("/dev/sda"),
+                dev_num: (8, 0),
+                parent_dev_num: None,
+                dev_len_bytes: 20 << 20,
+                logical_bs: 512,
+                is_block: true,
+                is_partition: false,
+                has_holders: true,
+                disk_guid: None,
+                slices: vec![make_slice("/dev/sda", pu_unshadowed)],
+                config_slices: vec![make_cfg(DeviceKey::Block(8, 0), "/dev/sda", mu_unshadowed)],
+            },
+            // Held disk with one shadowed slice and one unshadowed slice -> keeps only unshadowed.
+            ProbedDisk {
+                key: DeviceKey::Block(8, 16),
+                path: PathBuf::from("/dev/sdb"),
+                dev_num: (8, 16),
+                parent_dev_num: None,
+                dev_len_bytes: 20 << 20,
+                logical_bs: 512,
+                is_block: true,
+                is_partition: false,
+                has_holders: true,
+                disk_guid: None,
+                slices: vec![
+                    make_slice("/dev/sdb", pu_shadowed),
+                    make_slice("/dev/sdb", pu_extra_unshadowed),
+                ],
+                config_slices: Vec::new(),
+            },
+        ];
+
+        suppress_shadowed_held_disks(&mut disks);
+
+        let paths: Vec<&Path> = disks.iter().map(|d| d.path.as_path()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                Path::new("/dev/mapper/dm-d0"),
+                Path::new("/dev/sda"),
+                Path::new("/dev/sdb"),
+            ]
+        );
+        // Unshadowed held /dev/sda retains both its payload slice and config replica.
+        assert_eq!(disks[1].slices.len(), 1);
+        assert_eq!(disks[1].slices[0].part_uuid, Some(pu_unshadowed));
+        assert_eq!(disks[1].config_slices.len(), 1);
+        assert_eq!(disks[1].config_slices[0].part_uuid, Some(mu_unshadowed));
+        // Partially shadowed held /dev/sdb retains only its unshadowed slice.
+        assert_eq!(disks[2].slices.len(), 1);
+        assert_eq!(disks[2].slices[0].part_uuid, Some(pu_extra_unshadowed));
     }
 }

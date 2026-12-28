@@ -8,7 +8,9 @@ use ferraid_core::intent::IntentLog;
 use ferraid_core::meta::{
     ArrayMeta, ConfigPlacement, Guid, MemberRole, MemberState, MetaPartUuid, PoolGuid, PoolName,
 };
-use ferraid_datapath::disk::assemble::phase1_lockless_consensus;
+use ferraid_datapath::disk::assemble::{
+    AssembleError, find_missing_ok_members_in_selected, phase1_lockless_consensus,
+};
 use ferraid_datapath::disk::device::{
     DeviceKey, ReadWrite, open_exclusive_backing, open_inspect_backing,
 };
@@ -19,7 +21,7 @@ use ferraid_datapath::disk::host_config::{
 use ferraid_datapath::disk::member_format::intent_params_with_epoch;
 use ferraid_datapath::disk::planner::{FingerprintTarget, PlanError, fingerprint_plan};
 use ferraid_datapath::disk::preflight::{InspectedDevice, inspect_backing};
-use ferraid_datapath::disk::probe::{ProbeOptions, ProbedConfigSlice};
+use ferraid_datapath::disk::probe::{ProbedConfigSlice, ScanConfig};
 use ferraid_datapath::disk::select::{
     PoolLocality, SelectPoolOptions, classify_pool_locality, select_pool,
 };
@@ -48,8 +50,8 @@ pub struct ImportReport {
 /// Offline `pool import` operation implementing [`OfflineOp`].
 pub struct ImportPoolOp<'a> {
     pub pool: &'a str,
-    pub devices: &'a [PathBuf],
-    pub scan_dir: Option<&'a Path>,
+    pub scan: &'a ScanConfig,
+    pub allow_missing_disks: bool,
     pub assume_clean: bool,
     pub rename: Option<&'a str>,
     pub force: bool,
@@ -130,16 +132,10 @@ fn select_import_pool(op: &ImportPoolOp<'_>) -> Result<ImportSelection> {
     let host_dir = resolve_host_config_dir(op.host_config_dir);
     let selected = select_pool(
         pool,
-        op.devices,
         &SelectPoolOptions {
             host_config_dir: Some(host_dir.clone()),
             include_host_configs: false,
-            reject_other_disk_pools: false,
-            probe: ProbeOptions {
-                skip_unreadable: op.devices.is_empty(),
-                scan_dir: op.scan_dir.map(Path::to_path_buf),
-                auto_scan_when_empty: true,
-            },
+            scan: op.scan.clone(),
         },
     )?;
     let pool_guid =
@@ -155,8 +151,20 @@ fn select_import_pool(op: &ImportPoolOp<'_>) -> Result<ImportSelection> {
         selected.array_guid,
         &selected.disk_config_slices,
         None,
-        true,
+        op.allow_missing_disks,
     )?;
+    if !op.allow_missing_disks {
+        let missing = find_missing_ok_members_in_selected(&selected, &meta, op.scan, true);
+        if !missing.is_empty() {
+            return Err(AssembleError::MissingMembers {
+                pool: meta.array_name.to_string(),
+                pool_guid: meta.array_guid.as_guid(),
+                missing,
+                overridable: true,
+            }
+            .into());
+        }
+    }
     let active_meta_uuids: BTreeSet<MetaPartUuid> = meta
         .members
         .iter()
@@ -444,21 +452,21 @@ impl<'a> OfflineOp for ImportPoolOp<'a> {
     }
 }
 
-/// Import a foreign pool onto this host from any surviving Partition 2
-/// replicas (data and/or parity alike).
+/// Import a foreign pool onto this host from discovered Partition 2 replicas
+/// (data and/or parity alike).
 #[cfg(any(test, feature = "test-utils"))]
 pub fn import_pool(
     pool: &str,
-    devices: &[PathBuf],
-    scan_dir: Option<&Path>,
+    scan: &ScanConfig,
+    allow_missing_disks: bool,
     assume_clean: bool,
     host_config_dir: Option<&Path>,
     run_dir: Option<&Path>,
 ) -> Result<ImportReport> {
     ImportPoolOp {
         pool,
-        devices,
-        scan_dir,
+        scan,
+        allow_missing_disks,
         assume_clean,
         rename: None,
         force: false,

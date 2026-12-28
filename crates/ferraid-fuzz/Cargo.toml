@@ -15,7 +15,7 @@ path = "tests/bolero_targets.rs"
 arbitrary = { workspace = true }
 bolero = { workspace = true }
 ferraid-core = { workspace = true }
-ferraid-datapath = { workspace = true }
+ferraid-datapath = { workspace = true, features = ["test-utils"] }
 ferraid-sim = { path = "../ferraid-sim" }
 tempfile = { workspace = true }
 

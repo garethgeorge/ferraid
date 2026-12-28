@@ -39,6 +39,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use ferraid_control::admin::pool_create::{CreateOptions, DataInitMode, format_pool_with_options};
 use ferraid_control::control::pool_service::discover_all_pools;
+use ferraid_control::test_support::AttachedSet;
 use ferraid_core::array::{DiskHealth, IntentLocation};
 use ferraid_core::blockdev::BlockDev;
 use ferraid_core::config_store::{ConfigMirror, ConfigStoreError, ReplicaId, read_best};
@@ -79,8 +80,8 @@ use ferraid_datapath::disk::preflight::{
     ForeignSignature, PlannedAction, PreflightOpts, TargetRole, dedup_canonical_devices,
     preflight_and_lock,
 };
-use ferraid_datapath::disk::probe::probe_pools_in;
-use ferraid_datapath::disk::select::{PoolLocality, classify_pool_locality};
+use ferraid_datapath::disk::probe::{ScanConfig, probe_pools};
+use ferraid_datapath::disk::select::{PoolLocality, PoolSelectError, classify_pool_locality};
 use ferraid_datapath::io::uring_dev::UringReactor;
 use ferraid_datapath::ublk::array_target::start_array_with_options;
 use ferraid_proto::status::{JobTerminalState, PoolWarning};
@@ -422,14 +423,15 @@ fn gpt_sfdisk_verify_nonroot() {
     let surviving_dir = dir.path().join("surviving_only_data");
     fs::create_dir_all(&surviving_dir).unwrap();
     symlink(&sym_d0, surviving_dir.join("d0.img")).unwrap();
-    let groups = probe_pools_in(Some(&surviving_dir)).expect("scan surviving data disk");
+    let surviving_scan = ScanConfig::only_dir(&surviving_dir);
+    let groups = probe_pools(&surviving_scan).expect("scan surviving data disk");
     let grp = groups
         .get(&report.array_guid)
         .expect("pool discovered from surviving d0 Partition 2 alone");
     assert_eq!(grp.meta.array_name, "sym-nonroot");
     assert_eq!(grp.meta.members.len(), 3);
 
-    let discovered = discover_all_pools(&run_dir, Some(&pools_dir), Some(&surviving_dir), false)
+    let discovered = discover_all_pools(&run_dir, Some(&pools_dir), &surviving_scan)
         .expect("discover_all_pools without host config or p0");
     let kp = discovered
         .iter()
@@ -777,8 +779,12 @@ fn gpt_symmetric_partition_verification() {
     symlink(&d1_p1_dev, surviving_scan.join("disk-d1-part1")).unwrap();
     symlink(&d1_p2_dev, surviving_scan.join("disk-d1-part2")).unwrap();
 
-    let discovered = discover_all_pools(&run_dir, Some(&pools_dir), Some(&surviving_scan), false)
-        .expect("discover_all_pools with p0 omitted and host pools_dir deleted");
+    let discovered = discover_all_pools(
+        &run_dir,
+        Some(&pools_dir),
+        &ScanConfig::only_dir(&surviving_scan),
+    )
+    .expect("discover_all_pools with p0 omitted and host pools_dir deleted");
     let kp = discovered
         .iter()
         .find(|p| p.pool_guid == report.array_guid)
@@ -794,7 +800,8 @@ fn gpt_symmetric_partition_verification() {
     let single_d0_scan = dir.path().join("single_d0_scan");
     fs::create_dir_all(&single_d0_scan).unwrap();
     symlink(loop_d0.path(), single_d0_scan.join("disk-d0")).unwrap();
-    let single_groups = probe_pools_in(Some(&single_d0_scan)).expect("probe_pools_in on single d0");
+    let single_groups =
+        probe_pools(&ScanConfig::only_dir(&single_d0_scan)).expect("probe_pools on single d0");
     let single_grp = single_groups
         .get(&report.array_guid)
         .expect("sympool discovered from single surviving d0");
@@ -1011,15 +1018,12 @@ fn zero_touch_xfs_adopt_conformance() {
         mnt.unmount().expect("unmount direct RO ejected");
     }
 
-    let devices = vec![loop_d.path().to_path_buf(), loop_p.path().to_path_buf()];
-
     // 3. Phase A: Read-only ublk boot -> verify initial XFS -> raw P1 SHA-256 unchanged!
     {
         let mut opts = StartOptions::for_pool("adoptpool");
         opts.host_config_dir = Some(pools_dir.clone());
         opts.read_only = true;
-        let handle =
-            start_array_with_options(&devices, opts).expect("start adopted pool read-only");
+        let handle = start_array_with_options(opts).expect("start adopted pool read-only");
         assert!(handle.read_only);
         let vdev0 = handle.vdevs()[0].bdev_path.clone();
         let mp = tempfile::tempdir().unwrap();
@@ -1054,7 +1058,7 @@ fn zero_touch_xfs_adopt_conformance() {
     {
         let mut opts = StartOptions::for_pool("adoptpool");
         opts.host_config_dir = Some(pools_dir.clone());
-        let handle = start_array_with_options(&devices, opts).expect("start adopted pool R/W");
+        let handle = start_array_with_options(opts).expect("start adopted pool R/W");
         assert!(!handle.was_clean, "first R/W boot runs initial parity sync");
         assert!(handle.recovered_regions > 0);
 
@@ -1447,11 +1451,12 @@ fn foreign_import_roundtrip() {
     let m1 = marker(0x42);
 
     // 1. Initial boot, write markers, clean stop (parity clean at epoch 0).
+    let _ = &devices;
     {
         let mut opts = StartOptions::for_pool("foreignpool");
         opts.host_config_dir = Some(pools_dir.clone());
         opts.intent_log_dir = Some(intent_dir.clone());
-        let handle = start_array_with_options(&devices, opts).expect("initial local boot");
+        let handle = start_array_with_options(opts).expect("initial local boot");
         write_marker(&handle.vdevs()[0].bdev_path, MARK_OFF, &m0).unwrap();
         write_marker(&handle.vdevs()[1].bdev_path, MARK_OFF, &m1).unwrap();
         handle.stop().expect("clean stop");
@@ -1470,7 +1475,7 @@ fn foreign_import_roundtrip() {
     foreign_opts.host_config_dir = Some(pools_dir.clone());
     foreign_opts.intent_log_dir = Some(intent_dir.clone());
     foreign_opts.allow_foreign = false;
-    let err = match start_array_with_options(&devices, foreign_opts) {
+    let err = match start_array_with_options(foreign_opts) {
         Ok(_) => panic!("foreign pool MUST be refused when allow_foreign=false"),
         Err(e) => e,
     };
@@ -1563,8 +1568,7 @@ fn foreign_import_roundtrip() {
         opts.host_config_dir = Some(pools_dir.clone());
         opts.intent_log_dir = Some(intent_dir.clone());
         opts.allow_foreign = false;
-        let handle =
-            start_array_with_options(&devices, opts).expect("local boot after foreign import");
+        let handle = start_array_with_options(opts).expect("local boot after foreign import");
         assert!(
             !handle.was_clean && handle.recovered_regions > 0,
             "foreign import with bumped parity_epoch MUST force full parity resync"
@@ -1588,7 +1592,7 @@ fn foreign_import_roundtrip() {
         opts.host_config_dir = Some(pools_dir);
         opts.intent_log_dir = Some(intent_dir);
         opts.allow_foreign = false;
-        let handle = start_array_with_options(&devices, opts).expect("clean local reboot");
+        let handle = start_array_with_options(opts).expect("clean local reboot");
         assert!(handle.was_clean);
         assert_eq!(handle.recovered_regions, 0);
         handle.stop().expect("clean stop");
@@ -1684,8 +1688,7 @@ fn degraded_rw_stale_parity_fence_vs_read_only() {
     )
     .unwrap();
 
-    let all_devs = vec![loop_d0.path().to_path_buf(), loop_p0.path().to_path_buf()];
-    let degraded_devs = vec![loop_d0.path().to_path_buf()];
+    let without_p0 = AttachedSet::new(&[loop_d0.path()]);
     let cfg_path = pools_dir
         .join(array_guid.to_hex())
         .join(CONFIG_IMG_FILENAME);
@@ -1701,7 +1704,7 @@ fn degraded_rw_stale_parity_fence_vs_read_only() {
     {
         let mut opts = StartOptions::for_pool("fencepool");
         opts.host_config_dir = Some(pools_dir.clone());
-        let handle = start_array_with_options(&all_devs, opts).expect("initial boot");
+        let handle = start_array_with_options(opts).expect("initial boot");
         let vdev0 = handle.vdevs()[0].bdev_path.clone();
         test_fs::mkfs(&vdev0, FsType::Xfs).expect("mkfs.xfs");
         let mp = tempfile::tempdir().unwrap();
@@ -1715,8 +1718,7 @@ fn degraded_rw_stale_parity_fence_vs_read_only() {
     {
         let mut opts = StartOptions::for_pool("fencepool");
         opts.host_config_dir = Some(pools_dir.clone());
-        let handle =
-            start_array_with_options(&all_devs, opts).expect("healthy reboot after mkfs.xfs");
+        let handle = start_array_with_options(opts).expect("healthy reboot after mkfs.xfs");
         assert!(handle.was_clean);
         assert_eq!(handle.recovered_regions, 0);
         handle.stop().expect("clean stop #2");
@@ -1736,10 +1738,11 @@ fn degraded_rw_stale_parity_fence_vs_read_only() {
     // ---- Part A: Degraded `--read-only` boot with sole parity parity-0 ABSENT ----
     {
         let mut opts = StartOptions::for_pool("fencepool");
-        opts.allow_degraded = true;
+        opts.allow_missing_disks = true;
         opts.read_only = true;
         opts.host_config_dir = Some(pools_dir.clone());
-        let handle = start_array_with_options(&degraded_devs, opts).expect("degraded RO boot");
+        opts.scan = without_p0.scan();
+        let handle = start_array_with_options(opts).expect("degraded RO boot");
         assert!(handle.read_only);
         assert_eq!(handle.recovered_regions, 0);
 
@@ -1799,8 +1802,7 @@ fn degraded_rw_stale_parity_fence_vs_read_only() {
     {
         let mut opts = StartOptions::for_pool("fencepool");
         opts.host_config_dir = Some(pools_dir.clone());
-        let handle =
-            start_array_with_options(&all_devs, opts).expect("replug p0 after RO degraded");
+        let handle = start_array_with_options(opts).expect("replug p0 after RO degraded");
         assert!(
             handle.was_clean && handle.recovered_regions == 0,
             "replug after --read-only degraded boot MUST require 0 resync"
@@ -1811,10 +1813,11 @@ fn degraded_rw_stale_parity_fence_vs_read_only() {
     // ---- Part B: Degraded R/W boot with p0 ABSENT -> fence -> XFS writes -> stale replug ----
     {
         let mut opts = StartOptions::for_pool("fencepool");
-        opts.allow_degraded = true;
+        opts.allow_missing_disks = true;
         opts.read_only = false;
         opts.host_config_dir = Some(pools_dir.clone());
-        let handle = start_array_with_options(&degraded_devs, opts).expect("degraded R/W boot");
+        opts.scan = without_p0.scan();
+        let handle = start_array_with_options(opts).expect("degraded R/W boot");
 
         // Pre-write fence MUST already be durable in host config.img!
         let fenced_cfg = read_verified_config_img(&cfg_path).expect("fenced host config.img");
@@ -1856,8 +1859,7 @@ fn degraded_rw_stale_parity_fence_vs_read_only() {
     {
         let mut opts = StartOptions::for_pool("fencepool");
         opts.host_config_dir = Some(pools_dir.clone());
-        let handle =
-            start_array_with_options(&all_devs, opts).expect("boot with replugged stale p0");
+        let handle = start_array_with_options(opts).expect("boot with replugged stale p0");
         let st = handle.status().unwrap();
         assert_eq!(st.config_seqno, seqno_base + 1);
         let p0_st = st.members.iter().find(|m| m.label() == "parity-0").unwrap();
@@ -1994,7 +1996,6 @@ fn external_secondary_mirror_recovery() {
     let intent_p0 = pool_intent_path(&host_dir, &array_guid.to_hex(), &p0_id);
     assert!(intent_p0.is_file());
 
-    let devices = vec![d0_p1.clone(), d1_p1.clone(), p0_p1.clone()];
     let mut base_opts = StartOptions::for_pool("external-vm-pool");
     base_opts.host_config_dir = Some(host_dir.clone());
 
@@ -2002,7 +2003,7 @@ fn external_secondary_mirror_recovery() {
     {
         let mut ro_opts = base_opts.clone();
         ro_opts.read_only = true;
-        let handle = start_array_with_options(&devices, ro_opts).expect("External RO boot");
+        let handle = start_array_with_options(ro_opts).expect("External RO boot");
         assert!(handle.read_only);
         assert_eq!(
             read_dev(&handle.vdevs()[0].bdev_path, MARK_OFF, MARK_LEN).unwrap(),
@@ -2023,8 +2024,7 @@ fn external_secondary_mirror_recovery() {
 
     // 1b. First R/W boot: initial sync populates parity, SingleConfigCopy warning present, write markers.
     {
-        let handle =
-            start_array_with_options(&devices, base_opts.clone()).expect("External boot #1");
+        let handle = start_array_with_options(base_opts.clone()).expect("External boot #1");
         assert!(!handle.was_clean && handle.recovered_regions > 0);
         let st = handle.status().unwrap();
         assert_eq!(st.metadata.config_placement, ConfigPlacement::Host);
@@ -2070,7 +2070,7 @@ fn external_secondary_mirror_recovery() {
         PoolLocality::LocalCorrupt
     );
     assert!(
-        start_array_with_options(&devices, base_opts.clone()).is_err(),
+        start_array_with_options(base_opts.clone()).is_err(),
         "corrupt sole host config.img must fail boot closed"
     );
 
@@ -2080,7 +2080,7 @@ fn external_secondary_mirror_recovery() {
         PoolLocality::Local
     );
     {
-        let handle = start_array_with_options(&devices, base_opts.clone())
+        let handle = start_array_with_options(base_opts.clone())
             .expect("boot recovery after restoring host config.img backup");
         assert!(
             handle.was_clean && handle.recovered_regions == 0,
@@ -2102,8 +2102,7 @@ fn external_secondary_mirror_recovery() {
     // 3. Delete `intent_<member>.img` -> next boot recreates all-dirty with 0 data loss!
     fs::remove_file(&intent_p0).expect("delete host intent file");
     {
-        let handle =
-            start_array_with_options(&devices, base_opts).expect("boot after deleted intent file");
+        let handle = start_array_with_options(base_opts).expect("boot after deleted intent file");
         assert!(!handle.was_clean && handle.recovered_regions > 0);
         assert!(intent_p0.is_file());
         assert_eq!(
@@ -2241,7 +2240,7 @@ fn partition_leaf_host_config_full_lifecycle() {
         ..ferraid_test::harness::DaemonOpts::new(
             &binary,
             "partpool",
-            &[],
+            None,
             run_dir.path(),
             &host_dir,
             2,
@@ -2805,9 +2804,7 @@ fn dm_partition_leaf_ebusy_fallback_with_mounted_sibling() {
         .tempdir_in(ferraid_test::scratch_base())
         .expect("scratch dir");
     let host_dir = scratch.path().join("pools");
-    let empty_scan_dir = scratch.path().join("empty_scan");
     fs::create_dir_all(&host_dir).unwrap();
-    fs::create_dir_all(&empty_scan_dir).unwrap();
 
     let d0 = make_shared_loop_disk(
         scratch.path(),
@@ -2880,56 +2877,32 @@ fn dm_partition_leaf_ebusy_fallback_with_mounted_sibling() {
     wait_by_partuuid(d1.table.partitions[1].part_uuid_guid()).unwrap();
     wait_by_partuuid(p0_p2_guid).unwrap();
 
-    let whole_disks = vec![
-        d0.ld.path().to_path_buf(),
-        d1.ld.path().to_path_buf(),
-        p0.ld.path().to_path_buf(),
-    ];
-    let leaf_disks = vec![d0.p2.clone(), d1.p2.clone(), p0.p2.clone()];
-
-    // 1. Explicit whole-disk assembly hits EBUSY fallback -> opens p2 kernel leaves.
+    // 1. Always-scan `/sys/block` hits whole-disk EBUSY on mounted-sibling disks
+    //    and falls back to `/dev/disk/by-partuuid` p2 kernel leaves.
     {
         let mut opts = OpenPoolOptions::for_pool("ebusypool");
         opts.host_config_dir = Some(host_dir.clone());
-        let off = open_offline_pool(&whole_disks, &opts)
-            .expect("explicit whole-disk open must fall back to p2 leaves on EBUSY");
+        let off =
+            open_offline_pool(&opts).expect("always-scan must fall back to p2 leaves on EBUSY");
         assert_eq!(off.disks[&d0_p2_guid].path, d0.p2);
         assert_eq!(off.disks[&p0_p2_guid].path, p0.p2);
     }
 
-    // 2. Auto-scan with /sys/block (EBUSY fallback) AND with empty scan_dir
-    //    (direct `auto_scanned` leaf fallback) both succeed.
-    {
-        let mut opts = OpenPoolOptions::for_pool("ebusypool");
-        opts.host_config_dir = Some(host_dir.clone());
-        let off = open_offline_pool(&[], &opts).expect("auto-scan EBUSY fallback");
-        assert_eq!(off.disks[&d0_p2_guid].path, d0.p2);
-        assert_eq!(off.disks[&p0_p2_guid].path, p0.p2);
-    }
-    {
-        let mut opts = OpenPoolOptions::for_pool("ebusypool");
-        opts.host_config_dir = Some(host_dir.clone());
-        opts.scan_dir = Some(empty_scan_dir.clone());
-        let off = open_offline_pool(&[], &opts).expect("auto-scan direct leaf fallback");
-        assert_eq!(off.disks[&d0_p2_guid].path, d0.p2);
-        assert_eq!(off.disks[&p0_p2_guid].path, p0.p2);
-    }
-
-    // 3. Live boot works both via explicit leaf paths and via auto-scan with mounted sibling.
+    // 2. Live boot + restart work via always-scan while sibling dummy-p1 stays mounted.
     let m0 = marker(0x81);
     let m1 = marker(0x82);
     {
         let mut opts = StartOptions::for_pool("ebusypool");
         opts.host_config_dir = Some(host_dir.clone());
-        let handle = start_array_with_options(&leaf_disks, opts).expect("explicit leaf boot");
+        let handle = start_array_with_options(opts).expect("first EBUSY fallback boot");
         write_marker(&handle.vdevs()[0].bdev_path, MARK_OFF, &m0).unwrap();
         write_marker(&handle.vdevs()[1].bdev_path, MARK_OFF, &m1).unwrap();
-        handle.stop().expect("stop after explicit leaf boot");
+        handle.stop().expect("stop after first boot");
     }
     {
         let mut opts = StartOptions::for_pool("ebusypool");
         opts.host_config_dir = Some(host_dir.clone());
-        let handle = start_array_with_options(&[], opts).expect("auto-scan EBUSY fallback boot");
+        let handle = start_array_with_options(opts).expect("restart EBUSY fallback boot");
         assert_eq!(
             read_dev(&handle.vdevs()[0].bdev_path, MARK_OFF, MARK_LEN).unwrap(),
             m0
@@ -2938,7 +2911,7 @@ fn dm_partition_leaf_ebusy_fallback_with_mounted_sibling() {
             read_dev(&handle.vdevs()[1].bdev_path, MARK_OFF, MARK_LEN).unwrap(),
             m1
         );
-        handle.stop().expect("stop after auto-scan boot");
+        handle.stop().expect("stop after restart boot");
     }
     assert_eq!(
         fs::read(&sibling_file).unwrap(),
@@ -2961,7 +2934,7 @@ fn dm_partition_leaf_ebusy_fallback_with_mounted_sibling() {
         block_on(mirror.update(f)).unwrap();
     };
 
-    // 4. Partition leaf with `intent_part_uuid.is_some()` is rejected with InvalidMemberBacking.
+    // 3. Partition leaf with `intent_part_uuid.is_some()` is rejected with InvalidMemberBacking.
     let bogus_intent = IntentPartUuid::from_bytes([0x77; 16]).unwrap();
     update_host_meta(Box::new(move |m| {
         let p = m
@@ -2982,7 +2955,7 @@ fn dm_partition_leaf_ebusy_fallback_with_mounted_sibling() {
     {
         let mut opts = OpenPoolOptions::for_pool("ebusypool");
         opts.host_config_dir = Some(host_dir.clone());
-        let err = open_offline_pool(&whole_disks, &opts)
+        let err = open_offline_pool(&opts)
             .err()
             .expect("partition leaf with intent_part_uuid must be rejected");
         assert!(
@@ -2996,9 +2969,14 @@ fn dm_partition_leaf_ebusy_fallback_with_mounted_sibling() {
         );
     }
 
-    // 5. Undersized partition leaf (`usable > dev_len`) via `try_open_partition_leaf_for_member`
-    //    (auto-scan leaf path with empty `scan_dir` bypasses whole-disk `bind_array_members`
-    //    size gating and hits `resolve.rs` `usable > dev_len` directly).
+    // 4. Undersized partition leaf (`usable > dev_len`):
+    //    - Default always-scan probes whole disks locklessly in Phase 1 (even
+    //      with sibling `dummy-p1` mounted), so `bind_array_members` rejects
+    //      the shrunk partition up front with `IdentityBindFailed`.
+    //    - With `allow_bind_errors = true` (bypassing Phase-1 size gating so
+    //      `bind_res.binding_for` is `None`), Phase 2 enters
+    //      `try_open_partition_leaf_for_member` directly and hits its
+    //      defense-in-depth `usable > dev_len` guard (`InvalidMemberBacking`).
     update_host_meta(Box::new(move |m| {
         let p = m
             .members
@@ -3024,8 +3002,23 @@ fn dm_partition_leaf_ebusy_fallback_with_mounted_sibling() {
     {
         let mut opts = OpenPoolOptions::for_pool("ebusypool");
         opts.host_config_dir = Some(host_dir.clone());
-        opts.scan_dir = Some(empty_scan_dir.clone());
-        let err = open_offline_pool(&[], &opts)
+        let err = open_offline_pool(&opts)
+            .err()
+            .expect("undersized partition must fail Phase-1 byte-size gate");
+        assert!(
+            err.chain().any(|c| matches!(
+                c.downcast_ref::<AssembleError>(),
+                Some(AssembleError::IdentityBindFailed { detail, .. })
+                    if detail.contains("failed byte-size gate")
+            )),
+            "expected IdentityBindFailed for undersized partition, got {err:#}"
+        );
+    }
+    {
+        let mut opts = OpenPoolOptions::for_pool("ebusypool");
+        opts.host_config_dir = Some(host_dir.clone());
+        opts.allow_bind_errors = true;
+        let err = open_offline_pool(&opts)
             .err()
             .expect("undersized partition leaf must be rejected");
         assert!(
@@ -3042,9 +3035,10 @@ fn dm_partition_leaf_ebusy_fallback_with_mounted_sibling() {
     mnt_d0.unmount().expect("unmount d0 dummy-p1");
 }
 
-/// Passing a standalone `FERRAID_META_TYPE_GUID` kernel partition leaf to
-/// `open_offline_pool` or `assemble_for_daemon` must fail with
-/// `AssembleError::InvalidMemberBacking` naming `"standalone metadata partition leaf"`.
+/// Partition leaf nodes placed in `--scan-dir` (including standalone
+/// `FERRAID_META_TYPE_GUID` partition leaves) are structurally ignored by
+/// unified scanning: whole disks assemble cleanly, whereas scanning only
+/// partition leaf nodes discovers zero disk replicas or members.
 #[test]
 #[ignore]
 fn dm_assemble_rejects_standalone_meta_partition_leaf() {
@@ -3054,7 +3048,9 @@ fn dm_assemble_rejects_standalone_meta_partition_leaf() {
         .tempdir_in(ferraid_test::scratch_base())
         .expect("scratch dir");
     let host_dir = scratch.path().join("pools");
+    let empty_host_dir = scratch.path().join("empty_pools");
     fs::create_dir_all(&host_dir).unwrap();
+    fs::create_dir_all(&empty_host_dir).unwrap();
 
     let d0_img = scratch.path().join("d0.img");
     let p0_img = scratch.path().join("p0.img");
@@ -3082,39 +3078,52 @@ fn dm_assemble_rejects_standalone_meta_partition_leaf() {
     let p0_p1 = loop_p0.wait_part(1).unwrap();
     let p0_p2 = loop_p0.wait_part(2).unwrap();
 
-    let mut opts = OpenPoolOptions::for_pool("metaleaf");
-    opts.host_config_dir = Some(host_dir);
+    // Sanity check: whole disks via `/sys/block` assemble cleanly.
+    {
+        let mut opts = OpenPoolOptions::for_pool("metaleaf");
+        opts.host_config_dir = Some(host_dir.clone());
+        let whole_ok = open_offline_pool(&opts).expect("whole disks must assemble cleanly");
+        assert_eq!(whole_ok.disks.len(), 2);
+    }
 
-    // Sanity check: whole disks open cleanly.
-    let whole_ok = open_offline_pool(
-        &[loop_d0.path().to_path_buf(), loop_p0.path().to_path_buf()],
-        &opts,
-    )
-    .expect("whole disks must assemble cleanly");
-    drop(whole_ok);
-
-    let leaf_devs = vec![d0_p1, d0_p2, p0_p1, p0_p2];
-    let assert_meta_leaf_rejected = |err: anyhow::Error, api: &str| {
-        assert!(
-            err.chain().any(|c| matches!(
-                c.downcast_ref::<AssembleError>(),
-                Some(AssembleError::InvalidMemberBacking { detail })
-                    if detail.contains("standalone metadata partition leaf")
-            )),
-            "{api}: expected InvalidMemberBacking naming 'standalone metadata partition leaf', got {err:#}"
-        );
-    };
-
-    let off_err = open_offline_pool(&leaf_devs, &opts)
+    // Scanning a directory containing only partition leaf nodes skips every
+    // partition leaf (neither standalone P2 metadata nor P1 leaves are probed).
+    let leaf_attached = AttachedSet::new(&[&d0_p1, &d0_p2, &p0_p1, &p0_p2]);
+    let mut no_host_opts = OpenPoolOptions::for_pool("metaleaf");
+    no_host_opts.host_config_dir = Some(empty_host_dir);
+    no_host_opts.scan = leaf_attached.scan();
+    let no_host_err = open_offline_pool(&no_host_opts)
         .err()
-        .expect("open_offline_pool must reject standalone meta partition leaf");
-    assert_meta_leaf_rejected(off_err, "open_offline_pool");
+        .expect("standalone meta partition leaves must never be discovered as pool disks");
+    assert!(
+        no_host_err.chain().any(|c| matches!(
+            c.downcast_ref::<PoolSelectError>(),
+            Some(PoolSelectError::NotFound(_))
+        )),
+        "expected PoolSelectError::NotFound, got {no_host_err:#}"
+    );
+
+    let mut with_host_opts = OpenPoolOptions::for_pool("metaleaf");
+    with_host_opts.host_config_dir = Some(host_dir);
+    with_host_opts.scan = leaf_attached.scan();
+    let off = open_offline_pool(&with_host_opts).expect("host-only fallback binds zero leaves");
+    assert!(
+        off.disks.is_empty(),
+        "partition leaves must not bind as pool members"
+    );
+    drop(off);
 
     let reactor = Rc::new(UringReactor::new(16).expect("UringReactor"));
-    let daemon_err = assemble_for_daemon(&leaf_devs, &opts, &reactor)
+    let daemon_err = assemble_for_daemon(&with_host_opts, &reactor)
         .err()
-        .expect("assemble_for_daemon must reject standalone meta partition leaf");
-    assert_meta_leaf_rejected(daemon_err, "assemble_for_daemon");
+        .expect("assemble_for_daemon must fail with MissingMembers when only leaves exist");
+    assert!(
+        daemon_err.chain().any(|c| matches!(
+            c.downcast_ref::<AssembleError>(),
+            Some(AssembleError::MissingMembers { missing, .. }) if missing.len() == 2
+        )),
+        "expected AssembleError::MissingMembers with 2 missing members, got {daemon_err:#}"
+    );
 }
 
 /// Phase-2 `verify_claimed_slice` on kernel partition leaves detects post-probe
@@ -3136,7 +3145,8 @@ fn dm_verify_claimed_kernel_partition_drift() {
         );
     };
 
-    // Part A: Payload kernel partition leaf drift (MissingParentGpt, PartUuidMismatch, bounds).
+    // Part A: Payload kernel partition leaf drift (MissingParentGpt, PartUuidMismatch, bounds)
+    // exercised via mounted-sibling whole-disk EBUSY fallback to kernel leaf `d0.p2`.
     {
         let scratch = tempfile::Builder::new()
             .prefix("ferraid-leaf-drift-")
@@ -3159,6 +3169,11 @@ fn dm_verify_claimed_kernel_partition_drift() {
         create_sized_file(&p0_img, 68 << 20).unwrap();
         let loop_p0 = LoopDev::attach_raw(&p0_img).unwrap();
 
+        // Mount dummy-p1 so whole-disk O_EXCL hits EBUSY and falls back to kernel leaf d0.p2.
+        test_fs::mkfs(&d0.p1, FsType::Ext4).expect("mkfs.ext4 d0 dummy-p1");
+        let mp_d0 = tempfile::tempdir().unwrap();
+        let mnt_d0 = test_fs::mount(&d0.p1, mp_d0.path()).expect("mount d0 dummy-p1");
+
         format_pool_with_options(
             "driftpool",
             std::slice::from_ref(&d0.p2),
@@ -3172,6 +3187,7 @@ fn dm_verify_claimed_kernel_partition_drift() {
             },
         )
         .expect("format host pool for leaf drift");
+        wait_by_partuuid(d0.table.partitions[1].part_uuid_guid()).unwrap();
 
         let p1_orig = d0.table.partitions[0].clone();
         let p2_orig = d0.table.partitions[1].clone();
@@ -3193,15 +3209,14 @@ fn dm_verify_claimed_kernel_partition_drift() {
             flush_bufs(d0.ld.path()).unwrap();
         };
 
-        let devs = vec![d0.p2.clone(), loop_p0.path().to_path_buf()];
         let mut opts = OpenPoolOptions::for_pool("driftpool");
         opts.host_config_dir = Some(host_dir);
 
-        // Case 1: MissingParentGpt between Phase 1 probe and Phase 2 claim.
+        // Case 1: MissingParentGpt between Phase 1 probe and Phase 2 leaf claim.
         let err_missing = run_with_phase2_leaf_mutation(
             &d0.p2,
-            true,
-            || open_offline_pool(&devs, &opts).map(|_| ()),
+            false,
+            || open_offline_pool(&opts).map(|_| ()),
             || {
                 zero_gpt_headers(&d0.img, d0.total_bytes, lbs).unwrap();
                 flush_bufs(d0.ld.path()).unwrap();
@@ -3217,13 +3232,13 @@ fn dm_verify_claimed_kernel_partition_drift() {
         // Restore original GPT for Case 2.
         rewrite_d0_gpt(&p2_orig);
 
-        // Case 2: PartUuidMismatch between Phase 1 probe and Phase 2 claim.
+        // Case 2: PartUuidMismatch between Phase 1 probe and Phase 2 leaf claim.
         let mut p2_wrong_uuid = p2_orig.clone();
         p2_wrong_uuid.part_uuid = generate_gpt_uuid().unwrap();
         let err_pu = run_with_phase2_leaf_mutation(
             &d0.p2,
-            true,
-            || open_offline_pool(&devs, &opts).map(|_| ()),
+            false,
+            || open_offline_pool(&opts).map(|_| ()),
             || rewrite_d0_gpt(&p2_wrong_uuid),
         )
         .expect_err("mutated PARTUUID must fail with DeviceDrift");
@@ -3239,8 +3254,8 @@ fn dm_verify_claimed_kernel_partition_drift() {
         p2_grown.last_lba = (d0.p2_off + grown_len) / lbs - 1;
         let err_bounds = run_with_phase2_leaf_mutation(
             &d0.p2,
-            true,
-            || open_offline_pool(&devs, &opts).map(|_| ()),
+            false,
+            || open_offline_pool(&opts).map(|_| ()),
             || {
                 rewrite_d0_gpt(&p2_grown);
                 blkpg_resize_partition(d0.ld.path(), 2, d0.p2_off as i64, grown_len as i64)
@@ -3250,24 +3265,24 @@ fn dm_verify_claimed_kernel_partition_drift() {
         )
         .expect_err("resized kernel partition bounds must fail with DeviceDrift");
         assert_device_drift(err_bounds, "bounds changed after probe", "changed bounds");
+
+        mnt_d0.unmount().expect("unmount d0 dummy-p1");
     }
 
     // Part B: External intent kernel partition leaf `TypeMismatch` in Phase 2 `verify_claimed_slice`
     // (`open_parity_intent_part` resolves via `/dev/disk/by-partuuid`, then claims `ext_p1`).
     {
         let fx = create_external_intent_pool("driftext").expect("external intent pool");
-        let devs = vec![
-            fx.loop_d0.path().to_path_buf(),
-            fx.loop_p0.path().to_path_buf(),
-        ];
+        let attached = AttachedSet::new(&[fx.loop_d0.path(), fx.loop_p0.path()]);
         let mut opts = OpenPoolOptions::for_pool(&fx.pool_name);
         opts.host_config_dir = Some(fx.pools_dir.clone());
         opts.intent_log_dir = Some(fx.intent_dir.clone());
+        opts.scan = attached.scan();
 
         let err_type = run_with_phase2_leaf_mutation(
             &fx.ext_p1,
             false,
-            || open_offline_pool(&devs, &opts).map(|_| ()),
+            || open_offline_pool(&opts).map(|_| ()),
             || {
                 let f = OpenOptions::new()
                     .read(true)
@@ -3309,19 +3324,17 @@ fn dm_resolve_by_partuuid_link_verifies_parent_gpt() {
     let fx = create_external_intent_pool("partuuidchk").expect("external intent fixture");
     let lbs = 512u64;
 
-    // Pass ONLY d0 + p0 (omit loop_ext) so `resolve_from_probed_disks` falls through to
+    // Scan ONLY d0 + p0 (omit loop_ext) so `resolve_from_probed_disks` falls through to
     // `resolve_by_partuuid_link` (`/dev/disk/by-partuuid/<intent_uuid>`).
-    let devs = vec![
-        fx.loop_d0.path().to_path_buf(),
-        fx.loop_p0.path().to_path_buf(),
-    ];
+    let attached = AttachedSet::new(&[fx.loop_d0.path(), fx.loop_p0.path()]);
     let mut opts = OpenPoolOptions::for_pool(&fx.pool_name);
     opts.host_config_dir = Some(fx.pools_dir.clone());
     opts.intent_log_dir = Some(fx.intent_dir.clone());
+    opts.scan = attached.scan();
 
     // 1. Positive control: valid parent GPT resolves to IntentLocation::External.
     {
-        let off = open_offline_pool(&devs, &opts)
+        let off = open_offline_pool(&opts)
             .expect("valid external intent partition must resolve via by-partuuid");
         let p0_disk = &off.disks[&fx.p0_part_uuid.as_guid()];
         assert!(
@@ -3362,7 +3375,7 @@ fn dm_resolve_by_partuuid_link_verifies_parent_gpt() {
         fx.by_partuuid.exists(),
         "by-partuuid symlink must still exist for TypeMismatch check"
     );
-    let err_type = open_offline_pool(&devs, &opts)
+    let err_type = open_offline_pool(&opts)
         .err()
         .expect("TypeMismatch must fail");
     let msg_type = format!("{err_type:#}");
@@ -3378,7 +3391,7 @@ fn dm_resolve_by_partuuid_link_verifies_parent_gpt() {
         fx.by_partuuid.exists(),
         "by-partuuid symlink must still exist for PartUuidMismatch check"
     );
-    let err_pu = open_offline_pool(&devs, &opts)
+    let err_pu = open_offline_pool(&opts)
         .err()
         .expect("PartUuidMismatch must fail");
     let msg_pu = format!("{err_pu:#}");
@@ -3394,7 +3407,7 @@ fn dm_resolve_by_partuuid_link_verifies_parent_gpt() {
         fx.by_partuuid.exists(),
         "by-partuuid symlink must still exist for MissingParentGpt check"
     );
-    let err_missing = open_offline_pool(&devs, &opts)
+    let err_missing = open_offline_pool(&opts)
         .err()
         .expect("MissingParentGpt must fail");
     let msg_missing = format!("{err_missing:#}");
@@ -3413,15 +3426,13 @@ fn dm_resolve_by_partuuid_link_verifies_parent_gpt() {
 fn dm_replace_parity_reuses_external_intent_partition() {
     env_logger::try_init().ok();
     let fx = create_external_intent_pool("repextintent").expect("external intent fixture");
-    let devs = vec![
-        fx.loop_d0.path().to_path_buf(),
-        fx.loop_p0.path().to_path_buf(),
-    ];
+    let attached = AttachedSet::new(&[fx.loop_d0.path(), fx.loop_p0.path()]);
     let mut start_opts = StartOptions::for_pool(&fx.pool_name);
     start_opts.host_config_dir = Some(fx.pools_dir.clone());
     start_opts.intent_log_dir = Some(fx.intent_dir.clone());
+    start_opts.scan = attached.scan();
 
-    let handle = start_array_with_options(&devs, start_opts).expect("boot with external intent");
+    let handle = start_array_with_options(start_opts).expect("boot with external intent");
     let m0 = marker(0x93);
     write_marker(&handle.vdevs()[0].bdev_path, MARK_OFF, &m0).unwrap();
     assert!(

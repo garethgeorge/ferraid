@@ -6,7 +6,8 @@ use std::path::Path;
 use std::time::Duration;
 use tempfile::TempDir;
 
-use crate::test_support::{make_sparse, tempdir};
+use crate::disk::probe::ScanConfig;
+use crate::test_support::{AttachedSet, make_sparse, tempdir};
 
 use ferraid_core::array::{DiskHealth, ExternalIntentErrorPolicy, OpKind};
 use ferraid_core::blockdev::AlignedBuf;
@@ -121,12 +122,17 @@ pub(super) struct GptFixture {
     pub(super) d0: PathBuf,
     pub(super) d1: PathBuf,
     pub(super) p0: PathBuf,
-    pub(super) q0: Option<PathBuf>,
     pub(super) array_guid: Guid,
     pub(super) p0_guid: Guid,
     pub(super) p1_start: u64,
     pub(super) p1_len: u64,
     pub(super) region_size: u64,
+}
+
+impl GptFixture {
+    pub(super) fn scan(&self) -> ScanConfig {
+        ScanConfig::only_dir(self._dir.path())
+    }
 }
 
 fn create_gpt_fixture_impl(
@@ -245,7 +251,6 @@ fn create_gpt_fixture_impl(
         d0,
         d1,
         p0,
-        q0,
         array_guid,
         p0_guid: p0_guid.unwrap(),
         p1_start,
@@ -289,7 +294,8 @@ fn guest_read_reuses_caller_buffer_on_both_success_and_error() {
     let fx = create_gpt_fixture("read_buf_recycle", "rbpool");
     let mut opts = StartOptions::for_pool("rbpool");
     opts.host_config_dir = Some(fx.pools_dir.clone());
-    let boot = spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], opts).unwrap();
+    opts.scan = fx.scan();
+    let boot = spawn_with_options(opts).unwrap();
     boot.waiter.wait().unwrap();
 
     assert_eq!(write_vdev(&boot.handle, 0, 0, 0xAB, 8192), 8192);
@@ -345,12 +351,9 @@ fn gpt_symmetric_regular_file_boot_io_restart_and_replace() {
 
     let mut opts = StartOptions::for_pool("gptpool");
     opts.host_config_dir = Some(fx.pools_dir.clone());
+    opts.scan = fx.scan();
 
-    let boot = spawn_with_options(
-        vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
-        opts.clone(),
-    )
-    .unwrap();
+    let boot = spawn_with_options(opts.clone()).unwrap();
     let outcome = boot.waiter.wait().unwrap();
     assert!(!outcome.was_clean);
     assert!(outcome.recovered_regions > 0);
@@ -401,11 +404,7 @@ fn gpt_symmetric_regular_file_boot_io_restart_and_replace() {
         d1_tail_before
     );
 
-    let boot2 = spawn_with_options(
-        vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
-        opts.clone(),
-    )
-    .unwrap();
+    let boot2 = spawn_with_options(opts.clone()).unwrap();
     let outcome2 = boot2.waiter.wait().unwrap();
     assert!(outcome2.was_clean);
     assert_eq!(outcome2.recovered_regions, 0);
@@ -498,7 +497,7 @@ fn gpt_symmetric_regular_file_boot_io_restart_and_replace() {
     );
     stop_clean(boot2);
 
-    let boot3 = spawn_with_options(vec![fx.d0.clone(), d1_spare, p0_spare], opts).unwrap();
+    let boot3 = spawn_with_options(opts).unwrap();
     let outcome3 = boot3.waiter.wait().unwrap();
     assert!(outcome3.was_clean);
     assert_eq!(outcome3.recovered_regions, 0);
@@ -515,9 +514,10 @@ fn gpt_foreign_pool_refused_unless_allow_foreign() {
     let empty_host_dir = fx._dir.path().join("empty_pools");
     fs::create_dir_all(&empty_host_dir).unwrap();
 
-    let err = match spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], {
+    let err = match spawn_with_options({
         let mut opts = StartOptions::for_pool("traveler");
         opts.host_config_dir = Some(empty_host_dir.clone());
+        opts.scan = fx.scan();
         opts.allow_foreign = false;
         opts
     }) {
@@ -536,9 +536,10 @@ fn gpt_foreign_pool_refused_unless_allow_foreign() {
             .exists()
     );
 
-    let boot = spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], {
+    let boot = spawn_with_options({
         let mut opts = StartOptions::for_pool("traveler");
         opts.host_config_dir = Some(empty_host_dir);
+        opts.scan = fx.scan();
         opts.allow_foreign = true;
         opts
     })
@@ -552,25 +553,21 @@ fn degraded_rw_parity_epoch_fence_vs_read_only() {
     let fx = create_gpt_fixture("gpt_fence", "fencepool");
     let mut base_opts = StartOptions::for_pool("fencepool");
     base_opts.host_config_dir = Some(fx.pools_dir.clone());
+    base_opts.scan = fx.scan();
 
-    let boot = spawn_with_options(
-        vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
-        base_opts.clone(),
-    )
-    .unwrap();
+    let boot = spawn_with_options(base_opts.clone()).unwrap();
     boot.waiter.wait().unwrap();
     assert_eq!(write_vdev(&boot.handle, 0, 0, 0x11, 8192), 8192);
     assert_eq!(flush_vdev(&boot.handle, 0), 0);
     stop_clean(boot);
 
-    let ro_boot = spawn_with_options(
-        vec![fx.d0.clone(), fx.d1.clone()],
-        StartOptions {
-            allow_degraded: true,
-            read_only: true,
-            ..base_opts.clone()
-        },
-    )
+    let without_p0 = AttachedSet::new(&[&fx.d0, &fx.d1]);
+    let ro_boot = spawn_with_options(StartOptions {
+        allow_missing_disks: true,
+        read_only: true,
+        scan: without_p0.scan(),
+        ..base_opts.clone()
+    })
     .unwrap();
     assert!(ro_boot.read_only);
     let ro_outcome = ro_boot.waiter.wait().unwrap();
@@ -630,11 +627,7 @@ fn degraded_rw_parity_epoch_fence_vs_read_only() {
     assert_eq!(host_p0.state, MemberState::Ok);
     assert_eq!(host_p0.parity_epoch(), 0);
 
-    let rejoin_boot = spawn_with_options(
-        vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
-        base_opts.clone(),
-    )
-    .unwrap();
+    let rejoin_boot = spawn_with_options(base_opts.clone()).unwrap();
     let rejoin_out = rejoin_boot.waiter.wait().unwrap();
     assert!(
         rejoin_out.was_clean,
@@ -643,14 +636,12 @@ fn degraded_rw_parity_epoch_fence_vs_read_only() {
     assert_eq!(rejoin_out.recovered_regions, 0);
     stop_clean(rejoin_boot);
 
-    let rw_deg = spawn_with_options(
-        vec![fx.d0.clone(), fx.d1.clone()],
-        StartOptions {
-            allow_degraded: true,
-            read_only: false,
-            ..base_opts.clone()
-        },
-    )
+    let rw_deg = spawn_with_options(StartOptions {
+        allow_missing_disks: true,
+        read_only: false,
+        scan: without_p0.scan(),
+        ..base_opts.clone()
+    })
     .unwrap();
     rw_deg.waiter.wait().unwrap();
 
@@ -692,11 +683,7 @@ fn degraded_rw_parity_epoch_fence_vs_read_only() {
         );
     }
 
-    let stale_return = spawn_with_options(
-        vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
-        base_opts.clone(),
-    )
-    .unwrap();
+    let stale_return = spawn_with_options(base_opts.clone()).unwrap();
     stale_return.waiter.wait().unwrap();
     let st_ret = stale_return.handle.status().unwrap();
     assert_eq!(st_ret.config_seqno, 2);
@@ -717,8 +704,7 @@ fn degraded_rw_parity_epoch_fence_vs_read_only() {
     );
     stop_clean(stale_return);
 
-    let verify_boot =
-        spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], base_opts).unwrap();
+    let verify_boot = spawn_with_options(base_opts).unwrap();
     let verify_out = verify_boot.waiter.wait().unwrap();
     assert!(verify_out.was_clean);
     assert_eq!(verify_out.recovered_regions, 0);
@@ -738,6 +724,12 @@ struct ExternalFixture {
     p0: PathBuf,
     array_guid: Guid,
     disk_len: u64,
+}
+
+impl ExternalFixture {
+    fn scan(&self) -> ScanConfig {
+        ScanConfig::only_dir(self._dir.path())
+    }
 }
 
 fn write_test_gpt_linux_p1(path: &Path, disk_len: u64, label: &str) -> crate::disk::gpt::GptTable {
@@ -866,9 +858,10 @@ fn external_boot_single_copy_warning_and_intent_degraded() {
     let fx = create_external_fixture("external_all", "extpool");
     let meta_dir = fx.pools_dir.join(fx.array_guid.to_hex());
 
-    let boot = spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], {
+    let boot = spawn_with_options({
         let mut opts = StartOptions::for_pool("extpool");
         opts.host_config_dir = Some(fx.pools_dir.clone());
+        opts.scan = fx.scan();
         opts
     })
     .unwrap();
@@ -911,9 +904,10 @@ fn external_boot_single_copy_warning_and_intent_degraded() {
         );
     }
 
-    let boot2 = spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], {
+    let boot2 = spawn_with_options({
         let mut opts = StartOptions::for_pool("extpool");
         opts.host_config_dir = Some(fx.pools_dir.clone());
+        opts.scan = fx.scan();
         opts
     })
     .unwrap();
@@ -972,9 +966,10 @@ fn external_boot_single_copy_warning_and_intent_degraded() {
         use std::os::unix::io::AsRawFd;
         symlink(format!("/proc/self/fd/{}", memfd.as_raw_fd()), &intent_link).unwrap();
 
-        let b = spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), p0_new.clone()], {
+        let b = spawn_with_options({
             let mut opts = StartOptions::for_pool("extpool");
             opts.host_config_dir = Some(fx.pools_dir.clone());
+            opts.scan = fx.scan();
             opts.intent_log_dir = Some(intent_dir.clone());
             opts.external_intent_policy = policy;
             opts
@@ -1021,11 +1016,8 @@ fn offline_renames_rejected_online_and_stale_plan_detected() {
     let fx = create_gpt_fixture("w2_plan", "origpool");
     let mut opts = StartOptions::for_pool("origpool");
     opts.host_config_dir = Some(fx.pools_dir.clone());
-    let boot = spawn_with_options(
-        vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
-        opts.clone(),
-    )
-    .unwrap();
+    opts.scan = fx.scan();
+    let boot = spawn_with_options(opts.clone()).unwrap();
     boot.waiter.wait().unwrap();
 
     // Offline actions are rejected by the online wire schema (raw JSON check).
@@ -1128,13 +1120,10 @@ fn checkpointed_rebuild_persists_cursor_and_resumes_on_reboot() {
     let rstate_path = rebuild_state_path(&fx.pools_dir, &fx.array_guid.to_hex());
     let mut opts = StartOptions::for_pool("ckptpool");
     opts.host_config_dir = Some(fx.pools_dir.clone());
+    opts.scan = fx.scan();
     opts.rebuild_checkpoint_bytes = Some(256 << 10);
 
-    let boot = spawn_with_options(
-        vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
-        opts.clone(),
-    )
-    .unwrap();
+    let boot = spawn_with_options(opts.clone()).unwrap();
     boot.waiter.wait().unwrap();
     assert_eq!(write_vdev(&boot.handle, 0, 0, 0x3C, 8192), 8192);
     assert_eq!(write_vdev(&boot.handle, 1, 0, 0xC3, 8192), 8192);
@@ -1187,11 +1176,7 @@ fn checkpointed_rebuild_persists_cursor_and_resumes_on_reboot() {
     let gate = TestRebuildGate::new_with_steps(1);
     let mut boot2_opts = opts.clone();
     boot2_opts.test_rebuild_gate = Some(gate.clone());
-    let boot2 = spawn_with_options(
-        vec![fx.d0.clone(), fx.d1.clone(), p0_spare.clone()],
-        boot2_opts,
-    )
-    .unwrap();
+    let boot2 = spawn_with_options(boot2_opts).unwrap();
     boot2.waiter.wait().unwrap();
     boot2.handle.fail("parity-0".into()).unwrap();
     let p0_spare2 = fx._dir.path().join("p0_spare2.img");
@@ -1224,16 +1209,7 @@ fn checkpointed_rebuild_persists_cursor_and_resumes_on_reboot() {
         "expected rebuild to checkpoint non-zero progress before pause"
     );
 
-    let boot3 = spawn_with_options(
-        vec![
-            fx.d0.clone(),
-            fx.d1.clone(),
-            p0_spare.clone(),
-            p0_spare2.clone(),
-        ],
-        opts,
-    )
-    .unwrap();
+    let boot3 = spawn_with_options(opts).unwrap();
     boot3.waiter.wait().unwrap();
     let resumed_rep = wait_rebuild_done(&boot3.handle);
     assert_eq!(
@@ -1260,14 +1236,11 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
     let gate = TestRebuildGate::new_with_steps(1);
     let mut opts = StartOptions::for_pool("jctlpool");
     opts.host_config_dir = Some(fx.pools_dir.clone());
+    opts.scan = fx.scan();
     opts.rebuild_checkpoint_bytes = Some(4096);
     opts.test_rebuild_gate = Some(gate.clone());
 
-    let boot = spawn_with_options(
-        vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
-        opts.clone(),
-    )
-    .unwrap();
+    let boot = spawn_with_options(opts.clone()).unwrap();
     boot.waiter.wait().unwrap();
     assert_eq!(write_vdev(&boot.handle, 0, 0, 0x7E, 8192), 8192);
     assert_eq!(write_vdev(&boot.handle, 0, 32 * 4096, 0xE7, 8192), 8192);
@@ -1413,17 +1386,9 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
 
     let mut resume_opts = StartOptions::for_pool("jctlpool");
     resume_opts.host_config_dir = Some(fx.pools_dir.clone());
+    resume_opts.scan = fx.scan();
     resume_opts.rebuild_checkpoint_bytes = Some(1 << 20);
-    let boot_res = spawn_with_options(
-        vec![
-            fx.d0.clone(),
-            fx.d1.clone(),
-            fx.p0.clone(),
-            resume_spare.clone(),
-        ],
-        resume_opts,
-    )
-    .unwrap();
+    let boot_res = spawn_with_options(resume_opts).unwrap();
     boot_res.waiter.wait().unwrap();
     let rep = wait_rebuild_done(&boot_res.handle);
     assert_eq!(
@@ -1448,11 +1413,8 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
     let fx_ep = create_gpt_fixture_sized("w2_jobctl_ep", "eppool", 4 << 20, 64 << 10);
     let mut ep_opts = StartOptions::for_pool("eppool");
     ep_opts.host_config_dir = Some(fx_ep.pools_dir.clone());
-    let boot_ep = spawn_with_options(
-        vec![fx_ep.d0.clone(), fx_ep.d1.clone(), fx_ep.p0.clone()],
-        ep_opts.clone(),
-    )
-    .unwrap();
+    ep_opts.scan = fx_ep.scan();
+    let boot_ep = spawn_with_options(ep_opts.clone()).unwrap();
     boot_ep.waiter.wait().unwrap();
     assert_eq!(write_vdev(&boot_ep.handle, 0, 0, 0x7E, 8192), 8192);
     assert_eq!(flush_vdev(&boot_ep.handle, 0), 0);
@@ -1527,8 +1489,7 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
         )
         .unwrap();
     }
-    let boot_ep_res =
-        spawn_with_options(vec![fx_ep.d0.clone(), fx_ep.d1.clone(), ep_spare], ep_opts).unwrap();
+    let boot_ep_res = spawn_with_options(ep_opts).unwrap();
     boot_ep_res.waiter.wait().unwrap();
     assert_eq!(
         wait_rebuild_done(&boot_ep_res.handle).terminal,
@@ -1755,8 +1716,8 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
     // Boot cleanly, write region 0, and simulate failing parity-0.
     let mut opts = StartOptions::for_pool("p2intent");
     opts.host_config_dir = Some(pools_dir.clone());
-    let devs = vec![d0.clone(), d1.clone(), p0.clone(), q0.clone(), nvme.clone()];
-    let boot = spawn_with_options(devs.clone(), opts.clone()).unwrap();
+    opts.scan = ScanConfig::only_dir(dir.path());
+    let boot = spawn_with_options(opts.clone()).unwrap();
     boot.waiter.wait().unwrap();
     assert_eq!(write_vdev(&boot.handle, 0, 0, 0x11, 8192), 8192);
     assert_eq!(flush_vdev(&boot.handle, 0), 0);
@@ -1822,7 +1783,7 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
     )
     .unwrap();
 
-    let boot2 = spawn_with_options(vec![d0.clone(), d1.clone(), p0_spare, q0, nvme], opts).unwrap();
+    let boot2 = spawn_with_options(opts).unwrap();
     boot2.waiter.wait().unwrap();
     assert_eq!(
         wait_rebuild_done(&boot2.handle).terminal,
@@ -1844,11 +1805,10 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
 #[test]
 fn guest_read_absorbed_disk_failure_publishes_health_immediately_without_tick() {
     let fx = create_gpt_fixture_2p("absorbed_fail_snap", "afsnap");
-    let q0 = fx.q0.clone().unwrap();
     let mut opts = StartOptions::for_pool("afsnap");
     opts.host_config_dir = Some(fx.pools_dir.clone());
-    let boot =
-        spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone(), q0], opts).unwrap();
+    opts.scan = fx.scan();
+    let boot = spawn_with_options(opts).unwrap();
     boot.waiter.wait().unwrap();
 
     // Write a known pattern to vdev 1 (`d1`) and flush it cleanly so both P and Q hold it.
@@ -1936,7 +1896,8 @@ fn fail_then_immediate_reattach_holds_flock_from_open() {
     let fx = create_gpt_fixture("w36_reattach", "reattpool");
     let mut opts = StartOptions::for_pool("reattpool");
     opts.host_config_dir = Some(fx.pools_dir.clone());
-    let boot = spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], opts).unwrap();
+    opts.scan = fx.scan();
+    let boot = spawn_with_options(opts).unwrap();
     boot.waiter.wait().unwrap();
 
     assert_eq!(write_vdev(&boot.handle, 0, 0, 0x4B, 8192), 8192);
@@ -2006,10 +1967,11 @@ fn fail_then_immediate_reattach_holds_flock_from_open() {
     //    authoritative) so immediate `reattach("data-0")` succeeds with flock
     //    held from open.
     stop_clean(boot);
-    let boot2 = spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], {
+    let boot2 = spawn_with_options({
         let mut opts = StartOptions::for_pool("reattpool");
         opts.host_config_dir = Some(fx.pools_dir.clone());
-        opts.allow_degraded = true;
+        opts.scan = fx.scan();
+        opts.allow_missing_disks = true;
         opts
     })
     .unwrap();
@@ -2033,7 +1995,8 @@ fn reattach_healthy_disk_fails_fast_with_not_failed() {
     let fx = create_gpt_fixture("w36_healthy_reattach", "healthypool");
     let mut opts = StartOptions::for_pool("healthypool");
     opts.host_config_dir = Some(fx.pools_dir.clone());
-    let boot = spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], opts).unwrap();
+    opts.scan = fx.scan();
+    let boot = spawn_with_options(opts).unwrap();
     boot.waiter.wait().unwrap();
 
     for disk in ["data-0", "parity-0"] {
@@ -2067,8 +2030,9 @@ fn cancel_rebuild_then_immediate_reattach_holds_flock_from_open() {
     let gate = TestRebuildGate::new_held();
     let mut opts = StartOptions::for_pool("cancelpool");
     opts.host_config_dir = Some(fx.pools_dir.clone());
+    opts.scan = fx.scan();
     opts.test_rebuild_gate = Some(gate.clone());
-    let boot = spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], opts).unwrap();
+    let boot = spawn_with_options(opts).unwrap();
     boot.waiter.wait().unwrap();
 
     for (name, path) in [("data-0", &fx.d0), ("parity-0", &fx.p0)] {
@@ -2122,7 +2086,8 @@ fn online_disk_replace_force_overwrites_foreign_xfs_and_gpt_while_unforced_fails
     let file_len = fs::metadata(&fx.d0).unwrap().len();
     let mut opts = StartOptions::for_pool("forcepool");
     opts.host_config_dir = Some(fx.pools_dir.clone());
-    let boot = spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], opts).unwrap();
+    opts.scan = fx.scan();
+    let boot = spawn_with_options(opts).unwrap();
     boot.waiter.wait().unwrap();
 
     assert_eq!(write_vdev(&boot.handle, 0, 0, 0xC3, 8192), 8192);
@@ -2307,14 +2272,13 @@ fn online_disk_replace_force_overwrites_foreign_xfs_and_gpt_while_unforced_fails
 /// Build an in-process [`CoordState`] on caller-owned reactor/executor/doorbell
 /// (with initial recovery aborted) for deterministic unreconciled-state tests.
 pub(super) fn build_inprocess_coord_state(
-    devices: &[PathBuf],
     opts: &StartOptions,
     reactor: &UringReactor,
     exe: &Rc<smol::LocalExecutor<'static>>,
     channel: &Arc<DoorbellChannel<CoordMsg>>,
     doorbell_buf: &mut Box<u64>,
 ) -> Rc<CoordState> {
-    let boot = assemble_core(devices, opts, reactor, exe, channel, doorbell_buf).unwrap();
+    let boot = assemble_core(opts, reactor, exe, channel, doorbell_buf).unwrap();
     let n_parity = boot.info.meta.members_of(MemberRole::Parity).count();
     let region_size = boot.core.layout().region_size();
     let boot_host_path = boot.config.host_path();
@@ -2368,19 +2332,13 @@ fn on_replace_preflight_failure_preserves_old_replica_in_config_manager() {
     let file_len = fs::metadata(&fx.d0).unwrap().len();
     let mut opts = StartOptions::for_pool("prefpool");
     opts.host_config_dir = Some(fx.pools_dir.clone());
+    opts.scan = fx.scan();
 
     let mut doorbell_buf = Box::new(0u64);
     let reactor = UringReactor::new(64).unwrap();
     let exe = Rc::new(smol::LocalExecutor::new());
     let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
-    let state = build_inprocess_coord_state(
-        &[fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
-        &opts,
-        &reactor,
-        &exe,
-        &channel,
-        &mut doorbell_buf,
-    );
+    let state = build_inprocess_coord_state(&opts, &reactor, &exe, &channel, &mut doorbell_buf);
 
     let (_, d0_guid, _) = state.resolve("data-0").unwrap();
     let d0_pu = ferraid_core::meta::PayloadPartUuid::try_new(d0_guid).unwrap();
@@ -2463,9 +2421,10 @@ fn spawn_with_options_preserves_typed_errors_across_boot_channels() {
 
     // 1. Foreign pool error preserves BootError(Assemble) -> AssembleError::ForeignPool.
     let empty_host = fx._dir.path().join("empty_host");
-    let foreign_err = match spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], {
+    let foreign_err = match spawn_with_options({
         let mut o = StartOptions::for_pool("typedpool");
         o.host_config_dir = Some(empty_host);
+        o.scan = fx.scan();
         o
     }) {
         Ok(b) => {
@@ -2492,9 +2451,10 @@ fn spawn_with_options_preserves_typed_errors_across_boot_channels() {
 
     // 2. Active member flock contention preserves BootError -> AssembleError::LockContention -> BackingOpenError::FlockContention.
     let _held = open_exclusive_backing::<ReadWrite>(&fx.d0).unwrap();
-    let busy_err = match spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], {
+    let busy_err = match spawn_with_options({
         let mut o = StartOptions::for_pool("typedpool");
         o.host_config_dir = Some(fx.pools_dir.clone());
+        o.scan = fx.scan();
         o
     }) {
         Ok(b) => {
@@ -2520,9 +2480,10 @@ fn spawn_with_options_preserves_typed_errors_across_boot_channels() {
     drop(_held);
 
     // 3. Unknown pool selector preserves BootError -> PoolSelectError::NotFound.
-    let missing_err = match spawn_with_options(vec![fx.d0.clone()], {
+    let missing_err = match spawn_with_options({
         let mut o = StartOptions::for_pool("nonexistent-pool");
         o.host_config_dir = Some(fx.pools_dir.clone());
+        o.scan = fx.scan();
         o
     }) {
         Ok(b) => {
@@ -2578,13 +2539,10 @@ fn replace_healthy_member_rejected_without_side_effects() {
 
     let mut opts = StartOptions::for_pool("rephealthy");
     opts.host_config_dir = Some(fx.pools_dir.clone());
+    opts.scan = fx.scan();
 
     {
-        let boot = spawn_with_options(
-            vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
-            opts.clone(),
-        )
-        .unwrap();
+        let boot = spawn_with_options(opts.clone()).unwrap();
         boot.waiter.wait().unwrap();
 
         assert_eq!(write_vdev(&boot.handle, 1, 4096, 0x5C, 8192), 8192);
@@ -2655,8 +2613,7 @@ fn replace_healthy_member_rejected_without_side_effects() {
     );
 
     // Clean restart sees all members Ok and intact data on data-1.
-    let boot2 =
-        spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], opts).unwrap();
+    let boot2 = spawn_with_options(opts).unwrap();
     let outcome2 = boot2.waiter.wait().unwrap();
     assert!(outcome2.was_clean, "clean-stopped array must recover clean");
     assert_eq!(outcome2.recovered_regions, 0);
@@ -2715,15 +2672,12 @@ fn replace_while_rebuilding_rejected_and_first_rebuild_completes() {
 
     let mut opts = StartOptions::for_pool("repbusy");
     opts.host_config_dir = Some(fx.pools_dir.clone());
+    opts.scan = fx.scan();
 
     // Initial boot + write marker + clean stop so the in-process coordinator
     // below starts on a cleanly synced pool with known payload on `data-1`.
     {
-        let boot = spawn_with_options(
-            vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
-            opts.clone(),
-        )
-        .unwrap();
+        let boot = spawn_with_options(opts.clone()).unwrap();
         boot.waiter.wait().unwrap();
         assert_eq!(write_vdev(&boot.handle, 1, 4096, 0x6D, 8192), 8192);
         assert_eq!(flush_vdev(&boot.handle, 1), 0);
@@ -2738,14 +2692,7 @@ fn replace_while_rebuilding_rejected_and_first_rebuild_completes() {
         let reactor = UringReactor::new(64).unwrap();
         let exe = Rc::new(smol::LocalExecutor::new());
         let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
-        let state = build_inprocess_coord_state(
-            &[fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
-            &opts,
-            &reactor,
-            &exe,
-            &channel,
-            &mut doorbell_buf,
-        );
+        let state = build_inprocess_coord_state(&opts, &reactor, &exe, &channel, &mut doorbell_buf);
 
         // 1. Fail `data-1` cleanly and persist the failure.
         let (fail_tx, fail_rx) = mpsc::channel();
@@ -2892,7 +2839,8 @@ fn replace_while_rebuilding_rejected_and_first_rebuild_completes() {
     assert!(read_rebuild_state(&rstate_path).unwrap().is_none());
 
     // Restart onto [d0, spare1, p0] recovers clean with all members Ok and data intact.
-    let boot2 = spawn_with_options(vec![fx.d0.clone(), spare1, fx.p0.clone()], opts).unwrap();
+    let _ = spare1;
+    let boot2 = spawn_with_options(opts).unwrap();
     let outcome2 = boot2.waiter.wait().unwrap();
     assert!(
         outcome2.was_clean,
@@ -2924,13 +2872,10 @@ fn replace_foreign_pool_member_rejected_without_touching_foreign_disk() {
 
     let mut opts_a = StartOptions::for_pool("poola");
     opts_a.host_config_dir = Some(fx_a.pools_dir.clone());
+    opts_a.scan = fx_a.scan();
 
     {
-        let boot_a = spawn_with_options(
-            vec![fx_a.d0.clone(), fx_a.d1.clone(), fx_a.p0.clone()],
-            opts_a,
-        )
-        .unwrap();
+        let boot_a = spawn_with_options(opts_a).unwrap();
         boot_a.waiter.wait().unwrap();
 
         boot_a.handle.fail("data-1".into()).unwrap();
@@ -2990,40 +2935,38 @@ fn replace_foreign_pool_member_rejected_without_touching_foreign_disk() {
     );
     let mut opts_b = StartOptions::for_pool("poolb");
     opts_b.host_config_dir = Some(fx_b.pools_dir.clone());
-    let boot_b = spawn_with_options(
-        vec![fx_b.d0.clone(), fx_b.d1.clone(), fx_b.p0.clone()],
-        opts_b,
-    )
-    .expect("pool B must still boot after rejected replace");
+    opts_b.scan = fx_b.scan();
+    let boot_b = spawn_with_options(opts_b).expect("pool B must still boot after rejected replace");
     boot_b.waiter.wait().unwrap();
     assert_eq!(boot_b.handle.status().unwrap().state, ArrayState::Healthy);
     stop_clean(boot_b);
 }
 
 #[test]
-fn spawn_with_options_rejects_missing_ok_member_with_degraded_requires_flag() {
+fn spawn_with_options_rejects_missing_ok_members_with_missing_members_error() {
     use crate::disk::assemble::AssembleError;
 
     let fx = create_gpt_fixture("missing_ok_member", "missok");
     let mut opts = StartOptions::for_pool("missok");
     opts.host_config_dir = Some(fx.pools_dir.clone());
+    opts.scan = fx.scan();
 
     // Initial boot + clean stop so subsequent assembly exercises pure missing-member refusal.
     {
-        let boot = spawn_with_options(
-            vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
-            opts.clone(),
-        )
-        .unwrap();
+        let boot = spawn_with_options(opts.clone()).unwrap();
         boot.waiter.wait().unwrap();
         assert_eq!(write_vdev(&boot.handle, 0, 0, 0x9A, 8192), 8192);
         assert_eq!(flush_vdev(&boot.handle, 0), 0);
         stop_clean(boot);
     }
 
-    // 1. Omitting OK data member `data-1` without `--allow-degraded` fails with
-    //    BootError(Assemble) -> AssembleError::DegradedRequiresFlag.
-    let missing_d1 = match spawn_with_options(vec![fx.d0.clone(), fx.p0.clone()], opts.clone()) {
+    // 1. Omitting OK data member `data-1` without `--allow-missing-disks` fails with
+    //    BootError(Assemble) -> AssembleError::MissingMembers.
+    let without_d1 = AttachedSet::new(&[&fx.d0, &fx.p0]);
+    let missing_d1 = match spawn_with_options(StartOptions {
+        scan: without_d1.scan(),
+        ..opts.clone()
+    }) {
         Ok(b) => {
             stop_clean(b);
             panic!("assembly without OK member data-1 must be refused");
@@ -3037,36 +2980,38 @@ fn spawn_with_options_rejects_missing_ok_member_with_degraded_requires_flag() {
     assert!(
         matches!(
             boot_err.find_source::<AssembleError>(),
-            Some(AssembleError::DegradedRequiresFlag {
-                role: "data",
-                label,
-                reason: "missing",
+            Some(AssembleError::MissingMembers {
+                missing,
+                overridable: true,
                 ..
-            }) if label == "data-1"
+            }) if missing.len() == 1
+                && missing[0].label == "data-1"
+                && missing[0].role == MemberRole::Data
+                && missing[0].reason == "missing"
         ),
-        "expected BootError -> DegradedRequiresFlag(data-1, missing), got: {missing_d1:#}"
+        "expected BootError -> MissingMembers(data-1, missing), got: {missing_d1:#}"
     );
     assert!(
         missing_d1.chain().any(|c| matches!(
             c.downcast_ref::<AssembleError>(),
-            Some(AssembleError::DegradedRequiresFlag {
-                role: "data",
-                label,
-                reason: "missing",
-                ..
-            }) if label == "data-1"
+            Some(AssembleError::MissingMembers { missing, .. })
+                if missing.iter().any(|m| m.label == "data-1")
         )),
-        "err.chain() must traverse BootError -> AssembleError::DegradedRequiresFlag: {missing_d1:#}"
+        "err.chain() must traverse BootError -> AssembleError::MissingMembers: {missing_d1:#}"
     );
     let msg = format!("{missing_d1:#}");
     assert!(
-        msg.contains("missing") && msg.contains("data-1"),
-        "refusal must name missing data-1, got: {msg}"
+        msg.contains("missing") && msg.contains("data-1") && msg.contains("--allow-missing-disks"),
+        "refusal must name missing data-1 and --allow-missing-disks, got: {msg}"
     );
 
-    // 2. Omitting OK parity member `parity-0` without `--allow-degraded` likewise fails
-    //    with BootError(Assemble) -> AssembleError::DegradedRequiresFlag.
-    let missing_p0 = match spawn_with_options(vec![fx.d0.clone(), fx.d1.clone()], opts.clone()) {
+    // 2. Omitting OK parity member `parity-0` without `--allow-missing-disks` likewise fails
+    //    with BootError(Assemble) -> AssembleError::MissingMembers.
+    let without_p0 = AttachedSet::new(&[&fx.d0, &fx.d1]);
+    let missing_p0 = match spawn_with_options(StartOptions {
+        scan: without_p0.scan(),
+        ..opts.clone()
+    }) {
         Ok(b) => {
             stop_clean(b);
             panic!("assembly without OK member parity-0 must be refused");
@@ -3080,19 +3025,47 @@ fn spawn_with_options_rejects_missing_ok_member_with_degraded_requires_flag() {
     assert!(
         matches!(
             p0_boot_err.find_source::<AssembleError>(),
-            Some(AssembleError::DegradedRequiresFlag {
-                role: "parity",
-                label,
-                reason: "missing",
+            Some(AssembleError::MissingMembers {
+                missing,
+                overridable: true,
                 ..
-            }) if label == "parity-0"
+            }) if missing.len() == 1
+                && missing[0].label == "parity-0"
+                && missing[0].role == MemberRole::Parity
+                && missing[0].reason == "missing"
         ),
-        "expected BootError -> DegradedRequiresFlag(parity-0, missing), got: {missing_p0:#}"
+        "expected BootError -> MissingMembers(parity-0, missing), got: {missing_p0:#}"
     );
 
-    // 3. Full device set still recovers cleanly afterwards with data intact.
-    let boot2 =
-        spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], opts).unwrap();
+    // 3. Omitting BOTH `data-1` and `parity-0` reports ALL missing OK members together.
+    let only_d0 = AttachedSet::new(&[&fx.d0]);
+    let missing_both = match spawn_with_options(StartOptions {
+        scan: only_d0.scan(),
+        ..opts.clone()
+    }) {
+        Ok(b) => {
+            stop_clean(b);
+            panic!("assembly missing two OK members must be refused");
+        }
+        Err(e) => e,
+    };
+    let both_boot_err = missing_both
+        .downcast_ref::<BootError>()
+        .expect("spawn_with_options error must downcast to BootError");
+    match both_boot_err.find_source::<AssembleError>() {
+        Some(AssembleError::MissingMembers {
+            missing,
+            overridable: true,
+            ..
+        }) => {
+            let labels: Vec<&str> = missing.iter().map(|m| m.label.as_str()).collect();
+            assert_eq!(labels, vec!["data-1", "parity-0"]);
+        }
+        other => panic!("expected MissingMembers with both data-1 and parity-0, got: {other:?}"),
+    }
+
+    // 4. Full device set still recovers cleanly afterwards with data intact.
+    let boot2 = spawn_with_options(opts).unwrap();
     let outcome2 = boot2.waiter.wait().unwrap();
     assert!(outcome2.was_clean, "clean-stopped array must recover clean");
     assert_eq!(outcome2.recovered_regions, 0);
@@ -3163,19 +3136,13 @@ fn housekeeping_sets_now_ticks_unconditionally_and_skips_noop_idle_clear() {
     let fx = create_gpt_fixture_sized("hk_ticks_noop", "hkpool", 20 << 20, 64 << 10);
     let mut opts = StartOptions::for_pool("hkpool");
     opts.host_config_dir = Some(fx.pools_dir.clone());
+    opts.scan = fx.scan();
 
     let mut doorbell_buf = Box::new(0u64);
     let reactor = UringReactor::new(64).unwrap();
     let exe = Rc::new(smol::LocalExecutor::new());
     let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
-    let state = build_inprocess_coord_state(
-        &[fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
-        &opts,
-        &reactor,
-        &exe,
-        &channel,
-        &mut doorbell_buf,
-    );
+    let state = build_inprocess_coord_state(&opts, &reactor, &exe, &channel, &mut doorbell_buf);
 
     // Finish initial boot recovery so all regions start clean.
     let core = Rc::clone(&state.core);
@@ -3285,6 +3252,7 @@ fn boot_recovery_sets_now_ticks_populates_parity_cover_and_reports_byte_progress
     assert_eq!(fx.p1_len, 1 << 20);
     let mut opts = StartOptions::for_pool("granpool");
     opts.host_config_dir = Some(fx.pools_dir.clone());
+    opts.scan = fx.scan();
 
     // Part A: `run_recovery` steps via `recover_step_bytes`, publishing live
     // mid-region byte progress inside the single dirty region, and
@@ -3294,14 +3262,7 @@ fn boot_recovery_sets_now_ticks_populates_parity_cover_and_reports_byte_progress
         let reactor = UringReactor::new(64).unwrap();
         let exe = Rc::new(smol::LocalExecutor::new());
         let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
-        let state = build_inprocess_coord_state(
-            &[fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
-            &opts,
-            &reactor,
-            &exe,
-            &channel,
-            &mut doorbell_buf,
-        );
+        let state = build_inprocess_coord_state(&opts, &reactor, &exe, &channel, &mut doorbell_buf);
         assert_eq!(
             state.peek.array_status().parity_cover,
             state.core.parity_cover(),
@@ -3375,11 +3336,7 @@ fn boot_recovery_sets_now_ticks_populates_parity_cover_and_reports_byte_progress
     // so an immediate post-recovery write does not bypass dwell.
     {
         // Dirty region 0 with an unclean shutdown first.
-        let boot = spawn_with_options(
-            vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
-            opts.clone(),
-        )
-        .unwrap();
+        let boot = spawn_with_options(opts.clone()).unwrap();
         boot.waiter.wait().unwrap();
         assert_eq!(write_vdev(&boot.handle, 0, 0, 0xCC, 4096), 4096);
         stop_unclean(boot);
@@ -3389,14 +3346,7 @@ fn boot_recovery_sets_now_ticks_populates_parity_cover_and_reports_byte_progress
         let reactor = UringReactor::new(64).unwrap();
         let exe = Rc::new(smol::LocalExecutor::new());
         let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
-        let state = build_inprocess_coord_state(
-            &[fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
-            &opts,
-            &reactor,
-            &exe,
-            &channel,
-            &mut doorbell_buf,
-        );
+        let state = build_inprocess_coord_state(&opts, &reactor, &exe, &channel, &mut doorbell_buf);
         let st_abort = Rc::clone(&state);
         let aborted = drive_inprocess(&exe, &reactor, &channel, &mut doorbell_buf, async move {
             jobs::run_recovery(
@@ -3435,15 +3385,8 @@ fn boot_recovery_sets_now_ticks_populates_parity_cover_and_reports_byte_progress
         let reactor2 = UringReactor::new(64).unwrap();
         let exe2 = Rc::new(smol::LocalExecutor::new());
         let channel2 = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
-        let mut boot_asm = assemble_core(
-            &[fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
-            &opts,
-            &reactor2,
-            &exe2,
-            &channel2,
-            &mut doorbell_buf2,
-        )
-        .unwrap();
+        let mut boot_asm =
+            assemble_core(&opts, &reactor2, &exe2, &channel2, &mut doorbell_buf2).unwrap();
         boot_asm.boot_ctx.started_at = Instant::now() - Duration::from_secs(25);
         let region_size = boot_asm.core.layout().region_size();
         let n_parity = boot_asm.info.meta.members_of(MemberRole::Parity).count();
@@ -3524,18 +3467,12 @@ fn scrub_and_verify_reject_concurrent_overlap_and_unhealthy_array() {
     let fx = create_gpt_fixture_sized("sweep_guards", "sweeppool", 4 << 20, 16 << 10);
     let mut opts = StartOptions::for_pool("sweeppool");
     opts.host_config_dir = Some(fx.pools_dir.clone());
+    opts.scan = fx.scan();
     let reactor = UringReactor::new(64).unwrap();
     let exe = Rc::new(smol::LocalExecutor::new());
     let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
     let mut doorbell_buf = Box::new(0u64);
-    let state = build_inprocess_coord_state(
-        &[fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
-        &opts,
-        &reactor,
-        &exe,
-        &channel,
-        &mut doorbell_buf,
-    );
+    let state = build_inprocess_coord_state(&opts, &reactor, &exe, &channel, &mut doorbell_buf);
 
     // 1. Overlapping Scrub while Verify is active -> AlreadyRunning; duplicate Verify -> AlreadyRunning.
     assert!(state.jobs.try_begin(&state.jobs.verify).is_some());
@@ -3599,18 +3536,12 @@ fn ensure_member_failed_persisted_fails_with_replicas_and_proceeds_with_zero() {
     let fx = create_gpt_fixture_sized("persist_fail_rep", "pfpool", 4 << 20, 16 << 10);
     let mut opts = StartOptions::for_pool("pfpool");
     opts.host_config_dir = Some(fx.pools_dir.clone());
+    opts.scan = fx.scan();
     let reactor = UringReactor::new(64).unwrap();
     let exe = Rc::new(smol::LocalExecutor::new());
     let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
     let mut doorbell_buf = Box::new(0u64);
-    let state = build_inprocess_coord_state(
-        &[fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
-        &opts,
-        &reactor,
-        &exe,
-        &channel,
-        &mut doorbell_buf,
-    );
+    let state = build_inprocess_coord_state(&opts, &reactor, &exe, &channel, &mut doorbell_buf);
     let (_, d0_guid, _) = state.resolve("data-0").unwrap();
     let pool_guid = PoolGuid::try_from(state.boot.array_guid).unwrap();
     let (doc_cur, seq_cur) = state.config.current();
@@ -3729,20 +3660,18 @@ fn read_only_boot_with_missing_or_stale_intent_marks_unclean_without_rewriting()
     let fx = create_gpt_fixture_sized("ro_missing_intent", "rointpool", 4 << 20, 16 << 10);
     let mut base_opts = StartOptions::for_pool("rointpool");
     base_opts.host_config_dir = Some(fx.pools_dir.clone());
+    base_opts.scan = fx.scan();
 
-    // 1. Delete host intent file, then boot read-only with allow_degraded.
+    // 1. Delete host intent file, then boot read-only with allow_missing_disks.
     let p0_intent = pool_intent_path(&fx.pools_dir, &fx.array_guid.to_hex(), &fx.p0_guid.to_hex());
     assert!(p0_intent.exists());
     fs::remove_file(&p0_intent).unwrap();
 
-    let ro_boot = spawn_with_options(
-        vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
-        StartOptions {
-            allow_degraded: true,
-            read_only: true,
-            ..base_opts.clone()
-        },
-    )
+    let ro_boot = spawn_with_options(StartOptions {
+        allow_missing_disks: true,
+        read_only: true,
+        ..base_opts.clone()
+    })
     .unwrap();
     let ro_outcome = ro_boot.waiter.wait().unwrap();
     assert!(!ro_outcome.was_clean);
@@ -3757,11 +3686,7 @@ fn read_only_boot_with_missing_or_stale_intent_marks_unclean_without_rewriting()
     stop_clean(ro_boot);
 
     // 2. Contrast: R/W boot recreates the missing intent file all-dirty at parity_epoch 0.
-    let rw_boot = spawn_with_options(
-        vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
-        base_opts.clone(),
-    )
-    .unwrap();
+    let rw_boot = spawn_with_options(base_opts.clone()).unwrap();
     let rw_outcome = rw_boot.waiter.wait().unwrap();
     assert!(!rw_outcome.was_clean);
     assert!(
@@ -3782,14 +3707,11 @@ fn read_only_boot_with_missing_or_stale_intent_marks_unclean_without_rewriting()
     format_host_intent_file(&p0_intent, &stale_ip).unwrap();
     let stale_bytes_before = fs::read(&p0_intent).unwrap();
 
-    let ro_stale = spawn_with_options(
-        vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
-        StartOptions {
-            allow_degraded: true,
-            read_only: true,
-            ..base_opts
-        },
-    )
+    let ro_stale = spawn_with_options(StartOptions {
+        allow_missing_disks: true,
+        read_only: true,
+        ..base_opts
+    })
     .unwrap();
     let ro_stale_outcome = ro_stale.waiter.wait().unwrap();
     assert!(!ro_stale_outcome.was_clean);
@@ -3813,17 +3735,18 @@ fn read_only_boot_warns_only_when_intent_dirty_and_data_degraded() {
     let fx = create_gpt_fixture_sized("ro_dirty_deg", "rodegpool", 4 << 20, 16 << 10);
     let mut base_opts = StartOptions::for_pool("rodegpool");
     base_opts.host_config_dir = Some(fx.pools_dir.clone());
+    base_opts.scan = fx.scan();
+
+    let without_d1 = AttachedSet::new(&[&fx.d0, &fx.p0]);
 
     // Fresh fixture starts with all parity intent regions dirty.
     // 1. Read-only boot with dirty intent + degraded data (d1 absent) emits ReadOnlyDirtyDegraded.
-    let ro_dirty_deg = spawn_with_options(
-        vec![fx.d0.clone(), fx.p0.clone()],
-        StartOptions {
-            allow_degraded: true,
-            read_only: true,
-            ..base_opts.clone()
-        },
-    )
+    let ro_dirty_deg = spawn_with_options(StartOptions {
+        allow_missing_disks: true,
+        read_only: true,
+        scan: without_d1.scan(),
+        ..base_opts.clone()
+    })
     .unwrap();
     let out1 = ro_dirty_deg.waiter.wait().unwrap();
     assert!(!out1.was_clean);
@@ -3839,14 +3762,11 @@ fn read_only_boot_warns_only_when_intent_dirty_and_data_degraded() {
     stop_clean(ro_dirty_deg);
 
     // 2. Read-only boot with dirty intent + ALL data healthy does NOT emit ReadOnlyDirtyDegraded.
-    let ro_dirty_ok = spawn_with_options(
-        vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
-        StartOptions {
-            allow_degraded: false,
-            read_only: true,
-            ..base_opts.clone()
-        },
-    )
+    let ro_dirty_ok = spawn_with_options(StartOptions {
+        allow_missing_disks: false,
+        read_only: true,
+        ..base_opts.clone()
+    })
     .unwrap();
     let out2 = ro_dirty_ok.waiter.wait().unwrap();
     assert!(!out2.was_clean);
@@ -3862,22 +3782,16 @@ fn read_only_boot_warns_only_when_intent_dirty_and_data_degraded() {
 
     // 3. Run R/W boot + clean stop so intent logs are clean, then read-only boot
     //    with degraded data (d1 absent) -> must NOT emit ReadOnlyDirtyDegraded.
-    let rw_clean = spawn_with_options(
-        vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
-        base_opts.clone(),
-    )
-    .unwrap();
+    let rw_clean = spawn_with_options(base_opts.clone()).unwrap();
     rw_clean.waiter.wait().unwrap();
     stop_clean(rw_clean);
 
-    let ro_clean_deg = spawn_with_options(
-        vec![fx.d0.clone(), fx.p0.clone()],
-        StartOptions {
-            allow_degraded: true,
-            read_only: true,
-            ..base_opts
-        },
-    )
+    let ro_clean_deg = spawn_with_options(StartOptions {
+        allow_missing_disks: true,
+        read_only: true,
+        scan: without_d1.scan(),
+        ..base_opts
+    })
     .unwrap();
     let out3 = ro_clean_deg.waiter.wait().unwrap();
     assert!(out3.was_clean);
@@ -3897,18 +3811,12 @@ fn execute_rejects_post_offload_config_seqno_toctou_with_stale_plan() {
     let fx = create_gpt_fixture_sized("exec_toctou", "toctoupool", 4 << 20, 16 << 10);
     let mut opts = StartOptions::for_pool("toctoupool");
     opts.host_config_dir = Some(fx.pools_dir.clone());
+    opts.scan = fx.scan();
     let reactor = UringReactor::new(64).unwrap();
     let exe = Rc::new(smol::LocalExecutor::new());
     let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
     let mut doorbell_buf = Box::new(0u64);
-    let state = build_inprocess_coord_state(
-        &[fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
-        &opts,
-        &reactor,
-        &exe,
-        &channel,
-        &mut doorbell_buf,
-    );
+    let state = build_inprocess_coord_state(&opts, &reactor, &exe, &channel, &mut doorbell_buf);
 
     state.jobs.finish_job(
         &state.jobs.recovery,
@@ -4050,18 +3958,12 @@ fn flush_persistence_barrier_persists_runtime_failed_data_before_ack_and_fails_o
     let fx = create_gpt_fixture_sized("flush_barrier", "fbpool", 4 << 20, 16 << 10);
     let mut opts = StartOptions::for_pool("fbpool");
     opts.host_config_dir = Some(fx.pools_dir.clone());
+    opts.scan = fx.scan();
     let reactor = UringReactor::new(64).unwrap();
     let exe = Rc::new(smol::LocalExecutor::new());
     let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
     let mut doorbell_buf = Box::new(0u64);
-    let state = build_inprocess_coord_state(
-        &[fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
-        &opts,
-        &reactor,
-        &exe,
-        &channel,
-        &mut doorbell_buf,
-    );
+    let state = build_inprocess_coord_state(&opts, &reactor, &exe, &channel, &mut doorbell_buf);
     complete_recovery(&state);
 
     let (doc0, seq0) = state.config.current();
@@ -4223,18 +4125,13 @@ fn flush_persistence_barrier_persists_runtime_failed_data_before_ack_and_fails_o
 
     let mut opts2 = StartOptions::for_pool("fbhost");
     opts2.host_config_dir = Some(pools_dir);
+    opts2.scan = ScanConfig::only_dir(dir.path());
     let reactor2 = UringReactor::new(64).unwrap();
     let exe2 = Rc::new(smol::LocalExecutor::new());
     let channel2 = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
     let mut doorbell_buf2 = Box::new(0u64);
-    let boot_state = build_inprocess_coord_state(
-        &[d0, d1, p0],
-        &opts2,
-        &reactor2,
-        &exe2,
-        &channel2,
-        &mut doorbell_buf2,
-    );
+    let boot_state =
+        build_inprocess_coord_state(&opts2, &reactor2, &exe2, &channel2, &mut doorbell_buf2);
 
     let host_memfd = create_sealable_memfd("fbhost-single");
     {
@@ -4362,19 +4259,13 @@ fn on_settle_persistence_barrier_persists_runtime_failed_data_before_clearing_di
     let fx = create_gpt_fixture("settle_barrier", "sbpool");
     let mut opts = StartOptions::for_pool("sbpool");
     opts.host_config_dir = Some(fx.pools_dir.clone());
+    opts.scan = fx.scan();
 
     let reactor = UringReactor::new(64).unwrap();
     let exe = Rc::new(smol::LocalExecutor::new());
     let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
     let mut doorbell_buf = Box::new(0u64);
-    let state = build_inprocess_coord_state(
-        &[fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
-        &opts,
-        &reactor,
-        &exe,
-        &channel,
-        &mut doorbell_buf,
-    );
+    let state = build_inprocess_coord_state(&opts, &reactor, &exe, &channel, &mut doorbell_buf);
     complete_inprocess_recovery(&state);
 
     let (doc0, seq0) = state.config.current();
@@ -4429,13 +4320,13 @@ fn on_settle_persistence_barrier_persists_runtime_failed_data_before_clearing_di
     // so sector self-healing never issues device writes on read-only mounts.
     let mut ro_opts = StartOptions::for_pool("sbpool");
     ro_opts.host_config_dir = Some(fx.pools_dir.clone());
+    ro_opts.scan = fx.scan();
     ro_opts.read_only = true;
     let reactor_ro = UringReactor::new(64).unwrap();
     let exe_ro = Rc::new(smol::LocalExecutor::new());
     let channel_ro = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
     let mut doorbell_ro = Box::new(0u64);
     let ro_state = build_inprocess_coord_state(
-        &[fx.d0.clone(), fx.d1.clone(), fx.p0.clone()],
         &ro_opts,
         &reactor_ro,
         &exe_ro,
@@ -4453,11 +4344,11 @@ fn last_sweep_persists_across_coordinator_restart_and_does_not_mutate_config_seq
     use ferraid_proto::status::JobTerminalState;
 
     let fx = create_gpt_fixture("last_sweep_persist", "sweeppool");
-    let devs = vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()];
     let mut opts = StartOptions::for_pool("sweeppool");
     opts.host_config_dir = Some(fx.pools_dir.clone());
+    opts.scan = fx.scan();
 
-    let boot = spawn_with_options(devs.clone(), opts.clone()).unwrap();
+    let boot = spawn_with_options(opts.clone()).unwrap();
     boot.waiter.wait().unwrap();
     let seq_before = boot.peek.snapshot().status.config_seqno;
     assert_eq!(boot.peek.snapshot().last_sweep, None);
@@ -4498,7 +4389,7 @@ fn last_sweep_persists_across_coordinator_restart_and_does_not_mutate_config_seq
     boot.join.join().unwrap().unwrap();
 
     // Restart coordinator: `last_sweep` is reloaded from `last_sweep.json` immediately!
-    let boot2 = spawn_with_options(devs, opts).unwrap();
+    let boot2 = spawn_with_options(opts).unwrap();
     boot2.waiter.wait().unwrap();
     assert_eq!(boot2.peek.snapshot().last_sweep, Some(sw1));
 

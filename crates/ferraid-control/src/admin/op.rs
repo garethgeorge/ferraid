@@ -1,15 +1,17 @@
 //! Uniform `Preview -> Confirm -> Lock & Apply` contract for all offline
 //! mutating administration commands.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
-use ferraid_core::meta::{ArrayMeta, Guid, MemberState};
+use anyhow::Result;
+use ferraid_core::meta::{ArrayMeta, Guid};
 use ferraid_datapath::disk::assemble::{
-    InspectedPool, OfflineDisk, OfflinePool, OpenPoolOptions, inspect_pool_readonly,
+    AssembleError, InspectedPool, OfflineDisk, OfflinePool, OpenPoolOptions,
+    collect_missing_ok_members, inspect_pool_readonly,
 };
 use ferraid_datapath::disk::planner::{check_confirmations, verify_stateless_plan};
+use ferraid_datapath::disk::probe::ScanConfig;
 use ferraid_proto::rpc::{ActionPlan, ConfirmFlags};
 
 use super::pool_admin::{LockedPool, open_pool_locked};
@@ -77,7 +79,7 @@ pub(crate) fn verify_plan_and_outcomes(
 #[derive(Clone, Copy)]
 pub struct LocalPoolTarget<'a> {
     pub pool: &'a str,
-    pub member_devices: &'a [PathBuf],
+    pub scan: &'a ScanConfig,
     pub host_config_dir: Option<&'a Path>,
     pub run_dir: Option<&'a Path>,
 }
@@ -85,17 +87,20 @@ pub struct LocalPoolTarget<'a> {
 impl<'a> LocalPoolTarget<'a> {
     /// Step 1 (strictly lockless RO): inspect a local pool without taking any
     /// `pool.lock` or device `flock`, rejecting foreign pools.
-    pub(crate) fn inspect(&self, allow_bind_errors: bool) -> Result<InspectedPool> {
+    pub(crate) fn inspect(
+        &self,
+        allow_bind_errors: bool,
+        allow_missing_disks: bool,
+    ) -> Result<InspectedPool> {
         let mut opts = OpenPoolOptions::for_pool(self.pool);
-        opts.allow_degraded = true;
+        opts.allow_missing_disks = allow_missing_disks;
         opts.read_only = true;
         opts.allow_foreign = false;
         opts.host_config_dir = self.host_config_dir.map(Path::to_path_buf);
-        opts.auto_scan_when_empty = false;
-        opts.reject_other_disk_pools = true;
+        opts.scan = self.scan.clone();
         opts.allow_missing_payloads = true;
-        opts.allow_bind_errors = allow_bind_errors || self.member_devices.is_empty();
-        inspect_pool_readonly(self.member_devices, &opts)
+        opts.allow_bind_errors = allow_bind_errors;
+        inspect_pool_readonly(&opts)
     }
 
     /// Step 3 (locked): `select_pool` -> `PoolLockGuard` (refuses `ublk.json`)
@@ -103,14 +108,16 @@ impl<'a> LocalPoolTarget<'a> {
     pub(in crate::admin) fn lock(
         &self,
         allow_bind_errors: bool,
+        allow_missing_disks: bool,
         rw_member_spec: Option<&str>,
     ) -> Result<LockedPool> {
         open_pool_locked(
             self.pool,
-            self.member_devices,
+            self.scan,
             self.host_config_dir,
             self.run_dir,
             allow_bind_errors,
+            allow_missing_disks,
             rw_member_spec,
         )
     }
@@ -166,21 +173,53 @@ impl<'a> PoolView<'a> {
         }
     }
 
-    /// Require every config-bearing `state: ok` member (except `skip`, if given)
-    /// to be present in this pool view.
+    /// Require every `MemberState::Ok` member (both config-bearing AND
+    /// payload-only, excluding `skip`) to be present in this pool view.
+    ///
+    /// Hard-refuses with [`AssembleError::MissingMembers`] (`overridable: false`)
+    /// listing every missing member.
     pub(crate) fn require_ok_members_present(&self, skip: Option<Guid>) -> Result<()> {
-        for m in &self.meta.members {
-            if m.state != MemberState::Ok || Some(m.part_uuid.as_guid()) == skip {
-                continue;
+        let mut skip_set = BTreeSet::new();
+        if let Some(g) = skip {
+            skip_set.insert(g);
+        }
+        self.require_ok_members_present_excluding(&skip_set)
+    }
+
+    /// Require every `MemberState::Ok` member (excluding any GUID in `skip`)
+    /// to be present, hard-refusing with [`AssembleError::MissingMembers`]
+    /// (`overridable: false`) when any member is missing.
+    pub(crate) fn require_ok_members_present_excluding(&self, skip: &BTreeSet<Guid>) -> Result<()> {
+        let missing = collect_missing_ok_members(self.meta, skip, |g| self.present.contains(g));
+        if !missing.is_empty() {
+            return Err(AssembleError::MissingMembers {
+                pool: self.meta.array_name.to_string(),
+                pool_guid: self.meta.array_guid.as_guid(),
+                missing,
+                overridable: false,
             }
-            if m.has_config() && !self.present.contains(m.part_uuid.as_guid()) {
-                bail!(
-                    "member {} ({}) is not among the given/scanned devices; every ok config-bearing \
-                     member must be attached for offline pool changes",
-                    m.label(),
-                    m.part_uuid
-                );
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Require every `MemberState::Ok` member to be present unless
+    /// `allow_missing_disks` is set, failing closed with an overridable
+    /// [`AssembleError::MissingMembers`] (`overridable: true`).
+    pub(crate) fn check_ok_members_for_recovery(&self, allow_missing_disks: bool) -> Result<()> {
+        if allow_missing_disks {
+            return Ok(());
+        }
+        let missing =
+            collect_missing_ok_members(self.meta, &BTreeSet::new(), |g| self.present.contains(g));
+        if !missing.is_empty() {
+            return Err(AssembleError::MissingMembers {
+                pool: self.meta.array_name.to_string(),
+                pool_guid: self.meta.array_guid.as_guid(),
+                missing,
+                overridable: true,
             }
+            .into());
         }
         Ok(())
     }

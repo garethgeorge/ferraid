@@ -875,6 +875,7 @@ pub struct KernelPartitionIdentity {
     pub part_uuid: PartUuid,
     pub gpt_type_guid: String,
     pub disk_guid: String,
+    pub len_bytes: u64,
 }
 
 /// Linux sysfs `/sys/dev/block/<maj>:<min>/{start,size}` values are ALWAYS
@@ -908,6 +909,7 @@ pub(crate) fn verify_kernel_partition_in_gpt(
         part_uuid,
         gpt_type_guid: part.type_guid_str(),
         disk_guid: gpt.disk_guid_str(),
+        len_bytes: gpt_len_bytes,
     })
 }
 
@@ -1204,8 +1206,18 @@ mod tests {
         add("sr0", 1024, None);
         add("loop0", 0, None);
 
-        // Kept.
+        // Kept even when `holders/` is non-empty: shadowed held backing disks
+        // (e.g. `loop2` under `dm-0`) are suppressed selectively by
+        // `probe::suppress_shadowed_held_disks` once GPT UUIDs are known so
+        // unshadowed held pool members still surface `O_EXCL` / EBUSY instead
+        // of appearing missing.
+        add("loop2", 2048, None);
+        fs::create_dir_all(sys_block.join("loop2/holders")).unwrap();
+        fs::write(sys_block.join("loop2/holders/dm-0"), b"").unwrap();
+
+        // Kept (empty holders/ directory is unheld).
         add("sda", 2048, None);
+        fs::create_dir_all(sys_block.join("sda/holders")).unwrap();
         add("nvme0n1", 4096, None);
         add("loop1", 2048, None);
         add("dm-0", 4096, Some("dm-0"));
@@ -1219,6 +1231,7 @@ mod tests {
         let expected = vec![
             dev_root.join("dm-0"),
             dev_root.join("loop1"),
+            dev_root.join("loop2"),
             dev_root.join("nvme0n1"),
             dev_root.join("sda"),
         ];

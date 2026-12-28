@@ -5,7 +5,7 @@
 //! `--plain` / `--color never` + exit codes (`0`/`2`/`3`), `scrub` /
 //! `--verify-only` / `pause` / `resume` / `cancel` `--json`, `disk fail`/
 //! `replace`/`reattach`/`add`/`remove`, `down --json`, unprivileged
-//! `--scan-disks` privilege checks, and `PoolLockGuard` double-start refusal.
+//! unprivileged `pool list` checks, and `PoolLockGuard` double-start refusal.
 //!
 //! Root + ublk_drv required; run in the VM with:
 //!
@@ -196,11 +196,15 @@ fn pool_cli_end_to_end() {
     assert_eq!(stopped_entry["config_placement"], "on_disk");
     assert_eq!(stopped_entry["exit_code"], 0);
 
-    // 3. up <pool> --foreground --run-dir <run_dir> --device ...
-    let devices = [d0.clone(), d1.clone(), p0.clone()];
+    // 3. up <pool> --foreground --run-dir <run_dir> --scan-dir <dir>
     {
         let daemon = DaemonChild::spawn(DaemonOpts::new(
-            &binary, POOL, &devices, &run_dir, &host_dir, 2,
+            &binary,
+            POOL,
+            Some(dir.path()),
+            &run_dir,
+            &host_dir,
+            2,
         ))
         .expect("spawn daemon #1");
         assert!(
@@ -462,12 +466,8 @@ fn pool_cli_end_to_end() {
                 os(POOL),
                 os("--data"),
                 d2.as_os_str(),
-                os("--device"),
-                d0.as_os_str(),
-                os("--device"),
-                d1.as_os_str(),
-                os("--device"),
-                p0.as_os_str(),
+                os("--scan-dir"),
+                dir.path().as_os_str(),
                 os("--run-dir"),
                 run_dir.as_os_str(),
                 os("--host-config-dir"),
@@ -511,12 +511,8 @@ fn pool_cli_end_to_end() {
             os(POOL),
             os("--data"),
             d2.as_os_str(),
-            os("--device"),
-            d0.as_os_str(),
-            os("--device"),
-            d1.as_os_str(),
-            os("--device"),
-            p0.as_os_str(),
+            os("--scan-dir"),
+            dir.path().as_os_str(),
             os("--run-dir"),
             run_dir.as_os_str(),
             os("--host-config-dir"),
@@ -529,10 +525,14 @@ fn pool_cli_end_to_end() {
 
     // 7. up again BY SCAN; verify resync, marker survival, and fail/replace/reattach.
     {
-        let daemon = DaemonChild::spawn(DaemonOpts {
-            scan_dir: Some(dir.path()),
-            ..DaemonOpts::new(&binary, POOL, &[], &run_dir, &host_dir, 3)
-        })
+        let daemon = DaemonChild::spawn(DaemonOpts::new(
+            &binary,
+            POOL,
+            Some(dir.path()),
+            &run_dir,
+            &host_dir,
+            3,
+        ))
         .expect("spawn daemon #2");
         let socket = daemon.socket_path.clone().expect("daemon #2 socket");
         assert!(daemon.online_line.contains("clean=false"));
@@ -780,9 +780,13 @@ fn status_exit_codes() {
             os("--yes"),
         ],
     );
-    let devices = [d0.clone(), d1.clone(), p0.clone()];
     let daemon = DaemonChild::spawn(DaemonOpts::new(
-        &binary, POOL3, &devices, &run_dir, &host_dir, 2,
+        &binary,
+        POOL3,
+        Some(dir.path()),
+        &run_dir,
+        &host_dir,
+        2,
     ))
     .expect("spawn daemon");
     let socket = daemon.socket_path.clone().expect("socket path");
@@ -1038,9 +1042,13 @@ fn double_start_refused() {
         ],
     );
 
-    let devices = [d0.clone(), d1.clone(), p0.clone()];
     let daemon = DaemonChild::spawn(DaemonOpts::new(
-        &binary, POOL2, &devices, &run_dir, &host_dir, 2,
+        &binary,
+        POOL2,
+        Some(dir.path()),
+        &run_dir,
+        &host_dir,
+        2,
     ))
     .expect("spawn daemon #1");
     let socket = daemon.socket_path.clone().expect("socket path");
@@ -1053,12 +1061,8 @@ fn double_start_refused() {
             os("up"),
             os(POOL2),
             os("--foreground"),
-            os("--device"),
-            d0.as_os_str(),
-            os("--device"),
-            d1.as_os_str(),
-            os("--device"),
-            p0.as_os_str(),
+            os("--scan-dir"),
+            dir.path().as_os_str(),
             os("--run-dir"),
             run_dir.as_os_str(),
             os("--host-config-dir"),
@@ -1151,9 +1155,13 @@ fn remove_end_to_end() {
 
     // Write marker on vdev0 then clean stop.
     {
-        let devices = [d0.clone(), d1.clone(), p0.clone(), p1.clone()];
         let daemon = DaemonChild::spawn(DaemonOpts::new(
-            &binary, RPOOL, &devices, &run_dir, &host_dir, 2,
+            &binary,
+            RPOOL,
+            Some(dir.path()),
+            &run_dir,
+            &host_dir,
+            2,
         ))
         .expect("spawn daemon");
         let socket = daemon.socket_path.clone().expect("socket");
@@ -1184,14 +1192,8 @@ fn remove_end_to_end() {
             os("remove"),
             os(RPOOL),
             os("parity-1"),
-            os("--device"),
-            d0.as_os_str(),
-            os("--device"),
-            d1.as_os_str(),
-            os("--device"),
-            p0.as_os_str(),
-            os("--device"),
-            p1.as_os_str(),
+            os("--scan-dir"),
+            dir.path().as_os_str(),
             os("--run-dir"),
             run_dir.as_os_str(),
             os("--host-config-dir"),
@@ -1206,11 +1208,15 @@ fn remove_end_to_end() {
     assert!(out.contains("FULL parity resync"), "remove p1:\n{out}");
     let seqno1 = parse_seqno(&out);
 
-    // Restart on 3 surviving members.
+    // Restart on 3 surviving members (p1 still in dir.path() as retired seqno 1 replica).
     {
-        let devices = [d0.clone(), d1.clone(), p0.clone()];
         let daemon = DaemonChild::spawn(DaemonOpts::new(
-            &binary, RPOOL, &devices, &run_dir, &host_dir, 2,
+            &binary,
+            RPOOL,
+            Some(dir.path()),
+            &run_dir,
+            &host_dir,
+            2,
         ))
         .expect("spawn daemon after parity removal");
         let socket = daemon.socket_path.clone().expect("socket");
@@ -1245,12 +1251,8 @@ fn remove_end_to_end() {
             os("remove"),
             os(RPOOL),
             os("data-0"),
-            os("--device"),
-            d0.as_os_str(),
-            os("--device"),
-            d1.as_os_str(),
-            os("--device"),
-            p0.as_os_str(),
+            os("--scan-dir"),
+            dir.path().as_os_str(),
             os("--run-dir"),
             run_dir.as_os_str(),
             os("--host-config-dir"),
@@ -1266,9 +1268,13 @@ fn remove_end_to_end() {
 
     // Fail d1 online, stop, then remove failed d1 offline.
     {
-        let devices = [d0.clone(), d1.clone(), p0.clone()];
         let daemon = DaemonChild::spawn(DaemonOpts::new(
-            &binary, RPOOL, &devices, &run_dir, &host_dir, 2,
+            &binary,
+            RPOOL,
+            Some(dir.path()),
+            &run_dir,
+            &host_dir,
+            2,
         ))
         .expect("spawn daemon to fail d1");
         let socket = daemon.socket_path.clone().expect("socket");
@@ -1310,10 +1316,8 @@ fn remove_end_to_end() {
             os("remove"),
             os(RPOOL),
             os("data-1"),
-            os("--device"),
-            d0.as_os_str(),
-            os("--device"),
-            p0.as_os_str(),
+            os("--scan-dir"),
+            dir.path().as_os_str(),
             os("--run-dir"),
             run_dir.as_os_str(),
             os("--host-config-dir"),
@@ -1329,9 +1333,13 @@ fn remove_end_to_end() {
 
     // Final restart on d0 + p0.
     {
-        let devices = [d0.clone(), p0.clone()];
         let daemon = DaemonChild::spawn(DaemonOpts::new(
-            &binary, RPOOL, &devices, &run_dir, &host_dir, 1,
+            &binary,
+            RPOOL,
+            Some(dir.path()),
+            &run_dir,
+            &host_dir,
+            1,
         ))
         .expect("spawn daemon after data removal");
         let socket = daemon.socket_path.clone().expect("socket");
@@ -1415,9 +1423,13 @@ fn add_alternate_run_dir_flock_guard() {
         ],
     );
 
-    let devices = [d0.clone(), d1.clone(), p0.clone()];
     let daemon = DaemonChild::spawn(DaemonOpts::new(
-        &binary, SPOOL, &devices, &run_dir1, &host_dir, 2,
+        &binary,
+        SPOOL,
+        Some(dir.path()),
+        &run_dir1,
+        &host_dir,
+        2,
     ))
     .expect("spawn daemon");
     let socket = daemon.socket_path.clone().expect("socket");
@@ -1433,12 +1445,8 @@ fn add_alternate_run_dir_flock_guard() {
             os(SPOOL),
             os("--data"),
             d2.as_os_str(),
-            os("--device"),
-            d0.as_os_str(),
-            os("--device"),
-            d1.as_os_str(),
-            os("--device"),
-            p0.as_os_str(),
+            os("--scan-dir"),
+            dir.path().as_os_str(),
             os("--run-dir"),
             run_dir2.as_os_str(),
             os("--host-config-dir"),
@@ -1469,13 +1477,11 @@ fn add_alternate_run_dir_flock_guard() {
         .expect("daemon exits");
 }
 
-/// Unprivileged (`nobody` uid=65534, gid=65534) `ferraid pool list --scan-disks`
-/// fails cleanly with `--scan-disks requires root privileges`, while
-/// unprivileged `ferraid pool list` (without `--scan-disks`) succeeds in both
-/// `--plain` and `--json`.
+/// Unprivileged (`nobody` uid=65534, gid=65534) `ferraid pool list` succeeds in
+/// both `--plain` and `--json` (silently skipping `EACCES` on `/sys/block`).
 #[test]
 #[ignore]
-fn unprivileged_pool_list_and_scan_disks_guard() {
+fn unprivileged_pool_list_succeeds_without_root() {
     env_logger::try_init().ok();
 
     const NOBODY_UID: u32 = 65_534;
@@ -1533,27 +1539,7 @@ fn unprivileged_pool_list_and_scan_disks_guard() {
         (out.status.code(), stdout, combined)
     };
 
-    // 1. `--scan-disks` as unprivileged `nobody` fails cleanly with root-required message.
-    let (scan_code, _, scan_comb) = run_as_nobody(&[
-        os("pool"),
-        os("list"),
-        os("--scan-disks"),
-        os("--run-dir"),
-        run_dir.as_os_str(),
-        os("--host-config-dir"),
-        host_dir.as_os_str(),
-    ]);
-    assert_eq!(
-        scan_code,
-        Some(1),
-        "unprivileged `pool list --scan-disks` must exit 1:\n{scan_comb}"
-    );
-    assert!(
-        scan_comb.contains("--scan-disks requires root privileges"),
-        "expected root-privileges error message, got:\n{scan_comb}"
-    );
-
-    // 2. Plain `pool list` (without `--scan-disks`) as unprivileged `nobody` succeeds!
+    // Plain `pool list` as unprivileged `nobody` succeeds cleanly (silently skipping /sys/block EACCES).
     let (plain_code, plain_out, plain_comb) = run_as_nobody(&[
         os("pool"),
         os("list"),
@@ -1618,10 +1604,16 @@ fn gpt_intent_log_dir_and_job_control_json() {
     let binary = ferraid_binary().expect("locate/build ferraid binary");
     let region = RIG_REGION_SIZE.to_string();
 
-    // Default on-disk config + `--intent-log-dir <DIR>` + job control `--json`
-    let d0 = dir.path().join("d0.img");
-    let d1 = dir.path().join("d1.img");
-    let p0 = dir.path().join("p0.img");
+    // Default on-disk config + `--intent-log-dir <DIR>` + job control `--json`.
+    // Keep loop-backed `d0.img` outside `disks_dir` so `/dev/mapper/cli_scrub_delay`
+    // (discovered via `/sys/block`) never collides with its backing file in `--scan-dir`.
+    let backing_dir = dir.path().join("backing");
+    let disks_dir = dir.path().join("disks");
+    std::fs::create_dir_all(&backing_dir).unwrap();
+    std::fs::create_dir_all(&disks_dir).unwrap();
+    let d0 = backing_dir.join("d0.img");
+    let d1 = disks_dir.join("d1.img");
+    let p0 = disks_dir.join("p0.img");
     for p in [&d0, &d1] {
         create_sized_file(p, data_backing_len(DATA_USABLE)).expect("data backing file");
     }
@@ -1691,11 +1683,10 @@ fn gpt_intent_log_dir_and_job_control_json() {
     );
 
     {
-        let devices = [d0_dev.clone(), d1.clone(), p0.clone()];
         let intent_dir_s = intent_dir.to_string_lossy().into_owned();
         let daemon = DaemonChild::spawn(DaemonOpts {
             extra_args: &["--intent-log-dir", &intent_dir_s],
-            ..DaemonOpts::new(&binary, INT_POOL, &devices, &run_dir, &host_dir, 2)
+            ..DaemonOpts::new(&binary, INT_POOL, Some(&disks_dir), &run_dir, &host_dir, 2)
         })
         .expect("spawn intpool daemon");
         let sock = daemon.socket_path.clone().expect("intpool socket");

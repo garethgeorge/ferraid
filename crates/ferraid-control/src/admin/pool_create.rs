@@ -1209,9 +1209,11 @@ mod tests {
         // Boots cleanly through coordinator!
         let mut devs = data;
         devs.extend(parity);
+        let attached = crate::test_support::AttachedSet::new(&devs);
         let mut start_opts = ferraid_datapath::coordinator::StartOptions::for_pool("tank");
         start_opts.host_config_dir = Some(pools_dir);
-        let boot = ferraid_datapath::coordinator::spawn_with_options(devs, start_opts).unwrap();
+        start_opts.scan = attached.scan();
+        let boot = ferraid_datapath::coordinator::spawn_with_options(start_opts).unwrap();
         let outcome = boot.waiter.wait().unwrap();
         assert!(!outcome.was_clean);
         assert_eq!(outcome.recovered_regions, rep.regions_to_sync);

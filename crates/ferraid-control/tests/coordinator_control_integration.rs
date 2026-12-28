@@ -16,6 +16,7 @@ use ferraid_datapath::coordinator::{
     CoordHandle, CoordMsg, CoordinatorBoot, IoReply, PeekHandle, QueueBridge, StartOptions, VdevOp,
     spawn_with_options,
 };
+use ferraid_datapath::disk::probe::ScanConfig;
 use ferraid_proto::rpc::{RpcErrorCode, RpcRequest, RpcResponse};
 use ferraid_proto::status::{CompletedJob, EventKind, JobTerminalState};
 use ferraid_proto::telemetry::IoClass;
@@ -24,9 +25,12 @@ use tempfile::TempDir;
 struct PoolFixture {
     _dir: TempDir,
     pools_dir: PathBuf,
-    d0: PathBuf,
-    d1: PathBuf,
-    p0: PathBuf,
+}
+
+impl PoolFixture {
+    fn scan(&self) -> ScanConfig {
+        ScanConfig::only_dir(self._dir.path())
+    }
 }
 
 struct ShortSockDir {
@@ -142,9 +146,6 @@ fn create_gpt_fixture(name: &str) -> PoolFixture {
     PoolFixture {
         _dir: dir,
         pools_dir,
-        d0,
-        d1,
-        p0,
     }
 }
 
@@ -217,7 +218,8 @@ fn verify_scrub_telemetry_events_and_heartbeat() {
     let fx = create_gpt_fixture("vpool");
     let mut opts = StartOptions::for_pool("vpool");
     opts.host_config_dir = Some(fx.pools_dir.clone());
-    let boot = spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], opts).unwrap();
+    opts.scan = fx.scan();
+    let boot = spawn_with_options(opts).unwrap();
     boot.waiter.wait().unwrap();
 
     // Heartbeat responds promptly.
@@ -304,7 +306,8 @@ fn events_long_poll_over_ipc_wakes_immediately_when_verify_and_scrub_finish() {
     let fx = create_gpt_fixture("evpoll");
     let mut opts = StartOptions::for_pool("evpoll");
     opts.host_config_dir = Some(fx.pools_dir.clone());
-    let boot = spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], opts).unwrap();
+    opts.scan = fx.scan();
+    let boot = spawn_with_options(opts).unwrap();
     boot.waiter.wait().unwrap();
     let _ = wait_job_done(&boot.handle, OpKind::Recovery);
 
@@ -423,7 +426,8 @@ fn daemon_housekeeping_populates_telemetry_history_over_ipc() {
     let fx = create_gpt_fixture("thpool");
     let mut opts = StartOptions::for_pool("thpool");
     opts.host_config_dir = Some(fx.pools_dir.clone());
-    let boot = spawn_with_options(vec![fx.d0.clone(), fx.d1.clone(), fx.p0.clone()], opts).unwrap();
+    opts.scan = fx.scan();
+    let boot = spawn_with_options(opts).unwrap();
     boot.waiter.wait().unwrap();
 
     let sock_dir = ShortSockDir::new("thpool");

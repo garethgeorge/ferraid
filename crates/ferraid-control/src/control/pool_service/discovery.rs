@@ -15,7 +15,7 @@ use ferraid_datapath::disk::pool_lock::{
     ADMIN_SOCK_FILENAME, MON_SOCK_FILENAME, RuntimeMeta, admin_sock_path, mon_sock_path,
     scan_runtime_pools,
 };
-use ferraid_datapath::disk::probe::{ProbedPool, probe_pools_in};
+use ferraid_datapath::disk::probe::{ProbedPool, ScanConfig, probe_pools};
 use ferraid_datapath::disk::rebuild_state::{read_rebuild_state, rebuild_state_path};
 use ferraid_datapath::disk::select::{PoolLocality, classify_pool_locality};
 
@@ -349,13 +349,16 @@ fn apply_probed_pool_group(
     entry.config_replica_count += matched_active + unkeyed_count;
 }
 
-/// Discover live, stopped local, and (when `scan_dir` is provided or readable as
-/// root) on-disk foreign pools. Strictly read-only.
+/// Discover live, stopped local, and on-disk (local or foreign) pools across
+/// `run_dir`, `host_config_dir`, and `scan` (`/sys/block` UNION `extra_dirs`).
+///
+/// Strictly read-only: unreadable individual block devices (e.g. `EACCES` when
+/// unprivileged) are skipped at `debug` level while invalid explicit
+/// `extra_dirs` fail loudly.
 pub fn discover_all_pools(
     run_dir: &Path,
     host_config_dir: Option<&Path>,
-    scan_dir: Option<&Path>,
-    include_device_scan: bool,
+    scan: &ScanConfig,
 ) -> Result<Vec<KnownPool>> {
     let host_dir = resolve_host_config_dir(host_config_dir);
     let mut pools: BTreeMap<Guid, KnownPool> = BTreeMap::new();
@@ -364,33 +367,25 @@ pub fn discover_all_pools(
         pools.insert(kp.pool_guid, kp);
     }
 
-    let explicit_scan = scan_dir.is_some();
-
-    if include_device_scan || explicit_scan {
-        let groups = match probe_pools_in(scan_dir) {
-            Ok(g) => g,
-            Err(_) if !explicit_scan => BTreeMap::new(),
-            Err(e) => return Err(e),
-        };
-        for (guid, group) in groups {
-            let entry = pools.entry(guid).or_insert_with(|| KnownPool {
-                pool_guid: guid,
-                pool_name: String::new(),
-                liveness: PoolLiveness::Stopped,
-                runtime_meta: None,
-                admin_sock: admin_sock_path(run_dir, guid),
-                mon_sock: mon_sock_path(run_dir, guid),
-                meta: None,
-                config_seqno: 0,
-                config_epoch: 0,
-                locality: classify_pool_locality(guid, Some(&host_dir)),
-                member_paths: BTreeMap::new(),
-                config_replica_count: 0,
-                config_redundancy_warning: None,
-                rebuild_pending: false,
-            });
-            apply_probed_pool_group(entry, group, has_sysfs_holders);
-        }
+    let groups = probe_pools(scan)?;
+    for (guid, group) in groups {
+        let entry = pools.entry(guid).or_insert_with(|| KnownPool {
+            pool_guid: guid,
+            pool_name: String::new(),
+            liveness: PoolLiveness::Stopped,
+            runtime_meta: None,
+            admin_sock: admin_sock_path(run_dir, guid),
+            mon_sock: mon_sock_path(run_dir, guid),
+            meta: None,
+            config_seqno: 0,
+            config_epoch: 0,
+            locality: classify_pool_locality(guid, Some(&host_dir)),
+            member_paths: BTreeMap::new(),
+            config_replica_count: 0,
+            config_redundancy_warning: None,
+            rebuild_pending: false,
+        });
+        apply_probed_pool_group(entry, group, has_sysfs_holders);
     }
 
     let mut list: Vec<KnownPool> = pools.into_values().collect();
