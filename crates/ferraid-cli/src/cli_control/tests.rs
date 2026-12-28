@@ -591,7 +591,11 @@ fn sample_event(seq: u64, boot_id: u64, op: OpKind) -> ferraid_proto::rpc::Array
         timestamp_unix_ms: 1_700_000_000_000 + seq,
         uptime_ms: seq * 1_000,
         severity: Severity::Info,
-        kind: EventKind::JobStarted { op },
+        kind: EventKind::JobStarted {
+            op,
+            disk: None,
+            guid: None,
+        },
     }
 }
 
@@ -1159,6 +1163,7 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
         job_id: 4,
         outcome: JobOutcome::Rebuild {
             disk: "data-0".into(),
+            guid: None,
             dev_path: "/dev/null".into(),
             report: RebuildReport {
                 target: DiskRef::Data(0),
@@ -1678,6 +1683,7 @@ fn spawn_online_matrix_server(
                             job_id: 4,
                             outcome: JobOutcome::Rebuild {
                                 disk: "data-0".into(),
+                                guid: None,
                                 dev_path: "/dev/null".into(),
                                 report: RebuildReport {
                                     target: DiskRef::Data(0),
@@ -2209,6 +2215,7 @@ fn finish_online_rebuild_prints_started_before_watching_and_leaves_human_summary
                 job_id: 4,
                 outcome: JobOutcome::Rebuild {
                     disk: "data-0".into(),
+                    guid: None,
                     dev_path: "/dev/sdf".into(),
                     report: RebuildReport {
                         target: DiskRef::Data(0),

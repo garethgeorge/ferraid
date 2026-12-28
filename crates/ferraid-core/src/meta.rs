@@ -1072,6 +1072,26 @@ impl MemberMeta {
     pub fn label(&self) -> String {
         self.role_spec.label()
     }
+
+    /// Standardized operator-facing member identity: `data-1 (56bd782a408e)`.
+    pub fn display_name(&self) -> String {
+        format_member_display(&self.label(), self.part_uuid.as_guid())
+    }
+}
+
+/// Format a member disk label paired with its 12-hex-char `part_uuid` prefix
+/// (e.g. `data-1 (56bd782a408e)`).
+pub fn format_member_display(label: &str, guid: Guid) -> String {
+    format!("{label} ({})", guid.short_hex())
+}
+
+/// Format a member disk label with an optional `part_uuid` prefix, falling back
+/// to the bare label when `guid` is `None` or all zeros.
+pub fn format_member_display_opt(label: &str, guid: Option<Guid>) -> String {
+    match guid {
+        Some(g) if !g.is_zero() => format_member_display(label, g),
+        _ => label.to_string(),
+    }
 }
 
 /// The mirrored array-configuration document. See module docs for invariants.
@@ -2042,6 +2062,35 @@ mod tests {
         );
         m2.members.push(alt);
         assert!(m2.resolve_member_spec("11111111").is_err());
+    }
+
+    #[test]
+    fn format_member_display_round_trips_through_resolve_member_spec() {
+        let m = spec_meta();
+        let target = &m.members[1];
+        let display = target.display_name();
+        let short = target.part_uuid.short_hex().to_string();
+        assert_eq!(display, format!("{} ({short})", target.label()));
+        assert_eq!(
+            format_member_display_opt(&target.label(), Some(target.part_uuid.as_guid())),
+            display
+        );
+        assert_eq!(
+            format_member_display_opt(&target.label(), None),
+            target.label()
+        );
+        assert_eq!(
+            format_member_display_opt(&target.label(), Some(Guid::ZERO)),
+            target.label()
+        );
+
+        let extracted = display
+            .split_once('(')
+            .and_then(|(_, rest)| rest.strip_suffix(')'))
+            .expect("display format must contain (<12-hex>)");
+        assert_eq!(extracted.len(), 12);
+        let resolved = m.resolve_member_spec(extracted).unwrap();
+        assert_eq!(resolved.part_uuid, target.part_uuid);
     }
 
     #[test]

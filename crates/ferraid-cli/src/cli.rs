@@ -715,6 +715,7 @@ fn dispatch_inner(
             serve.into_service_config(pool, run_dir, host_config_dir, scan, cli_scan_dirs),
             foreground,
             output.json,
+            output.style(),
         ),
         Command::Down {
             pool,
@@ -789,6 +790,7 @@ fn dispatch_inner(
                 scan,
                 Vec::new(),
             ),
+            output.style(),
         ),
         Command::Pool { action } => match action {
             PoolCommand::List => crate::cli_control::cmd_pool_list(

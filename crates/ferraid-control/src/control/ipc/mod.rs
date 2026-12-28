@@ -144,7 +144,12 @@ pub enum RpcClientError {
     Disconnected,
 
     /// Kernel refused socket access (`EACCES` / `EPERM`).
-    #[error("permission denied connecting to control socket {}", path.display())]
+    #[error(
+        "permission denied connecting to control socket {} \
+         (re-run with `sudo`, or add your user to the `ferraid-mon` group \
+         with `sudo usermod -aG ferraid-mon $USER` for read-only monitoring)",
+        path.display()
+    )]
     PermissionDenied {
         path: PathBuf,
         #[source]

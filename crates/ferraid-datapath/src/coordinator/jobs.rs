@@ -264,6 +264,7 @@ pub(crate) struct BackgroundJob {
     cancellable: Cell<bool>,
     unit_bytes: Cell<u64>,
     snapshot: RefCell<Option<LiveJobSnapshot>>,
+    target_disk: RefCell<Option<(String, ferraid_core::meta::Guid)>>,
     cancelled: Cell<bool>,
     paused: Cell<bool>,
     waker: Cell<Option<Waker>>,
@@ -446,6 +447,7 @@ impl BackgroundJob {
             cancellable: Cell::new(cancellable),
             unit_bytes: Cell::new(unit_bytes),
             snapshot: RefCell::new(snapshot),
+            target_disk: RefCell::new(None),
             cancelled: Cell::new(false),
             paused: Cell::new(false),
             waker: Cell::new(None),
@@ -524,6 +526,15 @@ impl BackgroundJob {
         self.cancelled.set(false);
         self.paused.set(false);
         let _ = self.waker.take();
+        let _ = self.target_disk.take();
+    }
+
+    pub(crate) fn set_target_disk(&self, disk: String, guid: ferraid_core::meta::Guid) {
+        *self.target_disk.borrow_mut() = Some((disk, guid));
+    }
+
+    pub(crate) fn target_disk(&self) -> Option<(String, ferraid_core::meta::Guid)> {
+        self.target_disk.borrow().clone()
     }
 
     /// Claim the single running slot with monotonic `job_id` and reset control
@@ -884,7 +895,11 @@ fn apply_job_control_to(
     match action {
         JobAction::Pause => {
             if job.request_pause() {
-                peek.emit_event(Severity::Info, EventKind::JobPaused { op });
+                let (disk, guid) = match job.target_disk() {
+                    Some((d, g)) => (Some(d), Some(g)),
+                    None => (None, None),
+                };
+                peek.emit_event(Severity::Info, EventKind::JobPaused { op, disk, guid });
                 Ok(())
             } else {
                 Err(CoordRpcError::err(
@@ -895,7 +910,11 @@ fn apply_job_control_to(
         }
         JobAction::Resume => {
             if job.request_resume() {
-                peek.emit_event(Severity::Info, EventKind::JobResumed { op });
+                let (disk, guid) = match job.target_disk() {
+                    Some((d, g)) => (Some(d), Some(g)),
+                    None => (None, None),
+                };
+                peek.emit_event(Severity::Info, EventKind::JobResumed { op, disk, guid });
                 Ok(())
             } else {
                 Err(CoordRpcError::err(
@@ -1063,6 +1082,13 @@ impl CoordState {
         let op = completed.kind();
         let aborted = completed.is_aborted();
         let event_err = completed.error_message().map(str::to_string);
+        let (disk, guid) = match &completed.outcome {
+            JobOutcome::Rebuild { disk, guid, .. } => (Some(disk.clone()), *guid),
+            _ => match job.target_disk() {
+                Some((d, g)) => (Some(d), Some(g)),
+                None => (None, None),
+            },
+        };
         self.jobs.finish_job(job, completed);
         self.sync_array_state();
         self.publish_snapshot();
@@ -1076,6 +1102,8 @@ impl CoordState {
             },
             EventKind::JobFinished {
                 op,
+                disk,
+                guid,
                 error: event_err,
                 aborted,
             },
@@ -1131,6 +1159,8 @@ impl CoordState {
                 Severity::Info,
                 EventKind::JobStarted {
                     op: OpKind::Recovery,
+                    disk: None,
+                    guid: None,
                 },
             );
             let st_prog = Rc::clone(&st);
@@ -1170,6 +1200,8 @@ impl CoordState {
                         Severity::Warn,
                         EventKind::JobFinished {
                             op: OpKind::Recovery,
+                            disk: None,
+                            guid: None,
                             error: None,
                             aborted: true,
                         },
@@ -1187,6 +1219,8 @@ impl CoordState {
                         Severity::Error,
                         EventKind::JobFinished {
                             op: OpKind::Recovery,
+                            disk: None,
+                            guid: None,
                             error: Some(msg),
                             aborted: false,
                         },
@@ -1421,16 +1455,22 @@ mod tests {
         let (events, latest, missed) = h.peek.events(None, None);
         assert_eq!(missed, 0);
         assert!(latest >= 2);
-        assert!(
-            events
-                .iter()
-                .any(|e| e.kind == EventKind::JobPaused { op: OpKind::Scrub })
-        );
-        assert!(
-            events
-                .iter()
-                .any(|e| e.kind == EventKind::JobResumed { op: OpKind::Scrub })
-        );
+        assert!(events.iter().any(|e| {
+            e.kind
+                == EventKind::JobPaused {
+                    op: OpKind::Scrub,
+                    disk: None,
+                    guid: None,
+                }
+        }));
+        assert!(events.iter().any(|e| {
+            e.kind
+                == EventKind::JobResumed {
+                    op: OpKind::Scrub,
+                    disk: None,
+                    guid: None,
+                }
+        }));
     }
 
     #[test]

@@ -7,6 +7,18 @@ export LIBCLANG_PATH := env_var_or_default("LIBCLANG_PATH", `ls -d /nix/store/*c
 build *args:
     cargo build --workspace {{args}}
 
+install *args:
+    ./install.sh {{args}}
+
+uninstall *args:
+    ./install.sh --uninstall {{args}}
+
+bundle *args:
+    ./packaging/bundle.sh {{args}}
+
+test-installer:
+    cargo test -p ferraid-cli --test installer
+
 fmt:
     cargo fmt --check
 

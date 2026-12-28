@@ -358,6 +358,7 @@ fn events_long_poll_over_ipc_wakes_immediately_when_verify_and_scrub_finish() {
                         op: OpKind::Verify,
                         error: None,
                         aborted: false,
+                        ..
                     }
                 )
             }) {
@@ -399,6 +400,7 @@ fn events_long_poll_over_ipc_wakes_immediately_when_verify_and_scrub_finish() {
                         op: OpKind::Scrub,
                         error: None,
                         aborted: false,
+                        ..
                     }
                 )
             }) {

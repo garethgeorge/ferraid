@@ -41,8 +41,8 @@ pub fn is_ferraid_service_unit_installed() -> bool {
 /// Shared remediation instruction when `ferraid@.service` is not installed.
 pub fn missing_service_unit_remediation(pool: &str, pool_guid: PoolGuid) -> String {
     format!(
-        "install the packaged `ferraid@.service` unit (`packaging/systemd/ferraid@.service`, \
-         plus udev/tmpfiles rules) and run `systemctl daemon-reload`, or serve manually with \
+        "run `./install.sh` to install `ferraid@.service` (`packaging/systemd/ferraid@.service`, \
+         plus udev/tmpfiles/sysusers rules) and reload systemd, or serve manually with \
          `ferraid up --foreground {pool}` or `ferraid serve {}`",
         pool_guid.to_hex()
     )
@@ -349,6 +349,7 @@ mod tests {
     fn missing_service_unit_remediation_includes_packaged_and_manual_options() {
         let guid = PoolGuid::try_from(ferraid_core::meta::Guid([0xab; 16])).unwrap();
         let msg = missing_service_unit_remediation("tank", guid);
+        assert!(msg.contains("./install.sh"), "got: {msg}");
         assert!(msg.contains("ferraid@.service"), "got: {msg}");
         assert!(
             msg.contains("packaging/systemd/ferraid@.service"),

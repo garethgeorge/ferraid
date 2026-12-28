@@ -73,10 +73,15 @@ impl RenderStyle {
         unicode: true,
     };
 
-    /// Resolve style from CLI flags and current stdout TTY + `$NO_COLOR`.
+    /// Resolve style from CLI flags and current stdout TTY + `$TERM` + `$NO_COLOR`.
     pub fn resolve(mode: ColorMode, plain: bool) -> Self {
         let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
-        Self::resolve_with(mode, plain, stdout_is_tty(), no_color)
+        Self::resolve_with(
+            mode,
+            plain,
+            stdout_is_tty() && !terminal_is_dumb(),
+            no_color,
+        )
     }
 
     /// Pure deterministic resolver for unit tests.
@@ -311,7 +316,7 @@ fn bar(pct: u8) -> String {
 }
 
 /// One live progress line for a watch loop (`\r` in-place on a TTY, plain
-/// newline-delimited updates when piped).
+/// newline-delimited updates when piped or `TERM=dumb`).
 pub(crate) struct ProgressReporter {
     label: &'static str,
     unit_bytes: u64,
@@ -320,30 +325,50 @@ pub(crate) struct ProgressReporter {
     rate: RateWindow,
     started_at: Instant,
     wrote_line: bool,
+    last_plain_key: Option<(u64, u64)>,
+}
+
+/// Return `true` when `$TERM` is set to empty or `"dumb"`.
+pub(crate) fn terminal_is_dumb() -> bool {
+    std::env::var_os("TERM").is_some_and(|v| v.is_empty() || v == "dumb")
 }
 
 impl ProgressReporter {
-    pub(crate) fn new(label: &'static str, unit_bytes: u64) -> Self {
-        Self::with_style(
+    pub(crate) fn with_style(label: &'static str, unit_bytes: u64, style: RenderStyle) -> Self {
+        Self::with_style_and_tty(
             label,
             unit_bytes,
-            RenderStyle::resolve(ColorMode::Auto, false),
+            style,
+            stdout_is_tty() && !terminal_is_dumb(),
         )
     }
 
-    pub(crate) fn with_style(label: &'static str, unit_bytes: u64, style: RenderStyle) -> Self {
+    pub(crate) fn with_style_and_tty(
+        label: &'static str,
+        unit_bytes: u64,
+        style: RenderStyle,
+        is_tty: bool,
+    ) -> Self {
         Self {
             label,
             unit_bytes,
-            tty: stdout_is_tty() && style.unicode,
+            tty: is_tty && style.unicode,
             style,
             rate: RateWindow::new(),
             started_at: Instant::now(),
             wrote_line: false,
+            last_plain_key: None,
         }
     }
 
-    pub(crate) fn update(&mut self, p: Progress) {
+    pub(crate) fn format_update(&mut self, p: Progress) -> Option<String> {
+        if !self.tty {
+            let key = (p.cursor, p.total);
+            if self.last_plain_key == Some(key) {
+                return None;
+            }
+            self.last_plain_key = Some(key);
+        }
         let scale = self.unit_bytes.max(1);
         let cursor_scaled = p.cursor.saturating_mul(scale);
         let remaining_scaled = p.total.saturating_sub(p.cursor).saturating_mul(scale);
@@ -366,19 +391,34 @@ impl ProgressReporter {
             OpUnit::Regions => format!("{}/{} {}", p.cursor, p.total, p.unit.name()),
         };
         if self.tty {
-            use std::io::Write;
-            print!(
+            self.wrote_line = true;
+            Some(format!(
                 "\r\x1b[K{} {:>3}% {} {}{}",
                 self.label,
                 p.pct(),
                 progress_bar(p.pct(), 22, self.style),
                 progress_text,
                 tail
-            );
-            let _ = std::io::stdout().flush();
-            self.wrote_line = true;
+            ))
         } else {
-            println!("{}: {} ({}%){}", self.label, progress_text, p.pct(), tail);
+            Some(format!(
+                "{}: {} ({}%){}\n",
+                self.label,
+                progress_text,
+                p.pct(),
+                tail
+            ))
+        }
+    }
+
+    pub(crate) fn update(&mut self, p: Progress) {
+        if let Some(line) = self.format_update(p) {
+            use std::io::Write;
+            let mut stdout = std::io::stdout();
+            let _ = stdout.write_all(line.as_bytes());
+            if self.tty {
+                let _ = stdout.flush();
+            }
         }
     }
 

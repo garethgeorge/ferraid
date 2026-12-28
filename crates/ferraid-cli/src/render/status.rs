@@ -508,16 +508,18 @@ fn write_completed_job(out: &mut String, prefix: &str, job: &CompletedJob, style
         }
         JobOutcome::Rebuild {
             disk,
+            guid,
             dev_path,
             report,
         } => {
+            let member = ferraid_core::meta::format_member_display_opt(disk, *guid);
             let p = report.progress;
             let bytes = job.bytes_rebuilt().unwrap_or(0);
             match &job.terminal {
                 JobTerminalState::Failed { message } => {
                     let _ = writeln!(
                         out,
-                        "{prefix}{badge} rebuild   {disk} onto {dev_path} -- FAILED after {dur} ({} of {}): {message}",
+                        "{prefix}{badge} rebuild   {member} onto {dev_path} -- FAILED after {dur} ({} of {}): {message}",
                         human_bytes(p.cursor),
                         human_bytes(p.total)
                     );
@@ -526,7 +528,7 @@ fn write_completed_job(out: &mut String, prefix: &str, job: &CompletedJob, style
                 JobTerminalState::Cancelled => {
                     let _ = writeln!(
                         out,
-                        "{prefix}{badge} rebuild   {disk} onto {dev_path} -- cancelled after {dur} ({} of {})",
+                        "{prefix}{badge} rebuild   {member} onto {dev_path} -- cancelled after {dur} ({} of {})",
                         human_bytes(p.cursor),
                         human_bytes(p.total)
                     );
@@ -534,7 +536,7 @@ fn write_completed_job(out: &mut String, prefix: &str, job: &CompletedJob, style
                 JobTerminalState::Interrupted => {
                     let _ = writeln!(
                         out,
-                        "{prefix}{badge} rebuild   {disk} onto {dev_path} -- interrupted after {dur} ({} of {})",
+                        "{prefix}{badge} rebuild   {member} onto {dev_path} -- interrupted after {dur} ({} of {})",
                         human_bytes(p.cursor),
                         human_bytes(p.total)
                     );
@@ -547,7 +549,7 @@ fn write_completed_job(out: &mut String, prefix: &str, job: &CompletedJob, style
                     };
                     let _ = writeln!(
                         out,
-                        "{prefix}{badge} rebuild   {disk} onto {dev_path} -- ok: {} in {dur} ({}){errs}",
+                        "{prefix}{badge} rebuild   {member} onto {dev_path} -- ok: {} in {dur} ({}){errs}",
                         human_bytes(bytes),
                         human_rate(bytes, job.duration_ms)
                     );
@@ -819,7 +821,8 @@ pub fn format_status_styled(
                 .unwrap_or_else(|| "dev error".into());
             let branch = if style.unicode { "└─" } else { "`-" };
             error_notes.push(format!(
-                "    {branch} {label}: last error {} @ {} ({errno_s}{age})",
+                "    {branch} {}: last error {} @ {} ({errno_s}{age})",
+                m.display_name(),
                 err.op.as_str(),
                 human_bytes(err.offset)
             ));

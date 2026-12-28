@@ -542,7 +542,7 @@ impl<D: BlockDev> ParityDiskManager<D> {
             let prev = st.health();
             let changed = prev != DiskHealth::Failed;
             if changed {
-                log::error!("disk {:?} failed: {err}", self.id);
+                log::error!("disk {} failed: {err}", self.id);
                 if prev != DiskHealth::Absent {
                     self.bump(|m| m.failed += 1);
                 }

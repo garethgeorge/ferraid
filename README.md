@@ -82,9 +82,40 @@ cargo build                  # full Linux workspace (debug) -> target/debug/ferr
 just build --release         # full workspace (release) -> target/release/ferraid
 ```
 
+### Install
+
+Use the unified POSIX installer [`install.sh`](install.sh) to install the
+`ferraid` binary along with the systemd units, udev rule, `tmpfiles.d`, and
+`sysusers.d` integration files:
+
+```sh
+# From a local checkout (builds release binary as your user, uses sudo only to install)
+./install.sh
+
+# Prebuilt GitHub Release tarball (downloads & verifies SHA256SUMS)
+curl -fsSL https://raw.githubusercontent.com/garethgeorge/ferraid/master/install.sh | sh
+
+# Build from source via 1-liner (git clone + cargo build --release)
+curl -fsSL https://raw.githubusercontent.com/garethgeorge/ferraid/master/install.sh | sh -s -- --from-source
+
+# Preview / stage into a directory without touching host paths or running reloads
+./install.sh --dry-run --destdir /tmp/ferraid-stage
+
+# Uninstall (preserves /var/lib/ferraid and /etc/default/ferraid)
+./install.sh --uninstall
+```
+
+`just install`, `just uninstall`, and `just bundle` wrap `./install.sh` and
+[`packaging/bundle.sh`](packaging/bundle.sh) (which builds the release tarball,
+standalone `install.sh` copy, and `SHA256SUMS` under `target/dist/`).
+
+- For non-root read-only monitoring (`ferraid status`, `events`, `top`), add
+  your user to the `ferraid-mon` group created by `sysusers.d`:
+  `sudo usermod -aG ferraid-mon $USER` (re-login to pick up group membership).
+
 ### Systemd, udev & default paths
 
-Installable unit and udev templates live in `packaging/`:
+Installable unit, udev, `tmpfiles.d`, and `sysusers.d` templates live in `packaging/`:
 
 - [`packaging/systemd/ferraid@.service`](packaging/systemd/ferraid@.service) —
   runs `/usr/bin/ferraid serve %i` (where `%i` is the canonical 128-bit pool
@@ -104,6 +135,10 @@ Installable unit and udev templates live in `packaging/`:
 - [`packaging/udev/90-ferraid.rules`](packaging/udev/90-ferraid.rules) — calls
   `/usr/bin/ferraid internal udev-link %k` to populate stable
   `/dev/disk/by-ferraid/<pool>/<member>` symlinks.
+- [`packaging/tmpfiles.d/ferraid.conf`](packaging/tmpfiles.d/ferraid.conf) &
+  [`packaging/sysusers.d/ferraid.conf`](packaging/sysusers.d/ferraid.conf) —
+  declares `/run/ferraid`, `/var/lib/ferraid`, and the `ferraid-mon` system
+  group for read-only `mon.sock` monitoring.
 
 Default host directories:
 
@@ -500,13 +535,14 @@ plan).
 ```text
 ferraid/
 ├── Cargo.toml            # Linux workspace (9 crates; profiles: dev, release, fuzz, test-opt, fuzz-cov)
-├── justfile              # build, CI, fuzz, sim, conformance & coverage recipes
+├── install.sh            # unified POSIX installer (local source, tarball, curl | sh release/source)
+├── justfile              # build, install, bundle, CI, fuzz, sim, conformance & coverage recipes
 ├── shell.nix             # pinned Rust 1.100.1 + cargo-bolero + llvm-cov + liburing
 ├── AGENTS.md             # architecture rules, invariants, test taxonomy & crate map
 ├── docs/                 # as-built engineering knowledge base (see docs/README.md)
 ├── scripts/              # developer scripts (bolero.sh wrapper for Bolero / libFuzzer)
 ├── nix/                  # ephemeral NixOS VM (vm.nix, run-vm.sh, run-conformance.sh, run-coverage.sh)
-├── packaging/            # systemd units/timers (ferraid@.{service}, scrub@, notify), udev rule & tmpfiles.d
+├── packaging/            # bundle.sh, systemd units/timers, udev rule, tmpfiles.d & sysusers.d
 └── crates/
     ├── ferraid-parity/   # safe GF(2^8) P/Q/R positional parity codec + ISA-L oracle & prop_* tests
     ├── ferraid-core/     # pure async RAID engine, SealedPage, ConfigMirror, IntentLog, sync/, test_seed

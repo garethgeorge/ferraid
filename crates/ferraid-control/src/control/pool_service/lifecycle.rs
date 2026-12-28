@@ -41,6 +41,7 @@ use ferraid_datapath::ublk::array_target::{self, UblkRecoveryContext};
 
 use super::discovery::{
     PoolLiveness, discover_all_pools, discover_local_pools, match_pool_in_list,
+    match_pool_in_list_or_access_denied,
 };
 use super::signal::{
     SignalHandlerGuard, drain_signal_wake_fd, signalled, wait_for_stop_signal, wake_signal_loop,
@@ -1018,7 +1019,14 @@ where
         kp.clone()
     } else {
         let all = discover_all_pools(&run_dir, cfg.host_config_dir.as_deref(), &cfg.scan)?;
-        match_pool_in_list(&all, Some(&cfg.pool), false)?.clone()
+        match_pool_in_list_or_access_denied(
+            &all,
+            Some(&cfg.pool),
+            false,
+            &run_dir,
+            cfg.host_config_dir.as_deref(),
+        )?
+        .clone()
     };
     check_local_pool_locality(target.locality, &target.pool_name, target.pool_guid)?;
     match &target.liveness {
@@ -1244,6 +1252,38 @@ fn verify_stop_disconnect(run_dir: &Path, pool_guid: Guid, pool_name: &str) -> S
     }
 }
 
+fn wait_for_pool_lock_release(lock_path: &Path, pool_name: &str, deadline: Instant) -> Result<()> {
+    if !lock_path.exists() {
+        return Ok(());
+    }
+    loop {
+        match PoolLockGuard::acquire(lock_path) {
+            Ok(guard) => {
+                drop(guard);
+                return Ok(());
+            }
+            Err(err) if err.downcast_ref::<PoolLockedError>().is_some() => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(CliExitError::error(format!(
+                        "timed out waiting for pool '{pool_name}' worker to finish exiting"
+                    ))
+                    .into());
+                }
+                std::thread::sleep(Duration::from_millis(15).min(deadline - now));
+            }
+            Err(err)
+                if err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Mount-aware phased stop of a running pool, plus `--force` cleanup of
 /// orphaned quiesced `ublk.json` devices after a crash loop when no worker is
 /// running.
@@ -1262,7 +1302,9 @@ where
 {
     let run_dir = resolve_run_dir(run_dir);
     let pools = discover_local_pools(&run_dir, host_config_dir);
-    let target = match_pool_in_list(&pools, Some(pool), false)?.clone();
+    let target =
+        match_pool_in_list_or_access_denied(&pools, Some(pool), false, &run_dir, host_config_dir)?
+            .clone();
 
     let non_live_err = match target.liveness {
         PoolLiveness::Live => None,
@@ -1358,6 +1400,12 @@ where
                 EventKind::StopPhase { phase, detail } => {
                     on_phase(phase, &detail);
                     if phase == StopPhaseKind::Complete {
+                        drop(client);
+                        wait_for_pool_lock_release(
+                            &pool_lock_path(&run_dir, target.pool_guid),
+                            &target.pool_name,
+                            deadline,
+                        )?;
                         return Ok(DownOutcome::Stopped {
                             pool_name: target.pool_name,
                         });

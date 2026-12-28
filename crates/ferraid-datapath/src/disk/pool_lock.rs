@@ -43,7 +43,7 @@ pub const MON_SOCK_FILENAME: &str = "mon.sock";
 /// Per-pool exclusive `flock` filename.
 pub const POOL_LOCK_FILENAME: &str = "pool.lock";
 /// Per-pool atomic runtime metadata filename.
-pub(crate) const META_JSON_FILENAME: &str = "meta.json";
+pub const META_JSON_FILENAME: &str = "meta.json";
 /// Per-pool atomic `UBLK_F_USER_RECOVERY` device table filename.
 pub const UBLK_JSON_FILENAME: &str = "ublk.json";
 
@@ -82,7 +82,7 @@ pub fn resolve_run_dir(override_dir: Option<&Path>) -> PathBuf {
 }
 
 /// `<run_dir>/pools`
-pub(crate) fn pools_run_dir(run_dir: &Path) -> PathBuf {
+pub fn pools_run_dir(run_dir: &Path) -> PathBuf {
     run_dir.join(POOLS_SUBDIR)
 }
 

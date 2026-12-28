@@ -26,6 +26,7 @@ use ferraid_proto::rpc::{ConflictReason, RpcErrorCode};
 use serde::{Deserialize, Serialize};
 
 use crate::control::ipc::{IpcBindError, RpcClientError};
+use crate::control::pool_service::LocalPoolAccessDenied;
 
 /// Typed CLI error carrying an exact [`ExitClass`] and optional structured
 /// [`ConflictReason`].
@@ -195,6 +196,10 @@ fn classify_cause(
             CoordRpcError::Conflict(reason) => (RpcErrorCode::Conflict, None, Some(reason.clone())),
             CoordRpcError::Error { code, .. } => (*code, None, None),
         });
+    }
+
+    if cause.downcast_ref::<LocalPoolAccessDenied>().is_some() {
+        return Some((RpcErrorCode::PermissionDenied, None, None));
     }
 
     if let Some(rpc_err) = cause.downcast_ref::<RpcClientError>() {
@@ -727,6 +732,15 @@ mod tests {
             .rpc_code,
             RpcErrorCode::PermissionDenied
         );
+        let access_classified = classify_error(
+            &LocalPoolAccessDenied {
+                path: PathBuf::from("/var/lib/ferraid/pools"),
+                query: Some("demo2".into()),
+            }
+            .into(),
+        );
+        assert_eq!(access_classified.exit_class, ExitClass::Error);
+        assert_eq!(access_classified.rpc_code, RpcErrorCode::PermissionDenied);
         assert_eq!(
             classify_error(
                 &RpcClientError::NotRunning {

@@ -651,7 +651,14 @@ fn independent_connection_limits_for_admin_and_observer() {
     ));
 
     // Wake all 48 observer waiters and verify they drain cleanly.
-    let ev1 = peek.emit_event(Severity::Info, EventKind::JobStarted { op: OpKind::Verify });
+    let ev1 = peek.emit_event(
+        Severity::Info,
+        EventKind::JobStarted {
+            op: OpKind::Verify,
+            disk: None,
+            guid: None,
+        },
+    );
     for w in mon_waiters {
         let reply = w.join().unwrap();
         assert_eq!(reply.events, vec![ev1.clone()]);
@@ -705,6 +712,7 @@ fn independent_connection_limits_for_admin_and_observer() {
         Severity::Error,
         EventKind::DiskFailed {
             disk: "d0".into(),
+            guid: None,
             reason: FailureReason::IoError,
             error: Some("eio".into()),
         },
@@ -827,7 +835,14 @@ fn events_long_poll_wakes_immediately_on_emit_event() {
     let bg_peek = peek.clone();
     let emitter = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(40));
-        bg_peek.emit_event(Severity::Info, EventKind::JobStarted { op: OpKind::Verify })
+        bg_peek.emit_event(
+            Severity::Info,
+            EventKind::JobStarted {
+                op: OpKind::Verify,
+                disk: None,
+                guid: None,
+            },
+        )
     });
 
     let t0 = Instant::now();
@@ -887,6 +902,7 @@ fn events_reports_missed_on_ring_overflow() {
             Severity::Info,
             EventKind::DiskFailed {
                 disk: format!("d{i}"),
+                guid: None,
                 reason: FailureReason::IoError,
                 error: None,
             },
@@ -1141,6 +1157,7 @@ fn hostile_ndjson_frames_return_bounded_errors_and_preserve_long_poll_events() {
         Severity::Error,
         EventKind::DiskFailed {
             disk: "d0".into(),
+            guid: None,
             reason: FailureReason::IoError,
             error: None,
         },
@@ -2257,14 +2274,21 @@ mod multiclient_stress {
             let mut emitted = 0u64;
             let emit_one = |p: &PeekHandle, rng: &mut ChaCha8Rng, count: &mut u64| {
                 let kind = match rng.random_range(0..3) {
-                    0 => EventKind::JobStarted { op: OpKind::Verify },
+                    0 => EventKind::JobStarted {
+                        op: OpKind::Verify,
+                        disk: None,
+                        guid: None,
+                    },
                     1 => EventKind::JobFinished {
                         op: OpKind::Scrub,
+                        disk: None,
+                        guid: None,
                         error: None,
                         aborted: false,
                     },
                     _ => EventKind::DiskFailed {
                         disk: format!("d{}", *count % 4),
+                        guid: None,
                         reason: FailureReason::IoError,
                         error: None,
                     },

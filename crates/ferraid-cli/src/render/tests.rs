@@ -279,6 +279,7 @@ fn status_outcome_flags_warnings_idle_clear_and_unrecoverable_bytes() {
             job_id: 3,
             outcome: JobOutcome::Rebuild {
                 disk: "d1".into(),
+                guid: None,
                 dev_path: "/dev/sdf".into(),
                 report: ferraid_core::array::RebuildReport {
                     target: DiskRef::Data(1),
@@ -301,6 +302,7 @@ fn status_outcome_flags_warnings_idle_clear_and_unrecoverable_bytes() {
             job_id: 2,
             outcome: JobOutcome::Rebuild {
                 disk: "d1".into(),
+                guid: None,
                 dev_path: "/dev/sde".into(),
                 report: ferraid_core::array::RebuildReport {
                     target: DiskRef::Data(1),
@@ -714,7 +716,11 @@ fn event_age_preserves_sub_second_precision() {
         timestamp_unix_ms: 1_700_000_001_000,
         uptime_ms: 1_580,
         severity: Severity::Info,
-        kind: EventKind::JobStarted { op: OpKind::Scrub },
+        kind: EventKind::JobStarted {
+            op: OpKind::Scrub,
+            disk: None,
+            guid: None,
+        },
     };
     let line = format_event_line(&ev, Some(2_000), RenderStyle::PLAIN);
     assert!(line.contains("420ms ago"), "expected 420ms ago in:\n{line}");
@@ -863,6 +869,7 @@ fn plain_status_is_strictly_ascii_with_full_content() {
         severity: Severity::Warn,
         kind: EventKind::DiskFailed {
             disk: "data-0".into(),
+            guid: None,
             reason: FailureReason::IoError,
             error: Some("EIO on /dev/disk/by-id/very-long-device-path".into()),
         },
@@ -1236,6 +1243,7 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
             job_id: 7,
             outcome: JobOutcome::Rebuild {
                 disk: "data-0".into(),
+                guid: None,
                 dev_path: "/dev/sdy".into(),
                 report: RebuildReport {
                     target: DiskRef::Data(0),
@@ -1260,6 +1268,7 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
             job_id: 8,
             outcome: JobOutcome::Rebuild {
                 disk: "data-0".into(),
+                guid: None,
                 dev_path: "/dev/sdy".into(),
                 report: RebuildReport {
                     target: DiskRef::Data(0),
@@ -1282,6 +1291,7 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
             job_id: 9,
             outcome: JobOutcome::Rebuild {
                 disk: "data-0".into(),
+                guid: None,
                 dev_path: "/dev/sdy".into(),
                 report: RebuildReport {
                     target: DiskRef::Data(0),
@@ -1304,6 +1314,7 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
             job_id: 10,
             outcome: JobOutcome::Rebuild {
                 disk: "data-0".into(),
+                guid: None,
                 dev_path: "/dev/sdy".into(),
                 report: RebuildReport {
                     target: DiskRef::Data(0),
@@ -1603,6 +1614,7 @@ fn status_retired_vs_active_errors_badge_warnings_and_exit_codes() {
             job_id: 5,
             outcome: JobOutcome::Rebuild {
                 disk: "data-1".into(),
+                guid: None,
                 dev_path: "/dev/sde".into(),
                 report: ferraid_core::array::RebuildReport {
                     target: DiskRef::Data(1),
@@ -1769,5 +1781,193 @@ fn format_status_renders_persisted_last_sweep_summary_when_present() {
     assert!(
         plain_v.contains("last-sweep: verify [WARN] 4.0 KiB mismatched (clean 60.0 MiB, 4.0s)  finished_unix=1750000123"),
         "expected verify last-sweep line in status:\n{plain_v}"
+    );
+}
+
+#[test]
+fn progress_reporter_plain_and_non_tty_emit_ascii_newlines_without_cr_or_unicode() {
+    let p0 = Progress {
+        kind: OpKind::Verify,
+        unit: OpUnit::Bytes,
+        cursor: 0,
+        total: 100 << 20,
+        done: false,
+    };
+    let p1 = Progress {
+        kind: OpKind::Verify,
+        unit: OpUnit::Bytes,
+        cursor: 50 << 20,
+        total: 100 << 20,
+        done: false,
+    };
+
+    for (style, is_tty) in [(RenderStyle::FANCY, false), (RenderStyle::PLAIN, true)] {
+        let mut rep = ProgressReporter::with_style_and_tty("verify", 1, style, is_tty);
+        let first = rep.format_update(p0).expect("first update emitted");
+        assert!(first.is_ascii(), "expected ASCII: {first:?}");
+        assert!(!first.contains('\r'), "unexpected CR: {first:?}");
+        assert!(!first.contains('\x1b'), "unexpected ANSI: {first:?}");
+        assert!(!first.contains('░') && !first.contains('█') && !first.contains('▓'));
+        assert!(first.ends_with('\n'), "expected newline: {first:?}");
+        assert!(
+            rep.format_update(p0).is_none(),
+            "duplicate (cursor, total) must be suppressed in plain/non-TTY mode"
+        );
+        let second = rep.format_update(p1).expect("changed progress emitted");
+        assert!(second.contains("50%"), "got: {second:?}");
+        assert!(second.ends_with('\n'));
+    }
+
+    let mut tty_rep = ProgressReporter::with_style_and_tty("verify", 1, RenderStyle::FANCY, true);
+    let interactive = tty_rep.format_update(p1).expect("tty update emitted");
+    assert!(
+        interactive.starts_with("\r\x1b[K"),
+        "expected interactive CR+EL prefix: {interactive:?}"
+    );
+}
+
+#[test]
+fn format_event_kind_and_rebuild_render_member_display_and_legacy_json() {
+    let guid = Guid([
+        0x56, 0xbd, 0x78, 0x2a, 0x40, 0x8e, 0x49, 0x31, 0xb1, 0x7d, 0x59, 0x2d, 0xe9, 0x3f, 0xf8,
+        0x43,
+    ]);
+    let short = guid.short_hex().to_string();
+    assert_eq!(short, "56bd782a408e");
+
+    assert_eq!(
+        format_event_kind(&EventKind::DiskFailed {
+            disk: "data-1".into(),
+            guid: Some(guid),
+            reason: FailureReason::IoError,
+            error: Some("EIO".into()),
+        }),
+        "data-1 (56bd782a408e) failed (io_error): EIO"
+    );
+    assert_eq!(
+        format_event_kind(&EventKind::FailurePersisted {
+            disk: "data-1".into(),
+            guid: Some(guid),
+            seqno: 7,
+        }),
+        "persisted failure of data-1 (56bd782a408e) to config (seqno 7)"
+    );
+    assert_eq!(
+        format_event_kind(&EventKind::IntentDegraded {
+            disk: "parity-0".into(),
+            guid: Some(guid),
+            detail: "ENOSPC".into(),
+        }),
+        "intent degraded on parity-0 (56bd782a408e): ENOSPC"
+    );
+    assert_eq!(
+        format_event_kind(&EventKind::JobStarted {
+            op: OpKind::Rebuild,
+            disk: Some("data-1".into()),
+            guid: Some(guid),
+        }),
+        "rebuild of data-1 (56bd782a408e) started"
+    );
+    assert_eq!(
+        format_event_kind(&EventKind::JobPaused {
+            op: OpKind::Rebuild,
+            disk: Some("data-1".into()),
+            guid: Some(guid),
+        }),
+        "rebuild of data-1 (56bd782a408e) paused"
+    );
+    assert_eq!(
+        format_event_kind(&EventKind::JobResumed {
+            op: OpKind::Rebuild,
+            disk: Some("data-1".into()),
+            guid: Some(guid),
+        }),
+        "rebuild of data-1 (56bd782a408e) resumed"
+    );
+    assert_eq!(
+        format_event_kind(&EventKind::JobFinished {
+            op: OpKind::Rebuild,
+            disk: Some("data-1".into()),
+            guid: Some(guid),
+            error: None,
+            aborted: false,
+        }),
+        "rebuild of data-1 (56bd782a408e) completed"
+    );
+    assert_eq!(
+        format_event_kind(&EventKind::JobFinished {
+            op: OpKind::Rebuild,
+            disk: Some("data-1".into()),
+            guid: Some(guid),
+            error: None,
+            aborted: true,
+        }),
+        "rebuild of data-1 (56bd782a408e) cancelled"
+    );
+    assert_eq!(
+        format_event_kind(&EventKind::JobFinished {
+            op: OpKind::Rebuild,
+            disk: Some("data-1".into()),
+            guid: Some(guid),
+            error: Some("boom".into()),
+            aborted: false,
+        }),
+        "rebuild of data-1 (56bd782a408e) failed: boom"
+    );
+
+    // Backwards-compatible legacy JSON without optional disk/guid fields.
+    let legacy_started: EventKind =
+        serde_json::from_str(r#"{"type":"job_started","op":"scrub"}"#).unwrap();
+    assert_eq!(format_event_kind(&legacy_started), "scrub started");
+    let legacy_failed: EventKind = serde_json::from_str(
+        r#"{"type":"disk_failed","disk":"data-0","reason":"admin_fail","error":null}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        format_event_kind(&legacy_failed),
+        "data-0 failed (admin_fail)"
+    );
+
+    // RECENT OPS rebuild line and DISKS error note include `<label> (<12-hex>)`.
+    let mut st = base_status();
+    st.members[0].guid = guid;
+    st.members[0].metrics.last_error = Some(ferraid_core::disk::metrics::CoreDiskError {
+        op: ferraid_core::disk::metrics::IoOpKind::Read,
+        offset: 4096,
+        errno: Some(5),
+        class: ferraid_core::disk::metrics::DevErrorClass::Transient,
+    });
+    st.recent_jobs = vec![CompletedJob {
+        boot_id: 1,
+        job_id: 9,
+        outcome: JobOutcome::Rebuild {
+            disk: "data-1".into(),
+            guid: Some(guid),
+            dev_path: "/dev/spare".into(),
+            report: ferraid_core::array::RebuildReport {
+                target: DiskRef::Data(1),
+                progress: Progress {
+                    kind: OpKind::Rebuild,
+                    unit: OpUnit::Bytes,
+                    cursor: 1024,
+                    total: 1024,
+                    done: true,
+                },
+                read_errors: 0,
+            },
+        },
+        terminal: JobTerminalState::Succeeded,
+        duration_ms: 100,
+        finished_at_unix_ms: 0,
+    }];
+    let info = wrap_info(st);
+    let (plain, _) = format_status_styled(&info, Path::new("/run/ferraid/s"), RenderStyle::PLAIN);
+    assert!(
+        plain.contains("rebuild   data-1 (56bd782a408e) onto /dev/spare"),
+        "expected member display in RECENT OPS:\n{plain}"
+    );
+    assert!(
+        plain.contains("`- data-0 (56bd782a408e): last error read @ 4.0 KiB"),
+        "expected member display in DISKS error note:\n{plain}"
     );
 }

@@ -6,8 +6,9 @@ use anyhow::Result;
 use ferraid_control::control::errors::ExitClass;
 use ferraid_control::control::ipc::IpcClient;
 use ferraid_control::control::pool_service::{
-    KnownPool, PoolLiveness, discover_all_pools, discover_local_pools, match_pool_in_list,
-    resolve_live_pool_from,
+    KnownPool, LocalPoolAccessDenied, PoolLiveness, detect_local_pool_access_denied,
+    discover_all_pools, discover_local_pools, match_pool_in_list,
+    match_pool_in_list_or_access_denied, resolve_live_pool_from,
 };
 use ferraid_core::array::DiskHealth;
 use ferraid_core::meta::{ConfigPlacement, MemberRole, MemberState};
@@ -351,6 +352,11 @@ fn cmd_pool_list_formatted(
 ) -> Result<CommandOutcome> {
     let run_dir = resolve_run_dir(run_dir);
     let pools = discover_all_pools(&run_dir, host_config_dir, scan)?;
+    if pools.is_empty()
+        && let Some(path) = detect_local_pool_access_denied(&run_dir, host_config_dir)
+    {
+        return Err(LocalPoolAccessDenied { path, query: None }.into());
+    }
     render_pool_list(&pools, style, format)
 }
 
@@ -524,7 +530,18 @@ pub(super) fn cmd_top_with_interval<W: Write>(
 ) -> Result<ExitClass> {
     let run_dir = resolve_run_dir(run_dir);
     let pools = discover_local_pools(&run_dir, host_config_dir);
-    let target = resolve_live_pool_from(&pools, pool, true)?;
+    let target = match resolve_live_pool_from(&pools, pool, true) {
+        Ok(t) => t,
+        Err(orig) => {
+            if let Err(access_err) =
+                match_pool_in_list_or_access_denied(&pools, pool, true, &run_dir, host_config_dir)
+                && access_err.downcast_ref::<LocalPoolAccessDenied>().is_some()
+            {
+                return Err(access_err);
+            }
+            return Err(orig);
+        }
+    };
 
     #[cfg(feature = "tui")]
     if !plain && !json && stdout_is_tty() {
@@ -614,10 +631,22 @@ pub fn cmd_status_formatted(
             kp.clone()
         } else {
             let pools = discover_all_pools(&resolved_run_dir, host_config_dir, scan)?;
-            match_pool_in_list(&pools, pool, true)?.clone()
+            match_pool_in_list_or_access_denied(
+                &pools,
+                pool,
+                true,
+                &resolved_run_dir,
+                host_config_dir,
+            )?
+            .clone()
         }
     } else {
         let pools = discover_all_pools(&resolved_run_dir, host_config_dir, scan)?;
+        if pools.is_empty()
+            && let Some(path) = detect_local_pool_access_denied(&resolved_run_dir, host_config_dir)
+        {
+            return Err(LocalPoolAccessDenied { path, query: None }.into());
+        }
         if pools.len() != 1 {
             return render_pool_list(&pools, style, format);
         }

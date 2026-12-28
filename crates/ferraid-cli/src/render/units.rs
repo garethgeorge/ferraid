@@ -114,9 +114,11 @@ pub fn format_event_kind(kind: &EventKind) -> String {
         }
         EventKind::DiskFailed {
             disk,
+            guid,
             reason,
             error,
         } => {
+            let member = ferraid_core::meta::format_member_display_opt(disk, *guid);
             let reason_str = match reason {
                 FailureReason::IoError => "io_error",
                 FailureReason::AdminFail => "admin_fail",
@@ -124,21 +126,59 @@ pub fn format_event_kind(kind: &EventKind) -> String {
                 FailureReason::ConfigFailed => "config_failed",
             };
             match error {
-                Some(e) => format!("{disk} failed ({reason_str}): {e}"),
-                None => format!("{disk} failed ({reason_str})"),
+                Some(e) => format!("{member} failed ({reason_str}): {e}"),
+                None => format!("{member} failed ({reason_str})"),
             }
         }
-        EventKind::FailurePersisted { disk, seqno } => {
-            format!("persisted failure of {disk} to config (seqno {seqno})")
+        EventKind::FailurePersisted { disk, guid, seqno } => {
+            let member = ferraid_core::meta::format_member_display_opt(disk, *guid);
+            format!("persisted failure of {member} to config (seqno {seqno})")
         }
-        EventKind::JobStarted { op } => format!("{} started", op.name()),
-        EventKind::JobPaused { op } => format!("{} paused", op.name()),
-        EventKind::JobResumed { op } => format!("{} resumed", op.name()),
-        EventKind::JobFinished { op, error, aborted } => match (error, *aborted) {
-            (Some(e), _) => format!("{} failed: {e}", op.name()),
-            (None, true) => format!("{} cancelled", op.name()),
-            (None, false) => format!("{} completed", op.name()),
+        EventKind::JobStarted { op, disk, guid } => match disk {
+            Some(d) => format!(
+                "{} of {} started",
+                op.name(),
+                ferraid_core::meta::format_member_display_opt(d, *guid)
+            ),
+            None => format!("{} started", op.name()),
         },
+        EventKind::JobPaused { op, disk, guid } => match disk {
+            Some(d) => format!(
+                "{} of {} paused",
+                op.name(),
+                ferraid_core::meta::format_member_display_opt(d, *guid)
+            ),
+            None => format!("{} paused", op.name()),
+        },
+        EventKind::JobResumed { op, disk, guid } => match disk {
+            Some(d) => format!(
+                "{} of {} resumed",
+                op.name(),
+                ferraid_core::meta::format_member_display_opt(d, *guid)
+            ),
+            None => format!("{} resumed", op.name()),
+        },
+        EventKind::JobFinished {
+            op,
+            disk,
+            guid,
+            error,
+            aborted,
+        } => {
+            let subj = match disk {
+                Some(d) => format!(
+                    "{} of {}",
+                    op.name(),
+                    ferraid_core::meta::format_member_display_opt(d, *guid)
+                ),
+                None => op.name().to_string(),
+            };
+            match (error, *aborted) {
+                (Some(e), _) => format!("{subj} failed: {e}"),
+                (None, true) => format!("{subj} cancelled"),
+                (None, false) => format!("{subj} completed"),
+            }
+        }
         EventKind::StopPhase { phase, detail } => {
             if detail.is_empty() {
                 format!("stop phase: {phase}")
@@ -148,8 +188,9 @@ pub fn format_event_kind(kind: &EventKind) -> String {
         }
         EventKind::StopFailed { error } => format!("stop failed: {error}"),
         EventKind::IdleClearFailed { error } => format!("idle intent clear failed: {error}"),
-        EventKind::IntentDegraded { disk, detail } => {
-            format!("intent degraded on {disk}: {detail}")
+        EventKind::IntentDegraded { disk, guid, detail } => {
+            let member = ferraid_core::meta::format_member_display_opt(disk, *guid);
+            format!("intent degraded on {member}: {detail}")
         }
         EventKind::ConfigMirrorDegraded { detail } => format!("config mirror degraded: {detail}"),
         EventKind::WorkerRecovered { reattached_vdevs } => {

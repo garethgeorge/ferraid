@@ -567,6 +567,8 @@ mod tests {
                 severity: Severity::Info,
                 kind: EventKind::JobStarted {
                     op: OpKind::Rebuild,
+                    disk: None,
+                    guid: None,
                 },
             },
             ArrayEvent {
@@ -577,6 +579,7 @@ mod tests {
                 severity: Severity::Error,
                 kind: EventKind::DiskFailed {
                     disk: "p1".into(),
+                    guid: None,
                     reason: FailureReason::IoError,
                     error: Some("EIO".into()),
                 },
@@ -1199,7 +1202,11 @@ mod tests {
                 timestamp_unix_ms: 1_700_000_010_000,
                 uptime_ms: 10_000,
                 severity: Severity::Info,
-                kind: EventKind::JobStarted { op: OpKind::Scrub },
+                kind: EventKind::JobStarted {
+                    op: OpKind::Scrub,
+                    disk: None,
+                    guid: None,
+                },
             }],
             latest_seq: 42,
             missed: 0,
@@ -1420,7 +1427,11 @@ mod tests {
                             timestamp_unix_ms: 1_700_000_000_000,
                             uptime_ms: 1_000,
                             severity: Severity::Info,
-                            kind: EventKind::JobStarted { op: OpKind::Verify },
+                            kind: EventKind::JobStarted {
+                                op: OpKind::Verify,
+                                disk: None,
+                                guid: None,
+                            },
                         }],
                         latest_seq: 5,
                         missed: 2,

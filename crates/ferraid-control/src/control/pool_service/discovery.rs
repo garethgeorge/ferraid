@@ -4,16 +4,18 @@ use std::time::Duration;
 
 use anyhow::{Result, bail, ensure};
 use ferraid_core::meta::{ArrayMeta, ConfigPlacement, Guid, MemberRole, MemberState};
-use ferraid_proto::rpc::{RpcRequest, RpcResponse};
+use ferraid_proto::rpc::{RpcErrorCode, RpcRequest, RpcResponse};
 
+use crate::control::errors::classify_error_code;
 use crate::control::ipc::{self, RpcClientError};
-use ferraid_datapath::disk::device::has_sysfs_holders;
+use ferraid_datapath::disk::device::{has_sysfs_holders, open_inspect_backing};
 use ferraid_datapath::disk::host_config::{
-    effective_intent_dir, matches_pool_selector, resolve_host_config_dir, scan_host_configs,
+    effective_intent_dir, host_config_path, matches_pool_selector, resolve_host_config_dir,
+    scan_host_configs,
 };
 use ferraid_datapath::disk::pool_lock::{
-    ADMIN_SOCK_FILENAME, MON_SOCK_FILENAME, RuntimeMeta, admin_sock_path, mon_sock_path,
-    scan_runtime_pools,
+    ADMIN_SOCK_FILENAME, META_JSON_FILENAME, MON_SOCK_FILENAME, RuntimeMeta, admin_sock_path,
+    mon_sock_path, pools_run_dir, read_runtime_meta, scan_runtime_pools,
 };
 use ferraid_datapath::disk::probe::{ProbedPool, ScanConfig, probe_pools};
 use ferraid_datapath::disk::rebuild_state::{read_rebuild_state, rebuild_state_path};
@@ -517,6 +519,133 @@ pub fn resolve_live_pool_from(
     require_live_pool(target)
 }
 
+/// Typed error returned when local pool discovery finds no matching pool and
+/// probing `<run_dir>/pools` or `<host_config_dir>` encountered `EACCES`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalPoolAccessDenied {
+    pub path: PathBuf,
+    pub query: Option<String>,
+}
+
+impl std::fmt::Display for LocalPoolAccessDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.query {
+            Some(q) => write!(
+                f,
+                "permission denied accessing '{}' while looking for pool '{q}' \
+                 (re-run with `sudo`, or add your user to the `ferraid-mon` group \
+                 with `sudo usermod -aG ferraid-mon $USER` for read-only monitoring)",
+                self.path.display()
+            ),
+            None => write!(
+                f,
+                "permission denied accessing '{}' \
+                 (re-run with `sudo`, or add your user to the `ferraid-mon` group \
+                 with `sudo usermod -aG ferraid-mon $USER` for read-only monitoring)",
+                self.path.display()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for LocalPoolAccessDenied {}
+
+/// Inspect `<run_dir>/pools` and `<host_config_dir>` for permission-denied
+/// errors that explain why an unprivileged caller outside `ferraid-mon` saw no
+/// local pools.
+pub fn detect_local_pool_access_denied(
+    run_dir: &Path,
+    host_config_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let run_pools = pools_run_dir(run_dir);
+    match std::fs::read_dir(&run_pools) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Some(run_pools),
+        Ok(entries) => {
+            let mut dirs: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|de| de.path()))
+                .filter(|p| p.is_dir())
+                .collect();
+            dirs.sort();
+            for dir in dirs {
+                if read_runtime_meta(&dir.join(META_JSON_FILENAME))
+                    .is_err_and(|e| classify_error_code(&e) == RpcErrorCode::PermissionDenied)
+                {
+                    return Some(dir);
+                }
+                if std::fs::read_dir(&dir)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+                {
+                    return Some(dir);
+                }
+            }
+        }
+        Err(_) => {}
+    }
+
+    let host_dir = resolve_host_config_dir(host_config_dir);
+    match std::fs::read_dir(&host_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Some(host_dir),
+        Ok(entries) => {
+            let mut dirs: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|de| de.path()))
+                .filter(|p| p.is_dir())
+                .collect();
+            dirs.sort();
+            for dir in dirs {
+                let cfg = host_config_path(&dir);
+                if open_inspect_backing(&cfg)
+                    .is_err_and(|e| classify_error_code(&e) == RpcErrorCode::PermissionDenied)
+                {
+                    return Some(cfg);
+                }
+            }
+        }
+        Err(_) => {}
+    }
+
+    None
+}
+
+fn has_pool_match(pools: &[KnownPool], query: Option<&str>) -> bool {
+    match query {
+        None => !pools.is_empty(),
+        Some(q) => {
+            let trimmed = q.trim();
+            !trimmed.is_empty()
+                && pools.iter().any(|p| {
+                    p.pool_name == trimmed || matches_pool_selector(trimmed, "", &p.pool_guid)
+                })
+        }
+    }
+}
+
+/// Like [`match_pool_in_list`], but when no pool matches (and the error is not
+/// an ambiguity / multi-pool refusal), checks whether `<run_dir>/pools` or
+/// `<host_config_dir>` denied access and returns [`LocalPoolAccessDenied`].
+pub fn match_pool_in_list_or_access_denied<'a>(
+    pools: &'a [KnownPool],
+    query: Option<&str>,
+    allow_auto_single: bool,
+    run_dir: &Path,
+    host_config_dir: Option<&Path>,
+) -> Result<&'a KnownPool> {
+    match match_pool_in_list(pools, query, allow_auto_single) {
+        Ok(kp) => Ok(kp),
+        Err(orig) => {
+            if !has_pool_match(pools, query)
+                && let Some(path) = detect_local_pool_access_denied(run_dir, host_config_dir)
+            {
+                return Err(LocalPoolAccessDenied {
+                    path,
+                    query: query.map(str::to_string),
+                }
+                .into());
+            }
+            Err(orig)
+        }
+    }
+}
+
 /// Resolve a live running pool's control sockets (`<run_dir>/pools/<guid>/{admin,mon}.sock`).
 pub fn resolve_live_pool(
     query: Option<&str>,
@@ -525,7 +654,21 @@ pub fn resolve_live_pool(
     host_config_dir: Option<&Path>,
 ) -> Result<KnownPool> {
     let pools = discover_local_pools(run_dir, host_config_dir);
-    resolve_live_pool_from(&pools, query, allow_auto_single)
+    match resolve_live_pool_from(&pools, query, allow_auto_single) {
+        Ok(kp) => Ok(kp),
+        Err(orig) => {
+            if !has_pool_match(&pools, query)
+                && let Some(path) = detect_local_pool_access_denied(run_dir, host_config_dir)
+            {
+                return Err(LocalPoolAccessDenied {
+                    path,
+                    query: query.map(str::to_string),
+                }
+                .into());
+            }
+            Err(orig)
+        }
+    }
 }
 
 #[cfg(test)]

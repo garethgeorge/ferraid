@@ -198,7 +198,11 @@ mod tests {
             timestamp_unix_ms: 1_700_000_000_000 + seq * 1_000,
             uptime_ms: seq * 1_000,
             severity: Severity::Info,
-            kind: EventKind::JobStarted { op: OpKind::Scrub },
+            kind: EventKind::JobStarted {
+                op: OpKind::Scrub,
+                disk: None,
+                guid: None,
+            },
         }
     }
 

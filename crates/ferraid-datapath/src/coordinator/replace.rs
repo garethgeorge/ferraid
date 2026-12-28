@@ -800,6 +800,10 @@ impl ReplaceJob {
                 self.state
                     .jobs
                     .rebuild
+                    .set_target_disk(self.disk.clone(), self.old_member.part_uuid.as_guid());
+                self.state
+                    .jobs
+                    .rebuild
                     .publish_snapshot(LiveJobSnapshot::Rebuild(self.initial_report()));
                 self.state.sync_array_state();
                 self.state.publish_snapshot();
@@ -807,6 +811,8 @@ impl ReplaceJob {
                     Severity::Info,
                     EventKind::JobStarted {
                         op: OpKind::Rebuild,
+                        disk: Some(self.disk.clone()),
+                        guid: Some(self.old_member.part_uuid.as_guid()),
                     },
                 );
                 on_accept(Ok(handle));
@@ -850,6 +856,7 @@ impl ReplaceJob {
         } = self;
         let dev_path = spare_path.clone();
         let spare_inode = prepared.dev.dev_inode();
+        let new_part_guid = prepared.new_part_uuid.as_guid();
         let (report, terminal) = match outcome {
             StepJobOutcome::Done(report) => {
                 let new_part_typed = prepared.new_part_uuid;
@@ -870,7 +877,8 @@ impl ReplaceJob {
                 let err = match prep_meta {
                     Err(e) => {
                         log::error!(
-                            "rebuild of {disk} complete but adding spare config replica failed: {e}"
+                            "rebuild of {} complete but adding spare config replica failed: {e}",
+                            ferraid_core::meta::format_member_display(&disk, new_part_uuid)
                         );
                         Some(format!(
                             "rebuild completed but adding spare config replica failed: {e}"
@@ -929,12 +937,16 @@ impl ReplaceJob {
                                     stale_intent,
                                 )
                                 .await;
-                                log::info!("rebuild of {disk} complete (config seqno {seqno})");
+                                log::info!(
+                                    "rebuild of {} complete (config seqno {seqno})",
+                                    ferraid_core::meta::format_member_display(&disk, new_part_uuid)
+                                );
                                 None
                             }
                             Err(e) => {
                                 log::error!(
-                                    "rebuild of {disk} complete but the config commit failed: {e}"
+                                    "rebuild of {} complete but the config commit failed: {e}",
+                                    ferraid_core::meta::format_member_display(&disk, new_part_uuid)
                                 );
                                 Some(format!(
                                     "rebuild completed but the config commit failed: {e}"
@@ -959,13 +971,17 @@ impl ReplaceJob {
                 };
                 drop(prepared);
                 cleanup_rebuild_artifacts(&state, rebuild_state_file, removable_intent).await;
-                log::info!("rebuild of {disk} cancelled; member remains failed");
+                log::info!(
+                    "rebuild of {} cancelled; member remains failed",
+                    ferraid_core::meta::format_member_display(&disk, old_guid)
+                );
                 (last.unwrap_or(fallback_report), JobTerminalState::Cancelled)
             }
             StepJobOutcome::Interrupted(last) => {
                 drop(prepared);
                 log::info!(
-                    "rebuild of {disk} interrupted by shutdown; resumes from rebuild.state on next start"
+                    "rebuild of {} interrupted by shutdown; resumes from rebuild.state on next start",
+                    ferraid_core::meta::format_member_display(&disk, old_guid)
                 );
                 (
                     last.unwrap_or(fallback_report),
@@ -983,7 +999,8 @@ impl ReplaceJob {
                 drop(prepared);
                 cleanup_rebuild_artifacts(&state, rebuild_state_file, removable_intent).await;
                 log::error!(
-                    "rebuild of {disk} failed: {e} (run replace again with a fresh device)"
+                    "rebuild of {} failed: {e} (run replace again with a fresh device)",
+                    ferraid_core::meta::format_member_display(&disk, old_guid)
                 );
                 (
                     last.unwrap_or(fallback_report),
@@ -993,9 +1010,15 @@ impl ReplaceJob {
                 )
             }
         };
+        let final_guid = if matches!(terminal, JobTerminalState::Succeeded) {
+            new_part_guid
+        } else {
+            old_guid
+        };
         let completed = state.jobs.rebuild.complete(
             JobOutcome::Rebuild {
                 disk,
+                guid: Some(final_guid),
                 dev_path,
                 report,
             },

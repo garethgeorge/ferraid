@@ -10,7 +10,7 @@ Run all commands inside `nix-shell` (`shell.nix` pins stable Rust `1.100.1`, `ca
 
 | Tier | Command | Profile | What It Proves | What It Does *Not* Prove |
 |---|---|---|---|---|
-| Inner loop | `cargo test` | `dev` | Unit, contract, matrix, guard tests, Intel ISA-L C oracle, all 14 Bolero seed+PRNG replays, all 15 `prop_*` tests, `sim_regression_seeds`, host tests in `ferraid-test` | `#[ignore]` soaks, deep fuzzing, real kernel `ublk`/`dm`/XFS |
+| Inner loop | `cargo test` | `dev` | Unit, contract, matrix, guard tests, Intel ISA-L C oracle, all 14 Bolero seed+PRNG replays, all 15 `prop_*` tests, `sim_regression_seeds`, host tests in `ferraid-test`, installer/bundler integration tests (`crates/ferraid-cli/tests/installer.rs`, `just test-installer`) | `#[ignore]` soaks, deep fuzzing, real kernel `ublk`/`dm`/XFS |
 | Tier 1 (`ci`) | `just test` | `dev` + `test-opt` | `fmt --check`, `clippy --all-targets -D warnings`, `just doc` (`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`), `cargo test --workspace`, `sim-smoke`, `sim_soak`, `sim_pool_lifecycle` | Multi-minute libFuzzer exploration, real kernel `ublk`/`dm`/XFS |
 | Parity C oracle | `just parity-test` | `dev` | SIMD/scalar `ferraid-parity` matches vendored Intel ISA-L bit-for-bit (mandatory unless `FERRAID_SKIP_C_ORACLE=1`) | Upper RAID/IO layers |
 | Tier 2a (Fuzz) | `just fuzz` (and `fuzz-*`) | `fuzz` (`opt-level = 3`) | Coverage-guided libFuzzer across all 14 byte targets (pure stable + opt-in ASan via `RUSTC_BOOTSTRAP=1`) | Multi-process/kernel interactions |

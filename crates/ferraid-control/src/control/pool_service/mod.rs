@@ -35,8 +35,10 @@ pub use crate::control::errors::{
     ClassifiedError, CliExitError, ExitClass, StructuredError, classify_error, classify_error_exit,
 };
 pub use discovery::{
-    KnownPool, PoolLiveness, discover_all_pools, discover_local_pools, match_pool_in_list,
-    probe_pool_liveness, resolve_live_pool, resolve_live_pool_from,
+    KnownPool, LocalPoolAccessDenied, PoolLiveness, detect_local_pool_access_denied,
+    discover_all_pools, discover_local_pools, match_pool_in_list,
+    match_pool_in_list_or_access_denied, probe_pool_liveness, resolve_live_pool,
+    resolve_live_pool_from,
 };
 pub use lifecycle::{
     StopOutcomeUnknown, build_status_info, cmd_udev_link, cmd_up_with_outcome, down_pool,

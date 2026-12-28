@@ -2408,3 +2408,230 @@ fn discover_local_pools_tracks_rebuild_pending_only_for_matching_failed_member()
     let pools = discover_local_pools(run_dir_guard.path(), Some(&host_dir));
     assert!(!pools[0].rebuild_pending);
 }
+
+#[test]
+fn down_pool_waits_for_pool_lock_release_after_complete_and_times_out_if_held() {
+    use ferraid_proto::rpc::ArrayEvent;
+    use ferraid_proto::status::{EventKind, Severity};
+    use std::sync::{Arc, mpsc};
+
+    let tmp = short_tempdir();
+    let run_dir = tmp.path().join("run");
+    let host_dir = tmp.path().join("pools");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let guid = Guid([0x92; 16]);
+    seed_external_host_pool(&host_dir, "lockwait", guid);
+    write_test_runtime_meta(&run_dir, guid, "lockwait", std::process::id());
+    let admin_sock = admin_sock_path(&run_dir, guid);
+    let lock_path = pool_lock_path(&run_dir, guid);
+
+    // 1. Hold pool.lock for 120ms past StopPhaseKind::Complete; down_pool must wait.
+    let lock_holder = PoolLockGuard::acquire(&lock_path).unwrap();
+    let (complete_tx, complete_rx) = mpsc::channel();
+    let complete_tx = std::sync::Mutex::new(Some(complete_tx));
+    let srv = ipc::serve_fn(&admin_sock, move |req| match req {
+        RpcRequest::Ping => RpcResponse::Pong,
+        RpcRequest::Stop { .. } => RpcResponse::Accepted { job: None },
+        RpcRequest::Events {
+            since_seq: None, ..
+        } => RpcResponse::Events {
+            events: Vec::new(),
+            latest_seq: 1,
+            missed: 0,
+            boot_id: 1,
+        },
+        RpcRequest::Events { .. } => {
+            if let Some(tx) = complete_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            RpcResponse::Events {
+                events: vec![ArrayEvent {
+                    seq: 2,
+                    boot_id: 1,
+                    timestamp_unix_ms: 1_700_000_000_000,
+                    uptime_ms: 100,
+                    severity: Severity::Info,
+                    kind: EventKind::StopPhase {
+                        phase: StopPhaseKind::Complete,
+                        detail: "done".into(),
+                    },
+                }],
+                latest_seq: 2,
+                missed: 0,
+                boot_id: 1,
+            }
+        }
+        _ => RpcResponse::Pong,
+    })
+    .unwrap();
+    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let released_bg = Arc::clone(&released);
+    let dropper = std::thread::spawn(move || {
+        complete_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(120));
+        released_bg.store(true, std::sync::atomic::Ordering::Release);
+        drop(lock_holder);
+    });
+
+    let t0 = Instant::now();
+    let out = down_pool(
+        "lockwait",
+        false,
+        5,
+        Some(&run_dir),
+        Some(&host_dir),
+        None,
+        |_, _| {},
+    )
+    .unwrap();
+    assert!(matches!(out, DownOutcome::Stopped { .. }));
+    assert!(
+        released.load(std::sync::atomic::Ordering::Acquire),
+        "down_pool returned before pool.lock was released"
+    );
+    assert!(
+        t0.elapsed() >= Duration::from_millis(100),
+        "down_pool returned too early: {:?}",
+        t0.elapsed()
+    );
+    dropper.join().unwrap();
+    let reacquired = PoolLockGuard::acquire(&lock_path).unwrap();
+    drop(reacquired);
+    srv.shutdown().unwrap();
+
+    // 2. If pool.lock stays held past timeout_secs, down_pool returns an error.
+    let held_forever = PoolLockGuard::acquire(&lock_path).unwrap();
+    let srv2 = ipc::serve_fn(&admin_sock, |req| match req {
+        RpcRequest::Ping => RpcResponse::Pong,
+        RpcRequest::Stop { .. } => RpcResponse::Accepted { job: None },
+        RpcRequest::Events {
+            since_seq: None, ..
+        } => RpcResponse::Events {
+            events: Vec::new(),
+            latest_seq: 1,
+            missed: 0,
+            boot_id: 1,
+        },
+        RpcRequest::Events { .. } => RpcResponse::Events {
+            events: vec![ArrayEvent {
+                seq: 2,
+                boot_id: 1,
+                timestamp_unix_ms: 1_700_000_000_000,
+                uptime_ms: 100,
+                severity: Severity::Info,
+                kind: EventKind::StopPhase {
+                    phase: StopPhaseKind::Complete,
+                    detail: "done".into(),
+                },
+            }],
+            latest_seq: 2,
+            missed: 0,
+            boot_id: 1,
+        },
+        _ => RpcResponse::Pong,
+    })
+    .unwrap();
+    let timeout_err = down_pool(
+        "lockwait",
+        false,
+        1,
+        Some(&run_dir),
+        Some(&host_dir),
+        None,
+        |_, _| {},
+    )
+    .unwrap_err();
+    assert!(
+        timeout_err
+            .to_string()
+            .contains("waiting for pool 'lockwait' worker to finish exiting"),
+        "unexpected timeout error: {timeout_err:#}"
+    );
+    drop(held_forever);
+    srv2.shutdown().unwrap();
+}
+
+#[test]
+fn local_pool_access_denied_reports_ferraid_mon_hint_without_masking_ambiguity() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if is_root() {
+        return;
+    }
+
+    let tmp = tempdir();
+    let run_dir = tmp.path().join("run");
+    let host_dir = tmp.path().join("host");
+    let guid = Guid([0x93; 16]);
+    let run_pool_dir = run_dir.join("pools").join(guid.to_hex());
+    std::fs::create_dir_all(&run_pool_dir).unwrap();
+    std::fs::create_dir_all(&host_dir).unwrap();
+
+    // 1. Unreadable host_config_dir triggers LocalPoolAccessDenied.
+    let mut no_perm = std::fs::metadata(&host_dir).unwrap().permissions();
+    no_perm.set_mode(0o000);
+    std::fs::set_permissions(&host_dir, no_perm).unwrap();
+    let detected = detect_local_pool_access_denied(&run_dir, Some(&host_dir));
+    let missing_err =
+        match_pool_in_list_or_access_denied(&[], Some("demo2"), false, &run_dir, Some(&host_dir))
+            .unwrap_err();
+
+    // Build two synthetic pools to verify ambiguous/multi-pool errors are NOT overwritten.
+    let p1 = KnownPool {
+        pool_guid: Guid([0xaa; 16]),
+        pool_name: "dup".into(),
+        liveness: PoolLiveness::Stopped,
+        runtime_meta: None,
+        admin_sock: run_dir.join("a"),
+        mon_sock: run_dir.join("am"),
+        meta: None,
+        config_seqno: 1,
+        config_epoch: 1,
+        locality: PoolLocality::Local,
+        member_paths: BTreeMap::new(),
+        config_replica_count: 1,
+        config_redundancy_warning: None,
+        rebuild_pending: false,
+    };
+    let p2 = KnownPool {
+        pool_guid: Guid([0xab; 16]),
+        ..p1.clone()
+    };
+    let dup_err = match_pool_in_list_or_access_denied(
+        &[p1, p2],
+        Some("dup"),
+        false,
+        &run_dir,
+        Some(&host_dir),
+    )
+    .unwrap_err();
+
+    let mut restore = std::fs::metadata(&host_dir).unwrap().permissions();
+    restore.set_mode(0o755);
+    std::fs::set_permissions(&host_dir, restore).unwrap();
+
+    assert_eq!(detected.as_deref(), Some(host_dir.as_path()));
+    assert!(
+        missing_err
+            .downcast_ref::<LocalPoolAccessDenied>()
+            .is_some()
+    );
+    let msg = missing_err.to_string();
+    assert!(msg.contains("ferraid-mon"), "got: {msg}");
+    assert!(msg.contains("usermod -aG ferraid-mon"), "got: {msg}");
+    assert!(
+        dup_err.downcast_ref::<LocalPoolAccessDenied>().is_none(),
+        "ambiguous match must not be masked by access-denied: {dup_err:#}"
+    );
+
+    // 2. Unreadable <run_dir>/pools/<guid> subdir also triggers detection.
+    let mut no_perm_run = std::fs::metadata(&run_pool_dir).unwrap().permissions();
+    no_perm_run.set_mode(0o000);
+    std::fs::set_permissions(&run_pool_dir, no_perm_run).unwrap();
+    let detected_run = detect_local_pool_access_denied(&run_dir, Some(&host_dir));
+    let mut restore_run = std::fs::metadata(&run_pool_dir).unwrap().permissions();
+    restore_run.set_mode(0o755);
+    std::fs::set_permissions(&run_pool_dir, restore_run).unwrap();
+
+    assert_eq!(detected_run.as_deref(), Some(run_pool_dir.as_path()));
+}

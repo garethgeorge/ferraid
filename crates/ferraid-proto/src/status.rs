@@ -264,24 +264,44 @@ pub enum EventKind {
     },
     DiskFailed {
         disk: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guid: Option<Guid>,
         reason: FailureReason,
         error: Option<String>,
     },
     FailurePersisted {
         disk: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guid: Option<Guid>,
         seqno: u64,
     },
     JobStarted {
         op: OpKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        disk: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guid: Option<Guid>,
     },
     JobPaused {
         op: OpKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        disk: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guid: Option<Guid>,
     },
     JobResumed {
         op: OpKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        disk: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guid: Option<Guid>,
     },
     JobFinished {
         op: OpKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        disk: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guid: Option<Guid>,
         error: Option<String>,
         aborted: bool,
     },
@@ -290,6 +310,8 @@ pub enum EventKind {
     },
     IntentDegraded {
         disk: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guid: Option<Guid>,
         detail: String,
     },
     ConfigMirrorDegraded {
@@ -356,6 +378,11 @@ impl MemberStatus {
             MemberRole::Data => format!("data-{}", self.slot),
             MemberRole::Parity => format!("parity-{}", self.slot),
         }
+    }
+
+    /// Standardized operator-facing member identity: `data-1 (56bd782a408e)`.
+    pub fn display_name(&self) -> String {
+        ferraid_core::meta::format_member_display(&self.label(), self.guid)
     }
 }
 
@@ -601,6 +628,8 @@ impl OpProgress {
 pub enum JobOutcome {
     Rebuild {
         disk: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guid: Option<Guid>,
         dev_path: String,
         report: RebuildReport,
     },
@@ -1197,6 +1226,7 @@ mod tests {
             job_id: 2,
             outcome: JobOutcome::Rebuild {
                 disk: "d1".into(),
+                guid: None,
                 dev_path: "/dev/sde".into(),
                 report: RebuildReport {
                     target: DiskRef::Data(1),
@@ -1493,6 +1523,7 @@ mod tests {
                 severity: Severity::Warn,
                 kind: EventKind::DiskFailed {
                     disk: "data-0".into(),
+                    guid: None,
                     reason: FailureReason::IoError,
                     error: Some("EIO".into()),
                 },

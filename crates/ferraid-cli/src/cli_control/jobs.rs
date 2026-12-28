@@ -293,19 +293,24 @@ pub(super) fn poll_socket_job_with_interval(
 fn rebuild_summary_json(completed: &CompletedJob) -> serde_json::Value {
     let JobOutcome::Rebuild {
         disk,
+        guid,
         dev_path,
         report,
     } = &completed.outcome
     else {
         return serde_json::Value::Null;
     };
-    serde_json::json!({
+    let mut obj = serde_json::json!({
         "disk": disk,
         "dev_path": dev_path,
         "rebuilt_bytes": completed.bytes_rebuilt().unwrap_or(0),
         "read_errors": report.read_errors,
         "duration_ms": completed.duration_ms,
-    })
+    });
+    if let Some(g) = guid {
+        obj["disk_guid"] = serde_json::json!(g.to_hex());
+    }
+    obj
 }
 
 pub(super) fn finish_online_rebuild_with_interval(
@@ -392,6 +397,7 @@ pub(super) fn finish_online_rebuild_with_io_and_interval<W: std::io::Write>(
     )?;
     let JobOutcome::Rebuild {
         disk: rebuilt_disk,
+        guid: rebuilt_guid,
         dev_path,
         report,
     } = &completed.outcome
@@ -406,9 +412,10 @@ pub(super) fn finish_online_rebuild_with_io_and_interval<W: std::io::Write>(
         return Err(CliExitError::error(format!("rebuild failed: {message}")).into());
     }
     let exit_class = classify_completed_job(&completed);
+    let member_display = ferraid_core::meta::format_member_display_opt(rebuilt_disk, *rebuilt_guid);
     let mut human = String::new();
     let _ = writeln!(human, "{}", job_heading("rebuild", &completed.terminal));
-    let _ = writeln!(human, "  member:    {rebuilt_disk} (now on {dev_path})");
+    let _ = writeln!(human, "  member:    {member_display} (now on {dev_path})");
     let _ = writeln!(human, "  rebuilt:   {}", human_bytes(bytes));
     if report.read_errors > 0 {
         let _ = writeln!(

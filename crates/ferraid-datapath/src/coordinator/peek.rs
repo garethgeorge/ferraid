@@ -22,7 +22,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use ferraid_core::array::{ArrayStats, DiskHealth};
 use ferraid_core::disk_ref::DiskRef;
-use ferraid_core::meta::{MemberRole, MemberState};
+use ferraid_core::meta::{Guid, MemberRole, MemberState};
 use ferraid_proto::status::{
     ArrayEvent, ArrayState, ArrayStatus, EventKind, FailureReason, LastSweepSummary, MemberStatus,
     MetadataStatus, PoolWarning, Severity,
@@ -203,17 +203,17 @@ impl TransitionTracker {
     /// `EventKind::IntentDegraded` into `peek` for newly degraded parity disks.
     pub(crate) fn sync_intent_degraded(
         &self,
-        parity_names: &[String],
+        parity_members: &[(String, Option<Guid>)],
         current_intent_gen: u64,
         is_degraded: impl Fn(usize) -> bool,
         peek: &PeekHandle,
     ) -> bool {
         let mut prev = self.last_intent_degraded.borrow_mut();
-        if prev.len() != parity_names.len() {
-            prev.resize(parity_names.len(), false);
+        if prev.len() != parity_members.len() {
+            prev.resize(parity_members.len(), false);
         }
         let mut changed = false;
-        for (j, name) in parity_names.iter().enumerate() {
+        for (j, (name, guid)) in parity_members.iter().enumerate() {
             let now_deg = is_degraded(j);
             if now_deg && !prev[j] {
                 changed = true;
@@ -221,6 +221,7 @@ impl TransitionTracker {
                     Severity::Error,
                     EventKind::IntentDegraded {
                         disk: name.clone(),
+                        guid: *guid,
                         detail:
                             "external intent log IO error; crash recovery will require full resync"
                                 .into(),
@@ -284,12 +285,12 @@ impl CoordState {
     /// for newly degraded parity disks.
     pub(super) fn sync_intent_degraded(&self) {
         let (doc, _) = self.config.current();
-        let parity_names: Vec<String> = doc
+        let parity_members: Vec<(String, Option<Guid>)> = doc
             .members_of(MemberRole::Parity)
-            .map(|m| m.label())
+            .map(|m| (m.label(), Some(m.part_uuid.as_guid())))
             .collect();
         self.transitions.sync_intent_degraded(
-            &parity_names,
+            &parity_members,
             self.core.intent_degraded_gen(),
             |j| self.core.parity_intent_degraded(j),
             &self.peek,
@@ -761,6 +762,7 @@ mod tests {
                 Severity::Info,
                 EventKind::FailurePersisted {
                     disk: format!("d{i}"),
+                    guid: None,
                     seqno: i as u64,
                 },
             );
@@ -775,6 +777,7 @@ mod tests {
             evs[0].kind,
             EventKind::FailurePersisted {
                 disk: "d40".into(),
+                guid: None,
                 seqno: 40,
             }
         );
@@ -782,6 +785,7 @@ mod tests {
             evs[EVENT_RING_CAP - 1].kind,
             EventKind::FailurePersisted {
                 disk: format!("d{}", EVENT_RING_CAP + 39),
+                guid: None,
                 seqno: (EVENT_RING_CAP + 39) as u64,
             }
         );
@@ -797,6 +801,8 @@ mod tests {
             Severity::Info,
             EventKind::JobFinished {
                 op: OpKind::Scrub,
+                disk: None,
+                guid: None,
                 error: None,
                 aborted: false,
             },
@@ -843,7 +849,7 @@ mod tests {
         assert!(tracker.sync_array_state(false, [DiskHealth::Failed, DiskHealth::Healthy], &peek));
 
         // Intent degraded edge: emits once on false -> true transition.
-        let names = vec!["p0".to_string(), "p1".to_string()];
+        let names = vec![("p0".to_string(), None), ("p1".to_string(), None)];
         assert!(tracker.sync_intent_degraded(&names, 1, |j| j == 1, &peek));
         assert!(!tracker.sync_intent_degraded(&names, 1, |j| j == 1, &peek));
         assert!(!tracker.intent_degraded_gen_changed(1));

@@ -333,6 +333,7 @@ impl CoordState {
             Severity::Warn,
             EventKind::DiskFailed {
                 disk: member_name,
+                guid: Some(guid),
                 reason: FailureReason::AdminFail,
                 error: None,
             },
@@ -748,8 +749,14 @@ impl CoordState {
         let total = self.boot.parity_cover;
         job.publish_snapshot(kind.empty_snapshot(total));
         self.publish_snapshot();
-        self.peek
-            .emit_event(Severity::Info, EventKind::JobStarted { op });
+        self.peek.emit_event(
+            Severity::Info,
+            EventKind::JobStarted {
+                op,
+                disk: None,
+                guid: None,
+            },
+        );
         let _ = done.send(Ok(JobHandle::new(op, self.boot.boot_id, job_id)));
 
         let state = Rc::clone(self);
@@ -1097,11 +1104,11 @@ impl CoordState {
             if target.is_empty() {
                 return Ok(None);
             }
-            let named: Vec<String> = doc
+            let named: Vec<(String, Guid)> = doc
                 .members
                 .iter()
                 .filter(|m| target.contains(&m.part_uuid.as_guid()))
-                .map(|m| m.label())
+                .map(|m| (m.label(), m.part_uuid.as_guid()))
                 .collect();
             let res = self
                 .commit_config_locked(&mut guard, |m| {
@@ -1119,18 +1126,19 @@ impl CoordState {
         self.publish_snapshot();
         match res {
             Ok(seqno) => {
-                for disk in &named {
+                for (disk, guid) in &named {
                     self.peek.emit_event(
                         Severity::Info,
                         EventKind::FailurePersisted {
                             disk: disk.clone(),
+                            guid: Some(*guid),
                             seqno,
                         },
                     );
                 }
-                Ok(Some((named, seqno)))
+                Ok(Some((named.into_iter().map(|(d, _)| d).collect(), seqno)))
             }
-            Err(e) => Err((named, e)),
+            Err(e) => Err((named.into_iter().map(|(d, _)| d).collect(), e)),
         }
     }
 
@@ -1155,6 +1163,7 @@ impl CoordState {
                 Severity::Error,
                 EventKind::DiskFailed {
                     disk: m.label(),
+                    guid: Some(m.guid),
                     reason: FailureReason::IoError,
                     error: err_str,
                 },
