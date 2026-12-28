@@ -1020,6 +1020,19 @@ fn build_boot_member_inits(
     })
 }
 
+fn aligned_vdev_size_or_warn(label: &str, raw_size: u64, vdev_align: u32) -> (u64, Option<String>) {
+    debug_assert!(vdev_align.is_power_of_two());
+    let size_bytes = ferraid_core::layout::align_down(raw_size, u64::from(vdev_align));
+    let warning = (size_bytes < raw_size).then(|| {
+        format!(
+            "vdev {label}: hiding {} trailing unaligned byte(s) \
+             (raw={raw_size}, exposed={size_bytes}, io_align={vdev_align})",
+            raw_size - size_bytes
+        )
+    });
+    (size_bytes, warning)
+}
+
 /// Assemble the pool across GPT Partition 2 and host `config.img` replicas,
 /// wrap every member and intent log in [`MeteredUringDev`] sharing one
 /// `Arc<AtomicDiskTelemetry>` per physical disk, and build the live [`Core`],
@@ -1258,12 +1271,18 @@ pub(super) fn assemble_core(
         .iter()
         .enumerate()
         .map(|(i, md)| {
+            let label = md.member.label();
             let vdev_align = core.vdev_io_align(i).unwrap_or(512);
+            let (size_bytes, trunc_warn) =
+                aligned_vdev_size_or_warn(&label, vdev_sizes[i], vdev_align);
+            if let Some(msg) = trunc_warn {
+                log::warn!("{msg}");
+            }
             VdevSpec {
                 dref: DiskRef::Data(i as u32),
-                label: md.member.label(),
+                label,
                 guid: md.member.part_uuid.as_guid(),
-                size_bytes: ferraid_core::layout::align_down(vdev_sizes[i], u64::from(vdev_align)),
+                size_bytes,
                 io_align: vdev_align,
             }
         })
@@ -1584,6 +1603,23 @@ fn drive_to_completion_with_doorbell<T: 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aligned_vdev_size_or_warn_reports_hidden_unaligned_tail() {
+        assert_eq!(
+            aligned_vdev_size_or_warn("data-0", 8192, 4096),
+            (8192, None)
+        );
+
+        let (exposed, warn) = aligned_vdev_size_or_warn("data-0", 8192 + 512, 4096);
+        assert_eq!(exposed, 8192);
+        let msg = warn.expect("unaligned tail must emit warning");
+        assert!(msg.contains("data-0"), "got: {msg}");
+        assert!(msg.contains("512"), "got: {msg}");
+        assert!(msg.contains("8704"), "got: {msg}");
+        assert!(msg.contains("8192"), "got: {msg}");
+        assert!(msg.contains("4096"), "got: {msg}");
+    }
 
     #[test]
     fn generate_boot_id_returns_distinct_nonzero_random_values() {

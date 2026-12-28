@@ -1,14 +1,14 @@
 [Unit]
 Description=Ferraid storage pool %i
 Documentation=man:ferraid(8)
-After=local-fs-pre.target systemd-udev-settle.service
-Before=local-fs.target
+After=local-fs.target systemd-udev-settle.service
 StartLimitIntervalSec=60
 StartLimitBurst=5
 
 [Service]
 Type=notify
 NotifyAccess=main
+EnvironmentFile=-/etc/default/ferraid
 ExecStart=/usr/bin/ferraid serve %i
 RuntimeDirectory=ferraid
 RuntimeDirectoryPreserve=yes

@@ -754,6 +754,28 @@ pub fn has_sysfs_holders(path: &Path) -> bool {
     !read_sysfs_holders_in(Path::new("/sys"), maj, min).is_empty()
 }
 
+/// Collect sorted, deduplicated sysfs consumer names under
+/// `<sysfs_root>/dev/block/<maj>:<min>/holders/` across `(major, minor)` and
+/// all related block devices (parent whole disk and child partitions).
+pub(crate) fn sysfs_holders_in(sysfs_root: &Path, major: u32, minor: u32) -> Vec<String> {
+    let mut holders = BTreeSet::new();
+    for (r_maj, r_min) in collect_related_block_devs_in(sysfs_root, major, minor) {
+        holders.extend(read_sysfs_holders_in(sysfs_root, r_maj, r_min));
+    }
+    holders.into_iter().collect()
+}
+
+/// Collect sorted, deduplicated sysfs holder names (e.g. `dm-0`, `md0`) for
+/// `path` and any related block devices (parent whole disk or child
+/// partitions, such as `/dev/ublkbNp1`). Returns an empty `Vec` for non-block
+/// or missing paths.
+pub fn sysfs_holders(path: &Path) -> Vec<String> {
+    let Some((_, maj, min)) = stat_block_device(path) else {
+        return Vec::new();
+    };
+    sysfs_holders_in(Path::new("/sys"), maj, min)
+}
+
 fn is_safe_single_filename(name: &str) -> bool {
     !name.is_empty()
         && name != "."
@@ -1504,5 +1526,38 @@ mod tests {
 
         assert!(!has_sysfs_holders(&img));
         assert!(!has_sysfs_holders(&missing));
+        assert!(sysfs_holders(&img).is_empty());
+        assert!(sysfs_holders(&missing).is_empty());
+    }
+
+    #[test]
+    fn sysfs_holders_in_collects_and_deduplicates_whole_disk_and_child_partition_holders() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys_root = dir.path().join("sys");
+        let whole = sys_root.join("dev/block/259:0");
+        let part_child = whole.join("ublkb0p1");
+        let part_dev = sys_root.join("dev/block/259:1");
+
+        fs::create_dir_all(whole.join("holders")).unwrap();
+        fs::create_dir_all(&part_child).unwrap();
+        fs::create_dir_all(part_dev.join("holders")).unwrap();
+
+        fs::write(part_child.join("partition"), "1\n").unwrap();
+        fs::write(part_child.join("dev"), "259:1\n").unwrap();
+
+        assert!(sysfs_holders_in(&sys_root, 259, 0).is_empty());
+
+        // Holder on child partition only (e.g. LUKS on /dev/ublkb0p1).
+        fs::write(part_dev.join("holders/dm-2"), b"").unwrap();
+        assert_eq!(sysfs_holders_in(&sys_root, 259, 0), vec!["dm-2"]);
+
+        // Holders on both whole disk and child partition are sorted and deduplicated.
+        fs::write(whole.join("holders/md0"), b"").unwrap();
+        fs::write(whole.join("holders/dm-0"), b"").unwrap();
+        fs::write(part_dev.join("holders/dm-0"), b"").unwrap();
+        assert_eq!(
+            sysfs_holders_in(&sys_root, 259, 0),
+            vec!["dm-0", "dm-2", "md0"]
+        );
     }
 }

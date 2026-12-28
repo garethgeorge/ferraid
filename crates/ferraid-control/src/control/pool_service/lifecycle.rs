@@ -24,6 +24,7 @@ use crate::control::systemd::{
 use ferraid_datapath::coordinator::{
     self, BootWaitEvent, CoordHandle, CoordRpcError, ExecuteOutcome, PeekHandle, StartOptions,
 };
+use ferraid_datapath::disk::device::sysfs_holders;
 use ferraid_datapath::disk::fs_atomic::mon_group_gid;
 use ferraid_datapath::disk::host_config::{
     lookup_host_pool, matches_pool_selector, resolve_host_config_dir,
@@ -284,6 +285,32 @@ pub fn build_status_info(peek: &PeekHandle) -> StatusInfo {
     }
 }
 
+/// Check vdevs for active stacked block holders (e.g. dm-crypt/LUKS, LVM, md)
+/// and format an actionable conflict message if any are held.
+fn check_vdev_holders_conflict<F>(vdevs: &[(&str, &str)], mut lookup_holders: F) -> Option<String>
+where
+    F: FnMut(&Path) -> Vec<String>,
+{
+    let held: Vec<String> = vdevs
+        .iter()
+        .filter_map(|&(label, bdev_path)| {
+            if bdev_path.is_empty() {
+                return None;
+            }
+            let holders = lookup_holders(Path::new(bdev_path));
+            (!holders.is_empty()).then(|| format!("{label} ({})", holders.join(", ")))
+        })
+        .collect();
+    if held.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "refusing to stop: active block holders on {} — close stacked layers \
+         (e.g. LUKS/LVM/dm/md) or pass --force",
+        held.join("; ")
+    ))
+}
+
 fn map_coord_rpc_err(err: CoordRpcError) -> RpcResponse {
     match err {
         CoordRpcError::Conflict(reason) => RpcResponse::Conflict(reason),
@@ -363,6 +390,17 @@ impl IpcHandler for PoolIpcHandler {
                         return HandlerAction::Reply(RpcResponse::Conflict(
                             ConflictReason::MountedVdevs { vdevs: mounted },
                         ));
+                    }
+                    let vdev_refs: Vec<(&str, &str)> = snap
+                        .vdevs
+                        .iter()
+                        .map(|v| (v.label.as_str(), v.bdev_path.as_str()))
+                        .collect();
+                    if let Some(message) = check_vdev_holders_conflict(&vdev_refs, sysfs_holders) {
+                        return HandlerAction::Reply(RpcResponse::Error {
+                            code: RpcErrorCode::Conflict,
+                            message,
+                        });
                     }
                 }
                 self.stopping.store(true, Ordering::Release);
@@ -1374,8 +1412,30 @@ pub fn cmd_udev_link(devname: &str, run_dir: Option<&Path>) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::format_systemctl_start_error;
+    use super::{check_vdev_holders_conflict, format_systemctl_start_error};
     use ferraid_core::meta::{Guid, PoolGuid};
+
+    #[test]
+    fn check_vdev_holders_conflict_formats_held_vdevs_and_skips_empty_paths() {
+        let vdevs = [
+            ("data-0", ""),
+            ("data-1", "/dev/ublkb1"),
+            ("data-2", "/dev/ublkb2"),
+        ];
+
+        assert!(check_vdev_holders_conflict(&vdevs, |_| Vec::new()).is_none());
+
+        let msg = check_vdev_holders_conflict(&vdevs, |p| match p.to_str() {
+            Some("/dev/ublkb1") => vec!["dm-0".into()],
+            Some("/dev/ublkb2") => vec!["dm-1".into(), "md0".into()],
+            _ => panic!("empty bdev_path must be skipped, got {}", p.display()),
+        })
+        .expect("held vdevs must produce conflict message");
+        assert!(msg.contains("data-1 (dm-0)"), "got: {msg}");
+        assert!(msg.contains("data-2 (dm-1, md0)"), "got: {msg}");
+        assert!(msg.contains("LUKS/LVM"), "got: {msg}");
+        assert!(msg.contains("--force"), "got: {msg}");
+    }
 
     #[test]
     fn format_systemctl_start_error_gives_actionable_hint_on_exit_code_5() {

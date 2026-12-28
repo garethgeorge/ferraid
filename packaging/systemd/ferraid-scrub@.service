@@ -5,7 +5,6 @@ After=local-fs.target
 
 [Service]
 Type=oneshot
-Nice=19
-IOSchedulingClass=idle
+# Background I/O pacing runs inside ferraid-coord (not this CLI client).
 EnvironmentFile=-/etc/default/ferraid
 ExecStart=/usr/bin/ferraid scrub --verify-only %i

@@ -150,9 +150,10 @@ pub(crate) enum PlannedMemberLayout {
 /// Compute effective usable bytes for a [`ZeroTouchMember`].
 ///
 /// Only `MemberRole::Parity` is rounded down to `io_align` (matching
-/// `ArrayMeta::validate`); `MemberRole::Data` keeps its exact partition size
-/// so adopting an existing filesystem under `io_align > 4096` never silently
-/// truncates tail sectors (parity zero-extends up to `parity_cover`).
+/// `ArrayMeta::validate`). `MemberRole::Data` records the exact partition size
+/// in metadata (parity zero-extends up to `parity_cover`), while boot-time ublk
+/// vdev attachment exposes `align_down(usable_bytes, meta.io_align)` and logs a
+/// warning if any unaligned tail bytes are hidden.
 fn zero_touch_usable_bytes(raw: u64, role: MemberRole, io_align: u64) -> Result<u64> {
     let aligned = if role == MemberRole::Parity {
         raw - (raw % io_align)

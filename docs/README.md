@@ -52,6 +52,14 @@ Start with the minimal set of docs relevant to your change:
   2. [invariants.md](invariants.md) (when checking whether a finding violates a load-bearing invariant)
   3. [reusable-components.md](reusable-components.md) (to keep fixes minimal via existing helpers)
 
+## Persistent `/etc/fstab` Mounts
+
+Because [`packaging/systemd/ferraid@.service`](../packaging/systemd/ferraid@.service) defaults to `After=local-fs.target systemd-udev-settle.service`, `/etc/fstab` entries for ferraid vdevs require explicit systemd mount dependencies (see [contracts.md](contracts.md) and [README.md](../README.md)):
+
+```text
+/dev/disk/by-ferraid/<pool>/<member> /mnt/<member> xfs defaults,x-systemd.requires=ferraid@<guid>.service,x-systemd.after=ferraid@<guid>.service,nofail 0 2
+```
+
 ## Maintenance Rules
 
 1. **Strictly as-built.** Document only behavior implemented in the current repository. Do not add speculative design proposals, roadmaps, or unimplemented RFCs to `docs/` — future agents must be able to trust every statement here as current reality.

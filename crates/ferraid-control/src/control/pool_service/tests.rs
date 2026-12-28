@@ -1421,6 +1421,29 @@ fn down_pool_covers_fake_uds_outcomes_and_not_running_paths() {
     assert_eq!(classify_error(&err).exit_class, ExitClass::Conflict);
     srv.shutdown().unwrap();
 
+    // 3b. RpcResponse::Error { Conflict } (e.g. stacked block holders) -> Conflict exit class.
+    let srv = ipc::serve_fn(&admin_sock, |req| match req {
+        RpcRequest::Ping => RpcResponse::Pong,
+        RpcRequest::Stop { .. } => RpcResponse::Error {
+            code: RpcErrorCode::Conflict,
+            message: "refusing to stop: active block holders on data-0 (dm-0)".into(),
+        },
+        _ => RpcResponse::Pong,
+    })
+    .unwrap();
+    let holder_err = down_pool(
+        "downpool",
+        false,
+        2,
+        Some(&run_dir),
+        Some(&host_dir),
+        None,
+        |_, _| {},
+    )
+    .unwrap_err();
+    assert_eq!(classify_error(&holder_err).exit_class, ExitClass::Conflict);
+    srv.shutdown().unwrap();
+
     // 4. Error reply and unexpected Pong reply.
     let srv = ipc::serve_fn(&admin_sock, |req| match req {
         RpcRequest::Ping => RpcResponse::Pong,

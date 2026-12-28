@@ -88,11 +88,14 @@ Installable unit and udev templates live in `packaging/`:
 
 - [`packaging/systemd/ferraid@.service`](packaging/systemd/ferraid@.service) —
   runs `/usr/bin/ferraid serve %i` (where `%i` is the canonical 128-bit pool
-  GUID: 32 hex chars or 36-char UUID) with `Type=notify`, `WatchdogSec=30s`,
-  and `KillMode=process`.
+  GUID: 32 hex chars or 36-char UUID) with `Type=notify`,
+  `After=local-fs.target systemd-udev-settle.service`,
+  `EnvironmentFile=-/etc/default/ferraid`, `WatchdogSec=30s`, and
+  `KillMode=process`.
 - [`packaging/systemd/ferraid-scrub@.service`](packaging/systemd/ferraid-scrub@.service)
   & [`ferraid-scrub@.timer`](packaging/systemd/ferraid-scrub@.timer) — monthly
-  low-priority `ferraid scrub --verify-only %i`.
+  `ferraid scrub --verify-only %i` (loads `/etc/default/ferraid`; background
+  I/O pacing runs inside `ferraid-coord`, not this CLI client).
 - [`packaging/systemd/ferraid-notify.service`](packaging/systemd/ferraid-notify.service)
   & [`ferraid-notify.timer`](packaging/systemd/ferraid-notify.timer) — 5-minute
   health monitor executing `FERRAID_NOTIFY_CMD` (`/etc/default/ferraid`) on
@@ -230,6 +233,15 @@ mkfs.xfs /dev/disk/by-ferraid/tank/data-1
 mount /dev/disk/by-ferraid/tank/data-1 /mnt/data-1
 ```
 
+Because `ferraid@.service` orders `After=local-fs.target systemd-udev-settle.service`
+(and loads optional environment overrides from `/etc/default/ferraid`), any
+`/etc/fstab` entry for a ferraid vdev must include explicit systemd ordering
+options so boot waits for the pool unit rather than racing `local-fs.target`:
+
+```text
+/dev/disk/by-ferraid/tank/data-0 /mnt/data-0 xfs defaults,x-systemd.requires=ferraid@<guid>.service,x-systemd.after=ferraid@<guid>.service,nofail 0 2
+```
+
 To stop cleanly, unmount guest filesystems first and run `down`:
 
 ```sh
@@ -237,8 +249,9 @@ umount /mnt/data-0 /mnt/data-1
 ferraid down tank
 ```
 
-`down` is mount-aware and exits `3` if any vdev is still mounted. Pass
-`--force` to override mounted checks or clean up orphaned quiesced `ublk`
+`down` is mount- and holder-aware: it exits `3` if any vdev is still mounted
+or has active stacked block holders (such as dm-crypt/LUKS, LVM, or md). Pass
+`--force` to override mount/holder checks or clean up orphaned quiesced `ublk`
 devices after a crash loop (still guarded by `pool.lock`).
 
 ---
@@ -390,7 +403,7 @@ mount -o ro /dev/disk/by-id/ata-DATA_A-part1 /mnt/inspect
 | `ferraid pool recover <pool> [--accept-replica <target>]` | offline | Repair lagging / forked `ConfigMirror` state |
 | `ferraid up <pool> [--foreground]` | lifecycle | Start a pool via `ferraid@.service` or in-process |
 | `ferraid serve <pool_guid>` | daemon | Systemd template unit worker (canonical 32-hex / UUID GUID) |
-| `ferraid down <pool> [--force]` | lifecycle | Mount-aware phased stop (exits `3` if mounted unless `--force`) |
+| `ferraid down <pool> [--force]` | lifecycle | Mount- and holder-aware phased stop (exits `3` if mounted or held unless `--force`) |
 | `ferraid status [pool] [--all] [--scan-disks]` | read-only | One-shot status snapshot (alias `st`; `--format prometheus` for OpenMetrics; exits `0`/`1`/`2`/`3`) |
 | `ferraid top [pool] [--interval N]` | interactive | Live `ratatui` dashboard (graphs, latency, events, jobs) |
 | `ferraid events [pool] [--follow]` | read-only | Show or tail the pool's bounded event ring |
