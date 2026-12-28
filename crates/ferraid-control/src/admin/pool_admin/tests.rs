@@ -1,4 +1,4 @@
-use super::grow::allocate_data_slots;
+use super::grow::{allocate_data_slots, push_clear_data_impacts, validate_add_flags};
 use super::remove::remove_disk_inner_with_wiper;
 use super::*;
 use crate::admin::pool_create::{
@@ -74,9 +74,13 @@ fn make_disks(dir: &Path, names: &[&str], len: u64) -> Vec<PathBuf> {
 }
 
 #[test]
-fn remove_parity_marks_remaining_parity_all_dirty() {
+fn remove_parity_keeps_remaining_parity_clean_and_failed_data_marks_dirty() {
+    use crate::admin::op::{LocalPoolTarget, OfflineOp};
+    use ferraid_proto::rpc::PlanImpact;
+
     let dir = tempdir();
     let pools_dir = dir.path().join("pools");
+    let run_dir = dir.path().join("run");
     let [d0, d1, p0, p1]: [PathBuf; 4] = make_disks(
         dir.path(),
         &["d0.img", "d1.img", "p0.img", "p1.img"],
@@ -117,20 +121,38 @@ fn remove_parity_marks_remaining_parity_all_dirty() {
     }
 
     let scan = ScanConfig::only_dir(dir.path());
-    let rep = remove_disk_with_wipe(
-        "tank",
-        &scan,
-        "parity-1",
-        true,
-        &RemoveOptions {
-            host_config_dir: Some(pools_dir),
-            intent_log_dir: None,
-            run_dir: Some(dir.path().join("run")),
+    let rm_opts = RemoveOptions {
+        host_config_dir: Some(pools_dir.clone()),
+        intent_log_dir: None,
+        run_dir: Some(run_dir.clone()),
+    };
+    let rm_parity_op = RemoveDiskOp {
+        target: LocalPoolTarget {
+            pool: "tank",
+            scan: &scan,
+            host_config_dir: Some(&pools_dir),
+            run_dir: Some(&run_dir),
         },
-    )
-    .unwrap();
+        spec: "parity-1",
+        wipe: true,
+        opts: &rm_opts,
+    };
+    let rm_parity_plan = rm_parity_op.preview().unwrap();
+    assert!(
+        !rm_parity_plan
+            .impacts
+            .iter()
+            .any(|i| matches!(i, PlanImpact::FullParityResync { .. })),
+        "parity removal preview must omit FullParityResync: {:?}",
+        rm_parity_plan.impacts
+    );
+
+    let rep = rm_parity_op.apply(Some(&rm_parity_plan)).unwrap();
     assert_eq!(rep.removed.label(), "parity-1");
-    assert!(rep.parity_resync);
+    assert!(
+        !rep.parity_resync,
+        "parity removal must not trigger parity resync"
+    );
     assert_eq!(rep.config_placement, ConfigPlacement::OnDisk);
 
     // Verify parity-1 Partition 2 ConfigPage slots were wiped cleanly.
@@ -141,7 +163,55 @@ fn remove_parity_marks_remaining_parity_all_dirty() {
         [SlotInspectStatus::Blank, SlotInspectStatus::Blank]
     );
 
-    // Verify remaining parity-0 intent log is ALL-DIRTY.
+    // Verify remaining parity-0 intent log stays CLEAN (0 dirty regions).
+    {
+        let idev = FileDev::open(&p0_ipath, false).unwrap();
+        let intent = smol::block_on(open_parity_intent(
+            idev,
+            *created.array_guid.as_bytes(),
+            None,
+        ))
+        .unwrap()
+        .expect("valid intent");
+        assert!(intent.was_clean_shutdown());
+        assert!(intent.dirty_regions().is_empty());
+    }
+
+    // Removing a failed data member MUST still emit FullParityResync and mark parity-0 ALL-DIRTY.
+    {
+        let mut lp = open_pool_in("tank", &scan, Some(&pools_dir)).unwrap();
+        sync_and_commit_offline_update(&mut lp, None, Vec::new(), "mark data-1 failed", |m| {
+            for mm in &mut m.members {
+                if mm.label() == "data-1" {
+                    mm.state = MemberState::Failed;
+                }
+            }
+        })
+        .unwrap();
+    }
+    let rm_data_op = RemoveDiskOp {
+        target: LocalPoolTarget {
+            pool: "tank",
+            scan: &scan,
+            host_config_dir: Some(&pools_dir),
+            run_dir: Some(&run_dir),
+        },
+        spec: "data-1",
+        wipe: false,
+        opts: &rm_opts,
+    };
+    let rm_data_plan = rm_data_op.preview().unwrap();
+    assert!(
+        rm_data_plan
+            .impacts
+            .iter()
+            .any(|i| matches!(i, PlanImpact::FullParityResync { bytes } if *bytes > 0)),
+        "failed data removal preview must include FullParityResync: {:?}",
+        rm_data_plan.impacts
+    );
+    let rep_data = rm_data_op.apply(Some(&rm_data_plan)).unwrap();
+    assert_eq!(rep_data.removed.label(), "data-1");
+    assert!(rep_data.parity_resync);
     let idev = FileDev::open(&p0_ipath, false).unwrap();
     let intent = smol::block_on(open_parity_intent(
         idev,
@@ -529,6 +599,7 @@ fn gpt_add_adopt_is_zero_touch_fresh_joins_p2_and_host_remove_cleans_intent() {
         &AddOptions {
             data_init: DataInitMode::Adopt,
             force: false,
+            allow_parity_invalidation: true,
             host_config_dir: Some(pools_dir.clone()),
             intent_log_dir: None,
             run_dir: Some(run_dir.clone()),
@@ -771,6 +842,7 @@ fn host_placement_add_data_disks_adopt_fresh_and_raw_refusal() {
         &AddOptions {
             data_init: DataInitMode::Adopt,
             force: false,
+            allow_parity_invalidation: true,
             host_config_dir: Some(pools_dir.clone()),
             intent_log_dir: None,
             run_dir: Some(run_dir.clone()),
@@ -828,6 +900,7 @@ fn host_placement_add_data_disks_adopt_fresh_and_raw_refusal() {
         &AddOptions {
             data_init: DataInitMode::Adopt,
             force: false,
+            allow_parity_invalidation: true,
             host_config_dir: Some(pools_dir.clone()),
             intent_log_dir: None,
             run_dir: Some(run_dir),
@@ -898,6 +971,7 @@ fn host_add_data_disks_refuses_undersized_parity() {
         &AddOptions {
             data_init: DataInitMode::Adopt,
             force: false,
+            allow_parity_invalidation: true,
             host_config_dir: Some(pools_dir.clone()),
             intent_log_dir: None,
             run_dir: Some(dir.path().join("run")),
@@ -2955,6 +3029,7 @@ fn add_data_disks_force_refuses_active_members_on_host_and_on_disk_placement() {
             data_init: DataInitMode::Fresh,
             clear_mode: DataClearMode::Resync,
             force: true,
+            allow_parity_invalidation: false,
             host_config_dir: Some(pools_dir.clone()),
             intent_log_dir: None,
             run_dir: Some(run_dir.clone()),
@@ -4096,4 +4171,242 @@ fn plain_recover_requires_allow_missing_disks_when_ok_member_missing() {
     )
     .expect("plain recover with allow_missing_disks=true must succeed");
     assert_eq!(rep.new_seqno, 2);
+}
+
+#[test]
+fn disk_add_non_blank_warns_destructive_and_adopt_requires_parity_invalidation_guard() {
+    use crate::admin::op::{LocalPoolTarget, OfflineOp};
+    use ferraid_datapath::disk::planner::PlanError;
+    use ferraid_proto::rpc::PlanImpact;
+
+    let dir = tempdir();
+    let pools_dir = dir.path().join("pools");
+    let run_dir = dir.path().join("run");
+    let d0 = dir.path().join("d0.img");
+    let p0 = dir.path().join("p0.img");
+    let d_gpt = dir.path().join("d_gpt.img");
+    make_disk(&d0, DISK_LEN);
+    make_disk(&p0, DISK_LEN + (4 << 20));
+    make_gpt_disk(&d_gpt, DISK_LEN, "existing-gpt");
+    stamp_xfs_magic(&d_gpt, 1 << 20, &[0x6B; 16]);
+    let d_gpt_sha_before: [u8; 32] = Sha256::digest(std::fs::read(&d_gpt).unwrap()).into();
+
+    let created = create_pool_in(
+        "safegrow",
+        std::slice::from_ref(&d0),
+        std::slice::from_ref(&p0),
+        ConfigPlacement::OnDisk,
+        DataInitMode::Fresh,
+        &pools_dir,
+    );
+    let p0_guid = created
+        .disks
+        .iter()
+        .find(|d| d.label == "parity-0")
+        .unwrap()
+        .guid;
+    mark_intent_clean(&pools_dir, created.array_guid, p0_guid);
+
+    let scan = ScanConfig::only_dir(dir.path());
+    let target = LocalPoolTarget {
+        pool: "safegrow",
+        scan: &scan,
+        host_config_dir: Some(&pools_dir),
+        run_dir: Some(&run_dir),
+    };
+
+    // 1. Unflagged `disk add --data` on a populated GPT+XFS disk MUST emit
+    //    ForeignSignature (including inner XFS in GPT part 1) + DestroysData +
+    //    required.force = true, and NEVER AdoptsExistingData!
+    let unflagged_opts = AddOptions {
+        host_config_dir: Some(pools_dir.clone()),
+        run_dir: Some(run_dir.clone()),
+        ..Default::default()
+    };
+    let unflagged_op = AddDisksOp {
+        target,
+        new_data: std::slice::from_ref(&d_gpt),
+        new_parity: &[],
+        opts: &unflagged_opts,
+        on_clear_progress: None,
+    };
+    let unflagged_plan = unflagged_op.preview().unwrap();
+    assert!(unflagged_plan.required_confirmations.force);
+    assert!(!unflagged_plan.required_confirmations.adopt);
+    assert!(
+        unflagged_plan
+            .impacts
+            .iter()
+            .any(|i| matches!(i, PlanImpact::DestroysData { .. })),
+        "unflagged disk add on non-blank disk must emit DestroysData: {:?}",
+        unflagged_plan.impacts
+    );
+    assert!(
+        unflagged_plan.impacts.iter().any(|i| matches!(
+            i,
+            PlanImpact::ForeignSignature { signature, .. }
+                if signature.contains("Xfs filesystem in GPT part 1")
+        )),
+        "unflagged disk add must name inner GPT XFS signature: {:?}",
+        unflagged_plan.impacts
+    );
+    assert!(
+        !unflagged_plan
+            .impacts
+            .iter()
+            .any(|i| matches!(i, PlanImpact::AdoptsExistingData { .. })),
+        "unflagged disk add must NOT suggest adoption: {:?}",
+        unflagged_plan.impacts
+    );
+
+    // 2. `disk add --data --keep-existing-data` WITHOUT `--allow-parity-invalidation`:
+    //    preview requires both flags; apply(None) and apply(Some(&plan)) fail with
+    //    typed MissingConfirmation without modifying disk or parity intent log.
+    let adopt_unconfirmed_opts = AddOptions {
+        data_init: DataInitMode::Adopt,
+        allow_parity_invalidation: false,
+        host_config_dir: Some(pools_dir.clone()),
+        run_dir: Some(run_dir.clone()),
+        ..Default::default()
+    };
+    let adopt_unconfirmed_op = AddDisksOp {
+        target,
+        new_data: std::slice::from_ref(&d_gpt),
+        new_parity: &[],
+        opts: &adopt_unconfirmed_opts,
+        on_clear_progress: None,
+    };
+    let adopt_plan = adopt_unconfirmed_op.preview().unwrap();
+    assert!(adopt_plan.required_confirmations.adopt);
+    assert!(adopt_plan.required_confirmations.allow_parity_invalidation);
+    assert!(!adopt_plan.required_confirmations.force);
+    assert!(
+        adopt_plan.impacts.iter().any(
+            |i| matches!(i, PlanImpact::AdoptsExistingData { fstype: Some(fs), .. } if fs == "xfs")
+        ),
+        "expected xfs fstype from GPT part 1 in AdoptsExistingData: {:?}",
+        adopt_plan.impacts
+    );
+    for res in [
+        adopt_unconfirmed_op.apply(None),
+        adopt_unconfirmed_op.apply(Some(&adopt_plan)),
+    ] {
+        let err = res
+            .err()
+            .expect("missing --allow-parity-invalidation must fail");
+        assert!(
+            matches!(
+                err.downcast_ref::<PlanError>(),
+                Some(PlanError::MissingConfirmation(msg))
+                    if msg.contains("--allow-parity-invalidation")
+            ),
+            "expected MissingConfirmation, got: {err:#}"
+        );
+    }
+    // Disk and clean parity intent log must remain completely untouched.
+    assert_eq!(
+        Sha256::digest(std::fs::read(&d_gpt).unwrap()).as_slice(),
+        &d_gpt_sha_before
+    );
+    let p0_ipath = pool_intent_path(&pools_dir, &created.array_guid.to_hex(), &p0_guid.to_hex());
+    {
+        let log = smol::block_on(open_parity_intent(
+            FileDev::open(&p0_ipath, false).unwrap(),
+            *created.array_guid.as_bytes(),
+            None,
+        ))
+        .unwrap()
+        .unwrap();
+        assert!(log.was_clean_shutdown());
+        assert!(log.dirty_regions().is_empty());
+    }
+
+    // 3. `validate_add_flags` rejects incompatible `--allow-parity-invalidation` combos.
+    let one_data = vec![PathBuf::from("/dev/null")];
+    let one_parity = vec![PathBuf::from("/dev/zero")];
+    for bad in [
+        // Standalone without --keep-existing-data
+        AddOptions {
+            allow_parity_invalidation: true,
+            ..Default::default()
+        },
+        // With --force
+        AddOptions {
+            force: true,
+            allow_parity_invalidation: true,
+            ..Default::default()
+        },
+        // With --clear
+        AddOptions {
+            clear_mode: DataClearMode::Clear,
+            allow_parity_invalidation: true,
+            ..Default::default()
+        },
+        // With --precleared
+        AddOptions {
+            clear_mode: DataClearMode::Precleared,
+            allow_parity_invalidation: true,
+            ..Default::default()
+        },
+    ] {
+        assert!(
+            validate_add_flags(&one_data, &[], &bad).is_err(),
+            "expected validate_add_flags error for {bad:?}"
+        );
+    }
+    assert!(
+        validate_add_flags(
+            &[],
+            &one_parity,
+            &AddOptions {
+                data_init: DataInitMode::Adopt,
+                allow_parity_invalidation: true,
+                ..Default::default()
+            }
+        )
+        .is_err(),
+        "parity-only add must reject --keep-existing-data --allow-parity-invalidation"
+    );
+
+    // 4. `push_clear_data_impacts` emits explicit DestroysData + ZeroFillsDevice on
+    //    `--host-only-config` partition leaves (`is_partition == true`) while avoiding
+    //    duplicate DestroysData on whole disks (`is_partition == false`).
+    let mut part_impacts = Vec::new();
+    push_clear_data_impacts(&mut part_impacts, "/dev/sda1".into(), 4 << 30, true);
+    assert!(matches!(
+        part_impacts.as_slice(),
+        [
+            PlanImpact::DestroysData { device: d1, detail },
+            PlanImpact::ZeroFillsDevice { device: d2, bytes }
+        ] if d1 == "/dev/sda1" && d2 == "/dev/sda1" && *bytes == (4 << 30) && detail.contains("ALL EXISTING DATA WILL BE DESTROYED")
+    ));
+    let mut whole_impacts = Vec::new();
+    push_clear_data_impacts(&mut whole_impacts, "/dev/sda".into(), 4 << 30, false);
+    assert!(matches!(
+        whole_impacts.as_slice(),
+        [PlanImpact::ZeroFillsDevice { device, bytes }] if device == "/dev/sda" && *bytes == (4 << 30)
+    ));
+
+    // 5. Pairing `--keep-existing-data` + `--allow-parity-invalidation` succeeds.
+    let adopt_confirmed_opts = AddOptions {
+        data_init: DataInitMode::Adopt,
+        allow_parity_invalidation: true,
+        host_config_dir: Some(pools_dir.clone()),
+        run_dir: Some(run_dir.clone()),
+        ..Default::default()
+    };
+    let adopt_confirmed_op = AddDisksOp {
+        target,
+        new_data: std::slice::from_ref(&d_gpt),
+        new_parity: &[],
+        opts: &adopt_confirmed_opts,
+        on_clear_progress: None,
+    };
+    let rep = adopt_confirmed_op.apply(Some(&adopt_plan)).unwrap();
+    assert_eq!(rep.added[0].0, "data-1");
+    assert_eq!(rep.parity_resync_kind, AddParityResyncKind::Full);
+    assert_eq!(
+        Sha256::digest(std::fs::read(&d_gpt).unwrap()).as_slice(),
+        &d_gpt_sha_before
+    );
 }

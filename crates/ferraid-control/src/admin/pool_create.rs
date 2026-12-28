@@ -336,13 +336,15 @@ pub(crate) fn enforce_outcomes<'a>(
 }
 
 /// Shared target-disk inspection, policy assessment, and GPT layout planning
-/// called by both `CreatePoolOp` and `AddDisksOp` in `preview()` and `apply()`.
+/// called by both `CreatePoolOp` (`allow_adopt_preview = true`) and
+/// `AddDisksOp` (`allow_adopt_preview = false`) in `preview()` and `apply()`.
 pub(crate) fn plan_member_targets(
     targets: &[MemberTargetInput<'_>],
     config_placement: ConfigPlacement,
     data_init: DataInitMode,
     force: bool,
     pool_name: &str,
+    allow_adopt_preview: bool,
 ) -> Result<PlannedTargets> {
     ensure!(
         !(data_init == DataInitMode::Adopt && force),
@@ -378,10 +380,10 @@ pub(crate) fn plan_member_targets(
             .with_context(|| format!("inspect {rname} disk {} ({})", t.label, t.path.display()))?;
         max_logical_bs = max_logical_bs.max(u64::from(insp.identity.logical_bs));
 
-        let can_try_adopt_preview = !adopt_explicit
-            && !force
-            && !insp.summary.is_blank
-            && t.role == MemberRole::Data
+        let is_unflagged_non_blank_data =
+            !adopt_explicit && !force && !insp.summary.is_blank && t.role == MemberRole::Data;
+        let can_try_adopt_preview = allow_adopt_preview
+            && is_unflagged_non_blank_data
             && insp.summary.is_adoptable_existing();
 
         if !adopt_explicit && !can_try_adopt_preview && has_disk_config && t.backing.is_partition()
@@ -395,6 +397,16 @@ pub(crate) fn plan_member_targets(
             );
         }
 
+        let force_preview_assessment = || {
+            assess_target_policy(
+                &insp,
+                target_role,
+                PreflightOpts {
+                    adopt: false,
+                    force: true,
+                },
+            )
+        };
         let assessment = assess_target_policy(
             &insp,
             target_role,
@@ -404,8 +416,16 @@ pub(crate) fn plan_member_targets(
             },
         );
         let orig_outcome = assessment.outcome;
-        let mut target_impacts = assessment.impacts;
-        let mut target_required = assessment.required;
+        let (mut target_impacts, mut target_required) =
+            if !allow_adopt_preview && is_unflagged_non_blank_data {
+                // On `disk add --data` without `--keep-existing-data`, never suggest
+                // adoption in preview: always surface ForeignSignature impacts and
+                // require `--force` alongside `DestroysData`.
+                let fb = force_preview_assessment();
+                (fb.impacts, fb.required)
+            } else {
+                (assessment.impacts, assessment.required)
+            };
 
         let (layout, pushes_destroys) = if adopt_explicit {
             if orig_outcome.is_err() {
@@ -432,14 +452,7 @@ pub(crate) fn plan_member_targets(
                             t.path.display(),
                         );
                     }
-                    let fb = assess_target_policy(
-                        &insp,
-                        target_role,
-                        PreflightOpts {
-                            adopt: false,
-                            force: true,
-                        },
-                    );
+                    let fb = force_preview_assessment();
                     target_impacts = fb.impacts;
                     target_required = fb.required;
                     let l = plan_layout(t, false)
@@ -772,6 +785,7 @@ fn plan_create(op: &CreatePoolOp<'_>, targets: &[MemberTargetInput<'_>]) -> Resu
         op.opts.data_init,
         op.opts.force,
         op.name,
+        true,
     )?;
 
     let effective_io_align_u64 = if op.opts.io_align == 0 {
@@ -877,6 +891,7 @@ impl<'a> OfflineOp for CreatePoolOp<'a> {
         ConfirmFlags {
             adopt: self.opts.data_init == DataInitMode::Adopt,
             force: self.opts.force,
+            allow_parity_invalidation: false,
             confirm_pool: None,
         }
     }
@@ -1819,5 +1834,55 @@ mod tests {
             "pre-existing config.img must NEVER be unlinked on staging rollback"
         );
         assert_eq!(std::fs::read(&pre_cfg).unwrap(), sentinel);
+    }
+
+    #[test]
+    fn pool_create_unflagged_preview_preserves_adopt_preview_with_inner_gpt_fstype() {
+        let dir = tempdir();
+        let d0 = dir.path().join("d0.img");
+        let p0 = dir.path().join("p0.img");
+        let host_dir = dir.path().join("pools");
+        make_disk(&d0, DISK_LEN);
+        make_disk(&p0, DISK_LEN);
+        let first_lba = (1 << 20) / 512;
+        let last_lba = (5 << 20) / 512 - 1;
+        write_test_gpt_p1(&d0, DISK_LEN, first_lba, last_lba, 0, "existing-xfs");
+        stamp_xfs_magic(&d0, first_lba * 512, &[0x9A; 16]);
+
+        let opts = CreateOptions {
+            host_config_dir: Some(host_dir),
+            ..Default::default()
+        };
+        let plan = CreatePoolOp {
+            name: "adoptprev",
+            data: std::slice::from_ref(&d0),
+            parity: std::slice::from_ref(&p0),
+            region_size: REGION,
+            opts: &opts,
+        }
+        .preview()
+        .unwrap();
+        assert!(plan.required_confirmations.adopt);
+        assert!(!plan.required_confirmations.force);
+        assert!(!plan.required_confirmations.allow_parity_invalidation);
+        assert!(
+            plan.impacts.iter().any(|i| matches!(
+                i,
+                PlanImpact::AdoptsExistingData {
+                    device,
+                    fstype: Some(fs)
+                } if device == &d0.display().to_string() && fs == "xfs"
+            )),
+            "pool create unflagged preview must preserve AdoptsExistingData with inner GPT xfs: {:?}",
+            plan.impacts
+        );
+        assert!(
+            !plan.impacts.iter().any(|i| matches!(
+                i,
+                PlanImpact::DestroysData { device, .. } if device == &d0.display().to_string()
+            )),
+            "pool create adopt preview must not emit DestroysData on adoptable data disk: {:?}",
+            plan.impacts
+        );
     }
 }

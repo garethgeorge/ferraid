@@ -1299,10 +1299,9 @@ fn preflight_blocks_mounted_and_held_disks() {
         Some(&FsKind::Xfs)
     );
     assert!(
-        adopt_rep
-            .signatures
-            .iter()
-            .any(|s| matches!(s, ForeignSignature::Filesystem(f) if f.kind == FsKind::Xfs))
+        adopt_rep.signatures.iter().any(
+            |s| matches!(s, ForeignSignature::Filesystem { fs, .. } if fs.kind == FsKind::Xfs)
+        )
     );
     let force_rep = preflight_and_lock::<ReadOnly>(
         &loop_m_p1,

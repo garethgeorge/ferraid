@@ -34,8 +34,9 @@ pub struct RemoveOptions {
 pub struct RemoveReport {
     /// The removed member (as it stood in the config).
     pub removed: MemberMeta,
-    /// True when the removal changed N/P and all remaining parity was marked
-    /// dirty (the next start performs a full resync).
+    /// True when the removal invalidated surviving parity and marked remaining
+    /// parity logs dirty (the next start performs a full resync). False when
+    /// removing a parity member (P/Q/R equations are independent).
     pub parity_resync: bool,
     /// The committed config seqno.
     pub seqno: u64,
@@ -127,7 +128,7 @@ fn plan_remove(
             detail: "ferraid metadata on removed disk will be wiped".into(),
         });
     }
-    if parity_cover > 0 {
+    if target.role() != MemberRole::Parity && parity_cover > 0 {
         impacts.push(PlanImpact::FullParityResync {
             bytes: parity_cover,
         });
@@ -294,12 +295,16 @@ fn remove_disk_with_wiper(
         RemoveWipePlan::default()
     };
 
-    let parity_marked = mark_all_parity_dirty(
-        lp,
-        parity_cover,
-        Some(target.part_uuid.as_guid()),
-        op.opts.intent_log_dir.as_deref(),
-    )?;
+    let parity_marked = if target.role() == MemberRole::Parity {
+        0
+    } else {
+        mark_all_parity_dirty(
+            lp,
+            parity_cover,
+            Some(target.part_uuid.as_guid()),
+            op.opts.intent_log_dir.as_deref(),
+        )?
+    };
     let parity_resync = parity_marked > 0;
 
     let target_uuid = target.part_uuid;

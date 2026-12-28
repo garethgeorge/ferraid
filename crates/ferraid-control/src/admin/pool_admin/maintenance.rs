@@ -399,6 +399,7 @@ fn plan_wipe(
         required_confirmations: ConfirmFlags {
             adopt: false,
             force: !is_registered,
+            allow_parity_invalidation: false,
             confirm_pool: Some(confirm_pool.to_string()),
         },
     };
@@ -427,6 +428,7 @@ impl<'a> OfflineOp for WipeDisksOp<'a> {
         ConfirmFlags {
             adopt: false,
             force: self.force,
+            allow_parity_invalidation: false,
             confirm_pool: Some(self.confirm_pool.to_string()),
         }
     }

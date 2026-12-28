@@ -1265,6 +1265,7 @@ mod tests {
         let env: serde_json::Value = serde_json::from_slice(&json_buf).unwrap();
         assert_eq!(env["data"]["wiped"], false);
         assert_eq!(env["data"]["wipe_errors"].as_array().unwrap().len(), 0);
+        assert_eq!(env["data"]["parity_resync"], false);
 
         // Non-empty `wipe_errors` prints warning to stderr and serializes `wipe_errors` in JSON.
         let removed = ferraid_core::meta::MemberMeta::new_parity(
@@ -3464,6 +3465,173 @@ mod tests {
                 && up_msg.contains("--foreground"),
             "up without --foreground must refuse --scan-dir cleanly, got: {up_msg}"
         );
+    }
+
+    #[test]
+    fn disk_add_non_blank_preview_warns_red_and_adopt_requires_parity_invalidation_flag() {
+        use std::os::unix::fs::FileExt;
+
+        let dir = tempdir();
+        let run_dir = dir.path().join("run");
+        let host_dir = dir.path().join("var");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::create_dir_all(&host_dir).unwrap();
+
+        let d0 = dir.path().join("d0.img");
+        let p0 = dir.path().join("p0.img");
+        let d_existing = dir.path().join("d_existing.img");
+        make_disk(&d0, 12 << 20);
+        make_disk(&p0, 16 << 20);
+        make_disk(&d_existing, 12 << 20);
+        make_gpt_disk(&d_existing, 12 << 20, "existing-data");
+        // Stamp XFS inside GPT partition 1 (1 MiB offset).
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&d_existing)
+            .unwrap()
+            .write_all_at(b"XFSB", 1 << 20)
+            .unwrap();
+
+        pool_create::format_pool_with_options(
+            "guardpool",
+            std::slice::from_ref(&d0),
+            std::slice::from_ref(&p0),
+            64 << 10,
+            &pool_create::CreateOptions {
+                config_placement: ConfigPlacement::OnDisk,
+                data_init: pool_create::DataInitMode::Fresh,
+                host_config_dir: Some(host_dir.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let scan = ScanConfig::only_dir(dir.path());
+        let dry_fancy = PlanConfirmArgs {
+            dry_run: true,
+            yes: false,
+            json: false,
+            style: RenderStyle::FANCY,
+        };
+        let yes_plain = PlanConfirmArgs {
+            dry_run: false,
+            yes: true,
+            json: false,
+            style: RenderStyle::PLAIN,
+        };
+
+        // 1. Unflagged `disk add --data --dry-run` on non-blank GPT+XFS disk must emit
+        //    red DestroysData + ForeignSignature (including inner XFS in GPT part 1) +
+        //    REQUIRED FLAGS: --force (never AdoptsExistingData).
+        let unflagged_out = cmd_disk_add(
+            "guardpool",
+            std::slice::from_ref(&d_existing),
+            &[],
+            &scan,
+            Some(&run_dir),
+            &pool_admin::AddOptions {
+                clear_mode: pool_admin::DataClearMode::Clear,
+                host_config_dir: Some(host_dir.clone()),
+                ..Default::default()
+            },
+            dry_fancy,
+        )
+        .unwrap();
+        let mut unflagged_buf = Vec::new();
+        crate::output::emit_outcome(&unflagged_out, false, &mut unflagged_buf).unwrap();
+        let unflagged_txt = String::from_utf8(unflagged_buf).unwrap();
+        assert!(
+            unflagged_txt.contains(&RenderStyle::FANCY.red("DestroysData")),
+            "expected red DestroysData:\n{unflagged_txt}"
+        );
+        assert!(
+            unflagged_txt.contains(&RenderStyle::FANCY.red("ZeroFillsDevice")),
+            "expected red ZeroFillsDevice:\n{unflagged_txt}"
+        );
+        assert!(
+            unflagged_txt.contains("ALL EXISTING DATA WILL BE DESTROYED"),
+            "expected unmistakable destructive wording:\n{unflagged_txt}"
+        );
+        assert!(
+            unflagged_txt.contains("Xfs filesystem in GPT part 1"),
+            "expected inner GPT XFS signature:\n{unflagged_txt}"
+        );
+        assert!(
+            !unflagged_txt.contains("AdoptsExistingData"),
+            "unflagged disk add must never suggest adoption:\n{unflagged_txt}"
+        );
+        assert!(
+            unflagged_txt.contains("--force"),
+            "expected --force in required flags:\n{unflagged_txt}"
+        );
+
+        // 2. `disk add --data --keep-existing-data --dry-run` shows BOTH required flags,
+        //    while `--yes` without `--allow-parity-invalidation` fails with MissingConfirmation.
+        let adopt_only_opts = pool_admin::AddOptions {
+            data_init: pool_create::DataInitMode::Adopt,
+            allow_parity_invalidation: false,
+            host_config_dir: Some(host_dir.clone()),
+            ..Default::default()
+        };
+        let adopt_dry = cmd_disk_add(
+            "guardpool",
+            std::slice::from_ref(&d_existing),
+            &[],
+            &scan,
+            Some(&run_dir),
+            &adopt_only_opts,
+            PlanConfirmArgs {
+                dry_run: true,
+                yes: false,
+                json: false,
+                style: RenderStyle::PLAIN,
+            },
+        )
+        .unwrap();
+        let mut adopt_dry_buf = Vec::new();
+        crate::output::emit_outcome(&adopt_dry, false, &mut adopt_dry_buf).unwrap();
+        let adopt_dry_txt = String::from_utf8(adopt_dry_buf).unwrap();
+        assert!(
+            adopt_dry_txt.contains("--keep-existing-data --allow-parity-invalidation"),
+            "expected paired required flags in dry-run:\n{adopt_dry_txt}"
+        );
+
+        let err_missing = cmd_disk_add(
+            "guardpool",
+            std::slice::from_ref(&d_existing),
+            &[],
+            &scan,
+            Some(&run_dir),
+            &adopt_only_opts,
+            yes_plain,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err_missing.downcast_ref::<PlanError>(),
+                Some(PlanError::MissingConfirmation(msg))
+                    if msg.contains("--allow-parity-invalidation")
+            ),
+            "expected MissingConfirmation for missing --allow-parity-invalidation, got: {err_missing:#}"
+        );
+
+        // 3. Pairing `--keep-existing-data --allow-parity-invalidation --yes` succeeds!
+        let adopt_ok = cmd_disk_add(
+            "guardpool",
+            std::slice::from_ref(&d_existing),
+            &[],
+            &scan,
+            Some(&run_dir),
+            &pool_admin::AddOptions {
+                data_init: pool_create::DataInitMode::Adopt,
+                allow_parity_invalidation: true,
+                host_config_dir: Some(host_dir),
+                ..Default::default()
+            },
+            yes_plain,
+        )
+        .unwrap();
+        assert_eq!(adopt_ok.exit_code(), 0);
     }
 }
 

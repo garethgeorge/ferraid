@@ -1205,7 +1205,10 @@ fn remove_end_to_end() {
         out.contains("removed parity member parity-1"),
         "remove parity-1:\n{out}"
     );
-    assert!(out.contains("FULL parity resync"), "remove p1:\n{out}");
+    assert!(
+        !out.contains("FULL parity resync"),
+        "parity removal must not schedule full parity resync:\n{out}"
+    );
     let seqno1 = parse_seqno(&out);
 
     // Restart on 3 surviving members (p1 still in dir.path() as retired seqno 1 replica).
@@ -1220,7 +1223,11 @@ fn remove_end_to_end() {
         ))
         .expect("spawn daemon after parity removal");
         let socket = daemon.socket_path.clone().expect("socket");
-        assert!(daemon.online_line.contains("clean=false"));
+        assert!(
+            daemon.online_line.contains("clean=true"),
+            "surviving parity must boot clean after parity removal: {}",
+            daemon.online_line
+        );
         wait_for_ping(&socket, Duration::from_secs(30)).expect("ping");
         assert_eq!(
             read_marker_flushed(Path::new(&daemon.vdev_paths[0]), MARK_OFF, MARK_LEN)
@@ -1329,6 +1336,7 @@ fn remove_end_to_end() {
         out.contains("removed data member data-1"),
         "remove data-1:\n{out}"
     );
+    assert!(out.contains("FULL parity resync"), "remove data-1:\n{out}");
     assert!(parse_seqno(&out) > seqno1);
 
     // Final restart on d0 + p0.

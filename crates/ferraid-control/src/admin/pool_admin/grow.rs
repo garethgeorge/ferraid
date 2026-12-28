@@ -86,6 +86,7 @@ pub struct AddOptions {
     pub data_init: DataInitMode,
     pub clear_mode: DataClearMode,
     pub force: bool,
+    pub allow_parity_invalidation: bool,
     pub host_config_dir: Option<PathBuf>,
     pub intent_log_dir: Option<PathBuf>,
     pub run_dir: Option<PathBuf>,
@@ -146,7 +147,7 @@ fn check_add_dedup(
     dedup_canonical_devices(&check_paths)
 }
 
-fn validate_add_flags(
+pub(super) fn validate_add_flags(
     new_data: &[PathBuf],
     new_parity: &[PathBuf],
     opts: &AddOptions,
@@ -163,11 +164,26 @@ fn validate_add_flags(
         !(opts.data_init == DataInitMode::Adopt && opts.clear_mode != DataClearMode::Resync),
         "--keep-existing-data cannot be combined with --clear or --precleared"
     );
+    ensure!(
+        !(opts.allow_parity_invalidation && opts.force),
+        "--allow-parity-invalidation and --force are mutually exclusive"
+    );
+    ensure!(
+        !(opts.allow_parity_invalidation && opts.clear_mode != DataClearMode::Resync),
+        "--allow-parity-invalidation cannot be combined with --clear or --precleared"
+    );
+    ensure!(
+        !(opts.allow_parity_invalidation && opts.data_init != DataInitMode::Adopt),
+        "--allow-parity-invalidation only applies alongside --keep-existing-data"
+    );
     if new_data.is_empty()
-        && (opts.data_init == DataInitMode::Adopt || opts.clear_mode != DataClearMode::Resync)
+        && (opts.data_init == DataInitMode::Adopt
+            || opts.clear_mode != DataClearMode::Resync
+            || opts.allow_parity_invalidation)
     {
         bail!(
-            "--keep-existing-data, --clear, and --precleared only apply when adding --data disks"
+            "--keep-existing-data, --allow-parity-invalidation, --clear, and --precleared \
+             only apply when adding --data disks"
         );
     }
     Ok(())
@@ -279,6 +295,7 @@ fn plan_add(
         opts.data_init,
         opts.force,
         &view.meta.array_name,
+        false,
     )?;
 
     let io_align = u64::from(view.meta.io_align);
@@ -363,15 +380,18 @@ fn plan_add(
     if n_new_data > 0 {
         match opts.clear_mode {
             DataClearMode::Clear => {
-                for (spec, &bytes) in specs
+                for ((spec, input), &bytes) in specs
                     .iter()
-                    .filter(|s| s.role == MemberRole::Data)
+                    .zip(inputs)
+                    .filter(|(s, _)| s.role == MemberRole::Data)
                     .zip(&new_data_usables)
                 {
-                    impacts.push(PlanImpact::ZeroFillsDevice {
-                        device: spec.path.display().to_string(),
+                    push_clear_data_impacts(
+                        &mut impacts,
+                        spec.path.display().to_string(),
                         bytes,
-                    });
+                        input.backing.is_partition(),
+                    );
                 }
             }
             DataClearMode::Precleared => {
@@ -404,12 +424,17 @@ fn plan_add(
         AddParityResyncKind::None => {}
     }
 
+    let mut required = planned.required.clone();
+    if n_new_data > 0 && opts.data_init == DataInitMode::Adopt {
+        required.allow_parity_invalidation = true;
+    }
+
     let plan = ActionPlan {
         summary: format_add_summary(&view.meta.array_name, n_new_data, n_new_parity),
         config_seqno: view.seqno,
         target_fingerprint: fp,
         impacts,
-        required_confirmations: planned.required.clone(),
+        required_confirmations: required,
     };
     Ok(PlannedAdd {
         plan,
@@ -418,6 +443,28 @@ fn plan_add(
         parity_cover,
         parity_resync_kind,
     })
+}
+
+/// Append destructive zero-fill impacts for one data disk being cleared.
+///
+/// Whole disks already receive `PlanImpact::DestroysData` from GPT formatting in
+/// `plan_member_targets`; `--host-only-config` partition leaves skip GPT formatting
+/// and therefore emit an explicit `DestroysData` impact here whenever zeroing.
+pub(super) fn push_clear_data_impacts(
+    impacts: &mut Vec<PlanImpact>,
+    device: String,
+    bytes: u64,
+    is_partition: bool,
+) {
+    if is_partition {
+        impacts.push(PlanImpact::DestroysData {
+            device: device.clone(),
+            detail:
+                "data partition payload will be zero-filled; ALL EXISTING DATA WILL BE DESTROYED"
+                    .into(),
+        });
+    }
+    impacts.push(PlanImpact::ZeroFillsDevice { device, bytes });
 }
 
 fn zero_fill_payload(
@@ -478,6 +525,7 @@ impl<'a> OfflineOp for AddDisksOp<'a> {
         ConfirmFlags {
             adopt: self.opts.data_init == DataInitMode::Adopt,
             force: self.opts.force,
+            allow_parity_invalidation: self.opts.allow_parity_invalidation,
             confirm_pool: None,
         }
     }

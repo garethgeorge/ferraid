@@ -11,8 +11,9 @@
 //! 3. Strictly read-only signature probing (`probe_foreign_signatures`) covering
 //!    Ferraid v2 metadata (`SealedPage` Config/Intent headers and GPT
 //!    `FERRAID_{META,INTENT,PARITY}_TYPE_GUID` partitions), Protective/Legacy
-//!    MBR, Primary/Backup GPT, XFS, ext2/3/4, btrfs, LUKS1/LUKS2, ZFS, LVM2 PV,
-//!    and mdadm.
+//!    MBR, Primary/Backup GPT, and direct + GPT child-partition probing for XFS,
+//!    ext2/3/4, btrfs, LUKS1/LUKS2, ZFS, Linux swap, FAT12/16/32, exFAT, NTFS,
+//!    f2fs, LVM2 PV, and mdadm.
 //! 4. Role × signature enforcement policy matrix.
 
 use std::collections::BTreeMap;
@@ -39,7 +40,7 @@ use crate::disk::device::{
 };
 use crate::disk::gpt::{
     FERRAID_INTENT_TYPE_GUID_BYTES, FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID_BYTES,
-    probe_gpt, read_gpt_any_lbs,
+    GptPartition, probe_gpt, read_gpt_any_lbs,
 };
 use crate::disk::intent_resolve::{IntentHeaderProbe, read_best_intent_header};
 #[cfg(test)]
@@ -83,12 +84,22 @@ pub enum ForeignSignature {
         backup: bool,
         disk_guid: Option<String>,
     },
-    /// Filesystem or crypto-container superblock (XFS, ext2/3/4, btrfs, LUKS, ZFS).
-    Filesystem(FsSignature),
-    /// LVM2 Physical Volume label (`"LABELONE"`).
-    Lvm2Pv,
-    /// Linux mdadm RAID superblock (`0xA92B4EFC`).
-    Mdadm { offset: u64 },
+    /// Filesystem or crypto-container superblock (XFS, ext2/3/4, btrfs, LUKS,
+    /// ZFS, swap, FAT, exFAT, NTFS, f2fs), directly on this device/partition
+    /// (`in_gpt_part: None`) or inside a child GPT partition (`in_gpt_part: Some(n)`).
+    Filesystem {
+        fs: FsSignature,
+        in_gpt_part: Option<u32>,
+    },
+    /// LVM2 Physical Volume label (`"LABELONE"`), directly (`in_gpt_part: None`)
+    /// or inside a child GPT partition (`in_gpt_part: Some(n)`).
+    Lvm2Pv { in_gpt_part: Option<u32> },
+    /// Linux mdadm RAID superblock (`0xA92B4EFC`), directly (`in_gpt_part: None`)
+    /// or inside a child GPT partition (`in_gpt_part: Some(n)`).
+    Mdadm {
+        offset: u64,
+        in_gpt_part: Option<u32>,
+    },
 }
 
 impl fmt::Display for ForeignSignature {
@@ -134,15 +145,32 @@ impl fmt::Display for ForeignSignature {
                     write!(f, "GPT ({which})")
                 }
             }
-            ForeignSignature::Filesystem(fs) => {
-                if fs.uuid.is_empty() {
-                    write!(f, "{:?} filesystem", fs.kind)
-                } else {
-                    write!(f, "{:?} filesystem (uuid={})", fs.kind, fs.uuid)
+            ForeignSignature::Filesystem { fs, in_gpt_part } => {
+                match (in_gpt_part, fs.uuid.is_empty()) {
+                    (Some(p), true) => write!(f, "{:?} filesystem in GPT part {p}", fs.kind),
+                    (Some(p), false) => {
+                        write!(
+                            f,
+                            "{:?} filesystem in GPT part {p} (uuid={})",
+                            fs.kind, fs.uuid
+                        )
+                    }
+                    (None, true) => write!(f, "{:?} filesystem", fs.kind),
+                    (None, false) => write!(f, "{:?} filesystem (uuid={})", fs.kind, fs.uuid),
                 }
             }
-            ForeignSignature::Lvm2Pv => f.write_str("LVM2 PV"),
-            ForeignSignature::Mdadm { offset } => write!(f, "mdadm superblock @ {offset}"),
+            ForeignSignature::Lvm2Pv {
+                in_gpt_part: Some(p),
+            } => write!(f, "LVM2 PV in GPT part {p}"),
+            ForeignSignature::Lvm2Pv { in_gpt_part: None } => f.write_str("LVM2 PV"),
+            ForeignSignature::Mdadm {
+                offset,
+                in_gpt_part: Some(p),
+            } => write!(f, "mdadm superblock @ {offset} in GPT part {p}"),
+            ForeignSignature::Mdadm {
+                offset,
+                in_gpt_part: None,
+            } => write!(f, "mdadm superblock @ {offset}"),
         }
     }
 }
@@ -302,8 +330,159 @@ fn probe_zfs(file: &File, logical_bs: u64, base: u64, len: u64) -> Result<Option
     }))
 }
 
+fn read_optional_uuid_be(
+    file: &File,
+    logical_bs: u64,
+    base: u64,
+    len: u64,
+    rel: u64,
+) -> Result<String> {
+    let mut raw_uuid = [0u8; 16];
+    if read_probe_slice(file, logical_bs, base, len, rel, &mut raw_uuid)? && raw_uuid != [0u8; 16] {
+        Ok(format_uuid_be(&raw_uuid))
+    } else {
+        Ok(String::new())
+    }
+}
+
+fn checked_part_bounds(part: &GptPartition, gpt_lbs: u64, dev_len: u64) -> Option<(u64, u64)> {
+    let p_base = part.first_lba.checked_mul(gpt_lbs)?;
+    let p_len = part.len_lbas().checked_mul(gpt_lbs)?;
+    p_base
+        .checked_add(p_len)
+        .filter(|&end| end <= dev_len)
+        .map(|_| (p_base, p_len))
+}
+
+fn probe_swap(file: &File, logical_bs: u64, base: u64, len: u64) -> Result<Option<FsSignature>> {
+    // Linux swap signature sits in the last 10 bytes of the first page
+    // (`page_size - 10..page_size`) for page sizes 4 KiB, 8 KiB, 16 KiB, or 64 KiB.
+    const SWAP_PAGE_SIZES: [u64; 4] = [4096, 8192, 16384, 65536];
+    let mut magic = [0u8; 10];
+    for page_size in SWAP_PAGE_SIZES {
+        if len < page_size {
+            break;
+        }
+        if !read_probe_slice(file, logical_bs, base, len, page_size - 10, &mut magic)? {
+            break;
+        }
+        if &magic == b"SWAPSPACE2" || &magic == b"SWAP-SPACE" {
+            let uuid = if &magic == b"SWAPSPACE2" {
+                read_optional_uuid_be(file, logical_bs, base, len, 1036)?
+            } else {
+                String::new()
+            };
+            return Ok(Some(FsSignature {
+                kind: FsKind::Swap,
+                uuid,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+fn probe_fat(file: &File, logical_bs: u64, base: u64, len: u64) -> Result<Option<FsSignature>> {
+    // FAT12/16/32 BIOS Parameter Block in boot sector 0:
+    //   bytes_per_sector    @ 11..13 LE ({512, 1024, 2048, 4096})
+    //   sectors_per_cluster @ 13 (non-zero power of two)
+    //   FAT12/16 fs_type    @ 54..62 ("FAT12   ", "FAT16   ", "FAT     ")
+    //   FAT32 fs_type       @ 82..90 ("FAT32   ")
+    //   boot signature      @ 510..512 (0x55, 0xAA)
+    let mut bs = [0u8; 512];
+    if !read_probe_slice(file, logical_bs, base, len, 0, &mut bs)? {
+        return Ok(None);
+    }
+    if bs[510] != 0x55 || bs[511] != 0xAA {
+        return Ok(None);
+    }
+    let bps = u16::from_le_bytes([bs[11], bs[12]]);
+    if !matches!(bps, 512 | 1024 | 2048 | 4096) {
+        return Ok(None);
+    }
+    if !bs[13].is_power_of_two() {
+        return Ok(None);
+    }
+    let is_fat12_16 = matches!(&bs[54..62], b"FAT12   " | b"FAT16   " | b"FAT     ");
+    let is_fat32 = &bs[82..90] == b"FAT32   ";
+    if !is_fat12_16 && !is_fat32 {
+        return Ok(None);
+    }
+    Ok(Some(FsSignature {
+        kind: FsKind::Fat,
+        uuid: String::new(),
+    }))
+}
+
+fn probe_exfat(file: &File, logical_bs: u64, base: u64, len: u64) -> Result<Option<FsSignature>> {
+    // exFAT Volume Boot Record @ 0:
+    //   FileSystemName @ 3..11 ("EXFAT   ")
+    //   MustBeZero     @ 11..64 (all zero)
+    //   BootSignature  @ 510..512 (0x55, 0xAA)
+    let mut bs = [0u8; 512];
+    if !read_probe_slice(file, logical_bs, base, len, 0, &mut bs)? {
+        return Ok(None);
+    }
+    if &bs[3..11] != b"EXFAT   " || bs[510] != 0x55 || bs[511] != 0xAA {
+        return Ok(None);
+    }
+    if bs[11..64].iter().any(|&b| b != 0) {
+        return Ok(None);
+    }
+    Ok(Some(FsSignature {
+        kind: FsKind::Exfat,
+        uuid: String::new(),
+    }))
+}
+
+fn probe_ntfs(file: &File, logical_bs: u64, base: u64, len: u64) -> Result<Option<FsSignature>> {
+    // NTFS Volume Boot Record @ 0:
+    //   OEM ID        @ 3..11 ("NTFS    ")
+    //   BootSignature @ 510..512 (0x55, 0xAA)
+    let mut bs = [0u8; 512];
+    if !read_probe_slice(file, logical_bs, base, len, 0, &mut bs)? {
+        return Ok(None);
+    }
+    if &bs[3..11] != b"NTFS    " || bs[510] != 0x55 || bs[511] != 0xAA {
+        return Ok(None);
+    }
+    Ok(Some(FsSignature {
+        kind: FsKind::Ntfs,
+        uuid: String::new(),
+    }))
+}
+
+fn probe_f2fs(file: &File, logical_bs: u64, base: u64, len: u64) -> Result<Option<FsSignature>> {
+    // f2fs superblock @ 1024:
+    //   magic @ 1024..1028 (0xF2F5_2010 LE)
+    //   uuid  @ 1024 + 108..124 (16 B)
+    const F2FS_SUPER_MAGIC: u32 = 0xF2F5_2010;
+    let mut magic = [0u8; 4];
+    if !read_probe_slice(file, logical_bs, base, len, 1024, &mut magic)? {
+        return Ok(None);
+    }
+    if u32::from_le_bytes(magic) != F2FS_SUPER_MAGIC {
+        return Ok(None);
+    }
+    let uuid = read_optional_uuid_be(file, logical_bs, base, len, 1024 + 108)?;
+    Ok(Some(FsSignature {
+        kind: FsKind::F2fs,
+        uuid,
+    }))
+}
+
 type FsProbeFn = fn(&File, u64, u64, u64) -> Result<Option<FsSignature>>;
-const FS_PROBES: [FsProbeFn; 5] = [probe_xfs, probe_ext, probe_btrfs, probe_luks, probe_zfs];
+const FS_PROBES: [FsProbeFn; 10] = [
+    probe_xfs,
+    probe_ext,
+    probe_btrfs,
+    probe_luks,
+    probe_zfs,
+    probe_swap,
+    probe_fat,
+    probe_exfat,
+    probe_ntfs,
+    probe_f2fs,
+];
 
 fn probe_mbr(file: &File, logical_bs: u64, dev_len: u64) -> Result<Option<bool>> {
     let mut mbr = [0u8; 512];
@@ -317,15 +496,15 @@ fn probe_mbr(file: &File, logical_bs: u64, dev_len: u64) -> Result<Option<bool>>
     Ok(Some(protective))
 }
 
-fn probe_lvm2(file: &File, logical_bs: u64, dev_len: u64) -> Result<bool> {
+fn probe_lvm2(file: &File, logical_bs: u64, base: u64, len: u64) -> Result<bool> {
     // Primary LVM2 PV label sits at sector 1 (offset 512) with "LABELONE".
     let mut hdr = [0u8; 32];
-    if read_probe_slice(file, logical_bs, 0, dev_len, 512, &mut hdr)? && &hdr[0..8] == b"LABELONE" {
+    if read_probe_slice(file, logical_bs, base, len, 512, &mut hdr)? && &hdr[0..8] == b"LABELONE" {
         return Ok(true);
     }
     // LVM2 also permits label placement in sectors 0, 2, or 3 with type "LVM2 001".
     for sector in [0u64, 2, 3] {
-        if read_probe_slice(file, logical_bs, 0, dev_len, sector * 512, &mut hdr)?
+        if read_probe_slice(file, logical_bs, base, len, sector * 512, &mut hdr)?
             && &hdr[0..8] == b"LABELONE"
             && &hdr[24..32] == b"LVM2 001"
         {
@@ -335,28 +514,28 @@ fn probe_lvm2(file: &File, logical_bs: u64, dev_len: u64) -> Result<bool> {
     Ok(false)
 }
 
-fn probe_mdadm(file: &File, logical_bs: u64, dev_len: u64) -> Result<Option<u64>> {
+fn probe_mdadm(file: &File, logical_bs: u64, base: u64, len: u64) -> Result<Option<u64>> {
     const MD_SB_MAGIC: u32 = 0xA92B_4EFC;
 
     // mdadm v1.2 superblock @ 4096.
     let mut sb = [0u8; 8];
-    if read_probe_slice(file, logical_bs, 0, dev_len, 4096, &mut sb)?
+    if read_probe_slice(file, logical_bs, base, len, 4096, &mut sb)?
         && u32::from_le_bytes(sb[0..4].try_into().unwrap()) == MD_SB_MAGIC
     {
         return Ok(Some(4096));
     }
     // mdadm v1.1 superblock @ 0 (also require major_version == 1 to avoid false hits).
-    if read_probe_slice(file, logical_bs, 0, dev_len, 0, &mut sb)?
+    if read_probe_slice(file, logical_bs, base, len, 0, &mut sb)?
         && u32::from_le_bytes(sb[0..4].try_into().unwrap()) == MD_SB_MAGIC
         && u32::from_le_bytes(sb[4..8].try_into().unwrap()) == 1
     {
         return Ok(Some(0));
     }
-    // mdadm v1.0 superblock @ align_down(dev_len - 8192, 4096).
-    if dev_len >= 16384 {
-        let tail_off = ferraid_core::layout::align_down(dev_len - 8192, 4096);
+    // mdadm v1.0 superblock @ align_down(len - 8192, 4096).
+    if len >= 16384 {
+        let tail_off = ferraid_core::layout::align_down(len - 8192, 4096);
         if tail_off != 4096
-            && read_probe_slice(file, logical_bs, 0, dev_len, tail_off, &mut sb)?
+            && read_probe_slice(file, logical_bs, base, len, tail_off, &mut sb)?
             && u32::from_le_bytes(sb[0..4].try_into().unwrap()) == MD_SB_MAGIC
             && u32::from_le_bytes(sb[4..8].try_into().unwrap()) == 1
         {
@@ -364,6 +543,31 @@ fn probe_mdadm(file: &File, logical_bs: u64, dev_len: u64) -> Result<Option<u64>
         }
     }
     Ok(None)
+}
+
+fn probe_slice_fs_lvm_mdadm(
+    file: &File,
+    logical_bs: u64,
+    base: u64,
+    len: u64,
+    in_gpt_part: Option<u32>,
+    sigs: &mut Vec<ForeignSignature>,
+) -> Result<()> {
+    for probe in FS_PROBES {
+        if let Some(fs) = probe(file, logical_bs, base, len)? {
+            sigs.push(ForeignSignature::Filesystem { fs, in_gpt_part });
+        }
+    }
+    if probe_lvm2(file, logical_bs, base, len)? {
+        sigs.push(ForeignSignature::Lvm2Pv { in_gpt_part });
+    }
+    if let Some(offset) = probe_mdadm(file, logical_bs, base, len)? {
+        sigs.push(ForeignSignature::Mdadm {
+            offset,
+            in_gpt_part,
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn probe_sealed_config_or_intent(
@@ -395,13 +599,16 @@ pub(crate) fn probe_sealed_config_or_intent(
     }
 }
 
-/// Strictly read-only signature probe across fixed small offsets.
+/// Strictly read-only signature probe across fixed small offsets (plus child
+/// GPT partitions, with a 4096 B GPT fallback on regular files when
+/// `!is_block && logical_bs == 512`, matching [`read_gpt_any_lbs`]).
 ///
 /// Issues **zero writes** and never mutates the file cursor (uses `pread`).
 pub(crate) fn probe_foreign_signatures(
     file: &File,
     dev_len: u64,
     logical_bs: u64,
+    is_block: bool,
 ) -> Result<Vec<ForeignSignature>> {
     let mut sigs = Vec::new();
     let align = u32::try_from(logical_bs.max(512)).unwrap_or(4096);
@@ -421,13 +628,40 @@ pub(crate) fn probe_foreign_signatures(
         });
     }
 
-    // 2. Protective / Legacy MBR @ 510.
-    if let Some(protective) = probe_mbr(file, logical_bs, dev_len)? {
+    // Probe top-level filesystems/LVM2/mdadm before MBR classification so direct
+    // VBR filesystems (FAT12/16/32, exFAT, NTFS) whose boot sector also ends in
+    // `0x55 0xAA` @ 510..512 are not misclassified as a legacy MBR blocker.
+    let mut top_sigs = Vec::new();
+    probe_slice_fs_lvm_mdadm(file, logical_bs, 0, dev_len, None, &mut top_sigs)?;
+    let has_top_level_vbr = top_sigs.iter().any(|s| {
+        matches!(
+            s,
+            ForeignSignature::Filesystem {
+                fs: FsSignature {
+                    kind: FsKind::Fat | FsKind::Exfat | FsKind::Ntfs,
+                    ..
+                },
+                in_gpt_part: None,
+            }
+        )
+    });
+
+    // 2. Protective / Legacy MBR @ 510 (suppress non-protective MBR when a
+    //    top-level FAT/exFAT/NTFS VBR owns sector 0).
+    if let Some(protective) = probe_mbr(file, logical_bs, dev_len)?
+        && (protective || !has_top_level_vbr)
+    {
         sigs.push(ForeignSignature::Mbr { protective });
     }
 
     // 3. Primary & Backup GPT ("EFI PART") + child Ferraid GPT partitions.
-    let gpt_probe = probe_gpt(file, dev_len, logical_bs)?;
+    let mut gpt_probe = probe_gpt(file, dev_len, logical_bs)?;
+    if gpt_probe.table.is_none() && !is_block && logical_bs == 512 {
+        let fallback = probe_gpt(file, dev_len, 4096)?;
+        if fallback.table.is_some() {
+            gpt_probe = fallback;
+        }
+    }
     if gpt_probe.primary_sig || gpt_probe.backup_sig || gpt_probe.table.is_some() {
         sigs.push(ForeignSignature::Gpt {
             primary: gpt_probe.primary_sig,
@@ -436,6 +670,7 @@ pub(crate) fn probe_foreign_signatures(
         });
     }
     if let Some(ref gpt) = gpt_probe.table {
+        let gpt_lbs = gpt.logical_bs;
         for (type_guid, fallback_kind) in [
             (
                 &FERRAID_META_TYPE_GUID_BYTES,
@@ -447,10 +682,8 @@ pub(crate) fn probe_foreign_signatures(
             ),
         ] {
             for part in gpt.find_by_type(type_guid) {
-                let p_base = part.start_bytes(logical_bs);
-                let p_len = part.len_bytes(logical_bs);
                 let (kind, array_guid) =
-                    if p_base.checked_add(p_len).is_some_and(|end| end <= dev_len) {
+                    if let Some((p_base, p_len)) = checked_part_bounds(part, gpt_lbs, dev_len) {
                         probe_sealed_config_or_intent(file, logical_bs, &fdev, p_base, p_len)?
                             .unwrap_or((fallback_kind, None))
                     } else {
@@ -472,19 +705,32 @@ pub(crate) fn probe_foreign_signatures(
         }
     }
 
-    // 4. Filesystems & crypto containers (XFS, ext2/3/4, btrfs, LUKS, ZFS).
-    for probe in FS_PROBES {
-        if let Some(fs) = probe(file, logical_bs, 0, dev_len)? {
-            sigs.push(ForeignSignature::Filesystem(fs));
-        }
-    }
+    // 4. Top-level filesystems, crypto containers, LVM2 PV, and mdadm superblocks.
+    sigs.extend(top_sigs);
 
-    // 5. LVM2 PV & mdadm superblocks.
-    if probe_lvm2(file, logical_bs, dev_len)? {
-        sigs.push(ForeignSignature::Lvm2Pv);
-    }
-    if let Some(offset) = probe_mdadm(file, logical_bs, dev_len)? {
-        sigs.push(ForeignSignature::Mdadm { offset });
+    // 5. Non-Ferraid GPT child partitions: probe FS, LVM2 PV, and mdadm at each
+    //    partition's start offset, skipping Ferraid META/INTENT/PARITY slices.
+    if let Some(ref gpt) = gpt_probe.table {
+        let gpt_lbs = gpt.logical_bs;
+        for part in &gpt.partitions {
+            if part.type_guid == FERRAID_META_TYPE_GUID_BYTES
+                || part.type_guid == FERRAID_INTENT_TYPE_GUID_BYTES
+                || part.type_guid == FERRAID_PARITY_TYPE_GUID_BYTES
+            {
+                continue;
+            }
+            let Some((p_base, p_len)) = checked_part_bounds(part, gpt_lbs, dev_len) else {
+                continue;
+            };
+            probe_slice_fs_lvm_mdadm(
+                file,
+                logical_bs,
+                p_base,
+                p_len,
+                Some(part.part_num),
+                &mut sigs,
+            )?;
+        }
     }
 
     Ok(sigs)
@@ -807,6 +1053,7 @@ pub fn inspect_backing(path: &Path, backing: BackingRef<'_>) -> Result<Inspected
         backing.as_file(),
         identity.len_bytes,
         u64::from(identity.logical_bs),
+        identity.is_block,
     )?;
     let summary = classify_signatures(&signatures);
     let (mounts, holders) = collect_mounts_and_holders_for_identity(&identity)?;
@@ -840,15 +1087,15 @@ pub(crate) fn classify_signatures(signatures: &[ForeignSignature]) -> SignatureS
     for sig in signatures {
         match sig {
             ForeignSignature::FerraidMetadata { .. } => summary.has_ferraid = true,
-            ForeignSignature::Lvm2Pv => summary.has_lvm2 = true,
+            ForeignSignature::Lvm2Pv { .. } => summary.has_lvm2 = true,
             ForeignSignature::Mdadm { .. } => summary.has_mdadm = true,
             ForeignSignature::Mbr { protective: false } => summary.has_legacy_mbr = true,
             ForeignSignature::Mbr { protective: true } => {}
             ForeignSignature::Gpt { .. } => summary.has_gpt = true,
-            ForeignSignature::Filesystem(fs) if summary.fs_sig.is_none() => {
+            ForeignSignature::Filesystem { fs, .. } if summary.fs_sig.is_none() => {
                 summary.fs_sig = Some(fs.clone());
             }
-            ForeignSignature::Filesystem(_) => {}
+            ForeignSignature::Filesystem { .. } => {}
         }
     }
     summary
@@ -1224,7 +1471,7 @@ mod tests {
         {
             let tmp = temp_disk(1 << 20);
             tmp.as_file().write_all_at(&[0x55, 0xAA], 510).unwrap();
-            let sigs = probe_foreign_signatures(tmp.as_file(), 1 << 20, 512).unwrap();
+            let sigs = probe_foreign_signatures(tmp.as_file(), 1 << 20, 512, false).unwrap();
             assert_eq!(sigs, vec![ForeignSignature::Mbr { protective: false }]);
         }
 
@@ -1235,9 +1482,12 @@ mod tests {
             tmp.as_file()
                 .write_all_at(&0xA92B_4EFCu32.to_le_bytes(), 4096)
                 .unwrap();
-            let sigs = probe_foreign_signatures(tmp.as_file(), 1 << 20, 512).unwrap();
-            assert!(sigs.contains(&ForeignSignature::Lvm2Pv));
-            assert!(sigs.contains(&ForeignSignature::Mdadm { offset: 4096 }));
+            let sigs = probe_foreign_signatures(tmp.as_file(), 1 << 20, 512, false).unwrap();
+            assert!(sigs.contains(&ForeignSignature::Lvm2Pv { in_gpt_part: None }));
+            assert!(sigs.contains(&ForeignSignature::Mdadm {
+                offset: 4096,
+                in_gpt_part: None,
+            }));
         }
 
         // Direct dedicated-partition ConfigPage (`PageRole::Config`).
@@ -1254,7 +1504,7 @@ mod tests {
             ))
             .unwrap();
 
-            let sigs = probe_foreign_signatures(tmp.as_file(), len, 512).unwrap();
+            let sigs = probe_foreign_signatures(tmp.as_file(), len, 512, false).unwrap();
             assert_eq!(
                 sigs,
                 vec![ForeignSignature::FerraidMetadata {
@@ -1274,7 +1524,7 @@ mod tests {
             let params = IntentParams::new(*ag.as_bytes(), [0x44; 16], 64, 65536);
             smol::block_on(IntentLog::create(dev, params)).unwrap();
 
-            let sigs = probe_foreign_signatures(tmp.as_file(), len, 512).unwrap();
+            let sigs = probe_foreign_signatures(tmp.as_file(), len, 512, false).unwrap();
             assert_eq!(
                 sigs,
                 vec![ForeignSignature::FerraidMetadata {
@@ -1320,7 +1570,7 @@ mod tests {
             ))
             .unwrap();
 
-            let sigs = probe_foreign_signatures(tmp.as_file(), dev_len, lbs).unwrap();
+            let sigs = probe_foreign_signatures(tmp.as_file(), dev_len, lbs, false).unwrap();
             assert!(sigs.contains(&ForeignSignature::Mbr { protective: true }));
             assert!(sigs.contains(&ForeignSignature::Gpt {
                 primary: true,
@@ -1526,10 +1776,13 @@ mod tests {
 
         // Mounted non-blank adoptable disk emits BOTH MountedVdev AND
         // AdoptsExistingData (unforced) or ForeignSignature (forced).
-        let xfs_sig = vec![ForeignSignature::Filesystem(FsSignature {
-            kind: FsKind::Xfs,
-            uuid: "11111111-2222-3333-4444-555555555555".into(),
-        })];
+        let xfs_sig = vec![ForeignSignature::Filesystem {
+            fs: FsSignature {
+                kind: FsKind::Xfs,
+                uuid: "11111111-2222-3333-4444-555555555555".into(),
+            },
+            in_gpt_part: None,
+        }];
         let mut mounted_xfs = mounted.clone();
         mounted_xfs.summary = classify_signatures(&xfs_sig);
         mounted_xfs.signatures = xfs_sig;
@@ -1977,9 +2230,9 @@ mod tests {
             Self::from_categories(sigs.iter().map(|s| match s {
                 ForeignSignature::FerraidMetadata { .. } => AtomCategory::Ferraid,
                 ForeignSignature::Mbr { protective: false }
-                | ForeignSignature::Lvm2Pv
+                | ForeignSignature::Lvm2Pv { .. }
                 | ForeignSignature::Mdadm { .. } => AtomCategory::AdoptBlocker,
-                ForeignSignature::Gpt { .. } | ForeignSignature::Filesystem(_) => {
+                ForeignSignature::Gpt { .. } | ForeignSignature::Filesystem { .. } => {
                     AtomCategory::AdoptableData
                 }
                 ForeignSignature::Mbr { protective: true } => AtomCategory::ResidualNonAdoptable,
@@ -2248,28 +2501,46 @@ mod tests {
                     backup: true,
                     disk_guid: None,
                 },
-                SigAtom::Xfs => ForeignSignature::Filesystem(FsSignature {
-                    kind: FsKind::Xfs,
-                    uuid: format_uuid_be(&[0x51; 16]),
-                }),
-                SigAtom::Ext4 => ForeignSignature::Filesystem(FsSignature {
-                    kind: FsKind::Ext4,
-                    uuid: format_uuid_be(&[0x52; 16]),
-                }),
-                SigAtom::Btrfs => ForeignSignature::Filesystem(FsSignature {
-                    kind: FsKind::Btrfs,
-                    uuid: format_uuid_be(&[0x53; 16]),
-                }),
-                SigAtom::Luks => ForeignSignature::Filesystem(FsSignature {
-                    kind: FsKind::Luks,
-                    uuid: "11223344-5566-7788-99aa-bbccddeeff00".into(),
-                }),
-                SigAtom::Zfs => ForeignSignature::Filesystem(FsSignature {
-                    kind: FsKind::Zfs,
-                    uuid: format!("{:016x}", 0xCAFE_BABE_1234_5678u64),
-                }),
-                SigAtom::Lvm2 => ForeignSignature::Lvm2Pv,
-                SigAtom::Mdadm => ForeignSignature::Mdadm { offset: md_off },
+                SigAtom::Xfs => ForeignSignature::Filesystem {
+                    fs: FsSignature {
+                        kind: FsKind::Xfs,
+                        uuid: format_uuid_be(&[0x51; 16]),
+                    },
+                    in_gpt_part: None,
+                },
+                SigAtom::Ext4 => ForeignSignature::Filesystem {
+                    fs: FsSignature {
+                        kind: FsKind::Ext4,
+                        uuid: format_uuid_be(&[0x52; 16]),
+                    },
+                    in_gpt_part: None,
+                },
+                SigAtom::Btrfs => ForeignSignature::Filesystem {
+                    fs: FsSignature {
+                        kind: FsKind::Btrfs,
+                        uuid: format_uuid_be(&[0x53; 16]),
+                    },
+                    in_gpt_part: None,
+                },
+                SigAtom::Luks => ForeignSignature::Filesystem {
+                    fs: FsSignature {
+                        kind: FsKind::Luks,
+                        uuid: "11223344-5566-7788-99aa-bbccddeeff00".into(),
+                    },
+                    in_gpt_part: None,
+                },
+                SigAtom::Zfs => ForeignSignature::Filesystem {
+                    fs: FsSignature {
+                        kind: FsKind::Zfs,
+                        uuid: format!("{:016x}", 0xCAFE_BABE_1234_5678u64),
+                    },
+                    in_gpt_part: None,
+                },
+                SigAtom::Lvm2 => ForeignSignature::Lvm2Pv { in_gpt_part: None },
+                SigAtom::Mdadm => ForeignSignature::Mdadm {
+                    offset: md_off,
+                    in_gpt_part: None,
+                },
                 SigAtom::FerraidDirectConfig => ForeignSignature::FerraidMetadata {
                     kind: FerraidMetaKind::Config,
                     array_guid: Some(self.config_guid),
@@ -2659,7 +2930,7 @@ mod tests {
 
     fn expected_first_fs(sigs: &[ForeignSignature]) -> Option<FsSignature> {
         sigs.iter().find_map(|s| match s {
-            ForeignSignature::Filesystem(fs) => Some(fs.clone()),
+            ForeignSignature::Filesystem { fs, .. } => Some(fs.clone()),
             _ => None,
         })
     }
@@ -2737,7 +3008,7 @@ mod tests {
             ExtraProbeCase {
                 name: "lvm2-sec0",
                 class: DiskClass::ForeignBlocker,
-                expected_sig: Some(ForeignSignature::Lvm2Pv),
+                expected_sig: Some(ForeignSignature::Lvm2Pv { in_gpt_part: None }),
                 write: |f, _| {
                     f.write_all_at(b"LABELONE", 0).unwrap();
                     f.write_all_at(b"LVM2 001", 24).unwrap();
@@ -2746,7 +3017,7 @@ mod tests {
             ExtraProbeCase {
                 name: "lvm2-sec2",
                 class: DiskClass::ForeignBlocker,
-                expected_sig: Some(ForeignSignature::Lvm2Pv),
+                expected_sig: Some(ForeignSignature::Lvm2Pv { in_gpt_part: None }),
                 write: |f, _| {
                     f.write_all_at(b"LABELONE", 1024).unwrap();
                     f.write_all_at(b"LVM2 001", 1024 + 24).unwrap();
@@ -2763,7 +3034,10 @@ mod tests {
             ExtraProbeCase {
                 name: "mdadm-v11-off0",
                 class: DiskClass::ForeignBlocker,
-                expected_sig: Some(ForeignSignature::Mdadm { offset: 0 }),
+                expected_sig: Some(ForeignSignature::Mdadm {
+                    offset: 0,
+                    in_gpt_part: None,
+                }),
                 write: |f, _| {
                     f.write_all_at(&0xA92B_4EFCu32.to_le_bytes(), 0).unwrap();
                     f.write_all_at(&1u32.to_le_bytes(), 4).unwrap();
@@ -2783,6 +3057,7 @@ mod tests {
                 class: DiskClass::ForeignBlocker,
                 expected_sig: Some(ForeignSignature::Mdadm {
                     offset: DEV_LEN - 8192,
+                    in_gpt_part: None,
                 }),
                 write: |f, _| {
                     let tail = DEV_LEN - 8192;
@@ -2803,10 +3078,13 @@ mod tests {
             ExtraProbeCase {
                 name: "zfs-be-multi-txg",
                 class: DiskClass::Adoptable,
-                expected_sig: Some(ForeignSignature::Filesystem(FsSignature {
-                    kind: FsKind::Zfs,
-                    uuid: "9999aaaabbbbcccc".into(),
-                })),
+                expected_sig: Some(ForeignSignature::Filesystem {
+                    fs: FsSignature {
+                        kind: FsKind::Zfs,
+                        uuid: "9999aaaabbbbcccc".into(),
+                    },
+                    in_gpt_part: None,
+                }),
                 write: |f, _| {
                     let base = 128 << 10;
                     f.write_all_at(&0x00BA_B10Cu64.to_le_bytes(), base).unwrap();
@@ -2846,8 +3124,8 @@ mod tests {
 
             for mask in composable_base.into_iter().chain(triples) {
                 let md_off = write_mask_to_disk(disk.as_file(), DEV_LEN, lbs, mask, &tpl);
-                let sigs =
-                    probe_foreign_signatures(disk.as_file(), DEV_LEN, lbs).unwrap_or_else(|e| {
+                let sigs = probe_foreign_signatures(disk.as_file(), DEV_LEN, lbs, false)
+                    .unwrap_or_else(|e| {
                         panic!("probe failed (seed={seed:#x} lbs={lbs} mask={mask:#x}): {e:#}")
                     });
                 let base_ctx = format!("on-disk(seed={seed:#x} lbs={lbs} mask={mask:#x})");
@@ -2916,7 +3194,7 @@ mod tests {
                 disk.as_file().set_len(0).unwrap();
                 disk.as_file().set_len(DEV_LEN).unwrap();
                 (case.write)(disk.as_file(), lbs);
-                let sigs = probe_foreign_signatures(disk.as_file(), DEV_LEN, lbs).unwrap();
+                let sigs = probe_foreign_signatures(disk.as_file(), DEV_LEN, lbs, false).unwrap();
                 let ctx = format!("extra(seed={seed:#x} lbs={lbs} case={})", case.name);
                 let expected_sigs: Vec<ForeignSignature> =
                     case.expected_sig.iter().cloned().collect();
@@ -3181,6 +3459,405 @@ mod tests {
                     if msg.contains("config metadata") && msg.contains("parity-0")
             ),
             "expected PreFlightFailed on meta_part_uuid, got: {meta_err:#}"
+        );
+    }
+
+    #[test]
+    fn probe_swap_fat_exfat_ntfs_and_f2fs_direct_signatures() {
+        let len = 128 << 10;
+
+        // 1. Linux swap (`SWAPSPACE2` across 4K/8K/16K/64K page sizes + UUID, and `SWAP-SPACE`).
+        for page_size in [4096u64, 8192, 16384, 65536] {
+            let tmp = temp_disk(len);
+            tmp.as_file()
+                .write_all_at(b"SWAPSPACE2", page_size - 10)
+                .unwrap();
+            tmp.as_file().write_all_at(&[0x77; 16], 1036).unwrap();
+            let sigs = probe_foreign_signatures(tmp.as_file(), len, 512, false).unwrap();
+            assert_eq!(
+                sigs,
+                vec![ForeignSignature::Filesystem {
+                    fs: FsSignature {
+                        kind: FsKind::Swap,
+                        uuid: format_uuid_be(&[0x77; 16]),
+                    },
+                    in_gpt_part: None,
+                }],
+                "page_size={page_size}"
+            );
+        }
+        {
+            let tmp = temp_disk(8192);
+            tmp.as_file().write_all_at(b"SWAP-SPACE", 4086).unwrap();
+            let sigs = probe_foreign_signatures(tmp.as_file(), 8192, 512, false).unwrap();
+            assert_eq!(
+                sigs,
+                vec![ForeignSignature::Filesystem {
+                    fs: FsSignature {
+                        kind: FsKind::Swap,
+                        uuid: String::new(),
+                    },
+                    in_gpt_part: None,
+                }]
+            );
+        }
+        // Tiny slice (< 4096 B) does not panic or match swap.
+        {
+            let tmp = temp_disk(2048);
+            let sigs = probe_foreign_signatures(tmp.as_file(), 2048, 512, false).unwrap();
+            assert!(sigs.is_empty());
+        }
+
+        // 2. FAT12 / FAT16 / FAT / FAT32 + negative checks (direct VBR must NOT
+        //    emit a spurious legacy MBR signature or block `--keep-existing-data`).
+        let assert_direct_vbr_adoptable = |path: &Path, sigs: &[ForeignSignature], kind: FsKind| {
+            assert_eq!(
+                sigs,
+                &[ForeignSignature::Filesystem {
+                    fs: FsSignature {
+                        kind: kind.clone(),
+                        uuid: String::new(),
+                    },
+                    in_gpt_part: None,
+                }],
+                "direct {kind:?} VBR must not emit legacy MBR: {sigs:?}"
+            );
+            let summary = classify_signatures(sigs);
+            assert!(
+                !summary.blocks_adopt() && summary.is_adoptable_existing(),
+                "direct {kind:?} VBR must remain adoptable: {summary:?}"
+            );
+            let inspected = synthetic_inspected(path, sigs, &summary);
+            let assessment = assess_target_policy(
+                &inspected,
+                TargetRole::DataAdd,
+                PreflightOpts {
+                    adopt: true,
+                    force: false,
+                },
+            );
+            assert_eq!(
+                assessment.outcome,
+                Ok(PlannedAction::AdoptZeroTouch),
+                "direct {kind:?} VBR partition leaf must pass adopt policy"
+            );
+        };
+
+        for (bps, spc, label_off, label) in [
+            (512u16, 1u8, 54u64, b"FAT12   "),
+            (1024u16, 4u8, 54u64, b"FAT16   "),
+            (2048u16, 8u8, 54u64, b"FAT     "),
+            (4096u16, 16u8, 82u64, b"FAT32   "),
+        ] {
+            let tmp = temp_disk(len);
+            tmp.as_file().write_all_at(&bps.to_le_bytes(), 11).unwrap();
+            tmp.as_file().write_all_at(&[spc], 13).unwrap();
+            tmp.as_file().write_all_at(label, label_off).unwrap();
+            tmp.as_file().write_all_at(&[0x55, 0xAA], 510).unwrap();
+            let sigs = probe_foreign_signatures(tmp.as_file(), len, 512, false).unwrap();
+            assert_direct_vbr_adoptable(tmp.path(), &sigs, FsKind::Fat);
+        }
+        // Invalid bps (768) or non-power-of-two spc (3) or missing 0x55AA must NOT match FAT;
+        // invalid FAT with 0x55AA falls back to legacy MBR detection.
+        for (bps, spc, boot_sig) in [
+            (768u16, 1u8, [0x55u8, 0xAA]),
+            (512u16, 0u8, [0x55, 0xAA]),
+            (512u16, 3u8, [0x55, 0xAA]),
+            (512u16, 4u8, [0x00, 0x00]),
+        ] {
+            let tmp = temp_disk(len);
+            tmp.as_file().write_all_at(&bps.to_le_bytes(), 11).unwrap();
+            tmp.as_file().write_all_at(&[spc], 13).unwrap();
+            tmp.as_file().write_all_at(b"FAT32   ", 82).unwrap();
+            tmp.as_file().write_all_at(&boot_sig, 510).unwrap();
+            let sigs = probe_foreign_signatures(tmp.as_file(), len, 512, false).unwrap();
+            let expected = if boot_sig == [0x55, 0xAA] {
+                vec![ForeignSignature::Mbr { protective: false }]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(
+                sigs, expected,
+                "unexpected match for bps={bps} spc={spc} sig={boot_sig:?}: {sigs:?}"
+            );
+        }
+
+        // 3. exFAT (`EXFAT   ` @ 3..11, 0x55AA @ 510, bytes 11..64 all zero).
+        {
+            let tmp = temp_disk(len);
+            tmp.as_file().write_all_at(b"EXFAT   ", 3).unwrap();
+            tmp.as_file().write_all_at(&[0x55, 0xAA], 510).unwrap();
+            let sigs = probe_foreign_signatures(tmp.as_file(), len, 512, false).unwrap();
+            assert_direct_vbr_adoptable(tmp.path(), &sigs, FsKind::Exfat);
+
+            // Non-zero byte in 11..64 invalidates exFAT (leaving only legacy MBR @ 510).
+            tmp.as_file().write_all_at(&[1u8], 32).unwrap();
+            let sigs_bad = probe_foreign_signatures(tmp.as_file(), len, 512, false).unwrap();
+            assert_eq!(sigs_bad, vec![ForeignSignature::Mbr { protective: false }]);
+        }
+
+        // 4. NTFS (`NTFS    ` @ 3..11, 0x55AA @ 510).
+        {
+            let tmp = temp_disk(len);
+            tmp.as_file().write_all_at(b"NTFS    ", 3).unwrap();
+            let sigs_no_sig = probe_foreign_signatures(tmp.as_file(), len, 512, false).unwrap();
+            assert!(sigs_no_sig.is_empty());
+
+            tmp.as_file().write_all_at(&[0x55, 0xAA], 510).unwrap();
+            let sigs = probe_foreign_signatures(tmp.as_file(), len, 512, false).unwrap();
+            assert_direct_vbr_adoptable(tmp.path(), &sigs, FsKind::Ntfs);
+        }
+
+        // 5. f2fs (`0xF2F5_2010` LE @ 1024..1028 + optional UUID @ 1024 + 108..124).
+        {
+            let tmp = temp_disk(len);
+            tmp.as_file()
+                .write_all_at(&0xF2F5_2010u32.to_le_bytes(), 1024)
+                .unwrap();
+            let sigs_no_uuid = probe_foreign_signatures(tmp.as_file(), len, 512, false).unwrap();
+            assert_eq!(
+                sigs_no_uuid,
+                vec![ForeignSignature::Filesystem {
+                    fs: FsSignature {
+                        kind: FsKind::F2fs,
+                        uuid: String::new(),
+                    },
+                    in_gpt_part: None,
+                }]
+            );
+
+            tmp.as_file().write_all_at(&[0x88; 16], 1024 + 108).unwrap();
+            let sigs_uuid = probe_foreign_signatures(tmp.as_file(), len, 512, false).unwrap();
+            assert_eq!(
+                sigs_uuid,
+                vec![ForeignSignature::Filesystem {
+                    fs: FsSignature {
+                        kind: FsKind::F2fs,
+                        uuid: format_uuid_be(&[0x88; 16]),
+                    },
+                    in_gpt_part: None,
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn probe_gpt_inner_partitions_fs_lvm2_mdadm_skips_ferraid_and_handles_4kn_files() {
+        use crate::disk::gpt::{
+            EFI_SYSTEM_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID_BYTES, GptPartition,
+            LINUX_FILESYSTEM_TYPE_GUID_BYTES, LINUX_SWAP_TYPE_GUID_BYTES,
+        };
+
+        // 1. 512 B GPT disk with multiple child partitions:
+        //    - part 1: ESP with FAT32
+        //    - part 2: Linux swap (`SWAPSPACE2`)
+        //    - part 3: Linux FS with f2fs
+        //    - part 4: Linux FS with exFAT
+        //    - part 5: Linux FS with NTFS
+        //    - part 6: Linux FS with LVM2 PV
+        //    - part 7: Linux FS with mdadm v1.2 @ +4096
+        //    - part 8: FERRAID_PARITY_TYPE_GUID containing `XFSB` (MUST be skipped by FS probe!)
+        let dev_len = 16 << 20;
+        let lbs = 512u64;
+        let tmp = temp_disk(dev_len);
+        let mk_part = |part_num: u32, type_guid: [u8; 16], mb_idx: u64, name: &str| GptPartition {
+            part_num,
+            type_guid,
+            part_uuid: [part_num as u8; 16],
+            first_lba: (mb_idx << 20) / lbs,
+            last_lba: ((mb_idx + 1) << 20) / lbs - 1,
+            attributes: 0,
+            name: name.into(),
+        };
+        let parts = vec![
+            mk_part(1, EFI_SYSTEM_TYPE_GUID_BYTES, 1, "esp"),
+            mk_part(2, LINUX_SWAP_TYPE_GUID_BYTES, 2, "swap"),
+            mk_part(3, LINUX_FILESYSTEM_TYPE_GUID_BYTES, 3, "f2fs"),
+            mk_part(4, LINUX_FILESYSTEM_TYPE_GUID_BYTES, 4, "exfat"),
+            mk_part(5, LINUX_FILESYSTEM_TYPE_GUID_BYTES, 5, "ntfs"),
+            mk_part(6, LINUX_FILESYSTEM_TYPE_GUID_BYTES, 6, "lvm"),
+            mk_part(7, LINUX_FILESYSTEM_TYPE_GUID_BYTES, 7, "md"),
+            mk_part(8, FERRAID_PARITY_TYPE_GUID_BYTES, 8, "parity"),
+        ];
+        write_gpt_layout(
+            tmp.as_file(),
+            dev_len,
+            lbs,
+            generate_gpt_uuid().unwrap(),
+            &parts,
+        )
+        .unwrap();
+
+        let f = tmp.as_file();
+        // Part 1 @ 1 MiB: FAT32
+        f.write_all_at(&512u16.to_le_bytes(), (1 << 20) + 11)
+            .unwrap();
+        f.write_all_at(&[8u8], (1 << 20) + 13).unwrap();
+        f.write_all_at(b"FAT32   ", (1 << 20) + 82).unwrap();
+        f.write_all_at(&[0x55, 0xAA], (1 << 20) + 510).unwrap();
+        // Part 2 @ 2 MiB: Linux swap
+        f.write_all_at(b"SWAPSPACE2", (2 << 20) + 4086).unwrap();
+        // Part 3 @ 3 MiB: f2fs
+        f.write_all_at(&0xF2F5_2010u32.to_le_bytes(), (3 << 20) + 1024)
+            .unwrap();
+        // Part 4 @ 4 MiB: exFAT
+        f.write_all_at(b"EXFAT   ", (4 << 20) + 3).unwrap();
+        f.write_all_at(&[0x55, 0xAA], (4 << 20) + 510).unwrap();
+        // Part 5 @ 5 MiB: NTFS
+        f.write_all_at(b"NTFS    ", (5 << 20) + 3).unwrap();
+        f.write_all_at(&[0x55, 0xAA], (5 << 20) + 510).unwrap();
+        // Part 6 @ 6 MiB: LVM2 PV
+        f.write_all_at(b"LABELONE", (6 << 20) + 512).unwrap();
+        // Part 7 @ 7 MiB: mdadm v1.2
+        f.write_all_at(&0xA92B_4EFCu32.to_le_bytes(), (7 << 20) + 4096)
+            .unwrap();
+        // Part 8 @ 8 MiB: Ferraid parity partition carrying accidental `XFSB` bytes
+        f.write_all_at(b"XFSB", 8 << 20).unwrap();
+
+        let sigs = probe_foreign_signatures(f, dev_len, lbs, false).unwrap();
+        assert!(sigs.contains(&ForeignSignature::Filesystem {
+            fs: FsSignature {
+                kind: FsKind::Fat,
+                uuid: String::new(),
+            },
+            in_gpt_part: Some(1),
+        }));
+        assert!(sigs.contains(&ForeignSignature::Filesystem {
+            fs: FsSignature {
+                kind: FsKind::Swap,
+                uuid: String::new(),
+            },
+            in_gpt_part: Some(2),
+        }));
+        assert!(sigs.contains(&ForeignSignature::Filesystem {
+            fs: FsSignature {
+                kind: FsKind::F2fs,
+                uuid: String::new(),
+            },
+            in_gpt_part: Some(3),
+        }));
+        assert!(sigs.contains(&ForeignSignature::Filesystem {
+            fs: FsSignature {
+                kind: FsKind::Exfat,
+                uuid: String::new(),
+            },
+            in_gpt_part: Some(4),
+        }));
+        assert!(sigs.contains(&ForeignSignature::Filesystem {
+            fs: FsSignature {
+                kind: FsKind::Ntfs,
+                uuid: String::new(),
+            },
+            in_gpt_part: Some(5),
+        }));
+        assert!(sigs.contains(&ForeignSignature::Lvm2Pv {
+            in_gpt_part: Some(6),
+        }));
+        assert!(sigs.contains(&ForeignSignature::Mdadm {
+            offset: 4096,
+            in_gpt_part: Some(7),
+        }));
+        assert!(sigs.contains(&ForeignSignature::FerraidMetadata {
+            kind: FerraidMetaKind::ParityPartition,
+            array_guid: None,
+            in_gpt_part: Some(8),
+        }));
+        assert!(
+            !sigs.iter().any(|s| matches!(
+                s,
+                ForeignSignature::Filesystem {
+                    in_gpt_part: Some(8),
+                    ..
+                }
+            )),
+            "Ferraid parity partition must be skipped by inner FS probe: {sigs:?}"
+        );
+
+        // Display strings include `in GPT part N`.
+        let rendered: Vec<String> = sigs.iter().map(ToString::to_string).collect();
+        assert!(rendered.contains(&"Fat filesystem in GPT part 1".to_string()));
+        assert!(rendered.contains(&"Swap filesystem in GPT part 2".to_string()));
+        assert!(rendered.contains(&"LVM2 PV in GPT part 6".to_string()));
+        assert!(rendered.contains(&"mdadm superblock @ 4096 in GPT part 7".to_string()));
+
+        // Inner LVM2/mdadm blocks `--keep-existing-data` adoption cleanly.
+        let summary = classify_signatures(&sigs);
+        assert!(summary.has_lvm2 && summary.has_mdadm && summary.blocks_adopt());
+
+        // 2. 4Kn regular `.img` file fallback (`!is_block && logical_bs == 512`):
+        //    inspect_device_readonly (which reports logical_bs = 512 for regular files)
+        //    must still discover the 4Kn GPT and inner XFS/ext4/mdadm signatures!
+        let disk_4kn = temp_disk(8 << 20);
+        let p1_4kn = GptPartition {
+            part_num: 1,
+            type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+            part_uuid: [0x91; 16],
+            first_lba: (1 << 20) / 4096,
+            last_lba: (3 << 20) / 4096 - 1,
+            attributes: 0,
+            name: "data-4kn".into(),
+        };
+        let p2_4kn = GptPartition {
+            part_num: 2,
+            type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+            part_uuid: [0x92; 16],
+            first_lba: (3 << 20) / 4096,
+            last_lba: (5 << 20) / 4096 - 1,
+            attributes: 0,
+            name: "md-4kn".into(),
+        };
+        let tbl_4kn = write_gpt_layout(
+            disk_4kn.as_file(),
+            8 << 20,
+            4096,
+            generate_gpt_uuid().unwrap(),
+            &[p1_4kn, p2_4kn],
+        )
+        .unwrap();
+        disk_4kn.as_file().write_all_at(b"XFSB", 1 << 20).unwrap();
+        disk_4kn
+            .as_file()
+            .write_all_at(&[0x4A; 16], (1 << 20) + 32)
+            .unwrap();
+        // mdadm v1.0 at tail of part 2 (len = 2 MiB -> tail = 2 MiB - 8192).
+        let p2_tail = (3 << 20) + ((2 << 20) - 8192);
+        disk_4kn
+            .as_file()
+            .write_all_at(&0xA92B_4EFCu32.to_le_bytes(), p2_tail)
+            .unwrap();
+        disk_4kn
+            .as_file()
+            .write_all_at(&1u32.to_le_bytes(), p2_tail + 4)
+            .unwrap();
+
+        let insp_4kn = inspect_device_readonly(disk_4kn.path()).unwrap();
+        assert_eq!(insp_4kn.identity.logical_bs, 512);
+        assert!(insp_4kn.signatures.contains(&ForeignSignature::Gpt {
+            primary: true,
+            backup: true,
+            disk_guid: Some(tbl_4kn.disk_guid_str()),
+        }));
+        assert!(insp_4kn.signatures.contains(&ForeignSignature::Filesystem {
+            fs: FsSignature {
+                kind: FsKind::Xfs,
+                uuid: format_uuid_be(&[0x4A; 16]),
+            },
+            in_gpt_part: Some(1),
+        }));
+        assert!(insp_4kn.signatures.contains(&ForeignSignature::Mdadm {
+            offset: (2 << 20) - 8192,
+            in_gpt_part: Some(2),
+        }));
+        assert!(insp_4kn.summary.has_gpt && insp_4kn.summary.has_mdadm);
+
+        // When `is_block == true` and `logical_bs == 512`, no 4096 B fallback occurs.
+        let sigs_block_512 =
+            probe_foreign_signatures(disk_4kn.as_file(), 8 << 20, 512, true).unwrap();
+        assert!(
+            !sigs_block_512
+                .iter()
+                .any(|s| matches!(s, ForeignSignature::Gpt { .. })),
+            "is_block=true with logical_bs=512 must not fall back to 4096 B GPT: {sigs_block_512:?}"
         );
     }
 }

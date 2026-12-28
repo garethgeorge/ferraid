@@ -971,6 +971,11 @@ pub enum FsKind {
     Btrfs,
     Zfs,
     Luks,
+    Swap,
+    Fat,
+    Exfat,
+    Ntfs,
+    F2fs,
 }
 
 /// Read-only filesystem superblock signature.

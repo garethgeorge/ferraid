@@ -214,6 +214,8 @@ pub struct ConfirmFlags {
     pub adopt: bool,
     #[serde(default)]
     pub force: bool,
+    #[serde(default)]
+    pub allow_parity_invalidation: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirm_pool: Option<String>,
 }
@@ -488,6 +490,7 @@ mod tests {
                 confirm: ConfirmFlags {
                     adopt: true,
                     force: false,
+                    allow_parity_invalidation: true,
                     confirm_pool: Some("tank".into()),
                 },
             },
@@ -525,6 +528,14 @@ mod tests {
         let hdr: WireHeader = serde_json::from_str(future).unwrap();
         assert_eq!(hdr.protocol_version, 99);
         assert_eq!(hdr.id, Some(7));
+
+        // Legacy ConfirmFlags JSON omitting `allow_parity_invalidation` defaults to false.
+        let legacy_confirm: ConfirmFlags =
+            serde_json::from_str(r#"{"adopt":true,"force":false}"#).unwrap();
+        assert!(legacy_confirm.adopt);
+        assert!(!legacy_confirm.force);
+        assert!(!legacy_confirm.allow_parity_invalidation);
+        assert_eq!(legacy_confirm.confirm_pool, None);
     }
 
     #[test]
@@ -586,6 +597,7 @@ mod tests {
                 required_confirmations: ConfirmFlags {
                     adopt: false,
                     force: true,
+                    allow_parity_invalidation: false,
                     confirm_pool: None,
                 },
             }),

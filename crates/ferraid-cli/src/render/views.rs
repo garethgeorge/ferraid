@@ -185,8 +185,9 @@ pub fn format_action_plan(plan: &ActionPlan, style: RenderStyle) -> String {
                 PlanImpact::ZeroFillsDevice { device, bytes } => {
                     let _ = writeln!(
                         out,
-                        "    {} ZeroFillsDevice: {device} -- offline zero-fill of {} before config commit",
-                        style.cyan(bullet),
+                        "    {} {}: {device} -- zero-fills {} before config commit; ALL EXISTING DATA WILL BE DESTROYED",
+                        style.red(bullet),
+                        style.red("ZeroFillsDevice"),
                         human_bytes(*bytes)
                     );
                 }
@@ -222,6 +223,9 @@ pub fn format_action_plan(plan: &ActionPlan, style: RenderStyle) -> String {
     let mut flags = Vec::new();
     if req.adopt {
         flags.push("--keep-existing-data".to_string());
+    }
+    if req.allow_parity_invalidation {
+        flags.push("--allow-parity-invalidation".to_string());
     }
     if req.force {
         flags.push("--force".to_string());

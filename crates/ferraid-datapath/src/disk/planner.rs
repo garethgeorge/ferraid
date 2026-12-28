@@ -377,6 +377,15 @@ pub fn check_confirmations(
                 .into(),
         ));
     }
+    if required.allow_parity_invalidation && !provided.allow_parity_invalidation {
+        return Err(PlanError::MissingConfirmation(
+            "confirmation required: adopting existing data into an existing pool invalidates ALL \
+             existing parity and leaves the array unprotected during a full parity resync; \
+             prefer adding a cleared disk and copying data onto it, or pass \
+             --allow-parity-invalidation alongside --keep-existing-data to accept this exposure window"
+                .into(),
+        ));
+    }
     if let Some(ref expected) = required.confirm_pool {
         let matched = provided
             .confirm_pool
@@ -456,7 +465,7 @@ mod tests {
                     dev_num: (8, 0),
                 },
                 signatures: vec![
-                    ForeignSignature::Lvm2Pv,
+                    ForeignSignature::Lvm2Pv { in_gpt_part: None },
                     ForeignSignature::Mbr { protective: true },
                 ],
                 summary: classify_signatures(&[]),
@@ -523,9 +532,10 @@ mod tests {
 
         // Mutating signatures, mounts, or holders changes the digest; duplicates dedup identically.
         let mut d0_sig = d0.clone();
-        d0_sig
-            .signatures
-            .push(ForeignSignature::Mdadm { offset: 4096 });
+        d0_sig.signatures.push(ForeignSignature::Mdadm {
+            offset: 4096,
+            in_gpt_part: None,
+        });
         assert_ne!(
             base_single,
             fingerprint_plan(Some(g1), 7, FingerprintTarget::Devices(&[&d0_sig]))
@@ -818,6 +828,7 @@ mod tests {
         let req = ConfirmFlags {
             adopt: true,
             force: true,
+            allow_parity_invalidation: false,
             confirm_pool: Some("tank".into()),
         };
         assert!(check_confirmations(&req, &ConfirmFlags::default()).is_err());
@@ -827,6 +838,7 @@ mod tests {
                 &ConfirmFlags {
                     adopt: true,
                     force: true,
+                    allow_parity_invalidation: false,
                     confirm_pool: Some("wrong".into()),
                 }
             )
@@ -838,8 +850,49 @@ mod tests {
                 &ConfirmFlags {
                     adopt: true,
                     force: true,
+                    allow_parity_invalidation: false,
                     confirm_pool: Some("tank".into()),
                 }
+            )
+            .is_ok()
+        );
+
+        // `allow_parity_invalidation` must be explicitly provided and is never bypassed by `force`.
+        let parity_inv_req = ConfirmFlags {
+            adopt: true,
+            allow_parity_invalidation: true,
+            ..Default::default()
+        };
+        let err_inv = check_confirmations(
+            &parity_inv_req,
+            &ConfirmFlags {
+                adopt: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_inv.contains("--allow-parity-invalidation"));
+        assert!(err_inv.contains("invalidates ALL existing parity"));
+        assert!(
+            check_confirmations(
+                &parity_inv_req,
+                &ConfirmFlags {
+                    force: true,
+                    ..Default::default()
+                },
+            )
+            .is_err(),
+            "--force must not bypass --allow-parity-invalidation"
+        );
+        assert!(
+            check_confirmations(
+                &parity_inv_req,
+                &ConfirmFlags {
+                    adopt: true,
+                    allow_parity_invalidation: true,
+                    ..Default::default()
+                },
             )
             .is_ok()
         );

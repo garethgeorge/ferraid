@@ -359,11 +359,16 @@ fn action_plan_and_mounted_refusal_render_cleanly() {
         target_fingerprint: "7a9f2c11aabbccddeeff001122334455".into(),
         impacts: vec![
             PlanImpact::FullParityResync { bytes: 4 << 30 },
+            PlanImpact::ZeroFillsDevice {
+                device: "/dev/sde".into(),
+                bytes: 2 << 30,
+            },
             PlanImpact::SingleConfigCopyWarning { parity_count: 2 },
         ],
         required_confirmations: ConfirmFlags {
             adopt: true,
             force: false,
+            allow_parity_invalidation: true,
             confirm_pool: None,
         },
     };
@@ -371,8 +376,19 @@ fn action_plan_and_mounted_refusal_render_cleanly() {
     assert!(txt.contains("PLAN  add 1 data disk"));
     assert!(txt.contains("seqno 9, fp 7a9f2c11aabb..."));
     assert!(txt.contains("FullParityResync"));
+    assert!(txt.contains("ZeroFillsDevice: /dev/sde"));
+    assert!(txt.contains("ALL EXISTING DATA WILL BE DESTROYED"));
     assert!(txt.contains("host-only pool with P=2"));
-    assert!(txt.contains("--keep-existing-data"));
+    assert!(txt.contains("--keep-existing-data --allow-parity-invalidation"));
+
+    // Color mode must style ZeroFillsDevice in red (destructive), never cyan.
+    let fancy = format_action_plan(&plan, RenderStyle::FANCY);
+    let red_zero = RenderStyle::FANCY.red("ZeroFillsDevice");
+    let red_bullet = RenderStyle::FANCY.red("•");
+    assert!(
+        fancy.contains(&format!("{red_bullet} {red_zero}: /dev/sde")),
+        "ZeroFillsDevice must render in red:\n{fancy:?}"
+    );
 
     let ref_txt = format_mounted_vdevs_refusal(
         "tank",

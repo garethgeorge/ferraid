@@ -466,17 +466,24 @@ pub enum DiskCommand {
         /// New parity disk device path (repeatable; allocates next unused P/Q/R slot up to 3 total).
         #[arg(long, required_unless_present = "data")]
         parity: Vec<PathBuf>,
-        /// Keep existing data on pre-populated new data disks.
+        /// Keep existing data on pre-populated new data disks (requires `--allow-parity-invalidation`).
         #[arg(long, conflicts_with_all = ["force", "clear", "precleared"])]
         keep_existing_data: bool,
+        /// Acknowledge that adopting existing data invalidates all existing parity until a full resync completes (required with `--keep-existing-data`).
+        #[arg(
+            long,
+            requires = "keep_existing_data",
+            conflicts_with_all = ["force", "clear", "precleared"]
+        )]
+        allow_parity_invalidation: bool,
         /// Offline zero-fill new data disk payload before config commit so existing parity stays valid.
-        #[arg(long, conflicts_with_all = ["keep_existing_data", "precleared"])]
+        #[arg(long, conflicts_with_all = ["keep_existing_data", "allow_parity_invalidation", "precleared"])]
         clear: bool,
         /// Skip zeroing new data disks (caller asserts all payload bytes are already zero; un-zeroed bytes invalidate parity).
-        #[arg(long, conflicts_with_all = ["keep_existing_data", "clear"])]
+        #[arg(long, conflicts_with_all = ["keep_existing_data", "allow_parity_invalidation", "clear"])]
         precleared: bool,
         /// Overwrite existing foreign signatures on new disks.
-        #[arg(long, conflicts_with = "keep_existing_data")]
+        #[arg(long, conflicts_with_all = ["keep_existing_data", "allow_parity_invalidation"])]
         force: bool,
         /// Override directory for external write-intent logs.
         #[arg(long)]
@@ -563,7 +570,7 @@ pub enum PlanConfirmOutcome {
 /// Evaluate [`ActionPlan`] confirmation rules:
 /// - `--dry-run`: return [`PlanConfirmOutcome::DryRun`] carrying both human and
 ///   JSON plan payloads so `main.rs` wraps `--json` in [`crate::output::CliJsonEnvelope`].
-/// - Validate all required [`ConfirmFlags`] (`--keep-existing-data`/`--force`/`--confirm-pool`),
+/// - Validate all required [`ConfirmFlags`] (`--keep-existing-data`/`--allow-parity-invalidation`/`--force`/`--confirm-pool`),
 ///   preserving typed [`PlanError::MissingConfirmation`] (`F-3`).
 /// - `--yes`: return [`PlanConfirmOutcome::Proceed`] immediately.
 /// - Interactive TTY: render plan + prompt `Proceed? [y/N]: ` strictly to `stderr`
@@ -953,6 +960,7 @@ fn dispatch_inner(
                 data,
                 parity,
                 keep_existing_data,
+                allow_parity_invalidation,
                 clear,
                 precleared,
                 force,
@@ -975,6 +983,7 @@ fn dispatch_inner(
                     data_init,
                     clear_mode,
                     force,
+                    allow_parity_invalidation,
                     host_config_dir,
                     intent_log_dir,
                     run_dir: run_dir.clone(),
@@ -1715,6 +1724,7 @@ mod tests {
             required_confirmations: ConfirmFlags {
                 adopt: true,
                 force: false,
+                allow_parity_invalidation: false,
                 confirm_pool: None,
             },
         };
@@ -1993,13 +2003,14 @@ mod tests {
                         clear,
                         precleared,
                         keep_existing_data,
+                        allow_parity_invalidation,
                         ..
                     },
             } => {
                 assert_eq!(pool, "tank");
                 assert!(data.is_empty());
                 assert_eq!(parity, vec![PathBuf::from("/dev/sdd")]);
-                assert!(!clear && !precleared && !keep_existing_data);
+                assert!(!clear && !precleared && !keep_existing_data && !allow_parity_invalidation);
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -2082,6 +2093,79 @@ mod tests {
             ])
             .is_err()
         );
+
+        // `--allow-parity-invalidation` pairs with `--keep-existing-data` and conflicts with
+        // `--force`, `--clear`, `--precleared`, and standalone use.
+        let add_adopt_pair = Cli::try_parse_from([
+            "ferraid",
+            "disk",
+            "add",
+            "tank",
+            "--data",
+            "/dev/sde",
+            "--keep-existing-data",
+            "--allow-parity-invalidation",
+        ])
+        .unwrap();
+        assert!(matches!(
+            add_adopt_pair.command,
+            Command::Disk {
+                action: DiskCommand::Add {
+                    keep_existing_data: true,
+                    allow_parity_invalidation: true,
+                    ..
+                }
+            }
+        ));
+        for bad_args in [
+            &[
+                "ferraid",
+                "disk",
+                "add",
+                "tank",
+                "--data",
+                "/dev/sde",
+                "--allow-parity-invalidation",
+            ][..],
+            &[
+                "ferraid",
+                "disk",
+                "add",
+                "tank",
+                "--data",
+                "/dev/sde",
+                "--keep-existing-data",
+                "--allow-parity-invalidation",
+                "--force",
+            ][..],
+            &[
+                "ferraid",
+                "disk",
+                "add",
+                "tank",
+                "--data",
+                "/dev/sde",
+                "--keep-existing-data",
+                "--allow-parity-invalidation",
+                "--clear",
+            ][..],
+            &[
+                "ferraid",
+                "disk",
+                "add",
+                "tank",
+                "--data",
+                "/dev/sde",
+                "--keep-existing-data",
+                "--allow-parity-invalidation",
+                "--precleared",
+            ][..],
+        ] {
+            assert!(
+                Cli::try_parse_from(bad_args).is_err(),
+                "expected clap conflict/requirement failure for {bad_args:?}"
+            );
+        }
 
         // 3. `ferraid status --format prometheus` (sole pool, named pool, `--all`)
         //    and mutual exclusion with `--json` while keeping `--json` untouched.
