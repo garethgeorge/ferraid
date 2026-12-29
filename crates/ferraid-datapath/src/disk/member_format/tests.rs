@@ -1012,8 +1012,239 @@ fn wipe_member_slices_raw_container_respects_allow_unowned_pool_headers() {
 }
 
 #[test]
+fn wipe_member_slices_detects_and_zeroes_config_slot_b_at_64kib_stride() {
+    use super::wipe::{AbHeaderLayout, has_nonzero_ab_header_pages};
+    use crate::disk::gpt::{GptPartition, gpt_bytes_to_guid};
+    use ferraid_core::format::config_page::{CONFIG_SLOT_STRIDE, DecodedConfigPage};
+    use ferraid_core::format::sealed::PAGE_SIZE;
+    use ferraid_core::meta::Hash128;
+
+    let dev_len = 8u64 << 20;
+    let lbs = 512u64;
+    let disk = temp_disk(dev_len);
+    let pool_guid = PoolGuid::from_bytes([0xD4; 16]).unwrap();
+
+    let meta_raw = generate_gpt_uuid().unwrap();
+    let meta_pu = PartUuid::try_from(gpt_bytes_to_guid(&meta_raw)).unwrap();
+    let intent_raw = generate_gpt_uuid().unwrap();
+    let intent_pu = PartUuid::try_from(gpt_bytes_to_guid(&intent_raw)).unwrap();
+
+    let meta_base = 1u64 << 20;
+    let intent_base = 2u64 << 20;
+    let part_len = 1u64 << 20;
+    let specs = vec![
+        GptPartition {
+            part_num: 1,
+            type_guid: FERRAID_META_TYPE_GUID_BYTES,
+            part_uuid: meta_raw,
+            first_lba: meta_base / lbs,
+            last_lba: (meta_base + part_len) / lbs - 1,
+            attributes: 0,
+            name: "meta-slot-b".into(),
+        },
+        GptPartition {
+            part_num: 2,
+            type_guid: FERRAID_INTENT_TYPE_GUID_BYTES,
+            part_uuid: intent_raw,
+            first_lba: intent_base / lbs,
+            last_lba: (intent_base + part_len) / lbs - 1,
+            attributes: 0,
+            name: "intent-wiped".into(),
+        },
+    ];
+    write_gpt_layout(
+        disk.as_file(),
+        dev_len,
+        lbs,
+        generate_gpt_uuid().unwrap(),
+        &specs,
+    )
+    .unwrap();
+
+    // Stamp valid v2 Config strictly in Slot B (`offset = CONFIG_SLOT_STRIDE = 65536`),
+    // leaving Slot A (`offset = 0`) all zeros!
+    let doc = ArrayMeta {
+        format_version: ARRAY_META_FORMAT_VERSION,
+        config_placement: ConfigPlacement::OnDisk,
+        array_guid: pool_guid,
+        array_name: PoolName::new("slotb").unwrap(),
+        region_size: REGION,
+        io_align: DEFAULT_IO_ALIGN,
+        members: vec![
+            MemberMeta::new_data(
+                PayloadPartUuid::from_bytes([0xE1; 16]).unwrap(),
+                DataSlot::new(0).unwrap(),
+                MemberState::Ok,
+                4 << 20,
+                Some(MetaPartUuid::from_guid(meta_pu.as_guid()).unwrap()),
+            ),
+            MemberMeta::new_parity(
+                PayloadPartUuid::from_bytes([0xE2; 16]).unwrap(),
+                ParityKind::P,
+                MemberState::Ok,
+                4 << 20,
+                0,
+                None,
+                None,
+            ),
+        ],
+    };
+    let slot_b_buf = DecodedConfigPage::encode_slot(&doc, 3, 5, Hash128::ZERO).unwrap();
+    disk.as_file()
+        .write_all_at(slot_b_buf.as_slice(), meta_base + CONFIG_SLOT_STRIDE)
+        .unwrap();
+
+    // Also stamp non-zero stale bitmap bytes at offset `CONFIG_SLOT_STRIDE` inside
+    // the already-wiped FERRAID_INTENT partition (header slots 0 and 4096 are all zero).
+    disk.as_file()
+        .write_all_at(&[0xFF; 64], intent_base + CONFIG_SLOT_STRIDE)
+        .unwrap();
+
+    // `has_nonzero_ab_header_pages` MUST detect Slot B @ 65536 for Config,
+    // and MUST NOT false-positive on offset 65536 for Intent!
+    assert!(
+        has_nonzero_ab_header_pages(
+            disk.as_file(),
+            lbs,
+            meta_base,
+            part_len,
+            AbHeaderLayout::Config
+        )
+        .unwrap()
+    );
+    assert!(
+        !has_nonzero_ab_header_pages(
+            disk.as_file(),
+            lbs,
+            intent_base,
+            part_len,
+            AbHeaderLayout::Intent
+        )
+        .unwrap()
+    );
+
+    // `wipe_member_slices_locked` MUST wipe Slot B on `meta_pu` and leave wiped `intent_pu` alone.
+    let backing = open_exclusive_backing::<ReadWrite>(disk.path()).unwrap();
+    let fdev = backing.clone_file_dev().unwrap();
+    let scope = WipeScope {
+        array_guid: pool_guid.as_guid(),
+        target_part_uuids: BTreeSet::from([meta_pu, intent_pu]),
+        keep_part_uuids: BTreeSet::new(),
+        allow_unowned_pool_headers: false,
+    };
+    assert!(wipe_member_slices_locked(&backing, &scope).unwrap());
+    assert!(
+        !has_nonzero_ab_header_pages(
+            backing.as_file(),
+            lbs,
+            meta_base,
+            part_len,
+            AbHeaderLayout::Config
+        )
+        .unwrap(),
+        "FERRAID_META Slot B @ 65536 must be zeroed"
+    );
+    assert!(
+        probe_sealed_config_or_intent(backing.as_file(), lbs, &fdev, meta_base, part_len)
+            .unwrap()
+            .is_none()
+    );
+    // Verify Slot B Page 0 is literally zeroed on disk.
+    let mut slot_b_after = vec![0xAAu8; PAGE_SIZE];
+    backing
+        .as_file()
+        .read_exact_at(&mut slot_b_after, meta_base + CONFIG_SLOT_STRIDE)
+        .unwrap();
+    assert!(slot_b_after.iter().all(|&b| b == 0));
+
+    // Re-running wipe now reports Ok(false) because both Config headers AND Intent headers are blank.
+    assert!(!wipe_member_slices_locked(&backing, &scope).unwrap());
+}
+
+#[test]
+fn wipe_member_slices_raw_container_zeroes_both_intent_and_config_slot_b() {
+    use ferraid_core::format::config_page::{
+        CONFIG_MIN_BYTES, CONFIG_SLOT_STRIDE, DecodedConfigPage,
+    };
+    use ferraid_core::format::sealed::PAGE_SIZE;
+    use ferraid_core::intent::encode_intent_header_page;
+    use ferraid_core::meta::Hash128;
+
+    let disk = temp_disk(CONFIG_MIN_BYTES);
+    let pool_guid = PoolGuid::from_bytes([0xD5; 16]).unwrap();
+    let parity_pu = PayloadPartUuid::from_bytes([0xE4; 16]).unwrap();
+
+    let doc = ArrayMeta {
+        format_version: ARRAY_META_FORMAT_VERSION,
+        config_placement: ConfigPlacement::OnDisk,
+        array_guid: pool_guid,
+        array_name: PoolName::new("rawboth").unwrap(),
+        region_size: REGION,
+        io_align: DEFAULT_IO_ALIGN,
+        members: vec![
+            MemberMeta::new_data(
+                PayloadPartUuid::from_bytes([0xE3; 16]).unwrap(),
+                DataSlot::new(0).unwrap(),
+                MemberState::Ok,
+                4 << 20,
+                None,
+            ),
+            MemberMeta::new_parity(
+                parity_pu,
+                ParityKind::P,
+                MemberState::Ok,
+                4 << 20,
+                0,
+                None,
+                None,
+            ),
+        ],
+    };
+    let cfg_slot_a = DecodedConfigPage::encode_slot(&doc, 1, 1, Hash128::ZERO).unwrap();
+    let cfg_slot_b = DecodedConfigPage::encode_slot(&doc, 2, 2, Hash128::ZERO).unwrap();
+    let iparams = intent_params_with_epoch(
+        *pool_guid.as_bytes(),
+        *parity_pu.as_bytes(),
+        REGION,
+        4 << 20,
+        0,
+    );
+    let intent_slot_b = encode_intent_header_page(&iparams, 3, true).unwrap();
+
+    // Stamp Config Slot A @ 0, Intent Slot B @ 4096, and Config Slot B @ 65536
+    // on a raw (non-GPT) container image.
+    disk.as_file()
+        .write_all_at(cfg_slot_a.as_slice(), 0)
+        .unwrap();
+    disk.as_file()
+        .write_all_at(&intent_slot_b, PAGE_SIZE as u64)
+        .unwrap();
+    disk.as_file()
+        .write_all_at(cfg_slot_b.as_slice(), CONFIG_SLOT_STRIDE)
+        .unwrap();
+
+    let backing = open_exclusive_backing::<ReadWrite>(disk.path()).unwrap();
+    let scope = WipeScope {
+        array_guid: pool_guid.as_guid(),
+        target_part_uuids: BTreeSet::new(),
+        keep_part_uuids: BTreeSet::new(),
+        allow_unowned_pool_headers: true,
+    };
+    assert!(wipe_member_slices_locked(&backing, &scope).unwrap());
+
+    for off in [0u64, PAGE_SIZE as u64, CONFIG_SLOT_STRIDE] {
+        let mut page = vec![0xAAu8; PAGE_SIZE];
+        backing.as_file().read_exact_at(&mut page, off).unwrap();
+        assert!(
+            page.iter().all(|&b| b == 0),
+            "raw-container wipe must zero header page @ {off}"
+        );
+    }
+}
+
+#[test]
 fn wipe_member_slices_propagates_eio_and_slice_errors_on_target_and_unowned_paths() {
-    use super::wipe::{has_nonzero_ab_header_pages, wipe_member_slices_with};
+    use super::wipe::{AbHeaderLayout, has_nonzero_ab_header_pages, wipe_member_slices_with};
     use crate::disk::gpt::{GptPartition, gpt_bytes_to_guid};
     use std::fs::OpenOptions;
     use std::io;
@@ -1061,7 +1292,7 @@ fn wipe_member_slices_propagates_eio_and_slice_errors_on_target_and_unowned_path
     let err_target_eio = wipe_member_slices_with(
         &backing,
         &target_scope,
-        |_, _, _, _| Err(io::Error::from_raw_os_error(libc::EIO).into()),
+        |_, _, _, _, _| Err(io::Error::from_raw_os_error(libc::EIO).into()),
         probe_sealed_config_or_intent,
     )
     .unwrap_err();
@@ -1110,7 +1341,7 @@ fn wipe_member_slices_propagates_eio_and_slice_errors_on_target_and_unowned_path
 
     // 4. Direct helper read error (`O_WRONLY` -> EBADF on pread) propagates from `has_nonzero_ab_header_pages`.
     let wronly = OpenOptions::new().write(true).open(raw.path()).unwrap();
-    assert!(has_nonzero_ab_header_pages(&wronly, 512, 0, 16384).is_err());
+    assert!(has_nonzero_ab_header_pages(&wronly, 512, 0, 16384, AbHeaderLayout::Config).is_err());
 
     // 5. Real `wipe_member_slices_locked` against a post-open-truncated backing (primary GPT intact,
     //    partition at 4 MiB past EOF) returns Err on BOTH `is_target` and `allow_unowned_pool_headers`.
@@ -1460,7 +1691,9 @@ fn gen_member_gpt_specs(
             max_len
         } else {
             let min_lbas = if is_meta && !cfg.tiny_meta {
-                (8192 / cfg.lbs).min(max_len).max(1)
+                (ferraid_core::format::config_page::CONFIG_MIN_BYTES / cfg.lbs)
+                    .min(max_len)
+                    .max(1)
             } else if is_adopt && !cfg.tiny_adoptable {
                 (4096 / cfg.lbs).min(max_len).max(1)
             } else {

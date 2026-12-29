@@ -1,4 +1,4 @@
-//! Host-side 8 KiB `config.img` replica helpers and unprivileged offline pool
+//! Host-side 128 KiB `config.img` replica helpers and unprivileged offline pool
 //! config scanning in the host config directory.
 //!
 //! Layout and durability contract:
@@ -6,7 +6,7 @@
 //!   overridable by a single optional `--host-config-dir <DIR>`.
 //! - Each pool holds `<dir>/<pool_guid_hex>/config.img` (`0750 root:ferraid-mon`
 //!   dir, `0640 root:ferraid-mon` file).
-//! - `config.img` is an 8 KiB dual-slot `ConfigPage` file (`CONFIG_MIN_BYTES`),
+//! - `config.img` is a 128 KiB dual-slot v2 config file (`CONFIG_MIN_BYTES`),
 //!   identical in format to GPT Partition 2.
 //! - Offline read-only discovery (`scan_host_configs`, `read_verified_config_img`)
 //!   opens `config.img` via `open_inspect_backing` (never `LOCK_EX`) so it works
@@ -31,10 +31,10 @@ use crate::disk::select::select_by_pool_selector;
 /// Production base directory for host-side pool config replicas.
 pub const DEFAULT_POOLS_DIR: &str = "/var/lib/ferraid/pools";
 
-/// 8 KiB dual-slot `ConfigPage` file inside a pool directory.
+/// 128 KiB dual-slot v2 config file inside a pool directory.
 pub const CONFIG_IMG_FILENAME: &str = "config.img";
 
-/// Exact required byte size of a host `config.img` file (`8192` = 2 x 4 KiB slots).
+/// Exact required byte size of a host `config.img` file (`131072` = 2 x 64 KiB slots).
 pub const CONFIG_IMG_BYTES: u64 = CONFIG_MIN_BYTES;
 
 /// Environment variable overriding the `/var/lib/ferraid` base directory
@@ -103,9 +103,9 @@ pub fn pool_intent_path(intent_dir: &Path, pool_id: &str, member_id: &str) -> Pa
 }
 
 /// Ensure the parent directory (`0750`, best-effort `ferraid-mon` group) and
-/// 8 KiB `config.img` (`0640`, best-effort `ferraid-mon` group) exist and are
-/// durably sized (`set_len(8192)` + `sync_all()` + `fsync_dir(parent)`) BEFORE
-/// opening via `FileDev` / `UringDev`.
+/// 128 KiB `config.img` (`0640`, best-effort `ferraid-mon` group) exist and are
+/// durably sized (`set_len(CONFIG_IMG_BYTES)` + `sync_all()` +
+/// `fsync_dir(parent)`) BEFORE opening via `FileDev` / `UringDev`.
 pub fn create_or_ensure_config_img(path: &Path) -> Result<EnsureFileResult> {
     let _parent = path
         .parent()
@@ -508,7 +508,7 @@ mod tests {
         let pool_guid = guid(3);
         let meta = make_meta(pool_guid, "beta", ConfigPlacement::OnDisk);
 
-        let p0_dev = FileDev::create_sized(&p0_path, 64 << 10).unwrap();
+        let p0_dev = FileDev::create_sized(&p0_path, CONFIG_MIN_BYTES).unwrap();
         let host_cfg = host_config_path(&pools_base.join(pool_guid.to_hex()));
         create_or_ensure_config_img(&host_cfg).unwrap();
         let h_dev = FileDev::open(&host_cfg, true).unwrap();

@@ -1119,8 +1119,8 @@ fn mid_rebuild_crash_resumed_at_cursor_bytes_matches_oracle() {
                 parity_epoch: 0,
             }],
         };
-        let state_page = persisted_state.encode_page().unwrap();
-        let reloaded_doc = TaskCheckpoints::decode_page(&state_page).unwrap();
+        let state_page = persisted_state.encode_bytes().unwrap();
+        let reloaded_doc = TaskCheckpoints::decode_bytes(&state_page).unwrap();
         let reloaded_state = &reloaded_doc.entries[0];
         assert_eq!(reloaded_state.cursor_bytes, checkpoint);
 

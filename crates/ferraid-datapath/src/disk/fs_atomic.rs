@@ -215,7 +215,7 @@ fn ensure_dir_mode_with_group_fallback_tracking(
 /// Required regular-file length policy for [`ensure_sized_regular_file`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RegularFileSize {
-    /// Set file length to the exact byte count (e.g. 8 KiB `config.img`).
+    /// Set file length to the exact byte count (e.g. 128 KiB `config.img`).
     Exact(u64),
     /// Grow file to at least `min_len` bytes without truncating larger files
     /// (e.g. host `intent_*.img`).

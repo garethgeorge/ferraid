@@ -804,7 +804,7 @@ fn sim_online_clear_grow_over_nonzero_parity_tail_crash_p0_death_and_tail_recons
                 parity_epoch: 0,
             }],
         };
-        cp.encode_page()
+        cp.encode_bytes()
             .expect("encode valid checkpoints.state page")
     };
     for dev in [&d0, &d1, &d2, &p0, &p1, &p0_int, &p1_int] {
@@ -815,7 +815,7 @@ fn sim_online_clear_grow_over_nonzero_parity_tail_crash_p0_death_and_tail_recons
     //     mid-`ParityTail` -> fence `P0` (`Failed`, `parity_epoch == 1`) before
     //     advancing checkpoint / promoting `d2`, finish across surviving `Q`! ---
     let decoded_cp =
-        TaskCheckpoints::decode_page(&cp_page_bytes).expect("decode checkpoints.state");
+        TaskCheckpoints::decode_bytes(&cp_page_bytes).expect("decode checkpoints.state");
     assert_eq!(decoded_cp.entries.len(), 1);
     let entry = &decoded_cp.entries[0];
     let resume_cursor = match compute_resume_plan(

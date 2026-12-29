@@ -744,8 +744,8 @@ mod tests {
 
     #[test]
     fn dry_run_surfaces_real_validation_force_semantics_and_torn_import() {
-        use ferraid_core::format::config_page::ConfigPage;
-        use ferraid_core::format::sealed::{PAGE_SIZE, SealedPage};
+        use ferraid_core::format::config_page::{CONFIG_SLOT_STRIDE, DecodedConfigPage};
+        use ferraid_core::format::sealed::PAGE_SIZE;
         use ferraid_core::meta::PoolGuid;
         use ferraid_proto::rpc::PlanImpact;
         use std::os::unix::fs::FileExt;
@@ -904,11 +904,9 @@ mod tests {
             .filter_map(|s| {
                 let mut raw = [0u8; PAGE_SIZE];
                 d0_file
-                    .read_exact_at(&mut raw, meta_off + s * PAGE_SIZE as u64)
+                    .read_exact_at(&mut raw, meta_off + s * CONFIG_SLOT_STRIDE)
                     .unwrap();
-                let decoded = SealedPage::open::<ConfigPage>(&raw)?
-                    .decode_and_verify(Some(&ag))
-                    .ok()?;
+                let decoded = DecodedConfigPage::decode_slot(&raw, Some(ag)).ok()?;
                 Some((s, decoded))
             })
             .max_by_key(|(_, d)| d.seqno)
@@ -921,11 +919,18 @@ mod tests {
         {
             *parity_epoch = 1;
         }
-        let page =
-            ConfigPage::encode_page(&torn, best.seqno + 1, best.epoch + 1, best.payload_hash)
-                .unwrap();
+        let encoded = DecodedConfigPage::encode_slot(
+            &torn,
+            best.seqno + 1,
+            best.epoch + 1,
+            best.payload_hash,
+        )
+        .unwrap();
         d0_file
-            .write_all_at(&page, meta_off + (1 - slot) * PAGE_SIZE as u64)
+            .write_all_at(
+                encoded.as_slice(),
+                meta_off + (1 - slot) * CONFIG_SLOT_STRIDE,
+            )
             .unwrap();
         d0_file.sync_all().unwrap();
         drop(d0_file);
@@ -2750,8 +2755,8 @@ mod tests {
     #[test]
     fn cli_pool_recover_accept_replica_displays_conflict_table_and_resolves_split_brain() {
         use clap::Parser as _;
-        use ferraid_core::format::config_page::ConfigPage;
-        use ferraid_core::format::sealed::{PAGE_SIZE, SealedPage};
+        use ferraid_core::format::config_page::{CONFIG_SLOT_STRIDE, DecodedConfigPage};
+        use ferraid_core::format::sealed::PAGE_SIZE;
         use ferraid_core::meta::{PoolGuid, PoolName};
         use std::os::unix::fs::FileExt;
 
@@ -2790,22 +2795,27 @@ mod tests {
             let (slot, cur) = (0u64..2)
                 .filter_map(|s| {
                     let mut raw = [0u8; PAGE_SIZE];
-                    f.read_exact_at(&mut raw, meta_off + s * PAGE_SIZE as u64)
+                    f.read_exact_at(&mut raw, meta_off + s * CONFIG_SLOT_STRIDE)
                         .unwrap();
-                    let dec = SealedPage::open::<ConfigPage>(&raw)?
-                        .decode_and_verify(Some(&ag))
-                        .ok()?;
+                    let dec = DecodedConfigPage::decode_slot(&raw, Some(ag)).ok()?;
                     Some((s, dec))
                 })
                 .max_by_key(|(_, d)| d.seqno)
                 .unwrap();
             let mut next = cur.meta.clone();
             next.array_name = PoolName::new(new_name).unwrap();
-            let page =
-                ConfigPage::encode_page(&next, cur.seqno + 1, cur.epoch + 1, cur.payload_hash)
-                    .unwrap();
-            f.write_all_at(&page, meta_off + (1 - slot) * PAGE_SIZE as u64)
-                .unwrap();
+            let encoded = DecodedConfigPage::encode_slot(
+                &next,
+                cur.seqno + 1,
+                cur.epoch + 1,
+                cur.payload_hash,
+            )
+            .unwrap();
+            f.write_all_at(
+                encoded.as_slice(),
+                meta_off + (1 - slot) * CONFIG_SLOT_STRIDE,
+            )
+            .unwrap();
             f.sync_all().unwrap();
         };
         write_fork(&d0, "split_d0");

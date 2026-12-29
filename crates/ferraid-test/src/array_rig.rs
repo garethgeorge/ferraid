@@ -78,7 +78,7 @@ impl ArrayRig {
     /// Build and format a symmetric `ConfigPlacement::OnDisk` array whose data vdevs
     /// expose the given USABLE byte sizes, with `parity_count` parity disks.
     /// Every member disk gets Partition 1 (payload) + 1 MiB Partition 2
-    /// (`ConfigPage`), paired with an isolated per-rig `host_config_dir`
+    /// (`DecodedConfigPage`), paired with an isolated per-rig `host_config_dir`
     /// (`config.img` + `intent_*.img`) under `<scratch>/pools`.
     pub fn create(data_sizes: &[u64], parity_count: usize) -> Result<Self> {
         anyhow::ensure!(!data_sizes.is_empty(), "rig needs at least one data disk");

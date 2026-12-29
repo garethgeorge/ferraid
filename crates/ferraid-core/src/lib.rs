@@ -13,8 +13,9 @@
 //! [`disk_ref`] / [`parity`] (positional geometry and `GF(2^8)` P/Q/R codec),
 //! [`sync`] (clock-free `AsyncMutex`, FIFO `RangeLockTable`, drain-all `join`),
 //! and [`mod@format`] / [`meta`] / [`config_store`] / [`intent`] / [`checkpoints`]
-//! (4 KiB XXH3-128 sealed pages, A/B pairs, 1-phase config mirror, write-intent
-//! logs, and unified resumable task checkpoints).
+//! (v2 `SealedFrame` XXH3-128 containers, `ciborium` CBOR schemas, generalized
+//! `AbSlot` A/B pairs, 1-phase config mirror, write-intent logs, and unified
+//! resumable task checkpoints).
 
 #![allow(async_fn_in_trait)]
 

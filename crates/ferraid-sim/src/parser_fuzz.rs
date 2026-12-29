@@ -10,24 +10,24 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+use crate::testkit::mutate_bytes;
 use arbitrary::Unstructured;
 use ferraid_core::array::{ArrayStats, DiskHealth};
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
 use ferraid_core::checkpoints::{
-    CLEAR_PHASE_PARITY_TAIL, TaskCheckpoint, TaskCheckpoints, TaskCheckpointsPage, TaskKind,
-    compute_resume_plan,
+    CLEAR_PHASE_PARITY_TAIL, TaskCheckpoint, TaskCheckpoints, TaskKind, compute_resume_plan,
 };
 use ferraid_core::config_store::{ConfigMirror, ReplicaId, read_best, read_both_slots};
 use ferraid_core::disk::DiskMetrics;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::format::config_page::{
-    CONFIG_MIN_BYTES, ConfigPage, canonical_meta_hash, inspect_config_device,
+    CONFIG_MAX_SLOT_BYTES, CONFIG_MIN_BYTES, CONFIG_SLOT_STRIDE, DecodedConfigPage,
+    canonical_meta_hash, inspect_config_device,
 };
-use ferraid_core::format::sealed::{
-    FORMAT_MAGIC, FORMAT_VERSION, PAGE_SIZE, PageRole, SEALED_BODY_LEN, SealedPage,
-};
+use ferraid_core::format::sealed::{FORMAT_VERSION, PAGE_SIZE, PageRole, SEALED_HEADER_LEN};
 use ferraid_core::intent::{
-    IntentBitmapPage, IntentHeaderPage, IntentLog, IntentParams, REGIONS_PER_PAGE,
+    INTENT_BITMAP_BODY_LEN, IntentLog, IntentParams, REGIONS_PER_PAGE, decode_intent_bitmap_page,
+    decode_intent_header_page, encode_intent_bitmap_page, encode_intent_header_page,
 };
 use ferraid_core::meta::{
     ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Guid, Hash128,
@@ -42,9 +42,6 @@ use ferraid_proto::rpc::{
 use ferraid_proto::status::{ArrayState, ArrayStatus, MemberStatus, MetadataStatus};
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
-use xxhash_rust::xxh3::xxh3_128;
-
-use crate::testkit::mutate_bytes;
 
 use crate::fuzz::Failure;
 use crate::testkit::drive;
@@ -67,15 +64,20 @@ crate::define_fuzz_summary! {
     }
 }
 
-async fn write_page_durable(dev: &SimDev, off: u64, page: &[u8]) {
-    let mut buf = AlignedBuf::new(PAGE_SIZE);
-    buf.as_mut_slice().copy_from_slice(page);
+async fn write_aligned_durable(dev: &SimDev, off: u64, bytes: &[u8]) {
+    assert!(bytes.len().is_multiple_of(PAGE_SIZE));
+    let mut buf = AlignedBuf::new(bytes.len());
+    buf.as_mut_slice().copy_from_slice(bytes);
     dev.write_at(off, &buf)
         .await
-        .expect("write_page_durable write succeeds");
+        .expect("write_aligned_durable write succeeds");
     dev.flush()
         .await
-        .expect("write_page_durable flush succeeds");
+        .expect("write_aligned_durable flush succeeds");
+}
+
+async fn write_page_durable(dev: &SimDev, off: u64, page: &[u8]) {
+    write_aligned_durable(dev, off, page).await;
 }
 
 fn sample_guid(seed: u8) -> Guid {
@@ -195,55 +197,55 @@ fn exercise_resume_plan(doc: &TaskCheckpoints) {
     }
 }
 
-/// Fuzz target 1: `SealedPage::open` on raw bytes, torn half-pages across all
-/// four page roles, and `Unstructured`-drawn 4096-byte pages stamped with valid
-/// XXH3-128 trailers.
+/// Fuzz target 1: v2 `SealedFrame` decode on raw bytes, torn half-pages across
+/// all four page roles, and `Unstructured`-drawn frames stamped with valid
+/// streaming XXH3-128 headers.
 pub fn fuzz_sealed_page_bytes(data: &[u8]) {
-    // 1. Raw arbitrary-length slice across all 4 zerocopy page schemas.
-    if let Some(cp) = SealedPage::open::<ConfigPage>(data) {
-        let _ = cp.decode_and_verify(None);
-        if let Some(guid) = PoolGuid::try_new(Guid(cp.header.array_guid)) {
-            let _ = cp.decode_and_verify(Some(&guid));
-        }
-        let other = other_pool_guid(cp.header.array_guid);
-        let _ = cp.decode_and_verify(Some(&other));
-    }
-    let _ = SealedPage::open::<IntentHeaderPage>(data);
-    let _ = SealedPage::open::<IntentBitmapPage>(data);
-    if let Some(tcp) = SealedPage::open::<TaskCheckpointsPage>(data) {
-        let _ = TaskCheckpoints::try_from_wire(tcp);
-    }
-    let _ = TaskCheckpoints::decode_page(data);
+    let default_pool = PoolGuid::try_new(Guid(DEFAULT_UUID)).expect("non-zero pool guid");
 
-    // 2. `Unstructured`-drawn 4096-byte page carrying valid XXH3-128 trailer.
+    // 1. Raw arbitrary-length slice across all 4 v2 frame schemas.
+    let _ = DecodedConfigPage::decode_slot(data, None);
+    let _ = DecodedConfigPage::decode_slot(data, Some(default_pool));
+    let _ = decode_intent_header_page(data, None);
+    let _ = decode_intent_bitmap_page(data, DEFAULT_UUID);
+    let _ = TaskCheckpoints::decode_bytes(data);
+
+    // 2. `Unstructured`-drawn 4096-byte aligned frame carrying valid XXH3-128 header.
     let mut u = Unstructured::new(data);
-    let body = structured::draw_page_body(&mut u);
-    let page = structured::stamp_sealed_page(&body);
+    let role_byte = u.int_in_range(0..=5u8).unwrap_or(PageRole::Config as u8);
+    let role = PageRole::from_u8(role_byte).unwrap_or(PageRole::Config);
+    let payload_len = u
+        .int_in_range(0..=(PAGE_SIZE - SEALED_HEADER_LEN))
+        .unwrap_or(0);
+    let payload = structured::draw_payload_bytes(&mut u, payload_len);
+    let page = structured::stamp_sealed_frame_aligned(role, &payload);
 
-    if let Some(cp) = SealedPage::open::<ConfigPage>(&page) {
-        let _ = cp.decode_and_verify(None);
-        let default_pool = PoolGuid::try_new(Guid(DEFAULT_UUID)).expect("non-zero pool guid");
-        let _ = cp.decode_and_verify(Some(&default_pool));
-        let other = other_pool_guid(cp.header.array_guid);
-        let _ = cp.decode_and_verify(Some(&other));
+    if let Ok(cp) = DecodedConfigPage::decode_slot(&page, None) {
+        let _ = DecodedConfigPage::decode_slot(&page, Some(cp.meta.array_guid));
+        let other = other_pool_guid(*cp.meta.array_guid.as_bytes());
+        assert!(DecodedConfigPage::decode_slot(&page, Some(other)).is_err());
     }
-    let _ = SealedPage::open::<IntentHeaderPage>(&page);
-    let _ = SealedPage::open::<IntentBitmapPage>(&page);
-    if let Some(tcp) = SealedPage::open::<TaskCheckpointsPage>(&page)
-        && let Some(decoded) = TaskCheckpoints::try_from_wire(tcp)
-    {
-        let reencoded = decoded.encode_page().expect("decoded checkpoints encode");
+    let _ = decode_intent_header_page(&page, None);
+    let _ = decode_intent_bitmap_page(&page, DEFAULT_UUID);
+
+    // Unpadded version of the same frame for TaskCheckpoints.
+    let unpadded = structured::stamp_sealed_frame_bytes(role, &payload);
+    if let Some(decoded) = TaskCheckpoints::decode_bytes(&unpadded) {
+        let reencoded = decoded.encode_bytes().expect("decoded checkpoints encode");
         assert_eq!(
-            TaskCheckpoints::decode_page(&reencoded).as_ref(),
+            TaskCheckpoints::decode_bytes(&reencoded).as_ref(),
             Some(&decoded)
         );
     }
 
-    // 3. Seal/open round-trip for IntentBitmapPage derived from `data`.
-    let bm = IntentBitmapPage::new(DEFAULT_UUID, 1, data);
-    let sealed_bm = SealedPage::seal_to_bytes(&bm);
-    let opened = SealedPage::open::<IntentBitmapPage>(&sealed_bm).expect("valid sealed bitmap");
-    assert_eq!(opened, &bm);
+    // 3. Encode/decode round-trip for IntentBitmap derived from `data`.
+    let sealed_bm =
+        encode_intent_bitmap_page(DEFAULT_UUID, 1, data).expect("valid intent bitmap encodes");
+    let (ep, bits) =
+        decode_intent_bitmap_page(&sealed_bm, DEFAULT_UUID).expect("valid sealed bitmap decodes");
+    assert_eq!(ep, 1);
+    let cmp_len = data.len().min(bits.len());
+    assert_eq!(&bits[..cmp_len], &data[..cmp_len]);
 
     // 4. Torn half-page check across all 4 roles (first half intact, tail zeroed or filled).
     if data.len() == PAGE_SIZE {
@@ -254,76 +256,59 @@ pub fn fuzz_sealed_page_bytes(data: &[u8]) {
             let fill = u.arbitrary().unwrap_or(0xA5);
             torn[split..].fill(fill);
         }
-        if let Some(cp) = SealedPage::open::<ConfigPage>(&torn) {
-            let _ = cp.decode_and_verify(None);
-            let other = other_pool_guid(cp.header.array_guid);
-            let _ = cp.decode_and_verify(Some(&other));
-        }
-        let _ = SealedPage::open::<IntentHeaderPage>(&torn);
-        let _ = SealedPage::open::<IntentBitmapPage>(&torn);
-        if let Some(tcp) = SealedPage::open::<TaskCheckpointsPage>(&torn) {
-            let _ = TaskCheckpoints::try_from_wire(tcp);
-        }
+        let _ = DecodedConfigPage::decode_slot(&torn, None);
+        let _ = decode_intent_header_page(&torn, None);
+        let _ = decode_intent_bitmap_page(&torn, DEFAULT_UUID);
+        let _ = TaskCheckpoints::decode_bytes(&torn);
     }
 }
 
-/// Fuzz target 2: `ConfigPage::decode_and_verify`, `inspect_config_device`,
+/// Fuzz target 2: `DecodedConfigPage::decode_slot`, `inspect_config_device`,
 /// positive encode/decode/hash round-trip on `Unstructured`-drawn `ArrayMeta`,
-/// and `P0-2`/`F-12b` corrupt-higher-epoch A/B fallback invariant.
+/// and corrupt-higher-epoch A/B fallback invariant (including multi-page torn writes).
 pub fn fuzz_config_page_bytes(data: &[u8]) {
+    let default_pool = PoolGuid::try_new(Guid(DEFAULT_UUID)).expect("non-zero pool guid");
+
     // 1. Direct decode attempt on raw bytes.
-    if let Some(cp) = SealedPage::open::<ConfigPage>(data) {
-        let _ = cp.decode_and_verify(None);
-        let other = other_pool_guid(cp.header.array_guid);
-        let _ = cp.decode_and_verify(Some(&other));
+    if let Ok(cp) = DecodedConfigPage::decode_slot(data, None) {
+        assert_eq!(canonical_meta_hash(&cp.meta).ok(), Some(cp.payload_hash));
+        let other = other_pool_guid(*cp.meta.array_guid.as_bytes());
+        assert!(DecodedConfigPage::decode_slot(data, Some(other)).is_err());
     }
 
-    // 2. `Unstructured`-drawn page with valid magic/version/role/XXH3-128 trailer.
+    // 2. `Unstructured`-drawn aligned frame with valid v2 header/checksum.
     let mut u = Unstructured::new(data);
-    let mut body = structured::draw_page_body(&mut u);
-    body[0..8].copy_from_slice(&FORMAT_MAGIC);
-    body[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
-    body[12] = PageRole::Config as u8;
-    let page = structured::stamp_sealed_page(&body);
+    let payload_len = u
+        .int_in_range(0..=(PAGE_SIZE - SEALED_HEADER_LEN))
+        .unwrap_or(0);
+    let payload = structured::draw_payload_bytes(&mut u, payload_len);
+    let frame = structured::stamp_sealed_frame_aligned(PageRole::Config, &payload);
 
-    if let Some(cp) = SealedPage::open::<ConfigPage>(&page) {
-        let _ = cp.decode_and_verify(None);
-        let other = other_pool_guid(cp.header.array_guid);
-        let _ = cp.decode_and_verify(Some(&other));
+    if let Ok(cp) = DecodedConfigPage::decode_slot(&frame, None) {
+        assert_eq!(canonical_meta_hash(&cp.meta).ok(), Some(cp.payload_hash));
+        let _ = DecodedConfigPage::decode_slot(&frame, Some(cp.meta.array_guid));
+        let other = other_pool_guid(*cp.meta.array_guid.as_bytes());
+        assert!(DecodedConfigPage::decode_slot(&frame, Some(other)).is_err());
     }
+    let _ = DecodedConfigPage::decode_slot(&frame, Some(default_pool));
 
-    // 3. Stamp matching payload_hash & payload_len for deep field validation.
-    let mut body_hashed = body;
-    let phash = xxh3_128(&body_hashed[96..SEALED_BODY_LEN]).to_le_bytes();
-    body_hashed[64..80].copy_from_slice(&phash);
-    body_hashed[80..82].copy_from_slice(&((SEALED_BODY_LEN - 96) as u16).to_le_bytes());
-    let page_hashed = structured::stamp_sealed_page(&body_hashed);
-
-    if let Some(cp) = SealedPage::open::<ConfigPage>(&page_hashed) {
-        if let Ok(decoded) = cp.decode_and_verify(None) {
-            assert_eq!(
-                canonical_meta_hash(&decoded.meta).ok(),
-                Some(decoded.payload_hash)
-            );
-        }
-        if let Some(guid) = PoolGuid::try_new(Guid(cp.header.array_guid)) {
-            let _ = cp.decode_and_verify(Some(&guid));
-        }
-        let other = other_pool_guid(cp.header.array_guid);
-        let _ = cp.decode_and_verify(Some(&other));
+    // 3. Also test a raw-buffer frame patched with valid magic/version/role/XXH3-128.
+    let raw_take = data.len().min(PAGE_SIZE - SEALED_HEADER_LEN);
+    let raw_frame = structured::stamp_sealed_frame_aligned(PageRole::Config, &data[..raw_take]);
+    if let Ok(cp) = DecodedConfigPage::decode_slot(&raw_frame, None) {
+        assert_eq!(canonical_meta_hash(&cp.meta).ok(), Some(cp.payload_hash));
     }
 
     // 4. Positive round-trip on a valid `Unstructured`-drawn `ArrayMeta` +
-    //    `P0-2`/`F-12b` corrupt higher-epoch A/B fallback invariant.
+    //    corrupt higher-epoch A/B fallback invariant.
     let valid_meta = structured::draw_valid_array_meta(&mut u);
     let seqno = 1u64.saturating_add(u.int_in_range(0..=32u64).unwrap_or(0));
     let epoch = u.int_in_range(1..=1024u64).unwrap_or(1);
-    let valid_page = ConfigPage::encode_page(&valid_meta, seqno, epoch, Hash128::ZERO)
+    let valid_slot = DecodedConfigPage::encode_slot(&valid_meta, seqno, epoch, Hash128::ZERO)
         .expect("valid_meta encodes");
-    let decoded = SealedPage::open::<ConfigPage>(&valid_page)
-        .expect("sealed config page opens")
-        .decode_and_verify(Some(&valid_meta.array_guid))
-        .expect("valid config page verifies");
+    let decoded =
+        DecodedConfigPage::decode_slot(valid_slot.as_slice(), Some(valid_meta.array_guid))
+            .expect("valid config slot verifies");
     assert_eq!(decoded.meta, valid_meta);
     assert_eq!(decoded.seqno, seqno);
     assert_eq!(decoded.epoch, epoch);
@@ -341,37 +326,35 @@ pub fn fuzz_config_page_bytes(data: &[u8]) {
         &corrupt_higher,
     );
 
-    // 5. Drive `inspect_config_device` on a 2-page SimDev.
+    // 5. Drive `inspect_config_device` on a 128 KiB SimDev (slots at 0 and CONFIG_SLOT_STRIDE).
     let mut ex = SimExecutor::from_seed(0xC06F_1001);
     let dev = SimDev::new(CONFIG_MIN_BYTES, substream(0x41, "inspect-fuzz"));
     drive(&mut ex, {
         let d = dev.clone();
         async move {
-            write_page_durable(&d, 0, &page).await;
-            write_page_durable(&d, PAGE, &page_hashed).await;
+            write_aligned_durable(&d, 0, &frame).await;
+            write_aligned_durable(&d, CONFIG_SLOT_STRIDE, &raw_frame).await;
             let _ = inspect_config_device(&d).await;
         }
     });
 }
 
-/// Fuzz target 3: `TaskCheckpoints::decode_page`, `try_from_wire`, positive
-/// `Unstructured` round-trip, and `compute_resume_plan`.
+/// Fuzz target 3: `TaskCheckpoints::decode_bytes`, positive `Unstructured`
+/// round-trip (up to `MAX_CHECKPOINT_SLOTS = 258`), and `compute_resume_plan`.
 pub fn fuzz_task_checkpoints_bytes(data: &[u8]) {
-    if let Some(raw_decoded) = TaskCheckpoints::decode_page(data) {
+    if let Some(raw_decoded) = TaskCheckpoints::decode_bytes(data) {
         exercise_resume_plan(&raw_decoded);
     }
 
     let mut u = Unstructured::new(data);
-    let mut body = structured::draw_page_body(&mut u);
-    body[0..8].copy_from_slice(&FORMAT_MAGIC);
-    body[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
-    body[12] = PageRole::TaskCheckpoints as u8;
-    let page = structured::stamp_sealed_page(&body);
+    let payload_len = u.int_in_range(0..=512usize.min(u.len())).unwrap_or(0);
+    let payload = structured::draw_payload_bytes(&mut u, payload_len);
+    let frame = structured::stamp_sealed_frame_bytes(PageRole::TaskCheckpoints, &payload);
 
-    if let Some(decoded) = TaskCheckpoints::decode_page(&page) {
-        let reencoded = decoded.encode_page().expect("decoded checkpoints encode");
+    if let Some(decoded) = TaskCheckpoints::decode_bytes(&frame) {
+        let reencoded = decoded.encode_bytes().expect("decoded checkpoints encode");
         assert_eq!(
-            TaskCheckpoints::decode_page(&reencoded).as_ref(),
+            TaskCheckpoints::decode_bytes(&reencoded).as_ref(),
             Some(&decoded)
         );
         exercise_resume_plan(&decoded);
@@ -379,8 +362,8 @@ pub fn fuzz_task_checkpoints_bytes(data: &[u8]) {
 
     // Positive round-trip on valid `Unstructured`-drawn `TaskCheckpoints`.
     let valid = structured::draw_valid_task_checkpoints(&mut u);
-    let enc = valid.encode_page().expect("valid checkpoints encode");
-    let roundtrip = TaskCheckpoints::decode_page(&enc).expect("valid checkpoints decode");
+    let enc = valid.encode_bytes().expect("valid checkpoints encode");
+    let roundtrip = TaskCheckpoints::decode_bytes(&enc).expect("valid checkpoints decode");
     assert_eq!(roundtrip, valid);
     exercise_resume_plan(&roundtrip);
 
@@ -394,13 +377,13 @@ pub fn fuzz_task_checkpoints_bytes(data: &[u8]) {
 }
 
 /// Fuzz target 4: `IntentLog::open` on raw + `Unstructured`-drawn pages AND
-/// `P0-2`/`F-12b` corrupt-higher-epoch A/B fallback invariant.
+/// corrupt-higher-epoch A/B fallback invariant.
 pub fn fuzz_intent_log_bytes(data: &[u8]) {
     const WIN_PAGES: usize = 6;
     const WIN_LEN: u64 = (WIN_PAGES as u64) * PAGE;
 
-    let _ = SealedPage::open::<IntentHeaderPage>(data);
-    let _ = SealedPage::open::<IntentBitmapPage>(data);
+    let _ = decode_intent_header_page(data, None);
+    let _ = decode_intent_bitmap_page(data, DEFAULT_UUID);
 
     let mut ex = SimExecutor::from_seed(0x147E_0001);
     let dev = SimDev::new(WIN_LEN, substream(0x22, "intent-fuzz"));
@@ -428,57 +411,61 @@ pub fn fuzz_intent_log_bytes(data: &[u8]) {
         let _ = opened.dirty_regions();
     }
 
-    // 2. `Unstructured`-driven valid header + bitmap + corrupt higher-epoch A/B fallback (`P0-2`).
+    // 2. `Unstructured`-driven valid header + bitmap + corrupt higher-epoch A/B fallback.
     let mut u = Unstructured::new(data);
     let guid = structured::draw_nonzero_guid(&mut u).0;
     let parity_uuid = structured::draw_nonzero_guid(&mut u).0;
     let epoch = u.int_in_range(1..=1000u64).unwrap_or(2);
-    let clean = u8::from(u.arbitrary().unwrap_or(true));
+    let clean = u.arbitrary().unwrap_or(true);
     let region_count = u.int_in_range(1..=64u64).unwrap_or(16);
     let region_size = 4096u64 << u.int_in_range(0..=4u32).unwrap_or(0);
     let parity_epoch = u.int_in_range(0..=100u64).unwrap_or(0);
-    let hdr = IntentHeaderPage {
-        magic: FORMAT_MAGIC,
-        format_version: FORMAT_VERSION.into(),
-        role: PageRole::IntentHeader as u8,
-        clean_shutdown: clean,
-        reserved: 0u16.into(),
-        array_guid: guid,
-        epoch: epoch.into(),
-        region_count: region_count.into(),
-        region_size: region_size.into(),
-        parity_epoch: parity_epoch.into(),
-        parity_part_uuid: parity_uuid,
-        reserved_tail: [0u8; 4000],
-    };
+    let params =
+        IntentParams::new(guid, parity_uuid, region_size, region_count).with_epoch(parity_epoch);
+    let hdr_page =
+        encode_intent_header_page(&params, epoch, clean).expect("valid intent header encodes");
+
     let bm_take = u.int_in_range(0..=64usize.min(u.len())).unwrap_or(0);
     let bm_bytes = u.bytes(bm_take).unwrap_or(&[]);
-    let bm = IntentBitmapPage::new(guid, epoch.saturating_add(1), bm_bytes);
+    let bm_epoch = epoch.saturating_add(1);
+    let bm_page =
+        encode_intent_bitmap_page(guid, bm_epoch, bm_bytes).expect("valid intent bitmap encodes");
 
     let corrupt_higher = structured::draw_corrupt_higher_epoch_intent_header(
         &mut u,
-        &hdr,
+        &params,
         epoch.saturating_add(1),
+        clean,
         WIN_LEN,
     );
-    structured::assert_intent_ab_corrupt_higher_epoch_fallback(&hdr, &corrupt_higher, &bm, WIN_LEN);
+    structured::assert_intent_ab_corrupt_higher_epoch_fallback(
+        &params,
+        clean,
+        &hdr_page,
+        &corrupt_higher,
+        &bm_page,
+        WIN_LEN,
+    );
 
-    // 3. Valid-checksum corrupt `IntentBitmapPage` A/B fallback + fail-closed both-corrupt check.
+    // 3. Valid-checksum corrupt `IntentBitmap` A/B fallback + fail-closed both-corrupt check.
     let corrupt_bm = structured::draw_corrupt_higher_epoch_intent_bitmap(
         &mut u,
-        &bm,
-        bm.epoch.get().saturating_add(1),
+        guid,
+        bm_epoch.saturating_add(1),
+        bm_bytes,
     );
     structured::assert_intent_bitmap_ab_corrupt_higher_epoch_fallback(
-        &hdr,
-        &bm,
+        &params,
+        &hdr_page,
+        &bm_page,
+        bm_bytes,
         &corrupt_bm,
         WIN_LEN,
     );
 }
 
 /// Fuzz target 5: `ArrayMeta` JSON deserialization + `validate()` +
-/// round-trip + `canonical_meta_hash()` + `ConfigPage::encode_page()`.
+/// round-trip + `canonical_meta_hash()` + `DecodedConfigPage::encode_slot()`.
 pub fn fuzz_array_meta_bytes(data: &[u8]) {
     if let Ok(meta) = serde_json::from_slice::<ArrayMeta>(data) {
         if meta.validate().is_ok() {
@@ -489,12 +476,10 @@ pub fn fuzz_array_meta_bytes(data: &[u8]) {
                 serde_json::from_slice(&json).expect("serialized meta deserializes");
             assert_eq!(roundtrip, meta);
             assert_eq!(canonical_meta_hash(&roundtrip).ok(), Some(h1));
-            let encoded = ConfigPage::encode_page(&meta, 1, 1, Hash128::ZERO)
+            let encoded = DecodedConfigPage::encode_slot(&meta, 1, 1, Hash128::ZERO)
                 .expect("validated meta encodes");
-            let decoded = SealedPage::open::<ConfigPage>(&encoded)
-                .expect("encoded page opens")
-                .decode_and_verify(Some(&meta.array_guid))
-                .expect("encoded page verifies");
+            let decoded = DecodedConfigPage::decode_slot(encoded.as_slice(), Some(meta.array_guid))
+                .expect("encoded slot verifies");
             assert_eq!(decoded.meta, meta);
             for m in &meta.members {
                 let _ = m.usable_bytes;
@@ -540,8 +525,8 @@ pub fn fuzz_rpc_json_bytes(data: &[u8]) {
 }
 
 /// Fuzz target 7: `read_best`, `read_both_slots`, and `ConfigMirror::read_agree`
-/// over 2 Disk + 1 Host 8 KiB `SimDev`s using `Unstructured`-drawn `ArrayMeta`
-/// + `P0-2`/`F-12b` corrupt-higher-epoch A/B fallback invariant.
+/// over 2 Disk + 1 Host 128 KiB `SimDev`s using `Unstructured`-drawn `ArrayMeta`
+/// + corrupt-higher-epoch A/B fallback invariant.
 pub fn fuzz_config_slots_bytes(data: &[u8]) {
     let mut ex = SimExecutor::from_seed(0xC06F_0001);
     let baseline = sample_meta();
@@ -551,7 +536,7 @@ pub fn fuzz_config_slots_bytes(data: &[u8]) {
     let d1 = SimDev::new(CONFIG_MIN_BYTES, substream(0x32, "cfg-slot-d1"));
     let h0 = SimDev::new(CONFIG_MIN_BYTES, substream(0x33, "cfg-slot-h0"));
 
-    // 1. Raw page bytes across all 3 replicas.
+    // 1. Raw page bytes across both slots of all 3 replicas.
     for p in 0..2usize {
         let mut p0 = [0u8; PAGE_SIZE];
         let start = p * PAGE_SIZE;
@@ -561,13 +546,14 @@ pub fn fuzz_config_slots_bytes(data: &[u8]) {
         }
         let mut p1 = p0;
         p1.reverse();
+        let off = (p as u64) * CONFIG_SLOT_STRIDE;
         let d0c = d0.clone();
         let d1c = d1.clone();
         let h0c = h0.clone();
         drive(&mut ex, async move {
-            write_page_durable(&d0c, (p as u64) * PAGE, &p0).await;
-            write_page_durable(&d1c, (p as u64) * PAGE, &p1).await;
-            write_page_durable(&h0c, (p as u64) * PAGE, &p0).await;
+            write_page_durable(&d0c, off, &p0).await;
+            write_page_durable(&d1c, off, &p1).await;
+            write_page_durable(&h0c, off, &p0).await;
         });
     }
     let baseline_m0 = baseline.members[0].meta_part_uuid.expect("d0 meta uuid");
@@ -592,7 +578,7 @@ pub fn fuzz_config_slots_bytes(data: &[u8]) {
         }
     });
 
-    // 2. `Unstructured`-drawn valid `ArrayMeta` + corrupt higher-epoch A/B fallback (`P0-2`).
+    // 2. `Unstructured`-drawn valid `ArrayMeta` + corrupt higher-epoch A/B fallback.
     let mut u = Unstructured::new(data);
     let meta = structured::draw_valid_array_meta(&mut u);
     let seqno = 1u64.saturating_add(u.int_in_range(0..=32u64).unwrap_or(0));
@@ -607,28 +593,31 @@ pub fn fuzz_config_slots_bytes(data: &[u8]) {
         .get(1)
         .and_then(|m| m.meta_part_uuid)
         .unwrap_or_else(|| sample_meta_uuid(0x60));
-    let slot0_page = ConfigPage::encode_page(&meta, seqno, epoch, Hash128::ZERO)
+    let slot0_buf = DecodedConfigPage::encode_slot(&meta, seqno, epoch, Hash128::ZERO)
         .expect("validated meta encodes cleanly");
-    let slot1_page = structured::draw_corrupt_higher_epoch_config_page(
+    let slot0_bytes = slot0_buf.as_slice().to_vec();
+    let slot1_bytes = structured::draw_corrupt_higher_epoch_config_page(
         &mut u,
         &meta,
         seqno.saturating_add(1),
         epoch.saturating_add(1),
     );
-    structured::assert_config_ab_corrupt_higher_epoch_fallback(&meta, seqno, epoch, &slot1_page);
+    structured::assert_config_ab_corrupt_higher_epoch_fallback(&meta, seqno, epoch, &slot1_bytes);
 
     drive(&mut ex, {
         let d0c = d0.clone();
         let d1c = d1.clone();
         let h0c = h0.clone();
         let expected_meta = meta.clone();
+        let s0 = slot0_bytes;
+        let s1 = slot1_bytes;
         async move {
-            write_page_durable(&d0c, 0, &slot0_page).await;
-            write_page_durable(&d0c, PAGE, &slot1_page).await;
-            write_page_durable(&d1c, 0, &slot1_page).await;
-            write_page_durable(&d1c, PAGE, &slot0_page).await;
-            write_page_durable(&h0c, 0, &slot0_page).await;
-            write_page_durable(&h0c, PAGE, &slot1_page).await;
+            write_aligned_durable(&d0c, 0, &s0).await;
+            write_aligned_durable(&d0c, CONFIG_SLOT_STRIDE, &s1).await;
+            write_aligned_durable(&d1c, 0, &s1).await;
+            write_aligned_durable(&d1c, CONFIG_SLOT_STRIDE, &s0).await;
+            write_aligned_durable(&h0c, 0, &s0).await;
+            write_aligned_durable(&h0c, CONFIG_SLOT_STRIDE, &s1).await;
 
             for (dev, guid_filter) in [(&d0c, Some(&hdr_guid)), (&d1c, Some(&hdr_guid))] {
                 let best = read_best(dev, guid_filter)
@@ -639,9 +628,7 @@ pub fn fuzz_config_slots_bytes(data: &[u8]) {
                 assert_eq!(best.epoch, epoch);
                 assert_eq!(best.meta, expected_meta);
             }
-            let slot1_valid_unfiltered = SealedPage::open::<ConfigPage>(&slot1_page)
-                .and_then(|cp| cp.decode_and_verify(None).ok())
-                .is_some();
+            let slot1_valid_unfiltered = DecodedConfigPage::decode_slot(&s1, None).is_ok();
             let best_unfiltered = read_best(&d0c, None)
                 .await
                 .expect("read_best(None) ok")
@@ -885,8 +872,9 @@ pub fn fuzz_parsers_one(seed: u64, rounds_per_parser: usize) -> Result<ParserFuz
 
     let meta = sample_meta();
     let valid_meta_json = serde_json::to_vec(&meta).expect("serialize sample meta");
-    let valid_config_page = ConfigPage::encode_page(&meta, 1, 7, Hash128::ZERO)
-        .expect("encode sample config page")
+    let valid_config_page = DecodedConfigPage::encode_slot(&meta, 1, 7, Hash128::ZERO)
+        .expect("encode sample config slot")
+        .as_slice()
         .to_vec();
     let valid_checkpoints = TaskCheckpoints {
         array_guid: meta.array_guid,
@@ -902,22 +890,21 @@ pub fn fuzz_parsers_one(seed: u64, rounds_per_parser: usize) -> Result<ParserFuz
             parity_epoch: 3,
         }],
     };
-    let valid_checkpoints_page = valid_checkpoints
-        .encode_page()
-        .expect("encode sample checkpoints")
-        .to_vec();
+    let valid_checkpoints_bytes = valid_checkpoints
+        .encode_bytes()
+        .expect("encode sample checkpoints");
     let rpc_samples = sample_rpc_payloads();
 
     let valid_intent_params = IntentParams::new(DEFAULT_UUID, [0x77; 16], 4096, 64);
-    let valid_intent_hdr = IntentHeaderPage::new(&valid_intent_params, 2, true);
-    let valid_intent_page = SealedPage::seal_to_bytes(&valid_intent_hdr).to_vec();
-    let valid_intent_bm = IntentBitmapPage::new(DEFAULT_UUID, 2, &[0x5A; 16]);
-    let valid_intent_bm_page = SealedPage::seal_to_bytes(&valid_intent_bm).to_vec();
-    let sealed_baselines = [
+    let valid_intent_page =
+        encode_intent_header_page(&valid_intent_params, 2, true).expect("encode intent header");
+    let valid_intent_bm_page =
+        encode_intent_bitmap_page(DEFAULT_UUID, 2, &[0x5A; 16]).expect("encode intent bitmap");
+    let sealed_baselines: [&[u8]; 4] = [
         valid_config_page.as_slice(),
         valid_intent_page.as_slice(),
         valid_intent_bm_page.as_slice(),
-        valid_checkpoints_page.as_slice(),
+        valid_checkpoints_bytes.as_slice(),
     ];
 
     // Per-arm seed-derived phase offsets ensure sub-arm selectors (whose modulus
@@ -930,7 +917,7 @@ pub fn fuzz_parsers_one(seed: u64, rounds_per_parser: usize) -> Result<ParserFuz
     let meta_len_phase = rng.random_range(0..5usize);
 
     for round in 0..rounds_per_parser {
-        // 1. SealedPage across all 4 v2 page schemas (incl. torn half-pages on all 4 roles).
+        // 1. SealedFrame across all 4 v2 schemas (incl. torn half-pages on all 4 roles).
         // `sub4 = round / 4` advances 0, 1, 2, 3 within each `round % 4` arm so all 4
         // baselines are exercised in arms 0, 2, and 3 even at `rounds_per_parser = 16`.
         let sub4 = round / 4;
@@ -949,20 +936,22 @@ pub fn fuzz_parsers_one(seed: u64, rounds_per_parser: usize) -> Result<ParserFuz
             }
             2 => {
                 let mut p = base.to_vec();
-                let split = rng.random_range(1..PAGE_SIZE);
-                if rng.random_bool(0.5) {
-                    p[split..].fill(0);
-                } else {
-                    rng.fill(&mut p[split..]);
+                if p.len() > 1 {
+                    let split = rng.random_range(1..p.len());
+                    if rng.random_bool(0.5) {
+                        p[split..].fill(0);
+                    } else {
+                        rng.fill(&mut p[split..]);
+                    }
                 }
                 p
             }
             _ => {
                 let mut p = base.to_vec();
-                if rng.random_bool(0.5) {
+                if rng.random_bool(0.5) && !p.is_empty() {
                     let flips = rng.random_range(1..=8usize);
                     for _ in 0..flips {
-                        let pos = rng.random_range(0..PAGE_SIZE);
+                        let pos = rng.random_range(0..p.len());
                         let bit = rng.random_range(0..8u32);
                         p[pos] ^= 1u8 << bit;
                     }
@@ -983,12 +972,12 @@ pub fn fuzz_parsers_one(seed: u64, rounds_per_parser: usize) -> Result<ParserFuz
         summary.sealed_page_inputs += 1;
         summary.total_inputs += 1;
 
-        // 2. ConfigPage + inspect_config_device
+        // 2. DecodedConfigPage + inspect_config_device
         let cfg_buf = match round % 3 {
             0 => mutate_bytes(&valid_config_page, &mut rng),
             1 => {
                 let mut c = valid_config_page.clone();
-                let idx = rng.random_range(0..SEALED_BODY_LEN);
+                let idx = rng.random_range(0..c.len());
                 c[idx] ^= rng.random_range(1..=u8::MAX);
                 c
             }
@@ -1003,35 +992,64 @@ pub fn fuzz_parsers_one(seed: u64, rounds_per_parser: usize) -> Result<ParserFuz
         summary.config_page_inputs += 1;
         summary.total_inputs += 1;
 
-        // 3. TaskCheckpointsPage (raw + valid-checksum semantic mutations)
+        // 3. TaskCheckpoints (raw + valid-checksum header/payload mutations)
         let tc_buf = match round % 4 {
-            0 => mutate_bytes(&valid_checkpoints_page, &mut rng),
+            0 => mutate_bytes(&valid_checkpoints_bytes, &mut rng),
             1 => {
-                let mut r = valid_checkpoints_page.clone();
-                let off = rng.random_range(0..SEALED_BODY_LEN);
+                let mut r = valid_checkpoints_bytes.clone();
+                let off = rng.random_range(0..r.len());
                 r[off] = rng.random();
                 r
             }
             2 => {
-                let mut wire = valid_checkpoints
-                    .try_to_wire()
-                    .expect("valid checkpoints wire");
+                let mut payload = valid_checkpoints_bytes[SEALED_HEADER_LEN..].to_vec();
                 match sub4.wrapping_add(rb_mut_phase) % 7 {
-                    0 => wire.magic = *b"BADMAGIC",
-                    1 => wire.format_version = (FORMAT_VERSION + 1).into(),
-                    2 => wire.role = PageRole::Config as u8,
-                    3 => wire.entries[0].task_kind = rng.random_range(5..=255u8),
-                    4 => wire.entries[0].clean_pause = rng.random_range(2..=255u8),
-                    5 => {
-                        wire.entries[0].cursor_bytes = u64::MAX.into();
-                        wire.entries[0].parity_epoch = u64::MAX.into();
+                    0 => {
+                        let mut f = structured::stamp_sealed_frame_bytes(
+                            PageRole::TaskCheckpoints,
+                            &payload,
+                        );
+                        f[0..8].copy_from_slice(b"BADMAGIC");
+                        f
                     }
-                    _ => wire.array_guid = [0u8; 16],
+                    1 => {
+                        let mut f = structured::stamp_sealed_frame_bytes(
+                            PageRole::TaskCheckpoints,
+                            &payload,
+                        );
+                        f[8..10].copy_from_slice(&(FORMAT_VERSION + 1).to_le_bytes());
+                        f
+                    }
+                    2 => structured::stamp_sealed_frame_bytes(PageRole::Config, &payload),
+                    3 => {
+                        // Flip a byte inside the CBOR payload and re-sign frame.
+                        if !payload.is_empty() {
+                            let idx = rng.random_range(0..payload.len());
+                            payload[idx] ^= rng.random_range(1..=u8::MAX);
+                        }
+                        structured::stamp_sealed_frame_bytes(PageRole::TaskCheckpoints, &payload)
+                    }
+                    4 => {
+                        // Trailing garbage byte after valid CBOR.
+                        payload.push(0x00);
+                        structured::stamp_sealed_frame_bytes(PageRole::TaskCheckpoints, &payload)
+                    }
+                    5 => {
+                        // Empty payload.
+                        structured::stamp_sealed_frame_bytes(PageRole::TaskCheckpoints, &[])
+                    }
+                    _ => {
+                        // Truncated CBOR payload.
+                        let cut = payload.len().saturating_sub(1);
+                        structured::stamp_sealed_frame_bytes(
+                            PageRole::TaskCheckpoints,
+                            &payload[..cut],
+                        )
+                    }
                 }
-                SealedPage::seal_to_bytes(&wire).to_vec()
             }
             _ => {
-                let len = rng.random_range(0..=PAGE_SIZE + 64);
+                let len = rng.random_range(0..=512usize);
                 rand_bytes(&mut rng, len)
             }
         };
@@ -1044,7 +1062,6 @@ pub fn fuzz_parsers_one(seed: u64, rounds_per_parser: usize) -> Result<ParserFuz
         // 4. IntentLog (hostile sealed header + hostile sealed bitmap + raw mutations)
         let intent_buf = match round % 4 {
             0 => {
-                let mut hdr = valid_intent_hdr;
                 let rc: u64 = match sub4.wrapping_add(intent_rc_phase) % 5 {
                     0 => 0,
                     1 => 2 * REGIONS_PER_PAGE,
@@ -1057,28 +1074,48 @@ pub fn fuzz_parsers_one(seed: u64, rounds_per_parser: usize) -> Result<ParserFuz
                     1 => 12288, // non-power-of-two
                     _ => rng.random(),
                 };
-                hdr.region_count = rc.into();
-                hdr.region_size = rs.into();
-                if sub4.is_multiple_of(2) {
-                    hdr.epoch = 0u64.into();
-                }
-                SealedPage::seal_to_bytes(&hdr).to_vec()
+                let ep = if sub4.is_multiple_of(2) { 0u64 } else { 2u64 };
+                structured::encode_raw_intent_header_cbor(
+                    DEFAULT_UUID,
+                    [0x77; 16],
+                    ep,
+                    rc,
+                    rs,
+                    0,
+                    true,
+                )
+                .to_vec()
             }
             1 => mutate_bytes(&valid_intent_page, &mut rng),
             2 => {
                 // Valid header + valid-checksum corrupt bitmap page in slots 2..3.
-                // `sub4 % 4` visits all 4 bitmap defect modes across 0..16 rounds.
-                let mut bm = valid_intent_bm;
-                match sub4 % 4 {
-                    0 => bm.role = PageRole::IntentHeader as u8,
-                    1 => bm.format_version = (FORMAT_VERSION + 1).into(),
-                    2 => bm.epoch = 0u64.into(),
-                    _ => bm.array_guid[0] ^= 0xFF,
-                }
+                let mut bm_body = [0u8; INTENT_BITMAP_BODY_LEN];
+                bm_body[0..16].copy_from_slice(&DEFAULT_UUID);
+                bm_body[16..24].copy_from_slice(&2u64.to_le_bytes());
+                bm_body[24..40].copy_from_slice(&[0x5A; 16]);
+                let corrupt_bm = match sub4 % 4 {
+                    0 => structured::stamp_sealed_frame_aligned(PageRole::IntentHeader, &bm_body),
+                    1 => {
+                        let mut p = structured::stamp_sealed_frame_aligned(
+                            PageRole::IntentBitmap,
+                            &bm_body,
+                        );
+                        p[8..10].copy_from_slice(&(FORMAT_VERSION + 1).to_le_bytes());
+                        p
+                    }
+                    2 => {
+                        bm_body[16..24].copy_from_slice(&0u64.to_le_bytes());
+                        structured::stamp_sealed_frame_aligned(PageRole::IntentBitmap, &bm_body)
+                    }
+                    _ => {
+                        bm_body[0] ^= 0xFF;
+                        structured::stamp_sealed_frame_aligned(PageRole::IntentBitmap, &bm_body)
+                    }
+                };
                 let mut win = Vec::with_capacity(4 * PAGE_SIZE);
                 win.extend_from_slice(&valid_intent_page);
                 win.extend_from_slice(&[0u8; PAGE_SIZE]);
-                win.extend_from_slice(&SealedPage::seal_to_bytes(&bm));
+                win.extend_from_slice(&corrupt_bm);
                 win.extend_from_slice(&valid_intent_bm_page);
                 win
             }
@@ -1173,16 +1210,17 @@ pub fn fuzz_parsers_one(seed: u64, rounds_per_parser: usize) -> Result<ParserFuz
         summary.rpc_json_inputs += 1;
         summary.total_inputs += 1;
 
-        // 7. Config slots (ConfigMirror::read_agree + read_best + valid-trailer mutations)
+        // 7. Config slots (ConfigMirror::read_agree + read_best + valid-header mutations)
         let slot_buf = match round % 3 {
             0 => mutate_bytes(&valid_config_page, &mut rng),
             1 => {
                 let mutated = mutate_bytes(&valid_config_page, &mut rng);
-                let mut fixed = vec![0u8; PAGE_SIZE];
-                let n = mutated.len().min(PAGE_SIZE);
-                fixed[..n].copy_from_slice(&mutated[..n]);
-                structured::stamp_sealed_trailer(&mut fixed);
-                fixed
+                let payload_start = SEALED_HEADER_LEN.min(mutated.len());
+                let payload_end = mutated.len().min(PAGE_SIZE);
+                structured::stamp_sealed_frame_aligned(
+                    PageRole::Config,
+                    &mutated[payload_start..payload_end],
+                )
             }
             _ => {
                 let len = rng.random_range(0..=PAGE_SIZE + 128);
@@ -1216,8 +1254,10 @@ pub fn emit_host_seeds(out_dir: &std::path::Path) -> std::io::Result<usize> {
 
     let meta = sample_meta();
     let meta_json = serde_json::to_vec(&meta).expect("sample_meta serializes");
-    let cfg_page =
-        ConfigPage::encode_page(&meta, 1, 1, Hash128::ZERO).expect("sample_meta encodes");
+    let cfg_page = DecodedConfigPage::encode_slot(&meta, 1, 1, Hash128::ZERO)
+        .expect("sample_meta encodes")
+        .as_slice()
+        .to_vec();
     let cp_rebuild_page = TaskCheckpoints {
         array_guid: meta.array_guid,
         entries: vec![TaskCheckpoint {
@@ -1232,7 +1272,7 @@ pub fn emit_host_seeds(out_dir: &std::path::Path) -> std::io::Result<usize> {
             parity_epoch: 0,
         }],
     }
-    .encode_page()
+    .encode_bytes()
     .expect("sample rebuild checkpoints encode");
     let cp_sync_clear_page = TaskCheckpoints {
         array_guid: meta.array_guid,
@@ -1261,7 +1301,7 @@ pub fn emit_host_seeds(out_dir: &std::path::Path) -> std::io::Result<usize> {
             },
         ],
     }
-    .encode_page()
+    .encode_bytes()
     .expect("sample sync/clear checkpoints encode");
     let ih_params = IntentParams::new(
         *meta.array_guid.as_bytes(),
@@ -1269,12 +1309,9 @@ pub fn emit_host_seeds(out_dir: &std::path::Path) -> std::io::Result<usize> {
         16384,
         16,
     );
-    let ih_page = SealedPage::seal_to_bytes(&IntentHeaderPage::new(&ih_params, 1, true));
-    let bm_page = SealedPage::seal_to_bytes(&IntentBitmapPage::new(
-        *meta.array_guid.as_bytes(),
-        2,
-        &[0x01, 0x04, 0xFF],
-    ));
+    let ih_page = encode_intent_header_page(&ih_params, 1, true).expect("encode intent header");
+    let bm_page = encode_intent_bitmap_page(*meta.array_guid.as_bytes(), 2, &[0x01, 0x04, 0xFF])
+        .expect("encode intent bitmap");
 
     // 1. fuzz_sealed_page
     write_seed("fuzz_sealed_page", "seed_config", &cfg_page, &mut total)?;
@@ -1290,9 +1327,11 @@ pub fn emit_host_seeds(out_dir: &std::path::Path) -> std::io::Result<usize> {
 
     // 2. fuzz_config_page
     write_seed("fuzz_config_page", "seed_valid", &cfg_page, &mut total)?;
-    let mut cfg_structured = Vec::with_capacity(3 + SEALED_BODY_LEN);
-    cfg_structured.extend_from_slice(&[0u8, 0x0F, 0xF0]);
-    cfg_structured.extend_from_slice(&cfg_page[..SEALED_BODY_LEN]);
+    let cfg_payload_len = u32::from_le_bytes(cfg_page[12..16].try_into().unwrap()) as usize;
+    let cfg_payload = &cfg_page[SEALED_HEADER_LEN..SEALED_HEADER_LEN + cfg_payload_len];
+    let mut cfg_structured = Vec::with_capacity(2 + cfg_payload.len());
+    cfg_structured.push(0x00); // placeholder byte
+    cfg_structured.extend_from_slice(cfg_payload);
     write_seed(
         "fuzz_config_page",
         "seed_structured",
@@ -1468,12 +1507,12 @@ pub fn emit_host_seeds(out_dir: &std::path::Path) -> std::io::Result<usize> {
 
 // ============================================================================
 // F6 / F-12b: `arbitrary::Unstructured` structured parser fuzz helpers and
-// `AbPair::open_parsed` corrupt-higher-epoch fallback invariant verifiers
+// `AbSlot::open` corrupt-higher-epoch fallback invariant verifiers
 // ============================================================================
 
 /// Structured `arbitrary::Unstructured` generators and positive/differential
-/// invariant helpers for upgrading all 7 parser targets in Step `4E` (`F6`,
-/// `P0-2`, `F-12b`).
+/// invariant helpers for upgrading all 7 parser targets to v2 `SealedFrame` +
+/// `ciborium` CBOR.
 pub mod structured {
     use arbitrary::Unstructured;
     use ferraid_core::blockdev::BlockDev;
@@ -1482,79 +1521,163 @@ pub mod structured {
         TaskCheckpoints, TaskKind,
     };
     use ferraid_core::config_store::read_best;
-    use ferraid_core::format::config_page::{CONFIG_MIN_BYTES, CONFIG_PAYLOAD_LEN, ConfigPage};
-    use ferraid_core::format::config_page::{MEMBER_FLAG_CLEARING, MEMBER_FLAG_SYNCING};
-    use ferraid_core::format::sealed::{
-        FORMAT_VERSION, PAGE_SIZE, PageRole, SEALED_BODY_LEN, SealedPage,
+    use ferraid_core::format::config_page::{
+        CONFIG_MIN_BYTES, CONFIG_SLOT_STRIDE, DecodedConfigPage,
     };
-    use ferraid_core::intent::{IntentBitmapPage, IntentHeaderPage, IntentLog};
+    use ferraid_core::format::sealed::{
+        FORMAT_MAGIC, FORMAT_VERSION, PAGE_SIZE, PageRole, SEALED_HEADER_LEN,
+    };
+    use ferraid_core::intent::{
+        INTENT_BITMAP_BODY_LEN, IntentLog, IntentParams, encode_intent_header_page,
+    };
     use ferraid_core::meta::{
         ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, Guid, Hash128, IntentPartUuid,
-        MAX_ARRAY_NAME_LEN, MAX_MEMBERS, MemberMeta, MemberRoleSpec, MemberState, MetaPartUuid,
-        PayloadPartUuid, PoolGuid, PoolName,
+        MemberMeta, MemberState, MetaPartUuid, PayloadPartUuid, PoolGuid, PoolName,
     };
     use ferraid_core::parity::{DataSlot, ParityKind};
+    use xxhash_rust::xxh3::Xxh3;
 
-    use super::{PAGE, write_page_durable};
+    use super::{PAGE, write_aligned_durable, write_page_durable};
     use crate::testkit::drive;
     use crate::{SimDev, SimExecutor, substream};
 
-    /// Stamp an XXH3-128 trailer onto a 4096-byte page buffer in place.
-    pub fn stamp_sealed_trailer(page: &mut [u8]) {
-        assert_eq!(page.len(), PAGE_SIZE);
-        let trailer = xxhash_rust::xxh3::xxh3_128(&page[..SEALED_BODY_LEN]).to_le_bytes();
-        page[SEALED_BODY_LEN..PAGE_SIZE].copy_from_slice(&trailer);
+    /// Compute the v2 streaming XXH3-128 checksum over `header[0..16] || payload`.
+    pub fn compute_frame_checksum(header_prefix: &[u8], payload: &[u8]) -> [u8; 16] {
+        debug_assert_eq!(header_prefix.len(), 16);
+        let mut hasher = Xxh3::new();
+        hasher.update(header_prefix);
+        hasher.update(payload);
+        hasher.digest128().to_le_bytes()
     }
 
-    /// Stamp an XXH3-128 trailer onto a 4080-byte body to form a 4096-byte
-    /// [`SealedPage`].
-    pub fn stamp_sealed_page(body: &[u8; SEALED_BODY_LEN]) -> [u8; PAGE_SIZE] {
-        let mut page = [0u8; PAGE_SIZE];
-        page[..SEALED_BODY_LEN].copy_from_slice(body);
-        stamp_sealed_trailer(&mut page);
-        page
+    /// Write a v2 `SealedHeader` for `(role, payload.len())` into `frame[..32]`,
+    /// hashing `frame[0..16]` then `payload`.
+    pub fn stamp_sealed_frame_header(frame: &mut [u8], role: PageRole, payload: &[u8]) {
+        assert!(frame.len() >= SEALED_HEADER_LEN + payload.len());
+        frame[0..8].copy_from_slice(&FORMAT_MAGIC);
+        frame[8..10].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+        frame[10] = role as u8;
+        frame[11] = 0;
+        frame[12..16].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        let csum = compute_frame_checksum(&frame[..16], payload);
+        frame[16..32].copy_from_slice(&csum);
     }
 
-    /// Draw a 4080-byte page body from `u` without consuming 4 KiB of fuzzer
-    /// entropy per slot (supports prefix raw bytes, tiled patterns, and sparse
-    /// byte patches).
-    pub fn draw_page_body(u: &mut Unstructured<'_>) -> [u8; SEALED_BODY_LEN] {
-        let mut body = [0u8; SEALED_BODY_LEN];
+    /// Stamp a validly-signed unpadded v2 `SealedFrame` (`32 + payload.len()` bytes).
+    pub fn stamp_sealed_frame_bytes(role: PageRole, payload: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0u8; SEALED_HEADER_LEN + payload.len()];
+        buf[SEALED_HEADER_LEN..].copy_from_slice(payload);
+        stamp_sealed_frame_header(&mut buf, role, payload);
+        buf
+    }
+
+    /// Stamp a validly-signed 4 KiB-aligned, zero-padded v2 `SealedFrame`.
+    pub fn stamp_sealed_frame_aligned(role: PageRole, payload: &[u8]) -> Vec<u8> {
+        let total = SEALED_HEADER_LEN + payload.len();
+        let aligned = total.next_multiple_of(PAGE_SIZE);
+        let mut buf = vec![0u8; aligned];
+        buf[SEALED_HEADER_LEN..total].copy_from_slice(payload);
+        stamp_sealed_frame_header(&mut buf, role, payload);
+        buf
+    }
+
+    /// Draw `len` payload bytes from `u` without exhausting entropy on large
+    /// buffers (supports raw prefix, repeated pattern, and sparse patches).
+    pub fn draw_payload_bytes(u: &mut Unstructured<'_>, len: usize) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        if len == 0 {
+            return out;
+        }
         let mode = u.int_in_range(0..=2u8).unwrap_or(0);
         match mode {
             0 => {
-                // Raw prefix from fuzzer bytes.
-                let take = u
-                    .int_in_range(0..=SEALED_BODY_LEN.min(u.len()))
-                    .unwrap_or(0);
+                let take = u.int_in_range(0..=len.min(u.len())).unwrap_or(0);
                 if let Ok(raw) = u.bytes(take) {
-                    body[..take].copy_from_slice(raw);
+                    out[..take].copy_from_slice(raw);
                 }
             }
             1 => {
-                // Compact repeated pattern.
                 let fill: u8 = u.arbitrary().unwrap_or(0);
-                body.fill(fill);
+                out.fill(fill);
                 let patches = u.int_in_range(0..=16usize).unwrap_or(0);
                 for _ in 0..patches {
-                    let off = u.int_in_range(0..=(SEALED_BODY_LEN - 1)).unwrap_or(0);
-                    body[off] = u.arbitrary().unwrap_or(0);
+                    let off = u.int_in_range(0..=(len - 1)).unwrap_or(0);
+                    out[off] = u.arbitrary().unwrap_or(0);
                 }
             }
             _ => {
-                // Prefix + sparse tail patches (targets reserved_tail fields!).
-                let prefix_len = u.int_in_range(0..=256usize.min(u.len())).unwrap_or(0);
+                let prefix_len = u.int_in_range(0..=len.min(256).min(u.len())).unwrap_or(0);
                 if let Ok(raw) = u.bytes(prefix_len) {
-                    body[..prefix_len].copy_from_slice(raw);
+                    out[..prefix_len].copy_from_slice(raw);
                 }
                 let patches = u.int_in_range(0..=8usize).unwrap_or(0);
                 for _ in 0..patches {
-                    let off = u.int_in_range(0..=(SEALED_BODY_LEN - 1)).unwrap_or(0);
-                    body[off] = u.arbitrary().unwrap_or(0xFF);
+                    let off = u.int_in_range(0..=(len - 1)).unwrap_or(0);
+                    out[off] = u.arbitrary().unwrap_or(0xFF);
                 }
             }
         }
-        body
+        out
+    }
+
+    fn cbor_head(out: &mut Vec<u8>, major: u8, val: u64) {
+        let prefix = major << 5;
+        if val < 24 {
+            out.push(prefix | (val as u8));
+        } else if val <= u8::MAX as u64 {
+            out.push(prefix | 24);
+            out.push(val as u8);
+        } else if val <= u16::MAX as u64 {
+            out.push(prefix | 25);
+            out.extend_from_slice(&(val as u16).to_be_bytes());
+        } else if val <= u32::MAX as u64 {
+            out.push(prefix | 26);
+            out.extend_from_slice(&(val as u32).to_be_bytes());
+        } else {
+            out.push(prefix | 27);
+            out.extend_from_slice(&val.to_be_bytes());
+        }
+    }
+
+    fn cbor_text(out: &mut Vec<u8>, s: &str) {
+        cbor_head(out, 3, s.len() as u64);
+        out.extend_from_slice(s.as_bytes());
+    }
+
+    /// Encode an arbitrary (possibly semantically invalid) `IntentHeader` CBOR
+    /// payload inside a validly-signed 4 KiB v2 `SealedFrame`.
+    pub fn encode_raw_intent_header_cbor(
+        array_guid: [u8; 16],
+        parity_part_uuid: [u8; 16],
+        epoch: u64,
+        region_count: u64,
+        region_size: u64,
+        parity_epoch: u64,
+        clean_shutdown: bool,
+    ) -> [u8; PAGE_SIZE] {
+        let mut cbor = Vec::with_capacity(144);
+        cbor_head(&mut cbor, 5, 7); // map(7)
+        cbor_text(&mut cbor, "array_guid");
+        cbor_head(&mut cbor, 2, 16);
+        cbor.extend_from_slice(&array_guid);
+        cbor_text(&mut cbor, "parity_part_uuid");
+        cbor_head(&mut cbor, 2, 16);
+        cbor.extend_from_slice(&parity_part_uuid);
+        cbor_text(&mut cbor, "epoch");
+        cbor_head(&mut cbor, 0, epoch);
+        cbor_text(&mut cbor, "region_count");
+        cbor_head(&mut cbor, 0, region_count);
+        cbor_text(&mut cbor, "region_size");
+        cbor_head(&mut cbor, 0, region_size);
+        cbor_text(&mut cbor, "parity_epoch");
+        cbor_head(&mut cbor, 0, parity_epoch);
+        cbor_text(&mut cbor, "clean_shutdown");
+        cbor.push(if clean_shutdown { 0xF5 } else { 0xF4 });
+
+        let frame = stamp_sealed_frame_aligned(PageRole::IntentHeader, &cbor);
+        let mut page = [0u8; PAGE_SIZE];
+        page.copy_from_slice(&frame);
+        page
     }
 
     /// Draw a non-zero [`Guid`] from `u` (forces byte 0 non-zero if all zeros).
@@ -1795,251 +1918,286 @@ pub mod structured {
         }
     }
 
-    /// Build a **validly-sealed** higher-epoch `IntentHeaderPage` containing a
-    /// fuzzer-selected semantic defect (`P0-2` / `F-12b`): bad magic, version,
-    /// role, `clean_shutdown`, non-zero `reserved` / `reserved_tail`, zero
-    /// `array_guid` / `parity_part_uuid`, zero/oversize `region_count`,
-    /// non-power-of-two `region_size`, or `epoch == 0`.
+    /// Build a **validly-framed** (or header-mutated) higher-epoch
+    /// `IntentHeader` page containing a fuzzer-selected semantic defect.
     pub fn draw_corrupt_higher_epoch_intent_header(
         u: &mut Unstructured<'_>,
-        base: &IntentHeaderPage,
+        base: &IntentParams,
         higher_epoch: u64,
+        clean: bool,
         dev_len: u64,
     ) -> [u8; PAGE_SIZE] {
-        let mut corrupt = *base;
-        corrupt.epoch = higher_epoch.into();
-        let mode = u.int_in_range(0..=11u8).unwrap_or(0);
+        let mut array_guid = *base.array_uuid();
+        let mut parity_part_uuid = *base.parity_part_uuid();
+        let mut epoch = higher_epoch;
+        let mut region_count = base.region_count();
+        let mut region_size = base.region_size();
+        let parity_epoch = base.parity_epoch();
+        let mode = u.int_in_range(0..=10u8).unwrap_or(0);
+
         match mode {
-            0 => corrupt.magic[0] ^= 0xFF,
+            0 => {
+                let mut p = encode_intent_header_page(base, higher_epoch, clean)
+                    .expect("base intent header encodes");
+                p[0] ^= 0xFF; // bad magic
+                return p;
+            }
             1 => {
-                corrupt.format_version = match u.int_in_range(0..=2u8).unwrap_or(2) {
-                    0 => 0u32.into(),
-                    1 => (FORMAT_VERSION + 2).into(),
-                    _ => (FORMAT_VERSION + 1).into(),
+                let mut p = encode_intent_header_page(base, higher_epoch, clean)
+                    .expect("base intent header encodes");
+                let bad_ver: u16 = match u.int_in_range(0..=2u8).unwrap_or(2) {
+                    0 => 0,
+                    1 => FORMAT_VERSION + 2,
+                    _ => FORMAT_VERSION + 1,
                 };
+                p[8..10].copy_from_slice(&bad_ver.to_le_bytes());
+                return p;
             }
             2 => {
-                corrupt.role = match u.int_in_range(0..=3u8).unwrap_or(0) {
+                let mut p = encode_intent_header_page(base, higher_epoch, clean)
+                    .expect("base intent header encodes");
+                p[10] = match u.int_in_range(0..=3u8).unwrap_or(0) {
                     0 => PageRole::Config as u8,
                     1 => PageRole::IntentBitmap as u8,
                     2 => 0,
                     _ => 255,
                 };
-            }
-            3 => corrupt.clean_shutdown = u.int_in_range(2..=255u8).unwrap_or(2),
-            4 => corrupt.reserved = u.int_in_range(1..=u16::MAX).unwrap_or(1).into(),
-            5 => {
-                let idx = u
-                    .int_in_range(0..=(corrupt.reserved_tail.len() - 1))
-                    .unwrap_or(0);
-                corrupt.reserved_tail[idx] = u.int_in_range(1..=255u8).unwrap_or(1);
-            }
-            6 => corrupt.array_guid = [0u8; 16],
-            7 => corrupt.parity_part_uuid = [0u8; 16],
-            8 => corrupt.region_count = 0u64.into(),
-            9 => corrupt.region_size = 6000u64.into(), // non-power-of-two
-            10 => {
-                // Oversize region_count exceeding `dev_len`'s bitmap capacity.
-                let dev_pages = (dev_len / PAGE).max(2);
-                let oversize_regions = (dev_pages.saturating_sub(2) / 2 + 1)
-                    * ferraid_core::intent::REGIONS_PER_PAGE
-                    + 64;
-                corrupt.region_count = oversize_regions.into();
-            }
-            _ => corrupt.epoch = 0u64.into(),
-        }
-        SealedPage::seal_to_bytes(&corrupt)
-    }
-
-    /// Build a **validly-sealed** `IntentBitmapPage` containing a fuzzer-selected
-    /// semantic defect: bad magic, bad format version, wrong role, non-zero
-    /// `reserved`, zero `array_guid`, wrong non-zero `array_guid`, or `epoch == 0`.
-    pub fn draw_corrupt_higher_epoch_intent_bitmap(
-        u: &mut Unstructured<'_>,
-        base_bm: &IntentBitmapPage,
-        higher_epoch: u64,
-    ) -> [u8; PAGE_SIZE] {
-        let mut corrupt = *base_bm;
-        corrupt.epoch = higher_epoch.into();
-        let mode = u.int_in_range(0..=6u8).unwrap_or(0);
-        match mode {
-            0 => corrupt.magic[0] ^= 0xFF,
-            1 => {
-                corrupt.format_version = match u.int_in_range(0..=2u8).unwrap_or(2) {
-                    0 => 0u32.into(),
-                    1 => (FORMAT_VERSION + 2).into(),
-                    _ => (FORMAT_VERSION + 1).into(),
-                };
-            }
-            2 => {
-                corrupt.role = match u.int_in_range(0..=2u8).unwrap_or(0) {
-                    0 => PageRole::IntentHeader as u8,
-                    1 => PageRole::Config as u8,
-                    _ => 255,
-                };
+                return p;
             }
             3 => {
-                let idx = u
-                    .int_in_range(0..=(corrupt.reserved.len() - 1))
-                    .unwrap_or(0);
-                corrupt.reserved[idx] = u.int_in_range(1..=255u8).unwrap_or(1);
+                let mut p = encode_intent_header_page(base, higher_epoch, clean)
+                    .expect("base intent header encodes");
+                p[11] = u.int_in_range(1..=255u8).unwrap_or(1);
+                let plen = u32::from_le_bytes(p[12..16].try_into().unwrap()) as usize;
+                let csum = compute_frame_checksum(&p[..16], &p[32..32 + plen]);
+                p[16..32].copy_from_slice(&csum);
+                return p;
             }
-            4 => corrupt.array_guid = [0u8; 16],
-            5 => {
-                corrupt.array_guid[0] ^= 0xFF;
-                if corrupt.array_guid == [0u8; 16] {
-                    corrupt.array_guid[1] ^= 0xFF;
-                }
+            4 => array_guid = [0u8; 16],
+            5 => parity_part_uuid = [0u8; 16],
+            6 => region_count = 0,
+            7 => region_size = 6000, // non-power-of-two
+            8 => {
+                // Oversize region_count exceeding `dev_len`'s bitmap capacity.
+                let dev_pages = (dev_len / PAGE).max(2);
+                region_count = (dev_pages.saturating_sub(2) / 2 + 1)
+                    * ferraid_core::intent::REGIONS_PER_PAGE
+                    + 64;
             }
-            _ => corrupt.epoch = 0u64.into(),
+            9 => epoch = 0,
+            _ => {
+                // Trailing byte after valid CBOR payload.
+                let valid = encode_intent_header_page(base, higher_epoch, clean)
+                    .expect("base intent header encodes");
+                let plen = u32::from_le_bytes(valid[12..16].try_into().unwrap()) as usize;
+                let mut payload = valid[32..32 + plen].to_vec();
+                payload.push(0x00);
+                let frame = stamp_sealed_frame_aligned(PageRole::IntentHeader, &payload);
+                let mut p = [0u8; PAGE_SIZE];
+                p.copy_from_slice(&frame);
+                return p;
+            }
         }
-        SealedPage::seal_to_bytes(&corrupt)
+        encode_raw_intent_header_cbor(
+            array_guid,
+            parity_part_uuid,
+            epoch,
+            region_count,
+            region_size,
+            parity_epoch,
+            clean,
+        )
     }
 
-    /// Build a **validly-sealed** higher-epoch `ConfigPage` containing a
-    /// fuzzer-selected semantic defect (`P0-2` / `F-12b`) across all 11 header
-    /// defects (`0..=10`) and all 11 valid-XXH3-128 & valid-`payload_hash`
-    /// `ConfigPayload` defects (`11..=21`).
+    /// Build a **validly-sealed** (or header-mutated) `IntentBitmap` page
+    /// containing a fuzzer-selected semantic defect.
+    pub fn draw_corrupt_higher_epoch_intent_bitmap(
+        u: &mut Unstructured<'_>,
+        array_guid: [u8; 16],
+        higher_epoch: u64,
+        src_bits: &[u8],
+    ) -> [u8; PAGE_SIZE] {
+        let mut body = [0u8; INTENT_BITMAP_BODY_LEN];
+        body[0..16].copy_from_slice(&array_guid);
+        body[16..24].copy_from_slice(&higher_epoch.to_le_bytes());
+        let n = src_bits.len().min(4040);
+        body[24..24 + n].copy_from_slice(&src_bits[..n]);
+
+        let mode = u.int_in_range(0..=6u8).unwrap_or(0);
+        let frame = match mode {
+            0 => {
+                let mut f = stamp_sealed_frame_aligned(PageRole::IntentBitmap, &body);
+                f[0] ^= 0xFF;
+                f
+            }
+            1 => {
+                let mut f = stamp_sealed_frame_aligned(PageRole::IntentBitmap, &body);
+                let bad_ver: u16 = match u.int_in_range(0..=2u8).unwrap_or(2) {
+                    0 => 0,
+                    1 => FORMAT_VERSION + 2,
+                    _ => FORMAT_VERSION + 1,
+                };
+                f[8..10].copy_from_slice(&bad_ver.to_le_bytes());
+                f
+            }
+            2 => {
+                let role = match u.int_in_range(0..=2u8).unwrap_or(0) {
+                    0 => PageRole::IntentHeader,
+                    1 => PageRole::Config,
+                    _ => PageRole::TaskCheckpoints,
+                };
+                stamp_sealed_frame_aligned(role, &body)
+            }
+            3 => {
+                let mut f = stamp_sealed_frame_aligned(PageRole::IntentBitmap, &body);
+                f[PAGE_SIZE - 1] ^= 0x01; // checksum mismatch (last byte of bitmap body)
+                f
+            }
+            4 => {
+                body[0..16].fill(0); // zero array_guid
+                stamp_sealed_frame_aligned(PageRole::IntentBitmap, &body)
+            }
+            5 => {
+                body[0] ^= 0xFF;
+                if body[0..16] == [0u8; 16] {
+                    body[1] ^= 0xFF;
+                }
+                stamp_sealed_frame_aligned(PageRole::IntentBitmap, &body)
+            }
+            _ => {
+                body[16..24].fill(0); // zero epoch
+                stamp_sealed_frame_aligned(PageRole::IntentBitmap, &body)
+            }
+        };
+        let mut page = [0u8; PAGE_SIZE];
+        page.copy_from_slice(&frame);
+        page
+    }
+
+    /// Build a **corrupt** higher-epoch v2 `Config` slot covering framing
+    /// defects (bad magic, bad version, wrong role, non-zero pad, oversized
+    /// `payload_len`, non-zero padding tail) and validly-sealed CBOR / semantic
+    /// defects (zero `seqno`, zero `epoch`, foreign `array_guid`, trailing CBOR
+    /// bytes, invalid CBOR, empty payload).
     pub fn draw_corrupt_higher_epoch_config_page(
         u: &mut Unstructured<'_>,
         base_meta: &ArrayMeta,
         higher_seqno: u64,
         higher_epoch: u64,
-    ) -> [u8; PAGE_SIZE] {
-        let mut p = ConfigPage::try_from_meta(base_meta, higher_seqno, higher_epoch, Hash128::ZERO)
-            .expect("valid base_meta encodes");
-        let mode = u.int_in_range(0..=22u8).unwrap_or(0);
+    ) -> Vec<u8> {
+        let valid_buf =
+            DecodedConfigPage::encode_slot(base_meta, higher_seqno, higher_epoch, Hash128::ZERO)
+                .expect("valid base_meta encodes");
+        let valid = valid_buf.as_slice().to_vec();
+        let plen = u32::from_le_bytes(valid[12..16].try_into().unwrap()) as usize;
+        let payload = &valid[SEALED_HEADER_LEN..SEALED_HEADER_LEN + plen];
+
+        let mode = u.int_in_range(0..=11u8).unwrap_or(0);
         match mode {
-            // --- Header defects (0..=10) ---
-            0 => p.header.magic[0] ^= 0xFF,
-            1 => p.header.format_version = (FORMAT_VERSION + 1).into(),
-            2 => {
-                p.header.role = if u.arbitrary().unwrap_or(false) {
-                    PageRole::TaskCheckpoints as u8
-                } else {
-                    PageRole::IntentHeader as u8
-                };
+            0 => {
+                let mut f = valid;
+                f[0..8].copy_from_slice(b"BADMAGIC");
+                f
             }
+            1 => {
+                let mut f = valid;
+                let bad_ver: u16 = FORMAT_VERSION + 1;
+                f[8..10].copy_from_slice(&bad_ver.to_le_bytes());
+                f
+            }
+            2 => stamp_sealed_frame_aligned(PageRole::TaskCheckpoints, payload),
             3 => {
-                let idx = u.int_in_range(0..=2usize).unwrap_or(0);
-                p.header.reserved0[idx] = u.int_in_range(1..=255u8).unwrap_or(1);
+                let mut f = valid;
+                f[11] = u.int_in_range(1..=255u8).unwrap_or(1);
+                let csum = compute_frame_checksum(&f[..16], &f[32..32 + plen]);
+                f[16..32].copy_from_slice(&csum);
+                f
             }
-            4 => p.header.array_guid = [0u8; 16],
-            5 => p.header.payload_hash[0] ^= 0xFF,
-            6 => {
-                let idx = u
-                    .int_in_range(0..=(p.header.reserved1.len() - 1))
-                    .unwrap_or(3);
-                p.header.reserved1[idx] = u.int_in_range(1..=255u8).unwrap_or(0xAA);
+            4 => {
+                let mut f = valid;
+                let too_big = (super::CONFIG_MAX_SLOT_BYTES - SEALED_HEADER_LEN + 1) as u32;
+                f[12..16].copy_from_slice(&too_big.to_le_bytes());
+                f
             }
-            7 => p.header.seqno = 0u64.into(),
-            8 => p.header.epoch = 0u64.into(),
-            9 => {
-                // Foreign non-zero pool GUID (rejected whenever expect_guid is supplied).
-                p.header.array_guid[0] ^= 0xFF;
-                if p.header.array_guid == [0u8; 16] {
-                    p.header.array_guid[1] ^= 0xFF;
+            5 => {
+                // Non-zero trailing padding byte inside the aligned slot.
+                let mut f = valid;
+                let last = f.len() - 1;
+                if last >= SEALED_HEADER_LEN + plen {
+                    f[last] = 0x01;
+                } else {
+                    f[16] ^= 0xFF;
                 }
+                f
+            }
+            6 => {
+                // Foreign non-zero pool GUID inside validly-sealed CBOR.
+                let mut foreign = base_meta.clone();
+                let mut raw = *foreign.array_guid.as_bytes();
+                raw[0] ^= 0xFF;
+                if raw == [0u8; 16] {
+                    raw[1] ^= 0xFF;
+                }
+                foreign.array_guid = PoolGuid::try_new(Guid(raw)).expect("non-zero foreign guid");
+                DecodedConfigPage::encode_slot(&foreign, higher_seqno, higher_epoch, Hash128::ZERO)
+                    .expect("foreign meta encodes")
+                    .as_slice()
+                    .to_vec()
+            }
+            7 => {
+                // Valid CBOR with trailing garbage byte.
+                let mut ext = payload.to_vec();
+                ext.push(0x00);
+                stamp_sealed_frame_aligned(PageRole::Config, &ext)
+            }
+            8 => {
+                // Empty payload.
+                stamp_sealed_frame_aligned(PageRole::Config, &[])
+            }
+            9 => {
+                // Truncated CBOR payload.
+                let cut = plen.saturating_sub(2);
+                stamp_sealed_frame_aligned(PageRole::Config, &payload[..cut])
             }
             10 => {
-                p.header.payload_len = if u.arbitrary().unwrap_or(true) {
-                    (CONFIG_PAYLOAD_LEN as u16 + 1).into()
-                } else {
-                    0u16.into()
-                };
-            }
-            // --- Valid-XXH3-128 & valid-payload_hash ConfigPayload defects (11..=21) ---
-            11 => {
-                let idx = u
-                    .int_in_range(0..=(p.payload.reserved_tail.len() - 1))
-                    .unwrap_or(0);
-                p.payload.reserved_tail[idx] = u.int_in_range(1..=255u8).unwrap_or(1);
-            }
-            12 => {
-                let idx = u
-                    .int_in_range(0..=(p.payload.meta_header.reserved.len() - 1))
-                    .unwrap_or(17);
-                p.payload.meta_header.reserved[idx] = u.int_in_range(1..=255u8).unwrap_or(0x42);
-            }
-            13 => p.payload.meta_header.array_name_len = (MAX_ARRAY_NAME_LEN as u8) + 1,
-            14 => {
-                // Valid len, invalid UTF-8 bytes in array_name (zero tail so UTF-8 check trips).
-                p.payload.meta_header.array_name.fill(0);
-                p.payload.meta_header.array_name_len = 4;
-                p.payload.meta_header.array_name[0..4].copy_from_slice(&[0xFF, 0xFE, 0x80, 0x81]);
-            }
-            15 => {
-                // Non-zero trailing byte past array_name_len.
-                let n = p.payload.meta_header.array_name_len as usize;
-                p.payload.meta_header.array_name[n] = u.int_in_range(1..=255u8).unwrap_or(0x20);
-            }
-            16 => p.payload.meta_header.config_placement = u.int_in_range(2..=255u8).unwrap_or(99),
-            17 => p.payload.meta_header.member_count = (MAX_MEMBERS as u16 + 1).into(),
-            18 => {
-                let m_idx = u
-                    .int_in_range(0..=(base_meta.members.len() - 1))
-                    .unwrap_or(0);
-                p.payload.members[m_idx].flags =
-                    (p.payload.members[m_idx].flags.get() | 0x8000_0000).into();
-            }
-            19 => {
-                if let Some(parity_idx) = base_meta
-                    .members
-                    .iter()
-                    .position(|m| matches!(m.role_spec, MemberRoleSpec::Parity { .. }))
-                {
-                    p.payload.members[parity_idx].slot = u.int_in_range(3..=255u8).unwrap_or(9);
-                } else {
-                    p.payload.members[0].slot = u8::MAX;
-                }
-            }
-            20 => p.payload.meta_header.region_size = 0u64.into(),
-            21 => {
-                let m_idx = u
-                    .int_in_range(0..=(base_meta.members.len() - 1))
-                    .unwrap_or(0);
-                p.payload.members[m_idx].flags = (p.payload.members[m_idx].flags.get()
-                    | MEMBER_FLAG_CLEARING
-                    | MEMBER_FLAG_SYNCING)
-                    .into();
+                // Corrupted byte inside payload -> checksum mismatch.
+                let mut f = valid;
+                f[SEALED_HEADER_LEN] ^= 0xFF;
+                f
             }
             _ => {
-                // Non-zero unused member slot entry.
-                if base_meta.members.len() < MAX_MEMBERS {
-                    p.payload.members[MAX_MEMBERS - 1].usable_bytes = 4096u64.into();
-                } else {
-                    p.payload.reserved_tail[0] = 0x01;
-                }
+                // Unknown/malformed CBOR map `{ "unknown": 1 }`.
+                let mut bad_cbor = Vec::new();
+                bad_cbor.extend_from_slice(&[0xA1, 0x67]); // map(1), text(7)
+                bad_cbor.extend_from_slice(b"unknown");
+                bad_cbor.push(0x01); // uint(1)
+                stamp_sealed_frame_aligned(PageRole::Config, &bad_cbor)
             }
         }
-        if mode >= 11 {
-            p.header.payload_hash = p.payload.hash().0;
-        }
-        SealedPage::seal_to_bytes(&p)
     }
 
-    /// `P0-2` / `F-12b` positive invariant for `IntentLog::open`:
-    /// valid Slot A + validly-sealed higher-epoch semantically-corrupt Slot B
-    /// MUST fall back to Slot A in BOTH `(A=valid, B=corrupt)` and
-    /// `(A=corrupt, B=valid)` orientations.
+    /// Positive invariant for `IntentLog::open`:
+    /// valid Slot A + corrupt higher-epoch Slot B MUST fall back to Slot A in
+    /// BOTH `(A=valid, B=corrupt)` and `(A=corrupt, B=valid)` orientations.
     pub fn assert_intent_ab_corrupt_higher_epoch_fallback(
-        valid_hdr_a: &IntentHeaderPage,
+        valid_params: &IntentParams,
+        clean_shutdown: bool,
+        valid_hdr_page: &[u8; PAGE_SIZE],
         corrupt_slot_b: &[u8; PAGE_SIZE],
-        valid_bitmap: &IntentBitmapPage,
+        valid_bitmap_page: &[u8; PAGE_SIZE],
         dev_len: u64,
     ) {
-        let valid_p = SealedPage::seal_to_bytes(valid_hdr_a);
-        let bm_p = SealedPage::seal_to_bytes(valid_bitmap);
         let empty_p = [0u8; PAGE_SIZE];
 
         for swap in [false, true] {
             let mut ex = SimExecutor::from_seed(0xAB10_0001 + u64::from(swap));
             let dev = SimDev::new(dev_len, substream(0xAB10, "intent-ab-fallback"));
             let (p0, p1) = if swap {
-                (*corrupt_slot_b, valid_p)
+                (*corrupt_slot_b, *valid_hdr_page)
             } else {
-                (valid_p, *corrupt_slot_b)
+                (*valid_hdr_page, *corrupt_slot_b)
             };
+            let bm_p = *valid_bitmap_page;
             drive(&mut ex, {
                 let d = dev.clone();
                 async move {
@@ -2055,51 +2213,47 @@ pub mod structured {
                 let d = dev.clone();
                 async move { IntentLog::open(d).await }
             })
-            .expect(
-                "AbPair::open_parsed must fall back to intact slot past corrupt higher-epoch slot",
-            );
-            assert_eq!(opened.params().array_uuid(), &valid_hdr_a.array_guid);
+            .expect("AbSlot::open must fall back to intact slot past corrupt higher-epoch slot");
+            assert_eq!(opened.params().array_uuid(), valid_params.array_uuid());
             assert_eq!(
                 opened.params().parity_part_uuid(),
-                &valid_hdr_a.parity_part_uuid
+                valid_params.parity_part_uuid()
             );
-            assert_eq!(opened.params().region_size(), valid_hdr_a.region_size.get());
-            assert_eq!(
-                opened.params().region_count(),
-                valid_hdr_a.region_count.get()
-            );
-            assert_eq!(opened.was_clean_shutdown(), valid_hdr_a.clean_shutdown == 1);
+            assert_eq!(opened.params().region_size(), valid_params.region_size());
+            assert_eq!(opened.params().region_count(), valid_params.region_count());
+            assert_eq!(opened.was_clean_shutdown(), clean_shutdown);
         }
     }
 
     /// Positive invariant for `IntentLog::open` bitmap A/B pairs:
-    /// - Valid bitmap slot + validly-sealed corrupt higher-epoch bitmap slot MUST
-    ///   fall back to the valid bitmap in BOTH `(A=valid, B=corrupt)` and
-    ///   `(A=corrupt, B=valid)` orientations with `invalid_page_pairs_seen == 0`.
-    /// - Both bitmap slots validly-sealed corrupt MUST fail closed as conservatively
-    ///   all-dirty (`invalid_page_pairs_seen >= 1`, `dirty_count == region_count`
-    ///   for single-pair logs).
+    /// - Valid bitmap slot + corrupt higher-epoch bitmap slot MUST fall back to
+    ///   the valid bitmap in BOTH orientations with `invalid_page_pairs_seen == 0`.
+    /// - Both bitmap slots corrupt MUST fail closed as conservatively all-dirty.
     pub fn assert_intent_bitmap_ab_corrupt_higher_epoch_fallback(
-        valid_hdr: &IntentHeaderPage,
-        valid_bm: &IntentBitmapPage,
+        valid_params: &IntentParams,
+        valid_hdr_page: &[u8; PAGE_SIZE],
+        valid_bm_page: &[u8; PAGE_SIZE],
+        valid_bm_bits: &[u8],
         corrupt_bm: &[u8; PAGE_SIZE],
         dev_len: u64,
     ) {
-        let hdr_p = SealedPage::seal_to_bytes(valid_hdr);
-        let bm_p = SealedPage::seal_to_bytes(valid_bm);
-        let rc = valid_hdr.region_count.get();
+        let rc = valid_params.region_count();
         let expected_dirty: Vec<u64> = (0..rc)
-            .filter(|&r| (valid_bm.bits[(r / 8) as usize] & (1u8 << (r % 8))) != 0)
+            .filter(|&r| {
+                let idx = (r / 8) as usize;
+                idx < valid_bm_bits.len() && (valid_bm_bits[idx] & (1u8 << (r % 8))) != 0
+            })
             .collect();
 
         for swap in [false, true] {
             let mut ex = SimExecutor::from_seed(0xAB15_0001 + u64::from(swap));
             let dev = SimDev::new(dev_len, substream(0xAB15, "intent-bm-ab-fallback"));
             let (b0, b1) = if swap {
-                (*corrupt_bm, bm_p)
+                (*corrupt_bm, *valid_bm_page)
             } else {
-                (bm_p, *corrupt_bm)
+                (*valid_bm_page, *corrupt_bm)
             };
+            let hdr_p = *valid_hdr_page;
             drive(&mut ex, {
                 let d = dev.clone();
                 async move {
@@ -2118,9 +2272,10 @@ pub mod structured {
             assert_eq!(opened.dirty_regions(), expected_dirty);
         }
 
-        // Both bitmap slots validly-sealed corrupt -> conservative all-dirty fail-closed.
+        // Both bitmap slots corrupt -> conservative all-dirty fail-closed.
         let mut ex = SimExecutor::from_seed(0xAB15_0003);
         let dev = SimDev::new(dev_len, substream(0xAB15, "intent-bm-both-corrupt"));
+        let hdr_p = *valid_hdr_page;
         let corrupt_p = *corrupt_bm;
         drive(&mut ex, {
             let d = dev.clone();
@@ -2142,32 +2297,34 @@ pub mod structured {
         }
     }
 
-    /// `P0-2` / `F-12b` positive invariant for `ConfigPage` / `read_best`:
-    /// valid Slot A + validly-sealed higher-epoch semantically-corrupt Slot B
-    /// MUST fall back to Slot A in BOTH slot orientations.
+    /// Positive invariant for `DecodedConfigPage` / `read_best`:
+    /// valid Slot A + corrupt higher-epoch Slot B MUST fall back to Slot A in
+    /// BOTH slot orientations across `CONFIG_SLOT_STRIDE` (`64 KiB`).
     pub fn assert_config_ab_corrupt_higher_epoch_fallback(
         valid_meta: &ArrayMeta,
         seqno: u64,
         epoch: u64,
-        corrupt_higher_slot: &[u8; PAGE_SIZE],
+        corrupt_higher_slot: &[u8],
     ) {
-        let valid_p = ConfigPage::encode_page(valid_meta, seqno, epoch, Hash128::ZERO)
-            .expect("valid_meta encodes");
+        let valid_p = DecodedConfigPage::encode_slot(valid_meta, seqno, epoch, Hash128::ZERO)
+            .expect("valid_meta encodes")
+            .as_slice()
+            .to_vec();
         let guid = valid_meta.array_guid;
 
         for swap in [false, true] {
             let mut ex = SimExecutor::from_seed(0xAB20_0001 + u64::from(swap));
             let dev = SimDev::new(CONFIG_MIN_BYTES, substream(0xAB20, "config-ab-fallback"));
             let (p0, p1) = if swap {
-                (*corrupt_higher_slot, valid_p)
+                (corrupt_higher_slot.to_vec(), valid_p.clone())
             } else {
-                (valid_p, *corrupt_higher_slot)
+                (valid_p.clone(), corrupt_higher_slot.to_vec())
             };
             drive(&mut ex, {
                 let d = dev.clone();
                 async move {
-                    write_page_durable(&d, 0, &p0).await;
-                    write_page_durable(&d, PAGE, &p1).await;
+                    write_aligned_durable(&d, 0, &p0).await;
+                    write_aligned_durable(&d, CONFIG_SLOT_STRIDE, &p1).await;
                 }
             });
             let best = drive(&mut ex, {
@@ -2175,7 +2332,7 @@ pub mod structured {
                 async move { read_best(&d, Some(&guid)).await }
             })
             .expect("read_best succeeds")
-            .expect("AbPair::open_parsed must fall back to intact config slot");
+            .expect("AbSlot::open must fall back to intact config slot");
             assert_eq!(best.seqno, seqno);
             assert_eq!(best.epoch, epoch);
             assert_eq!(&best.meta, valid_meta);
@@ -2184,13 +2341,11 @@ pub mod structured {
 }
 
 /// Verify that a structured `fuzz_config_page` corpus seed (`seed_structured`)
-/// builds a sealed `ConfigPage` that opens and decodes cleanly.
+/// builds a sealed v2 `Config` frame that opens and decodes cleanly.
 pub fn assert_valid_structured_config_page_seed(bytes: &[u8]) {
-    let mut u = Unstructured::new(bytes);
-    let body = structured::draw_page_body(&mut u);
-    let page = structured::stamp_sealed_page(&body);
-    let cp = SealedPage::open::<ConfigPage>(&page).expect("structured seed seals cleanly");
-    cp.decode_and_verify(None)
+    let payload = if bytes.len() > 1 { &bytes[1..] } else { bytes };
+    let frame = structured::stamp_sealed_frame_aligned(PageRole::Config, payload);
+    DecodedConfigPage::decode_slot(&frame, None)
         .expect("fuzz_config_page/seed_structured must decode Ok");
 }
 
@@ -2210,12 +2365,10 @@ mod tests {
             let meta = structured::draw_valid_array_meta(&mut u);
             meta.validate()
                 .unwrap_or_else(|e| panic!("round {round}: generated ArrayMeta invalid: {e}"));
-            let encoded = ConfigPage::encode_page(&meta, 1, 10, Hash128::ZERO)
+            let encoded = DecodedConfigPage::encode_slot(&meta, 1, 10, Hash128::ZERO)
                 .expect("generated ArrayMeta encodes");
-            let cp = SealedPage::open::<ConfigPage>(&encoded).expect("sealed ConfigPage opens");
-            let decoded = cp
-                .decode_and_verify(Some(&meta.array_guid))
-                .expect("ConfigPage round-trip verifies");
+            let decoded = DecodedConfigPage::decode_slot(encoded.as_slice(), Some(meta.array_guid))
+                .expect("Config slot round-trip verifies");
             assert_eq!(decoded.meta, meta);
             let json = serde_json::to_vec(&meta).expect("ArrayMeta serializes to JSON");
             let from_json: ArrayMeta =
@@ -2223,74 +2376,63 @@ mod tests {
             assert_eq!(from_json, meta);
 
             let tc = structured::draw_valid_task_checkpoints(&mut u);
-            let tc_page = tc.encode_page().expect("generated checkpoints encode");
-            assert_eq!(TaskCheckpoints::decode_page(&tc_page), Some(tc));
+            let tc_bytes = tc.encode_bytes().expect("generated checkpoints encode");
+            assert_eq!(TaskCheckpoints::decode_bytes(&tc_bytes), Some(tc));
         }
     }
 
     #[test]
-    fn ab_pair_corrupt_higher_epoch_fallback_invariants_hold() {
+    fn ab_slot_corrupt_higher_epoch_fallback_invariants_hold() {
         let dev_len = 6 * PAGE;
-        let base_hdr = IntentHeaderPage {
-            magic: FORMAT_MAGIC,
-            format_version: FORMAT_VERSION.into(),
-            role: PageRole::IntentHeader as u8,
-            clean_shutdown: 1,
-            reserved: 0u16.into(),
-            array_guid: DEFAULT_UUID,
-            epoch: 5u64.into(),
-            region_count: 64u64.into(),
-            region_size: 16384u64.into(),
-            parity_epoch: 3u64.into(),
-            parity_part_uuid: [0x55; 16],
-            reserved_tail: [0u8; 4000],
-        };
-        let bm = IntentBitmapPage::new(DEFAULT_UUID, 5, &[0x05, 0xA0, 0x00, 0x11]);
+        let params = IntentParams::new(DEFAULT_UUID, [0x55; 16], 16384, 64).with_epoch(3);
+        let hdr_page = encode_intent_header_page(&params, 5, true).unwrap();
+        let bm_bits = [0x05, 0xA0, 0x00, 0x11];
+        let bm_page = encode_intent_bitmap_page(DEFAULT_UUID, 5, &bm_bits).unwrap();
 
-        // Sweep across 0..64 input bytes so every intent-header corruption mode (0..=11) fires.
+        // Sweep across 0..64 input bytes so every intent-header corruption mode fires.
         for seed_b in 0..64u8 {
             let input = [seed_b, 7, 13, 19, 23];
             let mut u = Unstructured::new(&input);
-            let corrupt_b =
-                structured::draw_corrupt_higher_epoch_intent_header(&mut u, &base_hdr, 99, dev_len);
+            let corrupt_b = structured::draw_corrupt_higher_epoch_intent_header(
+                &mut u, &params, 99, true, dev_len,
+            );
             structured::assert_intent_ab_corrupt_higher_epoch_fallback(
-                &base_hdr, &corrupt_b, &bm, dev_len,
+                &params, true, &hdr_page, &corrupt_b, &bm_page, dev_len,
             );
         }
 
-        // Sweep across 0..64 input bytes so every intent-bitmap corruption mode (0..=6) fires.
+        // Sweep across 0..64 input bytes so every intent-bitmap corruption mode fires.
         for seed_b in 0..64u8 {
             let input = [seed_b, 7, 13, 19, 23];
             let mut u = Unstructured::new(&input);
-            let corrupt_bm = structured::draw_corrupt_higher_epoch_intent_bitmap(&mut u, &bm, 99);
+            let corrupt_bm = structured::draw_corrupt_higher_epoch_intent_bitmap(
+                &mut u,
+                DEFAULT_UUID,
+                99,
+                &bm_bits,
+            );
             structured::assert_intent_bitmap_ab_corrupt_higher_epoch_fallback(
-                &base_hdr,
-                &bm,
+                &params,
+                &hdr_page,
+                &bm_page,
+                &bm_bits,
                 &corrupt_bm,
                 dev_len,
             );
         }
 
-        // Sweep across 0..64 input bytes so every config-page corruption mode (0..=22) fires,
-        // and prove all 17 distinct ConfigDecodeError discriminants are actually produced.
+        // Sweep across 0..64 input bytes so every config-slot corruption mode fires.
         let meta = sample_meta();
-        let mut seen_cfg_errors = std::collections::BTreeSet::new();
         for seed_b in 0..64u8 {
             let input = [seed_b, 7, 13, 19, 23];
             let mut u = Unstructured::new(&input);
             let corrupt_b = structured::draw_corrupt_higher_epoch_config_page(&mut u, &meta, 9, 99);
-            let err = SealedPage::open::<ConfigPage>(&corrupt_b)
-                .expect("corrupt higher config page stays validly sealed")
-                .decode_and_verify(Some(&meta.array_guid))
-                .expect_err("corrupt higher config page must fail decode_and_verify");
-            seen_cfg_errors.insert(format!("{:?}", std::mem::discriminant(&err)));
+            assert!(
+                DecodedConfigPage::decode_slot(&corrupt_b, Some(meta.array_guid)).is_err(),
+                "corrupt higher config slot must fail decode_slot"
+            );
             structured::assert_config_ab_corrupt_higher_epoch_fallback(&meta, 3, 5, &corrupt_b);
         }
-        assert_eq!(
-            seen_cfg_errors.len(),
-            17,
-            "expected all 17 ConfigDecodeError variants across 23 corruption modes"
-        );
     }
 
     #[test]

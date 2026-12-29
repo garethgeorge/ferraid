@@ -1,7 +1,12 @@
-# libFuzzer dictionary for IntentLog
-"FERRMD01"
-"\x01\x00\x00\x00"
-"\x02\x00\x00\x00"
-"\x03\x00\x00\x00"
+# libFuzzer dictionary for v2 IntentLog CBOR header & raw bitmap slots
+"FERRAID\x00"
+"\x02\x00"
+"array_guid"
+"parity_part_uuid"
+"epoch"
+"region_count"
+"region_size"
+"parity_epoch"
+"clean_shutdown"
 "\x00\x10\x00\x00"
 "\x00\x40\x00\x00"

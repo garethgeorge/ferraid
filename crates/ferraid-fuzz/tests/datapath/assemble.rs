@@ -3,8 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use arbitrary::Unstructured;
-use ferraid_core::format::config_page::{CONFIG_MIN_BYTES, ConfigPage};
-use ferraid_core::format::sealed::PAGE_SIZE;
+use ferraid_core::format::config_page::{CONFIG_MIN_BYTES, CONFIG_SLOT_STRIDE, DecodedConfigPage};
 use ferraid_core::meta::{
     ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Guid, Hash128,
     MemberMeta, MemberState, MetaPartUuid, PayloadPartUuid, PoolGuid, PoolName,
@@ -20,13 +19,13 @@ use ferraid_datapath::disk::probe::{ScanConfig, probe_pools};
 use ferraid_datapath::disk::select::{SelectPoolOptions, select_pool};
 
 const LBS: u64 = 512;
-const TOTAL_LBAS: u64 = 256; // 128 KiB
+const TOTAL_LBAS: u64 = 1024; // 512 KiB
 const DISK_BYTES: usize = (TOTAL_LBAS * LBS) as usize;
 const PAYLOAD_FIRST_LBA: u64 = 40;
 const PAYLOAD_LAST_LBA: u64 = 55; // 16 LBAs = 8 KiB
 const PAYLOAD_BYTES: u64 = (PAYLOAD_LAST_LBA - PAYLOAD_FIRST_LBA + 1) * LBS;
 const META_FIRST_LBA: u64 = 64;
-const META_LAST_LBA: u64 = 79; // 16 LBAs = 8 KiB
+const META_LAST_LBA: u64 = 319; // 256 LBAs = 128 KiB (CONFIG_MIN_BYTES)
 const META_OFF: usize = (META_FIRST_LBA * LBS) as usize;
 
 pub struct AssembleScratch {
@@ -76,9 +75,9 @@ fn encode_ab_config(meta: &ArrayMeta, seq_a: u64, seq_b: u64) -> [u8; CONFIG_MIN
     let mut buf = [0u8; CONFIG_MIN_BYTES as usize];
     let mut hash_a = Hash128::ZERO;
     if seq_a > 0
-        && let Ok(page_a) = ConfigPage::encode_page(meta, seq_a, 1, Hash128::ZERO)
+        && let Ok(slot_a) = DecodedConfigPage::encode_slot(meta, seq_a, 1, Hash128::ZERO)
     {
-        buf[..PAGE_SIZE].copy_from_slice(&page_a);
+        buf[..slot_a.len()].copy_from_slice(slot_a.as_slice());
         hash_a =
             ferraid_core::format::config_page::canonical_meta_hash(meta).unwrap_or(Hash128::ZERO);
     }
@@ -88,9 +87,10 @@ fn encode_ab_config(meta: &ArrayMeta, seq_a: u64, seq_b: u64) -> [u8; CONFIG_MIN
         Hash128::ZERO
     };
     if seq_b > 0
-        && let Ok(page_b) = ConfigPage::encode_page(meta, seq_b, 2, parent_b)
+        && let Ok(slot_b) = DecodedConfigPage::encode_slot(meta, seq_b, 2, parent_b)
     {
-        buf[PAGE_SIZE..].copy_from_slice(&page_b);
+        let start = CONFIG_SLOT_STRIDE as usize;
+        buf[start..start + slot_b.len()].copy_from_slice(slot_b.as_slice());
     }
     buf
 }
@@ -153,7 +153,7 @@ fn fuzz_assemble_bytes_inner(sc: &AssembleScratch, data: &[u8]) -> bool {
             paths.push(p);
         }
     } else {
-        // 2. Structured-then-mutated GPT disks with ConfigPage P2, duplicate
+        // 2. Structured-then-mutated GPT disks with v2 Config P2, duplicate
         //    part_uuids, foreign GUIDs, stale P2 spares, and host/disk mismatches.
         let pool_guid = PoolGuid::try_new(non_zero_guid(u.arbitrary().unwrap_or([0xA1; 16]), 0xA1))
             .expect("non-zero pool guid");

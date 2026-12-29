@@ -24,12 +24,12 @@ pub fn checkpoints_path(intent_dir: &Path, pool_id: &str) -> PathBuf {
 
 /// Read and authenticate `<intent_dir>/<pool_id>/checkpoints.state`.
 ///
-/// Missing files and corrupt/invalid `SealedPage` payloads return `Ok(None)`.
+/// Missing files and corrupt/invalid `SealedFrame` payloads return `Ok(None)`.
 /// Other unexpected I/O errors are propagated.
 pub fn read_checkpoints(path: &Path) -> Result<Option<TaskCheckpoints>> {
     match fs::read(path) {
         Ok(bytes) => {
-            let decoded = TaskCheckpoints::decode_page(&bytes);
+            let decoded = TaskCheckpoints::decode_bytes(&bytes);
             if decoded.is_none() {
                 log::warn!(
                     "ignoring corrupt or invalid task checkpoints at {}",
@@ -44,13 +44,14 @@ pub fn read_checkpoints(path: &Path) -> Result<Option<TaskCheckpoints>> {
 }
 
 /// Atomically persist `<intent_dir>/<pool_id>/checkpoints.state` (`0o640`),
-/// ensuring its parent directory exists (`0o750`). Unlinks the file if
+/// ensuring its parent directory exists (`0o750`). Writes an unpadded v2
+/// sealed CBOR frame (`32 + cbor_len` bytes) and unlinks the file if
 /// `state.entries` is empty.
 pub fn write_checkpoints(path: &Path, state: &TaskCheckpoints) -> Result<()> {
     if state.entries.is_empty() {
         return remove_checkpoints(path);
     }
-    let Some(page) = state.encode_page() else {
+    let Some(bytes) = state.encode_bytes() else {
         bail!(
             "refusing to write invalid task checkpoints to {}",
             path.display()
@@ -61,7 +62,7 @@ pub fn write_checkpoints(path: &Path, state: &TaskCheckpoints) -> Result<()> {
         ensure_dir_mode_with_group(parent, DIR_MODE, gid)
             .with_context(|| format!("create checkpoints dir {}", parent.display()))?;
     }
-    atomic_write_with_group(path, &page, FILE_MODE, gid)
+    atomic_write_with_group(path, &bytes, FILE_MODE, gid)
         .with_context(|| format!("write checkpoints {}", path.display()))
 }
 

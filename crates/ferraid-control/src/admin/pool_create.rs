@@ -3,7 +3,7 @@
 //!
 //! - [`ConfigPlacement::OnDisk`] *(default)*: freshly formatted data and parity
 //!   disks carry Partition 1 payload + Partition 2 `FERRAID_META_TYPE_GUID`
-//!   (`1 MiB`) carrying 8 KiB `ConfigPage` A/B, plus a single host `config.img`.
+//!   (`1 MiB`) carrying `128 KiB` v2 config A/B slots, plus a single host `config.img`.
 //!   Adopted existing data disks (`--keep-existing-data`) and kernel partition
 //!   leaves are strictly zero-touch (`meta_part_uuid = None`).
 //! - [`ConfigPlacement::Host`] (`--host-only-config`): Partition 1 payload only

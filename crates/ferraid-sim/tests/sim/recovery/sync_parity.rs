@@ -546,8 +546,8 @@ fn sim_sync_parity_checkpoints_crash_resume_and_absent_fence() {
             },
         ],
     };
-    let encoded = doc.encode_page().unwrap();
-    let decoded = TaskCheckpoints::decode_page(&encoded).unwrap();
+    let encoded = doc.encode_bytes().unwrap();
+    let decoded = TaskCheckpoints::decode_bytes(&encoded).unwrap();
     assert_eq!(decoded, doc);
 
     // Clean pause resumes directly at cursor.

@@ -1,8 +1,8 @@
 //! Deterministic simulation tests for the 1-phase monotonic A/B mirrored config
 //! store (`ferraid_core::config_store`) and [`inspect_config_device`].
 //!
-//! These drive the real [`ConfigPage`] / [`AbPair`] / [`ConfigMirror`]
-//! protocol over `8 KiB` [`SimDev`]s on the seeded [`SimExecutor`]. The signature
+//! These drive the real [`DecodedConfigPage`] / [`AbSlot`] / [`ConfigMirror`]
+//! protocol over `128 KiB` [`SimDev`]s on the seeded [`SimExecutor`]. The signature
 //! tests are the crash ones: a torn slot write (executor crash-point sweep +
 //! per-sector torn power cut) must always fall back to a fully-valid previous
 //! doc or roll the new one forward — never a mixed/invalid doc — and assembly
@@ -16,9 +16,11 @@ use ferraid_core::config_store::{
     ConfigMirror, ConfigStoreError, ConfigUpdateOutcome, DecodedConfigPage, ReplicaId,
     canonical_meta_hash, read_best, read_both_slots, write_slot,
 };
-use ferraid_core::format::config_page::{SlotInspectStatus, inspect_config_device};
-use ferraid_core::format::sealed::{PAGE_SIZE, SealedPage};
-use ferraid_core::intent::{IntentHeaderPage, IntentParams};
+use ferraid_core::format::config_page::{
+    CONFIG_MIN_BYTES, SlotInspectStatus, inspect_config_device,
+};
+use ferraid_core::format::sealed::PAGE_SIZE;
+use ferraid_core::intent::{IntentParams, encode_intent_header_page};
 use ferraid_core::meta::{
     ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Guid, Hash128,
     MemberMeta, MemberState, PoolGuid, PoolName,
@@ -27,9 +29,8 @@ use ferraid_core::parity::{DataSlot, ParityKind};
 use ferraid_sim::testkit::{SimMirror, drive as run_to};
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, sim_test_seed, substream};
 
-const PAGE: u64 = PAGE_SIZE as u64;
-/// Unified 2-page A/B slot config device length (`8 KiB`).
-const DEV_LEN: u64 = 2 * PAGE;
+/// Unified 2-slot A/B config device length (`128 KiB`).
+const DEV_LEN: u64 = CONFIG_MIN_BYTES;
 
 // ---- rig helpers ---------------------------------------------------------
 
@@ -494,7 +495,7 @@ fn no_valid_config_errors() {
 
 /// Test 7: `inspect_config_device` roundtrip across Slot A / Slot B; a blank
 /// disk reports `Blank`, a bit-flipped page reports `ChecksumMismatch`, and a
-/// valid `SealedPage` of the WRONG `PageRole` (`IntentHeader`) at Slot A
+/// valid `SealedFrame` of the WRONG `PageRole` (`IntentHeader`) at Slot A
 /// reports `Invalid`.
 #[test]
 fn inspect_config_device_roundtrip_and_rejections() {
@@ -548,12 +549,8 @@ fn inspect_config_device_roundtrip_and_rejections() {
     let imposter = SimDev::new(DEV_LEN, substream(master, "inspect-imposter"));
     {
         let w = imposter.clone();
-        let hdr = IntentHeaderPage::new(
-            &IntentParams::new(guid(0xAA).0, guid(0xAB).0, 16384, 8),
-            1,
-            true,
-        );
-        let bytes = SealedPage::seal_to_bytes(&hdr);
+        let params = IntentParams::new(guid(0xAA).0, guid(0xAB).0, 16384, 8);
+        let bytes = encode_intent_header_page(&params, 1, true).unwrap();
         run_to(&mut ex, async move {
             let mut buf = AlignedBuf::new(PAGE_SIZE);
             buf.as_mut_slice().copy_from_slice(&bytes);
@@ -565,7 +562,7 @@ fn inspect_config_device_roundtrip_and_rejections() {
             run_to(&mut ex, async move { inspect_config_device(&d).await }).expect("inspect io");
         assert!(
             matches!(rep.slots[0], SlotInspectStatus::Invalid { .. }),
-            "non-Config SealedPage must be rejected by role check: {:?}",
+            "non-Config SealedFrame must be rejected by role check: {:?}",
             rep.slots[0]
         );
         assert_eq!(rep.slots[1], SlotInspectStatus::Blank);
@@ -1004,4 +1001,218 @@ fn warm_roll_forward_flushes_clean_replicas_before_power_cut() {
     .expect("post-cut assemble");
     assert_eq!(after_cut.seqno(), 2, "seqno 2 must survive power cut");
     assert_eq!(after_cut.current().array_name, "warm-v2");
+}
+
+/// Regression: after `write_at` succeeds and `flush()` fails on a 1-replica
+/// `ConfigMirror`, keeping `rep.ab` at the last confirmed-durable slot ensures
+/// a subsequent update (`seqno 4`) targets the same volatile slot (`1 - live_slot`)
+/// rather than clobbering the sole durable copy (`seqno 2`). If the subsequent
+/// write tears across a power cut, assembly must never roll back to `seqno 1`
+/// or return `NoValidConfig`.
+#[test]
+fn flush_eio_then_torn_update_and_power_cut_never_clobbers_sole_durable_slot() {
+    let run_once = |seed: u64, deterministic_tear: bool| {
+        let dev = SimDev::new(DEV_LEN, substream(seed, "single-host"));
+        let mut ex = SimExecutor::from_seed(seed);
+        // 10 members spans > 1 512 B sector so alternating-sector power cuts
+        // genuinely tear the frame payload mid-write.
+        let init = meta_with_members(10);
+        let pg = init.array_guid;
+
+        let mut mirror = run_to(&mut ex, {
+            let d = dev.clone();
+            async move { ConfigMirror::format(vec![(d, ReplicaId::Host(0))], init).await }
+        })
+        .expect("format");
+
+        // Commit seqno 2 durably on Slot 0 (`live_slot = 0`; Slot 1 still holds seqno 1).
+        let (mut mirror, s2) = run_to(&mut ex, async move {
+            let r = mirror
+                .update(|doc| {
+                    doc.array_name = PoolName::new("durable-v2").expect("valid pool name");
+                })
+                .await;
+            (mirror, r)
+        });
+        assert_eq!(s2.expect("commit seqno 2"), 2);
+        let slot0_durable_before = dev.durable_snapshot()[..PAGE_SIZE].to_vec();
+
+        // Update seqno 3: `write_at` lands in volatile Slot 1, `flush()` fails -> InDoubt(3).
+        dev.push_fault(OpKind::Flush, FaultAction::ErrIo { transient: true });
+        let (mut mirror, out3) = run_to(&mut ex, async move {
+            let r = mirror
+                .update_reporting_failed(|doc| {
+                    doc.array_name = PoolName::new("indoubt-v3").expect("valid pool name");
+                })
+                .await;
+            (mirror, r)
+        });
+        assert!(
+            matches!(out3, ConfigUpdateOutcome::InDoubt { seqno: 3, .. }),
+            "expected InDoubt(3), got {out3:?}"
+        );
+
+        // Subsequent update seqno 4: must target Slot 1 again (NOT durable Slot 0),
+        // then suffer a flush failure + torn power cut.
+        dev.push_fault(OpKind::Flush, FaultAction::ErrIo { transient: true });
+        let (mirror, out4) = run_to(&mut ex, async move {
+            let r = mirror
+                .update_reporting_failed(|doc| {
+                    doc.array_name = PoolName::new("torn-v4").expect("valid pool name");
+                })
+                .await;
+            (mirror, r)
+        });
+        assert!(
+            matches!(out4, ConfigUpdateOutcome::InDoubt { seqno: 4, .. }),
+            "expected InDoubt(4), got {out4:?}"
+        );
+        drop(mirror);
+
+        if deterministic_tear {
+            // Keep alternating 512 B sectors so every volatile 4 KiB page tears mid-write.
+            dev.power_cut_deterministic(|sec| sec % 2 == 0);
+        } else {
+            dev.power_cut();
+        }
+
+        // Durable Slot 0 (`seqno 2`) must NEVER have been overwritten by seqno 4.
+        assert_eq!(
+            &dev.durable_snapshot()[..PAGE_SIZE],
+            slot0_durable_before.as_slice(),
+            "durable Slot 0 (seqno 2) was clobbered after flush EIO"
+        );
+
+        let (assembled, _) = run_to(&mut ex, {
+            let d = dev.clone();
+            async move { ConfigMirror::assemble(vec![(d, ReplicaId::Host(0))], Some(&pg)).await }
+        })
+        .expect("sole durable seqno 2 must survive torn update + power cut");
+        if deterministic_tear {
+            assert_eq!(assembled.seqno(), 2);
+            assert_eq!(assembled.current().array_name, "durable-v2");
+        } else {
+            assert!(
+                assembled.seqno() == 2 || assembled.seqno() == 4,
+                "must recover durable seqno 2 or torn-free seqno 4 (never rollback to 1), got {}",
+                assembled.seqno()
+            );
+        }
+    };
+
+    run_once(0xA5A5_0001, true);
+    for i in 0..16u64 {
+        run_once(0xA5A5_1000 + i, false);
+    }
+}
+
+/// Regression: during `roll_forward_reporting_failed` on an uninitialized (`ab = None`)
+/// replica, if Slot 0 flushes durably and Slot 1 fails `flush()`, keeping
+/// `rep.ab = Some(live_slot = 0)` guarantees that a subsequent retry writes only
+/// Slot 1 and never clobbers durable Slot 0 across a torn write + power cut.
+#[test]
+fn roll_forward_retry_after_slot1_flush_eio_preserves_durable_slot0() {
+    let seed = 0xB6B6_0001;
+    let d0 = SimDev::new(DEV_LEN, substream(seed, "d0"));
+    let d1 = SimDev::new(DEV_LEN, substream(seed, "d1"));
+    let mut ex = SimExecutor::from_seed(seed);
+    // 10 members spans > 1 512 B sector so alternating-sector power cuts
+    // genuinely tear the frame payload mid-write.
+    let init = meta_with_members(10);
+    let pg = init.array_guid;
+
+    let mut fmt =
+        run_to(&mut ex, {
+            let dev0 = d0.clone();
+            async move {
+                ConfigMirror::format(vec![(dev0, ReplicaId::Disk(meta_uuid(0x41)))], init).await
+            }
+        })
+        .expect("format d0");
+    let (fmt, s2) = run_to(&mut ex, async move {
+        let r = fmt
+            .update(|doc| doc.array_name = PoolName::new("rf-v2").expect("valid pool name"))
+            .await;
+        (fmt, r)
+    });
+    assert_eq!(s2.expect("update d0 to seqno 2"), 2);
+    drop(fmt);
+
+    // `d1` is blank (`ab = None`, `repair = Commit`).
+    let mut mirror = run_to(&mut ex, {
+        let dev0 = d0.clone();
+        let dev1 = d1.clone();
+        async move {
+            ConfigMirror::read_agree(
+                vec![
+                    (dev0, ReplicaId::Disk(meta_uuid(0x41))),
+                    (dev1, ReplicaId::Disk(meta_uuid(0x42))),
+                ],
+                Some(&pg),
+            )
+            .await
+        }
+    })
+    .expect("read_agree");
+    assert_eq!(mirror.seqno(), 2);
+
+    // Allow Slot 0 flush on `d1` (`DelaySteps(0)`), then fail Slot 1 flush with EIO.
+    d1.push_fault(OpKind::Flush, FaultAction::DelaySteps(0));
+    d1.push_fault(OpKind::Flush, FaultAction::ErrIo { transient: true });
+
+    let (mut mirror, res1) = run_to(&mut ex, async move {
+        let r = mirror.roll_forward_reporting_failed().await;
+        (mirror, r)
+    });
+    let err = res1.expect_err("Slot 1 flush EIO must fail roll_forward");
+    assert_eq!(err.0.map(|f| f.index), Some(1));
+
+    // Slot 0 on `d1` is now durably committed at seqno 2.
+    let slot0_durable = d1.durable_snapshot()[..PAGE_SIZE].to_vec();
+    assert!(
+        DecodedConfigPage::decode_slot(&slot0_durable, Some(pg))
+            .is_ok_and(|p| p.seqno == 2 && p.meta.array_name == "rf-v2"),
+        "Slot 0 on d1 must already hold durable seqno 2"
+    );
+
+    // Retry `roll_forward_reporting_failed` while `d1` fails flush again, then
+    // tear every volatile page with `power_cut_deterministic`: Slot 0 MUST stay
+    // untouched and durable (retry must target Slot 1 only).
+    d1.push_fault(OpKind::Flush, FaultAction::ErrIo { transient: true });
+    let (mut mirror, res2) = run_to(&mut ex, async move {
+        let r = mirror.roll_forward_reporting_failed().await;
+        (mirror, r)
+    });
+    let err2 = res2.expect_err("retry with flush EIO must fail");
+    assert_eq!(err2.0.map(|f| f.index), Some(1));
+
+    d1.power_cut_deterministic(|sec| sec % 2 == 0);
+    assert_eq!(
+        &d1.durable_snapshot()[..PAGE_SIZE],
+        slot0_durable.as_slice(),
+        "retry after Slot 1 flush EIO must NOT overwrite durable Slot 0"
+    );
+    let best_d1 = run_to(&mut ex, {
+        let dev1 = d1.clone();
+        async move { read_best(&dev1, Some(&pg)).await }
+    })
+    .expect("read_best d1")
+    .expect("d1 must keep durable seqno 2 in Slot 0 across torn retry");
+    assert_eq!(best_d1.seqno, 2);
+
+    // Clearing faults lets the final retry complete Slot 1 cleanly.
+    d1.clear_faults();
+    let (_mirror, res3) = run_to(&mut ex, async move {
+        let r = mirror.roll_forward_reporting_failed().await;
+        (mirror, r)
+    });
+    let report = res3.expect("final roll_forward retry must succeed");
+    assert_eq!(report.adopted_seqno, 2);
+    let slots_d1 = run_to(&mut ex, {
+        let dev1 = d1.clone();
+        async move { read_both_slots(&dev1, Some(&pg)).await }
+    })
+    .expect("read_both_slots d1");
+    assert_eq!(slots_d1[0].as_ref().map(|p| p.seqno), Some(2));
+    assert_eq!(slots_d1[1].as_ref().map(|p| p.seqno), Some(2));
 }

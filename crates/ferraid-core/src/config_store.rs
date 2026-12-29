@@ -1,28 +1,29 @@
-//! Unified 1-phase monotonic A/B mirrored config store over `8 KiB` [`BlockDev`]
-//! replicas.
+//! Unified 1-phase monotonic A/B mirrored config store over `128 KiB`
+//! [`BlockDev`] replicas.
 //!
 //! Every config replica — whether a GPT metadata partition (`ReplicaId::Disk`)
-//! or a host `config.img` (`ReplicaId::Host`) — stores the exact same two-page
-//! A/B slot layout:
+//! or a host `config.img` (`ReplicaId::Host`) — stores the exact same two-slot
+//! A/B layout (`64 KiB` stride per slot):
 //!
 //! ```text
-//! Page 0 (Slot A): SealedPage<ConfigPage> (4080 B body + 16 B XXH3-128)
-//! Page 1 (Slot B): SealedPage<ConfigPage> (4080 B body + 16 B XXH3-128)
+//! Offset 0x00000 (  0 KiB): Slot A — SealedFrame<Config> (4 KiB..=64 KiB)
+//! Offset 0x10000 ( 64 KiB): Slot B — SealedFrame<Config> (4 KiB..=64 KiB)
 //! ```
 //!
 //! # 1-Phase Monotonic A/B Commit
 //!
 //! Single writer (the daemon or an offline admin holding `pool.lock`),
 //! serialized at compile time via exclusive `&mut self` on `roll_forward*` /
-//! `update*` / `try_update*`. Every update tracks each replica's `AbPair`
+//! `update*` / `try_update*`. Every update tracks each replica's `AbSlot`
 //! (`live_slot`, `epoch`), advances `next_seqno` strictly before writing, and
 //! writes `(seqno, parent_hash = prev_committed_hash)` directly into
-//! `1 - live_slot` + `flush()` across all `Disk` replicas first, then `Host`,
-//! updating `AbPair::live_slot` strictly after `flush()` succeeds.
+//! `(1 - live_slot) * CONFIG_SLOT_STRIDE` + `flush()` across all `Disk`
+//! replicas first, then `Host`, updating `AbSlot::live_slot` strictly after
+//! `flush()` succeeds.
 //!
 //! # Uniform Assembly Resolution (`read_agree` -> `roll_forward`)
 //!
-//! `read_agree()` issues ZERO writes and inspects both pages `[0, 1]` of every
+//! `read_agree()` issues ZERO writes and inspects both slots `[0, 1]` of every
 //! replica uniformly (disks and host treated identically — no silent host
 //! overwrites):
 //! - Pick the highest `seqno` across all readable replicas (`best`). Any two
@@ -43,12 +44,45 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use crate::blockdev::{AlignedBuf, BlockDev, DevError};
-use crate::format::ab_pair::AbPair;
+use crate::format::ab_slot::{AbSlot, AbSlotWriteError, SlotRead};
+use crate::format::config_page::EncodedConfigMeta;
 pub use crate::format::config_page::{
-    CONFIG_MIN_BYTES, ConfigPage, ConfigPayload, DecodedConfigPage, canonical_meta_hash,
+    CONFIG_MIN_BYTES, CONFIG_SLOT_STRIDE, ConfigDecodeError, DecodedConfigPage, canonical_meta_hash,
 };
-use crate::format::sealed::{PAGE_SIZE, SealedPage};
+use crate::format::sealed::FrameError;
 use crate::meta::{ArrayMeta, Hash128, MemberState, MetaError, MetaPartUuid, PoolGuid};
+
+/// Construct an [`AbSlot`] for a `ConfigMirror` replica at `(0, CONFIG_SLOT_STRIDE)`.
+#[inline]
+fn config_ab(slot: u8, epoch: u64) -> AbSlot {
+    AbSlot::new(
+        0,
+        CONFIG_SLOT_STRIDE,
+        CONFIG_SLOT_STRIDE as u32,
+        slot,
+        epoch,
+    )
+}
+
+fn map_encode_frame_err(
+    err: FrameError<ConfigDecodeError>,
+    member_count: usize,
+) -> ConfigStoreError {
+    match err {
+        FrameError::Payload(ConfigDecodeError::InvalidMeta(m)) => ConfigStoreError::Invalid(m),
+        _ => ConfigStoreError::Invalid(MetaError::TooManyMembers(member_count)),
+    }
+}
+
+fn map_ab_write_err(
+    err: AbSlotWriteError<ConfigDecodeError>,
+    member_count: usize,
+) -> ConfigStoreError {
+    match err {
+        AbSlotWriteError::Dev(e) => ConfigStoreError::Dev(e),
+        AbSlotWriteError::Frame(e) => map_encode_frame_err(e, member_count),
+    }
+}
 
 /// Typed identity of one config replica managed by [`ConfigMirror`].
 ///
@@ -157,8 +191,9 @@ pub enum ConfigUpdateOutcome<R = ()> {
     /// replicas completed `flush()` (`durable_replicas == 0`).
     ///
     /// `mirror.next_seqno()` stays advanced past `seqno`, every written
-    /// replica's cached `ab` slot is invalidated (`None`), and
-    /// `mirror.current()` / `mirror.seqno()` are **not** advanced.
+    /// replica's cached `ab` slot stays at the last confirmed-durable slot (or
+    /// `None` if none was ever confirmed durable), and `mirror.current()` /
+    /// `mirror.seqno()` are **not** advanced.
     InDoubt {
         seqno: u64,
         failed: Vec<(Option<FailedReplica>, ConfigStoreError)>,
@@ -296,14 +331,24 @@ impl From<MetaError> for ConfigStoreError {
     }
 }
 
-/// Read and strictly verify both slots (`Page 0` = Slot A, `Page 1` = Slot B)
-/// of one 8 KiB config device. Invalid/blank/torn slots return `None` in their
-/// slot position; device IO errors propagate.
+/// Read and strictly verify both slots (`0` = Slot A, `64 KiB` = Slot B)
+/// of one 128 KiB config device. Invalid/blank/torn/out-of-range slots return
+/// `None` in their slot position; device IO errors propagate.
 pub async fn read_both_slots<D: BlockDev>(
     dev: &D,
     expect_guid: Option<&PoolGuid>,
 ) -> Result<[Option<DecodedConfigPage>; 2], ConfigStoreError> {
-    Ok(AbPair::read_parsed_slots::<DecodedConfigPage, D>(dev, 0, 1, expect_guid.copied()).await?)
+    let slots = AbSlot::read_slots::<DecodedConfigPage, D>(
+        dev,
+        0,
+        CONFIG_SLOT_STRIDE,
+        expect_guid.copied(),
+    )
+    .await?;
+    Ok(slots.map(|s| match s {
+        SlotRead::Valid(doc) => Some(doc),
+        SlotRead::OutOfRange | SlotRead::Blank | SlotRead::Corrupt(_) => None,
+    }))
 }
 
 /// Decoded summary of a replica's A/B slot pair.
@@ -337,7 +382,7 @@ fn summarize_slots(slots: &[Option<DecodedConfigPage>; 2]) -> SlotSummary {
     }
 }
 
-/// Read the best valid slot on one 8 KiB config device (highest `(seqno, epoch)`,
+/// Read the best valid slot on one 128 KiB config device (highest `(seqno, epoch)`,
 /// ties break to slot `0`), returning both the decoded document and slot index.
 pub async fn read_best_with_slot<D: BlockDev>(
     dev: &D,
@@ -347,7 +392,7 @@ pub async fn read_best_with_slot<D: BlockDev>(
     Ok(summarize_slots(&slots).best)
 }
 
-/// Read the best valid slot on one 8 KiB config device.
+/// Read the best valid slot on one 128 KiB config device.
 pub async fn read_best<D: BlockDev>(
     dev: &D,
     expect_guid: Option<&PoolGuid>,
@@ -357,7 +402,8 @@ pub async fn read_best<D: BlockDev>(
         .map(|(doc, _)| doc))
 }
 
-/// Write a single `ConfigPage` into `slot` (`0` = Page 0, `1` = Page 1) and flush.
+/// Write a single v2 `Config` slot into `slot` (`0` = offset `0`, `1` = offset
+/// `CONFIG_SLOT_STRIDE`) and flush.
 #[cfg(any(test, feature = "test-utils"))]
 pub async fn write_slot<D: BlockDev>(
     dev: &D,
@@ -370,23 +416,24 @@ pub async fn write_slot<D: BlockDev>(
     if slot > 1 {
         return Err(ConfigStoreError::Dev(DevError::InvalidRange));
     }
-    let page = ConfigPage::try_from_meta(meta, seqno, epoch, parent_hash)
-        .map_err(ConfigStoreError::Invalid)?;
-    write_page_and_flush(dev, slot, &page).await.1
+    let encoded = EncodedConfigMeta::try_from_meta(meta).map_err(ConfigStoreError::Invalid)?;
+    let buf = encoded
+        .encode_slot_to_aligned(seqno, epoch, parent_hash)
+        .map_err(|e| map_encode_frame_err(e, meta.members.len()))?;
+    write_slot_and_flush(dev, slot, &buf).await.1
 }
 
-/// Write one pre-encoded `ConfigPage` into `slot` (`0` or `1`) and flush,
-/// reporting `(page_written, Result)` where `page_written` becomes `true` once
-/// `write_at` succeeds even if `flush()` subsequently fails.
-async fn write_page_and_flush<D: BlockDev>(
+/// Write one pre-encoded aligned config slot buffer into `slot` (`0` or `1`)
+/// at `slot * CONFIG_SLOT_STRIDE` and flush, reporting `(written, Result)` where
+/// `written` becomes `true` once `write_at` succeeds even if `flush()`
+/// subsequently fails.
+async fn write_slot_and_flush<D: BlockDev>(
     dev: &D,
     slot: u8,
-    page: &ConfigPage,
+    buf: &AlignedBuf,
 ) -> (bool, Result<(), ConfigStoreError>) {
-    let mut buf = AlignedBuf::new(PAGE_SIZE);
-    SealedPage::seal_into(page, &mut buf);
-    let off = (slot as u64) * PAGE_SIZE as u64;
-    if let Err(e) = dev.write_at(off, &buf).await {
+    let off = (slot as u64) * CONFIG_SLOT_STRIDE;
+    if let Err(e) = dev.write_at(off, buf).await {
         return (false, Err(ConfigStoreError::Dev(e)));
     }
     if let Err(e) = dev.flush().await {
@@ -441,33 +488,36 @@ pub struct AssembleReport {
     pub torn_adopted: bool,
 }
 
-/// Pre-encoded payload parameters shared across replicas in one write/roll-forward pass.
-struct PageSpec<'a> {
-    array_guid: PoolGuid,
+/// Pre-encoded config parameters shared across replicas in one write/roll-forward pass.
+struct SlotSpec<'a> {
     seqno: u64,
     parent_hash: Hash128,
-    payload_hash: Hash128,
-    payload: &'a ConfigPayload,
+    encoded: &'a EncodedConfigMeta,
+    member_count: usize,
 }
 
-/// Seal, write, and flush one `ConfigPage` to `rep` at `slot`, tagging any I/O
+/// Seal, write, and flush one config slot to `rep` at `slot`, tagging any I/O
 /// error with `FailedReplica { index, id }`.
-async fn write_replica_page<D: BlockDev, T>(
+async fn write_replica_slot<D: BlockDev, T>(
     index: usize,
     rep: &ConfigReplica<D, T>,
     slot: u8,
     epoch: u64,
-    spec: &PageSpec<'_>,
+    spec: &SlotSpec<'_>,
 ) -> (bool, Result<(), (Option<FailedReplica>, ConfigStoreError)>) {
-    let page = ConfigPage::from_payload(
-        spec.array_guid,
-        spec.seqno,
-        epoch,
-        spec.parent_hash,
-        spec.payload_hash,
-        *spec.payload,
-    );
-    let (written, res) = write_page_and_flush(&rep.dev, slot, &page).await;
+    let buf = match spec
+        .encoded
+        .encode_slot_to_aligned(spec.seqno, epoch, spec.parent_hash)
+    {
+        Ok(b) => b,
+        Err(e) => {
+            return (
+                false,
+                Err((None, map_encode_frame_err(e, spec.member_count))),
+            );
+        }
+    };
+    let (written, res) = write_slot_and_flush(&rep.dev, slot, &buf).await;
     let res = res.map_err(|e| (Some(FailedReplica { index, id: rep.id }), e));
     (written, res)
 }
@@ -488,7 +538,7 @@ struct ConfigReplica<D: BlockDev, T = ()> {
     dev: D,
     id: ReplicaId,
     tag: T,
-    ab: Option<AbPair>,
+    ab: Option<AbSlot>,
     repair: ReplicaRepair,
 }
 
@@ -648,7 +698,7 @@ impl<D: BlockDev> ConfigMirror<D, ()> {
     }
 
     /// Append a replica to the mirror set without disturbing existing replicas'
-    /// cached `AbPair` states. Its live slot is probed lazily on the next write.
+    /// cached `AbSlot` states. Its live slot is probed lazily on the next write.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn push_replica(&mut self, dev: D, id: ReplicaId) {
         self.push_replica_tagged(dev, id, ());
@@ -680,8 +730,10 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
         if replicas.is_empty() {
             return Err(ConfigStoreError::NoValidConfig);
         }
-        let payload = ConfigPayload::try_from_meta(&initial).map_err(ConfigStoreError::Invalid)?;
-        let payload_hash = payload.hash();
+        let encoded =
+            EncodedConfigMeta::try_from_meta(&initial).map_err(ConfigStoreError::Invalid)?;
+        let payload_hash = encoded.payload_hash();
+        let member_count = initial.members.len();
 
         let mut mirror_replicas: Vec<ConfigReplica<D, T>> = replicas
             .into_iter()
@@ -690,18 +742,16 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
 
         for idx in disk_then_host_indices(&mirror_replicas) {
             let rep = &mut mirror_replicas[idx];
-            let pair = AbPair::init_both(&rep.dev, 0, 1, |ep| {
-                ConfigPage::from_payload(
-                    initial.array_guid,
-                    1,
-                    ep,
-                    Hash128::ZERO,
-                    payload_hash,
-                    payload,
-                )
+            let ab = AbSlot::init_both(&rep.dev, 0, CONFIG_SLOT_STRIDE, |ep| DecodedConfigPage {
+                seqno: 1,
+                epoch: ep,
+                payload_hash,
+                parent_hash: Hash128::ZERO,
+                meta: initial.clone(),
             })
-            .await?;
-            rep.ab = Some(pair);
+            .await
+            .map_err(|e| map_ab_write_err(e, member_count))?;
+            rep.ab = Some(ab);
         }
 
         Ok(Self {
@@ -716,7 +766,7 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
     }
 
     /// Phase 1 of assembly (strictly READ-ONLY) carrying caller-attached
-    /// per-replica metadata tags `T` alongside each replica's cached `AbPair`
+    /// per-replica metadata tags `T` alongside each replica's cached `AbSlot`
     /// and repair state.
     pub async fn read_agree_tagged(
         replicas: Vec<(D, ReplicaId, T)>,
@@ -871,10 +921,7 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
                 } else {
                     ReplicaRepair::Clean
                 };
-                let ab = p
-                    .best
-                    .as_ref()
-                    .map(|(d, slot)| AbPair::new(0, 1, *slot, d.epoch));
+                let ab = p.best.as_ref().map(|(d, slot)| config_ab(*slot, d.epoch));
 
                 Some(ConfigReplica {
                     dev,
@@ -914,12 +961,13 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
         if replicas.is_empty() {
             return Err(ConfigStoreError::NoValidConfig);
         }
-        let payload =
-            ConfigPayload::try_from_meta(&accepted.meta).map_err(ConfigStoreError::Invalid)?;
-        let payload_hash = payload.hash();
+        let encoded =
+            EncodedConfigMeta::try_from_meta(&accepted.meta).map_err(ConfigStoreError::Invalid)?;
+        let payload_hash = encoded.payload_hash();
         debug_assert_eq!(payload_hash, accepted.payload_hash);
 
         let expect_guid = accepted.meta.array_guid;
+        let member_count = accepted.meta.members.len();
         let mut max_seqno = min_seqno.max(accepted.seqno);
         let mut max_epoch = accepted.epoch;
         let mut mirror_replicas: Vec<ConfigReplica<D, T>> = Vec::with_capacity(replicas.len());
@@ -929,9 +977,7 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
             let summary = summarize_slots(&slots);
             max_seqno = max_seqno.max(summary.max_seqno);
             max_epoch = max_epoch.max(summary.max_epoch);
-            let ab = summary
-                .best
-                .map(|(d, slot)| AbPair::new(0, 1, slot, d.epoch));
+            let ab = summary.best.map(|(d, slot)| config_ab(slot, d.epoch));
             mirror_replicas.push(ConfigReplica {
                 dev,
                 id,
@@ -965,12 +1011,11 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
             current: accepted.meta.clone(),
         };
 
-        let spec = PageSpec {
-            array_guid: expect_guid,
+        let spec = SlotSpec {
             seqno: new_seqno,
             parent_hash: accepted.payload_hash,
-            payload_hash,
-            payload: &payload,
+            encoded: &encoded,
+            member_count,
         };
         for idx in disk_then_host_indices(&mirror.replicas) {
             let (slots, n_slots) = match mirror.replicas[idx].ab {
@@ -979,15 +1024,12 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
             };
             for &slot in &slots[..n_slots] {
                 let epoch = mirror.alloc_epoch()?;
-                let (written, res) =
-                    write_replica_page(idx, &mirror.replicas[idx], slot, epoch, &spec).await;
+                let (_written, res) =
+                    write_replica_slot(idx, &mirror.replicas[idx], slot, epoch, &spec).await;
                 if let Err((_, err)) = res {
-                    if written {
-                        mirror.replicas[idx].ab = None;
-                    }
                     return Err(err);
                 }
-                mirror.replicas[idx].ab = Some(AbPair::new(0, 1, slot, epoch));
+                mirror.replicas[idx].ab = Some(config_ab(slot, epoch));
             }
             mirror.replicas[idx].repair = ReplicaRepair::Clean;
         }
@@ -1007,7 +1049,7 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
     }
 
     /// Filter the mirror's replica list in place by index, preserving each
-    /// retained replica's tag, cached `AbPair`, and roll-forward flags.
+    /// retained replica's tag, cached `AbSlot`, and roll-forward flags.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn retain_replicas(&mut self, mut keep: impl FnMut(usize) -> bool) {
         let mut idx = 0usize;
@@ -1019,20 +1061,20 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
     }
 
     /// Filter the mirror's replica list in place by [`ReplicaId`], preserving
-    /// each retained replica's tag, cached `AbPair`, and roll-forward flags.
+    /// each retained replica's tag, cached `AbSlot`, and roll-forward flags.
     pub fn retain_replicas_by_id(&mut self, mut keep: impl FnMut(ReplicaId) -> bool) {
         self.retain_replicas_with_tag(|id, _| keep(id));
     }
 
     /// Filter the mirror's replica list in place by `(ReplicaId, &T)`,
-    /// preserving each retained replica's tag, cached `AbPair`, and
+    /// preserving each retained replica's tag, cached `AbSlot`, and
     /// roll-forward flags.
     pub fn retain_replicas_with_tag(&mut self, mut keep: impl FnMut(ReplicaId, &T) -> bool) {
         self.replicas.retain(|r| keep(r.id, &r.tag));
     }
 
     /// Remove the first replica matching `drop_id` and return its tag if found,
-    /// preserving every remaining replica's cached `AbPair` and repair flags.
+    /// preserving every remaining replica's cached `AbSlot` and repair flags.
     pub fn remove_replica_by_id(&mut self, drop_id: ReplicaId) -> Option<T> {
         let pos = self.replicas.iter().position(|r| r.id == drop_id)?;
         Some(self.replicas.remove(pos).tag)
@@ -1063,7 +1105,7 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
     }
 
     /// Filter and transform per-replica tags `T -> T2`, preserving each
-    /// retained replica's device handle, [`ReplicaId`], cached `AbPair`, and
+    /// retained replica's device handle, [`ReplicaId`], cached `AbSlot`, and
     /// roll-forward flags.
     pub fn filter_map_tags<T2>(
         self,
@@ -1092,7 +1134,7 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
     }
 
     /// Append a tagged replica to the mirror set without disturbing existing
-    /// replicas' cached `AbPair` states. Its live slot is probed lazily on the
+    /// replicas' cached `AbSlot` states. Its live slot is probed lazily on the
     /// next write.
     pub fn push_replica_tagged(&mut self, dev: D, id: ReplicaId, tag: T) {
         self.replicas.push(ConfigReplica::new(dev, id, tag));
@@ -1101,7 +1143,7 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
     /// Transform every replica's backing device handle and tag (e.g. upgrading
     /// cold `FileDev` handles to `UringDev` while stripping assembly-only
     /// coordinates) while preserving replica order, [`ReplicaId`], cached
-    /// `AbPair` state, roll-forward flags, and [`ArrayMeta`] state.
+    /// `AbSlot` state, roll-forward flags, and [`ArrayMeta`] state.
     pub fn try_map_replicas<D2, T2, E, F>(self, mut f: F) -> Result<ConfigMirror<D2, T2>, E>
     where
         D2: BlockDev,
@@ -1124,7 +1166,7 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
     }
 
     /// Transform every replica's backing device handle while preserving tags,
-    /// replica order, [`ReplicaId`], cached `AbPair` state, roll-forward flags,
+    /// replica order, [`ReplicaId`], cached `AbSlot` state, roll-forward flags,
     /// and [`ArrayMeta`] state.
     #[cfg(test)]
     pub fn try_map_devs<D2, E, F>(self, mut f: F) -> Result<ConfigMirror<D2, T>, E>
@@ -1208,13 +1250,13 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
 
         let adopted_seqno = self.seqno;
         let adopted_parent = self.parent_hash;
-        let array_guid = self.current.array_guid;
+        let member_count = self.current.members.len();
 
         let encoded = if needed_epochs > 0 {
-            let payload = ConfigPayload::try_from_meta(&self.current)
-                .map_err(|e| (None, ConfigStoreError::Invalid(e)))?;
-            let phash = payload.hash();
-            Some((payload, phash))
+            Some(
+                EncodedConfigMeta::try_from_meta(&self.current)
+                    .map_err(|e| (None, ConfigStoreError::Invalid(e)))?,
+            )
         } else {
             None
         };
@@ -1224,7 +1266,7 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
             let (slots, n_slots) = match self.replicas[idx].repair {
                 ReplicaRepair::Clean => {
                     // A warm restart (no intervening power cut) can observe a
-                    // page still sitting in volatile cache after a prior flush
+                    // slot still sitting in volatile cache after a prior flush
                     // EIO; flush every `Clean` replica here so convergence
                     // guarantees durability before returning.
                     self.replicas[idx].dev.flush().await.map_err(|e| {
@@ -1243,35 +1285,32 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
                     None => ([0, 1], 2),
                 },
             };
-            let (payload, phash) = encoded
+            let enc = encoded
                 .as_ref()
                 .expect("payload encoded whenever repairs need epochs");
-            let spec = PageSpec {
-                array_guid,
+            let spec = SlotSpec {
                 seqno: adopted_seqno,
                 parent_hash: adopted_parent,
-                payload_hash: *phash,
-                payload,
+                encoded: enc,
+                member_count,
             };
             for &slot in &slots[..n_slots] {
                 let epoch = self.alloc_epoch().map_err(|e| (None, e))?;
-                let (written, res) =
-                    write_replica_page(idx, &self.replicas[idx], slot, epoch, &spec).await;
-                if let Err(err) = res {
-                    if written {
-                        // `write_at` succeeded before `flush()` failed:
-                        // invalidate cached `ab` so no subsequent write clobbers `slot`.
-                        self.replicas[idx].ab = None;
-                    }
-                    return Err(err);
-                }
-                self.replicas[idx].ab = Some(AbPair::new(0, 1, slot, epoch));
+                let (_written, res) =
+                    write_replica_slot(idx, &self.replicas[idx], slot, epoch, &spec).await;
+                // Keep `self.replicas[idx].ab` pointing at the last
+                // confirmed-durable slot (e.g. Slot 0 if Slot 0 already
+                // flushed before Slot 1 failed `flush()`, or `None` if no
+                // slot was ever confirmed durable) so any retry writes
+                // `1 - live_slot` and never clobbers a durable copy.
+                res?;
+                self.replicas[idx].ab = Some(config_ab(slot, epoch));
             }
             self.replicas[idx].repair = ReplicaRepair::Clean;
             repropagated.push(idx);
         }
-        if let Some((_, phash)) = encoded {
-            self.committed_hash = phash;
+        if let Some(enc) = encoded {
+            self.committed_hash = enc.payload_hash();
         }
         repropagated.sort_unstable();
 
@@ -1372,7 +1411,7 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
             }
         };
 
-        let payload = match ConfigPayload::try_from_meta(&next) {
+        let encoded = match EncodedConfigMeta::try_from_meta(&next) {
             Ok(p) => p,
             Err(e) => {
                 return ConfigUpdateOutcome::Aborted {
@@ -1380,7 +1419,8 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
                 };
             }
         };
-        let payload_hash = payload.hash();
+        let payload_hash = encoded.payload_hash();
+        let member_count = next.members.len();
 
         let epochs_needed = self.replicas.len() as u64;
         if self.next_epoch.checked_add(epochs_needed).is_none() {
@@ -1410,7 +1450,7 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
         };
 
         // Resolve target slots (`1 - live_slot`), lazily probing any replica
-        // whose cached `AbPair` is `None`. Per-replica probe failures are
+        // whose cached `AbSlot` is `None`. Per-replica probe failures are
         // recorded in `probe_failed` so surviving replicas still commit; only
         // zero probeable replicas aborts before advancing `next_seqno`.
         let mut target_slots: Vec<Option<u8>> = vec![None; self.replicas.len()];
@@ -1440,7 +1480,7 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
                     let summary = summarize_slots(&slots);
                     max_probed_epoch = max_probed_epoch.max(summary.max_epoch);
                     if let Some((doc, slot)) = summary.best {
-                        rep.ab = Some(AbPair::new(0, 1, slot, doc.epoch));
+                        rep.ab = Some(config_ab(slot, doc.epoch));
                         1 - slot
                     } else {
                         (seqno % 2) as u8
@@ -1472,12 +1512,11 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
             self.next_seqno = next_after;
         }
 
-        let spec = PageSpec {
-            array_guid: next.array_guid,
+        let spec = SlotSpec {
             seqno,
             parent_hash,
-            payload_hash,
-            payload: &payload,
+            encoded: &encoded,
+            member_count,
         };
 
         let write_order = disk_then_host_indices(&self.replicas);
@@ -1499,22 +1538,22 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
                 }
             };
             let (written, res) =
-                write_replica_page(i, &self.replicas[i], target_slot, epoch, &spec).await;
+                write_replica_slot(i, &self.replicas[i], target_slot, epoch, &spec).await;
 
             any_written |= written;
             match res {
                 Ok(()) => {
                     durable_replicas += 1;
-                    self.replicas[i].ab = Some(AbPair::new(0, 1, target_slot, epoch));
+                    self.replicas[i].ab = Some(config_ab(target_slot, epoch));
                 }
                 Err(err) => {
-                    if written {
-                        // `write_at` succeeded before `flush()` failed:
-                        // `target_slot` may hold `seqno` in volatile cache or
-                        // on media, so invalidate cached `ab` to force lazy
-                        // re-probe before any future write touches either slot.
-                        self.replicas[i].ab = None;
-                    }
+                    // Keep `self.replicas[i].ab` pointing at the last
+                    // confirmed-durable slot (or `None` if none was ever
+                    // confirmed durable): if `write_at` succeeded before
+                    // `flush()` failed, `target_slot` sits only in volatile
+                    // cache while `live_slot` remains the sole durable copy.
+                    // Leaving `ab` unchanged guarantees subsequent updates
+                    // target `1 - live_slot` and never overwrite the durable copy.
                     failed.push(err);
                 }
             }
@@ -1541,12 +1580,14 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
 
 #[cfg(test)]
 mod tests {
-    use zerocopy::little_endian::U32;
-
     use super::*;
+    use crate::format::cbor::encode_to_vec;
+    use crate::format::sealed::{
+        PAGE_SIZE, PageRole, SEALED_HEADER_LEN, SealedFrame, seal_raw_aligned,
+    };
     use crate::meta::{
-        ARRAY_META_FORMAT_VERSION, ConfigPlacement, DEFAULT_IO_ALIGN, MemberMeta, MemberRoleSpec,
-        MetaPartUuid, PayloadPartUuid, PoolName,
+        ARRAY_META_FORMAT_VERSION, ConfigPlacement, DEFAULT_IO_ALIGN, MAX_MEMBERS, MemberMeta,
+        MemberRoleSpec, MetaPartUuid, PayloadPartUuid, PoolName,
     };
     use crate::parity::{DataSlot, ParityKind};
     use crate::test_support::{MemDev, block_on};
@@ -1610,7 +1651,7 @@ mod tests {
     }
 
     fn cfg_dev() -> MemDev {
-        MemDev::with_pages(2)
+        MemDev::new(CONFIG_MIN_BYTES as usize)
     }
 
     #[test]
@@ -2207,53 +2248,109 @@ mod tests {
             let mut m2 = m.clone();
             m2.array_name = pool_name("hostile-v2");
 
-            let base_v2 = ConfigPage::try_from_meta(&m2, 9, 99, h1).unwrap();
-            let resign_and_seal = |mut page: ConfigPage| -> [u8; PAGE_SIZE] {
-                page.header.payload_hash = page.payload.hash().0;
-                let sealed = SealedPage::seal_to_bytes(&page);
-                let opened = SealedPage::open::<ConfigPage>(&sealed)
-                    .expect("hostile page must remain validly sealed");
-                assert_eq!(opened.payload.hash(), Hash128(opened.header.payload_hash));
-                sealed
-            };
+            let valid_v2_buf = DecodedConfigPage::encode_slot(&m2, 9, 99, h1).unwrap();
+            let payload_len =
+                SealedFrame::inspect_header::<DecodedConfigPage>(valid_v2_buf.as_slice()).unwrap();
+            let base_cbor =
+                &valid_v2_buf.as_slice()[SEALED_HEADER_LEN..SEALED_HEADER_LEN + payload_len];
+            let base_val: ciborium::Value = ciborium::from_reader(base_cbor).unwrap();
 
-            let hostile_cases: Vec<(&str, ConfigPage)> = vec![
-                ("non-power-of-two io_align=3000", {
-                    let mut p = base_v2;
-                    p.payload.meta_header.io_align = U32::new(3000);
-                    p
+            fn mutate_meta(
+                mut v: ciborium::Value,
+                f: impl FnOnce(&mut Vec<(ciborium::Value, ciborium::Value)>),
+            ) -> Vec<u8> {
+                for (k, mv) in v.as_map_mut().unwrap() {
+                    if k.as_text() == Some("meta") {
+                        f(mv.as_map_mut().unwrap());
+                        break;
+                    }
+                }
+                seal_raw_aligned(PageRole::Config, &encode_to_vec(&v).unwrap())
+            }
+
+            let hostile_cases: Vec<(&str, Vec<u8>)> = vec![
+                (
+                    "non-power-of-two io_align=3000",
+                    mutate_meta(base_val.clone(), |fields| {
+                        for (k, val) in fields {
+                            if k.as_text() == Some("io_align") {
+                                *val = ciborium::Value::Integer(3000.into());
+                            }
+                        }
+                    }),
+                ),
+                (
+                    "duplicate member part_uuid",
+                    mutate_meta(base_val.clone(), |fields| {
+                        for (k, val) in fields {
+                            if k.as_text() == Some("members") {
+                                let arr = val.as_array_mut().unwrap();
+                                let pu0 = arr[0]
+                                    .as_map()
+                                    .unwrap()
+                                    .iter()
+                                    .find(|(mk, _)| mk.as_text() == Some("part_uuid"))
+                                    .unwrap()
+                                    .1
+                                    .clone();
+                                for (mk, mv) in arr[1].as_map_mut().unwrap() {
+                                    if mk.as_text() == Some("part_uuid") {
+                                        *mv = pu0.clone();
+                                    }
+                                }
+                            }
+                        }
+                    }),
+                ),
+                (
+                    "zero member part_uuid",
+                    mutate_meta(base_val.clone(), |fields| {
+                        for (k, val) in fields {
+                            if k.as_text() == Some("members") {
+                                let arr = val.as_array_mut().unwrap();
+                                for (mk, mv) in arr[0].as_map_mut().unwrap() {
+                                    if mk.as_text() == Some("part_uuid") {
+                                        *mv = ciborium::Value::Bytes(vec![0u8; 16]);
+                                    }
+                                }
+                            }
+                        }
+                    }),
+                ),
+                (
+                    "bad config_placement",
+                    mutate_meta(base_val.clone(), |fields| {
+                        for (k, val) in fields {
+                            if k.as_text() == Some("config_placement") {
+                                *val = ciborium::Value::Text("parity_only".into());
+                            }
+                        }
+                    }),
+                ),
+                ("unknown top-level CBOR field", {
+                    let mut v = base_val.clone();
+                    v.as_map_mut().unwrap().push((
+                        ciborium::Value::Text("rogue_field".into()),
+                        ciborium::Value::Bool(true),
+                    ));
+                    seal_raw_aligned(PageRole::Config, &encode_to_vec(&v).unwrap())
                 }),
-                ("duplicate member part_uuid", {
-                    let mut p = base_v2;
-                    p.payload.members[1].part_uuid = p.payload.members[0].part_uuid;
-                    p
-                }),
-                ("zero member part_uuid", {
-                    let mut p = base_v2;
-                    p.payload.members[0].part_uuid = [0u8; 16];
-                    p
-                }),
-                ("bad config_placement=2", {
-                    let mut p = base_v2;
-                    p.payload.meta_header.config_placement = 2;
-                    p
-                }),
-                ("non-zero header reserved0", {
-                    let mut p = base_v2;
-                    p.header.reserved0[0] = 1;
-                    p
+                ("trailing CBOR byte inside sealed payload", {
+                    let mut p = base_cbor.to_vec();
+                    p.push(0x00);
+                    seal_raw_aligned(PageRole::Config, &p)
                 }),
             ];
 
-            for (label, bad_page) in hostile_cases {
-                let bad_bytes = resign_and_seal(bad_page);
+            for (label, bad_bytes) in hostile_cases {
                 for (good_slot, bad_slot) in [(0u8, 1u8), (1u8, 0u8)] {
                     let dev = cfg_dev();
                     write_slot(&dev, good_slot, 1, 1, Hash128::ZERO, &m)
                         .await
                         .unwrap();
-                    let bad_off = (bad_slot as usize) * PAGE_SIZE;
-                    dev.data.borrow_mut()[bad_off..bad_off + PAGE_SIZE].copy_from_slice(&bad_bytes);
+                    let bad_off = (bad_slot as usize) * CONFIG_SLOT_STRIDE as usize;
+                    dev.data.borrow_mut()[bad_off..bad_off + bad_bytes.len()]
+                        .copy_from_slice(&bad_bytes);
 
                     let (best, slot) = read_best_with_slot(&dev, Some(&m.array_guid))
                         .await
@@ -2273,6 +2370,113 @@ mod tests {
                     assert_eq!(agreed.current(), m, "{label}: read_agree adopted bad meta");
                 }
             }
+        });
+    }
+
+    #[test]
+    fn multi_page_258_member_mirror_format_update_and_roll_forward() {
+        block_on(async {
+            let unique_pu = |tag: u8, idx: u16| -> PayloadPartUuid {
+                let mut b = [0u8; 16];
+                b[0] = tag;
+                b[1..3].copy_from_slice(&idx.to_le_bytes());
+                PayloadPartUuid::from_bytes(b).unwrap()
+            };
+            let unique_mu = |tag: u8, idx: u16| -> MetaPartUuid {
+                let mut b = [0u8; 16];
+                b[0] = tag;
+                b[1..3].copy_from_slice(&idx.to_le_bytes());
+                MetaPartUuid::from_bytes(b).unwrap()
+            };
+
+            let mut members = Vec::with_capacity(MAX_MEMBERS);
+            for i in 0..255u16 {
+                members.push(MemberMeta::new_data(
+                    unique_pu(0x10, i + 1),
+                    DataSlot::new(i as u8).unwrap(),
+                    MemberState::Ok,
+                    1 << 30,
+                    Some(unique_mu(0x20, i + 1)),
+                ));
+            }
+            for (j, kind) in ParityKind::ALL.into_iter().enumerate() {
+                members.push(MemberMeta::new_parity(
+                    unique_pu(0x30, j as u16 + 1),
+                    kind,
+                    MemberState::Ok,
+                    1 << 30,
+                    j as u64 + 1,
+                    Some(unique_mu(0x40, j as u16 + 1)),
+                    None,
+                ));
+            }
+            let m = ArrayMeta {
+                format_version: ARRAY_META_FORMAT_VERSION,
+                config_placement: ConfigPlacement::OnDisk,
+                array_guid: pool_guid(0xCC),
+                array_name: pool_name("max-258-pool"),
+                region_size: 16384,
+                io_align: DEFAULT_IO_ALIGN,
+                members,
+            };
+
+            let d0 = cfg_dev();
+            let d1 = cfg_dev();
+            let h0 = cfg_dev();
+            let id0 = ReplicaId::Disk(unique_mu(0x20, 1));
+            let id1 = ReplicaId::Disk(unique_mu(0x20, 2));
+
+            let mut mirror = ConfigMirror::format(
+                vec![
+                    (d0.clone(), id0),
+                    (d1.clone(), id1),
+                    (h0.clone(), ReplicaId::Host(0)),
+                ],
+                m.clone(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(mirror.seqno(), 1);
+
+            // Confirm the written slot spans multiple 4 KiB pages.
+            let payload_len =
+                SealedFrame::inspect_header::<DecodedConfigPage>(&d0.data.borrow()[..PAGE_SIZE])
+                    .unwrap();
+            let aligned_len = SealedFrame::aligned_len(payload_len).unwrap();
+            assert!(aligned_len > PAGE_SIZE && aligned_len <= CONFIG_SLOT_STRIDE as usize);
+
+            // Update to seqno 2 across all 3 replicas.
+            assert_eq!(
+                mirror
+                    .update(|doc| doc.array_name = pool_name("max-258-v2"))
+                    .await
+                    .unwrap(),
+                2
+            );
+
+            // Simulate a multi-page torn write on d1's slot 0 (seqno 2): overwrite page 1 of
+            // slot 0 with stale bytes so d1 falls back to slot 1 (seqno 1), then assemble and
+            // verify roll-forward repairs d1 cleanly!
+            d1.data.borrow_mut()[PAGE_SIZE..2 * PAGE_SIZE].fill(0x55);
+            let (reopened, report) = ConfigMirror::assemble(
+                vec![
+                    (d0.clone(), id0),
+                    (d1.clone(), id1),
+                    (h0.clone(), ReplicaId::Host(0)),
+                ],
+                Some(&m.array_guid),
+            )
+            .await
+            .unwrap();
+            assert_eq!(report.adopted_seqno, 2);
+            assert!(report.torn_adopted);
+            assert_eq!(report.repropagated, vec![1]);
+            assert_eq!(reopened.current().array_name, "max-258-v2");
+            assert_eq!(reopened.current().members.len(), MAX_MEMBERS);
+
+            let best_d1 = read_best(&d1, Some(&m.array_guid)).await.unwrap().unwrap();
+            assert_eq!(best_d1.seqno, 2);
+            assert_eq!(best_d1.meta.array_name, "max-258-v2");
         });
     }
 
@@ -2326,7 +2530,7 @@ mod tests {
                 2
             );
 
-            // Corrupt h0 so read_agree marks it Commit while d0 and d1 keep cached AbPairs.
+            // Corrupt h0 so read_agree marks it Commit while d0 and d1 keep cached AbSlots.
             h0.data.borrow_mut().fill(0);
             let mirror = ConfigMirror::read_agree_tagged(
                 vec![
@@ -2424,7 +2628,7 @@ mod tests {
     }
 
     #[test]
-    fn flush_eio_invalidates_ab_returns_in_doubt_and_subsequent_update_detects_branch_fork() {
+    fn flush_eio_preserves_durable_ab_returns_in_doubt_and_subsequent_update_detects_branch_fork() {
         block_on(async {
             let m = meta();
             let d0 = cfg_dev();
@@ -2437,6 +2641,8 @@ mod tests {
             .unwrap();
             assert_eq!(mirror.seqno(), 1);
             assert_eq!(mirror.next_seqno(), 2);
+            let d0_ab_before = mirror.replicas[0].ab;
+            assert!(d0_ab_before.is_some());
 
             // d0 fails flush() AFTER write_at(seqno=2), while d1 fails write_at -> InDoubt(2).
             d0.set_fail_flush(Some(DevError::Io {
@@ -2463,9 +2669,9 @@ mod tests {
                 ),
                 "expected InDoubt(2), got {out:?}"
             );
-            assert!(
-                mirror.replicas[0].ab.is_none(),
-                "flush EIO after write_at must invalidate cached ab on d0"
+            assert_eq!(
+                mirror.replicas[0].ab, d0_ab_before,
+                "flush EIO after write_at must preserve last confirmed-durable ab on d0"
             );
             assert_eq!(mirror.seqno(), 1, "InDoubt must not advance RAM seqno");
             assert_eq!(mirror.current().array_name, "tank");

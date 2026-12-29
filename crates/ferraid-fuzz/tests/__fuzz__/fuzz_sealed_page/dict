@@ -1,7 +1,7 @@
-# libFuzzer dictionary for Ferraid sealed pages
-"FERRMD01"
-"FERRMD"
-"\x01\x00\x00\x00"
-"\x02\x00\x00\x00"
-"\x03\x00\x00\x00"
-"\x04\x00\x00\x00"
+# libFuzzer dictionary for Ferraid v2 SealedFrame headers
+"FERRAID\x00"
+"\x02\x00"
+"\x01\x00"
+"\x02\x00"
+"\x03\x00"
+"\x04\x00"

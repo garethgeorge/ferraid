@@ -20,15 +20,16 @@
 //!  ...                             valid slot of each pair.
 //! ```
 //!
-//! Each page is a [`SealedPage`] (`[body (4080 B) | XXH3-128 (16 B)]`) managed
-//! via `AbPair`. Header pages ([`IntentHeaderPage`], [`PageRole::IntentHeader`])
-//! carry the array GUID, region count, region size, parity epoch, and
-//! clean-shutdown flag. Bitmap pages ([`IntentBitmapPage`],
-//! [`PageRole::IntentBitmap`]) carry 4040 bytes (`32,320` bits) of bitmap;
-//! region `r` lives in pair `r / REGIONS_PER_PAGE`, at bit `r % 8` of byte
-//! `r / 8` of a single flat bitmap. If *both* slots of a bitmap pair fail
-//! validation, that page's regions are treated as **all dirty** (the
-//! conservative direction) and a counter is surfaced.
+//! Each slot is a 4 KiB [`SealedFrame`] (`[SealedHeader (32 B) | payload | zero pad]`)
+//! managed via [`AbSlot`]. Header slots (`PageRole::IntentHeader`, strict CBOR)
+//! carry the array GUID, owning parity partition UUID, epoch, region count,
+//! region size, parity epoch, and clean-shutdown flag. Bitmap slots
+//! ([`IntentBitmapBody`], `PageRole::IntentBitmap`, raw `zerocopy` bypassing
+//! CBOR) carry 4040 bytes (`32,320` bits) of bitmap; region `r` lives in pair
+//! `r / REGIONS_PER_PAGE`, at bit `r % 8` of byte `r / 8` of a single flat
+//! bitmap. If *both* slots of a bitmap pair fail validation, that page's
+//! regions are treated as **all dirty** (the conservative direction) and a
+//! counter is surfaced.
 //!
 //! # The mark-durability contract (a race the API must prevent)
 //!
@@ -59,7 +60,7 @@
 //!
 //! # Torn-write asymmetry (why A/B fallback is always the safe direction)
 //!
-//! Every slot is written to the *non-live* half of its `AbPair`, so a torn
+//! Every slot is written to the *non-live* half of its `AbSlot`, so a torn
 //! write falls back to the previous durable state. Both loss directions are
 //! safe here:
 //!
@@ -91,104 +92,149 @@
 //! `RefCell` borrow across an `await`**. Each method copies what it needs out
 //! of the cell, drops the borrow, awaits device IO, then re-borrows.
 
+use core::fmt;
+use core::mem::{align_of, offset_of, size_of};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::ops::Range;
 
-use zerocopy::little_endian::{U16, U32, U64};
+use serde::{Deserialize, Serialize};
+use zerocopy::little_endian::U64;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 use crate::bitset::{Bitset, bit_index};
 use crate::blockdev::{AlignedBuf, BlockDev, BufPool, DevError};
-use crate::format::ab_pair::AbPair;
+use crate::format::ab_slot::{AbSlot, AbSlotWriteError};
+use crate::format::cbor::{CborError, CborSchema, bytes16};
 use crate::format::sealed::{
-    EpochSealedRecord, FORMAT_MAGIC, FORMAT_VERSION, PAGE_SIZE, PageRole, SEALED_BODY_LEN,
-    SealedPage, SealedRecord, check_common_header, is_all_zero,
+    EpochPayload, FrameError, PAGE_SIZE, PageRole, PayloadCodec, SEALED_HEADER_LEN, SealedFrame,
+    is_all_zero,
 };
+use crate::meta::Guid;
 use crate::sync::AsyncMutex;
 
-/// Bitmap bytes covered by one [`IntentBitmapPage`].
+/// Bitmap bytes covered by one [`IntentBitmapBody`].
 const PAIR_BYTES: u64 = 4040;
 
 /// Regions covered by one bitmap page (`PAIR_BYTES * 8 = 32_320`).
 pub const REGIONS_PER_PAGE: u64 = PAIR_BYTES * 8;
 
-/// On-disk v2 write-intent header page body (`4080` bytes before `XXH3-128`).
-#[derive(Debug, FromBytes, IntoBytes, Immutable, KnownLayout, Clone, Copy, PartialEq, Eq)]
-#[repr(C)]
-pub struct IntentHeaderPage {
-    pub magic: [u8; 8],
-    pub format_version: U32,
-    pub role: u8,
-    pub clean_shutdown: u8,
-    pub reserved: U16,
-    pub array_guid: [u8; 16],
-    pub epoch: U64,
-    pub region_count: U64,
-    pub region_size: U64,
-    pub parity_epoch: U64,
-    pub parity_part_uuid: [u8; 16],
-    pub reserved_tail: [u8; 4000],
+/// Exact payload byte length of a raw [`IntentBitmapBody`] (`4096 - 32 = 4064`).
+pub const INTENT_BITMAP_BODY_LEN: usize = PAGE_SIZE - SEALED_HEADER_LEN;
+
+/// Frozen private v2 CBOR wire DTO for [`PageRole::IntentHeader`] slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct IntentHeaderWire {
+    #[serde(with = "bytes16")]
+    array_guid: [u8; 16],
+    #[serde(with = "bytes16")]
+    parity_part_uuid: [u8; 16],
+    epoch: u64,
+    region_count: u64,
+    region_size: u64,
+    parity_epoch: u64,
+    clean_shutdown: bool,
 }
 
-const _: () = assert!(size_of::<IntentHeaderPage>() == SEALED_BODY_LEN);
-const _: () = assert!(align_of::<IntentHeaderPage>() == 1);
-const _: () = assert!(core::mem::offset_of!(IntentHeaderPage, parity_part_uuid) == 64);
-const _: () = assert!(core::mem::offset_of!(IntentHeaderPage, reserved_tail) == 80);
+/// Specific reason a v2 `IntentHeader` slot payload failed decoding or validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IntentHeaderError {
+    /// CBOR syntax, type, unknown field, or trailing-byte error.
+    Cbor(CborError),
+    /// Header `epoch` must be strictly positive (`>= 1`).
+    ZeroEpoch,
+    /// Invalid geometry or zero `array_guid` / `parity_part_uuid`.
+    InvalidParams,
+    /// Backing device is smaller than `device_len_required(region_count)`.
+    DeviceTooSmall,
+}
 
-impl IntentHeaderPage {
-    /// Construct a valid v2 header body for `params`, `epoch`, and `clean_shutdown`.
-    pub fn new(params: &IntentParams, epoch: u64, clean_shutdown: bool) -> Self {
-        Self {
-            magic: FORMAT_MAGIC,
-            format_version: U32::new(FORMAT_VERSION),
-            role: PageRole::IntentHeader as u8,
-            clean_shutdown: u8::from(clean_shutdown),
-            reserved: U16::ZERO,
-            array_guid: params.array_uuid,
-            epoch: U64::new(epoch),
-            region_count: U64::new(params.region_count),
-            region_size: U64::new(params.region_size),
-            parity_epoch: U64::new(params.parity_epoch),
-            parity_part_uuid: params.parity_part_uuid,
-            reserved_tail: [0u8; 4000],
+impl fmt::Display for IntentHeaderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            IntentHeaderError::Cbor(e) => write!(f, "{e}"),
+            IntentHeaderError::ZeroEpoch => f.write_str("intent header epoch must be non-zero"),
+            IntentHeaderError::InvalidParams => f.write_str("invalid intent header params"),
+            IntentHeaderError::DeviceTooSmall => {
+                f.write_str("device too small for intent header geometry")
+            }
         }
     }
 }
 
-/// On-disk v2 write-intent bitmap page body (`4080` bytes before `XXH3-128`).
+impl std::error::Error for IntentHeaderError {}
+
+impl From<CborError> for IntentHeaderError {
+    fn from(e: CborError) -> Self {
+        Self::Cbor(e)
+    }
+}
+
+/// Validated identity and epoch fields from a v2 `IntentHeader` slot, used by
+/// offline ownership checks and partition probes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IntentHeaderSummary {
+    pub epoch: u64,
+    pub array_guid: Guid,
+    pub parity_part_uuid: Guid,
+}
+
+/// Raw 4064-byte `zerocopy` payload body of a v2 [`PageRole::IntentBitmap`]
+/// frame (`32 B SealedHeader + 4064 B body = 4096 B`, zero CBOR overhead).
 #[derive(Debug, FromBytes, IntoBytes, Immutable, KnownLayout, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
-pub struct IntentBitmapPage {
-    pub magic: [u8; 8],
-    pub format_version: U32,
-    pub role: u8,
-    pub reserved: [u8; 3],
+pub struct IntentBitmapBody {
     pub array_guid: [u8; 16],
     pub epoch: U64,
     pub bits: [u8; 4040],
 }
 
-const _: () = assert!(size_of::<IntentBitmapPage>() == SEALED_BODY_LEN);
-const _: () = assert!(align_of::<IntentBitmapPage>() == 1);
+const _: () = assert!(size_of::<IntentBitmapBody>() == INTENT_BITMAP_BODY_LEN);
+const _: () = assert!(align_of::<IntentBitmapBody>() == 1);
+const _: () = assert!(offset_of!(IntentBitmapBody, array_guid) == 0);
+const _: () = assert!(offset_of!(IntentBitmapBody, epoch) == 16);
+const _: () = assert!(offset_of!(IntentBitmapBody, bits) == 24);
 
-impl IntentBitmapPage {
-    /// Construct a valid v2 bitmap body copying `src_bits` (zero-padded to 4040 bytes).
-    pub fn new(array_guid: [u8; 16], epoch: u64, src_bits: &[u8]) -> Self {
-        let mut bits = [0u8; 4040];
-        let n = src_bits.len().min(bits.len());
-        bits[..n].copy_from_slice(&src_bits[..n]);
-        Self {
-            magic: FORMAT_MAGIC,
-            format_version: U32::new(FORMAT_VERSION),
-            role: PageRole::IntentBitmap as u8,
-            reserved: [0u8; 3],
-            array_guid,
-            epoch: U64::new(epoch),
-            bits,
+/// Specific reason a v2 `IntentBitmap` slot payload failed decoding or encoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntentBitmapError {
+    /// Payload length was not exact [`INTENT_BITMAP_BODY_LEN`] (`4064`).
+    BadPayloadLen(usize),
+    /// Header `array_guid` was all zeros.
+    ZeroArrayGuid,
+    /// `array_guid` did not match the owning array's GUID.
+    UnexpectedArrayGuid,
+    /// Bitmap slot `epoch` must be strictly positive (`>= 1`).
+    ZeroEpoch,
+    /// Output slice was shorter than [`INTENT_BITMAP_BODY_LEN`].
+    BufferTooSmall,
+}
+
+impl fmt::Display for IntentBitmapError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            IntentBitmapError::BadPayloadLen(n) => {
+                write!(
+                    f,
+                    "unexpected intent bitmap payload length {n} (expected {INTENT_BITMAP_BODY_LEN})"
+                )
+            }
+            IntentBitmapError::ZeroArrayGuid => {
+                f.write_str("intent bitmap array_guid must be non-zero")
+            }
+            IntentBitmapError::UnexpectedArrayGuid => {
+                f.write_str("intent bitmap array_guid mismatch")
+            }
+            IntentBitmapError::ZeroEpoch => f.write_str("intent bitmap epoch must be non-zero"),
+            IntentBitmapError::BufferTooSmall => {
+                f.write_str("intent bitmap output buffer too small")
+            }
         }
     }
 }
+
+impl std::error::Error for IntentBitmapError {}
 
 /// Number of bitmap page pairs needed to cover `region_count` regions.
 const fn num_pairs(region_count: u64) -> u64 {
@@ -227,6 +273,11 @@ const fn bitmap_page_no(pair: u64, slot: u8) -> u64 {
     2 + 2 * pair + slot as u64
 }
 
+/// Byte offset of bitmap `pair`, slot `slot` (0 = A, 1 = B).
+const fn bitmap_slot_off(pair: u64, slot: u8) -> u64 {
+    bitmap_page_no(pair, slot) * PAGE_SIZE as u64
+}
+
 /// Byte range of the flat bitmap covered by bitmap `pair` (the last pair may
 /// be short).
 fn pair_byte_range(pair: u64, region_count: u64) -> (usize, usize) {
@@ -235,9 +286,10 @@ fn pair_byte_range(pair: u64, region_count: u64) -> (usize, usize) {
     (start, end)
 }
 
-/// Validated domain representation of an [`IntentHeaderPage`], produced ONLY
-/// after verifying magic, version, role, zeroed reserved fields, non-zero
-/// `array_guid`/`parity_part_uuid`, valid geometry, and backing `dev_len`.
+/// Validated domain representation of a v2 `IntentHeader` slot, produced ONLY
+/// after verifying the [`SealedFrame`], strict CBOR schema, non-zero
+/// `array_guid`/`parity_part_uuid`, positive `epoch`, valid geometry, and
+/// optional backing `dev_len`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedIntentHeader {
     pub params: IntentParams,
@@ -245,89 +297,198 @@ pub(crate) struct ParsedIntentHeader {
     pub clean_shutdown: bool,
 }
 
-impl SealedRecord for ParsedIntentHeader {
-    type Wire = IntentHeaderPage;
-    /// Backing device length in bytes (`dev.len_bytes()`), checked against
-    /// `checked_device_len_required(region_count)` BEFORE A/B epoch selection.
-    type Context = u64;
+impl CborSchema for ParsedIntentHeader {
+    type Wire = IntentHeaderWire;
+    /// Optional backing device length (`Some(dev.len_bytes())` on `IntentLog::open`
+    /// to enforce `dev_len >= device_len_required(region_count)` BEFORE A/B epoch
+    /// selection; `None` for single-page ownership inspection).
+    type Context = Option<u64>;
+    type Error = IntentHeaderError;
     const ROLE: PageRole = PageRole::IntentHeader;
+    const MAX_SLOT_BYTES: usize = PAGE_SIZE;
 
-    fn parse_wire(h: &IntentHeaderPage, dev_len: u64) -> Option<Self> {
-        if !check_common_header(h.magic, h.format_version.get(), h.role, Self::ROLE)
-            || h.clean_shutdown > 1
-            || !is_all_zero(h.reserved.as_bytes())
-            || !is_all_zero(&h.reserved_tail)
-            || is_all_zero(&h.array_guid)
-            || is_all_zero(&h.parity_part_uuid)
-        {
-            return None;
-        }
-        let epoch = h.epoch.get();
-        if epoch == 0 {
-            return None;
+    fn from_wire(h: IntentHeaderWire, dev_len: Option<u64>) -> Result<Self, Self::Error> {
+        if h.epoch == 0 {
+            return Err(IntentHeaderError::ZeroEpoch);
         }
         let params = IntentParams::new(
             h.array_guid,
             h.parity_part_uuid,
-            h.region_size.get(),
-            h.region_count.get(),
+            h.region_size,
+            h.region_count,
         )
-        .with_epoch(h.parity_epoch.get());
-        let req_len = params.validate_geometry().ok()?;
-        if dev_len < req_len {
-            return None;
+        .with_epoch(h.parity_epoch);
+        let req_len = params
+            .validate_geometry()
+            .map_err(|_| IntentHeaderError::InvalidParams)?;
+        if let Some(len) = dev_len
+            && len < req_len
+        {
+            return Err(IntentHeaderError::DeviceTooSmall);
         }
-        Some(Self {
+        Ok(Self {
             params,
-            epoch,
-            clean_shutdown: h.clean_shutdown != 0,
+            epoch: h.epoch,
+            clean_shutdown: h.clean_shutdown,
+        })
+    }
+
+    fn to_wire(&self) -> Result<IntentHeaderWire, Self::Error> {
+        if self.epoch == 0 {
+            return Err(IntentHeaderError::ZeroEpoch);
+        }
+        self.params
+            .validate_geometry()
+            .map_err(|_| IntentHeaderError::InvalidParams)?;
+        Ok(IntentHeaderWire {
+            array_guid: self.params.array_uuid,
+            parity_part_uuid: self.params.parity_part_uuid,
+            epoch: self.epoch,
+            region_count: self.params.region_count,
+            region_size: self.params.region_size,
+            parity_epoch: self.params.parity_epoch,
+            clean_shutdown: self.clean_shutdown,
         })
     }
 }
 
-impl EpochSealedRecord for ParsedIntentHeader {
+impl EpochPayload for ParsedIntentHeader {
     fn epoch(&self) -> u64 {
         self.epoch
     }
 }
 
-/// Validated domain representation of an [`IntentBitmapPage`], produced ONLY
-/// after verifying magic, version, role, zeroed `reserved`, non-zero matching
-/// `array_guid`, and positive `epoch`.
+/// Authenticate and decode one 4 KiB v2 `IntentHeader` page, returning its
+/// validated identity and epoch summary. When `dev_len` is `Some(len)`, also
+/// enforces `params.device_len_required() <= len` (matching [`IntentLog::open`]).
+pub fn decode_intent_header_page(buf: &[u8], dev_len: Option<u64>) -> Option<IntentHeaderSummary> {
+    let hdr = SealedFrame::decode_aligned::<ParsedIntentHeader>(buf, dev_len).ok()?;
+    Some(IntentHeaderSummary {
+        epoch: hdr.epoch,
+        array_guid: Guid::from_bytes(*hdr.params.array_uuid()),
+        parity_part_uuid: Guid::from_bytes(*hdr.params.parity_part_uuid()),
+    })
+}
+
+/// Validate, encode, and seal a v2 `IntentHeader` into a 4 KiB page array.
+pub fn encode_intent_header_page(
+    params: &IntentParams,
+    epoch: u64,
+    clean_shutdown: bool,
+) -> Result<[u8; PAGE_SIZE], FrameError<IntentHeaderError>> {
+    let rec = ParsedIntentHeader {
+        params: params.clone(),
+        epoch,
+        clean_shutdown,
+    };
+    let mut page = [0u8; PAGE_SIZE];
+    let written = SealedFrame::encode_into_aligned(&rec, &mut page)?;
+    debug_assert_eq!(written, PAGE_SIZE);
+    Ok(page)
+}
+
+/// Validated domain representation of a v2 `IntentBitmap` slot, bypassing CBOR
+/// directly via [`PayloadCodec`] over [`IntentBitmapBody`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedIntentBitmap {
+    pub array_guid: [u8; 16],
     pub epoch: u64,
     pub bits: [u8; 4040],
 }
 
-impl SealedRecord for ParsedIntentBitmap {
-    type Wire = IntentBitmapPage;
-    /// Expected `array_guid` from the validated header slot.
-    type Context = [u8; 16];
-    const ROLE: PageRole = PageRole::IntentBitmap;
-
-    fn parse_wire(b: &IntentBitmapPage, expected_array_guid: [u8; 16]) -> Option<Self> {
-        if !check_common_header(b.magic, b.format_version.get(), b.role, Self::ROLE)
-            || !is_all_zero(&b.reserved)
-            || is_all_zero(&b.array_guid)
-            || b.array_guid != expected_array_guid
-        {
-            return None;
-        }
-        let epoch = b.epoch.get();
-        if epoch == 0 {
-            return None;
-        }
-        Some(Self {
+impl ParsedIntentBitmap {
+    pub(crate) fn from_slice(array_guid: [u8; 16], epoch: u64, src_bits: &[u8]) -> Self {
+        let mut bits = [0u8; 4040];
+        let n = src_bits.len().min(bits.len());
+        bits[..n].copy_from_slice(&src_bits[..n]);
+        Self {
+            array_guid,
             epoch,
-            bits: b.bits,
-        })
+            bits,
+        }
     }
 }
 
-impl EpochSealedRecord for ParsedIntentBitmap {
+impl PayloadCodec for ParsedIntentBitmap {
+    /// Expected `array_guid` from the validated header slot.
+    type Context = [u8; 16];
+    type Error = IntentBitmapError;
+    const ROLE: PageRole = PageRole::IntentBitmap;
+    const MAX_SLOT_BYTES: usize = PAGE_SIZE;
+
+    fn decode_payload(payload: &[u8], expected_array_guid: [u8; 16]) -> Result<Self, Self::Error> {
+        if payload.len() != INTENT_BITMAP_BODY_LEN {
+            return Err(IntentBitmapError::BadPayloadLen(payload.len()));
+        }
+        let body =
+            IntentBitmapBody::ref_from_bytes(payload).expect("4064-byte align-1 IntentBitmapBody");
+        if is_all_zero(&body.array_guid) {
+            return Err(IntentBitmapError::ZeroArrayGuid);
+        }
+        if body.array_guid != expected_array_guid {
+            return Err(IntentBitmapError::UnexpectedArrayGuid);
+        }
+        let epoch = body.epoch.get();
+        if epoch == 0 {
+            return Err(IntentBitmapError::ZeroEpoch);
+        }
+        Ok(Self {
+            array_guid: body.array_guid,
+            epoch,
+            bits: body.bits,
+        })
+    }
+
+    fn encode_payload_into(&self, dst: &mut [u8]) -> Result<usize, Self::Error> {
+        if dst.len() < INTENT_BITMAP_BODY_LEN {
+            return Err(IntentBitmapError::BufferTooSmall);
+        }
+        if is_all_zero(&self.array_guid) {
+            return Err(IntentBitmapError::ZeroArrayGuid);
+        }
+        if self.epoch == 0 {
+            return Err(IntentBitmapError::ZeroEpoch);
+        }
+        dst[0..16].copy_from_slice(&self.array_guid);
+        dst[16..24].copy_from_slice(&self.epoch.to_le_bytes());
+        dst[24..INTENT_BITMAP_BODY_LEN].copy_from_slice(&self.bits);
+        Ok(INTENT_BITMAP_BODY_LEN)
+    }
+}
+
+impl EpochPayload for ParsedIntentBitmap {
     fn epoch(&self) -> u64 {
         self.epoch
+    }
+}
+
+/// Encode and seal a v2 `IntentBitmap` into a 4 KiB page array.
+pub fn encode_intent_bitmap_page(
+    array_guid: [u8; 16],
+    epoch: u64,
+    bits: &[u8],
+) -> Result<[u8; PAGE_SIZE], FrameError<IntentBitmapError>> {
+    let rec = ParsedIntentBitmap::from_slice(array_guid, epoch, bits);
+    let mut page = [0u8; PAGE_SIZE];
+    let written = SealedFrame::encode_into_aligned(&rec, &mut page)?;
+    debug_assert_eq!(written, PAGE_SIZE);
+    Ok(page)
+}
+
+/// Authenticate and decode a 4 KiB v2 `IntentBitmap` page, returning
+/// `(epoch, bits)`.
+pub fn decode_intent_bitmap_page(
+    buf: &[u8],
+    expected_array_guid: [u8; 16],
+) -> Result<(u64, [u8; 4040]), FrameError<IntentBitmapError>> {
+    let rec = SealedFrame::decode_aligned::<ParsedIntentBitmap>(buf, expected_array_guid)?;
+    Ok((rec.epoch, rec.bits))
+}
+
+fn map_ab_write_err<E>(err: AbSlotWriteError<E>) -> IntentError {
+    match err {
+        AbSlotWriteError::Dev(e) => IntentError::Dev(e),
+        AbSlotWriteError::Frame(_) => IntentError::InvalidParams,
     }
 }
 
@@ -533,10 +694,10 @@ struct State {
     bits: Bitset,
     /// The clean-shutdown flag as last made durable (cleared by the first mark).
     clean_shutdown: bool,
-    /// A/B pair tracking the header slots `(page 0, page 1)`.
-    header_pair: AbPair,
-    /// A/B pair tracking each bitmap pair `(page 2+2k, page 3+2k)`.
-    bitmap_pairs: Vec<AbPair>,
+    /// A/B slot pair tracking the header slots `(offset 0, offset 4096)`.
+    header_pair: AbSlot,
+    /// A/B slot pair tracking each bitmap pair `(offset (2+2k)*4096, offset (3+2k)*4096)`.
+    bitmap_pairs: Vec<AbSlot>,
     invalid_page_pairs_seen: u64,
     marks_persisted: u64,
     marks_elided: u64,
@@ -584,10 +745,13 @@ impl State {
         let mut jobs = Vec::with_capacity(pair_plans.len() + usize::from(header_clear));
         let mut pair_updates = Vec::with_capacity(pair_plans.len());
 
-        for (k, k_usize, (slot, page_no, epoch)) in pair_plans {
+        for (k, k_usize, (slot, byte_off, epoch)) in pair_plans {
             let (start, end) = pair_byte_range(k, rc);
-            let mut page =
-                IntentBitmapPage::new(params.array_uuid, epoch, self.bits.byte_slice(start, end));
+            let mut bm = ParsedIntentBitmap::from_slice(
+                params.array_uuid,
+                epoch,
+                self.bits.byte_slice(start, end),
+            );
             for &r in regions {
                 if r / REGIONS_PER_PAGE != k {
                     continue;
@@ -595,21 +759,29 @@ impl State {
                 let (byte, mask) = bit_index(r);
                 let local_byte = byte - start;
                 match op {
-                    BitOp::Set => page.bits[local_byte] |= mask,
-                    BitOp::Clear => page.bits[local_byte] &= !mask,
+                    BitOp::Set => bm.bits[local_byte] |= mask,
+                    BitOp::Clear => bm.bits[local_byte] &= !mask,
                 }
             }
             let mut buf = bufs.get();
-            SealedPage::seal_into(&page, &mut buf);
-            jobs.push((page_no, buf));
+            let written = SealedFrame::encode_into_aligned(&bm, buf.as_mut_slice())
+                .map_err(|_| IntentError::CorruptHeader)?;
+            debug_assert_eq!(written, PAGE_SIZE);
+            jobs.push((byte_off, buf));
             pair_updates.push((k_usize, slot, epoch));
         }
 
-        let header_update = if let Some((slot, page_no, epoch)) = header_plan {
-            let page = IntentHeaderPage::new(params, epoch, false);
+        let header_update = if let Some((slot, byte_off, epoch)) = header_plan {
+            let hdr = ParsedIntentHeader {
+                params: params.clone(),
+                epoch,
+                clean_shutdown: false,
+            };
             let mut buf = bufs.get();
-            SealedPage::seal_into(&page, &mut buf);
-            jobs.push((page_no, buf));
+            let written = SealedFrame::encode_into_aligned(&hdr, buf.as_mut_slice())
+                .map_err(|_| IntentError::CorruptHeader)?;
+            debug_assert_eq!(written, PAGE_SIZE);
+            jobs.push((byte_off, buf));
             Some((slot, epoch))
         } else {
             None
@@ -626,20 +798,21 @@ struct IntentImage {
     /// Flat bitmap (both-slots-invalid pairs already forced all-dirty, per
     /// the conservative rule).
     bits: Vec<u8>,
-    header_pair: AbPair,
-    bitmap_pairs: Vec<AbPair>,
+    header_pair: AbSlot,
+    bitmap_pairs: Vec<AbSlot>,
     invalid_pairs: u64,
 }
 
 /// Read one device's full log image: newest valid header slot (validated in
-/// full — including reserved bytes, non-zero UUIDs, geometry, and `dev_len` —
-/// inside [`ParsedIntentHeader::parse_wire`] BEFORE A/B epoch selection), then
+/// full — including strict CBOR, non-zero UUIDs, geometry, and `dev_len` —
+/// inside `ParsedIntentHeader::from_wire` BEFORE A/B epoch selection), then
 /// every bitmap pair (newest valid slot; both-invalid → all-dirty).
 /// `Ok(None)` means "no valid header" (torn/blank/corrupt — the caller decides
 /// whether to recreate all-dirty); `Err` is a real device error.
 async fn read_image<D: BlockDev>(dev: &D) -> Result<Option<IntentImage>, IntentError> {
     let Some((header_pair, hdr)) =
-        AbPair::open_parsed::<ParsedIntentHeader, D>(dev, 0, 1, dev.len_bytes()).await?
+        AbSlot::open::<ParsedIntentHeader, D>(dev, 0, PAGE_SIZE as u64, Some(dev.len_bytes()))
+            .await?
     else {
         return Ok(None);
     };
@@ -654,10 +827,10 @@ async fn read_image<D: BlockDev>(dev: &D) -> Result<Option<IntentImage>, IntentE
     let mut invalid_pairs = 0u64;
 
     for k in 0..np {
-        let page_a = bitmap_page_no(k, 0);
-        let page_b = bitmap_page_no(k, 1);
+        let off_a = bitmap_slot_off(k, 0);
+        let off_b = bitmap_slot_off(k, 1);
         let (start, end) = pair_byte_range(k, region_count);
-        match AbPair::open_parsed::<ParsedIntentBitmap, D>(dev, page_a, page_b, array_uuid).await? {
+        match AbSlot::open::<ParsedIntentBitmap, D>(dev, off_a, off_b, array_uuid).await? {
             Some((pair, page)) => {
                 bitmap_pairs.push(pair);
                 let n = end - start;
@@ -667,7 +840,7 @@ async fn read_image<D: BlockDev>(dev: &D) -> Result<Option<IntentImage>, IntentE
                 // Both slots invalid: conservatively all-dirty. Initialize live=1,
                 // epoch=0 so the next write targets slot 0 at epoch 1.
                 invalid_pairs += 1;
-                bitmap_pairs.push(AbPair::new(page_a, page_b, 1, 0));
+                bitmap_pairs.push(AbSlot::new(off_a, off_b, PAGE_SIZE as u32, 1, 0));
                 bits[start..end].fill(0xFF);
             }
         }
@@ -726,10 +899,14 @@ impl<D: BlockDev> IntentLog<D> {
             bits.set(r);
         }
         let clean_shutdown = bits.is_empty();
-        let header_pair = AbPair::init_both_unflushed(&dev, 0, 1, |epoch| {
-            IntentHeaderPage::new(&params, epoch, clean_shutdown)
-        })
-        .await?;
+        let header_pair =
+            AbSlot::init_both_unflushed(&dev, 0, PAGE_SIZE as u64, |epoch| ParsedIntentHeader {
+                params: params.clone(),
+                epoch,
+                clean_shutdown,
+            })
+            .await
+            .map_err(map_ab_write_err)?;
 
         let np = num_pairs(params.region_count);
         let np_usize = usize::try_from(np).map_err(|_| IntentError::InvalidParams)?;
@@ -737,13 +914,14 @@ impl<D: BlockDev> IntentLog<D> {
         for k in 0..np {
             let (start, end) = pair_byte_range(k, params.region_count);
             let slice = bits.byte_slice(start, end);
-            let pair = AbPair::init_both_unflushed(
+            let pair = AbSlot::init_both_unflushed(
                 &dev,
-                bitmap_page_no(k, 0),
-                bitmap_page_no(k, 1),
-                |epoch| IntentBitmapPage::new(params.array_uuid, epoch, slice),
+                bitmap_slot_off(k, 0),
+                bitmap_slot_off(k, 1),
+                |epoch| ParsedIntentBitmap::from_slice(params.array_uuid, epoch, slice),
             )
-            .await?;
+            .await
+            .map_err(map_ab_write_err)?;
             bitmap_pairs.push(pair);
         }
         dev.flush().await?;
@@ -963,14 +1141,20 @@ impl<D: BlockDev> IntentLog<D> {
                 if !st.bits.is_empty() {
                     return Err(IntentError::DirtyRegionsPresent);
                 }
-                let (slot, page_no, epoch) = st
+                let (slot, byte_off, epoch) = st
                     .header_pair
                     .next_write_slot()
                     .ok_or(IntentError::CorruptHeader)?;
-                let page = IntentHeaderPage::new(&self.params, epoch, true);
+                let hdr = ParsedIntentHeader {
+                    params: self.params.clone(),
+                    epoch,
+                    clean_shutdown: true,
+                };
                 let mut buf = bufs.get();
-                SealedPage::seal_into(&page, &mut buf);
-                Ok(Some((vec![(page_no, buf)], (slot, epoch))))
+                let written = SealedFrame::encode_into_aligned(&hdr, buf.as_mut_slice())
+                    .map_err(|_| IntentError::CorruptHeader)?;
+                debug_assert_eq!(written, PAGE_SIZE);
+                Ok(Some((vec![(byte_off, buf)], (slot, epoch))))
             },
             |st, (slot, epoch)| {
                 st.header_pair.commit_flip(slot, epoch);
@@ -992,7 +1176,7 @@ impl<D: BlockDev> IntentLog<D> {
     /// or `Ok(Some((jobs, token)))` (the sealed page buffers to write plus a
     /// `commit` token). The pages are written and flushed, and **only if that
     /// whole burst succeeds** is `commit` run to advance RAM state (dirty bits,
-    /// `AbPair` live-slot/epoch pointers, clean flag, counters). On any write
+    /// `AbSlot` live-slot/epoch pointers, clean flag, counters). On any write
     /// error nothing is committed and the lock releases as the guard drops, so
     /// the caller's regions stay in their prior state and a retry re-persists.
     async fn persist<T>(
@@ -1018,8 +1202,8 @@ impl<D: BlockDev> IntentLog<D> {
             pool: &self.bufs,
             jobs,
         };
-        for (page_no, buf) in &jobs.jobs {
-            self.dev.write_at(*page_no * PAGE_SIZE as u64, buf).await?;
+        for (byte_off, buf) in &jobs.jobs {
+            self.dev.write_at(*byte_off, buf).await?;
         }
         self.dev.flush().await?;
         drop(jobs);
@@ -1043,6 +1227,8 @@ fn check_alignment<D: BlockDev>(dev: &D) -> Result<(), IntentError> {
 mod tests {
     use super::*;
     use crate::blockdev::DevError;
+    use crate::format::cbor::encode_to_vec;
+    use crate::format::sealed::seal_raw_aligned;
     use crate::test_support::{MemDev, block_on};
 
     const UUID: [u8; 16] = [0x5a; 16];
@@ -1052,6 +1238,8 @@ mod tests {
     fn geometry_constants() {
         assert_eq!(REGIONS_PER_PAGE, 32_320);
         assert_eq!(PAIR_BYTES, 4040);
+        assert_eq!(size_of::<IntentBitmapBody>(), INTENT_BITMAP_BODY_LEN);
+        assert_eq!(INTENT_BITMAP_BODY_LEN, 4064);
         // One pair fits <= 32_320 regions: header (2) + one pair (2) = 4 pages.
         assert_eq!(device_len_required(1), 4 * PAGE_SIZE as u64);
         assert_eq!(device_len_required(32_320), 4 * PAGE_SIZE as u64);
@@ -1093,91 +1281,110 @@ mod tests {
     }
 
     #[test]
-    fn header_and_bitmap_page_sealed_roundtrip_and_validation() {
-        assert_eq!(size_of::<IntentHeaderPage>(), SEALED_BODY_LEN);
-        assert_eq!(size_of::<IntentBitmapPage>(), SEALED_BODY_LEN);
-
+    fn header_cbor_and_raw_bitmap_roundtrip_unknown_fields_and_bit_flips() {
         let params = IntentParams::new(UUID, PARITY_UUID, 64 * 1024 * 1024, 12345)
             .with_epoch(0x0123_4567_89AB_CDEF);
         let dev_len = params.device_len_required();
-        let hdr = IntentHeaderPage::new(&params, 7, false);
-        let bytes = SealedPage::seal_to_bytes(&hdr);
-        let parsed = ParsedIntentHeader::decode_page(&bytes, dev_len).unwrap();
+        let bytes = encode_intent_header_page(&params, 7, false).unwrap();
+
+        let parsed =
+            SealedFrame::decode_aligned::<ParsedIntentHeader>(&bytes, Some(dev_len)).unwrap();
         assert_eq!(parsed.epoch(), 7);
         assert_eq!(parsed.params, params);
         assert!(!parsed.clean_shutdown);
-        assert_eq!(parsed.params.array_uuid(), &UUID);
-        assert_eq!(parsed.params.parity_part_uuid(), &PARITY_UUID);
-        assert_eq!(parsed.params.region_count(), 12345);
-        assert_eq!(parsed.params.region_size(), 64 * 1024 * 1024);
-        assert_eq!(parsed.params.parity_epoch(), 0x0123_4567_89AB_CDEF);
+        assert_eq!(
+            decode_intent_header_page(&bytes, Some(dev_len)),
+            Some(IntentHeaderSummary {
+                epoch: 7,
+                array_guid: Guid::from_bytes(UUID),
+                parity_part_uuid: Guid::from_bytes(PARITY_UUID),
+            })
+        );
+        assert!(decode_intent_header_page(&bytes, Some(dev_len - 1)).is_none());
+        assert_eq!(
+            decode_intent_header_page(&bytes, None),
+            Some(IntentHeaderSummary {
+                epoch: 7,
+                array_guid: Guid::from_bytes(UUID),
+                parity_part_uuid: Guid::from_bytes(PARITY_UUID),
+            })
+        );
 
-        // Reject invalid header variants (even when validly sealed).
-        let mut bad_magic = hdr;
-        bad_magic.magic = *b"BADMAGIC";
-        assert_eq!(ParsedIntentHeader::parse_wire(&bad_magic, dev_len), None);
-
-        let mut bad_ver = hdr;
-        bad_ver.format_version = U32::new(FORMAT_VERSION + 1);
-        assert_eq!(ParsedIntentHeader::parse_wire(&bad_ver, dev_len), None);
-
-        let mut bad_role = hdr;
-        bad_role.role = PageRole::IntentBitmap as u8;
-        assert_eq!(ParsedIntentHeader::parse_wire(&bad_role, dev_len), None);
-
-        let mut bad_clean = hdr;
-        bad_clean.clean_shutdown = 2;
-        assert_eq!(ParsedIntentHeader::parse_wire(&bad_clean, dev_len), None);
-
-        let mut zero_epoch = hdr;
-        zero_epoch.epoch = U64::new(0);
-        assert_eq!(ParsedIntentHeader::parse_wire(&zero_epoch, dev_len), None);
-
-        let mut bad_reserved = hdr;
-        bad_reserved.reserved = U16::new(1);
-        assert_eq!(ParsedIntentHeader::parse_wire(&bad_reserved, dev_len), None);
-
-        for idx in [0usize, 512, hdr.reserved_tail.len() - 1] {
-            let mut bad_tail = hdr;
-            bad_tail.reserved_tail[idx] = 0x80;
-            assert_eq!(
-                ParsedIntentHeader::parse_wire(&bad_tail, dev_len),
-                None,
-                "non-zero reserved_tail[{idx}] must be rejected"
-            );
+        // Single bit flip anywhere across all 4096 bytes of IntentHeader fails.
+        for pos in 0..PAGE_SIZE {
+            for bit in 0..8u8 {
+                let mut mutated = bytes;
+                mutated[pos] ^= 1u8 << bit;
+                assert!(
+                    SealedFrame::decode_aligned::<ParsedIntentHeader>(&mutated, Some(dev_len))
+                        .is_err(),
+                    "header bit flip at byte {pos} bit {bit} must fail"
+                );
+            }
         }
 
-        let mut zero_array = hdr;
-        zero_array.array_guid = [0u8; 16];
-        assert_eq!(ParsedIntentHeader::parse_wire(&zero_array, dev_len), None);
+        // Unknown CBOR field on IntentHeader is rejected.
+        let plen = SealedFrame::inspect_header::<ParsedIntentHeader>(&bytes).unwrap();
+        let cbor_slice = &bytes[SEALED_HEADER_LEN..SEALED_HEADER_LEN + plen];
+        let mut val: ciborium::Value = ciborium::from_reader(cbor_slice).unwrap();
+        val.as_map_mut().unwrap().push((
+            ciborium::Value::Text("unexpected_field".into()),
+            ciborium::Value::Integer(1.into()),
+        ));
+        let bad_unknown = seal_raw_aligned(PageRole::IntentHeader, &encode_to_vec(&val).unwrap());
+        assert!(matches!(
+            SealedFrame::decode_aligned::<ParsedIntentHeader>(&bad_unknown, Some(dev_len)),
+            Err(FrameError::Payload(IntentHeaderError::Cbor(
+                CborError::Decode(_)
+            )))
+        ));
 
-        let mut zero_parity = hdr;
-        zero_parity.parity_part_uuid = [0u8; 16];
-        assert_eq!(ParsedIntentHeader::parse_wire(&zero_parity, dev_len), None);
+        // Trailing CBOR byte inside sealed payload is rejected.
+        let mut trailing = cbor_slice.to_vec();
+        trailing.push(0x00);
+        let bad_trailing = seal_raw_aligned(PageRole::IntentHeader, &trailing);
+        assert_eq!(
+            SealedFrame::decode_aligned::<ParsedIntentHeader>(&bad_trailing, Some(dev_len)),
+            Err(FrameError::Payload(IntentHeaderError::Cbor(
+                CborError::TrailingBytes
+            )))
+        );
 
-        // Oversize region_count for dev_len must be rejected in parse_wire.
-        assert_eq!(ParsedIntentHeader::parse_wire(&hdr, dev_len - 1), None);
+        // Oversize region_count for dev_len is rejected.
+        assert_eq!(
+            SealedFrame::decode_aligned::<ParsedIntentHeader>(&bytes, Some(dev_len - 1)),
+            Err(FrameError::Payload(IntentHeaderError::DeviceTooSmall))
+        );
 
-        // Bitmap page roundtrip, array_guid check, and non-zero reserved rejection.
-        let bm = IntentBitmapPage::new(UUID, 9, &[0b1010_0101, 0xFF]);
-        let bm_bytes = SealedPage::seal_to_bytes(&bm);
-        let bm_parsed = ParsedIntentBitmap::decode_page(&bm_bytes, UUID).unwrap();
-        assert_eq!(bm_parsed.epoch(), 9);
-        assert_eq!(&bm_parsed.bits[..2], &[0b1010_0101, 0xFF]);
+        // Raw IntentBitmap roundtrip, single bit flips, wrong array_guid, bad payload_len.
+        let bm_bytes = encode_intent_bitmap_page(UUID, 9, &[0b1010_0101, 0xFF]).unwrap();
+        let (ep, bits) = decode_intent_bitmap_page(&bm_bytes, UUID).unwrap();
+        assert_eq!(ep, 9);
+        assert_eq!(&bits[..2], &[0b1010_0101, 0xFF]);
+
+        for pos in 0..PAGE_SIZE {
+            for bit in 0..8u8 {
+                let mut mutated = bm_bytes;
+                mutated[pos] ^= 1u8 << bit;
+                assert!(
+                    decode_intent_bitmap_page(&mutated, UUID).is_err(),
+                    "bitmap bit flip at byte {pos} bit {bit} must fail"
+                );
+            }
+        }
 
         let mut other_uuid = UUID;
         other_uuid[0] ^= 1;
-        assert_eq!(ParsedIntentBitmap::parse_wire(&bm, other_uuid), None);
+        assert_eq!(
+            decode_intent_bitmap_page(&bm_bytes, other_uuid),
+            Err(FrameError::Payload(IntentBitmapError::UnexpectedArrayGuid))
+        );
 
-        for idx in 0..3 {
-            let mut bad_bm_res = bm;
-            bad_bm_res.reserved[idx] = 1;
-            assert_eq!(
-                ParsedIntentBitmap::decode_page(&SealedPage::seal_to_bytes(&bad_bm_res), UUID),
-                None,
-                "non-zero bitmap reserved[{idx}] must be rejected"
-            );
-        }
+        let short_bm = seal_raw_aligned(PageRole::IntentBitmap, &[0u8; 64]);
+        assert_eq!(
+            decode_intent_bitmap_page(&short_bm, UUID),
+            Err(FrameError::Payload(IntentBitmapError::BadPayloadLen(64)))
+        );
     }
 
     #[test]
@@ -1221,9 +1428,6 @@ mod tests {
 
     #[test]
     fn checked_device_len_handles_extreme_region_counts() {
-        // Even at u64::MAX regions, 2*PAGE_SIZE / REGIONS_PER_PAGE < 1 so
-        // checked arithmetic computes the exact byte length without panicking
-        // or wrapping.
         let max_len = checked_device_len_required(u64::MAX).expect("exact u64 length");
         assert_eq!(device_len_required(u64::MAX), max_len);
         assert!(max_len > (1u64 << 60));
@@ -1233,19 +1437,16 @@ mod tests {
     #[test]
     fn create_rejects_invalid_params_and_flush_failure_does_not_commit() {
         let dev_len = device_len_required(4) as usize;
-        // Non-power-of-two region_size
         let bad_rs = IntentParams::new(UUID, PARITY_UUID, 12288, 4);
         assert!(matches!(
             block_on(IntentLog::create(MemDev::new(dev_len), bad_rs)).err(),
             Some(IntentError::InvalidParams)
         ));
-        // Zero array_uuid
         let zero_array = IntentParams::new([0u8; 16], PARITY_UUID, 4096, 4);
         assert!(matches!(
             block_on(IntentLog::create(MemDev::new(dev_len), zero_array)).err(),
             Some(IntentError::InvalidParams)
         ));
-        // Zero parity_part_uuid
         let zero_parity = IntentParams::new(UUID, [0u8; 16], 4096, 4);
         assert!(matches!(
             block_on(IntentLog::create(MemDev::new(dev_len), zero_parity)).err(),
@@ -1270,7 +1471,6 @@ mod tests {
         assert_eq!(log.state.borrow().bitmap_pairs[0].live_slot(), 1);
         assert_eq!(log.state.borrow().bitmap_pairs[0].epoch(), 2);
 
-        // Once flush works, retry succeeds and flips both pairs to slot 0, epoch 3.
         log.dev.set_fail_flush(None);
         block_on(log.mark_dirty(1..3)).unwrap();
         assert_eq!(log.dirty_regions(), vec![1, 2]);
@@ -1282,64 +1482,84 @@ mod tests {
     }
 
     #[test]
-    fn open_falls_back_to_intact_slot_a_when_higher_epoch_slot_b_fails_parse_wire() {
+    fn open_falls_back_to_intact_slot_a_when_higher_epoch_slot_b_fails_validation() {
         let params = IntentParams::new(UUID, PARITY_UUID, 4096, 16).with_epoch(3);
         let dev = MemDev::new(device_len_required(16) as usize);
         let log = block_on(IntentLog::create(dev.clone(), params.clone())).unwrap();
-        // Flip header to Slot A at epoch 3 (clean_shutdown = false) and mark region 2 dirty.
         block_on(log.mark_dirty(2..3)).unwrap();
         assert_eq!(log.state.borrow().header_pair.live_slot(), 0);
         assert_eq!(log.state.borrow().header_pair.epoch(), 3);
         drop(log);
 
-        let base_slot_b = IntentHeaderPage::new(&params, 99, true);
-        let hostile_slot_b_variants: Vec<(&str, IntentHeaderPage)> = vec![
-            ("zero region_count", {
-                let mut h = base_slot_b;
-                h.region_count = U64::new(0);
-                h
-            }),
-            ("non-power-of-two region_size", {
-                let mut h = base_slot_b;
-                h.region_size = U64::new(12288);
-                h
-            }),
-            ("overflowing region_count * region_size", {
-                let mut h = base_slot_b;
-                h.region_count = U64::new(u64::MAX);
-                h.region_size = U64::new(4096);
-                h
-            }),
-            ("oversize region_count for dev_len", {
-                let mut h = base_slot_b;
-                h.region_count = U64::new(REGIONS_PER_PAGE * 4);
-                h
-            }),
-            ("non-zero header reserved u16", {
-                let mut h = base_slot_b;
-                h.reserved = U16::new(0x0001);
-                h
-            }),
-            ("non-zero header reserved_tail", {
-                let mut h = base_slot_b;
-                h.reserved_tail[3999] = 0x42;
-                h
-            }),
-            ("zero array_guid", {
-                let mut h = base_slot_b;
-                h.array_guid = [0u8; 16];
-                h
-            }),
-            ("zero parity_part_uuid", {
-                let mut h = base_slot_b;
-                h.parity_part_uuid = [0u8; 16];
-                h
+        let seal_wire = |w: IntentHeaderWire| -> Vec<u8> {
+            seal_raw_aligned(PageRole::IntentHeader, &encode_to_vec(&w).unwrap())
+        };
+        let base_wire = IntentHeaderWire {
+            array_guid: UUID,
+            parity_part_uuid: PARITY_UUID,
+            epoch: 99,
+            region_count: 16,
+            region_size: 4096,
+            parity_epoch: 3,
+            clean_shutdown: true,
+        };
+        let hostile_slot_b_variants: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "zero region_count",
+                seal_wire(IntentHeaderWire {
+                    region_count: 0,
+                    ..base_wire
+                }),
+            ),
+            (
+                "non-power-of-two region_size",
+                seal_wire(IntentHeaderWire {
+                    region_size: 12288,
+                    ..base_wire
+                }),
+            ),
+            (
+                "overflowing region_count * region_size",
+                seal_wire(IntentHeaderWire {
+                    region_count: u64::MAX,
+                    region_size: 4096,
+                    ..base_wire
+                }),
+            ),
+            (
+                "oversize region_count for dev_len",
+                seal_wire(IntentHeaderWire {
+                    region_count: REGIONS_PER_PAGE * 4,
+                    ..base_wire
+                }),
+            ),
+            (
+                "zero array_guid",
+                seal_wire(IntentHeaderWire {
+                    array_guid: [0u8; 16],
+                    ..base_wire
+                }),
+            ),
+            (
+                "zero parity_part_uuid",
+                seal_wire(IntentHeaderWire {
+                    parity_part_uuid: [0u8; 16],
+                    ..base_wire
+                }),
+            ),
+            ("unknown CBOR field", {
+                let mut v: ciborium::Value =
+                    ciborium::from_reader(encode_to_vec(&base_wire).unwrap().as_slice()).unwrap();
+                v.as_map_mut().unwrap().push((
+                    ciborium::Value::Text("extra".into()),
+                    ciborium::Value::Bool(true),
+                ));
+                seal_raw_aligned(PageRole::IntentHeader, &encode_to_vec(&v).unwrap())
             }),
         ];
 
         for (label, bad_b) in hostile_slot_b_variants {
-            let sealed_b = SealedPage::seal_to_bytes(&bad_b);
-            dev.data.borrow_mut()[PAGE_SIZE..2 * PAGE_SIZE].copy_from_slice(&sealed_b);
+            dev.data.borrow_mut()[PAGE_SIZE..2 * PAGE_SIZE].copy_from_slice(&bad_b);
 
             let opened = block_on(IntentLog::open(dev.clone()))
                 .unwrap_or_else(|e| panic!("case '{label}' must fall back to Slot A, got {e:?}"));
@@ -1354,12 +1574,11 @@ mod tests {
             assert_eq!(opened.dirty_regions(), vec![2]);
         }
 
-        // Also verify higher-epoch validly-sealed bitmap Slot B with non-zero
-        // `reserved` falls back to intact bitmap Slot A (preserving dirty region 2).
-        let mut bad_bm = IntentBitmapPage::new(UUID, 99, &[]);
-        bad_bm.reserved[2] = 0xFF;
-        let sealed_bm = SealedPage::seal_to_bytes(&bad_bm);
-        dev.data.borrow_mut()[3 * PAGE_SIZE..4 * PAGE_SIZE].copy_from_slice(&sealed_bm);
+        // Higher-epoch validly-sealed bitmap Slot B with wrong array_guid falls back to Slot A.
+        let mut wrong_guid = UUID;
+        wrong_guid[0] ^= 0xFF;
+        let bad_bm = encode_intent_bitmap_page(wrong_guid, 99, &[]).unwrap();
+        dev.data.borrow_mut()[3 * PAGE_SIZE..4 * PAGE_SIZE].copy_from_slice(&bad_bm);
         let opened = block_on(IntentLog::open(dev)).unwrap();
         assert_eq!(opened.stats().invalid_page_pairs_seen, 0);
         assert_eq!(opened.state.borrow().bitmap_pairs[0].live_slot(), 0);
@@ -1384,7 +1603,7 @@ mod tests {
         }
         let mut wrong_guid = UUID;
         wrong_guid[0] ^= 0xAA;
-        let bad_bm = SealedPage::seal_to_bytes(&IntentBitmapPage::new(wrong_guid, 99, &[0xFF; 8]));
+        let bad_bm = encode_intent_bitmap_page(wrong_guid, 99, &[0xFF; 8]).unwrap();
         dev.data.borrow_mut()[3 * PAGE_SIZE..4 * PAGE_SIZE].copy_from_slice(&bad_bm);
 
         let opened = block_on(IntentLog::open(dev)).unwrap();
@@ -1393,10 +1612,10 @@ mod tests {
             opened.dirty_regions(),
             (REGIONS_PER_PAGE..rc).collect::<Vec<_>>()
         );
-        // Pair 1 was initialized to live_slot=1, epoch=0 -> next write targets slot 0 at epoch 1.
+        // Pair 1 was initialized to live_slot=1, epoch=0 -> next write targets slot 0 (byte off 4*4096) at epoch 1.
         assert_eq!(
             opened.state.borrow().bitmap_pairs[1].next_write_slot(),
-            Some((0, 4, 1))
+            Some((0, 4 * PAGE_SIZE as u64, 1))
         );
         block_on(opened.clear_dirty(&[REGIONS_PER_PAGE, REGIONS_PER_PAGE + 1])).unwrap();
         assert_eq!(opened.state.borrow().bitmap_pairs[1].live_slot(), 0);
@@ -1413,20 +1632,16 @@ mod tests {
         assert!(!log.is_dirty(0));
         assert!(!log.has_dirty_regions());
 
-        // Marking a region dirty transitions was_clean_shutdown -> false.
         block_on(log.mark_dirty(0..1)).unwrap();
         assert!(!log.was_clean_shutdown());
         assert!(log.is_dirty(0));
         assert!(log.has_dirty_regions());
 
-        // Setting clean shutdown while dirty regions remain MUST be rejected.
         assert_eq!(
             block_on(log.set_clean_shutdown()),
             Err(IntentError::DirtyRegionsPresent)
         );
 
-        // Clearing all dirty regions allows set_clean_shutdown -> true;
-        // marking dirty again transitions was_clean_shutdown -> false.
         block_on(log.clear_dirty(&[0])).unwrap();
         assert!(!log.has_dirty_regions());
         block_on(log.set_clean_shutdown()).unwrap();
@@ -1435,35 +1650,20 @@ mod tests {
         assert!(!log.was_clean_shutdown());
         drop(log);
 
-        // Malformed higher-epoch header variants (invalid clean_shutdown,
-        // non-zero reserved_tail, zero array_guid) are rejected cleanly and
-        // fall back to intact slot A.
-        let valid_a = SealedPage::seal_to_bytes(&IntentHeaderPage::new(&params, 1, false));
-        let mut cases = Vec::new();
+        // Non-zero byte in zero-padding tail of higher-epoch Slot B falls back to Slot A.
+        let valid_a = encode_intent_header_page(&params, 1, false).unwrap();
+        let mut bad_pad_b = encode_intent_header_page(&params, 99, true).unwrap();
+        bad_pad_b[PAGE_SIZE - 1] = 0x01;
 
-        let mut bad_clean = IntentHeaderPage::new(&params, 99, false);
-        bad_clean.clean_shutdown = 2;
-        cases.push(SealedPage::seal_to_bytes(&bad_clean));
-
-        let mut bad_tail = IntentHeaderPage::new(&params, 99, false);
-        bad_tail.reserved_tail[17] = 1;
-        cases.push(SealedPage::seal_to_bytes(&bad_tail));
-
-        let mut zero_guid = IntentHeaderPage::new(&params, 99, false);
-        zero_guid.array_guid = [0u8; 16];
-        cases.push(SealedPage::seal_to_bytes(&zero_guid));
-
-        for bad_b in cases {
-            let d = MemDev::new(device_len_required(rc) as usize);
-            {
-                let mut b = d.data.borrow_mut();
-                b[0..PAGE_SIZE].copy_from_slice(&valid_a);
-                b[PAGE_SIZE..2 * PAGE_SIZE].copy_from_slice(&bad_b);
-            }
-            let opened = block_on(IntentLog::open(d)).expect("intact slot A fallback");
-            assert_eq!(opened.params(), &params);
-            assert!(!opened.was_clean_shutdown());
+        let d = MemDev::new(device_len_required(rc) as usize);
+        {
+            let mut b = d.data.borrow_mut();
+            b[0..PAGE_SIZE].copy_from_slice(&valid_a);
+            b[PAGE_SIZE..2 * PAGE_SIZE].copy_from_slice(&bad_pad_b);
         }
+        let opened = block_on(IntentLog::open(d)).expect("intact slot A fallback");
+        assert_eq!(opened.params(), &params);
+        assert!(!opened.was_clean_shutdown());
     }
 
     #[test]
@@ -1487,5 +1687,48 @@ mod tests {
         assert_eq!(reopened.params(), &params);
         assert!(!reopened.was_clean_shutdown());
         assert_eq!(reopened.dirty_regions(), vec![6, 7, 8, 9]);
+    }
+
+    #[test]
+    fn golden_v2_intent_header_and_bitmap_bytes_are_stable() {
+        const EXPECTED_HDR_HEX: &str = concat!(
+            "46455252414944000200020082000000dd362151f4f626332d27c01772a6d032",
+            "a76a61727261795f677569645011111111111111111111111111111111707061",
+            "726974795f706172745f75756964502222222222222222222222222222222265",
+            "65706f6368056c726567696f6e5f636f756e7418406b726567696f6e5f73697a",
+            "651940006c7061726974795f65706f6368036e636c65616e5f73687574646f77",
+            "6ef5",
+        );
+        const EXPECTED_BM_PREFIX_HEX: &str = concat!(
+            "464552524149440002000300e00f0000417ff8b9814680beee6e62e8bb2cfad9",
+            "111111111111111111111111111111110900000000000000a53c0000",
+        );
+
+        let params = IntentParams::new([0x11; 16], [0x22; 16], 16384, 64).with_epoch(3);
+        let hdr = encode_intent_header_page(&params, 5, true).unwrap();
+        let plen = SealedFrame::inspect_header::<ParsedIntentHeader>(&hdr).unwrap();
+        let hdr_used = &hdr[..SEALED_HEADER_LEN + plen];
+        assert!(hdr[SEALED_HEADER_LEN + plen..].iter().all(|&b| b == 0));
+        let hdr_hex: String = hdr_used.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hdr_hex, EXPECTED_HDR_HEX);
+
+        let parsed_hdr = SealedFrame::decode_aligned::<ParsedIntentHeader>(
+            &hdr,
+            Some(params.device_len_required()),
+        )
+        .unwrap();
+        assert_eq!(parsed_hdr.params, params);
+        assert_eq!(parsed_hdr.epoch, 5);
+        assert!(parsed_hdr.clean_shutdown);
+
+        let bm = encode_intent_bitmap_page([0x11; 16], 9, &[0xA5, 0x3C]).unwrap();
+        let bm_prefix_hex: String = bm[..60].iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(bm_prefix_hex, EXPECTED_BM_PREFIX_HEX);
+        assert!(bm[58..].iter().all(|&b| b == 0));
+
+        let (ep, bits) = decode_intent_bitmap_page(&bm, [0x11; 16]).unwrap();
+        assert_eq!(ep, 9);
+        assert_eq!(&bits[..2], &[0xA5, 0x3C]);
+        assert!(bits[2..].iter().all(|&b| b == 0));
     }
 }

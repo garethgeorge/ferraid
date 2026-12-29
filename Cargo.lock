@@ -868,6 +868,7 @@ name = "ferraid-core"
 version = "0.1.0"
 dependencies = [
  "bolero",
+ "ciborium",
  "criterion",
  "ferraid-core",
  "ferraid-parity",
