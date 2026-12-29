@@ -325,7 +325,7 @@ pub enum Command {
         action: DiskCommand,
     },
 
-    /// Inspect A/B config slots on a disk, GPT Partition 2, `config.img`, or pool target.
+    /// Inspect A/B `ConfigPage` slots on a disk, GPT Partition 2, `config.img`, or pool target.
     InspectConfig {
         /// File path / block device / partition node, OR pool name / unique >=4-char hex GUID prefix.
         target: String,

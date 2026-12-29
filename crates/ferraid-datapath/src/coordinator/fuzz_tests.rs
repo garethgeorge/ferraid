@@ -651,10 +651,7 @@ fn sim_coordinator_total_config_commit_failure() {
         let host_pool_dir = pools_dir.join(array_guid.to_hex());
         fs::create_dir_all(&host_pool_dir).unwrap();
         let boot_cfg_img = host_pool_dir.join(CONFIG_IMG_FILENAME);
-        make_sparse(
-            &boot_cfg_img,
-            ferraid_core::format::config_page::CONFIG_MIN_BYTES,
-        );
+        make_sparse(&boot_cfg_img, 8192);
         smol::block_on(ConfigMirror::format(
             vec![(
                 FileDev::open(&boot_cfg_img, true).unwrap(),

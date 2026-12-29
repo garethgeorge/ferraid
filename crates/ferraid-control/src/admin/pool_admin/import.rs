@@ -355,19 +355,6 @@ impl<'a> OfflineOp for ImportPoolOp<'a> {
 
         let mut preopened_intents: Vec<(ferraid_core::intent::IntentParams, FileDev)> = Vec::new();
         let hdev = staging.stage_config_img(&cfg_path)?;
-        if locality == PoolLocality::LocalCorrupt {
-            // A truncated `LocalCorrupt` `config.img` stretched in place by
-            // `stage_config_img` could still hold a stale valid Slot A that
-            // would trigger `LineageDiverged` or hijack consensus over verified
-            // on-disk Partition 2 replicas. Scrub both A/B headers before
-            // `read_agree` so `--force` rolls forward cleanly from disk truth.
-            let zero_page =
-                ferraid_core::blockdev::AlignedBuf::new(ferraid_core::format::sealed::PAGE_SIZE);
-            smol::block_on(
-                ferraid_datapath::disk::member_format::zero_config_ab_headers(&hdev, &zero_page),
-            )
-            .with_context(|| format!("scrub corrupt host config {}", cfg_path.display()))?;
-        }
         replica_inputs.push((hdev, ReplicaId::Host(0)));
 
         let mut mirror = smol::block_on(ConfigMirror::read_agree(

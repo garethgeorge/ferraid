@@ -44,7 +44,6 @@ use ferraid_core::array::{DiskHealth, IntentLocation};
 use ferraid_core::blockdev::BlockDev;
 use ferraid_core::config_store::{ConfigMirror, ConfigStoreError, ReplicaId, read_best};
 use ferraid_core::file_dev::FileDev;
-use ferraid_core::format::config_page::CONFIG_SLOT_STRIDE;
 use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::intent::IntentLog;
 use ferraid_core::layout::align_up;
@@ -205,8 +204,8 @@ struct ParityLoopSpec {
     p2_dev_path: PathBuf,
 }
 
-/// Corrupt both A/B 64 KiB slots of `config.img` in place while preserving its
-/// 128 KiB file length.
+/// Corrupt both A/B 4 KiB slots of `config.img` in place while preserving its
+/// 8 KiB file length.
 fn corrupt_config_img_in_place(path: &Path) -> Result<()> {
     let f = OpenOptions::new()
         .write(true)
@@ -214,7 +213,7 @@ fn corrupt_config_img_in_place(path: &Path) -> Result<()> {
         .with_context(|| format!("open {} for in-place corruption", path.display()))?;
     let garbage = [0x5Au8; 64];
     f.write_all_at(&garbage, 0)?;
-    f.write_all_at(&garbage, CONFIG_SLOT_STRIDE)?;
+    f.write_all_at(&garbage, PAGE_SIZE as u64)?;
     f.sync_all()?;
     Ok(())
 }
@@ -312,7 +311,7 @@ fn format_gpt_on_p2(
 // ============================================================================
 
 /// Non-root verification of symmetric `plan_member_gpt`, full
-/// `format_pool_with_options(ConfigPlacement::OnDisk)` Partition 2 v2 config on
+/// `format_pool_with_options(ConfigPlacement::OnDisk)` Partition 2 ConfigPage on
 /// every fresh data & parity disk, surviving data-disk `ArrayMeta` discovery
 /// when `parity-0` is omitted and host `pools_dir` is deleted, strict zero-touch
 /// `--keep-existing-data` adoption (Option 3B: zero bytes written to adopted data
@@ -379,7 +378,7 @@ fn gpt_sfdisk_verify_nonroot() {
     );
 
     // 2. End-to-end `format_pool_with_options(ConfigPlacement::OnDisk)` writes Partition 2
-    //    v2 config on EVERY fresh data and parity disk; deleting host `pools_dir` AND
+    //    ConfigPage on EVERY fresh data and parity disk; deleting host `pools_dir` AND
     //    omitting `parity-0` still discovers `ArrayMeta` from surviving data disk(s).
     let pools_dir = dir.path().join("pools");
     let run_dir = dir.path().join("run");
@@ -444,7 +443,7 @@ fn gpt_sfdisk_verify_nonroot() {
 
     // 3. Keep-existing-data (Option 3B): `format_pool_with_options(DataInitMode::Adopt)`
     //    is strictly zero-touch on the adopted data disk (no Partition 2 appended,
-    //    byte-for-byte identical), while the parity disk carries Partition 2 v2 config.
+    //    byte-for-byte identical), while the parity disk carries Partition 2 ConfigPage.
     let d_b = dir.path().join("adopt_data.img");
     let p_b = dir.path().join("adopt_parity.img");
     create_sized_file(&d_b, RAW_DISK_BYTES).unwrap();
@@ -510,7 +509,7 @@ fn gpt_sfdisk_verify_nonroot() {
         Some(&PoolGuid::try_new(adopt_rep.array_guid).unwrap()),
     ))
     .unwrap()
-    .expect("parity Partition 2 v2 config missing");
+    .expect("parity Partition 2 ConfigPage missing");
     assert!(
         p_b_doc
             .meta
@@ -525,7 +524,7 @@ fn gpt_sfdisk_verify_nonroot() {
             .members
             .iter()
             .any(|m| m.role() == MemberRole::Parity && m.has_config()),
-        "parity member must carry Partition 2 v2 config"
+        "parity member must carry Partition 2 ConfigPage"
     );
 
     // If sfdisk is available on this host, verify GPT images with util-linux sfdisk.
@@ -731,8 +730,8 @@ fn gpt_symmetric_partition_verification() {
         FERRAID_META_TYPE_GUID.to_ascii_lowercase()
     );
 
-    // Confirm Partition 1 lengths match symmetrically and carry zero ferraid configs;
-    // Partition 2 on EVERY data & parity disk carries valid v2 config + ArrayMeta!
+    // Confirm Partition 1 lengths match symmetrically and carry zero ferraid ConfigPages;
+    // Partition 2 on EVERY data & parity disk carries valid ConfigPage v2 + ArrayMeta!
     let d0_p1_fdev = FileDev::open(&d0_p1_dev, false).unwrap();
     let d1_p1_fdev = FileDev::open(&d1_p1_dev, false).unwrap();
     let p0_p1_fdev = FileDev::open(&p0_p1_dev, false).unwrap();
@@ -957,7 +956,7 @@ fn zero_touch_xfs_adopt_conformance() {
 
     // Verify DiskGUID + single-partition GPT preserved verbatim, ZERO Partition 2
     // appended on adopted data disk, entire disk image byte-for-byte identical,
-    // and parity disk carries Partition 2 v2 config!
+    // and parity disk carries Partition 2 ConfigPage!
     let d_tbl_after = read_gpt_at(&File::open(loop_d.path()).unwrap(), XFS_DISK_BYTES, lbs, 1)
         .unwrap()
         .unwrap();
@@ -1004,7 +1003,7 @@ fn zero_touch_xfs_adopt_conformance() {
                     .iter()
                     .any(|m| m.role() == MemberRole::Parity && m.has_config())
         }),
-        "parity Partition 2 v2 config must record data-0 without config and parity-0 with config"
+        "parity Partition 2 ConfigPage must record data-0 without config and parity-0 with config"
     );
 
     // Direct ejected read-only mount BEFORE even starting ublk works cleanly!
@@ -2042,7 +2041,7 @@ fn external_secondary_mirror_recovery() {
         handle.stop().expect("clean stop #1");
     }
 
-    // Confirm zero ferraid v2 config / intent header on ALL three disks (partition nodes AND whole disks).
+    // Confirm zero ferraid ConfigPage / IntentHeaderPage on ALL three disks (partition nodes AND whole disks).
     for dev in [
         &d0_p1,
         &d1_p1,
@@ -3637,7 +3636,7 @@ fn dm_wipe_member_slices_kernel_partition_leaf() {
     };
     sample_meta.validate().unwrap();
 
-    // Stamp valid v2 config on p1 (non-meta leaf) and p2 (meta leaf).
+    // Stamp valid ConfigPage on p1 (non-meta leaf) and p2 (meta leaf).
     for leaf in [&p1, &p2] {
         let fdev = FileDev::open(leaf, true).unwrap();
         block_on(ConfigMirror::format(
@@ -3707,10 +3706,9 @@ fn dm_wipe_member_slices_kernel_partition_leaf() {
         assert!(wipe_member_slices_locked(&b2, &make_scope(array_guid, &[], &[], true)).unwrap());
         let fdev = b2.clone_file_dev().unwrap();
         assert!(block_on(read_best(&fdev, None)).unwrap().is_none());
-        assert_eq!(read_dev(&p2, 0, PAGE_SIZE).unwrap(), vec![0u8; PAGE_SIZE]);
         assert_eq!(
-            read_dev(&p2, CONFIG_SLOT_STRIDE, PAGE_SIZE).unwrap(),
-            vec![0u8; PAGE_SIZE]
+            read_dev(&p2, 0, PAGE_SIZE * 2).unwrap(),
+            vec![0u8; PAGE_SIZE * 2]
         );
     }
 
@@ -3732,10 +3730,9 @@ fn dm_wipe_member_slices_kernel_partition_leaf() {
         let b4 = open_exclusive_backing::<ReadWrite>(&p4).unwrap();
         let scope = make_scope(array_guid, &[pu4], &[], false);
         assert!(wipe_member_slices_locked(&b4, &scope).unwrap());
-        assert_eq!(read_dev(&p4, 0, PAGE_SIZE).unwrap(), vec![0u8; PAGE_SIZE]);
         assert_eq!(
-            read_dev(&p4, CONFIG_SLOT_STRIDE, PAGE_SIZE).unwrap(),
-            vec![0u8; PAGE_SIZE]
+            read_dev(&p4, 0, PAGE_SIZE * 2).unwrap(),
+            vec![0u8; PAGE_SIZE * 2]
         );
     }
 }

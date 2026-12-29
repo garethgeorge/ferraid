@@ -67,9 +67,9 @@ Ephemeral ticket/audit/doc prefixes (`p0_*`, `p1_10_*`, `f1_*`, `doc1_*`, etc.) 
 
 | Target | Dict | Boundary / State Machine Tested |
 |---|:-:|---|
-| `fuzz_sealed_page` | Yes | `SealedFrame` (aligned + unpadded across all 4 `PageRole`s), torn half-pages, streaming XXH3-128 header |
-| `fuzz_config_page` | Yes | `DecodedConfigPage::decode_slot`, `inspect_config_device`, A/B fallback (incl. multi-page torn writes) |
-| `fuzz_task_checkpoints` | No | `TaskCheckpoints::decode_bytes`, `CborSchema` validation, `compute_resume_plan` |
+| `fuzz_sealed_page` | Yes | `SealedPage::open`, torn half-pages, XXH3-128 trailer |
+| `fuzz_config_page` | Yes | `ConfigPage::decode_and_verify`, `inspect_config_device`, A/B fallback |
+| `fuzz_task_checkpoints` | No | `TaskCheckpoints::decode_page`, `try_from_wire`, `compute_resume_plan` |
 | `fuzz_intent_log` | Yes | `IntentLog::open` on raw + structured pages, A/B fallback |
 | `fuzz_array_meta` | Yes | `ArrayMeta` JSON deserialization, `validate()`, `canonical_meta_hash()` |
 | `fuzz_rpc_json` | Yes | `WireHeader`, `WireRequest`, `WireResponse`, `RpcRequest`, `RpcResponse`, `ArrayEvent` JSON |

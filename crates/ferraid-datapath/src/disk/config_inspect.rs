@@ -1,7 +1,6 @@
-//! Lockless read-only resolution and inspection of A/B v2 config replicas
-//! ([`ferraid_core::format::config_page::DecodedConfigPage`]) across equal host
-//! `config.img` directories, raw partitions, and auto-sliced GPT Partition 2
-//! containers.
+//! Lockless read-only resolution and inspection of A/B [`ferraid_core::format::config_page::ConfigPage`] replicas
+//! across equal host `config.img` directories, raw partitions, and auto-sliced
+//! GPT Partition 2 containers.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -19,7 +18,7 @@ use crate::disk::host_config::{CONFIG_IMG_FILENAME, find_raw_host_config_imgs, h
 use crate::disk::probe::{ScanConfig, probe_one_path};
 use crate::disk::select::{PoolSelectError, SelectPoolOptions, select_pool};
 
-/// Kind of 128 KiB A/B config backing container discovered for inspection.
+/// Kind of 8 KiB A/B `ConfigPage` backing container discovered for inspection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfigReplicaKind {
@@ -38,7 +37,7 @@ impl ConfigReplicaKind {
     }
 }
 
-/// Resolved location of one inspectable A/B config replica.
+/// Resolved location of one inspectable A/B `ConfigPage` replica.
 #[derive(Debug, Clone)]
 pub struct ConfigReplicaLocation {
     pub path: PathBuf,
@@ -382,28 +381,10 @@ mod tests {
         assert_eq!(locs[0].path, cfg);
         assert_eq!(locs[0].kind, ConfigReplicaKind::ConfigImg);
 
-        // Non-magic garbage bytes report `Invalid` (bad sealed frame magic).
         let rep = inspect_config_location(&locs[0]).unwrap();
         assert_eq!(rep.active_slot, None);
-        assert!(matches!(rep.slots[0], SlotInspectStatus::Invalid { .. }));
-        assert!(matches!(rep.slots[1], SlotInspectStatus::Invalid { .. }));
-
-        // Formatting valid v2 config then flipping payload bytes in both slots reports `ChecksumMismatch`.
-        smol::block_on(ConfigMirror::format(
-            vec![(FileDev::open(&cfg, true).unwrap(), ReplicaId::Host(0))],
-            make_meta(pool_guid, "corrupt-pool"),
-        ))
-        .unwrap();
-        let mut raw = fs::read(&cfg).unwrap();
-        raw[ferraid_core::format::sealed::SEALED_HEADER_LEN + 4] ^= 0xFF;
-        raw[ferraid_core::format::config_page::CONFIG_SLOT_STRIDE as usize
-            + ferraid_core::format::sealed::SEALED_HEADER_LEN
-            + 4] ^= 0xFF;
-        fs::write(&cfg, &raw).unwrap();
-        let rep2 = inspect_config_location(&locs[0]).unwrap();
-        assert_eq!(rep2.active_slot, None);
-        assert!(matches!(rep2.slots[0], SlotInspectStatus::ChecksumMismatch));
-        assert!(matches!(rep2.slots[1], SlotInspectStatus::ChecksumMismatch));
+        assert!(matches!(rep.slots[0], SlotInspectStatus::ChecksumMismatch));
+        assert!(matches!(rep.slots[1], SlotInspectStatus::ChecksumMismatch));
     }
 
     #[test]

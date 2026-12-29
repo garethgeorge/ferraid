@@ -1,8 +1,8 @@
 //! Deterministic 1-phase uniform config-mirror chaos fuzzer covering both
-//! placements: [`ConfigPlacement::OnDisk`] (member disk 128 KiB metadata
-//! partitions + `0..=1` host 128 KiB replica, including optional zero-touch
+//! placements: [`ConfigPlacement::OnDisk`] (member disk 8 KiB metadata
+//! partitions + `0..=1` host 8 KiB replica, including optional zero-touch
 //! adopted data disks without Partition 2) and [`ConfigPlacement::Host`]
-//! (`0` disk replicas + `1` host 128 KiB replica).
+//! (`0` disk replicas + `1` host 8 KiB replica).
 //!
 //! Determinism: strictly `ChaCha8Rng` via [`crate::substream`]; zero wall
 //! clock, zero OS entropy, zero `SmallRng`.
@@ -13,7 +13,7 @@ use ferraid_core::config_store::{
     AssembleReport, ConfigMirror, ConfigStoreError, ConfigUpdateOutcome, FailedReplica, ReplicaId,
     read_best,
 };
-use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
+use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::meta::{
     ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, MemberMeta,
     MemberRoleSpec, MemberState, MetaPartUuid, PoolGuid, PoolName,
@@ -26,7 +26,8 @@ use crate::fuzz::{Failure, FuzzProfile};
 use crate::testkit::{drive, make_meta_uuid, make_payload_uuid, make_pool_guid};
 use crate::{FaultAction, OpKind, SimDev, SimDevSnapshot, SimExecutor, substream};
 
-const CONFIG_DEV_BYTES: u64 = CONFIG_MIN_BYTES;
+const PAGE: u64 = PAGE_SIZE as u64;
+const CONFIG_DEV_BYTES: u64 = 2 * PAGE;
 const USABLE_LEN: u64 = 128 * 1024;
 const ALIGN_STEP: u64 = 4096;
 const REGION: u64 = 16384;
@@ -530,10 +531,10 @@ fn check_in_doubt_and_retired_disk_invariants(
 
 /// Run one deterministic multi-round 1-phase uniform config-mirror chaos scenario.
 ///
-/// Deterministically chooses [`ConfigPlacement::OnDisk`] (member disk 128 KiB
-/// metadata partitions + `0..=1` host 128 KiB replica, optionally with an adopted
+/// Deterministically chooses [`ConfigPlacement::OnDisk`] (member disk 8 KiB
+/// metadata partitions + `0..=1` host 8 KiB replica, optionally with an adopted
 /// zero-touch data disk) or [`ConfigPlacement::Host`] (`0` disks + `1` host
-/// 128 KiB replica), exercising clean commits, member mutations, single-phase
+/// 8 KiB replica), exercising clean commits, member mutations, single-phase
 /// disk/host faults (including `InDoubt` and multi-replica faults), retired-disk
 /// ignoring with `canary-config-reuse-seqno` detection, active-fork `LineageDiverged`
 /// with `force_adopt`, mid-update power cuts, and OS snapshot rollbacks (1-step

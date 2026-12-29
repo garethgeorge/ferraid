@@ -768,8 +768,7 @@ mod tests {
         let (_, slot_idx) = smol::block_on(read_best_with_slot(&scratch_ro, Some(&array_guid)))
             .unwrap()
             .expect("decoy must have a committed page");
-        let target_slot_off =
-            u64::from(slot_idx) * ferraid_core::format::config_page::CONFIG_SLOT_STRIDE;
+        let target_slot_off = u64::from(slot_idx) * (PAGE_SIZE as u64);
         let mut decoy_buf = vec![0u8; PAGE_SIZE];
         std::fs::File::open(&scratch_path)
             .unwrap()
@@ -1565,10 +1564,7 @@ mod tests {
         // `doc_before`: write #1 fails fatally with EIO while `p0` commits
         // durably (`durable_replicas == 1`).
         let spare_p2 = dir.path().join("spare_p2.img");
-        make_sparse(
-            &spare_p2,
-            ferraid_core::format::config_page::CONFIG_MIN_BYTES,
-        );
+        make_sparse(&spare_p2, 8192);
         let new_pu = PayloadPartUuid::try_new(Guid([0xEE; 16])).unwrap();
         let new_mu = MetaPartUuid::try_new(Guid([0xEF; 16])).unwrap();
         let failing_spare =

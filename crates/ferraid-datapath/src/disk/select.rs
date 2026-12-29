@@ -374,7 +374,7 @@ mod tests {
             PoolLocality::LocalCorrupt
         );
 
-        // Blank 128 KiB zero `config.img` -> LocalCorrupt.
+        // Blank 8 KiB zero `config.img` -> LocalCorrupt.
         std::fs::remove_file(&cfg).unwrap();
         create_or_ensure_config_img(&cfg).unwrap();
         assert_eq!(

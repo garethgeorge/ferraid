@@ -37,7 +37,7 @@ use ferraid_core::array::{ArrayCore, DiskHealth, ParityMemberInit};
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
 use ferraid_core::config_store::{ConfigMirror, ReplicaId};
 use ferraid_core::disk_ref::DiskRef;
-use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
+use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::intent::{IntentLog, IntentParams, device_len_required};
 use ferraid_core::layout::ArrayLayout;
 use ferraid_core::meta::{
@@ -53,7 +53,8 @@ use ferraid_sim::{SimDev, SimExecutor, sim_test_seed, substream};
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
 
-const CONFIG_DEV_BYTES: u64 = CONFIG_MIN_BYTES;
+const PAGE: u64 = PAGE_SIZE as u64;
+const CONFIG_DEV_BYTES: u64 = 2 * PAGE;
 const STEP: u64 = 4096;
 const REGION: u64 = 16384;
 

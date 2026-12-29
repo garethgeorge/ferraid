@@ -2645,50 +2645,6 @@ fn import_local_corrupt_refuses_without_force_and_repairs_with_force() {
             "slot {idx} must belong to imported pool, not stale wrong-GUID pool"
         );
     }
-
-    // 6. Truncated 4 KiB `LocalCorrupt` `config.img` holding a stale valid Slot A
-    //    (`seqno = 1`) while on-disk Partition 2 replicas are at `seqno = 4`:
-    //    `import --force` must scrub the stretched host headers before `read_agree`
-    //    so stale Slot A cannot trigger `LineageDiverged` (1 vs 4).
-    let trunc_host = dir.path().join("truncated_stale_host");
-    let trunc_cfg = host_config_path(&trunc_host.join(created.array_guid.to_hex()));
-    std::fs::create_dir_all(trunc_cfg.parent().unwrap()).unwrap();
-    let stale_slot_a = ferraid_core::format::config_page::DecodedConfigPage::encode_slot(
-        &scanned[0].1.meta,
-        1,
-        1,
-        ferraid_core::meta::Hash128::ZERO,
-    )
-    .unwrap();
-    std::fs::write(&trunc_cfg, stale_slot_a.as_slice()).unwrap();
-    assert_eq!(
-        classify_pool_locality(created.array_guid, Some(&trunc_host)),
-        PoolLocality::LocalCorrupt
-    );
-    let rep_trunc = ImportPoolOp {
-        pool: "corruptimp",
-        scan: &scan,
-        allow_missing_disks: false,
-        assume_clean: false,
-        rename: None,
-        force: true,
-        host_config_dir: Some(&trunc_host),
-        run_dir: Some(&run_dir),
-    }
-    .apply(None)
-    .expect("import --force must scrub truncated stale LocalCorrupt config.img before read_agree");
-    assert_eq!(rep_trunc.seqno, 5);
-    assert_eq!(
-        classify_pool_locality(created.array_guid, Some(&trunc_host)),
-        PoolLocality::Local
-    );
-    let trunc_best = smol::block_on(ferraid_core::config_store::read_best(
-        &FileDev::open(&trunc_cfg, false).unwrap(),
-        Some(&PoolGuid::try_from(created.array_guid).unwrap()),
-    ))
-    .unwrap()
-    .expect("repaired host config");
-    assert_eq!(trunc_best.seqno, 5);
 }
 
 #[test]
@@ -3537,9 +3493,8 @@ fn recover_pool_accept_replica_resolves_split_brain_and_lag_two_and_enforces_gua
     // Wipe `p0`'s Partition 2 A/B config slots to simulate a blank/corrupt active P2.
     {
         use ferraid_core::blockdev::{AlignedBuf, BlockDev};
-        use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
         let p0_p2 = open_p2_slice(&p0, true);
-        let zero = AlignedBuf::new(CONFIG_MIN_BYTES as usize);
+        let zero = AlignedBuf::new(8192);
         smol::block_on(async {
             p0_p2.write_at(0, &zero).await.unwrap();
             p0_p2.flush().await.unwrap();
@@ -4503,7 +4458,9 @@ fn disk_add_non_blank_warns_destructive_and_adopt_requires_parity_invalidation_g
 #[test]
 fn add_parity_commits_syncing_with_blank_p2_checks_cover_and_removes_zero_resync() {
     use ferraid_core::checkpoints::{TaskCheckpoint, TaskCheckpoints, TaskKind};
-    use ferraid_core::format::config_page::{SlotInspectStatus, inspect_config_device};
+    use ferraid_core::format::config_page::{
+        CONFIG_MIN_BYTES, SlotInspectStatus, inspect_config_device,
+    };
     use ferraid_datapath::disk::checkpoints::{read_checkpoints, write_checkpoints};
     use ferraid_datapath::disk::member_format::find_member_gpt_layout;
     use std::os::unix::fs::FileExt;
@@ -4562,7 +4519,7 @@ fn add_parity_commits_syncing_with_blank_p2_checks_cover_and_removes_zero_resync
     assert_eq!(rep_q.new_parity_initialized, 1);
 
     // 1. Committed config has parity-1 in `MemberState::Syncing`, NOT in ConfigMirror,
-    //    and its GPT Partition 2 `CONFIG_MIN_BYTES` are strictly all-zero (`Blank`).
+    //    and its GPT Partition 2 first 8 KiB are strictly all-zero (`Blank`).
     let lp = open_pool_in("syncadd", &scan, Some(&pools_dir)).unwrap();
     let p1_m = lp
         .meta
@@ -4585,23 +4542,15 @@ fn add_parity_commits_syncing_with_blank_p2_checks_cover_and_removes_zero_resync
     let insp = smol::block_on(inspect_config_device(&p2_dev)).unwrap();
     assert!(matches!(insp.slots[0], SlotInspectStatus::Blank));
     assert!(matches!(insp.slots[1], SlotInspectStatus::Blank));
-    for (label, rel_off) in [
-        ("Slot A", 0u64),
-        (
-            "Slot B",
-            ferraid_core::format::config_page::CONFIG_SLOT_STRIDE,
-        ),
-    ] {
-        let mut hdr_page = vec![0xFFu8; ferraid_core::format::sealed::PAGE_SIZE];
-        std::fs::File::open(&p1)
-            .unwrap()
-            .read_exact_at(&mut hdr_page, lay.meta_start.unwrap() + rel_off)
-            .unwrap();
-        assert!(
-            hdr_page.iter().all(|&b| b == 0),
-            "syncing parity GPT Partition 2 {label} header page must be zeroed"
-        );
-    }
+    let mut raw_p2 = vec![0xFFu8; CONFIG_MIN_BYTES as usize];
+    std::fs::File::open(&p1)
+        .unwrap()
+        .read_exact_at(&mut raw_p2, lay.meta_start.unwrap())
+        .unwrap();
+    assert!(
+        raw_p2.iter().all(|&b| b == 0),
+        "syncing parity GPT Partition 2 must be zeroed over CONFIG_MIN_BYTES"
+    );
 
     // 2. `compute_and_check_add_parity_cover` enforces `usable_bytes >= parity_cover`
     //    against `MemberState::Syncing` parity-1 when adding a larger data disk.

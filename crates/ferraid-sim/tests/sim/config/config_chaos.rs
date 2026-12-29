@@ -1,5 +1,5 @@
 //! Multi-seed adversarial chaos fuzzer for [`ConfigMirror`] and the unified
-//! 128 KiB 1-phase monotonic config store (`ferraid_core::config_store`).
+//! 8 KiB 1-phase monotonic config store (`ferraid_core::config_store`).
 //!
 //! Exercises:
 //! 1. 128 deterministic `ChaCha8Rng` seeds across `3..=7` `SimDev` disks
@@ -24,7 +24,7 @@ use ferraid_core::config_store::{
     ConfigMirror, ConfigStoreError, ConfigUpdateOutcome, FailedReplica, ReplicaId, read_best,
     read_best_with_slot,
 };
-use ferraid_core::format::config_page::{CONFIG_MIN_BYTES, CONFIG_SLOT_STRIDE};
+use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::meta::{
     ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Guid, MemberMeta,
     MemberRole, MemberRoleSpec, MemberState, PoolGuid, PoolName,
@@ -37,8 +37,9 @@ use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, sim_test_seed, subst
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
 
-/// Unified 2-slot (`128 KiB`) A/B config device length.
-const DISK_LEN: u64 = CONFIG_MIN_BYTES;
+const PAGE: u64 = PAGE_SIZE as u64;
+/// Unified 2-page (`8 KiB`) A/B config device length.
+const DISK_LEN: u64 = 2 * PAGE;
 
 fn make_guid(tag: u8, idx: u8, salt: u64) -> Guid {
     make_guid_with_mul(tag, idx, salt, 31)
@@ -537,8 +538,8 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
     // Test all three write paths when a disk's live slot is slot 1 (seqno 1,
     // epoch 2) and the next write carries an ODD seqno (seqno 3, so naive
     // `seqno % 2 == 1` would overwrite slot 1!):
-    //   Mode 0: cached `AbSlot` in `ConfigMirror::update` after skipped seqno 2
-    //   Mode 1: reset `AbSlot` cache via `set_replicas` (lazy probe) after skipped seqno 2
+    //   Mode 0: cached `AbPair` in `ConfigMirror::update` after skipped seqno 2
+    //   Mode 1: reset `AbPair` cache via `set_replicas` (lazy probe) after skipped seqno 2
     //   Mode 2: `force_adopt` onto stale disks at seqno 1 (slot 1 live) from seqno 2 -> 3
     let _seed = sim_test_seed("skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot");
     for mode in 0..3u8 {
@@ -742,8 +743,8 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
                         other => panic!("unexpected seqno {other}"),
                     }
 
-                    let slot1_start = CONFIG_SLOT_STRIDE as usize;
-                    let slot1_end = CONFIG_MIN_BYTES as usize;
+                    let slot1_start = PAGE as usize;
+                    let slot1_end = (2 * PAGE) as usize;
                     let after_snap = devs[di].durable_snapshot();
                     assert_eq!(
                         &after_snap[slot1_start..slot1_end],
@@ -1016,7 +1017,7 @@ fn split_brain_partitions_detected_as_diverged() {
     }
 
     // Contrast: two partitions that independently committed IDENTICAL content at
-    // equal seqno (even with different SealedFrame epochs) are NOT diverged!
+    // equal seqno (even with different SealedPage epochs) are NOT diverged!
     let seed = _seed.derived(0x100);
     let devs = make_devs(seed, 4);
     let init_meta = make_initial_meta(seed, 3, 1);

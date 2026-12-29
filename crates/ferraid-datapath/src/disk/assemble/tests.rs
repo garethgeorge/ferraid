@@ -1307,7 +1307,7 @@ fn phase1_backing_store_and_resolve_edge_branches() {
             .0,
         path: d0.clone(),
         slice_off: 0,
-        slice_len: ferraid_core::format::config_page::CONFIG_MIN_BYTES,
+        slice_len: 8192,
         dev_len_bytes: 16 << 20,
         part_uuid: None,
         disk_guid: None,
@@ -1866,17 +1866,16 @@ fn write_seeded_member_disk(
     (PAYLOAD_OFF, meta_coord)
 }
 
-fn read_config_ab_at(path: &Path, off: u64) -> Vec<u8> {
-    use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
+fn read_8k_at(path: &Path, off: u64) -> Vec<u8> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut buf = vec![0u8; CONFIG_MIN_BYTES as usize];
+    let mut buf = vec![0u8; 2 * ferraid_core::format::sealed::PAGE_SIZE];
     let mut f = std::fs::File::open(path).unwrap();
     f.seek(SeekFrom::Start(off)).unwrap();
     f.read_exact(&mut buf).unwrap();
     buf
 }
 
-fn write_config_ab_at(path: &Path, off: u64, bytes: &[u8]) {
+fn write_8k_at(path: &Path, off: u64, bytes: &[u8]) {
     use std::io::{Seek, SeekFrom, Write};
     let mut f = OpenOptions::new().write(true).open(path).unwrap();
     f.seek(SeekFrom::Start(off)).unwrap();
@@ -1901,18 +1900,17 @@ fn apply_replica_fault(
     pool_guid: PoolGuid,
 ) {
     use ferraid_core::config_store::read_best_with_slot;
-    use ferraid_core::format::config_page::{CONFIG_MIN_BYTES, CONFIG_SLOT_STRIDE};
     use ferraid_core::format::sealed::PAGE_SIZE;
 
     match fault {
         ReplicaFault::Healthy => {}
         ReplicaFault::LagTo(seq) => {
-            write_config_ab_at(path, off, &snapshots[&seq]);
+            write_8k_at(path, off, &snapshots[&seq]);
         }
         ReplicaFault::CorruptInactiveSlot | ReplicaFault::CorruptActiveSlot => {
             let fdev = FileDev::open(path, false)
                 .unwrap()
-                .slice(off, CONFIG_MIN_BYTES)
+                .slice(off, (2 * PAGE_SIZE) as u64)
                 .unwrap();
             let (_, active_slot) = smol::block_on(read_best_with_slot(&fdev, Some(&pool_guid)))
                 .unwrap()
@@ -1922,16 +1920,16 @@ fn apply_replica_fault(
                 ReplicaFault::CorruptInactiveSlot => 1 - active_slot,
                 _ => unreachable!(),
             };
-            let mut raw = read_config_ab_at(path, off);
-            let start = usize::from(target_slot) * CONFIG_SLOT_STRIDE as usize;
+            let mut raw = read_8k_at(path, off);
+            let start = usize::from(target_slot) * PAGE_SIZE;
             for b in &mut raw[start..start + PAGE_SIZE] {
                 *b ^= 0xA5;
             }
-            write_config_ab_at(path, off, &raw);
+            write_8k_at(path, off, &raw);
         }
         ReplicaFault::CorruptBothSlots => {
-            let raw = vec![0xDEu8; CONFIG_MIN_BYTES as usize];
-            write_config_ab_at(path, off, &raw);
+            let raw = vec![0xDEu8; 2 * PAGE_SIZE];
+            write_8k_at(path, off, &raw);
         }
     }
 }
@@ -1963,10 +1961,10 @@ fn pick_replica_fault(
 
 fn effective_replica_version(path: &Path, off: u64, pool_guid: PoolGuid) -> Option<(u64, u64)> {
     use ferraid_core::config_store::read_best;
-    use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
+    use ferraid_core::format::sealed::PAGE_SIZE;
     let fdev = FileDev::open(path, false)
         .ok()?
-        .slice(off, CONFIG_MIN_BYTES)
+        .slice(off, (2 * PAGE_SIZE) as u64)
         .ok()?;
     smol::block_on(read_best(&fdev, Some(&pool_guid)))
         .ok()
@@ -2364,14 +2362,14 @@ fn sim_assemble_for_daemon_and_resume_candidates() {
 
         let mut mirror = smol::block_on(ConfigMirror::format(mirror_inputs, init_meta)).unwrap();
 
-        // Record authentic 128 KiB A/B snapshots & ArrayMeta at each seqno (1..=latest_seqno).
+        // Record authentic 8 KiB snapshots & ArrayMeta at each seqno (1..=latest_seqno).
         let mut meta_by_seq: BTreeMap<u64, ArrayMeta> = BTreeMap::new();
         let mut snap_by_seq: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
         let capture_snapshot = |members_fx: &[MemberFixture],
                                 host_cfg_path: Option<&Path>,
                                 skip_idx: Option<usize>| {
             if let Some(cfg) = host_cfg_path {
-                read_config_ab_at(cfg, 0)
+                read_8k_at(cfg, 0)
             } else {
                 let m = members_fx
                     .iter()
@@ -2379,7 +2377,7 @@ fn sim_assemble_for_daemon_and_resume_candidates() {
                     .find(|(i, m)| Some(*i) != skip_idx && m.p2_coord.is_some())
                     .map(|(_, m)| m)
                     .unwrap();
-                read_config_ab_at(&m.path, m.p2_coord.unwrap().0)
+                read_8k_at(&m.path, m.p2_coord.unwrap().0)
             }
         };
         meta_by_seq.insert(mirror.seqno(), mirror.current());
@@ -2467,7 +2465,7 @@ fn sim_assemble_for_daemon_and_resume_candidates() {
         }
 
         let resize_member = |rng: &mut ChaCha8Rng, fx: &mut MemberFixture, new_len: u64| {
-            let saved_p2 = fx.p2_coord.map(|(off, _)| read_config_ab_at(&fx.path, off));
+            let saved_p2 = fx.p2_coord.map(|(off, _)| read_8k_at(&fx.path, off));
             let (_, new_p2) = write_seeded_member_disk(
                 rng,
                 &fx.path,

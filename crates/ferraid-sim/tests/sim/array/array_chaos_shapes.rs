@@ -26,7 +26,6 @@ use ferraid_core::blockdev::{AlignedBuf, BlockDev};
 use ferraid_core::checkpoints::{TaskCheckpoint, TaskCheckpoints, TaskKind};
 use ferraid_core::config_store::{ConfigMirror, ConfigUpdateOutcome, FailedReplica, ReplicaId};
 use ferraid_core::disk_ref::DiskRef;
-use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
 use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::intent::{
     IntentError, IntentLog, IntentParams, REGIONS_PER_PAGE, device_len_required,
@@ -882,7 +881,7 @@ fn mixed_512e_4kn_alignment_and_ragged_zero_extension() {
 // ============================================================================
 
 /// Dedicated 8 KiB Partition 2 config slice at the tail of each disk.
-const COORD_PART2_BYTES: u64 = CONFIG_MIN_BYTES;
+const COORD_PART2_BYTES: u64 = 2 * PAGE;
 
 fn coord_part2_win(dev: &SimDev, usable_len: u64) -> SimDev {
     dev.slice(usable_len, COORD_PART2_BYTES).unwrap()
@@ -1407,7 +1406,7 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                         parity_epoch: 0,
                     }],
                 };
-                *rstate.borrow_mut() = Some(rs1.encode_bytes().unwrap());
+                *rstate.borrow_mut() = Some(rs1.encode_page().unwrap().to_vec());
 
                 match first_target {
                     DiskRef::Data(i) => {

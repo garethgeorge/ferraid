@@ -18,7 +18,7 @@ use ferraid_core::array::{DiskHealth, ExternalIntentErrorPolicy};
 use ferraid_core::blockdev::AlignedBuf;
 use ferraid_core::config_store::{ConfigMirror, ConfigStoreError, ReplicaId, read_best};
 use ferraid_core::disk_ref::DiskRef;
-use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
+use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::meta::{
     ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Guid, MemberMeta,
     MemberState, MetaPartUuid, PayloadPartUuid, PoolGuid, PoolName,
@@ -36,7 +36,7 @@ use crate::testkit::{
 use crate::{FaultAction, OpKind, SimDev, SimExecutor, substream};
 use rand::Rng;
 
-const CFG_DEV_BYTES: u64 = CONFIG_MIN_BYTES;
+const CFG_DEV_BYTES: u64 = 2 * (PAGE_SIZE as u64);
 
 fn make_guid(tag: u8, idx: u8, salt: u64) -> Guid {
     let mut b = [0u8; 16];

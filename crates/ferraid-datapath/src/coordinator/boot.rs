@@ -2049,10 +2049,7 @@ mod tests {
         let h0_cfg = dir.path().join("h0_cfg.img");
         let h1_cfg = dir.path().join("h1_cfg.img");
         for p in [&d0_cfg, &h0_cfg, &h1_cfg] {
-            crate::test_support::make_sparse(
-                p,
-                ferraid_core::format::config_page::CONFIG_MIN_BYTES,
-            );
+            crate::test_support::make_sparse(p, 8192);
         }
 
         let reactor = UringReactor::new(16).unwrap();

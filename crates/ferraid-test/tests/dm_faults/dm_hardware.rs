@@ -930,7 +930,7 @@ fn dm_gpt_adopt_crash_consistency_via_log_writes() -> Result<()> {
     );
     ensure!(
         parity0.meta_part_uuid.is_some(),
-        "parity-0 must carry Partition 2 Config slot under ConfigPlacement::OnDisk"
+        "parity-0 must carry Partition 2 ConfigPage under ConfigPlacement::OnDisk"
     );
 
     // Exercise the real Linux kernel EFI partition parser and RO XFS mount on d0.

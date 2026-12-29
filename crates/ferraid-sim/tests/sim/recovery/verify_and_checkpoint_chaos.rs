@@ -876,7 +876,7 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
                 parity_epoch: 0,
             }],
         };
-        let dec1 = TaskCheckpoints::decode_bytes(&state1.encode_bytes().unwrap()).unwrap();
+        let dec1 = TaskCheckpoints::decode_page(&state1.encode_page().unwrap()).unwrap();
 
         // Advance 2 unflushed chunks past ckpt1, then POWER CUT #1!
         {
@@ -972,7 +972,7 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
         assert_eq!(spare.volatile_sector_count(), 0);
         let mut state2 = state1.clone();
         state2.entries[0].cursor_bytes = ckpt2;
-        let dec2 = TaskCheckpoints::decode_bytes(&state2.encode_bytes().unwrap()).unwrap();
+        let dec2 = TaskCheckpoints::decode_page(&state2.encode_page().unwrap()).unwrap();
 
         // Advance 1 unflushed chunk past ckpt2, then POWER CUT #2 (reordered)!
         {

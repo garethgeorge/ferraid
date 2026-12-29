@@ -4,7 +4,7 @@
 //! Used by both pool assembly ([`crate::disk::assemble`]) and live parity
 //! replacement (`crate::coordinator::replace`) so GPT type verification,
 //! `if is_block` kernel-partition checks, `OnDisk` vs `External` locality
-//! classification, and `IntentHeader` `parity_part_uuid` ownership checks
+//! classification, and `IntentHeaderPage::parity_part_uuid` ownership checks
 //! exist in exactly one place.
 
 use std::fs::File;
@@ -13,9 +13,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use ferraid_core::array::IntentLocation;
 use ferraid_core::blockdev::AlignedBuf;
-use ferraid_core::format::sealed::{PAGE_SIZE, is_all_zero};
-pub(crate) use ferraid_core::intent::IntentHeaderSummary;
-use ferraid_core::intent::decode_intent_header_page;
+use ferraid_core::format::sealed::{FORMAT_MAGIC, FORMAT_VERSION, PAGE_SIZE, PageRole, SealedPage};
+use ferraid_core::intent::IntentHeaderPage;
 use ferraid_core::meta::{Guid, IntentPartUuid, PayloadPartUuid};
 
 use crate::disk::device::{
@@ -228,22 +227,31 @@ pub(crate) fn resolve_on_held_spare_or_partuuid(
         .map(SpareIntentResolution::ExternalPath))
 }
 
+/// Validated fields from the highest-epoch sealed [`IntentHeaderPage`] in an
+/// A/B header slot window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IntentHeaderSummary {
+    pub epoch: u64,
+    pub array_guid: Guid,
+    pub parity_part_uuid: Guid,
+}
+
 /// Outcome of inspecting A/B intent header slots in `[base, base + len)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IntentHeaderProbe {
     /// Every inspected header page read cleanly and contained all-zero bytes
     /// (blank / unformatted intent window).
     Blank,
-    /// At least one valid v2 `IntentHeader` was decoded (highest epoch).
+    /// At least one valid v2 [`IntentHeaderPage`] was decoded (highest epoch).
     Valid(IntentHeaderSummary),
     /// All inspected header pages read cleanly with no valid v2
-    /// `IntentHeader`, and at least one checked page contained non-zero
+    /// [`IntentHeaderPage`], and at least one checked page contained non-zero
     /// bytes (corrupt, torn, wrong role, or unsupported `format_version`).
     CorruptOrUnsupported,
 }
 
 /// Inspect A/B header slots in `[base, base + len)` on `file`, distinguishing
-/// blank all-zero pages from valid v2 `IntentHeader`s, non-zero
+/// blank all-zero pages from valid v2 [`IntentHeaderPage`]s, non-zero
 /// corrupt/unsupported pages, and backing read errors.
 ///
 /// Fails closed if `len < PAGE_SIZE` so zero-page windows never report
@@ -272,13 +280,22 @@ pub(crate) fn read_best_intent_header(
             .ok_or_else(|| anyhow::anyhow!("intent header offset overflow @ {base} slot {slot}"))?;
         read_aligned_at(file, logical_bs, off, page_buf.as_mut_slice())
             .with_context(|| format!("read intent header slot {slot} @ {off}"))?;
-        if !is_all_zero(page_buf.as_slice()) {
+        if page_buf.as_slice().iter().any(|&b| b != 0) {
             saw_nonzero = true;
         }
-        if let Some(summary) = decode_intent_header_page(page_buf.as_slice(), Some(len))
-            && best.is_none_or(|b| summary.epoch > b.epoch)
+        if let Some(hdr) = SealedPage::open::<IntentHeaderPage>(page_buf.as_slice())
+            && hdr.magic == FORMAT_MAGIC
+            && hdr.format_version.get() == FORMAT_VERSION
+            && hdr.role == PageRole::IntentHeader as u8
         {
-            best = Some(summary);
+            let epoch = hdr.epoch.get();
+            if best.is_none_or(|b| epoch >= b.epoch) {
+                best = Some(IntentHeaderSummary {
+                    epoch,
+                    array_guid: Guid::from_bytes(hdr.array_guid),
+                    parity_part_uuid: Guid::from_bytes(hdr.parity_part_uuid),
+                });
+            }
         }
     }
 
@@ -294,7 +311,7 @@ pub(crate) fn read_best_intent_header(
 ///   closed with `Err(...)`,
 /// - a cleanly read all-zero window returns `Ok(())` so callers may initialize
 ///   it all-dirty,
-/// - a valid sealed v2 `IntentHeader` matches `expected_array_guid` and
+/// - a valid sealed v2 [`IntentHeaderPage`] matches `expected_array_guid` and
 ///   `expected_parity_part_uuid`,
 /// - non-zero corrupt/unsupported header pages and backing read errors fail
 ///   closed with `Err(...)`.
@@ -499,14 +516,12 @@ mod tests {
             );
         }
 
-        // 2. Sealed IntentHeader with future `FORMAT_VERSION + 1` -> CorruptOrUnsupported.
+        // 2. Validly sealed IntentHeaderPage with future `FORMAT_VERSION + 1` -> CorruptOrUnsupported.
         {
-            use ferraid_core::format::sealed::FORMAT_VERSION;
-            use ferraid_core::intent::encode_intent_header_page;
-
             let disk = temp_disk(len);
-            let mut sealed = encode_intent_header_page(&iparams, 1, false).unwrap();
-            sealed[8..10].copy_from_slice(&(FORMAT_VERSION + 1).to_le_bytes());
+            let mut hdr = IntentHeaderPage::new(&iparams, 1, false);
+            hdr.format_version.set(FORMAT_VERSION + 1);
+            let sealed = SealedPage::seal_to_bytes(&hdr);
             disk.as_file().write_all_at(&sealed, 0).unwrap();
             assert_eq!(
                 read_best_intent_header(disk.as_file(), 512, 0, len).unwrap(),
@@ -530,10 +545,9 @@ mod tests {
 
         // 3. Torn slot 1 alongside a valid slot 0 still resolves as Valid(slot 0).
         {
-            use ferraid_core::intent::encode_intent_header_page;
-
             let disk = temp_disk(len);
-            let sealed = encode_intent_header_page(&iparams, 7, false).unwrap();
+            let hdr = IntentHeaderPage::new(&iparams, 7, false);
+            let sealed = SealedPage::seal_to_bytes(&hdr);
             disk.as_file().write_all_at(&sealed, 0).unwrap();
             disk.as_file()
                 .write_all_at(&[0xFF; 64], PAGE_SIZE as u64)
@@ -584,10 +598,9 @@ mod tests {
         // 5. Truncated backing (slot 1 read hits UnexpectedEof even when slot 0 is blank/valid)
         //    propagates error instead of masking slot 1.
         {
-            use ferraid_core::intent::encode_intent_header_page;
-
             let disk = temp_disk(PAGE_SIZE as u64);
-            let sealed = encode_intent_header_page(&iparams, 1, false).unwrap();
+            let hdr = IntentHeaderPage::new(&iparams, 1, false);
+            let sealed = SealedPage::seal_to_bytes(&hdr);
             disk.as_file().write_all_at(&sealed, 0).unwrap();
             assert!(read_best_intent_header(disk.as_file(), 512, 0, len).is_err());
             assert!(
@@ -607,8 +620,6 @@ mod tests {
         // 6. Short/single-slot windows (`len = 0`, `len = 512` with non-zero bytes, and
         //    `len = PAGE_SIZE` both blank and with a valid slot 0) fail closed.
         {
-            use ferraid_core::intent::encode_intent_header_page;
-
             let short = temp_disk(len);
             short.as_file().write_all_at(&[0xAA; 512], 0).unwrap();
             for &short_len in &[0u64, 512u64] {
@@ -647,15 +658,17 @@ mod tests {
             );
 
             let valid_one_page = temp_disk(PAGE_SIZE as u64);
-            let sealed = encode_intent_header_page(&iparams, 1, false).unwrap();
+            let hdr = IntentHeaderPage::new(&iparams, 1, false);
+            let sealed = SealedPage::seal_to_bytes(&hdr);
             valid_one_page.as_file().write_all_at(&sealed, 0).unwrap();
-            // `iparams.device_len_required()` exceeds the 1-page window, so `dev_len`
-            // validation rejects the oversized header as `CorruptOrUnsupported`
-            // (matching `IntentLog::open`).
             assert_eq!(
                 read_best_intent_header(valid_one_page.as_file(), 512, 0, PAGE_SIZE as u64)
                     .unwrap(),
-                IntentHeaderProbe::CorruptOrUnsupported
+                IntentHeaderProbe::Valid(IntentHeaderSummary {
+                    epoch: 1,
+                    array_guid,
+                    parity_part_uuid: parity_pu.as_guid(),
+                })
             );
             assert!(
                 verify_intent_header_owner(
@@ -671,64 +684,6 @@ mod tests {
                 "verify_intent_header_owner must fail closed on single-slot valid window"
             );
         }
-    }
-
-    #[test]
-    fn read_best_intent_header_rejects_oversized_geometry_and_falls_back_to_lower_epoch() {
-        use ferraid_core::intent::encode_intent_header_page;
-        use std::os::unix::fs::FileExt;
-
-        let array_a = Guid([0x11; 16]);
-        let parity_a = PayloadPartUuid::from_bytes([0xA1; 16]).unwrap();
-        let array_b = Guid([0x22; 16]);
-        let parity_b = PayloadPartUuid::from_bytes([0xB2; 16]).unwrap();
-
-        // Slot 0 fits within `len` (1 bitmap page pair -> 16 KiB required).
-        let fitting_params = intent_params_with_epoch(
-            *array_a.as_bytes(),
-            *parity_a.as_bytes(),
-            16384,
-            64 * 16384,
-            0,
-        );
-        let len = fitting_params.device_len_required();
-        // Slot 1 has a HIGHER epoch (9 > 2), matching the expected owner `array_b`/`parity_b`,
-        // but claims a `region_count` requiring > `len` bytes (2+ bitmap page pairs -> 24 KiB).
-        let oversized_params = intent_params_with_epoch(
-            *array_b.as_bytes(),
-            *parity_b.as_bytes(),
-            16384,
-            (ferraid_core::intent::REGIONS_PER_PAGE + 1) * 16384,
-            0,
-        );
-        assert!(oversized_params.device_len_required() > len);
-
-        let disk = temp_disk(len);
-        let slot0 = encode_intent_header_page(&fitting_params, 2, false).unwrap();
-        let slot1 = encode_intent_header_page(&oversized_params, 9, false).unwrap();
-        disk.as_file().write_all_at(&slot0, 0).unwrap();
-        disk.as_file()
-            .write_all_at(&slot1, PAGE_SIZE as u64)
-            .unwrap();
-
-        // Matching `IntentLog::open`, Slot 1's oversized geometry is rejected and
-        // Slot 0 (`epoch = 2`, `array_a` / `parity_a`) wins.
-        assert_eq!(
-            read_best_intent_header(disk.as_file(), 512, 0, len).unwrap(),
-            IntentHeaderProbe::Valid(IntentHeaderSummary {
-                epoch: 2,
-                array_guid: array_a,
-                parity_part_uuid: parity_a.as_guid(),
-            })
-        );
-        // Therefore `verify_intent_header_owner` accepts `array_a`/`parity_a`
-        // and rejects `array_b`/`parity_b` (no spoofing via an oversized higher-epoch slot).
-        verify_intent_header_owner(disk.as_file(), 512, 0, len, array_a, parity_a, "parity-0")
-            .unwrap();
-        assert!(
-            verify_intent_header_owner(disk.as_file(), 512, 0, len, array_b, parity_b, "parity-0")
-                .is_err()
-        );
     }
 
     #[test]

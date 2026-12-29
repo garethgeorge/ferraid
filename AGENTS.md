@@ -4,8 +4,8 @@ Ferraid is a userspace parity RAID on Linux ublk: each data disk (typically GPT
 Partition 1) is passed through 1:1 as its own ublk device (plain XFS/ext4, zero
 ferraid metadata inside the mounted area), with redundancy in daemon-internal
 positional `GF(2^8)` P/Q/R parity disks implemented by `ferraid-parity`.
-Array membership and configuration (`ArrayMeta` / `DecodedConfigPage`, sealed v2
-`64 KiB` A/B slots, 1-phase monotonic commit) are replicated across GPT Partition 2
+Array membership and configuration (`ArrayMeta` / `ConfigPage`, sealed A/B
+slots, 1-phase monotonic commit) are replicated across GPT Partition 2
 (`FERRAID_META_TYPE_GUID`) and the host config directory
 (`<dir>/<pool_guid_hex>/config.img`, default `/var/lib/ferraid/pools`,
 overridable via `--host-config-dir <DIR>`), controlled by `ConfigPlacement`
@@ -38,7 +38,7 @@ Load only the doc matching your task:
 |---|---|
 | Crate layering, threading, `ublk` ⇄ coordinator, read/write/recovery/shutdown flows | [`docs/architecture.md`](docs/architecture.md) |
 | Load-bearing correctness, durability, config commit, lock-order invariants, and 7-canary matrix | [`docs/invariants.md`](docs/invariants.md) |
-| `SealedFrame`/`cbor`/`AbSlot`, `DecodedConfigPage`/`ArrayMeta`, 1-phase `ConfigMirror`, `IntentLog`, `TaskCheckpoints`, GPT, host/runtime files | [`docs/formats-and-metadata.md`](docs/formats-and-metadata.md) |
+| `SealedPage`/`AbPair`, `ConfigPage`/`ArrayMeta`, 1-phase `ConfigMirror`, `IntentLog`, `TaskCheckpoints`, GPT, host/runtime files | [`docs/formats-and-metadata.md`](docs/formats-and-metadata.md) |
 | `BlockDev`/`UringDev`, `ublk`, `ExclusiveBacking`, assembly, `TargetAssessment`/`fingerprint_plan`/`OfflineOp`, NDJSON IPC, CLI/TUI, systemd/udev | [`docs/contracts.md`](docs/contracts.md) |
 | Existing helpers, pools, sync primitives, test rigs, and VM harnesses (reuse first) | [`docs/reusable-components.md`](docs/reusable-components.md) |
 | Test tiers, `SimDev`/`SimExecutor`, 14 `fuzz_*` & 15 `prop_*` targets, `bolero.sh`, VM conformance, coverage, benchmarks | [`docs/testing.md`](docs/testing.md) |
@@ -166,9 +166,8 @@ crate.
 - `ferraid-parity` — `GF(2^8)` P/Q/R positional parity codec (`ParityCode`),
   SIMD kernels, and erasure reconstruction (`c_reference_compat` validated).
 - `ferraid-core` — pure core library: `BlockDev`/`AlignedBuf`, layout,
-  `src/sync/{waiters,async_mutex,range_lock,join}.rs`, sealed v2 (`FERRAID\0` +
-  `AbSlot` + `ciborium` CBOR) formats (`DecodedConfigPage`, `IntentLog`,
-  `TaskCheckpoints`), `ConfigMirror`,
+  `src/sync/{waiters,async_mutex,range_lock,join}.rs`, sealed v1 (`FERRMD01`)
+  formats (`ConfigPage`, `IntentLog`, `TaskCheckpoints`), `ConfigMirror`,
   `MemberState::{Ok, Failed, Clearing, Syncing}`, typed GUID newtypes
   (`PoolGuid`, `PartUuid`, `PayloadPartUuid`, `MetaPartUuid`, `IntentPartUuid`)
   and `ShortHex`/`ShortGuidEllipsis`,

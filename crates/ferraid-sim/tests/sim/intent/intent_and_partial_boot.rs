@@ -9,7 +9,7 @@
 //!      parity, 64 KiB step, 4 KiB `io_align`, final `span = 4 KiB`)
 //!    - `512 B`-aligned non-4K tail (`[65_536 + 512]` and `P = 2` RS
 //!      `[65_536 + 512, 512]` with `atomic_unit = 512`, final `span = 512 B`)
-//! 2. Epoch-bound `IntentLog` header (`IntentHeader`, `SealedFrame`, `parity_epoch: u64`):
+//! 2. Epoch-bound `IntentLog` header (`IntentHeaderPage`, `SealedPage`, `parity_epoch: u64`):
 //!    - round-trip across create, mark, clear, clean shutdown, and reopen
 //!    - bad-magic/version v2 header rejected (`IntentError::NoValidHeader`)
 //!    - epoch mismatch detection & all-dirty recreation at new epoch
@@ -29,9 +29,11 @@ use ferraid_core::array::{
 };
 use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError};
 use ferraid_core::disk_ref::DiskRef;
-use ferraid_core::format::sealed::{FORMAT_VERSION, PAGE_SIZE};
+use ferraid_core::format::sealed::{
+    FORMAT_MAGIC, FORMAT_VERSION, PAGE_SIZE, PageRole as SealedPageRole, SealedPage,
+};
 use ferraid_core::intent::{
-    IntentError, IntentLog, IntentParams, device_len_required, encode_intent_header_page,
+    IntentError, IntentHeaderPage, IntentLog, IntentParams, device_len_required,
 };
 use ferraid_core::layout::ArrayLayout;
 use ferraid_sim::testkit::{check_parity_exact, drive, make_buf, open_sim_core};
@@ -756,16 +758,30 @@ fn intent_log_parity_epoch_roundtrip_v1_compat_and_mismatch() {
     let bad_v2_dev = SimDev::new(device_len_required(16), substream(seed, "intent-bad-v2"));
     {
         let d = bad_v2_dev.clone();
-        let params = IntentParams::new(UUID, [0xB0; 16], REGION_64K, 16);
-        let mut bad_magic_hdr = encode_intent_header_page(&params, 1, true).unwrap();
-        bad_magic_hdr[0..8].copy_from_slice(b"BADMAGIC");
-        let mut bad_ver_hdr = encode_intent_header_page(&params, 1, true).unwrap();
-        bad_ver_hdr[8..10].copy_from_slice(&(FORMAT_VERSION + 1).to_le_bytes());
+        let bad_magic_hdr = IntentHeaderPage {
+            magic: *b"BADMAGIC",
+            format_version: FORMAT_VERSION.into(),
+            role: SealedPageRole::IntentHeader as u8,
+            clean_shutdown: 1,
+            reserved: 0u16.into(),
+            array_guid: UUID,
+            epoch: 1u64.into(),
+            region_count: 16u64.into(),
+            region_size: REGION_64K.into(),
+            parity_epoch: 0u64.into(),
+            parity_part_uuid: [0xB0; 16],
+            reserved_tail: [0u8; 4000],
+        };
+        let bad_ver_hdr = IntentHeaderPage {
+            magic: FORMAT_MAGIC,
+            format_version: (FORMAT_VERSION + 1).into(),
+            ..bad_magic_hdr
+        };
         drive(&mut ex, async move {
             let mut buf = AlignedBuf::new(PAGE_SIZE);
-            buf.as_mut_slice().copy_from_slice(&bad_magic_hdr);
+            SealedPage::seal_into(&bad_magic_hdr, &mut buf);
             d.write_at(0, &buf).await.unwrap();
-            buf.as_mut_slice().copy_from_slice(&bad_ver_hdr);
+            SealedPage::seal_into(&bad_ver_hdr, &mut buf);
             d.write_at(PAGE_SIZE as u64, &buf).await.unwrap();
             d.flush().await.unwrap();
         });

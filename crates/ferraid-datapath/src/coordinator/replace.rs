@@ -1076,7 +1076,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use ferraid_core::checkpoints::TaskCheckpoints;
-    use ferraid_core::format::config_page::{CONFIG_MIN_BYTES, DecodedConfigPage};
+    use ferraid_core::format::config_page::ConfigPage;
     use ferraid_core::meta::{
         ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Hash128,
         MemberMeta, MemberState, PoolGuid, PoolName,
@@ -1275,7 +1275,7 @@ mod tests {
         let fx = create_gpt_fixture_sized("rep_foreign", "reppool", 4 << 20, 16 << 10);
         let (state, exe, reactor, channel, mut doorbell_buf) = make_state(&fx);
         let spare = fx._dir.path().join("cfg_sp.img");
-        make_sparse(&spare, CONFIG_MIN_BYTES);
+        make_sparse(&spare, 8192);
         let resolved = state.resolve("data-0").unwrap();
         let make_job = || {
             ReplaceJob::new(
@@ -1308,9 +1308,9 @@ mod tests {
 
         // 2. Same pool -> Ok.
         let (same_doc, _) = state.config.current();
-        let slot = DecodedConfigPage::encode_slot(&same_doc, 1, 1, Hash128::ZERO).unwrap();
-        let mut ab = vec![0u8; CONFIG_MIN_BYTES as usize];
-        ab[..slot.len()].copy_from_slice(slot.as_slice());
+        let page = ConfigPage::encode_page(&same_doc, 1, 1, Hash128::ZERO).unwrap();
+        let mut ab = [0u8; 8192];
+        ab[..4096].copy_from_slice(&page);
         std::fs::write(&spare, ab).unwrap();
         let r_same = drive_local(&exe, &reactor, &channel, &mut doorbell_buf, {
             let job = make_job();
@@ -1346,9 +1346,9 @@ mod tests {
                 ),
             ],
         };
-        let fslot = DecodedConfigPage::encode_slot(&foreign_doc, 1, 1, Hash128::ZERO).unwrap();
-        let mut fab = vec![0u8; CONFIG_MIN_BYTES as usize];
-        fab[..fslot.len()].copy_from_slice(fslot.as_slice());
+        let fpage = ConfigPage::encode_page(&foreign_doc, 1, 1, Hash128::ZERO).unwrap();
+        let mut fab = [0u8; 8192];
+        fab[..4096].copy_from_slice(&fpage);
         std::fs::write(&spare, fab).unwrap();
         let r_foreign = drive_local(&exe, &reactor, &channel, &mut doorbell_buf, {
             let job = make_job();
@@ -1614,7 +1614,7 @@ mod tests {
                 let host_pool_dir = pools_dir.join(array_guid.to_hex());
                 std::fs::create_dir_all(&host_pool_dir).unwrap();
                 let boot_cfg_img = host_pool_dir.join(CONFIG_IMG_FILENAME);
-                make_sparse(&boot_cfg_img, CONFIG_MIN_BYTES);
+                make_sparse(&boot_cfg_img, 8192);
                 replicas.push((
                     FileDev::open(&boot_cfg_img, true).unwrap(),
                     ReplicaId::Host(0),
@@ -1638,7 +1638,7 @@ mod tests {
                 // Swap ConfigManager's single host replica to a sealable memfd seeded
                 // with the exact formatted config image so CommitErr seals it cleanly.
                 let (host_memfd_link, host_memfd) =
-                    make_memfd_file(dir.path(), "host_config_memfd.img", CONFIG_MIN_BYTES);
+                    make_memfd_file(dir.path(), "host_config_memfd.img", 8192);
                 {
                     let bytes = std::fs::read(&boot_cfg_img).unwrap();
                     let mut f = std::fs::File::from(host_memfd.try_clone().unwrap());
