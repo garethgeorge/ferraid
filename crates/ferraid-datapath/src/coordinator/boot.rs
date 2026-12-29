@@ -445,7 +445,6 @@ pub(super) struct SyncParityTargetPlan {
     pub(super) meta_dev: Option<UringDev>,
     pub(super) intent_part_uuid: Option<IntentPartUuid>,
     pub(super) parity_epoch: u64,
-    pub(super) dev_path: String,
     pub(super) start_bytes: u64,
     pub(super) recompute_regions: Vec<u64>,
 }
@@ -1348,7 +1347,7 @@ pub(super) fn assemble_core(
     let region_size = layout.region_size();
     let parity_cover = core.parity_cover();
     let existing_cover = core.existing_data_cover();
-    let (data_clearing, parity_rebuilding): (Vec<bool>, Vec<bool>) = {
+    let (data_clearing, parity_syncing): (Vec<bool>, Vec<bool>) = {
         let health = core.health();
         let dc = (0..assembly.data.len())
             .map(|i| {
@@ -1361,7 +1360,7 @@ pub(super) fn assemble_core(
             .map(|j| {
                 health
                     .iter()
-                    .any(|&(d, h)| d == DiskRef::Parity(j as u32) && h == DiskHealth::Rebuilding)
+                    .any(|&(d, h)| d == DiskRef::Parity(j as u32) && h == DiskHealth::Syncing)
             })
             .collect();
         (dc, pr)
@@ -1402,7 +1401,7 @@ pub(super) fn assemble_core(
             &vdevs,
             &data_clearing,
             &assembly.parity,
-            &parity_rebuilding,
+            &parity_syncing,
         )?
     } else {
         (None, Vec::new(), Vec::new())
@@ -1494,7 +1493,7 @@ fn resolve_boot_checkpoints(
     vdevs: &[VdevSpec],
     data_clearing: &[bool],
     parity: &[MemberDisk<UringDev>],
-    parity_rebuilding: &[bool],
+    parity_syncing: &[bool],
 ) -> Result<(
     Option<MatchedResumeSpare>,
     Vec<ClearTargetPlan>,
@@ -1753,12 +1752,12 @@ fn resolve_boot_checkpoints(
     }
 
     // Schedule online single-pass parallel SyncParity across every present
-    // `MemberState::Syncing` parity member that booted into `DiskHealth::Rebuilding`.
+    // `MemberState::Syncing` parity member that booted into `DiskHealth::Syncing`.
     let mut sync_parity_plans = Vec::new();
     for (j, md) in parity.iter().enumerate() {
         if md.member.state != MemberState::Syncing
             || md.dev.is_none()
-            || !parity_rebuilding.get(j).copied().unwrap_or(false)
+            || !parity_syncing.get(j).copied().unwrap_or(false)
         {
             continue;
         }
@@ -1781,7 +1780,6 @@ fn resolve_boot_checkpoints(
             meta_dev: md.meta_dev.clone(),
             intent_part_uuid: md.member.intent_part_uuid(),
             parity_epoch: md.member.parity_epoch(),
-            dev_path: md.path.display().to_string(),
             start_bytes,
             recompute_regions,
         });

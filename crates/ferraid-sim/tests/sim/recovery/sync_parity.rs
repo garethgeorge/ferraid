@@ -95,10 +95,7 @@ fn sim_sync_parity_p_stays_healthy_and_recovers_failed_data_without_reading_sync
 
     assert_eq!(health_for(&core, DiskRef::Data(0)), DiskHealth::Failed);
     assert_eq!(health_for(&core, DiskRef::Parity(0)), DiskHealth::Healthy);
-    assert_eq!(
-        health_for(&core, DiskRef::Parity(1)),
-        DiskHealth::Rebuilding
-    );
+    assert_eq!(health_for(&core, DiskRef::Parity(1)), DiskHealth::Syncing);
 
     // CRITICAL invariant: healthy_dirty_region_union() MUST be empty (Q's all-dirty
     // log must NOT trigger boot recovery or false dirty-degraded warnings).
@@ -723,7 +720,7 @@ fn sim_sync_parity_detach_unblocks_replace_after_not_enough_disks() {
     }
 
     // Fail BOTH Data(0) and Healthy P so rebuilding Q hits NotEnoughDisks while
-    // Q itself stays DiskHealth::Rebuilding (never hit a write error).
+    // Q itself stays DiskHealth::Syncing (never hit a write error).
     core.fail_disk(DiskRef::Data(0));
     core.fail_disk(DiskRef::Parity(0));
     let err = {
@@ -741,10 +738,7 @@ fn sim_sync_parity_detach_unblocks_replace_after_not_enough_disks() {
         ),
         "expected unrecoverable dead/parity error, got {err:?}"
     );
-    assert_eq!(
-        health_for(&core, DiskRef::Parity(1)),
-        DiskHealth::Rebuilding
-    );
+    assert_eq!(health_for(&core, DiskRef::Parity(1)), DiskHealth::Syncing);
     assert!(core.rebuild_report().is_some());
 
     // Without detach, replace_disk_at_cursor would be blocked by active ParitySync.
@@ -761,8 +755,8 @@ fn sim_sync_parity_detach_unblocks_replace_after_not_enough_disks() {
     assert!(core.rebuild_report().is_none());
     assert_eq!(
         health_for(&core, DiskRef::Parity(1)),
-        DiskHealth::Rebuilding,
-        "detach_parity_sync must preserve ParitySlotState::Rebuilding on healthy syncing Q"
+        DiskHealth::Syncing,
+        "detach_parity_sync must preserve ParitySlotState::Syncing on healthy syncing Q"
     );
     core.replace_disk_at_cursor(DiskRef::Data(0), spare, None, 0)
         .expect("replace_disk_at_cursor must succeed after detach_parity_sync");

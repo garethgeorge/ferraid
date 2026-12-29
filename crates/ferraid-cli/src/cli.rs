@@ -26,11 +26,23 @@ use ferraid_datapath::disk::probe::ScanConfig;
 // ---- Clap value parsers (direct domain types, zero mirror enums; `S8`) ----
 
 fn job_kind_parser() -> impl clap::builder::TypedValueParser<Value = OpKind> {
-    PossibleValuesParser::new(["scrub", "verify", "rebuild", "clear"]).map(|s| match s.as_str() {
+    PossibleValuesParser::new(["scrub", "verify", "rebuild", "sync", "clear"]).map(|s| {
+        match s.as_str() {
+            "scrub" => OpKind::Scrub,
+            "verify" => OpKind::Verify,
+            "rebuild" => OpKind::Rebuild,
+            "sync" => OpKind::SyncParity,
+            "clear" => OpKind::Clear,
+            _ => unreachable!(),
+        }
+    })
+}
+
+fn cancellable_job_kind_parser() -> impl clap::builder::TypedValueParser<Value = OpKind> {
+    PossibleValuesParser::new(["scrub", "verify", "rebuild"]).map(|s| match s.as_str() {
         "scrub" => OpKind::Scrub,
         "verify" => OpKind::Verify,
         "rebuild" => OpKind::Rebuild,
-        "clear" => OpKind::Clear,
         _ => unreachable!(),
     })
 }
@@ -270,11 +282,11 @@ pub enum Command {
         /// Pool name or unique >=4-char hex GUID prefix (required).
         pool: String,
         /// Background job to cancel.
-        #[arg(value_parser = job_kind_parser())]
+        #[arg(value_parser = cancellable_job_kind_parser())]
         job: OpKind,
     },
 
-    /// Cooperatively pause a running background job (`scrub`, `verify`, `rebuild`, or `clear`).
+    /// Cooperatively pause a running background job (`scrub`, `verify`, `rebuild`, `sync`, or `clear`).
     Pause {
         /// Pool name or unique >=4-char hex GUID prefix (required).
         pool: String,
@@ -283,7 +295,7 @@ pub enum Command {
         job: OpKind,
     },
 
-    /// Resume a paused background job (`scrub`, `verify`, `rebuild`, or `clear`).
+    /// Resume a paused background job (`scrub`, `verify`, `rebuild`, `sync`, or `clear`).
     Resume {
         /// Pool name or unique >=4-char hex GUID prefix (required).
         pool: String,
@@ -2027,7 +2039,7 @@ mod tests {
             );
         }
 
-        // `pause`/`resume` accept `clear` as a job kind.
+        // `pause`/`resume` accept `sync` and `clear`; `cancel` rejects them.
         assert!(matches!(
             Cli::try_parse_from(["ferraid", "pause", "tank", "clear"])
                 .unwrap()
@@ -2046,6 +2058,26 @@ mod tests {
                 ..
             }
         ));
+        assert!(matches!(
+            Cli::try_parse_from(["ferraid", "pause", "tank", "sync"])
+                .unwrap()
+                .command,
+            Command::Pause {
+                job: OpKind::SyncParity,
+                ..
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["ferraid", "resume", "tank", "sync"])
+                .unwrap()
+                .command,
+            Command::Resume {
+                job: OpKind::SyncParity,
+                ..
+            }
+        ));
+        assert!(Cli::try_parse_from(["ferraid", "cancel", "tank", "sync"]).is_err());
+        assert!(Cli::try_parse_from(["ferraid", "cancel", "tank", "clear"]).is_err());
 
         // Conflicting / missing combinations rejected by clap.
         assert!(Cli::try_parse_from(["ferraid", "disk", "add", "tank"]).is_err());

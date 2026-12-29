@@ -815,7 +815,7 @@ fn run(
     ));
 
     let transitions = TransitionTracker::new(
-        ArrayState::Recovering,
+        ArrayState::Resyncing,
         boot.core.failed_disk_count(),
         n_parity,
     );
@@ -824,6 +824,8 @@ fn run(
     #[cfg(any(test, feature = "test-utils"))]
     if let Some(gate) = boot.boot_ctx.test_rebuild_gate.clone() {
         jobs.rebuild
+            .set_test_step_gate(Some((gate.clone(), channel.doorbell())));
+        jobs.sync_parity
             .set_test_step_gate(Some((gate.clone(), channel.doorbell())));
         jobs.clear
             .set_test_step_gate(Some((gate, channel.doorbell())));

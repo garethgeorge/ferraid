@@ -250,7 +250,7 @@ fn pool_cli_end_to_end() {
             Duration::from_secs(60),
             |info| {
                 info.status.state == ArrayState::Healthy
-                    && info.status.op(OpKind::Recovery).is_none()
+                    && info.status.op(OpKind::Resync).is_none()
                     && info.status.outcome() == StatusOutcome::Healthy
             },
         )
@@ -359,8 +359,8 @@ fn pool_cli_end_to_end() {
                 .expect("scrub rpc")
             {
                 RpcResponse::Ok | RpcResponse::Accepted { .. } => break,
-                RpcResponse::Error { message, .. } if message.contains("recovering") => {
-                    assert!(Instant::now() < deadline, "array never finished recovering");
+                RpcResponse::Error { message, .. } if message.contains("resyncing") => {
+                    assert!(Instant::now() < deadline, "array never finished resyncing");
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 other => panic!("unexpected scrub reply: {other:?}"),
@@ -1737,8 +1737,7 @@ fn gpt_intent_log_dir_and_job_control_json() {
             "initial parity sync settled",
             Duration::from_secs(60),
             |info| {
-                info.status.state == ArrayState::Healthy
-                    && info.status.op(OpKind::Recovery).is_none()
+                info.status.state == ArrayState::Healthy && info.status.op(OpKind::Resync).is_none()
             },
         )
         .expect("intpool settles healthy");

@@ -112,12 +112,12 @@ impl TuiAction {
 /// True when an in-flight background job supports cooperative pause/resume.
 ///
 /// Kept distinct from [`OpProgress::cancellable`] so non-pausable operations
-/// (e.g. boot recovery or idle-clear) are never conflated with cancellation.
+/// (e.g. boot resync or idle-clear) are never conflated with cancellation.
 pub fn op_is_pausable(op: &OpProgress) -> bool {
     op.paused
         || matches!(
             op.kind(),
-            OpKind::Rebuild | OpKind::Clear | OpKind::Scrub | OpKind::Verify
+            OpKind::Rebuild | OpKind::SyncParity | OpKind::Clear | OpKind::Scrub | OpKind::Verify
         )
 }
 

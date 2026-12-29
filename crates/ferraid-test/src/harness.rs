@@ -253,7 +253,7 @@ fn run_consistency_sweep(sock: &Path, verify_only: bool) -> Result<CompletedJob>
             .with_context(|| format!("{label} rpc"))?
         {
             RpcResponse::Ok | RpcResponse::Accepted { .. } => break,
-            RpcResponse::Error { message, .. } if message.contains("recover") => {
+            RpcResponse::Error { message, .. } if message.contains("resync") => {
                 ensure!(
                     Instant::now() < deadline,
                     "{label} never accepted: {message}"

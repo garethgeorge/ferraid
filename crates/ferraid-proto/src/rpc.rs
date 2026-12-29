@@ -243,6 +243,12 @@ pub enum PlanImpact {
     FullParityResync {
         bytes: u64,
     },
+    /// Online single-pass parity sync for newly added parity disk(s); existing
+    /// parity stays healthy and untouched.
+    OnlineParitySync {
+        parity_disks: usize,
+        bytes: u64,
+    },
     /// Online background zero-fill of a new data disk payload after `ferraid up`.
     ZeroFillsDevice {
         device: String,

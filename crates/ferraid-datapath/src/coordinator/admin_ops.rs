@@ -290,15 +290,25 @@ impl CoordState {
         }
     }
 
+    pub(super) fn abort_rebuild_and_resume_boot_chain(self: &Rc<Self>) {
+        self.jobs.rebuild.abort();
+        self.maybe_start_next_pending_boot_job();
+    }
+
     fn begin_online_mutation(&self, op: &str, claim_rebuild: bool) -> Result<(), String> {
         if self.boot.read_only {
             return Err(format!("array is mounted read-only; `{op}` is disabled"));
         }
         if self.jobs.recovery.running() {
-            return Err("array is recovering".into());
+            return Err("array is resyncing".into());
         }
-        if claim_rebuild && self.jobs.try_begin(&self.jobs.rebuild).is_none() {
-            return Err("a replace/rebuild is already running".into());
+        if claim_rebuild {
+            if self.jobs.sync_parity.running() {
+                return Err("cannot start replace/rebuild while parity sync is running".into());
+            }
+            if self.jobs.try_begin(&self.jobs.rebuild).is_none() {
+                return Err("a replace/rebuild is already running".into());
+            }
         }
         Ok(())
     }
@@ -387,7 +397,7 @@ impl CoordState {
         let resolved = match self.resolve(&disk) {
             Ok(r) => r,
             Err(e) => {
-                self.jobs.rebuild.abort();
+                self.abort_rebuild_and_resume_boot_chain();
                 reply(Err(e));
                 return;
             }
@@ -401,7 +411,7 @@ impl CoordState {
             ReplaceMode::Reattach => match self.dev_path(resolved.1).map(PathBuf::from) {
                 Some(p) => (p, false, None),
                 None => {
-                    self.jobs.rebuild.abort();
+                    self.abort_rebuild_and_resume_boot_chain();
                     reply(Err(format!(
                         "member '{disk}' has no recorded device path (it was assembled absent); \
                          use `replace` with an explicit device"
@@ -463,7 +473,7 @@ impl CoordState {
                 .find(|&(d, _)| d == dref)
                 .map(|(_, h)| h);
             if !matches!(health, Some(DiskHealth::Failed | DiskHealth::Absent)) {
-                state.jobs.rebuild.abort();
+                state.abort_rebuild_and_resume_boot_chain();
                 let health_label = health.map_or("unknown", |h| h.name());
                 reply(Err(format!(
                     "replace target '{disk}' is not failed (health: {health_label})"
@@ -476,7 +486,7 @@ impl CoordState {
                         .prepare_self_member_release(&disk, dref, old_guid)
                         .await
                 {
-                    state.jobs.rebuild.abort();
+                    state.abort_rebuild_and_resume_boot_chain();
                     reply(Err(e));
                     return;
                 }
@@ -544,7 +554,7 @@ impl CoordState {
                 let initial = match initial_open {
                     Ok(Ok(v)) => v,
                     Ok(Err(e)) | Err(e) => {
-                        state.jobs.rebuild.abort();
+                        state.abort_rebuild_and_resume_boot_chain();
                         reply(Err(e));
                         return;
                     }
@@ -557,7 +567,7 @@ impl CoordState {
                                 .prepare_self_member_release(&disk, dref, old_guid)
                                 .await
                         {
-                            state.jobs.rebuild.abort();
+                            state.abort_rebuild_and_resume_boot_chain();
                             reply(Err(e));
                             return;
                         }
@@ -568,7 +578,7 @@ impl CoordState {
                             .prepare_self_member_release(&disk, dref, old_guid)
                             .await
                         {
-                            state.jobs.rebuild.abort();
+                            state.abort_rebuild_and_resume_boot_chain();
                             reply(Err(e));
                             return;
                         }
@@ -591,7 +601,7 @@ impl CoordState {
                         match reopen_res {
                             Ok(Ok(prepared)) => prepared,
                             Ok(Err(e)) | Err(e) => {
-                                state.jobs.rebuild.abort();
+                                state.abort_rebuild_and_resume_boot_chain();
                                 reply(Err(e));
                                 return;
                             }
@@ -621,7 +631,7 @@ impl CoordState {
             ) {
                 Ok(j) => j,
                 Err(e) => {
-                    state.jobs.rebuild.abort();
+                    state.abort_rebuild_and_resume_boot_chain();
                     reply(Err(e));
                     return;
                 }
@@ -634,9 +644,9 @@ impl CoordState {
         if self.boot.read_only || self.shutdown_flag.get() {
             return;
         }
-        if self.jobs.try_begin(&self.jobs.rebuild).is_none() {
+        if self.jobs.sync_parity.running() || self.jobs.try_begin(&self.jobs.rebuild).is_none() {
             log::warn!(
-                "skipping boot resume rebuild for {}: another rebuild is already running",
+                "skipping boot resume rebuild for {}: another rebuild or parity sync is already running",
                 plan.member_label
             );
             return;
@@ -656,13 +666,12 @@ impl CoordState {
             let target = match open_res {
                 Ok(Ok(v)) => v,
                 Ok(Err(e)) | Err(e) => {
-                    state.jobs.rebuild.abort();
                     log::error!(
                         "could not open resumed rebuild spare {} for {}: {e}",
                         plan.spare_path.display(),
                         plan.member_label
                     );
-                    state.maybe_start_next_pending_boot_job();
+                    state.abort_rebuild_and_resume_boot_chain();
                     return;
                 }
             };
@@ -686,9 +695,8 @@ impl CoordState {
             ) {
                 Ok(j) => j,
                 Err(e) => {
-                    state.jobs.rebuild.abort();
                     log::error!("could not initialize resumed rebuild for {disk_name}: {e}");
-                    state.maybe_start_next_pending_boot_job();
+                    state.abort_rebuild_and_resume_boot_chain();
                     return;
                 }
             };
@@ -720,7 +728,7 @@ impl CoordState {
         if self.jobs.recovery.running() {
             let _ = done.send(Err(CoordRpcError::err(
                 RpcErrorCode::InvalidState,
-                "array is recovering",
+                "array is resyncing",
             )));
             return;
         }
@@ -1484,17 +1492,17 @@ struct OwnedOnlinePlanInputs {
     target_member: Option<(String, Guid, MemberRole, Option<PathBuf>)>,
 }
 
-fn check_online_preconditions(read_only: bool, recovering: bool) -> Result<(), CoordRpcError> {
+fn check_online_preconditions(read_only: bool, resyncing: bool) -> Result<(), CoordRpcError> {
     if read_only {
         return Err(CoordRpcError::err(
             RpcErrorCode::InvalidState,
             "array is mounted read-only; mutations are disabled",
         ));
     }
-    if recovering {
+    if resyncing {
         return Err(CoordRpcError::err(
             RpcErrorCode::InvalidState,
-            "array is recovering",
+            "array is resyncing",
         ));
     }
     Ok(())
@@ -1531,8 +1539,8 @@ pub(crate) fn preview_online_plan(
     snap: &CoreSnapshot,
     action: &PlanAction,
 ) -> Result<ActionPlan, CoordRpcError> {
-    let recovering = snap.status.op(OpKind::Recovery).is_some();
-    check_online_preconditions(snap.status.read_only, recovering)?;
+    let resyncing = snap.status.op(OpKind::Resync).is_some();
+    check_online_preconditions(snap.status.read_only, resyncing)?;
 
     let spec = online_action_target_disk(action);
     let m = super::resolve_member_by_spec(
@@ -1599,9 +1607,9 @@ mod tests {
             vec![OpProgress {
                 boot_id: 1,
                 job_id: 1,
-                snapshot: LiveJobSnapshot::Recovery(RecoveryReport {
+                snapshot: LiveJobSnapshot::Resync(RecoveryReport {
                     progress: Progress {
-                        kind: OpKind::Recovery,
+                        kind: OpKind::Resync,
                         unit: OpUnit::Regions,
                         cursor: 0,
                         total: 4,
@@ -1629,7 +1637,7 @@ mod tests {
                 array_guid: Guid([0x55; 16]),
                 config_seqno: 7,
                 state: if recovering {
-                    ArrayState::Recovering
+                    ArrayState::Resyncing
                 } else {
                     ArrayState::Healthy
                 },
@@ -2515,10 +2523,10 @@ mod tests {
         jobs.finish_job(
             &jobs.recovery,
             jobs.recovery.complete(
-                JobOutcome::Recovery {
+                JobOutcome::Resync {
                     report: RecoveryReport {
                         progress: Progress {
-                            kind: OpKind::Recovery,
+                            kind: OpKind::Resync,
                             unit: OpUnit::Regions,
                             cursor: 0,
                             total: 0,

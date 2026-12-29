@@ -208,22 +208,11 @@ pub(crate) fn cmd_scrub_with_interval(
                 }),
             )
         }
-        other => bail!(
+        _ => bail!(
             "unexpected job outcome for {} (got {})",
             op_kind.name(),
-            completed_outcome_name(other)
+            completed.kind().name()
         ),
-    }
-}
-
-const fn completed_outcome_name(outcome: &JobOutcome) -> &'static str {
-    match outcome {
-        JobOutcome::Rebuild { .. } => "rebuild",
-        JobOutcome::Clear { .. } => "clear",
-        JobOutcome::Scrub { .. } => "scrub",
-        JobOutcome::Verify { .. } => "verify",
-        JobOutcome::Recovery { .. } => "recovery",
-        JobOutcome::IdleClear { .. } => "idle_clear",
     }
 }
 
@@ -405,7 +394,7 @@ pub(super) fn finish_online_rebuild_with_io_and_interval<W: std::io::Write>(
     else {
         bail!(
             "unexpected job outcome for rebuild (got {})",
-            completed_outcome_name(&completed.outcome)
+            completed.kind().name()
         );
     };
     let bytes = completed.bytes_rebuilt().unwrap_or(0);

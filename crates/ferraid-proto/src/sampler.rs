@@ -10,7 +10,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use ferraid_core::array::{ArrayStats, DiskHealth, OpKind, OpUnit};
+#[cfg(test)]
+use ferraid_core::array::OpUnit;
+use ferraid_core::array::{ArrayStats, DiskHealth, OpKind};
 use ferraid_core::disk::DiskMetrics;
 use ferraid_core::disk_ref::DiskRef;
 
@@ -123,13 +125,8 @@ impl TelemetrySampler {
     fn seed_job_rates(&mut self, info: &StatusInfo) {
         let region_size = info.status.region_size;
         for op in &info.status.ops {
-            let p = op.progress();
-            let unit_bytes = match p.unit {
-                OpUnit::Regions => region_size,
-                OpUnit::Bytes => 1,
-            };
-            let cursor_bytes = p.cursor.saturating_mul(unit_bytes);
-            let slot = p.kind.index();
+            let (cursor_bytes, _) = op.byte_progress(region_size);
+            let slot = op.kind().index();
             let mut rw = RateWindow::with_start(cursor_bytes, op.elapsed_ms);
             if op.paused {
                 rw.pause();
@@ -151,13 +148,8 @@ impl TelemetrySampler {
 
         let region_size = info.status.region_size;
         for op in &mut info.status.ops {
-            let p = op.progress();
-            let unit_bytes = match p.unit {
-                OpUnit::Regions => region_size,
-                OpUnit::Bytes => 1,
-            };
-            let cursor_bytes = p.cursor.saturating_mul(unit_bytes);
-            let slot = p.kind.index();
+            let (cursor_bytes, total_bytes) = op.byte_progress(region_size);
+            let slot = op.kind().index();
             let reset = self.job_rates[slot]
                 .as_ref()
                 .is_none_or(|(b, j, _)| *b != op.boot_id || *j != op.job_id);
@@ -170,7 +162,7 @@ impl TelemetrySampler {
             }
             let (_, _, rw) = self.job_rates[slot].as_mut().expect("just populated");
             rw.observe_with_pause(cursor_bytes, op.elapsed_ms, op.paused);
-            let remaining_bytes = p.total.saturating_sub(p.cursor).saturating_mul(unit_bytes);
+            let remaining_bytes = total_bytes.saturating_sub(cursor_bytes);
             op.rate = rw.compute(remaining_bytes);
         }
     }
@@ -691,9 +683,9 @@ mod tests {
         s0.status.ops = vec![OpProgress {
             boot_id: 1,
             job_id: 1,
-            snapshot: LiveJobSnapshot::Recovery(RecoveryReport {
+            snapshot: LiveJobSnapshot::Resync(RecoveryReport {
                 progress: Progress {
-                    kind: OpKind::Recovery,
+                    kind: OpKind::Resync,
                     unit: OpUnit::Regions,
                     cursor: 2,
                     total: 10,
@@ -717,9 +709,9 @@ mod tests {
         s1.status.ops[0] = OpProgress {
             boot_id: 1,
             job_id: 1,
-            snapshot: LiveJobSnapshot::Recovery(RecoveryReport {
+            snapshot: LiveJobSnapshot::Resync(RecoveryReport {
                 progress: Progress {
-                    kind: OpKind::Recovery,
+                    kind: OpKind::Resync,
                     unit: OpUnit::Regions,
                     cursor: 6,
                     total: 10,

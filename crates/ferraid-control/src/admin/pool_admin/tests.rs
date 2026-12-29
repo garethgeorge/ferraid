@@ -3685,7 +3685,40 @@ fn add_parity_upgrades_p_to_q_to_r_keeps_existing_clean_and_enforces_guards() {
         );
     }
 
-    // 3. Add Q (`parity-1`): existing P intent log stays CLEAN, ONLY Q is all-dirty (`parity_epoch = 0`).
+    // 3. Add Q (`parity-1`): preview emits `OnlineParitySync` (NOT `FullParityResync`),
+    //    existing P intent log stays CLEAN, ONLY Q is all-dirty (`parity_epoch = 0`).
+    let q_plan = AddDisksOp {
+        target: crate::admin::op::LocalPoolTarget {
+            pool: "growpar",
+            scan: &scan,
+            host_config_dir: Some(&pools_dir),
+            run_dir: base_opts.run_dir.as_deref(),
+        },
+        new_data: &[],
+        new_parity: std::slice::from_ref(&p1),
+        opts: &base_opts,
+    }
+    .preview()
+    .unwrap();
+    assert!(
+        q_plan.impacts.iter().any(|i| matches!(
+            i,
+            ferraid_proto::rpc::PlanImpact::OnlineParitySync {
+                parity_disks: 1,
+                bytes
+            } if *bytes > 0
+        )),
+        "expected OnlineParitySync on parity add preview, got {:?}",
+        q_plan.impacts
+    );
+    assert!(
+        !q_plan
+            .impacts
+            .iter()
+            .any(|i| matches!(i, ferraid_proto::rpc::PlanImpact::FullParityResync { .. })),
+        "parity add preview must omit FullParityResync, got {:?}",
+        q_plan.impacts
+    );
     let rep_q =
         add_disks_with_options("growpar", &scan, &[], std::slice::from_ref(&p1), &base_opts)
             .unwrap();
@@ -4811,7 +4844,7 @@ fn shrink_then_grow_clearing_cleans_stale_nonzero_parity_tail() {
             && st.members.iter().all(|m| {
                 m.state == MemberState::Ok && m.health == ferraid_core::array::DiskHealth::Healthy
             });
-        if all_ok && st.op(OpKind::Clear).is_none() && st.op(OpKind::Recovery).is_none() {
+        if all_ok && st.op(OpKind::Clear).is_none() && st.op(OpKind::Resync).is_none() {
             break;
         }
         std::thread::sleep(Duration::from_millis(20));

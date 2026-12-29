@@ -1129,18 +1129,16 @@ impl Driver<'_> {
     }
 
     /// INVARIANT 2: kick a scrub and require `repaired_parity == 0`.
-    /// A `recovering` rejection is retried (the array may still be finishing
+    /// A `resyncing` rejection is retried (the array may still be finishing
     /// a boot-time resync).
     fn scrub_assert_zero(&self, why: &str) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(180);
         loop {
             match rpc(&self.socket, &RpcRequest::Scrub { verify_only: false })? {
                 RpcResponse::Ok | RpcResponse::Accepted { .. } => break,
-                RpcResponse::Error { message, .. } if message.contains("recover") => {
+                RpcResponse::Error { message, .. } if message.contains("resync") => {
                     if Instant::now() >= deadline {
-                        return Err(format!(
-                            "scrub never accepted (still recovering): {message}"
-                        ));
+                        return Err(format!("scrub never accepted (still resyncing): {message}"));
                     }
                     std::thread::sleep(Duration::from_millis(200));
                 }
@@ -1673,7 +1671,7 @@ impl Driver<'_> {
             Duration::from_secs(60),
             |i| {
                 i.vdevs.len() == pre_table.devices.len()
-                    && i.status.last_job(OpKind::Recovery).is_some()
+                    && i.status.last_job(OpKind::Resync).is_some()
             },
         )
         .map_err(|e| format!("{e:#}"))?;

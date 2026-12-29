@@ -3,7 +3,7 @@
 //!   Failed/Absent member and refill it from the survivors, one bounded
 //!   `rebuild_step` at a time.
 //! - `start_parity_sync_at_cursor`: populate 1..=MAX_PARITY already-installed
-//!   `ParitySlotState::Rebuilding` parity slots (`MemberState::Syncing`) in a
+//!   `ParitySlotState::Syncing` parity slots (`MemberState::Syncing`) in a
 //!   single data-read pass with per-parity start cursors and concurrent
 //!   `join_opt_array::<MAX_PARITY>` writes/flushes.
 
@@ -65,7 +65,7 @@ enum RebuildMode {
     /// Single-disk replacement (data or parity).
     Single { target: DiskRef },
     /// Single-pass parallel parity sync across 1..=MAX_PARITY already-installed
-    /// `ParitySlotState::Rebuilding` parity slots.
+    /// `ParitySlotState::Syncing` parity slots.
     ParitySync {
         /// Bit `j` is set for every parity slot still actively syncing
         /// (cleared once slot `j` finishes & promotes OR fails fatally).
@@ -74,7 +74,7 @@ enum RebuildMode {
         /// `report.progress.cursor == min_{j in active} cursors[j]`.
         cursors: [u64; MAX_PARITY],
         /// True once at least one target parity in this sync run has flushed
-        /// and promoted `Rebuilding -> Healthy`.
+        /// and promoted `Syncing -> Healthy`.
         any_promoted: bool,
     },
 }
@@ -143,7 +143,7 @@ impl<D: BlockDev> ArrayCore<D> {
             RebuildMode::ParitySync { active_mask, .. } => {
                 let any_live = (0..self.parity.len()).any(|j| {
                     (active_mask & (1u8 << j)) != 0
-                        && self.parity[j].health() == DiskHealth::Rebuilding
+                        && self.parity[j].health() == DiskHealth::Syncing
                 });
                 !any_live
             }
@@ -192,6 +192,7 @@ impl<D: BlockDev> ArrayCore<D> {
             DiskHealth::Failed | DiskHealth::Absent => {}
             DiskHealth::Healthy
             | DiskHealth::Rebuilding
+            | DiskHealth::Syncing
             | DiskHealth::Clearing
             | DiskHealth::ClearingFailed => {
                 return Err(ArrayError::Geometry("replace target is not failed"));
@@ -298,7 +299,7 @@ impl<D: BlockDev> ArrayCore<D> {
     }
 
     /// Start or resume a single-pass parallel parity sync over 1..=MAX_PARITY
-    /// already-installed `ParitySlotState::Rebuilding` parity slots (e.g.
+    /// already-installed `ParitySlotState::Syncing` parity slots (e.g.
     /// newly added `MemberState::Syncing` parity disks booted via
     /// [`super::ParityMemberInit::Syncing`]).
     ///
@@ -308,7 +309,7 @@ impl<D: BlockDev> ArrayCore<D> {
     /// [`Self::rebuild_step`], data disks are read ONCE per chunk, parities
     /// below their resumed cursor skip writes, all active parities at the
     /// current offset are written concurrently via `join_opt_array::<MAX_PARITY>`,
-    /// and each parity flushes and promotes `Rebuilding -> Healthy` upon
+    /// and each parity flushes and promotes `Syncing -> Healthy` upon
     /// reaching `parity_cover`.
     pub fn start_parity_sync_at_cursor(&self, targets: &[(usize, u64)]) -> Result<(), ArrayError> {
         if targets.is_empty() || targets.len() > MAX_PARITY {
@@ -329,8 +330,8 @@ impl<D: BlockDev> ArrayCore<D> {
             if (active_mask & bit) != 0 {
                 return Err(ArrayError::Geometry("duplicate parity sync target"));
             }
-            if self.parity[j].health() != DiskHealth::Rebuilding {
-                return Err(ArrayError::Geometry("parity sync target is not rebuilding"));
+            if self.parity[j].health() != DiskHealth::Syncing {
+                return Err(ArrayError::Geometry("parity sync target is not syncing"));
             }
             if start_bytes > total {
                 return Err(ArrayError::Geometry(
@@ -355,7 +356,7 @@ impl<D: BlockDev> ArrayCore<D> {
                 report: RebuildReport {
                     target: rep_target,
                     progress: Progress {
-                        kind: OpKind::Rebuild,
+                        kind: OpKind::SyncParity,
                         unit: OpUnit::Bytes,
                         cursor: min_cursor,
                         total,
@@ -398,13 +399,14 @@ impl<D: BlockDev> ArrayCore<D> {
     }
 
     /// Concurrently flush every parity slot currently in
-    /// [`DiskHealth::Rebuilding`] via `ParityDiskManager::flush_rebuilding`
-    /// (zero stall to guest data disks; updates parity metrics and self-marks
-    /// fatally-failed parities as `Failed`).
+    /// [`DiskHealth::Rebuilding`] or [`DiskHealth::Syncing`] via
+    /// `ParityDiskManager::flush_rebuilding` (zero stall to guest data disks;
+    /// updates parity metrics and self-marks fatally-failed parities as
+    /// `Failed`).
     pub async fn flush_rebuilding_parities(&self) -> [Option<DevResult<()>>; MAX_PARITY] {
         let mut futs = [const { None }; MAX_PARITY];
         for (j, p) in self.parity.iter().enumerate() {
-            if p.health() == DiskHealth::Rebuilding {
+            if matches!(p.health(), DiskHealth::Rebuilding | DiskHealth::Syncing) {
                 futs[j] = Some(p.flush_rebuilding());
             }
         }
@@ -441,12 +443,12 @@ impl<D: BlockDev> ArrayCore<D> {
     }
 
     /// Detach an active `RebuildMode::ParitySync` sweep without reverting any
-    /// surviving syncing parity out of `ParitySlotState::Rebuilding`.
+    /// surviving syncing parity out of `ParitySlotState::Syncing`.
     ///
     /// Frees `RebuildBufs` and clears `self.rebuild` so subsequent operations
     /// (e.g. online `replace_disk_at_cursor` for a failed data disk) are not
     /// blocked after a transient `SyncParity` error, while keeping healthy
-    /// syncing parities in `Rebuilding` so they keep receiving live delta
+    /// syncing parities in `Syncing` so they keep receiving live delta
     /// writes and resume cleanly on next boot. No-op (returns `None`) if no
     /// `ParitySync` sweep is active.
     pub fn detach_parity_sync(&self) -> Option<RebuildReport> {
@@ -551,11 +553,11 @@ impl<D: BlockDev> ArrayCore<D> {
             .await;
         tok.ensure_current()?;
 
-        // Drop any parity that left `Rebuilding` while waiting on the lock.
+        // Drop any parity that left `Syncing` while waiting on the lock.
         let mut live_mask = 0u8;
         for (j, p) in self.parity.iter().enumerate() {
             let bit = 1u8 << j;
-            if (*active_mask & bit) != 0 && p.health() != DiskHealth::Rebuilding {
+            if (*active_mask & bit) != 0 && p.health() != DiskHealth::Syncing {
                 *active_mask &= !bit;
             }
             if (chunk_mask & bit) != 0 && (*active_mask & bit) != 0 {
@@ -591,7 +593,7 @@ impl<D: BlockDev> ArrayCore<D> {
             if (live_mask & bit) == 0 {
                 continue;
             }
-            if self.parity[j].health() != DiskHealth::Rebuilding {
+            if self.parity[j].health() != DiskHealth::Syncing {
                 *active_mask &= !bit;
                 continue;
             }
@@ -639,7 +641,7 @@ impl<D: BlockDev> ArrayCore<D> {
         Ok(())
     }
 
-    /// Flush and promote (`Rebuilding -> Healthy`) every active syncing parity
+    /// Flush and promote (`Syncing -> Healthy`) every active syncing parity
     /// slot whose cursor has reached `total` (`parity_cover`).
     async fn try_promote_finished_parities(
         &self,
@@ -655,7 +657,7 @@ impl<D: BlockDev> ArrayCore<D> {
             if (*active_mask & bit) == 0 {
                 continue;
             }
-            if self.parity[j].health() != DiskHealth::Rebuilding {
+            if self.parity[j].health() != DiskHealth::Syncing {
                 *active_mask &= !bit;
                 continue;
             }
@@ -683,7 +685,7 @@ impl<D: BlockDev> ArrayCore<D> {
             fold_parity_sync_results(results, self.parity.len(), active_mask, |j| {
                 // Re-check after flush await: an admin `fail` during flush
                 // must never be overwritten back to `Healthy`.
-                if self.parity[j].health() == DiskHealth::Rebuilding {
+                if self.parity[j].health() == DiskHealth::Syncing {
                     let promoted = self.parity[j].promote_rebuilding_to_healthy();
                     debug_assert!(promoted);
                     *any_promoted = true;
@@ -730,7 +732,7 @@ impl<D: BlockDev> ArrayCore<D> {
                 }
                 RebuildMode::ParitySync { active_mask, .. } => !(0..self.parity.len()).any(|j| {
                     (active_mask & (1u8 << j)) != 0
-                        && self.parity[j].health() == DiskHealth::Rebuilding
+                        && self.parity[j].health() == DiskHealth::Syncing
                 }),
             })
             .unwrap_or(false);
@@ -877,7 +879,7 @@ impl<D: BlockDev> ArrayCore<D> {
                 // Prune any parity that failed concurrently (e.g. live guest write or admin fail).
                 for (j, p) in self.parity.iter().enumerate() {
                     let bit = 1u8 << j;
-                    if (active_mask & bit) != 0 && p.health() != DiskHealth::Rebuilding {
+                    if (active_mask & bit) != 0 && p.health() != DiskHealth::Syncing {
                         active_mask &= !bit;
                     }
                 }
@@ -1080,7 +1082,7 @@ impl<D: BlockDev> ArrayCore<D> {
                 let mut max_end = 0u64;
                 for (j, &cj) in cursors.iter().enumerate().take(self.parity.len()) {
                     if (active_mask & (1u8 << j)) != 0
-                        && self.parity[j].health() == DiskHealth::Rebuilding
+                        && self.parity[j].health() == DiskHealth::Syncing
                     {
                         max_end = max_end.max(cj.min(rend));
                     }
@@ -1100,7 +1102,7 @@ impl<D: BlockDev> ArrayCore<D> {
                     let mut chunk_mask = 0u8;
                     for (j, &cj) in cursors.iter().enumerate().take(self.parity.len()) {
                         if (active_mask & (1u8 << j)) != 0
-                            && self.parity[j].health() == DiskHealth::Rebuilding
+                            && self.parity[j].health() == DiskHealth::Syncing
                             && off < cj
                         {
                             chunk_mask |= 1u8 << j;
@@ -1140,8 +1142,7 @@ impl<D: BlockDev> ArrayCore<D> {
         let results = {
             let mut futs = [const { None }; MAX_PARITY];
             for (j, dst) in futs.iter_mut().enumerate().take(self.parity.len()) {
-                if (active_mask & (1u8 << j)) != 0
-                    && self.parity[j].health() == DiskHealth::Rebuilding
+                if (active_mask & (1u8 << j)) != 0 && self.parity[j].health() == DiskHealth::Syncing
                 {
                     *dst = Some(self.parity[j].flush_rebuilding());
                 }

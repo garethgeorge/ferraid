@@ -109,7 +109,7 @@ pub struct RecoveryReport {
 
 fn recovery_progress(cursor: u64, total: u64, done: bool) -> Progress {
     Progress {
-        kind: OpKind::Recovery,
+        kind: OpKind::Resync,
         unit: OpUnit::Regions,
         cursor,
         total,
@@ -466,7 +466,10 @@ impl<D: BlockDev> ArrayCore<D> {
                         // to parity until promoted to Healthy.
                         shard.zero();
                     }
-                    DiskHealth::Absent | DiskHealth::Failed | DiskHealth::Rebuilding => {
+                    DiskHealth::Absent
+                    | DiskHealth::Failed
+                    | DiskHealth::Rebuilding
+                    | DiskHealth::Syncing => {
                         // Absent/Failed data disks hold no backing handle (parity
                         // is authoritative for degraded writes); Rebuilding data
                         // disks hold an unfilled/partially filled spare that must

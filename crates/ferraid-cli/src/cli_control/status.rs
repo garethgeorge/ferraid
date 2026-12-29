@@ -211,15 +211,10 @@ pub(super) fn build_pool_summary(kp: &KnownPool) -> PoolSummary {
             ArrayState::Healthy => (PoolHealthBadge::Ok, "healthy".to_string()),
             ArrayState::Degraded => (PoolHealthBadge::Warn, "degraded".to_string()),
             ArrayState::Rebuilding => (PoolHealthBadge::Run, "rebuilding".to_string()),
-            ArrayState::Recovering => (PoolHealthBadge::Run, "recovering".to_string()),
+            ArrayState::Resyncing => (PoolHealthBadge::Run, "resyncing".to_string()),
         };
         let note = if let Some(op) = st.ops.first() {
-            format!(
-                "{} {}% (pid {})",
-                op.kind().name(),
-                op.progress().pct(),
-                info.pid
-            )
+            format!("{} {}% (pid {})", op.kind().label(), op.pct(), info.pid)
         } else {
             format!("pid {}", info.pid)
         };

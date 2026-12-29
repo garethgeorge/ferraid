@@ -79,19 +79,17 @@ fn format_eta_ms(eta_ms: u64) -> String {
     }
 }
 
-/// Format a systemd `STATUS=` line describing live boot recovery progress at
+/// Format a systemd `STATUS=` line describing live boot resync progress at
 /// byte granularity (including `%`, throughput, and ETA when available).
 pub(super) fn format_recovery_sd_status(report: &RecoveryReport, rate: &WindowedRate) -> String {
     if report.total_bytes > 0 {
-        let done = report
-            .bytes_rewritten
-            .saturating_add(report.unrecoverable_bytes)
-            .min(report.total_bytes);
-        let pct = done.saturating_mul(100) / report.total_bytes;
+        let snap = LiveJobSnapshot::Resync(*report);
+        let (done, total) = snap.byte_progress(0);
+        let pct = snap.pct();
         let mut s = format!(
-            "recovering parity ({}/{}, {pct}%, {}/{} regions",
+            "resyncing parity ({}/{}, {pct}%, {}/{} regions",
             human_bytes(done),
-            human_bytes(report.total_bytes),
+            human_bytes(total),
             report.progress.cursor,
             report.progress.total
         );
@@ -105,16 +103,16 @@ pub(super) fn format_recovery_sd_status(report: &RecoveryReport, rate: &Windowed
         s
     } else if report.progress.total > 0 {
         format!(
-            "recovering dirty regions ({}/{})",
+            "resyncing dirty regions ({}/{})",
             report.progress.cursor, report.progress.total
         )
     } else {
-        "recovering parity (sizing dirty regions)".to_string()
+        "resyncing parity (sizing dirty regions)".to_string()
     }
 }
 
 /// Format the one-shot startup banner and initial systemd `STATUS=` string for
-/// an active boot recovery job.
+/// an active boot resync job.
 pub(super) fn format_recovery_start(
     report: &RecoveryReport,
     rate: &WindowedRate,
@@ -139,8 +137,8 @@ pub(super) fn format_recovery_start(
         "sizing the dirty-region work list".to_string()
     };
     let banner = format!(
-        "recovery started: {extent} — reporting progress \
-         (Ctrl-C stops cleanly; recovery resumes on the next start)"
+        "resync started: {extent} — reporting progress \
+         (Ctrl-C stops cleanly; resync resumes on the next start)"
     );
     (banner, format_recovery_sd_status(report, rate))
 }
@@ -161,28 +159,23 @@ impl RecoveryProgressTracker {
         region_size: u64,
     ) -> Option<RecoveryProgressTick> {
         let tick = match &op.snapshot {
-            LiveJobSnapshot::Recovery(r) if r.total_bytes > 0 => {
-                let done = r
-                    .bytes_rewritten
-                    .saturating_add(r.unrecoverable_bytes)
-                    .min(r.total_bytes);
+            LiveJobSnapshot::Resync(r) if r.total_bytes > 0 => {
+                let (done, total) = op.byte_progress(region_size);
                 RecoveryProgressTick::Progress {
                     unit_bytes: 1,
                     progress: Progress {
-                        kind: OpKind::Recovery,
+                        kind: OpKind::Resync,
                         unit: OpUnit::Bytes,
                         cursor: done,
-                        total: r.total_bytes,
+                        total,
                         done: r.progress.done,
                     },
                 }
             }
-            LiveJobSnapshot::Recovery(r) if r.progress.total > 0 => {
-                RecoveryProgressTick::Progress {
-                    unit_bytes: region_size,
-                    progress: r.progress,
-                }
-            }
+            LiveJobSnapshot::Resync(r) if r.progress.total > 0 => RecoveryProgressTick::Progress {
+                unit_bytes: region_size,
+                progress: r.progress,
+            },
             _ => return None,
         };
         if self.last_tick == Some(tick) {
@@ -809,15 +802,15 @@ impl PoolService {
         // 6. Start the coordinator-probing systemd watchdog thread (`ferraid-watchdog`).
         lifecycle.watchdog = watchdog_probe_interval()
             .map(|interval| WatchdogGuard::spawn(boot.handle.clone(), interval));
-        let _ = sd_notify_status(&format!("recovering pool '{array_name}'"));
+        let _ = sd_notify_status(&format!("resyncing pool '{array_name}'"));
 
         println!("control socket: {}", admin_sock.display());
         println!("monitor socket: {}", mon_sock.display());
         let mut last_sd_status: Option<String> = None;
         {
             let snap = boot.peek.snapshot();
-            if let Some(op) = snap.status.op(OpKind::Recovery)
-                && let LiveJobSnapshot::Recovery(ref r) = op.snapshot
+            if let Some(op) = snap.status.op(OpKind::Resync)
+                && let LiveJobSnapshot::Resync(ref r) = op.snapshot
                 && !r.progress.done
             {
                 let (banner, sd_status) = format_recovery_start(r, &op.rate);
@@ -827,7 +820,7 @@ impl PoolService {
             }
         }
 
-        // 7. Drive crash/initial parity recovery to completion BEFORE touching ublk,
+        // 7. Drive crash/initial parity resync to completion BEFORE touching ublk,
         //    waking immediately on `SIGINT`/`SIGTERM` or IPC `Stop` (`P2-K4`).
         let mut progress_tracker = RecoveryProgressTracker::default();
         let outcome = loop {
@@ -846,8 +839,8 @@ impl PoolService {
                 }
                 BootWaitEvent::Timeout => {
                     let snap = boot.peek.snapshot();
-                    if let Some(op) = snap.status.op(OpKind::Recovery) {
-                        if let LiveJobSnapshot::Recovery(ref r) = op.snapshot {
+                    if let Some(op) = snap.status.op(OpKind::Resync) {
+                        if let LiveJobSnapshot::Resync(ref r) = op.snapshot {
                             let sd_status = format_recovery_sd_status(r, &op.rate);
                             if last_sd_status.as_deref() != Some(sd_status.as_str()) {
                                 let _ = sd_notify_status(&sd_status);

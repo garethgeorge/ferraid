@@ -169,7 +169,8 @@ crate.
   cold-path `FileDev`, and shared deterministic `test_seed` helpers (`test-utils`).
 - `ferraid-proto` — wire protocol (`RpcRequest`/`RpcResponse`, `WireRequest`/
   `WireResponse`, `RpcErrorCode`), status snapshots (`JobTerminalState`,
-  `OpKind::Clear`, required `VdevStatus.dref`), and `DiskRef`-keyed telemetry
+  `OpKind::{Resync, SyncParity, Clear}`, `OpKind::ALL`, `label()`/`name()`,
+  `ArrayState::Resyncing`, `PlanImpact::OnlineParitySync`, required `VdevStatus.dref`), and `DiskRef`-keyed telemetry
   (`write_amp_x100`).
 - `ferraid-datapath` — Linux datapath & storage discovery: ublk passthrough and
   array targets with cold-path `ublk` late-attach (keeps `ublk/ramdisk.rs` async

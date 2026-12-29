@@ -324,7 +324,7 @@ impl Doc2PoolFixture {
                 ..
             }) = uds_rpc_sync(&sock, RpcRequest::Status)
                 && !info.vdevs.is_empty()
-                && info.status.last_job(OpKind::Recovery).is_some()
+                && info.status.last_job(OpKind::Resync).is_some()
             {
                 return Ok(info);
             }
@@ -352,7 +352,7 @@ impl Doc2PoolFixture {
                 ..
             }) = uds_rpc_sync(&sock, RpcRequest::Status)
                 && !info.vdevs.is_empty()
-                && info.status.last_job(OpKind::Recovery).is_some()
+                && info.status.last_job(OpKind::Resync).is_some()
             {
                 return Ok(info);
             }
@@ -950,7 +950,7 @@ fn conformance_ublk_user_recovery() -> Result<()> {
     // Dirty-region recovery MUST have completed before vdev reattach / END_USER_RECOVERY.
     let rec = st2
         .status
-        .last_job(OpKind::Recovery)
+        .last_job(OpKind::Resync)
         .ok_or_else(|| anyhow!("expected recovery outcome after restart"))?;
     ensure!(
         rec.ok()
@@ -1891,7 +1891,7 @@ fn conformance_systemd_unit() -> Result<()> {
         other => bail!("unexpected Status after READY=1: {other:?}"),
     };
     ensure!(
-        st1.status.last_job(OpKind::Recovery).is_some(),
+        st1.status.last_job(OpKind::Resync).is_some(),
         "READY=1 fired before dirty-region recovery completed"
     );
     let symlink_d0 = PathBuf::from(format!("/dev/disk/by-ferraid/{}/data-0", fx.pool_name));
@@ -2036,7 +2036,7 @@ fn conformance_systemd_watchdog_wedged_restart() -> Result<()> {
 }
 
 /// Stopping a `ferraid serve` systemd unit mid-recovery (`systemctl start --no-block`
-/// followed by `systemctl stop` while `ArrayState::Recovering`) exits cleanly
+/// followed by `systemctl stop` while `ArrayState::Resyncing`) exits cleanly
 /// with zero leaked `/dev/ublkb*` and lets the next start complete recovery.
 #[test]
 #[ignore]
@@ -2157,7 +2157,7 @@ fn conformance_stop_during_boot_recovery() -> Result<()> {
     cleanup_quiesced_in_run_dir(&run_dir);
     wait_devices_gone(&dev_ids, Duration::from_secs(15));
 
-    // Pace parity writes during recovery so `ArrayState::Recovering` is observable.
+    // Pace parity writes during recovery so `ArrayState::Resyncing` is observable.
     dm_p0.reload(&delay_p0)?;
     run_cmd_ok(Command::new("systemctl").args(["start", "--no-block", &unit_instance]))?;
 
@@ -2166,13 +2166,13 @@ fn conformance_stop_during_boot_recovery() -> Result<()> {
     loop {
         if let Ok(reply) = uds_rpc_sync(&admin_sock, RpcRequest::Status)
             && let RpcResponse::Status(s) = reply.resp
-            && (s.status.state == ArrayState::Recovering || s.status.op(OpKind::Recovery).is_some())
+            && (s.status.state == ArrayState::Resyncing || s.status.op(OpKind::Resync).is_some())
         {
             break;
         }
         ensure!(
             Instant::now() < rec_deadline,
-            "did not observe ArrayState::Recovering"
+            "did not observe ArrayState::Resyncing"
         );
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -2196,7 +2196,7 @@ fn conformance_stop_during_boot_recovery() -> Result<()> {
         RpcResponse::Status(s) => s,
         other => bail!("unexpected post-recovery Status: {other:?}"),
     };
-    ensure!(st_post.status.last_job(OpKind::Recovery).is_some());
+    ensure!(st_post.status.last_job(OpKind::Resync).is_some());
     assert_eq!(read_dev(&vdev0, 0, 4096)?, mark);
     ferraid_test::harness::scrub_assert_zero(&admin_sock, "stop-during-boot recovery")?;
     run_cmd_ok(Command::new("systemctl").args(["stop", &unit_instance]))?;
@@ -2410,7 +2410,7 @@ fn conformance_online_clear_grow_over_nonzero_parity_tail_and_late_attach() -> R
     ensure!(
         st_boot
             .status
-            .last_job(OpKind::Recovery)
+            .last_job(OpKind::Resync)
             .and_then(|j| j.recovery_report())
             .is_some_and(|r| r.was_clean),
         "growing with online Clearing must boot clean (0 blocking parity recovery)"
@@ -2553,7 +2553,7 @@ fn conformance_online_parity_add_sync_and_verify() -> Result<()> {
     ensure!(
         st_boot
             .status
-            .last_job(OpKind::Recovery)
+            .last_job(OpKind::Resync)
             .and_then(|j| j.recovery_report())
             .is_some_and(|r| r.was_clean),
         "adding --parity must boot clean (0 blocking boot recovery)"
@@ -2580,7 +2580,7 @@ fn conformance_online_parity_add_sync_and_verify() -> Result<()> {
             .filter(|m| m.role == MemberRole::Parity)
             .filter(|m| m.state == MemberState::Ok && m.health == DiskHealth::Healthy)
             .count();
-        if parities_ok == 2 && st.status.op(OpKind::Rebuild).is_none() {
+        if parities_ok == 2 && st.status.op(OpKind::SyncParity).is_none() {
             break;
         }
         ensure!(

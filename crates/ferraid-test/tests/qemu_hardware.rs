@@ -691,9 +691,9 @@ fn qemu_powercut_boot2_verify_and_mid_rebuild_yank() -> Result<()> {
     let info = rpc_status(&sock)?;
     let rec = info
         .status
-        .last_job(OpKind::Recovery)
+        .last_job(OpKind::Resync)
         .and_then(CompletedJob::recovery_report)
-        .context("boot 2 missing completed Recovery job")?;
+        .context("boot 2 missing completed Resync job")?;
     ensure!(
         !rec.was_clean && rec.progress.total > 0,
         "expected dirty boot-2 recovery (!was_clean && total > 0), got {rec:?}"

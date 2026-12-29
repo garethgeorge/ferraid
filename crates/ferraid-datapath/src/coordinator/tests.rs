@@ -102,17 +102,21 @@ fn stop_unclean(boot: CoordinatorBoot) {
     boot.join.join().unwrap().unwrap();
 }
 
-pub(super) fn wait_rebuild_done(handle: &CoordHandle) -> CompletedJob {
+fn wait_job_kind_done(handle: &CoordHandle, kind: OpKind) -> CompletedJob {
     for _ in 0..6000 {
         let st = handle.status().unwrap();
-        if st.op(OpKind::Rebuild).is_none()
-            && let Some(last) = st.last_job(OpKind::Rebuild)
+        if st.op(kind).is_none()
+            && let Some(last) = st.last_job(kind)
         {
             return last.clone();
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    panic!("rebuild did not finish in time");
+    panic!("{} did not finish in time", kind.name());
+}
+
+pub(super) fn wait_rebuild_done(handle: &CoordHandle) -> CompletedJob {
+    wait_job_kind_done(handle, OpKind::Rebuild)
 }
 
 pub(super) struct GptFixture {
@@ -1250,7 +1254,7 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
 
     assert!(matches!(
         boot.handle
-            .job_control_rpc(OpKind::Recovery, JobAction::Cancel)
+            .job_control_rpc(OpKind::Resync, JobAction::Cancel)
             .unwrap(),
         Err(CoordRpcError::Error {
             code: RpcErrorCode::InvalidRequest,
@@ -2407,7 +2411,7 @@ fn on_replace_preflight_failure_preserves_old_replica_in_config_manager() {
     };
     let lower = err_msg.to_ascii_lowercase();
     assert!(
-        !lower.contains("recovering")
+        !lower.contains("resyncing")
             && (lower.contains("xfs") || lower.contains("foreign") || lower.contains("signature")),
         "expected foreign filesystem/preflight rejection, got: {err_msg}"
     );
@@ -3298,8 +3302,8 @@ fn boot_recovery_sets_now_ticks_populates_parity_cover_and_reports_byte_progress
                 &st_run.jobs.recovery,
                 &st_run.shutdown_flag,
                 || {
-                    if let Some(op) = st_run.jobs.recovery.op_progress()
-                        && let LiveJobSnapshot::Recovery(r) = op.snapshot
+                    if let Some(op) = st_run.jobs.recovery.op_progress(st_run.boot.region_size)
+                        && let LiveJobSnapshot::Resync(r) = op.snapshot
                     {
                         seen_cb.borrow_mut().push(r);
                     }
@@ -3368,8 +3372,11 @@ fn boot_recovery_sets_now_ticks_populates_parity_cover_and_reports_byte_progress
                 &st_abort.jobs.recovery,
                 &st_abort.shutdown_flag,
                 || {
-                    if let Some(op) = st_abort.jobs.recovery.op_progress()
-                        && let LiveJobSnapshot::Recovery(r) = op.snapshot
+                    if let Some(op) = st_abort
+                        .jobs
+                        .recovery
+                        .op_progress(st_abort.boot.region_size)
+                        && let LiveJobSnapshot::Resync(r) = op.snapshot
                         && r.bytes_rewritten > 0
                     {
                         st_abort.shutdown_flag.set(true);
@@ -3424,7 +3431,7 @@ fn boot_recovery_sets_now_ticks_populates_parity_cover_and_reports_byte_progress
             config: boot_asm.config,
             members: RefCell::new(boot_asm.members),
             jobs: JobRegistry::new(boot_asm.boot_ctx.boot_id, region_size),
-            transitions: TransitionTracker::new(ArrayState::Recovering, 0, n_parity),
+            transitions: TransitionTracker::new(ArrayState::Resyncing, 0, n_parity),
             boot: boot_asm.boot_ctx,
             peek,
             dev_telemetry: boot_asm.dev_telemetry,
@@ -3841,10 +3848,10 @@ fn execute_rejects_post_offload_config_seqno_toctou_with_stale_plan() {
     state.jobs.finish_job(
         &state.jobs.recovery,
         state.jobs.recovery.complete(
-            JobOutcome::Recovery {
+            JobOutcome::Resync {
                 report: ferraid_core::array::RecoveryReport {
                     progress: ferraid_core::array::Progress {
-                        kind: OpKind::Recovery,
+                        kind: OpKind::Resync,
                         unit: ferraid_core::array::OpUnit::Regions,
                         cursor: 0,
                         total: 0,
@@ -3928,10 +3935,10 @@ fn complete_inprocess_recovery(state: &Rc<CoordState>) {
     state.jobs.finish_job(
         &state.jobs.recovery,
         state.jobs.recovery.complete(
-            JobOutcome::Recovery {
+            JobOutcome::Resync {
                 report: ferraid_core::array::RecoveryReport {
                     progress: ferraid_core::array::Progress {
-                        kind: OpKind::Recovery,
+                        kind: OpKind::Resync,
                         unit: ferraid_core::array::OpUnit::Regions,
                         cursor: 0,
                         total: 0,
@@ -4577,7 +4584,7 @@ fn sync_parity_parallel_qr_boots_clean_pauses_rejects_cancel_and_promotes_p2() {
     // Cancel MUST be rejected on online SyncParity (pause/resume-only).
     assert!(matches!(
         boot.handle
-            .job_control_rpc(OpKind::Rebuild, JobAction::Cancel)
+            .job_control_rpc(OpKind::SyncParity, JobAction::Cancel)
             .unwrap(),
         Err(CoordRpcError::Error {
             code: RpcErrorCode::InvalidRequest,
@@ -4585,35 +4592,48 @@ fn sync_parity_parallel_qr_boots_clean_pauses_rejects_cancel_and_promotes_p2() {
         })
     ));
 
+    // Concurrent `disk replace` while `SyncParity` is active must be rejected
+    // without touching active `SyncParity` checkpoints.
+    let replace_err = format!(
+        "{:#}",
+        boot.handle
+            .replace("data-0".into(), PathBuf::from("/nonexistent-spare"))
+            .unwrap_err()
+    );
+    assert!(
+        replace_err.contains("parity sync"),
+        "expected parity-sync mutual exclusion error, got: {replace_err}"
+    );
+
     // Pause -> verify paused=true -> Resume -> Pause -> graceful stop_unclean
     // persists 2 `SyncParity` entries with `clean_pause = true, cursor_bytes > 0`
     // -> reboot resumes & promotes!
     boot.handle
-        .job_control_rpc(OpKind::Rebuild, JobAction::Pause)
+        .job_control_rpc(OpKind::SyncParity, JobAction::Pause)
         .unwrap()
         .expect("Pause must succeed on SyncParity");
     assert!(
         boot.handle
             .status()
             .unwrap()
-            .op(OpKind::Rebuild)
+            .op(OpKind::SyncParity)
             .is_some_and(|op| op.paused),
         "paused SyncParity must surface paused=true in OpProgress"
     );
     boot.handle
-        .job_control_rpc(OpKind::Rebuild, JobAction::Resume)
+        .job_control_rpc(OpKind::SyncParity, JobAction::Resume)
         .unwrap()
         .expect("Resume must succeed on SyncParity");
     assert!(
         boot.handle
             .status()
             .unwrap()
-            .op(OpKind::Rebuild)
+            .op(OpKind::SyncParity)
             .is_some_and(|op| !op.paused),
         "resumed SyncParity must surface paused=false in OpProgress"
     );
     boot.handle
-        .job_control_rpc(OpKind::Rebuild, JobAction::Pause)
+        .job_control_rpc(OpKind::SyncParity, JobAction::Pause)
         .unwrap()
         .expect("second Pause must succeed on SyncParity");
     stop_unclean(boot);
@@ -4634,7 +4654,7 @@ fn sync_parity_parallel_qr_boots_clean_pauses_rejects_cancel_and_promotes_p2() {
     let boot2 = spawn_with_options(opts).unwrap();
     let outcome2 = boot2.waiter.wait().unwrap();
     assert!(outcome2.was_clean);
-    let rep = wait_rebuild_done(&boot2.handle);
+    let rep = wait_job_kind_done(&boot2.handle, OpKind::SyncParity);
     assert_eq!(rep.terminal, JobTerminalState::Succeeded, "rep={rep:?}");
     assert!(
         !cp_path.exists(),
@@ -4745,7 +4765,7 @@ fn rw_boot_flips_clean_pause_false_before_guest_io_and_corrupt_checkpoints_fallb
     let boot2 = spawn_with_options(opts).unwrap();
     let out2 = boot2.waiter.wait().unwrap();
     assert!(out2.was_clean);
-    let rep = wait_rebuild_done(&boot2.handle);
+    let rep = wait_job_kind_done(&boot2.handle, OpKind::SyncParity);
     assert_eq!(rep.terminal, JobTerminalState::Succeeded);
     assert!(!cp_path.exists());
 
@@ -4828,7 +4848,7 @@ fn sync_parity_absent_rw_degraded_fences_and_runtime_failure_persists_failed() {
 
         boot.handle.fail("parity-1".into()).unwrap();
         gate.release();
-        let rep = wait_rebuild_done(&boot.handle);
+        let rep = wait_job_kind_done(&boot.handle, OpKind::SyncParity);
         assert!(
             matches!(rep.terminal, JobTerminalState::Failed { .. }),
             "expected Failed terminal state when parity-1 failed mid-sync, got {rep:?}"
@@ -4920,7 +4940,7 @@ fn boot_with_resumable_rebuild_and_syncing_parity_completes_both_and_promotes_al
                 .members
                 .iter()
                 .all(|m| m.state == MemberState::Ok && m.health == DiskHealth::Healthy);
-        if all_ok_healthy && st.op(OpKind::Rebuild).is_none() && !cp_path.exists() {
+        if all_ok_healthy && st.op(OpKind::SyncParity).is_none() && !cp_path.exists() {
             break;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -5386,7 +5406,7 @@ fn clear_job_combined_multi_data_and_parity_chains_clear_into_sync_parity_and_pa
                 .all(|m| m.state == MemberState::Ok && m.health == DiskHealth::Healthy);
         if all_ok
             && st.op(OpKind::Clear).is_none()
-            && st.op(OpKind::Rebuild).is_none()
+            && st.op(OpKind::SyncParity).is_none()
             && !cp_path.exists()
         {
             break;

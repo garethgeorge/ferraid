@@ -136,27 +136,27 @@ pub fn format_event_kind(kind: &EventKind) -> String {
         }
         EventKind::JobStarted { op, disk, guid } => match disk {
             Some(d) => format!(
-                "{} of {} started",
-                op.name(),
+                "{}: {} started",
+                op.label(),
                 ferraid_core::meta::format_member_display_opt(d, *guid)
             ),
-            None => format!("{} started", op.name()),
+            None => format!("{} started", op.label()),
         },
         EventKind::JobPaused { op, disk, guid } => match disk {
             Some(d) => format!(
-                "{} of {} paused",
-                op.name(),
+                "{}: {} paused",
+                op.label(),
                 ferraid_core::meta::format_member_display_opt(d, *guid)
             ),
-            None => format!("{} paused", op.name()),
+            None => format!("{} paused", op.label()),
         },
         EventKind::JobResumed { op, disk, guid } => match disk {
             Some(d) => format!(
-                "{} of {} resumed",
-                op.name(),
+                "{}: {} resumed",
+                op.label(),
                 ferraid_core::meta::format_member_display_opt(d, *guid)
             ),
-            None => format!("{} resumed", op.name()),
+            None => format!("{} resumed", op.label()),
         },
         EventKind::JobFinished {
             op,
@@ -167,11 +167,11 @@ pub fn format_event_kind(kind: &EventKind) -> String {
         } => {
             let subj = match disk {
                 Some(d) => format!(
-                    "{} of {}",
-                    op.name(),
+                    "{}: {}",
+                    op.label(),
                     ferraid_core::meta::format_member_display_opt(d, *guid)
                 ),
-                None => op.name().to_string(),
+                None => op.label().to_string(),
             };
             match (error, *aborted) {
                 (Some(e), _) => format!("{subj} failed: {e}"),

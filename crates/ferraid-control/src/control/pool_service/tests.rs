@@ -2210,7 +2210,7 @@ fn recovery_banner_sd_status_and_dedup_byte_progress_tracker() {
 
     let make_report = |cursor: u64, total: u64, rewritten: u64, total_bytes: u64| RecoveryReport {
         progress: Progress {
-            kind: OpKind::Recovery,
+            kind: OpKind::Resync,
             unit: OpUnit::Regions,
             cursor,
             total,
@@ -2235,7 +2235,7 @@ fn recovery_banner_sd_status_and_dedup_byte_progress_tracker() {
     );
     assert_eq!(
         sd_single,
-        "recovering parity (0 B/400.0 MiB, 0%, 0/1 regions)"
+        "resyncing parity (0 B/400.0 MiB, 0%, 0/1 regions)"
     );
 
     let multi = make_report(0, 3, 0, 3 * (400 << 20));
@@ -2248,7 +2248,7 @@ fn recovery_banner_sd_status_and_dedup_byte_progress_tracker() {
     let sizing = make_report(0, 0, 0, 0);
     let (banner_sizing, sd_sizing) = format_recovery_start(&sizing, &WindowedRate::default());
     assert!(banner_sizing.contains("sizing the dirty-region work list"));
-    assert_eq!(sd_sizing, "recovering parity (sizing dirty regions)");
+    assert_eq!(sd_sizing, "resyncing parity (sizing dirty regions)");
 
     // 2. Systemd status includes live byte progress, %, throughput, and ETA.
     let mid = make_report(0, 1, 200 << 20, 400 << 20);
@@ -2259,7 +2259,7 @@ fn recovery_banner_sd_status_and_dedup_byte_progress_tracker() {
     let sd_mid = format_recovery_sd_status(&mid, &rate);
     assert_eq!(
         sd_mid,
-        "recovering parity (200.0 MiB/400.0 MiB, 50%, 0/1 regions, 120.0 MiB/s, ETA 2s)"
+        "resyncing parity (200.0 MiB/400.0 MiB, 50%, 0/1 regions, 120.0 MiB/s, ETA 2s)"
     );
 
     // 3. RecoveryProgressTracker emits byte-level ticks, skips 0/0 sizing,
@@ -2268,7 +2268,7 @@ fn recovery_banner_sd_status_and_dedup_byte_progress_tracker() {
     let wrap = |r: RecoveryReport| OpProgress {
         boot_id: 1,
         job_id: 1,
-        snapshot: LiveJobSnapshot::Recovery(r),
+        snapshot: LiveJobSnapshot::Resync(r),
         elapsed_ms: 1_000,
         rate: WindowedRate::default(),
         paused: false,
@@ -2285,7 +2285,7 @@ fn recovery_banner_sd_status_and_dedup_byte_progress_tracker() {
         RecoveryProgressTick::Progress {
             unit_bytes: 1,
             progress: Progress {
-                kind: OpKind::Recovery,
+                kind: OpKind::Resync,
                 unit: OpUnit::Bytes,
                 cursor: 8 << 20,
                 total: 400 << 20,
@@ -2309,7 +2309,7 @@ fn recovery_banner_sd_status_and_dedup_byte_progress_tracker() {
         RecoveryProgressTick::Progress {
             unit_bytes: 1,
             progress: Progress {
-                kind: OpKind::Recovery,
+                kind: OpKind::Resync,
                 unit: OpUnit::Bytes,
                 cursor: 16 << 20,
                 total: 400 << 20,
@@ -2329,7 +2329,7 @@ fn recovery_banner_sd_status_and_dedup_byte_progress_tracker() {
         RecoveryProgressTick::Progress {
             unit_bytes: 1 << 30,
             progress: Progress {
-                kind: OpKind::Recovery,
+                kind: OpKind::Resync,
                 unit: OpUnit::Regions,
                 cursor: 1,
                 total: 4,

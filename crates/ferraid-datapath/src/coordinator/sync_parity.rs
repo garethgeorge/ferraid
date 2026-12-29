@@ -9,7 +9,7 @@
 //!   multiple `Syncing` parities (`Q` + `R`) share a single data-read pass with
 //!   per-parity start cursors and concurrent `join_opt_array::<MAX_PARITY>`
 //!   writes and flushes.
-//! - Pause/resume-only online (`BackgroundJob::set_cancellable(false)`);
+//! - Pause/resume-only online (`BackgroundJob::new_pause_only`);
 //!   operators abandon an unwanted syncing parity via offline `ferraid disk remove`.
 //! - Checkpoints to `<intent_dir>/<pool_id>/checkpoints.state` at
 //!   `rebuild_checkpoint_bytes` / `rebuild_checkpoint_interval` (flushing
@@ -56,7 +56,6 @@ struct SyncParityJob {
     checkpoints_file: PathBuf,
     total_bytes: u64,
     disk_label: String,
-    primary_dev_path: String,
     primary_dref: DiskRef,
     primary_guid: ferraid_core::meta::Guid,
     initial_min_cursor: u64,
@@ -79,7 +78,6 @@ impl SyncParityJob {
             .map(|t| t.label.as_str())
             .collect::<Vec<_>>()
             .join(",");
-        let primary_dev_path = targets[0].dev_path.clone();
         let primary_dref = targets[0].dref;
         let primary_guid = targets[0].part_uuid.as_guid();
         let initial_min_cursor = targets
@@ -104,7 +102,6 @@ impl SyncParityJob {
             checkpoints_file,
             total_bytes,
             disk_label,
-            primary_dev_path,
             primary_dref,
             primary_guid,
             initial_min_cursor,
@@ -119,7 +116,7 @@ impl SyncParityJob {
         RebuildReport {
             target: self.primary_dref,
             progress: Progress {
-                kind: OpKind::Rebuild,
+                kind: OpKind::SyncParity,
                 unit: OpUnit::Bytes,
                 cursor: self.initial_min_cursor,
                 total: self.total_bytes,
@@ -261,7 +258,7 @@ impl SyncParityJob {
         self.state.publish_snapshot();
     }
 
-    /// Reconcile any target parity that has transitioned out of `Rebuilding`
+    /// Reconcile any target parity that has transitioned out of `Syncing`
     /// (either promoted to `Healthy` or fatally marked `Failed`).
     async fn reconcile_target_transitions(&self) {
         let health = self.state.core.health();
@@ -278,7 +275,10 @@ impl SyncParityJob {
             match h {
                 DiskHealth::Healthy => self.promote_target(idx).await,
                 DiskHealth::Failed | DiskHealth::Absent => self.persist_failed_target(idx).await,
-                DiskHealth::Rebuilding | DiskHealth::Clearing | DiskHealth::ClearingFailed => {}
+                DiskHealth::Syncing
+                | DiskHealth::Rebuilding
+                | DiskHealth::Clearing
+                | DiskHealth::ClearingFailed => {}
             }
         }
     }
@@ -380,7 +380,7 @@ impl SyncParityJob {
         );
         let pacer = self.state.job_pacer();
         drive_step_job_with_hook(
-            &self.state.jobs.rebuild,
+            &self.state.jobs.sync_parity,
             &self.state.shutdown_flag,
             Some(&pacer),
             |step_bytes| {
@@ -396,12 +396,15 @@ impl SyncParityJob {
                 }
             },
             || None,
-            |r| LiveJobSnapshot::Rebuild(*r),
+            |r| LiveJobSnapshot::SyncParity(*r),
             |r| r.progress.done,
             |r| {
                 let cursor = r.progress.cursor;
-                let action =
-                    cadence.evaluate(cursor, &self.state.jobs.rebuild, &self.state.shutdown_flag);
+                let action = cadence.evaluate(
+                    cursor,
+                    &self.state.jobs.sync_parity,
+                    &self.state.shutdown_flag,
+                );
                 let cadence = &cadence;
                 async move {
                     self.reconcile_target_transitions().await;
@@ -513,16 +516,15 @@ impl SyncParityJob {
             }
         };
 
-        let completed = self.state.jobs.rebuild.complete(
-            JobOutcome::Rebuild {
-                disk: self.disk_label.clone(),
-                guid: Some(self.primary_guid),
-                dev_path: self.primary_dev_path.clone(),
+        let completed = self.state.jobs.sync_parity.complete(
+            JobOutcome::SyncParity {
+                disks: self.disk_label.clone(),
                 report,
             },
             terminal,
         );
-        self.state.finish_job(&self.state.jobs.rebuild, completed);
+        self.state
+            .finish_job(&self.state.jobs.sync_parity, completed);
     }
 }
 
@@ -530,7 +532,11 @@ impl CoordState {
     /// Launch any boot-queued `SyncParity` targets that deferred while a
     /// checkpointed `ReplaceJob` (`Rebuild*`) was running.
     pub(super) fn maybe_start_pending_sync_parity(self: &Rc<Self>) {
-        if self.boot.read_only || self.shutdown_flag.get() || self.jobs.rebuild.running() {
+        if self.boot.read_only
+            || self.shutdown_flag.get()
+            || self.jobs.rebuild.running()
+            || self.jobs.sync_parity.running()
+        {
             return;
         }
         let queued = std::mem::take(&mut *self.pending_sync_parity.borrow_mut());
@@ -542,12 +548,12 @@ impl CoordState {
         let active: Vec<SyncParityTargetPlan> = queued
             .into_iter()
             .filter_map(|mut t| {
-                let live_rebuilding = health
+                let live_syncing = health
                     .iter()
                     .find(|&&(d, _)| d == t.dref)
-                    .is_some_and(|&(_, h)| h == DiskHealth::Rebuilding);
+                    .is_some_and(|&(_, h)| h == DiskHealth::Syncing);
                 let cfg_m = doc.member(t.part_uuid)?;
-                if live_rebuilding && cfg_m.state == MemberState::Syncing {
+                if live_syncing && cfg_m.state == MemberState::Syncing {
                     t.parity_epoch = cfg_m.parity_epoch();
                     Some(t)
                 } else {
@@ -561,42 +567,41 @@ impl CoordState {
     }
 
     /// Auto-launch background online single-pass parallel parity sync for all
-    /// present `MemberState::Syncing` parity slots (`ParitySlotState::Rebuilding`).
+    /// present `MemberState::Syncing` parity slots (`ParitySlotState::Syncing`).
     pub(super) fn start_sync_parity(self: &Rc<Self>, targets: Vec<SyncParityTargetPlan>) {
         if self.boot.read_only || self.shutdown_flag.get() || targets.is_empty() {
             return;
         }
-        if self.jobs.try_begin(&self.jobs.rebuild).is_none() {
+        if self.jobs.rebuild.running() || self.jobs.try_begin(&self.jobs.sync_parity).is_none() {
             log::warn!("skipping boot parity sync: another rebuild/sync job is already running");
             return;
         }
-        self.jobs.rebuild.set_cancellable(false);
 
         let core_targets: Vec<(usize, u64)> = targets
             .iter()
             .map(|t| (t.parity_idx, t.start_bytes))
             .collect();
         if let Err(e) = self.core.start_parity_sync_at_cursor(&core_targets) {
-            self.jobs.rebuild.abort();
+            self.jobs.sync_parity.abort();
             log::error!("could not initialize online parity sync: {e}");
             return;
         }
 
         let job = SyncParityJob::new(Rc::clone(self), targets);
         self.jobs
-            .rebuild
+            .sync_parity
             .set_target_disk(job.disk_label.clone(), job.primary_guid);
         self.jobs
-            .rebuild
-            .publish_snapshot(LiveJobSnapshot::Rebuild(job.initial_report()));
+            .sync_parity
+            .publish_snapshot(LiveJobSnapshot::SyncParity(job.initial_report()));
         self.sync_array_state();
         self.publish_snapshot();
         self.peek.emit_event(
             Severity::Info,
             EventKind::JobStarted {
-                op: OpKind::Rebuild,
+                op: OpKind::SyncParity,
                 disk: Some(job.disk_label.clone()),
-                guid: Some(job.primary_guid),
+                guid: (job.targets.len() == 1).then_some(job.primary_guid),
             },
         );
         log::info!(

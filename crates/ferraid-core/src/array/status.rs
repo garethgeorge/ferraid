@@ -10,9 +10,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OpKind {
-    /// Boot-time crash recovery / initial or post-grow parity resync.
-    Recovery,
-    /// Refilling a replaced member from the survivors.
+    /// Boot-time dirty-region parity resync (fresh pool, crash, or post-remove).
+    Resync,
+    /// Refilling a replaced/reattached failed member from the survivors.
     Rebuild,
     /// Codeword-consistency sweep (rewrites parity from data on mismatch).
     Scrub,
@@ -23,33 +23,61 @@ pub enum OpKind {
     /// Online background zeroing of newly added `Clearing` data disk(s) and
     /// any expanded parity tail.
     Clear,
+    /// Online single-pass parity sync for newly added `Syncing` parity disk(s).
+    SyncParity,
 }
 
 impl OpKind {
     /// Total number of [`OpKind`] variants (for fixed-size `[T; OpKind::COUNT]` tables).
-    pub const COUNT: usize = 6;
+    pub const COUNT: usize = 7;
+
+    /// All [`OpKind`] variants in canonical index order.
+    pub const ALL: [OpKind; Self::COUNT] = [
+        OpKind::Resync,
+        OpKind::Rebuild,
+        OpKind::Scrub,
+        OpKind::Verify,
+        OpKind::IdleClear,
+        OpKind::Clear,
+        OpKind::SyncParity,
+    ];
 
     /// Zero-based slot index in `0..Self::COUNT` for fixed-size tables.
     pub const fn index(self) -> usize {
         match self {
-            OpKind::Recovery => 0,
+            OpKind::Resync => 0,
             OpKind::Rebuild => 1,
             OpKind::Scrub => 2,
             OpKind::Verify => 3,
             OpKind::IdleClear => 4,
             OpKind::Clear => 5,
+            OpKind::SyncParity => 6,
         }
     }
 
-    /// Human-readable lowercase name (`"recovery"`, `"rebuild"`, ...).
+    /// Short lowercase CLI / machine token (`"resync"`, `"rebuild"`, `"sync"`, ...).
     pub fn name(&self) -> &'static str {
         match self {
-            OpKind::Recovery => "recovery",
+            OpKind::Resync => "resync",
             OpKind::Rebuild => "rebuild",
             OpKind::Scrub => "scrub",
             OpKind::Verify => "verify",
             OpKind::IdleClear => "idle-clear",
             OpKind::Clear => "clear",
+            OpKind::SyncParity => "sync",
+        }
+    }
+
+    /// Short human-readable UI phrase (`"resync dirty parity"`, `"sync new parity"`, ...).
+    pub const fn label(&self) -> &'static str {
+        match self {
+            OpKind::Resync => "resync dirty parity",
+            OpKind::Rebuild => "rebuild failed disk",
+            OpKind::Scrub => "scrub parity",
+            OpKind::Verify => "verify parity",
+            OpKind::IdleClear => "settle intent log",
+            OpKind::Clear => "clear new disk",
+            OpKind::SyncParity => "sync new parity",
         }
     }
 }
@@ -173,17 +201,9 @@ mod tests {
 
     #[test]
     fn op_kind_index_covers_zero_to_count_uniquely() {
-        let all = [
-            OpKind::Recovery,
-            OpKind::Rebuild,
-            OpKind::Scrub,
-            OpKind::Verify,
-            OpKind::IdleClear,
-            OpKind::Clear,
-        ];
-        assert_eq!(all.len(), OpKind::COUNT);
+        assert_eq!(OpKind::ALL.len(), OpKind::COUNT);
         let mut seen = [false; OpKind::COUNT];
-        for (expected, kind) in all.into_iter().enumerate() {
+        for (expected, kind) in OpKind::ALL.into_iter().enumerate() {
             assert_eq!(kind.index(), expected);
             assert!(!seen[kind.index()]);
             seen[kind.index()] = true;

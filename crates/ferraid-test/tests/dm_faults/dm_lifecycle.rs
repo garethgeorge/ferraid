@@ -204,14 +204,14 @@ const REC_USABLE: u64 = 1 << 30; // 1 GiB
 const REC_MARK_OFF: u64 = 8 * 1024 * 1024; // 8 MiB (4 KiB-aligned, region 0)
 const REC_MARK_LEN: usize = 256 * 1024; // 256 KiB
 
-/// Poll until a parity resync is genuinely in flight (`state == "recovering"`
+/// Poll until a parity resync is genuinely in flight (`state == "resyncing"`
 /// with the recovery op's cursor past 0) — the window in which a `kill -9` or
 /// `stop` lands mid-recovery.
 fn wait_recovering(sock: &Path, timeout: Duration) -> Result<()> {
     wait_status(sock, "recovery in flight", timeout, |i| {
-        i.status.state == ArrayState::Recovering
+        i.status.state == ArrayState::Resyncing
             && i.status
-                .op(OpKind::Recovery)
+                .op(OpKind::Resync)
                 .is_some_and(|o| o.progress().cursor > 0)
     })
     .map(|_| ())
@@ -391,7 +391,7 @@ fn dm_kill9_during_initial_recovery() {
     let info = rpc_status(&socket).expect("status #3");
     let rec = info
         .status
-        .last_job(OpKind::Recovery)
+        .last_job(OpKind::Resync)
         .and_then(|j| j.recovery_report())
         .expect("a completed recovery must be recorded");
     assert!(!rec.was_clean, "post-kill recovery is not clean");
@@ -577,7 +577,7 @@ fn dm_clear_idle_ticker() {
     let info = rpc_status(&socket).expect("status #2");
     let rec = info
         .status
-        .last_job(OpKind::Recovery)
+        .last_job(OpKind::Resync)
         .and_then(|j| j.recovery_report())
         .expect("a completed recovery must be recorded");
     assert_eq!(

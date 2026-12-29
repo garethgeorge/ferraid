@@ -151,7 +151,7 @@ impl CoordState {
 
     pub(super) fn on_settle(self: &Rc<Self>, done: mpsc::Sender<Result<(), String>>) {
         if self.jobs.recovery.running() {
-            let _ = done.send(Err("array is recovering".into()));
+            let _ = done.send(Err("array is resyncing".into()));
             return;
         }
         if self.boot.read_only {

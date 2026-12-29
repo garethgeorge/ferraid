@@ -281,6 +281,10 @@ pub enum DiskHealth {
     /// disk is `replace`d with a new device, or returned and `reattach`ed.
     Absent,
     Rebuilding,
+    /// Newly added parity disk being populated online via single-pass
+    /// `SyncParity`; accepts live parity writes and intent marks, never read
+    /// for reconstruction until promoted to `Healthy`.
+    Syncing,
     /// Newly added data disk being zeroed online; contributes implicit `0` to
     /// parity and is withheld from guest ublk exposure until promoted to
     /// `Healthy`.
@@ -299,6 +303,7 @@ impl DiskHealth {
             DiskHealth::Failed => "failed",
             DiskHealth::Absent => "absent",
             DiskHealth::Rebuilding => "rebuilding",
+            DiskHealth::Syncing => "syncing",
             DiskHealth::Clearing => "clearing",
             DiskHealth::ClearingFailed => "clearing_failed",
         }
@@ -508,7 +513,7 @@ pub enum ParityMemberInit<D: BlockDev> {
         intent: IntentLog<D>,
     },
     /// Newly added parity disk (`MemberState::Syncing`) being populated online
-    /// from ground-truth data (starts in [`DiskHealth::Rebuilding`] with
+    /// from ground-truth data (starts in [`DiskHealth::Syncing`] with
     /// `metrics.failed == 0` and `install_gen == 0`; accepts live parity writes
     /// and intent marks, but is never read for reconstruction until promoted).
     Syncing {
@@ -821,7 +826,7 @@ impl<D: BlockDev> ArrayCore<D> {
                         ParityDiskManager::new_healthy(id, kind, dev, intent)
                     }
                     ParityMemberInit::Syncing { kind, dev, intent } => {
-                        ParityDiskManager::new_rebuilding(id, kind, dev, intent)
+                        ParityDiskManager::new_syncing(id, kind, dev, intent)
                     }
                     ParityMemberInit::Failed {
                         kind,

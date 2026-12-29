@@ -309,7 +309,7 @@ fn events_long_poll_over_ipc_wakes_immediately_when_verify_and_scrub_finish() {
     opts.scan = fx.scan();
     let boot = spawn_with_options(opts).unwrap();
     boot.waiter.wait().unwrap();
-    let _ = wait_job_done(&boot.handle, OpKind::Recovery);
+    let _ = wait_job_done(&boot.handle, OpKind::Resync);
 
     let sock_dir = ShortSockDir::new("evpoll");
     let server = ipc::serve(

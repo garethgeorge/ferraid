@@ -249,10 +249,10 @@ fn status_outcome_flags_warnings_idle_clear_and_unrecoverable_bytes() {
     with_unrec.recent_jobs.push(CompletedJob {
         boot_id: 1,
         job_id: 1,
-        outcome: JobOutcome::Recovery {
+        outcome: JobOutcome::Resync {
             report: ferraid_core::array::RecoveryReport {
                 progress: Progress {
-                    kind: OpKind::Recovery,
+                    kind: OpKind::Resync,
                     unit: OpUnit::Regions,
                     cursor: 1,
                     total: 1,
@@ -943,7 +943,7 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
         (ArrayState::Degraded, true, "degraded"),
         (ArrayState::Rebuilding, true, "rebuilding (degraded)"),
         (ArrayState::Rebuilding, false, "rebuilding"),
-        (ArrayState::Recovering, false, "recovering"),
+        (ArrayState::Resyncing, false, "resyncing"),
     ] {
         let mut st = base_status();
         st.state = state;
@@ -957,9 +957,9 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
         st.ops.push(OpProgress {
             boot_id: 1,
             job_id: 1,
-            snapshot: LiveJobSnapshot::Recovery(RecoveryReport {
+            snapshot: LiveJobSnapshot::Resync(RecoveryReport {
                 progress: Progress {
-                    kind: OpKind::Recovery,
+                    kind: OpKind::Resync,
                     unit: OpUnit::Regions,
                     cursor: 2,
                     total: 8,
@@ -1117,10 +1117,10 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
         CompletedJob {
             boot_id: 1,
             job_id: 1,
-            outcome: JobOutcome::Recovery {
+            outcome: JobOutcome::Resync {
                 report: RecoveryReport {
                     progress: Progress {
-                        kind: OpKind::Recovery,
+                        kind: OpKind::Resync,
                         unit: OpUnit::Regions,
                         cursor: 2,
                         total: 4,
@@ -1141,10 +1141,10 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
         CompletedJob {
             boot_id: 1,
             job_id: 2,
-            outcome: JobOutcome::Recovery {
+            outcome: JobOutcome::Resync {
                 report: RecoveryReport {
                     progress: Progress {
-                        kind: OpKind::Recovery,
+                        kind: OpKind::Resync,
                         unit: OpUnit::Regions,
                         cursor: 0,
                         total: 0,
@@ -1163,10 +1163,10 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
         CompletedJob {
             boot_id: 1,
             job_id: 3,
-            outcome: JobOutcome::Recovery {
+            outcome: JobOutcome::Resync {
                 report: RecoveryReport {
                     progress: Progress {
-                        kind: OpKind::Recovery,
+                        kind: OpKind::Resync,
                         unit: OpUnit::Regions,
                         cursor: 4,
                         total: 4,
@@ -1380,7 +1380,7 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
         "re-run replace with a fresh device",
         "(not mounted)",
         "/mnt/a_ro",
-        "intent-settle  FAILED",
+        "settle intent log   FAILED",
         "idle boom",
         "rb boom",
         "rec boom",
@@ -1573,10 +1573,10 @@ fn status_retired_vs_active_errors_badge_warnings_and_exit_codes() {
         CompletedJob {
             boot_id: 1,
             job_id: 1,
-            outcome: JobOutcome::Recovery {
+            outcome: JobOutcome::Resync {
                 report: RecoveryReport {
                     progress: Progress {
-                        kind: OpKind::Recovery,
+                        kind: OpKind::Resync,
                         unit: OpUnit::Regions,
                         cursor: 1,
                         total: 1,
@@ -1659,11 +1659,11 @@ fn status_retired_vs_active_errors_badge_warnings_and_exit_codes() {
         "intent degraded on parity-0: EIO",
         "intent degraded on parity-1",
         "data-0 marked failed in config (live health: healthy)",
-        "last verify found 2 B mismatched",
-        "last recovery left 4 B unrecoverable",
-        "last intent-settle failed: intent flush EIO",
-        "last scrub cancelled before completion",
-        "last rebuild encountered 2 survivor read error(s)",
+        "last verify parity found 2 B mismatched",
+        "last resync dirty parity left 4 B unrecoverable",
+        "last settle intent log failed: intent flush EIO",
+        "last scrub parity cancelled before completion",
+        "last rebuild failed disk encountered 2 survivor read error(s)",
     ] {
         assert!(
             multi_plain.contains(needle),
@@ -1882,7 +1882,7 @@ fn format_event_kind_and_rebuild_render_member_display_and_legacy_json() {
             disk: Some("data-1".into()),
             guid: Some(guid),
         }),
-        "rebuild of data-1 (56bd782a408e) started"
+        "rebuild failed disk: data-1 (56bd782a408e) started"
     );
     assert_eq!(
         format_event_kind(&EventKind::JobPaused {
@@ -1890,7 +1890,7 @@ fn format_event_kind_and_rebuild_render_member_display_and_legacy_json() {
             disk: Some("data-1".into()),
             guid: Some(guid),
         }),
-        "rebuild of data-1 (56bd782a408e) paused"
+        "rebuild failed disk: data-1 (56bd782a408e) paused"
     );
     assert_eq!(
         format_event_kind(&EventKind::JobResumed {
@@ -1898,7 +1898,7 @@ fn format_event_kind_and_rebuild_render_member_display_and_legacy_json() {
             disk: Some("data-1".into()),
             guid: Some(guid),
         }),
-        "rebuild of data-1 (56bd782a408e) resumed"
+        "rebuild failed disk: data-1 (56bd782a408e) resumed"
     );
     assert_eq!(
         format_event_kind(&EventKind::JobFinished {
@@ -1908,7 +1908,7 @@ fn format_event_kind_and_rebuild_render_member_display_and_legacy_json() {
             error: None,
             aborted: false,
         }),
-        "rebuild of data-1 (56bd782a408e) completed"
+        "rebuild failed disk: data-1 (56bd782a408e) completed"
     );
     assert_eq!(
         format_event_kind(&EventKind::JobFinished {
@@ -1918,7 +1918,7 @@ fn format_event_kind_and_rebuild_render_member_display_and_legacy_json() {
             error: None,
             aborted: true,
         }),
-        "rebuild of data-1 (56bd782a408e) cancelled"
+        "rebuild failed disk: data-1 (56bd782a408e) cancelled"
     );
     assert_eq!(
         format_event_kind(&EventKind::JobFinished {
@@ -1928,13 +1928,13 @@ fn format_event_kind_and_rebuild_render_member_display_and_legacy_json() {
             error: Some("boom".into()),
             aborted: false,
         }),
-        "rebuild of data-1 (56bd782a408e) failed: boom"
+        "rebuild failed disk: data-1 (56bd782a408e) failed: boom"
     );
 
     // Backwards-compatible legacy JSON without optional disk/guid fields.
     let legacy_started: EventKind =
         serde_json::from_str(r#"{"type":"job_started","op":"scrub"}"#).unwrap();
-    assert_eq!(format_event_kind(&legacy_started), "scrub started");
+    assert_eq!(format_event_kind(&legacy_started), "scrub parity started");
     let legacy_failed: EventKind = serde_json::from_str(
         r#"{"type":"disk_failed","disk":"data-0","reason":"admin_fail","error":null}"#,
     )
@@ -1979,7 +1979,7 @@ fn format_event_kind_and_rebuild_render_member_display_and_legacy_json() {
     let info = wrap_info(st);
     let (plain, _) = format_status_styled(&info, Path::new("/run/ferraid/s"), RenderStyle::PLAIN);
     assert!(
-        plain.contains("rebuild   data-1 (56bd782a408e) onto /dev/spare"),
+        plain.contains("rebuild failed disk data-1 (56bd782a408e) onto /dev/spare"),
         "expected member display in RECENT OPS:\n{plain}"
     );
     assert!(
@@ -2063,7 +2063,7 @@ fn format_status_renders_clearing_clearing_failed_withheld_volumes_and_clear_job
         "expected withheld clearing volume note:\n{plain}"
     );
     assert!(
-        plain.contains("clear     data-2 -- ok: 1.0 GiB (1 promoted) in 1.5s"),
+        plain.contains("clear new disk      data-2 -- ok: 1.0 GiB (1 promoted) in 1.5s"),
         "expected completed clear line:\n{plain}"
     );
 }

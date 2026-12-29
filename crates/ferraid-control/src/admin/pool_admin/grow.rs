@@ -383,8 +383,14 @@ fn plan_add(
         }
     }
     match parity_resync_kind {
-        AddParityResyncKind::Full | AddParityResyncKind::NewParityOnly => {
+        AddParityResyncKind::Full => {
             impacts.push(PlanImpact::FullParityResync {
+                bytes: parity_cover,
+            });
+        }
+        AddParityResyncKind::NewParityOnly => {
+            impacts.push(PlanImpact::OnlineParitySync {
+                parity_disks: n_new_parity,
                 bytes: parity_cover,
             });
         }

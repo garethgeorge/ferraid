@@ -461,7 +461,7 @@ pub enum ParitySlotSpec {
         intent_regions: Option<u64>,
     },
     /// Newly added `MemberState::Syncing` parity disk: starts in
-    /// `ParitySlotState::Rebuilding` with an all-dirty intent log and is
+    /// `ParitySlotState::Syncing` with an all-dirty intent log and is
     /// excluded from `healthy_dirty_region_union()` and reconstruction reads
     /// until promoted.
     Syncing {

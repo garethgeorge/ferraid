@@ -621,8 +621,8 @@ fn run_log_writes_crash_suite(use_4kn: bool, modes: &[CrashMode]) -> Result<()> 
         let info = rpc_status(&sock)?;
         let rec_job = info
             .status
-            .last_job(OpKind::Recovery)
-            .with_context(|| format!("replay {mode:?}: expected completed Recovery job"))?;
+            .last_job(OpKind::Resync)
+            .with_context(|| format!("replay {mode:?}: expected completed Resync job"))?;
         ensure!(
             rec_job.ok(),
             "replay {mode:?}: Recovery job did not succeed: {rec_job:?}"

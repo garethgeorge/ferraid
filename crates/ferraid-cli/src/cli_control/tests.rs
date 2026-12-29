@@ -767,7 +767,7 @@ fn cmd_events_follow_long_poll_plain_json_boot_reset_and_eof() {
             EventsReply {
                 // Client resets cursor=None and fetches boot_id=2 events from start.
                 events: vec![
-                    sample_event(1, 2, OpKind::Recovery),
+                    sample_event(1, 2, OpKind::Resync),
                     sample_event(2, 2, OpKind::Rebuild),
                 ],
                 latest_seq: 2,
@@ -1185,10 +1185,10 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
     let mk_recovery = |terminal: JobTerminalState, unrecoverable_bytes: u64| CompletedJob {
         boot_id: 1,
         job_id: 5,
-        outcome: JobOutcome::Recovery {
+        outcome: JobOutcome::Resync {
             report: ferraid_core::array::RecoveryReport {
                 progress: Progress {
-                    kind: OpKind::Recovery,
+                    kind: OpKind::Resync,
                     unit: OpUnit::Regions,
                     cursor: 2,
                     total: 2,
@@ -1446,10 +1446,10 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
     *recent_slot.lock().unwrap() = Some(CompletedJob {
         boot_id: 1,
         job_id: 2,
-        outcome: JobOutcome::Recovery {
+        outcome: JobOutcome::Resync {
             report: ferraid_core::array::RecoveryReport {
                 progress: Progress {
-                    kind: OpKind::Recovery,
+                    kind: OpKind::Resync,
                     unit: OpUnit::Regions,
                     cursor: 1,
                     total: 1,

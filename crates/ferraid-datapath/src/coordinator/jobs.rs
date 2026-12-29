@@ -268,10 +268,8 @@ pub(crate) struct BackgroundJob {
     boot_id: u64,
     job_id: Cell<u64>,
     running: Cell<bool>,
-    default_cancellable: bool,
-    cancellable: Cell<bool>,
-    pauseable: Cell<bool>,
-    unit_bytes: Cell<u64>,
+    cancellable: bool,
+    pauseable: bool,
     snapshot: RefCell<Option<LiveJobSnapshot>>,
     target_disk: RefCell<Option<(String, ferraid_core::meta::Guid)>>,
     cancelled: Cell<bool>,
@@ -445,14 +443,12 @@ impl TestRebuildGate {
 }
 
 impl BackgroundJob {
-    #[allow(clippy::too_many_arguments)]
     fn new_with(
         boot_id: u64,
         job_id: u64,
         running: bool,
         snapshot: Option<LiveJobSnapshot>,
         started: Option<Instant>,
-        unit_bytes: u64,
         cancellable: bool,
         pauseable: bool,
     ) -> Self {
@@ -460,10 +456,8 @@ impl BackgroundJob {
             boot_id,
             job_id: Cell::new(job_id),
             running: Cell::new(running),
-            default_cancellable: cancellable,
-            cancellable: Cell::new(cancellable),
-            pauseable: Cell::new(pauseable),
-            unit_bytes: Cell::new(unit_bytes),
+            cancellable,
+            pauseable,
             snapshot: RefCell::new(snapshot),
             target_disk: RefCell::new(None),
             cancelled: Cell::new(false),
@@ -496,30 +490,20 @@ impl BackgroundJob {
         gate.wait_for_step(self, shutdown, &doorbell).await;
     }
 
-    pub(crate) fn new(boot_id: u64, unit_bytes: u64, cancellable: bool) -> Self {
-        Self::new_with(
-            boot_id,
-            0,
-            false,
-            None,
-            None,
-            unit_bytes,
-            cancellable,
-            cancellable,
-        )
+    pub(crate) fn new(boot_id: u64, cancellable: bool) -> Self {
+        Self::new_with(boot_id, 0, false, None, None, cancellable, cancellable)
     }
 
-    /// A pauseable/resumable job that is non-cancellable online (e.g. `Clear`).
-    pub(crate) fn new_pause_only(boot_id: u64, unit_bytes: u64) -> Self {
-        Self::new_with(boot_id, 0, false, None, None, unit_bytes, false, true)
+    /// A pauseable/resumable job that is non-cancellable online (e.g. `Clear`, `SyncParity`).
+    pub(crate) fn new_pause_only(boot_id: u64) -> Self {
+        Self::new_with(boot_id, 0, false, None, None, false, true)
     }
 
-    /// A job born already running (boot recovery driver).
+    /// A job born already running (boot resync driver).
     pub(crate) fn new_running(
         boot_id: u64,
         job_id: u64,
         initial: LiveJobSnapshot,
-        unit_bytes: u64,
         cancellable: bool,
     ) -> Self {
         Self::new_with(
@@ -528,20 +512,19 @@ impl BackgroundJob {
             true,
             Some(initial),
             Some(Instant::now()),
-            unit_bytes,
             cancellable,
             cancellable,
         )
     }
 
-    /// Initial boot-time recovery job, born running before the first step.
-    pub(crate) fn new_boot_recovery(boot_id: u64, job_id: u64, region_size: u64) -> Self {
+    /// Initial boot-time dirty-region resync job, born running before the first step.
+    pub(crate) fn new_boot_recovery(boot_id: u64, job_id: u64) -> Self {
         Self::new_running(
             boot_id,
             job_id,
-            LiveJobSnapshot::Recovery(RecoveryReport {
+            LiveJobSnapshot::Resync(RecoveryReport {
                 progress: Progress {
-                    kind: OpKind::Recovery,
+                    kind: OpKind::Resync,
                     unit: OpUnit::Regions,
                     cursor: 0,
                     total: 0,
@@ -552,7 +535,6 @@ impl BackgroundJob {
                 total_bytes: 0,
                 was_clean: false,
             }),
-            region_size,
             false,
         )
     }
@@ -561,16 +543,8 @@ impl BackgroundJob {
         self.cancelled.set(false);
         self.paused.set(false);
         self.preempted.set(false);
-        self.cancellable.set(self.default_cancellable);
         let _ = self.waker.take();
         let _ = self.target_disk.take();
-    }
-
-    /// Override cancellability for the active run (e.g., `SyncParity` is
-    /// pause/resume-only online while `ReplaceJob` remains cancellable).
-    /// Automatically restored to `default_cancellable` on `abort()` / `clear_active()`.
-    pub(crate) fn set_cancellable(&self, cancellable: bool) {
-        self.cancellable.set(cancellable);
     }
 
     pub(crate) fn set_target_disk(&self, disk: String, guid: ferraid_core::meta::Guid) {
@@ -673,7 +647,7 @@ impl BackgroundJob {
     }
 
     pub(crate) fn request_cancel(&self) -> bool {
-        if !self.running.get() || !self.cancellable.get() {
+        if !self.running.get() || !self.cancellable {
             return false;
         }
         self.cancelled.set(true);
@@ -685,7 +659,7 @@ impl BackgroundJob {
     /// Returns `true` if transitioned from running -> paused.
     pub(crate) fn request_pause(&self) -> bool {
         if !self.running.get()
-            || !self.pauseable.get()
+            || !self.pauseable
             || self.paused.get()
             || self.cancelled.get()
             || self.preempted.get()
@@ -699,7 +673,7 @@ impl BackgroundJob {
 
     /// Returns `true` if transitioned from paused -> running.
     pub(crate) fn request_resume(&self) -> bool {
-        if !self.running.get() || !self.pauseable.get() || !self.paused.get() {
+        if !self.running.get() || !self.pauseable || !self.paused.get() {
             return false;
         }
         self.paused.set(false);
@@ -761,29 +735,13 @@ impl BackgroundJob {
 
     /// Snapshot active [`OpProgress`] for [`super::peek::CoreSnapshot`], or
     /// `None` when idle.
-    pub(crate) fn op_progress(&self) -> Option<OpProgress> {
+    pub(crate) fn op_progress(&self, region_size: u64) -> Option<OpProgress> {
         let snapshot = self.snapshot.borrow().clone()?;
         let elapsed_ms = self.elapsed_ms();
         let paused = self.paused.get();
-        let unit_bytes = self.unit_bytes.get();
         let rate = if elapsed_ms > 0 && !paused {
-            let (done_bytes, remaining_bytes) = match &snapshot {
-                LiveJobSnapshot::Recovery(r) if r.total_bytes > 0 => {
-                    let done = r
-                        .bytes_rewritten
-                        .saturating_add(r.unrecoverable_bytes)
-                        .min(r.total_bytes);
-                    let rem = r.total_bytes.saturating_sub(done);
-                    (done, rem)
-                }
-                _ => {
-                    let p = snapshot.progress();
-                    (
-                        p.cursor.saturating_mul(unit_bytes),
-                        p.total.saturating_sub(p.cursor).saturating_mul(unit_bytes),
-                    )
-                }
-            };
+            let (done_bytes, total_bytes) = snapshot.byte_progress(region_size);
+            let remaining_bytes = total_bytes.saturating_sub(done_bytes);
             let bytes_per_sec = done_bytes.saturating_mul(1000) / elapsed_ms;
             let eta_ms = remaining_bytes
                 .saturating_mul(1000)
@@ -802,7 +760,7 @@ impl BackgroundJob {
             elapsed_ms,
             rate,
             paused,
-            cancellable: self.cancellable.get(),
+            cancellable: self.cancellable,
         })
     }
 
@@ -815,17 +773,19 @@ impl BackgroundJob {
 }
 
 /// Centralized owner of all coordinator background job slots (`rebuild`,
-/// `clear`, `scrub`, `verify`, `recovery`, plus `idle_clear_running`), unified
-/// completed-job [`JobHistory`], shutdown wakeup, active-progress collection,
-/// and cooperative job control dispatch.
+/// `sync_parity`, `clear`, `scrub`, `verify`, `recovery`, plus
+/// `idle_clear_running`), unified completed-job [`JobHistory`], shutdown
+/// wakeup, active-progress collection, and cooperative job control dispatch.
 pub(crate) struct JobRegistry {
     pub(crate) rebuild: BackgroundJob,
+    pub(crate) sync_parity: BackgroundJob,
     pub(crate) clear: BackgroundJob,
     pub(crate) scrub: BackgroundJob,
     pub(crate) verify: BackgroundJob,
     pub(crate) recovery: BackgroundJob,
     guest_activity: Rc<GuestIoActivity>,
     boot_id: u64,
+    region_size: u64,
     next_job_id: Cell<u64>,
     idle_clear_running: Cell<bool>,
     history: RefCell<JobHistory>,
@@ -834,13 +794,15 @@ pub(crate) struct JobRegistry {
 impl JobRegistry {
     pub(crate) fn new(boot_id: u64, region_size: u64) -> Self {
         Self {
-            rebuild: BackgroundJob::new(boot_id, 1, true),
-            clear: BackgroundJob::new_pause_only(boot_id, 1),
-            scrub: BackgroundJob::new(boot_id, 1, true),
-            verify: BackgroundJob::new(boot_id, 1, true),
-            recovery: BackgroundJob::new_boot_recovery(boot_id, 1, region_size),
+            rebuild: BackgroundJob::new(boot_id, true),
+            sync_parity: BackgroundJob::new_pause_only(boot_id),
+            clear: BackgroundJob::new_pause_only(boot_id),
+            scrub: BackgroundJob::new(boot_id, true),
+            verify: BackgroundJob::new(boot_id, true),
+            recovery: BackgroundJob::new_boot_recovery(boot_id, 1),
             guest_activity: Rc::new(GuestIoActivity::new()),
             boot_id,
+            region_size,
             next_job_id: Cell::new(2),
             idle_clear_running: Cell::new(false),
             history: RefCell::new(JobHistory::default()),
@@ -935,6 +897,7 @@ impl JobRegistry {
     /// instead of wedging on `inflight > 0`.
     pub(crate) fn wake_all_for_shutdown(&self) {
         self.rebuild.wake_for_shutdown();
+        self.sync_parity.wake_for_shutdown();
         self.clear.wake_for_shutdown();
         self.scrub.wake_for_shutdown();
         self.verify.wake_for_shutdown();
@@ -943,12 +906,14 @@ impl JobRegistry {
     /// Collect active [`OpProgress`] snapshots for every currently running
     /// user-visible background job.
     pub(crate) fn collect_active_progress(&self) -> Vec<OpProgress> {
+        let rs = self.region_size;
         [
-            self.recovery.op_progress(),
-            self.rebuild.op_progress(),
-            self.clear.op_progress(),
-            self.scrub.op_progress(),
-            self.verify.op_progress(),
+            self.recovery.op_progress(rs),
+            self.rebuild.op_progress(rs),
+            self.sync_parity.op_progress(rs),
+            self.clear.op_progress(rs),
+            self.scrub.op_progress(rs),
+            self.verify.op_progress(rs),
         ]
         .into_iter()
         .flatten()
@@ -964,13 +929,14 @@ impl JobRegistry {
         peek: &PeekHandle,
     ) -> Result<(), CoordRpcError> {
         match op {
-            OpKind::Recovery | OpKind::IdleClear => Err(CoordRpcError::err(
+            OpKind::Resync | OpKind::IdleClear => Err(CoordRpcError::err(
                 RpcErrorCode::InvalidRequest,
                 format!("{} cannot be paused or cancelled", op.name()),
             )),
             OpKind::Scrub => apply_job_control_to(op, action, &self.scrub, peek),
             OpKind::Verify => apply_job_control_to(op, action, &self.verify, peek),
             OpKind::Rebuild => apply_job_control_to(op, action, &self.rebuild, peek),
+            OpKind::SyncParity => apply_job_control_to(op, action, &self.sync_parity, peek),
             OpKind::Clear => apply_job_control_to(op, action, &self.clear, peek),
         }
     }
@@ -1046,7 +1012,7 @@ pub(crate) async fn run_recovery(
     mut on_progress: impl FnMut(),
 ) -> Result<Option<RecoveryReport>, ArrayError> {
     let plan = core.recover_step_bytes(0).await?;
-    job.publish_snapshot(LiveJobSnapshot::Recovery(plan));
+    job.publish_snapshot(LiveJobSnapshot::Resync(plan));
     on_progress();
     if plan.progress.done {
         return Ok(Some(plan));
@@ -1056,7 +1022,7 @@ pub(crate) async fn run_recovery(
             return Ok(None);
         }
         let r = core.recover_step_bytes(RECOVERY_STEP_BYTES).await?;
-        job.publish_snapshot(LiveJobSnapshot::Recovery(r));
+        job.publish_snapshot(LiveJobSnapshot::Resync(r));
         on_progress();
         if r.progress.done {
             return Ok(Some(r));
@@ -1381,7 +1347,10 @@ impl CoordState {
         if self.boot.read_only || self.shutdown_flag.get() {
             return;
         }
-        if self.jobs.rebuild.running() || self.jobs.clear.running() {
+        if self.jobs.rebuild.running()
+            || self.jobs.sync_parity.running()
+            || self.jobs.clear.running()
+        {
             return;
         }
         if self.maybe_start_pending_clear_data() {
@@ -1400,6 +1369,12 @@ impl CoordState {
         let event_err = completed.error_message().map(str::to_string);
         let (disk, guid) = match &completed.outcome {
             JobOutcome::Rebuild { disk, guid, .. } => (Some(disk.clone()), *guid),
+            JobOutcome::SyncParity { disks, .. } => {
+                let single_guid = (!disks.contains(','))
+                    .then(|| job.target_disk().map(|(_, g)| g))
+                    .flatten();
+                (Some(disks.clone()), single_guid)
+            }
             JobOutcome::Clear { disks, .. } => (Some(disks.clone()), None),
             _ => match job.target_disk() {
                 Some((d, g)) => (Some(d), Some(g)),
@@ -1446,7 +1421,7 @@ impl CoordState {
             }
             let report = RecoveryReport {
                 progress: Progress {
-                    kind: OpKind::Recovery,
+                    kind: OpKind::Resync,
                     unit: OpUnit::Regions,
                     cursor: 0,
                     total: 0,
@@ -1462,7 +1437,7 @@ impl CoordState {
                 &self.jobs.recovery,
                 self.jobs
                     .recovery
-                    .complete(JobOutcome::Recovery { report }, JobTerminalState::Succeeded),
+                    .complete(JobOutcome::Resync { report }, JobTerminalState::Succeeded),
             );
             self.sync_array_state();
             self.publish_snapshot();
@@ -1478,7 +1453,7 @@ impl CoordState {
             st.peek.emit_event(
                 Severity::Info,
                 EventKind::JobStarted {
-                    op: OpKind::Recovery,
+                    op: OpKind::Resync,
                     disk: None,
                     guid: None,
                 },
@@ -1504,7 +1479,7 @@ impl CoordState {
                     st.finish_job(
                         &st.jobs.recovery,
                         st.jobs.recovery.complete(
-                            JobOutcome::Recovery { report: r },
+                            JobOutcome::Resync { report: r },
                             JobTerminalState::Succeeded,
                         ),
                     );
@@ -1527,7 +1502,7 @@ impl CoordState {
                     st.peek.emit_event(
                         Severity::Warn,
                         EventKind::JobFinished {
-                            op: OpKind::Recovery,
+                            op: OpKind::Resync,
                             disk: None,
                             guid: None,
                             error: None,
@@ -1546,7 +1521,7 @@ impl CoordState {
                     st.peek.emit_event(
                         Severity::Error,
                         EventKind::JobFinished {
-                            op: OpKind::Recovery,
+                            op: OpKind::Resync,
                             disk: None,
                             guid: None,
                             error: Some(msg),
@@ -1725,7 +1700,7 @@ mod tests {
 
     #[test]
     fn drive_step_job_completes_normally_and_invokes_after_step() {
-        let job = BackgroundJob::new(7, 4096, true);
+        let job = BackgroundJob::new(7, true);
         assert!(job.try_begin(1));
         let shutdown = Cell::new(false);
         let steps = Cell::new(0u64);
@@ -1760,7 +1735,7 @@ mod tests {
             }
             other => panic!("expected Done, got {other:?}"),
         }
-        let op = job.op_progress().expect("snapshot published");
+        let op = job.op_progress(1).expect("snapshot published");
         assert!(!op.paused);
         assert!(op.cancellable);
     }
@@ -1768,13 +1743,13 @@ mod tests {
     #[test]
     fn drive_step_job_pause_parks_and_resume_wakes_to_completion() {
         let h = spawn_paused_job_test(OpKind::Scrub, 2, false);
-        assert!(h.registry.scrub.op_progress().unwrap().paused);
+        assert!(h.registry.scrub.op_progress(1).unwrap().paused);
 
         // Resuming via JobRegistry wakes the parked future and finishes step 2.
         h.registry
             .apply_control(OpKind::Scrub, JobAction::Resume, &h.peek)
             .unwrap();
-        assert!(!h.registry.scrub.op_progress().unwrap().paused);
+        assert!(!h.registry.scrub.op_progress(1).unwrap().paused);
 
         let outcome = smol::block_on(h.exe.run(h.task));
         assert_eq!(h.steps_run.get(), 2);
@@ -1804,7 +1779,7 @@ mod tests {
     #[test]
     fn drive_step_job_cancel_while_running_calls_cancel_fn_and_stops() {
         // Case 1: cancel_fn supplies a report.
-        let job = BackgroundJob::new(7, 4096, true);
+        let job = BackgroundJob::new(7, true);
         assert!(job.try_begin(1));
         let shutdown = Cell::new(false);
         let steps = Cell::new(0u64);
@@ -1833,7 +1808,7 @@ mod tests {
         ));
 
         // Case 2: cancel_fn returns None -> falls back to last step snapshot.
-        let job2 = BackgroundJob::new(7, 4096, true);
+        let job2 = BackgroundJob::new(7, true);
         assert!(job2.try_begin(2));
         let steps2 = Cell::new(0u64);
         let outcome2 = smol::block_on(drive_test_scrub(
@@ -1894,7 +1869,7 @@ mod tests {
 
     #[test]
     fn drive_step_job_propagates_step_error_with_last_snapshot() {
-        let job = BackgroundJob::new(7, 4096, true);
+        let job = BackgroundJob::new(7, true);
         assert!(job.try_begin(1));
         let shutdown = Cell::new(false);
         let steps = Cell::new(0u64);
@@ -1934,7 +1909,7 @@ mod tests {
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].boot_id, 77);
         assert_eq!(active[0].job_id, 1);
-        assert_eq!(active[0].snapshot.progress().kind, OpKind::Recovery);
+        assert_eq!(active[0].snapshot.progress().kind, OpKind::Resync);
 
         // IdleClear slot rejects concurrent runs, allocates monotonic job_ids on record, and updates history.
         assert!(registry.try_begin_idle_clear());
@@ -1948,7 +1923,7 @@ mod tests {
         assert_eq!(idle_done2.job_id, 3);
 
         // Non-controllable ops are rejected with InvalidRequest.
-        for op in [OpKind::Recovery, OpKind::IdleClear] {
+        for op in [OpKind::Resync, OpKind::IdleClear] {
             let err = registry
                 .apply_control(op, JobAction::Pause, &peek)
                 .unwrap_err();
@@ -2026,13 +2001,13 @@ mod tests {
         registry.finish_job(&registry.rebuild, completed.clone());
         assert!(!registry.rebuild.running());
         assert_eq!(registry.rebuild.job_id(), 0);
-        assert!(registry.rebuild.op_progress().is_none());
+        assert!(registry.rebuild.op_progress(1).is_none());
         assert_eq!(registry.history_snapshot(), vec![completed, idle_done2]);
     }
 
     #[test]
     fn drive_step_job_cancelled_error_does_not_call_cancel_fn() {
-        let job = BackgroundJob::new(7, 4096, true);
+        let job = BackgroundJob::new(7, true);
         let shutdown = Cell::new(false);
         let calls = Cell::new(0u32);
         let cancel_called = Cell::new(false);
@@ -2083,14 +2058,14 @@ mod tests {
     #[test]
     fn recovery_op_progress_uses_bytes_for_rate_and_eta_mid_region() {
         let region_size = 1 << 20;
-        let job = BackgroundJob::new_boot_recovery(9, 1, region_size);
+        let job = BackgroundJob::new_boot_recovery(9, 1);
         job.started
             .set(Some(Instant::now() - std::time::Duration::from_secs(2)));
 
         // Mid-region progress: 0/1 regions finished, but 2_048_000 / 4_096_000 bytes done.
-        job.publish_snapshot(LiveJobSnapshot::Recovery(RecoveryReport {
+        job.publish_snapshot(LiveJobSnapshot::Resync(RecoveryReport {
             progress: Progress {
-                kind: OpKind::Recovery,
+                kind: OpKind::Resync,
                 unit: OpUnit::Regions,
                 cursor: 0,
                 total: 1,
@@ -2101,7 +2076,9 @@ mod tests {
             total_bytes: 1000 * 4096,
             was_clean: false,
         }));
-        let op = job.op_progress().expect("recovery progress active");
+        let op = job
+            .op_progress(region_size)
+            .expect("recovery progress active");
         // 500 * 4096 = 2_048_000 bytes over ~2 s => ~1_024_000 B/s, ETA ~2000 ms.
         assert!(
             op.rate.bytes_per_sec >= 500_000 && op.rate.bytes_per_sec <= 1_100_000,
@@ -2115,9 +2092,9 @@ mod tests {
         );
 
         // Fallback when total_bytes == 0 uses region_size.
-        job.publish_snapshot(LiveJobSnapshot::Recovery(RecoveryReport {
+        job.publish_snapshot(LiveJobSnapshot::Resync(RecoveryReport {
             progress: Progress {
-                kind: OpKind::Recovery,
+                kind: OpKind::Resync,
                 unit: OpUnit::Regions,
                 cursor: 1,
                 total: 4,
@@ -2128,7 +2105,9 @@ mod tests {
             total_bytes: 0,
             was_clean: false,
         }));
-        let fallback = job.op_progress().expect("fallback progress active");
+        let fallback = job
+            .op_progress(region_size)
+            .expect("fallback progress active");
         assert!(
             fallback.rate.bytes_per_sec >= 200_000,
             "expected region-based fallback rate, got {:?}",
@@ -2215,7 +2194,7 @@ mod tests {
             Duration::from_millis(1),
         ));
         let pacer = JobPacer::new_without_doorbell(Rc::clone(&activity));
-        let job = BackgroundJob::new(11, 1, true);
+        let job = BackgroundJob::new(11, true);
         assert!(job.try_begin(1));
         let shutdown = Cell::new(false);
         let budgets = RefCell::new(Vec::new());
@@ -2260,7 +2239,7 @@ mod tests {
             ));
             let _held = slow_activity.enter();
             let slow_pacer = Rc::new(JobPacer::new_without_doorbell(Rc::clone(&slow_activity)));
-            let slow_job = Rc::new(BackgroundJob::new(12, 1, true));
+            let slow_job = Rc::new(BackgroundJob::new(12, true));
             assert!(slow_job.try_begin(1));
             let sd = Rc::new(Cell::new(false));
 
@@ -2327,7 +2306,7 @@ mod tests {
             ));
             let _held = slow_activity.enter();
             let slow_pacer = Rc::new(JobPacer::new_without_doorbell(Rc::clone(&slow_activity)));
-            let slow_job = Rc::new(BackgroundJob::new(13, 1, true));
+            let slow_job = Rc::new(BackgroundJob::new(13, true));
             assert!(slow_job.try_begin(1));
             let sd = Rc::new(Cell::new(false));
             let after_saw_paused = Rc::new(Cell::new(false));

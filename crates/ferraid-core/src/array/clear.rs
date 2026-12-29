@@ -368,7 +368,9 @@ impl<D: BlockDev> ArrayCore<D> {
                 DiskHealth::ClearingFailed | DiskHealth::Failed | DiskHealth::Absent => {
                     t.status = ClearTargetStatus::Failed;
                 }
-                DiskHealth::Rebuilding => t.status = ClearTargetStatus::Failed,
+                DiskHealth::Rebuilding | DiskHealth::Syncing => {
+                    t.status = ClearTargetStatus::Failed
+                }
             }
         }
     }

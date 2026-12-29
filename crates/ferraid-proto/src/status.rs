@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 pub use crate::telemetry::{
     ArrayLiveTotals, DiskLiveRates, DiskOsRates, DiskOsSnapshot, LatencyHist, WindowedRate,
 };
-use ferraid_core::array::status::{OpKind, Progress};
+use ferraid_core::array::status::{OpKind, OpUnit, Progress};
 use ferraid_core::array::{
     ArrayStats, ClearReport, DiskHealth, RebuildReport, RecoveryReport, ScrubReport, VerifyReport,
 };
@@ -31,14 +31,14 @@ use ferraid_core::disk::DiskMetrics;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::meta::{ConfigPlacement, Guid, MemberRole, MemberState};
 
-/// Array-level health, derived from member health + the recovery gate.
+/// Array-level health, derived from member health + the resync gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ArrayState {
     Healthy,
     Degraded,
     Rebuilding,
-    Recovering,
+    Resyncing,
 }
 
 impl ArrayState {
@@ -48,23 +48,28 @@ impl ArrayState {
             ArrayState::Healthy => "healthy",
             ArrayState::Degraded => "degraded",
             ArrayState::Rebuilding => "rebuilding",
-            ArrayState::Recovering => "recovering",
+            ArrayState::Resyncing => "resyncing",
         }
     }
 
-    /// The ONE derivation of the array-level word: recovering wins (nothing
-    /// else runs until the boot recovery finishes), then any failed member
-    /// reads degraded, then any rebuilding member, else healthy.
-    pub fn derive(recovering: bool, member_health: impl IntoIterator<Item = DiskHealth>) -> Self {
-        if recovering {
-            return ArrayState::Recovering;
+    /// The ONE derivation of the array-level word: resyncing wins (nothing
+    /// else runs until the boot dirty-region resync finishes), then any failed
+    /// member reads degraded, then any rebuilding member, else healthy.
+    /// Newly added `Syncing` parity and `Clearing` data disks keep the array
+    /// `Healthy` because existing redundancy is untouched.
+    pub fn derive(resyncing: bool, member_health: impl IntoIterator<Item = DiskHealth>) -> Self {
+        if resyncing {
+            return ArrayState::Resyncing;
         }
         let mut state = ArrayState::Healthy;
         for h in member_health {
             match h {
                 DiskHealth::Failed | DiskHealth::Absent => return ArrayState::Degraded,
                 DiskHealth::Rebuilding => state = ArrayState::Rebuilding,
-                DiskHealth::Healthy | DiskHealth::Clearing | DiskHealth::ClearingFailed => {}
+                DiskHealth::Healthy
+                | DiskHealth::Syncing
+                | DiskHealth::Clearing
+                | DiskHealth::ClearingFailed => {}
             }
         }
         state
@@ -440,8 +445,9 @@ impl Serialize for MemberStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LiveJobSnapshot {
-    Recovery(RecoveryReport),
+    Resync(RecoveryReport),
     Rebuild(RebuildReport),
+    SyncParity(RebuildReport),
     Clear(ClearReport),
     Scrub(ScrubReport),
     Verify(VerifyReport),
@@ -451,8 +457,9 @@ impl LiveJobSnapshot {
     /// Which background operation this snapshot describes.
     pub fn kind(&self) -> OpKind {
         match self {
-            LiveJobSnapshot::Recovery(_) => OpKind::Recovery,
+            LiveJobSnapshot::Resync(_) => OpKind::Resync,
             LiveJobSnapshot::Rebuild(_) => OpKind::Rebuild,
+            LiveJobSnapshot::SyncParity(_) => OpKind::SyncParity,
             LiveJobSnapshot::Clear(_) => OpKind::Clear,
             LiveJobSnapshot::Scrub(_) => OpKind::Scrub,
             LiveJobSnapshot::Verify(_) => OpKind::Verify,
@@ -462,12 +469,56 @@ impl LiveJobSnapshot {
     /// Typed progress cursor/total of this job.
     pub fn progress(&self) -> Progress {
         match self {
-            LiveJobSnapshot::Recovery(r) => r.progress,
-            LiveJobSnapshot::Rebuild(r) => r.progress,
+            LiveJobSnapshot::Resync(r) => r.progress,
+            LiveJobSnapshot::Rebuild(r) | LiveJobSnapshot::SyncParity(r) => r.progress,
             LiveJobSnapshot::Clear(r) => r.progress,
             LiveJobSnapshot::Scrub(r) => r.progress,
             LiveJobSnapshot::Verify(r) => r.progress,
         }
+    }
+
+    /// `(done_bytes, total_bytes)` for rate, ETA, Prometheus, and UI display.
+    ///
+    /// Boot-time `Resync` uses exact mid-region byte totals whenever
+    /// `total_bytes > 0` (preventing `0 B / 1.0 GiB` display on small pools
+    /// with large regions).
+    pub fn byte_progress(&self, region_size: u64) -> (u64, u64) {
+        if let LiveJobSnapshot::Resync(r) = self
+            && r.total_bytes > 0
+        {
+            let done = r
+                .bytes_rewritten
+                .saturating_add(r.unrecoverable_bytes)
+                .min(r.total_bytes);
+            return (done, r.total_bytes);
+        }
+        let p = self.progress();
+        let unit_bytes = match p.unit {
+            OpUnit::Bytes => 1,
+            OpUnit::Regions => region_size,
+        };
+        (
+            p.cursor.saturating_mul(unit_bytes),
+            p.total.saturating_mul(unit_bytes),
+        )
+    }
+
+    /// Integer percent complete (`0..=100`), using exact byte progress for
+    /// `Resync` when `total_bytes > 0` and delegating to [`Progress::pct`] otherwise.
+    pub fn pct(&self) -> u8 {
+        if let LiveJobSnapshot::Resync(r) = self
+            && r.total_bytes > 0
+        {
+            if r.progress.done {
+                return 100;
+            }
+            let done = r
+                .bytes_rewritten
+                .saturating_add(r.unrecoverable_bytes)
+                .min(r.total_bytes);
+            return ((done as u128 * 100) / r.total_bytes as u128).min(100) as u8;
+        }
+        self.progress().pct()
     }
 
     /// Live parity repair count (scrub only).
@@ -478,10 +529,10 @@ impl LiveJobSnapshot {
         }
     }
 
-    /// Live survivor read-error count (rebuild only).
+    /// Live survivor read-error count (rebuild and parity sync).
     pub fn read_errors(&self) -> Option<u64> {
         match self {
-            LiveJobSnapshot::Rebuild(r) => Some(r.read_errors),
+            LiveJobSnapshot::Rebuild(r) | LiveJobSnapshot::SyncParity(r) => Some(r.read_errors),
             _ => None,
         }
     }
@@ -608,12 +659,22 @@ impl OpProgress {
         self.snapshot.progress()
     }
 
+    /// `(done_bytes, total_bytes)` delegating to [`LiveJobSnapshot::byte_progress`].
+    pub fn byte_progress(&self, region_size: u64) -> (u64, u64) {
+        self.snapshot.byte_progress(region_size)
+    }
+
+    /// Integer percent complete (`0..=100`), delegating to [`LiveJobSnapshot::pct`].
+    pub fn pct(&self) -> u8 {
+        self.snapshot.pct()
+    }
+
     /// Live parity repair count (scrub only).
     pub fn repaired_parity(&self) -> Option<u64> {
         self.snapshot.repaired_parity()
     }
 
-    /// Live survivor read-error count (rebuild only).
+    /// Live survivor read-error count (rebuild and parity sync).
     pub fn read_errors(&self) -> Option<u64> {
         self.snapshot.read_errors()
     }
@@ -636,6 +697,10 @@ pub enum JobOutcome {
         dev_path: String,
         report: RebuildReport,
     },
+    SyncParity {
+        disks: String,
+        report: RebuildReport,
+    },
     Clear {
         disks: String,
         report: ClearReport,
@@ -646,7 +711,7 @@ pub enum JobOutcome {
     Verify {
         report: VerifyReport,
     },
-    Recovery {
+    Resync {
         report: RecoveryReport,
     },
     IdleClear {
@@ -726,10 +791,11 @@ impl CompletedJob {
     pub fn kind(&self) -> OpKind {
         match &self.outcome {
             JobOutcome::Rebuild { .. } => OpKind::Rebuild,
+            JobOutcome::SyncParity { .. } => OpKind::SyncParity,
             JobOutcome::Clear { .. } => OpKind::Clear,
             JobOutcome::Scrub { .. } => OpKind::Scrub,
             JobOutcome::Verify { .. } => OpKind::Verify,
-            JobOutcome::Recovery { .. } => OpKind::Recovery,
+            JobOutcome::Resync { .. } => OpKind::Resync,
             JobOutcome::IdleClear { .. } => OpKind::IdleClear,
         }
     }
@@ -762,23 +828,27 @@ impl CompletedJob {
 
     /// True if this completed job warrants operator attention (exit code 2):
     /// hard failure, cancellation or shutdown interruption, verify mismatches,
-    /// rebuild read errors, or unrecoverable recovery bytes.
+    /// rebuild/parity-sync read errors, clear failures, or unrecoverable resync bytes.
     pub fn is_attention_worthy(&self) -> bool {
         self.is_failed()
             || self.is_aborted()
             || match &self.outcome {
                 JobOutcome::Verify { report } => report.mismatched_bytes > 0,
-                JobOutcome::Rebuild { report, .. } => report.read_errors > 0,
+                JobOutcome::Rebuild { report, .. } | JobOutcome::SyncParity { report, .. } => {
+                    report.read_errors > 0
+                }
                 JobOutcome::Clear { report, .. } => report.failed_disks > 0,
-                JobOutcome::Recovery { report } => report.unrecoverable_bytes > 0,
+                JobOutcome::Resync { report } => report.unrecoverable_bytes > 0,
                 _ => false,
             }
     }
 
-    /// Bytes reconstructed onto the target device (`Rebuild` only).
+    /// Bytes reconstructed onto the target device(s) (`Rebuild` or `SyncParity`).
     pub fn bytes_rebuilt(&self) -> Option<u64> {
         match &self.outcome {
-            JobOutcome::Rebuild { report, .. } => Some(report.progress.cursor),
+            JobOutcome::Rebuild { report, .. } | JobOutcome::SyncParity { report, .. } => {
+                Some(report.progress.cursor)
+            }
             _ => None,
         }
     }
@@ -799,14 +869,16 @@ impl CompletedJob {
 
     pub fn recovery_report(&self) -> Option<&RecoveryReport> {
         match &self.outcome {
-            JobOutcome::Recovery { report } => Some(report),
+            JobOutcome::Resync { report } => Some(report),
             _ => None,
         }
     }
 
     pub fn rebuild_report(&self) -> Option<&RebuildReport> {
         match &self.outcome {
-            JobOutcome::Rebuild { report, .. } => Some(report),
+            JobOutcome::Rebuild { report, .. } | JobOutcome::SyncParity { report, .. } => {
+                Some(report)
+            }
             _ => None,
         }
     }
@@ -1029,16 +1101,7 @@ impl ArrayStatus {
                 .iter()
                 .any(|m| m.state == MemberState::Failed || m.health == DiskHealth::ClearingFailed)
             || active_r.saturating_add(active_w).saturating_add(active_i) > 0
-            || [
-                OpKind::Rebuild,
-                OpKind::Clear,
-                OpKind::Scrub,
-                OpKind::Verify,
-                OpKind::Recovery,
-                OpKind::IdleClear,
-            ]
-            .into_iter()
-            .any(|kind| {
+            || OpKind::ALL.into_iter().any(|kind| {
                 self.last_job(kind)
                     .is_some_and(CompletedJob::is_attention_worthy)
             })
@@ -1085,7 +1148,7 @@ pub struct LastSweepSummary {
 
 impl LastSweepSummary {
     /// Extract a persisted summary from a completed `Scrub` or `Verify` job.
-    /// Returns `None` for other job kinds (`Rebuild`, `Recovery`, `IdleClear`).
+    /// Returns `None` for other job kinds (`Rebuild`, `SyncParity`, `Clear`, `Resync`, `IdleClear`).
     pub fn from_completed_job(job: &CompletedJob) -> Option<Self> {
         match &job.outcome {
             JobOutcome::Scrub { report } => Some(Self {
@@ -1109,8 +1172,9 @@ impl LastSweepSummary {
                 terminal: job.terminal.clone(),
             }),
             JobOutcome::Rebuild { .. }
+            | JobOutcome::SyncParity { .. }
             | JobOutcome::Clear { .. }
-            | JobOutcome::Recovery { .. }
+            | JobOutcome::Resync { .. }
             | JobOutcome::IdleClear { .. } => None,
         }
     }
@@ -1219,10 +1283,10 @@ mod tests {
         CompletedJob {
             boot_id: 1,
             job_id: 1,
-            outcome: JobOutcome::Recovery {
+            outcome: JobOutcome::Resync {
                 report: RecoveryReport {
                     progress: Progress {
-                        kind: OpKind::Recovery,
+                        kind: OpKind::Resync,
                         unit: OpUnit::Regions,
                         cursor: 2,
                         total: 2,
@@ -1395,8 +1459,8 @@ mod tests {
             .collect();
         assert_eq!(scrub_durations, vec![10, 9, 8, 7, 6, 5, 4, 3]);
 
-        // Boot Recovery, Rebuild, and Verify are ALL still preserved despite 10 scrubs + 11 idle clears!
-        assert!(entries.iter().any(|j| j.kind() == OpKind::Recovery));
+        // Boot Resync, Rebuild, and Verify are ALL still preserved despite 10 scrubs + 11 idle clears!
+        assert!(entries.iter().any(|j| j.kind() == OpKind::Resync));
         assert!(entries.iter().any(|j| j.kind() == OpKind::Rebuild));
         assert!(entries.iter().any(|j| j.kind() == OpKind::Verify));
 
@@ -1425,7 +1489,7 @@ mod tests {
                 cleared_regions: 99
             }
         );
-        assert!(st.last_job(OpKind::Recovery).is_some());
+        assert!(st.last_job(OpKind::Resync).is_some());
         assert!(st.last_job(OpKind::Rebuild).is_some());
         assert!(st.last_job(OpKind::Verify).is_some());
     }
@@ -1800,5 +1864,109 @@ mod tests {
             LastSweepSummary::from_completed_job(&mk_idle_clear(1, JobTerminalState::Succeeded)),
             None
         );
+    }
+
+    #[test]
+    fn array_state_derive_keeps_syncing_healthy_and_resync_byte_progress_uses_exact_totals() {
+        assert_eq!(
+            ArrayState::derive(false, [DiskHealth::Healthy, DiskHealth::Syncing]),
+            ArrayState::Healthy
+        );
+        assert_eq!(
+            ArrayState::derive(false, [DiskHealth::Failed, DiskHealth::Syncing]),
+            ArrayState::Degraded
+        );
+        assert_eq!(
+            ArrayState::derive(false, [DiskHealth::Rebuilding, DiskHealth::Syncing]),
+            ArrayState::Rebuilding
+        );
+        assert_eq!(
+            ArrayState::derive(true, [DiskHealth::Healthy, DiskHealth::Syncing]),
+            ArrayState::Resyncing
+        );
+
+        let region_size = 1u64 << 30;
+        let snap = LiveJobSnapshot::Resync(RecoveryReport {
+            progress: Progress {
+                kind: OpKind::Resync,
+                unit: OpUnit::Regions,
+                cursor: 0,
+                total: 1,
+                done: false,
+            },
+            bytes_rewritten: 13 << 20,
+            unrecoverable_bytes: 0,
+            total_bytes: 29 << 20,
+            was_clean: false,
+        });
+        assert_eq!(snap.byte_progress(region_size), (13 << 20, 29 << 20));
+        assert_eq!(snap.pct(), 44);
+
+        // Healthy `Syncing` parity keeps `needs_attention() == false`, while
+        // failed/aborted/read-error `SyncParity` completed jobs flag exit 2.
+        let mut st = ArrayStatus {
+            array_name: "tank".into(),
+            array_guid: Guid::ZERO,
+            config_seqno: 1,
+            state: ArrayState::Healthy,
+            stats: ArrayStats::default(),
+            dirty_regions: 0,
+            members: vec![MemberStatus {
+                guid: Guid([0xaa; 16]),
+                role: MemberRole::Parity,
+                state: MemberState::Syncing,
+                dref: DiskRef::Parity(1),
+                dev_path: "/dev/sdb".into(),
+                health: DiskHealth::Syncing,
+                size_bytes: 1 << 30,
+                metrics: DiskMetrics::default(),
+                failure_reason: None,
+                slot: 1,
+            }],
+            ops: Vec::new(),
+            recent_jobs: Vec::new(),
+            region_size,
+            parity_cover: 29 << 20,
+            metadata: MetadataStatus::default(),
+            read_only: false,
+            intent_degraded_members: Vec::new(),
+            warnings: Vec::new(),
+        };
+        assert!(!st.needs_attention());
+
+        let mk_sync_job = |terminal, read_errors| CompletedJob {
+            boot_id: 1,
+            job_id: 2,
+            outcome: JobOutcome::SyncParity {
+                disks: "parity-1".into(),
+                report: RebuildReport {
+                    target: DiskRef::Parity(1),
+                    progress: Progress {
+                        kind: OpKind::SyncParity,
+                        unit: OpUnit::Bytes,
+                        cursor: 29 << 20,
+                        total: 29 << 20,
+                        done: true,
+                    },
+                    read_errors,
+                },
+            },
+            terminal,
+            duration_ms: 100,
+            finished_at_unix_ms: 0,
+        };
+        for bad in [
+            mk_sync_job(
+                JobTerminalState::Failed {
+                    message: "eio".into(),
+                },
+                0,
+            ),
+            mk_sync_job(JobTerminalState::Interrupted, 0),
+            mk_sync_job(JobTerminalState::Succeeded, 1),
+        ] {
+            st.recent_jobs = vec![bad];
+            assert!(st.needs_attention());
+        }
     }
 }

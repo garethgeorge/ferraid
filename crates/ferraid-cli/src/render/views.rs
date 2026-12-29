@@ -170,6 +170,18 @@ pub fn format_action_plan(plan: &ActionPlan, style: RenderStyle) -> String {
                         human_bytes(*bytes)
                     );
                 }
+                PlanImpact::OnlineParitySync {
+                    parity_disks,
+                    bytes,
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "    {} {}: syncs {parity_disks} new parity disk(s) online ({}) after `ferraid up`; existing parity stays healthy",
+                        style.cyan(bullet),
+                        style.cyan("OnlineParitySync"),
+                        human_bytes(*bytes)
+                    );
+                }
                 PlanImpact::ZeroFillsDevice { device, bytes } => {
                     let _ = writeln!(
                         out,

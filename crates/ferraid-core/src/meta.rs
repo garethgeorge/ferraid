@@ -902,7 +902,7 @@ impl<'de> Deserialize<'de> for MemberRoleSpec {
 ///   contributes implicit `0` to parity and is withheld from `ublk` until
 ///   promoted to `Ok`.
 /// - `Syncing` *(parity-only)*: newly added parity disk being populated online
-///   via `ParitySlotState::Rebuilding`; never read for reconstruction until
+///   via `ParitySlotState::Syncing`; never read for reconstruction until
 ///   promoted to `Ok`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

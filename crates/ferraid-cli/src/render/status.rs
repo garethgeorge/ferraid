@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use ferraid_core::array::{DiskHealth, OpKind, OpUnit, ScrubReport};
+use ferraid_core::array::{DiskHealth, OpKind, ScrubReport};
 use ferraid_core::meta::{MemberRole, MemberState};
 use ferraid_proto::rpc::{FailureReason, StatusInfo};
 use ferraid_proto::status::{
@@ -129,7 +129,7 @@ fn format_pool_box(
             (style.badge_run(), style.cyan("rebuilding (degraded)"))
         }
         ArrayState::Rebuilding => (style.badge_run(), style.cyan("rebuilding")),
-        ArrayState::Recovering => (style.badge_run(), style.cyan("recovering")),
+        ArrayState::Resyncing => (style.badge_run(), style.cyan("resyncing")),
     };
     let ro_tag = if st.read_only { " [READ-ONLY]" } else { "" };
 
@@ -274,12 +274,23 @@ fn format_pool_box(
     }
 }
 
+const fn max_op_label_width() -> usize {
+    let mut w = 0;
+    let mut i = 0;
+    while i < OpKind::ALL.len() {
+        let len = OpKind::ALL[i].label().len();
+        if len > w {
+            w = len;
+        }
+        i += 1;
+    }
+    w
+}
+
+const OP_LABEL_WIDTH: usize = max_op_label_width();
+
 fn format_attention_job(job: &CompletedJob) -> String {
-    let label = if job.kind() == OpKind::IdleClear {
-        "intent-settle"
-    } else {
-        job.kind().name()
-    };
+    let label = job.kind().label();
     if let Some(msg) = job.error_message() {
         return format!("last {label} failed: {msg}");
     }
@@ -292,25 +303,27 @@ fn format_attention_job(job: &CompletedJob) -> String {
     match &job.outcome {
         JobOutcome::Verify { report } if report.mismatched_bytes > 0 => {
             format!(
-                "last verify found {} mismatched",
+                "last {label} found {} mismatched",
                 human_bytes(report.mismatched_bytes)
             )
         }
-        JobOutcome::Rebuild { report, .. } if report.read_errors > 0 => {
+        JobOutcome::Rebuild { report, .. } | JobOutcome::SyncParity { report, .. }
+            if report.read_errors > 0 =>
+        {
             format!(
-                "last rebuild encountered {} survivor read error(s)",
+                "last {label} encountered {} survivor read error(s)",
                 report.read_errors
             )
         }
         JobOutcome::Clear { report, .. } if report.failed_disks > 0 => {
             format!(
-                "last clear left {} disk(s) failed during clearing",
+                "last {label} left {} disk(s) failed during clearing",
                 report.failed_disks
             )
         }
-        JobOutcome::Recovery { report } if report.unrecoverable_bytes > 0 => {
+        JobOutcome::Resync { report } if report.unrecoverable_bytes > 0 => {
             format!(
-                "last recovery left {} unrecoverable",
+                "last {label} left {} unrecoverable",
                 human_bytes(report.unrecoverable_bytes)
             )
         }
@@ -357,14 +370,7 @@ fn collect_warning_lines(st: &ArrayStatus) -> Vec<String> {
         }
     }
 
-    for kind in [
-        OpKind::Rebuild,
-        OpKind::Clear,
-        OpKind::Scrub,
-        OpKind::Verify,
-        OpKind::Recovery,
-        OpKind::IdleClear,
-    ] {
+    for kind in OpKind::ALL {
         if let Some(job) = st.last_job(kind)
             && job.is_attention_worthy()
         {
@@ -377,12 +383,8 @@ fn collect_warning_lines(st: &ArrayStatus) -> Vec<String> {
 
 fn write_op(out: &mut String, op: &OpProgress, region_size: u64, style: RenderStyle) {
     let p = op.progress();
-    let unit_bytes = match p.unit {
-        OpUnit::Bytes => 1,
-        OpUnit::Regions => region_size,
-    };
-    let done_b = p.cursor.saturating_mul(unit_bytes);
-    let total_b = p.total.saturating_mul(unit_bytes);
+    let (done_b, total_b) = op.byte_progress(region_size);
+    let pct = op.pct();
     let mut tail = String::new();
     if op.paused {
         tail.push_str(&format!("  {}", style.amber("[PAUSED]")));
@@ -391,7 +393,7 @@ fn write_op(out: &mut String, op: &OpProgress, region_size: u64, style: RenderSt
         if let Some(eta_ms) = op.rate.eta_ms {
             tail.push_str(&format!("  ETA {}", human_duration_ms(eta_ms)));
         }
-    } else if op.elapsed_ms > 500 && p.cursor > 0 {
+    } else if op.elapsed_ms > 500 && done_b > 0 {
         tail.push_str(&format!("  {}", human_rate(done_b, op.elapsed_ms)));
         let remaining = total_b.saturating_sub(done_b);
         let eta_ms = (remaining as f64 / (done_b as f64 / op.elapsed_ms as f64)) as u64;
@@ -412,11 +414,11 @@ fn write_op(out: &mut String, op: &OpProgress, region_size: u64, style: RenderSt
     }
     let _ = writeln!(
         out,
-        "  {} {:<8} {}  {:>3}%  {} / {}  elapsed {}{}",
+        "  {} {:<OP_LABEL_WIDTH$} {}  {:>3}%  {} / {}  elapsed {}{}",
         style.badge_run(),
-        p.kind.name(),
-        progress_bar(p.pct(), 22, style),
-        p.pct(),
+        p.kind.label(),
+        progress_bar(pct, 22, style),
+        pct,
         human_bytes(done_b),
         human_bytes(total_b),
         human_duration_ms(op.elapsed_ms),
@@ -443,6 +445,8 @@ pub(crate) fn write_scrub_repairs(out: &mut String, indent: &str, report: &Scrub
 
 fn write_completed_job(out: &mut String, prefix: &str, job: &CompletedJob, style: RenderStyle) {
     let dur = human_duration_ms(job.duration_ms);
+    let lbl = job.kind().label();
+    let cont_pad = " ".repeat(OP_LABEL_WIDTH + 1);
     let badge = if job.is_failed() {
         style.badge_fail()
     } else if job.is_attention_worthy() {
@@ -450,18 +454,52 @@ fn write_completed_job(out: &mut String, prefix: &str, job: &CompletedJob, style
     } else {
         style.badge_ok()
     };
+    let write_byte_terminal = |out: &mut String,
+                               subj: &str,
+                               p: ferraid_core::array::Progress,
+                               ok_detail: String,
+                               fail_hint: Option<&str>| {
+        match &job.terminal {
+            JobTerminalState::Failed { message } => {
+                let _ = writeln!(
+                    out,
+                    "{prefix}{badge} {lbl:<OP_LABEL_WIDTH$} {subj} -- FAILED after {dur} ({} of {}): {message}",
+                    human_bytes(p.cursor),
+                    human_bytes(p.total)
+                );
+                if let Some(hint) = fail_hint {
+                    let _ = writeln!(out, "{prefix}{cont_pad}{hint}");
+                }
+            }
+            JobTerminalState::Cancelled | JobTerminalState::Interrupted => {
+                let _ = writeln!(
+                    out,
+                    "{prefix}{badge} {lbl:<OP_LABEL_WIDTH$} {subj} -- {} after {dur} ({} of {})",
+                    job.terminal.as_str(),
+                    human_bytes(p.cursor),
+                    human_bytes(p.total)
+                );
+            }
+            JobTerminalState::Succeeded => {
+                let _ = writeln!(
+                    out,
+                    "{prefix}{badge} {lbl:<OP_LABEL_WIDTH$} {subj} -- ok: {ok_detail}"
+                );
+            }
+        }
+    };
     match &job.outcome {
-        JobOutcome::Recovery { report } => {
+        JobOutcome::Resync { report } => {
             if let Some(e) = job.error_message() {
                 let _ = writeln!(
                     out,
-                    "{prefix}{badge} recovery  FAILED after {dur} ({} of {} regions): {e}",
+                    "{prefix}{badge} {lbl:<OP_LABEL_WIDTH$} FAILED after {dur} ({} of {} regions): {e}",
                     report.progress.cursor, report.progress.total
                 );
             } else if report.was_clean {
                 let _ = writeln!(
                     out,
-                    "{prefix}{badge} recovery  clean shutdown, nothing to sync (checked in {dur})"
+                    "{prefix}{badge} {lbl:<OP_LABEL_WIDTH$} clean shutdown, nothing to sync (checked in {dur})"
                 );
             } else {
                 let unrec = if report.unrecoverable_bytes > 0 {
@@ -474,7 +512,7 @@ fn write_completed_job(out: &mut String, prefix: &str, job: &CompletedJob, style
                 };
                 let _ = writeln!(
                     out,
-                    "{prefix}{badge} recovery  synced {} dirty region(s), {} rewritten{unrec}, in {dur}",
+                    "{prefix}{badge} {lbl:<OP_LABEL_WIDTH$} synced {} dirty region(s), {} rewritten{unrec}, in {dur}",
                     report.progress.cursor,
                     human_bytes(report.bytes_rewritten)
                 );
@@ -485,7 +523,7 @@ fn write_completed_job(out: &mut String, prefix: &str, job: &CompletedJob, style
             if let Some(e) = job.error_message() {
                 let _ = writeln!(
                     out,
-                    "{prefix}{badge} scrub     FAILED after {dur} ({} of {} checked): {e}",
+                    "{prefix}{badge} {lbl:<OP_LABEL_WIDTH$} FAILED after {dur} ({} of {} checked): {e}",
                     human_bytes(p.cursor),
                     human_bytes(p.total)
                 );
@@ -493,19 +531,19 @@ fn write_completed_job(out: &mut String, prefix: &str, job: &CompletedJob, style
                 let aborted = if job.is_aborted() { " (aborted)" } else { "" };
                 let _ = writeln!(
                     out,
-                    "{prefix}{badge} scrub     {} checked, {} parity repaired{aborted}, in {dur}",
+                    "{prefix}{badge} {lbl:<OP_LABEL_WIDTH$} {} checked, {} parity repaired{aborted}, in {dur}",
                     human_bytes(p.total),
                     report.repaired_parity
                 );
             }
-            write_scrub_repairs(out, &format!("{prefix}          "), report);
+            write_scrub_repairs(out, &format!("{prefix}{cont_pad}"), report);
         }
         JobOutcome::Verify { report } => {
             let p = report.progress;
             if let Some(e) = job.error_message() {
                 let _ = writeln!(
                     out,
-                    "{prefix}{badge} verify    FAILED after {dur} ({} of {} checked): {e}",
+                    "{prefix}{badge} {lbl:<OP_LABEL_WIDTH$} FAILED after {dur} ({} of {} checked): {e}",
                     human_bytes(p.cursor),
                     human_bytes(p.total)
                 );
@@ -513,7 +551,7 @@ fn write_completed_job(out: &mut String, prefix: &str, job: &CompletedJob, style
                 let aborted = if job.is_aborted() { " (aborted)" } else { "" };
                 let _ = writeln!(
                     out,
-                    "{prefix}{badge} verify    {} checked, {} clean, {} mismatched{aborted}, in {dur}",
+                    "{prefix}{badge} {lbl:<OP_LABEL_WIDTH$} {} checked, {} clean, {} mismatched{aborted}, in {dur}",
                     human_bytes(p.total),
                     human_bytes(report.clean_bytes),
                     human_bytes(report.mismatched_bytes)
@@ -527,101 +565,71 @@ fn write_completed_job(out: &mut String, prefix: &str, job: &CompletedJob, style
             report,
         } => {
             let member = ferraid_core::meta::format_member_display_opt(disk, *guid);
-            let p = report.progress;
             let bytes = job.bytes_rebuilt().unwrap_or(0);
-            match &job.terminal {
-                JobTerminalState::Failed { message } => {
-                    let _ = writeln!(
-                        out,
-                        "{prefix}{badge} rebuild   {member} onto {dev_path} -- FAILED after {dur} ({} of {}): {message}",
-                        human_bytes(p.cursor),
-                        human_bytes(p.total)
-                    );
-                    let _ = writeln!(out, "{prefix}          re-run replace with a fresh device");
-                }
-                JobTerminalState::Cancelled => {
-                    let _ = writeln!(
-                        out,
-                        "{prefix}{badge} rebuild   {member} onto {dev_path} -- cancelled after {dur} ({} of {})",
-                        human_bytes(p.cursor),
-                        human_bytes(p.total)
-                    );
-                }
-                JobTerminalState::Interrupted => {
-                    let _ = writeln!(
-                        out,
-                        "{prefix}{badge} rebuild   {member} onto {dev_path} -- interrupted after {dur} ({} of {})",
-                        human_bytes(p.cursor),
-                        human_bytes(p.total)
-                    );
-                }
-                JobTerminalState::Succeeded => {
-                    let errs = if report.read_errors > 0 {
-                        format!(" ({} read errors reconstructed around)", report.read_errors)
-                    } else {
-                        String::new()
-                    };
-                    let _ = writeln!(
-                        out,
-                        "{prefix}{badge} rebuild   {member} onto {dev_path} -- ok: {} in {dur} ({}){errs}",
-                        human_bytes(bytes),
-                        human_rate(bytes, job.duration_ms)
-                    );
-                }
-            }
+            let errs = if report.read_errors > 0 {
+                format!(" ({} read errors reconstructed around)", report.read_errors)
+            } else {
+                String::new()
+            };
+            write_byte_terminal(
+                out,
+                &format!("{member} onto {dev_path}"),
+                report.progress,
+                format!(
+                    "{} in {dur} ({}){errs}",
+                    human_bytes(bytes),
+                    human_rate(bytes, job.duration_ms)
+                ),
+                Some("re-run replace with a fresh device"),
+            );
+        }
+        JobOutcome::SyncParity { disks, report } => {
+            let bytes = job.bytes_rebuilt().unwrap_or(0);
+            let errs = if report.read_errors > 0 {
+                format!(" ({} read errors reconstructed around)", report.read_errors)
+            } else {
+                String::new()
+            };
+            write_byte_terminal(
+                out,
+                disks,
+                report.progress,
+                format!(
+                    "{} in {dur} ({}){errs}",
+                    human_bytes(bytes),
+                    human_rate(bytes, job.duration_ms)
+                ),
+                None,
+            );
         }
         JobOutcome::Clear { disks, report } => {
-            let p = report.progress;
             let labels = if disks.is_empty() {
                 "data"
             } else {
                 disks.as_str()
             };
-            match &job.terminal {
-                JobTerminalState::Failed { message } => {
-                    let _ = writeln!(
-                        out,
-                        "{prefix}{badge} clear     {labels} -- FAILED after {dur} ({} of {}): {message}",
-                        human_bytes(p.cursor),
-                        human_bytes(p.total)
-                    );
-                }
-                JobTerminalState::Cancelled => {
-                    let _ = writeln!(
-                        out,
-                        "{prefix}{badge} clear     {labels} -- cancelled after {dur} ({} of {})",
-                        human_bytes(p.cursor),
-                        human_bytes(p.total)
-                    );
-                }
-                JobTerminalState::Interrupted => {
-                    let _ = writeln!(
-                        out,
-                        "{prefix}{badge} clear     {labels} -- interrupted after {dur} ({} of {})",
-                        human_bytes(p.cursor),
-                        human_bytes(p.total)
-                    );
-                }
-                JobTerminalState::Succeeded => {
-                    let failed = if report.failed_disks > 0 {
-                        format!(", {} failed", report.failed_disks)
-                    } else {
-                        String::new()
-                    };
-                    let _ = writeln!(
-                        out,
-                        "{prefix}{badge} clear     {labels} -- ok: {} ({} promoted{failed}) in {dur}",
-                        human_bytes(p.total),
-                        report.promoted_disks
-                    );
-                }
-            }
+            let failed = if report.failed_disks > 0 {
+                format!(", {} failed", report.failed_disks)
+            } else {
+                String::new()
+            };
+            write_byte_terminal(
+                out,
+                labels,
+                report.progress,
+                format!(
+                    "{} ({} promoted{failed}) in {dur}",
+                    human_bytes(report.progress.total),
+                    report.promoted_disks
+                ),
+                None,
+            );
         }
         JobOutcome::IdleClear { .. } => {
             if let Some(e) = job.error_message() {
                 let _ = writeln!(
                     out,
-                    "{prefix}{badge} intent-settle  FAILED after {dur}: {e}"
+                    "{prefix}{badge} {lbl:<OP_LABEL_WIDTH$} FAILED after {dur}: {e}"
                 );
             }
         }
@@ -774,26 +782,20 @@ pub fn format_status_styled(
 
         let mut health = match m.health {
             DiskHealth::Healthy => format!("{} healthy", style.badge_ok()),
-            DiskHealth::Rebuilding => {
+            DiskHealth::Rebuilding | DiskHealth::Syncing | DiskHealth::Clearing => {
+                let op_kind = match m.health {
+                    DiskHealth::Rebuilding => OpKind::Rebuild,
+                    DiskHealth::Syncing => OpKind::SyncParity,
+                    _ => OpKind::Clear,
+                };
                 let pct = st
-                    .op(OpKind::Rebuild)
-                    .map(|op| format!(" {}%", op.progress().pct()))
+                    .op(op_kind)
+                    .map(|op| format!(" {}%", op.pct()))
                     .unwrap_or_default();
                 format!(
                     "{} {}",
                     style.badge_run(),
-                    style.cyan(&format!("rebuilding{pct}"))
-                )
-            }
-            DiskHealth::Clearing => {
-                let pct = st
-                    .op(OpKind::Clear)
-                    .map(|op| format!(" {}%", op.progress().pct()))
-                    .unwrap_or_default();
-                format!(
-                    "{} {}",
-                    style.badge_run(),
-                    style.cyan(&format!("clearing{pct}"))
+                    style.cyan(&format!("{}{pct}", m.health.name()))
                 )
             }
             DiskHealth::ClearingFailed => {
@@ -912,7 +914,18 @@ pub fn format_status_styled(
     let _ = writeln!(out);
     let _ = writeln!(out, "{}", style.bold("VOLUMES"));
     if info.vdevs.is_empty() {
-        let _ = writeln!(out, "  (none published -- the array is still recovering)");
+        let reason = if st.state == ArrayState::Resyncing {
+            "waiting for startup parity resync"
+        } else if st
+            .members
+            .iter()
+            .any(|m| m.role == MemberRole::Data && m.health == DiskHealth::Clearing)
+        {
+            "data disks are still clearing"
+        } else {
+            "attaching ublk devices"
+        };
+        let _ = writeln!(out, "  (none published -- {reason})");
     } else {
         let mut vt = Table::styled(
             &[
@@ -1082,7 +1095,7 @@ pub fn format_watch_plain_line(
                 .eta_ms
                 .map(human_duration_ms)
                 .unwrap_or_else(|| "-".into());
-            (format!("{}:{}%", p.kind.name(), p.pct()), eta_s)
+            (format!("{}:{}%", p.kind.name(), op.pct()), eta_s)
         }
         None => ("idle".into(), "-".into()),
     };

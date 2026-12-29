@@ -391,7 +391,7 @@ impl ClearJob {
                 DiskHealth::ClearingFailed | DiskHealth::Failed | DiskHealth::Absent => {
                     self.record_failed_target(idx).await;
                 }
-                DiskHealth::Clearing | DiskHealth::Rebuilding => {}
+                DiskHealth::Clearing | DiskHealth::Rebuilding | DiskHealth::Syncing => {}
             }
         }
     }

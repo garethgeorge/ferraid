@@ -686,7 +686,7 @@ mod tests {
         assert!(text.contains("DISKS"), "got:\n{text}");
         assert!(text.contains("/mnt/d0"), "got:\n{text}");
         assert!(text.contains("LIVE EVENTS"), "got:\n{text}");
-        assert!(text.contains("rebuild started"), "got:\n{text}");
+        assert!(text.contains("rebuild failed disk started"), "got:\n{text}");
         assert!(
             text.contains("[v] Verify"),
             "footer must list [v] Verify:\n{text}"
@@ -1040,9 +1040,9 @@ mod tests {
         rec_snap.status.ops = vec![OpProgress {
             boot_id: 1,
             job_id: 1,
-            snapshot: LiveJobSnapshot::Recovery(RecoveryReport {
+            snapshot: LiveJobSnapshot::Resync(RecoveryReport {
                 progress: Progress {
-                    kind: OpKind::Recovery,
+                    kind: OpKind::Resync,
                     unit: OpUnit::Regions,
                     cursor: 1,
                     total: 4,
@@ -1067,9 +1067,7 @@ mod tests {
         assert!(state.handle_key(key(KeyCode::Char('c'))).is_none());
         assert!(matches!(
             state.modal,
-            Some(ConfirmModal::Cancel {
-                op: OpKind::Recovery
-            })
+            Some(ConfirmModal::Cancel { op: OpKind::Resync })
         ));
         state.modal = None;
 

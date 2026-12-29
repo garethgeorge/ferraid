@@ -84,7 +84,7 @@ impl CoreSnapshot {
                 array_name: meta.array_name.to_string(),
                 array_guid: meta.array_guid.as_guid(),
                 config_seqno,
-                state: ArrayState::Recovering,
+                state: ArrayState::Resyncing,
                 stats,
                 dirty_regions: 0,
                 members: Vec::new(),
@@ -183,7 +183,7 @@ impl TransitionTracker {
             self.last_array_state.set(next);
             let sev = match next {
                 ArrayState::Degraded => Severity::Error,
-                ArrayState::Rebuilding | ArrayState::Recovering => Severity::Warn,
+                ArrayState::Rebuilding | ArrayState::Resyncing => Severity::Warn,
                 ArrayState::Healthy => Severity::Info,
             };
             peek.emit_event(
@@ -822,7 +822,7 @@ mod tests {
     #[test]
     fn transition_tracker_detects_state_intent_and_mirror_edges() {
         let peek = PeekHandle::new(dummy_snapshot(1));
-        let tracker = TransitionTracker::new(ArrayState::Recovering, 0, 2);
+        let tracker = TransitionTracker::new(ArrayState::Resyncing, 0, 2);
 
         assert_eq!(tracker.next_snapshot_version(), 1);
         assert_eq!(tracker.next_snapshot_version(), 2);
@@ -872,7 +872,7 @@ mod tests {
         assert_eq!(
             evs[0].kind,
             EventKind::StateChanged {
-                from: ArrayState::Recovering,
+                from: ArrayState::Resyncing,
                 to: ArrayState::Healthy,
             }
         );

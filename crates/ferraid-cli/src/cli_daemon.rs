@@ -31,7 +31,7 @@ fn run_pool_service_with_tty_progress(
         } => {
             reporter
                 .get_or_insert_with(|| {
-                    crate::render::ProgressReporter::with_style("recovering", unit_bytes, style)
+                    crate::render::ProgressReporter::with_style("resyncing", unit_bytes, style)
                 })
                 .update(progress);
         }

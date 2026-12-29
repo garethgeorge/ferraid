@@ -15,9 +15,7 @@ use std::fmt::Write as _;
 use ferraid_control::control::errors::ExitClass;
 use ferraid_core::array::{DiskHealth, OpKind};
 use ferraid_core::meta::{Guid, MemberRole};
-use ferraid_proto::status::{
-    ArrayState, LastSweepSummary, LiveJobSnapshot, MemberStatus, StatusInfo,
-};
+use ferraid_proto::status::{ArrayState, LastSweepSummary, MemberStatus, StatusInfo};
 use ferraid_proto::telemetry::LatencyHist;
 
 use super::PoolSummary;
@@ -215,7 +213,7 @@ pub fn format_prometheus(pools: &[PromPool<'_>]) -> String {
             ArrayState::Healthy,
             ArrayState::Degraded,
             ArrayState::Rebuilding,
-            ArrayState::Recovering,
+            ArrayState::Resyncing,
         ] {
             let v = u8::from(info.status.state == candidate);
             let _ = writeln!(
@@ -636,22 +634,11 @@ pub fn format_prometheus(pools: &[PromPool<'_>]) -> String {
         for info in &online {
             let plbl = pool_labels(&info.status.array_name, info.status.array_guid);
             for op in &info.status.ops {
-                let ratio = match &op.snapshot {
-                    LiveJobSnapshot::Recovery(r) if r.total_bytes > 0 => {
-                        let done = r
-                            .bytes_rewritten
-                            .saturating_add(r.unrecoverable_bytes)
-                            .min(r.total_bytes);
-                        (done as f64) / (r.total_bytes as f64)
-                    }
-                    _ => {
-                        let p = op.progress();
-                        if p.total == 0 {
-                            if p.done { 1.0 } else { 0.0 }
-                        } else {
-                            (p.cursor.min(p.total) as f64) / (p.total as f64)
-                        }
-                    }
+                let (done, total) = op.byte_progress(info.status.region_size);
+                let ratio = if total == 0 {
+                    if op.progress().done { 1.0 } else { 0.0 }
+                } else {
+                    (done.min(total) as f64) / (total as f64)
                 };
                 let _ = writeln!(
                     out,
@@ -768,7 +755,7 @@ mod tests {
     use super::*;
     use crate::test_support::{sample_status_info, with_boot_uptime, with_vdev_count};
     use ferraid_core::array::{OpUnit, Progress, RecoveryReport};
-    use ferraid_proto::status::{JobTerminalState, LastSweepSummary, OpProgress};
+    use ferraid_proto::status::{JobTerminalState, LastSweepSummary, LiveJobSnapshot, OpProgress};
     use ferraid_proto::telemetry::{DevIoClassHist, DiskOsSnapshot};
 
     /// Strict Prometheus text exposition validator verifying:
@@ -971,9 +958,9 @@ mod tests {
         p2.status.ops.push(OpProgress {
             boot_id: 2,
             job_id: 1,
-            snapshot: LiveJobSnapshot::Recovery(RecoveryReport {
+            snapshot: LiveJobSnapshot::Resync(RecoveryReport {
                 progress: Progress {
-                    kind: OpKind::Recovery,
+                    kind: OpKind::Resync,
                     unit: OpUnit::Regions,
                     cursor: 0,
                     total: 4,
@@ -1038,9 +1025,9 @@ mod tests {
             r#"ferraid_pool_online{pool="cold",pool_guid="33333333333333333333333333333333"} 0"#
         ));
         assert!(text.contains(r#"ferraid_pool_needs_attention{pool="cold",pool_guid="33333333333333333333333333333333"} 1"#));
-        // Active recovery uses smooth byte-based progress ratio (256/1024 = 0.250000).
+        // Active resync uses smooth byte-based progress ratio (256/1024 = 0.250000).
         assert!(text.contains(
-            r#"ferraid_job_progress_ratio{pool="backup",pool_guid="22222222222222222222222222222222",job="recovery"} 0.250000"#
+            r#"ferraid_job_progress_ratio{pool="backup",pool_guid="22222222222222222222222222222222",job="resync"} 0.250000"#
         ));
         // Last sweep metrics for both scrub (p1) and verify (p2).
         assert!(text.contains("ferraid_last_sweep_repaired_parity{"));

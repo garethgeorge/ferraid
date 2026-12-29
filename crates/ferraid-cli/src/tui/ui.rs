@@ -5,7 +5,7 @@
 //! so `ratatui::backend::TestBackend` unit tests can inspect every widget
 //! deterministically without a real TTY.
 
-use ferraid_core::array::{DiskHealth, OpUnit};
+use ferraid_core::array::{DiskHealth, OpKind};
 use ferraid_core::meta::{MemberRole, MemberState};
 use ferraid_proto::rpc::Severity;
 use ferraid_proto::status::ArrayState;
@@ -388,7 +388,7 @@ fn render_header(state: &AppState, pool: &PoolSession, area: Rect, buf: &mut Buf
                 (Color::Cyan, "↻", "rebuilding (degraded)")
             }
             ArrayState::Rebuilding => (Color::Cyan, "↻", "rebuilding"),
-            ArrayState::Recovering => (Color::Cyan, "↻", "recovering"),
+            ArrayState::Resyncing => (Color::Cyan, "↻", "resyncing"),
         };
         let pool_switch = if state.pools.len() > 1 {
             format!(" ({}/{})", state.active_pool + 1, state.pools.len())
@@ -661,12 +661,8 @@ fn render_active_op(state: &AppState, pool: &PoolSession, area: Rect, buf: &mut 
     let st = &snap.status;
     if let Some(op) = st.ops.first() {
         let p = op.progress();
-        let unit_b = match p.unit {
-            OpUnit::Bytes => 1,
-            OpUnit::Regions => st.region_size,
-        };
-        let done_b = p.cursor.saturating_mul(unit_b);
-        let total_b = p.total.saturating_mul(unit_b);
+        let (done_b, total_b) = op.byte_progress(st.region_size);
+        let pct = op.pct();
         let rate_str = if op.rate.bytes_per_sec > 0 {
             format!("{}/s", human_bytes(op.rate.bytes_per_sec))
         } else {
@@ -686,14 +682,30 @@ fn render_active_op(state: &AppState, pool: &PoolSession, area: Rect, buf: &mut 
                 hints.push("[c] Cancel");
             }
         }
-        let title = if hints.is_empty() {
-            format!(" ACTIVE OPERATION: {} ", p.kind.name())
+        let target_health = match p.kind {
+            OpKind::SyncParity => Some(DiskHealth::Syncing),
+            OpKind::Clear => Some(DiskHealth::Clearing),
+            OpKind::Rebuild => Some(DiskHealth::Rebuilding),
+            _ => None,
+        };
+        let targets: Vec<String> = target_health
+            .map(|h| {
+                st.members
+                    .iter()
+                    .filter(|m| m.health == h)
+                    .map(ferraid_proto::status::MemberStatus::label)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let op_heading = if targets.is_empty() {
+            p.kind.label().to_string()
         } else {
-            format!(
-                " ACTIVE OPERATION: {} ── {} ",
-                p.kind.name(),
-                hints.join("  ")
-            )
+            format!("{} ({})", p.kind.label(), targets.join(", "))
+        };
+        let title = if hints.is_empty() {
+            format!(" ACTIVE OPERATION: {op_heading} ")
+        } else {
+            format!(" ACTIVE OPERATION: {op_heading} ── {} ", hints.join("  "))
         };
         let mut extras = format!(
             "elapsed: {}  status: {}",
@@ -719,14 +731,14 @@ fn render_active_op(state: &AppState, pool: &PoolSession, area: Rect, buf: &mut 
                 .split(inner);
             let label = format!(
                 "{:>3}%  {} / {}   {}   ETA {}",
-                p.pct(),
+                pct,
                 human_bytes(done_b),
                 human_bytes(total_b),
                 rate_str,
                 eta_str
             );
             Gauge::default()
-                .percent(u16::from(p.pct().min(100)))
+                .percent(u16::from(pct.min(100)))
                 .label(label)
                 .style(Style::default())
                 .gauge_style(fg_style(uc, Color::Cyan))
@@ -839,6 +851,7 @@ fn render_disks_table(state: &AppState, pool: &PoolSession, area: Rect, buf: &mu
             let (health_str, health_color) = match m.health {
                 DiskHealth::Healthy => ("● healthy".to_string(), Color::Green),
                 DiskHealth::Rebuilding => ("↻ rebuilding".to_string(), Color::Cyan),
+                DiskHealth::Syncing => ("↻ syncing".to_string(), Color::Cyan),
                 DiskHealth::Clearing => ("↻ clearing".to_string(), Color::Cyan),
                 DiskHealth::ClearingFailed => ("✖ clear-fail".to_string(), Color::Red),
                 DiskHealth::Failed => ("✖ failed".to_string(), Color::Red),
@@ -1161,9 +1174,18 @@ fn render_footer(state: &AppState, pool: &PoolSession, area: Rect, buf: &mut Buf
             fg_style(state.use_color, Color::Yellow),
         )
     } else {
+        let (show_pause, show_cancel) = match pool.snapshot.as_ref() {
+            Some(s) if !s.status.ops.is_empty() => (
+                s.status.ops.iter().any(op_is_pausable),
+                s.status.ops.iter().any(|o| o.cancellable),
+            ),
+            _ => (true, true),
+        };
+        let pause_hint = if show_pause { " [p] Pause" } else { "" };
+        let cancel_hint = if show_cancel { " [c] Cancel" } else { "" };
         (
             format!(
-                "{busy_prefix} [↑/↓] Disk [Enter] Detail [1/2/3] 30/60/120s [p] Pause [c] Cancel [s] Scrub [v] Verify [e] Filter [Tab] Pool [q] Quit "
+                "{busy_prefix} [↑/↓] Disk [Enter] Detail [1/2/3] 30/60/120s{pause_hint}{cancel_hint} [s] Scrub [v] Verify [e] Filter [Tab] Pool [q] Quit "
             ),
             fg_style(state.use_color, Color::DarkGray),
         )
@@ -1315,7 +1337,7 @@ mod tests {
     fn render_dashboard_displays_clearing_health_and_clearing_mount_label() {
         use crate::test_support::sample_status_info;
         use crate::tui::state::{AppState, PoolSession};
-        use ferraid_core::array::{ClearReport, OpKind, Progress};
+        use ferraid_core::array::{ClearReport, OpKind, OpUnit, Progress};
         use ferraid_core::meta::{Guid, MemberState};
         use ferraid_proto::status::{LiveJobSnapshot, OpProgress};
         use std::path::PathBuf;
@@ -1384,8 +1406,106 @@ mod tests {
             "clearing disks must show (clearing), not (unmnt):\n{rendered}"
         );
         assert!(
-            rendered.contains("ACTIVE OPERATION: clear ── [p] Pause ─"),
+            rendered.contains("ACTIVE OPERATION: clear new disk (data-0) ── [p] Pause ─"),
             "clear op box must offer [p] Pause without [c] Cancel:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("[c] Cancel"),
+            "footer must hide [c] Cancel during non-cancellable clear:\n{rendered}"
+        );
+
+        // Verify `DiskHealth::Syncing` + `ACTIVE OPERATION: sync new parity (...)` + hidden `[c] Cancel`.
+        let mut sync_info = sample_status_info("tank", Guid([0x21; 16]));
+        sync_info.status.members[1].state = MemberState::Syncing;
+        sync_info.status.members[1].health = DiskHealth::Syncing;
+        let sync_op = OpProgress {
+            boot_id: 1,
+            job_id: 3,
+            snapshot: LiveJobSnapshot::SyncParity(ferraid_core::array::RebuildReport {
+                target: ferraid_core::disk_ref::DiskRef::Parity(0),
+                progress: Progress {
+                    kind: OpKind::SyncParity,
+                    unit: OpUnit::Bytes,
+                    cursor: 512,
+                    total: 1024,
+                    done: false,
+                },
+                read_errors: 0,
+            }),
+            elapsed_ms: 1_000,
+            rate: Default::default(),
+            paused: false,
+            cancellable: false,
+        };
+        assert!(op_is_pausable(&sync_op));
+        sync_info.status.ops.push(sync_op);
+        app.apply_status(0, sync_info);
+        term.draw(|f| draw(f, &app)).unwrap();
+        let sync_buf = term.backend().buffer();
+        let mut sync_rendered = String::new();
+        for y in 0..sync_buf.area.height {
+            for x in 0..sync_buf.area.width {
+                sync_rendered.push_str(sync_buf[(x, y)].symbol());
+            }
+            sync_rendered.push('\n');
+        }
+        assert!(sync_rendered.contains("↻ syncing"), "got:\n{sync_rendered}");
+        assert!(
+            sync_rendered.contains("ACTIVE OPERATION: sync new parity (parity-0) ── [p] Pause ─"),
+            "got:\n{sync_rendered}"
+        );
+        assert!(
+            !sync_rendered.contains("[c] Cancel"),
+            "footer must hide [c] Cancel during non-cancellable sync:\n{sync_rendered}"
+        );
+
+        // Verify mid-region `Resync` fills the Gauge bar cells (not stuck at 0%)
+        // and hides both `[p] Pause` and `[c] Cancel` in the footer.
+        let mut resync_info = sample_status_info("tank", Guid([0x21; 16]));
+        resync_info.status.region_size = 1 << 30;
+        resync_info.status.state = ArrayState::Resyncing;
+        resync_info.status.ops.push(OpProgress {
+            boot_id: 1,
+            job_id: 1,
+            snapshot: LiveJobSnapshot::Resync(ferraid_core::array::RecoveryReport {
+                progress: Progress {
+                    kind: OpKind::Resync,
+                    unit: OpUnit::Regions,
+                    cursor: 0,
+                    total: 1,
+                    done: false,
+                },
+                bytes_rewritten: 13 << 20,
+                unrecoverable_bytes: 0,
+                total_bytes: 29 << 20,
+                was_clean: false,
+            }),
+            elapsed_ms: 1_000,
+            rate: Default::default(),
+            paused: false,
+            cancellable: false,
+        });
+        app.apply_status(0, resync_info);
+        term.draw(|f| draw(f, &app)).unwrap();
+        let resync_buf = term.backend().buffer();
+        let mut resync_rendered = String::new();
+        for y in 0..resync_buf.area.height {
+            for x in 0..resync_buf.area.width {
+                resync_rendered.push_str(resync_buf[(x, y)].symbol());
+            }
+            resync_rendered.push('\n');
+        }
+        assert!(
+            resync_rendered.contains("44%  13.0 MiB / 29.0 MiB"),
+            "got:\n{resync_rendered}"
+        );
+        assert!(
+            resync_rendered.contains('█'),
+            "mid-region resync gauge bar must render filled cells:\n{resync_rendered}"
+        );
+        assert!(
+            !resync_rendered.contains("[p] Pause") && !resync_rendered.contains("[c] Cancel"),
+            "footer must hide [p] Pause and [c] Cancel during resync:\n{resync_rendered}"
         );
     }
 }
