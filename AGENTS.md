@@ -151,6 +151,15 @@ crate.
     `FERRAID_TEST_SEED=0xHEX`) and append one `(seed, note)` entry to
     `REGRESSION_SEEDS` in `crates/ferraid-sim/tests/sim/array/fuzz_smoke.rs` alongside
     the fix.
+- **Semantic commit messages (Conventional Commits):** every commit uses
+  `<type>[optional (scope)][!]: <imperative lowercase summary>` (`feat`, `fix`,
+  `refactor`, `perf`, `test`, `docs`, `build`, `chore`, `ci`), `<= 72` chars on
+  the subject line, with no trailing period. Describe the concrete user- or
+  system-visible change for a future reader of `git log` — strictly ban
+  meaningless internal process prefixes or labels (`Phase 0:`, `Wave 2:`,
+  `Step 3:`, `P0:`, ticket/plan IDs). Non-trivial commits include a blank line
+  followed by a concise body explaining *what* changed and *why* (bulleted
+  highlights for multi-area changes, noting any breaking format/CLI shifts).
 
 ## Crate ownership map
 
