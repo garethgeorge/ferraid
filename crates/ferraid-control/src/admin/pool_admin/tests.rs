@@ -4870,3 +4870,278 @@ fn add_parity_commits_syncing_with_blank_p2_checks_cover_and_removes_zero_resync
     assert_eq!(remaining_cp.entries.len(), 1);
     assert_eq!(remaining_cp.entries[0].old_part_uuid, sibling_pu);
 }
+
+#[test]
+fn shrink_then_grow_clearing_and_precleared_cleans_stale_nonzero_parity_tail() {
+    use ferraid_core::array::OpKind;
+    use ferraid_core::blockdev::AlignedBuf;
+    use ferraid_datapath::coordinator::{
+        CoordHandle, CoordMsg, QueueBridge, StartOptions, VdevOp, spawn_with_options,
+    };
+    use ferraid_proto::status::{JobOutcome, JobTerminalState};
+    use std::os::unix::fs::FileExt;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let io_roundtrip =
+        |handle: &CoordHandle, vdev: usize, op: VdevOp| -> (i32, Option<AlignedBuf>) {
+            let bridge = QueueBridge::new().unwrap();
+            handle.send(CoordMsg::Io {
+                vdev,
+                tag: 0,
+                op,
+                reply: Arc::clone(&bridge),
+            });
+            let mut counter = 0u64;
+            let fd = bridge.eventfd_raw();
+            loop {
+                let rc =
+                    unsafe { libc::read(fd, &mut counter as *mut u64 as *mut libc::c_void, 8) };
+                if rc == 8 {
+                    break;
+                }
+                assert_eq!(
+                    std::io::Error::last_os_error().kind(),
+                    std::io::ErrorKind::Interrupted
+                );
+            }
+            let mut replies = bridge.drain();
+            assert_eq!(replies.len(), 1);
+            let r = replies.pop().unwrap();
+            (r.result, r.data)
+        };
+
+    let write_bytes = |handle: &CoordHandle, vdev: usize, off: u64, bytes: &[u8]| {
+        let mut buf = AlignedBuf::new(bytes.len());
+        buf.as_mut_slice().copy_from_slice(bytes);
+        let (rc, _) = io_roundtrip(handle, vdev, VdevOp::Write { off, data: buf });
+        assert_eq!(rc, bytes.len() as i32);
+    };
+    let read_bytes = |handle: &CoordHandle, vdev: usize, off: u64, len: usize| -> Vec<u8> {
+        let buf = AlignedBuf::new(len);
+        let (rc, data) = io_roundtrip(handle, vdev, VdevOp::Read { off, buf });
+        assert_eq!(rc, len as i32);
+        data.unwrap().as_slice().to_vec()
+    };
+    let flush_vdev = |handle: &CoordHandle, vdev: usize| {
+        let (rc, _) = io_roundtrip(handle, vdev, VdevOp::Flush);
+        assert_eq!(rc, 0);
+    };
+
+    for precleared in [false, true] {
+        let mode = if precleared { "precleared" } else { "clearing" };
+        let dir = tempdir();
+        let pools_dir = dir.path().join("pools");
+        let run_dir = dir.path().join("run");
+        let pool_name = if precleared { "stgpre" } else { "stgclr" };
+
+        // Start with small d0 (8 MiB), large d1_old (14 MiB), and large p0 (14 MiB).
+        let d0 = dir.path().join("d0.img");
+        let d1_old = dir.path().join("d1_old.img");
+        let p0 = dir.path().join("p0.img");
+        make_disk(&d0, 8 << 20);
+        make_disk(&d1_old, 14 << 20);
+        make_disk(&p0, 14 << 20);
+
+        create_pool_in(
+            pool_name,
+            &[d0.clone(), d1_old.clone()],
+            std::slice::from_ref(&p0),
+            ConfigPlacement::OnDisk,
+            DataInitMode::Fresh,
+            &pools_dir,
+        );
+        let scan = ScanConfig::only_dir(dir.path());
+        let lp0 = open_pool_in(pool_name, &scan, Some(&pools_dir)).unwrap();
+        let d0_usable = lp0
+            .meta
+            .members
+            .iter()
+            .find(|m| m.label() == "data-0")
+            .unwrap()
+            .usable_bytes;
+        let small_cover = ferraid_core::layout::align_up(d0_usable, u64::from(lp0.meta.io_align));
+        let large_cover = lp0.meta.parity_cover();
+        assert!(large_cover > small_cover);
+        drop(lp0);
+
+        let mut start_opts = StartOptions::for_pool(pool_name);
+        start_opts.host_config_dir = Some(pools_dir.clone());
+        start_opts.scan = scan.clone();
+
+        // 1. Boot, write non-zero bytes into d0 AND into d1_old's upper tail
+        //    [small_cover..large_cover) so parity disk p0 holds real non-zero
+        //    bytes in its upper tail, then stop cleanly.
+        let d0_payload = vec![0x3Cu8; 64 << 10];
+        let old_tail_payload = vec![0xA5u8; 256 << 10];
+        let tail_off = small_cover;
+        assert!(tail_off + (old_tail_payload.len() as u64) <= large_cover);
+        {
+            let boot = spawn_with_options(start_opts.clone()).unwrap();
+            boot.waiter.wait().unwrap();
+            write_bytes(&boot.handle, 0, 0, &d0_payload);
+            write_bytes(&boot.handle, 1, tail_off, &old_tail_payload);
+            flush_vdev(&boot.handle, 0);
+            flush_vdev(&boot.handle, 1);
+            // Fail data-1 online so offline `disk remove data-1` can shrink the pool.
+            boot.handle.fail("data-1".into()).unwrap();
+            boot.handle.settle().unwrap();
+            boot.handle.shutdown();
+            boot.join.join().unwrap().unwrap();
+        }
+
+        // Verify parity-0's GPT Partition 1 upper tail on disk is non-zero!
+        let p0_layout = find_member_gpt_layout(&p0).unwrap().unwrap();
+        let read_p0_tail = || -> Vec<u8> {
+            let mut buf = vec![0u8; old_tail_payload.len()];
+            std::fs::File::open(&p0)
+                .unwrap()
+                .read_exact_at(&mut buf, p0_layout.payload_start + tail_off)
+                .unwrap();
+            buf
+        };
+        assert!(
+            read_p0_tail().iter().any(|&b| b != 0),
+            "{mode}: parity-0 upper tail must hold non-zero bytes from removed d1_old"
+        );
+
+        // 2. Offline `disk remove data-1` (shrinks `parity_cover` to `small_cover`),
+        //    boot to resync prefix [0..small_cover), and stop cleanly.
+        let rem = remove_disk_with_options(
+            pool_name,
+            &scan,
+            "data-1",
+            &RemoveOptions {
+                host_config_dir: Some(pools_dir.clone()),
+                run_dir: Some(run_dir.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rem.removed.label(), "data-1");
+        let lp_shrunk = open_pool_in(pool_name, &scan, Some(&pools_dir)).unwrap();
+        assert_eq!(lp_shrunk.meta.parity_cover(), small_cover);
+        drop(lp_shrunk);
+        {
+            let boot = spawn_with_options(start_opts.clone()).unwrap();
+            boot.waiter.wait().unwrap();
+            boot.handle.settle().unwrap();
+            boot.handle.shutdown();
+            boot.join.join().unwrap().unwrap();
+        }
+        // Confirm stale non-zero bytes STILL sit in p0's upper tail after shrink!
+        assert!(
+            read_p0_tail().iter().any(|&b| b != 0),
+            "{mode}: stale non-zero parity bytes must remain in p0 upper tail after shrink"
+        );
+
+        // 3. Offline `disk add` a new larger disk `d1_new` (14 MiB) using either
+        //    default online `Clear` or `--precleared`.
+        let d1_new = dir.path().join("d1_new.img");
+        make_disk(&d1_new, 14 << 20);
+        if !precleared {
+            // Poison d1_new payload past GPT headers with non-zero bytes to prove online Clear zeroes it.
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&d1_new)
+                .unwrap();
+            f.write_all_at(&vec![0x5Au8; 256 << 10], 2 << 20).unwrap();
+            f.sync_data().unwrap();
+        }
+        let add_rep = add_data_disks_with_options(
+            pool_name,
+            &scan,
+            std::slice::from_ref(&d1_new),
+            &AddOptions {
+                clear_mode: if precleared {
+                    DataClearMode::Precleared
+                } else {
+                    DataClearMode::Clear
+                },
+                host_config_dir: Some(pools_dir.clone()),
+                run_dir: Some(run_dir.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(add_rep.added[0].0, "data-1");
+        if precleared {
+            assert_eq!(add_rep.parity_resync_kind, AddParityResyncKind::TailOnly);
+        } else {
+            assert_eq!(add_rep.clearing_disks, 1);
+            assert_eq!(add_rep.parity_resync_kind, AddParityResyncKind::None);
+        }
+
+        // 4. Boot, wait for `Clear` (or tail recovery) to finish, write fresh
+        //    guest bytes into `data-1`'s grown tail, run full `verify` (0 mismatches),
+        //    fail `data-1`, and confirm degraded read reconstructs the grown tail!
+        let boot = spawn_with_options(start_opts).unwrap();
+        boot.waiter.wait().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "{mode}: timed out waiting for grown disk to become Healthy"
+            );
+            let st = boot.handle.status().unwrap();
+            let all_ok = st.members.len() == 3
+                && st.members.iter().all(|m| {
+                    m.state == MemberState::Ok
+                        && m.health == ferraid_core::array::DiskHealth::Healthy
+                });
+            if all_ok && st.op(OpKind::Clear).is_none() && st.op(OpKind::Recovery).is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let new_tail_payload: Vec<u8> = (0..(256 << 10))
+            .map(|i| ((i * 13 + 7) & 0xFF) as u8)
+            .collect();
+        write_bytes(&boot.handle, 1, tail_off, &new_tail_payload);
+        flush_vdev(&boot.handle, 1);
+
+        let vh = boot.handle.scrub_or_verify(true).unwrap();
+        let v_deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            assert!(Instant::now() < v_deadline, "{mode}: verify timed out");
+            let st = boot.handle.status().unwrap();
+            if let Some(done) = st
+                .recent_jobs
+                .iter()
+                .find(|j| j.boot_id == vh.boot_id && j.job_id == vh.job_id)
+            {
+                assert_eq!(done.terminal, JobTerminalState::Succeeded);
+                match &done.outcome {
+                    JobOutcome::Verify { report } => {
+                        assert_eq!(
+                            report.mismatched_bytes, 0,
+                            "{mode}: verify must report 0 mismatches after shrink-then-grow"
+                        );
+                    }
+                    other => panic!("{mode}: expected Verify outcome, got {other:?}"),
+                }
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // Fail `data-1` and verify degraded reconstruction of prefix AND grown tail!
+        boot.handle.fail("data-1".into()).unwrap();
+        assert_eq!(read_bytes(&boot.handle, 0, 0, d0_payload.len()), d0_payload);
+        assert_eq!(
+            read_bytes(&boot.handle, 1, 0, 64 << 10),
+            vec![0u8; 64 << 10],
+            "{mode}: degraded read of grown disk prefix must be all-zero"
+        );
+        assert_eq!(
+            read_bytes(&boot.handle, 1, tail_off, new_tail_payload.len()),
+            new_tail_payload,
+            "{mode}: degraded read of grown disk upper tail must match written bytes bit-for-bit"
+        );
+
+        boot.handle.settle().unwrap();
+        boot.handle.shutdown();
+        boot.join.join().unwrap().unwrap();
+    }
+}

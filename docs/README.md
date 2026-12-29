@@ -17,7 +17,7 @@ It intentionally complements rather than duplicates:
 |---|---|
 | [architecture.md](architecture.md) | 9-crate dependency DAG, feature flags, pure-core monomorphization boundary, production threading (`ferraid-vd{vdev}` ⇄ `ferraid-coord` ⇄ `ferraid-ipc` / `ferraid-watchdog`), and end-to-end read/write/flush/recovery/rebuild/shutdown dataflows |
 | [invariants.md](invariants.md) | Load-bearing correctness, durability, config commit, concurrency, memory, ownership, and code-hygiene invariants as **Invariant → Why → Code Anchor → Enforcer**, plus the 7-canary falsifiability matrix |
-| [formats-and-metadata.md](formats-and-metadata.md) | `SealedPage` / `AbPair`, `ConfigPage` / `ArrayMeta`, 1-phase uniform `ConfigMirror` protocol, `IntentLog`, `RebuildState`, UEFI GPT partition conventions, Type GUIDs, host directory, runtime files, and format evolution rules |
+| [formats-and-metadata.md](formats-and-metadata.md) | `SealedPage` / `AbPair`, `ConfigPage` / `ArrayMeta`, 1-phase uniform `ConfigMirror` protocol, `IntentLog`, `TaskCheckpoints`, UEFI GPT partition conventions, Type GUIDs, host directory, runtime files, and format evolution rules |
 | [contracts.md](contracts.md) | `BlockDev` / `AlignedBuf` / `UringDev`, `ublk` target & `UBLK_F_USER_RECOVERY`, centralized device opens & discovery/assembly, unified planning/preflight/confirmation (`TargetAssessment`, `fingerprint_plan`, `OfflineOp`), dual-socket NDJSON IPC & telemetry, CLI output / `ExitClass`, TUI keybindings, and `systemd` / `udev` / `tmpfiles.d` integration |
 | [reusable-components.md](reusable-components.md) | "Reuse, don't reinvent" catalog of canonical shared primitives, test utilities, and VM harnesses across all 9 crates, paired with forbidden alternatives |
 | [testing.md](testing.md) | Verification tiers and Cargo profiles, test-type decision matrix, `SimDev` / `SimExecutor` physics, `ferraid-sim` suites and regression seeds, all 14 `fuzz_*` and 15 `prop_*` targets, `./scripts/bolero.sh` wrapper traps, Tier 3 KVM VM conformance (`ferraid-test`), combined coverage (`nix/run-coverage.sh`), and benchmarks |
@@ -32,7 +32,7 @@ Start with the minimal set of docs relevant to your change:
   2. [invariants.md](invariants.md) (trust model, write-hole, durability, and `RefCell` rules)
   3. [reusable-components.md](reusable-components.md) (`AlignedBuf`, `ScratchPool`, `sync::join`, `AsyncMutex`, `RangeLockTable`)
   4. [crates/ferraid-parity/README.md](../crates/ferraid-parity/README.md) when modifying `GF(2^8)` encoding/reconstruction
-- **On-disk formats, GPT layout, `ConfigMirror` commit, `IntentLog`, or `RebuildState`:**
+- **On-disk formats, GPT layout, `ConfigMirror` commit, `IntentLog`, or `TaskCheckpoints`:**
   1. [formats-and-metadata.md](formats-and-metadata.md)
   2. [invariants.md](invariants.md) (`parent_hash` rule, `parity_epoch`, and evolution rules)
   3. [testing.md](testing.md) (`fuzz_*` byte targets, `prop_*` tests, `fuzz_config_2pc`, and canaries)

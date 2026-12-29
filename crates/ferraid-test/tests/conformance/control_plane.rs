@@ -107,6 +107,38 @@ impl ChildGuard {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
+
+    fn try_wait_with_output(
+        &mut self,
+    ) -> Result<Option<(std::process::ExitStatus, String, String)>> {
+        let Some(ref mut child) = self.child else {
+            return Ok(None);
+        };
+        if child.try_wait()?.is_some() {
+            let c = self.child.take().unwrap();
+            let output = c.wait_with_output()?;
+            return Ok(Some((
+                output.status,
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            )));
+        }
+        Ok(None)
+    }
+
+    fn kill_and_capture_output(&mut self) -> (String, String) {
+        let Some(mut c) = self.child.take() else {
+            return (String::new(), String::new());
+        };
+        let _ = c.kill();
+        match c.wait_with_output() {
+            Ok(output) => (
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            ),
+            Err(_) => (String::new(), String::new()),
+        }
+    }
 }
 
 impl Drop for ChildGuard {
@@ -122,7 +154,7 @@ impl Drop for ChildGuard {
 
 struct Doc2PoolFixture {
     data_loops: Vec<LoopDev>,
-    _parity_loops: Vec<LoopDev>,
+    parity_loops: Vec<LoopDev>,
     /// Short `/tmp/fr-XXXXXX` runtime dir so `<run_dir>/pools/<32-hex>/admin.sock`
     /// stays strictly below Linux's 108-byte `SUN_LEN` limit; cleaned up on `Drop`.
     _run_dir: tempfile::TempDir,
@@ -140,6 +172,16 @@ impl Doc2PoolFixture {
         data_count: usize,
         parity_count: usize,
         disk_bytes: u64,
+    ) -> Result<Self> {
+        let data_sizes = vec![disk_bytes; data_count];
+        let parity_sizes = vec![disk_bytes; parity_count];
+        Self::create_with_sizes(pool_name, &data_sizes, &parity_sizes)
+    }
+
+    fn create_with_sizes(
+        pool_name: &str,
+        data_sizes: &[u64],
+        parity_sizes: &[u64],
     ) -> Result<Self> {
         let ferraid_bin = find_ferraid_binary()?;
         let dir = tempfile::Builder::new()
@@ -166,17 +208,17 @@ impl Doc2PoolFixture {
         fs::set_permissions(&var_dir, fs::Permissions::from_mode(0o755))?;
         fs::set_permissions(&var_pools_dir, fs::Permissions::from_mode(0o755))?;
 
-        let mut data_loops = Vec::with_capacity(data_count);
-        for i in 0..data_count {
+        let mut data_loops = Vec::with_capacity(data_sizes.len());
+        for (i, &size) in data_sizes.iter().enumerate() {
             let img = dir.path().join(format!("data{i}.img"));
-            create_sized_file(&img, disk_bytes)?;
+            create_sized_file(&img, size)?;
             data_loops.push(LoopDev::attach(&img, true)?);
         }
 
-        let mut parity_loops = Vec::with_capacity(parity_count);
-        for i in 0..parity_count {
+        let mut parity_loops = Vec::with_capacity(parity_sizes.len());
+        for (i, &size) in parity_sizes.iter().enumerate() {
             let img = dir.path().join(format!("parity{i}.img"));
-            create_sized_file(&img, disk_bytes)?;
+            create_sized_file(&img, size)?;
             parity_loops.push(LoopDev::attach(&img, true)?);
         }
 
@@ -196,7 +238,7 @@ impl Doc2PoolFixture {
 
         Ok(Self {
             data_loops,
-            _parity_loops: parity_loops,
+            parity_loops,
             _run_dir: run_dir_guard,
             _dir: dir,
             pool_name: pool_name.to_string(),
@@ -289,6 +331,41 @@ impl Doc2PoolFixture {
             if Instant::now() >= deadline {
                 bail!(
                     "timed out waiting for pool {guid} socket {} to become ready",
+                    sock.display()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn wait_ready_worker(
+        &self,
+        guid: &str,
+        worker: &mut ChildGuard,
+        timeout: Duration,
+    ) -> Result<StatusInfo> {
+        let sock = self.admin_sock(guid);
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Ok(WireResponse {
+                resp: RpcResponse::Status(info),
+                ..
+            }) = uds_rpc_sync(&sock, RpcRequest::Status)
+                && !info.vdevs.is_empty()
+                && info.status.last_job(OpKind::Recovery).is_some()
+            {
+                return Ok(info);
+            }
+            if let Some((st, out, err)) = worker.try_wait_with_output()? {
+                bail!(
+                    "worker '{}' exited early ({st}) before pool {guid} became ready\nstdout:\n{out}\nstderr:\n{err}",
+                    worker.label
+                );
+            }
+            if Instant::now() >= deadline {
+                let (out, err) = worker.kill_and_capture_output();
+                bail!(
+                    "timed out waiting for pool {guid} socket {} to become ready\nstdout:\n{out}\nstderr:\n{err}",
                     sock.display()
                 );
             }
@@ -2212,5 +2289,662 @@ fn live_daemon_o_excl_blocks_child_partition_mount_and_post_stop_mount_sees_xfs_
         payload.len(),
     );
     direct_guard.unmount()?;
+    Ok(())
+}
+
+/// End-to-end KVM VM conformance for growing a pool with a larger `--data` disk
+/// over non-zero garbage pre-filled in `parity-0`'s upper tail:
+/// 1. Existing mounted ext4 on `data-0` serves immediately while `data-1` is
+///    withheld during online background `Clear` (Payload + ParityTail).
+/// 2. Background `Clear` zeroes `data-1` AND `parity-0`'s garbage tail, promotes
+///    `data-1` (`Clearing -> Ok`), and late-attaches `/dev/disk/by-ferraid/<pool>/data-1`.
+/// 3. `mkfs.ext4` + mount + I/O spanning into `data-1`'s grown tail + `verify`
+///    passes with 0 mismatches!
+#[test]
+#[ignore]
+fn conformance_online_clear_grow_over_nonzero_parity_tail_and_late_attach() -> Result<()> {
+    use ferraid_core::array::DiskHealth;
+    use ferraid_core::meta::{MemberRole, MemberState};
+    use ferraid_datapath::disk::host_config::{CONFIG_IMG_FILENAME, read_verified_config_img};
+    use ferraid_datapath::disk::member_format::find_member_gpt_layout;
+    use std::os::unix::fs::FileExt;
+
+    let small_bytes = SMALL_DISK_BYTES; // 96 MiB
+    let large_bytes = 160u64 << 20; // 160 MiB
+    let fx = Doc2PoolFixture::create_with_sizes("cleargrow", &[small_bytes], &[large_bytes])?;
+    let guid = fx.find_pool_guid()?;
+
+    // 1. Boot, format ext4 on data-0, write verified workload, unmount, stop cleanly.
+    let base_cfg = WorkloadConfig {
+        seed: 2029,
+        num_files: 16,
+        min_file_size: 4096,
+        max_file_size: 128 * 1024,
+    };
+    let symlink_d0 = PathBuf::from(format!("/dev/disk/by-ferraid/{}/data-0", fx.pool_name));
+    let symlink_d1 = PathBuf::from(format!("/dev/disk/by-ferraid/{}/data-1", fx.pool_name));
+    let mnt_d0 = fx.dir().join("mnt_d0");
+    let mnt_d1 = fx.dir().join("mnt_d1");
+    fs::create_dir_all(&mnt_d0)?;
+    fs::create_dir_all(&mnt_d1)?;
+    {
+        let mut w1 = fx.spawn_serve()?;
+        fx.wait_ready(&guid, Duration::from_secs(30))?;
+        test_fs::mkfs(&symlink_d0, FsType::Ext4)?;
+        let g0 = test_fs::mount(&symlink_d0, &mnt_d0)?;
+        workload::run_workload(&mnt_d0, &base_cfg)?;
+        g0.unmount()?;
+        stop_pool_cleanly(&fx, &mut w1)?;
+    }
+
+    // 2. Pre-fill parity-0's upper tail [old_parity_cover .. parity_payload_len)
+    //    directly on the parity loop device with explicit 0xA5 non-zero garbage.
+    let cfg_img = fx
+        .var_dir
+        .join("pools")
+        .join(&guid)
+        .join(CONFIG_IMG_FILENAME);
+    let old_cover = read_verified_config_img(&cfg_img)
+        .ok_or_else(|| anyhow!("missing verified config.img at {}", cfg_img.display()))?
+        .meta
+        .parity_cover();
+    let p0_layout = find_member_gpt_layout(fx.parity_loops[0].path())?
+        .ok_or_else(|| anyhow!("missing GPT layout on parity-0"))?;
+    ensure!(
+        p0_layout.payload_len > old_cover,
+        "parity-0 payload_len ({}) must exceed old_cover ({old_cover})",
+        p0_layout.payload_len
+    );
+    {
+        let p0_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(fx.parity_loops[0].path())
+            .context("open parity-0 loop device to pre-fill tail garbage")?;
+        let chunk = vec![0xA5u8; 1 << 20];
+        let mut written = 0u64;
+        let tail_len = p0_layout.payload_len - old_cover;
+        while written < tail_len {
+            let n = ((tail_len - written) as usize).min(chunk.len());
+            p0_file.write_all_at(&chunk[..n], p0_layout.payload_start + old_cover + written)?;
+            written += n as u64;
+        }
+        p0_file.sync_all()?;
+        let mut check = vec![0u8; 4096];
+        p0_file.read_exact_at(&mut check, p0_layout.payload_start + old_cover)?;
+        ensure!(
+            check.iter().all(|&b| b == 0xA5),
+            "parity tail pre-fill failed"
+        );
+    }
+
+    // 3. Offline `ferraid disk add --data` with a larger 160 MiB disk (also
+    //    containing non-zero bytes inside payload) using default online `Clear`.
+    let new_d1_img = fx.dir().join("data1_large.img");
+    create_sized_file(&new_d1_img, large_bytes)?;
+    let new_d1_loop = LoopDev::attach(&new_d1_img, true)?;
+    {
+        let f = OpenOptions::new().write(true).open(new_d1_loop.path())?;
+        // Write non-zero bytes past GPT/FS signature offsets so blank probe passes
+        // and Clear must actually zero the payload.
+        f.write_all_at(&vec![0x5Cu8; 1 << 20], 4 << 20)?;
+        f.sync_all()?;
+    }
+    let add_out = run_cmd_ok(
+        fx.cmd()
+            .args(["disk", "add", &fx.pool_name, "--data"])
+            .arg(new_d1_loop.path())
+            .args(["--run-dir"])
+            .arg(&fx.run_dir)
+            .arg("--yes"),
+    )?;
+    ensure!(
+        add_out.contains("added data disk data-1") && add_out.contains("committed as clearing"),
+        "unexpected disk add output:\n{add_out}"
+    );
+
+    // 4. Start pool: data-0 serves immediately with clean=true; mount data-0 R/W
+    //    and issue live I/O while data-1 clears and late-attaches!
+    let mut w2 = fx.spawn_serve()?;
+    let st_boot = fx.wait_ready(&guid, Duration::from_secs(30))?;
+    ensure!(
+        st_boot
+            .status
+            .last_job(OpKind::Recovery)
+            .and_then(|j| j.recovery_report())
+            .is_some_and(|r| r.was_clean),
+        "growing with online Clearing must boot clean (0 blocking parity recovery)"
+    );
+    let g0 = test_fs::mount(&symlink_d0, &mnt_d0)?;
+    workload::verify_workload(&mnt_d0, &base_cfg)?;
+    {
+        let mut f = fs::File::create(mnt_d0.join("live_during_clear.bin"))?;
+        f.write_all(b"served-immediately-while-clearing")?;
+        f.sync_all()?;
+    }
+
+    // 5. Wait for background `Clear` to complete and `data-1` to late-attach.
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let st = match uds_rpc_sync(&fx.admin_sock(&guid), RpcRequest::Status)?.resp {
+            RpcResponse::Status(s) => s,
+            other => bail!("unexpected Status: {other:?}"),
+        };
+        let all_ok = st
+            .status
+            .members
+            .iter()
+            .filter(|m| m.role == MemberRole::Data)
+            .all(|m| m.state == MemberState::Ok && m.health == DiskHealth::Healthy);
+        if all_ok
+            && st.vdevs.len() == 2
+            && st.status.op(OpKind::Clear).is_none()
+            && symlink_d1.exists()
+        {
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "timed out waiting for data-1 clear + late-attach: {st:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // Confirm `ublk.json` now records BOTH data-0 and data-1 in numeric slot order.
+    let ublk_tbl: UblkRecoveryTable =
+        read_ublk_table(&fx.pool_run_dir(&guid).join("ublk.json"))?
+            .ok_or_else(|| anyhow!("missing ublk.json after late-attach"))?;
+    let labels: Vec<&str> = ublk_tbl.devices.iter().map(|d| d.label.as_str()).collect();
+    ensure!(
+        labels == vec!["data-0", "data-1"],
+        "ublk.json must list [data-0, data-1] in slot order, got {labels:?}"
+    );
+
+    // 6. `mkfs.ext4` on late-attached `data-1`, mount it, write workload + a
+    //    file large enough to populate blocks past `old_cover`, and assert
+    //    `ferraid scrub --verify-only` reports 0 mismatches!
+    test_fs::mkfs(&symlink_d1, FsType::Ext4)?;
+    let g1 = test_fs::mount(&symlink_d1, &mnt_d1)?;
+    let grown_cfg = WorkloadConfig {
+        seed: 2030,
+        num_files: 16,
+        min_file_size: 4096,
+        max_file_size: 128 * 1024,
+    };
+    workload::run_workload(&mnt_d1, &grown_cfg)?;
+    {
+        // Write 110 MiB to force allocations well into [old_cover..160 MiB).
+        let mut f = fs::File::create(mnt_d1.join("tail_span.bin"))?;
+        let block = vec![0x6Du8; 1 << 20];
+        for _ in 0..110 {
+            f.write_all(&block)?;
+        }
+        f.sync_all()?;
+    }
+
+    run_verify_zero_mismatches(&fx, &guid)?;
+    workload::verify_workload(&mnt_d0, &base_cfg)?;
+    workload::verify_workload(&mnt_d1, &grown_cfg)?;
+
+    g1.unmount()?;
+    g0.unmount()?;
+    stop_pool_cleanly(&fx, &mut w2)?;
+    Ok(())
+}
+
+/// End-to-end KVM VM conformance for `ferraid disk add --parity` (P -> P+Q):
+/// instant online boot (`clean=true`), mounted ext4 serves immediately while
+/// background `SyncParity` fills `parity-1` (`Q`), `verify` reports 0 mismatches,
+/// and newly synced `Q` accurately reconstructs `data-0` when `data-0` + `parity-0`
+/// are both failed!
+#[test]
+#[ignore]
+fn conformance_online_parity_add_sync_and_verify() -> Result<()> {
+    use ferraid_core::array::DiskHealth;
+    use ferraid_core::meta::{MemberRole, MemberState};
+    use std::os::unix::fs::FileExt;
+
+    let fx = Doc2PoolFixture::create("syncqvm", 2, 1, SMALL_DISK_BYTES)?;
+    let guid = fx.find_pool_guid()?;
+    let symlink_d0 = PathBuf::from(format!("/dev/disk/by-ferraid/{}/data-0", fx.pool_name));
+    let mnt_d0 = fx.dir().join("mnt_d0");
+    fs::create_dir_all(&mnt_d0)?;
+    let base_cfg = WorkloadConfig {
+        seed: 2031,
+        num_files: 16,
+        min_file_size: 4096,
+        max_file_size: 128 * 1024,
+    };
+
+    // 1. Seed ext4 workload on data-0 and stop cleanly.
+    {
+        let mut w1 = fx.spawn_serve()?;
+        fx.wait_ready(&guid, Duration::from_secs(30))?;
+        test_fs::mkfs(&symlink_d0, FsType::Ext4)?;
+        let g0 = test_fs::mount(&symlink_d0, &mnt_d0)?;
+        workload::run_workload(&mnt_d0, &base_cfg)?;
+        g0.unmount()?;
+        stop_pool_cleanly(&fx, &mut w1)?;
+    }
+
+    // 2. Offline `ferraid disk add --parity` with a fresh Q disk pre-filled with
+    //    non-zero bytes past GPT headers.
+    let q_img = fx.dir().join("parity1_q.img");
+    create_sized_file(&q_img, SMALL_DISK_BYTES)?;
+    let q_loop = LoopDev::attach(&q_img, true)?;
+    {
+        let f = OpenOptions::new().write(true).open(q_loop.path())?;
+        f.write_all_at(&vec![0xE3u8; 1 << 20], 4 << 20)?;
+        f.sync_all()?;
+    }
+    run_cmd_ok(
+        fx.cmd()
+            .args(["disk", "add", &fx.pool_name, "--parity"])
+            .arg(q_loop.path())
+            .args(["--run-dir"])
+            .arg(&fx.run_dir)
+            .arg("--yes"),
+    )?;
+
+    // 3. Boot: must come online immediately (`clean=true`), serving mounted ext4
+    //    while background `SyncParity` populates Q!
+    let mut w2 = fx.spawn_serve()?;
+    let st_boot = fx.wait_ready(&guid, Duration::from_secs(30))?;
+    ensure!(
+        st_boot
+            .status
+            .last_job(OpKind::Recovery)
+            .and_then(|j| j.recovery_report())
+            .is_some_and(|r| r.was_clean),
+        "adding --parity must boot clean (0 blocking boot recovery)"
+    );
+    let g0 = test_fs::mount(&symlink_d0, &mnt_d0)?;
+    workload::verify_workload(&mnt_d0, &base_cfg)?;
+    {
+        let mut f = fs::File::create(mnt_d0.join("during_sync_q.bin"))?;
+        f.write_all(b"written-while-q-syncing")?;
+        f.sync_all()?;
+    }
+
+    // 4. Wait for background `SyncParity` to promote `parity-1` -> `Ok` + `Healthy`.
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let st = match uds_rpc_sync(&fx.admin_sock(&guid), RpcRequest::Status)?.resp {
+            RpcResponse::Status(s) => s,
+            other => bail!("unexpected Status: {other:?}"),
+        };
+        let parities_ok = st
+            .status
+            .members
+            .iter()
+            .filter(|m| m.role == MemberRole::Parity)
+            .filter(|m| m.state == MemberState::Ok && m.health == DiskHealth::Healthy)
+            .count();
+        if parities_ok == 2 && st.status.op(OpKind::Rebuild).is_none() {
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "timed out waiting for SyncParity to finish: {st:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // 5. Full `verify` reports 0 mismatches.
+    run_verify_zero_mismatches(&fx, &guid)?;
+    g0.unmount()?;
+
+    // 6. Fail BOTH `data-0` AND `parity-0` online, then remount `data-0` R/O
+    //    (with drop_caches) proving newly synced `Q` alone reconstructs all data!
+    run_cmd_ok(
+        fx.cmd()
+            .args(["disk", "fail", &fx.pool_name, "data-0", "--run-dir"])
+            .arg(&fx.run_dir)
+            .arg("--yes"),
+    )?;
+    run_cmd_ok(
+        fx.cmd()
+            .args(["disk", "fail", &fx.pool_name, "parity-0", "--run-dir"])
+            .arg(&fx.run_dir)
+            .arg("--yes"),
+    )?;
+    let _ = fs::write("/proc/sys/vm/drop_caches", b"3\n");
+    let g0_ro = test_fs::mount_ro(&symlink_d0, &mnt_d0)?;
+    workload::verify_workload(&mnt_d0, &base_cfg)?;
+    ensure!(
+        fs::read(mnt_d0.join("during_sync_q.bin"))? == b"written-while-q-syncing",
+        "file written during SyncParity must reconstruct via Q alone"
+    );
+    g0_ro.unmount()?;
+    stop_pool_cleanly(&fx, &mut w2)?;
+    Ok(())
+}
+
+/// `UBLK_F_USER_RECOVERY` daemon restart BOTH *during* online `Clear` (with
+/// middle slot `data-1` withheld while `data-0` and `data-2` stay exposed and
+/// `data-0` stays mounted R/W under active writes) AND *after* `data-1`
+/// late-attaches (both `data-0` and `data-1` mounted R/W, zero `-EIO`,
+/// identical `dev_id`s, numeric-slot-ordered `ublk.json`, 0 verify mismatches).
+#[test]
+#[ignore]
+fn conformance_ublk_user_recovery_during_clear_and_after_late_attach() -> Result<()> {
+    use ferraid_core::array::DiskHealth;
+    use ferraid_core::meta::{MemberRole, MemberState};
+    use ferraid_test::harness::{DmDevice, blockdev_getsz, dm_target_available, unique_name};
+
+    ensure!(
+        dm_target_available("delay"),
+        "dm-delay target unavailable in this kernel"
+    );
+
+    // 1. Create a 3D + 1P pool, populate ext4 on data-0, fail & remove middle
+    //    slot `data-1` so `data-0` and `data-2` stay active while slot 1 is free.
+    let fx = Doc2PoolFixture::create("ublkclr", 3, 1, SMALL_DISK_BYTES)?;
+    let guid = fx.find_pool_guid()?;
+    let symlink_d0 = PathBuf::from(format!("/dev/disk/by-ferraid/{}/data-0", fx.pool_name));
+    let symlink_d1 = PathBuf::from(format!("/dev/disk/by-ferraid/{}/data-1", fx.pool_name));
+    let symlink_d2 = PathBuf::from(format!("/dev/disk/by-ferraid/{}/data-2", fx.pool_name));
+    let mnt_d0 = fx.dir().join("mnt_d0");
+    let mnt_d1 = fx.dir().join("mnt_d1");
+    fs::create_dir_all(&mnt_d0)?;
+    fs::create_dir_all(&mnt_d1)?;
+
+    let base_cfg = WorkloadConfig {
+        seed: 2032,
+        num_files: 16,
+        min_file_size: 4096,
+        max_file_size: 128 * 1024,
+    };
+    {
+        let mut w0 = fx.spawn_serve()?;
+        fx.wait_ready(&guid, Duration::from_secs(30))?;
+        test_fs::mkfs(&symlink_d0, FsType::Ext4)?;
+        let g0 = test_fs::mount(&symlink_d0, &mnt_d0)?;
+        workload::run_workload(&mnt_d0, &base_cfg)?;
+        g0.unmount()?;
+        run_cmd_ok(
+            fx.cmd()
+                .args(["disk", "fail", &fx.pool_name, "data-1", "--run-dir"])
+                .arg(&fx.run_dir)
+                .arg("--yes"),
+        )?;
+        stop_pool_cleanly(&fx, &mut w0)?;
+    }
+    run_cmd_ok(
+        fx.cmd()
+            .args(["disk", "remove", &fx.pool_name, "data-1", "--run-dir"])
+            .arg(&fx.run_dir)
+            .arg("--yes"),
+    )?;
+    // Re-sync parity cleanly across [data-0, data-2] so adding Clearing data-1 boots clean.
+    {
+        let mut w_resync = fx.spawn_serve()?;
+        fx.wait_ready(&guid, Duration::from_secs(60))?;
+        stop_pool_cleanly(&fx, &mut w_resync)?;
+    }
+
+    // 2. Attach a fresh backing disk for middle slot `data-1` wrapped in a
+    //    `DmDevice` (`linear` during `disk add`, switched to `delay` so `Clear`
+    //    stays reliably in flight across SIGKILL #1).
+    let d1_img = fx.dir().join("data1_clear.img");
+    create_sized_file(&d1_img, SMALL_DISK_BYTES)?;
+    let l_d1 = LoopDev::attach_raw(&d1_img)?;
+    let d1_sectors = blockdev_getsz(l_d1.path())?;
+    let dm_d1 = DmDevice::linear(&unique_name("ublkclr_d1"), l_d1.path(), d1_sectors)?;
+    let lin_d1 = format!("0 {d1_sectors} linear {} 0", l_d1.path().display());
+    let delay_d1 = format!(
+        "0 {d1_sectors} delay {} 0 0 {} 0 40",
+        l_d1.path().display(),
+        l_d1.path().display()
+    );
+
+    let add_out = run_cmd_ok(
+        fx.cmd()
+            .args(["disk", "add", &fx.pool_name, "--data"])
+            .arg(dm_d1.path())
+            .args(["--run-dir"])
+            .arg(&fx.run_dir)
+            .arg("--yes"),
+    )?;
+    ensure!(
+        add_out.contains("added data disk data-1") && add_out.contains("committed as clearing"),
+        "expected middle slot data-1 committed as clearing:\n{add_out}"
+    );
+
+    // Throttle writes to `data-1` so `Clear` is guaranteed in flight across SIGKILL #1.
+    dm_d1.reload(&delay_d1)?;
+
+    let ublk_path = fx.pool_run_dir(&guid).join("ublk.json");
+    // On any early `?`, force-delete quiesced ublk devices BEFORE `MountGuard::drop`
+    // unmounts `g0`/`g1` (preventing kernel D-state `umount` hangs if a restart fails),
+    // and keep `active_worker` alive until mounts are unmounted.
+    struct QuiescedCleanupGuard(Option<PathBuf>);
+    impl Drop for QuiescedCleanupGuard {
+        fn drop(&mut self) {
+            if let Some(ref run_dir) = self.0 {
+                cleanup_quiesced_in_run_dir(run_dir);
+            }
+        }
+    }
+    let mut active_worker: Option<ChildGuard> = Some(fx.spawn_serve()?);
+    let st1 = fx.wait_ready_worker(
+        &guid,
+        active_worker.as_mut().unwrap(),
+        Duration::from_secs(30),
+    )?;
+    ensure!(
+        st1.vdevs.len() == 2 && st1.status.op(OpKind::Clear).is_some(),
+        "expected 2 exposed vdevs (data-0, data-2) with Clear in flight, got: {st1:?}"
+    );
+    ensure!(
+        symlink_d0.exists() && symlink_d2.exists() && !symlink_d1.exists(),
+        "data-0 and data-2 must exist while Clearing middle slot data-1 is withheld"
+    );
+
+    let tbl_during: UblkRecoveryTable =
+        read_ublk_table(&ublk_path)?.ok_or_else(|| anyhow!("missing ublk.json during Clear"))?;
+    ensure!(
+        tbl_during.recovery_reissue,
+        "kernel/worker must enable UBLK_F_USER_RECOVERY_REISSUE"
+    );
+    let labels_during: Vec<&str> = tbl_during
+        .devices
+        .iter()
+        .map(|d| d.label.as_str())
+        .collect();
+    ensure!(
+        labels_during == vec!["data-0", "data-2"],
+        "ublk.json during Clear must list only [data-0, data-2], got {labels_during:?}"
+    );
+
+    // 3. Mount `data-0` R/W with active writes, then SIGKILL worker #1 DURING Clear!
+    let g0 = test_fs::mount(&symlink_d0, &mnt_d0)?;
+    let mut abort_cleanup = QuiescedCleanupGuard(Some(fx.run_dir.clone()));
+    {
+        let mut f = fs::File::create(mnt_d0.join("before_sigkill_during_clear.bin"))?;
+        f.write_all(b"live-before-clear-sigkill")?;
+        f.sync_all()?;
+    }
+
+    active_worker.take().unwrap().kill_sigkill_and_wait()?;
+    active_worker = Some(fx.spawn_serve()?);
+    let st2 = fx.wait_ready_worker(
+        &guid,
+        active_worker.as_mut().unwrap(),
+        Duration::from_secs(60),
+    )?;
+    ensure!(st2.pid != st1.pid && st2.boot_id != st1.boot_id);
+    ensure!(
+        st2.vdevs.len() == 2
+            && tbl_during.devices.iter().all(|d| {
+                st2.vdevs
+                    .iter()
+                    .any(|v| v.label == d.label && v.dev_id == d.dev_id)
+            }),
+        "UBLK_F_USER_RECOVERY during Clear must preserve [data-0, data-2] dev_ids: vdevs={:?} table={:?}",
+        st2.vdevs,
+        tbl_during.devices
+    );
+    ensure!(
+        !symlink_d1.exists() && st2.status.op(OpKind::Clear).is_some(),
+        "middle slot data-1 must remain withheld while Clear resumes after SIGKILL"
+    );
+    {
+        let events: Vec<ArrayEvent> = match uds_rpc_sync(
+            &fx.admin_sock(&guid),
+            RpcRequest::Events {
+                since_seq: None,
+                limit: None,
+                wait_ms: None,
+            },
+        )?
+        .resp
+        {
+            RpcResponse::Events { events, .. } => events,
+            other => bail!("unexpected Events: {other:?}"),
+        };
+        ensure!(
+            events.iter().any(|ev| matches!(
+                ev.kind,
+                EventKind::WorkerRecovered {
+                    reattached_vdevs: 2
+                }
+            )),
+            "expected WorkerRecovered(2) during Clear, got: {events:?}"
+        );
+    }
+    // Mounted `data-0` must still be R/W with zero -EIO!
+    {
+        let mut f = fs::File::create(mnt_d0.join("after_sigkill_during_clear.bin"))?;
+        f.write_all(b"survived-sigkill-during-clear")?;
+        f.sync_all()?;
+    }
+
+    // 4. Remove delay so Clear finishes rapidly and middle slot `data-1` late-attaches!
+    dm_d1.reload(&lin_d1)?;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let st = match uds_rpc_sync(&fx.admin_sock(&guid), RpcRequest::Status)?.resp {
+            RpcResponse::Status(s) => s,
+            other => bail!("unexpected Status: {other:?}"),
+        };
+        let data_ok = st
+            .status
+            .members
+            .iter()
+            .filter(|m| m.role == MemberRole::Data)
+            .filter(|m| m.state == MemberState::Ok && m.health == DiskHealth::Healthy)
+            .count();
+        if data_ok == 3
+            && st.vdevs.len() == 3
+            && st.status.op(OpKind::Clear).is_none()
+            && symlink_d1.exists()
+        {
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "timed out waiting for data-1 late-attach: {st:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let tbl_after: UblkRecoveryTable = read_ublk_table(&ublk_path)?
+        .ok_or_else(|| anyhow!("missing ublk.json after late-attach"))?;
+    let labels_after: Vec<&str> = tbl_after.devices.iter().map(|d| d.label.as_str()).collect();
+    ensure!(
+        labels_after == vec!["data-0", "data-1", "data-2"],
+        "ublk.json after middle-slot late-attach must be numerically sorted [data-0, data-1, data-2], got {labels_after:?}"
+    );
+    ensure!(
+        tbl_after.config_hash != tbl_during.config_hash,
+        "ublk.json config_hash must advance after Clearing -> Ok late-attach"
+    );
+
+    // 5. Format & mount late-attached `data-1` R/W, then SIGKILL worker #2 AFTER
+    //    late-attach while BOTH `data-0` and `data-1` are mounted R/W!
+    test_fs::mkfs(&symlink_d1, FsType::Ext4)?;
+    let g1 = test_fs::mount(&symlink_d1, &mnt_d1)?;
+    // Move `abort_cleanup` to drop BEFORE `g1` and `g0` on unwind.
+    let mut abort_cleanup2 = QuiescedCleanupGuard(abort_cleanup.0.take());
+    let d1_cfg = WorkloadConfig {
+        seed: 2033,
+        num_files: 12,
+        min_file_size: 4096,
+        max_file_size: 64 * 1024,
+    };
+    workload::run_workload(&mnt_d1, &d1_cfg)?;
+
+    active_worker.take().unwrap().kill_sigkill_and_wait()?;
+    active_worker = Some(fx.spawn_serve()?);
+    let st3 = fx.wait_ready_worker(
+        &guid,
+        active_worker.as_mut().unwrap(),
+        Duration::from_secs(60),
+    )?;
+    ensure!(st3.pid != st2.pid && st3.boot_id != st2.boot_id);
+    ensure!(
+        st3.vdevs.len() == 3
+            && tbl_after.devices.iter().all(|d| {
+                st3.vdevs
+                    .iter()
+                    .any(|v| v.label == d.label && v.dev_id == d.dev_id)
+            }),
+        "UBLK_F_USER_RECOVERY after late-attach must preserve all 3 dev_ids: vdevs={:?} table={:?}",
+        st3.vdevs,
+        tbl_after.devices
+    );
+    {
+        let events: Vec<ArrayEvent> = match uds_rpc_sync(
+            &fx.admin_sock(&guid),
+            RpcRequest::Events {
+                since_seq: None,
+                limit: None,
+                wait_ms: None,
+            },
+        )?
+        .resp
+        {
+            RpcResponse::Events { events, .. } => events,
+            other => bail!("unexpected Events: {other:?}"),
+        };
+        ensure!(
+            events.iter().any(|ev| matches!(
+                ev.kind,
+                EventKind::WorkerRecovered {
+                    reattached_vdevs: 3
+                }
+            )),
+            "expected WorkerRecovered(3) after late-attach, got: {events:?}"
+        );
+        ensure!(
+            !events.iter().any(|ev| matches!(
+                &ev.kind,
+                EventKind::ConfigMirrorDegraded { detail }
+                    if detail.contains("ublk.json")
+                        || detail.contains("stale/partial")
+                        || detail.contains("user-recovery")
+            )),
+            "unexpected ublk recovery fallback warning after late-attach: {events:?}"
+        );
+    }
+
+    // Both mounted filesystems survived R/W with zero -EIO!
+    fs::write(mnt_d0.join("post_second_recovery.bin"), b"d0-ok")?;
+    fs::write(mnt_d1.join("post_second_recovery.bin"), b"d1-ok")?;
+    workload::verify_workload(&mnt_d0, &base_cfg)?;
+    workload::verify_workload(&mnt_d1, &d1_cfg)?;
+    ensure!(
+        fs::read(mnt_d0.join("before_sigkill_during_clear.bin"))? == b"live-before-clear-sigkill"
+            && fs::read(mnt_d0.join("after_sigkill_during_clear.bin"))?
+                == b"survived-sigkill-during-clear"
+    );
+
+    run_verify_zero_mismatches(&fx, &guid)?;
+
+    abort_cleanup2.0 = None;
+    g1.unmount()?;
+    g0.unmount()?;
+    stop_pool_cleanly(&fx, active_worker.as_mut().unwrap())?;
     Ok(())
 }

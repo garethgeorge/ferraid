@@ -11,6 +11,7 @@ use std::io;
 use std::marker::PhantomData;
 use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use ferraid_core::blockdev::AlignedBuf;
@@ -492,6 +493,37 @@ fn stat_backing_is_block(path: &Path) -> Result<bool> {
     Ok(is_block)
 }
 
+const BLOCK_O_EXCL_RETRY_INTERVAL: Duration = Duration::from_millis(20);
+const BLOCK_O_EXCL_RETRY_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Retry `open(2)` on transient block-device `O_EXCL` `EBUSY` (up to `timeout`)
+/// to tolerate Linux `delayed_fput` / in-flight `io_uring` `O_DIRECT` bio
+/// release after a `SIGKILL`ed worker restarts immediately. Non-block files
+/// and non-`EBUSY` errors return immediately with zero delay.
+fn open_with_o_excl_retry<T>(
+    is_block: bool,
+    timeout: Duration,
+    interval: Duration,
+    mut open_once: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    let mut deadline: Option<Instant> = None;
+    loop {
+        match open_once() {
+            Ok(v) => return Ok(v),
+            Err(e) if is_block && e.raw_os_error() == Some(libc::EBUSY) => {
+                let now = Instant::now();
+                let dl = *deadline.get_or_insert_with(|| now + timeout);
+                if now >= dl {
+                    return Err(e);
+                }
+                let sleep_for = interval.min(dl.saturating_duration_since(now));
+                std::thread::sleep(sleep_for);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn open_exclusive_inner(path: &Path, access: AccessMode) -> Result<BackingInner> {
     let is_block = stat_backing_is_block(path)?;
 
@@ -505,7 +537,13 @@ fn open_exclusive_inner(path: &Path, access: AccessMode) -> Result<BackingInner>
     opts.read(true)
         .write(access == AccessMode::ReadWrite)
         .custom_flags(flags);
-    let file = opts.open(path).map_err(|e| -> anyhow::Error {
+    let file = open_with_o_excl_retry(
+        is_block,
+        BLOCK_O_EXCL_RETRY_TIMEOUT,
+        BLOCK_O_EXCL_RETRY_INTERVAL,
+        || opts.open(path),
+    )
+    .map_err(|e| -> anyhow::Error {
         if is_block && e.raw_os_error() == Some(libc::EBUSY) {
             BackingOpenError::KernelExclusiveBusy {
                 path: path.to_path_buf(),
@@ -1572,5 +1610,71 @@ mod tests {
             sysfs_holders_in(&sys_root, 259, 0),
             vec!["dm-0", "dm-2", "md0"]
         );
+    }
+
+    #[test]
+    fn open_with_o_excl_retry_recovers_transient_block_ebusy_and_fails_closed_otherwise() {
+        // Transient block EBUSY recovers once delayed_fput releases the device.
+        let mut attempts = 0usize;
+        let ok = open_with_o_excl_retry(
+            true,
+            Duration::from_millis(200),
+            Duration::from_millis(5),
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(io::Error::from_raw_os_error(libc::EBUSY))
+                } else {
+                    Ok(42usize)
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(ok, 42);
+        assert_eq!(attempts, 3);
+
+        // Persistent block EBUSY fails closed after timeout with EBUSY preserved.
+        let mut persistent = 0usize;
+        let err = open_with_o_excl_retry::<()>(
+            true,
+            Duration::from_millis(30),
+            Duration::from_millis(5),
+            || {
+                persistent += 1;
+                Err(io::Error::from_raw_os_error(libc::EBUSY))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EBUSY));
+        assert!(persistent >= 2);
+
+        // Non-block files and non-EBUSY errors return immediately (1 attempt).
+        let mut file_attempts = 0usize;
+        let ferr = open_with_o_excl_retry::<()>(
+            false,
+            Duration::from_millis(200),
+            Duration::from_millis(5),
+            || {
+                file_attempts += 1;
+                Err(io::Error::from_raw_os_error(libc::EBUSY))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(ferr.raw_os_error(), Some(libc::EBUSY));
+        assert_eq!(file_attempts, 1);
+
+        let mut perm_attempts = 0usize;
+        let perr = open_with_o_excl_retry::<()>(
+            true,
+            Duration::from_millis(200),
+            Duration::from_millis(5),
+            || {
+                perm_attempts += 1;
+                Err(io::Error::from_raw_os_error(libc::EACCES))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(perr.raw_os_error(), Some(libc::EACCES));
+        assert_eq!(perm_attempts, 1);
     }
 }

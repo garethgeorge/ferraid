@@ -39,18 +39,20 @@ the payload partition.
   file (`<dir>/<pool_guid>/config.img`, default `/var/lib/ferraid/pools`,
   overridable via `--host-config-dir`), controlled by `ConfigPlacement`
   (`OnDisk` by default, or `Host` via `--host-only-config`).
-- **Crash recovery & resumable rebuilds.** Workers recover dirty regions
-  before reattaching quiesced `ublk` devices (`UBLK_F_USER_RECOVERY`). Online
-  rebuilds checkpoint progress off-array (`<intent_dir>/<pool_guid>/rebuild.state`)
-  so interrupted rebuilds resume safely across restarts.
+- **Crash recovery & resumable background tasks.** Workers recover dirty
+  regions before reattaching quiesced `ublk` devices (`UBLK_F_USER_RECOVERY`).
+  Online rebuilds, parity syncs, and data-disk clears checkpoint progress
+  off-array (`<intent_dir>/<pool_guid>/checkpoints.state`) so interrupted tasks
+  resume safely across restarts.
 - **Safe operator controls.** Mutating commands follow a stateless
   `PreviewPlan -> Execute` confirmation model (`--dry-run`, interactive TTY
-  prompt, `--yes`, plus separated `--keep-existing-data`, `--force`, and
-  `--confirm-pool` flags). Running pools enforce mount-aware shutdown,
-  exclusive `O_DIRECT | O_EXCL` + `flock` device ownership, dual-socket auth
-  (`admin.sock` for root mutations, read-only `mon.sock` for observability),
-  `systemd` (`ferraid@.service`) + `udev` (`90-ferraid.rules`) integration,
-  a live `ratatui` dashboard (`ferraid top`), and `--json` / `--plain` output.
+  prompt, `--yes`, plus separated `--keep-existing-data`,
+  `--allow-parity-invalidation`, `--force`, and `--confirm-pool` flags).
+  Running pools enforce mount-aware shutdown, exclusive `O_DIRECT | O_EXCL` +
+  `flock` device ownership, dual-socket auth (`admin.sock` for root mutations,
+  read-only `mon.sock` for observability), `systemd` (`ferraid@.service`) +
+  `udev` (`90-ferraid.rules`) integration, a live `ratatui` dashboard
+  (`ferraid top`), and `--json` / `--plain` output.
 - **Trust model (UNRAID-style).** **Data disks are always ground truth.**
   There are no content checksums: `scrub` detects parity mismatches and
   rewrites parity from data; it cannot determine *which* disk suffered silent
@@ -147,8 +149,8 @@ Default host directories:
 - **Runtime state, locks & sockets:** `/run/ferraid/pools/<pool_guid>/`
   (`pool.lock`, `meta.json`, `ublk.json`, `admin.sock`, `mon.sock`; override
   with `--run-dir` or `$FERRAID_RUN_DIR`).
-- **External write-intent logs & rebuild checkpoints:**
-  `<intent_dir>/<pool_guid>/intent_<member_id>.img` and `rebuild.state`
+- **External write-intent logs & task checkpoints:**
+  `<intent_dir>/<pool_guid>/intent_<member_id>.img` and `checkpoints.state`
   (defaults to the host config directory; override with `--intent-log-dir`).
 
 ---
@@ -335,9 +337,9 @@ ferraid scrub tank                # repair parity from data; watches until done
 ferraid scrub tank --verify-only  # read-only parity check (does not write parity)
 ferraid scrub tank --no-wait      # start in background and return immediately
 
-ferraid pause  tank scrub         # also works for: verify, rebuild
+ferraid pause  tank scrub         # also works for: verify, rebuild, clear
 ferraid resume tank scrub
-ferraid cancel tank scrub
+ferraid cancel tank scrub         # scrub, verify, rebuild (clear/sync-parity are pause/resume-only)
 ```
 
 Scrub/verify/rebuild exit `0` only when clean; cancelled or interrupted jobs,
@@ -356,7 +358,7 @@ ferraid disk fail tank data-1
 ```
 
 Replace a failed data or parity member **online** with a spare (rebuilds in the
-background with periodic `rebuild.state` checkpoints):
+background with periodic `checkpoints.state` checkpoints):
 
 ```sh
 ferraid disk replace tank data-1 /dev/disk/by-id/ata-SPARE_1
@@ -394,17 +396,28 @@ removed/rebound target — and hard-refuse with reconnect / `ferraid disk fail` 
 `ferraid disk replace` guidance when any are missing):
 
 ```sh
-# Add one or more data disks (`--clear` zeroes payload offline before commit to
-# avoid full parity resync when within existing parity_cover; `--precleared`
-# skips zeroing; neither flag marks parity all-dirty for full resync)
-ferraid disk add tank --data /dev/disk/by-id/ata-DATA_C --clear
-# Or upgrade parity redundancy (P -> P+Q -> P+Q+R; marks only new parity dirty)
-ferraid disk add tank --parity /dev/disk/by-id/ata-PARITY_1
-# Use --keep-existing-data for a pre-populated disk or --force to wipe signatures
+# Add one or more blank data disks (default: commits as `Clearing` with zero
+# parity invalidation; next `ferraid up` brings existing vdevs online
+# immediately, zeroes the new disk(s) + any expanded parity tail in parallel,
+# and late-attaches `/dev/disk/by-ferraid/<pool>/data-N` on completion).
+# Pass `--precleared` only if the disk is already all-zero, or `--force` to
+# wipe detected foreign filesystems/partitions before online clearing.
+ferraid disk add tank --data /dev/disk/by-id/ata-DATA_C
 
-# Remove a parity member or an already-failed member
-# (cannot remove the last data or last parity member; marks surviving parity
-# dirty so the next `ferraid up` resyncs)
+# Adopt a pre-populated GPT data disk into an existing pool (invalidates all
+# existing parity until the next full resync; requires BOTH flags explicitly)
+ferraid disk add tank --data /dev/disk/by-id/ata-DATA_POPULATED \
+  --keep-existing-data --allow-parity-invalidation
+
+# Upgrade parity redundancy (P -> P+Q -> P+Q+R): commits new parity as `Syncing`,
+# leaves existing parities clean & healthy, and populates new parity disk(s)
+# online in a single parallel data-read pass after `ferraid up`
+ferraid disk add tank --parity /dev/disk/by-id/ata-PARITY_1
+
+# Remove a parity member, a `Clearing` data member, or an already-failed member
+# (cannot remove the last non-clearing data or last parity member; removing
+# parity or a `Clearing` data member leaves surviving parity clean with zero
+# resync; removing a failed data member triggers a full resync)
 ferraid disk remove tank parity-1 --wipe-metadata
 
 # Safely erase ferraid metadata from stopped member device(s)
@@ -451,12 +464,12 @@ mount -o ro /dev/disk/by-id/ata-DATA_A-part1 /mnt/inspect
 | `ferraid top [pool] [--interval N]` | interactive | Live `ratatui` dashboard (graphs, latency, events, jobs) |
 | `ferraid events [pool] [--follow]` | read-only | Show or tail the pool's bounded event ring |
 | `ferraid scrub [pool] [--verify-only] [--no-wait]` | online | Scrub (rewrite parity from data) or read-only verify |
-| `ferraid pause\|resume\|cancel <pool> <job>` | online | Control running `scrub`, `verify`, or `rebuild` jobs |
-| `ferraid disk fail <pool> <disk>` | online | Administratively fail a member (R/W continues via parity while covered) |
-| `ferraid disk replace <pool> <old> <new_dev>` | online | Replace failed member with checkpointed background rebuild |
+| `ferraid pause\|resume\|cancel <pool> <job>` | online | Control running `scrub`, `verify`, `rebuild`, or `clear` jobs (`clear` and `SyncParity` are pause/resume-only) |
+| `ferraid disk fail <pool> <disk>` | online | Administratively fail a member (R/W continues via parity while covered; refused on `Clearing` disks) |
+| `ferraid disk replace <pool> <old> <new_dev>` | online | Replace failed member with checkpointed background rebuild (preempts active `clear`) |
 | `ferraid disk reattach <pool> <disk>` | online | Rebuild failed member onto its own recorded device |
-| `ferraid disk add <pool> --data <dev>` | offline | Grow pool (`--clear`/`--precleared` avoids full resync within `parity_cover`) or add parity (`--parity <dev>`, up to `P+Q+R`) |
-| `ferraid disk remove <pool> <disk> [--wipe-metadata]` | offline | Remove a parity or failed member (triggers full resync) |
+| `ferraid disk add <pool> --data <dev>` | offline | Grow pool: defaults to zero-invalidation online parallel `Clearing` + `ublk` late-attach (`--precleared` skips zeroing; `--keep-existing-data --allow-parity-invalidation` adopts with full resync), or add online-synced parity (`--parity <dev>`, up to `P+Q+R`) |
+| `ferraid disk remove <pool> <disk> [--wipe-metadata]` | offline | Remove a parity or `Clearing` data member (zero resync) or a failed data member (triggers full resync) |
 | `ferraid disk wipe <dev>... --confirm-pool <pool>` | offline | Safely erase ferraid metadata from stopped member(s) |
 | `ferraid disk rebind <pool> <disk> <dev>` | offline | Rebind a member identity in a stopped pool |
 | `ferraid inspect-config <target>` | read-only | Inspect A/B `ConfigPage` slots on a file, device, partition, or pool |
@@ -470,14 +483,16 @@ mount -o ro /dev/disk/by-id/ata-DATA_A-part1 /mnt/inspect
 - **No silent-corruption / bit-rot attribution.** There are no per-block data
   checksums. Scrub detects parity mismatches and rewrites parity from data, so
   silently corrupted data is treated as truth.
-- **Offline grow/shrink.** `ferraid disk add` and `ferraid disk remove`
-  require the pool to be stopped. Default `disk add --data` and `disk remove`
-  mark surviving parity intent logs all-dirty for a full resync on next
-  `ferraid up`; `disk add --data --clear` (or `--precleared`) keeps existing
-  parity clean when `new_usable_bytes <= old_parity_cover` (marking only tail
-  regions dirty when expanding `parity_cover`), and `disk add --parity` marks
-  only the new parity all-dirty (boot recovery union-recomputes dirty regions
-  across writable parities from ground-truth data).
+- **Offline structural commit; online bulk I/O.** `ferraid disk add` and
+  `ferraid disk remove` require the pool to be stopped for the fast metadata
+  commit, while multi-hour zeroing (`disk add --data`, default online
+  `Clearing`) and parity population (`disk add --parity`, online `SyncParity`)
+  run online in the background after `ferraid up` with zero invalidation of
+  existing parity and resumable `checkpoints.state` progress. `disk remove` of
+  a parity or `Clearing` data disk also leaves surviving parity clean; only
+  removing a failed data disk or adopting an existing disk via
+  `disk add --data --keep-existing-data --allow-parity-invalidation` invalidates
+  existing parity for a full resync.
 - **Raw-disk mount / `zfs-import-cache` hazard.** **Never** mount, fsck, or
   auto-import raw backing disks directly while a pool is managed by `ferraid`
   — always access data exclusively through `/dev/ublkb*` or
