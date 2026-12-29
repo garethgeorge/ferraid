@@ -414,26 +414,6 @@ pub fn cmd_disk_add(
                     );
                 }
             }
-            pool_admin::AddParityResyncKind::TailOnly => {
-                let _ = writeln!(
-                    human,
-                    "  {} existing parity disk(s) marked dirty on expanded tail ({} region(s))",
-                    report.parity_marked, report.regions_to_sync
-                );
-                if report.new_parity_initialized > 0 {
-                    let _ = writeln!(
-                        human,
-                        "  {} newly added parity disk(s) committed as syncing \
-                         (background sync on `ferraid up`)",
-                        report.new_parity_initialized
-                    );
-                }
-                let _ = writeln!(
-                    human,
-                    "NOTE: existing parity prefix stays clean; the next `ferraid up` resyncs \
-                     only the expanded tail regions (and syncs any newly added parity online in the background)."
-                );
-            }
             pool_admin::AddParityResyncKind::Full => {
                 let _ = writeln!(
                     human,

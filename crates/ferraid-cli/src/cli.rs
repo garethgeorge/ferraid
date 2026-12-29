@@ -468,18 +468,11 @@ pub enum DiskCommand {
         #[arg(long, required_unless_present = "data")]
         parity: Vec<PathBuf>,
         /// Keep existing data on pre-populated new data disks (requires `--allow-parity-invalidation`).
-        #[arg(long, conflicts_with_all = ["force", "precleared"])]
+        #[arg(long, conflicts_with = "force")]
         keep_existing_data: bool,
         /// Acknowledge that adopting existing data invalidates all existing parity until a full resync completes (required with `--keep-existing-data`).
-        #[arg(
-            long,
-            requires = "keep_existing_data",
-            conflicts_with_all = ["force", "precleared"]
-        )]
+        #[arg(long, requires = "keep_existing_data", conflicts_with = "force")]
         allow_parity_invalidation: bool,
-        /// Skip zeroing new data disks (caller asserts all payload bytes are already zero; un-zeroed bytes invalidate parity).
-        #[arg(long, conflicts_with_all = ["keep_existing_data", "allow_parity_invalidation"])]
-        precleared: bool,
         /// Overwrite existing foreign signatures on new disks.
         #[arg(long, conflicts_with_all = ["keep_existing_data", "allow_parity_invalidation"])]
         force: bool,
@@ -959,7 +952,6 @@ fn dispatch_inner(
                 parity,
                 keep_existing_data,
                 allow_parity_invalidation,
-                precleared,
                 force,
                 intent_log_dir,
                 confirm,
@@ -971,8 +963,6 @@ fn dispatch_inner(
                 };
                 let clear_mode = if keep_existing_data {
                     ferraid_control::admin::pool_admin::DataClearMode::Resync
-                } else if precleared {
-                    ferraid_control::admin::pool_admin::DataClearMode::Precleared
                 } else {
                     ferraid_control::admin::pool_admin::DataClearMode::Clear
                 };
@@ -1986,7 +1976,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_disk_add_parity_clear_precleared_and_status_format_prometheus() {
+    fn parse_disk_add_parity_clear_and_status_format_prometheus() {
         // 1. `ferraid disk add --parity <dev>` without `--data`
         let add_par = Cli::try_parse_from([
             "ferraid", "disk", "add", "tank", "--parity", "/dev/sdd", "--yes",
@@ -1999,7 +1989,6 @@ mod tests {
                         pool,
                         data,
                         parity,
-                        precleared,
                         keep_existing_data,
                         allow_parity_invalidation,
                         ..
@@ -2008,13 +1997,13 @@ mod tests {
                 assert_eq!(pool, "tank");
                 assert!(data.is_empty());
                 assert_eq!(parity, vec![PathBuf::from("/dev/sdd")]);
-                assert!(!precleared && !keep_existing_data && !allow_parity_invalidation);
+                assert!(!keep_existing_data && !allow_parity_invalidation);
             }
             other => panic!("unexpected command: {other:?}"),
         }
 
-        // 2. Default `ferraid disk add --data <dev>` (online clear), `--precleared`,
-        //    and rejection of removed `--clear` flag.
+        // 2. Default `ferraid disk add --data <dev>` (online clear), and
+        //    rejection of removed `--clear` and `--precleared` flags.
         let add_default = Cli::try_parse_from([
             "ferraid", "disk", "add", "tank", "--data", "/dev/sde", "--yes",
         ])
@@ -2023,39 +2012,20 @@ mod tests {
             add_default.command,
             Command::Disk {
                 action: DiskCommand::Add {
-                    precleared: false,
                     keep_existing_data: false,
                     ..
                 }
             }
         ));
-        assert!(
-            Cli::try_parse_from([
-                "ferraid", "disk", "add", "tank", "--data", "/dev/sde", "--clear", "--yes",
-            ])
-            .is_err(),
-            "removed offline `--clear` flag must be rejected by clap"
-        );
-        let add_pre = Cli::try_parse_from([
-            "ferraid",
-            "disk",
-            "add",
-            "tank",
-            "--data",
-            "/dev/sde",
-            "--precleared",
-            "--yes",
-        ])
-        .unwrap();
-        assert!(matches!(
-            add_pre.command,
-            Command::Disk {
-                action: DiskCommand::Add {
-                    precleared: true,
-                    ..
-                }
-            }
-        ));
+        for removed in ["--clear", "--precleared"] {
+            assert!(
+                Cli::try_parse_from([
+                    "ferraid", "disk", "add", "tank", "--data", "/dev/sde", removed, "--yes",
+                ])
+                .is_err(),
+                "removed `{removed}` flag must be rejected by clap"
+            );
+        }
 
         // `pause`/`resume` accept `clear` as a job kind.
         assert!(matches!(
@@ -2079,22 +2049,9 @@ mod tests {
 
         // Conflicting / missing combinations rejected by clap.
         assert!(Cli::try_parse_from(["ferraid", "disk", "add", "tank"]).is_err());
-        assert!(
-            Cli::try_parse_from([
-                "ferraid",
-                "disk",
-                "add",
-                "tank",
-                "--data",
-                "/dev/sde",
-                "--keep-existing-data",
-                "--precleared",
-            ])
-            .is_err()
-        );
 
         // `--allow-parity-invalidation` pairs with `--keep-existing-data` and conflicts with
-        // `--force`, `--precleared`, and standalone use.
+        // `--force` and standalone use.
         let add_adopt_pair = Cli::try_parse_from([
             "ferraid",
             "disk",
@@ -2136,17 +2093,6 @@ mod tests {
                 "--keep-existing-data",
                 "--allow-parity-invalidation",
                 "--force",
-            ][..],
-            &[
-                "ferraid",
-                "disk",
-                "add",
-                "tank",
-                "--data",
-                "/dev/sde",
-                "--keep-existing-data",
-                "--allow-parity-invalidation",
-                "--precleared",
             ][..],
         ] {
             assert!(

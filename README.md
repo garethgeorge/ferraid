@@ -400,8 +400,8 @@ removed/rebound target — and hard-refuse with reconnect / `ferraid disk fail` 
 # parity invalidation; next `ferraid up` brings existing vdevs online
 # immediately, zeroes the new disk(s) + any expanded parity tail in parallel,
 # and late-attaches `/dev/disk/by-ferraid/<pool>/data-N` on completion).
-# Pass `--precleared` only if the disk is already all-zero, or `--force` to
-# wipe detected foreign filesystems/partitions before online clearing.
+# Pass `--force` to wipe detected foreign filesystems/partitions before
+# online clearing.
 ferraid disk add tank --data /dev/disk/by-id/ata-DATA_C
 
 # Adopt a pre-populated GPT data disk into an existing pool (invalidates all
@@ -468,7 +468,7 @@ mount -o ro /dev/disk/by-id/ata-DATA_A-part1 /mnt/inspect
 | `ferraid disk fail <pool> <disk>` | online | Administratively fail a member (R/W continues via parity while covered; refused on `Clearing` disks) |
 | `ferraid disk replace <pool> <old> <new_dev>` | online | Replace failed member with checkpointed background rebuild (preempts active `clear`) |
 | `ferraid disk reattach <pool> <disk>` | online | Rebuild failed member onto its own recorded device |
-| `ferraid disk add <pool> --data <dev>` | offline | Grow pool: defaults to zero-invalidation online parallel `Clearing` + `ublk` late-attach (`--precleared` skips zeroing; `--keep-existing-data --allow-parity-invalidation` adopts with full resync), or add online-synced parity (`--parity <dev>`, up to `P+Q+R`) |
+| `ferraid disk add <pool> --data <dev>` | offline | Grow pool: defaults to zero-invalidation online parallel `Clearing` + `ublk` late-attach (`--keep-existing-data --allow-parity-invalidation` adopts with full resync), or add online-synced parity (`--parity <dev>`, up to `P+Q+R`) |
 | `ferraid disk remove <pool> <disk> [--wipe-metadata]` | offline | Remove a parity or `Clearing` data member (zero resync) or a failed data member (triggers full resync) |
 | `ferraid disk wipe <dev>... --confirm-pool <pool>` | offline | Safely erase ferraid metadata from stopped member(s) |
 | `ferraid disk rebind <pool> <disk> <dev>` | offline | Rebind a member identity in a stopped pool |

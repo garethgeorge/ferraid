@@ -1035,246 +1035,218 @@ fn sim_online_clear_shrink_then_grow_over_stale_nonzero_parity_tail() {
     let small_len = 2 * REGION;
     let large_len = 5 * REGION;
 
-    for precleared in [false, true] {
-        let tag = if precleared { "precleared" } else { "clearing" };
-        let d0 = SimDev::new(small_len, substream(seed, &format!("stg-{tag}-d0")));
-        let d1_old = SimDev::new(large_len, substream(seed, &format!("stg-{tag}-d1-old")));
-        let p0 = SimDev::new(
-            parity_dev_len(large_len, REGION),
-            substream(seed, &format!("stg-{tag}-p0")),
-        );
-        let p1 = SimDev::new(
-            parity_dev_len(large_len, REGION),
-            substream(seed, &format!("stg-{tag}-p1")),
-        );
-        let p0_int = SimDev::new(
-            intent_dev_len(large_len, REGION),
-            substream(seed, &format!("stg-{tag}-p0-int")),
-        );
-        let p1_int = SimDev::new(
-            intent_dev_len(large_len, REGION),
-            substream(seed, &format!("stg-{tag}-p1-int")),
-        );
+    let d0 = SimDev::new(small_len, substream(seed, "stg-d0"));
+    let d1_old = SimDev::new(large_len, substream(seed, "stg-d1-old"));
+    let p0 = SimDev::new(parity_dev_len(large_len, REGION), substream(seed, "stg-p0"));
+    let p1 = SimDev::new(parity_dev_len(large_len, REGION), substream(seed, "stg-p1"));
+    let p0_int = SimDev::new(
+        intent_dev_len(large_len, REGION),
+        substream(seed, "stg-p0-int"),
+    );
+    let p1_int = SimDev::new(
+        intent_dev_len(large_len, REGION),
+        substream(seed, "stg-p1-int"),
+    );
 
-        // 1. Start with small d0 (2*REGION) + large d1_old (5*REGION) + P + Q.
-        //    Write non-zero random data across ALL of d0 AND ALL of d1_old so
-        //    both P and Q hold non-zero parity bytes in [small_len..large_len).
-        let mut shadow0 = vec![0u8; small_len as usize];
-        {
-            let w0 = make_buf(small_len as usize, &mut rng);
-            let w1 = make_buf(large_len as usize, &mut rng);
-            shadow0.copy_from_slice(w0.as_slice());
-            let (d0c, d1c, p0c, p1c, p0ic, p1ic) = (
-                d0.clone(),
-                d1_old.clone(),
-                p0.clone(),
-                p1.clone(),
-                p0_int.clone(),
-                p1_int.clone(),
-            );
-            drive(&mut exe, async move {
-                let core0 = assemble_sim_core(
-                    params(),
-                    vec![DataSlotSpec::healthy(d0c), DataSlotSpec::healthy(d1c)],
-                    vec![
-                        ParitySlotSpec::healthy(p0c, p0ic, IntentInitMode::CreateClean),
-                        ParitySlotSpec::healthy(p1c, p1ic, IntentInitMode::CreateClean),
-                    ],
-                )
-                .await
-                .unwrap();
-                core0.write(0, 0, &w0).await.unwrap();
-                core0.write(1, 0, &w1).await.unwrap();
-                core0.settle().await.unwrap();
-            });
-        }
-        assert!(
-            p0.durable_snapshot()[small_len as usize..large_len as usize]
-                .iter()
-                .any(|&b| b != 0)
-                && p1.durable_snapshot()[small_len as usize..large_len as usize]
-                    .iter()
-                    .any(|&b| b != 0),
-            "{tag}: P and Q upper tails must contain non-zero parity bytes from d1_old"
+    // 1. Start with small d0 (2*REGION) + large d1_old (5*REGION) + P + Q.
+    //    Write non-zero random data across ALL of d0 AND ALL of d1_old so
+    //    both P and Q hold non-zero parity bytes in [small_len..large_len).
+    let mut shadow0 = vec![0u8; small_len as usize];
+    {
+        let w0 = make_buf(small_len as usize, &mut rng);
+        let w1 = make_buf(large_len as usize, &mut rng);
+        shadow0.copy_from_slice(w0.as_slice());
+        let (d0c, d1c, p0c, p1c, p0ic, p1ic) = (
+            d0.clone(),
+            d1_old.clone(),
+            p0.clone(),
+            p1.clone(),
+            p0_int.clone(),
+            p1_int.clone(),
         );
-
-        // 2. Fail & remove d1_old: shrink array to [d0] (`small_len`), recreate
-        //    parity intent logs all-dirty at `small_len`, and run recovery over
-        //    [0..small_len) — leaving old non-zero parity bytes untouched in
-        //    [small_len..large_len)!
-        {
-            let (d0c, p0c, p1c, p0ic, p1ic) = (
-                d0.clone(),
-                p0.clone(),
-                p1.clone(),
-                p0_int.clone(),
-                p1_int.clone(),
-            );
-            drive(&mut exe, async move {
-                ferraid_sim::testkit::create_intent(&p0ic, REGION, small_len, UUID, true)
-                    .await
-                    .unwrap();
-                ferraid_sim::testkit::create_intent(&p1ic, REGION, small_len, UUID, true)
-                    .await
-                    .unwrap();
-                let shrunk = assemble_sim_core(
-                    params(),
-                    vec![DataSlotSpec::healthy(d0c)],
-                    vec![
-                        ParitySlotSpec::healthy(p0c, p0ic, IntentInitMode::OpenOrRecreate),
-                        ParitySlotSpec::healthy(p1c, p1ic, IntentInitMode::OpenOrRecreate),
-                    ],
-                )
-                .await
-                .unwrap();
-                let rec = shrunk.recover().await.unwrap();
-                assert!(!rec.was_clean);
-                assert_eq!(rec.bytes_rewritten, small_len);
-                shrunk.settle().await.unwrap();
-            });
-        }
-        assert!(
-            p0.durable_snapshot()[small_len as usize..large_len as usize]
-                .iter()
-                .any(|&b| b != 0)
-                && p1.durable_snapshot()[small_len as usize..large_len as usize]
-                    .iter()
-                    .any(|&b| b != 0),
-            "{tag}: stale non-zero parity bytes must remain in [small_len..large_len) after shrink"
-        );
-
-        // 3. Re-grow with a new larger disk `d1_new` (5*REGION):
-        //    - Clearing path: poisoned `d1_new`, clean expanded intent log, online `Clear`.
-        //    - Precleared path: all-zero `d1_new`, tail-only dirty intent log (`mark_parity_tail_dirty`).
-        let d1_new = SimDev::new(large_len, substream(seed, &format!("stg-{tag}-d1-new")));
-        if !precleared {
-            fill_nonzero_garbage_durable(&mut exe, &d1_new, 0, large_len, &mut rng);
-        }
-        for int_dev in [&p0_int, &p1_int] {
-            let ic = int_dev.clone();
-            drive(&mut exe, async move {
-                let log = ferraid_sim::testkit::create_intent(&ic, REGION, large_len, UUID, false)
-                    .await
-                    .unwrap();
-                if precleared {
-                    let tail_start = small_len / REGION;
-                    let tail_end = large_len.div_ceil(REGION);
-                    log.mark_dirty(tail_start..tail_end).await.unwrap();
-                }
-            });
-        }
-
-        let grown = {
-            let (d0c, d1c, p0c, p1c, p0ic, p1ic) = (
-                d0.clone(),
-                d1_new.clone(),
-                p0.clone(),
-                p1.clone(),
-                p0_int.clone(),
-                p1_int.clone(),
-            );
-            drive(&mut exe, async move {
-                let d1_spec = if precleared {
-                    DataSlotSpec::healthy(d1c)
-                } else {
-                    DataSlotSpec::clearing(d1c)
-                };
-                assemble_sim_core(
-                    params(),
-                    vec![DataSlotSpec::healthy(d0c), d1_spec],
-                    vec![
-                        ParitySlotSpec::healthy(p0c, p0ic, IntentInitMode::OpenOrRecreate),
-                        ParitySlotSpec::healthy(p1c, p1ic, IntentInitMode::OpenOrRecreate),
-                    ],
-                )
-                .await
-                .unwrap()
-            })
-        };
-
-        {
-            let c = grown.clone();
-            drive(&mut exe, async move {
-                let rec = c.recover().await.unwrap();
-                if precleared {
-                    assert!(!rec.was_clean);
-                    assert_eq!(rec.progress.total, (large_len - small_len) / REGION);
-                    assert_eq!(rec.bytes_rewritten, large_len - small_len);
-                } else {
-                    assert!(rec.was_clean);
-                    c.start_clear_at_cursor(&[ClearTargetInit {
-                        data_idx: 1,
-                        phase: ClearPhase::Payload,
-                        cursor_bytes: 0,
-                    }])
-                    .unwrap();
-                    loop {
-                        let rep = c.clear_step(CHUNK).await.unwrap();
-                        if rep.progress.done {
-                            break;
-                        }
-                    }
-                }
-                c.settle().await.unwrap();
-            });
-        }
-        assert_eq!(health_for(&grown, DiskRef::Data(1)), DiskHealth::Healthy);
-        // Right after clear / tail recovery, upper parity tail [small_len..large_len) is zeroed!
-        assert!(
-            p0.durable_snapshot()[small_len as usize..large_len as usize]
-                .iter()
-                .all(|&b| b == 0)
-                && p1.durable_snapshot()[small_len as usize..large_len as usize]
-                    .iter()
-                    .all(|&b| b == 0),
-            "{tag}: parity tails must be cleanly zeroed over stale bytes after grow"
-        );
-
-        // 4. Write fresh non-zero guest data into d1_new (both prefix and upper tail),
-        //    settle, verify 0 mismatches, and confirm clean degraded reconstruction
-        //    across the ENTIRE grown extent [0..large_len)!
-        let mut shadow1 = vec![0u8; large_len as usize];
-        let w_pref = make_buf(CHUNK as usize, &mut rng);
-        let w_tail = make_buf((large_len - small_len) as usize, &mut rng);
-        shadow1[0..CHUNK as usize].copy_from_slice(w_pref.as_slice());
-        shadow1[small_len as usize..large_len as usize].copy_from_slice(w_tail.as_slice());
-        {
-            let c = grown.clone();
-            drive(&mut exe, async move {
-                c.write(1, 0, &w_pref).await.unwrap();
-                c.write(1, small_len, &w_tail).await.unwrap();
-                c.flush(1).await.unwrap();
-                c.settle().await.unwrap();
-                let ver = c.verify_step(large_len).await.unwrap();
-                assert!(ver.progress.done);
-                assert_eq!(ver.mismatched_bytes, 0);
-            });
-        }
-        check_parity_against_images(
-            &[&shadow0, &shadow1],
-            &[p0.clone(), p1.clone()],
-            512,
-            2,
-            None,
-        )
-        .unwrap_or_else(|e| panic!("{tag}: parity check failed after shrink-then-grow: {e}"));
-
-        // Degraded reconstruction of `d1_new` across the entire [0..large_len) extent.
-        grown.fail_disk(DiskRef::Data(1));
-        let recon = {
-            let c = grown.clone();
-            drive(&mut exe, async move {
-                let mut buf = AlignedBuf::new(large_len as usize);
-                c.read(1, 0, &mut buf).await.unwrap();
-                buf
-            })
-        };
-        assert_eq!(
-            recon.as_slice(),
-            shadow1.as_slice(),
-            "{tag}: degraded reconstruction of grown disk must match bit-for-bit across entire extent"
-        );
+        drive(&mut exe, async move {
+            let core0 = assemble_sim_core(
+                params(),
+                vec![DataSlotSpec::healthy(d0c), DataSlotSpec::healthy(d1c)],
+                vec![
+                    ParitySlotSpec::healthy(p0c, p0ic, IntentInitMode::CreateClean),
+                    ParitySlotSpec::healthy(p1c, p1ic, IntentInitMode::CreateClean),
+                ],
+            )
+            .await
+            .unwrap();
+            core0.write(0, 0, &w0).await.unwrap();
+            core0.write(1, 0, &w1).await.unwrap();
+            core0.settle().await.unwrap();
+        });
     }
+    assert!(
+        p0.durable_snapshot()[small_len as usize..large_len as usize]
+            .iter()
+            .any(|&b| b != 0)
+            && p1.durable_snapshot()[small_len as usize..large_len as usize]
+                .iter()
+                .any(|&b| b != 0),
+        "P and Q upper tails must contain non-zero parity bytes from d1_old"
+    );
+
+    // 2. Fail & remove d1_old: shrink array to [d0] (`small_len`), recreate
+    //    parity intent logs all-dirty at `small_len`, and run recovery over
+    //    [0..small_len) — leaving old non-zero parity bytes untouched in
+    //    [small_len..large_len)!
+    {
+        let (d0c, p0c, p1c, p0ic, p1ic) = (
+            d0.clone(),
+            p0.clone(),
+            p1.clone(),
+            p0_int.clone(),
+            p1_int.clone(),
+        );
+        drive(&mut exe, async move {
+            ferraid_sim::testkit::create_intent(&p0ic, REGION, small_len, UUID, true)
+                .await
+                .unwrap();
+            ferraid_sim::testkit::create_intent(&p1ic, REGION, small_len, UUID, true)
+                .await
+                .unwrap();
+            let shrunk = assemble_sim_core(
+                params(),
+                vec![DataSlotSpec::healthy(d0c)],
+                vec![
+                    ParitySlotSpec::healthy(p0c, p0ic, IntentInitMode::OpenOrRecreate),
+                    ParitySlotSpec::healthy(p1c, p1ic, IntentInitMode::OpenOrRecreate),
+                ],
+            )
+            .await
+            .unwrap();
+            let rec = shrunk.recover().await.unwrap();
+            assert!(!rec.was_clean);
+            assert_eq!(rec.bytes_rewritten, small_len);
+            shrunk.settle().await.unwrap();
+        });
+    }
+    assert!(
+        p0.durable_snapshot()[small_len as usize..large_len as usize]
+            .iter()
+            .any(|&b| b != 0)
+            && p1.durable_snapshot()[small_len as usize..large_len as usize]
+                .iter()
+                .any(|&b| b != 0),
+        "stale non-zero parity bytes must remain in [small_len..large_len) after shrink"
+    );
+
+    // 3. Re-grow with a new larger poisoned disk `d1_new` (5*REGION), clean
+    //    expanded intent log, and online `Clear`.
+    let d1_new = SimDev::new(large_len, substream(seed, "stg-d1-new"));
+    fill_nonzero_garbage_durable(&mut exe, &d1_new, 0, large_len, &mut rng);
+    for int_dev in [&p0_int, &p1_int] {
+        let ic = int_dev.clone();
+        drive(&mut exe, async move {
+            ferraid_sim::testkit::create_intent(&ic, REGION, large_len, UUID, false)
+                .await
+                .unwrap();
+        });
+    }
+
+    let grown = {
+        let (d0c, d1c, p0c, p1c, p0ic, p1ic) = (
+            d0.clone(),
+            d1_new.clone(),
+            p0.clone(),
+            p1.clone(),
+            p0_int.clone(),
+            p1_int.clone(),
+        );
+        drive(&mut exe, async move {
+            assemble_sim_core(
+                params(),
+                vec![DataSlotSpec::healthy(d0c), DataSlotSpec::clearing(d1c)],
+                vec![
+                    ParitySlotSpec::healthy(p0c, p0ic, IntentInitMode::OpenOrRecreate),
+                    ParitySlotSpec::healthy(p1c, p1ic, IntentInitMode::OpenOrRecreate),
+                ],
+            )
+            .await
+            .unwrap()
+        })
+    };
+
+    {
+        let c = grown.clone();
+        drive(&mut exe, async move {
+            let rec = c.recover().await.unwrap();
+            assert!(rec.was_clean);
+            c.start_clear_at_cursor(&[ClearTargetInit {
+                data_idx: 1,
+                phase: ClearPhase::Payload,
+                cursor_bytes: 0,
+            }])
+            .unwrap();
+            loop {
+                let rep = c.clear_step(CHUNK).await.unwrap();
+                if rep.progress.done {
+                    break;
+                }
+            }
+            c.settle().await.unwrap();
+        });
+    }
+    assert_eq!(health_for(&grown, DiskRef::Data(1)), DiskHealth::Healthy);
+    // Right after clear, upper parity tail [small_len..large_len) is zeroed!
+    assert!(
+        p0.durable_snapshot()[small_len as usize..large_len as usize]
+            .iter()
+            .all(|&b| b == 0)
+            && p1.durable_snapshot()[small_len as usize..large_len as usize]
+                .iter()
+                .all(|&b| b == 0),
+        "parity tails must be cleanly zeroed over stale bytes after grow"
+    );
+
+    // 4. Write fresh non-zero guest data into d1_new (both prefix and upper tail),
+    //    settle, verify 0 mismatches, and confirm clean degraded reconstruction
+    //    across the ENTIRE grown extent [0..large_len)!
+    let mut shadow1 = vec![0u8; large_len as usize];
+    let w_pref = make_buf(CHUNK as usize, &mut rng);
+    let w_tail = make_buf((large_len - small_len) as usize, &mut rng);
+    shadow1[0..CHUNK as usize].copy_from_slice(w_pref.as_slice());
+    shadow1[small_len as usize..large_len as usize].copy_from_slice(w_tail.as_slice());
+    {
+        let c = grown.clone();
+        drive(&mut exe, async move {
+            c.write(1, 0, &w_pref).await.unwrap();
+            c.write(1, small_len, &w_tail).await.unwrap();
+            c.flush(1).await.unwrap();
+            c.settle().await.unwrap();
+            let ver = c.verify_step(large_len).await.unwrap();
+            assert!(ver.progress.done);
+            assert_eq!(ver.mismatched_bytes, 0);
+        });
+    }
+    check_parity_against_images(
+        &[&shadow0, &shadow1],
+        &[p0.clone(), p1.clone()],
+        512,
+        2,
+        None,
+    )
+    .unwrap_or_else(|e| panic!("parity check failed after shrink-then-grow: {e}"));
+
+    // Degraded reconstruction of `d1_new` across the entire [0..large_len) extent.
+    grown.fail_disk(DiskRef::Data(1));
+    let recon = {
+        let c = grown.clone();
+        drive(&mut exe, async move {
+            let mut buf = AlignedBuf::new(large_len as usize);
+            c.read(1, 0, &mut buf).await.unwrap();
+            buf
+        })
+    };
+    assert_eq!(
+        recon.as_slice(),
+        shadow1.as_slice(),
+        "degraded reconstruction of grown disk must match bit-for-bit across entire extent"
+    );
 }
 
 #[test]

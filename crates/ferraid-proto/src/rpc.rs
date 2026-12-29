@@ -243,22 +243,10 @@ pub enum PlanImpact {
     FullParityResync {
         bytes: u64,
     },
-    /// Only tail regions covering `[start_offset..start_offset + bytes)` are
-    /// marked dirty on existing parities (used by `--precleared` when a newly
-    /// added data disk expands `parity_cover`).
-    PartialParityResync {
-        bytes: u64,
-        start_offset: u64,
-    },
     /// Online background zero-fill of a new data disk payload after `ferraid up`.
     ZeroFillsDevice {
         device: String,
         bytes: u64,
-    },
-    /// Caller asserts a new data disk is already all-zero; un-zeroed bytes
-    /// silently invalidate existing parity.
-    PreclearedDataWarning {
-        device: String,
     },
     DegradesRedundancy {
         remaining_fault_tolerance: u32,
