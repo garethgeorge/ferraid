@@ -186,7 +186,7 @@ impl JobPacer {
     /// (zero timer overhead) when idle, and wakes immediately on `pause`,
     /// `cancel`, or `shutdown`.
     pub(crate) async fn wait_if_busy(&self, job: &BackgroundJob, shutdown: &Cell<bool>) {
-        if job.is_cancelled() || job.is_paused() || shutdown.get() {
+        if job.is_cancelled() || job.is_paused() || job.is_preempted() || shutdown.get() {
             return;
         }
         let Some(dur) = self.activity.pause_duration() else {
@@ -214,7 +214,11 @@ impl JobPacer {
             type Output = ();
 
             fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-                if self.job.is_cancelled() || self.job.is_paused() || self.shutdown.get() {
+                if self.job.is_cancelled()
+                    || self.job.is_paused()
+                    || self.job.is_preempted()
+                    || self.shutdown.get()
+                {
                     return Poll::Ready(());
                 }
                 let ready = match &mut self.timer {
@@ -272,9 +276,11 @@ pub(crate) struct BackgroundJob {
     target_disk: RefCell<Option<(String, ferraid_core::meta::Guid)>>,
     cancelled: Cell<bool>,
     paused: Cell<bool>,
+    preempted: Cell<bool>,
     waker: Cell<Option<Waker>>,
+    idle_waiter: Cell<Option<Waker>>,
     started: Cell<Option<Instant>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     test_step_gate: RefCell<
         Option<(
             TestRebuildGate,
@@ -283,41 +289,41 @@ pub(crate) struct BackgroundJob {
     >,
 }
 
-/// Deterministic `#[cfg(test)]` step gate allowing rebuild control tests to
+/// Deterministic test-only step gate allowing rebuild/clear control tests to
 /// pause/cancel without racing against disk image size.
 ///
-/// Unlike [`BackgroundJob::request_pause`], holding this gate parks the driver
+/// Unlike `BackgroundJob::request_pause`, holding this gate parks the driver
 /// between step batches while keeping `paused == false` so tests can exercise
 /// real `Pause` / `Resume` / `Cancel` RPC transitions deterministically.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Clone)]
-pub(crate) struct TestRebuildGate {
+pub struct TestRebuildGate {
     inner: std::sync::Arc<(std::sync::Mutex<TestRebuildGateState>, std::sync::Condvar)>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 struct TestRebuildGateState {
     remaining_steps: u64,
     parked_count: u64,
     waiter: Option<(Waker, std::sync::Arc<super::mailbox::EventfdDoorbell>)>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 impl std::fmt::Debug for TestRebuildGate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("TestRebuildGate(..)")
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 impl TestRebuildGate {
     /// Create a gate held before the first rebuild step (budget = 0).
-    pub(crate) fn new_held() -> Self {
+    pub fn new_held() -> Self {
         Self::new_with_steps(0)
     }
 
     /// Create a gate permitting `steps` rebuild steps before parking.
-    pub(crate) fn new_with_steps(steps: u64) -> Self {
+    pub fn new_with_steps(steps: u64) -> Self {
         Self {
             inner: std::sync::Arc::new((
                 std::sync::Mutex::new(TestRebuildGateState {
@@ -332,13 +338,13 @@ impl TestRebuildGate {
 
     /// Reset budget to 0 so the next rebuild step parks until cancelled,
     /// paused, shut down, or released.
-    pub(crate) fn hold(&self) {
+    pub fn hold(&self) {
         let mut st = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
         st.remaining_steps = 0;
     }
 
     /// Lift the gate so rebuild steps proceed freely and wake any parked task.
-    pub(crate) fn release(&self) {
+    pub fn release(&self) {
         let waiter = {
             let mut st = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
             st.remaining_steps = u64::MAX;
@@ -352,7 +358,7 @@ impl TestRebuildGate {
 
     /// Block the calling test thread until the rebuild driver has parked at
     /// this gate at least `target` times.
-    pub(crate) fn wait_parked(&self, target: u64) {
+    pub fn wait_parked(&self, target: u64) {
         let (lock, cv) = &*self.inner;
         let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let (guard, timeout) = cv
@@ -392,7 +398,11 @@ impl TestRebuildGate {
             type Output = ();
 
             fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-                if self.job.is_cancelled() || self.job.is_paused() || self.shutdown.get() {
+                if self.job.is_cancelled()
+                    || self.job.is_paused()
+                    || self.job.is_preempted()
+                    || self.shutdown.get()
+                {
                     let mut st = self.gate.inner.0.lock().unwrap_or_else(|e| e.into_inner());
                     st.waiter = None;
                     return Poll::Ready(());
@@ -458,14 +468,16 @@ impl BackgroundJob {
             target_disk: RefCell::new(None),
             cancelled: Cell::new(false),
             paused: Cell::new(false),
+            preempted: Cell::new(false),
             waker: Cell::new(None),
+            idle_waiter: Cell::new(None),
             started: Cell::new(started),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-utils"))]
             test_step_gate: RefCell::new(None),
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn set_test_step_gate(
         &self,
         gate: Option<(
@@ -476,7 +488,7 @@ impl BackgroundJob {
         *self.test_step_gate.borrow_mut() = gate;
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     async fn wait_if_test_gated(&self, shutdown: &Cell<bool>) {
         let Some((gate, doorbell)) = self.test_step_gate.borrow().clone() else {
             return;
@@ -495,6 +507,11 @@ impl BackgroundJob {
             cancellable,
             cancellable,
         )
+    }
+
+    /// A pauseable/resumable job that is non-cancellable online (e.g. `Clear`).
+    pub(crate) fn new_pause_only(boot_id: u64, unit_bytes: u64) -> Self {
+        Self::new_with(boot_id, 0, false, None, None, unit_bytes, false, true)
     }
 
     /// A job born already running (boot recovery driver).
@@ -543,6 +560,7 @@ impl BackgroundJob {
     fn reset_tokens(&self) {
         self.cancelled.set(false);
         self.paused.set(false);
+        self.preempted.set(false);
         self.cancellable.set(self.default_cancellable);
         let _ = self.waker.take();
         let _ = self.target_disk.take();
@@ -601,6 +619,9 @@ impl BackgroundJob {
         self.reset_tokens();
         self.running.set(false);
         self.job_id.set(0);
+        if let Some(w) = self.idle_waiter.take() {
+            w.wake();
+        }
     }
 
     pub(crate) fn running(&self) -> bool {
@@ -615,6 +636,42 @@ impl BackgroundJob {
         self.paused.get()
     }
 
+    pub(crate) fn is_preempted(&self) -> bool {
+        self.preempted.get()
+    }
+
+    /// Preempt a running job (e.g. suspending `ClearJob` so an urgent online
+    /// `ReplaceJob` can own `checkpoints.state` exclusively). Wakes any parked
+    /// pause/throttle/test-gate waiter immediately.
+    pub(crate) fn request_preempt(&self) -> bool {
+        if !self.running.get() {
+            return false;
+        }
+        self.preempted.set(true);
+        self.paused.set(false);
+        self.wake_for_shutdown();
+        true
+    }
+
+    /// Park until this job's `running` flag clears (finished or aborted).
+    pub(crate) async fn wait_idle(&self) {
+        struct IdleWait<'a> {
+            job: &'a BackgroundJob,
+        }
+        impl Future for IdleWait<'_> {
+            type Output = ();
+
+            fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+                if !self.job.running.get() {
+                    return Poll::Ready(());
+                }
+                self.job.idle_waiter.set(Some(cx.waker().clone()));
+                Poll::Pending
+            }
+        }
+        IdleWait { job: self }.await;
+    }
+
     pub(crate) fn request_cancel(&self) -> bool {
         if !self.running.get() || !self.cancellable.get() {
             return false;
@@ -627,7 +684,11 @@ impl BackgroundJob {
 
     /// Returns `true` if transitioned from running -> paused.
     pub(crate) fn request_pause(&self) -> bool {
-        if !self.running.get() || !self.pauseable.get() || self.paused.get() || self.cancelled.get()
+        if !self.running.get()
+            || !self.pauseable.get()
+            || self.paused.get()
+            || self.cancelled.get()
+            || self.preempted.get()
         {
             return false;
         }
@@ -664,7 +725,11 @@ impl BackgroundJob {
             type Output = ();
 
             fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-                if !self.job.paused.get() || self.job.cancelled.get() || self.shutdown.get() {
+                if !self.job.paused.get()
+                    || self.job.cancelled.get()
+                    || self.job.preempted.get()
+                    || self.shutdown.get()
+                {
                     return Poll::Ready(());
                 }
                 self.job.waker.set(Some(cx.waker().clone()));
@@ -689,6 +754,9 @@ impl BackgroundJob {
         self.reset_tokens();
         self.running.set(false);
         self.job_id.set(0);
+        if let Some(w) = self.idle_waiter.take() {
+            w.wake();
+        }
     }
 
     /// Snapshot active [`OpProgress`] for [`super::peek::CoreSnapshot`], or
@@ -747,11 +815,12 @@ impl BackgroundJob {
 }
 
 /// Centralized owner of all coordinator background job slots (`rebuild`,
-/// `scrub`, `verify`, `recovery`, plus `idle_clear_running`), unified
+/// `clear`, `scrub`, `verify`, `recovery`, plus `idle_clear_running`), unified
 /// completed-job [`JobHistory`], shutdown wakeup, active-progress collection,
 /// and cooperative job control dispatch.
 pub(crate) struct JobRegistry {
     pub(crate) rebuild: BackgroundJob,
+    pub(crate) clear: BackgroundJob,
     pub(crate) scrub: BackgroundJob,
     pub(crate) verify: BackgroundJob,
     pub(crate) recovery: BackgroundJob,
@@ -766,6 +835,7 @@ impl JobRegistry {
     pub(crate) fn new(boot_id: u64, region_size: u64) -> Self {
         Self {
             rebuild: BackgroundJob::new(boot_id, 1, true),
+            clear: BackgroundJob::new_pause_only(boot_id, 1),
             scrub: BackgroundJob::new(boot_id, 1, true),
             verify: BackgroundJob::new(boot_id, 1, true),
             recovery: BackgroundJob::new_boot_recovery(boot_id, 1, region_size),
@@ -865,6 +935,7 @@ impl JobRegistry {
     /// instead of wedging on `inflight > 0`.
     pub(crate) fn wake_all_for_shutdown(&self) {
         self.rebuild.wake_for_shutdown();
+        self.clear.wake_for_shutdown();
         self.scrub.wake_for_shutdown();
         self.verify.wake_for_shutdown();
     }
@@ -875,6 +946,7 @@ impl JobRegistry {
         [
             self.recovery.op_progress(),
             self.rebuild.op_progress(),
+            self.clear.op_progress(),
             self.scrub.op_progress(),
             self.verify.op_progress(),
         ]
@@ -899,6 +971,7 @@ impl JobRegistry {
             OpKind::Scrub => apply_job_control_to(op, action, &self.scrub, peek),
             OpKind::Verify => apply_job_control_to(op, action, &self.verify, peek),
             OpKind::Rebuild => apply_job_control_to(op, action, &self.rebuild, peek),
+            OpKind::Clear => apply_job_control_to(op, action, &self.clear, peek),
         }
     }
 }
@@ -1057,17 +1130,17 @@ where
     let mut last: Option<R> = None;
     loop {
         job.wait_if_paused(shutdown).await;
-        #[cfg(test)]
-        if !job.is_cancelled() && !shutdown.get() {
+        #[cfg(any(test, feature = "test-utils"))]
+        if !job.is_cancelled() && !job.is_preempted() && !shutdown.get() {
             job.wait_if_test_gated(shutdown).await;
-            if job.is_paused() && !job.is_cancelled() && !shutdown.get() {
+            if job.is_paused() && !job.is_cancelled() && !job.is_preempted() && !shutdown.get() {
                 continue;
             }
         }
         if job.is_cancelled() {
             return StepJobOutcome::Cancelled(cancel_fn().or(last));
         }
-        if shutdown.get() {
+        if job.is_preempted() || shutdown.get() {
             return StepJobOutcome::Interrupted(last);
         }
         let step_bytes = pacer.map_or(SWEEP_CHUNK_BYTES, JobPacer::step_bytes);
@@ -1096,7 +1169,227 @@ where
     }
 }
 
+/// Action decided by [`CheckpointCadence::evaluate`] on each non-terminal step
+/// hook across `ReplaceJob`, `SyncParityJob`, and `ClearJob`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CheckpointAction {
+    /// Shutdown is in progress; defer final checkpoint to the post-loop
+    /// `StepJobOutcome::Interrupted` handler (prevents shutdown double-flush).
+    DeferShutdown,
+    /// Job just paused (not cancelling); flush and persist a pause checkpoint.
+    Pause,
+    /// Periodic byte or wall-clock threshold reached; flush target(s) and
+    /// persist an unclean checkpoint.
+    Periodic,
+    /// No checkpoint due on this step.
+    None,
+}
+
+/// Shared periodic / pause-transition checkpoint cadence tracker reused by
+/// `ReplaceJob`, `SyncParityJob`, and `ClearJob`.
+pub(super) struct CheckpointCadence {
+    last_ckpt_cursor: Cell<u64>,
+    last_ckpt_at: Cell<Instant>,
+    was_paused: Cell<bool>,
+    bytes_threshold: u64,
+    time_threshold: Duration,
+}
+
+impl CheckpointCadence {
+    pub(super) fn new(initial_cursor: u64, bytes_threshold: u64, time_threshold: Duration) -> Self {
+        Self {
+            last_ckpt_cursor: Cell::new(initial_cursor),
+            last_ckpt_at: Cell::new(Instant::now()),
+            was_paused: Cell::new(false),
+            bytes_threshold,
+            time_threshold,
+        }
+    }
+
+    /// Returns `true` once on the first step executed after resuming from a
+    /// pause (so callers flip `clean_pause = false` on disk before stepping).
+    pub(super) fn take_resumed_from_pause(&self) -> bool {
+        self.was_paused.replace(false)
+    }
+
+    /// Evaluate whether the post-step hook should write a pause or periodic
+    /// checkpoint (or defer for shutdown).
+    pub(super) fn evaluate(
+        &self,
+        cursor: u64,
+        job: &BackgroundJob,
+        shutdown: &Cell<bool>,
+    ) -> CheckpointAction {
+        if shutdown.get() || job.is_preempted() {
+            return CheckpointAction::DeferShutdown;
+        }
+        if job.is_paused() && !job.is_cancelled() {
+            return CheckpointAction::Pause;
+        }
+        let prev_cursor = self.last_ckpt_cursor.get();
+        let should_ckpt = cursor > prev_cursor
+            && (cursor.saturating_sub(prev_cursor) >= self.bytes_threshold
+                || self.last_ckpt_at.get().elapsed() >= self.time_threshold);
+        if should_ckpt {
+            CheckpointAction::Periodic
+        } else {
+            CheckpointAction::None
+        }
+    }
+
+    /// Record that a checkpoint was persisted at `cursor` (marking `paused` if
+    /// this was a pause checkpoint).
+    pub(super) fn mark_checkpointed(&self, cursor: u64, paused: bool) {
+        self.last_ckpt_cursor.set(cursor);
+        self.last_ckpt_at.set(Instant::now());
+        if paused {
+            self.was_paused.set(true);
+        }
+    }
+}
+
+/// Resolve an optional newly activated Partition 2 replica tuple for
+/// `commit_config_adding_replica` when promoting a `Clearing` data disk or
+/// `Syncing` parity disk.
+pub(super) fn resolve_extra_replica(
+    part_uuid: ferraid_core::meta::PayloadPartUuid,
+    meta_dev: Option<&crate::io::uring_dev::UringDev>,
+    meta_part_uuid: Option<ferraid_core::meta::MetaPartUuid>,
+    label: &str,
+    noun: &str,
+) -> Result<
+    Option<(
+        ferraid_core::meta::PayloadPartUuid,
+        ferraid_core::meta::MetaPartUuid,
+        crate::io::uring_dev::UringDev,
+    )>,
+    String,
+> {
+    match (meta_dev, meta_part_uuid) {
+        (Some(dev), Some(meta_pu)) => Ok(Some((part_uuid, meta_pu, dev.clone()))),
+        (None, None) => Ok(None),
+        (None, Some(_)) => Err(format!(
+            "missing Partition 2 device slice for promoted {noun} {label}"
+        )),
+        (Some(_), None) => Err(format!(
+            "missing meta_part_uuid for promoted {noun} {label}"
+        )),
+    }
+}
+
+/// Pre-check `parity_epoch.checked_add(1)` overflow for every parity member in
+/// `parity_pus` before entering a `ConfigMirror` mutation closure so
+/// `ArrayMeta::fail_parity_members_bumping_epoch` cannot panic.
+pub(super) fn check_parity_epoch_overflow(
+    doc: &ferraid_core::meta::ArrayMeta,
+    parity_pus: &[ferraid_core::meta::PayloadPartUuid],
+) -> Result<(), String> {
+    for m in &doc.members {
+        if parity_pus.contains(&m.part_uuid)
+            && let ferraid_core::meta::MemberRoleSpec::Parity { parity_epoch, .. } = m.role_spec
+            && parity_epoch.checked_add(1).is_none()
+        {
+            return Err(format!("parity_epoch overflow fencing {}", m.label()));
+        }
+    }
+    Ok(())
+}
+
 impl CoordState {
+    /// Atomically upsert `entries` into `<intent_dir>/<pool_id>/checkpoints.state`
+    /// via `smol::unblock`, logging any failure and publishing a fresh snapshot.
+    pub(super) async fn persist_checkpoints_offload(
+        &self,
+        checkpoints_file: &std::path::Path,
+        array_guid: ferraid_core::meta::PoolGuid,
+        entries: Vec<ferraid_core::checkpoints::TaskCheckpoint>,
+        context_label: &str,
+    ) -> Result<(), String> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let path = checkpoints_file.to_path_buf();
+        let res = self
+            .run_offload(move || {
+                crate::disk::checkpoints::upsert_checkpoints(&path, array_guid, &entries)
+                    .map_err(|e| format!("{e:#}"))
+            })
+            .await;
+        let out = match res {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => {
+                log::warn!("persisting checkpoints.state for {context_label} failed: {e}");
+                Err(e)
+            }
+            Err(e) => {
+                let msg = format!("offload checkpoint write failed: {e}");
+                log::warn!("persisting checkpoints.state for {context_label} failed: {msg}");
+                Err(msg)
+            }
+        };
+        self.publish_snapshot();
+        out
+    }
+
+    /// Atomically remove `member_part_uuid` from `checkpoints.state` via
+    /// `smol::unblock`, logging any failure.
+    pub(super) async fn remove_checkpoint_offload(
+        &self,
+        checkpoints_file: &std::path::Path,
+        array_guid: ferraid_core::meta::PoolGuid,
+        member_part_uuid: ferraid_core::meta::PayloadPartUuid,
+        context_label: &str,
+    ) {
+        let path = checkpoints_file.to_path_buf();
+        let res = self
+            .run_offload(move || {
+                crate::disk::checkpoints::remove_checkpoint_for_member(
+                    &path,
+                    array_guid,
+                    member_part_uuid,
+                )
+                .map_err(|e| format!("{e:#}"))
+            })
+            .await;
+        match res {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                log::warn!("removing checkpoint for {context_label} failed: {e}");
+            }
+            Err(e) => {
+                log::warn!("offload checkpoint removal for {context_label} failed: {e}");
+            }
+        }
+    }
+
+    /// Flush all writable members in `ArrayCore` for clean-pause checkpointing,
+    /// logging any error and returning whether the flush succeeded.
+    pub(super) async fn flush_all_for_pause(&self, label: &str) -> bool {
+        match self.core.flush_all().await {
+            Ok(()) => true,
+            Err(e) => {
+                log::warn!("clean-pause array flush for {label} failed: {e}");
+                false
+            }
+        }
+    }
+
+    /// Advance the boot background job chain:
+    /// `resume_rebuild` -> `ClearJob` (all `Clearing` data disks in parallel) ->
+    /// `SyncParityJob` (all `Syncing` parity disks in parallel).
+    pub(super) fn maybe_start_next_pending_boot_job(self: &Rc<Self>) {
+        if self.boot.read_only || self.shutdown_flag.get() {
+            return;
+        }
+        if self.jobs.rebuild.running() || self.jobs.clear.running() {
+            return;
+        }
+        if self.maybe_start_pending_clear_data() {
+            return;
+        }
+        self.maybe_start_pending_sync_parity();
+    }
+
     /// Complete a background job with the load-bearing publication ordering:
     /// record `completed` into `self.jobs.history` BEFORE clearing active
     /// progress, sync array state, publish a fresh [`CoreSnapshot`], and emit
@@ -1107,6 +1400,7 @@ impl CoordState {
         let event_err = completed.error_message().map(str::to_string);
         let (disk, guid) = match &completed.outcome {
             JobOutcome::Rebuild { disk, guid, .. } => (Some(disk.clone()), *guid),
+            JobOutcome::Clear { disks, .. } => (Some(disks.clone()), None),
             _ => match job.target_disk() {
                 Some((d, g)) => (Some(d), Some(g)),
                 None => (None, None),
@@ -1134,13 +1428,15 @@ impl CoordState {
     }
 
     /// Start boot-time dirty-region recovery (or complete immediately in
-    /// read-only mode), notifying `ready_tx` and resuming any checkpointed
-    /// rebuild or starting online `SyncParity` once recovery completes cleanly.
+    /// read-only mode), notifying `ready_tx` and chaining any boot background
+    /// jobs (`resume_rebuild` -> `ClearJob` -> `SyncParityJob`) once recovery
+    /// completes cleanly.
     pub(super) fn start_boot_recovery(
         self: &Rc<Self>,
         read_only: bool,
         read_only_was_clean: bool,
         resume_rebuild: Option<MatchedResumeSpare>,
+        clear_data_plans: Vec<super::boot::ClearTargetPlan>,
         sync_parity_plans: Vec<SyncParityTargetPlan>,
         ready_tx: BootReadySender,
     ) {
@@ -1212,13 +1508,16 @@ impl CoordState {
                             JobTerminalState::Succeeded,
                         ),
                     );
+                    if !clear_data_plans.is_empty() {
+                        *st.pending_clear_data.borrow_mut() = clear_data_plans;
+                    }
+                    if !sync_parity_plans.is_empty() {
+                        *st.pending_sync_parity.borrow_mut() = sync_parity_plans;
+                    }
                     if let Some(plan) = resume_rebuild {
-                        if !sync_parity_plans.is_empty() {
-                            *st.pending_sync_parity.borrow_mut() = sync_parity_plans;
-                        }
                         st.start_resumed_rebuild(plan);
-                    } else if !sync_parity_plans.is_empty() {
-                        st.start_sync_parity(sync_parity_plans);
+                    } else {
+                        st.maybe_start_next_pending_boot_job();
                     }
                     ready_tx.send(Ok(outcome));
                 }

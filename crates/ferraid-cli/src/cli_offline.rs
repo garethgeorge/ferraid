@@ -324,50 +324,7 @@ pub fn cmd_disk_add(
     opts: &pool_admin::AddOptions,
     plan_args: PlanConfirmArgs,
 ) -> Result<CommandOutcome> {
-    use std::cell::RefCell;
-    use std::time::{Duration, Instant};
-
-    use ferraid_core::array::{OpKind, OpUnit, Progress};
-
     let run_dir = resolve_run_dir(run_dir);
-
-    let reporter_state: RefCell<Option<(String, crate::render::ProgressReporter, Instant)>> =
-        RefCell::new(None);
-    let emit_progress = opts.clear_mode == pool_admin::DataClearMode::Clear && !plan_args.json;
-    let progress_cb = |p: pool_admin::ClearProgress<'_>| {
-        if !emit_progress {
-            return;
-        }
-        let mut guard = reporter_state.borrow_mut();
-        let now = Instant::now();
-        let done = p.bytes_cleared >= p.total_bytes;
-        let switched = guard
-            .as_ref()
-            .is_some_and(|(cur_lbl, _, _)| cur_lbl != p.label);
-        if switched && let Some((_, mut prev, _)) = guard.take() {
-            prev.finish();
-        }
-        let is_new = guard.is_none();
-        let (_, rep, last_emit) = guard.get_or_insert_with(|| {
-            println!("clearing {} ({})...", p.label, p.path.display());
-            (
-                p.label.to_string(),
-                crate::render::ProgressReporter::with_style("clear", 1, plan_args.style),
-                now,
-            )
-        });
-        if is_new || done || last_emit.elapsed() >= Duration::from_millis(250) {
-            rep.update(Progress {
-                kind: OpKind::Rebuild,
-                unit: OpUnit::Bytes,
-                cursor: p.bytes_cleared,
-                total: p.total_bytes,
-                done,
-            });
-            *last_emit = now;
-        }
-    };
-
     let op = pool_admin::AddDisksOp {
         target: LocalPoolTarget {
             pool,
@@ -378,12 +335,8 @@ pub fn cmd_disk_add(
         new_data: data,
         new_parity: parity,
         opts,
-        on_clear_progress: emit_progress.then_some(&progress_cb),
     };
-    let outcome = run_offline_op(&op, plan_args, |report| {
-        if let Some((_, mut rep, _)) = reporter_state.borrow_mut().take() {
-            rep.finish();
-        }
+    run_offline_op(&op, plan_args, |report| {
         let added: Vec<_> = report
             .added
             .iter()
@@ -415,19 +368,29 @@ pub fn cmd_disk_add(
                 mguid
             );
         }
-        if report.bytes_cleared > 0 {
+        if report.clearing_disks > 0 {
             let _ = writeln!(
                 human,
-                "  zero-filled {} of new data payload offline before config commit",
-                human_bytes(report.bytes_cleared)
+                "  {} newly added data disk(s) committed as clearing ({} to zero online)",
+                report.clearing_disks,
+                human_bytes(report.online_clearing_bytes)
             );
         }
         match report.parity_resync_kind {
             pool_admin::AddParityResyncKind::None => {
-                let _ = writeln!(
-                    human,
-                    "  existing parity disks remain clean (0 regions to resync)"
-                );
+                if report.clearing_disks > 0 {
+                    let _ = writeln!(
+                        human,
+                        "  existing parity disks remain clean (0 regions to resync); \
+                         each new data disk will zero in the background after `ferraid up` \
+                         and late-attach automatically when ready"
+                    );
+                } else {
+                    let _ = writeln!(
+                        human,
+                        "  existing parity disks remain clean (0 regions to resync)"
+                    );
+                }
             }
             pool_admin::AddParityResyncKind::NewParityOnly => {
                 let _ = writeln!(
@@ -436,11 +399,20 @@ pub fn cmd_disk_add(
                      existing parity disks remain healthy and untouched",
                     report.new_parity_initialized, report.regions_to_sync
                 );
-                let _ = writeln!(
-                    human,
-                    "NOTE: the next `ferraid up` starts immediately and syncs the new parity \
-                     disk(s) online in the background without rewriting already-clean existing parity."
-                );
+                if report.clearing_disks > 0 {
+                    let _ = writeln!(
+                        human,
+                        "NOTE: the next `ferraid up` starts immediately, clears the new data \
+                         disk(s) online (late-attaching each ublk device on completion), and then \
+                         syncs the new parity disk(s) online in the background."
+                    );
+                } else {
+                    let _ = writeln!(
+                        human,
+                        "NOTE: the next `ferraid up` starts immediately and syncs the new parity \
+                         disk(s) online in the background without rewriting already-clean existing parity."
+                    );
+                }
             }
             pool_admin::AddParityResyncKind::TailOnly => {
                 let _ = writeln!(
@@ -483,15 +455,12 @@ pub fn cmd_disk_add(
                 "added": added,
                 "parity_marked": report.parity_marked,
                 "new_parity_initialized": report.new_parity_initialized,
+                "clearing_disks": report.clearing_disks,
+                "online_clearing_bytes": report.online_clearing_bytes,
                 "regions_to_sync": report.regions_to_sync,
-                "bytes_cleared": report.bytes_cleared,
             }),
         )
-    });
-    if let Some((_, mut rep, _)) = reporter_state.borrow_mut().take() {
-        rep.finish();
-    }
-    outcome
+    })
 }
 
 // ---- `ferraid disk remove` -------------------------------------------------

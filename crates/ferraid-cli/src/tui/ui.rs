@@ -6,7 +6,7 @@
 //! deterministically without a real TTY.
 
 use ferraid_core::array::{DiskHealth, OpUnit};
-use ferraid_core::meta::MemberRole;
+use ferraid_core::meta::{MemberRole, MemberState};
 use ferraid_proto::rpc::Severity;
 use ferraid_proto::status::ArrayState;
 use ferraid_proto::telemetry::LatencyHist;
@@ -839,6 +839,8 @@ fn render_disks_table(state: &AppState, pool: &PoolSession, area: Rect, buf: &mu
             let (health_str, health_color) = match m.health {
                 DiskHealth::Healthy => ("● healthy".to_string(), Color::Green),
                 DiskHealth::Rebuilding => ("↻ rebuilding".to_string(), Color::Cyan),
+                DiskHealth::Clearing => ("↻ clearing".to_string(), Color::Cyan),
+                DiskHealth::ClearingFailed => ("✖ clear-fail".to_string(), Color::Red),
                 DiskHealth::Failed => ("✖ failed".to_string(), Color::Red),
                 DiskHealth::Absent => ("✖ absent".to_string(), Color::Red),
             };
@@ -860,6 +862,10 @@ fn render_disks_table(state: &AppState, pool: &PoolSession, area: Rect, buf: &mu
             let errs = m.metrics.read_errors + m.metrics.write_errors + m.metrics.intent_errors;
             let mount_label = if m.role == MemberRole::Parity {
                 "(par)".to_string()
+            } else if matches!(m.health, DiskHealth::Clearing | DiskHealth::ClearingFailed)
+                || m.state == MemberState::Clearing
+            {
+                "(clearing)".to_string()
             } else {
                 snap.vdevs
                     .iter()
@@ -1303,5 +1309,83 @@ mod tests {
             assert_eq!(span.style.fg, None);
             assert_eq!(span.style.bg, None);
         }
+    }
+
+    #[test]
+    fn render_dashboard_displays_clearing_health_and_clearing_mount_label() {
+        use crate::test_support::sample_status_info;
+        use crate::tui::state::{AppState, PoolSession};
+        use ferraid_core::array::{ClearReport, OpKind, Progress};
+        use ferraid_core::meta::{Guid, MemberState};
+        use ferraid_proto::status::{LiveJobSnapshot, OpProgress};
+        use std::path::PathBuf;
+
+        let mut info = sample_status_info("tank", Guid([0x21; 16]));
+        let mut d1 = info.status.members[0].clone();
+        d1.slot = 1;
+        d1.dref = ferraid_core::disk_ref::DiskRef::Data(1);
+        d1.guid = Guid([0x22; 16]);
+        d1.state = MemberState::Clearing;
+        d1.health = DiskHealth::ClearingFailed;
+        info.status.members[0].state = MemberState::Clearing;
+        info.status.members[0].health = DiskHealth::Clearing;
+        info.status.members.insert(1, d1);
+        let clear_op = OpProgress {
+            boot_id: 1,
+            job_id: 2,
+            snapshot: LiveJobSnapshot::Clear(ClearReport {
+                progress: Progress {
+                    kind: OpKind::Clear,
+                    unit: OpUnit::Bytes,
+                    cursor: 256,
+                    total: 1024,
+                    done: false,
+                },
+                active_disks: 1,
+                promoted_disks: 0,
+                failed_disks: 1,
+            }),
+            elapsed_ms: 1_000,
+            rate: Default::default(),
+            paused: false,
+            cancellable: false,
+        };
+        assert!(op_is_pausable(&clear_op));
+        info.status.ops.push(clear_op);
+
+        let mut app = AppState::new(
+            vec![PoolSession::new(
+                "tank".into(),
+                Guid([0x21; 16]),
+                PathBuf::from("/tmp/admin.sock"),
+                PathBuf::from("/tmp/mon.sock"),
+            )],
+            0,
+            1_000,
+        );
+        app.apply_status(0, info);
+
+        let backend = TestBackend::new(120, 34);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| draw(f, &app)).unwrap();
+        let buf = term.backend().buffer();
+        let mut rendered = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                rendered.push_str(buf[(x, y)].symbol());
+            }
+            rendered.push('\n');
+        }
+        assert!(rendered.contains("↻ clearing"), "got:\n{rendered}");
+        assert!(rendered.contains("✖ clear-fail"), "got:\n{rendered}");
+        assert!(rendered.contains("(clearing)"), "got:\n{rendered}");
+        assert!(
+            !rendered.contains("(unmnt)"),
+            "clearing disks must show (clearing), not (unmnt):\n{rendered}"
+        );
+        assert!(
+            rendered.contains("ACTIVE OPERATION: clear ── [p] Pause ─"),
+            "clear op box must offer [p] Pause without [c] Cancel:\n{rendered}"
+        );
     }
 }

@@ -1596,6 +1596,48 @@ impl ArrayMeta {
         }
         Ok(count)
     }
+
+    /// Transition each listed `MemberState::Ok` or `MemberState::Syncing` parity
+    /// member to `MemberState::Failed` and atomically increment its
+    /// `parity_epoch` via `checked_add(1)` (pre-checked for overflow so `self`
+    /// stays unchanged on error).
+    ///
+    /// Used when persisting runtime parity failures and atomically alongside
+    /// `Clearing -> Ok` data promotion so a parity disk that failed mid-clear
+    /// (e.g. during `ParityTail`) can never return on reboot with `state = Ok`
+    /// or match a pre-failure clean intent log.
+    pub fn fail_parity_members_bumping_epoch(
+        &mut self,
+        parity_uuids: &[PayloadPartUuid],
+    ) -> Result<Vec<PayloadPartUuid>, MetaError> {
+        for m in &self.members {
+            if let MemberRoleSpec::Parity { parity_epoch, .. } = m.role_spec
+                && matches!(m.state, MemberState::Ok | MemberState::Syncing)
+                && parity_uuids.contains(&m.part_uuid)
+                && parity_epoch.checked_add(1).is_none()
+            {
+                return Err(MetaError::ParityEpochOverflow(m.part_uuid));
+            }
+        }
+        let mut failed = Vec::new();
+        for m in &mut self.members {
+            let part_uuid = m.part_uuid;
+            if let MemberRoleSpec::Parity {
+                ref mut parity_epoch,
+                ..
+            } = m.role_spec
+                && matches!(m.state, MemberState::Ok | MemberState::Syncing)
+                && parity_uuids.contains(&part_uuid)
+            {
+                m.state = MemberState::Failed;
+                *parity_epoch = parity_epoch
+                    .checked_add(1)
+                    .ok_or(MetaError::ParityEpochOverflow(part_uuid))?;
+                failed.push(part_uuid);
+            }
+        }
+        Ok(failed)
+    }
 }
 
 #[cfg(test)]

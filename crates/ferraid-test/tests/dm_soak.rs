@@ -1827,16 +1827,47 @@ impl Driver<'_> {
             if !out.contains("added data disk data-3") {
                 return Err(format!("offline add output unexpected:\n{out}"));
             }
+            self.tr("offline add d3 committed (online clear + late-attach on next start)".into());
+            // Boot starts immediately on the 3 already-Ok vdevs with clean=true,
+            // then clears `data-3` online and late-attaches its ublk device.
+            let online = self.start_daemon()?;
+            if !online.contains("clean=true") {
+                return Err(format!(
+                    "post-add start with online clear must boot clean=true, got: {online}"
+                ));
+            }
+            let st_attached = wait_status(
+                &self.socket,
+                "data-3 online clear + late-attach",
+                Duration::from_secs(300),
+                |info| {
+                    let d3_ok = info.status.members.iter().any(|m| {
+                        m.label() == "data-3"
+                            && m.state == ferraid_core::meta::MemberState::Ok
+                            && m.health == ferraid_core::array::DiskHealth::Healthy
+                    });
+                    let d3_vdev = info.vdevs.iter().any(|v| v.label == "data-3");
+                    d3_ok && d3_vdev && info.status.op(OpKind::Clear).is_none()
+                },
+            )
+            .map_err(|e| format!("wait for data-3 online clear + late-attach: {e:#}"))?;
+            let d3_bdev = st_attached
+                .vdevs
+                .iter()
+                .find(|v| v.label == "data-3")
+                .map(|v| v.bdev_path.clone())
+                .ok_or_else(|| {
+                    "data-3 missing from StatusInfo.vdevs after late-attach".to_string()
+                })?;
             {
                 let mut m = self.sh.model.lock().unwrap();
-                m.members.push(DataMember::new("data-3", 3, d3));
+                let mut mem = DataMember::new("data-3", 3, d3);
+                mem.vdev = PathBuf::from(&d3_bdev);
+                m.members.push(mem);
+                m.generation += 1;
             }
-            self.tr("offline add d3 committed (full parity resync on next start)".into());
-            let online = self.start_daemon()?;
-            if !online.contains("clean=false") {
-                return Err(format!(
-                    "post-add start must run the full parity resync, got: {online}"
-                ));
+            if let Some(ref mut d) = self.daemon {
+                d.vdev_paths.push(d3_bdev);
             }
             self.wait_healthy(Duration::from_secs(300))?;
             self.verify_all_lanes(false, "post-offline-add")?;

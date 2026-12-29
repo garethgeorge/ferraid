@@ -25,7 +25,7 @@ pub use crate::telemetry::{
 };
 use ferraid_core::array::status::{OpKind, Progress};
 use ferraid_core::array::{
-    ArrayStats, DiskHealth, RebuildReport, RecoveryReport, ScrubReport, VerifyReport,
+    ArrayStats, ClearReport, DiskHealth, RebuildReport, RecoveryReport, ScrubReport, VerifyReport,
 };
 use ferraid_core::disk::DiskMetrics;
 use ferraid_core::disk_ref::DiskRef;
@@ -64,7 +64,7 @@ impl ArrayState {
             match h {
                 DiskHealth::Failed | DiskHealth::Absent => return ArrayState::Degraded,
                 DiskHealth::Rebuilding => state = ArrayState::Rebuilding,
-                DiskHealth::Healthy => {}
+                DiskHealth::Healthy | DiskHealth::Clearing | DiskHealth::ClearingFailed => {}
             }
         }
         state
@@ -442,6 +442,7 @@ impl Serialize for MemberStatus {
 pub enum LiveJobSnapshot {
     Recovery(RecoveryReport),
     Rebuild(RebuildReport),
+    Clear(ClearReport),
     Scrub(ScrubReport),
     Verify(VerifyReport),
 }
@@ -452,6 +453,7 @@ impl LiveJobSnapshot {
         match self {
             LiveJobSnapshot::Recovery(_) => OpKind::Recovery,
             LiveJobSnapshot::Rebuild(_) => OpKind::Rebuild,
+            LiveJobSnapshot::Clear(_) => OpKind::Clear,
             LiveJobSnapshot::Scrub(_) => OpKind::Scrub,
             LiveJobSnapshot::Verify(_) => OpKind::Verify,
         }
@@ -462,6 +464,7 @@ impl LiveJobSnapshot {
         match self {
             LiveJobSnapshot::Recovery(r) => r.progress,
             LiveJobSnapshot::Rebuild(r) => r.progress,
+            LiveJobSnapshot::Clear(r) => r.progress,
             LiveJobSnapshot::Scrub(r) => r.progress,
             LiveJobSnapshot::Verify(r) => r.progress,
         }
@@ -633,6 +636,10 @@ pub enum JobOutcome {
         dev_path: String,
         report: RebuildReport,
     },
+    Clear {
+        disks: String,
+        report: ClearReport,
+    },
     Scrub {
         report: ScrubReport,
     },
@@ -719,6 +726,7 @@ impl CompletedJob {
     pub fn kind(&self) -> OpKind {
         match &self.outcome {
             JobOutcome::Rebuild { .. } => OpKind::Rebuild,
+            JobOutcome::Clear { .. } => OpKind::Clear,
             JobOutcome::Scrub { .. } => OpKind::Scrub,
             JobOutcome::Verify { .. } => OpKind::Verify,
             JobOutcome::Recovery { .. } => OpKind::Recovery,
@@ -761,6 +769,7 @@ impl CompletedJob {
             || match &self.outcome {
                 JobOutcome::Verify { report } => report.mismatched_bytes > 0,
                 JobOutcome::Rebuild { report, .. } => report.read_errors > 0,
+                JobOutcome::Clear { report, .. } => report.failed_disks > 0,
                 JobOutcome::Recovery { report } => report.unrecoverable_bytes > 0,
                 _ => false,
             }
@@ -798,6 +807,13 @@ impl CompletedJob {
     pub fn rebuild_report(&self) -> Option<&RebuildReport> {
         match &self.outcome {
             JobOutcome::Rebuild { report, .. } => Some(report),
+            _ => None,
+        }
+    }
+
+    pub fn clear_report(&self) -> Option<&ClearReport> {
+        match &self.outcome {
+            JobOutcome::Clear { report, .. } => Some(report),
             _ => None,
         }
     }
@@ -1008,10 +1024,14 @@ impl ArrayStatus {
         self.state != ArrayState::Healthy
             || !self.intent_degraded_members.is_empty()
             || !self.warnings.is_empty()
-            || self.members.iter().any(|m| m.state == MemberState::Failed)
+            || self
+                .members
+                .iter()
+                .any(|m| m.state == MemberState::Failed || m.health == DiskHealth::ClearingFailed)
             || active_r.saturating_add(active_w).saturating_add(active_i) > 0
             || [
                 OpKind::Rebuild,
+                OpKind::Clear,
                 OpKind::Scrub,
                 OpKind::Verify,
                 OpKind::Recovery,
@@ -1089,6 +1109,7 @@ impl LastSweepSummary {
                 terminal: job.terminal.clone(),
             }),
             JobOutcome::Rebuild { .. }
+            | JobOutcome::Clear { .. }
             | JobOutcome::Recovery { .. }
             | JobOutcome::IdleClear { .. } => None,
         }

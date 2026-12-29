@@ -219,6 +219,7 @@ pub(crate) fn cmd_scrub_with_interval(
 const fn completed_outcome_name(outcome: &JobOutcome) -> &'static str {
     match outcome {
         JobOutcome::Rebuild { .. } => "rebuild",
+        JobOutcome::Clear { .. } => "clear",
         JobOutcome::Scrub { .. } => "scrub",
         JobOutcome::Verify { .. } => "verify",
         JobOutcome::Recovery { .. } => "recovery",

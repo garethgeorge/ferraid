@@ -461,6 +461,11 @@ impl<D: BlockDev> ArrayCore<D> {
                     continue;
                 }
                 match d.health() {
+                    DiskHealth::Clearing | DiskHealth::ClearingFailed => {
+                        // Newly added clearing data disk contributes implicit 0
+                        // to parity until promoted to Healthy.
+                        shard.zero();
+                    }
                     DiskHealth::Absent | DiskHealth::Failed | DiskHealth::Rebuilding => {
                         // Absent/Failed data disks hold no backing handle (parity
                         // is authoritative for degraded writes); Rebuilding data

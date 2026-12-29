@@ -20,11 +20,14 @@ pub enum OpKind {
     Verify,
     /// Dwell-based clearing of write-idle intent regions.
     IdleClear,
+    /// Online background zeroing of newly added `Clearing` data disk(s) and
+    /// any expanded parity tail.
+    Clear,
 }
 
 impl OpKind {
     /// Total number of [`OpKind`] variants (for fixed-size `[T; OpKind::COUNT]` tables).
-    pub const COUNT: usize = 5;
+    pub const COUNT: usize = 6;
 
     /// Zero-based slot index in `0..Self::COUNT` for fixed-size tables.
     pub const fn index(self) -> usize {
@@ -34,6 +37,7 @@ impl OpKind {
             OpKind::Scrub => 2,
             OpKind::Verify => 3,
             OpKind::IdleClear => 4,
+            OpKind::Clear => 5,
         }
     }
 
@@ -45,6 +49,7 @@ impl OpKind {
             OpKind::Scrub => "scrub",
             OpKind::Verify => "verify",
             OpKind::IdleClear => "idle-clear",
+            OpKind::Clear => "clear",
         }
     }
 }
@@ -174,6 +179,7 @@ mod tests {
             OpKind::Scrub,
             OpKind::Verify,
             OpKind::IdleClear,
+            OpKind::Clear,
         ];
         assert_eq!(all.len(), OpKind::COUNT);
         let mut seen = [false; OpKind::COUNT];

@@ -2641,3 +2641,114 @@ fn local_pool_access_denied_reports_ferraid_mon_hint_without_masking_ambiguity()
 
     assert_eq!(detected_run.as_deref(), Some(run_pool_dir.as_path()));
 }
+
+#[test]
+fn serve_until_stop_with_late_attach_wakes_attaches_and_prioritizes_stop() {
+    use crate::admin::pool_admin::{AddOptions, add_data_disks_with_options};
+    use ferraid_datapath::coordinator::TestRebuildGate;
+    use ferraid_datapath::ublk::array_target::{
+        MockUblkKernel, UblkRecoveryContext, attach_or_recover_vdevs_with_backend,
+    };
+    use std::os::fd::AsRawFd;
+    use std::os::unix::io::FromRawFd;
+    use std::sync::atomic::Ordering;
+
+    let dir = tempdir();
+    let host_dir = dir.path().join("host");
+    let run_dir = dir.path().join("run");
+    let sym_dir = dir.path().join("by-ferraid");
+    std::fs::create_dir_all(&run_dir).unwrap();
+
+    let (_d0, _p0, rep) = format_two_disk_pool(dir.path(), &host_dir, "pollpool", 8 << 20);
+    let d1 = dir.path().join("d1.img");
+    make_disk(&d1, 8 << 20);
+    let scan = ScanConfig::only_dir(dir.path());
+    let add_rep = add_data_disks_with_options(
+        "pollpool",
+        &scan,
+        std::slice::from_ref(&d1),
+        &AddOptions {
+            host_config_dir: Some(host_dir.clone()),
+            run_dir: Some(run_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(add_rep.clearing_disks, 1);
+
+    let gate = TestRebuildGate::new_with_steps(1);
+    let mut opts = StartOptions::for_pool("pollpool");
+    opts.host_config_dir = Some(host_dir);
+    opts.scan = scan;
+    opts.test_rebuild_gate = Some(gate.clone());
+
+    let mock = MockUblkKernel::new();
+    let ublk_path = ublk_json_path(&run_dir, rep.array_guid);
+    let boot = coordinator::spawn_with_options(opts).unwrap();
+    let outcome = boot.waiter.wait().unwrap();
+    gate.wait_parked(1);
+    let mut handle = attach_or_recover_vdevs_with_backend(
+        boot,
+        outcome,
+        Some(UblkRecoveryContext {
+            ublk_json_path: Some(ublk_path.clone()),
+            symlink_base_dir: Some(sym_dir.clone()),
+        }),
+        mock.clone(),
+    )
+    .unwrap();
+    assert_eq!(handle.vdevs().len(), 1);
+    let peek = handle.coord().peek().clone();
+
+    // Dedicated non-blocking eventfd standing in for `wake_fd` (isolates this
+    // test from process-global signal state).
+    let wake_raw = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+    assert!(wake_raw >= 0);
+    let wake_owned = unsafe { std::os::unix::io::OwnedFd::from_raw_fd(wake_raw) };
+    let wake_fd = wake_owned.as_raw_fd();
+
+    let stop_requested = Arc::new(AtomicBool::new(false));
+    let stopping = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop_requested);
+    let stopping_bg = Arc::clone(&stopping);
+
+    let poll_thread = std::thread::spawn(move || {
+        super::lifecycle::serve_until_stop_with_late_attach(
+            &mut handle,
+            &stop_bg,
+            &stopping_bg,
+            wake_fd,
+        );
+        handle
+    });
+
+    // Release gate: ClearJob promotes `data-1` -> pushes LateAttachRequest ->
+    // 2-fd poll wakes on `late_attach_fd`, attaches `data-1`, creates symlink,
+    // and notifies coordinator via `CoordMsg::AddVdev`!
+    gate.release();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for serve_until_stop_with_late_attach to late-attach data-1"
+        );
+        if peek.snapshot().vdevs.len() == 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(sym_dir.join("pollpool").join("data-1").is_symlink());
+    assert_eq!(mock.live_count(), 2);
+
+    // Signal stop on `wake_fd` -> poll loop exits promptly and stop cleans up cleanly.
+    stop_requested.store(true, Ordering::Release);
+    let one: u64 = 1;
+    let rc = unsafe { libc::write(wake_fd, (&raw const one).cast::<libc::c_void>(), 8) };
+    assert_eq!(rc, 8);
+
+    let handle = poll_thread.join().unwrap();
+    assert_eq!(handle.vdevs().len(), 2);
+    handle.stop().unwrap();
+    assert_eq!(mock.total_device_count(), 0);
+    assert!(!ublk_path.exists());
+}

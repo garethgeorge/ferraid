@@ -15,7 +15,10 @@ use ferraid_proto::rpc::{ActionPlan, ConfirmFlags, PlanImpact};
 
 use crate::admin::op::{LocalPoolTarget, OfflineOp, PoolView, verify_expected_plan};
 
-use super::{disk_wipe_targets, mark_all_parity_dirty, sync_and_commit_offline_update};
+use super::{
+    disk_wipe_targets, mark_all_parity_dirty, shrink_parity_intent_clean,
+    sync_and_commit_offline_update,
+};
 
 // ---- Offline `remove` ------------------------------------------------------
 
@@ -76,7 +79,7 @@ fn plan_remove(
     if target.role() == MemberRole::Data && target.state == MemberState::Ok {
         bail!(
             "member {} is an ok data member: removing it would orphan its data and \
-             change the array geometry; only parity members or failed members may be \
+             change the array geometry; only parity, failed, or clearing members may be \
              removed (fail it first if you accept losing its contents)",
             target.label()
         );
@@ -135,7 +138,10 @@ fn plan_remove(
             detail: "ferraid metadata on removed disk will be wiped".into(),
         });
     }
-    if target.role() != MemberRole::Parity && parity_cover > 0 {
+    if target.role() != MemberRole::Parity
+        && target.state != MemberState::Clearing
+        && parity_cover > 0
+    {
         impacts.push(PlanImpact::FullParityResync {
             bytes: parity_cover,
         });
@@ -302,7 +308,22 @@ fn remove_disk_with_wiper(
         RemoveWipePlan::default()
     };
 
+    let old_parity_cover = lp.meta.parity_cover();
+    let is_clearing_data =
+        target.role() == MemberRole::Data && target.state == MemberState::Clearing;
     let parity_marked = if target.role() == MemberRole::Parity {
+        0
+    } else if is_clearing_data {
+        // Removing a `Clearing` data disk changes zero parity bytes (implicit 0).
+        // Cleanly shrink surviving `Ok` parity intent logs if `parity_cover` shrank.
+        if parity_cover < old_parity_cover {
+            shrink_parity_intent_clean(
+                lp,
+                old_parity_cover,
+                parity_cover,
+                op.opts.intent_log_dir.as_deref(),
+            )?;
+        }
         0
     } else {
         mark_all_parity_dirty(
@@ -319,8 +340,8 @@ fn remove_disk_with_wiper(
     let pool_guid_typed = lp.meta.array_guid;
     let pool_id = lp.meta.array_guid.to_hex();
     let config_placement = lp.meta.config_placement;
-    let removed_is_data = target.role() == MemberRole::Data;
-    if removed_is_data {
+    let invalidates_parity = target.role() == MemberRole::Data && !is_clearing_data;
+    if invalidates_parity {
         lp.meta
             .clone()
             .bump_syncing_parity_epochs()
@@ -333,9 +354,9 @@ fn remove_disk_with_wiper(
         "commit config update",
         |m| {
             m.members.retain(|mm| mm.part_uuid != target_uuid);
-            if removed_is_data {
-                // Removing a data disk changes array geometry; fence any
-                // surviving `Syncing` parity checkpoint so it restarts from 0.
+            if invalidates_parity {
+                // Removing a non-clearing data disk changes parity equations;
+                // fence any surviving `Syncing` parity checkpoint so it restarts from 0.
                 m.bump_syncing_parity_epochs()
                     .expect("pre-checked syncing parity epoch bump");
             }

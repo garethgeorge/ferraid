@@ -576,7 +576,7 @@ fn gpt_add_adopt_is_zero_touch_fresh_joins_p2_and_host_remove_cleans_intent() {
         stamp_xfs_magic(&d1, p1_first_lba * 512, &[0x55; 16]);
     }
     let d1_sha_before: [u8; 32] = Sha256::digest(std::fs::read(&d1).unwrap()).into();
-    let created = format_pool_with_options(
+    let _created = format_pool_with_options(
         "gptgrow",
         std::slice::from_ref(&d0),
         std::slice::from_ref(&p0),
@@ -619,7 +619,8 @@ fn gpt_add_adopt_is_zero_touch_fresh_joins_p2_and_host_remove_cleans_intent() {
     assert_eq!(d1_layout.partition_count, 1);
     assert_eq!(d1_layout.meta_part_uuid, None);
 
-    // Fresh add of d2 under OnDisk formats Partition 2 and joins ConfigMirror at seqno 3!
+    // Fresh add of d2 under OnDisk formats Partition 2 blank (inactive until online
+    // clearing finishes and promotes `Clearing -> Ok` via `commit_config_adding_replica`).
     let add_rep2 = add_data_disks_with_options(
         "gptgrow",
         &scan,
@@ -636,12 +637,12 @@ fn gpt_add_adopt_is_zero_touch_fresh_joins_p2_and_host_remove_cleans_intent() {
     .unwrap();
     assert_eq!(add_rep2.seqno, 3);
     assert_eq!(add_rep2.added[0].0, "data-2");
+    assert_eq!(add_rep2.clearing_disks, 1);
     let d2_p2 = open_p2_slice(&d2, false);
     let rep = smol::block_on(inspect_config_device(&d2_p2)).unwrap();
-    assert!(matches!(
-        rep.active_slot.map(|i| &rep.slots[i]),
-        Some(SlotInspectStatus::Valid(d)) if d.seqno == 3 && d.meta.members.len() == 4 && d.meta.array_guid.as_guid() == created.array_guid
-    ));
+    assert_eq!(rep.active_slot, None);
+    assert_eq!(rep.slots[0], SlotInspectStatus::Blank);
+    assert_eq!(rep.slots[1], SlotInspectStatus::Blank);
 
     // 2. Host-placement P=2 -> remove parity-1 cleans up obsolete host intent file.
     let od0 = dir.path().join("host_d0.img");
@@ -929,8 +930,12 @@ fn host_placement_add_data_disks_adopt_fresh_and_raw_refusal() {
     ))
     .unwrap()
     .expect("valid host intent log");
+    // Existing dirty regions from step 1 (`Adopt`) remain preserved; online
+    // `Clear` add in step 2 (`d2_fresh`) adds 0 new regions to resync.
     assert!(!intent.was_clean_shutdown());
-    assert_eq!(intent.dirty_regions().len() as u64, rep2.regions_to_sync);
+    assert_eq!(rep2.regions_to_sync, 0);
+    assert_eq!(rep2.clearing_disks, 1);
+    assert_eq!(intent.dirty_regions().len() as u64, rep1.regions_to_sync);
 
     let lp = open_pool_in("hostgrow", &scan, Some(&pools_dir)).unwrap();
     assert_eq!(lp.seqno, 3);
@@ -1927,10 +1932,15 @@ fn add_with_unwritable_intent_dir_leaves_new_disk_untouched() {
     let dir = tempdir();
     let pools_dir = dir.path().join("pools");
     let run_dir = dir.path().join("run");
-    let [d0, p0, d1_new]: [PathBuf; 3] =
-        make_disks(dir.path(), &["d0.img", "p0.img", "d1_new.img"], DISK_LEN)
-            .try_into()
-            .unwrap();
+    // Make d1_new larger than d0 (with p0 sized to accommodate it) so online
+    // `Clear` tail expansion must update `intent_log_dir`, and also test
+    // adding a parity disk — both must fail BEFORE touching the new disk!
+    let d0 = dir.path().join("d0.img");
+    let p0 = dir.path().join("p0.img");
+    let d1_new = dir.path().join("d1_new.img");
+    make_disk(&d0, DISK_LEN);
+    make_disk(&p0, DISK_LEN * 2);
+    make_disk(&d1_new, DISK_LEN * 2);
     create_pool_in(
         "addstage",
         std::slice::from_ref(&d0),
@@ -3051,7 +3061,6 @@ fn add_data_disks_force_refuses_active_members_on_host_and_on_disk_placement() {
             new_data: std::slice::from_ref(&d0),
             new_parity: &[],
             opts: &opts,
-            on_clear_progress: None,
         };
         assert!(op_d0_direct.preview().is_err());
         assert!(op_d0_direct.apply(None).is_err());
@@ -3066,7 +3075,6 @@ fn add_data_disks_force_refuses_active_members_on_host_and_on_disk_placement() {
             new_data: std::slice::from_ref(&d0_copy),
             new_parity: &[],
             opts: &opts,
-            on_clear_progress: None,
         };
         let prev_err = op_d0
             .preview()
@@ -3102,7 +3110,6 @@ fn add_data_disks_force_refuses_active_members_on_host_and_on_disk_placement() {
                 new_data: std::slice::from_ref(&p0_copy),
                 new_parity: &[],
                 opts: &opts,
-                on_clear_progress: None,
             };
             let prev_p0_err = op_p0
                 .preview()
@@ -3658,7 +3665,6 @@ fn add_parity_upgrades_p_to_q_to_r_keeps_existing_clean_and_enforces_guards() {
                 new_data: &[],
                 new_parity: std::slice::from_ref(dev),
                 opts: &force_opts,
-                on_clear_progress: None,
             };
             assert!(matches!(
                 active_op.preview().unwrap_err().downcast_ref::<PlanError>(),
@@ -3796,7 +3802,6 @@ fn add_data_clear_zeroes_payload_keeps_parity_clean_and_guards_tail_expansion() 
     use crate::admin::op::OfflineOp;
     use ferraid_proto::rpc::PlanImpact;
     use std::os::unix::fs::FileExt;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     let dir = tempdir();
     let pools_dir = dir.path().join("pools");
@@ -3826,31 +3831,18 @@ fn add_data_clear_zeroes_payload_keeps_parity_clean_and_guards_tail_expansion() 
     let old_regions = old_cover.div_ceil(REGION);
     mark_intent_clean(&pools_dir, created.array_guid, p0_guid);
 
-    // 1. `--clear` with new data disk <= old_parity_cover:
-    //    Fill disk image with 0xAB non-zero garbage first; `--clear` must zero the
-    //    entire payload partition, fire progress callbacks, and keep p0 CLEAN!
+    // 1. Default online `Clear` with new data disk <= old_parity_cover:
+    //    Commits as `MemberState::Clearing` with blank Partition 2 (excluded from
+    //    active config mirror until promoted), schedules zero parity resync, and
+    //    leaves existing `parity-0` intent log CLEAN.
     let d1 = dir.path().join("d1.img");
     make_disk(&d1, 10 << 20);
-    {
-        let f = std::fs::OpenOptions::new().write(true).open(&d1).unwrap();
-        let junk = vec![0xABu8; 1 << 20];
-        for mb in 0..10u64 {
-            f.write_all_at(&junk, mb << 20).unwrap();
-        }
-        f.sync_all().unwrap();
-    }
     let clear_opts = AddOptions {
         clear_mode: DataClearMode::Clear,
         force: false,
         host_config_dir: Some(pools_dir.clone()),
         run_dir: Some(run_dir.clone()),
         ..Default::default()
-    };
-    let progress_calls = AtomicU64::new(0);
-    let last_cleared = AtomicU64::new(0);
-    let progress_cb = |p: ClearProgress<'_>| {
-        progress_calls.fetch_add(1, Ordering::Relaxed);
-        last_cleared.store(p.bytes_cleared, Ordering::Relaxed);
     };
     let scan = ScanConfig::only_dir(dir.path());
     let op_same = AddDisksOp {
@@ -3863,7 +3855,6 @@ fn add_data_clear_zeroes_payload_keeps_parity_clean_and_guards_tail_expansion() 
         new_data: std::slice::from_ref(&d1),
         new_parity: &[],
         opts: &clear_opts,
-        on_clear_progress: Some(&progress_cb),
     };
     let plan_same = op_same.preview().unwrap();
     assert!(
@@ -3879,7 +3870,7 @@ fn add_data_clear_zeroes_payload_keeps_parity_clean_and_guards_tail_expansion() 
             i,
             PlanImpact::FullParityResync { .. } | PlanImpact::PartialParityResync { .. }
         )),
-        "<= old_parity_cover --clear must schedule zero resync: {:?}",
+        "<= old_parity_cover online clear must schedule zero resync: {:?}",
         plan_same.impacts
     );
 
@@ -3887,21 +3878,40 @@ fn add_data_clear_zeroes_payload_keeps_parity_clean_and_guards_tail_expansion() 
     assert_eq!(rep_same.parity_marked, 0);
     assert_eq!(rep_same.regions_to_sync, 0);
     assert_eq!(rep_same.parity_resync_kind, AddParityResyncKind::None);
-    assert!(rep_same.bytes_cleared > 0);
-    assert!(progress_calls.load(Ordering::Relaxed) >= 2);
-    assert_eq!(last_cleared.load(Ordering::Relaxed), rep_same.bytes_cleared);
+    assert_eq!(rep_same.clearing_disks, 1);
+    assert!(rep_same.online_clearing_bytes > 0);
 
-    // Every single byte of d1's payload partition must now be 0x00!
+    // d1 is committed as MemberState::Clearing with blank Partition 2 (inactive
+    // config replica until promoted online).
+    let lp_mid = open_pool_in("cleartank", &scan, Some(&pools_dir)).unwrap();
+    let d1_meta = lp_mid
+        .meta
+        .members
+        .iter()
+        .find(|m| m.label() == "data-1")
+        .expect("data-1 present");
+    assert_eq!(d1_meta.state, MemberState::Clearing);
+    drop(lp_mid);
     let d1_gpt = find_member_gpt_layout(&d1).unwrap().expect("GPT on d1");
+    let d1_meta_start = d1_gpt.meta_start.expect("Partition 2 on d1");
+    let d1_meta_len = d1_gpt.meta_len.expect("Partition 2 len on d1");
     {
-        let raw = std::fs::read(&d1).unwrap();
-        let start = d1_gpt.payload_start as usize;
-        let end = start + (rep_same.bytes_cleared as usize);
-        assert!(
-            raw[start..end].iter().all(|&b| b == 0),
-            "every payload byte on --clear disk must be zeroed"
+        let fdev = FileDev::open(&d1, false).unwrap();
+        let slice = fdev.slice(d1_meta_start, d1_meta_len).unwrap();
+        let inspected = smol::block_on(ferraid_core::format::config_page::inspect_config_device(
+            &slice,
+        ))
+        .unwrap();
+        assert_eq!(
+            inspected.slots[0],
+            ferraid_core::format::config_page::SlotInspectStatus::Blank
+        );
+        assert_eq!(
+            inspected.slots[1],
+            ferraid_core::format::config_page::SlotInspectStatus::Blank
         );
     }
+
     // Existing parity-0 intent log must remain CLEAN!
     let p0_ipath = pool_intent_path(&pools_dir, &created.array_guid.to_hex(), &p0_guid.to_hex());
     {
@@ -3916,10 +3926,22 @@ fn add_data_clear_zeroes_payload_keeps_parity_clean_and_guards_tail_expansion() 
         assert!(log.dirty_regions().is_empty());
     }
 
-    // 2. `--clear` with new data disk > old_parity_cover (tail expansion):
-    //    16 MiB disk expands parity_cover beyond old_cover (10 MiB disk).
-    //    Existing regions [0..old_regions) MUST stay clean while ONLY tail
-    //    regions [old_cover / REGION .. new_regions) are marked dirty!
+    // 2. Default online `Clear` with new data disk > old_parity_cover (tail expansion):
+    //    Pre-dirty region 2 on p0 first to prove `expand_parity_intent_clean`
+    //    preserves ONLY pre-existing dirty bits `< old_regions` while keeping ALL
+    //    new tail regions `[old_regions..new_regions)` CLEAN (zero boot recovery block).
+    {
+        let dev = FileDev::open(&p0_ipath, true).unwrap();
+        let log = smol::block_on(open_parity_intent(
+            dev,
+            *created.array_guid.as_bytes(),
+            None,
+        ))
+        .unwrap()
+        .unwrap();
+        smol::block_on(log.mark_dirty(2..3)).unwrap();
+    }
+
     let d2 = dir.path().join("d2.img");
     make_disk(&d2, 16 << 20);
     let op_expand = AddDisksOp {
@@ -3932,29 +3954,34 @@ fn add_data_clear_zeroes_payload_keeps_parity_clean_and_guards_tail_expansion() 
         new_data: std::slice::from_ref(&d2),
         new_parity: &[],
         opts: &clear_opts,
-        on_clear_progress: None,
     };
     let plan_expand = op_expand.preview().unwrap();
     assert!(
-        plan_expand.impacts.iter().any(|i| matches!(
+        !plan_expand.impacts.iter().any(|i| matches!(
             i,
-            PlanImpact::PartialParityResync { start_offset, bytes }
-                if *start_offset == old_cover && *bytes > 0
+            PlanImpact::FullParityResync { .. } | PlanImpact::PartialParityResync { .. }
         )),
-        "expected PartialParityResync impact on tail expansion: {:?}",
+        "online clear tail expansion must NOT emit blocking parity resync impacts: {:?}",
         plan_expand.impacts
     );
     let rep_expand = op_expand.apply(Some(&plan_expand)).unwrap();
-    assert_eq!(rep_expand.parity_marked, 1);
-    assert_eq!(rep_expand.parity_resync_kind, AddParityResyncKind::TailOnly);
+    assert_eq!(rep_expand.parity_marked, 0);
+    assert_eq!(rep_expand.regions_to_sync, 0);
+    assert_eq!(rep_expand.parity_resync_kind, AddParityResyncKind::None);
+    assert_eq!(rep_expand.clearing_disks, 1);
 
     let lp_after = open_pool_in("cleartank", &scan, Some(&pools_dir)).unwrap();
     let new_cover = lp_after.meta.parity_cover();
     assert!(new_cover > old_cover);
     let new_regions = new_cover.div_ceil(REGION);
-    let tail_start = old_cover / REGION;
-    let expected_dirty: Vec<u64> = (tail_start..new_regions).collect();
-    assert_eq!(rep_expand.regions_to_sync, expected_dirty.len() as u64);
+    assert!(new_regions > old_regions);
+    let d2_guid = lp_after
+        .meta
+        .members
+        .iter()
+        .find(|m| m.label() == "data-2")
+        .unwrap()
+        .part_uuid;
     drop(lp_after);
 
     {
@@ -3965,20 +3992,88 @@ fn add_data_clear_zeroes_payload_keeps_parity_clean_and_guards_tail_expansion() 
         ))
         .unwrap()
         .unwrap();
-        assert!(!log.was_clean_shutdown());
         assert_eq!(log.params().region_count(), new_regions);
         assert_eq!(
             log.dirty_regions(),
-            expected_dirty,
-            "ONLY expanded tail regions [{tail_start}..{new_regions}) must be dirty (prefix 0..{old_regions} stays clean)"
+            vec![2],
+            "expand_parity_intent_clean must preserve pre-existing dirty bit 2 while keeping tail [{old_regions}..{new_regions}) clean"
+        );
+    }
+
+    // 2b. Seed a `ClearData` checkpoint for `data-2`, then run offline `disk remove data-2`:
+    //     Must skip full resync, shrink `parity_cover` cleanly back to `old_cover`
+    //     preserving dirty bit 2 via `shrink_parity_intent_clean`, and remove the checkpoint!
+    {
+        let cp_path = ferraid_datapath::disk::checkpoints::checkpoints_path(
+            &pools_dir,
+            &created.array_guid.to_hex(),
+        );
+        let cps = ferraid_core::checkpoints::TaskCheckpoints::single(
+            ferraid_core::meta::PoolGuid::try_from(created.array_guid).unwrap(),
+            ferraid_core::checkpoints::TaskCheckpoint {
+                task_kind: ferraid_core::checkpoints::TaskKind::ClearData,
+                clean_pause: true,
+                phase: ferraid_core::checkpoints::CLEAR_PHASE_PAYLOAD,
+                old_part_uuid: d2_guid,
+                new_part_uuid: d2_guid,
+                new_meta_part_uuid: None,
+                new_intent_part_uuid: None,
+                cursor_bytes: 1 << 20,
+                parity_epoch: 0,
+            },
+        );
+        ferraid_datapath::disk::checkpoints::write_checkpoints(&cp_path, &cps).unwrap();
+    }
+    let rem_rep = remove_disk_with_wipe(
+        "cleartank",
+        &scan,
+        "data-2",
+        false,
+        &RemoveOptions {
+            host_config_dir: Some(pools_dir.clone()),
+            run_dir: Some(run_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        !rem_rep.parity_resync,
+        "removing a Clearing disk must not trigger FullParityResync"
+    );
+    {
+        let log = smol::block_on(open_parity_intent(
+            FileDev::open(&p0_ipath, false).unwrap(),
+            *created.array_guid.as_bytes(),
+            None,
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            log.params().region_count(),
+            old_regions,
+            "shrink_parity_intent_clean must restore region_count after removing larger Clearing disk"
+        );
+        assert_eq!(
+            log.dirty_regions(),
+            vec![2],
+            "shrink_parity_intent_clean must preserve dirty bits < new_region_count"
+        );
+        let cp_path = ferraid_datapath::disk::checkpoints::checkpoints_path(
+            &pools_dir,
+            &created.array_guid.to_hex(),
+        );
+        let cps = ferraid_datapath::disk::checkpoints::read_checkpoints(&cp_path).unwrap();
+        assert!(
+            cps.is_none_or(|c| !c.entries.iter().any(|e| e.old_part_uuid == d2_guid)),
+            "removing a Clearing disk must remove its ClearData checkpoint entry"
         );
     }
 
     // 3. `--precleared`: skips zeroing, warns in plan impact, preserves parity state
-    //    when <= new_cover, and conflicts with `--keep-existing-data`.
+    //    when <= old_cover, and marks ONLY expanded tail dirty when > old_cover.
     mark_intent_clean(&pools_dir, created.array_guid, p0_guid);
     let d3 = dir.path().join("d3.img");
-    make_disk(&d3, 12 << 20);
+    make_disk(&d3, 10 << 20);
     // Stamp a non-signature marker byte inside payload area to prove `--precleared` skips zeroing.
     {
         let f = std::fs::OpenOptions::new().write(true).open(&d3).unwrap();
@@ -4001,7 +4096,6 @@ fn add_data_clear_zeroes_payload_keeps_parity_clean_and_guards_tail_expansion() 
         new_data: std::slice::from_ref(&d3),
         new_parity: &[],
         opts: &precleared_opts,
-        on_clear_progress: None,
     };
     let plan_pre = op_pre.preview().unwrap();
     assert!(
@@ -4013,7 +4107,8 @@ fn add_data_clear_zeroes_payload_keeps_parity_clean_and_guards_tail_expansion() 
         plan_pre.impacts
     );
     let rep_pre = op_pre.apply(Some(&plan_pre)).unwrap();
-    assert_eq!(rep_pre.bytes_cleared, 0);
+    assert_eq!(rep_pre.clearing_disks, 0);
+    assert_eq!(rep_pre.online_clearing_bytes, 0);
     assert_eq!(rep_pre.parity_marked, 0);
     assert_eq!(rep_pre.regions_to_sync, 0);
     assert_eq!(rep_pre.parity_resync_kind, AddParityResyncKind::None);
@@ -4033,6 +4128,52 @@ fn add_data_clear_zeroes_payload_keeps_parity_clean_and_guards_tail_expansion() 
         assert!(log.dirty_regions().is_empty());
     }
 
+    // 3b. `--precleared` tail expansion still marks ONLY tail regions dirty (`TailOnly`).
+    let d3_big = dir.path().join("d3_big.img");
+    make_disk(&d3_big, 16 << 20);
+    let op_pre_expand = AddDisksOp {
+        target: crate::admin::op::LocalPoolTarget {
+            pool: "cleartank",
+            scan: &scan,
+            host_config_dir: Some(&pools_dir),
+            run_dir: Some(&run_dir),
+        },
+        new_data: std::slice::from_ref(&d3_big),
+        new_parity: &[],
+        opts: &precleared_opts,
+    };
+    let plan_pre_expand = op_pre_expand.preview().unwrap();
+    assert!(
+        plan_pre_expand.impacts.iter().any(|i| matches!(
+            i,
+            PlanImpact::PartialParityResync { start_offset, bytes }
+                if *start_offset == old_cover && *bytes > 0
+        )),
+        "expected PartialParityResync impact on --precleared tail expansion: {:?}",
+        plan_pre_expand.impacts
+    );
+    let rep_pre_expand = op_pre_expand.apply(Some(&plan_pre_expand)).unwrap();
+    assert_eq!(rep_pre_expand.parity_marked, 1);
+    assert_eq!(
+        rep_pre_expand.parity_resync_kind,
+        AddParityResyncKind::TailOnly
+    );
+    let tail_start = old_cover / REGION;
+    let expected_dirty: Vec<u64> = (tail_start..new_regions).collect();
+    assert_eq!(rep_pre_expand.regions_to_sync, expected_dirty.len() as u64);
+    {
+        let log = smol::block_on(open_parity_intent(
+            FileDev::open(&p0_ipath, false).unwrap(),
+            *created.array_guid.as_bytes(),
+            None,
+        ))
+        .unwrap()
+        .unwrap();
+        assert!(!log.was_clean_shutdown());
+        assert_eq!(log.params().region_count(), new_regions);
+        assert_eq!(log.dirty_regions(), expected_dirty);
+    }
+
     // Conflict check: `--keep-existing-data` + `--precleared` is rejected cleanly.
     let bad_opts = AddOptions {
         data_init: DataInitMode::Adopt,
@@ -4049,6 +4190,140 @@ fn add_data_clear_zeroes_payload_keeps_parity_clean_and_guards_tail_expansion() 
     assert!(
         format!("{err_conflict:#}").contains("--keep-existing-data"),
         "unexpected err: {err_conflict:#}"
+    );
+}
+
+#[test]
+fn precleared_after_larger_clearing_disk_dirties_newly_exposed_tail_only() {
+    use crate::admin::op::OfflineOp;
+    use ferraid_proto::rpc::PlanImpact;
+
+    let dir = tempdir();
+    let pools_dir = dir.path().join("pools");
+    let run_dir = dir.path().join("run");
+
+    // Start with d0 = 10 MiB, p0 = 24 MiB, clean intent log.
+    let d0 = dir.path().join("d0.img");
+    let p0 = dir.path().join("p0.img");
+    make_disk(&d0, 10 << 20);
+    make_disk(&p0, 24 << 20);
+    let created = create_pool_in(
+        "pretail",
+        std::slice::from_ref(&d0),
+        std::slice::from_ref(&p0),
+        ConfigPlacement::OnDisk,
+        DataInitMode::Fresh,
+        &pools_dir,
+    );
+    let p0_guid = created
+        .disks
+        .iter()
+        .find(|d| d.label == "parity-0")
+        .unwrap()
+        .guid;
+    let old_non_clearing_cover = created.parity_cover;
+    mark_intent_clean(&pools_dir, created.array_guid, p0_guid);
+    let scan = ScanConfig::only_dir(dir.path());
+
+    // 1. Offline add larger d1 (16 MiB) with default online `Clear`:
+    //    `meta.parity_cover()` jumps to 16 MiB (clean intent log), while
+    //    `non_clearing_data_cover` remains 10 MiB.
+    let d1_big = dir.path().join("d1_16m.img");
+    make_disk(&d1_big, 16 << 20);
+    let rep_clr = add_data_disks_with_options(
+        "pretail",
+        &scan,
+        std::slice::from_ref(&d1_big),
+        &AddOptions {
+            host_config_dir: Some(pools_dir.clone()),
+            run_dir: Some(run_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rep_clr.clearing_disks, 1);
+    assert_eq!(rep_clr.parity_marked, 0);
+
+    let lp_mid = open_pool_in("pretail", &scan, Some(&pools_dir)).unwrap();
+    let full_cover = lp_mid.meta.parity_cover();
+    let full_regions = full_cover.div_ceil(REGION);
+    assert!(full_cover > old_non_clearing_cover);
+    drop(lp_mid);
+
+    // 2. Before booting, offline add d2 (12 MiB) with `--precleared`:
+    //    Even though `d2 <= meta.parity_cover()` (16 MiB), `d2` expands
+    //    non-`Clearing` coverage from 10 MiB to 12 MiB, so `PartialParityResync`
+    //    MUST dirty ONLY `[10 MiB..12 MiB)` while preserving `region_count` =
+    //    `full_regions` (16 MiB) and keeping `[12 MiB..16 MiB)` clean!
+    let d2_pre = dir.path().join("d2_12m.img");
+    make_disk(&d2_pre, 12 << 20);
+    let pre_opts = AddOptions {
+        clear_mode: DataClearMode::Precleared,
+        host_config_dir: Some(pools_dir.clone()),
+        run_dir: Some(run_dir.clone()),
+        ..Default::default()
+    };
+    let op_pre = AddDisksOp {
+        target: crate::admin::op::LocalPoolTarget {
+            pool: "pretail",
+            scan: &scan,
+            host_config_dir: Some(&pools_dir),
+            run_dir: Some(&run_dir),
+        },
+        new_data: std::slice::from_ref(&d2_pre),
+        new_parity: &[],
+        opts: &pre_opts,
+    };
+    let plan_pre = op_pre.preview().unwrap();
+    assert!(
+        plan_pre.impacts.iter().any(|i| matches!(
+            i,
+            PlanImpact::PartialParityResync { start_offset, bytes }
+                if *start_offset == old_non_clearing_cover && *bytes > 0
+        )),
+        "expected PartialParityResync for [old_non_clearing..new_non_clearing), got: {:?}",
+        plan_pre.impacts
+    );
+    let rep_pre = op_pre.apply(Some(&plan_pre)).unwrap();
+    assert_eq!(rep_pre.parity_resync_kind, AddParityResyncKind::TailOnly);
+    assert_eq!(rep_pre.parity_marked, 1);
+
+    let lp_after = open_pool_in("pretail", &scan, Some(&pools_dir)).unwrap();
+    let d2_cover = ferraid_core::layout::align_up(
+        lp_after
+            .meta
+            .members
+            .iter()
+            .find(|m| m.label() == "data-2")
+            .unwrap()
+            .usable_bytes,
+        u64::from(lp_after.meta.io_align),
+    );
+    assert!(d2_cover > old_non_clearing_cover && d2_cover < full_cover);
+    drop(lp_after);
+
+    let dirty_start = old_non_clearing_cover / REGION;
+    let dirty_end = d2_cover.div_ceil(REGION);
+    let expected_dirty: Vec<u64> = (dirty_start..dirty_end).collect();
+    assert_eq!(rep_pre.regions_to_sync, expected_dirty.len() as u64);
+
+    let p0_ipath = pool_intent_path(&pools_dir, &created.array_guid.to_hex(), &p0_guid.to_hex());
+    let log = smol::block_on(open_parity_intent(
+        FileDev::open(&p0_ipath, false).unwrap(),
+        *created.array_guid.as_bytes(),
+        None,
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        log.params().region_count(),
+        full_regions,
+        "intent log must retain full_regions covering still-Clearing d1"
+    );
+    assert_eq!(
+        log.dirty_regions(),
+        expected_dirty,
+        "ONLY newly exposed [old_non_clearing..d2_cover) must be dirty; prefix and remaining Clearing tail must stay clean"
     );
 }
 
@@ -4231,7 +4506,6 @@ fn disk_add_non_blank_warns_destructive_and_adopt_requires_parity_invalidation_g
         new_data: std::slice::from_ref(&d_gpt),
         new_parity: &[],
         opts: &unflagged_opts,
-        on_clear_progress: None,
     };
     let unflagged_plan = unflagged_op.preview().unwrap();
     assert!(unflagged_plan.required_confirmations.force);
@@ -4277,7 +4551,6 @@ fn disk_add_non_blank_warns_destructive_and_adopt_requires_parity_invalidation_g
         new_data: std::slice::from_ref(&d_gpt),
         new_parity: &[],
         opts: &adopt_unconfirmed_opts,
-        on_clear_progress: None,
     };
     let adopt_plan = adopt_unconfirmed_op.preview().unwrap();
     assert!(adopt_plan.required_confirmations.adopt);
@@ -4403,7 +4676,6 @@ fn disk_add_non_blank_warns_destructive_and_adopt_requires_parity_invalidation_g
         new_data: std::slice::from_ref(&d_gpt),
         new_parity: &[],
         opts: &adopt_confirmed_opts,
-        on_clear_progress: None,
     };
     let rep = adopt_confirmed_op.apply(Some(&adopt_plan)).unwrap();
     assert_eq!(rep.added[0].0, "data-1");

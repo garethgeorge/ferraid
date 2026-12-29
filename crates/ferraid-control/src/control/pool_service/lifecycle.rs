@@ -7,8 +7,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 use ferraid_core::array::status::{OpUnit, Progress};
-use ferraid_core::array::{ExternalIntentErrorPolicy, OpKind, RecoveryReport};
-use ferraid_core::meta::{ArrayMeta, Guid, PoolGuid, PoolName};
+use ferraid_core::array::{DiskHealth, ExternalIntentErrorPolicy, OpKind, RecoveryReport};
+use ferraid_core::meta::{ArrayMeta, Guid, MemberRole, MemberState, PoolGuid, PoolName};
 use ferraid_proto::rpc::{
     ConflictReason, PROTOCOL_VERSION, RpcErrorCode, RpcRequest, RpcResponse, StatusInfo,
     StopPhaseKind, VdevMount, VdevStatus,
@@ -43,9 +43,7 @@ use super::discovery::{
     PoolLiveness, discover_all_pools, discover_local_pools, match_pool_in_list,
     match_pool_in_list_or_access_denied,
 };
-use super::signal::{
-    SignalHandlerGuard, drain_signal_wake_fd, signalled, wait_for_stop_signal, wake_signal_loop,
-};
+use super::signal::{SignalHandlerGuard, drain_signal_wake_fd, signalled, wake_signal_loop};
 use super::watchdog::{WatchdogGuard, watchdog_probe_interval};
 use super::{
     CliExitError, DownOutcome, MountedVdevsRefusal, PoolService, PoolServiceConfig,
@@ -880,7 +878,7 @@ impl PoolService {
             ublk_json_path: Some(ublk_path),
             symlink_base_dir: effective_by_ferraid,
         };
-        let handle = array_target::attach_or_recover_vdevs(boot, outcome, Some(recovery_ctx))?;
+        let mut handle = array_target::attach_or_recover_vdevs(boot, outcome, Some(recovery_ctx))?;
 
         // 9. Notify systemd `READY=1` STRICTLY AFTER recovery + vdevs + symlinks.
         let ready_msg = format!(
@@ -919,7 +917,22 @@ impl PoolService {
         {
             let snap = handle.coord().peek().snapshot();
             for m in &snap.status.members {
-                if m.role == ferraid_core::meta::MemberRole::Parity {
+                if m.role == MemberRole::Data
+                    && (m.state == MemberState::Clearing
+                        || matches!(m.health, DiskHealth::Clearing | DiskHealth::ClearingFailed))
+                {
+                    let detail = if m.health == DiskHealth::ClearingFailed {
+                        "(clearing failed; withheld from ublk — run offline `ferraid disk remove`)"
+                    } else {
+                        "(clearing online; ublk device withheld until clearing completes)"
+                    };
+                    let at = if m.dev_path.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" at {}", m.dev_path)
+                    };
+                    println!("  {} -> {detail}{at}", m.label());
+                } else if m.role == MemberRole::Parity {
                     let at = if m.dev_path.is_empty() {
                         String::new()
                     } else {
@@ -933,8 +946,9 @@ impl PoolService {
             }
         }
 
-        // 10. Serve until graceful `Stop` or SIGINT/SIGTERM via async-signal-safe eventfd poll.
-        wait_for_stop_signal(&stop_requested, wake_fd);
+        // 10. Serve until graceful `Stop` or SIGINT/SIGTERM via 2-fd poll on
+        //     `[wake_fd, late_attach_fd]`, prioritizing stop/signal on every wakeup.
+        serve_until_stop_with_late_attach(&mut handle, &stop_requested, &stopping, wake_fd);
 
         println!("stopping... (draining in-flight IO; press Ctrl-C again to force-quit)");
         let _ = sd_notify_stopping("draining");
@@ -974,6 +988,87 @@ impl PoolService {
         srv_res?;
         println!("stopped cleanly");
         Ok(())
+    }
+}
+
+/// Post-`READY=1` service wait loop polling `[wake_fd, late_attach_fd]`,
+/// prioritizing `signalled() || stop_requested` on every wakeup so shutdown is
+/// never delayed behind late-attach work, and delegating late-attach requests
+/// through [`array_target::ArrayHandle::attach_late_vdev`] with stop-race
+/// teardown protection.
+pub(super) fn serve_until_stop_with_late_attach(
+    handle: &mut array_target::ArrayHandle,
+    stop_requested: &AtomicBool,
+    stopping: &AtomicBool,
+    wake_fd: i32,
+) {
+    let late_attach_fd = handle.late_attach_fd();
+    loop {
+        if signalled() || stop_requested.load(Ordering::Acquire) {
+            break;
+        }
+        for req in handle.drain_late_attach_requests() {
+            if signalled() || stop_requested.load(Ordering::Acquire) {
+                return;
+            }
+            let label = req.vdev.label.clone();
+            match handle.attach_late_vdev(req, stopping) {
+                Ok(Some(idx)) => {
+                    let v = &handle.vdevs()[idx];
+                    if let Some(ref sym) = v.symlink_path {
+                        println!(
+                            "  {} -> {} ({}, {} bytes) [late-attached]",
+                            v.label,
+                            v.bdev_path.display(),
+                            sym.display(),
+                            v.size_bytes
+                        );
+                    } else {
+                        println!(
+                            "  {} -> {} ({} bytes) [late-attached]",
+                            v.label,
+                            v.bdev_path.display(),
+                            v.size_bytes
+                        );
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    log::error!("late-attach of {label} failed: {e:#}");
+                    handle.coord().peek().emit_event(
+                        Severity::Error,
+                        EventKind::JobFinished {
+                            op: OpKind::Clear,
+                            disk: Some(label),
+                            guid: None,
+                            error: Some(format!("ublk late-attach failed: {e:#}")),
+                            aborted: false,
+                        },
+                    );
+                }
+            }
+        }
+        if signalled() || stop_requested.load(Ordering::Acquire) {
+            break;
+        }
+        let mut pfds = [
+            libc::pollfd {
+                fd: wake_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: late_attach_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // Safety: stack-allocated 2-element `pollfd` slice, infinite wait until
+        // stop/signal wakeup, late-attach doorbell, or interrupted by signal.
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
+        if rc > 0 && (pfds[0].revents & libc::POLLIN) != 0 {
+            drain_signal_wake_fd(wake_fd);
+        }
     }
 }
 

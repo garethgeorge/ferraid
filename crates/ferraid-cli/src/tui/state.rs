@@ -114,7 +114,11 @@ impl TuiAction {
 /// Kept distinct from [`OpProgress::cancellable`] so non-pausable operations
 /// (e.g. boot recovery or idle-clear) are never conflated with cancellation.
 pub fn op_is_pausable(op: &OpProgress) -> bool {
-    op.paused || matches!(op.kind(), OpKind::Rebuild | OpKind::Scrub | OpKind::Verify)
+    op.paused
+        || matches!(
+            op.kind(),
+            OpKind::Rebuild | OpKind::Clear | OpKind::Scrub | OpKind::Verify
+        )
 }
 
 /// Typed severity classification for footer notices, eliminating substring

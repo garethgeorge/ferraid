@@ -53,7 +53,8 @@ use ferraid_control::control::pool_service::{
 };
 use ferraid_core::array::{DiskHealth, OpKind};
 use ferraid_core::blockdev::AlignedBuf;
-use ferraid_core::meta::{ConfigPlacement, Guid, MemberRole};
+use ferraid_core::disk_ref::DiskRef;
+use ferraid_core::meta::{ConfigPlacement, Guid, MemberRole, MemberState};
 use ferraid_datapath::coordinator::{
     CoordHandle, CoordMsg, QueueBridge, StartOptions, VdevOp, spawn_with_options,
 };
@@ -484,13 +485,13 @@ impl FuzzEnv {
         };
         let backend: Arc<dyn ferraid_datapath::ublk::array_target::UblkCtrlBackend> =
             self.mock_kernel.clone();
-        let handle =
+        let mut handle =
             attach_or_recover_vdevs_with_backend(boot, outcome, Some(recovery_ctx), backend)
                 .unwrap_or_else(|e| {
                     panic!("attach_or_recover_vdevs failed ({e:#}): {}", self.ctx())
                 });
 
-        let new_dev_ids: Vec<(String, i32)> = handle
+        let mut new_dev_ids: Vec<(String, i32)> = handle
             .vdevs()
             .iter()
             .map(|v| (v.label.clone(), v.dev_id))
@@ -576,6 +577,47 @@ impl FuzzEnv {
                 self.ctx()
             );
             self.stats.boots_fresh += 1;
+        }
+
+        // Drain online `OpKind::Clear` (if any newly added data disk is clearing)
+        // and late-attach promoted vdevs via `try_poll_late_attach()` before
+        // returning `Live` so subsequent guest IO / shadow checks / SIGKILL
+        // recovery see the complete live vdev set cleanly.
+        if !read_only {
+            let clear_deadline = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                let _ = handle.try_poll_late_attach().unwrap_or_else(|e| {
+                    panic!("try_poll_late_attach failed ({e:#}): {}", self.ctx())
+                });
+                let st = handle.status().unwrap();
+                let any_clearing = st
+                    .members
+                    .iter()
+                    .any(|m| m.role == MemberRole::Data && m.state == MemberState::Clearing);
+                let expected_vdevs = st
+                    .members
+                    .iter()
+                    .filter(|m| m.role == MemberRole::Data && m.state != MemberState::Clearing)
+                    .count();
+                if !any_clearing
+                    && st.op(OpKind::Clear).is_none()
+                    && handle.vdevs().len() == expected_vdevs
+                {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < clear_deadline,
+                    "timed out waiting for online clear + late-attach: status={st:?} vdevs={} ({})",
+                    handle.vdevs().len(),
+                    self.ctx()
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            new_dev_ids = handle
+                .vdevs()
+                .iter()
+                .map(|v| (v.label.clone(), v.dev_id))
+                .collect();
         }
 
         self.state = PoolState::Live(Box::new(LivePool {
@@ -732,7 +774,7 @@ impl FuzzEnv {
                 let data_members: BTreeMap<String, u64> = st
                     .members
                     .iter()
-                    .filter(|m| m.role == MemberRole::Data)
+                    .filter(|m| m.role == MemberRole::Data && m.state != MemberState::Clearing)
                     .map(|m| (m.label(), m.size_bytes))
                     .collect();
                 assert_eq!(
@@ -1038,16 +1080,19 @@ impl FuzzEnv {
         if failed > n_parity {
             return;
         }
-        for (idx, v) in live.handle.vdevs().iter().enumerate() {
+        for v in live.handle.vdevs() {
+            let DiskRef::Data(core_idx) = v.dref else {
+                unreachable!("non-data vdev in ArrayHandle::vdevs");
+            };
             let expected = self
                 .shadows
                 .get(&v.label)
                 .unwrap_or_else(|| panic!("missing shadow for {}: {}", v.label, self.ctx()));
-            let (rc, got) = read_vdev(live.handle.coord(), idx, 0, expected.len());
+            let (rc, got) = read_vdev(live.handle.coord(), core_idx as usize, 0, expected.len());
             assert!(
                 rc >= 0,
                 "Invariant 6: read vdev {} ({}) failed with {rc}: {}",
-                idx,
+                core_idx,
                 v.label,
                 self.ctx()
             );
@@ -1092,16 +1137,21 @@ impl FuzzEnv {
     }
 
     fn step_live(&mut self, rng: &mut ChaCha8Rng) {
-        let (read_only, n_vdevs, vdev_labels, failed_labels, rebuilding, n_parity) = {
+        let (read_only, n_vdevs, vdev_slots, failed_labels, rebuilding, n_parity) = {
             let PoolState::Live(live) = &self.state else {
                 unreachable!()
             };
             let st = live.handle.status().unwrap();
-            let vdev_labels: Vec<String> = live
+            let vdev_slots: Vec<(usize, String)> = live
                 .handle
                 .vdevs()
                 .iter()
-                .map(|v| v.label.clone())
+                .map(|v| {
+                    let DiskRef::Data(core_idx) = v.dref else {
+                        unreachable!("non-data vdev in ArrayHandle::vdevs");
+                    };
+                    (core_idx as usize, v.label.clone())
+                })
                 .collect();
             let failed_labels: Vec<String> = st
                 .members
@@ -1112,8 +1162,8 @@ impl FuzzEnv {
             let rebuilding = st.op(OpKind::Rebuild).is_some();
             (
                 live.read_only,
-                vdev_labels.len(),
-                vdev_labels,
+                vdev_slots.len(),
+                vdev_slots,
                 failed_labels,
                 rebuilding,
                 self.parity_labels().len(),
@@ -1124,7 +1174,7 @@ impl FuzzEnv {
         match roll {
             // Guest write (22%).
             0..=21 => {
-                let v = rng.random_range(0..n_vdevs);
+                let (core_idx, lbl) = &vdev_slots[rng.random_range(0..n_vdevs)];
                 let blk = rng.random_range(0..(SHADOW_LEN / BLOCK));
                 let fill: u8 = rng.random();
                 let off = (blk * BLOCK) as u64;
@@ -1132,7 +1182,7 @@ impl FuzzEnv {
                     let PoolState::Live(live) = &self.state else {
                         unreachable!()
                     };
-                    write_vdev(live.handle.coord(), v, off, fill, BLOCK)
+                    write_vdev(live.handle.coord(), *core_idx, off, fill, BLOCK)
                 };
                 if read_only {
                     assert!(
@@ -1142,7 +1192,6 @@ impl FuzzEnv {
                     );
                     self.stats.guest_ro_write_refusals += 1;
                 } else if rc >= 0 {
-                    let lbl = &vdev_labels[v];
                     self.shadows.get_mut(lbl).unwrap()[blk * BLOCK..(blk + 1) * BLOCK].fill(fill);
                     self.stats.guest_writes += 1;
                 }
@@ -1156,22 +1205,21 @@ impl FuzzEnv {
             }
             // Guest flush (4%).
             32..=35 => {
-                let v = rng.random_range(0..n_vdevs);
+                let (core_idx, _) = vdev_slots[rng.random_range(0..n_vdevs)];
                 let PoolState::Live(live) = &self.state else {
                     unreachable!()
                 };
-                let _ = flush_vdev(live.handle.coord(), v);
+                let _ = flush_vdev(live.handle.coord(), core_idx);
                 self.stats.guest_flushes += 1;
             }
             // Online fail one healthy disk (12%).
             36..=47 => {
                 if !read_only && failed_labels.is_empty() && !rebuilding {
-                    let data_lbls = self.data_labels();
                     let parity_lbls = self.parity_labels();
                     let target = if rng.random_bool(0.5) {
                         parity_lbls[rng.random_range(0..parity_lbls.len())].clone()
                     } else {
-                        data_lbls[rng.random_range(0..data_lbls.len())].clone()
+                        vdev_slots[rng.random_range(0..n_vdevs)].1.clone()
                     };
                     let PoolState::Live(live) = &self.state else {
                         unreachable!()

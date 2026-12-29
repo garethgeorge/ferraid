@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use ferraid_core::array::{
-    ArrayCore, DataMemberInit, DiskHealth, ExternalIntentErrorPolicy, IntentLocation,
+    ArrayCore, ClearPhase, DataMemberInit, DiskHealth, ExternalIntentErrorPolicy, IntentLocation,
     ParityMemberInit,
 };
 use ferraid_core::checkpoints::{
@@ -34,7 +34,9 @@ use ferraid_proto::telemetry::IoClass;
 use super::BootContext;
 use super::MemberRuntime;
 use super::config::{ConfigManager, format_config_errors, host_path_or_unknown};
-use super::mailbox::{CoordHandle, CoordMsg, DoorbellChannel, EventfdDoorbell, wake_doorbell};
+use super::mailbox::{
+    CoordHandle, CoordMsg, DoorbellChannel, EventfdDoorbell, LateAttachReceiver, wake_doorbell,
+};
 use super::peek::PeekHandle;
 use super::{Core, Dev};
 use crate::disk::assemble::{
@@ -117,8 +119,8 @@ pub struct StartOptions {
     /// (defaults to `DEFAULT_REBUILD_CHECKPOINT_INTERVAL_SECS`, 60 s).
     pub rebuild_checkpoint_interval_secs: Option<u64>,
     /// Test-only deterministic step gate for background rebuilds.
-    #[cfg(test)]
-    pub(crate) test_rebuild_gate: Option<super::jobs::TestRebuildGate>,
+    #[cfg(any(test, feature = "test-utils"))]
+    pub test_rebuild_gate: Option<super::jobs::TestRebuildGate>,
 }
 
 impl StartOptions {
@@ -135,7 +137,7 @@ impl StartOptions {
             external_intent_policy: ExternalIntentErrorPolicy::default(),
             rebuild_checkpoint_bytes: None,
             rebuild_checkpoint_interval_secs: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-utils"))]
             test_rebuild_gate: None,
         }
     }
@@ -160,6 +162,9 @@ pub struct VdevSpec {
     pub guid: Guid,
     pub size_bytes: u64,
     pub io_align: u32,
+    /// `false` iff the member is `MemberState::Clearing` at boot (withheld
+    /// from ublk exposure until online clearing completes and late-attaches).
+    pub expose_at_boot: bool,
 }
 
 pub struct CoordinatorBoot {
@@ -168,7 +173,8 @@ pub struct CoordinatorBoot {
     /// passed directly to `ferraid-ipc`.
     pub peek: PeekHandle,
     pub join: std::thread::JoinHandle<Result<()>>,
-    /// Data vdevs in `DiskRef::Data` order.
+    /// Data vdevs in `DiskRef::Data` order (including withheld `Clearing`
+    /// slots with `expose_at_boot == false`).
     pub vdevs: Vec<VdevSpec>,
     /// Unique per-boot identifier matching `StatusInfo.boot_id` and `ArrayEvent.boot_id`.
     pub boot_id: u64,
@@ -180,6 +186,9 @@ pub struct CoordinatorBoot {
     pub read_only: bool,
     /// Yields once crash recovery completes.
     pub waiter: BootWaiter,
+    /// Cold-path receiver for ublk late-attach requests emitted as `Clearing`
+    /// data disks complete online zeroing and promote to `Ok`.
+    pub late_attach_rx: LateAttachReceiver,
 }
 
 pub(super) struct AssembledInfo {
@@ -441,6 +450,22 @@ pub(super) struct SyncParityTargetPlan {
     pub(super) recompute_regions: Vec<u64>,
 }
 
+/// Present `MemberState::Clearing` data target scheduled for background
+/// parallel online `Clear` after boot recovery completes.
+#[derive(Clone)]
+pub(super) struct ClearTargetPlan {
+    pub(super) data_idx: usize,
+    pub(super) dref: DiskRef,
+    pub(super) label: String,
+    pub(super) part_uuid: PayloadPartUuid,
+    pub(super) meta_part_uuid: Option<MetaPartUuid>,
+    pub(super) meta_dev: Option<UringDev>,
+    pub(super) vdev_size_bytes: u64,
+    pub(super) io_align: u32,
+    pub(super) start_phase: ClearPhase,
+    pub(super) start_cursor_bytes: u64,
+}
+
 pub(super) struct BootAssembly {
     pub(super) core: Rc<Core>,
     pub(super) config: Rc<ConfigManager>,
@@ -449,6 +474,7 @@ pub(super) struct BootAssembly {
     pub(super) info: AssembledInfo,
     pub(super) dev_telemetry: Rc<RefCell<BTreeMap<DiskRef, Arc<AtomicDiskTelemetry>>>>,
     pub(super) resume_rebuild: Option<MatchedResumeSpare>,
+    pub(super) clear_data_plans: Vec<ClearTargetPlan>,
     pub(super) sync_parity_plans: Vec<SyncParityTargetPlan>,
     pub(super) last_sweep: Option<LastSweepSummary>,
 }
@@ -1010,18 +1036,24 @@ fn build_boot_member_inits(
     for (md, dev) in data.iter().zip(data_devs) {
         let slot = DataSlot::new(md.member.slot())
             .map_err(|e| anyhow::anyhow!("invalid data member slot {}: {e}", md.member.slot()))?;
-        let init = match dev {
-            None => DataMemberInit::Absent {
+        let init = match (md.member.state, dev) {
+            (MemberState::Clearing, Some(dev)) => DataMemberInit::Clearing { slot, dev },
+            (MemberState::Clearing, None) => DataMemberInit::ClearingFailed {
                 slot,
                 len_bytes: md.payload_len,
                 io_align,
             },
-            Some(_) if md.member.state == MemberState::Failed => DataMemberInit::Failed {
+            (MemberState::Failed, _) => DataMemberInit::Failed {
                 slot,
                 len_bytes: md.payload_len,
                 io_align,
             },
-            Some(dev) => DataMemberInit::Healthy { slot, dev },
+            (_, None) => DataMemberInit::Absent {
+                slot,
+                len_bytes: md.payload_len,
+                io_align,
+            },
+            (_, Some(dev)) => DataMemberInit::Healthy { slot, dev },
         };
         data_inits.push(init);
     }
@@ -1256,7 +1288,16 @@ pub(super) fn assemble_core(
         .collect();
 
     for md in &assembly.data {
-        if md.dev.is_none() {
+        if md.member.state == MemberState::Clearing && md.dev.is_none() {
+            log::warn!(
+                "clearing data member {} is absent — keeping it ClearingFailed without \
+                 consuming parity tolerance (reconnect it or run offline `disk remove`)",
+                md.member.label()
+            );
+            if let Some(rt) = members.get_mut(&md.member.part_uuid.as_guid()) {
+                rt.failure_reason = Some(FailureReason::AbsentOnBoot);
+            }
+        } else if md.dev.is_none() {
             log::warn!(
                 "data member {} is absent — reads reconstruct via parity; \
                  `replace` it to restore redundancy",
@@ -1306,33 +1347,25 @@ pub(super) fn assemble_core(
 
     let region_size = layout.region_size();
     let parity_cover = core.parity_cover();
-    let parity_rebuilding: Vec<bool> = {
+    let existing_cover = core.existing_data_cover();
+    let (data_clearing, parity_rebuilding): (Vec<bool>, Vec<bool>) = {
         let health = core.health();
-        (0..assembly.parity.len())
+        let dc = (0..assembly.data.len())
+            .map(|i| {
+                health
+                    .iter()
+                    .any(|&(d, h)| d == DiskRef::Data(i as u32) && h == DiskHealth::Clearing)
+            })
+            .collect();
+        let pr = (0..assembly.parity.len())
             .map(|j| {
                 health
                     .iter()
                     .any(|&(d, h)| d == DiskRef::Parity(j as u32) && h == DiskHealth::Rebuilding)
             })
-            .collect()
+            .collect();
+        (dc, pr)
     };
-    let (resume_rebuild, sync_parity_plans) = if !opts.read_only {
-        resolve_boot_checkpoints(
-            &assembly.intent_log_dir,
-            &meta,
-            boot_dirty_regions.as_deref(),
-            region_size,
-            u64::from(core.io_align()),
-            parity_cover,
-            &assembly.resume_candidates,
-            &assembly.data,
-            &assembly.parity,
-            &parity_rebuilding,
-        )?
-    } else {
-        (None, Vec::new())
-    };
-
     let vdevs: Vec<VdevSpec> = assembly
         .data
         .iter()
@@ -1351,9 +1384,29 @@ pub(super) fn assemble_core(
                 guid: md.member.part_uuid.as_guid(),
                 size_bytes,
                 io_align: vdev_align,
+                expose_at_boot: md.member.state != MemberState::Clearing,
             }
         })
         .collect();
+    let (resume_rebuild, clear_data_plans, sync_parity_plans) = if !opts.read_only {
+        resolve_boot_checkpoints(
+            &assembly.intent_log_dir,
+            &meta,
+            boot_dirty_regions.as_deref(),
+            region_size,
+            u64::from(core.io_align()),
+            existing_cover,
+            parity_cover,
+            &assembly.resume_candidates,
+            &assembly.data,
+            &vdevs,
+            &data_clearing,
+            &assembly.parity,
+            &parity_rebuilding,
+        )?
+    } else {
+        (None, Vec::new(), Vec::new())
+    };
 
     let dev_telemetry = Rc::new(RefCell::new(dev_telemetry));
     let config = Rc::new(ConfigManager::new(
@@ -1401,7 +1454,7 @@ pub(super) fn assemble_core(
         external_intent_policy: opts.external_intent_policy,
         rebuild_checkpoint_bytes: checkpoint_bytes,
         rebuild_checkpoint_interval: checkpoint_interval,
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-utils"))]
         test_rebuild_gate: opts.test_rebuild_gate.clone(),
     };
 
@@ -1421,6 +1474,7 @@ pub(super) fn assemble_core(
         info,
         dev_telemetry,
         resume_rebuild,
+        clear_data_plans,
         sync_parity_plans,
         last_sweep,
     })
@@ -1433,12 +1487,19 @@ fn resolve_boot_checkpoints(
     boot_dirty_regions: Option<&[u64]>,
     region_size: u64,
     io_align: u64,
+    existing_cover: u64,
     parity_cover: u64,
     resume_candidates: &[ResumeCandidate],
     data: &[MemberDisk<UringDev>],
+    vdevs: &[VdevSpec],
+    data_clearing: &[bool],
     parity: &[MemberDisk<UringDev>],
     parity_rebuilding: &[bool],
-) -> Result<(Option<MatchedResumeSpare>, Vec<SyncParityTargetPlan>)> {
+) -> Result<(
+    Option<MatchedResumeSpare>,
+    Vec<ClearTargetPlan>,
+    Vec<SyncParityTargetPlan>,
+)> {
     let cp_path = checkpoints_path(intent_dir, &meta.array_guid.to_hex());
     let loaded = match read_checkpoints(&cp_path)? {
         Some(cp) if cp.array_guid != meta.array_guid => {
@@ -1453,6 +1514,7 @@ fn resolve_boot_checkpoints(
     };
 
     let mut resume_rebuild: Option<MatchedResumeSpare> = None;
+    let mut clear_resumes: BTreeMap<PayloadPartUuid, (ClearPhase, u64)> = BTreeMap::new();
     let mut sync_resumes: BTreeMap<PayloadPartUuid, (u64, Vec<u64>)> = BTreeMap::new();
 
     if let Some(cp) = loaded {
@@ -1613,7 +1675,10 @@ fn resolve_boot_checkpoints(
                 TaskKind::SyncParity => {
                     sync_resumes.insert(old_m.part_uuid, (cursor_bytes, recompute_regions));
                 }
-                TaskKind::ClearData => {}
+                TaskKind::ClearData => {
+                    let phase = ClearPhase::from_wire(entry.phase).unwrap_or(ClearPhase::Payload);
+                    clear_resumes.insert(old_m.part_uuid, (phase, cursor_bytes));
+                }
             }
         }
 
@@ -1629,6 +1694,62 @@ fn resolve_boot_checkpoints(
             )
             .context("clear clean_pause on boot in checkpoints.state")?;
         }
+    }
+
+    // Schedule online parallel Clear across every present `MemberState::Clearing`
+    // data member that booted into `DiskHealth::Clearing`.
+    let mut clear_data_plans = Vec::new();
+    for (i, md) in data.iter().enumerate() {
+        if md.member.state != MemberState::Clearing
+            || md.dev.is_none()
+            || !data_clearing.get(i).copied().unwrap_or(false)
+        {
+            continue;
+        }
+        let disk_len = md.payload_len;
+        let tail_end = if io_align > 0 {
+            ferraid_core::layout::align_up(disk_len, io_align)
+        } else {
+            disk_len
+        };
+        let (start_phase, start_cursor_bytes) = match clear_resumes.remove(&md.member.part_uuid) {
+            Some((ClearPhase::Payload, raw)) => {
+                let cur = if raw >= disk_len {
+                    disk_len
+                } else if io_align > 0 {
+                    align_down(raw, io_align)
+                } else {
+                    raw
+                };
+                (ClearPhase::Payload, cur)
+            }
+            Some((ClearPhase::ParityTail, raw)) => {
+                let eff_end = tail_end.max(existing_cover);
+                let clamped = raw.max(existing_cover);
+                let cur = if clamped >= eff_end {
+                    eff_end
+                } else if io_align > 0 {
+                    align_down(clamped, io_align).max(existing_cover)
+                } else {
+                    clamped
+                };
+                (ClearPhase::ParityTail, cur)
+            }
+            None => (ClearPhase::Payload, 0),
+        };
+        let vspec = &vdevs[i];
+        clear_data_plans.push(ClearTargetPlan {
+            data_idx: i,
+            dref: DiskRef::Data(i as u32),
+            label: md.member.label(),
+            part_uuid: md.member.part_uuid,
+            meta_part_uuid: md.member.meta_part_uuid,
+            meta_dev: md.meta_dev.clone(),
+            vdev_size_bytes: vspec.size_bytes,
+            io_align: vspec.io_align,
+            start_phase,
+            start_cursor_bytes,
+        });
     }
 
     // Schedule online single-pass parallel SyncParity across every present
@@ -1666,7 +1787,7 @@ fn resolve_boot_checkpoints(
         });
     }
 
-    Ok((resume_rebuild, sync_parity_plans))
+    Ok((resume_rebuild, clear_data_plans, sync_parity_plans))
 }
 
 /// Drive one future (mixing io_uring IO and offloaded `smol::unblock` tasks)
@@ -2212,21 +2333,24 @@ mod tests {
         };
         let cp_path = checkpoints_path(&intent_dir, &array_guid.to_hex());
 
-        // 1. No checkpoints.state -> Ok((None, [])).
-        let (rb, sp) = resolve_boot_checkpoints(
+        // 1. No checkpoints.state -> Ok((None, [], [])).
+        let (rb, cl, sp) = resolve_boot_checkpoints(
             &intent_dir,
             &meta,
             None,
             16384,
             4096,
             65536,
+            65536,
+            &[],
+            &[],
             &[],
             &[],
             &[],
             &[],
         )
         .unwrap();
-        assert!(rb.is_none() && sp.is_empty());
+        assert!(rb.is_none() && cl.is_empty() && sp.is_empty());
 
         // 2. Mismatched array_guid -> unlinks checkpoints.state.
         let mut entry = TaskCheckpoint {
@@ -2253,6 +2377,9 @@ mod tests {
                 16384,
                 4096,
                 65536,
+                65536,
+                &[],
+                &[],
                 &[],
                 &[],
                 &[],
@@ -2279,6 +2406,9 @@ mod tests {
                 16384,
                 4096,
                 65536,
+                65536,
+                &[],
+                &[],
                 &[],
                 &[],
                 &[],
@@ -2305,6 +2435,9 @@ mod tests {
                 16384,
                 4096,
                 65536,
+                65536,
+                &[],
+                &[],
                 &[],
                 &[],
                 &[],
@@ -2334,6 +2467,9 @@ mod tests {
                 16384,
                 4096,
                 65536,
+                65536,
+                &[],
+                &[],
                 &[],
                 &[],
                 &[],
@@ -2382,6 +2518,14 @@ mod tests {
             payload_len: 4096,
             absent_ok: false,
         };
+        let self_vspec = VdevSpec {
+            dref: DiskRef::Data(0),
+            label: "data-0".into(),
+            guid: d0_pu.as_guid(),
+            size_bytes: 4096,
+            io_align: 4096,
+            expose_at_boot: true,
+        };
         let self_plan_no_witness = resolve_boot_checkpoints(
             &intent_dir,
             &failed_meta,
@@ -2389,8 +2533,11 @@ mod tests {
             16384,
             4096,
             65536,
+            65536,
             &[],
             std::slice::from_ref(&self_member),
+            std::slice::from_ref(&self_vspec),
+            &[false],
             &[],
             &[],
         )
@@ -2425,8 +2572,11 @@ mod tests {
             16384,
             4096,
             65536,
+            65536,
             &[],
             std::slice::from_ref(&self_member),
+            std::slice::from_ref(&self_vspec),
+            &[false],
             &[],
             &[],
         )
@@ -2444,8 +2594,11 @@ mod tests {
             16384,
             4096,
             65536,
+            65536,
             &[],
             &[self_member],
+            &[self_vspec],
+            &[false],
             &[],
             &[],
         )
@@ -2467,6 +2620,9 @@ mod tests {
                 16384,
                 4096,
                 65536,
+                65536,
+                &[],
+                &[],
                 &[],
                 &[],
                 &[],
@@ -2532,13 +2688,16 @@ mod tests {
             parity_epoch: 0,
         };
         write_checkpoints(&cp_path, &TaskCheckpoints::single(array_guid, sync_entry)).unwrap();
-        let (_, plans) = resolve_boot_checkpoints(
+        let (_, _, plans) = resolve_boot_checkpoints(
             &intent_dir,
             &sync_meta,
             Some(&[0, 1]),
             16384,
             4096,
             65536,
+            65536,
+            &[],
+            &[],
             &[],
             &[],
             &parity_disks,
@@ -2574,13 +2733,16 @@ mod tests {
             &TaskCheckpoints::single(array_guid, stale_epoch_entry),
         )
         .unwrap();
-        let (_, reset_plans) = resolve_boot_checkpoints(
+        let (_, _, reset_plans) = resolve_boot_checkpoints(
             &intent_dir,
             &sync_meta,
             Some(&[0, 1]),
             16384,
             4096,
             65536,
+            65536,
+            &[],
+            &[],
             &[],
             &[],
             &parity_disks,
@@ -2606,13 +2768,16 @@ mod tests {
 
         // Missing/corrupt checkpoints.state falls back safely to start_bytes = 0.
         std::fs::write(&cp_path, b"corrupt-bytes").unwrap();
-        let (_, fallback_plans) = resolve_boot_checkpoints(
+        let (_, _, fallback_plans) = resolve_boot_checkpoints(
             &intent_dir,
             &sync_meta,
             Some(&[0, 1]),
             16384,
             4096,
             65536,
+            65536,
+            &[],
+            &[],
             &[],
             &[],
             &parity_disks,

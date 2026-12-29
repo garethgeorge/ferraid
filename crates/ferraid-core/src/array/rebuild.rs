@@ -190,7 +190,10 @@ impl<D: BlockDev> ArrayCore<D> {
         // device either way; swapping in a real device clears the Absent state.
         match m.health() {
             DiskHealth::Failed | DiskHealth::Absent => {}
-            DiskHealth::Healthy | DiskHealth::Rebuilding => {
+            DiskHealth::Healthy
+            | DiskHealth::Rebuilding
+            | DiskHealth::Clearing
+            | DiskHealth::ClearingFailed => {
                 return Err(ArrayError::Geometry("replace target is not failed"));
             }
         }

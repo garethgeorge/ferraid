@@ -57,6 +57,24 @@ impl EventfdDoorbell {
         Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
     }
 
+    pub(crate) fn new_nonblock() -> Result<Self> {
+        // Safety: fresh non-blocking eventfd, checked before wrapping.
+        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        anyhow::ensure!(fd >= 0, "nonblock eventfd failed");
+        // Safety: we own the fd we just created.
+        Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+
+    /// Non-blocking drain of the eventfd counter (for `EFD_NONBLOCK`
+    /// doorbells polled via `libc::poll`).
+    pub(crate) fn drain_nonblock(&self) {
+        let mut buf = 0u64;
+        // Safety: 8-byte read on our own `EFD_NONBLOCK` eventfd.
+        unsafe {
+            let _ = libc::read(self.0.as_raw_fd(), (&raw mut buf).cast::<libc::c_void>(), 8);
+        }
+    }
+
     /// Fire the doorbell: an 8-byte write that makes the fd readable so a
     /// blocked reader (the coordinator ring, or a queue's own ring) wakes.
     pub(crate) fn ring(&self) {
@@ -113,6 +131,23 @@ impl<T> DoorbellChannel<T> {
             }),
             doorbell: Arc::new(EventfdDoorbell::new()?),
         })
+    }
+
+    pub(crate) fn new_nonblock() -> Result<Self> {
+        Ok(Self {
+            state: Mutex::new(ChannelState {
+                queue: VecDeque::new(),
+                closed: false,
+            }),
+            doorbell: Arc::new(EventfdDoorbell::new_nonblock()?),
+        })
+    }
+
+    /// Drain the non-blocking eventfd STRICTLY BEFORE draining queued items so
+    /// no concurrent empty -> non-empty wakeup edge can be lost.
+    pub(crate) fn drain_nonblock(&self) -> Vec<T> {
+        self.doorbell.drain_nonblock();
+        self.drain()
     }
 
     /// Enqueue `item`, ringing the eventfd only on the empty → non-empty edge.
@@ -329,6 +364,43 @@ pub struct AttachedVdevBinding {
     pub guest_telemetry: Arc<AtomicIoClassHist>,
 }
 
+/// Cold-path request sent by `ClearJob` strictly after promoting a `Clearing`
+/// data disk to `MemberState::Ok`, carrying the newly committed `ArrayMeta`
+/// and `config_hash_hex` so late-attaching the ublk device never writes a
+/// stale boot-time hash into `ublk.json`.
+#[derive(Debug, Clone)]
+pub struct LateAttachRequest {
+    pub vdev: super::VdevSpec,
+    pub config_hash_hex: String,
+    pub meta: ferraid_core::meta::ArrayMeta,
+    pub seqno: u64,
+}
+
+/// Consumer half of the cold-path late-attach channel, backed by its own
+/// dedicated non-blocking `DoorbellChannel` (never sharing async-signal-safe
+/// `SIGNAL_WAKE_FD`).
+pub struct LateAttachReceiver {
+    channel: Arc<DoorbellChannel<LateAttachRequest>>,
+}
+
+impl LateAttachReceiver {
+    pub(crate) fn from_channel(channel: Arc<DoorbellChannel<LateAttachRequest>>) -> Self {
+        Self { channel }
+    }
+
+    /// Raw file descriptor of the dedicated non-blocking late-attach eventfd
+    /// for `libc::poll` alongside `wake_fd`.
+    pub fn eventfd_raw(&self) -> i32 {
+        self.channel.eventfd_raw()
+    }
+
+    /// Non-blockingly drain the eventfd strictly before draining all pending
+    /// [`LateAttachRequest`]s in FIFO order.
+    pub fn drain_eventfd_and_recv(&self) -> Vec<LateAttachRequest> {
+        self.channel.drain_nonblock()
+    }
+}
+
 /// Structured coordinator error carrying an [`RpcErrorCode`] or
 /// [`ConflictReason`] for clean wire mapping.
 #[derive(Debug, Clone)]
@@ -390,6 +462,9 @@ pub enum CoordMsg {
         reattached_count: usize,
         ublk_json_path: Option<PathBuf>,
     },
+    /// Append (or replace by `dref`) a single newly late-attached ublk data
+    /// vdev after its online `Clear` completes, publishing a fresh snapshot.
+    AddVdev(AttachedVdevBinding),
     /// Execute an authorized online disk mutation (`DiskFail`, `DiskReplace`,
     /// or `DiskReattach`).
     Action {
@@ -505,6 +580,12 @@ impl CoordHandle {
             reattached_count,
             ublk_json_path,
         });
+    }
+
+    /// Register one late-attached ublk vdev with the coordinator (deduped by
+    /// `dref`) and publish a fresh snapshot.
+    pub fn add_vdev(&self, vdev: AttachedVdevBinding) {
+        self.send(CoordMsg::AddVdev(vdev));
     }
 
     /// Record an operational event directly into the bounded event ring in

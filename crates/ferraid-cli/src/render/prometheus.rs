@@ -1045,5 +1045,35 @@ mod tests {
         // Last sweep metrics for both scrub (p1) and verify (p2).
         assert!(text.contains("ferraid_last_sweep_repaired_parity{"));
         assert!(text.contains("ferraid_last_sweep_mismatched_bytes{"));
+
+        // Active online clear emits `ferraid_job_progress_ratio{...,job="clear"}`.
+        let mut p_clear = sample_status_info("grow", Guid([0x44; 16]));
+        p_clear.status.ops.push(OpProgress {
+            boot_id: 1,
+            job_id: 7,
+            snapshot: LiveJobSnapshot::Clear(ferraid_core::array::ClearReport {
+                progress: Progress {
+                    kind: OpKind::Clear,
+                    unit: OpUnit::Bytes,
+                    cursor: 768,
+                    total: 1024,
+                    done: false,
+                },
+                active_disks: 1,
+                promoted_disks: 0,
+                failed_disks: 0,
+            }),
+            elapsed_ms: 1_000,
+            rate: Default::default(),
+            paused: false,
+            cancellable: false,
+        });
+        let clear_prom = format_prometheus_status(&p_clear);
+        assert!(
+            clear_prom.contains(
+                r#"ferraid_job_progress_ratio{pool="grow",pool_guid="44444444444444444444444444444444",job="clear"} 0.750000"#
+            ),
+            "expected job=\"clear\" progress ratio:\n{clear_prom}"
+        );
     }
 }

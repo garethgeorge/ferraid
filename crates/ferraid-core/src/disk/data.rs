@@ -36,10 +36,10 @@ use crate::parity::DataSlot;
 
 /// Algebraic state of one data slot.
 ///
-/// Only [`Self::Healthy`] and [`Self::Rebuilding`] hold a backing device
-/// handle; [`Self::Failed`] and [`Self::Absent`] carry zero handles by
-/// construction so no failure, absence, or rebuild-cancel transition can ever
-/// leak a handle.
+/// Only [`Self::Healthy`], [`Self::Rebuilding`], and [`Self::Clearing`] hold a
+/// backing device handle; [`Self::Failed`], [`Self::Absent`], and
+/// [`Self::ClearingFailed`] carry zero handles by construction so no failure,
+/// absence, or rebuild-cancel transition can ever leak a handle.
 pub(crate) enum DataSlotState<D: BlockDev> {
     /// Active, consistent data member accepting guest reads and writes.
     Healthy { dev: Rc<D> },
@@ -47,6 +47,14 @@ pub(crate) enum DataSlotState<D: BlockDev> {
     /// reconstruct from parity; guest writes update parity first and then
     /// mirror onto the spare; never read directly).
     Rebuilding { dev: Rc<D> },
+    /// Newly added data disk being zeroed online; contributes implicit `0` to
+    /// parity and is withheld from guest ublk exposure until promoted to
+    /// [`Self::Healthy`].
+    Clearing { dev: Rc<D> },
+    /// Failed or absent clearing data disk — backing handle dropped; keeps
+    /// `MemberState::Clearing` in config so it never consumes a parity
+    /// tolerance slot (contributes implicit `0` until removed offline).
+    ClearingFailed,
     /// Failed data slot — backing handle dropped.
     Failed,
     /// Absent data slot — backing handle dropped.
@@ -58,6 +66,8 @@ impl<D: BlockDev> DataSlotState<D> {
         match self {
             Self::Healthy { .. } => DiskHealth::Healthy,
             Self::Rebuilding { .. } => DiskHealth::Rebuilding,
+            Self::Clearing { .. } => DiskHealth::Clearing,
+            Self::ClearingFailed => DiskHealth::ClearingFailed,
             Self::Failed => DiskHealth::Failed,
             Self::Absent => DiskHealth::Absent,
         }
@@ -67,8 +77,8 @@ impl<D: BlockDev> DataSlotState<D> {
     #[cfg(test)]
     fn dev(&self) -> Option<&Rc<D>> {
         match self {
-            Self::Healthy { dev } | Self::Rebuilding { dev } => Some(dev),
-            Self::Failed | Self::Absent => None,
+            Self::Healthy { dev } | Self::Rebuilding { dev } | Self::Clearing { dev } => Some(dev),
+            Self::ClearingFailed | Self::Failed | Self::Absent => None,
         }
     }
 }
@@ -135,9 +145,11 @@ impl<D: BlockDev, const REQUIRE_HEALTHY: bool> DataLease<'_, D, REQUIRE_HEALTHY>
         match &*self.disk.state.borrow() {
             DataSlotState::Healthy { dev } => Some(Rc::clone(dev)),
             DataSlotState::Rebuilding { dev } if !REQUIRE_HEALTHY => Some(Rc::clone(dev)),
-            DataSlotState::Rebuilding { .. } | DataSlotState::Failed | DataSlotState::Absent => {
-                None
-            }
+            DataSlotState::Rebuilding { .. }
+            | DataSlotState::Clearing { .. }
+            | DataSlotState::ClearingFailed
+            | DataSlotState::Failed
+            | DataSlotState::Absent => None,
         }
     }
 
@@ -150,7 +162,10 @@ impl<D: BlockDev, const REQUIRE_HEALTHY: bool> DataLease<'_, D, REQUIRE_HEALTHY>
         match &*self.disk.state.borrow() {
             DataSlotState::Healthy { .. } => true,
             DataSlotState::Rebuilding { .. } => !REQUIRE_HEALTHY,
-            DataSlotState::Failed | DataSlotState::Absent => false,
+            DataSlotState::Clearing { .. }
+            | DataSlotState::ClearingFailed
+            | DataSlotState::Failed
+            | DataSlotState::Absent => false,
         }
     }
 
@@ -270,6 +285,34 @@ impl<D: BlockDev> DataDiskManager<D> {
         Self::from_state(id, slot, len, io_align, 1, DataSlotState::Absent)
     }
 
+    /// Construct a newly added clearing data slot with a live backing handle.
+    /// Starts in [`DiskHealth::Clearing`] with `metrics.failed == 0`.
+    pub(crate) fn new_clearing(id: DiskRef, slot: DataSlot, dev: D) -> Self {
+        let len = dev.len_bytes();
+        let io_align = dev.io_align();
+        Self::from_state(
+            id,
+            slot,
+            len,
+            io_align,
+            0,
+            DataSlotState::Clearing { dev: Rc::new(dev) },
+        )
+    }
+
+    /// Construct a failed or absent clearing data slot with zero backing
+    /// handle. Starts in [`DiskHealth::ClearingFailed`] with
+    /// `metrics.failed == 1` while contributing implicit `0` to parity (never
+    /// consuming a parity tolerance slot).
+    pub(crate) fn new_clearing_failed(
+        id: DiskRef,
+        slot: DataSlot,
+        len: u64,
+        io_align: u32,
+    ) -> Self {
+        Self::from_state(id, slot, len, io_align, 1, DataSlotState::ClearingFailed)
+    }
+
     pub(crate) fn id(&self) -> DiskRef {
         self.id
     }
@@ -280,6 +323,11 @@ impl<D: BlockDev> DataDiskManager<D> {
 
     /// The disk's length in bytes (a device size, not a collection length).
     #[allow(clippy::len_without_is_empty)]
+    #[cfg(test)]
+    pub(crate) fn write_epoch(&self) -> u64 {
+        self.write_epoch.get()
+    }
+
     pub(crate) fn len(&self) -> u64 {
         self.len.get()
     }
@@ -297,9 +345,30 @@ impl<D: BlockDev> DataDiskManager<D> {
         matches!(&*self.state.borrow(), DataSlotState::Healthy { .. })
     }
 
-    /// Failed/absent disks hold no handle and take no writes or flushes;
-    /// Healthy and Rebuilding disks accept writes (via RMW or parity-first
-    /// degraded writes) and flushes.
+    /// True iff this data slot is currently being cleared online
+    /// ([`DataSlotState::Clearing`]) or failed/absent while clearing
+    /// ([`DataSlotState::ClearingFailed`]); contributes implicit `0` to parity
+    /// and is excluded from `missing_data_count()`.
+    pub(crate) fn is_clearing_or_failed(&self) -> bool {
+        matches!(
+            &*self.state.borrow(),
+            DataSlotState::Clearing { .. } | DataSlotState::ClearingFailed
+        )
+    }
+
+    /// True iff this data slot consumes a parity redundancy slot (`Failed`,
+    /// `Absent`, or `Rebuilding`; excludes `Healthy`, `Clearing`, and
+    /// `ClearingFailed`).
+    pub(crate) fn is_missing(&self) -> bool {
+        matches!(
+            &*self.state.borrow(),
+            DataSlotState::Failed | DataSlotState::Absent | DataSlotState::Rebuilding { .. }
+        )
+    }
+
+    /// Failed/absent/clearing disks hold no guest-writable lease; Healthy and
+    /// Rebuilding disks accept guest writes (via RMW or parity-first degraded
+    /// writes) and flushes.
     pub(crate) fn writable(&self) -> bool {
         matches!(
             &*self.state.borrow(),
@@ -498,14 +567,118 @@ impl<D: BlockDev> DataDiskManager<D> {
         drop(evicted);
     }
 
+    /// Transition a `Clearing` data disk to [`DataSlotState::ClearingFailed`]
+    /// after a fatal device error, immediately dropping its backing handle
+    /// without marking it `Failed` (so it never consumes a parity tolerance
+    /// slot).
+    fn mark_clearing_failed(&self, err: &DevError) {
+        let evicted = {
+            let mut st = self.state.borrow_mut();
+            if !matches!(*st, DataSlotState::Clearing { .. }) {
+                return;
+            }
+            log::error!("clearing disk {} failed: {err}", self.id);
+            self.bump(|m| m.failed += 1);
+            std::mem::replace(&mut *st, DataSlotState::ClearingFailed)
+        };
+        self.bump_health_gen();
+        drop(evicted);
+    }
+
+    /// Promote a `Clearing` data disk to [`DataSlotState::Healthy`] once its
+    /// zero-filled payload and any required expanded parity tail have flushed
+    /// durably. Preserves `install_gen`. Returns `true` iff the disk was
+    /// `Clearing`.
+    pub(crate) fn promote_clearing_to_healthy(&self) -> bool {
+        let promoted = {
+            let mut st = self.state.borrow_mut();
+            let cur = std::mem::replace(&mut *st, DataSlotState::ClearingFailed);
+            match cur {
+                DataSlotState::Clearing { dev } => {
+                    *st = DataSlotState::Healthy { dev };
+                    true
+                }
+                other => {
+                    *st = other;
+                    false
+                }
+            }
+        };
+        if promoted {
+            self.bump_health_gen();
+        }
+        promoted
+    }
+
     // ---- role-specific direct I/O methods ---------------------------------
+
+    /// Write a zeroed chunk onto a strictly `Clearing` data disk.
+    ///
+    /// Deliberately does NOT bump `write_epoch` (clearing writes are never part
+    /// of guest-writable flush tracking and must never freeze `clear_idle()` or
+    /// `settle()`). Fatal errors transition strictly `Clearing -> ClearingFailed`
+    /// and drop the backing handle.
+    pub(crate) async fn write_clearing(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
+        let install_gen = self.install_gen.get();
+        let dev = match &*self.state.borrow() {
+            DataSlotState::Clearing { dev } => Rc::clone(dev),
+            DataSlotState::Healthy { .. }
+            | DataSlotState::Rebuilding { .. }
+            | DataSlotState::ClearingFailed
+            | DataSlotState::Failed
+            | DataSlotState::Absent => return Err(DevError::Dead),
+        };
+        run_metered_pinned_io(
+            &self.metrics,
+            IoOpKind::Write,
+            off,
+            buf.len() as u64,
+            dev,
+            install_gen,
+            &self.install_gen,
+            |e| self.mark_clearing_failed(e),
+            async |d| d.write_at(off, buf).await,
+        )
+        .await
+    }
+
+    /// Flush a strictly `Clearing` data disk (before checkpointing, entering
+    /// `ParityTail`, or promoting to `Healthy`). Fatal errors transition
+    /// strictly `Clearing -> ClearingFailed` and drop the backing handle.
+    pub(crate) async fn flush_clearing(&self) -> DevResult<()> {
+        let install_gen = self.install_gen.get();
+        let dev = match &*self.state.borrow() {
+            DataSlotState::Clearing { dev } => Rc::clone(dev),
+            DataSlotState::Healthy { .. }
+            | DataSlotState::Rebuilding { .. }
+            | DataSlotState::ClearingFailed
+            | DataSlotState::Failed
+            | DataSlotState::Absent => return Err(DevError::Dead),
+        };
+        run_metered_pinned_io(
+            &self.metrics,
+            IoOpKind::Flush,
+            0,
+            0,
+            dev,
+            install_gen,
+            &self.install_gen,
+            |e| self.mark_clearing_failed(e),
+            async |d| d.flush().await,
+        )
+        .await
+    }
 
     /// Write a reconstructed chunk onto a strictly `Rebuilding` data spare.
     pub(crate) async fn write_rebuilding(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
         let install_gen = self.install_gen.get();
         let dev = match &*self.state.borrow() {
             DataSlotState::Rebuilding { dev } => Rc::clone(dev),
-            DataSlotState::Healthy { .. } | DataSlotState::Failed | DataSlotState::Absent => {
+            DataSlotState::Healthy { .. }
+            | DataSlotState::Clearing { .. }
+            | DataSlotState::ClearingFailed
+            | DataSlotState::Failed
+            | DataSlotState::Absent => {
                 return Err(DevError::Dead);
             }
         };
@@ -518,7 +691,11 @@ impl<D: BlockDev> DataDiskManager<D> {
         let install_gen = self.install_gen.get();
         let dev = match &*self.state.borrow() {
             DataSlotState::Rebuilding { dev } => Rc::clone(dev),
-            DataSlotState::Healthy { .. } | DataSlotState::Failed | DataSlotState::Absent => {
+            DataSlotState::Healthy { .. }
+            | DataSlotState::Clearing { .. }
+            | DataSlotState::ClearingFailed
+            | DataSlotState::Failed
+            | DataSlotState::Absent => {
                 return Err(DevError::Dead);
             }
         };
@@ -530,7 +707,10 @@ impl<D: BlockDev> DataDiskManager<D> {
         let install_gen = self.install_gen.get();
         let dev = match &*self.state.borrow() {
             DataSlotState::Healthy { dev } | DataSlotState::Rebuilding { dev } => Rc::clone(dev),
-            DataSlotState::Failed | DataSlotState::Absent => return Err(DevError::Dead),
+            DataSlotState::Clearing { .. }
+            | DataSlotState::ClearingFailed
+            | DataSlotState::Failed
+            | DataSlotState::Absent => return Err(DevError::Dead),
         };
         self.flush_pinned(install_gen, dev).await
     }

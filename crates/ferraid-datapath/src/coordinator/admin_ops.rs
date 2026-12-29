@@ -19,9 +19,7 @@ use std::time::{Duration, Instant};
 use ferraid_core::array::{DiskHealth, OpKind, OpUnit, Progress, ScrubReport, VerifyReport};
 use ferraid_core::disk::CoreDiskError;
 use ferraid_core::disk_ref::DiskRef;
-use ferraid_core::meta::{
-    Guid, MemberRole, MemberRoleSpec, MemberState, PayloadPartUuid, PoolGuid,
-};
+use ferraid_core::meta::{Guid, MemberRole, MemberState, PayloadPartUuid, PoolGuid};
 use ferraid_proto::rpc::{
     ActionPlan, ConfirmFlags, ConflictReason, JobAction, PlanAction, RpcErrorCode,
 };
@@ -321,12 +319,32 @@ impl CoordState {
                 return;
             }
         };
-        let member_name = ferraid_core::meta::PayloadPartUuid::try_new(guid)
-            .and_then(|p| {
-                let doc = self.config.current().0;
-                doc.member(p).map(|m| m.label())
-            })
+        let member_meta = ferraid_core::meta::PayloadPartUuid::try_new(guid)
+            .and_then(|p| self.config.current().0.member(p).cloned());
+        let member_name = member_meta
+            .as_ref()
+            .map(ferraid_core::meta::MemberMeta::label)
             .unwrap_or(disk);
+        let live_health = self
+            .core
+            .health()
+            .into_iter()
+            .find(|&(d, _)| d == dref)
+            .map(|(_, h)| h);
+        if member_meta
+            .as_ref()
+            .is_some_and(|m| m.state == MemberState::Clearing)
+            || matches!(
+                live_health,
+                Some(DiskHealth::Clearing | DiskHealth::ClearingFailed)
+            )
+        {
+            reply(Err(format!(
+                "cannot fail clearing data member '{member_name}': stop the pool and run \
+                 `ferraid disk remove` to drop it without parity resync"
+            )));
+            return;
+        }
         self.core.fail_disk(dref);
         self.set_failure_reason(guid, FailureReason::AdminFail);
         self.sync_array_state();
@@ -644,7 +662,7 @@ impl CoordState {
                         plan.spare_path.display(),
                         plan.member_label
                     );
-                    state.maybe_start_pending_sync_parity();
+                    state.maybe_start_next_pending_boot_job();
                     return;
                 }
             };
@@ -670,7 +688,7 @@ impl CoordState {
                 Err(e) => {
                     state.jobs.rebuild.abort();
                     log::error!("could not initialize resumed rebuild for {disk_name}: {e}");
-                    state.maybe_start_pending_sync_parity();
+                    state.maybe_start_next_pending_boot_job();
                     return;
                 }
             };
@@ -881,11 +899,38 @@ impl CoordState {
         let (doc, seqno) = self.config.current();
         let spec = online_action_target_disk(action);
         let target_member = match self.resolve(spec) {
-            Ok((_dref, guid, role)) => {
-                let name = ferraid_core::meta::PayloadPartUuid::try_new(guid)
-                    .and_then(|p| doc.member(p))
+            Ok((dref, guid, role)) => {
+                let member_meta =
+                    ferraid_core::meta::PayloadPartUuid::try_new(guid).and_then(|p| doc.member(p));
+                let name = member_meta
                     .map(|m| m.label())
                     .unwrap_or_else(|| spec.to_string());
+                if matches!(
+                    action,
+                    PlanAction::DiskFail { .. }
+                        | PlanAction::DiskReplace { .. }
+                        | PlanAction::DiskReattach { .. }
+                ) {
+                    let live_clearing = self.core.health().into_iter().any(|(d, h)| {
+                        d == dref && matches!(h, DiskHealth::Clearing | DiskHealth::ClearingFailed)
+                    });
+                    if member_meta.is_some_and(|m| m.state == MemberState::Clearing)
+                        || live_clearing
+                    {
+                        let verb = match action {
+                            PlanAction::DiskFail { .. } => "fail",
+                            PlanAction::DiskReplace { .. } => "replace",
+                            PlanAction::DiskReattach { .. } => "reattach",
+                        };
+                        return Err(CoordRpcError::err(
+                            RpcErrorCode::InvalidState,
+                            format!(
+                                "cannot {verb} clearing data member '{name}': stop the pool and run \
+                                 `ferraid disk remove` to drop it without parity resync"
+                            ),
+                        ));
+                    }
+                }
                 let rec_path = self.dev_path(guid).map(PathBuf::from);
                 Some((name, guid, role, rec_path))
             }
@@ -1129,36 +1174,30 @@ impl CoordState {
                 })
                 .map(|m| m.part_uuid)
                 .collect();
-            for m in &doc.members {
-                if m.state == MemberState::Syncing
-                    && target.contains(&m.part_uuid.as_guid())
-                    && let MemberRoleSpec::Parity { parity_epoch, .. } = m.role_spec
-                    && parity_epoch.checked_add(1).is_none()
-                {
-                    return Err((
-                        named.into_iter().map(|(d, _)| d).collect(),
-                        format!("parity_epoch overflow fencing {}", m.label()),
-                    ));
-                }
+            let parity_pus: Vec<PayloadPartUuid> = doc
+                .members
+                .iter()
+                .filter(|m| {
+                    m.role() == MemberRole::Parity
+                        && matches!(m.state, MemberState::Ok | MemberState::Syncing)
+                        && target.contains(&m.part_uuid.as_guid())
+                })
+                .map(|m| m.part_uuid)
+                .collect();
+            if let Err(msg) = super::jobs::check_parity_epoch_overflow(&doc, &parity_pus) {
+                return Err((named.into_iter().map(|(d, _)| d).collect(), msg));
             }
             let res = self
                 .commit_config_locked(&mut guard, |m| {
+                    if !parity_pus.is_empty() {
+                        m.fail_parity_members_bumping_epoch(&parity_pus)
+                            .expect("pre-checked parity_epoch overflow");
+                    }
                     for g in &target {
                         if let Some(mm) =
                             m.members.iter_mut().find(|mm| mm.part_uuid.as_guid() == *g)
                         {
-                            let was_syncing = mm.state == MemberState::Syncing;
                             mm.state = MemberState::Failed;
-                            if was_syncing
-                                && let MemberRoleSpec::Parity {
-                                    ref mut parity_epoch,
-                                    ..
-                                } = mm.role_spec
-                            {
-                                *parity_epoch = parity_epoch
-                                    .checked_add(1)
-                                    .expect("pre-checked syncing parity_epoch overflow");
-                            }
                         }
                     }
                 })
@@ -1241,6 +1280,49 @@ impl CoordState {
                 Some(DiskHealth::Failed | DiskHealth::Absent)
             )
         })
+    }
+
+    /// Failed-parity persistence barrier for `ClearJob`'s `ParityTail`
+    /// checkpoints: if any `Ok | Syncing` parity member is `Failed` or `Absent`
+    /// in `ArrayCore` while `self.config` still records `Ok | Syncing`, persist
+    /// `MemberState::Failed` + `parity_epoch += 1` to `ConfigMirror` BEFORE
+    /// advancing a `ParityTail` checkpoint past `existing_cover`, so a power
+    /// cut cannot let a stale unzeroed parity return `Ok` with a clean tail.
+    pub(super) async fn ensure_failed_parity_persisted(&self) -> Result<(), String> {
+        let stale_guids: Vec<Guid> = {
+            let (doc, _) = self.config.current();
+            let health = self.core.health();
+            doc.members_with_refs()
+                .filter(|(m, dref)| {
+                    m.role() == MemberRole::Parity
+                        && matches!(m.state, MemberState::Ok | MemberState::Syncing)
+                        && health.iter().any(|&(d, h)| {
+                            d == *dref && matches!(h, DiskHealth::Failed | DiskHealth::Absent)
+                        })
+                })
+                .map(|(m, _)| m.part_uuid.as_guid())
+                .collect()
+        };
+        if stale_guids.is_empty() {
+            return Ok(());
+        }
+        self.record_runtime_disk_failures(&stale_guids);
+        match self.persist_failed_members(stale_guids, true).await {
+            Ok(_) => Ok(()),
+            Err((named, e)) if self.config.total_replica_count() > 0 => {
+                self.transitions.set_pending_failure_persist(true);
+                Err(format!(
+                    "could not persist failed parity member(s) {named:?}: {e}"
+                ))
+            }
+            Err((named, e)) => {
+                log::warn!(
+                    "could not persist failed parity member(s) {named:?} with zero remaining \
+                     config replicas (proceeding): {e}"
+                );
+                Ok(())
+            }
+        }
     }
 
     /// Failed-data persistence barrier for `VdevOp::Flush` and clean-shutdown
@@ -1433,7 +1515,10 @@ fn count_health_summary(iter: impl IntoIterator<Item = (MemberRole, DiskHealth)>
         if role == MemberRole::Parity && h == DiskHealth::Healthy {
             healthy_parity += 1;
         }
-        if h != DiskHealth::Healthy {
+        if matches!(
+            h,
+            DiskHealth::Failed | DiskHealth::Absent | DiskHealth::Rebuilding
+        ) {
             degraded += 1;
         }
     }
@@ -1458,6 +1543,28 @@ pub(crate) fn preview_online_plan(
         |m| m.dev_path.as_str(),
     )
     .map_err(|e| CoordRpcError::err(RpcErrorCode::NotFound, e))?;
+    if matches!(
+        action,
+        PlanAction::DiskFail { .. }
+            | PlanAction::DiskReplace { .. }
+            | PlanAction::DiskReattach { .. }
+    ) && (m.state == MemberState::Clearing
+        || matches!(m.health, DiskHealth::Clearing | DiskHealth::ClearingFailed))
+    {
+        let verb = match action {
+            PlanAction::DiskFail { .. } => "fail",
+            PlanAction::DiskReplace { .. } => "replace",
+            PlanAction::DiskReattach { .. } => "reattach",
+        };
+        return Err(CoordRpcError::err(
+            RpcErrorCode::InvalidState,
+            format!(
+                "cannot {verb} clearing data member '{}': stop the pool and run \
+                 `ferraid disk remove` to drop it without parity resync",
+                m.label()
+            ),
+        ));
+    }
     let rec_path = (!m.dev_path.is_empty()).then(|| PathBuf::from(&m.dev_path));
     let target_member = Some((m.label(), m.guid, m.role, rec_path));
 
@@ -1976,8 +2083,10 @@ mod tests {
             attached_vdevs: RefCell::new(Vec::new()),
             user_recovery_unavailable: Cell::new(false),
             ublk_json_path: RefCell::new(None),
+            late_attach_tx: Arc::new(DoorbellChannel::new_nonblock().unwrap()),
             telemetry_sampler: RefCell::new(ferraid_proto::telemetry::TelemetrySampler::new()),
             rebuild_target: RefCell::new(None),
+            pending_clear_data: RefCell::new(Vec::new()),
             pending_sync_parity: RefCell::new(Vec::new()),
             last_sweep: RefCell::new(None),
         });
@@ -2125,8 +2234,10 @@ mod tests {
             attached_vdevs: RefCell::new(Vec::new()),
             user_recovery_unavailable: Cell::new(false),
             ublk_json_path: RefCell::new(None),
+            late_attach_tx: Arc::new(DoorbellChannel::new_nonblock().unwrap()),
             telemetry_sampler: RefCell::new(ferraid_proto::telemetry::TelemetrySampler::new()),
             rebuild_target: RefCell::new(None),
+            pending_clear_data: RefCell::new(Vec::new()),
             pending_sync_parity: RefCell::new(Vec::new()),
             last_sweep: RefCell::new(None),
         });
@@ -2439,8 +2550,10 @@ mod tests {
             attached_vdevs: RefCell::new(Vec::new()),
             user_recovery_unavailable: Cell::new(false),
             ublk_json_path: RefCell::new(None),
+            late_attach_tx: Arc::new(DoorbellChannel::new_nonblock().unwrap()),
             telemetry_sampler: RefCell::new(ferraid_proto::telemetry::TelemetrySampler::new()),
             rebuild_target: RefCell::new(None),
+            pending_clear_data: RefCell::new(Vec::new()),
             pending_sync_parity: RefCell::new(Vec::new()),
             last_sweep: RefCell::new(None),
         });

@@ -302,6 +302,12 @@ fn format_attention_job(job: &CompletedJob) -> String {
                 report.read_errors
             )
         }
+        JobOutcome::Clear { report, .. } if report.failed_disks > 0 => {
+            format!(
+                "last clear left {} disk(s) failed during clearing",
+                report.failed_disks
+            )
+        }
         JobOutcome::Recovery { report } if report.unrecoverable_bytes > 0 => {
             format!(
                 "last recovery left {} unrecoverable",
@@ -333,6 +339,13 @@ fn collect_warning_lines(st: &ArrayStatus) -> Vec<String> {
     }
 
     for m in &st.members {
+        if m.health == DiskHealth::ClearingFailed {
+            lines.push(format!(
+                "{} failed during online clearing (withheld from ublk; run `ferraid down` and `ferraid disk remove {}`)",
+                m.label(),
+                m.label()
+            ));
+        }
         if m.state == MemberState::Failed
             && (st.state == ArrayState::Healthy || m.health == DiskHealth::Healthy)
         {
@@ -346,6 +359,7 @@ fn collect_warning_lines(st: &ArrayStatus) -> Vec<String> {
 
     for kind in [
         OpKind::Rebuild,
+        OpKind::Clear,
         OpKind::Scrub,
         OpKind::Verify,
         OpKind::Recovery,
@@ -556,6 +570,53 @@ fn write_completed_job(out: &mut String, prefix: &str, job: &CompletedJob, style
                 }
             }
         }
+        JobOutcome::Clear { disks, report } => {
+            let p = report.progress;
+            let labels = if disks.is_empty() {
+                "data"
+            } else {
+                disks.as_str()
+            };
+            match &job.terminal {
+                JobTerminalState::Failed { message } => {
+                    let _ = writeln!(
+                        out,
+                        "{prefix}{badge} clear     {labels} -- FAILED after {dur} ({} of {}): {message}",
+                        human_bytes(p.cursor),
+                        human_bytes(p.total)
+                    );
+                }
+                JobTerminalState::Cancelled => {
+                    let _ = writeln!(
+                        out,
+                        "{prefix}{badge} clear     {labels} -- cancelled after {dur} ({} of {})",
+                        human_bytes(p.cursor),
+                        human_bytes(p.total)
+                    );
+                }
+                JobTerminalState::Interrupted => {
+                    let _ = writeln!(
+                        out,
+                        "{prefix}{badge} clear     {labels} -- interrupted after {dur} ({} of {})",
+                        human_bytes(p.cursor),
+                        human_bytes(p.total)
+                    );
+                }
+                JobTerminalState::Succeeded => {
+                    let failed = if report.failed_disks > 0 {
+                        format!(", {} failed", report.failed_disks)
+                    } else {
+                        String::new()
+                    };
+                    let _ = writeln!(
+                        out,
+                        "{prefix}{badge} clear     {labels} -- ok: {} ({} promoted{failed}) in {dur}",
+                        human_bytes(p.total),
+                        report.promoted_disks
+                    );
+                }
+            }
+        }
         JobOutcome::IdleClear { .. } => {
             if let Some(e) = job.error_message() {
                 let _ = writeln!(
@@ -723,6 +784,20 @@ pub fn format_status_styled(
                     style.badge_run(),
                     style.cyan(&format!("rebuilding{pct}"))
                 )
+            }
+            DiskHealth::Clearing => {
+                let pct = st
+                    .op(OpKind::Clear)
+                    .map(|op| format!(" {}%", op.progress().pct()))
+                    .unwrap_or_default();
+                format!(
+                    "{} {}",
+                    style.badge_run(),
+                    style.cyan(&format!("clearing{pct}"))
+                )
+            }
+            DiskHealth::ClearingFailed => {
+                format!("{} {}", style.badge_fail(), style.red("clearing-failed"))
             }
             DiskHealth::Failed => {
                 let why = match m.failure_reason {
@@ -909,6 +984,27 @@ pub fn format_status_styled(
             }
         }
         vt.write_to(&mut out);
+    }
+    let withheld_clearing: Vec<String> = st
+        .members
+        .iter()
+        .filter(|m| {
+            m.role == MemberRole::Data
+                && (m.state == MemberState::Clearing
+                    || matches!(m.health, DiskHealth::Clearing | DiskHealth::ClearingFailed))
+                && !info.vdevs.iter().any(|v| v.label == m.label())
+        })
+        .map(|m| m.label())
+        .collect();
+    if !withheld_clearing.is_empty() {
+        let _ = writeln!(
+            out,
+            "  {}",
+            style.dim(&format!(
+                "(withheld from ublk until clearing completes: {})",
+                withheld_clearing.join(", ")
+            ))
+        );
     }
 
     // 6. ACTIVE JOBS

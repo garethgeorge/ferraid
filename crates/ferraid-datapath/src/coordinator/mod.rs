@@ -30,6 +30,7 @@ use crate::io::uring_dev::{UringDev, UringReactor};
 
 mod admin_ops;
 mod boot;
+mod clear;
 mod config;
 #[cfg(test)]
 mod fuzz_tests;
@@ -52,12 +53,12 @@ pub use boot::{
 #[cfg(any(test, feature = "test-utils"))]
 pub use boot::{TestBootReadySender, test_boot_waiter_pair};
 use config::ConfigManager;
-#[cfg(test)]
-use jobs::TestRebuildGate;
+#[cfg(any(test, feature = "test-utils"))]
+pub use jobs::TestRebuildGate;
 use jobs::{JobRegistry, run_idle_clear};
 pub use mailbox::{
     AttachedVdevBinding, CoordHandle, CoordMsg, CoordRpcError, ExecuteOutcome, IoReply,
-    QueueBridge, VdevOp,
+    LateAttachReceiver, LateAttachRequest, QueueBridge, VdevOp,
 };
 use mailbox::{CloseOnDrop, DoorbellChannel, EventfdDoorbell, wake_doorbell};
 use peek::TransitionTracker;
@@ -81,6 +82,8 @@ const COORDINATOR_RING_DEPTH: u32 = 512;
 pub fn spawn_with_options(opts: StartOptions) -> Result<CoordinatorBoot> {
     let channel = Arc::new(DoorbellChannel::<CoordMsg>::new()?);
     let thread_channel = Arc::clone(&channel);
+    let late_attach_ch = Arc::new(DoorbellChannel::<LateAttachRequest>::new_nonblock()?);
+    let thread_late_attach = Arc::clone(&late_attach_ch);
 
     let (assembled_tx, assembled_rx) =
         mpsc::channel::<Result<(AssembledInfo, PeekHandle), BootError>>();
@@ -90,7 +93,14 @@ pub fn spawn_with_options(opts: StartOptions) -> Result<CoordinatorBoot> {
         .name("ferraid-coord".into())
         .spawn(move || {
             let _close_guard = CloseOnDrop::new(Arc::clone(&thread_channel));
-            let res = run(opts, thread_channel, assembled_tx.clone(), ready_tx.clone());
+            let _late_attach_close = CloseOnDrop::new(Arc::clone(&thread_late_attach));
+            let res = run(
+                opts,
+                thread_channel,
+                thread_late_attach,
+                assembled_tx.clone(),
+                ready_tx.clone(),
+            );
             match res {
                 Ok(()) => Ok(()),
                 Err(e) => {
@@ -112,6 +122,7 @@ pub fn spawn_with_options(opts: StartOptions) -> Result<CoordinatorBoot> {
     match assembled_rx.recv() {
         Ok(Ok((info, peek))) => {
             let handle = CoordHandle::from_parts(channel, peek.clone());
+            let late_attach_rx = LateAttachReceiver::from_channel(late_attach_ch);
             Ok(CoordinatorBoot {
                 handle,
                 peek,
@@ -122,6 +133,7 @@ pub fn spawn_with_options(opts: StartOptions) -> Result<CoordinatorBoot> {
                 seqno: info.seqno,
                 read_only: info.read_only,
                 waiter,
+                late_attach_rx,
             })
         }
         Ok(Err(e)) => Err(e.into()),
@@ -149,7 +161,7 @@ pub(crate) struct BootContext {
     pub(crate) external_intent_policy: ferraid_core::array::ExternalIntentErrorPolicy,
     pub(crate) rebuild_checkpoint_bytes: u64,
     pub(crate) rebuild_checkpoint_interval: Duration,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) test_rebuild_gate: Option<TestRebuildGate>,
 }
 
@@ -276,8 +288,10 @@ pub(crate) struct CoordState {
     pub(crate) attached_vdevs: RefCell<Vec<AttachedVdevBinding>>,
     pub(crate) user_recovery_unavailable: Cell<bool>,
     pub(crate) ublk_json_path: RefCell<Option<PathBuf>>,
+    pub(super) late_attach_tx: Arc<DoorbellChannel<LateAttachRequest>>,
     pub(super) telemetry_sampler: RefCell<TelemetrySampler>,
     pub(super) rebuild_target: RefCell<Option<(DiskRef, String)>>,
+    pending_clear_data: RefCell<Vec<boot::ClearTargetPlan>>,
     pending_sync_parity: RefCell<Vec<boot::SyncParityTargetPlan>>,
     pub(super) last_sweep: RefCell<Option<LastSweepSummary>>,
 }
@@ -589,6 +603,7 @@ impl CoordState {
                 reattached_count,
                 ublk_json_path,
             ),
+            CoordMsg::AddVdev(vdev) => self.on_add_vdev(vdev),
             CoordMsg::Action {
                 action,
                 force,
@@ -640,6 +655,29 @@ impl CoordState {
                     reattached_vdevs: reattached_count,
                 },
             );
+        }
+    }
+
+    fn on_add_vdev(self: &Rc<Self>, vdev: AttachedVdevBinding) {
+        {
+            let mut attached = self.attached_vdevs.borrow_mut();
+            if let Some(existing) = attached.iter_mut().find(|v| v.dref == vdev.dref) {
+                *existing = vdev;
+            } else {
+                attached.push(vdev);
+                attached.sort_by_key(|v| match v.dref {
+                    DiskRef::Data(i) => i,
+                    DiskRef::Parity(j) => j,
+                });
+            }
+        }
+        self.publish_snapshot();
+        if self.ublk_json_path.borrow().is_some() {
+            let state = Rc::clone(self);
+            self.spawn(async move {
+                let guard = state.config.lock().await;
+                state.sync_ublk_config_hash(&guard).await;
+            });
         }
     }
 
@@ -736,6 +774,7 @@ impl CoordState {
 fn run(
     opts: StartOptions,
     channel: Arc<DoorbellChannel<CoordMsg>>,
+    late_attach_tx: Arc<DoorbellChannel<LateAttachRequest>>,
     assembled_tx: mpsc::Sender<Result<(AssembledInfo, PeekHandle), BootError>>,
     ready_tx: BootReadySender,
 ) -> Result<()> {
@@ -752,6 +791,7 @@ fn run(
     let read_only = boot.boot_ctx.read_only;
     let read_only_was_clean = boot.boot_ctx.read_only_was_clean;
     let resume_rebuild = boot.resume_rebuild;
+    let clear_data_plans = boot.clear_data_plans;
     let sync_parity_plans = boot.sync_parity_plans;
     let started_at = boot.boot_ctx.started_at;
 
@@ -781,9 +821,11 @@ fn run(
     );
 
     let jobs = JobRegistry::new(boot.boot_ctx.boot_id, region_size);
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     if let Some(gate) = boot.boot_ctx.test_rebuild_gate.clone() {
         jobs.rebuild
+            .set_test_step_gate(Some((gate.clone(), channel.doorbell())));
+        jobs.clear
             .set_test_step_gate(Some((gate, channel.doorbell())));
     }
 
@@ -804,8 +846,10 @@ fn run(
         attached_vdevs: RefCell::new(Vec::new()),
         user_recovery_unavailable: Cell::new(false),
         ublk_json_path: RefCell::new(None),
+        late_attach_tx,
         telemetry_sampler: RefCell::new(TelemetrySampler::new()),
         rebuild_target: RefCell::new(None),
+        pending_clear_data: RefCell::new(Vec::new()),
         pending_sync_parity: RefCell::new(Vec::new()),
         last_sweep: RefCell::new(boot.last_sweep),
     });
@@ -820,6 +864,7 @@ fn run(
         read_only,
         read_only_was_clean,
         resume_rebuild,
+        clear_data_plans,
         sync_parity_plans,
         ready_tx,
     );

@@ -1987,3 +1987,83 @@ fn format_event_kind_and_rebuild_render_member_display_and_legacy_json() {
         "expected member display in DISKS error note:\n{plain}"
     );
 }
+
+#[test]
+fn format_status_renders_clearing_clearing_failed_withheld_volumes_and_clear_job() {
+    use ferraid_core::array::ClearReport;
+    use ferraid_core::meta::MemberState;
+    use ferraid_proto::status::LiveJobSnapshot;
+
+    let mut st = base_status();
+    let mut d1 = st.members[0].clone();
+    d1.slot = 1;
+    d1.dref = DiskRef::Data(1);
+    d1.guid = Guid([0x03; 16]);
+    d1.state = MemberState::Clearing;
+    d1.health = DiskHealth::ClearingFailed;
+    st.members[0].state = MemberState::Clearing;
+    st.members[0].health = DiskHealth::Clearing;
+    st.members.insert(1, d1);
+    st.ops = vec![OpProgress {
+        boot_id: 1,
+        job_id: 4,
+        snapshot: LiveJobSnapshot::Clear(ClearReport {
+            progress: Progress {
+                kind: OpKind::Clear,
+                unit: OpUnit::Bytes,
+                cursor: 512 << 20,
+                total: 1 << 30,
+                done: false,
+            },
+            active_disks: 1,
+            promoted_disks: 0,
+            failed_disks: 1,
+        }),
+        elapsed_ms: 4_000,
+        rate: Default::default(),
+        paused: false,
+        cancellable: false,
+    }];
+    st.recent_jobs = vec![CompletedJob {
+        boot_id: 1,
+        job_id: 3,
+        outcome: JobOutcome::Clear {
+            disks: "data-2".into(),
+            report: ClearReport {
+                progress: Progress {
+                    kind: OpKind::Clear,
+                    unit: OpUnit::Bytes,
+                    cursor: 1 << 30,
+                    total: 1 << 30,
+                    done: true,
+                },
+                active_disks: 0,
+                promoted_disks: 1,
+                failed_disks: 0,
+            },
+        },
+        terminal: JobTerminalState::Succeeded,
+        duration_ms: 1_500,
+        finished_at_unix_ms: 0,
+    }];
+
+    let mut info = wrap_info(st);
+    info.vdevs.clear();
+    let (plain, outcome) =
+        format_status_styled(&info, Path::new("/run/ferraid/s"), RenderStyle::PLAIN);
+    assert_eq!(outcome, StatusOutcome::NeedsAttention);
+    assert!(plain.contains("clearing 50%"), "got:\n{plain}");
+    assert!(plain.contains("clearing-failed"), "got:\n{plain}");
+    assert!(
+        plain.contains("failed during online clearing"),
+        "expected ClearingFailed warning:\n{plain}"
+    );
+    assert!(
+        plain.contains("withheld from ublk until clearing completes: data-0, data-1"),
+        "expected withheld clearing volume note:\n{plain}"
+    );
+    assert!(
+        plain.contains("clear     data-2 -- ok: 1.0 GiB (1 promoted) in 1.5s"),
+        "expected completed clear line:\n{plain}"
+    );
+}

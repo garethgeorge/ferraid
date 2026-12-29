@@ -83,6 +83,16 @@ impl<S, B> SweepSlot<S, B> {
         self.inner.borrow().active.as_ref().map(|a| f(&a.state))
     }
 
+    pub(super) fn update_state_if_active(&self, f: impl FnOnce(&mut S)) -> bool {
+        let mut inner = self.inner.borrow_mut();
+        if let Some(active) = inner.active.as_mut() {
+            f(&mut active.state);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Install a brand-new run with a strictly monotonic [`SweepGen`],
     /// dropping any previous active run.
     pub(super) fn install(&self, state: S, bufs: Option<B>) -> SweepGen {
@@ -598,7 +608,7 @@ impl<D: BlockDev> ArrayCore<D> {
                         let mut data_present = [false; MAX_DATA_DISKS];
                         let mut missing_at_off = 0usize;
                         for (i, disk) in self.data.iter().enumerate() {
-                            if off >= disk.len() {
+                            if off >= disk.len() || disk.is_clearing_or_failed() {
                                 bufs.shards[i].zero();
                                 data_present[i] = true;
                             } else if !disk.healthy() {

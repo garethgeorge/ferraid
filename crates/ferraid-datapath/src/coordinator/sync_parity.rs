@@ -23,10 +23,9 @@
 //!   with `parity_epoch += 1` and removes its `checkpoints.state` entry while
 //!   allowing any healthy sibling syncing parity to finish.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Instant;
 
 use ferraid_core::array::{DiskHealth, OpKind, OpUnit, Progress, RebuildReport};
 use ferraid_core::checkpoints::{TaskCheckpoint, TaskKind};
@@ -37,10 +36,11 @@ use ferraid_proto::status::{EventKind, JobOutcome, JobTerminalState, LiveJobSnap
 
 use super::CoordState;
 use super::boot::SyncParityTargetPlan;
-use super::jobs::{StepJobOutcome, drive_step_job_with_hook};
-use crate::disk::checkpoints::{
-    checkpoints_path, remove_checkpoint_for_member, upsert_checkpoints,
+use super::jobs::{
+    CheckpointAction, CheckpointCadence, StepJobOutcome, drive_step_job_with_hook,
+    resolve_extra_replica,
 };
+use crate::disk::checkpoints::checkpoints_path;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TargetResolution {
@@ -150,52 +150,26 @@ impl SyncParityJob {
     }
 
     async fn upsert_entries(&self, entries: Vec<TaskCheckpoint>) {
-        if entries.is_empty() {
-            return;
-        }
-        let path = self.checkpoints_file.clone();
-        let array_guid = self.array_guid;
-        let res = self
+        let _ = self
             .state
-            .run_offload(move || {
-                upsert_checkpoints(&path, array_guid, &entries).map_err(|e| format!("{e:#}"))
-            })
+            .persist_checkpoints_offload(
+                &self.checkpoints_file,
+                self.array_guid,
+                entries,
+                &self.disk_label,
+            )
             .await;
-        match res {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                log::warn!(
-                    "persisting SyncParity checkpoints for {} failed: {e}",
-                    self.disk_label
-                );
-            }
-            Err(e) => {
-                log::warn!(
-                    "offload SyncParity checkpoint write for {} failed: {e}",
-                    self.disk_label
-                );
-            }
-        }
-        self.state.publish_snapshot();
     }
 
     async fn remove_entry(&self, idx: usize) {
-        let path = self.checkpoints_file.clone();
-        let array_guid = self.array_guid;
-        let old_pu = self.targets[idx].part_uuid;
-        let res = self
-            .state
-            .run_offload(move || {
-                remove_checkpoint_for_member(&path, array_guid, old_pu)
-                    .map_err(|e| format!("{e:#}"))
-            })
+        self.state
+            .remove_checkpoint_offload(
+                &self.checkpoints_file,
+                self.array_guid,
+                self.targets[idx].part_uuid,
+                &self.targets[idx].label,
+            )
             .await;
-        if let Ok(Err(e)) = res {
-            log::warn!(
-                "removing SyncParity checkpoint for {} failed: {e}",
-                self.targets[idx].label
-            );
-        }
     }
 
     fn current_live_cursors(&self) -> Vec<u64> {
@@ -215,18 +189,13 @@ impl SyncParityJob {
     async fn promote_target(&self, idx: usize) {
         let t = &self.targets[idx];
         let part_uuid = t.part_uuid;
-        let extra = match (t.meta_dev.as_ref(), t.meta_part_uuid) {
-            (Some(meta_dev), Some(meta_pu)) => Ok(Some((part_uuid, meta_pu, meta_dev.clone()))),
-            (None, None) => Ok(None),
-            (None, Some(_)) => Err(format!(
-                "missing Partition 2 device slice for promoted parity {}",
-                t.label
-            )),
-            (Some(_), None) => Err(format!(
-                "missing meta_part_uuid for promoted parity {}",
-                t.label
-            )),
-        };
+        let extra = resolve_extra_replica(
+            part_uuid,
+            t.meta_dev.as_ref(),
+            t.meta_part_uuid,
+            &t.label,
+            "parity",
+        );
 
         let display = format_member_display(&t.label, part_uuid.as_guid());
         match extra {
@@ -309,7 +278,7 @@ impl SyncParityJob {
             match h {
                 DiskHealth::Healthy => self.promote_target(idx).await,
                 DiskHealth::Failed | DiskHealth::Absent => self.persist_failed_target(idx).await,
-                DiskHealth::Rebuilding => {}
+                DiskHealth::Rebuilding | DiskHealth::Clearing | DiskHealth::ClearingFailed => {}
             }
         }
     }
@@ -369,16 +338,7 @@ impl SyncParityJob {
 
     async fn flush_all_and_checkpoint_clean_pause(&self) {
         let live_cursors = self.current_live_cursors();
-        let core_ok = match self.state.core.flush_all().await {
-            Ok(()) => true,
-            Err(e) => {
-                log::warn!(
-                    "clean-pause array flush for {} failed: {e}",
-                    self.disk_label
-                );
-                false
-            }
-        };
+        let core_ok = self.state.flush_all_for_pause(&self.disk_label).await;
         let target_flushes: [Option<ferraid_core::blockdev::DevResult<()>>; MAX_PARITY] =
             self.state.core.flush_rebuilding_parities().await;
         self.reconcile_target_transitions().await;
@@ -413,17 +373,20 @@ impl SyncParityJob {
     }
 
     async fn drive_sync(&self) -> StepJobOutcome<RebuildReport> {
-        let last_ckpt = Cell::new((self.initial_min_cursor, Instant::now()));
-        let was_paused = Cell::new(false);
+        let cadence = CheckpointCadence::new(
+            self.initial_min_cursor,
+            self.state.boot.rebuild_checkpoint_bytes,
+            self.state.boot.rebuild_checkpoint_interval,
+        );
         let pacer = self.state.job_pacer();
         drive_step_job_with_hook(
             &self.state.jobs.rebuild,
             &self.state.shutdown_flag,
             Some(&pacer),
             |step_bytes| {
-                let was_paused = &was_paused;
+                let cadence = &cadence;
                 async move {
-                    if was_paused.replace(false) {
+                    if cadence.take_resumed_from_pause() {
                         let cursors = self.persisted_cursors.borrow().clone();
                         let clean = vec![false; self.targets.len()];
                         let mask = vec![true; self.targets.len()];
@@ -437,28 +400,21 @@ impl SyncParityJob {
             |r| r.progress.done,
             |r| {
                 let cursor = r.progress.cursor;
-                let paused_now =
-                    self.state.jobs.rebuild.is_paused() && !self.state.jobs.rebuild.is_cancelled();
-                let shutdown_now = self.state.shutdown_flag.get();
-                let (prev_cursor, prev_at) = last_ckpt.get();
-                let should_ckpt = cursor > prev_cursor
-                    && (cursor.saturating_sub(prev_cursor)
-                        >= self.state.boot.rebuild_checkpoint_bytes
-                        || prev_at.elapsed() >= self.state.boot.rebuild_checkpoint_interval);
-                let last_ckpt = &last_ckpt;
-                let was_paused = &was_paused;
+                let action =
+                    cadence.evaluate(cursor, &self.state.jobs.rebuild, &self.state.shutdown_flag);
+                let cadence = &cadence;
                 async move {
                     self.reconcile_target_transitions().await;
-                    if shutdown_now {
-                        // Handled once after `drive_step_job_with_hook` returns
-                        // `StepJobOutcome::Interrupted` (no shutdown double-flush).
-                    } else if paused_now {
-                        self.flush_all_and_checkpoint_clean_pause().await;
-                        last_ckpt.set((cursor, Instant::now()));
-                        was_paused.set(true);
-                    } else if should_ckpt {
-                        self.flush_targets_and_checkpoint().await;
-                        last_ckpt.set((cursor, Instant::now()));
+                    match action {
+                        CheckpointAction::DeferShutdown | CheckpointAction::None => {}
+                        CheckpointAction::Pause => {
+                            self.flush_all_and_checkpoint_clean_pause().await;
+                            cadence.mark_checkpointed(cursor, true);
+                        }
+                        CheckpointAction::Periodic => {
+                            self.flush_targets_and_checkpoint().await;
+                            cadence.mark_checkpointed(cursor, false);
+                        }
                     }
                 }
             },

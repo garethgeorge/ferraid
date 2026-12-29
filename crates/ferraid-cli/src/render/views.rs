@@ -185,7 +185,7 @@ pub fn format_action_plan(plan: &ActionPlan, style: RenderStyle) -> String {
                 PlanImpact::ZeroFillsDevice { device, bytes } => {
                     let _ = writeln!(
                         out,
-                        "    {} {}: {device} -- zero-fills {} before config commit; ALL EXISTING DATA WILL BE DESTROYED",
+                        "    {} {}: {device} -- formats and zero-fills {} online after `ferraid up`; ALL EXISTING DATA WILL BE DESTROYED",
                         style.red(bullet),
                         style.red("ZeroFillsDevice"),
                         human_bytes(*bytes)

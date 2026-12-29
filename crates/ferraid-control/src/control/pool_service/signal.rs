@@ -1,5 +1,5 @@
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, ensure};
 
@@ -8,8 +8,8 @@ use anyhow::{Context, Result, ensure};
 static SIGNAL_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// Process-permanent non-blocking `eventfd` used by signal handlers and IPC
 /// `Stop` to wake both boot recovery (`BootWaiter::wait_timeout_or_wake`) and
-/// the main serve loop (`wait_for_stop_signal`). Never closed once created so
-/// async-signal writes can never race with `close(2)` / fd reuse (`P1-9`).
+/// the main serve loop (`serve_until_stop_with_late_attach`). Never closed once
+/// created so async-signal writes can never race with `close(2)` / fd reuse (`P1-9`).
 pub(super) static SIGNAL_WAKE_FD: OnceLock<i32> = OnceLock::new();
 const FORCE_QUIT_AFTER: usize = 3;
 
@@ -123,21 +123,6 @@ impl Drop for SignalHandlerGuard {
         unsafe {
             let _ = libc::sigaction(libc::SIGINT, &self.prev_sigint, std::ptr::null_mut());
             let _ = libc::sigaction(libc::SIGTERM, &self.prev_sigterm, std::ptr::null_mut());
-        }
-    }
-}
-
-pub(super) fn wait_for_stop_signal(stop_requested: &AtomicBool, wake_fd: i32) {
-    while !signalled() && !stop_requested.load(Ordering::Acquire) {
-        let mut pfd = libc::pollfd {
-            fd: wake_fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // Safety: single stack `pollfd`, infinite wait until eventfd readable or signal.
-        let rc = unsafe { libc::poll(&mut pfd, 1, -1) };
-        if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
-            drain_signal_wake_fd(wake_fd);
         }
     }
 }

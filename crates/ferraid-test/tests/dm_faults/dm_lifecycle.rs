@@ -217,8 +217,9 @@ fn wait_recovering(sock: &Path, timeout: Duration) -> Result<()> {
     .map(|_| ())
 }
 
-/// Offline `add` a fresh, zeroed data member (changes N → marks all parity
-/// dirty → the next `start` runs a full parity resync).
+/// Offline `add` a GPT-partitioned data member with `--keep-existing-data
+/// --allow-parity-invalidation` (changes N → marks all parity dirty → the next
+/// `start` runs a multi-second full parity resync to interrupt with `kill -9`).
 fn offline_add_data(
     binary: &Path,
     run_dir: &Path,
@@ -226,13 +227,47 @@ fn offline_add_data(
     scan_dir: &Path,
     new_file: &Path,
 ) -> Result<()> {
-    create_sized_file(new_file, data_backing_len(REC_USABLE)).context("create added member")?;
+    use ferraid_datapath::disk::gpt::{
+        GptPartition, LINUX_FILESYSTEM_TYPE_GUID_BYTES, generate_gpt_uuid, write_gpt_layout,
+    };
+
+    let backing_len = data_backing_len(REC_USABLE);
+    create_sized_file(new_file, backing_len).context("create added member")?;
+    {
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(new_file)
+            .context("open added member for GPT layout")?;
+        let first_lba = 2048u64;
+        let last_lba = first_lba + (REC_USABLE / 512) - 1;
+        let part = GptPartition {
+            part_num: 1,
+            type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+            part_uuid: generate_gpt_uuid().context("generate GPT partition UUID")?,
+            first_lba,
+            last_lba,
+            attributes: 0,
+            name: "resync-data".into(),
+        };
+        write_gpt_layout(
+            &f,
+            backing_len,
+            512,
+            generate_gpt_uuid().context("generate GPT disk UUID")?,
+            &[part],
+        )
+        .context("write GPT layout on added member")?;
+        f.sync_all().context("sync added member GPT")?;
+    }
     let args: Vec<&std::ffi::OsStr> = vec![
         os("disk"),
         os("add"),
         os(POOL),
         os("--data"),
         new_file.as_os_str(),
+        os("--keep-existing-data"),
+        os("--allow-parity-invalidation"),
         os("--scan-dir"),
         scan_dir.as_os_str(),
         os("--run-dir"),

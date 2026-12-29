@@ -244,13 +244,13 @@ pub enum PlanImpact {
         bytes: u64,
     },
     /// Only tail regions covering `[start_offset..start_offset + bytes)` are
-    /// marked dirty on existing parities (used by `--clear` / `--precleared`
-    /// when a newly added data disk expands `parity_cover`).
+    /// marked dirty on existing parities (used by `--precleared` when a newly
+    /// added data disk expands `parity_cover`).
     PartialParityResync {
         bytes: u64,
         start_offset: u64,
     },
-    /// Offline zero-fill of a new data disk payload before config commit.
+    /// Online background zero-fill of a new data disk payload after `ferraid up`.
     ZeroFillsDevice {
         device: String,
         bytes: u64,

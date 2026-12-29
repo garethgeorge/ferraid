@@ -340,6 +340,15 @@ pub enum DataSlotSpec {
         dev: SimDev,
         usable_len: Option<u64>,
     },
+    /// Present newly added data device undergoing online background clearing
+    /// (withheld from ublk; treated as implicit zero in parity math).
+    Clearing {
+        dev: SimDev,
+        usable_len: Option<u64>,
+    },
+    /// Failed or absent clearing data disk with zero backing device handle
+    /// (never consumes a parity tolerance slot).
+    ClearingFailed { len_bytes: u64, io_align: u32 },
     /// Permanently failed data disk with no open device handle (parity is
     /// authoritative).
     Failed { len_bytes: u64, io_align: u32 },
@@ -359,6 +368,20 @@ impl DataSlotSpec {
         Self::Healthy {
             dev,
             usable_len: Some(usable_len),
+        }
+    }
+
+    pub fn clearing(dev: SimDev) -> Self {
+        Self::Clearing {
+            dev,
+            usable_len: None,
+        }
+    }
+
+    pub fn clearing_failed(len_bytes: u64, io_align: u32) -> Self {
+        Self::ClearingFailed {
+            len_bytes,
+            io_align,
         }
     }
 
@@ -390,6 +413,18 @@ impl DataSlotSpec {
             Self::Healthy { dev, usable_len } => Ok(DataMemberInit::Healthy {
                 slot,
                 dev: clamp(dev, usable_len)?,
+            }),
+            Self::Clearing { dev, usable_len } => Ok(DataMemberInit::Clearing {
+                slot,
+                dev: clamp(dev, usable_len)?,
+            }),
+            Self::ClearingFailed {
+                len_bytes,
+                io_align,
+            } => Ok(DataMemberInit::ClearingFailed {
+                slot,
+                len_bytes,
+                io_align,
             }),
             Self::Failed {
                 len_bytes,

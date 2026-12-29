@@ -1,8 +1,7 @@
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
-use ferraid_core::blockdev::{AlignedBuf, BLOCK_ALIGN};
+use ferraid_core::blockdev::AlignedBuf;
 use ferraid_core::file_dev::FileDev;
 use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::layout::ArrayLayout;
@@ -24,48 +23,36 @@ use ferraid_proto::rpc::{ActionPlan, ConfirmFlags, PlanImpact};
 use crate::admin::op::{LocalPoolTarget, OfflineOp, PoolView, verify_plan_and_outcomes};
 use crate::admin::pool_create::{
     DataInitMode, HostFileStaging, MemberTargetInput, PlannedTargets, best_effort_udevadm_settle,
-    commit_planned_member, enforce_planned_targets, open_exclusive_members_with_clear,
-    open_inspect_all, plan_member_targets, reject_unplanned_outcomes,
+    commit_planned_member, enforce_planned_targets, open_exclusive_members, open_inspect_all,
+    plan_member_targets, reject_unplanned_outcomes,
 };
 
-use super::{mark_all_parity_dirty, mark_parity_tail_dirty, sync_and_commit_offline_update};
+use super::{
+    expand_parity_intent_clean, mark_all_parity_dirty, mark_parity_tail_dirty,
+    sync_and_commit_offline_update,
+};
 
 // ---- Offline `add` ---------------------------------------------------------
-
-/// Chunk size (1 MiB, 4096-aligned for `O_DIRECT`) used when streaming zeros
-/// across a new data disk payload under `disk add --data --clear`.
-const CLEAR_CHUNK_BYTES: usize = 1 << 20;
 
 /// How newly added `--data` disks interact with existing parity consistency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DataClearMode {
-    /// Default: mark all existing parity members all-dirty (full resync on next
-    /// `ferraid up`).
+    /// Default: commit new fresh `--data` disks as `MemberState::Clearing`
+    /// (blank GPT Partition 2, zero parity invalidation). `ferraid up` brings
+    /// existing vdevs online immediately, zeroes the new data disk(s) (and any
+    /// expanded parity tail) online in the background, and late-attaches their
+    /// ublk devices on completion.
     #[default]
-    Resync,
-    /// Offline zero-fill each new data disk's payload partition + `sync_data()`
-    /// strictly before `ConfigMirror` commit. Existing parities remain clean
-    /// over `[0..old_parity_cover)` (only the expanded tail is dirtied if
-    /// `new_parity_cover > old_parity_cover`).
     Clear,
+    /// Mark all existing parity members all-dirty (full resync on next
+    /// `ferraid up`; paired with `--keep-existing-data --allow-parity-invalidation`).
+    Resync,
     /// Skip zeroing; caller guarantees every payload byte is already zero
     /// (any non-zero byte silently invalidates parity). Existing parities
     /// remain clean over `[0..old_parity_cover)` (only the expanded tail is
-    /// dirtied if `new_parity_cover > old_parity_cover`).
+    /// dirtied via `mark_parity_tail_dirty` if `new_parity_cover > old_parity_cover`).
     Precleared,
 }
-
-/// Progress snapshot emitted while streaming aligned zeros under `--clear`.
-#[derive(Debug, Clone, Copy)]
-pub struct ClearProgress<'a> {
-    pub label: &'a str,
-    pub path: &'a Path,
-    pub bytes_cleared: u64,
-    pub total_bytes: u64,
-}
-
-/// Callback type for reporting offline `--clear` zeroing progress.
-pub type ClearProgressFn<'a> = dyn Fn(ClearProgress<'_>) + 'a;
 
 /// What parity resync work the next `ferraid up` will perform after `disk add`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,7 +63,8 @@ pub enum AddParityResyncKind {
     /// parities stayed clean.
     NewParityOnly,
     /// Only tail regions covering `[old_parity_cover..new_parity_cover)` were
-    /// marked dirty on existing parities (plus any newly added parity member).
+    /// marked dirty on existing parities (strictly `--precleared`, plus any
+    /// newly added parity member).
     TailOnly,
     /// All existing parities were marked ALL-DIRTY for a full resync.
     Full,
@@ -106,11 +94,15 @@ pub struct AddReport {
     /// (`parity_epoch = 0`).
     pub new_parity_initialized: usize,
     /// Regions per affected parity disk that the next start will resync
-    /// (`0` when `--clear`/`--precleared` did not expand `parity_cover` and no
+    /// (`0` when online clearing or `--precleared` without tail expansion and no
     /// new parity was added).
     pub regions_to_sync: u64,
-    /// Total payload bytes zero-filled offline under `--clear`.
-    pub bytes_cleared: u64,
+    /// Number of newly added data disks committed in `MemberState::Clearing`
+    /// for online background zeroing + late-attach after `ferraid up`.
+    pub clearing_disks: usize,
+    /// Total payload bytes queued for online background clearing across
+    /// `clearing_disks`.
+    pub online_clearing_bytes: u64,
     /// Classification of the parity sync work scheduled for next `ferraid up`.
     pub parity_resync_kind: AddParityResyncKind,
     /// The committed config seqno.
@@ -124,7 +116,18 @@ pub struct AddDisksOp<'a> {
     pub new_data: &'a [PathBuf],
     pub new_parity: &'a [PathBuf],
     pub opts: &'a AddOptions,
-    pub on_clear_progress: Option<&'a ClearProgressFn<'a>>,
+}
+
+/// Resolve the effective [`DataClearMode`] for `opts`: adopting existing data
+/// (`--keep-existing-data`) always uses [`DataClearMode::Resync`] (allowing
+/// callers using `AddOptions { data_init: Adopt, ..Default::default() }` without
+/// overriding `clear_mode`), while explicitly rejecting `--precleared`.
+fn effective_clear_mode(opts: &AddOptions) -> DataClearMode {
+    if opts.data_init == DataInitMode::Adopt {
+        DataClearMode::Resync
+    } else {
+        opts.clear_mode
+    }
 }
 
 struct AllocatedAddSlots {
@@ -164,16 +167,16 @@ pub(super) fn validate_add_flags(
         "--keep-existing-data and --force are mutually exclusive"
     );
     ensure!(
-        !(opts.data_init == DataInitMode::Adopt && opts.clear_mode != DataClearMode::Resync),
-        "--keep-existing-data cannot be combined with --clear or --precleared"
+        !(opts.data_init == DataInitMode::Adopt && opts.clear_mode == DataClearMode::Precleared),
+        "--keep-existing-data cannot be combined with --precleared"
     );
     ensure!(
         !(opts.allow_parity_invalidation && opts.force),
         "--allow-parity-invalidation and --force are mutually exclusive"
     );
     ensure!(
-        !(opts.allow_parity_invalidation && opts.clear_mode != DataClearMode::Resync),
-        "--allow-parity-invalidation cannot be combined with --clear or --precleared"
+        !(opts.allow_parity_invalidation && opts.clear_mode == DataClearMode::Precleared),
+        "--allow-parity-invalidation cannot be combined with --precleared"
     );
     ensure!(
         !(opts.allow_parity_invalidation && opts.data_init != DataInitMode::Adopt),
@@ -181,11 +184,11 @@ pub(super) fn validate_add_flags(
     );
     if new_data.is_empty()
         && (opts.data_init == DataInitMode::Adopt
-            || opts.clear_mode != DataClearMode::Resync
+            || opts.clear_mode != DataClearMode::Clear
             || opts.allow_parity_invalidation)
     {
         bail!(
-            "--keep-existing-data, --allow-parity-invalidation, --clear, and --precleared \
+            "--keep-existing-data, --allow-parity-invalidation, and --precleared \
              only apply when adding --data disks"
         );
     }
@@ -237,7 +240,21 @@ struct PlannedAdd {
     planned: PlannedTargets,
     old_parity_cover: u64,
     parity_cover: u64,
+    old_non_clearing_cover: u64,
+    new_non_clearing_cover: u64,
     parity_resync_kind: AddParityResyncKind,
+}
+
+/// `io_align`-aligned max usable length over all existing non-`Clearing` data
+/// members (matching `ArrayCore::existing_data_cover()`).
+fn non_clearing_data_cover(meta: &ArrayMeta) -> u64 {
+    let max_len = meta
+        .members_of(MemberRole::Data)
+        .filter(|m| m.state != MemberState::Clearing)
+        .map(|m| m.usable_bytes)
+        .max()
+        .unwrap_or(0);
+    ferraid_core::layout::align_up(max_len, u64::from(meta.io_align))
 }
 
 fn build_add_specs<'a>(
@@ -313,7 +330,9 @@ fn plan_add(
     let layout = ArrayLayout::new(view.meta.region_size, n_data as u32, n_parity as u32)
         .context("invalid geometry after add")?;
     let old_parity_cover = view.meta.parity_cover();
+    let old_non_clearing_cover = non_clearing_data_cover(view.meta);
 
+    let eff_clear = effective_clear_mode(opts);
     let (parity_cover, new_data_usables) = if planned.layouts.iter().all(Option::is_some) {
         let mut new_data_usables = Vec::with_capacity(n_new_data);
         let mut new_parity_usables = Vec::with_capacity(n_new_parity);
@@ -346,6 +365,8 @@ fn plan_add(
             let mut mm = item.staged_member_meta(spec.role, spec.slot, io_align)?;
             if spec.role == MemberRole::Parity {
                 mm.state = MemberState::Syncing;
+            } else if eff_clear == DataClearMode::Clear {
+                mm.state = MemberState::Clearing;
             }
             staged_meta.members.push(mm);
         }
@@ -357,13 +378,34 @@ fn plan_add(
         (0, Vec::new())
     };
 
-    let tail_expanded = parity_cover > old_parity_cover;
+    let max_new_data_aligned = new_data_usables
+        .iter()
+        .copied()
+        .max()
+        .map(|len| ferraid_core::layout::align_up(len, io_align))
+        .unwrap_or(0);
+    let new_non_clearing_cover = if eff_clear == DataClearMode::Precleared {
+        old_non_clearing_cover.max(max_new_data_aligned)
+    } else {
+        old_non_clearing_cover
+    };
+    let tail_expanded = new_non_clearing_cover > old_non_clearing_cover;
     let parity_resync_kind = if n_new_data == 0 {
         AddParityResyncKind::NewParityOnly
     } else {
-        match opts.clear_mode {
+        match eff_clear {
             DataClearMode::Resync => AddParityResyncKind::Full,
-            DataClearMode::Clear | DataClearMode::Precleared => {
+            DataClearMode::Clear => {
+                // Online clearing keeps existing parity clean (clean intent
+                // resize if `parity_cover` expands; tail zeroing runs online
+                // inside `ClearJob::ParityTail`).
+                if n_new_parity > 0 {
+                    AddParityResyncKind::NewParityOnly
+                } else {
+                    AddParityResyncKind::None
+                }
+            }
+            DataClearMode::Precleared => {
                 if tail_expanded {
                     AddParityResyncKind::TailOnly
                 } else if n_new_parity > 0 {
@@ -383,7 +425,7 @@ fn plan_add(
     );
     let mut impacts = planned.impacts.clone();
     if n_new_data > 0 {
-        match opts.clear_mode {
+        match eff_clear {
             DataClearMode::Clear => {
                 for ((spec, input), &bytes) in specs
                     .iter()
@@ -417,8 +459,8 @@ fn plan_add(
         }
         AddParityResyncKind::TailOnly => {
             impacts.push(PlanImpact::PartialParityResync {
-                bytes: parity_cover.saturating_sub(old_parity_cover),
-                start_offset: old_parity_cover,
+                bytes: new_non_clearing_cover.saturating_sub(old_non_clearing_cover),
+                start_offset: old_non_clearing_cover,
             });
             if n_new_parity > 0 {
                 impacts.push(PlanImpact::FullParityResync {
@@ -446,11 +488,13 @@ fn plan_add(
         planned,
         old_parity_cover,
         parity_cover,
+        old_non_clearing_cover,
+        new_non_clearing_cover,
         parity_resync_kind,
     })
 }
 
-/// Append destructive zero-fill impacts for one data disk being cleared.
+/// Append destructive zero-fill impacts for one data disk being cleared online.
 ///
 /// Whole disks already receive `PlanImpact::DestroysData` from GPT formatting in
 /// `plan_member_targets`; `--host-only-config` partition leaves skip GPT formatting
@@ -464,63 +508,12 @@ pub(super) fn push_clear_data_impacts(
     if is_partition {
         impacts.push(PlanImpact::DestroysData {
             device: device.clone(),
-            detail:
-                "data partition payload will be zero-filled; ALL EXISTING DATA WILL BE DESTROYED"
-                    .into(),
+            detail: "data partition payload will be zero-filled online after `ferraid up`; \
+                     ALL EXISTING DATA WILL BE DESTROYED"
+                .into(),
         });
     }
     impacts.push(PlanImpact::ZeroFillsDevice { device, bytes });
-}
-
-fn zero_fill_payload(
-    label: &str,
-    path: &Path,
-    backing: &AnyExclusiveBacking,
-    payload_start: u64,
-    usable_bytes: u64,
-    on_progress: Option<&ClearProgressFn<'_>>,
-) -> Result<()> {
-    let AnyExclusiveBacking::Rw(lock) = backing else {
-        bail!(
-            "internal error: --clear requires ReadWrite handle on {label} ({})",
-            path.display()
-        );
-    };
-    let file = lock.as_file();
-    let chunk_cap = (usable_bytes as usize).clamp(BLOCK_ALIGN, CLEAR_CHUNK_BYTES);
-    let buf = AlignedBuf::new(chunk_cap);
-    let mut off = 0u64;
-    if let Some(cb) = on_progress {
-        cb(ClearProgress {
-            label,
-            path,
-            bytes_cleared: 0,
-            total_bytes: usable_bytes,
-        });
-    }
-    while off < usable_bytes {
-        let len = ((usable_bytes - off) as usize).min(buf.len());
-        file.write_all_at(&buf.as_slice()[..len], payload_start + off)
-            .with_context(|| {
-                format!(
-                    "zero-fill {label} ({}) at offset {}",
-                    path.display(),
-                    payload_start + off
-                )
-            })?;
-        off += len as u64;
-        if let Some(cb) = on_progress {
-            cb(ClearProgress {
-                label,
-                path,
-                bytes_cleared: off,
-                total_bytes: usable_bytes,
-            });
-        }
-    }
-    file.sync_data()
-        .with_context(|| format!("sync zero-filled payload on {label} ({})", path.display()))?;
-    Ok(())
 }
 
 impl<'a> OfflineOp for AddDisksOp<'a> {
@@ -582,13 +575,10 @@ impl<'a> OfflineOp for AddDisksOp<'a> {
             .iter()
             .map(|s| (s.role, s.label.clone(), s.path))
             .collect();
-        let clear_data = self.opts.clear_mode == DataClearMode::Clear;
-        let opened = open_exclusive_members_with_clear(
-            &open_specs,
-            view.meta.config_placement,
-            self.opts.data_init,
-            clear_data,
-        )?;
+        let eff_clear = effective_clear_mode(self.opts);
+        let online_clear_data = eff_clear == DataClearMode::Clear;
+        let opened =
+            open_exclusive_members(&open_specs, view.meta.config_placement, self.opts.data_init)?;
 
         let io_align = u64::from(view.meta.io_align);
         let pa = {
@@ -652,9 +642,16 @@ impl<'a> OfflineOp for AddDisksOp<'a> {
             new_parity_initialized += 1;
         }
 
-        // For default `Resync`, mark ALL existing Ok parity intent logs ALL-DIRTY
-        // BEFORE any GPT write so an unwritable intent directory leaves new
-        // member disks byte-for-byte untouched.
+        // Update existing `Ok` parity intent logs BEFORE any GPT write so an
+        // unwritable intent directory leaves new member disks byte-for-byte
+        // untouched:
+        // - `Resync` (`Full`): mark ALL existing Ok parity intent logs ALL-DIRTY.
+        // - Online `Clear` with tail expansion: cleanly expand existing Ok
+        //   parity intent logs' `region_count` while keeping new tail regions
+        //   CLEAN so boot `recover()` does not block (online `ClearJob` zeroes
+        //   the expanded tail before promoting any clearing disk).
+        // - `--precleared` with tail expansion (`TailOnly`): mark ONLY tail
+        //   regions covering `[old_cover..new_cover)` dirty.
         let mut parity_marked = 0usize;
         let mut regions_to_sync = if new_parity_initialized > 0 {
             full_region_count
@@ -669,6 +666,28 @@ impl<'a> OfflineOp for AddDisksOp<'a> {
                 self.opts.intent_log_dir.as_deref(),
             )?;
             regions_to_sync = full_region_count;
+        } else if online_clear_data && pa.parity_cover > pa.old_parity_cover {
+            expand_parity_intent_clean(
+                lp,
+                pa.old_parity_cover,
+                pa.parity_cover,
+                self.opts.intent_log_dir.as_deref(),
+            )?;
+        } else if pa.parity_resync_kind == AddParityResyncKind::TailOnly {
+            let (updated, tail_regions) = mark_parity_tail_dirty(
+                lp,
+                pa.old_parity_cover,
+                pa.parity_cover,
+                pa.old_non_clearing_cover,
+                pa.new_non_clearing_cover,
+                self.opts.intent_log_dir.as_deref(),
+            )?;
+            parity_marked = updated;
+            regions_to_sync = if new_parity_initialized > 0 {
+                full_region_count
+            } else {
+                tail_regions
+            };
         }
 
         let mut new_members = Vec::with_capacity(specs.len());
@@ -676,7 +695,8 @@ impl<'a> OfflineOp for AddDisksOp<'a> {
         let mut extra_mirror_disks: Vec<(PayloadPartUuid, MetaPartUuid, FileDev)> = Vec::new();
         let mut held_locks: Vec<AnyExclusiveBacking> = Vec::new();
         let mut wrote_block_gpt = false;
-        let mut bytes_cleared = 0u64;
+        let mut clearing_disks = 0usize;
+        let mut online_clearing_bytes = 0u64;
 
         for ((spec, open_handle), layout_opt) in specs.iter().zip(opened).zip(pa.planned.layouts) {
             let layout = layout_opt.expect("verified Ok in enforce_planned_targets");
@@ -691,33 +711,28 @@ impl<'a> OfflineOp for AddDisksOp<'a> {
             .with_context(|| format!("format added disk {}", spec.path.display()))?;
             wrote_block_gpt |= committed.wrote_block_gpt;
 
-            // Offline `--clear`: stream aligned zeros to the data payload and
-            // call `sync_data()` strictly BEFORE `ConfigMirror` commit.
-            if spec.role == MemberRole::Data && clear_data {
-                zero_fill_payload(
-                    &spec.label,
-                    spec.path,
-                    &committed.lock,
-                    committed.payload_start,
-                    committed.member.usable_bytes,
-                    self.on_clear_progress,
-                )?;
-                bytes_cleared = bytes_cleared.saturating_add(committed.member.usable_bytes);
-            }
-
             let part_uuid = committed.member.part_uuid;
-            if spec.role == MemberRole::Parity {
-                // Newly added parity members start in `MemberState::Syncing`
+            let is_clearing_data = spec.role == MemberRole::Data && online_clear_data;
+            if spec.role == MemberRole::Parity || is_clearing_data {
+                // Newly added `Syncing` parity and `Clearing` data members start
                 // with a blank/zeroed GPT Partition 2 and stay OUT of
-                // `ConfigMirror` until online background sync completes and
-                // promotes them via `commit_config_adding_replica`.
-                committed.member.state = MemberState::Syncing;
+                // `ConfigMirror` until online background sync/clear completes
+                // and promotes them via `commit_config_adding_replica`.
+                committed.member.state = if spec.role == MemberRole::Parity {
+                    MemberState::Syncing
+                } else {
+                    clearing_disks += 1;
+                    online_clearing_bytes =
+                        online_clearing_bytes.saturating_add(committed.member.usable_bytes);
+                    MemberState::Clearing
+                };
                 if let Some((_meta_pu, meta_slice)) = committed.meta_slice.take() {
                     let zero_page = AlignedBuf::new(PAGE_SIZE);
                     smol::block_on(zero_ab_header_pages(&meta_slice, &zero_page)).with_context(
                         || {
                             format!(
-                                "zero blank config partition on syncing parity {}",
+                                "zero blank config partition on {} {}",
+                                committed.member.state,
                                 spec.path.display()
                             )
                         },
@@ -733,25 +748,6 @@ impl<'a> OfflineOp for AddDisksOp<'a> {
             ));
             new_members.push(committed.member);
             held_locks.push(committed.lock);
-        }
-
-        // Tail-expansion guard (`--clear` / `--precleared` with
-        // `new_parity_cover > old_parity_cover`): mark ONLY regions covering
-        // `[old_parity_cover..new_parity_cover)` dirty on existing Ok parities
-        // strictly BEFORE `ConfigMirror` commit.
-        if pa.parity_resync_kind == AddParityResyncKind::TailOnly {
-            let (updated, tail_regions) = mark_parity_tail_dirty(
-                lp,
-                pa.old_parity_cover,
-                pa.parity_cover,
-                self.opts.intent_log_dir.as_deref(),
-            )?;
-            parity_marked = updated;
-            regions_to_sync = if new_parity_initialized > 0 {
-                full_region_count
-            } else {
-                tail_regions
-            };
         }
 
         let full_resync = pa.parity_resync_kind == AddParityResyncKind::Full;
@@ -789,7 +785,8 @@ impl<'a> OfflineOp for AddDisksOp<'a> {
             parity_marked,
             new_parity_initialized,
             regions_to_sync,
-            bytes_cleared,
+            clearing_disks,
+            online_clearing_bytes,
             parity_resync_kind: pa.parity_resync_kind,
             seqno,
         })
@@ -798,7 +795,7 @@ impl<'a> OfflineOp for AddDisksOp<'a> {
 
 /// OFFLINE `add`: append new data disks to `pool` respecting its
 /// [`ferraid_core::meta::ConfigPlacement`] policy and optional
-/// `--keep-existing-data` / `--clear` / `--precleared`.
+/// `--keep-existing-data` / `--precleared`.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn add_data_disks_with_options(
     pool: &str,
@@ -828,7 +825,6 @@ pub fn add_disks_with_options(
         new_data,
         new_parity,
         opts,
-        on_clear_progress: None,
     }
     .apply(None)
 }

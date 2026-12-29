@@ -263,11 +263,13 @@ impl CoordState {
         if self.boot.read_only_was_clean && dirty_regions == 0 {
             return None;
         }
-        let has_degraded_data = self
-            .core
-            .health()
-            .into_iter()
-            .any(|(d, h)| matches!(d, DiskRef::Data(_)) && h != DiskHealth::Healthy);
+        let has_degraded_data = self.core.health().into_iter().any(|(d, h)| {
+            matches!(d, DiskRef::Data(_))
+                && matches!(
+                    h,
+                    DiskHealth::Failed | DiskHealth::Absent | DiskHealth::Rebuilding
+                )
+        });
         has_degraded_data.then_some(PoolWarning::ReadOnlyDirtyDegraded { dirty_regions })
     }
 
@@ -336,15 +338,17 @@ impl CoordState {
                     .unwrap_or(0),
                 DiskRef::Parity(_) => self.core.parity_cover(),
             };
-            let failure_reason = if matches!(h, DiskHealth::Failed | DiskHealth::Absent)
-                || m.state == MemberState::Failed
+            let failure_reason = if matches!(
+                h,
+                DiskHealth::Failed | DiskHealth::Absent | DiskHealth::ClearingFailed
+            ) || m.state == MemberState::Failed
             {
                 m.failure_reason.or(Some(match h {
                     DiskHealth::Absent => FailureReason::AbsentOnBoot,
                     DiskHealth::Failed if m.state == MemberState::Failed => {
                         FailureReason::ConfigFailed
                     }
-                    DiskHealth::Failed => FailureReason::IoError,
+                    DiskHealth::Failed | DiskHealth::ClearingFailed => FailureReason::IoError,
                     _ => FailureReason::ConfigFailed,
                 }))
             } else {

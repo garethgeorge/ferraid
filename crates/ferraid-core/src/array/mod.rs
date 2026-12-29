@@ -281,6 +281,14 @@ pub enum DiskHealth {
     /// disk is `replace`d with a new device, or returned and `reattach`ed.
     Absent,
     Rebuilding,
+    /// Newly added data disk being zeroed online; contributes implicit `0` to
+    /// parity and is withheld from guest ublk exposure until promoted to
+    /// `Healthy`.
+    Clearing,
+    /// Failed or absent clearing data disk (zero backing handle held). Keeps
+    /// `MemberState::Clearing` in config so it never consumes a parity
+    /// tolerance slot; contributes implicit `0` until removed offline.
+    ClearingFailed,
 }
 
 impl DiskHealth {
@@ -291,6 +299,8 @@ impl DiskHealth {
             DiskHealth::Failed => "failed",
             DiskHealth::Absent => "absent",
             DiskHealth::Rebuilding => "rebuilding",
+            DiskHealth::Clearing => "clearing",
+            DiskHealth::ClearingFailed => "clearing_failed",
         }
     }
 }
@@ -317,6 +327,7 @@ impl<D: BlockDev> Drop for WriteStampGuard<'_, D> {
 // The background sweeps live in their own submodules; each owns its state +
 // progress/report types and its `impl ArrayCore` step method (child modules
 // can reach ArrayCore's private fields/methods, so no accessors).
+mod clear;
 mod dirty_tracker;
 mod rebuild;
 mod recover;
@@ -325,12 +336,14 @@ pub mod status;
 mod sweep;
 mod verify;
 
+pub use clear::{ClearDiskSnapshot, ClearPhase, ClearReport, ClearTargetInit};
 pub use rebuild::RebuildReport;
 pub use recover::RecoveryReport;
 pub use scrub::{SCRUB_REPAIR_SAMPLE_CAP, ScrubReport};
 pub use status::{BoundedSample, OpKind, OpUnit, Progress};
 pub use verify::{VERIFY_MISMATCH_SAMPLE_CAP, VerifyReport};
 
+use clear::{ClearBufs, ClearState};
 use dirty_tracker::{RegionClearGate, RegionDirtyTracker};
 use rebuild::{RebuildBufs, RebuildState};
 use recover::{RecoverBufs, RecoverState};
@@ -418,6 +431,17 @@ use flush_proof::{AllWritableFlushedProof, ParityFlushedProof};
 pub enum DataMemberInit<D> {
     /// Present, healthy data disk at validated `GF(2^8)` `slot`.
     Healthy { slot: DataSlot, dev: D },
+    /// Present, newly added data disk (`MemberState::Clearing`) being zeroed
+    /// online (starts in [`DiskHealth::Clearing`] with `metrics.failed == 0`).
+    Clearing { slot: DataSlot, dev: D },
+    /// Absent or failed clearing data disk (starts in
+    /// [`DiskHealth::ClearingFailed`] with zero backing handle; contributes
+    /// implicit `0` to parity without consuming a parity tolerance slot).
+    ClearingFailed {
+        slot: DataSlot,
+        len_bytes: u64,
+        io_align: u32,
+    },
     /// Permanently failed data disk with no open device handle (starts in
     /// [`DiskHealth::Failed`] with `metrics.failed == 1`; parity is
     /// authoritative).
@@ -440,25 +464,31 @@ impl<D: BlockDev> DataMemberInit<D> {
     /// Configured `GF(2^8)` data slot.
     pub fn slot(&self) -> DataSlot {
         match self {
-            Self::Healthy { slot, .. } | Self::Failed { slot, .. } | Self::Absent { slot, .. } => {
-                *slot
-            }
+            Self::Healthy { slot, .. }
+            | Self::Clearing { slot, .. }
+            | Self::ClearingFailed { slot, .. }
+            | Self::Failed { slot, .. }
+            | Self::Absent { slot, .. } => *slot,
         }
     }
 
     /// Logical byte length of this data member.
     pub fn len_bytes(&self) -> u64 {
         match self {
-            Self::Healthy { dev, .. } => dev.len_bytes(),
-            Self::Failed { len_bytes, .. } | Self::Absent { len_bytes, .. } => *len_bytes,
+            Self::Healthy { dev, .. } | Self::Clearing { dev, .. } => dev.len_bytes(),
+            Self::ClearingFailed { len_bytes, .. }
+            | Self::Failed { len_bytes, .. }
+            | Self::Absent { len_bytes, .. } => *len_bytes,
         }
     }
 
     /// Member logical I/O alignment in bytes.
     pub fn io_align(&self) -> u32 {
         match self {
-            Self::Healthy { dev, .. } => dev.io_align(),
-            Self::Failed { io_align, .. } | Self::Absent { io_align, .. } => *io_align,
+            Self::Healthy { dev, .. } | Self::Clearing { dev, .. } => dev.io_align(),
+            Self::ClearingFailed { io_align, .. }
+            | Self::Failed { io_align, .. }
+            | Self::Absent { io_align, .. } => *io_align,
         }
     }
 }
@@ -603,6 +633,9 @@ pub struct ArrayCore<D: BlockDev> {
     code: RefCell<ParityCode>,
     locks: RangeLockTable,
     rebuild: SweepSlot<RebuildState, RebuildBufs>,
+    /// In-flight online parallel data-disk clearing state plus single shared
+    /// zero buffer (`SWEEP_CHUNK_BYTES`).
+    clear: SweepSlot<ClearState, ClearBufs>,
     /// In-flight scrub state: report plus retained `N + 2P` sweep buffers.
     scrub: SweepSlot<ScrubReport, ConsistencyBufs>,
     /// In-flight read-only verify state: report plus retained `N + P` sweep buffers.
@@ -677,7 +710,10 @@ impl<D: BlockDev> ArrayCore<D> {
                 (
                     m.len_bytes(),
                     m.io_align(),
-                    matches!(m, DataMemberInit::Healthy { .. }),
+                    matches!(
+                        m,
+                        DataMemberInit::Healthy { .. } | DataMemberInit::Clearing { .. }
+                    ),
                 )
             })
             .chain(parity_members.iter().map(|m| {
@@ -752,6 +788,14 @@ impl<D: BlockDev> ArrayCore<D> {
                     DataMemberInit::Healthy { slot, dev } => {
                         DataDiskManager::with_slot(id, slot, dev)
                     }
+                    DataMemberInit::Clearing { slot, dev } => {
+                        DataDiskManager::new_clearing(id, slot, dev)
+                    }
+                    DataMemberInit::ClearingFailed {
+                        slot,
+                        len_bytes,
+                        io_align,
+                    } => DataDiskManager::new_clearing_failed(id, slot, len_bytes, io_align),
                     DataMemberInit::Failed {
                         slot,
                         len_bytes,
@@ -812,6 +856,7 @@ impl<D: BlockDev> ArrayCore<D> {
             code: RefCell::new(code),
             locks: RangeLockTable::new(),
             rebuild: SweepSlot::new(),
+            clear: SweepSlot::new(),
             scrub: SweepSlot::new(),
             verify: SweepSlot::new(),
             recover_state: SweepSlot::new(),
@@ -883,13 +928,15 @@ impl<D: BlockDev> ArrayCore<D> {
     }
 
     /// Clamp `span` so it does not straddle the `io_align`-rounded EOF of any
-    /// non-healthy data disk (`Failed`, `Absent`, or `Rebuilding`), preserving
-    /// per-stripe recoverability across ragged arrays regardless of chunk size.
+    /// missing data disk (`Failed`, `Absent`, or `Rebuilding`; skips `Clearing`
+    /// and `ClearingFailed`, which contribute implicit `0` everywhere),
+    /// preserving per-stripe recoverability across ragged arrays regardless of
+    /// chunk size.
     pub(super) fn clamp_to_unhealthy_data_boundary(&self, off: u64, span: usize) -> usize {
         let align = u64::from(self.io_align);
         let mut clamped_end = off + span as u64;
         for d in &self.data {
-            if !d.healthy() {
+            if d.is_missing() {
                 let d_end = align_up(d.len(), align);
                 if off < d_end && d_end < clamped_end {
                     clamped_end = d_end;
@@ -962,13 +1009,16 @@ impl<D: BlockDev> ArrayCore<D> {
         self.all_healthy()
     }
 
-    /// True iff read-only `verify_step` is permitted: at least
-    /// `missing_data + 1` parity members are strictly [`DiskHealth::Healthy`]
-    /// so any missing data shards can be reconstructed with at least one
-    /// remaining parity syndrome left to verify.
+    /// True iff read-only `verify_step` is permitted: zero `Clearing` or
+    /// `ClearingFailed` data members exist (preventing spurious mismatches
+    /// across unzeroed parity tails) and at least `missing_data + 1` parity
+    /// members are strictly [`DiskHealth::Healthy`].
     pub fn can_verify(&self) -> bool {
-        let missing_data = self.data.iter().filter(|d| !d.healthy()).count();
-        let healthy_parity = self.parity.iter().filter(|p| p.healthy()).count();
+        if self.data.iter().any(|d| d.is_clearing_or_failed()) {
+            return false;
+        }
+        let missing_data = self.missing_data_count();
+        let healthy_parity = self.healthy_parity_count();
         healthy_parity > missing_data
     }
 
@@ -1160,9 +1210,11 @@ impl<D: BlockDev> ArrayCore<D> {
         }
     }
 
-    /// Count of non-`Healthy` data members (`Failed`, `Absent`, or `Rebuilding`).
+    /// Count of missing data members (`Failed`, `Absent`, or `Rebuilding`;
+    /// strictly excludes `Clearing` and `ClearingFailed`, which contribute
+    /// implicit `0` and never consume a parity tolerance slot).
     fn missing_data_count(&self) -> usize {
-        self.data.iter().filter(|d| !d.healthy()).count()
+        self.data.iter().filter(|d| d.is_missing()).count()
     }
 
     /// Count of strictly-`Healthy` parity members.
@@ -1178,6 +1230,9 @@ impl<D: BlockDev> ArrayCore<D> {
 
     fn check_request(&self, vdev: usize, off: u64, len: usize) -> Result<(), ArrayError> {
         let disk = self.data.get(vdev).ok_or(ArrayError::NoSuchDevice)?;
+        if disk.is_clearing_or_failed() {
+            return Err(ArrayError::InvalidRequest);
+        }
         let align = self.io_align as u64;
         if len == 0
             || !off.is_multiple_of(align)
@@ -1856,6 +1911,9 @@ impl<D: BlockDev> ArrayCore<D> {
     /// healthy parities still cover all non-healthy data disks.
     pub async fn flush(&self, vdev: usize) -> Result<(), ArrayError> {
         let disk = self.data.get(vdev).ok_or(ArrayError::NoSuchDevice)?;
+        if disk.is_clearing_or_failed() {
+            return Err(ArrayError::InvalidRequest);
+        }
         if !disk.healthy() && !self.can_cover_missing_data() {
             return Err(ArrayError::Dev(DevError::Dead));
         }
@@ -1893,16 +1951,16 @@ impl<D: BlockDev> ArrayCore<D> {
         Ok(())
     }
 
-    /// True if any non-writable (Failed/Absent) data member accepted writes
-    /// during this boot that were never confirmed durable by `flush()`.
+    /// True if any `Failed` or `Absent` data member accepted writes during this
+    /// boot that were never confirmed durable by `flush()`.
     ///
-    /// When true, `flush_all_writable()` skips that disk while flushing parity,
-    /// so clearing dirty bits or recording `clean_shutdown = 1` would open a
-    /// write hole if power cuts before config commits the failure.
+    /// Explicitly checks `Failed | Absent` (never `Clearing` / `ClearingFailed`)
+    /// so `clear_idle()` and `settle()` are never frozen during an online clear.
     fn has_unflushed_failed_data(&self) -> bool {
-        self.data
-            .iter()
-            .any(|d| !d.writable() && d.has_unflushed_writes())
+        self.data.iter().any(|d| {
+            matches!(d.health(), DiskHealth::Failed | DiskHealth::Absent)
+                && d.has_unflushed_writes()
+        })
     }
 
     /// Shared parity-log settlement engine invoked strictly after a flush proof
@@ -2539,7 +2597,7 @@ impl<D: BlockDev> ArrayCore<D> {
         for (i, m) in self.data.iter().enumerate() {
             if overwrite_vdev == Some(i) {
                 initial_missing_data += 1;
-            } else if off >= m.len() {
+            } else if m.is_clearing_or_failed() || off >= m.len() {
                 let b = data_bufs[i].as_buf_mut();
                 b.set_len(span);
                 b.zero();

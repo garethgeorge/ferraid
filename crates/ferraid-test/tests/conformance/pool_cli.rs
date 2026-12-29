@@ -521,9 +521,14 @@ fn pool_cli_end_to_end() {
         ],
     );
     assert!(out.contains("added data disk data-2"), "disk add:\n{out}");
-    assert!(out.contains("FULL parity resync"), "disk add:\n{out}");
+    assert!(
+        out.contains("committed as clearing"),
+        "default fresh disk add must schedule online clearing:\n{out}"
+    );
 
-    // 7. up again BY SCAN; verify resync, marker survival, and fail/replace/reattach.
+    // 7. up again BY SCAN; verify clean immediate boot on 2 existing vdevs,
+    //    online background Clear + late-attach of data-2, marker survival,
+    //    and fail/replace/reattach.
     {
         let daemon = DaemonChild::spawn(DaemonOpts::new(
             &binary,
@@ -531,32 +536,38 @@ fn pool_cli_end_to_end() {
             Some(dir.path()),
             &run_dir,
             &host_dir,
-            3,
+            2,
         ))
         .expect("spawn daemon #2");
         let socket = daemon.socket_path.clone().expect("daemon #2 socket");
-        assert!(daemon.online_line.contains("clean=false"));
-        assert!(parse_recovered_regions(&daemon.online_line) >= 1);
-        assert_eq!(daemon.vdev_paths.len(), 3);
+        assert!(daemon.online_line.contains("clean=true"));
+        assert_eq!(parse_recovered_regions(&daemon.online_line), 0);
+        assert_eq!(daemon.vdev_paths.len(), 2);
         wait_for_ping(&socket, Duration::from_secs(30)).expect("daemon #2 answers ping");
 
         wait_status(
             &socket,
-            "data members healthy",
-            Duration::from_secs(30),
+            "data members healthy and data-2 late-attached",
+            Duration::from_secs(60),
             |info| {
-                let data_members = info
+                let data_ok = info
                     .status
                     .members
                     .iter()
-                    .filter(|m| m.role == MemberRole::Data)
+                    .filter(|m| {
+                        m.role == MemberRole::Data
+                            && m.state == ferraid_core::meta::MemberState::Ok
+                            && m.health == ferraid_core::array::DiskHealth::Healthy
+                    })
                     .count();
-                data_members == 3
+                data_ok == 3
+                    && info.vdevs.len() == 3
                     && info.status.state == ArrayState::Healthy
+                    && info.status.op(OpKind::Clear).is_none()
                     && info.status.op(OpKind::Rebuild).is_none()
             },
         )
-        .expect("status settles with 3 data members");
+        .expect("status settles with 3 healthy late-attached data members");
 
         assert_eq!(
             read_marker_flushed(Path::new(&daemon.vdev_paths[0]), MARK_OFF, MARK_LEN)

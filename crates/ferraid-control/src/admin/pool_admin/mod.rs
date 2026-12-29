@@ -20,9 +20,7 @@ mod remove;
 #[cfg(test)]
 mod tests;
 
-pub use grow::{
-    AddDisksOp, AddOptions, AddParityResyncKind, AddReport, ClearProgress, DataClearMode,
-};
+pub use grow::{AddDisksOp, AddOptions, AddParityResyncKind, AddReport, DataClearMode};
 #[cfg(any(test, feature = "test-utils"))]
 pub use grow::{add_data_disks_with_options, add_disks_with_options};
 #[cfg(any(test, feature = "test-utils"))]
@@ -288,33 +286,135 @@ pub(super) fn mark_all_parity_dirty(
 }
 
 /// Update every `state: ok` existing parity member's intent log when adding
-/// zero-filled (`--clear` / `--precleared`) data disk(s) expands `parity_cover`
-/// from `old_parity_cover` to `new_parity_cover` (`new_parity_cover >
-/// old_parity_cover`).
+/// `--precleared` data disk(s) exposes new non-`Clearing` coverage
+/// `[dirty_start_offset..dirty_end_offset)` while resizing total intent-log
+/// geometry from `old_intent_cover` to `new_intent_cover`
+/// (`new_intent_cover >= old_intent_cover`, `dirty_end_offset > dirty_start_offset`,
+/// `dirty_end_offset <= new_intent_cover`).
 ///
-/// Marks ONLY regions covering `[old_parity_cover..new_parity_cover)` dirty
-/// (preserving existing clean regions `[0..old_parity_cover / region_size)` and
-/// any pre-existing dirty bits). If an existing parity member's intent log is
+/// Keeping `new_intent_cover` distinct from `dirty_end_offset` handles adding a
+/// `--precleared` disk after an un-cleared larger `MemberState::Clearing` disk:
+/// `[dirty_start_offset..dirty_end_offset)` is marked dirty for boot recovery
+/// while any remaining `[dirty_end_offset..new_intent_cover)` tail stays clean
+/// for the still-`Clearing` disk's online `ParityTail` pass.
+///
+/// Preserves existing clean prefix regions `[0..dirty_start_offset / region_size)`
+/// and any pre-existing dirty bits. If an existing parity member's intent log is
 /// missing, corrupt, or fails geometry/epoch checks, falls back conservatively
-/// to ALL-DIRTY at `new_parity_cover`. Callers MUST run this BEFORE their
+/// to ALL-DIRTY at `new_intent_cover`. Callers MUST run this BEFORE their
 /// config commit.
 pub(super) fn mark_parity_tail_dirty(
     lp: &OfflinePool,
-    old_parity_cover: u64,
-    new_parity_cover: u64,
+    old_intent_cover: u64,
+    new_intent_cover: u64,
+    dirty_start_offset: u64,
+    dirty_end_offset: u64,
     override_intent_dir: Option<&Path>,
 ) -> Result<(usize, u64)> {
     ensure!(
-        new_parity_cover > old_parity_cover,
-        "mark_parity_tail_dirty requires expanded parity_cover ({new_parity_cover} > {old_parity_cover})"
+        new_intent_cover >= old_intent_cover
+            && dirty_end_offset > dirty_start_offset
+            && dirty_end_offset <= new_intent_cover,
+        "mark_parity_tail_dirty invalid bounds (intent {old_intent_cover}->{new_intent_cover}, \
+         dirty [{dirty_start_offset}..{dirty_end_offset}))"
     );
     let uuid = *lp.meta.array_guid.as_bytes();
     let pool_id = lp.meta.array_guid.to_hex();
     let region_size = lp.meta.region_size;
+    let old_region_count = old_intent_cover.div_ceil(region_size).max(1);
+    let new_region_count = new_intent_cover.div_ceil(region_size).max(1);
+    let tail_start_region = dirty_start_offset / region_size;
+    let tail_end_region = dirty_end_offset.div_ceil(region_size).min(new_region_count);
+    let tail_regions = tail_end_region.saturating_sub(tail_start_region);
+    let intent_dir = override_intent_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| lp.intent_log_dir.clone());
+
+    let mut updated = 0usize;
+    for m in lp.meta.members_of(MemberRole::Parity) {
+        if m.state != MemberState::Ok {
+            continue;
+        }
+        let old_iparams = intent_params_with_epoch(
+            uuid,
+            *m.part_uuid.as_bytes(),
+            region_size,
+            old_intent_cover,
+            m.parity_epoch(),
+        );
+        let new_iparams = intent_params_with_epoch(
+            uuid,
+            *m.part_uuid.as_bytes(),
+            region_size,
+            new_intent_cover,
+            m.parity_epoch(),
+        );
+        let idev = resolve_parity_intent_dev(
+            lp,
+            m,
+            &intent_dir,
+            &pool_id,
+            new_iparams.device_len_required(),
+        )?;
+
+        let existing = smol::block_on(open_parity_intent(idev.clone(), uuid, Some(&old_iparams)))
+            .with_context(|| format!("open existing intent log on {}", m.label()))?;
+        match existing {
+            None => {
+                smol::block_on(format_parity_intent(idev, &new_iparams)).with_context(|| {
+                    format!("recreate missing/stale intent log on {}", m.label())
+                })?;
+            }
+            Some(log) if new_region_count == old_region_count => {
+                smol::block_on(log.mark_dirty(tail_start_region..tail_end_region))
+                    .with_context(|| format!("mark tail region(s) dirty on {}", m.label()))?;
+            }
+            Some(log) => {
+                let mut dirty: Vec<u64> = log
+                    .dirty_regions()
+                    .into_iter()
+                    .filter(|&r| r < new_region_count)
+                    .collect();
+                dirty.extend(tail_start_region..tail_end_region);
+                drop(log);
+                smol::block_on(format_parity_intent_with_dirty(idev, &new_iparams, dirty))
+                    .with_context(|| {
+                        format!("expand intent log with tail dirty bits on {}", m.label())
+                    })?;
+            }
+        }
+        updated += 1;
+    }
+
+    Ok((updated, tail_regions))
+}
+
+/// Shared clean intent-log resize helper used by [`expand_parity_intent_clean`]
+/// and [`shrink_parity_intent_clean`].
+///
+/// When `new_region_count == old_region_count`, existing logs already have the
+/// exact right geometry and remain untouched (`Ok(0)`). Otherwise re-formats
+/// every `MemberState::Ok` parity intent log at `new_parity_cover` via
+/// `format_parity_intent_with_dirty`, preserving ONLY pre-existing dirty bits
+/// `< keep_limit` (leaving newly expanded tail regions clean so boot recovery
+/// never blocks). Missing/corrupt logs fall back conservatively to ALL-DIRTY.
+fn resize_parity_intent_clean(
+    lp: &OfflinePool,
+    old_parity_cover: u64,
+    new_parity_cover: u64,
+    override_intent_dir: Option<&Path>,
+    op_verb: &str,
+) -> Result<usize> {
+    let region_size = lp.meta.region_size;
     let old_region_count = old_parity_cover.div_ceil(region_size).max(1);
     let new_region_count = new_parity_cover.div_ceil(region_size).max(1);
-    let tail_start_region = old_parity_cover / region_size;
-    let tail_regions = new_region_count - tail_start_region;
+    if new_region_count == old_region_count {
+        return Ok(0);
+    }
+
+    let uuid = *lp.meta.array_guid.as_bytes();
+    let pool_id = lp.meta.array_guid.to_hex();
+    let keep_limit = old_region_count.min(new_region_count);
     let intent_dir = override_intent_dir
         .map(Path::to_path_buf)
         .unwrap_or_else(|| lp.intent_log_dir.clone());
@@ -338,13 +438,10 @@ pub(super) fn mark_parity_tail_dirty(
             new_parity_cover,
             m.parity_epoch(),
         );
-        let idev = resolve_parity_intent_dev(
-            lp,
-            m,
-            &intent_dir,
-            &pool_id,
-            new_iparams.device_len_required(),
-        )?;
+        let req_bytes = old_iparams
+            .device_len_required()
+            .max(new_iparams.device_len_required());
+        let idev = resolve_parity_intent_dev(lp, m, &intent_dir, &pool_id, req_bytes)?;
 
         let existing = smol::block_on(open_parity_intent(idev.clone(), uuid, Some(&old_iparams)))
             .with_context(|| format!("open existing intent log on {}", m.label()))?;
@@ -354,26 +451,71 @@ pub(super) fn mark_parity_tail_dirty(
                     format!("recreate missing/stale intent log on {}", m.label())
                 })?;
             }
-            Some(log) if new_region_count == old_region_count => {
-                smol::block_on(log.mark_dirty(tail_start_region..new_region_count))
-                    .with_context(|| format!("mark tail region(s) dirty on {}", m.label()))?;
-            }
             Some(log) => {
-                let mut dirty: Vec<u64> = log
+                let dirty: Vec<u64> = log
                     .dirty_regions()
                     .into_iter()
-                    .filter(|&r| r < new_region_count)
+                    .filter(|&r| r < keep_limit)
                     .collect();
-                dirty.extend(tail_start_region..new_region_count);
                 drop(log);
                 smol::block_on(format_parity_intent_with_dirty(idev, &new_iparams, dirty))
-                    .with_context(|| {
-                        format!("expand intent log with tail dirty bits on {}", m.label())
-                    })?;
+                    .with_context(|| format!("{op_verb} intent log cleanly on {}", m.label()))?;
             }
         }
         updated += 1;
     }
 
-    Ok((updated, tail_regions))
+    Ok(updated)
+}
+
+/// Cleanly expand every `MemberState::Ok` parity member's intent log when
+/// adding `MemberState::Clearing` data disk(s) grows `parity_cover` from
+/// `old_parity_cover` to `new_parity_cover` (`new_parity_cover > old_parity_cover`).
+///
+/// Preserves ONLY pre-existing dirty bits `< old_region_count`; newly added
+/// tail regions stay clean so boot `recover()` does not block (online
+/// `ClearJob::ParityTail` zeroes and flushes the tail before promoting any
+/// clearing disk). Callers MUST run this BEFORE their config commit.
+pub(super) fn expand_parity_intent_clean(
+    lp: &OfflinePool,
+    old_parity_cover: u64,
+    new_parity_cover: u64,
+    override_intent_dir: Option<&Path>,
+) -> Result<usize> {
+    ensure!(
+        new_parity_cover > old_parity_cover,
+        "expand_parity_intent_clean requires expanded parity_cover ({new_parity_cover} > {old_parity_cover})"
+    );
+    resize_parity_intent_clean(
+        lp,
+        old_parity_cover,
+        new_parity_cover,
+        override_intent_dir,
+        "expand",
+    )
+}
+
+/// Cleanly shrink every `MemberState::Ok` parity member's intent log when
+/// removing a `MemberState::Clearing` data disk shrinks `parity_cover` from
+/// `old_parity_cover` to `new_parity_cover` (`new_parity_cover < old_parity_cover`).
+///
+/// Preserves pre-existing dirty bits `< new_region_count` with zero resync.
+/// Callers MUST run this BEFORE their config commit.
+pub(super) fn shrink_parity_intent_clean(
+    lp: &OfflinePool,
+    old_parity_cover: u64,
+    new_parity_cover: u64,
+    override_intent_dir: Option<&Path>,
+) -> Result<usize> {
+    ensure!(
+        new_parity_cover < old_parity_cover,
+        "shrink_parity_intent_clean requires shrunk parity_cover ({new_parity_cover} < {old_parity_cover})"
+    );
+    resize_parity_intent_clean(
+        lp,
+        old_parity_cover,
+        new_parity_cover,
+        override_intent_dir,
+        "shrink",
+    )
 }
