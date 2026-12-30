@@ -263,12 +263,11 @@ impl CoordState {
         if self.boot.read_only_was_clean && dirty_regions == 0 {
             return None;
         }
-        let has_degraded_data = self.core.health().into_iter().any(|(d, h)| {
-            matches!(d, DiskRef::Data(_))
-                && matches!(
-                    h,
-                    DiskHealth::Failed | DiskHealth::Absent | DiskHealth::Rebuilding
-                )
+        let has_degraded_data = (0..self.core.layout().num_data()).any(|i| {
+            matches!(
+                self.core.disk_health(DiskRef::Data(i)),
+                Some(DiskHealth::Failed | DiskHealth::Absent | DiskHealth::Rebuilding)
+            )
         });
         has_degraded_data.then_some(PoolWarning::ReadOnlyDirtyDegraded { dirty_regions })
     }
@@ -309,7 +308,6 @@ impl CoordState {
     /// Construct a side-effect-free [`CoreSnapshot`] for `version`.
     fn build_snapshot(&self, version: u64) -> CoreSnapshot {
         let (doc, seqno) = self.config.current();
-        let health = self.core.health();
         let disk_metrics = self.core.disk_metrics();
         let telem_map = self.dev_telemetry.borrow();
         let rebuild_target = self.rebuild_target.borrow();
@@ -319,11 +317,7 @@ impl CoordState {
         let mut disk_telemetry = Vec::with_capacity(config_members.len());
 
         for m in config_members {
-            let h = health
-                .iter()
-                .find(|&&(d, _)| d == m.dref)
-                .map(|&(_, h)| h)
-                .unwrap_or(DiskHealth::Failed);
+            let h = self.core.disk_health(m.dref).unwrap_or(DiskHealth::Failed);
             let metrics = disk_metrics
                 .iter()
                 .find(|&&(d, _)| d == m.dref)

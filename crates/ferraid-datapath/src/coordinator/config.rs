@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use ferraid_core::blockdev::BlockDev;
+use ferraid_core::blockdev::{BlockDev, DevError};
 use ferraid_core::config_store::{
     ConfigMirror, ConfigStoreError, ConfigUpdateOutcome, FailedReplica, ReplicaId,
 };
@@ -35,7 +35,7 @@ use crate::disk::assemble::MirrorReplicaTag;
 use crate::io::uring_dev::UringDev;
 
 /// Format the error list of an aborted or in-doubt [`ConfigUpdateOutcome`].
-pub(super) fn format_config_errors(failed: &[(Option<FailedReplica>, ConfigStoreError)]) -> String {
+fn format_config_errors(failed: &[(Option<FailedReplica>, ConfigStoreError)]) -> String {
     if failed.is_empty() {
         return "unknown config store error".into();
     }
@@ -44,6 +44,165 @@ pub(super) fn format_config_errors(failed: &[(Option<FailedReplica>, ConfigStore
         .map(|(_, e)| e.to_string())
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+fn disk_tag_for<D: BlockDev>(
+    mirror: &ConfigMirror<D, MirrorReplicaTag>,
+    id: ReplicaId,
+) -> Option<PayloadPartUuid> {
+    match mirror.tag_for(id) {
+        Some(MirrorReplicaTag::Disk(g)) => Some(*g),
+        _ => None,
+    }
+}
+
+/// Outcome of applying [`ConfigUpdateOutcome`] replica-ejection rules to a
+/// [`ConfigMirror`].
+pub(super) enum MirrorOutcomeAction<T> {
+    /// At least one replica durably committed `seqno`; caller MUST NOT re-run
+    /// the edit closure.
+    Committed { seqno: u64, value: T },
+    /// Zero replicas wrote anything (`Aborted`), and at least one fatally
+    /// failed replica was ejected while `total_replicas() > 1`; caller should
+    /// retry the update on the surviving replicas.
+    Retry,
+}
+
+/// Replica fatally ejected during [`resolve_config_update_outcome`].
+pub(super) enum EjectedReplica<'a> {
+    Disk {
+        id: ReplicaId,
+        part_uuid: PayloadPartUuid,
+        err: &'a DevError,
+    },
+    Host {
+        path: &'a Path,
+        err: &'a ConfigStoreError,
+    },
+}
+
+fn try_eject_fatal<D: BlockDev>(
+    mirror: &mut ConfigMirror<D, MirrorReplicaTag>,
+    op_label: &str,
+    rep: Option<&FailedReplica>,
+    err: &ConfigStoreError,
+    on_ejected: &mut impl FnMut(&ConfigMirror<D, MirrorReplicaTag>, EjectedReplica<'_>),
+) -> Result<bool, String> {
+    match (rep, err) {
+        (
+            Some(FailedReplica {
+                id: id @ ReplicaId::Disk(_),
+                ..
+            }),
+            ConfigStoreError::Dev(e),
+        ) if e.is_fatal() => {
+            if mirror.total_replicas() <= 1 {
+                return Err(format!("{op_label} failed on last replica: {e}"));
+            }
+            let Some(part_uuid) = disk_tag_for(mirror, *id) else {
+                return Err(format!(
+                    "{op_label} failed on disk replica with unknown UUID"
+                ));
+            };
+            let _ = mirror.remove_replica_by_id(*id);
+            on_ejected(
+                mirror,
+                EjectedReplica::Disk {
+                    id: *id,
+                    part_uuid,
+                    err: e,
+                },
+            );
+            Ok(true)
+        }
+        (
+            Some(FailedReplica {
+                id: id @ ReplicaId::Host(_),
+                ..
+            }),
+            ConfigStoreError::Dev(e),
+        ) if e.is_fatal() => {
+            if mirror.total_replicas() <= 1 {
+                return Err(format!("{op_label} failed on last host replica: {err}"));
+            }
+            let path = host_path_or_unknown(mirror.remove_replica_by_id(*id));
+            on_ejected(mirror, EjectedReplica::Host { path: &path, err });
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Apply uniform [`ConfigUpdateOutcome`] failure-handling and replica-ejection
+/// rules to `mirror`, shared by runtime [`ConfigCommitGuard::commit`] and boot
+/// fencing (`boot::drive_boot_update`).
+///
+/// Invariants:
+/// - `Committed`: asserts `durable_replicas >= 1`, ejects fatally-failed disk
+///   and host replicas while `mirror.total_replicas() > 1`, and returns
+///   [`MirrorOutcomeAction::Committed`] so callers never re-run the edit.
+/// - `InDoubt`: ejects fatally-failed replicas while preserving the last
+///   surviving replica and ALWAYS returns `Err`.
+/// - `Aborted`: ejects fatally-failed disk and host replicas while
+///   `mirror.total_replicas() > 1` and returns [`MirrorOutcomeAction::Retry`];
+///   never drops the last surviving replica (`total_replicas() <= 1` returns
+///   `Err`).
+pub(super) fn resolve_config_update_outcome<D: BlockDev, T>(
+    mirror: &mut ConfigMirror<D, MirrorReplicaTag>,
+    op_label: &str,
+    outcome: ConfigUpdateOutcome<T>,
+    mut on_ejected: impl FnMut(&ConfigMirror<D, MirrorReplicaTag>, EjectedReplica<'_>),
+) -> Result<MirrorOutcomeAction<T>, String> {
+    match outcome {
+        ConfigUpdateOutcome::Committed {
+            seqno,
+            value,
+            durable_replicas,
+            failed,
+        } => {
+            debug_assert!(durable_replicas >= 1);
+            for (rep, err) in &failed {
+                if !matches!(
+                    try_eject_fatal(mirror, op_label, rep.as_ref(), err, &mut on_ejected),
+                    Ok(true)
+                ) {
+                    log::warn!(
+                        "{op_label} committed seqno {seqno} despite replica error ({err}); \
+                         continuing without re-running"
+                    );
+                }
+            }
+            Ok(MirrorOutcomeAction::Committed { seqno, value })
+        }
+        ConfigUpdateOutcome::InDoubt { seqno, failed } => {
+            for (rep, err) in &failed {
+                let _ = try_eject_fatal(mirror, op_label, rep.as_ref(), err, &mut on_ejected);
+            }
+            Err(format!(
+                "{op_label} in doubt at seqno {seqno} (zero durable replicas): {}",
+                format_config_errors(&failed)
+            ))
+        }
+        ConfigUpdateOutcome::Aborted { failed } => {
+            let mut ejected_any = false;
+            let mut first_other: Option<ConfigStoreError> = None;
+            for (rep, err) in failed {
+                if try_eject_fatal(mirror, op_label, rep.as_ref(), &err, &mut on_ejected)? {
+                    ejected_any = true;
+                } else if first_other.is_none() {
+                    first_other = Some(err);
+                }
+            }
+            if ejected_any {
+                Ok(MirrorOutcomeAction::Retry)
+            } else {
+                Err(match first_other {
+                    Some(err) => format!("{op_label} failed: {err}"),
+                    None => format!("{op_label} failed"),
+                })
+            }
+        }
+    }
 }
 
 /// Coordinator-supplied side-effect hooks for [`ConfigCommitGuard::commit`].
@@ -264,24 +423,6 @@ impl<D: BlockDev> ConfigCommitGuard<'_, D> {
         self.sync_snapshot();
     }
 
-    fn drop_replica(&mut self, drop_id: ReplicaId) -> Option<MirrorReplicaTag> {
-        let removed = self.mirror_mut().remove_replica_by_id(drop_id);
-        self.sync_snapshot();
-        removed
-    }
-
-    fn record_failed_host(
-        &mut self,
-        id: ReplicaId,
-        err: &ConfigStoreError,
-        hooks: &mut impl CommitHooks,
-    ) {
-        let failed_path = host_path_or_unknown(self.drop_replica(id));
-        let detail = err.to_string();
-        self.mgr.record_degraded_host(&failed_path, &detail);
-        hooks.on_host_degraded(&failed_path, &detail);
-    }
-
     /// Append a disk metadata partition replica while preserving every
     /// surviving replica's cached A/B slot state. Any existing replica matching
     /// `part_uuid` or `meta_part_uuid` is replaced in place.
@@ -320,56 +461,9 @@ impl<D: BlockDev> ConfigCommitGuard<'_, D> {
         });
     }
 
-    fn disk_tag_for(&mut self, id: ReplicaId) -> Option<PayloadPartUuid> {
-        match self.mirror_mut().tag_for(id) {
-            Some(MirrorReplicaTag::Disk(g)) => Some(*g),
-            _ => None,
-        }
-    }
-
-    /// Process every replica failure reported alongside a `Committed` or
-    /// `InDoubt` outcome: eject fatally-failed disk replicas (`on_disk_fatal` +
-    /// `drop_replica`) and degrade a failed host replica while at least one
-    /// replica remains.
-    fn apply_commit_failures(
-        &mut self,
-        doc: &ArrayMeta,
-        failed: &[(Option<FailedReplica>, ConfigStoreError)],
-        hooks: &mut impl CommitHooks,
-    ) {
-        for (rep, err) in failed {
-            match (rep, err) {
-                (
-                    Some(FailedReplica {
-                        id: id @ ReplicaId::Disk(_),
-                        ..
-                    }),
-                    ConfigStoreError::Dev(e),
-                ) if e.is_fatal() => {
-                    if self.mirror_mut().total_replicas() > 1
-                        && let Some(dead_pu) = self.disk_tag_for(*id)
-                    {
-                        hooks.on_disk_fatal(doc, dead_pu);
-                        self.drop_replica(*id);
-                    }
-                }
-                (
-                    Some(FailedReplica {
-                        id: id @ ReplicaId::Host(_),
-                        ..
-                    }),
-                    ConfigStoreError::Dev(e),
-                ) if e.is_fatal() && self.mirror_mut().total_replicas() > 1 => {
-                    self.record_failed_host(*id, err, hooks);
-                }
-                _ => {}
-            }
-        }
-    }
-
     /// Execute `edit` against the locked [`ConfigMirror`], pruning unhealthy
-    /// disk replicas before Phase 1 and ejecting any replica whose fatal I/O
-    /// failure aborts Phase 1 while at least one config replica survives.
+    /// disk replicas before writing and ejecting any replica whose fatal I/O
+    /// failure aborts the write while at least one config replica survives.
     pub(super) async fn commit(
         &mut self,
         hooks: &mut impl CommitHooks,
@@ -400,11 +494,15 @@ impl<D: BlockDev> ConfigCommitGuard<'_, D> {
                 commit_mirror_doc(self.mirror_mut(), doorbell.as_ref(), |m| edit(m)).await;
             let us = t0.elapsed().as_micros() as u64;
 
+            let mirror = self
+                .state
+                .as_mut()
+                .expect("ConfigCommitGuard state live until drop");
             let failed_disk_pu = outcome.failed().iter().find_map(|(rep, _)| match rep {
                 Some(FailedReplica {
                     id: id @ ReplicaId::Disk(_),
                     ..
-                }) => self.disk_tag_for(*id),
+                }) => disk_tag_for(mirror, *id),
                 _ => None,
             });
             hooks.on_timing(
@@ -414,84 +512,32 @@ impl<D: BlockDev> ConfigCommitGuard<'_, D> {
                 failed_disk_pu.map(PayloadPartUuid::as_guid),
             );
 
-            match outcome {
-                ConfigUpdateOutcome::Committed {
-                    seqno,
-                    value: (),
-                    durable_replicas,
-                    failed,
-                } => {
-                    debug_assert!(durable_replicas >= 1);
-                    let committed = self.mirror_mut().current();
-                    self.apply_commit_failures(&committed, &failed, hooks);
-                    self.mgr.refresh_doc_seqno(committed.clone(), seqno);
+            let mgr = self.mgr;
+            match resolve_config_update_outcome(
+                mirror,
+                "config commit",
+                outcome,
+                |mirror, ejected| {
+                    mgr.sync_snapshot(mirror);
+                    match ejected {
+                        EjectedReplica::Disk { part_uuid, .. } => {
+                            hooks.on_disk_fatal(&mirror.current(), part_uuid);
+                        }
+                        EjectedReplica::Host { path, err } => {
+                            let detail = err.to_string();
+                            mgr.record_degraded_host(path, &detail);
+                            hooks.on_host_degraded(path, &detail);
+                        }
+                    }
+                },
+            )? {
+                MirrorOutcomeAction::Committed { seqno, value: () } => {
+                    let committed = mirror.current();
+                    mgr.refresh_doc_seqno(committed.clone(), seqno);
                     hooks.on_committed(&committed, seqno);
                     return Ok(seqno);
                 }
-                ConfigUpdateOutcome::InDoubt { seqno, failed } => {
-                    self.apply_commit_failures(&doc_before, &failed, hooks);
-                    return Err(format!(
-                        "config commit in doubt at seqno {seqno} (zero durable replicas): {}",
-                        format_config_errors(&failed)
-                    ));
-                }
-                ConfigUpdateOutcome::Aborted { failed } => {
-                    let mut ejected_any = false;
-                    let mut first_other: Option<ConfigStoreError> = None;
-                    for (rep, err) in failed {
-                        match (rep, &err) {
-                            (
-                                Some(FailedReplica {
-                                    id: id @ ReplicaId::Disk(_),
-                                    ..
-                                }),
-                                ConfigStoreError::Dev(e),
-                            ) if e.is_fatal() => {
-                                if self.mirror_mut().total_replicas() > 1 {
-                                    if let Some(dead_pu) = self.disk_tag_for(id) {
-                                        hooks.on_disk_fatal(&doc_before, dead_pu);
-                                        self.drop_replica(id);
-                                        ejected_any = true;
-                                        continue;
-                                    }
-                                    return Err(
-                                        "config commit failed on disk replica with unknown UUID"
-                                            .into(),
-                                    );
-                                }
-                                return Err(format!("config commit failed on last replica: {e}"));
-                            }
-                            (
-                                Some(FailedReplica {
-                                    id: id @ ReplicaId::Host(_),
-                                    ..
-                                }),
-                                ConfigStoreError::Dev(e),
-                            ) if e.is_fatal() => {
-                                if self.mirror_mut().total_replicas() > 1 {
-                                    self.record_failed_host(id, &err, hooks);
-                                    ejected_any = true;
-                                    continue;
-                                }
-                                return Err(format!(
-                                    "config commit failed on last host replica: {err}"
-                                ));
-                            }
-                            _ => {
-                                if first_other.is_none() {
-                                    first_other = Some(err);
-                                }
-                            }
-                        }
-                    }
-                    if ejected_any {
-                        continue;
-                    }
-                    return Err(match first_other {
-                        Some(err) => format!("config commit failed: {err}"),
-                        None => "config commit failed".into(),
-                    });
-                }
+                MirrorOutcomeAction::Retry => continue,
             }
         }
     }

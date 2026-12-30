@@ -72,18 +72,18 @@ fn make_backing_sqe(op: u32, off: u64, bytes: u32, buf_addr: *mut u8) -> Option<
 }
 
 async fn pt_handle_io(q: &UblkQueue<'_>, tag: u16, io_slice: &mut [u8]) -> i32 {
-    let iod = q.get_iod(tag);
-    let op = iod.op_flags & 0xff;
-    let off = iod.start_sector << 9;
-    let bytes = iod.nr_sectors << 9;
+    let (op, off, bytes) = super::decode_ublk_iod(q.get_iod(tag));
 
-    if bytes as usize > io_slice.len() {
+    if bytes > io_slice.len() as u64 {
         return -libc::EINVAL;
     }
+    let Ok(bytes_u32) = u32::try_from(bytes) else {
+        return -libc::EINVAL;
+    };
 
     // Bounded retry on EAGAIN, mirroring the libublk loop target.
     for _ in 0..4 {
-        let Some(sqe) = make_backing_sqe(op, off, bytes, io_slice.as_mut_ptr()) else {
+        let Some(sqe) = make_backing_sqe(op, off, bytes_u32, io_slice.as_mut_ptr()) else {
             log::warn!("unsupported ublk op: {}", op);
             return -libc::EINVAL;
         };
@@ -218,6 +218,7 @@ impl PassthroughDevice {
             thread
                 .join()
                 .map_err(|_| anyhow::anyhow!("passthrough thread panicked"))?;
+            // Best-effort retry if the thread's pre-drop delete failed transiently (harmless -ENODEV otherwise).
             let _ = super::del_dev_async_with_fallback(&ctrl, self.dev_id);
         }
         Ok(())

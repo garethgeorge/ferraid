@@ -33,7 +33,10 @@ use ferraid_proto::telemetry::IoClass;
 
 use super::BootContext;
 use super::MemberRuntime;
-use super::config::{ConfigManager, format_config_errors, host_path_or_unknown};
+use super::config::{
+    ConfigManager, EjectedReplica, MirrorOutcomeAction, host_path_or_unknown,
+    resolve_config_update_outcome,
+};
 use super::mailbox::{
     CoordHandle, CoordMsg, DoorbellChannel, EventfdDoorbell, LateAttachReceiver, wake_doorbell,
 };
@@ -486,19 +489,17 @@ pub(super) fn generate_boot_id() -> Result<u64> {
     Ok(if id == 0 { 1 } else { id })
 }
 
-fn drop_degraded_boot_host(
-    mirror: &mut ConfigMirror<UringDev, MirrorReplicaTag>,
+fn record_degraded_boot_host(
     boot_degraded_host: &mut Option<String>,
-    id: ReplicaId,
+    path: &std::path::Path,
     op_label: &str,
     err: &dyn std::fmt::Display,
+    remaining: usize,
 ) {
-    let path = host_path_or_unknown(mirror.remove_replica_by_id(id));
     log::warn!(
         "dropping unreachable/failed config host replica {} during {op_label} ({err}); \
-         continuing with {} active replica(s)",
+         continuing with {remaining} active replica(s)",
         path.display(),
-        mirror.total_replicas()
     );
     if boot_degraded_host.is_none() {
         *boot_degraded_host = Some(format!("{}: {err}", path.display()));
@@ -542,22 +543,22 @@ where
                 }),
                 ConfigStoreError::Dev(e),
             )) if mirror.total_replicas() > 1 => {
-                drop_degraded_boot_host(&mut mirror, boot_degraded_host, id, op_label, &e);
+                let path = host_path_or_unknown(mirror.remove_replica_by_id(id));
+                record_degraded_boot_host(
+                    boot_degraded_host,
+                    &path,
+                    op_label,
+                    &e,
+                    mirror.total_replicas(),
+                );
             }
             Err((_, err)) => anyhow::bail!("{op_label}: {err}"),
         }
     }
 }
 
-/// Drive a boot-time [`ConfigMirror`] update (`ConfigUpdateOutcome`)
-/// on `exe` + `reactor`:
-/// - `Committed`: requires `durable_replicas >= 1`, degrades a failed host
-///   replica and drops fatally-failed disk replicas while `total_replicas > 1`,
-///   and returns `Ok` without re-running the edit.
-/// - `InDoubt`: zero replicas completed `flush()` — ALWAYS returns `Err` so
-///   degraded R/W boot never proceeds without a durable `parity_epoch` fence.
-/// - `Aborted`: drops a failed host replica on `Dev(_)` errors while
-///   `total_replicas > 1` and retries; bails on any other failure.
+/// Drive a boot-time [`ConfigMirror`] update (`ConfigUpdateOutcome`) on
+/// `exe` + `reactor` using [`resolve_config_update_outcome`].
 #[allow(clippy::too_many_arguments)]
 fn drive_boot_update<T, F, Fut>(
     exe: &Rc<smol::LocalExecutor<'static>>,
@@ -583,97 +584,29 @@ where
         let (m, outcome) =
             drive_to_completion_with_doorbell(exe, reactor, channel, doorbell_buf, run_op(mirror))?;
         mirror = m;
-        match outcome {
-            ConfigUpdateOutcome::Committed {
-                seqno,
-                value,
-                durable_replicas,
-                failed,
-            } => {
-                debug_assert!(durable_replicas >= 1);
-                for (rep, err) in failed {
-                    match (rep, &err) {
-                        (
-                            Some(FailedReplica {
-                                id: id @ ReplicaId::Host(_),
-                                ..
-                            }),
-                            ConfigStoreError::Dev(e),
-                        ) if mirror.total_replicas() > 1 => {
-                            drop_degraded_boot_host(
-                                &mut mirror,
-                                boot_degraded_host,
-                                id,
-                                op_label,
-                                e,
-                            );
-                        }
-                        (
-                            Some(FailedReplica {
-                                id: id @ ReplicaId::Disk(_),
-                                ..
-                            }),
-                            ConfigStoreError::Dev(e),
-                        ) if e.is_fatal() && mirror.total_replicas() > 1 => {
-                            let _ = mirror.remove_replica_by_id(id);
-                            log::warn!(
-                                "{op_label} committed seqno {seqno}; dropped fatally failed disk \
-                                 config replica {id:?} ({e}), {} active replica(s) remaining",
-                                mirror.total_replicas()
-                            );
-                        }
-                        _ => {
-                            log::warn!(
-                                "{op_label} committed seqno {seqno} despite replica error ({err}); \
-                                 continuing without re-running"
-                            );
-                        }
-                    }
+        match resolve_config_update_outcome(&mut mirror, op_label, outcome, |mirror, ejected| {
+            match ejected {
+                EjectedReplica::Disk { id, err, .. } => {
+                    log::warn!(
+                        "{op_label}: dropped fatally failed disk config replica {id:?} ({err}), \
+                         {} active replica(s) remaining",
+                        mirror.total_replicas()
+                    );
                 }
-                return Ok((mirror, value));
-            }
-            ConfigUpdateOutcome::InDoubt { seqno, failed } => {
-                anyhow::bail!(
-                    "{op_label}: commit in doubt at seqno {seqno} (zero durable replicas): {}",
-                    format_config_errors(&failed)
-                );
-            }
-            ConfigUpdateOutcome::Aborted { failed } => {
-                let mut ejected_any = false;
-                let mut first_other: Option<ConfigStoreError> = None;
-                for (rep, err) in failed {
-                    match (rep, &err) {
-                        (
-                            Some(FailedReplica {
-                                id: id @ ReplicaId::Host(_),
-                                ..
-                            }),
-                            ConfigStoreError::Dev(e),
-                        ) if mirror.total_replicas() > 1 => {
-                            drop_degraded_boot_host(
-                                &mut mirror,
-                                boot_degraded_host,
-                                id,
-                                op_label,
-                                e,
-                            );
-                            ejected_any = true;
-                        }
-                        _ => {
-                            if first_other.is_none() {
-                                first_other = Some(err);
-                            }
-                        }
-                    }
-                }
-                if ejected_any {
-                    continue;
-                }
-                match first_other {
-                    Some(err) => anyhow::bail!("{op_label}: {err}"),
-                    None => anyhow::bail!("{op_label}"),
+                EjectedReplica::Host { path, err } => {
+                    record_degraded_boot_host(
+                        boot_degraded_host,
+                        path,
+                        op_label,
+                        err,
+                        mirror.total_replicas(),
+                    );
                 }
             }
+        }) {
+            Ok(MirrorOutcomeAction::Committed { value, .. }) => return Ok((mirror, value)),
+            Ok(MirrorOutcomeAction::Retry) => continue,
+            Err(msg) => anyhow::bail!("{msg}"),
         }
     }
 }
@@ -752,7 +685,7 @@ fn fence_absent_parity_at_boot(
         doorbell_buf,
         mirror,
         boot_degraded_host,
-        "pre-write boot config commit failed",
+        "pre-write boot config commit",
         |mut mirror| {
             let fence_guids = absent_active_parity.clone();
             async move {
@@ -789,6 +722,62 @@ fn fence_absent_parity_at_boot(
         meta: Some(meta),
         seqno: Some(seqno),
     })
+}
+
+/// Policy controlling how [`open_or_format_intent_dev`] handles missing or
+/// mismatched parity intent logs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum IntentOpenMode {
+    /// Strictly read-only: open an existing matching log or return `Ok(None)`
+    /// with zero writes.
+    ReadOnly,
+    /// Open an existing matching log if present, otherwise format a fresh
+    /// all-dirty log at `expected`.
+    OpenOrFormat,
+    /// Always format a fresh all-dirty log at `expected` (skipping open).
+    FormatFresh,
+}
+
+/// Open and/or format a metered parity [`IntentLog`] over an already-sliced
+/// `UringDev` window according to `mode`, shared by boot intent opening and
+/// online parity replacement.
+pub(super) async fn open_or_format_intent_dev(
+    dev: UringDev,
+    telem: Arc<AtomicDiskTelemetry>,
+    uuid: [u8; 16],
+    expected: &IntentParams,
+    label: &str,
+    mode: IntentOpenMode,
+) -> Result<Option<IntentLog<Dev>>> {
+    let mk_dev =
+        || MeteredUringDev::with_telemetry(dev.clone(), Arc::clone(&telem), IoClass::Intent);
+    if matches!(
+        mode,
+        IntentOpenMode::ReadOnly | IntentOpenMode::OpenOrFormat
+    ) {
+        if let Some(log) = open_parity_intent(mk_dev(), uuid, Some(expected))
+            .await
+            .with_context(|| format!("open {label}"))?
+        {
+            return Ok(Some(log));
+        }
+        if mode == IntentOpenMode::ReadOnly {
+            log::warn!(
+                "intent log ({label}): missing/stale (expected parity_epoch={}) on read-only \
+                 boot; holding parity failed without modifying backing",
+                expected.parity_epoch()
+            );
+            return Ok(None);
+        }
+        log::warn!(
+            "intent log ({label}): recreating all-dirty at parity_epoch={}",
+            expected.parity_epoch()
+        );
+    }
+    let log = format_parity_intent(mk_dev(), expected)
+        .await
+        .with_context(|| format!("format {label}"))?;
+    Ok(Some(log))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -836,50 +825,6 @@ fn open_boot_parity_intents(
         target: Option<ParityIntentTarget>,
         skip_reason: Option<ParitySkipReason>,
         is_ok_parity: bool,
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn open_or_init_intent_dev(
-        dev: UringDev,
-        telem: Arc<AtomicDiskTelemetry>,
-        uuid: [u8; 16],
-        expected: &IntentParams,
-        name: &str,
-        read_only: bool,
-        is_ok_parity: bool,
-        ro_clean: &mut bool,
-    ) -> Result<Option<IntentLog<Dev>>> {
-        let mk_dev =
-            || MeteredUringDev::with_telemetry(dev.clone(), Arc::clone(&telem), IoClass::Intent);
-        match open_parity_intent(mk_dev(), uuid, Some(expected)).await? {
-            Some(log) => {
-                if is_ok_parity && (!log.was_clean_shutdown() || !log.dirty_regions().is_empty()) {
-                    *ro_clean = false;
-                }
-                Ok(Some(log))
-            }
-            None if read_only => {
-                log::warn!(
-                    "read-only boot: parity member {name} has missing/stale intent log \
-                     (expected parity_epoch={}); holding parity failed without modifying backing",
-                    expected.parity_epoch()
-                );
-                if is_ok_parity {
-                    *ro_clean = false;
-                }
-                Ok(None)
-            }
-            None => {
-                log::warn!(
-                    "parity member {name}: recreating intent log all-dirty at parity_epoch={}",
-                    expected.parity_epoch()
-                );
-                let log = format_parity_intent(mk_dev(), expected)
-                    .await
-                    .with_context(|| format!("recreate intent log {name}"))?;
-                Ok(Some(log))
-            }
-        }
     }
 
     let uuid = *array_guid.as_bytes();
@@ -999,17 +944,27 @@ fn open_boot_parity_intents(
                     (idev, IntentLocation::External)
                 }
             };
-            let log = open_or_init_intent_dev(
+            let mode = if read_only {
+                IntentOpenMode::ReadOnly
+            } else {
+                IntentOpenMode::OpenOrFormat
+            };
+            let log = open_or_format_intent_dev(
                 intent_dev,
                 plan.telem,
                 uuid,
                 &plan.expected,
                 &plan.name,
-                read_only,
-                plan.is_ok_parity,
-                &mut ro_clean,
+                mode,
             )
             .await?;
+            if plan.is_ok_parity
+                && log
+                    .as_ref()
+                    .is_none_or(|l| !l.was_clean_shutdown() || !l.dirty_regions().is_empty())
+            {
+                ro_clean = false;
+            }
             intents.push(log);
             locations.push(Some(loc));
         }
@@ -1336,34 +1291,20 @@ pub(super) fn assemble_core(
         }
     }
 
-    let has_parity_witness = core
-        .health()
-        .into_iter()
-        .any(|(d, h)| matches!(d, DiskRef::Parity(_)) && h == DiskHealth::Healthy);
+    let has_parity_witness = (0..assembly.parity.len())
+        .any(|j| core.disk_health(DiskRef::Parity(j as u32)) == Some(DiskHealth::Healthy));
     let boot_dirty_regions: Option<Vec<u64>> =
         has_parity_witness.then(|| core.healthy_dirty_region_union().ones().collect());
 
     let region_size = layout.region_size();
     let parity_cover = core.parity_cover();
     let existing_cover = core.existing_data_cover();
-    let (data_clearing, parity_syncing): (Vec<bool>, Vec<bool>) = {
-        let health = core.health();
-        let dc = (0..assembly.data.len())
-            .map(|i| {
-                health
-                    .iter()
-                    .any(|&(d, h)| d == DiskRef::Data(i as u32) && h == DiskHealth::Clearing)
-            })
-            .collect();
-        let pr = (0..assembly.parity.len())
-            .map(|j| {
-                health
-                    .iter()
-                    .any(|&(d, h)| d == DiskRef::Parity(j as u32) && h == DiskHealth::Syncing)
-            })
-            .collect();
-        (dc, pr)
-    };
+    let data_clearing: Vec<bool> = (0..assembly.data.len())
+        .map(|i| core.disk_health(DiskRef::Data(i as u32)) == Some(DiskHealth::Clearing))
+        .collect();
+    let parity_syncing: Vec<bool> = (0..assembly.parity.len())
+        .map(|j| core.disk_health(DiskRef::Parity(j as u32)) == Some(DiskHealth::Syncing))
+        .collect();
     let vdevs: Vec<VdevSpec> = assembly
         .data
         .iter()
@@ -1663,54 +1604,54 @@ fn resolve_boot_checkpoints_loaded(
                     if resume_rebuild.is_some() {
                         continue;
                     }
-                    if let Some(cand) = resume_candidates
+                    let matched = if let Some(cand) = resume_candidates
                         .iter()
                         .find(|c| c.part_uuid == Some(entry.new_part_uuid.as_guid()))
+                    {
+                        Some((
+                            entry.new_part_uuid,
+                            entry.new_meta_part_uuid,
+                            false,
+                            cand.spare_path.clone(),
+                        ))
+                    } else if entry.old_part_uuid == entry.new_part_uuid {
+                        let target_md = match dref {
+                            DiskRef::Data(i) => data.get(i as usize),
+                            DiskRef::Parity(j) => parity.get(j as usize),
+                        };
+                        target_md
+                            .filter(|md| md.dev.is_some() && !md.path.as_os_str().is_empty())
+                            .map(|md| {
+                                (
+                                    old_m.part_uuid,
+                                    entry.new_meta_part_uuid.or(old_m.meta_part_uuid),
+                                    true,
+                                    md.path.clone(),
+                                )
+                            })
+                    } else {
+                        None
+                    };
+                    if let Some((
+                        expected_payload_uuid,
+                        expected_meta_uuid,
+                        self_replace,
+                        spare_path,
+                    )) = matched
                     {
                         resume_rebuild = Some(MatchedResumeSpare {
                             member_label: old_label,
                             dref,
                             role: old_m.role(),
                             old_guid: old_m.part_uuid.as_guid(),
-                            expected_payload_uuid: entry.new_part_uuid,
-                            expected_meta_uuid: entry.new_meta_part_uuid,
+                            expected_payload_uuid,
+                            expected_meta_uuid,
                             cursor_bytes,
                             recompute_regions,
                             new_intent_part_uuid: entry.new_intent_part_uuid,
-                            self_replace: false,
-                            spare_path: cand.spare_path.clone(),
+                            self_replace,
+                            spare_path,
                         });
-                    } else if entry.old_part_uuid == entry.new_part_uuid {
-                        let target_md = match dref {
-                            DiskRef::Data(i) => data.get(i as usize),
-                            DiskRef::Parity(j) => parity.get(j as usize),
-                        };
-                        if let Some(md) = target_md
-                            && md.dev.is_some()
-                            && !md.path.as_os_str().is_empty()
-                        {
-                            resume_rebuild = Some(MatchedResumeSpare {
-                                member_label: old_label,
-                                dref,
-                                role: old_m.role(),
-                                old_guid: old_m.part_uuid.as_guid(),
-                                expected_payload_uuid: old_m.part_uuid,
-                                expected_meta_uuid: entry
-                                    .new_meta_part_uuid
-                                    .or(old_m.meta_part_uuid),
-                                cursor_bytes,
-                                recompute_regions,
-                                new_intent_part_uuid: entry.new_intent_part_uuid,
-                                self_replace: true,
-                                spare_path: md.path.clone(),
-                            });
-                        } else {
-                            log::warn!(
-                                "spare device for interrupted rebuild of '{}' is not currently present; leaving member failed and retaining {}",
-                                old_label,
-                                cp_path.display()
-                            );
-                        }
                     } else {
                         log::warn!(
                             "spare device for interrupted rebuild of '{}' is not currently present; leaving member failed and retaining {}",
@@ -2176,7 +2117,46 @@ mod tests {
         .unwrap()
         .unwrap();
 
-        // 1. Aborted with host Dev error drops h0 and succeeds on retry.
+        let dev_err = |index, id, errno, transient| {
+            (
+                Some(FailedReplica { index, id }),
+                ConfigStoreError::Dev(ferraid_core::blockdev::DevError::Io { errno, transient }),
+            )
+        };
+
+        // 0. Transient host error on Committed/Aborted keeps all replicas intact.
+        let mut mirror = mirror;
+        assert!(matches!(
+            resolve_config_update_outcome(
+                &mut mirror,
+                "transient-committed",
+                ConfigUpdateOutcome::Committed {
+                    seqno: 1,
+                    value: 11u32,
+                    durable_replicas: 2,
+                    failed: vec![dev_err(1, ReplicaId::Host(0), libc::EAGAIN, true)],
+                },
+                |_, _| panic!("transient error must not eject"),
+            ),
+            Ok(MirrorOutcomeAction::Committed {
+                seqno: 1,
+                value: 11
+            })
+        ));
+        assert!(
+            resolve_config_update_outcome::<UringDev, u32>(
+                &mut mirror,
+                "transient-aborted",
+                ConfigUpdateOutcome::Aborted {
+                    failed: vec![dev_err(1, ReplicaId::Host(0), libc::EAGAIN, true)],
+                },
+                |_, _| panic!("transient error must not eject"),
+            )
+            .is_err()
+        );
+        assert_eq!(mirror.total_replicas(), 3);
+
+        // 1. Aborted with fatal host Dev error drops h0 and succeeds on retry.
         let mut degraded: Option<String> = None;
         let mut attempts = 0usize;
         let (mirror, val) = drive_boot_update(
@@ -2339,6 +2319,68 @@ mod tests {
             panic!("expected fatal-op error");
         };
         assert!(err.to_string().contains("fatal-op"));
+
+        // 5. Aborted with fatal disk + transient host ejects only the dead disk and retries.
+        let (d0_dev3, h0_dev3) = (open_u(&d0_cfg), open_u(&h0_cfg));
+        let (mirror3, _) = drive_to_completion_with_doorbell(
+            &exe,
+            &reactor,
+            &channel,
+            &mut doorbell_buf,
+            async move {
+                ConfigMirror::assemble_tagged(
+                    vec![
+                        (
+                            d0_dev3,
+                            ReplicaId::Disk(d0_mu),
+                            MirrorReplicaTag::Disk(d0_pu),
+                        ),
+                        (h0_dev3, ReplicaId::Host(0), MirrorReplicaTag::Host(h0_cfg)),
+                    ],
+                    Some(&array_guid),
+                )
+                .await
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let mut degraded3: Option<String> = None;
+        let mut disk_attempts = 0usize;
+        let (mirror3, val3) = drive_boot_update::<u32, _, _>(
+            &exe,
+            &reactor,
+            &channel,
+            &mut doorbell_buf,
+            mirror3,
+            &mut degraded3,
+            "disk-eject-aborted",
+            move |m| {
+                disk_attempts += 1;
+                let a = disk_attempts;
+                async move {
+                    let out = if a == 1 {
+                        ConfigUpdateOutcome::Aborted {
+                            failed: vec![
+                                dev_err(0, ReplicaId::Disk(d0_mu), libc::EIO, false),
+                                dev_err(1, ReplicaId::Host(0), libc::EAGAIN, true),
+                            ],
+                        }
+                    } else {
+                        ConfigUpdateOutcome::Committed {
+                            seqno: 3,
+                            value: 99,
+                            durable_replicas: 1,
+                            failed: Vec::new(),
+                        }
+                    };
+                    (m, out)
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(val3, 99);
+        assert!(degraded3.is_none());
+        assert_eq!((mirror3.total_replicas(), mirror3.host_count()), (1, 1));
         reactor.cancel_and_drain();
     }
 

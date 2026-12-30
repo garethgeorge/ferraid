@@ -37,17 +37,11 @@ use ferraid_proto::status::{EventKind, JobOutcome, JobTerminalState, LiveJobSnap
 use super::CoordState;
 use super::boot::SyncParityTargetPlan;
 use super::jobs::{
-    CheckpointAction, CheckpointCadence, StepJobOutcome, drive_step_job_with_hook,
-    resolve_extra_replica,
+    CheckpointAction, CheckpointCadence, StepJobOutcome, TargetResolution,
+    drive_step_job_with_hook, reconcile_target_transitions, resolve_extra_replica,
+    resolve_multi_target_terminal,
 };
 use crate::disk::checkpoints::checkpoints_path;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TargetResolution {
-    Active,
-    Promoted,
-    Failed,
-}
 
 struct SyncParityJob {
     state: Rc<CoordState>,
@@ -261,26 +255,14 @@ impl SyncParityJob {
     /// Reconcile any target parity that has transitioned out of `Syncing`
     /// (either promoted to `Healthy` or fatally marked `Failed`).
     async fn reconcile_target_transitions(&self) {
-        let health = self.state.core.health();
-        for idx in 0..self.targets.len() {
-            if self.resolutions.borrow()[idx] != TargetResolution::Active {
-                continue;
-            }
-            let dref = self.targets[idx].dref;
-            let h = health
-                .iter()
-                .find(|&&(d, _)| d == dref)
-                .map(|&(_, h)| h)
-                .unwrap_or(DiskHealth::Failed);
-            match h {
-                DiskHealth::Healthy => self.promote_target(idx).await,
-                DiskHealth::Failed | DiskHealth::Absent => self.persist_failed_target(idx).await,
-                DiskHealth::Syncing
-                | DiskHealth::Rebuilding
-                | DiskHealth::Clearing
-                | DiskHealth::ClearingFailed => {}
-            }
-        }
+        reconcile_target_transitions(
+            |dref| self.state.core.disk_health(dref),
+            self.targets.iter().map(|t| t.dref),
+            &self.resolutions,
+            |idx| self.promote_target(idx),
+            |idx| self.persist_failed_target(idx),
+        )
+        .await;
     }
 
     async fn write_active_checkpoints(
@@ -460,31 +442,12 @@ impl SyncParityJob {
         let (report, terminal) = match outcome {
             StepJobOutcome::Done(report) => {
                 self.reconcile_target_transitions().await;
-                let failed_labels: Vec<String> = self
-                    .targets
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| self.resolutions.borrow()[*i] == TargetResolution::Failed)
-                    .map(|(_, t)| t.label.clone())
-                    .collect();
-                let commit_errs = self.commit_errors.borrow().clone();
-                let terminal = if !commit_errs.is_empty() {
-                    JobTerminalState::Failed {
-                        message: format!(
-                            "parity sync completed but promotion failed: {}",
-                            commit_errs.join("; ")
-                        ),
-                    }
-                } else if !failed_labels.is_empty() {
-                    JobTerminalState::Failed {
-                        message: format!(
-                            "parity sync completed for surviving parity; failed on {}",
-                            failed_labels.join(", ")
-                        ),
-                    }
-                } else {
-                    JobTerminalState::Succeeded
-                };
+                let terminal = resolve_multi_target_terminal(
+                    "parity sync",
+                    self.targets.iter().map(|t| t.label.as_str()),
+                    &self.resolutions.borrow(),
+                    &self.commit_errors.borrow(),
+                );
                 (report, terminal)
             }
             StepJobOutcome::Interrupted(last) => {
@@ -543,15 +506,11 @@ impl CoordState {
         if queued.is_empty() {
             return;
         }
-        let health = self.core.health();
         let (doc, _) = self.config.current();
         let active: Vec<SyncParityTargetPlan> = queued
             .into_iter()
             .filter_map(|mut t| {
-                let live_syncing = health
-                    .iter()
-                    .find(|&&(d, _)| d == t.dref)
-                    .is_some_and(|&(_, h)| h == DiskHealth::Syncing);
+                let live_syncing = self.core.disk_health(t.dref) == Some(DiskHealth::Syncing);
                 let cfg_m = doc.member(t.part_uuid)?;
                 if live_syncing && cfg_m.state == MemberState::Syncing {
                     t.parity_epoch = cfg_m.parity_epoch();

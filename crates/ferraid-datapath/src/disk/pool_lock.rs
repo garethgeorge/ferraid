@@ -23,7 +23,7 @@ use crate::disk::fs_atomic::{
 /// Process-local lock serializing atomic read-modify-write updates to
 /// per-pool runtime files (`ublk.json`) across vdev startup and online IPC
 /// mutations (such as pool renames and membership changes).
-pub(crate) static RUNTIME_FILES_LOCK: Mutex<()> = Mutex::new(());
+static RUNTIME_FILES_LOCK: Mutex<()> = Mutex::new(());
 
 /// Default runtime base directory for pool sockets, locks, and metadata.
 pub(crate) const DEFAULT_RUN_DIR: &str = "/run/ferraid";
@@ -183,6 +183,122 @@ pub fn read_ublk_table(path: &Path) -> Result<Option<UblkRecoveryTable>> {
 /// Remove `ublk.json` if present and fsync its parent directory.
 pub fn remove_ublk_table(path: &Path) -> Result<()> {
     remove_file_synced(path).map(|_| ())
+}
+
+/// Remove `ublk.json` under `RUNTIME_FILES_LOCK` so deletion serializes with
+/// concurrent vdev pre-start registration and online `config_hash` updates.
+pub(crate) fn remove_ublk_table_locked(path: &Path) -> Result<()> {
+    let _serial = RUNTIME_FILES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    remove_ublk_table(path)
+}
+
+/// Extract the numeric slot index from a deterministic `data-<N>` label for
+/// numeric (non-lexicographic) sorting so `"data-2"` always precedes
+/// `"data-10"`.
+fn parse_data_slot_index(label: &str) -> Option<u32> {
+    label.strip_prefix("data-")?.parse::<u32>().ok()
+}
+
+fn sort_ublk_entries_by_numeric_slot(devices: &mut [UblkDeviceEntry]) {
+    devices.sort_by(|a, b| {
+        let ka = (
+            parse_data_slot_index(&a.label).unwrap_or(u32::MAX),
+            a.label.as_str(),
+        );
+        let kb = (
+            parse_data_slot_index(&b.label).unwrap_or(u32::MAX),
+            b.label.as_str(),
+        );
+        ka.cmp(&kb)
+    });
+}
+
+/// How [`upsert_ublk_device_locked`] updates `table.config_hash` when an
+/// existing `ublk.json` table for the same `pool_guid` is already present.
+#[derive(Debug, Clone)]
+pub(crate) enum UblkConfigHashMode {
+    /// Boot-time fresh/reattached vdev registration: overwrite `config_hash`
+    /// with the adopted boot `ArrayMeta` hash.
+    Overwrite(String),
+    /// Late-attach registration: preserve any existing `table.config_hash`
+    /// (already kept fresh under `config.lock()` by `sync_ublk_config_hash`, so
+    /// an earlier `LateAttachRequest` can never regress a newer config commit's
+    /// hash), initializing with this hash only when creating a new table.
+    PreserveOrInit(String),
+}
+
+impl UblkConfigHashMode {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Overwrite(h) | Self::PreserveOrInit(h) => h,
+        }
+    }
+}
+
+/// Atomically record or update one vdev entry in `ublk.json` under
+/// `RUNTIME_FILES_LOCK`, keeping `table.devices` sorted by numeric slot index
+/// (`data-0`, `data-2`, `data-10`). Called right after
+/// `UblkCtrlBuilder::build()` and strictly BEFORE `UBLK_U_CMD_START_DEV`
+/// exposes `/dev/ublkb<dev_id>` so `ferraid internal udev-link` never races
+/// with vdev startup.
+pub(crate) fn upsert_ublk_device_locked(
+    path: &Path,
+    pool_guid_hex: &str,
+    hash_mode: &UblkConfigHashMode,
+    entry: UblkDeviceEntry,
+) -> Result<()> {
+    let _serial = RUNTIME_FILES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut table = match read_ublk_table(path)? {
+        Some(mut t)
+            if t.pool_guid == pool_guid_hex && t.schema_version == UBLK_TABLE_SCHEMA_VERSION =>
+        {
+            if let UblkConfigHashMode::Overwrite(ref h) = *hash_mode {
+                t.config_hash = h.clone();
+            }
+            t
+        }
+        _ => UblkRecoveryTable {
+            schema_version: UBLK_TABLE_SCHEMA_VERSION,
+            pool_guid: pool_guid_hex.to_string(),
+            config_hash: hash_mode.as_str().to_string(),
+            recovery_reissue: true,
+            devices: Vec::new(),
+        },
+    };
+    if let Some(existing) = table.devices.iter_mut().find(|d| d.label == entry.label) {
+        *existing = entry;
+    } else {
+        table.devices.push(entry);
+    }
+    sort_ublk_entries_by_numeric_slot(&mut table.devices);
+    write_ublk_table(path, &table)
+}
+
+/// Atomically remove a single failed `(label, dev_id)` entry from `ublk.json`
+/// under `RUNTIME_FILES_LOCK` when a freshly spawned vdev fails `START_DEV`
+/// after `on_pre_start` already recorded it and its kernel device was cleanly
+/// deleted.
+pub(crate) fn remove_ublk_device_locked(
+    path: &Path,
+    pool_guid_hex: &str,
+    label: &str,
+    dev_id: i32,
+) -> Result<()> {
+    let _serial = RUNTIME_FILES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut table) = read_ublk_table(path)? else {
+        return Ok(());
+    };
+    if table.pool_guid != pool_guid_hex || table.schema_version != UBLK_TABLE_SCHEMA_VERSION {
+        return Ok(());
+    }
+    let before = table.devices.len();
+    table
+        .devices
+        .retain(|d| !(d.label == label && d.dev_id == dev_id));
+    if table.devices.len() != before {
+        write_ublk_table(path, &table)?;
+    }
+    Ok(())
 }
 
 /// Atomically update `config_hash` in `ublk.json` under `RUNTIME_FILES_LOCK`.
@@ -1070,5 +1186,73 @@ mod tests {
         write_ublk_table(&path, &legacy).unwrap();
         assert!(!update_ublk_table_config_hash(&path, &pool_guid, &h1).unwrap());
         assert_eq!(read_ublk_table(&path).unwrap().unwrap().config_hash, h2);
+    }
+
+    #[test]
+    fn ublk_device_locked_upsert_sort_and_remove() {
+        let tmp = tempdir();
+        let path = tmp.path().join("ublk.json");
+        let pool_guid = test_guid(1).to_hex();
+        let other_pool = test_guid(2).to_hex();
+        let h1 = "aa".repeat(16);
+        let h2 = "bb".repeat(16);
+
+        // Missing file removal is a no-op.
+        remove_ublk_device_locked(&path, &pool_guid, "data-0", 0).unwrap();
+
+        // Upsert out-of-order slots and verify numeric sorting (`data-2` < `data-10`).
+        for (label, dev_id) in [("data-10", 10), ("data-2", 2), ("data-0", 0)] {
+            upsert_ublk_device_locked(
+                &path,
+                &pool_guid,
+                &UblkConfigHashMode::Overwrite(h1.clone()),
+                UblkDeviceEntry {
+                    label: label.into(),
+                    dev_id,
+                    size_bytes: 4096,
+                },
+            )
+            .unwrap();
+        }
+        // PreserveOrInit preserves existing h1 instead of regressing to h2.
+        upsert_ublk_device_locked(
+            &path,
+            &pool_guid,
+            &UblkConfigHashMode::PreserveOrInit(h2.clone()),
+            UblkDeviceEntry {
+                label: "data-2".into(),
+                dev_id: 22,
+                size_bytes: 8192,
+            },
+        )
+        .unwrap();
+        let tbl = read_ublk_table(&path).unwrap().unwrap();
+        assert_eq!(tbl.config_hash, h1);
+        assert_eq!(
+            tbl.devices
+                .iter()
+                .map(|d| (d.label.as_str(), d.dev_id))
+                .collect::<Vec<_>>(),
+            vec![("data-0", 0), ("data-2", 22), ("data-10", 10)]
+        );
+
+        // Mismatched pool_guid or dev_id does not remove the entry.
+        remove_ublk_device_locked(&path, &other_pool, "data-2", 22).unwrap();
+        remove_ublk_device_locked(&path, &pool_guid, "data-2", 2).unwrap();
+        assert_eq!(read_ublk_table(&path).unwrap().unwrap().devices.len(), 3);
+
+        // Matching (pool_guid, label, dev_id) removes only that entry.
+        remove_ublk_device_locked(&path, &pool_guid, "data-2", 22).unwrap();
+        let tbl = read_ublk_table(&path).unwrap().unwrap();
+        assert_eq!(
+            tbl.devices
+                .iter()
+                .map(|d| d.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["data-0", "data-10"]
+        );
+
+        remove_ublk_table_locked(&path).unwrap();
+        assert_eq!(read_ublk_table(&path).unwrap(), None);
     }
 }

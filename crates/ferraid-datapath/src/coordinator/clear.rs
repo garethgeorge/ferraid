@@ -50,20 +50,15 @@ use ferraid_core::meta::{
 use ferraid_proto::status::{EventKind, JobOutcome, JobTerminalState, LiveJobSnapshot, Severity};
 
 use super::CoordState;
+use super::admin_ops::unpersisted_failed_parity_pus;
 use super::boot::{ClearTargetPlan, VdevSpec};
 use super::jobs::{
-    CheckpointAction, CheckpointCadence, StepJobOutcome, check_parity_epoch_overflow,
-    drive_step_job_with_hook, resolve_extra_replica,
+    CheckpointAction, CheckpointCadence, StepJobOutcome, TargetResolution,
+    check_parity_epoch_overflow, drive_step_job_with_hook, reconcile_target_transitions,
+    resolve_extra_replica, resolve_multi_target_terminal,
 };
 use super::mailbox::LateAttachRequest;
 use crate::disk::checkpoints::checkpoints_path;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TargetResolution {
-    Active,
-    Promoted,
-    Failed,
-}
 
 struct ClearJob {
     state: Rc<CoordState>,
@@ -228,18 +223,7 @@ impl ClearJob {
         let commit = self
             .state
             .commit_config_adding_replica(extra_replica, |m| {
-                let health = core.health();
-                let failed_parity_pus: Vec<PayloadPartUuid> = m
-                    .members_with_refs()
-                    .filter(|(mm, dref)| {
-                        mm.role() == MemberRole::Parity
-                            && matches!(mm.state, MemberState::Ok | MemberState::Syncing)
-                            && health.iter().any(|&(d, h)| {
-                                d == *dref && matches!(h, DiskHealth::Failed | DiskHealth::Absent)
-                            })
-                    })
-                    .map(|(mm, _)| mm.part_uuid)
-                    .collect();
+                let failed_parity_pus = unpersisted_failed_parity_pus(m, &core);
 
                 let mut fenced_info = Vec::new();
                 for mm in &m.members {
@@ -375,25 +359,14 @@ impl ClearJob {
     /// Reconcile any clearing target that transitioned out of `Clearing`
     /// (either promoted `Clearing -> Healthy` or fatally marked `ClearingFailed`).
     async fn reconcile_target_transitions(&self) {
-        let health = self.state.core.health();
-        for idx in 0..self.targets.len() {
-            if self.resolutions.borrow()[idx] != TargetResolution::Active {
-                continue;
-            }
-            let dref = self.targets[idx].dref;
-            let h = health
-                .iter()
-                .find(|&&(d, _)| d == dref)
-                .map(|&(_, h)| h)
-                .unwrap_or(DiskHealth::ClearingFailed);
-            match h {
-                DiskHealth::Healthy => self.promote_target(idx).await,
-                DiskHealth::ClearingFailed | DiskHealth::Failed | DiskHealth::Absent => {
-                    self.record_failed_target(idx).await;
-                }
-                DiskHealth::Clearing | DiskHealth::Rebuilding | DiskHealth::Syncing => {}
-            }
-        }
+        reconcile_target_transitions(
+            |dref| self.state.core.disk_health(dref),
+            self.targets.iter().map(|t| t.dref),
+            &self.resolutions,
+            |idx| self.promote_target(idx),
+            |idx| self.record_failed_target(idx),
+        )
+        .await;
     }
 
     /// Persist mandatory `Payload -> ParityTail` transition checkpoints for any
@@ -666,31 +639,12 @@ impl ClearJob {
         let (report, terminal) = match outcome {
             StepJobOutcome::Done(report) => {
                 self.reconcile_target_transitions().await;
-                let failed_labels: Vec<String> = self
-                    .targets
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| self.resolutions.borrow()[*i] == TargetResolution::Failed)
-                    .map(|(_, t)| t.label.clone())
-                    .collect();
-                let commit_errs = self.commit_errors.borrow().clone();
-                let terminal = if !commit_errs.is_empty() {
-                    JobTerminalState::Failed {
-                        message: format!(
-                            "online clear completed but promotion failed: {}",
-                            commit_errs.join("; ")
-                        ),
-                    }
-                } else if !failed_labels.is_empty() {
-                    JobTerminalState::Failed {
-                        message: format!(
-                            "online clear failed on {}; remaining clearing disks completed",
-                            failed_labels.join(", ")
-                        ),
-                    }
-                } else {
-                    JobTerminalState::Succeeded
-                };
+                let terminal = resolve_multi_target_terminal(
+                    "online clear",
+                    self.targets.iter().map(|t| t.label.as_str()),
+                    &self.resolutions.borrow(),
+                    &self.commit_errors.borrow(),
+                );
                 (report, terminal)
             }
             StepJobOutcome::Interrupted(last) if preempted => {
@@ -793,15 +747,11 @@ impl CoordState {
         if queued.is_empty() {
             return false;
         }
-        let health = self.core.health();
         let (doc, _) = self.config.current();
         let active: Vec<ClearTargetPlan> = queued
             .into_iter()
             .filter(|t| {
-                let live_clearing = health
-                    .iter()
-                    .find(|&&(d, _)| d == t.dref)
-                    .is_some_and(|&(_, h)| h == DiskHealth::Clearing);
+                let live_clearing = self.core.disk_health(t.dref) == Some(DiskHealth::Clearing);
                 let cfg_clearing = doc
                     .member(t.part_uuid)
                     .is_some_and(|m| m.state == MemberState::Clearing);

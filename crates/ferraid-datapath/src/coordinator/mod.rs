@@ -307,13 +307,12 @@ impl config::CommitHooks for CoordCommitHooks<'_> {
         &mut self,
         doc: &ArrayMeta,
     ) -> BTreeSet<ferraid_core::meta::PayloadPartUuid> {
-        let health = self.0.core.health();
         doc.members_with_refs()
             .filter(|(_, dref)| {
-                health
-                    .iter()
-                    .find(|&&(d, _)| d == *dref)
-                    .is_none_or(|&(_, h)| h != DiskHealth::Healthy)
+                self.0
+                    .core
+                    .disk_health(*dref)
+                    .is_none_or(|h| h != DiskHealth::Healthy)
             })
             .map(|(m, _)| m.part_uuid)
             .collect()

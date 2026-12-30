@@ -21,6 +21,23 @@ use libublk::{BufDesc, UblkError, UblkFlags};
 const USER_RECOVERY_FLAGS: u64 =
     (libublk::sys::UBLK_F_USER_RECOVERY | libublk::sys::UBLK_F_USER_RECOVERY_REISSUE) as u64;
 
+/// Decode a ublk I/O descriptor into `(op, offset_bytes, len_bytes)`.
+///
+/// Widens `nr_sectors` to `u64` before shifting by 9 so large sector counts
+/// cannot wrap a `u32` shift before bounds checking against the queue buffer.
+#[inline]
+pub(crate) fn decode_ublk_iod(iod: &libublk::sys::ublksrv_io_desc) -> (u32, u64, u64) {
+    let op = iod.op_flags & 0xff;
+    let off = iod.start_sector << 9;
+    let bytes = u64::from(iod.nr_sectors) << 9;
+    (op, off, bytes)
+}
+
+#[inline]
+pub(crate) fn logical_bs_shift_for_io_align(io_align: u32) -> u8 {
+    io_align.max(512).trailing_zeros() as u8
+}
+
 /// Build basic [`libublk::sys::ublk_params`] with `UBLK_PARAM_TYPE_BASIC` and
 /// `UBLK_ATTR_VOLATILE_CACHE` (plus any `extra_attrs` such as
 /// `UBLK_ATTR_READ_ONLY`).
@@ -49,6 +66,32 @@ pub(crate) fn basic_ublk_params(
         },
         ..Default::default()
     }
+}
+
+/// Build basic [`libublk::sys::ublk_params`] for an array data vdev given its
+/// effective `io_align` and `read_only` flag (`physical_bs_shift = io_opt_shift
+/// = logical_bs_shift.max(12)`).
+pub(crate) fn basic_ublk_params_for_io_align(
+    size_bytes: u64,
+    max_io_buf_bytes: u32,
+    io_align: u32,
+    read_only: bool,
+) -> libublk::sys::ublk_params {
+    let lbs_shift = logical_bs_shift_for_io_align(io_align);
+    let pbs_shift = lbs_shift.max(12);
+    let extra_attrs = if read_only {
+        libublk::sys::UBLK_ATTR_READ_ONLY
+    } else {
+        0
+    };
+    basic_ublk_params(
+        size_bytes,
+        max_io_buf_bytes,
+        lbs_shift,
+        pbs_shift,
+        pbs_shift,
+        extra_attrs,
+    )
 }
 
 /// Monomorphized per-queue ublk IO handler (no `dyn Trait`).
@@ -388,6 +431,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn decode_ublk_iod_widens_nr_sectors_without_u32_overflow() {
+        let mut iod = libublk::sys::ublksrv_io_desc {
+            op_flags: libublk::sys::UBLK_IO_OP_WRITE | (0xab << 8),
+            nr_sectors: 8,
+            start_sector: 16,
+            addr: 0,
+        };
+        assert_eq!(
+            decode_ublk_iod(&iod),
+            (libublk::sys::UBLK_IO_OP_WRITE, 16 << 9, 8 << 9)
+        );
+
+        // A u32 shift `(nr_sectors << 9)` would silently wrap `(1 << 23) + 8`
+        // down to 4096 bytes; widening to u64 preserves the true >4 GiB length.
+        iod.nr_sectors = (1u32 << 23) + 8;
+        let (_, _, bytes) = decode_ublk_iod(&iod);
+        assert_eq!(bytes, ((1u64 << 23) + 8) << 9);
+        assert!(u32::try_from(bytes).is_err());
+
+        iod.nr_sectors = u32::MAX;
+        assert_eq!(decode_ublk_iod(&iod).2, u64::from(u32::MAX) << 9);
+    }
+
+    #[test]
     fn basic_ublk_params_sets_volatile_cache_and_geometry() {
         let p = basic_ublk_params(
             16 << 20,
@@ -408,6 +475,18 @@ mod tests {
         assert_eq!(p.basic.io_min_shift, 9);
         assert_eq!(p.basic.max_sectors, 524_288 >> 9);
         assert_eq!(p.basic.dev_sectors, (16 << 20) >> 9);
+
+        let p_ro = basic_ublk_params_for_io_align(16 << 20, 524_288, 512, true);
+        assert_eq!(p_ro.basic.attrs, p.basic.attrs);
+        assert_eq!(p_ro.basic.logical_bs_shift, 9);
+        assert_eq!(p_ro.basic.physical_bs_shift, 12);
+        assert_eq!(p_ro.basic.io_opt_shift, 12);
+
+        let p_4k = basic_ublk_params_for_io_align(16 << 20, 524_288, 4096, false);
+        assert_eq!(p_4k.basic.attrs, libublk::sys::UBLK_ATTR_VOLATILE_CACHE);
+        assert_eq!(p_4k.basic.logical_bs_shift, 12);
+        assert_eq!(p_4k.basic.physical_bs_shift, 12);
+        assert_eq!(p_4k.basic.io_opt_shift, 12);
     }
 
     #[test]

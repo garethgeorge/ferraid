@@ -22,7 +22,8 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ferraid_core::array::{ArrayError, OpKind, OpUnit, Progress, RecoveryReport};
+use ferraid_core::array::{ArrayError, DiskHealth, OpKind, OpUnit, Progress, RecoveryReport};
+use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::layout::SWEEP_CHUNK_BYTES;
 use ferraid_proto::rpc::{JobAction, RpcErrorCode};
 use ferraid_proto::status::{
@@ -1214,9 +1215,83 @@ impl CheckpointCadence {
     }
 }
 
+/// Per-target resolution state for multi-target background jobs (`ClearJob`
+/// and `SyncParityJob`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TargetResolution {
+    Active,
+    Promoted,
+    Failed,
+}
+
+/// Reconcile any still-`Active` target in a multi-target background job
+/// (`ClearJob` or `SyncParityJob`) that has transitioned out of its in-progress
+/// health state into `Healthy` (promote) or a fatal state (fail).
+///
+/// Never holds `resolutions.borrow()` across `.await` so `on_promote` and
+/// `on_fail` can mutate `resolutions` cleanly.
+pub(super) async fn reconcile_target_transitions<PromoteFut, FailFut>(
+    disk_health: impl Fn(DiskRef) -> Option<DiskHealth>,
+    drefs: impl IntoIterator<Item = DiskRef>,
+    resolutions: &RefCell<Vec<TargetResolution>>,
+    mut on_promote: impl FnMut(usize) -> PromoteFut,
+    mut on_fail: impl FnMut(usize) -> FailFut,
+) where
+    PromoteFut: Future<Output = ()>,
+    FailFut: Future<Output = ()>,
+{
+    for (idx, dref) in drefs.into_iter().enumerate() {
+        if resolutions.borrow()[idx] != TargetResolution::Active {
+            continue;
+        }
+        match disk_health(dref) {
+            Some(DiskHealth::Healthy) => on_promote(idx).await,
+            None | Some(DiskHealth::Failed | DiskHealth::Absent | DiskHealth::ClearingFailed) => {
+                on_fail(idx).await;
+            }
+            Some(DiskHealth::Clearing | DiskHealth::Rebuilding | DiskHealth::Syncing) => {}
+        }
+    }
+}
+
+/// Compute the terminal state for a multi-target background job (`ClearJob` or
+/// `SyncParityJob`) once stepping finishes, giving promotion commit errors
+/// precedence over per-target runtime failures.
+pub(super) fn resolve_multi_target_terminal<'a>(
+    op_label: &str,
+    labels: impl IntoIterator<Item = &'a str>,
+    resolutions: &[TargetResolution],
+    commit_errors: &[String],
+) -> JobTerminalState {
+    if !commit_errors.is_empty() {
+        return JobTerminalState::Failed {
+            message: format!(
+                "{op_label} completed but promotion failed: {}",
+                commit_errors.join("; ")
+            ),
+        };
+    }
+    let failed_labels: Vec<&str> = labels
+        .into_iter()
+        .zip(resolutions.iter())
+        .filter_map(|(label, &res)| (res == TargetResolution::Failed).then_some(label))
+        .collect();
+    if !failed_labels.is_empty() {
+        let suffix = if resolutions.contains(&TargetResolution::Promoted) {
+            "; remaining targets completed"
+        } else {
+            ""
+        };
+        return JobTerminalState::Failed {
+            message: format!("{op_label} failed on {}{suffix}", failed_labels.join(", ")),
+        };
+    }
+    JobTerminalState::Succeeded
+}
+
 /// Resolve an optional newly activated Partition 2 replica tuple for
-/// `commit_config_adding_replica` when promoting a `Clearing` data disk or
-/// `Syncing` parity disk.
+/// `commit_config_adding_replica` when promoting a `Clearing` data disk,
+/// `Syncing` parity disk, or completed replacement.
 pub(super) fn resolve_extra_replica(
     part_uuid: ferraid_core::meta::PayloadPartUuid,
     meta_dev: Option<&crate::io::uring_dev::UringDev>,
@@ -2358,5 +2433,109 @@ mod tests {
             let out = smol::block_on(exe.run(task));
             assert!(matches!(out, StepJobOutcome::Done(r) if r.progress.cursor == 2));
         }
+    }
+
+    #[test]
+    fn multi_target_reconcile_and_terminal_resolution() {
+        let drefs = [
+            DiskRef::Data(0),
+            DiskRef::Data(1),
+            DiskRef::Data(2),
+            DiskRef::Data(3),
+            DiskRef::Data(4),
+        ];
+        let disk_health = |dref| match dref {
+            DiskRef::Data(0) | DiskRef::Data(1) => Some(DiskHealth::Healthy),
+            DiskRef::Data(2) => Some(DiskHealth::ClearingFailed),
+            DiskRef::Data(3) => Some(DiskHealth::Clearing),
+            // Data(4) absent -> treated as failed.
+            _ => None,
+        };
+        let resolutions = RefCell::new(vec![
+            TargetResolution::Promoted, // already resolved -> skipped
+            TargetResolution::Active,
+            TargetResolution::Active,
+            TargetResolution::Active,
+            TargetResolution::Active,
+        ]);
+        let promoted = RefCell::new(Vec::new());
+        let failed = RefCell::new(Vec::new());
+
+        smol::block_on(reconcile_target_transitions(
+            disk_health,
+            drefs,
+            &resolutions,
+            |idx| {
+                let promoted = &promoted;
+                let resolutions = &resolutions;
+                async move {
+                    promoted.borrow_mut().push(idx);
+                    resolutions.borrow_mut()[idx] = TargetResolution::Promoted;
+                }
+            },
+            |idx| {
+                let failed = &failed;
+                let resolutions = &resolutions;
+                async move {
+                    failed.borrow_mut().push(idx);
+                    resolutions.borrow_mut()[idx] = TargetResolution::Failed;
+                }
+            },
+        ));
+        assert_eq!(*promoted.borrow(), vec![1]);
+        assert_eq!(*failed.borrow(), vec![2, 4]);
+        assert_eq!(resolutions.borrow()[3], TargetResolution::Active);
+
+        // Terminal precedence: commit errors beat runtime failures; partial failure notes survivors.
+        let labels = ["d0", "d1", "d2"];
+        assert_eq!(
+            resolve_multi_target_terminal(
+                "online clear",
+                labels,
+                &[
+                    TargetResolution::Promoted,
+                    TargetResolution::Promoted,
+                    TargetResolution::Promoted,
+                ],
+                &[],
+            ),
+            JobTerminalState::Succeeded
+        );
+        assert_eq!(
+            resolve_multi_target_terminal(
+                "online clear",
+                labels,
+                &[
+                    TargetResolution::Promoted,
+                    TargetResolution::Failed,
+                    TargetResolution::Failed,
+                ],
+                &["d0: commit err".into()],
+            ),
+            JobTerminalState::Failed {
+                message: "online clear completed but promotion failed: d0: commit err".into(),
+            }
+        );
+        assert_eq!(
+            resolve_multi_target_terminal(
+                "parity sync",
+                labels,
+                &[
+                    TargetResolution::Promoted,
+                    TargetResolution::Failed,
+                    TargetResolution::Promoted,
+                ],
+                &[],
+            ),
+            JobTerminalState::Failed {
+                message: "parity sync failed on d1; remaining targets completed".into(),
+            }
+        );
+        assert_eq!(
+            resolve_multi_target_terminal("parity sync", ["p1"], &[TargetResolution::Failed], &[],),
+            JobTerminalState::Failed {
+                message: "parity sync failed on p1".into(),
+            }
+        );
     }
 }

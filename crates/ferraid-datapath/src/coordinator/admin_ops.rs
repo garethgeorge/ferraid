@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use ferraid_core::array::{DiskHealth, OpKind, OpUnit, Progress, ScrubReport, VerifyReport};
 use ferraid_core::disk::CoreDiskError;
 use ferraid_core::disk_ref::DiskRef;
-use ferraid_core::meta::{Guid, MemberRole, MemberState, PayloadPartUuid, PoolGuid};
+use ferraid_core::meta::{ArrayMeta, Guid, MemberRole, MemberState, PayloadPartUuid, PoolGuid};
 use ferraid_proto::rpc::{
     ActionPlan, ConfirmFlags, ConflictReason, JobAction, PlanAction, RpcErrorCode,
 };
@@ -27,12 +27,12 @@ use ferraid_proto::status::{
     EventKind, FailureReason, JobHandle, JobOutcome, JobTerminalState, LiveJobSnapshot, Severity,
 };
 
-use super::CoordState;
 use super::boot::MatchedResumeSpare;
 use super::jobs::{BackgroundJob, JobRegistry, StepJobOutcome, drive_step_job_with_hook};
 use super::mailbox::{CoordRpcError, ExecuteOutcome, wake_doorbell};
 use super::peek::CoreSnapshot;
 use super::replace::{ReplaceJob, ReplaceParams};
+use super::{CoordState, Core};
 use crate::disk::checkpoints::{checkpoints_path, write_last_sweep};
 use crate::disk::device::{
     BackingOpenError, ExclusiveBacking, ReadWrite, open_exclusive_backing, open_inspect_backing,
@@ -41,8 +41,8 @@ use crate::disk::planner::{
     OnlinePoolContext, PlanError, plan_online_action, verify_stateless_plan,
 };
 use crate::disk::preflight::{
-    PreflightOpts, TargetRole, VerifiedTarget, inspect_backing, preflight_locked_backing,
-    verify_locked_inspected,
+    InspectedDevice, PreflightOpts, TargetRole, VerifiedTarget, inspect_backing,
+    preflight_locked_backing, verify_locked_inspected,
 };
 
 /// Exclusively opened and classified replacement target, witnessed strictly
@@ -71,6 +71,36 @@ fn file_dev_inode(file: &std::fs::File) -> Option<(u64, u64)> {
     file.metadata().ok().map(|md| (md.dev(), md.ino()))
 }
 
+fn verify_classified_target(
+    path: PathBuf,
+    backing: ExclusiveBacking<ReadWrite>,
+    inspected: Option<InspectedDevice>,
+    is_self: bool,
+    role: MemberRole,
+    force: bool,
+) -> Result<PreparedReplaceTarget, String> {
+    if is_self {
+        let verified =
+            VerifiedTarget::for_existing_member(path, backing).map_err(|e| format!("{e:#}"))?;
+        Ok(PreparedReplaceTarget::SelfMember(verified))
+    } else {
+        let target_role = match role {
+            MemberRole::Data => TargetRole::DataReplace,
+            MemberRole::Parity => TargetRole::Parity,
+        };
+        let opts = PreflightOpts {
+            adopt: false,
+            force,
+        };
+        let verified = match inspected {
+            Some(inspected) => verify_locked_inspected(backing, inspected, target_role, opts),
+            None => preflight_locked_backing(&path, backing, target_role, opts),
+        }
+        .map_err(|e| format!("{e:#}"))?;
+        Ok(PreparedReplaceTarget::Spare(verified))
+    }
+}
+
 fn classify_and_verify_exclusive(
     path: PathBuf,
     backing: ExclusiveBacking<ReadWrite>,
@@ -88,27 +118,7 @@ fn classify_and_verify_exclusive(
         ));
     }
     let is_self = target_inode.is_some() && target_inode == old_inode;
-    if is_self {
-        let verified =
-            VerifiedTarget::for_existing_member(path, backing).map_err(|e| format!("{e:#}"))?;
-        Ok(PreparedReplaceTarget::SelfMember(verified))
-    } else {
-        let target_role = match role {
-            MemberRole::Data => TargetRole::DataReplace,
-            MemberRole::Parity => TargetRole::Parity,
-        };
-        let verified = preflight_locked_backing(
-            &path,
-            backing,
-            target_role,
-            PreflightOpts {
-                adopt: false,
-                force,
-            },
-        )
-        .map_err(|e| format!("{e:#}"))?;
-        Ok(PreparedReplaceTarget::Spare(verified))
-    }
+    verify_classified_target(path, backing, None, is_self, role, force)
 }
 
 #[derive(Clone, Copy)]
@@ -334,24 +344,13 @@ impl CoordState {
             .as_ref()
             .map(ferraid_core::meta::MemberMeta::label)
             .unwrap_or(disk);
-        let live_health = self
-            .core
-            .health()
-            .into_iter()
-            .find(|&(d, _)| d == dref)
-            .map(|(_, h)| h);
-        if member_meta
-            .as_ref()
-            .is_some_and(|m| m.state == MemberState::Clearing)
-            || matches!(
-                live_health,
-                Some(DiskHealth::Clearing | DiskHealth::ClearingFailed)
-            )
-        {
-            reply(Err(format!(
-                "cannot fail clearing data member '{member_name}': stop the pool and run \
-                 `ferraid disk remove` to drop it without parity resync"
-            )));
+        if let Err(e) = reject_if_clearing(
+            "fail",
+            &member_name,
+            member_meta.as_ref().map(|m| m.state),
+            self.core.disk_health(dref),
+        ) {
+            reply(Err(e));
             return;
         }
         self.core.fail_disk(dref);
@@ -464,178 +463,134 @@ impl CoordState {
     ) {
         let state = Rc::clone(self);
         self.spawn(async move {
-            let (dref, old_guid, role) = resolved;
-            let health = state
-                .core
-                .health()
-                .into_iter()
-                .find(|&(d, _)| d == dref)
-                .map(|(_, h)| h);
-            if !matches!(health, Some(DiskHealth::Failed | DiskHealth::Absent)) {
-                state.abort_rebuild_and_resume_boot_chain();
-                let health_label = health.map_or("unknown", |h| h.name());
-                reply(Err(format!(
-                    "replace target '{disk}' is not failed (health: {health_label})"
-                )));
-                return;
-            }
-            let prepared = if let Some(verified) = pre_verified {
-                if matches!(verified, PreparedReplaceTarget::SelfMember(_))
-                    && let Err(e) = state
-                        .prepare_self_member_release(&disk, dref, old_guid)
-                        .await
-                {
-                    state.abort_rebuild_and_resume_boot_chain();
-                    reply(Err(e));
-                    return;
-                }
-                verified
-            } else {
-                let old_inode = state.dev_inode(old_guid);
-                let old_pu = PayloadPartUuid::try_new(old_guid);
-                let self_holds_old = (state.config.disk_replica_count() > 0
-                    && old_pu.is_some_and(|pu| {
-                        state
-                            .config
-                            .current()
-                            .0
-                            .member(pu)
-                            .is_some_and(|m| m.meta_part_uuid.is_some())
-                    }))
-                    || state
-                        .core
-                        .disk_metrics()
-                        .into_iter()
-                        .find(|&(d, _)| d == dref)
-                        .is_some_and(|(_, m)| m.inflight > 0);
-                let path_bg = path.clone();
+            let prep: Result<(ReplaceJob, VerifiedTarget<ReadWrite>), String> = async {
+                let (dref, old_guid, role) = resolved;
+                check_member_failed_health(state.core.disk_health(dref), &disk)?;
 
-                let initial_open = state
-                    .run_offload(move || -> Result<InitialReplaceOpen, String> {
-                        match open_exclusive_backing::<ReadWrite>(&path_bg) {
-                            Ok(backing) => classify_and_verify_exclusive(
-                                path_bg,
-                                backing,
-                                old_inode,
-                                role,
-                                force,
-                                is_reattach,
-                            )
-                            .map(InitialReplaceOpen::Ready),
-                            Err(open_err) => {
-                                let is_contention = open_err.chain().any(|c| {
-                                    c.downcast_ref::<BackingOpenError>()
-                                        .is_some_and(BackingOpenError::is_lock_contention)
-                                });
-                                if is_contention
-                                    && old_inode.is_some()
-                                    && let Ok(inspect) = open_inspect_backing(&path_bg)
-                                {
-                                    let target_inode = file_dev_inode(inspect.as_file());
-                                    if target_inode == old_inode && self_holds_old {
-                                        return Ok(InitialReplaceOpen::NeedsSelfRelease);
-                                    }
-                                    if is_reattach && target_inode != old_inode {
-                                        return Err(format!(
-                                            "reattach target {} changed identity (device/inode drift); \
-                                             refusing replacement",
-                                            path_bg.display()
-                                        ));
-                                    }
-                                }
-                                Err(format!("{open_err:#}"))
-                            }
-                        }
-                    })
-                    .await
-                    .map_err(|e| format!("offload spare preflight failed: {e}"));
+                let (prepared, already_released) = if let Some(verified) = pre_verified {
+                    (verified, false)
+                } else {
+                    let old_inode = state.dev_inode(old_guid);
+                    let old_pu = PayloadPartUuid::try_new(old_guid);
+                    let self_holds_old = (state.config.disk_replica_count() > 0
+                        && old_pu.is_some_and(|pu| {
+                            state
+                                .config
+                                .current()
+                                .0
+                                .member(pu)
+                                .is_some_and(|m| m.meta_part_uuid.is_some())
+                        }))
+                        || state
+                            .core
+                            .disk_metrics()
+                            .into_iter()
+                            .find(|&(d, _)| d == dref)
+                            .is_some_and(|(_, m)| m.inflight > 0);
+                    let path_bg = path.clone();
 
-                let initial = match initial_open {
-                    Ok(Ok(v)) => v,
-                    Ok(Err(e)) | Err(e) => {
-                        state.abort_rebuild_and_resume_boot_chain();
-                        reply(Err(e));
-                        return;
-                    }
-                };
-
-                match initial {
-                    InitialReplaceOpen::Ready(prepared) => {
-                        if matches!(prepared, PreparedReplaceTarget::SelfMember(_))
-                            && let Err(e) = state
-                                .prepare_self_member_release(&disk, dref, old_guid)
-                                .await
-                        {
-                            state.abort_rebuild_and_resume_boot_chain();
-                            reply(Err(e));
-                            return;
-                        }
-                        prepared
-                    }
-                    InitialReplaceOpen::NeedsSelfRelease => {
-                        if let Err(e) = state
-                            .prepare_self_member_release(&disk, dref, old_guid)
-                            .await
-                        {
-                            state.abort_rebuild_and_resume_boot_chain();
-                            reply(Err(e));
-                            return;
-                        }
-                        let path_reopen = path.clone();
-                        let reopen_res = state
-                            .run_offload(move || -> Result<PreparedReplaceTarget, String> {
-                                let backing = open_exclusive_backing::<ReadWrite>(&path_reopen)
-                                    .map_err(|e| format!("{e:#}"))?;
-                                classify_and_verify_exclusive(
-                                    path_reopen,
+                    let initial = state
+                        .run_offload(move || -> Result<InitialReplaceOpen, String> {
+                            match open_exclusive_backing::<ReadWrite>(&path_bg) {
+                                Ok(backing) => classify_and_verify_exclusive(
+                                    path_bg,
                                     backing,
                                     old_inode,
                                     role,
                                     force,
                                     is_reattach,
                                 )
-                            })
-                            .await
-                            .map_err(|e| format!("offload spare preflight failed: {e}"));
-                        match reopen_res {
-                            Ok(Ok(prepared)) => prepared,
-                            Ok(Err(e)) | Err(e) => {
-                                state.abort_rebuild_and_resume_boot_chain();
-                                reply(Err(e));
-                                return;
+                                .map(InitialReplaceOpen::Ready),
+                                Err(open_err) => {
+                                    let is_contention = open_err.chain().any(|c| {
+                                        c.downcast_ref::<BackingOpenError>()
+                                            .is_some_and(BackingOpenError::is_lock_contention)
+                                    });
+                                    if is_contention
+                                        && old_inode.is_some()
+                                        && let Ok(inspect) = open_inspect_backing(&path_bg)
+                                    {
+                                        let target_inode = file_dev_inode(inspect.as_file());
+                                        if target_inode == old_inode && self_holds_old {
+                                            return Ok(InitialReplaceOpen::NeedsSelfRelease);
+                                        }
+                                        if is_reattach && target_inode != old_inode {
+                                            return Err(format!(
+                                                "reattach target {} changed identity (device/inode drift); \
+                                                 refusing replacement",
+                                                path_bg.display()
+                                            ));
+                                        }
+                                    }
+                                    Err(format!("{open_err:#}"))
+                                }
                             }
+                        })
+                        .await
+                        .map_err(|e| format!("offload spare preflight failed: {e}"))??;
+
+                    match initial {
+                        InitialReplaceOpen::Ready(prepared) => (prepared, false),
+                        InitialReplaceOpen::NeedsSelfRelease => {
+                            state
+                                .prepare_self_member_release(&disk, dref, old_guid)
+                                .await?;
+                            let path_reopen = path.clone();
+                            let reopened = state
+                                .run_offload(move || -> Result<PreparedReplaceTarget, String> {
+                                    let backing = open_exclusive_backing::<ReadWrite>(&path_reopen)
+                                        .map_err(|e| format!("{e:#}"))?;
+                                    classify_and_verify_exclusive(
+                                        path_reopen,
+                                        backing,
+                                        old_inode,
+                                        role,
+                                        force,
+                                        is_reattach,
+                                    )
+                                })
+                                .await
+                                .map_err(|e| format!("offload spare preflight failed: {e}"))??;
+                            (reopened, true)
                         }
                     }
+                };
+                if !already_released && matches!(prepared, PreparedReplaceTarget::SelfMember(_)) {
+                    state
+                        .prepare_self_member_release(&disk, dref, old_guid)
+                        .await?;
                 }
-            };
-            let (target, self_replace) = match prepared {
-                PreparedReplaceTarget::SelfMember(t) => (t, true),
-                PreparedReplaceTarget::Spare(t) => (t, false),
-            };
 
-            let job = match ReplaceJob::new(
-                Rc::clone(&state),
-                ReplaceParams {
-                    disk,
-                    resolved,
-                    spare_path_buf: path,
-                    self_replace,
-                    start_bytes: 0,
-                    recompute_regions: Vec::new(),
-                    expected_payload_uuid: None,
-                    expected_meta_uuid: None,
-                    target_intent_part_uuid: None,
-                    resuming: false,
-                },
-            ) {
-                Ok(j) => j,
+                let (target, self_replace) = match prepared {
+                    PreparedReplaceTarget::SelfMember(t) => (t, true),
+                    PreparedReplaceTarget::Spare(t) => (t, false),
+                };
+                let job = ReplaceJob::new(
+                    Rc::clone(&state),
+                    ReplaceParams {
+                        disk,
+                        resolved,
+                        spare_path_buf: path,
+                        self_replace,
+                        start_bytes: 0,
+                        recompute_regions: Vec::new(),
+                        expected_payload_uuid: None,
+                        expected_meta_uuid: None,
+                        target_intent_part_uuid: None,
+                        resuming: false,
+                    },
+                )?;
+                Ok((job, target))
+            }
+            .await;
+
+            match prep {
+                Ok((job, target)) => job.run(target, reply).await,
                 Err(e) => {
                     state.abort_rebuild_and_resume_boot_chain();
                     reply(Err(e));
-                    return;
                 }
-            };
-            job.run(target, reply).await;
+            }
         });
     }
 
@@ -903,43 +858,21 @@ impl CoordState {
         &self,
         action: &PlanAction,
     ) -> Result<OwnedOnlinePlanInputs, CoordRpcError> {
-        self.check_online_mutation_preconditions()?;
-
         let (doc, seqno) = self.config.current();
         let spec = online_action_target_disk(action);
         let target_member = match self.resolve(spec) {
             Ok((dref, guid, role)) => {
-                let member_meta =
-                    ferraid_core::meta::PayloadPartUuid::try_new(guid).and_then(|p| doc.member(p));
+                let member_meta = PayloadPartUuid::try_new(guid).and_then(|p| doc.member(p));
                 let name = member_meta
                     .map(|m| m.label())
                     .unwrap_or_else(|| spec.to_string());
-                if matches!(
-                    action,
-                    PlanAction::DiskFail { .. }
-                        | PlanAction::DiskReplace { .. }
-                        | PlanAction::DiskReattach { .. }
-                ) {
-                    let live_clearing = self.core.health().into_iter().any(|(d, h)| {
-                        d == dref && matches!(h, DiskHealth::Clearing | DiskHealth::ClearingFailed)
-                    });
-                    if member_meta.is_some_and(|m| m.state == MemberState::Clearing)
-                        || live_clearing
-                    {
-                        let verb = match action {
-                            PlanAction::DiskFail { .. } => "fail",
-                            PlanAction::DiskReplace { .. } => "replace",
-                            PlanAction::DiskReattach { .. } => "reattach",
-                        };
-                        return Err(CoordRpcError::err(
-                            RpcErrorCode::InvalidState,
-                            format!(
-                                "cannot {verb} clearing data member '{name}': stop the pool and run \
-                                 `ferraid disk remove` to drop it without parity resync"
-                            ),
-                        ));
-                    }
-                }
+                reject_if_clearing(
+                    online_action_verb(action),
+                    &name,
+                    member_meta.map(|m| m.state),
+                    self.core.disk_health(dref),
+                )
+                .map_err(|msg| CoordRpcError::err(RpcErrorCode::InvalidState, msg))?;
                 let rec_path = self.dev_path(guid).map(PathBuf::from);
                 Some((name, guid, role, rec_path))
             }
@@ -993,11 +926,10 @@ impl CoordState {
             }
         };
 
-        let replace_target_info = match &action {
-            PlanAction::DiskReplace { disk, new_dev } => self
-                .resolve(disk)
-                .ok()
-                .map(|(_, g, r)| (PathBuf::from(new_dev), self.dev_inode(g), r)),
+        let replace_target_info = match (&action, &inputs.target_member) {
+            (PlanAction::DiskReplace { new_dev, .. }, Some((_, g, r, _))) => {
+                Some((PathBuf::from(new_dev), self.dev_inode(*g), *r))
+            }
             _ => None,
         };
 
@@ -1037,28 +969,15 @@ impl CoordState {
                         )?;
                         verify_stateless_plan(&plan, &expected_fp_bg, expected_seqno, &confirm)
                             .map_err(map_plan_err)?;
-                        let verified = if is_self {
-                            VerifiedTarget::for_existing_member(path, backing)
-                                .map(PreparedReplaceTarget::SelfMember)
-                        } else {
-                            let target_role = match role {
-                                MemberRole::Data => TargetRole::DataReplace,
-                                MemberRole::Parity => TargetRole::Parity,
-                            };
-                            verify_locked_inspected(
-                                backing,
-                                inspected,
-                                target_role,
-                                PreflightOpts {
-                                    adopt: false,
-                                    force,
-                                },
-                            )
-                            .map(PreparedReplaceTarget::Spare)
-                        }
-                        .map_err(|e| {
-                            CoordRpcError::err(RpcErrorCode::InvalidState, format!("{e:#}"))
-                        })?;
+                        let verified = verify_classified_target(
+                            path,
+                            backing,
+                            Some(inspected),
+                            is_self,
+                            role,
+                            force,
+                        )
+                        .map_err(|msg| CoordRpcError::err(RpcErrorCode::InvalidState, msg))?;
                         return Ok(Some(verified));
                     }
                     // Fallback (including open failure on non-self DiskReplace):
@@ -1175,13 +1094,13 @@ impl CoordState {
                 .filter(|m| target.contains(&m.part_uuid.as_guid()))
                 .map(|m| (m.label(), m.part_uuid.as_guid()))
                 .collect();
-            let failed_syncing_pus: Vec<PayloadPartUuid> = doc
+            let failed_syncing_pus: Vec<(String, PayloadPartUuid)> = doc
                 .members
                 .iter()
                 .filter(|m| {
                     m.state == MemberState::Syncing && target.contains(&m.part_uuid.as_guid())
                 })
-                .map(|m| m.part_uuid)
+                .map(|m| (m.label(), m.part_uuid))
                 .collect();
             let parity_pus: Vec<PayloadPartUuid> = doc
                 .members
@@ -1217,19 +1136,12 @@ impl CoordState {
             && !failed_syncing_pus.is_empty()
             && let Some(pool_guid) = PoolGuid::try_new(self.boot.array_guid)
         {
-            let cp_path = crate::disk::checkpoints::checkpoints_path(
-                &self.boot.intent_log_dir,
-                &self.boot.array_guid.to_hex(),
-            );
-            let _ = self
-                .run_offload(move || {
-                    for pu in failed_syncing_pus {
-                        let _ = crate::disk::checkpoints::remove_checkpoint_for_member(
-                            &cp_path, pool_guid, pu,
-                        );
-                    }
-                })
-                .await;
+            let cp_path =
+                checkpoints_path(&self.boot.intent_log_dir, &self.boot.array_guid.to_hex());
+            for (label, pu) in failed_syncing_pus {
+                self.remove_checkpoint_offload(&cp_path, pool_guid, pu, &label)
+                    .await;
+            }
         }
         self.publish_snapshot();
         match res {
@@ -1291,6 +1203,46 @@ impl CoordState {
         })
     }
 
+    /// Shared persistence barrier for runtime/admin member failures:
+    /// optionally records runtime failure events, attempts a locked
+    /// `only_if_active` commit, returns `Err` when any config replica remains
+    /// (`total_replica_count() > 0`), and logs-and-proceeds with zero replicas.
+    async fn ensure_members_failed_persisted(
+        &self,
+        guids: Vec<Guid>,
+        record_runtime: bool,
+        kind_or_disk: &str,
+    ) -> Result<(), String> {
+        if guids.is_empty() {
+            return Ok(());
+        }
+        if record_runtime {
+            self.record_runtime_disk_failures(&guids);
+        }
+        match self.persist_failed_members(guids, true).await {
+            Ok(_) => Ok(()),
+            Err((named, e)) => {
+                let what = if record_runtime {
+                    format!("{kind_or_disk} member(s) {named:?}")
+                } else {
+                    format!("state for '{kind_or_disk}'")
+                };
+                if self.config.total_replica_count() > 0 {
+                    if record_runtime {
+                        self.transitions.set_pending_failure_persist(true);
+                    }
+                    Err(format!("could not persist failed {what}: {e}"))
+                } else {
+                    log::warn!(
+                        "could not persist failed {what} with zero remaining config replicas \
+                         (proceeding): {e}"
+                    );
+                    Ok(())
+                }
+            }
+        }
+    }
+
     /// Failed-parity persistence barrier for `ClearJob`'s `ParityTail`
     /// checkpoints: if any `Ok | Syncing` parity member is `Failed` or `Absent`
     /// in `ArrayCore` while `self.config` still records `Ok | Syncing`, persist
@@ -1300,38 +1252,13 @@ impl CoordState {
     pub(super) async fn ensure_failed_parity_persisted(&self) -> Result<(), String> {
         let stale_guids: Vec<Guid> = {
             let (doc, _) = self.config.current();
-            let health = self.core.health();
-            doc.members_with_refs()
-                .filter(|(m, dref)| {
-                    m.role() == MemberRole::Parity
-                        && matches!(m.state, MemberState::Ok | MemberState::Syncing)
-                        && health.iter().any(|&(d, h)| {
-                            d == *dref && matches!(h, DiskHealth::Failed | DiskHealth::Absent)
-                        })
-                })
-                .map(|(m, _)| m.part_uuid.as_guid())
+            unpersisted_failed_parity_pus(&doc, &self.core)
+                .into_iter()
+                .map(PayloadPartUuid::as_guid)
                 .collect()
         };
-        if stale_guids.is_empty() {
-            return Ok(());
-        }
-        self.record_runtime_disk_failures(&stale_guids);
-        match self.persist_failed_members(stale_guids, true).await {
-            Ok(_) => Ok(()),
-            Err((named, e)) if self.config.total_replica_count() > 0 => {
-                self.transitions.set_pending_failure_persist(true);
-                Err(format!(
-                    "could not persist failed parity member(s) {named:?}: {e}"
-                ))
-            }
-            Err((named, e)) => {
-                log::warn!(
-                    "could not persist failed parity member(s) {named:?} with zero remaining \
-                     config replicas (proceeding): {e}"
-                );
-                Ok(())
-            }
-        }
+        self.ensure_members_failed_persisted(stale_guids, true, "parity")
+            .await
     }
 
     /// Failed-data persistence barrier for `VdevOp::Flush` and clean-shutdown
@@ -1345,27 +1272,8 @@ impl CoordState {
     /// are healthy). Returns `Err` iff persistence fails while at least one
     /// config replica remains (`total_replica_count() > 0`).
     pub(super) async fn ensure_failed_data_persisted(&self) -> Result<(), String> {
-        let stale_guids = self.unpersisted_failed_data_guids();
-        if stale_guids.is_empty() {
-            return Ok(());
-        }
-        self.record_runtime_disk_failures(&stale_guids);
-        match self.persist_failed_members(stale_guids, true).await {
-            Ok(_) => Ok(()),
-            Err((named, e)) if self.config.total_replica_count() > 0 => {
-                self.transitions.set_pending_failure_persist(true);
-                Err(format!(
-                    "could not persist failed data member(s) {named:?}: {e}"
-                ))
-            }
-            Err((named, e)) => {
-                log::warn!(
-                    "could not persist failed data member(s) {named:?} with zero remaining \
-                     config replicas (proceeding): {e}"
-                );
-                Ok(())
-            }
-        }
+        self.ensure_members_failed_persisted(self.unpersisted_failed_data_guids(), true, "data")
+            .await
     }
 
     /// Ensure `guid` is durably marked `MemberState::Failed` before dropping
@@ -1375,18 +1283,8 @@ impl CoordState {
         disk: &str,
         guid: Guid,
     ) -> Result<(), String> {
-        match self.persist_failed_members(vec![guid], true).await {
-            Ok(_) => Ok(()),
-            Err((_, e)) if self.config.total_replica_count() > 0 => Err(format!(
-                "could not persist failed state for '{disk}' before rebuild: {e}"
-            )),
-            Err((_, e)) => {
-                log::warn!(
-                    "could not persist failed state for '{disk}' with zero remaining config replicas (proceeding): {e}"
-                );
-                Ok(())
-            }
-        }
+        self.ensure_members_failed_persisted(vec![guid], false, disk)
+            .await
     }
 
     /// Wait briefly for any in-flight IO on a newly failed member to release
@@ -1426,15 +1324,12 @@ impl CoordState {
         if self.config.commit_in_flight() {
             return;
         }
-        let health = self.core.health();
         let stale_guids: Vec<Guid> = self
             .member_statuses()
             .into_iter()
             .filter(|m| {
                 matches!(m.state, MemberState::Ok | MemberState::Syncing)
-                    && health
-                        .iter()
-                        .any(|&(d, h)| d == m.dref && h == DiskHealth::Failed)
+                    && self.core.disk_health(m.dref) == Some(DiskHealth::Failed)
             })
             .map(|m| m.guid)
             .collect();
@@ -1509,6 +1404,64 @@ fn check_online_preconditions(read_only: bool, resyncing: bool) -> Result<(), Co
     Ok(())
 }
 
+/// Return `PayloadPartUuid`s of `Ok | Syncing` parity members that are
+/// `Failed` or `Absent` in `core` (not yet persisted as `MemberState::Failed`).
+pub(super) fn unpersisted_failed_parity_pus(doc: &ArrayMeta, core: &Core) -> Vec<PayloadPartUuid> {
+    doc.members_with_refs()
+        .filter(|(m, dref)| {
+            m.role() == MemberRole::Parity
+                && matches!(m.state, MemberState::Ok | MemberState::Syncing)
+                && matches!(
+                    core.disk_health(*dref),
+                    Some(DiskHealth::Failed | DiskHealth::Absent)
+                )
+        })
+        .map(|(m, _)| m.part_uuid)
+        .collect()
+}
+
+/// Verify that a replace/reattach target is currently `Failed` or `Absent`.
+pub(super) fn check_member_failed_health(
+    health: Option<DiskHealth>,
+    disk: &str,
+) -> Result<(), String> {
+    if !matches!(health, Some(DiskHealth::Failed | DiskHealth::Absent)) {
+        let health_label = health.map_or("unknown", |h| h.name());
+        return Err(format!(
+            "replace target '{disk}' is not failed (health: {health_label})"
+        ));
+    }
+    Ok(())
+}
+
+fn online_action_verb(action: &PlanAction) -> &'static str {
+    match action {
+        PlanAction::DiskFail { .. } => "fail",
+        PlanAction::DiskReplace { .. } => "replace",
+        PlanAction::DiskReattach { .. } => "reattach",
+    }
+}
+
+fn reject_if_clearing(
+    verb: &str,
+    member_name: &str,
+    state: Option<MemberState>,
+    health: Option<DiskHealth>,
+) -> Result<(), String> {
+    if state == Some(MemberState::Clearing)
+        || matches!(
+            health,
+            Some(DiskHealth::Clearing | DiskHealth::ClearingFailed)
+        )
+    {
+        return Err(format!(
+            "cannot {verb} clearing data member '{member_name}': stop the pool and run \
+             `ferraid disk remove` to drop it without parity resync"
+        ));
+    }
+    Ok(())
+}
+
 fn online_action_target_disk(action: &PlanAction) -> &str {
     match action {
         PlanAction::DiskFail { disk }
@@ -1552,28 +1505,13 @@ pub(crate) fn preview_online_plan(
         |m| m.dev_path.as_str(),
     )
     .map_err(|e| CoordRpcError::err(RpcErrorCode::NotFound, e))?;
-    if matches!(
-        action,
-        PlanAction::DiskFail { .. }
-            | PlanAction::DiskReplace { .. }
-            | PlanAction::DiskReattach { .. }
-    ) && (m.state == MemberState::Clearing
-        || matches!(m.health, DiskHealth::Clearing | DiskHealth::ClearingFailed))
-    {
-        let verb = match action {
-            PlanAction::DiskFail { .. } => "fail",
-            PlanAction::DiskReplace { .. } => "replace",
-            PlanAction::DiskReattach { .. } => "reattach",
-        };
-        return Err(CoordRpcError::err(
-            RpcErrorCode::InvalidState,
-            format!(
-                "cannot {verb} clearing data member '{}': stop the pool and run \
-                 `ferraid disk remove` to drop it without parity resync",
-                m.label()
-            ),
-        ));
-    }
+    reject_if_clearing(
+        online_action_verb(action),
+        &m.label(),
+        Some(m.state),
+        Some(m.health),
+    )
+    .map_err(|msg| CoordRpcError::err(RpcErrorCode::InvalidState, msg))?;
     let rec_path = (!m.dev_path.is_empty()).then(|| PathBuf::from(&m.dev_path));
     let target_member = Some((m.label(), m.guid, m.role, rec_path));
 

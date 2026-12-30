@@ -43,9 +43,9 @@ use crate::coordinator::{
     self, AttachedVdevBinding, CoordHandle, CoordMsg, IoReply, QueueBridge, VdevOp,
 };
 use crate::disk::pool_lock::{
-    RUNTIME_FILES_LOCK, UBLK_TABLE_SCHEMA_VERSION, UblkDeviceEntry, UblkRecoveryTable,
-    ensure_member_symlink, read_ublk_table, remove_pool_symlinks_for_pool, remove_ublk_table,
-    write_ublk_table,
+    UBLK_TABLE_SCHEMA_VERSION, UblkConfigHashMode, UblkDeviceEntry, UblkRecoveryTable,
+    ensure_member_symlink, read_ublk_table, remove_pool_symlinks_for_pool,
+    remove_ublk_device_locked, remove_ublk_table_locked, upsert_ublk_device_locked,
 };
 use crate::io::metered_dev::AtomicIoClassHist;
 
@@ -148,11 +148,8 @@ impl super::UblkIoHandler for VdQueueHandler {
     }
 
     async fn handle_io(&self, q: &UblkQueue<'_>, tag: u16, io_buf: &mut [u8]) -> i32 {
-        let iod = q.get_iod(tag);
         let t0 = Instant::now();
-        let op = iod.op_flags & 0xff;
-        let off = iod.start_sector << 9;
-        let bytes = u64::from(iod.nr_sectors) << 9;
+        let (op, off, bytes) = super::decode_ublk_iod(q.get_iod(tag));
 
         if self.read_only
             && matches!(
@@ -338,6 +335,39 @@ pub struct VdevInfo {
     pub guest_telemetry: Arc<AtomicIoClassHist>,
 }
 
+impl VdevInfo {
+    fn to_binding(&self) -> AttachedVdevBinding {
+        AttachedVdevBinding {
+            dref: self.dref,
+            label: self.label.clone(),
+            dev_id: self.dev_id,
+            bdev_path: self.bdev_path.display().to_string(),
+            symlink_path: self.symlink_path.as_ref().map(|p| p.display().to_string()),
+            size_bytes: self.size_bytes,
+            guest_telemetry: self.guest_telemetry.clone(),
+        }
+    }
+}
+
+fn try_attach_member_symlink(
+    symlink_base_dir: Option<&Path>,
+    pool_name: &str,
+    pool_guid_hex: &str,
+    vdev: &mut VdevInfo,
+) {
+    let Some(base) = symlink_base_dir else {
+        return;
+    };
+    match ensure_member_symlink(base, pool_name, &vdev.label, &vdev.bdev_path, pool_guid_hex) {
+        Ok(link) => vdev.symlink_path = Some(link),
+        Err(e) => log::warn!(
+            "failed to create member symlink for {}/{}: {e:#}",
+            pool_name,
+            vdev.label
+        ),
+    }
+}
+
 /// Optional runtime context for `UBLK_F_USER_RECOVERY` (`ublk.json`) and
 /// `/dev/disk/by-ferraid/<pool>/<member>` symlink management passed to
 /// [`attach_or_recover_vdevs`].
@@ -361,152 +391,6 @@ pub(crate) struct ExpectedVdev {
 pub(crate) enum RecoveryTableCheck {
     Valid(Vec<i32>),
     Invalid(String),
-}
-
-/// Extract the numeric slot index from a deterministic `data-<N>` label for
-/// numeric (non-lexicographic) sorting so `"data-2"` always precedes
-/// `"data-10"`.
-fn parse_data_slot_index(label: &str) -> Option<u32> {
-    label.strip_prefix("data-")?.parse::<u32>().ok()
-}
-
-fn sort_ublk_entries_by_numeric_slot(devices: &mut [UblkDeviceEntry]) {
-    devices.sort_by(|a, b| {
-        let ka = (
-            parse_data_slot_index(&a.label).unwrap_or(u32::MAX),
-            a.label.as_str(),
-        );
-        let kb = (
-            parse_data_slot_index(&b.label).unwrap_or(u32::MAX),
-            b.label.as_str(),
-        );
-        ka.cmp(&kb)
-    });
-}
-
-/// How [`record_vdev_in_ublk_table`] updates `table.config_hash` when an
-/// existing `ublk.json` table for the same `pool_guid` is already present.
-#[derive(Clone)]
-enum RecordUblkHashMode {
-    /// Boot-time fresh/reattached vdev registration: overwrite `config_hash`
-    /// with the adopted boot `ArrayMeta` hash.
-    Overwrite(String),
-    /// Late-attach registration: preserve any existing `table.config_hash`
-    /// (already kept fresh under `config.lock()` by `sync_ublk_config_hash`, so
-    /// an earlier `LateAttachRequest` can never regress a newer config commit's
-    /// hash), initializing with this hash only when creating a new table.
-    PreserveOrInit(String),
-}
-
-impl RecordUblkHashMode {
-    fn as_str(&self) -> &str {
-        match self {
-            Self::Overwrite(h) | Self::PreserveOrInit(h) => h,
-        }
-    }
-}
-
-/// Atomically record or update one vdev entry in `ublk.json` under
-/// [`RUNTIME_FILES_LOCK`], keeping `table.devices` sorted by numeric slot
-/// index (`data-0`, `data-2`, `data-10`). Called right after
-/// `UblkCtrlBuilder::build()` and strictly BEFORE `UBLK_U_CMD_START_DEV`
-/// exposes `/dev/ublkb<dev_id>` so `ferraid internal udev-link` never races
-/// with vdev startup.
-fn record_vdev_in_ublk_table(
-    path: &Path,
-    pool_guid_hex: &str,
-    hash_mode: &RecordUblkHashMode,
-    entry: UblkDeviceEntry,
-) -> Result<()> {
-    let _serial = RUNTIME_FILES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut table = match read_ublk_table(path)? {
-        Some(mut t)
-            if t.pool_guid == pool_guid_hex && t.schema_version == UBLK_TABLE_SCHEMA_VERSION =>
-        {
-            if let RecordUblkHashMode::Overwrite(ref h) = *hash_mode {
-                t.config_hash = h.clone();
-            }
-            t
-        }
-        _ => UblkRecoveryTable {
-            schema_version: UBLK_TABLE_SCHEMA_VERSION,
-            pool_guid: pool_guid_hex.to_string(),
-            config_hash: hash_mode.as_str().to_string(),
-            recovery_reissue: true,
-            devices: Vec::new(),
-        },
-    };
-    if let Some(existing) = table.devices.iter_mut().find(|d| d.label == entry.label) {
-        *existing = entry;
-    } else {
-        table.devices.push(entry);
-    }
-    sort_ublk_entries_by_numeric_slot(&mut table.devices);
-    write_ublk_table(path, &table)
-}
-
-/// Atomically remove a single failed `(label, dev_id)` entry from `ublk.json`
-/// under [`RUNTIME_FILES_LOCK`] when a late-attached vdev fails `START_DEV`
-/// after `on_pre_start` already recorded it and its kernel device was cleanly
-/// deleted.
-fn remove_vdev_from_ublk_table_locked(
-    path: &Path,
-    pool_guid_hex: &str,
-    label: &str,
-    dev_id: i32,
-) -> Result<()> {
-    let _serial = RUNTIME_FILES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(mut table) = read_ublk_table(path)? else {
-        return Ok(());
-    };
-    if table.pool_guid != pool_guid_hex || table.schema_version != UBLK_TABLE_SCHEMA_VERSION {
-        return Ok(());
-    }
-    let before = table.devices.len();
-    table
-        .devices
-        .retain(|d| !(d.label == label && d.dev_id == dev_id));
-    if table.devices.len() != before {
-        write_ublk_table(path, &table)?;
-    }
-    Ok(())
-}
-
-/// Build the shared `on_pre_start` callback + `pre_started_dev_id` atomic
-/// tracker used by both boot-time [`spawn_all_vdevs`] and online
-/// [`ArrayHandle::attach_late_vdev`] to persist `(label, dev_id, size_bytes)`
-/// into `ublk.json` strictly before `UBLK_U_CMD_START_DEV`.
-fn make_pre_start_hook(
-    ublk_json_path: Option<PathBuf>,
-    pool_guid_hex: String,
-    hash_mode: RecordUblkHashMode,
-    label: String,
-    size_bytes: u64,
-) -> (Arc<AtomicI32>, Box<dyn FnOnce(i32) + Send>) {
-    let pre_started_dev_id = Arc::new(AtomicI32::new(-1));
-    let pre_started_flag = Arc::clone(&pre_started_dev_id);
-    let hook = Box::new(move |dev_id: i32| {
-        pre_started_flag.store(dev_id, Ordering::Release);
-        if let Some(ref path) = ublk_json_path {
-            let entry = UblkDeviceEntry {
-                label: label.clone(),
-                dev_id,
-                size_bytes,
-            };
-            if let Err(e) = record_vdev_in_ublk_table(path, &pool_guid_hex, &hash_mode, entry) {
-                log::warn!(
-                    "failed to pre-record vdev {label} (dev_id={dev_id}) in {}: {e:#}",
-                    path.display()
-                );
-            }
-        }
-    });
-    (pre_started_dev_id, hook)
-}
-
-fn remove_ublk_table_locked(path: &Path) -> Result<()> {
-    let _serial = RUNTIME_FILES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    remove_ublk_table(path)
 }
 
 /// Pure validation of a persisted [`UblkRecoveryTable`] against the assembled
@@ -589,10 +473,6 @@ pub(crate) fn validate_recovery_table(
     RecoveryTableCheck::Valid(ids)
 }
 
-pub(super) fn logical_bs_shift_for_io_align(io_align: u32) -> u8 {
-    io_align.max(512).trailing_zeros() as u8
-}
-
 /// Pure validation of a quiesced kernel ublk device's state and basic params
 /// against expected byte size, `UBLK_ATTR_READ_ONLY` bit, and logical block
 /// size (`logical_bs_shift`).
@@ -622,7 +502,7 @@ fn verify_quiesced_vdev_params(
             "ublk {dev_id} read_only={kernel_read_only} != expected {expected_read_only}"
         ));
     }
-    let expected_lbs_shift = logical_bs_shift_for_io_align(expected_io_align);
+    let expected_lbs_shift = super::logical_bs_shift_for_io_align(expected_io_align);
     if params.basic.logical_bs_shift != expected_lbs_shift {
         return Err(format!(
             "ublk {dev_id} logical_bs_shift {} ({} bytes) != expected {} ({} bytes)",
@@ -765,6 +645,8 @@ fn probe_quiesced_vdev(
     )
 }
 
+type DelErrors = Vec<(i32, libublk::UblkError)>;
+
 /// Two-phase ublk teardown to prevent kernel AB-BA D-state deadlocks:
 /// 1. Pass 1: `kill_dev()` across ALL `kill_ids` so every queue unblocks.
 /// 2. Run `between_kill_and_del()` (e.g. joining `dev_threads`, which already
@@ -778,7 +660,7 @@ fn teardown_ublk_devices(
     kill_ids: &[i32],
     del_ids: &[i32],
     between_kill_and_del: impl FnOnce(),
-) -> (usize, usize, Vec<(i32, libublk::UblkError)>) {
+) -> (usize, usize, DelErrors) {
     let mut killed = 0usize;
     for &dev_id in kill_ids {
         if dev_id < 0 {
@@ -793,7 +675,7 @@ fn teardown_ublk_devices(
     between_kill_and_del();
 
     let mut deleted = 0usize;
-    let mut del_errors: Vec<(i32, libublk::UblkError)> = Vec::new();
+    let mut del_errors: DelErrors = Vec::new();
     for &dev_id in del_ids {
         if dev_id < 0 {
             continue;
@@ -811,11 +693,7 @@ fn teardown_ublk_devices(
     (killed, deleted, del_errors)
 }
 
-fn format_del_errors(
-    pool_guid: &str,
-    noun: &str,
-    mut del_errors: Vec<(i32, libublk::UblkError)>,
-) -> anyhow::Error {
+fn format_del_errors(pool_guid: &str, noun: &str, mut del_errors: DelErrors) -> anyhow::Error {
     let failed_count = del_errors.len();
     let detail = del_errors
         .iter()
@@ -837,7 +715,7 @@ fn teardown_attached_vdevs(
     backend: &dyn UblkCtrlBackend,
     vdevs: &[VdevInfo],
     dev_threads: &mut Vec<JoinHandle<()>>,
-) -> Vec<(i32, libublk::UblkError)> {
+) -> DelErrors {
     let kill_ids: Vec<i32> = vdevs.iter().map(|v| v.dev_id).collect();
     // Run Pass 2 `del_dev` across ALL vdevs after joining queue threads:
     // - Reattached (`UBLK_DEV_F_RECOVER_DEV`) devices require explicit deletion
@@ -905,7 +783,7 @@ pub fn force_delete_quiesced_vdevs_checked_with_backend(
 fn force_delete_quiesced_vdevs_report(
     backend: &dyn UblkCtrlBackend,
     table: &UblkRecoveryTable,
-) -> (usize, Vec<(i32, libublk::UblkError)>) {
+) -> (usize, DelErrors) {
     let ids: Vec<i32> = table
         .devices
         .iter()
@@ -1030,94 +908,38 @@ impl ArrayHandle {
             return Ok(None);
         }
 
-        let DiskRef::Data(core_idx) = req.vdev.dref else {
-            anyhow::bail!("late-attach target {:?} is not a data vdev", req.vdev.dref);
-        };
         let pool_guid_hex = self.meta.array_guid.to_hex();
-        let bridge = QueueBridge::new()?;
-        let guest_telemetry = Arc::new(AtomicIoClassHist::new());
-        let thread_telem = guest_telemetry.clone();
-
         let pre_start_path = (!self.user_recovery_unavailable)
-            .then(|| self.ublk_json_path.clone())
+            .then_some(self.ublk_json_path.as_deref())
             .flatten();
-        let (pre_started_dev_id, on_pre_start) = make_pre_start_hook(
-            pre_start_path.clone(),
-            pool_guid_hex.clone(),
-            RecordUblkHashMode::PreserveOrInit(self.config_hash_hex.clone()),
-            req.vdev.label.clone(),
-            req.vdev.size_bytes,
-        );
-
-        let SpawnedUblkVdev {
-            dev_id,
-            user_recovery_unavailable: unavail,
-            thread,
-        } = match self.backend.spawn_vdev(
-            UblkVdevSpawnParams {
-                vdev: core_idx as usize,
-                size_bytes: req.vdev.size_bytes,
-                io_align: req.vdev.io_align,
-                read_only: self.read_only,
-                recover_dev_id: None,
-                coord: self.coord.clone(),
-                bridge,
-                guest_telemetry: thread_telem,
-            },
-            on_pre_start,
-        ) {
-            Ok(res) => res,
-            Err(e) => {
-                let failed_id = pre_started_dev_id.load(Ordering::Acquire);
-                if failed_id >= 0 {
-                    let (_, _, extra_errs) =
-                        teardown_ublk_devices(&*self.backend, &[failed_id], &[failed_id], || {});
-                    if !extra_errs.is_empty() {
-                        let del_err =
-                            format_del_errors(&pool_guid_hex, "ublk device(s)", extra_errs);
-                        log::warn!("{del_err:#}");
-                        return Err(e.context(format!("{del_err:#}")));
-                    }
-                    // Kernel device deleted cleanly: roll back the dead
-                    // pre-recorded entry from `ublk.json` so future
-                    // `UBLK_F_USER_RECOVERY` restarts are never poisoned.
-                    if let Some(ref path) = pre_start_path
-                        && let Err(rm_err) = remove_vdev_from_ublk_table_locked(
-                            path,
-                            &pool_guid_hex,
-                            &req.vdev.label,
-                            failed_id,
-                        )
-                    {
-                        log::warn!(
-                            "failed to remove failed late-attach entry {} (dev_id={failed_id}) from {}: {rm_err:#}",
-                            req.vdev.label,
-                            path.display()
-                        );
-                    }
-                }
-                return Err(e);
+        let (vdev_info, thread, unavail) = spawn_one_vdev_with_rollback(
+            &*self.backend,
+            &self.coord,
+            &req.vdev,
+            self.read_only,
+            None,
+            pre_start_path,
+            &pool_guid_hex,
+            UblkConfigHashMode::PreserveOrInit(self.config_hash_hex.clone()),
+        )
+        .map_err(|(e, del_errors)| {
+            if del_errors.is_empty() {
+                e
+            } else {
+                let del_err = format_del_errors(&pool_guid_hex, "ublk device(s)", del_errors);
+                log::warn!("{del_err:#}");
+                e.context(format!("{del_err:#}"))
             }
-        };
+        })?;
         self.user_recovery_unavailable |= unavail;
 
         // STOP-RACE GUARD: unconditionally append `(VdevInfo, JoinHandle)` into
         // `ArrayHandle::{vdevs, dev_threads}` BEFORE re-checking `stopping` so
         // `do_stop_with_phases()` always tears down every spawned ublk device
         // and queue thread cleanly in two-phase `kill_dev -> join -> del_dev` order.
-        let bdev_path = PathBuf::from(format!("/dev/ublkb{dev_id}"));
-        let dref = req.vdev.dref;
-        let label = req.vdev.label;
-        let size_bytes = req.vdev.size_bytes;
-        self.vdevs.push(VdevInfo {
-            dref,
-            label: label.clone(),
-            dev_id,
-            bdev_path: bdev_path.clone(),
-            symlink_path: None,
-            size_bytes,
-            guest_telemetry: guest_telemetry.clone(),
-        });
+        let dref = vdev_info.dref;
+        let dev_id = vdev_info.dev_id;
+        self.vdevs.push(vdev_info);
         self.vdevs.sort_by_key(|v| match v.dref {
             DiskRef::Data(i) => i,
             DiskRef::Parity(j) => j,
@@ -1126,52 +948,31 @@ impl ArrayHandle {
             self.dev_threads.push(t);
         }
 
-        if stopping.load(Ordering::Acquire) {
-            log::info!(
-                "late-attach of {label} (ublk {dev_id}) raced with stop; deferring teardown to stop path"
-            );
-            return Ok(None);
-        }
-
         let idx = self
             .vdevs
             .iter()
             .position(|v| v.dref == dref)
             .expect("just inserted vdev");
-        let mut symlink_str = None;
-        if let Some(ref base) = self.symlink_base_dir {
-            match ensure_member_symlink(
-                base,
-                &self.meta.array_name,
-                &label,
-                &bdev_path,
-                &pool_guid_hex,
-            ) {
-                Ok(link) => {
-                    symlink_str = Some(link.display().to_string());
-                    self.vdevs[idx].symlink_path = Some(link);
-                }
-                Err(e) => log::warn!(
-                    "failed to create member symlink for late-attached {}/{}: {e:#}",
-                    self.meta.array_name,
-                    label
-                ),
-            }
+        if stopping.load(Ordering::Acquire) {
+            log::info!(
+                "late-attach of {} (ublk {dev_id}) raced with stop; deferring teardown to stop path",
+                self.vdevs[idx].label
+            );
+            return Ok(None);
         }
 
-        self.coord.add_vdev(AttachedVdevBinding {
-            dref,
-            label: label.clone(),
-            dev_id,
-            bdev_path: bdev_path.display().to_string(),
-            symlink_path: symlink_str,
-            size_bytes,
-            guest_telemetry,
-        });
+        try_attach_member_symlink(
+            self.symlink_base_dir.as_deref(),
+            &self.meta.array_name,
+            &pool_guid_hex,
+            &mut self.vdevs[idx],
+        );
+
+        self.coord.add_vdev(self.vdevs[idx].to_binding());
         log::info!(
             "late-attached vdev {} as {} (config seqno {})",
-            label,
-            bdev_path.display(),
+            self.vdevs[idx].label,
+            self.vdevs[idx].bdev_path.display(),
             self.seqno
         );
         Ok(Some(idx))
@@ -1583,7 +1384,6 @@ pub fn attach_or_recover_vdevs_with_backend(
             &boot,
             &boot_exposed_vdevs,
             Some(ids),
-            &expected_vdevs,
             &pool_guid_hex,
             &config_hash_hex,
             ublk_json_path.as_deref(),
@@ -1628,7 +1428,6 @@ pub fn attach_or_recover_vdevs_with_backend(
                 &boot,
                 &boot_exposed_vdevs,
                 None,
-                &expected_vdevs,
                 &pool_guid_hex,
                 &config_hash_hex,
                 ublk_json_path.as_deref(),
@@ -1643,23 +1442,13 @@ pub fn attach_or_recover_vdevs_with_backend(
         };
 
     // 3. Create/refresh `/dev/disk/by-ferraid/<pool>/<member>` symlinks.
-    if let Some(ref base) = symlink_base_dir {
-        for v in &mut vdevs {
-            match ensure_member_symlink(
-                base,
-                &boot.meta.array_name,
-                &v.label,
-                &v.bdev_path,
-                &pool_guid_hex,
-            ) {
-                Ok(link) => v.symlink_path = Some(link),
-                Err(e) => log::warn!(
-                    "failed to create member symlink for {}/{}: {e:#}",
-                    boot.meta.array_name,
-                    v.label
-                ),
-            }
-        }
+    for v in &mut vdevs {
+        try_attach_member_symlink(
+            symlink_base_dir.as_deref(),
+            &boot.meta.array_name,
+            &pool_guid_hex,
+            v,
+        );
     }
 
     // 4. Each vdev was already recorded into `ublk.json` pre-start; remove any
@@ -1669,18 +1458,7 @@ pub fn attach_or_recover_vdevs_with_backend(
     }
 
     // 5. Register vdevs & guest telemetry handles with the coordinator.
-    let bindings: Vec<AttachedVdevBinding> = vdevs
-        .iter()
-        .map(|v| AttachedVdevBinding {
-            dref: v.dref,
-            label: v.label.clone(),
-            dev_id: v.dev_id,
-            bdev_path: v.bdev_path.display().to_string(),
-            symlink_path: v.symlink_path.as_ref().map(|p| p.display().to_string()),
-            size_bytes: v.size_bytes,
-            guest_telemetry: v.guest_telemetry.clone(),
-        })
-        .collect();
+    let bindings: Vec<AttachedVdevBinding> = vdevs.iter().map(VdevInfo::to_binding).collect();
     let active_ublk_path = (!user_recovery_unavailable)
         .then(|| ublk_json_path.clone())
         .flatten();
@@ -1731,13 +1509,119 @@ fn cleanup_failed_fresh_ublk_table(recover_ids: Option<&[i32]>, ublk_json_path: 
     }
 }
 
+type SpawnOneResult =
+    std::result::Result<(VdevInfo, Option<JoinHandle<()>>, bool), (anyhow::Error, DelErrors)>;
+
+/// Spawn or user-recover a single ublk data vdev, persisting `(label, dev_id,
+/// size_bytes)` into `ublk.json` strictly before `UBLK_U_CMD_START_DEV` and
+/// rolling back any freshly created device + dead `ublk.json` entry if
+/// `START_DEV` fails after `on_pre_start`.
+#[allow(clippy::too_many_arguments)]
+fn spawn_one_vdev_with_rollback(
+    backend: &dyn UblkCtrlBackend,
+    coord: &CoordHandle,
+    vspec: &coordinator::VdevSpec,
+    read_only: bool,
+    recover_dev_id: Option<i32>,
+    ublk_json_path: Option<&Path>,
+    pool_guid_hex: &str,
+    hash_mode: UblkConfigHashMode,
+) -> SpawnOneResult {
+    let DiskRef::Data(core_idx) = vspec.dref else {
+        return Err((
+            anyhow::anyhow!("non-data vdev spec {:?}", vspec.dref),
+            Vec::new(),
+        ));
+    };
+    let bridge = QueueBridge::new().map_err(|e| (e, Vec::new()))?;
+    let guest_telemetry = Arc::new(AtomicIoClassHist::new());
+    let thread_telem = guest_telemetry.clone();
+
+    let pre_started_dev_id = Arc::new(AtomicI32::new(-1));
+    let pre_started_flag = Arc::clone(&pre_started_dev_id);
+    let pre_start_path = ublk_json_path.map(Path::to_path_buf);
+    let pre_start_guid = pool_guid_hex.to_string();
+    let pre_start_label = vspec.label.clone();
+    let pre_start_size = vspec.size_bytes;
+    let on_pre_start: Box<dyn FnOnce(i32) + Send> = Box::new(move |dev_id: i32| {
+        pre_started_flag.store(dev_id, Ordering::Release);
+        if let Some(ref path) = pre_start_path {
+            let entry = UblkDeviceEntry {
+                label: pre_start_label.clone(),
+                dev_id,
+                size_bytes: pre_start_size,
+            };
+            if let Err(e) = upsert_ublk_device_locked(path, &pre_start_guid, &hash_mode, entry) {
+                log::warn!(
+                    "failed to pre-record vdev {pre_start_label} (dev_id={dev_id}) in {}: {e:#}",
+                    path.display()
+                );
+            }
+        }
+    });
+
+    let SpawnedUblkVdev {
+        dev_id,
+        user_recovery_unavailable,
+        thread,
+    } = match backend.spawn_vdev(
+        UblkVdevSpawnParams {
+            vdev: core_idx as usize,
+            size_bytes: vspec.size_bytes,
+            io_align: vspec.io_align,
+            read_only,
+            recover_dev_id,
+            coord: coord.clone(),
+            bridge,
+            guest_telemetry: thread_telem,
+        },
+        on_pre_start,
+    ) {
+        Ok(res) => res,
+        Err(e) => {
+            let failed_id = pre_started_dev_id.load(Ordering::Acquire);
+            if recover_dev_id.is_none() && failed_id >= 0 {
+                let (_, _, del_errors) =
+                    teardown_ublk_devices(backend, &[failed_id], &[failed_id], || {});
+                if !del_errors.is_empty() {
+                    return Err((e, del_errors));
+                }
+                // Kernel device deleted cleanly: roll back the dead
+                // pre-recorded entry from `ublk.json` so future
+                // `UBLK_F_USER_RECOVERY` restarts are never poisoned.
+                if let Some(path) = ublk_json_path
+                    && let Err(rm_err) =
+                        remove_ublk_device_locked(path, pool_guid_hex, &vspec.label, failed_id)
+                {
+                    log::warn!(
+                        "failed to remove failed vdev entry {} (dev_id={failed_id}) from {}: {rm_err:#}",
+                        vspec.label,
+                        path.display()
+                    );
+                }
+            }
+            return Err((e, Vec::new()));
+        }
+    };
+
+    let info = VdevInfo {
+        dref: vspec.dref,
+        label: vspec.label.clone(),
+        dev_id,
+        bdev_path: PathBuf::from(format!("/dev/ublkb{dev_id}")),
+        symlink_path: None,
+        size_bytes: vspec.size_bytes,
+        guest_telemetry,
+    };
+    Ok((info, thread, user_recovery_unavailable))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_all_vdevs(
     backend: &dyn UblkCtrlBackend,
     boot: &coordinator::CoordinatorBoot,
     exposed_vdevs: &[&coordinator::VdevSpec],
     recover_ids: Option<&[i32]>,
-    expected_vdevs: &[ExpectedVdev],
     pool_guid_hex: &str,
     config_hash_hex: &str,
     ublk_json_path: Option<&Path>,
@@ -1745,67 +1629,23 @@ fn spawn_all_vdevs(
     let mut vdevs = Vec::with_capacity(exposed_vdevs.len());
     let mut dev_threads = Vec::with_capacity(exposed_vdevs.len());
     let mut user_recovery_unavailable = false;
-    let read_only = boot.read_only;
 
     for (exposed_idx, &vspec) in exposed_vdevs.iter().enumerate() {
-        let DiskRef::Data(core_idx) = vspec.dref else {
-            anyhow::bail!("non-data vdev spec {:?} in boot vdevs", vspec.dref);
-        };
-        let label = &vspec.label;
-        let size = vspec.size_bytes;
-        let io_align = vspec.io_align;
         let recover_dev_id = recover_ids.map(|ids| ids[exposed_idx]);
-        let bridge = match QueueBridge::new() {
-            Ok(b) => b,
-            Err(e) => {
-                let del_errors = teardown_attached_vdevs(backend, &vdevs, &mut dev_threads);
-                if del_errors.is_empty() {
-                    cleanup_failed_fresh_ublk_table(recover_ids, ublk_json_path);
-                    return Err(e);
-                }
-                let del_err = format_del_errors(pool_guid_hex, "ublk device(s)", del_errors);
-                log::warn!("{del_err:#}");
-                return Err(e.context(format!("{del_err:#}")));
-            }
-        };
-        let coord = boot.handle.clone();
-        let guest_telemetry = Arc::new(AtomicIoClassHist::new());
-        let thread_telem = guest_telemetry.clone();
-
-        let (pre_started_dev_id, on_pre_start) = make_pre_start_hook(
-            ublk_json_path.map(Path::to_path_buf),
-            pool_guid_hex.to_string(),
-            RecordUblkHashMode::Overwrite(config_hash_hex.to_string()),
-            expected_vdevs[exposed_idx].label.clone(),
-            expected_vdevs[exposed_idx].size_bytes,
-        );
-
-        let SpawnedUblkVdev {
-            dev_id,
-            user_recovery_unavailable: unavail,
-            thread,
-        } = match backend.spawn_vdev(
-            UblkVdevSpawnParams {
-                vdev: core_idx as usize,
-                size_bytes: size,
-                io_align,
-                read_only,
-                recover_dev_id,
-                coord,
-                bridge,
-                guest_telemetry: thread_telem,
-            },
-            on_pre_start,
+        let (vdev_info, thread, unavail) = match spawn_one_vdev_with_rollback(
+            backend,
+            &boot.handle,
+            vspec,
+            boot.read_only,
+            recover_dev_id,
+            ublk_json_path,
+            pool_guid_hex,
+            UblkConfigHashMode::Overwrite(config_hash_hex.to_string()),
         ) {
             Ok(res) => res,
-            Err(e) => {
+            Err((e, failed_del_errors)) => {
                 let mut del_errors = teardown_attached_vdevs(backend, &vdevs, &mut dev_threads);
-                let failed_id = pre_started_dev_id.load(Ordering::Acquire);
-                if recover_ids.is_none() && failed_id >= 0 {
-                    let (_, _, extra_errs) =
-                        teardown_ublk_devices(backend, &[failed_id], &[failed_id], || {});
-                    del_errors.extend(extra_errs);
-                }
+                del_errors.extend(failed_del_errors);
                 if del_errors.is_empty() {
                     cleanup_failed_fresh_ublk_table(recover_ids, ublk_json_path);
                     return Err(e);
@@ -1816,16 +1656,7 @@ fn spawn_all_vdevs(
             }
         };
         user_recovery_unavailable |= unavail;
-
-        vdevs.push(VdevInfo {
-            dref: vspec.dref,
-            label: label.clone(),
-            dev_id,
-            bdev_path: PathBuf::from(format!("/dev/ublkb{dev_id}")),
-            symlink_path: None,
-            size_bytes: size,
-            guest_telemetry,
-        });
+        vdevs.push(vdev_info);
         if let Some(t) = thread {
             dev_threads.push(t);
         }
@@ -1846,13 +1677,6 @@ fn spawn_vdev_device<F: FnOnce(i32) + Send + 'static>(
     guest_telemetry: Arc<AtomicIoClassHist>,
     on_pre_start: F,
 ) -> Result<((i32, bool), JoinHandle<()>)> {
-    let lbs_shift = logical_bs_shift_for_io_align(io_align);
-    let pbs_shift = lbs_shift.max(12);
-    let extra_attrs = if read_only {
-        libublk::sys::UBLK_ATTR_READ_ONLY
-    } else {
-        0
-    };
     let mode = match recover_dev_id {
         Some(dev_id) => super::UblkCtrlMode::Recover(dev_id),
         None => super::UblkCtrlMode::FreshWithUserRecovery,
@@ -1869,13 +1693,11 @@ fn spawn_vdev_device<F: FnOnce(i32) + Send + 'static>(
             let tgt_init = move |dev: &mut UblkDev| {
                 let tgt = &mut dev.tgt;
                 tgt.dev_size = size;
-                tgt.params = super::basic_ublk_params(
+                tgt.params = super::basic_ublk_params_for_io_align(
                     size,
                     dev.dev_info.max_io_buf_bytes,
-                    lbs_shift,
-                    pbs_shift,
-                    pbs_shift,
-                    extra_attrs,
+                    io_align,
+                    read_only,
                 );
                 Ok(())
             };
@@ -1921,6 +1743,7 @@ fn spawn_vdev_device<F: FnOnce(i32) + Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::disk::pool_lock::write_ublk_table;
 
     fn sample_expected() -> Vec<ExpectedVdev> {
         vec![
@@ -2231,10 +2054,10 @@ mod tests {
             dev_id: 2,
             size_bytes: 16 << 20,
         };
-        record_vdev_in_ublk_table(
+        upsert_ublk_device_locked(
             &ublk_path,
             &pool_guid,
-            &RecordUblkHashMode::Overwrite(cfg_hash.clone()),
+            &UblkConfigHashMode::Overwrite(cfg_hash.clone()),
             e0.clone(),
         )
         .unwrap();
@@ -2248,10 +2071,10 @@ mod tests {
             dev_id: 5,
             size_bytes: 32 << 20,
         };
-        record_vdev_in_ublk_table(
+        upsert_ublk_device_locked(
             &ublk_path,
             &pool_guid,
-            &RecordUblkHashMode::Overwrite(cfg_hash.clone()),
+            &UblkConfigHashMode::Overwrite(cfg_hash.clone()),
             e1.clone(),
         )
         .unwrap();
@@ -2264,10 +2087,10 @@ mod tests {
             dev_id: 9,
             size_bytes: 24 << 20,
         };
-        record_vdev_in_ublk_table(
+        upsert_ublk_device_locked(
             &ublk_path,
             &pool_guid,
-            &RecordUblkHashMode::Overwrite(cfg_hash),
+            &UblkConfigHashMode::Overwrite(cfg_hash),
             e0_updated.clone(),
         )
         .unwrap();
@@ -3079,7 +2902,7 @@ mod tests {
         use ferraid_core::parity::{DataSlot, ParityKind};
         use std::sync::Mutex;
 
-        // 1. Numeric slot sort check in `record_vdev_in_ublk_table`:
+        // 1. Numeric slot sort check in `upsert_ublk_device_locked`:
         //    `data-10` must sort AFTER `data-2` (NOT lexicographically before it!).
         {
             let dir = tempdir();
@@ -3087,10 +2910,10 @@ mod tests {
             let pg = "aa".repeat(16);
             let h = sample_hash();
             for (lbl, id) in [("data-10", 10), ("data-2", 2), ("data-0", 0)] {
-                record_vdev_in_ublk_table(
+                upsert_ublk_device_locked(
                     &ublk_path,
                     &pg,
-                    &RecordUblkHashMode::Overwrite(h.clone()),
+                    &UblkConfigHashMode::Overwrite(h.clone()),
                     UblkDeviceEntry {
                         label: lbl.into(),
                         dev_id: id,

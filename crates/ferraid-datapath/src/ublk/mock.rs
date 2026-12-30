@@ -6,9 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 
-use super::array_target::{
-    SpawnedUblkVdev, UblkCtrlBackend, UblkVdevSpawnParams, logical_bs_shift_for_io_align,
-};
+use super::array_target::{SpawnedUblkVdev, UblkCtrlBackend, UblkVdevSpawnParams};
 
 /// Lifecycle state of a simulated kernel ublk device inside [`MockUblkKernel`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,20 +179,11 @@ impl UblkCtrlBackend for MockUblkKernel {
             MockUblkDevState::Quiesced => libublk::sys::UBLK_S_DEV_QUIESCED as u16,
             MockUblkDevState::Killed => libublk::sys::UBLK_S_DEV_DEAD as u16,
         };
-        let lbs_shift = logical_bs_shift_for_io_align(dev.io_align);
-        let pbs_shift = lbs_shift.max(12);
-        let extra_attrs = if dev.read_only {
-            libublk::sys::UBLK_ATTR_READ_ONLY
-        } else {
-            0
-        };
-        let params = super::basic_ublk_params(
+        let params = super::basic_ublk_params_for_io_align(
             dev.size_bytes,
             524_288,
-            lbs_shift,
-            pbs_shift,
-            pbs_shift,
-            extra_attrs,
+            dev.io_align,
+            dev.read_only,
         );
         Ok((state, params))
     }

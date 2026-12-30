@@ -546,13 +546,7 @@ fn coordinator_unreconciled_fail_reattach_matrix() {
 
         let (final_doc, final_seqno) = state.config.current();
         assert!(final_seqno >= init_seqno + 2);
-        let health = state
-            .core
-            .health()
-            .into_iter()
-            .find(|&(d, _)| d == dref)
-            .map(|(_, h)| h);
-        assert_eq!(health, Some(DiskHealth::Healthy));
+        assert_eq!(state.core.disk_health(dref), Some(DiskHealth::Healthy));
         assert_eq!(final_doc.member(pu).unwrap().state, MemberState::Ok);
         assert!(state.config.contains_disk_replica(pu));
         assert_eq!(state.config.disk_replica_count(), 3);

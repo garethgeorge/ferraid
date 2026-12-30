@@ -1169,6 +1169,14 @@ impl<D: BlockDev> ArrayCore<D> {
         self.data.get(vdev).map(|d| d.health())
     }
 
+    /// Current health of member `disk`, with zero heap allocations.
+    pub fn disk_health(&self, disk: DiskRef) -> Option<DiskHealth> {
+        match disk {
+            DiskRef::Data(i) => self.data.get(i as usize).map(|d| d.health()),
+            DiskRef::Parity(j) => self.parity.get(j as usize).map(|p| p.health()),
+        }
+    }
+
     /// Number of member disks currently in [`DiskHealth::Failed`], with zero
     /// heap allocations.
     pub fn failed_disk_count(&self) -> usize {
@@ -6239,5 +6247,17 @@ mod tests {
         assert!(ver.progress.done);
         assert_eq!(ver.mismatched_bytes, 0);
         assert_eq!(ver.clean_bytes, dev_len);
+    }
+
+    #[test]
+    fn disk_health_matches_health_and_bounds_checks() {
+        let arr = make_tracked_array(2, 1);
+        arr.core.fail_disk(DiskRef::Data(1));
+        arr.core.fail_disk(DiskRef::Parity(0));
+        for (dref, expected) in arr.core.health() {
+            assert_eq!(arr.core.disk_health(dref), Some(expected));
+        }
+        assert_eq!(arr.core.disk_health(DiskRef::Data(2)), None);
+        assert_eq!(arr.core.disk_health(DiskRef::Parity(1)), None);
     }
 }

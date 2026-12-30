@@ -25,7 +25,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use ferraid_core::array::{DiskHealth, IntentLocation, OpKind, OpUnit, Progress, RebuildReport};
+use ferraid_core::array::{IntentLocation, OpKind, OpUnit, Progress, RebuildReport};
 use ferraid_core::blockdev::BlockDev;
 use ferraid_core::checkpoints::{TaskCheckpoint, TaskKind};
 use ferraid_core::disk_ref::DiskRef;
@@ -41,9 +41,14 @@ use ferraid_proto::status::{
 };
 use ferraid_proto::telemetry::IoClass;
 
-use super::jobs::{CheckpointAction, CheckpointCadence, StepJobOutcome, drive_step_job_with_hook};
+use super::admin_ops::check_member_failed_health;
+use super::boot::{IntentOpenMode, open_or_format_intent_dev};
+use super::jobs::{
+    CheckpointAction, CheckpointCadence, StepJobOutcome, drive_step_job_with_hook,
+    resolve_extra_replica,
+};
 use super::{CoordState, Dev};
-use crate::disk::checkpoints::{checkpoints_path, remove_checkpoint_for_member};
+use crate::disk::checkpoints::checkpoints_path;
 use crate::disk::device::{ExclusiveBacking, ReadWrite, open_exclusive_backing};
 use crate::disk::fs_atomic::{CreatedPathsGuard, remove_file_synced};
 use crate::disk::host_config::pool_intent_path;
@@ -51,8 +56,8 @@ use crate::disk::intent_resolve::{
     SpareIntentResolution, resolve_on_held_spare_or_partuuid, verify_intent_header_owner,
 };
 use crate::disk::member_format::{
-    PreparedSpareLayout, SparePrepSpec, ensure_external_intent_file, format_parity_intent,
-    intent_params_with_epoch, open_parity_intent, prepare_spare_disk,
+    PreparedSpareLayout, SparePrepSpec, ensure_external_intent_file, intent_params_with_epoch,
+    prepare_spare_disk,
 };
 use crate::disk::preflight::VerifiedTarget;
 use crate::io::metered_dev::{AtomicDiskTelemetry, MeteredUringDev};
@@ -201,15 +206,6 @@ impl ReplaceJob {
         ))
     }
 
-    fn metered_intent(&self, dev: UringDev, base: u64, len: u64) -> Result<Dev, String> {
-        let sliced = dev.slice(base, len).map_err(|e| e.to_string())?;
-        Ok(MeteredUringDev::with_telemetry(
-            sliced,
-            Arc::clone(&self.spare_telem),
-            IoClass::Intent,
-        ))
-    }
-
     fn build_checkpoint(
         &self,
         new_part_uuid: PayloadPartUuid,
@@ -252,22 +248,8 @@ impl ReplaceJob {
             .await
     }
 
-    async fn check_target_failed(&self) -> Result<(), String> {
-        let health = self
-            .state
-            .core
-            .health()
-            .into_iter()
-            .find(|&(d, _)| d == self.dref)
-            .map(|(_, h)| h);
-        if !matches!(health, Some(DiskHealth::Failed | DiskHealth::Absent)) {
-            let health_label = health.map_or("unknown", |h| h.name());
-            return Err(format!(
-                "replace target '{}' is not failed (health: {health_label})",
-                self.disk
-            ));
-        }
-        Ok(())
+    fn check_target_failed(&self) -> Result<(), String> {
+        check_member_failed_health(self.state.core.disk_health(self.dref), &self.disk)
     }
 
     async fn check_foreign_config_on<D: BlockDev>(&self, dev: &D) -> Result<(), String> {
@@ -473,30 +455,30 @@ impl ReplaceJob {
         label: &str,
         member_iparams: &IntentParams,
     ) -> Result<IntentLog<MeteredUringDev>, String> {
-        if self.resuming {
-            let open_win = self.metered_intent(idev.clone(), base, len)?;
-            if let Some(existing) = open_parity_intent(
-                open_win,
-                *self.state.boot.array_guid.as_bytes(),
-                Some(member_iparams),
-            )
-            .await
-            .map_err(|e| format!("open resumed {label}: {e}"))?
-            {
-                return Ok(existing);
-            }
-        }
-        let fmt_win = self.metered_intent(idev, base, len)?;
-        format_parity_intent(fmt_win, member_iparams)
-            .await
-            .map_err(|e| format!("format {label}: {e}"))
+        let win = idev.slice(base, len).map_err(|e| e.to_string())?;
+        let mode = if self.resuming {
+            IntentOpenMode::OpenOrFormat
+        } else {
+            IntentOpenMode::FormatFresh
+        };
+        open_or_format_intent_dev(
+            win,
+            Arc::clone(&self.spare_telem),
+            *self.state.boot.array_guid.as_bytes(),
+            member_iparams,
+            label,
+            mode,
+        )
+        .await
+        .map_err(|e| format!("{e:#}"))?
+        .ok_or_else(|| format!("format {label}: intent log unavailable"))
     }
 
     async fn prep_and_swap(
         &self,
         target: VerifiedTarget<ReadWrite>,
     ) -> Result<(PreparedSpare, ClearRebuildTargetOnDrop), String> {
-        self.check_target_failed().await?;
+        self.check_target_failed()?;
 
         let has_config = if self.resuming {
             self.expected_meta_uuid.is_some()
@@ -641,6 +623,7 @@ impl ReplaceJob {
                     &self.state,
                     self.checkpoints_file.clone(),
                     self.old_member.part_uuid,
+                    &self.disk,
                     created_intent,
                 )
                 .await;
@@ -868,18 +851,14 @@ impl ReplaceJob {
                 let new_part_uuid = new_part_typed.as_guid();
                 let new_meta_part_uuid = prepared.new_meta_part_uuid;
                 let new_intent_part_uuid = prepared.new_intent_part_uuid;
-                let prep_meta: Result<_, String> =
-                    match (prepared.fanout_meta.as_ref(), new_meta_part_uuid) {
-                        (Some(meta_dev), Some(meta_pu)) => Ok((
-                            Some((new_part_typed, meta_pu, meta_dev.clone())),
-                            Some(meta_pu),
-                        )),
-                        (Some(_), None) => {
-                            Err("missing replacement meta_part_uuid for config replica".into())
-                        }
-                        (None, _) => Ok((None, None)),
-                    };
-                let err = match prep_meta {
+                let extra_replica = resolve_extra_replica(
+                    new_part_typed,
+                    prepared.fanout_meta.as_ref(),
+                    new_meta_part_uuid,
+                    &disk,
+                    "replacement",
+                );
+                let err = match extra_replica {
                     Err(e) => {
                         log::error!(
                             "rebuild of {} complete but adding spare config replica failed: {e}",
@@ -889,7 +868,8 @@ impl ReplaceJob {
                             "rebuild completed but adding spare config replica failed: {e}"
                         ))
                     }
-                    Ok((extra_replica, new_meta_typed)) => {
+                    Ok(extra_replica) => {
+                        let new_meta_typed = extra_replica.as_ref().map(|&(_, meta_pu, _)| meta_pu);
                         let new_payload_len = prepared.new_payload_len;
                         let commit = state
                             .commit_config_adding_replica(extra_replica, |m| {
@@ -940,6 +920,7 @@ impl ReplaceJob {
                                     &state,
                                     checkpoints_file.clone(),
                                     old_part_uuid,
+                                    &disk,
                                     stale_intent,
                                 )
                                 .await;
@@ -980,6 +961,7 @@ impl ReplaceJob {
                     &state,
                     checkpoints_file,
                     old_part_uuid,
+                    &disk,
                     removable_intent,
                 )
                 .await;
@@ -1014,6 +996,7 @@ impl ReplaceJob {
                     &state,
                     checkpoints_file,
                     old_part_uuid,
+                    &disk,
                     removable_intent,
                 )
                 .await;
@@ -1053,24 +1036,27 @@ async fn cleanup_rebuild_artifacts(
     state: &CoordState,
     checkpoints_file: PathBuf,
     old_part_uuid: PayloadPartUuid,
+    label: &str,
     intent_file: Option<PathBuf>,
 ) {
-    let array_guid = PoolGuid::try_new(state.boot.array_guid);
-    let _ = state
-        .run_offload(move || {
-            if let Some(pg) = array_guid {
-                let _ = remove_checkpoint_for_member(&checkpoints_file, pg, old_part_uuid);
-            }
-            if let Some(ip) = intent_file {
+    if let Some(pg) = PoolGuid::try_new(state.boot.array_guid) {
+        state
+            .remove_checkpoint_offload(&checkpoints_file, pg, old_part_uuid, label)
+            .await;
+    }
+    if let Some(ip) = intent_file {
+        let _ = state
+            .run_offload(move || {
                 let _ = remove_file_synced(&ip);
-            }
-        })
-        .await;
+            })
+            .await;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ferraid_core::array::DiskHealth;
     use std::cell::{Cell, RefCell};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
@@ -1401,7 +1387,7 @@ mod tests {
             let st = Rc::clone(&state);
             let rs = rstate.clone();
             let ip = intent.clone();
-            async move { cleanup_rebuild_artifacts(&st, rs, old_pu, Some(ip)).await }
+            async move { cleanup_rebuild_artifacts(&st, rs, old_pu, "data-0", Some(ip)).await }
         });
         assert!(
             crate::disk::checkpoints::read_checkpoints(&rstate)
@@ -1415,7 +1401,7 @@ mod tests {
     #[test]
     fn clear_rebuild_target_guard_displays_spare_while_rebuilding_and_clears_on_drop() {
         let fx = create_gpt_fixture_sized("rep_tgt", "reppool", 4 << 20, 16 << 10);
-        let (state, exe, reactor, channel, mut doorbell_buf) = make_state(&fx);
+        let (state, _exe, reactor, _channel, _doorbell_buf) = make_state(&fx);
         let orig_path = fx.d0.display().to_string();
         let spare = fx._dir.path().join("spare_display.img");
         let spare_str = spare.display().to_string();
@@ -1423,25 +1409,23 @@ mod tests {
 
         // Healthy member rejects replace with human-readable lowercase health name.
         let resolved = state.resolve("data-0").unwrap();
-        let check_err = drive_local(&exe, &reactor, &channel, &mut doorbell_buf, {
-            let job = ReplaceJob::new(
-                Rc::clone(&state),
-                ReplaceParams {
-                    disk: "data-0".into(),
-                    resolved,
-                    spare_path_buf: spare.clone(),
-                    self_replace: false,
-                    start_bytes: 0,
-                    recompute_regions: Vec::new(),
-                    expected_payload_uuid: None,
-                    expected_meta_uuid: None,
-                    target_intent_part_uuid: None,
-                    resuming: false,
-                },
-            )
-            .unwrap();
-            async move { job.check_target_failed().await }
-        })
+        let check_err = ReplaceJob::new(
+            Rc::clone(&state),
+            ReplaceParams {
+                disk: "data-0".into(),
+                resolved,
+                spare_path_buf: spare.clone(),
+                self_replace: false,
+                start_bytes: 0,
+                recompute_regions: Vec::new(),
+                expected_payload_uuid: None,
+                expected_meta_uuid: None,
+                target_intent_part_uuid: None,
+                resuming: false,
+            },
+        )
+        .unwrap()
+        .check_target_failed()
         .unwrap_err();
         assert!(
             check_err.contains("(health: healthy)"),
