@@ -9,7 +9,7 @@
 //!    (`/sys/dev/block/<maj>:<min>/holders/`), `flock(LOCK_EX | LOCK_NB)`, and
 //!    block-device `O_EXCL` exclusivity guards — **never bypassable by `--force`**.
 //! 3. Strictly read-only signature probing (`probe_foreign_signatures`) covering
-//!    Ferraid v2 metadata (`SealedPage` Config/Intent headers and GPT
+//!    Ferraid v2 metadata (`SealedFrame` Config/Intent headers and GPT
 //!    `FERRAID_{META,INTENT,PARITY}_TYPE_GUID` partitions), Protective/Legacy
 //!    MBR, Primary/Backup GPT, and direct + GPT child-partition probing for XFS,
 //!    ext2/3/4, btrfs, LUKS1/LUKS2, ZFS, Linux swap, FAT12/16/32, exFAT, NTFS,
@@ -27,7 +27,6 @@ use anyhow::{Context, Result};
 use ferraid_core::blockdev::BlockDev;
 use ferraid_core::config_store::read_best;
 use ferraid_core::file_dev::FileDev;
-use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
 use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::meta::{ArrayMeta, FsKind, FsSignature, Guid, MemberMeta};
 use ferraid_proto::rpc::{ConfirmFlags, PlanImpact, VdevMount};
@@ -53,13 +52,13 @@ use crate::disk::planner::PlanError;
 /// Specific Ferraid v2 metadata or partition signature detected on disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FerraidMetaKind {
-    /// Authenticated `SealedPage<ConfigPage>` (`PageRole::Config`).
+    /// Authenticated v2 `SealedFrame` (`PageRole::Config`).
     Config,
-    /// Authenticated `SealedPage<IntentHeaderPage>` (`PageRole::IntentHeader`).
+    /// Authenticated v2 `SealedFrame` (`PageRole::IntentHeader`).
     Intent,
-    /// GPT partition typed `FERRAID_META_TYPE_GUID` without valid `ConfigPage`.
+    /// GPT partition typed `FERRAID_META_TYPE_GUID` without valid config slot.
     MetaPartition,
-    /// GPT partition typed `FERRAID_INTENT_TYPE_GUID` without valid `IntentHeaderPage`.
+    /// GPT partition typed `FERRAID_INTENT_TYPE_GUID` without valid intent header.
     IntentPartition,
     /// GPT partition typed `FERRAID_PARITY_TYPE_GUID`.
     ParityPartition,
@@ -68,7 +67,7 @@ pub enum FerraidMetaKind {
 /// One on-disk signature discovered read-only by `probe_foreign_signatures`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForeignSignature {
-    /// Existing Ferraid v1 metadata (`FERRMD01` sealed pages or Ferraid GPT
+    /// Existing Ferraid v2 metadata (`FERRAID\0` sealed frames or Ferraid GPT
     /// partition type GUIDs), either directly on this device/partition
     /// (`in_gpt_part: None`) or inside a child GPT partition (`in_gpt_part: Some(n)`).
     FerraidMetadata {
@@ -577,21 +576,20 @@ pub(crate) fn probe_sealed_config_or_intent(
     base: u64,
     len: u64,
 ) -> Result<Option<(FerraidMetaKind, Option<Guid>)>> {
-    if len >= CONFIG_MIN_BYTES {
-        let slice = fdev
-            .slice(base, CONFIG_MIN_BYTES)
-            .with_context(|| format!("slice config header window [{base}..+{CONFIG_MIN_BYTES})"))?;
-        if let Some(decoded) = smol::block_on(read_best(&slice, None))
-            .with_context(|| format!("read config header pages @ {base}"))?
-        {
-            return Ok(Some((
-                FerraidMetaKind::Config,
-                Some(decoded.meta.array_guid.as_guid()),
-            )));
-        }
-    }
     if len < PAGE_SIZE as u64 {
         return Ok(None);
+    }
+    let aligned_len = ferraid_core::layout::align_down(len, PAGE_SIZE as u64);
+    let slice = fdev
+        .slice(base, aligned_len)
+        .with_context(|| format!("slice config header window [{base}..+{aligned_len})"))?;
+    if let Some(decoded) = smol::block_on(read_best(&slice, None))
+        .with_context(|| format!("read config header pages @ {base}"))?
+    {
+        return Ok(Some((
+            FerraidMetaKind::Config,
+            Some(decoded.meta.array_guid.as_guid()),
+        )));
     }
     match read_best_intent_header(file, logical_bs, base, len)? {
         IntentHeaderProbe::Valid(hdr) => Ok(Some((FerraidMetaKind::Intent, Some(hdr.array_guid)))),
@@ -1492,7 +1490,7 @@ mod tests {
 
         // Direct dedicated-partition ConfigPage (`PageRole::Config`).
         {
-            let len = 64 << 10;
+            let len = ferraid_core::format::config_page::CONFIG_MIN_BYTES;
             let tmp = temp_disk(len);
             let dev = FileDev::open(tmp.path(), true).unwrap();
             let ag = Guid([0x11; 16]);
@@ -2438,7 +2436,8 @@ mod tests {
     }
 
     struct SweepTemplates {
-        config_ab: [u8; 8192],
+        config_slot_a: [u8; 4096],
+        config_slot_b: [u8; 4096],
         intent_ab: [u8; 8192],
         config_guid: Guid,
         intent_guid: Guid,
@@ -2448,12 +2447,13 @@ mod tests {
 
     impl SweepTemplates {
         fn build() -> Self {
+            use ferraid_core::format::config_page::{CONFIG_MIN_BYTES, CONFIG_SLOT_BYTES};
             let config_guid = Guid([0xC1; 16]);
             let intent_guid = Guid([0xC2; 16]);
             let disk_guid = [0xD1; 16];
             let disk_guid_str = crate::disk::gpt::format_gpt_guid(&disk_guid);
 
-            let cfg_tmp = temp_disk(64 << 10);
+            let cfg_tmp = temp_disk(CONFIG_MIN_BYTES);
             let meta = sample_meta(config_guid, Guid([0xC3; 16]), Guid([0xC4; 16]));
             let meta_pu = meta.members[1].meta_part_uuid.unwrap();
             let cfg_dev = FileDev::open(cfg_tmp.path(), true).unwrap();
@@ -2462,8 +2462,16 @@ mod tests {
                 meta,
             ))
             .unwrap();
-            let mut config_ab = [0u8; 8192];
-            cfg_tmp.as_file().read_exact_at(&mut config_ab, 0).unwrap();
+            let mut config_slot_a = [0u8; 4096];
+            let mut config_slot_b = [0u8; 4096];
+            cfg_tmp
+                .as_file()
+                .read_exact_at(&mut config_slot_a, 0)
+                .unwrap();
+            cfg_tmp
+                .as_file()
+                .read_exact_at(&mut config_slot_b, CONFIG_SLOT_BYTES)
+                .unwrap();
 
             let int_tmp = temp_disk(64 << 10);
             let int_dev = FileDev::open(int_tmp.path(), true).unwrap();
@@ -2473,7 +2481,8 @@ mod tests {
             int_tmp.as_file().read_exact_at(&mut intent_ab, 0).unwrap();
 
             Self {
-                config_ab,
+                config_slot_a,
+                config_slot_b,
                 intent_ab,
                 config_guid,
                 intent_guid,
@@ -2660,7 +2669,7 @@ mod tests {
             type_guid: FERRAID_META_TYPE_GUID_BYTES,
             uuid_byte: 0xA2,
             start: 2 << 20,
-            len: 64 << 10,
+            len: 1 << 20,
             name: "meta-cfg",
         },
         GptPartSpec {
@@ -2668,7 +2677,7 @@ mod tests {
             part_num: 3,
             type_guid: FERRAID_INTENT_TYPE_GUID_BYTES,
             uuid_byte: 0xA3,
-            start: (2 << 20) + (128 << 10),
+            start: (3 << 20) + (128 << 10),
             len: 64 << 10,
             name: "intent-hdr",
         },
@@ -2677,7 +2686,7 @@ mod tests {
             part_num: 4,
             type_guid: FERRAID_PARITY_TYPE_GUID_BYTES,
             uuid_byte: 0xA4,
-            start: (2 << 20) + (512 << 10),
+            start: (3 << 20) + (512 << 10),
             len: 512 << 10,
             name: "parity-p4",
         },
@@ -2686,8 +2695,8 @@ mod tests {
             part_num: 5,
             type_guid: FERRAID_META_TYPE_GUID_BYTES,
             uuid_byte: 0xA5,
-            start: 3 << 20,
-            len: 64 << 10,
+            start: 4 << 20,
+            len: 1 << 20,
             name: "meta-empty",
         },
         GptPartSpec {
@@ -2695,7 +2704,7 @@ mod tests {
             part_num: 6,
             type_guid: FERRAID_INTENT_TYPE_GUID_BYTES,
             uuid_byte: 0xA6,
-            start: (3 << 20) + (128 << 10),
+            start: (5 << 20) + (128 << 10),
             len: 64 << 10,
             name: "intent-empty",
         },
@@ -2714,13 +2723,10 @@ mod tests {
         file.set_len(dev_len).unwrap();
 
         let has_gpt = mask_has_valid_gpt(mask);
-        let direct_buf = if mask_has(mask, SigAtom::FerraidDirectConfig) {
-            Some(&tpl.config_ab)
-        } else if mask_has(mask, SigAtom::FerraidDirectIntent) {
-            Some(&tpl.intent_ab)
-        } else {
-            None
-        };
+        let has_direct_cfg = mask_has(mask, SigAtom::FerraidDirectConfig);
+        let has_direct_int = mask_has(mask, SigAtom::FerraidDirectIntent);
+        let has_direct = has_direct_cfg || has_direct_int;
+        let cfg_slot_b_off = ferraid_core::format::config_page::CONFIG_SLOT_BYTES;
 
         if has_gpt {
             let parts: Vec<crate::disk::gpt::GptPartition> = GPT_PART_SPECS
@@ -2739,27 +2745,38 @@ mod tests {
             write_gpt_layout(file, dev_len, lbs, tpl.disk_guid, &parts).unwrap();
 
             if mask_has(mask, SigAtom::FerraidGptMetaConfig) {
-                file.write_all_at(&tpl.config_ab, 2 << 20).unwrap();
+                file.write_all_at(&tpl.config_slot_a, 2 << 20).unwrap();
+                file.write_all_at(&tpl.config_slot_b, (2 << 20) + cfg_slot_b_off)
+                    .unwrap();
             }
             if mask_has(mask, SigAtom::FerraidGptIntentValid) {
-                file.write_all_at(&tpl.intent_ab, (2 << 20) + (128 << 10))
+                file.write_all_at(&tpl.intent_ab, (3 << 20) + (128 << 10))
                     .unwrap();
             }
 
-            if let Some(buf) = direct_buf {
+            if has_direct_cfg {
+                // Slot B at 512 KiB is disjoint from Primary/Backup GPT, MBR, FS superblocks,
+                // and all GPT partitions (which start at 1 MiB).
+                file.write_all_at(&tpl.config_slot_b, cfg_slot_b_off)
+                    .unwrap();
+            } else if has_direct_int {
                 // Choose Slot A (0..4096) vs Slot B (4096..8192) to keep either Primary
                 // or Backup GPT and every co-located atom intact.
                 let use_slot_a = (lbs == 512 && mask_has(mask, SigAtom::Mdadm))
                     || (lbs == 4096 && !mask_has_slot_a_atom(mask, lbs));
                 if use_slot_a {
-                    file.write_all_at(&buf[..4096], 0).unwrap();
+                    file.write_all_at(&tpl.intent_ab[..4096], 0).unwrap();
                 } else {
-                    file.write_all_at(&buf[4096..], 4096).unwrap();
+                    file.write_all_at(&tpl.intent_ab[4096..], 4096).unwrap();
                 }
             }
         } else {
-            if let Some(buf) = direct_buf {
-                file.write_all_at(buf, 0).unwrap();
+            if has_direct_cfg {
+                file.write_all_at(&tpl.config_slot_a, 0).unwrap();
+                file.write_all_at(&tpl.config_slot_b, cfg_slot_b_off)
+                    .unwrap();
+            } else if has_direct_int {
+                file.write_all_at(&tpl.intent_ab, 0).unwrap();
             }
             if mask_has(mask, SigAtom::GptPrimarySig) {
                 file.write_all_at(b"EFI PART", lbs).unwrap();
@@ -2790,7 +2807,7 @@ mod tests {
 
         let md_off = if mask_has(mask, SigAtom::Mdadm) {
             let use_v10_tail = (lbs == 4096 && (has_gpt || mask_has(mask, SigAtom::GptPrimarySig)))
-                || (!has_gpt && direct_buf.is_some() && mask_has_slot_a_atom(mask, lbs));
+                || (!has_gpt && has_direct && mask_has_slot_a_atom(mask, lbs));
             let off = if use_v10_tail { dev_len - 8192 } else { 4096 };
             file.write_all_at(&0xA92B_4EFCu32.to_le_bytes(), off)
                 .unwrap();
@@ -2941,7 +2958,7 @@ mod tests {
         use rand_chacha::ChaCha8Rng;
         use rand_chacha::rand_core::SeedableRng;
 
-        const DEV_LEN: u64 = 4 << 20;
+        const DEV_LEN: u64 = 6 << 20;
         const SEEDED_TRIPLES: usize = 64;
         const ROLES: [TargetRole; 3] = [
             TargetRole::DataAdd,
@@ -3278,6 +3295,7 @@ mod tests {
 
     #[test]
     fn probe_sealed_config_or_intent_propagates_read_and_slice_errors() {
+        use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
         use std::fs::OpenOptions;
 
         let disk = temp_disk(64 << 10);

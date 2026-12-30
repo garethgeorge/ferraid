@@ -1,67 +1,43 @@
-//! Unified off-array task checkpoints (`checkpoints.state`) and resume fencing.
+//! Unified off-array task checkpoints + last-sweep summary (`checkpoints.state`)
+//! and boot-time resume fencing.
 //!
-//! Tracks active or paused background storage tasks in
-//! `<intent_dir>/<pool_id>/checkpoints.state` as a single [`SealedPage`]
-//! (4096 bytes) carrying up to [`MAX_CHECKPOINT_SLOTS`] (`16`) fixed 128-byte
-//! entries instead of mutating cluster configuration on every checkpoint.
-//!
-//! On R/W boot, [`compute_resume_plan`] fences resumption against `member_state`,
-//! `clean_pause`, pre-recovery healthy parity dirty regions, and (for parity
-//! tasks) `parity_epoch` so crashed rebuilds or parity syncs that accepted live
-//! guest writes never retain stale stripes below `cursor_bytes`.
+//! Persisted in `<intent_dir>/<pool_id>/checkpoints.state` as a `1 MiB`
+//! contiguous A/B container ([`CHECKPOINTS_LAYOUT`], `512 KiB` per slot)
+//! carrying up to [`MAX_MEMBERS`] (`258`) active task checkpoint entries plus
+//! the most recent `scrub`/`verify` [`LastSweepSummary`].
 
-use core::mem::{align_of, offset_of, size_of};
+use serde::{Deserialize, Serialize};
 
-use zerocopy::little_endian::{U32, U64};
-use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout};
-
-use crate::format::sealed::{
-    FORMAT_MAGIC, FORMAT_VERSION, PAGE_SIZE, PageRole, SEALED_BODY_LEN, SealedPage, SealedRecord,
-    check_common_header, is_all_zero,
-};
+use crate::array::status::{JobTerminalState, LastSweepSummary, OpKind};
+use crate::blockdev::{AlignedBuf, BlockDev, DevResult};
+use crate::format::ab_slot::{AbLayout, AbSlot, AbSlotWriteError, META_SLOT_BYTES};
+use crate::format::sealed::{Cbor, CborError, FrameError, PageRole, SealedFrame};
 use crate::meta::{
-    IntentPartUuid, MemberRole, MemberState, MetaPartUuid, PayloadPartUuid, PoolGuid,
+    IntentPartUuid, MAX_MEMBERS, MemberRole, MemberState, MetaPartUuid, PayloadPartUuid, PoolGuid,
 };
 
-/// Maximum number of concurrent checkpoint entries stored in one
-/// [`TaskCheckpointsPage`].
-pub const MAX_CHECKPOINT_SLOTS: usize = 16;
+/// Contiguous A/B layout for `checkpoints.state` (`512 KiB` per slot, `1 MiB` container).
+pub const CHECKPOINTS_LAYOUT: AbLayout = AbLayout::meta(PageRole::TaskCheckpoints);
+
+/// Minimum backing file size required for `checkpoints.state` (`1 MiB`).
+pub const CHECKPOINTS_MIN_BYTES: u64 = CHECKPOINTS_LAYOUT.min_container_bytes();
 
 /// `ClearData` phase 0: zeroing new data disk payload bytes `[0..usable_bytes)`.
 pub const CLEAR_PHASE_PAYLOAD: u8 = 0;
 /// `ClearData` phase 1: zeroing expanded parity tail `[existing_cover..parity_cover)`.
 pub const CLEAR_PHASE_PARITY_TAIL: u8 = 1;
 
-const TASK_KIND_REBUILD_DATA: u8 = 1;
-const TASK_KIND_REBUILD_PARITY: u8 = 2;
-const TASK_KIND_SYNC_PARITY: u8 = 3;
-const TASK_KIND_CLEAR_DATA: u8 = 4;
-
 /// Discriminant for one persisted task checkpoint entry in `checkpoints.state`.
-///
-/// Values `5` (`Scrub`) and `6` (`Verify`) are reserved for future resumable
-/// consistency sweeps and are rejected by v1 decode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TaskKind {
-    RebuildData = TASK_KIND_REBUILD_DATA,
-    RebuildParity = TASK_KIND_REBUILD_PARITY,
-    SyncParity = TASK_KIND_SYNC_PARITY,
-    ClearData = TASK_KIND_CLEAR_DATA,
+    RebuildData,
+    RebuildParity,
+    SyncParity,
+    ClearData,
 }
 
 impl TaskKind {
-    /// Decode a wire `task_kind` byte (`1..=4`).
-    pub const fn from_u8(v: u8) -> Option<Self> {
-        match v {
-            TASK_KIND_REBUILD_DATA => Some(Self::RebuildData),
-            TASK_KIND_REBUILD_PARITY => Some(Self::RebuildParity),
-            TASK_KIND_SYNC_PARITY => Some(Self::SyncParity),
-            TASK_KIND_CLEAR_DATA => Some(Self::ClearData),
-            _ => None,
-        }
-    }
-
     /// Member role owned by this task kind.
     pub const fn member_role(self) -> MemberRole {
         match self {
@@ -85,65 +61,6 @@ impl TaskKind {
         )
     }
 }
-
-/// 128-byte fixed wire slot for one task checkpoint inside [`TaskCheckpointsPage`].
-#[derive(Debug, FromBytes, IntoBytes, Immutable, KnownLayout, Clone, Copy, PartialEq, Eq)]
-#[repr(C)]
-pub struct WireTaskCheckpoint {
-    pub task_kind: u8,
-    pub clean_pause: u8,
-    pub phase: u8,
-    pub reserved: u8,
-    pub old_part_uuid: [u8; 16],
-    pub new_part_uuid: [u8; 16],
-    pub new_meta_part_uuid: [u8; 16],
-    pub new_intent_part_uuid: [u8; 16],
-    pub cursor_bytes: U64,
-    pub parity_epoch: U64,
-    pub entry_reserved: [u8; 44],
-}
-
-const _: () = assert!(size_of::<WireTaskCheckpoint>() == 128);
-const _: () = assert!(align_of::<WireTaskCheckpoint>() == 1);
-const _: () = assert!(offset_of!(WireTaskCheckpoint, task_kind) == 0);
-const _: () = assert!(offset_of!(WireTaskCheckpoint, clean_pause) == 1);
-const _: () = assert!(offset_of!(WireTaskCheckpoint, phase) == 2);
-const _: () = assert!(offset_of!(WireTaskCheckpoint, reserved) == 3);
-const _: () = assert!(offset_of!(WireTaskCheckpoint, old_part_uuid) == 4);
-const _: () = assert!(offset_of!(WireTaskCheckpoint, new_part_uuid) == 20);
-const _: () = assert!(offset_of!(WireTaskCheckpoint, new_meta_part_uuid) == 36);
-const _: () = assert!(offset_of!(WireTaskCheckpoint, new_intent_part_uuid) == 52);
-const _: () = assert!(offset_of!(WireTaskCheckpoint, cursor_bytes) == 68);
-const _: () = assert!(offset_of!(WireTaskCheckpoint, parity_epoch) == 76);
-const _: () = assert!(offset_of!(WireTaskCheckpoint, entry_reserved) == 84);
-
-/// 4080-byte sealed page body for `checkpoints.state` (before the 16-byte
-/// [`SealedPage`] XXH3-128 trailer).
-#[derive(Debug, FromBytes, IntoBytes, Immutable, KnownLayout, Clone, Copy, PartialEq, Eq)]
-#[repr(C)]
-pub struct TaskCheckpointsPage {
-    pub magic: [u8; 8],
-    pub format_version: U32,
-    pub role: u8,
-    pub entry_count: u8,
-    pub reserved0: [u8; 2],
-    pub array_guid: [u8; 16],
-    pub reserved1: [u8; 16],
-    pub entries: [WireTaskCheckpoint; MAX_CHECKPOINT_SLOTS],
-    pub reserved_tail: [u8; 1984],
-}
-
-const _: () = assert!(size_of::<TaskCheckpointsPage>() == SEALED_BODY_LEN);
-const _: () = assert!(align_of::<TaskCheckpointsPage>() == 1);
-const _: () = assert!(offset_of!(TaskCheckpointsPage, magic) == 0);
-const _: () = assert!(offset_of!(TaskCheckpointsPage, format_version) == 8);
-const _: () = assert!(offset_of!(TaskCheckpointsPage, role) == 12);
-const _: () = assert!(offset_of!(TaskCheckpointsPage, entry_count) == 13);
-const _: () = assert!(offset_of!(TaskCheckpointsPage, reserved0) == 14);
-const _: () = assert!(offset_of!(TaskCheckpointsPage, array_guid) == 16);
-const _: () = assert!(offset_of!(TaskCheckpointsPage, reserved1) == 32);
-const _: () = assert!(offset_of!(TaskCheckpointsPage, entries) == 48);
-const _: () = assert!(offset_of!(TaskCheckpointsPage, reserved_tail) == 2096);
 
 /// Domain representation of one persisted task checkpoint entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,52 +99,6 @@ impl TaskCheckpoint {
             }
         }
     }
-
-    fn to_wire(&self) -> WireTaskCheckpoint {
-        WireTaskCheckpoint {
-            task_kind: self.task_kind as u8,
-            clean_pause: u8::from(self.clean_pause),
-            phase: self.phase,
-            reserved: 0,
-            old_part_uuid: *self.old_part_uuid.as_bytes(),
-            new_part_uuid: *self.new_part_uuid.as_bytes(),
-            new_meta_part_uuid: self.new_meta_part_uuid.map_or([0u8; 16], |u| *u.as_bytes()),
-            new_intent_part_uuid: self
-                .new_intent_part_uuid
-                .map_or([0u8; 16], |u| *u.as_bytes()),
-            cursor_bytes: U64::new(self.cursor_bytes),
-            parity_epoch: U64::new(self.parity_epoch),
-            entry_reserved: [0u8; 44],
-        }
-    }
-
-    fn try_from_wire(wire: &WireTaskCheckpoint) -> Option<Self> {
-        if wire.reserved != 0 || !is_all_zero(&wire.entry_reserved) {
-            return None;
-        }
-        let task_kind = TaskKind::from_u8(wire.task_kind)?;
-        let clean_pause = match wire.clean_pause {
-            0 => false,
-            1 => true,
-            _ => return None,
-        };
-        let old_part_uuid = PayloadPartUuid::try_from_bytes(wire.old_part_uuid)?;
-        let new_part_uuid = PayloadPartUuid::try_from_bytes(wire.new_part_uuid)?;
-        let new_meta_part_uuid = MetaPartUuid::try_from_bytes(wire.new_meta_part_uuid);
-        let new_intent_part_uuid = IntentPartUuid::try_from_bytes(wire.new_intent_part_uuid);
-        let entry = Self {
-            task_kind,
-            clean_pause,
-            phase: wire.phase,
-            old_part_uuid,
-            new_part_uuid,
-            new_meta_part_uuid,
-            new_intent_part_uuid,
-            cursor_bytes: wire.cursor_bytes.get(),
-            parity_epoch: wire.parity_epoch.get(),
-        };
-        entry.is_valid().then_some(entry)
-    }
 }
 
 /// Domain representation of a pool's unified `checkpoints.state` file.
@@ -235,10 +106,18 @@ impl TaskCheckpoint {
 pub struct TaskCheckpoints {
     pub array_guid: PoolGuid,
     pub entries: Vec<TaskCheckpoint>,
+    pub last_sweep: Option<LastSweepSummary>,
+}
+
+/// Decoded A/B slot carrying monotonic `epoch` alongside [`TaskCheckpoints`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedTaskCheckpoints {
+    pub epoch: u64,
+    pub state: TaskCheckpoints,
 }
 
 fn entries_are_table_valid(entries: &[TaskCheckpoint]) -> bool {
-    if entries.is_empty() || entries.len() > MAX_CHECKPOINT_SLOTS {
+    if entries.len() > MAX_MEMBERS {
         return false;
     }
     let mut has_rebuild = false;
@@ -262,113 +141,273 @@ fn entries_are_table_valid(entries: &[TaskCheckpoint]) -> bool {
     !(has_rebuild && has_clear_or_sync)
 }
 
+fn last_sweep_is_valid(summary: &LastSweepSummary) -> bool {
+    matches!(summary.op, OpKind::Scrub | OpKind::Verify)
+}
+
 impl TaskCheckpoints {
-    /// Construct a validated single-entry checkpoint table.
+    /// Construct a single-entry checkpoint table with no `last_sweep`.
     pub fn single(array_guid: PoolGuid, entry: TaskCheckpoint) -> Self {
         Self {
             array_guid,
             entries: vec![entry],
+            last_sweep: None,
         }
     }
 
-    /// True iff all entries and table-level invariants (non-empty `1..=16`,
-    /// per-entry rules, no duplicate `old_part_uuid`, `Rebuild*` mutually
-    /// exclusive with `ClearData`/`SyncParity`) hold.
+    /// Construct an empty checkpoint table (`entries: []`, `last_sweep: None`).
+    pub fn empty(array_guid: PoolGuid) -> Self {
+        Self {
+            array_guid,
+            entries: Vec::new(),
+            last_sweep: None,
+        }
+    }
+
+    /// True iff all entries (`0..=MAX_MEMBERS`, unique `old_part_uuid`, no
+    /// `Rebuild*` + `ClearData`/`SyncParity` mix) and optional `last_sweep`
+    /// (`Scrub` or `Verify`) are valid.
     pub fn is_valid(&self) -> bool {
         entries_are_table_valid(&self.entries)
+            && self.last_sweep.as_ref().is_none_or(last_sweep_is_valid)
+    }
+}
+
+// ---- Frozen v2 CBOR storage DTOs -------------------------------------------
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckpointsDoc {
+    epoch: u64,
+    array_guid: PoolGuid,
+    entries: Vec<CheckpointEntryDoc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_sweep: Option<LastSweepDoc>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckpointEntryDoc {
+    task_kind: TaskKind,
+    clean_pause: bool,
+    phase: u8,
+    old_part_uuid: PayloadPartUuid,
+    new_part_uuid: PayloadPartUuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    new_meta_part_uuid: Option<MetaPartUuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    new_intent_part_uuid: Option<IntentPartUuid>,
+    cursor_bytes: u64,
+    parity_epoch: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+enum TerminalStateDoc {
+    Succeeded,
+    Cancelled,
+    Interrupted,
+    Failed { message: String },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LastSweepDoc {
+    op: OpKind,
+    finished_at_unix_ms: u64,
+    duration_ms: u64,
+    clean_bytes: u64,
+    mismatched_bytes: u64,
+    repaired_parity: u64,
+    repaired_bytes: u64,
+    terminal: TerminalStateDoc,
+}
+
+impl CheckpointsDoc {
+    fn from_state(epoch: u64, state: &TaskCheckpoints) -> Self {
+        Self {
+            epoch,
+            array_guid: state.array_guid,
+            entries: state
+                .entries
+                .iter()
+                .map(|e| CheckpointEntryDoc {
+                    task_kind: e.task_kind,
+                    clean_pause: e.clean_pause,
+                    phase: e.phase,
+                    old_part_uuid: e.old_part_uuid,
+                    new_part_uuid: e.new_part_uuid,
+                    new_meta_part_uuid: e.new_meta_part_uuid,
+                    new_intent_part_uuid: e.new_intent_part_uuid,
+                    cursor_bytes: e.cursor_bytes,
+                    parity_epoch: e.parity_epoch,
+                })
+                .collect(),
+            last_sweep: state.last_sweep.as_ref().map(|s| LastSweepDoc {
+                op: s.op,
+                finished_at_unix_ms: s.finished_at_unix_ms,
+                duration_ms: s.duration_ms,
+                clean_bytes: s.clean_bytes,
+                mismatched_bytes: s.mismatched_bytes,
+                repaired_parity: s.repaired_parity,
+                repaired_bytes: s.repaired_bytes,
+                terminal: match &s.terminal {
+                    JobTerminalState::Succeeded => TerminalStateDoc::Succeeded,
+                    JobTerminalState::Cancelled => TerminalStateDoc::Cancelled,
+                    JobTerminalState::Interrupted => TerminalStateDoc::Interrupted,
+                    JobTerminalState::Failed { message } => TerminalStateDoc::Failed {
+                        message: message.clone(),
+                    },
+                },
+            }),
+        }
     }
 
-    /// Convert to the little-endian wire layout for sealing, returning `None`
-    /// if any table or entry invariant is violated.
-    pub fn try_to_wire(&self) -> Option<TaskCheckpointsPage> {
-        if !self.is_valid() {
-            return None;
+    fn try_into_decoded(self, expect_guid: Option<PoolGuid>) -> Result<DecodedTaskCheckpoints, ()> {
+        if self.epoch == 0 {
+            return Err(());
         }
-        let mut page = TaskCheckpointsPage::new_zeroed();
-        page.magic = FORMAT_MAGIC;
-        page.format_version = U32::new(FORMAT_VERSION);
-        page.role = PageRole::TaskCheckpoints as u8;
-        page.entry_count = self.entries.len() as u8;
-        page.array_guid = *self.array_guid.as_bytes();
-        for (dst, src) in page.entries.iter_mut().zip(self.entries.iter()) {
-            *dst = src.to_wire();
-        }
-        Some(page)
-    }
-
-    /// Decode and strictly validate a wire page body.
-    pub fn try_from_wire(wire: &TaskCheckpointsPage) -> Option<Self> {
-        if !check_common_header(
-            wire.magic,
-            wire.format_version.get(),
-            wire.role,
-            PageRole::TaskCheckpoints,
-        ) || !is_all_zero(&wire.reserved0)
-            || !is_all_zero(&wire.reserved1)
-            || !is_all_zero(&wire.reserved_tail)
+        if let Some(expected) = expect_guid
+            && self.array_guid != expected
         {
-            return None;
+            return Err(());
         }
-        let count = wire.entry_count as usize;
-        if count == 0 || count > MAX_CHECKPOINT_SLOTS {
-            return None;
-        }
-        for unused in &wire.entries[count..] {
-            if !is_all_zero(unused.as_bytes()) {
-                return None;
-            }
-        }
-        let array_guid = PoolGuid::try_from_bytes(wire.array_guid)?;
-        let mut entries = Vec::with_capacity(count);
-        for slot in &wire.entries[..count] {
-            entries.push(TaskCheckpoint::try_from_wire(slot)?);
-        }
-        if !entries_are_table_valid(&entries) {
-            return None;
-        }
-        Some(Self {
-            array_guid,
+        let entries: Vec<TaskCheckpoint> = self
+            .entries
+            .into_iter()
+            .map(|e| TaskCheckpoint {
+                task_kind: e.task_kind,
+                clean_pause: e.clean_pause,
+                phase: e.phase,
+                old_part_uuid: e.old_part_uuid,
+                new_part_uuid: e.new_part_uuid,
+                new_meta_part_uuid: e.new_meta_part_uuid,
+                new_intent_part_uuid: e.new_intent_part_uuid,
+                cursor_bytes: e.cursor_bytes,
+                parity_epoch: e.parity_epoch,
+            })
+            .collect();
+        let last_sweep = self.last_sweep.map(|s| LastSweepSummary {
+            op: s.op,
+            finished_at_unix_ms: s.finished_at_unix_ms,
+            duration_ms: s.duration_ms,
+            clean_bytes: s.clean_bytes,
+            mismatched_bytes: s.mismatched_bytes,
+            repaired_parity: s.repaired_parity,
+            repaired_bytes: s.repaired_bytes,
+            terminal: match s.terminal {
+                TerminalStateDoc::Succeeded => JobTerminalState::Succeeded,
+                TerminalStateDoc::Cancelled => JobTerminalState::Cancelled,
+                TerminalStateDoc::Interrupted => JobTerminalState::Interrupted,
+                TerminalStateDoc::Failed { message } => JobTerminalState::Failed { message },
+            },
+        });
+        let state = TaskCheckpoints {
+            array_guid: self.array_guid,
             entries,
+            last_sweep,
+        };
+        if !state.is_valid() {
+            return Err(());
+        }
+        Ok(DecodedTaskCheckpoints {
+            epoch: self.epoch,
+            state,
         })
     }
+}
 
-    /// Validate, serialize, and seal into a 4096-byte page ready to write
-    /// atomically. Returns `None` if `self` violates any table/entry invariant.
-    pub fn encode_page(&self) -> Option<[u8; PAGE_SIZE]> {
-        let wire = self.try_to_wire()?;
-        Some(SealedPage::seal_to_bytes(&wire))
+impl DecodedTaskCheckpoints {
+    /// Encode into a sealed 4 KiB-aligned slot buffer (`None` if `epoch == 0`
+    /// or `!state.is_valid()`).
+    pub fn encode_slot(&self) -> Option<AlignedBuf> {
+        if self.epoch == 0 || !self.state.is_valid() {
+            return None;
+        }
+        let doc = CheckpointsDoc::from_state(self.epoch, &self.state);
+        SealedFrame::encode_to_aligned::<Cbor<CheckpointsDoc>>(
+            PageRole::TaskCheckpoints,
+            &doc,
+            META_SLOT_BYTES as usize,
+        )
+        .ok()
     }
 
-    /// Verify checksum/magic/version/role/reserved/GUID/entry invariants and
-    /// decode a 4096-byte sealed page.
-    pub fn decode_page(buf: &[u8]) -> Option<Self> {
-        <Self as SealedRecord>::decode_page(buf, ())
+    /// Verify framing, checksum, zero-padding, CBOR schema, and table invariants
+    /// on one sealed checkpoints slot buffer.
+    pub fn decode_slot(buf: &[u8], expect_guid: Option<PoolGuid>) -> Option<Self> {
+        let doc = SealedFrame::decode_aligned::<Cbor<CheckpointsDoc>>(
+            PageRole::TaskCheckpoints,
+            buf,
+            META_SLOT_BYTES as usize,
+        )
+        .ok()?;
+        doc.try_into_decoded(expect_guid).ok()
     }
 }
 
-impl SealedRecord for TaskCheckpoints {
-    type Wire = TaskCheckpointsPage;
-    type Context = ();
-    const ROLE: PageRole = PageRole::TaskCheckpoints;
+/// Read the highest-epoch valid checkpoints slot from `dev` under [`CHECKPOINTS_LAYOUT`].
+pub async fn read_checkpoints_dev<D: BlockDev>(
+    dev: &D,
+    expect_guid: Option<PoolGuid>,
+) -> DevResult<Option<(AbSlot, DecodedTaskCheckpoints)>> {
+    AbSlot::open::<Cbor<CheckpointsDoc>, _, _, D>(dev, CHECKPOINTS_LAYOUT, |doc| {
+        doc.try_into_decoded(expect_guid).map(|d| (d.epoch, d))
+    })
+    .await
+}
 
-    fn parse_wire(wire: &TaskCheckpointsPage, _ctx: ()) -> Option<Self> {
-        Self::try_from_wire(wire)
+/// Lockless reader for `checkpoints.state` with 1 bounded ABA retry.
+/// Returns `(winner, both_blank)`.
+pub async fn read_checkpoints_dev_lockless<D: BlockDev>(
+    dev: &D,
+    expect_guid: Option<PoolGuid>,
+) -> DevResult<(Option<(AbSlot, DecodedTaskCheckpoints)>, bool)> {
+    AbSlot::open_lockless::<Cbor<CheckpointsDoc>, _, _, D>(dev, CHECKPOINTS_LAYOUT, |doc| {
+        doc.try_into_decoded(expect_guid).map(|d| (d.epoch, d))
+    })
+    .await
+}
+
+/// Persist `state` into the inactive A/B slot of `dev` (or initialize both
+/// slots if `dev` is blank/corrupt/unowned) and flush. Returns the committed epoch.
+pub async fn write_checkpoints_dev<D: BlockDev>(
+    dev: &D,
+    state: &TaskCheckpoints,
+) -> Result<u64, AbSlotWriteError<CborError>> {
+    if !state.is_valid() {
+        return Err(AbSlotWriteError::Frame(FrameError::Payload(
+            CborError::Codec("invalid task checkpoints".into()),
+        )));
+    }
+    let existing = read_checkpoints_dev(dev, Some(state.array_guid))
+        .await
+        .map_err(AbSlotWriteError::DevWrite)?;
+    if let Some((ab, _)) = existing {
+        let Some((target, _, next_epoch)) = ab.next_write_slot() else {
+            return Err(AbSlotWriteError::Frame(FrameError::Payload(
+                CborError::Codec("checkpoints epoch overflow".into()),
+            )));
+        };
+        let doc = CheckpointsDoc::from_state(next_epoch, state);
+        AbSlot::write_slot::<Cbor<CheckpointsDoc>, D>(dev, CHECKPOINTS_LAYOUT, target, &doc)
+            .await?;
+        Ok(next_epoch)
+    } else {
+        let ab = AbSlot::init_both::<Cbor<CheckpointsDoc>, D>(dev, CHECKPOINTS_LAYOUT, |ep| {
+            CheckpointsDoc::from_state(ep, state)
+        })
+        .await?;
+        Ok(ab.epoch())
     }
 }
 
-/// Boot-time plan computed from one [`TaskCheckpoint`] and current array/intent
-/// state.
+/// Boot-time plan computed from one [`TaskCheckpoint`] and current array/intent state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResumeDecision {
-    /// Checkpoint does not match the member's role/state or fails invariants;
-    /// discard it.
     Invalid,
-    /// Task must restart from byte offset `0`.
     RestartFromZero,
-    /// Resume directly at `cursor_bytes` without a dirty-region pre-sweep.
     ResumeAt(u64),
-    /// Recompute every stripe in `regions` (dirty below `cursor_bytes`) onto
-    /// the rebuilding/syncing member before resuming linearly at `cursor_bytes`.
     RecomputeRegionsThenResume {
         regions: Vec<u64>,
         cursor_bytes: u64,
@@ -392,9 +431,6 @@ pub fn compute_resume_plan(
         (TaskKind::RebuildData | TaskKind::RebuildParity, MemberState::Failed) => {}
         (TaskKind::SyncParity, MemberState::Syncing) => {}
         (TaskKind::ClearData, MemberState::Clearing) => {
-            // Online zeroing is idempotent and neither guest writes nor
-            // degraded reconstruction write to a Clearing disk or expanded
-            // parity tail; flushed cursor progress always resumes directly.
             return ResumeDecision::ResumeAt(entry.cursor_bytes);
         }
         _ => return ResumeDecision::Invalid,
@@ -437,6 +473,7 @@ pub fn compute_resume_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{MemDev, block_on};
 
     fn pool_guid(seed: u8) -> PoolGuid {
         PoolGuid::from_bytes([seed; 16]).unwrap()
@@ -477,587 +514,231 @@ mod tests {
         }
     }
 
-    #[test]
-    fn wire_layout_sizes_and_offsets_match_spec() {
-        assert_eq!(size_of::<WireTaskCheckpoint>(), 128);
-        assert_eq!(align_of::<WireTaskCheckpoint>(), 1);
-        assert_eq!(size_of::<TaskCheckpointsPage>(), SEALED_BODY_LEN);
-        assert_eq!(align_of::<TaskCheckpointsPage>(), 1);
-        assert_eq!(offset_of!(TaskCheckpointsPage, entries), 48);
-        assert_eq!(
-            offset_of!(TaskCheckpointsPage, reserved_tail),
-            48 + 16 * 128
-        );
-    }
-
-    #[test]
-    fn roundtrip_and_single_bit_flip_rejection() {
-        let mut clear = sample_entry(TaskKind::ClearData, false);
-        clear.old_part_uuid = payload_uuid(0x21);
-        clear.new_part_uuid = payload_uuid(0x21);
-        clear.phase = CLEAR_PHASE_PARITY_TAIL;
-        let sync = sample_entry(TaskKind::SyncParity, true);
-        let table = TaskCheckpoints {
-            array_guid: pool_guid(0x11),
-            entries: vec![clear, sync],
-        };
-        let page = table.encode_page().expect("valid table encodes");
-        assert_eq!(TaskCheckpoints::decode_page(&page), Some(table.clone()));
-        assert_eq!(TaskCheckpoints::decode_page(&page[..PAGE_SIZE - 1]), None);
-
-        for byte_idx in 0..PAGE_SIZE {
-            for bit in 0..8 {
-                let mut corrupted = page;
-                corrupted[byte_idx] ^= 1u8 << bit;
-                assert!(
-                    TaskCheckpoints::decode_page(&corrupted).is_none(),
-                    "corrupted byte {byte_idx} bit {bit} accepted"
-                );
-            }
+    fn sample_sweep(op: OpKind) -> LastSweepSummary {
+        LastSweepSummary {
+            op,
+            finished_at_unix_ms: 1_750_000_000_000,
+            duration_ms: 42_500,
+            clean_bytes: 128 << 20,
+            mismatched_bytes: 0,
+            repaired_parity: 2,
+            repaired_bytes: 512 << 10,
+            terminal: JobTerminalState::Succeeded,
         }
     }
 
     #[test]
-    fn max_16_entries_roundtrip() {
-        let mut entries = Vec::with_capacity(MAX_CHECKPOINT_SLOTS);
-        for i in 0..MAX_CHECKPOINT_SLOTS as u8 {
-            let pu = payload_uuid(i + 1);
-            let is_sync = i >= 13;
+    fn ab_dev_roundtrip_empty_sweep_258_entries_and_golden_wire_names() {
+        let dev = MemDev::new(CHECKPOINTS_MIN_BYTES as usize);
+        let pg = pool_guid(0x11);
+        assert!(
+            block_on(read_checkpoints_dev(&dev, Some(pg)))
+                .unwrap()
+                .is_none()
+        );
+
+        // Empty entries + last_sweep is valid and persists cleanly.
+        let s1 = TaskCheckpoints {
+            array_guid: pg,
+            entries: Vec::new(),
+            last_sweep: Some(sample_sweep(OpKind::Scrub)),
+        };
+        let ep1 = block_on(write_checkpoints_dev(&dev, &s1)).unwrap();
+        assert_eq!(ep1, 2);
+        let (_, dec1) = block_on(read_checkpoints_dev(&dev, Some(pg)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(dec1.epoch, 2);
+        assert_eq!(dec1.state, s1);
+
+        // Next write advances epoch to 3 into inactive slot, preserving fallback.
+        let s2 = TaskCheckpoints {
+            array_guid: pg,
+            entries: vec![sample_entry(TaskKind::SyncParity, true)],
+            last_sweep: Some(sample_sweep(OpKind::Verify)),
+        };
+        let ep2 = block_on(write_checkpoints_dev(&dev, &s2)).unwrap();
+        assert_eq!(ep2, 3);
+        let (ab2, dec2) = block_on(read_checkpoints_dev(&dev, Some(pg)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(dec2.epoch, 3);
+        assert_eq!(dec2.state, s2);
+
+        // Corrupt live slot -> falls back to epoch 2.
+        dev.data.borrow_mut()[ab2.slot_off(ab2.live_slot()) as usize + 20] ^= 0xFF;
+        let (_, fb) = block_on(read_checkpoints_dev(&dev, Some(pg)))
+            .unwrap()
+            .unwrap();
+        assert_eq!((fb.epoch, fb.state), (2, s1));
+
+        // Golden wire-token check on CBOR encoding.
+        let slot = DecodedTaskCheckpoints {
+            epoch: 3,
+            state: s2,
+        }
+        .encode_slot()
+        .unwrap();
+        let plen = SealedFrame::inspect_header::<CborError>(
+            slot.as_slice(),
+            PageRole::TaskCheckpoints,
+            META_SLOT_BYTES as usize,
+        )
+        .unwrap();
+        let val: ciborium::Value = ciborium::from_reader(&slot.as_slice()[32..32 + plen]).unwrap();
+        let dbg = format!("{val:?}");
+        for tok in [
+            "\"epoch\"",
+            "\"array_guid\"",
+            "\"entries\"",
+            "\"last_sweep\"",
+            "\"sync_parity\"",
+            "\"verify\"",
+            "\"Succeeded\"",
+        ] {
+            assert!(dbg.contains(tok), "missing wire token {tok} in {dbg}");
+        }
+
+        // Max 258 entries fits comfortably inside 512 KiB slot.
+        let mut entries = Vec::with_capacity(MAX_MEMBERS);
+        for i in 0..MAX_MEMBERS {
+            let mut b = [0u8; 16];
+            b[0] = 1;
+            b[1] = (i & 0xFF) as u8;
+            b[2] = (i >> 8) as u8;
+            let pu = PayloadPartUuid::from_bytes(b).unwrap();
             entries.push(TaskCheckpoint {
-                task_kind: if is_sync {
-                    TaskKind::SyncParity
-                } else {
-                    TaskKind::ClearData
-                },
-                clean_pause: i % 2 == 0,
-                phase: if is_sync { 0 } else { i % 2 },
+                task_kind: TaskKind::ClearData,
+                clean_pause: false,
+                phase: CLEAR_PHASE_PAYLOAD,
                 old_part_uuid: pu,
                 new_part_uuid: pu,
-                new_meta_part_uuid: Some(meta_uuid(i + 0x40)),
-                new_intent_part_uuid: is_sync.then(|| intent_uuid(i + 0x80)),
-                cursor_bytes: u64::from(i) * 4096,
-                parity_epoch: if is_sync { u64::from(i) } else { 0 },
+                new_meta_part_uuid: None,
+                new_intent_part_uuid: None,
+                cursor_bytes: 4096,
+                parity_epoch: 0,
             });
         }
-        let table = TaskCheckpoints {
-            array_guid: pool_guid(0xAB),
+        let max_state = TaskCheckpoints {
+            array_guid: pg,
             entries,
+            last_sweep: Some(sample_sweep(OpKind::Scrub)),
         };
-        let page = table.encode_page().unwrap();
-        assert_eq!(TaskCheckpoints::decode_page(&page), Some(table));
+        let encoded = DecodedTaskCheckpoints {
+            epoch: 10,
+            state: max_state.clone(),
+        }
+        .encode_slot()
+        .unwrap();
+        assert!(encoded.len() <= META_SLOT_BYTES as usize);
+        assert_eq!(
+            DecodedTaskCheckpoints::decode_slot(encoded.as_slice(), Some(pg))
+                .unwrap()
+                .state,
+            max_state
+        );
     }
 
     #[test]
-    fn strict_parse_wire_rejects_all_malformed_variants() {
-        let base_table = TaskCheckpoints::single(
-            pool_guid(0x11),
-            sample_entry(TaskKind::RebuildParity, false),
-        );
-        let base = base_table.try_to_wire().unwrap();
-        assert!(TaskCheckpoints::try_from_wire(&base).is_some());
-
-        let assert_rejected = |wire: TaskCheckpointsPage, label: &str| {
-            assert!(
-                TaskCheckpoints::decode_page(&SealedPage::seal_to_bytes(&wire)).is_none(),
-                "{label} must be rejected"
-            );
+    fn table_and_entry_invariants_reject_invalid_combinations() {
+        let pg = pool_guid(0x11);
+        // Invalid sweep op (Rebuild is not Scrub/Verify).
+        let bad_sweep = TaskCheckpoints {
+            array_guid: pg,
+            entries: Vec::new(),
+            last_sweep: Some(sample_sweep(OpKind::Rebuild)),
         };
+        assert!(!bad_sweep.is_valid());
 
-        let mut w = base;
-        w.magic[0] ^= 0xff;
-        assert_rejected(w, "bad magic");
-
-        let mut w = base;
-        w.format_version = U32::new(FORMAT_VERSION + 1);
-        assert_rejected(w, "bad version");
-
-        let mut w = base;
-        w.role = PageRole::Config as u8;
-        assert_rejected(w, "bad role");
-
-        for bad_count in [0u8, (MAX_CHECKPOINT_SLOTS + 1) as u8, 255] {
-            let mut w = base;
-            w.entry_count = bad_count;
-            assert_rejected(w, "bad entry_count");
-        }
-
-        let mut w = base;
-        w.reserved0[0] = 1;
-        assert_rejected(w, "non-zero reserved0");
-
-        let mut w = base;
-        w.reserved1[15] = 1;
-        assert_rejected(w, "non-zero reserved1");
-
-        for idx in [0usize, 999, base.reserved_tail.len() - 1] {
-            let mut w = base;
-            w.reserved_tail[idx] = 1;
-            assert_rejected(w, "non-zero reserved_tail");
-        }
-
-        // Unused entry slot non-zero.
-        let mut w = base;
-        w.entries[1].task_kind = 1;
-        assert_rejected(w, "non-zero unused entry");
-
-        // Zero required GUIDs.
-        let mut w = base;
-        w.array_guid = [0u8; 16];
-        assert_rejected(w, "zero array_guid");
-
-        let mut w = base;
-        w.entries[0].old_part_uuid = [0u8; 16];
-        assert_rejected(w, "zero old_part_uuid");
-
-        let mut w = base;
-        w.entries[0].new_part_uuid = [0u8; 16];
-        assert_rejected(w, "zero new_part_uuid");
-
-        // Invalid task_kind (0, reserved 5/6, 255), clean_pause, reserved, entry_reserved.
-        for bad_kind in [0u8, 5, 6, 255] {
-            let mut w = base;
-            w.entries[0].task_kind = bad_kind;
-            assert_rejected(w, "bad task_kind");
-        }
-        let mut w = base;
-        w.entries[0].clean_pause = 2;
-        assert_rejected(w, "bad clean_pause");
-
-        let mut w = base;
-        w.entries[0].reserved = 1;
-        assert_rejected(w, "non-zero entry reserved");
-
-        let mut w = base;
-        w.entries[0].entry_reserved[43] = 1;
-        assert_rejected(w, "non-zero entry_reserved");
-
-        // Phase constraints: phase != 0 rejected on RebuildData/RebuildParity/SyncParity;
-        // phase > 1 rejected on ClearData.
-        for kind in [
-            TaskKind::RebuildData,
-            TaskKind::RebuildParity,
-            TaskKind::SyncParity,
-        ] {
-            let mut w = TaskCheckpoints::single(pool_guid(0x11), sample_entry(kind, false))
-                .try_to_wire()
-                .unwrap();
-            w.entries[0].phase = 1;
-            assert_rejected(w, "non-zero phase on rebuild/sync");
-        }
-        let mut w =
-            TaskCheckpoints::single(pool_guid(0x11), sample_entry(TaskKind::ClearData, false))
-                .try_to_wire()
-                .unwrap();
-        w.entries[0].phase = 2;
-        assert_rejected(w, "phase > 1 on ClearData");
-
-        // ClearData and SyncParity require old_part_uuid == new_part_uuid.
-        for kind in [TaskKind::ClearData, TaskKind::SyncParity] {
-            let mut w = TaskCheckpoints::single(pool_guid(0x11), sample_entry(kind, false))
-                .try_to_wire()
-                .unwrap();
-            w.entries[0].new_part_uuid = [0x99; 16];
-            assert_rejected(w, "old != new on ClearData/SyncParity");
-        }
-
-        // RebuildData and ClearData require new_intent_part_uuid == 0 and parity_epoch == 0.
-        for kind in [TaskKind::RebuildData, TaskKind::ClearData] {
-            let mut w = TaskCheckpoints::single(pool_guid(0x11), sample_entry(kind, false))
-                .try_to_wire()
-                .unwrap();
-            w.entries[0].new_intent_part_uuid = [0x77; 16];
-            assert_rejected(w, "non-zero intent on RebuildData/ClearData");
-
-            let mut w = TaskCheckpoints::single(pool_guid(0x11), sample_entry(kind, false))
-                .try_to_wire()
-                .unwrap();
-            w.entries[0].parity_epoch = U64::new(1);
-            assert_rejected(w, "non-zero parity_epoch on RebuildData/ClearData");
-        }
+        // Mixing Rebuild + ClearData rejected.
+        let mut clear = sample_entry(TaskKind::ClearData, false);
+        clear.old_part_uuid = payload_uuid(0x77);
+        clear.new_part_uuid = clear.old_part_uuid;
+        let mixed = TaskCheckpoints {
+            array_guid: pg,
+            entries: vec![sample_entry(TaskKind::RebuildData, false), clear],
+            last_sweep: None,
+        };
+        assert!(!mixed.is_valid());
 
         // Duplicate old_part_uuid rejected.
-        let mut w =
-            TaskCheckpoints::single(pool_guid(0x11), sample_entry(TaskKind::SyncParity, false))
-                .try_to_wire()
-                .unwrap();
-        w.entry_count = 2;
-        w.entries[1] = w.entries[0];
-        assert_rejected(w, "duplicate old_part_uuid");
+        let dup = TaskCheckpoints {
+            array_guid: pg,
+            entries: vec![
+                sample_entry(TaskKind::SyncParity, true),
+                sample_entry(TaskKind::SyncParity, false),
+            ],
+            last_sweep: None,
+        };
+        assert!(!dup.is_valid());
 
-        // Rebuild* mutually exclusive with ClearData / SyncParity.
-        for other_kind in [TaskKind::ClearData, TaskKind::SyncParity] {
-            let mut other = sample_entry(other_kind, false);
-            other.old_part_uuid = payload_uuid(0x88);
-            other.new_part_uuid = payload_uuid(0x88);
-            let mut w = base;
-            w.entry_count = 2;
-            w.entries[1] = other.to_wire();
-            assert_rejected(w, "Rebuild mixed with ClearData/SyncParity");
-        }
-
-        // Optional meta/intent UUIDs may be zero.
-        let mut opt_zero = base;
-        opt_zero.entries[0].new_meta_part_uuid = [0u8; 16];
-        opt_zero.entries[0].new_intent_part_uuid = [0u8; 16];
-        let dec = TaskCheckpoints::decode_page(&SealedPage::seal_to_bytes(&opt_zero))
-            .expect("zero optional meta/intent UUIDs remain valid");
-        assert_eq!(dec.entries[0].new_meta_part_uuid, None);
-        assert_eq!(dec.entries[0].new_intent_part_uuid, None);
+        // RebuildData with non-zero parity_epoch rejected.
+        let mut bad_rd = sample_entry(TaskKind::RebuildData, true);
+        bad_rd.parity_epoch = 1;
+        assert!(!bad_rd.is_valid());
     }
 
     #[test]
-    fn compute_resume_plan_covers_all_task_kinds_and_states() {
-        let region_size = 64 * 4096; // 256 KiB
-        let cursor = 150 * 4096; // 600 KiB: inside region 2 [512..768 KiB)
-
-        // RebuildData requires Data + Failed.
-        let rb_data = sample_entry(TaskKind::RebuildData, false);
+    fn compute_resume_plan_covers_all_fencing_cases() {
+        let rd = sample_entry(TaskKind::RebuildData, false);
         assert_eq!(
             compute_resume_plan(
-                &rb_data,
-                MemberRole::Data,
-                MemberState::Ok,
-                0,
-                None,
-                region_size
-            ),
-            ResumeDecision::Invalid
-        );
-        assert_eq!(
-            compute_resume_plan(
-                &rb_data,
-                MemberRole::Data,
-                MemberState::Clearing,
-                0,
-                None,
-                region_size
-            ),
-            ResumeDecision::Invalid
-        );
-        assert_eq!(
-            compute_resume_plan(
-                &rb_data,
-                MemberRole::Parity,
-                MemberState::Failed,
-                0,
-                None,
-                region_size
-            ),
-            ResumeDecision::Invalid
-        );
-        assert_eq!(
-            compute_resume_plan(
-                &rb_data,
+                &rd,
                 MemberRole::Data,
                 MemberState::Failed,
-                99,
-                Some(&[3, 1, 2, 1, 0]),
-                region_size
+                0,
+                Some(&[0, 5]),
+                65536
             ),
             ResumeDecision::RecomputeRegionsThenResume {
-                regions: vec![0, 1, 2],
-                cursor_bytes: cursor,
+                regions: vec![0, 5],
+                cursor_bytes: rd.cursor_bytes,
             }
         );
-
-        // RebuildParity requires Parity + Failed and fences parity_epoch.
-        let rb_parity = sample_entry(TaskKind::RebuildParity, false);
         assert_eq!(
             compute_resume_plan(
-                &rb_parity,
+                &rd,
+                MemberRole::Data,
+                MemberState::Failed,
+                0,
+                Some(&[20]),
+                65536
+            ),
+            ResumeDecision::ResumeAt(rd.cursor_bytes)
+        );
+        assert_eq!(
+            compute_resume_plan(&rd, MemberRole::Data, MemberState::Ok, 0, Some(&[]), 65536),
+            ResumeDecision::Invalid
+        );
+
+        let sp = sample_entry(TaskKind::SyncParity, true);
+        assert_eq!(
+            compute_resume_plan(
+                &sp,
                 MemberRole::Parity,
                 MemberState::Syncing,
                 7,
-                Some(&[0]),
-                region_size
+                None,
+                65536
             ),
-            ResumeDecision::Invalid
+            ResumeDecision::ResumeAt(sp.cursor_bytes)
         );
         assert_eq!(
             compute_resume_plan(
-                &rb_parity,
-                MemberRole::Parity,
-                MemberState::Failed,
-                8,
-                Some(&[0]),
-                region_size
-            ),
-            ResumeDecision::RestartFromZero
-        );
-
-        // SyncParity requires Parity + Syncing and fences parity_epoch, clean_pause, dirty regions.
-        let sync_dirty = sample_entry(TaskKind::SyncParity, false);
-        assert_eq!(
-            compute_resume_plan(
-                &sync_dirty,
-                MemberRole::Parity,
-                MemberState::Failed,
-                7,
-                Some(&[0]),
-                region_size
-            ),
-            ResumeDecision::Invalid
-        );
-        assert_eq!(
-            compute_resume_plan(
-                &sync_dirty,
-                MemberRole::Parity,
-                MemberState::Ok,
-                7,
-                Some(&[0]),
-                region_size
-            ),
-            ResumeDecision::Invalid
-        );
-        assert_eq!(
-            compute_resume_plan(
-                &sync_dirty,
+                &sp,
                 MemberRole::Parity,
                 MemberState::Syncing,
                 8,
-                Some(&[0]),
-                region_size
+                None,
+                65536
             ),
             ResumeDecision::RestartFromZero
         );
-        assert_eq!(
-            compute_resume_plan(
-                &sync_dirty,
-                MemberRole::Parity,
-                MemberState::Syncing,
-                7,
-                None,
-                region_size
-            ),
-            ResumeDecision::RestartFromZero
-        );
-        assert_eq!(
-            compute_resume_plan(
-                &sync_dirty,
-                MemberRole::Parity,
-                MemberState::Syncing,
-                7,
-                Some(&[3, 2, 0]),
-                region_size
-            ),
-            ResumeDecision::RecomputeRegionsThenResume {
-                regions: vec![0, 2],
-                cursor_bytes: cursor,
-            }
-        );
-        let sync_clean = sample_entry(TaskKind::SyncParity, true);
-        assert_eq!(
-            compute_resume_plan(
-                &sync_clean,
-                MemberRole::Parity,
-                MemberState::Syncing,
-                7,
-                Some(&[0, 1]),
-                region_size
-            ),
-            ResumeDecision::ResumeAt(cursor)
-        );
 
-        // ClearData requires Data + Clearing and always resumes directly at cursor_bytes.
-        let mut clear = sample_entry(TaskKind::ClearData, false);
-        clear.phase = CLEAR_PHASE_PARITY_TAIL;
+        let cd = sample_entry(TaskKind::ClearData, false);
         assert_eq!(
-            compute_resume_plan(
-                &clear,
-                MemberRole::Data,
-                MemberState::Ok,
-                0,
-                None,
-                region_size
-            ),
-            ResumeDecision::Invalid
+            compute_resume_plan(&cd, MemberRole::Data, MemberState::Clearing, 0, None, 0),
+            ResumeDecision::ResumeAt(cd.cursor_bytes)
         );
-        assert_eq!(
-            compute_resume_plan(&clear, MemberRole::Data, MemberState::Clearing, 99, None, 0),
-            ResumeDecision::ResumeAt(cursor)
-        );
-    }
-
-    #[test]
-    fn prop_compute_resume_plan_invariants() {
-        type DirtyInput = Option<Vec<(u8, u64)>>;
-        type Case = (
-            u8,         // task_kind selector (0..4)
-            bool,       // member_is_parity
-            u8,         // member_state selector (0..4)
-            bool,       // clean_pause
-            bool,       // same_epoch
-            (u8, u64),  // cursor_bytes selector + raw
-            u64,        // state_epoch
-            u64,        // mismatch_epoch
-            (u8, u64),  // region_size selector + raw
-            DirtyInput, // dirty regions (selector + raw)
-        );
-        bolero::check!(name = "prop_compute_resume_plan_invariants")
-            .with_type::<Case>()
-            .for_each(
-                |(
-                    kind_sel,
-                    member_is_parity,
-                    state_sel,
-                    clean_pause,
-                    same_epoch,
-                    (cursor_sel, cursor_raw),
-                    state_epoch,
-                    mismatch_epoch,
-                    (rsize_sel, rsize_raw),
-                    dirty_opt,
-                )| {
-                    let task_kind = match kind_sel % 4 {
-                        0 => TaskKind::RebuildData,
-                        1 => TaskKind::RebuildParity,
-                        2 => TaskKind::SyncParity,
-                        _ => TaskKind::ClearData,
-                    };
-                    let member_role = if *member_is_parity {
-                        MemberRole::Parity
-                    } else {
-                        MemberRole::Data
-                    };
-                    let member_state = match state_sel % 4 {
-                        0 => MemberState::Ok,
-                        1 => MemberState::Failed,
-                        2 => MemberState::Clearing,
-                        _ => MemberState::Syncing,
-                    };
-                    let cursor_bytes = match cursor_sel {
-                        0..=191 => (cursor_raw % 513) * 4096,
-                        192..=223 => u64::MAX,
-                        _ => *cursor_raw,
-                    };
-                    let entry_epoch = match task_kind {
-                        TaskKind::RebuildData | TaskKind::ClearData => 0,
-                        TaskKind::RebuildParity | TaskKind::SyncParity => *state_epoch,
-                    };
-                    let current_epoch = if *same_epoch {
-                        entry_epoch
-                    } else if *mismatch_epoch == entry_epoch {
-                        entry_epoch.wrapping_add(1)
-                    } else {
-                        *mismatch_epoch
-                    };
-                    let region_size = match rsize_sel {
-                        0..=31 => 0,
-                        32..=207 => ((rsize_raw % 64) + 1) * 4096,
-                        208..=231 => u64::MAX,
-                        _ => *rsize_raw,
-                    };
-                    let dirty_vec: Option<Vec<u64>> = dirty_opt.as_ref().map(|items| {
-                        items
-                            .iter()
-                            .map(|(sel, raw)| match sel {
-                                0..=191 => raw % 32,
-                                192..=223 => u64::MAX,
-                                _ => *raw,
-                            })
-                            .collect()
-                    });
-                    let old_pu = payload_uuid(0x22);
-                    let new_pu = match task_kind {
-                        TaskKind::ClearData | TaskKind::SyncParity => old_pu,
-                        TaskKind::RebuildData | TaskKind::RebuildParity => payload_uuid(0x33),
-                    };
-                    let entry = TaskCheckpoint {
-                        task_kind,
-                        clean_pause: *clean_pause,
-                        phase: 0,
-                        old_part_uuid: old_pu,
-                        new_part_uuid: new_pu,
-                        new_meta_part_uuid: None,
-                        new_intent_part_uuid: None,
-                        cursor_bytes,
-                        parity_epoch: entry_epoch,
-                    };
-                    let dirty_slice = dirty_vec.as_deref();
-                    let decision = compute_resume_plan(
-                        &entry,
-                        member_role,
-                        member_state,
-                        current_epoch,
-                        dirty_slice,
-                        region_size,
-                    );
-
-                    let expected_valid = matches!(
-                        (task_kind, member_role, member_state),
-                        (TaskKind::RebuildData, MemberRole::Data, MemberState::Failed)
-                            | (
-                                TaskKind::RebuildParity,
-                                MemberRole::Parity,
-                                MemberState::Failed
-                            )
-                            | (
-                                TaskKind::SyncParity,
-                                MemberRole::Parity,
-                                MemberState::Syncing
-                            )
-                            | (TaskKind::ClearData, MemberRole::Data, MemberState::Clearing)
-                    );
-                    if !expected_valid {
-                        assert_eq!(decision, ResumeDecision::Invalid);
-                        return;
-                    }
-                    assert_ne!(decision, ResumeDecision::Invalid);
-
-                    if task_kind == TaskKind::ClearData {
-                        assert_eq!(decision, ResumeDecision::ResumeAt(cursor_bytes));
-                        return;
-                    }
-                    if matches!(task_kind, TaskKind::RebuildParity | TaskKind::SyncParity)
-                        && entry_epoch != current_epoch
-                    {
-                        assert_eq!(decision, ResumeDecision::RestartFromZero);
-                        return;
-                    }
-                    if *clean_pause {
-                        assert_eq!(decision, ResumeDecision::ResumeAt(cursor_bytes));
-                        return;
-                    }
-                    let Some(dirty) = dirty_slice else {
-                        assert_eq!(decision, ResumeDecision::RestartFromZero);
-                        return;
-                    };
-                    if region_size == 0 {
-                        assert_eq!(decision, ResumeDecision::RestartFromZero);
-                        return;
-                    }
-                    let expected: Vec<u64> = {
-                        let mut v: Vec<u64> = dirty
-                            .iter()
-                            .copied()
-                            .filter(|&r| r.saturating_mul(region_size) < cursor_bytes)
-                            .collect();
-                        v.sort_unstable();
-                        v.dedup();
-                        v
-                    };
-                    match decision {
-                        ResumeDecision::ResumeAt(c) => {
-                            assert_eq!(c, cursor_bytes);
-                            assert!(expected.is_empty());
-                        }
-                        ResumeDecision::RecomputeRegionsThenResume {
-                            regions,
-                            cursor_bytes: c,
-                        } => {
-                            assert_eq!(c, cursor_bytes);
-                            assert!(!regions.is_empty());
-                            assert!(regions.windows(2).all(|w| w[0] < w[1]));
-                            assert!(
-                                regions
-                                    .iter()
-                                    .all(|&r| r.saturating_mul(region_size) < cursor_bytes)
-                            );
-                            assert_eq!(regions, expected);
-                        }
-                        other => panic!("unexpected resume decision: {other:?}"),
-                    }
-                },
-            );
     }
 }

@@ -471,12 +471,11 @@ fn array_replace_while_rebuilding_rejected() {
 
     // Restart onto the post-replace member set (d0, spare1, p0): a completed
     // replacement — even one preceded by a rejected attempt — leaves no
-    // rebuild.state behind.
+    // active checkpoint entries behind.
     let intent_dir = effective_intent_dir(None, Some(&rig.host_config_dir));
-    let rstate_path = checkpoints_path(&intent_dir, &rig.array_guid.to_hex());
-    assert!(
-        !rstate_path.exists(),
-        "no checkpoints.state may survive a completed replace"
+    assert_no_checkpoints(
+        &checkpoints_path(&intent_dir, &rig.array_guid.to_hex()),
+        "completed replace",
     );
     let attached = AttachedSet::new(&[&rig.data_paths[0], &spare1, &rig.parity_paths[0]]);
     let handle = rig
@@ -544,12 +543,11 @@ fn array_reattach_failed_member() {
     }
 
     // Restart on the SAME device list: the reattached member (fresh GUID,
-    // same path) assembles Ok, with no rebuild.state left behind.
+    // same path) assembles Ok, with no active checkpoint entries left behind.
     let intent_dir = effective_intent_dir(None, Some(&rig.host_config_dir));
-    let rstate_path = checkpoints_path(&intent_dir, &rig.array_guid.to_hex());
-    assert!(
-        !rstate_path.exists(),
-        "no checkpoints.state may survive a completed reattach"
+    assert_no_checkpoints(
+        &checkpoints_path(&intent_dir, &rig.array_guid.to_hex()),
+        "completed reattach",
     );
     let handle = rig.start().expect("restart after reattach");
     assert!(handle.was_clean, "clean-stopped array must recover clean");
@@ -892,11 +890,8 @@ fn array_kill9_mid_parity_rebuild_recovers() {
     handle.stop().expect("clean stop after re-replace");
 
     // A restart onto the post-replace member set (d0, d1, spare2) shows the
-    // replacement fully retired: no rebuild.state remains.
-    assert!(
-        !rstate_path.exists(),
-        "a completed replace must remove rebuild.state"
-    );
+    // replacement fully retired: no active checkpoint entries remain.
+    assert_no_checkpoints(&rstate_path, "completed replace");
     let attached = AttachedSet::new(&[&rig.data_paths[0], &rig.data_paths[1], &spare2]);
     let handle = rig
         .start_with_scan(attached.scan())
@@ -1240,7 +1235,7 @@ fn array_mid_rebuild_pause_resume_and_cancel() {
     let cancelled =
         harness::wait_rpc_rebuild_done(sock, Duration::from_secs(30)).expect("cancelled job");
     assert_eq!(cancelled.terminal, JobTerminalState::Cancelled);
-    assert!(!rstate_path.exists(), "cancel must unlink rebuild.state");
+    assert_no_checkpoints(&rstate_path, "cancelled replace");
     let st_after_cancel = rpc_status(sock).expect("status after cancel");
     let p0_health = st_after_cancel
         .status
@@ -1425,9 +1420,9 @@ fn array_missing_failed_parity_standin() {
         "a clean-stopped fully-healed array must recover clean"
     );
     let intent_dir = effective_intent_dir(None, Some(&rig.host_config_dir));
-    assert!(
-        !checkpoints_path(&intent_dir, &rig.array_guid.to_hex()).exists(),
-        "no checkpoints.state may survive the completed replace"
+    assert_no_checkpoints(
+        &checkpoints_path(&intent_dir, &rig.array_guid.to_hex()),
+        "completed replace",
     );
     assert_eq!(
         read_marker_flushed(&handle.vdevs()[0].bdev_path, G2_MARK_OFF, G2_MARK_LEN)
@@ -1436,6 +1431,16 @@ fn array_missing_failed_parity_standin() {
         "the marker must survive the final clean restart"
     );
     handle.stop().expect("final clean stop");
+}
+
+/// Assert that `path` has no active checkpoint entries (`checkpoints.state`
+/// persists for the pool lifetime with `entries: []`).
+fn assert_no_checkpoints(path: &Path, context: &str) {
+    let cp = read_checkpoints(path).expect("read checkpoints.state");
+    assert!(
+        cp.as_ref().is_none_or(|c| c.entries.is_empty()),
+        "no active checkpoint entries may survive {context}: {cp:?}"
+    );
 }
 
 /// SHA-256 of an entire backing file (streamed, so a sparse multi-hundred-MiB

@@ -1,6 +1,9 @@
-# libFuzzer dictionary for ConfigPage
-"FERRMD01"
+# libFuzzer dictionary for v2 Config slot frames
+"FERRAID\x00"
 "array_guid"
 "array_name"
 "members"
 "config_placement"
+"parent_hash"
+"seqno"
+"epoch"

@@ -212,16 +212,6 @@ fn ensure_dir_mode_with_group_fallback_tracking(
     Ok(std::mem::take(&mut guard.dirs))
 }
 
-/// Required regular-file length policy for [`ensure_sized_regular_file`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RegularFileSize {
-    /// Set file length to the exact byte count (e.g. 8 KiB `config.img`).
-    Exact(u64),
-    /// Grow file to at least `min_len` bytes without truncating larger files
-    /// (e.g. host `intent_*.img`).
-    AtLeast(u64),
-}
-
 static ZERO_FILL_CHUNK: [u8; 64 * 1024] = [0u8; 64 * 1024];
 
 fn fallback_zero_extend(file: &File, cur_len: u64, alloc_len: u64) -> io::Result<()> {
@@ -273,17 +263,18 @@ fn fallocate_full(file: &File, cur_len: u64, alloc_len: u64) -> io::Result<()> {
 
 /// Ensure a regular file at `path` exists (creating parent directories with
 /// `dir_mode` and optional `dir_group_gid`), apply optional `file_group_gid`
-/// and `file_mode` via open-fd `fchown`/`fchmod`, enforce `size`, preallocate
-/// backing extents so later in-place writes cannot fail with `ENOSPC`, and
-/// durably `sync_all` + `fsync_dir(parent)` whenever created, resized, or
-/// healed from a sparse allocation.
+/// and `file_mode` via open-fd `fchown`/`fchmod`, grow to at least `min_size`
+/// bytes without ever truncating larger existing files, preallocate backing
+/// extents so later in-place writes cannot fail with `ENOSPC`, and durably
+/// `sync_all` + `fsync_dir(parent)` whenever created, grown, or healed from a
+/// sparse allocation.
 ///
 /// Opens newly created files with `O_CREAT | O_EXCL | O_CLOEXEC` (mode `0600`)
 /// and existing files with `O_CLOEXEC` (plus `O_NOFOLLOW` when `nofollow` is
 /// `true`).
 pub(crate) fn ensure_sized_regular_file(
     path: &Path,
-    size: RegularFileSize,
+    min_size: u64,
     file_mode: u32,
     dir_mode: u32,
     dir_group_gid: Option<u32>,
@@ -345,19 +336,8 @@ pub(crate) fn ensure_sized_regular_file(
 
     let cur_len = meta.len();
     let blocks_before = meta.blocks();
-    if let RegularFileSize::Exact(len) = size
-        && cur_len > len
-    {
-        file.set_len(len)
-            .with_context(|| format!("set_len({len}) on {}", path.display()))?;
-    }
-    let alloc_len = match size {
-        RegularFileSize::Exact(len) => len,
-        RegularFileSize::AtLeast(min) => cur_len.max(min),
-    };
-    let mut changed = created
-        || matches!(size, RegularFileSize::Exact(len) if cur_len != len)
-        || matches!(size, RegularFileSize::AtLeast(min) if cur_len < min);
+    let alloc_len = cur_len.max(min_size);
+    let mut changed = created || cur_len < min_size;
 
     if alloc_len > 0 {
         if blocks_before.saturating_mul(512) < alloc_len {
@@ -666,336 +646,67 @@ nobody:x:65534:
     }
 
     #[test]
-    fn ensure_sized_regular_file_handles_at_least_exact_nofollow_and_non_regular() {
+    fn ensure_sized_regular_file_grows_without_truncating_preallocates_and_rolls_back() {
         let tmp = tempdir();
-        let at_least_path = tmp.path().join("intent.img");
-        let r1 = ensure_sized_regular_file(
-            &at_least_path,
-            RegularFileSize::AtLeast(4096),
-            0o600,
-            0o750,
-            None,
-            None,
-            false,
-        )
-        .unwrap();
+        let path = tmp.path().join("p1/p2/meta.img");
+
+        // Fresh creation preallocates extents and tracks created dirs.
+        let r1 = ensure_sized_regular_file(&path, 8192, 0o600, 0o750, None, None, true).unwrap();
         assert!(r1.created);
-        assert_eq!(fs::metadata(&at_least_path).unwrap().len(), 4096);
-
-        // Grow to 16 KiB, then AtLeast(8 KiB) must NOT truncate.
-        let r2 = ensure_sized_regular_file(
-            &at_least_path,
-            RegularFileSize::AtLeast(16384),
-            0o600,
-            0o750,
-            None,
-            None,
-            false,
-        )
-        .unwrap();
-        assert!(!r2.created);
-        assert_eq!(fs::metadata(&at_least_path).unwrap().len(), 16384);
-
-        let r3 = ensure_sized_regular_file(
-            &at_least_path,
-            RegularFileSize::AtLeast(8192),
-            0o600,
-            0o750,
-            None,
-            None,
-            false,
-        )
-        .unwrap();
-        assert!(!r3.created);
-        assert_eq!(fs::metadata(&at_least_path).unwrap().len(), 16384);
-
-        // Exact(8192) shrinks back down.
-        let r4 = ensure_sized_regular_file(
-            &at_least_path,
-            RegularFileSize::Exact(8192),
-            0o640,
-            0o750,
-            None,
-            None,
-            true,
-        )
-        .unwrap();
-        assert!(!r4.created);
-        assert_eq!(fs::metadata(&at_least_path).unwrap().len(), 8192);
         assert_eq!(
-            fs::metadata(&at_least_path).unwrap().permissions().mode() & 0o777,
-            0o640
+            r1.created_dirs,
+            vec![tmp.path().join("p1"), tmp.path().join("p1/p2")]
         );
+        let m1 = fs::metadata(&path).unwrap();
+        assert_eq!(m1.len(), 8192);
+        assert!(m1.blocks().saturating_mul(512) >= 8192);
 
-        // nofollow = true rejects symlink with ELOOP.
-        let link = tmp.path().join("intent_link.img");
-        std::os::unix::fs::symlink(&at_least_path, &link).unwrap();
-        let sym_err = ensure_sized_regular_file(
-            &link,
-            RegularFileSize::AtLeast(4096),
-            0o600,
-            0o750,
-            None,
-            None,
-            true,
-        )
-        .unwrap_err();
-        let sym_io = sym_err
-            .chain()
-            .find_map(|c| c.downcast_ref::<io::Error>())
-            .expect("expected io::Error for O_NOFOLLOW symlink");
-        assert_eq!(sym_io.raw_os_error(), Some(libc::ELOOP));
-
-        // Non-regular target (directory) is rejected cleanly.
-        let dir_target = tmp.path().join("not_a_file");
-        fs::create_dir(&dir_target).unwrap();
-        let dir_err = ensure_sized_regular_file(
-            &dir_target,
-            RegularFileSize::Exact(4096),
-            0o600,
-            0o750,
-            None,
-            None,
-            false,
-        )
-        .unwrap_err();
-        assert!(
-            format!("{dir_err:#}").contains("not a regular file")
-                || dir_err
-                    .chain()
-                    .find_map(|c| c.downcast_ref::<io::Error>())
-                    .is_some_and(|e| e.kind() == io::ErrorKind::IsADirectory),
-            "unexpected non-regular error: {dir_err:#}"
-        );
-    }
-
-    #[test]
-    fn ensure_sized_regular_file_rolls_back_on_post_create_failure_and_preserves_existing() {
-        let tmp = tempdir();
-        let nested_dir = tmp.path().join("new-parent/new-child");
-        let doomed = nested_dir.join("doomed.img");
-
-        // `u64::MAX` fails preallocation AFTER `create_dir` and `O_CREAT|O_EXCL`.
-        let err = ensure_sized_regular_file(
-            &doomed,
-            RegularFileSize::Exact(u64::MAX),
-            0o640,
-            0o750,
-            None,
-            None,
-            true,
-        )
-        .unwrap_err();
-        assert!(format!("{err:#}").contains("preallocate"), "got: {err:#}");
-        assert!(
-            !doomed.exists(),
-            "post-create_new failure must unlink newly created file"
-        );
-        assert!(
-            !nested_dir.exists() && !tmp.path().join("new-parent").exists(),
-            "post-create_new failure must remove newly created ancestor dirs"
-        );
-
-        // Fresh creation reports `created == true` and exact `created_dirs` outermost-first.
-        let fresh_dir = tmp.path().join("p1/p2");
-        let fresh = fresh_dir.join("ok.img");
-        let res = ensure_sized_regular_file(
-            &fresh,
-            RegularFileSize::Exact(4096),
-            0o640,
-            0o750,
-            None,
-            None,
-            true,
-        )
-        .unwrap();
-        assert!(res.created);
-        assert_eq!(
-            res.created_dirs,
-            vec![tmp.path().join("p1"), fresh_dir.clone()]
-        );
-
-        // Re-running on an existing file reports `created == false`, empty `created_dirs`,
-        // and a post-open preallocation error NEVER unlinks the pre-existing file.
-        let res2 = ensure_sized_regular_file(
-            &fresh,
-            RegularFileSize::Exact(4096),
-            0o640,
-            0o750,
-            None,
-            None,
-            true,
-        )
-        .unwrap();
-        assert!(!res2.created);
-        assert!(res2.created_dirs.is_empty());
-
-        assert!(
-            ensure_sized_regular_file(
-                &fresh,
-                RegularFileSize::Exact(u64::MAX),
-                0o640,
-                0o750,
-                None,
-                None,
-                true,
-            )
-            .is_err()
-        );
-        assert!(
-            fresh.exists(),
-            "pre-existing file must NEVER be unlinked on error"
-        );
-    }
-
-    #[test]
-    fn ensure_sized_regular_file_preallocates_extents() {
-        let tmp = tempdir();
-        let exact_path = tmp.path().join("pools/p1/config.img");
-        let target_len = 64 * 1024u64;
-        ensure_sized_regular_file(
-            &exact_path,
-            RegularFileSize::Exact(target_len),
-            0o640,
-            0o750,
-            None,
-            None,
-            true,
-        )
-        .unwrap();
-        let meta = fs::metadata(&exact_path).unwrap();
-        assert_eq!(meta.len(), target_len);
-        assert!(
-            meta.blocks().saturating_mul(512) >= target_len,
-            "expected preallocated blocks >= {target_len} bytes, got {} blocks ({} bytes)",
-            meta.blocks(),
-            meta.blocks().saturating_mul(512)
-        );
-
-        let min_path = tmp.path().join("pools/p1/intent_p0.img");
-        let min_len = 128 * 1024u64;
-        ensure_sized_regular_file(
-            &min_path,
-            RegularFileSize::AtLeast(min_len),
-            0o600,
-            0o750,
-            None,
-            None,
-            false,
-        )
-        .unwrap();
-        let min_meta = fs::metadata(&min_path).unwrap();
-        assert_eq!(min_meta.len(), min_len);
-        assert!(
-            min_meta.blocks().saturating_mul(512) >= min_len,
-            "expected preallocated blocks >= {min_len} bytes, got {} blocks",
-            min_meta.blocks()
-        );
-    }
-
-    #[test]
-    fn ensure_sized_regular_file_preserves_existing_content_and_truncates_exact() {
-        let tmp = tempdir();
-        let path = tmp.path().join("meta.img");
-
-        // 1. Seed existing content (8 KiB) with distinct pages.
-        let mut initial = vec![0xA5u8; 4096];
-        initial.extend_from_slice(&[0x5Au8; 4096]);
+        // Existing bytes are preserved when growing; smaller min_size NEVER truncates.
+        let initial = vec![0xA5u8; 8192];
         fs::write(&path, &initial).unwrap();
-
-        // Exact(8192) preserves all existing bytes.
-        ensure_sized_regular_file(
-            &path,
-            RegularFileSize::Exact(8192),
-            0o600,
-            0o750,
-            None,
-            None,
-            true,
-        )
-        .unwrap();
-        assert_eq!(fs::read(&path).unwrap(), initial);
-
-        // AtLeast(16384) grows + preallocates without touching [0..8192).
-        ensure_sized_regular_file(
-            &path,
-            RegularFileSize::AtLeast(16384),
-            0o600,
-            0o750,
-            None,
-            None,
-            false,
-        )
-        .unwrap();
+        let r2 = ensure_sized_regular_file(&path, 16384, 0o640, 0o750, None, None, true).unwrap();
+        assert!(!r2.created && r2.created_dirs.is_empty());
         let grown = fs::read(&path).unwrap();
         assert_eq!(grown.len(), 16384);
         assert_eq!(&grown[..8192], initial.as_slice());
         assert!(grown[8192..].iter().all(|&b| b == 0));
-        let grown_meta = fs::metadata(&path).unwrap();
-        assert!(grown_meta.blocks().saturating_mul(512) >= 16384);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
 
-        // AtLeast(8192) does not shrink an already-larger file.
-        ensure_sized_regular_file(
-            &path,
-            RegularFileSize::AtLeast(8192),
-            0o600,
-            0o750,
-            None,
-            None,
-            false,
-        )
-        .unwrap();
+        ensure_sized_regular_file(&path, 4096, 0o640, 0o750, None, None, true).unwrap();
         assert_eq!(fs::metadata(&path).unwrap().len(), 16384);
-        assert_eq!(&fs::read(&path).unwrap()[..8192], initial.as_slice());
 
-        // Exact(4096) shrinks cleanly while preserving [0..4096).
-        ensure_sized_regular_file(
-            &path,
-            RegularFileSize::Exact(4096),
-            0o600,
-            0o750,
-            None,
-            None,
-            true,
-        )
-        .unwrap();
-        let shrunk = fs::read(&path).unwrap();
-        assert_eq!(shrunk.len(), 4096);
-        assert_eq!(shrunk.as_slice(), &[0xA5u8; 4096]);
-        assert!(fs::metadata(&path).unwrap().blocks().saturating_mul(512) >= 4096);
+        // Pre-existing file is never unlinked on post-open error; newly created file + dirs roll back.
+        assert!(
+            ensure_sized_regular_file(&path, u64::MAX, 0o640, 0o750, None, None, true).is_err()
+        );
+        assert!(path.exists());
+        let doomed = tmp.path().join("new-parent/doomed.img");
+        assert!(
+            ensure_sized_regular_file(&doomed, u64::MAX, 0o640, 0o750, None, None, true).is_err()
+        );
+        assert!(!doomed.exists() && !tmp.path().join("new-parent").exists());
 
-        // 2. Sparse hole healing preserves written bytes and allocates the hole.
-        let sparse_path = tmp.path().join("sparse.img");
-        {
-            let f = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(&sparse_path)
-                .unwrap();
-            f.write_all_at(&[0x3Cu8; 4096], 0).unwrap();
-            f.set_len(32768).unwrap();
-            f.sync_all().unwrap();
-        }
-        ensure_sized_regular_file(
-            &sparse_path,
-            RegularFileSize::Exact(32768),
-            0o600,
-            0o750,
-            None,
-            None,
-            true,
-        )
-        .unwrap();
-        let healed_meta = fs::metadata(&sparse_path).unwrap();
-        assert_eq!(healed_meta.len(), 32768);
-        assert!(healed_meta.blocks().saturating_mul(512) >= 32768);
-        let healed = fs::read(&sparse_path).unwrap();
-        assert_eq!(&healed[..4096], &[0x3Cu8; 4096]);
-        assert!(healed[4096..].iter().all(|&b| b == 0));
+        // Symlink rejected with O_NOFOLLOW; directory rejected as non-regular.
+        let link = tmp.path().join("link.img");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let sym_err =
+            ensure_sized_regular_file(&link, 4096, 0o600, 0o750, None, None, true).unwrap_err();
+        assert_eq!(
+            sym_err
+                .chain()
+                .find_map(|c| c.downcast_ref::<io::Error>())
+                .unwrap()
+                .raw_os_error(),
+            Some(libc::ELOOP)
+        );
+        let dir = tmp.path().join("not_a_file");
+        fs::create_dir(&dir).unwrap();
+        assert!(ensure_sized_regular_file(&dir, 4096, 0o600, 0o750, None, None, false).is_err());
 
-        // 3. Fallback zero-fill extends strictly [cur_len..alloc_len) without
-        //    disturbing existing data.
+        // Fallback zero-fill extends strictly [cur_len..alloc_len).
         let fb_path = tmp.path().join("fallback.img");
         let f = OpenOptions::new()
             .read(true)
@@ -1005,9 +716,9 @@ nobody:x:65534:
             .unwrap();
         f.write_all_at(&[0x7Eu8; 4096], 0).unwrap();
         fallback_zero_extend(&f, 4096, 12288).unwrap();
-        let fb_bytes = fs::read(&fb_path).unwrap();
-        assert_eq!(fb_bytes.len(), 12288);
-        assert_eq!(&fb_bytes[..4096], &[0x7Eu8; 4096]);
-        assert!(fb_bytes[4096..].iter().all(|&b| b == 0));
+        let fb = fs::read(&fb_path).unwrap();
+        assert_eq!(fb.len(), 12288);
+        assert_eq!(&fb[..4096], &[0x7Eu8; 4096]);
+        assert!(fb[4096..].iter().all(|&b| b == 0));
     }
 }

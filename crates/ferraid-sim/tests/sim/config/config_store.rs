@@ -11,14 +11,15 @@
 //!
 //! All randomness comes from `substream(master, label)`; no wall clock.
 
-use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError};
+use ferraid_core::blockdev::{BlockDev, DevError};
 use ferraid_core::config_store::{
     ConfigMirror, ConfigStoreError, ConfigUpdateOutcome, DecodedConfigPage, ReplicaId,
     canonical_meta_hash, read_best, read_both_slots, write_slot,
 };
-use ferraid_core::format::config_page::{SlotInspectStatus, inspect_config_device};
-use ferraid_core::format::sealed::{PAGE_SIZE, SealedPage};
-use ferraid_core::intent::{IntentHeaderPage, IntentParams};
+use ferraid_core::format::config_page::{
+    CONFIG_MIN_BYTES, SlotInspectStatus, inspect_config_device,
+};
+use ferraid_core::intent::{IntentParams, encode_intent_header_page};
 use ferraid_core::meta::{
     ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Guid, Hash128,
     MemberMeta, MemberState, PoolGuid, PoolName,
@@ -27,9 +28,8 @@ use ferraid_core::parity::{DataSlot, ParityKind};
 use ferraid_sim::testkit::{SimMirror, drive as run_to};
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, sim_test_seed, substream};
 
-const PAGE: u64 = PAGE_SIZE as u64;
-/// Unified 2-page A/B slot config device length (`8 KiB`).
-const DEV_LEN: u64 = 2 * PAGE;
+/// Unified v2 contiguous A/B config device length (`1 MiB`).
+const DEV_LEN: u64 = CONFIG_MIN_BYTES;
 
 // ---- rig helpers ---------------------------------------------------------
 
@@ -548,15 +548,13 @@ fn inspect_config_device_roundtrip_and_rejections() {
     let imposter = SimDev::new(DEV_LEN, substream(master, "inspect-imposter"));
     {
         let w = imposter.clone();
-        let hdr = IntentHeaderPage::new(
+        let buf = encode_intent_header_page(
             &IntentParams::new(guid(0xAA).0, guid(0xAB).0, 16384, 8),
             1,
             true,
-        );
-        let bytes = SealedPage::seal_to_bytes(&hdr);
+        )
+        .unwrap();
         run_to(&mut ex, async move {
-            let mut buf = AlignedBuf::new(PAGE_SIZE);
-            buf.as_mut_slice().copy_from_slice(&bytes);
             w.write_at(0, &buf).await.unwrap();
             w.flush().await.unwrap();
         });

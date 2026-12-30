@@ -204,8 +204,8 @@ struct ParityLoopSpec {
     p2_dev_path: PathBuf,
 }
 
-/// Corrupt both A/B 4 KiB slots of `config.img` in place while preserving its
-/// 8 KiB file length.
+/// Corrupt both A/B slots (`0` and `CONFIG_SLOT_BYTES`) of `config.img` in place
+/// while preserving its `1 MiB` (`CONFIG_MIN_BYTES`) file length.
 fn corrupt_config_img_in_place(path: &Path) -> Result<()> {
     let f = OpenOptions::new()
         .write(true)
@@ -213,7 +213,10 @@ fn corrupt_config_img_in_place(path: &Path) -> Result<()> {
         .with_context(|| format!("open {} for in-place corruption", path.display()))?;
     let garbage = [0x5Au8; 64];
     f.write_all_at(&garbage, 0)?;
-    f.write_all_at(&garbage, PAGE_SIZE as u64)?;
+    f.write_all_at(
+        &garbage,
+        ferraid_core::format::config_page::CONFIG_SLOT_BYTES,
+    )?;
     f.sync_all()?;
     Ok(())
 }
@@ -3706,9 +3709,15 @@ fn dm_wipe_member_slices_kernel_partition_leaf() {
         assert!(wipe_member_slices_locked(&b2, &make_scope(array_guid, &[], &[], true)).unwrap());
         let fdev = b2.clone_file_dev().unwrap();
         assert!(block_on(read_best(&fdev, None)).unwrap().is_none());
+        assert_eq!(read_dev(&p2, 0, PAGE_SIZE).unwrap(), vec![0u8; PAGE_SIZE]);
         assert_eq!(
-            read_dev(&p2, 0, PAGE_SIZE * 2).unwrap(),
-            vec![0u8; PAGE_SIZE * 2]
+            read_dev(
+                &p2,
+                ferraid_core::format::config_page::CONFIG_SLOT_BYTES,
+                PAGE_SIZE
+            )
+            .unwrap(),
+            vec![0u8; PAGE_SIZE]
         );
     }
 
@@ -3730,9 +3739,15 @@ fn dm_wipe_member_slices_kernel_partition_leaf() {
         let b4 = open_exclusive_backing::<ReadWrite>(&p4).unwrap();
         let scope = make_scope(array_guid, &[pu4], &[], false);
         assert!(wipe_member_slices_locked(&b4, &scope).unwrap());
+        assert_eq!(read_dev(&p4, 0, PAGE_SIZE).unwrap(), vec![0u8; PAGE_SIZE]);
         assert_eq!(
-            read_dev(&p4, 0, PAGE_SIZE * 2).unwrap(),
-            vec![0u8; PAGE_SIZE * 2]
+            read_dev(
+                &p4,
+                ferraid_core::format::config_page::CONFIG_SLOT_BYTES,
+                PAGE_SIZE
+            )
+            .unwrap(),
+            vec![0u8; PAGE_SIZE]
         );
     }
 }

@@ -1868,7 +1868,7 @@ fn write_seeded_member_disk(
 
 fn read_8k_at(path: &Path, off: u64) -> Vec<u8> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut buf = vec![0u8; 2 * ferraid_core::format::sealed::PAGE_SIZE];
+    let mut buf = vec![0u8; ferraid_core::format::config_page::CONFIG_MIN_BYTES as usize];
     let mut f = std::fs::File::open(path).unwrap();
     f.seek(SeekFrom::Start(off)).unwrap();
     f.read_exact(&mut buf).unwrap();
@@ -1900,6 +1900,7 @@ fn apply_replica_fault(
     pool_guid: PoolGuid,
 ) {
     use ferraid_core::config_store::read_best_with_slot;
+    use ferraid_core::format::config_page::{CONFIG_MIN_BYTES, CONFIG_SLOT_BYTES};
     use ferraid_core::format::sealed::PAGE_SIZE;
 
     match fault {
@@ -1910,7 +1911,7 @@ fn apply_replica_fault(
         ReplicaFault::CorruptInactiveSlot | ReplicaFault::CorruptActiveSlot => {
             let fdev = FileDev::open(path, false)
                 .unwrap()
-                .slice(off, (2 * PAGE_SIZE) as u64)
+                .slice(off, CONFIG_MIN_BYTES)
                 .unwrap();
             let (_, active_slot) = smol::block_on(read_best_with_slot(&fdev, Some(&pool_guid)))
                 .unwrap()
@@ -1921,14 +1922,17 @@ fn apply_replica_fault(
                 _ => unreachable!(),
             };
             let mut raw = read_8k_at(path, off);
-            let start = usize::from(target_slot) * PAGE_SIZE;
+            let start = usize::from(target_slot) * (CONFIG_SLOT_BYTES as usize);
             for b in &mut raw[start..start + PAGE_SIZE] {
                 *b ^= 0xA5;
             }
             write_8k_at(path, off, &raw);
         }
         ReplicaFault::CorruptBothSlots => {
-            let raw = vec![0xDEu8; 2 * PAGE_SIZE];
+            let mut raw = vec![0u8; CONFIG_MIN_BYTES as usize];
+            raw[..PAGE_SIZE].fill(0xDE);
+            let sb = CONFIG_SLOT_BYTES as usize;
+            raw[sb..sb + PAGE_SIZE].fill(0xDE);
             write_8k_at(path, off, &raw);
         }
     }
@@ -1961,10 +1965,10 @@ fn pick_replica_fault(
 
 fn effective_replica_version(path: &Path, off: u64, pool_guid: PoolGuid) -> Option<(u64, u64)> {
     use ferraid_core::config_store::read_best;
-    use ferraid_core::format::sealed::PAGE_SIZE;
+    use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
     let fdev = FileDev::open(path, false)
         .ok()?
-        .slice(off, (2 * PAGE_SIZE) as u64)
+        .slice(off, CONFIG_MIN_BYTES)
         .ok()?;
     smol::block_on(read_best(&fdev, Some(&pool_guid)))
         .ok()
@@ -2777,10 +2781,7 @@ fn sim_assemble_for_daemon_and_resume_candidates() {
         let intent_dir = tmp.path().join("intent");
         if let Some((ref entry, _)) = written_checkpoint {
             let cpath = checkpoints_path(&intent_dir, &pool_guid.to_hex());
-            let doc = TaskCheckpoints {
-                array_guid: pool_guid,
-                entries: vec![entry.clone()],
-            };
+            let doc = TaskCheckpoints::single(pool_guid, entry.clone());
             write_checkpoints(&cpath, &doc).unwrap();
         }
 

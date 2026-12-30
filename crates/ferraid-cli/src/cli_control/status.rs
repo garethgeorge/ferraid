@@ -740,7 +740,7 @@ mod tests {
         use std::os::unix::net::UnixListener;
 
         use ferraid_control::control::ipc::RpcClientError;
-        use ferraid_core::format::config_page::ConfigPage;
+        use ferraid_core::format::config_page::{CONFIG_MIN_BYTES, DecodedConfigPage};
         use ferraid_core::meta::{
             ARRAY_META_FORMAT_VERSION, DEFAULT_IO_ALIGN, Hash128, MemberMeta, PoolGuid, PoolName,
         };
@@ -779,9 +779,9 @@ mod tests {
                     ),
                 ],
             };
-            let page = ConfigPage::encode_page(&meta, 1, 1, Hash128::ZERO).unwrap();
-            let mut img = vec![0u8; 8192];
-            img[..4096].copy_from_slice(&page);
+            let page = DecodedConfigPage::encode_slot(&meta, 1, 1, Hash128::ZERO).unwrap();
+            let mut img = vec![0u8; CONFIG_MIN_BYTES as usize];
+            img[..page.len()].copy_from_slice(page.as_slice());
             let path = host_config_path_for_pool(Some(host_dir), guid);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, &img).unwrap();
@@ -949,7 +949,7 @@ mod tests {
         use std::sync::Arc;
 
         use ferraid_control::control::ipc::{HandlerAction, IpcHandler, SocketRole, serve};
-        use ferraid_core::format::config_page::ConfigPage;
+        use ferraid_core::format::config_page::{CONFIG_MIN_BYTES, DecodedConfigPage};
         use ferraid_core::meta::{
             ARRAY_META_FORMAT_VERSION, DEFAULT_IO_ALIGN, Hash128, MemberMeta, PoolGuid, PoolName,
         };
@@ -1000,9 +1000,9 @@ mod tests {
                     ),
                 ],
             };
-            let page = ConfigPage::encode_page(&meta, 1, 1, Hash128::ZERO).unwrap();
-            let mut img = vec![0u8; 8192];
-            img[..4096].copy_from_slice(&page);
+            let page = DecodedConfigPage::encode_slot(&meta, 1, 1, Hash128::ZERO).unwrap();
+            let mut img = vec![0u8; CONFIG_MIN_BYTES as usize];
+            img[..page.len()].copy_from_slice(page.as_slice());
             let path = host_config_path_for_pool(Some(host_dir), guid);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, &img).unwrap();

@@ -119,6 +119,16 @@ impl BackingOpenError {
     }
 }
 
+/// True iff `err`'s typed chain contains a `NotFound` backing open or I/O error.
+pub(crate) fn is_not_found(err: &anyhow::Error) -> bool {
+    err.chain().any(|c| {
+        c.downcast_ref::<BackingOpenError>()
+            .is_some_and(|b| matches!(b, BackingOpenError::NotFound { .. }))
+            || c.downcast_ref::<io::Error>()
+                .is_some_and(|ioe| ioe.kind() == io::ErrorKind::NotFound)
+    })
+}
+
 pub(crate) fn map_open_io_err(
     path: &Path,
     op: &'static str,

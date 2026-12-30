@@ -47,7 +47,6 @@ use crate::disk::checkpoints::{
 };
 use crate::disk::device::AccessMode;
 use crate::disk::host_config::pool_intent_path;
-use crate::disk::last_sweep::{last_sweep_path, read_last_sweep};
 use crate::disk::member_format::{
     ensure_external_intent_file, format_parity_intent, intent_params_with_epoch, open_parity_intent,
 };
@@ -1387,9 +1386,33 @@ pub(super) fn assemble_core(
             }
         })
         .collect();
+    let cp_path = checkpoints_path(&assembly.intent_log_dir, &array_guid.to_hex());
+    let loaded_checkpoints = match read_checkpoints(&cp_path) {
+        Ok(Some(cp)) if cp.array_guid != meta.array_guid => {
+            log::warn!(
+                "discarding task checkpoints {} with mismatched array_guid",
+                cp_path.display()
+            );
+            if !opts.read_only {
+                let _ = remove_checkpoints(&cp_path);
+            }
+            None
+        }
+        Ok(opt) => opt,
+        Err(e) if opts.read_only => {
+            log::warn!("failed to read {}: {e:#}", cp_path.display());
+            None
+        }
+        Err(e) => return Err(e),
+    };
+    let last_sweep = loaded_checkpoints
+        .as_ref()
+        .and_then(|cp| cp.last_sweep.clone());
+
     let (resume_rebuild, clear_data_plans, sync_parity_plans) = if !opts.read_only {
-        resolve_boot_checkpoints(
-            &assembly.intent_log_dir,
+        resolve_boot_checkpoints_loaded(
+            &cp_path,
+            loaded_checkpoints,
             &meta,
             boot_dirty_regions.as_deref(),
             region_size,
@@ -1429,16 +1452,6 @@ pub(super) fn assemble_core(
         DEFAULT_REBUILD_CHECKPOINT_INTERVAL_SECS,
         1,
     ));
-    let last_sweep = {
-        let sweep_path = last_sweep_path(&assembly.intent_log_dir, &array_guid.to_hex());
-        match read_last_sweep(&sweep_path) {
-            Ok(opt) => opt,
-            Err(e) => {
-                log::warn!("failed to read {}: {e:#}", sweep_path.display());
-                None
-            }
-        }
-    };
 
     let boot_ctx = BootContext {
         array_guid,
@@ -1479,6 +1492,7 @@ pub(super) fn assemble_core(
     })
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn resolve_boot_checkpoints(
     intent_dir: &std::path::Path,
@@ -1502,16 +1516,50 @@ fn resolve_boot_checkpoints(
     let cp_path = checkpoints_path(intent_dir, &meta.array_guid.to_hex());
     let loaded = match read_checkpoints(&cp_path)? {
         Some(cp) if cp.array_guid != meta.array_guid => {
-            log::warn!(
-                "discarding task checkpoints {} with mismatched array_guid",
-                cp_path.display()
-            );
             let _ = remove_checkpoints(&cp_path);
             None
         }
         other => other,
     };
+    resolve_boot_checkpoints_loaded(
+        &cp_path,
+        loaded,
+        meta,
+        boot_dirty_regions,
+        region_size,
+        io_align,
+        existing_cover,
+        parity_cover,
+        resume_candidates,
+        data,
+        vdevs,
+        data_clearing,
+        parity,
+        parity_syncing,
+    )
+}
 
+#[allow(clippy::too_many_arguments)]
+fn resolve_boot_checkpoints_loaded(
+    cp_path: &std::path::Path,
+    loaded: Option<TaskCheckpoints>,
+    meta: &ArrayMeta,
+    boot_dirty_regions: Option<&[u64]>,
+    region_size: u64,
+    io_align: u64,
+    existing_cover: u64,
+    parity_cover: u64,
+    resume_candidates: &[ResumeCandidate],
+    data: &[MemberDisk<UringDev>],
+    vdevs: &[VdevSpec],
+    data_clearing: &[bool],
+    parity: &[MemberDisk<UringDev>],
+    parity_syncing: &[bool],
+) -> Result<(
+    Option<MatchedResumeSpare>,
+    Vec<ClearTargetPlan>,
+    Vec<SyncParityTargetPlan>,
+)> {
     let mut resume_rebuild: Option<MatchedResumeSpare> = None;
     let mut clear_resumes: BTreeMap<PayloadPartUuid, (ClearPhase, u64)> = BTreeMap::new();
     let mut sync_resumes: BTreeMap<PayloadPartUuid, (u64, Vec<u64>)> = BTreeMap::new();
@@ -1681,17 +1729,16 @@ fn resolve_boot_checkpoints(
             }
         }
 
-        if retained_entries.is_empty() {
-            let _ = remove_checkpoints(&cp_path);
-        } else if dirty_rewrite {
+        if dirty_rewrite || retained_entries.len() != cp.entries.len() {
             write_checkpoints(
-                &cp_path,
+                cp_path,
                 &TaskCheckpoints {
                     array_guid: meta.array_guid,
                     entries: retained_entries,
+                    last_sweep: cp.last_sweep,
                 },
             )
-            .context("clear clean_pause on boot in checkpoints.state")?;
+            .context("update checkpoints.state on boot")?;
         }
     }
 
@@ -2049,7 +2096,10 @@ mod tests {
         let h0_cfg = dir.path().join("h0_cfg.img");
         let h1_cfg = dir.path().join("h1_cfg.img");
         for p in [&d0_cfg, &h0_cfg, &h1_cfg] {
-            crate::test_support::make_sparse(p, 8192);
+            crate::test_support::make_sparse(
+                p,
+                ferraid_core::format::config_page::CONFIG_MIN_BYTES,
+            );
         }
 
         let reactor = UringReactor::new(16).unwrap();
@@ -2387,9 +2437,13 @@ mod tests {
             .0
             .is_none()
         );
-        assert!(!cp_path.exists());
+        assert!(
+            read_checkpoints(&cp_path)
+                .unwrap()
+                .is_none_or(|c| c.entries.is_empty())
+        );
 
-        // 3. Missing old_part_uuid -> unlinks checkpoints.state.
+        // 3. Missing old_part_uuid -> clears checkpoints.state entries.
         entry.old_part_uuid = PayloadPartUuid::try_from(generate_guid().unwrap()).unwrap();
         write_checkpoints(
             &cp_path,
@@ -2416,9 +2470,13 @@ mod tests {
             .0
             .is_none()
         );
-        assert!(!cp_path.exists());
+        assert!(
+            read_checkpoints(&cp_path)
+                .unwrap()
+                .is_none_or(|c| c.entries.is_empty())
+        );
 
-        // 4. Target member is Ok (Invalid) -> unlinks checkpoints.state.
+        // 4. Target member is Ok (Invalid) -> clears checkpoints.state entries.
         entry.old_part_uuid = d0_pu;
         write_checkpoints(
             &cp_path,
@@ -2445,7 +2503,11 @@ mod tests {
             .0
             .is_none()
         );
-        assert!(!cp_path.exists());
+        assert!(
+            read_checkpoints(&cp_path)
+                .unwrap()
+                .is_none_or(|c| c.entries.is_empty())
+        );
 
         // 5. Failed target with missing spare candidate + clean_pause == true ->
         //    retains checkpoints.state AND flips clean_pause = false on disk!

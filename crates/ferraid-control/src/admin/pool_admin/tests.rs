@@ -1753,6 +1753,7 @@ fn remove_post_commit_wipe_error_preserves_report_and_runs_cleanup() {
             cursor_bytes: 7 * 4096,
             parity_epoch: 0,
         }],
+        last_sweep: None,
     };
     ferraid_datapath::disk::checkpoints::write_checkpoints(&rstate_path, &rstate).unwrap();
     assert!(rstate_path.exists());
@@ -1798,7 +1799,9 @@ fn remove_post_commit_wipe_error_preserves_report_and_runs_cleanup() {
         "removed parity-1 must be absent from committed config"
     );
     assert!(
-        !rstate_path.exists(),
+        ferraid_datapath::disk::checkpoints::read_checkpoints(&rstate_path)
+            .unwrap()
+            .is_none_or(|c| c.entries.is_empty()),
         "checkpoints.state cleanup must run despite post-commit wipe error"
     );
     assert!(
@@ -4458,9 +4461,7 @@ fn disk_add_non_blank_warns_destructive_and_adopt_requires_parity_invalidation_g
 #[test]
 fn add_parity_commits_syncing_with_blank_p2_checks_cover_and_removes_zero_resync() {
     use ferraid_core::checkpoints::{TaskCheckpoint, TaskCheckpoints, TaskKind};
-    use ferraid_core::format::config_page::{
-        CONFIG_MIN_BYTES, SlotInspectStatus, inspect_config_device,
-    };
+    use ferraid_core::format::config_page::{SlotInspectStatus, inspect_config_device};
     use ferraid_datapath::disk::checkpoints::{read_checkpoints, write_checkpoints};
     use ferraid_datapath::disk::member_format::find_member_gpt_layout;
     use std::os::unix::fs::FileExt;
@@ -4542,14 +4543,19 @@ fn add_parity_commits_syncing_with_blank_p2_checks_cover_and_removes_zero_resync
     let insp = smol::block_on(inspect_config_device(&p2_dev)).unwrap();
     assert!(matches!(insp.slots[0], SlotInspectStatus::Blank));
     assert!(matches!(insp.slots[1], SlotInspectStatus::Blank));
-    let mut raw_p2 = vec![0xFFu8; CONFIG_MIN_BYTES as usize];
-    std::fs::File::open(&p1)
-        .unwrap()
-        .read_exact_at(&mut raw_p2, lay.meta_start.unwrap())
+    let mut hdr_a = [0xFFu8; ferraid_core::format::sealed::PAGE_SIZE];
+    let mut hdr_b = [0xFFu8; ferraid_core::format::sealed::PAGE_SIZE];
+    let f = std::fs::File::open(&p1).unwrap();
+    f.read_exact_at(&mut hdr_a, lay.meta_start.unwrap())
         .unwrap();
+    f.read_exact_at(
+        &mut hdr_b,
+        lay.meta_start.unwrap() + ferraid_core::format::config_page::CONFIG_SLOT_BYTES,
+    )
+    .unwrap();
     assert!(
-        raw_p2.iter().all(|&b| b == 0),
-        "syncing parity GPT Partition 2 must be zeroed over CONFIG_MIN_BYTES"
+        hdr_a.iter().all(|&b| b == 0) && hdr_b.iter().all(|&b| b == 0),
+        "syncing parity GPT Partition 2 must have zeroed A/B header pages"
     );
 
     // 2. `compute_and_check_add_parity_cover` enforces `usable_bytes >= parity_cover`
@@ -4607,6 +4613,7 @@ fn add_parity_commits_syncing_with_blank_p2_checks_cover_and_removes_zero_resync
                     parity_epoch: 0,
                 },
             ],
+            last_sweep: None,
         },
     )
     .unwrap();

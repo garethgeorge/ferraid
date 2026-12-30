@@ -52,7 +52,9 @@ pub use intent::{
     format_parity_intent_with_dirty, intent_params, intent_params_with_epoch, open_parity_intent,
 };
 pub use spare::{PreparedSpareLayout, SparePrepSpec, prepare_spare_disk};
-pub use wipe::{WipeScope, wipe_member_slices_locked, zero_ab_header_pages};
+pub use wipe::{
+    WipeScope, wipe_member_slices_locked, zero_ab_header_pages, zero_config_ab_headers,
+};
 
 /// Generate a fresh RFC 4122 v4 / variant 1 128-bit [`Guid`] from `getrandom(2)`
 /// (identity generation lives in the daemon/engine only; `ferraid-core` stays

@@ -31,7 +31,8 @@ use ferraid_core::array::{
 };
 use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError};
 use ferraid_core::checkpoints::{
-    ResumeDecision, TaskCheckpoint, TaskCheckpoints, TaskKind, compute_resume_plan,
+    DecodedTaskCheckpoints, ResumeDecision, TaskCheckpoint, TaskCheckpoints, TaskKind,
+    compute_resume_plan,
 };
 use ferraid_core::disk::{DevErrorClass, DiskMetrics, IntentMeteredDev, IoOpKind};
 use ferraid_core::disk_ref::DiskRef;
@@ -1118,9 +1119,17 @@ fn mid_rebuild_crash_resumed_at_cursor_bytes_matches_oracle() {
                 cursor_bytes: checkpoint,
                 parity_epoch: 0,
             }],
+            last_sweep: None,
         };
-        let state_page = persisted_state.encode_page().unwrap();
-        let reloaded_doc = TaskCheckpoints::decode_page(&state_page).unwrap();
+        let state_page = DecodedTaskCheckpoints {
+            epoch: 1,
+            state: persisted_state,
+        }
+        .encode_slot()
+        .unwrap();
+        let reloaded_doc = DecodedTaskCheckpoints::decode_slot(state_page.as_slice(), None)
+            .unwrap()
+            .state;
         let reloaded_state = &reloaded_doc.entries[0];
         assert_eq!(reloaded_state.cursor_bytes, checkpoint);
 

@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use ferraid_core::array::IntentLocation;
 use ferraid_core::blockdev::AlignedBuf;
-use ferraid_core::format::sealed::{FORMAT_MAGIC, FORMAT_VERSION, PAGE_SIZE, PageRole, SealedPage};
-use ferraid_core::intent::IntentHeaderPage;
+use ferraid_core::format::sealed::{PAGE_SIZE, is_all_zero};
+use ferraid_core::intent::decode_intent_header_page;
 use ferraid_core::meta::{Guid, IntentPartUuid, PayloadPartUuid};
 
 use crate::disk::device::{
@@ -227,7 +227,7 @@ pub(crate) fn resolve_on_held_spare_or_partuuid(
         .map(SpareIntentResolution::ExternalPath))
 }
 
-/// Validated fields from the highest-epoch sealed [`IntentHeaderPage`] in an
+/// Validated fields from the highest-epoch sealed v2 intent header in an
 /// A/B header slot window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct IntentHeaderSummary {
@@ -242,16 +242,16 @@ pub(crate) enum IntentHeaderProbe {
     /// Every inspected header page read cleanly and contained all-zero bytes
     /// (blank / unformatted intent window).
     Blank,
-    /// At least one valid v2 [`IntentHeaderPage`] was decoded (highest epoch).
+    /// At least one valid v2 intent header was decoded (highest epoch).
     Valid(IntentHeaderSummary),
-    /// All inspected header pages read cleanly with no valid v2
-    /// [`IntentHeaderPage`], and at least one checked page contained non-zero
-    /// bytes (corrupt, torn, wrong role, or unsupported `format_version`).
+    /// All inspected header pages read cleanly with no valid v2 intent header,
+    /// and at least one checked page contained non-zero bytes (corrupt, torn,
+    /// wrong role, or unsupported format version).
     CorruptOrUnsupported,
 }
 
 /// Inspect A/B header slots in `[base, base + len)` on `file`, distinguishing
-/// blank all-zero pages from valid v2 [`IntentHeaderPage`]s, non-zero
+/// blank all-zero pages from valid v2 intent headers, non-zero
 /// corrupt/unsupported pages, and backing read errors.
 ///
 /// Fails closed if `len < PAGE_SIZE` so zero-page windows never report
@@ -280,22 +280,17 @@ pub(crate) fn read_best_intent_header(
             .ok_or_else(|| anyhow::anyhow!("intent header offset overflow @ {base} slot {slot}"))?;
         read_aligned_at(file, logical_bs, off, page_buf.as_mut_slice())
             .with_context(|| format!("read intent header slot {slot} @ {off}"))?;
-        if page_buf.as_slice().iter().any(|&b| b != 0) {
+        if !is_all_zero(page_buf.as_slice()) {
             saw_nonzero = true;
         }
-        if let Some(hdr) = SealedPage::open::<IntentHeaderPage>(page_buf.as_slice())
-            && hdr.magic == FORMAT_MAGIC
-            && hdr.format_version.get() == FORMAT_VERSION
-            && hdr.role == PageRole::IntentHeader as u8
+        if let Some(hdr) = decode_intent_header_page(page_buf.as_slice(), len)
+            && best.is_none_or(|b| hdr.epoch > b.epoch)
         {
-            let epoch = hdr.epoch.get();
-            if best.is_none_or(|b| epoch >= b.epoch) {
-                best = Some(IntentHeaderSummary {
-                    epoch,
-                    array_guid: Guid::from_bytes(hdr.array_guid),
-                    parity_part_uuid: Guid::from_bytes(hdr.parity_part_uuid),
-                });
-            }
+            best = Some(IntentHeaderSummary {
+                epoch: hdr.epoch,
+                array_guid: Guid::from_bytes(*hdr.params.array_uuid()),
+                parity_part_uuid: Guid::from_bytes(*hdr.params.parity_part_uuid()),
+            });
         }
     }
 
@@ -516,13 +511,16 @@ mod tests {
             );
         }
 
-        // 2. Validly sealed IntentHeaderPage with future `FORMAT_VERSION + 1` -> CorruptOrUnsupported.
+        // 2. Validly framed IntentHeader with future `FORMAT_VERSION + 1` -> CorruptOrUnsupported.
         {
             let disk = temp_disk(len);
-            let mut hdr = IntentHeaderPage::new(&iparams, 1, false);
-            hdr.format_version.set(FORMAT_VERSION + 1);
-            let sealed = SealedPage::seal_to_bytes(&hdr);
-            disk.as_file().write_all_at(&sealed, 0).unwrap();
+            let mut raw = ferraid_core::intent::encode_intent_header_page(&iparams, 1, false)
+                .unwrap()
+                .as_slice()
+                .to_vec();
+            let future_ver = ferraid_core::format::sealed::FORMAT_VERSION + 1;
+            raw[8..10].copy_from_slice(&future_ver.to_le_bytes());
+            disk.as_file().write_all_at(&raw, 0).unwrap();
             assert_eq!(
                 read_best_intent_header(disk.as_file(), 512, 0, len).unwrap(),
                 IntentHeaderProbe::CorruptOrUnsupported
@@ -546,9 +544,9 @@ mod tests {
         // 3. Torn slot 1 alongside a valid slot 0 still resolves as Valid(slot 0).
         {
             let disk = temp_disk(len);
-            let hdr = IntentHeaderPage::new(&iparams, 7, false);
-            let sealed = SealedPage::seal_to_bytes(&hdr);
-            disk.as_file().write_all_at(&sealed, 0).unwrap();
+            let sealed =
+                ferraid_core::intent::encode_intent_header_page(&iparams, 7, false).unwrap();
+            disk.as_file().write_all_at(sealed.as_slice(), 0).unwrap();
             disk.as_file()
                 .write_all_at(&[0xFF; 64], PAGE_SIZE as u64)
                 .unwrap();
@@ -599,9 +597,9 @@ mod tests {
         //    propagates error instead of masking slot 1.
         {
             let disk = temp_disk(PAGE_SIZE as u64);
-            let hdr = IntentHeaderPage::new(&iparams, 1, false);
-            let sealed = SealedPage::seal_to_bytes(&hdr);
-            disk.as_file().write_all_at(&sealed, 0).unwrap();
+            let sealed =
+                ferraid_core::intent::encode_intent_header_page(&iparams, 1, false).unwrap();
+            disk.as_file().write_all_at(sealed.as_slice(), 0).unwrap();
             assert!(read_best_intent_header(disk.as_file(), 512, 0, len).is_err());
             assert!(
                 verify_intent_header_owner(
@@ -658,17 +656,16 @@ mod tests {
             );
 
             let valid_one_page = temp_disk(PAGE_SIZE as u64);
-            let hdr = IntentHeaderPage::new(&iparams, 1, false);
-            let sealed = SealedPage::seal_to_bytes(&hdr);
-            valid_one_page.as_file().write_all_at(&sealed, 0).unwrap();
+            let sealed =
+                ferraid_core::intent::encode_intent_header_page(&iparams, 1, false).unwrap();
+            valid_one_page
+                .as_file()
+                .write_all_at(sealed.as_slice(), 0)
+                .unwrap();
             assert_eq!(
                 read_best_intent_header(valid_one_page.as_file(), 512, 0, PAGE_SIZE as u64)
                     .unwrap(),
-                IntentHeaderProbe::Valid(IntentHeaderSummary {
-                    epoch: 1,
-                    array_guid,
-                    parity_part_uuid: parity_pu.as_guid(),
-                })
+                IntentHeaderProbe::CorruptOrUnsupported
             );
             assert!(
                 verify_intent_header_owner(

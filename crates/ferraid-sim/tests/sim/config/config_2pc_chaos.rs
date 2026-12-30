@@ -29,7 +29,7 @@ use ferraid_core::config_store::{
     canonical_meta_hash, read_best, read_best_with_slot, write_slot,
 };
 use ferraid_core::format::config_page::{
-    CONFIG_MIN_BYTES, SlotInspectStatus, inspect_config_device,
+    CONFIG_MIN_BYTES, CONFIG_SLOT_BYTES, SlotInspectStatus, inspect_config_device,
 };
 use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::meta::{
@@ -44,8 +44,7 @@ use ferraid_sim::testkit::{
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, sim_test_seed, substream};
 use rand::Rng;
 
-const PAGE: u64 = PAGE_SIZE as u64;
-const CONFIG_BYTES: u64 = 2 * PAGE;
+const CONFIG_BYTES: u64 = CONFIG_MIN_BYTES;
 const USABLE_LEN: u64 = 128 * 1024;
 const REGION: u64 = 16384;
 
@@ -1037,11 +1036,13 @@ fn corrupt_host_replica_ignored_and_repaired_from_member_disks() {
         let h = host.clone();
         async move {
             let mut raw = AlignedBuf::new(PAGE_SIZE);
-            h.read_at((live_slot as u64) * PAGE, &mut raw)
+            h.read_at((live_slot as u64) * CONFIG_SLOT_BYTES, &mut raw)
                 .await
                 .unwrap();
             raw.as_mut_slice()[64] ^= 0xFF;
-            h.write_at((live_slot as u64) * PAGE, &raw).await.unwrap();
+            h.write_at((live_slot as u64) * CONFIG_SLOT_BYTES, &raw)
+                .await
+                .unwrap();
             h.flush().await.unwrap();
         }
     });
@@ -1069,7 +1070,7 @@ fn corrupt_host_replica_ignored_and_repaired_from_member_disks() {
             let mut raw = AlignedBuf::new(PAGE_SIZE);
             raw.as_mut_slice().fill(0xA5);
             h.write_at(0, &raw).await.unwrap();
-            h.write_at(PAGE, &raw).await.unwrap();
+            h.write_at(CONFIG_SLOT_BYTES, &raw).await.unwrap();
             h.flush().await.unwrap();
         }
     });
@@ -1120,7 +1121,7 @@ fn corrupt_host_replica_ignored_and_repaired_from_member_disks() {
             let mut raw = AlignedBuf::new(PAGE_SIZE);
             raw.as_mut_slice().fill(0x5A);
             h.write_at(0, &raw).await.unwrap();
-            h.write_at(PAGE, &raw).await.unwrap();
+            h.write_at(CONFIG_SLOT_BYTES, &raw).await.unwrap();
             h.flush().await.unwrap();
         }
     });

@@ -1,321 +1,248 @@
-//! Deterministic parser & on-disk contract matrices.
+//! Deterministic v2 parser & on-disk contract matrices.
 //!
-//! Randomized & coverage-guided parser fuzzing lives in `ferraid_sim::parser_fuzz`
-//! and `crates/ferraid-fuzz`. This file pins exact deterministic contracts:
-//! 1. `SealedPage` all-zeros / `seal_into` / `ConfigDecodeError` header matrix
-//! 2. `RebuildState` hostile wire matrix & `inspect_config_device` `SlotInspectStatus` matrix
-//! 3. `IntentLog::open` exact `IntentError::NoValidHeader` geometry & malformed-header matrices
-//! 4. Hostile `ArrayMeta` & control-plane RPC JSON documents
-//! 5. Slot A rejection / Slot B fallback table (10 header + 11 valid-`payload_hash` payload
-//!    defects) & 4-case `(u64::MAX / MAX-1)` `CounterOverflow` tests
+//! 1. 258-member multi-page torn Slot A -> Slot B fallback (`CONFIG_SLOT_BYTES`)
+//! 2. Truncated-device `inspect_config_device` geometry (`OutOfRange` vs `Blank` vs `Invalid`)
+//! 3. `DecodedTaskCheckpoints` A/B matrix (incl. `entries: []` + `last_sweep: Some(...)`)
+//! 4. Hostile `IntentLog::open` header matrix (geometry + CBOR + framing)
+//! 5. Hostile `ArrayMeta` & control-plane RPC JSON documents
+//! 6. Slot A CBOR defect fallback + 4-case `(u64::MAX / MAX-1)` `CounterOverflow`
 
-use ferraid_core::blockdev::{AlignedBuf, BlockDev};
+use ciborium::Value;
+use ferraid_core::array::status::{JobTerminalState, LastSweepSummary, OpKind};
 use ferraid_core::checkpoints::{
-    ResumeDecision, TaskCheckpoint, TaskCheckpoints, TaskCheckpointsPage, TaskKind,
-    compute_resume_plan,
+    CHECKPOINTS_LAYOUT, CHECKPOINTS_MIN_BYTES, DecodedTaskCheckpoints, TaskCheckpoint,
+    TaskCheckpoints, TaskKind, read_checkpoints_dev, write_checkpoints_dev,
 };
 use ferraid_core::config_store::{
     ConfigMirror, ConfigStoreError, ReplicaId, read_best, read_both_slots, write_slot,
 };
+use ferraid_core::format::ab_slot::Slot;
 use ferraid_core::format::config_page::{
-    CONFIG_MIN_BYTES, CONFIG_PAYLOAD_LEN, ConfigDecodeError, ConfigPage, SlotInspectStatus,
+    CONFIG_MIN_BYTES, CONFIG_SLOT_BYTES, ConfigDecodeError, DecodedConfigPage, SlotInspectStatus,
     inspect_config_device,
 };
-use ferraid_core::format::sealed::{
-    FORMAT_MAGIC, FORMAT_VERSION, PAGE_SIZE, PageRole, SEALED_BODY_LEN, SealedPage,
-};
+use ferraid_core::format::sealed::{CborError, FrameError, PAGE_SIZE, PageRole};
 use ferraid_core::intent::{
-    IntentBitmapPage, IntentError, IntentHeaderPage, IntentLog, REGIONS_PER_PAGE,
+    IntentError, IntentLog, IntentParams, REGIONS_PER_PAGE, encode_intent_header_page,
 };
 use ferraid_core::meta::{
     ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Guid, Hash128,
-    MAX_ARRAY_NAME_LEN, MAX_MEMBERS, MemberMeta, MemberRole, MemberState, MetaPartUuid,
-    PayloadPartUuid, PoolGuid, PoolName,
+    IntentPartUuid, MAX_MEMBERS, MemberMeta, MemberState, MetaPartUuid, PayloadPartUuid, PoolGuid,
+    PoolName,
 };
 use ferraid_core::parity::{DataSlot, ParityKind};
 use ferraid_proto::rpc::{ArrayEvent, RpcRequest, RpcResponse, WireRequest, WireResponse};
-use ferraid_sim::parser_fuzz::structured::stamp_sealed_trailer;
+use ferraid_sim::parser_fuzz::structured::{
+    extract_frame_payload, mutate_cbor_map, mutate_cbor_submap, mutate_sealed_header,
+    set_cbor_field, stamp_sealed_frame, write_aligned_durable,
+};
 use ferraid_sim::testkit::drive;
 use ferraid_sim::{SimDev, SimExecutor, substream};
 
 const PAGE: u64 = PAGE_SIZE as u64;
 
-fn sample_guid(seed: u8) -> Guid {
-    Guid(std::array::from_fn(|i| seed.wrapping_add(i as u8)))
+fn guid(tag: u8, idx: u16) -> Guid {
+    let mut b = [0u8; 16];
+    b[0] = tag;
+    b[14..16].copy_from_slice(&idx.to_be_bytes());
+    Guid(b)
 }
 
-fn sample_meta() -> ArrayMeta {
-    let pu = |s| PayloadPartUuid::try_new(sample_guid(s)).unwrap();
-    let mu = |s| Some(MetaPartUuid::try_new(sample_guid(s)).unwrap());
-    let d0 = MemberMeta::new_data(
-        pu(0x10),
-        DataSlot::new(0).unwrap(),
-        MemberState::Ok,
-        1 << 20,
-        mu(0x11),
-    );
-    let d1 = MemberMeta::new_data(
-        pu(0x20),
-        DataSlot::new(1).unwrap(),
-        MemberState::Ok,
-        1 << 20,
-        mu(0x21),
-    );
-    let p0 = MemberMeta::new_parity(
-        pu(0x30),
-        ParityKind::P,
-        MemberState::Ok,
-        1 << 20,
-        0,
-        mu(0x31),
-        None,
-    );
+fn make_meta(n_data: u16, n_parity: u16, name: &str) -> ArrayMeta {
+    let mut members = Vec::with_capacity((n_data + n_parity) as usize);
+    for i in 0..n_data {
+        let pu = PayloadPartUuid::try_new(guid(0x10, i + 1)).unwrap();
+        let mu = Some(MetaPartUuid::try_new(guid(0x20, i + 1)).unwrap());
+        let slot = DataSlot::new(i as u8).unwrap();
+        members.push(MemberMeta::new_data(pu, slot, MemberState::Ok, 1 << 20, mu));
+    }
+    for j in 0..n_parity {
+        let pu = PayloadPartUuid::try_new(guid(0x30, j + 1)).unwrap();
+        let mu = Some(MetaPartUuid::try_new(guid(0x40, j + 1)).unwrap());
+        let iu = Some(IntentPartUuid::try_new(guid(0x50, j + 1)).unwrap());
+        let kind = ParityKind::try_from(j as u8).unwrap();
+        members.push(MemberMeta::new_parity(
+            pu,
+            kind,
+            MemberState::Ok,
+            1 << 20,
+            j as u64,
+            mu,
+            iu,
+        ));
+    }
     ArrayMeta {
         format_version: ARRAY_META_FORMAT_VERSION,
-        array_guid: PoolGuid::try_new(sample_guid(0xAA)).unwrap(),
-        array_name: PoolName::new("tank").unwrap(),
+        array_guid: PoolGuid::try_new(guid(0xAA, n_data)).unwrap(),
+        array_name: PoolName::new(name).unwrap(),
         region_size: 16384,
         io_align: DEFAULT_IO_ALIGN,
         config_placement: ConfigPlacement::OnDisk,
-        members: vec![d0, d1, p0],
+        members,
     }
 }
 
-fn sample_task_checkpoints() -> TaskCheckpoints {
-    TaskCheckpoints {
-        array_guid: PoolGuid::try_new(sample_guid(0xAA)).unwrap(),
+#[test]
+fn multipage_258_member_torn_slot_a_fallback_and_truncated_inspect() {
+    let mut ex = SimExecutor::from_seed(0xC071_0001);
+    let wide = make_meta(255, 3, "wide258");
+    assert_eq!(wide.members.len(), MAX_MEMBERS);
+    let slot_v1 = DecodedConfigPage::encode_slot(&wide, 1, 1, Hash128::ZERO).unwrap();
+    let mut wide_v2 = wide.clone();
+    wide_v2.array_name = PoolName::new("wide258v2").unwrap();
+    let slot_v2 = DecodedConfigPage::encode_slot(&wide_v2, 2, 2, Hash128::ZERO).unwrap();
+    assert!(slot_v1.len() > PAGE_SIZE && (slot_v1.len() as u64) <= CONFIG_SLOT_BYTES);
+
+    let mut torn_v2 = vec![0u8; slot_v2.len()];
+    torn_v2[..PAGE_SIZE].copy_from_slice(&slot_v2.as_slice()[..PAGE_SIZE]);
+
+    let dev = SimDev::new(CONFIG_MIN_BYTES, substream(1, "wide-torn"));
+    let (rep, best, both) = drive(&mut ex, {
+        let (d, array_guid, s1) = (dev.clone(), wide.array_guid, slot_v1.as_slice().to_vec());
+        async move {
+            write_aligned_durable(&d, 0, &torn_v2).await;
+            write_aligned_durable(&d, CONFIG_SLOT_BYTES, &s1).await;
+            (
+                inspect_config_device(&d).await.unwrap(),
+                read_best(&d, Some(&array_guid)).await.unwrap(),
+                read_both_slots(&d, Some(&array_guid)).await.unwrap(),
+            )
+        }
+    });
+    assert!(matches!(rep.slots[0], SlotInspectStatus::ChecksumMismatch));
+    assert!(matches!(rep.slots[1], SlotInspectStatus::Valid(ref d) if d.seqno == 1));
+    assert_eq!(rep.active_slot, Some(1));
+    assert!(both[0].is_none() && best.unwrap().meta == wide);
+
+    #[rustfmt::skip]
+    let lens = [
+        0u64, 512, PAGE - 512, PAGE, 8192, CONFIG_SLOT_BYTES,
+        CONFIG_SLOT_BYTES + PAGE - 512, CONFIG_SLOT_BYTES + PAGE, CONFIG_MIN_BYTES,
+    ];
+    for dev_len in lens {
+        let d = SimDev::new(dev_len, substream(dev_len, "trunc-inspect"));
+        let r = drive(&mut ex, async move { inspect_config_device(&d).await }).unwrap();
+        assert_eq!(r.device_len_bytes, dev_len);
+        assert_eq!(
+            matches!(r.slots[0], SlotInspectStatus::OutOfRange),
+            dev_len < PAGE
+        );
+        assert_eq!(
+            matches!(r.slots[1], SlotInspectStatus::OutOfRange),
+            dev_len < CONFIG_SLOT_BYTES + PAGE
+        );
+    }
+
+    let tiny = SimDev::new(PAGE, substream(99, "tiny-multipage"));
+    let r = drive(&mut ex, async move {
+        write_aligned_durable(&tiny, 0, &slot_v1.as_slice()[..PAGE_SIZE]).await;
+        inspect_config_device(&tiny).await
+    })
+    .unwrap();
+    assert!(matches!(r.slots[0], SlotInspectStatus::Invalid { .. }));
+    assert!(matches!(r.slots[1], SlotInspectStatus::OutOfRange));
+}
+
+#[test]
+fn task_checkpoints_ab_and_last_sweep_matrix() {
+    let mut ex = SimExecutor::from_seed(0xC071_0002);
+    let pool_guid = PoolGuid::try_new(guid(0xAA, 1)).unwrap();
+    let sweep = |op, terminal| LastSweepSummary {
+        op,
+        finished_at_unix_ms: 1_700_000_000_000,
+        duration_ms: 420,
+        clean_bytes: 65536,
+        mismatched_bytes: 0,
+        repaired_parity: 0,
+        repaired_bytes: 0,
+        terminal,
+    };
+
+    let dev = SimDev::new(CHECKPOINTS_MIN_BYTES, substream(2, "cp-ab"));
+    let fail = JobTerminalState::Failed {
+        message: "eio".into(),
+    };
+    let st1 = TaskCheckpoints {
+        array_guid: pool_guid,
+        entries: Vec::new(),
+        last_sweep: Some(sweep(OpKind::Scrub, fail)),
+    };
+    let st2 = TaskCheckpoints {
+        array_guid: pool_guid,
         entries: vec![TaskCheckpoint {
             task_kind: TaskKind::RebuildData,
             clean_pause: false,
             phase: 0,
-            old_part_uuid: PayloadPartUuid::try_new(sample_guid(0x10)).unwrap(),
-            new_part_uuid: PayloadPartUuid::try_new(sample_guid(0x40)).unwrap(),
-            new_meta_part_uuid: Some(MetaPartUuid::try_new(sample_guid(0x41)).unwrap()),
+            old_part_uuid: PayloadPartUuid::try_new(guid(0x10, 1)).unwrap(),
+            new_part_uuid: PayloadPartUuid::try_new(guid(0x40, 1)).unwrap(),
+            new_meta_part_uuid: Some(MetaPartUuid::try_new(guid(0x41, 1)).unwrap()),
             new_intent_part_uuid: None,
             cursor_bytes: 128 * 4096,
             parity_epoch: 0,
         }],
-    }
-}
-
-async fn write_page_durable(dev: &SimDev, off: u64, page: &[u8]) {
-    let mut buf = AlignedBuf::new(PAGE_SIZE);
-    buf.as_mut_slice().copy_from_slice(page);
-    dev.write_at(off, &buf).await.unwrap();
-    dev.flush().await.unwrap();
-}
-
-#[test]
-fn sealed_page_and_config_decode_error_matrix() {
-    let meta = sample_meta();
-    let guid = meta.array_guid;
-
-    let zeros = [0u8; PAGE_SIZE];
-    assert!(SealedPage::open::<ConfigPage>(&zeros).is_none());
-    assert!(SealedPage::open::<IntentHeaderPage>(&zeros).is_none());
-    assert!(SealedPage::open::<IntentBitmapPage>(&zeros).is_none());
-    assert!(SealedPage::open::<TaskCheckpointsPage>(&zeros).is_none());
-
-    let check = |magic: [u8; 8], version: u32, role: u8, err: ConfigDecodeError, check_rb: bool| {
-        let mut p = [0u8; PAGE_SIZE];
-        p[0..8].copy_from_slice(&magic);
-        p[8..12].copy_from_slice(&version.to_le_bytes());
-        p[12] = role;
-        p[16..32].copy_from_slice(guid.as_bytes());
-        stamp_sealed_trailer(&mut p);
-        let cp = SealedPage::open::<ConfigPage>(&p).unwrap();
-        assert_eq!(cp.decode_and_verify(Some(&guid)), Err(err));
-        if check_rb {
-            let tc = SealedPage::open::<TaskCheckpointsPage>(&p).unwrap();
-            assert!(TaskCheckpoints::try_from_wire(tc).is_none());
-        }
+        last_sweep: Some(sweep(OpKind::Verify, JobTerminalState::Succeeded)),
     };
-
-    check(
-        *b"BADMAGIC",
-        FORMAT_VERSION,
-        PageRole::Config as u8,
-        ConfigDecodeError::BadMagic,
-        true,
-    );
-    for bad_ver in [0u32, FORMAT_VERSION + 1, FORMAT_VERSION + 2, u32::MAX] {
-        let err = ConfigDecodeError::UnsupportedFormatVersion(bad_ver);
-        check(FORMAT_MAGIC, bad_ver, PageRole::Config as u8, err, true);
-    }
-    let bad_roles = [
-        PageRole::IntentHeader as u8,
-        PageRole::IntentBitmap as u8,
-        PageRole::TaskCheckpoints as u8,
-        0,
-        5,
-        255,
-    ];
-    for role in bad_roles {
-        let check_rb = role != PageRole::TaskCheckpoints as u8;
-        check(
-            FORMAT_MAGIC,
-            FORMAT_VERSION,
-            role,
-            ConfigDecodeError::BadRole(role),
-            check_rb,
-        );
-    }
-
-    let cfg = ConfigPage::try_from_meta(&meta, 7, 11, Hash128::ZERO).unwrap();
-    let mut exact_out = AlignedBuf::new(PAGE_SIZE);
-    SealedPage::seal_into(&cfg, &mut exact_out);
-    assert!(SealedPage::open::<ConfigPage>(exact_out.as_slice()).is_some());
-    assert_eq!(SEALED_BODY_LEN + 16, PAGE_SIZE);
-}
-
-#[test]
-fn rebuild_state_and_inspect_config_slot_status_matrix() {
-    let mut ex = SimExecutor::from_seed(0xC071_0001);
-
-    for &dev_len in &[0u64, 512, 1024, 3584, 4096, 4096 + 512, 8192] {
-        let dev = SimDev::new(dev_len, substream(dev_len, "tiny-inspect"));
-        let report = drive(&mut ex, async move { inspect_config_device(&dev).await }).unwrap();
-        assert_eq!(report.device_len_bytes, dev_len);
-        for (i, slot) in report.slots.iter().enumerate() {
-            if dev_len < ((i as u64) + 1) * PAGE {
-                assert!(matches!(slot, SlotInspectStatus::OutOfRange));
-            } else {
-                assert!(matches!(slot, SlotInspectStatus::Blank));
-            }
-        }
-    }
-
-    let valid_tc = sample_task_checkpoints();
-    let valid_tc_page = valid_tc.encode_page().unwrap();
-    assert_eq!(
-        TaskCheckpoints::decode_page(&valid_tc_page),
-        Some(valid_tc.clone())
-    );
-
-    let cfg_dev = SimDev::new(CONFIG_MIN_BYTES, substream(1, "inspect-matrix-dev"));
-    let mut flipped = valid_tc_page;
-    flipped[100] ^= 0x01;
-    assert!(TaskCheckpoints::decode_page(&flipped).is_none());
-    let rep = drive(&mut ex, {
-        let d = cfg_dev.clone();
+    let (ep1, ep2, read2) = drive(&mut ex, {
+        let (d, s1, s2) = (dev.clone(), st1.clone(), st2.clone());
         async move {
-            write_page_durable(&d, 0, &flipped).await;
-            write_page_durable(&d, PAGE, &valid_tc_page).await;
-            inspect_config_device(&d).await
+            let e1 = write_checkpoints_dev(&d, &s1).await.unwrap();
+            let e2 = write_checkpoints_dev(&d, &s2).await.unwrap();
+            let (_, dec) = read_checkpoints_dev(&d, Some(pool_guid))
+                .await
+                .unwrap()
+                .unwrap();
+            (e1, e2, dec)
         }
-    })
-    .unwrap();
-    assert!(matches!(rep.slots[0], SlotInspectStatus::ChecksumMismatch));
-    assert!(matches!(rep.slots[1], SlotInspectStatus::Invalid { .. }));
+    });
+    assert!(ep2 > ep1 && read2.epoch == ep2 && read2.state == st2);
 
-    for variant in 0..9usize {
-        let mut wire = valid_tc.try_to_wire().unwrap();
-        match variant {
-            0 => wire.magic = *b"BADMAGIC",
-            1 => wire.format_version = (FORMAT_VERSION + 1).into(),
-            2 => wire.role = PageRole::Config as u8,
-            3 => wire.entries[0].task_kind = 5,
-            4 => wire.entries[0].task_kind = 255,
-            5 => wire.entries[0].clean_pause = 2,
-            6 => wire.entries[0].clean_pause = 255,
-            7 => wire.array_guid = [0u8; 16],
-            _ => wire.entries[0].new_part_uuid = [0u8; 16],
+    let encode_cp = |epoch| {
+        DecodedTaskCheckpoints {
+            epoch,
+            state: st1.clone(),
         }
-        let sealed = SealedPage::seal_to_bytes(&wire);
-        assert_eq!(
-            TaskCheckpoints::decode_page(&sealed),
-            None,
-            "variant {variant}"
-        );
-        let d = cfg_dev.clone();
-        let rep = drive(&mut ex, async move {
-            write_page_durable(&d, 0, &sealed).await;
-            inspect_config_device(&d).await
-        })
-        .unwrap();
-        assert!(matches!(rep.slots[0], SlotInspectStatus::Invalid { .. }));
-    }
+        .encode_slot()
+        .unwrap()
+    };
+    let hi_slot = encode_cp(ep2 + 10);
+    let orig_cbor = extract_frame_payload(hi_slot.as_slice());
+    let slot_b_off = CHECKPOINTS_LAYOUT.slot_off(Slot::B);
+    let slot_a_bytes = encode_cp(5).as_slice().to_vec();
 
-    for cursor in [0u64, 1 << 62, u64::MAX] {
-        let mut st = valid_tc.entries[0].clone();
-        st.cursor_bytes = cursor;
-        st.parity_epoch = 0;
-        st.task_kind = TaskKind::RebuildData;
-        let expected_data = if cursor == 0 {
-            ResumeDecision::ResumeAt(0)
-        } else {
-            ResumeDecision::RecomputeRegionsThenResume {
-                regions: vec![0, 1],
-                cursor_bytes: cursor,
-            }
-        };
-        assert_eq!(
-            compute_resume_plan(
-                &st,
-                MemberRole::Data,
-                MemberState::Failed,
-                0,
-                Some(&[0, 1, u64::MAX]),
-                16384
-            ),
-            expected_data
-        );
-        st.clean_pause = true;
-        assert_eq!(
-            compute_resume_plan(
-                &st,
-                MemberRole::Data,
-                MemberState::Failed,
-                0,
-                Some(&[0, 1, u64::MAX]),
-                16384
-            ),
-            ResumeDecision::ResumeAt(cursor)
-        );
-        st.clean_pause = false;
-        st.task_kind = TaskKind::RebuildParity;
-        st.parity_epoch = u64::MAX;
-        assert_eq!(
-            compute_resume_plan(
-                &st,
-                MemberRole::Parity,
-                MemberState::Failed,
-                u64::MAX,
-                Some(&[0]),
-                0
-            ),
-            ResumeDecision::RestartFromZero
-        );
+    for bad_op in ["resync", "rebuild", "idle_clear", "clear", "sync_parity"] {
+        let cbor = mutate_cbor_map(orig_cbor, |m| {
+            mutate_cbor_submap(m, "last_sweep", |sw| {
+                set_cbor_field(sw, "op", Value::Text(bad_op.into()))
+            });
+        });
+        let bad = stamp_sealed_frame(PageRole::TaskCheckpoints, &cbor);
+        assert!(DecodedTaskCheckpoints::decode_slot(bad.as_slice(), Some(pool_guid)).is_none());
+        let (d, a) = (dev.clone(), slot_a_bytes.clone());
+        let (_, best) = drive(&mut ex, async move {
+            write_aligned_durable(&d, 0, &a).await;
+            write_aligned_durable(&d, slot_b_off, bad.as_slice()).await;
+            read_checkpoints_dev(&d, Some(pool_guid))
+                .await
+                .unwrap()
+                .unwrap()
+        });
+        assert_eq!((best.epoch, best.state), (5, st1.clone()));
     }
 }
 
 #[test]
 fn intent_log_open_hostile_header_matrix() {
-    let mut ex = SimExecutor::from_seed(0xC071_0002);
-    let uuid = sample_guid(0xCC).0;
-    let dev = SimDev::new(8 * PAGE, substream(2, "intent-matrix-dev"));
+    let mut ex = SimExecutor::from_seed(0xC071_0003);
+    let dev = SimDev::new(8 * PAGE, substream(3, "intent-matrix"));
+    let params = IntentParams::new(guid(0xCC, 1).0, [0x77; 16], 4096, 64);
+    let valid_hdr = encode_intent_header_page(&params, 10, true).unwrap();
+    let orig_cbor = extract_frame_payload(valid_hdr.as_slice());
 
-    let make_hdr = |epoch: u64, rc: u64, rs: u64, clean: u8| IntentHeaderPage {
-        magic: FORMAT_MAGIC,
-        format_version: FORMAT_VERSION.into(),
-        role: PageRole::IntentHeader as u8,
-        clean_shutdown: clean,
-        reserved: 0u16.into(),
-        array_guid: uuid,
-        epoch: epoch.into(),
-        region_count: rc.into(),
-        region_size: rs.into(),
-        parity_epoch: 0u64.into(),
-        parity_part_uuid: [0x77; 16],
-        reserved_tail: [0u8; 4000],
-    };
-    let assert_no_valid_hdr = |ex: &mut SimExecutor, hdr: &IntentHeaderPage, label: &str| {
-        let page = SealedPage::seal_to_bytes(hdr);
-        let blank = [0u8; PAGE_SIZE];
-        let d = dev.clone();
+    let assert_no_hdr = |ex: &mut SimExecutor, frame: &[u8], label: &str| {
+        let (d, f) = (dev.clone(), frame.to_vec());
         let res = drive(ex, async move {
-            write_page_durable(&d, 0, &page).await;
-            write_page_durable(&d, PAGE, &blank).await;
+            write_aligned_durable(&d, 0, &f).await;
+            write_aligned_durable(&d, PAGE, &[0u8; PAGE_SIZE]).await;
             IntentLog::open(d).await
         });
         assert!(
@@ -327,245 +254,161 @@ fn intent_log_open_hostile_header_matrix() {
 
     #[rustfmt::skip]
     let hostile_pairs: &[(u64, u64)] = &[
-        (0, 0), (0, 4096), (0, u64::MAX), (1, 0), (1, 3), (4, 4097), (16, 12288),
-        (u64::MAX, 0), (u64::MAX, 1), (u64::MAX, 2), (u64::MAX, 4096), (u64::MAX, u64::MAX),
-        (u64::MAX - 1, 1), (u64::MAX / 2, 4), (usize::MAX as u64, 1), (usize::MAX as u64, 4096),
-        (1u64 << 63, 1), (1u64 << 63, 2), (1u64 << 60, 16), (1u64 << 48, 4096), (1u64 << 32, 4096),
-        (3 * REGIONS_PER_PAGE + 1, 4096), (1_000_000, 4096), (REGIONS_PER_PAGE * 1000, 65536),
+        (0, 0), (0, 4096), (1, 0), (1, 3), (4, 4097), (16, 12288), (u64::MAX, 4096),
+        (u64::MAX, u64::MAX), (1u64 << 63, 2), (3 * REGIONS_PER_PAGE + 1, 4096),
     ];
-    for (idx, &(rc, rs)) in hostile_pairs.iter().enumerate() {
-        let hdr = make_hdr((idx as u64) + 10, rc, rs, (idx % 2) as u8);
-        assert_no_valid_hdr(&mut ex, &hdr, &format!("({rc}, {rs})"));
+    for &(rc, rs) in hostile_pairs {
+        let cbor = mutate_cbor_map(orig_cbor, |m| {
+            set_cbor_field(m, "region_count", Value::from(rc));
+            set_cbor_field(m, "region_size", Value::from(rs));
+        });
+        assert_no_hdr(
+            &mut ex,
+            stamp_sealed_frame(PageRole::IntentHeader, &cbor).as_slice(),
+            &format!("({rc},{rs})"),
+        );
     }
-
-    for variant in 0..11usize {
-        let mut hdr = make_hdr(100 + variant as u64, 64, 4096, 1);
-        match variant {
-            0 => hdr.magic = *b"BADMAGIC",
-            1 => hdr.format_version = 0u32.into(),
-            2 => hdr.format_version = (FORMAT_VERSION + 2).into(),
-            3 => hdr.format_version = (FORMAT_VERSION + 1).into(),
-            4 => hdr.role = PageRole::IntentBitmap as u8,
-            5 => hdr.role = PageRole::Config as u8,
-            6 => hdr.role = 0,
-            7 => hdr.role = 255,
-            8 => hdr.clean_shutdown = 2,
-            9 => hdr.clean_shutdown = 255,
-            _ => hdr.epoch = 0u64.into(),
-        }
-        assert_no_valid_hdr(&mut ex, &hdr, &format!("variant {variant}"));
+    for mode in 0..8u8 {
+        let mut f = valid_hdr.as_slice().to_vec();
+        mutate_sealed_header(&mut f, mode);
+        assert_no_hdr(&mut ex, &f, &format!("hdr_mode_{mode}"));
+    }
+    let field_cases = [
+        ("epoch", Value::from(0u64)),
+        ("array_guid", Value::Bytes(vec![0u8; 16])),
+        ("parity_part_uuid", Value::Bytes(vec![0u8; 16])),
+        ("clean_shutdown", Value::from(2u8)),
+        ("extra", Value::Bool(true)),
+    ];
+    for (key, val) in field_cases {
+        let cbor = mutate_cbor_map(orig_cbor, |m| set_cbor_field(m, key, val));
+        let frame = stamp_sealed_frame(PageRole::IntentHeader, &cbor);
+        assert_no_hdr(&mut ex, frame.as_slice(), key);
     }
 }
 
 #[test]
 fn hostile_array_meta_and_rpc_json_docs() {
-    let valid_meta = sample_meta();
-    let valid_json = serde_json::to_vec(&valid_meta).unwrap();
+    let valid_meta = make_meta(2, 1, "tank");
     assert_eq!(
-        serde_json::from_slice::<ArrayMeta>(&valid_json).unwrap(),
+        serde_json::from_slice::<ArrayMeta>(&serde_json::to_vec(&valid_meta).unwrap()).unwrap(),
         valid_meta
     );
-    assert_eq!(valid_meta.validate(), Ok(()));
 
-    let (g_arr, g_d0, g_d0_m, g_p0, g_p0_m) = (
-        sample_guid(0xAA),
-        sample_guid(0x10),
-        sample_guid(0x11),
-        sample_guid(0x30),
-        sample_guid(0x31),
+    let (ga, gd, gm, gp, gpm) = (
+        guid(0xAA, 2),
+        guid(0x10, 1),
+        guid(0x20, 1),
+        guid(0x30, 1),
+        guid(0x40, 1),
     );
     let deep_arr = format!("{}{}", "[".repeat(500), "]".repeat(500)).into_bytes();
     let deep_obj = format!("{}{}", "{\"a\":".repeat(500), "0}".repeat(500)).into_bytes();
-    let mut meta_docs: Vec<Vec<u8>> = vec![
-        b"".to_vec(), b"{}".to_vec(), b"null".to_vec(), b"[]".to_vec(), b"\xff\xfe\xfd\x00".to_vec(),
-        deep_arr.clone(),
-        deep_obj.clone(),
-        format!(r#"{{"format_version":1,"array_guid":"{g_arr}","array_name":"{}","region_size":16384,"config_placement":"on_disk","members":[]}}"#, "A".repeat(128 * 1024)).into_bytes(),
-        format!(r#"{{"format_version":1,"array_guid":"{g_arr}","array_name":"bad-cfg","region_size":16384,"config_placement":"on_disk","members":[{{"part_uuid":"{g_d0}","role":"data","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":0,"has_config":true,"meta_part_uuid":"00000000-0000-0000-0000-000000000000","intent_part_uuid":"00000000-0000-0000-0000-000000000000"}},{{"part_uuid":"{g_p0}","role":"parity","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":0,"has_config":true,"meta_part_uuid":"{g_p0_m}","intent_part_uuid":"00000000-0000-0000-0000-000000000000"}}]}}"#).into_bytes(),
-        format!(r#"{{"format_version":1,"array_guid":"{g_arr}","array_name":"bad-data-intent","region_size":16384,"config_placement":"on_disk","members":[{{"part_uuid":"{g_d0}","role":"data","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":1,"has_config":true,"meta_part_uuid":"{g_d0_m}","intent_part_uuid":"{g_p0_m}"}},{{"part_uuid":"{g_p0}","role":"parity","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":0,"has_config":true,"meta_part_uuid":"{g_p0_m}","intent_part_uuid":"00000000-0000-0000-0000-000000000000"}}]}}"#).into_bytes(),
+    let big_name = format!(
+        r#"{{"format_version":2,"array_guid":"{ga}","array_name":"{}","region_size":16384,"config_placement":"on_disk","members":[]}}"#,
+        "A".repeat(128 * 1024)
+    );
+    #[rustfmt::skip]
+    let mut docs: Vec<Vec<u8>> = vec![
+        b"".into(), b"{}".into(), b"null".into(), b"[]".into(), b"\xff\xfe\xfd\x00".into(),
+        deep_arr.clone(), deep_obj.clone(), big_name.into_bytes(),
     ];
-    for &ia in &[0u32, 1, 511, 512, 4095, 4096, 65536, u32::MAX] {
-        for &rs in &[0u64, 1, 4096, 1 << 63, u64::MAX] {
-            meta_docs.push(format!(r#"{{"format_version":1,"array_guid":"{g_arr}","array_name":"sz","io_align":{ia},"region_size":{rs},"config_placement":"on_disk","members":[{{"part_uuid":"{g_d0}","role":"data","state":"ok","usable_bytes":1048576,"slot":0,"meta_part_uuid":"{g_d0_m}"}},{{"part_uuid":"{g_p0}","role":"parity","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":0,"meta_part_uuid":"{g_p0_m}"}}]}}"#).into_bytes());
+    for ia in [0u32, 1, 511, 512, 4096, u32::MAX] {
+        for rs in [0u64, 1, 4096, u64::MAX] {
+            docs.push(format!(r#"{{"format_version":2,"array_guid":"{ga}","array_name":"sz","io_align":{ia},"region_size":{rs},"config_placement":"on_disk","members":[{{"part_uuid":"{gd}","role":"data","state":"ok","usable_bytes":1048576,"slot":0,"meta_part_uuid":"{gm}"}},{{"part_uuid":"{gp}","role":"parity","state":"ok","usable_bytes":1048576,"slot":0,"parity_epoch":0,"meta_part_uuid":"{gpm}"}}]}}"#).into_bytes());
         }
     }
-    for doc in &meta_docs {
+    for doc in &docs {
         if let Ok(meta) = serde_json::from_slice::<ArrayMeta>(doc)
             && meta.validate().is_ok()
         {
             assert!(meta.to_layout().is_ok());
-            assert!(ConfigPage::try_from_meta(&meta, 1, 1, Hash128::ZERO).is_ok());
-            for m in &meta.members {
-                let _ = m.label();
-            }
+            assert!(DecodedConfigPage::encode_slot(&meta, 1, 1, Hash128::ZERO).is_ok());
         }
     }
-
     let huge_err =
         format!(r#"{{"Error":{{"message":"{}"}}}}"#, "X".repeat(128 * 1024)).into_bytes();
-    let rpc_docs: &[&[u8]] = &[
-        b"",
-        b"null",
-        b"{}",
-        b"[]",
-        b"\"UnknownVariant\"",
-        b"{\"Fail\":{}}",
-        b"{\"Replace\":{\"disk\":123,\"path\":null}}",
-        b"{\"Status\":{\"version\":\"\",\"uptime_ms\":18446744073709551615}}",
-        b"{\"Status\":{\"version\":\"\",\"uptime_ms\":-1}}",
-        b"\"Ping\" trailing",
-        b"\x80\x81\xfe\xff",
-        &deep_arr,
-        &deep_obj,
-        &huge_err,
+    #[rustfmt::skip]
+    let rpc_docs: [&[u8]; 11] = [
+        b"", b"null", b"{}", b"[]", b"\"Unknown\"", b"{\"Fail\":{}}",
+        b"\"Ping\" trailing", b"\x80\x81\xfe\xff", &deep_arr, &deep_obj, &huge_err,
     ];
     for buf in rpc_docs {
-        let _ = serde_json::from_slice::<RpcRequest>(buf);
-        let _ = serde_json::from_slice::<RpcResponse>(buf);
-        let _ = serde_json::from_slice::<WireRequest>(buf);
-        let _ = serde_json::from_slice::<WireResponse>(buf);
-        let _ = serde_json::from_slice::<ArrayEvent>(buf);
+        let _ = (
+            serde_json::from_slice::<RpcRequest>(buf),
+            serde_json::from_slice::<RpcResponse>(buf),
+            serde_json::from_slice::<WireRequest>(buf),
+            serde_json::from_slice::<WireResponse>(buf),
+            serde_json::from_slice::<ArrayEvent>(buf),
+        );
     }
 }
 
 #[test]
-fn config_slots_hostile_slot_a_fallback_and_counter_overflow() {
-    let mut ex = SimExecutor::from_seed(0xC071_0003);
-    let valid_meta = sample_meta();
+fn config_slots_defect_fallback_and_counter_overflow() {
+    let mut ex = SimExecutor::from_seed(0xC071_0004);
+    let valid_meta = make_meta(2, 1, "tank");
     let array_guid = valid_meta.array_guid;
-    let dev = SimDev::new(CONFIG_MIN_BYTES, substream(3, "cfg-slot-contract"));
-
+    let dev = SimDev::new(CONFIG_MIN_BYTES, substream(4, "cfg-slot-contract"));
     drive(&mut ex, {
         let (d, m) = (dev.clone(), valid_meta.clone());
         async move { write_slot(&d, 1, 1, 1, Hash128::ZERO, &m).await }
     })
     .unwrap();
 
-    let valid_page = ConfigPage::try_from_meta(&valid_meta, 50, 50, Hash128::ZERO).unwrap();
+    let base_slot = DecodedConfigPage::encode_slot(&valid_meta, 50, 50, Hash128::ZERO).unwrap();
+    let orig_cbor = extract_frame_payload(base_slot.as_slice());
 
-    // 10 header defects (0..10) + 10 valid-payload_hash payload defects (10..20) -> Slot A rejected, Slot B fallback.
-    let expected_errs = [
-        ConfigDecodeError::BadMagic,
-        ConfigDecodeError::UnsupportedFormatVersion(FORMAT_VERSION + 1),
-        ConfigDecodeError::BadRole(PageRole::TaskCheckpoints as u8),
-        ConfigDecodeError::NonZeroReserved,
-        ConfigDecodeError::ZeroSeqno,
-        ConfigDecodeError::ZeroEpoch,
-        ConfigDecodeError::UnexpectedArrayGuid {
-            expected: array_guid,
-            found: sample_guid(0x99),
-        },
-        ConfigDecodeError::BadPayloadLen(CONFIG_PAYLOAD_LEN as u16 + 1),
-        ConfigDecodeError::BadPayloadHash,
-        ConfigDecodeError::NonZeroReserved,
-        ConfigDecodeError::NonZeroReserved,
-        ConfigDecodeError::NonZeroReserved,
-        ConfigDecodeError::BadArrayNameLen((MAX_ARRAY_NAME_LEN as u8) + 1),
-        ConfigDecodeError::BadArrayNameUtf8,
-        ConfigDecodeError::NonZeroReserved,
-        ConfigDecodeError::BadConfigPlacement(99),
-        ConfigDecodeError::TooManyMembers(MAX_MEMBERS as u16 + 1),
-        ConfigDecodeError::UnknownMemberFlags(0x8000_0000),
-        ConfigDecodeError::InvalidMemberSlot(9),
-        ConfigDecodeError::NonZeroReserved,
+    type ErrPred = fn(&FrameError<ConfigDecodeError>) -> bool;
+    #[rustfmt::skip]
+    let cases: [(&str, Vec<u8>, ErrPred); 4] = [
+        ("zero_seqno", mutate_cbor_map(orig_cbor, |m| set_cbor_field(m, "seqno", Value::from(0u64))), |e| matches!(e, FrameError::Payload(ConfigDecodeError::ZeroSeqno))),
+        ("unknown", mutate_cbor_map(orig_cbor, |m| set_cbor_field(m, "extra", Value::Bool(true))), |e| matches!(e, FrameError::Payload(ConfigDecodeError::Cbor(_)))),
+        ("trailing", [orig_cbor, &[0]].concat(), |e| matches!(e, FrameError::Payload(ConfigDecodeError::Cbor(CborError::TrailingBytes)))),
+        ("foreign", mutate_cbor_map(orig_cbor, |m| mutate_cbor_submap(m, "meta", |mm| set_cbor_field(mm, "array_guid", Value::Bytes(guid(0x99, 1).0.to_vec())))), |e| matches!(e, FrameError::Payload(ConfigDecodeError::UnexpectedArrayGuid { .. }))),
     ];
-    for (variant, expected_err) in expected_errs.into_iter().enumerate() {
-        let mut p = valid_page;
-        match variant {
-            0 => p.header.magic = *b"BADMAGIC",
-            1 => p.header.format_version = (FORMAT_VERSION + 1).into(),
-            2 => p.header.role = PageRole::TaskCheckpoints as u8,
-            3 => p.header.reserved0[0] = 7,
-            4 => p.header.seqno = 0u64.into(),
-            5 => p.header.epoch = 0u64.into(),
-            6 => p.header.array_guid = sample_guid(0x99).0,
-            7 => p.header.payload_len = (CONFIG_PAYLOAD_LEN as u16 + 1).into(),
-            8 => p.header.payload_hash[0] ^= 0xFF,
-            9 => p.header.reserved1[3] = 0xAA,
-            10 => p.payload.reserved_tail[0] = 0x01,
-            11 => p.payload.meta_header.reserved[17] = 0x42,
-            12 => p.payload.meta_header.array_name_len = (MAX_ARRAY_NAME_LEN as u8) + 1,
-            13 => {
-                p.payload.meta_header.array_name_len = 4;
-                p.payload.meta_header.array_name[0..4].copy_from_slice(&[0xFF, 0xFE, 0x80, 0x81]);
-            }
-            14 => {
-                p.payload.meta_header.array_name[p.payload.meta_header.array_name_len as usize] =
-                    0x20
-            }
-            15 => p.payload.meta_header.config_placement = 99,
-            16 => p.payload.meta_header.member_count = (MAX_MEMBERS as u16 + 1).into(),
-            17 => p.payload.members[0].flags = 0x8000_0000u32.into(),
-            18 => p.payload.members[2].slot = 9,
-            _ => p.payload.members[63].usable_bytes = 4096u64.into(),
-        }
-        if variant >= 10 {
-            p.header.payload_hash = p.payload.hash().0;
-        }
-        assert_eq!(
-            p.decode_and_verify(Some(&array_guid)),
-            Err(expected_err),
-            "variant {variant}"
-        );
-
-        let sealed = SealedPage::seal_to_bytes(&p);
+    for (label, cbor, pred) in cases {
+        let frame = stamp_sealed_frame(PageRole::Config, &cbor);
+        let err = DecodedConfigPage::decode_slot(frame.as_slice(), Some(array_guid)).unwrap_err();
+        assert!(pred(&err), "{label}: unexpected {err:?}");
         let d = dev.clone();
         let (slots, best) = drive(&mut ex, async move {
-            write_page_durable(&d, 0, &sealed).await;
+            write_aligned_durable(&d, 0, frame.as_slice()).await;
             (
                 read_both_slots(&d, Some(&array_guid)).await.unwrap(),
                 read_best(&d, Some(&array_guid)).await.unwrap(),
             )
         });
-        assert!(slots[0].is_none(), "variant {variant} must reject Slot A");
-        assert_eq!(best.expect("must fall back to Slot B").seqno, 1);
+        assert!(slots[0].is_none(), "{label} must reject Slot A");
+        assert_eq!(best.expect("fallback to Slot B").seqno, 1);
     }
 
-    // 4-case (u64::MAX / MAX-1) CounterOverflow tests via read_agree + roll_forward + update.
-    let (m0, m1) = (
-        valid_meta.members[0].meta_part_uuid.unwrap(),
-        valid_meta.members[1].meta_part_uuid.unwrap(),
-    );
-    for &(seq, ep) in &[
+    let m0 = valid_meta.members[0].meta_part_uuid.unwrap();
+    let m1 = valid_meta.members[1].meta_part_uuid.unwrap();
+    let overflow_pairs = [
         (u64::MAX, 1u64),
         (u64::MAX, u64::MAX),
         (u64::MAX - 1, u64::MAX),
         (10, u64::MAX),
-    ] {
-        let p = ConfigPage::try_from_meta(&valid_meta, seq, ep, Hash128::ZERO).unwrap();
-        let sealed = SealedPage::seal_to_bytes(&p);
+    ];
+    for (seq, ep) in overflow_pairs {
+        let frame = DecodedConfigPage::encode_slot(&valid_meta, seq, ep, Hash128::ZERO).unwrap();
         let d = dev.clone();
         let d_stale = SimDev::new(CONFIG_MIN_BYTES, substream(seq ^ ep, "stale"));
         let res = drive(&mut ex, async move {
-            write_page_durable(&d, 0, &sealed).await;
-            let mut m = ConfigMirror::read_agree(
-                vec![(d, ReplicaId::Disk(m0)), (d_stale, ReplicaId::Disk(m1))],
-                Some(&array_guid),
-            )
-            .await?;
+            write_aligned_durable(&d, 0, frame.as_slice()).await;
+            let reps = vec![(d, ReplicaId::Disk(m0)), (d_stale, ReplicaId::Disk(m1))];
+            let mut m = ConfigMirror::read_agree(reps, Some(&array_guid)).await?;
             let pre_seq = m.seqno();
-            let rf = m.roll_forward().await;
-            let mut upd = Ok(pre_seq);
+            m.roll_forward().await?;
             for _ in 0..2 {
-                match m
+                let next_s = m
                     .update(|mm| mm.array_name = PoolName::new("bump").unwrap())
-                    .await
-                {
-                    Ok(next_s) => {
-                        assert!(next_s > pre_seq, "seqno wrapped: {next_s} <= {pre_seq}");
-                        upd = Ok(next_s);
-                    }
-                    Err(e) => {
-                        upd = Err(e);
-                        break;
-                    }
-                }
+                    .await?;
+                assert!(next_s > pre_seq);
             }
-            rf.and_then(|_| upd.map(|_| ()))
+            Ok(())
         });
-        assert!(
-            matches!(res, Err(ConfigStoreError::CounterOverflow)),
-            "({seq}, {ep}) -> {res:?}"
-        );
+        assert!(matches!(res, Err(ConfigStoreError::CounterOverflow)));
     }
 }

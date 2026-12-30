@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 pub use crate::telemetry::{
     ArrayLiveTotals, DiskLiveRates, DiskOsRates, DiskOsSnapshot, LatencyHist, WindowedRate,
 };
+pub use ferraid_core::array::status::{JobTerminalState, LastSweepSummary};
 use ferraid_core::array::status::{OpKind, OpUnit, Progress};
 use ferraid_core::array::{
     ArrayStats, ClearReport, DiskHealth, RebuildReport, RecoveryReport, ScrubReport, VerifyReport,
@@ -719,58 +720,6 @@ pub enum JobOutcome {
     },
 }
 
-/// Typed terminal outcome of a completed background job, replacing free-form
-/// error string sniffing for cancelled/interrupted/failed classification.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum JobTerminalState {
-    Succeeded,
-    Cancelled,
-    Interrupted,
-    Failed { message: String },
-}
-
-impl JobTerminalState {
-    pub const fn as_str(&self) -> &'static str {
-        match self {
-            Self::Succeeded => "succeeded",
-            Self::Cancelled => "cancelled",
-            Self::Interrupted => "interrupted",
-            Self::Failed { .. } => "failed",
-        }
-    }
-
-    pub const fn is_ok(&self) -> bool {
-        matches!(self, Self::Succeeded)
-    }
-
-    pub const fn is_aborted(&self) -> bool {
-        matches!(self, Self::Cancelled | Self::Interrupted)
-    }
-
-    pub const fn is_failed(&self) -> bool {
-        matches!(self, Self::Failed { .. })
-    }
-
-    pub fn error_message(&self) -> Option<&str> {
-        match self {
-            Self::Failed { message } => Some(message.as_str()),
-            Self::Succeeded | Self::Cancelled | Self::Interrupted => None,
-        }
-    }
-}
-
-impl fmt::Display for JobTerminalState {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Succeeded => f.write_str("succeeded"),
-            Self::Cancelled => f.write_str("cancelled"),
-            Self::Interrupted => f.write_str("interrupted"),
-            Self::Failed { message } => write!(f, "failed: {message}"),
-        }
-    }
-}
-
 /// Outcome of one completed background operation recorded in
 /// [`ArrayStatus::recent_jobs`]. The coordinator records this BEFORE clearing
 /// the job's in-flight progress so a poller observing the op leave
@@ -809,6 +758,38 @@ impl CompletedJob {
     /// or failure.
     pub fn ok(&self) -> bool {
         self.terminal.is_ok()
+    }
+
+    /// Extract a persisted last-sweep summary from a completed `Scrub` or
+    /// `Verify` job (`None` for other job kinds).
+    pub fn last_sweep_summary(&self) -> Option<LastSweepSummary> {
+        match &self.outcome {
+            JobOutcome::Scrub { report } => Some(LastSweepSummary {
+                op: OpKind::Scrub,
+                finished_at_unix_ms: self.finished_at_unix_ms,
+                duration_ms: self.duration_ms,
+                clean_bytes: report.clean_bytes,
+                mismatched_bytes: 0,
+                repaired_parity: report.repaired_parity,
+                repaired_bytes: report.repaired_bytes,
+                terminal: self.terminal.clone(),
+            }),
+            JobOutcome::Verify { report } => Some(LastSweepSummary {
+                op: OpKind::Verify,
+                finished_at_unix_ms: self.finished_at_unix_ms,
+                duration_ms: self.duration_ms,
+                clean_bytes: report.clean_bytes,
+                mismatched_bytes: report.mismatched_bytes,
+                repaired_parity: 0,
+                repaired_bytes: 0,
+                terminal: self.terminal.clone(),
+            }),
+            JobOutcome::Rebuild { .. }
+            | JobOutcome::SyncParity { .. }
+            | JobOutcome::Clear { .. }
+            | JobOutcome::Resync { .. }
+            | JobOutcome::IdleClear { .. } => None,
+        }
     }
 
     /// True if the job was cooperatively cancelled or interrupted before completion.
@@ -1114,68 +1095,6 @@ impl ArrayStatus {
             StatusOutcome::NeedsAttention
         } else {
             StatusOutcome::Healthy
-        }
-    }
-}
-
-/// Minimal persisted summary of the most recently completed `scrub` or
-/// `verify` sweep, stored off-array in `<intent_dir>/<pool_guid_hex>/last_sweep.json`
-/// (never inside `ConfigPage`) so operators retain last-sweep visibility across
-/// daemon restarts.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LastSweepSummary {
-    /// Which consistency sweep ran (`OpKind::Scrub` or `OpKind::Verify`).
-    pub op: OpKind,
-    /// Unix timestamp in milliseconds when the sweep completed.
-    pub finished_at_unix_ms: u64,
-    /// Wall-clock duration of the sweep in milliseconds.
-    #[serde(default)]
-    pub duration_ms: u64,
-    /// Codeword-consistent bytes checked.
-    pub clean_bytes: u64,
-    /// Inconsistent bytes observed (`verify`: `mismatched_bytes`; `scrub`: `0`).
-    #[serde(default)]
-    pub mismatched_bytes: u64,
-    /// Number of inconsistent sweep chunks repaired (`scrub`: `repaired_parity`; `verify`: `0`).
-    #[serde(default)]
-    pub repaired_parity: u64,
-    /// Total inconsistent bytes repaired (`scrub`: `repaired_bytes`; `verify`: `0`).
-    #[serde(default)]
-    pub repaired_bytes: u64,
-    /// Terminal state (`Succeeded`, `Cancelled`, `Interrupted`, `Failed`).
-    pub terminal: JobTerminalState,
-}
-
-impl LastSweepSummary {
-    /// Extract a persisted summary from a completed `Scrub` or `Verify` job.
-    /// Returns `None` for other job kinds (`Rebuild`, `SyncParity`, `Clear`, `Resync`, `IdleClear`).
-    pub fn from_completed_job(job: &CompletedJob) -> Option<Self> {
-        match &job.outcome {
-            JobOutcome::Scrub { report } => Some(Self {
-                op: OpKind::Scrub,
-                finished_at_unix_ms: job.finished_at_unix_ms,
-                duration_ms: job.duration_ms,
-                clean_bytes: report.clean_bytes,
-                mismatched_bytes: 0,
-                repaired_parity: report.repaired_parity,
-                repaired_bytes: report.repaired_bytes,
-                terminal: job.terminal.clone(),
-            }),
-            JobOutcome::Verify { report } => Some(Self {
-                op: OpKind::Verify,
-                finished_at_unix_ms: job.finished_at_unix_ms,
-                duration_ms: job.duration_ms,
-                clean_bytes: report.clean_bytes,
-                mismatched_bytes: report.mismatched_bytes,
-                repaired_parity: 0,
-                repaired_bytes: 0,
-                terminal: job.terminal.clone(),
-            }),
-            JobOutcome::Rebuild { .. }
-            | JobOutcome::SyncParity { .. }
-            | JobOutcome::Clear { .. }
-            | JobOutcome::Resync { .. }
-            | JobOutcome::IdleClear { .. } => None,
         }
     }
 }
@@ -1837,7 +1756,7 @@ mod tests {
             report.repaired_parity = 2;
             report.repaired_bytes = 8192;
         }
-        let s = LastSweepSummary::from_completed_job(&scrub_job).expect("scrub summary");
+        let s = scrub_job.last_sweep_summary().expect("scrub summary");
         assert_eq!(s.op, OpKind::Scrub);
         assert_eq!(s.finished_at_unix_ms, scrub_job.finished_at_unix_ms);
         assert_eq!(s.clean_bytes, 4 * 4096);
@@ -1849,19 +1768,19 @@ mod tests {
         assert_eq!(serde_json::from_str::<LastSweepSummary>(&raw).unwrap(), s);
 
         let verify_job = mk_verify(8192, JobTerminalState::Succeeded);
-        let v = LastSweepSummary::from_completed_job(&verify_job).expect("verify summary");
+        let v = verify_job.last_sweep_summary().expect("verify summary");
         assert_eq!(v.op, OpKind::Verify);
         assert_eq!(v.mismatched_bytes, 8192);
         assert_eq!(v.repaired_parity, 0);
         assert_eq!(v.repaired_bytes, 0);
 
         assert_eq!(
-            LastSweepSummary::from_completed_job(&mk_rebuild(4096, JobTerminalState::Succeeded)),
+            mk_rebuild(4096, JobTerminalState::Succeeded).last_sweep_summary(),
             None
         );
-        assert_eq!(LastSweepSummary::from_completed_job(&mk_recovery(0)), None);
+        assert_eq!(mk_recovery(0).last_sweep_summary(), None);
         assert_eq!(
-            LastSweepSummary::from_completed_job(&mk_idle_clear(1, JobTerminalState::Succeeded)),
+            mk_idle_clear(1, JobTerminalState::Succeeded).last_sweep_summary(),
             None
         );
     }

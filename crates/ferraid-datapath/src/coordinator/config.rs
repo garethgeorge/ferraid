@@ -1564,7 +1564,10 @@ mod tests {
         // `doc_before`: write #1 fails fatally with EIO while `p0` commits
         // durably (`durable_replicas == 1`).
         let spare_p2 = dir.path().join("spare_p2.img");
-        make_sparse(&spare_p2, 8192);
+        make_sparse(
+            &spare_p2,
+            ferraid_core::format::config_page::CONFIG_MIN_BYTES,
+        );
         let new_pu = PayloadPartUuid::try_new(Guid([0xEE; 16])).unwrap();
         let new_mu = MetaPartUuid::try_new(Guid([0xEF; 16])).unwrap();
         let failing_spare =

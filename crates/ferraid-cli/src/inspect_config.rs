@@ -1,4 +1,5 @@
-//! Lockless read-only inspection of A/B [`ferraid_core::format::config_page::ConfigPage`] replicas
+//! Lockless read-only inspection of A/B
+//! [`ferraid_core::format::config_page::DecodedConfigPage`] replicas
 //! (`ferraid inspect-config <TARGET>`).
 
 use std::cmp::Reverse;
@@ -9,7 +10,7 @@ use std::path::Path;
 use anyhow::Result;
 use serde::Serialize;
 
-use ferraid_core::format::config_page::{DecodedConfigPage, SlotInspectStatus};
+use ferraid_core::format::config_page::{CONFIG_SLOT_BYTES, DecodedConfigPage, SlotInspectStatus};
 use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::meta::{ArrayMeta, Guid, Hash128, MemberRole, PoolGuid};
 use ferraid_datapath::disk::assemble::{MissingMember, format_missing_members_lines};
@@ -44,8 +45,8 @@ pub struct ReplicaStaleStatus {
     pub active_seqno: u64,
 }
 
-/// One inspected 8 KiB `ConfigPage` container (`config.img`, raw partition, or
-/// auto-sliced GPT Partition 2).
+/// One inspected `1 MiB` (`512 KiB` A/B slot) config container (`config.img`,
+/// raw partition, or auto-sliced GPT Partition 2).
 #[derive(Debug, Clone, Serialize)]
 pub struct InspectedReplica {
     pub path: String,
@@ -90,23 +91,24 @@ fn slot_label(idx: usize) -> &'static str {
 }
 
 fn build_slot(idx: usize, st: SlotInspectStatus) -> InspectedSlot {
+    let offset_bytes = (idx as u64) * CONFIG_SLOT_BYTES;
     let detail = match st {
         SlotInspectStatus::OutOfRange => InspectedSlotDetail::OutOfRange {
             error: format!(
                 "backing container smaller than {} bytes",
-                (idx + 1) * PAGE_SIZE
+                offset_bytes + PAGE_SIZE as u64
             ),
         },
         SlotInspectStatus::Blank => InspectedSlotDetail::Blank,
         SlotInspectStatus::ChecksumMismatch => InspectedSlotDetail::ChecksumMismatch {
-            error: "XXH3-128 SealedPage trailer mismatch (corrupt or torn write)",
+            error: "XXH3-128 SealedFrame checksum mismatch (corrupt or torn write)",
         },
         SlotInspectStatus::Invalid { reason } => InspectedSlotDetail::Invalid { error: reason },
         SlotInspectStatus::Valid(d) => InspectedSlotDetail::Valid(d),
     };
     InspectedSlot {
         slot: slot_label(idx),
-        offset_bytes: (idx * PAGE_SIZE) as u64,
+        offset_bytes,
         detail,
     }
 }
@@ -473,9 +475,7 @@ mod tests {
     use ferraid_core::file_dev::FileDev;
     use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
     use ferraid_core::meta::{ConfigPlacement, Guid};
-    use ferraid_datapath::disk::host_config::{
-        CONFIG_IMG_BYTES, create_or_ensure_config_img, host_config_path,
-    };
+    use ferraid_datapath::disk::host_config::{create_or_ensure_config_img, host_config_path};
     use ferraid_datapath::disk::member_format::find_member_gpt_layout;
     use std::fs::OpenOptions;
     use std::os::unix::fs::FileExt;
@@ -729,7 +729,7 @@ mod tests {
         ]);
         let cfg_img = host_config_path(&host_dir.join(pool_guid.to_hex()));
         create_or_ensure_config_img(&cfg_img).unwrap();
-        std::fs::write(&cfg_img, vec![0xAAu8; CONFIG_IMG_BYTES as usize]).unwrap();
+        std::fs::write(&cfg_img, vec![0xAAu8; CONFIG_MIN_BYTES as usize]).unwrap();
 
         let rep = inspect_config_target("deadbeef", &ScanConfig::empty(), Some(&host_dir)).unwrap();
         assert_eq!(rep.replicas.len(), 1);
@@ -738,19 +738,16 @@ mod tests {
         assert_eq!(rep.replicas[0].active_slot, None);
         assert!(matches!(
             rep.replicas[0].slots[0].detail,
-            InspectedSlotDetail::ChecksumMismatch { .. }
+            InspectedSlotDetail::Invalid { .. }
         ));
         assert!(matches!(
             rep.replicas[0].slots[1].detail,
-            InspectedSlotDetail::ChecksumMismatch { .. }
+            InspectedSlotDetail::Invalid { .. }
         ));
 
         let v: serde_json::Value = serde_json::to_value(&rep).unwrap();
         for idx in 0..2 {
-            assert_eq!(
-                v["replicas"][0]["slots"][idx]["status"],
-                "checksum_mismatch"
-            );
+            assert_eq!(v["replicas"][0]["slots"][idx]["status"], "invalid");
             assert!(
                 v["replicas"][0]["slots"][idx]["error"]
                     .as_str()
@@ -1145,8 +1142,7 @@ mod tests {
 
     #[test]
     fn inspect_config_uses_sys_block_by_default_tags_failed_replica_stale_and_warns_missing() {
-        use ferraid_core::format::config_page::ConfigPage;
-        use ferraid_core::format::sealed::PAGE_SIZE;
+        use ferraid_core::format::config_page::{CONFIG_SLOT_BYTES, DecodedConfigPage};
         use ferraid_core::meta::MemberState;
         use ferraid_datapath::disk::host_config::read_verified_config_img;
 
@@ -1189,21 +1185,22 @@ mod tests {
             .find(|mm| mm.label() == "data-1")
             .unwrap()
             .state = MemberState::Failed;
-        let page2 = ConfigPage::encode_page(
+        let page2 = DecodedConfigPage::encode_slot(
             &next_meta,
             env1.seqno + 1,
             env1.epoch + 1,
             env1.payload_hash,
         )
         .unwrap();
-        // Write seqno=2 to Slot B (offset PAGE_SIZE) on host config.img, d0 P2, and p0 P2.
+        // Write seqno=2 to Slot B (offset CONFIG_SLOT_BYTES) on host config.img, d0 P2, and p0 P2.
         let write_slot_b = |path: &std::path::Path, base_off: u64| {
             let f = OpenOptions::new()
                 .read(true)
                 .write(true)
                 .open(path)
                 .unwrap();
-            f.write_all_at(&page2, base_off + PAGE_SIZE as u64).unwrap();
+            f.write_all_at(page2.as_slice(), base_off + CONFIG_SLOT_BYTES)
+                .unwrap();
             f.sync_all().unwrap();
         };
         write_slot_b(&cfg_img, 0);

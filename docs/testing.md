@@ -10,7 +10,7 @@ Run all commands inside `nix-shell` (`shell.nix` pins stable Rust `1.100.1`, `ca
 
 | Tier | Command | Profile | What It Proves | What It Does *Not* Prove |
 |---|---|---|---|---|
-| Inner loop | `cargo test` | `dev` | Unit, contract, matrix, guard tests, Intel ISA-L C oracle, all 14 Bolero seed+PRNG replays, all 15 `prop_*` tests, `sim_regression_seeds`, host tests in `ferraid-test`, installer/bundler integration tests (`crates/ferraid-cli/tests/installer.rs`, `just test-installer`) | `#[ignore]` soaks, deep fuzzing, real kernel `ublk`/`dm`/XFS |
+| Inner loop | `cargo test` | `dev` | Unit, contract, matrix, guard tests, Intel ISA-L C oracle, all 14 Bolero seed+PRNG replays, all 14 `prop_*` tests, `sim_regression_seeds`, host tests in `ferraid-test`, installer/bundler integration tests (`crates/ferraid-cli/tests/installer.rs`, `just test-installer`) | `#[ignore]` soaks, deep fuzzing, real kernel `ublk`/`dm`/XFS |
 | Tier 1 (`ci`) | `just test` | `dev` + `test-opt` | `fmt --check`, `clippy --all-targets -D warnings`, `just doc` (`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`), `cargo test --workspace`, `sim-smoke`, `sim_soak`, `sim_pool_lifecycle` | Multi-minute libFuzzer exploration, real kernel `ublk`/`dm`/XFS |
 | Parity C oracle | `just parity-test` | `dev` | SIMD/scalar `ferraid-parity` matches vendored Intel ISA-L bit-for-bit (mandatory unless `FERRAID_SKIP_C_ORACLE=1`) | Upper RAID/IO layers |
 | Tier 2a (Fuzz) | `just fuzz` (and `fuzz-*`) | `fuzz` (`opt-level = 3`) | Coverage-guided libFuzzer across all 14 byte targets (pure stable + opt-in ASan via `RUSTC_BOOTSTRAP=1`) | Multi-process/kernel interactions |
@@ -67,10 +67,10 @@ Ephemeral ticket/audit/doc prefixes (`p0_*`, `p1_10_*`, `f1_*`, `doc1_*`, etc.) 
 
 | Target | Dict | Boundary / State Machine Tested |
 |---|:-:|---|
-| `fuzz_sealed_page` | Yes | `SealedPage::open`, torn half-pages, XXH3-128 trailer |
-| `fuzz_config_page` | Yes | `ConfigPage::decode_and_verify`, `inspect_config_device`, A/B fallback |
-| `fuzz_task_checkpoints` | No | `TaskCheckpoints::decode_page`, `try_from_wire`, `compute_resume_plan` |
-| `fuzz_intent_log` | Yes | `IntentLog::open` on raw + structured pages, A/B fallback |
+| `fuzz_sealed_page` | Yes | `SealedFrame::inspect_header` / `decode_aligned`, torn frames, `XXH3-128` + zero-padding order |
+| `fuzz_config_page` | Yes | `DecodedConfigPage::decode_slot`, `inspect_config_device`, v2 CBOR schema, A/B fallback |
+| `fuzz_task_checkpoints` | No | `DecodedTaskCheckpoints::decode_slot`, `read_checkpoints_dev`, `LastSweepSummary`, `compute_resume_plan` |
+| `fuzz_intent_log` | Yes | `IntentLog::open` on raw + structured v2 CBOR header & `zerocopy` bitmap pages, A/B fallback |
 | `fuzz_array_meta` | Yes | `ArrayMeta` JSON deserialization, `validate()`, `canonical_meta_hash()` |
 | `fuzz_rpc_json` | Yes | `WireHeader`, `WireRequest`, `WireResponse`, `RpcRequest`, `RpcResponse`, `ArrayEvent` JSON |
 | `fuzz_config_slots` | No | `read_best`, `read_both_slots`, `ConfigMirror::read_agree` over 2 Disk + 1 Host `SimDev`s |
@@ -82,8 +82,7 @@ Ephemeral ticket/audit/doc prefixes (`p0_*`, `p1_10_*`, `f1_*`, `doc1_*`, etc.) 
 | `fuzz_mountinfo` | Yes | `unescape_mountinfo`, `parse_mountinfo_for_dev{,s}` (`tests/datapath/mountinfo.rs`) |
 | `fuzz_assemble` | No | `probe_pools`, `select_pool`, forward-vs-reversed `open_offline_pool` (`tests/datapath/assemble.rs`) |
 
-### All 15 `prop_*` Property Tests
-- `ferraid-core` (`crates/ferraid-core/src/checkpoints.rs`): `prop_compute_resume_plan_invariants`.
+### All 14 `prop_*` Property Tests
 - `ferraid-proto` (`crates/ferraid-proto/src/telemetry.rs`): `prop_latency_hist_invariants_and_monotonic_quantiles`, `prop_rate_window_monotonic_eta_and_pause_invariance`.
 - `ferraid-datapath`: `prop_select_by_pool_selector_precedence` (`disk/select.rs`), `prop_identity_bind_randomized_topology` (`disk/identity_bind.rs`), `prop_gpt_planner_and_structural_mutation` (`disk/gpt/tests.rs`).
 - `ferraid-parity`: `prop_dense_and_sparse_encode_matches_isal`, `prop_all_subsets_recovery_matches_isal`, `prop_apply_delta_matches_isal_encode`, `prop_encode_delta_matches_isal` (`tests/c_reference_compat.rs`); `prop_roundtrip`, `prop_encode_is_linear`, `prop_delta_equals_reencode`, `prop_multi_delta_composition`, `prop_beyond_tolerance_is_clean_error` (`tests/parity_suite.rs`).

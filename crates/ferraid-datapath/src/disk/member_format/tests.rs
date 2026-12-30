@@ -1061,7 +1061,7 @@ fn wipe_member_slices_propagates_eio_and_slice_errors_on_target_and_unowned_path
     let err_target_eio = wipe_member_slices_with(
         &backing,
         &target_scope,
-        |_, _, _, _| Err(io::Error::from_raw_os_error(libc::EIO).into()),
+        |_, _, _, _, _| Err(io::Error::from_raw_os_error(libc::EIO).into()),
         probe_sealed_config_or_intent,
     )
     .unwrap_err();
@@ -1110,7 +1110,16 @@ fn wipe_member_slices_propagates_eio_and_slice_errors_on_target_and_unowned_path
 
     // 4. Direct helper read error (`O_WRONLY` -> EBADF on pread) propagates from `has_nonzero_ab_header_pages`.
     let wronly = OpenOptions::new().write(true).open(raw.path()).unwrap();
-    assert!(has_nonzero_ab_header_pages(&wronly, 512, 0, 16384).is_err());
+    assert!(
+        has_nonzero_ab_header_pages(
+            &wronly,
+            512,
+            0,
+            16384,
+            ferraid_core::format::sealed::PAGE_SIZE as u64
+        )
+        .is_err()
+    );
 
     // 5. Real `wipe_member_slices_locked` against a post-open-truncated backing (primary GPT intact,
     //    partition at 4 MiB past EOF) returns Err on BOTH `is_target` and `allow_unowned_pool_headers`.

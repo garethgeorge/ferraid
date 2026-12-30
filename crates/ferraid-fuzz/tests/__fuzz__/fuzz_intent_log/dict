@@ -1,7 +1,9 @@
-# libFuzzer dictionary for IntentLog
-"FERRMD01"
-"\x01\x00\x00\x00"
-"\x02\x00\x00\x00"
-"\x03\x00\x00\x00"
-"\x00\x10\x00\x00"
-"\x00\x40\x00\x00"
+# libFuzzer dictionary for v2 IntentLog frames
+"FERRAID\x00"
+"\x02\x00\x02\x00"
+"\x02\x00\x03\x00"
+"array_guid"
+"region_count"
+"region_size"
+"parity_epoch"
+"clean_shutdown"

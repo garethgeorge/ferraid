@@ -23,7 +23,9 @@ use std::rc::Rc;
 
 use ferraid_core::array::{ArrayCore, ArrayError, DataMemberInit, DiskHealth, ParityMemberInit};
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
-use ferraid_core::checkpoints::{TaskCheckpoint, TaskCheckpoints, TaskKind};
+use ferraid_core::checkpoints::{
+    DecodedTaskCheckpoints, TaskCheckpoint, TaskCheckpoints, TaskKind,
+};
 use ferraid_core::config_store::{ConfigMirror, ConfigUpdateOutcome, FailedReplica, ReplicaId};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::format::sealed::PAGE_SIZE;
@@ -881,7 +883,7 @@ fn mixed_512e_4kn_alignment_and_ragged_zero_extension() {
 // ============================================================================
 
 /// Dedicated 8 KiB Partition 2 config slice at the tail of each disk.
-const COORD_PART2_BYTES: u64 = 2 * PAGE;
+const COORD_PART2_BYTES: u64 = ferraid_core::format::config_page::CONFIG_MIN_BYTES;
 
 fn coord_part2_win(dev: &SimDev, usable_len: u64) -> SimDev {
     dev.slice(usable_len, COORD_PART2_BYTES).unwrap()
@@ -1405,8 +1407,18 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                         cursor_bytes: 0,
                         parity_epoch: 0,
                     }],
+                    last_sweep: None,
                 };
-                *rstate.borrow_mut() = Some(rs1.encode_page().unwrap().to_vec());
+                *rstate.borrow_mut() = Some(
+                    DecodedTaskCheckpoints {
+                        epoch: 1,
+                        state: rs1,
+                    }
+                    .encode_slot()
+                    .unwrap()
+                    .as_slice()
+                    .to_vec(),
+                );
 
                 match first_target {
                     DiskRef::Data(i) => {

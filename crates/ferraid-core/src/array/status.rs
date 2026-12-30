@@ -4,6 +4,8 @@
 //! containers the per-op report structs embed. Pure serde value types — no
 //! clocks, no IO; wall-clock stamping (durations) belongs to the daemon.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 /// Which background operation a [`Progress`] belongs to.
@@ -152,6 +154,83 @@ impl<T> BoundedSample<T> {
     pub fn total(&self) -> u64 {
         self.items.len() as u64 + self.dropped
     }
+}
+
+/// Typed terminal outcome of a completed background job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum JobTerminalState {
+    Succeeded,
+    Cancelled,
+    Interrupted,
+    Failed { message: String },
+}
+
+impl JobTerminalState {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Succeeded => "succeeded",
+            Self::Cancelled => "cancelled",
+            Self::Interrupted => "interrupted",
+            Self::Failed { .. } => "failed",
+        }
+    }
+
+    pub const fn is_ok(&self) -> bool {
+        matches!(self, Self::Succeeded)
+    }
+
+    pub const fn is_aborted(&self) -> bool {
+        matches!(self, Self::Cancelled | Self::Interrupted)
+    }
+
+    pub const fn is_failed(&self) -> bool {
+        matches!(self, Self::Failed { .. })
+    }
+
+    pub fn error_message(&self) -> Option<&str> {
+        match self {
+            Self::Failed { message } => Some(message.as_str()),
+            Self::Succeeded | Self::Cancelled | Self::Interrupted => None,
+        }
+    }
+}
+
+impl fmt::Display for JobTerminalState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Succeeded => f.write_str("succeeded"),
+            Self::Cancelled => f.write_str("cancelled"),
+            Self::Interrupted => f.write_str("interrupted"),
+            Self::Failed { message } => write!(f, "failed: {message}"),
+        }
+    }
+}
+
+/// Persisted summary of the most recently completed `scrub` or `verify` sweep
+/// (stored inside `<intent_dir>/<pool_guid_hex>/checkpoints.state`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastSweepSummary {
+    /// Which consistency sweep ran (`OpKind::Scrub` or `OpKind::Verify`).
+    pub op: OpKind,
+    /// Unix timestamp in milliseconds when the sweep completed.
+    pub finished_at_unix_ms: u64,
+    /// Wall-clock duration of the sweep in milliseconds.
+    #[serde(default)]
+    pub duration_ms: u64,
+    /// Codeword-consistent bytes checked.
+    pub clean_bytes: u64,
+    /// Inconsistent bytes observed (`verify`: `mismatched_bytes`; `scrub`: `0`).
+    #[serde(default)]
+    pub mismatched_bytes: u64,
+    /// Number of inconsistent sweep chunks repaired (`scrub`: `repaired_parity`; `verify`: `0`).
+    #[serde(default)]
+    pub repaired_parity: u64,
+    /// Total inconsistent bytes repaired (`scrub`: `repaired_bytes`; `verify`: `0`).
+    #[serde(default)]
+    pub repaired_bytes: u64,
+    /// Terminal state (`Succeeded`, `Cancelled`, `Interrupted`, `Failed`).
+    pub terminal: JobTerminalState,
 }
 
 #[cfg(test)]

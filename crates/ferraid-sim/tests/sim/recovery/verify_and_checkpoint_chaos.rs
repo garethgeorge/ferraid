@@ -19,7 +19,8 @@ use std::rc::Rc;
 use ferraid_core::array::{ArrayCore, ArrayError, DiskHealth, OpKind, ParityMemberInit};
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
 use ferraid_core::checkpoints::{
-    ResumeDecision, TaskCheckpoint, TaskCheckpoints, TaskKind, compute_resume_plan,
+    DecodedTaskCheckpoints, ResumeDecision, TaskCheckpoint, TaskCheckpoints, TaskKind,
+    compute_resume_plan,
 };
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::layout::ArrayLayout;
@@ -875,8 +876,20 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
                 cursor_bytes: ckpt1,
                 parity_epoch: 0,
             }],
+            last_sweep: None,
         };
-        let dec1 = TaskCheckpoints::decode_page(&state1.encode_page().unwrap()).unwrap();
+        let dec1 = DecodedTaskCheckpoints::decode_slot(
+            DecodedTaskCheckpoints {
+                epoch: 1,
+                state: state1.clone(),
+            }
+            .encode_slot()
+            .unwrap()
+            .as_slice(),
+            None,
+        )
+        .unwrap()
+        .state;
 
         // Advance 2 unflushed chunks past ckpt1, then POWER CUT #1!
         {
@@ -972,7 +985,18 @@ fn two_crash_checkpointed_rebuild_resume_data_and_parity_matches_oracle() {
         assert_eq!(spare.volatile_sector_count(), 0);
         let mut state2 = state1.clone();
         state2.entries[0].cursor_bytes = ckpt2;
-        let dec2 = TaskCheckpoints::decode_page(&state2.encode_page().unwrap()).unwrap();
+        let dec2 = DecodedTaskCheckpoints::decode_slot(
+            DecodedTaskCheckpoints {
+                epoch: 2,
+                state: state2,
+            }
+            .encode_slot()
+            .unwrap()
+            .as_slice(),
+            None,
+        )
+        .unwrap()
+        .state;
 
         // Advance 1 unflushed chunk past ckpt2, then POWER CUT #2 (reordered)!
         {

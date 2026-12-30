@@ -3,8 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use arbitrary::Unstructured;
-use ferraid_core::format::config_page::{CONFIG_MIN_BYTES, ConfigPage};
-use ferraid_core::format::sealed::PAGE_SIZE;
+use ferraid_core::format::config_page::{
+    CONFIG_MIN_BYTES, CONFIG_SLOT_BYTES, DecodedConfigPage, canonical_meta_hash,
+};
 use ferraid_core::meta::{
     ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Guid, Hash128,
     MemberMeta, MemberState, MetaPartUuid, PayloadPartUuid, PoolGuid, PoolName,
@@ -20,13 +21,13 @@ use ferraid_datapath::disk::probe::{ScanConfig, probe_pools};
 use ferraid_datapath::disk::select::{SelectPoolOptions, select_pool};
 
 const LBS: u64 = 512;
-const TOTAL_LBAS: u64 = 256; // 128 KiB
+const TOTAL_LBAS: u64 = 2176; // 1088 KiB (40-LBA header + 16-LBA payload + 2048-LBA 1 MiB meta + backup GPT)
 const DISK_BYTES: usize = (TOTAL_LBAS * LBS) as usize;
 const PAYLOAD_FIRST_LBA: u64 = 40;
 const PAYLOAD_LAST_LBA: u64 = 55; // 16 LBAs = 8 KiB
 const PAYLOAD_BYTES: u64 = (PAYLOAD_LAST_LBA - PAYLOAD_FIRST_LBA + 1) * LBS;
 const META_FIRST_LBA: u64 = 64;
-const META_LAST_LBA: u64 = 79; // 16 LBAs = 8 KiB
+const META_LAST_LBA: u64 = META_FIRST_LBA + (CONFIG_MIN_BYTES / LBS) - 1; // 2048 LBAs = 1 MiB
 const META_OFF: usize = (META_FIRST_LBA * LBS) as usize;
 
 pub struct AssembleScratch {
@@ -72,15 +73,14 @@ fn make_member_guid(tag: u8, idx: u8) -> Guid {
     Guid(b)
 }
 
-fn encode_ab_config(meta: &ArrayMeta, seq_a: u64, seq_b: u64) -> [u8; CONFIG_MIN_BYTES as usize] {
-    let mut buf = [0u8; CONFIG_MIN_BYTES as usize];
+fn encode_ab_config(meta: &ArrayMeta, seq_a: u64, seq_b: u64) -> Vec<u8> {
+    let mut buf = vec![0u8; CONFIG_MIN_BYTES as usize];
     let mut hash_a = Hash128::ZERO;
     if seq_a > 0
-        && let Ok(page_a) = ConfigPage::encode_page(meta, seq_a, 1, Hash128::ZERO)
+        && let Ok(slot_a) = DecodedConfigPage::encode_slot(meta, seq_a, 1, Hash128::ZERO)
     {
-        buf[..PAGE_SIZE].copy_from_slice(&page_a);
-        hash_a =
-            ferraid_core::format::config_page::canonical_meta_hash(meta).unwrap_or(Hash128::ZERO);
+        buf[..slot_a.len()].copy_from_slice(slot_a.as_slice());
+        hash_a = canonical_meta_hash(meta).unwrap_or(Hash128::ZERO);
     }
     let parent_b = if seq_a > 0 && seq_b == seq_a.saturating_add(1) {
         hash_a
@@ -88,9 +88,10 @@ fn encode_ab_config(meta: &ArrayMeta, seq_a: u64, seq_b: u64) -> [u8; CONFIG_MIN
         Hash128::ZERO
     };
     if seq_b > 0
-        && let Ok(page_b) = ConfigPage::encode_page(meta, seq_b, 2, parent_b)
+        && let Ok(slot_b) = DecodedConfigPage::encode_slot(meta, seq_b, 2, parent_b)
     {
-        buf[PAGE_SIZE..].copy_from_slice(&page_b);
+        let off = CONFIG_SLOT_BYTES as usize;
+        buf[off..off + slot_b.len()].copy_from_slice(slot_b.as_slice());
     }
     buf
 }

@@ -13,7 +13,7 @@ use ferraid_core::config_store::{
     AssembleReport, ConfigMirror, ConfigStoreError, ConfigUpdateOutcome, FailedReplica, ReplicaId,
     read_best,
 };
-use ferraid_core::format::sealed::PAGE_SIZE;
+use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
 use ferraid_core::meta::{
     ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, MemberMeta,
     MemberRoleSpec, MemberState, MetaPartUuid, PoolGuid, PoolName,
@@ -26,8 +26,7 @@ use crate::fuzz::{Failure, FuzzProfile};
 use crate::testkit::{drive, make_meta_uuid, make_payload_uuid, make_pool_guid};
 use crate::{FaultAction, OpKind, SimDev, SimDevSnapshot, SimExecutor, substream};
 
-const PAGE: u64 = PAGE_SIZE as u64;
-const CONFIG_DEV_BYTES: u64 = 2 * PAGE;
+const CONFIG_DEV_BYTES: u64 = CONFIG_MIN_BYTES;
 const USABLE_LEN: u64 = 128 * 1024;
 const ALIGN_STEP: u64 = 4096;
 const REGION: u64 = 16384;

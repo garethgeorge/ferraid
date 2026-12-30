@@ -1117,6 +1117,12 @@ fn offline_renames_rejected_online_and_stale_plan_detected() {
     stop_clean(boot);
 }
 
+fn no_active_checkpoints(path: &Path) -> bool {
+    read_checkpoints(path)
+        .unwrap()
+        .is_none_or(|c| c.entries.is_empty())
+}
+
 #[test]
 fn checkpointed_rebuild_persists_cursor_and_resumes_on_reboot() {
     let fx = create_gpt_fixture_sized("w2_ckpt", "ckptpool", 4 << 20, 64 << 10);
@@ -1150,8 +1156,8 @@ fn checkpointed_rebuild_persists_cursor_and_resumes_on_reboot() {
         "only the single completing 2PC commit may increment seqno (zero intermediate commits)"
     );
     assert!(
-        !rstate_path.exists(),
-        "rebuild.state must be removed after rebuild completes"
+        no_active_checkpoints(&rstate_path),
+        "rebuild checkpoint entry must be removed after rebuild completes"
     );
     let spare1_guid = boot
         .handle
@@ -1224,8 +1230,8 @@ fn checkpointed_rebuild_persists_cursor_and_resumes_on_reboot() {
         "resumed rebuild failed"
     );
     assert!(
-        !rstate_path.exists(),
-        "rebuild.state must be removed after resumed rebuild completes"
+        no_active_checkpoints(&rstate_path),
+        "rebuild checkpoint entry must be removed after resumed rebuild completes"
     );
     boot3.handle.fail("data-0".into()).unwrap();
     let (r, bytes) = read_vdev(&boot3.handle, 0, 0, 8192);
@@ -1304,7 +1310,10 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
         JobTerminalState::Cancelled,
         "expected cancelled rebuild summary, got {rep:?}"
     );
-    assert!(!rstate_path.exists(), "Cancel must unlink rebuild.state");
+    assert!(
+        no_active_checkpoints(&rstate_path),
+        "Cancel must clear rebuild checkpoint entry"
+    );
     assert_eq!(
         boot.handle.status().unwrap().config_seqno,
         seq_before_cancel,
@@ -1375,9 +1384,9 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
             .unwrap();
         write_checkpoints(
             &rstate_path,
-            &TaskCheckpoints {
-                array_guid: ferraid_core::meta::PoolGuid::try_new(fx.array_guid).unwrap(),
-                entries: vec![TaskCheckpoint {
+            &TaskCheckpoints::single(
+                ferraid_core::meta::PoolGuid::try_new(fx.array_guid).unwrap(),
+                TaskCheckpoint {
                     task_kind: TaskKind::RebuildParity,
                     clean_pause: true,
                     phase: 0,
@@ -1387,8 +1396,8 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
                     new_intent_part_uuid: None,
                     cursor_bytes: 16 * 4096,
                     parity_epoch: p0_m.parity_epoch(),
-                }],
-            },
+                },
+            ),
         )
         .unwrap();
     }
@@ -1406,7 +1415,7 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
         "boot-resumed rebuild failed: {rep:?}"
     );
     assert_eq!(boot_res.handle.status().unwrap().state, ArrayState::Healthy);
-    assert!(!rstate_path.exists());
+    assert!(no_active_checkpoints(&rstate_path));
 
     boot_res.handle.fail("data-0".into()).unwrap();
     let (r0, b0) = read_vdev(&boot_res.handle, 0, 0, 8192);
@@ -1484,9 +1493,9 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
             .unwrap();
         write_checkpoints(
             &ep_rstate_path,
-            &TaskCheckpoints {
-                array_guid: ferraid_core::meta::PoolGuid::try_new(fx_ep.array_guid).unwrap(),
-                entries: vec![TaskCheckpoint {
+            &TaskCheckpoints::single(
+                ferraid_core::meta::PoolGuid::try_new(fx_ep.array_guid).unwrap(),
+                TaskCheckpoint {
                     task_kind: TaskKind::RebuildParity,
                     clean_pause: true,
                     phase: 0,
@@ -1496,8 +1505,8 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
                     new_intent_part_uuid: None,
                     cursor_bytes: 16 * 4096,
                     parity_epoch: p0_m.parity_epoch() + 99,
-                }],
-            },
+                },
+            ),
         )
         .unwrap();
     }
@@ -1781,9 +1790,9 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
         .unwrap();
     write_checkpoints(
         &checkpoints_path(&pools_dir, &array_guid.to_hex()),
-        &TaskCheckpoints {
-            array_guid: ferraid_core::meta::PoolGuid::try_new(array_guid).unwrap(),
-            entries: vec![TaskCheckpoint {
+        &TaskCheckpoints::single(
+            ferraid_core::meta::PoolGuid::try_new(array_guid).unwrap(),
+            TaskCheckpoint {
                 task_kind: TaskKind::RebuildParity,
                 clean_pause: false,
                 phase: 0,
@@ -1793,8 +1802,8 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
                 new_intent_part_uuid: None,
                 cursor_bytes: 16 * 4096,
                 parity_epoch: p0_m.parity_epoch(),
-            }],
-        },
+            },
+        ),
     )
     .unwrap();
 
@@ -2851,10 +2860,9 @@ fn replace_while_rebuilding_rejected_and_first_rebuild_completes() {
     assert_file_all_zero(&spare2, file_len);
     let rstate_path = checkpoints_path(&fx.pools_dir, &fx.array_guid.to_hex());
     assert!(
-        !rstate_path.exists(),
-        "no rebuild.state may survive a completed replace"
+        no_active_checkpoints(&rstate_path),
+        "no active rebuild checkpoint may survive a completed replace"
     );
-    assert!(read_checkpoints(&rstate_path).unwrap().is_none());
 
     // Restart onto [d0, spare1, p0] recovers clean with all members Ok and data intact.
     let _ = spare1;
@@ -4140,7 +4148,10 @@ fn flush_persistence_barrier_persists_runtime_failed_data_before_ack_and_fails_o
     let host_pool_dir = pools_dir.join(array_guid.to_hex());
     fs::create_dir_all(&host_pool_dir).unwrap();
     let boot_cfg_img = host_pool_dir.join(CONFIG_IMG_FILENAME);
-    make_sparse(&boot_cfg_img, 8192);
+    make_sparse(
+        &boot_cfg_img,
+        ferraid_core::format::config_page::CONFIG_MIN_BYTES,
+    );
     smol::block_on(ConfigMirror::format(
         vec![(
             FileDev::open(&boot_cfg_img, true).unwrap(),
@@ -4366,7 +4377,6 @@ fn on_settle_persistence_barrier_persists_runtime_failed_data_before_clearing_di
 
 #[test]
 fn last_sweep_persists_across_coordinator_restart_and_does_not_mutate_config_seqno() {
-    use crate::disk::last_sweep::{last_sweep_path, read_last_sweep};
     use ferraid_core::array::OpKind;
     use ferraid_proto::status::JobTerminalState;
 
@@ -4408,8 +4418,13 @@ fn last_sweep_persists_across_coordinator_restart_and_does_not_mutate_config_seq
     assert_eq!(sw1.clean_bytes, snap1.status.parity_cover);
     assert!(sw1.finished_at_unix_ms > 0);
 
-    let sweep_file = last_sweep_path(&fx.pools_dir, &snap1.status.array_guid.to_hex());
-    assert_eq!(read_last_sweep(&sweep_file).unwrap(), Some(sw1.clone()));
+    let cp_file = checkpoints_path(&fx.pools_dir, &snap1.status.array_guid.to_hex());
+    assert_eq!(
+        read_checkpoints(&cp_file)
+            .unwrap()
+            .and_then(|c| c.last_sweep),
+        Some(sw1.clone())
+    );
 
     boot.handle.settle().unwrap();
     boot.handle.shutdown();
@@ -4441,7 +4456,12 @@ fn last_sweep_persists_across_coordinator_restart_and_does_not_mutate_config_seq
     assert_eq!(sw2.terminal, JobTerminalState::Succeeded);
     assert_eq!(sw2.repaired_parity, 0);
     assert_eq!(sw2.repaired_bytes, 0);
-    assert_eq!(read_last_sweep(&sweep_file).unwrap(), Some(sw2));
+    assert_eq!(
+        read_checkpoints(&cp_file)
+            .unwrap()
+            .and_then(|c| c.last_sweep),
+        Some(sw2)
+    );
 
     boot2.handle.settle().unwrap();
     boot2.handle.shutdown();
@@ -4657,8 +4677,8 @@ fn sync_parity_parallel_qr_boots_clean_pauses_rejects_cancel_and_promotes_p2() {
     let rep = wait_job_kind_done(&boot2.handle, OpKind::SyncParity);
     assert_eq!(rep.terminal, JobTerminalState::Succeeded, "rep={rep:?}");
     assert!(
-        !cp_path.exists(),
-        "completed SyncParity must unlink checkpoints.state"
+        no_active_checkpoints(&cp_path),
+        "completed SyncParity must clear checkpoints.state entries"
     );
 
     let st = boot2.handle.status().unwrap();
@@ -4721,9 +4741,9 @@ fn rw_boot_flips_clean_pause_false_before_guest_io_and_corrupt_checkpoints_fallb
     // guest I/O or `SyncParityJob` starts!
     write_checkpoints(
         &cp_path,
-        &TaskCheckpoints {
-            array_guid: PoolGuid::try_new(fx.array_guid).unwrap(),
-            entries: vec![TaskCheckpoint {
+        &TaskCheckpoints::single(
+            PoolGuid::try_new(fx.array_guid).unwrap(),
+            TaskCheckpoint {
                 task_kind: TaskKind::SyncParity,
                 clean_pause: true,
                 phase: 0,
@@ -4733,8 +4753,8 @@ fn rw_boot_flips_clean_pause_false_before_guest_io_and_corrupt_checkpoints_fallb
                 new_intent_part_uuid: None,
                 cursor_bytes: 64 << 10,
                 parity_epoch: 0,
-            }],
-        },
+            },
+        ),
     )
     .unwrap();
     assert!(read_checkpoints(&cp_path).unwrap().unwrap().entries[0].clean_pause);
@@ -4767,7 +4787,7 @@ fn rw_boot_flips_clean_pause_false_before_guest_io_and_corrupt_checkpoints_fallb
     assert!(out2.was_clean);
     let rep = wait_job_kind_done(&boot2.handle, OpKind::SyncParity);
     assert_eq!(rep.terminal, JobTerminalState::Succeeded);
-    assert!(!cp_path.exists());
+    assert!(no_active_checkpoints(&cp_path));
 
     // Fail data-0 AND parity-0: Q must reconstruct offset 0 cleanly (proving
     // corrupt checkpoints.state fell back to offset 0 and overwrote 0xFE poison).
@@ -4854,8 +4874,8 @@ fn sync_parity_absent_rw_degraded_fences_and_runtime_failure_persists_failed() {
             "expected Failed terminal state when parity-1 failed mid-sync, got {rep:?}"
         );
         assert!(
-            !cp_path.exists(),
-            "checkpoints.state must be unlinked once Q failed and R promoted"
+            no_active_checkpoints(&cp_path),
+            "checkpoints.state entries must be cleared once Q failed and R promoted"
         );
         stop_clean(boot);
 
@@ -4940,7 +4960,8 @@ fn boot_with_resumable_rebuild_and_syncing_parity_completes_both_and_promotes_al
                 .members
                 .iter()
                 .all(|m| m.state == MemberState::Ok && m.health == DiskHealth::Healthy);
-        if all_ok_healthy && st.op(OpKind::SyncParity).is_none() && !cp_path.exists() {
+        if all_ok_healthy && st.op(OpKind::SyncParity).is_none() && no_active_checkpoints(&cp_path)
+        {
             break;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -5407,7 +5428,7 @@ fn clear_job_combined_multi_data_and_parity_chains_clear_into_sync_parity_and_pa
         if all_ok
             && st.op(OpKind::Clear).is_none()
             && st.op(OpKind::SyncParity).is_none()
-            && !cp_path.exists()
+            && no_active_checkpoints(&cp_path)
         {
             break;
         }
@@ -5660,7 +5681,7 @@ fn clear_job_crash_resume_payload_and_parity_tail_plus_corrupt_checkpoints_fallb
                 .members
                 .iter()
                 .all(|m| m.state == MemberState::Ok && m.health == DiskHealth::Healthy)
-            && !cp_path.exists()
+            && no_active_checkpoints(&cp_path)
         {
             break;
         }
@@ -6052,7 +6073,7 @@ fn replace_during_active_clear_preempts_clear_preserves_rebuild_checkpoint_and_r
         if all_ok
             && st.op(OpKind::Rebuild).is_none()
             && st.op(OpKind::Clear).is_none()
-            && !cp_path.exists()
+            && no_active_checkpoints(&cp_path)
         {
             break;
         }

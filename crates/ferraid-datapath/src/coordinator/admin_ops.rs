@@ -24,8 +24,7 @@ use ferraid_proto::rpc::{
     ActionPlan, ConfirmFlags, ConflictReason, JobAction, PlanAction, RpcErrorCode,
 };
 use ferraid_proto::status::{
-    EventKind, FailureReason, JobHandle, JobOutcome, JobTerminalState, LastSweepSummary,
-    LiveJobSnapshot, Severity,
+    EventKind, FailureReason, JobHandle, JobOutcome, JobTerminalState, LiveJobSnapshot, Severity,
 };
 
 use super::CoordState;
@@ -34,10 +33,10 @@ use super::jobs::{BackgroundJob, JobRegistry, StepJobOutcome, drive_step_job_wit
 use super::mailbox::{CoordRpcError, ExecuteOutcome, wake_doorbell};
 use super::peek::CoreSnapshot;
 use super::replace::{ReplaceJob, ReplaceParams};
+use crate::disk::checkpoints::{checkpoints_path, write_last_sweep};
 use crate::disk::device::{
     BackingOpenError, ExclusiveBacking, ReadWrite, open_exclusive_backing, open_inspect_backing,
 };
-use crate::disk::last_sweep::{last_sweep_path, write_last_sweep};
 use crate::disk::planner::{
     OnlinePoolContext, PlanError, plan_online_action, verify_stateless_plan,
 };
@@ -840,23 +839,25 @@ impl CoordState {
             let job = kind.job(&state.jobs);
             debug_assert_eq!(job.job_id(), job_id);
             let completed = job.complete(outcome, terminal);
-            if let Some(summary) = LastSweepSummary::from_completed_job(&completed) {
-                if !state.boot.read_only {
-                    let path = last_sweep_path(
+            if let Some(summary) = completed.last_sweep_summary() {
+                if !state.boot.read_only
+                    && let Ok(pool_guid) = PoolGuid::try_from(state.boot.array_guid)
+                {
+                    let path = checkpoints_path(
                         &state.boot.intent_log_dir,
                         &state.boot.array_guid.to_hex(),
                     );
                     let summary_disk = summary.clone();
                     match state
-                        .run_offload(move || write_last_sweep(&path, &summary_disk))
+                        .run_offload(move || write_last_sweep(&path, pool_guid, &summary_disk))
                         .await
                     {
                         Ok(Ok(())) => {}
                         Ok(Err(e)) => {
-                            log::warn!("failed to persist last_sweep.json: {e:#}");
+                            log::warn!("failed to persist last_sweep in checkpoints.state: {e:#}");
                         }
                         Err(e) => {
-                            log::warn!("failed to persist last_sweep.json: {e}");
+                            log::warn!("failed to persist last_sweep in checkpoints.state: {e}");
                         }
                     }
                 }

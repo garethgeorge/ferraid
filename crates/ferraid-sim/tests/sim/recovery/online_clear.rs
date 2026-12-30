@@ -10,8 +10,8 @@
 use ferraid_core::array::{ArrayError, ClearPhase, ClearTargetInit, DiskHealth};
 use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError};
 use ferraid_core::checkpoints::{
-    CLEAR_PHASE_PARITY_TAIL, ResumeDecision, TaskCheckpoint, TaskCheckpoints, TaskKind,
-    compute_resume_plan,
+    CLEAR_PHASE_PARITY_TAIL, DecodedTaskCheckpoints, ResumeDecision, TaskCheckpoint,
+    TaskCheckpoints, TaskKind, compute_resume_plan,
 };
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::meta::{
@@ -803,9 +803,14 @@ fn sim_online_clear_grow_over_nonzero_parity_tail_crash_p0_death_and_tail_recons
                 cursor_bytes: flushed_tail,
                 parity_epoch: 0,
             }],
+            last_sweep: None,
         };
-        cp.encode_page()
-            .expect("encode valid checkpoints.state page")
+        DecodedTaskCheckpoints {
+            epoch: 1,
+            state: cp,
+        }
+        .encode_slot()
+        .expect("encode valid checkpoints.state slot")
     };
     for dev in [&d0, &d1, &d2, &p0, &p1, &p0_int, &p1_int] {
         dev.power_cut();
@@ -814,8 +819,9 @@ fn sim_online_clear_grow_over_nonzero_parity_tail_crash_p0_death_and_tail_recons
     // --- Boot 2: decode `checkpoints.state`, resume `ParityTail`, kill `P0`
     //     mid-`ParityTail` -> fence `P0` (`Failed`, `parity_epoch == 1`) before
     //     advancing checkpoint / promoting `d2`, finish across surviving `Q`! ---
-    let decoded_cp =
-        TaskCheckpoints::decode_page(&cp_page_bytes).expect("decode checkpoints.state");
+    let decoded_cp = DecodedTaskCheckpoints::decode_slot(cp_page_bytes.as_slice(), None)
+        .expect("decode checkpoints.state")
+        .state;
     assert_eq!(decoded_cp.entries.len(), 1);
     let entry = &decoded_cp.entries[0];
     let resume_cursor = match compute_resume_plan(

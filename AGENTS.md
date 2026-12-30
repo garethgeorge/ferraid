@@ -4,15 +4,17 @@ Ferraid is a userspace parity RAID on Linux ublk: each data disk (typically GPT
 Partition 1) is passed through 1:1 as its own ublk device (plain XFS/ext4, zero
 ferraid metadata inside the mounted area), with redundancy in daemon-internal
 positional `GF(2^8)` P/Q/R parity disks implemented by `ferraid-parity`.
-Array membership and configuration (`ArrayMeta` / `ConfigPage`, sealed A/B
-slots, 1-phase monotonic commit) are replicated across GPT Partition 2
+Array membership and configuration (`ArrayMeta` in v2 `FERRAID\0` CBOR `Config`
+slots, `512 KiB` contiguous A/B slots in `1 MiB` containers, 1-phase monotonic
+commit) are replicated across GPT Partition 2
 (`FERRAID_META_TYPE_GUID`) and the host config directory
 (`<dir>/<pool_guid_hex>/config.img`, default `/var/lib/ferraid/pools`,
 overridable via `--host-config-dir <DIR>`), controlled by `ConfigPlacement`
 (`OnDisk` by default, or `Host` via `--host-only-config`). Parity write-intent logs live either in dedicated `FERRAID_INTENT_TYPE_GUID` GPT
 partitions or off-array in `<intent_dir>/<pool_id>/intent_<member_id>.img`
 (`intent_*.img`), alongside `<intent_dir>/<pool_id>/checkpoints.state`
-(`TaskCheckpoints`) for resumable rebuilds, online parity syncs (`SyncParity`),
+(`TaskCheckpoints` + `LastSweepSummary` in a `1 MiB` A/B container, kept for the
+pool's lifetime) for resumable rebuilds, online parity syncs (`SyncParity`),
 and online data-disk clearing (`OpKind::Clear`). Members have deterministic
 labels (`MemberMeta::label()`, e.g. `data-0`, `parity-0`) and committed states
 `MemberState::{Ok, Failed, Clearing, Syncing}` (with runtime
@@ -38,10 +40,10 @@ Load only the doc matching your task:
 |---|---|
 | Crate layering, threading, `ublk` ⇄ coordinator, read/write/recovery/shutdown flows | [`docs/architecture.md`](docs/architecture.md) |
 | Load-bearing correctness, durability, config commit, lock-order invariants, and 7-canary matrix | [`docs/invariants.md`](docs/invariants.md) |
-| `SealedPage`/`AbPair`, `ConfigPage`/`ArrayMeta`, 1-phase `ConfigMirror`, `IntentLog`, `TaskCheckpoints`, GPT, host/runtime files | [`docs/formats-and-metadata.md`](docs/formats-and-metadata.md) |
+| `SealedFrame`/`AbSlot` (v2 `FERRAID\0`), `Config`/`ArrayMeta`, 1-phase `ConfigMirror`, `IntentLog`, `TaskCheckpoints`, GPT, host/runtime files | [`docs/formats-and-metadata.md`](docs/formats-and-metadata.md) |
 | `BlockDev`/`UringDev`, `ublk`, `ExclusiveBacking`, assembly, `TargetAssessment`/`fingerprint_plan`/`OfflineOp`, NDJSON IPC, CLI/TUI, systemd/udev | [`docs/contracts.md`](docs/contracts.md) |
 | Existing helpers, pools, sync primitives, test rigs, and VM harnesses (reuse first) | [`docs/reusable-components.md`](docs/reusable-components.md) |
-| Test tiers, `SimDev`/`SimExecutor`, 14 `fuzz_*` & 15 `prop_*` targets, `bolero.sh`, VM conformance, coverage, benchmarks | [`docs/testing.md`](docs/testing.md) |
+| Test tiers, `SimDev`/`SimExecutor`, 14 `fuzz_*` & 14 `prop_*` targets, `bolero.sh`, VM conformance, coverage, benchmarks | [`docs/testing.md`](docs/testing.md) |
 | Severity rubric (`S0`–`S3`), plain-English reporting guardrails, and right-sizing / anti-bloat rules | [`docs/triage.md`](docs/triage.md) |
 | `GF(2^8)` field math, MDS proof, upstream `lib/raid6` / Unraid / OpenZFS mappings | [`crates/ferraid-parity/README.md`](crates/ferraid-parity/README.md) |
 
@@ -166,18 +168,22 @@ crate.
 - `ferraid-parity` — `GF(2^8)` P/Q/R positional parity codec (`ParityCode`),
   SIMD kernels, and erasure reconstruction (`c_reference_compat` validated).
 - `ferraid-core` — pure core library: `BlockDev`/`AlignedBuf`, layout,
-  `src/sync/{waiters,async_mutex,range_lock,join}.rs`, sealed v1 (`FERRMD01`)
-  formats (`ConfigPage`, `IntentLog`, `TaskCheckpoints`), `ConfigMirror`,
+  `src/sync/{waiters,async_mutex,range_lock,join}.rs`, v2 (`FERRAID\0`)
+  `SealedFrame`/`AbSlot` formats (`512 KiB` CBOR `Config` & `TaskCheckpoints`
+  incl. `LastSweepSummary`, `4 KiB` CBOR `IntentHeader` + raw `zerocopy`
+  `IntentBitmap`, `MAX_MEMBERS = 258`), `ConfigMirror`,
   `MemberState::{Ok, Failed, Clearing, Syncing}`, typed GUID newtypes
   (`PoolGuid`, `PartUuid`, `PayloadPartUuid`, `MetaPartUuid`, `IntentPartUuid`)
   and `ShortHex`/`ShortGuidEllipsis`,
   `DataSlotState::{Healthy, Failed, Absent, Rebuilding, Clearing, ClearingFailed}` /
-  `ParitySlotState`, `DataMemberInit`/`ParityMemberInit`,
-  `io_align`/`parity_cover`, recovery, rebuild, parallel `OpKind::Clear`,
-  single-pass parallel `SyncParity`, scrub/verify, `ArrayCore` orchestrator,
-  cold-path `FileDev`, and shared deterministic `test_seed` helpers (`test-utils`).
+  `ParitySlotState`, `DataMemberInit`/`ParityMemberInit`, `JobTerminalState` /
+  `LastSweepSummary` (`array::status`), `io_align`/`parity_cover`, recovery,
+  rebuild, parallel `OpKind::Clear`, single-pass parallel `SyncParity`,
+  scrub/verify, `ArrayCore` orchestrator, cold-path `FileDev`, and shared
+  deterministic `test_seed` helpers (`test-utils`).
 - `ferraid-proto` — wire protocol (`RpcRequest`/`RpcResponse`, `WireRequest`/
-  `WireResponse`, `RpcErrorCode`), status snapshots (`JobTerminalState`,
+  `WireResponse`, `RpcErrorCode`), status snapshots (re-exporting
+  `JobTerminalState` & `LastSweepSummary` from `ferraid-core::array::status`,
   `OpKind::{Resync, SyncParity, Clear}`, `OpKind::ALL`, `label()`/`name()`,
   `ArrayState::Resyncing`, `PlanImpact::OnlineParitySync`, required `VdevStatus.dref`), and `DiskRef`-keyed telemetry
   (`write_amp_x100`).
@@ -187,10 +193,10 @@ crate.
   `UringDev` / `MeteredUringDev` (fixed 512-slot coordinator ring, CQE-draining
   `push_sqe` with `EBUSY` retry, transient `EAGAIN`/`EINTR`/`ENOMEM`/`EBUSY`
   classification, OS block/SCSI timeouts — no userspace `LinkTimeout`),
-  `disk/{probe,select,assemble/,member_format/,gpt/,fs_atomic,intent_resolve,mountinfo,planner,pool_lock,checkpoints,last_sweep,identity_bind,preflight,device,host_config,config_inspect}`
-  (with `PoolLockGuard` in `disk::pool_lock`, `fallocate` preallocation in
-  `disk::fs_atomic`, and crash-safe GPT writes in `disk::gpt::codec` syncing
-  Backup GPT before Primary GPT), and
+  `disk/{probe,select,assemble/,member_format/,gpt/,fs_atomic,intent_resolve,mountinfo,planner,pool_lock,checkpoints,identity_bind,preflight,device,host_config,config_inspect}`
+  (with `PoolLockGuard` in `disk::pool_lock`, non-truncating `fallocate`
+  preallocation in `disk::fs_atomic`, and crash-safe GPT writes in
+  `disk::gpt::codec` syncing Backup GPT before Primary GPT), and
   `coordinator/{boot,guest_io,jobs,mailbox,peek,replace,clear,sync_parity,admin_ops,config}`.
 - `ferraid-control` — daemon service orchestration: `admin/{pool_create,pool_admin/}`,
   `control/{pool_service/,ipc/,errors,systemd}`, `serve <PoolGuid>` worker

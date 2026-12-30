@@ -1076,7 +1076,6 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use ferraid_core::checkpoints::TaskCheckpoints;
-    use ferraid_core::format::config_page::ConfigPage;
     use ferraid_core::meta::{
         ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Hash128,
         MemberMeta, MemberState, PoolGuid, PoolName,
@@ -1275,7 +1274,7 @@ mod tests {
         let fx = create_gpt_fixture_sized("rep_foreign", "reppool", 4 << 20, 16 << 10);
         let (state, exe, reactor, channel, mut doorbell_buf) = make_state(&fx);
         let spare = fx._dir.path().join("cfg_sp.img");
-        make_sparse(&spare, 8192);
+        make_sparse(&spare, ferraid_core::format::config_page::CONFIG_MIN_BYTES);
         let resolved = state.resolve("data-0").unwrap();
         let make_job = || {
             ReplaceJob::new(
@@ -1308,10 +1307,16 @@ mod tests {
 
         // 2. Same pool -> Ok.
         let (same_doc, _) = state.config.current();
-        let page = ConfigPage::encode_page(&same_doc, 1, 1, Hash128::ZERO).unwrap();
-        let mut ab = [0u8; 8192];
-        ab[..4096].copy_from_slice(&page);
-        std::fs::write(&spare, ab).unwrap();
+        let page = ferraid_core::format::config_page::DecodedConfigPage::encode_slot(
+            &same_doc,
+            1,
+            1,
+            Hash128::ZERO,
+        )
+        .unwrap();
+        let mut ab = vec![0u8; ferraid_core::format::config_page::CONFIG_MIN_BYTES as usize];
+        ab[..page.len()].copy_from_slice(&page);
+        std::fs::write(&spare, &ab).unwrap();
         let r_same = drive_local(&exe, &reactor, &channel, &mut doorbell_buf, {
             let job = make_job();
             let d = dev.clone();
@@ -1346,10 +1351,16 @@ mod tests {
                 ),
             ],
         };
-        let fpage = ConfigPage::encode_page(&foreign_doc, 1, 1, Hash128::ZERO).unwrap();
-        let mut fab = [0u8; 8192];
-        fab[..4096].copy_from_slice(&fpage);
-        std::fs::write(&spare, fab).unwrap();
+        let fpage = ferraid_core::format::config_page::DecodedConfigPage::encode_slot(
+            &foreign_doc,
+            1,
+            1,
+            Hash128::ZERO,
+        )
+        .unwrap();
+        let mut fab = vec![0u8; ferraid_core::format::config_page::CONFIG_MIN_BYTES as usize];
+        fab[..fpage.len()].copy_from_slice(&fpage);
+        std::fs::write(&spare, &fab).unwrap();
         let r_foreign = drive_local(&exe, &reactor, &channel, &mut doorbell_buf, {
             let job = make_job();
             async move { job.check_foreign_config_on(&dev).await }
@@ -1392,7 +1403,11 @@ mod tests {
             let ip = intent.clone();
             async move { cleanup_rebuild_artifacts(&st, rs, old_pu, Some(ip)).await }
         });
-        assert!(!rstate.exists());
+        assert!(
+            crate::disk::checkpoints::read_checkpoints(&rstate)
+                .unwrap()
+                .is_none_or(|c| c.entries.is_empty())
+        );
         assert!(!intent.exists());
         reactor.cancel_and_drain();
     }
@@ -1614,7 +1629,10 @@ mod tests {
                 let host_pool_dir = pools_dir.join(array_guid.to_hex());
                 std::fs::create_dir_all(&host_pool_dir).unwrap();
                 let boot_cfg_img = host_pool_dir.join(CONFIG_IMG_FILENAME);
-                make_sparse(&boot_cfg_img, 8192);
+                make_sparse(
+                    &boot_cfg_img,
+                    ferraid_core::format::config_page::CONFIG_MIN_BYTES,
+                );
                 replicas.push((
                     FileDev::open(&boot_cfg_img, true).unwrap(),
                     ReplicaId::Host(0),
@@ -1637,8 +1655,11 @@ mod tests {
 
                 // Swap ConfigManager's single host replica to a sealable memfd seeded
                 // with the exact formatted config image so CommitErr seals it cleanly.
-                let (host_memfd_link, host_memfd) =
-                    make_memfd_file(dir.path(), "host_config_memfd.img", 8192);
+                let (host_memfd_link, host_memfd) = make_memfd_file(
+                    dir.path(),
+                    "host_config_memfd.img",
+                    ferraid_core::format::config_page::CONFIG_MIN_BYTES,
+                );
                 {
                     let bytes = std::fs::read(&boot_cfg_img).unwrap();
                     let mut f = std::fs::File::from(host_memfd.try_clone().unwrap());
@@ -1997,8 +2018,10 @@ mod tests {
                     Outcome::CommitOk => {
                         assert_eq!(completed.terminal, JobTerminalState::Succeeded, "{tag}");
                         assert!(
-                            !rstate_file.exists(),
-                            "{tag}: rebuild.state must be removed"
+                            crate::disk::checkpoints::read_checkpoints(&rstate_file)
+                                .unwrap()
+                                .is_none_or(|c| c.entries.is_empty()),
+                            "{tag}: rebuild checkpoint entry must be removed"
                         );
                         assert!(new_intent_path.exists(), "{tag}: active intent must remain");
                         if matches!(mode, Mode::SelfReplace) {
@@ -2060,8 +2083,10 @@ mod tests {
                             completed.terminal
                         );
                         assert!(
-                            !rstate_file.exists(),
-                            "{tag}: rebuild.state must be cleaned"
+                            crate::disk::checkpoints::read_checkpoints(&rstate_file)
+                                .unwrap()
+                                .is_none_or(|c| c.entries.is_empty()),
+                            "{tag}: rebuild checkpoint entry must be cleaned"
                         );
                         if matches!(mode, Mode::SelfReplace) {
                             assert!(
@@ -2088,8 +2113,10 @@ mod tests {
                     Outcome::Cancelled => {
                         assert_eq!(completed.terminal, JobTerminalState::Cancelled, "{tag}");
                         assert!(
-                            !rstate_file.exists(),
-                            "{tag}: rebuild.state must be cleaned"
+                            crate::disk::checkpoints::read_checkpoints(&rstate_file)
+                                .unwrap()
+                                .is_none_or(|c| c.entries.is_empty()),
+                            "{tag}: rebuild checkpoint entry must be cleaned"
                         );
                         if matches!(mode, Mode::SelfReplace) {
                             assert!(
@@ -2534,8 +2561,10 @@ mod tests {
             "prepare_spare_disk must have run before replace_disk_at_cursor failed"
         );
         assert!(
-            !rstate_path.exists(),
-            "non-resuming replace_disk_at_cursor error must clean rebuild.state"
+            crate::disk::checkpoints::read_checkpoints(&rstate_path)
+                .unwrap()
+                .is_none_or(|c| c.entries.is_empty()),
+            "non-resuming replace_disk_at_cursor error must clean rebuild checkpoint entry"
         );
         assert_eq!(
             list_intents(),

@@ -4,7 +4,7 @@ use std::fs::File;
 use anyhow::{Context, Result};
 use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError};
 use ferraid_core::file_dev::FileDev;
-use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
+use ferraid_core::format::config_page::CONFIG_SLOT_BYTES;
 use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::meta::{Guid, PartUuid};
 
@@ -18,18 +18,39 @@ use crate::disk::gpt::{
 use crate::disk::identity_bind::guid_eq;
 use crate::disk::preflight::{FerraidMetaKind, probe_sealed_config_or_intent};
 
-/// Zero the two A/B header pages (`[0..CONFIG_MIN_BYTES)`) on `dev` and flush.
+async fn zero_header_offsets<D: BlockDev>(
+    dev: &D,
+    zero_page: &AlignedBuf,
+    offsets: &[u64],
+) -> Result<(), DevError> {
+    let dev_len = dev.len_bytes();
+    for &off in offsets {
+        if off
+            .checked_add(PAGE_SIZE as u64)
+            .is_some_and(|end| end <= dev_len)
+        {
+            dev.write_at(off, zero_page).await?;
+        }
+    }
+    dev.flush().await
+}
+
+/// Zero v2 `Config` A/B header pages (`0` and `CONFIG_SLOT_BYTES` = `512 KiB`)
+/// within `dev.len_bytes()` and flush.
+pub async fn zero_config_ab_headers<D: BlockDev>(
+    dev: &D,
+    zero_page: &AlignedBuf,
+) -> Result<(), DevError> {
+    zero_header_offsets(dev, zero_page, &[0, CONFIG_SLOT_BYTES]).await
+}
+
+/// Zero all v2 A/B header pages across both layouts (`0`, `PAGE_SIZE`, and
+/// `CONFIG_SLOT_BYTES` = `512 KiB`) within `dev.len_bytes()` and flush.
 pub async fn zero_ab_header_pages<D: BlockDev>(
     dev: &D,
     zero_page: &AlignedBuf,
 ) -> Result<(), DevError> {
-    if dev.len_bytes() >= PAGE_SIZE as u64 {
-        dev.write_at(0, zero_page).await?;
-    }
-    if dev.len_bytes() >= CONFIG_MIN_BYTES {
-        dev.write_at(PAGE_SIZE as u64, zero_page).await?;
-    }
-    dev.flush().await
+    zero_header_offsets(dev, zero_page, &[0, PAGE_SIZE as u64, CONFIG_SLOT_BYTES]).await
 }
 
 pub(super) fn has_nonzero_ab_header_pages(
@@ -37,21 +58,21 @@ pub(super) fn has_nonzero_ab_header_pages(
     logical_bs: u64,
     base: u64,
     len: u64,
+    slot_b_off: u64,
 ) -> Result<bool> {
-    let slots = if len >= CONFIG_MIN_BYTES {
-        2u64
-    } else if len >= PAGE_SIZE as u64 {
-        1u64
-    } else {
-        0u64
-    };
     let mut buf = AlignedBuf::new(PAGE_SIZE);
-    for slot in 0..slots {
-        let off = base.checked_add(slot * PAGE_SIZE as u64).ok_or_else(|| {
-            anyhow::anyhow!("metadata header offset overflow @ {base} slot {slot}")
+    for (slot_idx, rel_off) in [0u64, slot_b_off].into_iter().enumerate() {
+        if !rel_off
+            .checked_add(PAGE_SIZE as u64)
+            .is_some_and(|end| end <= len)
+        {
+            continue;
+        }
+        let off = base.checked_add(rel_off).ok_or_else(|| {
+            anyhow::anyhow!("metadata header offset overflow @ {base} slot {slot_idx}")
         })?;
         read_aligned_at(file, logical_bs, off, buf.as_mut_slice())
-            .with_context(|| format!("read metadata header page slot {slot} @ {off}"))?;
+            .with_context(|| format!("read metadata header page slot {slot_idx} @ {off}"))?;
         if buf.as_slice().iter().any(|&b| b != 0) {
             return Ok(true);
         }
@@ -60,34 +81,17 @@ pub(super) fn has_nonzero_ab_header_pages(
 }
 
 /// Scoping rules for [`wipe_member_slices_locked`], preventing a wipe on a
-/// shared backing disk (e.g. an external intent SSD or another active member's
-/// disk) from clobbering sibling pools' or active members' metadata.
+/// shared backing disk from clobbering sibling pools' or active members' metadata.
 #[derive(Debug, Clone)]
 pub struct WipeScope {
-    /// Pool GUID whose authenticated stale headers may be cleared when
-    /// `allow_unowned_pool_headers` is true.
     pub array_guid: Guid,
-    /// Exact GPT `UniquePartitionGUID`s (`meta_part_uuid` / `intent_part_uuid`)
-    /// belonging to the target member; wiped unconditionally (even if their
-    /// header is corrupt) on any backing disk or matching partition leaf.
     pub target_part_uuids: BTreeSet<PartUuid>,
-    /// Remaining active members' `meta_part_uuid` and `intent_part_uuid` values
-    /// that must never be wiped as unowned stale headers.
     pub keep_part_uuids: BTreeSet<PartUuid>,
-    /// When `true` (only safe on an unshared backing not carrying any remaining
-    /// member, e.g. target's own unshared `payload_key` or a pool-owned disk in
-    /// `disk wipe`), also wipe any `FERRAID_META`/`FERRAID_INTENT` partition (or
-    /// raw container) carrying an authenticated header for `array_guid` whose
-    /// `part_uuid` is not in `keep_part_uuids`.
     pub allow_unowned_pool_headers: bool,
 }
 
-/// Zero strictly the Ferraid v2 `ConfigPage` / `IntentHeaderPage` slices
+/// Zero strictly the Ferraid v2 `Config` / `IntentHeader` A/B header pages
 /// authorized by `scope` on an already-locked [`ExclusiveBacking<ReadWrite>`].
-///
-/// Never wipes sibling partitions belonging to other active members or other
-/// pools on shared disks. Returns `Ok(true)` if at least one authorized header
-/// pair was wiped.
 pub fn wipe_member_slices_locked(
     backing: &ExclusiveBacking<ReadWrite>,
     scope: &WipeScope,
@@ -107,7 +111,7 @@ pub(super) fn wipe_member_slices_with<FNonzero, FProbe>(
     probe_header: FProbe,
 ) -> Result<bool>
 where
-    FNonzero: Fn(&File, u64, u64, u64) -> Result<bool>,
+    FNonzero: Fn(&File, u64, u64, u64, u64) -> Result<bool>,
     FProbe: Fn(&File, u64, &FileDev, u64, u64) -> Result<Option<(FerraidMetaKind, Option<Guid>)>>,
 {
     let file = backing.as_file();
@@ -122,71 +126,82 @@ where
         .with_context(|| format!("clone fd for scoped wipe on {key}"))?;
     let zero_page = AlignedBuf::new(PAGE_SIZE);
 
+    let maybe_wipe_slice = |label: &str,
+                            part_uuid: Option<ferraid_core::meta::PartUuid>,
+                            slice_off: u64,
+                            slice_len: u64,
+                            slot_b_off: u64|
+     -> Result<bool> {
+        let is_target = part_uuid.is_some_and(|pu| scope.target_part_uuids.contains(&pu));
+        let is_kept = part_uuid.is_some_and(|pu| scope.keep_part_uuids.contains(&pu));
+        let should_wipe = if is_target {
+            has_nonzero(file, lbs, slice_off, slice_len, slot_b_off)
+                .with_context(|| format!("inspect {label} metadata on {key}"))?
+        } else if scope.allow_unowned_pool_headers && !is_kept {
+            probe_header(file, lbs, &fdev, slice_off, slice_len)
+                .with_context(|| format!("probe {label} metadata on {key}"))?
+                .is_some_and(|(_, g)| g == Some(scope.array_guid))
+        } else {
+            false
+        };
+        if !should_wipe {
+            return Ok(false);
+        }
+        if slice_off == 0 && slice_len == len {
+            smol::block_on(zero_header_offsets(&fdev, &zero_page, &[0, slot_b_off]))
+                .with_context(|| format!("zero {label} metadata on {key}"))?;
+        } else {
+            let slice = fdev
+                .slice(slice_off, slice_len)
+                .with_context(|| format!("slice {label} metadata on {key}"))?;
+            smol::block_on(zero_header_offsets(&slice, &zero_page, &[0, slot_b_off]))
+                .with_context(|| format!("zero {label} metadata on {key}"))?;
+        }
+        Ok(true)
+    };
+
     if let Some(gpt) = try_read_gpt_any_lbs(file, len, lbs, is_block) {
-        let mut target_parts = gpt.find_by_type(&FERRAID_META_TYPE_GUID_BYTES);
-        target_parts.extend(gpt.find_by_type(&FERRAID_INTENT_TYPE_GUID_BYTES));
-        for part in target_parts {
+        let mut target_parts: Vec<(&crate::disk::gpt::GptPartition, u64)> = gpt
+            .find_by_type(&FERRAID_META_TYPE_GUID_BYTES)
+            .into_iter()
+            .map(|p| (p, CONFIG_SLOT_BYTES))
+            .collect();
+        target_parts.extend(
+            gpt.find_by_type(&FERRAID_INTENT_TYPE_GUID_BYTES)
+                .into_iter()
+                .map(|p| (p, PAGE_SIZE as u64)),
+        );
+        for (part, slot_b_off) in target_parts {
             let p_start = part.start_bytes(gpt.logical_bs);
             let p_len = part.len_bytes(gpt.logical_bs);
             if !p_start.checked_add(p_len).is_some_and(|end| end <= len) {
                 continue;
             }
-            let part_uuid = part.part_uuid_typed();
-            let is_target = part_uuid.is_some_and(|pu| scope.target_part_uuids.contains(&pu));
-            let is_kept = part_uuid.is_some_and(|pu| scope.keep_part_uuids.contains(&pu));
-
-            let should_wipe = if is_target {
-                has_nonzero(file, lbs, p_start, p_len).with_context(|| {
-                    format!("inspect GPT part {} metadata on {key}", part.part_num)
-                })?
-            } else if scope.allow_unowned_pool_headers && !is_kept {
-                probe_header(file, lbs, &fdev, p_start, p_len)
-                    .with_context(|| format!("probe GPT part {} metadata on {key}", part.part_num))?
-                    .is_some_and(|(_, g)| g == Some(scope.array_guid))
-            } else {
-                false
-            };
-
-            if should_wipe {
-                let slice = fdev.slice(p_start, p_len).with_context(|| {
-                    format!("slice GPT part {} metadata on {key}", part.part_num)
-                })?;
-                smol::block_on(zero_ab_header_pages(&slice, &zero_page)).with_context(|| {
-                    format!("zero GPT part {} metadata on {key}", part.part_num)
-                })?;
+            if maybe_wipe_slice(
+                &format!("GPT part {}", part.part_num),
+                part.part_uuid_typed(),
+                p_start,
+                p_len,
+                slot_b_off,
+            )? {
                 wiped = true;
             }
         }
         return Ok(wiped);
     }
 
-    // Non-GPT backing: kernel partition leaf or raw container file.
     if backing.is_partition() {
         let Some(id) = lookup_kernel_partition_for_dev(backing.dev_num()) else {
             return Ok(false);
         };
-        let is_meta_or_intent = guid_eq(&id.gpt_type_guid, FERRAID_META_TYPE_GUID)
-            || guid_eq(&id.gpt_type_guid, FERRAID_INTENT_TYPE_GUID);
-        if !is_meta_or_intent {
-            return Ok(false);
-        }
-        let should_wipe = if scope.target_part_uuids.contains(&id.part_uuid) {
-            has_nonzero(file, lbs, 0, len)
-                .with_context(|| format!("inspect partition metadata on {key}"))?
-        } else if scope.allow_unowned_pool_headers && !scope.keep_part_uuids.contains(&id.part_uuid)
-        {
-            probe_header(file, lbs, &fdev, 0, len)
-                .with_context(|| format!("probe partition metadata on {key}"))?
-                .is_some_and(|(_, g)| g == Some(scope.array_guid))
+        let slot_b_off = if guid_eq(&id.gpt_type_guid, FERRAID_META_TYPE_GUID) {
+            CONFIG_SLOT_BYTES
+        } else if guid_eq(&id.gpt_type_guid, FERRAID_INTENT_TYPE_GUID) {
+            PAGE_SIZE as u64
         } else {
-            false
+            return Ok(false);
         };
-        if should_wipe {
-            smol::block_on(zero_ab_header_pages(&fdev, &zero_page))
-                .with_context(|| format!("zero partition metadata on {key}"))?;
-            wiped = true;
-        }
-        return Ok(wiped);
+        return maybe_wipe_slice("partition", Some(id.part_uuid), 0, len, slot_b_off);
     }
 
     if probe_header(file, lbs, &fdev, 0, len)

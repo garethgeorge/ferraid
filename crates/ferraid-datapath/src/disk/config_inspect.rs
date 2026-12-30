@@ -1,14 +1,13 @@
-//! Lockless read-only resolution and inspection of A/B [`ferraid_core::format::config_page::ConfigPage`] replicas
-//! across equal host `config.img` directories, raw partitions, and auto-sliced
-//! GPT Partition 2 containers.
+//! Lockless read-only resolution and inspection of A/B
+//! [`ferraid_core::format::config_page::DecodedConfigPage`] replicas across equal
+//! host `config.img` directories, raw partitions, and auto-sliced GPT Partition 2
+//! containers.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use ferraid_core::format::config_page::{
-    CONFIG_MIN_BYTES, ConfigInspectReport, inspect_config_device,
-};
+use ferraid_core::format::config_page::{ConfigInspectReport, inspect_config_device};
 use ferraid_core::meta::Guid;
 use serde::Serialize;
 
@@ -18,7 +17,7 @@ use crate::disk::host_config::{CONFIG_IMG_FILENAME, find_raw_host_config_imgs, h
 use crate::disk::probe::{ScanConfig, probe_one_path};
 use crate::disk::select::{PoolSelectError, SelectPoolOptions, select_pool};
 
-/// Kind of 8 KiB A/B `ConfigPage` backing container discovered for inspection.
+/// Kind of `1 MiB` (`512 KiB` A/B slot) config container discovered for inspection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfigReplicaKind {
@@ -69,13 +68,12 @@ fn is_path_shaped(target: &str) -> bool {
         || target == CONFIG_IMG_FILENAME
 }
 
-fn classify_direct_replica_kind(path: &Path, is_block: bool, len_bytes: u64) -> ConfigReplicaKind {
+fn classify_direct_replica_kind(path: &Path, is_block: bool) -> ConfigReplicaKind {
     let is_cfg_img = !is_block
-        && (path
+        && path
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|n| n == CONFIG_IMG_FILENAME)
-            || len_bytes == CONFIG_MIN_BYTES);
+            .is_some_and(|n| n == CONFIG_IMG_FILENAME);
     if is_cfg_img {
         ConfigReplicaKind::ConfigImg
     } else {
@@ -99,7 +97,7 @@ fn resolve_direct_path(path: &Path) -> Result<Vec<ConfigReplicaLocation>> {
     // Reuse `probe_one_path` so whole-disk GPT slicing, regular files, and
     // kernel partition nodes share a single lockless probing implementation.
     let Some(disk) = probe_one_path(path, false)? else {
-        let kind = classify_direct_replica_kind(path, false, 0);
+        let kind = classify_direct_replica_kind(path, false);
         return Ok(vec![ConfigReplicaLocation {
             path: path.to_path_buf(),
             kind,
@@ -132,7 +130,7 @@ fn resolve_direct_path(path: &Path) -> Result<Vec<ConfigReplicaLocation>> {
     }
 
     // Otherwise treat directly as raw `config.img` or a kernel Partition 2 block node.
-    let kind = classify_direct_replica_kind(path, disk.is_block, disk.dev_len_bytes);
+    let kind = classify_direct_replica_kind(path, disk.is_block);
     Ok(vec![ConfigReplicaLocation {
         path: path.to_path_buf(),
         kind,
@@ -285,14 +283,14 @@ mod tests {
 
     use ferraid_core::config_store::{ConfigMirror, ReplicaId};
     use ferraid_core::file_dev::FileDev;
-    use ferraid_core::format::config_page::SlotInspectStatus;
+    use ferraid_core::format::config_page::{CONFIG_MIN_BYTES, SlotInspectStatus};
     use ferraid_core::meta::{
         ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, MemberMeta,
         MemberState, PoolGuid, PoolName,
     };
     use ferraid_core::parity::{DataSlot, ParityKind};
 
-    use crate::disk::host_config::{CONFIG_IMG_BYTES, create_or_ensure_config_img};
+    use crate::disk::host_config::create_or_ensure_config_img;
     use crate::test_support::tempdir;
 
     fn guid(seed: u8) -> Guid {
@@ -371,7 +369,7 @@ mod tests {
         ]);
         let cfg = host_config_path(&pools_base.join(pool_guid.to_hex()));
         create_or_ensure_config_img(&cfg).unwrap();
-        fs::write(&cfg, vec![0xAAu8; CONFIG_IMG_BYTES as usize]).unwrap();
+        fs::write(&cfg, vec![0xAAu8; CONFIG_MIN_BYTES as usize]).unwrap();
 
         let locs =
             resolve_config_replica_locations("cafebabe", &ScanConfig::empty(), Some(&pools_base))
@@ -383,8 +381,8 @@ mod tests {
 
         let rep = inspect_config_location(&locs[0]).unwrap();
         assert_eq!(rep.active_slot, None);
-        assert!(matches!(rep.slots[0], SlotInspectStatus::ChecksumMismatch));
-        assert!(matches!(rep.slots[1], SlotInspectStatus::ChecksumMismatch));
+        assert!(matches!(rep.slots[0], SlotInspectStatus::Invalid { .. }));
+        assert!(matches!(rep.slots[1], SlotInspectStatus::Invalid { .. }));
     }
 
     #[test]
@@ -433,23 +431,19 @@ mod tests {
         assert!(is_path_shaped("config.img"));
 
         assert_eq!(
-            classify_direct_replica_kind(Path::new("/dev/sdb2"), true, CONFIG_MIN_BYTES),
+            classify_direct_replica_kind(Path::new("/dev/sdb2"), true),
             ConfigReplicaKind::PartitionOrRaw
         );
         assert_eq!(
-            classify_direct_replica_kind(Path::new("/dev/config.img"), true, CONFIG_MIN_BYTES),
+            classify_direct_replica_kind(Path::new("/dev/config.img"), true),
             ConfigReplicaKind::PartitionOrRaw
         );
         assert_eq!(
-            classify_direct_replica_kind(Path::new("/tmp/config.img"), false, 65536),
+            classify_direct_replica_kind(Path::new("/tmp/config.img"), false),
             ConfigReplicaKind::ConfigImg
         );
         assert_eq!(
-            classify_direct_replica_kind(Path::new("/tmp/raw.bin"), false, CONFIG_MIN_BYTES),
-            ConfigReplicaKind::ConfigImg
-        );
-        assert_eq!(
-            classify_direct_replica_kind(Path::new("/tmp/raw.bin"), false, 65536),
+            classify_direct_replica_kind(Path::new("/tmp/raw.bin"), false),
             ConfigReplicaKind::PartitionOrRaw
         );
 

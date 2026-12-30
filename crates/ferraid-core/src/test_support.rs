@@ -8,7 +8,6 @@ use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use crate::blockdev::{AlignedBuf, BlockDev, DevError, DevResult};
-use crate::format::sealed::PAGE_SIZE;
 
 /// Drive a `ferraid-core` future to completion in unit tests.
 pub(crate) fn block_on<F: Future>(fut: F) -> F::Output {
@@ -49,11 +48,6 @@ impl MemDev {
             fail_write: Rc::new(Cell::new(None)),
             fail_flush: Rc::new(Cell::new(None)),
         }
-    }
-
-    /// Create a device covering `pages * PAGE_SIZE` bytes (512-byte aligned).
-    pub fn with_pages(pages: usize) -> Self {
-        Self::new(pages * PAGE_SIZE)
     }
 
     pub fn set_fail_write(&self, err: Option<DevError>) {

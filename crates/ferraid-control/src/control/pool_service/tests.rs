@@ -2371,22 +2371,24 @@ fn discover_local_pools_tracks_rebuild_pending_only_for_matching_failed_member()
     let p0_part = mirror.current().members[1].part_uuid;
 
     let rpath = checkpoints_path(&host_dir, &guid.to_hex());
-    let mk_state = |array_guid: PoolGuid, member_role: MemberRole, old_part_uuid| TaskCheckpoints {
-        array_guid,
-        entries: vec![TaskCheckpoint {
-            task_kind: match member_role {
-                MemberRole::Data => TaskKind::RebuildData,
-                MemberRole::Parity => TaskKind::RebuildParity,
+    let mk_state = |array_guid: PoolGuid, member_role: MemberRole, old_part_uuid| {
+        TaskCheckpoints::single(
+            array_guid,
+            TaskCheckpoint {
+                task_kind: match member_role {
+                    MemberRole::Data => TaskKind::RebuildData,
+                    MemberRole::Parity => TaskKind::RebuildParity,
+                },
+                clean_pause: false,
+                phase: 0,
+                old_part_uuid,
+                new_part_uuid: old_part_uuid,
+                new_meta_part_uuid: None,
+                new_intent_part_uuid: None,
+                cursor_bytes: 0,
+                parity_epoch: 0,
             },
-            clean_pause: false,
-            phase: 0,
-            old_part_uuid,
-            new_part_uuid: old_part_uuid,
-            new_meta_part_uuid: None,
-            new_intent_part_uuid: None,
-            cursor_bytes: 0,
-            parity_epoch: 0,
-        }],
+        )
     };
 
     // 1. TaskCheckpoints matching an Ok member -> rebuild_pending == false.

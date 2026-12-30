@@ -34,9 +34,10 @@ the payload partition.
   `<intent_dir>/<pool_guid>/intent_<member_id>.img` — so an unclean crash
   recomputes parity only for regions that had writes in flight.
 - **Replicated A/B config metadata.** Pool membership and layout live in
-  A/B `SealedPage` (XXH3-128) configuration pages written via 1-phase monotonic
-  commit across GPT Partition 2 (`FERRAID_META_TYPE_GUID`) and the host config
-  file (`<dir>/<pool_guid>/config.img`, default `/var/lib/ferraid/pools`,
+  A/B v2 `SealedFrame` (CBOR + XXH3-128, `512 KiB` slots) configuration containers
+  written via 1-phase monotonic commit across GPT Partition 2
+  (`FERRAID_META_TYPE_GUID`) and the host config file
+  (`<dir>/<pool_guid>/config.img`, default `/var/lib/ferraid/pools`,
   overridable via `--host-config-dir`), controlled by `ConfigPlacement`
   (`OnDisk` by default, or `Host` via `--host-only-config`).
 - **Crash recovery & resumable background tasks.** Workers recover dirty
@@ -560,7 +561,7 @@ ferraid/
 ├── packaging/            # bundle.sh, systemd units/timers, udev rule, tmpfiles.d & sysusers.d
 └── crates/
     ├── ferraid-parity/   # safe GF(2^8) P/Q/R positional parity codec + ISA-L oracle & prop_* tests
-    ├── ferraid-core/     # pure async RAID engine, SealedPage, ConfigMirror, IntentLog, sync/, test_seed
+    ├── ferraid-core/     # pure async RAID engine, SealedFrame/AbSlot, ConfigMirror, IntentLog, sync/, test_seed
     ├── ferraid-proto/    # wire RPC protocol, ActionPlan, StatusInfo, telemetry histograms + prop_* tests
     ├── ferraid-datapath/ # ublk, io_uring, GPT, ExclusiveBacking, assembly, planner, coordinator
     ├── ferraid-control/  # PoolService, Unix IPC server/client, systemd, pool create/admin, sim_pool_lifecycle

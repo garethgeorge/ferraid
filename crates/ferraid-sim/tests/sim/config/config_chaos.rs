@@ -24,7 +24,7 @@ use ferraid_core::config_store::{
     ConfigMirror, ConfigStoreError, ConfigUpdateOutcome, FailedReplica, ReplicaId, read_best,
     read_best_with_slot,
 };
-use ferraid_core::format::sealed::PAGE_SIZE;
+use ferraid_core::format::config_page::{CONFIG_MIN_BYTES, CONFIG_SLOT_BYTES};
 use ferraid_core::meta::{
     ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Guid, MemberMeta,
     MemberRole, MemberRoleSpec, MemberState, PoolGuid, PoolName,
@@ -37,9 +37,8 @@ use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, sim_test_seed, subst
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
 
-const PAGE: u64 = PAGE_SIZE as u64;
-/// Unified 2-page (`8 KiB`) A/B config device length.
-const DISK_LEN: u64 = 2 * PAGE;
+/// Unified v2 contiguous A/B config device length (`1 MiB`).
+const DISK_LEN: u64 = CONFIG_MIN_BYTES;
 
 fn make_guid(tag: u8, idx: u8, salt: u64) -> Guid {
     make_guid_with_mul(tag, idx, salt, 31)
@@ -743,8 +742,8 @@ fn skipped_seqnos_and_torn_slot_writes_preserve_sole_live_slot() {
                         other => panic!("unexpected seqno {other}"),
                     }
 
-                    let slot1_start = PAGE as usize;
-                    let slot1_end = (2 * PAGE) as usize;
+                    let slot1_start = CONFIG_SLOT_BYTES as usize;
+                    let slot1_end = CONFIG_MIN_BYTES as usize;
                     let after_snap = devs[di].durable_snapshot();
                     assert_eq!(
                         &after_snap[slot1_start..slot1_end],

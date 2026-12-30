@@ -310,7 +310,8 @@ fn classify_cause(
             ConfigStoreError::NoValidConfig => RpcErrorCode::NotFound,
             ConfigStoreError::Diverged { .. }
             | ConfigStoreError::LineageDiverged { .. }
-            | ConfigStoreError::CounterOverflow => RpcErrorCode::InvalidState,
+            | ConfigStoreError::CounterOverflow
+            | ConfigStoreError::ReplicaTooSmall { .. } => RpcErrorCode::InvalidState,
         };
         return Some((rpc_code, None, None));
     }
@@ -900,6 +901,16 @@ mod tests {
         );
         assert_eq!(
             classify_error_code(&ConfigStoreError::CounterOverflow.into()),
+            RpcErrorCode::InvalidState
+        );
+        assert_eq!(
+            classify_error_code(
+                &ConfigStoreError::ReplicaTooSmall {
+                    required: 1 << 20,
+                    available: 8192,
+                }
+                .into()
+            ),
             RpcErrorCode::InvalidState
         );
 

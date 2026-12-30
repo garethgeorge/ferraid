@@ -353,40 +353,36 @@ impl<'a> OfflineOp for ImportPoolOp<'a> {
             replica_inputs.push((slice, ReplicaId::Disk(meta_pu)));
         }
 
-        let mut preopened_intents: Vec<(ferraid_core::intent::IntentParams, FileDev)> = Vec::new();
-        let hdev = staging.stage_config_img(&cfg_path)?;
-        replica_inputs.push((hdev, ReplicaId::Host(0)));
-
-        let mut mirror = smol::block_on(ConfigMirror::read_agree(
-            replica_inputs,
+        // Verify disk consensus and preview plan BEFORE staging or scrubbing host
+        // `config.img`, so an aborted or stale-plan import never destroys forensic
+        // state on a pre-existing `LocalCorrupt` host file.
+        let disk_mirror = smol::block_on(ConfigMirror::read_agree(
+            replica_inputs.clone(),
             Some(&sel.pool_guid),
         ))
         .with_context(|| format!("assemble config for import of '{pool}'"))?;
 
-        let agreed = mirror.current();
+        let agreed = disk_mirror.current();
         let (live_plan, parity_cover) = plan_import(
             self,
             &sel,
             &agreed,
-            mirror.seqno(),
+            disk_mirror.seqno(),
             locality,
             &replica_inspected,
         )?;
         verify_expected_plan(expected, &live_plan, &self.confirm_flags())?;
 
-        let active_meta_uuids: BTreeSet<MetaPartUuid> = agreed
-            .members
-            .iter()
-            .filter(|m| m.state == MemberState::Ok)
-            .filter_map(|m| m.meta_part_uuid)
-            .collect();
-        mirror.retain_replicas_by_id(|id| match id {
-            ReplicaId::Disk(meta_uuid) => active_meta_uuids.contains(&meta_uuid),
-            ReplicaId::Host(_) => true,
-        });
+        if !self.assume_clean {
+            agreed
+                .clone()
+                .bump_all_parity_epochs()
+                .context("commit imported pool config")?;
+        }
 
-        // Pre-stage and lock `assume_clean` host intent files BEFORE `try_update` so an
-        // unwritable intent dir rolls back host `config.img` and leaves the pool `Foreign`.
+        // Pre-stage and lock `assume_clean` host intent files BEFORE touching host
+        // `config.img` or committing so an unwritable intent dir leaves the pool untouched.
+        let mut preopened_intents: Vec<(ferraid_core::intent::IntentParams, FileDev)> = Vec::new();
         if self.assume_clean {
             let pool_id = agreed.array_guid.to_hex();
             for m in agreed.members_of(MemberRole::Parity) {
@@ -406,13 +402,35 @@ impl<'a> OfflineOp for ImportPoolOp<'a> {
             }
         }
 
-        if !self.assume_clean {
-            agreed
-                .clone()
-                .bump_all_parity_epochs()
-                .context("commit imported pool config")?;
+        let active_meta_uuids: BTreeSet<MetaPartUuid> = agreed
+            .members
+            .iter()
+            .filter(|m| m.state == MemberState::Ok)
+            .filter_map(|m| m.meta_part_uuid)
+            .collect();
+        replica_inputs.retain(|(_, id)| match id {
+            ReplicaId::Disk(meta_uuid) => active_meta_uuids.contains(meta_uuid),
+            ReplicaId::Host(_) => true,
+        });
+
+        let hdev = staging.stage_config_img(&cfg_path)?;
+        if locality == PoolLocality::LocalCorrupt {
+            let zero_page =
+                ferraid_core::blockdev::AlignedBuf::new(ferraid_core::format::sealed::PAGE_SIZE);
+            smol::block_on(
+                ferraid_datapath::disk::member_format::zero_config_ab_headers(&hdev, &zero_page),
+            )
+            .with_context(|| format!("scrub corrupt host config {}", cfg_path.display()))?;
         }
-        // Scrub both A/B slots of any blank, corrupt, or wrong-GUID host `config.img`
+        replica_inputs.push((hdev, ReplicaId::Host(0)));
+
+        let mut mirror = smol::block_on(ConfigMirror::read_agree(
+            replica_inputs,
+            Some(&sel.pool_guid),
+        ))
+        .with_context(|| format!("assemble config for import of '{pool}'"))?;
+
+        // Populate both A/B slots of the newly staged or scrubbed host `config.img`
         // replica before advancing `seqno` via `try_update`.
         smol::block_on(mirror.roll_forward()).context("sync imported config replicas")?;
 

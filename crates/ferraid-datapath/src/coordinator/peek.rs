@@ -56,7 +56,7 @@ pub struct CoreSnapshot {
     /// handles, aligned with `status.config_seqno`.
     pub vdevs: Vec<AttachedVdevBinding>,
     pub user_recovery_unavailable: bool,
-    /// Last completed `scrub` or `verify` summary (loaded from `last_sweep.json`
+    /// Last completed `scrub` or `verify` summary (loaded from `checkpoints.state`
     /// at boot and updated on sweep completion).
     pub last_sweep: Option<LastSweepSummary>,
 }

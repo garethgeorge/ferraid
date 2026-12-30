@@ -1,4 +1,4 @@
-//! Host-side 8 KiB `config.img` replica helpers and unprivileged offline pool
+//! Host-side `1 MiB` `config.img` replica helpers and unprivileged offline pool
 //! config scanning in the host config directory.
 //!
 //! Layout and durability contract:
@@ -6,36 +6,30 @@
 //!   overridable by a single optional `--host-config-dir <DIR>`.
 //! - Each pool holds `<dir>/<pool_guid_hex>/config.img` (`0750 root:ferraid-mon`
 //!   dir, `0640 root:ferraid-mon` file).
-//! - `config.img` is an 8 KiB dual-slot `ConfigPage` file (`CONFIG_MIN_BYTES`),
-//!   identical in format to GPT Partition 2.
+//! - `config.img` is a `1 MiB` dual-slot (`512 KiB` A/B) config file
+//!   (`CONFIG_MIN_BYTES`), identical in format to GPT Partition 2.
 //! - Offline read-only discovery (`scan_host_configs`, `read_verified_config_img`)
 //!   opens `config.img` via `open_inspect_backing` (never `LOCK_EX`) so it works
 //!   concurrently against a running daemon.
 
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use ferraid_core::blockdev::BlockDev;
-use ferraid_core::config_store::{DecodedConfigPage, read_best};
+use ferraid_core::config_store::{DecodedConfigPage, read_best_lockless};
 use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
 use ferraid_core::meta::{Guid, PoolGuid, PoolName};
 
-use crate::disk::device::{InspectBacking, open_inspect_backing};
-use crate::disk::fs_atomic::{
-    EnsureFileResult, RegularFileSize, ensure_sized_regular_file, mon_group_gid,
-};
+use crate::disk::device::{InspectBacking, is_not_found, open_inspect_backing};
+use crate::disk::fs_atomic::{EnsureFileResult, ensure_sized_regular_file, mon_group_gid};
 use crate::disk::select::select_by_pool_selector;
 
 /// Production base directory for host-side pool config replicas.
 pub const DEFAULT_POOLS_DIR: &str = "/var/lib/ferraid/pools";
 
-/// 8 KiB dual-slot `ConfigPage` file inside a pool directory.
+/// `1 MiB` dual-slot `Config` file inside a pool directory (`CONFIG_MIN_BYTES`).
 pub const CONFIG_IMG_FILENAME: &str = "config.img";
-
-/// Exact required byte size of a host `config.img` file (`8192` = 2 x 4 KiB slots).
-pub const CONFIG_IMG_BYTES: u64 = CONFIG_MIN_BYTES;
 
 /// Environment variable overriding the `/var/lib/ferraid` base directory
 /// (`$FERRAID_VAR_DIR/pools`).
@@ -103,25 +97,17 @@ pub fn pool_intent_path(intent_dir: &Path, pool_id: &str, member_id: &str) -> Pa
 }
 
 /// Ensure the parent directory (`0750`, best-effort `ferraid-mon` group) and
-/// 8 KiB `config.img` (`0640`, best-effort `ferraid-mon` group) exist and are
-/// durably sized (`set_len(8192)` + `sync_all()` + `fsync_dir(parent)`) BEFORE
-/// opening via `FileDev` / `UringDev`.
+/// `>= 1 MiB` `config.img` (`0640`, best-effort `ferraid-mon` group) exist and
+/// are preallocated (never truncating larger existing files) BEFORE opening
+/// via `FileDev` / `UringDev`.
 pub fn create_or_ensure_config_img(path: &Path) -> Result<EnsureFileResult> {
     let _parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| anyhow::anyhow!("config.img path has no parent: {}", path.display()))?;
     let gid = mon_group_gid();
-    ensure_sized_regular_file(
-        path,
-        RegularFileSize::Exact(CONFIG_IMG_BYTES),
-        FILE_MODE,
-        DIR_MODE,
-        gid,
-        gid,
-        true,
-    )
-    .with_context(|| format!("ensure host config.img {}", path.display()))
+    ensure_sized_regular_file(path, CONFIG_MIN_BYTES, FILE_MODE, DIR_MODE, gid, gid, true)
+        .with_context(|| format!("ensure host config.img {}", path.display()))
 }
 
 /// Read and authenticate `path` as a `config.img` belonging to `expected_guid`
@@ -157,12 +143,7 @@ fn read_verified_config_img_inner(
 ) -> Option<DecodedConfigPage> {
     let dev = match open_inspect_backing(path).and_then(InspectBacking::into_file_dev) {
         Ok(d) => d,
-        Err(e)
-            if e.downcast_ref::<io::Error>()
-                .is_some_and(|ioe| ioe.kind() == io::ErrorKind::NotFound) =>
-        {
-            return None;
-        }
+        Err(e) if is_not_found(&e) => return None,
         Err(e) => {
             log::error!("failed to open host config {}: {e:#}", path.display());
             return None;
@@ -177,7 +158,7 @@ fn read_verified_config_img_inner(
         );
         return None;
     }
-    match smol::block_on(read_best(&dev, expect_guid)) {
+    match smol::block_on(read_best_lockless(&dev, expect_guid)) {
         Ok(opt) => opt,
         Err(e) => {
             log::error!("failed to decode host config {}: {e}", path.display());
@@ -466,11 +447,11 @@ mod tests {
         let file_mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(dir_mode, DIR_MODE);
         assert_eq!(file_mode, FILE_MODE);
-        assert_eq!(fs::metadata(&cfg_path).unwrap().len(), CONFIG_IMG_BYTES);
+        assert_eq!(fs::metadata(&cfg_path).unwrap().len(), CONFIG_MIN_BYTES);
 
         let reactor = UringReactor::new(16).unwrap();
         let udev = UringDev::open(&cfg_path, reactor.clone()).unwrap();
-        assert_eq!(udev.len_bytes(), CONFIG_IMG_BYTES);
+        assert_eq!(udev.len_bytes(), CONFIG_MIN_BYTES);
 
         let meta = make_meta(pool_guid, "alpha", ConfigPlacement::Host);
         let exe = std::rc::Rc::new(smol::LocalExecutor::new());
@@ -508,7 +489,7 @@ mod tests {
         let pool_guid = guid(3);
         let meta = make_meta(pool_guid, "beta", ConfigPlacement::OnDisk);
 
-        let p0_dev = FileDev::create_sized(&p0_path, 64 << 10).unwrap();
+        let p0_dev = FileDev::create_sized(&p0_path, CONFIG_MIN_BYTES).unwrap();
         let host_cfg = host_config_path(&pools_base.join(pool_guid.to_hex()));
         create_or_ensure_config_img(&host_cfg).unwrap();
         let h_dev = FileDev::open(&host_cfg, true).unwrap();
@@ -523,7 +504,7 @@ mod tests {
         ))
         .unwrap();
 
-        fs::write(&host_cfg, vec![0xDEu8; CONFIG_IMG_BYTES as usize]).unwrap();
+        fs::write(&host_cfg, vec![0xDEu8; CONFIG_MIN_BYTES as usize]).unwrap();
         assert!(read_verified_config_img(&host_cfg).is_none());
 
         let expected_guid = PoolGuid::try_from(pool_guid).unwrap();
@@ -688,7 +669,7 @@ mod tests {
         ]);
         let cfg_path = host_config_path(&dir.join(g.to_hex()));
         create_or_ensure_config_img(&cfg_path).unwrap();
-        fs::write(&cfg_path, vec![0xFFu8; CONFIG_IMG_BYTES as usize]).unwrap();
+        fs::write(&cfg_path, vec![0xFFu8; CONFIG_MIN_BYTES as usize]).unwrap();
         assert!(read_verified_config_img(&cfg_path).is_none());
 
         let found = find_raw_host_config_imgs(Some(&dir), "dead-beef");

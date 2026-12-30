@@ -6,7 +6,8 @@
 use ferraid_core::array::DiskHealth;
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
 use ferraid_core::checkpoints::{
-    ResumeDecision, TaskCheckpoint, TaskCheckpoints, TaskKind, compute_resume_plan,
+    DecodedTaskCheckpoints, ResumeDecision, TaskCheckpoint, TaskCheckpoints, TaskKind,
+    compute_resume_plan,
 };
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::meta::{
@@ -545,9 +546,17 @@ fn sim_sync_parity_checkpoints_crash_resume_and_absent_fence() {
                 parity_epoch: 0,
             },
         ],
+        last_sweep: None,
     };
-    let encoded = doc.encode_page().unwrap();
-    let decoded = TaskCheckpoints::decode_page(&encoded).unwrap();
+    let encoded = DecodedTaskCheckpoints {
+        epoch: 1,
+        state: doc.clone(),
+    }
+    .encode_slot()
+    .unwrap();
+    let decoded = DecodedTaskCheckpoints::decode_slot(encoded.as_slice(), None)
+        .unwrap()
+        .state;
     assert_eq!(decoded, doc);
 
     // Clean pause resumes directly at cursor.

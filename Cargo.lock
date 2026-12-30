@@ -868,6 +868,7 @@ name = "ferraid-core"
 version = "0.1.0"
 dependencies = [
  "bolero",
+ "ciborium",
  "criterion",
  "ferraid-core",
  "ferraid-parity",
@@ -939,6 +940,7 @@ name = "ferraid-sim"
 version = "0.1.0"
 dependencies = [
  "arbitrary",
+ "ciborium",
  "ferraid-core",
  "ferraid-proto",
  "rand",
