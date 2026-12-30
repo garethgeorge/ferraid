@@ -493,7 +493,7 @@ fn gpt_symmetric_regular_file_boot_io_restart_and_replace() {
         .handle
         .replace("parity-0".into(), p0_spare.clone())
         .unwrap();
-    let p0_rep = wait_rebuild_done(&boot2.handle);
+    let p0_rep = wait_job_kind_done(&boot2.handle, OpKind::SyncParity);
     assert_eq!(
         p0_rep.terminal,
         JobTerminalState::Succeeded,
@@ -700,7 +700,7 @@ fn degraded_rw_parity_epoch_fence_vs_read_only() {
     assert_eq!(p0_ret.health, DiskHealth::Failed);
 
     stale_return.handle.reattach("parity-0".into()).unwrap();
-    let reattach_rep = wait_rebuild_done(&stale_return.handle);
+    let reattach_rep = wait_job_kind_done(&stale_return.handle, OpKind::SyncParity);
     assert_eq!(
         reattach_rep.terminal,
         JobTerminalState::Succeeded,
@@ -934,7 +934,7 @@ fn external_boot_single_copy_warning_and_intent_degraded() {
         .handle
         .replace("parity-0".into(), p0_new.clone())
         .unwrap();
-    let rep = wait_rebuild_done(&boot2.handle);
+    let rep = wait_job_kind_done(&boot2.handle, OpKind::SyncParity);
     assert_eq!(
         rep.terminal,
         JobTerminalState::Succeeded,
@@ -1147,7 +1147,7 @@ fn checkpointed_rebuild_persists_cursor_and_resumes_on_reboot() {
     boot.handle
         .replace("parity-0".into(), p0_spare.clone())
         .unwrap();
-    let rep = wait_rebuild_done(&boot.handle);
+    let rep = wait_job_kind_done(&boot.handle, OpKind::SyncParity);
     assert_eq!(rep.terminal, JobTerminalState::Succeeded);
     let seq_after = boot.handle.status().unwrap().config_seqno;
     assert_eq!(
@@ -1204,17 +1204,17 @@ fn checkpointed_rebuild_persists_cursor_and_resumes_on_reboot() {
     );
     boot2
         .handle
-        .job_control(OpKind::Rebuild, JobAction::Pause)
+        .job_control(OpKind::SyncParity, JobAction::Pause)
         .unwrap();
     stop_unclean(boot2);
 
-    // checkpoints.state persists across shutdown while rebuild is unfinished.
+    // checkpoints.state persists across shutdown while parity sync is unfinished.
     let mid_doc = read_checkpoints(&rstate_path)
         .unwrap()
         .expect("checkpoints.state must remain present when interrupted mid-rebuild");
     assert_eq!(mid_doc.entries.len(), 1);
     let mid_st = &mid_doc.entries[0];
-    assert_eq!(mid_st.task_kind, TaskKind::RebuildParity);
+    assert_eq!(mid_st.task_kind, TaskKind::ReplaceParity);
     assert!(mid_st.clean_pause);
     assert!(
         mid_st.cursor_bytes > 0,
@@ -1223,7 +1223,7 @@ fn checkpointed_rebuild_persists_cursor_and_resumes_on_reboot() {
 
     let boot3 = spawn_with_options(opts).unwrap();
     boot3.waiter.wait().unwrap();
-    let resumed_rep = wait_rebuild_done(&boot3.handle);
+    let resumed_rep = wait_job_kind_done(&boot3.handle, OpKind::SyncParity);
     assert_eq!(
         resumed_rep.terminal,
         JobTerminalState::Succeeded,
@@ -1287,24 +1287,28 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
     gate.wait_parked(1);
 
     boot.handle
-        .job_control_rpc(OpKind::Rebuild, JobAction::Pause)
+        .job_control_rpc(OpKind::SyncParity, JobAction::Pause)
         .unwrap()
-        .expect("Pause must succeed while rebuild is parked at test gate");
+        .expect("Pause must succeed while parity replacement sync is parked at test gate");
     let st_p = boot.handle.status().unwrap();
     let op = st_p
-        .op(OpKind::Rebuild)
-        .expect("paused rebuild must remain visible in OpProgress");
+        .op(OpKind::SyncParity)
+        .expect("paused parity sync must remain visible in OpProgress");
     assert!(
         op.paused,
         "paused job must surface paused=true in OpProgress"
     );
+    assert!(
+        op.cancellable,
+        "parity replacement sync must surface cancellable=true in OpProgress"
+    );
     boot.handle
-        .job_control(OpKind::Rebuild, JobAction::Resume)
+        .job_control(OpKind::SyncParity, JobAction::Resume)
         .unwrap();
     boot.handle
-        .job_control(OpKind::Rebuild, JobAction::Cancel)
+        .job_control(OpKind::SyncParity, JobAction::Cancel)
         .unwrap();
-    let rep = wait_rebuild_done(&boot.handle);
+    let rep = wait_job_kind_done(&boot.handle, OpKind::SyncParity);
     assert_eq!(
         rep.terminal,
         JobTerminalState::Cancelled,
@@ -1387,7 +1391,7 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
             &TaskCheckpoints::single(
                 ferraid_core::meta::PoolGuid::try_new(fx.array_guid).unwrap(),
                 TaskCheckpoint {
-                    task_kind: TaskKind::RebuildParity,
+                    task_kind: TaskKind::ReplaceParity,
                     clean_pause: true,
                     phase: 0,
                     old_part_uuid: p0_m.part_uuid,
@@ -1408,7 +1412,7 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
     resume_opts.rebuild_checkpoint_bytes = Some(1 << 20);
     let boot_res = spawn_with_options(resume_opts).unwrap();
     boot_res.waiter.wait().unwrap();
-    let rep = wait_rebuild_done(&boot_res.handle);
+    let rep = wait_job_kind_done(&boot_res.handle, OpKind::SyncParity);
     assert_eq!(
         rep.terminal,
         JobTerminalState::Succeeded,
@@ -1496,7 +1500,7 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
             &TaskCheckpoints::single(
                 ferraid_core::meta::PoolGuid::try_new(fx_ep.array_guid).unwrap(),
                 TaskCheckpoint {
-                    task_kind: TaskKind::RebuildParity,
+                    task_kind: TaskKind::ReplaceParity,
                     clean_pause: true,
                     phase: 0,
                     old_part_uuid: p0_m.part_uuid,
@@ -1513,7 +1517,7 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
     let boot_ep_res = spawn_with_options(ep_opts).unwrap();
     boot_ep_res.waiter.wait().unwrap();
     assert_eq!(
-        wait_rebuild_done(&boot_ep_res.handle).terminal,
+        wait_job_kind_done(&boot_ep_res.handle, OpKind::SyncParity).terminal,
         JobTerminalState::Succeeded
     );
     boot_ep_res.handle.fail("data-0".into()).unwrap();
@@ -1793,7 +1797,7 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
         &TaskCheckpoints::single(
             ferraid_core::meta::PoolGuid::try_new(array_guid).unwrap(),
             TaskCheckpoint {
-                task_kind: TaskKind::RebuildParity,
+                task_kind: TaskKind::ReplaceParity,
                 clean_pause: false,
                 phase: 0,
                 old_part_uuid: p0_m.part_uuid,
@@ -1810,7 +1814,7 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
     let boot2 = spawn_with_options(opts).unwrap();
     boot2.waiter.wait().unwrap();
     assert_eq!(
-        wait_rebuild_done(&boot2.handle).terminal,
+        wait_job_kind_done(&boot2.handle, OpKind::SyncParity).terminal,
         JobTerminalState::Succeeded
     );
     // Fail BOTH data-0 AND parity-1 so only parity-0 remains to reconstruct data-0 region 0!
@@ -1971,7 +1975,7 @@ fn fail_then_immediate_reattach_holds_flock_from_open() {
 
     boot.handle.reattach("parity-0".into()).unwrap();
     assert_flock_held(&fx.p0, "reattaching p0 from open");
-    let rep_p0 = wait_rebuild_done(&boot.handle);
+    let rep_p0 = wait_job_kind_done(&boot.handle, OpKind::SyncParity);
     assert_eq!(
         rep_p0.terminal,
         JobTerminalState::Succeeded,
@@ -2059,7 +2063,10 @@ fn cancel_rebuild_then_immediate_reattach_holds_flock_from_open() {
     let boot = spawn_with_options(opts).unwrap();
     boot.waiter.wait().unwrap();
 
-    for (name, path) in [("data-0", &fx.d0), ("parity-0", &fx.p0)] {
+    for (name, path, op_kind) in [
+        ("data-0", &fx.d0, OpKind::Rebuild),
+        ("parity-0", &fx.p0, OpKind::SyncParity),
+    ] {
         gate.hold();
         boot.handle.fail(name.into()).unwrap();
         assert_flock_released(path, &format!("failed {name}"));
@@ -2067,10 +2074,8 @@ fn cancel_rebuild_then_immediate_reattach_holds_flock_from_open() {
         boot.handle.reattach(name.into()).unwrap();
         assert_flock_held(path, &format!("initial reattach {name}"));
 
-        boot.handle
-            .job_control(OpKind::Rebuild, JobAction::Cancel)
-            .unwrap();
-        let cancelled = wait_rebuild_done(&boot.handle);
+        boot.handle.job_control(op_kind, JobAction::Cancel).unwrap();
+        let cancelled = wait_job_kind_done(&boot.handle, op_kind);
         assert_eq!(
             cancelled.terminal,
             JobTerminalState::Cancelled,
@@ -2091,7 +2096,7 @@ fn cancel_rebuild_then_immediate_reattach_holds_flock_from_open() {
         gate.release();
         boot.handle.reattach(name.into()).unwrap();
         assert_flock_held(path, &format!("reattached {name} after cancel"));
-        let done = wait_rebuild_done(&boot.handle);
+        let done = wait_job_kind_done(&boot.handle, op_kind);
         assert_eq!(
             done.terminal,
             JobTerminalState::Succeeded,
@@ -2280,9 +2285,9 @@ fn online_disk_replace_force_overwrites_foreign_xfs_and_gpt_while_unforced_fails
     assert!(matches!(
         exec_gpt,
         ExecuteOutcome::Accepted { job }
-            if job.kind == OpKind::Rebuild && job.boot_id == boot.boot_id && job.job_id >= 1
+            if job.kind == OpKind::SyncParity && job.boot_id == boot.boot_id && job.job_id >= 1
     ));
-    let rep_gpt = wait_rebuild_done(&boot.handle);
+    let rep_gpt = wait_job_kind_done(&boot.handle, OpKind::SyncParity);
     assert_eq!(
         rep_gpt.terminal,
         JobTerminalState::Succeeded,
@@ -4933,7 +4938,7 @@ fn boot_with_resumable_rebuild_and_syncing_parity_completes_both_and_promotes_al
         .unwrap()
         .expect("interrupted RebuildParity must persist in checkpoints.state");
     assert_eq!(mid_doc.entries.len(), 1);
-    assert_eq!(mid_doc.entries[0].task_kind, TaskKind::RebuildParity);
+    assert_eq!(mid_doc.entries[0].task_kind, TaskKind::ReplaceParity);
 
     // 2. While offline, add a 3rd parity disk R (`parity-2`) as `MemberState::Syncing`
     //    with blank zeroed P2 and poisoned payload (leaving `parity-0` Failed with

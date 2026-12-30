@@ -6,12 +6,12 @@
 //! between.
 //!
 //! Per-operation metrics stay owned where they are produced: the core's
-//! report structs ([`RebuildReport`], [`RecoveryReport`], [`ScrubReport`],
-//! [`VerifyReport`]) are embedded whole in [`JobOutcome`] and
-//! [`LiveJobSnapshot`] here — the daemon adds only the facts the core
-//! cannot know (wall-clock `duration_ms` / `elapsed_ms` / `finished_at_unix_ms`,
-//! sliding-window rate, pause/cancel flags, orchestration `error`, and for
-//! rebuild the config-side member identity).
+//! report structs ([`DataRebuildReport`], [`ParitySyncReport`],
+//! [`RecoveryReport`], [`ScrubReport`], [`VerifyReport`]) are embedded whole
+//! in [`JobOutcome`] and [`LiveJobSnapshot`] here — the daemon adds only the
+//! facts the core cannot know (wall-clock `duration_ms` / `elapsed_ms` /
+//! `finished_at_unix_ms`, sliding-window rate, pause/cancel flags,
+//! orchestration `error`, and for replacement the config-side member identity).
 //!
 //! Strictly pure (zero wall clock, zero `std::fs`, zero `spawn`, zero
 //! `dyn Trait`).
@@ -26,7 +26,8 @@ pub use crate::telemetry::{
 pub use ferraid_core::array::status::{JobTerminalState, LastSweepSummary};
 use ferraid_core::array::status::{OpKind, OpUnit, Progress};
 use ferraid_core::array::{
-    ArrayStats, ClearReport, DiskHealth, RebuildReport, RecoveryReport, ScrubReport, VerifyReport,
+    ArrayStats, ClearReport, DataRebuildReport, DiskHealth, ParitySyncReport, RecoveryReport,
+    ScrubReport, VerifyReport,
 };
 use ferraid_core::disk::DiskMetrics;
 use ferraid_core::disk_ref::DiskRef;
@@ -54,18 +55,27 @@ impl ArrayState {
     }
 
     /// The ONE derivation of the array-level word: resyncing wins (nothing
-    /// else runs until the boot dirty-region resync finishes), then any failed
-    /// member reads degraded, then any rebuilding member, else healthy.
-    /// Newly added `Syncing` parity and `Clearing` data disks keep the array
-    /// `Healthy` because existing redundancy is untouched.
-    pub fn derive(resyncing: bool, member_health: impl IntoIterator<Item = DiskHealth>) -> Self {
+    /// else runs until the boot dirty-region resync finishes), then any failed,
+    /// absent, or replacing-parity member (`DiskHealth::Syncing` with
+    /// `state != MemberState::Syncing`) reads degraded, then any rebuilding
+    /// data member reads rebuilding, else healthy.
+    /// Newly added `Syncing` parity (`(MemberState::Syncing, DiskHealth::Syncing)`)
+    /// and `Clearing` data disks keep the array `Healthy` because existing
+    /// redundancy is untouched.
+    pub fn derive(
+        resyncing: bool,
+        members: impl IntoIterator<Item = (MemberState, DiskHealth)>,
+    ) -> Self {
         if resyncing {
             return ArrayState::Resyncing;
         }
         let mut state = ArrayState::Healthy;
-        for h in member_health {
-            match h {
+        for (cfg_state, health) in members {
+            match health {
                 DiskHealth::Failed | DiskHealth::Absent => return ArrayState::Degraded,
+                DiskHealth::Syncing if cfg_state != MemberState::Syncing => {
+                    return ArrayState::Degraded;
+                }
                 DiskHealth::Rebuilding => state = ArrayState::Rebuilding,
                 DiskHealth::Healthy
                 | DiskHealth::Syncing
@@ -447,8 +457,8 @@ impl Serialize for MemberStatus {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LiveJobSnapshot {
     Resync(RecoveryReport),
-    Rebuild(RebuildReport),
-    SyncParity(RebuildReport),
+    Rebuild(DataRebuildReport),
+    SyncParity(ParitySyncReport),
     Clear(ClearReport),
     Scrub(ScrubReport),
     Verify(VerifyReport),
@@ -471,7 +481,8 @@ impl LiveJobSnapshot {
     pub fn progress(&self) -> Progress {
         match self {
             LiveJobSnapshot::Resync(r) => r.progress,
-            LiveJobSnapshot::Rebuild(r) | LiveJobSnapshot::SyncParity(r) => r.progress,
+            LiveJobSnapshot::Rebuild(r) => r.progress,
+            LiveJobSnapshot::SyncParity(r) => r.progress,
             LiveJobSnapshot::Clear(r) => r.progress,
             LiveJobSnapshot::Scrub(r) => r.progress,
             LiveJobSnapshot::Verify(r) => r.progress,
@@ -530,10 +541,11 @@ impl LiveJobSnapshot {
         }
     }
 
-    /// Live survivor read-error count (rebuild and parity sync).
+    /// Live survivor read-error count (data rebuild and parity sync).
     pub fn read_errors(&self) -> Option<u64> {
         match self {
-            LiveJobSnapshot::Rebuild(r) | LiveJobSnapshot::SyncParity(r) => Some(r.read_errors),
+            LiveJobSnapshot::Rebuild(r) => Some(r.read_errors),
+            LiveJobSnapshot::SyncParity(r) => Some(r.read_errors),
             _ => None,
         }
     }
@@ -696,11 +708,15 @@ pub enum JobOutcome {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         guid: Option<Guid>,
         dev_path: String,
-        report: RebuildReport,
+        report: DataRebuildReport,
     },
     SyncParity {
         disks: String,
-        report: RebuildReport,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guid: Option<Guid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dev_path: Option<String>,
+        report: ParitySyncReport,
     },
     Clear {
         disks: String,
@@ -809,14 +825,16 @@ impl CompletedJob {
 
     /// True if this completed job warrants operator attention (exit code 2):
     /// hard failure, cancellation or shutdown interruption, verify mismatches,
-    /// rebuild/parity-sync read errors, clear failures, or unrecoverable resync bytes.
+    /// rebuild/parity-sync read errors or failed disks, clear failures, or
+    /// unrecoverable resync bytes.
     pub fn is_attention_worthy(&self) -> bool {
         self.is_failed()
             || self.is_aborted()
             || match &self.outcome {
                 JobOutcome::Verify { report } => report.mismatched_bytes > 0,
-                JobOutcome::Rebuild { report, .. } | JobOutcome::SyncParity { report, .. } => {
-                    report.read_errors > 0
+                JobOutcome::Rebuild { report, .. } => report.read_errors > 0,
+                JobOutcome::SyncParity { report, .. } => {
+                    report.read_errors > 0 || report.failed_disks > 0
                 }
                 JobOutcome::Clear { report, .. } => report.failed_disks > 0,
                 JobOutcome::Resync { report } => report.unrecoverable_bytes > 0,
@@ -827,9 +845,8 @@ impl CompletedJob {
     /// Bytes reconstructed onto the target device(s) (`Rebuild` or `SyncParity`).
     pub fn bytes_rebuilt(&self) -> Option<u64> {
         match &self.outcome {
-            JobOutcome::Rebuild { report, .. } | JobOutcome::SyncParity { report, .. } => {
-                Some(report.progress.cursor)
-            }
+            JobOutcome::Rebuild { report, .. } => Some(report.progress.cursor),
+            JobOutcome::SyncParity { report, .. } => Some(report.progress.cursor),
             _ => None,
         }
     }
@@ -855,11 +872,16 @@ impl CompletedJob {
         }
     }
 
-    pub fn rebuild_report(&self) -> Option<&RebuildReport> {
+    pub fn data_rebuild_report(&self) -> Option<&DataRebuildReport> {
         match &self.outcome {
-            JobOutcome::Rebuild { report, .. } | JobOutcome::SyncParity { report, .. } => {
-                Some(report)
-            }
+            JobOutcome::Rebuild { report, .. } => Some(report),
+            _ => None,
+        }
+    }
+
+    pub fn parity_sync_report(&self) -> Option<&ParitySyncReport> {
+        match &self.outcome {
+            JobOutcome::SyncParity { report, .. } => Some(report),
             _ => None,
         }
     }
@@ -1232,7 +1254,7 @@ mod tests {
                 disk: "d1".into(),
                 guid: None,
                 dev_path: "/dev/sde".into(),
-                report: RebuildReport {
+                report: DataRebuildReport {
                     target: DiskRef::Data(1),
                     progress: Progress {
                         kind: OpKind::Rebuild,
@@ -1787,20 +1809,67 @@ mod tests {
 
     #[test]
     fn array_state_derive_keeps_syncing_healthy_and_resync_byte_progress_uses_exact_totals() {
+        // Newly added parity (`MemberState::Syncing`, `DiskHealth::Syncing`) keeps array Healthy.
         assert_eq!(
-            ArrayState::derive(false, [DiskHealth::Healthy, DiskHealth::Syncing]),
+            ArrayState::derive(
+                false,
+                [
+                    (MemberState::Ok, DiskHealth::Healthy),
+                    (MemberState::Syncing, DiskHealth::Syncing),
+                ]
+            ),
             ArrayState::Healthy
         );
+        // Replaced parity (`MemberState::Failed` or `MemberState::Ok` + `DiskHealth::Syncing`)
+        // keeps array Degraded until sync finishes and promotes.
         assert_eq!(
-            ArrayState::derive(false, [DiskHealth::Failed, DiskHealth::Syncing]),
+            ArrayState::derive(
+                false,
+                [
+                    (MemberState::Ok, DiskHealth::Healthy),
+                    (MemberState::Failed, DiskHealth::Syncing),
+                ]
+            ),
             ArrayState::Degraded
         );
         assert_eq!(
-            ArrayState::derive(false, [DiskHealth::Rebuilding, DiskHealth::Syncing]),
+            ArrayState::derive(
+                false,
+                [
+                    (MemberState::Ok, DiskHealth::Healthy),
+                    (MemberState::Ok, DiskHealth::Syncing),
+                ]
+            ),
+            ArrayState::Degraded
+        );
+        assert_eq!(
+            ArrayState::derive(
+                false,
+                [
+                    (MemberState::Failed, DiskHealth::Failed),
+                    (MemberState::Syncing, DiskHealth::Syncing),
+                ]
+            ),
+            ArrayState::Degraded
+        );
+        assert_eq!(
+            ArrayState::derive(
+                false,
+                [
+                    (MemberState::Failed, DiskHealth::Rebuilding),
+                    (MemberState::Syncing, DiskHealth::Syncing),
+                ]
+            ),
             ArrayState::Rebuilding
         );
         assert_eq!(
-            ArrayState::derive(true, [DiskHealth::Healthy, DiskHealth::Syncing]),
+            ArrayState::derive(
+                true,
+                [
+                    (MemberState::Ok, DiskHealth::Healthy),
+                    (MemberState::Syncing, DiskHealth::Syncing),
+                ]
+            ),
             ArrayState::Resyncing
         );
 
@@ -1822,7 +1891,7 @@ mod tests {
         assert_eq!(snap.pct(), 44);
 
         // Healthy `Syncing` parity keeps `needs_attention() == false`, while
-        // failed/aborted/read-error `SyncParity` completed jobs flag exit 2.
+        // failed/aborted/read-error/failed-disk `SyncParity` completed jobs flag exit 2.
         let mut st = ArrayStatus {
             array_name: "tank".into(),
             array_guid: Guid::ZERO,
@@ -1853,13 +1922,14 @@ mod tests {
         };
         assert!(!st.needs_attention());
 
-        let mk_sync_job = |terminal, read_errors| CompletedJob {
+        let mk_sync_job = |terminal, read_errors, failed_disks| CompletedJob {
             boot_id: 1,
             job_id: 2,
             outcome: JobOutcome::SyncParity {
                 disks: "parity-1".into(),
-                report: RebuildReport {
-                    target: DiskRef::Parity(1),
+                guid: None,
+                dev_path: None,
+                report: ParitySyncReport {
                     progress: Progress {
                         kind: OpKind::SyncParity,
                         unit: OpUnit::Bytes,
@@ -1868,6 +1938,10 @@ mod tests {
                         done: true,
                     },
                     read_errors,
+                    active_disks: 0,
+                    promoted_disks: if failed_disks == 0 { 1 } else { 0 },
+                    failed_disks,
+                    active_slot_mask: 0,
                 },
             },
             terminal,
@@ -1880,9 +1954,11 @@ mod tests {
                     message: "eio".into(),
                 },
                 0,
+                0,
             ),
-            mk_sync_job(JobTerminalState::Interrupted, 0),
-            mk_sync_job(JobTerminalState::Succeeded, 1),
+            mk_sync_job(JobTerminalState::Interrupted, 0, 0),
+            mk_sync_job(JobTerminalState::Succeeded, 1, 0),
+            mk_sync_job(JobTerminalState::Succeeded, 0, 1),
         ] {
             st.recent_jobs = vec![bad];
             assert!(st.needs_attention());

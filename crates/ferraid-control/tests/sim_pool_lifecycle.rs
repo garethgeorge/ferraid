@@ -1159,7 +1159,8 @@ impl FuzzEnv {
                 .filter(|m| m.health == DiskHealth::Failed)
                 .map(|m| m.label())
                 .collect();
-            let rebuilding = st.op(OpKind::Rebuild).is_some();
+            let rebuilding =
+                st.op(OpKind::Rebuild).is_some() || st.op(OpKind::SyncParity).is_some();
             (
                 live.read_only,
                 vdev_slots.len(),

@@ -583,16 +583,12 @@ fn p1_rw_degraded_boot_fences_stale_parity_and_rebuilds() {
         ArrayCore::new(rig.layout(), io_align, d_inits, p_inits).unwrap()
     };
     rebuild_core
-        .replace_disk(
-            DiskRef::Parity(0),
-            rig.parity_payloads[0].clone(),
-            Some(fresh_log_epoch_1),
-        )
+        .replace_parity_disk(0, rig.parity_payloads[0].clone(), fresh_log_epoch_1)
         .expect("reattach p0 with all-dirty epoch-1 log");
 
     loop {
         let c = rebuild_core.clone();
-        let r = drive(&mut ex, async move { c.rebuild_step(2 * STEP).await }).unwrap();
+        let r = drive(&mut ex, async move { c.parity_sync_step(2 * STEP).await }).unwrap();
         if r.progress.done {
             break;
         }
@@ -1200,15 +1196,11 @@ fn run_matrix_seed(seed: u64, n_parity: usize) {
 
     for &j in &absent_indices {
         let new_log = rig.create_all_dirty_intent(&mut ex, j, 1);
-        core.replace_disk(
-            DiskRef::Parity(j as u32),
-            rig.parity_payloads[j].clone(),
-            Some(new_log),
-        )
-        .unwrap();
+        core.replace_parity_disk(j, rig.parity_payloads[j].clone(), new_log)
+            .unwrap();
         loop {
             let c = core.clone();
-            let r = drive(&mut ex, async move { c.rebuild_step(4 * STEP).await }).unwrap();
+            let r = drive(&mut ex, async move { c.parity_sync_step(4 * STEP).await }).unwrap();
             if r.progress.done {
                 break;
             }

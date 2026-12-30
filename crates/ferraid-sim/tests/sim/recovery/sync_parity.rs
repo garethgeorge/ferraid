@@ -260,7 +260,7 @@ fn sim_sync_parity_single_pass_parallel_qr_and_asymmetric_resume() {
     loop {
         let c = core.clone();
         let rep = drive(&mut exe, async move {
-            c.rebuild_step(step_bytes).await.unwrap()
+            c.parity_sync_step(step_bytes).await.unwrap()
         });
         if rep.progress.done {
             break;
@@ -299,7 +299,7 @@ fn sim_sync_parity_single_pass_parallel_qr_and_asymmetric_resume() {
     .expect("P, Q, R must all match data after single-pass parallel sync");
 
     // --- Part B: Asymmetric resumed cursors skip writes below each parity's cursor
-    //     and tolerate interleaved live guest writes + rebuild_regions(&[0]) ---
+    //     and tolerate interleaved live guest writes + parity_sync_regions(&[0]) ---
     let q2_dev = SimDev::new(parity_dev_len(pc, REGION), substream(seed, "asym-q"));
     let r2_dev = SimDev::new(parity_dev_len(pc, REGION), substream(seed, "asym-r"));
     // Seed q2 and r2 from the already-consistent q_dev/r_dev, then poison:
@@ -371,7 +371,7 @@ fn sim_sync_parity_single_pass_parallel_qr_and_asymmetric_resume() {
         let c = core_asym.clone();
         let rep = drive(
             &mut exe,
-            async move { c.rebuild_step(CHUNK).await.unwrap() },
+            async move { c.parity_sync_step(CHUNK).await.unwrap() },
         );
         assert_eq!(rep.progress.cursor, 3 * CHUNK);
         assert!(!rep.progress.done);
@@ -383,18 +383,18 @@ fn sim_sync_parity_single_pass_parallel_qr_and_asymmetric_resume() {
         "parity sync must skip writes to R below R's resumed cursor"
     );
 
-    // Now invoke rebuild_regions(&[0]) (recomputing region 0 containing r_sentinel_off!),
+    // Now invoke parity_sync_regions(&[0]) (recomputing region 0 containing r_sentinel_off!),
     // interleave a live guest write in region 1, and finish the sweep.
     {
         let c = core_asym.clone();
         let live_w = make_buf(CHUNK as usize, &mut rng);
         shadow[0][REGION as usize..(REGION + CHUNK) as usize].copy_from_slice(live_w.as_slice());
         drive(&mut exe, async move {
-            c.rebuild_regions(&[0]).await.unwrap();
+            c.parity_sync_regions(&[0]).await.unwrap();
             c.write(0, REGION, &live_w).await.unwrap();
             c.flush(0).await.unwrap();
             loop {
-                let rep = c.rebuild_step(CHUNK).await.unwrap();
+                let rep = c.parity_sync_step(CHUNK).await.unwrap();
                 if rep.progress.done {
                     break;
                 }
@@ -412,7 +412,7 @@ fn sim_sync_parity_single_pass_parallel_qr_and_asymmetric_resume() {
         3,
         None,
     )
-    .expect("asymmetric resumed Q+R + rebuild_regions + live write must all be consistent");
+    .expect("asymmetric resumed Q+R + parity_sync_regions + live write must all be consistent");
 }
 
 #[test]
@@ -473,7 +473,7 @@ fn sim_sync_parity_fatal_failure_of_one_allows_sibling_completion() {
         let c = core.clone();
         let rep = drive(
             &mut exe,
-            async move { c.rebuild_step(CHUNK).await.unwrap() },
+            async move { c.parity_sync_step(CHUNK).await.unwrap() },
         );
         assert!(!rep.progress.done);
     }
@@ -484,7 +484,7 @@ fn sim_sync_parity_fatal_failure_of_one_allows_sibling_completion() {
         let c = core.clone();
         let rep = drive(
             &mut exe,
-            async move { c.rebuild_step(CHUNK).await.unwrap() },
+            async move { c.parity_sync_step(CHUNK).await.unwrap() },
         );
         if rep.progress.done {
             break;
@@ -722,7 +722,7 @@ fn sim_sync_parity_detach_unblocks_replace_after_not_enough_disks() {
         let c = core.clone();
         let rep = drive(
             &mut exe,
-            async move { c.rebuild_step(CHUNK).await.unwrap() },
+            async move { c.parity_sync_step(CHUNK).await.unwrap() },
         );
         assert_eq!(rep.progress.cursor, CHUNK);
         assert!(!rep.progress.done);
@@ -734,10 +734,9 @@ fn sim_sync_parity_detach_unblocks_replace_after_not_enough_disks() {
     core.fail_disk(DiskRef::Parity(0));
     let err = {
         let c = core.clone();
-        drive(
-            &mut exe,
-            async move { c.rebuild_step(CHUNK).await.unwrap_err() },
-        )
+        drive(&mut exe, async move {
+            c.parity_sync_step(CHUNK).await.unwrap_err()
+        })
     };
     assert!(
         matches!(
@@ -748,25 +747,25 @@ fn sim_sync_parity_detach_unblocks_replace_after_not_enough_disks() {
         "expected unrecoverable dead/parity error, got {err:?}"
     );
     assert_eq!(health_for(&core, DiskRef::Parity(1)), DiskHealth::Syncing);
-    assert!(core.rebuild_report().is_some());
+    assert!(core.parity_sync_report().is_some());
 
-    // Without detach, replace_disk_at_cursor would be blocked by active ParitySync.
+    // Without detach, replace_data_disk_at_cursor would be blocked by active ParitySync.
     let spare = SimDev::new(data_lens[0], substream(seed, "detach-spare"));
     assert!(
-        core.replace_disk_at_cursor(DiskRef::Data(0), spare.clone(), None, 0)
+        core.replace_data_disk_at_cursor(0, spare.clone(), 0)
             .is_err()
     );
 
     // Detach releases the active rebuild slot WITHOUT failing healthy syncing Q,
-    // immediately unblocking replace_disk_at_cursor!
+    // immediately unblocking replace_data_disk_at_cursor!
     let detached = core.detach_parity_sync();
     assert!(detached.is_some());
-    assert!(core.rebuild_report().is_none());
+    assert!(core.parity_sync_report().is_none());
     assert_eq!(
         health_for(&core, DiskRef::Parity(1)),
         DiskHealth::Syncing,
         "detach_parity_sync must preserve ParitySlotState::Syncing on healthy syncing Q"
     );
-    core.replace_disk_at_cursor(DiskRef::Data(0), spare, None, 0)
-        .expect("replace_disk_at_cursor must succeed after detach_parity_sync");
+    core.replace_data_disk_at_cursor(0, spare, 0)
+        .expect("replace_data_disk_at_cursor must succeed after detach_parity_sync");
 }

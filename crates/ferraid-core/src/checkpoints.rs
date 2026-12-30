@@ -32,7 +32,8 @@ pub const CLEAR_PHASE_PARITY_TAIL: u8 = 1;
 #[serde(rename_all = "snake_case")]
 pub enum TaskKind {
     RebuildData,
-    RebuildParity,
+    #[serde(alias = "rebuild_parity")]
+    ReplaceParity,
     SyncParity,
     ClearData,
 }
@@ -42,22 +43,22 @@ impl TaskKind {
     pub const fn member_role(self) -> MemberRole {
         match self {
             Self::RebuildData | Self::ClearData => MemberRole::Data,
-            Self::RebuildParity | Self::SyncParity => MemberRole::Parity,
+            Self::ReplaceParity | Self::SyncParity => MemberRole::Parity,
         }
     }
 
-    /// True for replacement rebuilds (`RebuildData` or `RebuildParity`), which
+    /// True for replacement tasks (`RebuildData` or `ReplaceParity`), which
     /// are mutually exclusive with `ClearData` and `SyncParity` in one table.
-    pub const fn is_rebuild(self) -> bool {
-        matches!(self, Self::RebuildData | Self::RebuildParity)
+    pub const fn is_replacement(self) -> bool {
+        matches!(self, Self::RebuildData | Self::ReplaceParity)
     }
 
     /// True for tasks that require `clean_pause = false` clearing before R/W
-    /// guest I/O starts (`RebuildData`, `RebuildParity`, `SyncParity`).
+    /// guest I/O starts (`RebuildData`, `ReplaceParity`, `SyncParity`).
     pub const fn needs_boot_clean_pause_clear(self) -> bool {
         matches!(
             self,
-            Self::RebuildData | Self::RebuildParity | Self::SyncParity
+            Self::RebuildData | Self::ReplaceParity | Self::SyncParity
         )
     }
 }
@@ -67,7 +68,7 @@ impl TaskKind {
 pub struct TaskCheckpoint {
     pub task_kind: TaskKind,
     pub clean_pause: bool,
-    /// `0` for `RebuildData`/`RebuildParity`/`SyncParity`; `0` (`Payload`) or
+    /// `0` for `RebuildData`/`ReplaceParity`/`SyncParity`; `0` (`Payload`) or
     /// `1` (`ParityTail`) for `ClearData`.
     pub phase: u8,
     pub old_part_uuid: PayloadPartUuid,
@@ -89,7 +90,7 @@ impl TaskCheckpoint {
             TaskKind::RebuildData => {
                 self.phase == 0 && self.new_intent_part_uuid.is_none() && self.parity_epoch == 0
             }
-            TaskKind::RebuildParity => self.phase == 0,
+            TaskKind::ReplaceParity => self.phase == 0,
             TaskKind::SyncParity => self.phase == 0 && self.old_part_uuid == self.new_part_uuid,
             TaskKind::ClearData => {
                 self.phase <= CLEAR_PHASE_PARITY_TAIL
@@ -126,7 +127,7 @@ fn entries_are_table_valid(entries: &[TaskCheckpoint]) -> bool {
         if !e.is_valid() {
             return false;
         }
-        if e.task_kind.is_rebuild() {
+        if e.task_kind.is_replacement() {
             has_rebuild = true;
         } else {
             has_clear_or_sync = true;
@@ -428,7 +429,7 @@ pub fn compute_resume_plan(
         return ResumeDecision::Invalid;
     }
     match (entry.task_kind, member_state) {
-        (TaskKind::RebuildData | TaskKind::RebuildParity, MemberState::Failed) => {}
+        (TaskKind::RebuildData | TaskKind::ReplaceParity, MemberState::Failed) => {}
         (TaskKind::SyncParity, MemberState::Syncing) => {}
         (TaskKind::ClearData, MemberState::Clearing) => {
             return ResumeDecision::ResumeAt(entry.cursor_bytes);
@@ -438,7 +439,7 @@ pub fn compute_resume_plan(
 
     if matches!(
         entry.task_kind,
-        TaskKind::RebuildParity | TaskKind::SyncParity
+        TaskKind::ReplaceParity | TaskKind::SyncParity
     ) && entry.parity_epoch != current_parity_epoch
     {
         return ResumeDecision::RestartFromZero;
@@ -495,11 +496,11 @@ mod tests {
         let old = payload_uuid(0x22);
         let new = match task_kind {
             TaskKind::ClearData | TaskKind::SyncParity => old,
-            TaskKind::RebuildData | TaskKind::RebuildParity => payload_uuid(0x33),
+            TaskKind::RebuildData | TaskKind::ReplaceParity => payload_uuid(0x33),
         };
         let (new_intent, parity_epoch) = match task_kind {
             TaskKind::RebuildData | TaskKind::ClearData => (None, 0),
-            TaskKind::RebuildParity | TaskKind::SyncParity => (Some(intent_uuid(0x55)), 7),
+            TaskKind::ReplaceParity | TaskKind::SyncParity => (Some(intent_uuid(0x55)), 7),
         };
         TaskCheckpoint {
             task_kind,
@@ -740,5 +741,62 @@ mod tests {
             compute_resume_plan(&cd, MemberRole::Data, MemberState::Clearing, 0, None, 0),
             ResumeDecision::ResumeAt(cd.cursor_bytes)
         );
+    }
+
+    #[test]
+    fn replace_parity_decodes_legacy_rebuild_parity_alias_and_encodes_canonical() {
+        let pg = pool_guid(0x11);
+        let entry = sample_entry(TaskKind::ReplaceParity, false);
+        let expected = DecodedTaskCheckpoints {
+            epoch: 4,
+            state: TaskCheckpoints::single(pg, entry),
+        };
+
+        // Canonical encode writes `"replace_parity"`.
+        let canonical = expected.encode_slot().unwrap();
+        let plen = SealedFrame::inspect_header::<CborError>(
+            canonical.as_slice(),
+            PageRole::TaskCheckpoints,
+            META_SLOT_BYTES as usize,
+        )
+        .unwrap();
+        let mut cbor_val: ciborium::Value =
+            ciborium::from_reader(&canonical.as_slice()[32..32 + plen]).unwrap();
+        let canonical_dbg = format!("{cbor_val:?}");
+        assert!(
+            canonical_dbg.contains("\"replace_parity\""),
+            "expected canonical wire name in {canonical_dbg}"
+        );
+        assert!(!canonical_dbg.contains("\"rebuild_parity\""));
+
+        // Mutate the wire token in the CBOR map to legacy `"rebuild_parity"`
+        // and re-seal in a valid `SealedFrame` to verify backward-compatible decode.
+        fn rewrite_replace_to_legacy(v: &mut ciborium::Value) -> bool {
+            match v {
+                ciborium::Value::Text(s) if s == "replace_parity" => {
+                    *s = "rebuild_parity".to_string();
+                    true
+                }
+                ciborium::Value::Array(items) => items.iter_mut().any(rewrite_replace_to_legacy),
+                ciborium::Value::Map(entries) => entries
+                    .iter_mut()
+                    .any(|(_, val)| rewrite_replace_to_legacy(val)),
+                _ => false,
+            }
+        }
+        assert!(rewrite_replace_to_legacy(&mut cbor_val));
+        let mut legacy_payload = Vec::new();
+        ciborium::into_writer(&cbor_val, &mut legacy_payload).unwrap();
+        let legacy_slot = SealedFrame::seal_payload_to_aligned::<CborError>(
+            PageRole::TaskCheckpoints,
+            &legacy_payload,
+            META_SLOT_BYTES as usize,
+        )
+        .unwrap();
+
+        let decoded = DecodedTaskCheckpoints::decode_slot(legacy_slot.as_slice(), Some(pg))
+            .expect("legacy rebuild_parity token must decode");
+        assert_eq!(decoded, expected);
+        assert_eq!(decoded.state.entries[0].task_kind, TaskKind::ReplaceParity);
     }
 }

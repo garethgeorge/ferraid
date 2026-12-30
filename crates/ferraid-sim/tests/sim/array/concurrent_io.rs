@@ -477,7 +477,7 @@ fn parity_rebuild_all_data_healthy_issues_zero_parity_reads_and_no_spurious_reco
         }
     });
     rig.core
-        .replace_disk(DiskRef::Parity(1), spare_p.clone(), Some(spare_log))
+        .replace_parity_disk(1, spare_p.clone(), spare_log)
         .expect("replace Q");
     rig.parity[1] = spare_p;
     rig.intents[1] = spare_i;
@@ -501,7 +501,7 @@ fn parity_rebuild_all_data_healthy_issues_zero_parity_reads_and_no_spurious_reco
         let c = rig.core.clone();
         async move {
             loop {
-                let r = c.rebuild_step(STEP).await?;
+                let r = c.parity_sync_step(STEP).await?;
                 if r.progress.done {
                     return Ok::<_, ArrayError>(r);
                 }
@@ -574,7 +574,7 @@ fn parity_rebuild_all_data_healthy_issues_zero_parity_reads_and_no_spurious_reco
         }
     });
     rig.core
-        .replace_disk(DiskRef::Parity(1), spare_p2.clone(), Some(spare_log2))
+        .replace_parity_disk(1, spare_p2.clone(), spare_log2)
         .expect("replace Q degraded");
     rig.parity[1] = spare_p2;
     rig.intents[1] = spare_i2;
@@ -586,7 +586,7 @@ fn parity_rebuild_all_data_healthy_issues_zero_parity_reads_and_no_spurious_reco
         let c = rig.core.clone();
         async move {
             loop {
-                let r = c.rebuild_step(STEP).await?;
+                let r = c.parity_sync_step(STEP).await?;
                 if r.progress.done {
                     return Ok::<_, ArrayError>(r);
                 }

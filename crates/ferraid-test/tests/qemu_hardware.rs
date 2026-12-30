@@ -52,7 +52,7 @@ use ferraid_test::fs::{
 use ferraid_test::harness::{
     DaemonChild, DaemonOpts, DmDevice, admin_plan_exec, blockdev_getsz, cli_with_var_dir,
     create_short_run_dir, ferraid_binary, file_sha256_hex, os, rpc_status, run_cmd_stdout,
-    unique_name, verify_assert_zero, wait_devices_gone, wait_for_ping, wait_rpc_rebuild_done,
+    unique_name, verify_assert_zero, wait_devices_gone, wait_for_ping, wait_rpc_op_done,
     wait_status,
 };
 use rand::{RngCore, SeedableRng};
@@ -1245,7 +1245,7 @@ fn qemu_hotplug_scsi_cable_yank_and_replug() -> Result<()> {
                         new_dev: spare0.display().to_string(),
                     },
                 )?;
-                wait_rpc_rebuild_done(&sock, Duration::from_secs(180))
+                wait_rpc_op_done(&sock, OpKind::Rebuild, Duration::from_secs(180))
             })();
             stop.store(true, Ordering::Relaxed);
             let xfs_res = rebuild_xfs_writer
@@ -1360,7 +1360,7 @@ fn qemu_hotplug_scsi_cable_yank_and_replug() -> Result<()> {
             disk: "parity-0".into(),
         },
     )?;
-    let job = wait_rpc_rebuild_done(&sock, Duration::from_secs(180))?;
+    let job = wait_rpc_op_done(&sock, OpKind::SyncParity, Duration::from_secs(180))?;
     ensure!(job.ok(), "parity-0 reattach rebuild failed: {job:?}");
     wait_status(
         &sock,

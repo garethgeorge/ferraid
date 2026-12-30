@@ -374,7 +374,7 @@ fn failed_parity_skipped_and_replaced() {
             let sp = spare_intent.clone();
             drive(&mut exe, async move { create_intent(&sp, pc, true).await })
         };
-        core.replace_disk(DiskRef::Parity(0), spare.clone(), Some(log))
+        core.replace_parity_disk(0, spare.clone(), log)
             .expect("replace parity 0");
         let mut parity = rig.parity.clone();
         parity[0] = spare;
@@ -391,7 +391,10 @@ fn failed_parity_skipped_and_replaced() {
         let core = rig.core.clone();
         drive(&mut exe, async move {
             loop {
-                let p = core.rebuild_step(4 * STEP).await.expect("rebuild step");
+                let p = core
+                    .parity_sync_step(4 * STEP)
+                    .await
+                    .expect("parity sync step");
                 if p.progress.done {
                     break;
                 }
@@ -514,7 +517,7 @@ fn crash_mid_rebuild_all_dirty_recovers() {
         drive(&mut exe, async move { create_intent(&sp, pc, true).await })
     };
     rig.core
-        .replace_disk(DiskRef::Parity(0), spare.clone(), Some(log))
+        .replace_parity_disk(0, spare.clone(), log)
         .expect("replace");
     let rig = SimRig {
         core: rig.core.clone(),
@@ -527,12 +530,18 @@ fn crash_mid_rebuild_all_dirty_recovers() {
     {
         let core = rig.core.clone();
         drive(&mut exe, async move {
-            let p = core.rebuild_step(4 * STEP).await.expect("rebuild step");
+            let p = core
+                .parity_sync_step(4 * STEP)
+                .await
+                .expect("parity sync step");
             assert!(!p.progress.done);
             // The in-flight getter is a snapshot of the same report the
             // step returned.
-            assert_eq!(core.rebuild_report(), Some(p));
-            let p = core.rebuild_step(4 * STEP).await.expect("rebuild step");
+            assert_eq!(core.parity_sync_report(), Some(p));
+            let p = core
+                .parity_sync_step(4 * STEP)
+                .await
+                .expect("parity sync step");
             assert!(!p.progress.done, "crash must land mid-rebuild");
         });
     }
@@ -967,7 +976,7 @@ fn clear_idle_and_settle_skip_rebuilding_parity() {
             drive(&mut exe, async move { create_intent(&sp, pc, true).await })
         };
         rig.core
-            .replace_disk(DiskRef::Parity(0), spare.clone(), Some(log))
+            .replace_parity_disk(0, spare.clone(), log)
             .expect("replace parity 0");
         let rig = SimRig {
             core: rig.core.clone(),
@@ -981,9 +990,9 @@ fn clear_idle_and_settle_skip_rebuilding_parity() {
             let core = rig.core.clone();
             drive(&mut exe, async move {
                 let p = core
-                    .rebuild_step(4 * STEP)
+                    .parity_sync_step(4 * STEP)
                     .await
-                    .expect("partial rebuild step");
+                    .expect("partial parity sync step");
                 assert!(!p.progress.done, "{tag}: must stop mid-rebuild");
                 if use_settle {
                     core.settle().await.expect("settle mid-rebuild");

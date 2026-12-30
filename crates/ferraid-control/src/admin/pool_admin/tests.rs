@@ -1741,7 +1741,7 @@ fn remove_post_commit_wipe_error_preserves_report_and_runs_cleanup() {
     let rstate = ferraid_core::checkpoints::TaskCheckpoints {
         array_guid: PoolGuid::try_new(created.array_guid).unwrap(),
         entries: vec![ferraid_core::checkpoints::TaskCheckpoint {
-            task_kind: ferraid_core::checkpoints::TaskKind::RebuildParity,
+            task_kind: ferraid_core::checkpoints::TaskKind::ReplaceParity,
             clean_pause: false,
             phase: 0,
             old_part_uuid: PayloadPartUuid::try_new(p1_guid).unwrap(),

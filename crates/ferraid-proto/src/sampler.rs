@@ -253,9 +253,14 @@ impl TelemetrySampler {
                 let prev_health = prev.disk_health.get(&m.dref).copied();
                 let replaced =
                     (matches!(prev_health, Some(DiskHealth::Failed | DiskHealth::Absent))
-                        && matches!(m.health, DiskHealth::Rebuilding | DiskHealth::Healthy))
+                        && matches!(
+                            m.health,
+                            DiskHealth::Rebuilding | DiskHealth::Syncing | DiskHealth::Healthy
+                        ))
                         || (m.health == DiskHealth::Rebuilding
                             && prev_health != Some(DiskHealth::Rebuilding))
+                        || (m.health == DiskHealth::Syncing
+                            && prev_health != Some(DiskHealth::Syncing))
                         || m.metrics.dev_reads < prev_metrics.dev_reads
                         || m.metrics.dev_writes < prev_metrics.dev_writes
                         || m.metrics.dev_read_bytes < prev_metrics.dev_read_bytes
@@ -405,7 +410,7 @@ impl TelemetrySampler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ferraid_core::array::{Progress, RebuildReport, RecoveryReport};
+    use ferraid_core::array::{DataRebuildReport, Progress, RecoveryReport};
     use ferraid_core::meta::{ConfigPlacement, Guid, MemberRole, MemberState};
 
     use crate::status::{
@@ -743,7 +748,7 @@ mod tests {
         s3.status.ops = vec![OpProgress {
             boot_id: 1,
             job_id: 2,
-            snapshot: LiveJobSnapshot::Rebuild(RebuildReport {
+            snapshot: LiveJobSnapshot::Rebuild(DataRebuildReport {
                 target: DiskRef::Data(0),
                 progress: Progress {
                     kind: OpKind::Rebuild,
@@ -767,7 +772,7 @@ mod tests {
         s4.status.ops[0] = OpProgress {
             boot_id: 1,
             job_id: 2,
-            snapshot: LiveJobSnapshot::Rebuild(RebuildReport {
+            snapshot: LiveJobSnapshot::Rebuild(DataRebuildReport {
                 target: DiskRef::Data(0),
                 progress: Progress {
                     kind: OpKind::Rebuild,
@@ -794,7 +799,7 @@ mod tests {
         s_reboot.status.ops = vec![OpProgress {
             boot_id: 2,
             job_id: 1,
-            snapshot: LiveJobSnapshot::Rebuild(RebuildReport {
+            snapshot: LiveJobSnapshot::Rebuild(DataRebuildReport {
                 target: DiskRef::Data(0),
                 progress: Progress {
                     kind: OpKind::Rebuild,
@@ -821,7 +826,7 @@ mod tests {
         s_reboot_next.status.ops[0] = OpProgress {
             boot_id: 2,
             job_id: 1,
-            snapshot: LiveJobSnapshot::Rebuild(RebuildReport {
+            snapshot: LiveJobSnapshot::Rebuild(DataRebuildReport {
                 target: DiskRef::Data(0),
                 progress: Progress {
                     kind: OpKind::Rebuild,

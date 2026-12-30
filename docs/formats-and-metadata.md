@@ -100,19 +100,19 @@ Defined in `crates/ferraid-core/src/checkpoints.rs` and persisted by `crates/fer
 - **Layout:** Preallocated `1 MiB` contiguous A/B container (`CHECKPOINTS_LAYOUT = AbLayout::meta(PageRole::TaskCheckpoints)`, `CHECKPOINTS_MIN_BYTES = 1 MiB`: Slot A @ `0`, Slot B @ `512 KiB`, `PageRole::TaskCheckpoints = 4`), encoded via `AbSlot` + `Cbor<CheckpointsDoc>`. Kept on disk for the pool's lifetime (never unlinked when `entries` is empty so `last_sweep` persists). Same-process RMW updates are serialized by `CHECKPOINTS_FILE_LOCK: Mutex<()>` (`upsert_checkpoints`, `remove_checkpoint_for_member`, `write_last_sweep`); lockless readers use `AbSlot::open_lockless` (1 bounded ABA retry).
 - **Frozen v2 CBOR schema (`CheckpointsDoc`, `#[serde(deny_unknown_fields)]`):**
   - Top-level: `{ epoch: u64 (> 0), array_guid: PoolGuid, entries: Vec<CheckpointEntryDoc> (0..=MAX_MEMBERS), last_sweep?: LastSweepDoc }`.
-  - **`CheckpointEntryDoc`:** `{ task_kind: TaskKind (snake_case: rebuild_data | rebuild_parity | sync_parity | clear_data), clean_pause: bool, phase: u8 (0 for Rebuild*/SyncParity; 0 = CLEAR_PHASE_PAYLOAD, 1 = CLEAR_PHASE_PARITY_TAIL for ClearData), old_part_uuid: PayloadPartUuid, new_part_uuid: PayloadPartUuid, new_meta_part_uuid?: MetaPartUuid, new_intent_part_uuid?: IntentPartUuid, cursor_bytes: u64, parity_epoch: u64 }`.
+  - **`CheckpointEntryDoc`:** `{ task_kind: TaskKind (snake_case: rebuild_data | replace_parity | sync_parity | clear_data; #[serde(alias = "rebuild_parity")] on ReplaceParity for non-breaking v2 decode), clean_pause: bool, phase: u8 (0 for RebuildData/ReplaceParity/SyncParity; 0 = CLEAR_PHASE_PAYLOAD, 1 = CLEAR_PHASE_PARITY_TAIL for ClearData), old_part_uuid: PayloadPartUuid, new_part_uuid: PayloadPartUuid, new_meta_part_uuid?: MetaPartUuid, new_intent_part_uuid?: IntentPartUuid, cursor_bytes: u64, parity_epoch: u64 }`.
   - **`LastSweepDoc`:** Absorbs the removed `last_sweep.json` (`JobTerminalState` & `LastSweepSummary` live in `ferraid-core::array::status`, re-exported by `ferraid-proto::status`): `{ op: OpKind (Scrub | Verify), finished_at_unix_ms, duration_ms, clean_bytes, mismatched_bytes, repaired_parity, repaired_bytes, terminal: TerminalStateDoc (externally tagged: Succeeded | Cancelled | Interrupted | Failed { message }) }`.
-- **Strict decode invariants:** `epoch > 0`, `entries.len() <= MAX_MEMBERS` (`258`, `entries: []` valid), non-zero typed GUIDs, `old_part_uuid == new_part_uuid` for `ClearData` and `SyncParity`, `new_intent_part_uuid.is_none()` and `parity_epoch == 0` for `RebuildData` and `ClearData`, no duplicate `old_part_uuid`, `RebuildData`/`RebuildParity` mutually exclusive with `ClearData`/`SyncParity`, and `last_sweep.op` restricted to `Scrub | Verify`. Missing, blank, or double-corrupt files load as `Ok(None)` (fail-safe because `Config` persists `MemberState::{Clearing, Syncing}` on disk).
+- **Strict decode invariants:** `epoch > 0`, `entries.len() <= MAX_MEMBERS` (`258`, `entries: []` valid), non-zero typed GUIDs, `old_part_uuid == new_part_uuid` for `ClearData` and `SyncParity`, `new_intent_part_uuid.is_none()` and `parity_epoch == 0` for `RebuildData` and `ClearData`, no duplicate `old_part_uuid`, replacement tasks (`TaskKind::is_replacement()`: `RebuildData` / `ReplaceParity`) mutually exclusive with `ClearData` / `SyncParity`, and `last_sweep.op` restricted to `Scrub | Verify`. Missing, blank, or double-corrupt files load as `Ok(None)` (fail-safe because `Config` persists `MemberState::{Clearing, Syncing}` on disk).
 
 | `TaskKind` | Condition | `compute_resume_plan` (`ResumeDecision`) |
 |---|---|---|
-| Any | Invalid entry, role mismatch, or unexpected `member_state` (`Rebuild*` requires `Failed`, `SyncParity` requires `Syncing`, `ClearData` requires `Clearing`) | `Invalid` |
+| Any | Invalid entry, role mismatch, or unexpected `member_state` (`is_replacement()` requires `Failed`, `SyncParity` requires `Syncing`, `ClearData` requires `Clearing`) | `Invalid` |
 | `ClearData` | `member_state == MemberState::Clearing` (zeroing is idempotent; no guest/degraded writes touch clearing disks or unpromoted tails) | `ResumeAt(cursor_bytes)` |
-| `RebuildParity` / `SyncParity` | `entry.parity_epoch != current_parity_epoch` | `RestartFromZero` |
-| `Rebuild*` / `SyncParity` | `clean_pause == true` | `ResumeAt(cursor_bytes)` |
-| `Rebuild*` / `SyncParity` | Crashed (`!clean_pause`), missing `boot_dirty_regions` or `region_size == 0` | `RestartFromZero` |
-| `Rebuild*` / `SyncParity` | Crashed, dirty regions with `r * region_size < cursor_bytes` empty | `ResumeAt(cursor_bytes)` |
-| `Rebuild*` / `SyncParity` | Crashed, sorted/deduped dirty regions with `r * region_size < cursor_bytes` non-empty | `RecomputeRegionsThenResume { regions, cursor_bytes }` |
+| `ReplaceParity` / `SyncParity` | `entry.parity_epoch != current_parity_epoch` | `RestartFromZero` |
+| `RebuildData` / `ReplaceParity` / `SyncParity` | `clean_pause == true` | `ResumeAt(cursor_bytes)` |
+| `RebuildData` / `ReplaceParity` / `SyncParity` | Crashed (`!clean_pause`), missing `boot_dirty_regions` or `region_size == 0` | `RestartFromZero` |
+| `RebuildData` / `ReplaceParity` / `SyncParity` | Crashed, dirty regions with `r * region_size < cursor_bytes` empty | `ResumeAt(cursor_bytes)` |
+| `RebuildData` / `ReplaceParity` / `SyncParity` | Crashed, sorted/deduped dirty regions with `r * region_size < cursor_bytes` non-empty | `RecomputeRegionsThenResume { regions, cursor_bytes }` |
 
 ---
 

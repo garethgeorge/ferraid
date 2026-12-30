@@ -22,15 +22,16 @@ use straggler::{chaos_chained_cascade_scenario, chaos_straggler_markov_scenario}
 ///   paired with a `DelaySteps` straggler, concurrent writers, concurrent
 ///   `clear_idle` (`dwell == 0` / `dwell > 0`), and a concurrent scrub, cut
 ///   mid-flight and checked against the full crash + parity-audit oracle.
-/// - **Scenario 1 (Mid-rebuild parity spare + live writers + `clear_idle` +
+/// - **Scenario 1 (Mid-sync parity spare + live writers + `clear_idle` +
 ///   power cut)**: replaces a parity disk with an all-dirty spare, races
-///   `rebuild_step` against concurrent writers and `clear_idle`, cuts power
-///   mid-rebuild, reopens, and verifies recovery closes every un-rebuilt
+///   `parity_sync_step` against concurrent writers and `clear_idle`, cuts power
+///   mid-sync, reopens, and verifies recovery closes every un-synced
 ///   region without data loss or write holes (#8.1B).
-/// - **Scenario 2 (Cascaded failure mid-rebuild)**: either fails the rebuilding
-///   spare itself mid-rebuild (asserting `rebuild_step` aborts and never
+/// - **Scenario 2 (Cascaded failure mid-rebuild/sync)**: either fails the
+///   rebuilding/syncing spare itself mid-operation (asserting
+///   `data_rebuild_step` / `parity_sync_step` aborts and never
 ///   promotes a `Failed` disk to `Healthy` — #8.9), or on `P >= 2` fails a
-///   second distinct member mid-rebuild before power-cutting, recovering
+///   second distinct member mid-sync before power-cutting, recovering
 ///   doubly-degraded, and rebuilding both back to all-healthy.
 pub(super) fn chaos_phase(h: &mut Harness, cfg: &FuzzConfig) -> Result<(), Failure> {
     h.summary.chaos_phases += 1;

@@ -319,15 +319,12 @@ fn sim_degraded_write_rebuilding_data_parity_first_and_p_healthy_q_rebuilding() 
     // Part A: Data(0) is Rebuilding onto `sp0`.
     rig.core.fail_disk(DiskRef::Data(0));
     let sp0 = SimDev::new(lens[0], substream(master, "sp0"));
-    rig.core
-        .replace_disk(DiskRef::Data(0), sp0.clone(), None)
-        .unwrap();
+    rig.core.replace_data_disk(0, sp0.clone()).unwrap();
     {
         let c = rig.core.clone();
-        drive(
-            &mut exe,
-            async move { c.rebuild_step(2 * CHUNK).await.unwrap() },
-        );
+        drive(&mut exe, async move {
+            c.data_rebuild_step(2 * CHUNK).await.unwrap()
+        });
     }
     let sp0_writes_before = metrics_for(&rig.core, DiskRef::Data(0)).dev_writes;
 
@@ -415,7 +412,7 @@ fn sim_degraded_write_rebuilding_data_parity_first_and_p_healthy_q_rebuilding() 
         })
     };
     rig.core
-        .replace_disk(DiskRef::Parity(1), q_spare.clone(), Some(q_log))
+        .replace_parity_disk(1, q_spare.clone(), q_log)
         .unwrap();
     assert_eq!(
         health_for(&rig.core, DiskRef::Parity(0)),
@@ -423,7 +420,7 @@ fn sim_degraded_write_rebuilding_data_parity_first_and_p_healthy_q_rebuilding() 
     );
     assert_eq!(
         health_for(&rig.core, DiskRef::Parity(1)),
-        DiskHealth::Rebuilding
+        DiskHealth::Syncing
     );
 
     let w_pq = fill_bytes(master, "r-pq", CHUNK as usize);
@@ -794,15 +791,13 @@ fn sim_data_rebuild_crash_resume_fencing_recomputes_dirty_regions() {
     // Fail Data(0), start rebuild onto `sp0`, advance to checkpoint 5*STEP (region 1), flush `sp0`.
     rig.core.fail_disk(DiskRef::Data(0));
     let sp0 = SimDev::new(lens[0], substream(master, "fence-sp0"));
-    rig.core
-        .replace_disk(DiskRef::Data(0), sp0.clone(), None)
-        .unwrap();
+    rig.core.replace_data_disk(0, sp0.clone()).unwrap();
     let ckpt = 5 * CHUNK;
     {
         let c = rig.core.clone();
         let sp = sp0.clone();
         drive(&mut exe, async move {
-            let rep = c.rebuild_step(ckpt).await.unwrap();
+            let rep = c.data_rebuild_step(ckpt).await.unwrap();
             assert_eq!(rep.progress.cursor, ckpt);
             sp.flush().await.unwrap();
         });
@@ -880,16 +875,15 @@ fn sim_data_rebuild_crash_resume_fencing_recomputes_dirty_regions() {
         }
     );
 
-    // Recover -> resume at `ckpt` -> `rebuild_regions(&[0])` -> finish rebuild -> verify!
+    // Recover -> resume at `ckpt` -> `data_rebuild_regions(&[0])` -> finish rebuild -> verify!
     {
         let c = reopened.clone();
         let sp = sp0.clone();
         drive(&mut exe, async move {
             c.recover().await.unwrap();
-            c.replace_disk_at_cursor(DiskRef::Data(0), sp, None, ckpt)
-                .unwrap();
-            c.rebuild_regions(&[0]).await.unwrap();
-            let done = c.rebuild_step(64 * CHUNK).await.unwrap();
+            c.replace_data_disk_at_cursor(0, sp, ckpt).unwrap();
+            c.data_rebuild_regions(&[0]).await.unwrap();
+            let done = c.data_rebuild_step(64 * CHUNK).await.unwrap();
             assert!(done.progress.done);
             c.settle().await.unwrap();
             let ver = c.verify_step(64 * CHUNK).await.unwrap();
@@ -951,14 +945,11 @@ fn sim_degraded_write_single_missing_transient_parity_partial_rollback_and_fallb
     let rig_a = build_seeded_2d2p(&mut exe, master ^ 1, &lens, &b0, &b1);
     rig_a.core.fail_disk(DiskRef::Data(0));
     let sp_a = SimDev::new(lens[0], substream(master, "sp-a"));
-    rig_a
-        .core
-        .replace_disk(DiskRef::Data(0), sp_a.clone(), None)
-        .unwrap();
+    rig_a.core.replace_data_disk(0, sp_a.clone()).unwrap();
     {
         let c = rig_a.core.clone();
         drive(&mut exe, async move {
-            let rep = c.rebuild_step(CHUNK).await.unwrap();
+            let rep = c.data_rebuild_step(CHUNK).await.unwrap();
             assert!(!rep.progress.done);
         });
     }
@@ -981,7 +972,7 @@ fn sim_degraded_write_single_missing_transient_parity_partial_rollback_and_fallb
                 })
             ));
             // Finish rebuild without crashing: Data(0) promotes Healthy!
-            let done = c.rebuild_step(64 * CHUNK).await.unwrap();
+            let done = c.data_rebuild_step(64 * CHUNK).await.unwrap();
             assert!(done.progress.done);
             assert_eq!(health_for(&c, DiskRef::Data(0)), DiskHealth::Healthy);
             assert_eq!(health_for(&c, DiskRef::Parity(0)), DiskHealth::Healthy);
@@ -1049,14 +1040,11 @@ fn sim_degraded_write_single_missing_transient_parity_partial_rollback_and_fallb
     let rig_c = build_seeded_2d2p(&mut exe, master ^ 3, &lens, &b0, &b1);
     rig_c.core.fail_disk(DiskRef::Data(0));
     let sp_c = SimDev::new(lens[0], substream(master, "sp-c"));
-    rig_c
-        .core
-        .replace_disk(DiskRef::Data(0), sp_c, None)
-        .unwrap();
+    rig_c.core.replace_data_disk(0, sp_c).unwrap();
     {
         let c = rig_c.core.clone();
         drive(&mut exe, async move {
-            let _ = c.rebuild_step(CHUNK).await.unwrap();
+            let _ = c.data_rebuild_step(CHUNK).await.unwrap();
         });
     }
     rig_c.parity[1].push_fault(OpKind::Write, FaultAction::ErrIo { transient: true });
@@ -1081,7 +1069,7 @@ fn sim_degraded_write_single_missing_transient_parity_partial_rollback_and_fallb
                 "Path C: written P must be marked Failed when rollback read on healthy Q fails"
             );
             assert_eq!(health_for(&c, DiskRef::Parity(1)), DiskHealth::Healthy);
-            let done = c.rebuild_step(64 * CHUNK).await.unwrap();
+            let done = c.data_rebuild_step(64 * CHUNK).await.unwrap();
             assert!(done.progress.done);
             assert_eq!(health_for(&c, DiskRef::Data(0)), DiskHealth::Healthy);
 
@@ -1119,7 +1107,7 @@ fn sim_degraded_write_single_missing_transient_parity_partial_rollback_and_fallb
             let ip =
                 ferraid_core::intent::IntentParams::new(UUID, [0x9D; 16], REGION, region_count);
             let log = IntentLog::create(qi, ip).await.unwrap();
-            c.replace_disk(DiskRef::Parity(1), qs, Some(log)).unwrap();
+            c.replace_parity_disk(1, qs, log).unwrap();
         });
     }
     rig_d.core.fail_disk(DiskRef::Data(0));
@@ -1156,14 +1144,11 @@ fn sim_degraded_write_single_missing_transient_parity_partial_rollback_and_fallb
     let rig_d2 = build_seeded_2d2p(&mut exe, master ^ 5, &lens, &b0, &b1);
     rig_d2.core.fail_disk(DiskRef::Data(0));
     let sp_d2 = SimDev::new(lens[0], substream(master, "sp-d2"));
-    rig_d2
-        .core
-        .replace_disk(DiskRef::Data(0), sp_d2, None)
-        .unwrap();
+    rig_d2.core.replace_data_disk(0, sp_d2).unwrap();
     {
         let c = rig_d2.core.clone();
         drive(&mut exe, async move {
-            let _ = c.rebuild_step(CHUNK).await.unwrap();
+            let _ = c.data_rebuild_step(CHUNK).await.unwrap();
         });
     }
     rig_d2.parity[1].push_fault(OpKind::Write, FaultAction::ErrIo { transient: true });

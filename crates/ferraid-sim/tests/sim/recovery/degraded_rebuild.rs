@@ -299,13 +299,13 @@ fn rebuild_case(master: u64, target: DiskRef) {
     rig.core.fail_disk(target);
     let spare = SimDev::new(spare_len, substream(master, "spare"));
     let spare_intent = match target {
-        DiskRef::Data(_) => {
+        DiskRef::Data(i) => {
             rig.core
-                .replace_disk(target, spare.clone(), None)
+                .replace_data_disk(i as usize, spare.clone())
                 .expect("replace");
             None
         }
-        DiskRef::Parity(_) => {
+        DiskRef::Parity(j) => {
             let sp_int = SimDev::new(
                 testkit::intent_dev_len(pc, REGION),
                 substream(master, "spare-intent"),
@@ -315,13 +315,13 @@ fn rebuild_case(master: u64, target: DiskRef) {
                 drive(&mut exe, async move { create_intent(&sp, pc, true).await })
             };
             rig.core
-                .replace_disk(target, spare.clone(), Some(log))
+                .replace_parity_disk(j as usize, spare.clone(), log)
                 .expect("replace");
             Some(sp_int)
         }
     };
 
-    // Drive the rebuild interleaved with live writes to a healthy vdev.
+    // Drive the rebuild/sync interleaved with live writes to a healthy vdev.
     {
         let core = rig.core.clone();
         let sh = Rc::new(RefCell::new(std::mem::take(&mut shadow)));
@@ -333,7 +333,22 @@ fn rebuild_case(master: u64, target: DiskRef) {
         drive(&mut exe, async move {
             let mut k = 0u64;
             loop {
-                let progress = core.rebuild_step(4 * STEP).await.expect("rebuild step");
+                let done = match target {
+                    DiskRef::Data(_) => {
+                        core.data_rebuild_step(4 * STEP)
+                            .await
+                            .expect("data rebuild step")
+                            .progress
+                            .done
+                    }
+                    DiskRef::Parity(_) => {
+                        core.parity_sync_step(4 * STEP)
+                            .await
+                            .expect("parity sync step")
+                            .progress
+                            .done
+                    }
+                };
                 // Interleave a live write on a healthy vdev.
                 let off = (k % 8) * STEP;
                 let mut buf = AlignedBuf::new(LANE as usize);
@@ -345,7 +360,7 @@ fn rebuild_case(master: u64, target: DiskRef) {
                 sh2.borrow_mut()[healthy_vdev][off as usize..(off + LANE) as usize]
                     .copy_from_slice(&pay);
                 k += 1;
-                if progress.progress.done {
+                if done {
                     break;
                 }
             }
@@ -497,8 +512,8 @@ fn replace_disk_with_inflight_read_no_panic() {
     rig.core.fail_disk(DiskRef::Data(0));
     let spare = SimDev::new(lens[0], substream(master, "spare-inflight"));
     rig.core
-        .replace_disk(DiskRef::Data(0), spare.clone(), None)
-        .expect("replace_disk must not panic or fail while a read is in flight");
+        .replace_data_disk(0, spare.clone())
+        .expect("replace_data_disk must not panic or fail while a read is in flight");
 
     // Let the suspended read finish cleanly with the original shadow bytes.
     exe.run_until_stalled();
@@ -514,7 +529,10 @@ fn replace_disk_with_inflight_read_no_panic() {
         let core = rig.core.clone();
         drive(&mut exe, async move {
             loop {
-                let p = core.rebuild_step(8 * STEP).await.expect("rebuild step");
+                let p = core
+                    .data_rebuild_step(8 * STEP)
+                    .await
+                    .expect("rebuild step");
                 if p.progress.done {
                     break;
                 }
@@ -579,13 +597,13 @@ fn fail_disk_mid_rebuild_aborts_and_never_promotes_healthy() {
     rig.core.fail_disk(DiskRef::Data(1));
     let spare1 = SimDev::new(lens[1], substream(master, "spare-1"));
     rig.core
-        .replace_disk(DiskRef::Data(1), spare1.clone(), None)
+        .replace_data_disk(1, spare1.clone())
         .expect("replace 1");
     {
         let core = rig.core.clone();
         drive(&mut exe, async move {
             let p = core
-                .rebuild_step(4 * STEP)
+                .data_rebuild_step(4 * STEP)
                 .await
                 .expect("initial rebuild step");
             assert!(!p.progress.done, "must pause mid-rebuild");
@@ -597,14 +615,14 @@ fn fail_disk_mid_rebuild_aborts_and_never_promotes_healthy() {
     let snap_at_fail = spare1.durable_snapshot();
     let vol_at_fail = spare1.volatile_sector_count();
 
-    // Driving rebuild_step must error out instead of writing more chunks or
+    // Driving data_rebuild_step must error out instead of writing more chunks or
     // promoting the failed target back to Healthy.
     {
         let core = rig.core.clone();
         drive(&mut exe, async move {
             let mut res = Ok(());
             for _ in 0..16 {
-                match core.rebuild_step(16 * STEP).await {
+                match core.data_rebuild_step(16 * STEP).await {
                     Ok(p) if p.progress.done => break,
                     Ok(_) => {}
                     Err(e) => {
@@ -615,7 +633,7 @@ fn fail_disk_mid_rebuild_aborts_and_never_promotes_healthy() {
             }
             assert!(
                 matches!(res, Err(ArrayError::Dev(DevError::Dead))),
-                "rebuild_step must abort with Dead after target is failed mid-rebuild: {res:?}"
+                "data_rebuild_step must abort with Dead after target is failed mid-rebuild: {res:?}"
             );
         });
     }
@@ -628,7 +646,7 @@ fn fail_disk_mid_rebuild_aborts_and_never_promotes_healthy() {
         rig.core.health()
     );
     assert!(
-        rig.core.rebuild_report().is_none(),
+        rig.core.data_rebuild_report().is_none(),
         "aborted rebuild state must be cleared"
     );
     assert_eq!(
@@ -645,13 +663,13 @@ fn fail_disk_mid_rebuild_aborts_and_never_promotes_healthy() {
     // Replacing with a second spare must still succeed and restore the array.
     let spare2 = SimDev::new(lens[1], substream(master, "spare-2"));
     rig.core
-        .replace_disk(DiskRef::Data(1), spare2.clone(), None)
+        .replace_data_disk(1, spare2.clone())
         .expect("second replace after mid-rebuild abort");
     {
         let core = rig.core.clone();
         drive(&mut exe, async move {
             loop {
-                let p = core.rebuild_step(8 * STEP).await.expect("rebuild 2");
+                let p = core.data_rebuild_step(8 * STEP).await.expect("rebuild 2");
                 if p.progress.done {
                     break;
                 }
@@ -725,16 +743,21 @@ fn sim_rebuild_regions_dedups_flushes_and_guards_target() {
         (idev, log)
     };
 
-    // 1. Data target IS supported by rebuild_regions (for crashed data rebuild resume fencing).
+    // 1. Data target IS supported by data_rebuild_regions (for crashed data rebuild resume fencing).
+    //    Cursor must cover the tested region because data_rebuild_regions clamps to `off < cursor`.
     let ref_d0 = rig.data[0].durable_snapshot();
     rig.core.fail_disk(DiskRef::Data(0));
     let d_spare = SimDev::new(lens[0], substream(master, "rr-data-spare"));
     rig.core
-        .replace_disk(DiskRef::Data(0), d_spare.clone(), None)
+        .replace_data_disk_at_cursor(0, d_spare.clone(), REGION)
         .unwrap();
     {
         let core = rig.core.clone();
-        drive(&mut exe, async move { core.rebuild_regions(&[0]).await }).unwrap();
+        drive(
+            &mut exe,
+            async move { core.data_rebuild_regions(&[0]).await },
+        )
+        .unwrap();
     }
     let d_snap = d_spare.durable_snapshot();
     let r0_end = (REGION as usize).min(lens[0] as usize);
@@ -747,16 +770,20 @@ fn sim_rebuild_regions_dedups_flushes_and_guards_target() {
         d_snap[r0_end..].iter().all(|&b| b == 0),
         "untouched regions beyond region 0 must remain zero"
     );
-    assert!(rig.core.cancel_rebuild().is_some());
-    // Restore data[0] before parity rebuild checks.
+    assert!(rig.core.cancel_data_rebuild().is_some());
+    // Restore data[0] before parity sync checks.
     let d_spare2 = SimDev::new(lens[0], substream(master, "rr-data-spare-2"));
-    rig.core
-        .replace_disk(DiskRef::Data(0), d_spare2.clone(), None)
-        .unwrap();
+    rig.core.replace_data_disk(0, d_spare2.clone()).unwrap();
     {
         let core = rig.core.clone();
         drive(&mut exe, async move {
-            assert!(core.rebuild_step(100 * STEP).await.unwrap().progress.done);
+            assert!(
+                core.data_rebuild_step(100 * STEP)
+                    .await
+                    .unwrap()
+                    .progress
+                    .done
+            );
         });
     }
     let mut new_data = rig.data.clone();
@@ -768,28 +795,29 @@ fn sim_rebuild_regions_dedups_flushes_and_guards_target() {
         intents: rig.intents,
     };
 
-    // 2. Empty regions is a no-op Ok(()).
+    // 2. Empty regions is a no-op Ok(()). Install at cursor = 3 * REGION so
+    //    subtest 3 covers regions 0, 1, and 2 while leaving region 3 untouched.
     rig.core.fail_disk(DiskRef::Parity(0));
     let p_spare1 = SimDev::new(p_len, substream(master, "rr-p-spare-1"));
     let (_i_spare1, log1) = make_fresh_intent(&mut exe, "rr-i-spare-1");
     rig.core
-        .replace_disk(DiskRef::Parity(0), p_spare1.clone(), Some(log1))
+        .replace_parity_disk_at_cursor(0, p_spare1.clone(), log1, 3 * REGION)
         .unwrap();
     {
         let core = rig.core.clone();
-        drive(&mut exe, async move { core.rebuild_regions(&[]).await }).unwrap();
+        drive(&mut exe, async move { core.parity_sync_regions(&[]).await }).unwrap();
     }
     assert!(
         rig.core
             .health()
-            .contains(&(DiskRef::Parity(0), DiskHealth::Rebuilding))
+            .contains(&(DiskRef::Parity(0), DiskHealth::Syncing))
     );
 
     // 3. Unsorted/duplicate regions recomputed & flushed matching reference parity; untouched stays 0.
     {
         let core = rig.core.clone();
         drive(&mut exe, async move {
-            core.rebuild_regions(&[2, 0, 2, 1, 0]).await
+            core.parity_sync_regions(&[2, 0, 2, 1, 0]).await
         })
         .unwrap();
     }
@@ -808,11 +836,15 @@ fn sim_rebuild_regions_dedups_flushes_and_guards_target() {
         assert!(snap1[r3_start..].iter().all(|&b| b == 0));
     }
 
-    // 4. Fatal spare write triggers cleanup_dead_rebuild and releases spare handles.
+    // 4. Fatal spare write triggers cleanup_dead_parity_sync and releases spare handles.
     p_spare1.set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
     {
         let core = rig.core.clone();
-        let err = drive(&mut exe, async move { core.rebuild_regions(&[0]).await }).unwrap_err();
+        let err = drive(
+            &mut exe,
+            async move { core.parity_sync_regions(&[0]).await },
+        )
+        .unwrap_err();
         assert!(
             matches!(
                 err,
@@ -829,13 +861,13 @@ fn sim_rebuild_regions_dedups_flushes_and_guards_target() {
             .health()
             .contains(&(DiskRef::Parity(0), DiskHealth::Failed))
     );
-    assert!(rig.core.rebuild_report().is_none());
+    assert!(rig.core.parity_sync_report().is_none());
 
     // 5. Mid-flush fail_disk returns DevError::Dead without promoting spare.
     let p_spare2 = SimDev::new(p_len, substream(master, "rr-p-spare-2"));
     let (_i_spare2, log2) = make_fresh_intent(&mut exe, "rr-i-spare-2");
     rig.core
-        .replace_disk(DiskRef::Parity(0), p_spare2.clone(), Some(log2))
+        .replace_parity_disk_at_cursor(0, p_spare2.clone(), log2, REGION)
         .unwrap();
     p_spare2.push_fault(OpKind::Flush, FaultAction::DelaySteps(12));
     let rr_res: Rc<RefCell<Option<Result<(), ArrayError>>>> = Rc::new(RefCell::new(None));
@@ -843,16 +875,16 @@ fn sim_rebuild_regions_dedups_flushes_and_guards_target() {
         let core = rig.core.clone();
         let out = rr_res.clone();
         exe.spawn(async move {
-            *out.borrow_mut() = Some(core.rebuild_regions(&[0]).await);
+            *out.borrow_mut() = Some(core.parity_sync_regions(&[0]).await);
         });
     }
-    // Wait until the flush fault actually fires and parks `rebuild_regions` mid-flush.
+    // Wait until the flush fault actually fires and parks `parity_sync_regions` mid-flush.
     let p_check = p_spare2.clone();
     let outcome = exe.run_until(move || p_check.fault_fires().delay >= 1, 10_000);
     assert!(matches!(outcome, ferraid_sim::RunOutcome::PredicateMet));
     assert!(
         rr_res.borrow().is_none(),
-        "rebuild_regions must be parked on flush delay"
+        "parity_sync_regions must be parked on flush delay"
     );
     rig.core.fail_disk(DiskRef::Parity(0));
     for _ in 0..64 {
@@ -864,7 +896,7 @@ fn sim_rebuild_regions_dedups_flushes_and_guards_target() {
     let res = rr_res
         .borrow_mut()
         .take()
-        .expect("rebuild_regions must finish after fail_disk");
+        .expect("parity_sync_regions must finish after fail_disk");
     assert!(
         matches!(res, Err(ArrayError::Dev(DevError::Dead))),
         "expected Dead after mid-flush fail_disk, got {res:?}"
@@ -874,7 +906,7 @@ fn sim_rebuild_regions_dedups_flushes_and_guards_target() {
             .health()
             .contains(&(DiskRef::Parity(0), DiskHealth::Failed))
     );
-    assert!(rig.core.rebuild_report().is_none());
+    assert!(rig.core.parity_sync_report().is_none());
 }
 
 #[test]

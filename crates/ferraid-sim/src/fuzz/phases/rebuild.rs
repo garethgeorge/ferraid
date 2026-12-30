@@ -44,13 +44,13 @@ fn cancel_rebuild_with_writers(
         ),
     );
     match target {
-        DiskRef::Data(_) => {
+        DiskRef::Data(i) => {
             h.rig
                 .core
-                .replace_disk(target, spare.clone(), None)
+                .replace_data_disk(i as usize, spare.clone())
                 .map_err(|e| Failure::array(seed, None, format!("cancel-rebuild replace: {e}")))?;
         }
-        DiskRef::Parity(_) => {
+        DiskRef::Parity(j) => {
             let (g, pcover) = (h.geo.clone(), h.pcover());
             let sp_int = SimDev::new(
                 g.intent_dev_len(pcover),
@@ -67,7 +67,7 @@ fn cancel_rebuild_with_writers(
                 .map_err(|context| Failure::array(seed, None, context))?;
             h.rig
                 .core
-                .replace_disk(target, spare.clone(), Some(log))
+                .replace_parity_disk(j as usize, spare.clone(), log)
                 .map_err(|e| Failure::array(seed, None, format!("cancel-rebuild replace: {e}")))?;
         }
     }
@@ -164,41 +164,103 @@ fn cancel_rebuild_with_writers(
         let cres = cres.clone();
         h.exe.spawn(async move {
             let out = async {
-                let r1 = core
-                    .rebuild_step(b1_bytes)
-                    .await
-                    .map_err(|e| format!("cancel_rebuild step1: {e}"))?;
-                if r1.progress.done || r1.target != target || r1.progress.cursor != b1_bytes {
-                    return Err(format!("unexpected rebuild step1 report: {r1:?}"));
-                }
-                let mut expected_cursor = r1.progress.cursor;
+                let mut expected_cursor = match target {
+                    DiskRef::Data(_) => {
+                        let r1 = core
+                            .data_rebuild_step(b1_bytes)
+                            .await
+                            .map_err(|e| format!("cancel_data_rebuild step1: {e}"))?;
+                        if r1.progress.done || r1.target != target || r1.progress.cursor != b1_bytes
+                        {
+                            return Err(format!("unexpected data rebuild step1 report: {r1:?}"));
+                        }
+                        r1.progress.cursor
+                    }
+                    DiskRef::Parity(_) => {
+                        let r1 = core
+                            .parity_sync_step(b1_bytes)
+                            .await
+                            .map_err(|e| format!("cancel_parity_sync step1: {e}"))?;
+                        if r1.progress.done
+                            || !r1.includes_target(target)
+                            || r1.progress.cursor != b1_bytes
+                        {
+                            return Err(format!("unexpected parity sync step1 report: {r1:?}"));
+                        }
+                        r1.progress.cursor
+                    }
+                };
                 if second_step && expected_cursor + step_unit < total_bytes {
                     yield_now().await;
-                    let r2 = core
-                        .rebuild_step(step_unit)
-                        .await
-                        .map_err(|e| format!("cancel_rebuild step2: {e}"))?;
-                    if r2.progress.done || r2.target != target {
-                        return Err(format!("unexpected rebuild step2 report: {r2:?}"));
-                    }
-                    expected_cursor = r2.progress.cursor;
+                    expected_cursor = match target {
+                        DiskRef::Data(_) => {
+                            let r2 = core
+                                .data_rebuild_step(step_unit)
+                                .await
+                                .map_err(|e| format!("cancel_data_rebuild step2: {e}"))?;
+                            if r2.progress.done || r2.target != target {
+                                return Err(format!(
+                                    "unexpected data rebuild step2 report: {r2:?}"
+                                ));
+                            }
+                            r2.progress.cursor
+                        }
+                        DiskRef::Parity(_) => {
+                            let r2 = core
+                                .parity_sync_step(step_unit)
+                                .await
+                                .map_err(|e| format!("cancel_parity_sync step2: {e}"))?;
+                            if r2.progress.done || !r2.includes_target(target) {
+                                return Err(format!("unexpected parity sync step2 report: {r2:?}"));
+                            }
+                            r2.progress.cursor
+                        }
+                    };
                 }
                 if pre_cancel_yield {
                     yield_now().await;
                 }
-                let cancelled = core
-                    .cancel_rebuild()
-                    .ok_or_else(|| "cancel_rebuild returned None".to_string())?;
-                if cancelled.target != target
-                    || cancelled.progress.done
-                    || cancelled.progress.cursor != expected_cursor
-                {
-                    return Err(format!("bad cancel_rebuild report: {cancelled:?}"));
-                }
-                if core.rebuild_report().is_some() || core.cancel_rebuild().is_some() {
-                    return Err("rebuild state lingered after cancel_rebuild".into());
-                }
-                Ok::<u64, String>(cancelled.progress.cursor)
+                let cursor = match target {
+                    DiskRef::Data(_) => {
+                        let cancelled = core
+                            .cancel_data_rebuild()
+                            .ok_or_else(|| "cancel_data_rebuild returned None".to_string())?;
+                        if cancelled.target != target
+                            || cancelled.progress.done
+                            || cancelled.progress.cursor != expected_cursor
+                        {
+                            return Err(format!("bad cancel_data_rebuild report: {cancelled:?}"));
+                        }
+                        if core.data_rebuild_report().is_some()
+                            || core.cancel_data_rebuild().is_some()
+                        {
+                            return Err(
+                                "data rebuild state lingered after cancel_data_rebuild".into()
+                            );
+                        }
+                        cancelled.progress.cursor
+                    }
+                    DiskRef::Parity(_) => {
+                        let cancelled = core
+                            .cancel_parity_sync()
+                            .ok_or_else(|| "cancel_parity_sync returned None".to_string())?;
+                        if !cancelled.includes_target(target)
+                            || cancelled.progress.done
+                            || cancelled.progress.cursor != expected_cursor
+                        {
+                            return Err(format!("bad cancel_parity_sync report: {cancelled:?}"));
+                        }
+                        if core.parity_sync_report().is_some()
+                            || core.cancel_parity_sync().is_some()
+                        {
+                            return Err(
+                                "parity sync state lingered after cancel_parity_sync".into()
+                            );
+                        }
+                        cancelled.progress.cursor
+                    }
+                };
+                Ok::<u64, String>(cursor)
             }
             .await;
             *cres.borrow_mut() = Some(out);
@@ -307,7 +369,8 @@ fn live_flushed_write_surviving(
 
 /// Reopen after a mid-rebuild power cut, run `recover()`, verify out-of-bounds
 /// `start_bytes` rejection (when `check_oob` is set), and resume rebuilding
-/// `target` onto `spare` from `cursor` via `replace_disk_at_cursor`.
+/// `target` onto `spare` from `cursor` via `replace_data_disk_at_cursor` /
+/// `replace_parity_disk_at_cursor`.
 fn reopen_recover_resume_at_cursor(
     h: &mut Harness,
     target: DiskRef,
@@ -359,7 +422,7 @@ fn reopen_recover_resume_at_cursor(
                 let err = h
                     .rig
                     .core
-                    .replace_disk_at_cursor(target, bad_win, None, total + 1);
+                    .replace_data_disk_at_cursor(i as usize, bad_win, total + 1);
                 ensure!(
                     h,
                     matches!(err, Err(ArrayError::Geometry(_)))
@@ -372,12 +435,12 @@ fn reopen_recover_resume_at_cursor(
                 .map_err(|e| Failure::array(seed, None, format!("{what} resume slice: {e}")))?;
             h.rig
                 .core
-                .replace_disk_at_cursor(target, win, None, cursor)
+                .replace_data_disk_at_cursor(i as usize, win, cursor)
                 .map_err(|e| {
                     Failure::array(
                         seed,
                         None,
-                        format!("{what} replace_disk_at_cursor({cursor}): {e}"),
+                        format!("{what} replace_data_disk_at_cursor({cursor}): {e}"),
                     )
                 })?;
         }
@@ -407,11 +470,25 @@ fn reopen_recover_resume_at_cursor(
                 spare.volatile_sector_count() == 0,
                 "{what}: Failed parity spare was written during recovery"
             );
+            // Format fresh all-dirty intent log on standalone intent device;
+            // parity disk [0..pcover) retains flushed bytes 0..cursor.
+            let (g2, pcover) = (h.geo.clone(), h.pcover());
+            let sp_int = h.rig.intents[j as usize].clone();
             if check_oob {
-                let err = h
-                    .rig
-                    .core
-                    .replace_disk_at_cursor(target, spare.clone(), None, total + 1);
+                let g3 = g2.clone();
+                let sp_int_c = sp_int.clone();
+                let bad_ilog = h
+                    .drive(
+                        async move { g3.create_intent(&sp_int_c, pcover, true).await },
+                        what,
+                    )?
+                    .map_err(|context| Failure::array(seed, None, context))?;
+                let err = h.rig.core.replace_parity_disk_at_cursor(
+                    j as usize,
+                    spare.clone(),
+                    bad_ilog,
+                    total + 1,
+                );
                 ensure!(
                     h,
                     matches!(err, Err(ArrayError::Geometry(_)))
@@ -419,10 +496,6 @@ fn reopen_recover_resume_at_cursor(
                     "{what}: out-of-bounds parity start_bytes was not cleanly rejected: {err:?}"
                 );
             }
-            // Format fresh all-dirty intent log on standalone intent device;
-            // parity disk [0..pcover) retains flushed bytes 0..cursor.
-            let (g2, pcover) = (h.geo.clone(), h.pcover());
-            let sp_int = h.rig.intents[j as usize].clone();
             let ilog = h
                 .drive(
                     async move { g2.create_intent(&sp_int, pcover, true).await },
@@ -431,38 +504,55 @@ fn reopen_recover_resume_at_cursor(
                 .map_err(|context| Failure::array(seed, None, context))?;
             h.rig
                 .core
-                .replace_disk_at_cursor(target, spare.clone(), Some(ilog), cursor)
+                .replace_parity_disk_at_cursor(j as usize, spare.clone(), ilog, cursor)
                 .map_err(|e| {
                     Failure::array(
                         seed,
                         None,
-                        format!("{what} parity replace_disk_at_cursor({cursor}): {e}"),
+                        format!("{what} parity replace_parity_disk_at_cursor({cursor}): {e}"),
                     )
                 })?;
         }
     }
-    let snap = h.rig.core.rebuild_report();
-    ensure!(
-        h,
-        snap.is_some_and(|r| {
-            r.target == target
-                && r.progress.cursor == cursor
-                && r.progress.total == total
-                && !r.progress.done
-        }),
-        "{what}: unexpected rebuild_report after resume at cursor {cursor}: {snap:?}"
-    );
+    match target {
+        DiskRef::Data(_) => {
+            let snap = h.rig.core.data_rebuild_report();
+            ensure!(
+                h,
+                snap.is_some_and(|r| {
+                    r.target == target
+                        && r.progress.cursor == cursor
+                        && r.progress.total == total
+                        && !r.progress.done
+                }),
+                "{what}: unexpected data_rebuild_report after resume at cursor {cursor}: {snap:?}"
+            );
+        }
+        DiskRef::Parity(_) => {
+            let snap = h.rig.core.parity_sync_report();
+            ensure!(
+                h,
+                snap.is_some_and(|r| {
+                    r.includes_target(target)
+                        && r.progress.cursor == cursor
+                        && r.progress.total == total
+                        && !r.progress.done
+                }),
+                "{what}: unexpected parity_sync_report after resume at cursor {cursor}: {snap:?}"
+            );
+        }
+    }
     Ok(())
 }
 
 /// Multi-crash `cursor_bytes` checkpointed rebuild resume
-/// (`replace_disk_at_cursor`):
+/// (`replace_data_disk_at_cursor` / `replace_parity_disk_at_cursor`):
 /// 1. Leg 1: rebuild partial batch (`cursor_1 > 0 && !done`), flush spare +
 ///    record `cursor_1`, optionally write an unflushed chunk past `cursor_1`,
-///    then **power cut #1** -> reopen -> recover -> `replace_disk_at_cursor(..., cursor_1)`.
+///    then **power cut #1** -> reopen -> recover -> resume at `cursor_1`.
 /// 2. Leg 2: rebuild more batches (`cursor_2 > cursor_1 && !done`), flush spare
 ///    and record `cursor_2`, optionally write an unflushed chunk past `cursor_2`,
-///    then **power cut #2** -> reopen -> recover -> `replace_disk_at_cursor(..., cursor_2)`.
+///    then **power cut #2** -> reopen -> recover -> resume at `cursor_2`.
 /// 3. Leg 3: finish rebuild to completion (verifying exact remaining write bytes
 ///    `total - cursor_2`), settle, `verify_shadow`, and `audit_durable`.
 fn multi_crash_checkpoint_rebuild(
@@ -494,19 +584,28 @@ fn multi_crash_checkpoint_rebuild(
         let rep1 = h
             .drive(
                 async move {
-                    core.rebuild_step(step1_bytes)
-                        .await
-                        .map_err(|e| e.to_string())
+                    match target {
+                        DiskRef::Data(_) => core
+                            .data_rebuild_step(step1_bytes)
+                            .await
+                            .map(|r| r.progress)
+                            .map_err(|e| e.to_string()),
+                        DiskRef::Parity(_) => core
+                            .parity_sync_step(step1_bytes)
+                            .await
+                            .map(|r| r.progress)
+                            .map_err(|e| e.to_string()),
+                    }
                 },
                 "ckpt rebuild leg1",
             )?
             .map_err(|context| Failure::array(seed, None, context))?;
         ensure!(
             h,
-            rep1.progress.cursor == step1_bytes && rep1.progress.cursor > 0 && !rep1.progress.done,
-            "ckpt rebuild leg1 unexpected report: {rep1:?}"
+            rep1.cursor == step1_bytes && rep1.cursor > 0 && !rep1.done,
+            "ckpt rebuild leg1 unexpected progress: {rep1:?}"
         );
-        rep1.progress.cursor
+        rep1.cursor
     };
 
     if ckpt_rng.random_bool(0.75) {
@@ -532,16 +631,25 @@ fn multi_crash_checkpoint_rebuild(
         let extra = h
             .drive(
                 async move {
-                    core.rebuild_step(step_unit)
-                        .await
-                        .map_err(|e| e.to_string())
+                    match target {
+                        DiskRef::Data(_) => core
+                            .data_rebuild_step(step_unit)
+                            .await
+                            .map(|r| r.progress)
+                            .map_err(|e| e.to_string()),
+                        DiskRef::Parity(_) => core
+                            .parity_sync_step(step_unit)
+                            .await
+                            .map(|r| r.progress)
+                            .map_err(|e| e.to_string()),
+                    }
                 },
                 "ckpt rebuild leg1 unflushed step",
             )?
             .map_err(|context| Failure::array(seed, None, context))?;
         ensure!(
             h,
-            !extra.progress.done,
+            !extra.done,
             "ckpt rebuild leg1 unflushed step unexpectedly completed: {extra:?}"
         );
     }
@@ -559,21 +667,28 @@ fn multi_crash_checkpoint_rebuild(
         let rep2 = h
             .drive(
                 async move {
-                    core.rebuild_step(step2_bytes)
-                        .await
-                        .map_err(|e| e.to_string())
+                    match target {
+                        DiskRef::Data(_) => core
+                            .data_rebuild_step(step2_bytes)
+                            .await
+                            .map(|r| r.progress)
+                            .map_err(|e| e.to_string()),
+                        DiskRef::Parity(_) => core
+                            .parity_sync_step(step2_bytes)
+                            .await
+                            .map(|r| r.progress)
+                            .map_err(|e| e.to_string()),
+                    }
                 },
                 "ckpt rebuild leg2",
             )?
             .map_err(|context| Failure::array(seed, None, context))?;
         ensure!(
             h,
-            rep2.progress.cursor == cursor_1 + step2_bytes
-                && rep2.progress.cursor > cursor_1
-                && !rep2.progress.done,
-            "ckpt rebuild leg2 unexpected report (cursor_1={cursor_1}, step2_bytes={step2_bytes}): {rep2:?}"
+            rep2.cursor == cursor_1 + step2_bytes && rep2.cursor > cursor_1 && !rep2.done,
+            "ckpt rebuild leg2 unexpected progress (cursor_1={cursor_1}, step2_bytes={step2_bytes}): {rep2:?}"
         );
-        rep2.progress.cursor
+        rep2.cursor
     };
 
     if ckpt_rng.random_bool(0.75) {
@@ -598,16 +713,25 @@ fn multi_crash_checkpoint_rebuild(
         let extra2 = h
             .drive(
                 async move {
-                    core.rebuild_step(step_unit)
-                        .await
-                        .map_err(|e| e.to_string())
+                    match target {
+                        DiskRef::Data(_) => core
+                            .data_rebuild_step(step_unit)
+                            .await
+                            .map(|r| r.progress)
+                            .map_err(|e| e.to_string()),
+                        DiskRef::Parity(_) => core
+                            .parity_sync_step(step_unit)
+                            .await
+                            .map(|r| r.progress)
+                            .map_err(|e| e.to_string()),
+                    }
                 },
                 "ckpt rebuild leg2 unflushed step",
             )?
             .map_err(|context| Failure::array(seed, None, context))?;
         ensure!(
             h,
-            !extra2.progress.done,
+            !extra2.done,
             "ckpt rebuild leg2 unflushed step unexpectedly completed: {extra2:?}"
         );
     }
@@ -668,9 +792,19 @@ fn multi_crash_checkpoint_rebuild(
             let rres = rres.clone();
             h.exe.spawn(async move {
                 let out = loop {
-                    match core.rebuild_step(batch3_bytes).await {
-                        Ok(p) if p.progress.done => break Ok(()),
-                        Ok(_) => yield_now().await,
+                    let res = match target {
+                        DiskRef::Data(_) => core
+                            .data_rebuild_step(batch3_bytes)
+                            .await
+                            .map(|r| r.progress.done),
+                        DiskRef::Parity(_) => core
+                            .parity_sync_step(batch3_bytes)
+                            .await
+                            .map(|r| r.progress.done),
+                    };
+                    match res {
+                        Ok(true) => break Ok(()),
+                        Ok(false) => yield_now().await,
                         Err(e) => break Err(format!("ckpt leg3 rebuild: {e}")),
                     }
                 };
@@ -701,11 +835,19 @@ fn multi_crash_checkpoint_rebuild(
         h.drive(
             async move {
                 loop {
-                    let p = core
-                        .rebuild_step(batch3_bytes)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    if p.progress.done {
+                    let done = match target {
+                        DiskRef::Data(_) => core
+                            .data_rebuild_step(batch3_bytes)
+                            .await
+                            .map(|r| r.progress.done)
+                            .map_err(|e| e.to_string())?,
+                        DiskRef::Parity(_) => core
+                            .parity_sync_step(batch3_bytes)
+                            .await
+                            .map(|r| r.progress.done)
+                            .map_err(|e| e.to_string())?,
+                    };
+                    if done {
                         return Ok::<_, String>(());
                     }
                 }
@@ -728,10 +870,13 @@ fn multi_crash_checkpoint_rebuild(
         expected_writes,
         total - cursor_2
     );
+    let idle_after = match target {
+        DiskRef::Data(_) => h.rig.core.data_rebuild_report().is_none(),
+        DiskRef::Parity(_) => h.rig.core.parity_sync_report().is_none(),
+    };
     ensure!(
         h,
-        h.rig.core.health().contains(&(target, DiskHealth::Healthy))
-            && h.rig.core.rebuild_report().is_none(),
+        h.rig.core.health().contains(&(target, DiskHealth::Healthy)) && idle_after,
         "ckpt rebuild did not promote {target:?} to Healthy cleanly"
     );
 
@@ -822,7 +967,7 @@ pub(in crate::fuzz) fn fail_rebuild_phase(
         DiskRef::Data(i) => {
             h.rig
                 .core
-                .replace_disk(target, spare.clone(), None)
+                .replace_data_disk(i as usize, spare.clone())
                 .map_err(|e| h.fail(format!("replace: {e}")))?;
             h.rig.data[i as usize] = spare;
         }
@@ -842,18 +987,18 @@ pub(in crate::fuzz) fn fail_rebuild_phase(
                 .map_err(|context| h.fail(context))?;
             h.rig
                 .core
-                .replace_disk(target, spare.clone(), Some(log))
+                .replace_parity_disk(j as usize, spare.clone(), log)
                 .map_err(|e| h.fail(format!("replace: {e}")))?;
             h.rig.parity[j as usize] = spare;
             h.rig.intents[j as usize] = sp_int;
         }
     }
 
-    // For a parity spare, interleave `clear_idle` mid-rebuild (from a fresh
-    // substream `fr-clear-idle-{n}`) and occasionally cut power mid-rebuild to
-    // verify `clear_idle` never clears a rebuilding parity spare's un-rebuilt
+    // For a parity spare, interleave `clear_idle` mid-sync (from a fresh
+    // substream `fr-clear-idle-{n}`) and occasionally cut power mid-sync to
+    // verify `clear_idle` never clears a syncing parity spare's un-synced
     // regions (#8.1B). When the single-cut arm does not fire and at least 2
-    // step units remain, optionally run the 2-crash `replace_disk_at_cursor`
+    // step units remain, optionally run the 2-crash `replace_parity_disk_at_cursor`
     // checkpoint resume flow.
     if matches!(target, DiskRef::Parity(_)) {
         let mut fr_rng = substream(
@@ -870,11 +1015,11 @@ pub(in crate::fuzz) fn fail_rebuild_phase(
         let first = h
             .drive(
                 async move {
-                    core.rebuild_step(step_bytes)
+                    core.parity_sync_step(step_bytes)
                         .await
                         .map_err(|e| e.to_string())
                 },
-                "parity rebuild first step",
+                "parity sync first step",
             )?
             .map_err(|context| h.fail(context))?;
         if !first.progress.done {
@@ -947,22 +1092,45 @@ pub(in crate::fuzz) fn fail_rebuild_phase(
 
     let core = h.rig.core.clone();
     let final_step_bytes = 8 * step_unit;
-    if core.rebuild_report().is_some() {
-        h.drive(
-            async move {
-                loop {
-                    let p = core
-                        .rebuild_step(final_step_bytes)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    if p.progress.done {
-                        return Ok::<_, String>(());
-                    }
-                }
-            },
-            "rebuild",
-        )?
-        .map_err(|context| h.fail(context))?;
+    match target {
+        DiskRef::Data(_) => {
+            if core.data_rebuild_report().is_some() {
+                h.drive(
+                    async move {
+                        loop {
+                            let p = core
+                                .data_rebuild_step(final_step_bytes)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            if p.progress.done {
+                                return Ok::<_, String>(());
+                            }
+                        }
+                    },
+                    "rebuild",
+                )?
+                .map_err(|context| h.fail(context))?;
+            }
+        }
+        DiskRef::Parity(_) => {
+            if core.parity_sync_report().is_some() {
+                h.drive(
+                    async move {
+                        loop {
+                            let p = core
+                                .parity_sync_step(final_step_bytes)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            if p.progress.done {
+                                return Ok::<_, String>(());
+                            }
+                        }
+                    },
+                    "parity sync",
+                )?
+                .map_err(|context| h.fail(context))?;
+            }
+        }
     }
 
     let core = h.rig.core.clone();

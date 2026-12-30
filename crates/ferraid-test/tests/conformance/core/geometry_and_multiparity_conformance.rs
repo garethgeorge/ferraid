@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::Result;
-use ferraid_core::array::DiskHealth;
+use ferraid_core::array::{DiskHealth, OpKind};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_proto::rpc::PlanAction;
 use ferraid_proto::status::JobTerminalState;
@@ -13,7 +13,7 @@ use ferraid_test::array_rig::{ArrayRig, create_sized_file};
 use ferraid_test::harness::{
     DaemonChild, DaemonOpts, LoopDev, admin_plan_exec, blockdev_getsz, cli_with_var_dir,
     create_short_run_dir, ferraid_binary, os, read_dev, rpc_status, scrub_assert_zero,
-    wait_rpc_rebuild_done, write_marker,
+    wait_rpc_op_done, write_marker,
 };
 use ferraid_test::workload::marker;
 
@@ -112,7 +112,7 @@ fn geometry_4kn_mixed_uneven_and_multiparity_pqr() -> Result<()> {
                 new_dev: l_sp.path().display().to_string(),
             },
         )?;
-        let rb = wait_rpc_rebuild_done(&sock, Duration::from_secs(120))?;
+        let rb = wait_rpc_op_done(&sock, OpKind::Rebuild, Duration::from_secs(120))?;
         assert_eq!(rb.terminal, JobTerminalState::Succeeded);
 
         for (i, (tail_off, m_head, m_tail)) in tails.iter().enumerate() {

@@ -2761,7 +2761,7 @@ fn sim_assemble_for_daemon_and_resume_candidates() {
                 let entry = TaskCheckpoint {
                     task_kind: match old_m.role() {
                         MemberRole::Data => TaskKind::RebuildData,
-                        MemberRole::Parity => TaskKind::RebuildParity,
+                        MemberRole::Parity => TaskKind::ReplaceParity,
                     },
                     clean_pause: rng.random_bool(0.5),
                     phase: 0,

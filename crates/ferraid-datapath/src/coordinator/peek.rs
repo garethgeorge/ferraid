@@ -174,10 +174,10 @@ impl TransitionTracker {
     pub(crate) fn sync_array_state(
         &self,
         recovery_running: bool,
-        health: impl IntoIterator<Item = DiskHealth>,
+        members: impl IntoIterator<Item = (MemberState, DiskHealth)>,
         peek: &PeekHandle,
     ) -> bool {
-        let next = ArrayState::derive(recovery_running, health);
+        let next = ArrayState::derive(recovery_running, members);
         let prev = self.last_array_state.get();
         if next != prev {
             self.last_array_state.set(next);
@@ -274,10 +274,13 @@ impl CoordState {
 
     /// Re-evaluate `ArrayState` and emit `EventKind::StateChanged` on changes.
     pub(super) fn sync_array_state(&self) {
-        let health = self.core.health();
+        let (doc, _) = self.config.current();
         self.transitions.sync_array_state(
             self.jobs.recovery.running(),
-            health.into_iter().map(|(_, h)| h),
+            doc.members_with_refs().map(|(m, dref)| {
+                let h = self.core.disk_health(dref).unwrap_or(DiskHealth::Failed);
+                (m.state, h)
+            }),
             &self.peek,
         );
     }
@@ -353,7 +356,7 @@ impl CoordState {
                 .cloned()
                 .unwrap_or_else(|| Arc::new(AtomicDiskTelemetry::new(self.boot.started_at)));
             disk_telemetry.push(telem);
-            let dev_path = if h == DiskHealth::Rebuilding
+            let dev_path = if matches!(h, DiskHealth::Rebuilding | DiskHealth::Syncing)
                 && let Some((target_dref, ref target_path)) = *rebuild_target
                 && target_dref == m.dref
             {
@@ -378,7 +381,7 @@ impl CoordState {
         let ops = self.jobs.collect_active_progress();
         let state = ArrayState::derive(
             self.jobs.recovery.running(),
-            members.iter().map(|m| m.health),
+            members.iter().map(|m| (m.state, m.health)),
         );
         let intent_degraded_members: Vec<String> = doc
             .members_of(MemberRole::Parity)
@@ -838,13 +841,30 @@ mod tests {
         assert!(tracker.needs_failure_reconcile(3));
 
         // State edge: Recovering -> Healthy -> Degraded (repeated Healthy is a no-op).
-        assert!(tracker.sync_array_state(false, [DiskHealth::Healthy, DiskHealth::Healthy], &peek));
-        assert!(!tracker.sync_array_state(
+        assert!(tracker.sync_array_state(
             false,
-            [DiskHealth::Healthy, DiskHealth::Healthy],
+            [
+                (MemberState::Ok, DiskHealth::Healthy),
+                (MemberState::Ok, DiskHealth::Healthy),
+            ],
             &peek
         ));
-        assert!(tracker.sync_array_state(false, [DiskHealth::Failed, DiskHealth::Healthy], &peek));
+        assert!(!tracker.sync_array_state(
+            false,
+            [
+                (MemberState::Ok, DiskHealth::Healthy),
+                (MemberState::Ok, DiskHealth::Healthy),
+            ],
+            &peek
+        ));
+        assert!(tracker.sync_array_state(
+            false,
+            [
+                (MemberState::Failed, DiskHealth::Failed),
+                (MemberState::Ok, DiskHealth::Healthy),
+            ],
+            &peek
+        ));
 
         // Intent degraded edge: emits once on false -> true transition.
         let names = vec![("p0".to_string(), None), ("p1".to_string(), None)];

@@ -384,18 +384,18 @@ fn topo_replace_with_larger_spare(
         .map_err(|e| Failure::array(seed, None, format!("topo larger spare slice: {e}")))?;
     h.rig
         .core
-        .replace_disk(target, member, None)
+        .replace_data_disk(i, member)
         .map_err(|e| Failure::array(seed, None, format!("topo larger spare replace: {e}")))?;
     h.rig.data[i] = spare;
 
     let core = h.rig.core.clone();
     let step_bytes = 8 * h.geo.step_unit;
-    if core.rebuild_report().is_some() {
+    if core.data_rebuild_report().is_some() {
         h.drive(
             async move {
                 loop {
                     let p = core
-                        .rebuild_step(step_bytes)
+                        .data_rebuild_step(step_bytes)
                         .await
                         .map_err(|e| e.to_string())?;
                     if p.progress.done {

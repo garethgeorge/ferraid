@@ -1261,12 +1261,17 @@ impl Driver<'_> {
     /// Wait until member `name` is healthy again with no rebuild in flight,
     /// then require the recorded rebuild outcome to be a success.
     fn wait_rebuild_settled(&self, name: &str, timeout: Duration) -> Result<(), String> {
+        let op = if name.starts_with("parity-") {
+            OpKind::SyncParity
+        } else {
+            OpKind::Rebuild
+        };
         let info = wait_status(&self.socket, &format!("rebuild of {name}"), timeout, |i| {
             member_health(i, name) == Some(ferraid_core::array::DiskHealth::Healthy)
-                && i.status.op(OpKind::Rebuild).is_none()
+                && i.status.op(op).is_none()
         })
         .map_err(|e| format!("{e:#}"))?;
-        if let Some(last) = info.status.last_job(OpKind::Rebuild)
+        if let Some(last) = info.status.last_job(op)
             && !last.ok()
         {
             return Err(format!(

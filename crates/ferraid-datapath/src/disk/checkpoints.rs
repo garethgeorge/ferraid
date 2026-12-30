@@ -144,12 +144,12 @@ pub fn upsert_checkpoints(
         return Ok(());
     }
     update_checkpoints(path, array_guid, true, |state| {
-        let incoming_is_rebuild = updates.iter().any(|u| u.task_kind.is_rebuild());
-        let incoming_is_clear_or_sync = updates.iter().any(|u| !u.task_kind.is_rebuild());
-        if incoming_is_rebuild && !incoming_is_clear_or_sync {
-            state.entries.retain(|e| e.task_kind.is_rebuild());
-        } else if incoming_is_clear_or_sync && !incoming_is_rebuild {
-            state.entries.retain(|e| !e.task_kind.is_rebuild());
+        let incoming_is_replacement = updates.iter().any(|u| u.task_kind.is_replacement());
+        let incoming_is_clear_or_sync = updates.iter().any(|u| !u.task_kind.is_replacement());
+        if incoming_is_replacement && !incoming_is_clear_or_sync {
+            state.entries.retain(|e| e.task_kind.is_replacement());
+        } else if incoming_is_clear_or_sync && !incoming_is_replacement {
+            state.entries.retain(|e| !e.task_kind.is_replacement());
         }
         for upd in updates {
             if let Some(slot) = state

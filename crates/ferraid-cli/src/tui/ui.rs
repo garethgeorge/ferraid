@@ -5,10 +5,10 @@
 //! so `ratatui::backend::TestBackend` unit tests can inspect every widget
 //! deterministically without a real TTY.
 
-use ferraid_core::array::{DiskHealth, OpKind};
+use ferraid_core::array::DiskHealth;
 use ferraid_core::meta::{MemberRole, MemberState};
 use ferraid_proto::rpc::Severity;
-use ferraid_proto::status::ArrayState;
+use ferraid_proto::status::{ArrayState, LiveJobSnapshot, MemberStatus};
 use ferraid_proto::telemetry::LatencyHist;
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -682,21 +682,27 @@ fn render_active_op(state: &AppState, pool: &PoolSession, area: Rect, buf: &mut 
                 hints.push("[c] Cancel");
             }
         }
-        let target_health = match p.kind {
-            OpKind::SyncParity => Some(DiskHealth::Syncing),
-            OpKind::Clear => Some(DiskHealth::Clearing),
-            OpKind::Rebuild => Some(DiskHealth::Rebuilding),
-            _ => None,
+        let targets: Vec<String> = match &op.snapshot {
+            LiveJobSnapshot::SyncParity(r) => st
+                .members
+                .iter()
+                .filter(|m| m.health == DiskHealth::Syncing && r.includes_target(m.dref))
+                .map(MemberStatus::label)
+                .collect(),
+            LiveJobSnapshot::Rebuild(r) => st
+                .members
+                .iter()
+                .filter(|m| m.health == DiskHealth::Rebuilding && m.dref == r.target)
+                .map(MemberStatus::label)
+                .collect(),
+            LiveJobSnapshot::Clear(_) => st
+                .members
+                .iter()
+                .filter(|m| m.health == DiskHealth::Clearing)
+                .map(MemberStatus::label)
+                .collect(),
+            _ => Vec::new(),
         };
-        let targets: Vec<String> = target_health
-            .map(|h| {
-                st.members
-                    .iter()
-                    .filter(|m| m.health == h)
-                    .map(ferraid_proto::status::MemberStatus::label)
-                    .collect()
-            })
-            .unwrap_or_default();
         let op_heading = if targets.is_empty() {
             p.kind.label().to_string()
         } else {
@@ -795,12 +801,53 @@ fn render_disks_table(state: &AppState, pool: &PoolSession, area: Rect, buf: &mu
             acc.max(io.read_bps).max(io.write_bps)
         });
 
+    let active_sync = st.ops.iter().find_map(|op| match &op.snapshot {
+        LiveJobSnapshot::SyncParity(r) => Some((op, r)),
+        _ => None,
+    });
+    let has_active_rebuild = st
+        .ops
+        .iter()
+        .any(|op| matches!(op.snapshot, LiveJobSnapshot::Rebuild(_)));
+    let disk_health_badge = |m: &MemberStatus| -> (String, Color) {
+        match m.health {
+            DiskHealth::Healthy => ("● healthy".to_string(), Color::Green),
+            DiskHealth::Rebuilding => ("↻ rebuilding".to_string(), Color::Cyan),
+            DiskHealth::Syncing => {
+                let s = if let Some((op, r)) = active_sync {
+                    if r.includes_target(m.dref) {
+                        let suffix = if op.paused { " (paused)" } else { "" };
+                        format!("↻ syncing {}%{suffix}", op.pct())
+                    } else {
+                        "↻ syncing (queued)".to_string()
+                    }
+                } else if has_active_rebuild {
+                    "↻ syncing (queued)".to_string()
+                } else {
+                    "↻ syncing".to_string()
+                };
+                (s, Color::Cyan)
+            }
+            DiskHealth::Clearing => ("↻ clearing".to_string(), Color::Cyan),
+            DiskHealth::ClearingFailed => ("✖ clear-fail".to_string(), Color::Red),
+            DiskHealth::Failed => ("✖ failed".to_string(), Color::Red),
+            DiskHealth::Absent => ("✖ absent".to_string(), Color::Red),
+        }
+    };
+    let health_width = st
+        .members
+        .iter()
+        .map(|m| disk_health_badge(m).0.chars().count() as u16)
+        .max()
+        .unwrap_or(12)
+        .max(12);
+
     let mut header_cells = vec![" ", "DISK", "ROLE", "HEALTH", "IOPS(R/W)", "BW(MiB/s)"];
     let mut constraints = vec![
         Constraint::Length(1),
         Constraint::Length(8),
         Constraint::Length(8),
-        Constraint::Length(12),
+        Constraint::Length(health_width),
         Constraint::Length(9),
         Constraint::Length(10),
     ];
@@ -848,15 +895,7 @@ fn render_disks_table(state: &AppState, pool: &PoolSession, area: Rect, buf: &mu
                 },
                 MemberRole::Data => crate::cli::role_str(m.role),
             };
-            let (health_str, health_color) = match m.health {
-                DiskHealth::Healthy => ("● healthy".to_string(), Color::Green),
-                DiskHealth::Rebuilding => ("↻ rebuilding".to_string(), Color::Cyan),
-                DiskHealth::Syncing => ("↻ syncing".to_string(), Color::Cyan),
-                DiskHealth::Clearing => ("↻ clearing".to_string(), Color::Cyan),
-                DiskHealth::ClearingFailed => ("✖ clear-fail".to_string(), Color::Red),
-                DiskHealth::Failed => ("✖ failed".to_string(), Color::Red),
-                DiskHealth::Absent => ("✖ absent".to_string(), Color::Red),
-            };
+            let (health_str, health_color) = disk_health_badge(m);
             let p50 = rates.read_p50_us.or(rates.write_p50_us);
             let p99 = match (rates.read_p99_us, rates.write_p99_us) {
                 (Some(a), Some(b)) => Some(a.max(b)),
@@ -1414,15 +1453,14 @@ mod tests {
             "footer must hide [c] Cancel during non-cancellable clear:\n{rendered}"
         );
 
-        // Verify `DiskHealth::Syncing` + `ACTIVE OPERATION: sync new parity (...)` + hidden `[c] Cancel`.
+        // Verify `DiskHealth::Syncing` + `ACTIVE OPERATION: sync parity (...)` + hidden `[c] Cancel`.
         let mut sync_info = sample_status_info("tank", Guid([0x21; 16]));
         sync_info.status.members[1].state = MemberState::Syncing;
         sync_info.status.members[1].health = DiskHealth::Syncing;
         let sync_op = OpProgress {
             boot_id: 1,
             job_id: 3,
-            snapshot: LiveJobSnapshot::SyncParity(ferraid_core::array::RebuildReport {
-                target: ferraid_core::disk_ref::DiskRef::Parity(0),
+            snapshot: LiveJobSnapshot::SyncParity(ferraid_core::array::ParitySyncReport {
                 progress: Progress {
                     kind: OpKind::SyncParity,
                     unit: OpUnit::Bytes,
@@ -1431,6 +1469,10 @@ mod tests {
                     done: false,
                 },
                 read_errors: 0,
+                active_disks: 1,
+                promoted_disks: 0,
+                failed_disks: 0,
+                active_slot_mask: 1 << 0,
             }),
             elapsed_ms: 1_000,
             rate: Default::default(),
@@ -1449,9 +1491,12 @@ mod tests {
             }
             sync_rendered.push('\n');
         }
-        assert!(sync_rendered.contains("↻ syncing"), "got:\n{sync_rendered}");
         assert!(
-            sync_rendered.contains("ACTIVE OPERATION: sync new parity (parity-0) ── [p] Pause ─"),
+            sync_rendered.contains("↻ syncing 50%"),
+            "got:\n{sync_rendered}"
+        );
+        assert!(
+            sync_rendered.contains("ACTIVE OPERATION: sync parity (parity-0) ── [p] Pause ─"),
             "got:\n{sync_rendered}"
         );
         assert!(
@@ -1506,6 +1551,98 @@ mod tests {
         assert!(
             !resync_rendered.contains("[p] Pause") && !resync_rendered.contains("[c] Cancel"),
             "footer must hide [p] Pause and [c] Cancel during resync:\n{resync_rendered}"
+        );
+    }
+
+    #[test]
+    fn render_dashboard_attributes_parity_sync_progress_only_to_active_targets() {
+        use crate::test_support::sample_status_info;
+        use crate::tui::state::{AppState, PoolSession};
+        use ferraid_core::array::{OpKind, OpUnit, ParitySyncReport, Progress};
+        use ferraid_core::disk_ref::DiskRef;
+        use ferraid_core::meta::{Guid, MemberState};
+        use ferraid_proto::status::{LiveJobSnapshot, OpProgress};
+        use std::path::PathBuf;
+
+        let mut info = sample_status_info("tank", Guid([0x31; 16]));
+        info.status.members[1].state = MemberState::Syncing;
+        info.status.members[1].health = DiskHealth::Syncing;
+        let mut p1 = info.status.members[1].clone();
+        p1.slot = 1;
+        p1.dref = DiskRef::Parity(1);
+        p1.guid = Guid([0x32; 16]);
+        p1.dev_path = "/dev/sdc".into();
+        info.status.members.push(p1);
+        info.status.ops.push(OpProgress {
+            boot_id: 1,
+            job_id: 4,
+            snapshot: LiveJobSnapshot::SyncParity(ParitySyncReport {
+                progress: Progress {
+                    kind: OpKind::SyncParity,
+                    unit: OpUnit::Bytes,
+                    cursor: 42,
+                    total: 100,
+                    done: false,
+                },
+                read_errors: 0,
+                active_disks: 1,
+                promoted_disks: 0,
+                failed_disks: 0,
+                active_slot_mask: 1 << 0,
+            }),
+            elapsed_ms: 1_000,
+            rate: Default::default(),
+            paused: false,
+            cancellable: true,
+        });
+
+        let mut app = AppState::new(
+            vec![PoolSession::new(
+                "tank".into(),
+                Guid([0x31; 16]),
+                PathBuf::from("/tmp/admin.sock"),
+                PathBuf::from("/tmp/mon.sock"),
+            )],
+            0,
+            1_000,
+        );
+        app.apply_status(0, info);
+
+        let backend = TestBackend::new(120, 34);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| draw(f, &app)).unwrap();
+        let buf = term.backend().buffer();
+        let mut rendered = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                rendered.push_str(buf[(x, y)].symbol());
+            }
+            rendered.push('\n');
+        }
+
+        assert!(
+            rendered.contains("ACTIVE OPERATION: sync parity (parity-0) ──"),
+            "active op title must include only active parity-0:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("sync parity (parity-0, parity-1)"),
+            "queued peer parity-1 must be excluded from active op title:\n{rendered}"
+        );
+        let p0_line = rendered
+            .lines()
+            .find(|l| l.contains("parity-0") && l.contains("parity-P"))
+            .expect("parity-0 row must render");
+        let p1_line = rendered
+            .lines()
+            .find(|l| l.contains("parity-1") && l.contains("parity-Q"))
+            .expect("parity-1 row must render");
+        assert!(
+            p0_line.contains("syncing 42%"),
+            "parity-0 row must show active 42%:\n{p0_line}"
+        );
+        assert!(
+            p1_line.contains("syncing (queued)") && !p1_line.contains("42%"),
+            "parity-1 row must show syncing (queued) without 42%:\n{p1_line}"
         );
     }
 }

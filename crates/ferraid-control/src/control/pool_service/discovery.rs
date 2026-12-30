@@ -186,7 +186,7 @@ pub fn discover_local_pools(run_dir: &Path, host_config_dir: Option<&Path>) -> V
                     doc.array_guid.as_guid() == guid
                         && doc.entries.iter().any(|st| {
                             let expected_state = match st.task_kind {
-                                TaskKind::RebuildData | TaskKind::RebuildParity => {
+                                TaskKind::RebuildData | TaskKind::ReplaceParity => {
                                     MemberState::Failed
                                 }
                                 TaskKind::SyncParity => MemberState::Syncing,

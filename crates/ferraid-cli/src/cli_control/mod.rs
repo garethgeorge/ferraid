@@ -246,7 +246,11 @@ pub(crate) fn cmd_disk_replace_with_interval(
         plan_args,
     )? {
         OnlinePlanOutcome::DryRun(dry_run) => return Ok(dry_run),
-        OnlinePlanOutcome::Executed { job: Some(h), .. } if h.kind == OpKind::Rebuild => h,
+        OnlinePlanOutcome::Executed { job: Some(h), .. }
+            if matches!(h.kind, OpKind::Rebuild | OpKind::SyncParity) =>
+        {
+            h
+        }
         OnlinePlanOutcome::Executed { job, .. } => {
             bail!("daemon accepted disk replace with unexpected job handle: {job:?}");
         }
@@ -302,7 +306,11 @@ pub(crate) fn cmd_disk_reattach_with_interval(
         plan_args,
     )? {
         OnlinePlanOutcome::DryRun(dry_run) => return Ok(dry_run),
-        OnlinePlanOutcome::Executed { job: Some(h), .. } if h.kind == OpKind::Rebuild => h,
+        OnlinePlanOutcome::Executed { job: Some(h), .. }
+            if matches!(h.kind, OpKind::Rebuild | OpKind::SyncParity) =>
+        {
+            h
+        }
         OnlinePlanOutcome::Executed { job, .. } => {
             bail!("daemon accepted disk reattach with unexpected job handle: {job:?}");
         }

@@ -280,27 +280,50 @@ pub(super) fn poll_socket_job_with_interval(
     res
 }
 
-fn rebuild_summary_json(completed: &CompletedJob) -> serde_json::Value {
-    let JobOutcome::Rebuild {
-        disk,
-        guid,
-        dev_path,
-        report,
-    } = &completed.outcome
-    else {
-        return serde_json::Value::Null;
-    };
-    let mut obj = serde_json::json!({
-        "disk": disk,
-        "dev_path": dev_path,
-        "rebuilt_bytes": completed.bytes_rebuilt().unwrap_or(0),
-        "read_errors": report.read_errors,
-        "duration_ms": completed.duration_ms,
-    });
-    if let Some(g) = guid {
-        obj["disk_guid"] = serde_json::json!(g.to_hex());
+fn replacement_summary_json(completed: &CompletedJob) -> serde_json::Value {
+    let bytes = completed.bytes_rebuilt().unwrap_or(0);
+    match &completed.outcome {
+        JobOutcome::Rebuild {
+            disk,
+            guid,
+            dev_path,
+            report,
+        } => {
+            let mut obj = serde_json::json!({
+                "disk": disk,
+                "dev_path": dev_path,
+                "rebuilt_bytes": bytes,
+                "read_errors": report.read_errors,
+                "duration_ms": completed.duration_ms,
+            });
+            if let Some(g) = guid {
+                obj["disk_guid"] = serde_json::json!(g.to_hex());
+            }
+            obj
+        }
+        JobOutcome::SyncParity {
+            disks,
+            guid,
+            dev_path,
+            report,
+        } => {
+            let mut obj = serde_json::json!({
+                "disks": disks,
+                "dev_path": dev_path,
+                "synced_bytes": bytes,
+                "read_errors": report.read_errors,
+                "active_disks": report.active_disks,
+                "promoted_disks": report.promoted_disks,
+                "failed_disks": report.failed_disks,
+                "duration_ms": completed.duration_ms,
+            });
+            if let Some(g) = guid {
+                obj["disk_guid"] = serde_json::json!(g.to_hex());
+            }
+            obj
+        }
+        _ => serde_json::Value::Null,
     }
-    obj
 }
 
 pub(super) fn finish_online_rebuild_with_interval(
@@ -336,11 +359,14 @@ pub(super) fn finish_online_rebuild_with_io_and_interval<W: std::io::Write>(
     pre_out: &mut W,
     interval: Duration,
 ) -> Result<CommandOutcome> {
+    let is_sync = handle.kind == OpKind::SyncParity;
+    let op_word = handle.kind.name();
+    let op_phrase = if is_sync { "parity sync" } else { "rebuild" };
     let mut payload = serde_json::json!({
         "pool": target.pool_name,
         "array_guid": target.pool_guid.to_hex(),
         "disk": disk,
-        "job": "rebuild",
+        "job": op_word,
         "boot_id": handle.boot_id,
         "job_id": handle.job_id,
         "waited": !no_wait,
@@ -350,12 +376,12 @@ pub(super) fn finish_online_rebuild_with_io_and_interval<W: std::io::Write>(
     }
     let started_line = match new_dev {
         Some(dev) => format!(
-            "rebuild of {disk} onto {} started in pool '{}'",
+            "{op_phrase} of {disk} onto {} started in pool '{}'",
             dev.display(),
             target.pool_name
         ),
         None => format!(
-            "full rebuild of {disk} onto its recorded device started in pool '{}'",
+            "full {op_phrase} of {disk} onto its recorded device started in pool '{}'",
             target.pool_name
         ),
     };
@@ -371,7 +397,7 @@ pub(super) fn finish_online_rebuild_with_io_and_interval<W: std::io::Write>(
         let _ = writeln!(pre_out, "{started_line}");
         let _ = writeln!(
             pre_out,
-            "watching progress (Ctrl-C detaches; the rebuild keeps running in the worker -- \
+            "watching progress (Ctrl-C detaches; the {op_phrase} keeps running in the worker -- \
              re-check with `ferraid status {}`)",
             target.pool_name
         );
@@ -385,34 +411,61 @@ pub(super) fn finish_online_rebuild_with_io_and_interval<W: std::io::Write>(
         !plan_args.json,
         interval,
     )?;
-    let JobOutcome::Rebuild {
-        disk: rebuilt_disk,
-        guid: rebuilt_guid,
-        dev_path,
-        report,
-    } = &completed.outcome
-    else {
-        bail!(
-            "unexpected job outcome for rebuild (got {})",
-            completed.kind().name()
-        );
-    };
+    let (member_display, dev_path, read_errors, bytes_label, payload_key) =
+        match (handle.kind, &completed.outcome) {
+            (
+                OpKind::Rebuild,
+                JobOutcome::Rebuild {
+                    disk: rebuilt_disk,
+                    guid: rebuilt_guid,
+                    dev_path,
+                    report,
+                },
+            ) => (
+                ferraid_core::meta::format_member_display_opt(rebuilt_disk, *rebuilt_guid),
+                Some(dev_path.as_str()),
+                report.read_errors,
+                "rebuilt:  ",
+                "rebuild",
+            ),
+            (
+                OpKind::SyncParity,
+                JobOutcome::SyncParity {
+                    disks,
+                    guid,
+                    dev_path,
+                    report,
+                },
+            ) => (
+                ferraid_core::meta::format_member_display_opt(disks, *guid),
+                dev_path.as_deref(),
+                report.read_errors,
+                "synced:   ",
+                "sync",
+            ),
+            _ => bail!(
+                "unexpected job outcome for {op_phrase} (got {})",
+                completed.kind().name()
+            ),
+        };
     let bytes = completed.bytes_rebuilt().unwrap_or(0);
     if let JobTerminalState::Failed { ref message } = completed.terminal {
-        return Err(CliExitError::error(format!("rebuild failed: {message}")).into());
+        return Err(CliExitError::error(format!("{op_phrase} failed: {message}")).into());
     }
     let exit_class = classify_completed_job(&completed);
-    let member_display = ferraid_core::meta::format_member_display_opt(rebuilt_disk, *rebuilt_guid);
     let mut human = String::new();
-    let _ = writeln!(human, "{}", job_heading("rebuild", &completed.terminal));
-    let _ = writeln!(human, "  member:    {member_display} (now on {dev_path})");
-    let _ = writeln!(human, "  rebuilt:   {}", human_bytes(bytes));
-    if report.read_errors > 0 {
+    let _ = writeln!(human, "{}", job_heading(op_phrase, &completed.terminal));
+    if let Some(dev) = dev_path {
+        let _ = writeln!(human, "  member:    {member_display} (now on {dev})");
+    } else {
+        let _ = writeln!(human, "  member:    {member_display}");
+    }
+    let _ = writeln!(human, "  {bytes_label} {}", human_bytes(bytes));
+    if read_errors > 0 {
         let _ = writeln!(
             human,
-            "  errors:    {} read error(s) on survivors during the rebuild \
-             (reconstructed around; check `ferraid status` for per-disk counts)",
-            report.read_errors
+            "  errors:    {read_errors} read error(s) on survivors during the {op_phrase} \
+             (reconstructed around; check `ferraid status` for per-disk counts)"
         );
     }
     let _ = writeln!(
@@ -422,6 +475,6 @@ pub(super) fn finish_online_rebuild_with_io_and_interval<W: std::io::Write>(
         human_rate(bytes, completed.duration_ms)
     );
     payload["terminal"] = serde_json::to_value(&completed.terminal)?;
-    payload["rebuild"] = rebuild_summary_json(&completed);
+    payload[payload_key] = replacement_summary_json(&completed);
     CommandOutcome::with_class(exit_class, Some(human), &payload)
 }

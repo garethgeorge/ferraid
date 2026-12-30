@@ -1,24 +1,23 @@
 //! A managed parity disk owning an algebraic `ParitySlotState` and a shared
 //! `Rc<Cell<DiskMetrics>>` cell.
 //!
-//! The write gate is `ParityDiskManager::accepts_writes` == `Healthy | Rebuilding | Syncing`:
-//! a **Rebuilding** or **Syncing** parity disk KEEPS receiving RMW delta
-//! writes (behind the cursor they keep the populated region current; ahead of
-//! it they scribble on garbage the sweep overwrites anyway). This is the
-//! deliberate OTHER half of the rebuild asymmetry from `DataDiskManager` — do
-//! not unify them.
+//! The write gate is `ParityDiskManager::accepts_writes` == `Healthy | Syncing`:
+//! a **Syncing** parity disk (whether a replacement parity spare or a newly
+//! added parity member) KEEPS receiving RMW delta writes (behind the cursor
+//! they keep the populated region current; ahead of it they scribble on
+//! garbage the sweep overwrites anyway). This is the deliberate OTHER half of
+//! the rebuild/sync asymmetry from `DataDiskManager` — do not unify them.
 //!
 //! # Structural handle-drop & capability-lease invariants
 //!
 //! Backing device (`dev`) and write-intent log (`intent`) handles live ONLY
-//! inside `ParitySlotState::Healthy`, `ParitySlotState::Rebuilding`, and
-//! `ParitySlotState::Syncing`.
+//! inside `ParitySlotState::Healthy` and `ParitySlotState::Syncing`.
 //! `ParityDiskManager` exposes no raw `set_health` and no state-blind
 //! `read_at`/`write_at`/`flush`: every transition into `Failed` or `Absent`
 //! replaces `self.state` with `ParitySlotState::Failed` or
 //! `ParitySlotState::Absent`, atomically dropping BOTH `dev` and `intent`
 //! handles. Payload I/O goes through generation-stamped `WritableParity` /
-//! `HealthyParity` leases or `ParityDiskManager::{write_rebuilding, flush_rebuilding}`.
+//! `HealthyParity` leases or `ParityDiskManager::{write_syncing, flush_syncing}`.
 //!
 //! `metrics: Rc<Cell<DiskMetrics>>` lives directly on `ParityDiskManager`
 //! **outside** `RefCell<ParitySlotState<D>>`, so [`IntentMeteredDev`] updates
@@ -48,7 +47,7 @@ pub struct IntentMeteredDev<D: BlockDev> {
     metrics: Rc<Cell<DiskMetrics>>,
     /// When bound to a [`ParityDiskManager`], `(expected_gen, current_gen)`
     /// suppresses late error attribution after the slot advances to a newer
-    /// `install_gen` (e.g., `fail -> install_rebuilding(B) -> cancel_rebuilding`).
+    /// `install_gen` (e.g., `fail -> install_replacement(B) -> cancel_syncing`).
     install_gen: Option<(u64, Rc<Cell<u64>>)>,
 }
 
@@ -189,26 +188,20 @@ pub enum MarkDirtyOutcome {
 
 /// Algebraic state of one parity slot.
 ///
-/// Only [`Self::Healthy`], [`Self::Rebuilding`], and [`Self::Syncing`] hold
-/// `(dev, intent)` handles; [`Self::Failed`] and [`Self::Absent`] carry zero
-/// handles by construction so no parity failure, absence, or rebuild-cancel
-/// transition can ever leak either handle.
+/// Only [`Self::Healthy`] and [`Self::Syncing`] hold `(dev, intent)` handles;
+/// [`Self::Failed`] and [`Self::Absent`] carry zero handles by construction so
+/// no parity failure, absence, or replacement-cancel transition can ever leak
+/// either handle.
 pub(crate) enum ParitySlotState<D: BlockDev> {
     /// Active, consistent parity member paired with its write-intent log.
     Healthy {
         dev: Rc<D>,
         intent: Rc<IntentLog<IntentMeteredDev<D>>>,
     },
-    /// Replacement parity spare being refilled from survivors (continues
-    /// accepting RMW delta writes and intent marks; keeps its all-dirty log
-    /// until promoted to [`Self::Healthy`]).
-    Rebuilding {
-        dev: Rc<D>,
-        intent: Rc<IntentLog<IntentMeteredDev<D>>>,
-    },
-    /// Newly added parity disk being populated online via single-pass
-    /// `SyncParity` (accepts live parity delta writes and intent marks; never
-    /// read for reconstruction until promoted to [`Self::Healthy`]).
+    /// Parity disk (either a replacement spare or a newly added parity member)
+    /// being populated online via `parity_sync` (accepts live parity delta
+    /// writes and intent marks; keeps its all-dirty log and is never read for
+    /// reconstruction until promoted to [`Self::Healthy`]).
     Syncing {
         dev: Rc<D>,
         intent: Rc<IntentLog<IntentMeteredDev<D>>>,
@@ -223,7 +216,6 @@ impl<D: BlockDev> ParitySlotState<D> {
     const fn health(&self) -> DiskHealth {
         match self {
             Self::Healthy { .. } => DiskHealth::Healthy,
-            Self::Rebuilding { .. } => DiskHealth::Rebuilding,
             Self::Syncing { .. } => DiskHealth::Syncing,
             Self::Failed => DiskHealth::Failed,
             Self::Absent => DiskHealth::Absent,
@@ -232,18 +224,14 @@ impl<D: BlockDev> ParitySlotState<D> {
 
     fn dev(&self) -> Option<&Rc<D>> {
         match self {
-            Self::Healthy { dev, .. }
-            | Self::Rebuilding { dev, .. }
-            | Self::Syncing { dev, .. } => Some(dev),
+            Self::Healthy { dev, .. } | Self::Syncing { dev, .. } => Some(dev),
             Self::Failed | Self::Absent => None,
         }
     }
 
     fn intent(&self) -> Option<&Rc<IntentLog<IntentMeteredDev<D>>>> {
         match self {
-            Self::Healthy { intent, .. }
-            | Self::Rebuilding { intent, .. }
-            | Self::Syncing { intent, .. } => Some(intent),
+            Self::Healthy { intent, .. } | Self::Syncing { intent, .. } => Some(intent),
             Self::Failed | Self::Absent => None,
         }
     }
@@ -258,14 +246,14 @@ pub struct ParityDiskManager<D: BlockDev> {
     /// updates intent metrics during `.await` with zero `RefCell` conflict.
     metrics: Rc<Cell<DiskMetrics>>,
     /// Algebraic state owning `(dev, intent)` strictly in `Healthy` /
-    /// `Rebuilding` / `Syncing`. Async methods clone the needed `Rc` and release
-    /// the borrow BEFORE `.await`.
+    /// `Syncing`. Async methods clone the needed `Rc` and release the borrow
+    /// BEFORE `.await`.
     state: RefCell<ParitySlotState<D>>,
-    /// Monotonic generation incremented ONLY on [`Self::install_rebuilding`]
-    /// (never on [`Self::promote_rebuilding_to_healthy`], so a rebuilding
-    /// parity disk that promotes mid-write seamlessly stays on the same
-    /// generation). Shared with [`IntentMeteredDev`] so retired intent handles
-    /// never pollute a newer spare's metrics.
+    /// Monotonic generation incremented ONLY on [`Self::install_replacement`]
+    /// (never on [`Self::promote_syncing_to_healthy`], so a syncing parity
+    /// disk that promotes mid-write seamlessly stays on the same generation).
+    /// Shared with [`IntentMeteredDev`] so retired intent handles never
+    /// pollute a newer spare's metrics.
     install_gen: Rc<Cell<u64>>,
     intent_location: Cell<IntentLocation>,
     external_policy: Cell<ExternalIntentErrorPolicy>,
@@ -279,22 +267,22 @@ pub struct ParityDiskManager<D: BlockDev> {
 }
 
 /// Zero-cost borrowed capability lease proving a [`ParityDiskManager`] was
-/// writable (`REQUIRE_HEALTHY == false`: `Healthy | Rebuilding | Syncing`) or
-/// strictly healthy (`REQUIRE_HEALTHY == true`: `Healthy`) at `install_gen`
-/// when acquired.
+/// writable (`REQUIRE_HEALTHY == false`: `Healthy | Syncing`) or strictly
+/// healthy (`REQUIRE_HEALTHY == true`: `Healthy`) at `install_gen` when
+/// acquired.
 ///
 /// Every I/O method re-verifies the slot state and `install_gen ==
 /// self.install_gen` before issuing device I/O. Because
-/// [`ParityDiskManager::promote_rebuilding_to_healthy`] preserves
-/// `install_gen`, a [`WritableParity`] lease acquired while `Rebuilding` or
-/// `Syncing` stays valid across promotion to `Healthy`.
+/// [`ParityDiskManager::promote_syncing_to_healthy`] preserves `install_gen`,
+/// a [`WritableParity`] lease acquired while `Syncing` stays valid across
+/// promotion to `Healthy`.
 pub(crate) struct ParityLease<'a, D: BlockDev, const REQUIRE_HEALTHY: bool> {
     disk: &'a ParityDiskManager<D>,
     install_gen: u64,
 }
 
-/// Borrowed capability lease requiring `Healthy | Rebuilding | Syncing` on the
-/// same `install_gen`.
+/// Borrowed capability lease requiring `Healthy | Syncing` on the same
+/// `install_gen`.
 pub(crate) type WritableParity<'a, D> = ParityLease<'a, D, false>;
 
 /// Borrowed capability lease requiring strictly `Healthy` on the same
@@ -316,15 +304,10 @@ impl<D: BlockDev, const REQUIRE_HEALTHY: bool> ParityLease<'_, D, REQUIRE_HEALTH
         }
         match &*self.disk.state.borrow() {
             ParitySlotState::Healthy { dev, .. } => Some(Rc::clone(dev)),
-            ParitySlotState::Rebuilding { dev, .. } | ParitySlotState::Syncing { dev, .. }
-                if !REQUIRE_HEALTHY =>
-            {
-                Some(Rc::clone(dev))
+            ParitySlotState::Syncing { dev, .. } if !REQUIRE_HEALTHY => Some(Rc::clone(dev)),
+            ParitySlotState::Syncing { .. } | ParitySlotState::Failed | ParitySlotState::Absent => {
+                None
             }
-            ParitySlotState::Rebuilding { .. }
-            | ParitySlotState::Syncing { .. }
-            | ParitySlotState::Failed
-            | ParitySlotState::Absent => None,
         }
     }
 
@@ -336,9 +319,7 @@ impl<D: BlockDev, const REQUIRE_HEALTHY: bool> ParityLease<'_, D, REQUIRE_HEALTH
         }
         match &*self.disk.state.borrow() {
             ParitySlotState::Healthy { .. } => true,
-            ParitySlotState::Rebuilding { .. } | ParitySlotState::Syncing { .. } => {
-                !REQUIRE_HEALTHY
-            }
+            ParitySlotState::Syncing { .. } => !REQUIRE_HEALTHY,
             ParitySlotState::Failed | ParitySlotState::Absent => false,
         }
     }
@@ -544,23 +525,20 @@ impl<D: BlockDev> ParityDiskManager<D> {
         self.health() == DiskHealth::Absent
     }
 
-    /// Parity delta writes are accepted while `Healthy`, `Rebuilding`, or `Syncing`.
+    /// Parity delta writes are accepted while `Healthy` or `Syncing`.
     pub(crate) fn accepts_writes(&self) -> bool {
-        matches!(
-            self.health(),
-            DiskHealth::Healthy | DiskHealth::Rebuilding | DiskHealth::Syncing
-        )
+        matches!(self.health(), DiskHealth::Healthy | DiskHealth::Syncing)
     }
 
-    /// True if a backing device handle is currently installed (`Healthy`,
-    /// `Rebuilding`, or `Syncing`). Always equals [`Self::has_intent`].
+    /// True if a backing device handle is currently installed (`Healthy` or
+    /// `Syncing`). Always equals [`Self::has_intent`].
     #[cfg(test)]
     pub(crate) fn has_dev(&self) -> bool {
         self.state.borrow().dev().is_some()
     }
 
-    /// True if an intent log handle is currently installed (`Healthy`,
-    /// `Rebuilding`, or `Syncing`). Always equals [`Self::has_dev`].
+    /// True if an intent log handle is currently installed (`Healthy` or
+    /// `Syncing`). Always equals [`Self::has_dev`].
     #[cfg(test)]
     pub(crate) fn has_intent(&self) -> bool {
         self.state.borrow().intent().is_some()
@@ -642,11 +620,11 @@ impl<D: BlockDev> ParityDiskManager<D> {
     }
 
     /// Atomically install a replacement parity spare and its fresh intent log,
-    /// entering [`ParitySlotState::Rebuilding`], incrementing `install_gen`,
+    /// entering [`ParitySlotState::Syncing`], incrementing `install_gen`,
     /// updating cached `len`/`io_align`, clearing any latched `intent_degraded`
     /// flag, and resetting physical-disk counters (returning the evicted
     /// physical metrics for archival into `ArrayCore::retired_stats`).
-    pub(crate) fn install_rebuilding(&self, new_dev: D, new_intent: IntentLog<D>) -> DiskMetrics {
+    pub(crate) fn install_replacement(&self, new_dev: D, new_intent: IntentLog<D>) -> DiskMetrics {
         self.io_align.set(new_dev.io_align());
         self.len.set(new_dev.len_bytes());
         let next_gen = self
@@ -666,7 +644,7 @@ impl<D: BlockDev> ParityDiskManager<D> {
         }
         let evicted = std::mem::replace(
             &mut *self.state.borrow_mut(),
-            ParitySlotState::Rebuilding {
+            ParitySlotState::Syncing {
                 dev: Rc::new(new_dev),
                 intent: Rc::new(metered),
             },
@@ -676,16 +654,14 @@ impl<D: BlockDev> ParityDiskManager<D> {
         evicted_metrics
     }
 
-    /// Promote a `Rebuilding` or `Syncing` parity disk to
-    /// [`ParitySlotState::Healthy`] once population has flushed durably.
-    /// Returns `true` iff it was `Rebuilding` or `Syncing`.
-    pub(crate) fn promote_rebuilding_to_healthy(&self) -> bool {
+    /// Promote a `Syncing` parity disk to [`ParitySlotState::Healthy`] once
+    /// population has flushed durably. Returns `true` iff it was `Syncing`.
+    pub(crate) fn promote_syncing_to_healthy(&self) -> bool {
         let promoted = {
             let mut st = self.state.borrow_mut();
             let cur = std::mem::replace(&mut *st, ParitySlotState::Failed);
             match cur {
-                ParitySlotState::Rebuilding { dev, intent }
-                | ParitySlotState::Syncing { dev, intent } => {
+                ParitySlotState::Syncing { dev, intent } => {
                     *st = ParitySlotState::Healthy { dev, intent };
                     true
                 }
@@ -701,16 +677,13 @@ impl<D: BlockDev> ParityDiskManager<D> {
         promoted
     }
 
-    /// Cancel an active parity rebuild or sync: transition
-    /// `Rebuilding | Syncing -> Failed` without inflating `metrics.failed` and
-    /// atomically drop both `dev` and `intent` handles.
-    pub(crate) fn cancel_rebuilding(&self) {
+    /// Cancel an active parity replacement sync: transition
+    /// `Syncing -> Failed` without inflating `metrics.failed` and atomically
+    /// drop both `dev` and `intent` handles.
+    pub(crate) fn cancel_syncing(&self) {
         let evicted = {
             let mut st = self.state.borrow_mut();
-            if matches!(
-                *st,
-                ParitySlotState::Rebuilding { .. } | ParitySlotState::Syncing { .. }
-            ) {
+            if matches!(*st, ParitySlotState::Syncing { .. }) {
                 Some(std::mem::replace(&mut *st, ParitySlotState::Failed))
             } else {
                 None
@@ -935,7 +908,7 @@ impl<D: BlockDev> ParityDiskManager<D> {
     // ---- payload IO -------------------------------------------------------
 
     /// Acquire a borrowed [`WritableParity`] capability lease iff this parity
-    /// slot is currently `Healthy`, `Rebuilding`, or `Syncing`.
+    /// slot is currently `Healthy` or `Syncing`.
     pub(crate) fn as_writable(&self) -> Option<WritableParity<'_, D>> {
         if self.state.borrow().dev().is_some() {
             Some(WritableParity {
@@ -960,13 +933,11 @@ impl<D: BlockDev> ParityDiskManager<D> {
         }
     }
 
-    /// Write a reconstructed chunk onto a `Rebuilding` or `Syncing` parity slot.
-    pub(crate) async fn write_rebuilding(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
+    /// Write a synced chunk onto a `Syncing` parity slot.
+    pub(crate) async fn write_syncing(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
         let install_gen = self.install_gen.get();
         let dev = match &*self.state.borrow() {
-            ParitySlotState::Rebuilding { dev, .. } | ParitySlotState::Syncing { dev, .. } => {
-                Rc::clone(dev)
-            }
+            ParitySlotState::Syncing { dev, .. } => Rc::clone(dev),
             ParitySlotState::Healthy { .. } | ParitySlotState::Failed | ParitySlotState::Absent => {
                 return Err(DevError::Dead);
             }
@@ -974,14 +945,11 @@ impl<D: BlockDev> ParityDiskManager<D> {
         self.write_pinned_dev(install_gen, dev, off, buf).await
     }
 
-    /// Flush a `Rebuilding` or `Syncing` parity slot before promoting it to
-    /// `Healthy`.
-    pub(crate) async fn flush_rebuilding(&self) -> DevResult<()> {
+    /// Flush a `Syncing` parity slot before promoting it to `Healthy`.
+    pub(crate) async fn flush_syncing(&self) -> DevResult<()> {
         let install_gen = self.install_gen.get();
         let dev = match &*self.state.borrow() {
-            ParitySlotState::Rebuilding { dev, .. } | ParitySlotState::Syncing { dev, .. } => {
-                Rc::clone(dev)
-            }
+            ParitySlotState::Syncing { dev, .. } => Rc::clone(dev),
             ParitySlotState::Healthy { .. } | ParitySlotState::Failed | ParitySlotState::Absent => {
                 return Err(DevError::Dead);
             }
@@ -1173,37 +1141,37 @@ mod tests {
         assert_eq!(Rc::strong_count(&dev_tok), 1);
         assert_eq!(Rc::strong_count(&intent_tok), 1);
 
-        // 2. Rebuilding -> cancel_rebuilding() drops both spare handles without bumping failed.
+        // 2. Syncing (replacement) -> cancel_syncing() drops both spare handles without bumping failed.
         let (sp_dev, sp_dev_tok, sp_log, sp_intent_tok, _) = make_token_pair();
-        let evicted = mgr.install_rebuilding(sp_dev, sp_log);
+        let evicted = mgr.install_replacement(sp_dev, sp_log);
         assert_eq!(evicted.failed, 1);
         assert_eq!(mgr.metrics().failed, 0);
-        assert_eq!(mgr.health(), DiskHealth::Rebuilding);
+        assert_eq!(mgr.health(), DiskHealth::Syncing);
         assert_eq!(Rc::strong_count(&sp_dev_tok), 2);
         assert_eq!(Rc::strong_count(&sp_intent_tok), 2);
-        mgr.cancel_rebuilding();
+        mgr.cancel_syncing();
         assert_eq!(mgr.health(), DiskHealth::Failed);
         assert_eq!(mgr.metrics().failed, 0);
         assert_eq!(Rc::strong_count(&sp_dev_tok), 1);
         assert_eq!(Rc::strong_count(&sp_intent_tok), 1);
 
-        // 3. Rebuilding -> promote -> mark_absent() drops both handles.
+        // 3. Syncing (replacement) -> promote -> mark_absent() drops both handles.
         let (sp2_dev, sp2_dev_tok, sp2_log, sp2_intent_tok, _) = make_token_pair();
-        mgr.install_rebuilding(sp2_dev, sp2_log);
-        assert!(mgr.promote_rebuilding_to_healthy());
+        mgr.install_replacement(sp2_dev, sp2_log);
+        assert!(mgr.promote_syncing_to_healthy());
         assert_eq!(mgr.health(), DiskHealth::Healthy);
         mgr.mark_absent();
         assert_eq!(mgr.health(), DiskHealth::Absent);
         assert_eq!(Rc::strong_count(&sp2_dev_tok), 1);
         assert_eq!(Rc::strong_count(&sp2_intent_tok), 1);
 
-        // 3b. Syncing -> promote preserves install_gen; new_syncing -> fail drops both handles.
+        // 3b. Syncing (newly added) -> promote preserves install_gen; new_syncing -> fail drops both handles.
         let (sy_dev, sy_dev_tok, sy_log, sy_intent_tok, _) = make_token_pair();
         let sync_mgr =
             ParityDiskManager::new_syncing(DiskRef::Parity(1), ParityKind::Q, sy_dev, sy_log);
         assert_eq!(sync_mgr.health(), DiskHealth::Syncing);
         assert_eq!(sync_mgr.install_gen(), 0);
-        assert!(sync_mgr.promote_rebuilding_to_healthy());
+        assert!(sync_mgr.promote_syncing_to_healthy());
         assert_eq!(sync_mgr.health(), DiskHealth::Healthy);
         assert_eq!(sync_mgr.install_gen(), 0);
         sync_mgr.fail();
@@ -1260,21 +1228,21 @@ mod tests {
         let h0 = mgr.as_healthy().expect("gen-0 healthy");
         assert!(w0.is_valid() && h0.is_valid());
 
-        // Fail + install rebuilding spare increments install_gen and invalidates gen-0 leases.
+        // Fail + install replacement spare increments install_gen and invalidates gen-0 leases.
         mgr.fail();
         assert_eq!(mgr.install_gen(), 0);
         assert!(!w0.is_valid() && !h0.is_valid());
 
         let (sp1, _, sp1_log, _, _) = make_token_pair();
-        mgr.install_rebuilding(sp1, sp1_log);
+        mgr.install_replacement(sp1, sp1_log);
         assert_eq!(mgr.install_gen(), 1);
         assert!(!w0.is_valid() && !h0.is_valid());
         assert!(mgr.as_healthy().is_none());
 
-        // WritableParity acquired while Rebuilding stays valid across promote_rebuilding_to_healthy.
+        // WritableParity acquired while Syncing stays valid across promote_syncing_to_healthy.
         let w1 = mgr.as_writable().expect("gen-1 writable");
         assert!(w1.is_valid());
-        assert!(mgr.promote_rebuilding_to_healthy());
+        assert!(mgr.promote_syncing_to_healthy());
         assert_eq!(mgr.install_gen(), 1);
         assert!(w1.is_valid());
         assert!(!w0.is_valid() && !h0.is_valid());
@@ -1343,11 +1311,11 @@ mod tests {
         assert!(poll_once(m_fut.as_mut()).is_pending());
         assert!(p_rg.parked.get() && p_wg.parked.get() && i_wg.parked.get());
 
-        // Transition: fail -> install_rebuilding(B) -> cancel_rebuilding (current dev/intent are None!).
+        // Transition: fail -> install_replacement(B) -> cancel_syncing (current dev/intent are None!).
         mgr.fail();
         let (p_b, _, log_b, _, _, _, _) = make_parked_pair();
-        mgr.install_rebuilding(p_b, log_b);
-        mgr.cancel_rebuilding();
+        mgr.install_replacement(p_b, log_b);
+        mgr.cancel_syncing();
         assert_eq!(mgr.health(), DiskHealth::Failed);
         assert!(!mgr.has_dev() && !mgr.has_intent());
         assert_eq!(mgr.install_gen(), 1);

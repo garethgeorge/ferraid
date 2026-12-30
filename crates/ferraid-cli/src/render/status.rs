@@ -6,7 +6,7 @@ use ferraid_core::meta::{MemberRole, MemberState};
 use ferraid_proto::rpc::{FailureReason, StatusInfo};
 use ferraid_proto::status::{
     ArrayState, ArrayStatus, CompletedJob, JobOutcome, JobTerminalState, LastSweepSummary,
-    OpProgress, PoolWarning, StatusOutcome,
+    LiveJobSnapshot, OpProgress, PoolWarning, StatusOutcome,
 };
 use ferraid_proto::telemetry::{ArrayLiveTotals, LatencyHist, write_amp_x100};
 
@@ -307,9 +307,19 @@ fn format_attention_job(job: &CompletedJob) -> String {
                 human_bytes(report.mismatched_bytes)
             )
         }
-        JobOutcome::Rebuild { report, .. } | JobOutcome::SyncParity { report, .. }
-            if report.read_errors > 0 =>
-        {
+        JobOutcome::Rebuild { report, .. } if report.read_errors > 0 => {
+            format!(
+                "last {label} encountered {} survivor read error(s)",
+                report.read_errors
+            )
+        }
+        JobOutcome::SyncParity { report, .. } if report.failed_disks > 0 => {
+            format!(
+                "last {label} left {} parity disk(s) failed during sync",
+                report.failed_disks
+            )
+        }
+        JobOutcome::SyncParity { report, .. } if report.read_errors > 0 => {
             format!(
                 "last {label} encountered {} survivor read error(s)",
                 report.read_errors
@@ -583,7 +593,17 @@ fn write_completed_job(out: &mut String, prefix: &str, job: &CompletedJob, style
                 Some("re-run replace with a fresh device"),
             );
         }
-        JobOutcome::SyncParity { disks, report } => {
+        JobOutcome::SyncParity {
+            disks,
+            guid,
+            dev_path,
+            report,
+        } => {
+            let member = ferraid_core::meta::format_member_display_opt(disks, *guid);
+            let subj = match dev_path {
+                Some(dev) => format!("{member} onto {dev}"),
+                None => member,
+            };
             let bytes = job.bytes_rebuilt().unwrap_or(0);
             let errs = if report.read_errors > 0 {
                 format!(" ({} read errors reconstructed around)", report.read_errors)
@@ -592,7 +612,7 @@ fn write_completed_job(out: &mut String, prefix: &str, job: &CompletedJob, style
             };
             write_byte_terminal(
                 out,
-                disks,
+                &subj,
                 report.progress,
                 format!(
                     "{} in {dur} ({}){errs}",
@@ -782,14 +802,49 @@ pub fn format_status_styled(
 
         let mut health = match m.health {
             DiskHealth::Healthy => format!("{} healthy", style.badge_ok()),
-            DiskHealth::Rebuilding | DiskHealth::Syncing | DiskHealth::Clearing => {
-                let op_kind = match m.health {
-                    DiskHealth::Rebuilding => OpKind::Rebuild,
-                    DiskHealth::Syncing => OpKind::SyncParity,
-                    _ => OpKind::Clear,
-                };
+            DiskHealth::Rebuilding => {
                 let pct = st
-                    .op(op_kind)
+                    .ops
+                    .iter()
+                    .find_map(|op| match &op.snapshot {
+                        LiveJobSnapshot::Rebuild(r) if r.target == m.dref => {
+                            let suffix = if op.paused { " (paused)" } else { "" };
+                            Some(format!(" {}%{suffix}", op.pct()))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                format!(
+                    "{} {}",
+                    style.badge_run(),
+                    style.cyan(&format!("{}{pct}", m.health.name()))
+                )
+            }
+            DiskHealth::Syncing => {
+                let text = if let Some((op, r)) = st.ops.iter().find_map(|op| match &op.snapshot {
+                    LiveJobSnapshot::SyncParity(r) => Some((op, r)),
+                    _ => None,
+                }) {
+                    if r.includes_target(m.dref) {
+                        let suffix = if op.paused { " (paused)" } else { "" };
+                        format!("syncing {}%{suffix}", op.pct())
+                    } else {
+                        "syncing (queued)".to_string()
+                    }
+                } else if st
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op.snapshot, LiveJobSnapshot::Rebuild(_)))
+                {
+                    "syncing (queued)".to_string()
+                } else {
+                    m.health.name().to_string()
+                };
+                format!("{} {}", style.badge_run(), style.cyan(&text))
+            }
+            DiskHealth::Clearing => {
+                let pct = st
+                    .op(OpKind::Clear)
                     .map(|op| format!(" {}%", op.pct()))
                     .unwrap_or_default();
                 format!(

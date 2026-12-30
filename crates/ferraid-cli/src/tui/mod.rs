@@ -488,7 +488,7 @@ mod tests {
     use crate::test_support::{sample_mounted_vdev, sample_status_info, with_boot_uptime};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ferraid_control::control::ipc::EventsReply;
-    use ferraid_core::array::{OpKind, OpUnit, Progress, RebuildReport};
+    use ferraid_core::array::{DataRebuildReport, OpKind, OpUnit, Progress};
     use ferraid_core::disk_ref::DiskRef;
     use ferraid_core::meta::Guid;
     use ferraid_proto::rpc::{
@@ -530,7 +530,7 @@ mod tests {
             info.status.ops = vec![OpProgress {
                 boot_id,
                 job_id: 2,
-                snapshot: LiveJobSnapshot::Rebuild(RebuildReport {
+                snapshot: LiveJobSnapshot::Rebuild(DataRebuildReport {
                     target: DiskRef::Data(0),
                     progress: Progress {
                         kind: OpKind::Rebuild,
@@ -649,7 +649,7 @@ mod tests {
             snap.status.ops[0] = OpProgress {
                 boot_id: 10,
                 job_id: 2,
-                snapshot: LiveJobSnapshot::Rebuild(RebuildReport {
+                snapshot: LiveJobSnapshot::Rebuild(DataRebuildReport {
                     target: DiskRef::Data(0),
                     progress: Progress {
                         kind: OpKind::Rebuild,
@@ -686,7 +686,7 @@ mod tests {
         assert!(text.contains("DISKS"), "got:\n{text}");
         assert!(text.contains("/mnt/d0"), "got:\n{text}");
         assert!(text.contains("LIVE EVENTS"), "got:\n{text}");
-        assert!(text.contains("rebuild failed disk started"), "got:\n{text}");
+        assert!(text.contains("rebuild data disk started"), "got:\n{text}");
         assert!(
             text.contains("[v] Verify"),
             "footer must list [v] Verify:\n{text}"

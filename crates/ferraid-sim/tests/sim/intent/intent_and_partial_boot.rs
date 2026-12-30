@@ -238,14 +238,12 @@ fn partial_final_tail_p1_4k_sweep() {
 
     // (c) Rebuild Data(0) onto an exact 132 KiB 4Kn spare (`total == 132 KiB`).
     let spare_d0 = SimDev::with_atomic_unit(data_lens[0], 4096, substream(seed, "spare-d0"));
-    rig.core
-        .replace_disk(DiskRef::Data(0), spare_d0.clone(), None)
-        .unwrap();
+    rig.core.replace_data_disk(0, spare_d0.clone()).unwrap();
     rig.data[0] = spare_d0;
     let mut steps = 0u64;
     loop {
         let c = rig.core.clone();
-        let rep = drive(&mut ex, async move { c.rebuild_step(CHUNK_64K).await }).unwrap();
+        let rep = drive(&mut ex, async move { c.data_rebuild_step(CHUNK_64K).await }).unwrap();
         assert_eq!(rep.progress.total, data_lens[0]);
         steps += 1;
         if rep.progress.done {
@@ -272,13 +270,13 @@ fn partial_final_tail_p1_4k_sweep() {
         })
     };
     rig.core
-        .replace_disk(DiskRef::Parity(0), spare_p0.clone(), Some(spare_log))
+        .replace_parity_disk(0, spare_p0.clone(), spare_log)
         .unwrap();
     rig.parity[0] = spare_p0;
     rig.intents[0] = spare_i0;
     loop {
         let c = rig.core.clone();
-        let rep = drive(&mut ex, async move { c.rebuild_step(CHUNK_64K).await }).unwrap();
+        let rep = drive(&mut ex, async move { c.parity_sync_step(CHUNK_64K).await }).unwrap();
         assert_eq!(rep.progress.total, parity_len);
         if rep.progress.done {
             break;
@@ -419,13 +417,11 @@ fn partial_final_tail_p2_rs_4k_sweep() {
     for idx in [0usize, 2usize] {
         let sp =
             SimDev::with_atomic_unit(data_lens[idx], 4096, substream(seed, &format!("sp-d{idx}")));
-        rig.core
-            .replace_disk(DiskRef::Data(idx as u32), sp.clone(), None)
-            .unwrap();
+        rig.core.replace_data_disk(idx, sp.clone()).unwrap();
         rig.data[idx] = sp;
         loop {
             let c = rig.core.clone();
-            let rep = drive(&mut ex, async move { c.rebuild_step(CHUNK_64K).await }).unwrap();
+            let rep = drive(&mut ex, async move { c.data_rebuild_step(CHUNK_64K).await }).unwrap();
             assert_eq!(rep.progress.total, data_lens[idx]);
             if rep.progress.done {
                 break;
@@ -451,13 +447,13 @@ fn partial_final_tail_p2_rs_4k_sweep() {
         })
     };
     rig.core
-        .replace_disk(DiskRef::Parity(1), sp_p1.clone(), Some(log1))
+        .replace_parity_disk(1, sp_p1.clone(), log1)
         .unwrap();
     rig.parity[1] = sp_p1;
     rig.intents[1] = sp_i1;
     loop {
         let c = rig.core.clone();
-        let rep = drive(&mut ex, async move { c.rebuild_step(CHUNK_64K).await }).unwrap();
+        let rep = drive(&mut ex, async move { c.parity_sync_step(CHUNK_64K).await }).unwrap();
         assert_eq!(rep.progress.total, parity_len);
         if rep.progress.done {
             break;
@@ -584,13 +580,11 @@ fn partial_final_tail_512b_non_4k_tail_sweep() {
 
         // Rebuild Data(0) onto an exact 66_048 B 512e spare.
         let sp_d0 = SimDev::with_atomic_unit(data_lens[0], 512, substream(seed, "sp-d0"));
-        rig.core
-            .replace_disk(DiskRef::Data(0), sp_d0.clone(), None)
-            .unwrap();
+        rig.core.replace_data_disk(0, sp_d0.clone()).unwrap();
         rig.data[0] = sp_d0;
         loop {
             let c = rig.core.clone();
-            let rep = drive(&mut ex, async move { c.rebuild_step(CHUNK_64K).await }).unwrap();
+            let rep = drive(&mut ex, async move { c.data_rebuild_step(CHUNK_64K).await }).unwrap();
             assert_eq!(rep.progress.total, data_lens[0]);
             if rep.progress.done {
                 break;
@@ -614,13 +608,13 @@ fn partial_final_tail_512b_non_4k_tail_sweep() {
             })
         };
         rig.core
-            .replace_disk(DiskRef::Parity(0), sp_p0.clone(), Some(log0))
+            .replace_parity_disk(0, sp_p0.clone(), log0)
             .unwrap();
         rig.parity[0] = sp_p0;
         rig.intents[0] = sp_i0;
         loop {
             let c = rig.core.clone();
-            let rep = drive(&mut ex, async move { c.rebuild_step(CHUNK_64K).await }).unwrap();
+            let rep = drive(&mut ex, async move { c.parity_sync_step(CHUNK_64K).await }).unwrap();
             assert_eq!(rep.progress.total, parity_len);
             if rep.progress.done {
                 break;
@@ -926,7 +920,7 @@ fn external_intent_eio_degrade_intent_resilience() {
         .unwrap();
     }
 
-    // Verify `replace_disk` (calling `replace_log`) clears `intent_degraded`.
+    // Verify `replace_parity_disk` (calling `replace_log`) clears `intent_degraded`.
     rig.core.fail_disk(DiskRef::Parity(0));
     let sp_p = SimDev::with_atomic_unit(parity_len, 4096, substream(seed, "sp-p-reset"));
     let sp_i = SimDev::new(device_len_required(4), substream(seed, "sp-i-reset"));
@@ -937,9 +931,7 @@ fn external_intent_eio_degrade_intent_resilience() {
         l.mark_dirty(0..4).await.unwrap();
         l
     });
-    rig.core
-        .replace_disk(DiskRef::Parity(0), sp_p, Some(sp_log))
-        .unwrap();
+    rig.core.replace_parity_disk(0, sp_p, sp_log).unwrap();
     assert!(
         !rig.core.parity_intent_degraded(0),
         "replace_log must clear latched intent_degraded"

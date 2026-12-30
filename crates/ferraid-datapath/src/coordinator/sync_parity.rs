@@ -14,7 +14,7 @@
 //! - Checkpoints to `<intent_dir>/<pool_id>/checkpoints.state` at
 //!   `rebuild_checkpoint_bytes` / `rebuild_checkpoint_interval` (flushing
 //!   rebuilding parities only, zero guest stall) and on clean pause / graceful
-//!   shutdown (`core.flush_all()` + `core.flush_rebuilding_parities()`).
+//!   shutdown (`core.flush_all()` + `core.flush_syncing_parities()`).
 //! - Promotes each finished parity atomically via
 //!   [`CoordState::commit_config_adding_replica`] (`Syncing -> Ok`, activating
 //!   its blank GPT Partition 2), removing its `checkpoints.state` entry strictly
@@ -27,9 +27,8 @@ use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use ferraid_core::array::{DiskHealth, OpKind, OpUnit, Progress, RebuildReport};
+use ferraid_core::array::{DiskHealth, OpKind, OpUnit, ParitySyncReport, Progress};
 use ferraid_core::checkpoints::{TaskCheckpoint, TaskKind};
-use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::meta::{MemberState, PoolGuid, format_member_display};
 use ferraid_core::parity::MAX_PARITY;
 use ferraid_proto::status::{JobOutcome, JobTerminalState, LiveJobSnapshot};
@@ -56,7 +55,6 @@ struct SyncParityJob {
     checkpoints_file: PathBuf,
     total_bytes: u64,
     disk_label: String,
-    primary_dref: DiskRef,
     initial_min_cursor: u64,
     recompute_regions: Vec<u64>,
     commit_errors: RefCell<Vec<String>>,
@@ -75,7 +73,6 @@ impl SyncParityJob {
             .map(|t| t.label.as_str())
             .collect::<Vec<_>>()
             .join(",");
-        let primary_dref = plans[0].dref;
         let initial_min_cursor = plans
             .iter()
             .map(|t| t.start_bytes)
@@ -107,16 +104,20 @@ impl SyncParityJob {
             checkpoints_file,
             total_bytes,
             disk_label,
-            primary_dref,
             initial_min_cursor,
             recompute_regions,
             commit_errors: RefCell::new(Vec::new()),
         }
     }
 
-    fn initial_report(&self) -> RebuildReport {
-        RebuildReport {
-            target: self.primary_dref,
+    fn initial_report(&self) -> ParitySyncReport {
+        let mut active_slot_mask = 0u8;
+        for t in &self.targets {
+            if t.plan.parity_idx < MAX_PARITY {
+                active_slot_mask |= 1u8 << t.plan.parity_idx;
+            }
+        }
+        ParitySyncReport {
             progress: Progress {
                 kind: OpKind::SyncParity,
                 unit: OpUnit::Bytes,
@@ -125,6 +126,10 @@ impl SyncParityJob {
                 done: false,
             },
             read_errors: 0,
+            active_disks: self.targets.len() as u32,
+            promoted_disks: 0,
+            failed_disks: 0,
+            active_slot_mask,
         }
     }
 
@@ -181,7 +186,7 @@ impl SyncParityJob {
     }
 
     fn current_live_cursors(&self) -> Vec<u64> {
-        let core_cursors = self.state.core.rebuild_parity_cursors();
+        let core_cursors = self.state.core.parity_sync_cursors();
         self.targets
             .iter()
             .map(|t| {
@@ -295,7 +300,7 @@ impl SyncParityJob {
 
     async fn flush_targets_and_checkpoint(&self) -> bool {
         let live_cursors = self.current_live_cursors();
-        let flush_res = self.state.core.flush_rebuilding_parities().await;
+        let flush_res = self.state.core.flush_syncing_parities().await;
         self.reconcile_target_transitions().await;
 
         let mut all_flushed = true;
@@ -329,7 +334,7 @@ impl SyncParityJob {
         let live_cursors = self.current_live_cursors();
         let core_ok = self.state.flush_all_for_pause(&self.disk_label).await;
         let target_flushes: [Option<ferraid_core::blockdev::DevResult<()>>; MAX_PARITY] =
-            self.state.core.flush_rebuilding_parities().await;
+            self.state.core.flush_syncing_parities().await;
         self.reconcile_target_transitions().await;
 
         let mut all_flushed = true;
@@ -363,7 +368,7 @@ impl SyncParityJob {
         (persisted && all_flushed, any_clean)
     }
 
-    async fn drive_sync(&self) -> StepJobOutcome<RebuildReport> {
+    async fn drive_sync(&self) -> StepJobOutcome<ParitySyncReport> {
         let cadence = CheckpointCadence::new(
             self.initial_min_cursor,
             self.state.boot.rebuild_checkpoint_bytes,
@@ -380,7 +385,7 @@ impl SyncParityJob {
                     if cadence.take_resumed_from_pause() {
                         self.clear_clean_pause_on_resume().await;
                     }
-                    self.state.core.rebuild_step(step_bytes).await
+                    self.state.core.parity_sync_step(step_bytes).await
                 }
             },
             || None,
@@ -447,7 +452,7 @@ impl SyncParityJob {
             match self
                 .state
                 .core
-                .rebuild_regions(&self.recompute_regions)
+                .parity_sync_regions(&self.recompute_regions)
                 .await
             {
                 Ok(()) => {
@@ -507,6 +512,8 @@ impl SyncParityJob {
         let completed = self.state.jobs.sync_parity.complete(
             JobOutcome::SyncParity {
                 disks: self.disk_label.clone(),
+                guid: None,
+                dev_path: None,
                 report,
             },
             terminal,

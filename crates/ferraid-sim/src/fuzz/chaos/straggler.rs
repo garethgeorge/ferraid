@@ -638,7 +638,7 @@ pub(super) fn chaos_chained_cascade_scenario(
     );
     h.rig
         .core
-        .replace_disk(d0, s1.clone(), None)
+        .replace_data_disk(d0_idx, s1.clone())
         .map_err(|e| Failure::array(seed, None, format!("cascade replace s1: {e}")))?;
     h.rig.data[d0_idx] = s1;
 
@@ -647,7 +647,7 @@ pub(super) fn chaos_chained_cascade_scenario(
     let _ = h
         .drive(
             async move {
-                core.rebuild_step(step_unit)
+                core.data_rebuild_step(step_unit)
                     .await
                     .map_err(|e| e.to_string())
             },
@@ -727,7 +727,7 @@ pub(super) fn chaos_chained_cascade_scenario(
     );
     h.rig
         .core
-        .replace_disk(d0, s2.clone(), None)
+        .replace_data_disk(d0_idx, s2.clone())
         .map_err(|e| Failure::array(seed, None, format!("cascade replace s2: {e}")))?;
     h.rig.data[d0_idx] = s2;
 
@@ -735,7 +735,7 @@ pub(super) fn chaos_chained_cascade_scenario(
     let step2 = h
         .drive(
             async move {
-                core.rebuild_step(step_unit)
+                core.data_rebuild_step(step_unit)
                     .await
                     .map_err(|e| e.to_string())
             },
@@ -749,7 +749,7 @@ pub(super) fn chaos_chained_cascade_scenario(
         let aborted = h.drive(
             async move {
                 for _ in 0..8 {
-                    match core.rebuild_step(4 * step_unit).await {
+                    match core.data_rebuild_step(4 * step_unit).await {
                         Ok(p) if p.progress.done => return false,
                         Ok(_) => {}
                         Err(_) => return true,
@@ -762,7 +762,7 @@ pub(super) fn chaos_chained_cascade_scenario(
         ensure!(
             h,
             aborted,
-            "cascade failing spare s2 mid-rebuild did not abort rebuild_step"
+            "cascade failing spare s2 mid-rebuild did not abort data_rebuild_step"
         );
         ensure!(
             h,

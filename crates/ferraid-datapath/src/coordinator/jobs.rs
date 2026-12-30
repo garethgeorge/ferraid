@@ -279,7 +279,8 @@ pub(crate) struct BackgroundJob {
     boot_id: u64,
     job_id: Cell<u64>,
     running: Cell<bool>,
-    cancellable: bool,
+    default_cancellable: bool,
+    cancellable: Cell<bool>,
     pauseable: bool,
     snapshot: RefCell<Option<LiveJobSnapshot>>,
     target_disk: RefCell<Option<JobTarget>>,
@@ -467,7 +468,8 @@ impl BackgroundJob {
             boot_id,
             job_id: Cell::new(job_id),
             running: Cell::new(running),
-            cancellable,
+            default_cancellable: cancellable,
+            cancellable: Cell::new(cancellable),
             pauseable,
             snapshot: RefCell::new(snapshot),
             target_disk: RefCell::new(None),
@@ -551,11 +553,16 @@ impl BackgroundJob {
     }
 
     fn reset_tokens(&self) {
+        self.cancellable.set(self.default_cancellable);
         self.cancelled.set(false);
         self.paused.set(false);
         self.preempted.set(false);
         let _ = self.waker.take();
         let _ = self.target_disk.take();
+    }
+
+    pub(crate) fn set_cancellable(&self, cancellable: bool) {
+        self.cancellable.set(cancellable);
     }
 
     pub(crate) fn set_target_disk(&self, target: JobTarget) {
@@ -658,7 +665,7 @@ impl BackgroundJob {
     }
 
     pub(crate) fn request_cancel(&self) -> bool {
-        if !self.running.get() || !self.cancellable {
+        if !self.running.get() || !self.cancellable.get() {
             return false;
         }
         self.cancelled.set(true);
@@ -771,7 +778,7 @@ impl BackgroundJob {
             elapsed_ms,
             rate,
             paused,
-            cancellable: self.cancellable,
+            cancellable: self.cancellable.get(),
         })
     }
 
@@ -1000,10 +1007,14 @@ fn apply_job_control_to(
             if job.request_cancel() {
                 Ok(())
             } else {
-                Err(CoordRpcError::err(
-                    RpcErrorCode::InvalidRequest,
-                    format!("{} job is not cancellable", op.name()),
-                ))
+                let msg = if op == OpKind::SyncParity {
+                    "sync job for newly added parity is not cancellable online \
+                     (stop the pool and run `ferraid disk remove` to drop it)"
+                        .to_string()
+                } else {
+                    format!("{} job is not cancellable", op.name())
+                };
+                Err(CoordRpcError::err(RpcErrorCode::InvalidRequest, msg))
             }
         }
     }
@@ -1509,8 +1520,14 @@ impl CoordState {
         let aborted = completed.is_aborted();
         let event_err = completed.error_message().map(str::to_string);
         let (disk, guid) = match &completed.outcome {
-            // Preserve `ReplaceJob`'s `new_part_guid` override on `Succeeded`.
+            // Preserve `ReplaceJob`'s `new_part_guid` override on `Succeeded`
+            // (both data rebuild and parity replacement).
             JobOutcome::Rebuild { disk, guid, .. } => (Some(disk.clone()), *guid),
+            JobOutcome::SyncParity {
+                disks,
+                guid: Some(g),
+                ..
+            } => (Some(disks.clone()), Some(*g)),
             _ => match job.target_disk() {
                 Some(t) => (Some(t.disk), t.guid),
                 None => (None, None),

@@ -16,16 +16,19 @@
 //!   swapping the replacement `part_uuid` / identity into `ArrayMeta`, followed by
 //!   removing its entry from `checkpoints.state`.
 //! - Clean pause / clean shutdown flush all data + parity + spare and set `clean_pause = true`
-//!   so restarted parity rebuilds resume cleanly without recomputation, while crashed parity
-//!   rebuilds (`clean_pause == false`) fence against `(parity_epoch, boot_dirty_regions)` and
-//!   run [`ArrayCore::rebuild_regions`] before resuming.
+//!   so restarted parity syncs resume cleanly without recomputation, while crashed replacements
+//!   (`clean_pause == false`) fence against `(parity_epoch, boot_dirty_regions)` and run
+//!   [`ferraid_core::array::ArrayCore::data_rebuild_regions`] /
+//!   [`ferraid_core::array::ArrayCore::parity_sync_regions`] before resuming.
 
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use ferraid_core::array::{IntentLocation, OpKind, OpUnit, Progress, RebuildReport};
+use ferraid_core::array::{
+    DataRebuildReport, IntentLocation, OpKind, OpUnit, ParitySyncReport, Progress,
+};
 use ferraid_core::blockdev::BlockDev;
 use ferraid_core::checkpoints::{TaskCheckpoint, TaskKind};
 use ferraid_core::disk_ref::DiskRef;
@@ -42,8 +45,8 @@ use ferraid_proto::telemetry::IoClass;
 use super::admin_ops::check_member_failed_health;
 use super::boot::{IntentOpenMode, open_or_format_intent_dev};
 use super::jobs::{
-    CheckpointAction, CheckpointCadence, JobTarget, StepJobOutcome, drive_step_job_with_hook,
-    resolve_extra_replica,
+    BackgroundJob, CheckpointAction, CheckpointCadence, JobTarget, StepJobOutcome,
+    drive_step_job_with_hook, resolve_extra_replica,
 };
 use super::{CoordState, Dev};
 use crate::disk::checkpoints::checkpoints_path;
@@ -78,6 +81,52 @@ impl Drop for ClearRebuildTargetOnDrop {
         let mut guard = self.state.rebuild_target.borrow_mut();
         if guard.as_ref().is_some_and(|(d, _)| *d == self.dref) {
             *guard = None;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ReplaceReport {
+    Data(DataRebuildReport),
+    Parity(ParitySyncReport),
+}
+
+impl ReplaceReport {
+    fn cursor(&self) -> u64 {
+        match self {
+            Self::Data(r) => r.progress.cursor,
+            Self::Parity(r) => r.progress.cursor,
+        }
+    }
+
+    fn done(&self) -> bool {
+        match self {
+            Self::Data(r) => r.progress.done,
+            Self::Parity(r) => r.progress.done,
+        }
+    }
+
+    fn live_snapshot(&self) -> LiveJobSnapshot {
+        match *self {
+            Self::Data(r) => LiveJobSnapshot::Rebuild(r),
+            Self::Parity(r) => LiveJobSnapshot::SyncParity(r),
+        }
+    }
+
+    fn into_outcome(self, disk: String, guid: Option<Guid>, dev_path: String) -> JobOutcome {
+        match self {
+            Self::Data(report) => JobOutcome::Rebuild {
+                disk,
+                guid,
+                dev_path,
+                report,
+            },
+            Self::Parity(report) => JobOutcome::SyncParity {
+                disks: disk,
+                guid,
+                dev_path: Some(dev_path),
+                report,
+            },
         }
     }
 }
@@ -220,7 +269,7 @@ impl ReplaceJob {
         let (task_kind, intent_uuid, parity_epoch) = match self.role {
             MemberRole::Data => (TaskKind::RebuildData, None, 0),
             MemberRole::Parity => (
-                TaskKind::RebuildParity,
+                TaskKind::ReplaceParity,
                 new_intent_part_uuid,
                 self.old_member.parity_epoch(),
             ),
@@ -612,11 +661,21 @@ impl ReplaceJob {
             }
         }
 
-        if let Err(e) =
-            self.state
-                .core
-                .replace_disk_at_cursor(self.dref, member_dev, intent, self.start_bytes)
-        {
+        let swap_res = match (self.dref, intent) {
+            (DiskRef::Data(i), None) => self.state.core.replace_data_disk_at_cursor(
+                i as usize,
+                member_dev,
+                self.start_bytes,
+            ),
+            (DiskRef::Parity(j), Some(intent)) => self.state.core.replace_parity_disk_at_cursor(
+                j as usize,
+                member_dev,
+                intent,
+                self.start_bytes,
+            ),
+            _ => unreachable!("role and intent presence match by construction"),
+        };
+        if let Err(e) = swap_res {
             if !self.resuming {
                 let created_intent = prepared
                     .intent_created
@@ -725,29 +784,72 @@ impl ReplaceJob {
         (spare_ok && persisted, ckpt_cursor, clean_pause)
     }
 
-    fn initial_report(&self) -> RebuildReport {
-        RebuildReport {
-            target: self.dref,
-            progress: Progress {
-                kind: OpKind::Rebuild,
-                unit: OpUnit::Bytes,
-                cursor: self.start_bytes,
-                total: self.required_len,
-                done: false,
-            },
-            read_errors: 0,
+    fn job_slot(&self) -> &BackgroundJob {
+        self.state.replace_job_slot(self.role)
+    }
+
+    fn op_kind(&self) -> OpKind {
+        match self.role {
+            MemberRole::Data => OpKind::Rebuild,
+            MemberRole::Parity => OpKind::SyncParity,
         }
     }
 
-    async fn drive_rebuild(&self, prepared: &PreparedSpare) -> StepJobOutcome<RebuildReport> {
+    fn cancel_core_job(&self) -> Option<ReplaceReport> {
+        match self.role {
+            MemberRole::Data => self
+                .state
+                .core
+                .cancel_data_rebuild()
+                .map(ReplaceReport::Data),
+            MemberRole::Parity => self
+                .state
+                .core
+                .cancel_parity_sync()
+                .map(ReplaceReport::Parity),
+        }
+    }
+
+    fn initial_report(&self) -> ReplaceReport {
+        match self.dref {
+            DiskRef::Data(_) => ReplaceReport::Data(DataRebuildReport {
+                target: self.dref,
+                progress: Progress {
+                    kind: OpKind::Rebuild,
+                    unit: OpUnit::Bytes,
+                    cursor: self.start_bytes,
+                    total: self.required_len,
+                    done: false,
+                },
+                read_errors: 0,
+            }),
+            DiskRef::Parity(j) => ReplaceReport::Parity(ParitySyncReport {
+                progress: Progress {
+                    kind: OpKind::SyncParity,
+                    unit: OpUnit::Bytes,
+                    cursor: self.start_bytes,
+                    total: self.required_len,
+                    done: false,
+                },
+                read_errors: 0,
+                active_disks: 1,
+                promoted_disks: 0,
+                failed_disks: 0,
+                active_slot_mask: 1u8 << j,
+            }),
+        }
+    }
+
+    async fn drive_rebuild(&self, prepared: &PreparedSpare) -> StepJobOutcome<ReplaceReport> {
         let cadence = CheckpointCadence::new(
             self.start_bytes,
             self.state.boot.rebuild_checkpoint_bytes,
             self.state.boot.rebuild_checkpoint_interval,
         );
         let pacer = self.state.job_pacer();
+        let job_slot = self.job_slot();
         drive_step_job_with_hook(
-            &self.state.jobs.rebuild,
+            job_slot,
             &self.state.shutdown_flag,
             Some(&pacer),
             |step_bytes| {
@@ -758,16 +860,28 @@ impl ReplaceJob {
                             .write_checkpoint(prepared, self.flushed_cursor.get(), false)
                             .await;
                     }
-                    self.state.core.rebuild_step(step_bytes).await
+                    match self.role {
+                        MemberRole::Data => self
+                            .state
+                            .core
+                            .data_rebuild_step(step_bytes)
+                            .await
+                            .map(ReplaceReport::Data),
+                        MemberRole::Parity => self
+                            .state
+                            .core
+                            .parity_sync_step(step_bytes)
+                            .await
+                            .map(ReplaceReport::Parity),
+                    }
                 }
             },
-            || self.state.core.cancel_rebuild(),
-            |r| LiveJobSnapshot::Rebuild(*r),
-            |r| r.progress.done,
+            || self.cancel_core_job(),
+            ReplaceReport::live_snapshot,
+            ReplaceReport::done,
             |r| {
-                let cursor = r.progress.cursor;
-                let action =
-                    cadence.evaluate(cursor, &self.state.jobs.rebuild, &self.state.shutdown_flag);
+                let cursor = r.cursor();
+                let action = cadence.evaluate(cursor, job_slot, &self.state.shutdown_flag);
                 let cadence = &cadence;
                 async move {
                     match action {
@@ -800,7 +914,7 @@ impl ReplaceJob {
 
     /// Run the whole replacement, invoking `on_accept` as soon as
     /// `prep_and_swap` accepts or rejects (BEFORE driving the background
-    /// rebuild loop).
+    /// rebuild/parity-sync loop).
     pub(crate) async fn run(
         self,
         target: VerifiedTarget<ReadWrite>,
@@ -809,25 +923,24 @@ impl ReplaceJob {
         let (prepared, rebuild_target_guard) = match self.prep_and_swap(target).await {
             Err(e) => {
                 let state = Rc::clone(&self.state);
+                let role = self.role;
                 drop(self);
-                state.jobs.rebuild.abort();
+                state.replace_job_slot(role).abort();
                 on_accept(Err(e));
                 state.maybe_start_next_pending_boot_job();
                 return;
             }
             Ok((prepared, guard)) => {
-                let handle = JobHandle::new(
-                    OpKind::Rebuild,
-                    self.state.boot.boot_id,
-                    self.state.jobs.rebuild.job_id(),
-                );
+                let job_slot = self.job_slot();
+                let handle =
+                    JobHandle::new(self.op_kind(), self.state.boot.boot_id, job_slot.job_id());
                 self.state.publish_job_started(
-                    &self.state.jobs.rebuild,
+                    job_slot,
                     Some(JobTarget {
                         disk: self.disk.clone(),
                         guid: Some(self.old_member.part_uuid.as_guid()),
                     }),
-                    LiveJobSnapshot::Rebuild(self.initial_report()),
+                    self.initial_report().live_snapshot(),
                 );
                 on_accept(Ok(handle));
                 (prepared, guard)
@@ -836,12 +949,21 @@ impl ReplaceJob {
 
         let fallback_report = self.initial_report();
         let outcome = if !self.recompute_regions.is_empty() {
-            match self
-                .state
-                .core
-                .rebuild_regions(&self.recompute_regions)
-                .await
-            {
+            let reg_res = match self.role {
+                MemberRole::Data => {
+                    self.state
+                        .core
+                        .data_rebuild_regions(&self.recompute_regions)
+                        .await
+                }
+                MemberRole::Parity => {
+                    self.state
+                        .core
+                        .parity_sync_regions(&self.recompute_regions)
+                        .await
+                }
+            };
+            match reg_res {
                 Ok(()) => self.drive_rebuild(&prepared).await,
                 Err(e) => StepJobOutcome::Failed(Some(fallback_report), e),
             }
@@ -993,7 +1115,7 @@ impl ReplaceJob {
             StepJobOutcome::Interrupted(last) => {
                 let cursor = last
                     .as_ref()
-                    .map_or(self.start_bytes, |r| r.progress.cursor);
+                    .map_or(self.start_bytes, ReplaceReport::cursor);
                 let _ = self.flush_and_checkpoint_pause(&prepared, cursor).await;
                 drop(prepared);
                 log::info!(
@@ -1006,7 +1128,7 @@ impl ReplaceJob {
                 )
             }
             StepJobOutcome::Failed(last, e) => {
-                let _ = self.state.core.cancel_rebuild();
+                let _ = self.cancel_core_job();
                 let removable_intent = if prepared.intent_created
                     || (self.resuming && prepared.new_part_uuid.as_guid() != self.old_guid)
                 {
@@ -1038,6 +1160,7 @@ impl ReplaceJob {
         let ReplaceJob {
             state,
             disk,
+            role,
             old_guid,
             ..
         } = self;
@@ -1046,17 +1169,13 @@ impl ReplaceJob {
         } else {
             old_guid
         };
-        let completed = state.jobs.rebuild.complete(
-            JobOutcome::Rebuild {
-                disk,
-                guid: Some(final_guid),
-                dev_path,
-                report,
-            },
+        let job_slot = state.replace_job_slot(role);
+        let completed = job_slot.complete(
+            report.into_outcome(disk, Some(final_guid), dev_path),
             terminal,
         );
         drop(rebuild_target_guard);
-        state.finish_job(&state.jobs.rebuild, completed);
+        state.finish_job(job_slot, completed);
         state.maybe_start_next_pending_boot_job();
     }
 }
@@ -1483,7 +1602,7 @@ mod tests {
         );
         state
             .core
-            .replace_disk_at_cursor(DiskRef::Data(0), metered, None, 0)
+            .replace_data_disk_at_cursor(0, metered, 0)
             .unwrap();
 
         // While guard is alive and health == Rebuilding, snapshot exposes spare_str.
@@ -1731,6 +1850,8 @@ mod tests {
                 jobs.recovery.abort();
                 jobs.rebuild
                     .set_test_step_gate(Some((gate.clone(), channel.doorbell())));
+                jobs.sync_parity
+                    .set_test_step_gate(Some((gate.clone(), channel.doorbell())));
                 let state = Rc::new(CoordState {
                     core: boot.core,
                     exe: Rc::clone(&exe),
@@ -1855,7 +1976,7 @@ mod tests {
                             &TaskCheckpoints::single(
                                 PoolGuid::try_from(array_guid).unwrap(),
                                 TaskCheckpoint {
-                                    task_kind: TaskKind::RebuildParity,
+                                    task_kind: TaskKind::ReplaceParity,
                                     clean_pause: true,
                                     phase: 0,
                                     old_part_uuid: old_pu,
@@ -1892,7 +2013,10 @@ mod tests {
                     }
                 };
 
-                assert!(state.jobs.try_begin(&state.jobs.rebuild).is_some(), "{tag}");
+                assert!(
+                    state.claim_replace_slot(MemberRole::Parity).is_ok(),
+                    "{tag}"
+                );
                 let job = ReplaceJob::new(Rc::clone(&state), params).unwrap();
                 let (acc_tx, acc_rx) = mpsc::channel();
                 exe.spawn(async move {
@@ -1991,17 +2115,20 @@ mod tests {
                         gate.release();
                     }
                     Outcome::Cancelled => {
-                        state.jobs.rebuild.request_cancel();
+                        assert!(state.jobs.sync_parity.request_cancel(), "{tag}");
                         gate.release();
                     }
                 }
 
-                // Drive until rebuild job finishes.
+                // Drive until parity replace job finishes.
                 let finish_deadline = Instant::now() + Duration::from_secs(30);
                 loop {
-                    assert!(Instant::now() < finish_deadline, "{tag}: rebuild timed out");
+                    assert!(
+                        Instant::now() < finish_deadline,
+                        "{tag}: parity replace timed out"
+                    );
                     while exe.try_tick() {}
-                    if !state.jobs.rebuild.running() {
+                    if !state.jobs.sync_parity.running() {
                         break;
                     }
                     if reactor.submit_and_drain().unwrap() {
@@ -2023,9 +2150,9 @@ mod tests {
                 let completed = state
                     .peek
                     .array_status()
-                    .last_job(OpKind::Rebuild)
+                    .last_job(OpKind::SyncParity)
                     .cloned()
-                    .expect("completed rebuild job");
+                    .expect("completed parity sync job");
 
                 match outcome {
                     Outcome::CommitOk => {
@@ -2535,7 +2662,7 @@ mod tests {
         );
         state
             .core
-            .replace_disk(DiskRef::Data(0), d0_dummy_dev, None)
+            .replace_data_disk(0, d0_dummy_dev)
             .expect("blocking core rebuild on data-0 must start");
 
         let spare_fresh = fx._dir.path().join("fresh_cursor_err.img");
@@ -2566,7 +2693,7 @@ mod tests {
         })
         .unwrap_err();
         assert!(
-            err_fresh.contains("another rebuild is in progress"),
+            err_fresh.contains("another rebuild or parity sync is in progress"),
             "unexpected non-resuming cursor error: {err_fresh}"
         );
         assert!(
@@ -2619,7 +2746,7 @@ mod tests {
         let st = TaskCheckpoints::single(
             PoolGuid::try_from(state.boot.array_guid).unwrap(),
             TaskCheckpoint {
-                task_kind: TaskKind::RebuildParity,
+                task_kind: TaskKind::ReplaceParity,
                 clean_pause: false,
                 phase: 0,
                 old_part_uuid: PayloadPartUuid::try_from(resolved.1).unwrap(),
@@ -2657,7 +2784,7 @@ mod tests {
         })
         .unwrap_err();
         assert!(
-            err_res.contains("another rebuild is in progress"),
+            err_res.contains("another rebuild or parity sync is in progress"),
             "unexpected resuming cursor error: {err_res}"
         );
         assert!(
@@ -2694,9 +2821,14 @@ mod tests {
                            expected_meta_uuid: Option<MetaPartUuid>,
                            resuming: bool| {
             let resolved = state.resolve(disk).unwrap();
+            let role = resolved.2;
+            let op_kind = match role {
+                MemberRole::Data => OpKind::Rebuild,
+                MemberRole::Parity => OpKind::SyncParity,
+            };
             let backing = open_exclusive_backing::<ReadWrite>(&spare_path).unwrap();
             let target = VerifiedTarget::for_existing_member(spare_path.clone(), backing).unwrap();
-            assert!(state.jobs.try_begin(&state.jobs.rebuild).is_some());
+            assert!(state.claim_replace_slot(role).is_ok());
             let job = ReplaceJob::new(
                 Rc::clone(state),
                 ReplaceParams {
@@ -2730,7 +2862,7 @@ mod tests {
                     res.unwrap_or_else(|e| panic!("replace {disk} rejected: {e}"));
                     accepted = true;
                 }
-                if accepted && !state.jobs.rebuild.running() {
+                if accepted && !state.replace_job_slot(role).running() {
                     break;
                 }
                 if reactor.submit_and_drain().unwrap() {
@@ -2746,9 +2878,9 @@ mod tests {
             let completed = state
                 .peek
                 .array_status()
-                .last_job(OpKind::Rebuild)
+                .last_job(op_kind)
                 .cloned()
-                .expect("completed rebuild");
+                .expect("completed replace job");
             assert_eq!(completed.terminal, JobTerminalState::Succeeded);
         };
 
@@ -2956,7 +3088,7 @@ mod tests {
         let member_dev = job.metered_payload(&good_dev, 0, spare_len).unwrap();
         state
             .core
-            .replace_disk_at_cursor(DiskRef::Data(0), member_dev, None, 0)
+            .replace_data_disk_at_cursor(0, member_dev, 0)
             .unwrap();
 
         let mk_prepared = |dev: UringDev| PreparedSpare {
@@ -3022,7 +3154,7 @@ mod tests {
             TestRebuildGate::new_with_steps(1),
             channel.doorbell(),
         )));
-        let outcome_slot: Rc<RefCell<Option<StepJobOutcome<RebuildReport>>>> =
+        let outcome_slot: Rc<RefCell<Option<StepJobOutcome<ReplaceReport>>>> =
             Rc::new(RefCell::new(None));
         let drive_bad = {
             let job_c = Rc::clone(&job);
@@ -3051,7 +3183,7 @@ mod tests {
         state.jobs.wake_all_for_shutdown();
         pump_until(&|| drive_bad.is_finished());
         let interrupted_cursor = match outcome_slot.borrow_mut().take().unwrap() {
-            StepJobOutcome::Interrupted(Some(r)) => r.progress.cursor,
+            StepJobOutcome::Interrupted(Some(r)) => r.cursor(),
             other => panic!("expected Interrupted(Some(_)), got {other:?}"),
         };
         assert!(interrupted_cursor >= (256 << 10));
@@ -3094,7 +3226,7 @@ mod tests {
         while exe.try_tick() {}
         assert!(state.jobs.rebuild.request_pause());
         pump_until(&|| read_entry().clean_pause);
-        let paused_cursor = state.core.rebuild_report().unwrap().progress.cursor;
+        let paused_cursor = state.core.data_rebuild_report().unwrap().progress.cursor;
         assert!(paused_cursor > interrupted_cursor);
         assert_eq!(job.flushed_cursor.get(), paused_cursor);
         assert_eq!(read_entry().cursor_bytes, paused_cursor);
@@ -3145,12 +3277,15 @@ mod tests {
             promoted_disks: 1,
             failed_disks: 0,
         };
-        let sync_rep = RebuildReport {
-            target: DiskRef::Parity(0),
+        let sync_rep = ParitySyncReport {
             progress: prog(OpKind::SyncParity),
             read_errors: 0,
+            active_disks: 0,
+            promoted_disks: 1,
+            failed_disks: 0,
+            active_slot_mask: 0,
         };
-        let rebuild_rep = RebuildReport {
+        let rebuild_rep = DataRebuildReport {
             target: DiskRef::Data(0),
             progress: prog(OpKind::Rebuild),
             read_errors: 0,
@@ -3254,7 +3389,7 @@ mod tests {
             None,
         );
 
-        // Single-target & multi-target SyncParity.
+        // Single-target & multi-target SyncParity (newly added).
         for (disk, guid) in [("parity-1", Some(g2)), ("parity-1,parity-2", None)] {
             check_lifecycle(
                 OpKind::SyncParity,
@@ -3266,6 +3401,8 @@ mod tests {
                 LiveJobSnapshot::SyncParity(sync_rep),
                 JobOutcome::SyncParity {
                     disks: disk.into(),
+                    guid: None,
+                    dev_path: None,
                     report: sync_rep,
                 },
                 Some(disk),
@@ -3273,6 +3410,26 @@ mod tests {
                 guid,
             );
         }
+
+        // Parity replacement emits `new_part_guid` override on Succeeded.
+        check_lifecycle(
+            OpKind::SyncParity,
+            &state.jobs.sync_parity,
+            Some(JobTarget {
+                disk: "parity-0".into(),
+                guid: Some(g1),
+            }),
+            LiveJobSnapshot::SyncParity(sync_rep),
+            JobOutcome::SyncParity {
+                disks: "parity-0".into(),
+                guid: Some(g_new),
+                dev_path: Some("/dev/spare-p".into()),
+                report: sync_rep,
+            },
+            Some("parity-0"),
+            Some(g1),
+            Some(g_new),
+        );
 
         // Rebuild preserves `new_part_guid` override on Succeeded.
         check_lifecycle(
@@ -3306,6 +3463,99 @@ mod tests {
             None,
         );
 
+        reactor.cancel_and_drain();
+    }
+
+    #[test]
+    fn sync_parity_cancel_allowed_for_replacement_and_rejected_for_newly_added() {
+        use ferraid_proto::rpc::{JobAction, RpcErrorCode};
+
+        let fx = create_gpt_fixture_sized("rep_cancel_sync", "reppool", 4 << 20, 16 << 10);
+        let (state, _exe, reactor, _channel, _doorbell_buf) = make_state(&fx);
+        let sync_rep = ParitySyncReport {
+            progress: Progress {
+                kind: OpKind::SyncParity,
+                unit: OpUnit::Bytes,
+                cursor: 0,
+                total: 4096,
+                done: false,
+            },
+            read_errors: 0,
+            active_disks: 1,
+            promoted_disks: 0,
+            failed_disks: 0,
+            active_slot_mask: 1,
+        };
+
+        // 1. Parity replacement claims `jobs.sync_parity` with `cancellable = true`.
+        assert!(state.claim_replace_slot(MemberRole::Parity).is_ok());
+        state.publish_job_started(
+            &state.jobs.sync_parity,
+            Some(JobTarget {
+                disk: "parity-0".into(),
+                guid: Some(Guid([0x11; 16])),
+            }),
+            LiveJobSnapshot::SyncParity(sync_rep),
+        );
+        let active = state
+            .jobs
+            .sync_parity
+            .op_progress(state.boot.region_size)
+            .expect("active parity replace progress");
+        assert!(active.cancellable);
+        // Mutual exclusion blocks concurrent data rebuild while parity replace runs.
+        assert!(state.claim_replace_slot(MemberRole::Data).is_err());
+        // Cancel succeeds on parity replacement.
+        assert!(
+            state
+                .jobs
+                .apply_control(OpKind::SyncParity, JobAction::Cancel, &state.peek)
+                .is_ok()
+        );
+        assert!(state.jobs.sync_parity.is_cancelled());
+        let done = state.jobs.sync_parity.complete(
+            JobOutcome::SyncParity {
+                disks: "parity-0".into(),
+                guid: Some(Guid([0x11; 16])),
+                dev_path: Some("/dev/spare".into()),
+                report: sync_rep,
+            },
+            JobTerminalState::Cancelled,
+        );
+        state.finish_job(&state.jobs.sync_parity, done);
+
+        // 2. Subsequent newly-added parity sync resets `cancellable = false` and
+        //    rejects `Cancel` with `InvalidRequest`.
+        assert!(state.jobs.try_begin(&state.jobs.sync_parity).is_some());
+        state.publish_job_started(
+            &state.jobs.sync_parity,
+            Some(JobTarget {
+                disk: "parity-1".into(),
+                guid: Some(Guid([0x22; 16])),
+            }),
+            LiveJobSnapshot::SyncParity(sync_rep),
+        );
+        let active_added = state
+            .jobs
+            .sync_parity
+            .op_progress(state.boot.region_size)
+            .expect("active added sync progress");
+        assert!(!active_added.cancellable);
+        let err = state
+            .jobs
+            .apply_control(OpKind::SyncParity, JobAction::Cancel, &state.peek)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::coordinator::mailbox::CoordRpcError::Error {
+                    code: RpcErrorCode::InvalidRequest,
+                    ref message,
+                } if message.contains("newly added parity")
+            ),
+            "expected InvalidRequest explaining newly added parity sync, got {err:?}"
+        );
+        state.jobs.sync_parity.abort();
         reactor.cancel_and_drain();
     }
 }

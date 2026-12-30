@@ -176,16 +176,22 @@ crate.
   (`PoolGuid`, `PartUuid`, `PayloadPartUuid`, `MetaPartUuid`, `IntentPartUuid`)
   and `ShortHex`/`ShortGuidEllipsis`,
   `DataSlotState::{Healthy, Failed, Absent, Rebuilding, Clearing, ClearingFailed}` /
-  `ParitySlotState`, `DataMemberInit`/`ParityMemberInit`, `JobTerminalState` /
-  `LastSweepSummary` (`array::status`), `io_align`/`parity_cover`, recovery,
-  rebuild, parallel `OpKind::Clear`, single-pass parallel `SyncParity`,
-  scrub/verify, `ArrayCore` orchestrator, cold-path `FileDev`, and shared
-  deterministic `test_seed` helpers (`test-utils`).
+  `ParitySlotState::{Healthy, Syncing, Failed, Absent}`, `DataMemberInit`/`ParityMemberInit`,
+  `JobTerminalState` / `LastSweepSummary` (`array::status`),
+  `OpKind::{Rebuild, SyncParity, Clear}` (`Rebuild` data-only, `SyncParity` all parity),
+  `TaskKind::ReplaceParity` (serde alias `"rebuild_parity"`),
+  `io_align`/`parity_cover`, recovery, split `array::{data_rebuild,parity_sync}`
+  (`DataRebuildReport`, `ParitySyncReport`), parallel `OpKind::Clear`,
+  single-pass parallel `SyncParity`, scrub/verify, `ArrayCore` orchestrator,
+  cold-path `FileDev`, and shared deterministic `test_seed` helpers (`test-utils`).
 - `ferraid-proto` — wire protocol (`RpcRequest`/`RpcResponse`, `WireRequest`/
   `WireResponse`, `RpcErrorCode`), status snapshots (re-exporting
   `JobTerminalState` & `LastSweepSummary` from `ferraid-core::array::status`,
-  `OpKind::{Resync, SyncParity, Clear}`, `OpKind::ALL`, `label()`/`name()`,
-  `ArrayState::Resyncing`, `PlanImpact::OnlineParitySync`, required `VdevStatus.dref`), and `DiskRef`-keyed telemetry
+  `OpKind::{Resync, Rebuild, SyncParity, Clear}`, `OpKind::ALL`, `label()`/`name()`,
+  `ArrayState::{Resyncing, derive}` (taking `(MemberState, DiskHealth)`),
+  `LiveJobSnapshot::{Rebuild(DataRebuildReport), SyncParity(ParitySyncReport)}`,
+  `JobOutcome::SyncParity` (optional `guid`/`dev_path`),
+  `PlanImpact::OnlineParitySync`, required `VdevStatus.dref`), and `DiskRef`-keyed telemetry
   (`write_amp_x100`).
 - `ferraid-datapath` — Linux datapath & storage discovery: ublk passthrough and
   array targets with cold-path `ublk` late-attach (keeps `ublk/ramdisk.rs` async

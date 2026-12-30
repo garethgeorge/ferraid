@@ -281,7 +281,7 @@ fn status_outcome_flags_warnings_idle_clear_and_unrecoverable_bytes() {
                 disk: "d1".into(),
                 guid: None,
                 dev_path: "/dev/sdf".into(),
-                report: ferraid_core::array::RebuildReport {
+                report: ferraid_core::array::DataRebuildReport {
                     target: DiskRef::Data(1),
                     progress: Progress {
                         kind: OpKind::Rebuild,
@@ -304,7 +304,7 @@ fn status_outcome_flags_warnings_idle_clear_and_unrecoverable_bytes() {
                 disk: "d1".into(),
                 guid: None,
                 dev_path: "/dev/sde".into(),
-                report: ferraid_core::array::RebuildReport {
+                report: ferraid_core::array::DataRebuildReport {
                     target: DiskRef::Data(1),
                     progress: Progress {
                         kind: OpKind::Rebuild,
@@ -672,7 +672,7 @@ fn format_watch_plain_line_covers_healthy_degraded_rates_and_empty_ticks() {
     let degraded_ops = vec![OpProgress {
         boot_id: 1,
         job_id: 3,
-        snapshot: LiveJobSnapshot::Rebuild(ferraid_core::array::RebuildReport {
+        snapshot: LiveJobSnapshot::Rebuild(ferraid_core::array::DataRebuildReport {
             target: DiskRef::Data(0),
             progress: Progress {
                 kind: OpKind::Rebuild,
@@ -933,7 +933,7 @@ fn format_errs_compact_covers_all_combinations() {
 #[test]
 fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
     use ferraid_core::array::{
-        BoundedSample, RebuildReport, RecoveryReport, ScrubReport, VerifyReport,
+        BoundedSample, DataRebuildReport, RecoveryReport, ScrubReport, VerifyReport,
     };
     use ferraid_core::disk::metrics::{CoreDiskError, DevErrorClass, IoOpKind};
     use ferraid_proto::status::LiveJobSnapshot;
@@ -1261,7 +1261,7 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
                 disk: "data-0".into(),
                 guid: None,
                 dev_path: "/dev/sdy".into(),
-                report: RebuildReport {
+                report: DataRebuildReport {
                     target: DiskRef::Data(0),
                     progress: Progress {
                         kind: OpKind::Rebuild,
@@ -1286,7 +1286,7 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
                 disk: "data-0".into(),
                 guid: None,
                 dev_path: "/dev/sdy".into(),
-                report: RebuildReport {
+                report: DataRebuildReport {
                     target: DiskRef::Data(0),
                     progress: Progress {
                         kind: OpKind::Rebuild,
@@ -1309,7 +1309,7 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
                 disk: "data-0".into(),
                 guid: None,
                 dev_path: "/dev/sdy".into(),
-                report: RebuildReport {
+                report: DataRebuildReport {
                     target: DiskRef::Data(0),
                     progress: Progress {
                         kind: OpKind::Rebuild,
@@ -1332,7 +1332,7 @@ fn status_renders_states_jobs_multiparity_failures_and_multimounts() {
                 disk: "data-0".into(),
                 guid: None,
                 dev_path: "/dev/sdy".into(),
-                report: RebuildReport {
+                report: DataRebuildReport {
                     target: DiskRef::Data(0),
                     progress: Progress {
                         kind: OpKind::Rebuild,
@@ -1632,7 +1632,7 @@ fn status_retired_vs_active_errors_badge_warnings_and_exit_codes() {
                 disk: "data-1".into(),
                 guid: None,
                 dev_path: "/dev/sde".into(),
-                report: ferraid_core::array::RebuildReport {
+                report: ferraid_core::array::DataRebuildReport {
                     target: DiskRef::Data(1),
                     progress: Progress {
                         kind: OpKind::Rebuild,
@@ -1663,7 +1663,7 @@ fn status_retired_vs_active_errors_badge_warnings_and_exit_codes() {
         "last resync dirty parity left 4 B unrecoverable",
         "last settle intent log failed: intent flush EIO",
         "last scrub parity cancelled before completion",
-        "last rebuild failed disk encountered 2 survivor read error(s)",
+        "last rebuild data disk encountered 2 survivor read error(s)",
     ] {
         assert!(
             multi_plain.contains(needle),
@@ -1882,7 +1882,7 @@ fn format_event_kind_and_rebuild_render_member_display_and_legacy_json() {
             disk: Some("data-1".into()),
             guid: Some(guid),
         }),
-        "rebuild failed disk: data-1 (56bd782a408e) started"
+        "rebuild data disk: data-1 (56bd782a408e) started"
     );
     assert_eq!(
         format_event_kind(&EventKind::JobPaused {
@@ -1890,7 +1890,7 @@ fn format_event_kind_and_rebuild_render_member_display_and_legacy_json() {
             disk: Some("data-1".into()),
             guid: Some(guid),
         }),
-        "rebuild failed disk: data-1 (56bd782a408e) paused"
+        "rebuild data disk: data-1 (56bd782a408e) paused"
     );
     assert_eq!(
         format_event_kind(&EventKind::JobResumed {
@@ -1898,7 +1898,7 @@ fn format_event_kind_and_rebuild_render_member_display_and_legacy_json() {
             disk: Some("data-1".into()),
             guid: Some(guid),
         }),
-        "rebuild failed disk: data-1 (56bd782a408e) resumed"
+        "rebuild data disk: data-1 (56bd782a408e) resumed"
     );
     assert_eq!(
         format_event_kind(&EventKind::JobFinished {
@@ -1908,7 +1908,7 @@ fn format_event_kind_and_rebuild_render_member_display_and_legacy_json() {
             error: None,
             aborted: false,
         }),
-        "rebuild failed disk: data-1 (56bd782a408e) completed"
+        "rebuild data disk: data-1 (56bd782a408e) completed"
     );
     assert_eq!(
         format_event_kind(&EventKind::JobFinished {
@@ -1918,7 +1918,7 @@ fn format_event_kind_and_rebuild_render_member_display_and_legacy_json() {
             error: None,
             aborted: true,
         }),
-        "rebuild failed disk: data-1 (56bd782a408e) cancelled"
+        "rebuild data disk: data-1 (56bd782a408e) cancelled"
     );
     assert_eq!(
         format_event_kind(&EventKind::JobFinished {
@@ -1928,7 +1928,7 @@ fn format_event_kind_and_rebuild_render_member_display_and_legacy_json() {
             error: Some("boom".into()),
             aborted: false,
         }),
-        "rebuild failed disk: data-1 (56bd782a408e) failed: boom"
+        "rebuild data disk: data-1 (56bd782a408e) failed: boom"
     );
 
     // Backwards-compatible legacy JSON without optional disk/guid fields.
@@ -1960,7 +1960,7 @@ fn format_event_kind_and_rebuild_render_member_display_and_legacy_json() {
             disk: "data-1".into(),
             guid: Some(guid),
             dev_path: "/dev/spare".into(),
-            report: ferraid_core::array::RebuildReport {
+            report: ferraid_core::array::DataRebuildReport {
                 target: DiskRef::Data(1),
                 progress: Progress {
                     kind: OpKind::Rebuild,
@@ -1979,7 +1979,7 @@ fn format_event_kind_and_rebuild_render_member_display_and_legacy_json() {
     let info = wrap_info(st);
     let (plain, _) = format_status_styled(&info, Path::new("/run/ferraid/s"), RenderStyle::PLAIN);
     assert!(
-        plain.contains("rebuild failed disk data-1 (56bd782a408e) onto /dev/spare"),
+        plain.contains("rebuild data disk   data-1 (56bd782a408e) onto /dev/spare"),
         "expected member display in RECENT OPS:\n{plain}"
     );
     assert!(
@@ -2065,5 +2065,96 @@ fn format_status_renders_clearing_clearing_failed_withheld_volumes_and_clear_job
     assert!(
         plain.contains("clear new disk      data-2 -- ok: 1.0 GiB (1 promoted) in 1.5s"),
         "expected completed clear line:\n{plain}"
+    );
+}
+
+#[test]
+fn format_status_attributes_parity_sync_progress_only_to_active_targets() {
+    use ferraid_core::array::ParitySyncReport;
+    use ferraid_core::meta::MemberState;
+    use ferraid_proto::status::LiveJobSnapshot;
+
+    let mut st = base_status();
+    let guid = Guid([0x44; 16]);
+    let mut p1 = st.members[1].clone();
+    p1.slot = 1;
+    p1.dref = DiskRef::Parity(1);
+    p1.guid = Guid([0x45; 16]);
+    p1.dev_path = "/dev/sdc".into();
+    st.members[1].state = MemberState::Syncing;
+    st.members[1].health = DiskHealth::Syncing;
+    p1.state = MemberState::Syncing;
+    p1.health = DiskHealth::Syncing;
+    st.members.push(p1);
+    st.ops = vec![OpProgress {
+        boot_id: 1,
+        job_id: 7,
+        snapshot: LiveJobSnapshot::SyncParity(ParitySyncReport {
+            progress: Progress {
+                kind: OpKind::SyncParity,
+                unit: OpUnit::Bytes,
+                cursor: 42,
+                total: 100,
+                done: false,
+            },
+            read_errors: 0,
+            active_disks: 1,
+            promoted_disks: 0,
+            failed_disks: 0,
+            active_slot_mask: 1 << 0,
+        }),
+        elapsed_ms: 2_000,
+        rate: Default::default(),
+        paused: false,
+        cancellable: true,
+    }];
+    st.recent_jobs = vec![CompletedJob {
+        boot_id: 1,
+        job_id: 6,
+        outcome: JobOutcome::SyncParity {
+            disks: "parity-0".into(),
+            guid: Some(guid),
+            dev_path: Some("/dev/parity-spare".into()),
+            report: ParitySyncReport {
+                progress: Progress {
+                    kind: OpKind::SyncParity,
+                    unit: OpUnit::Bytes,
+                    cursor: 1024,
+                    total: 1024,
+                    done: true,
+                },
+                read_errors: 0,
+                active_disks: 0,
+                promoted_disks: 1,
+                failed_disks: 0,
+                active_slot_mask: 0,
+            },
+        },
+        terminal: JobTerminalState::Succeeded,
+        duration_ms: 100,
+        finished_at_unix_ms: 0,
+    }];
+
+    let info = wrap_info(st);
+    let (plain, _) = format_status_styled(&info, Path::new("/run/ferraid/s"), RenderStyle::PLAIN);
+    let p0_line = plain
+        .lines()
+        .find(|l| l.contains("parity-0") && l.contains("parity-P"))
+        .expect("parity-0 row must render");
+    let p1_line = plain
+        .lines()
+        .find(|l| l.contains("parity-1") && l.contains("parity-Q"))
+        .expect("parity-1 row must render");
+    assert!(
+        p0_line.contains("syncing 42%"),
+        "active parity-0 must show 42%:\n{p0_line}"
+    );
+    assert!(
+        p1_line.contains("syncing (queued)") && !p1_line.contains("42%"),
+        "queued parity-1 must show syncing (queued) without 42%:\n{p1_line}"
+    );
+    assert!(
+        plain.contains("parity-0 (444444444444) onto /dev/parity-spare"),
+        "completed parity replacement sync must display member and dev_path:\n{plain}"
     );
 }

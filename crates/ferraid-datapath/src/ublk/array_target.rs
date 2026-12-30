@@ -1033,7 +1033,7 @@ impl ArrayHandle {
     /// boot_id, job_id)`) to complete (bailing on a recorded job failure).
     pub fn wait_job(&self, handle: JobHandle) -> Result<CompletedJob> {
         #[cfg(any(test, feature = "test-utils"))]
-        if handle.kind == OpKind::Rebuild {
+        if matches!(handle.kind, OpKind::Rebuild | OpKind::SyncParity) {
             let mut pending = self
                 .pending_rebuild
                 .lock()
@@ -1052,6 +1052,9 @@ impl ArrayHandle {
             match &completed.outcome {
                 JobOutcome::Rebuild { disk, .. } => {
                     anyhow::bail!("rebuild of {disk} failed: {e}");
+                }
+                JobOutcome::SyncParity { disks, .. } => {
+                    anyhow::bail!("parity sync of {disks} failed: {e}");
                 }
                 JobOutcome::Scrub { report } => {
                     anyhow::bail!(
@@ -1091,6 +1094,7 @@ impl ArrayHandle {
                 let snap = self.coord.status()?;
                 let op = snap
                     .op(OpKind::Rebuild)
+                    .or_else(|| snap.op(OpKind::SyncParity))
                     .ok_or_else(|| anyhow::anyhow!("no rebuild job is currently running"))?;
                 op.handle()
             }

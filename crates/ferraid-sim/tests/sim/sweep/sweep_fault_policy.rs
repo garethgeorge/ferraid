@@ -4,7 +4,7 @@
 //! applies its documented policy on top:
 //!
 //! - rebuild: a fatal write on the SPARE fails the spare, the step errors,
-//!   the dead rebuild state is dropped, and a fresh `replace_disk` with a
+//!   the dead rebuild state is dropped, and a fresh `replace_data_disk` with a
 //!   new spare succeeds and completes.
 //! - recovery: a fatal error on one PARITY disk degrades and continues —
 //!   the disk ends Failed, recovery COMPLETES on the survivors, and the
@@ -99,7 +99,7 @@ fn lens_3() -> Vec<u64> {
 
 /// A fatal write error on the spare mid-rebuild fails the SPARE (not just
 /// the request), the step surfaces the error, the dead rebuild state is
-/// dropped, and a second `replace_disk` with a fresh spare succeeds and the
+/// dropped, and a second `replace_data_disk` with a fresh spare succeeds and the
 /// rebuild then completes with correct contents.
 #[test]
 fn rebuild_spare_fatal_fails_spare_and_fresh_replace_succeeds() {
@@ -133,7 +133,7 @@ fn rebuild_spare_fatal_fails_spare_and_fresh_replace_succeeds() {
     rig.core.fail_disk(target);
     let spare1 = SimDev::new(lens[1], substream(master, "spare1"));
     rig.core
-        .replace_disk(target, spare1.clone(), None)
+        .replace_data_disk(1, spare1.clone())
         .expect("first replace");
 
     // The spare's very first rebuild write dies with a fatal media error.
@@ -141,7 +141,7 @@ fn rebuild_spare_fatal_fails_spare_and_fresh_replace_succeeds() {
     {
         let core = rig.core.clone();
         drive(&mut exe, async move {
-            let err = core.rebuild_step(4 * STEP).await;
+            let err = core.data_rebuild_step(4 * STEP).await;
             assert!(
                 matches!(
                     err,
@@ -162,7 +162,7 @@ fn rebuild_spare_fatal_fails_spare_and_fresh_replace_succeeds() {
     {
         let core = rig.core.clone();
         drive(&mut exe, async move {
-            let err = core.rebuild_step(STEP).await;
+            let err = core.data_rebuild_step(STEP).await;
             assert!(
                 matches!(err, Err(ArrayError::Geometry("no rebuild in progress"))),
                 "stale rebuild state must be dropped: {err:?}"
@@ -173,13 +173,16 @@ fn rebuild_spare_fatal_fails_spare_and_fresh_replace_succeeds() {
     // A second replace with a fresh spare starts cleanly and completes.
     let spare2 = SimDev::new(lens[1], substream(master, "spare2"));
     rig.core
-        .replace_disk(target, spare2.clone(), None)
+        .replace_data_disk(1, spare2.clone())
         .expect("second replace with a fresh spare must succeed");
     {
         let core = rig.core.clone();
         drive(&mut exe, async move {
             loop {
-                let p = core.rebuild_step(4 * STEP).await.expect("rebuild step");
+                let p = core
+                    .data_rebuild_step(4 * STEP)
+                    .await
+                    .expect("rebuild step");
                 if p.progress.done {
                     break;
                 }
@@ -784,12 +787,25 @@ mod sweep_param_fuzz {
                     .expect("spare1 all-dirty intent")
             });
             rig.core
-                .replace_disk(target, spare1.clone(), Some(log))
+                .replace_parity_disk(
+                    match target {
+                        DiskRef::Parity(j) => j as usize,
+                        _ => unreachable!(),
+                    },
+                    spare1.clone(),
+                    log,
+                )
                 .expect("replace1 parity");
             Some(idev)
         } else {
             rig.core
-                .replace_disk(target, spare1.clone(), None)
+                .replace_data_disk(
+                    match target {
+                        DiskRef::Data(i) => i as usize,
+                        _ => unreachable!(),
+                    },
+                    spare1.clone(),
+                )
                 .expect("replace1 data");
             None
         };
@@ -800,9 +816,21 @@ mod sweep_param_fuzz {
         {
             let core = rig.core.clone();
             drive(&mut exe, async move {
-                let rep = core.rebuild_step(prefix).await.expect("prefix rebuild");
-                assert!(!rep.progress.done);
-                assert_eq!(rep.progress.cursor, prefix);
+                let (done, cursor) = if is_parity_target {
+                    let rep = core
+                        .parity_sync_step(prefix)
+                        .await
+                        .expect("prefix parity sync");
+                    (rep.progress.done, rep.progress.cursor)
+                } else {
+                    let rep = core
+                        .data_rebuild_step(prefix)
+                        .await
+                        .expect("prefix rebuild");
+                    (rep.progress.done, rep.progress.cursor)
+                };
+                assert!(!done);
+                assert_eq!(cursor, prefix);
             });
         }
 
@@ -828,7 +856,7 @@ mod sweep_param_fuzz {
         }
 
         // 1) Transient error on the final partial tail (Write or Flush):
-        //    target must stay Rebuilding and rebuild_report() must stay active.
+        //    data stays Rebuilding / parity stays Syncing and report() stays active.
         let failed_before = rig.core.stats().disks_failed;
         let transient_before = rig.core.stats().transient_errors;
         let sub_arm = if is_parity_target {
@@ -850,15 +878,25 @@ mod sweep_param_fuzz {
             let core = rig.core.clone();
             let step = g.step_unit;
             drive(&mut exe, async move {
-                let err = core
-                    .rebuild_step(step)
-                    .await
-                    .expect_err("transient fault on final tail must error");
+                let err = if is_parity_target {
+                    core.parity_sync_step(step)
+                        .await
+                        .expect_err("transient fault on final tail must error")
+                } else {
+                    core.data_rebuild_step(step)
+                        .await
+                        .expect_err("transient fault on final tail must error")
+                };
                 assert!(is_transient_err(&err), "expected transient error: {err:?}");
             });
         }
-        assert_eq!(health_for(&rig.core, target), DiskHealth::Rebuilding);
-        assert!(rig.core.rebuild_report().is_some());
+        if is_parity_target {
+            assert_eq!(health_for(&rig.core, target), DiskHealth::Syncing);
+            assert!(rig.core.parity_sync_report().is_some());
+        } else {
+            assert_eq!(health_for(&rig.core, target), DiskHealth::Rebuilding);
+            assert!(rig.core.data_rebuild_report().is_some());
+        }
         assert_eq!(rig.core.stats().disks_failed, failed_before);
         assert!(rig.core.stats().transient_errors > transient_before);
         assert_eq!(spare1.fault_fires().transient_eio, 1);
@@ -869,7 +907,7 @@ mod sweep_param_fuzz {
         }
 
         // 2) Fatal error on the final partial tail (Write or Flush):
-        //    spare self-marks Failed, dead rebuild state is dropped.
+        //    spare self-marks Failed, dead rebuild/sync state is dropped.
         let fatal_on_flush = sub_arm != 0;
         if fatal_on_flush {
             spare1.push_fault(OpKind::Flush, FaultAction::ErrIo { transient: false });
@@ -880,26 +918,42 @@ mod sweep_param_fuzz {
             let core = rig.core.clone();
             let step = g.step_unit;
             drive(&mut exe, async move {
-                let err = core
-                    .rebuild_step(step)
-                    .await
-                    .expect_err("fatal fault on final tail must error");
+                let err = if is_parity_target {
+                    core.parity_sync_step(step)
+                        .await
+                        .expect_err("fatal fault on final tail must error")
+                } else {
+                    core.data_rebuild_step(step)
+                        .await
+                        .expect_err("fatal fault on final tail must error")
+                };
                 assert!(!is_transient_err(&err), "expected fatal error: {err:?}");
             });
         }
         assert_eq!(health_for(&rig.core, target), DiskHealth::Failed);
-        assert!(rig.core.rebuild_report().is_none());
+        if is_parity_target {
+            assert!(rig.core.parity_sync_report().is_none());
+        } else {
+            assert!(rig.core.data_rebuild_report().is_none());
+        }
         assert_eq!(rig.core.stats().disks_failed, failed_before + 1);
         assert_eq!(spare1.fault_fires().fatal_eio, 1);
         {
             let core = rig.core.clone();
             let step = g.step_unit;
             drive(&mut exe, async move {
-                let err = core.rebuild_step(step).await;
-                assert!(
-                    matches!(err, Err(ArrayError::Geometry(_))),
-                    "dead rebuild state must be dropped: {err:?}"
-                );
+                let is_geom = if is_parity_target {
+                    matches!(
+                        core.parity_sync_step(step).await,
+                        Err(ArrayError::Geometry(_))
+                    )
+                } else {
+                    matches!(
+                        core.data_rebuild_step(step).await,
+                        Err(ArrayError::Geometry(_))
+                    )
+                };
+                assert!(is_geom, "dead rebuild/sync state must be dropped");
             });
         }
         if is_parity_target {
@@ -931,12 +985,25 @@ mod sweep_param_fuzz {
                     .expect("spare2 all-dirty intent")
             });
             rig.core
-                .replace_disk(target, spare2.clone(), Some(log))
+                .replace_parity_disk(
+                    match target {
+                        DiskRef::Parity(j) => j as usize,
+                        _ => unreachable!(),
+                    },
+                    spare2.clone(),
+                    log,
+                )
                 .expect("replace2 parity");
             Some(idev)
         } else {
             rig.core
-                .replace_disk(target, spare2.clone(), None)
+                .replace_data_disk(
+                    match target {
+                        DiskRef::Data(i) => i as usize,
+                        _ => unreachable!(),
+                    },
+                    spare2.clone(),
+                )
                 .expect("replace2 data");
             None
         };
@@ -959,8 +1026,20 @@ mod sweep_param_fuzz {
             let step = g.step_unit;
             drive(&mut exe, async move {
                 loop {
-                    let rep = core.rebuild_step(step).await.expect("spare2 rebuild step");
-                    if rep.progress.done {
+                    let done = if is_parity_target {
+                        core.parity_sync_step(step)
+                            .await
+                            .expect("spare2 parity sync step")
+                            .progress
+                            .done
+                    } else {
+                        core.data_rebuild_step(step)
+                            .await
+                            .expect("spare2 rebuild step")
+                            .progress
+                            .done
+                    };
+                    if done {
                         break;
                     }
                 }

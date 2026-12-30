@@ -299,25 +299,39 @@ impl CoordState {
         }
     }
 
-    pub(super) fn abort_rebuild_and_resume_boot_chain(self: &Rc<Self>) {
-        self.jobs.rebuild.abort();
+    pub(super) fn replace_job_slot(&self, role: MemberRole) -> &super::jobs::BackgroundJob {
+        match role {
+            MemberRole::Data => &self.jobs.rebuild,
+            MemberRole::Parity => &self.jobs.sync_parity,
+        }
+    }
+
+    pub(super) fn claim_replace_slot(&self, role: MemberRole) -> Result<u64, String> {
+        if self.jobs.rebuild.running() || self.jobs.sync_parity.running() {
+            return Err("another rebuild or parity sync is already running".into());
+        }
+        let slot = self.replace_job_slot(role);
+        let id = self
+            .jobs
+            .try_begin(slot)
+            .ok_or_else(|| "another rebuild or parity sync is already running".to_string())?;
+        if role == MemberRole::Parity {
+            slot.set_cancellable(true);
+        }
+        Ok(id)
+    }
+
+    pub(super) fn abort_replace_and_resume_boot_chain(self: &Rc<Self>, role: MemberRole) {
+        self.replace_job_slot(role).abort();
         self.maybe_start_next_pending_boot_job();
     }
 
-    fn begin_online_mutation(&self, op: &str, claim_rebuild: bool) -> Result<(), String> {
+    fn begin_online_mutation(&self, op: &str) -> Result<(), String> {
         if self.boot.read_only {
             return Err(format!("array is mounted read-only; `{op}` is disabled"));
         }
         if self.jobs.recovery.running() {
             return Err("array is resyncing".into());
-        }
-        if claim_rebuild {
-            if self.jobs.sync_parity.running() {
-                return Err("cannot start replace/rebuild while parity sync is running".into());
-            }
-            if self.jobs.try_begin(&self.jobs.rebuild).is_none() {
-                return Err("a replace/rebuild is already running".into());
-            }
         }
         Ok(())
     }
@@ -327,7 +341,7 @@ impl CoordState {
         disk: String,
         reply: impl FnOnce(Result<(), String>) + 'static,
     ) {
-        if let Err(e) = self.begin_online_mutation("fail", false) {
+        if let Err(e) = self.begin_online_mutation("fail") {
             reply(Err(e));
             return;
         }
@@ -388,18 +402,22 @@ impl CoordState {
     ) {
         let is_reattach = matches!(mode, ReplaceMode::Reattach);
         let op = if is_reattach { "reattach" } else { "replace" };
-        if let Err(e) = self.begin_online_mutation(op, true) {
+        if let Err(e) = self.begin_online_mutation(op) {
             reply(Err(e));
             return;
         }
         let resolved = match self.resolve(&disk) {
             Ok(r) => r,
             Err(e) => {
-                self.abort_rebuild_and_resume_boot_chain();
                 reply(Err(e));
                 return;
             }
         };
+        let role = resolved.2;
+        if let Err(e) = self.claim_replace_slot(role) {
+            reply(Err(e));
+            return;
+        }
         let (path, force, pre_verified) = match mode {
             ReplaceMode::Replace {
                 path,
@@ -409,7 +427,7 @@ impl CoordState {
             ReplaceMode::Reattach => match self.dev_path(resolved.1).map(PathBuf::from) {
                 Some(p) => (p, false, None),
                 None => {
-                    self.abort_rebuild_and_resume_boot_chain();
+                    self.abort_replace_and_resume_boot_chain(role);
                     reply(Err(format!(
                         "member '{disk}' has no recorded device path (it was assembled absent); \
                          use `replace` with an explicit device"
@@ -587,7 +605,7 @@ impl CoordState {
             match prep {
                 Ok((job, target)) => job.run(target, reply).await,
                 Err(e) => {
-                    state.abort_rebuild_and_resume_boot_chain();
+                    state.abort_replace_and_resume_boot_chain(resolved.2);
                     reply(Err(e));
                 }
             }
@@ -598,9 +616,10 @@ impl CoordState {
         if self.boot.read_only || self.shutdown_flag.get() {
             return;
         }
-        if self.jobs.sync_parity.running() || self.jobs.try_begin(&self.jobs.rebuild).is_none() {
+        let role = plan.role;
+        if let Err(msg) = self.claim_replace_slot(role) {
             log::warn!(
-                "skipping boot resume rebuild for {}: another rebuild or parity sync is already running",
+                "skipping boot resume replace for {}: {msg}",
                 plan.member_label
             );
             return;
@@ -621,11 +640,11 @@ impl CoordState {
                 Ok(Ok(v)) => v,
                 Ok(Err(e)) | Err(e) => {
                     log::error!(
-                        "could not open resumed rebuild spare {} for {}: {e}",
+                        "could not open resumed replace spare {} for {}: {e}",
                         plan.spare_path.display(),
                         plan.member_label
                     );
-                    state.abort_rebuild_and_resume_boot_chain();
+                    state.abort_replace_and_resume_boot_chain(role);
                     return;
                 }
             };
@@ -649,8 +668,8 @@ impl CoordState {
             ) {
                 Ok(j) => j,
                 Err(e) => {
-                    log::error!("could not initialize resumed rebuild for {disk_name}: {e}");
-                    state.abort_rebuild_and_resume_boot_chain();
+                    log::error!("could not initialize resumed replace for {disk_name}: {e}");
+                    state.abort_replace_and_resume_boot_chain(role);
                     return;
                 }
             };
@@ -1463,19 +1482,22 @@ fn online_action_target_disk(action: &PlanAction) -> &str {
 
 fn count_health_summary(iter: impl IntoIterator<Item = (MemberRole, DiskHealth)>) -> (u32, u32) {
     let mut healthy_parity = 0u32;
-    let mut degraded = 0u32;
+    let mut missing_data = 0u32;
     for (role, h) in iter {
-        if role == MemberRole::Parity && h == DiskHealth::Healthy {
-            healthy_parity += 1;
-        }
-        if matches!(
-            h,
-            DiskHealth::Failed | DiskHealth::Absent | DiskHealth::Rebuilding
-        ) {
-            degraded += 1;
+        match role {
+            MemberRole::Parity if h == DiskHealth::Healthy => healthy_parity += 1,
+            MemberRole::Data
+                if matches!(
+                    h,
+                    DiskHealth::Failed | DiskHealth::Absent | DiskHealth::Rebuilding
+                ) =>
+            {
+                missing_data += 1;
+            }
+            _ => {}
         }
     }
-    (healthy_parity, degraded)
+    (healthy_parity, missing_data)
 }
 
 /// Derive a stateless [`ActionPlan`] for an online mutation strictly from the
@@ -1774,14 +1796,14 @@ mod tests {
             "data-0"
         );
 
-        let (healthy_parity, degraded) = count_health_summary([
+        let (healthy_parity, missing_data) = count_health_summary([
             (MemberRole::Data, DiskHealth::Healthy),
             (MemberRole::Data, DiskHealth::Failed),
             (MemberRole::Parity, DiskHealth::Healthy),
             (MemberRole::Parity, DiskHealth::Absent),
         ]);
         assert_eq!(healthy_parity, 1);
-        assert_eq!(degraded, 2);
+        assert_eq!(missing_data, 1);
 
         let snap = sample_snapshot(false, false);
         let reattach = preview_online_plan(
@@ -2075,7 +2097,7 @@ mod tests {
         );
         state
             .core
-            .replace_disk_at_cursor(DiskRef::Data(0), metered_spare, None, 0)
+            .replace_data_disk_at_cursor(0, metered_spare, 0)
             .unwrap();
         assert_eq!(state.core.failed_disk_count(), 0);
 

@@ -672,31 +672,31 @@ fn array_replace_foreign_anchor_rejected() {
 // in-process.
 // ===========================================================================
 
-/// Poll the daemon's `Status` until the in-flight rebuild is seen with a
-/// cursor past 0. Fails closed if the rebuild completes before observation.
-fn wait_rebuild_in_flight(sock: &Path, timeout: Duration) -> Result<()> {
+/// Poll the daemon's `Status` until the in-flight `op_kind` is seen with a
+/// cursor past 0. Fails closed if the job completes before observation.
+fn wait_rebuild_in_flight(sock: &Path, op_kind: OpKind, timeout: Duration) -> Result<()> {
     let deadline = Instant::now() + timeout;
     loop {
         let info = rpc_status(sock).context("status during rebuild")?;
-        match info.status.op(OpKind::Rebuild) {
+        match info.status.op(op_kind) {
             Some(rb) if rb.progress().cursor > 0 => return Ok(()),
             Some(_) => {} // accepted, no bytes rebuilt yet — keep polling
             None => {
-                if let Some(last) = info.status.last_job(OpKind::Rebuild) {
+                if let Some(last) = info.status.last_job(op_kind) {
                     if last.ok() {
                         anyhow::bail!(
-                            "rebuild completed before mid-flight kill window was observed"
+                            "{op_kind:?} completed before mid-flight kill window was observed"
                         );
                     }
                     anyhow::bail!(
-                        "rebuild ended before mid-flight kill window was observed: {last:?}"
+                        "{op_kind:?} ended before mid-flight kill window was observed: {last:?}"
                     );
                 }
             }
         }
         anyhow::ensure!(
             Instant::now() < deadline,
-            "rebuild never observed in flight (nor completed) within the window"
+            "{op_kind:?} never observed in flight (nor completed) within the window"
         );
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -797,7 +797,7 @@ fn array_kill9_mid_parity_rebuild_recovers() {
         )
         .expect("replace p0 accepted");
 
-        wait_rebuild_in_flight(sock, Duration::from_secs(60))
+        wait_rebuild_in_flight(sock, OpKind::SyncParity, Duration::from_secs(60))
             .expect("observe parity rebuild in flight");
 
         let dev_ids: Vec<i32> = daemon
@@ -825,7 +825,7 @@ fn array_kill9_mid_parity_rebuild_recovers() {
     let crashed_rs = &crashed_doc.entries[0];
     assert_eq!(
         crashed_rs.task_kind,
-        TaskKind::RebuildParity,
+        TaskKind::ReplaceParity,
         "the surviving checkpoints.state must record the parity leg: {crashed_rs:?}"
     );
     assert!(
@@ -980,7 +980,7 @@ fn array_kill9_mid_data_rebuild_traps_restart() {
         )
         .expect("replace d1 accepted");
 
-        wait_rebuild_in_flight(sock, Duration::from_secs(60))
+        wait_rebuild_in_flight(sock, OpKind::Rebuild, Duration::from_secs(60))
             .expect("observe data rebuild in flight");
 
         let dev_ids: Vec<i32> = daemon
@@ -1141,13 +1141,14 @@ fn array_mid_rebuild_pause_resume_and_cancel() {
     )
     .expect("replace parity-0 onto delayed spare");
 
-    wait_rebuild_in_flight(sock, Duration::from_secs(60)).expect("rebuild in flight");
+    wait_rebuild_in_flight(sock, OpKind::SyncParity, Duration::from_secs(60))
+        .expect("rebuild in flight");
 
-    // 1. Pause -> verify paused=true, cursor freezes, rebuild.state clean_pause=true.
+    // 1. Pause -> verify paused=true, cursor freezes, checkpoints.state clean_pause=true.
     match ipc::request(
         sock,
         &RpcRequest::JobControl {
-            op: OpKind::Rebuild,
+            op: OpKind::SyncParity,
             action: JobAction::Pause,
         },
     )
@@ -1159,12 +1160,12 @@ fn array_mid_rebuild_pause_resume_and_cancel() {
     let pause_deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let st = rpc_status(sock).expect("status while pausing");
-        if let Some(op) = st.status.op(OpKind::Rebuild)
+        if let Some(op) = st.status.op(OpKind::SyncParity)
             && op.paused
         {
             break;
         }
-        assert!(Instant::now() < pause_deadline, "rebuild did not pause");
+        assert!(Instant::now() < pause_deadline, "parity sync did not pause");
         std::thread::sleep(Duration::from_millis(25));
     }
     // Allow any single in-flight batch active when Pause landed to settle before
@@ -1173,12 +1174,12 @@ fn array_mid_rebuild_pause_resume_and_cancel() {
     let paused_cursor = rpc_status(sock)
         .expect("status paused baseline")
         .status
-        .op(OpKind::Rebuild)
+        .op(OpKind::SyncParity)
         .map(|op| op.progress().cursor)
-        .expect("rebuild still active while paused");
+        .expect("parity sync still active while paused");
     std::thread::sleep(Duration::from_millis(300));
     let st_frozen = rpc_status(sock).expect("status frozen");
-    if let Some(op) = st_frozen.status.op(OpKind::Rebuild) {
+    if let Some(op) = st_frozen.status.op(OpKind::SyncParity) {
         assert_eq!(op.progress().cursor, paused_cursor, "paused cursor moved");
     }
     let rs_doc = read_checkpoints(&rstate_path)
@@ -1195,7 +1196,7 @@ fn array_mid_rebuild_pause_resume_and_cancel() {
     match ipc::request(
         sock,
         &RpcRequest::JobControl {
-            op: OpKind::Rebuild,
+            op: OpKind::SyncParity,
             action: JobAction::Resume,
         },
     )
@@ -1207,23 +1208,23 @@ fn array_mid_rebuild_pause_resume_and_cancel() {
     let adv_deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let st = rpc_status(sock).expect("status after resume");
-        match st.status.op(OpKind::Rebuild) {
+        match st.status.op(OpKind::SyncParity) {
             Some(op) if !op.paused && op.progress().cursor > paused_cursor => break,
             None => break,
             _ => {}
         }
         assert!(
             Instant::now() < adv_deadline,
-            "resumed rebuild did not advance"
+            "resumed parity sync did not advance"
         );
         std::thread::sleep(Duration::from_millis(25));
     }
 
-    // 3. Cancel -> JobTerminalState::Cancelled, rebuild.state removed, member Failed.
+    // 3. Cancel -> JobTerminalState::Cancelled, checkpoints.state removed, member Failed.
     match ipc::request(
         sock,
         &RpcRequest::JobControl {
-            op: OpKind::Rebuild,
+            op: OpKind::SyncParity,
             action: JobAction::Cancel,
         },
     )
@@ -1232,8 +1233,8 @@ fn array_mid_rebuild_pause_resume_and_cancel() {
         RpcResponse::Ok | RpcResponse::Accepted { .. } => {}
         other => panic!("unexpected cancel reply: {other:?}"),
     }
-    let cancelled =
-        harness::wait_rpc_rebuild_done(sock, Duration::from_secs(30)).expect("cancelled job");
+    let cancelled = harness::wait_rpc_op_done(sock, OpKind::SyncParity, Duration::from_secs(30))
+        .expect("cancelled job");
     assert_eq!(cancelled.terminal, JobTerminalState::Cancelled);
     assert_no_checkpoints(&rstate_path, "cancelled replace");
     let st_after_cancel = rpc_status(sock).expect("status after cancel");
@@ -1254,8 +1255,8 @@ fn array_mid_rebuild_pause_resume_and_cancel() {
         },
     )
     .expect("replace onto spare2");
-    let done =
-        harness::wait_rpc_rebuild_done(sock, Duration::from_secs(120)).expect("spare2 rebuild");
+    let done = harness::wait_rpc_op_done(sock, OpKind::SyncParity, Duration::from_secs(120))
+        .expect("spare2 parity sync");
     assert_eq!(done.terminal, JobTerminalState::Succeeded);
     harness::scrub_assert_zero(sock, "after spare2 rebuild").expect("scrub after spare2 rebuild");
     daemon.stop().expect("clean stop");

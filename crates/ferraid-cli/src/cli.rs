@@ -39,10 +39,11 @@ fn job_kind_parser() -> impl clap::builder::TypedValueParser<Value = OpKind> {
 }
 
 fn cancellable_job_kind_parser() -> impl clap::builder::TypedValueParser<Value = OpKind> {
-    PossibleValuesParser::new(["scrub", "verify", "rebuild"]).map(|s| match s.as_str() {
+    PossibleValuesParser::new(["scrub", "verify", "rebuild", "sync"]).map(|s| match s.as_str() {
         "scrub" => OpKind::Scrub,
         "verify" => OpKind::Verify,
         "rebuild" => OpKind::Rebuild,
+        "sync" => OpKind::SyncParity,
         _ => unreachable!(),
     })
 }
@@ -277,7 +278,9 @@ pub enum Command {
         no_wait: bool,
     },
 
-    /// Cooperatively cancel a running background job (`scrub`, `verify`, or `rebuild`).
+    /// Cooperatively cancel a running background job (`scrub`, `verify`, `rebuild`, or `sync`).
+    ///
+    /// Parity replacement syncs are cancellable; newly added parity syncs are not.
     Cancel {
         /// Pool name or unique >=4-char hex GUID prefix (required).
         pool: String,
@@ -2076,7 +2079,15 @@ mod tests {
                 ..
             }
         ));
-        assert!(Cli::try_parse_from(["ferraid", "cancel", "tank", "sync"]).is_err());
+        assert!(matches!(
+            Cli::try_parse_from(["ferraid", "cancel", "tank", "sync"])
+                .unwrap()
+                .command,
+            Command::Cancel {
+                job: OpKind::SyncParity,
+                ..
+            }
+        ));
         assert!(Cli::try_parse_from(["ferraid", "cancel", "tank", "clear"]).is_err());
 
         // Conflicting / missing combinations rejected by clap.

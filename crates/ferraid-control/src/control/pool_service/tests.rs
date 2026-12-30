@@ -2377,7 +2377,7 @@ fn discover_local_pools_tracks_rebuild_pending_only_for_matching_failed_member()
             TaskCheckpoint {
                 task_kind: match member_role {
                     MemberRole::Data => TaskKind::RebuildData,
-                    MemberRole::Parity => TaskKind::RebuildParity,
+                    MemberRole::Parity => TaskKind::ReplaceParity,
                 },
                 clean_pause: false,
                 phase: 0,

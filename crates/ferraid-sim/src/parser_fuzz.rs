@@ -1215,7 +1215,7 @@ pub mod structured {
                 );
                 vec![TaskCheckpoint {
                     task_kind: if is_par {
-                        TaskKind::RebuildParity
+                        TaskKind::ReplaceParity
                     } else {
                         TaskKind::RebuildData
                     },

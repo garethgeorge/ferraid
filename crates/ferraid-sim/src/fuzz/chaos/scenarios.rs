@@ -264,7 +264,7 @@ pub(super) fn chaos_mid_rebuild_parity_scenario(
         .map_err(|context| h.fail(context))?;
     h.rig
         .core
-        .replace_disk(target, spare.clone(), Some(log))
+        .replace_parity_disk(j, spare.clone(), log)
         .map_err(|e| h.fail(format!("chaos parity replace: {e}")))?;
     h.rig.parity[j] = spare;
     h.rig.intents[j] = sp_int;
@@ -317,7 +317,7 @@ pub(super) fn chaos_mid_rebuild_parity_scenario(
         let step_bytes = 2 * h.geo.step_unit;
         h.exe.spawn(async move {
             loop {
-                match core.rebuild_step(step_bytes).await {
+                match core.parity_sync_step(step_bytes).await {
                     Ok(p) if p.progress.done => break,
                     Ok(_) => yield_now().await,
                     Err(_) => break,
@@ -461,7 +461,7 @@ pub(super) fn chaos_cascaded_rebuild_scenario(
             DiskRef::Data(i) => {
                 h.rig
                     .core
-                    .replace_disk(target, spare1.clone(), None)
+                    .replace_data_disk(i as usize, spare1.clone())
                     .map_err(|e| h.fail(format!("chaos replace1: {e}")))?;
                 h.rig.data[i as usize] = spare1;
             }
@@ -480,7 +480,7 @@ pub(super) fn chaos_cascaded_rebuild_scenario(
                     .map_err(|context| h.fail(context))?;
                 h.rig
                     .core
-                    .replace_disk(target, spare1.clone(), Some(log))
+                    .replace_parity_disk(j as usize, spare1.clone(), log)
                     .map_err(|e| h.fail(format!("chaos replace1: {e}")))?;
                 h.rig.parity[j as usize] = spare1;
                 h.rig.intents[j as usize] = sp_int;
@@ -489,25 +489,44 @@ pub(super) fn chaos_cascaded_rebuild_scenario(
 
         let core = h.rig.core.clone();
         let step_unit = h.geo.step_unit;
-        let step1 = h
+        let step1_done = h
             .drive(
                 async move {
-                    core.rebuild_step(2 * step_unit)
-                        .await
-                        .map_err(|e| e.to_string())
+                    match target {
+                        DiskRef::Data(_) => core
+                            .data_rebuild_step(2 * step_unit)
+                            .await
+                            .map(|r| r.progress.done)
+                            .map_err(|e| e.to_string()),
+                        DiskRef::Parity(_) => core
+                            .parity_sync_step(2 * step_unit)
+                            .await
+                            .map(|r| r.progress.done)
+                            .map_err(|e| e.to_string()),
+                    }
                 },
                 "chaos self-fail step1",
             )?
             .map_err(|context| h.fail(context))?;
-        if !step1.progress.done {
+        if !step1_done {
             h.rig.core.fail_disk(target);
             let core = h.rig.core.clone();
             let aborted = h.drive(
                 async move {
                     for _ in 0..8 {
-                        match core.rebuild_step(8 * step_unit).await {
-                            Ok(p) if p.progress.done => return false,
-                            Ok(_) => {}
+                        let res = match target {
+                            DiskRef::Data(_) => core
+                                .data_rebuild_step(8 * step_unit)
+                                .await
+                                .map(|r| r.progress.done),
+                            DiskRef::Parity(_) => core
+                                .parity_sync_step(8 * step_unit)
+                                .await
+                                .map(|r| r.progress.done),
+                        };
+                        match res {
+                            Ok(true) => return false,
+                            Ok(false) => {}
                             Err(_) => return true,
                         }
                     }
@@ -518,7 +537,7 @@ pub(super) fn chaos_cascaded_rebuild_scenario(
             ensure!(
                 h,
                 aborted,
-                "chaos mid-rebuild fail_disk({target:?}) did not abort rebuild_step"
+                "chaos mid-rebuild fail_disk({target:?}) did not abort rebuild/sync step"
             );
             ensure!(
                 h,
@@ -575,7 +594,7 @@ pub(super) fn chaos_cascaded_rebuild_scenario(
         .map_err(|context| h.fail(context))?;
     h.rig
         .core
-        .replace_disk(v1, spare1.clone(), Some(log))
+        .replace_parity_disk(v1_idx, spare1.clone(), log)
         .map_err(|e| h.fail(format!("chaos b1 replace: {e}")))?;
     h.rig.parity[v1_idx] = spare1;
     h.rig.intents[v1_idx] = sp_int;
@@ -586,7 +605,7 @@ pub(super) fn chaos_cascaded_rebuild_scenario(
     let _ = h
         .drive(
             async move {
-                core.rebuild_step(step_bytes)
+                core.parity_sync_step(step_bytes)
                     .await
                     .map_err(|e| e.to_string())
             },

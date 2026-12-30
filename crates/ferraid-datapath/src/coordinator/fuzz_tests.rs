@@ -34,7 +34,7 @@ use super::boot::StartOptions;
 use super::mailbox::{CoordMsg, DoorbellChannel, ExecuteOutcome};
 use super::tests::{
     build_inprocess_coord_state, create_gpt_fixture_sized, create_sealable_memfd, flush_vdev,
-    read_vdev, stop_clean, wait_rebuild_done, write_vdev,
+    read_vdev, stop_clean, write_vdev,
 };
 use super::{CoordHandle, spawn_with_options};
 use crate::disk::checkpoints::checkpoints_path;
@@ -53,6 +53,14 @@ const BLOCK: usize = 4096;
 
 fn base_seed() -> u64 {
     ferraid_core::test_seed::env_seed("FERRAID_TEST_SEED").unwrap_or(0xC00D_F022_2026)
+}
+
+fn replace_op_kind(label: &str) -> OpKind {
+    if label.starts_with("parity-") {
+        OpKind::SyncParity
+    } else {
+        OpKind::Rebuild
+    }
 }
 
 fn wait_job_done(handle: &CoordHandle, op: OpKind) -> Option<CompletedJob> {
@@ -138,7 +146,7 @@ fn run_one_seed(seed: u64, ops: usize) {
             .filter(|m| m.health == DiskHealth::Failed)
             .map(|m| m.label())
             .collect();
-        let rebuilding = st.op(OpKind::Rebuild).is_some();
+        let rebuilding = st.op(OpKind::Rebuild).is_some() || st.op(OpKind::SyncParity).is_some();
 
         let action = rng.random_range(0..100u8);
         match action {
@@ -237,6 +245,7 @@ fn run_one_seed(seed: u64, ops: usize) {
                     && !rebuilding
                 {
                     let idx = labels.iter().position(|&l| l == target_label).unwrap();
+                    let rep_op = replace_op_kind(target_label);
                     if rng.random_bool(0.4) {
                         // Self-reattach must succeed when target is failed & idle.
                         handle.reattach(target_label.clone()).unwrap_or_else(|e| {
@@ -244,7 +253,7 @@ fn run_one_seed(seed: u64, ops: usize) {
                                 "seed {seed:#x} step {step}: reattach {target_label} failed: {e}"
                             )
                         });
-                        let rep = wait_rebuild_done(&handle);
+                        let rep = wait_job_done(&handle, rep_op).expect("reattach job report");
                         assert_eq!(rep.terminal, JobTerminalState::Succeeded);
                     } else {
                         // Replace with fresh sparse spare must succeed when target is failed & idle.
@@ -264,9 +273,10 @@ fn run_one_seed(seed: u64, ops: usize) {
                         // Optionally exercise pause/resume/cancel mid-flight.
                         let rep = match rng.random_range(0..4u8) {
                             1 => {
-                                let _ = handle.job_control_rpc(OpKind::Rebuild, JobAction::Pause);
-                                let _ = handle.job_control_rpc(OpKind::Rebuild, JobAction::Resume);
-                                let rep = wait_rebuild_done(&handle);
+                                let _ = handle.job_control_rpc(rep_op, JobAction::Pause);
+                                let _ = handle.job_control_rpc(rep_op, JobAction::Resume);
+                                let rep =
+                                    wait_job_done(&handle, rep_op).expect("replace job report");
                                 assert!(
                                     matches!(
                                         rep.terminal,
@@ -277,8 +287,9 @@ fn run_one_seed(seed: u64, ops: usize) {
                                 rep
                             }
                             2 => {
-                                let _ = handle.job_control_rpc(OpKind::Rebuild, JobAction::Cancel);
-                                let rep = wait_rebuild_done(&handle);
+                                let _ = handle.job_control_rpc(rep_op, JobAction::Cancel);
+                                let rep = wait_job_done(&handle, rep_op)
+                                    .expect("cancel replace job report");
                                 assert!(
                                     matches!(
                                         rep.terminal,
@@ -289,7 +300,8 @@ fn run_one_seed(seed: u64, ops: usize) {
                                 rep
                             }
                             _ => {
-                                let rep = wait_rebuild_done(&handle);
+                                let rep =
+                                    wait_job_done(&handle, rep_op).expect("replace job report");
                                 assert_eq!(rep.terminal, JobTerminalState::Succeeded);
                                 rep
                             }
@@ -388,11 +400,12 @@ fn run_one_seed(seed: u64, ops: usize) {
             )
             .unwrap()
             .unwrap();
+        let rep_op = replace_op_kind(&label);
         assert!(matches!(
             exec,
-            ExecuteOutcome::Accepted { job } if job.kind == OpKind::Rebuild && job.job_id >= 1
+            ExecuteOutcome::Accepted { job } if job.kind == rep_op && job.job_id >= 1
         ));
-        let rep = wait_rebuild_done(&handle);
+        let rep = wait_job_done(&handle, rep_op).expect("replace job report");
         assert_eq!(rep.terminal, JobTerminalState::Succeeded);
         disk_paths[idx] = spare;
     }
@@ -528,9 +541,10 @@ fn coordinator_unreconciled_fail_reattach_matrix() {
             &format!("reattach {label}"),
             || done_rx.try_recv().ok(),
         );
+        let rep_op = replace_op_kind(label);
         assert!(matches!(
             res,
-            Ok(ExecuteOutcome::Accepted { job }) if job.kind == OpKind::Rebuild && job.job_id >= 1
+            Ok(ExecuteOutcome::Accepted { job }) if job.kind == rep_op && job.job_id >= 1
         ));
 
         pump_until(
@@ -540,7 +554,7 @@ fn coordinator_unreconciled_fail_reattach_matrix() {
             &mut doorbell_buf,
             Duration::from_secs(60),
             &format!("rebuild {label}"),
-            || (!state.jobs.rebuild.running()).then_some(()),
+            || (!state.jobs.rebuild.running() && !state.jobs.sync_parity.running()).then_some(()),
         );
         while exe.try_tick() {}
 
@@ -965,25 +979,29 @@ fn sim_coordinator_total_config_commit_failure() {
                     tx2,
                 );
             }
+            let rep_op = replace_op_kind(target_label);
             assert!(matches!(
                 drive_fut(&exe, &reactor, &channel, &mut doorbell_buf, &rx2),
-                Ok(ExecuteOutcome::Accepted { job }) if job.kind == OpKind::Rebuild && job.job_id >= 1
+                Ok(ExecuteOutcome::Accepted { job }) if job.kind == rep_op && job.job_id >= 1
             ));
 
-            // Drive until rebuild finishes.
+            // Drive until replace finishes.
             pump_until(
                 &exe,
                 &reactor,
                 &channel,
                 &mut doorbell_buf,
                 Duration::from_secs(60),
-                "rebuild",
-                || (!state.jobs.rebuild.running()).then_some(()),
+                "replace",
+                || {
+                    (!state.jobs.rebuild.running() && !state.jobs.sync_parity.running())
+                        .then_some(())
+                },
             );
             while exe.try_tick() {}
 
             let st = state.peek.array_status();
-            let rep = st.last_job(OpKind::Rebuild).expect("rebuild job report");
+            let rep = st.last_job(rep_op).expect("replace job report");
             assert!(
                 matches!(
                     &rep.terminal,

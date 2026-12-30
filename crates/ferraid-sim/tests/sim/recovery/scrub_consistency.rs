@@ -592,10 +592,12 @@ fn sim_mid_sweep_geometry_failure_clears_slot_so_next_sweep_starts_at_zero() {
         let core = rig.core.clone();
         let sp = spare_d1.clone();
         drive(&mut exe, async move {
-            core.replace_disk(DiskRef::Data(1), sp, None)
-                .expect("replace Data(1)");
+            core.replace_data_disk(1, sp).expect("replace Data(1)");
             loop {
-                let r = core.rebuild_step(u64::MAX).await.expect("rebuild Data(1)");
+                let r = core
+                    .data_rebuild_step(u64::MAX)
+                    .await
+                    .expect("rebuild Data(1)");
                 if r.progress.done {
                     break;
                 }
@@ -640,10 +642,12 @@ fn sim_mid_sweep_geometry_failure_clears_slot_so_next_sweep_starts_at_zero() {
         let core = rig.core.clone();
         let sp = spare_d0.clone();
         drive(&mut exe, async move {
-            core.replace_disk(DiskRef::Data(0), sp, None)
-                .expect("replace Data(0)");
+            core.replace_data_disk(0, sp).expect("replace Data(0)");
             loop {
-                let r = core.rebuild_step(u64::MAX).await.expect("rebuild Data(0)");
+                let r = core
+                    .data_rebuild_step(u64::MAX)
+                    .await
+                    .expect("rebuild Data(0)");
                 if r.progress.done {
                     break;
                 }
@@ -691,11 +695,11 @@ fn sim_mid_sweep_geometry_failure_clears_slot_so_next_sweep_starts_at_zero() {
         let core = rig.core.clone();
         let sp = spare_d0_b;
         drive(&mut exe, async move {
-            core.replace_disk(DiskRef::Data(0), sp, None)
+            core.replace_data_disk(0, sp)
                 .expect("replace Data(0) again");
             loop {
                 let r = core
-                    .rebuild_step(u64::MAX)
+                    .data_rebuild_step(u64::MAX)
                     .await
                     .expect("rebuild Data(0) again");
                 if r.progress.done {

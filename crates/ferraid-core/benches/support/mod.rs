@@ -196,11 +196,12 @@ pub fn fresh_intent(disk_len: u64) -> IntentLog<MemDev> {
 pub fn arm_rebuild(array: &ArrayCore<MemDev>, target: DiskRef, disk_len: u64) {
     array.fail_disk(target);
     let spare = MemDev::new(disk_len as usize);
-    let intent = match target {
-        DiskRef::Data(_) => None,
-        DiskRef::Parity(_) => Some(fresh_intent(disk_len)),
-    };
-    array.replace_disk(target, spare, intent).unwrap();
+    match target {
+        DiskRef::Data(i) => array.replace_data_disk(i as usize, spare).unwrap(),
+        DiskRef::Parity(j) => array
+            .replace_parity_disk(j as usize, spare, fresh_intent(disk_len))
+            .unwrap(),
+    }
 }
 
 /// An `AlignedBuf` of `len` bytes filled with `byte`.

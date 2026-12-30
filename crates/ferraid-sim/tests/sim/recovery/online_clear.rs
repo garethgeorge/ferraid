@@ -1016,7 +1016,7 @@ fn sim_online_clear_grow_over_nonzero_parity_tail_crash_p0_death_and_tail_recons
         drive(&mut exe, async move {
             c.start_parity_sync_at_cursor(&[(0, 0)]).unwrap();
             loop {
-                let rep = c.rebuild_step(REGION).await.unwrap();
+                let rep = c.parity_sync_step(REGION).await.unwrap();
                 if rep.progress.done {
                     break;
                 }

@@ -1107,7 +1107,7 @@ fn run_watch_plain_and_cmd_top_plain_poll_telemetry_and_json() {
 
 #[test]
 fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
-    use ferraid_core::array::{OpUnit, Progress, RebuildReport, ScrubReport, VerifyReport};
+    use ferraid_core::array::{DataRebuildReport, OpUnit, Progress, ScrubReport, VerifyReport};
     use ferraid_core::disk_ref::DiskRef;
     use ferraid_core::meta::Guid;
     use ferraid_proto::rpc::ActionPlan;
@@ -1165,7 +1165,7 @@ fn classify_completed_job_and_cancelled_failed_scrub_verify_rebuild() {
             disk: "data-0".into(),
             guid: None,
             dev_path: "/dev/null".into(),
-            report: RebuildReport {
+            report: DataRebuildReport {
                 target: DiskRef::Data(0),
                 progress: Progress {
                     kind: OpKind::Rebuild,
@@ -1610,7 +1610,7 @@ fn spawn_online_matrix_server(
     rebuild_terminal: ferraid_proto::status::JobTerminalState,
     rebuild_read_errors: u64,
 ) -> ipc::IpcServer {
-    use ferraid_core::array::{OpUnit, Progress, RebuildReport, ScrubReport, VerifyReport};
+    use ferraid_core::array::{DataRebuildReport, OpUnit, Progress, ScrubReport, VerifyReport};
     use ferraid_core::disk_ref::DiskRef;
     use ferraid_proto::rpc::{
         ActionPlan, ArrayEvent, ConflictReason, EventKind, RpcErrorCode, Severity, VdevMount,
@@ -1685,7 +1685,7 @@ fn spawn_online_matrix_server(
                                 disk: "data-0".into(),
                                 guid: None,
                                 dev_path: "/dev/null".into(),
-                                report: RebuildReport {
+                                report: DataRebuildReport {
                                     target: DiskRef::Data(0),
                                     progress: Progress {
                                         kind: OpKind::Rebuild,
@@ -2196,7 +2196,7 @@ fn cli_online_envelope_and_exit_class_matrix() {
 #[test]
 fn finish_online_rebuild_prints_started_before_watching_and_leaves_human_summary_only() {
     use super::jobs::finish_online_rebuild_with_io_and_interval;
-    use ferraid_core::array::{OpUnit, Progress, RebuildReport};
+    use ferraid_core::array::{DataRebuildReport, OpUnit, Progress};
     use ferraid_core::disk_ref::DiskRef;
     use ferraid_core::meta::Guid;
     use ferraid_proto::status::{CompletedJob, JobOutcome, JobTerminalState};
@@ -2217,7 +2217,7 @@ fn finish_online_rebuild_prints_started_before_watching_and_leaves_human_summary
                     disk: "data-0".into(),
                     guid: None,
                     dev_path: "/dev/sdf".into(),
-                    report: RebuildReport {
+                    report: DataRebuildReport {
                         target: DiskRef::Data(0),
                         progress: Progress {
                             kind: OpKind::Rebuild,
@@ -2383,6 +2383,140 @@ fn finish_online_rebuild_prints_started_before_watching_and_leaves_human_summary
     assert_eq!(env["status"], "ok");
     assert_eq!(env["data"]["waited"], true);
     assert_eq!(env["data"]["rebuild"]["rebuilt_bytes"], 8);
+
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn finish_online_parity_sync_replacement_reports_sync_outcome_and_json() {
+    use super::jobs::finish_online_rebuild_with_io_and_interval;
+    use ferraid_core::array::{OpUnit, ParitySyncReport, Progress};
+    use ferraid_core::meta::Guid;
+    use ferraid_proto::status::{CompletedJob, JobOutcome, JobTerminalState};
+    use std::collections::BTreeMap;
+
+    let run_dir = short_tempdir();
+    let guid = Guid([0x66; 16]);
+    let disk_guid = Guid([0x77; 16]);
+    let (admin_sock, mon_sock) = write_test_runtime_meta(run_dir.path(), guid, "pspool");
+
+    let server = ipc::serve_fn(&admin_sock, move |req| match req {
+        RpcRequest::Ping => RpcResponse::Pong,
+        RpcRequest::Status => RpcResponse::Status(with_recent_jobs(
+            sample_status_info("pspool", guid),
+            vec![CompletedJob {
+                boot_id: 1,
+                job_id: 8,
+                outcome: JobOutcome::SyncParity {
+                    disks: "parity-0".into(),
+                    guid: Some(disk_guid),
+                    dev_path: Some("/dev/sdg".into()),
+                    report: ParitySyncReport {
+                        progress: Progress {
+                            kind: OpKind::SyncParity,
+                            unit: OpUnit::Bytes,
+                            cursor: 16,
+                            total: 16,
+                            done: true,
+                        },
+                        read_errors: 0,
+                        active_disks: 0,
+                        promoted_disks: 1,
+                        failed_disks: 0,
+                        active_slot_mask: 0,
+                    },
+                },
+                terminal: JobTerminalState::Succeeded,
+                duration_ms: 200,
+                finished_at_unix_ms: 0,
+            }],
+        )),
+        _ => RpcResponse::Ok,
+    })
+    .unwrap();
+
+    let target = KnownPool {
+        pool_guid: guid,
+        pool_name: "pspool".into(),
+        liveness: PoolLiveness::Live,
+        runtime_meta: None,
+        admin_sock,
+        mon_sock,
+        meta: None,
+        config_seqno: 1,
+        config_epoch: 0,
+        locality: PoolLocality::Local,
+        member_paths: BTreeMap::new(),
+        config_replica_count: 0,
+        config_redundancy_warning: None,
+        rebuild_pending: false,
+    };
+
+    let sync_handle = JobHandle::new(OpKind::SyncParity, 1, 8);
+    let mut pre_out = Vec::new();
+    let human_yes = PlanConfirmArgs {
+        dry_run: false,
+        yes: true,
+        json: false,
+        style: RenderStyle::PLAIN,
+    };
+    let outcome = finish_online_rebuild_with_io_and_interval(
+        &target,
+        "parity-0",
+        Some(Path::new("/dev/sdg")),
+        sync_handle,
+        false,
+        human_yes,
+        &mut pre_out,
+        Duration::ZERO,
+    )
+    .unwrap();
+    let pre_s = String::from_utf8(pre_out).unwrap();
+    assert!(
+        pre_s.contains("parity sync of parity-0 onto /dev/sdg started in pool 'pspool'"),
+        "got:\n{pre_s}"
+    );
+    let mut final_out = Vec::new();
+    assert_eq!(
+        crate::output::emit_outcome(&outcome, false, &mut final_out).unwrap(),
+        0
+    );
+    let final_s = String::from_utf8(final_out).unwrap();
+    assert!(
+        final_s.starts_with("parity sync complete:\n"),
+        "got:\n{final_s}"
+    );
+    assert!(
+        final_s.contains("parity-0 (777777777777) (now on /dev/sdg)"),
+        "got:\n{final_s}"
+    );
+
+    let mut pre_json = Vec::new();
+    let outcome_json = finish_online_rebuild_with_io_and_interval(
+        &target,
+        "parity-0",
+        Some(Path::new("/dev/sdg")),
+        sync_handle,
+        false,
+        PlanConfirmArgs {
+            json: true,
+            ..human_yes
+        },
+        &mut pre_json,
+        Duration::ZERO,
+    )
+    .unwrap();
+    assert!(pre_json.is_empty());
+    let mut json_buf = Vec::new();
+    assert_eq!(
+        crate::output::emit_outcome(&outcome_json, true, &mut json_buf).unwrap(),
+        0
+    );
+    let env: serde_json::Value = serde_json::from_slice(&json_buf).unwrap();
+    assert_eq!(env["data"]["job"], "sync");
+    assert_eq!(env["data"]["sync"]["synced_bytes"], 16);
+    assert_eq!(env["data"]["sync"]["dev_path"], "/dev/sdg");
+    assert_eq!(env["data"]["sync"]["promoted_disks"], 1);
 
     server.shutdown().unwrap();
 }

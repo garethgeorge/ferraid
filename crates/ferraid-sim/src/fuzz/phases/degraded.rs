@@ -122,7 +122,7 @@ pub(in crate::fuzz) fn replace_and_rebuild_victim(
         DiskRef::Data(i) => {
             h.rig
                 .core
-                .replace_disk(target, spare.clone(), None)
+                .replace_data_disk(i as usize, spare.clone())
                 .map_err(|e| h.fail(format!("replace ({spare_label}): {e}")))?;
             h.rig.data[i as usize] = spare;
         }
@@ -141,7 +141,7 @@ pub(in crate::fuzz) fn replace_and_rebuild_victim(
                 .map_err(|context| h.fail(context))?;
             h.rig
                 .core
-                .replace_disk(target, spare.clone(), Some(log))
+                .replace_parity_disk(j as usize, spare.clone(), log)
                 .map_err(|e| h.fail(format!("replace ({spare_label}): {e}")))?;
             h.rig.parity[j as usize] = spare;
             h.rig.intents[j as usize] = sp_int;
@@ -154,11 +154,11 @@ pub(in crate::fuzz) fn replace_and_rebuild_victim(
         let first = h
             .drive(
                 async move {
-                    core.rebuild_step(4 * step_unit)
+                    core.parity_sync_step(4 * step_unit)
                         .await
                         .map_err(|e| e.to_string())
                 },
-                "rebuild first step",
+                "parity sync first step",
             )?
             .map_err(|context| h.fail(context))?;
         if !first.progress.done {
@@ -183,22 +183,45 @@ pub(in crate::fuzz) fn replace_and_rebuild_victim(
 
     let seed = h.seed;
     let core = h.rig.core.clone();
-    if core.rebuild_report().is_some() {
-        h.drive(
-            async move {
-                loop {
-                    let p = core
-                        .rebuild_step(8 * step_unit)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    if p.progress.done {
-                        return Ok::<_, String>(());
-                    }
-                }
-            },
-            "rebuild to completion",
-        )?
-        .map_err(|context| Failure::array(seed, None, context))?;
+    match target {
+        DiskRef::Data(_) => {
+            if core.data_rebuild_report().is_some() {
+                h.drive(
+                    async move {
+                        loop {
+                            let p = core
+                                .data_rebuild_step(8 * step_unit)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            if p.progress.done {
+                                return Ok::<_, String>(());
+                            }
+                        }
+                    },
+                    "rebuild to completion",
+                )?
+                .map_err(|context| Failure::array(seed, None, context))?;
+            }
+        }
+        DiskRef::Parity(_) => {
+            if core.parity_sync_report().is_some() {
+                h.drive(
+                    async move {
+                        loop {
+                            let p = core
+                                .parity_sync_step(8 * step_unit)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            if p.progress.done {
+                                return Ok::<_, String>(());
+                            }
+                        }
+                    },
+                    "parity sync to completion",
+                )?
+                .map_err(|context| Failure::array(seed, None, context))?;
+            }
+        }
     }
     Ok(())
 }

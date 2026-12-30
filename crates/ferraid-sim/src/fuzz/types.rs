@@ -232,7 +232,7 @@ crate::define_fuzz_summary! {
             pub cancel_scrub_runs: u32 => "cancel_scrub",
             /// Mid-sweep `cancel_rebuild` runs alongside active writers.
             pub cancel_rebuild_runs: u32 => "cancel_rebuild",
-            /// Multi-crash `cursor_bytes` checkpointed rebuild resumes (`replace_disk_at_cursor`).
+            /// Multi-crash `cursor_bytes` checkpointed rebuild resumes (`replace_data_disk_at_cursor` / `replace_parity_disk_at_cursor`).
             pub multi_crash_checkpoint_resumes: u32 => "multi_crash_checkpoint_resumes",
         }
         @section "chaos & shapes" {

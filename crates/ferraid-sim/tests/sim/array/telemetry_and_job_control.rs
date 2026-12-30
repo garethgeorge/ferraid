@@ -286,9 +286,7 @@ fn exact_counters_and_write_amp_rmw_degraded_rebuild_scrub_verify() {
         };
         let total_chunks = data_lens[0] / CHUNK;
         let spare = SimDev::new(data_lens[0], substream(seed, "spare-d0"));
-        rig.core
-            .replace_disk(DiskRef::Data(0), spare.clone(), None)
-            .unwrap();
+        rig.core.replace_data_disk(0, spare.clone()).unwrap();
         rig.data[0] = spare;
 
         let d0_pre_rb = metrics_for(&rig.core, DiskRef::Data(0));
@@ -317,7 +315,11 @@ fn exact_counters_and_write_amp_rmw_degraded_rebuild_scrub_verify() {
         );
         {
             let c = rig.core.clone();
-            let rep = drive(&mut ex, async move { c.rebuild_step(100 * CHUNK).await }).unwrap();
+            let rep = drive(
+                &mut ex,
+                async move { c.data_rebuild_step(100 * CHUNK).await },
+            )
+            .unwrap();
             assert!(rep.progress.done);
         }
         let d0_post_rb = metrics_for(&rig.core, DiskRef::Data(0));
@@ -937,21 +939,23 @@ fn cancel_scrub_and_cancel_rebuild_reset_active_ops_cleanly() {
     }
     let _ = rig.core.cancel_scrub();
 
-    // --- cancel_rebuild (both Data(1) and Parity(0)) ---
-    assert!(rig.core.cancel_rebuild().is_none());
+    // --- cancel_data_rebuild / cancel_parity_sync (both Data(1) and Parity(0)) ---
+    assert!(rig.core.cancel_data_rebuild().is_none());
+    assert!(rig.core.cancel_parity_sync().is_none());
     let pc = pcover(&data_lens, 512);
 
     for target in [DiskRef::Data(1), DiskRef::Parity(0)] {
         rig.core.fail_disk(target);
         let failed_before = rig.core.stats().disks_failed;
 
-        // Start rebuild #1 onto a spare, advance 12 KiB, then cancel.
+        // Start rebuild/sync #1 onto a spare, advance 12 KiB, then cancel.
         match target {
             DiskRef::Data(i) => {
                 let sp = SimDev::new(data_lens[i as usize], substream(seed, "cancel-d-sp1"));
-                rig.core.replace_disk(target, sp, None).unwrap();
+                rig.core.replace_data_disk(i as usize, sp).unwrap();
+                assert_eq!(health_for(&rig.core, target), DiskHealth::Rebuilding);
             }
-            DiskRef::Parity(_) => {
+            DiskRef::Parity(j) => {
                 let sp = SimDev::new(parity_dev_len(pc, REGION), substream(seed, "cancel-p-sp1"));
                 let sp_int = SimDev::new(
                     intent_dev_len(pc, REGION),
@@ -962,48 +966,92 @@ fn cancel_scrub_and_cancel_rebuild_reset_active_ops_cleanly() {
                     create_intent(&sp_cl, REGION, pc, UUID, true).await
                 })
                 .unwrap();
-                rig.core.replace_disk(target, sp, Some(ilog)).unwrap();
+                rig.core.replace_parity_disk(j as usize, sp, ilog).unwrap();
+                assert_eq!(health_for(&rig.core, target), DiskHealth::Syncing);
             }
         }
-        assert_eq!(health_for(&rig.core, target), DiskHealth::Rebuilding);
 
-        {
-            let c = rig.core.clone();
-            let r = drive(&mut ex, async move { c.rebuild_step(3 * CHUNK).await }).unwrap();
-            assert!(!r.progress.done);
-            assert_eq!(r.progress.cursor, 3 * CHUNK);
-            assert!(rig.core.rebuild_report().is_some());
+        match target {
+            DiskRef::Data(_) => {
+                let c = rig.core.clone();
+                let r =
+                    drive(&mut ex, async move { c.data_rebuild_step(3 * CHUNK).await }).unwrap();
+                assert!(!r.progress.done);
+                assert_eq!(r.progress.cursor, 3 * CHUNK);
+                assert!(rig.core.data_rebuild_report().is_some());
+
+                let cancelled_rb = rig
+                    .core
+                    .cancel_data_rebuild()
+                    .expect("active data rebuild cancelled");
+                assert_eq!(cancelled_rb.target, target);
+                assert_eq!(cancelled_rb.progress.cursor, 3 * CHUNK);
+                assert!(!cancelled_rb.progress.done);
+                assert!(rig.core.data_rebuild_report().is_none());
+                assert!(rig.core.cancel_data_rebuild().is_none());
+            }
+            DiskRef::Parity(_) => {
+                let c = rig.core.clone();
+                let r = drive(&mut ex, async move { c.parity_sync_step(3 * CHUNK).await }).unwrap();
+                assert!(!r.progress.done);
+                assert_eq!(r.progress.cursor, 3 * CHUNK);
+                assert!(rig.core.parity_sync_report().is_some());
+
+                let cancelled_ps = rig
+                    .core
+                    .cancel_parity_sync()
+                    .expect("active parity sync cancelled");
+                assert!(cancelled_ps.includes_target(target));
+                assert_eq!(cancelled_ps.progress.cursor, 3 * CHUNK);
+                assert!(!cancelled_ps.progress.done);
+                assert!(rig.core.parity_sync_report().is_none());
+                assert!(rig.core.cancel_parity_sync().is_none());
+            }
         }
-
-        let cancelled_rb = rig.core.cancel_rebuild().expect("active rebuild cancelled");
-        assert_eq!(cancelled_rb.target, target);
-        assert_eq!(cancelled_rb.progress.cursor, 3 * CHUNK);
-        assert!(!cancelled_rb.progress.done);
-        assert!(rig.core.rebuild_report().is_none());
-        assert!(rig.core.cancel_rebuild().is_none());
         assert_eq!(
             health_for(&rig.core, target),
             DiskHealth::Failed,
-            "cancelled rebuild must return target to Failed"
+            "cancelled rebuild/sync must return target to Failed"
         );
         assert_eq!(
             rig.core.stats().disks_failed,
             failed_before,
-            "cancelling rebuild must not double-count disks_failed"
+            "cancelling rebuild/sync must not double-count disks_failed"
         );
         {
             let c = rig.core.clone();
-            let err = drive(&mut ex, async move { c.rebuild_step(CHUNK).await })
-                .expect_err("no rebuild in progress after cancel");
-            assert!(matches!(err, ArrayError::Geometry(_)));
+            let is_geom = drive(&mut ex, async move {
+                match target {
+                    DiskRef::Data(_) => {
+                        matches!(
+                            c.data_rebuild_step(CHUNK).await,
+                            Err(ArrayError::Geometry(_))
+                        )
+                    }
+                    DiskRef::Parity(_) => {
+                        matches!(
+                            c.parity_sync_step(CHUNK).await,
+                            Err(ArrayError::Geometry(_))
+                        )
+                    }
+                }
+            });
+            assert!(is_geom, "no rebuild/sync in progress after cancel");
         }
 
-        // Now a fresh replace_disk + rebuild to completion succeeds cleanly!
+        // Now a fresh replace + rebuild/sync to completion succeeds cleanly!
         match target {
             DiskRef::Data(i) => {
                 let sp = SimDev::new(data_lens[i as usize], substream(seed, "cancel-d-sp2"));
-                rig.core.replace_disk(target, sp.clone(), None).unwrap();
+                rig.core.replace_data_disk(i as usize, sp.clone()).unwrap();
                 rig.data[i as usize] = sp;
+                let c = rig.core.clone();
+                let rep = drive(
+                    &mut ex,
+                    async move { c.data_rebuild_step(100 * CHUNK).await },
+                )
+                .unwrap();
+                assert!(rep.progress.done);
             }
             DiskRef::Parity(j) => {
                 let sp = SimDev::new(parity_dev_len(pc, REGION), substream(seed, "cancel-p-sp2"));
@@ -1017,16 +1065,18 @@ fn cancel_scrub_and_cancel_rebuild_reset_active_ops_cleanly() {
                 })
                 .unwrap();
                 rig.core
-                    .replace_disk(target, sp.clone(), Some(ilog))
+                    .replace_parity_disk(j as usize, sp.clone(), ilog)
                     .unwrap();
                 rig.parity[j as usize] = sp;
                 rig.intents[j as usize] = sp_int;
+                let c = rig.core.clone();
+                let rep = drive(
+                    &mut ex,
+                    async move { c.parity_sync_step(100 * CHUNK).await },
+                )
+                .unwrap();
+                assert!(rep.progress.done);
             }
-        }
-        {
-            let c = rig.core.clone();
-            let rep = drive(&mut ex, async move { c.rebuild_step(100 * CHUNK).await }).unwrap();
-            assert!(rep.progress.done);
         }
         {
             let c = rig.core.clone();
@@ -1093,12 +1143,16 @@ fn mid_rebuild_crash_resumed_at_cursor_bytes_matches_oracle() {
         rig.data[1].kill();
 
         let spare = SimDev::new(data_lens[1], substream(seed, "resume-d1-spare"));
-        rig.core.replace_disk(target, spare.clone(), None).unwrap();
+        rig.core.replace_data_disk(1, spare.clone()).unwrap();
 
         // Rebuild 0..checkpoint, then FLUSH spare and persist RebuildState checkpoint.
         {
             let c = rig.core.clone();
-            let rep = drive(&mut ex, async move { c.rebuild_step(checkpoint).await }).unwrap();
+            let rep = drive(
+                &mut ex,
+                async move { c.data_rebuild_step(checkpoint).await },
+            )
+            .unwrap();
             assert_eq!(rep.progress.cursor, checkpoint);
             assert!(!rep.progress.done);
         }
@@ -1137,7 +1191,7 @@ fn mid_rebuild_crash_resumed_at_cursor_bytes_matches_oracle() {
         // to surviving Data(0), then simulate an unclean power cut!
         {
             let c = rig.core.clone();
-            let rep = drive(&mut ex, async move { c.rebuild_step(2 * CHUNK).await }).unwrap();
+            let rep = drive(&mut ex, async move { c.data_rebuild_step(2 * CHUNK).await }).unwrap();
             assert_eq!(rep.progress.cursor, checkpoint + 2 * CHUNK);
         }
         {
@@ -1203,12 +1257,12 @@ fn mid_rebuild_crash_resumed_at_cursor_bytes_matches_oracle() {
         {
             let err = reopened
                 .core
-                .replace_disk_at_cursor(target, spare.clone(), None, total + 1)
+                .replace_data_disk_at_cursor(1, spare.clone(), total + 1)
                 .expect_err("start_bytes > total must be rejected");
             assert!(matches!(err, ArrayError::Geometry(_)));
             let err_unaligned = reopened
                 .core
-                .replace_disk_at_cursor(target, spare.clone(), None, checkpoint + 1)
+                .replace_data_disk_at_cursor(1, spare.clone(), checkpoint + 1)
                 .expect_err("unaligned start_bytes must be rejected");
             assert!(matches!(err_unaligned, ArrayError::Geometry(_)));
             assert_eq!(health_for(&reopened.core, target), DiskHealth::Absent);
@@ -1217,16 +1271,16 @@ fn mid_rebuild_crash_resumed_at_cursor_bytes_matches_oracle() {
         // Resume rebuild from persisted `resume_cursor` after recomputing any dirty regions!
         reopened
             .core
-            .replace_disk_at_cursor(target, spare.clone(), None, resume_cursor)
+            .replace_data_disk_at_cursor(1, spare.clone(), resume_cursor)
             .unwrap();
         if !recompute_regions.is_empty() {
             let c = reopened.core.clone();
             drive(&mut ex, async move {
-                c.rebuild_regions(&recompute_regions).await
+                c.data_rebuild_regions(&recompute_regions).await
             })
             .unwrap();
         }
-        let rb_snap = reopened.core.rebuild_report().unwrap();
+        let rb_snap = reopened.core.data_rebuild_report().unwrap();
         assert_eq!(rb_snap.progress.cursor, checkpoint);
         assert_eq!(rb_snap.progress.total, total);
         assert!(!rb_snap.progress.done);
@@ -1236,7 +1290,7 @@ fn mid_rebuild_crash_resumed_at_cursor_bytes_matches_oracle() {
         let mut live_g = 0u64;
         loop {
             let c = reopened.core.clone();
-            let rep = drive(&mut ex, async move { c.rebuild_step(2 * CHUNK).await }).unwrap();
+            let rep = drive(&mut ex, async move { c.data_rebuild_step(2 * CHUNK).await }).unwrap();
             if live_g < data_lens[2] / CHUNK {
                 let off = live_g * CHUNK;
                 let wbuf = make_buf(CHUNK as usize, &mut rng);
@@ -1298,13 +1352,13 @@ fn mid_rebuild_crash_resumed_at_cursor_bytes_matches_oracle() {
         })
         .unwrap();
         rig.core
-            .replace_disk(target, spare_p.clone(), Some(ilog))
+            .replace_parity_disk(0, spare_p.clone(), ilog)
             .unwrap();
 
-        // Rebuild 0..checkpoint, flush spare, advance 8 KiB unflushed, then power-cut!
+        // Sync 0..checkpoint, flush spare, advance 8 KiB unflushed, then power-cut!
         {
             let c = rig.core.clone();
-            let rep = drive(&mut ex, async move { c.rebuild_step(checkpoint).await }).unwrap();
+            let rep = drive(&mut ex, async move { c.parity_sync_step(checkpoint).await }).unwrap();
             assert_eq!(rep.progress.cursor, checkpoint);
         }
         {
@@ -1313,7 +1367,7 @@ fn mid_rebuild_crash_resumed_at_cursor_bytes_matches_oracle() {
         }
         {
             let c = rig.core.clone();
-            let _ = drive(&mut ex, async move { c.rebuild_step(2 * CHUNK).await }).unwrap();
+            let _ = drive(&mut ex, async move { c.parity_sync_step(2 * CHUNK).await }).unwrap();
         }
         for d in rig
             .data
@@ -1358,11 +1412,15 @@ fn mid_rebuild_crash_resumed_at_cursor_bytes_matches_oracle() {
         })
         .unwrap();
         reopened_core
-            .replace_disk_at_cursor(target, spare_p.clone(), Some(ilog2), checkpoint)
+            .replace_parity_disk_at_cursor(0, spare_p.clone(), ilog2, checkpoint)
             .unwrap();
         {
             let c = reopened_core.clone();
-            let rep = drive(&mut ex, async move { c.rebuild_step(100 * CHUNK).await }).unwrap();
+            let rep = drive(
+                &mut ex,
+                async move { c.parity_sync_step(100 * CHUNK).await },
+            )
+            .unwrap();
             assert!(rep.progress.done);
             assert_eq!(rep.progress.cursor, total);
         }
@@ -1381,12 +1439,12 @@ fn mid_rebuild_crash_resumed_at_cursor_bytes_matches_oracle() {
         })
         .unwrap();
         reopened_core
-            .replace_disk_at_cursor(target, spare_p.clone(), Some(ilog3), total)
+            .replace_parity_disk_at_cursor(0, spare_p.clone(), ilog3, total)
             .unwrap();
         let writes_before = metrics_for(&reopened_core, target).dev_writes;
         {
             let c = reopened_core.clone();
-            let rep = drive(&mut ex, async move { c.rebuild_step(CHUNK).await }).unwrap();
+            let rep = drive(&mut ex, async move { c.parity_sync_step(CHUNK).await }).unwrap();
             assert!(rep.progress.done);
             assert_eq!(rep.progress.cursor, total);
         }

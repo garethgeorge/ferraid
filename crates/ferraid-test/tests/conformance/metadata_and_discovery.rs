@@ -2128,10 +2128,10 @@ fn external_secondary_mirror_recovery() {
 #[test]
 #[ignore]
 fn partition_leaf_host_config_full_lifecycle() {
+    use ferraid_core::array::OpKind;
     use ferraid_proto::rpc::PlanAction;
     use ferraid_test::harness::{
-        admin_plan_exec, cli_with_var_dir, ferraid_binary, os, scrub_assert_zero,
-        wait_rpc_rebuild_done,
+        admin_plan_exec, cli_with_var_dir, ferraid_binary, os, scrub_assert_zero, wait_rpc_op_done,
     };
 
     let scratch = tempfile::tempdir().unwrap();
@@ -2272,7 +2272,7 @@ fn partition_leaf_host_config_full_lifecycle() {
         },
     )
     .unwrap();
-    let rb = wait_rpc_rebuild_done(&sock, std::time::Duration::from_secs(120)).unwrap();
+    let rb = wait_rpc_op_done(&sock, OpKind::Rebuild, std::time::Duration::from_secs(120)).unwrap();
     assert_eq!(
         rb.terminal,
         ferraid_proto::status::JobTerminalState::Succeeded

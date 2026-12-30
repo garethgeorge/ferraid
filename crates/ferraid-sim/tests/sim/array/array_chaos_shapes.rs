@@ -163,7 +163,7 @@ fn p3_rs_three_disk_degraded_sequential_rebuild_and_beyond_tolerance() {
                         substream(seed, &format!("spare-d{i}-{step_idx}")),
                     );
                     rig.core
-                        .replace_disk(victim, spare.clone(), None)
+                        .replace_data_disk(i as usize, spare.clone())
                         .expect("replace data disk");
                     rig.data[i as usize] = spare;
                 }
@@ -182,18 +182,29 @@ fn p3_rs_three_disk_degraded_sequential_rebuild_and_beyond_tolerance() {
                     })
                     .expect("create all-dirty parity spare intent");
                     rig.core
-                        .replace_disk(victim, spare.clone(), Some(new_intent))
+                        .replace_parity_disk(j as usize, spare.clone(), new_intent)
                         .expect("replace parity disk");
                     rig.parity[j as usize] = spare;
                     rig.intents[j as usize] = sp_int;
                 }
             }
 
-            // Drive incremental rebuild_step with interleaved live reads/writes!
+            // Drive incremental rebuild/sync step with interleaved live reads/writes!
             loop {
                 let core = rig.core.clone();
-                let rep = drive(&mut ex, async move { core.rebuild_step(2 * CHUNK).await })
-                    .unwrap_or_else(|e| panic!("shape {shape_idx} rebuild {victim:?}: {e}"));
+                let done = drive(&mut ex, async move {
+                    match victim {
+                        DiskRef::Data(_) => core
+                            .data_rebuild_step(2 * CHUNK)
+                            .await
+                            .map(|r| r.progress.done),
+                        DiskRef::Parity(_) => core
+                            .parity_sync_step(2 * CHUNK)
+                            .await
+                            .map(|r| r.progress.done),
+                    }
+                })
+                .unwrap_or_else(|e| panic!("shape {shape_idx} rebuild {victim:?}: {e}"));
 
                 // Interleave a live write to a healthy data disk if one exists.
                 if let Some(healthy_v) = (0..data_lens.len()).find(|&i| {
@@ -215,7 +226,7 @@ fn p3_rs_three_disk_degraded_sequential_rebuild_and_beyond_tolerance() {
                         .copy_from_slice(&wbytes);
                 }
 
-                if rep.progress.done {
+                if done {
                     break;
                 }
             }
@@ -857,12 +868,11 @@ fn mixed_512e_4kn_alignment_and_ragged_zero_extension() {
 
         // Rebuild shortest ragged disk Data(0) onto a 4Kn spare of exact ragged length!
         let spare0 = SimDev::with_atomic_unit(data_lens[0], 4096, substream(seed, "spare0-4kn"));
-        core.replace_disk(DiskRef::Data(0), spare0.clone(), None)
-            .unwrap();
+        core.replace_data_disk(0, spare0.clone()).unwrap();
         data_devs[0] = spare0;
         loop {
             let c = core.clone();
-            let rep = drive(&mut ex, async move { c.rebuild_step(STEP).await }).unwrap();
+            let rep = drive(&mut ex, async move { c.data_rebuild_step(STEP).await }).unwrap();
             if rep.progress.done {
                 break;
             }
@@ -1391,7 +1401,7 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                 let old_guid = sg.borrow()[&first_target];
                 let task_kind = match first_target {
                     DiskRef::Data(_) => TaskKind::RebuildData,
-                    DiskRef::Parity(_) => TaskKind::RebuildParity,
+                    DiskRef::Parity(_) => TaskKind::ReplaceParity,
                 };
                 let rs1 = TaskCheckpoints {
                     array_guid,
@@ -1423,7 +1433,7 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                 match first_target {
                     DiskRef::Data(i) => {
                         let win = spare1.slice(0, spare1_usable).unwrap();
-                        c.replace_disk(first_target, win, None).unwrap();
+                        c.replace_data_disk(i as usize, win).unwrap();
                         ld.borrow_mut()[i as usize] = spare1.clone();
                     }
                     DiskRef::Parity(j) => {
@@ -1437,26 +1447,39 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                         .unwrap();
                         ilog.mark_dirty(0..rc).await.unwrap();
                         let pwin = spare1.slice(0, spare1_usable).unwrap();
-                        c.replace_disk(first_target, pwin, Some(ilog)).unwrap();
+                        c.replace_parity_disk(j as usize, pwin, ilog).unwrap();
                         lp.borrow_mut()[j as usize] = spare1.clone();
                         li.borrow_mut()[j as usize] = sp_int;
                     }
                 }
 
-                // Step rebuild PARTWAY (8 KiB), then inject MID-REBUILD `fail_disk` race!
-                let r1 = c
-                    .rebuild_step(2 * CHUNK)
-                    .await
-                    .expect("partial rebuild_step");
-                assert!(!r1.progress.done, "rebuild should still be in progress");
+                // Step rebuild/sync PARTWAY (8 KiB), then inject MID-REBUILD `fail_disk` race!
+                let r1_done = match first_target {
+                    DiskRef::Data(_) => c
+                        .data_rebuild_step(2 * CHUNK)
+                        .await
+                        .expect("partial data rebuild step")
+                        .progress
+                        .done,
+                    DiskRef::Parity(_) => c
+                        .parity_sync_step(2 * CHUNK)
+                        .await
+                        .expect("partial parity sync step")
+                        .progress
+                        .done,
+                };
+                assert!(!r1_done, "rebuild/sync should still be in progress");
 
                 // Fail the SPARE ITSELF mid-rebuild!
                 c.fail_disk(first_target);
                 spare1.kill();
-                let mid_err = c.rebuild_step(2 * CHUNK).await;
+                let mid_err = match first_target {
+                    DiskRef::Data(_) => c.data_rebuild_step(2 * CHUNK).await.map(|_| ()),
+                    DiskRef::Parity(_) => c.parity_sync_step(2 * CHUNK).await.map(|_| ()),
+                };
                 assert!(
                     mid_err.is_err(),
-                    "seed {seed}: rebuild_step must fail cleanly after spare failed mid-rebuild"
+                    "seed {seed}: rebuild/sync step must fail cleanly after spare failed mid-rebuild"
                 );
                 // Unlink off-array rebuild state without touching ConfigMirror.
                 *rstate.borrow_mut() = None;
@@ -1495,7 +1518,7 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                 match first_target {
                     DiskRef::Data(i) => {
                         let win = spare2.slice(0, spare2_usable).unwrap();
-                        c.replace_disk(first_target, win, None).unwrap();
+                        c.replace_data_disk(i as usize, win).unwrap();
                         ld.borrow_mut()[i as usize] = spare2.clone();
                     }
                     DiskRef::Parity(j) => {
@@ -1509,18 +1532,28 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                         .unwrap();
                         ilog.mark_dirty(0..rc).await.unwrap();
                         let pwin = spare2.slice(0, spare2_usable).unwrap();
-                        c.replace_disk(first_target, pwin, Some(ilog)).unwrap();
+                        c.replace_parity_disk(j as usize, pwin, ilog).unwrap();
                         lp.borrow_mut()[j as usize] = spare2.clone();
                         li.borrow_mut()[j as usize] = sp_int;
                     }
                 }
                 loop {
-                    let rep = c
-                        .rebuild_step(2 * CHUNK)
-                        .await
-                        .expect("spare #2 rebuild_step");
+                    let done = match first_target {
+                        DiskRef::Data(_) => c
+                            .data_rebuild_step(2 * CHUNK)
+                            .await
+                            .expect("spare #2 data rebuild step")
+                            .progress
+                            .done,
+                        DiskRef::Parity(_) => c
+                            .parity_sync_step(2 * CHUNK)
+                            .await
+                            .expect("spare #2 parity sync step")
+                            .progress
+                            .done,
+                    };
                     yield_now().await;
-                    if rep.progress.done {
+                    if done {
                         break;
                     }
                 }
@@ -1567,7 +1600,7 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                 match second_target {
                     DiskRef::Data(i) => {
                         let win = spare3.slice(0, spare3_usable).unwrap();
-                        c.replace_disk(second_target, win, None).unwrap();
+                        c.replace_data_disk(i as usize, win).unwrap();
                         ld.borrow_mut()[i as usize] = spare3.clone();
                     }
                     DiskRef::Parity(j) => {
@@ -1581,18 +1614,28 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                         .unwrap();
                         ilog.mark_dirty(0..rc).await.unwrap();
                         let pwin = spare3.slice(0, spare3_usable).unwrap();
-                        c.replace_disk(second_target, pwin, Some(ilog)).unwrap();
+                        c.replace_parity_disk(j as usize, pwin, ilog).unwrap();
                         lp.borrow_mut()[j as usize] = spare3.clone();
                         li.borrow_mut()[j as usize] = sp_int;
                     }
                 }
                 loop {
-                    let rep = c
-                        .rebuild_step(2 * CHUNK)
-                        .await
-                        .expect("spare #3 rebuild_step");
+                    let done = match second_target {
+                        DiskRef::Data(_) => c
+                            .data_rebuild_step(2 * CHUNK)
+                            .await
+                            .expect("spare #3 data rebuild step")
+                            .progress
+                            .done,
+                        DiskRef::Parity(_) => c
+                            .parity_sync_step(2 * CHUNK)
+                            .await
+                            .expect("spare #3 parity sync step")
+                            .progress
+                            .done,
+                    };
                     yield_now().await;
-                    if rep.progress.done {
+                    if done {
                         break;
                     }
                 }
@@ -1909,7 +1952,7 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                             substream(seed, &format!("post-crash-sp-d{i}-{r_idx}")),
                         );
                         let win = sp.slice(0, data_usable_lens[i as usize]).unwrap();
-                        reopened_core.replace_disk(dref, win, None).unwrap();
+                        reopened_core.replace_data_disk(i as usize, win).unwrap();
                         ld[i as usize] = sp;
                     }
                     DiskRef::Parity(j) => {
@@ -1934,16 +1977,28 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                             l
                         });
                         let pwin = sp.slice(0, pc).unwrap();
-                        reopened_core.replace_disk(dref, pwin, Some(ilog)).unwrap();
+                        reopened_core
+                            .replace_parity_disk(j as usize, pwin, ilog)
+                            .unwrap();
                         lp[j as usize] = sp;
                         li[j as usize] = sp_int;
                     }
                 }
                 loop {
                     let c = reopened_core.clone();
-                    let rep =
-                        drive(&mut ex, async move { c.rebuild_step(4 * CHUNK).await }).unwrap();
-                    if rep.progress.done {
+                    let done = drive(&mut ex, async move {
+                        match dref {
+                            DiskRef::Data(_) => c
+                                .data_rebuild_step(4 * CHUNK)
+                                .await
+                                .map(|r| r.progress.done),
+                            DiskRef::Parity(_) => {
+                                c.parity_sync_step(4 * CHUNK).await.map(|r| r.progress.done)
+                            }
+                        }
+                    })
+                    .unwrap();
+                    if done {
                         break;
                     }
                 }

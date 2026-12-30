@@ -214,7 +214,7 @@ fn bench_sweep_step(c: &mut Criterion) {
             b.iter_batched(
                 || arm_rebuild(&array, DiskRef::Data(1), REBUILD_DISK_LEN),
                 |()| {
-                    block_on(array.rebuild_step(SWEEP_CHUNK)).unwrap();
+                    block_on(array.data_rebuild_step(SWEEP_CHUNK)).unwrap();
                 },
                 criterion::BatchSize::PerIteration,
             );

@@ -12,7 +12,7 @@ use crate::layout::SWEEP_CHUNK_BYTES;
 
 use super::status::{OpKind, OpUnit, Progress};
 use super::sweep::MemberCodewordBufs;
-use super::{ArrayCore, ArrayError, ReconstructNeed, ReconstructOutcome, SurvivorDataPolicy};
+use super::{ArrayCore, ArrayError, ParityMask, ReconstructOutcome, SurvivorDataPolicy};
 
 /// Mid-region resume cursor when a byte-bounded recovery step pauses partway
 /// through a dirty region.
@@ -116,7 +116,7 @@ impl<D: BlockDev> ArrayCore<D> {
     }
 
     /// Advance crash recovery by up to `max_regions` dirty regions.
-    /// Resumable and executor-agnostic, like `scrub_step`/`rebuild_step`,
+    /// Resumable and executor-agnostic, like `scrub_step`/`data_rebuild_step`,
     /// so a caller can surface progress while recovery runs; drive it with
     /// a single task, before any guest IO is served.
     ///
@@ -281,7 +281,7 @@ impl<D: BlockDev> ArrayCore<D> {
                         .try_reconstruct_span_into(
                             off,
                             span,
-                            ReconstructNeed::DataOnly,
+                            ParityMask::NONE,
                             SurvivorDataPolicy::AbortOnFatalData,
                             None,
                             None,

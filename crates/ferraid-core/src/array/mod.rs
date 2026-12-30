@@ -128,20 +128,15 @@ pub(super) enum ReconstructOutcome {
     InsufficientParity,
 }
 
-/// Which missing shards [`ArrayCore::try_reconstruct_span_into`] must produce.
+/// Bitmask of non-healthy parity slots (`1 << j`) that
+/// [`ArrayCore::try_reconstruct_span_into`] should also reconstruct alongside
+/// all missing data shards (`ParityMask::NONE` reconstructs missing data
+/// shards only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ReconstructNeed {
-    /// Reconstruct all missing data shards only (used by degraded crash
-    /// recovery, which re-encodes parity separately).
-    DataOnly,
-    /// Reconstruct all missing data shards plus `target` if `target` is a
-    /// non-healthy parity disk (used by degraded reads and single-disk
-    /// rebuild). Unneeded healthy parity disks are neither read nor re-encoded.
-    Single(DiskRef),
-    /// Reconstruct all missing data shards plus every non-healthy parity disk
-    /// whose role-local index `j` has bit `(1 << j)` set in `mask` (used by
-    /// single-pass parallel `SyncParity` across up to `MAX_PARITY` parities).
-    ParityMask(u8),
+pub(super) struct ParityMask(pub u8);
+
+impl ParityMask {
+    pub(super) const NONE: Self = Self(0);
 }
 
 /// Per-parity read state tracked across fallback rounds in
@@ -152,7 +147,7 @@ enum ParityReadState {
     Unread,
     /// Healthy parity read into `member_bufs[n + j]`.
     Present,
-    /// Non-healthy parity (`Failed`/`Absent`/`Rebuilding`) or failed fatally
+    /// Non-healthy parity (`Failed`/`Absent`/`Syncing`) or failed fatally
     /// during this reconstruction.
     Unavailable,
 }
@@ -210,7 +205,8 @@ impl From<IntentError> for ArrayError {
 
 /// Array-level activity totals (sums of every active disk's [`DiskMetrics`]
 /// plus physical counters archived from retired disks replaced via
-/// [`ArrayCore::replace_disk_at_cursor`]).
+/// [`ArrayCore::replace_data_disk_at_cursor`] or
+/// [`ArrayCore::replace_parity_disk_at_cursor`]).
 /// Serde value type: this exact struct is what status carries over the wire.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ArrayStats {
@@ -318,16 +314,16 @@ impl BufSlot for PooledBuf<'_> {
 
 /// Per-member health.
 ///
-/// `Rebuilding` semantics differ slightly by role:
-/// - A rebuilding DATA vdev serves reads by reconstruction from parity
-///   (correct regardless of rebuild progress) and accepts guest writes via
-///   reconstruct-write whenever healthy parity covers all non-healthy data
-///   disks: parity is written **first**, and the rebuilding spare is updated
-///   only after parity succeeds (never read directly for RMW).
-/// - A rebuilding PARITY disk keeps receiving live RMW delta writes (and full
-///   encoded writes during degraded data writes): behind the rebuild cursor
-///   they keep the rebuilt region current, ahead of it they scribble on
-///   garbage the rebuild overwrites anyway.
+/// Role-specific online population states:
+/// - `Rebuilding` *(data-only)*: a replacement DATA vdev being refilled from
+///   survivors via `data_rebuild`; serves reads by reconstruction from parity
+///   and accepts guest writes via reconstruct-write whenever healthy parity
+///   covers all non-healthy data disks (parity is written first, spare second;
+///   never read directly for RMW).
+/// - `Syncing` *(parity-only)*: a replacement or newly added PARITY disk being
+///   populated via `parity_sync`; keeps receiving live RMW delta writes and
+///   intent marks, keeps its all-dirty intent log, and is never read for
+///   reconstruction until promoted to `Healthy`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiskHealth {
@@ -339,10 +335,12 @@ pub enum DiskHealth {
     /// This is a transient degraded state: the member stays `Absent` until the
     /// disk is `replace`d with a new device, or returned and `reattach`ed.
     Absent,
+    /// Replacement data disk being refilled online via `data_rebuild`
+    /// (**data only**).
     Rebuilding,
-    /// Newly added parity disk being populated online via single-pass
-    /// `SyncParity`; accepts live parity writes and intent marks, never read
-    /// for reconstruction until promoted to `Healthy`.
+    /// Replacement or newly added parity disk being populated online via
+    /// `parity_sync` (**parity only**); accepts live parity writes and intent
+    /// marks, never read for reconstruction until promoted to `Healthy`.
     Syncing,
     /// Newly added data disk being zeroed online; contributes implicit `0` to
     /// parity and is withheld from guest ublk exposure until promoted to
@@ -392,8 +390,9 @@ impl<D: BlockDev> Drop for WriteStampGuard<'_, D> {
 // progress/report types and its `impl ArrayCore` step method (child modules
 // can reach ArrayCore's private fields/methods, so no accessors).
 mod clear;
+mod data_rebuild;
 mod dirty_tracker;
-mod rebuild;
+mod parity_sync;
 mod recover;
 mod scrub;
 pub mod status;
@@ -401,15 +400,17 @@ mod sweep;
 mod verify;
 
 pub use clear::{ClearDiskSnapshot, ClearPhase, ClearReport, ClearTargetInit};
-pub use rebuild::RebuildReport;
+pub use data_rebuild::DataRebuildReport;
+pub use parity_sync::ParitySyncReport;
 pub use recover::RecoveryReport;
 pub use scrub::{SCRUB_REPAIR_SAMPLE_CAP, ScrubReport};
 pub use status::{BoundedSample, OpKind, OpUnit, Progress};
 pub use verify::{VERIFY_MISMATCH_SAMPLE_CAP, VerifyReport};
 
 use clear::{ClearBufs, ClearState};
+use data_rebuild::DataRebuildState;
 use dirty_tracker::{IdleClearGate, RegionDirtyTracker};
-use rebuild::RebuildState;
+use parity_sync::ParitySyncState;
 use recover::RecoverState;
 use sweep::{ConsistencyBufs, MemberCodewordBufs, SweepSlot};
 
@@ -654,9 +655,6 @@ impl<D: BlockDev> MemberRef<'_, D> {
     pub(super) fn id(self) -> DiskRef {
         dispatch_member!(self, m => m.id())
     }
-    pub(super) fn len(self) -> u64 {
-        dispatch_member!(self, m => m.len())
-    }
     pub(super) fn health(self) -> DiskHealth {
         dispatch_member!(self, m => m.health())
     }
@@ -665,21 +663,6 @@ impl<D: BlockDev> MemberRef<'_, D> {
     }
     pub(super) fn metrics(self) -> DiskMetrics {
         dispatch_member!(self, m => m.metrics())
-    }
-    pub(super) fn note_reconstructed(self, bytes: u64) {
-        dispatch_member!(self, m => m.note_reconstructed(bytes))
-    }
-    pub(super) fn cancel_rebuilding(self) {
-        dispatch_member!(self, m => m.cancel_rebuilding())
-    }
-    pub(super) fn promote_rebuilding_to_healthy(self) -> bool {
-        dispatch_member!(self, m => m.promote_rebuilding_to_healthy())
-    }
-    pub(super) async fn write_rebuilding(self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
-        dispatch_member!(self, m => m.write_rebuilding(off, buf).await)
-    }
-    pub(super) async fn flush_rebuilding(self) -> DevResult<()> {
-        dispatch_member!(self, m => m.flush_rebuilding().await)
     }
 }
 
@@ -696,7 +679,11 @@ pub struct ArrayCore<D: BlockDev> {
     parity_cover: u64,
     code: RefCell<ParityCode>,
     locks: RangeLockTable,
-    rebuild: SweepSlot<RebuildState, MemberCodewordBufs>,
+    /// In-flight single-disk data rebuild state plus retained `N + P` buffers.
+    data_rebuild: SweepSlot<DataRebuildState, MemberCodewordBufs>,
+    /// In-flight parity sync state (replacement or newly added) plus retained
+    /// `N + P` buffers (mutually exclusive with `data_rebuild`).
+    parity_sync: SweepSlot<ParitySyncState, MemberCodewordBufs>,
     /// In-flight online parallel data-disk clearing state plus single shared
     /// zero buffer (`SWEEP_CHUNK_BYTES`).
     clear: SweepSlot<ClearState, ClearBufs>,
@@ -721,8 +708,10 @@ pub struct ArrayCore<D: BlockDev> {
     idle_clear_gate: IdleClearGate,
     /// Archived physical-device counters (`dev_*`, `intent_*`, `*_errors`,
     /// `disks_failed`) from physical disks evicted via
-    /// [`Self::replace_disk_at_cursor`], keeping [`Self::stats`] strictly
-    /// monotonic while replacement spares start with clean physical counters.
+    /// [`Self::replace_data_disk_at_cursor`] or
+    /// [`Self::replace_parity_disk_at_cursor`], keeping [`Self::stats`]
+    /// strictly monotonic while replacement spares start with clean physical
+    /// counters.
     retired_stats: Cell<ArrayStats>,
     /// Monotonic generation incremented on every member `DiskHealth` change
     /// (`Healthy`/`Failed`/`Absent`/`Rebuilding`), shared with every member
@@ -919,7 +908,8 @@ impl<D: BlockDev> ArrayCore<D> {
             parity_cover,
             code: RefCell::new(code),
             locks: RangeLockTable::new(),
-            rebuild: SweepSlot::new(),
+            data_rebuild: SweepSlot::new(),
+            parity_sync: SweepSlot::new(),
             clear: SweepSlot::new(),
             scrub: SweepSlot::new(),
             verify: SweepSlot::new(),
@@ -1008,6 +998,37 @@ impl<D: BlockDev> ArrayCore<D> {
             return Err(ArrayError::Geometry(align_msg));
         }
         Ok(())
+    }
+
+    /// Validate a replacement spare's alignment and capacity against `min_len`.
+    pub(super) fn validate_replacement_dev(
+        &self,
+        new_dev: &D,
+        min_len: u64,
+    ) -> Result<(), ArrayError> {
+        let dev_align = new_dev.io_align();
+        if !dev_align.is_power_of_two() || dev_align < MIN_IO_ALIGN || dev_align > self.io_align {
+            return Err(ArrayError::Geometry(
+                "replacement device io_align exceeds array io_align",
+            ));
+        }
+        if !new_dev.len_bytes().is_multiple_of(u64::from(dev_align)) {
+            return Err(ArrayError::Geometry(
+                "replacement device length is not aligned to its io_align",
+            ));
+        }
+        if new_dev.len_bytes() < min_len {
+            return Err(ArrayError::Geometry("replacement device too small"));
+        }
+        Ok(())
+    }
+
+    /// Archive an evicted member's physical counters so [`Self::stats`] stays
+    /// strictly monotonic across replacements.
+    pub(super) fn archive_retired_metrics(&self, evicted_metrics: DiskMetrics) {
+        let mut retired = self.retired_stats.get();
+        retired.add_disk(&evicted_metrics);
+        self.retired_stats.set(retired);
     }
 
     /// Clamp `span` so it does not straddle the `io_align`-rounded EOF of any
@@ -1191,13 +1212,6 @@ impl<D: BlockDev> ArrayCore<D> {
             }
         }
         Ok(())
-    }
-
-    pub(super) fn member_mut(&self, disk: DiskRef) -> MemberRef<'_, D> {
-        match disk {
-            DiskRef::Data(i) => MemberRef::Data(&self.data[i as usize]),
-            DiskRef::Parity(j) => MemberRef::Parity(&self.parity[j as usize]),
-        }
     }
 
     /// Run `make_op` concurrently against every WRITABLE parity member (strictly
@@ -1771,7 +1785,7 @@ impl<D: BlockDev> ArrayCore<D> {
 
         // Capture a generation-pinned `WritableData` lease if `vdev` is
         // `Rebuilding` (returns `None` for `Failed` / `Absent`; preserved if
-        // `rebuild_step` concurrently promotes `Rebuilding -> Healthy`).
+        // `data_rebuild_step` concurrently promotes `Rebuilding -> Healthy`).
         let spare_lease = self.data[vdev].as_writable();
 
         let mut member_bufs: Vec<PooledBuf<'_>> = (0..total)
@@ -1782,7 +1796,7 @@ impl<D: BlockDev> ArrayCore<D> {
             .reconstruct_span_into(
                 off,
                 len,
-                ReconstructNeed::DataOnly,
+                ParityMask::NONE,
                 Some(vdev),
                 Some(vdev),
                 &mut member_bufs,
@@ -2604,7 +2618,7 @@ impl<D: BlockDev> ArrayCore<D> {
         &self,
         off: u64,
         span: usize,
-        need: ReconstructNeed,
+        parity_mask: ParityMask,
         policy: SurvivorDataPolicy,
         skip_healthy_vdev: Option<usize>,
         overwrite_vdev: Option<usize>,
@@ -2810,8 +2824,8 @@ impl<D: BlockDev> ArrayCore<D> {
         }
 
         // Step 4: Mark ONLY the exact shards that must be reconstructed
-        // (all missing data shards + the single requested non-healthy parity
-        // target, if any). Deliberately-skipped healthy parities stay false!
+        // (all missing data shards + every requested non-healthy parity bit in
+        // `parity_mask`). Deliberately-skipped healthy parities stay false!
         let mut reconstructed_count = 0usize;
         for i in 0..n {
             if !data_present[i] {
@@ -2820,24 +2834,12 @@ impl<D: BlockDev> ArrayCore<D> {
                 reconstructed_count += 1;
             }
         }
-        match need {
-            ReconstructNeed::DataOnly | ReconstructNeed::Single(DiskRef::Data(_)) => {}
-            ReconstructNeed::Single(DiskRef::Parity(target_j)) => {
-                let j = target_j as usize;
-                if j < p && parity_state[j] == ParityReadState::Unavailable {
-                    parity_bufs[j].as_buf_mut().set_len(span);
-                    reconstructed[n + j] = true;
-                    reconstructed_count += 1;
-                }
-            }
-            ReconstructNeed::ParityMask(mask) => {
-                for j in 0..p {
-                    if (mask & (1u8 << j)) != 0 && parity_state[j] == ParityReadState::Unavailable {
-                        parity_bufs[j].as_buf_mut().set_len(span);
-                        reconstructed[n + j] = true;
-                        reconstructed_count += 1;
-                    }
-                }
+        for j in 0..p {
+            if (parity_mask.0 & (1u8 << j)) != 0 && parity_state[j] == ParityReadState::Unavailable
+            {
+                parity_bufs[j].as_buf_mut().set_len(span);
+                reconstructed[n + j] = true;
+                reconstructed_count += 1;
             }
         }
         if reconstructed_count == 0 {
@@ -2852,14 +2854,14 @@ impl<D: BlockDev> ArrayCore<D> {
         )?;
 
         if overwrite_vdev.is_none() {
-            for (idx, &was_rebuilt) in reconstructed.iter().enumerate() {
+            for (i, &was_rebuilt) in reconstructed[..n].iter().enumerate() {
                 if was_rebuilt {
-                    let d = if idx < n {
-                        DiskRef::Data(idx as u32)
-                    } else {
-                        DiskRef::Parity((idx - n) as u32)
-                    };
-                    self.member_mut(d).note_reconstructed(span as u64);
+                    self.data[i].note_reconstructed(span as u64);
+                }
+            }
+            for (j, &was_rebuilt) in reconstructed[n..total].iter().enumerate() {
+                if was_rebuilt {
+                    self.parity[j].note_reconstructed(span as u64);
                 }
             }
         }
@@ -2874,7 +2876,7 @@ impl<D: BlockDev> ArrayCore<D> {
         &self,
         off: u64,
         span: usize,
-        need: ReconstructNeed,
+        parity_mask: ParityMask,
         skip_healthy_vdev: Option<usize>,
         overwrite_vdev: Option<usize>,
         member_bufs: &mut [B],
@@ -2884,7 +2886,7 @@ impl<D: BlockDev> ArrayCore<D> {
             .try_reconstruct_span_into(
                 off,
                 span,
-                need,
+                parity_mask,
                 SurvivorDataPolicy::FallbackToParity,
                 skip_healthy_vdev,
                 overwrite_vdev,
@@ -2924,7 +2926,7 @@ impl<D: BlockDev> ArrayCore<D> {
             self.reconstruct_span_into(
                 cur,
                 span,
-                ReconstructNeed::Single(DiskRef::Data(vdev as u32)),
+                ParityMask::NONE,
                 skip_healthy_vdev,
                 None,
                 &mut member_bufs,
@@ -3097,29 +3099,29 @@ mod tests {
         assert!(rep3.progress.done);
         assert!(!core.recovery.is_active());
 
-        // 4. Rebuild retains N+P buffers across steps, releases on cancel & completion.
+        // 4. Data rebuild retains N+P buffers across steps, releases on cancel & completion.
         core.fail_disk(DiskRef::Data(1));
-        core.replace_disk(DiskRef::Data(1), MemDev::with_align(32 * 1024, 4096), None)
+        core.replace_data_disk(1, MemDev::with_align(32 * 1024, 4096))
             .unwrap();
         let rb_ptrs0 = core
-            .rebuild
+            .data_rebuild
             .with_bufs(MemberCodewordBufs::buf_ptrs)
             .unwrap();
         assert_eq!(rb_ptrs0.len(), 5);
-        smol::block_on(core.rebuild_step(8192)).unwrap();
+        smol::block_on(core.data_rebuild_step(8192)).unwrap();
         let rb_ptrs1 = core
-            .rebuild
+            .data_rebuild
             .with_bufs(MemberCodewordBufs::buf_ptrs)
             .unwrap();
         assert_eq!(rb_ptrs0, rb_ptrs1);
-        assert!(core.cancel_rebuild().is_some());
-        assert!(!core.rebuild.is_active());
+        assert!(core.cancel_data_rebuild().is_some());
+        assert!(!core.data_rebuild.is_active());
 
-        core.replace_disk(DiskRef::Data(1), MemDev::with_align(32 * 1024, 4096), None)
+        core.replace_data_disk(1, MemDev::with_align(32 * 1024, 4096))
             .unwrap();
-        let rb_done = smol::block_on(core.rebuild_step(u64::MAX)).unwrap();
+        let rb_done = smol::block_on(core.data_rebuild_step(u64::MAX)).unwrap();
         assert!(rb_done.progress.done);
-        assert!(!core.rebuild.is_active());
+        assert!(!core.data_rebuild.is_active());
 
         // 5. Write error path still returns RAII PooledBufs to ScratchPool.
         let free_before = core.scratch.borrow().free_len();
@@ -3382,14 +3384,12 @@ mod tests {
         // Data spare cancel drops D immediately.
         arr.core.fail_disk(DiskRef::Data(0));
         let (d_spare, d_probe) = DropCountingDev::new(arr.disk_len);
-        arr.core
-            .replace_disk(DiskRef::Data(0), d_spare, None)
-            .unwrap();
+        arr.core.replace_data_disk(0, d_spare).unwrap();
         assert_eq!(d_probe.live.get(), 1);
-        let p = smol::block_on(arr.core.rebuild_step(8192)).unwrap();
+        let p = smol::block_on(arr.core.data_rebuild_step(8192)).unwrap();
         assert!(!p.progress.done);
         assert_eq!(d_probe.live.get(), 1);
-        assert!(arr.core.cancel_rebuild().is_some());
+        assert!(arr.core.cancel_data_rebuild().is_some());
         assert_eq!(d_probe.live.get(), 0);
         assert!(!arr.core.data[0].has_dev());
         assert_eq!(arr.core.data[0].health(), DiskHealth::Failed);
@@ -3399,14 +3399,12 @@ mod tests {
         let (p_spare, p_probe) = DropCountingDev::new(arr.disk_len);
         let (m_spare, m_probe) = DropCountingDev::new(arr.params.device_len_required() as usize);
         let log = smol::block_on(IntentLog::create(m_spare, arr.params.clone())).unwrap();
-        arr.core
-            .replace_disk(DiskRef::Parity(0), p_spare, Some(log))
-            .unwrap();
+        arr.core.replace_parity_disk(0, p_spare, log).unwrap();
         assert_eq!(p_probe.live.get(), 1);
         assert_eq!(m_probe.live.get(), 1);
-        let p = smol::block_on(arr.core.rebuild_step(8192)).unwrap();
+        let p = smol::block_on(arr.core.parity_sync_step(8192)).unwrap();
         assert!(!p.progress.done);
-        assert!(arr.core.cancel_rebuild().is_some());
+        assert!(arr.core.cancel_parity_sync().is_some());
         assert_eq!(p_probe.live.get(), 0);
         assert_eq!(m_probe.live.get(), 0);
         assert!(!arr.core.parity[0].has_dev());
@@ -3482,17 +3480,15 @@ mod tests {
         assert!(!arr2.core.parity[1].has_intent());
         assert_eq!(arr2.core.parity[1].health(), DiskHealth::Failed);
 
-        // 4. Fatal write error on rebuilding parity spare during rebuild_step drops D and M.
+        // 4. Fatal write error on syncing parity spare during parity_sync_step drops D and M.
         let arr3 = make_tracked_array(2, 1);
         arr3.core.fail_disk(DiskRef::Parity(0));
         let (p_spare, p_probe) = DropCountingDev::new(arr3.disk_len);
         let (m_spare, m_probe) = DropCountingDev::new(arr3.params.device_len_required() as usize);
         let log = smol::block_on(IntentLog::create(m_spare, arr3.params.clone())).unwrap();
-        arr3.core
-            .replace_disk(DiskRef::Parity(0), p_spare, Some(log))
-            .unwrap();
+        arr3.core.replace_parity_disk(0, p_spare, log).unwrap();
         p_probe.fatal_writes.set(true);
-        let err = smol::block_on(arr3.core.rebuild_step(4096)).unwrap_err();
+        let err = smol::block_on(arr3.core.parity_sync_step(4096)).unwrap_err();
         assert!(
             matches!(err, ArrayError::Dev(e) if e == eio),
             "expected {eio:?}, got {err:?}"
@@ -3503,15 +3499,13 @@ mod tests {
         assert!(!arr3.core.parity[0].has_intent());
         assert_eq!(arr3.core.parity[0].health(), DiskHealth::Failed);
 
-        // 5. Fatal write error on rebuilding data spare during rebuild_step drops D.
+        // 5. Fatal write error on rebuilding data spare during data_rebuild_step drops D.
         let arr4 = make_tracked_array(2, 1);
         arr4.core.fail_disk(DiskRef::Data(0));
         let (d_spare, d_probe) = DropCountingDev::new(arr4.disk_len);
-        arr4.core
-            .replace_disk(DiskRef::Data(0), d_spare, None)
-            .unwrap();
+        arr4.core.replace_data_disk(0, d_spare).unwrap();
         d_probe.fatal_writes.set(true);
-        let err = smol::block_on(arr4.core.rebuild_step(4096)).unwrap_err();
+        let err = smol::block_on(arr4.core.data_rebuild_step(4096)).unwrap_err();
         assert!(
             matches!(err, ArrayError::Dev(e) if e == eio),
             "expected {eio:?}, got {err:?}"
@@ -3825,21 +3819,21 @@ mod tests {
 
         // Start rebuilding Data(0) and advance 4 KiB.
         core.fail_disk(DiskRef::Data(0));
-        core.replace_disk(DiskRef::Data(0), MemDev::with_align(32 * 1024, 4096), None)
+        core.replace_data_disk(0, MemDev::with_align(32 * 1024, 4096))
             .unwrap();
-        let partial = smol::block_on(core.rebuild_step(4096)).unwrap();
+        let partial = smol::block_on(core.data_rebuild_step(4096)).unwrap();
         assert!(!partial.progress.done);
-        assert!(core.rebuild_report().is_some());
+        assert!(core.data_rebuild_report().is_some());
 
         // Target vanishes mid-rebuild -> Absent.
         core.mark_absent(DiskRef::Data(0));
         assert_eq!(core.data[0].health(), DiskHealth::Absent);
 
         // Replacing the now-Absent target must discard the stale rebuild state
-        // and succeed instead of failing with "another rebuild is in progress".
-        core.replace_disk(DiskRef::Data(0), MemDev::with_align(32 * 1024, 4096), None)
+        // and succeed instead of failing with "another rebuild or parity sync is in progress".
+        core.replace_data_disk(0, MemDev::with_align(32 * 1024, 4096))
             .unwrap();
-        let done = smol::block_on(core.rebuild_step(u64::MAX)).unwrap();
+        let done = smol::block_on(core.data_rebuild_step(u64::MAX)).unwrap();
         assert!(done.progress.done);
         assert_eq!(core.data[0].health(), DiskHealth::Healthy);
 
@@ -3847,31 +3841,23 @@ mod tests {
         smol::block_on(core.read(0, 0, &mut r0)).unwrap();
         assert_eq!(r0.as_slice(), &[0xA5; 4096]);
 
-        // Same check for a parity target that goes Absent mid-rebuild.
+        // Same check for a parity target that goes Absent mid-sync.
         let params = IntentParams::new([0x42; 16], [0x51; 16], 8192, 4);
         let ilen = params.device_len_required() as usize;
         core.fail_disk(DiskRef::Parity(0));
         let log1 = smol::block_on(IntentLog::create(MemDev::new(ilen), params.clone())).unwrap();
-        core.replace_disk(
-            DiskRef::Parity(0),
-            MemDev::with_align(32 * 1024, 4096),
-            Some(log1),
-        )
-        .unwrap();
-        let p_partial = smol::block_on(core.rebuild_step(4096)).unwrap();
+        core.replace_parity_disk(0, MemDev::with_align(32 * 1024, 4096), log1)
+            .unwrap();
+        let p_partial = smol::block_on(core.parity_sync_step(4096)).unwrap();
         assert!(!p_partial.progress.done);
 
         core.mark_absent(DiskRef::Parity(0));
         assert_eq!(core.parity[0].health(), DiskHealth::Absent);
 
         let log2 = smol::block_on(IntentLog::create(MemDev::new(ilen), params)).unwrap();
-        core.replace_disk(
-            DiskRef::Parity(0),
-            MemDev::with_align(32 * 1024, 4096),
-            Some(log2),
-        )
-        .unwrap();
-        let p_done = smol::block_on(core.rebuild_step(u64::MAX)).unwrap();
+        core.replace_parity_disk(0, MemDev::with_align(32 * 1024, 4096), log2)
+            .unwrap();
+        let p_done = smol::block_on(core.parity_sync_step(u64::MAX)).unwrap();
         assert!(p_done.progress.done);
         assert_eq!(core.parity[0].health(), DiskHealth::Healthy);
     }
@@ -3899,8 +3885,7 @@ mod tests {
         let mut garbage = AlignedBuf::new(32 * 1024);
         garbage.as_mut_slice().fill(0xEE);
         smol::block_on(poisoned_spare.write_at(0, &garbage)).unwrap();
-        core.replace_disk(DiskRef::Data(0), poisoned_spare, None)
-            .unwrap();
+        core.replace_data_disk(0, poisoned_spare).unwrap();
         assert_eq!(core.data[0].health(), DiskHealth::Rebuilding);
 
         let reads_before = core.data[0].metrics().dev_reads;
@@ -3922,7 +3907,7 @@ mod tests {
         assert_eq!(r0.as_slice(), &[0x5A; 4096]);
 
         // Completing rebuild restores Data(0) cleanly and verify reports 0 mismatches.
-        let rb = smol::block_on(core.rebuild_step(u64::MAX)).unwrap();
+        let rb = smol::block_on(core.data_rebuild_step(u64::MAX)).unwrap();
         assert!(rb.progress.done);
         let ver = smol::block_on(core.verify_step(u64::MAX)).unwrap();
         assert!(ver.progress.done);
@@ -4124,29 +4109,31 @@ mod tests {
         // Fail Data(0), install spare #1, advance 8 KiB.
         core.fail_disk(DiskRef::Data(0));
         let spare1 = GatedDev::new(32 * 1024);
-        core.replace_disk(DiskRef::Data(0), spare1, None).unwrap();
-        let rb1_part = smol::block_on(core.rebuild_step(8192)).unwrap();
+        core.replace_data_disk(0, spare1).unwrap();
+        let rb1_part = smol::block_on(core.data_rebuild_step(8192)).unwrap();
         assert_eq!(rb1_part.progress.cursor, 8192);
 
         // Park rebuild #1 mid-await during survivor read on Data(1).
         data_devs[1].gate_reads.set(true);
-        let mut stale_fut = Box::pin(core.rebuild_step(16384));
+        let mut stale_fut = Box::pin(core.data_rebuild_step(16384));
         assert!(poll_once(stale_fut.as_mut()).is_pending());
 
         // Cancel rebuild #1 AND immediately restart rebuild #2 on the SAME
         // target slot (true ABA: Data(0) is `DiskHealth::Rebuilding` again!).
-        let cancelled = core.cancel_rebuild().expect("active rebuild cancelled");
+        let cancelled = core
+            .cancel_data_rebuild()
+            .expect("active rebuild cancelled");
         assert_eq!(cancelled.progress.cursor, 8192);
         let spare2 = GatedDev::new(32 * 1024);
-        core.replace_disk(DiskRef::Data(0), spare2, None).unwrap();
+        core.replace_data_disk(0, spare2).unwrap();
         assert_eq!(core.data[0].health(), DiskHealth::Rebuilding);
         let run2_buf_ptrs = core
-            .rebuild
+            .data_rebuild
             .with_bufs(MemberCodewordBufs::buf_ptrs)
             .unwrap();
         let spare2_writes_before = core.data[0].metrics().dev_writes;
 
-        let mut fresh_fut = Box::pin(core.rebuild_step(u64::MAX));
+        let mut fresh_fut = Box::pin(core.data_rebuild_step(u64::MAX));
         assert!(poll_once(fresh_fut.as_mut()).is_pending());
 
         // Unblock survivor read: stale_fut MUST see generation mismatch, return
@@ -4163,9 +4150,9 @@ mod tests {
             spare2_writes_before,
             "cancelled rebuild must not write into restarted rebuild's spare"
         );
-        assert_eq!(core.rebuild_report().unwrap().progress.cursor, 0);
+        assert_eq!(core.data_rebuild_report().unwrap().progress.cursor, 0);
         assert_eq!(
-            core.rebuild
+            core.data_rebuild
                 .with_bufs(MemberCodewordBufs::buf_ptrs)
                 .unwrap(),
             run2_buf_ptrs,
@@ -4180,7 +4167,7 @@ mod tests {
         assert!(done.progress.done);
         assert_eq!(done.progress.cursor, 32 * 1024);
         assert_eq!(core.data[0].health(), DiskHealth::Healthy);
-        assert!(!core.rebuild.is_active());
+        assert!(!core.data_rebuild.is_active());
 
         let mut r0 = AlignedBuf::new(4096);
         smol::block_on(core.read(0, 0, &mut r0)).unwrap();
@@ -4323,15 +4310,14 @@ mod tests {
         assert_eq!(Rc::strong_count(&p0_tok), 1);
         assert_eq!(Rc::strong_count(&i0_tok), 1);
 
-        // 2. Replace Parity(0) then cancel_rebuild drops both spare handles to Rc::strong_count == 1.
+        // 2. Replace Parity(0) then cancel_parity_sync drops both spare handles to Rc::strong_count == 1.
         let (sp_dev, sp_dev_tok, _) = RcTrackedDev::new(disk_len, 4096);
         let (sp_i, sp_i_tok, _) = RcTrackedDev::new(ilen, 4096);
         let sp_log = smol::block_on(IntentLog::create(sp_i, params.clone())).unwrap();
-        core.replace_disk(DiskRef::Parity(0), sp_dev, Some(sp_log))
-            .unwrap();
+        core.replace_parity_disk(0, sp_dev, sp_log).unwrap();
         assert_eq!(Rc::strong_count(&sp_dev_tok), 2);
         assert_eq!(Rc::strong_count(&sp_i_tok), 2);
-        assert!(core.cancel_rebuild().is_some());
+        assert!(core.cancel_parity_sync().is_some());
         assert_eq!(Rc::strong_count(&sp_dev_tok), 1);
         assert_eq!(Rc::strong_count(&sp_i_tok), 1);
 
@@ -4339,8 +4325,7 @@ mod tests {
         let (sp2_dev, sp2_dev_tok, _) = RcTrackedDev::new(disk_len, 4096);
         let (sp2_i, sp2_i_tok, _) = RcTrackedDev::new(ilen, 4096);
         let sp2_log = smol::block_on(IntentLog::create(sp2_i, params.clone())).unwrap();
-        core.replace_disk(DiskRef::Parity(0), sp2_dev, Some(sp2_log))
-            .unwrap();
+        core.replace_parity_disk(0, sp2_dev, sp2_log).unwrap();
         core.mark_absent(DiskRef::Parity(0));
         assert_eq!(Rc::strong_count(&sp2_dev_tok), 1);
         assert_eq!(Rc::strong_count(&sp2_i_tok), 1);
@@ -4361,8 +4346,7 @@ mod tests {
         let (sp3_dev, sp3_dev_tok, _) = RcTrackedDev::new(disk_len, 4096);
         let (sp3_i, sp3_i_tok, sp3_i_mem) = RcTrackedDev::new(ilen, 4096);
         let sp3_log = smol::block_on(IntentLog::create(sp3_i, params)).unwrap();
-        core.replace_disk(DiskRef::Parity(1), sp3_dev, Some(sp3_log))
-            .unwrap();
+        core.replace_parity_disk(1, sp3_dev, sp3_log).unwrap();
         assert_eq!(Rc::strong_count(&sp3_dev_tok), 2);
         assert_eq!(Rc::strong_count(&sp3_i_tok), 2);
         sp3_i_mem.set_fail_write(Some(DevError::Io {
@@ -4474,8 +4458,8 @@ mod tests {
         // Step 3: Replace absent d1 with a 4Kn spare -> tail rebuild writes
         // 4096 bytes cleanly and restores exact 0xCD payload without InvalidRange!
         let d1_spare = MemDev::with_align(d1_len as usize, 4096);
-        deg.replace_disk(DiskRef::Data(1), d1_spare, None).unwrap();
-        let rb_d1 = smol::block_on(deg.rebuild_step(u64::MAX)).unwrap();
+        deg.replace_data_disk(1, d1_spare).unwrap();
+        let rb_d1 = smol::block_on(deg.data_rebuild_step(u64::MAX)).unwrap();
         assert!(rb_d1.progress.done);
         assert_eq!(deg.data[1].health(), DiskHealth::Healthy);
 
@@ -4485,16 +4469,15 @@ mod tests {
 
         // Step 4: Now fail 512 B p0 and replace it with a 4Kn parity spare!
         // Because parity_cover remained 64 KiB + 4096 B (never shrunk to +512 B),
-        // parity rebuild writes the full 4096 B tail cleanly to the 4Kn spare.
+        // parity sync writes the full 4096 B tail cleanly to the 4Kn spare.
         deg.fail_disk(DiskRef::Parity(0));
         let p0_4k_spare = MemDev::with_align(p0_len as usize, 4096);
         let i0_4k = MemDev::with_align(ilen, 4096);
         let p0_log = smol::block_on(IntentLog::create(i0_4k, params.clone())).unwrap();
-        deg.replace_disk(DiskRef::Parity(0), p0_4k_spare, Some(p0_log))
-            .unwrap();
+        deg.replace_parity_disk(0, p0_4k_spare, p0_log).unwrap();
         assert_eq!(deg.vdev_io_align(0), Some(4096));
         assert_eq!(deg.vdev_io_align(1), Some(4096));
-        let rb_p0 = smol::block_on(deg.rebuild_step(u64::MAX)).unwrap();
+        let rb_p0 = smol::block_on(deg.parity_sync_step(u64::MAX)).unwrap();
         assert!(rb_p0.progress.done);
         assert_eq!(deg.parity[0].health(), DiskHealth::Healthy);
 
@@ -4503,7 +4486,7 @@ mod tests {
         assert_eq!(ver.mismatched_bytes, 0);
 
         // Step 5: A 512 B-only array (io_align = 512) exports 512 B alignment,
-        // accepts 512 B tail writes, and cleanly rejects a 4Kn spare at replace_disk.
+        // accepts 512 B tail writes, and cleanly rejects a 4Kn spare at replace_data_disk.
         let i_512 = MemDev::with_align(ilen, 512);
         let log_512 = smol::block_on(IntentLog::create(i_512, params)).unwrap();
         let array_512 = ArrayCore::new(
@@ -4525,11 +4508,7 @@ mod tests {
         smol::block_on(array_512.write(0, base_off, &tail_512)).unwrap();
         array_512.fail_disk(DiskRef::Data(0));
         let err = array_512
-            .replace_disk(
-                DiskRef::Data(0),
-                MemDev::with_align((base_off + 4096) as usize, 4096),
-                None,
-            )
+            .replace_data_disk(0, MemDev::with_align((base_off + 4096) as usize, 4096))
             .unwrap_err();
         assert!(
             matches!(
@@ -4611,11 +4590,7 @@ mod tests {
         // is also rejected because the fixed logical vdev length is not 4Kn-aligned.
         deg.fail_disk(DiskRef::Data(0));
         let ragged_replace_err = deg
-            .replace_disk(
-                DiskRef::Data(0),
-                MemDev::with_align((base_off + 4096) as usize, 4096),
-                None,
-            )
+            .replace_data_disk(0, MemDev::with_align((base_off + 4096) as usize, 4096))
             .unwrap_err();
         assert!(
             matches!(
@@ -4893,10 +4868,10 @@ mod tests {
         assert_eq!(degraded.vdev_io_align(1), Some(4096));
 
         // 3. Hot-replace 512e Parity(0) with a 4Kn spare: alignment remains 4096
-        //    before, during, and after rebuild.
-        degraded.replace_disk(DiskRef::Data(1), d1, None).unwrap();
+        //    before, during, and after rebuild/sync.
+        degraded.replace_data_disk(1, d1).unwrap();
         assert!(
-            smol::block_on(degraded.rebuild_step(u64::MAX))
+            smol::block_on(degraded.data_rebuild_step(u64::MAX))
                 .unwrap()
                 .progress
                 .done
@@ -4905,13 +4880,11 @@ mod tests {
         let p0_4k = MemDev::with_align(disk_len, 4096);
         let i0_4k = MemDev::with_align(ilen, 4096);
         let p0_log = smol::block_on(IntentLog::create(i0_4k, params)).unwrap();
-        degraded
-            .replace_disk(DiskRef::Parity(0), p0_4k, Some(p0_log))
-            .unwrap();
+        degraded.replace_parity_disk(0, p0_4k, p0_log).unwrap();
         assert_eq!(degraded.vdev_io_align(0), Some(4096));
         assert_eq!(degraded.vdev_io_align(1), Some(4096));
         assert!(
-            smol::block_on(degraded.rebuild_step(u64::MAX))
+            smol::block_on(degraded.parity_sync_step(u64::MAX))
                 .unwrap()
                 .progress
                 .done
@@ -4941,8 +4914,7 @@ mod tests {
 
         core.fail_disk(DiskRef::Data(0));
         let spare = MemDev::with_align(32 * 1024, 4096);
-        core.replace_disk(DiskRef::Data(0), spare.clone(), None)
-            .unwrap();
+        core.replace_data_disk(0, spare.clone()).unwrap();
         drop(lock_guard);
 
         smol::block_on(w_fut).unwrap();
@@ -4963,9 +4935,7 @@ mod tests {
         assert!(poll_once(w_fut2.as_mut()).is_pending());
         core2.fail_disk(DiskRef::Data(0));
         let spare2 = MemDev::with_align(32 * 1024, 4096);
-        core2
-            .replace_disk(DiskRef::Data(0), spare2.clone(), None)
-            .unwrap();
+        core2.replace_data_disk(0, spare2.clone()).unwrap();
         core2.fail_disk(DiskRef::Parity(0));
         core2.fail_disk(DiskRef::Parity(1));
         drop(lock_guard2);
@@ -4989,7 +4959,7 @@ mod tests {
         // Fail Data(0) and replace with a spare, then rebuild the full disk.
         core.fail_disk(DiskRef::Data(0));
         let spare = MemDev::with_align(32 * 1024, 4096);
-        core.replace_disk(DiskRef::Data(0), spare, None).unwrap();
+        core.replace_data_disk(0, spare).unwrap();
 
         // Hold block 0's lock so `read(0, 0, ...)` takes `degraded_read` and
         // parks before reconstructing.
@@ -5026,7 +4996,7 @@ mod tests {
 
         core.fail_disk(DiskRef::Data(0));
         let spare = MemDev::with_align(32 * 1024, 4096);
-        core.replace_disk(DiskRef::Data(0), spare, None).unwrap();
+        core.replace_data_disk(0, spare).unwrap();
         drop(lock_guard);
 
         let err = smol::block_on(s_fut).unwrap_err();
@@ -5117,7 +5087,7 @@ mod tests {
         assert!(d0_before.last_error.is_some());
         let stats_before_data_replace = core.stats();
 
-        core.replace_disk(DiskRef::Data(0), MemDev::with_align(32 * 1024, 4096), None)
+        core.replace_data_disk(0, MemDev::with_align(32 * 1024, 4096))
             .unwrap();
         let d0_after = core.data[0].metrics();
         assert_eq!(d0_after.dev_reads, 0);
@@ -5129,7 +5099,7 @@ mod tests {
         assert_eq!(d0_after.guest_writes, d0_before.guest_writes);
         assert_eq!(core.stats(), stats_before_data_replace);
         assert!(
-            smol::block_on(core.rebuild_step(u64::MAX))
+            smol::block_on(core.data_rebuild_step(u64::MAX))
                 .unwrap()
                 .progress
                 .done
@@ -5151,8 +5121,7 @@ mod tests {
         let p_spare = MemDev::with_align(32 * 1024, 4096);
         let i_spare = MemDev::with_align(params.device_len_required() as usize, 4096);
         let log = smol::block_on(IntentLog::create(i_spare, params)).unwrap();
-        core.replace_disk(DiskRef::Parity(0), p_spare, Some(log))
-            .unwrap();
+        core.replace_parity_disk(0, p_spare, log).unwrap();
 
         let p0_after = core.parity[0].metrics();
         assert_eq!(p0_after.dev_reads, 0);
@@ -5347,19 +5316,18 @@ mod tests {
 
         // Rebuild wave-1 disk and verify content + full verify_step after rebuilding wave-0 disk.
         let spare_hi = MemDev::with_align(32 * 1024, 4096);
-        core.replace_disk(DiskRef::Data((n_data - 1) as u32), spare_hi, None)
-            .unwrap();
+        core.replace_data_disk(n_data - 1, spare_hi).unwrap();
         assert!(
-            smol::block_on(core.rebuild_step(u64::MAX))
+            smol::block_on(core.data_rebuild_step(u64::MAX))
                 .unwrap()
                 .progress
                 .done
         );
 
         let spare_lo = MemDev::with_align(32 * 1024, 4096);
-        core.replace_disk(DiskRef::Data(0), spare_lo, None).unwrap();
+        core.replace_data_disk(0, spare_lo).unwrap();
         assert!(
-            smol::block_on(core.rebuild_step(u64::MAX))
+            smol::block_on(core.data_rebuild_step(u64::MAX))
                 .unwrap()
                 .progress
                 .done
@@ -5410,8 +5378,7 @@ mod tests {
 
         // 2. Replace data-0 (Failed -> Rebuilding: gen 1 -> 2), then fail data-1 (gen 2 -> 3).
         let sp0 = MemDev::with_align(disk_len as usize, 4096);
-        core.replace_disk_at_cursor(DiskRef::Data(0), sp0, None, 0)
-            .unwrap();
+        core.replace_data_disk_at_cursor(0, sp0, 0).unwrap();
         assert_eq!(core.health_transition_gen(), 2);
         assert_eq!(core.failed_disk_count(), 0);
         core.fail_disk(DiskRef::Data(1));
@@ -5419,16 +5386,15 @@ mod tests {
         assert_eq!(core.failed_disk_count(), 1);
 
         // 3. Cancel data-0 rebuild (Rebuilding -> Failed: gen 3 -> 4).
-        core.cancel_rebuild();
+        core.cancel_data_rebuild();
         assert_eq!(core.health_transition_gen(), 4);
 
         // 4. Rebuild data-0 to Healthy (install: 4 -> 5, promote: 5 -> 6).
         let sp0b = MemDev::with_align(disk_len as usize, 4096);
-        core.replace_disk_at_cursor(DiskRef::Data(0), sp0b, None, 0)
-            .unwrap();
+        core.replace_data_disk_at_cursor(0, sp0b, 0).unwrap();
         assert_eq!(core.health_transition_gen(), 5);
         assert!(
-            smol::block_on(core.rebuild_step(u64::MAX))
+            smol::block_on(core.data_rebuild_step(u64::MAX))
                 .unwrap()
                 .progress
                 .done
@@ -5459,7 +5425,7 @@ mod tests {
         let g_before_par_rep = core.health_transition_gen();
         let sp_p0 = MemDev::with_align(disk_len as usize, 4096);
         let sp_p0_int = smol::block_on(IntentLog::create(MemDev::new(ilen), params)).unwrap();
-        core.replace_disk_at_cursor(DiskRef::Parity(0), sp_p0, Some(sp_p0_int), 0)
+        core.replace_parity_disk_at_cursor(0, sp_p0, sp_p0_int, 0)
             .unwrap();
         assert_eq!(core.health_transition_gen(), g_before_par_rep + 1);
         assert!(!core.parity_intent_degraded(0));
@@ -5601,27 +5567,26 @@ mod tests {
             "guest write should be parked inside OnDisk parity mark_dirty"
         );
 
-        // Concurrently fail parity-0 and install a rebuilding spare (accepts_writes() == true!).
+        // Concurrently fail parity-0 and install a syncing spare (accepts_writes() == true!).
         core.fail_disk(DiskRef::Parity(0));
         let spare_p = GateDev::plain(disk_len);
         let spare_i = GateDev::plain(ilen);
         let spare_log = smol::block_on(IntentLog::create(spare_i, params.clone())).unwrap();
         smol::block_on(spare_log.mark_dirty(0..region_count)).unwrap();
-        core.replace_disk(DiskRef::Parity(0), spare_p, Some(spare_log))
-            .unwrap();
-        assert_eq!(core.parity[0].health(), DiskHealth::Rebuilding);
+        core.replace_parity_disk(0, spare_p, spare_log).unwrap();
+        assert_eq!(core.parity[0].health(), DiskHealth::Syncing);
         assert!(core.parity[0].accepts_writes());
 
         // Release old parity-0's parked intent write with fatal EIO.
         // Guest write MUST succeed cleanly instead of returning -EIO, and the
-        // rebuilding spare MUST remain Rebuilding with clean metrics.
+        // syncing spare MUST remain Syncing with clean metrics.
         intent_gate.release(Err(DevError::Io {
             errno: 5,
             transient: false,
         }));
         smol::block_on(w_fut).expect("guest write must succeed despite retired OnDisk intent EIO");
 
-        assert_eq!(core.parity[0].health(), DiskHealth::Rebuilding);
+        assert_eq!(core.parity[0].health(), DiskHealth::Syncing);
         let pm = core.parity[0].metrics();
         assert_eq!(pm.intent_errors, 0);
         assert!(pm.last_error.is_none());
@@ -5679,7 +5644,8 @@ mod tests {
             (
                 c.data.iter().map(|d| d.health()).collect::<Vec<_>>(),
                 c.parity.iter().map(|p| p.health()).collect::<Vec<_>>(),
-                c.rebuild_report(),
+                c.data_rebuild_report(),
+                c.parity_sync_report(),
                 c.retired_stats.get(),
             )
         };
@@ -5687,7 +5653,7 @@ mod tests {
         // 1. Healthy target.
         let before = snapshot(&core);
         let err = core
-            .replace_disk(DiskRef::Data(0), MemDev::with_align(disk_len, 4096), None)
+            .replace_data_disk(0, MemDev::with_align(disk_len, 4096))
             .unwrap_err();
         assert!(
             matches!(err, ArrayError::Geometry("replace target is not failed")),
@@ -5695,7 +5661,7 @@ mod tests {
         );
         assert_eq!(snapshot(&core), before);
 
-        // Fail Data(0) and Data(1) to test remaining cases.
+        // Fail Data(0), Data(1), and Parity(0) to test remaining cases.
         core.fail_disk(DiskRef::Data(0));
         core.fail_disk(DiskRef::Data(1));
         core.fail_disk(DiskRef::Parity(0));
@@ -5703,11 +5669,7 @@ mod tests {
 
         // 2. Undersized spare.
         let err = core
-            .replace_disk(
-                DiskRef::Data(0),
-                MemDev::with_align(disk_len - 4096, 4096),
-                None,
-            )
+            .replace_data_disk(0, MemDev::with_align(disk_len - 4096, 4096))
             .unwrap_err();
         assert!(
             matches!(err, ArrayError::Geometry("replacement device too small")),
@@ -5715,43 +5677,13 @@ mod tests {
         );
         assert_eq!(snapshot(&core), before);
 
-        // 3. Data replace with intent log.
-        let err = core
-            .replace_disk(
-                DiskRef::Data(0),
-                MemDev::with_align(disk_len, 4096),
-                Some(make_intent(params.clone())),
-            )
-            .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                ArrayError::Geometry("data replace takes no intent log")
-            ),
-            "unexpected error: {err:?}"
-        );
-        assert_eq!(snapshot(&core), before);
-
-        // 4. Parity replace without intent log.
-        let err = core
-            .replace_disk(DiskRef::Parity(0), MemDev::with_align(disk_len, 4096), None)
-            .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                ArrayError::Geometry("parity replace requires an intent log")
-            ),
-            "unexpected error: {err:?}"
-        );
-        assert_eq!(snapshot(&core), before);
-
-        // 5. Parity replace with mismatched intent geometry (wrong region_size and region_count).
+        // 3. Parity replace with mismatched intent geometry (wrong region_size and region_count).
         let wrong_rsize = IntentParams::new([0x42; 16], [0x51; 16], 4096, 8);
         let err = core
-            .replace_disk(
-                DiskRef::Parity(0),
+            .replace_parity_disk(
+                0,
                 MemDev::with_align(disk_len, 4096),
-                Some(make_intent(wrong_rsize)),
+                make_intent(wrong_rsize),
             )
             .unwrap_err();
         assert!(
@@ -5762,10 +5694,10 @@ mod tests {
 
         let wrong_rcount = IntentParams::new([0x42; 16], [0x51; 16], 8192, 2);
         let err = core
-            .replace_disk(
-                DiskRef::Parity(0),
+            .replace_parity_disk(
+                0,
                 MemDev::with_align(disk_len, 4096),
-                Some(make_intent(wrong_rcount)),
+                make_intent(wrong_rcount),
             )
             .unwrap_err();
         assert!(
@@ -5774,12 +5706,13 @@ mod tests {
         );
         assert_eq!(snapshot(&core), before);
 
-        // 6. Start a rebuild on Data(0), then reject both rebuilding target and concurrent rebuild.
-        core.replace_disk(DiskRef::Data(0), MemDev::with_align(disk_len, 4096), None)
+        // 4. Start a data rebuild on Data(0), then reject rebuilding target,
+        //    concurrent data rebuild, and concurrent parity replace (mutual exclusion).
+        core.replace_data_disk(0, MemDev::with_align(disk_len, 4096))
             .unwrap();
         let before = snapshot(&core);
         let err = core
-            .replace_disk(DiskRef::Data(0), MemDev::with_align(disk_len, 4096), None)
+            .replace_data_disk(0, MemDev::with_align(disk_len, 4096))
             .unwrap_err();
         assert!(
             matches!(err, ArrayError::Geometry("replace target is not failed")),
@@ -5788,10 +5721,25 @@ mod tests {
         assert_eq!(snapshot(&core), before);
 
         let err = core
-            .replace_disk(DiskRef::Data(1), MemDev::with_align(disk_len, 4096), None)
+            .replace_data_disk(1, MemDev::with_align(disk_len, 4096))
             .unwrap_err();
         assert!(
-            matches!(err, ArrayError::Geometry("another rebuild is in progress")),
+            matches!(
+                err,
+                ArrayError::Geometry("another rebuild or parity sync is in progress")
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(snapshot(&core), before);
+
+        let err = core
+            .replace_parity_disk(0, MemDev::with_align(disk_len, 4096), make_intent(params))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ArrayError::Geometry("another rebuild or parity sync is in progress")
+            ),
             "unexpected error: {err:?}"
         );
         assert_eq!(snapshot(&core), before);
@@ -6407,5 +6355,166 @@ mod tests {
             1
         );
         assert_eq!(wide_dead.parity[0].metrics().dev_reads - p0_reads_before, 1);
+    }
+
+    #[test]
+    fn parity_sync_preserves_fatal_flush_io_and_handles_dead_targets_and_cancel_guards() {
+        let region = 8192u64;
+        let disk_len = 32 * 1024usize;
+        let params = IntentParams::new([0x42; 16], [0x51; 16], region, disk_len as u64 / region);
+        let ilen = params.device_len_required() as usize;
+        let eio = DevError::Io {
+            errno: 5,
+            transient: false,
+        };
+
+        // 1. Bug #1: fatal flush EIO during `try_promote_finished_parities` is
+        //    preserved instead of replaced with `DevError::Dead`, and clears slot.
+        let (core, _) = make_array(2, 1);
+        core.fail_disk(DiskRef::Parity(0));
+        let sp = MemDev::with_align(disk_len, 4096);
+        let sp_log = smol::block_on(IntentLog::create(MemDev::new(ilen), params.clone())).unwrap();
+        core.replace_parity_disk_at_cursor(0, sp.clone(), sp_log, disk_len as u64)
+            .unwrap();
+        // Replacement sync refuses `detach_parity_sync`.
+        assert!(core.detach_parity_sync().is_none());
+        assert!(
+            core.parity_sync_report()
+                .unwrap()
+                .includes_target(DiskRef::Parity(0))
+        );
+        assert!(
+            !core
+                .parity_sync_report()
+                .unwrap()
+                .includes_target(DiskRef::Parity(1))
+        );
+        sp.set_fail_flush(Some(eio));
+        let err = smol::block_on(core.parity_sync_step(0)).unwrap_err();
+        assert!(
+            matches!(err, ArrayError::Dev(e) if e == eio),
+            "expected preserved fatal flush EIO, got {err:?}"
+        );
+        assert_eq!(core.parity[0].health(), DiskHealth::Failed);
+        assert!(!core.parity_sync.is_active());
+
+        // 2. Bug #2a: `parity_sync_regions` fails with `DevError::Dead` when
+        //    target is already dead at entry (even if regions are non-empty).
+        let sp2 = MemDev::with_align(disk_len, 4096);
+        let sp2_log = smol::block_on(IntentLog::create(MemDev::new(ilen), params.clone())).unwrap();
+        core.replace_parity_disk_at_cursor(0, sp2, sp2_log, 16384)
+            .unwrap();
+        core.fail_disk(DiskRef::Parity(0));
+        let err = smol::block_on(core.parity_sync_regions(&[0])).unwrap_err();
+        assert!(
+            matches!(err, ArrayError::Dev(DevError::Dead)),
+            "dead target at parity_sync_regions entry must fail with Dead, got {err:?}"
+        );
+        assert!(!core.parity_sync.is_active());
+
+        // 3. Bug #2b + Bug #1 external fail mid-flush: `fail_disk` arriving while
+        //    `flush_syncing` is parked (returning `Ok(())`) returns `Err(Dead)`
+        //    and clears the active slot without promoting to `Healthy`.
+        struct FlushGatedDev {
+            inner: MemDev,
+            gate_flush: Rc<Cell<bool>>,
+        }
+        impl BlockDev for FlushGatedDev {
+            fn len_bytes(&self) -> u64 {
+                self.inner.len_bytes()
+            }
+            fn io_align(&self) -> u32 {
+                self.inner.io_align()
+            }
+            async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
+                self.inner.read_at(off, buf).await
+            }
+            async fn write_at(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
+                self.inner.write_at(off, buf).await
+            }
+            async fn flush(&self) -> DevResult<()> {
+                struct Wait(Rc<Cell<bool>>);
+                impl std::future::Future for Wait {
+                    type Output = ();
+                    fn poll(
+                        self: std::pin::Pin<&mut Self>,
+                        _cx: &mut std::task::Context<'_>,
+                    ) -> std::task::Poll<()> {
+                        if self.0.get() {
+                            std::task::Poll::Pending
+                        } else {
+                            std::task::Poll::Ready(())
+                        }
+                    }
+                }
+                Wait(Rc::clone(&self.gate_flush)).await;
+                self.inner.flush().await
+            }
+        }
+        let mk_fg = |len: usize| {
+            let gate = Rc::new(Cell::new(false));
+            (
+                FlushGatedDev {
+                    inner: MemDev::with_align(len, 4096),
+                    gate_flush: Rc::clone(&gate),
+                },
+                gate,
+            )
+        };
+        let layout = ArrayLayout::new(region, 2, 1).unwrap();
+        let (d0, _) = mk_fg(disk_len);
+        let (d1, _) = mk_fg(disk_len);
+        let (p0, p0_gate) = mk_fg(disk_len);
+        let (i0, _) = mk_fg(ilen);
+        let log0 = smol::block_on(IntentLog::create(i0, params.clone())).unwrap();
+        let fg_core = ArrayCore::new(
+            layout,
+            DEFAULT_IO_ALIGN,
+            dense_data(vec![d0, d1]),
+            vec![ParityMemberInit::Syncing {
+                kind: ParityKind::P,
+                dev: p0,
+                intent: log0,
+            }],
+        )
+        .unwrap();
+        fg_core.start_parity_sync_at_cursor(&[(0, 16384)]).unwrap();
+        // Newly-added parity sync refuses `cancel_parity_sync`.
+        assert!(fg_core.cancel_parity_sync().is_none());
+
+        // Park `parity_sync_regions` inside `flush_syncing`, fail parity externally,
+        // release flush with `Ok(())` -> must return `Err(Dead)` and clear slot.
+        p0_gate.set(true);
+        let mut reg_fut = Box::pin(fg_core.parity_sync_regions(&[0]));
+        assert!(poll_once(reg_fut.as_mut()).is_pending());
+        fg_core.fail_disk(DiskRef::Parity(0));
+        p0_gate.set(false);
+        let err = smol::block_on(reg_fut).unwrap_err();
+        assert!(
+            matches!(err, ArrayError::Dev(DevError::Dead)),
+            "mid-flush fail_disk during parity_sync_regions must return Dead, got {err:?}"
+        );
+        assert!(!fg_core.parity_sync.is_active());
+
+        // Also verify mid-flush `fail_disk` during `try_promote_finished_parities`
+        // never promotes to `Healthy` and returns `Err(Dead)`.
+        let (p0_rep, rep_gate) = mk_fg(disk_len);
+        let (i0_rep, _) = mk_fg(ilen);
+        let log_rep = smol::block_on(IntentLog::create(i0_rep, params)).unwrap();
+        fg_core
+            .replace_parity_disk_at_cursor(0, p0_rep, log_rep, disk_len as u64)
+            .unwrap();
+        rep_gate.set(true);
+        let mut prom_fut = Box::pin(fg_core.parity_sync_step(0));
+        assert!(poll_once(prom_fut.as_mut()).is_pending());
+        fg_core.fail_disk(DiskRef::Parity(0));
+        rep_gate.set(false);
+        let err = smol::block_on(prom_fut).unwrap_err();
+        assert!(
+            matches!(err, ArrayError::Dev(DevError::Dead)),
+            "mid-flush fail_disk during promotion must return Dead, got {err:?}"
+        );
+        assert_eq!(fg_core.parity[0].health(), DiskHealth::Failed);
+        assert!(!fg_core.parity_sync.is_active());
     }
 }

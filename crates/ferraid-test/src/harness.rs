@@ -495,9 +495,14 @@ pub fn wait_devices_gone(dev_ids: &[i32], timeout: Duration) {
     }
 }
 
-/// Poll status until member `disk` is `Healthy` again AND the active `Rebuild`
-/// op has retired (so `last_job(OpKind::Rebuild)` is already populated).
+/// Poll status until member `disk` is `Healthy` again AND the active rebuild
+/// (`OpKind::Rebuild` for data disks, `OpKind::SyncParity` for parity disks)
+/// has retired (so `last_job(expected_op)` is already populated).
 pub fn wait_rebuild_done(handle: &ArrayHandle, disk: DiskRef, timeout: Duration) -> Result<()> {
+    let expected_op = match disk {
+        DiskRef::Data(_) => OpKind::Rebuild,
+        DiskRef::Parity(_) => OpKind::SyncParity,
+    };
     let deadline = Instant::now() + timeout;
     loop {
         let snap = handle.status().context("status during rebuild")?;
@@ -506,35 +511,36 @@ pub fn wait_rebuild_done(handle: &ArrayHandle, disk: DiskRef, timeout: Duration)
             .iter()
             .find(|m| m.dref == disk)
             .map(|m| m.health);
-        if health == Some(DiskHealth::Healthy) && snap.op(OpKind::Rebuild).is_none() {
+        if health == Some(DiskHealth::Healthy) && snap.op(expected_op).is_none() {
             return Ok(());
         }
         ensure!(
             Instant::now() < deadline,
-            "rebuild of {disk:?} did not finish within {timeout:?} (health={health:?}, rebuild={:?})",
-            snap.op(OpKind::Rebuild)
+            "{expected_op:?} of {disk:?} did not finish within {timeout:?} (health={health:?}, op={:?})",
+            snap.op(expected_op)
         );
         std::thread::sleep(Duration::from_millis(100));
     }
 }
 
-/// Poll daemon RPC status until no `Rebuild` op is active and
-/// `last_job(OpKind::Rebuild)` is populated, returning that [`ferraid_proto::status::CompletedJob`].
-pub fn wait_rpc_rebuild_done(
+/// Poll daemon RPC status until no `op` is active and `last_job(op)` is
+/// populated, returning that [`ferraid_proto::status::CompletedJob`].
+pub fn wait_rpc_op_done(
     sock: &Path,
+    op: OpKind,
     timeout: Duration,
 ) -> Result<ferraid_proto::status::CompletedJob> {
     let deadline = Instant::now() + timeout;
     loop {
-        let st = rpc_status(sock).context("status during RPC rebuild")?;
-        if st.status.op(OpKind::Rebuild).is_none()
-            && let Some(last) = st.status.last_job(OpKind::Rebuild)
+        let st = rpc_status(sock).context("status during RPC op")?;
+        if st.status.op(op).is_none()
+            && let Some(last) = st.status.last_job(op)
         {
             return Ok(last.clone());
         }
         ensure!(
             Instant::now() < deadline,
-            "RPC rebuild did not finish within {timeout:?}"
+            "RPC {op:?} did not finish within {timeout:?}"
         );
         std::thread::sleep(Duration::from_millis(50));
     }

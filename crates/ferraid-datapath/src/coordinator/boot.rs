@@ -1587,7 +1587,7 @@ fn resolve_boot_checkpoints_loaded(
                 }
                 if matches!(
                     updated.task_kind,
-                    TaskKind::RebuildParity | TaskKind::SyncParity
+                    TaskKind::ReplaceParity | TaskKind::SyncParity
                 ) && updated.parity_epoch != old_m.parity_epoch()
                 {
                     updated.parity_epoch = old_m.parity_epoch();
@@ -1600,7 +1600,7 @@ fn resolve_boot_checkpoints_loaded(
             retained_entries.push(updated);
 
             match entry.task_kind {
-                TaskKind::RebuildData | TaskKind::RebuildParity => {
+                TaskKind::RebuildData | TaskKind::ReplaceParity => {
                     if resume_rebuild.is_some() {
                         continue;
                     }

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 pub enum OpKind {
     /// Boot-time dirty-region parity resync (fresh pool, crash, or post-remove).
     Resync,
-    /// Refilling a replaced/reattached failed member from the survivors.
+    /// Refilling a replaced/reattached failed data disk from the survivors.
     Rebuild,
     /// Codeword-consistency sweep (rewrites parity from data on mismatch).
     Scrub,
@@ -25,7 +25,8 @@ pub enum OpKind {
     /// Online background zeroing of newly added `Clearing` data disk(s) and
     /// any expanded parity tail.
     Clear,
-    /// Online single-pass parity sync for newly added `Syncing` parity disk(s).
+    /// Online single-pass parity sync for replaced or newly added `Syncing`
+    /// parity disk(s).
     SyncParity,
 }
 
@@ -70,16 +71,16 @@ impl OpKind {
         }
     }
 
-    /// Short human-readable UI phrase (`"resync dirty parity"`, `"sync new parity"`, ...).
+    /// Short human-readable UI phrase (`"resync dirty parity"`, `"sync parity"`, ...).
     pub const fn label(&self) -> &'static str {
         match self {
             OpKind::Resync => "resync dirty parity",
-            OpKind::Rebuild => "rebuild failed disk",
+            OpKind::Rebuild => "rebuild data disk",
             OpKind::Scrub => "scrub parity",
             OpKind::Verify => "verify parity",
             OpKind::IdleClear => "settle intent log",
             OpKind::Clear => "clear new disk",
-            OpKind::SyncParity => "sync new parity",
+            OpKind::SyncParity => "sync parity",
         }
     }
 }
