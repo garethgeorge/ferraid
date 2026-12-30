@@ -1,5 +1,5 @@
 //! Per-region write-generation, dwell-timestamp, unsettled-parity tracker, and
-//! per-region [`RegionClearGate`] decoupling `clear_idle` from `RangeLockTable`.
+//! per-region [`IdleClearGate`] decoupling `clear_idle` from `RangeLockTable`.
 //!
 //! Encapsulates the invariants that previously spanned separate fields on
 //! `ArrayCore`:
@@ -10,7 +10,7 @@
 //!   `clear_idle` and `set_clean_shutdown` until recovery clears them.
 //! - `unsettled` is stored as a dense [`Bitset`] that grows automatically if a
 //!   replacement parity intent log covers more regions than at boot.
-//! - [`RegionClearGate`] serializes `clear_idle`'s per-region intent-log clear
+//! - [`IdleClearGate`] serializes `clear_idle`'s per-region intent-log clear
 //!   against guest writes touching that region without taking full-region
 //!   stripe locks in `RangeLockTable`: writers wait while `clearing[r]` is set
 //!   and hold an RAII `in_flight_writes[r]` count across `mark_regions_dirty`,
@@ -162,7 +162,7 @@ struct ClearWaiter {
     waker: Waker,
 }
 
-struct RegionClearGateState {
+struct IdleClearGateState {
     /// Active in-flight guest write counts per region (`(region, count)`,
     /// invariant `count > 0`, unique regions). Pre-allocated flat storage so
     /// the write hot path performs zero heap allocations regardless of total
@@ -175,7 +175,7 @@ struct RegionClearGateState {
     next_id: u64,
 }
 
-impl RegionClearGateState {
+impl IdleClearGateState {
     fn new() -> Self {
         Self {
             in_flight_writes: Vec::with_capacity(16),
@@ -263,16 +263,16 @@ impl RegionClearGateState {
 /// - `clear_idle` skips busy regions (`Self::is_busy`) in the candidate pass
 ///   and calls [`Self::try_begin_clear`] synchronously after re-checking all
 ///   post-flush invariants, holding `clearing[r] = true` across
-///   `clear_idle_region_on_parity` via an RAII [`RegionClearGuard`] that wakes
+///   `clear_idle_region_on_parity` via an RAII [`IdleClearGuard`] that wakes
 ///   unblocked writers strictly after releasing the `RefCell` borrow.
-pub(super) struct RegionClearGate {
-    state: RefCell<RegionClearGateState>,
+pub(super) struct IdleClearGate {
+    state: RefCell<IdleClearGateState>,
 }
 
-impl RegionClearGate {
+impl IdleClearGate {
     pub(super) fn new() -> Self {
         Self {
-            state: RefCell::new(RegionClearGateState::new()),
+            state: RefCell::new(IdleClearGateState::new()),
         }
     }
 
@@ -296,14 +296,14 @@ impl RegionClearGate {
 
     /// Synchronously enter the clearing phase for `region` iff
     /// `in_flight_writes[region] == 0 && !clearing[region]`.
-    pub(super) fn try_begin_clear(&self, region: u64) -> Option<RegionClearGuard<'_>> {
+    pub(super) fn try_begin_clear(&self, region: u64) -> Option<IdleClearGuard<'_>> {
         let mut state = self.state.borrow_mut();
         if state.is_busy(region) {
             return None;
         }
         let inserted = state.clearing.insert(region);
         debug_assert!(inserted);
-        Some(RegionClearGuard { gate: self, region })
+        Some(IdleClearGuard { gate: self, region })
     }
 
     #[cfg(test)]
@@ -323,7 +323,7 @@ impl RegionClearGate {
 }
 
 pub(super) struct RegionWriteEnter<'a> {
-    gate: &'a RegionClearGate,
+    gate: &'a IdleClearGate,
     regions: Range<u64>,
     waiter_id: Option<u64>,
 }
@@ -374,7 +374,7 @@ impl Drop for RegionWriteEnter<'_> {
 
 /// RAII hold decrementing `in_flight_writes[r]` for all `r` in `regions` on drop.
 pub(super) struct RegionWriteGuard<'a> {
-    gate: &'a RegionClearGate,
+    gate: &'a IdleClearGate,
     regions: Range<u64>,
 }
 
@@ -389,12 +389,12 @@ impl Drop for RegionWriteGuard<'_> {
 
 /// RAII hold clearing `clearing[region]` on drop and waking any unblocked
 /// writers strictly after releasing the `RefCell` borrow.
-pub(super) struct RegionClearGuard<'a> {
-    gate: &'a RegionClearGate,
+pub(super) struct IdleClearGuard<'a> {
+    gate: &'a IdleClearGate,
     region: u64,
 }
 
-impl Drop for RegionClearGuard<'_> {
+impl Drop for IdleClearGuard<'_> {
     fn drop(&mut self) {
         let to_wake = {
             let mut state = self.gate.state.borrow_mut();
@@ -421,8 +421,8 @@ mod tests {
     use crate::sync::test_helpers::{WakeCb, counting_waker, set_slot_callbacks, slot_waker};
 
     #[test]
-    fn region_clear_gate_serializes_clear_and_writes_cancel_safe_and_reentrant_safe() {
-        let gate = RegionClearGate::new();
+    fn idle_clear_gate_serializes_clear_and_writes_cancel_safe_and_reentrant_safe() {
+        let gate = IdleClearGate::new();
 
         // 1. Concurrent writes to the same region increment/decrement in_flight_writes
         //    and cause `try_begin_clear` to skip the region.
@@ -496,8 +496,8 @@ mod tests {
         assert_eq!(gate.in_flight_count(1), 0);
         assert_eq!(gate.in_flight_count(2), 0);
 
-        // 3. Re-entrant waker inside RegionClearGuard::drop acquires without RefCell panic.
-        let gate: &'static RegionClearGate = Box::leak(Box::new(RegionClearGate::new()));
+        // 3. Re-entrant waker inside IdleClearGuard::drop acquires without RefCell panic.
+        let gate: &'static IdleClearGate = Box::leak(Box::new(IdleClearGate::new()));
         let gc = gate.try_begin_clear(5).expect("begin clear 5");
         let mut wf = Box::pin(gate.enter_write(5..6));
         let ws = slot_waker(0);

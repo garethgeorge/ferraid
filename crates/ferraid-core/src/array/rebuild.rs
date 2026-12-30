@@ -9,16 +9,15 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::blockdev::{AlignedBuf, BlockDev, DevError, DevResult};
+use crate::blockdev::{BlockDev, DevError, DevResult};
 use crate::disk_ref::DiskRef;
 use crate::intent::IntentLog;
 use crate::layout::{SWEEP_CHUNK_BYTES, align_up};
 use crate::parity::MAX_PARITY;
-use crate::sync::join::join_opt_array;
 
 use super::status::{OpKind, OpUnit, Progress};
-use super::sweep::{SweepStepGuard, SweepToken};
-use super::{ArrayCore, ArrayError, DiskHealth, ReconstructNeed};
+use super::sweep::{MemberCodewordBufs, SweepStepGuard, SweepToken};
+use super::{ArrayCore, ArrayError, DiskHealth, ReconstructNeed, join_parity_opt};
 
 /// Progress + counters of a rebuild or parity sync, returned by every
 /// [`ArrayCore::rebuild_step`] and snapshottable in flight via
@@ -33,31 +32,6 @@ pub struct RebuildReport {
     /// gather retries, plus any concurrent guest IO — during a rebuild
     /// nearly all reads serve it or reconstruct around the same failure).
     pub read_errors: u64,
-}
-
-/// Reusable `N + P` sweep buffers retained inside `ArrayCore::rebuild` across
-/// `rebuild_step` calls (released on completion, cancellation, or spare failure)
-/// so rebuild reconstruction neither allocates per chunk nor contends with
-/// live guest RMW writes in `ArrayCore::scratch`.
-pub(super) struct RebuildBufs {
-    members: Vec<AlignedBuf>,
-    reconstructed: Vec<bool>,
-}
-
-impl RebuildBufs {
-    fn new(total_members: usize, buf_len: usize) -> Self {
-        Self {
-            members: (0..total_members)
-                .map(|_| AlignedBuf::new(buf_len))
-                .collect(),
-            reconstructed: vec![false; total_members],
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn buf_ptrs(&self) -> Vec<*const u8> {
-        self.members.iter().map(AlignedBuf::as_ptr).collect()
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -228,16 +202,12 @@ impl<D: BlockDev> ArrayCore<D> {
         if new_dev.len_bytes() < total {
             return Err(ArrayError::Geometry("replacement device too small"));
         }
-        if start_bytes > total {
-            return Err(ArrayError::Geometry(
-                "rebuild start_bytes exceeds total bytes",
-            ));
-        }
-        if start_bytes < total && !start_bytes.is_multiple_of(u64::from(self.io_align)) {
-            return Err(ArrayError::Geometry(
-                "rebuild start_bytes is not aligned to array io_align",
-            ));
-        }
+        self.validate_aligned_cursor(
+            start_bytes,
+            total,
+            "rebuild start_bytes exceeds total bytes",
+            "rebuild start_bytes is not aligned to array io_align",
+        )?;
         // Validate intent geometry BEFORE mutating any disk state so the
         // algebraic state transition below is atomic.
         let parity_swap = match (disk, new_intent) {
@@ -275,8 +245,9 @@ impl<D: BlockDev> ArrayCore<D> {
         let mut retired = self.retired_stats.get();
         retired.add_disk(&evicted_metrics);
         self.retired_stats.set(retired);
-        let bufs = (start_bytes < total)
-            .then(|| RebuildBufs::new(self.data.len() + self.parity.len(), self.sweep_buf_len()));
+        let bufs = (start_bytes < total).then(|| {
+            MemberCodewordBufs::new(self.data.len() + self.parity.len(), self.sweep_buf_len())
+        });
         self.rebuild.install(
             RebuildState {
                 report: RebuildReport {
@@ -333,24 +304,21 @@ impl<D: BlockDev> ArrayCore<D> {
             if self.parity[j].health() != DiskHealth::Syncing {
                 return Err(ArrayError::Geometry("parity sync target is not syncing"));
             }
-            if start_bytes > total {
-                return Err(ArrayError::Geometry(
-                    "rebuild start_bytes exceeds total bytes",
-                ));
-            }
-            if start_bytes < total && !start_bytes.is_multiple_of(u64::from(self.io_align)) {
-                return Err(ArrayError::Geometry(
-                    "rebuild start_bytes is not aligned to array io_align",
-                ));
-            }
+            self.validate_aligned_cursor(
+                start_bytes,
+                total,
+                "rebuild start_bytes exceeds total bytes",
+                "rebuild start_bytes is not aligned to array io_align",
+            )?;
             active_mask |= bit;
             cursors[j] = start_bytes;
         }
 
         let min_cursor = min_active_cursor(active_mask, &cursors, self.parity.len(), total);
         let rep_target = DiskRef::Parity(targets[0].0 as u32);
-        let bufs = (min_cursor < total)
-            .then(|| RebuildBufs::new(self.data.len() + self.parity.len(), self.sweep_buf_len()));
+        let bufs = (min_cursor < total).then(|| {
+            MemberCodewordBufs::new(self.data.len() + self.parity.len(), self.sweep_buf_len())
+        });
         self.rebuild.install(
             RebuildState {
                 report: RebuildReport {
@@ -404,13 +372,14 @@ impl<D: BlockDev> ArrayCore<D> {
     /// updates parity metrics and self-marks fatally-failed parities as
     /// `Failed`).
     pub async fn flush_rebuilding_parities(&self) -> [Option<DevResult<()>>; MAX_PARITY] {
-        let mut futs = [const { None }; MAX_PARITY];
-        for (j, p) in self.parity.iter().enumerate() {
-            if matches!(p.health(), DiskHealth::Rebuilding | DiskHealth::Syncing) {
-                futs[j] = Some(p.flush_rebuilding());
-            }
-        }
-        join_opt_array(futs).await
+        join_parity_opt(self.parity.len(), |j| {
+            matches!(
+                self.parity[j].health(),
+                DiskHealth::Rebuilding | DiskHealth::Syncing
+            )
+            .then(|| self.parity[j].flush_rebuilding())
+        })
+        .await
     }
 
     /// Live snapshot of the in-flight rebuild, if one is running (equal to
@@ -445,7 +414,7 @@ impl<D: BlockDev> ArrayCore<D> {
     /// Detach an active `RebuildMode::ParitySync` sweep without reverting any
     /// surviving syncing parity out of `ParitySlotState::Syncing`.
     ///
-    /// Frees `RebuildBufs` and clears `self.rebuild` so subsequent operations
+    /// Frees `MemberCodewordBufs` and clears `self.rebuild` so subsequent operations
     /// (e.g. online `replace_disk_at_cursor` for a failed data disk) are not
     /// blocked after a transient `SyncParity` error, while keeping healthy
     /// syncing parities in `Syncing` so they keep receiving live delta
@@ -476,13 +445,13 @@ impl<D: BlockDev> ArrayCore<D> {
     #[allow(clippy::too_many_arguments)]
     async fn rebuild_one_chunk(
         &self,
-        tok: SweepToken<'_, RebuildState, RebuildBufs>,
+        tok: SweepToken<'_, RebuildState, MemberCodewordBufs>,
         target_ref: DiskRef,
         target_idx: usize,
         off: u64,
         rec_span: usize,
         write_len: usize,
-        bufs: &mut RebuildBufs,
+        bufs: &mut MemberCodewordBufs,
     ) -> Result<(), ArrayError> {
         let target = self.member_mut(target_ref);
         let _guard = self
@@ -537,14 +506,14 @@ impl<D: BlockDev> ArrayCore<D> {
     #[allow(clippy::too_many_arguments)]
     async fn sync_parity_one_chunk(
         &self,
-        tok: SweepToken<'_, RebuildState, RebuildBufs>,
+        tok: SweepToken<'_, RebuildState, MemberCodewordBufs>,
         off: u64,
         rec_span: usize,
         chunk_mask: u8,
         active_mask: &mut u8,
         cursors: &mut [u64; MAX_PARITY],
         advance_cursors: bool,
-        bufs: &mut RebuildBufs,
+        bufs: &mut MemberCodewordBufs,
     ) -> Result<(), ArrayError> {
         let n = self.data.len();
         let _guard = self
@@ -610,20 +579,11 @@ impl<D: BlockDev> ArrayCore<D> {
             return Ok(());
         }
 
-        let results = {
-            let mut futs = [const { None }; MAX_PARITY];
-            for (j, (dst, buf)) in futs
-                .iter_mut()
-                .zip(bufs.members[n..].iter())
-                .enumerate()
-                .take(self.parity.len())
-            {
-                if (write_mask & (1u8 << j)) != 0 {
-                    *dst = Some(self.parity[j].write_rebuilding(off, buf));
-                }
-            }
-            join_opt_array(futs).await
-        };
+        let results = join_parity_opt(self.parity.len(), |j| {
+            ((write_mask & (1u8 << j)) != 0)
+                .then(|| self.parity[j].write_rebuilding(off, &bufs.members[n + j]))
+        })
+        .await;
         tok.ensure_current()?;
 
         let (first_transient, last_fatal) =
@@ -645,7 +605,7 @@ impl<D: BlockDev> ArrayCore<D> {
     /// slot whose cursor has reached `total` (`parity_cover`).
     async fn try_promote_finished_parities(
         &self,
-        step: &mut SweepStepGuard<'_, RebuildState, RebuildBufs>,
+        step: &mut SweepStepGuard<'_, RebuildState, MemberCodewordBufs>,
         active_mask: &mut u8,
         cursors: &[u64; MAX_PARITY],
         any_promoted: &mut bool,
@@ -669,15 +629,10 @@ impl<D: BlockDev> ArrayCore<D> {
             return Ok(());
         }
 
-        let results = {
-            let mut futs = [const { None }; MAX_PARITY];
-            for (j, dst) in futs.iter_mut().enumerate().take(self.parity.len()) {
-                if (ready_mask & (1u8 << j)) != 0 {
-                    *dst = Some(self.parity[j].flush_rebuilding());
-                }
-            }
-            join_opt_array(futs).await
-        };
+        let results = join_parity_opt(self.parity.len(), |j| {
+            ((ready_mask & (1u8 << j)) != 0).then(|| self.parity[j].flush_rebuilding())
+        })
+        .await;
         step.ensure_current()?;
 
         let mut promoted_mask = 0u8;
@@ -721,7 +676,10 @@ impl<D: BlockDev> ArrayCore<D> {
     /// If `step` is STILL the active rebuild generation and all targets left
     /// `Rebuilding` (spare died or admin failed it), clear the dead rebuild
     /// state. Dead slots already drop handles by construction.
-    fn cleanup_dead_rebuild(&self, step: &mut SweepStepGuard<'_, RebuildState, RebuildBufs>) {
+    fn cleanup_dead_rebuild(
+        &self,
+        step: &mut SweepStepGuard<'_, RebuildState, MemberCodewordBufs>,
+    ) {
         if !step.is_current() {
             return;
         }
@@ -753,7 +711,12 @@ impl<D: BlockDev> ArrayCore<D> {
                 ArrayError::Geometry("no rebuild in progress"),
                 |st| (st.report, st.mode, st.read_errors_base),
                 |st, _| max_bytes > 0 && st.report.progress.cursor < st.report.progress.total,
-                || RebuildBufs::new(self.data.len() + self.parity.len(), self.sweep_buf_len()),
+                || {
+                    MemberCodewordBufs::new(
+                        self.data.len() + self.parity.len(),
+                        self.sweep_buf_len(),
+                    )
+                },
             )
             .await?;
         let res = match mode {
@@ -792,7 +755,7 @@ impl<D: BlockDev> ArrayCore<D> {
 
     async fn rebuild_single_step_inner(
         &self,
-        step: &mut SweepStepGuard<'_, RebuildState, RebuildBufs>,
+        step: &mut SweepStepGuard<'_, RebuildState, MemberCodewordBufs>,
         mut report: RebuildReport,
         target_ref: DiskRef,
         read_errors_base: u64,
@@ -852,7 +815,7 @@ impl<D: BlockDev> ArrayCore<D> {
     #[allow(clippy::too_many_arguments)]
     async fn rebuild_parity_sync_step_inner(
         &self,
-        step: &mut SweepStepGuard<'_, RebuildState, RebuildBufs>,
+        step: &mut SweepStepGuard<'_, RebuildState, MemberCodewordBufs>,
         mut report: RebuildReport,
         mut active_mask: u8,
         mut cursors: [u64; MAX_PARITY],
@@ -980,7 +943,12 @@ impl<D: BlockDev> ArrayCore<D> {
                 ArrayError::Geometry("no rebuild in progress"),
                 |st| st.mode,
                 |_, _| !regions.is_empty(),
-                || RebuildBufs::new(self.data.len() + self.parity.len(), self.sweep_buf_len()),
+                || {
+                    MemberCodewordBufs::new(
+                        self.data.len() + self.parity.len(),
+                        self.sweep_buf_len(),
+                    )
+                },
             )
             .await?;
         if regions.is_empty() {
@@ -1008,7 +976,7 @@ impl<D: BlockDev> ArrayCore<D> {
 
     async fn rebuild_single_regions_inner(
         &self,
-        step: &mut SweepStepGuard<'_, RebuildState, RebuildBufs>,
+        step: &mut SweepStepGuard<'_, RebuildState, MemberCodewordBufs>,
         target_ref: DiskRef,
         regions: &[u64],
     ) -> Result<(), ArrayError> {
@@ -1060,7 +1028,7 @@ impl<D: BlockDev> ArrayCore<D> {
 
     async fn rebuild_parity_sync_regions_inner(
         &self,
-        step: &mut SweepStepGuard<'_, RebuildState, RebuildBufs>,
+        step: &mut SweepStepGuard<'_, RebuildState, MemberCodewordBufs>,
         mut active_mask: u8,
         mut cursors: [u64; MAX_PARITY],
         regions: &[u64],
@@ -1139,16 +1107,11 @@ impl<D: BlockDev> ArrayCore<D> {
         }
 
         // Flush every surviving active syncing parity concurrently.
-        let results = {
-            let mut futs = [const { None }; MAX_PARITY];
-            for (j, dst) in futs.iter_mut().enumerate().take(self.parity.len()) {
-                if (active_mask & (1u8 << j)) != 0 && self.parity[j].health() == DiskHealth::Syncing
-                {
-                    *dst = Some(self.parity[j].flush_rebuilding());
-                }
-            }
-            join_opt_array(futs).await
-        };
+        let results = join_parity_opt(self.parity.len(), |j| {
+            ((active_mask & (1u8 << j)) != 0 && self.parity[j].health() == DiskHealth::Syncing)
+                .then(|| self.parity[j].flush_rebuilding())
+        })
+        .await;
         step.ensure_current()?;
 
         let (first_transient, last_fatal) =

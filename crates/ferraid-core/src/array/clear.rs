@@ -9,7 +9,7 @@
 //!   `align_up(max(non-Clearing, non-ClearingFailed data lengths), io_align)`.
 //! - Expanded parity tail `[existing_cover..target_cover)` is zeroed once across
 //!   `writable_parity()` along a shared monotonic `parity_tail_cursor` (under
-//!   `RegionClearGate -> RangeLockTable -> IntentLog::mark_dirty`, flushing
+//!   `IdleClearGate -> RangeLockTable -> IntentLog::mark_dirty`, flushing
 //!   parity before promoting any disk whose `align_up(len, io_align) > existing_cover`).
 //! - Each clearing disk promotes `Clearing -> Healthy` individually as soon as
 //!   its own payload (flushed) AND required parity tail up to
@@ -28,6 +28,7 @@ use crate::layout::{align_down, align_up};
 use crate::sync::join::join_opt_array;
 
 use super::status::{OpKind, OpUnit, Progress};
+use super::sweep::SweepToken;
 use super::{ArrayCore, ArrayError, DATA_IO_BATCH, DiskHealth, WriteStampGuard};
 
 /// Phase of an online data-disk clearing task.
@@ -158,6 +159,13 @@ pub(super) struct ClearState {
 }
 
 impl ClearState {
+    fn copy_from(&mut self, other: &Self) {
+        self.existing_cover = other.existing_cover;
+        self.parity_tail_cursor = other.parity_tail_cursor;
+        self.parity_tail_flushed_cursor = other.parity_tail_flushed_cursor;
+        self.targets.clone_from(&other.targets);
+    }
+
     fn active_count(&self) -> usize {
         self.targets
             .iter()
@@ -296,30 +304,22 @@ impl<D: BlockDev> ArrayCore<D> {
             let tail_end = align_up(len, align);
             let (phase, payload_cursor) = match t.phase {
                 ClearPhase::Payload => {
-                    if t.cursor_bytes > len {
-                        return Err(ArrayError::Geometry(
-                            "clear payload cursor exceeds disk length",
-                        ));
-                    }
-                    if t.cursor_bytes < len && !t.cursor_bytes.is_multiple_of(align) {
-                        return Err(ArrayError::Geometry(
-                            "clear payload cursor is not aligned to array io_align",
-                        ));
-                    }
+                    self.validate_aligned_cursor(
+                        t.cursor_bytes,
+                        len,
+                        "clear payload cursor exceeds disk length",
+                        "clear payload cursor is not aligned to array io_align",
+                    )?;
                     (ClearPhase::Payload, t.cursor_bytes)
                 }
                 ClearPhase::ParityTail => {
                     let eff_end = tail_end.max(existing_cover);
-                    if t.cursor_bytes > eff_end {
-                        return Err(ArrayError::Geometry(
-                            "clear parity-tail cursor exceeds target cover",
-                        ));
-                    }
-                    if t.cursor_bytes < eff_end && !t.cursor_bytes.is_multiple_of(align) {
-                        return Err(ArrayError::Geometry(
-                            "clear parity-tail cursor is not aligned to array io_align",
-                        ));
-                    }
+                    self.validate_aligned_cursor(
+                        t.cursor_bytes,
+                        eff_end,
+                        "clear parity-tail cursor exceeds target cover",
+                        "clear parity-tail cursor is not aligned to array io_align",
+                    )?;
                     let clamped = t.cursor_bytes.max(existing_cover);
                     if tail_end > existing_cover {
                         min_tail_resume = Some(match min_tail_resume {
@@ -356,38 +356,48 @@ impl<D: BlockDev> ArrayCore<D> {
     }
 
     /// Reconcile any active target whose slot already left `Clearing` outside
-    /// `clear_step`.
-    fn sync_clear_target_health(&self, st: &mut ClearState) {
+    /// `clear_step`, returning `true` if any target's status changed.
+    fn sync_clear_target_health(&self, st: &mut ClearState) -> bool {
+        let mut changed = false;
         for t in &mut st.targets {
             if t.status != ClearTargetStatus::Active {
                 continue;
             }
             match self.data[t.data_idx].health() {
                 DiskHealth::Clearing => {}
-                DiskHealth::Healthy => t.status = ClearTargetStatus::Promoted,
-                DiskHealth::ClearingFailed | DiskHealth::Failed | DiskHealth::Absent => {
-                    t.status = ClearTargetStatus::Failed;
+                DiskHealth::Healthy => {
+                    t.status = ClearTargetStatus::Promoted;
+                    changed = true;
                 }
-                DiskHealth::Rebuilding | DiskHealth::Syncing => {
-                    t.status = ClearTargetStatus::Failed
+                DiskHealth::ClearingFailed
+                | DiskHealth::Failed
+                | DiskHealth::Absent
+                | DiskHealth::Rebuilding
+                | DiskHealth::Syncing => {
+                    t.status = ClearTargetStatus::Failed;
+                    changed = true;
                 }
             }
         }
+        changed
     }
 
     /// Flush every active `Payload` clearing disk that has reached its EOF
     /// (`payload_cursor >= len`), promoting disks that need no further parity
     /// tail and transitioning larger disks into `ClearPhase::ParityTail`.
     ///
-    /// Returns `(any_state_edge, first_transient, last_fatal)` where
-    /// `any_state_edge` is `true` if any disk promoted or entered `ParityTail`
-    /// (signaling `clear_step` to return so the coordinator can immediately
-    /// write the mandatory `Payload -> ParityTail` checkpoint or commit
-    /// `Clearing -> Ok` + late-attach).
+    /// Persists updated state, records any fatal flush error in `last_fatal`,
+    /// propagates the first transient error (if any), and returns `Ok(true)` if
+    /// any disk promoted or entered `ParityTail` (signaling `clear_step` to
+    /// yield immediately so `ClearJob` can write the mandatory
+    /// `Payload -> ParityTail` checkpoint or commit `Clearing -> Ok` +
+    /// late-attach).
     async fn flush_finished_clearing_payloads(
         &self,
+        tok: SweepToken<'_, ClearState, ClearBufs>,
         st: &mut ClearState,
-    ) -> (bool, Option<DevError>, Option<DevError>) {
+        last_fatal: &mut Option<DevError>,
+    ) -> Result<bool, ArrayError> {
         let ready_indices: Vec<usize> = st
             .targets
             .iter()
@@ -400,12 +410,11 @@ impl<D: BlockDev> ArrayCore<D> {
             .map(|(i, _)| i)
             .collect();
         if ready_indices.is_empty() {
-            return (false, None, None);
+            return Ok(false);
         }
 
         let mut any_edge = false;
         let mut first_transient: Option<DevError> = None;
-        let mut last_fatal: Option<DevError> = None;
 
         for batch in ready_indices.chunks(DATA_IO_BATCH) {
             let mut futs = [const { None }; DATA_IO_BATCH];
@@ -435,7 +444,7 @@ impl<D: BlockDev> ArrayCore<D> {
                     }
                     Err(e) if e.is_fatal() => {
                         t.status = ClearTargetStatus::Failed;
-                        last_fatal = Some(e);
+                        *last_fatal = Some(e);
                     }
                     Err(e) => {
                         first_transient.get_or_insert(e);
@@ -443,7 +452,190 @@ impl<D: BlockDev> ArrayCore<D> {
                 }
             }
         }
-        (any_edge, first_transient, last_fatal)
+        tok.update_state(|s| s.copy_from(st))?;
+        if let Some(e) = first_transient {
+            return Err(e.into());
+        }
+        Ok(any_edge)
+    }
+
+    /// Flush writable parity (when unflushed writes exist) and promote every
+    /// active `ParityTail` clearing disk whose required tail extent is now
+    /// covered by `parity_tail_cursor`.
+    ///
+    /// Returns `Ok(true)` if any disk promoted (signaling `clear_step` to yield
+    /// immediately so the coordinator commits `Clearing -> Ok` + late-attach).
+    async fn flush_and_promote_finished_tails(
+        &self,
+        tok: SweepToken<'_, ClearState, ClearBufs>,
+        st: &mut ClearState,
+    ) -> Result<bool, ArrayError> {
+        let any_tail_ready = st.targets.iter().any(|t| {
+            t.status == ClearTargetStatus::Active
+                && t.phase == ClearPhase::ParityTail
+                && st.parity_tail_cursor >= t.tail_end
+        });
+        if !any_tail_ready {
+            return Ok(false);
+        }
+        if st.parity_tail_flushed_cursor < st.parity_tail_cursor {
+            let _proof = self.flush_writable_parity().await?;
+            tok.ensure_current()?;
+            st.parity_tail_flushed_cursor = st.parity_tail_cursor;
+        }
+        let mut promoted_any = false;
+        for t in &mut st.targets {
+            if t.status == ClearTargetStatus::Active
+                && t.phase == ClearPhase::ParityTail
+                && st.parity_tail_flushed_cursor >= t.tail_end
+            {
+                if self.data[t.data_idx].promote_clearing_to_healthy() {
+                    t.status = ClearTargetStatus::Promoted;
+                    promoted_any = true;
+                } else {
+                    t.status = ClearTargetStatus::Failed;
+                }
+            }
+        }
+        tok.update_state(|s| s.copy_from(st))?;
+        Ok(promoted_any)
+    }
+
+    /// Advance the shared monotonic `parity_tail_cursor` by one chunk toward
+    /// `target_tail_end` under `IdleClearGate -> RangeLockTable -> mark_dirty`,
+    /// then flush and promote any `ParityTail` disk whose tail is covered.
+    ///
+    /// Returns `Ok(true)` if `clear_step` should break immediately (a disk
+    /// promoted or no active disks remain).
+    async fn step_clear_parity_tail(
+        &self,
+        tok: SweepToken<'_, ClearState, ClearBufs>,
+        st: &mut ClearState,
+        bufs: &mut ClearBufs,
+        target_tail_end: u64,
+        remaining: &mut u64,
+    ) -> Result<bool, ArrayError> {
+        if st.parity_tail_cursor < target_tail_end {
+            let off = st.parity_tail_cursor;
+            let span = self.clamp_step_span(target_tail_end - off, *remaining);
+            let end = off + span as u64;
+            bufs.zeros.set_len(span);
+            let regions = self.layout.region_index(off)..self.layout.region_index(end - 1) + 1;
+
+            let _write_gate = self.idle_clear_gate.enter_write(regions.clone()).await;
+            let _guard = self.locks.lock(self.lock_range(off, end)).await;
+            tok.ensure_current()?;
+            self.mark_regions_dirty(regions.clone()).await?;
+            self.stamp_regions(regions.clone());
+            let _stamp_guard = WriteStampGuard {
+                core: self,
+                regions,
+            };
+            self.join_writable_parity(|_, p| p.write(off, &bufs.zeros))
+                .await?;
+
+            st.parity_tail_cursor = end;
+            *remaining = remaining.saturating_sub(span as u64);
+            tok.update_state(|s| s.copy_from(st))?;
+        }
+
+        let promoted_any = self.flush_and_promote_finished_tails(tok, st).await?;
+        Ok(promoted_any || st.active_count() == 0)
+    }
+
+    /// Advance all active `Payload` clearing disks by one shared zero-buffer
+    /// wave (zero stripe locks), then flush any disk that reached EOF.
+    ///
+    /// Returns `Ok(true)` if `clear_step` should break immediately (no payload
+    /// work left, a disk promoted or entered `ParityTail`, or no active disks
+    /// remain).
+    async fn step_clear_payload_wave(
+        &self,
+        tok: SweepToken<'_, ClearState, ClearBufs>,
+        st: &mut ClearState,
+        bufs: &mut ClearBufs,
+        remaining: &mut u64,
+        last_fatal: &mut Option<DevError>,
+    ) -> Result<bool, ArrayError> {
+        let payload_targets: Vec<usize> = st
+            .targets
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| {
+                t.status == ClearTargetStatus::Active
+                    && t.phase == ClearPhase::Payload
+                    && t.payload_cursor < t.len
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if payload_targets.is_empty() {
+            return Ok(true);
+        }
+
+        // Mixed 512e/4Kn safety: if any disk has a final sub-`io_align`
+        // remainder (valid when `disk.io_align() < self.io_align`), finish that
+        // disk alone so 4Kn peers never see an unaligned write length.
+        let align = u64::from(self.io_align);
+        let (wave_targets, wave_span): (Vec<usize>, usize) = if let Some(&tail_idx) =
+            payload_targets.iter().find(|&&ti| {
+                let t = &st.targets[ti];
+                t.len - t.payload_cursor < align
+            }) {
+            let t = &st.targets[tail_idx];
+            (vec![tail_idx], (t.len - t.payload_cursor) as usize)
+        } else {
+            let min_aligned_rem = payload_targets
+                .iter()
+                .map(|&ti| {
+                    let t = &st.targets[ti];
+                    align_down(t.len - t.payload_cursor, align)
+                })
+                .min()
+                .unwrap_or(0);
+            let span = self.clamp_step_span(min_aligned_rem, *remaining);
+            (payload_targets, span)
+        };
+
+        bufs.zeros.set_len(wave_span);
+        let mut first_transient: Option<DevError> = None;
+
+        for batch in wave_targets.chunks(DATA_IO_BATCH) {
+            tok.ensure_current()?;
+            let mut futs = [const { None }; DATA_IO_BATCH];
+            for (k, &ti) in batch.iter().enumerate() {
+                let t = &st.targets[ti];
+                futs[k] = Some(self.data[t.data_idx].write_clearing(t.payload_cursor, &bufs.zeros));
+            }
+            let results = join_opt_array(futs).await;
+            for (k, res) in results.into_iter().enumerate() {
+                let Some(res) = res else { continue };
+                let t = &mut st.targets[batch[k]];
+                match res {
+                    Ok(()) => {
+                        t.payload_cursor += wave_span as u64;
+                    }
+                    Err(e) if e.is_fatal() => {
+                        t.status = ClearTargetStatus::Failed;
+                        *last_fatal = Some(e);
+                    }
+                    Err(e) => {
+                        first_transient.get_or_insert(e);
+                    }
+                }
+            }
+        }
+
+        *remaining = remaining.saturating_sub(wave_span as u64);
+        tok.update_state(|s| s.copy_from(st))?;
+        if let Some(e) = first_transient {
+            return Err(e.into());
+        }
+
+        // Flush any disk that just finished its payload on this wave.
+        let edge = self
+            .flush_finished_clearing_payloads(tok, st, last_fatal)
+            .await?;
+        Ok(edge || st.active_count() == 0)
     }
 
     /// Advance the active online parallel clear by up to `max_bytes` bytes
@@ -462,212 +654,72 @@ impl<D: BlockDev> ArrayCore<D> {
             )
             .await?;
 
-        self.sync_clear_target_health(&mut st);
+        if self.sync_clear_target_health(&mut st) && st.active_count() > 0 {
+            step.token().update_state(|s| s.copy_from(&st))?;
+        }
 
         let mut last_fatal: Option<DevError> = None;
-        let align = u64::from(self.io_align);
 
-        let loop_res: Result<(), ArrayError> = async {
-            if let (tok, Some(bufs)) = step.split_mut() {
-                let mut remaining = max_bytes;
-                while remaining > 0 && st.active_count() > 0 {
-                    tok.ensure_current()?;
+        // Run both Payload and ParityTail EOF flush/promotion BEFORE entering
+        // `if let (tok, Some(bufs))` so `clear_step(0)` completes targets
+        // resumed already at EOF, while preserving the `edge` short-circuit
+        // return so `ClearJob` writes mandatory `Payload -> ParityTail`
+        // checkpoints before any `ParityTail` writes proceed.
+        let mut short_circuit = false;
+        if st.active_count() > 0 {
+            let tok = step.token();
+            tok.ensure_current()?;
 
-                    // 1. Flush any Payload disk that already reached EOF (e.g. resumed at EOF).
-                    let (edge, transient, fatal) =
-                        self.flush_finished_clearing_payloads(&mut st).await;
-                    if let Some(f) = fatal {
-                        last_fatal = Some(f);
-                    }
-                    tok.update_state(|s| *s = st.clone())?;
-                    if let Some(e) = transient {
-                        return Err(e.into());
-                    }
-                    if edge || st.active_count() == 0 {
-                        break;
-                    }
+            let edge = self
+                .flush_finished_clearing_payloads(tok, &mut st, &mut last_fatal)
+                .await?;
+            short_circuit = edge || self.flush_and_promote_finished_tails(tok, &mut st).await?;
+        }
 
-                    // 2. If any active disk has entered `ParityTail`, advance the
-                    //    shared monotonic `parity_tail_cursor` up to the max
-                    //    tail required by currently-`ParityTail` disks so ready
-                    //    disks promote and late-attach promptly.
-                    let needed_tail_end = st
-                        .targets
-                        .iter()
-                        .filter(|t| {
-                            t.status == ClearTargetStatus::Active
-                                && t.phase == ClearPhase::ParityTail
-                        })
-                        .map(|t| t.tail_end)
-                        .max();
+        if !short_circuit
+            && st.active_count() > 0
+            && let (tok, Some(bufs)) = step.split_mut()
+        {
+            let mut remaining = max_bytes;
+            while remaining > 0 && st.active_count() > 0 {
+                tok.ensure_current()?;
 
-                    if let Some(target_tail_end) = needed_tail_end {
-                        if st.parity_tail_cursor < target_tail_end {
-                            let off = st.parity_tail_cursor;
-                            let span = self.clamp_step_span(target_tail_end - off, remaining);
-                            let end = off + span as u64;
-                            bufs.zeros.set_len(span);
-                            let regions = self.layout.region_index(off)
-                                ..self.layout.region_index(end - 1) + 1;
+                // If any active disk is in `ParityTail`, advance the shared
+                // monotonic `parity_tail_cursor` up to the max tail required by
+                // currently-`ParityTail` disks so ready disks promote and
+                // late-attach promptly.
+                let needed_tail_end = st
+                    .targets
+                    .iter()
+                    .filter(|t| {
+                        t.status == ClearTargetStatus::Active && t.phase == ClearPhase::ParityTail
+                    })
+                    .map(|t| t.tail_end)
+                    .max();
 
-                            let _write_gate = self.clear_gate.enter_write(regions.clone()).await;
-                            let _guard = self.locks.lock(self.lock_range(off, end)).await;
-                            tok.ensure_current()?;
-                            self.mark_regions_dirty(regions.clone()).await?;
-                            self.stamp_regions(regions.clone());
-                            let _stamp_guard = WriteStampGuard {
-                                core: self,
-                                regions,
-                            };
-                            self.join_writable_parity(|_, p| p.write(off, &bufs.zeros))
-                                .await?;
-
-                            st.parity_tail_cursor = end;
-                            remaining = remaining.saturating_sub(span as u64);
-                            tok.update_state(|s| *s = st.clone())?;
-                        }
-
-                        // Flush parity and promote every `ParityTail` disk whose
-                        // required tail extent is now covered.
-                        let any_tail_ready = st.targets.iter().any(|t| {
-                            t.status == ClearTargetStatus::Active
-                                && t.phase == ClearPhase::ParityTail
-                                && st.parity_tail_cursor >= t.tail_end
-                        });
-                        if any_tail_ready {
-                            if st.parity_tail_flushed_cursor < st.parity_tail_cursor {
-                                let _proof = self.flush_writable_parity().await?;
-                                tok.ensure_current()?;
-                                st.parity_tail_flushed_cursor = st.parity_tail_cursor;
-                            }
-                            let mut promoted_any = false;
-                            for t in &mut st.targets {
-                                if t.status == ClearTargetStatus::Active
-                                    && t.phase == ClearPhase::ParityTail
-                                    && st.parity_tail_flushed_cursor >= t.tail_end
-                                {
-                                    if self.data[t.data_idx].promote_clearing_to_healthy() {
-                                        t.status = ClearTargetStatus::Promoted;
-                                        promoted_any = true;
-                                    } else {
-                                        t.status = ClearTargetStatus::Failed;
-                                    }
-                                }
-                            }
-                            tok.update_state(|s| *s = st.clone())?;
-                            if promoted_any || st.active_count() == 0 {
-                                break;
-                            }
-                        }
-                        continue;
-                    }
-
-                    // 3. Otherwise advance all active `Payload` clearing disks
-                    //    concurrently in `DATA_IO_BATCH` waves sharing the one
-                    //    zeroed buffer (zero stripe locks).
-                    let payload_targets: Vec<usize> = st
-                        .targets
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, t)| {
-                            t.status == ClearTargetStatus::Active
-                                && t.phase == ClearPhase::Payload
-                                && t.payload_cursor < t.len
-                        })
-                        .map(|(i, _)| i)
-                        .collect();
-                    if payload_targets.is_empty() {
-                        break;
-                    }
-
-                    // Mixed 512e/4Kn safety: if any disk has a final sub-`io_align`
-                    // remainder (valid when `disk.io_align() < self.io_align`),
-                    // finish that disk alone so 4Kn peers never see an unaligned
-                    // write length.
-                    let (wave_targets, wave_span): (Vec<usize>, usize) = if let Some(&tail_idx) =
-                        payload_targets.iter().find(|&&ti| {
-                            let t = &st.targets[ti];
-                            t.len - t.payload_cursor < align
-                        }) {
-                        let t = &st.targets[tail_idx];
-                        (vec![tail_idx], (t.len - t.payload_cursor) as usize)
-                    } else {
-                        let min_aligned_rem = payload_targets
-                            .iter()
-                            .map(|&ti| {
-                                let t = &st.targets[ti];
-                                align_down(t.len - t.payload_cursor, align)
-                            })
-                            .min()
-                            .unwrap_or(0);
-                        let span = self.clamp_step_span(min_aligned_rem, remaining);
-                        (payload_targets, span)
-                    };
-
-                    bufs.zeros.set_len(wave_span);
-                    let mut first_transient: Option<DevError> = None;
-
-                    for batch in wave_targets.chunks(DATA_IO_BATCH) {
-                        tok.ensure_current()?;
-                        let mut futs = [const { None }; DATA_IO_BATCH];
-                        for (k, &ti) in batch.iter().enumerate() {
-                            let t = &st.targets[ti];
-                            futs[k] = Some(
-                                self.data[t.data_idx].write_clearing(t.payload_cursor, &bufs.zeros),
-                            );
-                        }
-                        let results = join_opt_array(futs).await;
-                        for (k, res) in results.into_iter().enumerate() {
-                            let Some(res) = res else { continue };
-                            let t = &mut st.targets[batch[k]];
-                            match res {
-                                Ok(()) => {
-                                    t.payload_cursor += wave_span as u64;
-                                }
-                                Err(e) if e.is_fatal() => {
-                                    t.status = ClearTargetStatus::Failed;
-                                    last_fatal = Some(e);
-                                }
-                                Err(e) => {
-                                    first_transient.get_or_insert(e);
-                                }
-                            }
-                        }
-                    }
-
-                    remaining = remaining.saturating_sub(wave_span as u64);
-                    tok.update_state(|s| *s = st.clone())?;
-                    if let Some(e) = first_transient {
-                        return Err(e.into());
-                    }
-
-                    // Flush any disk that just finished its payload on this wave.
-                    let (edge, flush_transient, flush_fatal) =
-                        self.flush_finished_clearing_payloads(&mut st).await;
-                    if let Some(f) = flush_fatal {
-                        last_fatal = Some(f);
-                    }
-                    tok.update_state(|s| *s = st.clone())?;
-                    if let Some(e) = flush_transient {
-                        return Err(e.into());
-                    }
-                    if edge || st.active_count() == 0 {
-                        break;
-                    }
+                let should_break = if let Some(target_tail_end) = needed_tail_end {
+                    self.step_clear_parity_tail(tok, &mut st, bufs, target_tail_end, &mut remaining)
+                        .await?
+                } else {
+                    self.step_clear_payload_wave(
+                        tok,
+                        &mut st,
+                        bufs,
+                        &mut remaining,
+                        &mut last_fatal,
+                    )
+                    .await?
+                };
+                if should_break {
+                    break;
                 }
             }
-            Ok(())
         }
-        .await;
-
-        loop_res?;
 
         if st.active_count() == 0 {
-            if st.promoted_count() == 0
-                && let Some(fatal) = last_fatal
-            {
+            if st.promoted_count() == 0 {
                 step.abort_if_current();
-                return Err(fatal.into());
+                return Err(last_fatal.unwrap_or(DevError::Dead).into());
             }
             step.finish()?;
             return Ok(st.build_report(true));
@@ -1040,5 +1092,160 @@ mod tests {
             p0.data.borrow()[8192..16384].iter().all(|&b| b == 0),
             "ParityTail must zero expanded parity range [8192..16384)"
         );
+    }
+
+    #[test]
+    fn clear_step_zero_budget_flushes_eof_phases_and_preserves_edge_short_circuit() {
+        let region = 8192u64;
+        let small_len = 8192u64; // <= existing_cover
+        let large_len = 16384u64; // > existing_cover (needs ParityTail [8192..16384))
+
+        let d0 = MemDev::with_align(small_len as usize, 4096);
+        let d1 = MemDev::with_align(small_len as usize, 4096);
+        let d2 = MemDev::with_align(large_len as usize, 4096);
+        let p0 = MemDev::with_align(large_len as usize, 4096);
+        let p0_int = make_intent(region, large_len);
+
+        let core = ArrayCore::new(
+            ArrayLayout::new(region, 3, 1).unwrap(),
+            DEFAULT_IO_ALIGN,
+            vec![
+                DataMemberInit::Healthy {
+                    slot: DataSlot::new(0).unwrap(),
+                    dev: d0,
+                },
+                DataMemberInit::Clearing {
+                    slot: DataSlot::new(1).unwrap(),
+                    dev: d1.clone(),
+                },
+                DataMemberInit::Clearing {
+                    slot: DataSlot::new(2).unwrap(),
+                    dev: d2.clone(),
+                },
+            ],
+            vec![ParityMemberInit::Healthy {
+                kind: ParityKind::P,
+                dev: p0.clone(),
+                intent: p0_int,
+            }],
+        )
+        .unwrap();
+
+        // 1. Payload EOF with `tail_end <= existing_cover`: `clear_step(0)` flushes and promotes.
+        core.start_clear_at_cursor(&[ClearTargetInit {
+            data_idx: 1,
+            phase: ClearPhase::Payload,
+            cursor_bytes: small_len,
+        }])
+        .unwrap();
+        let d1_flushes_before = d1.flushes.get();
+        let rep = block_on(core.clear_step(0)).unwrap();
+        assert!(rep.progress.done);
+        assert_eq!(rep.promoted_disks, 1);
+        assert_eq!(core.data[1].health(), DiskHealth::Healthy);
+        assert!(d1.flushes.get() > d1_flushes_before);
+        assert!(!core.clear.is_active());
+
+        // 2. Payload EOF needing ParityTail: `clear_step(0)` flushes & transitions
+        //    to ParityTail without writing parity tail or promoting.
+        core.start_clear_at_cursor(&[ClearTargetInit {
+            data_idx: 2,
+            phase: ClearPhase::Payload,
+            cursor_bytes: large_len,
+        }])
+        .unwrap();
+        let p0_writes_before = core.parity[0].metrics().dev_writes;
+        let rep = block_on(core.clear_step(0)).unwrap();
+        assert!(!rep.progress.done);
+        assert_eq!(core.data[2].health(), DiskHealth::Clearing);
+        assert_eq!(core.parity[0].metrics().dev_writes, p0_writes_before);
+        let snaps = core.clear_disk_snapshots().unwrap();
+        assert_eq!(snaps[0].phase, ClearPhase::ParityTail);
+        assert_eq!(snaps[0].cursor_bytes, small_len);
+
+        // 3. Preserves `edge` short-circuit even with large `max_bytes > 0` so
+        //    `ClearJob` writes mandatory `Payload -> ParityTail` checkpoint first.
+        core.detach_clear();
+        core.start_clear_at_cursor(&[ClearTargetInit {
+            data_idx: 2,
+            phase: ClearPhase::Payload,
+            cursor_bytes: large_len,
+        }])
+        .unwrap();
+        let rep = block_on(core.clear_step(large_len)).unwrap();
+        assert!(!rep.progress.done);
+        assert_eq!(core.data[2].health(), DiskHealth::Clearing);
+        assert_eq!(core.parity[0].metrics().dev_writes, p0_writes_before);
+        let snaps = core.clear_disk_snapshots().unwrap();
+        assert_eq!(snaps[0].phase, ClearPhase::ParityTail);
+        assert_eq!(snaps[0].cursor_bytes, small_len);
+
+        // 4. Unflushed ParityTail EOF (e.g. after transient parity flush error):
+        //    `clear_step(0)` flushes parity and promotes `d2`.
+        let eagain = DevError::Io {
+            errno: 11,
+            transient: true,
+        };
+        p0.set_fail_flush(Some(eagain));
+        let err = block_on(core.clear_step(large_len)).unwrap_err();
+        assert!(matches!(err, ArrayError::Dev(e) if e == eagain));
+        assert_eq!(core.data[2].health(), DiskHealth::Clearing);
+        p0.set_fail_flush(None);
+
+        let p0_flushes_before = p0.flushes.get();
+        let rep = block_on(core.clear_step(0)).unwrap();
+        assert!(rep.progress.done);
+        assert_eq!(rep.promoted_disks, 1);
+        assert_eq!(core.data[2].health(), DiskHealth::Healthy);
+        assert!(p0.flushes.get() > p0_flushes_before);
+        assert!(!core.clear.is_active());
+    }
+
+    #[test]
+    fn clear_step_returns_dead_and_aborts_when_all_targets_fail_externally() {
+        let region = 8192u64;
+        let len = 8192u64;
+
+        for budget in [4096u64, 0u64] {
+            let core = ArrayCore::new(
+                ArrayLayout::new(region, 2, 1).unwrap(),
+                DEFAULT_IO_ALIGN,
+                vec![
+                    DataMemberInit::Healthy {
+                        slot: DataSlot::new(0).unwrap(),
+                        dev: MemDev::with_align(len as usize, 4096),
+                    },
+                    DataMemberInit::Clearing {
+                        slot: DataSlot::new(1).unwrap(),
+                        dev: MemDev::with_align(len as usize, 4096),
+                    },
+                ],
+                vec![ParityMemberInit::Healthy {
+                    kind: ParityKind::P,
+                    dev: MemDev::with_align(len as usize, 4096),
+                    intent: make_intent(region, len),
+                }],
+            )
+            .unwrap();
+
+            core.start_clear_at_cursor(&[ClearTargetInit {
+                data_idx: 1,
+                phase: ClearPhase::Payload,
+                cursor_bytes: 0,
+            }])
+            .unwrap();
+
+            // Fail the only clearing target externally (no in-step `last_fatal`).
+            core.fail_disk(DiskRef::Data(1));
+            let err = block_on(core.clear_step(budget)).unwrap_err();
+            assert!(
+                matches!(err, ArrayError::Dev(DevError::Dead)),
+                "budget={budget}: expected DevError::Dead, got {err:?}"
+            );
+            assert!(
+                !core.clear.is_active(),
+                "budget={budget}: clear slot must abort when all targets die externally"
+            );
+        }
     }
 }

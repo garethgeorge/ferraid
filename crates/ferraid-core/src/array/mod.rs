@@ -59,7 +59,7 @@ use crate::parity::{
     DataShard, DataSlot, MAX_DATA_DISKS, MAX_PARITY, ParityCode, ParityError, ParityKind,
     ParityShard, ParityShardMut, Shard, ShardId, ShardMut,
 };
-use crate::sync::join::{join_opt_array, join2, opt_future};
+use crate::sync::join::{JoinOptArray, join_opt_array, join2, opt_future};
 use crate::sync::range_lock::RangeLockTable;
 
 /// Stack-bounded concurrent per-disk I/O wave width for data-disk batches.
@@ -70,7 +70,65 @@ use crate::sync::range_lock::RangeLockTable;
 /// bounded async state-machine size.
 pub(super) const DATA_IO_BATCH: usize = 16;
 
-/// Which missing shards [`ArrayCore::reconstruct_span_into`] must produce.
+/// Build a drain-all [`JoinOptArray`] over `0..count` parity slots (`count <=
+/// MAX_PARITY`). Non-`async` so it adds zero state-machine overhead and drops
+/// directly into [`join2`].
+pub(super) fn join_parity_opt<Fut: Future>(
+    count: usize,
+    mut make_fut: impl FnMut(usize) -> Option<Fut>,
+) -> JoinOptArray<Fut, MAX_PARITY> {
+    debug_assert!(count <= MAX_PARITY);
+    let mut futs = [const { None }; MAX_PARITY];
+    for (j, dst) in futs.iter_mut().enumerate().take(count) {
+        *dst = make_fut(j);
+    }
+    join_opt_array(futs)
+}
+
+/// Build a drain-all [`JoinOptArray`] by mutably visiting each item in `items`
+/// (`items.len() <= MAX_PARITY`) so each future can hold a disjoint `&mut T`
+/// borrow (e.g. per-parity read buffers). Non-`async` for zero state-machine
+/// overhead and direct composition inside [`join2`].
+pub(super) fn join_parity_mut<'a, T, Fut: Future>(
+    items: &'a mut [T],
+    mut make_fut: impl FnMut(usize, &'a mut T) -> Option<Fut>,
+) -> JoinOptArray<Fut, MAX_PARITY> {
+    debug_assert!(items.len() <= MAX_PARITY);
+    let mut futs = [const { None }; MAX_PARITY];
+    for (j, (dst, item)) in futs.iter_mut().zip(items.iter_mut()).enumerate() {
+        *dst = make_fut(j, item);
+    }
+    join_opt_array(futs)
+}
+
+/// Policy for handling a fatal read error (or loss of `Healthy` status between
+/// classification and wave submission) on a data disk believed `Healthy` at the
+/// start of [`ArrayCore::try_reconstruct_span_into`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SurvivorDataPolicy {
+    /// Degrade the failed survivor and fall back to unread healthy parity
+    /// (used by degraded reads, degraded writes, self-healing, rebuild, and
+    /// parity sync).
+    FallbackToParity,
+    /// Drain the active wave and concurrent parity branch, then abort with the
+    /// fatal data error (used by crash recovery: data disks believed healthy
+    /// are ground truth and cannot be silently bypassed via parity).
+    AbortOnFatalData,
+}
+
+/// Non-error outcome of [`ArrayCore::try_reconstruct_span_into`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReconstructOutcome {
+    /// All requested shards are populated in `member_bufs` (value = number of
+    /// reconstructed missing shards, `0` when all data shards were already
+    /// present or single-missing overwrite skipped RS inversion).
+    Ready(usize),
+    /// Fewer healthy parities remain than needed to cover the missing data
+    /// shards (distinct from a fatal healthy-data read abort).
+    InsufficientParity,
+}
+
+/// Which missing shards [`ArrayCore::try_reconstruct_span_into`] must produce.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ReconstructNeed {
     /// Reconstruct all missing data shards only (used by degraded crash
@@ -87,7 +145,7 @@ pub(super) enum ReconstructNeed {
 }
 
 /// Per-parity read state tracked across fallback rounds in
-/// [`ArrayCore::reconstruct_span_into`].
+/// [`ArrayCore::try_reconstruct_span_into`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ParityReadState {
     /// Healthy parity not yet read (available as fallback).
@@ -225,9 +283,10 @@ impl ArrayStats {
     }
 }
 
-/// Internal monomorphized buffer slot adapter allowing `reconstruct_span_into`
-/// to write directly into either `&mut [AlignedBuf]` (rebuild) or
-/// `&mut [PooledBuf<'_>]` (degraded reads / degraded recovery).
+/// Internal monomorphized buffer slot adapter allowing
+/// `try_reconstruct_span_into` to write directly into either
+/// `&mut [AlignedBuf]` (rebuild / recovery) or `&mut [PooledBuf<'_>]`
+/// (degraded reads / degraded writes).
 pub(super) trait BufSlot {
     fn as_buf(&self) -> &AlignedBuf;
     fn as_buf_mut(&mut self) -> &mut AlignedBuf;
@@ -317,7 +376,7 @@ use crate::disk::{DataDiskManager, DiskMetrics, HealthyParity, ParityDiskManager
 use std::cell::Cell;
 
 /// RAII guard stamping `regions` on every exit path from a write (dropped
-/// strictly BEFORE the stripe lock and `RegionClearGate` write guard).
+/// strictly BEFORE the stripe lock and `IdleClearGate` write guard).
 struct WriteStampGuard<'a, D: BlockDev> {
     core: &'a ArrayCore<D>,
     regions: Range<u64>,
@@ -349,10 +408,10 @@ pub use status::{BoundedSample, OpKind, OpUnit, Progress};
 pub use verify::{VERIFY_MISMATCH_SAMPLE_CAP, VerifyReport};
 
 use clear::{ClearBufs, ClearState};
-use dirty_tracker::{RegionClearGate, RegionDirtyTracker};
-use rebuild::{RebuildBufs, RebuildState};
-use recover::{RecoverBufs, RecoverState};
-use sweep::{ConsistencyBufs, SweepSlot};
+use dirty_tracker::{IdleClearGate, RegionDirtyTracker};
+use rebuild::RebuildState;
+use recover::RecoverState;
+use sweep::{ConsistencyBufs, MemberCodewordBufs, SweepSlot};
 
 /// Unforgeable zero-sized flush proof tokens.
 ///
@@ -637,7 +696,7 @@ pub struct ArrayCore<D: BlockDev> {
     parity_cover: u64,
     code: RefCell<ParityCode>,
     locks: RangeLockTable,
-    rebuild: SweepSlot<RebuildState, RebuildBufs>,
+    rebuild: SweepSlot<RebuildState, MemberCodewordBufs>,
     /// In-flight online parallel data-disk clearing state plus single shared
     /// zero buffer (`SWEEP_CHUNK_BYTES`).
     clear: SweepSlot<ClearState, ClearBufs>,
@@ -645,7 +704,7 @@ pub struct ArrayCore<D: BlockDev> {
     scrub: SweepSlot<ScrubReport, ConsistencyBufs>,
     /// In-flight read-only verify state: report plus retained `N + P` sweep buffers.
     verify: SweepSlot<VerifyReport, ConsistencyBufs>,
-    recover_state: SweepSlot<RecoverState, RecoverBufs>,
+    recovery: SweepSlot<RecoverState, MemberCodewordBufs>,
     /// Caller-injected logical time (the daemon feeds a monotonic clock, the
     /// sim feeds test-chosen ticks). Consumed by the dwell logic.
     now_ticks: Cell<u64>,
@@ -658,8 +717,8 @@ pub struct ArrayCore<D: BlockDev> {
     /// clear/settle while preserving unsettled pins until recovery clears them.
     dirty: RefCell<RegionDirtyTracker>,
     /// Per-region gate decoupling `clear_idle` from `RangeLockTable` (see
-    /// [`RegionClearGate`]).
-    clear_gate: RegionClearGate,
+    /// [`IdleClearGate`]).
+    idle_clear_gate: IdleClearGate,
     /// Archived physical-device counters (`dev_*`, `intent_*`, `*_errors`,
     /// `disks_failed`) from physical disks evicted via
     /// [`Self::replace_disk_at_cursor`], keeping [`Self::stats`] strictly
@@ -864,11 +923,11 @@ impl<D: BlockDev> ArrayCore<D> {
             clear: SweepSlot::new(),
             scrub: SweepSlot::new(),
             verify: SweepSlot::new(),
-            recover_state: SweepSlot::new(),
+            recovery: SweepSlot::new(),
             now_ticks: Cell::new(0),
             read_only: Cell::new(false),
             dirty: RefCell::new(RegionDirtyTracker::new(region_count)),
-            clear_gate: RegionClearGate::new(),
+            idle_clear_gate: IdleClearGate::new(),
             retired_stats: Cell::new(ArrayStats::default()),
             health_gen,
             intent_degraded_gen,
@@ -930,6 +989,25 @@ impl<D: BlockDev> ArrayCore<D> {
         let align = u64::from(self.io_align);
         let budget = align_up(remaining_budget, align);
         remaining_extent.min(SWEEP_CHUNK_BYTES).min(budget) as usize
+    }
+
+    /// Validate a byte cursor against `[0..=limit]`, requiring `io_align`
+    /// alignment whenever `cursor < limit` (an unaligned `cursor == limit` is
+    /// valid for ragged sub-`io_align` member tails).
+    pub(super) fn validate_aligned_cursor(
+        &self,
+        cursor: u64,
+        limit: u64,
+        overflow_msg: &'static str,
+        align_msg: &'static str,
+    ) -> Result<(), ArrayError> {
+        if cursor > limit {
+            return Err(ArrayError::Geometry(overflow_msg));
+        }
+        if cursor < limit && !cursor.is_multiple_of(u64::from(self.io_align)) {
+            return Err(ArrayError::Geometry(align_msg));
+        }
+        Ok(())
     }
 
     /// Clamp `span` so it does not straddle the `io_align`-rounded EOF of any
@@ -1136,13 +1214,10 @@ impl<D: BlockDev> ArrayCore<D> {
     where
         Fut: Future<Output = DevResult<()>>,
     {
-        let mut futs = [const { None }; MAX_PARITY];
-        for (j, p) in self.parity.iter().enumerate() {
-            if let Some(lease) = p.as_writable() {
-                futs[j] = Some(make_op(j, lease));
-            }
-        }
-        let results = join_opt_array(futs).await;
+        let results = join_parity_opt(self.parity.len(), |j| {
+            self.parity[j].as_writable().map(|lease| make_op(j, lease))
+        })
+        .await;
         let mut first_err: Option<ArrayError> = None;
         for res in results.into_iter().flatten() {
             match res {
@@ -1339,7 +1414,7 @@ impl<D: BlockDev> ArrayCore<D> {
             return Ok(());
         }
 
-        // RegionClearGate is unnecessary here: under RangeLockTable, the bytes
+        // IdleClearGate is unnecessary here: under RangeLockTable, the bytes
         // being rewritten are identical to what parity already encodes.
         if lease.is_valid() {
             let mut verify_buf = ScratchPool::take_pooled(&self.scratch, buf.len());
@@ -1395,7 +1470,7 @@ impl<D: BlockDev> ArrayCore<D> {
         // waiting on an intent-log clear does not hold stripe locks, and
         // dropped AFTER `WriteStampGuard` so `write_gen += 1` always precedes
         // decrementing `in_flight_writes[r]`.
-        let _write_gate = self.clear_gate.enter_write(regions.clone()).await;
+        let _write_gate = self.idle_clear_gate.enter_write(regions.clone()).await;
 
         let _guard = self.locks.lock(self.lock_range(off, end)).await;
 
@@ -1433,19 +1508,13 @@ impl<D: BlockDev> ArrayCore<D> {
                 active_parity[j] = Some((p_lease, buf));
             }
         }
-        let (data_read_res, parity_read_res) = {
-            let mut parity_reads = [const { None }; MAX_PARITY];
-            for (dst, slot) in parity_reads.iter_mut().zip(active_parity.iter_mut()) {
-                if let Some((p_lease, buf)) = slot {
-                    *dst = Some(p_lease.read(off, buf));
-                }
-            }
-            join2(
-                data_lease.read(off, &mut old_data),
-                join_opt_array(parity_reads),
-            )
-            .await
-        };
+        let (data_read_res, parity_read_res) = join2(
+            data_lease.read(off, &mut old_data),
+            join_parity_mut(&mut active_parity[..self.parity.len()], |_, slot| {
+                slot.as_mut().map(|(p_lease, buf)| p_lease.read(off, buf))
+            }),
+        )
+        .await;
         // Check data read first (a fatal error self-marked the data disk Failed).
         // If fatal and healthy parity still covers all missing data disks,
         // seamlessly fail over to degraded reconstruct-write in this request.
@@ -1540,17 +1609,13 @@ impl<D: BlockDev> ArrayCore<D> {
         #[cfg(feature = "canary-ignore-write-error")]
         let _ = data_lease.write(off, data).await;
 
-        let parity_write_res = {
-            let mut parity_writes = [const { None }; MAX_PARITY];
-            for (j, slot) in active_parity.iter().enumerate() {
-                if let Some((p_lease, buf)) = slot
-                    && p_lease.is_valid()
-                {
-                    parity_writes[j] = Some(p_lease.write(off, buf));
-                }
-            }
-            join_opt_array(parity_writes).await
-        };
+        let parity_write_res = join_parity_opt(self.parity.len(), |j| {
+            active_parity[j]
+                .as_ref()
+                .filter(|(p_lease, _)| p_lease.is_valid())
+                .map(|(p_lease, buf)| p_lease.write(off, buf))
+        })
+        .await;
         let mut wrote_parity = [false; MAX_PARITY];
         let mut parity_err: Option<ArrayError> = None;
         for (j, res) in parity_write_res.into_iter().enumerate() {
@@ -1592,21 +1657,23 @@ impl<D: BlockDev> ArrayCore<D> {
             let mut orig_data = delta;
             crate::parity::xor_into(orig_data.as_mut_slice(), data.as_slice());
 
-            let (data_rb_res, parity_rb_res) = {
-                let data_rb_fut = data_lease
-                    .is_valid()
-                    .then(|| data_lease.write(off, &orig_data));
-                let mut parity_rb_futs = [const { None }; MAX_PARITY];
-                for (k, slot) in active_parity.iter().enumerate() {
-                    if wrote_parity[k]
-                        && let Some((p_lease, buf)) = slot
-                        && p_lease.is_valid()
-                    {
-                        parity_rb_futs[k] = Some(p_lease.write(off, buf));
+            let (data_rb_res, parity_rb_res) = join2(
+                opt_future(
+                    data_lease
+                        .is_valid()
+                        .then(|| data_lease.write(off, &orig_data)),
+                ),
+                join_parity_opt(self.parity.len(), |k| {
+                    if !wrote_parity[k] {
+                        return None;
                     }
-                }
-                join2(opt_future(data_rb_fut), join_opt_array(parity_rb_futs)).await
-            };
+                    active_parity[k]
+                        .as_ref()
+                        .filter(|(p_lease, _)| p_lease.is_valid())
+                        .map(|(p_lease, buf)| p_lease.write(off, buf))
+                }),
+            )
+            .await;
             if let Some(Err(de)) = data_rb_res {
                 // Fatal errors already self-marked `disk` Failed; transient
                 // rollback errors leave `disk` out of sync with parity, so fail
@@ -1653,16 +1720,15 @@ impl<D: BlockDev> ArrayCore<D> {
             }
             return;
         }
-        let mut parity_rb_futs = [const { None }; MAX_PARITY];
-        for (k, slot) in writable_leases.iter().enumerate() {
-            if wrote_parity[k]
-                && let Some(p_lease) = slot
-                && p_lease.is_valid()
-            {
-                parity_rb_futs[k] = Some(p_lease.write(off, &parity_bufs[k]));
+        let parity_rb_res = join_parity_opt(self.parity.len(), |k| {
+            if !wrote_parity[k] {
+                return None;
             }
-        }
-        let parity_rb_res = join_opt_array(parity_rb_futs).await;
+            writable_leases[k]
+                .filter(|p_lease| p_lease.is_valid())
+                .map(|p_lease| p_lease.write(off, &parity_bufs[k]))
+        })
+        .await;
         for (k, res) in parity_rb_res.into_iter().enumerate() {
             if let Some(Err(pe)) = res
                 && let Some(p_lease) = &writable_leases[k]
@@ -1750,17 +1816,12 @@ impl<D: BlockDev> ArrayCore<D> {
         for (j, pm) in self.parity.iter().enumerate() {
             writable_leases[j] = pm.as_writable();
         }
-        let parity_write_res = {
-            let mut parity_writes = [const { None }; MAX_PARITY];
-            for (j, slot) in writable_leases.iter().enumerate() {
-                if let Some(p_lease) = slot
-                    && p_lease.is_valid()
-                {
-                    parity_writes[j] = Some(p_lease.write(off, &member_bufs[n + j]));
-                }
-            }
-            join_opt_array(parity_writes).await
-        };
+        let parity_write_res = join_parity_opt(self.parity.len(), |j| {
+            writable_leases[j]
+                .filter(|p_lease| p_lease.is_valid())
+                .map(|p_lease| p_lease.write(off, &member_bufs[n + j]))
+        })
+        .await;
 
         let mut wrote_parity = [false; MAX_PARITY];
         let mut parity_dev_err: Option<DevError> = None;
@@ -2058,11 +2119,11 @@ impl<D: BlockDev> ArrayCore<D> {
     /// never cleared or marked cleanly shut down.
     /// The caller guarantees quiescence (no in-flight writes).
     pub async fn settle(&self) -> Result<(), ArrayError> {
-        if self.recover_state.is_active() {
+        if self.recovery.is_active() {
             return Err(ArrayError::Geometry("recovery in progress"));
         }
         let proof = self.flush_all_writable().await?;
-        if self.recover_state.is_active() {
+        if self.recovery.is_active() {
             return Err(ArrayError::Geometry("recovery in progress"));
         }
         self.settle_parity_logs(proof).await?;
@@ -2144,14 +2205,14 @@ impl<D: BlockDev> ArrayCore<D> {
     /// FIRST (once, for the whole batch), skipping busy regions
     /// (`in_flight_writes[r] > 0 || clearing[r]`) in the candidate pass; then
     /// group candidates by bitmap page (`r / REGIONS_PER_PAGE`), synchronously
-    /// re-check `recover_state.is_active()`, `has_unflushed_failed_data()`,
+    /// re-check `recovery.is_active()`, `has_unflushed_failed_data()`,
     /// `can_clear_after_flush(...)`, and acquire non-blocking RAII
-    /// `RegionClearGuard`s via `try_begin_clear(r)` for all still-eligible
+    /// `IdleClearGuard`s via `try_begin_clear(r)` for all still-eligible
     /// regions in that page before calling `clear_idle_page_on_parity` (1
     /// bitmap write + 1 flush per parity disk per page). A torn clear merely
     /// re-runs recovery for that region — the safe direction.
     pub async fn clear_idle(&self, now_ticks: u64, dwell_ticks: u64) -> Result<u64, ArrayError> {
-        if self.recover_state.is_active() {
+        if self.recovery.is_active() {
             return Err(ArrayError::Geometry("recovery in progress"));
         }
         if self.has_unflushed_failed_data() {
@@ -2182,7 +2243,7 @@ impl<D: BlockDev> ArrayCore<D> {
             dirty
                 .ones()
                 .filter(|&r| {
-                    !self.clear_gate.is_busy(r)
+                    !self.idle_clear_gate.is_busy(r)
                         && tracker.is_candidate_for_clear(r, now, dwell_ticks)
                 })
                 .collect()
@@ -2200,7 +2261,7 @@ impl<D: BlockDev> ArrayCore<D> {
         #[cfg(feature = "canary-clear-idle-no-flush")]
         let proof = self.canary_skip_all_writable_flush();
 
-        if self.recover_state.is_active() {
+        if self.recovery.is_active() {
             return Err(ArrayError::Geometry("recovery in progress"));
         }
         if self.has_unflushed_failed_data() {
@@ -2221,7 +2282,7 @@ impl<D: BlockDev> ArrayCore<D> {
             // checks and acquiring `clear_guards`): skip if recovery started,
             // unflushed failed data appeared, any write touched or pinned `r`
             // since `gen_before`, or any write/clear is active on `r`.
-            if self.recover_state.is_active() {
+            if self.recovery.is_active() {
                 return Err(ArrayError::Geometry("recovery in progress"));
             }
             if self.has_unflushed_failed_data() {
@@ -2236,7 +2297,7 @@ impl<D: BlockDev> ArrayCore<D> {
                     if !tracker.can_clear_after_flush(r, gen_before, now, dwell_ticks) {
                         continue;
                     }
-                    if let Some(guard) = self.clear_gate.try_begin_clear(r) {
+                    if let Some(guard) = self.idle_clear_gate.try_begin_clear(r) {
                         page_regions.push(r);
                         clear_guards.push(guard);
                     }
@@ -2271,50 +2332,6 @@ impl<D: BlockDev> ArrayCore<D> {
             clear_guards.clear();
         }
         Ok(cleared)
-    }
-
-    /// Read the data half of the codeword at byte offset `off` concurrently
-    /// across data disks (in zero-alloc drain-all waves of `DATA_IO_BATCH`):
-    /// one shard per data disk matching each buffer's current visible length
-    /// (`span <= SWEEP_CHUNK_BYTES`, clamped to `parity_cover` at the tail),
-    /// applying the zero-extension convention unconditionally via
-    /// `read_zero_extended` (a disk shorter than the offset contributes
-    /// implicit zeros — see the module docs; this is THE definition, don't
-    /// re-derive it with length guards at call sites). A fatal read error marks
-    /// the disk Failed (self-marked) and propagates; the caller decides whether
-    /// that aborts the sweep.
-    async fn read_data_codeword(
-        &self,
-        off: u64,
-        shards: &mut [AlignedBuf],
-    ) -> Result<(), ArrayError> {
-        debug_assert_eq!(shards.len(), self.data.len());
-        debug_assert!(
-            shards
-                .iter()
-                .all(|s| !s.is_empty() && s.len() as u64 <= SWEEP_CHUNK_BYTES)
-        );
-        for (data_chunk, shard_chunk) in self
-            .data
-            .chunks(DATA_IO_BATCH)
-            .zip(shards.chunks_mut(DATA_IO_BATCH))
-        {
-            let mut leases = [const { None }; DATA_IO_BATCH];
-            for (k, disk) in data_chunk.iter().enumerate() {
-                leases[k] = Some(disk.as_healthy().ok_or(ArrayError::Dev(DevError::Dead))?);
-            }
-            let mut futs = [const { None }; DATA_IO_BATCH];
-            for ((dst, lease), shard) in futs.iter_mut().zip(leases).zip(shard_chunk.iter_mut()) {
-                if let Some(l) = lease {
-                    *dst = Some(l.read_zero_extended(off, shard));
-                }
-            }
-            let results = join_opt_array(futs).await;
-            for res in results.into_iter().flatten() {
-                res?;
-            }
-        }
-        Ok(())
     }
 
     /// Encode the parity half of a codeword from the data `shards` into
@@ -2525,15 +2542,15 @@ impl<D: BlockDev> ArrayCore<D> {
 
     /// Pick exactly `count` unread healthy parity members in `P -> Q -> R`
     /// order, sizing their buffers to `span` and marking any newly non-healthy
-    /// slots `Unavailable`. Returns `Err(DevError::Dead)` if fewer than `count`
-    /// healthy unread parities remain.
+    /// slots `Unavailable`. Returns `None` if fewer than `count` healthy unread
+    /// parities remain.
     fn pick_unread_parities<B: BufSlot>(
         &self,
         count: usize,
         span: usize,
         parity_state: &mut [ParityReadState; MAX_PARITY],
         parity_bufs: &mut [B],
-    ) -> Result<[Option<HealthyParity<'_, D>>; MAX_PARITY], ArrayError> {
+    ) -> Option<[Option<HealthyParity<'_, D>>; MAX_PARITY]> {
         let mut leases: [Option<HealthyParity<'_, D>>; MAX_PARITY] = [const { None }; MAX_PARITY];
         let mut picked = 0usize;
         for kind in ParityKind::ALL {
@@ -2559,10 +2576,7 @@ impl<D: BlockDev> ArrayCore<D> {
                 parity_state[j] = ParityReadState::Unavailable;
             }
         }
-        if picked < count {
-            return Err(ArrayError::Dev(DevError::Dead));
-        }
-        Ok(leases)
+        (picked >= count).then_some(leases)
     }
 
     /// Minimal-parity concurrent survivor gather and reconstruction over an
@@ -2570,26 +2584,33 @@ impl<D: BlockDev> ArrayCore<D> {
     ///
     /// - When `overwrite_vdev` is `Some(v)` (degraded reconstruct-write), `v`
     ///   is excluded from old-data reads; if ONLY `v` is missing (`missing <= 1`),
-    ///   **0** parities are read and `reconstruct_subset` is skipped (`Ok(0)`).
-    ///   If `>= 2` data disks are missing (or a survivor fails fatally mid-read),
-    ///   reads `missing` healthy parities and reconstructs all missing old data
+    ///   **0** parities are read and `reconstruct_subset` is skipped
+    ///   (`Ok(ReconstructOutcome::Ready(0))`). If `>= 2` data disks are missing
+    ///   (or a survivor fails fatally mid-read under `FallbackToParity`), reads
+    ///   `missing` healthy parities and reconstructs all missing old data
     ///   shards into `member_bufs[0..N]`.
     /// - When `overwrite_vdev` is `None` (reads, self-healing, rebuild,
     ///   recovery), reads `missing` healthy parities (`0` when all data disks
     ///   are healthy) and reconstructs the shards required by `need`.
     /// - When `skip_healthy_vdev` is `Some(v)`, treats `v` as missing even
     ///   while still `Healthy` (used by read-error sector self-healing).
+    /// - Under [`SurvivorDataPolicy::AbortOnFatalData`] (recovery), any fatal
+    ///   read error on a healthy data disk — or loss of `Healthy` status
+    ///   between Step 1 classification and Step 2 wave submission — drains the
+    ///   active wave and concurrent parity branch and returns `Err(data_fatal)`
+    ///   without conflating it with [`ReconstructOutcome::InsufficientParity`].
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn reconstruct_span_into<B: BufSlot>(
+    pub(super) async fn try_reconstruct_span_into<B: BufSlot>(
         &self,
         off: u64,
         span: usize,
         need: ReconstructNeed,
+        policy: SurvivorDataPolicy,
         skip_healthy_vdev: Option<usize>,
         overwrite_vdev: Option<usize>,
         member_bufs: &mut [B],
         reconstructed: &mut [bool],
-    ) -> Result<usize, ArrayError> {
+    ) -> Result<ReconstructOutcome, ArrayError> {
         if span == 0 {
             return Err(ArrayError::InvalidRequest);
         }
@@ -2606,6 +2627,7 @@ impl<D: BlockDev> ArrayCore<D> {
         // healthy vs already missing) and select only the minimal needed
         // healthy parities in `P -> Q -> R` order.
         let mut data_present = [false; MAX_DATA_DISKS];
+        let mut expected_healthy = [false; MAX_DATA_DISKS];
         let mut initial_missing_data = 0usize;
         for (i, m) in self.data.iter().enumerate() {
             if overwrite_vdev == Some(i) {
@@ -2617,6 +2639,8 @@ impl<D: BlockDev> ArrayCore<D> {
                 data_present[i] = true;
             } else if skip_healthy_vdev == Some(i) || !m.healthy() {
                 initial_missing_data += 1;
+            } else {
+                expected_healthy[i] = true;
             }
         }
         let needed_parity_for = |missing: usize| -> usize {
@@ -2638,56 +2662,54 @@ impl<D: BlockDev> ArrayCore<D> {
             }
         }
         if initial_needed_parity > healthy_parities {
-            return Err(ArrayError::Dev(DevError::Dead));
+            return Ok(ReconstructOutcome::InsufficientParity);
         }
 
-        let initial_parity_leases =
-            self.pick_unread_parities(initial_needed_parity, span, &mut parity_state, parity_bufs)?;
+        let Some(initial_parity_leases) =
+            self.pick_unread_parities(initial_needed_parity, span, &mut parity_state, parity_bufs)
+        else {
+            return Ok(ReconstructOutcome::InsufficientParity);
+        };
 
         // Step 2: Concurrently read all healthy data disks (excluding
         // `skip_healthy_vdev` / `overwrite_vdev`) and the selected
         // `initial_needed_parity` healthy parities (0 parities when all data
         // are healthy or on single-missing reconstruct-write!). Strictly
         // drain-all so no in-flight io_uring future drops early.
-        let (data_transient, parity_results) = {
-            let mut parity_futs = [const { None }; MAX_PARITY];
-            for (j, (lease_slot, buf)) in initial_parity_leases[..p]
-                .iter()
-                .zip(parity_bufs.iter_mut())
-                .enumerate()
-            {
-                if let Some(lease) = *lease_slot {
-                    parity_futs[j] = Some(lease.read(off, buf.as_buf_mut()));
-                }
-            }
+        let ((data_transient, data_fatal), parity_results) = {
+            let parity_read_fut = join_parity_mut(&mut parity_bufs[..p], |j, buf| {
+                initial_parity_leases[j].map(|lease| lease.read(off, buf.as_buf_mut()))
+            });
             let data_present_slice = &mut data_present[..n];
+            let expected_healthy_slice = &expected_healthy[..n];
             let data_read_fut = async {
                 let mut transient_err: Option<DevError> = None;
-                for (chunk_idx, ((data_chunk, bufs_chunk), present_chunk)) in self
+                let mut fatal_err: Option<DevError> = None;
+                for (((data_chunk, bufs_chunk), present_chunk), expected_chunk) in self
                     .data
                     .chunks(DATA_IO_BATCH)
                     .zip(data_bufs.chunks_mut(DATA_IO_BATCH))
                     .zip(data_present_slice.chunks_mut(DATA_IO_BATCH))
-                    .enumerate()
+                    .zip(expected_healthy_slice.chunks(DATA_IO_BATCH))
                 {
-                    let chunk_base = chunk_idx * DATA_IO_BATCH;
                     let mut futs = [const { None }; DATA_IO_BATCH];
-                    for (k, (((dst, disk), buf), &already_present)) in futs
+                    let mut missing_expected_healthy = false;
+                    for (((dst, disk), buf), &was_healthy) in futs
                         .iter_mut()
                         .zip(data_chunk.iter())
                         .zip(bufs_chunk.iter_mut())
-                        .zip(present_chunk.iter())
-                        .enumerate()
+                        .zip(expected_chunk.iter())
                     {
-                        let global_i = chunk_base + k;
-                        if !already_present
-                            && skip_healthy_vdev != Some(global_i)
-                            && overwrite_vdev != Some(global_i)
-                            && let Some(lease) = disk.as_healthy()
-                        {
+                        if !was_healthy {
+                            continue;
+                        }
+                        if let Some(lease) = disk.as_healthy() {
                             let b = buf.as_buf_mut();
                             b.set_len(span);
                             *dst = Some(lease.read_zero_extended(off, b));
+                        } else if policy == SurvivorDataPolicy::AbortOnFatalData {
+                            missing_expected_healthy = true;
+                            break;
                         }
                     }
                     let results = join_opt_array(futs).await;
@@ -2695,22 +2717,30 @@ impl<D: BlockDev> ArrayCore<D> {
                         match res {
                             None => {}
                             Some(Ok(())) => present_chunk[k] = true,
-                            // Fatal read error already self-marked the disk Failed;
-                            // leave `present_chunk[k] == false` so the fallback
-                            // loop below fetches an unread healthy parity instead.
-                            Some(Err(e)) if e.is_fatal() => {}
+                            // Fatal read error already self-marked the disk Failed:
+                            // under `AbortOnFatalData`, latch the fatal error and
+                            // abort after draining; under `FallbackToParity`, leave
+                            // `present_chunk[k] == false` for Step 3 fallback.
+                            Some(Err(e)) if e.is_fatal() => {
+                                if policy == SurvivorDataPolicy::AbortOnFatalData {
+                                    fatal_err.get_or_insert(e);
+                                }
+                            }
                             Some(Err(e)) => {
                                 transient_err.get_or_insert(e);
                             }
                         }
                     }
-                    if transient_err.is_some() {
+                    if missing_expected_healthy {
+                        fatal_err.get_or_insert(DevError::Dead);
+                    }
+                    if transient_err.is_some() || fatal_err.is_some() {
                         break;
                     }
                 }
-                transient_err
+                (transient_err, fatal_err)
             };
-            join2(data_read_fut, join_opt_array(parity_futs)).await
+            join2(data_read_fut, parity_read_fut).await
         };
 
         let mut parity_transient: Option<DevError> = None;
@@ -2724,14 +2754,18 @@ impl<D: BlockDev> ArrayCore<D> {
                 }
             }
         }
+        if let Some(e) = data_fatal {
+            return Err(e.into());
+        }
         if let Some(e) = data_transient.or(parity_transient) {
             return Err(e.into());
         }
 
         // Step 3: Fallback loop — if any survivor read failed fatally (either a
-        // data disk or one of the initially-selected parities), preserve all
-        // already-read shards and read only the minimum additional unread
-        // healthy parities (`P -> Q -> R`) needed to cover `needed_parity`.
+        // data disk under `FallbackToParity` or one of the initially-selected
+        // parities), preserve all already-read shards and read only the minimum
+        // additional unread healthy parities (`P -> Q -> R`) needed to cover
+        // `needed_parity`.
         let missing_data = data_present[..n].iter().filter(|&&ok| !ok).count();
         let needed_parity = needed_parity_for(missing_data);
         loop {
@@ -2743,22 +2777,16 @@ impl<D: BlockDev> ArrayCore<D> {
                 break;
             }
             let need_more = needed_parity - present_parity;
-            let next_leases =
-                self.pick_unread_parities(need_more, span, &mut parity_state, parity_bufs)?;
-
-            let results = {
-                let mut parity_futs = [const { None }; MAX_PARITY];
-                for (j, (lease_slot, buf)) in next_leases[..p]
-                    .iter()
-                    .zip(parity_bufs.iter_mut())
-                    .enumerate()
-                {
-                    if let Some(lease) = *lease_slot {
-                        parity_futs[j] = Some(lease.read(off, buf.as_buf_mut()));
-                    }
-                }
-                join_opt_array(parity_futs).await
+            let Some(next_leases) =
+                self.pick_unread_parities(need_more, span, &mut parity_state, parity_bufs)
+            else {
+                return Ok(ReconstructOutcome::InsufficientParity);
             };
+
+            let results = join_parity_mut(&mut parity_bufs[..p], |j, buf| {
+                next_leases[j].map(|lease| lease.read(off, buf.as_buf_mut()))
+            })
+            .await;
             let mut transient_err: Option<DevError> = None;
             for (j, res) in results.into_iter().enumerate() {
                 match res {
@@ -2778,7 +2806,7 @@ impl<D: BlockDev> ArrayCore<D> {
         // Single-missing reconstruct-write has all `N - 1` other data shards in
         // `data_bufs` and needs no RS inversion.
         if overwrite_vdev.is_some() && missing_data <= 1 {
-            return Ok(0);
+            return Ok(ReconstructOutcome::Ready(0));
         }
 
         // Step 4: Mark ONLY the exact shards that must be reconstructed
@@ -2813,7 +2841,7 @@ impl<D: BlockDev> ArrayCore<D> {
             }
         }
         if reconstructed_count == 0 {
-            return Ok(0);
+            return Ok(ReconstructOutcome::Ready(0));
         }
 
         self.reconstruct_codeword_sync(
@@ -2835,54 +2863,39 @@ impl<D: BlockDev> ArrayCore<D> {
                 }
             }
         }
-        Ok(reconstructed_count)
+        Ok(ReconstructOutcome::Ready(reconstructed_count))
     }
 
-    /// Reconstruct the codeword contents over `[off, off + span)` of every
-    /// missing data member from the healthy survivors, returning only the
-    /// reconstructed `(DiskRef, PooledBuf)` pairs (survivor buffers are
-    /// immediately returned to `self.scratch`). Fails cleanly if more data
-    /// members are missing than healthy parity can absorb.
-    async fn reconstruct_missing(
+    /// Thin `FallbackToParity` wrapper over [`Self::try_reconstruct_span_into`]
+    /// mapping [`ReconstructOutcome::InsufficientParity`] to
+    /// `Err(ArrayError::Dev(DevError::Dead))`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn reconstruct_span_into<B: BufSlot>(
         &self,
         off: u64,
         span: usize,
-    ) -> Result<Vec<(DiskRef, PooledBuf<'_>)>, ArrayError> {
-        if span == 0 {
-            return Err(ArrayError::InvalidRequest);
-        }
-        let n = self.data.len();
-        let total = n + self.parity.len();
-        let mut member_bufs: Vec<PooledBuf<'_>> = (0..total)
-            .map(|_| ScratchPool::take_pooled(&self.scratch, span))
-            .collect();
-        let mut reconstructed = [false; MAX_DATA_DISKS + MAX_PARITY];
-        let missing_count = self
-            .reconstruct_span_into(
+        need: ReconstructNeed,
+        skip_healthy_vdev: Option<usize>,
+        overwrite_vdev: Option<usize>,
+        member_bufs: &mut [B],
+        reconstructed: &mut [bool],
+    ) -> Result<usize, ArrayError> {
+        match self
+            .try_reconstruct_span_into(
                 off,
                 span,
-                ReconstructNeed::DataOnly,
-                None,
-                None,
-                &mut member_bufs,
-                &mut reconstructed[..total],
+                need,
+                SurvivorDataPolicy::FallbackToParity,
+                skip_healthy_vdev,
+                overwrite_vdev,
+                member_bufs,
+                reconstructed,
             )
-            .await?;
-        if missing_count == 0 {
-            return Ok(Vec::new());
+            .await?
+        {
+            ReconstructOutcome::Ready(count) => Ok(count),
+            ReconstructOutcome::InsufficientParity => Err(ArrayError::Dev(DevError::Dead)),
         }
-        let mut out = Vec::with_capacity(missing_count);
-        for (idx, buf) in member_bufs.into_iter().enumerate() {
-            if reconstructed[idx] {
-                let dref = if idx < n {
-                    DiskRef::Data(idx as u32)
-                } else {
-                    DiskRef::Parity((idx - n) as u32)
-                };
-                out.push((dref, buf));
-            }
-        }
-        Ok(out)
     }
 
     /// Reconstruct exact `[off, off + buf.len())` of `vdev` directly into `buf`
@@ -3068,24 +3081,36 @@ mod tests {
         }
         let rep1 = smol::block_on(core.recover_step(1)).unwrap();
         assert!(!rep1.progress.done);
-        let rec_ptrs1 = core.recover_state.with_bufs(RecoverBufs::buf_ptrs).unwrap();
+        let rec_ptrs1 = core
+            .recovery
+            .with_bufs(MemberCodewordBufs::buf_ptrs)
+            .unwrap();
         assert_eq!(rec_ptrs1.len(), 5);
         let rep2 = smol::block_on(core.recover_step(1)).unwrap();
         assert!(!rep2.progress.done);
-        let rec_ptrs2 = core.recover_state.with_bufs(RecoverBufs::buf_ptrs).unwrap();
+        let rec_ptrs2 = core
+            .recovery
+            .with_bufs(MemberCodewordBufs::buf_ptrs)
+            .unwrap();
         assert_eq!(rec_ptrs1, rec_ptrs2);
         let rep3 = smol::block_on(core.recover_step(10)).unwrap();
         assert!(rep3.progress.done);
-        assert!(!core.recover_state.is_active());
+        assert!(!core.recovery.is_active());
 
         // 4. Rebuild retains N+P buffers across steps, releases on cancel & completion.
         core.fail_disk(DiskRef::Data(1));
         core.replace_disk(DiskRef::Data(1), MemDev::with_align(32 * 1024, 4096), None)
             .unwrap();
-        let rb_ptrs0 = core.rebuild.with_bufs(RebuildBufs::buf_ptrs).unwrap();
+        let rb_ptrs0 = core
+            .rebuild
+            .with_bufs(MemberCodewordBufs::buf_ptrs)
+            .unwrap();
         assert_eq!(rb_ptrs0.len(), 5);
         smol::block_on(core.rebuild_step(8192)).unwrap();
-        let rb_ptrs1 = core.rebuild.with_bufs(RebuildBufs::buf_ptrs).unwrap();
+        let rb_ptrs1 = core
+            .rebuild
+            .with_bufs(MemberCodewordBufs::buf_ptrs)
+            .unwrap();
         assert_eq!(rb_ptrs0, rb_ptrs1);
         assert!(core.cancel_rebuild().is_some());
         assert!(!core.rebuild.is_active());
@@ -4115,7 +4140,10 @@ mod tests {
         let spare2 = GatedDev::new(32 * 1024);
         core.replace_disk(DiskRef::Data(0), spare2, None).unwrap();
         assert_eq!(core.data[0].health(), DiskHealth::Rebuilding);
-        let run2_buf_ptrs = core.rebuild.with_bufs(RebuildBufs::buf_ptrs).unwrap();
+        let run2_buf_ptrs = core
+            .rebuild
+            .with_bufs(MemberCodewordBufs::buf_ptrs)
+            .unwrap();
         let spare2_writes_before = core.data[0].metrics().dev_writes;
 
         let mut fresh_fut = Box::pin(core.rebuild_step(u64::MAX));
@@ -4137,7 +4165,9 @@ mod tests {
         );
         assert_eq!(core.rebuild_report().unwrap().progress.cursor, 0);
         assert_eq!(
-            core.rebuild.with_bufs(RebuildBufs::buf_ptrs).unwrap(),
+            core.rebuild
+                .with_bufs(MemberCodewordBufs::buf_ptrs)
+                .unwrap(),
             run2_buf_ptrs,
             "cancelled rebuild drop must not clobber restarted rebuild's buffers"
         );
@@ -4613,10 +4643,10 @@ mod tests {
         assert_eq!(core.dirty_region_union().count_ones(), 4);
         assert!(!core.parity[0].was_clean_shutdown());
 
-        // 1. Mid-recovery pause after 1 of 4 regions: `recover_state` is active.
+        // 1. Mid-recovery pause after 1 of 4 regions: `recovery` is active.
         let step1 = smol::block_on(core.recover_step(1)).unwrap();
         assert!(!step1.progress.done);
-        assert!(core.recover_state.is_active());
+        assert!(core.recovery.is_active());
 
         assert!(matches!(
             smol::block_on(core.settle()),
@@ -4641,7 +4671,7 @@ mod tests {
                 ..
             }))
         ));
-        assert!(core.recover_state.is_active());
+        assert!(core.recovery.is_active());
 
         assert!(matches!(
             smol::block_on(core.settle()),
@@ -4658,7 +4688,7 @@ mod tests {
         d0.fail_read.set(None);
         let done = smol::block_on(core.recover()).unwrap();
         assert!(done.progress.done);
-        assert!(!core.recover_state.is_active());
+        assert!(!core.recovery.is_active());
         assert_eq!(core.dirty_region_union().count_ones(), 0);
         assert!(core.parity[0].was_clean_shutdown());
         assert_eq!(smol::block_on(core.clear_idle(300_000, 0)).unwrap(), 0);
@@ -5037,11 +5067,11 @@ mod tests {
         assert!(!core.dirty_region_union().get(0));
         drop(_stripe_lock);
 
-        // Conversely, while `RegionClearGate` marks region 0 as clearing, a
+        // Conversely, while `IdleClearGate` marks region 0 as clearing, a
         // guest write on region 0 parks before `mark_regions_dirty` and completes
         // cleanly once the clear guard drops.
         let clear_guard = core
-            .clear_gate
+            .idle_clear_gate
             .try_begin_clear(0)
             .expect("region 0 idle for clear");
         let mut w_fut = Box::pin(core.write(0, 0, &w));
@@ -5279,8 +5309,8 @@ mod tests {
     #[test]
     fn wide_multi_wave_array_exceeding_data_io_batch_roundtrips_all_ops() {
         // Exercises N > DATA_IO_BATCH (19 data + 2 parity) so every chunked
-        // wave loop in read_data_codeword, flush_all_writable, sweep, recover,
-        // degraded_read, and rebuild spans multiple DATA_IO_BATCH waves.
+        // wave loop in try_reconstruct_span_into, flush_all_writable, sweep,
+        // recover, degraded_read, and rebuild spans multiple DATA_IO_BATCH waves.
         let n_data = DATA_IO_BATCH + 3;
         let (core, _) = make_array(n_data, 2);
 
@@ -6104,7 +6134,7 @@ mod tests {
             smol::block_on(core.write(0, r * region, &w)).unwrap();
         }
         core.dirty.borrow_mut().pin_unsettled(2);
-        let write_gate_r1 = smol::block_on(core.clear_gate.enter_write(1..2));
+        let write_gate_r1 = smol::block_on(core.idle_clear_gate.enter_write(1..2));
         let p0_flushes_part3 = p0_intent_dev.flushes.get();
         let p1_flushes_part3 = p1_intent_dev.flushes.get();
 
@@ -6259,5 +6289,123 @@ mod tests {
         }
         assert_eq!(arr.core.disk_health(DiskRef::Data(2)), None);
         assert_eq!(arr.core.disk_health(DiskRef::Parity(1)), None);
+    }
+
+    #[test]
+    fn degraded_recovery_reads_healthy_data_once_and_aborts_on_fatal_healthy_data_across_waves() {
+        // 1. Degraded recovery reads every healthy data disk ONCE per chunk
+        //    (no double-read) and only the minimal healthy parity (P, not Q).
+        let (core, data_devs, _parity_devs) = make_gated_array(3, 2);
+        let mut w0 = AlignedBuf::new(4096);
+        w0.as_mut_slice().fill(0x11);
+        let mut w1 = AlignedBuf::new(4096);
+        w1.as_mut_slice().fill(0x22);
+        let mut w2 = AlignedBuf::new(4096);
+        w2.as_mut_slice().fill(0x33);
+        smol::block_on(core.write(0, 0, &w0)).unwrap();
+        smol::block_on(core.write(1, 0, &w1)).unwrap();
+        smol::block_on(core.write(2, 0, &w2)).unwrap();
+        smol::block_on(core.settle()).unwrap();
+
+        // Dirty region 0 only, then fail Data(0) before recovery.
+        w1.as_mut_slice().fill(0x44);
+        smol::block_on(core.write(1, 0, &w1)).unwrap();
+        core.fail_disk(DiskRef::Data(0));
+
+        let d1_reads_before = core.data[1].metrics().dev_reads;
+        let d2_reads_before = core.data[2].metrics().dev_reads;
+        let p0_reads_before = core.parity[0].metrics().dev_reads;
+        let p1_reads_before = core.parity[1].metrics().dev_reads;
+
+        let rep = smol::block_on(core.recover()).unwrap();
+        assert!(rep.progress.done);
+        assert_eq!(rep.unrecoverable_bytes, 0);
+        assert_eq!(rep.bytes_rewritten, 8192);
+        // Region size (8192) <= SWEEP_CHUNK_BYTES => exactly 1 chunk read per survivor.
+        assert_eq!(
+            core.data[1].metrics().dev_reads - d1_reads_before,
+            1,
+            "healthy survivor Data(1) must be read once (no double-read)"
+        );
+        assert_eq!(
+            core.data[2].metrics().dev_reads - d2_reads_before,
+            1,
+            "healthy survivor Data(2) must be read once (no double-read)"
+        );
+        assert_eq!(core.parity[0].metrics().dev_reads - p0_reads_before, 1);
+        assert_eq!(core.parity[1].metrics().dev_reads - p1_reads_before, 0);
+        let mut r0 = AlignedBuf::new(4096);
+        smol::block_on(core.read(0, 0, &mut r0)).unwrap();
+        assert_eq!(r0.as_slice(), &[0x11; 4096]);
+
+        // 2. Fatal read error on a healthy data disk aborts degraded recovery
+        //    under `AbortOnFatalData` even when spare parity Q could absorb it.
+        w2.as_mut_slice().fill(0x55);
+        smol::block_on(core.write(2, 0, &w2)).unwrap();
+        let eio = DevError::Io {
+            errno: 5,
+            transient: false,
+        };
+        data_devs[1].inner.fail_read.set(Some(eio));
+        let err = smol::block_on(core.recover()).unwrap_err();
+        assert!(
+            matches!(err, ArrayError::Dev(e) if e == eio),
+            "fatal healthy-data read must abort recovery, got {err:?}"
+        );
+        assert_eq!(core.data[1].health(), DiskHealth::Failed);
+        assert!(core.dirty_region_union().get(0));
+
+        // 3. Across N > DATA_IO_BATCH (19 data + 2 parity) waves:
+        //    (a) fatal read error in wave 2 aborts recovery instead of falling back to Q.
+        let n_data = DATA_IO_BATCH + 3;
+        let (wide_eio, wide_eio_devs, _) = make_gated_array(n_data, 2);
+        smol::block_on(wide_eio.write(0, 0, &w0)).unwrap();
+        smol::block_on(wide_eio.settle()).unwrap();
+        smol::block_on(wide_eio.write(1, 0, &w1)).unwrap();
+        wide_eio.fail_disk(DiskRef::Data(0));
+        wide_eio_devs[DATA_IO_BATCH + 1]
+            .inner
+            .fail_read
+            .set(Some(eio));
+        let err = smol::block_on(wide_eio.recover()).unwrap_err();
+        assert!(
+            matches!(err, ArrayError::Dev(e) if e == eio),
+            "fatal read in wave 2 must abort recovery, got {err:?}"
+        );
+        assert_eq!(
+            wide_eio.data[DATA_IO_BATCH + 1].health(),
+            DiskHealth::Failed
+        );
+
+        //    (b) disk classified Healthy in Step 1 returning `as_healthy() == None`
+        //        in wave 2 drains wave 2 + concurrent parity branch and returns
+        //        `Err(DevError::Dead)` (never `InsufficientParity`).
+        let (wide_dead, wide_dead_devs, _) = make_gated_array(n_data, 2);
+        smol::block_on(wide_dead.write(0, 0, &w0)).unwrap();
+        smol::block_on(wide_dead.settle()).unwrap();
+        smol::block_on(wide_dead.write(1, 0, &w1)).unwrap();
+        wide_dead.fail_disk(DiskRef::Data(0));
+
+        // Park wave 1 on Data(1) so Step 1 finishes with Data(17) Healthy,
+        // then fail Data(17) externally before wave 2 begins.
+        wide_dead_devs[1].gate_reads.set(true);
+        let d16_reads_before = wide_dead.data[DATA_IO_BATCH].metrics().dev_reads;
+        let p0_reads_before = wide_dead.parity[0].metrics().dev_reads;
+        let mut rec_fut = Box::pin(wide_dead.recover_step(1));
+        assert!(poll_once(rec_fut.as_mut()).is_pending());
+
+        wide_dead.fail_disk(DiskRef::Data((DATA_IO_BATCH + 1) as u32));
+        wide_dead_devs[1].gate_reads.set(false);
+        let err = smol::block_on(rec_fut).unwrap_err();
+        assert!(
+            matches!(err, ArrayError::Dev(DevError::Dead)),
+            "expected DevError::Dead when Step-1 Healthy disk loses health before wave 2, got {err:?}"
+        );
+        // Active wave-2 peer (Data(16)) and concurrent parity read (P0) both drained.
+        assert_eq!(
+            wide_dead.data[DATA_IO_BATCH].metrics().dev_reads - d16_reads_before,
+            1
+        );
+        assert_eq!(wide_dead.parity[0].metrics().dev_reads - p0_reads_before, 1);
     }
 }

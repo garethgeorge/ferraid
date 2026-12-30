@@ -2,46 +2,17 @@
 //! writable parity logs), trusting the data disks, then clear the logs. Also
 //! performs a fresh array's initial parity sync. Run to completion before any
 //! guest IO. Resumable via `recover_step` / `recover_step_bytes`; state in
-//! `ArrayCore::recover_state`.
+//! `ArrayCore::recovery`.
 
 use serde::{Deserialize, Serialize};
 
 use crate::bitset::Bitset;
-use crate::blockdev::{AlignedBuf, BlockDev, DevError};
-use crate::disk_ref::DiskRef;
+use crate::blockdev::BlockDev;
 use crate::layout::SWEEP_CHUNK_BYTES;
-use crate::sync::join::join_opt_array;
 
 use super::status::{OpKind, OpUnit, Progress};
-use super::{ArrayCore, ArrayError, DATA_IO_BATCH, DiskHealth};
-
-/// Reusable `N + P` sweep buffers retained inside [`RecoverState`] across
-/// `recover_step` / `recover_step_bytes` calls and released once recovery
-/// finishes.
-pub(super) struct RecoverBufs {
-    shards: Vec<AlignedBuf>,
-    parity_out: Vec<AlignedBuf>,
-    need_reconstruct: Vec<bool>,
-}
-
-impl RecoverBufs {
-    fn new(n_data: usize, n_parity: usize, buf_len: usize) -> Self {
-        Self {
-            shards: (0..n_data).map(|_| AlignedBuf::new(buf_len)).collect(),
-            parity_out: (0..n_parity).map(|_| AlignedBuf::new(buf_len)).collect(),
-            need_reconstruct: vec![false; n_data],
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn buf_ptrs(&self) -> Vec<*const u8> {
-        self.shards
-            .iter()
-            .chain(self.parity_out.iter())
-            .map(AlignedBuf::as_ptr)
-            .collect()
-    }
-}
+use super::sweep::MemberCodewordBufs;
+use super::{ArrayCore, ArrayError, ReconstructNeed, ReconstructOutcome, SurvivorDataPolicy};
 
 /// Mid-region resume cursor when a byte-bounded recovery step pauses partway
 /// through a dirty region.
@@ -169,7 +140,7 @@ impl<D: BlockDev> ArrayCore<D> {
     /// recovery completes on the survivors — one flaky parity disk must
     /// never wedge array start). A DATA member that is *already* Failed at
     /// start (a degraded start) has its shard reconstructed from the
-    /// survivors + parity per chunk (`recover_gather_codeword`); a chunk
+    /// survivors + parity per chunk (`try_reconstruct_span_into`); a chunk
     /// the survivors cannot cover is counted `unrecoverable` and skipped. But
     /// a fatal read error on a member believed HEALTHY still aborts with it
     /// marked Failed: recovery cannot trust a codeword it could not read.
@@ -212,7 +183,7 @@ impl<D: BlockDev> ArrayCore<D> {
         // never trigger a blocking boot-time full-array recovery; any genuinely
         // dirty region from healthy parity still writes to `join_writable_parity`.
         let Some((mut step, (mut in_progress, mut report))) = self
-            .recover_state
+            .recovery
             .begin_or_try_init(
                 || {
                     let dirty = self.healthy_dirty_region_union();
@@ -239,7 +210,7 @@ impl<D: BlockDev> ArrayCore<D> {
                 },
                 |st| (st.in_progress_region, st.report),
                 |st, _| has_budget && st.report.progress.cursor < st.report.progress.total,
-                || RecoverBufs::new(n_data, n_parity, buf_len),
+                || MemberCodewordBufs::new(n_data + n_parity, buf_len),
             )
             .await
         else {
@@ -298,46 +269,53 @@ impl<D: BlockDev> ArrayCore<D> {
                     };
                     let span = self.clamp_to_unhealthy_data_boundary(off, raw_span);
 
-                    // Rebuild the codeword at `[off, off + span)` from data.
-                    // Healthy all-data path reads every data disk directly; a
-                    // fatal DATA-disk read error aborts recovery (the disk marked
-                    // itself Failed): data is ground truth and parity cannot be
-                    // recomputed without it. Degraded start (an Absent or
-                    // unreadable Failed data member) reconstructs the missing
-                    // shard from the survivors + parity instead — a span the
-                    // survivors cannot cover (more members missing than parity can
-                    // absorb) is skipped, not aborted, so the array still comes
-                    // online for the reachable data.
-                    for s in &mut bufs.shards {
-                        s.set_len(span);
-                    }
-                    for p in &mut bufs.parity_out {
-                        p.set_len(span);
-                    }
-                    if self
-                        .recover_gather_codeword(off, &mut bufs.shards, &mut bufs.need_reconstruct)
+                    // Gather or reconstruct the data codeword at `[off, off + span)`
+                    // in a single pass. Healthy data disks are read once; any fatal
+                    // read error on a healthy data disk aborts recovery under
+                    // `SurvivorDataPolicy::AbortOnFatalData` (data is ground truth).
+                    // Already-degraded data members (`Absent`, `Failed`, `Rebuilding`)
+                    // are reconstructed concurrently from survivors + minimal healthy
+                    // parity; an unrecoverable span is skipped so reachable data still
+                    // comes online and its region remains pinned unsettled.
+                    match self
+                        .try_reconstruct_span_into(
+                            off,
+                            span,
+                            ReconstructNeed::DataOnly,
+                            SurvivorDataPolicy::AbortOnFatalData,
+                            None,
+                            None,
+                            &mut bufs.members,
+                            &mut bufs.reconstructed,
+                        )
                         .await?
                     {
-                        self.encode_parity(&bufs.shards, &mut bufs.parity_out)?;
-                        // PARITY failure policy: degrade-and-continue. Write
-                        // EVERY writable parity member for every dirty-union
-                        // region (not just members whose own bitmap marks
-                        // `region` dirty): divergent bitmaps are normal after
-                        // pre-persist parity self-fail or external-intent
-                        // degradation across a power cut, so union-recompute
-                        // is required to close write holes. For a newly added
-                        // parity disk (`disk add --parity`), existing clean
-                        // parities receive identical bytes computed from
-                        // ground-truth data and stay valid throughout. A fatal
-                        // write error marks that member Failed (self-marked)
-                        // and recovery continues on survivors.
-                        let parity_out = &bufs.parity_out;
-                        self.join_writable_parity(|j, p| p.write(off, &parity_out[j]))
-                            .await?;
-                        report.bytes_rewritten += span as u64;
-                    } else {
-                        report.unrecoverable_bytes += span as u64;
-                        region_unrecoverable = true;
+                        ReconstructOutcome::Ready(_) => {
+                            let (shards, parity_out) = bufs.members.split_at_mut(n_data);
+                            for p in parity_out.iter_mut() {
+                                p.set_len(span);
+                            }
+                            self.encode_parity(shards, parity_out)?;
+                            // PARITY failure policy: degrade-and-continue. Write
+                            // EVERY writable parity member for every dirty-union
+                            // region (not just members whose own bitmap marks
+                            // `region` dirty): divergent bitmaps are normal after
+                            // pre-persist parity self-fail or external-intent
+                            // degradation across a power cut, so union-recompute
+                            // is required to close write holes. For a newly added
+                            // parity disk (`disk add --parity`), existing clean
+                            // parities receive identical bytes computed from
+                            // ground-truth data and stay valid throughout. A fatal
+                            // write error marks that member Failed (self-marked)
+                            // and recovery continues on survivors.
+                            self.join_writable_parity(|j, p| p.write(off, &parity_out[j]))
+                                .await?;
+                            report.bytes_rewritten += span as u64;
+                        }
+                        ReconstructOutcome::InsufficientParity => {
+                            report.unrecoverable_bytes += span as u64;
+                            region_unrecoverable = true;
+                        }
                     }
                     off += span as u64;
                     bytes_done_this_step += span as u64;
@@ -416,106 +394,9 @@ impl<D: BlockDev> ArrayCore<D> {
         Ok(report)
     }
 
-    /// Fill `shards` with the data codeword at `[off, off + span)` for
-    /// recovery. The healthy path reads every data disk directly; when a data
-    /// member is `Failed`, `Absent`, or `Rebuilding` (stale/absent or unfilled
-    /// spare — never ground truth, because parity is authoritative for degraded
-    /// writes), its shard is reconstructed from the surviving healthy members +
-    /// parity so parity can still be recomputed without it. Returns `Ok(false)`
-    /// when more members are missing than parity can absorb — the codeword is
-    /// unrecoverable and the caller leaves that span's parity untouched and
-    /// pins the region unsettled.
-    async fn recover_gather_codeword(
-        &self,
-        off: u64,
-        shards: &mut [AlignedBuf],
-        need_reconstruct: &mut [bool],
-    ) -> Result<bool, ArrayError> {
-        if self.data.iter().all(|d| d.healthy()) {
-            self.read_data_codeword(off, shards).await?;
-            return Ok(true);
-        }
-
-        let span = shards[0].len();
-        debug_assert_eq!(need_reconstruct.len(), self.data.len());
-        need_reconstruct.fill(false);
-        let mut any_reconstruct = false;
-        for ((data_chunk, shard_chunk), recon_chunk) in self
-            .data
-            .chunks(DATA_IO_BATCH)
-            .zip(shards.chunks_mut(DATA_IO_BATCH))
-            .zip(need_reconstruct.chunks_mut(DATA_IO_BATCH))
-        {
-            let mut futs = [const { None }; DATA_IO_BATCH];
-            for (k, ((d, shard), needs)) in data_chunk
-                .iter()
-                .zip(shard_chunk.iter_mut())
-                .zip(recon_chunk.iter_mut())
-                .enumerate()
-            {
-                if off >= d.len() {
-                    // Ragged-array zero-extension: past this data disk's end its
-                    // shard is identically zero regardless of health. Never treat
-                    // it as missing or reconstruct it against torn/stale parity.
-                    shard.zero();
-                    continue;
-                }
-                match d.health() {
-                    DiskHealth::Clearing | DiskHealth::ClearingFailed => {
-                        // Newly added clearing data disk contributes implicit 0
-                        // to parity until promoted to Healthy.
-                        shard.zero();
-                    }
-                    DiskHealth::Absent
-                    | DiskHealth::Failed
-                    | DiskHealth::Rebuilding
-                    | DiskHealth::Syncing => {
-                        // Absent/Failed data disks hold no backing handle (parity
-                        // is authoritative for degraded writes); Rebuilding data
-                        // disks hold an unfilled/partially filled spare that must
-                        // never be read as ground truth. Reconstruct from healthy
-                        // survivors + parity.
-                        *needs = true;
-                        any_reconstruct = true;
-                    }
-                    DiskHealth::Healthy => {
-                        // Unexpected fatal read error on a Healthy disk still aborts.
-                        let lease = d.as_healthy().ok_or(ArrayError::Dev(DevError::Dead))?;
-                        futs[k] = Some(lease.read_zero_extended(off, shard));
-                    }
-                }
-            }
-            let results = join_opt_array(futs).await;
-            for res in results.into_iter().flatten() {
-                res?;
-            }
-        }
-
-        if !any_reconstruct {
-            return Ok(true);
-        }
-
-        let rebuilt = match self.reconstruct_missing(off, span).await {
-            Ok(r) => r,
-            Err(ArrayError::Dev(DevError::Dead)) => return Ok(false),
-            Err(e) => return Err(e),
-        };
-        for (i, &needs) in need_reconstruct.iter().enumerate() {
-            if needs {
-                let content = rebuilt
-                    .iter()
-                    .find(|(dref, _)| *dref == DiskRef::Data(i as u32))
-                    .map(|(_, b)| b)
-                    .ok_or(ArrayError::Dev(DevError::Dead))?;
-                shards[i].as_mut_slice().copy_from_slice(content.as_slice());
-            }
-        }
-        Ok(true)
-    }
-
     /// Live snapshot of the in-flight recovery, if one is running (equal to
     /// what the last `recover_step` returned, with `done == false`).
     pub fn recovery_report(&self) -> Option<RecoveryReport> {
-        self.recover_state.with_state(|st| st.report)
+        self.recovery.with_state(|st| st.report)
     }
 }
