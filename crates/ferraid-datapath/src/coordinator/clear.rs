@@ -35,7 +35,7 @@
 //!   [`CoordState::maybe_start_next_pending_boot_job`] so queued `SyncParity`
 //!   targets always start cleanly.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -53,44 +53,56 @@ use super::CoordState;
 use super::admin_ops::unpersisted_failed_parity_pus;
 use super::boot::{ClearTargetPlan, VdevSpec};
 use super::jobs::{
-    CheckpointAction, CheckpointCadence, StepJobOutcome, TargetResolution,
+    CheckpointAction, CheckpointCadence, JobTarget, StepJobOutcome, TargetResolution,
     check_parity_epoch_overflow, drive_step_job_with_hook, reconcile_target_transitions,
     resolve_extra_replica, resolve_multi_target_terminal,
 };
 use super::mailbox::LateAttachRequest;
 use crate::disk::checkpoints::checkpoints_path;
 
+struct ClearTarget {
+    plan: ClearTargetPlan,
+    resolution: Cell<TargetResolution>,
+    persisted_phase: Cell<ClearPhase>,
+    persisted_cursor: Cell<u64>,
+}
+
 struct ClearJob {
     state: Rc<CoordState>,
-    targets: Vec<ClearTargetPlan>,
+    targets: Vec<ClearTarget>,
     existing_cover: u64,
     array_guid: PoolGuid,
     checkpoints_file: PathBuf,
     disk_label: String,
-    primary_guid: ferraid_core::meta::Guid,
-    resolutions: RefCell<Vec<TargetResolution>>,
-    persisted_phases: RefCell<Vec<ClearPhase>>,
-    persisted_cursors: RefCell<Vec<u64>>,
     commit_errors: RefCell<Vec<String>>,
 }
 
 impl ClearJob {
-    fn new(state: Rc<CoordState>, targets: Vec<ClearTargetPlan>) -> Self {
-        debug_assert!(!targets.is_empty());
+    fn new(state: Rc<CoordState>, plans: Vec<ClearTargetPlan>) -> Self {
+        debug_assert!(!plans.is_empty());
         let array_guid =
             PoolGuid::try_new(state.boot.array_guid).expect("boot array_guid must be non-zero");
         let checkpoints_file =
             checkpoints_path(&state.boot.intent_log_dir, &state.boot.array_guid.to_hex());
-        let disk_label = targets
+        let disk_label = plans
             .iter()
             .map(|t| t.label.as_str())
             .collect::<Vec<_>>()
             .join(",");
-        let primary_guid = targets[0].part_uuid.as_guid();
         let existing_cover = state.core.existing_data_cover();
-        let persisted_phases = targets.iter().map(|t| t.start_phase).collect();
-        let persisted_cursors = targets.iter().map(|t| t.start_cursor_bytes).collect();
-        let resolutions = vec![TargetResolution::Active; targets.len()];
+        let targets = plans
+            .into_iter()
+            .map(|plan| {
+                let start_phase = plan.start_phase;
+                let start_cursor = plan.start_cursor_bytes;
+                ClearTarget {
+                    plan,
+                    resolution: Cell::new(TargetResolution::Active),
+                    persisted_phase: Cell::new(start_phase),
+                    persisted_cursor: Cell::new(start_cursor),
+                }
+            })
+            .collect();
 
         Self {
             state,
@@ -99,10 +111,6 @@ impl ClearJob {
             array_guid,
             checkpoints_file,
             disk_label,
-            primary_guid,
-            resolutions: RefCell::new(resolutions),
-            persisted_phases: RefCell::new(persisted_phases),
-            persisted_cursors: RefCell::new(persisted_cursors),
             commit_errors: RefCell::new(Vec::new()),
         }
     }
@@ -116,7 +124,7 @@ impl ClearJob {
                     kind: OpKind::Clear,
                     unit: OpUnit::Bytes,
                     cursor: 0,
-                    total: self.targets.iter().map(|t| t.vdev_size_bytes).sum(),
+                    total: self.targets.iter().map(|t| t.plan.vdev_size_bytes).sum(),
                     done: false,
                 },
                 active_disks: self.targets.len() as u32,
@@ -127,19 +135,18 @@ impl ClearJob {
 
     fn build_checkpoint_entry(
         &self,
-        idx: usize,
+        t: &ClearTarget,
         phase: ClearPhase,
         cursor_bytes: u64,
         clean_pause: bool,
     ) -> TaskCheckpoint {
-        let t = &self.targets[idx];
         TaskCheckpoint {
             task_kind: TaskKind::ClearData,
             clean_pause,
             phase: phase.to_wire(),
-            old_part_uuid: t.part_uuid,
-            new_part_uuid: t.part_uuid,
-            new_meta_part_uuid: t.meta_part_uuid,
+            old_part_uuid: t.plan.part_uuid,
+            new_part_uuid: t.plan.part_uuid,
+            new_meta_part_uuid: t.plan.meta_part_uuid,
             new_intent_part_uuid: None,
             cursor_bytes,
             parity_epoch: 0,
@@ -153,25 +160,47 @@ impl ClearJob {
             .map(|t| {
                 snaps
                     .as_ref()
-                    .and_then(|list| list.iter().find(|s| s.data_idx == t.data_idx).copied())
+                    .and_then(|list| list.iter().find(|s| s.data_idx == t.plan.data_idx).copied())
             })
             .collect()
     }
 
-    async fn write_entries(&self, entries: Vec<TaskCheckpoint>) {
-        let _ = self
-            .state
+    async fn write_entries(&self, entries: Vec<TaskCheckpoint>) -> bool {
+        self.state
             .persist_checkpoints_offload(
                 &self.checkpoints_file,
                 self.array_guid,
                 entries,
                 &self.disk_label,
             )
-            .await;
+            .await
+            .is_ok()
+    }
+
+    /// CRITICAL S0 barrier: before advancing any `ParityTail` checkpoint past
+    /// `existing_cover`, synchronously persist `MemberState::Failed` +
+    /// `parity_epoch += 1` for every runtime-failed `Ok | Syncing` parity so a
+    /// power cut cannot let an unzeroed parity return `Ok` with a clean tail.
+    async fn ensure_parity_tail_fenced(&self, target_cursor: u64, context: &str) -> bool {
+        if target_cursor <= self.existing_cover {
+            return true;
+        }
+        match self.state.ensure_failed_parity_persisted().await {
+            Ok(()) => true,
+            Err(e) => {
+                log::warn!(
+                    "refusing to advance {context} checkpoint to {target_cursor} for {} \
+                     until failed parity is persisted: {e}",
+                    self.disk_label
+                );
+                false
+            }
+        }
     }
 
     async fn promote_target(&self, idx: usize) {
-        let t = &self.targets[idx];
+        let target = &self.targets[idx];
+        let t = &target.plan;
         let part_uuid = t.part_uuid;
         let extra = resolve_extra_replica(
             part_uuid,
@@ -249,7 +278,7 @@ impl ClearJob {
 
         match commit {
             Ok(seqno) => {
-                self.resolutions.borrow_mut()[idx] = TargetResolution::Promoted;
+                target.resolution.set(TargetResolution::Promoted);
                 let fenced = fenced_parities.into_inner();
                 if !fenced.is_empty() {
                     let guids: Vec<_> = fenced.iter().map(|(_, pu, _)| pu.as_guid()).collect();
@@ -331,7 +360,8 @@ impl ClearJob {
     }
 
     async fn record_failed_target(&self, idx: usize) {
-        let t = &self.targets[idx];
+        let target = &self.targets[idx];
+        let t = &target.plan;
         let guid = t.part_uuid.as_guid();
         let display = format_member_display(&t.label, guid);
 
@@ -339,7 +369,7 @@ impl ClearJob {
         // into `ConfigMirror` for a `Clearing` disk (keeping `MemberState::Clearing`
         // preserves `P = 1` parity tolerance; operator removes offline with zero resync).
         self.state.record_runtime_disk_failures(&[guid]);
-        self.resolutions.borrow_mut()[idx] = TargetResolution::Failed;
+        target.resolution.set(TargetResolution::Failed);
         self.state
             .remove_checkpoint_offload(
                 &self.checkpoints_file,
@@ -360,9 +390,10 @@ impl ClearJob {
     /// (either promoted `Clearing -> Healthy` or fatally marked `ClearingFailed`).
     async fn reconcile_target_transitions(&self) {
         reconcile_target_transitions(
+            &self.targets,
+            |t| t.plan.dref,
+            |t| t.resolution.get(),
             |dref| self.state.core.disk_health(dref),
-            self.targets.iter().map(|t| t.dref),
-            &self.resolutions,
             |idx| self.promote_target(idx),
             |idx| self.record_failed_target(idx),
         )
@@ -374,73 +405,68 @@ impl ClearJob {
     /// `clear_step` already flushed that disk's full payload).
     async fn checkpoint_payload_to_tail_transitions(&self) {
         let snaps = self.live_snapshots();
-        let needs_parity_fence = snaps.iter().enumerate().any(|(idx, s)| {
-            self.resolutions.borrow()[idx] == TargetResolution::Active
-                && self.persisted_phases.borrow()[idx] == ClearPhase::Payload
-                && s.is_some_and(|sn| {
-                    sn.phase == ClearPhase::ParityTail
-                        && sn.flushed_tail_cursor > self.existing_cover
-                })
-        });
-        let parity_fenced = if needs_parity_fence {
-            match self.state.ensure_failed_parity_persisted().await {
-                Ok(()) => true,
-                Err(e) => {
-                    log::warn!(
-                        "refusing to advance ParityTail transition checkpoint past {} for {}: {e}",
-                        self.existing_cover,
-                        self.disk_label
-                    );
-                    false
-                }
-            }
-        } else {
-            true
-        };
+        let max_transition_tail = self
+            .targets
+            .iter()
+            .zip(snaps.iter())
+            .filter(|(t, _)| {
+                t.resolution.get() == TargetResolution::Active
+                    && t.persisted_phase.get() == ClearPhase::Payload
+            })
+            .filter_map(|(_, s)| {
+                s.filter(|sn| sn.phase == ClearPhase::ParityTail)
+                    .map(|sn| sn.flushed_tail_cursor)
+            })
+            .max()
+            .unwrap_or(self.existing_cover);
+        let parity_fenced = self
+            .ensure_parity_tail_fenced(max_transition_tail, "ParityTail transition")
+            .await;
 
         let mut entries = Vec::new();
-        {
-            let res = self.resolutions.borrow();
-            let mut phases = self.persisted_phases.borrow_mut();
-            let mut cursors = self.persisted_cursors.borrow_mut();
-            for idx in 0..self.targets.len() {
-                if res[idx] != TargetResolution::Active {
-                    continue;
-                }
-                if let Some(snap) = snaps[idx]
-                    && snap.phase == ClearPhase::ParityTail
-                    && phases[idx] == ClearPhase::Payload
-                {
-                    let tail_cur = if parity_fenced {
-                        snap.flushed_tail_cursor
-                    } else {
-                        snap.flushed_tail_cursor.min(self.existing_cover)
-                    };
-                    phases[idx] = ClearPhase::ParityTail;
-                    cursors[idx] = tail_cur;
-                    entries.push(self.build_checkpoint_entry(
-                        idx,
-                        ClearPhase::ParityTail,
-                        tail_cur,
-                        false,
-                    ));
-                }
+        for (t, snap) in self.targets.iter().zip(snaps.iter()) {
+            if t.resolution.get() != TargetResolution::Active {
+                continue;
+            }
+            if let Some(snap) = *snap
+                && snap.phase == ClearPhase::ParityTail
+                && t.persisted_phase.get() == ClearPhase::Payload
+            {
+                let tail_cur = if parity_fenced {
+                    snap.flushed_tail_cursor
+                } else {
+                    snap.flushed_tail_cursor.min(self.existing_cover)
+                };
+                t.persisted_phase.set(ClearPhase::ParityTail);
+                t.persisted_cursor.set(tail_cur);
+                entries.push(self.build_checkpoint_entry(
+                    t,
+                    ClearPhase::ParityTail,
+                    tail_cur,
+                    false,
+                ));
             }
         }
-        self.write_entries(entries).await;
+        let _ = self.write_entries(entries).await;
     }
 
     /// Flush active `Payload` clearing disks and/or `ParityTail` writable
     /// parities (NO `core.flush_all()` needed — zeroing is idempotent) and
     /// persist checkpoints for every flushed active target.
-    async fn flush_targets_and_checkpoint(&self, clean_pause: bool) {
+    ///
+    /// Returns `(all_ok, any_clean_attempted)`: `all_ok` is `true` iff every
+    /// active target's flush AND the `checkpoints.state` write succeeded;
+    /// `any_clean_attempted` is `true` iff at least one entry was submitted
+    /// with `clean_pause = true` (even if `fdatasync` returned `Err`, so resume
+    /// always overwrites `clean_pause = false`).
+    async fn flush_targets_and_checkpoint(&self, clean_pause: bool) -> (bool, bool) {
         let pre_snaps = self.live_snapshots();
-        let has_payload = pre_snaps.iter().enumerate().any(|(idx, s)| {
-            self.resolutions.borrow()[idx] == TargetResolution::Active
+        let has_payload = self.targets.iter().zip(pre_snaps.iter()).any(|(t, s)| {
+            t.resolution.get() == TargetResolution::Active
                 && s.is_some_and(|sn| sn.phase == ClearPhase::Payload)
         });
-        let has_tail = pre_snaps.iter().enumerate().any(|(idx, s)| {
-            self.resolutions.borrow()[idx] == TargetResolution::Active
+        let has_tail = self.targets.iter().zip(pre_snaps.iter()).any(|(t, s)| {
+            t.resolution.get() == TargetResolution::Active
                 && s.is_some_and(|sn| sn.phase == ClearPhase::ParityTail)
         });
 
@@ -464,104 +490,89 @@ impl ClearJob {
             None
         };
 
-        // CRITICAL S0 invariant: before advancing any `ParityTail` checkpoint
-        // past `existing_cover`, synchronously persist `MemberState::Failed` +
-        // `parity_epoch += 1` for every runtime-failed `Ok | Syncing` parity so
-        // a power cut cannot let an unzeroed parity return `Ok` with a clean tail.
         if let Some(cur) = tail_flushed
-            && cur > self.existing_cover
-            && let Err(e) = self.state.ensure_failed_parity_persisted().await
+            && !self.ensure_parity_tail_fenced(cur, "ParityTail").await
         {
-            log::warn!(
-                "refusing to advance ParityTail checkpoint to {cur} for {} until failed parity is persisted: {e}",
-                self.disk_label
-            );
             tail_flushed = None;
         }
 
         self.reconcile_target_transitions().await;
         let post_snaps = self.live_snapshots();
 
+        let mut all_flushed = true;
+        let mut any_clean = false;
         let mut entries = Vec::new();
-        {
-            let res = self.resolutions.borrow();
-            let mut phases = self.persisted_phases.borrow_mut();
-            let mut cursors = self.persisted_cursors.borrow_mut();
-            for (idx, t) in self.targets.iter().enumerate() {
-                if res[idx] != TargetResolution::Active {
-                    continue;
-                }
-                let Some(snap) = post_snaps[idx] else {
-                    continue;
-                };
-                match snap.phase {
-                    ClearPhase::Payload => {
-                        let flushed_ok = payload_flushes
-                            .iter()
-                            .find(|&&(d_idx, _)| d_idx == t.data_idx)
-                            .is_some_and(|(_, r)| r.is_ok());
-                        if flushed_ok {
-                            let cur = pre_snaps[idx].map_or(snap.cursor_bytes, |s| s.cursor_bytes);
-                            phases[idx] = ClearPhase::Payload;
-                            cursors[idx] = cur;
-                            entries.push(self.build_checkpoint_entry(
-                                idx,
-                                ClearPhase::Payload,
-                                cur,
-                                clean_pause,
-                            ));
-                        } else if clean_pause {
-                            entries.push(self.build_checkpoint_entry(
-                                idx,
-                                phases[idx],
-                                cursors[idx],
-                                false,
-                            ));
-                        }
-                    }
-                    ClearPhase::ParityTail => {
-                        if tail_flushed.is_some() {
-                            phases[idx] = ClearPhase::ParityTail;
-                            cursors[idx] = snap.flushed_tail_cursor;
-                            entries.push(self.build_checkpoint_entry(
-                                idx,
-                                ClearPhase::ParityTail,
-                                snap.flushed_tail_cursor,
-                                clean_pause,
-                            ));
-                        } else if clean_pause {
-                            entries.push(self.build_checkpoint_entry(
-                                idx,
-                                phases[idx],
-                                cursors[idx],
-                                false,
-                            ));
-                        }
-                    }
-                }
+        for (idx, t) in self.targets.iter().enumerate() {
+            if t.resolution.get() != TargetResolution::Active {
+                continue;
             }
-        }
-        self.write_entries(entries).await;
-    }
-
-    async fn clear_clean_pause_on_resume(&self) {
-        let mut entries = Vec::new();
-        {
-            let res = self.resolutions.borrow();
-            let phases = self.persisted_phases.borrow();
-            let cursors = self.persisted_cursors.borrow();
-            for idx in 0..self.targets.len() {
-                if res[idx] == TargetResolution::Active {
+            let Some(snap) = post_snaps[idx] else {
+                continue;
+            };
+            let flushed_ok = match snap.phase {
+                ClearPhase::Payload => {
+                    if payload_flushes
+                        .iter()
+                        .find(|&&(d_idx, _)| d_idx == t.plan.data_idx)
+                        .is_some_and(|(_, r)| r.is_ok())
+                    {
+                        let cur = pre_snaps[idx].map_or(snap.cursor_bytes, |s| s.cursor_bytes);
+                        t.persisted_phase.set(ClearPhase::Payload);
+                        t.persisted_cursor.set(cur);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                ClearPhase::ParityTail => {
+                    if tail_flushed.is_some() {
+                        t.persisted_phase.set(ClearPhase::ParityTail);
+                        t.persisted_cursor.set(snap.flushed_tail_cursor);
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+            if flushed_ok {
+                any_clean |= clean_pause;
+                entries.push(self.build_checkpoint_entry(
+                    t,
+                    t.persisted_phase.get(),
+                    t.persisted_cursor.get(),
+                    clean_pause,
+                ));
+            } else {
+                all_flushed = false;
+                if clean_pause {
                     entries.push(self.build_checkpoint_entry(
-                        idx,
-                        phases[idx],
-                        cursors[idx],
+                        t,
+                        t.persisted_phase.get(),
+                        t.persisted_cursor.get(),
                         false,
                     ));
                 }
             }
         }
-        self.write_entries(entries).await;
+        let persisted = self.write_entries(entries).await;
+        (all_flushed && persisted, any_clean)
+    }
+
+    async fn clear_clean_pause_on_resume(&self) {
+        let entries: Vec<TaskCheckpoint> = self
+            .targets
+            .iter()
+            .filter(|t| t.resolution.get() == TargetResolution::Active)
+            .map(|t| {
+                self.build_checkpoint_entry(
+                    t,
+                    t.persisted_phase.get(),
+                    t.persisted_cursor.get(),
+                    false,
+                )
+            })
+            .collect();
+        let _ = self.write_entries(entries).await;
     }
 
     async fn drive_clear(&self) -> StepJobOutcome<ClearReport> {
@@ -601,12 +612,23 @@ impl ClearJob {
                     match action {
                         CheckpointAction::DeferShutdown | CheckpointAction::None => {}
                         CheckpointAction::Pause => {
-                            self.flush_targets_and_checkpoint(true).await;
-                            cadence.mark_checkpointed(cursor, true);
+                            let (all_ok, any_clean) = self.flush_targets_and_checkpoint(true).await;
+                            if all_ok {
+                                cadence.mark_checkpointed(cursor, any_clean);
+                            } else {
+                                if any_clean {
+                                    cadence.mark_paused();
+                                }
+                                cadence.mark_attempt_failed();
+                            }
                         }
                         CheckpointAction::Periodic => {
-                            self.flush_targets_and_checkpoint(false).await;
-                            cadence.mark_checkpointed(cursor, false);
+                            let (all_ok, _) = self.flush_targets_and_checkpoint(false).await;
+                            if all_ok {
+                                cadence.mark_checkpointed(cursor, false);
+                            } else {
+                                cadence.mark_attempt_failed();
+                            }
                         }
                     }
                 }
@@ -619,17 +641,19 @@ impl ClearJob {
         // Persist initial checkpoint entries before stepping so an immediate
         // crash is reflected consistently in `checkpoints.state`.
         {
-            let init_entries: Vec<TaskCheckpoint> = (0..self.targets.len())
-                .map(|idx| {
+            let init_entries: Vec<TaskCheckpoint> = self
+                .targets
+                .iter()
+                .map(|t| {
                     self.build_checkpoint_entry(
-                        idx,
-                        self.targets[idx].start_phase,
-                        self.targets[idx].start_cursor_bytes,
+                        t,
+                        t.plan.start_phase,
+                        t.plan.start_cursor_bytes,
                         false,
                     )
                 })
                 .collect();
-            self.write_entries(init_entries).await;
+            let _ = self.write_entries(init_entries).await;
         }
 
         let fallback_report = self.initial_report();
@@ -641,8 +665,9 @@ impl ClearJob {
                 self.reconcile_target_transitions().await;
                 let terminal = resolve_multi_target_terminal(
                     "online clear",
-                    self.targets.iter().map(|t| t.label.as_str()),
-                    &self.resolutions.borrow(),
+                    self.targets
+                        .iter()
+                        .map(|t| (t.plan.label.as_str(), t.resolution.get())),
                     &self.commit_errors.borrow(),
                 );
                 (report, terminal)
@@ -653,20 +678,17 @@ impl ClearJob {
                 // overwrite); re-queue remaining active clearing targets at
                 // their durably flushed phase/cursor so `ReplaceJob` chains
                 // back into `ClearJob` via `maybe_start_next_pending_boot_job`.
-                let mut requeued = Vec::new();
-                {
-                    let res = self.resolutions.borrow();
-                    let phases = self.persisted_phases.borrow();
-                    let cursors = self.persisted_cursors.borrow();
-                    for (idx, t) in self.targets.iter().enumerate() {
-                        if res[idx] == TargetResolution::Active {
-                            let mut next = t.clone();
-                            next.start_phase = phases[idx];
-                            next.start_cursor_bytes = cursors[idx];
-                            requeued.push(next);
-                        }
-                    }
-                }
+                let requeued: Vec<ClearTargetPlan> = self
+                    .targets
+                    .iter()
+                    .filter(|t| t.resolution.get() == TargetResolution::Active)
+                    .map(|t| {
+                        let mut next = t.plan.clone();
+                        next.start_phase = t.persisted_phase.get();
+                        next.start_cursor_bytes = t.persisted_cursor.get();
+                        next
+                    })
+                    .collect();
                 if !requeued.is_empty() {
                     let mut pending = self.state.pending_clear_data.borrow_mut();
                     for t in requeued {
@@ -686,7 +708,7 @@ impl ClearJob {
                 )
             }
             StepJobOutcome::Interrupted(last) => {
-                self.flush_targets_and_checkpoint(true).await;
+                let _ = self.flush_targets_and_checkpoint(true).await;
                 let _ = self.state.core.detach_clear();
                 log::info!(
                     "online clear of {} interrupted by shutdown; resumes from checkpoints.state on next start",
@@ -790,21 +812,13 @@ impl CoordState {
         }
 
         let job = ClearJob::new(Rc::clone(self), targets);
-        self.jobs
-            .clear
-            .set_target_disk(job.disk_label.clone(), job.primary_guid);
-        self.jobs
-            .clear
-            .publish_snapshot(LiveJobSnapshot::Clear(job.initial_report()));
-        self.sync_array_state();
-        self.publish_snapshot();
-        self.peek.emit_event(
-            Severity::Info,
-            EventKind::JobStarted {
-                op: OpKind::Clear,
-                disk: Some(job.disk_label.clone()),
-                guid: Some(job.primary_guid),
-            },
+        self.publish_job_started(
+            &self.jobs.clear,
+            Some(JobTarget {
+                disk: job.disk_label.clone(),
+                guid: (job.targets.len() == 1).then_some(job.targets[0].plan.part_uuid.as_guid()),
+            }),
+            LiveJobSnapshot::Clear(job.initial_report()),
         );
         log::info!("starting online parallel clear for {}", job.disk_label);
 

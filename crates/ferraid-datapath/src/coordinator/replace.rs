@@ -36,15 +36,13 @@ use ferraid_core::meta::{
     ConfigPlacement, Guid, IntentPartUuid, MemberMeta, MemberRole, MemberRoleSpec, MemberState,
     MetaPartUuid, PayloadPartUuid, PoolGuid,
 };
-use ferraid_proto::status::{
-    EventKind, JobHandle, JobOutcome, JobTerminalState, LiveJobSnapshot, Severity,
-};
+use ferraid_proto::status::{JobHandle, JobOutcome, JobTerminalState, LiveJobSnapshot};
 use ferraid_proto::telemetry::IoClass;
 
 use super::admin_ops::check_member_failed_health;
 use super::boot::{IntentOpenMode, open_or_format_intent_dev};
 use super::jobs::{
-    CheckpointAction, CheckpointCadence, StepJobOutcome, drive_step_job_with_hook,
+    CheckpointAction, CheckpointCadence, JobTarget, StepJobOutcome, drive_step_job_with_hook,
     resolve_extra_replica,
 };
 use super::{CoordState, Dev};
@@ -122,6 +120,10 @@ pub(crate) struct ReplaceJob {
     spare_path: String,
     self_replace: bool,
     start_bytes: u64,
+    /// Last byte offset durably flushed on `prepared.dev`. Never advances when
+    /// `prepared.dev.flush()` fails so periodic, pause, resume, and shutdown
+    /// checkpoints never point past unflushed volatile spare writes.
+    flushed_cursor: Cell<u64>,
     recompute_regions: Vec<u64>,
     expected_payload_uuid: Option<PayloadPartUuid>,
     expected_meta_uuid: Option<MetaPartUuid>,
@@ -171,6 +173,7 @@ impl ReplaceJob {
             spare_path,
             self_replace: params.self_replace,
             start_bytes,
+            flushed_cursor: Cell::new(start_bytes),
             recompute_regions: params.recompute_regions,
             expected_payload_uuid: params.expected_payload_uuid,
             expected_meta_uuid: params.expected_meta_uuid,
@@ -661,7 +664,12 @@ impl ReplaceJob {
         Ok((prepared, rebuild_target_guard))
     }
 
-    async fn write_checkpoint(&self, prepared: &PreparedSpare, cursor: u64, clean_pause: bool) {
+    async fn write_checkpoint(
+        &self,
+        prepared: &PreparedSpare,
+        cursor: u64,
+        clean_pause: bool,
+    ) -> bool {
         let entry = self.build_checkpoint(
             prepared.new_part_uuid,
             prepared.new_meta_part_uuid,
@@ -669,21 +677,22 @@ impl ReplaceJob {
             cursor,
             clean_pause,
         );
-        let _ = self.persist_checkpoints(entry).await;
+        self.persist_checkpoints(entry).await.is_ok()
     }
 
-    async fn flush_and_checkpoint(&self, prepared: &PreparedSpare, cursor: u64) {
+    async fn flush_and_checkpoint(&self, prepared: &PreparedSpare, cursor: u64) -> bool {
         if let Err(e) = prepared.dev.flush().await {
             log::warn!(
                 "rebuild checkpoint flush of {} at offset {cursor} failed: {e}",
                 self.disk
             );
-            return;
+            return false;
         }
-        self.write_checkpoint(prepared, cursor, false).await;
+        self.flushed_cursor.set(cursor);
+        self.write_checkpoint(prepared, cursor, false).await
     }
 
-    async fn flush_all_for_clean_pause(&self, prepared: &PreparedSpare) -> bool {
+    async fn flush_all_for_clean_pause(&self, prepared: &PreparedSpare) -> (bool, bool) {
         let core_ok = self.state.flush_all_for_pause(&self.disk).await;
         let spare_ok = match prepared.dev.flush().await {
             Ok(()) => true,
@@ -692,7 +701,28 @@ impl ReplaceJob {
                 false
             }
         };
-        core_ok && spare_ok
+        (core_ok, spare_ok)
+    }
+
+    /// Flush array + spare for pause or shutdown and persist a checkpoint that
+    /// never advances past `self.flushed_cursor` if `prepared.dev.flush()` fails.
+    /// Returns `(fresh_and_persisted, ckpt_cursor, clean_pause)`.
+    async fn flush_and_checkpoint_pause(
+        &self,
+        prepared: &PreparedSpare,
+        cursor: u64,
+    ) -> (bool, u64, bool) {
+        let (core_ok, spare_ok) = self.flush_all_for_clean_pause(prepared).await;
+        let (ckpt_cursor, clean_pause) = if spare_ok {
+            self.flushed_cursor.set(cursor);
+            (cursor, core_ok)
+        } else {
+            (self.flushed_cursor.get(), false)
+        };
+        let persisted = self
+            .write_checkpoint(prepared, ckpt_cursor, clean_pause)
+            .await;
+        (spare_ok && persisted, ckpt_cursor, clean_pause)
     }
 
     fn initial_report(&self) -> RebuildReport {
@@ -715,7 +745,6 @@ impl ReplaceJob {
             self.state.boot.rebuild_checkpoint_bytes,
             self.state.boot.rebuild_checkpoint_interval,
         );
-        let last_cursor = Cell::new(self.start_bytes);
         let pacer = self.state.job_pacer();
         drive_step_job_with_hook(
             &self.state.jobs.rebuild,
@@ -723,10 +752,10 @@ impl ReplaceJob {
             Some(&pacer),
             |step_bytes| {
                 let cadence = &cadence;
-                let last_cursor = &last_cursor;
                 async move {
                     if cadence.take_resumed_from_pause() {
-                        self.write_checkpoint(prepared, last_cursor.get(), false)
+                        let _ = self
+                            .write_checkpoint(prepared, self.flushed_cursor.get(), false)
                             .await;
                     }
                     self.state.core.rebuild_step(step_bytes).await
@@ -737,7 +766,6 @@ impl ReplaceJob {
             |r| r.progress.done,
             |r| {
                 let cursor = r.progress.cursor;
-                last_cursor.set(cursor);
                 let action =
                     cadence.evaluate(cursor, &self.state.jobs.rebuild, &self.state.shutdown_flag);
                 let cadence = &cadence;
@@ -745,13 +773,23 @@ impl ReplaceJob {
                     match action {
                         CheckpointAction::DeferShutdown | CheckpointAction::None => {}
                         CheckpointAction::Pause => {
-                            let clean = self.flush_all_for_clean_pause(prepared).await;
-                            self.write_checkpoint(prepared, cursor, clean).await;
-                            cadence.mark_checkpointed(cursor, true);
+                            let (ok, ckpt_cursor, clean) =
+                                self.flush_and_checkpoint_pause(prepared, cursor).await;
+                            if ok {
+                                cadence.mark_checkpointed(ckpt_cursor, clean);
+                            } else {
+                                if clean {
+                                    cadence.mark_paused();
+                                }
+                                cadence.mark_attempt_failed();
+                            }
                         }
                         CheckpointAction::Periodic => {
-                            self.flush_and_checkpoint(prepared, cursor).await;
-                            cadence.mark_checkpointed(cursor, false);
+                            if self.flush_and_checkpoint(prepared, cursor).await {
+                                cadence.mark_checkpointed(self.flushed_cursor.get(), false);
+                            } else {
+                                cadence.mark_attempt_failed();
+                            }
                         }
                     }
                 }
@@ -783,23 +821,13 @@ impl ReplaceJob {
                     self.state.boot.boot_id,
                     self.state.jobs.rebuild.job_id(),
                 );
-                self.state
-                    .jobs
-                    .rebuild
-                    .set_target_disk(self.disk.clone(), self.old_member.part_uuid.as_guid());
-                self.state
-                    .jobs
-                    .rebuild
-                    .publish_snapshot(LiveJobSnapshot::Rebuild(self.initial_report()));
-                self.state.sync_array_state();
-                self.state.publish_snapshot();
-                self.state.peek.emit_event(
-                    Severity::Info,
-                    EventKind::JobStarted {
-                        op: OpKind::Rebuild,
-                        disk: Some(self.disk.clone()),
+                self.state.publish_job_started(
+                    &self.state.jobs.rebuild,
+                    Some(JobTarget {
+                        disk: self.disk.clone(),
                         guid: Some(self.old_member.part_uuid.as_guid()),
-                    },
+                    }),
+                    LiveJobSnapshot::Rebuild(self.initial_report()),
                 );
                 on_accept(Ok(handle));
                 (prepared, guard)
@@ -821,28 +849,8 @@ impl ReplaceJob {
             self.drive_rebuild(&prepared).await
         };
 
-        if let StepJobOutcome::Interrupted(ref last) = outcome {
-            let clean = self.flush_all_for_clean_pause(&prepared).await;
-            let cursor = last
-                .as_ref()
-                .map_or(self.start_bytes, |r| r.progress.cursor);
-            self.write_checkpoint(&prepared, cursor, clean).await;
-        }
-
-        let ReplaceJob {
-            state,
-            disk,
-            role,
-            old_guid,
-            old_member,
-            spare_path,
-            resuming,
-            required_len,
-            checkpoints_file,
-            ..
-        } = self;
-        let old_part_uuid = old_member.part_uuid;
-        let dev_path = spare_path.clone();
+        let old_part_uuid = self.old_member.part_uuid;
+        let dev_path = self.spare_path.clone();
         let spare_inode = prepared.dev.dev_inode();
         let new_part_guid = prepared.new_part_uuid.as_guid();
         let (report, terminal) = match outcome {
@@ -855,14 +863,14 @@ impl ReplaceJob {
                     new_part_typed,
                     prepared.fanout_meta.as_ref(),
                     new_meta_part_uuid,
-                    &disk,
+                    &self.disk,
                     "replacement",
                 );
                 let err = match extra_replica {
                     Err(e) => {
                         log::error!(
                             "rebuild of {} complete but adding spare config replica failed: {e}",
-                            ferraid_core::meta::format_member_display(&disk, new_part_uuid)
+                            ferraid_core::meta::format_member_display(&self.disk, new_part_uuid)
                         );
                         Some(format!(
                             "rebuild completed but adding spare config replica failed: {e}"
@@ -871,7 +879,11 @@ impl ReplaceJob {
                     Ok(extra_replica) => {
                         let new_meta_typed = extra_replica.as_ref().map(|&(_, meta_pu, _)| meta_pu);
                         let new_payload_len = prepared.new_payload_len;
-                        let commit = state
+                        let old_guid = self.old_guid;
+                        let role = self.role;
+                        let required_len = self.required_len;
+                        let commit = self
+                            .state
                             .commit_config_adding_replica(extra_replica, |m| {
                                 let io_align = u64::from(m.io_align);
                                 if let Some(mm) = m
@@ -900,40 +912,47 @@ impl ReplaceJob {
                             .await;
                         match commit {
                             Ok(seqno) => {
-                                state.replace_member_runtime(
-                                    old_guid,
+                                self.state.replace_member_runtime(
+                                    self.old_guid,
                                     new_part_uuid,
-                                    spare_path,
+                                    self.spare_path.clone(),
                                     spare_inode,
                                 );
-                                let old_intent_file = (role == MemberRole::Parity).then(|| {
-                                    pool_intent_path(
-                                        &state.boot.intent_log_dir,
-                                        &state.boot.array_guid.to_hex(),
-                                        &old_guid.to_hex(),
-                                    )
-                                });
+                                let old_intent_file =
+                                    (self.role == MemberRole::Parity).then(|| {
+                                        pool_intent_path(
+                                            &self.state.boot.intent_log_dir,
+                                            &self.state.boot.array_guid.to_hex(),
+                                            &self.old_guid.to_hex(),
+                                        )
+                                    });
                                 let stale_intent = old_intent_file.filter(|old_ip| {
                                     prepared.new_intent_path.as_ref() != Some(old_ip)
                                 });
                                 cleanup_rebuild_artifacts(
-                                    &state,
-                                    checkpoints_file.clone(),
+                                    &self.state,
+                                    self.checkpoints_file.clone(),
                                     old_part_uuid,
-                                    &disk,
+                                    &self.disk,
                                     stale_intent,
                                 )
                                 .await;
                                 log::info!(
                                     "rebuild of {} complete (config seqno {seqno})",
-                                    ferraid_core::meta::format_member_display(&disk, new_part_uuid)
+                                    ferraid_core::meta::format_member_display(
+                                        &self.disk,
+                                        new_part_uuid
+                                    )
                                 );
                                 None
                             }
                             Err(e) => {
                                 log::error!(
                                     "rebuild of {} complete but the config commit failed: {e}",
-                                    ferraid_core::meta::format_member_display(&disk, new_part_uuid)
+                                    ferraid_core::meta::format_member_display(
+                                        &self.disk,
+                                        new_part_uuid
+                                    )
                                 );
                                 Some(format!(
                                     "rebuild completed but the config commit failed: {e}"
@@ -950,7 +969,7 @@ impl ReplaceJob {
             }
             StepJobOutcome::Cancelled(last) => {
                 let removable_intent = if prepared.intent_created
-                    || (resuming && prepared.new_part_uuid.as_guid() != old_guid)
+                    || (self.resuming && prepared.new_part_uuid.as_guid() != self.old_guid)
                 {
                     prepared.new_intent_path.clone()
                 } else {
@@ -958,24 +977,28 @@ impl ReplaceJob {
                 };
                 drop(prepared);
                 cleanup_rebuild_artifacts(
-                    &state,
-                    checkpoints_file,
+                    &self.state,
+                    self.checkpoints_file.clone(),
                     old_part_uuid,
-                    &disk,
+                    &self.disk,
                     removable_intent,
                 )
                 .await;
                 log::info!(
                     "rebuild of {} cancelled; member remains failed",
-                    ferraid_core::meta::format_member_display(&disk, old_guid)
+                    ferraid_core::meta::format_member_display(&self.disk, self.old_guid)
                 );
                 (last.unwrap_or(fallback_report), JobTerminalState::Cancelled)
             }
             StepJobOutcome::Interrupted(last) => {
+                let cursor = last
+                    .as_ref()
+                    .map_or(self.start_bytes, |r| r.progress.cursor);
+                let _ = self.flush_and_checkpoint_pause(&prepared, cursor).await;
                 drop(prepared);
                 log::info!(
                     "rebuild of {} interrupted by shutdown; resumes from checkpoints.state on next start",
-                    ferraid_core::meta::format_member_display(&disk, old_guid)
+                    ferraid_core::meta::format_member_display(&self.disk, self.old_guid)
                 );
                 (
                     last.unwrap_or(fallback_report),
@@ -983,9 +1006,9 @@ impl ReplaceJob {
                 )
             }
             StepJobOutcome::Failed(last, e) => {
-                let _ = state.core.cancel_rebuild();
+                let _ = self.state.core.cancel_rebuild();
                 let removable_intent = if prepared.intent_created
-                    || (resuming && prepared.new_part_uuid.as_guid() != old_guid)
+                    || (self.resuming && prepared.new_part_uuid.as_guid() != self.old_guid)
                 {
                     prepared.new_intent_path.clone()
                 } else {
@@ -993,16 +1016,16 @@ impl ReplaceJob {
                 };
                 drop(prepared);
                 cleanup_rebuild_artifacts(
-                    &state,
-                    checkpoints_file,
+                    &self.state,
+                    self.checkpoints_file.clone(),
                     old_part_uuid,
-                    &disk,
+                    &self.disk,
                     removable_intent,
                 )
                 .await;
                 log::error!(
                     "rebuild of {} failed: {e} (run replace again with a fresh device)",
-                    ferraid_core::meta::format_member_display(&disk, old_guid)
+                    ferraid_core::meta::format_member_display(&self.disk, self.old_guid)
                 );
                 (
                     last.unwrap_or(fallback_report),
@@ -1012,6 +1035,12 @@ impl ReplaceJob {
                 )
             }
         };
+        let ReplaceJob {
+            state,
+            disk,
+            old_guid,
+            ..
+        } = self;
         let final_guid = if matches!(terminal, JobTerminalState::Succeeded) {
             new_part_guid
         } else {
@@ -2861,6 +2890,421 @@ mod tests {
             .next()
             .expect("data-0");
         assert_eq!(d0_meta.usable_bytes, initial_cover);
+
+        reactor.cancel_and_drain();
+    }
+
+    #[test]
+    fn replace_job_failed_spare_flush_holds_flushed_cursor_across_pause_resume_and_shutdown() {
+        use crate::disk::checkpoints::read_checkpoints;
+        use std::os::fd::FromRawFd;
+
+        let fx = create_gpt_fixture_sized("rep_flush_hold", "reppool", 4 << 20, 16 << 10);
+        let (state, exe, reactor, channel, mut doorbell_buf) = make_state(&fx);
+
+        state.core.fail_disk(DiskRef::Data(0));
+        let (doc, _) = state.config.current();
+        let old_d0 = doc.members_of(MemberRole::Data).next().unwrap().clone();
+        let spare_path = fx._dir.path().join("d0_spare_flush_test.img");
+        let spare_len = state.boot.vdevs[0].size_bytes;
+        make_sparse(&spare_path, spare_len);
+        let good_dev = UringDev::from_exclusive(
+            open_exclusive_backing::<ReadWrite>(&spare_path).unwrap(),
+            reactor.clone(),
+        );
+
+        // Open a regular file through `open_exclusive_backing`, then atomically
+        // `dup2` an eventfd onto its fd so `io_uring` `fdatasync` fails with
+        // EINVAL while `File::drop` still owns and closes the fd cleanly.
+        let bad_path = fx._dir.path().join("bad_flush_backing.img");
+        make_sparse(&bad_path, 4096);
+        let bad_backing = open_exclusive_backing::<ReadWrite>(&bad_path).unwrap();
+        let bad_raw_fd = bad_backing.as_file().as_raw_fd();
+        let bad_dev = UringDev::from_exclusive(bad_backing, reactor.clone());
+        let raw_efd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
+        assert!(raw_efd >= 0, "eventfd creation failed");
+        let _efd_owner = unsafe { OwnedFd::from_raw_fd(raw_efd) };
+        assert_eq!(
+            unsafe { libc::dup3(raw_efd, bad_raw_fd, libc::O_CLOEXEC) },
+            bad_raw_fd,
+            "dup3 onto bad_dev fd failed"
+        );
+
+        let new_pu = PayloadPartUuid::try_from(generate_guid().unwrap()).unwrap();
+        let job = Rc::new(
+            ReplaceJob::new(
+                Rc::clone(&state),
+                ReplaceParams {
+                    disk: "data-0".into(),
+                    resolved: (
+                        DiskRef::Data(0),
+                        old_d0.part_uuid.as_guid(),
+                        MemberRole::Data,
+                    ),
+                    spare_path_buf: spare_path,
+                    self_replace: false,
+                    start_bytes: 0,
+                    recompute_regions: Vec::new(),
+                    expected_payload_uuid: None,
+                    expected_meta_uuid: None,
+                    target_intent_part_uuid: None,
+                    resuming: false,
+                },
+            )
+            .unwrap(),
+        );
+        let member_dev = job.metered_payload(&good_dev, 0, spare_len).unwrap();
+        state
+            .core
+            .replace_disk_at_cursor(DiskRef::Data(0), member_dev, None, 0)
+            .unwrap();
+
+        let mk_prepared = |dev: UringDev| PreparedSpare {
+            dev,
+            fanout_meta: None,
+            new_intent_part_uuid: None,
+            intent_location: IntentLocation::External,
+            new_intent_path: None,
+            intent_created: false,
+            new_part_uuid: new_pu,
+            new_meta_part_uuid: None,
+            new_payload_len: spare_len,
+        };
+
+        let mut pump_until = |cond: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !cond() {
+                assert!(Instant::now() < deadline, "timed out pumping coordinator");
+                while exe.try_tick() {}
+                if cond() {
+                    break;
+                }
+                if reactor.submit_and_drain().unwrap() {
+                    reactor
+                        .arm_doorbell(
+                            channel.eventfd_raw(),
+                            &mut *doorbell_buf as *mut u64 as *mut u8,
+                        )
+                        .unwrap();
+                }
+            }
+        };
+
+        let read_entry = || {
+            read_checkpoints(&job.checkpoints_file)
+                .unwrap()
+                .expect("checkpoints.state present")
+                .entries
+                .into_iter()
+                .find(|e| e.old_part_uuid == old_d0.part_uuid)
+                .expect("data-0 checkpoint entry")
+        };
+
+        // 1. Seed initial durable checkpoint at 0; failed periodic flush must hold 0.
+        let t_init = {
+            let job_c = Rc::clone(&job);
+            let good_p = mk_prepared(good_dev.clone());
+            let bad_p = mk_prepared(bad_dev.clone());
+            exe.spawn(async move {
+                assert!(job_c.write_checkpoint(&good_p, 0, false).await);
+                assert!(!job_c.flush_and_checkpoint(&bad_p, 256 << 10).await);
+            })
+        };
+        pump_until(&|| t_init.is_finished());
+        assert_eq!(job.flushed_cursor.get(), 0);
+        assert_eq!(read_entry().cursor_bytes, 0);
+
+        // 2. Drive `drive_rebuild` with failing spare flush gated via `TestRebuildGate`:
+        //    request Pause while step 1 is in-flight so `after_step` executes
+        //    `CheckpointAction::Pause` deterministically, then trigger shutdown.
+        assert!(state.jobs.try_begin(&state.jobs.rebuild).is_some());
+        state.jobs.rebuild.set_test_step_gate(Some((
+            TestRebuildGate::new_with_steps(1),
+            channel.doorbell(),
+        )));
+        let outcome_slot: Rc<RefCell<Option<StepJobOutcome<RebuildReport>>>> =
+            Rc::new(RefCell::new(None));
+        let drive_bad = {
+            let job_c = Rc::clone(&job);
+            let bad_p = mk_prepared(bad_dev.clone());
+            let out_c = Rc::clone(&outcome_slot);
+            exe.spawn(async move {
+                *out_c.borrow_mut() = Some(job_c.drive_rebuild(&bad_p).await);
+            })
+        };
+
+        while exe.try_tick() {}
+        let ver_before_pause = state.peek.snapshot().snapshot_version;
+        assert!(state.jobs.rebuild.request_pause());
+        pump_until(&|| state.peek.snapshot().snapshot_version > ver_before_pause);
+        assert!(!drive_bad.is_finished());
+        assert_eq!(
+            job.flushed_cursor.get(),
+            0,
+            "failed spare flush on pause must hold flushed_cursor"
+        );
+        let e_pause = read_entry();
+        assert_eq!(e_pause.cursor_bytes, 0);
+        assert!(!e_pause.clean_pause);
+
+        state.shutdown_flag.set(true);
+        state.jobs.wake_all_for_shutdown();
+        pump_until(&|| drive_bad.is_finished());
+        let interrupted_cursor = match outcome_slot.borrow_mut().take().unwrap() {
+            StepJobOutcome::Interrupted(Some(r)) => r.progress.cursor,
+            other => panic!("expected Interrupted(Some(_)), got {other:?}"),
+        };
+        assert!(interrupted_cursor >= (256 << 10));
+
+        // Shutdown checkpoint with failing spare flush STILL holds `flushed_cursor == 0`.
+        let t_sd = {
+            let job_c = Rc::clone(&job);
+            let bad_p = mk_prepared(bad_dev);
+            exe.spawn(async move {
+                let (ok, ckpt_cur, clean) = job_c
+                    .flush_and_checkpoint_pause(&bad_p, interrupted_cursor)
+                    .await;
+                assert!(!ok);
+                assert_eq!(ckpt_cur, 0);
+                assert!(!clean);
+            })
+        };
+        pump_until(&|| t_sd.is_finished());
+        let e_sd = read_entry();
+        assert_eq!(e_sd.cursor_bytes, 0);
+        assert!(!e_sd.clean_pause);
+
+        // 3. Healthy spare clean-pause sets `clean_pause = true` and advances
+        //    `flushed_cursor`; resuming (`take_resumed_from_pause`) writes
+        //    `flushed_cursor.get()` (not live `last_cursor`) with `clean_pause = false`.
+        state.shutdown_flag.set(false);
+        assert!(state.jobs.rebuild.request_resume());
+        state.jobs.rebuild.set_test_step_gate(Some((
+            TestRebuildGate::new_with_steps(1),
+            channel.doorbell(),
+        )));
+        let drive_good = {
+            let job_c = Rc::clone(&job);
+            let good_p = mk_prepared(good_dev);
+            let out_c = Rc::clone(&outcome_slot);
+            exe.spawn(async move {
+                *out_c.borrow_mut() = Some(job_c.drive_rebuild(&good_p).await);
+            })
+        };
+        while exe.try_tick() {}
+        assert!(state.jobs.rebuild.request_pause());
+        pump_until(&|| read_entry().clean_pause);
+        let paused_cursor = state.core.rebuild_report().unwrap().progress.cursor;
+        assert!(paused_cursor > interrupted_cursor);
+        assert_eq!(job.flushed_cursor.get(), paused_cursor);
+        assert_eq!(read_entry().cursor_bytes, paused_cursor);
+
+        // Pin `flushed_cursor` to a strictly smaller sentinel and gate to 1 step
+        // before resuming: proves `take_resumed_from_pause()` writes `flushed_cursor`.
+        let sentinel_flushed = 64u64 << 10;
+        assert!(sentinel_flushed < paused_cursor);
+        job.flushed_cursor.set(sentinel_flushed);
+        state.jobs.rebuild.set_test_step_gate(Some((
+            TestRebuildGate::new_with_steps(1),
+            channel.doorbell(),
+        )));
+        assert!(state.jobs.rebuild.request_resume());
+        pump_until(&|| !read_entry().clean_pause);
+        assert_eq!(read_entry().cursor_bytes, sentinel_flushed);
+
+        state.shutdown_flag.set(true);
+        state.jobs.wake_all_for_shutdown();
+        pump_until(&|| drive_good.is_finished());
+
+        state.jobs.rebuild.abort();
+        reactor.cancel_and_drain();
+    }
+
+    #[test]
+    fn job_lifecycle_events_emit_guid_for_single_target_and_none_for_multi_target() {
+        use ferraid_core::array::{ClearReport, ScrubReport};
+        use ferraid_proto::rpc::JobAction;
+        use ferraid_proto::status::EventKind;
+
+        let fx = create_gpt_fixture_sized("rep_events", "reppool", 4 << 20, 16 << 10);
+        let (state, _exe, reactor, _channel, _doorbell_buf) = make_state(&fx);
+
+        let g1 = Guid([0xA1; 16]);
+        let g2 = Guid([0xB2; 16]);
+        let g_new = Guid([0xC3; 16]);
+        let prog = |kind| Progress {
+            kind,
+            unit: OpUnit::Bytes,
+            cursor: 0,
+            total: 4096,
+            done: true,
+        };
+        let clear_rep = ClearReport {
+            progress: prog(OpKind::Clear),
+            active_disks: 0,
+            promoted_disks: 1,
+            failed_disks: 0,
+        };
+        let sync_rep = RebuildReport {
+            target: DiskRef::Parity(0),
+            progress: prog(OpKind::SyncParity),
+            read_errors: 0,
+        };
+        let rebuild_rep = RebuildReport {
+            target: DiskRef::Data(0),
+            progress: prog(OpKind::Rebuild),
+            read_errors: 0,
+        };
+        let scrub_rep = ScrubReport {
+            progress: prog(OpKind::Scrub),
+            clean_bytes: 4096,
+            repaired_bytes: 0,
+            repaired_parity: 0,
+            aborted: false,
+            repairs: Default::default(),
+        };
+
+        let mut cursor = state.peek.events(None, None).1;
+        let mut check_lifecycle =
+            |op: OpKind,
+             job: &crate::coordinator::jobs::BackgroundJob,
+             target: Option<JobTarget>,
+             initial: LiveJobSnapshot,
+             outcome: JobOutcome,
+             expected_disk: Option<&str>,
+             expected_start_guid: Option<Guid>,
+             expected_finish_guid: Option<Guid>| {
+                assert!(state.jobs.try_begin(job).is_some());
+                state.publish_job_started(job, target, initial);
+                state
+                    .jobs
+                    .apply_control(op, JobAction::Pause, &state.peek)
+                    .unwrap();
+                state
+                    .jobs
+                    .apply_control(op, JobAction::Resume, &state.peek)
+                    .unwrap();
+                let done = job.complete(outcome, JobTerminalState::Succeeded);
+                state.finish_job(job, done);
+
+                let (ev, latest, _) = state.peek.events(Some(cursor), None);
+                cursor = latest;
+                let kinds: Vec<_> = ev.into_iter().map(|e| e.kind).collect();
+                let disk = expected_disk.map(str::to_string);
+                assert_eq!(
+                    kinds,
+                    vec![
+                        EventKind::JobStarted {
+                            op,
+                            disk: disk.clone(),
+                            guid: expected_start_guid,
+                        },
+                        EventKind::JobPaused {
+                            op,
+                            disk: disk.clone(),
+                            guid: expected_start_guid,
+                        },
+                        EventKind::JobResumed {
+                            op,
+                            disk: disk.clone(),
+                            guid: expected_start_guid,
+                        },
+                        EventKind::JobFinished {
+                            op,
+                            disk,
+                            guid: expected_finish_guid,
+                            error: None,
+                            aborted: false,
+                        },
+                    ]
+                );
+            };
+
+        // Single-target & multi-target Clear (including 1-disk Clear JobFinished guid).
+        check_lifecycle(
+            OpKind::Clear,
+            &state.jobs.clear,
+            Some(JobTarget {
+                disk: "data-2".into(),
+                guid: Some(g1),
+            }),
+            LiveJobSnapshot::Clear(clear_rep),
+            JobOutcome::Clear {
+                disks: "data-2".into(),
+                report: clear_rep,
+            },
+            Some("data-2"),
+            Some(g1),
+            Some(g1),
+        );
+        check_lifecycle(
+            OpKind::Clear,
+            &state.jobs.clear,
+            Some(JobTarget {
+                disk: "data-2,data-3".into(),
+                guid: None,
+            }),
+            LiveJobSnapshot::Clear(clear_rep),
+            JobOutcome::Clear {
+                disks: "data-2,data-3".into(),
+                report: clear_rep,
+            },
+            Some("data-2,data-3"),
+            None,
+            None,
+        );
+
+        // Single-target & multi-target SyncParity.
+        for (disk, guid) in [("parity-1", Some(g2)), ("parity-1,parity-2", None)] {
+            check_lifecycle(
+                OpKind::SyncParity,
+                &state.jobs.sync_parity,
+                Some(JobTarget {
+                    disk: disk.into(),
+                    guid,
+                }),
+                LiveJobSnapshot::SyncParity(sync_rep),
+                JobOutcome::SyncParity {
+                    disks: disk.into(),
+                    report: sync_rep,
+                },
+                Some(disk),
+                guid,
+                guid,
+            );
+        }
+
+        // Rebuild preserves `new_part_guid` override on Succeeded.
+        check_lifecycle(
+            OpKind::Rebuild,
+            &state.jobs.rebuild,
+            Some(JobTarget {
+                disk: "data-0".into(),
+                guid: Some(g1),
+            }),
+            LiveJobSnapshot::Rebuild(rebuild_rep),
+            JobOutcome::Rebuild {
+                disk: "data-0".into(),
+                guid: Some(g_new),
+                dev_path: "/dev/spare".into(),
+                report: rebuild_rep,
+            },
+            Some("data-0"),
+            Some(g1),
+            Some(g_new),
+        );
+
+        // Diskless Scrub emits `disk: None, guid: None`.
+        check_lifecycle(
+            OpKind::Scrub,
+            &state.jobs.scrub,
+            None,
+            LiveJobSnapshot::Scrub(scrub_rep.clone()),
+            JobOutcome::Scrub { report: scrub_rep },
+            None,
+            None,
+            None,
+        );
 
         reactor.cancel_and_drain();
     }

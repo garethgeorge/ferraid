@@ -258,6 +258,16 @@ pub(crate) fn now_unix_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// Target disk metadata for a disk-scoped background job (`Rebuild`,
+/// `SyncParity`, `Clear`). `guid` is `Some` for single-target jobs and `None`
+/// for multi-target jobs so `JobStarted`/`JobPaused`/`JobResumed`/
+/// `JobFinished` never leak one member's GUID onto a multi-disk event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct JobTarget {
+    pub(crate) disk: String,
+    pub(crate) guid: Option<ferraid_core::meta::Guid>,
+}
+
 /// Bookkeeping for one class of background work: an at-most-one-running flag,
 /// its current [`LiveJobSnapshot`], and cooperative `Cancel` / `Pause` /
 /// `Resume` control cells.
@@ -272,7 +282,7 @@ pub(crate) struct BackgroundJob {
     cancellable: bool,
     pauseable: bool,
     snapshot: RefCell<Option<LiveJobSnapshot>>,
-    target_disk: RefCell<Option<(String, ferraid_core::meta::Guid)>>,
+    target_disk: RefCell<Option<JobTarget>>,
     cancelled: Cell<bool>,
     paused: Cell<bool>,
     preempted: Cell<bool>,
@@ -548,11 +558,11 @@ impl BackgroundJob {
         let _ = self.target_disk.take();
     }
 
-    pub(crate) fn set_target_disk(&self, disk: String, guid: ferraid_core::meta::Guid) {
-        *self.target_disk.borrow_mut() = Some((disk, guid));
+    pub(crate) fn set_target_disk(&self, target: JobTarget) {
+        *self.target_disk.borrow_mut() = Some(target);
     }
 
-    pub(crate) fn target_disk(&self) -> Option<(String, ferraid_core::meta::Guid)> {
+    pub(crate) fn target_disk(&self) -> Option<JobTarget> {
         self.target_disk.borrow().clone()
     }
 
@@ -959,7 +969,7 @@ fn apply_job_control_to(
         JobAction::Pause => {
             if job.request_pause() {
                 let (disk, guid) = match job.target_disk() {
-                    Some((d, g)) => (Some(d), Some(g)),
+                    Some(t) => (Some(t.disk), t.guid),
                     None => (None, None),
                 };
                 peek.emit_event(Severity::Info, EventKind::JobPaused { op, disk, guid });
@@ -974,7 +984,7 @@ fn apply_job_control_to(
         JobAction::Resume => {
             if job.request_resume() {
                 let (disk, guid) = match job.target_disk() {
-                    Some((d, g)) => (Some(d), Some(g)),
+                    Some(t) => (Some(t.disk), t.guid),
                     None => (None, None),
                 };
                 peek.emit_event(Severity::Info, EventKind::JobResumed { op, disk, guid });
@@ -1157,6 +1167,7 @@ pub(super) enum CheckpointAction {
 pub(super) struct CheckpointCadence {
     last_ckpt_cursor: Cell<u64>,
     last_ckpt_at: Cell<Instant>,
+    retry_after: Cell<Option<Instant>>,
     was_paused: Cell<bool>,
     bytes_threshold: u64,
     time_threshold: Duration,
@@ -1167,10 +1178,18 @@ impl CheckpointCadence {
         Self {
             last_ckpt_cursor: Cell::new(initial_cursor),
             last_ckpt_at: Cell::new(Instant::now()),
+            retry_after: Cell::new(None),
             was_paused: Cell::new(false),
             bytes_threshold,
             time_threshold,
         }
+    }
+
+    /// Bounded backoff after a failed flush or checkpoint write: prevents both
+    /// deferring retry for a full `bytes_threshold`/`time_threshold` window and
+    /// hammering `flush()` on every 256 KiB step.
+    fn retry_cooldown(&self) -> Duration {
+        self.time_threshold.min(Duration::from_secs(5))
     }
 
     /// Returns `true` once on the first step executed after resuming from a
@@ -1193,6 +1212,11 @@ impl CheckpointCadence {
         if job.is_paused() && !job.is_cancelled() {
             return CheckpointAction::Pause;
         }
+        if let Some(until) = self.retry_after.get()
+            && Instant::now() < until
+        {
+            return CheckpointAction::None;
+        }
         let prev_cursor = self.last_ckpt_cursor.get();
         let should_ckpt = cursor > prev_cursor
             && (cursor.saturating_sub(prev_cursor) >= self.bytes_threshold
@@ -1204,14 +1228,31 @@ impl CheckpointCadence {
         }
     }
 
-    /// Record that a checkpoint was persisted at `cursor` (marking `paused` if
-    /// this was a pause checkpoint).
+    /// Record that a checkpoint was durably persisted at `cursor` (marking
+    /// `paused` if `clean_pause = true` was written and must be cleared on
+    /// resume). Clears any active retry cooldown.
     pub(super) fn mark_checkpointed(&self, cursor: u64, paused: bool) {
         self.last_ckpt_cursor.set(cursor);
         self.last_ckpt_at.set(Instant::now());
+        self.retry_after.set(None);
         if paused {
             self.was_paused.set(true);
         }
+    }
+
+    /// Record that a flush or checkpoint write failed, keeping `last_ckpt_cursor`
+    /// and `last_ckpt_at` untouched while imposing a bounded retry cooldown so
+    /// periodic checkpoints retry promptly without storming `flush()` per step.
+    pub(super) fn mark_attempt_failed(&self) {
+        self.retry_after
+            .set(Some(Instant::now() + self.retry_cooldown()));
+    }
+
+    /// Record that at least one target persisted `clean_pause = true` even when
+    /// another sibling failed its pause flush, so resume still clears
+    /// `clean_pause = false` before stepping.
+    pub(super) fn mark_paused(&self) {
+        self.was_paused.set(true);
     }
 }
 
@@ -1227,24 +1268,22 @@ pub(super) enum TargetResolution {
 /// Reconcile any still-`Active` target in a multi-target background job
 /// (`ClearJob` or `SyncParityJob`) that has transitioned out of its in-progress
 /// health state into `Healthy` (promote) or a fatal state (fail).
-///
-/// Never holds `resolutions.borrow()` across `.await` so `on_promote` and
-/// `on_fail` can mutate `resolutions` cleanly.
-pub(super) async fn reconcile_target_transitions<PromoteFut, FailFut>(
+pub(super) async fn reconcile_target_transitions<T, PromoteFut, FailFut>(
+    targets: &[T],
+    dref_of: impl Fn(&T) -> DiskRef,
+    resolution_of: impl Fn(&T) -> TargetResolution,
     disk_health: impl Fn(DiskRef) -> Option<DiskHealth>,
-    drefs: impl IntoIterator<Item = DiskRef>,
-    resolutions: &RefCell<Vec<TargetResolution>>,
     mut on_promote: impl FnMut(usize) -> PromoteFut,
     mut on_fail: impl FnMut(usize) -> FailFut,
 ) where
     PromoteFut: Future<Output = ()>,
     FailFut: Future<Output = ()>,
 {
-    for (idx, dref) in drefs.into_iter().enumerate() {
-        if resolutions.borrow()[idx] != TargetResolution::Active {
+    for (idx, target) in targets.iter().enumerate() {
+        if resolution_of(target) != TargetResolution::Active {
             continue;
         }
-        match disk_health(dref) {
+        match disk_health(dref_of(target)) {
             Some(DiskHealth::Healthy) => on_promote(idx).await,
             None | Some(DiskHealth::Failed | DiskHealth::Absent | DiskHealth::ClearingFailed) => {
                 on_fail(idx).await;
@@ -1259,8 +1298,7 @@ pub(super) async fn reconcile_target_transitions<PromoteFut, FailFut>(
 /// precedence over per-target runtime failures.
 pub(super) fn resolve_multi_target_terminal<'a>(
     op_label: &str,
-    labels: impl IntoIterator<Item = &'a str>,
-    resolutions: &[TargetResolution],
+    targets: impl IntoIterator<Item = (&'a str, TargetResolution)>,
     commit_errors: &[String],
 ) -> JobTerminalState {
     if !commit_errors.is_empty() {
@@ -1271,13 +1309,17 @@ pub(super) fn resolve_multi_target_terminal<'a>(
             ),
         };
     }
-    let failed_labels: Vec<&str> = labels
-        .into_iter()
-        .zip(resolutions.iter())
-        .filter_map(|(label, &res)| (res == TargetResolution::Failed).then_some(label))
-        .collect();
+    let mut failed_labels = Vec::new();
+    let mut any_promoted = false;
+    for (label, res) in targets {
+        match res {
+            TargetResolution::Promoted => any_promoted = true,
+            TargetResolution::Failed => failed_labels.push(label),
+            TargetResolution::Active => {}
+        }
+    }
     if !failed_labels.is_empty() {
-        let suffix = if resolutions.contains(&TargetResolution::Promoted) {
+        let suffix = if any_promoted {
             "; remaining targets completed"
         } else {
             ""
@@ -1434,6 +1476,30 @@ impl CoordState {
         self.maybe_start_pending_sync_parity();
     }
 
+    /// Publish the start of a background job symmetrically to [`Self::finish_job`]:
+    /// record optional target metadata, install the initial live snapshot, sync
+    /// array state, publish a fresh [`CoreSnapshot`], and emit `EventKind::JobStarted`.
+    pub(super) fn publish_job_started(
+        &self,
+        job: &BackgroundJob,
+        target: Option<JobTarget>,
+        initial: LiveJobSnapshot,
+    ) {
+        let op = initial.kind();
+        let (disk, guid) = match &target {
+            Some(t) => (Some(t.disk.clone()), t.guid),
+            None => (None, None),
+        };
+        if let Some(target) = target {
+            job.set_target_disk(target);
+        }
+        job.publish_snapshot(initial);
+        self.sync_array_state();
+        self.publish_snapshot();
+        self.peek
+            .emit_event(Severity::Info, EventKind::JobStarted { op, disk, guid });
+    }
+
     /// Complete a background job with the load-bearing publication ordering:
     /// record `completed` into `self.jobs.history` BEFORE clearing active
     /// progress, sync array state, publish a fresh [`CoreSnapshot`], and emit
@@ -1443,16 +1509,10 @@ impl CoordState {
         let aborted = completed.is_aborted();
         let event_err = completed.error_message().map(str::to_string);
         let (disk, guid) = match &completed.outcome {
+            // Preserve `ReplaceJob`'s `new_part_guid` override on `Succeeded`.
             JobOutcome::Rebuild { disk, guid, .. } => (Some(disk.clone()), *guid),
-            JobOutcome::SyncParity { disks, .. } => {
-                let single_guid = (!disks.contains(','))
-                    .then(|| job.target_disk().map(|(_, g)| g))
-                    .flatten();
-                (Some(disks.clone()), single_guid)
-            }
-            JobOutcome::Clear { disks, .. } => (Some(disks.clone()), None),
             _ => match job.target_disk() {
-                Some((d, g)) => (Some(d), Some(g)),
+                Some(t) => (Some(t.disk), t.guid),
                 None => (None, None),
             },
         };
@@ -1572,6 +1632,13 @@ impl CoordState {
                     ready_tx.send(Ok(outcome));
                 }
                 Ok(None) => {
+                    // Intentionally keep `st.jobs.recovery` active (do NOT call
+                    // `finish_job`) until coordinator teardown: `admin.sock`,
+                    // `mon.sock`, and the 1 s `hk_task` are already live during
+                    // boot recovery, so clearing `jobs.recovery.running()` before
+                    // `abort_boot` finishes would unblock `run_idle_clear`,
+                    // online admin RPCs, and emit a spurious `Resyncing -> Healthy`
+                    // state transition.
                     log::info!("recovery interrupted by shutdown; resumes on the next start");
                     st.publish_snapshot();
                     st.peek.emit_event(
@@ -1590,6 +1657,10 @@ impl CoordState {
                     )));
                 }
                 Err(e) => {
+                    // Keep `st.jobs.recovery` active (same gating invariant as
+                    // `Ok(None)` above) and latch `shutdown_flag` immediately so
+                    // `hk_task` stops before `abort_boot` tears down the loop.
+                    st.shutdown_flag.set(true);
                     let msg = format!("recovery failed: {e}");
                     log::error!("{msg}");
                     st.publish_snapshot();
@@ -2437,12 +2508,12 @@ mod tests {
 
     #[test]
     fn multi_target_reconcile_and_terminal_resolution() {
-        let drefs = [
-            DiskRef::Data(0),
-            DiskRef::Data(1),
-            DiskRef::Data(2),
-            DiskRef::Data(3),
-            DiskRef::Data(4),
+        let targets: Vec<(DiskRef, Cell<TargetResolution>)> = vec![
+            (DiskRef::Data(0), Cell::new(TargetResolution::Promoted)), // already resolved -> skipped
+            (DiskRef::Data(1), Cell::new(TargetResolution::Active)),
+            (DiskRef::Data(2), Cell::new(TargetResolution::Active)),
+            (DiskRef::Data(3), Cell::new(TargetResolution::Active)),
+            (DiskRef::Data(4), Cell::new(TargetResolution::Active)),
         ];
         let disk_health = |dref| match dref {
             DiskRef::Data(0) | DiskRef::Data(1) => Some(DiskHealth::Healthy),
@@ -2451,51 +2522,43 @@ mod tests {
             // Data(4) absent -> treated as failed.
             _ => None,
         };
-        let resolutions = RefCell::new(vec![
-            TargetResolution::Promoted, // already resolved -> skipped
-            TargetResolution::Active,
-            TargetResolution::Active,
-            TargetResolution::Active,
-            TargetResolution::Active,
-        ]);
         let promoted = RefCell::new(Vec::new());
         let failed = RefCell::new(Vec::new());
 
         smol::block_on(reconcile_target_transitions(
+            &targets,
+            |t| t.0,
+            |t| t.1.get(),
             disk_health,
-            drefs,
-            &resolutions,
             |idx| {
                 let promoted = &promoted;
-                let resolutions = &resolutions;
+                let targets = &targets;
                 async move {
                     promoted.borrow_mut().push(idx);
-                    resolutions.borrow_mut()[idx] = TargetResolution::Promoted;
+                    targets[idx].1.set(TargetResolution::Promoted);
                 }
             },
             |idx| {
                 let failed = &failed;
-                let resolutions = &resolutions;
+                let targets = &targets;
                 async move {
                     failed.borrow_mut().push(idx);
-                    resolutions.borrow_mut()[idx] = TargetResolution::Failed;
+                    targets[idx].1.set(TargetResolution::Failed);
                 }
             },
         ));
         assert_eq!(*promoted.borrow(), vec![1]);
         assert_eq!(*failed.borrow(), vec![2, 4]);
-        assert_eq!(resolutions.borrow()[3], TargetResolution::Active);
+        assert_eq!(targets[3].1.get(), TargetResolution::Active);
 
         // Terminal precedence: commit errors beat runtime failures; partial failure notes survivors.
-        let labels = ["d0", "d1", "d2"];
         assert_eq!(
             resolve_multi_target_terminal(
                 "online clear",
-                labels,
-                &[
-                    TargetResolution::Promoted,
-                    TargetResolution::Promoted,
-                    TargetResolution::Promoted,
+                [
+                    ("d0", TargetResolution::Promoted),
+                    ("d1", TargetResolution::Promoted),
+                    ("d2", TargetResolution::Promoted),
                 ],
                 &[],
             ),
@@ -2504,11 +2567,10 @@ mod tests {
         assert_eq!(
             resolve_multi_target_terminal(
                 "online clear",
-                labels,
-                &[
-                    TargetResolution::Promoted,
-                    TargetResolution::Failed,
-                    TargetResolution::Failed,
+                [
+                    ("d0", TargetResolution::Promoted),
+                    ("d1", TargetResolution::Failed),
+                    ("d2", TargetResolution::Failed),
                 ],
                 &["d0: commit err".into()],
             ),
@@ -2519,11 +2581,10 @@ mod tests {
         assert_eq!(
             resolve_multi_target_terminal(
                 "parity sync",
-                labels,
-                &[
-                    TargetResolution::Promoted,
-                    TargetResolution::Failed,
-                    TargetResolution::Promoted,
+                [
+                    ("d0", TargetResolution::Promoted),
+                    ("d1", TargetResolution::Failed),
+                    ("d2", TargetResolution::Promoted),
                 ],
                 &[],
             ),
@@ -2532,10 +2593,74 @@ mod tests {
             }
         );
         assert_eq!(
-            resolve_multi_target_terminal("parity sync", ["p1"], &[TargetResolution::Failed], &[],),
+            resolve_multi_target_terminal("parity sync", [("p1", TargetResolution::Failed)], &[]),
             JobTerminalState::Failed {
                 message: "parity sync failed on p1".into(),
             }
+        );
+    }
+
+    #[test]
+    fn checkpoint_cadence_retry_cooldown_avoids_flush_storm_and_retries_after_backoff() {
+        let job = BackgroundJob::new(1, true);
+        assert!(job.try_begin(1));
+        let shutdown = Cell::new(false);
+
+        // 1. Cooldown clamps at 5 s for large `time_threshold` and suppresses
+        //    immediate per-step flush storms while never blocking Pause/Shutdown.
+        let long_cadence = CheckpointCadence::new(0, 1024, Duration::from_secs(60));
+        assert_eq!(long_cadence.retry_cooldown(), Duration::from_secs(5));
+        assert_eq!(
+            long_cadence.evaluate(1024, &job, &shutdown),
+            CheckpointAction::Periodic
+        );
+        long_cadence.mark_attempt_failed();
+        assert_eq!(
+            long_cadence.evaluate(1024 + 256, &job, &shutdown),
+            CheckpointAction::None,
+            "failed checkpoint must not hammer flush() on the next 256 KiB step"
+        );
+        assert!(job.request_pause());
+        assert_eq!(
+            long_cadence.evaluate(1024 + 256, &job, &shutdown),
+            CheckpointAction::Pause,
+            "retry cooldown must never suppress Pause checkpoints"
+        );
+        assert!(job.request_resume());
+        shutdown.set(true);
+        assert_eq!(
+            long_cadence.evaluate(1024 + 256, &job, &shutdown),
+            CheckpointAction::DeferShutdown
+        );
+        shutdown.set(false);
+
+        // 2. Small `time_threshold` bounds retry cooldown to `time_threshold`,
+        //    retrying promptly once elapsed and resetting once checkpoint succeeds.
+        let short_cadence = CheckpointCadence::new(0, 1024, Duration::from_millis(25));
+        assert_eq!(short_cadence.retry_cooldown(), Duration::from_millis(25));
+        assert_eq!(
+            short_cadence.evaluate(1024, &job, &shutdown),
+            CheckpointAction::Periodic
+        );
+        short_cadence.mark_attempt_failed();
+        assert_eq!(
+            short_cadence.evaluate(1280, &job, &shutdown),
+            CheckpointAction::None
+        );
+        std::thread::sleep(Duration::from_millis(35));
+        assert_eq!(
+            short_cadence.evaluate(1280, &job, &shutdown),
+            CheckpointAction::Periodic,
+            "must retry once bounded cooldown elapses without waiting for another bytes_threshold"
+        );
+        short_cadence.mark_checkpointed(1280, false);
+        assert_eq!(
+            short_cadence.evaluate(1280 + 512, &job, &shutdown),
+            CheckpointAction::None
+        );
+        assert_eq!(
+            short_cadence.evaluate(1280 + 1024, &job, &shutdown),
+            CheckpointAction::Periodic
         );
     }
 }

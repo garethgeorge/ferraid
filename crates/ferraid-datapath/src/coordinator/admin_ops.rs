@@ -731,16 +731,7 @@ impl CoordState {
             return;
         }
         let total = self.boot.parity_cover;
-        job.publish_snapshot(kind.empty_snapshot(total));
-        self.publish_snapshot();
-        self.peek.emit_event(
-            Severity::Info,
-            EventKind::JobStarted {
-                op,
-                disk: None,
-                guid: None,
-            },
-        );
+        self.publish_job_started(job, None, kind.empty_snapshot(total));
         let _ = done.send(Ok(JobHandle::new(op, self.boot.boot_id, job_id)));
 
         let state = Rc::clone(self);

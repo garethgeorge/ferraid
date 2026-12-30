@@ -23,7 +23,7 @@
 //!   with `parity_epoch += 1` and removes its `checkpoints.state` entry while
 //!   allowing any healthy sibling syncing parity to finish.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -32,62 +32,73 @@ use ferraid_core::checkpoints::{TaskCheckpoint, TaskKind};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::meta::{MemberState, PoolGuid, format_member_display};
 use ferraid_core::parity::MAX_PARITY;
-use ferraid_proto::status::{EventKind, JobOutcome, JobTerminalState, LiveJobSnapshot, Severity};
+use ferraid_proto::status::{JobOutcome, JobTerminalState, LiveJobSnapshot};
 
 use super::CoordState;
 use super::boot::SyncParityTargetPlan;
 use super::jobs::{
-    CheckpointAction, CheckpointCadence, StepJobOutcome, TargetResolution,
+    CheckpointAction, CheckpointCadence, JobTarget, StepJobOutcome, TargetResolution,
     drive_step_job_with_hook, reconcile_target_transitions, resolve_extra_replica,
     resolve_multi_target_terminal,
 };
 use crate::disk::checkpoints::checkpoints_path;
 
+struct SyncParityTarget {
+    plan: SyncParityTargetPlan,
+    resolution: Cell<TargetResolution>,
+    persisted_cursor: Cell<u64>,
+}
+
 struct SyncParityJob {
     state: Rc<CoordState>,
-    targets: Vec<SyncParityTargetPlan>,
+    targets: Vec<SyncParityTarget>,
     array_guid: PoolGuid,
     checkpoints_file: PathBuf,
     total_bytes: u64,
     disk_label: String,
     primary_dref: DiskRef,
-    primary_guid: ferraid_core::meta::Guid,
     initial_min_cursor: u64,
     recompute_regions: Vec<u64>,
-    resolutions: RefCell<Vec<TargetResolution>>,
-    persisted_cursors: RefCell<Vec<u64>>,
     commit_errors: RefCell<Vec<String>>,
 }
 
 impl SyncParityJob {
-    fn new(state: Rc<CoordState>, targets: Vec<SyncParityTargetPlan>) -> Self {
-        debug_assert!(!targets.is_empty());
+    fn new(state: Rc<CoordState>, plans: Vec<SyncParityTargetPlan>) -> Self {
+        debug_assert!(!plans.is_empty());
         let array_guid =
             PoolGuid::try_new(state.boot.array_guid).expect("boot array_guid must be non-zero");
         let checkpoints_file =
             checkpoints_path(&state.boot.intent_log_dir, &state.boot.array_guid.to_hex());
         let total_bytes = state.boot.parity_cover;
-        let disk_label = targets
+        let disk_label = plans
             .iter()
             .map(|t| t.label.as_str())
             .collect::<Vec<_>>()
             .join(",");
-        let primary_dref = targets[0].dref;
-        let primary_guid = targets[0].part_uuid.as_guid();
-        let initial_min_cursor = targets
+        let primary_dref = plans[0].dref;
+        let initial_min_cursor = plans
             .iter()
             .map(|t| t.start_bytes)
             .min()
             .unwrap_or(0)
             .min(total_bytes);
-        let mut recompute_regions: Vec<u64> = targets
+        let mut recompute_regions: Vec<u64> = plans
             .iter()
             .flat_map(|t| t.recompute_regions.iter().copied())
             .collect();
         recompute_regions.sort_unstable();
         recompute_regions.dedup();
-        let persisted_cursors = targets.iter().map(|t| t.start_bytes).collect();
-        let resolutions = vec![TargetResolution::Active; targets.len()];
+        let targets = plans
+            .into_iter()
+            .map(|plan| {
+                let start = plan.start_bytes;
+                SyncParityTarget {
+                    plan,
+                    resolution: Cell::new(TargetResolution::Active),
+                    persisted_cursor: Cell::new(start),
+                }
+            })
+            .collect();
 
         Self {
             state,
@@ -97,11 +108,8 @@ impl SyncParityJob {
             total_bytes,
             disk_label,
             primary_dref,
-            primary_guid,
             initial_min_cursor,
             recompute_regions,
-            resolutions: RefCell::new(resolutions),
-            persisted_cursors: RefCell::new(persisted_cursors),
             commit_errors: RefCell::new(Vec::new()),
         }
     }
@@ -120,65 +128,73 @@ impl SyncParityJob {
         }
     }
 
+    fn min_active_persisted_cursor(&self, fallback: u64) -> u64 {
+        self.targets
+            .iter()
+            .filter(|t| t.resolution.get() == TargetResolution::Active)
+            .map(|t| t.persisted_cursor.get())
+            .min()
+            .unwrap_or(fallback)
+    }
+
     fn build_checkpoint_entry(
         &self,
-        idx: usize,
+        t: &SyncParityTarget,
         cursor_bytes: u64,
         clean_pause: bool,
     ) -> TaskCheckpoint {
-        let t = &self.targets[idx];
         TaskCheckpoint {
             task_kind: TaskKind::SyncParity,
             clean_pause,
             phase: 0,
-            old_part_uuid: t.part_uuid,
-            new_part_uuid: t.part_uuid,
-            new_meta_part_uuid: t.meta_part_uuid,
-            new_intent_part_uuid: t.intent_part_uuid,
+            old_part_uuid: t.plan.part_uuid,
+            new_part_uuid: t.plan.part_uuid,
+            new_meta_part_uuid: t.plan.meta_part_uuid,
+            new_intent_part_uuid: t.plan.intent_part_uuid,
             cursor_bytes,
-            parity_epoch: t.parity_epoch,
+            parity_epoch: t.plan.parity_epoch,
         }
     }
 
-    async fn upsert_entries(&self, entries: Vec<TaskCheckpoint>) {
-        let _ = self
-            .state
+    async fn upsert_entries(&self, entries: Vec<TaskCheckpoint>) -> bool {
+        self.state
             .persist_checkpoints_offload(
                 &self.checkpoints_file,
                 self.array_guid,
                 entries,
                 &self.disk_label,
             )
-            .await;
+            .await
+            .is_ok()
     }
 
     async fn remove_entry(&self, idx: usize) {
+        let t = &self.targets[idx].plan;
         self.state
             .remove_checkpoint_offload(
                 &self.checkpoints_file,
                 self.array_guid,
-                self.targets[idx].part_uuid,
-                &self.targets[idx].label,
+                t.part_uuid,
+                &t.label,
             )
             .await;
     }
 
     fn current_live_cursors(&self) -> Vec<u64> {
         let core_cursors = self.state.core.rebuild_parity_cursors();
-        let persisted = self.persisted_cursors.borrow();
         self.targets
             .iter()
-            .enumerate()
-            .map(|(idx, t)| {
+            .map(|t| {
                 core_cursors
-                    .and_then(|c| c.get(t.parity_idx).copied().flatten())
-                    .unwrap_or(persisted[idx])
+                    .and_then(|c| c.get(t.plan.parity_idx).copied().flatten())
+                    .unwrap_or_else(|| t.persisted_cursor.get())
             })
             .collect()
     }
 
     async fn promote_target(&self, idx: usize) {
-        let t = &self.targets[idx];
+        let target = &self.targets[idx];
+        let t = &target.plan;
         let part_uuid = t.part_uuid;
         let extra = resolve_extra_replica(
             part_uuid,
@@ -208,7 +224,7 @@ impl SyncParityJob {
                     .await;
                 match commit {
                     Ok(seqno) => {
-                        self.resolutions.borrow_mut()[idx] = TargetResolution::Promoted;
+                        target.resolution.set(TargetResolution::Promoted);
                         self.remove_entry(idx).await;
                         self.state.sync_array_state();
                         self.state.publish_snapshot();
@@ -228,7 +244,8 @@ impl SyncParityJob {
     }
 
     async fn persist_failed_target(&self, idx: usize) {
-        let t = &self.targets[idx];
+        let target = &self.targets[idx];
+        let t = &target.plan;
         let guid = t.part_uuid.as_guid();
         let display = format_member_display(&t.label, guid);
         self.state.record_runtime_disk_failures(&[guid]);
@@ -246,7 +263,7 @@ impl SyncParityJob {
                 );
             }
         }
-        self.resolutions.borrow_mut()[idx] = TargetResolution::Failed;
+        target.resolution.set(TargetResolution::Failed);
         self.remove_entry(idx).await;
         self.state.sync_array_state();
         self.state.publish_snapshot();
@@ -256,102 +273,94 @@ impl SyncParityJob {
     /// (either promoted to `Healthy` or fatally marked `Failed`).
     async fn reconcile_target_transitions(&self) {
         reconcile_target_transitions(
+            &self.targets,
+            |t| t.plan.dref,
+            |t| t.resolution.get(),
             |dref| self.state.core.disk_health(dref),
-            self.targets.iter().map(|t| t.dref),
-            &self.resolutions,
             |idx| self.promote_target(idx),
             |idx| self.persist_failed_target(idx),
         )
         .await;
     }
 
-    async fn write_active_checkpoints(
-        &self,
-        cursors: &[u64],
-        clean_flags: &[bool],
-        write_mask: &[bool],
-    ) {
-        let mut entries = Vec::new();
-        {
-            let res = self.resolutions.borrow();
-            let mut persisted = self.persisted_cursors.borrow_mut();
-            for idx in 0..self.targets.len() {
-                if res[idx] != TargetResolution::Active {
-                    continue;
-                }
-                if write_mask[idx] {
-                    persisted[idx] = cursors[idx];
-                    entries.push(self.build_checkpoint_entry(idx, cursors[idx], clean_flags[idx]));
-                }
-            }
-        }
-        self.upsert_entries(entries).await;
+    async fn clear_clean_pause_on_resume(&self) {
+        let entries: Vec<TaskCheckpoint> = self
+            .targets
+            .iter()
+            .filter(|t| t.resolution.get() == TargetResolution::Active)
+            .map(|t| self.build_checkpoint_entry(t, t.persisted_cursor.get(), false))
+            .collect();
+        let _ = self.upsert_entries(entries).await;
     }
 
-    async fn flush_targets_and_checkpoint(&self) {
+    async fn flush_targets_and_checkpoint(&self) -> bool {
         let live_cursors = self.current_live_cursors();
         let flush_res = self.state.core.flush_rebuilding_parities().await;
         self.reconcile_target_transitions().await;
 
-        let mut write_mask = vec![false; self.targets.len()];
-        let clean_flags = vec![false; self.targets.len()];
-        {
-            let res = self.resolutions.borrow();
-            for (idx, t) in self.targets.iter().enumerate() {
-                if res[idx] != TargetResolution::Active {
-                    continue;
+        let mut all_flushed = true;
+        let mut entries = Vec::new();
+        for (idx, t) in self.targets.iter().enumerate() {
+            if t.resolution.get() != TargetResolution::Active {
+                continue;
+            }
+            match flush_res.get(t.plan.parity_idx).and_then(|o| o.as_ref()) {
+                Some(Ok(())) => {
+                    t.persisted_cursor.set(live_cursors[idx]);
+                    entries.push(self.build_checkpoint_entry(t, live_cursors[idx], false));
                 }
-                match flush_res.get(t.parity_idx).and_then(|o| o.as_ref()) {
-                    Some(Ok(())) => write_mask[idx] = true,
-                    Some(Err(e)) => {
-                        log::warn!(
-                            "SyncParity checkpoint flush of {} at offset {} failed: {e}",
-                            t.label,
-                            live_cursors[idx]
-                        );
-                    }
-                    None => {}
+                Some(Err(e)) => {
+                    all_flushed = false;
+                    log::warn!(
+                        "SyncParity checkpoint flush of {} at offset {} failed: {e}",
+                        t.plan.label,
+                        live_cursors[idx]
+                    );
+                }
+                None => {
+                    all_flushed = false;
                 }
             }
         }
-        self.write_active_checkpoints(&live_cursors, &clean_flags, &write_mask)
-            .await;
+        self.upsert_entries(entries).await && all_flushed
     }
 
-    async fn flush_all_and_checkpoint_clean_pause(&self) {
+    async fn flush_all_and_checkpoint_clean_pause(&self) -> (bool, bool) {
         let live_cursors = self.current_live_cursors();
         let core_ok = self.state.flush_all_for_pause(&self.disk_label).await;
         let target_flushes: [Option<ferraid_core::blockdev::DevResult<()>>; MAX_PARITY] =
             self.state.core.flush_rebuilding_parities().await;
         self.reconcile_target_transitions().await;
 
-        let mut write_mask = vec![false; self.targets.len()];
-        let mut clean_flags = vec![false; self.targets.len()];
-        let mut effective_cursors = live_cursors;
-        {
-            let res = self.resolutions.borrow();
-            let persisted = self.persisted_cursors.borrow();
-            for (idx, t) in self.targets.iter().enumerate() {
-                if res[idx] != TargetResolution::Active {
-                    continue;
-                }
-                let target_ok = matches!(
-                    target_flushes.get(t.parity_idx).and_then(|o| o.as_ref()),
-                    Some(Ok(()))
-                );
-                write_mask[idx] = true;
-                if target_ok {
-                    clean_flags[idx] = core_ok;
-                } else {
-                    // Target flush failed: never advance durable cursor beyond
-                    // last known flushed offset, and mark unclean.
-                    effective_cursors[idx] = persisted[idx];
-                    clean_flags[idx] = false;
-                }
+        let mut all_flushed = true;
+        let mut any_clean = false;
+        let mut entries = Vec::new();
+        for (idx, t) in self.targets.iter().enumerate() {
+            if t.resolution.get() != TargetResolution::Active {
+                continue;
             }
+            let target_ok = matches!(
+                target_flushes
+                    .get(t.plan.parity_idx)
+                    .and_then(|o| o.as_ref()),
+                Some(Ok(()))
+            );
+            let (cursor, clean) = if target_ok {
+                t.persisted_cursor.set(live_cursors[idx]);
+                if core_ok {
+                    any_clean = true;
+                }
+                (live_cursors[idx], core_ok)
+            } else {
+                // Target flush failed: never advance durable cursor beyond
+                // last known flushed offset, and mark unclean.
+                all_flushed = false;
+                (t.persisted_cursor.get(), false)
+            };
+            entries.push(self.build_checkpoint_entry(t, cursor, clean));
         }
-        self.write_active_checkpoints(&effective_cursors, &clean_flags, &write_mask)
-            .await;
+        let persisted = self.upsert_entries(entries).await;
+        (persisted && all_flushed, any_clean)
     }
 
     async fn drive_sync(&self) -> StepJobOutcome<RebuildReport> {
@@ -369,10 +378,7 @@ impl SyncParityJob {
                 let cadence = &cadence;
                 async move {
                     if cadence.take_resumed_from_pause() {
-                        let cursors = self.persisted_cursors.borrow().clone();
-                        let clean = vec![false; self.targets.len()];
-                        let mask = vec![true; self.targets.len()];
-                        self.write_active_checkpoints(&cursors, &clean, &mask).await;
+                        self.clear_clean_pause_on_resume().await;
                     }
                     self.state.core.rebuild_step(step_bytes).await
                 }
@@ -393,12 +399,29 @@ impl SyncParityJob {
                     match action {
                         CheckpointAction::DeferShutdown | CheckpointAction::None => {}
                         CheckpointAction::Pause => {
-                            self.flush_all_and_checkpoint_clean_pause().await;
-                            cadence.mark_checkpointed(cursor, true);
+                            let (all_ok, any_clean) =
+                                self.flush_all_and_checkpoint_clean_pause().await;
+                            if all_ok {
+                                cadence.mark_checkpointed(
+                                    self.min_active_persisted_cursor(cursor),
+                                    any_clean,
+                                );
+                            } else {
+                                if any_clean {
+                                    cadence.mark_paused();
+                                }
+                                cadence.mark_attempt_failed();
+                            }
                         }
                         CheckpointAction::Periodic => {
-                            self.flush_targets_and_checkpoint().await;
-                            cadence.mark_checkpointed(cursor, false);
+                            if self.flush_targets_and_checkpoint().await {
+                                cadence.mark_checkpointed(
+                                    self.min_active_persisted_cursor(cursor),
+                                    false,
+                                );
+                            } else {
+                                cadence.mark_attempt_failed();
+                            }
                         }
                     }
                 }
@@ -411,11 +434,12 @@ impl SyncParityJob {
         // Persist initial checkpoint entries (`clean_pause = false`) before
         // stepping so a crash before the first periodic checkpoint is visible.
         {
-            let init_cursors: Vec<u64> = self.targets.iter().map(|t| t.start_bytes).collect();
-            let clean = vec![false; self.targets.len()];
-            let mask = vec![true; self.targets.len()];
-            self.write_active_checkpoints(&init_cursors, &clean, &mask)
-                .await;
+            let init_entries: Vec<TaskCheckpoint> = self
+                .targets
+                .iter()
+                .map(|t| self.build_checkpoint_entry(t, t.plan.start_bytes, false))
+                .collect();
+            let _ = self.upsert_entries(init_entries).await;
         }
 
         let fallback_report = self.initial_report();
@@ -444,14 +468,15 @@ impl SyncParityJob {
                 self.reconcile_target_transitions().await;
                 let terminal = resolve_multi_target_terminal(
                     "parity sync",
-                    self.targets.iter().map(|t| t.label.as_str()),
-                    &self.resolutions.borrow(),
+                    self.targets
+                        .iter()
+                        .map(|t| (t.plan.label.as_str(), t.resolution.get())),
                     &self.commit_errors.borrow(),
                 );
                 (report, terminal)
             }
             StepJobOutcome::Interrupted(last) => {
-                self.flush_all_and_checkpoint_clean_pause().await;
+                let _ = self.flush_all_and_checkpoint_clean_pause().await;
                 let _ = self.state.core.detach_parity_sync();
                 log::info!(
                     "parity sync of {} interrupted by shutdown; resumes from checkpoints.state on next start",
@@ -547,21 +572,13 @@ impl CoordState {
         }
 
         let job = SyncParityJob::new(Rc::clone(self), targets);
-        self.jobs
-            .sync_parity
-            .set_target_disk(job.disk_label.clone(), job.primary_guid);
-        self.jobs
-            .sync_parity
-            .publish_snapshot(LiveJobSnapshot::SyncParity(job.initial_report()));
-        self.sync_array_state();
-        self.publish_snapshot();
-        self.peek.emit_event(
-            Severity::Info,
-            EventKind::JobStarted {
-                op: OpKind::SyncParity,
-                disk: Some(job.disk_label.clone()),
-                guid: (job.targets.len() == 1).then_some(job.primary_guid),
-            },
+        self.publish_job_started(
+            &self.jobs.sync_parity,
+            Some(JobTarget {
+                disk: job.disk_label.clone(),
+                guid: (job.targets.len() == 1).then_some(job.targets[0].plan.part_uuid.as_guid()),
+            }),
+            LiveJobSnapshot::SyncParity(job.initial_report()),
         );
         log::info!(
             "starting online parity sync for {} (min start offset {})",
