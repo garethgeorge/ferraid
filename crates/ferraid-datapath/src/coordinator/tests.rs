@@ -5895,7 +5895,7 @@ pub(super) fn build_inprocess_coord_state_full(
     exe: &Rc<smol::LocalExecutor<'static>>,
     channel: &Arc<DoorbellChannel<CoordMsg>>,
     doorbell_buf: &mut Box<u64>,
-) -> (Rc<CoordState>, Option<boot::MatchedResumeSpare>) {
+) -> (Rc<CoordState>, Option<replace::ReplaceParams>) {
     let boot = assemble_core(opts, reactor, exe, channel, doorbell_buf).unwrap();
     let (state, plans) = CoordState::from_boot_assembly_for_test(
         boot,
@@ -7353,7 +7353,7 @@ fn boot_handles_absent_clearing_disk_missing_syncing_intent_clamps_parity_tail_a
  {
     use ferraid_core::checkpoints::CLEAR_PHASE_PARITY_TAIL;
 
-    // Part A (`boot.rs:994-998`): Absent `MemberState::Clearing` data disk boots as
+    // Part A (`boot/assemble.rs`): Absent `MemberState::Clearing` data disk boots as
     // `DataMemberInit::ClearingFailed` while keeping `MemberState::Clearing` and Healthy P = 1 state.
     {
         let fx = create_gpt_fixture_sized("abs_clear", "absclear", 4 << 20, 64 << 10);
@@ -7381,7 +7381,7 @@ fn boot_handles_absent_clearing_disk_missing_syncing_intent_clamps_parity_tail_a
         stop_clean(boot);
     }
 
-    // Part B (`boot.rs:1037-1041`): Present `MemberState::Syncing` parity whose host intent
+    // Part B (`boot/assemble.rs`): Present `MemberState::Syncing` parity whose host intent
     // file is missing on read-only boot degrades to `ParityMemberInit::Failed` without
     // creating the missing file.
     {
@@ -7414,7 +7414,7 @@ fn boot_handles_absent_clearing_disk_missing_syncing_intent_clamps_parity_tail_a
         stop_clean(boot);
     }
 
-    // Part C (`boot.rs:1714-1719`): Oversized clearing disk with `CLEAR_PHASE_PARITY_TAIL`
+    // Part C (`boot/assemble.rs`): Oversized clearing disk with `CLEAR_PHASE_PARITY_TAIL`
     // checkpoint clamps unaligned / out-of-bounds cursors into `[existing_cover..=eff_end]`
     // and resumes cleanly to promotion.
     {
@@ -7483,7 +7483,7 @@ fn boot_handles_absent_clearing_disk_missing_syncing_intent_clamps_parity_tail_a
         }
     }
 
-    // Part D (`boot.rs:1337-1345`): `checkpoints.state` carrying a mismatched `array_guid`
+    // Part D (`boot/assemble.rs`): `checkpoints.state` carrying a mismatched `array_guid`
     // is discarded on R/O boot (file preserved) and discarded + removed on R/W boot.
     {
         let fx = create_gpt_fixture_sized("cp_mismatch", "cpmis", 4 << 20, 64 << 10);

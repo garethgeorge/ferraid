@@ -47,7 +47,7 @@ use super::crash_fault_corrupt::{ClearIdleCounters, spawn_clear_idle_task};
 /// `recover()`: reopen builds a fresh core (RAM health resets to Healthy),
 /// but in production the config's `state: failed` persists across restart
 /// and boot re-applies it before recovery. For a PARITY victim this mirrors
-/// production exactly (`coordinator/boot.rs`: failed states applied, then
+/// production exactly (`coordinator/boot/assemble.rs`: failed states applied, then
 /// recovery completes on the survivors, never trusting or writing the
 /// failed member). For a DATA victim the restart leg is AHEAD of what
 /// production allows today — boot refuses to start with a failed data

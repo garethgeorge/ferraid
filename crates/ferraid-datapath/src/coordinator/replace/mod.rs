@@ -145,6 +145,7 @@ struct PreparedSpare {
     new_payload_len: u64,
 }
 
+#[derive(Debug, Clone)]
 pub(crate) struct ReplaceParams {
     pub(crate) disk: String,
     pub(crate) resolved: (DiskRef, Guid, MemberRole),

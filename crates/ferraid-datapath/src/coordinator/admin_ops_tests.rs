@@ -938,9 +938,10 @@ fn on_execute_classifies_self_replace_from_held_fd_without_preopen_stat() {
 
 #[test]
 fn admin_ops_reattach_drift_drain_inflight_zero_replicas_resumed_errors_and_sweep_abort() {
-    use crate::coordinator::boot::{MatchedResumeSpare, StartOptions};
+    use crate::coordinator::boot::StartOptions;
     use crate::coordinator::jobs::TestRebuildGate;
     use crate::coordinator::mailbox::{CoordMsg, DoorbellChannel};
+    use crate::coordinator::replace::ReplaceParams;
     use crate::coordinator::tests::{
         build_inprocess_coord_state_full, create_gpt_fixture_sized, pump_inprocess_until,
     };
@@ -1114,18 +1115,17 @@ fn admin_ops_reattach_drift_drain_inflight_zero_replicas_resumed_errors_and_swee
     //    (b) unresolvable member (`ReplaceJob::new` Err) aborts cleanly.
     {
         let bogus_pu = PayloadPartUuid::try_from(generate_guid().unwrap()).unwrap();
-        let missing_plan = MatchedResumeSpare {
-            member_label: "data-0".into(),
-            dref: DiskRef::Data(0),
-            role: MemberRole::Data,
-            old_guid: generate_guid().unwrap(),
-            expected_payload_uuid: bogus_pu,
-            expected_meta_uuid: None,
-            cursor_bytes: 0,
-            recompute_regions: Vec::new(),
-            new_intent_part_uuid: None,
+        let missing_plan = ReplaceParams {
+            disk: "data-0".into(),
+            resolved: (DiskRef::Data(0), generate_guid().unwrap(), MemberRole::Data),
+            spare_path_buf: fx._dir.path().join("does_not_exist.img"),
             self_replace: false,
-            spare_path: fx._dir.path().join("does_not_exist.img"),
+            start_bytes: 0,
+            recompute_regions: Vec::new(),
+            expected_payload_uuid: Some(bogus_pu),
+            expected_meta_uuid: None,
+            target_intent_part_uuid: None,
+            resuming: true,
         };
         state.start_resumed_rebuild(missing_plan);
         pump_inprocess_until(
@@ -1139,18 +1139,21 @@ fn admin_ops_reattach_drift_drain_inflight_zero_replicas_resumed_errors_and_swee
 
         let real_spare = fx._dir.path().join("resume_bad_member_spare.img");
         make_sparse(&real_spare, 4 << 20);
-        let bad_member_plan = MatchedResumeSpare {
-            member_label: "data-99".into(),
-            dref: DiskRef::Data(99),
-            role: MemberRole::Data,
-            old_guid: generate_guid().unwrap(),
-            expected_payload_uuid: bogus_pu,
-            expected_meta_uuid: None,
-            cursor_bytes: 0,
-            recompute_regions: Vec::new(),
-            new_intent_part_uuid: None,
+        let bad_member_plan = ReplaceParams {
+            disk: "data-99".into(),
+            resolved: (
+                DiskRef::Data(99),
+                generate_guid().unwrap(),
+                MemberRole::Data,
+            ),
+            spare_path_buf: real_spare,
             self_replace: false,
-            spare_path: real_spare,
+            start_bytes: 0,
+            recompute_regions: Vec::new(),
+            expected_payload_uuid: Some(bogus_pu),
+            expected_meta_uuid: None,
+            target_intent_part_uuid: None,
+            resuming: true,
         };
         state.start_resumed_rebuild(bad_member_plan);
         pump_inprocess_until(

@@ -12,7 +12,6 @@ use ferraid_core::meta::{Guid, MemberRole, PayloadPartUuid};
 use ferraid_proto::status::JobHandle;
 
 use super::super::CoordState;
-use super::super::boot::MatchedResumeSpare;
 use super::super::faults::check_member_failed_health;
 use super::super::jobs::BackgroundJob;
 use super::super::mailbox::wake_doorbell;
@@ -384,21 +383,18 @@ impl CoordState {
         });
     }
 
-    pub(in crate::coordinator) fn start_resumed_rebuild(self: &Rc<Self>, plan: MatchedResumeSpare) {
+    pub(in crate::coordinator) fn start_resumed_rebuild(self: &Rc<Self>, params: ReplaceParams) {
         if self.boot.read_only || self.shutdown_flag.get() {
             return;
         }
-        let role = plan.role;
+        let role = params.resolved.2;
         if let Err(msg) = self.claim_replace_slot(role) {
-            log::warn!(
-                "skipping boot resume replace for {}: {msg}",
-                plan.member_label
-            );
+            log::warn!("skipping boot resume replace for {}: {msg}", params.disk);
             return;
         }
         let state = Rc::clone(self);
         self.spawn(async move {
-            let spare_path = plan.spare_path.clone();
+            let spare_path = params.spare_path_buf.clone();
             let open_res = state
                 .run_offload(move || {
                     let backing = open_exclusive_backing::<ReadWrite>(&spare_path)
@@ -413,31 +409,17 @@ impl CoordState {
                 Ok(Err(e)) | Err(e) => {
                     log::error!(
                         "could not open resumed replace spare {} for {}: {e}",
-                        plan.spare_path.display(),
-                        plan.member_label
+                        params.spare_path_buf.display(),
+                        params.disk
                     );
                     state.abort_replace_and_resume_boot_chain(role);
                     return;
                 }
             };
-            let disk_name = plan.member_label.clone();
-            let spare_display = plan.spare_path.clone();
-            let cursor_bytes = plan.cursor_bytes;
-            let job = match ReplaceJob::new(
-                Rc::clone(&state),
-                ReplaceParams {
-                    disk: plan.member_label,
-                    resolved: (plan.dref, plan.old_guid, plan.role),
-                    spare_path_buf: plan.spare_path,
-                    self_replace: plan.self_replace,
-                    start_bytes: cursor_bytes,
-                    recompute_regions: plan.recompute_regions,
-                    expected_payload_uuid: Some(plan.expected_payload_uuid),
-                    expected_meta_uuid: plan.expected_meta_uuid,
-                    target_intent_part_uuid: plan.new_intent_part_uuid,
-                    resuming: true,
-                },
-            ) {
+            let disk_name = params.disk.clone();
+            let spare_display = params.spare_path_buf.clone();
+            let cursor_bytes = params.start_bytes;
+            let job = match ReplaceJob::new(Rc::clone(&state), params) {
                 Ok(j) => j,
                 Err(e) => {
                     log::error!("could not initialize resumed replace for {disk_name}: {e}");

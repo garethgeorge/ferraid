@@ -135,7 +135,7 @@ fn try_eject_fatal<D: BlockDev>(
 
 /// Apply uniform [`ConfigUpdateOutcome`] failure-handling and replica-ejection
 /// rules to `mirror`, shared by runtime [`ConfigCommitGuard::commit`] and boot
-/// fencing (`boot::drive_boot_update`).
+/// fencing (`boot::assemble::drive_boot_mirror_op`).
 ///
 /// Invariants:
 /// - `Committed`: asserts `durable_replicas >= 1`, ejects fatally-failed disk

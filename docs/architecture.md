@@ -152,7 +152,7 @@ There is no separate full-stripe write path; every write covers the exact aligne
 - **Hot-path pooling & lock wake batching:** `ArrayCore::scratch` scales to `((data.len() + parity.len()) * 4).max(64)` to avoid churn on concurrent RMW / wide degraded reads. `RangeLockTable` (`crates/ferraid-core/src/sync/range_lock.rs`) reuses `earlier_ranges` and `wake_overflow` (capped at `MAX_RETAINED_SCRATCH = 256`) with stack-inline `RangeWakeBatch` (`INLINE_WAKERS = 4`), avoiding per-unlock heap allocations while keeping wake strictly after `RefCell` drop.
 
 ### Boot, Recovery & `UBLK_F_USER_RECOVERY` Attach
-Orchestrated by `PoolService::run_with_progress` (`crates/ferraid-control/src/control/pool_service/lifecycle.rs`), `coordinator/boot.rs`, and `ublk/array_target.rs`:
+Orchestrated by `PoolService::run_with_progress` (`crates/ferraid-control/src/control/pool_service/lifecycle.rs`), `coordinator/boot/{mod,intents,assemble}.rs`, and `ublk/array_target.rs`:
 1. Acquire `PoolLockGuard` **strictly before** any host-config scan or disk open.
 2. `coordinator::spawn_with_options` runs `boot::assemble_core`: generates `boot_id` via `getrandom(2)`, executes two-phase assembly (`disk::assemble::assemble_for_daemon`), and arms the coordinator eventfd doorbell on `UringReactor`.
 3. If R/W: runs `ConfigMirror::roll_forward_reporting_failed` (dropping unreachable host replica only when disk replicas remain) and `fence_absent_parity_at_boot` (if `--allow-missing-disks` and any `Ok | Syncing` parity is absent, bumps its `parity_epoch` and marks it `Failed`; `ConfigUpdateOutcome::InDoubt` aborts boot).

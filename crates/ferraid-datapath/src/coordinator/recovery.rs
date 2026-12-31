@@ -9,10 +9,10 @@ use ferraid_core::layout::SWEEP_CHUNK_BYTES;
 use ferraid_proto::status::{EventKind, JobOutcome, JobTerminalState, LiveJobSnapshot, Severity};
 
 use super::boot::{
-    BootError, BootPhase, BootReadySender, ClearTargetPlan, MatchedResumeSpare, RecoveryOutcome,
-    SyncParityTargetPlan,
+    BootError, BootPhase, BootReadySender, ClearTargetPlan, RecoveryOutcome, SyncParityTargetPlan,
 };
 use super::jobs::BackgroundJob;
+use super::replace::ReplaceParams;
 use super::{CoordState, Core};
 
 /// Bytes processed per `recover_step_bytes` batch during boot recovery
@@ -56,7 +56,7 @@ impl CoordState {
         self: &Rc<Self>,
         read_only: bool,
         read_only_was_clean: bool,
-        resume_rebuild: Option<MatchedResumeSpare>,
+        resume_rebuild: Option<ReplaceParams>,
         clear_data_plans: Vec<ClearTargetPlan>,
         sync_parity_plans: Vec<SyncParityTargetPlan>,
         ready_tx: BootReadySender,

@@ -111,7 +111,11 @@ impl ClearJob {
                     kind: OpKind::Clear,
                     unit: OpUnit::Bytes,
                     cursor: 0,
-                    total: self.targets.iter().map(|t| t.plan.vdev_size_bytes).sum(),
+                    total: self
+                        .targets
+                        .iter()
+                        .map(|t| self.state.boot.vdevs[t.plan.data_idx].size_bytes)
+                        .sum(),
                     done: false,
                 },
                 active_disks: self.targets.len() as u32,
@@ -291,13 +295,14 @@ impl ClearJob {
                 let (committed_meta, committed_seqno) = self.state.config.current();
                 match committed_meta.config_hash_hex() {
                     Ok(config_hash_hex) => {
+                        let vdev_spec = &self.state.boot.vdevs[t.data_idx];
                         self.state.late_attach_tx.push(LateAttachRequest {
                             vdev: VdevSpec {
-                                dref: t.dref,
+                                dref: t.dref(),
                                 label: t.label.clone(),
                                 guid: part_uuid.as_guid(),
-                                size_bytes: t.vdev_size_bytes,
-                                io_align: t.io_align,
+                                size_bytes: vdev_spec.size_bytes,
+                                io_align: vdev_spec.io_align,
                                 expose_at_boot: true,
                             },
                             config_hash_hex,
@@ -356,7 +361,7 @@ impl ClearJob {
     async fn reconcile_target_transitions(&self) {
         reconcile_target_transitions(
             &self.targets,
-            |t| t.plan.dref,
+            |t| t.plan.dref(),
             |t| t.resolution.get(),
             |dref| self.state.core.disk_health(dref),
             |idx| self.promote_target(idx),
@@ -708,7 +713,7 @@ impl CoordState {
         let active: Vec<ClearTargetPlan> = queued
             .into_iter()
             .filter(|t| {
-                let live_clearing = self.core.disk_health(t.dref) == Some(DiskHealth::Clearing);
+                let live_clearing = self.core.disk_health(t.dref()) == Some(DiskHealth::Clearing);
                 let cfg_clearing = doc
                     .member(t.part_uuid)
                     .is_some_and(|m| m.state == MemberState::Clearing);

@@ -355,7 +355,7 @@ impl config::CommitHooks for CoordCommitHooks<'_> {
 /// directly.
 struct BootStartupPlans {
     info: AssembledInfo,
-    resume_rebuild: Option<boot::MatchedResumeSpare>,
+    resume_rebuild: Option<replace::ReplaceParams>,
     clear_data_plans: Vec<boot::ClearTargetPlan>,
     sync_parity_plans: Vec<boot::SyncParityTargetPlan>,
 }

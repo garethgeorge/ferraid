@@ -258,7 +258,7 @@ impl SyncParityJob {
     async fn reconcile_target_transitions(&self) {
         reconcile_target_transitions(
             &self.targets,
-            |t| t.plan.dref,
+            |t| t.plan.dref(),
             |t| t.resolution.get(),
             |dref| self.state.core.disk_health(dref),
             |idx| self.promote_target(idx),
@@ -467,7 +467,7 @@ impl CoordState {
         let active: Vec<SyncParityTargetPlan> = queued
             .into_iter()
             .filter_map(|mut t| {
-                let live_syncing = self.core.disk_health(t.dref) == Some(DiskHealth::Syncing);
+                let live_syncing = self.core.disk_health(t.dref()) == Some(DiskHealth::Syncing);
                 let cfg_m = doc.member(t.part_uuid)?;
                 if live_syncing && cfg_m.state == MemberState::Syncing {
                     t.parity_epoch = cfg_m.parity_epoch();

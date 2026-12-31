@@ -219,7 +219,7 @@ crate.
   (with `PoolLockGuard` in `disk::pool_lock`, non-truncating `fallocate`
   preallocation in `disk::fs_atomic`, and crash-safe GPT writes in
   `disk::gpt::codec` syncing Backup GPT before Primary GPT), and
-  `coordinator/{boot,guest_io,jobs/,recovery,sweep,faults,mailbox,peek,replace/,clear,sync_parity,admin_ops,config}`.
+  `coordinator/{boot/,guest_io,jobs/,recovery,sweep,faults,mailbox,peek,replace/,clear,sync_parity,admin_ops,config}`.
 - `ferraid-control` — daemon service orchestration: `admin/{member_plan,pool_create,pool_admin/}`,
   `control/{pool_service/,ipc/,errors,systemd}`, `serve <PoolGuid>` worker
   orchestration, `CliExitError`/`ExitClass`, Unix IPC server/roles, systemd
