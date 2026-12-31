@@ -60,18 +60,14 @@ pub fn inspect_device_pool_owners(
         backing.is_block(),
     ) {
         for part in gpt.find_by_type(&FERRAID_META_TYPE_GUID_BYTES) {
-            let p_start = part.start_bytes(gpt.logical_bs);
-            let p_len = part.len_bytes(gpt.logical_bs);
-            if p_start.checked_add(p_len).is_some_and(|e| e <= dev_len)
+            if let Some((p_start, p_len)) = part.bounded_byte_range(gpt.logical_bs, dev_len)
                 && let Ok(slice) = fdev.slice(p_start, p_len)
             {
                 probe_slice(&slice, true, false);
             }
         }
         for part in gpt.find_by_type(&FERRAID_INTENT_TYPE_GUID_BYTES) {
-            let p_start = part.start_bytes(gpt.logical_bs);
-            let p_len = part.len_bytes(gpt.logical_bs);
-            if p_start.checked_add(p_len).is_some_and(|e| e <= dev_len)
+            if let Some((p_start, p_len)) = part.bounded_byte_range(gpt.logical_bs, dev_len)
                 && let Ok(slice) = fdev.slice(p_start, p_len)
             {
                 probe_slice(&slice, false, true);
@@ -451,11 +447,9 @@ pub(crate) fn probe_one_path(path: &Path, skip_unreadable: bool) -> Result<Optio
         let mut seen_meta_offs = BTreeSet::new();
 
         for part in &gpt.partitions {
-            let p_start = part.start_bytes(lbs);
-            let p_len = part.len_bytes(lbs);
-            if p_start.checked_add(p_len).is_none_or(|end| end > dev_len) {
+            let Some((p_start, p_len)) = part.bounded_byte_range(lbs, dev_len) else {
                 continue;
-            }
+            };
             if part.type_guid == FERRAID_META_TYPE_GUID_BYTES {
                 if p_len < CONFIG_MIN_BYTES || !seen_meta_offs.insert(p_start) {
                     continue;

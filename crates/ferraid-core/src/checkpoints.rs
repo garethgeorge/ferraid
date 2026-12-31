@@ -595,6 +595,7 @@ pub fn reconcile_boot_checkpoints(
                 let mut retained_entries = Vec::with_capacity(cp.entries.len());
                 let mut dirty_rewrite = false;
 
+                let has_disk_intent = meta.intent_placement().has_disk_intent();
                 for entry in &cp.entries {
                     let Some((old_m, dref)) = meta
                         .members_with_refs()
@@ -647,6 +648,11 @@ pub fn reconcile_boot_checkpoints(
                     };
 
                     let mut updated = entry.clone();
+                    if !has_disk_intent && updated.new_intent_part_uuid.is_some() {
+                        updated.new_intent_part_uuid = None;
+                        dirty_rewrite = true;
+                    }
+                    let sanitized_intent = updated.new_intent_part_uuid;
                     if restart_from_zero {
                         if updated.cursor_bytes != 0 {
                             updated.cursor_bytes = 0;
@@ -704,7 +710,7 @@ pub fn reconcile_boot_checkpoints(
                                     dref,
                                     expected_payload_uuid,
                                     expected_meta_uuid,
-                                    new_intent_part_uuid: entry.new_intent_part_uuid,
+                                    new_intent_part_uuid: sanitized_intent,
                                     cursor_bytes,
                                     recompute_regions,
                                     spare_idx,
@@ -1146,6 +1152,133 @@ mod tests {
     }
 
     #[test]
+    fn reconcile_boot_checkpoints_sanitizes_stale_intent_uuid_on_host_intent_pool() {
+        use crate::meta::{
+            ARRAY_META_FORMAT_VERSION, ConfigPlacement, DEFAULT_IO_ALIGN, MemberMeta, PoolName,
+        };
+        use crate::parity::{DataSlot, ParityKind};
+
+        let pg = pool_guid(0x11);
+        let d0_pu = payload_uuid(0x20);
+        let p0_pu = payload_uuid(0x40);
+        let spare_pu = payload_uuid(0x60);
+        let stale_iu = intent_uuid(0x77);
+        let disk_len = 16 * 4096;
+        let geom = BootCheckpointGeometry {
+            region_size: 4096,
+            io_align: 4096,
+            existing_cover: disk_len,
+            parity_cover: disk_len,
+        };
+        let presence = |_| {
+            Some(BootMemberPresence {
+                has_dev: true,
+                has_path: true,
+                payload_len: disk_len,
+                active_population: true,
+            })
+        };
+        let make_cp = || {
+            TaskCheckpoints::single(
+                pg,
+                TaskCheckpoint {
+                    task_kind: TaskKind::ReplaceParity,
+                    clean_pause: false,
+                    phase: 0,
+                    old_part_uuid: p0_pu,
+                    new_part_uuid: spare_pu,
+                    new_meta_part_uuid: None,
+                    new_intent_part_uuid: Some(stale_iu),
+                    cursor_bytes: 4096,
+                    parity_epoch: 0,
+                },
+            )
+        };
+
+        // 1. Host-intent pool: stale `new_intent_part_uuid` must be sanitized to `None`
+        //    both in `BootRebuildPlan` and in the rewritten `checkpoints.state`.
+        let host_meta = ArrayMeta {
+            format_version: ARRAY_META_FORMAT_VERSION,
+            config_placement: ConfigPlacement::Host,
+            array_guid: pg,
+            array_name: PoolName::new("hostpool").unwrap(),
+            region_size: 4096,
+            io_align: DEFAULT_IO_ALIGN,
+            members: vec![
+                MemberMeta::new_data(
+                    d0_pu,
+                    DataSlot::new(0).unwrap(),
+                    MemberState::Ok,
+                    disk_len,
+                    None,
+                ),
+                MemberMeta::new_parity(
+                    p0_pu,
+                    ParityKind::P,
+                    MemberState::Failed,
+                    disk_len,
+                    0,
+                    None,
+                    None,
+                ),
+            ],
+        };
+        let host_out = reconcile_boot_checkpoints(
+            Some(make_cp()),
+            &host_meta,
+            Some(&[]),
+            geom,
+            presence,
+            &[Some(spare_pu.as_guid())],
+        );
+        let rb = host_out
+            .resume_rebuild
+            .expect("host pool resume rebuild plan");
+        assert_eq!(rb.new_intent_part_uuid, None);
+        let rw = host_out
+            .rewritten
+            .expect("stale intent UUID on host pool must trigger rewrite");
+        assert_eq!(rw.entries[0].new_intent_part_uuid, None);
+
+        // 2. OnDisk-intent pool: `new_intent_part_uuid` is preserved verbatim.
+        let on_disk_meta = ArrayMeta {
+            config_placement: ConfigPlacement::OnDisk,
+            members: vec![
+                MemberMeta::new_data(
+                    d0_pu,
+                    DataSlot::new(0).unwrap(),
+                    MemberState::Ok,
+                    disk_len,
+                    Some(meta_uuid(0x21)),
+                ),
+                MemberMeta::new_parity(
+                    p0_pu,
+                    ParityKind::P,
+                    MemberState::Failed,
+                    disk_len,
+                    0,
+                    Some(meta_uuid(0x41)),
+                    Some(intent_uuid(0x42)),
+                ),
+            ],
+            ..host_meta
+        };
+        let disk_out = reconcile_boot_checkpoints(
+            Some(make_cp()),
+            &on_disk_meta,
+            Some(&[]),
+            geom,
+            presence,
+            &[Some(spare_pu.as_guid())],
+        );
+        let disk_rb = disk_out
+            .resume_rebuild
+            .expect("on-disk pool resume rebuild plan");
+        assert_eq!(disk_rb.new_intent_part_uuid, Some(stale_iu));
+        assert!(disk_out.rewritten.is_none());
+    }
+
+    #[test]
     fn prop_boot_checkpoint_reconcile() {
         use crate::meta::{
             ARRAY_META_FORMAT_VERSION, ConfigPlacement, DEFAULT_IO_ALIGN, MemberMeta, PoolName,
@@ -1574,6 +1707,12 @@ mod tests {
                                 ResumeDecision::Invalid => unreachable!(),
                             };
 
+                            let expected_intent = if meta.intent_placement().has_disk_intent() {
+                                entry.new_intent_part_uuid
+                            } else {
+                                None
+                            };
+                            assert_eq!(ret.new_intent_part_uuid, expected_intent);
                             if entry.task_kind.is_replacement() && expected_rb.is_none() {
                                 if let Some(sidx) = spares
                                     .iter()
@@ -1583,7 +1722,7 @@ mod tests {
                                         dref,
                                         expected_payload_uuid: entry.new_part_uuid,
                                         expected_meta_uuid: entry.new_meta_part_uuid,
-                                        new_intent_part_uuid: entry.new_intent_part_uuid,
+                                        new_intent_part_uuid: expected_intent,
                                         cursor_bytes: exp_cur,
                                         recompute_regions: exp_regions,
                                         spare_idx: Some(sidx),
@@ -1598,7 +1737,7 @@ mod tests {
                                         expected_meta_uuid: entry
                                             .new_meta_part_uuid
                                             .or(old_m.meta_part_uuid),
-                                        new_intent_part_uuid: entry.new_intent_part_uuid,
+                                        new_intent_part_uuid: expected_intent,
                                         cursor_bytes: exp_cur,
                                         recompute_regions: exp_regions,
                                         spare_idx: None,

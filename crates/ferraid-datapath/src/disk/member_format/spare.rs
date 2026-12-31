@@ -5,15 +5,9 @@ use ferraid_core::meta::{
     ConfigPlacement, IntentPartUuid, MemberRole, MetaPartUuid, PayloadPartUuid,
 };
 
-use super::gpt_member::{
-    MemberGptWrite, ZeroTouchMember, member_payload_label, probe_zero_touch_member,
-    write_and_lookup_member_gpt,
-};
+use super::gpt_member::{ZeroTouchMember, plan_gpt_member, probe_zero_touch_member};
 use crate::disk::device::ReadWrite;
-use crate::disk::gpt::{
-    self, FERRAID_INTENT_TYPE_GUID_BYTES, FERRAID_META_TYPE_GUID_BYTES,
-    FERRAID_PARITY_TYPE_GUID_BYTES, generate_gpt_uuid, plan_member_gpt, try_read_gpt_any_lbs,
-};
+use crate::disk::gpt::{self, FERRAID_PARITY_TYPE_GUID_BYTES, try_read_gpt_any_lbs};
 use crate::disk::preflight::VerifiedTarget;
 
 /// Specification parameters for single-pass offloaded live spare preparation
@@ -70,25 +64,20 @@ pub enum PreparedSpareLayout {
 }
 
 fn is_valid_payload_partition(p: &gpt::GptPartition, role: MemberRole) -> bool {
-    if p.type_guid == FERRAID_META_TYPE_GUID_BYTES || p.type_guid == FERRAID_INTENT_TYPE_GUID_BYTES
-    {
-        return false;
-    }
-    if role == MemberRole::Data && p.type_guid == FERRAID_PARITY_TYPE_GUID_BYTES {
-        return false;
-    }
-    true
+    p.payload_part_uuid().is_some()
+        && !(role == MemberRole::Data && p.type_guid == FERRAID_PARITY_TYPE_GUID_BYTES)
 }
 
-type ReusableGptParts<'a> = (
-    &'a gpt::GptPartition,
-    Option<&'a gpt::GptPartition>,
-    Option<&'a gpt::GptPartition>,
+type ReusableGptParts = (
+    PayloadPartUuid,
+    (u64, u64),
+    Option<(MetaPartUuid, (u64, u64))>,
+    Option<(IntentPartUuid, (u64, u64))>,
 );
 
 #[allow(clippy::too_many_arguments)]
-fn reusable_member_gpt<'a>(
-    table: &'a gpt::GptTable,
+fn reusable_member_gpt(
+    table: &gpt::GptTable,
     dev_len: u64,
     role: MemberRole,
     required_len: u64,
@@ -98,56 +87,43 @@ fn reusable_member_gpt<'a>(
     expected_payload_uuid: PayloadPartUuid,
     expected_meta_uuid: Option<MetaPartUuid>,
     expected_intent_uuid: Option<IntentPartUuid>,
-) -> Option<ReusableGptParts<'a>> {
+) -> Option<ReusableGptParts> {
+    let tl = table.logical_bs;
     // Match strictly by expected payload GUID — zero slot-1 fallback.
     let payload = table
         .find_by_part_uuid(expected_payload_uuid)
         .filter(|p| is_valid_payload_partition(p, role))?;
-    let tl = table.logical_bs;
-    let payload_start = payload.start_bytes(tl);
-    let payload_len = payload.len_bytes(tl);
-    if payload_len < required_len
-        || !payload_start
-            .checked_add(payload_len)
-            .is_some_and(|e| e <= dev_len)
-    {
-        return None;
-    }
+    let payload_uuid = payload.payload_part_uuid()?;
+    let payload_range = payload
+        .bounded_byte_range(tl, dev_len)
+        .filter(|&(_, len)| len >= required_len)?;
 
     let meta = if has_config {
         // Require an explicit expected metadata partition GUID — never adopt an
         // unrelated `FERRAID_META_TYPE_GUID` partition by type alone.
-        let expected_meta_uuid = expected_meta_uuid?;
-        let m = table
-            .find_by_part_uuid(expected_meta_uuid)
-            .filter(|p| p.type_guid == FERRAID_META_TYPE_GUID_BYTES)?;
-        let m_start = m.start_bytes(tl);
-        let m_len = m.len_bytes(tl);
-        if m_len < CONFIG_MIN_BYTES || !m_start.checked_add(m_len).is_some_and(|e| e <= dev_len) {
-            return None;
-        }
-        Some(m)
+        let m = table.find_by_part_uuid(expected_meta_uuid?)?;
+        let mu = m.meta_part_uuid()?;
+        let range = m
+            .bounded_byte_range(tl, dev_len)
+            .filter(|&(_, len)| len >= CONFIG_MIN_BYTES)?;
+        Some((mu, range))
     } else {
         None
     };
 
     let intent = if role == MemberRole::Parity && has_disk_intent {
-        let expected_intent_uuid = expected_intent_uuid?;
-        let i = table
-            .find_by_part_uuid(expected_intent_uuid)
-            .filter(|p| p.type_guid == FERRAID_INTENT_TYPE_GUID_BYTES)?;
-        let i_start = i.start_bytes(tl);
-        let i_len = i.len_bytes(tl);
+        let i = table.find_by_part_uuid(expected_intent_uuid?)?;
+        let iu = i.intent_part_uuid()?;
         let min_intent_len = required_intent_len.max((PAGE_SIZE * 2) as u64);
-        if i_len < min_intent_len || !i_start.checked_add(i_len).is_some_and(|e| e <= dev_len) {
-            return None;
-        }
-        Some(i)
+        let range = i
+            .bounded_byte_range(tl, dev_len)
+            .filter(|&(_, len)| len >= min_intent_len)?;
+        Some((iu, range))
     } else {
         None
     };
 
-    Some((payload, meta, intent))
+    Some((payload_uuid, payload_range, meta, intent))
 }
 
 /// Partition-leaf members are strictly restricted to `--host-only-config`
@@ -228,46 +204,29 @@ pub fn prepare_spare_disk(
     if spec.self_replace || spec.resuming {
         if let Some(expected_pu) = spec.expected_payload_uuid
             && let Some(table) = try_read_gpt_any_lbs(file, dev_len, logical_bs, is_block)
-            && let Some((payload, meta_opt, intent_opt)) = reusable_member_gpt(
-                &table,
-                dev_len,
-                spec.role,
-                spec.required_len,
-                spec.required_intent_len,
-                spec.has_config,
-                spec.has_disk_intent,
-                expected_pu,
-                spec.expected_meta_uuid,
-                spec.expected_intent_uuid,
-            )
+            && let Some((part_uuid, (payload_start, payload_len), meta_opt, intent_opt)) =
+                reusable_member_gpt(
+                    &table,
+                    dev_len,
+                    spec.role,
+                    spec.required_len,
+                    spec.required_intent_len,
+                    spec.has_config,
+                    spec.has_disk_intent,
+                    expected_pu,
+                    spec.expected_meta_uuid,
+                    spec.expected_intent_uuid,
+                )
         {
-            let tl = table.logical_bs;
-            let part_uuid = payload
-                .payload_part_uuid()
-                .context("reused payload partition has invalid or all-zero PARTUUID")?;
-            let meta_part_uuid =
-                match meta_opt {
-                    Some(m) => Some(m.meta_part_uuid().context(
-                        "reused metadata partition has invalid type or all-zero PARTUUID",
-                    )?),
-                    None => None,
-                };
-            let intent_part_uuid = match intent_opt {
-                Some(i) => Some(
-                    i.intent_part_uuid()
-                        .context("reused intent partition has invalid type or all-zero PARTUUID")?,
-                ),
-                None => None,
-            };
             return Ok(PreparedSpareLayout::WholeDisk {
                 reused_existing: true,
                 part_uuid,
-                meta_part_uuid,
-                intent_part_uuid,
-                payload_start: payload.start_bytes(tl),
-                payload_len: payload.len_bytes(tl),
-                meta_range: meta_opt.map(|p| (p.start_bytes(tl), p.len_bytes(tl))),
-                intent_range: intent_opt.map(|p| (p.start_bytes(tl), p.len_bytes(tl))),
+                meta_part_uuid: meta_opt.map(|(u, _)| u),
+                intent_part_uuid: intent_opt.map(|(u, _)| u),
+                payload_start,
+                payload_len,
+                meta_range: meta_opt.map(|(_, r)| r),
+                intent_range: intent_opt.map(|(_, r)| r),
             });
         }
         // Resuming an interrupted rebuild MUST NEVER silently reformat the
@@ -282,15 +241,13 @@ pub fn prepare_spare_disk(
         }
     }
 
-    let payload_label = member_payload_label(spec.role, &spec.array_name);
-    let planned = plan_member_gpt(
-        dev_len,
-        logical_bs,
+    let plan = plan_gpt_member(
+        spare_path,
+        backing.as_backing_ref(),
         spec.role,
-        &payload_label,
-        &spec.array_name,
         spec.has_config,
         spec.has_disk_intent,
+        &spec.array_name,
     )
     .with_context(|| {
         format!(
@@ -299,62 +256,28 @@ pub fn prepare_spare_disk(
             spec.required_len
         )
     })?;
-    let planned_payload_len = planned.payload.len_bytes(logical_bs);
-    if planned_payload_len < spec.required_len {
+    if plan.payload_len < spec.required_len {
         bail!(
-            "spare {} too small: GPT payload partition is {planned_payload_len} bytes, {} required",
+            "spare {} too small: GPT payload partition is {} bytes, {} required",
             spare_path.display(),
+            plan.payload_len,
             spec.required_len
         );
     }
-    let planned_payload_uuid = planned
-        .payload
-        .payload_part_uuid()
-        .context("planned payload partition has invalid or all-zero PARTUUID")?;
-    let planned_meta_uuid = match planned.meta {
-        Some(ref meta) => Some(
-            meta.meta_part_uuid()
-                .context("planned metadata partition has invalid type or all-zero PARTUUID")?,
-        ),
-        None => None,
-    };
-    let planned_intent_uuid = match planned.intent {
-        Some(ref intent) => {
-            let intent_len = intent.len_bytes(logical_bs);
-            if intent_len < spec.required_intent_len {
-                bail!(
-                    "spare {} dedicated intent partition ({intent_len} bytes) is smaller than required ({} bytes)",
-                    spare_path.display(),
-                    spec.required_intent_len
-                );
-            }
-            Some(
-                intent
-                    .intent_part_uuid()
-                    .context("planned intent partition has invalid type or all-zero PARTUUID")?,
-            )
-        }
-        None => None,
-    };
-
-    let disk_guid = generate_gpt_uuid()?;
-    let specs = planned.partitions();
-    let written = write_and_lookup_member_gpt(MemberGptWrite {
-        path: spare_path,
-        file,
-        dev_len,
-        logical_bs,
-        disk_guid,
-        specs: &specs,
-        payload_uuid: planned_payload_uuid,
-        meta_uuid: planned_meta_uuid,
-        intent_uuid: planned_intent_uuid,
-    })?;
+    if plan.intent_part_uuid.is_some() && plan.intent_len < spec.required_intent_len {
+        bail!(
+            "spare {} dedicated intent partition ({} bytes) is smaller than required ({} bytes)",
+            spare_path.display(),
+            plan.intent_len,
+            spec.required_intent_len
+        );
+    }
+    let written = plan.commit_written(spare_path, backing)?;
     Ok(PreparedSpareLayout::WholeDisk {
         reused_existing: false,
-        part_uuid: planned_payload_uuid,
-        meta_part_uuid: planned_meta_uuid,
-        intent_part_uuid: planned_intent_uuid,
+        part_uuid: plan.payload_part_uuid,
+        meta_part_uuid: plan.meta_part_uuid,
+        intent_part_uuid: plan.intent_part_uuid,
         payload_start: written.payload_start,
         payload_len: written.payload_len,
         meta_range: written.meta_range,

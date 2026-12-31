@@ -21,8 +21,8 @@ use ferraid_datapath::disk::probe::ScanConfig;
 use ferraid_datapath::disk::probe::inspect_device_pool_owners;
 use ferraid_proto::rpc::{ActionPlan, ConfirmFlags, PlanImpact};
 
+use crate::admin::member_plan::open_inspect_all;
 use crate::admin::op::{LocalPoolTarget, OfflineOp, PoolView, verify_expected_plan};
-use crate::admin::pool_create::open_inspect_all;
 
 use super::{acquire_pool_lock_for, sync_and_commit_offline_update};
 

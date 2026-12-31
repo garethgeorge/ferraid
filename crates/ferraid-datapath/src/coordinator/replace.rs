@@ -52,7 +52,7 @@ use super::{CoordState, Dev};
 use crate::disk::device::{ReadWrite, open_exclusive_backing};
 use crate::disk::fs_atomic::{CreatedPathsGuard, remove_file_synced};
 use crate::disk::host_config::pool_intent_path;
-use crate::disk::intent_resolve::{resolve_on_held_spare, verify_intent_header_owner};
+use crate::disk::intent_resolve::verify_intent_header_owner;
 use crate::disk::member_format::{
     PreparedSpareLayout, SparePrepSpec, ensure_external_intent_file, intent_params_with_epoch,
     prepare_spare_disk,
@@ -322,8 +322,15 @@ impl ReplaceJob {
         String,
     > {
         let req_intent_len = member_iparams.device_len_required();
-        let resolved_same_disk = match same_disk_intent {
-            Some((intent_uuid, off, len, check_owner)) => {
+        match self.intent_placement {
+            IntentPlacement::OnDisk => {
+                let Some((intent_uuid, off, len, check_owner)) = same_disk_intent else {
+                    return Err(format!(
+                        "internal error: parity member '{}' requires a prepared same-disk intent \
+                         partition on the replacement spare",
+                        self.disk
+                    ));
+                };
                 if check_owner {
                     let spare_file = dev
                         .try_clone_file()
@@ -347,132 +354,77 @@ impl ReplaceJob {
                         .await
                         .map_err(|e| format!("offload dedicated intent verify failed: {e}"))??;
                 }
-                Some((intent_uuid, off, len))
-            }
-            None => {
-                let desired_uuid = if self.resuming {
-                    self.target_intent_part_uuid
-                } else if self.self_replace {
-                    self.old_member.intent_part_uuid()
-                } else {
-                    None
-                };
-                if let Some(desired_uuid) = desired_uuid {
-                    let spare_file = dev
-                        .try_clone_file()
-                        .map_err(|e| format!("clone spare fd for intent lookup: {e:#}"))?;
-                    let spare_lbs = u64::from(dev.io_align()).max(512);
-                    let spare_len = dev.len_bytes();
-                    let array_guid = self.state.boot.array_guid;
-                    let member_label = self.disk.clone();
-                    let found = self
-                        .state
-                        .run_offload(move || -> Result<(u64, u64), String> {
-                            let slice = resolve_on_held_spare(
-                                &member_label,
-                                desired_uuid,
-                                &spare_file,
-                                spare_len,
-                                spare_lbs,
-                            )
-                            .map_err(|e| format!("{e:#}"))?;
-                            verify_intent_header_owner(
-                                &spare_file,
-                                spare_lbs,
-                                slice.off,
-                                slice.len,
-                                array_guid,
-                                spare_part_uuid,
-                                &member_label,
-                            )
-                            .map_err(|e| format!("{e:#}"))?;
-                            Ok((slice.off, slice.len))
-                        })
-                        .await
-                        .map_err(|e| format!("offload dedicated intent probe failed: {e}"))??;
-                    Some((desired_uuid, found.0, found.1))
-                } else if self.intent_placement == IntentPlacement::OnDisk {
+                if len < req_intent_len {
                     return Err(format!(
-                        "parity member '{}' requires an on-disk dedicated intent partition on the \
-                         replacement spare disk (dedicated intent partitions must reside on the same \
-                         physical disk as the parity member)",
+                        "parity member '{}' dedicated intent partition ({len} bytes) is smaller than \
+                         required ({req_intent_len} bytes)",
                         self.disk
                     ));
-                } else {
-                    None
                 }
+                let log = self
+                    .open_or_format_intent(
+                        dev.clone(),
+                        off,
+                        len,
+                        "parity intent partition",
+                        member_iparams,
+                    )
+                    .await?;
+                Ok((
+                    log,
+                    Some(intent_uuid),
+                    IntentLocation::OnDisk,
+                    None,
+                    false,
+                    CreatedPathsGuard::new(),
+                ))
             }
-        };
+            IntentPlacement::Host => {
+                let intent_path = pool_intent_path(
+                    &self.state.boot.intent_log_dir,
+                    &self.state.boot.array_guid.to_hex(),
+                    &spare_part_uuid.to_hex(),
+                );
+                let intent_path_bg = intent_path.clone();
 
-        if let Some((intent_uuid, off, len)) = resolved_same_disk {
-            if len < req_intent_len {
-                return Err(format!(
-                    "parity member '{}' dedicated intent partition ({len} bytes) is smaller than \
-                     required ({req_intent_len} bytes)",
-                    self.disk
-                ));
+                let (backing, intent_created, intent_guard) = self
+                    .state
+                    .run_offload(move || {
+                        let ensure_res =
+                            ensure_external_intent_file(&intent_path_bg, req_intent_len)
+                                .map_err(|e| format!("{e:#}"))?;
+                        let created = ensure_res.created;
+                        let mut guard = CreatedPathsGuard::new();
+                        guard.record(&intent_path_bg, ensure_res);
+                        let backing = open_exclusive_backing::<ReadWrite>(&intent_path_bg)
+                            .map_err(|e| format!("open {}: {e:#}", intent_path_bg.display()))?;
+                        Ok::<_, String>((backing, created, guard))
+                    })
+                    .await
+                    .map_err(|e| format!("offload host intent open failed: {e}"))??;
+
+                let ilen = backing.len_bytes();
+                let idev = UringDev::from_exclusive(backing, self.state.reactor.clone());
+                let log = match self
+                    .open_or_format_intent(idev, 0, ilen, "host parity intent log", member_iparams)
+                    .await
+                {
+                    Ok(log) => log,
+                    Err(e) => {
+                        let _ = self.state.run_offload(move || drop(intent_guard)).await;
+                        return Err(e);
+                    }
+                };
+                Ok((
+                    log,
+                    None,
+                    IntentLocation::External,
+                    Some(intent_path),
+                    intent_created,
+                    intent_guard,
+                ))
             }
-            let log = self
-                .open_or_format_intent(
-                    dev.clone(),
-                    off,
-                    len,
-                    "parity intent partition",
-                    member_iparams,
-                )
-                .await?;
-            return Ok((
-                log,
-                Some(intent_uuid),
-                IntentLocation::OnDisk,
-                None,
-                false,
-                CreatedPathsGuard::new(),
-            ));
         }
-
-        let intent_path = pool_intent_path(
-            &self.state.boot.intent_log_dir,
-            &self.state.boot.array_guid.to_hex(),
-            &spare_part_uuid.to_hex(),
-        );
-        let intent_path_bg = intent_path.clone();
-
-        let (backing, intent_created, intent_guard) = self
-            .state
-            .run_offload(move || {
-                let ensure_res = ensure_external_intent_file(&intent_path_bg, req_intent_len)
-                    .map_err(|e| format!("{e:#}"))?;
-                let created = ensure_res.created;
-                let mut guard = CreatedPathsGuard::new();
-                guard.record(&intent_path_bg, ensure_res);
-                let backing = open_exclusive_backing::<ReadWrite>(&intent_path_bg)
-                    .map_err(|e| format!("open {}: {e:#}", intent_path_bg.display()))?;
-                Ok::<_, String>((backing, created, guard))
-            })
-            .await
-            .map_err(|e| format!("offload host intent open failed: {e}"))??;
-
-        let ilen = backing.len_bytes();
-        let idev = UringDev::from_exclusive(backing, self.state.reactor.clone());
-        let log = match self
-            .open_or_format_intent(idev, 0, ilen, "host parity intent log", member_iparams)
-            .await
-        {
-            Ok(log) => log,
-            Err(e) => {
-                let _ = self.state.run_offload(move || drop(intent_guard)).await;
-                return Err(e);
-            }
-        };
-        Ok((
-            log,
-            None,
-            IntentLocation::External,
-            Some(intent_path),
-            intent_created,
-            intent_guard,
-        ))
     }
 
     async fn open_or_format_intent(
@@ -1197,7 +1149,9 @@ mod tests {
     use crate::coordinator::jobs::{JobRegistry, TestRebuildGate};
     use crate::coordinator::mailbox::{CoordMsg, DoorbellChannel};
     use crate::coordinator::peek::{CoreSnapshot, PeekHandle, TransitionTracker};
-    use crate::coordinator::tests::{create_gpt_fixture_sized, create_sealable_memfd};
+    use crate::coordinator::tests::{
+        create_gpt_fixture_on_disk_intent, create_gpt_fixture_sized, create_sealable_memfd,
+    };
     use crate::disk::checkpoints::{checkpoints_path, write_checkpoints};
     use crate::disk::host_config::{CONFIG_IMG_FILENAME, pool_intent_path};
     use crate::disk::member_format::{
@@ -2459,30 +2413,36 @@ mod tests {
     #[test]
     fn replace_parity_reuses_same_spare_intent_partition_and_rejects_foreign_owner() {
         use crate::disk::gpt::{
-            FERRAID_INTENT_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID_BYTES, GptPartition,
-            generate_gpt_uuid, guid_to_gpt_bytes, write_gpt_layout,
+            FERRAID_INTENT_TYPE_GUID_BYTES, FERRAID_META_TYPE_GUID_BYTES,
+            FERRAID_PARITY_TYPE_GUID_BYTES, GptPartition, generate_gpt_uuid, guid_to_gpt_bytes,
+            write_gpt_layout,
         };
         use crate::disk::member_format::intent_params_with_epoch;
         use ferraid_core::intent::IntentParams;
         use ferraid_core::meta::IntentPartUuid;
+        use std::os::unix::fs::FileExt;
 
-        let fx = create_gpt_fixture_sized("rep_same_intent", "reppool", 4 << 20, 16 << 10);
+        let fx =
+            create_gpt_fixture_on_disk_intent("rep_same_intent", "reppool", 16 << 20, 16 << 10);
         let (state, exe, reactor, channel, mut doorbell_buf) = make_state(&fx);
         let resolved = state.resolve("parity-0").unwrap();
         let array_guid = state.boot.array_guid;
         let spare_pu = PayloadPartUuid::try_from(generate_guid().unwrap()).unwrap();
+        let spare_meta_pu = MetaPartUuid::try_from(generate_guid().unwrap()).unwrap();
         let foreign_pu = PayloadPartUuid::try_from(generate_guid().unwrap()).unwrap();
         let intent_uuid = IntentPartUuid::try_from(generate_guid().unwrap()).unwrap();
 
-        let dev_len = 8u64 << 20;
+        let dev_len = 16u64 << 20;
         let lbs = 512u64;
         let spare_path = fx._dir.path().join("parity_with_intent.img");
         make_sparse(&spare_path, dev_len);
         let p_off = 1u64 << 20;
-        let p_len = 4u64 << 20;
-        let i_off = 5u64 << 20;
-        let i_len = 1u64 << 20;
-        {
+        let p_len = state.boot.parity_cover;
+        let m_off = p_off + p_len;
+        let m_len = 1u64 << 20;
+        let i_off = m_off + m_len;
+        let i_len = 8u64 << 20;
+        let write_spare_gpt = |intent_type: [u8; 16]| {
             let f = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -2504,8 +2464,17 @@ mod tests {
                         name: "ferraid-parity".into(),
                     },
                     GptPartition {
+                        part_num: 2,
+                        type_guid: FERRAID_META_TYPE_GUID_BYTES,
+                        part_uuid: guid_to_gpt_bytes(spare_meta_pu.as_guid()),
+                        first_lba: m_off / lbs,
+                        last_lba: (m_off + m_len) / lbs - 1,
+                        attributes: 0,
+                        name: "ferraid-meta".into(),
+                    },
+                    GptPartition {
                         part_num: 3,
-                        type_guid: FERRAID_INTENT_TYPE_GUID_BYTES,
+                        type_guid: intent_type,
                         part_uuid: guid_to_gpt_bytes(intent_uuid.as_guid()),
                         first_lba: i_off / lbs,
                         last_lba: (i_off + i_len) / lbs - 1,
@@ -2516,9 +2485,10 @@ mod tests {
             )
             .unwrap();
             f.sync_all().unwrap();
-        }
-        let spare_uring = UringDev::open(&spare_path, reactor.clone()).unwrap();
-        let make_resuming_job = || {
+        };
+        write_spare_gpt(FERRAID_INTENT_TYPE_GUID_BYTES);
+
+        let make_resuming_job = |target_intent: IntentPartUuid| {
             ReplaceJob::new(
                 Rc::clone(&state),
                 ReplaceParams {
@@ -2529,32 +2499,55 @@ mod tests {
                     start_bytes: 0,
                     recompute_regions: Vec::new(),
                     expected_payload_uuid: Some(spare_pu),
-                    expected_meta_uuid: None,
-                    target_intent_part_uuid: Some(intent_uuid),
+                    expected_meta_uuid: Some(spare_meta_pu),
+                    target_intent_part_uuid: Some(target_intent),
                     resuming: true,
                 },
             )
             .unwrap()
         };
 
-        // 1. Blank dedicated intent partition on the spare is reused as OnDisk with no host file created.
+        // 1. Blank dedicated intent partition on the spare is reused as OnDisk via
+        //    `prepare_spare_disk` + `prepare_parity_intent(..., Some(...))` with zero host file created,
+        //    and `prepare_parity_intent(..., None)` fails cleanly with an internal error on OnDisk.
+        let spare_uring = UringDev::open(&spare_path, reactor.clone()).unwrap();
         let good_iparams =
             IntentParams::new(*array_guid.as_bytes(), *spare_pu.as_bytes(), 16 << 10, 4);
-        let pool_dir = state
-            .boot
-            .intent_log_dir
-            .join(state.boot.array_guid.to_hex());
         let expected_host_intent = pool_intent_path(
             &state.boot.intent_log_dir,
             &state.boot.array_guid.to_hex(),
             &spare_pu.to_hex(),
         );
-        let (_log, got_uuid, loc, got_path, created, _guard) =
+        let missing_arg_err = drive_local(&exe, &reactor, &channel, &mut doorbell_buf, {
+            let job = make_resuming_job(intent_uuid);
+            let dev = spare_uring.clone();
+            let ip = good_iparams.clone();
+            async move {
+                job.prepare_parity_intent(&dev, &ip, spare_pu, None)
+                    .await
+                    .map(|_| ())
+            }
+        })
+        .unwrap_err();
+        assert!(
+            missing_arg_err.contains("requires a prepared same-disk intent"),
+            "unexpected OnDisk None error: {missing_arg_err}"
+        );
+
+        let (log, got_uuid, loc, got_path, created, _guard) =
             drive_local(&exe, &reactor, &channel, &mut doorbell_buf, {
-                let job = make_resuming_job();
+                let job = make_resuming_job(intent_uuid);
                 let dev = spare_uring.clone();
                 let ip = good_iparams.clone();
-                async move { job.prepare_parity_intent(&dev, &ip, spare_pu, None).await }
+                async move {
+                    job.prepare_parity_intent(
+                        &dev,
+                        &ip,
+                        spare_pu,
+                        Some((intent_uuid, i_off, i_len, true)),
+                    )
+                    .await
+                }
             })
             .unwrap();
         assert_eq!(got_uuid, Some(intent_uuid));
@@ -2562,7 +2555,12 @@ mod tests {
         assert_eq!(got_path, None);
         assert!(!created);
         assert!(!expected_host_intent.exists());
-        assert!(pool_dir.exists());
+        drop(log);
+        drop(spare_uring);
+
+        // Fail parity-0 so `prep_and_swap` exercises the full `prepare_spare_disk` +
+        // `prepare_parity_intent` pipeline on an `IntentPlacement::OnDisk` pool.
+        state.core.fail_disk(DiskRef::Parity(0));
 
         // 2. Formatting that partition for a foreign parity owner fails loudly before claim.
         let slice = FileDev::open(&spare_path, true)
@@ -2578,14 +2576,13 @@ mod tests {
         );
         smol::block_on(ferraid_core::intent::IntentLog::create(slice, foreign_ip)).unwrap();
         let foreign_err = drive_local(&exe, &reactor, &channel, &mut doorbell_buf, {
-            let job = make_resuming_job();
-            let dev = spare_uring.clone();
-            let ip = good_iparams.clone();
-            async move {
-                job.prepare_parity_intent(&dev, &ip, spare_pu, None)
-                    .await
-                    .map(|_| ())
-            }
+            let job = make_resuming_job(intent_uuid);
+            let vt = VerifiedTarget::for_existing_member(
+                spare_path.clone(),
+                open_exclusive_backing::<ReadWrite>(&spare_path).unwrap(),
+            )
+            .unwrap();
+            async move { job.prep_and_swap(vt).await.map(|_| ()) }
         })
         .unwrap_err();
         assert!(
@@ -2622,36 +2619,66 @@ mod tests {
             .unwrap();
             f.sync_all().unwrap();
         }
-        let cross_disk_job = ReplaceJob::new(
-            Rc::clone(&state),
-            ReplaceParams {
-                disk: "parity-0".into(),
-                resolved,
-                spare_path_buf: spare_path.clone(),
-                self_replace: false,
-                start_bytes: 0,
-                recompute_regions: Vec::new(),
-                expected_payload_uuid: Some(spare_pu),
-                expected_meta_uuid: None,
-                target_intent_part_uuid: Some(cross_disk_uuid),
-                resuming: true,
-            },
-        )
-        .unwrap();
         let cross_err = drive_local(&exe, &reactor, &channel, &mut doorbell_buf, {
-            let dev = spare_uring;
-            async move {
-                cross_disk_job
-                    .prepare_parity_intent(&dev, &good_iparams, spare_pu, None)
-                    .await
-                    .map(|_| ())
-            }
+            let job = make_resuming_job(cross_disk_uuid);
+            let vt = VerifiedTarget::for_existing_member(
+                spare_path.clone(),
+                open_exclusive_backing::<ReadWrite>(&spare_path).unwrap(),
+            )
+            .unwrap();
+            async move { job.prep_and_swap(vt).await.map(|_| ()) }
         })
         .unwrap_err();
         assert!(
-            cross_err.contains("same physical disk"),
-            "expected same-physical-disk refusal for cross-disk intent, got: {cross_err}"
+            cross_err.contains("refusing to reformat mid-rebuild"),
+            "expected same-disk refusal for cross-disk intent, got: {cross_err}"
         );
+
+        // 4. Wrong GPT type on spare P3 is rejected by `prepare_spare_disk`.
+        write_spare_gpt(FERRAID_PARITY_TYPE_GUID_BYTES);
+        let wrong_type_err = drive_local(&exe, &reactor, &channel, &mut doorbell_buf, {
+            let job = make_resuming_job(intent_uuid);
+            let vt = VerifiedTarget::for_existing_member(
+                spare_path.clone(),
+                open_exclusive_backing::<ReadWrite>(&spare_path).unwrap(),
+            )
+            .unwrap();
+            async move { job.prep_and_swap(vt).await.map(|_| ()) }
+        })
+        .unwrap_err();
+        assert!(
+            wrong_type_err.contains("refusing to reformat mid-rebuild"),
+            "expected wrong GPT type refusal, got: {wrong_type_err}"
+        );
+
+        // 5. Restoring valid GPT + blank P3 succeeds end-to-end via `prep_and_swap`
+        //    reusing same-disk P3 with zero host `intent_*.img` created.
+        write_spare_gpt(FERRAID_INTENT_TYPE_GUID_BYTES);
+        {
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&spare_path)
+                .unwrap();
+            let zeros = vec![0u8; 8192];
+            f.write_all_at(&zeros, i_off).unwrap();
+            f.sync_all().unwrap();
+        }
+        let (prepared, _clear_guard) = drive_local(&exe, &reactor, &channel, &mut doorbell_buf, {
+            let job = make_resuming_job(intent_uuid);
+            let vt = VerifiedTarget::for_existing_member(
+                spare_path.clone(),
+                open_exclusive_backing::<ReadWrite>(&spare_path).unwrap(),
+            )
+            .unwrap();
+            async move { job.prep_and_swap(vt).await }
+        })
+        .unwrap();
+        assert_eq!(prepared.new_intent_part_uuid, Some(intent_uuid));
+        assert_eq!(prepared.intent_location, IntentLocation::OnDisk);
+        assert_eq!(prepared.new_intent_path, None);
+        assert!(!prepared.intent_created);
+        assert!(!expected_host_intent.exists());
 
         reactor.cancel_and_drain();
     }

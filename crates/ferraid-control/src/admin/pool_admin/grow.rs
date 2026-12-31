@@ -22,14 +22,14 @@ use ferraid_datapath::disk::preflight::{
 use ferraid_datapath::disk::probe::ScanConfig;
 use ferraid_proto::rpc::{ActionPlan, ConfirmFlags, PlanImpact};
 
-use crate::admin::op::{LocalPoolTarget, OfflineOp, PoolView, verify_plan_and_outcomes};
-use crate::admin::pool_create::{
+use crate::admin::member_plan::{
     DataInitMode, MemberSpec, MemberTargetInput, PlannedTargets, best_effort_udevadm_settle,
     check_planned_on_disk_intent_len, check_planned_parity_targets, commit_planned_member,
     enforce_planned_targets, format_committed_on_disk_intent, member_target_inputs,
     open_exclusive_members, open_inspect_all, plan_member_targets, planned_data_usables,
     reject_unplanned_outcomes, stage_parity_host_intent,
 };
+use crate::admin::op::{LocalPoolTarget, OfflineOp, PoolView, verify_plan_and_outcomes};
 
 use super::{expand_parity_intent_clean, mark_all_parity_dirty, sync_and_commit_offline_update};
 

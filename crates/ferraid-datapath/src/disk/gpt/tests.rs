@@ -203,6 +203,34 @@ fn corrupt_primary_falls_back_to_backup_gpt() {
 }
 
 #[test]
+fn bounded_byte_range_checks_bounds_overflow_and_inverted_lbas() {
+    let make_part = |first_lba: u64, last_lba: u64| GptPartition {
+        part_num: 1,
+        type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+        part_uuid: [0x11; 16],
+        first_lba,
+        last_lba,
+        attributes: 0,
+        name: "p".into(),
+    };
+
+    let p = make_part(2048, 4095);
+    assert_eq!(p.bounded_byte_range(512, 2 << 20), Some((1 << 20, 1 << 20)));
+    assert_eq!(p.bounded_byte_range(512, (2 << 20) - 1), None);
+
+    // Inverted LBA range and overflow return None.
+    assert_eq!(make_part(100, 99).bounded_byte_range(512, u64::MAX), None);
+    assert_eq!(
+        make_part(0, u64::MAX).bounded_byte_range(512, u64::MAX),
+        None
+    );
+    assert_eq!(
+        make_part(u64::MAX / 2, u64::MAX / 2 + 1).bounded_byte_range(512, u64::MAX),
+        None
+    );
+}
+
+#[test]
 fn blank_disk_reads_as_none() {
     let tmp = temp_disk(4 << 20);
     assert!(read_gpt(tmp.as_file(), 4 << 20, 512).unwrap().is_none());

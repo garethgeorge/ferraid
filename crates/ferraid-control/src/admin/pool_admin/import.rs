@@ -25,8 +25,8 @@ use ferraid_datapath::disk::select::{
 };
 use ferraid_proto::rpc::{ActionPlan, ConfirmFlags, PlanImpact};
 
+use crate::admin::member_plan::stage_parity_host_intent;
 use crate::admin::op::{OfflineOp, verify_expected_plan};
-use crate::admin::pool_create::stage_parity_host_intent;
 
 use super::acquire_pool_lock_for;
 

@@ -219,6 +219,16 @@ impl GptPartition {
         self.len_lbas() * logical_bs
     }
 
+    /// Checked `(start_bytes, len_bytes)` for a disk of `dev_len` bytes with
+    /// `logical_bs` bytes/sector, returning `None` on arithmetic overflow,
+    /// inverted LBA bounds, or if `start + len > dev_len`.
+    pub fn bounded_byte_range(&self, logical_bs: u64, dev_len: u64) -> Option<(u64, u64)> {
+        let lbas = self.last_lba.checked_sub(self.first_lba)?.checked_add(1)?;
+        let start = self.first_lba.checked_mul(logical_bs)?;
+        let len = lbas.checked_mul(logical_bs)?;
+        (start.checked_add(len)? <= dev_len).then_some((start, len))
+    }
+
     /// Canonical lowercase hyphenated PartitionTypeGUID string.
     pub fn type_guid_str(&self) -> String {
         format_gpt_guid(&self.type_guid)

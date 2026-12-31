@@ -16,10 +16,8 @@ use ferraid_core::format::sealed::{PAGE_SIZE, is_all_zero};
 use ferraid_core::intent::decode_intent_header_page;
 use ferraid_core::meta::{Guid, IntentPartUuid, PayloadPartUuid};
 
-use crate::disk::device::{device_key_for, read_aligned_at};
-use crate::disk::gpt::{
-    FERRAID_INTENT_TYPE_GUID, FERRAID_INTENT_TYPE_GUID_BYTES, try_read_gpt_any_lbs,
-};
+use crate::disk::device::read_aligned_at;
+use crate::disk::gpt::FERRAID_INTENT_TYPE_GUID;
 use crate::disk::identity_bind::guid_eq;
 use crate::disk::probe::ProbedDisk;
 
@@ -67,52 +65,6 @@ pub(crate) fn resolve_same_disk_intent_slice(
         off: slice.slice_off,
         len: slice.slice_len,
     }))
-}
-
-/// Resolve a dedicated intent partition strictly inside an already-opened
-/// parity spare descriptor (`UringDev::try_clone_file()`) without re-opening by
-/// path or falling back to `/dev/disk/by-partuuid`.
-pub(crate) fn resolve_on_held_spare(
-    member_label: &str,
-    intent_uuid: IntentPartUuid,
-    spare_file: &File,
-    spare_len: u64,
-    spare_lbs: u64,
-) -> Result<SameDiskIntentSlice> {
-    let spare_is_block = spare_file
-        .metadata()
-        .ok()
-        .and_then(|md| device_key_for(&md))
-        .is_some_and(|(_, _, is_blk)| is_blk);
-
-    let Some(tbl) = try_read_gpt_any_lbs(spare_file, spare_len, spare_lbs, spare_is_block) else {
-        bail!(
-            "parity member '{member_label}' dedicated intent partition {intent_uuid} not found: \
-             replacement spare has no valid UEFI GPT (dedicated intent partitions must reside on \
-             the same physical disk as the parity member)"
-        );
-    };
-    let Some(part) = tbl.find_by_part_uuid(intent_uuid) else {
-        bail!(
-            "parity member '{member_label}' dedicated intent partition {intent_uuid} was not found \
-             on the parity spare disk (dedicated intent partitions must reside on the same physical \
-             disk as the parity member)"
-        );
-    };
-    if part.type_guid != FERRAID_INTENT_TYPE_GUID_BYTES {
-        bail!(
-            "parity member '{member_label}' intent partition {intent_uuid} on spare has GPT type {}, expected {FERRAID_INTENT_TYPE_GUID}",
-            part.type_guid_str()
-        );
-    }
-    let off = part.start_bytes(tbl.logical_bs);
-    let len = part.len_bytes(tbl.logical_bs);
-    if !off.checked_add(len).is_some_and(|e| e <= spare_len) {
-        bail!(
-            "parity member '{member_label}' intent partition {intent_uuid} [{off}..+{len}) exceeds spare length {spare_len}"
-        );
-    }
-    Ok(SameDiskIntentSlice { off, len })
 }
 
 /// Validated fields from the highest-epoch sealed v2 intent header in an
@@ -537,18 +489,21 @@ mod tests {
     }
 
     #[test]
-    fn resolve_same_disk_intent_and_held_spare_cover_type_presence_and_bounds() {
+    fn resolve_same_disk_intent_and_spare_prep_cover_type_presence_and_bounds() {
         use std::path::PathBuf;
 
-        use crate::disk::device::DeviceKey;
+        use crate::disk::device::{DeviceKey, ReadWrite, open_exclusive_backing};
         use crate::disk::gpt::{
             FERRAID_INTENT_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID_BYTES, GptPartition,
-            generate_gpt_uuid, write_gpt_layout,
+            generate_gpt_uuid, guid_to_gpt_bytes, write_gpt_layout,
         };
+        use crate::disk::member_format::{PreparedSpareLayout, SparePrepSpec, prepare_spare_disk};
+        use crate::disk::preflight::VerifiedTarget;
         use crate::disk::probe::ProbedSlice;
+        use ferraid_core::meta::{ConfigPlacement, MemberRole};
 
-        let intent_uuid_bytes = [0x51u8; 16];
-        let intent_uuid = IntentPartUuid::from_bytes(intent_uuid_bytes).unwrap();
+        let payload_uuid = PayloadPartUuid::from_bytes([0x41u8; 16]).unwrap();
+        let intent_uuid = IntentPartUuid::from_bytes([0x51u8; 16]).unwrap();
         let other_uuid = IntentPartUuid::from_bytes([0x52u8; 16]).unwrap();
 
         let make_probed = |gpt_type: &str, slice_uuid: IntentPartUuid| ProbedDisk {
@@ -600,16 +555,26 @@ mod tests {
             "unexpected error: {err:#}"
         );
 
-        // resolve_on_held_spare: same-spare slice, missing, oversized, wrong type.
+        // prepare_spare_disk (resuming OnDisk parity): same-spare P3 reuse, missing,
+        // wrong GPT type, and truncated/out-of-bounds rejection.
         let dev_len = 8u64 << 20;
         let lbs = 512u64;
         let spare = temp_disk(dev_len);
-        let good_part = GptPartition {
+        let payload_part = GptPartition {
             part_num: 1,
-            type_guid: FERRAID_INTENT_TYPE_GUID_BYTES,
-            part_uuid: *intent_uuid.as_bytes(),
+            type_guid: FERRAID_PARITY_TYPE_GUID_BYTES,
+            part_uuid: guid_to_gpt_bytes(payload_uuid.as_guid()),
             first_lba: (1 << 20) / lbs,
-            last_lba: (2 << 20) / lbs - 1,
+            last_lba: (5 << 20) / lbs - 1,
+            attributes: 0,
+            name: "ferraid-parity".into(),
+        };
+        let intent_part = GptPartition {
+            part_num: 3,
+            type_guid: FERRAID_INTENT_TYPE_GUID_BYTES,
+            part_uuid: guid_to_gpt_bytes(intent_uuid.as_guid()),
+            first_lba: (5 << 20) / lbs,
+            last_lba: (6 << 20) / lbs - 1,
             attributes: 0,
             name: "ferraid-intent".into(),
         };
@@ -618,62 +583,96 @@ mod tests {
             dev_len,
             lbs,
             generate_gpt_uuid().unwrap(),
-            std::slice::from_ref(&good_part),
+            &[payload_part.clone(), intent_part.clone()],
         )
         .unwrap();
-        let found =
-            resolve_on_held_spare("parity-0", intent_uuid, spare.as_file(), dev_len, lbs).unwrap();
-        assert_eq!(
-            found,
-            SameDiskIntentSlice {
-                off: 1 << 20,
-                len: 1 << 20,
-            }
-        );
 
-        // Missing intent UUID on held spare fails with clear same-disk diagnostic.
-        let missing_err =
-            resolve_on_held_spare("parity-0", other_uuid, spare.as_file(), dev_len, lbs)
-                .unwrap_err();
+        let make_spec = |expected_intent: IntentPartUuid| SparePrepSpec {
+            role: MemberRole::Parity,
+            required_len: 4 << 20,
+            required_intent_len: 1 << 20,
+            config_placement: ConfigPlacement::Host,
+            has_config: false,
+            has_disk_intent: true,
+            self_replace: false,
+            resuming: true,
+            expected_payload_uuid: Some(payload_uuid),
+            expected_meta_uuid: None,
+            expected_intent_uuid: Some(expected_intent),
+            array_name: "intres".into(),
+        };
+
+        let target = VerifiedTarget::for_existing_member(
+            spare.path().to_path_buf(),
+            open_exclusive_backing::<ReadWrite>(spare.path()).unwrap(),
+        )
+        .unwrap();
+        match prepare_spare_disk(&target, &make_spec(intent_uuid)).unwrap() {
+            PreparedSpareLayout::WholeDisk {
+                reused_existing,
+                intent_part_uuid,
+                intent_range,
+                ..
+            } => {
+                assert!(reused_existing);
+                assert_eq!(intent_part_uuid, Some(intent_uuid));
+                assert_eq!(intent_range, Some((5 << 20, 1 << 20)));
+            }
+            PreparedSpareLayout::PartitionNode { .. } => panic!("expected WholeDisk"),
+        }
+
+        // Missing / cross-disk intent UUID on held spare fails closed without reformatting.
+        let missing_err = prepare_spare_disk(&target, &make_spec(other_uuid))
+            .err()
+            .expect("missing intent UUID must fail");
         assert!(
-            format!("{missing_err:#}").contains("same physical disk"),
+            format!("{missing_err:#}").contains("refusing to reformat mid-rebuild"),
             "unexpected missing error: {missing_err:#}"
         );
 
-        // Oversized slice (spare_len smaller than partition end) fails loudly.
-        let over_err = resolve_on_held_spare(
-            "parity-0",
-            intent_uuid,
-            spare.as_file(),
-            (1 << 20) + 4096,
-            lbs,
-        )
-        .unwrap_err();
-        assert!(
-            format!("{over_err:#}").contains("exceeds spare length")
-                || format!("{over_err:#}").contains("no valid UEFI GPT"),
-            "unexpected oversized error: {over_err:#}"
-        );
-
-        // Wrong GPT type on held spare fails loudly.
+        // Wrong GPT type on held spare intent partition fails closed.
         let wrong_part = GptPartition {
             type_guid: FERRAID_PARITY_TYPE_GUID_BYTES,
-            ..good_part
+            ..intent_part.clone()
         };
         write_gpt_layout(
             spare.as_file(),
             dev_len,
             lbs,
             generate_gpt_uuid().unwrap(),
-            &[wrong_part],
+            &[payload_part.clone(), wrong_part],
         )
         .unwrap();
-        let wrong_err =
-            resolve_on_held_spare("parity-0", intent_uuid, spare.as_file(), dev_len, lbs)
-                .unwrap_err();
+        let wrong_err = prepare_spare_disk(&target, &make_spec(intent_uuid))
+            .err()
+            .expect("wrong GPT type for intent partition must fail");
         assert!(
-            format!("{wrong_err:#}").contains(FERRAID_INTENT_TYPE_GUID),
-            "unexpected error: {wrong_err:#}"
+            format!("{wrong_err:#}").contains("refusing to reformat mid-rebuild"),
+            "unexpected wrong-type error: {wrong_err:#}"
+        );
+
+        // Out-of-bounds intent slice (truncated file smaller than intent end) fails closed.
+        drop(target);
+        write_gpt_layout(
+            spare.as_file(),
+            dev_len,
+            lbs,
+            generate_gpt_uuid().unwrap(),
+            &[payload_part, intent_part],
+        )
+        .unwrap();
+        spare.as_file().set_len((5 << 20) + 4096).unwrap();
+        let trunc_target = VerifiedTarget::for_existing_member(
+            spare.path().to_path_buf(),
+            open_exclusive_backing::<ReadWrite>(spare.path()).unwrap(),
+        )
+        .unwrap();
+        let over_err = prepare_spare_disk(&trunc_target, &make_spec(intent_uuid))
+            .err()
+            .expect("out-of-bounds intent slice must fail");
+        assert!(
+            format!("{over_err:#}").contains("refusing to reformat mid-rebuild"),
+            "unexpected out-of-bounds error: {over_err:#}"
         );
     }
 }

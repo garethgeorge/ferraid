@@ -143,6 +143,7 @@ fn create_gpt_fixture_impl(
     disk_len: u64,
     region: u64,
     parity_kinds: &[ParityKind],
+    has_disk_intent: bool,
 ) -> GptFixture {
     assert!(!parity_kinds.is_empty());
     let dir = tempdir();
@@ -171,7 +172,7 @@ fn create_gpt_fixture_impl(
             lock.as_backing_ref(),
             MemberRole::Data,
             has_cfg,
-            false,
+            has_disk_intent,
             name,
         )
         .unwrap();
@@ -200,7 +201,7 @@ fn create_gpt_fixture_impl(
             p_lock.as_backing_ref(),
             MemberRole::Parity,
             has_cfg,
-            false,
+            has_disk_intent,
             name,
         )
         .unwrap();
@@ -213,11 +214,19 @@ fn create_gpt_fixture_impl(
             parity_cover,
             0,
         );
-        format_host_intent_file(
-            &pool_intent_path(&pools_dir, &array_guid.to_hex(), &p_guid.to_hex()),
-            &iparams,
-        )
-        .unwrap();
+        if has_disk_intent {
+            smol::block_on(crate::disk::member_format::format_parity_intent(
+                p_fmt.intent_slice.unwrap(),
+                &iparams,
+            ))
+            .unwrap();
+        } else {
+            format_host_intent_file(
+                &pool_intent_path(&pools_dir, &array_guid.to_hex(), &p_guid.to_hex()),
+                &iparams,
+            )
+            .unwrap();
+        }
         assert_eq!(members[0].usable_bytes, p_fmt.usable_bytes);
         assert_eq!(members[1].usable_bytes, p_fmt.usable_bytes);
         if p0_guid.is_none() {
@@ -234,7 +243,7 @@ fn create_gpt_fixture_impl(
             p_fmt.usable_bytes,
             0,
             p_fmt.meta_part_uuid,
-            None,
+            p_fmt.intent_part_uuid,
         ));
     }
 
@@ -275,7 +284,16 @@ pub(super) fn create_gpt_fixture_sized(
     disk_len: u64,
     region: u64,
 ) -> GptFixture {
-    create_gpt_fixture_impl(tag, name, disk_len, region, &[ParityKind::P])
+    create_gpt_fixture_impl(tag, name, disk_len, region, &[ParityKind::P], false)
+}
+
+pub(super) fn create_gpt_fixture_on_disk_intent(
+    tag: &str,
+    name: &str,
+    disk_len: u64,
+    region: u64,
+) -> GptFixture {
+    create_gpt_fixture_impl(tag, name, disk_len, region, &[ParityKind::P], true)
 }
 
 fn create_gpt_fixture(tag: &str, name: &str) -> GptFixture {
@@ -289,6 +307,7 @@ fn create_gpt_fixture_2p(tag: &str, name: &str) -> GptFixture {
         20 << 20,
         64 << 10,
         &[ParityKind::P, ParityKind::Q],
+        false,
     )
 }
 

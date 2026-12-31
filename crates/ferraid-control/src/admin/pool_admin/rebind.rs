@@ -16,8 +16,8 @@ use ferraid_datapath::disk::preflight::{
 use ferraid_datapath::disk::probe::ScanConfig;
 use ferraid_proto::rpc::{ActionPlan, ConfirmFlags};
 
+use crate::admin::member_plan::{enforce_outcomes, open_inspect_all};
 use crate::admin::op::{LocalPoolTarget, OfflineOp, PoolView, verify_plan_and_outcomes};
-use crate::admin::pool_create::{enforce_outcomes, open_inspect_all};
 
 use super::sync_and_commit_offline_update;
 

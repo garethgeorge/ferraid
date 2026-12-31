@@ -143,17 +143,20 @@ pub fn probe_zero_touch_member(path: &Path, backing: BackingRef<'_>) -> Result<Z
             path.display()
         )
     })?;
-    let tl = gpt.logical_bs;
-    let payload_start = payload.start_bytes(tl);
-    let payload_len = payload.len_bytes(tl);
-    ensure!(
-        payload_start
-            .checked_add(payload_len)
-            .is_some_and(|e| e <= dev_len),
-        "adopted GPT disk {} payload partition {part_uuid} [{payload_start}..{}) exceeds device length {dev_len}",
-        path.display(),
-        payload_start.saturating_add(payload_len)
-    );
+    let Some((_, payload_len)) = payload.bounded_byte_range(gpt.logical_bs, dev_len) else {
+        let tl = gpt.logical_bs;
+        let start = payload.first_lba.saturating_mul(tl);
+        let len = payload
+            .last_lba
+            .saturating_sub(payload.first_lba)
+            .saturating_add(1)
+            .saturating_mul(tl);
+        anyhow::bail!(
+            "adopted GPT disk {} payload partition {part_uuid} [{start}..{}) exceeds device length {dev_len}",
+            path.display(),
+            start.saturating_add(len)
+        );
+    };
     let usable_bytes = align_down(payload_len, BLOCK_ALIGN as u64);
     ensure!(
         usable_bytes > 0,
@@ -205,7 +208,7 @@ pub struct FormattedMember {
     pub wrote_block_gpt: bool,
 }
 
-pub(super) fn member_payload_label(role: MemberRole, pool_name: &str) -> String {
+fn member_payload_label(role: MemberRole, pool_name: &str) -> String {
     match role {
         MemberRole::Data => format!("ferraid-data-{pool_name}"),
         MemberRole::Parity => format!("ferraid-parity-{pool_name}"),
@@ -231,7 +234,7 @@ pub fn plan_gpt_member(
 ) -> Result<PlannedGptMember> {
     let key = backing.key();
     let dev_len = backing.len_bytes();
-    let logical_bs = u64::from(backing.logical_bs());
+    let logical_bs = u64::from(backing.logical_bs()).max(512);
     ensure!(
         !backing.is_partition(),
         "fresh member formatting requires a whole disk, not partition node {} \
@@ -314,65 +317,77 @@ pub(super) struct WrittenMemberGpt {
     pub(super) intent_range: Option<(u64, u64)>,
 }
 
-pub(super) struct MemberGptWrite<'a> {
-    pub(super) path: &'a Path,
-    pub(super) file: &'a std::fs::File,
-    pub(super) dev_len: u64,
-    pub(super) logical_bs: u64,
-    pub(super) disk_guid: [u8; 16],
-    pub(super) specs: &'a [crate::disk::gpt::GptPartition],
-    pub(super) payload_uuid: PayloadPartUuid,
-    pub(super) meta_uuid: Option<MetaPartUuid>,
-    pub(super) intent_uuid: Option<IntentPartUuid>,
-}
+impl PlannedGptMember {
+    /// Write this planned GPT layout onto `backing` (`write_gpt_layout` +
+    /// best-effort `BLKRRPART`) and locate payload, optional metadata, and
+    /// optional intent partitions strictly by their planned GUIDs.
+    pub(super) fn commit_written(
+        &self,
+        path: &Path,
+        backing: &ExclusiveBacking<ReadWrite>,
+    ) -> Result<WrittenMemberGpt> {
+        ensure!(
+            backing.key() == self.key,
+            "backing device {} ({}) does not match planned device ({})",
+            path.display(),
+            backing.key(),
+            self.key
+        );
+        ensure!(
+            backing.len_bytes() == self.dev_len,
+            "backing device {} length changed since planning ({} B != {} B)",
+            path.display(),
+            backing.len_bytes(),
+            self.dev_len
+        );
+        let expected_meta_uuid = if self.has_config {
+            Some(self.meta_part_uuid.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "plan with has_config=true on {} missing planned meta_part_uuid",
+                    path.display()
+                )
+            })?)
+        } else {
+            None
+        };
 
-/// Write a GPT layout onto `file`, best-effort `BLKRRPART`, and locate the
-/// payload, optional metadata, and optional intent partitions strictly by their
-/// planned GUIDs.
-pub(super) fn write_and_lookup_member_gpt(w: MemberGptWrite<'_>) -> Result<WrittenMemberGpt> {
-    let table = write_gpt_layout(w.file, w.dev_len, w.logical_bs, w.disk_guid, w.specs)
-        .with_context(|| format!("write GPT on disk ({})", w.path.display()))?;
-    if let Err(e) = reread_partition_table(w.file) {
-        log::debug!("BLKRRPART on {} skipped: {e:#}", w.path.display());
-    }
-    let tl = table.logical_bs;
-    let payload = table.find_by_part_uuid(w.payload_uuid).ok_or_else(|| {
-        anyhow::anyhow!(
-            "written GPT on {} missing planned payload partition {}",
-            w.path.display(),
-            w.payload_uuid
+        let file = backing.as_file();
+        let table = write_gpt_layout(
+            file,
+            self.dev_len,
+            self.logical_bs,
+            self.disk_guid,
+            &self.specs,
         )
-    })?;
-    let meta_range = match w.meta_uuid {
-        Some(mu) => {
-            let meta = table.find_by_part_uuid(mu).ok_or_else(|| {
+        .with_context(|| format!("write GPT on disk ({})", path.display()))?;
+        if let Err(e) = reread_partition_table(file) {
+            log::debug!("BLKRRPART on {} skipped: {e:#}", path.display());
+        }
+        let tl = table.logical_bs;
+        let lookup = |uuid: ferraid_core::meta::Guid, what: &str| -> Result<(u64, u64)> {
+            let part = table.find_by_part_uuid(uuid).ok_or_else(|| {
                 anyhow::anyhow!(
-                    "written GPT on {} missing planned metadata partition {mu}",
-                    w.path.display()
+                    "written GPT on {} missing planned {what} partition {uuid}",
+                    path.display()
                 )
             })?;
-            Some((meta.start_bytes(tl), meta.len_bytes(tl)))
-        }
-        None => None,
-    };
-    let intent_range = match w.intent_uuid {
-        Some(iu) => {
-            let intent = table.find_by_part_uuid(iu).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "written GPT on {} missing planned intent partition {iu}",
-                    w.path.display()
-                )
-            })?;
-            Some((intent.start_bytes(tl), intent.len_bytes(tl)))
-        }
-        None => None,
-    };
-    Ok(WrittenMemberGpt {
-        payload_start: payload.start_bytes(tl),
-        payload_len: payload.len_bytes(tl),
-        meta_range,
-        intent_range,
-    })
+            Ok((part.start_bytes(tl), part.len_bytes(tl)))
+        };
+        let (payload_start, payload_len) = lookup(self.payload_part_uuid.as_guid(), "payload")?;
+        let meta_range = expected_meta_uuid
+            .map(|mu| lookup(mu.as_guid(), "metadata"))
+            .transpose()?;
+        let intent_range = self
+            .intent_part_uuid
+            .map(|iu| lookup(iu.as_guid(), "intent"))
+            .transpose()?;
+        Ok(WrittenMemberGpt {
+            payload_start,
+            payload_len,
+            meta_range,
+            intent_range,
+        })
+    }
 }
 
 /// Write a previously planned GPT layout (`write_gpt_layout` + `BLKRRPART`) and
@@ -385,82 +400,33 @@ pub fn commit_gpt_member(
     backing: &ExclusiveBacking<ReadWrite>,
     plan: &PlannedGptMember,
 ) -> Result<FormattedMember> {
-    ensure!(
-        backing.key() == plan.key,
-        "backing device {} ({}) does not match planned device ({})",
-        path.display(),
-        backing.key(),
-        plan.key
-    );
-    ensure!(
-        backing.len_bytes() == plan.dev_len,
-        "backing device {} length changed since planning ({} B != {} B)",
-        path.display(),
-        backing.len_bytes(),
-        plan.dev_len
-    );
-
-    let lock_file = backing.as_file();
-    let wrote_block_gpt = backing.is_block();
-    let expected_meta_uuid = if plan.has_config {
-        Some(plan.meta_part_uuid.ok_or_else(|| {
-            anyhow::anyhow!(
-                "plan with has_config=true on {} missing planned meta_part_uuid",
-                path.display()
-            )
-        })?)
-    } else {
-        None
+    let written = plan.commit_written(path, backing)?;
+    let slice_range = |range: Option<(u64, u64)>, what: &str| -> Result<_> {
+        match range {
+            Some((s, l)) => {
+                let fdev = backing
+                    .clone_file_dev()
+                    .with_context(|| format!("clone member disk fd ({})", path.display()))?;
+                let slice = fdev
+                    .slice(s, l)
+                    .with_context(|| format!("{what} slice on {}", path.display()))?;
+                Ok((Some(s), Some(l), Some(slice)))
+            }
+            None => Ok((None, None, None)),
+        }
     };
-    let written = write_and_lookup_member_gpt(MemberGptWrite {
-        path,
-        file: lock_file,
-        dev_len: plan.dev_len,
-        logical_bs: plan.logical_bs,
-        disk_guid: plan.disk_guid,
-        specs: &plan.specs,
-        payload_uuid: plan.payload_part_uuid,
-        meta_uuid: expected_meta_uuid,
-        intent_uuid: plan.intent_part_uuid,
-    })?;
-    let (payload_start, payload_len) = (written.payload_start, written.payload_len);
-
-    let (meta_start, meta_len, meta_part_uuid, meta_slice) =
-        match (written.meta_range, expected_meta_uuid) {
-            (Some((s, l)), Some(mu)) => {
-                debug_assert_eq!(l, plan.meta_len);
-                let fdev = backing
-                    .clone_file_dev()
-                    .with_context(|| format!("clone member disk fd ({})", path.display()))?;
-                let slice = fdev
-                    .slice(s, l)
-                    .with_context(|| format!("metadata slice on {}", path.display()))?;
-                (Some(s), Some(l), Some(mu), Some(slice))
-            }
-            _ => (None, None, None, None),
-        };
-    let (intent_start, intent_len, intent_part_uuid, intent_slice) =
-        match (written.intent_range, plan.intent_part_uuid) {
-            (Some((s, l)), Some(iu)) => {
-                debug_assert_eq!(l, plan.intent_len);
-                let fdev = backing
-                    .clone_file_dev()
-                    .with_context(|| format!("clone member disk fd ({})", path.display()))?;
-                let slice = fdev
-                    .slice(s, l)
-                    .with_context(|| format!("intent slice on {}", path.display()))?;
-                (Some(s), Some(l), Some(iu), Some(slice))
-            }
-            _ => (None, None, None, None),
-        };
+    let (meta_start, meta_len, meta_slice) = slice_range(written.meta_range, "metadata")?;
+    let (intent_start, intent_len, intent_slice) = slice_range(written.intent_range, "intent")?;
+    debug_assert_eq!(meta_len.unwrap_or(0), plan.meta_len);
+    debug_assert_eq!(intent_len.unwrap_or(0), plan.intent_len);
 
     Ok(FormattedMember {
         part_uuid: plan.payload_part_uuid,
-        meta_part_uuid,
-        intent_part_uuid,
+        meta_part_uuid: plan.meta_part_uuid.filter(|_| meta_slice.is_some()),
+        intent_part_uuid: plan.intent_part_uuid.filter(|_| intent_slice.is_some()),
         has_config: plan.has_config,
-        payload_start,
-        payload_len,
+        payload_start: written.payload_start,
+        payload_len: written.payload_len,
         meta_start,
         meta_len,
         intent_start,
@@ -468,7 +434,7 @@ pub fn commit_gpt_member(
         usable_bytes: plan.usable_bytes,
         meta_slice,
         intent_slice,
-        wrote_block_gpt,
+        wrote_block_gpt: backing.is_block(),
     })
 }
 
