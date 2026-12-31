@@ -4,8 +4,16 @@ set -euo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 mkdir -p "$REPO_DIR/target"
 
-OUT_LINK="$REPO_DIR/target/.vm-out"
-KEY_FILE="$REPO_DIR/target/.vm-out.key"
+VM_MEM="${FERRAID_VM_MEM:-6144}"
+VM_CORES="${FERRAID_VM_CORES:-4}"
+
+if [ "$VM_MEM" = "6144" ] && [ "$VM_CORES" = "4" ]; then
+  OUT_LINK="$REPO_DIR/target/.vm-out"
+  KEY_FILE="$REPO_DIR/target/.vm-out.key"
+else
+  OUT_LINK="$REPO_DIR/target/.vm-out-${VM_MEM}m-${VM_CORES}c"
+  KEY_FILE="$REPO_DIR/target/.vm-out-${VM_MEM}m-${VM_CORES}c.key"
+fi
 LOCK_FILE="$REPO_DIR/target/.vm-out.lock"
 
 exec 9>"$LOCK_FILE"
@@ -19,7 +27,7 @@ else
   nixpkgs_key="nix-path:${NIX_PATH:-}"
 fi
 
-cache_key="$(printf 'repo=%s\nvm_nix=%s\nnixpkgs=%s' "$REPO_DIR" "$vm_nix_hash" "$nixpkgs_key")"
+cache_key="$(printf 'repo=%s\nvm_nix=%s\nnixpkgs=%s\nmem=%s\ncores=%s' "$REPO_DIR" "$vm_nix_hash" "$nixpkgs_key" "$VM_MEM" "$VM_CORES")"
 
 if [ -f "$KEY_FILE" ] && [ -x "$OUT_LINK/bin/run-ferraid-vm-vm" ]; then
   existing_key="$(cat "$KEY_FILE")"
@@ -32,7 +40,11 @@ fi
 key_tmp=""
 trap '[ -n "$key_tmp" ] && rm -f "$key_tmp"' EXIT
 
-nix-build "$REPO_DIR/nix/vm.nix" --argstr repoDir "$REPO_DIR" --out-link "$OUT_LINK" >/dev/null
+nix-build "$REPO_DIR/nix/vm.nix" \
+  --argstr repoDir "$REPO_DIR" \
+  --arg memorySize "$VM_MEM" \
+  --arg cores "$VM_CORES" \
+  --out-link "$OUT_LINK" >/dev/null
 
 if [ ! -x "$OUT_LINK/bin/run-ferraid-vm-vm" ]; then
   echo "error: built VM runner missing or not executable at $OUT_LINK/bin/run-ferraid-vm-vm" >&2

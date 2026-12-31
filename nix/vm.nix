@@ -1,5 +1,7 @@
 { pkgs ? import <nixpkgs> {}
 , repoDir ? toString ../.
+, memorySize ? 6144
+, cores ? 4
 }:
 
 let
@@ -17,8 +19,8 @@ let
 
         # Headless serial console VM
         virtualisation = {
-          memorySize = 6144;
-          cores = 4;
+          memorySize = memorySize;
+          cores = cores;
           diskSize = 16384;
           graphics = false;
           msize = 512000;
@@ -50,6 +52,11 @@ let
           "dm_log_writes"
           "virtio_scsi"
         ];
+        boot.extraModprobeConfig = "options null_blk nr_devices=0";
+        boot.kernel.sysctl = {
+          "kernel.perf_event_paranoid" = -1;
+          "kernel.kptr_restrict" = 0;
+        };
 
         # Keep boot quiet so test output on ttyS0 is clean
         boot.kernelParams = [
@@ -70,6 +77,9 @@ let
           procps
           iproute2
           strace
+          fio
+          python3
+          config.boot.kernelPackages.perf
         ];
 
         # Groups used by PeerCred conformance tests

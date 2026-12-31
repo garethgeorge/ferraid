@@ -189,3 +189,8 @@ coverage *args:
 
 coverage-full *args:
     ./nix/run-coverage.sh {{args}}
+
+# ---- End-to-end ramdisk (null_blk) filesystem benchmark & profiler -----------
+
+bench-ramdisk *args:
+    ./nix/run-bench-ramdisk.sh {{args}}
