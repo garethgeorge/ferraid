@@ -77,7 +77,7 @@ use rand_chacha::ChaCha8Rng;
 use rand_chacha::rand_core::SeedableRng;
 use tempfile::TempDir;
 
-const DISK_LEN: u64 = 4 << 20;
+const DISK_LEN: u64 = 12 << 20;
 const REGION: u64 = 16 << 10;
 const BLOCK: usize = 4096;
 const SHADOW_LEN: usize = 64 * 1024;
