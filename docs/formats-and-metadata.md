@@ -117,6 +117,8 @@ Defined in `crates/ferraid-core/src/checkpoints.rs` and persisted by `crates/fer
 | `RebuildData` / `ReplaceParity` / `SyncParity` | Crashed, dirty regions with `r * region_size < cursor_bytes` empty | `ResumeAt(cursor_bytes)` |
 | `RebuildData` / `ReplaceParity` / `SyncParity` | Crashed, sorted/deduped dirty regions with `r * region_size < cursor_bytes` non-empty | `RecomputeRegionsThenResume { regions, cursor_bytes }` |
 
+Boot-time reconciliation across all entries, foreign `array_guid` rejection, `LastSweepSummary` preservation, `RestartFromZero` cursor/`clean_pause`/`parity_epoch` rewinding, R/W `clean_pause = false` clearing, spare/self-replace matching, and aligned `ClearData`/`SyncParity` cursor clamping is implemented purely in `reconcile_boot_checkpoints` (`crates/ferraid-core/src/checkpoints.rs`) and property-tested by `prop_boot_checkpoint_reconcile`.
+
 ---
 
 ## 6. UEFI GPT Layout & Member Partition Conventions

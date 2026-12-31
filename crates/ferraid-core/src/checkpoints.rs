@@ -6,14 +6,20 @@
 //! carrying up to [`MAX_MEMBERS`] (`258`) active task checkpoint entries plus
 //! the most recent `scrub`/`verify` [`LastSweepSummary`].
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
+use crate::array::ClearPhase;
 use crate::array::status::{JobTerminalState, LastSweepSummary, OpKind};
 use crate::blockdev::{AlignedBuf, BlockDev, DevResult};
+use crate::disk_ref::DiskRef;
 use crate::format::ab_slot::{AbLayout, AbSlot, AbSlotWriteError, META_SLOT_BYTES};
 use crate::format::sealed::{Cbor, CborError, FrameError, PageRole, SealedFrame};
+use crate::layout::{align_down, align_up};
 use crate::meta::{
-    IntentPartUuid, MAX_MEMBERS, MemberRole, MemberState, MetaPartUuid, PayloadPartUuid, PoolGuid,
+    ArrayMeta, Guid, IntentPartUuid, MAX_MEMBERS, MemberRole, MemberState, MetaPartUuid,
+    PayloadPartUuid, PoolGuid,
 };
 
 /// Contiguous A/B layout for `checkpoints.state` (`512 KiB` per slot, `1 MiB` container).
@@ -162,6 +168,15 @@ impl TaskCheckpoints {
             array_guid,
             entries: Vec::new(),
             last_sweep: None,
+        }
+    }
+
+    /// Return `Ok(self)` iff `self.array_guid == expected`, else `Err(self.array_guid)`.
+    pub fn into_matching_guid(self, expected: PoolGuid) -> Result<Self, PoolGuid> {
+        if self.array_guid == expected {
+            Ok(self)
+        } else {
+            Err(self.array_guid)
         }
     }
 
@@ -468,6 +483,336 @@ pub fn compute_resume_plan(
             regions,
             cursor_bytes: entry.cursor_bytes,
         }
+    }
+}
+
+/// Geometry inputs used to clamp resumed `ClearData` and `SyncParity` cursors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BootCheckpointGeometry {
+    pub region_size: u64,
+    pub io_align: u64,
+    pub existing_cover: u64,
+    pub parity_cover: u64,
+}
+
+/// Path- and device-free runtime presence of one member for boot reconciliation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BootMemberPresence {
+    pub has_dev: bool,
+    pub has_path: bool,
+    pub payload_len: u64,
+    pub active_population: bool,
+}
+
+/// Pure resumed replacement plan emitted by [`reconcile_boot_checkpoints`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootRebuildPlan {
+    pub dref: DiskRef,
+    pub expected_payload_uuid: PayloadPartUuid,
+    pub expected_meta_uuid: Option<MetaPartUuid>,
+    pub new_intent_part_uuid: Option<IntentPartUuid>,
+    pub cursor_bytes: u64,
+    pub recompute_regions: Vec<u64>,
+    /// `Some(idx)` for a matched `resume_spares` entry; `None` for self-replace.
+    pub spare_idx: Option<usize>,
+}
+
+/// Pure online `ClearData` plan emitted by [`reconcile_boot_checkpoints`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BootClearPlan {
+    pub data_idx: usize,
+    pub start_phase: ClearPhase,
+    pub start_cursor_bytes: u64,
+}
+
+/// Pure online `SyncParity` plan emitted by [`reconcile_boot_checkpoints`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootSyncParityPlan {
+    pub parity_idx: usize,
+    pub start_bytes: u64,
+    pub recompute_regions: Vec<u64>,
+}
+
+/// Pure outcome of [`reconcile_boot_checkpoints`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconciledBootCheckpoints {
+    /// `Some(cp)` when `checkpoints.state` must be atomically rewritten before
+    /// guest I/O starts (pruned stale entries, `RestartFromZero` cursor/epoch
+    /// rewind, or R/W `clean_pause = false` clearing). Preserves `last_sweep`.
+    pub rewritten: Option<TaskCheckpoints>,
+    /// `true` when `loaded` carried a foreign `array_guid != meta.array_guid`
+    /// and must be discarded (`remove_checkpoints`) on R/W boot.
+    pub discard_foreign: bool,
+    /// Validated `last_sweep` summary (`None` if `loaded` was `None` or foreign).
+    pub last_sweep: Option<LastSweepSummary>,
+    /// First matched interrupted `RebuildData` / `ReplaceParity` task, if any.
+    pub resume_rebuild: Option<BootRebuildPlan>,
+    /// `true` when an interrupted replacement had no currently present spare.
+    pub missing_rebuild_spare: bool,
+    /// Present active `MemberState::Clearing` data targets to schedule.
+    pub clear_plans: Vec<BootClearPlan>,
+    /// Present active `MemberState::Syncing` parity targets to schedule.
+    pub sync_parity_plans: Vec<BootSyncParityPlan>,
+}
+
+/// Pure, zero-I/O boot-time reconciliation of `checkpoints.state` against
+/// committed [`ArrayMeta`], pre-recovery healthy dirty regions, geometry,
+/// opened member presence, and unused spare candidates.
+///
+/// Enforces R/W boot durability invariants: discards foreign-`array_guid`
+/// files, prunes stale entries while preserving `last_sweep`, rewinds
+/// `RestartFromZero` cursor/`clean_pause`/`parity_epoch`, clears
+/// `clean_pause = false` on active `Rebuild*`/`SyncParity` entries, and emits
+/// clamped `ClearData`/`SyncParity` plans for active present members even when
+/// `loaded` is `None` or foreign.
+pub fn reconcile_boot_checkpoints(
+    loaded: Option<TaskCheckpoints>,
+    meta: &ArrayMeta,
+    boot_dirty_regions: Option<&[u64]>,
+    geom: BootCheckpointGeometry,
+    member_presence: impl Fn(DiskRef) -> Option<BootMemberPresence>,
+    resume_spares: &[Option<Guid>],
+) -> ReconciledBootCheckpoints {
+    let mut discard_foreign = false;
+    let mut rewritten = None;
+    let mut last_sweep = None;
+    let mut resume_rebuild: Option<BootRebuildPlan> = None;
+    let mut missing_rebuild_spare = false;
+    let mut clear_resumes: BTreeMap<PayloadPartUuid, (ClearPhase, u64)> = BTreeMap::new();
+    let mut sync_resumes: BTreeMap<PayloadPartUuid, (u64, Vec<u64>)> = BTreeMap::new();
+
+    if let Some(cp) = loaded {
+        match cp.into_matching_guid(meta.array_guid) {
+            Err(found) => {
+                log::warn!(
+                    "discarding task checkpoints with mismatched array_guid (found {found}, expected {})",
+                    meta.array_guid
+                );
+                discard_foreign = true;
+            }
+            Ok(cp) => {
+                last_sweep = cp.last_sweep.clone();
+                let mut retained_entries = Vec::with_capacity(cp.entries.len());
+                let mut dirty_rewrite = false;
+
+                for entry in &cp.entries {
+                    let Some((old_m, dref)) = meta
+                        .members_with_refs()
+                        .find(|(m, _)| m.part_uuid == entry.old_part_uuid)
+                    else {
+                        log::warn!(
+                            "discarding stale checkpoint entry: target member no longer exists in config"
+                        );
+                        dirty_rewrite = true;
+                        continue;
+                    };
+
+                    let decision = compute_resume_plan(
+                        entry,
+                        old_m.role(),
+                        old_m.state,
+                        old_m.parity_epoch(),
+                        boot_dirty_regions,
+                        geom.region_size,
+                    );
+                    let restart_from_zero = matches!(decision, ResumeDecision::RestartFromZero);
+                    let old_label = old_m.label();
+                    let (cursor_bytes, recompute_regions) = match decision {
+                        ResumeDecision::Invalid => {
+                            log::warn!(
+                                "discarding stale checkpoint entry for member '{old_label}'"
+                            );
+                            dirty_rewrite = true;
+                            continue;
+                        }
+                        ResumeDecision::RestartFromZero => {
+                            log::info!(
+                                "restarting interrupted {:?} for '{old_label}' from offset 0 after fencing check",
+                                entry.task_kind
+                            );
+                            (0, Vec::new())
+                        }
+                        ResumeDecision::ResumeAt(c) => (c, Vec::new()),
+                        ResumeDecision::RecomputeRegionsThenResume {
+                            regions,
+                            cursor_bytes,
+                        } => {
+                            log::info!(
+                                "resuming crashed {:?} for '{old_label}' from offset {cursor_bytes} after recomputing {} dirty region(s)",
+                                entry.task_kind,
+                                regions.len()
+                            );
+                            (cursor_bytes, regions)
+                        }
+                    };
+
+                    let mut updated = entry.clone();
+                    if restart_from_zero {
+                        if updated.cursor_bytes != 0 {
+                            updated.cursor_bytes = 0;
+                            dirty_rewrite = true;
+                        }
+                        if updated.clean_pause {
+                            updated.clean_pause = false;
+                            dirty_rewrite = true;
+                        }
+                        if matches!(
+                            updated.task_kind,
+                            TaskKind::ReplaceParity | TaskKind::SyncParity
+                        ) && updated.parity_epoch != old_m.parity_epoch()
+                        {
+                            updated.parity_epoch = old_m.parity_epoch();
+                            dirty_rewrite = true;
+                        }
+                    } else if updated.task_kind.needs_boot_clean_pause_clear()
+                        && updated.clean_pause
+                    {
+                        updated.clean_pause = false;
+                        dirty_rewrite = true;
+                    }
+                    retained_entries.push(updated);
+
+                    match entry.task_kind {
+                        TaskKind::RebuildData | TaskKind::ReplaceParity => {
+                            if resume_rebuild.is_some() {
+                                continue;
+                            }
+                            let matched = if let Some(spare_idx) = resume_spares
+                                .iter()
+                                .position(|u| *u == Some(entry.new_part_uuid.as_guid()))
+                            {
+                                Some((
+                                    entry.new_part_uuid,
+                                    entry.new_meta_part_uuid,
+                                    Some(spare_idx),
+                                ))
+                            } else if entry.old_part_uuid == entry.new_part_uuid
+                                && member_presence(dref).is_some_and(|p| p.has_dev && p.has_path)
+                            {
+                                Some((
+                                    old_m.part_uuid,
+                                    entry.new_meta_part_uuid.or(old_m.meta_part_uuid),
+                                    None,
+                                ))
+                            } else {
+                                None
+                            };
+                            if let Some((expected_payload_uuid, expected_meta_uuid, spare_idx)) =
+                                matched
+                            {
+                                resume_rebuild = Some(BootRebuildPlan {
+                                    dref,
+                                    expected_payload_uuid,
+                                    expected_meta_uuid,
+                                    new_intent_part_uuid: entry.new_intent_part_uuid,
+                                    cursor_bytes,
+                                    recompute_regions,
+                                    spare_idx,
+                                });
+                            } else {
+                                missing_rebuild_spare = true;
+                                log::warn!(
+                                    "spare device for interrupted rebuild of '{old_label}' is not currently present; leaving member failed and retaining checkpoints.state"
+                                );
+                            }
+                        }
+                        TaskKind::SyncParity => {
+                            sync_resumes.insert(old_m.part_uuid, (cursor_bytes, recompute_regions));
+                        }
+                        TaskKind::ClearData => {
+                            let phase =
+                                ClearPhase::from_wire(entry.phase).unwrap_or(ClearPhase::Payload);
+                            clear_resumes.insert(old_m.part_uuid, (phase, cursor_bytes));
+                        }
+                    }
+                }
+
+                if dirty_rewrite || retained_entries.len() != cp.entries.len() {
+                    rewritten = Some(TaskCheckpoints {
+                        array_guid: meta.array_guid,
+                        entries: retained_entries,
+                        last_sweep: cp.last_sweep,
+                    });
+                }
+            }
+        }
+    }
+
+    let align = geom.io_align.is_power_of_two();
+    let mut clear_plans = Vec::new();
+    let mut sync_parity_plans = Vec::new();
+
+    for (m, dref) in meta.members_with_refs() {
+        let Some(p) = member_presence(dref).filter(|p| p.has_dev && p.active_population) else {
+            continue;
+        };
+        match dref {
+            DiskRef::Data(i) if m.state == MemberState::Clearing => {
+                let disk_len = p.payload_len;
+                let (start_phase, start_cursor_bytes) = match clear_resumes.remove(&m.part_uuid) {
+                    Some((ClearPhase::Payload, raw)) => (
+                        ClearPhase::Payload,
+                        if raw >= disk_len {
+                            disk_len
+                        } else if align {
+                            align_down(raw, geom.io_align)
+                        } else {
+                            raw
+                        },
+                    ),
+                    Some((ClearPhase::ParityTail, raw)) => {
+                        let tail_end = if align {
+                            align_up(disk_len, geom.io_align)
+                        } else {
+                            disk_len
+                        };
+                        let eff_end = tail_end.max(geom.existing_cover);
+                        let clamped = raw.max(geom.existing_cover);
+                        let cur = if clamped >= eff_end {
+                            eff_end
+                        } else if align {
+                            align_down(clamped, geom.io_align).max(geom.existing_cover)
+                        } else {
+                            clamped
+                        };
+                        (ClearPhase::ParityTail, cur)
+                    }
+                    None => (ClearPhase::Payload, 0),
+                };
+                clear_plans.push(BootClearPlan {
+                    data_idx: i as usize,
+                    start_phase,
+                    start_cursor_bytes,
+                });
+            }
+            DiskRef::Parity(j) if m.state == MemberState::Syncing => {
+                let (raw_cursor, recompute_regions) =
+                    sync_resumes.remove(&m.part_uuid).unwrap_or((0, Vec::new()));
+                let start_bytes = if raw_cursor >= geom.parity_cover {
+                    geom.parity_cover
+                } else if align {
+                    align_down(raw_cursor, geom.io_align)
+                } else {
+                    raw_cursor
+                };
+                sync_parity_plans.push(BootSyncParityPlan {
+                    parity_idx: j as usize,
+                    start_bytes,
+                    recompute_regions,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    ReconciledBootCheckpoints {
+        rewritten,
+        discard_foreign,
+        last_sweep,
+        resume_rebuild,
+        missing_rebuild_spare,
+        clear_plans,
+        sync_parity_plans,
     }
 }
 
@@ -798,5 +1143,601 @@ mod tests {
             .expect("legacy rebuild_parity token must decode");
         assert_eq!(decoded, expected);
         assert_eq!(decoded.state.entries[0].task_kind, TaskKind::ReplaceParity);
+    }
+
+    #[test]
+    fn prop_boot_checkpoint_reconcile() {
+        use crate::meta::{
+            ARRAY_META_FORMAT_VERSION, ConfigPlacement, DEFAULT_IO_ALIGN, MemberMeta, PoolName,
+        };
+        use crate::parity::{DataSlot, ParityKind};
+
+        // Structured generator covering arbitrary data/parity topologies,
+        // states, geometry, presence flags, spare sets, dirty witnesses,
+        // foreign GUIDs, stale entries, last_sweep preservation, and cursors.
+        let member_spec = (
+            0u8..=2u8,                 // state selector
+            1u64..=128u64,             // payload len in 512 B blocks
+            0u64..=3u64,               // parity_epoch (parity only)
+            bolero::produce::<bool>(), // has_dev
+            bolero::produce::<bool>(), // has_path
+            bolero::produce::<bool>(), // active_population
+        );
+        let entry_spec = (
+            0u8..=7u8,                 // target member index (or out-of-range -> unknown member)
+            0u8..=3u8,                 // TaskKind selector
+            bolero::produce::<bool>(), // clean_pause
+            0u8..=2u8,                 // phase (0, 1, or invalid 2)
+            bolero::produce::<bool>(), // self_replace (new == old)
+            0u64..=128_000u64,         // cursor_bytes (arbitrary, possibly unaligned or > cover)
+            0u64..=4u64,               // parity_epoch
+        );
+        let generator = (
+            bolero::produce::<Vec<(u8, u64, u64, bool, bool, bool)>>()
+                .with()
+                .len(1usize..=4)
+                .values(member_spec.clone()),
+            bolero::produce::<Vec<(u8, u64, u64, bool, bool, bool)>>()
+                .with()
+                .len(1usize..=3)
+                .values(member_spec),
+            0u8..=4u8, // io_align choice
+            0u8..=3u8, // region_size choice
+            0u8..=3u8, // loaded mode: 0=None, 1=Foreign, 2=Match(no sweep), 3=Match(with sweep)
+            bolero::produce::<Vec<(u8, u8, bool, u8, bool, u64, u64)>>()
+                .with()
+                .len(0usize..=6)
+                .values(entry_spec),
+            0u8..=2u8, // boot_dirty_regions mode: 0=None, 1=Some([]), 2=Some(dirty)
+            bolero::produce::<Vec<u64>>()
+                .with()
+                .len(0usize..=6)
+                .values(0u64..16u64),
+            0u16..=63u16, // per-entry spare availability bitmask (up to 6 entries)
+        );
+
+        bolero::check!(name = "prop_boot_checkpoint_reconcile")
+            .with_generator(generator)
+            .with_iterations(384)
+            .for_each(
+                |(
+                    data_specs,
+                    parity_specs,
+                    align_choice,
+                    region_choice,
+                    loaded_mode,
+                    raw_entries,
+                    dirty_mode,
+                    dirty_list,
+                    spare_mask,
+                )| {
+                    let array_guid = pool_guid(0x10);
+                    let foreign_guid = pool_guid(0x99);
+                    let io_align = [0u64, 512, 4096, 8192, 65536][*align_choice as usize];
+                    let region_size = [4096u64, 16384, 32768, 65536][*region_choice as usize];
+                    let align_pow2 = io_align.is_power_of_two();
+
+                    let mut meta_members = Vec::new();
+                    let mut data_presences = Vec::new();
+                    let mut parity_presences = Vec::new();
+                    let mut existing_cover = 0u64;
+                    let mut max_data_len = 0u64;
+
+                    for (i, &(st_sel, blocks, _, has_dev, has_path, active_pop)) in
+                        data_specs.iter().enumerate()
+                    {
+                        // Guarantee slot 0 is non-Clearing so ArrayMeta is valid.
+                        let state = if i == 0 && st_sel == 2 {
+                            MemberState::Ok
+                        } else {
+                            match st_sel {
+                                0 => MemberState::Ok,
+                                1 => MemberState::Failed,
+                                _ => MemberState::Clearing,
+                            }
+                        };
+                        let len = blocks * 512;
+                        max_data_len = max_data_len.max(len);
+                        if state != MemberState::Clearing {
+                            existing_cover = existing_cover.max(if align_pow2 {
+                                align_up(len, io_align)
+                            } else {
+                                len
+                            });
+                        }
+                        let pu = payload_uuid(0x20 + i as u8);
+                        meta_members.push(MemberMeta::new_data(
+                            pu,
+                            DataSlot::new(i as u8).unwrap(),
+                            state,
+                            len,
+                            None,
+                        ));
+                        data_presences.push(BootMemberPresence {
+                            has_dev,
+                            has_path,
+                            payload_len: len,
+                            active_population: active_pop,
+                        });
+                    }
+
+                    let parity_cover = if align_pow2 {
+                        align_up(max_data_len, io_align)
+                    } else {
+                        max_data_len
+                    };
+                    let kinds = [ParityKind::P, ParityKind::Q, ParityKind::R];
+                    for (j, &(st_sel, _, ep, has_dev, has_path, active_pop)) in
+                        parity_specs.iter().enumerate()
+                    {
+                        let state = match st_sel {
+                            0 => MemberState::Ok,
+                            1 => MemberState::Failed,
+                            _ => MemberState::Syncing,
+                        };
+                        let pu = payload_uuid(0x40 + j as u8);
+                        meta_members.push(MemberMeta::new_parity(
+                            pu,
+                            kinds[j],
+                            state,
+                            parity_cover.max(DEFAULT_IO_ALIGN as u64),
+                            ep,
+                            None,
+                            None,
+                        ));
+                        parity_presences.push(BootMemberPresence {
+                            has_dev,
+                            has_path,
+                            payload_len: parity_cover.max(DEFAULT_IO_ALIGN as u64),
+                            active_population: active_pop,
+                        });
+                    }
+
+                    let member_presence = |dref: DiskRef| -> Option<BootMemberPresence> {
+                        match dref {
+                            DiskRef::Data(i) => data_presences.get(i as usize).copied(),
+                            DiskRef::Parity(j) => parity_presences.get(j as usize).copied(),
+                        }
+                    };
+
+                    let meta = ArrayMeta {
+                        format_version: ARRAY_META_FORMAT_VERSION,
+                        config_placement: ConfigPlacement::Host,
+                        array_guid,
+                        array_name: PoolName::new("propboot").unwrap(),
+                        region_size,
+                        io_align: DEFAULT_IO_ALIGN,
+                        members: meta_members,
+                    };
+                    let geom = BootCheckpointGeometry {
+                        region_size,
+                        io_align,
+                        existing_cover,
+                        parity_cover,
+                    };
+
+                    // Build unique-old_part_uuid checkpoint entries + candidate spares.
+                    let mut entries = Vec::new();
+                    let mut spares: Vec<Option<Guid>> = Vec::new();
+                    let mut used_old = Vec::new();
+                    for (idx, &(tgt, kind_sel, clean_pause, phase, self_rep, cursor, ep)) in
+                        raw_entries.iter().enumerate()
+                    {
+                        let old_pu = if (tgt as usize) < meta.members.len() {
+                            meta.members[tgt as usize].part_uuid
+                        } else {
+                            payload_uuid(0xD0 + (idx as u8))
+                        };
+                        if used_old.contains(&old_pu) {
+                            continue;
+                        }
+                        used_old.push(old_pu);
+                        let task_kind = match kind_sel {
+                            0 => TaskKind::RebuildData,
+                            1 => TaskKind::ReplaceParity,
+                            2 => TaskKind::SyncParity,
+                            _ => TaskKind::ClearData,
+                        };
+                        let new_pu = match task_kind {
+                            TaskKind::ClearData | TaskKind::SyncParity => old_pu,
+                            TaskKind::RebuildData | TaskKind::ReplaceParity => {
+                                if self_rep {
+                                    old_pu
+                                } else {
+                                    let sp = payload_uuid(0xA0 + (idx as u8));
+                                    if (*spare_mask & (1u16 << idx)) != 0 {
+                                        spares.push(Some(sp.as_guid()));
+                                    }
+                                    sp
+                                }
+                            }
+                        };
+                        let (entry_phase, entry_ep) = match task_kind {
+                            TaskKind::ClearData => (phase, 0),
+                            TaskKind::RebuildData => (0, 0),
+                            TaskKind::ReplaceParity | TaskKind::SyncParity => (0, ep),
+                        };
+                        entries.push(TaskCheckpoint {
+                            task_kind,
+                            clean_pause,
+                            phase: entry_phase,
+                            old_part_uuid: old_pu,
+                            new_part_uuid: new_pu,
+                            new_meta_part_uuid: None,
+                            new_intent_part_uuid: None,
+                            cursor_bytes: cursor,
+                            parity_epoch: entry_ep,
+                        });
+                    }
+
+                    let loaded = match *loaded_mode {
+                        0 => None,
+                        1 => Some(TaskCheckpoints {
+                            array_guid: foreign_guid,
+                            entries,
+                            last_sweep: Some(sample_sweep(OpKind::Scrub)),
+                        }),
+                        2 => Some(TaskCheckpoints {
+                            array_guid,
+                            entries,
+                            last_sweep: None,
+                        }),
+                        _ => Some(TaskCheckpoints {
+                            array_guid,
+                            entries,
+                            last_sweep: Some(sample_sweep(OpKind::Verify)),
+                        }),
+                    };
+                    let dirty_opt: Option<&[u64]> = match *dirty_mode {
+                        0 => None,
+                        1 => Some(&[]),
+                        _ => Some(dirty_list.as_slice()),
+                    };
+
+                    let out1 = reconcile_boot_checkpoints(
+                        loaded.clone(),
+                        &meta,
+                        dirty_opt,
+                        geom,
+                        member_presence,
+                        &spares,
+                    );
+
+                    // 1. Foreign GUID vs matching GUID & last_sweep preservation.
+                    match &loaded {
+                        None => {
+                            assert!(!out1.discard_foreign);
+                            assert!(out1.rewritten.is_none());
+                            assert!(out1.last_sweep.is_none());
+                            assert!(out1.resume_rebuild.is_none());
+                            assert!(!out1.missing_rebuild_spare);
+                            for p in &out1.clear_plans {
+                                assert_eq!(
+                                    (p.start_phase, p.start_cursor_bytes),
+                                    (ClearPhase::Payload, 0)
+                                );
+                            }
+                            for p in &out1.sync_parity_plans {
+                                assert_eq!(p.start_bytes, 0);
+                                assert!(p.recompute_regions.is_empty());
+                            }
+                        }
+                        Some(cp) if cp.array_guid != meta.array_guid => {
+                            assert!(out1.discard_foreign);
+                            assert!(out1.rewritten.is_none());
+                            assert!(out1.last_sweep.is_none());
+                            assert!(out1.resume_rebuild.is_none());
+                            assert!(!out1.missing_rebuild_spare);
+                            for p in &out1.clear_plans {
+                                assert_eq!(
+                                    (p.start_phase, p.start_cursor_bytes),
+                                    (ClearPhase::Payload, 0)
+                                );
+                            }
+                            for p in &out1.sync_parity_plans {
+                                assert_eq!(p.start_bytes, 0);
+                                assert!(p.recompute_regions.is_empty());
+                            }
+                        }
+                        Some(cp) => {
+                            assert!(!out1.discard_foreign);
+                            assert_eq!(out1.last_sweep, cp.last_sweep);
+                            if let Some(ref rw) = out1.rewritten {
+                                assert_eq!(rw.array_guid, meta.array_guid);
+                                assert_eq!(rw.last_sweep, cp.last_sweep);
+                            }
+                        }
+                    }
+
+                    // 2. Resulting on-disk state satisfies R/W boot durability invariants
+                    //    and per-entry RestartFromZero / RecomputeRegionsThenResume /
+                    //    spare-vs-self-replace / missing_rebuild_spare contracts.
+                    let next_loaded = if out1.discard_foreign {
+                        None
+                    } else if let Some(ref rw) = out1.rewritten {
+                        Some(rw.clone())
+                    } else {
+                        loaded.clone()
+                    };
+                    if let Some(ref on_disk) = next_loaded {
+                        assert_eq!(on_disk.array_guid, meta.array_guid);
+                        for e in &on_disk.entries {
+                            let m = meta
+                                .member(e.old_part_uuid)
+                                .expect("retained entry must exist in meta");
+                            if e.task_kind.needs_boot_clean_pause_clear() {
+                                assert!(
+                                    !e.clean_pause,
+                                    "R/W boot must clear clean_pause on {:?}",
+                                    e.task_kind
+                                );
+                            }
+                            if matches!(e.task_kind, TaskKind::ReplaceParity | TaskKind::SyncParity)
+                            {
+                                assert_eq!(
+                                    e.parity_epoch,
+                                    m.parity_epoch(),
+                                    "parity_epoch must match committed meta after RestartFromZero rewind"
+                                );
+                            }
+                            assert_ne!(
+                                compute_resume_plan(
+                                    e,
+                                    m.role(),
+                                    m.state,
+                                    m.parity_epoch(),
+                                    Some(&[]),
+                                    geom.region_size,
+                                ),
+                                ResumeDecision::Invalid
+                            );
+                        }
+                    }
+
+                    if let Some(ref cp) = loaded
+                        && cp.array_guid == meta.array_guid
+                    {
+                        let on_disk = next_loaded.as_ref().unwrap();
+                        let mut expected_rb: Option<BootRebuildPlan> = None;
+                        let mut expected_missing_spare = false;
+
+                        for entry in &cp.entries {
+                            let Some((old_m, dref)) = meta
+                                .members_with_refs()
+                                .find(|(m, _)| m.part_uuid == entry.old_part_uuid)
+                            else {
+                                assert!(out1.rewritten.is_some());
+                                assert!(
+                                    !on_disk
+                                        .entries
+                                        .iter()
+                                        .any(|e| e.old_part_uuid == entry.old_part_uuid)
+                                );
+                                continue;
+                            };
+                            let dec = compute_resume_plan(
+                                entry,
+                                old_m.role(),
+                                old_m.state,
+                                old_m.parity_epoch(),
+                                dirty_opt,
+                                geom.region_size,
+                            );
+                            if dec == ResumeDecision::Invalid {
+                                assert!(out1.rewritten.is_some());
+                                assert!(
+                                    !on_disk
+                                        .entries
+                                        .iter()
+                                        .any(|e| e.old_part_uuid == entry.old_part_uuid)
+                                );
+                                continue;
+                            }
+                            let ret = on_disk
+                                .entries
+                                .iter()
+                                .find(|e| e.old_part_uuid == entry.old_part_uuid)
+                                .expect("valid entry must be retained");
+                            let (exp_cur, exp_regions) = match dec {
+                                ResumeDecision::RestartFromZero => {
+                                    assert_eq!(ret.cursor_bytes, 0);
+                                    assert!(!ret.clean_pause);
+                                    if entry.cursor_bytes != 0
+                                        || entry.clean_pause
+                                        || (matches!(
+                                            entry.task_kind,
+                                            TaskKind::ReplaceParity | TaskKind::SyncParity
+                                        ) && entry.parity_epoch != old_m.parity_epoch())
+                                    {
+                                        assert!(out1.rewritten.is_some());
+                                    }
+                                    (0u64, Vec::new())
+                                }
+                                ResumeDecision::ResumeAt(c) => (c, Vec::new()),
+                                ResumeDecision::RecomputeRegionsThenResume {
+                                    regions,
+                                    cursor_bytes,
+                                } => {
+                                    let mut exp: Vec<u64> = dirty_opt
+                                        .unwrap()
+                                        .iter()
+                                        .copied()
+                                        .filter(|&r| {
+                                            r.saturating_mul(geom.region_size) < entry.cursor_bytes
+                                        })
+                                        .collect();
+                                    exp.sort_unstable();
+                                    exp.dedup();
+                                    assert_eq!(regions, exp);
+                                    (cursor_bytes, exp)
+                                }
+                                ResumeDecision::Invalid => unreachable!(),
+                            };
+
+                            if entry.task_kind.is_replacement() && expected_rb.is_none() {
+                                if let Some(sidx) = spares
+                                    .iter()
+                                    .position(|u| *u == Some(entry.new_part_uuid.as_guid()))
+                                {
+                                    expected_rb = Some(BootRebuildPlan {
+                                        dref,
+                                        expected_payload_uuid: entry.new_part_uuid,
+                                        expected_meta_uuid: entry.new_meta_part_uuid,
+                                        new_intent_part_uuid: entry.new_intent_part_uuid,
+                                        cursor_bytes: exp_cur,
+                                        recompute_regions: exp_regions,
+                                        spare_idx: Some(sidx),
+                                    });
+                                } else if entry.old_part_uuid == entry.new_part_uuid
+                                    && member_presence(dref)
+                                        .is_some_and(|p| p.has_dev && p.has_path)
+                                {
+                                    expected_rb = Some(BootRebuildPlan {
+                                        dref,
+                                        expected_payload_uuid: old_m.part_uuid,
+                                        expected_meta_uuid: entry
+                                            .new_meta_part_uuid
+                                            .or(old_m.meta_part_uuid),
+                                        new_intent_part_uuid: entry.new_intent_part_uuid,
+                                        cursor_bytes: exp_cur,
+                                        recompute_regions: exp_regions,
+                                        spare_idx: None,
+                                    });
+                                } else {
+                                    expected_missing_spare = true;
+                                }
+                            } else if entry.task_kind == TaskKind::SyncParity
+                                && let DiskRef::Parity(j) = dref
+                                && let Some(plan) = out1
+                                    .sync_parity_plans
+                                    .iter()
+                                    .find(|p| p.parity_idx == j as usize)
+                            {
+                                assert_eq!(plan.recompute_regions, exp_regions);
+                                if exp_cur == 0 {
+                                    assert_eq!(plan.start_bytes, 0);
+                                }
+                            }
+                        }
+
+                        assert_eq!(out1.missing_rebuild_spare, expected_missing_spare);
+                        assert_eq!(out1.resume_rebuild, expected_rb);
+                    }
+
+                    // 3. Every Clear & SyncParity plan obeys alignment, range bounds,
+                    //    and active-presence completeness.
+                    let expected_clears: usize = meta
+                        .members_with_refs()
+                        .filter(|(m, dref)| {
+                            matches!(dref, DiskRef::Data(_))
+                                && m.state == MemberState::Clearing
+                                && member_presence(*dref)
+                                    .is_some_and(|p| p.has_dev && p.active_population)
+                        })
+                        .count();
+                    assert_eq!(out1.clear_plans.len(), expected_clears);
+                    for p in &out1.clear_plans {
+                        let disk_len = data_presences[p.data_idx].payload_len;
+                        match p.start_phase {
+                            ClearPhase::Payload => {
+                                assert!(p.start_cursor_bytes <= disk_len);
+                                if align_pow2 && p.start_cursor_bytes < disk_len {
+                                    assert_eq!(p.start_cursor_bytes % io_align, 0);
+                                }
+                            }
+                            ClearPhase::ParityTail => {
+                                let tail_end = if align_pow2 {
+                                    align_up(disk_len, io_align)
+                                } else {
+                                    disk_len
+                                };
+                                let eff_end = tail_end.max(geom.existing_cover);
+                                assert!(p.start_cursor_bytes >= geom.existing_cover);
+                                assert!(p.start_cursor_bytes <= eff_end);
+                                if align_pow2
+                                    && p.start_cursor_bytes < eff_end
+                                    && p.start_cursor_bytes > geom.existing_cover
+                                {
+                                    assert_eq!(p.start_cursor_bytes % io_align, 0);
+                                }
+                            }
+                        }
+                    }
+
+                    let expected_syncs: usize = meta
+                        .members_with_refs()
+                        .filter(|(m, dref)| {
+                            matches!(dref, DiskRef::Parity(_))
+                                && m.state == MemberState::Syncing
+                                && member_presence(*dref)
+                                    .is_some_and(|p| p.has_dev && p.active_population)
+                        })
+                        .count();
+                    assert_eq!(out1.sync_parity_plans.len(), expected_syncs);
+                    for p in &out1.sync_parity_plans {
+                        assert!(p.start_bytes <= geom.parity_cover);
+                        if align_pow2 && p.start_bytes < geom.parity_cover {
+                            assert_eq!(p.start_bytes % io_align, 0);
+                        }
+                    }
+
+                    // 4. Idempotence: re-reconciling the resulting on-disk state with
+                    //    a clean witness `Some(&[])` requires zero further rewrites and
+                    //    preserves identical plans (with empty recompute_regions).
+                    let out2 = reconcile_boot_checkpoints(
+                        next_loaded.clone(),
+                        &meta,
+                        Some(&[]),
+                        geom,
+                        member_presence,
+                        &spares,
+                    );
+                    assert!(out2.rewritten.is_none(), "second reconcile must be a no-op");
+                    assert!(!out2.discard_foreign);
+                    assert_eq!(out2.last_sweep, out1.last_sweep);
+                    assert_eq!(out2.clear_plans, out1.clear_plans);
+                    let strip_rb = |rb: &Option<BootRebuildPlan>| {
+                        rb.as_ref().map(|r| {
+                            let mut c = r.clone();
+                            c.recompute_regions.clear();
+                            c
+                        })
+                    };
+                    assert_eq!(strip_rb(&out2.resume_rebuild), strip_rb(&out1.resume_rebuild));
+                    if let Some(ref rb2) = out2.resume_rebuild {
+                        assert!(rb2.recompute_regions.is_empty());
+                    }
+                    let strip_sync = |plans: &[BootSyncParityPlan]| -> Vec<BootSyncParityPlan> {
+                        plans
+                            .iter()
+                            .map(|p| {
+                                let mut c = p.clone();
+                                c.recompute_regions.clear();
+                                c
+                            })
+                            .collect()
+                    };
+                    assert_eq!(
+                        strip_sync(&out2.sync_parity_plans),
+                        strip_sync(&out1.sync_parity_plans)
+                    );
+                    assert!(
+                        out2.sync_parity_plans
+                            .iter()
+                            .all(|p| p.recompute_regions.is_empty())
+                    );
+
+                    // Third reconcile with identical clean witness is bit-for-bit identical.
+                    let out3 = reconcile_boot_checkpoints(
+                        next_loaded,
+                        &meta,
+                        Some(&[]),
+                        geom,
+                        member_presence,
+                        &spares,
+                    );
+                    assert_eq!(out3, out2);
+                },
+            );
     }
 }

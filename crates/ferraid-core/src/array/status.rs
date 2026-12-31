@@ -8,6 +8,61 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+/// Per-member health.
+///
+/// Role-specific online population states:
+/// - `Rebuilding` *(data-only)*: a replacement DATA vdev being refilled from
+///   survivors via `data_rebuild`; serves reads by reconstruction from parity
+///   and accepts guest writes via reconstruct-write whenever healthy parity
+///   covers all non-healthy data disks (parity is written first, spare second;
+///   never read directly for RMW).
+/// - `Syncing` *(parity-only)*: a replacement or newly added PARITY disk being
+///   populated via `parity_sync`; keeps receiving live RMW delta writes and
+///   intent marks, keeps its all-dirty intent log, and is never read for
+///   reconstruction until promoted to `Healthy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiskHealth {
+    Healthy,
+    Failed,
+    /// The disk's physical device is GONE (a degraded start where the disk
+    /// vanished). Its bytes are NOT available — it holds zero backing handle —
+    /// so reads, degraded writes, and recovery operate via survivors + parity.
+    /// This is a transient degraded state: the member stays `Absent` until the
+    /// disk is `replace`d with a new device, or returned and `reattach`ed.
+    Absent,
+    /// Replacement data disk being refilled online via `data_rebuild`
+    /// (**data only**).
+    Rebuilding,
+    /// Replacement or newly added parity disk being populated online via
+    /// `parity_sync` (**parity only**); accepts live parity writes and intent
+    /// marks, never read for reconstruction until promoted to `Healthy`.
+    Syncing,
+    /// Newly added data disk being zeroed online; contributes implicit `0` to
+    /// parity and is withheld from guest ublk exposure until promoted to
+    /// `Healthy`.
+    Clearing,
+    /// Failed or absent clearing data disk (zero backing handle held). Keeps
+    /// `MemberState::Clearing` in config so it never consumes a parity
+    /// tolerance slot; contributes implicit `0` until removed offline.
+    ClearingFailed,
+}
+
+impl DiskHealth {
+    /// Human-readable lowercase name.
+    pub fn name(&self) -> &'static str {
+        match self {
+            DiskHealth::Healthy => "healthy",
+            DiskHealth::Failed => "failed",
+            DiskHealth::Absent => "absent",
+            DiskHealth::Rebuilding => "rebuilding",
+            DiskHealth::Syncing => "syncing",
+            DiskHealth::Clearing => "clearing",
+            DiskHealth::ClearingFailed => "clearing_failed",
+        }
+    }
+}
+
 /// Which background operation a [`Progress`] belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

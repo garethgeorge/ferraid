@@ -5,8 +5,8 @@ use ferraid_core::array::{DiskHealth, OpKind, ScrubReport};
 use ferraid_core::meta::{MemberRole, MemberState};
 use ferraid_proto::rpc::{FailureReason, StatusInfo};
 use ferraid_proto::status::{
-    ArrayState, ArrayStatus, CompletedJob, JobOutcome, JobTerminalState, LastSweepSummary,
-    LiveJobSnapshot, OpProgress, PoolWarning, StatusOutcome,
+    ArrayDisplayState, ArrayState, ArrayStatus, CompletedJob, JobOutcome, JobTerminalState,
+    LastSweepSummary, MemberDisplayState, OpProgress, PoolWarning, StatusOutcome,
 };
 use ferraid_proto::telemetry::{ArrayLiveTotals, LatencyHist, write_amp_x100};
 
@@ -99,37 +99,20 @@ fn format_last_sweep_line(sw: &LastSweepSummary, style: RenderStyle) -> String {
     format!("last-sweep: {op} {detail}  finished_unix={ts_s}")
 }
 
-fn format_pool_box(
-    out: &mut String,
-    info: &StatusInfo,
-    socket: &Path,
-    outcome: StatusOutcome,
-    style: RenderStyle,
-) {
+fn format_pool_box(out: &mut String, info: &StatusInfo, socket: &Path, style: RenderStyle) {
     let st = &info.status;
-    let data_cnt = st
-        .members
-        .iter()
-        .filter(|m| m.role == MemberRole::Data)
-        .count();
-    let parity_cnt = st.members.len().saturating_sub(data_cnt);
+    let (data_cnt, parity_cnt) = st.data_parity_counts();
     let scheme_label = parity_coding_label(parity_cnt);
 
-    let has_failed_member = st
-        .members
-        .iter()
-        .any(|m| matches!(m.health, DiskHealth::Failed | DiskHealth::Absent));
-    let (state_badge, state_text) = match st.state {
-        ArrayState::Healthy if outcome == StatusOutcome::NeedsAttention => {
-            (style.badge_warn(), style.amber("healthy (warnings)"))
+    let ds = st.display_state();
+    let (state_badge, state_text) = match ds {
+        ArrayDisplayState::Healthy => (style.badge_ok(), style.green(ds.label())),
+        ArrayDisplayState::HealthyWarnings | ArrayDisplayState::Degraded => {
+            (style.badge_warn(), style.amber(ds.label()))
         }
-        ArrayState::Healthy => (style.badge_ok(), style.green("healthy")),
-        ArrayState::Degraded => (style.badge_warn(), style.amber("degraded")),
-        ArrayState::Rebuilding if has_failed_member => {
-            (style.badge_run(), style.cyan("rebuilding (degraded)"))
-        }
-        ArrayState::Rebuilding => (style.badge_run(), style.cyan("rebuilding")),
-        ArrayState::Resyncing => (style.badge_run(), style.cyan("resyncing")),
+        ArrayDisplayState::Rebuilding
+        | ArrayDisplayState::RebuildingDegraded
+        | ArrayDisplayState::Resyncing => (style.badge_run(), style.cyan(ds.label())),
     };
     let ro_tag = if st.read_only { " [READ-ONLY]" } else { "" };
 
@@ -667,7 +650,7 @@ pub fn format_status_styled(
     let outcome = status_outcome(st);
 
     // 1. POOL box header
-    format_pool_box(&mut out, info, socket, outcome, style);
+    format_pool_box(&mut out, info, socket, style);
 
     // 2. WARNINGS section (unified: PoolWarnings + non-PoolWarning attention triggers)
     let warning_lines = collect_warning_lines(st);
@@ -790,91 +773,41 @@ pub fn format_status_styled(
     for (idx, m) in st.members.iter().enumerate() {
         let os_snap = info.disk_os.get(idx);
 
-        let role_label = match m.role {
-            MemberRole::Parity => match m.slot {
-                0 => "parity-P",
-                1 => "parity-Q",
-                2 => "parity-R",
-                _ => "parity",
-            },
-            MemberRole::Data => crate::cli::role_str(m.role),
-        };
-
-        let mut health = match m.health {
-            DiskHealth::Healthy => format!("{} healthy", style.badge_ok()),
-            DiskHealth::Rebuilding => {
-                let pct = st
-                    .ops
-                    .iter()
-                    .find_map(|op| match &op.snapshot {
-                        LiveJobSnapshot::Rebuild(r) if r.target == m.dref => {
-                            let suffix = if op.paused { " (paused)" } else { "" };
-                            Some(format!(" {}%{suffix}", op.pct()))
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or_default();
-                format!(
-                    "{} {}",
-                    style.badge_run(),
-                    style.cyan(&format!("{}{pct}", m.health.name()))
-                )
-            }
-            DiskHealth::Syncing => {
-                let text = if let Some((op, r)) = st.ops.iter().find_map(|op| match &op.snapshot {
-                    LiveJobSnapshot::SyncParity(r) => Some((op, r)),
-                    _ => None,
-                }) {
-                    if r.includes_target(m.dref) {
-                        let suffix = if op.paused { " (paused)" } else { "" };
-                        format!("syncing {}%{suffix}", op.pct())
-                    } else {
-                        "syncing (queued)".to_string()
-                    }
-                } else if st
-                    .ops
-                    .iter()
-                    .any(|op| matches!(op.snapshot, LiveJobSnapshot::Rebuild(_)))
-                {
-                    "syncing (queued)".to_string()
-                } else {
-                    m.health.name().to_string()
-                };
-                format!("{} {}", style.badge_run(), style.cyan(&text))
-            }
-            DiskHealth::Clearing => {
-                let pct = st
-                    .op(OpKind::Clear)
-                    .map(|op| format!(" {}%", op.pct()))
-                    .unwrap_or_default();
-                format!(
-                    "{} {}",
-                    style.badge_run(),
-                    style.cyan(&format!("{}{pct}", m.health.name()))
-                )
-            }
-            DiskHealth::ClearingFailed => {
-                format!("{} {}", style.badge_fail(), style.red("clearing-failed"))
-            }
-            DiskHealth::Failed => {
-                let why = match m.failure_reason {
+        let role_label = m.role_label();
+        let run = |text: &str| format!("{} {}", style.badge_run(), style.cyan(text));
+        let fail = |text: &str| format!("{} {}", style.badge_fail(), style.red(text));
+        let mut health = match st.member_display_state(m) {
+            MemberDisplayState::Healthy => format!("{} healthy", style.badge_ok()),
+            MemberDisplayState::Rebuilding {
+                pct: Some(p),
+                paused,
+            } => run(&format!(
+                "rebuilding {p}%{}",
+                if paused { " (paused)" } else { "" }
+            )),
+            MemberDisplayState::Rebuilding { pct: None, .. } => run("rebuilding"),
+            MemberDisplayState::SyncingActive { pct, paused } => run(&format!(
+                "syncing {pct}%{}",
+                if paused { " (paused)" } else { "" }
+            )),
+            MemberDisplayState::SyncingQueued => run("syncing (queued)"),
+            MemberDisplayState::SyncingIdle => run("syncing"),
+            MemberDisplayState::Clearing(Some(p)) => run(&format!("clearing {p}%")),
+            MemberDisplayState::Clearing(None) => run("clearing"),
+            MemberDisplayState::ClearingFailed => fail("clearing-failed"),
+            MemberDisplayState::Failed(reason) => {
+                let why = match reason {
                     Some(FailureReason::IoError) => " (eio)",
                     Some(FailureReason::AdminFail) => " (admin)",
                     Some(FailureReason::AbsentOnBoot) => " (absent)",
                     Some(FailureReason::ConfigFailed) => " (cfg)",
                     None => "",
                 };
-                format!(
-                    "{} {}",
-                    style.badge_fail(),
-                    style.red(&format!("failed{why}"))
-                )
+                fail(&format!("failed{why}"))
             }
-            DiskHealth::Absent => format!("{} {}", style.badge_fail(), style.red("absent")),
+            MemberDisplayState::Absent => fail("absent"),
         };
-        if m.state == MemberState::Failed
-            && !matches!(m.health, DiskHealth::Failed | DiskHealth::Absent)
-        {
+        if m.has_config_failed_mismatch() {
             health.push_str(" [config: failed]");
         }
 
@@ -1056,12 +989,7 @@ pub fn format_status_styled(
     let withheld_clearing: Vec<String> = st
         .members
         .iter()
-        .filter(|m| {
-            m.role == MemberRole::Data
-                && (m.state == MemberState::Clearing
-                    || matches!(m.health, DiskHealth::Clearing | DiskHealth::ClearingFailed))
-                && !info.vdevs.iter().any(|v| v.label == m.label())
-        })
+        .filter(|m| m.is_clearing() && !info.vdevs.iter().any(|v| v.label == m.label()))
         .map(|m| m.label())
         .collect();
     if !withheld_clearing.is_empty() {

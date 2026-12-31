@@ -1604,6 +1604,51 @@ impl ArrayMeta {
         }
     }
 
+    /// Two-pass atomic helper for parity `MemberState` / `parity_epoch`
+    /// mutations: when `bump_epoch` is true, Pass 1 pre-checks `checked_add(1)`
+    /// across all matching parity members so `self` stays untouched on
+    /// [`MetaError::ParityEpochOverflow`]; Pass 2 applies `new_state` (if
+    /// `Some`) and increments `parity_epoch` (if `bump_epoch`), returning the
+    /// matched [`PayloadPartUuid`]s in canonical member order.
+    fn update_parities_epoch(
+        &mut self,
+        bump_epoch: bool,
+        new_state: Option<MemberState>,
+        predicate: impl Fn(&MemberMeta) -> bool,
+    ) -> Result<Vec<PayloadPartUuid>, MetaError> {
+        if bump_epoch {
+            for m in &self.members {
+                if let MemberRoleSpec::Parity { parity_epoch, .. } = m.role_spec
+                    && predicate(m)
+                    && parity_epoch.checked_add(1).is_none()
+                {
+                    return Err(MetaError::ParityEpochOverflow(m.part_uuid));
+                }
+            }
+        }
+        let mut updated = Vec::new();
+        for m in &mut self.members {
+            if !matches!(m.role_spec, MemberRoleSpec::Parity { .. }) || !predicate(m) {
+                continue;
+            }
+            if let Some(state) = new_state {
+                m.state = state;
+            }
+            if bump_epoch
+                && let MemberRoleSpec::Parity {
+                    ref mut parity_epoch,
+                    ..
+                } = m.role_spec
+            {
+                *parity_epoch = parity_epoch
+                    .checked_add(1)
+                    .ok_or(MetaError::ParityEpochOverflow(m.part_uuid))?;
+            }
+            updated.push(m.part_uuid);
+        }
+        Ok(updated)
+    }
+
     /// Fence absent `MemberState::Ok` and `MemberState::Syncing` parity members
     /// before serving degraded R/W writes: transitions every matching parity
     /// member from `Ok`/`Syncing` to `Failed` and increments its `parity_epoch`
@@ -1618,39 +1663,14 @@ impl ArrayMeta {
         &mut self,
         absent_parity_uuids: &[PayloadPartUuid],
     ) -> Result<Vec<PayloadPartUuid>, MetaError> {
-        #[cfg(not(feature = "canary-stale-parity-epoch"))]
-        for m in &self.members {
-            if let MemberRoleSpec::Parity { parity_epoch, .. } = m.role_spec
-                && matches!(m.state, MemberState::Ok | MemberState::Syncing)
-                && absent_parity_uuids.contains(&m.part_uuid)
-                && parity_epoch.checked_add(1).is_none()
-            {
-                return Err(MetaError::ParityEpochOverflow(m.part_uuid));
-            }
-        }
-
-        let mut fenced = Vec::new();
-        for m in &mut self.members {
-            let part_uuid = m.part_uuid;
-            #[cfg_attr(feature = "canary-stale-parity-epoch", allow(unused_variables))]
-            if let MemberRoleSpec::Parity {
-                ref mut parity_epoch,
-                ..
-            } = m.role_spec
-                && matches!(m.state, MemberState::Ok | MemberState::Syncing)
-                && absent_parity_uuids.contains(&part_uuid)
-            {
-                m.state = MemberState::Failed;
-                #[cfg(not(feature = "canary-stale-parity-epoch"))]
-                {
-                    *parity_epoch = parity_epoch
-                        .checked_add(1)
-                        .ok_or(MetaError::ParityEpochOverflow(part_uuid))?;
-                }
-                fenced.push(part_uuid);
-            }
-        }
-        Ok(fenced)
+        self.update_parities_epoch(
+            !cfg!(feature = "canary-stale-parity-epoch"),
+            Some(MemberState::Failed),
+            |m| {
+                matches!(m.state, MemberState::Ok | MemberState::Syncing)
+                    && absent_parity_uuids.contains(&m.part_uuid)
+            },
+        )
     }
 
     /// Increment `parity_epoch` on every parity member via `checked_add(1)`
@@ -1658,28 +1678,8 @@ impl ArrayMeta {
     /// Atomic on overflow: leaves `self` unchanged if any parity member would
     /// overflow `u64::MAX`. Returns the number of parity members bumped.
     pub fn bump_all_parity_epochs(&mut self) -> Result<usize, MetaError> {
-        for m in &self.members {
-            if let MemberRoleSpec::Parity { parity_epoch, .. } = m.role_spec
-                && parity_epoch.checked_add(1).is_none()
-            {
-                return Err(MetaError::ParityEpochOverflow(m.part_uuid));
-            }
-        }
-        let mut count = 0usize;
-        for m in &mut self.members {
-            let part_uuid = m.part_uuid;
-            if let MemberRoleSpec::Parity {
-                ref mut parity_epoch,
-                ..
-            } = m.role_spec
-            {
-                *parity_epoch = parity_epoch
-                    .checked_add(1)
-                    .ok_or(MetaError::ParityEpochOverflow(part_uuid))?;
-                count += 1;
-            }
-        }
-        Ok(count)
+        self.update_parities_epoch(true, None, |_| true)
+            .map(|v| v.len())
     }
 
     /// Increment `parity_epoch` on every `MemberState::Syncing` parity member
@@ -1688,30 +1688,8 @@ impl ArrayMeta {
     /// from offset 0). Atomic on overflow: leaves `self` unchanged if any
     /// syncing parity member would overflow `u64::MAX`.
     pub fn bump_syncing_parity_epochs(&mut self) -> Result<usize, MetaError> {
-        for m in &self.members {
-            if m.state == MemberState::Syncing
-                && let MemberRoleSpec::Parity { parity_epoch, .. } = m.role_spec
-                && parity_epoch.checked_add(1).is_none()
-            {
-                return Err(MetaError::ParityEpochOverflow(m.part_uuid));
-            }
-        }
-        let mut count = 0usize;
-        for m in &mut self.members {
-            let part_uuid = m.part_uuid;
-            if m.state == MemberState::Syncing
-                && let MemberRoleSpec::Parity {
-                    ref mut parity_epoch,
-                    ..
-                } = m.role_spec
-            {
-                *parity_epoch = parity_epoch
-                    .checked_add(1)
-                    .ok_or(MetaError::ParityEpochOverflow(part_uuid))?;
-                count += 1;
-            }
-        }
-        Ok(count)
+        self.update_parities_epoch(true, None, |m| m.state == MemberState::Syncing)
+            .map(|v| v.len())
     }
 
     /// Transition each listed `MemberState::Ok` or `MemberState::Syncing` parity
@@ -1727,33 +1705,10 @@ impl ArrayMeta {
         &mut self,
         parity_uuids: &[PayloadPartUuid],
     ) -> Result<Vec<PayloadPartUuid>, MetaError> {
-        for m in &self.members {
-            if let MemberRoleSpec::Parity { parity_epoch, .. } = m.role_spec
-                && matches!(m.state, MemberState::Ok | MemberState::Syncing)
+        self.update_parities_epoch(true, Some(MemberState::Failed), |m| {
+            matches!(m.state, MemberState::Ok | MemberState::Syncing)
                 && parity_uuids.contains(&m.part_uuid)
-                && parity_epoch.checked_add(1).is_none()
-            {
-                return Err(MetaError::ParityEpochOverflow(m.part_uuid));
-            }
-        }
-        let mut failed = Vec::new();
-        for m in &mut self.members {
-            let part_uuid = m.part_uuid;
-            if let MemberRoleSpec::Parity {
-                ref mut parity_epoch,
-                ..
-            } = m.role_spec
-                && matches!(m.state, MemberState::Ok | MemberState::Syncing)
-                && parity_uuids.contains(&part_uuid)
-            {
-                m.state = MemberState::Failed;
-                *parity_epoch = parity_epoch
-                    .checked_add(1)
-                    .ok_or(MetaError::ParityEpochOverflow(part_uuid))?;
-                failed.push(part_uuid);
-            }
-        }
-        Ok(failed)
+        })
     }
 }
 
@@ -2771,6 +2726,64 @@ mod tests {
         );
         assert_eq!(overflow.members[3].parity_epoch(), 7);
         assert_eq!(overflow.members[4].parity_epoch(), u64::MAX);
+    }
+
+    #[test]
+    fn fail_parity_members_bumping_epoch_updates_ok_and_syncing_atomically() {
+        let mut m = base();
+        let mut q = parity_member(4, ParityKind::Q);
+        q.state = MemberState::Syncing;
+        q.role_spec = MemberRoleSpec::Parity {
+            kind: ParityKind::Q,
+            parity_epoch: 3,
+            intent_part_uuid: None,
+        };
+        let mut r = parity_member(5, ParityKind::R);
+        r.state = MemberState::Failed;
+        r.role_spec = MemberRoleSpec::Parity {
+            kind: ParityKind::R,
+            parity_epoch: 8,
+            intent_part_uuid: None,
+        };
+        m.members.push(q);
+        m.members.push(r);
+
+        let d0 = m.members[0].part_uuid;
+        let p0 = m.members[2].part_uuid;
+        let q0 = m.members[3].part_uuid;
+        let r0 = m.members[4].part_uuid;
+
+        let failed = m
+            .fail_parity_members_bumping_epoch(&[d0, p0, q0, r0])
+            .unwrap();
+        assert_eq!(failed, vec![p0, q0]);
+        assert_eq!(m.members[0].state, MemberState::Ok);
+        assert_eq!(m.members[2].state, MemberState::Failed);
+        assert_eq!(m.members[2].parity_epoch(), 1);
+        assert_eq!(m.members[3].state, MemberState::Failed);
+        assert_eq!(m.members[3].parity_epoch(), 4);
+        assert_eq!(m.members[4].state, MemberState::Failed);
+        assert_eq!(m.members[4].parity_epoch(), 8);
+
+        // Atomic on overflow: earlier parity stays untouched.
+        let mut ov = base();
+        let mut q_max = parity_member(6, ParityKind::Q);
+        q_max.role_spec = MemberRoleSpec::Parity {
+            kind: ParityKind::Q,
+            parity_epoch: u64::MAX,
+            intent_part_uuid: None,
+        };
+        ov.members.push(q_max);
+        let ov_p0 = ov.members[2].part_uuid;
+        let ov_q0 = ov.members[3].part_uuid;
+        assert_eq!(
+            ov.fail_parity_members_bumping_epoch(&[ov_p0, ov_q0]),
+            Err(MetaError::ParityEpochOverflow(ov_q0))
+        );
+        assert_eq!(ov.members[2].state, MemberState::Ok);
+        assert_eq!(ov.members[2].parity_epoch(), 0);
+        assert_eq!(ov.members[3].state, MemberState::Ok);
+        assert_eq!(ov.members[3].parity_epoch(), u64::MAX);
     }
 
     #[test]

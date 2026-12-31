@@ -6,9 +6,9 @@
 //! deterministically without a real TTY.
 
 use ferraid_core::array::DiskHealth;
-use ferraid_core::meta::{MemberRole, MemberState};
+use ferraid_core::meta::MemberRole;
 use ferraid_proto::rpc::Severity;
-use ferraid_proto::status::{ArrayState, LiveJobSnapshot, MemberStatus};
+use ferraid_proto::status::{ArrayDisplayState, LiveJobSnapshot, MemberDisplayState, MemberStatus};
 use ferraid_proto::telemetry::LatencyHist;
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -367,29 +367,19 @@ fn render_header(state: &AppState, pool: &PoolSession, area: Rect, buf: &mut Buf
     let uc = state.use_color;
     let line = if let Some(ref snap) = pool.snapshot {
         let st = &snap.status;
-        let data_cnt = st
-            .members
-            .iter()
-            .filter(|m| m.role == MemberRole::Data)
-            .count();
-        let parity_cnt = st.members.len().saturating_sub(data_cnt);
+        let (data_cnt, parity_cnt) = st.data_parity_counts();
         let scheme = parity_coding_label(parity_cnt);
-        let has_failed_member = st
-            .members
-            .iter()
-            .any(|m| matches!(m.health, DiskHealth::Failed | DiskHealth::Absent));
-        let (state_color, badge, state_label) = match st.state {
-            ArrayState::Healthy if st.needs_attention() => {
-                (Color::Yellow, "▲", "healthy (warnings)")
+        let ds = st.display_state();
+        let (state_color, badge) = match ds {
+            ArrayDisplayState::Healthy => (Color::Green, "●"),
+            ArrayDisplayState::HealthyWarnings | ArrayDisplayState::Degraded => {
+                (Color::Yellow, "▲")
             }
-            ArrayState::Healthy => (Color::Green, "●", "healthy"),
-            ArrayState::Degraded => (Color::Yellow, "▲", "degraded"),
-            ArrayState::Rebuilding if has_failed_member => {
-                (Color::Cyan, "↻", "rebuilding (degraded)")
-            }
-            ArrayState::Rebuilding => (Color::Cyan, "↻", "rebuilding"),
-            ArrayState::Resyncing => (Color::Cyan, "↻", "resyncing"),
+            ArrayDisplayState::Rebuilding
+            | ArrayDisplayState::RebuildingDegraded
+            | ArrayDisplayState::Resyncing => (Color::Cyan, "↻"),
         };
+        let state_label = ds.label();
         let pool_switch = if state.pools.len() > 1 {
             format!(" ({}/{})", state.active_pool + 1, state.pools.len())
         } else {
@@ -801,37 +791,20 @@ fn render_disks_table(state: &AppState, pool: &PoolSession, area: Rect, buf: &mu
             acc.max(io.read_bps).max(io.write_bps)
         });
 
-    let active_sync = st.ops.iter().find_map(|op| match &op.snapshot {
-        LiveJobSnapshot::SyncParity(r) => Some((op, r)),
-        _ => None,
-    });
-    let has_active_rebuild = st
-        .ops
-        .iter()
-        .any(|op| matches!(op.snapshot, LiveJobSnapshot::Rebuild(_)));
     let disk_health_badge = |m: &MemberStatus| -> (String, Color) {
-        match m.health {
-            DiskHealth::Healthy => ("● healthy".to_string(), Color::Green),
-            DiskHealth::Rebuilding => ("↻ rebuilding".to_string(), Color::Cyan),
-            DiskHealth::Syncing => {
-                let s = if let Some((op, r)) = active_sync {
-                    if r.includes_target(m.dref) {
-                        let suffix = if op.paused { " (paused)" } else { "" };
-                        format!("↻ syncing {}%{suffix}", op.pct())
-                    } else {
-                        "↻ syncing (queued)".to_string()
-                    }
-                } else if has_active_rebuild {
-                    "↻ syncing (queued)".to_string()
-                } else {
-                    "↻ syncing".to_string()
-                };
-                (s, Color::Cyan)
+        match st.member_display_state(m) {
+            MemberDisplayState::Healthy => ("● healthy".into(), Color::Green),
+            MemberDisplayState::Rebuilding { .. } => ("↻ rebuilding".into(), Color::Cyan),
+            MemberDisplayState::SyncingActive { pct, paused } => {
+                let suffix = if paused { " (paused)" } else { "" };
+                (format!("↻ syncing {pct}%{suffix}"), Color::Cyan)
             }
-            DiskHealth::Clearing => ("↻ clearing".to_string(), Color::Cyan),
-            DiskHealth::ClearingFailed => ("✖ clear-fail".to_string(), Color::Red),
-            DiskHealth::Failed => ("✖ failed".to_string(), Color::Red),
-            DiskHealth::Absent => ("✖ absent".to_string(), Color::Red),
+            MemberDisplayState::SyncingQueued => ("↻ syncing (queued)".into(), Color::Cyan),
+            MemberDisplayState::SyncingIdle => ("↻ syncing".into(), Color::Cyan),
+            MemberDisplayState::Clearing(_) => ("↻ clearing".into(), Color::Cyan),
+            MemberDisplayState::ClearingFailed => ("✖ clear-fail".into(), Color::Red),
+            MemberDisplayState::Failed(_) => ("✖ failed".into(), Color::Red),
+            MemberDisplayState::Absent => ("✖ absent".into(), Color::Red),
         }
     };
     let health_width = st
@@ -886,15 +859,7 @@ fn render_disks_table(state: &AppState, pool: &PoolSession, area: Rect, buf: &mu
                 .copied()
                 .unwrap_or_default();
             let rates = dr.io;
-            let role = match m.role {
-                MemberRole::Parity => match m.slot {
-                    0 => "parity-P",
-                    1 => "parity-Q",
-                    2 => "parity-R",
-                    _ => "parity",
-                },
-                MemberRole::Data => crate::cli::role_str(m.role),
-            };
+            let role = m.role_label();
             let (health_str, health_color) = disk_health_badge(m);
             let p50 = rates.read_p50_us.or(rates.write_p50_us);
             let p99 = match (rates.read_p99_us, rates.write_p99_us) {
@@ -914,9 +879,7 @@ fn render_disks_table(state: &AppState, pool: &PoolSession, area: Rect, buf: &mu
             let errs = m.metrics.read_errors + m.metrics.write_errors + m.metrics.intent_errors;
             let mount_label = if m.role == MemberRole::Parity {
                 "(par)".to_string()
-            } else if matches!(m.health, DiskHealth::Clearing | DiskHealth::ClearingFailed)
-                || m.state == MemberState::Clearing
-            {
+            } else if m.is_clearing() {
                 "(clearing)".to_string()
             } else {
                 snap.vdevs
@@ -1267,6 +1230,7 @@ fn render_confirm_modal(use_color: bool, prompt: &str, area: Rect, buf: &mut Buf
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ferraid_proto::status::ArrayState;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 

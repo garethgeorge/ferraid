@@ -23,11 +23,11 @@ use serde::{Deserialize, Serialize};
 pub use crate::telemetry::{
     ArrayLiveTotals, DiskLiveRates, DiskOsRates, DiskOsSnapshot, LatencyHist, WindowedRate,
 };
-pub use ferraid_core::array::status::{JobTerminalState, LastSweepSummary};
+pub use ferraid_core::array::status::{DiskHealth, JobTerminalState, LastSweepSummary};
 use ferraid_core::array::status::{OpKind, OpUnit, Progress};
 use ferraid_core::array::{
-    ArrayStats, ClearReport, DataRebuildReport, DiskHealth, ParitySyncReport, RecoveryReport,
-    ScrubReport, VerifyReport,
+    ArrayStats, ClearReport, DataRebuildReport, ParitySyncReport, RecoveryReport, ScrubReport,
+    VerifyReport,
 };
 use ferraid_core::disk::DiskMetrics;
 use ferraid_core::disk_ref::DiskRef;
@@ -400,6 +400,84 @@ impl MemberStatus {
     pub fn display_name(&self) -> String {
         ferraid_core::meta::format_member_display(&self.label(), self.guid)
     }
+
+    /// Operator-facing role column label (`"data"`, `"parity-P"`, `"parity-Q"`,
+    /// `"parity-R"`, or `"parity"`).
+    pub const fn role_label(&self) -> &'static str {
+        match self.role {
+            MemberRole::Parity => match self.slot {
+                0 => "parity-P",
+                1 => "parity-Q",
+                2 => "parity-R",
+                _ => "parity",
+            },
+            MemberRole::Data => "data",
+        }
+    }
+
+    /// True when this member is a `Clearing` data disk (either actively
+    /// clearing or failed during clearing, withheld from ublk exposure).
+    pub const fn is_clearing(&self) -> bool {
+        matches!(self.role, MemberRole::Data)
+            && (matches!(self.state, MemberState::Clearing)
+                || matches!(
+                    self.health,
+                    DiskHealth::Clearing | DiskHealth::ClearingFailed
+                ))
+    }
+
+    /// True when config marks this member `Failed` while its live health is
+    /// neither `Failed` nor `Absent` (e.g. online replacement in progress).
+    pub const fn has_config_failed_mismatch(&self) -> bool {
+        matches!(self.state, MemberState::Failed)
+            && !matches!(self.health, DiskHealth::Failed | DiskHealth::Absent)
+    }
+
+    /// Classify this member's operator-facing display state against `status`.
+    pub fn display_state(&self, status: &ArrayStatus) -> MemberDisplayState {
+        status.member_display_state(self)
+    }
+}
+
+/// High-level pool header display state shared by CLI `status` and TUI `top`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArrayDisplayState {
+    Healthy,
+    HealthyWarnings,
+    Degraded,
+    Rebuilding,
+    RebuildingDegraded,
+    Resyncing,
+}
+
+impl ArrayDisplayState {
+    /// Canonical lowercase header label shared by `ferraid status` and `ferraid top`.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Healthy => "healthy",
+            Self::HealthyWarnings => "healthy (warnings)",
+            Self::Degraded => "degraded",
+            Self::Rebuilding => "rebuilding",
+            Self::RebuildingDegraded => "rebuilding (degraded)",
+            Self::Resyncing => "resyncing",
+        }
+    }
+}
+
+/// Unified operator-facing health classification for one [`MemberStatus`]
+/// within an [`ArrayStatus`], shared by CLI `ferraid status` and TUI
+/// `ferraid top`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemberDisplayState {
+    Healthy,
+    Rebuilding { pct: Option<u8>, paused: bool },
+    SyncingActive { pct: u8, paused: bool },
+    SyncingQueued,
+    SyncingIdle,
+    Clearing(Option<u8>),
+    ClearingFailed,
+    Failed(Option<FailureReason>),
+    Absent,
 }
 
 impl Serialize for MemberStatus {
@@ -1117,6 +1195,87 @@ impl ArrayStatus {
             StatusOutcome::NeedsAttention
         } else {
             StatusOutcome::Healthy
+        }
+    }
+
+    /// True iff any member currently has live health `Failed` or `Absent`.
+    pub fn has_failed_member(&self) -> bool {
+        self.members
+            .iter()
+            .any(|m| matches!(m.health, DiskHealth::Failed | DiskHealth::Absent))
+    }
+
+    /// `(data_count, parity_count)` across `self.members`.
+    pub fn data_parity_counts(&self) -> (usize, usize) {
+        let data_cnt = self
+            .members
+            .iter()
+            .filter(|m| m.role == MemberRole::Data)
+            .count();
+        (data_cnt, self.members.len().saturating_sub(data_cnt))
+    }
+
+    /// Classify the pool-level header state (`"healthy"`, `"healthy (warnings)"`,
+    /// `"degraded"`, `"rebuilding"`, `"rebuilding (degraded)"`, `"resyncing"`).
+    pub fn display_state(&self) -> ArrayDisplayState {
+        match self.state {
+            ArrayState::Healthy if self.needs_attention() => ArrayDisplayState::HealthyWarnings,
+            ArrayState::Healthy => ArrayDisplayState::Healthy,
+            ArrayState::Degraded => ArrayDisplayState::Degraded,
+            ArrayState::Rebuilding if self.has_failed_member() => {
+                ArrayDisplayState::RebuildingDegraded
+            }
+            ArrayState::Rebuilding => ArrayDisplayState::Rebuilding,
+            ArrayState::Resyncing => ArrayDisplayState::Resyncing,
+        }
+    }
+
+    /// Classify one member's operator-facing display state against active jobs
+    /// and member health/reason.
+    pub fn member_display_state(&self, m: &MemberStatus) -> MemberDisplayState {
+        match m.health {
+            DiskHealth::Healthy => MemberDisplayState::Healthy,
+            DiskHealth::Rebuilding => match self.ops.iter().find(
+                |op| matches!(&op.snapshot, LiveJobSnapshot::Rebuild(r) if r.target == m.dref),
+            ) {
+                Some(op) => MemberDisplayState::Rebuilding {
+                    pct: Some(op.pct()),
+                    paused: op.paused,
+                },
+                None => MemberDisplayState::Rebuilding {
+                    pct: None,
+                    paused: false,
+                },
+            },
+            DiskHealth::Syncing => {
+                if let Some((op, r)) = self.ops.iter().find_map(|op| match &op.snapshot {
+                    LiveJobSnapshot::SyncParity(r) => Some((op, r)),
+                    _ => None,
+                }) {
+                    if r.includes_target(m.dref) {
+                        MemberDisplayState::SyncingActive {
+                            pct: op.pct(),
+                            paused: op.paused,
+                        }
+                    } else {
+                        MemberDisplayState::SyncingQueued
+                    }
+                } else if self
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op.snapshot, LiveJobSnapshot::Rebuild(_)))
+                {
+                    MemberDisplayState::SyncingQueued
+                } else {
+                    MemberDisplayState::SyncingIdle
+                }
+            }
+            DiskHealth::Clearing => {
+                MemberDisplayState::Clearing(self.op(OpKind::Clear).map(OpProgress::pct))
+            }
+            DiskHealth::ClearingFailed => MemberDisplayState::ClearingFailed,
+            DiskHealth::Failed => MemberDisplayState::Failed(m.failure_reason),
+            DiskHealth::Absent => MemberDisplayState::Absent,
         }
     }
 }
@@ -2241,5 +2400,242 @@ mod tests {
         assert_eq!(clear_snap.kind(), OpKind::Clear);
         assert_eq!(clear_snap.pct(), 25);
         assert_eq!(clear_snap.byte_progress(65536), (4096, 16384));
+    }
+
+    #[test]
+    fn array_and_member_display_state_classify_header_roles_clearing_and_active_vs_queued_sync() {
+        let mk_member =
+            |role: MemberRole, slot: u8, dref: DiskRef, state: MemberState, health: DiskHealth| {
+                MemberStatus {
+                    guid: Guid([slot + 1; 16]),
+                    role,
+                    state,
+                    dref,
+                    dev_path: String::new(),
+                    health,
+                    size_bytes: 4096,
+                    metrics: DiskMetrics::default(),
+                    slot,
+                    failure_reason: None,
+                }
+            };
+
+        let mut d0 = mk_member(
+            MemberRole::Data,
+            0,
+            DiskRef::Data(0),
+            MemberState::Failed,
+            DiskHealth::Rebuilding,
+        );
+        let mut d1 = mk_member(
+            MemberRole::Data,
+            1,
+            DiskRef::Data(1),
+            MemberState::Clearing,
+            DiskHealth::Clearing,
+        );
+        let mut d2 = mk_member(
+            MemberRole::Data,
+            2,
+            DiskRef::Data(2),
+            MemberState::Failed,
+            DiskHealth::Failed,
+        );
+        d2.failure_reason = Some(FailureReason::IoError);
+        let p0 = mk_member(
+            MemberRole::Parity,
+            0,
+            DiskRef::Parity(0),
+            MemberState::Syncing,
+            DiskHealth::Syncing,
+        );
+        let p1 = mk_member(
+            MemberRole::Parity,
+            1,
+            DiskRef::Parity(1),
+            MemberState::Syncing,
+            DiskHealth::Syncing,
+        );
+        let p2 = mk_member(
+            MemberRole::Parity,
+            2,
+            DiskRef::Parity(2),
+            MemberState::Ok,
+            DiskHealth::Healthy,
+        );
+        assert_eq!(d0.role_label(), "data");
+        assert_eq!(p0.role_label(), "parity-P");
+        assert_eq!(p1.role_label(), "parity-Q");
+        assert_eq!(p2.role_label(), "parity-R");
+        assert!(d1.is_clearing());
+        assert!(!d0.is_clearing());
+        assert!(!p0.is_clearing());
+        assert!(d0.has_config_failed_mismatch());
+        assert!(!d2.has_config_failed_mismatch());
+
+        let mut st = ArrayStatus {
+            array_name: "tank".into(),
+            array_guid: Guid::ZERO,
+            config_seqno: 1,
+            state: ArrayState::Rebuilding,
+            stats: ArrayStats::default(),
+            dirty_regions: 0,
+            members: vec![
+                d0.clone(),
+                d1.clone(),
+                d2.clone(),
+                p0.clone(),
+                p1.clone(),
+                p2.clone(),
+            ],
+            ops: vec![
+                OpProgress {
+                    boot_id: 1,
+                    job_id: 1,
+                    snapshot: LiveJobSnapshot::Rebuild(DataRebuildReport {
+                        target: DiskRef::Data(0),
+                        progress: Progress {
+                            kind: OpKind::Rebuild,
+                            unit: OpUnit::Bytes,
+                            cursor: 37,
+                            total: 100,
+                            done: false,
+                        },
+                        read_errors: 0,
+                    }),
+                    elapsed_ms: 100,
+                    rate: WindowedRate::default(),
+                    paused: true,
+                    cancellable: true,
+                },
+                OpProgress {
+                    boot_id: 1,
+                    job_id: 2,
+                    snapshot: LiveJobSnapshot::Clear(ClearReport {
+                        progress: Progress {
+                            kind: OpKind::Clear,
+                            unit: OpUnit::Bytes,
+                            cursor: 50,
+                            total: 100,
+                            done: false,
+                        },
+                        active_disks: 1,
+                        promoted_disks: 0,
+                        failed_disks: 0,
+                    }),
+                    elapsed_ms: 100,
+                    rate: WindowedRate::default(),
+                    paused: false,
+                    cancellable: false,
+                },
+            ],
+            recent_jobs: Vec::new(),
+            region_size: 65536,
+            parity_cover: 65536,
+            metadata: MetadataStatus::default(),
+            read_only: false,
+            intent_degraded_members: Vec::new(),
+            warnings: Vec::new(),
+        };
+
+        assert_eq!(st.data_parity_counts(), (3, 3));
+        assert!(st.has_failed_member());
+        assert_eq!(st.display_state(), ArrayDisplayState::RebuildingDegraded);
+        assert_eq!(st.display_state().label(), "rebuilding (degraded)");
+        assert_eq!(
+            d0.display_state(&st),
+            MemberDisplayState::Rebuilding {
+                pct: Some(37),
+                paused: true
+            }
+        );
+        assert_eq!(
+            st.member_display_state(&d1),
+            MemberDisplayState::Clearing(Some(50))
+        );
+        assert_eq!(
+            st.member_display_state(&d2),
+            MemberDisplayState::Failed(Some(FailureReason::IoError))
+        );
+        // Syncing parity queued behind active Rebuild.
+        assert_eq!(
+            st.member_display_state(&p0),
+            MemberDisplayState::SyncingQueued
+        );
+        assert_eq!(
+            st.member_display_state(&p1),
+            MemberDisplayState::SyncingQueued
+        );
+        assert_eq!(st.member_display_state(&p2), MemberDisplayState::Healthy);
+
+        // Replace ops with SyncParity targeting only parity-0 (mask bit 0).
+        st.ops = vec![OpProgress {
+            boot_id: 1,
+            job_id: 3,
+            snapshot: LiveJobSnapshot::SyncParity(ParitySyncReport {
+                progress: Progress {
+                    kind: OpKind::SyncParity,
+                    unit: OpUnit::Bytes,
+                    cursor: 42,
+                    total: 100,
+                    done: false,
+                },
+                read_errors: 0,
+                active_disks: 1,
+                promoted_disks: 0,
+                failed_disks: 0,
+                active_slot_mask: 1 << 0,
+            }),
+            elapsed_ms: 100,
+            rate: WindowedRate::default(),
+            paused: false,
+            cancellable: true,
+        }];
+        assert_eq!(
+            st.member_display_state(&p0),
+            MemberDisplayState::SyncingActive {
+                pct: 42,
+                paused: false
+            }
+        );
+        assert_eq!(
+            st.member_display_state(&p1),
+            MemberDisplayState::SyncingQueued
+        );
+
+        // No active ops -> SyncingIdle, Clearing(None), Rebuilding(None).
+        st.ops.clear();
+        assert_eq!(
+            st.member_display_state(&p0),
+            MemberDisplayState::SyncingIdle
+        );
+        assert_eq!(
+            st.member_display_state(&d0),
+            MemberDisplayState::Rebuilding {
+                pct: None,
+                paused: false
+            }
+        );
+        assert_eq!(
+            st.member_display_state(&d1),
+            MemberDisplayState::Clearing(None)
+        );
+
+        // Healthy with warnings vs clean Healthy.
+        d0.health = DiskHealth::Healthy;
+        d0.state = MemberState::Ok;
+        d1.health = DiskHealth::ClearingFailed;
+        assert!(d1.is_clearing());
+        assert_eq!(
+            st.member_display_state(&d1),
+            MemberDisplayState::ClearingFailed
+        );
+        st.members = vec![d0, p2];
+        st.state = ArrayState::Healthy;
+        assert!(!st.has_failed_member());
+        assert_eq!(st.display_state(), ArrayDisplayState::Healthy);
+        st.warnings.push(PoolWarning::UserRecoveryUnavailable);
+        assert_eq!(st.display_state(), ArrayDisplayState::HealthyWarnings);
+        assert_eq!(st.display_state().label(), "healthy (warnings)");
     }
 }

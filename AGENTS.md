@@ -47,7 +47,7 @@ Load only the doc matching your task:
 | `SealedFrame`/`AbSlot` (v2 `FERRAID\0`), `Config`/`ArrayMeta`, 1-phase `ConfigMirror`, `IntentLog`, `TaskCheckpoints`, GPT, host/runtime files | [`docs/formats-and-metadata.md`](docs/formats-and-metadata.md) |
 | `BlockDev`/`UringDev`, `ublk`, `ExclusiveBacking`, assembly, `TargetAssessment`/`fingerprint_plan`/`OfflineOp`, NDJSON IPC, CLI/TUI, systemd/udev | [`docs/contracts.md`](docs/contracts.md) |
 | Existing helpers, pools, sync primitives, test rigs, and VM harnesses (reuse first) | [`docs/reusable-components.md`](docs/reusable-components.md) |
-| Test tiers, `SimDev`/`SimExecutor`, 14 `fuzz_*` & 14 `prop_*` targets, `bolero.sh`, VM conformance, coverage, benchmarks | [`docs/testing.md`](docs/testing.md) |
+| Test tiers, `SimDev`/`SimExecutor`, 14 `fuzz_*` & 15 `prop_*` targets, `bolero.sh`, VM conformance, coverage, benchmarks | [`docs/testing.md`](docs/testing.md) |
 | Severity rubric (`S0`–`S3`), plain-English reporting guardrails, and right-sizing / anti-bloat rules | [`docs/triage.md`](docs/triage.md) |
 | `GF(2^8)` field math, MDS proof, upstream `lib/raid6` / Unraid / OpenZFS mappings | [`crates/ferraid-parity/README.md`](crates/ferraid-parity/README.md) |
 
@@ -190,7 +190,8 @@ crate.
   and `ShortHex`/`ShortGuidEllipsis`,
   `DataSlotState::{Healthy, Failed, Absent, Rebuilding, Clearing, ClearingFailed}` /
   `ParitySlotState::{Healthy, Syncing, Failed, Absent}`, `DataMemberInit`/`ParityMemberInit`,
-  `JobTerminalState` / `LastSweepSummary` (`array::status`),
+  `DiskHealth` / `JobTerminalState` / `LastSweepSummary` (`array::status`),
+  pure `reconcile_boot_checkpoints` (`checkpoints.rs`),
   `OpKind::{Rebuild, SyncParity, Clear}` (`Rebuild` data-only, `SyncParity` all parity),
   `TaskKind::ReplaceParity` (serde alias `"rebuild_parity"`),
   `io_align`/`parity_cover`, recovery, split `array::{data_rebuild,parity_sync}`
@@ -199,9 +200,10 @@ crate.
   cold-path `FileDev`, and shared deterministic `test_seed` helpers (`test-utils`).
 - `ferraid-proto` — wire protocol (`RpcRequest`/`RpcResponse`, `WireRequest`/
   `WireResponse`, `RpcErrorCode`), status snapshots (re-exporting
-  `JobTerminalState` & `LastSweepSummary` from `ferraid-core::array::status`,
+  `DiskHealth`, `JobTerminalState` & `LastSweepSummary` from `ferraid-core::array::status`,
   `OpKind::{Resync, Rebuild, SyncParity, Clear}`, `OpKind::ALL`, `label()`/`name()`,
   `ArrayState::{Resyncing, derive}` (taking `(MemberState, DiskHealth)`),
+  `ArrayDisplayState` / `MemberDisplayState` (`ArrayStatus::{display_state, has_failed_member, data_parity_counts, member_display_state}`, `MemberStatus::{role_label, is_clearing, has_config_failed_mismatch, display_state}`),
   `LiveJobSnapshot::{Rebuild(DataRebuildReport), SyncParity(ParitySyncReport)}`,
   `JobOutcome::SyncParity` (optional `guid`/`dev_path`),
   `PlanImpact::OnlineParitySync`, required `VdevStatus.dref`), and `DiskRef`-keyed telemetry
