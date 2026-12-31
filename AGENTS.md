@@ -194,9 +194,10 @@ crate.
   pure `reconcile_boot_checkpoints` (`checkpoints.rs`),
   `OpKind::{Rebuild, SyncParity, Clear}` (`Rebuild` data-only, `SyncParity` all parity),
   `TaskKind::ReplaceParity` (serde alias `"rebuild_parity"`),
-  `io_align`/`parity_cover`, recovery, split `array::{data_rebuild,parity_sync}`
-  (`DataRebuildReport`, `ParitySyncReport`), parallel `OpKind::Clear`,
-  single-pass parallel `SyncParity`, scrub/verify, `ArrayCore` orchestrator,
+  `io_align`/`parity_cover`, recovery, split
+  `array/{flush_proof,read_heal,write,settle,reconstruct,data_rebuild,parity_sync,clear,recover,scrub,verify,sweep,dirty_tracker,status}`
+  (`DataRebuildReport`, `ParitySyncReport`, parallel `OpKind::Clear`,
+  single-pass parallel `SyncParity`, scrub/verify, `ArrayCore` orchestrator),
   cold-path `FileDev`, and shared deterministic `test_seed` helpers (`test-utils`).
 - `ferraid-proto` — wire protocol (`RpcRequest`/`RpcResponse`, `WireRequest`/
   `WireResponse`, `RpcErrorCode`), status snapshots (re-exporting
