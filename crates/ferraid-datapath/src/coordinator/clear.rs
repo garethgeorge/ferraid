@@ -47,12 +47,11 @@ use ferraid_core::meta::{MemberRole, MemberState, PayloadPartUuid, format_member
 use ferraid_proto::status::{EventKind, JobOutcome, JobTerminalState, LiveJobSnapshot, Severity};
 
 use super::CoordState;
-use super::admin_ops::unpersisted_failed_parity_pus;
 use super::boot::{ClearTargetPlan, VdevSpec};
+use super::faults::{check_parity_epoch_overflow, unpersisted_failed_parity_pus};
 use super::jobs::{
     CheckpointFlushResult, CheckpointedStepper, JobTarget, StepJobOutcome, TargetResolution,
-    check_parity_epoch_overflow, reconcile_target_transitions, resolve_extra_replica,
-    resolve_multi_target_terminal,
+    reconcile_target_transitions, resolve_extra_replica, resolve_multi_target_terminal,
 };
 use super::mailbox::LateAttachRequest;
 

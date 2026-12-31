@@ -2233,54 +2233,15 @@ pub(super) fn build_inprocess_coord_state(
     doorbell_buf: &mut Box<u64>,
 ) -> Rc<CoordState> {
     let boot = assemble_core(opts, reactor, exe, channel, doorbell_buf).unwrap();
-    let n_parity = boot.info.meta.members_of(MemberRole::Parity).count();
-    let region_size = boot.core.layout().region_size();
-    let boot_host_path = boot.config.host_path();
-    let placeholder_metadata = config::compute_metadata_status(
-        boot.info.meta.config_placement,
-        boot.config.disk_replica_count(),
-        boot_host_path.as_deref(),
-        &boot.boot_ctx.intent_log_dir,
+    let (state, _) = CoordState::from_boot_assembly_for_test(
+        boot,
+        Rc::clone(exe),
+        reactor.clone(),
+        channel.doorbell(),
+        ArrayState::Healthy,
     );
-    let peek = PeekHandle::new(CoreSnapshot::placeholder(
-        boot.boot_ctx.boot_id,
-        boot.boot_ctx.started_at,
-        &boot.info.meta,
-        boot.info.seqno,
-        boot.core.stats(),
-        region_size,
-        boot.boot_ctx.parity_cover,
-        placeholder_metadata,
-        boot.boot_ctx.read_only,
-    ));
-    let transitions =
-        TransitionTracker::new(ArrayState::Healthy, boot.core.failed_disk_count(), n_parity);
-    let jobs = JobRegistry::new(boot.boot_ctx.boot_id, region_size);
-    jobs.recovery.abort();
-    Rc::new(CoordState {
-        core: boot.core,
-        exe: Rc::clone(exe),
-        reactor: reactor.clone(),
-        doorbell: channel.doorbell(),
-        inflight: Rc::new(Cell::new(0usize)),
-        config: boot.config,
-        members: RefCell::new(boot.members),
-        jobs,
-        transitions,
-        boot: boot.boot_ctx,
-        peek,
-        dev_telemetry: boot.dev_telemetry,
-        shutdown_flag: Rc::new(Cell::new(false)),
-        attached_vdevs: RefCell::new(Vec::new()),
-        user_recovery_unavailable: Cell::new(false),
-        ublk_json_path: RefCell::new(None),
-        late_attach_tx: Arc::new(DoorbellChannel::new_nonblock().unwrap()),
-        telemetry_sampler: RefCell::new(ferraid_proto::telemetry::TelemetrySampler::new()),
-        rebuild_target: RefCell::new(None),
-        pending_clear_data: RefCell::new(Vec::new()),
-        pending_sync_parity: RefCell::new(Vec::new()),
-        last_sweep: RefCell::new(boot.last_sweep),
-    })
+    state.jobs.recovery.abort();
+    state
 }
 
 #[test]
@@ -3255,7 +3216,7 @@ fn boot_recovery_sets_now_ticks_populates_parity_cover_and_reports_byte_progress
         let seen_cb = Rc::clone(&seen);
         let st_run = Rc::clone(&state);
         let report = drive_inprocess(&exe, &reactor, &channel, &mut doorbell_buf, async move {
-            jobs::run_recovery(
+            recovery::run_recovery(
                 &st_run.core,
                 &st_run.jobs.recovery,
                 &st_run.shutdown_flag,
@@ -3325,7 +3286,7 @@ fn boot_recovery_sets_now_ticks_populates_parity_cover_and_reports_byte_progress
         let state = build_inprocess_coord_state(&opts, &reactor, &exe, &channel, &mut doorbell_buf);
         let st_abort = Rc::clone(&state);
         let aborted = drive_inprocess(&exe, &reactor, &channel, &mut doorbell_buf, async move {
-            jobs::run_recovery(
+            recovery::run_recovery(
                 &st_abort.core,
                 &st_abort.jobs.recovery,
                 &st_abort.shutdown_flag,
@@ -3367,43 +3328,13 @@ fn boot_recovery_sets_now_ticks_populates_parity_cover_and_reports_byte_progress
         let mut boot_asm =
             assemble_core(&opts, &reactor2, &exe2, &channel2, &mut doorbell_buf2).unwrap();
         boot_asm.boot_ctx.started_at = Instant::now() - Duration::from_secs(25);
-        let region_size = boot_asm.core.layout().region_size();
-        let n_parity = boot_asm.info.meta.members_of(MemberRole::Parity).count();
-        let peek = PeekHandle::new(CoreSnapshot::placeholder(
-            boot_asm.boot_ctx.boot_id,
-            boot_asm.boot_ctx.started_at,
-            &boot_asm.info.meta,
-            boot_asm.info.seqno,
-            boot_asm.core.stats(),
-            region_size,
-            boot_asm.core.parity_cover(),
-            MetadataStatus::default(),
-            false,
-        ));
-        let state2 = Rc::new(CoordState {
-            core: boot_asm.core,
-            exe: Rc::clone(&exe2),
-            reactor: reactor2.clone(),
-            doorbell: channel2.doorbell(),
-            inflight: Rc::new(Cell::new(0usize)),
-            config: boot_asm.config,
-            members: RefCell::new(boot_asm.members),
-            jobs: JobRegistry::new(boot_asm.boot_ctx.boot_id, region_size),
-            transitions: TransitionTracker::new(ArrayState::Resyncing, 0, n_parity),
-            boot: boot_asm.boot_ctx,
-            peek,
-            dev_telemetry: boot_asm.dev_telemetry,
-            shutdown_flag: Rc::new(Cell::new(false)),
-            attached_vdevs: RefCell::new(Vec::new()),
-            user_recovery_unavailable: Cell::new(false),
-            ublk_json_path: RefCell::new(None),
-            late_attach_tx: Arc::new(DoorbellChannel::new_nonblock().unwrap()),
-            telemetry_sampler: RefCell::new(ferraid_proto::telemetry::TelemetrySampler::new()),
-            rebuild_target: RefCell::new(None),
-            pending_clear_data: RefCell::new(Vec::new()),
-            pending_sync_parity: RefCell::new(Vec::new()),
-            last_sweep: RefCell::new(boot_asm.last_sweep),
-        });
+        let (state2, _) = CoordState::from_boot_assembly_for_test(
+            boot_asm,
+            Rc::clone(&exe2),
+            reactor2.clone(),
+            channel2.doorbell(),
+            ArrayState::Resyncing,
+        );
         let (ready_tx, ready_waiter) = boot_ready_channel().unwrap();
         state2.start_boot_recovery(false, false, None, Vec::new(), Vec::new(), ready_tx);
         drive_coord_quiescent(&state2, &exe2, &reactor2, &channel2, &mut doorbell_buf2);
@@ -5165,56 +5096,9 @@ fn clear_job_p0_fatal_error_during_parity_tail_atomically_fences_p0_on_promotion
     let reactor = UringReactor::new(64).unwrap();
     let exe = Rc::new(smol::LocalExecutor::new());
     let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
-    let boot = assemble_core(&opts, &reactor, &exe, &channel, &mut doorbell_buf).unwrap();
-    let clear_plans = boot.clear_data_plans;
-    assert_eq!(clear_plans.len(), 1);
-    let n_parity = boot.info.meta.members_of(MemberRole::Parity).count();
-    let boot_host_path = boot.config.host_path();
-    let placeholder_metadata = config::compute_metadata_status(
-        boot.info.meta.config_placement,
-        boot.config.disk_replica_count(),
-        boot_host_path.as_deref(),
-        &boot.boot_ctx.intent_log_dir,
-    );
-    let peek = PeekHandle::new(CoreSnapshot::placeholder(
-        boot.boot_ctx.boot_id,
-        boot.boot_ctx.started_at,
-        &boot.info.meta,
-        boot.info.seqno,
-        boot.core.stats(),
-        region_size,
-        boot.boot_ctx.parity_cover,
-        placeholder_metadata,
-        boot.boot_ctx.read_only,
-    ));
-    let transitions =
-        TransitionTracker::new(ArrayState::Healthy, boot.core.failed_disk_count(), n_parity);
-    let jobs = JobRegistry::new(boot.boot_ctx.boot_id, region_size);
-    jobs.recovery.abort();
-    let state = Rc::new(CoordState {
-        core: boot.core,
-        exe: Rc::clone(&exe),
-        reactor: reactor.clone(),
-        doorbell: channel.doorbell(),
-        inflight: Rc::new(Cell::new(0usize)),
-        config: boot.config,
-        members: RefCell::new(boot.members),
-        jobs,
-        transitions,
-        boot: boot.boot_ctx,
-        peek,
-        dev_telemetry: boot.dev_telemetry,
-        shutdown_flag: Rc::new(Cell::new(false)),
-        attached_vdevs: RefCell::new(Vec::new()),
-        user_recovery_unavailable: Cell::new(false),
-        ublk_json_path: RefCell::new(None),
-        late_attach_tx: Arc::new(DoorbellChannel::new_nonblock().unwrap()),
-        telemetry_sampler: RefCell::new(ferraid_proto::telemetry::TelemetrySampler::new()),
-        rebuild_target: RefCell::new(None),
-        pending_clear_data: RefCell::new(clear_plans),
-        pending_sync_parity: RefCell::new(Vec::new()),
-        last_sweep: RefCell::new(boot.last_sweep),
-    });
+    let (state, _) =
+        build_inprocess_coord_state_full(&opts, &reactor, &exe, &channel, &mut doorbell_buf);
+    assert_eq!(state.pending_clear_data.borrow().len(), 1);
 
     let seqno_before = state.config.current().1;
     assert!(state.maybe_start_pending_clear_data());
@@ -5805,55 +5689,8 @@ fn clear_job_p0_failure_mid_parity_tail_fences_p0_before_checkpoint_advances() {
     let reactor = UringReactor::new(64).unwrap();
     let exe = Rc::new(smol::LocalExecutor::new());
     let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
-    let boot = assemble_core(&opts, &reactor, &exe, &channel, &mut doorbell_buf).unwrap();
-    let clear_plans = boot.clear_data_plans;
-    let n_parity = boot.info.meta.members_of(MemberRole::Parity).count();
-    let boot_host_path = boot.config.host_path();
-    let placeholder_metadata = config::compute_metadata_status(
-        boot.info.meta.config_placement,
-        boot.config.disk_replica_count(),
-        boot_host_path.as_deref(),
-        &boot.boot_ctx.intent_log_dir,
-    );
-    let peek = PeekHandle::new(CoreSnapshot::placeholder(
-        boot.boot_ctx.boot_id,
-        boot.boot_ctx.started_at,
-        &boot.info.meta,
-        boot.info.seqno,
-        boot.core.stats(),
-        region_size,
-        boot.boot_ctx.parity_cover,
-        placeholder_metadata,
-        boot.boot_ctx.read_only,
-    ));
-    let transitions =
-        TransitionTracker::new(ArrayState::Healthy, boot.core.failed_disk_count(), n_parity);
-    let jobs = JobRegistry::new(boot.boot_ctx.boot_id, region_size);
-    jobs.recovery.abort();
-    let state = Rc::new(CoordState {
-        core: boot.core,
-        exe: Rc::clone(&exe),
-        reactor: reactor.clone(),
-        doorbell: channel.doorbell(),
-        inflight: Rc::new(Cell::new(0usize)),
-        config: boot.config,
-        members: RefCell::new(boot.members),
-        jobs,
-        transitions,
-        boot: boot.boot_ctx,
-        peek,
-        dev_telemetry: boot.dev_telemetry,
-        shutdown_flag: Rc::new(Cell::new(false)),
-        attached_vdevs: RefCell::new(Vec::new()),
-        user_recovery_unavailable: Cell::new(false),
-        ublk_json_path: RefCell::new(None),
-        late_attach_tx: Arc::new(DoorbellChannel::new_nonblock().unwrap()),
-        telemetry_sampler: RefCell::new(ferraid_proto::telemetry::TelemetrySampler::new()),
-        rebuild_target: RefCell::new(None),
-        pending_clear_data: RefCell::new(clear_plans),
-        pending_sync_parity: RefCell::new(Vec::new()),
-        last_sweep: RefCell::new(boot.last_sweep),
-    });
+    let (state, _) =
+        build_inprocess_coord_state_full(&opts, &reactor, &exe, &channel, &mut doorbell_buf);
 
     assert!(state.maybe_start_pending_clear_data());
     let mut failed_p0 = false;
@@ -6060,64 +5897,17 @@ pub(super) fn build_inprocess_coord_state_full(
     doorbell_buf: &mut Box<u64>,
 ) -> (Rc<CoordState>, Option<boot::MatchedResumeSpare>) {
     let boot = assemble_core(opts, reactor, exe, channel, doorbell_buf).unwrap();
-    let n_parity = boot.info.meta.members_of(MemberRole::Parity).count();
-    let region_size = boot.core.layout().region_size();
-    let boot_host_path = boot.config.host_path();
-    let placeholder_metadata = config::compute_metadata_status(
-        boot.info.meta.config_placement,
-        boot.config.disk_replica_count(),
-        boot_host_path.as_deref(),
-        &boot.boot_ctx.intent_log_dir,
+    let (state, plans) = CoordState::from_boot_assembly_for_test(
+        boot,
+        Rc::clone(exe),
+        reactor.clone(),
+        channel.doorbell(),
+        ArrayState::Healthy,
     );
-    let peek = PeekHandle::new(CoreSnapshot::placeholder(
-        boot.boot_ctx.boot_id,
-        boot.boot_ctx.started_at,
-        &boot.info.meta,
-        boot.info.seqno,
-        boot.core.stats(),
-        region_size,
-        boot.boot_ctx.parity_cover,
-        placeholder_metadata,
-        boot.boot_ctx.read_only,
-    ));
-    let transitions =
-        TransitionTracker::new(ArrayState::Healthy, boot.core.failed_disk_count(), n_parity);
-    let jobs = JobRegistry::new(boot.boot_ctx.boot_id, region_size);
-    if let Some(gate) = boot.boot_ctx.test_rebuild_gate.clone() {
-        jobs.rebuild
-            .set_test_step_gate(Some((gate.clone(), channel.doorbell())));
-        jobs.sync_parity
-            .set_test_step_gate(Some((gate.clone(), channel.doorbell())));
-        jobs.clear
-            .set_test_step_gate(Some((gate, channel.doorbell())));
-    }
-    jobs.recovery.abort();
-    let resume_rebuild = boot.resume_rebuild;
-    let state = Rc::new(CoordState {
-        core: boot.core,
-        exe: Rc::clone(exe),
-        reactor: reactor.clone(),
-        doorbell: channel.doorbell(),
-        inflight: Rc::new(Cell::new(0usize)),
-        config: boot.config,
-        members: RefCell::new(boot.members),
-        jobs,
-        transitions,
-        boot: boot.boot_ctx,
-        peek,
-        dev_telemetry: boot.dev_telemetry,
-        shutdown_flag: Rc::new(Cell::new(false)),
-        attached_vdevs: RefCell::new(Vec::new()),
-        user_recovery_unavailable: Cell::new(false),
-        ublk_json_path: RefCell::new(None),
-        late_attach_tx: Arc::new(DoorbellChannel::new_nonblock().unwrap()),
-        telemetry_sampler: RefCell::new(ferraid_proto::telemetry::TelemetrySampler::new()),
-        rebuild_target: RefCell::new(None),
-        pending_clear_data: RefCell::new(boot.clear_data_plans),
-        pending_sync_parity: RefCell::new(boot.sync_parity_plans),
-        last_sweep: RefCell::new(boot.last_sweep),
-    });
-    (state, resume_rebuild)
+    state.jobs.recovery.abort();
+    *state.pending_clear_data.borrow_mut() = plans.clear_data_plans;
+    *state.pending_sync_parity.borrow_mut() = plans.sync_parity_plans;
+    (state, plans.resume_rebuild)
 }
 
 fn create_oversized_clear_fixture(

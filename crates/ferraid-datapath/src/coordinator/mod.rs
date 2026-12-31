@@ -32,13 +32,16 @@ mod admin_ops;
 mod boot;
 mod clear;
 mod config;
+mod faults;
 #[cfg(test)]
 mod fuzz_tests;
 mod guest_io;
 mod jobs;
 mod mailbox;
 pub mod peek;
+mod recovery;
 mod replace;
+mod sweep;
 mod sync_parity;
 #[cfg(test)]
 mod tests;
@@ -346,7 +349,106 @@ impl config::CommitHooks for CoordCommitHooks<'_> {
     }
 }
 
+/// Deferred boot plans returned alongside [`CoordState`] by
+/// [`CoordState::from_boot_assembly`] so production `run()` hands them to
+/// `start_boot_recovery` while in-process tests can inspect or queue them
+/// directly.
+struct BootStartupPlans {
+    info: AssembledInfo,
+    resume_rebuild: Option<boot::MatchedResumeSpare>,
+    clear_data_plans: Vec<boot::ClearTargetPlan>,
+    sync_parity_plans: Vec<boot::SyncParityTargetPlan>,
+}
+
 impl CoordState {
+    /// Construct a [`CoordState`] from an assembled [`boot::BootAssembly`],
+    /// shared by production `run()` and in-process coordinator tests.
+    fn from_boot_assembly(
+        boot: boot::BootAssembly,
+        exe: Rc<smol::LocalExecutor<'static>>,
+        reactor: UringReactor,
+        doorbell: Arc<EventfdDoorbell>,
+        late_attach_tx: Arc<DoorbellChannel<LateAttachRequest>>,
+        initial_state: ArrayState,
+    ) -> (Rc<Self>, BootStartupPlans) {
+        let n_parity = boot.info.meta.members_of(MemberRole::Parity).count();
+        let region_size = boot.core.layout().region_size();
+        let boot_host_path = boot.config.host_path();
+        let placeholder_metadata = config::compute_metadata_status(
+            boot.info.meta.config_placement,
+            boot.config.disk_replica_count(),
+            boot_host_path.as_deref(),
+            &boot.boot_ctx.intent_log_dir,
+        );
+        let peek = PeekHandle::new(CoreSnapshot::placeholder(
+            boot.boot_ctx.boot_id,
+            boot.boot_ctx.started_at,
+            &boot.info.meta,
+            boot.info.seqno,
+            boot.core.stats(),
+            region_size,
+            boot.boot_ctx.parity_cover,
+            placeholder_metadata,
+            boot.boot_ctx.read_only,
+        ));
+        let transitions =
+            TransitionTracker::new(initial_state, boot.core.failed_disk_count(), n_parity);
+        let jobs = JobRegistry::new(boot.boot_ctx.boot_id, region_size);
+        #[cfg(any(test, feature = "test-utils"))]
+        if let Some(gate) = boot.boot_ctx.test_rebuild_gate.clone() {
+            jobs.rebuild
+                .set_test_step_gate(Some((gate.clone(), Arc::clone(&doorbell))));
+            jobs.sync_parity
+                .set_test_step_gate(Some((gate.clone(), Arc::clone(&doorbell))));
+            jobs.clear
+                .set_test_step_gate(Some((gate, Arc::clone(&doorbell))));
+        }
+
+        let state = Rc::new(Self {
+            core: boot.core,
+            exe,
+            reactor,
+            doorbell,
+            inflight: Rc::new(Cell::new(0usize)),
+            config: boot.config,
+            members: RefCell::new(boot.members),
+            jobs,
+            transitions,
+            boot: boot.boot_ctx,
+            peek,
+            dev_telemetry: boot.dev_telemetry,
+            shutdown_flag: Rc::new(Cell::new(false)),
+            attached_vdevs: RefCell::new(Vec::new()),
+            user_recovery_unavailable: Cell::new(false),
+            ublk_json_path: RefCell::new(None),
+            late_attach_tx,
+            telemetry_sampler: RefCell::new(TelemetrySampler::new()),
+            rebuild_target: RefCell::new(None),
+            pending_clear_data: RefCell::new(Vec::new()),
+            pending_sync_parity: RefCell::new(Vec::new()),
+            last_sweep: RefCell::new(boot.last_sweep),
+        });
+        let plans = BootStartupPlans {
+            info: boot.info,
+            resume_rebuild: boot.resume_rebuild,
+            clear_data_plans: boot.clear_data_plans,
+            sync_parity_plans: boot.sync_parity_plans,
+        };
+        (state, plans)
+    }
+
+    #[cfg(test)]
+    fn from_boot_assembly_for_test(
+        boot: boot::BootAssembly,
+        exe: Rc<smol::LocalExecutor<'static>>,
+        reactor: UringReactor,
+        doorbell: Arc<EventfdDoorbell>,
+        initial_state: ArrayState,
+    ) -> (Rc<Self>, BootStartupPlans) {
+        let late_attach_tx = Arc::new(DoorbellChannel::new_nonblock().unwrap());
+        Self::from_boot_assembly(boot, exe, reactor, doorbell, late_attach_tx, initial_state)
+    }
+
     /// Update `ublk.json`'s canonical `ArrayMeta` `config_hash` centrally under
     /// `RUNTIME_FILES_LOCK` (no-op if `ublk_json_path` is unset or unchanged).
     /// Errors warn and emit `ConfigMirrorDegraded` without failing an
@@ -784,88 +886,30 @@ fn run(
     let exe = Rc::new(smol::LocalExecutor::new());
 
     let boot = assemble_core(&opts, &reactor, &exe, &channel, &mut doorbell_buf)?;
-    let n_parity = boot.info.meta.members_of(MemberRole::Parity).count();
-    let region_size = boot.core.layout().region_size();
     let read_only = boot.boot_ctx.read_only;
     let read_only_was_clean = boot.boot_ctx.read_only_was_clean;
-    let resume_rebuild = boot.resume_rebuild;
-    let clear_data_plans = boot.clear_data_plans;
-    let sync_parity_plans = boot.sync_parity_plans;
-    let started_at = boot.boot_ctx.started_at;
-
-    let boot_host_path = boot.config.host_path();
-    let placeholder_metadata = config::compute_metadata_status(
-        boot.info.meta.config_placement,
-        boot.config.disk_replica_count(),
-        boot_host_path.as_deref(),
-        &boot.boot_ctx.intent_log_dir,
-    );
-    let peek = PeekHandle::new(CoreSnapshot::placeholder(
-        boot.boot_ctx.boot_id,
-        started_at,
-        &boot.info.meta,
-        boot.info.seqno,
-        boot.core.stats(),
-        region_size,
-        boot.core.parity_cover(),
-        placeholder_metadata,
-        read_only,
-    ));
-
-    let transitions = TransitionTracker::new(
-        ArrayState::Resyncing,
-        boot.core.failed_disk_count(),
-        n_parity,
-    );
-
-    let jobs = JobRegistry::new(boot.boot_ctx.boot_id, region_size);
-    #[cfg(any(test, feature = "test-utils"))]
-    if let Some(gate) = boot.boot_ctx.test_rebuild_gate.clone() {
-        jobs.rebuild
-            .set_test_step_gate(Some((gate.clone(), channel.doorbell())));
-        jobs.sync_parity
-            .set_test_step_gate(Some((gate.clone(), channel.doorbell())));
-        jobs.clear
-            .set_test_step_gate(Some((gate, channel.doorbell())));
-    }
-
-    let state = Rc::new(CoordState {
-        core: boot.core,
-        exe: Rc::clone(&exe),
-        reactor: reactor.clone(),
-        doorbell: channel.doorbell(),
-        inflight: Rc::new(Cell::new(0usize)),
-        config: boot.config,
-        members: RefCell::new(boot.members),
-        jobs,
-        transitions,
-        boot: boot.boot_ctx,
-        peek: peek.clone(),
-        dev_telemetry: boot.dev_telemetry,
-        shutdown_flag: Rc::new(Cell::new(false)),
-        attached_vdevs: RefCell::new(Vec::new()),
-        user_recovery_unavailable: Cell::new(false),
-        ublk_json_path: RefCell::new(None),
+    let (state, plans) = CoordState::from_boot_assembly(
+        boot,
+        Rc::clone(&exe),
+        reactor.clone(),
+        channel.doorbell(),
         late_attach_tx,
-        telemetry_sampler: RefCell::new(TelemetrySampler::new()),
-        rebuild_target: RefCell::new(None),
-        pending_clear_data: RefCell::new(Vec::new()),
-        pending_sync_parity: RefCell::new(Vec::new()),
-        last_sweep: RefCell::new(boot.last_sweep),
-    });
+        ArrayState::Resyncing,
+    );
+    let peek = state.peek.clone();
     state.sync_mirror_degraded();
     state.publish_snapshot();
     state.sample_telemetry_tick(0);
 
-    let _ = assembled_tx.send(Ok((boot.info, peek.clone())));
+    let _ = assembled_tx.send(Ok((plans.info, peek.clone())));
 
     let mut shutting_down = false;
     state.start_boot_recovery(
         read_only,
         read_only_was_clean,
-        resume_rebuild,
-        clear_data_plans,
-        sync_parity_plans,
+        plans.resume_rebuild,
+        plans.clear_data_plans,
+        plans.sync_parity_plans,
         ready_tx,
     );
 
