@@ -328,6 +328,21 @@ fn vd_queue_fn(
     run_ublk_queue(qid, dev, "vd_io_task", handler);
 }
 
+/// Guest tag depth per ublk data vdev queue.
+const VDEV_QUEUE_DEPTH: u16 = 64;
+/// Per-vdev ublk `io_uring` SQ depth: strictly exceeds `VDEV_QUEUE_DEPTH + 1`
+/// (`64` ublk command tags + `1` `vd_pump_task` eventfd read).
+const VDEV_RING_SQ_DEPTH: u16 = 128;
+/// Per-vdev ublk `io_uring` CQ depth (`2 * SQ`).
+const VDEV_RING_CQ_DEPTH: u16 = 256;
+
+const _: () = {
+    assert!(VDEV_RING_SQ_DEPTH > VDEV_QUEUE_DEPTH);
+    assert!(VDEV_RING_SQ_DEPTH.is_power_of_two());
+    assert!(VDEV_RING_CQ_DEPTH >= VDEV_RING_SQ_DEPTH);
+    assert!(VDEV_RING_CQ_DEPTH.is_power_of_two());
+};
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_vdev_device<F: FnOnce(i32) + Send + 'static>(
     vdev: usize,
@@ -347,7 +362,7 @@ pub(super) fn spawn_vdev_device<F: FnOnce(i32) + Send + 'static>(
     let spec = UblkSpawnSpec {
         thread_name: format!("ferraid-vd{vdev}"),
         dev_name: "ferraid",
-        queue_depth: 64,
+        queue_depth: VDEV_QUEUE_DEPTH,
         mode,
     };
     spawn_ublk_device_with_teardown(
@@ -355,6 +370,8 @@ pub(super) fn spawn_vdev_device<F: FnOnce(i32) + Send + 'static>(
         move || {
             let tgt_init = move |dev: &mut UblkDev| {
                 let tgt = &mut dev.tgt;
+                tgt.sq_depth = VDEV_RING_SQ_DEPTH;
+                tgt.cq_depth = VDEV_RING_CQ_DEPTH;
                 tgt.dev_size = size;
                 tgt.params = basic_ublk_params_for_io_align(
                     size,

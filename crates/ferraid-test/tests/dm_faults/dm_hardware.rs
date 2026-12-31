@@ -1402,7 +1402,7 @@ struct LaneOutcome {
 /// Stress a 6-data + 2-parity (`P = 2`) pool with 48 concurrent synchronous
 /// `O_DIRECT` workers alongside repeated read-only `Verify` sweeps.
 ///
-/// Note: with `COORDINATOR_RING_DEPTH = 512`, 48 QD=1 threads stay below SQ
+/// Note: with `COORDINATOR_RING_SQ_DEPTH = 1024 / CQ = 8192`, 48 QD=1 threads stay below SQ
 /// saturation; SQ/CQ overflow draining is tested deterministically by the
 /// `io::uring_dev` unit tests.
 #[test]

@@ -213,7 +213,7 @@ crate.
   array targets (`ublk/array_target/{mod,queue_pump,recovery,attach}.rs`) with
   cold-path `ublk` late-attach (keeps `ublk/ramdisk.rs` async lifecycle
   untouched; `handle_io` bounds-hardened), `io_uring` `UringReactor` /
-  `UringDev` / `MeteredUringDev` (fixed 512-slot coordinator ring, CQE-draining
+  `UringDev` / `MeteredUringDev` (SQ=1024 / CQ=8192 coordinator ring, CQE-draining
   `push_sqe` with `EBUSY` retry, transient `EAGAIN`/`EINTR`/`ENOMEM`/`EBUSY`
   classification, OS block/SCSI timeouts — no userspace `LinkTimeout`),
   `disk/{probe,select,assemble/,member_format/,gpt/,fs_atomic,intent_resolve,mountinfo,planner,pool_lock,checkpoints,identity_bind,preflight,device,host_config,config_inspect}`

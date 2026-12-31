@@ -87,8 +87,8 @@ A running pool daemon (`ferraid serve <PoolGuid>` or `ferraid up --foreground`) 
 ```mermaid
 flowchart LR
     kernel["Linux kernel\n/dev/ublkbN (per data vdev)"]
-    vd["ferraid-vd{vdev} (1 per data vdev)\nnr_queues=1, queue_depth=64\nUblkQueue + LocalExecutor\nReplyRouter + ScratchPool + vd_pump_task"]
-    coord["ferraid-coord (1 thread)\nLocalExecutor<'static>\nUringReactor (512 slots)\nRc<ArrayCore<MeteredUringDev>>\nRc<ConfigManager<UringDev>>\nJobRegistry + 1s housekeeping"]
+    vd["ferraid-vd{vdev} (1 per data vdev)\nnr_queues=1, queue_depth=64 (SQ=128, CQ=256)\nUblkQueue + LocalExecutor\nReplyRouter + ScratchPool + vd_pump_task"]
+    coord["ferraid-coord (1 thread)\nLocalExecutor<'static>\nUringReactor (SQ=1024, CQ=8192)\nRc<ArrayCore<MeteredUringDev>>\nRc<ConfigManager<UringDev>>\nJobRegistry + 1s housekeeping"]
     unblock["smol::unblock pool\nConfigManager host commits,\nspare prep, checkpoints.state,\nublk.json hash sync, Execute preflight"]
     service["PoolService main loop\n2-fd poll([wake_fd, late_attach_fd])\nattach_late_vdev + symlink + AddVdev"]
     disks["Backing devices\nO_DIRECT | O_EXCL + flock"]

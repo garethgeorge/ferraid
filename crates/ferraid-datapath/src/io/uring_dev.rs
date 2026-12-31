@@ -254,9 +254,41 @@ pub struct UringReactor {
     inner: Rc<RefCell<ReactorInner>>,
 }
 
+fn build_ring(sq_depth: u32, cq_depth: u32) -> std::io::Result<IoUring> {
+    let cq_depth = cq_depth.max(sq_depth);
+    match IoUring::builder()
+        .setup_cqsize(cq_depth)
+        .setup_single_issuer()
+        .setup_coop_taskrun()
+        .build(sq_depth)
+    {
+        Ok(ring) => Ok(ring),
+        Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
+            match IoUring::builder()
+                .setup_cqsize(cq_depth)
+                .setup_coop_taskrun()
+                .build(sq_depth)
+            {
+                Ok(ring) => Ok(ring),
+                Err(e2) if e2.raw_os_error() == Some(libc::EINVAL) => {
+                    IoUring::builder().setup_cqsize(cq_depth).build(sq_depth)
+                }
+                Err(e2) => Err(e2),
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
 impl UringReactor {
     pub fn new(depth: u32) -> Result<Self> {
-        let ring = IoUring::new(depth).context("create coordinator io_uring")?;
+        Self::with_depths(depth, depth.saturating_mul(2))
+    }
+
+    pub fn with_depths(sq_depth: u32, cq_depth: u32) -> Result<Self> {
+        anyhow::ensure!(sq_depth > 0, "coordinator io_uring SQ depth must be > 0");
+        let ring =
+            build_ring(sq_depth, cq_depth.max(sq_depth)).context("create coordinator io_uring")?;
         Ok(Self {
             inner: Rc::new(RefCell::new(ReactorInner {
                 ring,
@@ -1794,5 +1826,22 @@ mod tests {
         drop(overflow_futs);
         drop(pending_futs);
         drop(doorbell_buf);
+    }
+
+    #[test]
+    fn with_depths_configures_decoupled_sq_and_cq() {
+        let reactor = UringReactor::with_depths(1024, 8192).unwrap();
+        {
+            let inner = reactor.inner.borrow();
+            assert!(inner.ring.params().sq_entries() >= 1024);
+            assert!(inner.ring.params().cq_entries() >= 8192);
+        }
+        let mut fut = Box::pin(reactor.submit_op(|ud| opcode::Nop::new().build().user_data(ud)));
+        assert!(!reactor.submit_and_drain().unwrap());
+        assert_eq!(
+            fut.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(0)
+        );
+        assert!(!reactor.has_inflight());
     }
 }

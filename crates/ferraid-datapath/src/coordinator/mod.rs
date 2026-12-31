@@ -75,9 +75,11 @@ const DWELL_MS: u64 = 10_000;
 /// Fixed storage-only housekeeping cadence (failure reconciliation, idle intent
 /// clearing, and [`CoreSnapshot`] refresh).
 const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(1);
-/// Fixed coordinator `io_uring` SQ depth (CQ defaults to `2 * depth = 1024`).
-/// Saturation beyond this depth drains ready CQEs and retries on `EBUSY`.
-const COORDINATOR_RING_DEPTH: u32 = 512;
+/// Fixed coordinator `io_uring` SQ depth.
+const COORDINATOR_RING_SQ_DEPTH: u32 = 1024;
+/// Fixed coordinator `io_uring` CQ depth (sized to absorb high-QD multi-disk
+/// RMW and degraded bursts without spilling into kernel CQ overflow).
+const COORDINATOR_RING_CQ_DEPTH: u32 = 8192;
 
 // ---- Public Spawn API ------------------------------------------------------
 
@@ -882,7 +884,7 @@ fn run(
     // error teardown, keeping the armed eventfd read buffer valid until the ring
     // closes.
     let mut doorbell_buf = Box::new(0u64);
-    let reactor = UringReactor::new(COORDINATOR_RING_DEPTH)?;
+    let reactor = UringReactor::with_depths(COORDINATOR_RING_SQ_DEPTH, COORDINATOR_RING_CQ_DEPTH)?;
     let exe = Rc::new(smol::LocalExecutor::new());
 
     let boot = assemble_core(&opts, &reactor, &exe, &channel, &mut doorbell_buf)?;
