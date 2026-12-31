@@ -2620,4 +2620,337 @@ mod tests {
         );
         reactor.cancel_and_drain();
     }
+
+    #[test]
+    fn admin_ops_reattach_drift_drain_inflight_zero_replicas_resumed_errors_and_sweep_abort() {
+        use crate::coordinator::boot::{MatchedResumeSpare, StartOptions};
+        use crate::coordinator::jobs::TestRebuildGate;
+        use crate::coordinator::mailbox::{CoordMsg, DoorbellChannel};
+        use crate::coordinator::tests::{
+            build_inprocess_coord_state_full, create_gpt_fixture_sized, pump_inprocess_until,
+        };
+        use crate::disk::member_format::generate_guid;
+        use crate::io::uring_dev::UringReactor;
+        use crate::test_support::make_sparse;
+        use ferraid_core::blockdev::AlignedBuf;
+        use ferraid_core::config_store::ReplicaId;
+        use ferraid_core::meta::{MetaPartUuid, PayloadPartUuid};
+        use ferraid_proto::rpc::PlanAction;
+        use ferraid_proto::status::JobTerminalState;
+
+        let fx = create_gpt_fixture_sized("admin_edge", "admedge", 4 << 20, 64 << 10);
+        let mut opts = StartOptions::for_pool("admedge");
+        opts.host_config_dir = Some(fx.pools_dir.clone());
+        opts.scan = fx.scan();
+
+        let reactor = UringReactor::new(64).unwrap();
+        let exe = Rc::new(smol::LocalExecutor::new());
+        let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+        let mut doorbell_buf = Box::new(0u64);
+        let (state, _) =
+            build_inprocess_coord_state_full(&opts, &reactor, &exe, &channel, &mut doorbell_buf);
+
+        // 1. `drain_failed_disk_inflight` waits cleanly across a 5 ms timer tick while
+        //    an IO is in flight on `data-0`, then exits once the IO completes.
+        {
+            let state_io = Rc::clone(&state);
+            let io_task = exe.spawn(async move {
+                let mut buf = AlignedBuf::new(4096);
+                let _ = state_io.core.read(0, 0, &mut buf).await;
+            });
+            while exe.try_tick() {}
+            let inflight_now = state
+                .core
+                .disk_metrics()
+                .into_iter()
+                .find(|&(d, _)| d == DiskRef::Data(0))
+                .map_or(0, |(_, m)| m.inflight);
+            assert!(
+                inflight_now > 0,
+                "expected active read IO to mark data-0 inflight"
+            );
+            let state_drain = Rc::clone(&state);
+            let drain_task = exe.spawn(async move {
+                state_drain
+                    .drain_failed_disk_inflight(DiskRef::Data(0))
+                    .await;
+            });
+            // Tick so `drain_failed_disk_inflight` sees `inflight > 0` and arms the 5 ms timer.
+            while exe.try_tick() {}
+            assert!(!drain_task.is_finished());
+            pump_inprocess_until(
+                &exe,
+                &reactor,
+                &channel,
+                &mut doorbell_buf,
+                "drain_failed_disk_inflight finishes after IO completes",
+                || (io_task.is_finished() && drain_task.is_finished()).then_some(()),
+            );
+        }
+
+        // 2. `drive_sweep_job` handles `StepJobOutcome::Failed` (disk fails mid-scrub)
+        //    and `StepJobOutcome::Interrupted` (shutdown flag set mid-scrub).
+        {
+            let gate_fail = TestRebuildGate::new_with_steps(1);
+            state
+                .jobs
+                .scrub
+                .set_test_step_gate(Some((gate_fail.clone(), channel.doorbell())));
+            let (tx, rx) = mpsc::channel();
+            state.on_scrub(false, tx);
+            let _handle = rx.recv().unwrap().expect("scrub starts");
+            pump_inprocess_until(
+                &exe,
+                &reactor,
+                &channel,
+                &mut doorbell_buf,
+                "scrub step 1 advances",
+                || {
+                    state
+                        .jobs
+                        .scrub
+                        .op_progress(state.boot.region_size)
+                        .filter(|p| p.snapshot.progress().cursor > 0)
+                },
+            );
+            // Fail data-1 in core so the next scrub step returns Err(Geometry(...)) -> Failed!
+            state.core.fail_disk(DiskRef::Data(1));
+            state.jobs.scrub.set_test_step_gate(None);
+            gate_fail.release();
+            pump_inprocess_until(
+                &exe,
+                &reactor,
+                &channel,
+                &mut doorbell_buf,
+                "scrub fails after mid-sweep degradation",
+                || (!state.jobs.scrub.running()).then_some(()),
+            );
+            let last_scrub = state
+                .peek
+                .snapshot()
+                .status
+                .last_job(OpKind::Scrub)
+                .expect("failed scrub recorded")
+                .clone();
+            assert!(
+                matches!(last_scrub.terminal, JobTerminalState::Failed { .. }),
+                "expected Failed scrub terminal, got {last_scrub:?}"
+            );
+        }
+
+        // 3. `reattach` `NeedsSelfRelease` inode-drift guard (`admin_ops.rs:534-541`):
+        //    fail `data-0` (so its path/inode stay recorded), replace the path with a
+        //    DIFFERENT file held exclusively, then invoke `DiskReattach`.
+        {
+            let (tx_fail, rx_fail) = mpsc::channel();
+            state.dispatch_action(
+                PlanAction::DiskFail {
+                    disk: "data-0".into(),
+                },
+                false,
+                tx_fail,
+            );
+            let fail_res = pump_inprocess_until(
+                &exe,
+                &reactor,
+                &channel,
+                &mut doorbell_buf,
+                "disk fail data-0",
+                || rx_fail.try_recv().ok(),
+            );
+            assert!(fail_res.is_ok(), "disk fail failed: {fail_res:?}");
+
+            // Swap `fx.d0` with a fresh file (different inode) and hold an exclusive lock.
+            let orig_backup = fx._dir.path().join("d0_orig_backup.img");
+            std::fs::rename(&fx.d0, &orig_backup).unwrap();
+            make_sparse(&fx.d0, 4 << 20);
+            let _foreign_lock = open_exclusive_backing::<ReadWrite>(&fx.d0).unwrap();
+
+            let (tx_re, rx_re) = mpsc::channel();
+            state.dispatch_action(
+                PlanAction::DiskReattach {
+                    disk: "data-0".into(),
+                },
+                false,
+                tx_re,
+            );
+            let re_res = pump_inprocess_until(
+                &exe,
+                &reactor,
+                &channel,
+                &mut doorbell_buf,
+                "reattach detects inode drift",
+                || rx_re.try_recv().ok(),
+            );
+            assert!(
+                matches!(
+                    re_res,
+                    Err(CoordRpcError::Error { ref message, .. })
+                        if message.contains("device/inode drift")
+                ),
+                "expected device/inode drift refusal, got {re_res:?}"
+            );
+            drop(_foreign_lock);
+            std::fs::remove_file(&fx.d0).unwrap();
+            std::fs::rename(&orig_backup, &fx.d0).unwrap();
+        }
+
+        // 4. `start_resumed_rebuild` error paths: (a) missing spare path aborts cleanly;
+        //    (b) unresolvable member (`ReplaceJob::new` Err) aborts cleanly.
+        {
+            let bogus_pu = PayloadPartUuid::try_from(generate_guid().unwrap()).unwrap();
+            let missing_plan = MatchedResumeSpare {
+                member_label: "data-0".into(),
+                dref: DiskRef::Data(0),
+                role: MemberRole::Data,
+                old_guid: generate_guid().unwrap(),
+                expected_payload_uuid: bogus_pu,
+                expected_meta_uuid: None,
+                cursor_bytes: 0,
+                recompute_regions: Vec::new(),
+                new_intent_part_uuid: None,
+                self_replace: false,
+                spare_path: fx._dir.path().join("does_not_exist.img"),
+            };
+            state.start_resumed_rebuild(missing_plan);
+            pump_inprocess_until(
+                &exe,
+                &reactor,
+                &channel,
+                &mut doorbell_buf,
+                "start_resumed_rebuild missing spare aborts",
+                || (!state.jobs.rebuild.running()).then_some(()),
+            );
+
+            let real_spare = fx._dir.path().join("resume_bad_member_spare.img");
+            make_sparse(&real_spare, 4 << 20);
+            let bad_member_plan = MatchedResumeSpare {
+                member_label: "data-99".into(),
+                dref: DiskRef::Data(99),
+                role: MemberRole::Data,
+                old_guid: generate_guid().unwrap(),
+                expected_payload_uuid: bogus_pu,
+                expected_meta_uuid: None,
+                cursor_bytes: 0,
+                recompute_regions: Vec::new(),
+                new_intent_part_uuid: None,
+                self_replace: false,
+                spare_path: real_spare,
+            };
+            state.start_resumed_rebuild(bad_member_plan);
+            pump_inprocess_until(
+                &exe,
+                &reactor,
+                &channel,
+                &mut doorbell_buf,
+                "start_resumed_rebuild bad member aborts",
+                || (!state.jobs.rebuild.running()).then_some(()),
+            );
+        }
+
+        // 5. `drive_sweep_job` `StepJobOutcome::Interrupted` (shutdown mid-verify).
+        {
+            let gate_int = TestRebuildGate::new_with_steps(1);
+            let fx_v = create_gpt_fixture_sized("verify_int", "vint", 4 << 20, 64 << 10);
+            let mut opts_v = StartOptions::for_pool("vint");
+            opts_v.host_config_dir = Some(fx_v.pools_dir.clone());
+            opts_v.scan = fx_v.scan();
+            let reactor_v = UringReactor::new(64).unwrap();
+            let exe_v = Rc::new(smol::LocalExecutor::new());
+            let channel_v = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+            let mut doorbell_buf_v = Box::new(0u64);
+            let (state_v, _) = build_inprocess_coord_state_full(
+                &opts_v,
+                &reactor_v,
+                &exe_v,
+                &channel_v,
+                &mut doorbell_buf_v,
+            );
+            state_v
+                .jobs
+                .verify
+                .set_test_step_gate(Some((gate_int.clone(), channel_v.doorbell())));
+            let (tx, rx) = mpsc::channel();
+            state_v.on_scrub(true, tx);
+            let _h = rx.recv().unwrap().expect("verify starts");
+            pump_inprocess_until(
+                &exe_v,
+                &reactor_v,
+                &channel_v,
+                &mut doorbell_buf_v,
+                "verify step 1 advances",
+                || {
+                    state_v
+                        .jobs
+                        .verify
+                        .op_progress(state_v.boot.region_size)
+                        .filter(|p| p.snapshot.progress().cursor > 0)
+                },
+            );
+            state_v.shutdown_flag.set(true);
+            gate_int.release();
+            state_v.jobs.wake_all_for_shutdown();
+            pump_inprocess_until(
+                &exe_v,
+                &reactor_v,
+                &channel_v,
+                &mut doorbell_buf_v,
+                "verify interrupted by shutdown",
+                || (!state_v.jobs.verify.running()).then_some(()),
+            );
+            let last_v = state_v
+                .peek
+                .snapshot()
+                .status
+                .last_job(OpKind::Verify)
+                .expect("interrupted verify recorded")
+                .clone();
+            assert_eq!(last_v.terminal, JobTerminalState::Interrupted);
+            assert!(last_v.verify_report().unwrap().aborted);
+            drop(state_v);
+            reactor_v.cancel_and_drain();
+        }
+
+        // 6. `ensure_members_failed_persisted` with zero remaining config replicas
+        //    logs warning and returns `Ok(())` (`admin_ops.rs:1247-1248`).
+        {
+            let (doc, _) = state.config.current();
+            let p0_guid = doc
+                .members_of(MemberRole::Parity)
+                .next()
+                .unwrap()
+                .part_uuid
+                .as_guid();
+            let disk_ids: Vec<MetaPartUuid> = doc
+                .members
+                .iter()
+                .filter_map(|m| m.meta_part_uuid)
+                .collect();
+            let state_c = Rc::clone(&state);
+            let zero_task = exe.spawn(async move {
+                {
+                    let mut guard = state_c.config.lock().await;
+                    guard.remove_replica_by_id(ReplicaId::Host(0));
+                    for mu in disk_ids {
+                        guard.remove_replica_by_id(ReplicaId::Disk(mu));
+                    }
+                }
+                assert_eq!(state_c.config.total_replica_count(), 0);
+                state_c
+                    .ensure_member_failed_persisted("parity-0", p0_guid)
+                    .await
+            });
+            pump_inprocess_until(
+                &exe,
+                &reactor,
+                &channel,
+                &mut doorbell_buf,
+                "zero-replica ensure_member_failed_persisted",
+                || zero_task.is_finished().then_some(()),
+            );
+            assert!(smol::block_on(zero_task).is_ok());
+        }
+
+        reactor.cancel_and_drain();
+    }
 }

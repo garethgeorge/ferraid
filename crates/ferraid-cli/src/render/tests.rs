@@ -2158,3 +2158,426 @@ fn format_status_attributes_parity_sync_progress_only_to_active_targets() {
         "completed parity replacement sync must display member and dev_path:\n{plain}"
     );
 }
+
+#[test]
+fn format_status_covers_last_sweep_attention_jobs_rebuild_pct_and_queued_sync() {
+    use ferraid_core::array::{ClearReport, DataRebuildReport, ParitySyncReport};
+    use ferraid_proto::status::{LastSweepSummary, LiveJobSnapshot};
+
+    let sock = Path::new("/run/ferraid/s");
+
+    // 1. All remaining last-sweep summary arms: Failed, Cancelled, Interrupted, clean Verify,
+    //    clean Scrub, and Scrub with repaired_parity > 0 && repaired_bytes == 0.
+    let sweep_cases = [
+        (
+            LastSweepSummary {
+                op: OpKind::Scrub,
+                finished_at_unix_ms: 1_750_000_001_000,
+                duration_ms: 2_000,
+                clean_bytes: 0,
+                mismatched_bytes: 0,
+                repaired_parity: 0,
+                repaired_bytes: 0,
+                terminal: JobTerminalState::Failed {
+                    message: "disk EIO".into(),
+                },
+            },
+            "last-sweep: scrub [FAIL] failed (disk EIO)  finished_unix=1750000001",
+        ),
+        (
+            LastSweepSummary {
+                op: OpKind::Verify,
+                finished_at_unix_ms: 1_750_000_002_000,
+                duration_ms: 3_000,
+                clean_bytes: 4096,
+                mismatched_bytes: 0,
+                repaired_parity: 0,
+                repaired_bytes: 0,
+                terminal: JobTerminalState::Cancelled,
+            },
+            "last-sweep: verify [WARN] cancelled (clean 4.0 KiB, 3.0s)  finished_unix=1750000002",
+        ),
+        (
+            LastSweepSummary {
+                op: OpKind::Scrub,
+                finished_at_unix_ms: 1_750_000_003_000,
+                duration_ms: 1_000,
+                clean_bytes: 8192,
+                mismatched_bytes: 0,
+                repaired_parity: 0,
+                repaired_bytes: 0,
+                terminal: JobTerminalState::Interrupted,
+            },
+            "last-sweep: scrub [WARN] interrupted (clean 8.0 KiB, 1.0s)  finished_unix=1750000003",
+        ),
+        (
+            LastSweepSummary {
+                op: OpKind::Verify,
+                finished_at_unix_ms: 1_750_000_004_000,
+                duration_ms: 5_000,
+                clean_bytes: 16384,
+                mismatched_bytes: 0,
+                repaired_parity: 0,
+                repaired_bytes: 0,
+                terminal: JobTerminalState::Succeeded,
+            },
+            "last-sweep: verify [OK] ok (clean 16.0 KiB, 0 mismatches, 5.0s)  finished_unix=1750000004",
+        ),
+        (
+            LastSweepSummary {
+                op: OpKind::Scrub,
+                finished_at_unix_ms: 1_750_000_005_000,
+                duration_ms: 6_000,
+                clean_bytes: 32768,
+                mismatched_bytes: 0,
+                repaired_parity: 0,
+                repaired_bytes: 0,
+                terminal: JobTerminalState::Succeeded,
+            },
+            "last-sweep: scrub [OK] ok (clean 32.0 KiB, 0 repaired, 6.0s)  finished_unix=1750000005",
+        ),
+        (
+            LastSweepSummary {
+                op: OpKind::Scrub,
+                finished_at_unix_ms: 1_750_000_006_000,
+                duration_ms: 7_000,
+                clean_bytes: 32768,
+                mismatched_bytes: 0,
+                repaired_parity: 3,
+                repaired_bytes: 0,
+                terminal: JobTerminalState::Succeeded,
+            },
+            "last-sweep: scrub [OK] ok (clean 32.0 KiB, 3 repaired, 7.0s)  finished_unix=1750000006",
+        ),
+    ];
+    for (sw, expected) in sweep_cases {
+        let mut info = wrap_info(base_status());
+        info.last_sweep = Some(sw);
+        let (out, _) = format_status_styled(&info, sock, RenderStyle::PLAIN);
+        assert!(out.contains(expected), "missing {expected:?} in:\n{out}");
+    }
+
+    // 2. Attention jobs for SyncParity (failed_disks > 0 and read_errors > 0) and Clear
+    //    (failed_disks > 0), plus Failed with AbsentOnBoot, Rebuilding %, and Syncing queued
+    //    behind Rebuild.
+    let mut st = base_status();
+    st.members[0].health = DiskHealth::Rebuilding;
+    st.members[1].health = DiskHealth::Syncing;
+    st.members[1].state = MemberState::Syncing;
+    let mut absent_d = st.members[0].clone();
+    absent_d.slot = 1;
+    absent_d.dref = DiskRef::Data(1);
+    absent_d.guid = Guid([0x91; 16]);
+    absent_d.health = DiskHealth::Failed;
+    absent_d.failure_reason = Some(FailureReason::AbsentOnBoot);
+    st.members.push(absent_d);
+    st.ops = vec![OpProgress {
+        boot_id: 1,
+        job_id: 1,
+        snapshot: LiveJobSnapshot::Rebuild(DataRebuildReport {
+            target: DiskRef::Data(0),
+            progress: Progress {
+                kind: OpKind::Rebuild,
+                unit: OpUnit::Bytes,
+                cursor: 37,
+                total: 100,
+                done: false,
+            },
+            read_errors: 0,
+        }),
+        elapsed_ms: 1_000,
+        rate: Default::default(),
+        paused: true,
+        cancellable: true,
+    }];
+    st.recent_jobs = vec![
+        CompletedJob {
+            boot_id: 1,
+            job_id: 10,
+            outcome: JobOutcome::SyncParity {
+                disks: "parity-0".into(),
+                guid: None,
+                dev_path: None,
+                report: ParitySyncReport {
+                    progress: Progress {
+                        kind: OpKind::SyncParity,
+                        unit: OpUnit::Bytes,
+                        cursor: 10,
+                        total: 10,
+                        done: true,
+                    },
+                    read_errors: 0,
+                    active_disks: 0,
+                    promoted_disks: 0,
+                    failed_disks: 2,
+                    active_slot_mask: 0,
+                },
+            },
+            terminal: JobTerminalState::Succeeded,
+            duration_ms: 100,
+            finished_at_unix_ms: 0,
+        },
+        CompletedJob {
+            boot_id: 1,
+            job_id: 11,
+            outcome: JobOutcome::Clear {
+                disks: "data-2".into(),
+                report: ClearReport {
+                    progress: Progress {
+                        kind: OpKind::Clear,
+                        unit: OpUnit::Bytes,
+                        cursor: 10,
+                        total: 10,
+                        done: true,
+                    },
+                    active_disks: 0,
+                    promoted_disks: 0,
+                    failed_disks: 1,
+                },
+            },
+            terminal: JobTerminalState::Succeeded,
+            duration_ms: 100,
+            finished_at_unix_ms: 0,
+        },
+    ];
+    let info = wrap_info(st);
+    let (plain, outcome) = format_status_styled(&info, sock, RenderStyle::PLAIN);
+    assert_eq!(outcome, StatusOutcome::NeedsAttention);
+    for needle in [
+        "rebuilding 37% (paused)",
+        "syncing (queued)",
+        "failed (absent)",
+        "last sync parity left 2 parity disk(s) failed during sync",
+        "last clear new disk left 1 disk(s) failed during clearing",
+    ] {
+        assert!(plain.contains(needle), "missing {needle:?} in:\n{plain}");
+    }
+
+    // SyncParity with read_errors > 0 and zero failed_disks.
+    let mut st2 = base_status();
+    st2.members[1].health = DiskHealth::Syncing;
+    st2.recent_jobs = vec![CompletedJob {
+        boot_id: 1,
+        job_id: 12,
+        outcome: JobOutcome::SyncParity {
+            disks: "parity-0".into(),
+            guid: None,
+            dev_path: None,
+            report: ParitySyncReport {
+                progress: Progress {
+                    kind: OpKind::SyncParity,
+                    unit: OpUnit::Bytes,
+                    cursor: 10,
+                    total: 10,
+                    done: true,
+                },
+                read_errors: 4,
+                active_disks: 0,
+                promoted_disks: 1,
+                failed_disks: 0,
+                active_slot_mask: 0,
+            },
+        },
+        terminal: JobTerminalState::Succeeded,
+        duration_ms: 100,
+        finished_at_unix_ms: 0,
+    }];
+    let (plain2, out2) = format_status_styled(&wrap_info(st2), sock, RenderStyle::PLAIN);
+    assert_eq!(out2, StatusOutcome::NeedsAttention);
+    assert!(
+        plain2.contains("last sync parity encountered 4 survivor read error(s)"),
+        "got:\n{plain2}"
+    );
+
+    // Call render_status directly once to cover stdout wrapper.
+    let ok_info = wrap_info(base_status());
+    assert_eq!(
+        render_status(&ok_info, sock, RenderStyle::PLAIN),
+        StatusOutcome::Healthy
+    );
+}
+
+#[test]
+fn format_event_kind_covers_absent_pause_resume_stop_and_worker_recovered() {
+    assert_eq!(
+        format_event_kind(&EventKind::DiskFailed {
+            disk: "data-0".into(),
+            guid: None,
+            reason: FailureReason::AbsentOnBoot,
+            error: None,
+        }),
+        "data-0 failed (absent_on_boot)"
+    );
+    assert_eq!(
+        format_event_kind(&EventKind::JobPaused {
+            op: OpKind::Scrub,
+            disk: None,
+            guid: None,
+        }),
+        "scrub parity paused"
+    );
+    assert_eq!(
+        format_event_kind(&EventKind::JobResumed {
+            op: OpKind::Scrub,
+            disk: None,
+            guid: None,
+        }),
+        "scrub parity resumed"
+    );
+    assert_eq!(
+        format_event_kind(&EventKind::StopPhase {
+            phase: ferraid_proto::status::StopPhaseKind::DrainingUblk,
+            detail: String::new(),
+        }),
+        "stop phase: draining ublk"
+    );
+    assert_eq!(
+        format_event_kind(&EventKind::StopPhase {
+            phase: ferraid_proto::status::StopPhaseKind::DrainingUblk,
+            detail: "2 vdevs".into(),
+        }),
+        "stop phase draining ublk: 2 vdevs"
+    );
+    assert_eq!(
+        format_event_kind(&EventKind::StopFailed {
+            error: "EBUSY".into(),
+        }),
+        "stop failed: EBUSY"
+    );
+    assert_eq!(
+        format_event_kind(&EventKind::WorkerRecovered {
+            reattached_vdevs: 3,
+        }),
+        "worker recovered via UBLK_F_USER_RECOVERY (3 vdev(s))"
+    );
+}
+
+#[test]
+fn views_cover_run_badge_all_plan_impacts_and_clearing_syncing_offline_states() {
+    use ferraid_control::control::errors::ExitClass;
+    use ferraid_core::meta::{DEFAULT_IO_ALIGN, PoolGuid, PoolName};
+
+    let run_row = PoolSummary {
+        name: "busy".into(),
+        guid: Guid([0xaa; 16]),
+        status: "online".into(),
+        locality: "local".into(),
+        health_kind: PoolHealthBadge::Run,
+        health: "rebuilding".into(),
+        scheme: "gf28-p (1D+1P)".into(),
+        config_placement: "on_disk".into(),
+        disks: "2/2 ok".into(),
+        note: "rebuild 50% (pid 9)".into(),
+        exit_code: ExitClass::Attention,
+        live: None,
+    };
+    let tbl = format_pools_table(&[run_row], RenderStyle::PLAIN);
+    assert!(tbl.contains("[RUN] rebuilding"), "got:\n{tbl}");
+
+    let plan = ActionPlan {
+        summary: "multi impact plan".into(),
+        config_seqno: 4,
+        target_fingerprint: "abcdef0123456789".into(),
+        impacts: vec![
+            PlanImpact::DestroysData {
+                device: "/dev/sda".into(),
+                detail: "wipe".into(),
+            },
+            PlanImpact::ForeignSignature {
+                device: "/dev/sdb".into(),
+                signature: "ext4".into(),
+            },
+            PlanImpact::AdoptsExistingData {
+                device: "/dev/sdc".into(),
+                fstype: Some("xfs".into()),
+            },
+            PlanImpact::MountedVdev {
+                vdev: "data-0".into(),
+                mounts: vec![VdevMount {
+                    mountpoint: "/mnt/data".into(),
+                    fstype: "xfs".into(),
+                    read_only: false,
+                    source: "/dev/ublkb0".into(),
+                }],
+            },
+            PlanImpact::OnlineParitySync {
+                parity_disks: 1,
+                bytes: 4 << 30,
+            },
+            PlanImpact::DegradesRedundancy {
+                remaining_fault_tolerance: 0,
+            },
+            PlanImpact::SingleConfigCopyWarning { parity_count: 2 },
+        ],
+        required_confirmations: ConfirmFlags {
+            adopt: false,
+            force: true,
+            allow_parity_invalidation: false,
+            confirm_pool: Some("busy".into()),
+        },
+    };
+    let plan_txt = format_action_plan(&plan, RenderStyle::PLAIN);
+    for needle in [
+        "DestroysData: /dev/sda -- wipe",
+        "ForeignSignature: /dev/sdb carries ext4",
+        "AdoptsExistingData: /dev/sdc (xfs, read-only adoption)",
+        "MountedVdev: data-0 mounted at /mnt/data",
+        "OnlineParitySync: syncs 1 new parity disk(s) online (4.0 GiB)",
+        "DegradesRedundancy: remaining fault tolerance = 0",
+        "SingleConfigCopyWarning: host-only pool with P=2",
+        "--force --confirm-pool busy",
+    ] {
+        assert!(
+            plan_txt.contains(needle),
+            "missing {needle:?} in:\n{plan_txt}"
+        );
+    }
+
+    let meta = ArrayMeta {
+        format_version: ARRAY_META_FORMAT_VERSION,
+        config_placement: ConfigPlacement::OnDisk,
+        array_guid: PoolGuid::try_from(Guid([0xbb; 16])).unwrap(),
+        array_name: PoolName::new("transition").unwrap(),
+        region_size: 65536,
+        io_align: DEFAULT_IO_ALIGN,
+        members: vec![
+            MemberMeta::new_data(
+                ferraid_core::meta::PayloadPartUuid::try_from(Guid([1; 16])).unwrap(),
+                ferraid_core::parity::DataSlot::new(0).unwrap(),
+                MemberState::Clearing,
+                1 << 20,
+                None,
+            ),
+            MemberMeta::new_parity(
+                ferraid_core::meta::PayloadPartUuid::try_from(Guid([2; 16])).unwrap(),
+                ferraid_core::parity::ParityKind::P,
+                MemberState::Syncing,
+                1 << 20,
+                0,
+                None,
+                None,
+            ),
+            MemberMeta::new_data(
+                ferraid_core::meta::PayloadPartUuid::try_from(Guid([3; 16])).unwrap(),
+                ferraid_core::parity::DataSlot::new(1).unwrap(),
+                MemberState::Failed,
+                1 << 20,
+                None,
+            ),
+        ],
+    };
+    let paths = BTreeMap::new();
+    let off = format_offline_pool(&OfflinePoolView {
+        array_guid: meta.array_guid.as_guid(),
+        meta: &meta,
+        seqno: 2,
+        locality: PoolLocality::Local,
+        daemon: "stopped",
+        config_redundancy_warning: None,
+        member_paths: &paths,
+        style: RenderStyle::PLAIN,
+    });
+    assert!(off.contains("data-0 [data] clearing"), "got:\n{off}");
+    assert!(off.contains("parity-0 [parity] syncing"), "got:\n{off}");
+    assert!(off.contains("data-1 [data] failed"), "got:\n{off}");
+}

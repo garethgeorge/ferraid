@@ -5,6 +5,7 @@ use super::status::{
     clamp_watch_interval_ms, cmd_top_with_interval, run_watch_plain_with_interval,
 };
 use super::*;
+use crate::cli::StatusFormat;
 use crate::render::{ColorMode, PoolHealthBadge};
 use crate::test_support::{
     MockUdsPool, make_disk, sample_status_info, sample_status_with_metrics, short_tempdir, tempdir,
@@ -3486,5 +3487,294 @@ fn poll_socket_job_with_interval_rejects_superseded_job_id_on_cancel_and_restart
             Some(ipc::RpcClientError::Protocol(_))
         ),
         "expected RpcClientError::Protocol, got: {err_proto:#}"
+    );
+}
+
+#[test]
+fn build_pool_summary_covers_foreign_and_online_degraded_and_active_op_note() {
+    use ferraid_core::array::{OpUnit, Progress, ScrubReport};
+    use ferraid_core::meta::Guid;
+    use ferraid_proto::status::{LiveJobSnapshot, OpProgress};
+    use std::collections::BTreeMap;
+
+    // 1. Offline foreign pool summary.
+    let foreign_kp = KnownPool {
+        pool_guid: Guid([0x51; 16]),
+        pool_name: "nomad".into(),
+        liveness: PoolLiveness::Stopped,
+        runtime_meta: None,
+        admin_sock: PathBuf::from("/run/ferraid/pools/51/admin.sock"),
+        mon_sock: PathBuf::from("/run/ferraid/pools/51/mon.sock"),
+        meta: None,
+        config_seqno: 1,
+        config_epoch: 0,
+        locality: PoolLocality::Foreign,
+        member_paths: BTreeMap::new(),
+        config_replica_count: 1,
+        config_redundancy_warning: None,
+        rebuild_pending: false,
+    };
+    let foreign_summary = build_pool_summary(&foreign_kp);
+    assert_eq!(foreign_summary.status, "foreign");
+    assert_eq!(foreign_summary.locality, "foreign");
+    assert_eq!(foreign_summary.health_kind, PoolHealthBadge::Warn);
+    assert_eq!(foreign_summary.health, "unimported");
+    assert_eq!(foreign_summary.note, "ferraid pool import nomad");
+    assert_eq!(foreign_summary.exit_code, ExitClass::Ok);
+
+    // 2. Online Degraded + active scrub op note, Rebuilding, and Resyncing.
+    let run_dir = short_tempdir();
+    let guid = Guid([0x52; 16]);
+    let (admin_sock, mon_sock) = write_test_runtime_meta(run_dir.path(), guid, "degpool");
+    let state_slot = Arc::new(Mutex::new((ArrayState::Degraded, true)));
+    let state_bg = Arc::clone(&state_slot);
+    let server = ipc::serve_fn(&mon_sock, move |req| match req {
+        RpcRequest::Ping => RpcResponse::Pong,
+        RpcRequest::Status => {
+            let (st, with_op) = *state_bg.lock().unwrap();
+            let mut info = sample_status_info("degpool", guid);
+            info.pid = 777;
+            info.status.state = st;
+            if with_op {
+                info.status.ops.push(OpProgress {
+                    boot_id: 1,
+                    job_id: 1,
+                    snapshot: LiveJobSnapshot::Scrub(ScrubReport {
+                        progress: Progress {
+                            kind: OpKind::Scrub,
+                            unit: OpUnit::Bytes,
+                            cursor: 5,
+                            total: 10,
+                            done: false,
+                        },
+                        clean_bytes: 5,
+                        repaired_parity: 0,
+                        repaired_bytes: 0,
+                        repairs: Default::default(),
+                        aborted: false,
+                    }),
+                    elapsed_ms: 1_000,
+                    rate: Default::default(),
+                    paused: false,
+                    cancellable: true,
+                });
+            }
+            RpcResponse::Status(info)
+        }
+        _ => RpcResponse::Ok,
+    })
+    .unwrap();
+
+    let live_kp = KnownPool {
+        pool_guid: guid,
+        pool_name: "degpool".into(),
+        liveness: PoolLiveness::Live,
+        runtime_meta: None,
+        admin_sock,
+        mon_sock,
+        meta: None,
+        config_seqno: 1,
+        config_epoch: 0,
+        locality: PoolLocality::Local,
+        member_paths: BTreeMap::new(),
+        config_replica_count: 0,
+        config_redundancy_warning: None,
+        rebuild_pending: false,
+    };
+
+    let deg = build_pool_summary(&live_kp);
+    assert_eq!(deg.health_kind, PoolHealthBadge::Warn);
+    assert_eq!(deg.health, "degraded");
+    assert_eq!(deg.note, "scrub parity 50% (pid 777)");
+    assert_eq!(deg.exit_code, ExitClass::Attention);
+
+    *state_slot.lock().unwrap() = (ArrayState::Rebuilding, false);
+    let rb = build_pool_summary(&live_kp);
+    assert_eq!(rb.health_kind, PoolHealthBadge::Run);
+    assert_eq!(rb.health, "rebuilding");
+    assert_eq!(rb.note, "pid 777");
+
+    *state_slot.lock().unwrap() = (ArrayState::Resyncing, false);
+    let rs = build_pool_summary(&live_kp);
+    assert_eq!(rs.health_kind, PoolHealthBadge::Run);
+    assert_eq!(rs.health, "resyncing");
+
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn pool_list_top_and_status_surface_local_pool_access_denied() {
+    use ferraid_control::control::pool_service::LocalPoolAccessDenied;
+    use std::os::unix::fs::PermissionsExt;
+
+    if ferraid_control::control::pool_service::is_root() {
+        return;
+    }
+
+    let dir = short_tempdir();
+    let run_dir = dir.path().join("run");
+    let pools_dir = run_dir.join("pools");
+    let host_dir = dir.path().join("host");
+    std::fs::create_dir_all(&pools_dir).unwrap();
+    std::fs::create_dir_all(&host_dir).unwrap();
+
+    struct RestoreDirMode(PathBuf);
+    impl Drop for RestoreDirMode {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    let _restore = RestoreDirMode(pools_dir.clone());
+    std::fs::set_permissions(&pools_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let err_list = cmd_pool_list(
+        &ScanConfig::empty(),
+        Some(&run_dir),
+        Some(&host_dir),
+        RenderStyle::PLAIN,
+    )
+    .expect_err("pool list must report LocalPoolAccessDenied");
+    assert!(
+        err_list.downcast_ref::<LocalPoolAccessDenied>().is_some(),
+        "expected LocalPoolAccessDenied, got: {err_list:#}"
+    );
+
+    let mut out = Vec::new();
+    let err_top = cmd_top_with_interval(
+        None,
+        Duration::ZERO,
+        true,
+        ColorMode::Never,
+        false,
+        Some(&run_dir),
+        Some(&host_dir),
+        &mut out,
+    )
+    .expect_err("top must report LocalPoolAccessDenied");
+    assert!(
+        err_top.downcast_ref::<LocalPoolAccessDenied>().is_some(),
+        "expected LocalPoolAccessDenied, got: {err_top:#}"
+    );
+
+    let err_status = cmd_status(
+        None,
+        false,
+        true,
+        ColorMode::Never,
+        &ScanConfig::empty(),
+        Some(&run_dir),
+        Some(&host_dir),
+    )
+    .expect_err("status must report LocalPoolAccessDenied");
+    assert!(
+        err_status.downcast_ref::<LocalPoolAccessDenied>().is_some(),
+        "expected LocalPoolAccessDenied, got: {err_status:#}"
+    );
+}
+
+#[test]
+fn status_prometheus_and_human_handle_unreachable_and_stopped_pools() {
+    use ferraid_core::meta::Guid;
+
+    let run_dir = short_tempdir();
+    let host_dir = tempdir();
+
+    // 1. Unreachable pool (unexpected response to Ping -> immediate Protocol error, zero sleep).
+    let unreach_guid = Guid([0x61; 16]);
+    let (admin_sock, _) = write_test_runtime_meta(run_dir.path(), unreach_guid, "unreach");
+    let srv = ipc::serve_fn(&admin_sock, |_req| RpcResponse::Ok).unwrap();
+
+    let prom_unreach = cmd_status_formatted(
+        Some("unreach"),
+        false,
+        true,
+        ColorMode::Never,
+        StatusFormat::Prometheus,
+        &ScanConfig::empty(),
+        Some(run_dir.path()),
+        Some(host_dir.path()),
+    )
+    .unwrap();
+    assert_eq!(prom_unreach.exit_code(), ExitClass::Attention.code());
+    let mut prom_buf = Vec::new();
+    crate::output::emit_outcome(&prom_unreach, false, &mut prom_buf).unwrap();
+    let prom_text = String::from_utf8(prom_buf).unwrap();
+    assert!(
+        prom_text.contains("ferraid_pool_online{pool=\"unreach\""),
+        "got:\n{prom_text}"
+    );
+    assert!(prom_text.contains("} 0"), "got:\n{prom_text}");
+    assert!(
+        prom_text.contains("ferraid_pool_needs_attention{pool=\"unreach\""),
+        "got:\n{prom_text}"
+    );
+    assert!(prom_text.contains("} 1"), "got:\n{prom_text}");
+
+    let human_unreach = cmd_status_formatted(
+        Some("unreach"),
+        false,
+        true,
+        ColorMode::Never,
+        StatusFormat::Human,
+        &ScanConfig::empty(),
+        Some(run_dir.path()),
+        Some(host_dir.path()),
+    )
+    .unwrap();
+    assert_eq!(human_unreach.exit_code(), ExitClass::Attention.code());
+    let mut h_buf = Vec::new();
+    crate::output::emit_outcome(&human_unreach, false, &mut h_buf).unwrap();
+    let h_text = String::from_utf8(h_buf).unwrap();
+    assert!(h_text.contains("unreachable"), "got:\n{h_text}");
+
+    srv.shutdown().unwrap();
+
+    // 2. Stopped local pool in Prometheus format (and note: a stopped pool discovered
+    //    via `discover_local_pools` with an unreadable host `config.img` and no on-disk
+    //    replicas is skipped rather than returning `meta: None`).
+    let stopped_dir = short_tempdir();
+    let stopped_host = tempdir();
+    let d0 = stopped_dir.path().join("d0.img");
+    let p0 = stopped_dir.path().join("p0.img");
+    make_disk(&d0, 20 << 20);
+    make_disk(&p0, 20 << 20);
+    let created = format_pool_with_options(
+        "stoppedprom",
+        std::slice::from_ref(&d0),
+        std::slice::from_ref(&p0),
+        64 << 10,
+        &CreateOptions {
+            config_placement: ConfigPlacement::Host,
+            data_init: DataInitMode::Fresh,
+            host_config_dir: Some(stopped_host.path().to_path_buf()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let prom_stopped = cmd_status_formatted(
+        Some("stoppedprom"),
+        false,
+        true,
+        ColorMode::Never,
+        StatusFormat::Prometheus,
+        &ScanConfig::empty(),
+        Some(stopped_dir.path()),
+        Some(stopped_host.path()),
+    )
+    .unwrap();
+    let mut ps_buf = Vec::new();
+    crate::output::emit_outcome(&prom_stopped, false, &mut ps_buf).unwrap();
+    let ps_text = String::from_utf8(ps_buf).unwrap();
+    assert!(
+        ps_text.contains(&format!(
+            "ferraid_pool_online{{pool=\"stoppedprom\",pool_guid=\"{}\"}} 0",
+            created.array_guid.to_hex()
+        )),
+        "got:\n{ps_text}"
+    );
+    assert!(
+        ps_text.contains("ferraid_pool_needs_attention{pool=\"stoppedprom\""),
+        "got:\n{ps_text}"
     );
 }

@@ -1497,16 +1497,23 @@ fn conformance_ublk_stale_recovery_fallback() -> Result<()> {
         recovery_reissue: tbl.recovery_reissue,
         devices: vec![tbl.devices[1].clone()],
     };
-    let deleted = {
+    let (deleted, deleted_again) = {
         let lock = ferraid_datapath::disk::pool_lock::PoolLockGuard::acquire(&lock_path)?;
-        ferraid_datapath::ublk::array_target::force_delete_quiesced_vdevs(
+        let first = ferraid_datapath::ublk::array_target::force_delete_quiesced_vdevs_checked(
             &partial_delete_tbl,
             &lock,
-        )
+        )?;
+        // Repeating on the already-deleted dev_id exercises ENODEV/ENOENT
+        // idempotency inside `force_delete_quiesced_vdevs_checked`.
+        let second = ferraid_datapath::ublk::array_target::force_delete_quiesced_vdevs_checked(
+            &partial_delete_tbl,
+            &lock,
+        )?;
+        (first, second)
     };
     ensure!(
-        deleted == 1,
-        "expected force_delete_quiesced_vdevs to delete 1 quiesced vdev (dev_id={}), got {deleted}",
+        deleted == 1 && deleted_again == 0,
+        "expected force_delete_quiesced_vdevs_checked to delete 1 quiesced vdev (dev_id={}) then 0 on ENODEV retry, got ({deleted}, {deleted_again})",
         tbl.devices[1].dev_id
     );
     ensure!(
@@ -2946,5 +2953,202 @@ fn conformance_ublk_user_recovery_during_clear_and_after_late_attach() -> Result
     g1.unmount()?;
     g0.unmount()?;
     stop_pool_cleanly(&fx, active_worker.as_mut().unwrap())?;
+    Ok(())
+}
+
+/// Live kernel `/dev/ublkb*` bounds, unsupported-op (`BLKDISCARD`), and
+/// `--read-only` (`EROFS`) enforcement:
+/// 1. On a live R/W vdev: verify last-block read/write, clean EOF / error at
+///    past-EOF bounds, and `BLKDISCARD` ioctl rejection (`EINVAL` / `EOPNOTSUPP`)
+///    without crashing, hanging, or corrupting the queue.
+/// 2. Restart the pool `--read-only`: verify `/sys/block/ublkb*/ro == 1`,
+///    existing data reads back bit-for-bit, and raw writes return `EROFS`.
+#[test]
+#[ignore]
+fn conformance_ublk_read_only_and_bounds_discard_rejection() -> Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::FileExt;
+
+    use ferraid_test::harness::{blockdev_getsz, flush_bufs, read_dev, write_marker};
+
+    const BLKDISCARD: libc::c_ulong = 0x1277;
+
+    let fx = Doc2PoolFixture::create("ublkro", 2, 1, SMALL_DISK_BYTES)?;
+    let guid = fx.find_pool_guid()?;
+
+    let mid_off = 1u64 << 20;
+    let post_off = 2u64 << 20;
+    let m_mid: Vec<u8> = (0..4096usize).map(|i| (i as u8) ^ 0x41).collect();
+    let m_post: Vec<u8> = (0..4096usize).map(|i| (i as u8) ^ 0x72).collect();
+    let m_tail: Vec<u8> = (0..4096usize).map(|i| (i as u8) ^ 0x9C).collect();
+
+    // 1. Live R/W vdev: valid boundary I/O, past-EOF rejection, and BLKDISCARD rejection.
+    let dev_bytes = {
+        let mut w_rw = fx.spawn_serve()?;
+        let st_rw = fx.wait_ready_worker(&guid, &mut w_rw, Duration::from_secs(30))?;
+        ensure!(
+            !st_rw.status.read_only && !st_rw.vdevs.is_empty(),
+            "expected live R/W vdevs, got: {st_rw:?}"
+        );
+        let vdev0 = PathBuf::from(format!("/dev/ublkb{}", st_rw.vdevs[0].dev_id));
+        let dev_bytes = blockdev_getsz(&vdev0)? * 512;
+        ensure!(
+            dev_bytes >= (4 << 20) && dev_bytes.is_multiple_of(4096),
+            "unexpected vdev0 size {dev_bytes} bytes on {}",
+            vdev0.display()
+        );
+        let tail_off = dev_bytes - 4096;
+
+        write_marker(&vdev0, mid_off, &m_mid)?;
+        write_marker(&vdev0, tail_off, &m_tail)?;
+        flush_bufs(&vdev0)?;
+        ensure!(
+            read_dev(&vdev0, mid_off, m_mid.len())? == m_mid,
+            "mid-vdev marker read-back mismatch"
+        );
+        ensure!(
+            read_dev(&vdev0, tail_off, m_tail.len())? == m_tail,
+            "last-block marker read-back mismatch"
+        );
+
+        // Bounds checks right at EOF: read returns 0 bytes; write fails cleanly.
+        let mut oob_buf = [0u8; 4096];
+        let oob_read = fs::File::open(&vdev0)?.read_at(&mut oob_buf, dev_bytes)?;
+        ensure!(
+            oob_read == 0,
+            "read at EOF offset {dev_bytes} on {} must return 0 bytes, got {oob_read}",
+            vdev0.display()
+        );
+        let oob_write = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&vdev0)?
+            .write_all_at(&[0xCCu8; 4096], dev_bytes);
+        ensure!(
+            oob_write.is_err(),
+            "write at EOF offset {dev_bytes} on {} must fail",
+            vdev0.display()
+        );
+
+        // Unsupported BLKDISCARD ioctl must return EINVAL or EOPNOTSUPP without
+        // hanging or crashing the ublk queue or erasing existing data.
+        {
+            let f_rw = OpenOptions::new().read(true).write(true).open(&vdev0)?;
+            let range: [u64; 2] = [mid_off, 64 << 10];
+            let rc = unsafe { libc::ioctl(f_rw.as_raw_fd(), BLKDISCARD as _, range.as_ptr()) };
+            let discard_err = std::io::Error::last_os_error();
+            ensure!(
+                rc == -1
+                    && matches!(
+                        discard_err.raw_os_error(),
+                        Some(libc::EINVAL | libc::EOPNOTSUPP)
+                    ),
+                "BLKDISCARD on {} must fail with EINVAL or EOPNOTSUPP, got rc={rc}, err={discard_err:?}",
+                vdev0.display()
+            );
+        }
+
+        // Queue stays live and healthy after rejected bounds/BLKDISCARD ops.
+        write_marker(&vdev0, post_off, &m_post)?;
+        flush_bufs(&vdev0)?;
+        ensure!(
+            read_dev(&vdev0, mid_off, m_mid.len())? == m_mid,
+            "mid-vdev marker must survive rejected BLKDISCARD"
+        );
+        ensure!(
+            read_dev(&vdev0, post_off, m_post.len())? == m_post,
+            "post-discard write must read back intact"
+        );
+        ensure!(
+            read_dev(&vdev0, tail_off, m_tail.len())? == m_tail,
+            "tail marker must remain intact after rejected BLKDISCARD"
+        );
+        run_verify_zero_mismatches(&fx, &guid)?;
+        stop_pool_cleanly(&fx, &mut w_rw)?;
+        dev_bytes
+    };
+
+    // 2. Restart `--read-only`: verify kernel RO flag, clean read-back, and EROFS on write.
+    {
+        let child = fx
+            .cmd()
+            .args(["serve", &guid, "--read-only", "--run-dir"])
+            .arg(&fx.run_dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("spawn ferraid serve --read-only")?;
+        let mut w_ro = ChildGuard::new(child, format!("ferraid-serve-ro-{}", fx.pool_name));
+        let st_ro = fx.wait_ready_worker(&guid, &mut w_ro, Duration::from_secs(30))?;
+        ensure!(
+            st_ro.status.read_only && !st_ro.vdevs.is_empty(),
+            "expected live --read-only vdevs, got: {st_ro:?}"
+        );
+        let dev_id = st_ro.vdevs[0].dev_id;
+        let vdev0_ro = PathBuf::from(format!("/dev/ublkb{dev_id}"));
+        let ro_sysfs = fs::read_to_string(format!("/sys/block/ublkb{dev_id}/ro"))
+            .with_context(|| format!("read /sys/block/ublkb{dev_id}/ro"))?;
+        ensure!(
+            ro_sysfs.trim() == "1",
+            "expected /sys/block/ublkb{dev_id}/ro == 1, got {:?}",
+            ro_sysfs.trim()
+        );
+
+        let tail_off = dev_bytes - 4096;
+        ensure!(
+            read_dev(&vdev0_ro, mid_off, m_mid.len())? == m_mid
+                && read_dev(&vdev0_ro, post_off, m_post.len())? == m_post
+                && read_dev(&vdev0_ro, tail_off, m_tail.len())? == m_tail,
+            "all pre-written markers must read back intact on --read-only vdev"
+        );
+
+        const BLKROSET: libc::c_ulong = 0x125d;
+
+        let ro_write_err = OpenOptions::new()
+            .write(true)
+            .open(&vdev0_ro)
+            .and_then(|mut f| {
+                f.seek(SeekFrom::Start(mid_off))?;
+                f.write_all(&[0xEEu8; 4096])?;
+                f.sync_all()
+            })
+            .expect_err("raw write to --read-only ublk vdev must fail");
+        ensure!(
+            matches!(ro_write_err.raw_os_error(), Some(libc::EROFS | libc::EPERM)),
+            "expected EROFS or EPERM writing to --read-only vdev {}, got {ro_write_err:?} (errno={:?})",
+            vdev0_ro.display(),
+            ro_write_err.raw_os_error()
+        );
+
+        // Even if root attempts `BLKROSET(0)` to clear the bdev soft-RO flag,
+        // writes must still be rejected (either by kernel GD_READ_ONLY or by
+        // VdQueueHandler::handle_io's userspace -EROFS defense-in-depth).
+        {
+            let f_ro = fs::File::open(&vdev0_ro)?;
+            let zero: libc::c_int = 0;
+            let _ = unsafe { libc::ioctl(f_ro.as_raw_fd(), BLKROSET as _, &zero) };
+            let bypass_attempt =
+                OpenOptions::new()
+                    .write(true)
+                    .open(&vdev0_ro)
+                    .and_then(|mut f| {
+                        f.seek(SeekFrom::Start(mid_off))?;
+                        f.write_all(&[0xEEu8; 4096])?;
+                        f.sync_all()
+                    });
+            ensure!(
+                bypass_attempt.is_err(),
+                "write after BLKROSET(0) on --read-only vdev {} must still fail",
+                vdev0_ro.display()
+            );
+        }
+
+        // Confirm queue remains responsive for reads after rejected write.
+        ensure!(
+            read_dev(&vdev0_ro, mid_off, m_mid.len())? == m_mid,
+            "mid-vdev marker must remain readable and unchanged after EROFS write attempt"
+        );
+        stop_pool_cleanly(&fx, &mut w_ro)?;
+    }
     Ok(())
 }

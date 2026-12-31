@@ -1645,4 +1645,203 @@ mod tests {
             "parity-1 row must show syncing (queued) without 42%:\n{p1_line}"
         );
     }
+
+    #[test]
+    fn empty_sparkline_empty_histogram_and_downsample_max_cover_edge_cases() {
+        // 1. downsample_max: empty, zero width, passthrough, and multi-bucket max pooling.
+        assert_eq!(downsample_max(&[], 10), Vec::<u64>::new());
+        assert_eq!(downsample_max(&[1, 2, 3], 0), Vec::<u64>::new());
+        assert_eq!(downsample_max(&[3, 1, 4], 5), vec![3, 1, 4]);
+        assert_eq!(
+            downsample_max(&[1, 9, 2, 3, 4, 8, 2, 1], 4),
+            vec![9, 3, 8, 2]
+        );
+
+        // 2. Empty sparkline renders absent-value `─` symbols.
+        let mut buf = Buffer::empty(Rect::new(0, 0, 8, 1));
+        render_sparkline_widget(&[], 6, Style::default(), buf.area, &mut buf);
+        let spark: String = (0..8).map(|x| buf[(x, 0)].symbol()).collect();
+        assert!(
+            spark.contains('─'),
+            "empty sparkline must draw absent symbols, got {spark:?}"
+        );
+        // Zero-width / empty area must be a safe no-op.
+        render_sparkline_widget(&[1, 2], 0, Style::default(), buf.area, &mut buf);
+        render_sparkline_widget(&[1, 2], 4, Style::default(), Rect::default(), &mut buf);
+
+        // 3. Empty histogram renders placeholder message.
+        let empty_hist = LatencyHist::default();
+        let backend = TestBackend::new(40, 3);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| render_hist_barchart(&empty_hist, false, f.area(), f.buffer_mut()))
+            .unwrap();
+        let hbuf = term.backend().buffer();
+        let text: String = (0..hbuf.area.width)
+            .map(|x| hbuf[(x, 0)].symbol())
+            .collect();
+        assert!(
+            text.contains("(no samples recorded yet)"),
+            "expected empty histogram placeholder, got {text:?}"
+        );
+    }
+
+    #[test]
+    fn render_dashboard_covers_empty_pools_degraded_ro_op_extras_absent_and_parity_r() {
+        use crate::test_support::sample_status_info;
+        use crate::tui::state::{AppState, PoolSession};
+        use ferraid_core::array::{
+            DataRebuildReport, OpKind, OpUnit, Progress, ScrubReport, VerifyReport,
+        };
+        use ferraid_core::disk_ref::DiskRef;
+        use ferraid_core::meta::{Guid, MemberState};
+        use ferraid_proto::status::{LiveJobSnapshot, OpProgress};
+        use std::path::PathBuf;
+
+        let render_buf = |app: &AppState, w: u16, h: u16| -> String {
+            let backend = TestBackend::new(w, h);
+            let mut term = Terminal::new(backend).unwrap();
+            term.draw(|f| draw(f, app)).unwrap();
+            let buf = term.backend().buffer();
+            let mut s = String::new();
+            for y in 0..buf.area.height {
+                for x in 0..buf.area.width {
+                    s.push_str(buf[(x, y)].symbol());
+                }
+                s.push('\n');
+            }
+            s
+        };
+
+        // 1. Empty pools list.
+        let empty_app = AppState::new(Vec::new(), 0, 1_000);
+        let empty_out = render_buf(&empty_app, 100, 24);
+        assert!(
+            empty_out.contains("no live ferraid pools discovered"),
+            "got:\n{empty_out}"
+        );
+
+        // 2. Degraded + read-only banner + Scrub repaired + Syncing queued behind Rebuild +
+        //    Absent + parity-R + non-zero disk errors + degraded parity intent.
+        let mut info = sample_status_info("tank", Guid([0x55; 16]));
+        info.status.state = ArrayState::Degraded;
+        info.status.read_only = true;
+        info.status.members[0].health = DiskHealth::Absent;
+        info.status.members[0].metrics.read_errors = 3;
+        info.status.members[1].health = DiskHealth::Syncing;
+        info.status.members[1].state = MemberState::Syncing;
+        info.status
+            .intent_degraded_members
+            .push("parity-0".to_string());
+        let mut pr = info.status.members[1].clone();
+        pr.slot = 2;
+        pr.dref = DiskRef::Parity(2);
+        pr.guid = Guid([0x56; 16]);
+        pr.state = MemberState::Ok;
+        pr.health = DiskHealth::Healthy;
+        info.status.members.push(pr);
+
+        info.status.ops.push(OpProgress {
+            boot_id: 1,
+            job_id: 10,
+            snapshot: LiveJobSnapshot::Scrub(ScrubReport {
+                progress: Progress {
+                    kind: OpKind::Scrub,
+                    unit: OpUnit::Bytes,
+                    cursor: 50,
+                    total: 100,
+                    done: false,
+                },
+                clean_bytes: 40,
+                repaired_parity: 7,
+                repaired_bytes: 10,
+                repairs: Default::default(),
+                aborted: false,
+            }),
+            elapsed_ms: 2_000,
+            rate: Default::default(),
+            paused: false,
+            cancellable: true,
+        });
+        info.status.ops.push(OpProgress {
+            boot_id: 1,
+            job_id: 11,
+            snapshot: LiveJobSnapshot::Rebuild(DataRebuildReport {
+                target: DiskRef::Data(0),
+                progress: Progress {
+                    kind: OpKind::Rebuild,
+                    unit: OpUnit::Bytes,
+                    cursor: 10,
+                    total: 100,
+                    done: false,
+                },
+                read_errors: 0,
+            }),
+            elapsed_ms: 1_000,
+            rate: Default::default(),
+            paused: false,
+            cancellable: true,
+        });
+
+        let mut app = AppState::new(
+            vec![PoolSession::new(
+                "tank".into(),
+                Guid([0x55; 16]),
+                PathBuf::from("/tmp/admin.sock"),
+                PathBuf::from("/tmp/mon.sock"),
+            )],
+            0,
+            1_000,
+        );
+        app.apply_status(0, info);
+        app.use_color = true;
+        let out = render_buf(&app, 120, 34);
+        for needle in [
+            "▲ degraded",
+            "[READ-ONLY]",
+            "repaired: 7",
+            "✖ absent",
+            "↻ syncing (queued)",
+            "parity-R",
+            "▲ err",
+        ] {
+            assert!(out.contains(needle), "missing {needle:?} in:\n{out}");
+        }
+
+        // Verify error count cell is styled Red when errs > 0.
+        let backend = TestBackend::new(120, 34);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| draw(f, &app)).unwrap();
+        let buf = term.backend().buffer();
+        let has_red_three = (0..buf.area.height)
+            .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
+            .any(|(x, y)| buf[(x, y)].symbol() == "3" && buf[(x, y)].fg == Color::Red);
+        assert!(has_red_three, "disk error count must be styled Red");
+
+        // 3. Verify op renders `mismatched:`.
+        let mut verify_info = sample_status_info("tank", Guid([0x55; 16]));
+        verify_info.status.ops.push(OpProgress {
+            boot_id: 1,
+            job_id: 12,
+            snapshot: LiveJobSnapshot::Verify(VerifyReport {
+                progress: Progress {
+                    kind: OpKind::Verify,
+                    unit: OpUnit::Bytes,
+                    cursor: 100,
+                    total: 200,
+                    done: false,
+                },
+                clean_bytes: 90,
+                mismatched_bytes: 4096,
+                mismatches: Default::default(),
+                aborted: false,
+            }),
+            elapsed_ms: 1_000,
+            rate: Default::default(),
+            paused: false,
+            cancellable: true,
+        });
+        app.apply_status(0, verify_info);
+        let v_out = render_buf(&app, 120, 34);
+        assert!(v_out.contains("mismatched: 4.0 KiB"), "got:\n{v_out}");
+    }
 }

@@ -1305,4 +1305,185 @@ mod tests {
         assert!(plain.contains("parity-1 [parity] syncing"), "got:\n{plain}");
         assert!(!plain.contains("[STALE"), "got:\n{plain}");
     }
+
+    #[test]
+    fn build_slot_out_of_range_and_slot_error_rendering() {
+        let s0 = build_slot(0, SlotInspectStatus::OutOfRange);
+        let s1 = build_slot(1, SlotInspectStatus::ChecksumMismatch);
+        assert_eq!(s0.slot, "A");
+        assert_eq!(s0.offset_bytes, 0);
+        assert!(matches!(
+            s0.detail,
+            InspectedSlotDetail::OutOfRange { ref error }
+                if error.contains(&format!("{} bytes", PAGE_SIZE))
+        ));
+        assert_eq!(s1.slot, "B");
+        assert_eq!(s1.offset_bytes, CONFIG_SLOT_BYTES);
+
+        let report = InspectConfigOutput {
+            target: "tiny.img".into(),
+            replicas: vec![InspectedReplica {
+                path: "/tmp/tiny.img".into(),
+                source_kind: "partition_or_raw".into(),
+                disk_guid: None,
+                part_uuid: None,
+                slice_offset_bytes: None,
+                slice_len_bytes: None,
+                device_len_bytes: 512,
+                active_slot: None,
+                stale: None,
+                slots: [s0, s1],
+            }],
+            missing_members: Vec::new(),
+        };
+        let plain = format_inspect_config(&report, RenderStyle::PLAIN);
+        assert!(plain.contains("active_slot=none"), "got:\n{plain}");
+        assert!(plain.contains("OUT_OF_RANGE"), "got:\n{plain}");
+        assert!(
+            plain.contains("backing container smaller than"),
+            "got:\n{plain}"
+        );
+        assert!(plain.contains("CHECKSUM_MISMATCH"), "got:\n{plain}");
+        assert!(
+            plain.contains("XXH3-128 SealedFrame checksum mismatch"),
+            "got:\n{plain}"
+        );
+    }
+
+    #[test]
+    fn active_decoded_page_fallback_and_zero_valid_annotate_retired_replicas() {
+        use ferraid_core::meta::{
+            ARRAY_META_FORMAT_VERSION, DEFAULT_IO_ALIGN, IntentPartUuid, MemberMeta, MemberState,
+            PayloadPartUuid, PoolGuid, PoolName,
+        };
+        use ferraid_core::parity::{DataSlot, ParityKind};
+
+        let intent_uuid = IntentPartUuid::try_from(Guid([0x99; 16])).unwrap();
+        let meta = ArrayMeta {
+            format_version: ARRAY_META_FORMAT_VERSION,
+            config_placement: ConfigPlacement::OnDisk,
+            array_guid: PoolGuid::try_from(Guid([0xcd; 16])).unwrap(),
+            array_name: PoolName::new("fallbackpool").unwrap(),
+            region_size: 64 << 10,
+            io_align: DEFAULT_IO_ALIGN,
+            members: vec![
+                MemberMeta::new_data(
+                    PayloadPartUuid::try_from(Guid([0x01; 16])).unwrap(),
+                    DataSlot::new(0).unwrap(),
+                    MemberState::Ok,
+                    16 << 20,
+                    None,
+                ),
+                MemberMeta::new_parity(
+                    PayloadPartUuid::try_from(Guid([0x02; 16])).unwrap(),
+                    ParityKind::P,
+                    MemberState::Ok,
+                    16 << 20,
+                    0,
+                    None,
+                    Some(intent_uuid),
+                ),
+            ],
+        };
+        let p_old = DecodedConfigPage {
+            seqno: 1,
+            epoch: 2,
+            payload_hash: Hash128([0x01; 16]),
+            parent_hash: Hash128::ZERO,
+            meta: meta.clone(),
+        };
+        let p_new = DecodedConfigPage {
+            seqno: 3,
+            epoch: 5,
+            payload_hash: Hash128([0x02; 16]),
+            parent_hash: Hash128([0x01; 16]),
+            meta,
+        };
+
+        // When active_slot is None, active_decoded_page falls back to max (seqno, epoch).
+        let rep = InspectedReplica {
+            path: "/dev/sdz".into(),
+            source_kind: "partition_or_raw".into(),
+            disk_guid: None,
+            part_uuid: Some(Guid([0x55; 16]).to_string()),
+            slice_offset_bytes: None,
+            slice_len_bytes: None,
+            device_len_bytes: CONFIG_MIN_BYTES,
+            active_slot: None,
+            stale: None,
+            slots: [
+                InspectedSlot {
+                    slot: "A",
+                    offset_bytes: 0,
+                    detail: InspectedSlotDetail::Valid(p_old),
+                },
+                InspectedSlot {
+                    slot: "B",
+                    offset_bytes: CONFIG_SLOT_BYTES,
+                    detail: InspectedSlotDetail::Valid(p_new),
+                },
+            ],
+        };
+        let picked = active_decoded_page(&rep).expect("fallback must pick highest valid slot");
+        assert_eq!(picked.seqno, 3);
+        assert_eq!(picked.epoch, 5);
+
+        // Rendering formats has_config=false and intent_part_uuid=... properly.
+        let out_with_meta = InspectConfigOutput {
+            target: "/dev/sdz".into(),
+            replicas: vec![rep],
+            missing_members: Vec::new(),
+        };
+        let text = format_inspect_config(&out_with_meta, RenderStyle::PLAIN);
+        assert!(text.contains("has_config=false"), "got:\n{text}");
+        assert!(
+            text.contains(&format!("intent_part_uuid={intent_uuid}")),
+            "got:\n{text}"
+        );
+
+        // Zero valid pages across all replicas leaves stale annotations untouched.
+        let mut all_invalid = vec![InspectedReplica {
+            path: "/dev/sdy".into(),
+            source_kind: "gpt_meta_partition".into(),
+            disk_guid: None,
+            part_uuid: Some(Guid([0x66; 16]).to_string()),
+            slice_offset_bytes: None,
+            slice_len_bytes: None,
+            device_len_bytes: CONFIG_MIN_BYTES,
+            active_slot: None,
+            stale: None,
+            slots: [
+                build_slot(0, SlotInspectStatus::Blank),
+                build_slot(
+                    1,
+                    SlotInspectStatus::Invalid {
+                        reason: "bad magic".into(),
+                    },
+                ),
+            ],
+        }];
+        annotate_retired_replicas(&mut all_invalid);
+        assert_eq!(all_invalid[0].stale, None);
+
+        // Stale replica with no valid slot renders the no-valid-slot tag.
+        all_invalid[0].stale = Some(ReplicaStaleStatus {
+            reason: "not_in_active_config".into(),
+            replica_seqno: None,
+            active_seqno: 7,
+        });
+        let stale_text = format_inspect_config(
+            &InspectConfigOutput {
+                target: "fallbackpool".into(),
+                replicas: all_invalid,
+                missing_members: Vec::new(),
+            },
+            RenderStyle::PLAIN,
+        );
+        assert!(
+            stale_text.contains("[STALE: no valid slot, not in active seqno=7 config]"),
+            "got:\n{stale_text}"
+        );
+        assert!(stale_text.contains("INVALID"), "got:\n{stale_text}");
+        assert!(stale_text.contains("bad magic"), "got:\n{stale_text}");
+    }
 }

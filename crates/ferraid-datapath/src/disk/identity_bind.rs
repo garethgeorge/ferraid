@@ -475,6 +475,20 @@ mod tests {
             &res_dup.errors[0],
             BindError::DuplicateCandidate { members, .. } if members.len() == 2
         ));
+        let dup_msg = res_dup.errors[0].to_string();
+        assert!(
+            dup_msg.contains("duplicate identity match:")
+                && dup_msg.contains("matches 2 members")
+                && dup_msg.contains("'data-0'")
+                && dup_msg.contains("'data-1'"),
+            "unexpected DuplicateCandidate Display: {dup_msg}"
+        );
+        let amb_msg = res_amb.errors[0].to_string();
+        assert!(
+            amb_msg.contains("ambiguous identity for member 'data-0'")
+                && amb_msg.contains("2 conflicting candidates"),
+            "unexpected AmbiguousMember Display: {amb_msg}"
+        );
 
         // Data member never binds to a FERRAID_PARITY_TYPE_GUID / META / INTENT partition.
         let g2 = Guid::parse("55555555-5555-4555-8555-555555555555").unwrap();

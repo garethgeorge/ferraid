@@ -6517,4 +6517,654 @@ mod tests {
         assert_eq!(fg_core.parity[0].health(), DiskHealth::Failed);
         assert!(!fg_core.parity_sync.is_active());
     }
+
+    #[test]
+    fn degraded_write_rolls_back_or_fails_written_parity_when_healthy_writes_fall_short() {
+        let region = 8192u64;
+        let disk_len = 32 * 1024usize;
+        let params = IntentParams::new([0x42; 16], [0x51; 16], region, disk_len as u64 / region);
+        let ilen = params.device_len_required() as usize;
+        let eio = DevError::Io {
+            errno: 5,
+            transient: false,
+        };
+
+        // 1. `reconstructed_count > 0` (2 missing data disks on P=2):
+        //    P succeeds while Q fails fatally, leaving `wrote_healthy_parity (1) <
+        //    missing_data_count() (2)`. Rollback must restore exact old P bytes
+        //    and pin the region unsettled so surviving parity has zero divergence.
+        let d0 = MemDev::with_align(disk_len, 4096);
+        let d1 = MemDev::with_align(disk_len, 4096);
+        let d2 = MemDev::with_align(disk_len, 4096);
+        let p0 = MemDev::with_align(disk_len, 4096);
+        let p1 = MemDev::with_align(disk_len, 4096);
+        let i0 = smol::block_on(IntentLog::create(MemDev::new(ilen), params.clone())).unwrap();
+        let i1 = smol::block_on(IntentLog::create(MemDev::new(ilen), params.clone())).unwrap();
+
+        let core = ArrayCore::new(
+            ArrayLayout::new(region, 3, 2).unwrap(),
+            DEFAULT_IO_ALIGN,
+            dense_data(vec![d0, d1, d2]),
+            dense_parity(vec![p0.clone(), p1.clone()], vec![i0, i1]),
+        )
+        .unwrap();
+
+        let mut b0 = AlignedBuf::new(4096);
+        b0.as_mut_slice().fill(0x11);
+        let mut b1 = AlignedBuf::new(4096);
+        b1.as_mut_slice().fill(0x22);
+        let mut b2 = AlignedBuf::new(4096);
+        b2.as_mut_slice().fill(0x33);
+        smol::block_on(core.write(0, 0, &b0)).unwrap();
+        smol::block_on(core.write(1, 0, &b1)).unwrap();
+        smol::block_on(core.write(2, 0, &b2)).unwrap();
+        smol::block_on(core.settle()).unwrap();
+
+        let old_p0 = p0.data.borrow()[0..4096].to_vec();
+        core.fail_disk(DiskRef::Data(0));
+        core.fail_disk(DiskRef::Data(1));
+        assert_eq!(core.missing_data_count(), 2);
+
+        // P succeeds, Q fails fatally.
+        p1.set_fail_write(Some(eio));
+        let mut new_b0 = AlignedBuf::new(4096);
+        new_b0.as_mut_slice().fill(0x99);
+        let err = smol::block_on(core.write(0, 0, &new_b0)).unwrap_err();
+        assert!(
+            matches!(err, ArrayError::Dev(DevError::Dead)),
+            "expected Dead when healthy parity writes < missing_data, got {err:?}"
+        );
+        assert_eq!(core.parity[0].health(), DiskHealth::Healthy);
+        assert_eq!(core.parity[1].health(), DiskHealth::Failed);
+        assert_eq!(
+            &p0.data.borrow()[0..4096],
+            old_p0.as_slice(),
+            "rollback must restore old P bytes when Q fails fatally"
+        );
+        // Region 0 is pinned unsettled (cannot be cleared by clear_idle).
+        assert_eq!(smol::block_on(core.clear_idle(10_000, 0)).unwrap(), 0);
+        assert!(core.dirty_region_union().get(0));
+
+        // 2. `reconstructed_count == 0` (1 missing data disk, P is Syncing and
+        //    succeeds while Healthy Q fails fatally): `wrote_healthy_parity (0) <
+        //    missing_data_count() (1)` with no cached old codeword -> must mark
+        //    written Syncing P Failed so no unacked NEW bytes survive on P.
+        let p_sync = MemDev::with_align(disk_len, 4096);
+        let q_healthy = MemDev::with_align(disk_len, 4096);
+        let is0 = smol::block_on(IntentLog::create(MemDev::new(ilen), params.clone())).unwrap();
+        let iq0 = smol::block_on(IntentLog::create(MemDev::new(ilen), params)).unwrap();
+        let core2 = ArrayCore::new(
+            ArrayLayout::new(region, 2, 2).unwrap(),
+            DEFAULT_IO_ALIGN,
+            dense_data(vec![
+                MemDev::with_align(disk_len, 4096),
+                MemDev::with_align(disk_len, 4096),
+            ]),
+            vec![
+                ParityMemberInit::Syncing {
+                    kind: ParityKind::P,
+                    dev: p_sync,
+                    intent: is0,
+                },
+                ParityMemberInit::Healthy {
+                    kind: ParityKind::Q,
+                    dev: q_healthy.clone(),
+                    intent: iq0,
+                },
+            ],
+        )
+        .unwrap();
+
+        smol::block_on(core2.write(0, 0, &b0)).unwrap();
+        core2.fail_disk(DiskRef::Data(0));
+        assert_eq!(core2.missing_data_count(), 1);
+
+        q_healthy.set_fail_write(Some(eio));
+        let err = smol::block_on(core2.write(0, 0, &new_b0)).unwrap_err();
+        assert!(
+            matches!(err, ArrayError::Dev(DevError::Dead)),
+            "expected Dead when only Syncing P wrote and Healthy Q failed, got {err:?}"
+        );
+        assert_eq!(
+            core2.parity[0].health(),
+            DiskHealth::Failed,
+            "written Syncing P must be marked Failed when healthy parity writes fall short"
+        );
+        assert_eq!(core2.parity[1].health(), DiskHealth::Failed);
+    }
+
+    #[test]
+    fn heal_vdev_transient_survivor_error_preserves_target_health() {
+        let region = 8192u64;
+        let disk_len = 32 * 1024usize;
+        let params = IntentParams::new([0x42; 16], [0x51; 16], region, disk_len as u64 / region);
+        let d0 = MemDev::with_align(disk_len, 4096);
+        let d1 = MemDev::with_align(disk_len, 4096);
+        let p0 = MemDev::with_align(disk_len, 4096);
+        let log0 = smol::block_on(IntentLog::create(
+            MemDev::new(params.device_len_required() as usize),
+            params,
+        ))
+        .unwrap();
+        let core = ArrayCore::new(
+            ArrayLayout::new(region, 2, 1).unwrap(),
+            DEFAULT_IO_ALIGN,
+            dense_data(vec![d0.clone(), d1.clone()]),
+            dense_parity(vec![p0], vec![log0]),
+        )
+        .unwrap();
+
+        let mut b0 = AlignedBuf::new(4096);
+        b0.as_mut_slice().fill(0xAA);
+        let mut b1 = AlignedBuf::new(4096);
+        b1.as_mut_slice().fill(0x55);
+        smol::block_on(core.write(0, 0, &b0)).unwrap();
+        smol::block_on(core.write(1, 0, &b1)).unwrap();
+        smol::block_on(core.settle()).unwrap();
+
+        let eio = DevError::Io {
+            errno: 5,
+            transient: false,
+        };
+        let eagain = DevError::Io {
+            errno: 11,
+            transient: true,
+        };
+        d0.fail_read.set(Some(eio));
+        d1.fail_read.set(Some(eagain));
+
+        let mut out = AlignedBuf::new(4096);
+        let err = smol::block_on(core.read(0, 0, &mut out)).unwrap_err();
+        assert!(
+            matches!(err, ArrayError::Dev(e) if e == eagain),
+            "expected transient survivor error, got {err:?}"
+        );
+        assert_eq!(
+            core.data[0].health(),
+            DiskHealth::Healthy,
+            "transient survivor read error during self-heal must leave target Healthy"
+        );
+        assert_eq!(core.data[1].health(), DiskHealth::Healthy);
+
+        // Once the transient survivor error clears, retry reconstructs the exact bytes.
+        d1.fail_read.set(None);
+        smol::block_on(core.read(0, 0, &mut out)).unwrap();
+        assert_eq!(out.as_slice(), &[0xAA; 4096]);
+    }
+
+    #[test]
+    fn write_handles_data_lease_invalidation_mid_parity_read() {
+        // 1. Data lease invalidated mid-parity-read while healthy parity still covers
+        //    missing data: seamlessly fails over to degraded_write_locked.
+        let (core1, _data_devs1, parity_devs1) = make_gated_array(2, 1);
+        smol::block_on(core1.settle()).unwrap();
+
+        let mut w = AlignedBuf::new(4096);
+        w.as_mut_slice().fill(0xCD);
+        parity_devs1[0].gate_reads.set(true);
+        let mut w_fut1 = Box::pin(core1.write(0, 0, &w));
+        assert!(poll_once(w_fut1.as_mut()).is_pending());
+
+        core1.fail_disk(DiskRef::Data(0));
+        parity_devs1[0].gate_reads.set(false);
+        smol::block_on(w_fut1).unwrap();
+
+        let mut r = AlignedBuf::new(4096);
+        smol::block_on(core1.read(0, 0, &mut r)).unwrap();
+        assert_eq!(r.as_slice(), &[0xCD; 4096]);
+
+        // 2. Data lease invalidated mid-parity-read AND parity also lost before
+        //    parity read returns: cannot cover missing data -> returns Dead.
+        let (core2, _data_devs2, parity_devs2) = make_gated_array(2, 1);
+        smol::block_on(core2.settle()).unwrap();
+
+        parity_devs2[0].gate_reads.set(true);
+        let mut w_fut2 = Box::pin(core2.write(0, 0, &w));
+        assert!(poll_once(w_fut2.as_mut()).is_pending());
+
+        core2.fail_disk(DiskRef::Data(0));
+        core2.fail_disk(DiskRef::Parity(0));
+        parity_devs2[0].gate_reads.set(false);
+        let err = smol::block_on(w_fut2).unwrap_err();
+        assert!(
+            matches!(err, ArrayError::Dev(DevError::Dead)),
+            "expected Dead when data lease invalidates without parity cover, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn degraded_read_after_concurrent_rebuild_promotion_handles_fatal_and_transient_reads() {
+        let disk_len = 32 * 1024usize;
+        let eio = DevError::Io {
+            errno: 5,
+            transient: false,
+        };
+        let eagain = DevError::Io {
+            errno: 11,
+            transient: true,
+        };
+
+        let mut expected = AlignedBuf::new(4096);
+        expected.as_mut_slice().fill(0x7A);
+
+        // 1. Fatal read on promoted spare with valid lease enters heal_vdev_locked
+        //    and returns reconstructed bytes.
+        let (core1, _, _) = make_gated_array(2, 1);
+        smol::block_on(core1.write(0, 0, &expected)).unwrap();
+        smol::block_on(core1.settle()).unwrap();
+        core1.fail_disk(DiskRef::Data(0));
+        let sp1 = GatedDev::new(disk_len);
+        core1
+            .replace_data_disk_at_cursor(0, sp1.clone(), disk_len as u64)
+            .unwrap();
+
+        let lock1 = smol::block_on(core1.locks.lock(0..1));
+        let mut out1 = AlignedBuf::new(4096);
+        let mut r_fut1 = Box::pin(core1.read(0, 0, &mut out1));
+        assert!(poll_once(r_fut1.as_mut()).is_pending());
+
+        // Promote Rebuilding -> Healthy while reader is parked on stripe lock.
+        let rep1 = smol::block_on(core1.data_rebuild_step(0)).unwrap();
+        assert!(rep1.progress.done);
+        assert_eq!(core1.data[0].health(), DiskHealth::Healthy);
+        sp1.inner.fail_read.set(Some(eio));
+        drop(lock1);
+
+        smol::block_on(r_fut1).unwrap();
+        assert_eq!(out1.as_slice(), expected.as_slice());
+
+        // 2. Fatal read on promoted spare whose lease is invalidated mid-read
+        //    falls through to degraded reconstruction and returns reconstructed bytes.
+        let (core2, _, _) = make_gated_array(2, 1);
+        smol::block_on(core2.write(0, 0, &expected)).unwrap();
+        smol::block_on(core2.settle()).unwrap();
+        core2.fail_disk(DiskRef::Data(0));
+        let sp2 = GatedDev::new(disk_len);
+        core2
+            .replace_data_disk_at_cursor(0, sp2.clone(), disk_len as u64)
+            .unwrap();
+
+        let lock2 = smol::block_on(core2.locks.lock(0..1));
+        let mut out2 = AlignedBuf::new(4096);
+        let mut r_fut2 = Box::pin(core2.read(0, 0, &mut out2));
+        assert!(poll_once(r_fut2.as_mut()).is_pending());
+
+        let rep2 = smol::block_on(core2.data_rebuild_step(0)).unwrap();
+        assert!(rep2.progress.done);
+        sp2.gate_reads.set(true);
+        drop(lock2);
+        // Reader acquires Healthy lease and parks inside lease.read_no_fail().
+        assert!(poll_once(r_fut2.as_mut()).is_pending());
+
+        // Invalidate the lease while read_no_fail is parked, then fail the read fatally.
+        core2.fail_disk(DiskRef::Data(0));
+        sp2.inner.fail_read.set(Some(eio));
+        sp2.gate_reads.set(false);
+        smol::block_on(r_fut2).unwrap();
+        assert_eq!(out2.as_slice(), expected.as_slice());
+
+        // 3. Transient read error on promoted spare propagates and keeps disk Healthy.
+        let (core3, _, _) = make_gated_array(2, 1);
+        smol::block_on(core3.write(0, 0, &expected)).unwrap();
+        smol::block_on(core3.settle()).unwrap();
+        core3.fail_disk(DiskRef::Data(0));
+        let sp3 = GatedDev::new(disk_len);
+        core3
+            .replace_data_disk_at_cursor(0, sp3.clone(), disk_len as u64)
+            .unwrap();
+
+        let lock3 = smol::block_on(core3.locks.lock(0..1));
+        let mut out3 = AlignedBuf::new(4096);
+        let mut r_fut3 = Box::pin(core3.read(0, 0, &mut out3));
+        assert!(poll_once(r_fut3.as_mut()).is_pending());
+
+        let rep3 = smol::block_on(core3.data_rebuild_step(0)).unwrap();
+        assert!(rep3.progress.done);
+        sp3.inner.fail_read.set(Some(eagain));
+        drop(lock3);
+
+        let err = smol::block_on(r_fut3).unwrap_err();
+        assert!(
+            matches!(err, ArrayError::Dev(e) if e == eagain),
+            "expected transient read error on promoted spare, got {err:?}"
+        );
+        assert_eq!(core3.data[0].health(), DiskHealth::Healthy);
+    }
+
+    #[test]
+    fn array_core_new_and_validate_replacement_dev_reject_invalid_geometry() {
+        struct FakeGeomDev {
+            len: u64,
+            align: u32,
+        }
+        impl BlockDev for FakeGeomDev {
+            fn len_bytes(&self) -> u64 {
+                self.len
+            }
+            fn io_align(&self) -> u32 {
+                self.align
+            }
+            async fn read_at(&self, _off: u64, _buf: &mut AlignedBuf) -> DevResult<()> {
+                Ok(())
+            }
+            async fn write_at(&self, _off: u64, _buf: &AlignedBuf) -> DevResult<()> {
+                Ok(())
+            }
+            async fn flush(&self) -> DevResult<()> {
+                Ok(())
+            }
+        }
+
+        let region = 8192u64;
+        let len = 16384u64;
+        let layout = ArrayLayout::new(region, 2, 1).unwrap();
+        let make_log = |rsize: u64, rcount: u64| {
+            let p = IntentParams::new([0x42; 16], [0x51; 16], rsize, rcount);
+            let idev = MemDev::with_align(p.device_len_required() as usize, 4096);
+            smol::block_on(IntentLog::create(idev, p)).unwrap()
+        };
+        let healthy_data = |l: u64, a: u32| -> Vec<DataMemberInit<MemDev>> {
+            vec![
+                DataMemberInit::Healthy {
+                    slot: DataSlot::new(0).unwrap(),
+                    dev: MemDev::with_align(l as usize, a),
+                },
+                DataMemberInit::Healthy {
+                    slot: DataSlot::new(1).unwrap(),
+                    dev: MemDev::with_align(l as usize, a),
+                },
+            ]
+        };
+        let healthy_parity = |l: u64, a: u32, log: IntentLog<MemDev>| {
+            vec![ParityMemberInit::Healthy {
+                kind: ParityKind::P,
+                dev: MemDev::with_align(l as usize, a),
+                intent: log,
+            }]
+        };
+
+        // 1. Wrong data count / wrong parity count.
+        assert!(matches!(
+            ArrayCore::new(
+                layout,
+                4096,
+                vec![DataMemberInit::Healthy {
+                    slot: DataSlot::new(0).unwrap(),
+                    dev: MemDev::with_align(len as usize, 4096),
+                }],
+                healthy_parity(len, 4096, make_log(region, 2)),
+            ),
+            Err(ArrayError::Geometry("data device count != layout"))
+        ));
+        assert!(matches!(
+            ArrayCore::<MemDev>::new(layout, 4096, healthy_data(len, 4096), vec![]),
+            Err(ArrayError::Geometry("parity device count != layout"))
+        ));
+
+        // 2. Unsupported array io_align (non-power-of-two, < MIN, > MAX, > region_size).
+        for bad_align in [3000u32, MIN_IO_ALIGN / 2, MAX_IO_ALIGN * 2, 16384] {
+            assert!(
+                matches!(
+                    ArrayCore::new(
+                        layout,
+                        bad_align,
+                        healthy_data(len, 4096),
+                        healthy_parity(len, 4096, make_log(region, 2)),
+                    ),
+                    Err(ArrayError::Geometry("unsupported array io_align"))
+                ),
+                "bad_align={bad_align} must be rejected"
+            );
+        }
+
+        // 3. Invalid member io_align (non-power-of-two, < MIN, > array io_align).
+        for bad_m_align in [3000u32, MIN_IO_ALIGN / 2, 8192] {
+            assert!(
+                matches!(
+                    ArrayCore::new(
+                        layout,
+                        4096,
+                        vec![
+                            DataMemberInit::Failed {
+                                slot: DataSlot::new(0).unwrap(),
+                                len_bytes: len,
+                                io_align: bad_m_align,
+                            },
+                            DataMemberInit::Healthy {
+                                slot: DataSlot::new(1).unwrap(),
+                                dev: MemDev::with_align(len as usize, 4096),
+                            },
+                        ],
+                        healthy_parity(len, 4096, make_log(region, 2)),
+                    ),
+                    Err(ArrayError::Geometry(
+                        "member io_align invalid or exceeds array io_align"
+                    ))
+                ),
+                "bad_m_align={bad_m_align} must be rejected"
+            );
+        }
+
+        // 4. Zero member length and unaligned member length (failed vs live).
+        for bad_len in [0u64, 100u64] {
+            assert!(matches!(
+                ArrayCore::new(
+                    layout,
+                    4096,
+                    vec![
+                        DataMemberInit::Failed {
+                            slot: DataSlot::new(0).unwrap(),
+                            len_bytes: bad_len,
+                            io_align: 4096,
+                        },
+                        DataMemberInit::Healthy {
+                            slot: DataSlot::new(1).unwrap(),
+                            dev: MemDev::with_align(len as usize, 4096),
+                        },
+                    ],
+                    healthy_parity(len, 4096, make_log(region, 2)),
+                ),
+                Err(ArrayError::Geometry(
+                    "member length is zero or not aligned to member io_align"
+                ))
+            ));
+        }
+        assert!(matches!(
+            ArrayCore::new(
+                layout,
+                4096,
+                vec![
+                    DataMemberInit::Healthy {
+                        slot: DataSlot::new(0).unwrap(),
+                        dev: FakeGeomDev {
+                            len: 4096 + 512,
+                            align: 4096,
+                        },
+                    },
+                    DataMemberInit::Healthy {
+                        slot: DataSlot::new(1).unwrap(),
+                        dev: FakeGeomDev { len, align: 4096 },
+                    },
+                ],
+                vec![ParityMemberInit::Absent {
+                    kind: ParityKind::P,
+                    len_bytes: len,
+                    io_align: 4096,
+                }],
+            ),
+            Err(ArrayError::Geometry(
+                "member length is zero or not aligned to member io_align"
+            ))
+        ));
+
+        // 5. Parity smaller than aligned max data length.
+        assert!(matches!(
+            ArrayCore::new(
+                layout,
+                4096,
+                healthy_data(len, 4096),
+                healthy_parity(len - 4096, 4096, make_log(region, 2)),
+            ),
+            Err(ArrayError::Geometry(
+                "parity device smaller than aligned max data length"
+            ))
+        ));
+
+        // 6. Intent log region size mismatch and insufficient region count.
+        assert!(matches!(
+            ArrayCore::new(
+                layout,
+                4096,
+                healthy_data(len, 4096),
+                healthy_parity(len, 4096, make_log(4096, 4)),
+            ),
+            Err(ArrayError::Geometry("intent log region size != layout"))
+        ));
+        assert!(matches!(
+            ArrayCore::new(
+                layout,
+                4096,
+                healthy_data(len, 4096),
+                healthy_parity(len, 4096, make_log(region, 1)),
+            ),
+            Err(ArrayError::Geometry("intent log covers too few regions"))
+        ));
+
+        // 7. validate_replacement_dev rejections via replace_data_disk_at_cursor.
+        let fake_core = ArrayCore::new(
+            layout,
+            4096,
+            vec![
+                DataMemberInit::Failed {
+                    slot: DataSlot::new(0).unwrap(),
+                    len_bytes: len,
+                    io_align: 4096,
+                },
+                DataMemberInit::Healthy {
+                    slot: DataSlot::new(1).unwrap(),
+                    dev: FakeGeomDev { len, align: 4096 },
+                },
+            ],
+            vec![ParityMemberInit::Absent {
+                kind: ParityKind::P,
+                len_bytes: len,
+                io_align: 4096,
+            }],
+        )
+        .unwrap();
+
+        for bad_align in [3000u32, MIN_IO_ALIGN / 2, 8192] {
+            assert!(
+                matches!(
+                    fake_core.replace_data_disk_at_cursor(
+                        0,
+                        FakeGeomDev {
+                            len,
+                            align: bad_align,
+                        },
+                        0,
+                    ),
+                    Err(ArrayError::Geometry(
+                        "replacement device io_align exceeds array io_align"
+                    ))
+                ),
+                "replacement bad_align={bad_align} must be rejected"
+            );
+        }
+        assert!(matches!(
+            fake_core.replace_data_disk_at_cursor(
+                0,
+                FakeGeomDev {
+                    len: len + 512,
+                    align: 4096,
+                },
+                0,
+            ),
+            Err(ArrayError::Geometry(
+                "replacement device length is not aligned to its io_align"
+            ))
+        ));
+        assert!(matches!(
+            fake_core.replace_data_disk_at_cursor(
+                0,
+                FakeGeomDev {
+                    len: len - 4096,
+                    align: 4096,
+                },
+                0,
+            ),
+            Err(ArrayError::Geometry("replacement device too small"))
+        ));
+    }
+
+    #[test]
+    fn disk_health_names_and_intent_degraded_count() {
+        assert_eq!(DiskHealth::Healthy.name(), "healthy");
+        assert_eq!(DiskHealth::Failed.name(), "failed");
+        assert_eq!(DiskHealth::Absent.name(), "absent");
+        assert_eq!(DiskHealth::Rebuilding.name(), "rebuilding");
+        assert_eq!(DiskHealth::Syncing.name(), "syncing");
+        assert_eq!(DiskHealth::Clearing.name(), "clearing");
+        assert_eq!(DiskHealth::ClearingFailed.name(), "clearing_failed");
+
+        let region = 8192u64;
+        let disk_len = 32 * 1024usize;
+        let params = IntentParams::new([0x42; 16], [0x51; 16], region, disk_len as u64 / region);
+        let ilen = params.device_len_required() as usize;
+        let i0_dev = MemDev::with_align(ilen, 4096);
+        let i1_dev = MemDev::with_align(ilen, 4096);
+        let i0 = smol::block_on(IntentLog::create(i0_dev.clone(), params.clone())).unwrap();
+        let i1 = smol::block_on(IntentLog::create(i1_dev.clone(), params.clone())).unwrap();
+
+        let core = ArrayCore::new(
+            ArrayLayout::new(region, 2, 2).unwrap(),
+            DEFAULT_IO_ALIGN,
+            dense_data(vec![
+                MemDev::with_align(disk_len, 4096),
+                MemDev::with_align(disk_len, 4096),
+            ]),
+            dense_parity(
+                vec![
+                    MemDev::with_align(disk_len, 4096),
+                    MemDev::with_align(disk_len, 4096),
+                ],
+                vec![i0, i1],
+            ),
+        )
+        .unwrap();
+
+        core.set_parity_intent_location(
+            0,
+            IntentLocation::External,
+            ExternalIntentErrorPolicy::DegradeIntent,
+        );
+        core.set_parity_intent_location(
+            1,
+            IntentLocation::External,
+            ExternalIntentErrorPolicy::DegradeIntent,
+        );
+        assert_eq!(core.intent_degraded_count(), 0);
+
+        let eio = DevError::Io {
+            errno: 5,
+            transient: false,
+        };
+        let mut w = AlignedBuf::new(4096);
+        w.as_mut_slice().fill(0x42);
+
+        i0_dev.set_fail_write(Some(eio));
+        smol::block_on(core.write(0, 0, &w)).unwrap();
+        assert_eq!(core.intent_degraded_count(), 1);
+
+        i1_dev.set_fail_write(Some(eio));
+        smol::block_on(core.write(0, region, &w)).unwrap();
+        assert_eq!(core.intent_degraded_count(), 2);
+
+        // Replacing parity 0 clears its intent_degraded latch, dropping count to 1.
+        core.fail_disk(DiskRef::Parity(0));
+        let fresh_log = smol::block_on(IntentLog::create(MemDev::new(ilen), params)).unwrap();
+        core.replace_parity_disk(0, MemDev::with_align(disk_len, 4096), fresh_log)
+            .unwrap();
+        assert_eq!(core.intent_degraded_count(), 1);
+    }
 }

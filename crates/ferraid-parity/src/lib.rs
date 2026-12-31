@@ -421,3 +421,146 @@ impl fmt::Display for ParityError {
 }
 
 impl std::error::Error for ParityError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shard_identifier_helpers_and_conversions() {
+        let slot = DataSlot::new(7).unwrap();
+        assert_eq!(slot.get(), 7);
+        assert_eq!(DataSlot::try_from(7), Ok(slot));
+        assert_eq!(u8::from(slot), 7);
+        assert_eq!(slot.to_string(), "data[7]");
+        assert_eq!(
+            DataSlot::try_from(255),
+            Err(ParityError::InvalidDataSlot { slot: 255 })
+        );
+
+        assert_eq!(
+            ParityKind::ALL,
+            [ParityKind::P, ParityKind::Q, ParityKind::R]
+        );
+        for (raw, kind, name) in [
+            (0u8, ParityKind::P, "P"),
+            (1u8, ParityKind::Q, "Q"),
+            (2u8, ParityKind::R, "R"),
+        ] {
+            assert_eq!(ParityKind::from_u8(raw), Some(kind));
+            assert_eq!(ParityKind::try_from(raw), Ok(kind));
+            assert_eq!(u8::from(kind), raw);
+            assert_eq!(kind.name(), name);
+            assert_eq!(kind.to_string(), name);
+        }
+        assert_eq!(ParityKind::from_u8(3), None);
+        assert_eq!(
+            ParityKind::try_from(3),
+            Err(ParityError::InvalidParitySlot { slot: 3 })
+        );
+
+        let d_id = ShardId::from(slot);
+        let p_id = ShardId::from(ParityKind::Q);
+        assert_eq!(d_id, ShardId::Data(slot));
+        assert_eq!(p_id, ShardId::Parity(ParityKind::Q));
+        assert_eq!(d_id.to_string(), "data[7]");
+        assert_eq!(p_id.to_string(), "parity[Q]");
+
+        let mut buf = [0u8; 4];
+        let ds = DataShard::new(slot, &buf);
+        let ps = ParityShard::new(ParityKind::P, &buf);
+        let sd = Shard::data(slot, &buf);
+        let sp = Shard::parity(ParityKind::R, &buf);
+        let sn = Shard::new(d_id, &buf);
+        assert_eq!(
+            (ds.slot, ps.kind, sd.id, sp.id, sn.id),
+            (
+                slot,
+                ParityKind::P,
+                d_id,
+                ShardId::Parity(ParityKind::R),
+                d_id
+            )
+        );
+        let psm = ParityShardMut::new(ParityKind::Q, &mut buf);
+        assert_eq!(psm.kind, ParityKind::Q);
+        let sm_d = ShardMut::data(slot, &mut buf);
+        assert_eq!(sm_d.id, d_id);
+        let sm_p = ShardMut::parity(ParityKind::R, &mut buf);
+        assert_eq!(sm_p.id, ShardId::Parity(ParityKind::R));
+        let sm_n = ShardMut::new(p_id, &mut buf);
+        assert_eq!(sm_n.id, p_id);
+    }
+
+    #[test]
+    fn parity_error_display_covers_all_variants() {
+        let slot = DataSlot::new(2).unwrap();
+        let id = ShardId::Data(slot);
+        let cases = [
+            (
+                ParityError::NoDataDisks,
+                "parity code needs at least one data shard",
+            ),
+            (
+                ParityError::NoParityDisks,
+                "parity code needs at least one parity shard",
+            ),
+            (
+                ParityError::UnsupportedShardCount {
+                    num_data: 300,
+                    num_parity: 4,
+                },
+                "unsupported shard count: 300 data + 4 parity",
+            ),
+            (
+                ParityError::InvalidDataSlot { slot: 255 },
+                "invalid data slot 255 (must be <= 254)",
+            ),
+            (
+                ParityError::InvalidParitySlot { slot: 9 },
+                "invalid parity slot 9 (must be <= 2)",
+            ),
+            (
+                ParityError::DuplicateDataSlot { slot },
+                "duplicate data slot data[2]",
+            ),
+            (
+                ParityError::DuplicateParityKind {
+                    kind: ParityKind::Q,
+                },
+                "duplicate parity kind Q",
+            ),
+            (ParityError::UnknownShard { id }, "unknown shard data[2]"),
+            (
+                ParityError::DuplicateShard { id },
+                "duplicate shard data[2]",
+            ),
+            (
+                ParityError::IncompleteShardSet,
+                "supplied shards do not cover configured topology",
+            ),
+            (
+                ParityError::InvalidShardLen { len: 0 },
+                "invalid shard length 0 (must be non-zero)",
+            ),
+            (
+                ParityError::MismatchedShardLen {
+                    expected: 16,
+                    got: 8,
+                },
+                "mismatched shard length: expected 16, got 8",
+            ),
+            (
+                ParityError::TooManyErasures {
+                    num_parity: 2,
+                    missing: 3,
+                },
+                "too many erasures: 3 missing exceeds tolerance 2",
+            ),
+            (ParityError::Internal("boom"), "internal parity error: boom"),
+        ];
+        for (err, expected) in cases {
+            assert_eq!(err.to_string(), expected);
+        }
+    }
+}

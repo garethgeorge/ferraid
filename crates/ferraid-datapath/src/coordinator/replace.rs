@@ -54,7 +54,8 @@ use crate::disk::device::{ExclusiveBacking, ReadWrite, open_exclusive_backing};
 use crate::disk::fs_atomic::{CreatedPathsGuard, remove_file_synced};
 use crate::disk::host_config::pool_intent_path;
 use crate::disk::intent_resolve::{
-    SpareIntentResolution, resolve_on_held_spare_or_partuuid, verify_intent_header_owner,
+    ResolvedIntentTarget, SpareIntentResolution, resolve_on_held_spare_or_partuuid,
+    verify_intent_header_owner,
 };
 use crate::disk::member_format::{
     PreparedSpareLayout, SparePrepSpec, ensure_external_intent_file, intent_params_with_epoch,
@@ -391,31 +392,13 @@ impl ReplaceJob {
                             Ok(Some(FoundPart::SameSpareSlice { off, len }))
                         }
                         Some(SpareIntentResolution::ExternalPath(target)) => {
-                            let backing = open_exclusive_backing::<ReadWrite>(&target.path)
-                                .map_err(|e| format!("open {}: {e:#}", target.path.display()))?;
-                            if backing.key() != target.key {
-                                return Err(format!(
-                                    "intent partition {} device identity changed before claim \
-                                     (expected {}, opened {})",
-                                    target.path.display(),
-                                    target.key,
-                                    backing.key()
-                                ));
-                            }
-                            verify_intent_header_owner(
-                                backing.as_file(),
-                                u64::from(backing.logical_bs()),
-                                0,
-                                backing.len_bytes(),
+                            let (backing, loc) = claim_external_intent_target(
+                                &target,
                                 array_guid,
                                 spare_part_uuid,
                                 &member_label,
-                            )
-                            .map_err(|e| format!("{e:#}"))?;
-                            Ok(Some(FoundPart::ExternalDev {
-                                backing,
-                                loc: target.location,
-                            }))
+                            )?;
+                            Ok(Some(FoundPart::ExternalDev { backing, loc }))
                         }
                         None => Ok(None),
                     }
@@ -1178,6 +1161,36 @@ impl ReplaceJob {
         state.finish_job(job_slot, completed);
         state.maybe_start_next_pending_boot_job();
     }
+}
+
+pub(super) fn claim_external_intent_target(
+    target: &ResolvedIntentTarget,
+    array_guid: Guid,
+    spare_part_uuid: PayloadPartUuid,
+    member_label: &str,
+) -> Result<(ExclusiveBacking<ReadWrite>, IntentLocation), String> {
+    let backing = open_exclusive_backing::<ReadWrite>(&target.path)
+        .map_err(|e| format!("open {}: {e:#}", target.path.display()))?;
+    if backing.key() != target.key {
+        return Err(format!(
+            "intent partition {} device identity changed before claim \
+             (expected {}, opened {})",
+            target.path.display(),
+            target.key,
+            backing.key()
+        ));
+    }
+    verify_intent_header_owner(
+        backing.as_file(),
+        u64::from(backing.logical_bs()),
+        0,
+        backing.len_bytes(),
+        array_guid,
+        spare_part_uuid,
+        member_label,
+    )
+    .map_err(|e| format!("{e:#}"))?;
+    Ok((backing, target.location))
 }
 
 async fn cleanup_rebuild_artifacts(
@@ -3556,6 +3569,321 @@ mod tests {
             "expected InvalidRequest explaining newly added parity sync, got {err:?}"
         );
         state.jobs.sync_parity.abort();
+        reactor.cancel_and_drain();
+    }
+
+    #[test]
+    fn claim_external_intent_target_verifies_identity_and_owner() {
+        use crate::disk::device::DeviceKey;
+        use crate::disk::intent_resolve::ResolvedIntentTarget;
+
+        let dir = tempdir();
+        let intent_path = dir.path().join("ext_intent.img");
+        let array_guid = generate_guid().unwrap();
+        let spare_pu = PayloadPartUuid::try_from(generate_guid().unwrap()).unwrap();
+        let wrong_guid = generate_guid().unwrap();
+
+        let params = intent_params_with_epoch(
+            *array_guid.as_bytes(),
+            *spare_pu.as_bytes(),
+            64 << 10,
+            1 << 20,
+            0,
+        );
+        format_host_intent_file(&intent_path, &params).unwrap();
+
+        let real_key = {
+            let b = open_exclusive_backing::<ReadWrite>(&intent_path).unwrap();
+            b.key()
+        };
+
+        // 1. Happy path: matching DeviceKey and matching header owner succeeds.
+        let good_target = ResolvedIntentTarget {
+            path: intent_path.clone(),
+            key: real_key,
+            slice_off: 0,
+            slice_len: None,
+            location: IntentLocation::External,
+            is_block: false,
+            dev_num: (0, 0),
+            parent_dev_num: None,
+        };
+        let (claimed, loc) =
+            claim_external_intent_target(&good_target, array_guid, spare_pu, "parity-0").unwrap();
+        assert_eq!(loc, IntentLocation::External);
+        assert_eq!(claimed.key(), real_key);
+        drop(claimed);
+
+        // 2. Device identity drift (`backing.key() != target.key`) is refused.
+        let drifted_key = match real_key {
+            DeviceKey::File(dev, ino) => DeviceKey::File(dev.wrapping_add(1), ino.wrapping_add(1)),
+            DeviceKey::Block(maj, min) => {
+                DeviceKey::Block(maj.wrapping_add(1), min.wrapping_add(1))
+            }
+        };
+        let drifted_target = ResolvedIntentTarget {
+            key: drifted_key,
+            ..good_target.clone()
+        };
+        let drift_err =
+            claim_external_intent_target(&drifted_target, array_guid, spare_pu, "parity-0")
+                .err()
+                .expect("drifted device key must fail");
+        assert!(
+            drift_err.contains("device identity changed before claim"),
+            "unexpected drift error: {drift_err}"
+        );
+
+        // 3. Header owner mismatch is refused.
+        let owner_err =
+            claim_external_intent_target(&good_target, wrong_guid, spare_pu, "parity-0")
+                .err()
+                .expect("mismatched array_guid must fail");
+        assert!(
+            !owner_err.is_empty(),
+            "owner mismatch must return a descriptive error"
+        );
+    }
+
+    #[test]
+    fn replace_drive_rebuild_retries_failed_periodic_and_pause_checkpoints_and_preserves_resume_clear()
+     {
+        use crate::coordinator::jobs::TestRebuildGate;
+        use crate::disk::checkpoints::read_checkpoints;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let fx = create_gpt_fixture_sized("rep_cad_err", "reppool", 8 << 20, 64 << 10);
+        let mut opts = StartOptions::for_pool("reppool");
+        opts.host_config_dir = Some(fx.pools_dir.clone());
+        opts.scan = crate::disk::probe::ScanConfig::only_dir(fx._dir.path());
+        opts.rebuild_checkpoint_bytes = Some(64 << 10);
+        let gate1 = TestRebuildGate::new_with_steps(1);
+        opts.test_rebuild_gate = Some(gate1.clone());
+
+        let mut doorbell_buf = Box::new(0u64);
+        let reactor = UringReactor::new(64).unwrap();
+        let exe = Rc::new(smol::LocalExecutor::new());
+        let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+        let boot = crate::coordinator::boot::assemble_core(
+            &opts,
+            &reactor,
+            &exe,
+            &channel,
+            &mut doorbell_buf,
+        )
+        .unwrap();
+        let n_parity = boot.info.meta.members_of(MemberRole::Parity).count();
+        let region_size = boot.core.layout().region_size();
+        let boot_host_path = boot.config.host_path();
+        let placeholder_metadata = crate::coordinator::config::compute_metadata_status(
+            boot.info.meta.config_placement,
+            boot.config.disk_replica_count(),
+            boot_host_path.as_deref(),
+            &boot.boot_ctx.intent_log_dir,
+        );
+        let peek = crate::coordinator::peek::PeekHandle::new(
+            crate::coordinator::peek::CoreSnapshot::placeholder(
+                boot.boot_ctx.boot_id,
+                boot.boot_ctx.started_at,
+                &boot.info.meta,
+                boot.info.seqno,
+                boot.core.stats(),
+                region_size,
+                boot.boot_ctx.parity_cover,
+                placeholder_metadata,
+                boot.boot_ctx.read_only,
+            ),
+        );
+        let transitions = crate::coordinator::peek::TransitionTracker::new(
+            ferraid_proto::status::ArrayState::Healthy,
+            boot.core.failed_disk_count(),
+            n_parity,
+        );
+        let jobs = crate::coordinator::jobs::JobRegistry::new(boot.boot_ctx.boot_id, region_size);
+        jobs.rebuild
+            .set_test_step_gate(Some((gate1.clone(), channel.doorbell())));
+        jobs.recovery.abort();
+        let state = Rc::new(CoordState {
+            core: boot.core,
+            exe: Rc::clone(&exe),
+            reactor: reactor.clone(),
+            doorbell: channel.doorbell(),
+            inflight: Rc::new(Cell::new(0usize)),
+            config: boot.config,
+            members: RefCell::new(boot.members),
+            jobs,
+            transitions,
+            boot: boot.boot_ctx,
+            peek,
+            dev_telemetry: boot.dev_telemetry,
+            shutdown_flag: Rc::new(Cell::new(false)),
+            attached_vdevs: RefCell::new(Vec::new()),
+            user_recovery_unavailable: Cell::new(false),
+            ublk_json_path: RefCell::new(None),
+            late_attach_tx: Arc::new(DoorbellChannel::new_nonblock().unwrap()),
+            telemetry_sampler: RefCell::new(ferraid_proto::telemetry::TelemetrySampler::new()),
+            rebuild_target: RefCell::new(None),
+            pending_clear_data: RefCell::new(Vec::new()),
+            pending_sync_parity: RefCell::new(Vec::new()),
+            last_sweep: RefCell::new(None),
+        });
+
+        state.core.fail_disk(DiskRef::Data(0));
+        let (doc, _) = state.config.current();
+        let old_d0 = doc.members_of(MemberRole::Data).next().unwrap().clone();
+        let spare_path = fx._dir.path().join("d0_cadence_spare.img");
+        let spare_len = state.boot.vdevs[0].size_bytes;
+        make_sparse(&spare_path, spare_len);
+        let spare_dev = UringDev::from_exclusive(
+            open_exclusive_backing::<ReadWrite>(&spare_path).unwrap(),
+            reactor.clone(),
+        );
+
+        assert!(state.claim_replace_slot(MemberRole::Data).is_ok());
+        let new_pu = PayloadPartUuid::try_from(generate_guid().unwrap()).unwrap();
+        let job = Rc::new(
+            ReplaceJob::new(
+                Rc::clone(&state),
+                ReplaceParams {
+                    disk: "data-0".into(),
+                    resolved: (
+                        DiskRef::Data(0),
+                        old_d0.part_uuid.as_guid(),
+                        MemberRole::Data,
+                    ),
+                    spare_path_buf: spare_path,
+                    self_replace: false,
+                    start_bytes: 0,
+                    recompute_regions: Vec::new(),
+                    expected_payload_uuid: None,
+                    expected_meta_uuid: None,
+                    target_intent_part_uuid: None,
+                    resuming: false,
+                },
+            )
+            .unwrap(),
+        );
+        let member_dev = job.metered_payload(&spare_dev, 0, spare_len).unwrap();
+        state
+            .core
+            .replace_data_disk_at_cursor(0, member_dev, 0)
+            .unwrap();
+        let prepared = PreparedSpare {
+            dev: spare_dev,
+            fanout_meta: None,
+            new_intent_part_uuid: None,
+            intent_location: IntentLocation::External,
+            new_intent_path: None,
+            intent_created: false,
+            new_part_uuid: new_pu,
+            new_meta_part_uuid: None,
+            new_payload_len: spare_len,
+        };
+
+        // Obstruct `checkpoints.state` with a non-empty directory so `write_checkpoint`
+        // fails while `core.flush_all()` and `prepared.dev.flush()` both succeed (`clean = true`,
+        // `ok = false`).
+        let cp_file = job.checkpoints_file.clone();
+        let _ = std::fs::remove_file(&cp_file);
+        std::fs::create_dir_all(cp_file.join("blocker")).unwrap();
+
+        let job_task = {
+            let job_c = Rc::clone(&job);
+            exe.spawn(async move { job_c.drive_rebuild(&prepared).await })
+        };
+
+        let mut pump_until = |label: &str, cond: &dyn Fn() -> bool| {
+            let timeout = Duration::from_secs(10);
+            let deadline = Instant::now() + timeout;
+            let done = Arc::new(AtomicBool::new(false));
+            let done_bg = Arc::clone(&done);
+            let db = channel.doorbell();
+            let _wd = smol::spawn(async move {
+                smol::Timer::after(timeout).await;
+                while !done_bg.load(Ordering::Relaxed) {
+                    db.ring();
+                    smol::Timer::after(Duration::from_millis(100)).await;
+                }
+            });
+            struct Guard(Arc<AtomicBool>);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Relaxed);
+                }
+            }
+            let _g = Guard(done);
+            while !cond() {
+                assert!(Instant::now() < deadline, "timed out waiting for {label}");
+                while exe.try_tick() {}
+                if cond() {
+                    break;
+                }
+                if reactor.submit_and_drain().unwrap() {
+                    reactor
+                        .arm_doorbell(
+                            channel.eventfd_raw(),
+                            &mut *doorbell_buf as *mut u64 as *mut u8,
+                        )
+                        .unwrap();
+                }
+            }
+        };
+
+        // 1. Step 1: Periodic checkpoint write fails -> `cadence.mark_attempt_failed()`.
+        let ver0 = state.peek.snapshot().snapshot_version;
+        pump_until("replace periodic checkpoint failure", &|| {
+            state.peek.snapshot().snapshot_version > ver0
+        });
+        assert!(job.flushed_cursor.get() > 0);
+
+        // 2. Step 2: Pause checkpoint write fails with `clean = true, ok = false` ->
+        //    hits `if clean { cadence.mark_paused(); } cadence.mark_attempt_failed();`.
+        let gate2 = TestRebuildGate::new_held();
+        state
+            .jobs
+            .rebuild
+            .set_test_step_gate(Some((gate2.clone(), channel.doorbell())));
+        let ver1 = state.peek.snapshot().snapshot_version;
+        gate1.release();
+        while exe.try_tick() {}
+        assert!(state.jobs.rebuild.request_pause());
+        pump_until("replace pause checkpoint failure", &|| {
+            state.peek.snapshot().snapshot_version > ver1
+        });
+
+        // 3. Remove the obstructing directory and resume: `cadence.mark_paused()` ensures
+        //    `take_resumed_from_pause()` writes `clean_pause = false` before step 3!
+        std::fs::remove_dir_all(&cp_file).unwrap();
+        let gate3 = TestRebuildGate::new_with_steps(1);
+        state
+            .jobs
+            .rebuild
+            .set_test_step_gate(Some((gate3.clone(), channel.doorbell())));
+        let ver2 = state.peek.snapshot().snapshot_version;
+        assert!(state.jobs.rebuild.request_resume());
+        pump_until(
+            "replace resume clears clean_pause after mark_paused",
+            &|| {
+                state.peek.snapshot().snapshot_version > ver2
+                    && read_checkpoints(&cp_file)
+                        .ok()
+                        .flatten()
+                        .and_then(|c| {
+                            c.entries
+                                .into_iter()
+                                .find(|e| e.old_part_uuid == old_d0.part_uuid)
+                        })
+                        .is_some_and(|e| !e.clean_pause)
+            },
+        );
+
+        // Release gate and let rebuild complete cleanly.
+        state.jobs.rebuild.set_test_step_gate(None);
+        gate3.release();
+        pump_until("replace drive_rebuild completes", &|| {
+            job_task.is_finished()
+        });
+        state.jobs.rebuild.abort();
         reactor.cancel_and_drain();
     }
 }

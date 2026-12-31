@@ -1089,4 +1089,95 @@ mod tests {
         );
         assert_eq!(Rc::strong_count(&tok_a), 1);
     }
+
+    #[test]
+    fn invalidated_data_leases_reject_all_io_with_dead() {
+        let d0 = MemDev::with_align(64 * 1024, 4096);
+        let mgr = DataDiskManager::with_slot(DiskRef::Data(0), slot0(), d0);
+        let h_lease = mgr.as_healthy().expect("healthy lease");
+        let w_lease = mgr.as_writable().expect("writable lease");
+
+        let mut rbuf = AlignedBuf::new(4096);
+        let wbuf = AlignedBuf::new(4096);
+
+        // 1. After fail(), all lease I/O returns DevError::Dead without device metrics changes.
+        mgr.fail();
+        assert_eq!(block_on(h_lease.read(0, &mut rbuf)), Err(DevError::Dead));
+        assert_eq!(
+            block_on(h_lease.read_no_fail(0, &mut rbuf)),
+            Err(DevError::Dead)
+        );
+        assert_eq!(
+            block_on(h_lease.read_zero_extended(0, &mut rbuf)),
+            Err(DevError::Dead)
+        );
+        assert_eq!(block_on(h_lease.write(0, &wbuf)), Err(DevError::Dead));
+        assert_eq!(block_on(h_lease.flush()), Err(DevError::Dead));
+        assert_eq!(block_on(w_lease.write(0, &wbuf)), Err(DevError::Dead));
+        assert_eq!(block_on(w_lease.flush()), Err(DevError::Dead));
+
+        // 2. Even after installing and promoting a replacement (install_gen == 1),
+        //    the stale gen-0 leases still reject every operation with DevError::Dead.
+        mgr.install_rebuilding(MemDev::with_align(64 * 1024, 4096));
+        assert!(mgr.promote_rebuilding_to_healthy());
+        assert_eq!(block_on(h_lease.read(0, &mut rbuf)), Err(DevError::Dead));
+        assert_eq!(
+            block_on(h_lease.read_no_fail(0, &mut rbuf)),
+            Err(DevError::Dead)
+        );
+        assert_eq!(
+            block_on(h_lease.read_zero_extended(0, &mut rbuf)),
+            Err(DevError::Dead)
+        );
+        assert_eq!(block_on(h_lease.write(0, &wbuf)), Err(DevError::Dead));
+        assert_eq!(block_on(h_lease.flush()), Err(DevError::Dead));
+        assert_eq!(block_on(w_lease.write(0, &wbuf)), Err(DevError::Dead));
+        assert_eq!(block_on(w_lease.flush()), Err(DevError::Dead));
+        let m = mgr.metrics();
+        assert_eq!(m.read_errors, 0);
+        assert_eq!(m.write_errors, 0);
+        assert!(m.last_error.is_none());
+    }
+
+    #[test]
+    fn flush_clearing_transitions_to_clearing_failed_on_fatal_error_and_drops_handle() {
+        let (dev, tok, inner) = make_token_dev();
+        let mgr = DataDiskManager::new_clearing(DiskRef::Data(1), slot0(), dev);
+        assert_eq!(mgr.health(), DiskHealth::Clearing);
+        assert_eq!(Rc::strong_count(&tok), 2);
+
+        // Transient flush error leaves disk Clearing and retains its handle.
+        let eagain = DevError::Io {
+            errno: 11,
+            transient: true,
+        };
+        inner.set_fail_flush(Some(eagain));
+        assert_eq!(block_on(mgr.flush_clearing()), Err(eagain));
+        assert_eq!(mgr.health(), DiskHealth::Clearing);
+        assert!(mgr.has_dev());
+        assert_eq!(Rc::strong_count(&tok), 2);
+
+        // Fatal flush error transitions Clearing -> ClearingFailed and drops handle immediately.
+        let eio = DevError::Io {
+            errno: 5,
+            transient: false,
+        };
+        inner.set_fail_flush(Some(eio));
+        assert_eq!(block_on(mgr.flush_clearing()), Err(eio));
+        assert_eq!(mgr.health(), DiskHealth::ClearingFailed);
+        assert!(!mgr.has_dev());
+        assert_eq!(mgr.metrics().failed, 1);
+        assert_eq!(
+            Rc::strong_count(&tok),
+            1,
+            "fatal flush_clearing must drop its backing device handle immediately"
+        );
+
+        // Subsequent clearing ops on ClearingFailed return DevError::Dead.
+        assert_eq!(block_on(mgr.flush_clearing()), Err(DevError::Dead));
+        assert_eq!(
+            block_on(mgr.write_clearing(0, &AlignedBuf::new(4096))),
+            Err(DevError::Dead)
+        );
+    }
 }

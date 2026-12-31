@@ -1542,5 +1542,116 @@ mod tests {
         let slow = extreme_eta.compute(u64::MAX);
         assert_eq!(slow.bytes_per_sec, 0);
         assert_eq!(slow.eta_ms, Some(u64::MAX));
+
+        assert_eq!(RateWindow::default(), RateWindow::new());
+    }
+
+    #[test]
+    fn io_class_names_and_class_and_dev_hist_algebra_and_guest_rates() {
+        assert_eq!(IoClass::Data.index(), 0);
+        assert_eq!(IoClass::Parity.index(), 1);
+        assert_eq!(IoClass::Intent.index(), 2);
+        assert_eq!(IoClass::Config.index(), 3);
+        assert_eq!(IoClass::Data.name(), "data");
+        assert_eq!(IoClass::Parity.name(), "parity");
+        assert_eq!(IoClass::Intent.name(), "intent");
+        assert_eq!(IoClass::Config.name(), "config");
+
+        // ClassLatencyHists::merge / saturating_sub / combined
+        let mut earlier_cls = ClassLatencyHists::default();
+        earlier_cls.read.record_us(100);
+        earlier_cls.write.record_us(200);
+        earlier_cls.flush.record_us(300);
+
+        let mut delta_cls = ClassLatencyHists::default();
+        delta_cls.read.record_us(500);
+        delta_cls.write.record_us(700);
+        delta_cls.flush.record_us(900);
+
+        let merged_cls = earlier_cls.merge(&delta_cls);
+        assert_eq!(merged_cls.read.count, 2);
+        assert_eq!(merged_cls.write.count, 2);
+        assert_eq!(merged_cls.flush.count, 2);
+        assert_eq!(merged_cls.combined().count, 6);
+        assert_eq!(merged_cls.combined().sum_us, 2_700);
+
+        let diff_cls = merged_cls.saturating_sub(&earlier_cls);
+        assert_eq!(diff_cls.read.count, 1);
+        assert_eq!(diff_cls.read.sum_us, 500);
+        assert_eq!(diff_cls.write.count, 1);
+        assert_eq!(diff_cls.write.sum_us, 700);
+        assert_eq!(diff_cls.flush.count, 1);
+        assert_eq!(diff_cls.flush.sum_us, 900);
+
+        // DevIoClassHist::merge / saturating_sub / dev_combined_hist
+        let mut dev_a = DevIoClassHist::default();
+        dev_a.record_read_us(IoClass::Data, 100);
+        dev_a.record_write_us(IoClass::Parity, 250);
+        dev_a.record_flush_us(IoClass::Intent, 400);
+        dev_a.record_write_us(IoClass::Config, 600);
+
+        let mut dev_b = DevIoClassHist::default();
+        dev_b.record_read_us(IoClass::Parity, 150);
+        dev_b.record_write_us(IoClass::Data, 350);
+        dev_b.record_read_us(IoClass::Intent, 450);
+        dev_b.record_flush_us(IoClass::Config, 700);
+
+        let dev_merged = dev_a.merge(&dev_b);
+        assert_eq!(dev_merged.class(IoClass::Data).read.count, 1);
+        assert_eq!(dev_merged.class(IoClass::Parity).write.count, 1);
+        assert_eq!(dev_merged.class(IoClass::Intent).combined().count, 2);
+        assert_eq!(dev_merged.class(IoClass::Config).combined().count, 2);
+        assert_eq!(dev_merged.data.read.count, 1);
+        assert_eq!(dev_merged.data.write.count, 1);
+        assert_eq!(dev_merged.parity.read.count, 1);
+        assert_eq!(dev_merged.parity.write.count, 1);
+        assert_eq!(dev_merged.intent.combined().count, 2);
+        assert_eq!(dev_merged.config.combined().count, 2);
+        assert_eq!(dev_merged.dev_read_hist().count, 2);
+        assert_eq!(dev_merged.dev_write_hist().count, 2);
+        assert_eq!(dev_merged.dev_combined_hist().count, 4);
+        assert_eq!(dev_merged.dev_combined_hist().sum_us, 850);
+
+        let dev_diff = dev_merged.saturating_sub(&dev_a);
+        assert_eq!(dev_diff.data.write.sum_us, 350);
+        assert_eq!(dev_diff.parity.read.sum_us, 150);
+        assert_eq!(dev_diff.intent.read.sum_us, 450);
+        assert_eq!(dev_diff.config.flush.sum_us, 700);
+        assert_eq!(dev_diff.data.read.count, 0);
+
+        // compute_guest_rates computes guest IOPS/BPS/quantiles and handles dt_ms == 0.
+        let prev_m = DiskMetrics {
+            guest_reads: 10,
+            guest_writes: 20,
+            guest_read_bytes: 40_960,
+            guest_write_bytes: 81_920,
+            ..Default::default()
+        };
+        let curr_m = DiskMetrics {
+            guest_reads: 35,
+            guest_writes: 60,
+            guest_read_bytes: 143_360,
+            guest_write_bytes: 245_760,
+            ..Default::default()
+        };
+        let mut rlat = LatencyHist::default();
+        let mut wlat = LatencyHist::default();
+        rlat.record_us(200);
+        wlat.record_us(800);
+        let guest = compute_guest_rates(
+            &prev_m,
+            &curr_m,
+            &LatencyHist::default(),
+            &rlat,
+            &LatencyHist::default(),
+            &wlat,
+            500,
+        );
+        assert_eq!(guest.read_iops, 50);
+        assert_eq!(guest.write_iops, 80);
+        assert_eq!(guest.read_bps, 204_800);
+        assert_eq!(guest.write_bps, 327_680);
+        assert!(guest.read_p50_us.is_some());
+        assert!(guest.write_p99_us.is_some());
     }
 }

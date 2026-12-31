@@ -1964,4 +1964,282 @@ mod tests {
             assert!(st.needs_attention());
         }
     }
+
+    #[test]
+    fn failure_reason_stop_phase_job_poll_error_and_member_display_strings() {
+        assert_eq!(FailureReason::IoError.as_str(), "io_error");
+        assert_eq!(FailureReason::AdminFail.as_str(), "admin_fail");
+        assert_eq!(FailureReason::AbsentOnBoot.as_str(), "absent_on_boot");
+        assert_eq!(FailureReason::ConfigFailed.as_str(), "config_failed");
+        for reason in [
+            FailureReason::IoError,
+            FailureReason::AdminFail,
+            FailureReason::AbsentOnBoot,
+            FailureReason::ConfigFailed,
+        ] {
+            assert_eq!(reason.to_string(), reason.as_str());
+        }
+
+        assert_eq!(StopPhaseKind::DrainingUblk.as_str(), "draining_ublk");
+        assert_eq!(StopPhaseKind::SettlingParity.as_str(), "settling_parity");
+        assert_eq!(StopPhaseKind::SyncingMetadata.as_str(), "syncing_metadata");
+        assert_eq!(StopPhaseKind::RemovingLinks.as_str(), "removing_links");
+        assert_eq!(StopPhaseKind::Complete.as_str(), "complete");
+        for (phase, expected_display) in [
+            (StopPhaseKind::DrainingUblk, "draining ublk"),
+            (StopPhaseKind::SettlingParity, "settling parity"),
+            (StopPhaseKind::SyncingMetadata, "syncing metadata"),
+            (StopPhaseKind::RemovingLinks, "removing links"),
+            (StopPhaseKind::Complete, "complete"),
+        ] {
+            assert_eq!(phase.to_string(), expected_display);
+        }
+
+        assert_eq!(ArrayState::Healthy.to_string(), "healthy");
+        assert_eq!(ArrayState::Degraded.to_string(), "degraded");
+        assert_eq!(ArrayState::Rebuilding.to_string(), "rebuilding");
+        assert_eq!(ArrayState::Resyncing.to_string(), "resyncing");
+
+        let member = MemberStatus {
+            guid: Guid([0x56; 16]),
+            role: MemberRole::Data,
+            state: MemberState::Ok,
+            dref: DiskRef::Data(1),
+            dev_path: "/dev/sda".into(),
+            health: DiskHealth::Healthy,
+            size_bytes: 4096,
+            metrics: DiskMetrics::default(),
+            slot: 1,
+            failure_reason: None,
+        };
+        assert_eq!(member.display_name(), "data-1 (565656565656)");
+
+        let handle = JobHandle::new(OpKind::Rebuild, 42, 7);
+        let boot_changed = JobPollError::BootIdChanged {
+            handle,
+            observed_boot_id: 99,
+        }
+        .to_string();
+        assert!(boot_changed.contains("rebuild"));
+        assert!(boot_changed.contains("#7"));
+        assert!(boot_changed.contains("42"));
+        assert!(boot_changed.contains("99"));
+
+        let superseded = JobPollError::Superseded {
+            handle,
+            by_job_id: 8,
+        }
+        .to_string();
+        assert!(superseded.contains("rebuild"));
+        assert!(superseded.contains("#7"));
+        assert!(superseded.contains("#8"));
+
+        let missing = JobPollError::Missing { handle }.to_string();
+        assert!(missing.contains("rebuild"));
+        assert!(missing.contains("#7"));
+    }
+
+    #[test]
+    fn completed_job_typed_report_accessors_and_live_snapshot_pct_done_shortcut() {
+        let scrub = mk_scrub(3, JobTerminalState::Succeeded);
+        let verify = mk_verify(0, JobTerminalState::Succeeded);
+        let resync = mk_recovery(0);
+        let rebuild = mk_rebuild(12 * 4096, JobTerminalState::Succeeded);
+        let sync_parity = CompletedJob {
+            boot_id: 1,
+            job_id: 4,
+            outcome: JobOutcome::SyncParity {
+                disks: "parity-1".into(),
+                guid: None,
+                dev_path: None,
+                report: ParitySyncReport {
+                    progress: Progress {
+                        kind: OpKind::SyncParity,
+                        unit: OpUnit::Bytes,
+                        cursor: 8192,
+                        total: 16384,
+                        done: true,
+                    },
+                    read_errors: 1,
+                    active_disks: 0,
+                    promoted_disks: 1,
+                    failed_disks: 0,
+                    active_slot_mask: 0,
+                },
+            },
+            terminal: JobTerminalState::Succeeded,
+            duration_ms: 40,
+            finished_at_unix_ms: 850,
+        };
+        let clear_ok = CompletedJob {
+            boot_id: 1,
+            job_id: 5,
+            outcome: JobOutcome::Clear {
+                disks: "data-2".into(),
+                report: ClearReport {
+                    progress: Progress {
+                        kind: OpKind::Clear,
+                        unit: OpUnit::Bytes,
+                        cursor: 16384,
+                        total: 16384,
+                        done: true,
+                    },
+                    active_disks: 0,
+                    promoted_disks: 1,
+                    failed_disks: 0,
+                },
+            },
+            terminal: JobTerminalState::Succeeded,
+            duration_ms: 20,
+            finished_at_unix_ms: 860,
+        };
+        let clear_failed_disk = CompletedJob {
+            outcome: JobOutcome::Clear {
+                disks: "data-2".into(),
+                report: ClearReport {
+                    progress: Progress {
+                        kind: OpKind::Clear,
+                        unit: OpUnit::Bytes,
+                        cursor: 8192,
+                        total: 16384,
+                        done: true,
+                    },
+                    active_disks: 0,
+                    promoted_disks: 0,
+                    failed_disks: 1,
+                },
+            },
+            ..clear_ok.clone()
+        };
+        let idle = mk_idle_clear(2, JobTerminalState::Succeeded);
+
+        assert!(scrub.scrub_report().is_some());
+        assert!(scrub.verify_report().is_none());
+        assert!(scrub.recovery_report().is_none());
+        assert!(scrub.data_rebuild_report().is_none());
+        assert!(scrub.parity_sync_report().is_none());
+        assert!(scrub.clear_report().is_none());
+
+        assert!(verify.verify_report().is_some());
+        assert!(verify.scrub_report().is_none());
+        assert!(resync.recovery_report().is_some());
+        assert!(resync.data_rebuild_report().is_none());
+        assert!(rebuild.data_rebuild_report().is_some());
+        assert!(rebuild.parity_sync_report().is_none());
+        assert!(sync_parity.parity_sync_report().is_some());
+        assert!(sync_parity.clear_report().is_none());
+        assert_eq!(sync_parity.bytes_rebuilt(), Some(8192));
+        assert_eq!(sync_parity.last_sweep_summary(), None);
+
+        assert!(clear_ok.clear_report().is_some());
+        assert!(clear_ok.recovery_report().is_none());
+        assert_eq!(clear_ok.bytes_rebuilt(), None);
+        assert_eq!(clear_ok.last_sweep_summary(), None);
+        assert!(!clear_ok.is_attention_worthy());
+        assert!(clear_failed_disk.is_attention_worthy());
+
+        assert!(idle.scrub_report().is_none());
+        assert!(idle.verify_report().is_none());
+        assert!(idle.recovery_report().is_none());
+        assert!(idle.data_rebuild_report().is_none());
+        assert!(idle.parity_sync_report().is_none());
+        assert!(idle.clear_report().is_none());
+
+        // Done Resync with total_bytes > 0 shortcuts directly to 100% even if
+        // rewritten + unrecoverable < total_bytes.
+        let done_resync = LiveJobSnapshot::Resync(RecoveryReport {
+            progress: Progress {
+                kind: OpKind::Resync,
+                unit: OpUnit::Regions,
+                cursor: 1,
+                total: 1,
+                done: true,
+            },
+            bytes_rewritten: 4096,
+            unrecoverable_bytes: 0,
+            total_bytes: 65536,
+            was_clean: false,
+        });
+        assert_eq!(done_resync.pct(), 100);
+        assert_eq!(done_resync.byte_progress(65536), (4096, 65536));
+
+        // OpProgress delegates byte_progress, pct, repaired_parity, and read_errors.
+        let scrub_op = OpProgress {
+            boot_id: 1,
+            job_id: 10,
+            snapshot: LiveJobSnapshot::Scrub(ScrubReport {
+                progress: Progress {
+                    kind: OpKind::Scrub,
+                    unit: OpUnit::Bytes,
+                    cursor: 4096,
+                    total: 8192,
+                    done: false,
+                },
+                clean_bytes: 4096,
+                repaired_parity: 3,
+                repaired_bytes: 4096,
+                repairs: Default::default(),
+                aborted: false,
+            }),
+            elapsed_ms: 100,
+            rate: WindowedRate::default(),
+            paused: false,
+            cancellable: true,
+        };
+        assert_eq!(scrub_op.byte_progress(65536), (4096, 8192));
+        assert_eq!(scrub_op.pct(), 50);
+        assert_eq!(scrub_op.repaired_parity(), Some(3));
+        assert_eq!(scrub_op.read_errors(), None);
+
+        let sync_op = OpProgress {
+            snapshot: LiveJobSnapshot::SyncParity(ParitySyncReport {
+                progress: Progress {
+                    kind: OpKind::SyncParity,
+                    unit: OpUnit::Bytes,
+                    cursor: 4096,
+                    total: 16384,
+                    done: false,
+                },
+                read_errors: 5,
+                active_disks: 1,
+                promoted_disks: 0,
+                failed_disks: 0,
+                active_slot_mask: 2,
+            }),
+            ..scrub_op
+        };
+        assert_eq!(sync_op.read_errors(), Some(5));
+        assert_eq!(sync_op.repaired_parity(), None);
+        assert_eq!(sync_op.pct(), 25);
+
+        let rebuild_snap = LiveJobSnapshot::Rebuild(DataRebuildReport {
+            target: DiskRef::Data(0),
+            progress: Progress {
+                kind: OpKind::Rebuild,
+                unit: OpUnit::Bytes,
+                cursor: 8192,
+                total: 16384,
+                done: false,
+            },
+            read_errors: 2,
+        });
+        assert_eq!(rebuild_snap.read_errors(), Some(2));
+        assert_eq!(rebuild_snap.mismatched_bytes(), None);
+
+        let clear_snap = LiveJobSnapshot::Clear(ClearReport {
+            progress: Progress {
+                kind: OpKind::Clear,
+                unit: OpUnit::Bytes,
+                cursor: 4096,
+                total: 16384,
+                done: false,
+            },
+            active_disks: 1,
+            promoted_disks: 0,
+            failed_disks: 0,
+        });
+        assert_eq!(clear_snap.kind(), OpKind::Clear);
+        assert_eq!(clear_snap.pct(), 25);
+        assert_eq!(clear_snap.byte_progress(65536), (4096, 16384));
+    }
 }

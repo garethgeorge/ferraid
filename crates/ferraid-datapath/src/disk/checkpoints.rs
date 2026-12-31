@@ -293,4 +293,52 @@ mod tests {
         assert!(!path.exists());
         remove_checkpoints(&path).unwrap();
     }
+
+    #[test]
+    fn upsert_switches_replacement_and_clear_sync_groups_and_handles_blank_or_dir_paths() {
+        let tmp = TempDir::new().unwrap();
+        let path = checkpoints_path(tmp.path(), "pool-switch");
+        let pool_guid = PoolGuid::from_bytes([0x24; 16]).unwrap();
+
+        // Empty updates slice is a no-op and does not create the file.
+        upsert_checkpoints(&path, pool_guid, &[]).unwrap();
+        assert!(!path.exists());
+
+        // Removing from a non-existent file returns Ok(false) without creating it.
+        let pu_sync = PayloadPartUuid::from_bytes([0x31; 16]).unwrap();
+        assert!(!remove_checkpoint_for_member(&path, pool_guid, pu_sync).unwrap());
+        assert!(!path.exists());
+
+        // Blank preallocated 1 MiB file (`both_blank == true`) reads as Ok(None).
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, vec![0u8; CHECKPOINTS_MIN_BYTES as usize]).unwrap();
+        assert_eq!(read_checkpoints(&path).unwrap(), None);
+
+        // Passing a directory to read_checkpoints propagates an error (not NotFound).
+        assert!(read_checkpoints(tmp.path()).is_err());
+
+        // Seed with a SyncParity entry, then upsert a RebuildData replacement entry:
+        // replacement upsert must evict the non-replacement SyncParity entry.
+        let sync_entry = sample_sync(0x31, 4096, false);
+        upsert_checkpoints(&path, pool_guid, std::slice::from_ref(&sync_entry)).unwrap();
+        let rebuild_entry = TaskCheckpoint {
+            task_kind: TaskKind::RebuildData,
+            clean_pause: false,
+            phase: 0,
+            old_part_uuid: PayloadPartUuid::from_bytes([0x41; 16]).unwrap(),
+            new_part_uuid: PayloadPartUuid::from_bytes([0x42; 16]).unwrap(),
+            new_meta_part_uuid: None,
+            new_intent_part_uuid: None,
+            cursor_bytes: 8192,
+            parity_epoch: 0,
+        };
+        upsert_checkpoints(&path, pool_guid, std::slice::from_ref(&rebuild_entry)).unwrap();
+        let loaded = read_checkpoints(&path).unwrap().unwrap();
+        assert_eq!(loaded.entries, vec![rebuild_entry.clone()]);
+
+        // Upserting a Clear / SyncParity entry evicts the replacement entry.
+        upsert_checkpoints(&path, pool_guid, std::slice::from_ref(&sync_entry)).unwrap();
+        let loaded = read_checkpoints(&path).unwrap().unwrap();
+        assert_eq!(loaded.entries, vec![sync_entry]);
+    }
 }

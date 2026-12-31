@@ -236,4 +236,17 @@ mod tests {
         assert!(!m.inner.with_state(|held| *held));
         assert_eq!(m.inner.waiter_count(), 0);
     }
+
+    #[test]
+    fn default_mutex_starts_unlocked_and_acquires_immediately() {
+        let m = AsyncMutex::default();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut lock = Box::pin(m.lock());
+        let guard = match lock.as_mut().poll(&mut cx) {
+            Poll::Ready(g) => g,
+            Poll::Pending => panic!("default mutex should start unlocked"),
+        };
+        drop(guard);
+        assert!(!m.inner.with_state(|held| *held));
+    }
 }

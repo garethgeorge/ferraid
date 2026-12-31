@@ -1255,4 +1255,65 @@ mod tests {
         remove_ublk_table_locked(&path).unwrap();
         assert_eq!(read_ublk_table(&path).unwrap(), None);
     }
+
+    #[test]
+    fn pool_lock_scan_skips_empty_pool_dirs_and_guid_marker_treats_empty_file_as_none() {
+        let tmp = tempdir();
+
+        // Pool dir without meta.json and a stray non-directory file under pools/ are skipped.
+        let empty_pool_dir = pools_run_dir(tmp.path()).join(test_guid(30).to_hex());
+        fs::create_dir_all(&empty_pool_dir).unwrap();
+        fs::write(pools_run_dir(tmp.path()).join("stray.txt"), b"ignored").unwrap();
+        assert!(scan_runtime_pools(tmp.path()).unwrap().is_empty());
+
+        // PoolLockedError Display handles both holder_pid = Some and holder_pid = None.
+        let without_pid = PoolLockedError {
+            path: tmp.path().join("pool.lock"),
+            holder_pid: None,
+        };
+        assert!(!without_pid.to_string().contains("held by pid"));
+        let with_pid = PoolLockedError {
+            path: tmp.path().join("pool.lock"),
+            holder_pid: Some(9876),
+        };
+        assert!(with_pid.to_string().contains("held by pid 9876"));
+
+        // Empty or whitespace-only `.pool_guid` marker reads as Ok(None) and gets stamped on write.
+        let by_ferraid = tmp.path().join("by-ferraid");
+        let pool_dir = by_ferraid.join("emptymarker");
+        fs::create_dir_all(&pool_dir).unwrap();
+        fs::write(pool_dir.join(POOL_GUID_MARKER_FILENAME), "   \n").unwrap();
+        assert_eq!(read_pool_guid_marker(&pool_dir).unwrap(), None);
+
+        let guid = test_guid(31).to_hex();
+        ensure_member_symlink(
+            &by_ferraid,
+            "emptymarker",
+            "data-0",
+            Path::new("/dev/ublkb0"),
+            &guid,
+        )
+        .unwrap();
+        assert_eq!(
+            read_pool_guid_marker(&pool_dir).unwrap().as_deref(),
+            Some(guid.as_str())
+        );
+
+        // Empty pool_guid rejected; same-name rotate and absent member removal are no-ops.
+        assert!(
+            ensure_member_symlink(
+                &by_ferraid,
+                "emptymarker",
+                "data-0",
+                Path::new("/dev/ublkb0"),
+                "   "
+            )
+            .is_err()
+        );
+        assert_eq!(
+            rotate_pool_symlinks(&by_ferraid, "emptymarker", "emptymarker").unwrap(),
+            pool_dir
+        );
+        remove_member_symlink(&by_ferraid, "emptymarker", "nonexistent").unwrap();
+    }
 }

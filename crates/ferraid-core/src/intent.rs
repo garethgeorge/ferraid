@@ -1081,4 +1081,116 @@ mod tests {
             Some((Slot::A, 4 * PAGE_SIZE as u64, 1))
         );
     }
+
+    #[test]
+    fn map_ab_err_and_boundary_guards() {
+        let io_err = DevError::Io {
+            errno: 5,
+            transient: false,
+        };
+        assert_eq!(
+            map_ab_err::<CborError>(AbSlotWriteError::DevWrite(io_err)),
+            IntentError::Dev(io_err)
+        );
+        assert_eq!(
+            map_ab_err::<CborError>(AbSlotWriteError::DevFlush(io_err)),
+            IntentError::Dev(io_err)
+        );
+        assert_eq!(
+            map_ab_err::<CborError>(AbSlotWriteError::DeviceTooSmall {
+                required: 16384,
+                available: 4096,
+            }),
+            IntentError::DeviceTooSmall
+        );
+        assert_eq!(
+            map_ab_err::<CborError>(AbSlotWriteError::Frame(
+                crate::format::sealed::FrameError::Truncated
+            )),
+            IntentError::CorruptHeader
+        );
+
+        let dev_len = device_len_required(8) as usize;
+        let params = IntentParams::new(UUID, PARITY_UUID, 4096, 8);
+
+        // Device smaller than required geometry is rejected.
+        assert_eq!(
+            block_on(IntentLog::create(
+                MemDev::new(dev_len - 4096),
+                params.clone()
+            ))
+            .err()
+            .unwrap(),
+            IntentError::DeviceTooSmall
+        );
+
+        // Out-of-range initial dirty region is rejected.
+        assert_eq!(
+            block_on(IntentLog::create_with_dirty_regions(
+                MemDev::new(dev_len),
+                params.clone(),
+                [8],
+            ))
+            .err()
+            .unwrap(),
+            IntentError::RegionOutOfRange { region: 8 }
+        );
+
+        // Incompatible device alignments (0 and non-divisor 8192) are rejected.
+        struct BadAlignDev(u32);
+        impl BlockDev for BadAlignDev {
+            fn len_bytes(&self) -> u64 {
+                device_len_required(8)
+            }
+            fn io_align(&self) -> u32 {
+                self.0
+            }
+            async fn read_at(&self, _off: u64, _buf: &mut AlignedBuf) -> Result<(), DevError> {
+                unreachable!()
+            }
+            async fn write_at(&self, _off: u64, _buf: &AlignedBuf) -> Result<(), DevError> {
+                unreachable!()
+            }
+            async fn flush(&self) -> Result<(), DevError> {
+                unreachable!()
+            }
+        }
+        assert_eq!(
+            block_on(IntentLog::create(BadAlignDev(0), params.clone()))
+                .err()
+                .unwrap(),
+            IntentError::InvalidParams
+        );
+        assert_eq!(
+            block_on(IntentLog::create(BadAlignDev(8192), params.clone()))
+                .err()
+                .unwrap(),
+            IntentError::InvalidParams
+        );
+
+        // mark_dirty / clear_dirty empty ranges, out-of-range, and all-dirty elision.
+        let log = block_on(IntentLog::create(MemDev::new(dev_len), params)).unwrap();
+        assert_eq!(block_on(log.mark_dirty(3..3)), Ok(()));
+        #[allow(clippy::reversed_empty_ranges)]
+        let reversed = 5..2;
+        assert_eq!(block_on(log.mark_dirty(reversed)), Ok(()));
+        assert_eq!(log.stats().marks_persisted, 0);
+        assert_eq!(
+            block_on(log.mark_dirty(0..9)),
+            Err(IntentError::RegionOutOfRange { region: 8 })
+        );
+        block_on(log.mark_dirty(2..5)).unwrap();
+        assert_eq!(log.stats().marks_persisted, 1);
+        assert_eq!(log.stats().marks_elided, 0);
+        // Already-dirty range elides IO and bumps marks_elided.
+        block_on(log.mark_dirty(3..5)).unwrap();
+        assert_eq!(log.stats().marks_persisted, 1);
+        assert_eq!(log.stats().marks_elided, 1);
+
+        assert_eq!(block_on(log.clear_dirty(&[])), Ok(()));
+        assert_eq!(
+            block_on(log.clear_dirty(&[8])),
+            Err(IntentError::RegionOutOfRange { region: 8 })
+        );
+    }
 }

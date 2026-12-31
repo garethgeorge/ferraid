@@ -453,7 +453,20 @@ fn stale_locked_p2_spare_does_not_block_daemon_or_offline_assembly() {
 
     // Active member flock contention surfaces typed AssembleError::LockContention
     // with BackingOpenError::FlockContention preserved as source.
-    let _active_lock = open_exclusive_backing::<ReadWrite>(&d0).unwrap();
+    // Brief retry tolerates a concurrent test's `fork()` -> `execve("sfdisk")`
+    // pre-`O_CLOEXEC` window temporarily inheriting `off2`'s `d0` open file description.
+    let _active_lock = {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        loop {
+            match open_exclusive_backing::<ReadWrite>(&d0) {
+                Ok(lock) => break lock,
+                Err(e) if is_lock_contention(&e) && std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => panic!("expected to acquire active lock on d0: {e:#}"),
+            }
+        }
+    };
     let busy_err = open_offline_pool(&opts)
         .err()
         .expect("locked active member must fail with LockContention");
@@ -3646,4 +3659,1058 @@ fn assemble_allows_committed_failed_data_without_allow_missing_disks_and_rejects
         "expected MissingMembers(data, missing), got: {err:#}"
     );
     reactor.cancel_and_drain();
+}
+
+#[test]
+fn recovery_rejects_duplicate_meta_part_uuid_across_intact_and_foreign_cloned_disks() {
+    use crate::disk::member_format::find_member_gpt_layout;
+
+    let tmp = tempdir();
+    let d0 = tmp.path().join("d0.img");
+    let p0 = tmp.path().join("p0.img");
+    let d0_clone = tmp.path().join("d0_clone.img");
+    let host_dir = tmp.path().join("pools");
+
+    let (_pool_guid, _data_pus, _p_pu) = format_gpt_pool_fixture(
+        "dupmeta",
+        std::slice::from_ref(&d0),
+        &p0,
+        Some(&host_dir),
+        ConfigPlacement::OnDisk,
+    );
+
+    // Case 1: Byte-for-byte clone of d0 puts two slices with the same MetaPartUuid
+    // into `selected.disk_config_slices`, triggering `collect_recovery_replicas`'s
+    // upfront duplicate-UUID guard.
+    std::fs::copy(&d0, &d0_clone).unwrap();
+    let attached = AttachedSet::from_paths(&[d0.clone(), p0.clone(), d0_clone.clone()]);
+    let mut opts = OpenPoolOptions::for_pool("dupmeta");
+    opts.host_config_dir = Some(host_dir.clone());
+    opts.scan = attached.scan.clone();
+
+    for err in [
+        inspect_replicas_for_recovery(&opts, "data-0").unwrap_err(),
+        open_replicas_for_recovery(&opts, "data-0", |_| Ok(()))
+            .err()
+            .expect("open_replicas_for_recovery must reject intact cloned disk"),
+    ] {
+        assert!(
+            matches!(
+                err.downcast_ref::<AssembleError>(),
+                Some(AssembleError::InvalidMemberBacking { detail })
+                    if detail.contains("duplicate GPT Partition 2 metadata UUID")
+            ),
+            "expected InvalidMemberBacking duplicate MetaPartUuid, got: {err:#}"
+        );
+    }
+
+    // Case 2: Re-stamp `d0_clone`'s Partition 2 with a DIFFERENT pool's valid config
+    // while keeping the identical GPT Partition 2 `MetaPartUuid`. Now `select_pool`
+    // excludes `d0_clone` from `selected.disk_config_slices`, so the duplicate is
+    // caught inside `find_probed_slice_by_meta_uuid` when resolving active members.
+    let d0_layout = find_member_gpt_layout(&d0).unwrap().unwrap();
+    let foreign_guid = PoolGuid::from_bytes([0x9B; 16]).unwrap();
+    let foreign_meta = ArrayMeta {
+        format_version: ARRAY_META_FORMAT_VERSION,
+        config_placement: ConfigPlacement::OnDisk,
+        array_guid: foreign_guid,
+        array_name: PoolName::new("otherpool").unwrap(),
+        region_size: 65536,
+        io_align: DEFAULT_IO_ALIGN,
+        members: vec![
+            MemberMeta::new_data(
+                PayloadPartUuid::try_from(guid(201)).unwrap(),
+                DataSlot::new(0).unwrap(),
+                MemberState::Ok,
+                4 << 20,
+                d0_layout.meta_part_uuid,
+            ),
+            MemberMeta::new_parity(
+                PayloadPartUuid::try_from(guid(202)).unwrap(),
+                ParityKind::P,
+                MemberState::Ok,
+                4 << 20,
+                0,
+                None,
+                None,
+            ),
+        ],
+    };
+    let clone_p2 = FileDev::open(&d0_clone, true)
+        .unwrap()
+        .slice(d0_layout.meta_start.unwrap(), d0_layout.meta_len.unwrap())
+        .unwrap();
+    smol::block_on(ConfigMirror::format(
+        vec![(clone_p2, ReplicaId::Disk(d0_layout.meta_part_uuid.unwrap()))],
+        foreign_meta,
+    ))
+    .unwrap();
+
+    let err = inspect_replicas_for_recovery(&opts, "data-0")
+        .expect_err("foreign-config clone sharing MetaPartUuid must fail");
+    assert!(
+        matches!(
+            err.downcast_ref::<AssembleError>(),
+            Some(AssembleError::InvalidMemberBacking { detail })
+                if detail.contains("duplicate GPT Partition 2 metadata UUID")
+        ),
+        "expected find_probed_slice_by_meta_uuid InvalidMemberBacking, got: {err:#}"
+    );
+}
+
+#[test]
+fn recovery_opens_failed_accepted_disk_strictly_readonly_without_mutating_it() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempdir();
+    let d0 = tmp.path().join("d0.img");
+    let d1 = tmp.path().join("d1.img");
+    let p0 = tmp.path().join("p0.img");
+    let host_dir = tmp.path().join("pools");
+
+    let pool_guid = PoolGuid::from_bytes([0xD4; 16]).unwrap();
+    let (d0_pu, d0_mu, d0_len, d0_p2) =
+        write_member_gpt(&d0, MemberRole::Data, "data-0", "retirepool", true);
+    let (d1_pu, d1_mu, d1_len, d1_p2) =
+        write_member_gpt(&d1, MemberRole::Data, "data-1", "retirepool", true);
+    let (p0_pu, p0_mu, p0_len, p0_p2) =
+        write_member_gpt(&p0, MemberRole::Parity, "parity-0", "retirepool", true);
+
+    let (_, d0_off, d0_p2_len) = d0_p2.unwrap();
+    let (_, d1_off, d1_p2_len) = d1_p2.unwrap();
+    let (_, p0_off, p0_p2_len) = p0_p2.unwrap();
+    let m_d0 = MetaPartUuid::try_from(d0_mu).unwrap();
+    let m_d1 = MetaPartUuid::try_from(d1_mu).unwrap();
+    let m_p0 = MetaPartUuid::try_from(p0_mu).unwrap();
+
+    // Format seqno 1 with d1 committed `MemberState::Failed` on all 4 replicas.
+    let meta = ArrayMeta {
+        format_version: ARRAY_META_FORMAT_VERSION,
+        config_placement: ConfigPlacement::OnDisk,
+        array_guid: pool_guid,
+        array_name: PoolName::new("retirepool").unwrap(),
+        region_size: 65536,
+        io_align: DEFAULT_IO_ALIGN,
+        members: vec![
+            MemberMeta::new_data(
+                PayloadPartUuid::try_from(d0_pu).unwrap(),
+                DataSlot::new(0).unwrap(),
+                MemberState::Ok,
+                align_down(d0_len, 4096),
+                Some(m_d0),
+            ),
+            MemberMeta::new_data(
+                PayloadPartUuid::try_from(d1_pu).unwrap(),
+                DataSlot::new(1).unwrap(),
+                MemberState::Failed,
+                align_down(d1_len, 4096),
+                Some(m_d1),
+            ),
+            MemberMeta::new_parity(
+                PayloadPartUuid::try_from(p0_pu).unwrap(),
+                ParityKind::P,
+                MemberState::Ok,
+                align_down(p0_len, 4096),
+                0,
+                Some(m_p0),
+                None,
+            ),
+        ],
+    };
+
+    let cfg_path = host_config_path(&host_dir.join(pool_guid.to_hex()));
+    create_or_ensure_config_img(&cfg_path).unwrap();
+
+    let mut active_mirror = smol::block_on(ConfigMirror::format(
+        vec![
+            (
+                FileDev::open(&d0, true)
+                    .unwrap()
+                    .slice(d0_off, d0_p2_len)
+                    .unwrap(),
+                ReplicaId::Disk(m_d0),
+            ),
+            (
+                FileDev::open(&p0, true)
+                    .unwrap()
+                    .slice(p0_off, p0_p2_len)
+                    .unwrap(),
+                ReplicaId::Disk(m_p0),
+            ),
+            (FileDev::open(&cfg_path, true).unwrap(), ReplicaId::Host(0)),
+        ],
+        meta.clone(),
+    ))
+    .unwrap();
+    // Advance active replicas to seqno 3 so they diverge from d1.
+    smol::block_on(active_mirror.update(|m| {
+        m.region_size = 131_072;
+    }))
+    .unwrap();
+    smol::block_on(active_mirror.update(|m| {
+        m.region_size = 262_144;
+    }))
+    .unwrap();
+    drop(active_mirror);
+
+    // Format d1 independently at seqno 1 -> 2 with a distinctive region_size while
+    // keeping `d1.state = Failed` so accepting d1 chooses an inactive/retired disk.
+    let mut retired_meta = meta;
+    retired_meta.region_size = 524_288;
+    smol::block_on(ConfigMirror::format(
+        vec![(
+            FileDev::open(&d1, true)
+                .unwrap()
+                .slice(d1_off, d1_p2_len)
+                .unwrap(),
+            ReplicaId::Disk(m_d1),
+        )],
+        retired_meta,
+    ))
+    .unwrap();
+
+    let d1_p2_before = read_8k_at(&d1, d1_off);
+
+    // Make `d1.img` strictly read-only (0o444) so any RW open attempt fails EACCES!
+    std::fs::set_permissions(&d1, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+    let mut opts = OpenPoolOptions::for_pool("retirepool");
+    opts.host_config_dir = Some(host_dir);
+    opts.scan = ScanConfig::only_dir(tmp.path());
+
+    let opened = open_replicas_for_recovery(&opts, "data-1", |_| Ok(()))
+        .expect("accepting Failed/non-active disk must open it strictly ReadOnly");
+    let (new_seq, synced, final_meta) = opened.commit().unwrap();
+    assert_eq!(new_seq, 4, "must advance past max_observed_seqno (3)");
+    assert_eq!(
+        synced, 3,
+        "only active replicas (d0, p0, host) must be written, excluding Failed d1"
+    );
+    assert_eq!(final_meta.region_size, 524_288);
+
+    // Restore permissions before checking bytes and tearing down tempdir.
+    std::fs::set_permissions(&d1, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let d1_p2_after = read_8k_at(&d1, d1_off);
+    assert_eq!(
+        d1_p2_after, d1_p2_before,
+        "retired/Failed accepted disk must remain byte-for-byte unmodified"
+    );
+}
+
+#[test]
+fn recovery_detects_toctou_pool_guid_disk_and_host_device_drift() {
+    use crate::disk::member_format::find_member_gpt_layout;
+    use std::os::unix::io::AsRawFd;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    // 1. Pool GUID drift while acquiring pool lock (`recovery.rs:541-548`).
+    {
+        let tmp = tempdir();
+        let scan_dir = tmp.path().join("scan");
+        let stage_b = tmp.path().join("stage_b");
+        let host_dir = tmp.path().join("pools");
+        let host_b = tmp.path().join("pools_b");
+        std::fs::create_dir_all(&scan_dir).unwrap();
+        std::fs::create_dir_all(&stage_b).unwrap();
+
+        let d0_a = scan_dir.join("d0.img");
+        let p0_a = scan_dir.join("p0.img");
+        let (guid_a, _, _) = format_gpt_pool_fixture(
+            "swapguid",
+            std::slice::from_ref(&d0_a),
+            &p0_a,
+            Some(&host_dir),
+            ConfigPlacement::OnDisk,
+        );
+
+        // Build a second pool with the exact same name `"swapguid"` and a DIFFERENT GUID.
+        let d0_b = stage_b.join("d0_b.img");
+        let p0_b = stage_b.join("p0_b.img");
+        let guid_b = guid(210);
+        assert_ne!(guid_a, guid_b);
+        let (d0b_pu, d0b_mu, d0b_len, d0b_p2) =
+            write_member_gpt(&d0_b, MemberRole::Data, "data-0", "swapguid", true);
+        let (p0b_pu, p0b_mu, p0b_len, p0b_p2) =
+            write_member_gpt(&p0_b, MemberRole::Parity, "parity-0", "swapguid", true);
+        let meta_b = ArrayMeta {
+            format_version: ARRAY_META_FORMAT_VERSION,
+            config_placement: ConfigPlacement::OnDisk,
+            array_guid: PoolGuid::try_from(guid_b).unwrap(),
+            array_name: PoolName::new("swapguid").unwrap(),
+            region_size: 1 << 20,
+            io_align: DEFAULT_IO_ALIGN,
+            members: vec![
+                MemberMeta::new_data(
+                    PayloadPartUuid::try_from(d0b_pu).unwrap(),
+                    DataSlot::new(0).unwrap(),
+                    MemberState::Ok,
+                    align_down(d0b_len, 4096),
+                    MetaPartUuid::try_new(d0b_mu),
+                ),
+                MemberMeta::new_parity(
+                    PayloadPartUuid::try_from(p0b_pu).unwrap(),
+                    ParityKind::P,
+                    MemberState::Ok,
+                    align_down(p0b_len, 4096),
+                    0,
+                    MetaPartUuid::try_new(p0b_mu),
+                    None,
+                ),
+            ],
+        };
+        let cfg_b_src = host_config_path(&host_b.join(guid_b.to_hex()));
+        create_or_ensure_config_img(&cfg_b_src).unwrap();
+        let (_, d0b_off, d0b_p2_len) = d0b_p2.unwrap();
+        let (_, p0b_off, p0b_p2_len) = p0b_p2.unwrap();
+        smol::block_on(ConfigMirror::format(
+            vec![
+                (
+                    FileDev::open(&d0_b, true)
+                        .unwrap()
+                        .slice(d0b_off, d0b_p2_len)
+                        .unwrap(),
+                    ReplicaId::Disk(MetaPartUuid::try_from(d0b_mu).unwrap()),
+                ),
+                (
+                    FileDev::open(&p0_b, true)
+                        .unwrap()
+                        .slice(p0b_off, p0b_p2_len)
+                        .unwrap(),
+                    ReplicaId::Disk(MetaPartUuid::try_from(p0b_mu).unwrap()),
+                ),
+                (FileDev::open(&cfg_b_src, true).unwrap(), ReplicaId::Host(0)),
+            ],
+            meta_b,
+        ))
+        .unwrap();
+
+        let mut opts = OpenPoolOptions::for_pool("swapguid");
+        opts.host_config_dir = Some(host_dir.clone());
+        opts.scan = ScanConfig::only_dir(&scan_dir);
+
+        let err = open_replicas_for_recovery(&opts, "data-0", |locked_guid| {
+            assert_eq!(locked_guid, guid_a);
+            // Swap scan_dir and host_dir to pool B while acquiring pool lock.
+            std::fs::remove_file(&d0_a).unwrap();
+            std::fs::remove_file(&p0_a).unwrap();
+            std::fs::rename(&d0_b, scan_dir.join("d0_b.img")).unwrap();
+            std::fs::rename(&p0_b, scan_dir.join("p0_b.img")).unwrap();
+            std::fs::remove_dir_all(host_dir.join(guid_a.to_hex())).unwrap();
+            let dst_b = host_config_path(&host_dir.join(guid_b.to_hex()));
+            std::fs::create_dir_all(dst_b.parent().unwrap()).unwrap();
+            std::fs::rename(&cfg_b_src, &dst_b).unwrap();
+            Ok(())
+        })
+        .err()
+        .expect("pool GUID swap during acquire_lock must fail with DeviceDrift");
+        assert!(
+            matches!(
+                err.downcast_ref::<AssembleError>(),
+                Some(AssembleError::DeviceDrift { detail, .. })
+                    if detail.contains("pool GUID changed while acquiring pool lock")
+            ),
+            "expected pool GUID DeviceDrift, got: {err:#}"
+        );
+    }
+
+    // Helper: spawn a thread holding `LOCK_SH` on `target_file`, wait until Pass 1
+    // acquires `LOCK_EX` on `probe_first_file` (`LOCK_SH | LOCK_NB` yields WouldBlock),
+    // then run `mutate(target_file)` and drop `target_file` (releasing `LOCK_SH`).
+    let spawn_toctou_mutator = |probe_first_path: PathBuf,
+                                target_path: PathBuf,
+                                stop_flag: Arc<AtomicBool>,
+                                mutate: Box<dyn FnOnce(std::fs::File) + Send>|
+     -> std::thread::JoinHandle<()> {
+        let target_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&target_path)
+            .unwrap();
+        // Safety: valid open fd, standard flock(2) LOCK_SH.
+        assert_eq!(
+            unsafe { libc::flock(target_file.as_raw_fd(), libc::LOCK_SH) },
+            0
+        );
+        let probe_file = std::fs::File::open(&probe_first_path).unwrap();
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !stop_flag.load(Ordering::Acquire) && Instant::now() < deadline {
+                // Safety: valid open fd, non-blocking LOCK_SH probe.
+                let rc =
+                    unsafe { libc::flock(probe_file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+                if rc == 0 {
+                    unsafe { libc::flock(probe_file.as_raw_fd(), libc::LOCK_UN) };
+                    std::thread::sleep(Duration::from_millis(2));
+                } else {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::WouldBlock {
+                        mutate(target_file);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            drop(target_file);
+        })
+    };
+
+    // 2. Accepted DISK replica TOCTOU drift (`recovery.rs:626-632`).
+    {
+        let tmp = tempdir();
+        let d0 = tmp.path().join("d0.img");
+        let p0 = tmp.path().join("p0.img");
+        let host_dir = tmp.path().join("pools");
+        let (pool_guid, _, _) = format_gpt_pool_fixture(
+            "diskdrift",
+            std::slice::from_ref(&d0),
+            &p0,
+            Some(&host_dir),
+            ConfigPlacement::OnDisk,
+        );
+        let key_d0 = device_key_for(&std::fs::metadata(&d0).unwrap()).unwrap().0;
+        let key_p0 = device_key_for(&std::fs::metadata(&p0).unwrap()).unwrap().0;
+        let (first_path, second_path, second_label) = if key_d0 < key_p0 {
+            (d0.clone(), p0.clone(), "parity-0")
+        } else {
+            (p0.clone(), d0.clone(), "data-0")
+        };
+        let second_layout = find_member_gpt_layout(&second_path).unwrap().unwrap();
+        let second_mu = second_layout.meta_part_uuid.unwrap();
+        let second_off = second_layout.meta_start.unwrap();
+        let second_len = second_layout.meta_len.unwrap();
+        let pg = PoolGuid::try_from(pool_guid).unwrap();
+
+        let mut opts = OpenPoolOptions::for_pool("diskdrift");
+        opts.host_config_dir = Some(host_dir);
+        opts.scan = ScanConfig::only_dir(tmp.path());
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let mut handle_slot: Option<std::thread::JoinHandle<()>> = None;
+        let res = open_replicas_for_recovery(&opts, second_label, |_| {
+            let stop_c = Arc::clone(&stop_flag);
+            handle_slot = Some(spawn_toctou_mutator(
+                first_path.clone(),
+                second_path.clone(),
+                stop_c,
+                Box::new(move |target_file| {
+                    let slice = FileDev::from_file(target_file.try_clone().unwrap())
+                        .unwrap()
+                        .slice(second_off, second_len)
+                        .unwrap();
+                    let mut m = smol::block_on(ConfigMirror::read_agree(
+                        vec![(slice, ReplicaId::Disk(second_mu))],
+                        Some(&pg),
+                    ))
+                    .unwrap();
+                    smol::block_on(m.update(|doc| {
+                        doc.region_size = 2 << 20;
+                    }))
+                    .unwrap();
+                    drop(m);
+                    drop(target_file);
+                }),
+            ));
+            Ok(())
+        });
+        stop_flag.store(true, Ordering::Release);
+        if let Some(h) = handle_slot {
+            h.join().unwrap();
+        }
+        let err = res
+            .err()
+            .expect("accepted disk mutation before Pass 1 claim must fail with DeviceDrift");
+        assert!(
+            matches!(
+                err.downcast_ref::<AssembleError>(),
+                Some(AssembleError::DeviceDrift { detail, .. })
+                    if detail.contains("accepted disk replica")
+            ),
+            "expected accepted disk DeviceDrift, got: {err:#}"
+        );
+    }
+
+    // 3. Accepted HOST replica TOCTOU drift (`recovery.rs:664-668`).
+    {
+        let tmp = tempdir();
+        let d0 = tmp.path().join("d0.img");
+        let p0 = tmp.path().join("p0.img");
+        let host_dir = tmp.path().join("pools");
+        let (pool_guid, _, _) = format_gpt_pool_fixture(
+            "hostdrift",
+            std::slice::from_ref(&d0),
+            &p0,
+            Some(&host_dir),
+            ConfigPlacement::OnDisk,
+        );
+        let key_d0 = device_key_for(&std::fs::metadata(&d0).unwrap()).unwrap().0;
+        let key_p0 = device_key_for(&std::fs::metadata(&p0).unwrap()).unwrap().0;
+        let first_path = if key_d0 < key_p0 {
+            d0.clone()
+        } else {
+            p0.clone()
+        };
+        let cfg_path = host_config_path(&host_dir.join(pool_guid.to_hex()));
+        let pg = PoolGuid::try_from(pool_guid).unwrap();
+
+        let mut opts = OpenPoolOptions::for_pool("hostdrift");
+        opts.host_config_dir = Some(host_dir);
+        opts.scan = ScanConfig::only_dir(tmp.path());
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let mut handle_slot: Option<std::thread::JoinHandle<()>> = None;
+        let res = open_replicas_for_recovery(&opts, "host", |_| {
+            let stop_c = Arc::clone(&stop_flag);
+            handle_slot = Some(spawn_toctou_mutator(
+                first_path.clone(),
+                cfg_path.clone(),
+                stop_c,
+                Box::new(move |host_file| {
+                    let hdev = FileDev::from_file(host_file.try_clone().unwrap()).unwrap();
+                    let mut m = smol::block_on(ConfigMirror::read_agree(
+                        vec![(hdev, ReplicaId::Host(0))],
+                        Some(&pg),
+                    ))
+                    .unwrap();
+                    smol::block_on(m.update(|doc| {
+                        doc.region_size = 2 << 20;
+                    }))
+                    .unwrap();
+                    drop(m);
+                    drop(host_file);
+                }),
+            ));
+            Ok(())
+        });
+        stop_flag.store(true, Ordering::Release);
+        if let Some(h) = handle_slot {
+            h.join().unwrap();
+        }
+        let err = res
+            .err()
+            .expect("accepted host mutation before Pass 2 claim must fail with DeviceDrift");
+        assert!(
+            matches!(
+                err.downcast_ref::<AssembleError>(),
+                Some(AssembleError::DeviceDrift { detail, .. })
+                    if detail.contains("accepted host config replica changed")
+            ),
+            "expected accepted host DeviceDrift, got: {err:#}"
+        );
+    }
+}
+
+#[test]
+fn recovery_accept_target_matching_prefix_ambiguity_and_missing_members() {
+    use rand_chacha::ChaCha8Rng;
+    use rand_chacha::rand_core::SeedableRng;
+
+    let tmp = tempdir();
+    let d0 = tmp.path().join("d0.img");
+    let p0 = tmp.path().join("p0.img");
+    let host_dir = tmp.path().join("pools");
+    let mut rng = ChaCha8Rng::seed_from_u64(0x5EED_1234);
+
+    let pool_guid = PoolGuid::from_bytes([0xE2; 16]).unwrap();
+    let d0_pu = Guid([0x10, 0x20, 0x30, 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let p0_pu = Guid([0x10, 0x20, 0x30, 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+    // Share the 4-hex prefix "abcd" across both disks' MetaPartUuids.
+    let d0_mu = Guid([0xab, 0xcd, 0x11, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let p0_mu = Guid([0xab, 0xcd, 0x22, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+
+    let (_, d0_p2) = write_seeded_member_disk(
+        &mut rng,
+        &d0,
+        MemberRole::Data,
+        "data-0",
+        d0_pu,
+        2 << 20,
+        Some((d0_mu, None)),
+    );
+    let (_, p0_p2) = write_seeded_member_disk(
+        &mut rng,
+        &p0,
+        MemberRole::Parity,
+        "parity-0",
+        p0_pu,
+        2 << 20,
+        Some((p0_mu, None)),
+    );
+    let (d0_off, d0_len) = d0_p2.unwrap();
+    let (p0_off, p0_len) = p0_p2.unwrap();
+    let m_d0 = MetaPartUuid::try_from(d0_mu).unwrap();
+    let m_p0 = MetaPartUuid::try_from(p0_mu).unwrap();
+
+    let meta = ArrayMeta {
+        format_version: ARRAY_META_FORMAT_VERSION,
+        config_placement: ConfigPlacement::OnDisk,
+        array_guid: pool_guid,
+        array_name: PoolName::new("selrec").unwrap(),
+        region_size: 65536,
+        io_align: DEFAULT_IO_ALIGN,
+        members: vec![
+            MemberMeta::new_data(
+                PayloadPartUuid::try_from(d0_pu).unwrap(),
+                DataSlot::new(0).unwrap(),
+                MemberState::Ok,
+                2 << 20,
+                Some(m_d0),
+            ),
+            MemberMeta::new_parity(
+                PayloadPartUuid::try_from(p0_pu).unwrap(),
+                ParityKind::P,
+                MemberState::Ok,
+                2 << 20,
+                0,
+                Some(m_p0),
+                None,
+            ),
+        ],
+    };
+    let cfg_path = host_config_path(&host_dir.join(pool_guid.to_hex()));
+    create_or_ensure_config_img(&cfg_path).unwrap();
+    smol::block_on(ConfigMirror::format(
+        vec![
+            (
+                FileDev::open(&d0, true)
+                    .unwrap()
+                    .slice(d0_off, d0_len)
+                    .unwrap(),
+                ReplicaId::Disk(m_d0),
+            ),
+            (
+                FileDev::open(&p0, true)
+                    .unwrap()
+                    .slice(p0_off, p0_len)
+                    .unwrap(),
+                ReplicaId::Disk(m_p0),
+            ),
+            (FileDev::open(&cfg_path, true).unwrap(), ReplicaId::Host(0)),
+        ],
+        meta,
+    ))
+    .unwrap();
+
+    let mut opts = OpenPoolOptions::for_pool("selrec");
+    opts.host_config_dir = Some(host_dir);
+    opts.scan = ScanConfig::only_dir(tmp.path());
+
+    // Host alias, exact ReplicaId, device path, full UUID, and unique >= 4-char hex prefix.
+    assert_eq!(
+        inspect_replicas_for_recovery(&opts, "host")
+            .unwrap()
+            .accepted
+            .id,
+        ReplicaId::Host(0)
+    );
+    assert_eq!(
+        inspect_replicas_for_recovery(&opts, &format!("disk:{d0_mu}"))
+            .unwrap()
+            .accepted
+            .id,
+        ReplicaId::Disk(m_d0)
+    );
+    assert_eq!(
+        inspect_replicas_for_recovery(&opts, d0.to_str().unwrap())
+            .unwrap()
+            .accepted
+            .id,
+        ReplicaId::Disk(m_d0)
+    );
+    assert_eq!(
+        inspect_replicas_for_recovery(&opts, &p0_pu.to_string())
+            .unwrap()
+            .accepted
+            .id,
+        ReplicaId::Disk(m_p0)
+    );
+    assert_eq!(
+        inspect_replicas_for_recovery(&opts, "abcd-11")
+            .unwrap()
+            .accepted
+            .id,
+        ReplicaId::Disk(m_d0)
+    );
+
+    // Empty target rejected.
+    assert!(
+        format!(
+            "{:#}",
+            inspect_replicas_for_recovery(&opts, "  ").unwrap_err()
+        )
+        .contains("must not be empty")
+    );
+
+    // Zero matches -> error formatting all available replicas.
+    let zero_err = inspect_replicas_for_recovery(&opts, "deadbeef").unwrap_err();
+    let zero_msg = format!("{zero_err:#}");
+    assert!(
+        zero_msg.contains("did not match any readable config replica")
+            && zero_msg.contains("available replicas:")
+            && zero_msg.contains("data-0")
+            && zero_msg.contains("host:0"),
+        "unexpected zero-match error: {zero_msg}"
+    );
+
+    // Ambiguous >= 4-char hex prefix -> error listing conflicting replicas.
+    let amb_err = inspect_replicas_for_recovery(&opts, "abcd").unwrap_err();
+    let amb_msg = format!("{amb_err:#}");
+    assert!(
+        amb_msg.contains("is ambiguous across multiple replicas")
+            && amb_msg.contains("data-0")
+            && amb_msg.contains("parity-0"),
+        "unexpected ambiguous error: {amb_msg}"
+    );
+
+    // Missing active member (`p0` omitted) fails with `MissingMembers` unless allowed.
+    let only_d0 = AttachedSet::from_paths(std::slice::from_ref(&d0));
+    opts.scan = only_d0.scan.clone();
+    opts.allow_missing_disks = false;
+    let miss_err = inspect_replicas_for_recovery(&opts, "data-0").unwrap_err();
+    assert!(
+        matches!(
+            miss_err.downcast_ref::<AssembleError>(),
+            Some(AssembleError::MissingMembers { missing, overridable: true, .. })
+                if missing.len() == 1 && missing[0].label == "parity-0"
+        ),
+        "expected MissingMembers(parity-0), got: {miss_err:#}"
+    );
+    opts.allow_missing_disks = true;
+    assert_eq!(
+        inspect_replicas_for_recovery(&opts, "data-0")
+            .unwrap()
+            .accepted
+            .id,
+        ReplicaId::Disk(m_d0)
+    );
+}
+
+#[test]
+fn resolve_no_config_replicas_and_absent_clearing_syncing_failed_members() {
+    use crate::disk::gpt::{GptPartition, guid_to_gpt_bytes};
+    use rand_chacha::ChaCha8Rng;
+    use rand_chacha::rand_core::SeedableRng;
+
+    // 1. P2-only disk without host config.img and `allow_missing_payloads = false`
+    //    narrows active ConfigMirror down to 0 replicas -> `AssembleError::NoConfigReplicas`
+    //    (`resolve.rs:679-685`).
+    {
+        let tmp = tempdir();
+        let d0_p2_only = tmp.path().join("d0_p2_only.img");
+        let empty_host = tmp.path().join("empty_host");
+        std::fs::create_dir_all(&empty_host).unwrap();
+        let dev_len = 8u64 << 20;
+        let lbs = 512u64;
+        let p2_off = 1u64 << 20;
+        let p2_len = 1u64 << 20;
+        make_sparse(&d0_p2_only, dev_len);
+
+        let pool_guid = PoolGuid::from_bytes([0xC2; 16]).unwrap();
+        let d0_pu = PayloadPartUuid::try_from(guid(141)).unwrap();
+        let d0_mu = MetaPartUuid::try_from(guid(142)).unwrap();
+        let p0_pu = PayloadPartUuid::try_from(guid(143)).unwrap();
+        {
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&d0_p2_only)
+                .unwrap();
+            write_gpt_layout(
+                &f,
+                dev_len,
+                lbs,
+                generate_gpt_uuid().unwrap(),
+                &[GptPartition {
+                    part_num: 2,
+                    type_guid: FERRAID_META_TYPE_GUID_BYTES,
+                    part_uuid: guid_to_gpt_bytes(d0_mu.as_guid()),
+                    first_lba: p2_off / lbs,
+                    last_lba: (p2_off + p2_len) / lbs - 1,
+                    attributes: 0,
+                    name: "ferraid-meta".into(),
+                }],
+            )
+            .unwrap();
+        }
+        let meta = ArrayMeta {
+            format_version: ARRAY_META_FORMAT_VERSION,
+            config_placement: ConfigPlacement::OnDisk,
+            array_guid: pool_guid,
+            array_name: PoolName::new("noreps").unwrap(),
+            region_size: 65536,
+            io_align: DEFAULT_IO_ALIGN,
+            members: vec![
+                MemberMeta::new_data(
+                    d0_pu,
+                    DataSlot::new(0).unwrap(),
+                    MemberState::Ok,
+                    2 << 20,
+                    Some(d0_mu),
+                ),
+                MemberMeta::new_parity(
+                    p0_pu,
+                    ParityKind::P,
+                    MemberState::Ok,
+                    2 << 20,
+                    0,
+                    None,
+                    None,
+                ),
+            ],
+        };
+        let p2_slice = FileDev::open(&d0_p2_only, true)
+            .unwrap()
+            .slice(p2_off, p2_len)
+            .unwrap();
+        smol::block_on(ConfigMirror::format(
+            vec![(p2_slice, ReplicaId::Disk(d0_mu))],
+            meta,
+        ))
+        .unwrap();
+
+        let mut opts = OpenPoolOptions::for_pool("noreps");
+        opts.host_config_dir = Some(empty_host);
+        opts.allow_foreign = true;
+        opts.allow_missing_disks = true;
+        opts.allow_missing_payloads = false;
+        opts.read_only = true;
+        opts.scan = ScanConfig::only_dir(tmp.path());
+
+        let err = open_offline_pool(&opts)
+            .err()
+            .expect("zero active replicas after filtering must return NoConfigReplicas");
+        assert!(
+            matches!(
+                err.downcast_ref::<AssembleError>(),
+                Some(AssembleError::NoConfigReplicas { detail })
+                    if detail.contains("no active config replicas remain")
+            ),
+            "expected NoConfigReplicas, got: {err:#}"
+        );
+    }
+
+    // 2. Disappearing P2 disk between Phase 1 and Phase 2 with `allow_missing_disks = true`
+    //    and no host config leaves `mirror_inputs` empty -> `AssembleError::NoConfigReplicas`.
+    {
+        let tmp = tempdir();
+        let d0 = tmp.path().join("d0.img");
+        let p0 = tmp.path().join("p0.img");
+        let empty_host = tmp.path().join("empty_host");
+        std::fs::create_dir_all(&empty_host).unwrap();
+        format_gpt_pool_fixture(
+            "vanishp2",
+            std::slice::from_ref(&d0),
+            &p0,
+            None,
+            ConfigPlacement::OnDisk,
+        );
+
+        struct ClearHookGuard;
+        impl Drop for ClearHookGuard {
+            fn drop(&mut self) {
+                PHASE1_AFTER_HOOK.with(|s| {
+                    s.borrow_mut().take();
+                });
+            }
+        }
+        let _guard = ClearHookGuard;
+        let d0_rm = d0.clone();
+        let p0_rm = p0.clone();
+        PHASE1_AFTER_HOOK.with(|s| {
+            *s.borrow_mut() = Some(Box::new(move || {
+                let _ = std::fs::remove_file(&d0_rm);
+                let _ = std::fs::remove_file(&p0_rm);
+            }));
+        });
+
+        let mut opts = OpenPoolOptions::for_pool("vanishp2");
+        opts.host_config_dir = Some(empty_host);
+        opts.allow_foreign = true;
+        opts.allow_missing_disks = true;
+        opts.read_only = true;
+        opts.scan = ScanConfig::only_dir(tmp.path());
+
+        let err = open_offline_pool(&opts)
+            .err()
+            .expect("empty Phase-2 mirror_inputs must fail with NoConfigReplicas");
+        assert!(
+            matches!(
+                err.downcast_ref::<AssembleError>(),
+                Some(AssembleError::NoConfigReplicas { detail })
+                    if detail.contains("no readable active config replicas found")
+            ),
+            "expected NoConfigReplicas, got: {err:#}"
+        );
+    }
+
+    // 3. `assemble_for_daemon` handles absent Clearing data, absent Syncing parity,
+    //    and present/absent Failed parity members cleanly (`resolve.rs:909-932`).
+    {
+        let tmp = tempdir();
+        let host_dir = tmp.path().join("pools");
+        let mut rng = ChaCha8Rng::seed_from_u64(0x909_932);
+        let pool_guid = PoolGuid::from_bytes([0xC8; 16]).unwrap();
+
+        let d0 = tmp.path().join("d0.img");
+        let d1 = tmp.path().join("d1.img");
+        let p0 = tmp.path().join("p0.img");
+        let p1 = tmp.path().join("p1.img");
+        let p2 = tmp.path().join("p2.img");
+
+        let d0_pu = rand_nonzero_guid(&mut rng);
+        let d0_mu = rand_nonzero_guid(&mut rng);
+        let d1_pu = rand_nonzero_guid(&mut rng);
+        let p0_pu = rand_nonzero_guid(&mut rng);
+        let p0_mu = rand_nonzero_guid(&mut rng);
+        let p1_pu = rand_nonzero_guid(&mut rng);
+        let p2_pu = rand_nonzero_guid(&mut rng);
+
+        let (_, d0_p2) = write_seeded_member_disk(
+            &mut rng,
+            &d0,
+            MemberRole::Data,
+            "data-0",
+            d0_pu,
+            2 << 20,
+            Some((d0_mu, None)),
+        );
+        write_seeded_member_disk(
+            &mut rng,
+            &d1,
+            MemberRole::Data,
+            "data-1",
+            d1_pu,
+            2 << 20,
+            None,
+        );
+        let (_, p0_p2) = write_seeded_member_disk(
+            &mut rng,
+            &p0,
+            MemberRole::Parity,
+            "parity-0",
+            p0_pu,
+            2 << 20,
+            Some((p0_mu, None)),
+        );
+        write_seeded_member_disk(
+            &mut rng,
+            &p1,
+            MemberRole::Parity,
+            "parity-1",
+            p1_pu,
+            2 << 20,
+            None,
+        );
+        write_seeded_member_disk(
+            &mut rng,
+            &p2,
+            MemberRole::Parity,
+            "parity-2",
+            p2_pu,
+            2 << 20,
+            None,
+        );
+
+        let meta = ArrayMeta {
+            format_version: ARRAY_META_FORMAT_VERSION,
+            config_placement: ConfigPlacement::OnDisk,
+            array_guid: pool_guid,
+            array_name: PoolName::new("statemix").unwrap(),
+            region_size: 65536,
+            io_align: DEFAULT_IO_ALIGN,
+            members: vec![
+                MemberMeta::new_data(
+                    PayloadPartUuid::try_from(d0_pu).unwrap(),
+                    DataSlot::new(0).unwrap(),
+                    MemberState::Ok,
+                    2 << 20,
+                    MetaPartUuid::try_new(d0_mu),
+                ),
+                MemberMeta::new_data(
+                    PayloadPartUuid::try_from(d1_pu).unwrap(),
+                    DataSlot::new(1).unwrap(),
+                    MemberState::Clearing,
+                    2 << 20,
+                    None,
+                ),
+                MemberMeta::new_parity(
+                    PayloadPartUuid::try_from(p0_pu).unwrap(),
+                    ParityKind::P,
+                    MemberState::Ok,
+                    2 << 20,
+                    0,
+                    MetaPartUuid::try_new(p0_mu),
+                    None,
+                ),
+                MemberMeta::new_parity(
+                    PayloadPartUuid::try_from(p1_pu).unwrap(),
+                    ParityKind::Q,
+                    MemberState::Syncing,
+                    2 << 20,
+                    0,
+                    None,
+                    None,
+                ),
+                MemberMeta::new_parity(
+                    PayloadPartUuid::try_from(p2_pu).unwrap(),
+                    ParityKind::R,
+                    MemberState::Failed,
+                    2 << 20,
+                    0,
+                    None,
+                    None,
+                ),
+            ],
+        };
+        let (d0_off, d0_len) = d0_p2.unwrap();
+        let (p0_off, p0_len) = p0_p2.unwrap();
+        let cfg_path = host_config_path(&host_dir.join(pool_guid.to_hex()));
+        create_or_ensure_config_img(&cfg_path).unwrap();
+        smol::block_on(ConfigMirror::format(
+            vec![
+                (
+                    FileDev::open(&d0, true)
+                        .unwrap()
+                        .slice(d0_off, d0_len)
+                        .unwrap(),
+                    ReplicaId::Disk(MetaPartUuid::try_from(d0_mu).unwrap()),
+                ),
+                (
+                    FileDev::open(&p0, true)
+                        .unwrap()
+                        .slice(p0_off, p0_len)
+                        .unwrap(),
+                    ReplicaId::Disk(MetaPartUuid::try_from(p0_mu).unwrap()),
+                ),
+                (FileDev::open(&cfg_path, true).unwrap(), ReplicaId::Host(0)),
+            ],
+            meta,
+        ))
+        .unwrap();
+
+        let reactor = Rc::new(UringReactor::new(16).unwrap());
+        let mut opts = OpenPoolOptions::for_pool("statemix");
+        opts.host_config_dir = Some(host_dir);
+        opts.allow_missing_disks = true;
+
+        // Omit Clearing d1 and Syncing p1; keep Failed p2 present.
+        let set_with_failed_p2 = AttachedSet::from_paths(&[d0.clone(), p0.clone(), p2]);
+        opts.scan = set_with_failed_p2.scan.clone();
+        let asm = assemble_for_daemon(&opts, &reactor).unwrap();
+        assert!(asm.data[0].dev.is_some());
+        assert!(asm.data[1].dev.is_none() && asm.data[1].absent_ok);
+        assert!(asm.parity[0].dev.is_some());
+        assert!(asm.parity[1].dev.is_none() && asm.parity[1].absent_ok);
+        assert!(asm.parity[2].dev.is_some() && !asm.parity[2].absent_ok);
+        drop(asm);
+
+        // Also omit Failed p2 -> dev: None and absent_ok: false.
+        let set_without_p2 = AttachedSet::from_paths(&[d0, p0]);
+        opts.scan = set_without_p2.scan.clone();
+        let asm2 = assemble_for_daemon(&opts, &reactor).unwrap();
+        assert!(asm2.parity[2].dev.is_none() && !asm2.parity[2].absent_ok);
+        drop(asm2);
+        reactor.cancel_and_drain();
+    }
 }

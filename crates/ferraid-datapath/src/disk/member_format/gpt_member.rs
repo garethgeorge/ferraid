@@ -8,7 +8,8 @@ use ferraid_core::meta::{MemberRole, MetaPartUuid, PayloadPartUuid};
 #[cfg(any(test, feature = "test-utils"))]
 use crate::disk::device::open_inspect_backing;
 use crate::disk::device::{
-    BackingRef, DeviceKey, ExclusiveBacking, ReadWrite, lookup_kernel_partition_for_dev,
+    BackingRef, DeviceKey, ExclusiveBacking, KernelPartitionIdentity, ReadWrite,
+    lookup_kernel_partition_for_dev,
 };
 use crate::disk::gpt::{
     self, FERRAID_INTENT_TYPE_GUID, FERRAID_META_TYPE_GUID, NotAdoptableError, generate_gpt_uuid,
@@ -75,6 +76,39 @@ pub struct ZeroTouchMember {
     pub part_uuid: PayloadPartUuid,
 }
 
+pub(super) fn validate_kernel_partition_leaf(
+    path: &Path,
+    dev_len: u64,
+    id: Option<&KernelPartitionIdentity>,
+) -> Result<ZeroTouchMember> {
+    let usable_bytes = align_down(dev_len, BLOCK_ALIGN as u64);
+    ensure!(
+        usable_bytes > 0,
+        "partition {} ({dev_len} B) is smaller than {BLOCK_ALIGN} B",
+        path.display()
+    );
+    let id = id.ok_or_else(|| {
+        anyhow::anyhow!(
+            "partition {} has no verified GPT parent partition entry (MBR or stale kernel partition table is unsupported)",
+            path.display()
+        )
+    })?;
+    ensure!(
+        !guid_eq(&id.gpt_type_guid, FERRAID_META_TYPE_GUID)
+            && !guid_eq(&id.gpt_type_guid, FERRAID_INTENT_TYPE_GUID),
+        "partition {} has Ferraid metadata/intent GPT type {} and cannot be used as a payload partition",
+        path.display(),
+        id.gpt_type_guid
+    );
+    let part_uuid = PayloadPartUuid::from_guid(id.part_uuid.as_guid())
+        .map_err(|_| anyhow::anyhow!("partition {} has all-zero PARTUUID", path.display()))?;
+    Ok(ZeroTouchMember {
+        usable_bytes,
+        payload_len: dev_len,
+        part_uuid,
+    })
+}
+
 /// Inspect `path` (via read-only [`BackingRef`]) for zero-touch
 /// [`ZeroTouchMember`] geometry and GPT `part_uuid`, operating strictly on
 /// `backing` (zero `&Path` opens or re-stats).
@@ -86,32 +120,8 @@ pub fn probe_zero_touch_member(path: &Path, backing: BackingRef<'_>) -> Result<Z
 
     // 1. Kernel partition node: verify parent GPT strictly via `backing.dev_num()`.
     if backing.is_partition() {
-        let usable_bytes = align_down(dev_len, BLOCK_ALIGN as u64);
-        ensure!(
-            usable_bytes > 0,
-            "partition {} ({dev_len} B) is smaller than {BLOCK_ALIGN} B",
-            path.display()
-        );
-        let id = lookup_kernel_partition_for_dev(backing.dev_num()).ok_or_else(|| {
-            anyhow::anyhow!(
-                "partition {} has no verified GPT parent partition entry (MBR or stale kernel partition table is unsupported)",
-                path.display()
-            )
-        })?;
-        ensure!(
-            !guid_eq(&id.gpt_type_guid, FERRAID_META_TYPE_GUID)
-                && !guid_eq(&id.gpt_type_guid, FERRAID_INTENT_TYPE_GUID),
-            "partition {} has Ferraid metadata/intent GPT type {} and cannot be used as a payload partition",
-            path.display(),
-            id.gpt_type_guid
-        );
-        let part_uuid = PayloadPartUuid::from_guid(id.part_uuid.as_guid())
-            .map_err(|_| anyhow::anyhow!("partition {} has all-zero PARTUUID", path.display()))?;
-        return Ok(ZeroTouchMember {
-            usable_bytes,
-            payload_len: dev_len,
-            part_uuid,
-        });
+        let id = lookup_kernel_partition_for_dev(backing.dev_num());
+        return validate_kernel_partition_leaf(path, dev_len, id.as_ref());
     }
 
     // 2. Whole disk or regular `.img` file carrying a valid GPT with a unique adoptable payload.

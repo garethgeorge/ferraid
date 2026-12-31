@@ -2630,4 +2630,64 @@ mod tests {
         #[cfg(feature = "canary-stale-parity-epoch")]
         assert_eq!(fence_meta.members[3].parity_epoch(), 2);
     }
+
+    #[test]
+    fn bump_syncing_parity_epochs_updates_only_syncing_and_is_atomic_on_overflow() {
+        let mut m = base();
+        // P is Ok @ epoch 5, Q is Syncing @ epoch 2, R is Failed @ epoch 9.
+        m.members[2].role_spec = MemberRoleSpec::Parity {
+            kind: ParityKind::P,
+            parity_epoch: 5,
+            intent_part_uuid: None,
+        };
+        let mut q = parity_member(4, ParityKind::Q);
+        q.state = MemberState::Syncing;
+        q.role_spec = MemberRoleSpec::Parity {
+            kind: ParityKind::Q,
+            parity_epoch: 2,
+            intent_part_uuid: None,
+        };
+        let mut r = parity_member(5, ParityKind::R);
+        r.state = MemberState::Failed;
+        r.role_spec = MemberRoleSpec::Parity {
+            kind: ParityKind::R,
+            parity_epoch: 9,
+            intent_part_uuid: None,
+        };
+        m.members.push(q);
+        m.members.push(r);
+
+        let bumped = m.bump_syncing_parity_epochs().unwrap();
+        assert_eq!(bumped, 1);
+        assert_eq!(m.members[2].parity_epoch(), 5);
+        assert_eq!(m.members[3].parity_epoch(), 3);
+        assert_eq!(m.members[4].parity_epoch(), 9);
+
+        // Atomic overflow: an earlier Syncing parity must remain untouched if a later one overflows.
+        let mut overflow = base();
+        let mut q_ok = parity_member(6, ParityKind::Q);
+        q_ok.state = MemberState::Syncing;
+        q_ok.role_spec = MemberRoleSpec::Parity {
+            kind: ParityKind::Q,
+            parity_epoch: 7,
+            intent_part_uuid: None,
+        };
+        let mut r_max = parity_member(7, ParityKind::R);
+        r_max.state = MemberState::Syncing;
+        r_max.role_spec = MemberRoleSpec::Parity {
+            kind: ParityKind::R,
+            parity_epoch: u64::MAX,
+            intent_part_uuid: None,
+        };
+        let r_uuid = r_max.part_uuid;
+        overflow.members.push(q_ok);
+        overflow.members.push(r_max);
+
+        assert_eq!(
+            overflow.bump_syncing_parity_epochs(),
+            Err(MetaError::ParityEpochOverflow(r_uuid))
+        );
+        assert_eq!(overflow.members[3].parity_epoch(), 7);
+        assert_eq!(overflow.members[4].parity_epoch(), u64::MAX);
+    }
 }

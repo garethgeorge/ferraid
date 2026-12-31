@@ -471,12 +471,22 @@ impl ClearJob {
         });
 
         let payload_flushes = if has_payload {
-            self.state.core.flush_clearing_disks().await
+            #[cfg(not(test))]
+            let flushes = self.state.core.flush_clearing_disks().await;
+            #[cfg(test)]
+            let flushes =
+                apply_test_payload_flush_fault(self.state.core.flush_clearing_disks().await);
+            flushes
         } else {
             Vec::new()
         };
         let mut tail_flushed = if has_tail {
-            match self.state.core.flush_clear_parity_tail().await {
+            #[cfg(not(test))]
+            let tail_res = self.state.core.flush_clear_parity_tail().await;
+            #[cfg(test)]
+            let tail_res =
+                apply_test_parity_tail_flush_fault(self.state.core.flush_clear_parity_tail().await);
+            match tail_res {
                 Ok(flushed_cursor) => Some(flushed_cursor),
                 Err(e) => {
                     log::warn!(
@@ -826,5 +836,88 @@ impl CoordState {
             job.run().await;
         });
         true
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(super) enum TestClearFlushFault {
+    Payload(usize),
+    ParityTail,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CLEAR_FLUSH_FAULT: Cell<Option<TestClearFlushFault>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) struct TestClearFlushFaultGuard;
+
+#[cfg(test)]
+impl Drop for TestClearFlushFaultGuard {
+    fn drop(&mut self) {
+        TEST_CLEAR_FLUSH_FAULT.with(|c| c.set(None));
+    }
+}
+
+#[cfg(test)]
+pub(super) fn inject_test_clear_flush_fault(
+    fault: TestClearFlushFault,
+) -> TestClearFlushFaultGuard {
+    TEST_CLEAR_FLUSH_FAULT.with(|c| c.set(Some(fault)));
+    TestClearFlushFaultGuard
+}
+
+#[cfg(test)]
+pub(super) fn has_pending_test_clear_flush_fault() -> bool {
+    TEST_CLEAR_FLUSH_FAULT.with(|c| c.get().is_some())
+}
+
+#[cfg(test)]
+fn apply_test_payload_flush_fault(
+    mut flushes: Vec<(usize, ferraid_core::blockdev::DevResult<()>)>,
+) -> Vec<(usize, ferraid_core::blockdev::DevResult<()>)> {
+    let fault = TEST_CLEAR_FLUSH_FAULT.with(|c| match c.get() {
+        Some(TestClearFlushFault::Payload(idx)) => {
+            c.set(None);
+            Some(idx)
+        }
+        _ => None,
+    });
+    if let Some(fail_idx) = fault {
+        for (d_idx, res) in &mut flushes {
+            if *d_idx == fail_idx {
+                *res = Err(ferraid_core::blockdev::DevError::Io {
+                    errno: libc::EAGAIN,
+                    transient: true,
+                });
+            }
+        }
+    }
+    flushes
+}
+
+#[cfg(test)]
+fn apply_test_parity_tail_flush_fault(
+    res: Result<u64, ferraid_core::array::ArrayError>,
+) -> Result<u64, ferraid_core::array::ArrayError> {
+    let fail = TEST_CLEAR_FLUSH_FAULT.with(|c| {
+        if matches!(c.get(), Some(TestClearFlushFault::ParityTail)) {
+            c.set(None);
+            true
+        } else {
+            false
+        }
+    });
+    if fail {
+        Err(ferraid_core::array::ArrayError::Dev(
+            ferraid_core::blockdev::DevError::Io {
+                errno: libc::EAGAIN,
+                transient: true,
+            },
+        ))
+    } else {
+        res
     }
 }

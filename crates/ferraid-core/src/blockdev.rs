@@ -494,4 +494,36 @@ mod tests {
         }
         assert_eq!(pool.borrow().free.len(), 1);
     }
+
+    #[test]
+    fn dev_error_display_and_buffer_trait_helpers() {
+        assert_eq!(
+            DevError::InvalidRange.to_string(),
+            "invalid offset/length for device"
+        );
+        assert_eq!(DevError::Dead.to_string(), "device is dead");
+        assert_eq!(
+            DevError::Io {
+                errno: 5,
+                transient: true
+            }
+            .to_string(),
+            "io error (errno 5, transient: true)"
+        );
+
+        let mut buf = AlignedBuf::new(0);
+        assert!(buf.is_empty());
+        buf.set_len(8);
+        assert!(!buf.is_empty());
+        let slice_mut: &mut [u8] = &mut buf;
+        slice_mut[0] = 0x42;
+        assert_eq!(buf[0], 0x42);
+        let dbg = format!("{buf:?}");
+        assert!(dbg.contains("AlignedBuf") && dbg.contains("len: 8"));
+
+        let pool = RefCell::new(ScratchPool::new(2));
+        let pooled = ScratchPool::take_pooled(&pool, 16);
+        let pooled_dbg = format!("{pooled:?}");
+        assert!(pooled_dbg.contains("PooledBuf") && pooled_dbg.contains("AlignedBuf"));
+    }
 }

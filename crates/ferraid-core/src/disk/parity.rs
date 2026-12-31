@@ -1357,4 +1357,169 @@ mod tests {
         assert_eq!(Rc::strong_count(&dev_tok_a), 1);
         assert_eq!(Rc::strong_count(&intent_tok_a), 1);
     }
+
+    #[test]
+    fn invalidated_parity_leases_reject_read_write_and_flush_with_dead() {
+        let (p0, _, log0, _, _) = make_token_pair();
+        let mgr = ParityDiskManager::new_healthy(DiskRef::Parity(0), ParityKind::P, p0, log0);
+        let h0 = mgr.as_healthy().expect("gen-0 healthy lease");
+        let w0 = mgr.as_writable().expect("gen-0 writable lease");
+
+        let mut rbuf = AlignedBuf::new(4096);
+        let wbuf = AlignedBuf::new(4096);
+
+        // 1. After fail(), read/write/flush all return DevError::Dead on both leases.
+        mgr.fail();
+        assert_eq!(block_on(h0.read(0, &mut rbuf)), Err(DevError::Dead));
+        assert_eq!(block_on(h0.write(0, &wbuf)), Err(DevError::Dead));
+        assert_eq!(block_on(h0.flush()), Err(DevError::Dead));
+        assert_eq!(block_on(w0.read(0, &mut rbuf)), Err(DevError::Dead));
+        assert_eq!(block_on(w0.write(0, &wbuf)), Err(DevError::Dead));
+        assert_eq!(block_on(w0.flush()), Err(DevError::Dead));
+
+        // 2. After installing and promoting a replacement (install_gen == 1),
+        //    stale gen-0 leases still return DevError::Dead without polluting metrics.
+        let (p1, _, log1, _, _) = make_token_pair();
+        mgr.install_replacement(p1, log1);
+        assert!(mgr.promote_syncing_to_healthy());
+        assert_eq!(block_on(h0.read(0, &mut rbuf)), Err(DevError::Dead));
+        assert_eq!(block_on(h0.write(0, &wbuf)), Err(DevError::Dead));
+        assert_eq!(block_on(h0.flush()), Err(DevError::Dead));
+        assert_eq!(block_on(w0.read(0, &mut rbuf)), Err(DevError::Dead));
+        assert_eq!(block_on(w0.write(0, &wbuf)), Err(DevError::Dead));
+        assert_eq!(block_on(w0.flush()), Err(DevError::Dead));
+
+        let m = mgr.metrics();
+        assert_eq!(m.read_errors, 0);
+        assert_eq!(m.write_errors, 0);
+        assert!(m.last_error.is_none());
+    }
+
+    #[test]
+    fn stale_gen_clear_dirty_and_clean_shutdown_propagate_error_without_affecting_replacement() {
+        use crate::disk::managed::test_helpers::{IoGate, ParkedTokenDev};
+        use crate::test_support::poll_once;
+
+        let make_parked = || {
+            let params = IntentParams::new([0x42; 16], [0x51; 16], 16 * 1024, 4);
+            let dev_tok = Rc::new(());
+            let intent_tok = Rc::new(());
+            let p_inner = MemDev::with_align(64 * 1024, 4096);
+            let i_inner = MemDev::with_align(params.device_len_required() as usize, 4096);
+            let i_write_gate = IoGate::new();
+            let p_dev = ParkedTokenDev {
+                inner: TokenDev::new(p_inner, Rc::clone(&dev_tok)),
+                read_gate: IoGate::new(),
+                write_gate: IoGate::new(),
+            };
+            let i_dev = ParkedTokenDev {
+                inner: TokenDev::new(i_inner, Rc::clone(&intent_tok)),
+                read_gate: IoGate::new(),
+                write_gate: Rc::clone(&i_write_gate),
+            };
+            let log = block_on(IntentLog::create(i_dev, params)).unwrap();
+            (p_dev, dev_tok, log, intent_tok, i_write_gate)
+        };
+
+        let eio = DevError::Io {
+            errno: 5,
+            transient: false,
+        };
+
+        // 1. Stale-gen `clear_dirty` returning EIO propagates `Err(IntentError::Dev(eio))`
+        //    without failing or degrading the replacement spare at install_gen == 1.
+        let (p_a, dev_tok_a, log_a, intent_tok_a, i_wg_a) = make_parked();
+        let mgr = ParityDiskManager::new_healthy(DiskRef::Parity(0), ParityKind::P, p_a, log_a);
+        assert_eq!(
+            block_on(mgr.mark_dirty(0..1)).unwrap(),
+            MarkDirtyOutcome::Marked
+        );
+        i_wg_a.arm();
+        let mut clear_fut = Box::pin(mgr.clear_dirty(&[0]));
+        assert!(poll_once(clear_fut.as_mut()).is_pending());
+        assert!(i_wg_a.parked.get());
+
+        mgr.fail();
+        let (p_b, _, log_b, _, _) = make_parked();
+        mgr.install_replacement(p_b, log_b);
+        assert_eq!(mgr.install_gen(), 1);
+        assert_eq!(mgr.health(), DiskHealth::Syncing);
+
+        i_wg_a.release(Err(eio));
+        assert_eq!(block_on(clear_fut), Err(IntentError::Dev(eio)));
+        assert_eq!(mgr.health(), DiskHealth::Syncing);
+        assert!(!mgr.intent_degraded());
+        assert_eq!(mgr.metrics().intent_errors, 0);
+        assert_eq!(mgr.metrics().failed, 0);
+        assert_eq!(Rc::strong_count(&dev_tok_a), 1);
+        assert_eq!(Rc::strong_count(&intent_tok_a), 1);
+
+        // 2. Stale-gen `set_clean_shutdown` returning EIO likewise propagates
+        //    `Err(IntentError::Dev(eio))` without affecting the replacement spare.
+        let (p_c, dev_tok_c, log_c, intent_tok_c, i_wg_c) = make_parked();
+        let mgr2 = ParityDiskManager::new_healthy(DiskRef::Parity(1), ParityKind::Q, p_c, log_c);
+        i_wg_c.arm();
+        let mut clean_fut = Box::pin(mgr2.set_clean_shutdown());
+        assert!(poll_once(clean_fut.as_mut()).is_pending());
+        assert!(i_wg_c.parked.get());
+
+        mgr2.fail();
+        let (p_d, _, log_d, _, _) = make_parked();
+        mgr2.install_replacement(p_d, log_d);
+        i_wg_c.release(Err(eio));
+        assert_eq!(block_on(clean_fut), Err(IntentError::Dev(eio)));
+        assert_eq!(mgr2.health(), DiskHealth::Syncing);
+        assert!(!mgr2.intent_degraded());
+        assert_eq!(mgr2.metrics().intent_errors, 0);
+        assert_eq!(mgr2.metrics().failed, 0);
+        assert_eq!(Rc::strong_count(&dev_tok_c), 1);
+        assert_eq!(Rc::strong_count(&intent_tok_c), 1);
+    }
+
+    #[test]
+    fn parity_accessors_report_len_io_align_and_absent_state() {
+        let params = IntentParams::new([0x42; 16], [0x51; 16], 16 * 1024, 8);
+        let make_log = || {
+            let idev = MemDev::with_align(params.device_len_required() as usize, 4096);
+            block_on(IntentLog::create(idev, params.clone())).unwrap()
+        };
+
+        let healthy = ParityDiskManager::new_healthy(
+            DiskRef::Parity(0),
+            ParityKind::P,
+            MemDev::with_align(64 * 1024, 4096),
+            make_log(),
+        );
+        assert_eq!(healthy.len(), 64 * 1024);
+        assert_eq!(healthy.io_align(), 4096);
+        assert!(healthy.healthy());
+        assert!(!healthy.is_absent());
+
+        healthy.mark_absent();
+        assert!(!healthy.healthy());
+        assert!(healthy.is_absent());
+        assert_eq!(healthy.len(), 64 * 1024);
+        assert_eq!(healthy.io_align(), 4096);
+
+        healthy.install_replacement(MemDev::with_align(128 * 1024, 512), make_log());
+        assert!(!healthy.is_absent());
+        assert!(!healthy.healthy());
+        assert_eq!(healthy.health(), DiskHealth::Syncing);
+        assert_eq!(healthy.len(), 128 * 1024);
+        assert_eq!(healthy.io_align(), 512);
+
+        let absent =
+            ParityDiskManager::<MemDev>::new_absent(DiskRef::Parity(1), ParityKind::Q, 32768, 4096);
+        assert_eq!(absent.len(), 32768);
+        assert_eq!(absent.io_align(), 4096);
+        assert!(absent.is_absent());
+        assert!(!absent.healthy());
+
+        let failed =
+            ParityDiskManager::<MemDev>::new_failed(DiskRef::Parity(2), ParityKind::R, 16384, 512);
+        assert_eq!(failed.len(), 16384);
+        assert_eq!(failed.io_align(), 512);
+        assert!(!failed.is_absent());
+        assert!(!failed.healthy());
+    }
 }

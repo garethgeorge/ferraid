@@ -384,3 +384,246 @@ impl<D: BlockDev> ArrayCore<D> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::rc::Rc;
+    use std::task::{Context, Poll};
+
+    use super::*;
+    use crate::array::{DataMemberInit, ParityMemberInit};
+    use crate::blockdev::{AlignedBuf, DevResult};
+    use crate::intent::{IntentLog, IntentParams};
+    use crate::layout::ArrayLayout;
+    use crate::meta::DEFAULT_IO_ALIGN;
+    use crate::parity::{DataSlot, ParityKind};
+    use crate::test_support::{MemDev, block_on, poll_once};
+
+    #[derive(Clone)]
+    struct RebuildGatedDev {
+        inner: MemDev,
+        gate_reads: Rc<Cell<bool>>,
+        gate_writes: Rc<Cell<bool>>,
+        gate_flush: Rc<Cell<bool>>,
+    }
+
+    impl RebuildGatedDev {
+        fn new(len: usize) -> Self {
+            Self {
+                inner: MemDev::with_align(len, 4096),
+                gate_reads: Rc::new(Cell::new(false)),
+                gate_writes: Rc::new(Cell::new(false)),
+                gate_flush: Rc::new(Cell::new(false)),
+            }
+        }
+
+        async fn wait_gate(gate: Rc<Cell<bool>>) {
+            struct Wait(Rc<Cell<bool>>);
+            impl Future for Wait {
+                type Output = ();
+                fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+                    if self.0.get() {
+                        Poll::Pending
+                    } else {
+                        Poll::Ready(())
+                    }
+                }
+            }
+            Wait(gate).await;
+        }
+    }
+
+    impl BlockDev for RebuildGatedDev {
+        fn len_bytes(&self) -> u64 {
+            self.inner.len_bytes()
+        }
+
+        fn io_align(&self) -> u32 {
+            self.inner.io_align()
+        }
+
+        async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
+            Self::wait_gate(Rc::clone(&self.gate_reads)).await;
+            self.inner.read_at(off, buf).await
+        }
+
+        async fn write_at(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
+            Self::wait_gate(Rc::clone(&self.gate_writes)).await;
+            self.inner.write_at(off, buf).await
+        }
+
+        async fn flush(&self) -> DevResult<()> {
+            Self::wait_gate(Rc::clone(&self.gate_flush)).await;
+            self.inner.flush().await
+        }
+    }
+
+    fn make_rebuild_array() -> (Rc<ArrayCore<RebuildGatedDev>>, Vec<RebuildGatedDev>, u64) {
+        let region = 8192u64;
+        let disk_len = 32 * 1024usize;
+        let region_count = disk_len as u64 / region;
+        let layout = ArrayLayout::new(region, 2, 1).unwrap();
+        let d0 = RebuildGatedDev::new(disk_len);
+        let d1 = RebuildGatedDev::new(disk_len);
+        let p0 = RebuildGatedDev::new(disk_len);
+        let params = IntentParams::new([0x42; 16], [0x51; 16], region, region_count);
+        let idev = RebuildGatedDev::new(params.device_len_required() as usize);
+        let intent = block_on(IntentLog::create(idev, params)).unwrap();
+        let core = ArrayCore::new(
+            layout,
+            DEFAULT_IO_ALIGN,
+            vec![
+                DataMemberInit::Healthy {
+                    slot: DataSlot::new(0).unwrap(),
+                    dev: d0.clone(),
+                },
+                DataMemberInit::Healthy {
+                    slot: DataSlot::new(1).unwrap(),
+                    dev: d1.clone(),
+                },
+            ],
+            vec![ParityMemberInit::Healthy {
+                kind: ParityKind::P,
+                dev: p0,
+                intent,
+            }],
+        )
+        .unwrap();
+
+        let mut w = AlignedBuf::new(4096);
+        w.as_mut_slice().fill(0x5A);
+        block_on(core.write(0, 0, &w)).unwrap();
+        block_on(core.settle()).unwrap();
+
+        (core, vec![d0, d1], disk_len as u64)
+    }
+
+    #[test]
+    fn data_rebuild_aborts_if_target_fails_while_suspended_on_lock_reconstruct_write_or_flush() {
+        let (core, data_devs, disk_len) = make_rebuild_array();
+        core.fail_disk(DiskRef::Data(0));
+
+        // 1. Fail rebuilding spare while suspended waiting on stripe RangeLock.
+        let sp1 = RebuildGatedDev::new(disk_len as usize);
+        core.replace_data_disk_at_cursor(0, sp1, 0).unwrap();
+        let lock_guard = block_on(core.locks.lock(0..1));
+        let mut step_fut = Box::pin(core.data_rebuild_step(4096));
+        assert!(poll_once(step_fut.as_mut()).is_pending());
+
+        core.fail_disk(DiskRef::Data(0));
+        drop(lock_guard);
+        let err = block_on(step_fut).unwrap_err();
+        assert!(
+            matches!(err, ArrayError::Dev(DevError::Dead)),
+            "expected Dead after lock-wait fail, got {err:?}"
+        );
+        assert_eq!(core.data[0].health(), DiskHealth::Failed);
+        assert!(!core.data_rebuild.is_active());
+
+        // 2. Fail rebuilding spare while suspended inside chunk reconstruction.
+        let sp2 = RebuildGatedDev::new(disk_len as usize);
+        core.replace_data_disk_at_cursor(0, sp2, 0).unwrap();
+        data_devs[1].gate_reads.set(true);
+        let mut step_fut = Box::pin(core.data_rebuild_step(4096));
+        assert!(poll_once(step_fut.as_mut()).is_pending());
+
+        core.fail_disk(DiskRef::Data(0));
+        data_devs[1].gate_reads.set(false);
+        let err = block_on(step_fut).unwrap_err();
+        assert!(
+            matches!(err, ArrayError::Dev(DevError::Dead)),
+            "expected Dead after mid-reconstruct fail, got {err:?}"
+        );
+        assert_eq!(core.data[0].health(), DiskHealth::Failed);
+        assert!(!core.data_rebuild.is_active());
+
+        // 3. Fail rebuilding spare while suspended inside the final chunk write
+        //    (completing Ok): must abort before flush_rebuilding() and never promote.
+        let sp3 = RebuildGatedDev::new(disk_len as usize);
+        let sp3_flushes_before = sp3.inner.flushes.get();
+        sp3.gate_writes.set(true);
+        core.replace_data_disk_at_cursor(0, sp3.clone(), disk_len - 4096)
+            .unwrap();
+        let mut step_fut = Box::pin(core.data_rebuild_step(4096));
+        assert!(poll_once(step_fut.as_mut()).is_pending());
+
+        core.fail_disk(DiskRef::Data(0));
+        sp3.gate_writes.set(false);
+        let err = block_on(step_fut).unwrap_err();
+        assert!(
+            matches!(err, ArrayError::Dev(DevError::Dead)),
+            "expected Dead before final flush after mid-write fail, got {err:?}"
+        );
+        assert_eq!(core.data[0].health(), DiskHealth::Failed);
+        assert_eq!(sp3.inner.flushes.get(), sp3_flushes_before);
+        assert!(!core.data_rebuild.is_active());
+
+        // 4. Fail rebuilding spare while suspended inside final flush_rebuilding().await
+        //    (completing Ok): must never promote to Healthy.
+        let sp4 = RebuildGatedDev::new(disk_len as usize);
+        sp4.gate_flush.set(true);
+        core.replace_data_disk_at_cursor(0, sp4.clone(), disk_len)
+            .unwrap();
+        let mut step_fut = Box::pin(core.data_rebuild_step(0));
+        assert!(poll_once(step_fut.as_mut()).is_pending());
+
+        core.fail_disk(DiskRef::Data(0));
+        sp4.gate_flush.set(false);
+        let err = block_on(step_fut).unwrap_err();
+        assert!(
+            matches!(err, ArrayError::Dev(DevError::Dead)),
+            "expected Dead after mid-flush fail, got {err:?}"
+        );
+        assert_eq!(core.data[0].health(), DiskHealth::Failed);
+        assert!(!core.data_rebuild.is_active());
+    }
+
+    #[test]
+    fn data_rebuild_regions_handles_empty_slice_and_cleans_up_dead_target() {
+        let (core, _data_devs, disk_len) = make_rebuild_array();
+        core.fail_disk(DiskRef::Data(0));
+
+        // 1. Empty slice returns Ok(()) immediately without flushing or clearing the slot.
+        let sp1 = RebuildGatedDev::new(disk_len as usize);
+        core.replace_data_disk_at_cursor(0, sp1.clone(), 16384)
+            .unwrap();
+        let flushes_before = sp1.inner.flushes.get();
+        block_on(core.data_rebuild_regions(&[])).unwrap();
+        assert_eq!(sp1.inner.flushes.get(), flushes_before);
+        assert_eq!(core.data[0].health(), DiskHealth::Rebuilding);
+        assert!(core.data_rebuild.is_active());
+
+        // 2. Target already dead at data_rebuild_regions entry returns Dead
+        //    and cleanup_dead_data_rebuild clears the active rebuild slot.
+        core.fail_disk(DiskRef::Data(0));
+        let err = block_on(core.data_rebuild_regions(&[0])).unwrap_err();
+        assert!(
+            matches!(err, ArrayError::Dev(DevError::Dead)),
+            "expected Dead for already-failed target, got {err:?}"
+        );
+        assert_eq!(core.data[0].health(), DiskHealth::Failed);
+        assert!(!core.data_rebuild.is_active());
+
+        // 3. Target fails while suspended inside data_rebuild_regions' final
+        //    flush_rebuilding().await: returns Dead and clears the active slot.
+        let sp2 = RebuildGatedDev::new(disk_len as usize);
+        sp2.gate_flush.set(true);
+        core.replace_data_disk_at_cursor(0, sp2.clone(), 16384)
+            .unwrap();
+        let mut reg_fut = Box::pin(core.data_rebuild_regions(&[0]));
+        assert!(poll_once(reg_fut.as_mut()).is_pending());
+
+        core.fail_disk(DiskRef::Data(0));
+        sp2.gate_flush.set(false);
+        let err = block_on(reg_fut).unwrap_err();
+        assert!(
+            matches!(err, ArrayError::Dev(DevError::Dead)),
+            "expected Dead after mid-flush fail in data_rebuild_regions, got {err:?}"
+        );
+        assert_eq!(core.data[0].health(), DiskHealth::Failed);
+        assert!(!core.data_rebuild.is_active());
+    }
+}

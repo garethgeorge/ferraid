@@ -728,4 +728,91 @@ mod tests {
         assert_eq!(found_b.meta.array_guid.as_guid(), g_b);
         assert_eq!(found_b.seqno, 10);
     }
+
+    #[test]
+    fn read_verified_config_img_raw_scan_and_find_host_pool_edge_cases() {
+        let tmp = tempdir();
+        let dir = tmp.path().join("pools");
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. read_verified_config_img handles missing file, non-file (directory),
+        //    and undersized regular file cleanly as None.
+        assert!(read_verified_config_img(&dir.join("missing.img")).is_none());
+        assert!(read_verified_config_img(&dir).is_none());
+        let tiny = tmp.path().join("tiny.img");
+        fs::write(&tiny, b"short").unwrap();
+        assert!(read_verified_config_img(&tiny).is_none());
+
+        // 2. find_raw_host_config_imgs handles missing base dir, non-matching subdir,
+        //    matching subdir without config.img, and non-ASCII queries.
+        assert!(
+            find_raw_host_config_imgs(Some(&tmp.path().join("no-such-dir")), "abcd").is_empty()
+        );
+        assert_eq!(normalized_hex_prefix("héllo"), None);
+        let empty_match_dir = dir.join("abcd0000111122223333444455556666");
+        fs::create_dir_all(&empty_match_dir).unwrap();
+        let other_dir = dir.join("99990000111122223333444455556666");
+        fs::create_dir_all(&other_dir).unwrap();
+        fs::write(host_config_path(&other_dir), b"x").unwrap();
+        assert!(find_raw_host_config_imgs(Some(&dir), "abcd").is_empty());
+        assert_eq!(
+            find_raw_host_config_imgs(Some(&dir), "9999"),
+            vec![host_config_path(&other_dir)]
+        );
+
+        // 3. find_host_pool: empty selector, duplicate-GUID dedup, duplicate-name ambiguity,
+        //    and find_host_pool_name_collision with/without exclude_guid.
+        let g1 = guid(61);
+        let g2 = guid(62);
+        let p1 = host_config_path(&dir.join(g1.to_hex()));
+        let p2 = host_config_path(&dir.join(g2.to_hex()));
+        create_or_ensure_config_img(&p1).unwrap();
+        create_or_ensure_config_img(&p2).unwrap();
+        smol::block_on(ConfigMirror::format(
+            vec![(FileDev::open(&p1, true).unwrap(), ReplicaId::Host(0))],
+            make_meta(g1, "dupname", ConfigPlacement::Host),
+        ))
+        .unwrap();
+        smol::block_on(ConfigMirror::format(
+            vec![(FileDev::open(&p2, true).unwrap(), ReplicaId::Host(0))],
+            make_meta(g2, "dupname", ConfigPlacement::Host),
+        ))
+        .unwrap();
+
+        let page1 = read_verified_config_img(&p1).unwrap();
+        let page2 = read_verified_config_img(&p2).unwrap();
+
+        // Empty query rejected directly by find_host_pool.
+        assert!(find_host_pool(&[], "  ").is_err());
+
+        // Duplicate entries for the exact same pool GUID deduplicate to Ok(Some).
+        let dup_same_guid = vec![(p1.clone(), page1.clone()), (p1.clone(), page1.clone())];
+        let deduped = find_host_pool(&dup_same_guid, "dupname").unwrap().unwrap();
+        assert_eq!(deduped.meta.array_guid.as_guid(), g1);
+
+        // Two distinct GUIDs sharing the same pool name produce Ambiguous error.
+        let same_name = vec![(p1, page1), (p2, page2)];
+        let err = find_host_pool(&same_name, "dupname")
+            .expect_err("duplicate pool name across distinct GUIDs must error");
+        assert!(
+            matches!(
+                err.downcast_ref::<crate::disk::select::PoolSelectError>(),
+                Some(crate::disk::select::PoolSelectError::Ambiguous(msg))
+                    if msg.contains("multiple host-registered pools named 'dupname'")
+            ),
+            "unexpected error: {err:#}"
+        );
+
+        // find_host_pool_name_collision respects exclude_guid.
+        let name = PoolName::new("dupname").unwrap();
+        let pg1 = PoolGuid::try_from(g1).unwrap();
+        let pg2 = PoolGuid::try_from(g2).unwrap();
+        assert!(find_host_pool_name_collision(&dir, &name, None).is_some());
+        assert_eq!(
+            find_host_pool_name_collision(&dir, &name, Some(pg1)),
+            Some(pg2)
+        );
+        let unique = PoolName::new("no-collision").unwrap();
+        assert_eq!(find_host_pool_name_collision(&dir, &unique, None), None);
+    }
 }

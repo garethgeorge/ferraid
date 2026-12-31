@@ -3,7 +3,8 @@ use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
 use ferraid_core::meta::{MemberRole, MetaPartUuid, PayloadPartUuid};
 
 use super::gpt_member::{
-    MemberGptWrite, member_payload_label, probe_zero_touch_member, write_and_lookup_member_gpt,
+    MemberGptWrite, ZeroTouchMember, member_payload_label, probe_zero_touch_member,
+    write_and_lookup_member_gpt,
 };
 use crate::disk::device::ReadWrite;
 use crate::disk::gpt::{
@@ -110,6 +111,35 @@ pub(super) fn validate_partition_spare_spec(
     Ok(())
 }
 
+pub(super) fn validate_partition_spare_probed(
+    spare_path: &std::path::Path,
+    probed: &ZeroTouchMember,
+    spec: &SparePrepSpec,
+) -> Result<PreparedSpareLayout> {
+    if spec.resuming
+        && let Some(expected_pu) = spec.expected_payload_uuid
+        && probed.part_uuid != expected_pu
+    {
+        bail!(
+            "resumed partition {} carries part_uuid {} != expected {expected_pu}",
+            spare_path.display(),
+            probed.part_uuid
+        );
+    }
+    if probed.usable_bytes < spec.required_len {
+        bail!(
+            "partition {} too small: {} < {}",
+            spare_path.display(),
+            probed.usable_bytes,
+            spec.required_len
+        );
+    }
+    Ok(PreparedSpareLayout::PartitionNode {
+        part_uuid: probed.part_uuid,
+        payload_len: probed.usable_bytes,
+    })
+}
+
 /// Validate AND prepare a replacement / self-reattached / resumed spare disk
 /// in a single blocking pass (called via `smol::unblock`), operating strictly
 /// on the caller's held [`VerifiedTarget<ReadWrite>`] file descriptor (zero
@@ -130,28 +160,7 @@ pub fn prepare_spare_disk(
     if is_part {
         validate_partition_spare_spec(spare_path, spec.has_config)?;
         let probed = probe_zero_touch_member(spare_path, backing.as_backing_ref())?;
-        if spec.resuming
-            && let Some(expected_pu) = spec.expected_payload_uuid
-            && probed.part_uuid != expected_pu
-        {
-            bail!(
-                "resumed partition {} carries part_uuid {} != expected {expected_pu}",
-                spare_path.display(),
-                probed.part_uuid
-            );
-        }
-        if probed.usable_bytes < spec.required_len {
-            bail!(
-                "partition {} too small: {} < {}",
-                spare_path.display(),
-                probed.usable_bytes,
-                spec.required_len
-            );
-        }
-        return Ok(PreparedSpareLayout::PartitionNode {
-            part_uuid: probed.part_uuid,
-            payload_len: probed.usable_bytes,
-        });
+        return validate_partition_spare_probed(spare_path, &probed, spec);
     }
 
     // Case B: whole disk or `.img` file — operate strictly on the held locked fd.

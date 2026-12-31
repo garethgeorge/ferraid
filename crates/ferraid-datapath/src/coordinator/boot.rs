@@ -2957,4 +2957,159 @@ mod tests {
             DEFAULT_REBUILD_CHECKPOINT_INTERVAL_SECS
         );
     }
+
+    #[test]
+    fn boot_roll_forward_drops_failed_host_replica_while_disk_replica_survives() {
+        use crate::coordinator::mailbox::{CoordMsg, DoorbellChannel};
+        use crate::disk::host_config::create_or_ensure_config_img;
+        use crate::disk::member_format::generate_guid;
+        use ferraid_core::config_store::{
+            ConfigMirror, ConfigStoreError, FailedReplica, ReplicaId,
+        };
+        use ferraid_core::file_dev::FileDev;
+        use ferraid_core::meta::{
+            ARRAY_META_FORMAT_VERSION, ConfigPlacement, DEFAULT_IO_ALIGN, MemberMeta, MemberState,
+            MetaPartUuid, PayloadPartUuid, PoolGuid, PoolName,
+        };
+        use ferraid_core::parity::{DataSlot, ParityKind};
+        use std::sync::Arc;
+
+        let dir = crate::test_support::tempdir();
+        let d0_cfg = dir.path().join("d0_rf.img");
+        let h0_cfg = dir.path().join("h0_rf.img");
+        create_or_ensure_config_img(&d0_cfg).unwrap();
+        create_or_ensure_config_img(&h0_cfg).unwrap();
+
+        let array_guid = PoolGuid::try_from(generate_guid().unwrap()).unwrap();
+        let d0_pu = PayloadPartUuid::try_from(generate_guid().unwrap()).unwrap();
+        let d0_mu = MetaPartUuid::try_from(generate_guid().unwrap()).unwrap();
+        let p0_pu = PayloadPartUuid::try_from(generate_guid().unwrap()).unwrap();
+        let p0_mu = MetaPartUuid::try_from(generate_guid().unwrap()).unwrap();
+        let meta = ArrayMeta {
+            format_version: ARRAY_META_FORMAT_VERSION,
+            config_placement: ConfigPlacement::OnDisk,
+            array_guid,
+            array_name: PoolName::new("rfdrop").unwrap(),
+            region_size: 64 << 10,
+            io_align: DEFAULT_IO_ALIGN,
+            members: vec![
+                MemberMeta::new_data(
+                    d0_pu,
+                    DataSlot::new(0).unwrap(),
+                    MemberState::Ok,
+                    1 << 20,
+                    Some(d0_mu),
+                ),
+                MemberMeta::new_parity(
+                    p0_pu,
+                    ParityKind::P,
+                    MemberState::Ok,
+                    1 << 20,
+                    0,
+                    Some(p0_mu),
+                    None,
+                ),
+            ],
+        };
+        smol::block_on(ConfigMirror::format(
+            vec![
+                (
+                    FileDev::open_locked(&d0_cfg).unwrap(),
+                    ReplicaId::Disk(d0_mu),
+                ),
+                (FileDev::open_locked(&h0_cfg).unwrap(), ReplicaId::Host(0)),
+            ],
+            meta,
+        ))
+        .unwrap();
+
+        let reactor = UringReactor::new(64).unwrap();
+        let exe = Rc::new(smol::LocalExecutor::new());
+        let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+        let mut doorbell_buf = Box::new(0u64);
+        reactor
+            .arm_doorbell(
+                channel.eventfd_raw(),
+                &mut *doorbell_buf as *mut u64 as *mut u8,
+            )
+            .unwrap();
+
+        let d0_dev = UringDev::open(&d0_cfg, reactor.clone()).unwrap();
+        let h0_dev = UringDev::open(&h0_cfg, reactor.clone()).unwrap();
+        let h0_tag_path = h0_cfg.clone();
+        let (mirror, _) = drive_to_completion_with_doorbell(
+            &exe,
+            &reactor,
+            &channel,
+            &mut doorbell_buf,
+            async move {
+                ConfigMirror::assemble_tagged(
+                    vec![
+                        (
+                            d0_dev,
+                            ReplicaId::Disk(d0_mu),
+                            MirrorReplicaTag::Disk(d0_pu),
+                        ),
+                        (
+                            h0_dev,
+                            ReplicaId::Host(0),
+                            MirrorReplicaTag::Host(h0_tag_path),
+                        ),
+                    ],
+                    Some(&array_guid),
+                )
+                .await
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(mirror.total_replicas(), 2);
+
+        let mut degraded: Option<String> = None;
+        let mut attempts = 0usize;
+        let (mirror, val) = drive_boot_roll_forward::<u32, _, _>(
+            &exe,
+            &reactor,
+            &channel,
+            &mut doorbell_buf,
+            mirror,
+            &mut degraded,
+            "roll forward config",
+            move |m| {
+                attempts += 1;
+                let a = attempts;
+                async move {
+                    if a == 1 {
+                        (
+                            m,
+                            Err((
+                                Some(FailedReplica {
+                                    index: 1,
+                                    id: ReplicaId::Host(0),
+                                }),
+                                ConfigStoreError::Dev(ferraid_core::blockdev::DevError::Io {
+                                    errno: libc::EIO,
+                                    transient: false,
+                                }),
+                            )),
+                        )
+                    } else {
+                        (m, Ok(123))
+                    }
+                }
+            },
+        )
+        .unwrap();
+
+        assert_eq!(val, 123);
+        assert_eq!(mirror.total_replicas(), 1);
+        assert_eq!(mirror.host_count(), 0);
+        assert!(
+            degraded
+                .as_deref()
+                .is_some_and(|s| s.contains(&h0_cfg.display().to_string())),
+            "expected degraded host path in {degraded:?}"
+        );
+        reactor.cancel_and_drain();
+    }
 }

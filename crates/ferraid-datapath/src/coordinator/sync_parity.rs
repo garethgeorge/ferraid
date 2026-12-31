@@ -300,7 +300,10 @@ impl SyncParityJob {
 
     async fn flush_targets_and_checkpoint(&self) -> bool {
         let live_cursors = self.current_live_cursors();
+        #[cfg(not(test))]
         let flush_res = self.state.core.flush_syncing_parities().await;
+        #[cfg(test)]
+        let flush_res = apply_test_sync_flush_fault(self.state.core.flush_syncing_parities().await);
         self.reconcile_target_transitions().await;
 
         let mut all_flushed = true;
@@ -333,8 +336,12 @@ impl SyncParityJob {
     async fn flush_all_and_checkpoint_clean_pause(&self) -> (bool, bool) {
         let live_cursors = self.current_live_cursors();
         let core_ok = self.state.flush_all_for_pause(&self.disk_label).await;
+        #[cfg(not(test))]
         let target_flushes: [Option<ferraid_core::blockdev::DevResult<()>>; MAX_PARITY] =
             self.state.core.flush_syncing_parities().await;
+        #[cfg(test)]
+        let target_flushes: [Option<ferraid_core::blockdev::DevResult<()>>; MAX_PARITY] =
+            apply_test_sync_flush_fault(self.state.core.flush_syncing_parities().await);
         self.reconcile_target_transitions().await;
 
         let mut all_flushed = true;
@@ -597,4 +604,56 @@ impl CoordState {
             job.run().await;
         });
     }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(super) enum TestSyncParityFlushFault {
+    TransientErr(usize),
+    MissingSlot(usize),
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SYNC_PARITY_FLUSH_FAULT: Cell<Option<TestSyncParityFlushFault>> =
+        const { Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) struct TestSyncParityFlushFaultGuard;
+
+#[cfg(test)]
+impl Drop for TestSyncParityFlushFaultGuard {
+    fn drop(&mut self) {
+        TEST_SYNC_PARITY_FLUSH_FAULT.with(|c| c.set(None));
+    }
+}
+
+#[cfg(test)]
+pub(super) fn inject_test_sync_parity_flush_fault(
+    fault: TestSyncParityFlushFault,
+) -> TestSyncParityFlushFaultGuard {
+    TEST_SYNC_PARITY_FLUSH_FAULT.with(|c| c.set(Some(fault)));
+    TestSyncParityFlushFaultGuard
+}
+
+#[cfg(test)]
+fn apply_test_sync_flush_fault(
+    mut flushes: [Option<ferraid_core::blockdev::DevResult<()>>; MAX_PARITY],
+) -> [Option<ferraid_core::blockdev::DevResult<()>>; MAX_PARITY] {
+    if let Some(fault) = TEST_SYNC_PARITY_FLUSH_FAULT.with(|c| c.take()) {
+        match fault {
+            TestSyncParityFlushFault::TransientErr(idx) if idx < MAX_PARITY => {
+                flushes[idx] = Some(Err(ferraid_core::blockdev::DevError::Io {
+                    errno: libc::EAGAIN,
+                    transient: true,
+                }));
+            }
+            TestSyncParityFlushFault::MissingSlot(idx) if idx < MAX_PARITY => {
+                flushes[idx] = None;
+            }
+            _ => {}
+        }
+    }
+    flushes
 }

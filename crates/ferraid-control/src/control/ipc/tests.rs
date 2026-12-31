@@ -2715,3 +2715,265 @@ fn telemetry_history_roundtrips_over_observer_and_admin_sockets() {
 
     server.shutdown().unwrap();
 }
+
+#[test]
+fn ipc_client_rejects_unexpected_response_variants_and_short_circuits_plan_and_execute() {
+    use ferraid_proto::rpc::JobHandle;
+    use std::os::unix::io::FromRawFd;
+
+    // 1. Server always replies with `RpcResponse::Pong` -> every typed helper
+    //    except `ping()` rejects it as `RpcClientError::Protocol`, while
+    //    `plan_and_execute` short-circuits on non-`Plan` PreviewPlan replies.
+    let pong_sock = sock_path("unexpected_pong");
+    let srv_pong = serve_fn(&pong_sock, |_| RpcResponse::Pong).unwrap();
+    let client = IpcClient::new(&pong_sock);
+
+    fn assert_proto<T>(res: std::result::Result<T, RpcClientError>, op: &str) {
+        let err = res
+            .err()
+            .unwrap_or_else(|| panic!("{op} must reject unexpected Pong"));
+        assert!(
+            matches!(
+                &err,
+                RpcClientError::Protocol(msg)
+                    if msg.contains(&format!("unexpected response to {op}: pong"))
+            ),
+            "{op}: expected Protocol mentioning unexpected Pong, got {err:?}"
+        );
+    }
+
+    assert_proto(client.status(), "status");
+    assert_proto(client.events(None, None, None), "events");
+    assert_proto(client.telemetry_history(None, None), "telemetry_history");
+    assert_proto(client.scrub(false), "scrub");
+    assert_proto(
+        client.job_control(OpKind::Scrub, JobAction::Pause),
+        "job_control",
+    );
+    assert_proto(client.stop(false, 1_000), "stop");
+    assert_proto(
+        client.preview_plan(PlanAction::DiskFail { disk: "d0".into() }),
+        "preview_plan",
+    );
+    assert_proto(
+        client.execute(
+            PlanAction::DiskFail { disk: "d0".into() },
+            "fp".into(),
+            1,
+            ConfirmFlags::default(),
+        ),
+        "execute",
+    );
+
+    let short_circuit = client
+        .plan_and_execute(
+            PlanAction::DiskFail { disk: "d0".into() },
+            ConfirmFlags::default(),
+        )
+        .unwrap();
+    assert!(matches!(short_circuit, RpcResponse::Pong));
+    srv_pong.shutdown().unwrap();
+
+    // 2. Execute returning `Accepted { job: Some(handle) }` succeeds with `Ok(Some(handle))`,
+    //    while `Accepted { job: None }` is rejected by both `scrub` and `execute`.
+    let job_sock = sock_path("execute_accepted_job");
+    let expected_job = JobHandle::new(OpKind::Rebuild, 55, 9);
+    let srv_job = serve_fn(&job_sock, move |req| match req {
+        RpcRequest::Execute { .. } => RpcResponse::Accepted {
+            job: Some(expected_job),
+        },
+        RpcRequest::Scrub { .. } => RpcResponse::Accepted { job: None },
+        _ => RpcResponse::Ok,
+    })
+    .unwrap();
+    let job_client = IpcClient::new(&job_sock);
+    assert_eq!(
+        job_client
+            .execute(
+                PlanAction::DiskReattach { disk: "d0".into() },
+                "fp".into(),
+                1,
+                ConfirmFlags::default(),
+            )
+            .unwrap(),
+        Some(expected_job)
+    );
+    assert!(matches!(
+        job_client.scrub(false).unwrap_err(),
+        RpcClientError::Protocol(msg) if msg.contains("unexpected response to scrub: accepted")
+    ));
+    srv_job.shutdown().unwrap();
+
+    // 3. Connect and stream non-standard I/O error classification -> RpcClientError::Io.
+    let tmp = crate::test_support::tempdir();
+    let reg_file = tmp.path().join("not_a_dir");
+    std::fs::write(&reg_file, b"file").unwrap();
+    let bad_connect_path = reg_file.join("admin.sock");
+    let conn_io_err = IpcClient::connect(&bad_connect_path).unwrap_err();
+    assert!(
+        matches!(conn_io_err, RpcClientError::Io(_)),
+        "ENOTDIR on connect must classify as RpcClientError::Io, got {conn_io_err:?}"
+    );
+
+    let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    assert!(raw_fd >= 0);
+    let unconnected = unsafe { UnixStream::from_raw_fd(raw_fd) };
+    let stream_io_err = super::client::send_wire(
+        unconnected,
+        &RpcRequest::Ping,
+        Some(Duration::from_millis(50)),
+        Some(Duration::from_millis(50)),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(stream_io_err, RpcClientError::Io(_)),
+        "ENOTCONN on unconnected stream must classify as RpcClientError::Io, got {stream_io_err:?}"
+    );
+
+    // 4. Verify `request_kind` variant names remain stable.
+    assert_eq!(request_kind(&RpcRequest::Ping), "ping");
+    assert_eq!(request_kind(&RpcRequest::Status), "status");
+    assert_eq!(
+        request_kind(&RpcRequest::Events {
+            since_seq: None,
+            limit: None,
+            wait_ms: None,
+        }),
+        "events"
+    );
+    assert_eq!(
+        request_kind(&RpcRequest::TelemetryHistory {
+            since_uptime_ms: None,
+            limit: None,
+        }),
+        "telemetry_history"
+    );
+    assert_eq!(
+        request_kind(&RpcRequest::Scrub { verify_only: false }),
+        "scrub"
+    );
+    assert_eq!(
+        request_kind(&RpcRequest::JobControl {
+            op: OpKind::Scrub,
+            action: JobAction::Pause,
+        }),
+        "job_control"
+    );
+    assert_eq!(
+        request_kind(&RpcRequest::Stop {
+            force: false,
+            timeout_ms: 1000,
+        }),
+        "stop"
+    );
+    assert_eq!(
+        request_kind(&RpcRequest::PreviewPlan {
+            action: PlanAction::DiskFail { disk: "d0".into() },
+        }),
+        "preview_plan"
+    );
+    assert_eq!(
+        request_kind(&RpcRequest::Execute {
+            action: PlanAction::DiskFail { disk: "d0".into() },
+            expected_fingerprint: "fp".into(),
+            expected_seqno: 1,
+            confirm: ConfirmFlags::default(),
+        }),
+        "execute"
+    );
+}
+
+#[test]
+fn write_json_line_timeout_fails_when_socket_send_buffer_is_saturated() {
+    let (mut writer, reader) = UnixStream::pair().unwrap();
+    writer.set_nonblocking(true).unwrap();
+    let filler = [b'x'; 4096];
+    let mut filled = 0usize;
+    loop {
+        match writer.write(&filler) {
+            Ok(0) => break,
+            Ok(n) => {
+                filled += n;
+                assert!(
+                    filled < 64 << 20,
+                    "unexpectedly wrote >64 MiB into UnixStream::pair without WouldBlock"
+                );
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+            Err(e) => panic!("unexpected write error while saturating send buffer: {e}"),
+        }
+    }
+
+    let mut async_writer = smol::Async::new(writer).unwrap();
+    let resp = WireResponse::new(
+        Some(1),
+        RpcResponse::Error {
+            code: RpcErrorCode::Internal,
+            message: "z".repeat(8192),
+        },
+    );
+    let t0 = Instant::now();
+    let err = smol::block_on(write_json_line_timeout(
+        &mut async_writer,
+        &resp,
+        Duration::from_millis(30),
+    ))
+    .unwrap_err();
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "write_json_line_timeout must abort promptly after 30ms, took {:?}",
+        t0.elapsed()
+    );
+    assert!(
+        format!("{err:#}").contains("timed out writing ipc frame"),
+        "expected write timeout error, got: {err:#}"
+    );
+
+    // Dropping peer causes write_json_line_timeout to report the underlying write error.
+    drop(reader);
+    let pipe_err = smol::block_on(write_json_line_timeout(
+        &mut async_writer,
+        &resp,
+        Duration::from_secs(1),
+    ))
+    .unwrap_err();
+    assert!(
+        format!("{pipe_err:#}").contains("write ipc frame"),
+        "expected write ipc frame error after peer close, got: {pipe_err:#}"
+    );
+}
+
+#[test]
+fn server_idle_request_read_timeout_returns_invalid_request() {
+    let path = sock_path("idle_read_timeout");
+    let server = serve_fn(&path, test_handler).unwrap();
+
+    let mut stream = UnixStream::connect(&path).unwrap();
+    stream
+        .set_read_timeout(Some(IO_TIMEOUT + Duration::from_secs(4)))
+        .unwrap();
+    // Send a partial frame with no trailing newline and leave the socket open
+    // past the server's `IO_TIMEOUT` so `handle_connection` times out reading.
+    stream.write_all(b"{\"protocol_version\":2").unwrap();
+    stream.flush().unwrap();
+
+    let mut line = String::new();
+    let n = BufReader::new(stream).read_line(&mut line).unwrap();
+    assert!(n > 0, "server must emit timeout error reply before closing");
+    let resp: WireResponse = serde_json::from_str(line.trim_end()).unwrap();
+    assert_eq!(resp.protocol_version, PROTOCOL_VERSION);
+    assert_eq!(resp.id, None);
+    assert!(
+        matches!(
+            &resp.resp,
+            RpcResponse::Error {
+                code: RpcErrorCode::InvalidRequest,
+                message,
+            } if message.contains("timed out reading request")
+        ),
+        "expected InvalidRequest read timeout error, got: {:?}",
+        resp.resp
+    );
+
+    server.shutdown().unwrap();
+}

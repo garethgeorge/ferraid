@@ -2731,4 +2731,319 @@ mod tests {
             assert_eq!(mirror.next_seqno(), next_before);
         });
     }
+
+    #[test]
+    fn roll_forward_flush_error_on_clean_replica_fails_fast_with_replica_id() {
+        block_on(async {
+            let m = meta();
+            let d0 = cfg_dev();
+            let d1 = cfg_dev();
+            write_slot(&d0, 0, 1, 1, Hash128::ZERO, &m).await.unwrap();
+            write_slot(&d1, 0, 1, 1, Hash128::ZERO, &m).await.unwrap();
+
+            let mut mirror = ConfigMirror::read_agree(
+                vec![(d0.clone(), meta_id(1)), (d1.clone(), meta_id(2))],
+                Some(&m.array_guid),
+            )
+            .await
+            .unwrap();
+            assert_eq!(mirror.replicas[0].repair, ReplicaRepair::Clean);
+            assert_eq!(mirror.replicas[1].repair, ReplicaRepair::Clean);
+
+            let eio = DevError::Io {
+                errno: 5,
+                transient: false,
+            };
+            d0.set_fail_flush(Some(eio));
+            let d1_flushes_before = d1.flushes.get();
+
+            let err = mirror.roll_forward_reporting_failed().await.unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    (
+                        Some(FailedReplica { index: 0, id }),
+                        ConfigStoreError::Dev(e)
+                    ) if id == meta_id(1) && e == eio
+                ),
+                "unexpected error: {err:?}"
+            );
+            assert_eq!(
+                d1.flushes.get(),
+                d1_flushes_before,
+                "roll_forward must stop immediately after first flush error"
+            );
+        });
+    }
+
+    #[test]
+    fn error_mapping_and_select_primary_error_rank_fatal_host_above_non_fatal() {
+        let eio = DevError::Io {
+            errno: 5,
+            transient: false,
+        };
+        let transient = DevError::Io {
+            errno: 11,
+            transient: true,
+        };
+        assert!(matches!(
+            map_write_err(AbSlotWriteError::DevWrite(eio), 3),
+            (false, ConfigStoreError::Dev(e)) if e == eio
+        ));
+        assert!(matches!(
+            map_write_err(AbSlotWriteError::DevFlush(eio), 3),
+            (true, ConfigStoreError::Dev(e)) if e == eio
+        ));
+        assert!(matches!(
+            map_write_err(
+                AbSlotWriteError::DeviceTooSmall {
+                    required: CONFIG_MIN_BYTES,
+                    available: 4096,
+                },
+                3,
+            ),
+            (
+                false,
+                ConfigStoreError::ReplicaTooSmall {
+                    required: CONFIG_MIN_BYTES,
+                    available: 4096,
+                }
+            )
+        ));
+        assert!(matches!(
+            map_write_err(
+                AbSlotWriteError::Frame(FrameError::PayloadTooLarge(999)),
+                42
+            ),
+            (
+                false,
+                ConfigStoreError::Invalid(MetaError::TooManyMembers(42))
+            )
+        ));
+        assert!(matches!(
+            map_write_err(AbSlotWriteError::Frame(FrameError::Truncated), 42),
+            (false, ConfigStoreError::Dev(DevError::InvalidRange))
+        ));
+
+        // Fatal Host (rank 2) beats non-fatal Disk (rank 1).
+        let primary = select_primary_error(vec![
+            (
+                Some(FailedReplica {
+                    index: 0,
+                    id: meta_id(1),
+                }),
+                ConfigStoreError::Dev(transient),
+            ),
+            (
+                Some(FailedReplica {
+                    index: 1,
+                    id: ReplicaId::Host(0),
+                }),
+                ConfigStoreError::Dev(eio),
+            ),
+        ]);
+        assert!(matches!(primary, ConfigStoreError::Dev(e) if e == eio));
+
+        // Fatal Disk (rank 3) beats fatal Host (rank 2).
+        let disk_fatal = DevError::Dead;
+        let primary2 = select_primary_error(vec![
+            (
+                Some(FailedReplica {
+                    index: 0,
+                    id: ReplicaId::Host(0),
+                }),
+                ConfigStoreError::Dev(eio),
+            ),
+            (
+                Some(FailedReplica {
+                    index: 1,
+                    id: meta_id(2),
+                }),
+                ConfigStoreError::Dev(disk_fatal),
+            ),
+        ]);
+        assert!(matches!(primary2, ConfigStoreError::Dev(e) if e == disk_fatal));
+        assert!(matches!(
+            select_primary_error(vec![]),
+            ConfigStoreError::NoValidConfig
+        ));
+    }
+
+    #[test]
+    fn format_and_force_adopt_validate_empty_and_undersized_replicas() {
+        block_on(async {
+            let m = meta();
+            assert!(matches!(
+                ConfigMirror::<MemDev, ()>::format_tagged(vec![], m.clone())
+                    .await
+                    .err()
+                    .unwrap(),
+                ConfigStoreError::NoValidConfig
+            ));
+
+            let ok_dev = cfg_dev();
+            let small_dev = MemDev::new(4096);
+            assert!(matches!(
+                ConfigMirror::format_tagged(
+                    vec![
+                        (ok_dev.clone(), meta_id(1), ()),
+                        (small_dev.clone(), meta_id(2), ()),
+                    ],
+                    m.clone(),
+                )
+                .await
+                .err()
+                .unwrap(),
+                ConfigStoreError::ReplicaTooSmall {
+                    required: CONFIG_MIN_BYTES,
+                    available: 4096,
+                }
+            ));
+            assert_eq!(
+                ok_dev.flushes.get(),
+                0,
+                "undersized peer must fail before writing any disk"
+            );
+
+            let accepted = DecodedConfigPage {
+                seqno: 1,
+                epoch: 1,
+                payload_hash: canonical_meta_hash(&m).unwrap(),
+                parent_hash: Hash128::ZERO,
+                meta: m.clone(),
+            };
+            assert!(matches!(
+                ConfigMirror::<MemDev, ()>::force_adopt(vec![], &accepted, 0)
+                    .await
+                    .err()
+                    .unwrap(),
+                ConfigStoreError::NoValidConfig
+            ));
+            assert!(matches!(
+                ConfigMirror::force_adopt(vec![(small_dev, meta_id(2), ())], &accepted, 0)
+                    .await
+                    .err()
+                    .unwrap(),
+                ConfigStoreError::ReplicaTooSmall {
+                    required: CONFIG_MIN_BYTES,
+                    available: 4096,
+                }
+            ));
+        });
+    }
+
+    #[test]
+    fn try_update_skips_undersized_replica_and_rejects_post_edit_invalid_meta() {
+        block_on(async {
+            let m = meta();
+            let d0 = cfg_dev();
+            let mut mirror = ConfigMirror::format(vec![(d0.clone(), meta_id(1))], m.clone())
+                .await
+                .unwrap();
+
+            // Post-edit validation rejection leaves seqno and next_seqno untouched.
+            let next_before = mirror.next_seqno();
+            let invalid_out = mirror
+                .try_update_reporting_failed(|doc| {
+                    doc.members.clear();
+                    Ok(())
+                })
+                .await;
+            assert!(matches!(
+                invalid_out,
+                ConfigUpdateOutcome::Aborted { ref failed }
+                    if failed.len() == 1
+                        && failed[0].0.is_none()
+                        && matches!(failed[0].1, ConfigStoreError::Invalid(_))
+            ));
+            assert_eq!(mirror.seqno(), 1);
+            assert_eq!(mirror.next_seqno(), next_before);
+
+            // Undersized peer is skipped while healthy replica commits.
+            let tiny = MemDev::new(4096);
+            mirror.push_replica(tiny, meta_id(2));
+            let partial = mirror
+                .update_reporting_failed(|doc| doc.array_name = pool_name("skip-tiny"))
+                .await;
+            assert!(matches!(
+                partial,
+                ConfigUpdateOutcome::Committed {
+                    seqno: 2,
+                    durable_replicas: 1,
+                    ref failed,
+                    ..
+                } if failed.len() == 1
+                    && failed[0].0 == Some(FailedReplica { index: 1, id: meta_id(2) })
+                    && matches!(
+                        failed[0].1,
+                        ConfigStoreError::ReplicaTooSmall {
+                            required: CONFIG_MIN_BYTES,
+                            available: 4096,
+                        }
+                    )
+            ));
+
+            // If every replica is undersized, abort without advancing next_seqno.
+            let mut tiny_only = ConfigMirror::format(vec![(cfg_dev(), meta_id(1))], m)
+                .await
+                .unwrap();
+            tiny_only.set_replicas(vec![(MemDev::new(4096), meta_id(2))]);
+            let next_before = tiny_only.next_seqno();
+            let all_tiny = tiny_only
+                .update_reporting_failed(|doc| doc.array_name = pool_name("all-tiny"))
+                .await;
+            assert!(matches!(
+                all_tiny,
+                ConfigUpdateOutcome::Aborted { ref failed }
+                    if failed.len() == 1
+                        && failed[0].0 == Some(FailedReplica { index: 0, id: meta_id(2) })
+                        && matches!(
+                            failed[0].1,
+                            ConfigStoreError::ReplicaTooSmall {
+                                required: CONFIG_MIN_BYTES,
+                                available: 4096,
+                            }
+                        )
+            ));
+            assert_eq!(tiny_only.next_seqno(), next_before);
+        });
+    }
+
+    #[test]
+    fn read_agree_ignores_blank_clearing_syncing_and_inactive_disk_replicas() {
+        block_on(async {
+            let mut m = meta();
+            let mut clearing = data_member(4, 2);
+            clearing.state = MemberState::Clearing;
+            let mut syncing = parity_member(5, ParityKind::Q);
+            syncing.state = MemberState::Syncing;
+            let mut failed = parity_member(6, ParityKind::R);
+            failed.state = MemberState::Failed;
+            m.members.push(clearing);
+            m.members.push(syncing);
+            m.members.push(failed);
+
+            let ok_dev = cfg_dev();
+            write_slot(&ok_dev, 0, 1, 1, Hash128::ZERO, &m)
+                .await
+                .unwrap();
+            let blank_clearing = cfg_dev();
+            let blank_syncing = cfg_dev();
+            let blank_failed = cfg_dev();
+
+            let mirror = ConfigMirror::read_agree_tagged(
+                vec![
+                    (ok_dev, meta_id(1), ()),
+                    (blank_clearing, meta_id(4), ()),
+                    (blank_syncing, meta_id(5), ()),
+                    (blank_failed, meta_id(6), ()),
+                ],
+                Some(&m.array_guid),
+            )
+            .await
+            .unwrap();
+            assert_eq!(mirror.total_replicas(), 1);
+            assert_eq!(mirror.seqno(), 1);
+        });
+    }
 }

@@ -290,4 +290,44 @@ mod tests {
         }
         assert!(seen.into_iter().all(|v| v));
     }
+
+    #[test]
+    fn op_unit_name_and_job_terminal_state_accessors_cover_all_variants() {
+        assert_eq!(OpUnit::Bytes.name(), "bytes");
+        assert_eq!(OpUnit::Regions.name(), "regions");
+
+        let succeeded = JobTerminalState::Succeeded;
+        assert_eq!(succeeded.as_str(), "succeeded");
+        assert!(succeeded.is_ok());
+        assert!(!succeeded.is_aborted());
+        assert!(!succeeded.is_failed());
+        assert_eq!(succeeded.error_message(), None);
+        assert_eq!(succeeded.to_string(), "succeeded");
+
+        let cancelled = JobTerminalState::Cancelled;
+        assert_eq!(cancelled.as_str(), "cancelled");
+        assert!(!cancelled.is_ok());
+        assert!(cancelled.is_aborted());
+        assert!(!cancelled.is_failed());
+        assert_eq!(cancelled.error_message(), None);
+        assert_eq!(cancelled.to_string(), "cancelled");
+
+        let interrupted = JobTerminalState::Interrupted;
+        assert_eq!(interrupted.as_str(), "interrupted");
+        assert!(!interrupted.is_ok());
+        assert!(interrupted.is_aborted());
+        assert!(!interrupted.is_failed());
+        assert_eq!(interrupted.error_message(), None);
+        assert_eq!(interrupted.to_string(), "interrupted");
+
+        let failed = JobTerminalState::Failed {
+            message: "io error".to_string(),
+        };
+        assert_eq!(failed.as_str(), "failed");
+        assert!(!failed.is_ok());
+        assert!(!failed.is_aborted());
+        assert!(failed.is_failed());
+        assert_eq!(failed.error_message(), Some("io error"));
+        assert_eq!(failed.to_string(), "failed: io error");
+    }
 }

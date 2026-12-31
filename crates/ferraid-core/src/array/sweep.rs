@@ -831,4 +831,392 @@ mod tests {
         assert_eq!(guard2.finish().unwrap(), 20);
         assert!(!slot.is_active());
     }
+
+    use std::cell::Cell;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::rc::Rc;
+    use std::task::Context;
+
+    use crate::array::{DataMemberInit, DiskHealth, ParityMemberInit, VerifyReport};
+    use crate::blockdev::{DevError, DevResult};
+    use crate::disk_ref::DiskRef;
+    use crate::intent::{IntentLog, IntentParams};
+    use crate::layout::ArrayLayout;
+    use crate::meta::DEFAULT_IO_ALIGN;
+    use crate::parity::{DataSlot, ParityKind};
+    use crate::test_support::{MemDev, block_on};
+
+    #[derive(Clone)]
+    struct SweepGatedDev {
+        inner: MemDev,
+        gate_reads: Rc<Cell<bool>>,
+        gate_writes: Rc<Cell<bool>>,
+    }
+
+    impl SweepGatedDev {
+        fn new(len: usize) -> Self {
+            Self {
+                inner: MemDev::with_align(len, 4096),
+                gate_reads: Rc::new(Cell::new(false)),
+                gate_writes: Rc::new(Cell::new(false)),
+            }
+        }
+
+        async fn wait_gate(gate: Rc<Cell<bool>>) {
+            struct Wait(Rc<Cell<bool>>);
+            impl Future for Wait {
+                type Output = ();
+                fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+                    if self.0.get() {
+                        Poll::Pending
+                    } else {
+                        Poll::Ready(())
+                    }
+                }
+            }
+            Wait(gate).await;
+        }
+    }
+
+    impl BlockDev for SweepGatedDev {
+        fn len_bytes(&self) -> u64 {
+            self.inner.len_bytes()
+        }
+        fn io_align(&self) -> u32 {
+            self.inner.io_align()
+        }
+        async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
+            Self::wait_gate(Rc::clone(&self.gate_reads)).await;
+            self.inner.read_at(off, buf).await
+        }
+        async fn write_at(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
+            Self::wait_gate(Rc::clone(&self.gate_writes)).await;
+            self.inner.write_at(off, buf).await
+        }
+        async fn flush(&self) -> DevResult<()> {
+            self.inner.flush().await
+        }
+    }
+
+    fn make_sweep_array(
+        data_lens: &[usize],
+        n_parity: usize,
+        region: u64,
+    ) -> (
+        Rc<ArrayCore<SweepGatedDev>>,
+        Vec<SweepGatedDev>,
+        Vec<SweepGatedDev>,
+        IntentParams,
+    ) {
+        let max_len = data_lens.iter().copied().max().unwrap();
+        let region_count = (max_len as u64).div_ceil(region);
+        let layout = ArrayLayout::new(region, data_lens.len() as u32, n_parity as u32).unwrap();
+        let params = IntentParams::new([0x42; 16], [0x51; 16], region, region_count);
+        let ilen = params.device_len_required() as usize;
+
+        let data_devs: Vec<SweepGatedDev> =
+            data_lens.iter().map(|&l| SweepGatedDev::new(l)).collect();
+        let parity_devs: Vec<SweepGatedDev> =
+            (0..n_parity).map(|_| SweepGatedDev::new(max_len)).collect();
+
+        let data_init = data_devs
+            .iter()
+            .enumerate()
+            .map(|(i, dev)| DataMemberInit::Healthy {
+                slot: DataSlot::new(i as u8).unwrap(),
+                dev: dev.clone(),
+            })
+            .collect();
+        let parity_init = parity_devs
+            .iter()
+            .enumerate()
+            .map(|(j, dev)| {
+                let idev = SweepGatedDev::new(ilen);
+                let intent = block_on(IntentLog::create(idev, params.clone())).unwrap();
+                ParityMemberInit::Healthy {
+                    kind: ParityKind::try_from(j as u8).unwrap(),
+                    dev: dev.clone(),
+                    intent,
+                }
+            })
+            .collect();
+
+        let core = ArrayCore::new(layout, DEFAULT_IO_ALIGN, data_init, parity_init).unwrap();
+        (core, data_devs, parity_devs, params)
+    }
+
+    #[test]
+    fn degraded_verify_zero_fills_past_eof_ragged_data_slots() {
+        // Ragged P=2 array: Data(0) is 8 KiB while Data(1), Data(2), P, Q are 16 KiB.
+        let (core, _data_devs, parity_devs, _params) =
+            make_sweep_array(&[8192, 16384, 16384], 2, 8192);
+
+        let mut b0 = AlignedBuf::new(8192);
+        b0.as_mut_slice().fill(0xA5);
+        let mut b1 = AlignedBuf::new(16384);
+        b1.as_mut_slice().fill(0x3C);
+        let mut b2 = AlignedBuf::new(16384);
+        b2.as_mut_slice().fill(0x69);
+        block_on(core.write(0, 0, &b0)).unwrap();
+        block_on(core.write(1, 0, &b1)).unwrap();
+        block_on(core.write(2, 0, &b2)).unwrap();
+        block_on(core.settle()).unwrap();
+
+        // Fail Data(1): P=2 still has healthy_parity (2) > missing_data (1).
+        core.fail_disk(DiskRef::Data(1));
+        assert!(core.can_verify());
+
+        let p0_writes_before = core.parity[0].metrics().dev_writes;
+        let p1_writes_before = core.parity[1].metrics().dev_writes;
+
+        // First chunk [0..8192) populates bufs.shards[0] with non-zero 0xA5;
+        // second chunk [8192..16384) is past Data(0)'s EOF so read_consistency_codeword
+        // must zero-fill bufs.shards[0] and skip reading Data(0).
+        let r1 = block_on(core.verify_step(8192)).unwrap();
+        assert!(!r1.progress.done);
+        assert_eq!(r1.clean_bytes, 8192);
+        assert_eq!(r1.mismatched_bytes, 0);
+
+        let r2 = block_on(core.verify_step(8192)).unwrap();
+        assert!(r2.progress.done);
+        assert_eq!(r2.clean_bytes, 16384);
+        assert_eq!(r2.mismatched_bytes, 0);
+        assert_eq!(core.parity[0].metrics().dev_writes, p0_writes_before);
+        assert_eq!(core.parity[1].metrics().dev_writes, p1_writes_before);
+
+        // Corrupt Q at past-EOF stripe [8192..16384): stepping 8 KiB at a time,
+        // [0..8192) stays clean while [8192..16384) detects the mismatch without
+        // issuing any writes.
+        parity_devs[1].inner.data.borrow_mut()[8192..12288].fill(0xFF);
+        let r_bad1 = block_on(core.verify_step(8192)).unwrap();
+        assert!(!r_bad1.progress.done);
+        assert_eq!(r_bad1.clean_bytes, 8192);
+        assert_eq!(r_bad1.mismatched_bytes, 0);
+        let r_bad2 = block_on(core.verify_step(8192)).unwrap();
+        assert!(r_bad2.progress.done);
+        assert_eq!(r_bad2.clean_bytes, 8192);
+        assert_eq!(r_bad2.mismatched_bytes, 8192);
+        assert_eq!(core.parity[0].metrics().dev_writes, p0_writes_before);
+        assert_eq!(core.parity[1].metrics().dev_writes, p1_writes_before);
+    }
+
+    #[test]
+    fn read_consistency_codeword_rejects_insufficient_healthy_parity() {
+        // Direct check of the local defensive guard in read_consistency_codeword
+        // (unreachable through verify_step due to the synchronous can_verify() pre-check).
+        let (core, _data_devs, _parity_devs, _params) = make_sweep_array(&[16384, 16384], 2, 8192);
+        core.fail_disk(DiskRef::Data(0));
+        core.fail_disk(DiskRef::Parity(1));
+
+        let slot: SweepSlot<VerifyReport, ConsistencyBufs> = SweepSlot::new();
+        slot.install(VerifyReport::new_report(16384), None);
+        let (mut step, _) = block_on(slot.begin_existing(
+            ArrayError::Geometry("none"),
+            Clone::clone,
+            |_, _| true,
+            || ConsistencyBufs::new(2, 2, 4096, false),
+        ))
+        .unwrap();
+        let (tok, bufs) = step.split_mut();
+        let bufs = bufs.unwrap();
+        let err = match block_on(core.read_consistency_codeword(tok, 0, false, bufs)) {
+            Ok(_) => panic!("expected insufficient parity geometry error"),
+            Err(e) => e,
+        };
+        assert!(matches!(
+            err,
+            ArrayError::Geometry("verify requires at least missing_data + 1 healthy parity disks")
+        ));
+    }
+
+    #[test]
+    fn consistency_sweep_cancels_between_data_read_waves() {
+        // Wide array (N = DATA_IO_BATCH + 2) spans two data read waves in
+        // read_consistency_codeword. Cancel while parked in wave 1 and verify
+        // wave 2 aborts with Cancelled without reading wave-2 disks.
+        let lens = vec![8192usize; DATA_IO_BATCH + 2];
+        let (core, data_devs, _parity_devs, _params) = make_sweep_array(&lens, 1, 8192);
+        block_on(core.settle()).unwrap();
+
+        let wave2_reads_before = core.data[DATA_IO_BATCH].metrics().dev_reads;
+        data_devs[0].gate_reads.set(true);
+        let mut s_fut = Box::pin(core.scrub_step(4096));
+        assert!(poll_once(s_fut.as_mut()).is_pending());
+
+        assert!(core.cancel_scrub().is_some());
+        data_devs[0].gate_reads.set(false);
+        let err = block_on(s_fut).unwrap_err();
+        assert!(
+            matches!(err, ArrayError::Cancelled),
+            "expected Cancelled between data read waves, got {err:?}"
+        );
+        assert_eq!(
+            core.data[DATA_IO_BATCH].metrics().dev_reads,
+            wave2_reads_before
+        );
+    }
+
+    #[test]
+    fn consistency_sweep_aborts_on_post_lock_and_mid_read_degradation() {
+        // 1. Post-step_lock degradation while a pre-existing active run stays in slot:
+        //    step 1 advances 4 KiB (leaving slot active at cursor 4096), step 2
+        //    waits on step_lock, Data(0) fails before step 2 polls -> aborts slot.
+        let (core1, data_devs1, _parity_devs1, _params1) =
+            make_sweep_array(&[16384, 16384], 1, 8192);
+        block_on(core1.settle()).unwrap();
+
+        data_devs1[0].gate_reads.set(true);
+        let mut step1 = Box::pin(core1.scrub_step(4096));
+        assert!(poll_once(step1.as_mut()).is_pending());
+
+        let mut step2 = Box::pin(core1.scrub_step(4096));
+        assert!(poll_once(step2.as_mut()).is_pending());
+
+        data_devs1[0].gate_reads.set(false);
+        let r1 = block_on(step1).unwrap();
+        assert!(!r1.progress.done);
+        assert_eq!(r1.progress.cursor, 4096);
+        assert!(core1.scrub.is_active());
+
+        core1.fail_disk(DiskRef::Data(0));
+        let err = block_on(step2).unwrap_err();
+        assert!(
+            matches!(err, ArrayError::Geometry("scrub requires a healthy array")),
+            "expected post-step_lock geometry abort, got {err:?}"
+        );
+        assert!(!core1.scrub.is_active());
+
+        // 2. Mid-read healthy scrub degradation (post-read !all_healthy() check).
+        let (core2, data_devs2, _parity_devs2, _params2) =
+            make_sweep_array(&[16384, 16384], 1, 8192);
+        block_on(core2.settle()).unwrap();
+
+        data_devs2[0].gate_reads.set(true);
+        let mut s_fut = Box::pin(core2.scrub_step(4096));
+        assert!(poll_once(s_fut.as_mut()).is_pending());
+
+        core2.fail_disk(DiskRef::Data(0));
+        data_devs2[0].gate_reads.set(false);
+        let err = block_on(s_fut).unwrap_err();
+        assert!(
+            matches!(err, ArrayError::Geometry("scrub requires a healthy array")),
+            "expected mid-read healthy scrub abort, got {err:?}"
+        );
+        assert!(!core2.scrub.is_active());
+
+        // 3. Mid-read scrub parity replacement ABA: parity[0] is failed, replaced,
+        //    and promoted back to Healthy at install_gen == 1 while scrub is parked
+        //    mid-read; all_healthy() is true again, but gen-0 p_leases[0] fails
+        //    is_valid() before repair write and aborts cleanly.
+        let (core3, data_devs3, parity_devs3, params3) = make_sweep_array(&[16384, 16384], 1, 8192);
+        block_on(core3.settle()).unwrap();
+        // Poison gen-0 parity so verify_codeword_sync detects a mismatch and enters repair.
+        parity_devs3[0].inner.data.borrow_mut()[0..4096].fill(0xEE);
+
+        data_devs3[0].gate_reads.set(true);
+        let mut aba_fut = Box::pin(core3.scrub_step(4096));
+        assert!(poll_once(aba_fut.as_mut()).is_pending());
+
+        core3.fail_disk(DiskRef::Parity(0));
+        let sp = SweepGatedDev::new(16384);
+        let sp_idev = SweepGatedDev::new(params3.device_len_required() as usize);
+        let sp_log = block_on(IntentLog::create(sp_idev, params3)).unwrap();
+        core3
+            .replace_parity_disk_at_cursor(0, sp.clone(), sp_log, 16384)
+            .unwrap();
+        let sync_done = block_on(core3.parity_sync_step(0)).unwrap();
+        assert!(sync_done.progress.done);
+        assert!(core3.all_healthy());
+
+        let sp_writes_before = core3.parity[0].metrics().dev_writes;
+        data_devs3[0].gate_reads.set(false);
+        let err = block_on(aba_fut).unwrap_err();
+        assert!(
+            matches!(err, ArrayError::Geometry("scrub requires a healthy array")),
+            "expected stale-lease parity ABA abort, got {err:?}"
+        );
+        assert_eq!(core3.parity[0].metrics().dev_writes, sp_writes_before);
+        assert!(!core3.scrub.is_active());
+
+        // 4. Mid-read degraded verify degradation (losing last spare parity).
+        let (core4, data_devs4, _parity_devs4, _params4) =
+            make_sweep_array(&[16384, 16384], 2, 8192);
+        block_on(core4.settle()).unwrap();
+        core4.fail_disk(DiskRef::Data(0));
+        assert!(core4.can_verify());
+
+        data_devs4[1].gate_reads.set(true);
+        let mut v_fut = Box::pin(core4.verify_step(4096));
+        assert!(poll_once(v_fut.as_mut()).is_pending());
+
+        core4.fail_disk(DiskRef::Parity(1));
+        assert!(!core4.can_verify());
+        data_devs4[1].gate_reads.set(false);
+        let err = block_on(v_fut).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ArrayError::Geometry(
+                    "verify requires at least missing_data + 1 healthy parity disks"
+                )
+            ),
+            "expected mid-read degraded verify abort, got {err:?}"
+        );
+        assert!(!core4.verify.is_active());
+    }
+
+    #[test]
+    fn scrub_final_flush_handles_lost_parity_transient_and_fatal_errors() {
+        let eagain = DevError::Io {
+            errno: 11,
+            transient: true,
+        };
+        let eio = DevError::Io {
+            errno: 5,
+            transient: false,
+        };
+
+        // 1. Parity fails while final repair write is parked (completing Ok):
+        //    reaches final flush, sees as_healthy() == None, aborts scrub.
+        let (core1, _data_devs1, parity_devs1, _params1) = make_sweep_array(&[8192, 8192], 1, 8192);
+        block_on(core1.settle()).unwrap();
+        parity_devs1[0].inner.data.borrow_mut()[0..8192].fill(0xCC);
+
+        parity_devs1[0].gate_writes.set(true);
+        let mut s_fut = Box::pin(core1.scrub_step(8192));
+        assert!(poll_once(s_fut.as_mut()).is_pending());
+
+        core1.fail_disk(DiskRef::Parity(0));
+        parity_devs1[0].gate_writes.set(false);
+        let err = block_on(s_fut).unwrap_err();
+        assert!(
+            matches!(err, ArrayError::Geometry("scrub requires a healthy array")),
+            "expected lost-parity final-flush abort, got {err:?}"
+        );
+        assert!(!core1.scrub.is_active());
+
+        // 2. Transient final-flush error keeps scrub active and retryable.
+        let (core2, _data_devs2, parity_devs2, _params2) = make_sweep_array(&[8192, 8192], 1, 8192);
+        block_on(core2.settle()).unwrap();
+        parity_devs2[0].inner.set_fail_flush(Some(eagain));
+        let err = block_on(core2.scrub_step(8192)).unwrap_err();
+        assert!(matches!(err, ArrayError::Dev(e) if e == eagain));
+        assert_eq!(core2.parity[0].health(), DiskHealth::Healthy);
+        assert!(core2.scrub.is_active());
+
+        parity_devs2[0].inner.set_fail_flush(None);
+        let rep = block_on(core2.scrub_step(0)).unwrap();
+        assert!(rep.progress.done);
+        assert!(!core2.scrub.is_active());
+
+        // 3. Fatal final-flush error fails parity and aborts scrub slot.
+        let (core3, _data_devs3, parity_devs3, _params3) = make_sweep_array(&[8192, 8192], 1, 8192);
+        block_on(core3.settle()).unwrap();
+        parity_devs3[0].inner.set_fail_flush(Some(eio));
+        let err = block_on(core3.scrub_step(8192)).unwrap_err();
+        assert!(matches!(err, ArrayError::Dev(e) if e == eio));
+        assert_eq!(core3.parity[0].health(), DiskHealth::Failed);
+        assert!(!core3.scrub.is_active());
+    }
 }

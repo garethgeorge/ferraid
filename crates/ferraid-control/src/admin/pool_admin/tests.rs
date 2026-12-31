@@ -4906,3 +4906,1004 @@ fn shrink_then_grow_clearing_cleans_stale_nonzero_parity_tail() {
     boot.handle.shutdown();
     boot.join.join().unwrap().unwrap();
 }
+
+#[test]
+fn offline_add_and_remove_bump_syncing_parity_epoch_and_fence_stale_checkpoints() {
+    use ferraid_core::array::OpKind;
+    use ferraid_core::checkpoints::{TaskCheckpoint, TaskCheckpoints, TaskKind};
+    use ferraid_datapath::coordinator::{StartOptions, spawn_with_options};
+    use ferraid_datapath::disk::checkpoints::write_checkpoints;
+    use ferraid_proto::status::{JobOutcome, JobTerminalState};
+    use std::os::unix::fs::FileExt;
+    use std::time::{Duration, Instant};
+
+    let dir = tempdir();
+    let pools_dir = dir.path().join("pools");
+    let run_dir = dir.path().join("run");
+    let pool_name = "syncepoch";
+
+    let d0 = dir.path().join("d0.img");
+    let d1 = dir.path().join("d1.img");
+    let p0 = dir.path().join("p0.img");
+    let p1 = dir.path().join("p1.img");
+    let d_clear = dir.path().join("d_clear.img");
+    let d_adopt = dir.path().join("d_adopt.img");
+    for p in [&d0, &d1, &d_clear] {
+        make_disk(p, 12 << 20);
+    }
+    for p in [&p0, &p1] {
+        make_disk(p, 14 << 20);
+    }
+    make_gpt_disk(&d_adopt, 12 << 20, "adopt-sync");
+    stamp_xfs_magic(&d_adopt, 1 << 20, &[0x44; 16]);
+
+    let created = create_pool_in(
+        pool_name,
+        &[d0.clone(), d1.clone()],
+        std::slice::from_ref(&p0),
+        ConfigPlacement::OnDisk,
+        DataInitMode::Fresh,
+        &pools_dir,
+    );
+    let pool_guid = PoolGuid::try_from(created.array_guid).unwrap();
+    let pool_id = created.array_guid.to_hex();
+
+    // Add parity-1 offline so it starts in MemberState::Syncing at parity_epoch == 0.
+    let base_attached = AttachedSet::new(&[&d0, &d1, &p0]);
+    let rep_p1 = add_disks_with_options(
+        pool_name,
+        &base_attached.scan(),
+        &[],
+        std::slice::from_ref(&p1),
+        &AddOptions {
+            host_config_dir: Some(pools_dir.clone()),
+            run_dir: Some(run_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rep_p1.added[0].0, "parity-1");
+
+    let scan_with_p1 = AttachedSet::new(&[&d0, &d1, &p0, &p1]);
+    let p1_pu = {
+        let lp = open_pool_in(pool_name, &scan_with_p1.scan(), Some(&pools_dir)).unwrap();
+        let p0_m = lp
+            .meta
+            .members
+            .iter()
+            .find(|m| m.label() == "parity-0")
+            .unwrap();
+        let p1_m = lp
+            .meta
+            .members
+            .iter()
+            .find(|m| m.label() == "parity-1")
+            .unwrap();
+        assert_eq!(p0_m.state, MemberState::Ok);
+        assert_eq!(p0_m.parity_epoch(), 0);
+        assert_eq!(p1_m.state, MemberState::Syncing);
+        assert_eq!(p1_m.parity_epoch(), 0);
+        p1_m.part_uuid
+    };
+
+    // Online clearing add + clearing remove must NOT bump parity-1's epoch.
+    add_data_disks_with_options(
+        pool_name,
+        &scan_with_p1.scan(),
+        std::slice::from_ref(&d_clear),
+        &AddOptions {
+            clear_mode: DataClearMode::Clear,
+            host_config_dir: Some(pools_dir.clone()),
+            run_dir: Some(run_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let scan_with_clear = AttachedSet::new(&[&d0, &d1, &p0, &p1, &d_clear]);
+    {
+        let lp = open_pool_in(pool_name, &scan_with_clear.scan(), Some(&pools_dir)).unwrap();
+        let p1_m = lp
+            .meta
+            .members
+            .iter()
+            .find(|m| m.label() == "parity-1")
+            .unwrap();
+        assert_eq!(
+            p1_m.parity_epoch(),
+            0,
+            "zero-invalidation Clear add must not bump Syncing parity_epoch"
+        );
+    }
+    remove_disk_with_options(
+        pool_name,
+        &scan_with_clear.scan(),
+        "data-2",
+        &RemoveOptions {
+            host_config_dir: Some(pools_dir.clone()),
+            run_dir: Some(run_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // 1. Offline full-resync `disk add --data --keep-existing-data --allow-parity-invalidation`
+    //    MUST bump Syncing parity-1's parity_epoch (0 -> 1) while leaving Ok parity-0 at 0.
+    let add_adopt = add_data_disks_with_options(
+        pool_name,
+        &scan_with_p1.scan(),
+        std::slice::from_ref(&d_adopt),
+        &AddOptions {
+            data_init: DataInitMode::Adopt,
+            allow_parity_invalidation: true,
+            host_config_dir: Some(pools_dir.clone()),
+            run_dir: Some(run_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(add_adopt.parity_resync_kind, AddParityResyncKind::Full);
+
+    let scan_after_adopt = AttachedSet::new(&[&d0, &d1, &d_adopt, &p0, &p1]);
+    {
+        let mut lp = open_pool_in(pool_name, &scan_after_adopt.scan(), Some(&pools_dir)).unwrap();
+        let p0_m = lp
+            .meta
+            .members
+            .iter()
+            .find(|m| m.label() == "parity-0")
+            .unwrap();
+        let p1_m = lp
+            .meta
+            .members
+            .iter()
+            .find(|m| m.label() == "parity-1")
+            .unwrap();
+        assert_eq!(p0_m.parity_epoch(), 0, "Ok parity-0 epoch must remain 0");
+        assert_eq!(
+            p1_m.parity_epoch(),
+            1,
+            "Full-resync offline add must bump Syncing parity-1 epoch 0 -> 1"
+        );
+
+        // Mark data-1 Failed in preparation for offline data removal.
+        sync_and_commit_offline_update(&mut lp, None, Vec::new(), "fail data-1", |m| {
+            for mm in &mut m.members {
+                if mm.label() == "data-1" {
+                    mm.state = MemberState::Failed;
+                }
+            }
+        })
+        .unwrap();
+    }
+
+    // Seed a clean-paused SyncParity checkpoint at stale epoch 1 with cursor = 2 * REGION,
+    // and poison p1's on-disk payload below that cursor with 0xDD garbage bytes.
+    let cp_path = checkpoints_path(&pools_dir, &pool_id);
+    write_checkpoints(
+        &cp_path,
+        &TaskCheckpoints::single(
+            pool_guid,
+            TaskCheckpoint {
+                task_kind: TaskKind::SyncParity,
+                clean_pause: true,
+                phase: 0,
+                old_part_uuid: p1_pu,
+                new_part_uuid: p1_pu,
+                new_meta_part_uuid: None,
+                new_intent_part_uuid: None,
+                cursor_bytes: 2 * REGION,
+                parity_epoch: 1,
+            },
+        ),
+    )
+    .unwrap();
+    let p1_layout = find_member_gpt_layout(&p1).unwrap().unwrap();
+    {
+        let f = std::fs::OpenOptions::new().write(true).open(&p1).unwrap();
+        f.write_all_at(
+            &vec![0xDDu8; (2 * REGION) as usize],
+            p1_layout.payload_start,
+        )
+        .unwrap();
+        f.sync_data().unwrap();
+    }
+
+    // 2. Offline `disk remove` of Failed data-1 MUST bump Syncing parity-1's
+    //    parity_epoch (1 -> 2), fencing the epoch-1 checkpoint.
+    let rem = remove_disk_with_options(
+        pool_name,
+        &scan_after_adopt.scan(),
+        "data-1",
+        &RemoveOptions {
+            host_config_dir: Some(pools_dir.clone()),
+            run_dir: Some(run_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(rem.parity_resync);
+
+    let scan_final = AttachedSet::new(&[&d0, &d_adopt, &p0, &p1]);
+    {
+        let lp = open_pool_in(pool_name, &scan_final.scan(), Some(&pools_dir)).unwrap();
+        let p0_m = lp
+            .meta
+            .members
+            .iter()
+            .find(|m| m.label() == "parity-0")
+            .unwrap();
+        let p1_m = lp
+            .meta
+            .members
+            .iter()
+            .find(|m| m.label() == "parity-1")
+            .unwrap();
+        assert_eq!(p0_m.parity_epoch(), 0, "Ok parity-0 epoch must remain 0");
+        assert_eq!(
+            p1_m.parity_epoch(),
+            2,
+            "Offline failed-data remove must bump Syncing parity-1 epoch 1 -> 2"
+        );
+    }
+
+    // 3. Boot coordinator: the stale epoch-1 checkpoint must be fenced and restarted
+    //    from offset 0, overwriting the 0xDD garbage below 2 * REGION so full verify
+    //    reports 0 mismatched bytes.
+    let mut start_opts = StartOptions::for_pool(pool_name);
+    start_opts.host_config_dir = Some(pools_dir);
+    start_opts.scan = scan_final.scan();
+    let boot = spawn_with_options(start_opts).unwrap();
+    boot.waiter.wait().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for fenced SyncParity to complete"
+        );
+        let st = boot.handle.status().unwrap();
+        let all_ok = st.members.len() == 4
+            && st.members.iter().all(|m| {
+                m.state == MemberState::Ok && m.health == ferraid_core::array::DiskHealth::Healthy
+            });
+        if all_ok && st.op(OpKind::SyncParity).is_none() && st.op(OpKind::Resync).is_none() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let vh = boot.handle.scrub_or_verify(true).unwrap();
+    let v_deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        assert!(Instant::now() < v_deadline, "verify timed out");
+        let st = boot.handle.status().unwrap();
+        if let Some(done) = st
+            .recent_jobs
+            .iter()
+            .find(|j| j.boot_id == vh.boot_id && j.job_id == vh.job_id)
+        {
+            assert_eq!(done.terminal, JobTerminalState::Succeeded);
+            match &done.outcome {
+                JobOutcome::Verify { report } => {
+                    assert_eq!(
+                        report.mismatched_bytes, 0,
+                        "fenced SyncParity must recompute [0..2*REGION) and pass verify cleanly"
+                    );
+                }
+                other => panic!("expected Verify outcome, got {other:?}"),
+            }
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    boot.handle.settle().unwrap();
+    boot.handle.shutdown();
+    boot.join.join().unwrap().unwrap();
+}
+
+#[test]
+fn resize_parity_intent_clean_falls_back_to_all_dirty_when_missing_or_corrupt() {
+    use std::os::unix::fs::FileExt;
+
+    let dir = tempdir();
+    let pools_dir = dir.path().join("pools");
+    let run_dir = dir.path().join("run");
+    let d0 = dir.path().join("d0.img");
+    let d1_big = dir.path().join("d1_big.img");
+    let p0 = dir.path().join("p0.img");
+    make_disk(&d0, 8 << 20);
+    make_disk(&d1_big, 14 << 20);
+    make_disk(&p0, 14 << 20);
+
+    let created = create_pool_in(
+        "corruptresize",
+        std::slice::from_ref(&d0),
+        std::slice::from_ref(&p0),
+        ConfigPlacement::OnDisk,
+        DataInitMode::Fresh,
+        &pools_dir,
+    );
+    let p0_guid = created
+        .disks
+        .iter()
+        .find(|d| d.label == "parity-0")
+        .unwrap()
+        .guid;
+    let p0_ipath = pool_intent_path(&pools_dir, &created.array_guid.to_hex(), &p0_guid.to_hex());
+    let small_regions = created.regions_to_sync;
+
+    // 1. Delete parity-0's host intent file before an offline Clearing add that
+    //    expands parity_cover -> expand_parity_intent_clean must conservatively
+    //    recreate it ALL-DIRTY rather than clean.
+    mark_intent_clean(&pools_dir, created.array_guid, p0_guid);
+    std::fs::remove_file(&p0_ipath).unwrap();
+    assert!(!p0_ipath.exists());
+
+    let scan_initial = AttachedSet::new(&[&d0, &p0]);
+    let add_rep = add_data_disks_with_options(
+        "corruptresize",
+        &scan_initial.scan(),
+        std::slice::from_ref(&d1_big),
+        &AddOptions {
+            clear_mode: DataClearMode::Clear,
+            host_config_dir: Some(pools_dir.clone()),
+            run_dir: Some(run_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(add_rep.clearing_disks, 1);
+
+    let scan_grown = AttachedSet::new(&[&d0, &d1_big, &p0]);
+    let expanded_regions = {
+        let lp = open_pool_in("corruptresize", &scan_grown.scan(), Some(&pools_dir)).unwrap();
+        let expanded_cover = lp.meta.parity_cover();
+        assert!(expanded_cover > created.parity_cover);
+        expanded_cover.div_ceil(REGION)
+    };
+    {
+        let idev = FileDev::open(&p0_ipath, false).unwrap();
+        let intent = smol::block_on(open_parity_intent(
+            idev,
+            *created.array_guid.as_bytes(),
+            None,
+        ))
+        .unwrap()
+        .expect("missing intent file must be recreated");
+        assert!(
+            !intent.was_clean_shutdown(),
+            "missing intent file during expand must fall back conservatively to ALL-DIRTY"
+        );
+        assert_eq!(intent.dirty_regions().len() as u64, expanded_regions);
+    }
+
+    // 2. Corrupt parity-0's host intent file before an offline Clearing remove
+    //    that shrinks parity_cover -> shrink_parity_intent_clean must also fall
+    //    back conservatively to ALL-DIRTY.
+    {
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&p0_ipath)
+            .unwrap();
+        f.write_all_at(&vec![0xEEu8; 16 << 10], 0).unwrap();
+        f.sync_data().unwrap();
+    }
+    let rem_rep = remove_disk_with_options(
+        "corruptresize",
+        &scan_grown.scan(),
+        "data-1",
+        &RemoveOptions {
+            host_config_dir: Some(pools_dir.clone()),
+            run_dir: Some(run_dir),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rem_rep.removed.state, MemberState::Clearing);
+    {
+        let idev = FileDev::open(&p0_ipath, false).unwrap();
+        let intent = smol::block_on(open_parity_intent(
+            idev,
+            *created.array_guid.as_bytes(),
+            None,
+        ))
+        .unwrap()
+        .expect("corrupt intent file must be recreated");
+        assert!(
+            !intent.was_clean_shutdown(),
+            "corrupt intent file during shrink must fall back conservatively to ALL-DIRTY"
+        );
+        assert_eq!(intent.dirty_regions().len() as u64, small_regions);
+    }
+}
+
+#[test]
+fn offline_grow_and_remove_update_dedicated_gpt_intent_partition_and_validate_errors() {
+    use ferraid_core::meta::{
+        ARRAY_META_FORMAT_VERSION, DEFAULT_IO_ALIGN, IntentPartUuid, MetaPartUuid,
+    };
+    use ferraid_core::parity::ParityKind;
+    use ferraid_datapath::disk::gpt::{
+        FERRAID_INTENT_TYPE_GUID_BYTES, FERRAID_META_TYPE_GUID_BYTES,
+        FERRAID_PARITY_TYPE_GUID_BYTES, GptPartition, LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+        generate_gpt_uuid, write_gpt_layout,
+    };
+    let guid_to_gpt_bytes = |guid: Guid| -> [u8; 16] {
+        let mut g = guid.0;
+        g[0..4].reverse();
+        g[4..6].reverse();
+        g[6..8].reverse();
+        g
+    };
+    use ferraid_datapath::disk::host_config::create_or_ensure_config_img;
+    use ferraid_datapath::disk::host_config::host_config_path_for_pool;
+
+    const LBS: u64 = 512;
+    const DATA_LEN: u64 = 10 << 20;
+    const PARITY_LEN: u64 = 16 << 20;
+    const DATA_P1_OFF: u64 = 1 << 20;
+    const DATA_P1_LEN: u64 = 7 << 20;
+    const DATA_P2_OFF: u64 = 8 << 20;
+    const META_LEN: u64 = 1 << 20;
+    const PARITY_P1_OFF: u64 = 1 << 20;
+    const PARITY_P1_LEN: u64 = 12 << 20;
+    const PARITY_P2_OFF: u64 = 13 << 20;
+    const PARITY_P3_OFF: u64 = 14 << 20;
+    const PARITY_P3_LEN: u64 = 1 << 20;
+
+    let dir = tempdir();
+    let pools_dir = dir.path().join("pools");
+    let run_dir = dir.path().join("run");
+    let pool_name = "dedint";
+
+    let d0 = dir.path().join("d0.img");
+    let d1 = dir.path().join("d1.img");
+    let p0 = dir.path().join("p0.img");
+    let d2_resync = dir.path().join("d2_resync.img");
+    let d3_clear = dir.path().join("d3_clear.img");
+    make_disk(&d0, DATA_LEN);
+    make_disk(&d1, DATA_LEN);
+    make_disk(&p0, PARITY_LEN);
+    make_disk(&d2_resync, 12 << 20);
+    make_disk(&d3_clear, 14 << 20);
+
+    let array_guid = Guid([0x51; 16]);
+    let pool_guid = PoolGuid::try_from(array_guid).unwrap();
+    let pool_id = array_guid.to_hex();
+    let d0_pu = PayloadPartUuid::try_from(Guid([0x61; 16])).unwrap();
+    let d0_mu = MetaPartUuid::try_from(Guid([0x62; 16])).unwrap();
+    let d1_pu = PayloadPartUuid::try_from(Guid([0x63; 16])).unwrap();
+    let d1_mu = MetaPartUuid::try_from(Guid([0x64; 16])).unwrap();
+    let p0_pu = PayloadPartUuid::try_from(Guid([0x65; 16])).unwrap();
+    let p0_mu = MetaPartUuid::try_from(Guid([0x66; 16])).unwrap();
+    let p0_iu = IntentPartUuid::try_from(Guid([0x67; 16])).unwrap();
+
+    for (path, pu, mu) in [(&d0, d0_pu, d0_mu), (&d1, d1_pu, d1_mu)] {
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        write_gpt_layout(
+            &f,
+            DATA_LEN,
+            LBS,
+            generate_gpt_uuid().unwrap(),
+            &[
+                GptPartition {
+                    part_num: 1,
+                    type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+                    part_uuid: guid_to_gpt_bytes(pu.as_guid()),
+                    first_lba: DATA_P1_OFF / LBS,
+                    last_lba: (DATA_P1_OFF + DATA_P1_LEN) / LBS - 1,
+                    attributes: 0,
+                    name: "ferraid-data".into(),
+                },
+                GptPartition {
+                    part_num: 2,
+                    type_guid: FERRAID_META_TYPE_GUID_BYTES,
+                    part_uuid: guid_to_gpt_bytes(mu.as_guid()),
+                    first_lba: DATA_P2_OFF / LBS,
+                    last_lba: (DATA_P2_OFF + META_LEN) / LBS - 1,
+                    attributes: 0,
+                    name: "ferraid-meta".into(),
+                },
+            ],
+        )
+        .unwrap();
+    }
+    {
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&p0)
+            .unwrap();
+        write_gpt_layout(
+            &f,
+            PARITY_LEN,
+            LBS,
+            generate_gpt_uuid().unwrap(),
+            &[
+                GptPartition {
+                    part_num: 1,
+                    type_guid: FERRAID_PARITY_TYPE_GUID_BYTES,
+                    part_uuid: guid_to_gpt_bytes(p0_pu.as_guid()),
+                    first_lba: PARITY_P1_OFF / LBS,
+                    last_lba: (PARITY_P1_OFF + PARITY_P1_LEN) / LBS - 1,
+                    attributes: 0,
+                    name: "ferraid-parity".into(),
+                },
+                GptPartition {
+                    part_num: 2,
+                    type_guid: FERRAID_META_TYPE_GUID_BYTES,
+                    part_uuid: guid_to_gpt_bytes(p0_mu.as_guid()),
+                    first_lba: PARITY_P2_OFF / LBS,
+                    last_lba: (PARITY_P2_OFF + META_LEN) / LBS - 1,
+                    attributes: 0,
+                    name: "ferraid-meta".into(),
+                },
+                GptPartition {
+                    part_num: 3,
+                    type_guid: FERRAID_INTENT_TYPE_GUID_BYTES,
+                    part_uuid: guid_to_gpt_bytes(p0_iu.as_guid()),
+                    first_lba: PARITY_P3_OFF / LBS,
+                    last_lba: (PARITY_P3_OFF + PARITY_P3_LEN) / LBS - 1,
+                    attributes: 0,
+                    name: "ferraid-intent".into(),
+                },
+            ],
+        )
+        .unwrap();
+    }
+
+    let meta = ArrayMeta {
+        format_version: ARRAY_META_FORMAT_VERSION,
+        config_placement: ConfigPlacement::OnDisk,
+        array_guid: pool_guid,
+        array_name: PoolName::new(pool_name).unwrap(),
+        region_size: REGION,
+        io_align: DEFAULT_IO_ALIGN,
+        members: vec![
+            MemberMeta::new_data(
+                d0_pu,
+                DataSlot::new(0).unwrap(),
+                MemberState::Ok,
+                DATA_P1_LEN,
+                Some(d0_mu),
+            ),
+            MemberMeta::new_data(
+                d1_pu,
+                DataSlot::new(1).unwrap(),
+                MemberState::Ok,
+                DATA_P1_LEN,
+                Some(d1_mu),
+            ),
+            MemberMeta::new_parity(
+                p0_pu,
+                ParityKind::P,
+                MemberState::Ok,
+                PARITY_P1_LEN,
+                0,
+                Some(p0_mu),
+                Some(p0_iu),
+            ),
+        ],
+    };
+
+    let host_cfg = host_config_path_for_pool(Some(&pools_dir), array_guid);
+    create_or_ensure_config_img(&host_cfg).unwrap();
+    smol::block_on(ConfigMirror::format(
+        vec![
+            (
+                FileDev::open(&d0, true)
+                    .unwrap()
+                    .slice(DATA_P2_OFF, META_LEN)
+                    .unwrap(),
+                ReplicaId::Disk(d0_mu),
+            ),
+            (
+                FileDev::open(&d1, true)
+                    .unwrap()
+                    .slice(DATA_P2_OFF, META_LEN)
+                    .unwrap(),
+                ReplicaId::Disk(d1_mu),
+            ),
+            (
+                FileDev::open(&p0, true)
+                    .unwrap()
+                    .slice(PARITY_P2_OFF, META_LEN)
+                    .unwrap(),
+                ReplicaId::Disk(p0_mu),
+            ),
+            (FileDev::open(&host_cfg, true).unwrap(), ReplicaId::Host(0)),
+        ],
+        meta,
+    ))
+    .unwrap();
+
+    let open_p3 = |rw: bool| {
+        FileDev::open(&p0, rw)
+            .unwrap()
+            .slice(PARITY_P3_OFF, PARITY_P3_LEN)
+            .unwrap()
+    };
+    let clean_p3 = || {
+        let log = smol::block_on(open_parity_intent(
+            open_p3(true),
+            *array_guid.as_bytes(),
+            None,
+        ))
+        .unwrap()
+        .expect("valid P3 intent log");
+        let all = log.dirty_regions();
+        if !all.is_empty() {
+            smol::block_on(log.clear_dirty(&all)).unwrap();
+        }
+        smol::block_on(log.set_clean_shutdown()).unwrap();
+    };
+    let iparams = intent_params_with_epoch(
+        *array_guid.as_bytes(),
+        *p0_pu.as_bytes(),
+        REGION,
+        DATA_P1_LEN,
+        0,
+    );
+    smol::block_on(format_parity_intent(open_p3(true), &iparams)).unwrap();
+    clean_p3();
+
+    let host_intent_file = pool_intent_path(&pools_dir, &pool_id, &p0_pu.to_hex());
+    assert!(!host_intent_file.exists());
+
+    // 1. Fresh Resync add of `d2_resync` (12 MiB -> P1 = 9 MiB) exercises:
+    //    - `resolve_parity_intent_dev` happy path on P3 during `mark_all_parity_dirty`
+    //    - `sync_and_commit_offline_update` pushing `extra` disk P2 replica (`d2_resync`)!
+    let scan0 = AttachedSet::new(&[&d0, &d1, &p0]);
+    let add_resync = add_data_disks_with_options(
+        pool_name,
+        &scan0.scan(),
+        std::slice::from_ref(&d2_resync),
+        &AddOptions {
+            data_init: DataInitMode::Fresh,
+            clear_mode: DataClearMode::Resync,
+            host_config_dir: Some(pools_dir.clone()),
+            run_dir: Some(run_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(add_resync.seqno, 2);
+    assert_eq!(add_resync.parity_marked, 1);
+    assert!(
+        !host_intent_file.exists(),
+        "dedicated P3 intent pool must not create host intent file"
+    );
+    // Verify `d2_resync`'s Partition 2 received seqno 2 directly via `extra` mirror push.
+    let d2_doc = smol::block_on(read_best(
+        &open_p2_slice(&d2_resync, false),
+        Some(&pool_guid),
+    ))
+    .unwrap()
+    .expect("newly added resync disk must carry committed P2 config");
+    assert_eq!(d2_doc.seqno, 2);
+    // Verify P3 intent partition was updated ALL-DIRTY for the grown 9 MiB parity_cover.
+    {
+        let log = smol::block_on(open_parity_intent(
+            open_p3(false),
+            *array_guid.as_bytes(),
+            None,
+        ))
+        .unwrap()
+        .expect("valid P3 intent log after resync grow");
+        assert!(!log.was_clean_shutdown());
+        assert_eq!(log.dirty_regions().len() as u64, (9 << 20) / REGION);
+    }
+
+    // 2. Cleanly expand and shrink P3 via Clearing add + remove of larger `d3_clear` (14 MiB).
+    clean_p3();
+    let scan1 = AttachedSet::new(&[&d0, &d1, &d2_resync, &p0]);
+    add_data_disks_with_options(
+        pool_name,
+        &scan1.scan(),
+        std::slice::from_ref(&d3_clear),
+        &AddOptions {
+            clear_mode: DataClearMode::Clear,
+            host_config_dir: Some(pools_dir.clone()),
+            run_dir: Some(run_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    {
+        let log = smol::block_on(open_parity_intent(
+            open_p3(false),
+            *array_guid.as_bytes(),
+            None,
+        ))
+        .unwrap()
+        .expect("valid P3 intent log after clean expand");
+        assert!(log.dirty_regions().is_empty());
+        assert_eq!(log.params().region_count(), (11 << 20) / REGION);
+    }
+    let scan2 = AttachedSet::new(&[&d0, &d1, &d2_resync, &d3_clear, &p0]);
+    remove_disk_with_options(
+        pool_name,
+        &scan2.scan(),
+        "data-3",
+        &RemoveOptions {
+            host_config_dir: Some(pools_dir.clone()),
+            run_dir: Some(run_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    {
+        let log = smol::block_on(open_parity_intent(
+            open_p3(false),
+            *array_guid.as_bytes(),
+            None,
+        ))
+        .unwrap()
+        .expect("valid P3 intent log after clean shrink");
+        assert!(log.dirty_regions().is_empty());
+        assert_eq!(log.params().region_count(), (9 << 20) / REGION);
+    }
+
+    // 3. Offline `disk remove` of Failed data-1 marks dedicated P3 ALL-DIRTY.
+    {
+        let mut lp = open_pool_in(pool_name, &scan1.scan(), Some(&pools_dir)).unwrap();
+        sync_and_commit_offline_update(&mut lp, None, Vec::new(), "fail data-1", |m| {
+            for mm in &mut m.members {
+                if mm.label() == "data-1" {
+                    mm.state = MemberState::Failed;
+                }
+            }
+        })
+        .unwrap();
+    }
+    let rem = remove_disk_with_options(
+        pool_name,
+        &scan1.scan(),
+        "data-1",
+        &RemoveOptions {
+            host_config_dir: Some(pools_dir.clone()),
+            run_dir: Some(run_dir),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(rem.parity_resync);
+    assert!(!host_intent_file.exists());
+    {
+        let log = smol::block_on(open_parity_intent(
+            open_p3(false),
+            *array_guid.as_bytes(),
+            None,
+        ))
+        .unwrap()
+        .expect("valid P3 intent log after remove");
+        assert!(!log.was_clean_shutdown());
+        assert_eq!(log.dirty_regions().len() as u64, (9 << 20) / REGION);
+    }
+
+    // 4. Directly exercise all three `resolve_parity_intent_dev` error paths:
+    //    too-small partition, missing `intent_part`, and missing parity disk.
+    let scan_after_rm = AttachedSet::new(&[&d0, &d2_resync, &p0]);
+    let mut lp = open_pool_in(pool_name, &scan_after_rm.scan(), Some(&pools_dir)).unwrap();
+    let p0_meta = lp
+        .meta
+        .members
+        .iter()
+        .find(|m| m.label() == "parity-0")
+        .unwrap()
+        .clone();
+    let err_small = resolve_parity_intent_dev(&lp, &p0_meta, &pools_dir, &pool_id, 2 << 20)
+        .err()
+        .expect("oversized min_bytes must fail");
+    assert!(
+        format!("{err_small:#}").contains("is too small"),
+        "got: {err_small:#}"
+    );
+    lp.disks
+        .get_mut(&p0_pu.as_guid())
+        .expect("p0 disk present")
+        .intent_part = None;
+    let err_no_part = resolve_parity_intent_dev(&lp, &p0_meta, &pools_dir, &pool_id, 4096)
+        .err()
+        .expect("missing intent_part must fail");
+    assert!(
+        format!("{err_no_part:#}").contains("dedicated intent partition not found"),
+        "got: {err_no_part:#}"
+    );
+    lp.disks.remove(&p0_pu.as_guid());
+    let err_missing_dev = resolve_parity_intent_dev(&lp, &p0_meta, &pools_dir, &pool_id, 4096)
+        .err()
+        .expect("missing parity disk entry must fail");
+    assert!(
+        format!("{err_missing_dev:#}")
+            .contains("dedicated intent partition device must be present"),
+        "got: {err_missing_dev:#}"
+    );
+}
+
+#[test]
+fn remove_refuses_last_non_clearing_data_member_when_clearing_member_exists() {
+    use crate::admin::op::{LocalPoolTarget, OfflineOp};
+
+    let dir = tempdir();
+    let pools_dir = dir.path().join("pools");
+    let run_dir = dir.path().join("run");
+    let [d0, d1, p0]: [PathBuf; 3] =
+        make_disks(dir.path(), &["d0.img", "d1.img", "p0.img"], 10 << 20)
+            .try_into()
+            .unwrap();
+    create_pool_in(
+        "lastnonclear",
+        std::slice::from_ref(&d0),
+        std::slice::from_ref(&p0),
+        ConfigPlacement::OnDisk,
+        DataInitMode::Fresh,
+        &pools_dir,
+    );
+
+    let scan_init = AttachedSet::new(&[&d0, &p0]);
+    let add = add_data_disks_with_options(
+        "lastnonclear",
+        &scan_init.scan(),
+        std::slice::from_ref(&d1),
+        &AddOptions {
+            clear_mode: DataClearMode::Clear,
+            host_config_dir: Some(pools_dir.clone()),
+            run_dir: Some(run_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(add.clearing_disks, 1);
+
+    let scan_all = AttachedSet::new(&[&d0, &d1, &p0]);
+    {
+        let mut lp = open_pool_in("lastnonclear", &scan_all.scan(), Some(&pools_dir)).unwrap();
+        sync_and_commit_offline_update(&mut lp, None, Vec::new(), "fail data-0", |m| {
+            for mm in &mut m.members {
+                if mm.label() == "data-0" {
+                    mm.state = MemberState::Failed;
+                }
+            }
+        })
+        .unwrap();
+    }
+
+    let rm_opts = RemoveOptions {
+        host_config_dir: Some(pools_dir.clone()),
+        intent_log_dir: None,
+        run_dir: Some(run_dir.clone()),
+    };
+    let op = RemoveDiskOp {
+        target: LocalPoolTarget {
+            pool: "lastnonclear",
+            scan: &scan_all.scan(),
+            host_config_dir: Some(&pools_dir),
+            run_dir: Some(&run_dir),
+        },
+        spec: "data-0",
+        wipe: false,
+        opts: &rm_opts,
+    };
+    for res in [op.preview().map(|_| ()), op.apply(None).map(|_| ())] {
+        let err = res.expect_err("removing last non-clearing data member must fail");
+        assert!(
+            format!("{err:#}").contains("cannot remove the last non-clearing data member"),
+            "got: {err:#}"
+        );
+    }
+}
+
+#[test]
+fn rebind_rejects_empty_maps_unknown_spec_duplicate_member_and_p2_config_member() {
+    use crate::admin::op::{LocalPoolTarget, OfflineOp};
+
+    let dir = tempdir();
+    let pools_dir = dir.path().join("pools");
+    let run_dir = dir.path().join("run");
+    let disk_len = 8u64 << 20;
+
+    let d0 = dir.path().join("ondisk_d0.img");
+    let p0 = dir.path().join("ondisk_p0.img");
+    let target_a = dir.path().join("target_a.img");
+    let target_b = dir.path().join("target_b.img");
+    make_disk(&d0, disk_len);
+    make_disk(&p0, disk_len);
+    make_gpt_disk(&target_a, disk_len, "ta");
+    make_gpt_disk(&target_b, disk_len, "tb");
+
+    create_pool_in(
+        "ondiskrb",
+        std::slice::from_ref(&d0),
+        std::slice::from_ref(&p0),
+        ConfigPlacement::OnDisk,
+        DataInitMode::Fresh,
+        &pools_dir,
+    );
+    let scan_ondisk = AttachedSet::new(&[&d0, &p0]);
+
+    // 1. Empty --map list rejected by both preview() and apply().
+    let empty_op = RebindDiskOp {
+        target: LocalPoolTarget {
+            pool: "ondiskrb",
+            scan: &scan_ondisk.scan(),
+            host_config_dir: Some(&pools_dir),
+            run_dir: Some(&run_dir),
+        },
+        maps: &[],
+        force: false,
+    };
+    for res in [
+        empty_op.preview().map(|_| ()),
+        empty_op.apply(None).map(|_| ()),
+    ] {
+        let err = res.expect_err("empty --map list must fail");
+        assert!(
+            format!("{err:#}").contains("at least one --map LABEL=PATH is required"),
+            "got: {err:#}"
+        );
+    }
+
+    // 2. Unknown member spec rejected.
+    let err_unknown = rebind_disks(
+        "ondiskrb",
+        &scan_ondisk.scan(),
+        &[("data-99".into(), target_a.clone())],
+        Some(&pools_dir),
+        false,
+        Some(&run_dir),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err_unknown:#}").contains("data-99"),
+        "expected unknown member spec error, got: {err_unknown:#}"
+    );
+
+    // 3. Rebind refused on Partition 2 config-bearing member (`has_config() == true`).
+    let err_p2 = rebind_disks(
+        "ondiskrb",
+        &scan_ondisk.scan(),
+        &[("data-0".into(), target_a.clone())],
+        Some(&pools_dir),
+        false,
+        Some(&run_dir),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err_p2:#}").contains("carries Partition 2 config metadata"),
+        "expected P2 config refusal, got: {err_p2:#}"
+    );
+
+    // 4. Duplicate member spec in --map list rejected on a Host-placement pool.
+    let hd0 = dir.path().join("host_d0.img");
+    let hp0 = dir.path().join("host_p0.img");
+    make_gpt_disk(&hd0, disk_len, "hd0");
+    make_disk(&hp0, disk_len);
+    create_pool_in(
+        "hostdup",
+        std::slice::from_ref(&hd0),
+        std::slice::from_ref(&hp0),
+        ConfigPlacement::Host,
+        DataInitMode::Adopt,
+        &pools_dir,
+    );
+    let scan_host = AttachedSet::new(&[&hd0, &hp0]);
+    let err_dup = rebind_disks(
+        "hostdup",
+        &scan_host.scan(),
+        &[("data-0".into(), target_a), ("data-0".into(), target_b)],
+        Some(&pools_dir),
+        false,
+        Some(&run_dir),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err_dup:#}").contains("duplicate member 'data-0'"),
+        "expected duplicate member refusal, got: {err_dup:#}"
+    );
+}

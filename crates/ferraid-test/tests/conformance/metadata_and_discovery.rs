@@ -3751,3 +3751,608 @@ fn dm_wipe_member_slices_kernel_partition_leaf() {
         );
     }
 }
+
+/// Remove a live kernel partition slot via Linux `BLKPG_DEL_PARTITION` without
+/// detaching the parent loop device or touching mounted sibling partitions.
+fn blkpg_del_partition(parent_loop: &Path, part_num: i32) -> Result<()> {
+    #[repr(C)]
+    struct BlkpgIoctlArg {
+        op: libc::c_int,
+        flags: libc::c_int,
+        datalen: libc::c_int,
+        data: *mut libc::c_void,
+    }
+    #[repr(C)]
+    struct BlkpgPartition {
+        start: i64,
+        length: i64,
+        pno: libc::c_int,
+        devname: [libc::c_char; 64],
+        volname: [libc::c_char; 64],
+    }
+    const BLKPG: libc::c_ulong = 0x1269;
+    const BLKPG_DEL_PARTITION: libc::c_int = 2;
+
+    let f = File::open(parent_loop)
+        .with_context(|| format!("open {} for BLKPG delete", parent_loop.display()))?;
+    let mut part = BlkpgPartition {
+        start: 0,
+        length: 0,
+        pno: part_num,
+        devname: [0; 64],
+        volname: [0; 64],
+    };
+    let mut arg = BlkpgIoctlArg {
+        op: BLKPG_DEL_PARTITION,
+        flags: 0,
+        datalen: std::mem::size_of::<BlkpgPartition>() as libc::c_int,
+        data: (&raw mut part).cast(),
+    };
+    let rc = unsafe { libc::ioctl(f.as_raw_fd(), BLKPG as _, &mut arg) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        bail!(
+            "BLKPG_DEL_PARTITION on {} part {part_num} failed: {err}",
+            parent_loop.display()
+        );
+    }
+    Ok(())
+}
+
+/// Kernel partition-leaf discovery, fallback, and validation on real `--partscan`
+/// loopback devices:
+/// 1. Direct partition-leaf probing (`probe_one_path` Branch 1 via
+///    `resolve_config_replica_locations`) across a valid `FERRAID_META_TYPE_GUID`
+///    leaf (`>= CONFIG_MIN_BYTES`), an undersized meta leaf (`< CONFIG_MIN_BYTES`),
+///    a non-meta payload leaf, and a leaf whose parent GPT was wiped.
+/// 2. Zero-touch adoption (`probe_zero_touch_member`) and spare preparation
+///    (`prepare_spare_disk` Case A) on kernel partition leaves: valid payload leaf,
+///    sub-4 KiB undersized leaf, disallowed `META`/`INTENT` leaves, `has_config`
+///    rejection, resume UUID mismatch, `required_len` size check, and missing
+///    parent GPT refusal.
+/// 3. Whole-disk `O_EXCL EBUSY` fallback to `/dev/disk/by-partuuid/<uuid>` for a
+///    `!has_config` member, Phase-1 lockless leaf resolution
+///    (`find_missing_active_members_in_selected` + `inspect_pool_readonly`),
+///    disallowed-type (`INTENT`/`META`) leaf refusal, and `EBUSY` propagation when
+///    no matching kernel partition leaf exists.
+#[test]
+#[ignore]
+fn kernel_partition_leaf_discovery_fallback_and_validation() {
+    use ferraid_core::format::config_page::SlotInspectStatus;
+    use ferraid_datapath::disk::assemble::inspect_pool_readonly;
+    use ferraid_datapath::disk::config_inspect::{
+        ConfigReplicaKind, inspect_config_location, resolve_config_replica_locations,
+    };
+    use ferraid_datapath::disk::device::open_inspect_backing;
+    use ferraid_datapath::disk::member_format::{
+        PreparedSpareLayout, SparePrepSpec, prepare_spare_disk, probe_zero_touch_member,
+    };
+
+    env_logger::try_init().ok();
+    let scratch = tempfile::Builder::new()
+        .prefix("ferraid-leaf-disc-")
+        .tempdir_in(ferraid_test::scratch_base())
+        .expect("scratch dir");
+    let lbs = 512u64;
+
+    // ---- Part A: Direct leaf probe (`probe_one_path` Branch 1),
+    //      `probe_zero_touch_member`, and `prepare_spare_disk` Case A ----
+    {
+        let total_bytes = 24u64 << 20;
+        let img = scratch.path().join("leaf_probe.img");
+        create_sized_file(&img, total_bytes).unwrap();
+
+        let p1_uuid = generate_gpt_uuid().unwrap();
+        let p2_uuid = generate_gpt_uuid().unwrap();
+        let p3_uuid = generate_gpt_uuid().unwrap();
+        let p4_uuid = generate_gpt_uuid().unwrap();
+        let p5_uuid = generate_gpt_uuid().unwrap();
+
+        let tiny_first = (17u64 << 20) / lbs;
+        let specs = vec![
+            GptPartition {
+                part_num: 1,
+                type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+                part_uuid: p1_uuid,
+                first_lba: (1u64 << 20) / lbs,
+                last_lba: (9u64 << 20) / lbs - 1,
+                attributes: 0,
+                name: "leaf-payload".into(),
+            },
+            GptPartition {
+                part_num: 2,
+                type_guid: FERRAID_META_TYPE_GUID_BYTES,
+                part_uuid: p2_uuid,
+                first_lba: (10u64 << 20) / lbs,
+                last_lba: (12u64 << 20) / lbs - 1,
+                attributes: 0,
+                name: "leaf-meta-ok".into(),
+            },
+            GptPartition {
+                part_num: 3,
+                type_guid: FERRAID_META_TYPE_GUID_BYTES,
+                part_uuid: p3_uuid,
+                first_lba: (13u64 << 20) / lbs,
+                last_lba: ((13u64 << 20) + (512u64 << 10)) / lbs - 1,
+                attributes: 0,
+                name: "leaf-meta-small".into(),
+            },
+            GptPartition {
+                part_num: 4,
+                type_guid: FERRAID_INTENT_TYPE_GUID_BYTES,
+                part_uuid: p4_uuid,
+                first_lba: (14u64 << 20) / lbs,
+                last_lba: (16u64 << 20) / lbs - 1,
+                attributes: 0,
+                name: "leaf-intent".into(),
+            },
+            GptPartition {
+                part_num: 5,
+                type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+                part_uuid: p5_uuid,
+                first_lba: tiny_first,
+                last_lba: tiny_first + 3, // 4 sectors = 2048 B < BLOCK_ALIGN (4096 B)
+                attributes: 0,
+                name: "leaf-tiny".into(),
+            },
+        ];
+        let tbl = write_and_verify_gpt_file(&img, total_bytes, lbs, &specs)
+            .expect("write 5-partition GPT");
+        let p1_pu = tbl.partitions[0].payload_part_uuid().unwrap();
+        let p2_mu = tbl.partitions[1].meta_part_uuid().unwrap();
+
+        let ld = LoopDev::attach_partscan(&img).expect("attach --partscan loop");
+        let p1 = ld.wait_part(1).expect("wait p1");
+        let p2 = ld.wait_part(2).expect("wait p2");
+        let p3 = ld.wait_part(3).expect("wait p3");
+        let p4 = ld.wait_part(4).expect("wait p4");
+        let p5 = ld.wait_part(5).expect("wait p5");
+
+        // Stamp a valid ConfigPage on p2 (`FERRAID_META_TYPE_GUID`, 2 MiB).
+        let array_guid = generate_guid().unwrap();
+        let sample_meta = ArrayMeta {
+            format_version: ARRAY_META_FORMAT_VERSION,
+            config_placement: ConfigPlacement::OnDisk,
+            array_guid: PoolGuid::try_new(array_guid).unwrap(),
+            array_name: PoolName::new("leafprobe").unwrap(),
+            region_size: RIG_REGION_SIZE,
+            io_align: DEFAULT_IO_ALIGN,
+            members: vec![
+                MemberMeta::new_data(
+                    p1_pu,
+                    DataSlot::new(0).unwrap(),
+                    MemberState::Ok,
+                    8 << 20,
+                    Some(p2_mu),
+                ),
+                MemberMeta::new_parity(
+                    PayloadPartUuid::try_new(generate_guid().unwrap()).unwrap(),
+                    ParityKind::P,
+                    MemberState::Ok,
+                    8 << 20,
+                    0,
+                    None,
+                    None,
+                ),
+            ],
+        };
+        sample_meta.validate().unwrap();
+        {
+            let fdev = FileDev::open(&p2, true).unwrap();
+            block_on(ConfigMirror::format(
+                vec![(fdev, ReplicaId::Disk(p2_mu))],
+                sample_meta,
+            ))
+            .unwrap();
+        }
+
+        // 1. Direct `probe_one_path` Branch 1 on meta leaf (>= CONFIG_MIN_BYTES).
+        let res_p2 =
+            resolve_config_replica_locations(p2.to_str().unwrap(), &ScanConfig::empty(), None)
+                .expect("direct inspect on meta kernel partition leaf");
+        assert_eq!(res_p2.locations.len(), 1);
+        assert_eq!(
+            res_p2.locations[0].kind,
+            ConfigReplicaKind::GptMetaPartition
+        );
+        assert_eq!(res_p2.locations[0].part_uuid, Some(p2_mu.as_guid()));
+        assert_eq!(res_p2.locations[0].slice_offset, Some(0));
+        assert_eq!(res_p2.locations[0].slice_len, Some(2 << 20));
+        let rep_p2 = inspect_config_location(&res_p2.locations[0]).expect("inspect meta leaf");
+        let active = rep_p2.active_slot.expect("active config slot on p2");
+        assert!(matches!(
+            rep_p2.slots[active],
+            SlotInspectStatus::Valid(ref d) if d.meta.array_name == "leafprobe"
+        ));
+
+        // 2. Direct `probe_one_path` Branch 1 on undersized meta leaf (< CONFIG_MIN_BYTES).
+        let res_p3 =
+            resolve_config_replica_locations(p3.to_str().unwrap(), &ScanConfig::empty(), None)
+                .expect("direct inspect on undersized meta leaf");
+        assert_eq!(res_p3.locations.len(), 1);
+        assert_eq!(
+            res_p3.locations[0].kind,
+            ConfigReplicaKind::GptMetaPartition
+        );
+        assert_eq!(res_p3.locations[0].slice_len, Some(512 << 10));
+
+        // 3. Direct `probe_one_path` Branch 1 on non-meta payload leaf -> KernelPartitionLeaf slice,
+        //    empty config_slices -> direct config inspect rejects it as non-config partition.
+        let err_p1 =
+            resolve_config_replica_locations(p1.to_str().unwrap(), &ScanConfig::empty(), None)
+                .expect_err("payload leaf has no config_slices");
+        assert!(
+            format!("{err_p1:#}").contains("no ferraid config partition"),
+            "unexpected payload leaf inspect error: {err_p1:#}"
+        );
+
+        // 4. `probe_zero_touch_member` on kernel partition leaves:
+        //    valid payload leaf, sub-4 KiB tiny leaf, META leaf, INTENT leaf.
+        {
+            let b1 = open_inspect_backing(&p1).unwrap();
+            let z1 = probe_zero_touch_member(&p1, b1.as_backing_ref())
+                .expect("valid payload leaf must pass probe_zero_touch_member");
+            assert_eq!(z1.part_uuid, p1_pu);
+            assert_eq!(z1.usable_bytes, 8 << 20);
+            assert_eq!(z1.payload_len, 8 << 20);
+        }
+        {
+            let b5 = open_inspect_backing(&p5).unwrap();
+            let err_tiny = probe_zero_touch_member(&p5, b5.as_backing_ref())
+                .expect_err("sub-4 KiB partition leaf must be rejected");
+            assert!(
+                format!("{err_tiny:#}").contains("smaller than 4096 B"),
+                "unexpected sub-4 KiB leaf error: {err_tiny:#}"
+            );
+        }
+        for (leaf, label) in [(&p2, "META"), (&p4, "INTENT")] {
+            let b = open_inspect_backing(leaf).unwrap();
+            let err = probe_zero_touch_member(leaf, b.as_backing_ref())
+                .expect_err(&format!("{label} partition leaf must be rejected"));
+            assert!(
+                format!("{err:#}").contains("Ferraid metadata/intent GPT type"),
+                "unexpected {label} leaf error: {err:#}"
+            );
+        }
+
+        // 5. `prepare_spare_disk` Case A on kernel partition leaves.
+        {
+            let target = preflight_and_lock::<ReadWrite>(
+                &p1,
+                TargetRole::DataReplace,
+                PreflightOpts {
+                    adopt: false,
+                    force: true,
+                },
+            )
+            .expect("preflight lock payload leaf p1");
+            let base_spec = SparePrepSpec {
+                role: MemberRole::Data,
+                required_len: 8 << 20,
+                has_config: false,
+                self_replace: false,
+                resuming: false,
+                expected_payload_uuid: None,
+                expected_meta_uuid: None,
+                array_name: "leafprobe".into(),
+            };
+
+            // 5a. Partition leaf with `has_config = true` refused.
+            let mut cfg_spec = base_spec.clone();
+            cfg_spec.has_config = true;
+            let err_cfg = prepare_spare_disk(&target, &cfg_spec)
+                .err()
+                .expect("has_config=true on partition leaf must fail");
+            assert!(
+                format!("{err_cfg:#}").contains("partition leaves cannot host"),
+                "unexpected has_config leaf error: {err_cfg:#}"
+            );
+
+            // 5b. Resuming with wrong `expected_payload_uuid` refused.
+            let mut wrong_resume = base_spec.clone();
+            wrong_resume.resuming = true;
+            wrong_resume.expected_payload_uuid =
+                Some(PayloadPartUuid::try_new(generate_guid().unwrap()).unwrap());
+            let err_uuid = prepare_spare_disk(&target, &wrong_resume)
+                .err()
+                .expect("mismatched resume part_uuid on leaf must fail");
+            assert!(
+                format!("{err_uuid:#}").contains("!= expected"),
+                "unexpected resume uuid mismatch error: {err_uuid:#}"
+            );
+
+            // 5c. Undersized leaf (`usable_bytes < required_len`) refused.
+            let mut big_spec = base_spec.clone();
+            big_spec.required_len = 16 << 20;
+            let err_small = prepare_spare_disk(&target, &big_spec)
+                .err()
+                .expect("undersized partition leaf spare must fail");
+            assert!(
+                format!("{err_small:#}").contains("too small"),
+                "unexpected undersized leaf spare error: {err_small:#}"
+            );
+
+            // 5d. Valid resuming partition leaf succeeds with `PreparedSpareLayout::PartitionNode`.
+            let mut ok_resume = base_spec;
+            ok_resume.resuming = true;
+            ok_resume.expected_payload_uuid = Some(p1_pu);
+            let layout = prepare_spare_disk(&target, &ok_resume)
+                .expect("matching partition leaf spare must succeed");
+            assert!(
+                matches!(
+                    layout,
+                    PreparedSpareLayout::PartitionNode {
+                        part_uuid,
+                        payload_len,
+                    } if part_uuid == p1_pu && payload_len == 8 << 20
+                ),
+                "unexpected PreparedSpareLayout for partition leaf"
+            );
+        }
+        {
+            // Disallowed INTENT leaf refused by `prepare_spare_disk` via `probe_zero_touch_member`.
+            let target_p4 = preflight_and_lock::<ReadWrite>(
+                &p4,
+                TargetRole::DataReplace,
+                PreflightOpts {
+                    adopt: false,
+                    force: true,
+                },
+            )
+            .expect("preflight lock blank intent leaf p4");
+            let spec = SparePrepSpec {
+                role: MemberRole::Data,
+                required_len: 1 << 20,
+                has_config: false,
+                self_replace: false,
+                resuming: false,
+                expected_payload_uuid: None,
+                expected_meta_uuid: None,
+                array_name: "leafprobe".into(),
+            };
+            let err_intent = prepare_spare_disk(&target_p4, &spec)
+                .err()
+                .expect("INTENT partition leaf must be rejected as spare");
+            assert!(
+                format!("{err_intent:#}").contains("Ferraid metadata/intent GPT type"),
+                "unexpected INTENT spare error: {err_intent:#}"
+            );
+        }
+
+        // 6. Wiped parent GPT while kernel partition node p1 still exists:
+        //    `probe_zero_touch_member` rejects missing parent GPT entry, and
+        //    `probe_one_path` falls back to `disk_guid = None` (`PartitionOrRaw`).
+        zero_gpt_headers(&img, total_bytes, lbs).unwrap();
+        flush_bufs(ld.path()).unwrap();
+        {
+            let b1 = open_inspect_backing(&p1).unwrap();
+            let err_nogpt = probe_zero_touch_member(&p1, b1.as_backing_ref())
+                .expect_err("wiped parent GPT leaf must fail probe_zero_touch_member");
+            assert!(
+                format!("{err_nogpt:#}").contains("no verified GPT parent partition entry"),
+                "unexpected missing parent GPT error: {err_nogpt:#}"
+            );
+        }
+        let res_raw =
+            resolve_config_replica_locations(p1.to_str().unwrap(), &ScanConfig::empty(), None)
+                .expect("wiped parent GPT leaf falls back to PartitionOrRaw");
+        assert_eq!(res_raw.locations.len(), 1);
+        assert_eq!(res_raw.locations[0].kind, ConfigReplicaKind::PartitionOrRaw);
+    }
+
+    // ---- Part B: Whole-disk O_EXCL EBUSY fallback, Phase-1 leaf resolution,
+    //      disallowed-type rejection, and EBUSY propagation when leaf is absent ----
+    {
+        let host_dir = scratch.path().join("fb_pools");
+        fs::create_dir_all(&host_dir).unwrap();
+
+        let d0 = make_shared_loop_disk(
+            scratch.path(),
+            "fb_d0.img",
+            LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+            8,
+            32,
+            0,
+        )
+        .expect("shared d0");
+        let p0_img = scratch.path().join("fb_p0.img");
+        create_sized_file(&p0_img, 40 << 20).unwrap();
+        let loop_p0 = LoopDev::attach_raw(&p0_img).unwrap();
+
+        // Mount dummy-p1 on d0 so whole-disk O_EXCL returns KernelExclusiveBusy.
+        test_fs::mkfs(&d0.p1, FsType::Ext4).expect("mkfs.ext4 d0 dummy-p1");
+        let mp_d0 = tempfile::tempdir().unwrap();
+        let mnt_d0 = test_fs::mount(&d0.p1, mp_d0.path()).expect("mount d0 dummy-p1");
+
+        let report = format_pool_with_options(
+            "leaffbpool",
+            std::slice::from_ref(&d0.p2),
+            &[loop_p0.path().to_path_buf()],
+            RIG_REGION_SIZE,
+            &CreateOptions {
+                config_placement: ConfigPlacement::Host,
+                data_init: DataInitMode::Adopt,
+                host_config_dir: Some(host_dir.clone()),
+                ..Default::default()
+            },
+        )
+        .expect("format host-only pool on d0.p2 leaf");
+        let d0_p2_guid = d0.table.partitions[1].part_uuid_guid();
+        let d0_by_pu = wait_by_partuuid(d0_p2_guid).expect("wait by-partuuid for d0.p2");
+
+        let host_cfg = host_dir
+            .join(report.array_guid.to_hex())
+            .join(CONFIG_IMG_FILENAME);
+        let update_host_meta = |f: Box<dyn FnOnce(&mut ArrayMeta)>| {
+            let expect_guid = PoolGuid::try_new(report.array_guid).unwrap();
+            let hdev = FileDev::open(&host_cfg, true).unwrap();
+            let (mut mirror, _) = block_on(ConfigMirror::assemble(
+                vec![(hdev, ReplicaId::Host(0))],
+                Some(&expect_guid),
+            ))
+            .unwrap();
+            block_on(mirror.update(f)).unwrap();
+        };
+        let p1_orig = d0.table.partitions[0].clone();
+        let p2_orig = d0.table.partitions[1].clone();
+        let rewrite_d0_p2_type = |type_guid: [u8; 16]| {
+            let mut p2 = p2_orig.clone();
+            p2.type_guid = type_guid;
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&d0.img)
+                .unwrap();
+            write_gpt_layout(
+                &f,
+                d0.total_bytes,
+                lbs,
+                d0.disk_guid,
+                &[p1_orig.clone(), p2],
+            )
+            .unwrap();
+            f.sync_all().unwrap();
+            flush_bufs(d0.ld.path()).unwrap();
+        };
+
+        // 1. Positive control: whole-disk O_EXCL EBUSY falls back to d0.p2 via by-partuuid.
+        {
+            let mut opts = OpenPoolOptions::for_pool("leaffbpool");
+            opts.host_config_dir = Some(host_dir.clone());
+            let off = open_offline_pool(&opts).expect("EBUSY fallback must bind d0.p2");
+            assert_eq!(off.disks[&d0_p2_guid].path, d0.p2);
+        }
+
+        // 2. Phase-1 lockless leaf resolution (`find_missing_active_members_in_selected`
+        //    + `inspect_pool_readonly`) when whole-disk binding is skipped by byte-size gate.
+        let orig_d0_usable = d0.p2_len;
+        let bumped_d0_usable = orig_d0_usable + (1 << 20);
+        update_host_meta(Box::new(move |m| {
+            let p = m
+                .members
+                .iter()
+                .find(|mm| mm.role() == MemberRole::Parity)
+                .unwrap();
+            assert!(
+                p.usable_bytes >= bumped_d0_usable,
+                "parity usable_bytes ({}) must cover bumped data usable ({bumped_d0_usable})",
+                p.usable_bytes
+            );
+            let d = m
+                .members
+                .iter_mut()
+                .find(|mm| mm.label() == "data-0")
+                .unwrap();
+            d.usable_bytes = bumped_d0_usable;
+        }));
+        {
+            let resolved = resolve_config_replica_locations(
+                "leaffbpool",
+                &ScanConfig::default(),
+                Some(&host_dir),
+            )
+            .expect("resolve pool with leaf fallback");
+            assert!(
+                resolved.missing_members.is_empty(),
+                "resolve_partition_leaf_for_member must mark d0 present: {:?}",
+                resolved.missing_members
+            );
+
+            let mut opts = OpenPoolOptions::for_pool("leaffbpool");
+            opts.host_config_dir = Some(host_dir.clone());
+            opts.allow_bind_errors = true;
+            let inspected =
+                inspect_pool_readonly(&opts).expect("inspect_pool_readonly via leaf fallback");
+            assert_eq!(
+                inspected.present_members.get(&d0_p2_guid),
+                Some(&d0.p2),
+                "inspect_pool_readonly must resolve unbound !has_config leaf via by-partuuid"
+            );
+        }
+        update_host_meta(Box::new(move |m| {
+            let d = m
+                .members
+                .iter_mut()
+                .find(|mm| mm.label() == "data-0")
+                .unwrap();
+            d.usable_bytes = orig_d0_usable;
+        }));
+
+        // 3. Disallowed GPT types (`INTENT` and `META`) on kernel leaf are rejected by
+        //    `resolve_partition_leaf_for_member` and `try_open_partition_leaf_for_member` (`Ok(None)`).
+        for (bad_type, label) in [
+            (FERRAID_INTENT_TYPE_GUID_BYTES, "INTENT"),
+            (FERRAID_META_TYPE_GUID_BYTES, "META"),
+        ] {
+            rewrite_d0_p2_type(bad_type);
+            assert!(
+                d0_by_pu.exists(),
+                "by-partuuid link must remain present for {label} rejection check"
+            );
+
+            let resolved = resolve_config_replica_locations(
+                "leaffbpool",
+                &ScanConfig::default(),
+                Some(&host_dir),
+            )
+            .expect("resolve pool with disallowed leaf type");
+            assert!(
+                resolved
+                    .missing_members
+                    .iter()
+                    .any(|mm| mm.label == "data-0"),
+                "{label} leaf must be rejected and reported missing: {:?}",
+                resolved.missing_members
+            );
+
+            let mut opts = OpenPoolOptions::for_pool("leaffbpool");
+            opts.host_config_dir = Some(host_dir.clone());
+            opts.allow_bind_errors = true;
+            let inspected = inspect_pool_readonly(&opts)
+                .expect("inspect_pool_readonly with disallowed leaf type");
+            assert!(
+                !inspected.present_members.contains_key(&d0_p2_guid),
+                "{label} leaf must not appear in inspect_pool_readonly present_members"
+            );
+            let off = open_offline_pool(&opts)
+                .expect("open_offline_pool with allow_bind_errors skips disallowed leaf");
+            assert!(
+                !off.disks.contains_key(&d0_p2_guid),
+                "{label} leaf must not be opened by try_open_partition_leaf_for_member"
+            );
+        }
+
+        // 4. Whole-disk `O_EXCL EBUSY` when kernel partition leaf is absent
+        //    (`try_open_partition_leaf_for_member` returns `Ok(None)` and propagates `EBUSY`).
+        rewrite_d0_p2_type(LINUX_FILESYSTEM_TYPE_GUID_BYTES);
+        blkpg_del_partition(d0.ld.path(), 2).expect("delete kernel partition slot 2");
+        let _ = Command::new("udevadm")
+            .args(["settle", "--timeout=5"])
+            .status();
+        let del_deadline = Instant::now() + Duration::from_secs(5);
+        while d0.p2.exists() && Instant::now() < del_deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            !d0.p2.exists(),
+            "kernel partition node {} must be gone after BLKPG_DEL_PARTITION",
+            d0.p2.display()
+        );
+        {
+            let mut opts = OpenPoolOptions::for_pool("leaffbpool");
+            opts.host_config_dir = Some(host_dir.clone());
+            let err = open_offline_pool(&opts)
+                .err()
+                .expect("EBUSY with missing kernel leaf must propagate KernelExclusiveBusy");
+            assert!(
+                err.chain().any(|c| matches!(
+                    c.downcast_ref::<BackingOpenError>(),
+                    Some(BackingOpenError::KernelExclusiveBusy { .. })
+                )),
+                "expected KernelExclusiveBusy propagation when leaf is absent, got {err:#}"
+            );
+        }
+
+        mnt_d0.unmount().expect("unmount d0 dummy-p1");
+    }
+}

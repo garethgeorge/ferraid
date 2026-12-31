@@ -87,7 +87,16 @@ impl ReactorInner {
     fn push_sqe_with(
         &mut self,
         sqe: io_uring::squeue::Entry,
+        drain: impl FnMut(&mut Self) -> usize,
+    ) -> std::io::Result<()> {
+        self.push_sqe_inner(sqe, drain, submit_retry_eintr)
+    }
+
+    fn push_sqe_inner(
+        &mut self,
+        sqe: io_uring::squeue::Entry,
         mut drain: impl FnMut(&mut Self) -> usize,
+        mut submit: impl FnMut(&IoUring) -> std::io::Result<usize>,
     ) -> std::io::Result<()> {
         // Safety: op buffers are owned by callers that outlive the op (see
         // the module cancellation contract); the doorbell buffer is owned by
@@ -97,7 +106,7 @@ impl ReactorInner {
         }
         for _ in 0..MAX_SQ_EBUSY_RETRIES {
             drain(self);
-            match submit_retry_eintr(&self.ring) {
+            match submit(&self.ring) {
                 Ok(_) => {
                     if unsafe { self.ring.submission().push(&sqe) }.is_ok() {
                         return Ok(());
@@ -166,14 +175,24 @@ impl ReactorInner {
     }
 
     fn submit_cancel_draining_ebusy(&mut self, want: usize, ctx: &str) -> bool {
+        self.submit_cancel_draining_ebusy_with(want, ctx, |ring, w| {
+            if w == 0 {
+                submit_retry_eintr(ring)
+            } else {
+                submit_and_wait_retry_eintr(ring, w)
+            }
+        })
+    }
+
+    fn submit_cancel_draining_ebusy_with(
+        &mut self,
+        want: usize,
+        ctx: &str,
+        mut submit: impl FnMut(&IoUring, usize) -> std::io::Result<usize>,
+    ) -> bool {
         let mut ebusy_stall = 0usize;
         loop {
-            let res = if want == 0 {
-                submit_retry_eintr(&self.ring)
-            } else {
-                submit_and_wait_retry_eintr(&self.ring, want)
-            };
-            match res {
+            match submit(&self.ring, want) {
                 Ok(_) => {
                     self.drain_cancel_cqes();
                     return true;
@@ -290,6 +309,19 @@ impl UringReactor {
     /// borrow so inline/re-entrant wakers can never trigger `BorrowMutError`).
     /// Returns true if the doorbell fired (and consumes that flag).
     pub(crate) fn submit_and_drain(&self) -> Result<bool> {
+        self.submit_and_drain_with(|ring, should_block| {
+            if should_block {
+                submit_and_wait_retry_eintr(ring, 1)
+            } else {
+                submit_retry_eintr(ring)
+            }
+        })
+    }
+
+    fn submit_and_drain_with(
+        &self,
+        mut submit: impl FnMut(&IoUring, bool) -> std::io::Result<usize>,
+    ) -> Result<bool> {
         let (result, wakers) = {
             let mut inner = self.inner.borrow_mut();
             let mut reaped = inner.drain_cqes();
@@ -299,12 +331,7 @@ impl UringReactor {
                     && !inner.doorbell_fired
                     && inner.ready_wakers.is_empty()
                     && inner.doorbell_err.is_none();
-                let submit_res = if should_block {
-                    submit_and_wait_retry_eintr(&inner.ring, 1)
-                } else {
-                    submit_retry_eintr(&inner.ring)
-                };
-                match submit_res {
+                match submit(&inner.ring, should_block) {
                     Ok(_) => break,
                     Err(e) if is_ebusy(&e) && attempt < MAX_SQ_EBUSY_RETRIES => {
                         reaped += inner.drain_cqes();
@@ -348,6 +375,16 @@ impl UringReactor {
     /// buffers. Preserves `doorbell_fired` if the doorbell completed before
     /// cancellation took effect.
     pub(crate) fn cancel_and_drain(&self) {
+        self.cancel_and_drain_with(ReactorInner::push_cancel_sqe, |inner, want, ctx| {
+            inner.submit_cancel_draining_ebusy(want, ctx)
+        });
+    }
+
+    fn cancel_and_drain_with(
+        &self,
+        mut push_cancel: impl FnMut(&mut ReactorInner, io_uring::squeue::Entry) -> std::io::Result<()>,
+        mut submit_cancel: impl FnMut(&mut ReactorInner, usize, &str) -> bool,
+    ) {
         let mut inner = self.inner.borrow_mut();
         inner.ready_wakers.clear();
         inner.doorbell_err = None;
@@ -355,7 +392,7 @@ impl UringReactor {
         // before issuing AsyncCancel so every in-flight op is known to the
         // kernel.
         inner.drain_cancel_cqes();
-        if !inner.submit_cancel_draining_ebusy(0, "cancel_and_drain initial submit") {
+        if !submit_cancel(&mut inner, 0, "cancel_and_drain initial submit") {
             return;
         }
 
@@ -384,7 +421,7 @@ impl UringReactor {
             let sqe = opcode::AsyncCancel::new(slot as u64)
                 .build()
                 .user_data(CANCEL_USER_DATA);
-            if let Err(e) = inner.push_cancel_sqe(sqe) {
+            if let Err(e) = push_cancel(&mut inner, sqe) {
                 log::warn!("failed to push AsyncCancel for slot {slot}: {e}");
             }
         }
@@ -393,7 +430,7 @@ impl UringReactor {
             let sqe = opcode::AsyncCancel::new(DOORBELL_USER_DATA)
                 .build()
                 .user_data(CANCEL_USER_DATA);
-            match inner.push_cancel_sqe(sqe) {
+            match push_cancel(&mut inner, sqe) {
                 Ok(()) => doorbell_cancel_pushed = true,
                 Err(e) => log::warn!("failed to push AsyncCancel for doorbell: {e}"),
             }
@@ -403,7 +440,7 @@ impl UringReactor {
                 let sqe = opcode::AsyncCancel::new(DOORBELL_USER_DATA)
                     .build()
                     .user_data(CANCEL_USER_DATA);
-                if inner.push_cancel_sqe(sqe).is_ok() {
+                if push_cancel(&mut inner, sqe).is_ok() {
                     doorbell_cancel_pushed = true;
                 } else if inner.ops.iter().all(Option::is_none) {
                     log::error!(
@@ -412,24 +449,32 @@ impl UringReactor {
                     break;
                 }
             }
-            if !inner.submit_cancel_draining_ebusy(1, "cancel_and_drain submit_and_wait") {
+            if !submit_cancel(&mut inner, 1, "cancel_and_drain submit_and_wait") {
                 break;
             }
         }
         // Flush any trailing AsyncCancel SQEs so they cannot leak onto reused
         // slots, then reap trailing CANCEL_USER_DATA CQEs.
         if !inner.ring.submission().is_empty() {
-            let _ = inner.submit_cancel_draining_ebusy(0, "cancel_and_drain trailing flush");
+            let _ = submit_cancel(&mut inner, 0, "cancel_and_drain trailing flush");
         }
         inner.drain_cancel_cqes();
     }
 
     fn submit_op(&self, sqe_for_slot: impl FnOnce(u64) -> io_uring::squeue::Entry) -> OpFuture {
+        self.submit_op_with(sqe_for_slot, ReactorInner::push_sqe)
+    }
+
+    fn submit_op_with(
+        &self,
+        sqe_for_slot: impl FnOnce(u64) -> io_uring::squeue::Entry,
+        push: impl FnOnce(&mut ReactorInner, io_uring::squeue::Entry) -> std::io::Result<()>,
+    ) -> OpFuture {
         let (slot, wakers) = {
             let mut inner = self.inner.borrow_mut();
             let slot = inner.alloc_slot();
             let sqe = sqe_for_slot(slot as u64);
-            if let Err(e) = inner.push_sqe(sqe) {
+            if let Err(e) = push(&mut inner, sqe) {
                 let errno = match e.raw_os_error() {
                     Some(code @ (libc::EAGAIN | libc::EINTR | libc::ENOMEM | libc::EBUSY)) => code,
                     _ => libc::EAGAIN,
@@ -1231,5 +1276,523 @@ mod tests {
         }
         assert_eq!(done, 41);
         assert!(!reactor.has_inflight());
+    }
+
+    fn queue_poll_adds_on_tiny_ring(
+        reactor: &UringReactor,
+        efd_raw: i32,
+        count: usize,
+    ) -> Vec<Pin<Box<OpFuture>>> {
+        let mut futs = Vec::with_capacity(count);
+        for _ in 0..count {
+            let slot = reactor.inner.borrow_mut().alloc_slot();
+            let sqe = opcode::PollAdd::new(types::Fd(efd_raw), libc::POLLIN as u32)
+                .build()
+                .user_data(slot as u64);
+            let pushed = unsafe { reactor.inner.borrow_mut().ring.submission().push(&sqe) };
+            if pushed.is_err() {
+                submit_retry_eintr(&reactor.inner.borrow().ring).unwrap();
+                unsafe {
+                    reactor
+                        .inner
+                        .borrow_mut()
+                        .ring
+                        .submission()
+                        .push(&sqe)
+                        .expect("sq slot after submit");
+                }
+            }
+            futs.push(Box::pin(OpFuture {
+                reactor: reactor.clone(),
+                slot,
+                claimed: false,
+            }));
+        }
+        submit_retry_eintr(&reactor.inner.borrow().ring).unwrap();
+        futs
+    }
+
+    fn signal_eventfd(efd_raw: i32) {
+        let val: u64 = 1;
+        // Safety: writing an 8-byte u64 to our valid eventfd.
+        assert_eq!(
+            unsafe { libc::write(efd_raw, &val as *const u64 as *const _, 8) },
+            8
+        );
+    }
+
+    #[test]
+    fn push_sqe_inner_retries_ebusy_propagates_hard_error_and_stalls_with_eagain() {
+        // 1. Transient EBUSY retries drain CQEs and then succeed once submit clears.
+        {
+            let reactor = UringReactor::new(2).unwrap();
+            let mut futs = Vec::new();
+            for _ in 0..2 {
+                let slot = reactor.inner.borrow_mut().alloc_slot();
+                let sqe = opcode::Nop::new().build().user_data(slot as u64);
+                unsafe {
+                    reactor
+                        .inner
+                        .borrow_mut()
+                        .ring
+                        .submission()
+                        .push(&sqe)
+                        .expect("sq slot");
+                }
+                futs.push(Box::pin(OpFuture {
+                    reactor: reactor.clone(),
+                    slot,
+                    claimed: false,
+                }));
+            }
+
+            let mut ebusy_left = 3usize;
+            let mut drain_calls = 0usize;
+            let extra_slot = reactor.inner.borrow_mut().alloc_slot();
+            let extra_sqe = opcode::Nop::new().build().user_data(extra_slot as u64);
+            let push_res = reactor.inner.borrow_mut().push_sqe_inner(
+                extra_sqe,
+                |inner| {
+                    drain_calls += 1;
+                    inner.drain_cqes()
+                },
+                |ring| {
+                    if ebusy_left > 0 {
+                        ebusy_left -= 1;
+                        Err(std::io::Error::from_raw_os_error(libc::EBUSY))
+                    } else {
+                        submit_retry_eintr(ring)
+                    }
+                },
+            );
+            futs.push(Box::pin(OpFuture {
+                reactor: reactor.clone(),
+                slot: extra_slot,
+                claimed: false,
+            }));
+            assert!(push_res.is_ok(), "transient EBUSY should recover");
+            assert_eq!(ebusy_left, 0);
+            assert_eq!(drain_calls, 4);
+
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut pending = futs;
+            while !pending.is_empty() {
+                assert!(!reactor.submit_and_drain().unwrap());
+                pending.retain_mut(|fut| matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+            }
+            assert!(!reactor.has_inflight());
+        }
+
+        // 2. Non-EBUSY submit error propagates immediately without exhausting retries.
+        {
+            let reactor = UringReactor::new(2).unwrap();
+            let mut futs = Vec::new();
+            for _ in 0..2 {
+                let slot = reactor.inner.borrow_mut().alloc_slot();
+                let sqe = opcode::Nop::new().build().user_data(slot as u64);
+                unsafe {
+                    reactor
+                        .inner
+                        .borrow_mut()
+                        .ring
+                        .submission()
+                        .push(&sqe)
+                        .expect("sq slot");
+                }
+                futs.push(Box::pin(OpFuture {
+                    reactor: reactor.clone(),
+                    slot,
+                    claimed: false,
+                }));
+            }
+
+            let mut submit_calls = 0usize;
+            let extra_sqe = opcode::Nop::new().build().user_data(CANCEL_USER_DATA);
+            let err = reactor
+                .inner
+                .borrow_mut()
+                .push_sqe_inner(extra_sqe, ReactorInner::drain_cqes, |_| {
+                    submit_calls += 1;
+                    Err(std::io::Error::from_raw_os_error(libc::ENOMEM))
+                })
+                .expect_err("non-EBUSY error must propagate");
+            reactor.cancel_and_drain();
+            drop(futs);
+            assert_eq!(err.raw_os_error(), Some(libc::ENOMEM));
+            assert_eq!(submit_calls, 1);
+            assert!(!reactor.has_inflight());
+        }
+
+        // 3. Repeated EBUSY across all MAX_SQ_EBUSY_RETRIES stalls with EAGAIN.
+        {
+            let reactor = UringReactor::new(2).unwrap();
+            let mut futs = Vec::new();
+            for _ in 0..2 {
+                let slot = reactor.inner.borrow_mut().alloc_slot();
+                let sqe = opcode::Nop::new().build().user_data(slot as u64);
+                unsafe {
+                    reactor
+                        .inner
+                        .borrow_mut()
+                        .ring
+                        .submission()
+                        .push(&sqe)
+                        .expect("sq slot");
+                }
+                futs.push(Box::pin(OpFuture {
+                    reactor: reactor.clone(),
+                    slot,
+                    claimed: false,
+                }));
+            }
+
+            let mut submit_calls = 0usize;
+            let extra_sqe = opcode::Nop::new().build().user_data(CANCEL_USER_DATA);
+            let err = reactor
+                .inner
+                .borrow_mut()
+                .push_sqe_inner(extra_sqe, ReactorInner::drain_cqes, |_| {
+                    submit_calls += 1;
+                    Err(std::io::Error::from_raw_os_error(libc::EBUSY))
+                })
+                .expect_err("persistent EBUSY must stall with EAGAIN");
+            reactor.cancel_and_drain();
+            drop(futs);
+            assert_eq!(err.raw_os_error(), Some(libc::EAGAIN));
+            assert_eq!(submit_calls, MAX_SQ_EBUSY_RETRIES);
+            assert!(!reactor.has_inflight());
+        }
+    }
+
+    #[test]
+    fn submit_op_surfaces_transient_errno_and_reclaims_slot_on_push_failure() {
+        let reactor = UringReactor::new(4).unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+
+        for (injected, expected) in [
+            (libc::EAGAIN, libc::EAGAIN),
+            (libc::EINTR, libc::EINTR),
+            (libc::ENOMEM, libc::ENOMEM),
+            (libc::EBUSY, libc::EBUSY),
+            (libc::EIO, libc::EAGAIN),
+        ] {
+            let mut fut = Box::pin(reactor.submit_op_with(
+                |ud| opcode::Nop::new().build().user_data(ud),
+                |_, _| Err(std::io::Error::from_raw_os_error(injected)),
+            ));
+            assert_eq!(
+                fut.as_mut().poll(&mut cx),
+                Poll::Ready(-expected),
+                "injected errno {injected} should surface as -{expected}"
+            );
+            assert!(!reactor.has_inflight());
+        }
+    }
+
+    #[test]
+    fn submit_and_drain_handles_ebusy_retry_exhaustion_and_doorbell_error() {
+        // 1. Transient EBUSY retries drain CQEs and recover cleanly.
+        {
+            let reactor = UringReactor::new(4).unwrap();
+            let mut fut =
+                Box::pin(reactor.submit_op(|ud| opcode::Nop::new().build().user_data(ud)));
+            let mut ebusy_left = 2usize;
+            let fired = reactor
+                .submit_and_drain_with(|ring, should_block| {
+                    if ebusy_left > 0 {
+                        ebusy_left -= 1;
+                        Err(std::io::Error::from_raw_os_error(libc::EBUSY))
+                    } else if should_block {
+                        submit_and_wait_retry_eintr(ring, 1)
+                    } else {
+                        submit_retry_eintr(ring)
+                    }
+                })
+                .unwrap();
+            assert!(!fired);
+            assert_eq!(ebusy_left, 0);
+            assert_eq!(
+                fut.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+                Poll::Ready(0)
+            );
+            assert!(!reactor.has_inflight());
+        }
+
+        // 2. Exhausted EBUSY retry budget surfaces submit_and_wait / submit error context.
+        {
+            let reactor = UringReactor::new(4).unwrap();
+            let mut attempts = 0usize;
+            let err_blocking = reactor
+                .submit_and_drain_with(|_, should_block| {
+                    assert!(should_block);
+                    attempts += 1;
+                    Err(std::io::Error::from_raw_os_error(libc::EBUSY))
+                })
+                .expect_err("exhausted EBUSY retries must fail");
+            assert_eq!(attempts, MAX_SQ_EBUSY_RETRIES + 1);
+            assert!(
+                format!("{err_blocking:#}").contains("submit_and_wait"),
+                "got: {err_blocking:#}"
+            );
+            assert!(
+                err_blocking
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(is_ebusy)
+            );
+
+            // Non-blocking path (`doorbell_fired == true`) surfaces `"submit"` context.
+            reactor.inner.borrow_mut().doorbell_fired = true;
+            let err_nonblock = reactor
+                .submit_and_drain_with(|_, should_block| {
+                    assert!(!should_block);
+                    Err(std::io::Error::from_raw_os_error(libc::ENOMEM))
+                })
+                .expect_err("non-blocking submit error must fail");
+            assert!(
+                format!("{err_nonblock:#}").contains("submit"),
+                "got: {err_nonblock:#}"
+            );
+            reactor.inner.borrow_mut().doorbell_fired = false;
+        }
+
+        // 3. Fatal doorbell CQE error (invalid fd -> -EBADF) surfaces as an Err.
+        {
+            let reactor = UringReactor::new(4).unwrap();
+            let mut buf = Box::new(0u64);
+            reactor
+                .arm_doorbell(-1, &mut *buf as *mut u64 as *mut u8)
+                .unwrap();
+            let err = reactor
+                .submit_and_drain()
+                .expect_err("doorbell read on bad fd must fail");
+            assert!(
+                format!("{err:#}").contains("doorbell read failed"),
+                "got: {err:#}"
+            );
+            assert!(!reactor.inner.borrow().doorbell_armed);
+        }
+    }
+
+    #[test]
+    fn submit_cancel_draining_ebusy_resets_stall_on_progress_and_stops_on_stall_or_error() {
+        // 1. EBUSY that makes progress by draining a CQE resets the stall counter
+        //    and succeeds once submit returns Ok.
+        {
+            let reactor = UringReactor::new(4).unwrap();
+            let fut = reactor.submit_op(|ud| opcode::Nop::new().build().user_data(ud));
+            submit_retry_eintr(&reactor.inner.borrow().ring).unwrap();
+            // Wait until the Nop CQE sits ready in the CQ ring without draining it.
+            submit_and_wait_retry_eintr(&reactor.inner.borrow().ring, 1).unwrap();
+
+            let mut ebusy_left = 2usize;
+            let ok = reactor
+                .inner
+                .borrow_mut()
+                .submit_cancel_draining_ebusy_with(0, "test progress reset", |ring, _| {
+                    if ebusy_left > 0 {
+                        ebusy_left -= 1;
+                        Err(std::io::Error::from_raw_os_error(libc::EBUSY))
+                    } else {
+                        submit_retry_eintr(ring)
+                    }
+                });
+            drop(fut);
+            assert!(ok);
+            assert_eq!(ebusy_left, 0);
+            assert!(!reactor.has_inflight());
+        }
+
+        // 2. Repeated EBUSY with zero CQE progress stops after MAX_SQ_EBUSY_RETRIES.
+        {
+            let reactor = UringReactor::new(4).unwrap();
+            let mut calls = 0usize;
+            let ok = reactor
+                .inner
+                .borrow_mut()
+                .submit_cancel_draining_ebusy_with(1, "test stall cap", |_, _| {
+                    calls += 1;
+                    Err(std::io::Error::from_raw_os_error(libc::EBUSY))
+                });
+            assert!(!ok);
+            assert_eq!(calls, MAX_SQ_EBUSY_RETRIES);
+        }
+
+        // 3. Non-EBUSY submit error returns false immediately.
+        {
+            let reactor = UringReactor::new(4).unwrap();
+            let mut calls = 0usize;
+            let ok = reactor
+                .inner
+                .borrow_mut()
+                .submit_cancel_draining_ebusy_with(0, "test hard error", |_, _| {
+                    calls += 1;
+                    Err(std::io::Error::from_raw_os_error(libc::EIO))
+                });
+            assert!(!ok);
+            assert_eq!(calls, 1);
+        }
+    }
+
+    #[test]
+    fn cancel_and_drain_retries_failed_doorbell_cancel_and_avoids_deadlock_when_uncancellable() {
+        // 1. Initial doorbell AsyncCancel push fails once (EAGAIN), then succeeds
+        //    on retry inside the drain loop and tears down cleanly.
+        {
+            let reactor = UringReactor::new(4).unwrap();
+            let efd = new_unset_eventfd();
+            let mut buf = Box::new(0u64);
+            reactor
+                .arm_doorbell(efd.as_raw_fd(), &mut *buf as *mut u64 as *mut u8)
+                .unwrap();
+            let pend_fut = reactor.submit_op(|ud| {
+                opcode::PollAdd::new(types::Fd(efd.as_raw_fd()), libc::POLLIN as u32)
+                    .build()
+                    .user_data(ud)
+            });
+
+            let mut failed_doorbell_once = false;
+            let mut failed_op_once = false;
+            reactor.cancel_and_drain_with(
+                |inner, sqe| {
+                    if !failed_op_once {
+                        failed_op_once = true;
+                        // Still allow op to complete when doorbell succeeds below by
+                        // pushing via real path on the next call, or cancel real slot here.
+                        // Fail only the doorbell's first push and test op push error log too.
+                        inner.push_cancel_sqe(sqe)
+                    } else if !failed_doorbell_once {
+                        failed_doorbell_once = true;
+                        Err(std::io::Error::from_raw_os_error(libc::EAGAIN))
+                    } else {
+                        inner.push_cancel_sqe(sqe)
+                    }
+                },
+                |inner, want, ctx| inner.submit_cancel_draining_ebusy(want, ctx),
+            );
+            assert!(failed_doorbell_once);
+            assert!(!reactor.has_inflight());
+            assert!(!reactor.inner.borrow().doorbell_armed);
+            drop(pend_fut);
+            drop(buf);
+        }
+
+        // 2. When no ops remain and doorbell AsyncCancel persistently fails,
+        //    cancel_and_drain breaks out instead of deadlocking forever.
+        {
+            let reactor = UringReactor::new(4).unwrap();
+            let efd = new_unset_eventfd();
+            let mut buf = Box::new(0u64);
+            reactor
+                .arm_doorbell(efd.as_raw_fd(), &mut *buf as *mut u64 as *mut u8)
+                .unwrap();
+
+            let mut push_attempts = 0usize;
+            reactor.cancel_and_drain_with(
+                |_, _| {
+                    push_attempts += 1;
+                    Err(std::io::Error::from_raw_os_error(libc::EAGAIN))
+                },
+                |inner, want, ctx| inner.submit_cancel_draining_ebusy(want, ctx),
+            );
+            assert_eq!(push_attempts, 2);
+            assert!(reactor.inner.borrow().doorbell_armed);
+
+            // Real cancel_and_drain now cleans up the armed doorbell before `buf` drops.
+            reactor.cancel_and_drain();
+            assert!(!reactor.inner.borrow().doorbell_armed);
+            drop(buf);
+        }
+
+        // 3. Initial submit failure in cancel_and_drain exits early safely, and
+        //    submit_and_wait failure inside the drain loop breaks cleanly.
+        {
+            let reactor = UringReactor::new(4).unwrap();
+            let efd = new_unset_eventfd();
+            let pend_fut = reactor.submit_op(|ud| {
+                opcode::PollAdd::new(types::Fd(efd.as_raw_fd()), libc::POLLIN as u32)
+                    .build()
+                    .user_data(ud)
+            });
+
+            // Early exit on initial submit failure.
+            reactor.cancel_and_drain_with(ReactorInner::push_cancel_sqe, |_, _, _| false);
+            assert!(reactor.has_inflight());
+
+            // Drain-loop submit_and_wait failure breaks cleanly, marking slot Orphaned.
+            let mut first = true;
+            reactor.cancel_and_drain_with(
+                |_, _| Err(std::io::Error::from_raw_os_error(libc::EAGAIN)),
+                |inner, want, ctx| {
+                    if first {
+                        first = false;
+                        inner.submit_cancel_draining_ebusy(want, ctx)
+                    } else {
+                        false
+                    }
+                },
+            );
+            assert!(reactor.has_inflight());
+
+            // Real cancel_and_drain cleans up before pend_fut drops.
+            reactor.cancel_and_drain();
+            assert!(!reactor.has_inflight());
+            drop(pend_fut);
+        }
+    }
+
+    #[test]
+    fn cancel_and_drain_recovers_from_cq_overflow_ebusy_and_cancels_doorbell_on_tiny_ring() {
+        let reactor = UringReactor::new(2).unwrap();
+        let efd_fire = new_unset_eventfd();
+        let efd_wait = new_unset_eventfd();
+        let mut doorbell_buf = Box::new(0u64);
+
+        // Arm a blocking doorbell plus several pending PollAdds on `efd_wait`,
+        // alongside 32 PollAdds on `efd_fire` that will overflow the tiny CQ.
+        reactor
+            .arm_doorbell(
+                efd_wait.as_raw_fd(),
+                &mut *doorbell_buf as *mut u64 as *mut u8,
+            )
+            .unwrap();
+        submit_retry_eintr(&reactor.inner.borrow().ring).unwrap();
+
+        let pending_futs = queue_poll_adds_on_tiny_ring(&reactor, efd_wait.as_raw_fd(), 8);
+        let overflow_futs = queue_poll_adds_on_tiny_ring(&reactor, efd_fire.as_raw_fd(), 32);
+
+        // Fire all 32 PollAdds into CQ overflow and queue one unsubmitted Nop so
+        // `cancel_and_drain` exercises tiny-SQ backpressure and trailing cancel
+        // flushing across the 2-entry SQ ring.
+        signal_eventfd(efd_fire.as_raw_fd());
+        let nop_slot = reactor.inner.borrow_mut().alloc_slot();
+        let nop = opcode::Nop::new().build().user_data(nop_slot as u64);
+        unsafe {
+            reactor
+                .inner
+                .borrow_mut()
+                .ring
+                .submission()
+                .push(&nop)
+                .expect("sq slot");
+        }
+        let nop_fut = OpFuture {
+            reactor: reactor.clone(),
+            slot: nop_slot,
+            claimed: false,
+        };
+
+        reactor.cancel_and_drain();
+        assert!(!reactor.has_inflight());
+        {
+            let inner = reactor.inner.borrow();
+            assert!(!inner.doorbell_armed);
+            assert!(!inner.doorbell_fired);
+            assert!(inner.ops.iter().all(Option::is_none));
+        }
+
+        drop(nop_fut);
+        drop(overflow_futs);
+        drop(pending_futs);
+        drop(doorbell_buf);
     }
 }

@@ -2664,7 +2664,7 @@ fn replace_healthy_member_rejected_without_side_effects() {
     stop_clean(boot2);
 }
 
-fn pump_inprocess_until<T>(
+pub(super) fn pump_inprocess_until<T>(
     exe: &smol::LocalExecutor<'_>,
     reactor: &UringReactor,
     channel: &DoorbellChannel<CoordMsg>,
@@ -2672,7 +2672,27 @@ fn pump_inprocess_until<T>(
     label: &str,
     mut poll: impl FnMut() -> Option<T>,
 ) -> T {
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let timeout = Duration::from_secs(15);
+    let deadline = std::time::Instant::now() + timeout;
+    let done = Arc::new(AtomicBool::new(false));
+    let done_bg = Arc::clone(&done);
+    let doorbell = channel.doorbell();
+    let _watchdog = smol::spawn(async move {
+        smol::Timer::after(timeout).await;
+        while !done_bg.load(Ordering::Relaxed) {
+            doorbell.ring();
+            smol::Timer::after(Duration::from_millis(100)).await;
+        }
+    });
+    struct DoneGuard(Arc<AtomicBool>);
+    impl Drop for DoneGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let _done_guard = DoneGuard(done);
+
     loop {
         assert!(
             std::time::Instant::now() < deadline,
@@ -6096,4 +6116,2526 @@ fn replace_during_active_clear_preempts_clear_preserves_rebuild_checkpoint_and_r
 
     let final_cfg = read_verified_config_img(&fx.cfg_img).unwrap();
     assert_eq!(final_cfg.meta.member(d2_pu).unwrap().state, MemberState::Ok);
+}
+
+pub(super) fn build_inprocess_coord_state_full(
+    opts: &StartOptions,
+    reactor: &UringReactor,
+    exe: &Rc<smol::LocalExecutor<'static>>,
+    channel: &Arc<DoorbellChannel<CoordMsg>>,
+    doorbell_buf: &mut Box<u64>,
+) -> (Rc<CoordState>, Option<boot::MatchedResumeSpare>) {
+    let boot = assemble_core(opts, reactor, exe, channel, doorbell_buf).unwrap();
+    let n_parity = boot.info.meta.members_of(MemberRole::Parity).count();
+    let region_size = boot.core.layout().region_size();
+    let boot_host_path = boot.config.host_path();
+    let placeholder_metadata = config::compute_metadata_status(
+        boot.info.meta.config_placement,
+        boot.config.disk_replica_count(),
+        boot_host_path.as_deref(),
+        &boot.boot_ctx.intent_log_dir,
+    );
+    let peek = PeekHandle::new(CoreSnapshot::placeholder(
+        boot.boot_ctx.boot_id,
+        boot.boot_ctx.started_at,
+        &boot.info.meta,
+        boot.info.seqno,
+        boot.core.stats(),
+        region_size,
+        boot.boot_ctx.parity_cover,
+        placeholder_metadata,
+        boot.boot_ctx.read_only,
+    ));
+    let transitions =
+        TransitionTracker::new(ArrayState::Healthy, boot.core.failed_disk_count(), n_parity);
+    let jobs = JobRegistry::new(boot.boot_ctx.boot_id, region_size);
+    if let Some(gate) = boot.boot_ctx.test_rebuild_gate.clone() {
+        jobs.rebuild
+            .set_test_step_gate(Some((gate.clone(), channel.doorbell())));
+        jobs.sync_parity
+            .set_test_step_gate(Some((gate.clone(), channel.doorbell())));
+        jobs.clear
+            .set_test_step_gate(Some((gate, channel.doorbell())));
+    }
+    jobs.recovery.abort();
+    let resume_rebuild = boot.resume_rebuild;
+    let state = Rc::new(CoordState {
+        core: boot.core,
+        exe: Rc::clone(exe),
+        reactor: reactor.clone(),
+        doorbell: channel.doorbell(),
+        inflight: Rc::new(Cell::new(0usize)),
+        config: boot.config,
+        members: RefCell::new(boot.members),
+        jobs,
+        transitions,
+        boot: boot.boot_ctx,
+        peek,
+        dev_telemetry: boot.dev_telemetry,
+        shutdown_flag: Rc::new(Cell::new(false)),
+        attached_vdevs: RefCell::new(Vec::new()),
+        user_recovery_unavailable: Cell::new(false),
+        ublk_json_path: RefCell::new(None),
+        late_attach_tx: Arc::new(DoorbellChannel::new_nonblock().unwrap()),
+        telemetry_sampler: RefCell::new(ferraid_proto::telemetry::TelemetrySampler::new()),
+        rebuild_target: RefCell::new(None),
+        pending_clear_data: RefCell::new(boot.clear_data_plans),
+        pending_sync_parity: RefCell::new(boot.sync_parity_plans),
+        last_sweep: RefCell::new(boot.last_sweep),
+    });
+    (state, resume_rebuild)
+}
+
+fn create_oversized_clear_fixture(
+    name: &str,
+    small_len: u64,
+    big_len: u64,
+    region_size: u64,
+    parity_kinds: &[ParityKind],
+) -> (GptFixture, Vec<ferraid_core::meta::PayloadPartUuid>, u64) {
+    let dir = tempdir();
+    let pools_dir = dir.path().join("pools");
+    let d0 = dir.path().join("d0.img");
+    let p0 = dir.path().join("p0.img");
+    let p1 = (parity_kinds.len() >= 2).then(|| dir.path().join("p1.img"));
+    make_sparse(&d0, small_len);
+    make_sparse(&p0, big_len);
+    if let Some(ref q) = p1 {
+        make_sparse(q, big_len);
+    }
+
+    let array_guid = generate_guid().unwrap();
+    let mut members = Vec::new();
+    let mut replicas = Vec::new();
+    let d0_fmt = {
+        let lock = open_exclusive_backing::<ReadWrite>(&d0).unwrap();
+        let plan =
+            plan_gpt_member(&d0, lock.as_backing_ref(), MemberRole::Data, true, name).unwrap();
+        commit_gpt_member(&d0, &lock, &plan).unwrap()
+    };
+    replicas.push((
+        d0_fmt.meta_slice.unwrap(),
+        ReplicaId::Disk(d0_fmt.meta_part_uuid.unwrap()),
+    ));
+    members.push(MemberMeta::new_data(
+        d0_fmt.part_uuid,
+        DataSlot::new(0).unwrap(),
+        MemberState::Ok,
+        d0_fmt.usable_bytes,
+        d0_fmt.meta_part_uuid,
+    ));
+    let existing_cover =
+        ferraid_core::layout::align_up(d0_fmt.usable_bytes, u64::from(DEFAULT_IO_ALIGN));
+
+    let mut parity_pus = Vec::new();
+    let parity_paths: Vec<&PathBuf> = std::iter::once(&p0).chain(p1.iter()).collect();
+    for (&kind, path) in parity_kinds.iter().zip(parity_paths) {
+        let lock = open_exclusive_backing::<ReadWrite>(path).unwrap();
+        let plan =
+            plan_gpt_member(path, lock.as_backing_ref(), MemberRole::Parity, true, name).unwrap();
+        let fmt = commit_gpt_member(path, &lock, &plan).unwrap();
+        drop(lock);
+        format_host_intent_file(
+            &pool_intent_path(&pools_dir, &array_guid.to_hex(), &fmt.part_uuid.to_hex()),
+            &intent_params_with_epoch(
+                *array_guid.as_bytes(),
+                *fmt.part_uuid.as_bytes(),
+                region_size,
+                existing_cover,
+                0,
+            ),
+        )
+        .unwrap();
+        replicas.push((
+            fmt.meta_slice.unwrap(),
+            ReplicaId::Disk(fmt.meta_part_uuid.unwrap()),
+        ));
+        parity_pus.push(fmt.part_uuid);
+        members.push(MemberMeta::new_parity(
+            fmt.part_uuid,
+            kind,
+            MemberState::Ok,
+            fmt.usable_bytes,
+            0,
+            fmt.meta_part_uuid,
+            None,
+        ));
+    }
+    let meta = ArrayMeta {
+        format_version: ARRAY_META_FORMAT_VERSION,
+        config_placement: ConfigPlacement::OnDisk,
+        array_guid: PoolGuid::try_from(array_guid).unwrap(),
+        array_name: PoolName::new(name).unwrap(),
+        region_size,
+        io_align: DEFAULT_IO_ALIGN,
+        members,
+    };
+    let cfg_img = pools_dir
+        .join(array_guid.to_hex())
+        .join(CONFIG_IMG_FILENAME);
+    create_or_ensure_config_img(&cfg_img).unwrap();
+    replicas.push((FileDev::open_locked(&cfg_img).unwrap(), ReplicaId::Host(0)));
+    smol::block_on(ConfigMirror::format(replicas, meta)).unwrap();
+
+    let fx = GptFixture {
+        _dir: dir,
+        pools_dir,
+        cfg_img,
+        d0,
+        d1: PathBuf::new(),
+        p0,
+        array_guid,
+        p0_guid: parity_pus[0].as_guid(),
+        p1_start: d0_fmt.payload_start,
+        p1_len: d0_fmt.usable_bytes,
+        region_size,
+    };
+    (fx, parity_pus, existing_cover)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn swap_config_to_sealable_memfd(
+    state: Rc<CoordState>,
+    cfg_img: &Path,
+    memfd_dir: &Path,
+    memfd_name: &str,
+    exe: &Rc<smol::LocalExecutor<'static>>,
+    reactor: &UringReactor,
+    channel: &Arc<DoorbellChannel<CoordMsg>>,
+    doorbell_buf: &mut Box<u64>,
+) -> (Rc<CoordState>, OwnedFd) {
+    use std::os::unix::io::AsRawFd;
+
+    let host_memfd = create_sealable_memfd(memfd_name);
+    {
+        let cfg_bytes = fs::read(cfg_img).unwrap();
+        let mut f = File::from(host_memfd.try_clone().unwrap());
+        std::io::Write::write_all(&mut f, &cfg_bytes).unwrap();
+        f.sync_all().unwrap();
+    }
+    let cfg_link = memfd_dir.join(format!("{memfd_name}.img"));
+    let _ = fs::remove_file(&cfg_link);
+    symlink(
+        format!("/proc/self/fd/{}", host_memfd.as_raw_fd()),
+        &cfg_link,
+    )
+    .unwrap();
+    let memfd_uring = UringDev::open(&cfg_link, reactor.clone()).unwrap();
+    let pool_guid = PoolGuid::try_from(state.boot.array_guid).unwrap();
+    let (init_doc, init_seqno) = state.config.current();
+    let (memfd_mirror, _) = drive_inprocess(exe, reactor, channel, doorbell_buf, async move {
+        ConfigMirror::assemble_tagged(
+            vec![(
+                memfd_uring,
+                ReplicaId::Host(0),
+                crate::disk::assemble::MirrorReplicaTag::Host(cfg_link),
+            )],
+            Some(&pool_guid),
+        )
+        .await
+        .unwrap()
+    });
+    let bs = Rc::try_unwrap(state).ok().expect("sole CoordState Rc");
+    let wrapped = Rc::new(CoordState {
+        config: Rc::new(config::ConfigManager::new(
+            memfd_mirror,
+            None,
+            init_doc,
+            init_seqno,
+        )),
+        ..bs
+    });
+    (wrapped, host_memfd)
+}
+
+#[test]
+fn clear_job_pause_resume_persists_clean_pause_and_flush_errors_hold_persisted_cursor() {
+    use ferraid_core::checkpoints::{CLEAR_PHASE_PARITY_TAIL, CLEAR_PHASE_PAYLOAD};
+
+    let (fx, _parity_pus, existing_cover) =
+        create_oversized_clear_fixture("clrpau", 8 << 20, 12 << 20, 64 << 10, &[ParityKind::P]);
+    let cp_path = checkpoints_path(&fx.pools_dir, &fx.array_guid.to_hex());
+
+    // Attach two clearing disks: oversized d1 (Payload + ParityTail) and same-size d2 (Payload).
+    let d1_path = fx._dir.path().join("d1_big.img");
+    let d2_path = fx._dir.path().join("d2_small.img");
+    let (d1_pu, _, _, _) = attach_clearing_data_to_fixture(&fx, &d1_path, 1, 12 << 20, Some(0xAA));
+    let (d2_pu, _, _, _) = attach_clearing_data_to_fixture(&fx, &d2_path, 2, 8 << 20, Some(0xBB));
+
+    let gate = TestRebuildGate::new_with_steps(1);
+    let mut opts = StartOptions::for_pool("clrpau");
+    opts.host_config_dir = Some(fx.pools_dir.clone());
+    opts.scan = fx.scan();
+    opts.rebuild_checkpoint_bytes = Some(64 << 10);
+    opts.test_rebuild_gate = Some(gate.clone());
+
+    let reactor = UringReactor::new(64).unwrap();
+    let exe = Rc::new(smol::LocalExecutor::new());
+    let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+    let mut doorbell_buf = Box::new(0u64);
+    let (state, _) =
+        build_inprocess_coord_state_full(&opts, &reactor, &exe, &channel, &mut doorbell_buf);
+
+    let read_entry = |pu: ferraid_core::meta::PayloadPartUuid| {
+        read_checkpoints(&cp_path)
+            .unwrap()
+            .and_then(|c| c.entries.into_iter().find(|e| e.old_part_uuid == pu))
+    };
+
+    // 1. Start ClearJob with 1-step gate so step 1 completes its periodic checkpoint
+    //    and parks cleanly at `gate` before we trigger online Pause.
+    assert!(state.maybe_start_pending_clear_data());
+    let ver_start = state.peek.snapshot().snapshot_version;
+    let (step1_d1, step1_d2) = pump_inprocess_until(
+        &exe,
+        &reactor,
+        &channel,
+        &mut doorbell_buf,
+        "clear step 1 periodic checkpoint",
+        || {
+            if state.peek.snapshot().snapshot_version < ver_start + 2 {
+                return None;
+            }
+            let e1 = read_entry(d1_pu)?;
+            let e2 = read_entry(d2_pu)?;
+            (e1.cursor_bytes > 0 && e2.cursor_bytes > 0 && !e1.clean_pause && !e2.clean_pause)
+                .then_some((e1, e2))
+        },
+    );
+
+    // Online Pause during step 2 -> verify clean_pause = true persisted -> Resume ->
+    // verify clean_pause = false persisted before stepping (`clear_clean_pause_on_resume`).
+    let gate2 = TestRebuildGate::new_held();
+    state
+        .jobs
+        .clear
+        .set_test_step_gate(Some((gate2.clone(), channel.doorbell())));
+    let ver_before_pause = state.peek.snapshot().snapshot_version;
+    gate.release();
+    while exe.try_tick() {}
+    assert!(reactor.has_inflight(), "step 2 IO must be in flight");
+    assert!(state.jobs.clear.request_pause());
+    let (paused_d1, paused_d2) = pump_inprocess_until(
+        &exe,
+        &reactor,
+        &channel,
+        &mut doorbell_buf,
+        "clear clean pause",
+        || {
+            if state.peek.snapshot().snapshot_version <= ver_before_pause {
+                return None;
+            }
+            let e1 = read_entry(d1_pu)?;
+            let e2 = read_entry(d2_pu)?;
+            (e1.clean_pause
+                && e2.clean_pause
+                && e1.cursor_bytes > step1_d1.cursor_bytes
+                && e2.cursor_bytes > step1_d2.cursor_bytes)
+                .then_some((e1, e2))
+        },
+    );
+
+    // Resume with 1-step gate: `take_resumed_from_pause` flips `clean_pause = false`
+    // at the paused cursor BEFORE step 3 advances it, then step 3 writes its periodic
+    // checkpoint and parks at `gate3`.
+    let gate3 = TestRebuildGate::new_with_steps(1);
+    state
+        .jobs
+        .clear
+        .set_test_step_gate(Some((gate3.clone(), channel.doorbell())));
+    let ver_before_resume = state.peek.snapshot().snapshot_version;
+    assert!(state.jobs.clear.request_resume());
+    let (after_resume_d1, after_resume_d2) = pump_inprocess_until(
+        &exe,
+        &reactor,
+        &channel,
+        &mut doorbell_buf,
+        "clear clean_pause cleared on resume",
+        || {
+            if state.peek.snapshot().snapshot_version <= ver_before_resume {
+                return None;
+            }
+            let e1 = read_entry(d1_pu)?;
+            let e2 = read_entry(d2_pu)?;
+            (!e1.clean_pause && !e2.clean_pause).then_some((e1, e2))
+        },
+    );
+    assert_eq!(after_resume_d1.phase, CLEAR_PHASE_PAYLOAD);
+    assert_eq!(after_resume_d2.phase, CLEAR_PHASE_PAYLOAD);
+
+    let (cur_d1_before_fault, cur_d2_before_fault) = pump_inprocess_until(
+        &exe,
+        &reactor,
+        &channel,
+        &mut doorbell_buf,
+        "clear step 3 periodic checkpoint",
+        || {
+            if state.peek.snapshot().snapshot_version < ver_before_resume + 2 {
+                return None;
+            }
+            let e1 = read_entry(d1_pu)?;
+            let e2 = read_entry(d2_pu)?;
+            (e1.cursor_bytes > paused_d1.cursor_bytes && e2.cursor_bytes > paused_d2.cursor_bytes)
+                .then_some((e1.cursor_bytes, e2.cursor_bytes))
+        },
+    );
+
+    // 2. Payload flush error on d1 (data_idx = 1) during Pause while sibling d2 succeeds:
+    //    d1 MUST hold persisted_cursor and clean_pause = false, while d2 gets clean_pause = true
+    //    (`any_clean == true`, `all_ok == false` -> triggers `cadence.mark_paused()` + `mark_attempt_failed()`).
+    let _fault_guard = clear::inject_test_clear_flush_fault(clear::TestClearFlushFault::Payload(1));
+    let gate4 = TestRebuildGate::new_held();
+    state
+        .jobs
+        .clear
+        .set_test_step_gate(Some((gate4.clone(), channel.doorbell())));
+    let ver_before_pfault = state.peek.snapshot().snapshot_version;
+    gate3.release();
+    while exe.try_tick() {}
+    assert!(reactor.has_inflight(), "step 4 IO must be in flight");
+    assert!(state.jobs.clear.request_pause());
+    let (e1_fault, e2_fault) = pump_inprocess_until(
+        &exe,
+        &reactor,
+        &channel,
+        &mut doorbell_buf,
+        "clear partial payload flush fault on pause",
+        || {
+            if state.peek.snapshot().snapshot_version <= ver_before_pfault {
+                return None;
+            }
+            let e1 = read_entry(d1_pu)?;
+            let e2 = read_entry(d2_pu)?;
+            (e2.clean_pause && e2.cursor_bytes > cur_d2_before_fault).then_some((e1, e2))
+        },
+    );
+    assert_eq!(
+        e1_fault.cursor_bytes, cur_d1_before_fault,
+        "failed Payload flush on d1 must hold persisted_cursor"
+    );
+    assert!(
+        !e1_fault.clean_pause,
+        "failed Payload flush on d1 must keep clean_pause = false"
+    );
+    assert!(e2_fault.clean_pause);
+    drop(_fault_guard);
+
+    // Resume after partial clean pause: `mark_paused()` ensures d2's `clean_pause` clears!
+    state.jobs.clear.set_test_step_gate(None);
+    let ver_before_r2 = state.peek.snapshot().snapshot_version;
+    assert!(state.jobs.clear.request_resume());
+    pump_inprocess_until(
+        &exe,
+        &reactor,
+        &channel,
+        &mut doorbell_buf,
+        "clear d2 clean_pause cleared after mark_paused resume",
+        || {
+            (state.peek.snapshot().snapshot_version > ver_before_r2)
+                .then(|| read_entry(d2_pu).filter(|e| !e.clean_pause))
+                .flatten()
+        },
+    );
+
+    // 3. Advance d1 into ParityTail (d2 finishes and promotes), do a clean ParityTail
+    //    Pause to clear `cadence.retry_after`, then inject `flush_clear_parity_tail`
+    //    errors during BOTH Periodic and Pause!
+    pump_inprocess_until(
+        &exe,
+        &reactor,
+        &channel,
+        &mut doorbell_buf,
+        "d1 enters ParityTail with checkpoint",
+        || {
+            read_entry(d1_pu)
+                .filter(|e| e.phase == CLEAR_PHASE_PARITY_TAIL && e.cursor_bytes >= existing_cover)
+        },
+    );
+    let gate_tail_clean = TestRebuildGate::new_held();
+    state
+        .jobs
+        .clear
+        .set_test_step_gate(Some((gate_tail_clean.clone(), channel.doorbell())));
+    let ver_tail_clean_pause = state.peek.snapshot().snapshot_version;
+    assert!(state.jobs.clear.request_pause());
+    let tail_clean_entry = pump_inprocess_until(
+        &exe,
+        &reactor,
+        &channel,
+        &mut doorbell_buf,
+        "d1 clean ParityTail pause clears retry_after",
+        || {
+            if state.peek.snapshot().snapshot_version <= ver_tail_clean_pause {
+                return None;
+            }
+            read_entry(d1_pu).filter(|e| e.phase == CLEAR_PHASE_PARITY_TAIL && e.clean_pause)
+        },
+    );
+    let tail_cur_before = tail_clean_entry.cursor_bytes;
+
+    // 3a. Resume with 1-step gate + ParityTail flush error on Periodic checkpoint:
+    //     first `clear_clean_pause_on_resume` clears `clean_pause = false`, then
+    //     step hits `flush_clear_parity_tail() Err` (`clear.rs:482-484`), holds
+    //     `persisted_cursor`, and calls `cadence.mark_attempt_failed()`.
+    let _tail_periodic_fault =
+        clear::inject_test_clear_flush_fault(clear::TestClearFlushFault::ParityTail);
+    let gate_tail_periodic = TestRebuildGate::new_with_steps(1);
+    state
+        .jobs
+        .clear
+        .set_test_step_gate(Some((gate_tail_periodic.clone(), channel.doorbell())));
+    let cursor_before_tail_periodic = state.core.clear_report().unwrap().progress.cursor;
+    assert!(state.jobs.clear.request_resume());
+    pump_inprocess_until(
+        &exe,
+        &reactor,
+        &channel,
+        &mut doorbell_buf,
+        "ParityTail periodic flush failure",
+        || {
+            let cur = state.core.clear_report()?.progress.cursor;
+            (!clear::has_pending_test_clear_flush_fault() && cur > cursor_before_tail_periodic)
+                .then_some(())
+        },
+    );
+    let e_tail_periodic = read_entry(d1_pu).expect("d1 ParityTail checkpoint after periodic fault");
+    assert_eq!(
+        e_tail_periodic.cursor_bytes, tail_cur_before,
+        "failed ParityTail periodic flush must not advance persisted_cursor"
+    );
+    assert!(!e_tail_periodic.clean_pause);
+    drop(_tail_periodic_fault);
+
+    // 3b. Gate 1 step in ParityTail with injected ParityTail flush error on Pause
+    //     (Pause bypasses `retry_after`): hits `flush_clear_parity_tail() Err`,
+    //     holds cursor, writes `clean_pause = false`.
+    let _tail_pause_fault =
+        clear::inject_test_clear_flush_fault(clear::TestClearFlushFault::ParityTail);
+    let gate_tail_pause = TestRebuildGate::new_held();
+    state
+        .jobs
+        .clear
+        .set_test_step_gate(Some((gate_tail_pause.clone(), channel.doorbell())));
+    let ver_before_tail_pause = state.peek.snapshot().snapshot_version;
+    gate_tail_periodic.release();
+    while exe.try_tick() {}
+    assert!(
+        reactor.has_inflight(),
+        "ParityTail step IO must be in flight"
+    );
+    assert!(state.jobs.clear.request_pause());
+    pump_inprocess_until(
+        &exe,
+        &reactor,
+        &channel,
+        &mut doorbell_buf,
+        "ParityTail pause flush failure",
+        || {
+            (!clear::has_pending_test_clear_flush_fault()
+                && state.peek.snapshot().snapshot_version > ver_before_tail_pause)
+                .then(|| read_entry(d1_pu))
+                .flatten()
+        },
+    );
+    let e_tail_pause = read_entry(d1_pu).expect("d1 ParityTail checkpoint");
+    assert_eq!(
+        e_tail_pause.cursor_bytes, tail_cur_before,
+        "failed ParityTail pause flush must not advance persisted_cursor"
+    );
+    assert!(
+        !e_tail_pause.clean_pause,
+        "failed ParityTail pause flush must keep clean_pause = false"
+    );
+    drop(_tail_pause_fault);
+
+    // Release gate, resume from pause, and let ClearJob finish and promote d1.
+    state.jobs.clear.set_test_step_gate(None);
+    assert!(state.jobs.clear.request_resume());
+    pump_inprocess_until(
+        &exe,
+        &reactor,
+        &channel,
+        &mut doorbell_buf,
+        "clear job finishes",
+        || (!state.jobs.clear.running()).then_some(()),
+    );
+    let completed = state
+        .peek
+        .snapshot()
+        .status
+        .last_job(OpKind::Clear)
+        .expect("Clear completed")
+        .clone();
+    assert_eq!(completed.terminal, JobTerminalState::Succeeded);
+    assert!(no_active_checkpoints(&cp_path));
+    reactor.cancel_and_drain();
+}
+
+#[test]
+fn sync_parity_job_pause_resume_and_flush_errors_hold_persisted_cursor() {
+    let fx = create_gpt_fixture_sized("sync_pause_err", "sppool", 8 << 20, 64 << 10);
+    let disk_len = fs::metadata(&fx.p0).unwrap().len();
+    let cp_path = checkpoints_path(&fx.pools_dir, &fx.array_guid.to_hex());
+
+    let q0 = fx._dir.path().join("q0.img");
+    let r0 = fx._dir.path().join("r0.img");
+    let (q_pu, _, _) = attach_syncing_parity_to_fixture(&fx, &q0, ParityKind::Q, disk_len, None);
+    let (r_pu, _, _) = attach_syncing_parity_to_fixture(&fx, &r0, ParityKind::R, disk_len, None);
+
+    let gate1 = TestRebuildGate::new_with_steps(1);
+    let mut opts = StartOptions::for_pool("sppool");
+    opts.host_config_dir = Some(fx.pools_dir.clone());
+    opts.scan = fx.scan();
+    opts.rebuild_checkpoint_bytes = Some(64 << 10);
+    opts.test_rebuild_gate = Some(gate1.clone());
+
+    let reactor = UringReactor::new(64).unwrap();
+    let exe = Rc::new(smol::LocalExecutor::new());
+    let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+    let mut doorbell_buf = Box::new(0u64);
+    let (state, _) =
+        build_inprocess_coord_state_full(&opts, &reactor, &exe, &channel, &mut doorbell_buf);
+
+    let read_entry = |pu: ferraid_core::meta::PayloadPartUuid| {
+        read_checkpoints(&cp_path)
+            .unwrap()
+            .and_then(|c| c.entries.into_iter().find(|e| e.old_part_uuid == pu))
+    };
+
+    // 1. Let step 1 complete its periodic checkpoint and park at `gate1`.
+    state.maybe_start_pending_sync_parity();
+    assert!(state.jobs.sync_parity.running());
+    let ver_start = state.peek.snapshot().snapshot_version;
+    let (step1_q, step1_r) = pump_inprocess_until(
+        &exe,
+        &reactor,
+        &channel,
+        &mut doorbell_buf,
+        "sync_parity step 1 periodic checkpoint",
+        || {
+            if state.peek.snapshot().snapshot_version < ver_start + 2 {
+                return None;
+            }
+            let eq = read_entry(q_pu)?;
+            let er = read_entry(r_pu)?;
+            (eq.cursor_bytes > 0 && er.cursor_bytes > 0 && !eq.clean_pause && !er.clean_pause)
+                .then_some((eq, er))
+        },
+    );
+
+    // Online Pause during step 2 -> clean_pause = true persisted.
+    let gate2 = TestRebuildGate::new_held();
+    state
+        .jobs
+        .sync_parity
+        .set_test_step_gate(Some((gate2.clone(), channel.doorbell())));
+    let ver_before_pause = state.peek.snapshot().snapshot_version;
+    gate1.release();
+    while exe.try_tick() {}
+    assert!(
+        reactor.has_inflight(),
+        "sync_parity step 2 must be in flight"
+    );
+    assert!(state.jobs.sync_parity.request_pause());
+    let (q_paused, r_paused) = pump_inprocess_until(
+        &exe,
+        &reactor,
+        &channel,
+        &mut doorbell_buf,
+        "sync_parity clean pause",
+        || {
+            if state.peek.snapshot().snapshot_version <= ver_before_pause {
+                return None;
+            }
+            let eq = read_entry(q_pu)?;
+            let er = read_entry(r_pu)?;
+            (eq.clean_pause
+                && er.clean_pause
+                && eq.cursor_bytes > step1_q.cursor_bytes
+                && er.cursor_bytes > step1_r.cursor_bytes)
+                .then_some((eq, er))
+        },
+    );
+    assert_eq!(q_paused.cursor_bytes, r_paused.cursor_bytes);
+
+    // Resume with 1-step gate + periodic transient flush fault on Q (parity_idx = 1):
+    // First, `take_resumed_from_pause` runs `clear_clean_pause_on_resume` (`clean_pause = false`),
+    // then step 3's Periodic checkpoint hits `Some(Err(EAGAIN))` on Q (holding Q's cursor)
+    // while R advances (`cadence.mark_attempt_failed()`), then parks at `gate3`.
+    let _periodic_fault = sync_parity::inject_test_sync_parity_flush_fault(
+        sync_parity::TestSyncParityFlushFault::TransientErr(1),
+    );
+    let gate3 = TestRebuildGate::new_with_steps(1);
+    state
+        .jobs
+        .sync_parity
+        .set_test_step_gate(Some((gate3.clone(), channel.doorbell())));
+    let ver_before_resume = state.peek.snapshot().snapshot_version;
+    assert!(state.jobs.sync_parity.request_resume());
+    let (q_after_periodic, r_after_periodic) = pump_inprocess_until(
+        &exe,
+        &reactor,
+        &channel,
+        &mut doorbell_buf,
+        "sync_parity resume + periodic flush fault on Q",
+        || {
+            if state.peek.snapshot().snapshot_version < ver_before_resume + 2 {
+                return None;
+            }
+            let eq = read_entry(q_pu)?;
+            let er = read_entry(r_pu)?;
+            (!eq.clean_pause && !er.clean_pause && er.cursor_bytes > r_paused.cursor_bytes)
+                .then_some((eq, er))
+        },
+    );
+    assert_eq!(
+        q_after_periodic.cursor_bytes, q_paused.cursor_bytes,
+        "transient Periodic flush failure on Q must hold Q's persisted_cursor"
+    );
+    assert!(!q_after_periodic.clean_pause);
+    drop(_periodic_fault);
+
+    // 2. Online Pause with transient flush failure on Q while R succeeds:
+    //    Q holds persisted_cursor and stays `clean_pause = false`; R advances with
+    //    `clean_pause = true` (`any_clean == true`, `all_ok == false` -> `mark_paused()` + `mark_attempt_failed()`).
+    let _pause_fault = sync_parity::inject_test_sync_parity_flush_fault(
+        sync_parity::TestSyncParityFlushFault::TransientErr(1),
+    );
+    let gate4 = TestRebuildGate::new_held();
+    state
+        .jobs
+        .sync_parity
+        .set_test_step_gate(Some((gate4.clone(), channel.doorbell())));
+    let ver_before_pfault = state.peek.snapshot().snapshot_version;
+    gate3.release();
+    while exe.try_tick() {}
+    assert!(
+        reactor.has_inflight(),
+        "sync_parity step 4 must be in flight"
+    );
+    assert!(state.jobs.sync_parity.request_pause());
+    let (q_pause_err, r_pause_ok) = pump_inprocess_until(
+        &exe,
+        &reactor,
+        &channel,
+        &mut doorbell_buf,
+        "sync_parity partial pause flush fault",
+        || {
+            if state.peek.snapshot().snapshot_version <= ver_before_pfault {
+                return None;
+            }
+            let eq = read_entry(q_pu)?;
+            let er = read_entry(r_pu)?;
+            (er.clean_pause && er.cursor_bytes > r_after_periodic.cursor_bytes).then_some((eq, er))
+        },
+    );
+    assert_eq!(
+        q_pause_err.cursor_bytes, q_paused.cursor_bytes,
+        "failed Pause flush on Q must hold Q's persisted_cursor"
+    );
+    assert!(
+        !q_pause_err.clean_pause,
+        "failed Pause flush on Q must keep clean_pause = false"
+    );
+    assert!(r_pause_ok.clean_pause);
+    drop(_pause_fault);
+
+    // Resume after partial clean pause: `mark_paused()` guarantees R's `clean_pause` clears!
+    let gate5 = TestRebuildGate::new_with_steps(1);
+    state
+        .jobs
+        .sync_parity
+        .set_test_step_gate(Some((gate5.clone(), channel.doorbell())));
+    let ver_before_r2 = state.peek.snapshot().snapshot_version;
+    assert!(state.jobs.sync_parity.request_resume());
+    pump_inprocess_until(
+        &exe,
+        &reactor,
+        &channel,
+        &mut doorbell_buf,
+        "sync_parity R clean_pause cleared on resume",
+        || {
+            (state.peek.snapshot().snapshot_version > ver_before_r2)
+                .then(|| read_entry(r_pu).filter(|e| !e.clean_pause))
+                .flatten()
+        },
+    );
+
+    // Shutdown cleanly & test the `None` (missing slot) periodic flush arm on a fresh run.
+    state.shutdown_flag.set(true);
+    gate5.release();
+    state.jobs.wake_all_for_shutdown();
+    pump_inprocess_until(
+        &exe,
+        &reactor,
+        &channel,
+        &mut doorbell_buf,
+        "sync_parity interrupted",
+        || (!state.jobs.sync_parity.running()).then_some(()),
+    );
+    drop(state);
+    reactor.cancel_and_drain();
+
+    // Fresh in-process boot to exercise `MissingSlot(1)` on Periodic flush without retry sleep.
+    let gate_b2 = TestRebuildGate::new_with_steps(1);
+    opts.test_rebuild_gate = Some(gate_b2.clone());
+    let reactor2 = UringReactor::new(64).unwrap();
+    let exe2 = Rc::new(smol::LocalExecutor::new());
+    let channel2 = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+    let mut doorbell_buf2 = Box::new(0u64);
+    let (state2, _) =
+        build_inprocess_coord_state_full(&opts, &reactor2, &exe2, &channel2, &mut doorbell_buf2);
+    let q_cur_before_missing = read_entry(q_pu).unwrap().cursor_bytes;
+    let r_cur_before_missing = read_entry(r_pu).unwrap().cursor_bytes;
+    let _missing_fault = sync_parity::inject_test_sync_parity_flush_fault(
+        sync_parity::TestSyncParityFlushFault::MissingSlot(1),
+    );
+    state2.maybe_start_pending_sync_parity();
+    let ver_b2 = state2.peek.snapshot().snapshot_version;
+    let (q_after_missing, _) = pump_inprocess_until(
+        &exe2,
+        &reactor2,
+        &channel2,
+        &mut doorbell_buf2,
+        "sync_parity missing slot periodic flush",
+        || {
+            if state2.peek.snapshot().snapshot_version < ver_b2 + 2 {
+                return None;
+            }
+            let eq = read_entry(q_pu)?;
+            let er = read_entry(r_pu)?;
+            (er.cursor_bytes > r_cur_before_missing).then_some((eq, er))
+        },
+    );
+    assert_eq!(
+        q_after_missing.cursor_bytes, q_cur_before_missing,
+        "missing flush result slot must hold Q's persisted_cursor"
+    );
+    drop(_missing_fault);
+
+    // Release gate and complete promotion of both Q and R.
+    state2.jobs.sync_parity.set_test_step_gate(None);
+    gate_b2.release();
+    pump_inprocess_until(
+        &exe2,
+        &reactor2,
+        &channel2,
+        &mut doorbell_buf2,
+        "sync_parity finishes cleanly",
+        || (!state2.jobs.sync_parity.running()).then_some(()),
+    );
+    let done = state2
+        .peek
+        .snapshot()
+        .status
+        .last_job(OpKind::SyncParity)
+        .expect("SyncParity completed")
+        .clone();
+    assert_eq!(done.terminal, JobTerminalState::Succeeded);
+    assert!(no_active_checkpoints(&cp_path));
+    reactor2.cancel_and_drain();
+}
+
+#[test]
+fn clear_job_parity_tail_refuses_checkpoint_advance_when_parity_fence_commit_fails() {
+    use ferraid_core::checkpoints::CLEAR_PHASE_PARITY_TAIL;
+    use std::os::unix::io::AsRawFd;
+
+    let (fx, parity_pus, existing_cover) = create_oversized_clear_fixture(
+        "tailerr",
+        4 << 20,
+        8 << 20,
+        64 << 10,
+        &[ParityKind::P, ParityKind::Q],
+    );
+    let d1_path = fx._dir.path().join("d1_big.img");
+    let (d1_pu, _, _, _) = attach_clearing_data_to_fixture(&fx, &d1_path, 1, 8 << 20, Some(0xAB));
+    let p0_pu = parity_pus[0];
+    let cp_path = checkpoints_path(&fx.pools_dir, &fx.array_guid.to_hex());
+
+    let mut opts = StartOptions::for_pool("tailerr");
+    opts.host_config_dir = Some(fx.pools_dir.clone());
+    opts.scan = fx.scan();
+    opts.rebuild_checkpoint_bytes = Some(64 << 10);
+
+    let reactor = UringReactor::new(64).unwrap();
+    let exe = Rc::new(smol::LocalExecutor::new());
+    let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+    let mut doorbell_buf = Box::new(0u64);
+    let (boot_state, _) =
+        build_inprocess_coord_state_full(&opts, &reactor, &exe, &channel, &mut doorbell_buf);
+    let (state, host_memfd) = swap_config_to_sealable_memfd(
+        boot_state,
+        &fx.cfg_img,
+        fx._dir.path(),
+        "tailerr_host_cfg",
+        &exe,
+        &reactor,
+        &channel,
+        &mut doorbell_buf,
+    );
+    // Keep the sealed host memfd as the sole config replica even during promotion
+    // (as in a host-only-config pool without an extra writable Partition 2 replica),
+    // so both `ensure_parity_tail_fenced` AND `promote_target` observe commit failure.
+    for plan in state.pending_clear_data.borrow_mut().iter_mut() {
+        plan.meta_dev = None;
+        plan.meta_part_uuid = None;
+    }
+
+    assert!(state.maybe_start_pending_clear_data());
+    let mut sealed_and_failed = false;
+    let mut saw_tail_progress_past_existing_cover = false;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while state.jobs.clear.running() {
+        assert!(Instant::now() < deadline, "ClearJob timed out");
+        while exe.try_tick() {}
+        if !sealed_and_failed
+            && state.core.clear_disk_snapshots().is_some_and(|snaps| {
+                snaps
+                    .iter()
+                    .any(|s| s.phase == ferraid_core::array::ClearPhase::ParityTail)
+            })
+        {
+            // Seal sole config replica BEFORE failing parity-0 so `ensure_parity_tail_fenced`
+            // fails its config commit and refuses to advance checkpoints past `existing_cover`.
+            unsafe {
+                assert_eq!(
+                    libc::fcntl(
+                        host_memfd.as_raw_fd(),
+                        libc::F_ADD_SEALS,
+                        libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK,
+                    ),
+                    0
+                );
+            }
+            state.core.fail_disk(DiskRef::Parity(0));
+            sealed_and_failed = true;
+        }
+        if sealed_and_failed {
+            if state.core.clear_disk_snapshots().is_some_and(|snaps| {
+                snaps.iter().any(|s| {
+                    s.phase == ferraid_core::array::ClearPhase::ParityTail
+                        && s.flushed_tail_cursor > existing_cover
+                })
+            }) {
+                saw_tail_progress_past_existing_cover = true;
+            }
+            if let Ok(Some(doc)) = read_checkpoints(&cp_path) {
+                for e in doc.entries.iter().filter(|e| e.old_part_uuid == d1_pu) {
+                    if e.phase == CLEAR_PHASE_PARITY_TAIL {
+                        assert!(
+                            e.cursor_bytes <= existing_cover,
+                            "ParityTail checkpoint ({}) must stay <= existing_cover ({existing_cover}) when fencing commit fails",
+                            e.cursor_bytes
+                        );
+                    }
+                }
+            }
+        }
+        if !state.jobs.clear.running() {
+            break;
+        }
+        if reactor.submit_and_drain().unwrap() {
+            reactor
+                .arm_doorbell(
+                    channel.eventfd_raw(),
+                    &mut *doorbell_buf as *mut u64 as *mut u8,
+                )
+                .unwrap();
+        }
+    }
+    while exe.try_tick() {}
+    assert!(sealed_and_failed, "ClearJob must have entered ParityTail");
+    assert!(
+        saw_tail_progress_past_existing_cover,
+        "ClearJob must have stepped ParityTail past existing_cover so ensure_parity_tail_fenced ran"
+    );
+    assert_eq!(
+        state.config.current().0.member(p0_pu).unwrap().state,
+        MemberState::Ok
+    );
+    assert_eq!(
+        state.config.current().0.member(d1_pu).unwrap().state,
+        MemberState::Clearing
+    );
+    let done = state
+        .peek
+        .snapshot()
+        .status
+        .last_job(OpKind::Clear)
+        .expect("Clear completed")
+        .clone();
+    assert!(
+        matches!(done.terminal, JobTerminalState::Failed { ref message } if message.contains("config commit failed")),
+        "expected promotion commit failure on sealed config, got {done:?}"
+    );
+    reactor.cancel_and_drain();
+    drop(host_memfd);
+}
+
+#[test]
+fn crashed_sync_parity_and_parity_replace_recompute_dirty_regions_and_propagate_errors() {
+    // Part A: Crashed (`clean_pause == false`) resume of `SyncParityJob` with dirty region 0
+    //         below cursor recomputes stripes < cursor before advancing.
+    {
+        let fx = create_gpt_fixture_sized("sync_recomp", "srpool", 4 << 20, 64 << 10);
+        let disk_len = fs::metadata(&fx.p0).unwrap().len();
+        let cp_path = checkpoints_path(&fx.pools_dir, &fx.array_guid.to_hex());
+
+        let mut opts = StartOptions::for_pool("srpool");
+        opts.host_config_dir = Some(fx.pools_dir.clone());
+        opts.scan = fx.scan();
+
+        let boot0 = spawn_with_options(opts.clone()).unwrap();
+        boot0.waiter.wait().unwrap();
+        assert_eq!(write_vdev(&boot0.handle, 0, 0, 0x11, 8192), 8192);
+        assert_eq!(write_vdev(&boot0.handle, 1, 0, 0x22, 8192), 8192);
+        stop_clean(boot0);
+
+        let q0 = fx._dir.path().join("q0.img");
+        let (q_pu, q_mu, q_payload_start) =
+            attach_syncing_parity_to_fixture(&fx, &q0, ParityKind::Q, disk_len, None);
+
+        // Boot gated, dirty region 0 with new data `0x99` on data-0, and stop unclean
+        // so witness parity P retains dirty region 0 on disk.
+        let gate = TestRebuildGate::new_with_steps(1);
+        let mut gated_opts = opts.clone();
+        gated_opts.test_rebuild_gate = Some(gate.clone());
+        let boot1 = spawn_with_options(gated_opts).unwrap();
+        boot1.waiter.wait().unwrap();
+        gate.wait_parked(1);
+        assert_eq!(write_vdev(&boot1.handle, 0, 0, 0x99, 8192), 8192);
+        assert_eq!(flush_vdev(&boot1.handle, 0), 0);
+        stop_unclean(boot1);
+
+        // Poison Q's region 0 (below cursor 256 KiB) and stamp an unclean checkpoint at 256 KiB.
+        {
+            let f = OpenOptions::new().write(true).open(&q0).unwrap();
+            f.write_all_at(&[0xEE; 8192], q_payload_start).unwrap();
+            f.sync_data().unwrap();
+        }
+        write_checkpoints(
+            &cp_path,
+            &TaskCheckpoints::single(
+                PoolGuid::try_new(fx.array_guid).unwrap(),
+                TaskCheckpoint {
+                    task_kind: TaskKind::SyncParity,
+                    clean_pause: false,
+                    phase: 0,
+                    old_part_uuid: q_pu,
+                    new_part_uuid: q_pu,
+                    new_meta_part_uuid: Some(q_mu),
+                    new_intent_part_uuid: None,
+                    cursor_bytes: 256 << 10,
+                    parity_epoch: 0,
+                },
+            ),
+        )
+        .unwrap();
+
+        // Reboot R/W: `SyncParityJob::run` MUST recompute dirty region 0 (< 256 KiB) via
+        // `core.parity_sync_regions(&[0])` before advancing from 256 KiB to EOF.
+        let boot2 = spawn_with_options(opts).unwrap();
+        let out2 = boot2.waiter.wait().unwrap();
+        assert!(!out2.was_clean && out2.recovered_regions > 0);
+        let rep = wait_job_kind_done(&boot2.handle, OpKind::SyncParity);
+        assert_eq!(rep.terminal, JobTerminalState::Succeeded);
+        assert!(no_active_checkpoints(&cp_path));
+
+        boot2.handle.fail("data-0".into()).unwrap();
+        boot2.handle.fail("parity-0".into()).unwrap();
+        let (rc, got) = read_vdev(&boot2.handle, 0, 0, 8192);
+        assert_eq!(rc, 8192);
+        assert_eq!(
+            got.unwrap(),
+            vec![0x99; 8192],
+            "crashed SyncParity resume must recompute dirty region 0 below cursor"
+        );
+        stop_clean(boot2);
+    }
+
+    // Part B: `SyncParityJob::run` propagates `parity_sync_regions` error cleanly.
+    {
+        let fx = create_gpt_fixture_sized("sync_recomp_err", "srepool", 4 << 20, 64 << 10);
+        let disk_len = fs::metadata(&fx.p0).unwrap().len();
+        let cp_path = checkpoints_path(&fx.pools_dir, &fx.array_guid.to_hex());
+
+        let q0 = fx._dir.path().join("q0.img");
+        let (q_pu, q_mu, _) =
+            attach_syncing_parity_to_fixture(&fx, &q0, ParityKind::Q, disk_len, None);
+        write_checkpoints(
+            &cp_path,
+            &TaskCheckpoints::single(
+                PoolGuid::try_new(fx.array_guid).unwrap(),
+                TaskCheckpoint {
+                    task_kind: TaskKind::SyncParity,
+                    clean_pause: false,
+                    phase: 0,
+                    old_part_uuid: q_pu,
+                    new_part_uuid: q_pu,
+                    new_meta_part_uuid: Some(q_mu),
+                    new_intent_part_uuid: None,
+                    cursor_bytes: 256 << 10,
+                    parity_epoch: 0,
+                },
+            ),
+        )
+        .unwrap();
+
+        let mut opts = StartOptions::for_pool("srepool");
+        opts.host_config_dir = Some(fx.pools_dir.clone());
+        opts.scan = fx.scan();
+        let reactor = UringReactor::new(64).unwrap();
+        let exe = Rc::new(smol::LocalExecutor::new());
+        let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+        let mut doorbell_buf = Box::new(0u64);
+        let (state, _) =
+            build_inprocess_coord_state_full(&opts, &reactor, &exe, &channel, &mut doorbell_buf);
+        // Ensure `recompute_regions` is non-empty (region 0 is dirty on freshly formatted P0).
+        assert!(
+            state
+                .pending_sync_parity
+                .borrow()
+                .iter()
+                .any(|p| p.recompute_regions.contains(&0))
+        );
+        state.maybe_start_pending_sync_parity();
+        assert!(state.jobs.sync_parity.running());
+        // Kill Q BEFORE `job.run()` executes `parity_sync_regions` so it returns Err(Dead).
+        state.core.fail_disk(DiskRef::Parity(1));
+        pump_inprocess_until(
+            &exe,
+            &reactor,
+            &channel,
+            &mut doorbell_buf,
+            "sync_parity recompute error",
+            || (!state.jobs.sync_parity.running()).then_some(()),
+        );
+        let done = state
+            .peek
+            .snapshot()
+            .status
+            .last_job(OpKind::SyncParity)
+            .expect("SyncParity failed job")
+            .clone();
+        assert!(matches!(done.terminal, JobTerminalState::Failed { .. }));
+        assert_eq!(
+            state.config.current().0.member(q_pu).unwrap().state,
+            MemberState::Failed
+        );
+        assert!(no_active_checkpoints(&cp_path));
+        reactor.cancel_and_drain();
+    }
+
+    // Part C: Crashed (`clean_pause == false`) resume of parity `ReplaceJob` recomputes
+    //         dirty regions < cursor before advancing (`replace.rs:954-957`).
+    {
+        let fx = create_gpt_fixture_2p("rep_par_recomp", "rprpool");
+        let disk_len = fs::metadata(&fx.p0).unwrap().len();
+        let cp_path = checkpoints_path(&fx.pools_dir, &fx.array_guid.to_hex());
+
+        let mut opts = StartOptions::for_pool("rprpool");
+        opts.host_config_dir = Some(fx.pools_dir.clone());
+        opts.scan = fx.scan();
+
+        let boot0 = spawn_with_options(opts.clone()).unwrap();
+        boot0.waiter.wait().unwrap();
+        assert_eq!(write_vdev(&boot0.handle, 0, 0, 0x33, 8192), 8192);
+        assert_eq!(write_vdev(&boot0.handle, 1, 0, 0x44, 8192), 8192);
+        stop_clean(boot0);
+
+        let q_spare = fx._dir.path().join("q_spare.img");
+        make_sparse(&q_spare, disk_len);
+        let gate = TestRebuildGate::new_with_steps(1);
+        let mut gated_opts = opts.clone();
+        gated_opts.rebuild_checkpoint_bytes = Some(64 << 10);
+        gated_opts.test_rebuild_gate = Some(gate.clone());
+        let boot1 = spawn_with_options(gated_opts).unwrap();
+        boot1.waiter.wait().unwrap();
+        boot1.handle.fail("parity-1".into()).unwrap();
+        boot1
+            .handle
+            .replace("parity-1".into(), q_spare.clone())
+            .unwrap();
+        gate.wait_parked(1);
+        // Dirty region 0 on surviving witness P while parity-1 replacement is mid-flight!
+        assert_eq!(write_vdev(&boot1.handle, 0, 0, 0xAA, 8192), 8192);
+        assert_eq!(flush_vdev(&boot1.handle, 0), 0);
+        stop_unclean(boot1);
+
+        // Poison q_spare's region 0 (below 256 KiB) and rewrite checkpoint with clean_pause = false.
+        let sp_lay = find_member_gpt_layout(&q_spare).unwrap().unwrap();
+        {
+            let f = OpenOptions::new().write(true).open(&q_spare).unwrap();
+            f.write_all_at(&[0xEE; 8192], sp_lay.payload_start).unwrap();
+            f.sync_data().unwrap();
+        }
+        let mut cp = read_checkpoints(&cp_path).unwrap().unwrap();
+        assert_eq!(cp.entries.len(), 1);
+        assert_eq!(cp.entries[0].task_kind, TaskKind::ReplaceParity);
+        cp.entries[0].clean_pause = false;
+        cp.entries[0].cursor_bytes = 256 << 10;
+        write_checkpoints(&cp_path, &cp).unwrap();
+
+        let boot2 = spawn_with_options(opts).unwrap();
+        let out2 = boot2.waiter.wait().unwrap();
+        assert!(!out2.was_clean && out2.recovered_regions > 0);
+        let rep = wait_job_kind_done(&boot2.handle, OpKind::SyncParity);
+        assert_eq!(rep.terminal, JobTerminalState::Succeeded);
+        assert!(no_active_checkpoints(&cp_path));
+
+        boot2.handle.fail("data-0".into()).unwrap();
+        boot2.handle.fail("parity-0".into()).unwrap();
+        let (rc, got) = read_vdev(&boot2.handle, 0, 0, 8192);
+        assert_eq!(rc, 8192);
+        assert_eq!(
+            got.unwrap(),
+            vec![0xAA; 8192],
+            "crashed parity ReplaceJob resume must recompute dirty region 0 below cursor"
+        );
+        stop_clean(boot2);
+    }
+
+    // Part D: Parity `ReplaceJob::run` propagates `parity_sync_regions` error (`replace.rs:968`).
+    {
+        let fx = create_gpt_fixture_2p("rep_par_err", "rperr");
+        let disk_len = fs::metadata(&fx.p0).unwrap().len();
+        let mut opts = StartOptions::for_pool("rperr");
+        opts.host_config_dir = Some(fx.pools_dir.clone());
+        opts.scan = fx.scan();
+
+        let reactor = UringReactor::new(64).unwrap();
+        let exe = Rc::new(smol::LocalExecutor::new());
+        let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+        let mut doorbell_buf = Box::new(0u64);
+        let (state, _) =
+            build_inprocess_coord_state_full(&opts, &reactor, &exe, &channel, &mut doorbell_buf);
+        state.core.fail_disk(DiskRef::Parity(1));
+
+        let q_spare = fx._dir.path().join("q_spare_err.img");
+        make_sparse(&q_spare, disk_len);
+        let backing = open_exclusive_backing::<ReadWrite>(&q_spare).unwrap();
+        let target =
+            crate::disk::preflight::VerifiedTarget::for_existing_member(q_spare.clone(), backing)
+                .unwrap();
+        let resolved = state.resolve("parity-1").unwrap();
+        assert!(state.claim_replace_slot(MemberRole::Parity).is_ok());
+        let job = replace::ReplaceJob::new(
+            Rc::clone(&state),
+            replace::ReplaceParams {
+                disk: "parity-1".into(),
+                resolved,
+                spare_path_buf: q_spare,
+                self_replace: false,
+                start_bytes: 256 << 10,
+                recompute_regions: vec![0],
+                expected_payload_uuid: None,
+                expected_meta_uuid: None,
+                target_intent_part_uuid: None,
+                resuming: false,
+            },
+        )
+        .unwrap();
+
+        let state_fail = Rc::clone(&state);
+        state.spawn(async move {
+            job.run(target, move |res| {
+                res.expect("prep_and_swap must accept before recompute");
+                // Kill parity-1 right before `parity_sync_regions` runs -> returns Err(Dead).
+                state_fail.core.fail_disk(DiskRef::Parity(1));
+            })
+            .await;
+        });
+        pump_inprocess_until(
+            &exe,
+            &reactor,
+            &channel,
+            &mut doorbell_buf,
+            "parity ReplaceJob recompute failure",
+            || (!state.jobs.sync_parity.running()).then_some(()),
+        );
+        let done = state
+            .peek
+            .snapshot()
+            .status
+            .last_job(OpKind::SyncParity)
+            .expect("ReplaceParity failed job")
+            .clone();
+        assert!(matches!(done.terminal, JobTerminalState::Failed { .. }));
+        let cp_path = checkpoints_path(&fx.pools_dir, &fx.array_guid.to_hex());
+        assert!(no_active_checkpoints(&cp_path));
+        reactor.cancel_and_drain();
+    }
+}
+
+#[test]
+fn clear_job_fatal_disk_error_isolates_clearing_failed_and_promotes_sibling() {
+    use crate::io::metered_dev::MeteredUringDev;
+    use ferraid_core::array::{ArrayCore, DataMemberInit, ParityMemberInit};
+    use ferraid_core::intent::IntentLog;
+    use ferraid_proto::telemetry::IoClass;
+    use std::os::unix::io::AsRawFd;
+
+    let fx = create_gpt_fixture_sized("clear_fail_iso", "cfiso", 4 << 20, 64 << 10);
+    let disk_len = fs::metadata(&fx.p0).unwrap().len();
+    let cp_path = checkpoints_path(&fx.pools_dir, &fx.array_guid.to_hex());
+
+    // Attach two clearing data disks: d2 (slot 2) and d3 (slot 3).
+    let d2_path = fx._dir.path().join("d2_bad.img");
+    let d3_path = fx._dir.path().join("d3_good.img");
+    let (d2_pu, _, _, d2_usable) =
+        attach_clearing_data_to_fixture(&fx, &d2_path, 2, disk_len, Some(0xAA));
+    let (d3_pu, _, _, d3_usable) =
+        attach_clearing_data_to_fixture(&fx, &d3_path, 3, disk_len, Some(0xBB));
+
+    // Back d2's ArrayCore slot with a sealable memfd so we can inject a genuine fatal
+    // kernel EPERM write error mid-clear (`Clearing -> ClearingFailed`).
+    let d2_memfd = create_sealable_memfd("clear_fail_d2");
+    {
+        let f = File::from(d2_memfd.try_clone().unwrap());
+        f.set_len(d2_usable).unwrap();
+    }
+    let d2_link = fx._dir.path().join("d2_memfd_slot.img");
+    symlink(format!("/proc/self/fd/{}", d2_memfd.as_raw_fd()), &d2_link).unwrap();
+
+    let gate = TestRebuildGate::new_with_steps(1);
+    let mut opts = StartOptions::for_pool("cfiso");
+    opts.host_config_dir = Some(fx.pools_dir.clone());
+    opts.scan = fx.scan();
+    opts.rebuild_checkpoint_bytes = Some(64 << 10);
+    opts.test_rebuild_gate = Some(gate.clone());
+
+    let reactor = UringReactor::new(64).unwrap();
+    let exe = Rc::new(smol::LocalExecutor::new());
+    let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+    let mut doorbell_buf = Box::new(0u64);
+    let (boot_state, _) =
+        build_inprocess_coord_state_full(&opts, &reactor, &exe, &channel, &mut doorbell_buf);
+
+    // Move `ConfigMirror` onto a host memfd FIRST so `d0/d1/p0` release their P2 locks,
+    // then swap `boot_state.core` so data-2 uses our sealable memfd while d0/d1/d3/p0
+    // use their real payload slices and p0's real intent file.
+    let (boot_state, _cfg_memfd) = swap_config_to_sealable_memfd(
+        boot_state,
+        &fx.cfg_img,
+        fx._dir.path(),
+        "cfiso_host_cfg",
+        &exe,
+        &reactor,
+        &channel,
+        &mut doorbell_buf,
+    );
+    let layout = *boot_state.core.layout();
+    let io_align = boot_state.core.io_align();
+    let bs = Rc::try_unwrap(boot_state).ok().expect("sole CoordState Rc");
+    drop(bs.core);
+    for plan in bs.pending_clear_data.borrow_mut().iter_mut() {
+        plan.meta_dev = None;
+    }
+    let open_slice = |path: &Path, start: u64, len: u64, class: IoClass| {
+        let u = UringDev::open(path, reactor.clone())
+            .unwrap()
+            .slice(start, len)
+            .unwrap();
+        MeteredUringDev::new(u, class)
+    };
+    let d0_lay = find_member_gpt_layout(&fx.d0).unwrap().unwrap();
+    let d1_lay = find_member_gpt_layout(&fx.d1).unwrap().unwrap();
+    let d3_lay = find_member_gpt_layout(&d3_path).unwrap().unwrap();
+    let p0_lay = find_member_gpt_layout(&fx.p0).unwrap().unwrap();
+    let d3_uring = UringDev::open(&d3_path, reactor.clone()).unwrap();
+    let d3_meta_dev = d3_uring
+        .slice(d3_lay.meta_start.unwrap(), d3_lay.meta_len.unwrap())
+        .unwrap();
+    let d3_payload_dev = MeteredUringDev::new(
+        d3_uring.slice(d3_lay.payload_start, d3_usable).unwrap(),
+        IoClass::Data,
+    );
+    for plan in bs.pending_clear_data.borrow_mut().iter_mut() {
+        if plan.part_uuid == d3_pu {
+            plan.meta_dev = Some(d3_meta_dev.clone());
+        } else {
+            plan.meta_part_uuid = None;
+        }
+    }
+    let d2_mem_dev = MeteredUringDev::new(
+        UringDev::open(&d2_link, reactor.clone()).unwrap(),
+        IoClass::Data,
+    );
+    let p0_intent_path =
+        pool_intent_path(&fx.pools_dir, &fx.array_guid.to_hex(), &fx.p0_guid.to_hex());
+    let p0_intent_dev = MeteredUringDev::new(
+        UringDev::open(&p0_intent_path, reactor.clone()).unwrap(),
+        IoClass::Intent,
+    );
+    let p0_intent = drive_inprocess(&exe, &reactor, &channel, &mut doorbell_buf, async move {
+        IntentLog::open(p0_intent_dev).await.unwrap()
+    });
+    let new_core = ArrayCore::new(
+        layout,
+        io_align,
+        vec![
+            DataMemberInit::Healthy {
+                slot: DataSlot::new(0).unwrap(),
+                dev: open_slice(
+                    &fx.d0,
+                    d0_lay.payload_start,
+                    d0_lay.payload_len,
+                    IoClass::Data,
+                ),
+            },
+            DataMemberInit::Healthy {
+                slot: DataSlot::new(1).unwrap(),
+                dev: open_slice(
+                    &fx.d1,
+                    d1_lay.payload_start,
+                    d1_lay.payload_len,
+                    IoClass::Data,
+                ),
+            },
+            DataMemberInit::Clearing {
+                slot: DataSlot::new(2).unwrap(),
+                dev: d2_mem_dev,
+            },
+            DataMemberInit::Clearing {
+                slot: DataSlot::new(3).unwrap(),
+                dev: d3_payload_dev,
+            },
+        ],
+        vec![ParityMemberInit::Healthy {
+            kind: ParityKind::P,
+            dev: open_slice(
+                &fx.p0,
+                p0_lay.payload_start,
+                p0_lay.payload_len,
+                IoClass::Parity,
+            ),
+            intent: p0_intent,
+        }],
+    )
+    .unwrap();
+    let state = Rc::new(CoordState {
+        core: new_core,
+        ..bs
+    });
+
+    assert!(state.maybe_start_pending_clear_data());
+    let ver0 = state.peek.snapshot().snapshot_version;
+    pump_inprocess_until(
+        &exe,
+        &reactor,
+        &channel,
+        &mut doorbell_buf,
+        "clear step 1 checkpoints written",
+        || {
+            if state.peek.snapshot().snapshot_version < ver0 + 2 {
+                return None;
+            }
+            let cp = read_checkpoints(&cp_path).ok()??;
+            (cp.entries
+                .iter()
+                .any(|e| e.old_part_uuid == d2_pu && e.cursor_bytes > 0)
+                && cp
+                    .entries
+                    .iter()
+                    .any(|e| e.old_part_uuid == d3_pu && e.cursor_bytes > 0))
+            .then_some(())
+        },
+    );
+
+    // Seal d2's memfd so step 2 hits fatal EPERM -> DataSlotState::ClearingFailed ->
+    // `ClearJob::record_failed_target` isolates d2 while sibling d3 completes and promotes!
+    unsafe {
+        assert_eq!(
+            libc::fcntl(
+                d2_memfd.as_raw_fd(),
+                libc::F_ADD_SEALS,
+                libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK,
+            ),
+            0
+        );
+    }
+    state.jobs.clear.set_test_step_gate(None);
+    gate.release();
+    pump_inprocess_until(
+        &exe,
+        &reactor,
+        &channel,
+        &mut doorbell_buf,
+        "clear job isolates failed disk and promotes sibling",
+        || (!state.jobs.clear.running()).then_some(()),
+    );
+
+    // Critical failure-isolation invariants:
+    // - d2 is ClearingFailed in runtime health, NEVER MemberState::Failed in ConfigMirror
+    //   (preserving P = 1 parity tolerance), and its checkpoint is removed.
+    // - Sibling d3 promoted to MemberState::Ok / DiskHealth::Healthy.
+    assert_eq!(
+        state.core.disk_health(DiskRef::Data(2)),
+        Some(DiskHealth::ClearingFailed)
+    );
+    assert_eq!(
+        state.core.disk_health(DiskRef::Data(3)),
+        Some(DiskHealth::Healthy)
+    );
+    let (doc, _) = state.config.current();
+    assert_eq!(
+        doc.member(d2_pu).unwrap().state,
+        MemberState::Clearing,
+        "failed clearing disk must keep MemberState::Clearing in config"
+    );
+    assert_eq!(doc.member(d3_pu).unwrap().state, MemberState::Ok);
+    assert_eq!(
+        state.peek.snapshot().status.state,
+        ArrayState::Healthy,
+        "ClearingFailed must not consume P = 1 parity tolerance"
+    );
+    assert!(no_active_checkpoints(&cp_path));
+    let done = state
+        .peek
+        .snapshot()
+        .status
+        .last_job(OpKind::Clear)
+        .expect("Clear completed")
+        .clone();
+    assert!(
+        matches!(
+            done.terminal,
+            JobTerminalState::Failed { ref message }
+                if message.contains("data-2") && message.contains("remaining targets completed")
+        ),
+        "expected partial-failure terminal summary, got {done:?}"
+    );
+    reactor.cancel_and_drain();
+    drop(d2_memfd);
+}
+
+#[test]
+fn boot_handles_absent_clearing_disk_missing_syncing_intent_clamps_parity_tail_and_discards_mismatched_checkpoints()
+ {
+    use ferraid_core::checkpoints::CLEAR_PHASE_PARITY_TAIL;
+
+    // Part A (`boot.rs:994-998`): Absent `MemberState::Clearing` data disk boots as
+    // `DataMemberInit::ClearingFailed` while keeping `MemberState::Clearing` and Healthy P = 1 state.
+    {
+        let fx = create_gpt_fixture_sized("abs_clear", "absclear", 4 << 20, 64 << 10);
+        let disk_len = fs::metadata(&fx.p0).unwrap().len();
+        let d2_path = fx._dir.path().join("d2_absent.img");
+        let (d2_pu, _, _, _) = attach_clearing_data_to_fixture(&fx, &d2_path, 2, disk_len, None);
+        fs::remove_file(&d2_path).unwrap();
+
+        let mut opts = StartOptions::for_pool("absclear");
+        opts.host_config_dir = Some(fx.pools_dir.clone());
+        opts.scan = fx.scan();
+        opts.allow_missing_disks = true;
+        let boot = spawn_with_options(opts).unwrap();
+        boot.waiter.wait().unwrap();
+        let st = boot.handle.status().unwrap();
+        assert_eq!(st.state, ArrayState::Healthy);
+        let m2 = st
+            .members
+            .iter()
+            .find(|m| m.guid == d2_pu.as_guid())
+            .unwrap();
+        assert_eq!(m2.state, MemberState::Clearing);
+        assert_eq!(m2.health, DiskHealth::ClearingFailed);
+        assert_eq!(write_vdev(&boot.handle, 0, 0, 0x3C, 4096), 4096);
+        stop_clean(boot);
+    }
+
+    // Part B (`boot.rs:1037-1041`): Present `MemberState::Syncing` parity whose host intent
+    // file is missing on read-only boot degrades to `ParityMemberInit::Failed` without
+    // creating the missing file.
+    {
+        let fx = create_gpt_fixture_sized("sync_ro_noint", "sronoint", 4 << 20, 64 << 10);
+        let disk_len = fs::metadata(&fx.p0).unwrap().len();
+        let q0 = fx._dir.path().join("q0_sync.img");
+        let (q_pu, _, _) =
+            attach_syncing_parity_to_fixture(&fx, &q0, ParityKind::Q, disk_len, None);
+        let q_intent = pool_intent_path(&fx.pools_dir, &fx.array_guid.to_hex(), &q_pu.to_hex());
+        let _ = fs::remove_file(&q_intent);
+
+        let mut opts = StartOptions::for_pool("sronoint");
+        opts.host_config_dir = Some(fx.pools_dir.clone());
+        opts.scan = fx.scan();
+        opts.read_only = true;
+        let boot = spawn_with_options(opts).unwrap();
+        boot.waiter.wait().unwrap();
+        let st = boot.handle.status().unwrap();
+        let mq = st
+            .members
+            .iter()
+            .find(|m| m.guid == q_pu.as_guid())
+            .unwrap();
+        assert_eq!(mq.state, MemberState::Syncing);
+        assert_eq!(mq.health, DiskHealth::Failed);
+        assert!(
+            !q_intent.exists(),
+            "read-only boot must not create missing intent file"
+        );
+        stop_clean(boot);
+    }
+
+    // Part C (`boot.rs:1714-1719`): Oversized clearing disk with `CLEAR_PHASE_PARITY_TAIL`
+    // checkpoint clamps unaligned / out-of-bounds cursors into `[existing_cover..=eff_end]`
+    // and resumes cleanly to promotion.
+    {
+        let (fx, _parity_pus, existing_cover) = create_oversized_clear_fixture(
+            "tailclamp",
+            4 << 20,
+            8 << 20,
+            64 << 10,
+            &[ParityKind::P],
+        );
+        let d1_path = fx._dir.path().join("d1_big.img");
+        let (d1_pu, d1_mu, _, d1_usable) =
+            attach_clearing_data_to_fixture(&fx, &d1_path, 1, 8 << 20, None);
+        let cp_path = checkpoints_path(&fx.pools_dir, &fx.array_guid.to_hex());
+        let io_align = u64::from(DEFAULT_IO_ALIGN);
+        let eff_end = ferraid_core::layout::align_up(d1_usable, io_align).max(existing_cover);
+
+        let mut opts = StartOptions::for_pool("tailclamp");
+        opts.host_config_dir = Some(fx.pools_dir.clone());
+        opts.scan = fx.scan();
+
+        for (raw_cursor, expected_cursor) in [
+            (0u64, existing_cover),
+            (existing_cover + io_align + 512, existing_cover + io_align),
+            (u64::MAX, eff_end),
+        ] {
+            write_checkpoints(
+                &cp_path,
+                &TaskCheckpoints::single(
+                    PoolGuid::try_new(fx.array_guid).unwrap(),
+                    TaskCheckpoint {
+                        task_kind: TaskKind::ClearData,
+                        clean_pause: true,
+                        phase: CLEAR_PHASE_PARITY_TAIL,
+                        old_part_uuid: d1_pu,
+                        new_part_uuid: d1_pu,
+                        new_meta_part_uuid: Some(d1_mu),
+                        new_intent_part_uuid: None,
+                        cursor_bytes: raw_cursor,
+                        parity_epoch: 0,
+                    },
+                ),
+            )
+            .unwrap();
+            let reactor = UringReactor::new(64).unwrap();
+            let exe = Rc::new(smol::LocalExecutor::new());
+            let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+            let mut doorbell_buf = Box::new(0u64);
+            let (state, _) = build_inprocess_coord_state_full(
+                &opts,
+                &reactor,
+                &exe,
+                &channel,
+                &mut doorbell_buf,
+            );
+            let plans = state.pending_clear_data.borrow();
+            assert_eq!(plans.len(), 1);
+            assert_eq!(
+                plans[0].start_phase,
+                ferraid_core::array::ClearPhase::ParityTail
+            );
+            assert_eq!(plans[0].start_cursor_bytes, expected_cursor);
+            drop(plans);
+            drop(state);
+            reactor.cancel_and_drain();
+        }
+    }
+
+    // Part D (`boot.rs:1337-1345`): `checkpoints.state` carrying a mismatched `array_guid`
+    // is discarded on R/O boot (file preserved) and discarded + removed on R/W boot.
+    {
+        let fx = create_gpt_fixture_sized("cp_mismatch", "cpmis", 4 << 20, 64 << 10);
+        let cp_path = checkpoints_path(&fx.pools_dir, &fx.array_guid.to_hex());
+        let foreign_pool = PoolGuid::try_from(generate_guid().unwrap()).unwrap();
+        let bogus_pu =
+            ferraid_core::meta::PayloadPartUuid::try_from(generate_guid().unwrap()).unwrap();
+        write_checkpoints(
+            &cp_path,
+            &TaskCheckpoints::single(
+                foreign_pool,
+                TaskCheckpoint {
+                    task_kind: TaskKind::ClearData,
+                    clean_pause: false,
+                    phase: 0,
+                    old_part_uuid: bogus_pu,
+                    new_part_uuid: bogus_pu,
+                    new_meta_part_uuid: None,
+                    new_intent_part_uuid: None,
+                    cursor_bytes: 0,
+                    parity_epoch: 0,
+                },
+            ),
+        )
+        .unwrap();
+        assert!(cp_path.exists());
+
+        // R/O boot discards mismatched checkpoints without deleting the file.
+        let mut opts_ro = StartOptions::for_pool("cpmis");
+        opts_ro.host_config_dir = Some(fx.pools_dir.clone());
+        opts_ro.scan = fx.scan();
+        opts_ro.read_only = true;
+        let boot_ro = spawn_with_options(opts_ro).unwrap();
+        boot_ro.waiter.wait().unwrap();
+        assert!(
+            cp_path.exists(),
+            "R/O boot must not remove mismatched checkpoints.state"
+        );
+        stop_clean(boot_ro);
+
+        // R/W boot discards AND removes the mismatched checkpoints.state file.
+        let mut opts_rw = StartOptions::for_pool("cpmis");
+        opts_rw.host_config_dir = Some(fx.pools_dir.clone());
+        opts_rw.scan = fx.scan();
+        let boot_rw = spawn_with_options(opts_rw).unwrap();
+        boot_rw.waiter.wait().unwrap();
+        assert!(
+            !cp_path.exists(),
+            "R/W boot must remove checkpoints.state with mismatched array_guid"
+        );
+        stop_clean(boot_rw);
+    }
+}
+
+#[test]
+fn clear_job_promotion_fences_failed_syncing_parity_and_handles_setup_and_step_errors() {
+    // Part A (`clear.rs:296-303`): Clearing disk promotion atomically fences a runtime-failed
+    // `Syncing` parity (`*was_syncing == true`), bumps its `parity_epoch`, emits
+    // `FailurePersisted`, and removes that syncing parity's checkpoint entry.
+    {
+        let fx = create_gpt_fixture_sized("clr_fence_sync", "cfsync", 4 << 20, 64 << 10);
+        let disk_len = fs::metadata(&fx.p0).unwrap().len();
+        let cp_path = checkpoints_path(&fx.pools_dir, &fx.array_guid.to_hex());
+
+        let q0 = fx._dir.path().join("q0_sync.img");
+        let (q_pu, q_mu, _) =
+            attach_syncing_parity_to_fixture(&fx, &q0, ParityKind::Q, disk_len, None);
+        let d2 = fx._dir.path().join("d2_clr.img");
+        let (d2_pu, _, _, _) = attach_clearing_data_to_fixture(&fx, &d2, 2, disk_len, None);
+
+        // Seed a `SyncParity` checkpoint entry for Q so `promote_target` exercises
+        // `if *was_syncing { remove_checkpoint_offload(..., q_pu) }`.
+        write_checkpoints(
+            &cp_path,
+            &TaskCheckpoints::single(
+                PoolGuid::try_new(fx.array_guid).unwrap(),
+                TaskCheckpoint {
+                    task_kind: TaskKind::SyncParity,
+                    clean_pause: true,
+                    phase: 0,
+                    old_part_uuid: q_pu,
+                    new_part_uuid: q_pu,
+                    new_meta_part_uuid: Some(q_mu),
+                    new_intent_part_uuid: None,
+                    cursor_bytes: 256 << 10,
+                    parity_epoch: 0,
+                },
+            ),
+        )
+        .unwrap();
+
+        let mut opts = StartOptions::for_pool("cfsync");
+        opts.host_config_dir = Some(fx.pools_dir.clone());
+        opts.scan = fx.scan();
+        let reactor = UringReactor::new(64).unwrap();
+        let exe = Rc::new(smol::LocalExecutor::new());
+        let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+        let mut doorbell_buf = Box::new(0u64);
+        let (state, _) =
+            build_inprocess_coord_state_full(&opts, &reactor, &exe, &channel, &mut doorbell_buf);
+
+        // Fail syncing parity Q (parity-1) in core BEFORE ClearJob promotes d2.
+        state.core.fail_disk(DiskRef::Parity(1));
+        assert!(state.maybe_start_pending_clear_data());
+        pump_inprocess_until(
+            &exe,
+            &reactor,
+            &channel,
+            &mut doorbell_buf,
+            "clear promotes d2 and fences failed syncing parity Q",
+            || (!state.jobs.clear.running()).then_some(()),
+        );
+
+        let (doc, _) = state.config.current();
+        assert_eq!(doc.member(d2_pu).unwrap().state, MemberState::Ok);
+        let q_m = doc.member(q_pu).unwrap();
+        assert_eq!(q_m.state, MemberState::Failed);
+        assert_eq!(q_m.parity_epoch(), 1);
+        assert!(
+            no_active_checkpoints(&cp_path),
+            "fencing a failed Syncing parity during Clear promotion must remove its checkpoint"
+        );
+        reactor.cancel_and_drain();
+    }
+
+    // Part B (`clear.rs:217-221`): `resolve_extra_replica` error (`meta_part_uuid = Some`,
+    // `meta_dev = None`) aborts promotion cleanly without panicking.
+    {
+        let fx = create_gpt_fixture_sized("clr_rep_err", "crerr", 4 << 20, 64 << 10);
+        let disk_len = fs::metadata(&fx.p0).unwrap().len();
+        let d2 = fx._dir.path().join("d2_clr.img");
+        let (d2_pu, _, _, _) = attach_clearing_data_to_fixture(&fx, &d2, 2, disk_len, None);
+
+        let mut opts = StartOptions::for_pool("crerr");
+        opts.host_config_dir = Some(fx.pools_dir.clone());
+        opts.scan = fx.scan();
+        let reactor = UringReactor::new(64).unwrap();
+        let exe = Rc::new(smol::LocalExecutor::new());
+        let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+        let mut doorbell_buf = Box::new(0u64);
+        let (state, _) =
+            build_inprocess_coord_state_full(&opts, &reactor, &exe, &channel, &mut doorbell_buf);
+
+        // Drop `meta_dev` while keeping `meta_part_uuid = Some(...)` to exercise error arm.
+        state.pending_clear_data.borrow_mut()[0].meta_dev = None;
+        assert!(state.maybe_start_pending_clear_data());
+        pump_inprocess_until(
+            &exe,
+            &reactor,
+            &channel,
+            &mut doorbell_buf,
+            "clear replica setup error",
+            || (!state.jobs.clear.running()).then_some(()),
+        );
+        let done = state
+            .peek
+            .snapshot()
+            .status
+            .last_job(OpKind::Clear)
+            .expect("Clear completed")
+            .clone();
+        assert!(
+            matches!(
+                done.terminal,
+                JobTerminalState::Failed { ref message }
+                    if message.contains("missing Partition 2 device slice")
+            ),
+            "expected replica setup error, got {done:?}"
+        );
+        assert_eq!(
+            state.config.current().0.member(d2_pu).unwrap().state,
+            MemberState::Clearing
+        );
+        reactor.cancel_and_drain();
+    }
+
+    // Part C (`clear.rs:236-240`): Active parity with `parity_epoch == u64::MAX` triggers
+    // `check_parity_epoch_overflow` and fails promotion cleanly without panicking.
+    {
+        let fx = create_gpt_fixture_sized("clr_ep_ovf", "ceovf", 4 << 20, 64 << 10);
+        let disk_len = fs::metadata(&fx.p0).unwrap().len();
+        let d2 = fx._dir.path().join("d2_clr.img");
+        let (d2_pu, _, _, _) = attach_clearing_data_to_fixture(&fx, &d2, 2, disk_len, None);
+
+        let mut opts = StartOptions::for_pool("ceovf");
+        opts.host_config_dir = Some(fx.pools_dir.clone());
+        opts.scan = fx.scan();
+        let reactor = UringReactor::new(64).unwrap();
+        let exe = Rc::new(smol::LocalExecutor::new());
+        let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+        let mut doorbell_buf = Box::new(0u64);
+        let (state, _) =
+            build_inprocess_coord_state_full(&opts, &reactor, &exe, &channel, &mut doorbell_buf);
+
+        let state_c = Rc::clone(&state);
+        drive_inprocess(&exe, &reactor, &channel, &mut doorbell_buf, async move {
+            state_c
+                .commit_config(|m| {
+                    for mm in &mut m.members {
+                        if let ferraid_core::meta::MemberRoleSpec::Parity {
+                            ref mut parity_epoch,
+                            ..
+                        } = mm.role_spec
+                        {
+                            *parity_epoch = u64::MAX;
+                        }
+                    }
+                })
+                .await
+                .unwrap();
+        });
+        assert!(state.maybe_start_pending_clear_data());
+        pump_inprocess_until(
+            &exe,
+            &reactor,
+            &channel,
+            &mut doorbell_buf,
+            "clear parity_epoch overflow abort",
+            || (!state.jobs.clear.running()).then_some(()),
+        );
+        let done = state
+            .peek
+            .snapshot()
+            .status
+            .last_job(OpKind::Clear)
+            .expect("Clear completed")
+            .clone();
+        assert!(
+            matches!(
+                done.terminal,
+                JobTerminalState::Failed { ref message } if message.contains("parity_epoch overflow")
+            ),
+            "expected parity_epoch overflow failure, got {done:?}"
+        );
+        assert_eq!(
+            state.config.current().0.member(d2_pu).unwrap().state,
+            MemberState::Clearing
+        );
+        reactor.cancel_and_drain();
+    }
+
+    // Part D (`clear.rs:727-735`): `StepJobOutcome::Failed` when `clear_step` returns Err
+    // (after `core.detach_clear()` mid-job) cleanly records `JobTerminalState::Failed`.
+    {
+        let fx = create_gpt_fixture_sized("clr_step_err", "cserr", 4 << 20, 64 << 10);
+        let disk_len = fs::metadata(&fx.p0).unwrap().len();
+        let d2 = fx._dir.path().join("d2_clr.img");
+        let _ = attach_clearing_data_to_fixture(&fx, &d2, 2, disk_len, None);
+
+        let gate = TestRebuildGate::new_with_steps(1);
+        let mut opts = StartOptions::for_pool("cserr");
+        opts.host_config_dir = Some(fx.pools_dir.clone());
+        opts.scan = fx.scan();
+        opts.test_rebuild_gate = Some(gate.clone());
+        let reactor = UringReactor::new(64).unwrap();
+        let exe = Rc::new(smol::LocalExecutor::new());
+        let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+        let mut doorbell_buf = Box::new(0u64);
+        let (state, _) =
+            build_inprocess_coord_state_full(&opts, &reactor, &exe, &channel, &mut doorbell_buf);
+
+        assert!(state.maybe_start_pending_clear_data());
+        pump_inprocess_until(
+            &exe,
+            &reactor,
+            &channel,
+            &mut doorbell_buf,
+            "clear step 1 completes",
+            || state.core.clear_report().filter(|r| r.progress.cursor > 0),
+        );
+        // Detach core clear state so step 2 returns Err(InvalidRequest) -> StepJobOutcome::Failed.
+        assert!(state.core.detach_clear().is_some());
+        state.jobs.clear.set_test_step_gate(None);
+        gate.release();
+        pump_inprocess_until(
+            &exe,
+            &reactor,
+            &channel,
+            &mut doorbell_buf,
+            "clear step failure handled",
+            || (!state.jobs.clear.running()).then_some(()),
+        );
+        let done = state
+            .peek
+            .snapshot()
+            .status
+            .last_job(OpKind::Clear)
+            .expect("Clear failed")
+            .clone();
+        assert!(matches!(done.terminal, JobTerminalState::Failed { .. }));
+        reactor.cancel_and_drain();
+    }
+}
+
+#[test]
+fn sync_parity_job_promotion_and_failure_persist_error_paths() {
+    use std::os::unix::io::AsRawFd;
+
+    // Part A (`sync_parity.rs:215-218`): `resolve_extra_replica` error aborts promotion cleanly.
+    {
+        let fx = create_gpt_fixture_sized("sp_rep_err", "sprerr", 4 << 20, 64 << 10);
+        let disk_len = fs::metadata(&fx.p0).unwrap().len();
+        let q0 = fx._dir.path().join("q0_sync.img");
+        let (q_pu, _, _) =
+            attach_syncing_parity_to_fixture(&fx, &q0, ParityKind::Q, disk_len, None);
+
+        let mut opts = StartOptions::for_pool("sprerr");
+        opts.host_config_dir = Some(fx.pools_dir.clone());
+        opts.scan = fx.scan();
+        let reactor = UringReactor::new(64).unwrap();
+        let exe = Rc::new(smol::LocalExecutor::new());
+        let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+        let mut doorbell_buf = Box::new(0u64);
+        let (state, _) =
+            build_inprocess_coord_state_full(&opts, &reactor, &exe, &channel, &mut doorbell_buf);
+
+        state.pending_sync_parity.borrow_mut()[0].meta_dev = None;
+        state.maybe_start_pending_sync_parity();
+        pump_inprocess_until(
+            &exe,
+            &reactor,
+            &channel,
+            &mut doorbell_buf,
+            "sync_parity replica setup error",
+            || (!state.jobs.sync_parity.running()).then_some(()),
+        );
+        let done = state
+            .peek
+            .snapshot()
+            .status
+            .last_job(OpKind::SyncParity)
+            .expect("SyncParity completed")
+            .clone();
+        assert!(
+            matches!(
+                done.terminal,
+                JobTerminalState::Failed { ref message }
+                    if message.contains("missing Partition 2 device slice")
+            ),
+            "expected replica setup error, got {done:?}"
+        );
+        assert_eq!(
+            state.config.current().0.member(q_pu).unwrap().state,
+            MemberState::Syncing
+        );
+        reactor.cancel_and_drain();
+    }
+
+    // Part B (`sync_parity.rs:239-244`): Sealed sole host config replica fails promotion commit.
+    {
+        let fx = create_gpt_fixture_sized("sp_com_err", "spcerr", 4 << 20, 64 << 10);
+        let disk_len = fs::metadata(&fx.p0).unwrap().len();
+        let q0 = fx._dir.path().join("q0_sync.img");
+        let (q_pu, _, _) =
+            attach_syncing_parity_to_fixture(&fx, &q0, ParityKind::Q, disk_len, None);
+
+        let mut opts = StartOptions::for_pool("spcerr");
+        opts.host_config_dir = Some(fx.pools_dir.clone());
+        opts.scan = fx.scan();
+        let reactor = UringReactor::new(64).unwrap();
+        let exe = Rc::new(smol::LocalExecutor::new());
+        let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+        let mut doorbell_buf = Box::new(0u64);
+        let (boot_state, _) =
+            build_inprocess_coord_state_full(&opts, &reactor, &exe, &channel, &mut doorbell_buf);
+        let (state, host_memfd) = swap_config_to_sealable_memfd(
+            boot_state,
+            &fx.cfg_img,
+            fx._dir.path(),
+            "spcerr_host_cfg",
+            &exe,
+            &reactor,
+            &channel,
+            &mut doorbell_buf,
+        );
+        for plan in state.pending_sync_parity.borrow_mut().iter_mut() {
+            plan.meta_dev = None;
+            plan.meta_part_uuid = None;
+        }
+        unsafe {
+            assert_eq!(
+                libc::fcntl(
+                    host_memfd.as_raw_fd(),
+                    libc::F_ADD_SEALS,
+                    libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK,
+                ),
+                0
+            );
+        }
+        state.maybe_start_pending_sync_parity();
+        pump_inprocess_until(
+            &exe,
+            &reactor,
+            &channel,
+            &mut doorbell_buf,
+            "sync_parity promotion commit failure",
+            || (!state.jobs.sync_parity.running()).then_some(()),
+        );
+        let done = state
+            .peek
+            .snapshot()
+            .status
+            .last_job(OpKind::SyncParity)
+            .expect("SyncParity completed")
+            .clone();
+        assert!(
+            matches!(
+                done.terminal,
+                JobTerminalState::Failed { ref message } if message.contains("config commit failed")
+            ),
+            "expected config commit failure, got {done:?}"
+        );
+        assert_eq!(
+            state.config.current().0.member(q_pu).unwrap().state,
+            MemberState::Syncing
+        );
+        reactor.cancel_and_drain();
+        drop(host_memfd);
+    }
+
+    // Part C (`sync_parity.rs:264-266`): `persist_failed_target` latches
+    // `pending_failure_persist = true` when failing a syncing parity cannot be persisted
+    // to a sealed sole config replica, while still removing its checkpoint cleanly.
+    {
+        let fx = create_gpt_fixture_sized("sp_fail_per", "spfper", 4 << 20, 64 << 10);
+        let disk_len = fs::metadata(&fx.p0).unwrap().len();
+        let cp_path = checkpoints_path(&fx.pools_dir, &fx.array_guid.to_hex());
+        let q0 = fx._dir.path().join("q0_sync.img");
+        let (q_pu, _, _) =
+            attach_syncing_parity_to_fixture(&fx, &q0, ParityKind::Q, disk_len, None);
+
+        let gate = TestRebuildGate::new_with_steps(1);
+        let mut opts = StartOptions::for_pool("spfper");
+        opts.host_config_dir = Some(fx.pools_dir.clone());
+        opts.scan = fx.scan();
+        opts.test_rebuild_gate = Some(gate.clone());
+        let reactor = UringReactor::new(64).unwrap();
+        let exe = Rc::new(smol::LocalExecutor::new());
+        let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+        let mut doorbell_buf = Box::new(0u64);
+        let (boot_state, _) =
+            build_inprocess_coord_state_full(&opts, &reactor, &exe, &channel, &mut doorbell_buf);
+        let (state, host_memfd) = swap_config_to_sealable_memfd(
+            boot_state,
+            &fx.cfg_img,
+            fx._dir.path(),
+            "spfper_host_cfg",
+            &exe,
+            &reactor,
+            &channel,
+            &mut doorbell_buf,
+        );
+        unsafe {
+            assert_eq!(
+                libc::fcntl(
+                    host_memfd.as_raw_fd(),
+                    libc::F_ADD_SEALS,
+                    libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK,
+                ),
+                0
+            );
+        }
+
+        state.maybe_start_pending_sync_parity();
+        pump_inprocess_until(
+            &exe,
+            &reactor,
+            &channel,
+            &mut doorbell_buf,
+            "sync_parity step 1 completes",
+            || {
+                state
+                    .jobs
+                    .sync_parity
+                    .op_progress(state.boot.region_size)
+                    .filter(|p| p.snapshot.progress().cursor > 0)
+            },
+        );
+        // Fail syncing parity Q in core; next step reconciles into `persist_failed_target`,
+        // which fails commit against sealed memfd and latches `pending_failure_persist = true`.
+        state.core.fail_disk(DiskRef::Parity(1));
+        state.jobs.sync_parity.set_test_step_gate(None);
+        gate.release();
+        pump_inprocess_until(
+            &exe,
+            &reactor,
+            &channel,
+            &mut doorbell_buf,
+            "sync_parity persist_failed_target error",
+            || (!state.jobs.sync_parity.running()).then_some(()),
+        );
+        assert!(
+            state
+                .transitions
+                .needs_failure_reconcile(state.core.health_transition_gen()),
+            "persist_failed_target Err must latch pending_failure_persist for housekeeping retry"
+        );
+        assert_eq!(
+            state.config.current().0.member(q_pu).unwrap().state,
+            MemberState::Syncing
+        );
+        assert!(no_active_checkpoints(&cp_path));
+        reactor.cancel_and_drain();
+        drop(host_memfd);
+    }
+}
+
+#[test]
+fn coordinator_guest_flush_error_reconcile_retry_ublk_hash_degraded_and_idle_clear_failure() {
+    use crate::disk::pool_lock::{UblkDeviceEntry, UblkRecoveryTable, write_ublk_table};
+    use std::os::unix::io::AsRawFd;
+
+    // Part A (`guest_io.rs:60-61`, `admin_ops.rs:1367-1369`, `coordinator/mod.rs:375-392, 720-722`,
+    // `replace.rs:1055-1066`):
+    // 1. `VdevOp::Flush` returning Err (`-EIO`) when data + parity are failed.
+    // 2. `reconcile_failed_members` retrying (`pending_failure_persist = true`) on sealed config.
+    // 3. `sync_ublk_config_hash` `Ok(true)` and `Err` (`ConfigMirrorDegraded` event).
+    // 4. `on_housekeeping_tick` `run_idle_clear` Err emitting `IdleClearFailed`.
+    // 5. `ReplaceJob::run` `commit_config_adding_replica` Err on host-only sealed config.
+    {
+        let fx = create_gpt_fixture_sized("coord_misc", "cmisc", 4 << 20, 64 << 10);
+        let mut opts = StartOptions::for_pool("cmisc");
+        opts.host_config_dir = Some(fx.pools_dir.clone());
+        opts.scan = fx.scan();
+
+        let reactor = UringReactor::new(64).unwrap();
+        let exe = Rc::new(smol::LocalExecutor::new());
+        let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+        let mut doorbell_buf = Box::new(0u64);
+        let (state, _) =
+            build_inprocess_coord_state_full(&opts, &reactor, &exe, &channel, &mut doorbell_buf);
+
+        // 1. `sync_ublk_config_hash`: valid table with stale hash updates (`Ok(true)`),
+        //    corrupt table logs warn and emits `ConfigMirrorDegraded` (`Err`).
+        let ublk_path = fx._dir.path().join("ublk.json");
+        write_ublk_table(
+            &ublk_path,
+            &UblkRecoveryTable {
+                schema_version: crate::disk::pool_lock::UBLK_TABLE_SCHEMA_VERSION,
+                pool_guid: fx.array_guid.to_hex(),
+                config_hash: "stale_hash".into(),
+                recovery_reissue: false,
+                devices: vec![UblkDeviceEntry {
+                    label: "data-0".into(),
+                    dev_id: 0,
+                    size_bytes: state.boot.vdevs[0].size_bytes,
+                }],
+            },
+        )
+        .unwrap();
+        *state.ublk_json_path.borrow_mut() = Some(ublk_path.clone());
+        let state_c = Rc::clone(&state);
+        drive_inprocess(&exe, &reactor, &channel, &mut doorbell_buf, async move {
+            state_c.commit_config(|_| {}).await.unwrap();
+        });
+        let updated_tbl = crate::disk::pool_lock::read_ublk_table(&ublk_path)
+            .unwrap()
+            .unwrap();
+        assert_ne!(updated_tbl.config_hash, "stale_hash");
+
+        fs::write(&ublk_path, b"not-json{").unwrap();
+        let state_c = Rc::clone(&state);
+        drive_inprocess(&exe, &reactor, &channel, &mut doorbell_buf, async move {
+            state_c.commit_config(|_| {}).await.unwrap();
+        });
+        assert!(
+            state.peek.events(None, None).0.iter().any(|ev| matches!(
+                ev.kind,
+                EventKind::ConfigMirrorDegraded { ref detail }
+                    if detail.contains("ublk.json config_hash")
+            )),
+            "corrupt ublk.json must emit ConfigMirrorDegraded"
+        );
+        *state.ublk_json_path.borrow_mut() = None;
+
+        // 2. `on_housekeeping_tick` when `core.clear_idle` returns `Err` (`recover_step` active
+        //    while `jobs.recovery` is idle): records failed `IdleClear` job AND emits `IdleClearFailed`.
+        let core_rec = Rc::clone(&state.core);
+        let rec_task = exe.spawn(async move {
+            let _ = core_rec.recover_step(1).await;
+        });
+        while exe.try_tick() {}
+        let tick_ms = state.boot.started_at.elapsed().as_millis() as u64 + 30_000;
+        state.on_housekeeping_tick(tick_ms);
+        pump_inprocess_until(
+            &exe,
+            &reactor,
+            &channel,
+            &mut doorbell_buf,
+            "IdleClearFailed event emitted",
+            || {
+                state
+                    .peek
+                    .events(None, None)
+                    .0
+                    .into_iter()
+                    .find(|ev| matches!(ev.kind, EventKind::IdleClearFailed { .. }))
+            },
+        );
+        let idle_job = state
+            .peek
+            .snapshot()
+            .status
+            .last_job(OpKind::IdleClear)
+            .expect("failed IdleClear recorded")
+            .clone();
+        assert!(matches!(idle_job.terminal, JobTerminalState::Failed { .. }));
+        pump_inprocess_until(
+            &exe,
+            &reactor,
+            &channel,
+            &mut doorbell_buf,
+            "recover_step completes",
+            || rec_task.is_finished().then_some(()),
+        );
+
+        // 3. `VdevOp::Flush` error propagation (`guest_io.rs:60-61`): fail both `data-0`
+        //    and `parity-0` on this P = 1 pool so `core.flush(0)` returns `Err(DevError::Dead)`.
+        let (doc_p, _) = state.config.current();
+        let d0_pu = doc_p.members_of(MemberRole::Data).next().unwrap().part_uuid;
+        let state_c = Rc::clone(&state);
+        drive_inprocess(&exe, &reactor, &channel, &mut doorbell_buf, async move {
+            state_c
+                .commit_config(|m| {
+                    for mm in &mut m.members {
+                        if mm.part_uuid == d0_pu {
+                            mm.state = MemberState::Failed;
+                        }
+                    }
+                })
+                .await
+                .unwrap();
+        });
+        state.core.fail_disk(DiskRef::Data(0));
+        state.core.fail_disk(DiskRef::Parity(0));
+        let flush_rep = drive_inprocess_on_io(
+            &state,
+            &exe,
+            &reactor,
+            &channel,
+            &mut doorbell_buf,
+            0,
+            VdevOp::Flush,
+        );
+        assert_eq!(flush_rep.result, -libc::EIO);
+
+        drop(state);
+        reactor.cancel_and_drain();
+    }
+
+    // Part B (`coordinator/mod.rs:341-343`): `CoordCommitHooks::on_host_degraded` fires when
+    // a host config replica fails fatally during commit while disk replicas survive.
+    {
+        let fx = create_gpt_fixture_sized("host_deg_hook", "hdhook", 4 << 20, 64 << 10);
+        let mut opts = StartOptions::for_pool("hdhook");
+        opts.host_config_dir = Some(fx.pools_dir.clone());
+        opts.scan = fx.scan();
+        let reactor = UringReactor::new(64).unwrap();
+        let exe = Rc::new(smol::LocalExecutor::new());
+        let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+        let mut doorbell_buf = Box::new(0u64);
+        let (boot_state, _) =
+            build_inprocess_coord_state_full(&opts, &reactor, &exe, &channel, &mut doorbell_buf);
+
+        // Build a 2-replica ConfigMirror carrying a surviving disk replica + a sealable
+        // host memfd replica so sealing the host memfd exercises `on_host_degraded`.
+        let host_memfd = create_sealable_memfd("hdhook_cfg");
+        let cfg_bytes = fs::read(&fx.cfg_img).unwrap();
+        {
+            let mut f = File::from(host_memfd.try_clone().unwrap());
+            std::io::Write::write_all(&mut f, &cfg_bytes).unwrap();
+            f.sync_all().unwrap();
+        }
+        let cfg_link = fx._dir.path().join("hdhook_host_memfd.img");
+        symlink(
+            format!("/proc/self/fd/{}", host_memfd.as_raw_fd()),
+            &cfg_link,
+        )
+        .unwrap();
+        let disk_cfg_copy = fx._dir.path().join("hdhook_disk_cfg.img");
+        fs::write(&disk_cfg_copy, &cfg_bytes).unwrap();
+        let (init_doc, init_seqno) = boot_state.config.current();
+        let d0_m = init_doc
+            .members_of(MemberRole::Data)
+            .next()
+            .unwrap()
+            .clone();
+        let d0_pu = d0_m.part_uuid;
+        let d0_mu = d0_m.meta_part_uuid.unwrap();
+        let pool_guid = PoolGuid::try_from(boot_state.boot.array_guid).unwrap();
+        let disk_uring = UringDev::open(&disk_cfg_copy, reactor.clone()).unwrap();
+        let host_uring = UringDev::open(&cfg_link, reactor.clone()).unwrap();
+        let (two_mirror, _) =
+            drive_inprocess(&exe, &reactor, &channel, &mut doorbell_buf, async move {
+                ConfigMirror::assemble_tagged(
+                    vec![
+                        (
+                            disk_uring,
+                            ReplicaId::Disk(d0_mu),
+                            crate::disk::assemble::MirrorReplicaTag::Disk(d0_pu),
+                        ),
+                        (
+                            host_uring,
+                            ReplicaId::Host(0),
+                            crate::disk::assemble::MirrorReplicaTag::Host(cfg_link),
+                        ),
+                    ],
+                    Some(&pool_guid),
+                )
+                .await
+                .unwrap()
+            });
+        let bs = Rc::try_unwrap(boot_state).ok().expect("sole CoordState Rc");
+        let state = Rc::new(CoordState {
+            config: Rc::new(config::ConfigManager::new(
+                two_mirror, None, init_doc, init_seqno,
+            )),
+            ..bs
+        });
+        assert_eq!(state.config.disk_replica_count(), 1);
+        assert_eq!(state.config.host_replica_count(), 1);
+
+        // Seal the host memfd; commit ejects Host(0), invokes `on_host_degraded`, and succeeds on disk replica.
+        unsafe {
+            assert_eq!(
+                libc::fcntl(
+                    host_memfd.as_raw_fd(),
+                    libc::F_ADD_SEALS,
+                    libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK,
+                ),
+                0
+            );
+        }
+        let state_c = Rc::clone(&state);
+        drive_inprocess(&exe, &reactor, &channel, &mut doorbell_buf, async move {
+            state_c.commit_config(|_| {}).await.unwrap();
+        });
+        assert_eq!(state.config.host_replica_count(), 0);
+        assert!(state.config.degraded_host().is_some());
+        assert!(
+            state
+                .peek
+                .events(None, None)
+                .0
+                .iter()
+                .any(|ev| matches!(ev.kind, EventKind::ConfigMirrorDegraded { .. })),
+            "ejected host replica must trigger on_host_degraded -> ConfigMirrorDegraded"
+        );
+        reactor.cancel_and_drain();
+        drop(host_memfd);
+    }
+
+    // Part C (`admin_ops.rs:1367-1369` & `replace.rs:1055-1066`):
+    // - `reconcile_failed_members` on sealed sole host replica latches `pending_failure_persist`.
+    // - Host-only `ReplaceJob::run` hitting sealed sole host replica on completion records
+    //   `JobTerminalState::Failed { message: "...config commit failed..." }`.
+    {
+        let fx = create_external_fixture("rec_rep_seal", "extpool");
+        let mut opts = StartOptions::for_pool("extpool");
+        opts.host_config_dir = Some(fx.pools_dir.clone());
+        opts.scan = fx.scan();
+        let reactor = UringReactor::new(64).unwrap();
+        let exe = Rc::new(smol::LocalExecutor::new());
+        let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+        let mut doorbell_buf = Box::new(0u64);
+        let (boot_state, _) =
+            build_inprocess_coord_state_full(&opts, &reactor, &exe, &channel, &mut doorbell_buf);
+        let (state, host_memfd) = swap_config_to_sealable_memfd(
+            boot_state,
+            &fx.cfg_img,
+            fx._dir.path(),
+            "recrep_host_cfg",
+            &exe,
+            &reactor,
+            &channel,
+            &mut doorbell_buf,
+        );
+        // First persist data-0 failure cleanly so ReplaceJob can run on data-0; then seal
+        // host_memfd and fail data-1 (for `reconcile_failed_members` retry) AND run host-only
+        // ReplaceJob on data-0 (which has no P2 extra_replica, hitting `replace.rs:1055-1066`)!
+        let d0_pu = state
+            .config
+            .current()
+            .0
+            .members_of(MemberRole::Data)
+            .next()
+            .unwrap()
+            .part_uuid;
+        let state_c = Rc::clone(&state);
+        drive_inprocess(&exe, &reactor, &channel, &mut doorbell_buf, async move {
+            state_c
+                .commit_config(|m| {
+                    if let Some(mm) = m.members.iter_mut().find(|mm| mm.part_uuid == d0_pu) {
+                        mm.state = MemberState::Failed;
+                    }
+                })
+                .await
+                .unwrap();
+        });
+        state.core.fail_disk(DiskRef::Data(0));
+
+        // Seal sole host config replica.
+        unsafe {
+            assert_eq!(
+                libc::fcntl(
+                    host_memfd.as_raw_fd(),
+                    libc::F_ADD_SEALS,
+                    libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK,
+                ),
+                0
+            );
+        }
+
+        // Trigger `reconcile_failed_members` retry on a failed parity (keeps data-1 healthy for rebuild!).
+        // First test `reconcile_failed_members` on parity-0? Wait — if parity-0 fails, data-0 can't rebuild!
+        // So run data-0 ReplaceJob FIRST (while data-1 and parity-0 are healthy), THEN fail data-1
+        // and run `reconcile_failed_members()`!
+        let spare = fx._dir.path().join("d0_hostonly_spare.img");
+        make_sparse(&spare, fx.disk_len);
+        let backing = open_exclusive_backing::<ReadWrite>(&spare).unwrap();
+        let target =
+            crate::disk::preflight::VerifiedTarget::for_existing_member(spare.clone(), backing)
+                .unwrap();
+        let resolved = state.resolve("data-0").unwrap();
+        assert!(state.claim_replace_slot(MemberRole::Data).is_ok());
+        let job = replace::ReplaceJob::new(
+            Rc::clone(&state),
+            replace::ReplaceParams {
+                disk: "data-0".into(),
+                resolved,
+                spare_path_buf: spare,
+                self_replace: false,
+                start_bytes: 0,
+                recompute_regions: Vec::new(),
+                expected_payload_uuid: None,
+                expected_meta_uuid: None,
+                target_intent_part_uuid: None,
+                resuming: false,
+            },
+        )
+        .unwrap();
+        state.spawn(async move {
+            job.run(target, |res| {
+                res.expect("host-only ReplaceJob must accept before commit");
+            })
+            .await;
+        });
+        pump_inprocess_until(
+            &exe,
+            &reactor,
+            &channel,
+            &mut doorbell_buf,
+            "host-only ReplaceJob fails on sealed config commit",
+            || (!state.jobs.rebuild.running()).then_some(()),
+        );
+        let rep_done = state
+            .peek
+            .snapshot()
+            .status
+            .last_job(OpKind::Rebuild)
+            .expect("ReplaceJob completed")
+            .clone();
+        assert!(
+            matches!(
+                rep_done.terminal,
+                JobTerminalState::Failed { ref message }
+                    if message.contains("config commit failed")
+            ),
+            "expected ReplaceJob config commit failure, got {rep_done:?}"
+        );
+
+        // Now fail data-1 in core and trigger `reconcile_failed_members()`: commit against
+        // sealed host replica fails and leaves `pending_failure_persist = true`.
+        state.core.fail_disk(DiskRef::Data(1));
+        state.reconcile_failed_members();
+        pump_inprocess_until(
+            &exe,
+            &reactor,
+            &channel,
+            &mut doorbell_buf,
+            "reconcile_failed_members commit finishes",
+            || (!state.config.commit_in_flight()).then_some(()),
+        );
+        assert!(
+            state
+                .transitions
+                .needs_failure_reconcile(state.core.health_transition_gen()),
+            "failed reconcile_failed_members commit must latch pending_failure_persist"
+        );
+        reactor.cancel_and_drain();
+        drop(host_memfd);
+    }
 }

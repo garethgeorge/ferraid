@@ -596,3 +596,465 @@ fn dm_clear_idle_ticker() {
     );
     daemon2.stop().expect("clean stop");
 }
+
+// ===========================================================================
+// Test 4: kill -9 DURING online `SyncParity` with concurrent guest writes
+//         dirtying regions strictly below the persisted checkpoint cursor.
+// ===========================================================================
+
+/// Synchronously drive `FileDev` futures (which never yield `Poll::Pending`).
+fn block_on_sync<F: std::future::Future>(fut: F) -> F::Output {
+    let mut fut = std::pin::pin!(fut);
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+    loop {
+        if let std::task::Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+            return out;
+        }
+    }
+}
+
+/// Crash-resume (`SIGKILL`) during online `SyncParity` (adding `Q` to a 2D+1P
+/// pool) with concurrent guest writes dirtying regions strictly below the
+/// persisted `checkpoints.state` cursor:
+/// 1. Throttles `parity-1` (`Q`) via `dm-delay` with a low checkpoint threshold
+///    (`4 MiB`) until `checkpoints.state` durably persists `cursor_bytes >= 4 MiB`
+///    with `clean_pause == false`.
+/// 2. Issues concurrent guest writes into regions `0, 1, 2` (all `< cursor_bytes`)
+///    so witness `parity-0`'s intent log durably marks them dirty, then crashes
+///    the daemon with `SIGKILL`.
+/// 3. Verifies the persisted `SyncParity` checkpoint (`clean_pause == false`,
+///    `cursor_bytes >= 4 MiB`) and dirty `parity-0` intent bits, and scribbles
+///    garbage onto `Q`'s payload in regions `0` and `1` (modeling lost volatile
+///    write-cache flushes below the checkpoint cursor).
+/// 4. Reboots the daemon: `compute_resume_plan` returns
+///    `RecomputeRegionsThenResume`, `SyncParityJob::run` recomputes those dirty
+///    regions via `parity_sync_regions` before resuming to promotion, `verify`
+///    reports 0 mismatched bytes, and failing `data-0` + `parity-0` reconstructs
+///    every post-checkpoint marker strictly from promoted `Q`.
+#[test]
+#[ignore] // root + ublk_drv + dm-delay: just conformance-faults dm_kill9_during_sync_parity
+fn dm_kill9_during_sync_parity_recomputes_dirty_regions_below_checkpoint() {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::FileExt;
+    use std::process::Command;
+
+    use ferraid_core::array::DiskHealth;
+    use ferraid_core::checkpoints::TaskKind;
+    use ferraid_core::file_dev::FileDev;
+    use ferraid_core::intent::IntentLog;
+    use ferraid_core::meta::{Guid, MemberRole, MemberState};
+    use ferraid_datapath::disk::checkpoints::{checkpoints_path, read_checkpoints};
+    use ferraid_datapath::disk::host_config::{
+        host_config_path_for_pool, pool_intent_path, read_verified_config_img,
+    };
+    use ferraid_datapath::disk::member_format::find_member_gpt_layout;
+    use ferraid_datapath::disk::pool_lock::admin_sock_path;
+    use ferraid_proto::rpc::PlanAction;
+    use ferraid_test::harness::{
+        DmDevice, LoopDev, admin_plan_exec, blockdev_getsz, create_short_run_dir,
+        dm_target_available, flush_bufs, unique_name, verify_assert_zero,
+    };
+
+    env_logger::try_init().ok();
+    assert!(
+        dm_target_available("delay"),
+        "dm-delay target unavailable in this kernel"
+    );
+
+    const SYNC_POOL: &str = "syncckpt";
+    const DISK_BYTES: u64 = 64 << 20;
+    const REGION_SIZE: u64 = 1 << 20;
+    const MIN_CKPT_BYTES: u64 = 4 << 20;
+    const MARK_LEN: usize = 4096;
+
+    let binary = ferraid_binary().expect("locate/build ferraid");
+    let scratch = tempfile::Builder::new()
+        .prefix("ferraid-sync-ckpt-")
+        .tempdir_in(ferraid_test::scratch_base())
+        .expect("scratch dir");
+    let run_dir_guard = create_short_run_dir().expect("short run_dir");
+    let run_dir = run_dir_guard.path().to_path_buf();
+    let var_dir = scratch.path().join("var");
+    let host_config_dir = var_dir.join("pools");
+    std::fs::create_dir_all(&host_config_dir).expect("create host_config_dir");
+
+    let d0_img = scratch.path().join("d0.img");
+    let d1_img = scratch.path().join("d1.img");
+    let p0_img = scratch.path().join("p0.img");
+    let q_img = scratch.path().join("q.img");
+    for img in [&d0_img, &d1_img, &p0_img, &q_img] {
+        create_sized_file(img, DISK_BYTES).expect("create backing image");
+    }
+
+    let l_d0 = LoopDev::attach_raw(&d0_img).expect("attach d0");
+    let l_d1 = LoopDev::attach_raw(&d1_img).expect("attach d1");
+    let l_p0 = LoopDev::attach_raw(&p0_img).expect("attach p0");
+    let l_q = LoopDev::attach_raw(&q_img).expect("attach q");
+    let q_sectors = blockdev_getsz(l_q.path()).expect("q sectors");
+    let dm_q = DmDevice::linear(&unique_name("syncckpt_q"), l_q.path(), q_sectors)
+        .expect("create linear dm_q");
+    let lin_q = format!("0 {q_sectors} linear {} 0", l_q.path().display());
+    let delay_q = format!(
+        "0 {q_sectors} delay {} 0 0 {} 0 40",
+        l_q.path().display(),
+        l_q.path().display()
+    );
+
+    // Create 2D+1P pool with 1 MiB regions so regions 0..3 sit strictly below 4 MiB.
+    cli(
+        &binary,
+        &var_dir,
+        &[
+            os("pool"),
+            os("create"),
+            os(SYNC_POOL),
+            os("--yes"),
+            os("--region-size"),
+            os("1048576"),
+            os("--data"),
+            l_d0.path().as_os_str(),
+            os("--data"),
+            l_d1.path().as_os_str(),
+            os("--parity"),
+            l_p0.path().as_os_str(),
+            os("--run-dir"),
+            run_dir.as_os_str(),
+        ],
+    )
+    .expect("pool create");
+
+    let guid_hex = std::fs::read_dir(&host_config_dir)
+        .expect("read host_config_dir")
+        .flatten()
+        .find_map(|e| e.file_name().into_string().ok())
+        .expect("find pool guid dir");
+    let pool_guid = Guid::parse(&guid_hex).expect("parse pool guid");
+    let socket = admin_sock_path(&run_dir, pool_guid);
+    let cp_path = checkpoints_path(&host_config_dir, &guid_hex);
+    let cfg_path = host_config_path_for_pool(Some(&host_config_dir), pool_guid);
+
+    let make_marker = |salt: u8| -> Vec<u8> { (0..MARK_LEN).map(|i| (i as u8) ^ salt).collect() };
+    let base_r0 = make_marker(0x11);
+    let base_r1 = make_marker(0x22);
+    let base_r2 = make_marker(0x33);
+    let base_r10 = make_marker(0x44);
+    let base_d1_r1 = make_marker(0x55);
+
+    let spawn_daemon = |extra_envs: &[(&str, &str)]| -> Result<DaemonChild> {
+        let mut cmd = Command::new(&binary);
+        cmd.args(["up", SYNC_POOL, "--foreground", "--run-dir"])
+            .arg(&run_dir)
+            .arg("--host-config-dir")
+            .arg(&host_config_dir)
+            .env("FERRAID_VAR_DIR", &var_dir);
+        for (k, v) in extra_envs {
+            cmd.env(k, v);
+        }
+        DaemonChild::spawn_cmd(
+            cmd,
+            run_dir.clone(),
+            Some(socket.clone()),
+            2,
+            true,
+            false,
+            Duration::from_secs(120),
+        )
+    };
+
+    // ---- Phase 1: initial clean boot, seed baseline markers, clean stop ----
+    {
+        let d1 = spawn_daemon(&[]).expect("start #1");
+        wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #1");
+        write_marker(Path::new(d1.vdev(0)), 0, &base_r0).expect("write base r0");
+        write_marker(Path::new(d1.vdev(0)), REGION_SIZE, &base_r1).expect("write base r1");
+        write_marker(Path::new(d1.vdev(0)), 2 * REGION_SIZE, &base_r2).expect("write base r2");
+        write_marker(Path::new(d1.vdev(0)), 10 * REGION_SIZE, &base_r10).expect("write base r10");
+        write_marker(Path::new(d1.vdev(1)), REGION_SIZE + 4096, &base_d1_r1)
+            .expect("write base d1 r1");
+        d1.stop().expect("clean stop #1");
+    }
+
+    // ---- Phase 2: offline `disk add --parity` (Q committed as Syncing) -----
+    cli(
+        &binary,
+        &var_dir,
+        &[
+            os("disk"),
+            os("add"),
+            os(SYNC_POOL),
+            os("--parity"),
+            dm_q.path().as_os_str(),
+            os("--run-dir"),
+            run_dir.as_os_str(),
+            os("--yes"),
+        ],
+    )
+    .expect("offline disk add --parity");
+
+    let cfg_doc = read_verified_config_img(&cfg_path).expect("verified host config.img");
+    let parity_cover = cfg_doc.meta.parity_cover();
+    let p0_member = cfg_doc
+        .meta
+        .members
+        .iter()
+        .find(|m| m.label() == "parity-0")
+        .expect("parity-0 member");
+    let q_member = cfg_doc
+        .meta
+        .members
+        .iter()
+        .find(|m| m.label() == "parity-1")
+        .expect("parity-1 member");
+    assert_eq!(q_member.state, MemberState::Syncing);
+    let p0_part_uuid = p0_member.part_uuid;
+    let q_part_uuid = q_member.part_uuid;
+
+    // Throttle Q writes so SyncParity reliably checkpoints at >= 4 MiB and stays
+    // in flight while concurrent guest writes dirty regions 0..3 before SIGKILL.
+    dm_q.reload(&delay_q).expect("enable dm-delay on Q");
+
+    // ---- Phase 3: start #2, wait for checkpoint >= 4 MiB, dirty regions < cursor, SIGKILL ----
+    let new_r0 = make_marker(0xA1);
+    let new_r1 = make_marker(0xB2);
+    let new_r2 = make_marker(0xC3);
+    let new_d1_r1 = make_marker(0xD4);
+    {
+        let mut d2 = spawn_daemon(&[
+            ("FERRAID_REBUILD_CHECKPOINT_BYTES", "4194304"),
+            ("FERRAID_REBUILD_CHECKPOINT_INTERVAL_SECS", "1"),
+        ])
+        .expect("start #2");
+        wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #2");
+        assert!(
+            d2.online_line.contains("clean=true"),
+            "adding Syncing parity must boot clean: {}",
+            d2.online_line
+        );
+        let dev_ids2 = d2.dev_ids();
+
+        // Poll locklessly until `checkpoints.state` durably records SyncParity >= 4 MiB.
+        let ckpt_deadline = Instant::now() + Duration::from_secs(60);
+        let persisted_cursor = loop {
+            if let Some(cp) = read_checkpoints(&cp_path).expect("read checkpoints during sync")
+                && let Some(entry) = cp
+                    .entries
+                    .iter()
+                    .find(|e| e.task_kind == TaskKind::SyncParity && e.old_part_uuid == q_part_uuid)
+                && entry.cursor_bytes >= MIN_CKPT_BYTES
+                && !entry.clean_pause
+            {
+                break entry.cursor_bytes;
+            }
+            assert!(
+                Instant::now() < ckpt_deadline,
+                "timed out waiting for persisted SyncParity checkpoint >= {MIN_CKPT_BYTES} B"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        assert!(
+            persisted_cursor < parity_cover,
+            "SyncParity finished ({persisted_cursor} >= {parity_cover}) before concurrent writes"
+        );
+        log::info!(
+            "SyncParity persisted checkpoint cursor={persisted_cursor} (< {parity_cover}); \
+             dirtying regions 0, 1, 2 strictly below cursor"
+        );
+
+        // Concurrent guest writes strictly below `persisted_cursor` (regions 0, 1, 2).
+        write_marker(Path::new(d2.vdev(0)), 0, &new_r0).expect("overwrite r0 during sync");
+        write_marker(Path::new(d2.vdev(0)), REGION_SIZE, &new_r1)
+            .expect("overwrite r1 during sync");
+        write_marker(Path::new(d2.vdev(0)), 2 * REGION_SIZE, &new_r2)
+            .expect("overwrite r2 during sync");
+        write_marker(Path::new(d2.vdev(1)), REGION_SIZE + 4096, &new_d1_r1)
+            .expect("overwrite d1 r1 during sync");
+
+        let st_pre_kill = wait_status(
+            &socket,
+            "dirty regions from concurrent writes during SyncParity",
+            Duration::from_secs(15),
+            |i| i.status.dirty_regions >= 3,
+        )
+        .expect("concurrent guest writes must dirty regions 0..3");
+        assert!(
+            st_pre_kill.status.op(OpKind::SyncParity).is_some(),
+            "SyncParity must still be in flight when SIGKILL lands: {:?}",
+            st_pre_kill.status.ops
+        );
+
+        log::info!("kill -9 daemon #2 mid SyncParity with dirty regions below checkpoint cursor");
+        d2.kill9();
+        drop(d2);
+        wait_devices_gone(&dev_ids2, Duration::from_secs(15));
+    }
+
+    // ---- Phase 4: inspect crash state + simulate lost Q write-cache below cursor ----
+    dm_q.reload(&lin_q).expect("restore linear dm_q");
+
+    let crashed_cp = read_checkpoints(&cp_path)
+        .expect("read checkpoints after SIGKILL")
+        .expect("checkpoints.state must exist after SIGKILL");
+    let sync_entry = crashed_cp
+        .entries
+        .iter()
+        .find(|e| e.task_kind == TaskKind::SyncParity && e.old_part_uuid == q_part_uuid)
+        .expect("SyncParity checkpoint entry must survive SIGKILL");
+    assert!(
+        !sync_entry.clean_pause
+            && sync_entry.cursor_bytes >= MIN_CKPT_BYTES
+            && sync_entry.cursor_bytes < parity_cover,
+        "unexpected crashed SyncParity checkpoint: {sync_entry:?} (parity_cover={parity_cover})"
+    );
+
+    let p0_intent_path = pool_intent_path(
+        &host_config_dir,
+        &guid_hex,
+        &p0_part_uuid.as_guid().to_hex(),
+    );
+    {
+        let p0_idevs = FileDev::open(&p0_intent_path, false).expect("open p0 intent RO");
+        let p0_log = block_on_sync(IntentLog::open(p0_idevs)).expect("open p0 IntentLog");
+        assert!(
+            !p0_log.was_clean_shutdown(),
+            "witness parity-0 intent log must be unclean after SIGKILL"
+        );
+        for r in 0..3u64 {
+            assert!(
+                p0_log.is_dirty(r),
+                "region {r} (< cursor {}) must be dirty in parity-0 intent log (dirty={:?})",
+                sync_entry.cursor_bytes,
+                p0_log.dirty_regions()
+            );
+        }
+    }
+
+    // Corrupt Q's payload at regions 0 and 1 (both strictly below `sync_entry.cursor_bytes`)
+    // modeling lost volatile write-cache writes during power loss: post-reboot
+    // `parity_sync_regions` MUST recompute these stripes before Q promotion!
+    let q_path = dm_q.path();
+    let q_layout = find_member_gpt_layout(&q_path)
+        .expect("read Q GPT layout")
+        .expect("Q GPT layout missing");
+    {
+        let qf = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&q_path)
+            .expect("open dm_q to inject lost-cache garbage");
+        let garbage = vec![0xEEu8; MARK_LEN];
+        qf.write_all_at(&garbage, q_layout.payload_start)
+            .expect("scribble Q region 0");
+        qf.write_all_at(&garbage, q_layout.payload_start + REGION_SIZE)
+            .expect("scribble Q region 1");
+        qf.sync_all().expect("sync scribbled Q");
+    }
+    flush_bufs(&q_path).expect("flush dm_q bufs");
+
+    // ---- Phase 5: restart #3 -> recompute dirty regions -> promote Q -> verify 0 mismatches ----
+    let d3 = spawn_daemon(&[]).expect("start #3");
+    wait_for_ping(&socket, Duration::from_secs(60)).expect("ping #3");
+    assert!(
+        d3.online_line.contains("clean=false"),
+        "post-crash boot must observe dirty witness parity (clean=false): {}",
+        d3.online_line
+    );
+
+    let promoted = wait_status(
+        &socket,
+        "SyncParity recompute + resume + promotion",
+        Duration::from_secs(120),
+        |i| {
+            let parities_ok = i
+                .status
+                .members
+                .iter()
+                .filter(|m| m.role == MemberRole::Parity)
+                .filter(|m| m.state == MemberState::Ok && m.health == DiskHealth::Healthy)
+                .count();
+            parities_ok == 2 && i.status.op(OpKind::SyncParity).is_none()
+        },
+    )
+    .expect("SyncParity must finish recompute + resume and promote parity-1");
+    let sync_job = promoted
+        .status
+        .last_job(OpKind::SyncParity)
+        .expect("completed SyncParity job recorded");
+    assert!(
+        sync_job.ok(),
+        "resumed SyncParity job must succeed: {sync_job:?}"
+    );
+
+    // Checkpoints file must have cleared the promoted SyncParity entry.
+    let post_cp = read_checkpoints(&cp_path).expect("read checkpoints after promotion");
+    assert!(
+        post_cp.as_ref().is_none_or(|cp| {
+            !cp.entries
+                .iter()
+                .any(|e| e.task_kind == TaskKind::SyncParity)
+        }),
+        "SyncParity checkpoint must be removed after promotion: {post_cp:?}"
+    );
+
+    // 100% clean read-only verify across the entire array (0 mismatched bytes!).
+    verify_assert_zero(
+        &socket,
+        "after SIGKILL during SyncParity with dirty regions below checkpoint",
+    )
+    .expect("verify must report 0 mismatched bytes after SyncParity crash-resume");
+
+    // Verify every marker on data-0 and data-1.
+    let vdev0 = PathBuf::from(d3.vdev(0));
+    let vdev1 = PathBuf::from(d3.vdev(1));
+    assert_eq!(read_marker_flushed(&vdev0, 0, MARK_LEN).unwrap(), new_r0);
+    assert_eq!(
+        read_marker_flushed(&vdev0, REGION_SIZE, MARK_LEN).unwrap(),
+        new_r1
+    );
+    assert_eq!(
+        read_marker_flushed(&vdev0, 2 * REGION_SIZE, MARK_LEN).unwrap(),
+        new_r2
+    );
+    assert_eq!(
+        read_marker_flushed(&vdev0, 10 * REGION_SIZE, MARK_LEN).unwrap(),
+        base_r10
+    );
+    assert_eq!(
+        read_marker_flushed(&vdev1, REGION_SIZE + 4096, MARK_LEN).unwrap(),
+        new_d1_r1
+    );
+
+    // Prove promoted Q ALONE reconstructs every region (both recomputed regions
+    // 0, 1, 2 below the crash checkpoint AND region 10 above it) by failing both
+    // `data-0` and `parity-0` online.
+    admin_plan_exec(
+        &socket,
+        PlanAction::DiskFail {
+            disk: "data-0".into(),
+        },
+    )
+    .expect("fail data-0");
+    admin_plan_exec(
+        &socket,
+        PlanAction::DiskFail {
+            disk: "parity-0".into(),
+        },
+    )
+    .expect("fail parity-0");
+
+    assert_eq!(read_marker_flushed(&vdev0, 0, MARK_LEN).unwrap(), new_r0);
+    assert_eq!(
+        read_marker_flushed(&vdev0, REGION_SIZE, MARK_LEN).unwrap(),
+        new_r1
+    );
+    assert_eq!(
+        read_marker_flushed(&vdev0, 2 * REGION_SIZE, MARK_LEN).unwrap(),
+        new_r2
+    );
+    assert_eq!(
+        read_marker_flushed(&vdev0, 10 * REGION_SIZE, MARK_LEN).unwrap(),
+        base_r10
+    );
+
+    d3.stop().expect("clean stop #3");
+}

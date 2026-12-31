@@ -584,4 +584,121 @@ mod tests {
         assert_eq!(locs[0].path, cfg_path);
         assert_eq!(locs[0].kind, ConfigReplicaKind::ConfigImg);
     }
+
+    #[test]
+    fn resolve_config_replica_locations_rejects_empty_gpt_without_meta_not_found_and_ambiguous() {
+        use crate::disk::gpt::{
+            GptPartition, LINUX_FILESYSTEM_TYPE_GUID_BYTES, generate_gpt_uuid, write_gpt_layout,
+        };
+        use crate::test_support::make_sparse;
+        use std::fs::OpenOptions;
+
+        // 1. ConfigReplicaKind::as_str covers all variants.
+        assert_eq!(ConfigReplicaKind::ConfigImg.as_str(), "config_img");
+        assert_eq!(
+            ConfigReplicaKind::GptMetaPartition.as_str(),
+            "gpt_meta_partition"
+        );
+        assert_eq!(
+            ConfigReplicaKind::PartitionOrRaw.as_str(),
+            "partition_or_raw"
+        );
+
+        // 2. Empty / whitespace target rejected.
+        let err = resolve_config_replica_locations("   ", &ScanConfig::empty(), None).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("must not be empty"),
+            "got: {err:#}"
+        );
+
+        // 3. Direct UEFI GPT disk with NO FERRAID_META_TYPE_GUID partition rejected.
+        let tmp = tempdir();
+        let gpt_no_meta = tmp.path().join("no_meta.img");
+        let dev_len = 8u64 << 20;
+        let lbs = 512u64;
+        make_sparse(&gpt_no_meta, dev_len);
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&gpt_no_meta)
+            .unwrap();
+        write_gpt_layout(
+            &f,
+            dev_len,
+            lbs,
+            generate_gpt_uuid().unwrap(),
+            &[GptPartition {
+                part_num: 1,
+                type_guid: LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+                part_uuid: generate_gpt_uuid().unwrap(),
+                first_lba: (1 << 20) / lbs,
+                last_lba: (4 << 20) / lbs - 1,
+                attributes: 0,
+                name: "plain-linux".into(),
+            }],
+        )
+        .unwrap();
+        drop(f);
+        let err = resolve_config_replica_locations(
+            gpt_no_meta.to_str().unwrap(),
+            &ScanConfig::empty(),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("no ferraid config partition"),
+            "got: {err:#}"
+        );
+
+        // 4. Direct raw non-GPT file resolves as PartitionOrRaw.
+        let raw_path = tmp.path().join("raw.img");
+        make_sparse(&raw_path, CONFIG_MIN_BYTES);
+        let raw_locs = resolve_config_replica_locations(
+            raw_path.to_str().unwrap(),
+            &ScanConfig::empty(),
+            None,
+        )
+        .unwrap()
+        .locations;
+        assert_eq!(raw_locs.len(), 1);
+        assert_eq!(raw_locs[0].kind, ConfigReplicaKind::PartitionOrRaw);
+        assert_eq!(raw_locs[0].slice_offset, None);
+
+        // 5. Unknown selector with no matching raw host config.img fails cleanly.
+        let pools_dir = tmp.path().join("pools");
+        fs::create_dir_all(&pools_dir).unwrap();
+        let err = resolve_config_replica_locations(
+            "does-not-exist",
+            &ScanConfig::empty(),
+            Some(&pools_dir),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("no config replicas or config.img found"),
+            "got: {err:#}"
+        );
+
+        // 6. Ambiguous pool selector propagates PoolSelectError::Ambiguous (non-NotFound).
+        let g1 = Guid([0xaa, 0xbb, 0x11, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let g2 = Guid([0xaa, 0xbb, 0x11, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        for (g, name) in [(g1, "p-one"), (g2, "p-two")] {
+            let cfg = host_config_path(&pools_dir.join(g.to_hex()));
+            create_or_ensure_config_img(&cfg).unwrap();
+            smol::block_on(ConfigMirror::format(
+                vec![(FileDev::open(&cfg, true).unwrap(), ReplicaId::Host(0))],
+                make_meta(g, name),
+            ))
+            .unwrap();
+        }
+        let amb_err =
+            resolve_config_replica_locations("aabb11", &ScanConfig::empty(), Some(&pools_dir))
+                .unwrap_err();
+        assert!(
+            matches!(
+                amb_err.downcast_ref::<PoolSelectError>(),
+                Some(PoolSelectError::Ambiguous(_))
+            ),
+            "expected PoolSelectError::Ambiguous, got: {amb_err:#}"
+        );
+    }
 }

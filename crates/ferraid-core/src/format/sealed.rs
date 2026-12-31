@@ -561,5 +561,23 @@ mod tests {
             SealedFrame::decode_aligned::<Cbor<Sample>>(PageRole::Config, &both_bad, PAGE_SIZE),
             Err(FrameError::ChecksumMismatch)
         );
+
+        // Oversized raw payload rejected strictly before allocation.
+        let raw_too_big = vec![0u8; PAGE_SIZE - SEALED_HEADER_LEN + 1];
+        assert_eq!(
+            SealedFrame::seal_payload_to_aligned::<CborError>(
+                PageRole::Config,
+                &raw_too_big,
+                PAGE_SIZE,
+            )
+            .unwrap_err(),
+            FrameError::PayloadTooLarge(raw_too_big.len() as u32)
+        );
+        // Tiny max_slot_bytes where aligned_frame_len exceeds max_slot_bytes.
+        assert_eq!(
+            SealedFrame::seal_payload_to_aligned::<CborError>(PageRole::Config, &[1u8; 4], 16)
+                .unwrap_err(),
+            FrameError::PayloadTooLarge(4)
+        );
     }
 }

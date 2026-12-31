@@ -1248,4 +1248,600 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn clear_phase_wire_roundtrip_and_invalid_tag_returns_none() {
+        assert_eq!(
+            ClearPhase::from_wire(ClearPhase::Payload.to_wire()),
+            Some(ClearPhase::Payload)
+        );
+        assert_eq!(
+            ClearPhase::from_wire(ClearPhase::ParityTail.to_wire()),
+            Some(ClearPhase::ParityTail)
+        );
+        assert_eq!(ClearPhase::from_wire(2), None);
+        assert_eq!(ClearPhase::from_wire(u8::MAX), None);
+    }
+
+    #[test]
+    fn start_clear_at_cursor_rejects_invalid_targets_and_cursors() {
+        let region = 8192u64;
+        let small_len = 8192u64;
+        let large_len = 16384u64;
+
+        let core = ArrayCore::new(
+            ArrayLayout::new(region, 3, 1).unwrap(),
+            DEFAULT_IO_ALIGN,
+            vec![
+                DataMemberInit::Healthy {
+                    slot: DataSlot::new(0).unwrap(),
+                    dev: MemDev::with_align(small_len as usize, 4096),
+                },
+                DataMemberInit::Clearing {
+                    slot: DataSlot::new(1).unwrap(),
+                    dev: MemDev::with_align(large_len as usize, 4096),
+                },
+                DataMemberInit::ClearingFailed {
+                    slot: DataSlot::new(2).unwrap(),
+                    len_bytes: small_len,
+                    io_align: DEFAULT_IO_ALIGN,
+                },
+            ],
+            vec![ParityMemberInit::Healthy {
+                kind: ParityKind::P,
+                dev: MemDev::with_align(large_len as usize, 4096),
+                intent: make_intent(region, large_len),
+            }],
+        )
+        .unwrap();
+
+        // Empty targets list.
+        assert!(matches!(
+            core.start_clear_at_cursor(&[]),
+            Err(ArrayError::Geometry(
+                "clear requires at least one clearing data disk"
+            ))
+        ));
+
+        // Out-of-range data slot index.
+        assert!(matches!(
+            core.start_clear_at_cursor(&[ClearTargetInit {
+                data_idx: 9,
+                phase: ClearPhase::Payload,
+                cursor_bytes: 0,
+            }]),
+            Err(ArrayError::Geometry("clear data slot index out of range"))
+        ));
+
+        // Duplicate data slot index.
+        assert!(matches!(
+            core.start_clear_at_cursor(&[
+                ClearTargetInit {
+                    data_idx: 1,
+                    phase: ClearPhase::Payload,
+                    cursor_bytes: 0,
+                },
+                ClearTargetInit {
+                    data_idx: 1,
+                    phase: ClearPhase::Payload,
+                    cursor_bytes: 4096,
+                },
+            ]),
+            Err(ArrayError::Geometry("duplicate clear data slot index"))
+        ));
+
+        // Non-clearing targets (Healthy and ClearingFailed).
+        for bad_idx in [0usize, 2usize] {
+            assert!(matches!(
+                core.start_clear_at_cursor(&[ClearTargetInit {
+                    data_idx: bad_idx,
+                    phase: ClearPhase::Payload,
+                    cursor_bytes: 0,
+                }]),
+                Err(ArrayError::Geometry("clear target is not clearing"))
+            ));
+        }
+
+        // Payload cursor overflow and misalignment.
+        assert!(matches!(
+            core.start_clear_at_cursor(&[ClearTargetInit {
+                data_idx: 1,
+                phase: ClearPhase::Payload,
+                cursor_bytes: large_len + 4096,
+            }]),
+            Err(ArrayError::Geometry(
+                "clear payload cursor exceeds disk length"
+            ))
+        ));
+        assert!(matches!(
+            core.start_clear_at_cursor(&[ClearTargetInit {
+                data_idx: 1,
+                phase: ClearPhase::Payload,
+                cursor_bytes: 512,
+            }]),
+            Err(ArrayError::Geometry(
+                "clear payload cursor is not aligned to array io_align"
+            ))
+        ));
+
+        // ParityTail cursor overflow and misalignment.
+        assert!(matches!(
+            core.start_clear_at_cursor(&[ClearTargetInit {
+                data_idx: 1,
+                phase: ClearPhase::ParityTail,
+                cursor_bytes: large_len + 4096,
+            }]),
+            Err(ArrayError::Geometry(
+                "clear parity-tail cursor exceeds target cover"
+            ))
+        ));
+        assert!(matches!(
+            core.start_clear_at_cursor(&[ClearTargetInit {
+                data_idx: 1,
+                phase: ClearPhase::ParityTail,
+                cursor_bytes: small_len + 512,
+            }]),
+            Err(ArrayError::Geometry(
+                "clear parity-tail cursor is not aligned to array io_align"
+            ))
+        ));
+
+        assert!(!core.clear.is_active());
+
+        // Reject starting a second clear while one is active.
+        core.start_clear_at_cursor(&[ClearTargetInit {
+            data_idx: 1,
+            phase: ClearPhase::Payload,
+            cursor_bytes: 0,
+        }])
+        .unwrap();
+        assert!(matches!(
+            core.start_clear_at_cursor(&[ClearTargetInit {
+                data_idx: 1,
+                phase: ClearPhase::Payload,
+                cursor_bytes: 0,
+            }]),
+            Err(ArrayError::Geometry("another clear is in progress"))
+        ));
+    }
+
+    #[test]
+    fn start_clear_at_cursor_resumes_asymmetric_parity_tails_at_minimum_cursor() {
+        let region = 8192u64;
+        let existing = 8192u64;
+        let d1_len = 24576u64; // > existing_cover
+        let d2_len = 32768u64; // > existing_cover
+
+        let d0 = MemDev::with_align(existing as usize, 4096);
+        let d1 = MemDev::with_align(d1_len as usize, 4096);
+        let d2 = MemDev::with_align(d2_len as usize, 4096);
+        let p0 = MemDev::with_align(d2_len as usize, 4096);
+        // Poison entire expanded parity tail [8192..32768).
+        p0.data.borrow_mut()[existing as usize..d2_len as usize].fill(0xEE);
+
+        let core = ArrayCore::new(
+            ArrayLayout::new(region, 3, 1).unwrap(),
+            DEFAULT_IO_ALIGN,
+            vec![
+                DataMemberInit::Healthy {
+                    slot: DataSlot::new(0).unwrap(),
+                    dev: d0,
+                },
+                DataMemberInit::Clearing {
+                    slot: DataSlot::new(1).unwrap(),
+                    dev: d1,
+                },
+                DataMemberInit::Clearing {
+                    slot: DataSlot::new(2).unwrap(),
+                    dev: d2,
+                },
+            ],
+            vec![ParityMemberInit::Healthy {
+                kind: ParityKind::P,
+                dev: p0.clone(),
+                intent: make_intent(region, d2_len),
+            }],
+        )
+        .unwrap();
+
+        assert_eq!(core.existing_data_cover(), existing);
+
+        // Pass higher ParityTail cursor first (20480) and lower second (12288):
+        // shared parity_tail_cursor MUST resume at prev.min(clamped) == 12288.
+        core.start_clear_at_cursor(&[
+            ClearTargetInit {
+                data_idx: 1,
+                phase: ClearPhase::ParityTail,
+                cursor_bytes: 20480,
+            },
+            ClearTargetInit {
+                data_idx: 2,
+                phase: ClearPhase::ParityTail,
+                cursor_bytes: 12288,
+            },
+        ])
+        .unwrap();
+
+        let snaps = core.clear_disk_snapshots().unwrap();
+        assert_eq!(snaps.len(), 2);
+        assert_eq!(snaps[0].cursor_bytes, 12288);
+        assert_eq!(snaps[0].flushed_tail_cursor, 12288);
+        assert_eq!(snaps[1].cursor_bytes, 12288);
+        assert_eq!(snaps[1].flushed_tail_cursor, 12288);
+
+        // Detach and also test sub-existing_cover clamping with asymmetric pair
+        // (16384 first, 4096 second -> clamps to existing_cover == 8192).
+        assert!(core.detach_clear().is_some());
+        core.start_clear_at_cursor(&[
+            ClearTargetInit {
+                data_idx: 1,
+                phase: ClearPhase::ParityTail,
+                cursor_bytes: 16384,
+            },
+            ClearTargetInit {
+                data_idx: 2,
+                phase: ClearPhase::ParityTail,
+                cursor_bytes: 4096,
+            },
+        ])
+        .unwrap();
+        let snaps = core.clear_disk_snapshots().unwrap();
+        assert_eq!(snaps[0].cursor_bytes, existing);
+        assert_eq!(snaps[1].cursor_bytes, existing);
+
+        // Drive to completion: d1 promotes at 24576 while d2 stays Clearing,
+        // then d2 promotes at 32768; entire expanded tail [8192..32768) is zeroed.
+        let mut saw_d1_before_d2 = false;
+        let mut rep = core.clear_report().unwrap();
+        for _ in 0..16 {
+            rep = block_on(core.clear_step(4096)).unwrap();
+            if core.data[1].health() == DiskHealth::Healthy
+                && core.data[2].health() == DiskHealth::Clearing
+            {
+                saw_d1_before_d2 = true;
+            }
+            if rep.progress.done {
+                break;
+            }
+        }
+        assert!(rep.progress.done);
+        assert_eq!(rep.promoted_disks, 2);
+        assert!(saw_d1_before_d2);
+        assert!(
+            p0.data.borrow()[existing as usize..d2_len as usize]
+                .iter()
+                .all(|&b| b == 0),
+            "resumed ParityTail must zero the entire expanded tail starting from min cursor"
+        );
+    }
+
+    #[test]
+    fn clear_step_syncs_externally_promoted_target() {
+        let region = 8192u64;
+        let len = 8192u64;
+        let d1 = MemDev::with_align(len as usize, 4096);
+        let d2 = MemDev::with_align(len as usize, 4096);
+        d2.data.borrow_mut().fill(0xAA);
+
+        let core = ArrayCore::new(
+            ArrayLayout::new(region, 3, 1).unwrap(),
+            DEFAULT_IO_ALIGN,
+            vec![
+                DataMemberInit::Healthy {
+                    slot: DataSlot::new(0).unwrap(),
+                    dev: MemDev::with_align(len as usize, 4096),
+                },
+                DataMemberInit::Clearing {
+                    slot: DataSlot::new(1).unwrap(),
+                    dev: d1,
+                },
+                DataMemberInit::Clearing {
+                    slot: DataSlot::new(2).unwrap(),
+                    dev: d2.clone(),
+                },
+            ],
+            vec![ParityMemberInit::Healthy {
+                kind: ParityKind::P,
+                dev: MemDev::with_align(len as usize, 4096),
+                intent: make_intent(region, len),
+            }],
+        )
+        .unwrap();
+
+        core.start_clear_at_cursor(&[
+            ClearTargetInit {
+                data_idx: 1,
+                phase: ClearPhase::Payload,
+                cursor_bytes: 0,
+            },
+            ClearTargetInit {
+                data_idx: 2,
+                phase: ClearPhase::Payload,
+                cursor_bytes: 0,
+            },
+        ])
+        .unwrap();
+
+        // Externally promote d1 before stepping; clear_step must reconcile it
+        // to Promoted without failing the clear run while d2 finishes clearing.
+        assert!(core.data[1].promote_clearing_to_healthy());
+        let r1 = block_on(core.clear_step(4096)).unwrap();
+        assert!(!r1.progress.done);
+        assert_eq!(r1.promoted_disks, 1);
+        assert_eq!(r1.active_disks, 1);
+        let snaps = core.clear_disk_snapshots().unwrap();
+        assert!(snaps[0].promoted && !snaps[0].failed);
+        assert!(!snaps[1].promoted && snaps[1].cursor_bytes == 4096);
+
+        let r2 = block_on(core.clear_step(4096)).unwrap();
+        assert!(r2.progress.done);
+        assert_eq!(r2.promoted_disks, 2);
+        assert_eq!(r2.failed_disks, 0);
+        assert!(d2.data.borrow().iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn clear_payload_wave_and_eof_flush_handle_transient_and_fatal_errors() {
+        let region = 8192u64;
+        let len = 8192u64;
+        let eagain = DevError::Io {
+            errno: 11,
+            transient: true,
+        };
+        let eio = DevError::Io {
+            errno: 5,
+            transient: false,
+        };
+
+        // 1. Transient write error in step_clear_payload_wave keeps target
+        //    Clearing and preserves sibling progress, then transient EOF flush
+        //    error in flush_finished_clearing_payloads stays retryable.
+        let d1 = MemDev::with_align(len as usize, 4096);
+        let d2 = MemDev::with_align(len as usize, 4096);
+        d1.data.borrow_mut().fill(0x5A);
+        d2.data.borrow_mut().fill(0xA5);
+        let core = ArrayCore::new(
+            ArrayLayout::new(region, 3, 1).unwrap(),
+            DEFAULT_IO_ALIGN,
+            vec![
+                DataMemberInit::Healthy {
+                    slot: DataSlot::new(0).unwrap(),
+                    dev: MemDev::with_align(len as usize, 4096),
+                },
+                DataMemberInit::Clearing {
+                    slot: DataSlot::new(1).unwrap(),
+                    dev: d1.clone(),
+                },
+                DataMemberInit::Clearing {
+                    slot: DataSlot::new(2).unwrap(),
+                    dev: d2.clone(),
+                },
+            ],
+            vec![ParityMemberInit::Healthy {
+                kind: ParityKind::P,
+                dev: MemDev::with_align(len as usize, 4096),
+                intent: make_intent(region, len),
+            }],
+        )
+        .unwrap();
+
+        core.start_clear_at_cursor(&[
+            ClearTargetInit {
+                data_idx: 1,
+                phase: ClearPhase::Payload,
+                cursor_bytes: 0,
+            },
+            ClearTargetInit {
+                data_idx: 2,
+                phase: ClearPhase::Payload,
+                cursor_bytes: 0,
+            },
+        ])
+        .unwrap();
+
+        d1.set_fail_write(Some(eagain));
+        let err = block_on(core.clear_step(4096)).unwrap_err();
+        assert!(matches!(err, ArrayError::Dev(e) if e == eagain));
+        assert_eq!(core.data[1].health(), DiskHealth::Clearing);
+        assert!(core.clear.is_active());
+        let snaps = core.clear_disk_snapshots().unwrap();
+        assert_eq!(snaps[0].cursor_bytes, 0);
+        assert_eq!(snaps[1].cursor_bytes, 4096);
+
+        // Clear write error, inject transient flush error on d2 reaching EOF.
+        d1.set_fail_write(None);
+        d2.set_fail_flush(Some(eagain));
+        let err = block_on(core.clear_step(4096)).unwrap_err();
+        assert!(matches!(err, ArrayError::Dev(e) if e == eagain));
+        assert_eq!(core.data[2].health(), DiskHealth::Clearing);
+        assert!(core.clear.is_active());
+        let snaps = core.clear_disk_snapshots().unwrap();
+        assert_eq!(snaps[0].cursor_bytes, 4096);
+        assert_eq!(snaps[1].cursor_bytes, len);
+
+        // Clear transient flush error: d2 flushes & promotes at EOF, then d1 finishes.
+        d2.set_fail_flush(None);
+        let r_edge = block_on(core.clear_step(0)).unwrap();
+        assert!(!r_edge.progress.done);
+        assert_eq!(r_edge.promoted_disks, 1);
+        assert_eq!(core.data[2].health(), DiskHealth::Healthy);
+        let r_done = block_on(core.clear_step(4096)).unwrap();
+        assert!(r_done.progress.done);
+        assert_eq!(r_done.promoted_disks, 2);
+        assert!(d1.data.borrow().iter().all(|&b| b == 0));
+        assert!(d2.data.borrow().iter().all(|&b| b == 0));
+
+        // 2. Fatal EOF flush error on sole target aborts clear slot and preserves EIO.
+        let bad = MemDev::with_align(len as usize, 4096);
+        bad.set_fail_flush(Some(eio));
+        let core_sole = ArrayCore::new(
+            ArrayLayout::new(region, 2, 1).unwrap(),
+            DEFAULT_IO_ALIGN,
+            vec![
+                DataMemberInit::Healthy {
+                    slot: DataSlot::new(0).unwrap(),
+                    dev: MemDev::with_align(len as usize, 4096),
+                },
+                DataMemberInit::Clearing {
+                    slot: DataSlot::new(1).unwrap(),
+                    dev: bad,
+                },
+            ],
+            vec![ParityMemberInit::Healthy {
+                kind: ParityKind::P,
+                dev: MemDev::with_align(len as usize, 4096),
+                intent: make_intent(region, len),
+            }],
+        )
+        .unwrap();
+        core_sole
+            .start_clear_at_cursor(&[ClearTargetInit {
+                data_idx: 1,
+                phase: ClearPhase::Payload,
+                cursor_bytes: len,
+            }])
+            .unwrap();
+        let err = block_on(core_sole.clear_step(0)).unwrap_err();
+        assert!(matches!(err, ArrayError::Dev(e) if e == eio));
+        assert_eq!(core_sole.data[1].health(), DiskHealth::ClearingFailed);
+        assert!(!core_sole.clear.is_active());
+
+        // 3. Fatal EOF flush error on 1 of 2 targets isolates the failing disk
+        //    to ClearingFailed while the healthy sibling promotes to Healthy.
+        let bad2 = MemDev::with_align(len as usize, 4096);
+        let good2 = MemDev::with_align(len as usize, 4096);
+        bad2.set_fail_flush(Some(eio));
+        let core_pair = ArrayCore::new(
+            ArrayLayout::new(region, 3, 1).unwrap(),
+            DEFAULT_IO_ALIGN,
+            vec![
+                DataMemberInit::Healthy {
+                    slot: DataSlot::new(0).unwrap(),
+                    dev: MemDev::with_align(len as usize, 4096),
+                },
+                DataMemberInit::Clearing {
+                    slot: DataSlot::new(1).unwrap(),
+                    dev: bad2,
+                },
+                DataMemberInit::Clearing {
+                    slot: DataSlot::new(2).unwrap(),
+                    dev: good2,
+                },
+            ],
+            vec![ParityMemberInit::Healthy {
+                kind: ParityKind::P,
+                dev: MemDev::with_align(len as usize, 4096),
+                intent: make_intent(region, len),
+            }],
+        )
+        .unwrap();
+        core_pair
+            .start_clear_at_cursor(&[
+                ClearTargetInit {
+                    data_idx: 1,
+                    phase: ClearPhase::Payload,
+                    cursor_bytes: len,
+                },
+                ClearTargetInit {
+                    data_idx: 2,
+                    phase: ClearPhase::Payload,
+                    cursor_bytes: len,
+                },
+            ])
+            .unwrap();
+        let rep = block_on(core_pair.clear_step(0)).unwrap();
+        assert!(rep.progress.done);
+        assert_eq!(rep.promoted_disks, 1);
+        assert_eq!(rep.failed_disks, 1);
+        assert_eq!(core_pair.data[1].health(), DiskHealth::ClearingFailed);
+        assert_eq!(core_pair.data[2].health(), DiskHealth::Healthy);
+        assert!(!core_pair.clear.is_active());
+    }
+
+    #[test]
+    fn flush_clearing_disks_marks_fatally_failed_target_and_drops_handle() {
+        let region = 8192u64;
+        let len = 8192u64;
+        let eio = DevError::Io {
+            errno: 5,
+            transient: false,
+        };
+
+        let d1_raw = MemDev::with_align(len as usize, 4096);
+        let tok1 = Rc::new(());
+        let d1_tok = TokenDev::new(d1_raw.clone(), Rc::clone(&tok1));
+        let d2_raw = MemDev::with_align(len as usize, 4096);
+
+        let p0_int = {
+            let params = IntentParams::new([0x33; 16], [0x44; 16], region, 1);
+            let dev = TokenDev::new(
+                MemDev::new(params.device_len_required() as usize),
+                Rc::new(()),
+            );
+            block_on(IntentLog::create(dev, params)).unwrap()
+        };
+
+        let core = ArrayCore::new(
+            ArrayLayout::new(region, 3, 1).unwrap(),
+            DEFAULT_IO_ALIGN,
+            vec![
+                DataMemberInit::Healthy {
+                    slot: DataSlot::new(0).unwrap(),
+                    dev: TokenDev::new(MemDev::with_align(len as usize, 4096), Rc::new(())),
+                },
+                DataMemberInit::Clearing {
+                    slot: DataSlot::new(1).unwrap(),
+                    dev: d1_tok,
+                },
+                DataMemberInit::Clearing {
+                    slot: DataSlot::new(2).unwrap(),
+                    dev: TokenDev::new(d2_raw, Rc::new(())),
+                },
+            ],
+            vec![ParityMemberInit::Healthy {
+                kind: ParityKind::P,
+                dev: TokenDev::new(MemDev::with_align(len as usize, 4096), Rc::new(())),
+                intent: p0_int,
+            }],
+        )
+        .unwrap();
+
+        core.start_clear_at_cursor(&[
+            ClearTargetInit {
+                data_idx: 1,
+                phase: ClearPhase::Payload,
+                cursor_bytes: 0,
+            },
+            ClearTargetInit {
+                data_idx: 2,
+                phase: ClearPhase::Payload,
+                cursor_bytes: 0,
+            },
+        ])
+        .unwrap();
+
+        d1_raw.set_fail_flush(Some(eio));
+        assert_eq!(Rc::strong_count(&tok1), 2);
+        let results = block_on(core.flush_clearing_disks());
+        assert_eq!(results, vec![(1, Err(eio)), (2, Ok(()))]);
+        assert_eq!(core.data[1].health(), DiskHealth::ClearingFailed);
+        assert_eq!(
+            Rc::strong_count(&tok1),
+            1,
+            "fatal flush_clearing_disks must drop failing target handle immediately"
+        );
+        let snaps = core.clear_disk_snapshots().unwrap();
+        assert!(snaps[0].failed && !snaps[0].promoted);
+        assert!(!snaps[1].failed && !snaps[1].promoted);
+        let rep = core.clear_report().unwrap();
+        assert_eq!(rep.failed_disks, 1);
+        assert_eq!(rep.active_disks, 1);
+
+        // Surviving clearing disk d2 finishes and promotes cleanly.
+        let done = block_on(core.clear_step(len)).unwrap();
+        assert!(done.progress.done);
+        assert_eq!(done.promoted_disks, 1);
+        assert_eq!(done.failed_disks, 1);
+        assert_eq!(core.data[2].health(), DiskHealth::Healthy);
+    }
 }

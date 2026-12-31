@@ -256,4 +256,29 @@ mod tests {
         // Empty set -> zero.
         assert_eq!(l.required_parity_len_aligned([], 4096), 0);
     }
+
+    #[test]
+    fn layout_error_display_messages_are_non_empty_and_distinct() {
+        let cases = [
+            (
+                LayoutError::RegionNotPowerOfTwo,
+                "region size must be a power of two",
+            ),
+            (
+                LayoutError::RegionTooSmall,
+                "region size must be at least BLOCK_ALIGN",
+            ),
+            (
+                LayoutError::NoDataDisks,
+                "array must have at least one data disk",
+            ),
+            (
+                LayoutError::NoParityDisks,
+                "array must have at least one parity disk",
+            ),
+        ];
+        for (err, expected) in cases {
+            assert_eq!(err.to_string(), expected);
+        }
+    }
 }

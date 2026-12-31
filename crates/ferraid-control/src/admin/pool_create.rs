@@ -1852,4 +1852,134 @@ mod tests {
             plan.impacts
         );
     }
+
+    #[test]
+    fn usable_bytes_rejects_sub_io_align_capacity_for_zero_touch_and_gpt_layouts() {
+        let dir = tempdir();
+
+        // ZeroTouch parity capacity smaller than io_align rounds down to 0 and fails.
+        let err_zt_parity = zero_touch_usable_bytes(4096, MemberRole::Parity, 65536).unwrap_err();
+        assert!(
+            format!("{err_zt_parity:#}").contains("smaller than pool io_align"),
+            "unexpected zero_touch parity error: {err_zt_parity:#}"
+        );
+        // ZeroTouch zero-byte data capacity fails.
+        let err_zt_data = zero_touch_usable_bytes(0, MemberRole::Data, 4096).unwrap_err();
+        assert!(
+            format!("{err_zt_data:#}").contains("smaller than pool io_align"),
+            "unexpected zero_touch data error: {err_zt_data:#}"
+        );
+
+        // GptFormat parity usable_bytes (1 MiB on a 4 MiB disk) smaller than io_align (2 MiB) fails.
+        let disk = dir.path().join("small_gpt.img");
+        make_disk(&disk, 4 << 20);
+        let inspect = open_inspect_backing(&disk).unwrap();
+        let gpt_plan = plan_gpt_member(
+            &disk,
+            inspect.as_backing_ref(),
+            MemberRole::Parity,
+            true,
+            "tinyalign",
+        )
+        .unwrap();
+        assert_eq!(gpt_plan.usable_bytes, 1 << 20);
+        let layout = PlannedMemberLayout::GptFormat(gpt_plan);
+        let err_gpt = layout
+            .usable_bytes_aligned(MemberRole::Parity, 2 << 20)
+            .unwrap_err();
+        assert!(
+            format!("{err_gpt:#}").contains("smaller than pool io_align"),
+            "unexpected gpt layout usable_bytes error: {err_gpt:#}"
+        );
+    }
+
+    #[test]
+    fn create_preview_rejects_unplanned_adopt_targets_and_invalid_io_align() {
+        let dir = tempdir();
+        let pools_dir = dir.path().join("pools");
+        let blank_d0 = dir.path().join("blank_d0.img");
+        let mbr_d0 = dir.path().join("mbr_d0.img");
+        let p0 = dir.path().join("p0.img");
+        for p in [&blank_d0, &mbr_d0, &p0] {
+            make_disk(p, DISK_LEN);
+        }
+        {
+            let f = OpenOptions::new().write(true).open(&mbr_d0).unwrap();
+            f.write_all_at(&[0x55, 0xAA], 510).unwrap();
+            f.sync_data().unwrap();
+        }
+
+        // 1. Explicit `--keep-existing-data` preview on an unadoptable disk
+        //    (legacy MBR or existing Ferraid member) fails policy assessment,
+        //    skips layout planning (`None`), and fails fast via
+        //    `reject_unplanned_outcomes`.
+        let existing_d0 = dir.path().join("existing_d0.img");
+        let existing_p0 = dir.path().join("existing_p0.img");
+        make_disk(&existing_d0, DISK_LEN);
+        make_disk(&existing_p0, DISK_LEN);
+        format_pool_with_options(
+            "existingpool",
+            std::slice::from_ref(&existing_d0),
+            std::slice::from_ref(&existing_p0),
+            REGION,
+            &CreateOptions {
+                host_config_dir: Some(dir.path().join("other_pools")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let adopt_opts = CreateOptions {
+            config_placement: ConfigPlacement::OnDisk,
+            data_init: DataInitMode::Adopt,
+            host_config_dir: Some(pools_dir.clone()),
+            ..Default::default()
+        };
+        for target_d0 in [&mbr_d0, &existing_d0] {
+            let err = CreatePoolOp {
+                name: "badadopt",
+                data: std::slice::from_ref(target_d0),
+                parity: std::slice::from_ref(&p0),
+                region_size: REGION,
+                opts: &adopt_opts,
+            }
+            .preview()
+            .expect_err("adopt preview on unadoptable disk must fail fast");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("pre-flight check failed for data disk data-0"),
+                "expected reject_unplanned_outcomes context, got: {msg}"
+            );
+        }
+
+        // 2. Invalid io_align values: non-power-of-two, above MAX_IO_ALIGN,
+        //    larger than region_size, and overflowing u32.
+        let invalid_cases = [
+            (REGION, 3072u64, "non-power-of-two"),
+            (REGION, u64::from(MAX_IO_ALIGN) * 2, "above MAX_IO_ALIGN"),
+            (4096u64, 8192u64, "exceeds region_size"),
+            (REGION, u64::from(u32::MAX) + 1, "exceeds u32::MAX"),
+        ];
+        for (region_size, io_align, label) in invalid_cases {
+            let opts = CreateOptions {
+                host_config_dir: Some(pools_dir.clone()),
+                io_align,
+                ..Default::default()
+            };
+            let err = CreatePoolOp {
+                name: "badalign",
+                data: std::slice::from_ref(&blank_d0),
+                parity: std::slice::from_ref(&p0),
+                region_size,
+                opts: &opts,
+            }
+            .preview()
+            .unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("effective io_align") && msg.contains("must be a power of two"),
+                "case {label} (region={region_size}, io_align={io_align}) gave unexpected error: {msg}"
+            );
+        }
+    }
 }

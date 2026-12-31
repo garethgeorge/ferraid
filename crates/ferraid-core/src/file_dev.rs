@@ -60,10 +60,14 @@ pub fn flock_exclusive_nonblocking_udev_tolerant(file: &File) -> io::Result<()> 
         .map(|m| m.file_type().is_block_device())
         .unwrap_or(false);
     let ex_retry_timeout = is_block.then_some(UDEV_SYNTH_LOCK_EX_TIMEOUT);
-    flock_exclusive_inner(file.as_raw_fd(), ex_retry_timeout)
+    flock_exclusive_inner(file.as_raw_fd(), ex_retry_timeout, UDEV_FLOCK_TIMEOUT)
 }
 
-fn flock_exclusive_inner(fd: RawFd, ex_retry_timeout: Option<Duration>) -> io::Result<()> {
+fn flock_exclusive_inner(
+    fd: RawFd,
+    ex_retry_timeout: Option<Duration>,
+    sh_retry_timeout: Duration,
+) -> io::Result<()> {
     // LOCK_SH = 1, LOCK_EX = 2, LOCK_NB = 4, LOCK_UN = 8 on both Linux and macOS/BSD.
     const LOCK_SH: c_int = 1;
     const LOCK_EX: c_int = 2;
@@ -80,7 +84,7 @@ fn flock_exclusive_inner(fd: RawFd, ex_retry_timeout: Option<Duration>) -> io::R
                     Ok(()) => {
                         let _ = flock_retry_eintr(fd, LOCK_UN);
                         let now = Instant::now();
-                        let dl = *sh_deadline.get_or_insert_with(|| now + UDEV_FLOCK_TIMEOUT);
+                        let dl = *sh_deadline.get_or_insert_with(|| now + sh_retry_timeout);
                         if now >= dl {
                             return Err(e);
                         }
@@ -551,7 +555,12 @@ mod tests {
             .open(&path)
             .unwrap();
         let t0 = Instant::now();
-        flock_exclusive_inner(contender.as_raw_fd(), Some(Duration::from_secs(1))).unwrap();
+        flock_exclusive_inner(
+            contender.as_raw_fd(),
+            Some(Duration::from_secs(1)),
+            UDEV_FLOCK_TIMEOUT,
+        )
+        .unwrap();
         let elapsed = t0.elapsed();
         releaser.join().unwrap();
 
@@ -583,8 +592,12 @@ mod tests {
             .open(&path)
             .unwrap();
         let t0 = Instant::now();
-        let err = flock_exclusive_inner(contender.as_raw_fd(), Some(Duration::from_millis(80)))
-            .unwrap_err();
+        let err = flock_exclusive_inner(
+            contender.as_raw_fd(),
+            Some(Duration::from_millis(80)),
+            UDEV_FLOCK_TIMEOUT,
+        )
+        .unwrap_err();
         let elapsed = t0.elapsed();
         assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
         assert!(
@@ -744,5 +757,47 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn flock_exclusive_inner_times_out_on_persistent_lock_sh() {
+        const LOCK_SH: c_int = 1;
+        const LOCK_NB: c_int = 4;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("persistent_sh.bin");
+        let holder = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .unwrap();
+        flock_retry_eintr(holder.as_raw_fd(), LOCK_SH | LOCK_NB).unwrap();
+
+        let contender = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let t0 = Instant::now();
+        let err = flock_exclusive_inner(contender.as_raw_fd(), None, Duration::from_millis(40))
+            .unwrap_err();
+        let elapsed = t0.elapsed();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert!(
+            elapsed >= Duration::from_millis(35) && elapsed < Duration::from_millis(500),
+            "expected LOCK_SH timeout near 40 ms, got {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn open_rejects_non_regular_non_block_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_err = FileDev::open(dir.path(), false).err().unwrap();
+        assert_eq!(dir_err.kind(), io::ErrorKind::InvalidInput);
+
+        let dev_null_err = FileDev::open(Path::new("/dev/null"), false).err().unwrap();
+        assert_eq!(dev_null_err.kind(), io::ErrorKind::InvalidInput);
     }
 }

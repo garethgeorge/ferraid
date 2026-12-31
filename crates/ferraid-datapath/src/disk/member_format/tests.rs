@@ -1261,6 +1261,350 @@ fn partition_spare_refuses_config_even_on_self_replace() {
     assert!(msg.contains("--host-only-config"), "unexpected: {msg}");
 }
 
+#[test]
+fn prepare_spare_disk_rejects_parity_type_guid_for_data_role_and_reuses_for_parity() {
+    use crate::disk::gpt::{
+        FERRAID_PARITY_TYPE_GUID_BYTES, GptPartition, LINUX_FILESYSTEM_TYPE_GUID_BYTES,
+        gpt_bytes_to_guid,
+    };
+
+    let dev_len = 16u64 << 20;
+    let lbs = 512u64;
+    let disk = temp_disk(dev_len);
+
+    let parity_raw = generate_gpt_uuid().unwrap();
+    let meta_raw = generate_gpt_uuid().unwrap();
+    let intent_raw = generate_gpt_uuid().unwrap();
+    let parity_pu = PayloadPartUuid::from_guid(gpt_bytes_to_guid(&parity_raw)).unwrap();
+    let meta_pu = PayloadPartUuid::from_guid(gpt_bytes_to_guid(&meta_raw)).unwrap();
+    let intent_pu = PayloadPartUuid::from_guid(gpt_bytes_to_guid(&intent_raw)).unwrap();
+
+    let specs = vec![
+        GptPartition {
+            part_num: 1,
+            type_guid: FERRAID_PARITY_TYPE_GUID_BYTES,
+            part_uuid: parity_raw,
+            first_lba: (1 << 20) / lbs,
+            last_lba: (9 << 20) / lbs - 1,
+            attributes: 0,
+            name: "ferraid-parity".into(),
+        },
+        GptPartition {
+            part_num: 2,
+            type_guid: FERRAID_META_TYPE_GUID_BYTES,
+            part_uuid: meta_raw,
+            first_lba: (9 << 20) / lbs,
+            last_lba: (10 << 20) / lbs - 1,
+            attributes: 0,
+            name: "ferraid-meta".into(),
+        },
+        GptPartition {
+            part_num: 3,
+            type_guid: FERRAID_INTENT_TYPE_GUID_BYTES,
+            part_uuid: intent_raw,
+            first_lba: (10 << 20) / lbs,
+            last_lba: (11 << 20) / lbs - 1,
+            attributes: 0,
+            name: "ferraid-intent".into(),
+        },
+    ];
+    write_gpt_layout(
+        disk.as_file(),
+        dev_len,
+        lbs,
+        generate_gpt_uuid().unwrap(),
+        &specs,
+    )
+    .unwrap();
+
+    let target = VerifiedTarget::for_existing_member(
+        disk.path().to_path_buf(),
+        open_exclusive_backing::<ReadWrite>(disk.path()).unwrap(),
+    )
+    .unwrap();
+
+    // 1. Parity role reuses its FERRAID_PARITY_TYPE_GUID partition cleanly on resume.
+    let parity_resume = SparePrepSpec {
+        role: MemberRole::Parity,
+        required_len: 8 << 20,
+        has_config: false,
+        self_replace: false,
+        resuming: true,
+        expected_payload_uuid: Some(parity_pu),
+        expected_meta_uuid: None,
+        array_name: "roleguard".into(),
+    };
+    match prepare_spare_disk(&target, &parity_resume).unwrap() {
+        PreparedSpareLayout::WholeDisk {
+            reused_existing,
+            part_uuid,
+            ..
+        } => {
+            assert!(reused_existing);
+            assert_eq!(part_uuid, parity_pu);
+        }
+        PreparedSpareLayout::PartitionNode { .. } => panic!("expected WholeDisk"),
+    }
+
+    // 2. Data role MUST reject reusing a FERRAID_PARITY_TYPE_GUID partition on resume.
+    let data_resume = SparePrepSpec {
+        role: MemberRole::Data,
+        ..parity_resume.clone()
+    };
+    let err = prepare_spare_disk(&target, &data_resume)
+        .err()
+        .expect("data role must reject FERRAID_PARITY_TYPE_GUID payload on resume");
+    assert!(
+        format!("{err:#}").contains("refusing to reformat mid-rebuild"),
+        "unexpected error: {err:#}"
+    );
+
+    // 3. Both roles reject FERRAID_META_TYPE_GUID and FERRAID_INTENT_TYPE_GUID as payload.
+    for role in [MemberRole::Data, MemberRole::Parity] {
+        for bad_pu in [meta_pu, intent_pu] {
+            let bad_spec = SparePrepSpec {
+                role,
+                required_len: 512 << 10,
+                has_config: false,
+                self_replace: false,
+                resuming: true,
+                expected_payload_uuid: Some(bad_pu),
+                expected_meta_uuid: None,
+                array_name: "roleguard".into(),
+            };
+            assert!(
+                prepare_spare_disk(&target, &bad_spec).is_err(),
+                "{role:?} must reject meta/intent partition as payload"
+            );
+        }
+    }
+
+    // 4. Data self_replace does NOT reuse FERRAID_PARITY_TYPE_GUID; it reformats as Linux FS.
+    let data_self_replace = SparePrepSpec {
+        role: MemberRole::Data,
+        self_replace: true,
+        resuming: false,
+        ..parity_resume
+    };
+    match prepare_spare_disk(&target, &data_self_replace).unwrap() {
+        PreparedSpareLayout::WholeDisk {
+            reused_existing,
+            part_uuid,
+            ..
+        } => {
+            assert!(!reused_existing);
+            assert_ne!(part_uuid, parity_pu);
+            let tbl = try_read_gpt_any_lbs(
+                target.backing().as_file(),
+                target.backing().len_bytes(),
+                lbs,
+                false,
+            )
+            .unwrap();
+            let entry = tbl.find_by_part_uuid(part_uuid).unwrap();
+            assert_eq!(entry.type_guid, LINUX_FILESYSTEM_TYPE_GUID_BYTES);
+        }
+        PreparedSpareLayout::PartitionNode { .. } => panic!("expected WholeDisk"),
+    }
+}
+
+#[test]
+fn wipe_member_slices_raw_container_preserves_foreign_pool_and_respects_disallowed_intent() {
+    let raw = temp_disk(2 << 20);
+    let pool_a = PoolGuid::try_from(generate_guid().unwrap()).unwrap();
+    let pool_b = PoolGuid::try_from(generate_guid().unwrap()).unwrap();
+    let p_uuid = [0xC3u8; 16];
+    let iparams = intent_params(*pool_a.as_bytes(), p_uuid, REGION, 32 * REGION);
+
+    let backing = open_exclusive_backing::<ReadWrite>(raw.path()).unwrap();
+    let fdev = backing.clone_file_dev().unwrap();
+    let lbs = u64::from(backing.logical_bs());
+    smol::block_on(format_parity_intent(fdev.clone(), &iparams)).unwrap();
+
+    // 1. Disallowed unowned headers (`allow_unowned_pool_headers = false`) leaves raw intent intact.
+    let disallowed = WipeScope {
+        array_guid: pool_a.as_guid(),
+        target_part_uuids: BTreeSet::new(),
+        keep_part_uuids: BTreeSet::new(),
+        allow_unowned_pool_headers: false,
+    };
+    assert!(!wipe_member_slices_locked(&backing, &disallowed).unwrap());
+    assert!(
+        probe_sealed_config_or_intent(backing.as_file(), lbs, &fdev, 0, 2 << 20)
+            .unwrap()
+            .is_some()
+    );
+
+    // 2. Foreign pool GUID with `allow_unowned_pool_headers = true` leaves pool_a intent intact.
+    let foreign = WipeScope {
+        array_guid: pool_b.as_guid(),
+        target_part_uuids: BTreeSet::new(),
+        keep_part_uuids: BTreeSet::new(),
+        allow_unowned_pool_headers: true,
+    };
+    assert!(!wipe_member_slices_locked(&backing, &foreign).unwrap());
+    assert!(
+        probe_sealed_config_or_intent(backing.as_file(), lbs, &fdev, 0, 2 << 20)
+            .unwrap()
+            .is_some()
+    );
+
+    // 3. Matching pool_a with `allow_unowned_pool_headers = true` wipes raw intent container.
+    let allowed = WipeScope {
+        allow_unowned_pool_headers: true,
+        ..disallowed
+    };
+    assert!(wipe_member_slices_locked(&backing, &allowed).unwrap());
+    assert!(
+        probe_sealed_config_or_intent(backing.as_file(), lbs, &fdev, 0, 2 << 20)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn open_parity_intent_filters_region_count_mismatch_and_propagates_io_error() {
+    use ferraid_core::blockdev::DevError;
+    use ferraid_core::intent::IntentError;
+
+    let uuid = [0x5Au8; 16];
+    let p_uuid = [0xB1u8; 16];
+    let iparams = intent_params(uuid, p_uuid, REGION, 64 * REGION);
+    let disk = temp_disk(iparams.device_len_required());
+    let dev = FileDev::open(disk.path(), true).unwrap();
+    smol::block_on(format_parity_intent(dev.clone(), &iparams)).unwrap();
+
+    // Same region_size, different region_count (parity_cover doubled) -> Ok(None).
+    let larger_cover = intent_params(uuid, p_uuid, REGION, 128 * REGION);
+    let got = smol::block_on(open_parity_intent(dev, uuid, Some(&larger_cover))).unwrap();
+    assert!(got.is_none(), "region_count mismatch must filter to None");
+
+    // Non-NoValidHeader error from IntentLog::open (O_WRONLY FileDev yields EBADF
+    // on pread -> IntentError::Dev) must propagate as Err with "open intent log" context.
+    let wronly = std::fs::OpenOptions::new()
+        .write(true)
+        .open(disk.path())
+        .unwrap();
+    let wronly_dev = FileDev::from_file(wronly).unwrap();
+    let err = smol::block_on(open_parity_intent(wronly_dev, uuid, Some(&iparams)))
+        .err()
+        .expect("unreadable intent window must propagate IntentError::Dev");
+    assert!(
+        format!("{err:#}").contains("open intent log"),
+        "expected context message, got: {err:#}"
+    );
+    assert!(
+        matches!(
+            err.downcast_ref::<IntentError>(),
+            Some(IntentError::Dev(DevError::Io {
+                errno: libc::EBADF,
+                ..
+            }))
+        ),
+        "expected IntentError::Dev(EBADF) in error chain, got: {err:#}"
+    );
+}
+
+#[test]
+fn kernel_partition_leaf_validation_helpers_enforce_size_gpt_type_and_resume_uuid() {
+    use crate::disk::device::KernelPartitionIdentity;
+    use crate::disk::gpt::{
+        FERRAID_INTENT_TYPE_GUID, FERRAID_META_TYPE_GUID, LINUX_FILESYSTEM_TYPE_GUID,
+    };
+
+    let path = std::path::Path::new("/dev/loop0p1");
+    let pu = PartUuid::try_from(generate_guid().unwrap()).unwrap();
+    let other_pu = PayloadPartUuid::try_from(generate_guid().unwrap()).unwrap();
+    let mk_id = |ty: &str| KernelPartitionIdentity {
+        part_uuid: pu,
+        gpt_type_guid: ty.into(),
+        disk_guid: generate_guid().unwrap().to_string(),
+        len_bytes: 8 << 20,
+    };
+
+    // 1. Undersized partition (< 4096 B) rejected.
+    let err = super::gpt_member::validate_kernel_partition_leaf(
+        path,
+        2048,
+        Some(&mk_id(LINUX_FILESYSTEM_TYPE_GUID)),
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("smaller than"), "got: {err:#}");
+
+    // 2. Missing verified GPT parent entry (MBR / stale table) rejected.
+    let err = super::gpt_member::validate_kernel_partition_leaf(path, 8 << 20, None).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("no verified GPT parent"),
+        "got: {err:#}"
+    );
+
+    // 3. Disallowed Ferraid meta/intent GPT types rejected.
+    for bad_ty in [FERRAID_META_TYPE_GUID, FERRAID_INTENT_TYPE_GUID] {
+        let err =
+            super::gpt_member::validate_kernel_partition_leaf(path, 8 << 20, Some(&mk_id(bad_ty)))
+                .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("cannot be used as a payload partition"),
+            "got: {err:#}"
+        );
+    }
+
+    // 4. Valid Linux filesystem partition aligns usable_bytes down to 4096 B.
+    let probed = super::gpt_member::validate_kernel_partition_leaf(
+        path,
+        (8 << 20) + 512,
+        Some(&mk_id(LINUX_FILESYSTEM_TYPE_GUID)),
+    )
+    .unwrap();
+    assert_eq!(probed.usable_bytes, 8 << 20);
+    assert_eq!(probed.payload_len, (8 << 20) + 512);
+    assert_eq!(probed.part_uuid.as_guid(), pu.as_guid());
+
+    // 5. `validate_partition_spare_probed`: resume UUID mismatch rejected.
+    let base_spec = SparePrepSpec {
+        role: MemberRole::Data,
+        required_len: 8 << 20,
+        has_config: false,
+        self_replace: false,
+        resuming: true,
+        expected_payload_uuid: Some(other_pu),
+        expected_meta_uuid: None,
+        array_name: "leafpool".into(),
+    };
+    let err = super::spare::validate_partition_spare_probed(path, &probed, &base_spec)
+        .err()
+        .expect("mismatched resumed partition UUID must fail");
+    assert!(format!("{err:#}").contains("!= expected"), "got: {err:#}");
+
+    // 6. Undersized partition relative to `required_len` rejected.
+    let small_spec = SparePrepSpec {
+        expected_payload_uuid: Some(probed.part_uuid),
+        required_len: 16 << 20,
+        ..base_spec.clone()
+    };
+    let err = super::spare::validate_partition_spare_probed(path, &probed, &small_spec)
+        .err()
+        .expect("partition smaller than required_len must fail");
+    assert!(format!("{err:#}").contains("too small"), "got: {err:#}");
+
+    // 7. Matching UUID and sufficient size returns PartitionNode.
+    let ok_spec = SparePrepSpec {
+        expected_payload_uuid: Some(probed.part_uuid),
+        required_len: 8 << 20,
+        ..base_spec
+    };
+    match super::spare::validate_partition_spare_probed(path, &probed, &ok_spec).unwrap() {
+        PreparedSpareLayout::PartitionNode {
+            part_uuid,
+            payload_len,
+        } => {
+            assert_eq!(part_uuid, probed.part_uuid);
+            assert_eq!(payload_len, 8 << 20);
+        }
+        PreparedSpareLayout::WholeDisk { .. } => panic!("expected PartitionNode"),
+    }
+}
+
 // ---- Deterministic ChaCha8Rng adopt & prepare_spare_disk fuzzer ----------
 
 const MEMBER_FUZZ_DEFAULT_SEED: u64 = 0x6D65_6D66_F022_2026;

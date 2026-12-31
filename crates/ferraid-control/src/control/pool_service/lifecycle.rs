@@ -1095,6 +1095,20 @@ pub fn cmd_up_with_outcome<F>(cfg: PoolServiceConfig, on_starting: F) -> Result<
 where
     F: FnOnce(&str, &str),
 {
+    cmd_up_with_outcome_and_runner(cfg, on_starting, |unit| {
+        Ok(Command::new("systemctl").args(["start", unit]).status()?)
+    })
+}
+
+pub(super) fn cmd_up_with_outcome_and_runner<F, R>(
+    cfg: PoolServiceConfig,
+    on_starting: F,
+    run_systemctl: R,
+) -> Result<UpOutcome>
+where
+    F: FnOnce(&str, &str),
+    R: FnOnce(&str) -> Result<std::process::ExitStatus>,
+{
     let run_dir = resolve_run_dir(cfg.run_dir.as_deref());
 
     // Fast-path already running/unreachable local pools without scanning
@@ -1181,12 +1195,9 @@ where
 
     let unit = format!("ferraid@{}.service", target.pool_guid.to_hex());
     on_starting(&unit, &target.pool_name);
-    let status = Command::new("systemctl")
-        .args(["start", &unit])
-        .status()
-        .with_context(|| {
-            format!("invoke `systemctl start {unit}` (use --foreground without systemd)")
-        })?;
+    let status = run_systemctl(&unit).with_context(|| {
+        format!("invoke `systemctl start {unit}` (use --foreground without systemd)")
+    })?;
     if !status.success() {
         let pool_guid = PoolGuid::try_from(target.pool_guid)
             .context("pool GUID must be non-zero for systemd start error")?;
