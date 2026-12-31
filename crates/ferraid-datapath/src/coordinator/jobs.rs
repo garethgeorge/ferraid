@@ -155,8 +155,9 @@ impl Drop for GuestIoGuard {
     }
 }
 
-/// Guest-activity-aware pacer passed into [`drive_step_job_with_hook`] for
-/// `rebuild`, `scrub`, and `verify`.
+/// Guest-activity-aware pacer passed into [`drive_step_job`] and
+/// [`drive_checkpointed_steps`] for `rebuild`, `sync_parity`, `clear`,
+/// `scrub`, and `verify`.
 pub(crate) struct JobPacer {
     activity: Rc<GuestIoActivity>,
     doorbell: Option<Arc<EventfdDoorbell>>,
@@ -1093,27 +1094,25 @@ pub(crate) enum StepJobOutcome<R> {
     Failed(Option<R>, ArrayError),
 }
 
-/// Generic cooperative async driver for pauseable/cancellable background jobs
-/// (`Scrub`, `Verify`, `Rebuild`), with optional guest-activity-aware pacing
-/// and an async `after_step` hook invoked after each non-terminal step (e.g.
-/// rebuild checkpointing).
-///
-/// Checks pause, cancel, and shutdown strictly between `step_fn` batches (never
-/// holding stripe locks while parked) and publishes snapshots on every step.
+/// Shared cooperative step loop backing [`drive_step_job`] and
+/// [`drive_checkpointed_steps`]. Checks pause/test-gate/cancel/preempt/shutdown
+/// strictly between batches and derives `(done, cursor)` from the published
+/// [`LiveJobSnapshot::progress`].
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn drive_step_job_with_hook<R, StepFut, HookFut>(
+async fn drive_step_loop<R, PreFut, StepFut, PostFut>(
     job: &BackgroundJob,
     shutdown: &Cell<bool>,
     pacer: Option<&JobPacer>,
+    mut pre_step: impl FnMut() -> PreFut,
     mut step_fn: impl FnMut(u64) -> StepFut,
     mut cancel_fn: impl FnMut() -> Option<R>,
     mut to_snapshot: impl FnMut(&R) -> LiveJobSnapshot,
-    mut is_done: impl FnMut(&R) -> bool,
-    mut after_step: impl FnMut(&R) -> HookFut,
+    mut post_step: impl FnMut(u64) -> PostFut,
 ) -> StepJobOutcome<R>
 where
+    PreFut: Future<Output = ()>,
     StepFut: Future<Output = Result<R, ArrayError>>,
-    HookFut: Future<Output = ()>,
+    PostFut: Future<Output = ()>,
 {
     let mut last: Option<R> = None;
     loop {
@@ -1131,21 +1130,20 @@ where
         if job.is_preempted() || shutdown.get() {
             return StepJobOutcome::Interrupted(last);
         }
+        pre_step().await;
         let step_bytes = pacer.map_or(SWEEP_CHUNK_BYTES, JobPacer::step_bytes);
         match step_fn(step_bytes).await {
             Ok(r) => {
-                let done = is_done(&r);
-                job.publish_snapshot(to_snapshot(&r));
-                if done {
+                let snap = to_snapshot(&r);
+                let prog = snap.progress();
+                job.publish_snapshot(snap);
+                if prog.done {
                     return StepJobOutcome::Done(r);
                 }
-                // Pace BEFORE `after_step` so any `Pause` or `Shutdown` arriving
-                // while parked in `ThrottleWait` still runs `after_step` (e.g.
-                // writing a clean-pause rebuild checkpoint) before parking/exiting.
                 if let Some(pacer) = pacer {
                     pacer.wait_if_busy(job, shutdown).await;
                 }
-                after_step(&r).await;
+                post_step(prog.cursor).await;
                 last = Some(r);
             }
             // `ArrayError::Cancelled` means this step's SweepGen was already
@@ -1155,6 +1153,99 @@ where
             Err(e) => return StepJobOutcome::Failed(last, e),
         }
     }
+}
+
+/// Cooperative async driver for stateless background sweeps (`Scrub`, `Verify`)
+/// with optional guest-activity-aware pacing.
+pub(crate) async fn drive_step_job<R, StepFut>(
+    job: &BackgroundJob,
+    shutdown: &Cell<bool>,
+    pacer: Option<&JobPacer>,
+    step_fn: impl FnMut(u64) -> StepFut,
+    cancel_fn: impl FnMut() -> Option<R>,
+    to_snapshot: impl FnMut(&R) -> LiveJobSnapshot,
+) -> StepJobOutcome<R>
+where
+    StepFut: Future<Output = Result<R, ArrayError>>,
+{
+    drive_step_loop(
+        job,
+        shutdown,
+        pacer,
+        || std::future::ready(()),
+        step_fn,
+        cancel_fn,
+        to_snapshot,
+        |_| std::future::ready(()),
+    )
+    .await
+}
+
+/// Outcome of flushing and persisting checkpoint state for one checkpointed
+/// step driver (`ReplaceJob`, `ClearJob`, or `SyncParityJob`).
+pub(super) struct CheckpointFlushResult {
+    /// True iff every active target's device flush AND `checkpoints.state`
+    /// persistence succeeded (independent of `core.flush_all()`).
+    pub(super) persisted_all_targets: bool,
+    /// Cursor recorded into `CheckpointCadence` (same units as `evaluate`).
+    pub(super) cadence_cursor: u64,
+    /// True iff any entry wrote/attempted `clean_pause = true`.
+    pub(super) wrote_clean_pause: bool,
+}
+
+/// Monomorphized cold-path adapter for checkpointed background jobs
+/// (`ReplaceJob`, `ClearJob`, `SyncParityJob`) driven by
+/// [`drive_checkpointed_steps`].
+pub(super) trait CheckpointedStepper {
+    type Report;
+
+    fn cancel_core(&self) -> Option<Self::Report> {
+        None
+    }
+    fn to_snapshot(&self, report: &Self::Report) -> LiveJobSnapshot;
+    async fn clear_clean_pause_on_resume(&self);
+    async fn step_core(&self, step_bytes: u64) -> Result<Self::Report, ArrayError>;
+    async fn post_step(&self, _cursor: u64) {}
+    async fn flush_and_checkpoint(&self, cursor: u64, clean_pause: bool) -> CheckpointFlushResult;
+}
+
+/// Monomorphized cooperative async driver for checkpointed background jobs.
+/// Evaluates `cadence` **strictly after** [`CheckpointedStepper::post_step`] so
+/// `Pause`, `Preempt`, or `Shutdown` arriving mid-promotion is honored on the
+/// same step.
+pub(super) async fn drive_checkpointed_steps<S: CheckpointedStepper>(
+    stepper: &S,
+    job: &BackgroundJob,
+    shutdown: &Cell<bool>,
+    pacer: Option<&JobPacer>,
+    cadence: &CheckpointCadence,
+) -> StepJobOutcome<S::Report> {
+    drive_step_loop(
+        job,
+        shutdown,
+        pacer,
+        || async {
+            if cadence.take_resumed_from_pause() {
+                stepper.clear_clean_pause_on_resume().await;
+            }
+        },
+        |step_bytes| stepper.step_core(step_bytes),
+        || stepper.cancel_core(),
+        |r| stepper.to_snapshot(r),
+        |cursor| async move {
+            stepper.post_step(cursor).await;
+            match cadence.evaluate(cursor, job, shutdown) {
+                CheckpointAction::DeferShutdown | CheckpointAction::None => {}
+                CheckpointAction::Pause => {
+                    cadence.record_flush(stepper.flush_and_checkpoint(cursor, true).await);
+                }
+                CheckpointAction::Periodic => {
+                    cadence.record_flush(stepper.flush_and_checkpoint(cursor, false).await);
+                }
+            }
+        },
+    )
+    .await
 }
 
 /// Action decided by [`CheckpointCadence::evaluate`] on each non-terminal step
@@ -1239,10 +1330,8 @@ impl CheckpointCadence {
         }
     }
 
-    /// Record that a checkpoint was durably persisted at `cursor` (marking
-    /// `paused` if `clean_pause = true` was written and must be cleared on
-    /// resume). Clears any active retry cooldown.
-    pub(super) fn mark_checkpointed(&self, cursor: u64, paused: bool) {
+    /// Record a durable checkpoint at `cursor`, clearing retry cooldown.
+    fn mark_checkpointed(&self, cursor: u64, paused: bool) {
         self.last_ckpt_cursor.set(cursor);
         self.last_ckpt_at.set(Instant::now());
         self.retry_after.set(None);
@@ -1251,19 +1340,29 @@ impl CheckpointCadence {
         }
     }
 
-    /// Record that a flush or checkpoint write failed, keeping `last_ckpt_cursor`
-    /// and `last_ckpt_at` untouched while imposing a bounded retry cooldown so
-    /// periodic checkpoints retry promptly without storming `flush()` per step.
-    pub(super) fn mark_attempt_failed(&self) {
+    /// Record a failed flush/write, imposing bounded retry cooldown without
+    /// advancing `last_ckpt_cursor`.
+    fn mark_attempt_failed(&self) {
         self.retry_after
             .set(Some(Instant::now() + self.retry_cooldown()));
     }
 
-    /// Record that at least one target persisted `clean_pause = true` even when
-    /// another sibling failed its pause flush, so resume still clears
-    /// `clean_pause = false` before stepping.
-    pub(super) fn mark_paused(&self) {
+    /// Mark that at least one target attempted `clean_pause = true` so resume
+    /// clears `clean_pause = false` even after a partial pause failure.
+    fn mark_paused(&self) {
         self.was_paused.set(true);
+    }
+
+    /// Apply a completed [`CheckpointFlushResult`] to the cadence tracker.
+    pub(super) fn record_flush(&self, res: CheckpointFlushResult) {
+        if res.persisted_all_targets {
+            self.mark_checkpointed(res.cadence_cursor, res.wrote_clean_pause);
+        } else {
+            if res.wrote_clean_pause {
+                self.mark_paused();
+            }
+            self.mark_attempt_failed();
+        }
     }
 }
 
@@ -1390,19 +1489,44 @@ pub(super) fn check_parity_epoch_overflow(
 }
 
 impl CoordState {
+    /// Path to `<intent_dir>/<pool_id>/checkpoints.state` for this pool.
+    pub(super) fn checkpoints_file(&self) -> std::path::PathBuf {
+        crate::disk::checkpoints::checkpoints_path(
+            &self.boot.intent_log_dir,
+            &self.boot.array_guid.to_hex(),
+        )
+    }
+
+    /// Drive a checkpointed background job (`ReplaceJob`, `ClearJob`, or
+    /// `SyncParityJob`) using this pool's configured cadence and guest pacer.
+    pub(super) async fn drive_checkpointed<S: CheckpointedStepper>(
+        &self,
+        stepper: &S,
+        job: &BackgroundJob,
+        initial_cursor: u64,
+    ) -> StepJobOutcome<S::Report> {
+        let cadence = CheckpointCadence::new(
+            initial_cursor,
+            self.boot.rebuild_checkpoint_bytes,
+            self.boot.rebuild_checkpoint_interval,
+        );
+        let pacer = self.job_pacer();
+        drive_checkpointed_steps(stepper, job, &self.shutdown_flag, Some(&pacer), &cadence).await
+    }
+
     /// Atomically upsert `entries` into `<intent_dir>/<pool_id>/checkpoints.state`
     /// via `smol::unblock`, logging any failure and publishing a fresh snapshot.
     pub(super) async fn persist_checkpoints_offload(
         &self,
-        checkpoints_file: &std::path::Path,
-        array_guid: ferraid_core::meta::PoolGuid,
         entries: Vec<ferraid_core::checkpoints::TaskCheckpoint>,
         context_label: &str,
     ) -> Result<(), String> {
         if entries.is_empty() {
             return Ok(());
         }
-        let path = checkpoints_file.to_path_buf();
+        let array_guid = ferraid_core::meta::PoolGuid::try_new(self.boot.array_guid)
+            .expect("boot array_guid must be non-zero");
+        let path = self.checkpoints_file();
         let res = self
             .run_offload(move || {
                 crate::disk::checkpoints::upsert_checkpoints(&path, array_guid, &entries)
@@ -1429,12 +1553,13 @@ impl CoordState {
     /// `smol::unblock`, logging any failure.
     pub(super) async fn remove_checkpoint_offload(
         &self,
-        checkpoints_file: &std::path::Path,
-        array_guid: ferraid_core::meta::PoolGuid,
         member_part_uuid: ferraid_core::meta::PayloadPartUuid,
         context_label: &str,
     ) {
-        let path = checkpoints_file.to_path_buf();
+        let Some(array_guid) = ferraid_core::meta::PoolGuid::try_new(self.boot.array_guid) else {
+            return;
+        };
+        let path = self.checkpoints_file();
         let res = self
             .run_offload(move || {
                 crate::disk::checkpoints::remove_checkpoint_for_member(
@@ -1762,9 +1887,8 @@ mod tests {
         steps: &Cell<u64>,
         mut step_fn: impl FnMut(u64) -> Result<ScrubReport, ArrayError>,
         mut cancel_fn: impl FnMut(u64) -> Option<ScrubReport>,
-        mut after_step: impl FnMut(&ScrubReport),
     ) -> StepJobOutcome<ScrubReport> {
-        drive_step_job_with_hook(
+        drive_step_job(
             job,
             shutdown,
             None,
@@ -1775,11 +1899,6 @@ mod tests {
             },
             || cancel_fn(steps.get()),
             |r| LiveJobSnapshot::Scrub(r.clone()),
-            |r| r.progress.done,
-            |r| {
-                after_step(r);
-                std::future::ready(())
-            },
         )
         .await
     }
@@ -1829,17 +1948,17 @@ mod tests {
                 job,
                 &sd_task,
                 &steps_task,
-                |n| Ok(scrub_report(n, total, n >= total, &[n])),
                 |n| {
-                    cancel_task.set(true);
-                    cancel_returns_some.then(|| scrub_report(n, total, false, &[n]))
-                },
-                |_| {
-                    if steps_task.get() == 1 {
+                    if n == 1 {
                         reg_task
                             .apply_control(op, JobAction::Pause, &peek_task)
                             .unwrap();
                     }
+                    Ok(scrub_report(n, total, n >= total, &[n]))
+                },
+                |n| {
+                    cancel_task.set(true);
+                    cancel_returns_some.then(|| scrub_report(n, total, false, &[n]))
                 },
             )
             .await
@@ -1862,12 +1981,11 @@ mod tests {
     }
 
     #[test]
-    fn drive_step_job_completes_normally_and_invokes_after_step() {
+    fn drive_step_job_completes_normally() {
         let job = BackgroundJob::new(7, true);
         assert!(job.try_begin(1));
         let shutdown = Cell::new(false);
         let steps = Cell::new(0u64);
-        let hook_cursors = RefCell::new(Vec::new());
         let cancel_called = Cell::new(false);
 
         let outcome = smol::block_on(drive_test_scrub(
@@ -1885,12 +2003,10 @@ mod tests {
                 cancel_called.set(true);
                 None
             },
-            |r| hook_cursors.borrow_mut().push(r.progress.cursor),
         ));
 
         assert!(!cancel_called.get());
         assert_eq!(steps.get(), 3);
-        assert_eq!(*hook_cursors.borrow(), vec![1, 2]);
         match outcome {
             StepJobOutcome::Done(rep) => {
                 assert!(rep.progress.done);
@@ -1952,15 +2068,15 @@ mod tests {
             &job,
             &shutdown,
             &steps,
-            |n| Ok(scrub_report(n, 5, false, &[n])),
+            |n| {
+                assert!(job.request_cancel());
+                Ok(scrub_report(n, 5, false, &[n]))
+            },
             |n| {
                 cancel_calls.set(cancel_calls.get() + 1);
                 let mut r = scrub_report(n, 5, false, &[1]);
                 r.aborted = true;
                 Some(r)
-            },
-            |_| {
-                assert!(job.request_cancel());
             },
         ));
         assert_eq!(steps.get(), 1);
@@ -1978,11 +2094,11 @@ mod tests {
             &job2,
             &shutdown,
             &steps2,
-            |n| Ok(scrub_report(n, 5, false, &[42])),
-            |_| None,
-            |_| {
+            |n| {
                 assert!(job2.request_cancel());
+                Ok(scrub_report(n, 5, false, &[42]))
             },
+            |_| None,
         ));
         assert_eq!(steps2.get(), 1);
         assert!(matches!(
@@ -2049,7 +2165,6 @@ mod tests {
                 }
             },
             |_| None,
-            |_| {},
         ));
 
         assert_eq!(steps.get(), 2);
@@ -2175,7 +2290,7 @@ mod tests {
         let calls = Cell::new(0u32);
         let cancel_called = Cell::new(false);
 
-        let fut = drive_step_job_with_hook(
+        let fut = drive_step_job(
             &job,
             &shutdown,
             None,
@@ -2195,14 +2310,12 @@ mod tests {
                 Some(scrub_report(9, 9, true, &[]))
             },
             |r| LiveJobSnapshot::Scrub(r.clone()),
-            |r| r.progress.cursor >= r.progress.total,
-            |_| async {},
         );
         let mut fut = std::pin::pin!(fut);
         let mut cx = Context::from_waker(Waker::noop());
         let outcome = match fut.as_mut().poll(&mut cx) {
             Poll::Ready(out) => out,
-            Poll::Pending => panic!("drive_step_job_with_hook unexpectedly parked"),
+            Poll::Pending => panic!("drive_step_job unexpectedly parked"),
         };
 
         assert!(
@@ -2364,7 +2477,7 @@ mod tests {
         let active_guard: RefCell<Option<GuestIoGuard>> = RefCell::new(None);
         let step_idx = Cell::new(0u64);
 
-        let outcome = smol::block_on(drive_step_job_with_hook(
+        let outcome = smol::block_on(drive_step_job(
             &job,
             &shutdown,
             Some(&pacer),
@@ -2372,19 +2485,15 @@ mod tests {
                 budgets.borrow_mut().push(step_bytes);
                 let n = step_idx.get() + 1;
                 step_idx.set(n);
+                if n == 1 {
+                    *active_guard.borrow_mut() = Some(activity.enter());
+                } else if n == 2 {
+                    *active_guard.borrow_mut() = None;
+                }
                 std::future::ready(Ok(scrub_report(n, 3, n >= 3, &[])))
             },
             || None,
             |r| LiveJobSnapshot::Scrub(r.clone()),
-            |r| r.progress.done,
-            |r| {
-                if r.progress.cursor == 1 {
-                    *active_guard.borrow_mut() = Some(activity.enter());
-                } else if r.progress.cursor == 2 {
-                    *active_guard.borrow_mut() = None;
-                }
-                std::future::ready(())
-            },
         ));
         assert!(matches!(outcome, StepJobOutcome::Done(_)));
         assert_eq!(
@@ -2413,7 +2522,7 @@ mod tests {
             let steps_t = Rc::clone(&steps);
 
             let task = exe.spawn(async move {
-                drive_step_job_with_hook(
+                drive_step_job(
                     &job_t,
                     &sd_t,
                     Some(&pacer_t),
@@ -2424,8 +2533,6 @@ mod tests {
                     },
                     || Some(scrub_report(steps_t.get(), 5, false, &[])),
                     |r| LiveJobSnapshot::Scrub(r.clone()),
-                    |r| r.progress.done,
-                    |_| std::future::ready(()),
                 )
                 .await
             });
@@ -2459,9 +2566,42 @@ mod tests {
         }
 
         // 3. Pause arriving while parked in ThrottleWait must wake immediately,
-        //    run `after_step` (so rebuild writes its clean-pause checkpoint),
-        //    and then park cleanly in `wait_if_paused` until resumed.
+        //    run `post_step` + pause flush checkpoint, and then park cleanly in
+        //    `wait_if_paused` until resumed (which clears `clean_pause` before
+        //    running step 2).
         {
+            struct PauseThrottleStepper {
+                steps: Rc<Cell<u64>>,
+                flushes: Rc<RefCell<Vec<(u64, bool)>>>,
+                resume_clears: Rc<Cell<u64>>,
+            }
+            impl CheckpointedStepper for PauseThrottleStepper {
+                type Report = ScrubReport;
+                fn to_snapshot(&self, r: &ScrubReport) -> LiveJobSnapshot {
+                    LiveJobSnapshot::Scrub(r.clone())
+                }
+                async fn clear_clean_pause_on_resume(&self) {
+                    self.resume_clears.set(self.resume_clears.get() + 1);
+                }
+                async fn step_core(&self, _step_bytes: u64) -> Result<ScrubReport, ArrayError> {
+                    let n = self.steps.get() + 1;
+                    self.steps.set(n);
+                    Ok(scrub_report(n, 2, n >= 2, &[]))
+                }
+                async fn flush_and_checkpoint(
+                    &self,
+                    cursor: u64,
+                    clean_pause: bool,
+                ) -> CheckpointFlushResult {
+                    self.flushes.borrow_mut().push((cursor, clean_pause));
+                    CheckpointFlushResult {
+                        persisted_all_targets: true,
+                        cadence_cursor: cursor,
+                        wrote_clean_pause: clean_pause,
+                    }
+                }
+            }
+
             let exe = smol::LocalExecutor::new();
             let slow_activity = Rc::new(GuestIoActivity::with_params(
                 Duration::from_secs(10),
@@ -2472,53 +2612,41 @@ mod tests {
             let slow_job = Rc::new(BackgroundJob::new(13, true));
             assert!(slow_job.try_begin(1));
             let sd = Rc::new(Cell::new(false));
-            let after_saw_paused = Rc::new(Cell::new(false));
+            let steps = Rc::new(Cell::new(0u64));
+            let flushes = Rc::new(RefCell::new(Vec::new()));
+            let resume_clears = Rc::new(Cell::new(0u64));
 
             let job_t = Rc::clone(&slow_job);
             let sd_t = Rc::clone(&sd);
             let pacer_t = Rc::clone(&slow_pacer);
-            let saw_paused_t = Rc::clone(&after_saw_paused);
-            let steps = Rc::new(Cell::new(0u64));
-            let steps_t = Rc::clone(&steps);
+            let stepper = PauseThrottleStepper {
+                steps: Rc::clone(&steps),
+                flushes: Rc::clone(&flushes),
+                resume_clears: Rc::clone(&resume_clears),
+            };
 
             let task = exe.spawn(async move {
-                drive_step_job_with_hook(
-                    &job_t,
-                    &sd_t,
-                    Some(&pacer_t),
-                    |_| {
-                        let n = steps_t.get() + 1;
-                        steps_t.set(n);
-                        std::future::ready(Ok(scrub_report(n, 2, n >= 2, &[])))
-                    },
-                    || None,
-                    |r| LiveJobSnapshot::Scrub(r.clone()),
-                    |r| r.progress.done,
-                    |_| {
-                        if job_t.is_paused() {
-                            saw_paused_t.set(true);
-                        }
-                        std::future::ready(())
-                    },
-                )
-                .await
+                let cadence = CheckpointCadence::new(0, u64::MAX, Duration::from_secs(60));
+                drive_checkpointed_steps(&stepper, &job_t, &sd_t, Some(&pacer_t), &cadence).await
             });
 
             while exe.try_tick() {}
             assert_eq!(steps.get(), 1);
-            assert!(!after_saw_paused.get());
+            assert!(flushes.borrow().is_empty());
 
             assert!(slow_job.request_pause());
             while exe.try_tick() {}
-            assert!(
-                after_saw_paused.get(),
-                "Pause arriving during ThrottleWait must invoke after_step before parking"
+            assert_eq!(
+                *flushes.borrow(),
+                vec![(1, true)],
+                "Pause arriving during ThrottleWait must write pause checkpoint before parking"
             );
             assert_eq!(steps.get(), 1, "must stay parked until resumed");
             assert!(!task.is_finished());
 
             assert!(slow_job.request_resume());
             let out = smol::block_on(exe.run(task));
+            assert_eq!(resume_clears.get(), 1);
             assert!(matches!(out, StepJobOutcome::Done(r) if r.progress.cursor == 2));
         }
     }
@@ -2679,5 +2807,214 @@ mod tests {
             short_cadence.evaluate(1280 + 1024, &job, &shutdown),
             CheckpointAction::Periodic
         );
+    }
+
+    #[test]
+    fn checkpoint_cadence_record_flush_handles_all_success_and_clean_pause_combinations() {
+        let job = BackgroundJob::new(2, true);
+        assert!(job.try_begin(1));
+        let shutdown = Cell::new(false);
+        let cadence = CheckpointCadence::new(0, 1024, Duration::from_secs(60));
+
+        // 1. All targets persisted with clean_pause = false (periodic OR pause with core_ok = false):
+        //    advances cadence cursor cleanly without arming resume clear.
+        cadence.record_flush(CheckpointFlushResult {
+            persisted_all_targets: true,
+            cadence_cursor: 1024,
+            wrote_clean_pause: false,
+        });
+        assert!(!cadence.take_resumed_from_pause());
+        assert_eq!(
+            cadence.evaluate(1024 + 512, &job, &shutdown),
+            CheckpointAction::None
+        );
+        assert_eq!(
+            cadence.evaluate(2048, &job, &shutdown),
+            CheckpointAction::Periodic
+        );
+
+        // 2. All targets persisted with clean_pause = true:
+        //    advances cadence cursor and arms one-shot `take_resumed_from_pause`.
+        cadence.record_flush(CheckpointFlushResult {
+            persisted_all_targets: true,
+            cadence_cursor: 2048,
+            wrote_clean_pause: true,
+        });
+        assert!(cadence.take_resumed_from_pause());
+        assert!(!cadence.take_resumed_from_pause());
+        assert_eq!(
+            cadence.evaluate(2048 + 512, &job, &shutdown),
+            CheckpointAction::None
+        );
+
+        // 3. Failed flush with wrote_clean_pause = false:
+        //    holds cursor, arms retry cooldown, does NOT arm resume clear.
+        cadence.record_flush(CheckpointFlushResult {
+            persisted_all_targets: false,
+            cadence_cursor: 3072,
+            wrote_clean_pause: false,
+        });
+        assert!(!cadence.take_resumed_from_pause());
+        assert_eq!(
+            cadence.evaluate(4096, &job, &shutdown),
+            CheckpointAction::None,
+            "failed flush must activate retry cooldown"
+        );
+
+        // 4. Failed flush with wrote_clean_pause = true (partial clean pause or
+        //    failed checkpoints.state fdatasync): holds cursor, arms retry cooldown,
+        //    AND arms `take_resumed_from_pause` so resume clears `clean_pause = false`.
+        cadence.record_flush(CheckpointFlushResult {
+            persisted_all_targets: false,
+            cadence_cursor: 4096,
+            wrote_clean_pause: true,
+        });
+        assert!(cadence.take_resumed_from_pause());
+        assert!(!cadence.take_resumed_from_pause());
+        assert_eq!(
+            cadence.evaluate(8192, &job, &shutdown),
+            CheckpointAction::None,
+            "partial clean-pause failure must keep retry cooldown active"
+        );
+    }
+
+    #[test]
+    fn drive_checkpointed_steps_honors_pause_preempt_and_shutdown_latched_during_post_step() {
+        #[derive(Clone, Copy)]
+        enum PostStepSignal {
+            PauseOnStep1,
+            PreemptOnStep1,
+            ShutdownOnStep1,
+        }
+
+        struct SignalInPostStepStepper {
+            job: Rc<BackgroundJob>,
+            shutdown: Rc<Cell<bool>>,
+            signal: PostStepSignal,
+            steps: Rc<Cell<u64>>,
+            flushes: Rc<RefCell<Vec<(u64, bool)>>>,
+            resume_clears: Rc<Cell<u64>>,
+        }
+
+        impl CheckpointedStepper for SignalInPostStepStepper {
+            type Report = ScrubReport;
+
+            fn to_snapshot(&self, r: &ScrubReport) -> LiveJobSnapshot {
+                LiveJobSnapshot::Scrub(r.clone())
+            }
+
+            async fn clear_clean_pause_on_resume(&self) {
+                self.resume_clears.set(self.resume_clears.get() + 1);
+            }
+
+            async fn step_core(&self, _step_bytes: u64) -> Result<ScrubReport, ArrayError> {
+                let n = self.steps.get() + 1;
+                self.steps.set(n);
+                Ok(scrub_report(n * 1024, 2048, n >= 2, &[]))
+            }
+
+            async fn post_step(&self, cursor: u64) {
+                if cursor == 1024 {
+                    match self.signal {
+                        PostStepSignal::PauseOnStep1 => assert!(self.job.request_pause()),
+                        PostStepSignal::PreemptOnStep1 => assert!(self.job.request_preempt()),
+                        PostStepSignal::ShutdownOnStep1 => self.shutdown.set(true),
+                    }
+                }
+            }
+
+            async fn flush_and_checkpoint(
+                &self,
+                cursor: u64,
+                clean_pause: bool,
+            ) -> CheckpointFlushResult {
+                self.flushes.borrow_mut().push((cursor, clean_pause));
+                CheckpointFlushResult {
+                    persisted_all_targets: true,
+                    cadence_cursor: cursor,
+                    wrote_clean_pause: clean_pause,
+                }
+            }
+        }
+
+        // Case A: Pause latched DURING `post_step` (with bytes_threshold unreachable)
+        // must immediately run `flush_and_checkpoint(clean_pause = true)` on that
+        // same step before parking, and clear `clean_pause` upon resume.
+        {
+            let exe = smol::LocalExecutor::new();
+            let job = Rc::new(BackgroundJob::new(20, true));
+            assert!(job.try_begin(1));
+            let shutdown = Rc::new(Cell::new(false));
+            let steps = Rc::new(Cell::new(0u64));
+            let flushes = Rc::new(RefCell::new(Vec::new()));
+            let resume_clears = Rc::new(Cell::new(0u64));
+
+            let job_t = Rc::clone(&job);
+            let sd_t = Rc::clone(&shutdown);
+            let stepper = SignalInPostStepStepper {
+                job: Rc::clone(&job),
+                shutdown: Rc::clone(&shutdown),
+                signal: PostStepSignal::PauseOnStep1,
+                steps: Rc::clone(&steps),
+                flushes: Rc::clone(&flushes),
+                resume_clears: Rc::clone(&resume_clears),
+            };
+            let task = exe.spawn(async move {
+                let cadence = CheckpointCadence::new(0, u64::MAX, Duration::from_secs(60));
+                drive_checkpointed_steps(&stepper, &job_t, &sd_t, None, &cadence).await
+            });
+
+            while exe.try_tick() {}
+            assert_eq!(steps.get(), 1);
+            assert_eq!(
+                *flushes.borrow(),
+                vec![(1024, true)],
+                "Pause latched during post_step must flush clean-pause checkpoint immediately"
+            );
+            assert!(!task.is_finished(), "must park at wait_if_paused");
+
+            assert!(job.request_resume());
+            let out = smol::block_on(exe.run(task));
+            assert_eq!(resume_clears.get(), 1);
+            assert_eq!(steps.get(), 2);
+            assert!(matches!(out, StepJobOutcome::Done(r) if r.progress.cursor == 2048));
+        }
+
+        // Case B & C: Preempt or Shutdown latched DURING `post_step` (even when
+        // cursor >= bytes_threshold would otherwise trigger Periodic) must defer
+        // flushing (`0` flush calls) and immediately return Interrupted.
+        for signal in [
+            PostStepSignal::PreemptOnStep1,
+            PostStepSignal::ShutdownOnStep1,
+        ] {
+            let job = Rc::new(BackgroundJob::new(21, true));
+            assert!(job.try_begin(1));
+            let shutdown = Rc::new(Cell::new(false));
+            let steps = Rc::new(Cell::new(0u64));
+            let flushes = Rc::new(RefCell::new(Vec::new()));
+            let resume_clears = Rc::new(Cell::new(0u64));
+            let stepper = SignalInPostStepStepper {
+                job: Rc::clone(&job),
+                shutdown: Rc::clone(&shutdown),
+                signal,
+                steps: Rc::clone(&steps),
+                flushes: Rc::clone(&flushes),
+                resume_clears: Rc::clone(&resume_clears),
+            };
+            let cadence = CheckpointCadence::new(0, 512, Duration::from_secs(60));
+            let out = smol::block_on(drive_checkpointed_steps(
+                &stepper, &job, &shutdown, None, &cadence,
+            ));
+            assert_eq!(steps.get(), 1);
+            assert!(
+                flushes.borrow().is_empty(),
+                "Preempt/Shutdown latched during post_step must suppress periodic flush"
+            );
+            assert_eq!(resume_clears.get(), 0);
+            assert!(matches!(
+                out,
+                StepJobOutcome::Interrupted(Some(r)) if r.progress.cursor == 1024
+            ));
+        }
     }
 }

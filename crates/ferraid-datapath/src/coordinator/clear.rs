@@ -36,29 +36,25 @@
 //!   targets always start cleanly.
 
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
 use std::rc::Rc;
 
 use ferraid_core::array::{
-    ClearDiskSnapshot, ClearPhase, ClearReport, ClearTargetInit, DiskHealth, OpKind, OpUnit,
-    Progress,
+    ArrayError, ClearDiskSnapshot, ClearPhase, ClearReport, ClearTargetInit, DiskHealth, OpKind,
+    OpUnit, Progress,
 };
 use ferraid_core::checkpoints::{TaskCheckpoint, TaskKind};
-use ferraid_core::meta::{
-    MemberRole, MemberState, PayloadPartUuid, PoolGuid, format_member_display,
-};
+use ferraid_core::meta::{MemberRole, MemberState, PayloadPartUuid, format_member_display};
 use ferraid_proto::status::{EventKind, JobOutcome, JobTerminalState, LiveJobSnapshot, Severity};
 
 use super::CoordState;
 use super::admin_ops::unpersisted_failed_parity_pus;
 use super::boot::{ClearTargetPlan, VdevSpec};
 use super::jobs::{
-    CheckpointAction, CheckpointCadence, JobTarget, StepJobOutcome, TargetResolution,
-    check_parity_epoch_overflow, drive_step_job_with_hook, reconcile_target_transitions,
-    resolve_extra_replica, resolve_multi_target_terminal,
+    CheckpointFlushResult, CheckpointedStepper, JobTarget, StepJobOutcome, TargetResolution,
+    check_parity_epoch_overflow, reconcile_target_transitions, resolve_extra_replica,
+    resolve_multi_target_terminal,
 };
 use super::mailbox::LateAttachRequest;
-use crate::disk::checkpoints::checkpoints_path;
 
 struct ClearTarget {
     plan: ClearTargetPlan,
@@ -71,8 +67,6 @@ struct ClearJob {
     state: Rc<CoordState>,
     targets: Vec<ClearTarget>,
     existing_cover: u64,
-    array_guid: PoolGuid,
-    checkpoints_file: PathBuf,
     disk_label: String,
     commit_errors: RefCell<Vec<String>>,
 }
@@ -80,10 +74,6 @@ struct ClearJob {
 impl ClearJob {
     fn new(state: Rc<CoordState>, plans: Vec<ClearTargetPlan>) -> Self {
         debug_assert!(!plans.is_empty());
-        let array_guid =
-            PoolGuid::try_new(state.boot.array_guid).expect("boot array_guid must be non-zero");
-        let checkpoints_file =
-            checkpoints_path(&state.boot.intent_log_dir, &state.boot.array_guid.to_hex());
         let disk_label = plans
             .iter()
             .map(|t| t.label.as_str())
@@ -108,8 +98,6 @@ impl ClearJob {
             state,
             targets,
             existing_cover,
-            array_guid,
-            checkpoints_file,
             disk_label,
             commit_errors: RefCell::new(Vec::new()),
         }
@@ -167,12 +155,7 @@ impl ClearJob {
 
     async fn write_entries(&self, entries: Vec<TaskCheckpoint>) -> bool {
         self.state
-            .persist_checkpoints_offload(
-                &self.checkpoints_file,
-                self.array_guid,
-                entries,
-                &self.disk_label,
-            )
+            .persist_checkpoints_offload(entries, &self.disk_label)
             .await
             .is_ok()
     }
@@ -293,14 +276,7 @@ impl ClearJob {
                             },
                         );
                         if *was_syncing {
-                            self.state
-                                .remove_checkpoint_offload(
-                                    &self.checkpoints_file,
-                                    self.array_guid,
-                                    *pu,
-                                    label,
-                                )
-                                .await;
+                            self.state.remove_checkpoint_offload(*pu, label).await;
                         }
                     }
                 }
@@ -308,12 +284,7 @@ impl ClearJob {
                 // Strictly AFTER config commit succeeds, remove this disk's
                 // checkpoint entry from `checkpoints.state`.
                 self.state
-                    .remove_checkpoint_offload(
-                        &self.checkpoints_file,
-                        self.array_guid,
-                        part_uuid,
-                        &t.label,
-                    )
+                    .remove_checkpoint_offload(part_uuid, &t.label)
                     .await;
 
                 // Send cold-path `LateAttachRequest` carrying the freshly
@@ -371,12 +342,7 @@ impl ClearJob {
         self.state.record_runtime_disk_failures(&[guid]);
         target.resolution.set(TargetResolution::Failed);
         self.state
-            .remove_checkpoint_offload(
-                &self.checkpoints_file,
-                self.array_guid,
-                t.part_uuid,
-                &t.label,
-            )
+            .remove_checkpoint_offload(t.part_uuid, &t.label)
             .await;
         self.state.sync_array_state();
         self.state.publish_snapshot();
@@ -568,106 +534,20 @@ impl ClearJob {
         (all_flushed && persisted, any_clean)
     }
 
-    async fn clear_clean_pause_on_resume(&self) {
-        let entries: Vec<TaskCheckpoint> = self
-            .targets
-            .iter()
-            .filter(|t| t.resolution.get() == TargetResolution::Active)
-            .map(|t| {
-                self.build_checkpoint_entry(
-                    t,
-                    t.persisted_phase.get(),
-                    t.persisted_cursor.get(),
-                    false,
-                )
-            })
-            .collect();
-        let _ = self.write_entries(entries).await;
-    }
-
-    async fn drive_clear(&self) -> StepJobOutcome<ClearReport> {
-        let init_cursor = self.initial_report().progress.cursor;
-        let cadence = CheckpointCadence::new(
-            init_cursor,
-            self.state.boot.rebuild_checkpoint_bytes,
-            self.state.boot.rebuild_checkpoint_interval,
-        );
-        let pacer = self.state.job_pacer();
-        drive_step_job_with_hook(
-            &self.state.jobs.clear,
-            &self.state.shutdown_flag,
-            Some(&pacer),
-            |step_bytes| {
-                let cadence = &cadence;
-                async move {
-                    if cadence.take_resumed_from_pause() {
-                        self.clear_clean_pause_on_resume().await;
-                    }
-                    self.state.core.clear_step(step_bytes).await
-                }
-            },
-            || None,
-            |r| LiveJobSnapshot::Clear(*r),
-            |r| r.progress.done,
-            |r| {
-                let cursor = r.progress.cursor;
-                let action =
-                    cadence.evaluate(cursor, &self.state.jobs.clear, &self.state.shutdown_flag);
-                let cadence = &cadence;
-                async move {
-                    self.reconcile_target_transitions().await;
-                    if !self.state.jobs.clear.is_preempted() {
-                        self.checkpoint_payload_to_tail_transitions().await;
-                    }
-                    match action {
-                        CheckpointAction::DeferShutdown | CheckpointAction::None => {}
-                        CheckpointAction::Pause => {
-                            let (all_ok, any_clean) = self.flush_targets_and_checkpoint(true).await;
-                            if all_ok {
-                                cadence.mark_checkpointed(cursor, any_clean);
-                            } else {
-                                if any_clean {
-                                    cadence.mark_paused();
-                                }
-                                cadence.mark_attempt_failed();
-                            }
-                        }
-                        CheckpointAction::Periodic => {
-                            let (all_ok, _) = self.flush_targets_and_checkpoint(false).await;
-                            if all_ok {
-                                cadence.mark_checkpointed(cursor, false);
-                            } else {
-                                cadence.mark_attempt_failed();
-                            }
-                        }
-                    }
-                }
-            },
-        )
-        .await
-    }
-
     async fn run(self) {
-        // Persist initial checkpoint entries before stepping so an immediate
-        // crash is reflected consistently in `checkpoints.state`.
-        {
-            let init_entries: Vec<TaskCheckpoint> = self
-                .targets
-                .iter()
-                .map(|t| {
-                    self.build_checkpoint_entry(
-                        t,
-                        t.plan.start_phase,
-                        t.plan.start_cursor_bytes,
-                        false,
-                    )
-                })
-                .collect();
-            let _ = self.write_entries(init_entries).await;
-        }
+        // Persist initial checkpoint entries (`clean_pause = false`) before
+        // stepping so an immediate crash is reflected consistently on disk.
+        self.clear_clean_pause_on_resume().await;
 
         let fallback_report = self.initial_report();
-        let outcome = self.drive_clear().await;
+        let outcome = self
+            .state
+            .drive_checkpointed(
+                &self,
+                &self.state.jobs.clear,
+                fallback_report.progress.cursor,
+            )
+            .await;
 
         let preempted = self.state.jobs.clear.is_preempted();
         let (report, terminal) = match outcome {
@@ -756,6 +636,52 @@ impl ClearJob {
         self.state.finish_job(&self.state.jobs.clear, completed);
         if !preempted {
             self.state.maybe_start_next_pending_boot_job();
+        }
+    }
+}
+
+impl CheckpointedStepper for ClearJob {
+    type Report = ClearReport;
+
+    fn to_snapshot(&self, report: &ClearReport) -> LiveJobSnapshot {
+        LiveJobSnapshot::Clear(*report)
+    }
+
+    async fn clear_clean_pause_on_resume(&self) {
+        let entries = self
+            .targets
+            .iter()
+            .filter(|t| t.resolution.get() == TargetResolution::Active)
+            .map(|t| {
+                self.build_checkpoint_entry(
+                    t,
+                    t.persisted_phase.get(),
+                    t.persisted_cursor.get(),
+                    false,
+                )
+            })
+            .collect();
+        let _ = self.write_entries(entries).await;
+    }
+
+    async fn step_core(&self, step_bytes: u64) -> Result<ClearReport, ArrayError> {
+        self.state.core.clear_step(step_bytes).await
+    }
+
+    async fn post_step(&self, _cursor: u64) {
+        self.reconcile_target_transitions().await;
+        if !self.state.jobs.clear.is_preempted() {
+            self.checkpoint_payload_to_tail_transitions().await;
+        }
+    }
+
+    async fn flush_and_checkpoint(&self, cursor: u64, clean_pause: bool) -> CheckpointFlushResult {
+        let (persisted_all_targets, wrote_clean_pause) =
+            self.flush_targets_and_checkpoint(clean_pause).await;
+        CheckpointFlushResult {
+            persisted_all_targets,
+            cadence_cursor: cursor,
+            wrote_clean_pause,
         }
     }
 }

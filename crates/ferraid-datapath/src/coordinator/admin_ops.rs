@@ -30,12 +30,12 @@ use ferraid_proto::status::{
 };
 
 use super::boot::MatchedResumeSpare;
-use super::jobs::{BackgroundJob, JobRegistry, StepJobOutcome, drive_step_job_with_hook};
+use super::jobs::{BackgroundJob, JobRegistry, StepJobOutcome, drive_step_job};
 use super::mailbox::{CoordRpcError, ExecuteOutcome, wake_doorbell};
 use super::peek::CoreSnapshot;
 use super::replace::{ReplaceJob, ReplaceParams};
 use super::{CoordState, Core};
-use crate::disk::checkpoints::{checkpoints_path, write_last_sweep};
+use crate::disk::checkpoints::write_last_sweep;
 use crate::disk::device::{
     BackingOpenError, ExclusiveBacking, ReadWrite, open_exclusive_backing, open_inspect_backing,
 };
@@ -761,15 +761,13 @@ impl CoordState {
             let pacer = state.job_pacer();
             let (outcome, terminal) = match kind {
                 SweepKind::Scrub => {
-                    let step_out = drive_step_job_with_hook(
+                    let step_out = drive_step_job(
                         &state.jobs.scrub,
                         &state.shutdown_flag,
                         Some(&pacer),
                         |step_bytes| state.core.scrub_step(step_bytes),
                         || state.core.cancel_scrub(),
                         |r| LiveJobSnapshot::Scrub(r.clone()),
-                        |r| r.progress.done,
-                        |_| std::future::ready(()),
                     )
                     .await;
                     resolve_sweep_outcome(
@@ -782,15 +780,13 @@ impl CoordState {
                     )
                 }
                 SweepKind::Verify => {
-                    let step_out = drive_step_job_with_hook(
+                    let step_out = drive_step_job(
                         &state.jobs.verify,
                         &state.shutdown_flag,
                         Some(&pacer),
                         |step_bytes| state.core.verify_step(step_bytes),
                         || state.core.cancel_verify(),
                         |r| LiveJobSnapshot::Verify(r.clone()),
-                        |r| r.progress.done,
-                        |_| std::future::ready(()),
                     )
                     .await;
                     resolve_sweep_outcome(
@@ -810,10 +806,7 @@ impl CoordState {
                 if !state.boot.read_only
                     && let Ok(pool_guid) = PoolGuid::try_from(state.boot.array_guid)
                 {
-                    let path = checkpoints_path(
-                        &state.boot.intent_log_dir,
-                        &state.boot.array_guid.to_hex(),
-                    );
+                    let path = state.checkpoints_file();
                     let summary_disk = summary.clone();
                     match state
                         .run_offload(move || write_last_sweep(&path, pool_guid, &summary_disk))
@@ -1146,15 +1139,9 @@ impl CoordState {
                 .await;
             (named, failed_syncing_pus, res)
         };
-        if res.is_ok()
-            && !failed_syncing_pus.is_empty()
-            && let Some(pool_guid) = PoolGuid::try_new(self.boot.array_guid)
-        {
-            let cp_path =
-                checkpoints_path(&self.boot.intent_log_dir, &self.boot.array_guid.to_hex());
+        if res.is_ok() && !failed_syncing_pus.is_empty() {
             for (label, pu) in failed_syncing_pus {
-                self.remove_checkpoint_offload(&cp_path, pool_guid, pu, &label)
-                    .await;
+                self.remove_checkpoint_offload(pu, &label).await;
             }
         }
         self.publish_snapshot();

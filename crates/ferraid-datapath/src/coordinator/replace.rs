@@ -27,7 +27,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use ferraid_core::array::{
-    DataRebuildReport, IntentLocation, OpKind, OpUnit, ParitySyncReport, Progress,
+    ArrayError, DataRebuildReport, IntentLocation, OpKind, OpUnit, ParitySyncReport, Progress,
 };
 use ferraid_core::blockdev::BlockDev;
 use ferraid_core::checkpoints::{TaskCheckpoint, TaskKind};
@@ -37,7 +37,7 @@ use ferraid_core::intent::{IntentLog, IntentParams};
 use ferraid_core::layout::align_down;
 use ferraid_core::meta::{
     ConfigPlacement, Guid, IntentPartUuid, IntentPlacement, MemberMeta, MemberRole, MemberRoleSpec,
-    MemberState, MetaPartUuid, PayloadPartUuid, PoolGuid,
+    MemberState, MetaPartUuid, PayloadPartUuid,
 };
 use ferraid_proto::status::{JobHandle, JobOutcome, JobTerminalState, LiveJobSnapshot};
 use ferraid_proto::telemetry::IoClass;
@@ -45,11 +45,10 @@ use ferraid_proto::telemetry::IoClass;
 use super::admin_ops::check_member_failed_health;
 use super::boot::{IntentOpenMode, open_or_format_intent_dev};
 use super::jobs::{
-    BackgroundJob, CheckpointAction, CheckpointCadence, JobTarget, StepJobOutcome,
-    drive_step_job_with_hook, resolve_extra_replica,
+    BackgroundJob, CheckpointFlushResult, CheckpointedStepper, JobTarget, StepJobOutcome,
+    resolve_extra_replica,
 };
 use super::{CoordState, Dev};
-use crate::disk::checkpoints::checkpoints_path;
 use crate::disk::device::{ReadWrite, open_exclusive_backing};
 use crate::disk::fs_atomic::{CreatedPathsGuard, remove_file_synced};
 use crate::disk::host_config::pool_intent_path;
@@ -94,13 +93,6 @@ impl ReplaceReport {
         match self {
             Self::Data(r) => r.progress.cursor,
             Self::Parity(r) => r.progress.cursor,
-        }
-    }
-
-    fn done(&self) -> bool {
-        match self {
-            Self::Data(r) => r.progress.done,
-            Self::Parity(r) => r.progress.done,
         }
     }
 
@@ -180,7 +172,6 @@ pub(crate) struct ReplaceJob {
     intent_placement: IntentPlacement,
     array_name: String,
     required_len: u64,
-    checkpoints_file: PathBuf,
 }
 
 impl ReplaceJob {
@@ -208,8 +199,6 @@ impl ReplaceJob {
             align_down(params.start_bytes, io_align)
         };
         let spare_telem = Arc::new(AtomicDiskTelemetry::new(state.boot.started_at));
-        let checkpoints_file =
-            checkpoints_path(&state.boot.intent_log_dir, &state.boot.array_guid.to_hex());
         Ok(Self {
             state,
             disk: params.disk,
@@ -231,7 +220,6 @@ impl ReplaceJob {
             intent_placement: doc.intent_placement(),
             array_name: doc.array_name.into_string(),
             required_len,
-            checkpoints_file,
         })
     }
 
@@ -288,15 +276,8 @@ impl ReplaceJob {
     }
 
     async fn persist_checkpoints(&self, entry: TaskCheckpoint) -> Result<(), String> {
-        let array_guid = PoolGuid::try_new(self.state.boot.array_guid)
-            .expect("boot array_guid must be non-zero");
         self.state
-            .persist_checkpoints_offload(
-                &self.checkpoints_file,
-                array_guid,
-                vec![entry],
-                &self.disk,
-            )
+            .persist_checkpoints_offload(vec![entry], &self.disk)
             .await
     }
 
@@ -714,7 +695,6 @@ impl ReplaceJob {
                     .flatten();
                 cleanup_rebuild_artifacts(
                     &self.state,
-                    self.checkpoints_file.clone(),
                     self.old_member.part_uuid,
                     &self.disk,
                     created_intent,
@@ -768,49 +748,58 @@ impl ReplaceJob {
         self.persist_checkpoints(entry).await.is_ok()
     }
 
-    async fn flush_and_checkpoint(&self, prepared: &PreparedSpare, cursor: u64) -> bool {
-        if let Err(e) = prepared.dev.flush().await {
-            log::warn!(
-                "rebuild checkpoint flush of {} at offset {cursor} failed: {e}",
-                self.disk
-            );
-            return false;
-        }
-        self.flushed_cursor.set(cursor);
-        self.write_checkpoint(prepared, cursor, false).await
-    }
-
-    async fn flush_all_for_clean_pause(&self, prepared: &PreparedSpare) -> (bool, bool) {
-        let core_ok = self.state.flush_all_for_pause(&self.disk).await;
-        let spare_ok = match prepared.dev.flush().await {
-            Ok(()) => true,
-            Err(e) => {
-                log::warn!("clean-pause spare flush for {} failed: {e}", self.disk);
-                false
-            }
-        };
-        (core_ok, spare_ok)
-    }
-
-    /// Flush array + spare for pause or shutdown and persist a checkpoint that
-    /// never advances past `self.flushed_cursor` if `prepared.dev.flush()` fails.
-    /// Returns `(fresh_and_persisted, ckpt_cursor, clean_pause)`.
-    async fn flush_and_checkpoint_pause(
+    /// Flush spare (plus `core.flush_all()` when `clean_pause` is true) and
+    /// persist `checkpoints.state`, never advancing `flushed_cursor` if
+    /// `prepared.dev.flush()` fails.
+    async fn flush_and_checkpoint(
         &self,
         prepared: &PreparedSpare,
         cursor: u64,
-    ) -> (bool, u64, bool) {
-        let (core_ok, spare_ok) = self.flush_all_for_clean_pause(prepared).await;
-        let (ckpt_cursor, clean_pause) = if spare_ok {
+        clean_pause: bool,
+    ) -> CheckpointFlushResult {
+        let core_ok = if clean_pause {
+            self.state.flush_all_for_pause(&self.disk).await
+        } else {
+            false
+        };
+        let spare_ok = match prepared.dev.flush().await {
+            Ok(()) => true,
+            Err(e) => {
+                log::warn!(
+                    "rebuild checkpoint flush of {} at offset {cursor} failed: {e}",
+                    self.disk
+                );
+                false
+            }
+        };
+        if !clean_pause && !spare_ok {
+            return CheckpointFlushResult {
+                persisted_all_targets: false,
+                cadence_cursor: self.flushed_cursor.get(),
+                wrote_clean_pause: false,
+            };
+        }
+        let (ckpt_cursor, entry_clean) = if spare_ok {
             self.flushed_cursor.set(cursor);
-            (cursor, core_ok)
+            (cursor, clean_pause && core_ok)
         } else {
             (self.flushed_cursor.get(), false)
         };
         let persisted = self
-            .write_checkpoint(prepared, ckpt_cursor, clean_pause)
+            .write_checkpoint(prepared, ckpt_cursor, entry_clean)
             .await;
-        (spare_ok && persisted, ckpt_cursor, clean_pause)
+        CheckpointFlushResult {
+            persisted_all_targets: spare_ok && persisted,
+            cadence_cursor: ckpt_cursor,
+            wrote_clean_pause: entry_clean,
+        }
+    }
+
+    fn removable_intent_on_abort(&self, prepared: &PreparedSpare) -> Option<PathBuf> {
+        (prepared.intent_created
+            || (self.resuming && prepared.new_part_uuid.as_guid() != self.old_guid))
+            .then(|| prepared.new_intent_path.clone())
+            .flatten()
     }
 
     fn job_slot(&self) -> &BackgroundJob {
@@ -870,75 +859,13 @@ impl ReplaceJob {
     }
 
     async fn drive_rebuild(&self, prepared: &PreparedSpare) -> StepJobOutcome<ReplaceReport> {
-        let cadence = CheckpointCadence::new(
-            self.start_bytes,
-            self.state.boot.rebuild_checkpoint_bytes,
-            self.state.boot.rebuild_checkpoint_interval,
-        );
-        let pacer = self.state.job_pacer();
-        let job_slot = self.job_slot();
-        drive_step_job_with_hook(
-            job_slot,
-            &self.state.shutdown_flag,
-            Some(&pacer),
-            |step_bytes| {
-                let cadence = &cadence;
-                async move {
-                    if cadence.take_resumed_from_pause() {
-                        let _ = self
-                            .write_checkpoint(prepared, self.flushed_cursor.get(), false)
-                            .await;
-                    }
-                    match self.role {
-                        MemberRole::Data => self
-                            .state
-                            .core
-                            .data_rebuild_step(step_bytes)
-                            .await
-                            .map(ReplaceReport::Data),
-                        MemberRole::Parity => self
-                            .state
-                            .core
-                            .parity_sync_step(step_bytes)
-                            .await
-                            .map(ReplaceReport::Parity),
-                    }
-                }
-            },
-            || self.cancel_core_job(),
-            ReplaceReport::live_snapshot,
-            ReplaceReport::done,
-            |r| {
-                let cursor = r.cursor();
-                let action = cadence.evaluate(cursor, job_slot, &self.state.shutdown_flag);
-                let cadence = &cadence;
-                async move {
-                    match action {
-                        CheckpointAction::DeferShutdown | CheckpointAction::None => {}
-                        CheckpointAction::Pause => {
-                            let (ok, ckpt_cursor, clean) =
-                                self.flush_and_checkpoint_pause(prepared, cursor).await;
-                            if ok {
-                                cadence.mark_checkpointed(ckpt_cursor, clean);
-                            } else {
-                                if clean {
-                                    cadence.mark_paused();
-                                }
-                                cadence.mark_attempt_failed();
-                            }
-                        }
-                        CheckpointAction::Periodic => {
-                            if self.flush_and_checkpoint(prepared, cursor).await {
-                                cadence.mark_checkpointed(self.flushed_cursor.get(), false);
-                            } else {
-                                cadence.mark_attempt_failed();
-                            }
-                        }
-                    }
-                }
-            },
-        )
-        .await
+        let stepper = ReplaceStepper {
+            job: self,
+            prepared,
+        };
+        self.state
+            .drive_checkpointed(&stepper, self.job_slot(), self.start_bytes)
+            .await
     }
 
     /// Run the whole replacement, invoking `on_accept` as soon as
@@ -1082,7 +1009,6 @@ impl ReplaceJob {
                                 });
                                 cleanup_rebuild_artifacts(
                                     &self.state,
-                                    self.checkpoints_file.clone(),
                                     old_part_uuid,
                                     &self.disk,
                                     stale_intent,
@@ -1119,22 +1045,10 @@ impl ReplaceJob {
                 (report, terminal)
             }
             StepJobOutcome::Cancelled(last) => {
-                let removable_intent = if prepared.intent_created
-                    || (self.resuming && prepared.new_part_uuid.as_guid() != self.old_guid)
-                {
-                    prepared.new_intent_path.clone()
-                } else {
-                    None
-                };
+                let removable_intent = self.removable_intent_on_abort(&prepared);
                 drop(prepared);
-                cleanup_rebuild_artifacts(
-                    &self.state,
-                    self.checkpoints_file.clone(),
-                    old_part_uuid,
-                    &self.disk,
-                    removable_intent,
-                )
-                .await;
+                cleanup_rebuild_artifacts(&self.state, old_part_uuid, &self.disk, removable_intent)
+                    .await;
                 log::info!(
                     "rebuild of {} cancelled; member remains failed",
                     ferraid_core::meta::format_member_display(&self.disk, self.old_guid)
@@ -1145,7 +1059,7 @@ impl ReplaceJob {
                 let cursor = last
                     .as_ref()
                     .map_or(self.start_bytes, ReplaceReport::cursor);
-                let _ = self.flush_and_checkpoint_pause(&prepared, cursor).await;
+                let _ = self.flush_and_checkpoint(&prepared, cursor, true).await;
                 drop(prepared);
                 log::info!(
                     "rebuild of {} interrupted by shutdown; resumes from checkpoints.state on next start",
@@ -1158,22 +1072,10 @@ impl ReplaceJob {
             }
             StepJobOutcome::Failed(last, e) => {
                 let _ = self.cancel_core_job();
-                let removable_intent = if prepared.intent_created
-                    || (self.resuming && prepared.new_part_uuid.as_guid() != self.old_guid)
-                {
-                    prepared.new_intent_path.clone()
-                } else {
-                    None
-                };
+                let removable_intent = self.removable_intent_on_abort(&prepared);
                 drop(prepared);
-                cleanup_rebuild_artifacts(
-                    &self.state,
-                    self.checkpoints_file.clone(),
-                    old_part_uuid,
-                    &self.disk,
-                    removable_intent,
-                )
-                .await;
+                cleanup_rebuild_artifacts(&self.state, old_part_uuid, &self.disk, removable_intent)
+                    .await;
                 log::error!(
                     "rebuild of {} failed: {e} (run replace again with a fresh device)",
                     ferraid_core::meta::format_member_display(&self.disk, self.old_guid)
@@ -1209,18 +1111,62 @@ impl ReplaceJob {
     }
 }
 
+struct ReplaceStepper<'a> {
+    job: &'a ReplaceJob,
+    prepared: &'a PreparedSpare,
+}
+
+impl CheckpointedStepper for ReplaceStepper<'_> {
+    type Report = ReplaceReport;
+
+    fn cancel_core(&self) -> Option<ReplaceReport> {
+        self.job.cancel_core_job()
+    }
+
+    fn to_snapshot(&self, report: &ReplaceReport) -> LiveJobSnapshot {
+        report.live_snapshot()
+    }
+
+    async fn clear_clean_pause_on_resume(&self) {
+        let _ = self
+            .job
+            .write_checkpoint(self.prepared, self.job.flushed_cursor.get(), false)
+            .await;
+    }
+
+    async fn step_core(&self, step_bytes: u64) -> Result<ReplaceReport, ArrayError> {
+        match self.job.role {
+            MemberRole::Data => self
+                .job
+                .state
+                .core
+                .data_rebuild_step(step_bytes)
+                .await
+                .map(ReplaceReport::Data),
+            MemberRole::Parity => self
+                .job
+                .state
+                .core
+                .parity_sync_step(step_bytes)
+                .await
+                .map(ReplaceReport::Parity),
+        }
+    }
+
+    async fn flush_and_checkpoint(&self, cursor: u64, clean_pause: bool) -> CheckpointFlushResult {
+        self.job
+            .flush_and_checkpoint(self.prepared, cursor, clean_pause)
+            .await
+    }
+}
+
 async fn cleanup_rebuild_artifacts(
     state: &CoordState,
-    checkpoints_file: PathBuf,
     old_part_uuid: PayloadPartUuid,
     label: &str,
     intent_file: Option<PathBuf>,
 ) {
-    if let Some(pg) = PoolGuid::try_new(state.boot.array_guid) {
-        state
-            .remove_checkpoint_offload(&checkpoints_file, pg, old_part_uuid, label)
-            .await;
-    }
+    state.remove_checkpoint_offload(old_part_uuid, label).await;
     if let Some(ip) = intent_file {
         let _ = state
             .run_offload(move || {
@@ -1252,7 +1198,7 @@ mod tests {
     use crate::coordinator::mailbox::{CoordMsg, DoorbellChannel};
     use crate::coordinator::peek::{CoreSnapshot, PeekHandle, TransitionTracker};
     use crate::coordinator::tests::{create_gpt_fixture_sized, create_sealable_memfd};
-    use crate::disk::checkpoints::write_checkpoints;
+    use crate::disk::checkpoints::{checkpoints_path, write_checkpoints};
     use crate::disk::host_config::{CONFIG_IMG_FILENAME, pool_intent_path};
     use crate::disk::member_format::{
         commit_gpt_member, find_member_gpt_layout, format_host_intent_file, generate_guid,
@@ -1540,7 +1486,7 @@ mod tests {
     fn cleanup_rebuild_artifacts_removes_state_and_intent_file() {
         let fx = create_gpt_fixture_sized("rep_clean", "reppool", 4 << 20, 16 << 10);
         let (state, exe, reactor, channel, mut doorbell_buf) = make_state(&fx);
-        let rstate = fx._dir.path().join("checkpoints.state");
+        let rstate = state.checkpoints_file();
         let intent = fx._dir.path().join("intent_test.img");
         let old_pu = state.config.current().0.members[0].part_uuid;
         let cp = TaskCheckpoints::single(
@@ -1562,9 +1508,8 @@ mod tests {
 
         drive_local(&exe, &reactor, &channel, &mut doorbell_buf, {
             let st = Rc::clone(&state);
-            let rs = rstate.clone();
             let ip = intent.clone();
-            async move { cleanup_rebuild_artifacts(&st, rs, old_pu, "data-0", Some(ip)).await }
+            async move { cleanup_rebuild_artifacts(&st, old_pu, "data-0", Some(ip)).await }
         });
         assert!(
             crate::disk::checkpoints::read_checkpoints(&rstate)
@@ -3217,7 +3162,7 @@ mod tests {
         };
 
         let read_entry = || {
-            read_checkpoints(&job.checkpoints_file)
+            read_checkpoints(&job.state.checkpoints_file())
                 .unwrap()
                 .expect("checkpoints.state present")
                 .entries
@@ -3233,7 +3178,12 @@ mod tests {
             let bad_p = mk_prepared(bad_dev.clone());
             exe.spawn(async move {
                 assert!(job_c.write_checkpoint(&good_p, 0, false).await);
-                assert!(!job_c.flush_and_checkpoint(&bad_p, 256 << 10).await);
+                assert!(
+                    !job_c
+                        .flush_and_checkpoint(&bad_p, 256 << 10, false)
+                        .await
+                        .persisted_all_targets
+                );
             })
         };
         pump_until(&|| t_init.is_finished());
@@ -3287,12 +3237,12 @@ mod tests {
             let job_c = Rc::clone(&job);
             let bad_p = mk_prepared(bad_dev);
             exe.spawn(async move {
-                let (ok, ckpt_cur, clean) = job_c
-                    .flush_and_checkpoint_pause(&bad_p, interrupted_cursor)
+                let res = job_c
+                    .flush_and_checkpoint(&bad_p, interrupted_cursor, true)
                     .await;
-                assert!(!ok);
-                assert_eq!(ckpt_cur, 0);
-                assert!(!clean);
+                assert!(!res.persisted_all_targets);
+                assert_eq!(res.cadence_cursor, 0);
+                assert!(!res.wrote_clean_pause);
             })
         };
         pump_until(&|| t_sd.is_finished());
@@ -3791,7 +3741,7 @@ mod tests {
         // Obstruct `checkpoints.state` with a non-empty directory so `write_checkpoint`
         // fails while `core.flush_all()` and `prepared.dev.flush()` both succeed (`clean = true`,
         // `ok = false`).
-        let cp_file = job.checkpoints_file.clone();
+        let cp_file = job.state.checkpoints_file();
         let _ = std::fs::remove_file(&cp_file);
         std::fs::create_dir_all(cp_file.join("blocker")).unwrap();
 
